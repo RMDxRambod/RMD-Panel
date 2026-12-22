@@ -3465,7 +3465,7 @@ h2{font-size:16px;margin:0 0 8px;font-weight:800;line-height:1.65}
 h3{font-size:13px;margin:22px 0 4px;font-weight:750;color:#cfe0da}
 p{margin:6px 0}.muted{color:var(--muted)}.small{font-size:13px;line-height:1.85}
 .mono{direction:ltr;unicode-bidi:isolate;font-family:ui-monospace,'Cascadia Mono',Consolas,'Vazirmatn',monospace;word-break:break-all;font-size:12.5px}
-/* ---- Pasarguard-like shell: narrow sidebar + simple topbar ---- */
+/* ---- clean shell: narrow sidebar + simple topbar ---- */
 .shell{display:flex;min-height:100vh}
 .sidebar{position:sticky;top:0;height:100vh;width:224px;flex:0 0 224px;display:flex;flex-direction:column;padding:18px 14px;border-inline-end:1px solid var(--line);background:rgba(9,11,13,.96);z-index:30}
 .side-brand{display:flex;align-items:center;gap:10px;padding:2px 8px 18px;color:#fff}
@@ -8656,8 +8656,8 @@ def handle_resellers(app, req, conn):
             "خودشان می‌بینند." % reseller_login_url(app, conn)),
            "Add reseller" if en else "افزودن نماینده")
         + '<p><a class="btn ghost small" href="/admin/themes">%s</a></p>'
-        % ("Subscription themes / Pasarguard converter" if en else
-           "تم‌های اشتراک / تبدیل تم پاسارگارد")
+        % ("Subscription themes / template import" if en else
+           "تم‌های اشتراک / وارد کردن تم صفحه اشتراک")
         + '<div class="card">%s</div>'
         % (('<div class="table-wrap">'
             '<table class="responsive node-table"><thead><tr>'
@@ -10804,8 +10804,8 @@ def handle_reseller_settings(app, req, conn, reseller):
                esc(reseller["brand_name"] or "RMD PANEL"),
                esc(reseller["sub_slogan"]),
                "Live preview" if en else "پیش‌نمایش زنده",
-               "Theme gallery & Pasarguard converter" if en else
-               "گالری تم و مبدل تم پاسارگارد"), lang)
+               "Theme gallery & template import" if en else
+               "گالری تم و وارد کردن تم صفحه اشتراک"), lang)
     elif tab == "domain":
         content = _section_form(
             csrf, "domain",
@@ -10998,7 +10998,7 @@ def handle_reseller_settings(app, req, conn, reseller):
 
 # --------------------------------------------------------------------------
 # Subscription page theme + custom domain per reseller, and the
-# Pasarguard-theme converter (HTML/CSS + variables only; imported JS
+# Imported subscription-theme converter (HTML/CSS + variables only; imported JS
 # is stripped, never executed). No third-party theme is bundled: the
 # converter is a tool, and only themes the operator has rights to
 # should be imported.
@@ -11010,7 +11010,7 @@ SUB_THEME_TOKENS = (
     "configs", "dns_servers", "registered_ip",
     "registration_password", "tenant_id", "node_name")
 
-_PASARGUARD_VAR_MAP = {
+_IMPORTED_THEME_VAR_MAP = {
     "user.username": "username", "username": "username",
     "user.status": "status", "status": "status",
     "user.used_traffic": "usage", "used_traffic": "usage",
@@ -11681,8 +11681,8 @@ def sanitize_theme_html(raw):
     return html_text.strip(), sorted(set(removed))
 
 
-def convert_pasarguard_theme(raw):
-    """Convert a Pasarguard subscription theme to RMD tokens.
+def convert_imported_subscription_theme(raw):
+    """Convert an imported subscription theme to RMD tokens.
 
     HTML/CSS and variables convert; JavaScript is stripped (it cannot
     be converted safely), so interactive JS features of the original
@@ -11694,7 +11694,7 @@ def convert_pasarguard_theme(raw):
 
     def replace_var(match):
         name = match.group(1).strip().lower()
-        target = _PASARGUARD_VAR_MAP.get(name)
+        target = _IMPORTED_THEME_VAR_MAP.get(name)
         if target:
             mapped.append("%s->%s" % (name, target))
             return "{{%s}}" % target
@@ -12298,12 +12298,12 @@ def _sample_user(conn, reseller):
 def _theme_import_form(lang, action, scope_note=""):
     en = lang == "en"
     steps = [
-        ("Get a Pasarguard subscription template: an .html file, "
+        ("Bring an existing subscription template: an .html file, "
          "a .zip containing it, or a GitHub file link "
          "(github.com/owner/repo/blob/main/index.html). Only use "
          "templates you have the right to use; check its licence "
          "before putting it in a public repo." if en else
-         "یک تمپلیت اشتراک پاسارگارد بیاورید: فایل HTML، فایل ZIP "
+         "یک تم صفحه اشتراک موجود بیاورید: فایل HTML، فایل ZIP "
          "حاوی آن، یا لینک فایل در GitHub "
          "(github.com/owner/repo/blob/main/index.html). فقط تمی را "
          "استفاده کنید که حق استفاده‌اش را دارید؛ قبل از گذاشتن در "
@@ -12313,12 +12313,12 @@ def _theme_import_form(lang, action, scope_note=""):
          if en else
          "HTML را بچسبانید، فایل را آپلود کنید یا لینک GitHub را "
          "بگذارید؛ یکی از این سه کافی است. حداکثر ۱ مگابایت."),
-        ("Press Convert & preview. Pasarguard variables "
+        ("Press Convert & preview. Template variables "
          "(user, traffic, expiry, configs...) are converted to "
          "RMD data (user, plan, traffic, expiry, DNS servers, "
          "subscription link, IP registration). External scripts "
          "and JavaScript are stripped and never run." if en else
-         "«تبدیل و پیش‌نمایش» را بزنید. متغیرهای پاسارگارد "
+         "«تبدیل و پیش‌نمایش» را بزنید. متغیرهای تم "
          "(کاربر، حجم، انقضا، کانفیگ‌ها...) به دادهٔ RMD تبدیل "
          "می‌شوند (کاربر، پلن، حجم، انقضا، DNSها، لینک اشتراک، "
          "ثبت IP). اسکریپت خارجی و جاوااسکریپت حذف می‌شود و هرگز "
@@ -12357,8 +12357,8 @@ def _theme_import_form(lang, action, scope_note=""):
         'index.html">'
         '<div class="form-foot"><button class="btn" type="submit">%s'
         '</button></div></form></div>'
-        % ("Import a Pasarguard template" if en else
-           "وارد کردن تمپلیت پاسارگارد",
+        % ("Import a subscription template" if en else
+           "وارد کردن تم صفحه اشتراک",
            scope_note or (
                "Converted templates are separate from the panel's "
                "exclusive templates." if en else
@@ -12381,8 +12381,8 @@ def _theme_tabs_html(lang, base, active):
         for key, label in (
             ("builtin", "Panel exclusive templates" if en else
              "تمپلیت‌های اختصاصی پنل"),
-            ("import", "Import Pasarguard template" if en else
-             "وارد کردن تمپلیت پاسارگارد")))
+            ("import", "Import subscription template" if en else
+             "وارد کردن تم صفحه اشتراک")))
 
 
 def _fetch_github_theme(app, url):
@@ -12530,8 +12530,8 @@ def _themes_list_html(lang, conn, owner_type, reseller_id, base,
         '<form method="post" action="%s/revert">%s'
         '<button class="btn ghost small" type="submit">%s</button>'
         '</form></div>'
-        % ("Imported Pasarguard templates" if en else
-           "تمپلیت‌های واردشدهٔ پاسارگارد",
+        % ("Imported subscription templates" if en else
+           "تم‌های واردشدهٔ صفحه اشتراک",
            ('<div class="table-wrap"><table class="responsive">'
             '<tbody>%s</tbody></table></div>' % "".join(rows))
            if rows else
@@ -12548,7 +12548,7 @@ def _handle_theme_import(app, req, conn, owner_type, reseller_id,
     html_text, error = _theme_html_from_import(app, req)
     if error:
         return render_error(error)
-    converted, report = convert_pasarguard_theme(html_text)
+    converted, report = convert_imported_subscription_theme(html_text)
     theme_id = str(uuid.uuid4())
     name = (req.form.get("theme_name") or "").strip()[:80] or "theme"
     conn.execute(
@@ -12696,10 +12696,10 @@ def handle_admin_themes(app, req, conn):
         '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div></div>'
         % ("Subscription templates" if en else "تمپلیت‌های اشتراک",
-           "Exclusive panel templates, or import a Pasarguard "
+           "Exclusive panel templates, or import a subscription "
            "template and convert it." if en else
-           "تمپلیت‌های اختصاصی پنل، یا واردکردن و تبدیل تمپلیت "
-           "پاسارگارد.")
+           "تمپلیت‌های اختصاصی پنل، یا واردکردن و تبدیل تم "
+           "صفحه اشتراک موجود.")
         + _theme_tabs_html(lang, "/admin/themes", tab) + content)
     return respond(req, 200, page(
         req, "Themes" if en else "تم‌ها", body, authed=True,
@@ -12808,9 +12808,9 @@ def handle_reseller_themes(app, req, conn, reseller):
         '<div class="sub">%s</div></div></div>'
         % ("My subscription templates" if en else
            "تمپلیت‌های اشتراک من",
-           "Exclusive panel templates, or import a Pasarguard "
+           "Exclusive panel templates, or import a subscription "
            "template for your users only." if en else
-           "تمپلیت‌های اختصاصی پنل، یا واردکردن تمپلیت پاسارگارد "
+           "تمپلیت‌های اختصاصی پنل، یا واردکردن تم صفحه اشتراک "
            "فقط برای کاربران شما.")
         + _theme_tabs_html(lang, "/reseller/themes", tab)
         + locked + content)

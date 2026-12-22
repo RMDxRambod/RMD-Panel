@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RMD node installer: isolation on a shared server (fake root + mocks).
 
-The installer must coexist with PasarGuard, Sanaei/3x-ui and other nodes:
+The installer must coexist with other panels, Sanaei/3x-ui and other nodes:
 one-time join code only (no manual certificate/IP), auto IP/domain,
 self-generated node key/certificate, outbound join with pending approval
 (end-user service inactive until approval), read-only preflight/dry-run,
@@ -80,8 +80,8 @@ class FakeServer:
                   self.state / "users", self.bin, self.tmpdir):
             d.mkdir(parents=True, exist_ok=True)
         # Foreign services sharing the server; their files must never move.
-        write(self.root / "opt/pasarguard/config.yml",
-              "pasarguard: untouched\n", 0o640)
+        write(self.root / "opt/other-panel/config.yml",
+              "other-panel: untouched\n", 0o640)
         write(self.root / "etc/x-ui/config.json",
               '{"sanaei": "untouched"}\n', 0o640)
         write(self.root / "etc/nginx/nginx.conf",
@@ -91,12 +91,12 @@ class FakeServer:
         write(self.root / "etc/os-release",
               'ID=ubuntu\nVERSION_ID="22.04"\nPRETTY_NAME="Ubuntu 22.04 LTS"\n',
               0o644)
-        # Default host: two public IPs, PasarGuard + x-ui + docker running,
+        # Default host: two public IPs, other panel + x-ui + docker running,
         # their ports on IP2 / wildcard-free addresses, resolved stub local.
         self.set_ips([IP1, IP2])
         self.set_route(IP1)
         self.set_hostname("fakehost")
-        self.set_units(["pasarguard.service", "x-ui.service",
+        self.set_units(["other-panel.service", "x-ui.service",
                         "docker.service", "nginx.service",
                         "systemd-resolved.service"])
         self.set_listeners([
@@ -104,7 +104,7 @@ class FakeServer:
             f'tcp LISTEN 0 4096 {IP2}:80 0.0.0.0:* users:(("xray",pid=111,fd=8))',
             f'udp UNCONN 0 0 {IP2}:53 0.0.0.0:* users:(("xray",pid=111,fd=9))',
             'udp UNCONN 0 0 127.0.0.53:53 0.0.0.0:* users:(("systemd-resolve",pid=222,fd=12))',
-            'tcp LISTEN 0 4096 127.0.0.1:8000 0.0.0.0:* users:(("pasarguard",pid=333,fd=5))',
+            'tcp LISTEN 0 4096 127.0.0.1:8000 0.0.0.0:* users:(("other-panel",pid=333,fd=5))',
         ])
         self.fake_binary = self.base / "fake-rmd-node"
         write(self.fake_binary,
@@ -233,7 +233,7 @@ rm -f "{state}/users/$1"
         write(self.bin / "chown", '#!/bin/sh\nexit 0\n')
         write(self.bin / "journalctl", f'#!/bin/sh\ncat "{state}/journal.txt" 2>/dev/null || echo "no entries"\n')
         write(self.bin / "curl", '#!/bin/sh\necho "curl must not run in fake root" >&2\nexit 1\n')
-        write(self.bin / "docker", '#!/bin/sh\necho "pasarguard-app"\n')
+        write(self.bin / "docker", '#!/bin/sh\necho "other-panel-app"\n')
 
     # -- running ----------------------------------------------------------
     def run(self, args, env_extra=None):
@@ -272,7 +272,7 @@ rm -f "{state}/users/$1"
 
     def foreign_snapshot(self):
         snap = self.snapshot()
-        prefixes = ("opt/pasarguard", "etc/x-ui", "etc/nginx",
+        prefixes = ("opt/other-panel", "etc/x-ui", "etc/nginx",
                     "var/lib/docker")
         return {k: v for k, v in snap.items()
                 if any(k == p or k.startswith(p + "/") for p in prefixes)}
@@ -292,7 +292,7 @@ rm -f "{state}/users/$1"
             test.assertTrue(
                 any(unit in line for unit in own_units),
                 f"foreign service call: {line}")
-            for other in ("pasarguard", "x-ui", "3x-ui", "sanaei",
+            for other in ("other-panel", "x-ui", "3x-ui", "sanaei",
                           "docker", "nginx", "systemd-resolved"):
                 test.assertNotIn(other, line)
 
@@ -354,7 +354,7 @@ class PreflightTest(InstallerTestCase):
         resp = self.srv.run(["preflight", "--ip", IP1])
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
         out = resp.stdout + resp.stderr
-        self.assertIn("pasarguard", out)
+        self.assertIn("docker", out)
         self.assertIn("x-ui", out)
         self.assertIn("53", out)
         self.assertEqual(before, self.srv.snapshot(),
@@ -542,7 +542,7 @@ class InstallTest(InstallerTestCase):
                           "etc/systemd/system/rmd-node-node1.service").exists())
         self.assertFalse((self.srv.state / "users/rmd-node-node1").exists())
         log = self.srv.systemctl_log()
-        for other in ("pasarguard", "x-ui", "docker", "nginx"):
+        for other in ("other-panel", "x-ui", "docker", "nginx"):
             self.assertNotIn(f"stop {other}", log)
             self.assertNotIn(f"restart {other}", log)
 

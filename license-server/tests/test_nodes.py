@@ -992,7 +992,7 @@ class NodeModeTest(unittest.TestCase):
 
 
 class SubscriptionThemeDomainTest(unittest.TestCase):
-    """Reseller subscription theme/domain + Pasarguard converter."""
+    """Reseller subscription theme/domain + template converter."""
 
     # Reuse the node-mode helpers without inheriting its test cases.
     db = NodeModeTest.db
@@ -1148,7 +1148,7 @@ class SubscriptionThemeDomainTest(unittest.TestCase):
         self.assertIsNone(row["sub_domain"])
         self.assertEqual(row["sub_slogan"], "")
 
-    def test_pasarguard_converter_sanitizes_and_maps(self):
+    def test_imported_subscription_theme_converter_sanitizes_and_maps(self):
         html = (
             "<html><head><style>@import url(https://evil.example/x.css);"
             "body{background:#000}</style></head><body>"

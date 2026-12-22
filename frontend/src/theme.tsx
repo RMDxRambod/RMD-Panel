@@ -16,7 +16,7 @@ const brand = (neon: string) => ({
   fontFamily: "'Vazirmatn', Tahoma, 'Segoe UI', 'Noto Naskh Arabic', system-ui, -apple-system, sans-serif",
 })
 
-// Quiet black-neon, Pasarguard-like: flat near-black surfaces, hairline
+// Quiet black-neon, clean: flat near-black surfaces, hairline
 // borders, and the neon kept for the primary action / selected item only —
 // no glowing blocks. Three themes: light, dark (default), and an "ultra
 // dark" that drops the surfaces to near black for OLED screens. The accent

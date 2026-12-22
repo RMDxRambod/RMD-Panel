@@ -45,7 +45,7 @@
 - [Nodes & preflight](#-nodes--preflight)
 - [Resellers — two node modes](#-resellers--two-node-modes)
 - [Telegram sales bots](#-telegram-sales-bots)
-- [Subscription themes & PasarGuard converter](#-subscription-themes--pasarguard-converter)
+- [Subscription themes & template import](#-subscription-themes--template-import)
 - [Quick start](#-quick-start)
 - [Install the panel](#-install-the-panel)
 - [Install a node](#-install-a-node)
@@ -66,11 +66,11 @@ RMD PANEL turns that into a product you can actually operate:
 
 | | |
 |---|---|
-| 🧩 **One panel, everything inside** | Users, nodes, resellers, orders, sales bots, themes and settings — one PasarGuard-style master panel. No separate customer panel, no activation key, no domain/IP lock. |
-| 🖥️ **Nodes that join safely** | A node installer with a read-only **preflight** checks ports 53/80/443 before touching anything, so it can sit next to PasarGuard, Sanaei/3x-ui and other services without breaking them. |
+| 🧩 **One panel, everything inside** | Users, nodes, resellers, orders, sales bots, themes and settings — one unified master panel. No separate customer panel, no activation key, no domain/IP lock. |
+| 🖥️ **Nodes that join safely** | A node installer with a read-only **preflight** checks ports 53/80/443 before touching anything, so it can sit next to other panels, Sanaei/3x-ui and services without breaking them. |
 | 👥 **Real resellers** | Isolated reseller accounts with caps, allowed plans/nodes, their own subscription domain & theme, and their own Telegram sales bot. |
 | 🤖 **Sales built in** | Main bot sells DNS subscriptions and reseller accounts; every reseller gets their own bot. Card-to-card payment with receipt + manual approval, automatic delivery. |
-| 🎨 **Subscription pages people like** | 12 built-in theme families, live preview, custom themes, and a PasarGuard template converter. |
+| 🎨 **Subscription pages people like** | 12 built-in theme families, live preview, custom themes, and a subscription-template converter. |
 | 🌍 **Persian & English** | Full FA/EN UI, RTL/LTR, self-hosted Vazirmatn font, responsive down to 320px. |
 | 🔓 **Fully open source** | AGPL-3.0. Run your own panel, your own nodes, your own shop. |
 
@@ -100,7 +100,7 @@ RMD PANEL turns that into a product you can actually operate:
     </td>
     <td align="center" width="33%">
       <img src="docs/assets/readme/themes.png" alt="Subscription themes" width="260"><br>
-      <sub><b>Themes</b> — built-in gallery + PasarGuard import.</sub>
+      <sub><b>Themes</b> — built-in gallery + template import.</sub>
     </td>
   </tr>
   <tr>
@@ -167,7 +167,7 @@ flowchart TB
 ## ✨ Features
 
 ### Panel
-- Single PasarGuard-style master panel: dashboard, nodes, users, resellers, orders, DNS sales, settings.
+- Single unified master panel: dashboard, nodes, users, resellers, orders, DNS sales, settings.
 - Separate sign-in domain for resellers; admin and reseller sessions never mix.
 - FA/EN, RTL/LTR, self-hosted Vazirmatn, responsive (320–1440px), black-neon UI.
 - Users with plan, expiry, traffic quota and **client count = number of registrable IPs**.
@@ -176,7 +176,7 @@ flowchart TB
 ### Nodes
 - One-time, short-lived join code + admin approval; outbound-only management.
 - Read-only **preflight** for OS, arch, IPs and ports 53/80/443 — conflicts stop the install *before* any change.
-- Safe next to PasarGuard / Sanaei/3x-ui: no stopping other services, no firewall flush, no Docker prune, no global sysctl changes.
+- Safe next to other panels / Sanaei/3x-ui: no stopping other services, no firewall flush, no Docker prune, no global sysctl changes.
 - Multiple logical nodes behind one gateway IP, or a dedicated IP per node.
 - Per-instance user, folders, config, logs and systemd unit; resource limits; rollback of its own files only.
 - Heartbeat, health (CPU/RAM/disk), usage reporting, versioned config sync, credential rotation/revocation.
@@ -186,7 +186,7 @@ flowchart TB
 - Isolated accounts: own users, orders, revenue, caps, allowed plans and allowed nodes.
 - **Two node modes** (see below): master nodes, or the reseller's own node.
 - Own subscription domain (CNAME/TXT guide + connection check) and own theme.
-- Sectioned settings, PasarGuard-style: profile/brand, theme, domain, sales bot, prices, bot texts, security, stats.
+- Sectioned settings: profile/brand, theme, domain, sales bot, prices, bot texts, security, stats.
 - Admin can lock/reset a reseller's theme and domain, and revoke their session.
 
 ### Sales
@@ -273,12 +273,12 @@ never the admin's or another reseller's data.
 
 ---
 
-## 🎨 Subscription themes & PasarGuard converter
+## 🎨 Subscription themes & template import
 
 Two separate sections in the panel, for admin and resellers:
 
 1. **Built-in templates** — 12 real theme families (Liquid Glass dark/light, tabbed dashboard, gaming neon, minimal white, terminal, live clock/calendar, big status card, sidebar + mobile bottom nav, ocean wave, black-gold, pink neon) with live preview and one-click activation.
-2. **Import PasarGuard templates** — upload HTML/ZIP or paste a GitHub link; variables (user, quota, expiry, status, subscription link…) are converted to RMD data (plan, DNS addresses, IP registration…), with preview before activation, panel-wide or reseller-only scope, and one-click return to a built-in theme.
+2. **Import subscription templates** — upload HTML/ZIP or paste a GitHub link; variables (user, quota, expiry, status, subscription link…) are converted to RMD data (plan, DNS addresses, IP registration…), with preview before activation, panel-wide or reseller-only scope, and one-click return to a built-in theme.
 
 Imported templates are sanitized: external scripts are not executed, unsafe
 requests are stripped, and a reseller's theme only affects their own users.
@@ -403,7 +403,7 @@ No. They set the DNS addresses from their subscription page on a console, phone,
 </details>
 
 <details>
-<summary><b>Can a node share a server with PasarGuard / Sanaei?</b></summary>
+<summary><b>Can a node share a server with other panels / Sanaei?</b></summary>
 
 Yes, if 53/443 are free on the node's IP. The installer preflights first and stops before changing anything on conflict. It never stops or reconfigures other services. If 443 is taken on that IP, use a dedicated IP.
 </details>
@@ -427,9 +427,9 @@ Card-to-card with a receipt and manual approval in the Telegram bots. No buyer n
 </details>
 
 <details>
-<summary><b>Can I import my PasarGuard subscription theme?</b></summary>
+<summary><b>Can I import my existing subscription theme?</b></summary>
 
-Yes — Themes → “Import PasarGuard template”: upload HTML/ZIP or a GitHub link, preview, then activate for the whole panel or one reseller. Imported JavaScript is not executed.
+Yes — Themes → “Import subscription template”: upload HTML/ZIP or a GitHub link, preview, then activate for the whole panel or one reseller. Imported JavaScript is not executed.
 </details>
 
 <details>

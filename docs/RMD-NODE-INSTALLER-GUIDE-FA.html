@@ -55,7 +55,7 @@ sudo bash install-rmd-node.sh install --dry-run</code></pre>
 <tr><th>پورت</th><th>کاربرد</th><th>اگر اشغال بود</th></tr>
 <tr><td><code>53 UDP/TCP</code></td><td>DNS کاربر نهایی</td><td>معمولاً systemd-resolved یا DNS دیگری است. نود را روی <b>IP جدا</b> نصب کنید؛ سرویس دیگر را stop نکنید.</td></tr>
 <tr><td><code>80 TCP</code></td><td>HTTP / پورتال اشتراک</td><td>وب‌سرور یا پنل دیگری روی همان IP است؛ IP جدا بگیرید یا حالت gateway را روی IP آزاد اجرا کنید.</td></tr>
-<tr><td><code>443 TCP</code></td><td>HTTPS/SNI</td><td>پروکسی/پنل دیگری (مثلاً PasarGuard یا Sanaei/3x-ui) روی همان IP است؛ این طبیعی است و راه‌حلش IP جداست، نه بستن آن سرویس.</td></tr>
+<tr><td><code>443 TCP</code></td><td>HTTPS/SNI</td><td>پروکسی/پنل دیگری (مثلاً Sanaei/3x-ui) روی همان IP است؛ این طبیعی است و راه‌حلش IP جداست، نه بستن آن سرویس.</td></tr>
 </table>
 <div class="warn"><b>قانون طلایی:</b> روی یک IP فقط یک سرویس می‌تواند 443 را بگیرد. برای هر نود مستقل یک IP جدا بدهید؛ برای چند نماینده روی یک سرور، از حالت <b>gateway</b> استفاده کنید (بخش ۵).</div>
 
@@ -104,7 +104,7 @@ sudo bash install-rmd-node.sh uninstall --name node1 --keep-data # نگه‌دا
 <li><code>uninstall --purge</code> کاربر سیستمی نمونه را هم حذف می‌کند. حذف فقط همان نمونه است.</li>
 </ul>
 
-<h2>۷) کنار PasarGuard و Sanaei/3x-ui</h2>
+<h2>۷) کنار پنل‌های دیگر و Sanaei/3x-ui</h2>
 <div class="ok">
 نصاب هیچ سرویس دیگری را stop/restart/kill نمی‌کند و فایروال، Docker، کرنل و کانفیگ دیگران را دست نمی‌زند. تنها شرط هم‌زیستی، <b>IP جدا</b> برای پورت‌های 53/80/443 است؛ اگر آن IP آزاد نباشد، preflight قبل از هر تغییری متوقف می‌شود. نود در دایرکتوری و با کاربر سیستمی خودش اجرا می‌شود و حذفش به بقیهٔ سرور کاری ندارد.
 </div>

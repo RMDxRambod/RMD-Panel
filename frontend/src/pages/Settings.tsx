@@ -34,7 +34,7 @@ import StatsTab from './settings/StatsTab'
 import SubscriptionTab from './settings/SubscriptionTab'
 import UpdateTab from './settings/UpdateTab'
 
-// Pasarguard-style settings: a short section list (General/Brand, Sales bot,
+// Clean settings: a short section list (General/Brand, Sales bot,
 // Backup, Admins, Advanced) beside one clean form pane. Advanced is itself
 // a list of rows — technical tabs, stats, policies/logs/API/guide and the
 // classic panel — each opening its own pane with a back link, never a row

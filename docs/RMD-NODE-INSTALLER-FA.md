@@ -1,7 +1,7 @@
 # نصب ایزولهٔ نود RMD روی سرور مشترک
 
 این راهنما برای نصاب `scripts/install-rmd-node.sh` است؛ نصابی که برای سرور
-مشترک طراحی شده: روی همان سرور PasarGuard، Sanaei/3x-ui، Marzban، Docker،
+مشترک طراحی شده: روی همان سرور پنل‌های دیگر، Sanaei/3x-ui، Marzban، Docker،
 nginx یا نودهای دیگر هم هستند و نصب نود RMD نباید به هیچ‌کدام آسیب بزند.
 
 ## اصل اتصال: فقط کد یک‌بارمصرف
@@ -114,7 +114,7 @@ sudo bash install-rmd-node.sh install --dry-run
 - سیستم‌عامل (اوبونتو/دبیان) و معماری (amd64/arm64)؛
 - IPهای همین سرور، IP تشخیص‌داده‌شده و اینکه IP انتخابی واقعاً روی همین
   سرور هست؛ دامنهٔ تشخیص‌داده‌شده یا نبودنش؛
-- سرویس‌های موجود (PasarGuard، Sanaei/3x-ui، Docker، nginx،
+- سرویس‌های موجود (پنل‌های دیگر، Sanaei/3x-ui، Docker، nginx،
   systemd-resolved و…) و کانتینرهای Docker؛ همه دست‌نخورده می‌مانند؛
 - وضعیت پورت‌های 53 (UDP و TCP)، 80، 443 و پورت‌های اضافهٔ باینری
   (853، 8443، 5222، 5223، 2099، 8393) **روی IP نود**؛
@@ -193,7 +193,7 @@ sudo bash install-rmd-node.sh list
 
 ## چیزهایی که نصاب هرگز انجام نمی‌دهد
 
-- stop/restart/kill هیچ سرویس دیگری (PasarGuard، Sanaei/3x-ui، Docker،
+- stop/restart/kill هیچ سرویس دیگری (پنل‌های دیگر، Sanaei/3x-ui، Docker،
   nginx، systemd-resolved و…)؛ فقط سرویس همان نمونه مدیریت می‌شود.
   تنها دستور سراسری systemd، `daemon-reload` بعد از نوشتن unit خود
   نمونه است.
@@ -288,6 +288,6 @@ python3 tests/scripts/test_rmd_node_installer.py
 IP/دامنه، ساخت کلید/سرتیفیکیت، pending approval، dry-run و preflight
 فقط‌خواندنی، تعارض همان IP بدون مصرف کد، چند نمونه روی IP جدا، gateway
 و نود منطقی، rollback و حذف فقط خود نمونه را پوشش می‌دهند. درخت فایل
-سرویس‌های خارجی (PasarGuard، Sanaei/3x-ui، nginx، Docker) و فراخوانی‌های
+سرویس‌های خارجی (پنل‌های دیگر، Sanaei/3x-ui، nginx، Docker) و فراخوانی‌های
 `systemctl` هم snapshot می‌شوند تا ثابت شود دست‌نخورده مانده‌اند؛ هیچ
 مسیر یا سرویس واقعی لمس نمی‌شود.

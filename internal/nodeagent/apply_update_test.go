@@ -146,7 +146,7 @@ func TestApplyStagedUpdateChecksumAndUnitGuard(t *testing.T) {
 	if got, _ := os.ReadFile(bin); string(got) != "old" {
 		t.Fatal("binary changed on checksum mismatch")
 	}
-	a.unit = "pasarguard.service"
+	a.unit = "other-panel.service"
 	if err := a.apply(context.Background()); err == nil {
 		t.Fatal("foreign unit accepted")
 	}

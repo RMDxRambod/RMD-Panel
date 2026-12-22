@@ -21,7 +21,7 @@ import UpdateBanner from './UpdateBanner'
 
 const { Sider, Header, Content } = Layout
 
-// Pasarguard-style shell: a narrow sidebar with four entries (dashboard,
+// Clean shell: a narrow sidebar with four entries (dashboard,
 // users, orders/sales bot, settings) and a quiet topbar (search, language,
 // profile). Everything else — policies, logs, API, guide, classic panel,
 // theme, sign-out — lives under Settings or the profile menu.

@@ -21,7 +21,7 @@
 #      منطقی پروسه/bind/پورت جدا و کد جدا ندارد و در پنل زیر همان gateway
 #      تأیید می‌شود.
 #
-# این نصب‌کننده برای سرور مشترک طراحی شده است: PasarGuard، Sanaei/3x-ui،
+# این نصب‌کننده برای سرور مشترک طراحی شده است: پنل‌های دیگر، Sanaei/3x-ui،
 # Marzban، Docker، nginx و نودهای دیگر روی همان سرور می‌مانند و این اسکریپت
 # به هیچ‌کدام دست نمی‌زند؛ هیچ سرویس دیگری stop/restart/kill نمی‌شود،
 # فایروال flush/تغییر نمی‌کند، Docker prune و تغییر سراسری کرنل ندارد و کانفیگ
@@ -145,7 +145,7 @@ IP خودکار تشخیص داده می‌شود، دامنه اختیاری ا
 ساخته می‌شود و نود outbound وصل می‌شود. خروجی نصب یعنی «منتظر تأیید مدیر
 در پنل»؛ تا تأیید، سرویس کاربر نهایی روی 53/80/443 فعال نیست.
 
-کنار PasarGuard و Sanaei/3x-ui و نودهای دیگر هیچ سرویس دیگری
+کنار پنل‌های دیگر و Sanaei/3x-ui و نودهای دیگر هیچ سرویس دیگری
 stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ دیگران دست
 نمی‌خورد. preflight و --dry-run فقط‌خواندنی‌اند؛ تعارض پورت قبل از هر
 تغییری و قبل از مصرف کد متوقف می‌کند.
@@ -595,7 +595,7 @@ known_services_report() {
     if command -v systemctl >/dev/null 2>&1; then
         units="$(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}')"
     fi
-    for name in pasarguard marzban x-ui 3x-ui sanaei hiddify docker nginx apache2 caddy haproxy systemd-resolved named unbound rmd-panel whiteprivatedns; do
+    for name in marzban x-ui 3x-ui sanaei hiddify docker nginx apache2 caddy haproxy systemd-resolved named unbound rmd-panel whiteprivatedns; do
         case "
 ${units}
 " in
@@ -632,7 +632,7 @@ resources_report() {
                 die "RAM آزاد کمتر از 256MB است؛ نصب متوقف شد و چیزی تغییر نکرد."
             fi
             if [ "${mem_kb}" -lt 524288 ]; then
-                warn "RAM آزاد کمتر از 512MB است؛ کنار PasarGuard/Sanaei ممکن است کند شود."
+                warn "RAM آزاد کمتر از 512MB است؛ کنار پنل‌های دیگر ممکن است کند شود."
             fi
             ;;
     esac

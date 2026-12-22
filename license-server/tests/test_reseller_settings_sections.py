@@ -167,10 +167,10 @@ class ResellerSettingsSectionsTest(unittest.TestCase):
             body = client.get(base + "?tab=builtin")["body"]
             self.assertIn("تمپلیت‌های اختصاصی پنل", body, base)
             self.assertIn("Liquid Glass", body, base)
-            self.assertNotIn("وارد کردن تمپلیت پاسارگارد</h2>",
+            self.assertNotIn("وارد کردن تم صفحه اشتراک</h2>",
                              body, base)
             body = client.get(base + "?tab=import")["body"]
-            self.assertIn("وارد کردن تمپلیت پاسارگارد", body, base)
+            self.assertIn("وارد کردن تم صفحه اشتراک", body, base)
             for needle in ("GitHub", "ZIP", "پیش‌نمایش",
                            "اجرا نمی‌شود", "تمپلیت اختصاصی"):
                 self.assertIn(needle, body, base + needle)

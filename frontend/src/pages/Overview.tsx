@@ -9,7 +9,7 @@ import { PageHeader, StatusPill } from '../components/ui'
 import { profileLabel, useMe, useSalesBot } from '../lib/panel'
 import { expiryDate, formatBytes, lastSeenDate, statusOf } from './clients/helpers'
 
-// Pasarguard-style dashboard: four stat cards and the recent users table.
+// Clean dashboard: four stat cards and the recent users table.
 // No action rows — creating users happens on the Users page, technical
 // stats live under Settings > Advanced, bot settings under Orders.
 function StatCard({ title, value, sub, loading, extra }: { title: string; value: string; sub?: React.ReactNode; loading?: boolean; extra?: React.ReactNode }) {

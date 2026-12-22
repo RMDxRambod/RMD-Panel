@@ -25,7 +25,7 @@ import { useMode } from '../theme'
 import ClientFormModal from './clients/ClientFormModal'
 import { copyText, expiryDate, formatBytes, isProbablyIP, lastSeenDate, linksFor, statusOf, type Links, type Status } from './clients/helpers'
 
-// Pasarguard-style users page: title, search, one status filter, one primary
+// Clean users page: title, search, one status filter, one primary
 // "Create user" button and a quiet table. Each row carries only a status
 // badge and a three-dot menu — edit, renew, copy links, IP, details,
 // enable/disable and delete all live in that menu, never as a button row.

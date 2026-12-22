@@ -5,7 +5,7 @@ import type { ClientRow } from '../api/types'
 import { statusOf } from '../pages/clients/helpers'
 
 // One page header everywhere: 20px title, one muted subtitle line, and at
-// most one primary action on the end side (Pasarguard density).
+// most one primary action on the end side (compact density).
 export function PageHeader({ title, subtitle, action }: { title: string; subtitle?: string; action?: ReactNode }) {
   return (
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>

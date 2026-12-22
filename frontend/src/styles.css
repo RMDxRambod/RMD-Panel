@@ -1,4 +1,4 @@
-/* RMD PANEL — quiet black-neon, Pasarguard-like density.
+/* RMD PANEL — quiet black-neon, clean density.
    Ant Design does the components; this file only removes the visual noise:
    flat cards, hairline borders, borderless badges, calm table headers. */
 
@@ -198,7 +198,7 @@ html[data-theme='light'] .rmd-status-noQuota {
   color: #d97706;
 }
 
-/* Settings section list rows (Pasarguard-style list, not a button row). */
+/* Settings section list rows (clean list, not a button row). */
 .rmd-list-row {
   display: flex;
   align-items: center;
