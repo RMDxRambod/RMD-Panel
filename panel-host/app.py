@@ -608,7 +608,7 @@ I18N = {
     "users": ("Users", "کاربران"),
     "resellers": ("Resellers", "نماینده‌ها"),
     "sales_bot": ("Sales bot", "ربات فروش"),
-    "sales": ("DNS sales", "فروش DNS"),
+    "sales": ("Bot web panel", "پنل تحت وب ربات"),
     "settings_system": ("Settings & system", "تنظیمات و سیستم"),
     "settings": ("Settings", "تنظیمات"),
     "general": ("General", "عمومی"),
@@ -1149,6 +1149,7 @@ CREATE TABLE IF NOT EXISTS resellers (
     bot_gateways_enc TEXT NOT NULL DEFAULT '',
     bot_referral_percent INTEGER NOT NULL DEFAULT 0,
     bot_banner TEXT NOT NULL DEFAULT '',
+    bot_pause_dns INTEGER NOT NULL DEFAULT 0,
     bot_webhook_secret_hash TEXT NOT NULL DEFAULT '',
     bot_webhook_secret_hash_prev TEXT NOT NULL DEFAULT '',
     bot_webhook_status TEXT NOT NULL DEFAULT '',
@@ -1314,6 +1315,14 @@ CREATE TABLE IF NOT EXISTS sales_discounts (
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     UNIQUE(owner, code)
+);
+CREATE TABLE IF NOT EXISTS sales_invite_codes (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    max_uses INTEGER NOT NULL DEFAULT 0,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sales_wallet_tx (
     id TEXT PRIMARY KEY,
@@ -1546,7 +1555,7 @@ CURRENT_TABLES = {
     "gateway_join_codes", "sales_offers", "sales_orders",
     "sales_bot_users", "sales_bot_sessions", "dns_trial_claims",
     "sales_reminders", "sales_discounts",
-    "sales_wallet_tx", "sales_tickets",
+    "sales_wallet_tx", "sales_tickets", "sales_invite_codes",
 }
 
 
@@ -1661,6 +1670,8 @@ def migrate_db(conn):
                 ("bot_referral_percent",
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("bot_banner", "TEXT NOT NULL DEFAULT ''"),
+                ("bot_pause_dns",
+                 "INTEGER NOT NULL DEFAULT 0"),
                 ("bot_webhook_secret_hash",
                  "TEXT NOT NULL DEFAULT ''"),
                 ("bot_webhook_secret_hash_prev",
@@ -3228,7 +3239,18 @@ SAFE_SETTING_KEYS = [
     "dns_sales_card_holder", "dns_sales_support",
     "dns_sales_welcome", "dns_sales_rules", "dns_sales_faq",
     "dns_sales_trial_days", "dns_sales_trial_plan",
-    "dns_sales_default_node_id", "active_sub_theme_id",
+    "dns_sales_default_node_id", "dns_sales_sell_mode",
+    "dns_sales_pause_dns", "dns_sales_pause_panel",
+    "dns_sales_panel_trial_days",
+    "dns_sales_panel_trial_max_users",
+    "dns_sales_panel_sales_cap",
+    "dns_sales_panel_invite_required",
+    "dns_sales_panel_price_per_user_month",
+    "dns_sales_panel_discount_3m", "dns_sales_panel_discount_6m",
+    "dns_sales_panel_discount_12m",
+    "dns_sales_panel_qty_threshold",
+    "dns_sales_panel_qty_discount",
+    "active_sub_theme_id",
     "plan_rules_json",
 ]
 
@@ -3530,6 +3552,8 @@ def _sales_periodic(app, conn, transport=None):
     try:
         import dns_sales
         sent = dns_sales.process_sales_reminders(
+            app, conn, transport=transport)
+        dns_sales.process_daily_report(
             app, conn, transport=transport)
         dns_sales.maybe_sync_reseller_webhooks(app, conn)
         return sent
@@ -6450,6 +6474,13 @@ def handle_dashboard(app, req, conn):
         "SELECT COALESCE(SUM(price),0) AS s FROM sales_orders "
         "WHERE status='approved' AND created_at>=?",
         (now - 86400,)).fetchone()["s"]
+    revenue_dns = conn.execute(
+        "SELECT COALESCE(SUM(price),0) AS s FROM sales_orders "
+        "WHERE status='approved' AND kind='dns'").fetchone()["s"]
+    revenue_panel = conn.execute(
+        "SELECT COALESCE(SUM(price),0) AS s FROM sales_orders "
+        "WHERE status='approved' AND kind='reseller'"
+    ).fetchone()["s"]
     revenue_month = conn.execute(
         "SELECT COALESCE(SUM(price),0) AS s FROM sales_orders "
         "WHERE status='approved' AND created_at>=?",
@@ -6501,7 +6532,9 @@ def handle_dashboard(app, req, conn):
                       ("Expiring users" if en else "کاربر نزدیک انقضا", users_expiring),
                       ("Approved sales" if en else "فروش تأییدشده", sales_approved),
                       ("Revenue (Toman)" if en else "درآمد (تومان)", format(int(revenue or 0),","))])
-        + stat_cards([("Revenue today" if en else "درآمد امروز", format(int(revenue_today or 0),",")),
+        + stat_cards([("Subscription revenue" if en else "درآمد اشتراک", format(int(revenue_dns or 0),",")),
+                      ("Panel revenue" if en else "درآمد پنل", format(int(revenue_panel or 0),",")),
+                      ("Revenue today" if en else "درآمد امروز", format(int(revenue_today or 0),",")),
                       ("Revenue 30 days" if en else "درآمد ۳۰ روز", format(int(revenue_month or 0),",")),
                       ("Expiring in 7 days" if en else "انقضا تا ۷ روز", expiring_7),
                       ("Top node usage" if en else "پرمصرف‌ترین نود",
@@ -9497,7 +9530,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
             ("users", "/reseller/users", "Users" if en else "کاربران"),
             ("nodes", "/reseller/nodes", "My node" if en else "نود من"),
             ("sales", "/reseller/sales",
-             "Sales bot" if en else "ربات فروش"),
+             "Bot web panel" if en else "پنل تحت وب ربات"),
             ("settings", "/reseller/settings",
              "Settings" if en else "تنظیمات")))
     lang_switch = ('<span class="lang-switch">'

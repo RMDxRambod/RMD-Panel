@@ -297,6 +297,7 @@ class DnsSalesTest(unittest.TestCase):
                                     transport=self.transport)
         bot.process_update(cb(222, "ds:rules:accept"))
         bot.process_update(cb(222, "ds:offer:" + offer_id))
+        bot.process_update(cb(222, "ds:nodemode:master"))
         bot.process_update(photo_msg(222))
         order_id = self.db("SELECT id FROM sales_orders")[0]["id"]
         bot.process_update(cb(999, "ds:adm:ok:" + order_id,
@@ -309,6 +310,7 @@ class DnsSalesTest(unittest.TestCase):
                             for t in self.sent_texts()))
         # second purchase renews the same account, no duplicate
         bot.process_update(cb(222, "ds:offer:" + offer_id))
+        bot.process_update(cb(222, "ds:nodemode:master"))
         bot.process_update(photo_msg(222))
         pending = self.db(
             "SELECT * FROM sales_orders WHERE status='pending'")
@@ -434,7 +436,7 @@ class DnsSalesTest(unittest.TestCase):
     def test_admin_sales_page_and_offer_crud(self):
         resp = self.client.get("/admin/sales")
         self.assertEqual(resp["status"], 200)
-        self.assertIn("DNS sales", resp["body"])
+        self.assertIn("Bot web panel", resp["body"])
         resp = self.client.post_form("/admin/sales/offers/new", {
             "kind": "dns", "title_fa": "پلن", "plan": "gaming",
             "price": "50000", "duration_months": "1",
@@ -453,7 +455,7 @@ class DnsSalesTest(unittest.TestCase):
         self.assertIn(resp["status"], (200, 302))
         resp = self.client.get("/reseller/sales")
         self.assertEqual(resp["status"], 200, resp["body"][:300])
-        self.assertIn("Sales bot", resp["body"])
+        self.assertIn("Bot web panel", resp["body"])
         resp = self.client.post_form("/reseller/sales/offers/new", {
             "kind": "reseller", "title_fa": "x", "plan": "gaming",
             "price": "1000", "duration_months": "1",

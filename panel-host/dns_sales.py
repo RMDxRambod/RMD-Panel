@@ -144,6 +144,32 @@ def main_settings(app, conn):
         "gateways": load_gateway_config(
             app, master.get_setting(
                 conn, "dns_sales_gateways_enc", "")),
+        "sell_mode": sell_mode_for(conn, MAIN),
+        "pause_dns": master.get_setting(
+            conn, "dns_sales_pause_dns", "0") == "1",
+        "pause_panel": master.get_setting(
+            conn, "dns_sales_pause_panel", "0") == "1",
+        "panel_trial_days": master.get_int_setting(
+            conn, "dns_sales_panel_trial_days", 1, 0, 30),
+        "panel_sales_cap": master.get_int_setting(
+            conn, "dns_sales_panel_sales_cap", 0, 0, 1000000),
+        "panel_invite_required": master.get_setting(
+            conn, "dns_sales_panel_invite_required", "0") == "1",
+        "panel_price_per_user_month": master.get_int_setting(
+            conn, "dns_sales_panel_price_per_user_month", 0,
+            0, 10 ** 12),
+        "panel_discount_3m": master.get_int_setting(
+            conn, "dns_sales_panel_discount_3m", 0, 0, 100),
+        "panel_discount_6m": master.get_int_setting(
+            conn, "dns_sales_panel_discount_6m", 0, 0, 100),
+        "panel_discount_12m": master.get_int_setting(
+            conn, "dns_sales_panel_discount_12m", 0, 0, 100),
+        "panel_qty_threshold": master.get_int_setting(
+            conn, "dns_sales_panel_qty_threshold", 0, 0, 1000000),
+        "panel_qty_discount": master.get_int_setting(
+            conn, "dns_sales_panel_qty_discount", 0, 0, 100),
+        "panel_trial_max_users": master.get_int_setting(
+            conn, "dns_sales_panel_trial_max_users", 5, 1, 100000),
     }
 
 
@@ -180,6 +206,12 @@ def reseller_settings(app, conn, reseller):
             app, reseller["bot_gateways_enc"]
             if "bot_gateways_enc" in reseller.keys() else ""),
         "reseller": reseller,
+        "sell_mode": "dns",
+        "pause_dns": bool(reseller["bot_pause_dns"])
+        if "bot_pause_dns" in reseller.keys() else False,
+        "pause_panel": True,
+        "panel_trial_days": 0,
+        "panel_trial_max_users": 0,
     }
 
 
@@ -190,6 +222,112 @@ def settings_for(app, conn, scope):
     if reseller is None:
         return None
     return reseller_settings(app, conn, reseller)
+
+
+SELL_MODES = ("both", "dns", "panel")
+
+
+def normalize_sell_mode(value):
+    return value if value in SELL_MODES else "both"
+
+
+def sell_mode_for(conn, scope):
+    """What a bot may sell. Reseller bots only ever sell DNS
+    subscriptions; the sell-mode setting exists for the main bot
+    only and can never enable panel sales for a reseller."""
+    if scope != MAIN:
+        return "dns"
+    return normalize_sell_mode(
+        master.get_setting(conn, "dns_sales_sell_mode", "both"))
+
+
+def kind_allowed(conn, scope, kind):
+    if kind == "wallet":
+        return True
+    if scope != MAIN:
+        if kind != "dns":
+            return False
+        reseller = master.get_reseller(conn, scope)
+        return not (reseller is not None and
+                    "bot_pause_dns" in reseller.keys() and
+                    reseller["bot_pause_dns"])
+    if kind == "dns" and master.get_setting(
+            conn, "dns_sales_pause_dns", "0") == "1":
+        return False
+    if kind == "reseller" and master.get_setting(
+            conn, "dns_sales_pause_panel", "0") == "1":
+        return False
+    mode = sell_mode_for(conn, scope)
+    if mode == "both":
+        return kind in ("dns", "reseller")
+    if mode == "dns":
+        return kind == "dns"
+    return kind == "reseller"
+
+
+def panel_offer_price(conn, offer):
+    """Per-user monthly panel pricing when configured:
+    price = per_user_month x max_users x months, minus the
+    duration discount (3/6/12 months) and quantity discount.
+    Falls back to the offer's fixed price when unset."""
+    per = master.get_int_setting(
+        conn, "dns_sales_panel_price_per_user_month", 0, 0, 10 ** 12)
+    if per <= 0 or offer["kind"] != "reseller":
+        return int(offer["price"] or 0)
+    months = int(offer["duration_months"] or 0)
+    if months <= 0:
+        months = max(1, round(int(offer["duration_days"] or 0)
+                              / 30))
+    users = max(1, int(offer["max_users"] or 0))
+    total = per * users * months
+    disc = 0
+    for threshold, key in (
+            (12, "dns_sales_panel_discount_12m"),
+            (6, "dns_sales_panel_discount_6m"),
+            (3, "dns_sales_panel_discount_3m")):
+        if months >= threshold:
+            disc = master.get_int_setting(conn, key, 0, 0, 100)
+            break
+    qty_threshold = master.get_int_setting(
+        conn, "dns_sales_panel_qty_threshold", 0, 0, 1000000)
+    if qty_threshold and users >= qty_threshold:
+        disc += master.get_int_setting(
+            conn, "dns_sales_panel_qty_discount", 0, 0, 100)
+    disc = min(100, disc)
+    return max(0, total * (100 - disc) // 100)
+
+
+def offer_price(conn, offer):
+    if offer is None:
+        return 0
+    if offer["kind"] == "reseller":
+        return panel_offer_price(conn, offer)
+    return int(offer["price"] or 0)
+
+
+def panel_sales_cap_reached(conn):
+    cap = master.get_int_setting(
+        conn, "dns_sales_panel_sales_cap", 0, 0, 1000000)
+    if cap <= 0:
+        return False
+    count = conn.execute(
+        "SELECT COUNT(*) AS c FROM resellers WHERE enabled=1"
+    ).fetchone()["c"]
+    return count >= cap
+
+
+def find_invite_code(conn, code):
+    code = (code or "").strip().upper()
+    if not code:
+        return None
+    row = conn.execute(
+        "SELECT * FROM sales_invite_codes WHERE code=? AND "
+        "enabled=1", (code,)).fetchone()
+    if row is None:
+        return None
+    if row["max_uses"] and row["used_count"] >= row["max_uses"]:
+        return None
+    return row
 
 
 def load_gateway_config(app, stored):
@@ -255,6 +393,9 @@ def list_offers(conn, owner, kind=None, enabled_only=False):
         sql += " AND enabled=1"
     sql += " ORDER BY sort, price, created_at"
     rows = conn.execute(sql, args).fetchall()
+    if enabled_only:
+        rows = [r for r in rows
+                if kind_allowed(conn, owner, r["kind"])]
     if enabled_only and owner != MAIN and kind in (None, "dns"):
         reseller = master.get_reseller(conn, owner)
         allowed = master.reseller_allowed_plans(reseller) \
@@ -280,6 +421,10 @@ def offer_sellable(conn, scope, offer):
     if offer is None or offer["owner"] != scope or \
             not offer["enabled"]:
         return False
+    if not kind_allowed(conn, scope, offer["kind"]):
+        return False
+    if offer["kind"] == "reseller" and panel_sales_cap_reached(conn):
+        return False
     if scope != MAIN and offer["kind"] == "dns":
         reseller = master.get_reseller(conn, scope)
         if reseller is None:
@@ -304,7 +449,7 @@ def offer_title(offer, lang="fa"):
     return "%s · %s" % (master.plan_label(offer["plan"], lang), dur)
 
 
-def offer_summary(offer, lang="fa"):
+def offer_summary(offer, lang="fa", price=None):
     parts = [offer_title(offer, lang),
              master.duration_text(offer["duration_months"],
                                   offer["duration_days"], lang)]
@@ -324,7 +469,16 @@ def offer_summary(offer, lang="fa"):
         plans = master.normalize_allowed_plans(
             offer["allowed_plans"], fallback=offer["plan"])
         parts.append(master.plan_labels(plans, lang))
-    parts.append(fmt_price(offer["price"], lang))
+        if int(offer["max_users"] or 0) > 0:
+            shown = int(offer["price"] or 0) if price is None \
+                else int(price)
+            per = shown // int(offer["max_users"])
+            parts.append(("هر کاربر %s" % fmt_price(per, lang))
+                         if lang == "fa" else
+                         ("%s per user" % fmt_price(per, lang)))
+    parts.append(fmt_price(
+        int(offer["price"] or 0) if price is None else int(price),
+        lang))
     return " · ".join(str(p) for p in parts if p)
 
 
@@ -623,6 +777,10 @@ def provision_reseller(app, conn, offer, telegram_user_id,
         return provision_reseller(
             app, conn, offer, telegram_user_id, telegram_username,
             renew_reseller_id=existing["id"], now=now)
+    node_mode = offer.get("node_mode") if isinstance(
+        offer, dict) else ""
+    if node_mode not in ("master", "own"):
+        node_mode = "master"
     username = "rs-" + secrets.token_hex(4)
     while conn.execute("SELECT 1 FROM resellers WHERE username=?",
                        (username,)).fetchone():
@@ -633,21 +791,23 @@ def provision_reseller(app, conn, offer, telegram_user_id,
     conn.execute(
         "INSERT INTO resellers(id,username,password_hash,name,"
         "brand_name,enabled,max_users,traffic_cap_bytes,expires_at,"
-        "allowed_plans,telegram_user_id,created_at,updated_at) "
-        "VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?)",
+        "allowed_plans,node_mode,telegram_user_id,created_at,"
+        "updated_at) VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?,?)",
         (reseller_id, username, master.hash_password(password),
          ("@" + telegram_username) if telegram_username else "",
          "", int(offer["max_users"] or 0),
          int(offer["traffic_cap_bytes"] or 0), expires,
-         json.dumps(allowed), str(telegram_user_id), now, now))
+         json.dumps(allowed), node_mode, str(telegram_user_id),
+         now, now))
     # A bought reseller must be able to sell immediately: assign all
     # currently enabled logical nodes (admin can narrow later).
-    conn.execute(
-        "INSERT OR IGNORE INTO reseller_nodes(reseller_id,node_id) "
-        "SELECT ?, n.id FROM nodes n JOIN gateways g "
-        "ON g.id=n.gateway_id WHERE n.enabled=1 AND g.enabled=1 "
-        "AND g.approval_status='approved' "
-        "AND g.owner_reseller_id=''", (reseller_id,))
+    if node_mode == "master":
+        conn.execute(
+            "INSERT OR IGNORE INTO reseller_nodes(reseller_id,"
+            "node_id) SELECT ?, n.id FROM nodes n JOIN gateways g "
+            "ON g.id=n.gateway_id WHERE n.enabled=1 AND "
+            "g.enabled=1 AND g.approval_status='approved' "
+            "AND g.owner_reseller_id=''", (reseller_id,))
     return master.get_reseller(conn, reseller_id), username, password
 
 
@@ -736,6 +896,9 @@ def reseller_delivery_text(app, conn, reseller, username, password,
         lines.append("انقضا: %s" % esc(expires))
         if reseller["max_users"]:
             lines.append("سقف کاربر: %d" % reseller["max_users"])
+        lines.append("حالت سرور: %s" % (
+            "سرور خودتان" if master.reseller_node_mode(reseller)
+            == "own" else "سرور پنل مستر"))
     else:
         lines = ["✅ Your reseller account is active.",
                  "Panel: %s" % esc(url),
@@ -748,6 +911,9 @@ def reseller_delivery_text(app, conn, reseller, username, password,
         lines.append("Expires: %s" % esc(expires))
         if reseller["max_users"]:
             lines.append("User cap: %d" % reseller["max_users"])
+        lines.append("Server mode: %s" % (
+            "your own server" if master.reseller_node_mode(reseller)
+            == "own" else "master panel server"))
     return "\n".join(lines)
 
 
@@ -846,7 +1012,10 @@ def create_order(conn, owner, offer, telegram_user_id,
                  receipt_kind="", receipt_text="",
                  renew_user_id="", renew_reseller_id="", now=None,
                  price=None, payment_method="card",
-                 discount_code="", discount_off=0):
+                 discount_code="", discount_off=0, node_mode="",
+                 invite_code=""):
+    if not kind_allowed(conn, owner, offer["kind"]):
+        raise ProvisionError("this product is not on sale")
     now = int(now or time.time())
     order_id = uuid.uuid4().hex
     conn.execute(
@@ -859,6 +1028,9 @@ def create_order(conn, owner, offer, telegram_user_id,
         (order_id, owner, offer["kind"], offer["id"],
          offer_title(offer, "fa"),
          json.dumps(dict(dict(offer), plan="gaming",
+                         node_mode=node_mode if node_mode in
+                         ("master", "own") else "master",
+                         invite_code=(invite_code or "").upper(),
                          allowed_plans=json.dumps(
                              master.normalize_allowed_plans(
                                  dict(offer).get("allowed_plans"),
@@ -961,9 +1133,14 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
                 % (fmt_price(order["price"], lang),
                    fmt_price(balance, lang)))
         return get_order(conn, order_id), text
+    if not kind_allowed(conn, owner, order["kind"]):
+        raise ProvisionError("this product is not on sale")
     if order["kind"] == "reseller":
         if owner != MAIN:
             raise ProvisionError("reseller sales are main-bot only")
+        if not order["renew_reseller_id"] and \
+                panel_sales_cap_reached(conn):
+            raise ProvisionError("panel sales cap reached")
         reseller, username, password = provision_reseller(
             app, conn, offer, order["telegram_user_id"],
             order["telegram_username"],
@@ -986,6 +1163,15 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
             "updated_at=? WHERE id=? AND status='pending'",
             (user["id"], decided_by, now, now, order_id))
         text = dns_delivery_text(app, conn, user, owner, lang)
+    invite = ""
+    try:
+        invite = json.loads(order["offer_snapshot"] or "{}").get("invite_code", "")
+    except ValueError:
+        invite = ""
+    if invite:
+        conn.execute(
+            "UPDATE sales_invite_codes SET used_count=used_count+1 "
+            "WHERE code=?", (invite,))
     if order["discount_code"]:
         conn.execute(
             "UPDATE sales_discounts SET used_count=used_count+1 "
@@ -1051,10 +1237,20 @@ def owner_stats(conn, owner):
         "SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) "
         "AS approved FROM sales_orders WHERE owner=?",
         (owner,)).fetchone()
+    split = {}
+    for kind in ("dns", "reseller"):
+        r = conn.execute(
+            "SELECT COUNT(*) AS n, SUM(CASE WHEN "
+            "status='approved' THEN price ELSE 0 END) AS rev "
+            "FROM sales_orders WHERE owner=? AND kind=? AND "
+            "status='approved'", (owner, kind)).fetchone()
+        split[kind] = {"approved": r["n"] or 0,
+                       "revenue": r["rev"] or 0}
     return {"orders": row["orders"] or 0,
             "pending": row["pending"] or 0,
             "revenue": row["revenue"] or 0,
-            "approved": row["approved"] or 0}
+            "approved": row["approved"] or 0,
+            "dns": split["dns"], "panel": split["reseller"]}
 
 
 # ---------------------------------------------------------------------------
@@ -1070,8 +1266,9 @@ def kb(*rows):
 
 
 T = {
-    "buy_dns": ("🛒 خرید اشتراک DNS", "🛒 Buy DNS subscription"),
-    "buy_reseller": ("👑 خرید حساب نمایندگی", "👑 Buy reseller account"),
+    "buy": ("🛒 خرید", "🛒 Buy"),
+    "buy_dns": ("🛒 خرید اشتراک", "🛒 Buy subscription"),
+    "buy_reseller": ("👑 خرید پنل", "👑 Buy panel"),
     "trial": ("🎁 تست رایگان", "🎁 Free trial"),
     "my_subs": ("📦 اشتراک‌های من", "📦 My subscriptions"),
     "renew": ("🔁 تمدید", "🔁 Renew"),
@@ -1265,13 +1462,10 @@ class DnsSalesBot:
         self.present(token, chat_id, text, markup, message_id)
 
     def menu_markup(self, conn, settings, lang, user_id):
-        rows = [[btn(tr(lang, "buy_dns"), "ds:offers:dns")]]
-        if self.scope == MAIN and list_offers(
-                conn, MAIN, "reseller", enabled_only=True):
-            rows.append([btn(tr(lang, "buy_reseller"),
-                             "ds:offers:reseller")])
+        rows = [[btn(tr(lang, "buy"), "ds:buy")]]
         second = []
-        if int(settings.get("trial_days") or 0) > 0:
+        if kind_allowed(conn, self.scope, "dns") and \
+                int(settings.get("trial_days") or 0) > 0:
             second.append(btn(tr(lang, "trial"), "ds:trial"))
         second.append(btn(tr(lang, "my_subs"), "ds:mysubs"))
         rows.append(second)
@@ -1304,13 +1498,72 @@ class DnsSalesBot:
                      self.menu_markup(conn, settings, lang, user_id),
                      message_id)
 
+    def show_buy(self, conn, settings, token, chat_id, lang,
+                 user_id, message_id=None):
+        mode = sell_mode_for(conn, self.scope)
+        if mode == "dns":
+            self.show_offers(conn, settings, token, chat_id, lang,
+                             "dns", message_id, user_id=user_id)
+            return
+        if mode == "panel":
+            self.show_offers(conn, settings, token, chat_id, lang,
+                             "reseller", message_id,
+                             user_id=user_id)
+            return
+        text = ("چه چیزی می‌خرید؟" if lang == "fa"
+                else "What would you like to buy?")
+        markup = kb(
+            [btn(tr(lang, "buy_dns"), "ds:offers:dns")],
+            [btn(tr(lang, "buy_reseller"), "ds:offers:reseller")],
+            [btn(tr(lang, "back"), "ds:menu")])
+        self.present(token, chat_id, esc(text), markup, message_id)
+
+    def show_node_mode(self, conn, settings, token, chat_id, lang,
+                       offer, renew_reseller_id, user_id,
+                       message_id=None, invite_code=""):
+        self.set_session(conn, user_id, "choosing_node_mode", {
+            "offer_id": offer["id"],
+            "invite_code": (invite_code or "").upper(),
+            "renew_reseller_id": renew_reseller_id})
+        conn.commit()
+        text = ("حالت سرور پنل را انتخاب کنید:" if lang == "fa"
+                else "Choose the panel node mode:")
+        markup = kb(
+            [btn("🖥 سرور پنل مستر" if lang == "fa"
+                 else "🖥 Master panel server",
+                 "ds:nodemode:master")],
+            [btn("🧩 سرور خودم" if lang == "fa"
+                 else "🧩 My own server", "ds:nodemode:own")],
+            [btn(tr(lang, "cancel"), "ds:cancel")])
+        self.present(token, chat_id, esc(text), markup, message_id)
+
+    def server_status_line(self, conn, lang):
+        rows = conn.execute(
+            "SELECT * FROM gateways WHERE enabled=1 AND "
+            "approval_status='approved' AND owner_reseller_id=''"
+        ).fetchall()
+        online = any(master.gateway_online(g, self.app.now())
+                     for g in rows)
+        if lang == "fa":
+            word = "سرورها" if len(rows) != 1 else "سرور"
+            return "%s: %s" % (word, "آنلاین" if online
+                               else "آفلاین")
+        word = "Servers" if len(rows) != 1 else "Server"
+        return "%s: %s" % (word, "online" if online else "offline")
+
     def show_offers(self, conn, settings, token, chat_id, lang,
                     kind, message_id=None, renew_user_id="",
                     renew_reseller_id="", user_id=None):
         offers = list_offers(conn, self.scope, kind,
                              enabled_only=True)
         if not offers:
-            text = ("فعلاً پلنی برای فروش فعال نیست."
+            paused = (settings.get("pause_dns") if kind == "dns"
+                      else settings.get("pause_panel"))
+            text = ("فروش فعلاً در حالت تعمیرات متوقف است."
+                    if paused and lang == "fa" else
+                    "Sales are paused for maintenance."
+                    if paused else
+                    "فعلاً پلنی برای فروش فعال نیست."
                     if lang == "fa" else
                     "No plan is currently on sale.")
             self.present(token, chat_id, esc(text),
@@ -1319,6 +1572,9 @@ class DnsSalesBot:
             return
         title = ("پلن را انتخاب کنید:" if lang == "fa"
                  else "Choose a plan:")
+        if kind == "reseller":
+            title = self.server_status_line(conn, lang) + \
+                "\n" + title
         if (renew_user_id or renew_reseller_id) and user_id is not None:
             # Renew target lives in the session: offer+target ids in
             # callback_data would exceed Telegram's 64-byte limit.
@@ -1334,8 +1590,14 @@ class DnsSalesBot:
                 self.clear_session(conn, user_id)
                 conn.commit()
         rows = []
+        if kind == "reseller" and self.scope == MAIN and \
+                int(settings.get("panel_trial_days") or 0) > 0:
+            rows.append([btn(
+                "🎁 تست رایگان پنل" if lang == "fa"
+                else "🎁 Free panel trial", "ds:paneltrial")])
         for offer in offers[:20]:
-            rows.append([btn(offer_summary(offer, lang),
+            rows.append([btn(offer_summary(offer, lang,
+                             price=offer_price(conn, offer)),
                              "ds:offer:%s" % offer["id"])])
         rows.append([btn(tr(lang, "back"), "ds:menu")])
         self.present(token, chat_id, esc(title), kb(*rows),
@@ -1343,19 +1605,42 @@ class DnsSalesBot:
 
     def show_payment(self, conn, settings, token, chat_id, lang,
                      offer, renew_user_id="", renew_reseller_id="",
-                     message_id=None, user_id=None):
+                     message_id=None, user_id=None, node_mode="",
+                     invite_code=""):
         uid = user_id if user_id is not None else chat_id
+        if offer["kind"] == "reseller" and not renew_reseller_id \
+                and settings.get("panel_invite_required") \
+                and not node_mode:
+            self.set_session(conn, uid, "awaiting_invite", {
+                "offer_id": offer["id"]})
+            conn.commit()
+            self.present(token, chat_id, esc(
+                "کد دعوت نماینده را بفرستید." if lang == "fa"
+                else "Send your reseller invite code."),
+                kb([btn(tr(lang, "cancel"), "ds:cancel")]),
+                message_id)
+            return
+        if offer["kind"] == "reseller" and not renew_reseller_id \
+                and node_mode not in ("master", "own"):
+            self.show_node_mode(conn, settings, token, chat_id,
+                                lang, offer, renew_reseller_id,
+                                uid, message_id,
+                                invite_code=invite_code)
+            return
         self.set_session(conn, uid, "choosing_payment", {
             "kind": offer["kind"], "offer_id": offer["id"],
             "renew_user_id": renew_user_id,
             "renew_reseller_id": renew_reseller_id,
+            "node_mode": node_mode if node_mode in
+            ("master", "own") else "master",
+            "invite_code": (invite_code or "").upper(),
             "discount_code": "", "discount_off": 0})
         conn.commit()
         # Card-to-card is the default and stays one step when it is
         # the only method: no gateway, no wallet balance covering
         # the price and no active discount code for this seller.
         import gateways as gw
-        amount = int(offer["price"] or 0)
+        amount = offer_price(conn, offer)
         has_discount = conn.execute(
             "SELECT 1 FROM sales_discounts WHERE owner=? AND "
             "enabled=1 LIMIT 1", (self.scope,)).fetchone()
@@ -1379,7 +1664,7 @@ class DnsSalesBot:
         offer = get_offer(conn, data.get("offer_id", ""))
         if offer is None:
             return 0, None
-        price = int(offer["price"] or 0) - int(
+        price = offer_price(conn, offer) - int(
             data.get("discount_off") or 0)
         return max(0, price), offer
 
@@ -1393,7 +1678,8 @@ class DnsSalesBot:
         amount, offer = self._pay_amount(conn, data)
         title = ("شارژ کیف پول" if lang == "fa" else "Wallet charge") \
             if data.get("kind") == "wallet" else \
-            offer_summary(offer, lang) if offer else ""
+            offer_summary(offer, lang,
+                        price=offer_price(conn, offer)) if offer else ""
         balance = wallet_balance(conn, self.scope, user_id)
         lines = ["🧾 <b>%s</b>" % esc(title),
                  "%s: <b>%s</b>" % (
@@ -1554,8 +1840,7 @@ class DnsSalesBot:
             text = ("اشتراکی ندارید." if lang == "fa"
                     else "You have no subscription yet.")
             self.present(token, chat_id, esc(text),
-                         kb([btn(tr(lang, "buy_dns"),
-                                 "ds:offers:dns")],
+                         kb([btn(tr(lang, "buy"), "ds:buy")],
                             [btn(tr(lang, "menu"), "ds:menu")]),
                          message_id)
             return
@@ -1573,9 +1858,10 @@ class DnsSalesBot:
                     "انقضا" if lang == "fa" else "expires",
                     esc(master.fmt_ts(user["expires_at"]))
                     if user["expires_at"] else "—"))
-            rows.append([btn(
-                "%s %s" % (tr(lang, "renew"), user["username"]),
-                "ds:renew:u:" + user["id"])])
+            if kind_allowed(conn, self.scope, "dns"):
+                rows.append([btn(
+                    "%s %s" % (tr(lang, "renew"), user["username"]),
+                    "ds:renew:u:" + user["id"])])
         if reseller is not None:
             lines.append(
                 "👑 <code>%s</code> · %s: %s" % (
@@ -1583,8 +1869,13 @@ class DnsSalesBot:
                     "انقضا" if lang == "fa" else "expires",
                     esc(master.fmt_ts(reseller["expires_at"]))
                     if reseller["expires_at"] else "—"))
-            rows.append([btn(tr(lang, "renew") + " 👑",
-                             "ds:renew:r:" + reseller["id"])])
+            if kind_allowed(conn, self.scope, "reseller"):
+                rows.append([btn(tr(lang, "renew") + " 👑",
+                                 "ds:renew:r:" + reseller["id"])])
+            rows.append([btn(
+                "🔑 بازنشانی رمز پنل" if lang == "fa"
+                else "🔑 Reset panel password",
+                "ds:resetpw:" + reseller["id"])])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
@@ -1667,13 +1958,36 @@ class DnsSalesBot:
                    message_id=None):
         stats = owner_stats(conn, self.scope)
         text = ("🛠 مدیریت فروش\nسفارش در انتظار: %d\n"
-                "سفارش تأییدشده: %d\nدرآمد: %s"
+                "سفارش تأییدشده: %d\nدرآمد: %s\n"
+                "فروش اشتراک: %d · %s\nفروش پنل: %d · %s"
                 % (stats["pending"], stats["approved"],
-                   fmt_price(stats["revenue"], lang)))
-        markup = kb(
-            [btn(tr(lang, "pending_orders"), "ds:adm:pending")],
-            [btn(tr(lang, "menu"), "ds:menu")])
-        self.present(token, chat_id, esc(text), markup, message_id)
+                   fmt_price(stats["revenue"], lang),
+                   stats["dns"]["approved"],
+                   fmt_price(stats["dns"]["revenue"], lang),
+                   stats["panel"]["approved"],
+                   fmt_price(stats["panel"]["revenue"], lang)))
+        rows = [[btn(tr(lang, "pending_orders"),
+                     "ds:adm:pending")]]
+        if self.scope == MAIN:
+            mode = sell_mode_for(conn, MAIN)
+            labels = {"both": "هم پنل و هم اشتراک",
+                      "dns": "فقط اشتراک", "panel": "فقط پنل"}
+            text += "\nحالت فروش ربات: %s" % labels[mode]
+            for value in SELL_MODES:
+                mark = "✅ " if value == mode else ""
+                rows.append([btn(mark + labels[value],
+                                 "ds:adm:mode:" + value)])
+        rows.append([btn(
+            ("▶️ شروع فروش اشتراک" if settings.get("pause_dns")
+             else "⏸ توقف فروش اشتراک"), "ds:adm:pause:dns")])
+        if self.scope == MAIN:
+            rows.append([btn(
+                ("▶️ شروع فروش پنل" if settings.get("pause_panel")
+                 else "⏸ توقف فروش پنل"), "ds:adm:pause:panel")])
+        rows.append([btn("📣 پیام همگانی", "ds:adm:bcast")])
+        rows.append([btn(tr(lang, "menu"), "ds:menu")])
+        self.present(token, chat_id, esc(text), kb(*rows),
+                     message_id)
 
     def show_admin_pending(self, conn, settings, token, chat_id,
                            lang, message_id=None):
@@ -1801,9 +2115,91 @@ class DnsSalesBot:
                      kb([btn(tr(lang, "pending_orders"),
                              "ds:adm:pending")]), message_id)
 
+    def claim_panel_trial(self, conn, settings, token, chat_id,
+                          lang, user):
+        days = int(settings.get("panel_trial_days") or 0)
+        if self.scope != MAIN or days <= 0 or not kind_allowed(
+                conn, self.scope, "reseller"):
+            self.present(token, chat_id, esc(
+                "تست رایگان پنل فعال نیست." if lang == "fa"
+                else "Free panel trial is not enabled."),
+                kb([btn(tr(lang, "menu"), "ds:menu")]))
+            return
+        user_id = str(user.get("id"))
+        claimed = conn.execute(
+            "SELECT 1 FROM dns_trial_claims WHERE scope=? AND "
+            "telegram_user_id=?", ("main-panel", user_id)).fetchone()
+        existing = conn.execute(
+            "SELECT 1 FROM resellers WHERE telegram_user_id=?",
+            (user_id,)).fetchone()
+        if claimed or existing:
+            self.present(token, chat_id, esc(
+                "تست رایگان پنل قبلاً استفاده شده است."
+                if lang == "fa" else
+                "Free panel trial already used."),
+                kb([btn(tr(lang, "buy"), "ds:buy")],
+                   [btn(tr(lang, "menu"), "ds:menu")]))
+            return
+        offer = {"duration_months": 0, "duration_days": days,
+                 "allowed_plans": '["gaming"]', "plan": "gaming",
+                 "max_users": int(settings.get(
+                     "panel_trial_max_users") or 5),
+                 "traffic_cap_bytes": 0, "node_mode": "master"}
+        reseller, username, password = provision_reseller(
+            self.app, conn, offer, user_id,
+            user.get("username", ""))
+        conn.execute(
+            "INSERT INTO dns_trial_claims(scope,telegram_user_id,"
+            "user_id,created_at) VALUES(?,?,?,?)",
+            ("main-panel", user_id, reseller["id"],
+             self.app.now()))
+        text = reseller_delivery_text(
+            self.app, conn, reseller, username, password, lang)
+        conn.commit()
+        self.send(token, chat_id, text,
+                  kb([btn(tr(lang, "menu"), "ds:menu")]))
+
+    def reset_panel_password(self, conn, settings, token, chat_id,
+                             lang, user_id, reseller_id):
+        if self.scope != MAIN:
+            return
+        reseller = master.get_reseller(conn, reseller_id)
+        if reseller is None or str(
+                reseller["telegram_user_id"] or "") != str(user_id):
+            self.present(token, chat_id, esc(
+                "پنل پیدا نشد." if lang == "fa"
+                else "Panel not found."),
+                kb([btn(tr(lang, "menu"), "ds:menu")]))
+            return
+        password = secrets.token_urlsafe(9)
+        conn.execute(
+            "UPDATE resellers SET password_hash=?,updated_at=? "
+            "WHERE id=?",
+            (master.hash_password(password), self.app.now(),
+             reseller_id))
+        conn.commit()
+        text = ("🔑 رمز پنل شما بازنشانی شد.\n"
+                "نام کاربری: <code>%s</code>\n"
+                "رمز تازه: <code>%s</code>\n"
+                "آن را همین حالا ذخیره کنید."
+                % (esc(reseller["username"]), esc(password))
+                if lang == "fa" else
+                "🔑 Your panel password was reset.\n"
+                "Username: <code>%s</code>\n"
+                "New password: <code>%s</code>\nSave it now."
+                % (esc(reseller["username"]), esc(password)))
+        self.send(token, chat_id, text,
+                  kb([btn(tr(lang, "menu"), "ds:menu")]))
+
     # -- trial -----------------------------------------------------------
     def claim_trial(self, conn, settings, token, chat_id, lang,
                     user):
+        if not kind_allowed(conn, self.scope, "dns"):
+            self.present(token, chat_id, esc(
+                "تست رایگان فعال نیست." if lang == "fa"
+                else "Free trial is not enabled."),
+                kb([btn(tr(lang, "menu"), "ds:menu")]))
+            return
         days = int(settings.get("trial_days") or 0)
         if days <= 0:
             self.present(token, chat_id,
@@ -1821,8 +2217,7 @@ class DnsSalesBot:
                          esc("تست رایگان قبلاً استفاده شده است."
                              if lang == "fa" else
                              "You already used the free trial."),
-                         kb([btn(tr(lang, "buy_dns"),
-                                 "ds:offers:dns")],
+                         kb([btn(tr(lang, "buy"), "ds:buy")],
                             [btn(tr(lang, "menu"), "ds:menu")]))
             return
         try:
@@ -1961,6 +2356,31 @@ class DnsSalesBot:
         if state == "awaiting_support":
             return self._support_message(
                 conn, settings, token, chat_id, lang, user, message)
+        if state == "awaiting_invite":
+            offer = get_offer(conn, data.get("offer_id", ""))
+            invite = find_invite_code(conn, text)
+            if offer is None or invite is None or \
+                    not offer_sellable(conn, self.scope, offer):
+                self.send(token, chat_id, esc(
+                    "کد دعوت معتبر نیست." if lang == "fa"
+                    else "Invalid invite code."))
+                return True
+            self.show_node_mode(
+                conn, settings, token, chat_id, lang, offer, "",
+                user_id, invite_code=invite["code"])
+            return True
+        if state == "awaiting_broadcast" and \
+                self.is_admin(settings, user_id):
+            self.clear_session(conn, user_id)
+            raw = message.get("text") or ""
+            text = raw.strip() if isinstance(raw, str) else ""
+            sent = broadcast(self.app, conn, self.scope,
+                             data.get("audience", "dns"), text,
+                             transport=self.transport)
+            conn.commit()
+            self.send(token, chat_id, esc(
+                "📣 پیام همگانی به %d نفر ارسال شد." % sent))
+            return True
         if state == "awaiting_admin_reply" and \
                 self.is_admin(settings, user_id):
             return self._admin_reply_message(
@@ -2047,7 +2467,9 @@ class DnsSalesBot:
                     now=self.app.now(),
                     price=data.get("price"),
                     discount_code=data.get("discount_code", ""),
-                    discount_off=data.get("discount_off", 0))
+                    discount_off=data.get("discount_off", 0),
+                    node_mode=data.get("node_mode", ""),
+            invite_code=data.get("invite_code", ""))
         self.clear_session(conn, user_id)
         conn.commit()
         self.send(token, chat_id, esc(
@@ -2073,7 +2495,7 @@ class DnsSalesBot:
                 "کد تخفیف معتبر نیست." if lang == "fa"
                 else "Invalid discount code."))
             return True
-        off = discount_amount(discount, int(offer["price"] or 0))
+        off = discount_amount(discount, offer_price(conn, offer))
         data = dict(data, discount_code=discount["code"],
                     discount_off=off)
         self.set_session(conn, user_id, "choosing_payment", data)
@@ -2216,7 +2638,9 @@ class DnsSalesBot:
             now=self.app.now(), price=amount,
             payment_method="wallet",
             discount_code=data.get("discount_code", ""),
-            discount_off=data.get("discount_off", 0))
+            discount_off=data.get("discount_off", 0),
+            node_mode=data.get("node_mode", ""),
+            invite_code=data.get("invite_code", ""))
         try:
             wallet_move(conn, self.scope, user_id, -amount,
                         "purchase", order["id"], now=self.app.now())
@@ -2395,13 +2819,36 @@ class DnsSalesBot:
             conn.commit()
             self.show_menu(conn, settings, token, chat_id, lang,
                            user_id, message_id)
+        elif action == "buy":
+            self.show_buy(conn, settings, token, chat_id, lang,
+                          user_id, message_id)
+        elif action == "nodemode" and len(parts) > 2:
+            state, data = self.get_session(conn, user_id)
+            offer = get_offer(conn, data.get("offer_id", "")) \
+                if state == "choosing_node_mode" else None
+            if offer is None or not offer_sellable(
+                    conn, self.scope, offer):
+                self.show_menu(conn, settings, token, chat_id,
+                               lang, user_id, message_id)
+            else:
+                self.show_payment(
+                    conn, settings, token, chat_id, lang, offer,
+                    renew_reseller_id=data.get(
+                        "renew_reseller_id", ""),
+                    message_id=message_id, user_id=user_id,
+                    node_mode=parts[2],
+                    invite_code=data.get("invite_code", ""))
+                conn.commit()
         elif action == "offers" and len(parts) > 2:
             kind = parts[2] if parts[2] in ("dns", "reseller") \
                 else "dns"
-            if kind == "reseller" and self.scope != MAIN:
-                kind = "dns"
-            self.show_offers(conn, settings, token, chat_id, lang,
-                             kind, message_id, user_id=user_id)
+            if not kind_allowed(conn, self.scope, kind):
+                self.show_buy(conn, settings, token, chat_id, lang,
+                              user_id, message_id)
+            else:
+                self.show_offers(conn, settings, token, chat_id,
+                                 lang, kind, message_id,
+                                 user_id=user_id)
         elif action == "offer" and len(parts) > 2:
             offer = get_offer(conn, parts[2])
             renew_user = renew_reseller = ""
@@ -2426,6 +2873,13 @@ class DnsSalesBot:
                                   lang, offer, renew_user,
                                   renew_reseller, message_id, user_id=user_id)
                 conn.commit()
+        elif action == "paneltrial":
+            self.claim_panel_trial(conn, settings, token, chat_id,
+                                   lang, user)
+        elif action == "resetpw" and len(parts) > 2:
+            self.reset_panel_password(
+                conn, settings, token, chat_id, lang, user_id,
+                parts[2])
         elif action == "trial":
             self.claim_trial(conn, settings, token, chat_id, lang,
                              user)
@@ -2433,12 +2887,13 @@ class DnsSalesBot:
             self.show_my_subs(conn, settings, token, chat_id, lang,
                               user_id, message_id)
         elif action == "renew":
-            if len(parts) > 3 and parts[2] == "u":
+            if len(parts) > 3 and parts[2] == "u" and \
+                    kind_allowed(conn, self.scope, "dns"):
                 self.show_offers(conn, settings, token, chat_id,
                                  lang, "dns", message_id,
                                  renew_user_id=parts[3], user_id=user_id)
             elif len(parts) > 3 and parts[2] == "r" and \
-                    self.scope == MAIN:
+                    kind_allowed(conn, self.scope, "reseller"):
                 self.show_offers(conn, settings, token, chat_id,
                                  lang, "reseller", message_id,
                                  renew_reseller_id=parts[3], user_id=user_id)
@@ -2564,7 +3019,59 @@ class DnsSalesBot:
                     message_id)
                 return True
             sub = parts[2] if len(parts) > 2 else ""
-            if sub == "pending":
+            if sub == "mode" and len(parts) > 3 and \
+                    self.scope == MAIN and \
+                    parts[3] in SELL_MODES:
+                master.set_setting(conn, "dns_sales_sell_mode",
+                                   parts[3])
+                conn.commit()
+                settings = settings_for(self.app, conn, self.scope)
+                self.show_admin(conn, settings, token, chat_id,
+                                lang, message_id)
+            elif sub == "pause" and len(parts) > 3:
+                if parts[3] == "dns":
+                    if self.scope == MAIN:
+                        cur = master.get_setting(
+                            conn, "dns_sales_pause_dns", "0")
+                        master.set_setting(
+                            conn, "dns_sales_pause_dns",
+                            "0" if cur == "1" else "1")
+                    else:
+                        conn.execute(
+                            "UPDATE resellers SET bot_pause_dns="
+                            "1-bot_pause_dns WHERE id=?",
+                            (self.scope,))
+                elif parts[3] == "panel" and self.scope == MAIN:
+                    cur = master.get_setting(
+                        conn, "dns_sales_pause_panel", "0")
+                    master.set_setting(
+                        conn, "dns_sales_pause_panel",
+                        "0" if cur == "1" else "1")
+                conn.commit()
+                settings = settings_for(self.app, conn, self.scope)
+                self.show_admin(conn, settings, token, chat_id,
+                                lang, message_id)
+            elif sub == "bcast" and len(parts) > 3 and \
+                    parts[3] in ("dns", "panel"):
+                self.set_session(conn, user_id,
+                                 "awaiting_broadcast",
+                                 {"audience": parts[3]})
+                conn.commit()
+                self.present(token, chat_id, esc(
+                    "متن پیام همگانی را بفرستید."),
+                    kb([btn(tr(lang, "cancel"), "ds:cancel")]),
+                    message_id)
+            elif sub == "bcast":
+                rows = [[btn("👥 خریدارهای اشتراک",
+                             "ds:adm:bcast:dns")]]
+                if self.scope == MAIN:
+                    rows.append([btn("👑 نماینده‌ها",
+                                     "ds:adm:bcast:panel")])
+                rows.append([btn(tr(lang, "back"), "ds:adm")])
+                self.present(token, chat_id, esc(
+                    "پیام همگانی به چه کسانی ارسال شود؟"),
+                    kb(*rows), message_id)
+            elif sub == "pending":
                 self.show_admin_pending(conn, settings, token,
                                         chat_id, lang, message_id)
             elif sub == "ok" and len(parts) > 3:
@@ -2596,6 +3103,85 @@ class DnsSalesBot:
                            user_id, message_id)
         conn.commit()
         return True
+
+
+def process_daily_report(app, conn, transport=None):
+    """Once a day: sales split + server status to the admin."""
+    import datetime
+    now = app.now()
+    day = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime(
+        "%Y-%m-%d")
+    if master.get_setting(conn, "dns_sales_daily_report_day",
+                          "") == day:
+        return 0
+    settings = main_settings(app, conn)
+    if not settings["token"] or not settings["admin_id"]:
+        return 0
+    stats = owner_stats(conn, MAIN)
+    today = {}
+    for kind in ("dns", "reseller"):
+        row = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(price),0) AS rev "
+            "FROM sales_orders WHERE owner='main' AND kind=? AND "
+            "status='approved' AND created_at>=?",
+            (kind, now - 86400)).fetchone()
+        today[kind] = (row["n"], row["rev"])
+    gateways = conn.execute(
+        "SELECT * FROM gateways WHERE enabled=1 AND "
+        "approval_status='approved' AND owner_reseller_id=''"
+    ).fetchall()
+    online = sum(1 for g in gateways
+                 if master.gateway_online(g, now))
+    word = "سرورها" if len(gateways) != 1 else "سرور"
+    status = "آنلاین" if online else "آفلاین"
+    text = ("📊 گزارش روزانه فروش\n"
+            "اشتراک: %d سفارش · %s\n"
+            "پنل: %d سفارش · %s\n"
+            "درآمد کل اشتراک: %s\nدرآمد کل پنل: %s\n"
+            "سفارش در انتظار: %d\n%s: %s (%d از %d)"
+            % (today["dns"][0], fmt_price(today["dns"][1], "fa"),
+               today["reseller"][0],
+               fmt_price(today["reseller"][1], "fa"),
+               fmt_price(stats["dns"]["revenue"], "fa"),
+               fmt_price(stats["panel"]["revenue"], "fa"),
+               stats["pending"], word, status, online,
+               len(gateways)))
+    bot = DnsSalesBot(app, MAIN, transport=transport)
+    try:
+        bot.send(settings["token"], settings["admin_id"],
+                 esc(text))
+    except RuntimeError:
+        return 0
+    master.set_setting(conn, "dns_sales_daily_report_day", day)
+    return 1
+
+
+def broadcast(app, conn, scope, audience, text, transport=None):
+    """Message subscription buyers ('dns') or resellers ('panel',
+    main bot only). Returns recipients reached."""
+    settings = settings_for(app, conn, scope)
+    if not settings or not settings["token"] or not text.strip():
+        return 0
+    if audience == "panel":
+        if scope != MAIN:
+            return 0
+        ids = [r[0] for r in conn.execute(
+            "SELECT DISTINCT telegram_user_id FROM resellers "
+            "WHERE telegram_user_id<>''").fetchall()]
+    else:
+        ids = [r[0] for r in conn.execute(
+            "SELECT DISTINCT telegram_user_id FROM sales_orders "
+            "WHERE owner=? AND kind='dns' AND status='approved'",
+            (scope,)).fetchall()]
+    bot = DnsSalesBot(app, scope, transport=transport)
+    sent = 0
+    for telegram_id in ids:
+        try:
+            bot.send(settings["token"], telegram_id, esc(text))
+            sent += 1
+        except RuntimeError:
+            continue
+    return sent
 
 
 # ---------------------------------------------------------------------------
@@ -2646,7 +3232,8 @@ def sync_reseller_webhook(app, conn, reseller, transport=None,
                 "bot_webhook_error=?,bot_webhook_checked_at=? "
                 "WHERE id=?",
                 ("Bot token is already used by another bot.",
-                 app.now(), reseller["id"]))
+                 1 if form.get("pause_dns") else 0,
+             app.now(), reseller["id"]))
             return {"ok": False, "status": "error",
                     "error": "Bot token already in use.",
                     "username": ""}
@@ -2813,16 +3400,24 @@ def process_sales_reminders(app, conn, transport=None):
                 continue
             bot = DnsSalesBot(app, owner, transport=transport)
             lang = bot.lang_of(conn, telegram_id)
-            text = ("⏰ اشتراک «%s» تا %s منقضی می‌شود. برای تمدید "
-                    "از دکمهٔ تمدید استفاده کنید."
-                    % (name, master.fmt_ts(expires))
-                    if lang == "fa" else
-                    "⏰ Subscription “%s” expires on %s. Use Renew "
-                    "to extend it." % (name,
-                                       master.fmt_ts(expires)))
+            if kind == "reseller":
+                text = ("⏰ پنل نمایندگی «%s» تا %s منقضی می‌شود."
+                        % (name, master.fmt_ts(expires))
+                        if lang == "fa" else
+                        "⏰ Reseller panel expires on %s."
+                        % master.fmt_ts(expires))
+                renew_cb = "ds:renew:r:" + subject_id
+            else:
+                text = ("⏰ اشتراک «%s» تا %s منقضی می‌شود."
+                        % (name, master.fmt_ts(expires))
+                        if lang == "fa" else
+                        "⏰ Subscription expires on %s."
+                        % master.fmt_ts(expires))
+                renew_cb = "ds:renew:u:" + subject_id
             try:
                 bot.send(settings["token"], telegram_id, esc(text),
-                         kb([btn(tr(lang, "renew"), "ds:renew")]))
+                         kb([btn("🔁 تمدید سریع" if lang == "fa"
+                                 else "🔁 Quick renew", renew_cb)]))
             except RuntimeError:
                 continue
             conn.execute(
@@ -2977,9 +3572,10 @@ def _offers_html(conn, lang, owner, base, csrf):
                 '</span></td>'
                 '<td class="actions-cell">%s</td></tr>'
                 % ("Plan" if en else "پلن",
-                   esc(offer_summary(offer, lang)),
+                   esc(offer_summary(offer, lang,
+                                  price=offer_price(conn, offer))),
                    "Price" if en else "قیمت",
-                   esc(fmt_price(offer["price"], lang)),
+                   esc(fmt_price(offer_price(conn, offer), lang)),
                    "Duration" if en else "مدت",
                    esc(master.duration_text(
                        offer["duration_months"],
@@ -3725,6 +4321,39 @@ def handle_wallet_adjust(app, conn, owner, form):
     return True
 
 
+def _invite_codes_html(conn, lang, csrf):
+    en = lang == "en"
+    rows = conn.execute(
+        "SELECT * FROM sales_invite_codes ORDER BY created_at DESC"
+    ).fetchall()
+    items = "".join(
+        '<tr><td><b class="mono">%s</b></td><td>%d/%s</td></tr>'
+        % (esc(r["code"]), r["used_count"],
+           r["max_uses"] or "∞") for r in rows)
+    table = ('<div class="table-wrap"><table class="responsive">'
+             '<tbody>%s</tbody></table></div>' % items) if items \
+        else '<div class="empty">%s</div>' % (
+            "No invite code yet." if en
+            else "هنوز کد دعوتی نیست.")
+    return ('<div class="card"><h2>%s</h2>%s'
+            '<form method="post" action="/admin/sales">%s'
+            '<input type="hidden" name="invite_form" value="1">'
+            '<div class="grid2"><div><label>%s</label>'
+            '<input type="text" name="invite_code" dir="ltr">'
+            '</div><div><label>%s</label>'
+            '<input type="number" name="invite_max_uses" min="0" '
+            'dir="ltr" value="0"></div></div>'
+            '<div class="form-foot"><button class="btn" '
+            'type="submit">%s</button></div></form></div>'
+            % ("Reseller invite codes" if en
+               else "کدهای دعوت نماینده", table,
+               master.csrf_field(csrf),
+               "Code" if en else "کد",
+               "Max uses (0=unlimited)" if en
+               else "سقف استفاده (۰=نامحدود)",
+               "Add" if en else "افزودن"))
+
+
 def handle_admin_sales(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
@@ -3735,6 +4364,32 @@ def handle_admin_sales(app, req, conn):
             handle_wallet_adjust(app, conn, MAIN, form)
             return master.redirect(
                 req, "/admin/sales?msg=sales_saved")
+        if form.get("invite_form"):
+            code = re.sub(r"[^A-Za-z0-9_-]", "",
+                          form.get("invite_code") or "").upper()
+            if code:
+                conn.execute(
+                    "INSERT INTO sales_invite_codes(id,code,"
+                    "max_uses,used_count,enabled,created_at) "
+                    "VALUES(?,?,?,0,1,?) ON CONFLICT(code) DO "
+                    "UPDATE SET max_uses=excluded.max_uses,"
+                    "enabled=1",
+                    (uuid.uuid4().hex, code,
+                     max(0, int(re.sub(
+                         r"\D", "",
+                         form.get("invite_max_uses") or "")
+                         or 0)), app.now()))
+                conn.commit()
+            return master.redirect(
+                req, "/admin/sales?msg=sales_saved")
+        if form.get("broadcast_form"):
+            sent = broadcast(
+                app, conn, MAIN, form.get("audience") or "dns",
+                (form.get("broadcast_text") or "")[:3000],
+                transport=app.telegram_transport())
+            conn.commit()
+            return master.redirect(
+                req, "/admin/sales?msg=sales_saved&sent=%d" % sent)
         if form.get("gateways_form"):
             master.set_setting(
                 conn, "dns_sales_referral_percent",
@@ -3776,6 +4431,51 @@ def handle_admin_sales(app, req, conn):
                 re.sub(r"\D", "", form.get("trial_days") or "")
                 or 0)))),
             "dns_sales_trial_plan": plan,
+            "dns_sales_sell_mode": normalize_sell_mode(
+                form.get("sell_mode")),
+            "dns_sales_pause_dns":
+                "1" if form.get("pause_dns") else "0",
+            "dns_sales_pause_panel":
+                "1" if form.get("pause_panel") else "0",
+            "dns_sales_panel_trial_days": str(max(0, min(30, int(
+                re.sub(r"\D", "",
+                       form.get("panel_trial_days") or "")
+                or 0)))),
+            "dns_sales_panel_trial_max_users": str(max(
+                1, min(100000, int(re.sub(
+                    r"\D", "",
+                    form.get("panel_trial_max_users") or "")
+                    or 5)))),
+            "dns_sales_panel_sales_cap": str(max(0, int(re.sub(
+                r"\D", "", form.get("panel_sales_cap") or "")
+                or 0))),
+            "dns_sales_panel_invite_required":
+                "1" if form.get("panel_invite_required") else "0",
+            "dns_sales_panel_price_per_user_month": str(max(
+                0, int(re.sub(
+                    r"\D", "",
+                    form.get("panel_price_per_user_month") or "")
+                    or 0))),
+            "dns_sales_panel_discount_3m": str(max(0, min(100,
+                int(re.sub(r"\D", "",
+                           form.get("panel_discount_3m") or "")
+                    or 0)))),
+            "dns_sales_panel_discount_6m": str(max(0, min(100,
+                int(re.sub(r"\D", "",
+                           form.get("panel_discount_6m") or "")
+                    or 0)))),
+            "dns_sales_panel_discount_12m": str(max(0, min(100,
+                int(re.sub(r"\D", "",
+                           form.get("panel_discount_12m") or "")
+                    or 0)))),
+            "dns_sales_panel_qty_threshold": str(max(0, int(
+                re.sub(r"\D", "",
+                       form.get("panel_qty_threshold") or "")
+                or 0))),
+            "dns_sales_panel_qty_discount": str(max(0, min(100,
+                int(re.sub(r"\D", "",
+                           form.get("panel_qty_discount") or "")
+                    or 0)))),
             "dns_sales_default_node_id":
                 (form.get("default_node_id") or "").strip()
                 if conn.execute(
@@ -3819,29 +4519,55 @@ def handle_admin_sales(app, req, conn):
         '<option value="%s"%s>%s</option>' % (
             p, " selected" if settings["trial_plan"] == p else "",
             esc(master.plan_label(p, lang))) for p in master.PLANS)
+    mode_opts = "".join(
+        '<option value="%s"%s>%s</option>' % (
+            value,
+            " selected" if settings["sell_mode"] == value else "",
+            label)
+        for value, label in (
+            ("both", "Both panel & subscription" if en
+             else "هم پنل و هم اشتراک"),
+            ("dns", "Subscription only" if en else "فقط اشتراک"),
+            ("panel", "Panel only" if en else "فقط پنل")))
     body = (
         _sales_flash(req, lang)
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div></div>'
-        % ("DNS & reseller sales" if en else
-           "فروش DNS و نمایندگی",
+        % ("Bot web panel" if en else "پنل تحت وب ربات",
            "The main bot sells DNS subscriptions and reseller "
            "accounts; card-to-card, manual approval, automatic "
            "delivery." if en else
            "ربات اصلی اشتراک DNS و حساب نمایندگی می‌فروشد؛ "
            "کارت‌به‌کارت، تأیید دستی، تحویل خودکار.")
-        + '<div class="stats">%s%s%s%s</div>' % (
+        + '<div class="stats">%s%s%s%s%s%s</div>' % (
             _stat("Pending" if en else "در انتظار", stats["pending"]),
             _stat("Approved" if en else "تأییدشده",
                   stats["approved"]),
             _stat("Revenue" if en else "درآمد",
                   esc(fmt_price(stats["revenue"], lang))),
+            _stat("Subscription sales" if en else "فروش اشتراک",
+                  "%d · %s" % (stats["dns"]["approved"], esc(
+                      fmt_price(stats["dns"]["revenue"], lang)))),
+            _stat("Panel sales" if en else "فروش پنل",
+                  "%d · %s" % (stats["panel"]["approved"], esc(
+                      fmt_price(stats["panel"]["revenue"], lang)))),
             _stat("Bot" if en else "ربات",
                   esc(settings["bot_username"] or "—")))
         + '<div class="card"><h2>%s</h2>'
         '<form method="post" action="/admin/sales">%s'
         '<label class="check"><input type="checkbox" name="enabled" '
         'value="1"%s><span>%s</span></label>'
+        '<label>%s</label><select name="sell_mode">%s</select>'
+        '<label class="check"><input type="checkbox" '
+        'name="pause_dns" value="1"%s><span>%s</span></label>'
+        '<label class="check"><input type="checkbox" '
+        'name="pause_panel" value="1"%s><span>%s</span></label>'
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="number" name="panel_trial_days" min="0" '
+        'max="30" dir="ltr" value="%s"></div>'
+        '<div><label>%s</label>'
+        '<input type="number" name="panel_trial_max_users" '
+        'min="1" dir="ltr" value="%s"></div></div>' 
         '<div class="grid2"><div><label>%s</label>'
         '<input type="text" name="card_number" dir="ltr" '
         'inputmode="numeric" value="%s"></div>'
@@ -3858,6 +4584,31 @@ def handle_admin_sales(app, req, conn):
         'dir="ltr" value="%s"></div>'
         '<div><label>%s</label><select name="trial_plan">%s'
         '</select></div></div>'
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="number" name="panel_sales_cap" min="0" '
+        'dir="ltr" value="%s"></div>'
+        '<div><label>%s</label>'
+        '<input type="number" '
+        'name="panel_price_per_user_month" min="0" dir="ltr" '
+        'value="%s"></div></div>'
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="number" name="panel_discount_3m" min="0" '
+        'max="100" dir="ltr" value="%s"></div>'
+        '<div><label>%s</label>'
+        '<input type="number" name="panel_discount_6m" min="0" '
+        'max="100" dir="ltr" value="%s"></div></div>'
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="number" name="panel_discount_12m" min="0" '
+        'max="100" dir="ltr" value="%s"></div>'
+        '<div><label>%s</label>'
+        '<input type="number" name="panel_qty_threshold" '
+        'min="0" dir="ltr" value="%s"></div></div>'
+        '<label>%s</label>'
+        '<input type="number" name="panel_qty_discount" min="0" '
+        'max="100" dir="ltr" value="%s">'
+        '<label class="check"><input type="checkbox" '
+        'name="panel_invite_required" value="1"%s><span>%s'
+        '</span></label>'
         '<label>%s</label><textarea name="welcome" rows="2">%s'
         '</textarea>'
         '<label>%s</label><textarea name="rules" rows="5">%s'
@@ -3874,6 +4625,42 @@ def handle_admin_sales(app, req, conn):
            " checked" if settings["enabled"] else "",
            "Enable DNS/reseller sales in the main bot" if en else
            "فروش DNS/نمایندگی در ربات اصلی فعال باشد",
+           "What the bot sells" if en else "ربات چه بفروشد",
+           mode_opts,
+           " checked" if settings["pause_dns"] else "",
+           "Maintenance: pause subscription sales" if en
+           else "تعمیرات: توقف فروش اشتراک",
+           " checked" if settings["pause_panel"] else "",
+           "Maintenance: pause panel sales" if en
+           else "تعمیرات: توقف فروش پنل",
+           "Free panel trial days (0=off)" if en
+           else "روز تست رایگان پنل (۰=خاموش)",
+           settings["panel_trial_days"],
+           "Panel trial user cap" if en
+           else "سقف کاربر تست پنل",
+           settings["panel_trial_max_users"],
+           "Panel sales cap (0=unlimited)" if en
+           else "سقف فروش پنل (۰=نامحدود)",
+           settings["panel_sales_cap"],
+           "Panel price per user / month (0=fixed plan price)"
+           if en else
+           "قیمت پنل هر کاربر در ماه (۰=قیمت ثابت پلن)",
+           settings["panel_price_per_user_month"],
+           "3-month discount %" if en else "تخفیف ۳ ماهه ٪",
+           settings["panel_discount_3m"],
+           "6-month discount %" if en else "تخفیف ۶ ماهه ٪",
+           settings["panel_discount_6m"],
+           "12-month discount %" if en else "تخفیف ۱۲ ماهه ٪",
+           settings["panel_discount_12m"],
+           "Quantity discount from (users)" if en
+           else "تخفیف تعداد از (کاربر)",
+           settings["panel_qty_threshold"],
+           "Quantity discount %" if en else "تخفیف تعداد ٪",
+           settings["panel_qty_discount"],
+           " checked" if settings["panel_invite_required"]
+           else "",
+           "Panel purchase needs an invite code" if en
+           else "خرید پنل کد دعوت بخواهد",
            "Card number (blank = bot card)" if en else
            "شماره کارت (خالی = کارت ربات)",
            esc(grouped_card(settings["card_number"])),
@@ -3915,6 +4702,25 @@ def handle_admin_sales(app, req, conn):
            settings["referral_percent"],
            _gateways_html(lang, settings.get("gateways") or {}),
            "Save" if en else "ذخیره")
+        + _invite_codes_html(conn, lang, csrf)
+        + ('<div class="card"><h2>%s</h2>'
+           '<form method="post" action="/admin/sales">%s'
+           '<input type="hidden" name="broadcast_form" value="1">'
+           '<label>%s</label><select name="audience">'
+           '<option value="dns">%s</option>'
+           '<option value="panel">%s</option></select>'
+           '<label>%s</label><textarea name="broadcast_text" '
+           'rows="3" maxlength="3000"></textarea>'
+           '<div class="form-foot"><button class="btn" '
+           'type="submit">%s</button></div></form></div>'
+           % ("Broadcast" if en else "پیام همگانی",
+              master.csrf_field(csrf),
+              "Audience" if en else "گیرنده‌ها",
+              "Subscription buyers" if en
+              else "خریدارهای اشتراک",
+              "Resellers" if en else "نماینده‌ها",
+              "Message" if en else "متن پیام",
+              "Send" if en else "ارسال"))
         + _wallet_html(conn, lang, MAIN, "/admin/sales", csrf)
         + _tickets_html(conn, lang, MAIN)
         + _discounts_html(conn, lang, MAIN, "/admin/sales", csrf)
@@ -3922,7 +4728,7 @@ def handle_admin_sales(app, req, conn):
         + _orders_html(app, conn, lang, MAIN, "/admin/sales", csrf,
                        req))
     return master.respond(req, 200, master.page(
-        req, "DNS sales" if en else "فروش DNS", body,
+        req, "Bot web panel" if en else "پنل تحت وب ربات", body,
         authed=True, csrf=csrf))
 
 
@@ -3934,6 +4740,13 @@ def handle_reseller_sales(app, req, conn, reseller):
         form = req.form
         if form.get("wallet_form"):
             handle_wallet_adjust(app, conn, reseller["id"], form)
+            return master.redirect(
+                req, "/reseller/sales?msg=sales_saved")
+        if form.get("broadcast_form"):
+            broadcast(app, conn, reseller["id"], "dns",
+                      (form.get("broadcast_text") or "")[:3000],
+                      transport=app.telegram_transport())
+            conn.commit()
             return master.redirect(
                 req, "/reseller/sales?msg=sales_saved")
         card = re.sub(r"\D", "", form.get("card_number") or "")
@@ -3961,7 +4774,8 @@ def handle_reseller_sales(app, req, conn, reseller):
             "bot_support=?,bot_welcome=?,bot_rules=?,bot_faq=?,"
             "bot_admin_telegram_id=?,bot_trial_days=?,"
             "bot_trial_plan=?,bot_gateways_enc=?,"
-            "bot_referral_percent=?,bot_banner=?,updated_at=? "
+            "bot_referral_percent=?,bot_banner=?,bot_pause_dns=?,"
+            "updated_at=? "
             "WHERE id=?",
             (1 if form.get("enabled") else 0, bot_username,
              master.encrypt_secret(app, new_token) if new_token
@@ -4023,7 +4837,7 @@ def handle_reseller_sales(app, req, conn, reseller):
         _sales_flash(req, lang)
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div></div>'
-        % ("My sales bot" if en else "ربات فروش من",
+        % ("Bot web panel" if en else "پنل تحت وب ربات",
            "Your own bot sells DNS to your users only; orders and "
            "revenue are yours." if en else
            "ربات شما فقط به کاربران خودتان DNS می‌فروشد؛ سفارش و "
@@ -4040,6 +4854,8 @@ def handle_reseller_sales(app, req, conn, reseller):
         '<form method="post" action="/reseller/sales">%s'
         '<label class="check"><input type="checkbox" name="enabled" '
         'value="1"%s><span>%s</span></label>'
+        '<label class="check"><input type="checkbox" '
+        'name="pause_dns" value="1"%s><span>%s</span></label>'
         '<div class="grid2"><div><label>%s</label>'
         '<input type="text" name="bot_username" dir="ltr" '
         'value="%s"></div>'
@@ -4082,6 +4898,9 @@ def handle_reseller_sales(app, req, conn, reseller):
            " checked" if reseller["bot_enabled"] else "",
            "Bot enabled (webhook registers automatically)" if en
            else "ربات فعال باشد (اتصال تلگرام خودکار ثبت می‌شود)",
+           " checked" if settings["pause_dns"] else "",
+           "Maintenance: pause subscription sales" if en
+           else "تعمیرات: توقف فروش اشتراک",
            "Bot username" if en else "یوزرنیم ربات",
            esc(settings["bot_username"]),
            "Bot token" if en else "توکن ربات",
@@ -4116,6 +4935,18 @@ def handle_reseller_sales(app, req, conn, reseller):
            "پرداخت کارت‌به‌کارت با تأیید دستی شماست و تحویل "
            "خودکار انجام می‌شود. نام/شماره خریدار گرفته نمی‌شود.",
            "Save & connect" if en else "ذخیره و اتصال")
+        + ('<div class="card"><h2>%s</h2>'
+           '<form method="post" action="/reseller/sales">%s'
+           '<input type="hidden" name="broadcast_form" value="1">'
+           '<label>%s</label><textarea name="broadcast_text" '
+           'rows="3" maxlength="3000"></textarea>'
+           '<div class="form-foot"><button class="btn" '
+           'type="submit">%s</button></div></form></div>'
+           % ("Broadcast to my buyers" if en
+              else "پیام همگانی به خریدارهای من",
+              master.csrf_field(csrf),
+              "Message" if en else "متن پیام",
+              "Send" if en else "ارسال"))
         + _wallet_html(conn, lang, reseller["id"],
                        "/reseller/sales", csrf)
         + _tickets_html(conn, lang, reseller["id"])
@@ -4126,5 +4957,6 @@ def handle_reseller_sales(app, req, conn, reseller):
         + _orders_html(app, conn, lang, reseller["id"],
                        "/reseller/sales", csrf, req))
     return master.respond(req, 200, master.reseller_page(
-        req, reseller, "Sales bot" if en else "ربات فروش", body,
+        req, reseller, "Bot web panel" if en else
+        "پنل تحت وب ربات", body,
         csrf=csrf))

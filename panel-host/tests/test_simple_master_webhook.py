@@ -57,7 +57,7 @@ class SimpleMasterWebhookTest(unittest.TestCase):
         resp = self.client.get("/admin/dashboard")
         self.assertEqual(resp["status"], 200)
         for label in ("داشبورد", "نودها", "کاربران", "نماینده‌ها",
-                      "فروش DNS", "تنظیمات"):
+                      "پنل تحت وب ربات", "تنظیمات"):
             self.assertIn(label, resp["body"])
         self.assertNotIn("/admin/retired-model", resp["body"])
         self.assertNotIn("/admin/orders", resp["body"])
