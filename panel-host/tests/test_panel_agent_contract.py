@@ -196,7 +196,14 @@ class PanelAgentContractTest(unittest.TestCase):
         self.assertEqual(client["name"], "alice")
         self.assertEqual(client["allowed_ips"], ["203.0.113.10"])
         self.assertEqual(client["profile_plan"], "gaming")
-        self.assertEqual(len(client["custom_policies"]), 17)
+        # 17 gaming categories + the per-user download policy
+        # (download setting defaults open; it is not a plan rule).
+        self.assertEqual(len(client["custom_policies"]), 18)
+        self.assertIn("enable_downloads", client["custom_policies"])
+        self.assertIs(client["download_enabled"], True)
+        self.assertNotIn(
+            "enable_downloads",
+            config["plan_definitions"]["gaming"])
         self.assertEqual(client["traffic_limit_gb"], 10.0)
         self.assertTrue(client["enabled"])
         # Plan catalog and editable rule definitions are synced.

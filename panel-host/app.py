@@ -92,9 +92,13 @@ PLAN_EN = {
 }
 # Plan rule definitions synced to nodes. Keys mirror the Go matcher's
 # gaming preset catalogue (17 categories); the always-locked
-# categories (platforms_extra, ai, dev403, downloads, adblock,
-# familysafe) and the retired social/streaming categories are
-# deliberately absent so they can never be enabled from the panel.
+# categories (platforms_extra, ai, dev403, adblock, familysafe) and
+# the retired social/streaming categories are deliberately absent so
+# they can never be enabled from the panel. Game downloads/updates
+# are not a plan category either: they are a per-user advanced
+# setting (node_users.download_enabled, default open) synced per
+# client as download_enabled + the enable_downloads client policy,
+# so one user's choice never changes another user's routing.
 PLAN_POLICY_CATALOG = (
     ("enable_riot", "Riot / Valorant", "Riot / Valorant"),
     ("enable_epic", "Epic / Fortnite", "Epic / Fortnite"),
@@ -515,6 +519,25 @@ def get_plan_definitions(conn):
             get_setting(conn, "plan_rules_json", "") or None)
     except Exception:
         return {p: list(v) for p, v in DEFAULT_PLAN_DEFINITIONS.items()}
+
+
+def user_download_enabled(user):
+    """Per-user download routing flag; default open.
+
+    Missing/NULL/empty (legacy rows, sample dicts, old backups)
+    means open. Only an explicit 0/false/off/no means closed, so a
+    partial record can never silently close a user's downloads.
+    """
+    try:
+        raw = user["download_enabled"]
+    except Exception:
+        return True
+    if raw is None or raw == "":
+        return True
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in (
+        "0", "false", "off", "no")
 
 
 def plan_labels(allowed, lang="fa"):
@@ -1102,6 +1125,10 @@ CREATE TABLE IF NOT EXISTS node_users (
     max_clients INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER,
     enabled INTEGER NOT NULL DEFAULT 1,
+    -- Per-user game download/update routing: 1 = open (download
+    -- domains go through the service), 0 = closed (direct).
+    -- Default open for every creation path and legacy rows.
+    download_enabled INTEGER NOT NULL DEFAULT 1,
     -- Owning reseller; NULL/'' = created directly by the admin.
     reseller_id TEXT NOT NULL DEFAULT '',
     sub_token_hash TEXT NOT NULL DEFAULT '',
@@ -1229,6 +1256,7 @@ CREATE TABLE IF NOT EXISTS sales_offers (
     price INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     sort INTEGER NOT NULL DEFAULT 0,
+    stock_limit INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1311,6 +1339,7 @@ CREATE TABLE IF NOT EXISTS sales_discounts (
     amount INTEGER NOT NULL DEFAULT 0,
     max_uses INTEGER NOT NULL DEFAULT 0,
     used_count INTEGER NOT NULL DEFAULT 0,
+    starts_at INTEGER,
     expires_at INTEGER,
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
@@ -1342,7 +1371,41 @@ CREATE TABLE IF NOT EXISTS sales_tickets (
     has_photo INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'open',
     created_at INTEGER NOT NULL,
-    answered_at INTEGER
+    answered_at INTEGER,
+    answered_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sales_bot_config (
+    scope TEXT PRIMARY KEY,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sales_bot_admins (
+    scope TEXT NOT NULL,
+    telegram_user_id TEXT NOT NULL,
+    added_by TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(scope, telegram_user_id)
+);
+CREATE TABLE IF NOT EXISTS sales_admin_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sales_admin_log_scope
+    ON sales_admin_log(scope, created_at);
+CREATE TABLE IF NOT EXISTS sales_scheduled_broadcasts (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    audience TEXT NOT NULL DEFAULT 'dns',
+    text TEXT NOT NULL,
+    send_at INTEGER NOT NULL,
+    sent_at INTEGER,
+    sent_count INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sales_tickets_scope
     ON sales_tickets(scope, status, created_at);
@@ -1556,6 +1619,8 @@ CURRENT_TABLES = {
     "sales_bot_users", "sales_bot_sessions", "dns_trial_claims",
     "sales_reminders", "sales_discounts",
     "sales_wallet_tx", "sales_tickets", "sales_invite_codes",
+    "sales_bot_config", "sales_bot_admins", "sales_admin_log",
+    "sales_scheduled_broadcasts",
 }
 
 
@@ -1633,6 +1698,8 @@ def migrate_db(conn):
             "AND approval_status='awaiting_join'")
     user_cols = {row[1] for row in
                  conn.execute("PRAGMA table_info(node_users)").fetchall()}
+    download_column_missing = bool(user_cols) and \
+        "download_enabled" not in user_cols
     if user_cols and "reseller_id" not in user_cols:
         conn.execute("ALTER TABLE node_users ADD COLUMN reseller_id "
                      "TEXT NOT NULL DEFAULT ''")
@@ -1692,13 +1759,23 @@ def migrate_db(conn):
             ("sales_bot_users", (
                 ("balance", "INTEGER NOT NULL DEFAULT 0"),
                 ("referrer_id", "TEXT NOT NULL DEFAULT ''"))),
+            ("sales_discounts", (
+                ("starts_at", "INTEGER"),)),
+            ("sales_offers", (
+                ("stock_limit", "INTEGER NOT NULL DEFAULT 0"),)),
+            ("sales_tickets", (
+                ("answered_by", "TEXT NOT NULL DEFAULT ''"),)),
             ("node_users", (
                 ("sub_token_hash", "TEXT NOT NULL DEFAULT ''"),
                 ("sub_token_enc", "TEXT NOT NULL DEFAULT ''"),
                 ("reg_password_hash", "TEXT NOT NULL DEFAULT ''"),
                 ("reg_password_enc", "TEXT NOT NULL DEFAULT ''"),
                 ("telegram_user_id", "TEXT NOT NULL DEFAULT ''"),
-                ("source", "TEXT NOT NULL DEFAULT 'panel'")))):
+                ("source", "TEXT NOT NULL DEFAULT 'panel'"),
+                # Legacy users migrate to download-open (the new
+                # default); only an explicit 0 stays closed.
+                ("download_enabled",
+                 "INTEGER NOT NULL DEFAULT 1")))):
         cols = {row[1] for row in conn.execute(
             "PRAGMA table_info(%s)" % table).fetchall()}
         for name, definition in columns:
@@ -1711,6 +1788,22 @@ def migrate_db(conn):
                  "ON gateways(owner_reseller_id)")
     conn.execute("UPDATE resellers SET node_mode='master' "
                  "WHERE node_mode NOT IN ('master','own')")
+    # Normalise any legacy/partial download flag: missing or
+    # non-zero means open, only an explicit 0 means closed.
+    conn.execute(
+        "UPDATE node_users SET download_enabled="
+        "CASE WHEN download_enabled=0 THEN 0 ELSE 1 END")
+    if download_column_missing:
+        # Legacy users just became download-open: force every node
+        # to pull a fresh snapshot (a same-version snapshot is
+        # ignored by the agent, so without this bump the new
+        # default would not reach nodes until an unrelated edit).
+        gateway_cols_now = {row[1] for row in conn.execute(
+            "PRAGMA table_info(gateways)").fetchall()}
+        if "config_version" in gateway_cols_now:
+            conn.execute(
+                "UPDATE gateways "
+                "SET config_version=config_version+1")
     upd_cols = {row[1] for row in conn.execute(
         "PRAGMA table_info(telegram_updates)").fetchall()}
     if upd_cols and "scope" not in upd_cols:
@@ -3280,6 +3373,8 @@ BACKUP_TABLES = (
     "trial_identities", "sales_offers", "sales_orders",
     "dns_trial_claims", "sales_discounts",
     "sales_wallet_tx", "sales_bot_users", "sales_tickets",
+    "sales_invite_codes", "sales_bot_config", "sales_bot_admins",
+    "sales_scheduled_broadcasts",
 )
 BACKUP_SECRET_COLUMNS = {
     "gateways": ("credential_hash", "provisional_credential_hash",
@@ -3370,6 +3465,11 @@ def restore_central_backup(app, conn, data):
             if isinstance(item.get("allowed_plans"), list):
                 item["allowed_plans"] = json.dumps(
                     item["allowed_plans"])
+            if table == "node_users":
+                # Old backups have no download flag: open by
+                # default. A present flag is normalised to 0/1.
+                item["download_enabled"] = (
+                    1 if user_download_enabled(item) else 0)
             if table == "resellers" and not item.get("password_hash"):
                 item["password_hash"] = "!reset-required"
             if table == "gateways" \
@@ -3389,6 +3489,14 @@ def restore_central_backup(app, conn, data):
 
     for table in BACKUP_TABLES:
         restore_table(table, data.get(table))
+    # Restored users/nodes may differ from what nodes last applied
+    # (including download flags from an older backup): force a
+    # fresh snapshot on the next heartbeat.
+    gateway_cols = {row[1] for row in conn.execute(
+        "PRAGMA table_info(gateways)").fetchall()}
+    if "config_version" in gateway_cols:
+        conn.execute(
+            "UPDATE gateways SET config_version=config_version+1")
     settings = data.get("settings") or {}
     allowed = set(SAFE_SETTING_KEYS) | set(BACKUP_SECRET_SETTING_KEYS)
     restored_settings = 0
@@ -3554,6 +3662,10 @@ def _sales_periodic(app, conn, transport=None):
         sent = dns_sales.process_sales_reminders(
             app, conn, transport=transport)
         dns_sales.process_daily_report(
+            app, conn, transport=transport)
+        dns_sales.process_scheduled_broadcasts(
+            app, conn, transport=transport)
+        dns_sales.check_panel_cap_alert(
             app, conn, transport=transport)
         dns_sales.maybe_sync_reseller_webhooks(app, conn)
         return sent
@@ -6013,11 +6125,15 @@ def handle_system(app, req, conn):
            "قوانین پلن‌ها (همگام به نودها)",
            csrf_field(csrf), plan_sections,
            "Categories per plan are synced to every node on its next "
-           "heartbeat. Downloads, AI, dev403, GeForce NOW, adblock and "
-           "family-safe stay locked in every plan." if en else
+           "heartbeat. AI, dev403, GeForce NOW, adblock and "
+           "family-safe stay locked in every plan. Game downloads "
+           "and updates are a per-user advanced setting (open by "
+           "default), not a plan category." if en else
            "دسته‌های هر پلن در اتصال خودکار بعدی به همه نودها همگام "
-           "می‌شود. دانلود، AI، dev403، GeForce NOW، ادبلاک و "
-           "FamilySafe در همه پلن‌ها قفل می‌مانند.",
+           "می‌شود. AI، dev403، GeForce NOW، ادبلاک و "
+           "FamilySafe در همه پلن‌ها قفل می‌مانند. دانلود و آپدیت "
+           "بازی تنظیم پیشرفتهٔ هر کاربر است (پیش‌فرض باز)، نه "
+           "دستهٔ پلن.",
            "Save plan rules" if en else "ذخیره قوانین پلن‌ها"))
     exports = (
         '<details class="advanced"><summary>%s</summary>%s'
@@ -6749,6 +6865,7 @@ def _assigned_user_config(user, node, gateway_enabled, now,
         "expires_at": int(user["expires_at"])
         if user["expires_at"] else None,
         "enabled": bool(user["enabled"]),
+        "download_enabled": user_download_enabled(user),
         "status": status,
         "reseller_id": user["reseller_id"] or None,
         "effective_enabled": bool(
@@ -6825,14 +6942,28 @@ def gateway_config(conn, gateway, now=None):
                     user["registered_ip"])
                 cap = int(user["max_clients"] or 0)
                 allowed_ips = allowed_ips[:cap if cap > 1 else 1]
+                # Per-user download routing: open adds the
+                # enable_downloads client policy (the node lifts
+                # its download veto for this client only, so game
+                # download/update domains are proxied under their
+                # game category); closed omits it and those domains
+                # go direct. download_enabled is the explicit
+                # authoritative flag for newer nodes. It is never
+                # part of plan_definitions, so it cannot leak to
+                # other users through the plan rules.
+                download_enabled = bool(user["download_enabled"])
+                custom_policies = list(
+                    plan_definitions.get("gaming", []))
+                if download_enabled:
+                    custom_policies.append("enable_downloads")
                 clients.append({
                     "id": user["user_id"],
                     "name": user["username"],
                     "allowed_ips": allowed_ips,
                     "profile_plan": normalize_plan(user["plan"])
                     or "gaming",
-                    "custom_policies": list(
-                        plan_definitions.get("gaming", [])),
+                    "custom_policies": custom_policies,
+                    "download_enabled": download_enabled,
                     "max_clients": cap,
                     "traffic_limit_gb": (
                         user["traffic_cap_bytes"] / float(1024 ** 3)
@@ -7316,6 +7447,9 @@ def handle_nodes(app, req, conn):
                            if cap_gb else "0",
                            "max_clients": user["max_clients"] or 0,
                            "expires_at_input": expires_value,
+                           "download_enabled": (
+                               1 if user_download_enabled(user)
+                               else 0),
                        }),
                        _reg_password_note(
                            app, conn, user, lang,
@@ -8177,6 +8311,34 @@ def _user_form_fields(lang, values=None, allowed_plans=None):
                "link with the registration password." if en else
                "کاربر خودش از لینک اشتراک با رمز ثبت، IP را ثبت یا "
                "عوض می‌کند."))
+    # Advanced settings: per-user game download/update routing.
+    # Default (and a missing value) is open; only an explicit
+    # closed value selects direct.
+    download_open = user_download_enabled(v)
+    advanced_html = (
+        '<details class="advanced"><summary>%s</summary>'
+        '<div><label>%s</label>'
+        '<select name="download_enabled">'
+        '<option value="1"%s>%s</option>'
+        '<option value="0"%s>%s</option>'
+        '</select></div>'
+        '<p class="muted small">%s</p></details>'
+        % ("Advanced settings" if en else "تنظیمات پیشرفته",
+           "Game downloads and updates" if en else
+           "دانلود و آپدیت بازی",
+           " selected" if download_open else "",
+           "Open — game downloads/updates go through the service"
+           if en else
+           "باز — دانلود/آپدیت بازی از مسیر سرویس رد شود",
+           "" if download_open else " selected",
+           "Closed — game downloads/updates go direct" if en else
+           "بسته — دانلود/آپدیت بازی مستقیم برود",
+           "Open by default. Closed sends only the game "
+           "download/update domains direct; the rest of the game "
+           "stays as before." if en else
+           "پیش‌فرض باز است. بسته یعنی فقط دامنه‌های دانلود و "
+           "آپدیت بازی مستقیم می‌روند و بقیهٔ بازی مثل قبل "
+           "می‌ماند."))
     return (
         '<div class="grid2">'
         '<div><label>%s</label>'
@@ -8199,6 +8361,7 @@ def _user_form_fields(lang, values=None, allowed_plans=None):
         '<div><label>%s</label>'
         '<input type="datetime-local" name="expires_at_input" value="%s">'
         '</div></div>'
+        '%s'
         '<p class="muted small">%s</p>'
         % ("Customer" if en else "مشتری", val("customer"),
            "Username" if en else "نام کاربری", val("username"),
@@ -8211,13 +8374,15 @@ def _user_form_fields(lang, values=None, allowed_plans=None):
            "Expiry (Tehran time, empty = none)" if en else
            "انقضا (به وقت تهران، خالی = بدون انقضا)",
            val("expires_at_input"),
+           advanced_html,
            "Disable/expire/delete applies in the next config the "
            "gateway pulls." if en else
            "غیرفعال/منقضی/حذف در تنظیمات بعدی که سرور نود می‌گیرد "
            "اعمال می‌شود."))
 
 
-def parse_node_user_form(req, existing_registered_ip=""):
+def parse_node_user_form(req, existing_registered_ip="",
+                         existing_download_enabled=1):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     form = req.form
@@ -8258,11 +8423,29 @@ def parse_node_user_form(req, existing_registered_ip=""):
     except ValueError:
         return None, ("Expiry date is not valid." if en else
                       "تاریخ انقضا معتبر نیست.")
+    # Advanced download setting. Absent/empty keeps the existing
+    # value (open on create, the user's current choice on edit, so
+    # an older form can never silently flip it); only an explicit
+    # open/closed value changes it.
+    raw_download = form.get("download_enabled")
+    if raw_download is None or str(raw_download).strip() == "":
+        download_enabled = 1 if user_download_enabled(
+            {"download_enabled": existing_download_enabled}) else 0
+    elif str(raw_download).strip().lower() in (
+            "1", "true", "on", "yes", "open"):
+        download_enabled = 1
+    elif str(raw_download).strip().lower() in (
+            "0", "false", "off", "no", "closed"):
+        download_enabled = 0
+    else:
+        return None, ("Download setting is not valid." if en else
+                      "تنظیم دانلود معتبر نیست.")
     return {
         "customer": customer, "username": username, "plan": plan,
         "registered_ip": registered_ip,
         "traffic_cap_bytes": int(cap_gb * 1024 ** 3),
         "max_clients": max_clients, "expires_at": expires_at,
+        "download_enabled": download_enabled,
     }, None
 
 
@@ -8301,11 +8484,13 @@ def handle_node_user_create(app, req, conn):
         conn.execute(
             "INSERT INTO node_users(id,node_id,customer,username,plan,"
             "registered_ip,traffic_cap_bytes,max_clients,expires_at,"
-            "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "download_enabled,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_user_id, node["id"], values["customer"],
              values["username"], values["plan"],
              values["registered_ip"], values["traffic_cap_bytes"],
-             values["max_clients"], values["expires_at"], now, now))
+             values["max_clients"], values["expires_at"],
+             values["download_enabled"], now, now))
     except sqlite3.IntegrityError:
         conn.rollback()
         return fail( "This username already exists on the logical node."
@@ -8334,18 +8519,21 @@ def handle_node_user_action(app, req, conn, user_id, action):
     now = app.now()
     if action == "edit":
         values, error = parse_node_user_form(
-            req, existing_registered_ip=user["registered_ip"])
+            req, existing_registered_ip=user["registered_ip"],
+            existing_download_enabled=(
+                1 if user_download_enabled(user) else 0))
         if error:
             return _nodes_error(req, error)
         try:
             conn.execute(
                 "UPDATE node_users SET customer=?,username=?,plan=?,"
                 "registered_ip=?,traffic_cap_bytes=?,max_clients=?,"
-                "expires_at=?,updated_at=? WHERE id=?",
+                "expires_at=?,download_enabled=?,updated_at=? "
+                "WHERE id=?",
                 (values["customer"], values["username"], values["plan"],
                  values["registered_ip"], values["traffic_cap_bytes"],
-                 values["max_clients"], values["expires_at"], now,
-                 user_id))
+                 values["max_clients"], values["expires_at"],
+                 values["download_enabled"], now, user_id))
         except sqlite3.IntegrityError:
             conn.rollback()
             return _nodes_error(
@@ -9222,6 +9410,11 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
                      (reseller_id,))
         conn.execute("DELETE FROM sales_bot_sessions WHERE scope=?",
                      (reseller_id,))
+        for _tbl in ("sales_bot_config", "sales_bot_admins",
+                     "sales_admin_log",
+                     "sales_scheduled_broadcasts"):
+            conn.execute("DELETE FROM %s WHERE scope=?" % _tbl,
+                         (reseller_id,))
         conn.execute("DELETE FROM dns_trial_claims WHERE scope=?",
                      (reseller_id,))
         conn.execute("DELETE FROM sales_reminders WHERE owner=?",
@@ -9324,17 +9517,23 @@ def handle_admin_users(app, req, conn):
     now = app.now()
     csrf = req.csrf_token()
     query = (req.query.get("q") or "").strip()
+    # Admin users section lists every user: the admin's own and
+    # every reseller's, with no owner filter. LEFT JOINs keep a
+    # user visible even if its node/gateway row is gone.
     rows_data = conn.execute(
         "SELECT u.*, n.name AS node_name, n.tenant_id, "
-        "g.name AS gateway_name, r.username AS reseller_username "
-        "FROM node_users u JOIN nodes n ON n.id=u.node_id "
-        "JOIN gateways g ON g.id=n.gateway_id "
+        "g.name AS gateway_name, r.username AS reseller_username, "
+        "r.name AS reseller_name "
+        "FROM node_users u LEFT JOIN nodes n ON n.id=u.node_id "
+        "LEFT JOIN gateways g ON g.id=n.gateway_id "
         "LEFT JOIN resellers r ON r.id=u.reseller_id "
         "ORDER BY u.rowid").fetchall()
     if query:
         rows_data = [u for u in rows_data
-                     if query.lower() in (u["username"] + " "
-                                          + u["customer"]).lower()]
+                     if query.lower() in (
+                         u["username"] + " " + u["customer"] + " "
+                         + (u["reseller_username"] or "") + " "
+                         + (u["reseller_name"] or "")).lower()]
     rows = []
     modals = []
     counts = {"active": 0, "disabled": 0, "expired": 0}
@@ -9371,9 +9570,28 @@ def handle_admin_users(app, req, conn):
             confirm=("Delete this user?" if en else
                      "این کاربر حذف شود؟"),
             confirm_ok="Delete" if en else "حذف"))
+        # Creator label beside the user: reseller-created users
+        # say so in plain words; admin-created users carry no
+        # reseller label at all.
+        if user["reseller_id"]:
+            reseller_display = (
+                (user["reseller_name"] or "").strip()
+                or user["reseller_username"]
+                or str(user["reseller_id"])[:8])
+            creator_label = (
+                "Reseller %s created this user" % reseller_display
+                if en else
+                "%s نماینده این کاربر را ساخته است"
+                % reseller_display)
+            creator_html = ('<span class="sub">%s</span>'
+                            % esc(creator_label))
+            owner_label = reseller_display
+        else:
+            creator_html = ""
+            owner_label = "Admin" if en else "مدیر"
         rows.append(
             '<tr><td data-label="%s"><b>%s</b>'
-            '<span class="sub">%s</span></td>'
+            '<span class="sub">%s</span>%s</td>'
             '<td data-label="%s">%s<span class="sub">%s · %s</span></td>'
             '<td data-label="%s">%s</td>'
             '<td data-label="%s">%s</td>'
@@ -9385,11 +9603,13 @@ def handle_admin_users(app, req, conn):
             '<td class="actions-cell">%s</td></tr>'
             % ("User / customer" if en else "کاربر / مشتری",
                esc(user["username"]), esc(user["customer"] or "—"),
-               "Node" if en else "نود", esc(user["node_name"]),
-               esc(user["gateway_name"]), esc(user["tenant_id"]),
-               "Owner" if en else "مالک",
-               esc(user["reseller_username"] or
-                   ("admin" if en else "مدیر")),
+               creator_html,
+               "Node" if en else "نود",
+               esc(user["node_name"] or "—"),
+               esc(user["gateway_name"] or "—"),
+               esc(user["tenant_id"] or "—"),
+               "Created by" if en else "ساخته‌شده توسط",
+               esc(owner_label),
                "Plan" if en else "پلن",
                esc(plan_label(user["plan"], lang)),
                "Registered IP" if en else "IP ثبت‌شده",
@@ -9424,7 +9644,9 @@ def handle_admin_users(app, req, conn):
                    "registered_ip": user["registered_ip"],
                    "traffic_cap_gb": ("%g" % cap_gb) if cap_gb else "0",
                    "max_clients": user["max_clients"] or 0,
-                   "expires_at_input": expires_value}),
+                   "expires_at_input": expires_value,
+                   "download_enabled": (
+                       1 if user_download_enabled(user) else 0)}),
                _reg_password_note(app, conn, user, lang,
                    "/admin/nodes/users/%s/regen-reg-password" % uid),
                "Cancel" if en else "لغو", "Save" if en else "ذخیره"),
@@ -9482,7 +9704,8 @@ def handle_admin_users(app, req, conn):
             '<th>%s</th><th>%s</th><th>%s</th><th></th></tr></thead>'
             '<tbody>%s</tbody></table></div>'
             % ("User / customer" if en else "کاربر / مشتری",
-               "Node" if en else "نود", "Owner" if en else "مالک",
+               "Node" if en else "نود",
+               "Created by" if en else "ساخته‌شده توسط",
                "Plan" if en else "پلن",
                "Registered IP" if en else "IP ثبت‌شده",
                "Usage / cap" if en else "مصرف / سقف",
@@ -10354,7 +10577,9 @@ def handle_reseller_users(app, req, conn, reseller):
                    "registered_ip": user["registered_ip"],
                    "traffic_cap_gb": ("%g" % cap_gb) if cap_gb else "0",
                    "max_clients": user["max_clients"] or 0,
-                   "expires_at_input": expires_value}),
+                   "expires_at_input": expires_value,
+                   "download_enabled": (
+                       1 if user_download_enabled(user) else 0)}),
                _reg_password_note(app, conn, user, lang,
                    "/reseller/users/%s/regen-reg-password" % uid),
                "Cancel" if en else "لغو", "Save" if en else "ذخیره"),
@@ -10431,13 +10656,13 @@ def handle_reseller_user_create(app, req, conn, reseller):
         conn.execute(
             "INSERT INTO node_users(id,node_id,customer,username,plan,"
             "registered_ip,traffic_cap_bytes,max_clients,expires_at,"
-            "reseller_id,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "download_enabled,reseller_id,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_user_id, node_id, values["customer"],
              values["username"], values["plan"],
              values["registered_ip"], values["traffic_cap_bytes"],
              values["max_clients"], values["expires_at"],
-             reseller["id"], now, now))
+             values["download_enabled"], reseller["id"], now, now))
     except sqlite3.IntegrityError:
         conn.rollback()
         return _reseller_user_error(
@@ -10467,7 +10692,9 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
     now = app.now()
     if action == "edit":
         values, error = parse_node_user_form(
-            req, existing_registered_ip=user["registered_ip"])
+            req, existing_registered_ip=user["registered_ip"],
+            existing_download_enabled=(
+                1 if user_download_enabled(user) else 0))
         if error:
             return _reseller_user_error(req, reseller, error)
         error = _reseller_check_user_values(
@@ -10479,10 +10706,12 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
             conn.execute(
                 "UPDATE node_users SET customer=?,username=?,plan=?,"
                 "registered_ip=?,traffic_cap_bytes=?,max_clients=?,"
-                "expires_at=?,updated_at=? WHERE id=? AND reseller_id=?",
+                "expires_at=?,download_enabled=?,updated_at=? "
+                "WHERE id=? AND reseller_id=?",
                 (values["customer"], values["username"], values["plan"],
                  values["registered_ip"], values["traffic_cap_bytes"],
-                 values["max_clients"], values["expires_at"], now,
+                 values["max_clients"], values["expires_at"],
+                 values["download_enabled"], now,
                  user_id, reseller["id"]))
         except sqlite3.IntegrityError:
             conn.rollback()
@@ -14248,6 +14477,13 @@ def dispatch(app, req):
                 import dns_sales
                 return dns_sales.handle_reseller_sales(
                     app, req, conn, reseller)
+            if path in ("/reseller/sales/export.csv",
+                        "/reseller/sales/backup.json") \
+                    and method == "GET":
+                import dns_sales
+                return dns_sales.handle_sales_download(
+                    app, req, conn, reseller["id"],
+                    "csv" if path.endswith(".csv") else "backup")
             if path == "/reseller/sales/offers/new" \
                     and method == "POST":
                 import dns_sales
@@ -14372,6 +14608,13 @@ def dispatch(app, req):
             if path == "/admin/sales":
                 import dns_sales
                 return dns_sales.handle_admin_sales(app, req, conn)
+            if path in ("/admin/sales/export.csv",
+                        "/admin/sales/backup.json") \
+                    and method == "GET":
+                import dns_sales
+                return dns_sales.handle_sales_download(
+                    app, req, conn, "main",
+                    "csv" if path.endswith(".csv") else "backup")
             if path == "/admin/sales/offers/new" \
                     and method == "POST":
                 import dns_sales

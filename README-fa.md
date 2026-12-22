@@ -32,6 +32,9 @@
   <a href="#-معماری">🏗️ معماری</a> ·
   <a href="#-پرسش‌های-پرتکرار">❓ پرسش‌ها</a> ·
   <a href="docs/QUICKSTART-FA.md">📘 راهنمای سریع</a> ·
+  <a href="docs/RMD-PANEL-Host-Guide-fa.pdf">📕 آموزش هاست (PDF)</a> ·
+  <a href="docs/RMD-PANEL-Server-Guide-fa.pdf">📗 آموزش سرور (PDF)</a> ·
+  <a href="docs/RMD-NODE-Installer-Guide-fa.pdf">📙 آموزش نصاب نود (PDF)</a> ·
   <a href="docs/RMD-PANEL-Quickstart-fa.mp4">🎬 ویدیو</a> ·
   <a href="https://github.com/RMDxRambod/RMD-Panel/releases">📦 ریلیزها</a>
 </p>
