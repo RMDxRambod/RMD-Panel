@@ -86,12 +86,12 @@ class DnsSalesTest(unittest.TestCase):
         conn.execute(
             "INSERT INTO nodes(id,gateway_id,tenant_id,name,enabled,"
             "plan,created_at,updated_at) VALUES('node1','gw1',"
-            "'tenant-a','Node A',1,'combined',?,?)", (now, now))
+            "'tenant-a','Node A',1,'gaming',?,?)", (now, now))
         conn.commit()
         conn.close()
 
     def make_reseller(self, username="res1", max_users=0,
-                      plans='["gaming","social","combined"]'):
+                      plans='["gaming"]'):
         conn = self.conn()
         now = self.clock[0]
         rid = "res-" + username
@@ -109,7 +109,7 @@ class DnsSalesTest(unittest.TestCase):
         return rid
 
     def add_offer(self, owner, kind="dns", price=100000, months=1,
-                  days=0, plan="combined", cap_gb=50, max_users=0):
+                  days=0, plan="gaming", cap_gb=50, max_users=0):
         conn = self.conn()
         values, error = dns_sales.parse_offer_form({
             "title_fa": "پلن تست", "title_en": "Test plan",
@@ -118,7 +118,7 @@ class DnsSalesTest(unittest.TestCase):
             "duration_days": str(days),
             "traffic_cap_gb": str(cap_gb),
             "max_users": str(max_users), "enabled": "1",
-            "allowed_plans": "gaming,social,combined",
+            "allowed_plans": "gaming",
         }, owner, kind)
         self.assertIsNone(error)
         offer_id = dns_sales.save_offer(conn, values,
@@ -211,7 +211,7 @@ class DnsSalesTest(unittest.TestCase):
 
     def test_offer_form_persian_decimal_and_negative(self):
         values, error = dns_sales.parse_offer_form({
-            "plan": "combined", "price": "۱۰۰۰۰۰",
+            "plan": "gaming", "price": "۱۰۰۰۰۰",
             "duration_months": "۱", "duration_days": "۰",
             "traffic_cap_gb": "1.5", "max_clients": "۳",
             "enabled": "1"}, "main", "dns")
@@ -221,17 +221,17 @@ class DnsSalesTest(unittest.TestCase):
                          int(1.5 * dns_sales.GB))
         self.assertEqual(values["max_clients"], 3)
         values, error = dns_sales.parse_offer_form({
-            "plan": "combined", "price": "-5000",
+            "plan": "gaming", "price": "-5000",
             "duration_months": "1"}, "main", "dns")
         self.assertIsNotNone(error)
         values, error = dns_sales.parse_offer_form({
-            "plan": "combined", "price": "100000",
+            "plan": "gaming", "price": "100000",
             "duration_months": "1"}, "main", "dns")
         self.assertIsNone(error)
         self.assertEqual(values["max_clients"], 1)
         for bad in ("0", "-1", "1.5", "abc"):
             values, error = dns_sales.parse_offer_form({
-                "plan": "combined", "price": "100000",
+                "plan": "gaming", "price": "100000",
                 "duration_months": "1", "max_clients": bad},
                 "main", "dns")
             self.assertIsNone(values, bad)
@@ -457,7 +457,7 @@ class DnsSalesTest(unittest.TestCase):
         self.assertEqual(resp["status"], 200, resp["body"][:300])
         self.assertIn("Sales bot", resp["body"])
         resp = self.client.post_form("/reseller/sales/offers/new", {
-            "kind": "reseller", "title_fa": "x", "plan": "combined",
+            "kind": "reseller", "title_fa": "x", "plan": "gaming",
             "price": "1000", "duration_months": "1",
             "enabled": "1"})
         self.assertEqual(resp["status"], 302)

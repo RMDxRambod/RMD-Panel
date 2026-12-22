@@ -51,9 +51,10 @@ type RemoteConfig struct {
 	// Legacy single-tenant fields (used only when Tenants is empty).
 	Domain       string   `json:"domain,omitempty"`
 	AllowedPlans []string `json:"allowed_plans,omitempty"`
-	// PlanDefinitions is the panel-synced category set per plan
-	// (enable_* keys). Absent = built-in defaults; present replaces
-	// the default definition of each named plan.
+	// PlanDefinitions is the panel-synced gaming category set
+	// (enable_* keys). Absent = built-in defaults. Legacy
+	// social/combined definitions merge into gaming with social
+	// categories stripped.
 	PlanDefinitions map[string][]string `json:"plan_definitions,omitempty"`
 	AllowAll        bool                `json:"allow_all,omitempty"`
 	Rules           map[string]bool     `json:"rules,omitempty"`
@@ -71,7 +72,7 @@ type RemoteTenant struct {
 	// they serve the subscription portal on plain HTTP like Domain.
 	SNIDomains   []string `json:"sni_domains,omitempty"`
 	AllowedPlans []string `json:"allowed_plans,omitempty"`
-	// PlanDefinitions is the panel-synced category set per plan for
+	// PlanDefinitions is the panel-synced gaming category set for
 	// this tenant; absent = built-in defaults.
 	PlanDefinitions map[string][]string `json:"plan_definitions,omitempty"`
 	AllowAll        bool                `json:"allow_all,omitempty"`
@@ -245,7 +246,7 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 		}
 		plans := matcher.NormalizePlans(t.AllowedPlans)
 		if len(t.AllowedPlans) > 0 && len(plans) == 0 {
-			return nil, fmt.Errorf("tenant %s: allowed_plans %v contains no known plan (gaming, social, combined)", id, t.AllowedPlans)
+			return nil, fmt.Errorf("tenant %s: allowed_plans %v contains no known plan (gaming; legacy social/combined migrate to gaming)", id, t.AllowedPlans)
 		}
 		t.AllowedPlans = plans
 		if t.PlanDefinitions != nil {
@@ -258,6 +259,11 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 		for key := range t.Rules {
 			if _, known := matcher.PresetRuleKeys[key]; !known {
 				return nil, fmt.Errorf("tenant %s: unknown rule key %q", id, key)
+			}
+			if matcher.IsLockedPolicy(key) {
+				// Gaming-only: social/locked toggles from an old panel
+				// snapshot are forced off, never honoured.
+				t.Rules[key] = false
 			}
 		}
 		if err := validateDomains(id, "custom_blocked", t.CustomBlocked); err != nil {
@@ -324,10 +330,11 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			if strings.TrimSpace(c.ProfilePlan) != "" {
 				plan := matcher.NormalizePlan(c.ProfilePlan)
 				if plan == "" {
-					return nil, fmt.Errorf("tenant %s client %s: profile_plan %q is not gaming, social or combined", id, c.ID, c.ProfilePlan)
+					return nil, fmt.Errorf("tenant %s client %s: profile_plan %q is not gaming (legacy social/combined migrate to gaming)", id, c.ID, c.ProfilePlan)
 				}
 				c.ProfilePlan = plan
 			}
+			c.CustomPolicies = matcher.FilterClientPoliciesForPlan(matcher.PlanGaming, c.CustomPolicies)
 			if c.TrafficLimitGB < 0 {
 				return nil, fmt.Errorf("tenant %s client %s: traffic_limit_gb must not be negative", id, c.ID)
 			}

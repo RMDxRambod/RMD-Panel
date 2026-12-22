@@ -452,8 +452,8 @@ func main() {
 	// operator's dashboard-saved ones, and a policy disabled in the panel came
 	// back on at the next boot. A key with no database row keeps the file's
 	// value, which is the fresh-install seeding the file exists for.
-	// Open-source panel, no activation gate: every subscription plan
-	// (gaming, social, combined) is available. Configure the matcher
+	// Gaming-only: the only subscription plan is gaming; legacy
+	// social/combined records migrate to it. Configure the matcher
 	// before any listener starts and before rule toggles load, so the
 	// plan lock is already in force when config/persisted toggles apply.
 	m.SetAllowedPlans(matcher.AllPlans)

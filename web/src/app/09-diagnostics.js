@@ -30,7 +30,7 @@ async function runFullDiagnostics() {
     rerunBtn.classList.add('opacity-50', 'cursor-not-allowed');
   }
   if (container) {
-    container.innerHTML = '<div class="text-center py-8 text-cyan-400 font-mono text-xs"><span class="pulse-dot inline-block me-2"></span> Testing VPS connectivity to Riot, Epic, Steam, Discord, EA, Battle.net, PUBG, Spotify...</div>';
+    container.innerHTML = '<div class="text-center py-8 text-cyan-400 font-mono text-xs"><span class="pulse-dot inline-block me-2"></span> Testing VPS connectivity to Riot, Epic, Steam, Xbox, EA, Battle.net, PUBG, Roblox...</div>';
   }
 
   const fail = (msg) => {

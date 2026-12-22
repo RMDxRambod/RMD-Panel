@@ -59,11 +59,14 @@ export const GROUPS: { id: GroupId; presets: PresetMeta[] }[] = [
 
 export const KNOWN = new Set(GROUPS.flatMap((g) => g.presets.map((p) => `enable_${p.id}`)))
 
-// One-click bundles. Deliberately never include `downloads`: turning it on in one click is
-// the bill nobody expects.
-export const PROFILES: { id: 'gamer' | 'streamer' | 'dev' | 'safe'; keys: string[] }[] = [
-  { id: 'gamer', keys: GROUPS[0].presets.map((p) => `enable_${p.id}`) },
-  { id: 'streamer', keys: ['enable_discord', 'enable_twitch', 'enable_kick', 'enable_spotify', 'enable_soundcloud'] },
-  { id: 'dev', keys: ['enable_dev403'] },
-  { id: 'safe', keys: ['enable_adblock', 'enable_familysafe'] },
+// One-click bundles, gaming-only. The streamer/social bundle is gone:
+// Discord/Twitch/Kick/Spotify/SoundCloud/Google/Social are always
+// locked. Deliberately never include `downloads` or `platforms_extra`
+// (locked): turning downloads on in one click is the bill nobody expects.
+export const LOCKED_SOCIAL_KEYS = new Set([
+  'enable_discord', 'enable_twitch', 'enable_kick', 'enable_spotify',
+  'enable_soundcloud', 'enable_google', 'enable_social',
+])
+export const PROFILES: { id: 'gamer'; keys: string[] }[] = [
+  { id: 'gamer', keys: GROUPS[0].presets.map((p) => `enable_${p.id}`).filter((k) => k !== 'enable_platforms_extra') },
 ]

@@ -79,7 +79,8 @@ type UpdateClientRequest struct {
 	Enabled        *bool      `json:"enabled"`
 	Note           *string    `json:"note"`
 	CustomPolicies *[]string  `json:"custom_policies"`
-	// ProfilePlan moves the subscriber to another allowed profile.
+	// ProfilePlan is gaming-only; legacy social/combined values are
+	// rejected here and migrated to gaming on stored records instead.
 	ProfilePlan *string `json:"profile_plan"`
 
 	// TrafficResetCycle is "", "daily", "weekly" or "monthly". Switching a cycle on
@@ -362,8 +363,9 @@ type CreateClientRequest struct {
 
 	Note           string
 	CustomPolicies []string
-	// ProfilePlan is the sold profile (gaming/social/combined). Empty
-	// defaults to gaming.
+	// ProfilePlan is the sold profile: gaming only. Empty defaults to
+	// gaming; legacy social/combined values are rejected for fresh
+	// creation (stored records migrate to gaming instead).
 	ProfilePlan string
 }
 
@@ -375,19 +377,47 @@ func (s *ClientService) SetProfilePolicyFilter(f func(string, []string) []string
 	s.profilePolicyFilter = f
 }
 
-// ErrProfileNotAllowed is returned when a subscriber profile is not a
-// known profile (gaming, social or combined).
-var ErrProfileNotAllowed = errors.New("profile_plan is not a known plan")
+// ErrProfileNotAllowed is returned when a fresh subscriber profile is
+// not gaming. Legacy social/combined values are only migrated on
+// stored records; they cannot be created or selected any more.
+var ErrProfileNotAllowed = errors.New("profile_plan is not gaming")
 
 func (s *ClientService) resolveProfile(requested string) (string, error) {
-	profile := matcher.NormalizePlan(requested)
 	if strings.TrimSpace(requested) == "" {
 		return matcher.PlanGaming, nil
 	}
-	if profile == "" {
-		return "", fmt.Errorf("%w: %q (use gaming, social or combined)", ErrProfileNotAllowed, requested)
+	if strings.EqualFold(strings.TrimSpace(requested), matcher.PlanGaming) {
+		return matcher.PlanGaming, nil
 	}
-	return profile, nil
+	return "", fmt.Errorf("%w: %q (use gaming)", ErrProfileNotAllowed, requested)
+}
+
+// migrateStoredProfile rewrites a stored record to gaming-only in
+// place: a legacy social/combined (or empty) profile_plan becomes
+// gaming and social/locked custom policies are stripped. An unknown
+// profile is left alone (it proxies nothing; migration must not grant
+// it gaming). Reports whether anything changed.
+func (s *ClientService) migrateStoredProfile(c *database.Client) bool {
+	changed := false
+	if strings.TrimSpace(c.ProfilePlan) == "" || matcher.IsLegacyPlan(c.ProfilePlan) {
+		c.ProfilePlan = matcher.PlanGaming
+		changed = true
+	}
+	filtered := s.filterPoliciesForProfile(matcher.PlanGaming, c.CustomPolicies)
+	if len(filtered) != len(c.CustomPolicies) {
+		changed = true
+	} else {
+		for i := range filtered {
+			if filtered[i] != c.CustomPolicies[i] {
+				changed = true
+				break
+			}
+		}
+	}
+	if changed {
+		c.CustomPolicies = filtered
+	}
+	return changed
 }
 
 func (s *ClientService) filterPolicies(in []string) []string {
@@ -404,11 +434,14 @@ func (s *ClientService) filterPoliciesForProfile(profile string, in []string) []
 	return matcher.FilterClientPoliciesForPlan(profile, in)
 }
 
-// EnsureProfilePlans backfills legacy accounts that carry no profile_plan
-// with the first allowed plan as their default.
+// EnsureProfilePlans migrates stored accounts to gaming-only: empty
+// and legacy social/combined profile_plan values become gaming and
+// social custom policies are stripped, persisted in place. The allowed
+// argument is normalised the same way (legacy allowed_plans collapse
+// to ["gaming"]); gaming is the only target either way.
 func (s *ClientService) EnsureProfilePlans(allowed []string) int {
-	allowed = matcher.NormalizePlans(allowed)
-	if len(allowed) == 0 || s.db == nil {
+	_ = matcher.NormalizePlans(allowed)
+	if s.db == nil {
 		return 0
 	}
 	clients, err := s.db.ListClients()
@@ -417,17 +450,16 @@ func (s *ClientService) EnsureProfilePlans(allowed []string) int {
 	}
 	fixed := 0
 	for i := range clients {
-		if strings.TrimSpace(clients[i].ProfilePlan) != "" {
+		if !s.migrateStoredProfile(&clients[i]) {
 			continue
 		}
-		clients[i].ProfilePlan = allowed[0]
 		if err := s.db.SaveClient(clients[i]); err == nil {
 			fixed++
 		}
 	}
 	if fixed > 0 {
 		s.reloadCache()
-		log.Printf("[Main] Assigned default profile_plan %q to %d legacy subscriber account(s)", allowed[0], fixed)
+		log.Printf("[Main] Migrated %d subscriber account(s) to gaming-only profile_plan", fixed)
 	}
 	return fixed
 }
@@ -566,6 +598,8 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 	if err != nil {
 		return nil, err
 	}
+	// Any write migrates a legacy social/combined record to gaming.
+	s.migrateStoredProfile(client)
 
 	if req.Name != nil && *req.Name != "" {
 		client.Name = *req.Name
@@ -752,6 +786,7 @@ func (s *ClientService) GetClient(id string) (*database.Client, error) {
 		return nil, err
 	}
 	client.TrafficUsedBytes += s.traffic.get(client.ID)
+	s.migrateStoredProfile(client)
 	return client, nil
 }
 
@@ -882,6 +917,7 @@ func (s *ClientService) LookupByToken(token string) (*database.Client, error) {
 	// A copy, because the index holds pointers into the cache the resolver reads on
 	// every query and the caller is about to hand this to a template.
 	client := *cached
+	s.migrateStoredProfile(&client)
 	if !client.ExpiresAt.IsZero() && time.Now().After(client.ExpiresAt) {
 		return &client, database.ErrClientExpired
 	}
@@ -897,6 +933,7 @@ func (s *ClientService) ListClients() ([]database.Client, error) {
 	}
 	for i := range clients {
 		clients[i].TrafficUsedBytes += s.traffic.get(clients[i].ID)
+		s.migrateStoredProfile(&clients[i])
 	}
 	return clients, nil
 }

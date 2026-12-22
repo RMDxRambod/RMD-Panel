@@ -167,9 +167,10 @@ func TestRemoteConfigPlanDefinitionsAndClientCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Gaming-only: the social key is stripped, duplicates collapse.
 	defs := norm.tenants[0].PlanDefinitions["gaming"]
-	if len(defs) != 2 || defs[0] != "enable_riot" {
-		t.Fatalf("definitions not canonicalised: %v", defs)
+	if len(defs) != 1 || defs[0] != "enable_riot" {
+		t.Fatalf("definitions not canonicalised gaming-only: %v", defs)
 	}
 	// Over-cap snapshot is rejected whole.
 	cfg.Tenants[0].Clients[0].AllowedIPs = append(

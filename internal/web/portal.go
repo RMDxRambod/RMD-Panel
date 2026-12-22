@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"whiteprivatedns/internal/core/matcher"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
 	"whiteprivatedns/internal/netutil"
@@ -497,7 +498,8 @@ type portalData struct {
 	// because for it there is none — a spent limit stays spent until an operator
 	// clears it.
 	QuotaExceeded bool
-	// ProfileLabel is the subscriber's profile (Gaming/Social/Combined).
+	// ProfileLabel is the subscriber's profile: gaming only (legacy
+	// social/combined records display as gaming).
 	ProfileLabel string
 	// Slogan/NeonCSS are the panel customer's branding.
 	Slogan      string
@@ -626,14 +628,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	data.StatusLine = status.line(t)
 	data.StatusWarn = status.warn()
 
-	switch client.ProfilePlan {
-	case "social":
-		data.ProfileLabel = t.ProfileSocial
-	case "combined":
-		data.ProfileLabel = t.ProfileCombined
-	default:
-		data.ProfileLabel = t.ProfileGaming
-	}
+	data.ProfileLabel = t.ProfileGaming
 	data.Name = client.Name
 	data.ID = client.ID
 	data.UUID = client.UUID
@@ -698,6 +693,10 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	// to be escaped by hand here because they were pasted into markup; the
 	// template does it now, and does it for the right context.
 	for _, p := range client.CustomPolicies {
+		if matcher.IsLockedPolicy(p) {
+			// Social/locked categories never display as enabled.
+			continue
+		}
 		label := strings.ToUpper(strings.ReplaceAll(strings.TrimPrefix(p, "enable_"), "_", " "))
 		data.Policies = append(data.Policies, label)
 	}

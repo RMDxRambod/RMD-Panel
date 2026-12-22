@@ -99,9 +99,8 @@ func (ws *WebServer) panelBrandView() panelBrandView {
 	}
 }
 
-// allowedPlans is every subscriber profile the panel sells. The panel
-// is open source with no activation gate, so all plans are allowed and
-// always valid.
+// allowedPlans is every subscriber profile the panel sells: gaming
+// only (matcher.AllPlans). Legacy social/combined data migrates to it.
 func (ws *WebServer) allowedPlans() ([]string, bool) {
 	return append([]string(nil), matcher.AllPlans...), true
 }

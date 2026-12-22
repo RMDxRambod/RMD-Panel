@@ -20,12 +20,12 @@
               <p class="text-[10px] text-slate-400 leading-tight">All 17 game routes</p>
             </button>
 
-            <button id="profile-streamer-btn" class="quick-mode-btn p-3 rounded-xl bg-gradient-to-r from-purple-500/20 to-blue-500/20 border border-purple-500/40 text-start hover:border-purple-400">
+            <button id="profile-streamer-btn" disabled data-plan-locked="1" title="Locked — gaming only" class="quick-mode-btn policy-locked-profile p-3 rounded-xl bg-gradient-to-r from-purple-500/20 to-blue-500/20 border border-purple-500/40 text-start hover:border-purple-400">
               <div class="flex items-center gap-1.5 mb-0.5">
                 <i data-feather="video" class="w-3.5 h-3.5 text-purple-300"></i>
                 <span class="text-xs font-bold text-white font-heading">Streamer</span>
               </div>
-              <p class="text-[10px] text-slate-400 leading-tight">Discord, Twitch, Kick</p>
+              <p class="text-[10px] text-slate-400 leading-tight">Locked — gaming only</p>
             </button>
 
             <button id="profile-dev-btn" disabled data-plan-locked="1" title="Locked in every plan" class="quick-mode-btn policy-locked-profile p-3 rounded-xl bg-gradient-to-r from-cyan-500/20 to-emerald-500/20 border border-cyan-500/40 text-start hover:border-cyan-400">
@@ -462,7 +462,7 @@
           <div class="flex items-center gap-2 border-b border-slate-800/80 pb-3">
             <span class="policy-icon"><i data-feather="film" class="w-4 h-4"></i></span>
             <div>
-              <h3 class="text-sm sm:text-base font-bold text-white tracking-wide font-heading">Streaming & Media Policies</h3>
+              <h3 class="text-sm sm:text-base font-bold text-white tracking-wide font-heading">Streaming & Media Policies (Locked)</h3>
               <p class="text-[11px] text-slate-400">Bypass restrictions on live streaming, voice channels, and music</p>
             </div>
           </div>
@@ -481,7 +481,7 @@
                     </div>
                   </div>
                   <label class="switch">
-                    <input type="checkbox" id="preset-discord">
+                    <input type="checkbox" id="preset-discord" disabled data-plan-locked="1">
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -503,7 +503,7 @@
                     </div>
                   </div>
                   <label class="switch">
-                    <input type="checkbox" id="preset-spotify">
+                    <input type="checkbox" id="preset-spotify" disabled data-plan-locked="1">
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -525,7 +525,7 @@
                     </div>
                   </div>
                   <label class="switch">
-                    <input type="checkbox" id="preset-twitch">
+                    <input type="checkbox" id="preset-twitch" disabled data-plan-locked="1">
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -547,7 +547,7 @@
                     </div>
                   </div>
                   <label class="switch">
-                    <input type="checkbox" id="preset-kick">
+                    <input type="checkbox" id="preset-kick" disabled data-plan-locked="1">
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -572,7 +572,7 @@
                     </div>
                   </div>
                   <label class="switch">
-                    <input type="checkbox" id="preset-google">
+                    <input type="checkbox" id="preset-google" disabled data-plan-locked="1">
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -616,7 +616,7 @@
                     </div>
                   </div>
                   <label class="switch">
-                    <input type="checkbox" id="preset-social">
+                    <input type="checkbox" id="preset-social" disabled data-plan-locked="1">
                     <span class="slider"></span>
                   </label>
                 </div>

@@ -118,6 +118,13 @@ func TestPanelConfigNormalizeTenantsClients(t *testing.T) {
 		t.Fatalf("tenants/clients = %+v", norm.tenants)
 	}
 	tenant := norm.tenants[0]
+	// Legacy combined allowed/profile migrate to gaming.
+	if len(tenant.AllowedPlans) != 1 || tenant.AllowedPlans[0] != "gaming" {
+		t.Fatalf("allowed_plans = %v, want [gaming]", tenant.AllowedPlans)
+	}
+	if tenant.Clients[0].ProfilePlan != "gaming" {
+		t.Fatalf("client profile = %q, want gaming", tenant.Clients[0].ProfilePlan)
+	}
 	if tenant.Domain != "a.example.com" || len(tenant.SNIDomains) != 2 {
 		t.Fatalf("tenant domains = %q %v", tenant.Domain, tenant.SNIDomains)
 	}

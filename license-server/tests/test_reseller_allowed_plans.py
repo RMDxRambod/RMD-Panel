@@ -31,7 +31,7 @@ class ResellerAllowedPlansTest(unittest.TestCase):
         conn.execute(
             "INSERT INTO nodes(id,gateway_id,tenant_id,name,enabled,"
             "plan,created_at,updated_at) VALUES('node1','gw1',"
-            "'tenant-a','Node A',1,'combined',?,?)", (now, now))
+            "'tenant-a','Node A',1,'gaming',?,?)", (now, now))
         conn.commit()
         conn.close()
 
@@ -77,31 +77,56 @@ class ResellerAllowedPlansTest(unittest.TestCase):
             "registered_ip": "", "traffic_cap_gb": "1",
             "max_clients": "1", "expires_at_input": ""})
 
+    def stored_plan(self, username):
+        conn = self.conn()
+        row = conn.execute(
+            "SELECT plan FROM node_users WHERE username=?",
+            (username,)).fetchone()
+        conn.close()
+        return row[0] if row else None
+
     def test_each_allowed_plan_scope(self):
+        # Gaming-only: a stored social/combined-only allowance
+        # migrates to gaming; an explicit empty allowance stays
+        # empty and blocks every plan, legacy names included.
         cases = [
-            ("gamingonly", ["gaming"], "gaming", "social"),
-            ("socialonly", ["social"], "social", "gaming"),
-            ("combinedonly", ["combined"], "combined", "gaming"),
-            ("noplan", [], None, "gaming"),
+            ("gamingonly", ["gaming"], ["gaming"]),
+            ("socialonly", ["social"], ["gaming"]),
+            ("combinedonly", ["combined"], ["gaming"]),
+            ("noplan", [], []),
         ]
-        for username, plans, allowed, denied in cases:
+        for username, plans, options_expected in cases:
             with self.subTest(username=username):
                 _rid, client = self.make_reseller(username, plans)
                 options, _body = self.add_options(client)
-                self.assertEqual(options, plans)
-                if allowed:
+                self.assertEqual(options, options_expected)
+                if options_expected:
                     self.assertEqual(
                         self.create(client, username + "ok",
-                                    allowed)["status"], 302)
-                self.assertEqual(
-                    self.create(client, username + "bad",
-                                denied)["status"], 400)
+                                    "gaming")["status"], 302)
+                    # Stale form posting a retired plan: gaming.
+                    self.assertEqual(
+                        self.create(client, username + "legacy",
+                                    "social")["status"], 302)
+                    self.assertEqual(
+                        self.stored_plan(username + "legacy"),
+                        "gaming")
+                    self.assertEqual(
+                        self.create(client, username + "bad",
+                                    "bogus-plan")["status"], 400)
+                else:
+                    self.assertEqual(
+                        self.create(client, username + "bad",
+                                    "gaming")["status"], 400)
+                    self.assertEqual(
+                        self.create(client, username + "legacy",
+                                    "combined")["status"], 400)
 
-    def test_removed_plan_grandfathers_existing_but_blocks_renewal(self):
-        rid, client = self.make_reseller(
-            "reduced", ["gaming", "social"])
+    def test_removed_allowance_blocks_renewal_legacy_plan_migrates(self):
+        rid, client = self.make_reseller("reduced", ["gaming"])
         self.assertEqual(
             self.create(client, "olduser", "social")["status"], 302)
+        self.assertEqual(self.stored_plan("olduser"), "gaming")
         conn = self.conn()
         user = conn.execute(
             "SELECT * FROM node_users WHERE username='olduser'"
@@ -111,31 +136,30 @@ class ResellerAllowedPlansTest(unittest.TestCase):
             "UPDATE node_users SET expires_at=? WHERE id=?",
             (expiry, user["id"]))
         conn.execute(
-            "UPDATE resellers SET allowed_plans='[\"gaming\"]' "
-            "WHERE id=?", (rid,))
+            "UPDATE resellers SET allowed_plans='[]' WHERE id=?",
+            (rid,))
         conn.commit()
         conn.close()
 
         options, body = self.add_options(client)
-        self.assertEqual(options, ["gaming"])
+        self.assertEqual(options, [])
         self.assertIn("olduser", body)
-        # Editing other fields while keeping the old plan is allowed.
+        # Editing other fields while keeping the plan is allowed,
+        # even when a stale form posts the retired plan name.
         from datetime import datetime, timedelta, timezone
         tehran = timezone(timedelta(hours=3, minutes=30))
         expiry_input = datetime.fromtimestamp(
             expiry, tehran).strftime("%Y-%m-%dT%H:%M")
         edit = {
             "customer": "Renamed", "username": "olduser",
-            "plan": "social", "registered_ip": "",
+            "plan": "combined", "registered_ip": "",
             "traffic_cap_gb": "1", "max_clients": "1",
             "expires_at_input": expiry_input}
         self.assertEqual(client.post_form(
             "/reseller/users/%s/edit" % user["id"],
             edit)["status"], 302)
-        # Changing to another disallowed plan and renewing are blocked.
-        self.assertEqual(client.post_form(
-            "/reseller/users/%s/edit" % user["id"],
-            dict(edit, plan="combined"))["status"], 400)
+        # Renewing (later expiry or extend) is blocked with no
+        # allowed plan.
         later = datetime.fromtimestamp(
             expiry + 86400, tehran).strftime("%Y-%m-%dT%H:%M")
         self.assertEqual(client.post_form(
@@ -149,7 +173,7 @@ class ResellerAllowedPlansTest(unittest.TestCase):
             "SELECT * FROM node_users WHERE id=?",
             (user["id"],)).fetchone()
         conn.close()
-        self.assertEqual(kept["plan"], "social")
+        self.assertEqual(kept["plan"], "gaming")
         self.assertEqual(kept["expires_at"], expiry)
 
     def test_sales_bot_offer_trial_and_provision_scope(self):
@@ -160,45 +184,60 @@ class ResellerAllowedPlansTest(unittest.TestCase):
         self.assertNotIn('<option value="combined"', sales)
 
         conn = self.conn()
+        # A stale offer form posting a retired plan becomes gaming.
         values, error = dns_sales.parse_offer_form({
             "title_fa": "x", "plan": "social", "price": "1000",
             "duration_months": "1", "duration_days": "0",
             "traffic_cap_gb": "1", "enabled": "1",
         }, rid, "dns", conn=conn)
+        self.assertIsNone(error)
+        self.assertEqual(values["plan"], "gaming")
+        self.assertEqual(json.loads(values["allowed_plans"]),
+                         ["gaming"])
+
+        # A reseller with no allowed plan still cannot sell, even
+        # under a retired plan name.
+        noplan_id, _client = self.make_reseller("noplanseller", [])
+        values, error = dns_sales.parse_offer_form({
+            "title_fa": "x", "plan": "social", "price": "1000",
+            "duration_months": "1", "duration_days": "0",
+            "traffic_cap_gb": "1", "enabled": "1",
+        }, noplan_id, "dns", conn=conn)
         self.assertIsNone(values)
         self.assertEqual(error, "plan_not_allowed")
 
-        # A pre-existing disallowed offer is hidden from the bot and
-        # cannot be provisioned or renewed.
+        # A pre-existing legacy offer is sold/provisioned as gaming.
         conn.execute(
             "INSERT INTO sales_offers(id,owner,kind,title_fa,plan,"
             "allowed_plans,duration_months,duration_days,"
             "traffic_cap_bytes,max_users,max_clients,price,enabled,"
-            "sort,created_at,updated_at) VALUES('offer-bad',?,"
-            "'dns','Bad','social','[\"social\"]',1,0,0,0,0,1000,1,0,?,?)",
+            "sort,created_at,updated_at) VALUES('offer-legacy',?,"
+            "'dns','Legacy','social','[\"social\"]',1,0,0,0,1,1000,"
+            "1,0,?,?)",
             (rid, self.clock[0], self.clock[0]))
         conn.commit()
-        self.assertEqual(dns_sales.list_offers(
-            conn, rid, "dns", enabled_only=True), [])
-        offer = dns_sales.get_offer(conn, "offer-bad")
+        self.assertEqual(
+            [o["id"] for o in dns_sales.list_offers(
+                conn, rid, "dns", enabled_only=True)],
+            ["offer-legacy"])
+        offer = dns_sales.get_offer(conn, "offer-legacy")
         license_app = master.LicenseApp(master.load_config({
             "db_path": self.client.db_path,
             "now_fn": lambda: self.clock[0],
             "private_key_b64": __import__("base64").b64encode(
                 bytes(range(32))).decode(),
         }))
-        with self.assertRaises(dns_sales.ProvisionError):
-            dns_sales.provision_dns(
-                license_app, conn, rid, offer, 123,
-                now=self.clock[0])
+        user = dns_sales.provision_dns(
+            license_app, conn, rid, offer, 123, now=self.clock[0])
+        self.assertEqual(user["plan"], "gaming")
         conn.execute(
             "UPDATE resellers SET bot_trial_days=1,"
             "bot_trial_plan='social' WHERE id=?", (rid,))
         conn.commit()
-        with self.assertRaises(dns_sales.ProvisionError):
-            dns_sales.provision_dns(
-                license_app, conn, rid, offer, 124,
-                trial_days=1, now=self.clock[0])
+        trial_user = dns_sales.provision_dns(
+            license_app, conn, rid, offer, 124,
+            trial_days=1, now=self.clock[0])
+        self.assertEqual(trial_user["plan"], "gaming")
         conn.close()
 
 

@@ -78,8 +78,6 @@ type portalText struct {
 	ErrUnavailableNote  string
 	LabelProfile        string
 	ProfileGaming       string
-	ProfileSocial       string
-	ProfileCombined     string
 	ErrInvalidTitle     string
 	ErrInvalidNote      string
 	ErrIPLabel          string
@@ -229,8 +227,6 @@ var portalFa = portalText{
 	ErrUnavailableNote:  "لطفاً بعداً دوباره تلاش کنید یا با ارائه‌دهندهٔ سرویس در تماس باشید.",
 	LabelProfile:        "پروفایل اشتراک:",
 	ProfileGaming:       "گیمینگ",
-	ProfileSocial:       "شبکه‌های اجتماعی",
-	ProfileCombined:     "ترکیبی",
 	ErrInvalidTitle:     "لینک اشتراک نامعتبر است",
 	ErrInvalidNote:      "Invalid or unknown subscription token.",
 	ErrIPLabel:          "آی‌پی شناسایی‌شده شما:",
@@ -386,8 +382,6 @@ var portalEn = portalText{
 	ErrUnavailableNote:  "Please try again later or contact your service provider.",
 	LabelProfile:        "Subscription profile:",
 	ProfileGaming:       "Gaming",
-	ProfileSocial:       "Social",
-	ProfileCombined:     "Combined",
 	ErrInvalidTitle:     "This subscription link is not valid",
 	ErrInvalidNote:      "Invalid or unknown subscription token.",
 	ErrIPLabel:          "Your detected IP address:",

@@ -49,7 +49,7 @@
 ## محدودیت‌هایی که باید صریح نمایش داده شوند
 
 - رلهٔ فعلی TCP مبتنی بر SNI/Host است. ECH می‌تواند SNI واقعی را پنهان کند و برخی اتصال‌ها UDP/QUIC هستند؛ در این موارد صرفِ افزودن دامنه راه‌حل تضمینی نیست. [شرح ECH در Cloudflare](https://developers.cloudflare.com/ssl/edge-certificates/ech/)
-- نام preset «AI / Gemini» نباید تضمین کارکرد Gemini تلقی شود: دامنهٔ وب `gemini.google.com` زیر preset جداگانهٔ Google می‌افتد و endpoint رسمی API یعنی `generativelanguage.googleapis.com` در فهرست فعلی پراکسی نیست. [مستندات رسمی Gemini API](https://ai.google.dev/api/all-methods)
+- نام preset «AI / Gemini» نباید تضمین کارکرد Gemini تلقی شود: دامنهٔ وب `gemini.google.com` و endpoint رسمی API یعنی `generativelanguage.googleapis.com` در فهرست فعلی پراکسی نیستند. [مستندات رسمی Gemini API](https://ai.google.dev/api/all-methods)
 - دسترسی بازی ممکن است فقط ورود، فروشگاه یا محتوای HTTPS را اصلاح کند. کیفیت مسابقه و ترافیک UDP باید جدا آزمایش شوند.
 - نتیجهٔ هر سرویس به IP خروجی VPS، شبکهٔ کاربر و تغییرات خود سرویس وابسته است. پنل باید «آزمایش‌شده در چه زمان و با چه نتیجه‌ای» را نشان دهد؛ نباید وعدهٔ دائمی یا کاهش پینگ همگانی بدهد.
 

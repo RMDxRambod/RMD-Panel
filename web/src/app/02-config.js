@@ -211,7 +211,7 @@ function renderConfig(cfg) {
   setSwitch('preset-pubg', cfg.rules.enable_pubg);
   setSwitch('preset-cod', cfg.rules.enable_call_of_duty);
   setSwitch('preset-supercell', cfg.rules.enable_supercell);
-  setSwitch('preset-discord', cfg.rules.enable_discord);
+  setSwitch('preset-discord', false); // gaming-only: always locked
   setSwitch('preset-ea', cfg.rules.enable_ea);
   setSwitch('preset-blizzard', cfg.rules.enable_blizzard);
   setSwitch('preset-ubisoft', cfg.rules.enable_ubisoft);
@@ -224,16 +224,13 @@ function renderConfig(cfg) {
   setSwitch('preset-sports-racing', cfg.rules.enable_sports_racing);
   setSwitch('preset-coop-survival', cfg.rules.enable_coop_survival);
   setSwitch('preset-platforms-extra', cfg.rules.enable_platforms_extra);
-  // One switch drives both music presets: the card is labelled "Spotify &
-  // SoundCloud" and its copy promises SoundCloud CDN streams, but only
-  // enable_spotify was ever sent, so SoundCloud could not be toggled from the
-  // dashboard at all. Shown as on when either category is on.
-  setSwitch('preset-spotify', cfg.rules.enable_spotify || cfg.rules.enable_soundcloud);
-  setSwitch('preset-twitch', cfg.rules.enable_twitch);
-  setSwitch('preset-kick', cfg.rules.enable_kick);
-  setSwitch('preset-google', cfg.rules.enable_google);
+  // Social/streaming switches are always locked off (gaming-only).
+  setSwitch('preset-spotify', false); // gaming-only: always locked
+  setSwitch('preset-twitch', false); // gaming-only: always locked
+  setSwitch('preset-kick', false); // gaming-only: always locked
+  setSwitch('preset-google', false); // gaming-only: always locked
   setSwitch('preset-ai', cfg.rules.enable_ai);
-  setSwitch('preset-social', cfg.rules.enable_social);
+  setSwitch('preset-social', false); // gaming-only: always locked
   setSwitch('preset-dev403', cfg.rules.enable_dev403);
   setSwitch('preset-adblock', cfg.rules.enable_adblock);
   setSwitch('preset-familysafe', cfg.rules.enable_familysafe);

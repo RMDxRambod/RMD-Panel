@@ -2,12 +2,12 @@ package matcher
 
 import "testing"
 
-// Per-subscriber profiles: a gaming subscriber on a gaming+social license
-// gets games only, a social subscriber gets social only, combined both,
-// and a profile the license lost proxies nothing.
+// Per-subscriber profiles are gaming-only: gaming subscribers proxy
+// games and never social categories; legacy social/combined profiles
+// migrate to gaming; unknown profiles proxy nothing.
 func TestMatchForClientProfile(t *testing.T) {
 	m := NewMatcher()
-	m.SetAllowedPlans([]string{"gaming", "social"})
+	m.SetAllowedPlans(AllPlans)
 	m.SetProxyEnabled(true)
 
 	game := "store.steampowered.com"
@@ -18,11 +18,14 @@ func TestMatchForClientProfile(t *testing.T) {
 	}{
 		{"gaming", game, ActionProxy},
 		{"gaming", social, ActionDirect},
-		{"social", social, ActionProxy},
-		{"social", game, ActionDirect},
-		{"combined", game, ActionDirect}, // combined not in this license
+		{"social", game, ActionProxy}, // legacy migrates to gaming
+		{"social", social, ActionDirect},
+		{"combined", game, ActionProxy}, // legacy migrates to gaming
 		{"combined", social, ActionDirect},
 		{"bogus", game, ActionDirect},
+		{"bogus", social, ActionDirect},
+		{"", game, ActionProxy}, // empty legacy profile inherits gaming
+		{"", social, ActionDirect},
 	}
 	for _, tc := range cases {
 		if got, _ := m.MatchForClientProfile(tc.domain, tc.profile, nil); got != tc.want {
@@ -30,23 +33,21 @@ func TestMatchForClientProfile(t *testing.T) {
 		}
 	}
 
-	// License gains combined, loses social: social subscribers stop
-	// proxying at once, combined gets both.
-	m.SetAllowedPlans([]string{"gaming", "combined"})
+	// A legacy allowed set on the node also collapses to gaming.
+	m.SetAllowedPlans([]string{"social"})
 	if got, _ := m.MatchForClientProfile(social, "social", nil); got == ActionProxy {
-		t.Error("social subscriber still proxies after the license lost social")
+		t.Error("social subscriber proxied discord on legacy allowed set")
 	}
-	if got, _ := m.MatchForClientProfile(social, "combined", nil); got != ActionProxy {
-		t.Error("combined subscriber does not proxy social")
-	}
-	if got, _ := m.MatchForClientProfile(game, "combined", nil); got != ActionProxy {
-		t.Error("combined subscriber does not proxy games")
+	if got, _ := m.MatchForClientProfile(game, "social", nil); got != ActionProxy {
+		t.Error("legacy social subscriber did not proxy games as gaming")
 	}
 
-	// Always-locked categories stay locked in every profile, and custom
-	// policies cannot widen a profile.
+	// Locked categories stay locked in every profile, and custom
+	// policies cannot widen a profile into social.
 	for _, key := range []string{"enable_ai", "enable_dev403", "enable_downloads",
-		"enable_platforms_extra", "enable_adblock", "enable_familysafe"} {
+		"enable_platforms_extra", "enable_adblock", "enable_familysafe",
+		"enable_discord", "enable_twitch", "enable_kick", "enable_spotify",
+		"enable_soundcloud", "enable_google", "enable_social"} {
 		if !m.IsLockedPolicy(key) {
 			t.Errorf("%s is not locked", key)
 		}
@@ -60,5 +61,9 @@ func TestMatchForClientProfile(t *testing.T) {
 	if got, _ := m.MatchForClientProfile("steamcontent.com", "gaming",
 		[]string{"enable_steam", "enable_downloads"}); got == ActionProxy {
 		t.Error("download depot proxied for gaming profile")
+	}
+	if got, _ := m.MatchForClientProfile(social, "gaming",
+		[]string{"enable_discord"}); got == ActionProxy {
+		t.Error("discord proxied via custom policy for gaming profile")
 	}
 }

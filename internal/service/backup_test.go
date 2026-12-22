@@ -29,9 +29,12 @@ func testDB(t *testing.T) *database.DB {
 // wrong passphrase changes nothing.
 func TestBackupRoundTrip(t *testing.T) {
 	src := testDB(t)
+	// Legacy social record: restore migrates it to gaming and strips
+	// the social custom policy.
 	client := database.Client{
 		ID: "c1", Name: "Sub", Token: "secret-token-123", Enabled: true,
 		ProfilePlan: "social", RegisterSecret: "reg-secret-456",
+		CustomPolicies: []string{"enable_steam", "enable_discord"},
 	}
 	if err := src.SaveClient(client); err != nil {
 		t.Fatal(err)
@@ -76,11 +79,16 @@ func TestBackupRoundTrip(t *testing.T) {
 	if err != nil || len(clients) != 1 {
 		t.Fatalf("restored clients = %v, %v", clients, err)
 	}
-	if clients[0].ProfilePlan != "social" || clients[0].Token != "secret-token-123" {
-		t.Errorf("restored client = %+v", clients[0])
+	if clients[0].ProfilePlan != "gaming" || clients[0].Token != "secret-token-123" {
+		t.Errorf("restored client = %+v, want gaming migration", clients[0])
+	}
+	for _, pol := range clients[0].CustomPolicies {
+		if pol == "enable_discord" {
+			t.Errorf("restored client kept social policy: %+v", clients[0])
+		}
 	}
 	cfg := LoadSalesBotConfig(dst)
-	if len(cfg.Plans) != 1 || cfg.Plans[0].Price != 80000 {
+	if len(cfg.Plans) != 1 || cfg.Plans[0].Price != 80000 || cfg.Plans[0].ProfilePlan != "gaming" {
 		t.Errorf("restored plans = %+v", cfg.Plans)
 	}
 	if cfg.RenewalContact != DefaultRenewalContact {
@@ -88,13 +96,22 @@ func TestBackupRoundTrip(t *testing.T) {
 	}
 }
 
+// Gaming-only: fresh social/combined sales plans are always rejected,
+// even if a stale allowed list still names them; gaming is accepted.
 func TestValidateSalesPlansAllowedOnly(t *testing.T) {
-	plans := []SalesPlan{{ID: "a", Name: "A", ProfilePlan: "social", Days: 30, Price: 1, Enabled: true}}
-	if _, err := ValidateSalesPlans(plans, []string{"gaming"}); err == nil {
-		t.Fatal("social plan accepted on a gaming-only license")
+	for _, profile := range []string{"social", "combined", "pro", ""} {
+		plans := []SalesPlan{{ID: "a", Name: "A", ProfilePlan: profile, Days: 30, Price: 1, Enabled: true}}
+		if _, err := ValidateSalesPlans(plans, []string{"gaming", "social", "combined"}); err == nil {
+			t.Errorf("fresh %q sales plan accepted", profile)
+		}
 	}
-	if _, err := ValidateSalesPlans(plans, []string{"gaming", "social"}); err != nil {
+	plans := []SalesPlan{{ID: "a", Name: "A", ProfilePlan: "gaming", Days: 30, Price: 1, Enabled: true}}
+	out, err := ValidateSalesPlans(plans, []string{"social"})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(out) != 1 || out[0].ProfilePlan != "gaming" {
+		t.Errorf("validated plans = %+v", out)
 	}
 }
 

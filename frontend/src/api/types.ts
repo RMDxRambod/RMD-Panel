@@ -194,6 +194,8 @@ export interface SalesBotStatus {
 export interface PolicyEntry {
   key: string
   label: string
+  blocking?: boolean
+  locked?: boolean
 }
 
 export interface UpdateStatus {

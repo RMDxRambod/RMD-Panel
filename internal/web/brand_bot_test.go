@@ -16,8 +16,7 @@ import (
 	"whiteprivatedns/internal/core/matcher"
 )
 
-// panelWeb stands up a panel with every plan allowed (the open-source
-// panel has no activation gate) and logs the admin in.
+// panelWeb stands up a gaming-only panel and logs the admin in.
 func panelWeb(t *testing.T) (*WebServer, http.Handler, string, func()) {
 	t.Helper()
 	ws, _, cleanup := setupTestWebServer(t)
@@ -30,17 +29,23 @@ func panelWeb(t *testing.T) (*WebServer, http.Handler, string, func()) {
 	return ws, h, tok, cleanup
 }
 
-// No activation gate: mutations work immediately after login, every
-// profile can be created, and the old activation endpoints are gone.
+// No activation gate: mutations work immediately after login, only
+// the gaming profile can be created, and the old activation
+// endpoints are gone.
 func TestNoActivationGate(t *testing.T) {
 	_, h, tok, cleanup := panelWeb(t)
 	defer cleanup()
 
-	for _, profile := range []string{"gaming", "social", "combined"} {
+	w := postJSON(t, h, "/api/clients/add",
+		`{"name":"c-gaming","days":30,"profile_plan":"gaming"}`, tok)
+	if w.Code != http.StatusOK {
+		t.Errorf("create gaming client = %d %s, want 200", w.Code, w.Body.String())
+	}
+	for _, profile := range []string{"social", "combined"} {
 		w := postJSON(t, h, "/api/clients/add",
 			fmt.Sprintf(`{"name":"c-%s","days":30,"profile_plan":%q}`, profile, profile), tok)
-		if w.Code != http.StatusOK {
-			t.Errorf("create %s client = %d %s, want 200", profile, w.Code, w.Body.String())
+		if w.Code == http.StatusOK {
+			t.Errorf("create %s client accepted, want gaming-only rejection", profile)
 		}
 	}
 	if w := postJSON(t, h, "/api/config/rules", `{"enable_riot":true}`, tok); w.Code == http.StatusForbidden {

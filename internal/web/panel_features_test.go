@@ -52,21 +52,26 @@ func TestProfilePerSubscriber(t *testing.T) {
 	_, h, tok, cleanup := panelMulti(t)
 	defer cleanup()
 
-	// Every profile is sellable; there is no activation gate.
-	for _, profile := range []string{"gaming", "social", "combined"} {
+	// Gaming-only: gaming is sellable, social/combined are rejected.
+	w := postJSON(t, h, "/api/clients/add",
+		`{"name":"p-gaming","days":30,"profile_plan":"gaming"}`, tok)
+	if w.Code != http.StatusOK || decodeBody(t, w)["profile_plan"] != "gaming" {
+		t.Fatalf("create gaming = %d %s", w.Code, w.Body.String())
+	}
+	for _, profile := range []string{"social", "combined"} {
 		w := postJSON(t, h, "/api/clients/add",
 			fmt.Sprintf(`{"name":"p-%s","days":30,"profile_plan":%q}`, profile, profile), tok)
-		if w.Code != http.StatusOK || decodeBody(t, w)["profile_plan"] != profile {
-			t.Fatalf("create %s = %d %s", profile, w.Code, w.Body.String())
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("create %s = %d %s, want 403 gaming-only", profile, w.Code, w.Body.String())
 		}
 	}
-	w := postJSON(t, h, "/api/clients/add", `{"name":"bad","days":30,"profile_plan":"pro"}`, tok)
+	w = postJSON(t, h, "/api/clients/add", `{"name":"bad","days":30,"profile_plan":"pro"}`, tok)
 	if w.Code != http.StatusForbidden {
 		t.Errorf("create unknown profile = %d, want 403", w.Code)
 	}
 	list := decodeBody(t, authedGet(t, h, "/api/clients", tok))
-	if plans, _ := list["allowed_plans"].([]any); len(plans) != 3 {
-		t.Errorf("allowed_plans = %v, want all three", list["allowed_plans"])
+	if plans, _ := list["allowed_plans"].([]any); len(plans) != 1 || plans[0] != "gaming" {
+		t.Errorf("allowed_plans = %v, want [gaming]", list["allowed_plans"])
 	}
 }
 
@@ -148,17 +153,24 @@ func TestPortalShowsProfileOnAnyHost(t *testing.T) {
 	ws, h, tok, cleanup := panelMulti(t)
 	defer cleanup()
 
-	w := postJSON(t, h, "/api/clients/add", `{"name":"soc","days":30,"profile_plan":"social"}`, tok)
+	w := postJSON(t, h, "/api/clients/add", `{"name":"soc","days":30,"profile_plan":"gaming"}`, tok)
 	client := decodeBody(t, w)
 	subToken, _ := client["token"].(string)
+	// Simulate a legacy stored record: portal must show Gaming, never Social.
+	if stored, err := ws.clients.GetClient(client["id"].(string)); err == nil {
+		stored.ProfilePlan = "social"
+		_ = ws.db.SaveClient(*stored)
+		ws.clients.Reload()
+	}
 
 	// Portal shows the profile while active.
 	req := httptest.NewRequest(http.MethodGet, "/sub/"+subToken, nil)
 	req.Host = "panel.example.com"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Social") {
-		t.Errorf("portal = %d, profile missing", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Gaming") ||
+		strings.Contains(rec.Body.String(), ">Social<") {
+		t.Errorf("portal = %d, gaming profile missing or social shown", rec.Code)
 	}
 	// No domain lock: the token in the path is the credential, so the
 	// portal answers on any host that routes to this panel.
@@ -189,7 +201,7 @@ func TestSalesBotContractEndpoints(t *testing.T) {
 	w := postJSON(t, h, "/api/settings/bot", `{
 		"enabled":true,"token":"123456:abcdefghijklmnopqrstuvwxyz0123456789",
 		"admin_id":"111","channel_id":"-222",
-		"plans":[{"id":"social-30","name":"Social 30","profile_plan":"social","days":30,
+		"plans":[{"id":"gaming-30","name":"Gaming 30","profile_plan":"gaming","days":30,
 			"traffic_gb":50,"price":80000,"currency":"تومان","enabled":true}],
 		"config":{"brand_name":"Shop","payment_mode":"receipt_review",
 			"card_number":"6037-0000-0000-0000","card_holder":"Holder","alert_telegram_id":"999",
@@ -232,7 +244,7 @@ func TestSalesBotContractEndpoints(t *testing.T) {
 				t.Fatalf("plans = %v", body["plans"])
 			}
 			plan, _ := plans[0].(map[string]any)
-			if plan["profile"] != "social" || plan["duration_days"] != float64(30) || plan["quota_gb"] != float64(50) {
+			if plan["profile"] != "gaming" || plan["duration_days"] != float64(30) || plan["quota_gb"] != float64(50) {
 				t.Errorf("plan wire = %v", plan)
 			}
 			if body["renewal_contact"] != "@YourSupport" {

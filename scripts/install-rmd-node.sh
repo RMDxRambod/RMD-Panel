@@ -48,8 +48,8 @@ umask 077
 # هم‌زمان با نصب‌کنندهٔ پنل به‌روز شوند.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="1cabf287e29364e0ce78352e7b3099ae111121fedf9b470e4644c9acfeb1c452"
-RELEASE_SHA256_ARM64="95dec9042b0c8204040c4f8d2b3bd647f49a6e7b12640a682e11c06508b8fff9"
+RELEASE_SHA256_AMD64="4676cde2933bbdb99943bb6d2dbeb2bdc7448cde9b80cf74e921ec63aa7a3f1b"
+RELEASE_SHA256_ARM64="fa66ae9d45b6d9f59ede64fe099a2ec3d311a868e0a0cfeb4bbc758dfcf0a1b6"
 INSTALLER_VERSION="1.1.0"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار

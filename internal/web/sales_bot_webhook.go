@@ -348,6 +348,7 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 }
 
 func (ws *WebServer) saveSalesBot(bot salesBotSettings) {
+	migrateBotProfiles(&bot)
 	if ws.db != nil {
 		_ = ws.db.SetSetting(salesBotSettingKey, bot)
 	}

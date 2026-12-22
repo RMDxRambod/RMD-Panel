@@ -361,7 +361,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/clients \
     "ip": "2.189.86.32",
     "traffic_limit_gb": 50,
     "traffic_reset_cycle": "monthly",
-    "custom_policies": ["enable_riot", "enable_discord"],
+    "custom_policies": ["enable_riot", "enable_epic"],
     "note": "Purchased 50GB VIP Plan"
   }'
 ```
@@ -387,7 +387,7 @@ Omit it and the account behaves exactly as it did before v1.5.0: one quota, spen
   "traffic_reset_cycle": "monthly",
   "next_traffic_reset": "2026-10-01T19:30:00Z",
   "quota_exceeded": false,
-  "custom_policies": ["enable_riot", "enable_discord"],
+  "custom_policies": ["enable_riot", "enable_epic"],
   "note": "Purchased 50GB VIP Plan",
   "created_at": "2026-09-01T19:30:00Z",
   "expires_at": "2026-10-01T19:30:00Z",
@@ -463,7 +463,7 @@ curl -s -X PUT http://127.0.0.1:8080/api/v1/clients/c4b8e219 \
     "allowed_ip": "2.189.86.32",
     "traffic_limit_gb": 100,
     "traffic_reset_cycle": "monthly",
-    "custom_policies": ["enable_riot", "enable_discord", "enable_steam"],
+    "custom_policies": ["enable_riot", "enable_epic", "enable_steam"],
     "enabled": true,
     "note": "Upgraded to 100GB plan"
   }'
@@ -748,7 +748,7 @@ def create_gamer_account(telegram_user_id: str, days: int = 30, traffic_gb: floa
         # "" | "daily" | "weekly" | "monthly". With a cycle the allowance comes back on
         # its own; without one, a spent account stays dead until you reset it by hand.
         "traffic_reset_cycle": cycle,
-        "custom_policies": ["enable_riot", "enable_discord", "enable_steam"]
+        "custom_policies": ["enable_riot", "enable_epic", "enable_steam"]
     }
     res = requests.post(f"{WHITEPRIVATEDNS_API}/clients", json=payload, headers=HEADERS)
     res.raise_for_status()

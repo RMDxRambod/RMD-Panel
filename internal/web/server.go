@@ -2459,8 +2459,8 @@ type diagResult struct {
 	LatencyMs float64 `json:"latency_ms"`
 }
 
-// handleDiagnosticsRun measures the server's own reachability to eight game and
-// voice endpoints. POST only, though it changes nothing here: one call opens eight
+// handleDiagnosticsRun measures the server's own reachability to eight game
+// endpoints (gaming-only; no social/streaming targets). POST only, though it changes nothing here: one call opens eight
 // TLS connections to hosts outside this machine, and a verb the specification
 // calls safe is one a browser may prefetch, repeat on a back-button, or fire from
 // an <img src>. It accepted GET as well until now; the session gate made that
@@ -2479,11 +2479,11 @@ func (ws *WebServer) handleDiagnosticsRun(w http.ResponseWriter, r *http.Request
 		{Name: "Riot Games (Valorant / LoL)", Target: "auth.riotgames.com:443"},
 		{Name: "Epic Games (Fortnite / Store)", Target: "launcher-public-service-prod06.ol.epicgames.com:443"},
 		{Name: "Steam Community (CS2 / Dota 2)", Target: "steamcommunity.com:443"},
-		{Name: "Discord Voice & RTC", Target: "gateway.discord.gg:443"},
+		{Name: "Xbox Live", Target: "xboxlive.com:443"},
 		{Name: "EA / Origin Network", Target: "api.ea.com:443"},
 		{Name: "Battle.net Blizzard", Target: "eu.actual.battle.net:443"},
 		{Name: "PUBG Mobile & PC", Target: "prod-live-front.playbattlegrounds.com:443"},
-		{Name: "Spotify CDN & Stream", Target: "apresolve.spotify.com:443"},
+		{Name: "Roblox", Target: "roblox.com:443"},
 	}
 
 	var wg sync.WaitGroup

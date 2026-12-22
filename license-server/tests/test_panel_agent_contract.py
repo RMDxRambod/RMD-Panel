@@ -187,21 +187,22 @@ class PanelAgentContractTest(unittest.TestCase):
         self.assertEqual(tenant["domain"], "a.example.com")
         self.assertEqual(tenant["sni_domains"],
                          ["a.example.com", "cdn.example.com"])
-        # Node plan + user plan are both allowed for the tenant.
-        self.assertEqual(sorted(tenant["allowed_plans"]),
-                         ["combined", "gaming"])
+        # Gaming-only: the user submitted as "combined" is gaming.
+        self.assertEqual(tenant["allowed_plans"], ["gaming"])
         self.assertFalse(tenant["allow_all"])
         self.assertEqual(len(tenant["clients"]), 1)
         client = tenant["clients"][0]
         self.assertEqual(client["id"], user_id)
         self.assertEqual(client["name"], "alice")
         self.assertEqual(client["allowed_ips"], ["203.0.113.10"])
-        self.assertEqual(client["profile_plan"], "combined")
+        self.assertEqual(client["profile_plan"], "gaming")
+        self.assertEqual(len(client["custom_policies"]), 17)
         self.assertEqual(client["traffic_limit_gb"], 10.0)
         self.assertTrue(client["enabled"])
         # Plan catalog and editable rule definitions are synced.
         self.assertEqual([p["id"] for p in config["plans"]],
-                         ["gaming", "social", "combined"])
+                         ["gaming"])
+        self.assertEqual(list(config["plan_definitions"]), ["gaming"])
         self.assertTrue(config["sync"]["plan_catalog_included"])
         self.assertTrue(config["sync"]["plan_definitions_synced"])
         # Agent-shaped usage/health was recorded, not dropped.

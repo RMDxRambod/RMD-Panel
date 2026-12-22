@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post } from '../../../api/client'
 import type { SalesPlan } from '../../../api/types'
-import { errText, profileLabel, useSalesBot } from '../../../lib/panel'
+import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../lib/panel'
 
 // Sales bot (Settings > Sales bot, also the "Orders / Sales bot" nav entry):
 // connection, plans & prices, card-to-card payment, then bot texts folded
@@ -35,9 +35,10 @@ export default function SalesBotSection() {
   useEffect(() => {
     if (bot.data && !initialized.current) {
       initialized.current = true
-      setPlans(bot.data.plans ?? [])
+      // Gaming-only: legacy social/combined packages and trial edit as gaming.
+      setPlans((bot.data.plans ?? []).map((p) => ({ ...p, profile_plan: 'gaming' })))
       setBotChannel(bot.data.channel_id ?? '')
-      setCfgForm((bot.data.config ?? {}) as Record<string, string | number | boolean>)
+      setCfgForm({ ...((bot.data.config ?? {}) as Record<string, string | number | boolean>), trial_profile: 'gaming' })
     }
   }, [bot.data])
   const cfgSet = (key: string, value: string | number | boolean) => { dirty.current = true; setCfgForm((c) => ({ ...c, [key]: value })) }
@@ -70,7 +71,7 @@ export default function SalesBotSection() {
     const key = `${base}_${textLang}`
     const value = String(cfgForm[key] ?? textDefaults[key] ?? '')
     const sample = value
-      .split('{plan}').join(fa ? 'ترکیبی' : 'Combined')
+      .split('{plan}').join(fa ? 'گیمینگ' : 'Gaming')
       .split('{days}').join('3')
       .split('{expiry}').join('2027-01-01')
       .split('{message}').join(fa ? 'متن نمونه' : 'Sample message')
@@ -135,7 +136,7 @@ export default function SalesBotSection() {
     onError: (e) => void message.error(errText(e, 'Failed')),
   })
 
-  const allowed = bot.data?.allowed_plans ?? []
+  const allowed = gamingOnlyPlans(bot.data?.allowed_plans)
   const botName = bot.data?.bot_username || bot.data?.username
   const enabled = bot.data?.enabled ?? false
 
@@ -145,7 +146,8 @@ export default function SalesBotSection() {
   // Card-to-card only: legacy payment keys from an older config are
   // stripped on save; there is no method/provider/instruction setting.
   const saveConfig = () => {
-    const { payment_mode: _pm, payment_provider: _pp, payment_instructions_fa: _pif, payment_instructions_en: _pie, ...config } = cfgForm
+    const { payment_mode: _pm, payment_provider: _pp, payment_instructions_fa: _pif, payment_instructions_en: _pie, ...rest } = cfgForm
+    const config = { ...rest, trial_profile: 'gaming' }
     saveBot.mutate({
       enabled,
       token: botToken,
@@ -266,7 +268,7 @@ export default function SalesBotSection() {
           )}
           {plans.map((p, i) => {
             const upd = (patch: Partial<SalesPlan>) => setPlans(plans.map((x, j) => (j === i ? { ...x, ...patch } : x)))
-            const profileOptions = Array.from(new Set([...(allowed.length ? allowed : ['gaming', 'social', 'combined']), p.profile_plan].filter(Boolean)))
+            const profileOptions = gamingOnlyPlans(allowed)
             const months = Math.floor(p.days / 30)
             const remDays = p.days % 30
             const durationTitle = p.days <= 0
@@ -491,7 +493,7 @@ export default function SalesBotSection() {
                   enabled,
                   token: '',
                   channel_id: botChannel,
-                  plans: plans.map((x) => ({ ...x, name: x.name.trim() || profileLabel(x.profile_plan, fa) })),
+                  plans: plans.map((x) => ({ ...x, profile_plan: 'gaming', name: x.name.trim() || profileLabel('gaming', fa) })),
                 })
               }}
             >
@@ -500,7 +502,7 @@ export default function SalesBotSection() {
             <Button
               icon={<PlusOutlined />}
               onClick={() => {
-                const profile = allowed[0] ?? 'gaming'
+                const profile = 'gaming'
                 setPlans([
                   ...plans,
                   { id: `plan-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, name: profileLabel(profile, fa), profile_plan: profile, days: 30, traffic_gb: 0, price: 0, currency: 'تومان', enabled: false },
@@ -568,10 +570,10 @@ export default function SalesBotSection() {
             <InputNumber value={Number(cfgForm.trial_days ?? 1)} min={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', v ?? 0)} />
             <InputNumber value={Number(cfgForm.trial_quota_gb ?? 0)} min={0} addonAfter="GB" onChange={(v) => cfgSet('trial_quota_gb', v ?? 0)} />
             <Select
-              value={String(cfgForm.trial_profile || allowed[0] || 'gaming')}
+              value="gaming"
               style={{ width: 150, maxWidth: '100%' }}
-              options={(allowed.length ? allowed : ['gaming', 'social', 'combined']).map((x) => ({ value: x, label: profileLabel(x, fa) }))}
-              onChange={(v) => cfgSet('trial_profile', v)}
+              options={gamingOnlyPlans(allowed).map((x) => ({ value: x, label: profileLabel(x, fa) }))}
+              onChange={() => cfgSet('trial_profile', 'gaming')}
             />
           </Space>
           <Collapse

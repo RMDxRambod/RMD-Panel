@@ -228,7 +228,7 @@ func sbSetupBot(t *testing.T) (*WebServer, http.Handler, string, *fakeTelegram, 
 	ws.settings.WebPort = 443
 	fake := newFakeTelegram(t, ws)
 	body := fmt.Sprintf(`{"enabled":true,"token":%q,"admin_id":"111",
-		"plans":[{"id":"combined-30","name":"Combined 30","profile_plan":"combined","days":30,
+		"plans":[{"id":"gaming-30","name":"Gaming 30","profile_plan":"gaming","days":30,
 			"traffic_gb":50,"price":150000,"currency":"تومان","enabled":true}],
 		"config":{"brand_name":"Shop",
 			"card_number":"6037-0000-0000-0000","card_holder":"Holder","alert_telegram_id":"999"}}`, sbTestToken1)
@@ -390,17 +390,17 @@ func TestSalesBotWebhookRulesGateAndPurchase(t *testing.T) {
 		t.Error("accept did not edit the same message")
 	}
 	sbWebhook(t, ws, secret, sbCbUpdate(5, 222, "buyer", "menu:buy"))
-	if fake.lastCallbackDataIn(222, "profile:combined") == "" {
+	if fake.lastCallbackDataIn(222, "profile:gaming") == "" {
 		t.Fatalf("profile card missing; last %q", fake.lastTextTo(222))
 	}
-	if text := fake.lastTextTo(222); !strings.Contains(text, "Combined") || !strings.Contains(text, "150,000") {
+	if text := fake.lastTextTo(222); !strings.Contains(text, "Gaming") || !strings.Contains(text, "150,000") {
 		t.Errorf("profile card missing name/starting price: %q", text)
 	}
-	sbWebhook(t, ws, secret, sbCbUpdate(6, 222, "buyer", "profile:combined"))
-	if fake.lastCallbackDataIn(222, "plan:combined-30") == "" {
+	sbWebhook(t, ws, secret, sbCbUpdate(6, 222, "buyer", "profile:gaming"))
+	if fake.lastCallbackDataIn(222, "plan:gaming-30") == "" {
 		t.Fatalf("variant missing; last %q", fake.lastTextTo(222))
 	}
-	sbWebhook(t, ws, secret, sbCbUpdate(7, 222, "buyer", "plan:combined-30"))
+	sbWebhook(t, ws, secret, sbCbUpdate(7, 222, "buyer", "plan:gaming-30"))
 	pay := fake.lastCallbackDataIn(222, "pay:")
 	if pay == "" {
 		t.Fatalf("summary confirm-and-pay missing; last %q", fake.lastTextTo(222))
@@ -453,7 +453,7 @@ func TestSalesBotWebhookRulesGateAndPurchase(t *testing.T) {
 	if len(clients) != 1 {
 		t.Fatalf("clients after approval = %d, want 1; admin last=%q state=%+v", len(clients), fake.lastTextTo(111), ws.loadSalesBotState().Orders)
 	}
-	if clients[0].ProfilePlan != "combined" {
+	if clients[0].ProfilePlan != "gaming" {
 		t.Errorf("client profile = %q", clients[0].ProfilePlan)
 	}
 	if text := fake.lastTextTo(222); !strings.Contains(text, "/sub/") ||
@@ -542,7 +542,7 @@ func TestSalesBotTelegramFailureKeepsSettings(t *testing.T) {
 	fake.fail = map[string]bool{"setWebhook": true}
 
 	body := sbSaveBot(t, h, tok, fmt.Sprintf(`{"enabled":true,"token":%q,"admin_id":"111",
-		"plans":[{"id":"combined-30","name":"Combined 30","profile_plan":"combined","days":30,
+		"plans":[{"id":"gaming-30","name":"Gaming 30","profile_plan":"gaming","days":30,
 			"traffic_gb":50,"price":150000,"enabled":true}]}`, sbTestToken1))
 	if body["has_token"] != true || body["webhook_connected"] != false || body["status"] != salesBotStatusError {
 		t.Errorf("failed-connect view = %v", body)
@@ -570,7 +570,7 @@ func TestSalesBotRenewalAndStatePreservation(t *testing.T) {
 
 	// Seed an accepted buyer with a linked subscription expiring in 5 days.
 	client, err := ws.clients.ProvisionClient(service.CreateClientRequest{
-		Name: "Seed", Days: 5, ProfilePlan: "combined",
+		Name: "Seed", Days: 5, ProfilePlan: "gaming",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -599,8 +599,8 @@ func TestSalesBotRenewalAndStatePreservation(t *testing.T) {
 		t.Fatal("renew subscription button missing")
 	}
 	sbWebhook(t, ws, secret, sbCbUpdate(2, 222, "buyer", renewSub))
-	sbWebhook(t, ws, secret, sbCbUpdate(3, 222, "buyer", "rprofile:combined"))
-	sbWebhook(t, ws, secret, sbCbUpdate(4, 222, "buyer", "renewplan:combined-30"))
+	sbWebhook(t, ws, secret, sbCbUpdate(3, 222, "buyer", "rprofile:gaming"))
+	sbWebhook(t, ws, secret, sbCbUpdate(4, 222, "buyer", "renewplan:gaming-30"))
 	pay := fake.lastCallbackDataIn(222, "pay:")
 	if pay == "" {
 		t.Fatalf("renewal summary missing; last %q", fake.lastTextTo(222))
@@ -662,7 +662,7 @@ func TestSalesBotAdminCommandsSupportTrialLink(t *testing.T) {
 	sbWebhook(t, ws, secret, sbMsgUpdate(next(), 222, "buyer", "/start"))
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), 222, "buyer", "rules:accept"))
 
-	sbWebhook(t, ws, secret, sbMsgUpdate(next(), 111, "admin", "/setprice combined-30 200000"))
+	sbWebhook(t, ws, secret, sbMsgUpdate(next(), 111, "admin", "/setprice gaming-30 200000"))
 	if got := ws.loadSalesBot().Plans[0].Price; got != 200000 {
 		t.Errorf("setprice not synced to panel settings: %d", got)
 	}
@@ -706,6 +706,10 @@ func TestSalesBotAdminCommandsSupportTrialLink(t *testing.T) {
 		t.Fatalf("trial clients = %d, want 1", len(clients))
 	}
 	trial := clients[0]
+	// Legacy combined trial_profile delivers a gaming subscriber.
+	if trial.ProfilePlan != "gaming" {
+		t.Errorf("trial profile = %q, want gaming", trial.ProfilePlan)
+	}
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), 222, "buyer", "menu:trial"))
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), 222, "buyer", fake.lastCallbackDataIn(222, "trial:start:")))
 	if clients, _ := ws.clients.ListClients(); len(clients) != 1 {
@@ -789,15 +793,16 @@ func TestSalesBotModernPersianFlow(t *testing.T) {
 
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "menu:buy"))
 	if text := fake.lastTextTo(float64(buyer)); !strings.Contains(text, "خرید اشتراک") ||
-		!strings.Contains(text, "ترکیبی") || !strings.Contains(text, "از 150,000 تومان") {
+		!strings.Contains(text, "گیمینگ") || !strings.Contains(text, "از 150,000 تومان") {
 		t.Errorf("fa profile card incomplete: %q", text)
 	}
-	// Only the allowed profile is sellable (gaming/social absent).
-	if fake.lastCallbackDataIn(float64(buyer), "profile:gaming") != "" ||
-		fake.lastCallbackDataIn(float64(buyer), "profile:social") != "" {
-		t.Error("disallowed profile offered for sale")
+	// Gaming-only: only the gaming profile is sellable.
+	if fake.lastCallbackDataIn(float64(buyer), "profile:gaming") == "" ||
+		fake.lastCallbackDataIn(float64(buyer), "profile:social") != "" ||
+		fake.lastCallbackDataIn(float64(buyer), "profile:combined") != "" {
+		t.Error("profile cards are not gaming-only")
 	}
-	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "profile:combined"))
+	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "profile:gaming"))
 	if text := fake.lastTextTo(float64(buyer)); !strings.Contains(text, "انتخاب شما") ||
 		!strings.Contains(text, "30 روز") || !strings.Contains(text, "50 GB") {
 		t.Errorf("fa variant card incomplete: %q", text)
@@ -805,17 +810,17 @@ func TestSalesBotModernPersianFlow(t *testing.T) {
 	// Back to profiles, forward again, summary, edit back, summary,
 	// payment, send-receipt prompt, cancel.
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "menu:buy"))
-	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "profile:combined"))
-	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "plan:combined-30"))
+	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "profile:gaming"))
+	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "plan:gaming-30"))
 	if text := fake.lastTextTo(float64(buyer)); !strings.Contains(text, "خلاصه سفارش") {
 		t.Fatalf("fa summary missing: %q", text)
 	}
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "editorder"))
-	if fake.lastCallbackDataIn(float64(buyer), "profile:combined") == "" {
+	if fake.lastCallbackDataIn(float64(buyer), "profile:gaming") == "" {
 		t.Error("edit did not return to profile selection")
 	}
-	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "profile:combined"))
-	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "plan:combined-30"))
+	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "profile:gaming"))
+	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "plan:gaming-30"))
 	pay := fake.lastCallbackDataIn(float64(buyer), "pay:")
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", pay))
 	payText := fake.lastTextTo(float64(buyer))
@@ -852,8 +857,8 @@ func TestSalesBotModernPersianFlow(t *testing.T) {
 	// Full card-to-card purchase, then admin reject: buyer gets the
 	// short rejected card with support/main buttons, nothing created.
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "menu:buy"))
-	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "profile:combined"))
-	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "plan:combined-30"))
+	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "profile:gaming"))
+	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", "plan:gaming-30"))
 	pay = fake.lastCallbackDataIn(float64(buyer), "pay:")
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), buyer, "buyerfa", pay))
 	sbWebhook(t, ws, secret, sbMsgUpdate(next(), buyer, "buyerfa", "رسید پرداخت"))
@@ -862,7 +867,7 @@ func TestSalesBotModernPersianFlow(t *testing.T) {
 		t.Fatal("admin reject button missing")
 	}
 	adminCard := fake.lastTextTo(111)
-	for _, want := range []string{"سفارش جدید اشتراک", "@buyerfa", "ترکیبی", "150,000 تومان", "رسید"} {
+	for _, want := range []string{"سفارش جدید اشتراک", "@buyerfa", "گیمینگ", "150,000 تومان", "رسید"} {
 		if !strings.Contains(adminCard, want) {
 			t.Errorf("admin order card missing %q: %q", want, adminCard)
 		}
@@ -922,13 +927,13 @@ func TestSalesBotCardToCardOnlyAndMigration(t *testing.T) {
 		"users": map[string]any{"222": map[string]any{
 			"id": 222, "lang": "fa",
 			"session_state": "awaiting_receipt",
-			"session": map[string]any{"kind": "new", "plan_id": "combined-30",
+			"session": map[string]any{"kind": "new", "plan_id": "gaming-30",
 				"customer": "Old Name", "phone": "09120000000"},
 		}},
 		"orders": map[string]any{"old1": map[string]any{
 			"id": "old1", "kind": "new", "telegram_user_id": 222,
 			"customer": "Old Name", "phone": "09120000000",
-			"plan_id": "combined-30", "profile": "combined", "price": 1,
+			"plan_id": "gaming-30", "profile": "combined", "price": 1,
 			"days": 30, "quota_gb": 50, "payment_mode": "manual_approval",
 			"status": "pending", "created_at": 1, "updated_at": 1,
 		}},
@@ -960,8 +965,8 @@ func TestSalesBotCardToCardOnlyAndMigration(t *testing.T) {
 	}
 }
 
-// Buyer-copy scrubber, fa/en key parity, and the three profile cards
-// + delivery card rendered directly (all profiles sellable here).
+// Buyer-copy scrubber, fa/en key parity, and the gaming profile card
+// + delivery card rendered directly (legacy plans render as gaming).
 func TestSalesBotScrubParityAndCards(t *testing.T) {
 	for key := range salesBotText["en"] {
 		if _, ok := salesBotText["fa"][key]; !ok {
@@ -978,7 +983,7 @@ func TestSalesBotScrubParityAndCards(t *testing.T) {
 
 	ws, _, _, fake, cleanup := sbSetupBot(t)
 	defer cleanup()
-	// Widen the catalogue in-memory: render gaming/social/combined.
+	// Legacy social/combined plans in-memory must render as gaming only.
 	rt := ws.newSalesBotRuntime(context.Background(), ws.loadSalesBot())
 	rt.cfg.Plans = []service.SalesPlan{
 		{ID: "g30", Name: "G30", ProfilePlan: "gaming", Days: 30, TrafficGB: 50, Price: 100000, Enabled: true},
@@ -987,19 +992,23 @@ func TestSalesBotScrubParityAndCards(t *testing.T) {
 		{ID: "c30", Name: "C30", ProfilePlan: "combined", Days: 30, TrafficGB: 50, Price: 150000, Enabled: true},
 		{ID: "off", Name: "Off", ProfilePlan: "gaming", Days: 1, Price: 1, Enabled: false},
 	}
-	// Every profile is sellable, so all three cards render.
 	fake.reset()
 	rt.showProfiles(222, "fa", "buy")
 	text := fake.lastTextTo(222)
-	if !strings.Contains(text, "✨") || !strings.Contains(text, "🎮") || !strings.Contains(text, "💬") {
-		t.Errorf("profile cards wrong: %q", text)
+	if !strings.Contains(text, "🎮") || strings.Contains(text, "✨") || strings.Contains(text, "💬") {
+		t.Errorf("profile cards not gaming-only: %q", text)
+	}
+	if fake.lastCallbackDataIn(222, "profile:gaming") == "" ||
+		fake.lastCallbackDataIn(222, "profile:social") != "" ||
+		fake.lastCallbackDataIn(222, "profile:combined") != "" {
+		t.Error("profile callbacks not gaming-only")
 	}
 	sbAssertBuyerClean(t, fake.allTextsTo(222))
 
 	// Delivery card shape (fa): congrats, plan/duration/volume,
 	// expiry, copyable link + DNS, copy/guide/support buttons.
 	client, err := ws.clients.ProvisionClient(service.CreateClientRequest{
-		Name: "Seed", Days: 30, TrafficLimitGB: 50, ProfilePlan: "combined",
+		Name: "Seed", Days: 30, TrafficLimitGB: 50, ProfilePlan: "gaming",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1011,7 +1020,7 @@ func TestSalesBotScrubParityAndCards(t *testing.T) {
 		t.Fatal(err)
 	}
 	text = fake.lastTextTo(222)
-	for _, want := range []string{"اشتراک شما آماده است", "ترکیبی", "30 روز", "50 GB",
+	for _, want := range []string{"اشتراک شما آماده است", "گیمینگ", "30 روز", "50 GB",
 		"انقضا", "لینک اشتراک", "<code>", "/sub/", "DNS", "ثبت کنید"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("delivery card missing %q: %q", want, text)

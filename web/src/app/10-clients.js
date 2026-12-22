@@ -204,7 +204,7 @@ function renderClientsView(data) {
       statusBadge = '<span class="badge badge-block">NO QUOTA</span>';
     }
 
-    const profileName = c.profile_plan === 'social' ? 'Social' : c.profile_plan === 'combined' ? 'Combined' : 'Gaming';
+    const profileName = 'Gaming'; // gaming-only (legacy social/combined display as gaming)
     const profileBadge = `<span class="badge bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[9px]">${profileName}</span>`;
     let policyBadge = '';
     if (c.custom_policies && c.custom_policies.length > 0) {
@@ -571,7 +571,7 @@ function initClientEventListeners() {
             traffic_limit_gb: trafficGB,
             traffic_reset_cycle: cycle,
             custom_policies: addPolicyPicker.get(),
-            profile_plan: document.getElementById('client-profile-input')?.value || ''
+            profile_plan: 'gaming'
           })
         });
 

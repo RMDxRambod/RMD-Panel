@@ -308,12 +308,17 @@ func (f policyFilter) accept(rule string) bool {
 	// match. For the downloads veto this refusal is what keeps the veto
 	// permanently active: match() reads a refused downloads rule as "send it
 	// direct". Before a plan is configured the legacy games-only lock applies.
+	// Gaming-only: every non-game category (Discord/Twitch/Kick/
+	// Spotify/SoundCloud/Google/Social and the other locked presets)
+	// is refused here regardless of the configured plan or a synced
+	// plan definition, so no stored toggle can ever proxy it.
+	if lockedRuleNames[rule] {
+		return false
+	}
 	if f.planConfigured {
 		if _, isPreset := presetKeyByName[rule]; isPreset && !f.allowedNames[rule] {
 			return false
 		}
-	} else if lockedRuleNames[rule] {
-		return false
 	}
 	// Per-subscriber profile: even when several plans are allowed,
 	// this subscriber only ever gets their own profile's categories.
@@ -368,8 +373,8 @@ type Matcher struct {
 	// operator switch in the daemon sets it
 	// before any listener starts, and on every state change after that.
 	proxyDisabled bool
-	// plan/planConfigured/allowedKeys/allowedNames are the plan lock
-	// (policy_lock.go SetAllowedPlans). plans holds every allowed profile;
+	// plan/planConfigured/allowedKeys/allowedNames are the gaming-only
+	// lock (policy_lock.go SetAllowedPlans). plans holds ["gaming"] once configured;
 	// allowedKeys/allowedNames are their union (the global toggle surface),
 	// while each subscriber is narrowed to their own profile at match time.
 	plan           string
@@ -402,10 +407,9 @@ func NewMatcher() *Matcher {
 	for name := range defaultOffPresets {
 		m.disabledRules[name] = true
 	}
-	// Locked categories are refused by accept()/IsRuleEnabled via the plan
-	// lock, not via disabledRules: disabledRules is the operator's own toggle
-	// state, and poisoning it here would keep a social category off forever
-	// after a plan upgrade to social/combined.
+	// Locked categories are refused by accept()/IsRuleEnabled via the
+	// gaming-only lock, not via disabledRules: disabledRules is the
+	// operator's own toggle state for the game categories.
 	m.LoadDefaultPresets()
 	return m
 }
@@ -519,14 +523,14 @@ func (m *Matcher) SetRuleEnabled(ruleKey string, enabled bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if enabled {
+		// Non-game categories are always locked (gaming-only); a game
+		// category outside the synced gaming definition is locked too.
 		locked := lockedRuleNames[name]
-		if m.planConfigured {
+		if m.planConfigured && !locked {
 			_, isPreset := presetKeyByName[name]
 			locked = isPreset && !m.allowedNames[name]
 		}
 		if locked {
-			// Refuse without touching the operator toggle: if a later plan
-			// allows this category, its previous on/off state still applies.
 			return false
 		}
 	}
@@ -560,14 +564,15 @@ func (m *Matcher) ProxyEnabled() bool {
 // IsRuleEnabled reports whether a rule (policy key or preset name) is active.
 func (m *Matcher) IsRuleEnabled(rule string) bool {
 	name := resolveRuleName(rule)
+	if lockedRuleNames[name] {
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.planConfigured {
 		if _, isPreset := presetKeyByName[name]; isPreset && !m.allowedNames[name] {
 			return false
 		}
-	} else if lockedRuleNames[name] {
-		return false
 	}
 	return !m.disabledRules[name]
 }
@@ -600,10 +605,11 @@ func (m *Matcher) MatchForClient(domain string, clientPolicies []string) (Action
 }
 
 // MatchForClientProfile is MatchForClient narrowed to one subscriber's
-// profile_plan: only that profile's categories may proxy, and only while
-// the matcher still allows the profile. An empty profile (a record the
-// migration has not backfilled yet, or a bare matcher) keeps the global
-// behaviour; a named profile the matcher dropped proxies nothing.
+// profile_plan: gaming categories only. A legacy social/combined
+// profile_plan migrates to gaming here (social domains stay direct);
+// an unknown named profile proxies nothing. An empty profile (a record
+// the migration has not backfilled yet, or a bare matcher) keeps the
+// global gaming-only behaviour.
 func (m *Matcher) MatchForClientProfile(domain, profilePlan string, clientPolicies []string) (Action, string) {
 	return m.matchProfile(domain, profilePlan, clientPolicies)
 }

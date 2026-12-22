@@ -47,7 +47,7 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
         resp = self.client.post_form(
             "/admin/nodes/logical/new",
             {"gateway_id": gw["id"], "name": "Master Node",
-             "tenant_id": "master-a", "plan": "combined",
+             "tenant_id": "master-a", "plan": "gaming",
              "sni_domains": "", "registered_user_ips": ""})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         node = self.db("SELECT * FROM nodes WHERE tenant_id='master-a'")[0]
@@ -58,7 +58,7 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
                 "name": username, "brand_name": username,
                 "max_users": "10", "traffic_cap_gb": "100",
                 "expires_at_input": "",
-                "allowed_plans": ["gaming", "social", "combined"],
+                "allowed_plans": ["gaming"],
                 "node_mode": node_mode, "node_ids": list(node_ids)}
         resp = self.client.post_form("/admin/resellers/new", form)
         self.assertEqual(resp["status"], 302, resp["body"][:400])
@@ -139,7 +139,7 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
 
         # Own user on own node works; master node is refused.
         form = {"node_id": own_node["id"], "customer": "C",
-                "username": "ownuser", "plan": "combined",
+                "username": "ownuser", "plan": "gaming",
                 "registered_ip": "203.0.113.1", "traffic_cap_gb": "10",
                 "max_clients": "2", "expires_at_input": ""}
         self.assertEqual(
@@ -171,9 +171,9 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         try:
             main_ids = {r["id"] for r in dns_sales._candidate_nodes(
-                conn, dns_sales.MAIN, "combined")}
+                conn, dns_sales.MAIN, "gaming")}
             own_ids = {r["id"] for r in dns_sales._candidate_nodes(
-                conn, own["id"], "combined")}
+                conn, own["id"], "gaming")}
         finally:
             conn.close()
         self.assertNotIn(own_node["id"], main_ids)
@@ -208,7 +208,7 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
                                       [master_node["id"]])
         rc = self.reseller_client("switcher")
         form = {"node_id": master_node["id"], "customer": "C",
-                "username": "olduser", "plan": "combined",
+                "username": "olduser", "plan": "gaming",
                 "registered_ip": "203.0.113.2", "traffic_cap_gb": "10",
                 "max_clients": "2", "expires_at_input": ""}
         self.assertEqual(
@@ -220,7 +220,7 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
                 "name": "switcher", "brand_name": "switcher",
                 "max_users": "10", "traffic_cap_gb": "100",
                 "expires_at_input": "",
-                "allowed_plans": ["gaming", "social", "combined"],
+                "allowed_plans": ["gaming"],
                 "node_mode": "own", "node_ids": []}
         resp = self.client.post_form(
             "/admin/resellers/%s/edit" % reseller["id"], edit)

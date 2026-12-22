@@ -21,7 +21,7 @@
 <p align="center">
   <strong>Gaming DNS panel with nodes, resellers & Telegram sales bots</strong><br>
   Install one panel on your own host or server, join node servers with a one-time code,<br>
-  sell gaming / social / combined DNS plans, and let resellers run their own shop inside your panel.
+  sell gaming DNS plans, and let resellers run their own shop inside your panel.
 </p>
 
 <p align="center">
@@ -204,16 +204,14 @@ flowchart TB
 
 ## 🎮 Plans
 
-Three built-in plan profiles; the admin controls which plans each reseller may sell,
-and the panel + bots enforce it server-side.
+One built-in plan profile — gaming only. The admin controls whether each
+reseller may sell it, and the panel + bots enforce it server-side.
 
 | Plan | What it opens |
 |---|---|
 | 🎮 **Gaming** | 17 gaming categories: Riot/Valorant, Epic/Fortnite, Steam/CS2, PUBG, Call of Duty, Supercell, EA, Blizzard, Ubisoft, Rockstar, Xbox, PlayStation, Roblox, Shooters Extra, Anime/Gacha, Sports/Racing, Co-op/Survival |
-| 📱 **Social** | Discord, Twitch, Kick, Spotify, SoundCloud, Google/YouTube, Social |
-| 🔀 **Combined** | Gaming + Social (24 categories) |
 
-Always locked in every plan (heavy or risky traffic): cloud gaming (GeForce NOW),
+Always locked in the gaming plan (heavy or risky traffic): cloud gaming (GeForce NOW),
 AI, Dev403, Downloads, AdBlock, FamilySafe. Category rules sync from the panel to
 nodes without a restart.
 
@@ -387,7 +385,7 @@ Be honest with your users; this is where gaming DNS products usually oversell.
 - **It is not a VPN.** Only DNS answers for selected domains point at the node, and the following TCP/TLS connection is relayed. Everything else goes direct.
 - **Game UDP traffic goes direct** to the game servers (voice, physics, tick rate). Login, lobby, matchmaking, store and TCP APIs may pass through the node.
 - **TLS stays end-to-end** between the user and the real destination; the node relays encrypted bytes.
-- **Heavy traffic costs real bandwidth.** Game downloads/updates, video streaming, YouTube/Twitch/Spotify and cloud gaming through the node will burn server traffic fast — that is why Downloads and GeForce NOW are locked off in plans.
+- **Heavy traffic costs real bandwidth.** Game downloads/updates and cloud gaming through the node will burn server traffic fast — that is why Downloads and GeForce NOW are locked off in plans.
 - **DNS itself is tiny**; your server bill comes from relayed TCP data.
 - A node needs **53 and 443 free on its IP**. If another service owns 443 on that IP, you need a dedicated IP — no installer magic changes that.
 - Whether selling access is legal depends on your jurisdiction and what you open with it. Calling it “DNS” does not change that. You are responsible for how you operate it.

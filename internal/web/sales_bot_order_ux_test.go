@@ -32,12 +32,12 @@ func TestSalesBotOrderUX(t *testing.T) {
 		!strings.Contains(text, "/month") {
 		t.Errorf("profile card missing monthly equivalent: %q", text)
 	}
-	sbWebhook(t, ws, secret, sbCbUpdate(5, 222, "buyer", "profile:combined"))
+	sbWebhook(t, ws, secret, sbCbUpdate(5, 222, "buyer", "profile:gaming"))
 	if text := fake.lastTextTo(222); !strings.Contains(text, "/month") ||
 		!strings.Contains(text, "validity starts") {
 		t.Errorf("variant card missing comparison lines: %q", text)
 	}
-	sbWebhook(t, ws, secret, sbCbUpdate(6, 222, "buyer", "plan:combined-30"))
+	sbWebhook(t, ws, secret, sbCbUpdate(6, 222, "buyer", "plan:gaming-30"))
 	pay := fake.lastCallbackDataIn(222, "pay:")
 	sbWebhook(t, ws, secret, sbCbUpdate(7, 222, "buyer", pay))
 	sbWebhook(t, ws, secret, sbMsgUpdate(8, 222, "buyer", "receipt text one"))

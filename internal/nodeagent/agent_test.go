@@ -55,8 +55,10 @@ func (f *fakeCentral) handler() http.Handler {
 func boolPtr(b bool) *bool { return &b }
 
 // gatewayConfigV1: two logical tenants sharing the gateway IP, both with
-// the same registered client address (127.0.0.1 in the lab) but disjoint
-// plans — gaming vs social.
+// the same registered client address (127.0.0.1 in the lab). Gaming-only:
+// the second tenant is a legacy social tenant that must migrate to
+// gaming (steam proxies, discord never does). Rules are disjoint
+// (riot vs steam) so the shared address routes unambiguously.
 func gatewayConfigV1() *RemoteConfig {
 	return &RemoteConfig{
 		ConfigVersion: 1,
@@ -65,16 +67,18 @@ func gatewayConfigV1() *RemoteConfig {
 			{
 				TenantID: "gaming-tenant", Enabled: boolPtr(true), Domain: "g.example.com",
 				AllowedPlans: []string{"gaming"},
+				Rules:        map[string]bool{"enable_steam": false},
 				Clients: []RemoteClient{{
 					ID: "g1", Name: "Gamer", AllowedIPs: []string{"127.0.0.1"},
 					ProfilePlan: "gaming", Enabled: boolPtr(true),
 				}},
 			},
 			{
-				TenantID: "social-tenant", Enabled: boolPtr(true), Domain: "s.example.com",
+				TenantID: "legacy-tenant", Enabled: boolPtr(true), Domain: "s.example.com",
 				AllowedPlans: []string{"social"},
+				Rules:        map[string]bool{"enable_riot": false, "enable_discord": true},
 				Clients: []RemoteClient{{
-					ID: "s1", Name: "Social", AllowedIPs: []string{"127.0.0.1"},
+					ID: "s1", Name: "Legacy", AllowedIPs: []string{"127.0.0.1"},
 					ProfilePlan: "social", Enabled: boolPtr(true),
 				}},
 			},
@@ -148,19 +152,30 @@ func TestGatewayJoinServeDisableTenantAndGlobal(t *testing.T) {
 		t.Fatal("status file leaks credential/join code")
 	}
 
-	// Same registered IP, disjoint plans: the queried domain routes.
+	// Same registered IP, disjoint rules: the queried domain routes.
+	// The legacy social tenant migrated to gaming: steam proxies,
+	// discord stays direct even though its snapshot enabled it.
 	if got := answerIP(queryDNS(t, cfg.DNSPort, "riotgames.com")); got != "127.0.0.1" {
 		t.Fatalf("gaming domain answer = %q, want gateway IP (proxied)", got)
 	}
-	if got := answerIP(queryDNS(t, cfg.DNSPort, "discord.com")); got != "127.0.0.1" {
-		t.Fatalf("social domain answer = %q, want gateway IP (proxied)", got)
+	if got := answerIP(queryDNS(t, cfg.DNSPort, "store.steampowered.com")); got != "127.0.0.1" {
+		t.Fatalf("legacy-tenant steam answer = %q, want gateway IP (migrated gaming)", got)
 	}
-	// SNI routing picks the same tenants.
+	if resp := queryDNS(t, cfg.DNSPort, "discord.com"); resp.Rcode == dns.RcodeSuccess && answerIP(resp) == "127.0.0.1" {
+		t.Fatal("discord.com proxied, want always locked direct")
+	}
+	// SNI routing picks the same tenants; discord never routes.
 	if route, ok := agent.Route("127.0.0.1", "riotgames.com", true, cfg.HTTPSPort); !ok || route.TenantID != "gaming-tenant" {
 		t.Fatalf("SNI route riotgames = %+v, %v", route, ok)
 	}
-	if route, ok := agent.Route("127.0.0.1", "discord.com", true, cfg.HTTPSPort); !ok || route.TenantID != "social-tenant" {
-		t.Fatalf("SNI route discord = %+v, %v", route, ok)
+	if route, ok := agent.Route("127.0.0.1", "store.steampowered.com", true, cfg.HTTPSPort); !ok || route.TenantID != "legacy-tenant" {
+		t.Fatalf("SNI route steam = %+v, %v", route, ok)
+	}
+	// Discord may resolve to a tenant for direct answers, but the
+	// relay gate must refuse it: social is always locked.
+	if route, ok := agent.Route("127.0.0.1", "discord.com", true, cfg.HTTPSPort); ok &&
+		route.PublicDomainAllowed("discord.com") {
+		t.Fatalf("SNI route discord allowed relay: %+v", route)
 	}
 	if _, ok := agent.Route("127.0.0.9", "riotgames.com", true, cfg.HTTPSPort); ok {
 		t.Fatal("unregistered source routed")
@@ -202,8 +217,8 @@ func TestGatewayJoinServeDisableTenantAndGlobal(t *testing.T) {
 	if err := agent.heartbeatOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := answerIP(queryDNS(t, cfg.DNSPort, "discord.com")); got != "127.0.0.1" {
-		t.Fatalf("social domain after gaming disable = %q", got)
+	if got := answerIP(queryDNS(t, cfg.DNSPort, "store.steampowered.com")); got != "127.0.0.1" {
+		t.Fatalf("legacy steam after gaming disable = %q", got)
 	}
 	resp := queryDNS(t, cfg.DNSPort, "riotgames.com")
 	if answerIP(resp) == "127.0.0.1" && resp.Rcode == dns.RcodeSuccess {
@@ -264,8 +279,8 @@ func TestGatewayJoinServeDisableTenantAndGlobal(t *testing.T) {
 	if err := agent.heartbeatOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := answerIP(queryDNS(t, cfg.DNSPort, "discord.com")); got != "127.0.0.1" {
-		t.Fatalf("social domain after re-enable = %q", got)
+	if got := answerIP(queryDNS(t, cfg.DNSPort, "store.steampowered.com")); got != "127.0.0.1" {
+		t.Fatalf("legacy steam after re-enable = %q", got)
 	}
 }
 

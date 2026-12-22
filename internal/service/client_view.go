@@ -45,6 +45,8 @@ func (s *ClientService) ViewClient(c *database.Client) ClientView {
 		return ClientView{}
 	}
 	view := ClientView{Client: *c}
+	// Legacy social/combined records display as gaming (migrated).
+	s.migrateStoredProfile(&view.Client)
 	view.TrafficUsedBytes = s.TrafficUsed(c)
 	view.QuotaExceeded = quotaExceededFor(view.TrafficUsedBytes, view.TrafficLimitGB)
 	if next, ok := NextTrafficReset(c); ok {
@@ -67,6 +69,7 @@ func (s *ClientService) ListClientViews() ([]ClientView, error) {
 	views := make([]ClientView, 0, len(clients))
 	for i := range clients {
 		view := ClientView{Client: clients[i]}
+		s.migrateStoredProfile(&view.Client)
 		view.QuotaExceeded = quotaExceededFor(view.TrafficUsedBytes, view.TrafficLimitGB)
 		if next, ok := NextTrafficReset(&clients[i]); ok {
 			view.NextTrafficReset = &next

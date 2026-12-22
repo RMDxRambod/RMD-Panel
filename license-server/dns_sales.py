@@ -133,8 +133,8 @@ def main_settings(app, conn):
                         or bot.get("manager_chat_id") or ""),
         "trial_days": master.get_int_setting(
             conn, "dns_sales_trial_days", 0, 0, 30),
-        "trial_plan": master.get_setting(
-            conn, "dns_sales_trial_plan", "combined"),
+        "trial_plan": master.normalize_plan(master.get_setting(
+            conn, "dns_sales_trial_plan", "gaming")) or "gaming",
         "default_node_id": master.get_setting(
             conn, "dns_sales_default_node_id", ""),
         "brand": "RMD PANEL",
@@ -160,7 +160,8 @@ def reseller_settings(app, conn, reseller):
         "faq": reseller["bot_faq"],
         "admin_id": str(reseller["bot_admin_telegram_id"] or ""),
         "trial_days": int(reseller["bot_trial_days"] or 0),
-        "trial_plan": reseller["bot_trial_plan"] or "combined",
+        "trial_plan": master.normalize_plan(
+            reseller["bot_trial_plan"]) or "gaming",
         "default_node_id": "",
         "brand": reseller["brand_name"] or reseller["name"] or
         "RMD PANEL",
@@ -236,7 +237,8 @@ def list_offers(conn, owner, kind=None, enabled_only=False):
         allowed = master.reseller_allowed_plans(reseller) \
             if reseller is not None else []
         rows = [r for r in rows if r["kind"] != "dns"
-                or r["plan"] in allowed]
+                or (master.normalize_plan(r["plan"]) or "gaming")
+                in allowed]
     return rows
 
 
@@ -299,8 +301,8 @@ def parse_offer_form(form, owner, kind, conn=None):
         return min(value, maximum)
     title_fa = (form.get("title_fa") or "").strip()[:80]
     title_en = (form.get("title_en") or "").strip()[:80]
-    plan = form.get("plan") or "combined"
-    if plan not in master.PLANS:
+    plan = master.normalize_plan(form.get("plan") or "gaming")
+    if plan is None:
         return None, "plan"
     if owner != MAIN and kind == "dns" and conn is not None:
         reseller = master.get_reseller(conn, owner)
@@ -441,9 +443,8 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
     now = int(now or app.now())
     settings = settings_for(app, conn, owner)
     if trial_days:
-        plan = (settings or {}).get("trial_plan") or "combined"
-        if plan not in master.PLANS:
-            plan = "combined"
+        plan = master.normalize_plan(
+            (settings or {}).get("trial_plan")) or "gaming"
         months, days, cap, max_clients = 0, int(trial_days), 0, 0
         if owner != MAIN:
             _r = master.get_reseller(conn, owner)
@@ -455,7 +456,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
                 if int(_r["traffic_cap_bytes"] or 0) > 0:
                     cap = GB  # capped reseller: trial must carry a cap
     else:
-        plan = offer["plan"]
+        plan = master.normalize_plan(offer["plan"]) or "gaming"
         months = int(offer["duration_months"] or 0)
         days = int(offer["duration_days"] or 0)
         cap = int(offer["traffic_cap_bytes"] or 0)
@@ -725,7 +726,12 @@ def create_order(conn, owner, offer, telegram_user_id,
         "?,?,?,?,'pending',?,?,?,?,?,?,?)",
         (order_id, owner, offer["kind"], offer["id"],
          offer_title(offer, "fa"),
-         json.dumps(dict(offer)), str(telegram_user_id),
+         json.dumps(dict(dict(offer), plan="gaming",
+                         allowed_plans=json.dumps(
+                             master.normalize_allowed_plans(
+                                 dict(offer).get("allowed_plans"),
+                                 fallback="gaming")))),
+         str(telegram_user_id),
          telegram_username or "", int(offer["price"] or 0),
          receipt_file_id, receipt_kind, (receipt_text or "")[:2000],
          renew_user_id, renew_reseller_id, now, now))
@@ -2081,9 +2087,10 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
     def val(key, default=""):
         return esc(v.get(key, default))
     cap_gb = int(v.get("traffic_cap_bytes") or 0) // GB
-    plans = list(master.PLANS) if allowed_plans is None else [
-        p for p in master.PLANS if p in allowed_plans]
-    plan = v.get("plan") or (plans[0] if plans else "")
+    plans = list(master.PLANS) if allowed_plans is None else \
+        master.normalize_allowed_plans(allowed_plans, allow_empty=True)
+    plan = master.normalize_plan(v.get("plan")) or \
+        (plans[0] if plans else "")
     if plans and plan not in plans:
         plan = plans[0]
     plan_opts = "".join(
@@ -2435,7 +2442,8 @@ def handle_offer_action(app, req, conn, owner, base, offer_id,
         if not offer["enabled"] and owner != MAIN and \
                 offer["kind"] == "dns":
             reseller = master.get_reseller(conn, owner)
-            if reseller is None or offer["plan"] not in \
+            if reseller is None or (master.normalize_plan(
+                    offer["plan"]) or "gaming") not in \
                     master.reseller_allowed_plans(reseller):
                 return _sales_error(
                     req, owner, base,
@@ -2567,9 +2575,8 @@ def handle_admin_sales(app, req, conn):
         card = re.sub(r"\D", "", form.get("card_number") or "")
         if card and not valid_card(card):
             return master.redirect(req, "/admin/sales?err=card")
-        plan = form.get("trial_plan") or "combined"
-        if plan not in master.PLANS:
-            plan = "combined"
+        plan = master.normalize_plan(
+            form.get("trial_plan") or "gaming") or "gaming"
         values = {
             "dns_sales_enabled": "1" if form.get("enabled") else "0",
             "dns_sales_card_number": card,
@@ -2719,7 +2726,7 @@ def handle_reseller_sales(app, req, conn, reseller):
             bot_username = "@" + bot_username
         admin_id = re.sub(r"\D", "",
                           form.get("admin_telegram_id") or "")
-        plan = form.get("trial_plan") or "combined"
+        plan = master.normalize_plan(form.get("trial_plan") or "gaming")
         if plan not in master.reseller_allowed_plans(reseller):
             return master.redirect(
                 req, "/reseller/sales?err=plan_not_allowed")

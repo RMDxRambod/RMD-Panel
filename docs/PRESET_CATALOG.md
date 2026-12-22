@@ -14,10 +14,8 @@ All routing rules are updated for **Zero Packet Loss**, **Direct Region Matchmak
 - [🏕️ 4. Co-Op, Survival & Strategy](#-4-co-op-survival--strategy)
 - [👑 5. Major Publishers & Ecosystems](#-5-major-publishers--ecosystems)
 - [🖥️ 6. Cloud Gaming, Emulators & Utilities](#-6-cloud-gaming-emulators--utilities)
-- [🎬 7. Streaming, Voice & Media](#-7-streaming-voice--media)
-- [🛡️ 8. Anti-Cheat Handshake Support](#-8-anti-cheat-handshake-support)
-- [🛠️ 9. Developer & AI 403 Suite](#-9-developer--ai-403-suite)
-- [🆕 10. New in v2.2.0 — Google, AI & Social](#-10-new-in-v220--google-ai--social)
+- [🛡️ 7. Anti-Cheat Handshake Support](#-7-anti-cheat-handshake-support)
+- [🛠️ 8. Developer & AI 403 Suite](#-8-developer--ai-403-suite)
 
 ---
 
@@ -162,7 +160,7 @@ WhitePrivateDns supports whole-ecosystem anti-sanction routing for the world's l
 - **Vivox Voice** — passed through directly rather than proxied, see the note below
 
 > **Voice traffic is deliberately not proxied.** In-game voice — Vivox for Riot
-> titles, `*.discord.media` for Discord — carries its audio as UDP, and the SNI
+> titles, and the SNI
 > proxy is a TCP service. Answering those names with the proxy's address would hand
 > the client somewhere nothing is listening, so voice would show as connected and
 > carry no audio. WhitePrivateDns answers them with the real address instead. Text chat and
@@ -231,19 +229,7 @@ WhitePrivateDns supports whole-ecosystem anti-sanction routing for the world's l
 
 ---
 
-## 🎬 7. Streaming, Voice & Media
-
-| Service | Category | Features Unblocked & Optimized |
-| :--- | :--- | :--- |
-| **Discord** | Voice & Chat | Gateway & WebSocket Heartbeats, File & Video Uploads, Client Auto-Updater, RTC voice passed through (see §5) |
-| **Spotify** | Music Streaming | 403 Bypass, Audio Playback CDN (`scdn.co`, `audio-ak-spotify-com`), Login |
-| **SoundCloud** | Music Streaming | Track Streaming CDN (`sndcdn.com`), High-Speed Audio Buffering |
-| **Twitch** | Live Video | Live Stream Playback, Chat WebSockets, Twitch Clips CDN |
-| **Kick.com** | Live Video | Low-Latency Live Video Streams, Chat WebSocket Channel |
-
----
-
-## 🛡️ 8. Anti-Cheat Handshake Support
+## 🛡️ 7. Anti-Cheat Handshake Support
 
 Anti-cheats often fail on restricted networks during startup. WhitePrivateDns provides dedicated transparent SNI proxying for:
 - **Riot Vanguard** (`vanguard.riotgames.com`, `anticheat.riotgames.com`)
@@ -255,7 +241,7 @@ Anti-cheats often fail on restricted networks during startup. WhitePrivateDns pr
 
 ---
 
-## 🛠️ 9. Developer & AI 403 Suite
+## 🛠️ 8. Developer & AI 403 Suite
 
 Bypasses 403 Forbidden sanctions on software development, AI models, and infrastructure:
 
@@ -271,55 +257,3 @@ Bypasses 403 Forbidden sanctions on software development, AI models, and infrast
   <b>WhitePrivateDns</b> — Built for Gamers, Developers & Power Users.<br>
   <i>Zero Ping Overhead · Sharded In-Memory Cache · Transparent Zero-Knowledge SNI Proxy</i>
 </p>
-
----
-
-## 🆕 10. New in v2.2.0 — Google, AI & Social
-
-Three new categories shipped in v2.2.0, default on like every other proxy
-category, independently toggleable, and per-client selectable. The table keys
-are what `POST /api/v1/policies {"key":…,"enabled":…}` takes.
-
-### Google Services (`enable_google`)
-
-Search, Gmail and YouTube. The shared CDN zones are deliberately **excluded**
-(so the fast-path costs stay off multi-tenant infrastructure) and the update
-CDNs are forced direct.
-
-| Domain group | Hosts |
-| :--- | :--- |
-| Search | `google.com`, `*.google.com`, `youtu.be`, `*.youtu.be`, `gg.gg`, `*.gg.gg` |
-| Gmail | `gmail.com`, `*.gmail.com` |
-| YouTube | `youtube.com`, `*.youtube.com`, `youtube-nocookie.com`, `*.youtube-nocookie.com`, `ytimg.com`, `*.ytimg.com`, `googlevideo.com`, `*.googlevideo.com` |
-
-### AI Assistants & Platforms (`enable_ai`)
-
-Beyond the OpenAI/Anthropic/Hugging Face trio the Developer 403 Suite already
-carries. Every entry is a specific vendor's own domain.
-
-| Vendor | Hosts |
-| :--- | :--- |
-| Microsoft Copilot | `copilot.microsoft.com`, `bing.com`, `*.bing.com` |
-| Perplexity | `perplexity.ai`, `*.perplexity.ai` |
-| xAI / Grok | `x.ai`, `*.x.ai`, `grok.com`, `*.grok.com` |
-| DeepSeek | `deepseek.com`, `*.deepseek.com` |
-| Mistral | `mistral.ai`, `*.mistral.ai` |
-| OpenRouter / Together / Groq | `openrouter.ai`, `*.openrouter.ai`, `together.ai`, `*.together.ai`, `groq.com`, `*.groq.com` |
-| Poe / Midjourney / You | `poe.com`, `*.poe.com`, `midjourney.com`, `*.midjourney.com`, `you.com`, `*.you.com` |
-| Claude (web) | `lechat.claude.com` |
-
-### Social & Messaging (`enable_social`)
-
-Facebook/Meta's CDN (`fbcdn.net`) and Instagram's (`cdninstagram.com`) are
-platform-owned rather than shared multi-tenant infrastructure, so they belong
-here the way `discordcdn.com` belongs to the Discord preset.
-
-| Platform | Hosts |
-| :--- | :--- |
-| X (Twitter) | `x.com`, `*.x.com`, `twitter.com`, `*.twitter.com`, `twimg.com`, `*.twimg.com`, `t.co` |
-| Instagram | `instagram.com`, `*.instagram.com`, `cdninstagram.com`, `*.cdninstagram.com`, `instagr.am` |
-| Facebook / Messenger | `facebook.com`, `*.facebook.com`, `fbcdn.net`, `*.fbcdn.net`, `fb.com`, `*.fb.com`, `fb.me`, `fbsbx.com`, `*.fbsbx.com`, `facebook.net`, `*.facebook.net`, `messenger.com`, `*.messenger.com`, `m.me` |
-| WhatsApp | `whatsapp.com`, `*.whatsapp.com`, `whatsapp.net`, `*.whatsapp.net`, `wa.me` |
-| Threads | `threads.net`, `*.threads.net` |
-| Telegram | `telegram.org`, `*.telegram.org`, `t.me` |
-| Reddit | `reddit.com`, `*.reddit.com`, `redd.it`, `*.redditstatic.com`, `*.redditstatic.com` |

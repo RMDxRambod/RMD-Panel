@@ -29,8 +29,8 @@ func TestSalesBotAdminDashboardFlow(t *testing.T) {
 	msg(222, "buyer", "/start")
 	cb(222, "buyer", "rules:accept")
 	cb(222, "buyer", "menu:buy")
-	cb(222, "buyer", "profile:combined")
-	cb(222, "buyer", "plan:combined-30")
+	cb(222, "buyer", "profile:gaming")
+	cb(222, "buyer", "plan:gaming-30")
 	pay := fake.lastCallbackDataIn(222, "pay:")
 	if pay == "" {
 		t.Fatal("summary confirm missing")
@@ -199,14 +199,14 @@ func TestSalesBotAdminDashboardFlow(t *testing.T) {
 	if strings.Contains(settings, "chat_id") || strings.Contains(settings, "999") {
 		t.Errorf("settings leaks technical id:\n%s", settings)
 	}
-	for _, data := range []string{"adm:edit:card", "adm:edit:price:combined-30",
+	for _, data := range []string{"adm:edit:card", "adm:edit:price:gaming-30",
 		"adm:edit:contact", "adm:alert:here", "adm:alert:code"} {
 		if fake.callbackDataIn(111, data) == "" {
 			t.Errorf("settings button %s missing", data)
 		}
 	}
 
-	cb(111, "admin", "adm:edit:price:combined-30")
+	cb(111, "admin", "adm:edit:price:gaming-30")
 	if text := fake.lastTextTo(111); !strings.Contains(text, "قیمت فعلی") {
 		t.Fatalf("price guide missing: %q", text)
 	}
@@ -219,7 +219,7 @@ func TestSalesBotAdminDashboardFlow(t *testing.T) {
 	}
 
 	// Invalid price re-prompts instead of dropping the flow.
-	cb(111, "admin", "adm:edit:price:combined-30")
+	cb(111, "admin", "adm:edit:price:gaming-30")
 	msg(111, "admin", "abc")
 	if text := fake.lastTextTo(111); !strings.Contains(text, "قیمت معتبر نیست") {
 		t.Errorf("invalid price not re-prompted: %q", text)

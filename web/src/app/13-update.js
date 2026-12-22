@@ -165,10 +165,9 @@ document.addEventListener('DOMContentLoaded', () => {
 // =======================================================
 // PLAN POLICY LOCKS
 // =======================================================
-// The panel is open source with no activation gate: gaming, social and
-// combined are all available. Only the always-locked categories
-// (platforms-extra, ai, dev403, adblock, familysafe, downloads) stay
-// locked in every plan. The server enforces the same whitelist in the
+// Gaming-only: Discord/Twitch/Kick/Spotify/SoundCloud/Google/Social
+// are always locked, as are platforms-extra, ai, dev403, adblock,
+// familysafe and downloads. The server enforces the same lock in the
 // matcher; this only mirrors it so a locked category never looks
 // switchable.
 const PLAN_GAMING_PRESETS = [
@@ -183,6 +182,7 @@ const PLAN_SOCIAL_PRESETS = [
   'preset-google', 'preset-social'
 ];
 const PLAN_ALWAYS_LOCKED_PRESETS = [
+  ...PLAN_SOCIAL_PRESETS,
   'preset-platforms-extra', 'preset-ai', 'preset-dev403',
   'preset-adblock', 'preset-familysafe', 'preset-downloads'
 ];
@@ -193,7 +193,7 @@ const PLAN_ALWAYS_LOCKED_PRESETS = [
 // so no render path can leave a locked category looking on.
 function applyPlanPolicyLocks() {
   const locked = new Set(PLAN_ALWAYS_LOCKED_PRESETS);
-  const all = [...PLAN_GAMING_PRESETS, ...PLAN_SOCIAL_PRESETS, ...PLAN_ALWAYS_LOCKED_PRESETS];
+  const all = [...PLAN_GAMING_PRESETS, ...PLAN_ALWAYS_LOCKED_PRESETS];
   all.forEach((id) => {
     const input = document.getElementById(id);
     if (!input) return;
@@ -228,11 +228,11 @@ function applyPlanPolicyLocks() {
       }
     }
   });
-  // Quick profiles: gaming and social are always available; dev and
-  // privacy stay locked because their categories are locked in every plan.
+  // Quick profiles: only gaming is available; streamer/dev/privacy
+  // stay locked (gaming-only).
   const profileState = {
     'profile-gaming-btn': true,
-    'profile-streamer-btn': true,
+    'profile-streamer-btn': false,
     'profile-dev-btn': false,
     'profile-privacy-btn': false
   };
@@ -241,7 +241,7 @@ function applyPlanPolicyLocks() {
     if (!btn) return;
     btn.disabled = !allowed;
     btn.classList.toggle('policy-locked-profile', !allowed);
-    if (!allowed) btn.title = 'Locked in every plan'; else btn.removeAttribute('title');
+    if (!allowed) btn.title = 'Locked — gaming only'; else btn.removeAttribute('title');
   });
   safeFeatherReplace();
 }
@@ -410,8 +410,8 @@ function applyPanelBrand(b) {
   }
   const slogan = document.getElementById('panel-slogan');
   if (slogan) slogan.textContent = b.slogan || '';
-  // Profile selects offer every plan (gaming, social, combined).
-  const allowed = ['gaming', 'social', 'combined'];
+  // Profile selects offer gaming only.
+  const allowed = ['gaming'];
   ['client-profile-input', 'edit-client-profile'].forEach((id) => {
     const sel = document.getElementById(id);
     if (!sel || !allowed.length) return;

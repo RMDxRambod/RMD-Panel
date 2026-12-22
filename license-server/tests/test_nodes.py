@@ -166,10 +166,14 @@ class NodeModeTest(unittest.TestCase):
         self.assertTrue(config["sync"]["plan_catalog_included"])
         self.assertTrue(config["sync"]["plan_definitions_synced"])
         self.assertEqual([p["id"] for p in config["plans"]],
-                         ["gaming", "social", "combined"])
+                         ["gaming"])
+        self.assertEqual(list(config["plan_definitions"]), ["gaming"])
         self.assertEqual(len(config["plan_definitions"]["gaming"]), 17)
-        self.assertEqual(len(config["plan_definitions"]["social"]), 7)
-        self.assertEqual(len(config["plan_definitions"]["combined"]), 24)
+        self.assertTrue(set(config["plan_definitions"]["gaming"])
+                        .isdisjoint({"enable_discord", "enable_twitch",
+                          "enable_kick", "enable_spotify",
+                          "enable_soundcloud", "enable_google",
+                          "enable_social"}))
         self.assertEqual(config["tenants"][0]["plan_definitions"],
                          config["plan_definitions"])
         self.assertEqual(len(config["tenants"]), 1)
@@ -408,7 +412,8 @@ class NodeModeTest(unittest.TestCase):
         nodes = data["config"]["nodes"]
         self.assertEqual([n["tenant_id"] for n in nodes],
                          ["tenant-a", "tenant-b"])
-        self.assertEqual(nodes[1]["plan"], "social")
+        # Submitted as the retired "social" plan: stored/synced gaming.
+        self.assertEqual(nodes[1]["plan"], "gaming")
         page = self.client.get("/admin/nodes")["body"]
         self.assertIn("Tenant A", page)
         self.assertIn("Tenant B", page)
@@ -445,7 +450,8 @@ class NodeModeTest(unittest.TestCase):
         node = [n for n in beat["config"]["nodes"]
                 if n["node_id"] == node_id][0]
         self.assertEqual(node["name"], "Tenant A2")
-        self.assertEqual(node["plan"], "combined")
+        # Edited with the retired "combined" plan: synced as gaming.
+        self.assertEqual(node["plan"], "gaming")
         self.assertEqual(node["sni_domains"], ["new.example.com"])
         self.assertEqual(node["registered_user_ips"], ["203.0.113.99"])
         self.assertGreater(beat["config_version"],
@@ -777,7 +783,7 @@ class NodeModeTest(unittest.TestCase):
         bad = dict(form, node_id=node_b, username="ru2")
         self.assertEqual(
             rc.post_form("/reseller/users/new", bad)["status"], 400)
-        bad = dict(form, username="ru3", plan="social",
+        bad = dict(form, username="ru3", plan="bogus-plan",
                    traffic_cap_gb="1")
         self.assertEqual(
             rc.post_form("/reseller/users/new", bad)["status"], 400)

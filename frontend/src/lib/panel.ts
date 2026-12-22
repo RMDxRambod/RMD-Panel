@@ -44,7 +44,6 @@ export const useSalesBot = (enabled = true) =>
     retry: false,
     enabled,
   })
-export const profileLabel = (plan: string | undefined, fa: boolean) =>
-  plan === 'social' ? (fa ? 'شبکه‌های اجتماعی' : 'Social')
-  : plan === 'combined' ? (fa ? 'ترکیبی' : 'Combined')
-  : fa ? 'گیمینگ' : 'Gaming'
+// Gaming-only: legacy social/combined values display as gaming.
+export const profileLabel = (_plan: string | undefined, fa: boolean) => (fa ? 'گیمینگ' : 'Gaming')
+export const gamingOnlyPlans = (_plans: string[] | undefined) => ['gaming']

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"whiteprivatedns/internal/core/matcher"
 	"whiteprivatedns/internal/database"
 )
 
@@ -71,12 +72,16 @@ func (p *portalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *portalHandler) subscriptionView(tenant *tenantRuntime, client *database.Client) map[string]any {
 	used := tenant.clients.TrafficUsed(client)
+	profilePlan := client.ProfilePlan
+	if n := matcher.NormalizePlan(profilePlan); n != "" {
+		profilePlan = n // legacy social/combined display as gaming
+	}
 	view := map[string]any{
 		"name":               client.Name,
 		"tenant_id":          tenant.id,
 		"domain":             tenant.status().Domain,
 		"dns_ip":             p.agent.cfg.PublicIP,
-		"profile_plan":       client.ProfilePlan,
+		"profile_plan":       profilePlan,
 		"enabled":            client.Enabled && tenant.isEnabled(),
 		"allowed_ips":        client.AllowedIPs,
 		"traffic_used_bytes": used,
@@ -143,7 +148,7 @@ func (p *portalHandler) serveSubscription(w http.ResponseWriter, r *http.Request
 <p>برای ثبت آی‌پی جدید، با رمز ثبت به <code dir="ltr">POST /ip/&lt;token&gt;</code> درخواست بفرستید.</p>
 </body></html>`,
 		html.EscapeString(client.Name), html.EscapeString(client.Name),
-		html.EscapeString(p.agent.cfg.PublicIP), html.EscapeString(client.ProfilePlan),
+		html.EscapeString(p.agent.cfg.PublicIP), html.EscapeString(fmt.Sprint(view["profile_plan"])),
 		expires, view["traffic_used_bytes"])
 }
 

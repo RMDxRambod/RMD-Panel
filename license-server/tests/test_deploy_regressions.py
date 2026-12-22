@@ -61,7 +61,7 @@ class MigrateRegressionTest(unittest.TestCase):
         conn.execute(
             "INSERT INTO licenses(id,customer,plan,issued_at,is_trial,"
             "telegram_id,created_at,updated_at,activation_key_hash) "
-            "VALUES('t1','c','combined',1,1,'@buyer',100,100,'h1')")
+            "VALUES('t1','c','gaming',1,1,'@buyer',100,100,'h1')")
         conn.execute(
             "INSERT INTO settings(key,value) VALUES('bot_welcome_text',?)",
             (panel.LEGACY_WELCOME_FA[0],))
@@ -156,7 +156,7 @@ class AddUserButtonTest(unittest.TestCase):
         conn.execute(
             "INSERT INTO nodes(id,gateway_id,tenant_id,name,enabled,"
             "plan,created_at,updated_at) VALUES('n1','gw1','t1',"
-            "'نود یک',1,'combined',?,?)", (now, now))
+            "'نود یک',1,'gaming',?,?)", (now, now))
         conn.commit(); conn.close()
         body = self.client.get("/admin/users")["body"]
         self.assertIn("نود یک — سرور یک · آفلاین", body)
@@ -164,7 +164,7 @@ class AddUserButtonTest(unittest.TestCase):
         resp = self.client.post_form("/admin/nodes/users/new", {
             "return_to": "users", "node_id": "n1",
             "username": "buyer1", "customer": "خریدار",
-            "plan": "combined", "registered_ip": "",
+            "plan": "gaming", "registered_ip": "",
             "traffic_cap_gb": "0", "max_clients": "1",
             "expires_at_input": ""})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
@@ -178,7 +178,7 @@ class AddUserButtonTest(unittest.TestCase):
             "username": "res1", "password": "Reseller-Pass-1",
             "name": "res1", "brand_name": "res1", "max_users": "10",
             "traffic_cap_gb": "100", "expires_at_input": "",
-            "allowed_plans": ["gaming", "social", "combined"],
+            "allowed_plans": ["gaming"],
             "node_mode": "own", "node_ids": []})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         from test_license_server import Client

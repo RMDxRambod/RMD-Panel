@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { ClientRow, PolicyEntry } from '../../api/types'
-import { profileLabel } from '../../lib/panel'
+import { gamingOnlyPlans, profileLabel } from '../../lib/panel'
 import { copyText, fromLocalInput, isProbablyIP, toLocalInput } from './helpers'
 
 interface FormValues {
@@ -24,6 +24,12 @@ interface FormValues {
 }
 
 const QUICK_DAYS = [7, 30, 90, 180, 365]
+// Gaming-only: social/streaming categories are always locked and can
+// never be attached to a subscriber.
+const LOCKED_SOCIAL_POLICIES = new Set([
+  'enable_discord', 'enable_twitch', 'enable_kick', 'enable_spotify',
+  'enable_soundcloud', 'enable_google', 'enable_social',
+])
 const expiryForDays = (days: number) => toLocalInput(new Date(Date.now() + days * 86400000).toISOString())
 
 // client === null creates; otherwise edits that client. onCreated receives the server's record
@@ -71,8 +77,9 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       ip: client?.allowed_ips?.[0] ?? '',
       traffic: client?.traffic_limit_gb || null,
       cycle: ['daily', 'weekly', 'monthly'].includes(client?.traffic_reset_cycle ?? '') ? client?.traffic_reset_cycle : '',
-      policies: client?.custom_policies ?? [],
-      profile_plan: client?.profile_plan ?? allowedPlans[0] ?? 'gaming',
+      policies: (client?.custom_policies ?? []).filter((k) => !LOCKED_SOCIAL_POLICIES.has(k)),
+      // Legacy social/combined records edit as gaming.
+      profile_plan: 'gaming',
       note: client?.note ?? '',
       enabled: client?.enabled ?? true,
       uuid: client?.uuid ?? '',
@@ -92,11 +99,12 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
 
   const save = useMutation({
     mutationFn: async (v: FormValues) => {
+      const lockedKeys = new Set((catalog.data?.catalog ?? []).filter((p) => p.locked).map((p) => p.key))
       const base = {
         traffic_limit_gb: v.traffic ?? 0,
         traffic_reset_cycle: v.cycle ?? '',
-        custom_policies: v.policies ?? [],
-        profile_plan: v.profile_plan,
+        custom_policies: (v.policies ?? []).filter((k) => !LOCKED_SOCIAL_POLICIES.has(k) && !lockedKeys.has(k)),
+        profile_plan: 'gaming',
       }
       const exp = fromLocalInput(v.expiry)
       if (!client) {
@@ -196,7 +204,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
           </Form.Item>
           <Form.Item name="profile_plan" label={t('clients.fProfile')}>
             <Select
-              options={(allowedPlans.length ? allowedPlans : ['gaming', 'social', 'combined']).map((p) => ({
+              options={gamingOnlyPlans(allowedPlans).map((p) => ({
                 value: p,
                 label: profileLabel(p, i18n.language === 'fa'),
               }))}
@@ -247,7 +255,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                       allowClear
                       loading={catalog.isLoading}
                       optionFilterProp="label"
-                      options={(catalog.data?.catalog ?? []).map((p) => ({ value: p.key, label: p.label || p.key }))}
+                      options={(catalog.data?.catalog ?? []).map((p) => ({ value: p.key, label: p.locked ? `${p.label || p.key} 🔒` : p.label || p.key, disabled: p.locked === true || LOCKED_SOCIAL_POLICIES.has(p.key) }))}
                     />
                   </Form.Item>
                   {editing && (

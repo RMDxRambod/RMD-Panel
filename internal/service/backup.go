@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/crypto/argon2"
 
+	"whiteprivatedns/internal/core/matcher"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/version"
 )
@@ -199,6 +200,27 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 		seenPolicies[pol.Key] = true
 	}
 
+	// Gaming-only migration of a legacy archive: social/combined
+	// subscribers become gaming with social policies stripped, social
+	// policy rows are stored off, and sales-bot plans/trial/state
+	// profiles in settings migrate to gaming.
+	for i := range payload.Clients {
+		if payload.Clients[i].ProfilePlan == "" || matcher.IsLegacyPlan(payload.Clients[i].ProfilePlan) {
+			payload.Clients[i].ProfilePlan = matcher.PlanGaming
+		}
+		payload.Clients[i].CustomPolicies = matcher.FilterClientPoliciesForPlan(matcher.PlanGaming, payload.Clients[i].CustomPolicies)
+	}
+	for i := range payload.Policies {
+		if matcher.IsLockedPolicy(payload.Policies[i].Key) {
+			payload.Policies[i].Enabled = false
+		}
+	}
+	for _, key := range []string{"sales_bot", "sales_bot_state"} {
+		if raw, ok := payload.Settings[key]; ok {
+			payload.Settings[key] = migrateBackupSettingProfiles(raw)
+		}
+	}
+
 	// Replace subscribers.
 	existing, err := db.ListClients()
 	if err != nil {
@@ -252,4 +274,43 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 		Settings: applied, RestartRequired: true,
 		Note: "Backup restored. Restart the panel so every restored setting takes effect, then sign in and check the panel.",
 	}, nil
+}
+
+// migrateBackupSettingProfiles rewrites profile_plan / trial_profile /
+// profile / snap_profile string values "social"/"combined" to "gaming"
+// anywhere inside a sales-bot settings record. Unparseable records are
+// returned untouched (restore validation already checked JSON validity;
+// Load paths normalise again on read).
+func migrateBackupSettingProfiles(raw json.RawMessage) json.RawMessage {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return raw
+	}
+	var walk func(any)
+	walk = func(x any) {
+		switch t := x.(type) {
+		case map[string]any:
+			for k, val := range t {
+				if str, ok := val.(string); ok {
+					switch k {
+					case "profile_plan", "trial_profile", "profile", "snap_profile":
+						if matcher.IsLegacyPlan(str) {
+							t[k] = matcher.PlanGaming
+						}
+					}
+				}
+				walk(val)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return raw
+	}
+	return out
 }

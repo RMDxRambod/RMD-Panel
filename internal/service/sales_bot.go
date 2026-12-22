@@ -34,7 +34,7 @@ type SalesPlan struct {
 	Name         string  `json:"name"`
 	LabelFA      string  `json:"label_fa,omitempty"`
 	LabelEN      string  `json:"label_en,omitempty"`
-	ProfilePlan  string  `json:"profile_plan"` // gaming|social|combined
+	ProfilePlan  string  `json:"profile_plan"` // gaming only (legacy social/combined migrate to gaming on load)
 	Days         int     `json:"days"`         // 0 = lifetime
 	TrafficGB    float64 `json:"traffic_gb"`   // 0 = unlimited
 	TrafficReset string  `json:"quota_reset_cycle,omitempty"`
@@ -49,7 +49,19 @@ type SalesBotCatalog struct {
 	UpdatedAt int64       `json:"updated_at,omitempty"`
 }
 
-// LoadSalesPlans reads the catalogue from the sales_bot setting.
+// migrateSalesPlans rewrites legacy social/combined profile_plan
+// values to gaming in place (stored catalogue migration). Unknown
+// values are left as-is so validation/display can still reject them.
+func migrateSalesPlans(plans []SalesPlan) {
+	for i := range plans {
+		if n := matcher.NormalizePlan(plans[i].ProfilePlan); n != "" {
+			plans[i].ProfilePlan = n
+		}
+	}
+}
+
+// LoadSalesPlans reads the catalogue from the sales_bot setting,
+// migrating legacy social/combined plans to gaming.
 func LoadSalesPlans(db *database.DB) SalesBotCatalog {
 	var stored struct {
 		Plans     []SalesPlan `json:"plans"`
@@ -61,23 +73,32 @@ func LoadSalesPlans(db *database.DB) SalesBotCatalog {
 	if stored.Plans == nil {
 		stored.Plans = []SalesPlan{}
 	}
+	migrateSalesPlans(stored.Plans)
 	return SalesBotCatalog{Plans: stored.Plans, UpdatedAt: stored.UpdatedAt}
 }
 
 var salesPlanIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
 
 // ValidateSalesPlans checks a catalogue the panel or bot wants to save.
-// allowed, when non-empty, restricts profile_plan to the given plans.
+// Gaming-only: a fresh social/combined profile_plan is rejected (stored
+// catalogues migrate to gaming on load instead). allowed, when
+// non-empty, is normalised the same way and restricts profile_plan.
 func ValidateSalesPlans(plans []SalesPlan, allowed []string) ([]SalesPlan, error) {
 	if len(plans) > 100 {
 		return nil, fmt.Errorf("at most 100 sales plans")
 	}
+	allowed = matcher.NormalizePlans(allowed)
 	out := make([]SalesPlan, 0, len(plans))
 	seen := map[string]bool{}
 	for i, p := range plans {
 		p.ID = strings.TrimSpace(p.ID)
 		p.Name = strings.TrimSpace(p.Name)
-		p.ProfilePlan = matcher.NormalizePlan(p.ProfilePlan)
+		if strings.EqualFold(strings.TrimSpace(p.ProfilePlan), matcher.PlanGaming) {
+			p.ProfilePlan = matcher.PlanGaming
+		} else {
+			// Fresh social/combined (or unknown) plans are not created.
+			p.ProfilePlan = ""
+		}
 		p.Currency = strings.TrimSpace(p.Currency)
 		if p.ID == "" {
 			p.ID = fmt.Sprintf("plan-%d", i+1)
@@ -90,7 +111,7 @@ func ValidateSalesPlans(plans []SalesPlan, allowed []string) ([]SalesPlan, error
 			return nil, fmt.Errorf("sales plan %q needs a name", p.ID)
 		}
 		if p.ProfilePlan == "" {
-			return nil, fmt.Errorf("sales plan %q profile_plan must be gaming, social or combined", p.ID)
+			return nil, fmt.Errorf("sales plan %q profile_plan must be gaming", p.ID)
 		}
 		if len(allowed) > 0 {
 			ok := false
@@ -129,6 +150,7 @@ func ValidateSalesPlans(plans []SalesPlan, allowed []string) ([]SalesPlan, error
 // SaveSalesPlans replaces the catalogue inside the sales_bot setting,
 // preserving the bot connection fields stored beside it.
 func SaveSalesPlans(db *database.DB, plans []SalesPlan) (SalesBotCatalog, error) {
+	migrateSalesPlans(plans)
 	var stored map[string]any
 	if err := db.GetSetting(SalesBotSettingKey, &stored); err != nil {
 		return SalesBotCatalog{}, err
@@ -312,5 +334,9 @@ func LoadSalesBotConfig(db *database.DB) SalesBotConfig {
 	if cfg.Plans == nil {
 		cfg.Plans = []SalesPlan{}
 	}
+	migrateSalesPlans(cfg.Plans)
+	// Legacy trial profile migrates to gaming; empty/unknown defaults
+	// to gaming too, so the bot only ever offers a gaming trial.
+	cfg.TrialProfile = matcher.PlanGaming
 	return cfg
 }

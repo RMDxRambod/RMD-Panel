@@ -271,8 +271,8 @@
     'GAMING SUITABILITY SCORE': 'امتیاز مناسب‌بودن برای گیم',
     'Ready to test': 'آمادهٔ تست',
     'Run Test': 'اجرای تست',
-    'Click "Run Test" to benchmark routes to Riot, Epic, Steam, Discord, EA, Battle.net, PUBG and Spotify.':
-      'برای بنچمارک مسیرها به Riot، Epic، Steam، Discord، EA، Battle.net، PUBG و Spotify روی «اجرای تست» بزنید.',
+    'Click "Run Test" to benchmark routes to Riot, Epic, Steam, Xbox, EA, Battle.net, PUBG and Roblox.':
+      'برای بنچمارک مسیرها به Riot، Epic، Steam، Xbox، EA، Battle.net، PUBG و Roblox روی «اجرای تست» بزنید.',
     'Testing routes...': 'در حال تست مسیرها…',
     'Test failed': 'تست ناموفق بود',
     'The diagnostic run was refused': 'اجرای عیب‌یابی رد شد',
@@ -440,7 +440,7 @@
     'Pro Gamer': 'گیمر حرفه‌ای',
     'All 13 game routes': 'همهٔ ۱۳ مسیر گیم',
     'Streamer': 'استریمر',
-    'Discord, Twitch, Kick': 'Discord، Twitch، Kick',
+    'Locked — gaming only': 'قفل‌شده — فقط گیمینگ',
     'Dev 403': 'توسعه‌دهنده ۴۰۳',
     'Docker, AI, npm': 'Docker، AI، npm',
     'Safe DNS': 'DNS ایمن',
@@ -815,7 +815,6 @@
       'دسترسی به سرور برقرار نشد، پس مشخص نیست دامنه ذخیره شده یا نه.',
     'Pro Gamer Profile (All 171 Games) Activated!':
       'پروفایل گیمر حرفه‌ای (همهٔ ۱۷۱ بازی) فعال شد!',
-    'Streamer & Media Profile Activated!': 'پروفایل استریمر و رسانه فعال شد!',
     'Developer 403 Profile Activated!': 'پروفایل ۴۰۳ توسعه‌دهنده فعال شد!',
     'AdBlock & Safe Profile Activated!': 'پروفایل ضدتبلیغ و ایمن فعال شد!',
     'DNS cache flushed successfully!': 'کش DNS با موفقیت خالی شد!',
@@ -870,8 +869,8 @@
     'This field cannot be empty.': 'این فیلد نمی‌تواند خالی باشد.',
     'It worked, but not the part you were hoping for.':
       'انجام شد، ولی نه آن بخشی که انتظارش را داشتید.',
-    'Testing VPS connectivity to Riot, Epic, Steam, Discord, EA, Battle.net, PUBG, Spotify...':
-      'تست اتصال VPS به Riot، Epic، Steam، Discord، EA، Battle.net، PUBG و Spotify…',
+    'Testing VPS connectivity to Riot, Epic, Steam, Xbox, EA, Battle.net, PUBG, Roblox...':
+      'تست اتصال VPS به Riot، Epic، Steam، Xbox، EA، Battle.net، PUBG و Roblox…',
 
     'Customer': 'مشتری',
     'Server IP': 'IP سرور',

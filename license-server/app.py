@@ -58,11 +58,13 @@ NODE_ONLINE_WINDOW_SECONDS = 120
 # outbound heartbeat polling and needs no inbound port at all.
 NODE_SERVICE_PORTS = {"dns": 53, "https_sni": 443, "http": 80}
 
-PLANS = ("gaming", "social", "combined")
+# Gaming-only product: the single sellable plan profile. The two
+# retired profiles below exist only so stored legacy data and stale
+# forms migrate to "gaming" instead of ever activating again.
+PLANS = ("gaming",)
+LEGACY_PLANS = ("social", "combined")
 PLAN_FA = {
     "gaming": "گیمینگ",
-    "social": "شبکه‌های اجتماعی",
-    "combined": "ترکیبی",
 }
 ENFORCEMENTS = ("block_proxy_and_clients", "block_clients", "warn_only")
 ENFORCEMENT_FA = {
@@ -88,13 +90,12 @@ STATUS_EN = {
 }
 PLAN_EN = {
     "gaming": "Gaming",
-    "social": "Social networks",
-    "combined": "Combined",
 }
 # Plan rule definitions synced to nodes. Keys mirror the Go matcher's
-# preset catalogue; the always-locked categories (platforms_extra, ai,
-# dev403, downloads, adblock, familysafe) are deliberately absent so
-# they can never be enabled from the panel.
+# gaming preset catalogue (17 categories); the always-locked
+# categories (platforms_extra, ai, dev403, downloads, adblock,
+# familysafe) and the retired social/streaming categories are
+# deliberately absent so they can never be enabled from the panel.
 PLAN_POLICY_CATALOG = (
     ("enable_riot", "Riot / Valorant", "Riot / Valorant"),
     ("enable_epic", "Epic / Fortnite", "Epic / Fortnite"),
@@ -113,19 +114,17 @@ PLAN_POLICY_CATALOG = (
     ("enable_coop_survival", "Co-op / Survival", "Co-op / بقا"),
     ("enable_xbox", "Xbox", "Xbox"),
     ("enable_playstation", "PlayStation", "PlayStation"),
-    ("enable_discord", "Discord", "Discord"),
-    ("enable_twitch", "Twitch", "Twitch"),
-    ("enable_kick", "Kick", "Kick"),
-    ("enable_spotify", "Spotify", "Spotify"),
-    ("enable_soundcloud", "SoundCloud", "SoundCloud"),
-    ("enable_google", "Google / YouTube", "Google / YouTube"),
-    ("enable_social", "Social / Messaging", "شبکه‌های اجتماعی"),
 )
 PLAN_POLICY_KEYS = tuple(k for k, _, _ in PLAN_POLICY_CATALOG)
+# Retired social/streaming policy keys: dropped (locked) wherever a
+# stored or submitted plan definition still carries them.
+LEGACY_POLICY_KEYS = (
+    "enable_discord", "enable_twitch", "enable_kick",
+    "enable_spotify", "enable_soundcloud", "enable_google",
+    "enable_social",
+)
 DEFAULT_PLAN_DEFINITIONS = {
-    "gaming": list(PLAN_POLICY_KEYS[:17]),
-    "social": list(PLAN_POLICY_KEYS[17:]),
-    "combined": list(PLAN_POLICY_KEYS),
+    "gaming": list(PLAN_POLICY_KEYS),
 }
 TRIAL_MAX_CLIENTS = 5
 TRIAL_DAYS = (1, 3)
@@ -391,17 +390,36 @@ def esc(value):
     return html.escape("" if value is None else str(value), quote=True)
 
 
+def normalize_plan(value):
+    """Canonical plan for a stored/submitted value, or None.
+
+    Gaming-only: the retired "social"/"combined" profiles normalise
+    to "gaming" (legacy rows and stale forms keep working as gaming,
+    never as social); anything else unknown returns None so fresh
+    input can still be rejected.
+    """
+    plan = str(value or "").strip()
+    if plan in PLANS or plan in LEGACY_PLANS:
+        return "gaming"
+    return None
+
+
 def plan_label(plan, lang="fa"):
     labels = PLAN_EN if lang == "en" else PLAN_FA
-    return labels.get(plan, plan or "—")
+    canonical = normalize_plan(plan)
+    if canonical is not None:
+        return labels[canonical]
+    return plan or "—"
 
 
 def normalize_allowed_plans(value, fallback=None, allow_empty=False):
-    """Normalise allowed_plans to a non-empty ordered subset of PLANS.
+    """Normalise allowed_plans to an ordered subset of PLANS.
 
     Accepts a list/tuple, a JSON string, or a comma-separated string.
-    Falls back to [fallback] (or ["combined"]) when nothing valid
-    remains, so a license always allows at least one plan.
+    Legacy "social"/"combined" entries migrate to "gaming". Falls
+    back to the normalised fallback (or ["gaming"]) when nothing
+    valid remains, unless allow_empty keeps an explicit empty list
+    (a reseller the admin deliberately allowed no plan).
     """
     items = []
     if isinstance(value, (list, tuple)):
@@ -417,18 +435,16 @@ def normalize_allowed_plans(value, fallback=None, allow_empty=False):
                 items = []
         if not items:
             items = [p.strip() for p in re.split(r"[,|/ ]+", text) if p.strip()]
-    allowed = [p for p in PLANS if p in items]
+    allowed = ["gaming"] if any(
+        normalize_plan(item) == "gaming" for item in items) else []
     if not allowed and not allow_empty:
-        allowed = [fallback] if fallback in PLANS else ["combined"]
+        allowed = [normalize_plan(fallback) or "gaming"]
     return allowed
 
 
 def compat_plan(allowed):
     """Legacy single-plan value for an allowed_plans list."""
-    allowed = normalize_allowed_plans(allowed)
-    if "combined" in allowed or len(allowed) == len(PLANS):
-        return "combined"
-    return allowed[0]
+    return normalize_allowed_plans(allowed)[0]
 
 
 def allowed_plans_of(lic):
@@ -449,9 +465,14 @@ def allowed_plans_of(lic):
 def normalize_plan_definitions(raw):
     """Canonical plan rule definitions; ValueError on bad input.
 
-    Unknown plans/categories and always-locked categories are
-    rejected, mirroring the node matcher, so the panel can never sync
-    a definition the node would refuse.
+    Gaming-only: retired "social"/"combined" definitions and the
+    retired social/streaming categories are dropped (locked), never
+    synced. When only a legacy "combined" definition exists its
+    gaming categories carry over, so the admin's gaming toggles
+    survive the migration. Unknown plans/categories and
+    always-locked categories are rejected, mirroring the node
+    matcher, so the panel can never sync a definition the node
+    would refuse.
     """
     if raw is None:
         return {p: list(v) for p, v in DEFAULT_PLAN_DEFINITIONS.items()}
@@ -459,23 +480,33 @@ def normalize_plan_definitions(raw):
         raw = json.loads(raw) if raw.strip() else {}
     if not isinstance(raw, dict):
         raise ValueError("plan definitions must be an object")
-    out = {}
+    gaming_keys = None
+    combined_keys = None
     for plan, keys in raw.items():
-        if plan not in PLANS:
+        if plan not in PLANS and plan not in LEGACY_PLANS:
             raise ValueError("unknown plan %r" % (plan,))
         if not isinstance(keys, (list, tuple)):
             raise ValueError("plan %s rules must be a list" % plan)
         seen = set()
         for key in keys:
             key = str(key).strip()
+            if key in LEGACY_POLICY_KEYS:
+                continue  # retired social/streaming: locked off
             if key not in PLAN_POLICY_KEYS:
                 raise ValueError(
                     "plan %s: unknown or locked policy %r" % (plan, key))
             seen.add(key)
-        out[plan] = [k for k in PLAN_POLICY_KEYS if k in seen]
-    for plan in PLANS:
-        out.setdefault(plan, list(DEFAULT_PLAN_DEFINITIONS[plan]))
-    return out
+        cleaned = [k for k in PLAN_POLICY_KEYS if k in seen]
+        if plan == "gaming":
+            gaming_keys = cleaned
+        elif plan == "combined":
+            combined_keys = cleaned
+        # A legacy "social" definition carries no gaming categories;
+        # it is dropped and gaming keeps its own/default rules.
+    if gaming_keys is None:
+        gaming_keys = combined_keys if combined_keys is not None \
+            else list(DEFAULT_PLAN_DEFINITIONS["gaming"])
+    return {"gaming": gaming_keys}
 
 
 def get_plan_definitions(conn):
@@ -831,8 +862,6 @@ FA_TO_EN = [
     ("قطع کلاینت‌ها", "Block clients"),
     ("فقط هشدار", "Warn only"),
     ("گیمینگ", "Gaming"),
-    ("شبکه‌های اجتماعی", "Social networks"),
-    ("ترکیبی", "Combined"),
     ("در انتظار فعال‌سازی", "Pending activation"),
     ("در انتظار تأیید", "Awaiting approval"),
     ("تأییدشده", "Approved"),
@@ -989,7 +1018,7 @@ LICENSE_COLUMNS = [
     ("activation_key_hint", "TEXT NOT NULL DEFAULT ''"),
     ("status", "TEXT NOT NULL DEFAULT 'active'"),
     ("max_clients", "INTEGER NOT NULL DEFAULT 0"),
-    ("plan", "TEXT NOT NULL DEFAULT 'combined'"),
+    ("plan", "TEXT NOT NULL DEFAULT 'gaming'"),
     ("allowed_plans", "TEXT NOT NULL DEFAULT '[]'"),
     ("paused_at", "INTEGER"),
     ("heartbeat_lost_alerted_at", "INTEGER"),
@@ -1177,7 +1206,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     tenant_id TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
-    plan TEXT NOT NULL DEFAULT 'combined',
+    plan TEXT NOT NULL DEFAULT 'gaming',
     -- JSON lists: SNI domains and registered user IPs/CIDRs that
     -- route to this logical node on the shared gateway.
     sni_domains TEXT NOT NULL DEFAULT '[]',
@@ -1193,7 +1222,7 @@ CREATE TABLE IF NOT EXISTS node_users (
     node_id TEXT NOT NULL REFERENCES nodes(id),
     customer TEXT NOT NULL DEFAULT '',
     username TEXT NOT NULL,
-    plan TEXT NOT NULL DEFAULT 'combined',
+    plan TEXT NOT NULL DEFAULT 'gaming',
     registered_ip TEXT NOT NULL DEFAULT '',
     traffic_cap_bytes INTEGER NOT NULL DEFAULT 0,
     max_clients INTEGER NOT NULL DEFAULT 0,
@@ -1242,7 +1271,7 @@ CREATE TABLE IF NOT EXISTS resellers (
     bot_faq TEXT NOT NULL DEFAULT '',
     bot_admin_telegram_id TEXT NOT NULL DEFAULT '',
     bot_trial_days INTEGER NOT NULL DEFAULT 0,
-    bot_trial_plan TEXT NOT NULL DEFAULT 'combined',
+    bot_trial_plan TEXT NOT NULL DEFAULT 'gaming',
     bot_webhook_secret_hash TEXT NOT NULL DEFAULT '',
     bot_webhook_secret_hash_prev TEXT NOT NULL DEFAULT '',
     bot_webhook_status TEXT NOT NULL DEFAULT '',
@@ -1312,7 +1341,7 @@ CREATE TABLE IF NOT EXISTS sales_offers (
     kind TEXT NOT NULL DEFAULT 'dns',
     title_fa TEXT NOT NULL DEFAULT '',
     title_en TEXT NOT NULL DEFAULT '',
-    plan TEXT NOT NULL DEFAULT 'combined',
+    plan TEXT NOT NULL DEFAULT 'gaming',
     allowed_plans TEXT NOT NULL DEFAULT '[]',
     duration_months INTEGER NOT NULL DEFAULT 0,
     duration_days INTEGER NOT NULL DEFAULT 0,
@@ -1411,13 +1440,196 @@ CREATE INDEX IF NOT EXISTS idx_reseller_nodes_node ON reseller_nodes(node_id);
 """ % ",\n    ".join("%s %s" % col for col in LICENSE_COLUMNS)
 
 
+def _migrate_gaming_only(conn):
+    """Migrate every stored plan value to gaming-only, in place.
+
+    Idempotent and safe on a fresh DB. Covers all tables with a plan
+    or allowed_plans column, the pricing/trial/plan-rule settings,
+    and pending sales-order offer snapshots, so no retired
+    social/combined profile can be shown, sold or synced again.
+    An explicit empty reseller allowed_plans (admin allowed nothing)
+    is preserved; a legacy social/combined-only allowance becomes
+    gaming. Caller commits.
+    """
+    for table in ("licenses", "orders", "nodes", "node_users",
+                  "sales_offers"):
+        cols = {row[1] for row in conn.execute(
+            "PRAGMA table_info(%s)" % table).fetchall()}
+        if "plan" in cols:
+            conn.execute(
+                "UPDATE %s SET plan='gaming' WHERE plan<>'gaming'"
+                % table)
+        if "allowed_plans" in cols:
+            for row in conn.execute(
+                    "SELECT id, allowed_plans FROM %s" % table).fetchall():
+                allowed = json.dumps(normalize_allowed_plans(
+                    row[1], fallback="gaming"))
+                if allowed != row[1]:
+                    conn.execute(
+                        "UPDATE %s SET allowed_plans=? WHERE id=?"
+                        % table, (allowed, row[0]))
+    reseller_cols = {row[1] for row in conn.execute(
+        "PRAGMA table_info(resellers)").fetchall()}
+    if "bot_trial_plan" in reseller_cols:
+        conn.execute(
+            "UPDATE resellers SET bot_trial_plan='gaming' "
+            "WHERE bot_trial_plan<>'gaming'")
+    if "allowed_plans" in reseller_cols:
+        for row in conn.execute(
+                "SELECT id, allowed_plans FROM resellers").fetchall():
+            raw = row[1]
+            if raw is None or (isinstance(raw, str)
+                               and not raw.strip()):
+                allowed = ["gaming"]  # legacy empty meant "all plans"
+            else:
+                allowed = normalize_allowed_plans(raw, allow_empty=True)
+            if json.dumps(allowed) != raw:
+                conn.execute(
+                    "UPDATE resellers SET allowed_plans=? WHERE id=?",
+                    (json.dumps(allowed), row[0]))
+    # Pending/approved sales orders: the offer snapshot is what
+    # provisioning reads, so it migrates too; a generated offer
+    # title naming a retired plan is relabelled gaming.
+    order_cols = {row[1] for row in conn.execute(
+        "PRAGMA table_info(sales_orders)").fetchall()}
+    if "offer_snapshot" in order_cols:
+        for row in conn.execute(
+                "SELECT id, offer_title, offer_snapshot "
+                "FROM sales_orders").fetchall():
+            snapshot, title = row[2], row[1] or ""
+            try:
+                offer = json.loads(snapshot) if snapshot else None
+            except Exception:
+                offer = None
+            if isinstance(offer, dict):
+                if "plan" in offer:
+                    offer["plan"] = "gaming"
+                if "allowed_plans" in offer:
+                    offer["allowed_plans"] = json.dumps(
+                        normalize_allowed_plans(
+                            offer.get("allowed_plans"),
+                            fallback="gaming"))
+                snapshot = json.dumps(offer, ensure_ascii=False)
+            for legacy_label, gaming_label in (
+                    ("شبکه‌های اجتماعی", "گیمینگ"),
+                    ("ترکیبی", "گیمینگ"),
+                    ("Social networks", "Gaming"),
+                    ("Combined", "Gaming")):
+                if title.startswith(legacy_label):
+                    title = gaming_label + title[len(legacy_label):]
+                    break
+            if title != (row[1] or "") or snapshot != row[2]:
+                conn.execute(
+                    "UPDATE sales_orders SET offer_title=?, "
+                    "offer_snapshot=? WHERE id=?",
+                    (title, snapshot, row[0]))
+    # Settings rows (only rewrite rows that exist).
+    def _setting(key):
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def _rewrite(key, value):
+        if _setting(key) != value:
+            conn.execute(
+                "UPDATE settings SET value=? WHERE key=?",
+                (value, key))
+
+    if _setting("dns_sales_trial_plan") is not None:
+        _rewrite("dns_sales_trial_plan", "gaming")
+    raw = _setting("bot_trial_allowed_plans")
+    if raw is not None:
+        _rewrite("bot_trial_allowed_plans", json.dumps(
+            normalize_allowed_plans(raw, fallback="gaming")))
+    raw = _setting("plan_rules_json")
+    if raw:
+        try:
+            definitions = normalize_plan_definitions(raw)
+        except Exception:
+            # Salvage the gaming toggles from a definition carrying
+            # an unknown/locked key instead of losing them all.
+            definitions = {"gaming": list(PLAN_POLICY_KEYS)}
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                for plan in ("gaming", "combined"):
+                    keys = parsed.get(plan)
+                    if isinstance(keys, list):
+                        definitions = {"gaming": [
+                            k for k in PLAN_POLICY_KEYS
+                            if k in [str(v).strip() for v in keys]]}
+                        break
+        _rewrite("plan_rules_json",
+                 json.dumps(definitions, ensure_ascii=False))
+    raw = _setting("bot_offers_json")
+    if raw:
+        try:
+            offers = validate_bot_offers(json.loads(raw))
+        except Exception:
+            offers = None
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, list):
+                salvaged, seen_ids = [], set()
+                for item in parsed:
+                    if not isinstance(item, dict):
+                        continue
+                    plans = normalize_allowed_plans(
+                        item.get("plans"), allow_empty=True)
+                    if not plans:
+                        continue
+                    card = dict(item, plans=plans)
+                    base_id = str(card.get("id") or "offer")[:64]
+                    offer_id, suffix = base_id, 2
+                    while offer_id in seen_ids:
+                        offer_id = "%s-%d" % (base_id, suffix)
+                        suffix += 1
+                    card["id"] = offer_id
+                    seen_ids.add(offer_id)
+                    salvaged.append(card)
+                try:
+                    offers = validate_bot_offers(salvaged)
+                except Exception:
+                    offers = None
+        if offers is not None:
+            _rewrite("bot_offers_json",
+                     json.dumps(offers, ensure_ascii=False))
+    raw = _setting("bot_plans_json")
+    if raw:
+        try:
+            plans = validate_bot_plans(json.loads(raw))
+        except Exception:
+            plans = None
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, list):
+                known = [item for item in parsed
+                         if isinstance(item, dict)
+                         and normalize_plan(item.get("plan"))]
+                try:
+                    plans = validate_bot_plans(known) if known else None
+                except Exception:
+                    plans = None
+        if plans is not None:
+            _rewrite("bot_plans_json",
+                     json.dumps(plans, ensure_ascii=False))
+
+
+
 def migrate_db(conn):
     """Create the schema and upgrade an older DB in place. Idempotent.
 
     Old DBs had expires_at NOT NULL (counted from creation), free-form
     plan names and none of the customer/order/heartbeat columns. The
     upgrade: add missing columns, rebuild the table if expires_at is
-    still NOT NULL, normalise unknown plans to 'combined', backfill the
+    still NOT NULL, normalise every plan to 'gaming' (gaming-only:
+    retired social/combined rows migrate, never stay active), backfill the
     duration from issued_at->expires_at, and for licenses that were
     never activated clear expires_at so their duration starts at the
     first activation like every new license.
@@ -1448,8 +1660,7 @@ def migrate_db(conn):
         conn.execute("CREATE INDEX IF NOT EXISTS idx_licenses_customer "
                      "ON licenses(customer)")
     conn.execute(
-        "UPDATE licenses SET plan='combined' WHERE plan NOT IN (?,?,?)",
-        PLANS)
+        "UPDATE licenses SET plan='gaming' WHERE plan<>'gaming'")
     rows = conn.execute(
         "SELECT id, issued_at, expires_at, installation_id, "
         "first_activated_at FROM licenses "
@@ -1553,7 +1764,7 @@ def migrate_db(conn):
                  "TEXT NOT NULL DEFAULT ''"),
                 ("bot_trial_days", "INTEGER NOT NULL DEFAULT 0"),
                 ("bot_trial_plan",
-                 "TEXT NOT NULL DEFAULT 'combined'"),
+                 "TEXT NOT NULL DEFAULT 'gaming'"),
                 ("bot_webhook_secret_hash",
                  "TEXT NOT NULL DEFAULT ''"),
                 ("bot_webhook_secret_hash_prev",
@@ -1621,6 +1832,7 @@ def migrate_db(conn):
         conn.execute(
             "UPDATE orders SET allowed_plans=?, plan=? WHERE id=?",
             (json.dumps(allowed), compat_plan(allowed), row[0]))
+    _migrate_gaming_only(conn)
     # trial identities backfill from existing trial licenses
     for row in conn.execute(
             "SELECT id, telegram_id, phone, domain, server_ip, "
@@ -1908,18 +2120,26 @@ def default_bot_plans():
 
 
 def validate_bot_plans(raw):
-    """Normalise the sellable-plan list; raise ValueError on bad input."""
+    """Normalise the sellable-plan list; raise ValueError on bad input.
+
+    Gaming-only: legacy social/combined rows migrate to gaming.
+    When several legacy rows collapse into the one gaming row, the
+    gaming row wins, then combined, then social — the price buyers
+    already pay for gaming never silently changes.
+    """
     if not isinstance(raw, list):
         raise ValueError("plans must be a list")
     seen = set()
-    plans = []
+    by_plan = {}
+    priority = {"gaming": 0, "combined": 1, "social": 2}
     for item in raw:
         if not isinstance(item, dict):
             raise ValueError("plan entry must be an object")
-        plan = str(item.get("plan", "")).strip()
-        if plan not in PLANS or plan in seen:
+        raw_plan = str(item.get("plan", "")).strip()
+        plan = normalize_plan(raw_plan)
+        if plan is None or raw_plan in seen:
             raise ValueError("unknown or duplicate plan")
-        seen.add(plan)
+        seen.add(raw_plan)
         price = int(item.get("price", 0))
         months = int(item.get("duration_months", 0))
         days = int(item.get("duration_days", 0))
@@ -1931,7 +2151,7 @@ def validate_bot_plans(raw):
             raise ValueError("plan value too large")
         if months == 0 and days == 0:
             raise ValueError("plan duration must be positive")
-        plans.append({
+        row = {
             "plan": plan,
             "allowed_plans": normalize_allowed_plans(
                 item.get("allowed_plans"), fallback=plan),
@@ -1940,11 +2160,13 @@ def validate_bot_plans(raw):
             "duration_months": months,
             "duration_days": days,
             "max_clients": max_clients,
-        })
+        }
+        current = by_plan.get(plan)
+        if current is None or priority[raw_plan] < current[0]:
+            by_plan[plan] = (priority[raw_plan], row)
+    plans = [by_plan[plan][1] for plan in PLANS if plan in by_plan]
     if not plans:
         raise ValueError("at least one plan is required")
-    order = {plan: i for i, plan in enumerate(PLANS)}
-    plans.sort(key=lambda p: order[p["plan"]])
     return plans
 
 
@@ -2110,7 +2332,8 @@ def validate_bot_offers(raw):
     for item in raw:
         if not isinstance(item, dict):
             raise ValueError("offer entry must be an object")
-        plans = [p for p in PLANS if p in (item.get("plans") or [])]
+        plans = normalize_allowed_plans(
+            item.get("plans"), allow_empty=True)
         if not plans:
             raise ValueError("offer needs at least one plan")
         price = int(item.get("price", 0))
@@ -2157,7 +2380,7 @@ def validate_bot_offers(raw):
 
 def offer_card_from_legacy_plan(row):
     """One legacy simple-price row as its equivalent sale card."""
-    plan = row["plan"]
+    plan = normalize_plan(row["plan"]) or "gaming"
     price = int(row.get("price") or 0)
     return {
         "id": plan,
@@ -2355,7 +2578,7 @@ def load_bot_settings(app, conn, include_token=False):
             "max_clients": TRIAL_MAX_CLIENTS,
             "allowed_plans": normalize_allowed_plans(
                 get_setting(conn, "bot_trial_allowed_plans", ""),
-                fallback="combined"),
+                fallback="gaming"),
         },
     }
     settings["effective_texts"] = {
@@ -2461,7 +2684,7 @@ def update_bot_catalog(app, conn, plans=None, trial=None,
         if "allowed_plans" in trial:
             set_setting(conn, "bot_trial_allowed_plans", json.dumps(
                 normalize_allowed_plans(trial["allowed_plans"],
-                                        fallback="combined")))
+                                        fallback="gaming")))
     if payment_card_number is not None:
         card = re.sub(r"\D", "", str(payment_card_number))[:32]
         set_setting(conn, "bot_card_number", card)
@@ -3279,6 +3502,7 @@ def restore_central_backup(app, conn, data):
             set_setting(conn, key, value)
             restored_settings += 1
     counts["settings"] = restored_settings
+    _migrate_gaming_only(conn)
     return counts
 
 
@@ -4873,7 +5097,7 @@ def offers_editor_html(offers, lang="fa"):
         "errDuplicate": "Duplicate package — change or delete one."
             if en else "این بسته تکراری است؛ یکی را تغییر دهید یا حذف کنید.",
     }
-    blank = {"id": "", "plans": ["combined"], "price": 0,
+    blank = {"id": "", "plans": ["gaming"], "price": 0,
              "duration_months": 1, "duration_days": 0,
              "max_clients": 0, "volume_gb": 0, "enabled": True,
              "label_fa": "", "label_en": ""}
@@ -5054,7 +5278,7 @@ def bot_settings_form(req, settings, error=""):
            "با ذخیره همان پیش‌فرض می‌ماند.",
            "".join(text_blocks),
            json.dumps(initial_text_lang),
-           json.dumps("Combined" if en else "ترکیبی",
+           json.dumps("Gaming" if en else "گیمینگ",
                       ensure_ascii=False),
            json.dumps("Sample message" if en else "متن نمونه",
                       ensure_ascii=False)))
@@ -5243,8 +5467,9 @@ def handle_bot_settings(app, req, conn):
             offer_count = 0
         for index in range(max(0, min(offer_count, 50))):
             offer_id = (form.get("offer_%d_id" % index) or "").strip()
-            offer_plans = [p for p in req.form_multi.get(
-                "offer_%d_plans" % index, []) if p in PLANS]
+            offer_plans = normalize_allowed_plans(
+                req.form_multi.get("offer_%d_plans" % index, []),
+                allow_empty=True)
             try:
                 price = _int_field("offer_%d_price" % index)
                 card = {
@@ -5272,14 +5497,19 @@ def handle_bot_settings(app, req, conn):
             if not offer_id and not offer_plans and price == 0:
                 continue  # blank spare card from an old form
             offers.append(card)
-    elif any(("plan_%s_price" % plan) in form for plan in PLANS):
+    elif any(("plan_%s_price" % plan) in form
+             for plan in PLANS + LEGACY_PLANS):
         offers = []
         try:
-            for plan in PLANS:
+            for plan in PLANS + LEGACY_PLANS:
+                if ("plan_%s_price" % plan) not in form:
+                    continue
                 offers.append({
                     "id": plan,
-                    "plans": [p for p in PLANS if form.get(
-                        "plan_%s_allowed_%s" % (plan, p))] or [plan],
+                    "plans": normalize_allowed_plans(
+                        [p for p in PLANS + LEGACY_PLANS if form.get(
+                            "plan_%s_allowed_%s" % (plan, p))],
+                        fallback=plan),
                     "price": _int_field("plan_%s_price" % plan),
                     "duration_months": _int_field(
                         "plan_%s_months" % plan),
@@ -5475,8 +5705,9 @@ def handle_bot_settings(app, req, conn):
                     "1" if form.get("bot_trial_enabled") else "0")
         set_setting(conn, "bot_trial_price_1", trial_price_1)
         set_setting(conn, "bot_trial_price_3", trial_price_3)
-        trial_allowed = [p for p in req.form_multi.get(
-            "bot_trial_allowed_plans", []) if p in PLANS] or ["combined"]
+        trial_allowed = normalize_allowed_plans(
+            req.form_multi.get("bot_trial_allowed_plans", []),
+            fallback="gaming")
         set_setting(conn, "bot_trial_allowed_plans",
                     json.dumps(trial_allowed))
     if form.get("bot_clear_token"):
@@ -6508,7 +6739,7 @@ def _assigned_user_config(user, node, gateway_enabled, now,
         "tenant_id": node["tenant_id"],
         "customer": user["customer"],
         "username": user["username"],
-        "plan": user["plan"],
+        "plan": normalize_plan(user["plan"]) or "gaming",
         "registered_ip": user["registered_ip"],
         "traffic_cap_bytes": int(user["traffic_cap_bytes"] or 0),
         "max_clients": int(user["max_clients"] or 0),
@@ -6571,7 +6802,7 @@ def gateway_config(conn, gateway, now=None):
                 "name": node["name"],
                 "enabled": node_enabled,
                 "effective_enabled": bool(enabled and node_enabled),
-                "plan": node["plan"],
+                "plan": normalize_plan(node["plan"]) or "gaming",
                 "sni_domains": sni_domains,
                 "registered_user_ips": _json_list(
                     node["registered_user_ips"]),
@@ -6584,10 +6815,7 @@ def gateway_config(conn, gateway, now=None):
             # CIDR than a host route cannot be represented in the
             # core's allowed_ips, so it is sent without an IP (never
             # matches) instead of silently widening access.
-            allowed_plans = []
-            for plan in [node["plan"]] + [u["plan"] for u in users]:
-                if plan in PLANS and plan not in allowed_plans:
-                    allowed_plans.append(plan)
+            allowed_plans = ["gaming"]
             clients = []
             for user in users:
                 allowed_ips = parse_registered_ips(
@@ -6598,9 +6826,10 @@ def gateway_config(conn, gateway, now=None):
                     "id": user["user_id"],
                     "name": user["username"],
                     "allowed_ips": allowed_ips,
-                    "profile_plan": user["plan"],
+                    "profile_plan": normalize_plan(user["plan"])
+                    or "gaming",
                     "custom_policies": list(
-                        plan_definitions.get(user["plan"], [])),
+                        plan_definitions.get("gaming", [])),
                     "max_clients": cap,
                     "traffic_limit_gb": (
                         user["traffic_cap_bytes"] / float(1024 ** 3)
@@ -6767,7 +6996,8 @@ def _node_form_fields(lang, values=None):
 
     plan_options_html = "".join(
         '<option value="%s"%s>%s (%s)</option>'
-        % (plan, " selected" if v.get("plan", "combined") == plan else "",
+        % (plan, " selected" if normalize_plan(
+            v.get("plan", "gaming")) == plan else "",
            plan_label(plan, lang), plan)
         for plan in PLANS)
     return (
@@ -7735,8 +7965,8 @@ def parse_logical_node_form(req, existing=None):
                       "'-' or '_' (max 64)." if en else
                       "شناسهٔ بخش باید حروف کوچک انگلیسی، عدد، «-» یا "
                       "«_» باشد (حداکثر ۶۴ نویسه).")
-    plan = (form.get("plan") or "combined").strip()
-    if plan not in PLANS:
+    plan = normalize_plan(form.get("plan") or "gaming")
+    if plan is None:
         return None, "Invalid plan." if en else "پلن معتبر نیست."
     sni_domains = []
     for raw_domain in _parse_list_field(form.get("sni_domains"), 100):
@@ -7898,9 +8128,10 @@ def _user_form_fields(lang, values=None, allowed_plans=None):
     def val(name):
         return esc(v.get(name, ""))
 
-    plans = list(PLANS) if allowed_plans is None else [
-        p for p in PLANS if p in allowed_plans]
-    current_plan = v.get("plan") or (plans[0] if plans else "")
+    plans = list(PLANS) if allowed_plans is None else \
+        normalize_allowed_plans(allowed_plans, allow_empty=True)
+    current_plan = normalize_plan(v.get("plan")) or \
+        (plans[0] if plans else "")
     plan_options_html = "".join(
         '<option value="%s"%s>%s (%s)</option>'
         % (plan, " selected" if current_plan == plan else "",
@@ -7997,8 +8228,8 @@ def parse_node_user_form(req, existing_registered_ip=""):
                       "(max 64)." if en else
                       "نام کاربری باید حروف/عدد و . _ - باشد "
                       "(حداکثر ۶۴ نویسه).")
-    plan = (form.get("plan") or "combined").strip()
-    if plan not in PLANS:
+    plan = normalize_plan(form.get("plan") or "gaming")
+    if plan is None:
         return None, "Invalid plan." if en else "پلن معتبر نیست."
     # Registered IPs are owned by the subscription self-service flow.
     # Ignore any submitted value so create starts empty and edit keeps
@@ -8223,8 +8454,7 @@ def reseller_allowed_plans(reseller):
         raw = None
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return list(PLANS)
-    plans = _json_list(raw)
-    return [p for p in PLANS if p in plans]
+    return normalize_allowed_plans(raw, allow_empty=True)
 
 
 def reseller_active(reseller, now):
@@ -9210,7 +9440,7 @@ def handle_admin_users(app, req, conn):
         '<button class="btn ghost" type="button" data-close>%s</button>'
         '<button class="btn" type="submit"%s>%s</button></div></form>'
         % (csrf_field(csrf), node_select,
-           _user_form_fields(lang, {"plan": "combined"}),
+           _user_form_fields(lang, {"plan": "gaming"}),
            "Cancel" if en else "لغو",
            "" if has_usable else " disabled",
            "Add user" if en else "افزودن کاربر"),
@@ -9469,7 +9699,7 @@ def _ensure_own_logical_node(conn, reseller, gateway, now):
         "INSERT INTO nodes(id,gateway_id,tenant_id,name,plan,"
         "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
         (node_id, gateway["id"], tenant,
-         gateway["name"], "combined", now, now))
+         gateway["name"], "gaming", now, now))
     return get_logical_node(conn, node_id)
 
 
@@ -9840,7 +10070,7 @@ def handle_reseller_logical_create(app, req, conn, reseller):
             req, reseller, "Node not found." if en else
             "نود پیدا نشد.", status=404)
     name = (req.form.get("name") or "").strip()[:80]
-    plan = (req.form.get("plan") or "combined").strip()
+    plan = normalize_plan(req.form.get("plan") or "gaming")
     if not name or plan not in reseller_allowed_plans(reseller):
         return _reseller_nodes_error(
             req, reseller, "Name/plan is not valid." if en else
@@ -9981,13 +10211,14 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
                 and old_user["node_id"] == node_id)
         if not grandfathered:
             return "This node is not assigned to you."
+    values["plan"] = normalize_plan(values.get("plan")) or "gaming"
     if values["plan"] not in reseller_allowed_plans(reseller):
         grandfathered = False
         if existing_user_id:
             old_user = get_node_user(conn, existing_user_id)
             grandfathered = bool(
                 old_user and old_user["reseller_id"] == reseller["id"]
-                and old_user["plan"] == values["plan"])
+                and normalize_plan(old_user["plan"]) == values["plan"])
             if grandfathered and old_user["expires_at"] and (
                     not values["expires_at"] or
                     int(values["expires_at"]) >
@@ -10263,7 +10494,8 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         return redirect(req, "/reseller/users?msg=user_saved&created=%s"
                         % user_id)
     if action == "extend":
-        if user["plan"] not in reseller_allowed_plans(reseller):
+        if (normalize_plan(user["plan"]) or "gaming") not in \
+                reseller_allowed_plans(reseller):
             return _reseller_user_error(
                 req, reseller,
                 "This plan is no longer allowed; renewal with it "
@@ -12288,7 +12520,7 @@ def _sample_user(conn, reseller):
                         ).fetchone()
     return {"id": "sample", "node_id": node["id"] if node else "",
             "customer": "Sample Customer", "username": "sample-user",
-            "plan": "combined", "registered_ip": "203.0.113.10",
+            "plan": "gaming", "registered_ip": "203.0.113.10",
             "traffic_cap_bytes": 50 * 1024 ** 3, "max_clients": 5,
             "expires_at": int(time.time()) + 30 * 86400, "enabled": 1,
             "reseller_id": reseller["id"] if reseller else "",
@@ -12562,7 +12794,7 @@ def _handle_theme_import(app, req, conn, owner_type, reseller_id,
     preview = render_theme_tokens(converted, {
         "brand_name": "Brand", "slogan": "Slogan",
         "username": "sample-user", "customer": "Customer",
-        "plan": "Combined", "status": "active", "usage": "5.0 GB",
+        "plan": "Gaming", "status": "active", "usage": "5.0 GB",
         "traffic_cap": "50.0 GB", "expires_at": "2027-01-01",
         "subscription_url": "https://example.com/sub/sample",
         "configs": "dns.example.com", "dns_servers": "dns.example.com",
@@ -12722,7 +12954,7 @@ def handle_admin_theme_action(app, req, conn, theme_id, action):
     if action == "preview":
         values = {"brand_name": "RMD PANEL", "slogan": "",
                   "username": "sample-user", "customer": "Customer",
-                  "plan": "Combined", "status": "active",
+                  "plan": "Gaming", "status": "active",
                   "usage": "5.0 GB", "traffic_cap": "50.0 GB",
                   "expires_at": "2027-01-01", "subscription_url": "",
                   "configs": "dns.example.com", "dns_servers": "dns.example.com",

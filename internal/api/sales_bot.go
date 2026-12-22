@@ -24,13 +24,16 @@ import (
 //
 // No response here ever contains the bot token or any other secret.
 
-// allowedPlans is every subscriber profile the panel sells. The panel
-// is open source with no activation gate, so all plans are allowed.
+// allowedPlans is every subscriber profile the panel sells: gaming only.
 func allowedPlans() []string {
-	return []string{"gaming", "social", "combined"}
+	return []string{"gaming"}
 }
 
 func salesPlanWire(p service.SalesPlan) map[string]any {
+	if p.ProfilePlan != "gaming" {
+		// Legacy social/combined catalogue entries display as gaming.
+		p.ProfilePlan = "gaming"
+	}
 	labelFA := p.LabelFA
 	if labelFA == "" {
 		labelFA = p.Name

@@ -63,7 +63,7 @@
 نصب می‌شود و همه‌چیز از همان‌جا مدیریت می‌شود. هیچ کلید فعال‌سازی،
 قفل دامنه/IP یا پنل جداگانه‌ای برای مشتری وجود ندارد:
 
-- **کاربران:** اشتراک DNS با پلن (گیمینگ/اجتماعی/ترکیبی)، مدت، حجم
+- **کاربران:** اشتراک DNS با پلن گیمینگ، مدت، حجم
   و سقف IP/دستگاه هر حساب؛ تحویل با لینک اشتراک و رمز ثبت IP.
 - **نماینده‌ها:** حساب جدا با جداسازی کامل داده، سقف کاربر/حجم،
   پلن و نود مجاز، دامنه و تم خودش و دید محدود به کاربران،
@@ -238,10 +238,7 @@ sudo chown -R 10001:10001 data certs
 - **انیمه، گاچا و MMORPGها:** Genshin Impact, Honkai: Star Rail, Zenless Zone Zero, Wuthering Waves, Arknights: Endfield, Lost Ark, Throne & Liberty, Path of Exile 1 & 2, Warframe, Elden Ring, Black Desert, Final Fantasy XIV.
 - **ورزشی، مبارزه‌ای و مسابقه‌ای:** EA Sports FC 25, eFootball, Street Fighter 6, Mortal Kombat 1, Tekken 8, 2XKO, Assetto Corsa, Euro Truck Simulator 2, Forza Horizon 5, F1 24.
 - **پلتفرم‌ها، ضد تقلب‌ها و کلود گیمینگ:** Faceit AC, Riot Vanguard, EasyAntiCheat (EAC), BattlEye, Ricochet, GeForce NOW, Boosteroid, Xbox Cloud Gaming, Razer Synapse, Logitech G Hub, Corsair iCUE.
-- **رسانه و شبکه‌های اجتماعی:** ویس و گیت‌وی Discord (رلهٔ رمزنگاری‌شدهٔ TCP ضد فیلتر)، Spotify, Twitch, Kick.
-- **سرویس‌های گوگل (نسخهٔ ۲.۲.۰):** جست‌وجو (Search)، جیمیل (Gmail)، درایو (Drive)، یوتیوب (YouTube) — با استثنا کردن هدفمند زون‌های CDN اشتراکی و هدایت مستقیم CDNهای دریافت آپدیت.
 - **دستیارها و پلتفرم‌های هوش مصنوعی (نسخهٔ ۲.۲.۰):** Copilot, Perplexity, Grok, DeepSeek, Mistral, OpenRouter و موارد بیشتر.
-- **شبکه‌های اجتماعی و پیام‌رسان‌ها (نسخهٔ ۲.۲.۰):** X (توییتر سابق)، Instagram, Facebook, WhatsApp, Telegram, Reddit.
 - **دور زدن تحریم توسعه‌دهندگان (۴۰۳):** Docker Hub, Gradle, Android Developers, NPM, PyPI, OpenAI, Anthropic, Claude, Hugging Face, Cursor, Copilot, Kaggle.
 
 ### 🛡️ ۲. رلهٔ پراکسی شفاف SNI (Transparent SNI Proxy)

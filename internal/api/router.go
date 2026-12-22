@@ -654,7 +654,7 @@ func (a *API) handleDocs(w http.ResponseWriter, r *http.Request) {
                   ip: { type: "string", description: "Optional fixed IP for this subscriber. Leave it empty to let them bind their own address by opening /sub/{token}.", example: "" },
                   traffic_limit_gb: { type: "number", description: "0 or omitted means unmetered.", example: 100 },
                   traffic_reset_cycle: { type: "string", enum: ["", "daily", "weekly", "monthly"], description: "Period after which the quota returns on its own. Omitted means it never does, which is the pre-1.5.0 behaviour. The cycle is anchored at the moment of this request, so the first reset is a whole period away.", example: "monthly" },
-                  custom_policies: { type: "array", items: { type: "string" }, description: "Preset keys from GET /api/v1/policies (the catalog array), e.g. enable_riot. A non-empty list narrows this account to those presets; an empty list gives it every preset that is globally enabled. Unknown keys are accepted and match nothing.", example: ["enable_riot", "enable_discord"] },
+                  custom_policies: { type: "array", items: { type: "string" }, description: "Preset keys from GET /api/v1/policies (the catalog array), e.g. enable_riot. A non-empty list narrows this account to those presets; an empty list gives it every preset that is globally enabled. Unknown keys are accepted and match nothing.", example: ["enable_riot", "enable_steam"] },
                   note: { type: "string", example: "" }
                 }
               } } } },

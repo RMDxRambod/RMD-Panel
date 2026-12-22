@@ -43,7 +43,7 @@ async function saveRules(successMessage = 'Policies updated & active!') {
   // Plan-locked categories are forced off so a stale stored config can
   // never re-enable one through a save of something else. The server
   // enforces the same whitelist in the matcher.
-  const plan = 'combined';
+  const plan = 'gaming'; // gaming-only: social categories always forced off below
   const gamingKeys = ['enable_riot','enable_epic','enable_steam','enable_pubg','enable_call_of_duty',
     'enable_supercell','enable_ea','enable_blizzard','enable_ubisoft','enable_rockstar','enable_xbox',
     'enable_playstation','enable_roblox','enable_shooters_extra','enable_anime_gacha',
@@ -53,8 +53,7 @@ async function saveRules(successMessage = 'Policies updated & active!') {
   const alwaysLockedKeys = ['enable_platforms_extra','enable_ai','enable_dev403',
     'enable_adblock','enable_familysafe','enable_downloads'];
   alwaysLockedKeys.forEach((k) => { payload[k] = false; });
-  if (plan !== 'gaming' && plan !== 'combined') gamingKeys.forEach((k) => { payload[k] = false; });
-  if (plan !== 'social' && plan !== 'combined') socialKeys.forEach((k) => { payload[k] = false; });
+  socialKeys.forEach((k) => { payload[k] = false; });
 
   try {
     const res = await fetch(api('/api/config/rules'), {

@@ -5,27 +5,33 @@ import (
 	"strings"
 )
 
-// Subscriptions are sold in three plans. The matcher — the one decision
-// point every DNS answer passes through — enforces the subscriber's plan,
-// so no config file, persisted policy row, REST call or dashboard toggle
-// can widen it. gaming is the seventeen game categories; social is the
-// seven social / streaming categories; combined is both. platforms_extra,
-// ai, dev403, downloads, adblock and familysafe are locked in every plan
-// (downloads locked OFF keeps its bulk-download veto permanently active).
+// Gaming is the only subscription plan. The matcher — the one decision
+// point every DNS answer passes through — enforces it, so no config
+// file, persisted policy row, REST call or dashboard toggle can widen
+// it. gaming is the seventeen game categories. The seven social /
+// streaming categories (Discord, Twitch, Kick, Spotify, SoundCloud,
+// Google and Social) are always locked, as are platforms_extra, ai,
+// dev403, downloads, adblock and familysafe (downloads locked OFF
+// keeps its bulk-download veto permanently active). Their preset domain
+// lists remain only so the locked-domain guard can refuse custom-proxy
+// entries that would walk around the lock.
 //
-// The panel is open source and has no activation gate: every plan is
-// available, and the daemon configures all of them at boot. A node tenant
-// is configured from the panel-synced allowed plans instead. Before any
-// configuration (bare matcher in tests and tooling) the legacy games-only
-// lock applies.
+// Legacy stored profile_plan / allowed_plans values "social" and
+// "combined" are migrated to gaming by NormalizePlan / NormalizePlans;
+// they are not plans any more and no fresh record is created with them.
+// Before any configuration (bare matcher in tests and tooling) the same
+// games-only lock applies.
+const PlanGaming = "gaming"
+
+// legacyPlanSocial / legacyPlanCombined are the retired plan names, kept
+// only so old stored data can be recognised and migrated to gaming.
 const (
-	PlanGaming   = "gaming"
-	PlanSocial   = "social"
-	PlanCombined = "combined"
+	legacyPlanSocial   = "social"
+	legacyPlanCombined = "combined"
 )
 
-// AllPlans is every subscriber profile the panel sells.
-var AllPlans = []string{PlanGaming, PlanSocial, PlanCombined}
+// AllPlans is every subscriber profile the panel sells: gaming only.
+var AllPlans = []string{PlanGaming}
 
 var gamePolicyKeys = map[string]bool{
 	"enable_riot":           true,
@@ -47,6 +53,9 @@ var gamePolicyKeys = map[string]bool{
 	"enable_coop_survival":  true,
 }
 
+// socialPolicyKeys are the retired social/streaming categories. They are
+// always locked; the set exists so migration code can strip them from
+// legacy plan definitions instead of rejecting the whole payload.
 var socialPolicyKeys = map[string]bool{
 	"enable_discord":    true,
 	"enable_twitch":     true,
@@ -57,8 +66,18 @@ var socialPolicyKeys = map[string]bool{
 	"enable_social":     true,
 }
 
-// alwaysLockedPolicyKeys can never be enabled in any plan.
+// alwaysLockedPolicyKeys can never be enabled. It includes every social
+// category: gaming-only means Discord/Twitch/Kick/Spotify/SoundCloud/
+// Google/Social stay locked even if a synced plan definition, a stored
+// toggle or a per-client selection names them.
 var alwaysLockedPolicyKeys = map[string]bool{
+	"enable_discord":         true,
+	"enable_twitch":          true,
+	"enable_kick":            true,
+	"enable_spotify":         true,
+	"enable_soundcloud":      true,
+	"enable_google":          true,
+	"enable_social":          true,
 	"enable_platforms_extra": true,
 	"enable_ai":              true,
 	"enable_dev403":          true,
@@ -67,18 +86,38 @@ var alwaysLockedPolicyKeys = map[string]bool{
 	"enable_familysafe":      true,
 }
 
-// NormalizePlan canonicalises a plan value; unknown plans return "".
+// NormalizePlan canonicalises a stored plan value. Gaming stays gaming;
+// the retired social/combined values migrate safely to gaming (their
+// social categories stay locked, so migration can only narrow what
+// proxies, never widen it). Unknown plans return "".
+//
+// This is the migration path for old data. Fresh creation validates the
+// raw requested value separately and only accepts gaming (or empty,
+// which defaults to gaming), so a new social/combined record is never
+// created.
 func NormalizePlan(plan string) string {
 	switch strings.ToLower(strings.TrimSpace(plan)) {
-	case PlanGaming, PlanSocial, PlanCombined:
-		return strings.ToLower(strings.TrimSpace(plan))
+	case PlanGaming, legacyPlanSocial, legacyPlanCombined:
+		return PlanGaming
 	default:
 		return ""
 	}
 }
 
-// NormalizePlans canonicalises an allowed_plans list: known plans only,
-// de-duplicated, order preserved.
+// IsLegacyPlan reports whether plan is a retired social/combined value
+// that NormalizePlan migrates to gaming.
+func IsLegacyPlan(plan string) bool {
+	switch strings.ToLower(strings.TrimSpace(plan)) {
+	case legacyPlanSocial, legacyPlanCombined:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizePlans canonicalises an allowed_plans list: legacy social/
+// combined entries migrate to gaming, unknown entries drop, duplicates
+// collapse. The result is therefore always [] or ["gaming"].
 func NormalizePlans(plans []string) []string {
 	out := make([]string, 0, len(plans))
 	seen := map[string]bool{}
@@ -119,32 +158,28 @@ func PlanPolicyKeys(plan string) []string {
 // this shape and syncs the edited result back to nodes.
 func DefaultPlanDefinitions() map[string][]string {
 	return map[string][]string{
-		PlanGaming:   PlanPolicyKeys(PlanGaming),
-		PlanSocial:   PlanPolicyKeys(PlanSocial),
-		PlanCombined: PlanPolicyKeys(PlanCombined),
+		PlanGaming: PlanPolicyKeys(PlanGaming),
 	}
 }
 
 // NormalizePlanDefinitions validates a panel-synced plan definition set
-// and returns it canonicalised: known plans only, enable_* keys in
-// catalogue order, duplicates dropped. Unknown categories and the
-// always-locked categories (platforms_extra/ai/dev403/downloads/
-// adblock/familysafe) are rejected whole, so a bad panel payload can
-// never widen a node past the safety lock or half-apply.
+// and returns it canonicalised to the single gaming plan: enable_* keys
+// in catalogue order, duplicates dropped. Legacy social/combined
+// definitions merge into gaming with their social categories stripped,
+// so an old panel payload migrates safely instead of failing the sync
+// or widening the node. Unknown categories and the other always-locked
+// categories (platforms_extra/ai/dev403/downloads/adblock/familysafe)
+// are rejected whole, so a bad payload can never half-apply.
 func NormalizePlanDefinitions(defs map[string][]string) (map[string][]string, error) {
 	if defs == nil {
 		return nil, nil
 	}
-	out := make(map[string][]string, len(defs))
+	seen := map[string]bool{}
 	for rawPlan, keys := range defs {
 		plan := NormalizePlan(rawPlan)
 		if plan == "" {
 			return nil, fmt.Errorf("unknown plan %q in plan_definitions", rawPlan)
 		}
-		if _, dup := out[plan]; dup {
-			return nil, fmt.Errorf("duplicate plan %q in plan_definitions", plan)
-		}
-		seen := map[string]bool{}
 		for _, raw := range keys {
 			key := strings.TrimSpace(raw)
 			if k := presetKeyByName[key]; k != "" {
@@ -153,20 +188,24 @@ func NormalizePlanDefinitions(defs map[string][]string) (map[string][]string, er
 			if _, known := PresetRuleKeys[key]; !known {
 				return nil, fmt.Errorf("plan %s: unknown policy key %q", plan, raw)
 			}
+			if socialPolicyKeys[key] {
+				// Retired social category in a legacy (or gaming)
+				// definition: strip it. It stays always-locked.
+				continue
+			}
 			if alwaysLockedPolicyKeys[key] {
 				return nil, fmt.Errorf("plan %s: policy %s is locked in every plan", plan, key)
 			}
 			seen[key] = true
 		}
-		ordered := make([]string, 0, len(seen))
-		for _, key := range policyCatalogOrder {
-			if seen[key] {
-				ordered = append(ordered, key)
-			}
-		}
-		out[plan] = ordered
 	}
-	return out, nil
+	ordered := make([]string, 0, len(seen))
+	for _, key := range policyCatalogOrder {
+		if seen[key] {
+			ordered = append(ordered, key)
+		}
+	}
+	return map[string][]string{PlanGaming: ordered}, nil
 }
 
 // planAllowedKeysLocked is planAllowedKeys honouring synced definitions.
@@ -177,7 +216,12 @@ func (m *Matcher) planAllowedKeysLocked(plan string) map[string]bool {
 		if keys, ok := m.planDefinitions[plan]; ok {
 			out := make(map[string]bool, len(keys))
 			for k := range keys {
-				out[k] = true
+				// Defence in depth: a synced definition can only
+				// subset the game categories, never add a social
+				// (or other locked) one.
+				if gamePolicyKeys[k] {
+					out[k] = true
+				}
 			}
 			return out
 		}
@@ -195,21 +239,25 @@ func (m *Matcher) PlanDefinitions() map[string][]string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for plan, keys := range m.planDefinitions {
+		if NormalizePlan(plan) != PlanGaming {
+			continue
+		}
 		ordered := make([]string, 0, len(keys))
 		for _, key := range policyCatalogOrder {
-			if keys[key] {
+			if keys[key] && gamePolicyKeys[key] {
 				ordered = append(ordered, key)
 			}
 		}
-		out[plan] = ordered
+		out[PlanGaming] = ordered
 	}
 	return out
 }
 
-// SetPlanDefinitions installs panel-synced plan rules. Nil restores the
-// built-in defaults. The active allowed set is recomputed immediately,
-// so removing a category from a plan stops it proxying on the next query
-// and adding one enables it without a restart or binary update.
+// SetPlanDefinitions installs panel-synced gaming plan rules. Nil
+// restores the built-in defaults. The active allowed set is recomputed
+// immediately, so removing a game category stops it proxying on the
+// next query. Social categories can never be added (see
+// NormalizePlanDefinitions).
 func (m *Matcher) SetPlanDefinitions(defs map[string][]string) error {
 	normalized, err := NormalizePlanDefinitions(defs)
 	if err != nil {
@@ -251,24 +299,24 @@ func (m *Matcher) recomputeAllowedLocked() {
 
 func planAllowedKeys(plan string) map[string]bool {
 	out := map[string]bool{}
-	switch NormalizePlan(plan) {
-	case PlanGaming:
+	if NormalizePlan(plan) == PlanGaming {
 		for k := range gamePolicyKeys {
-			out[k] = true
-		}
-	case PlanSocial:
-		for k := range socialPolicyKeys {
-			out[k] = true
-		}
-	case PlanCombined:
-		for k := range gamePolicyKeys {
-			out[k] = true
-		}
-		for k := range socialPolicyKeys {
 			out[k] = true
 		}
 	}
 	return out
+}
+
+// IsSocialPolicy reports whether rule names one of the retired social /
+// streaming categories (Discord, Twitch, Kick, Spotify, SoundCloud,
+// Google, Social), by key or display name. They are always locked.
+func IsSocialPolicy(rule string) bool {
+	r := strings.TrimSpace(rule)
+	if socialPolicyKeys[r] {
+		return true
+	}
+	key := presetKeyByName[r]
+	return key != "" && socialPolicyKeys[key]
 }
 
 // IsPolicyAllowedForPlan reports whether plan may enable rule (key or name).
@@ -542,10 +590,15 @@ func (m *Matcher) IsLockedPolicy(rule string) bool {
 	if _, ok := PresetRuleKeys[key]; !ok {
 		return false
 	}
+	if lockedPolicyKeys[key] {
+		// Non-game categories (social included) are locked even if a
+		// synced definition or stale allowed set named them.
+		return true
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if !m.planConfigured {
-		return lockedPolicyKeys[key]
+		return false
 	}
 	return !m.allowedKeys[key]
 }
@@ -582,7 +635,8 @@ func (m *Matcher) IsPolicyAllowedForPlan(plan, rule string) bool {
 }
 
 // FilterClientPoliciesForPlan drops entries outside one subscriber
-// profile: a gaming subscriber can never be sold a social category.
+// profile: a gaming subscriber can never be sold a social category;
+// a legacy social/combined profile migrates to gaming first.
 func (m *Matcher) FilterClientPoliciesForPlan(profile string, policies []string) []string {
 	if policies == nil {
 		return nil

@@ -12,7 +12,7 @@ import (
 
 func sbSeedRenewal(t *testing.T, ws *WebServer) (string, int64) {
 	t.Helper()
-	client, err := ws.clients.ProvisionClient(service.CreateClientRequest{Name: "Seed", Days: 5, TrafficLimitGB: 1, ProfilePlan: "combined"})
+	client, err := ws.clients.ProvisionClient(service.CreateClientRequest{Name: "Seed", Days: 5, TrafficLimitGB: 1, ProfilePlan: "gaming"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,8 +35,8 @@ func TestSalesBotRenewalRequiresReceiptBeforeAdmin(t *testing.T) {
 	clientID, expiry := sbSeedRenewal(t, ws)
 	fake.reset()
 	sbWebhook(t, ws, secret, sbCbUpdate(1, 222, "buyer", "renewsub:"+clientID))
-	sbWebhook(t, ws, secret, sbCbUpdate(2, 222, "buyer", "rprofile:combined"))
-	sbWebhook(t, ws, secret, sbCbUpdate(3, 222, "buyer", "renewplan:combined-30"))
+	sbWebhook(t, ws, secret, sbCbUpdate(2, 222, "buyer", "rprofile:gaming"))
+	sbWebhook(t, ws, secret, sbCbUpdate(3, 222, "buyer", "renewplan:gaming-30"))
 	// Summary buttons must have real text in both languages.
 	for _, lang := range []string{"fa", "en"} {
 		if sbTr(lang, "confirm_order") == "" || sbTr(lang, "edit") == "" {
@@ -102,8 +102,8 @@ func TestSalesBotAuditGuards(t *testing.T) {
 	ws.saveSalesBot(bot)
 	fake.reset()
 	sbWebhook(t, ws, secret, sbCbUpdate(1, 222, "buyer", "renewsub:"+clientID))
-	sbWebhook(t, ws, secret, sbCbUpdate(2, 222, "buyer", "rprofile:combined"))
-	sbWebhook(t, ws, secret, sbCbUpdate(3, 222, "buyer", "renewplan:combined-30"))
+	sbWebhook(t, ws, secret, sbCbUpdate(2, 222, "buyer", "rprofile:gaming"))
+	sbWebhook(t, ws, secret, sbCbUpdate(3, 222, "buyer", "renewplan:gaming-30"))
 	sbWebhook(t, ws, secret, sbCbUpdate(4, 222, "buyer", fake.lastCallbackDataIn(222, "pay:")))
 	sbWebhook(t, ws, secret, sbMsgUpdate(5, 222, "buyer", "any text"))
 	if len(ws.loadSalesBotState().Orders) != 0 || len(fake.sentTo(111)) != 0 {
@@ -124,7 +124,7 @@ func TestSalesBotAuditGuards(t *testing.T) {
 	st := ws.loadSalesBotState()
 	u := st.Users["222"]
 	u.SessionState = "awaiting_receipt"
-	u.Session = salesBotSession{Kind: "renewal", PlanID: "combined-30", PanelClientID: clientID, Nonce: "old", ExpiresAt: time.Now().Unix() - 1}
+	u.Session = salesBotSession{Kind: "renewal", PlanID: "gaming-30", PanelClientID: clientID, Nonce: "old", ExpiresAt: time.Now().Unix() - 1}
 	ws.saveSalesBotState(st)
 	fake.reset()
 	sbWebhook(t, ws, secret, sbMsgUpdate(7, 222, "buyer", "late receipt"))
@@ -133,7 +133,7 @@ func TestSalesBotAuditGuards(t *testing.T) {
 	}
 
 	// Zero-price enabled plans are invalid at validation time.
-	if _, err := service.ValidateSalesPlans([]service.SalesPlan{{ID: "x", Name: "X", ProfilePlan: "combined", Days: 30, Price: 0, Enabled: true}}, nil); err == nil {
+	if _, err := service.ValidateSalesPlans([]service.SalesPlan{{ID: "x", Name: "X", ProfilePlan: "gaming", Days: 30, Price: 0, Enabled: true}}, nil); err == nil {
 		t.Fatal("zero-price enabled plan accepted")
 	}
 }
@@ -149,7 +149,7 @@ func TestSalesBotProvisioningOrderRetry(t *testing.T) {
 	rt := ws.newSalesBotRuntime(context.Background(), ws.loadSalesBot())
 	st.Users["222"] = &salesBotUser{ID: 222, Lang: "en", RulesAcceptedAt: 1, RulesVersion: rt.rulesVersion()}
 	st.Orders["ord1"] = &salesBotOrder{
-		ID: "ord1", Kind: "new", TelegramUserID: 222, PlanID: "combined-30",
+		ID: "ord1", Kind: "new", TelegramUserID: 222, PlanID: "gaming-30",
 		Profile: "combined", Price: 150000, Days: 30, QuotaGB: 50,
 		ReceiptText: "r", Status: "provisioning", CreatedAt: time.Now().Unix(),
 	}
@@ -170,6 +170,10 @@ func TestSalesBotProvisioningOrderRetry(t *testing.T) {
 	if len(clients) != 1 {
 		t.Fatalf("clients = %d, want exactly 1", len(clients))
 	}
+	// The legacy combined order provisions a gaming subscriber.
+	if clients[0].ProfilePlan != "gaming" {
+		t.Errorf("provisioned profile = %q, want gaming", clients[0].ProfilePlan)
+	}
 	sbWebhook(t, ws, secret, sbCbUpdate(3, 111, "admin", "order:approve:ord1"))
 	if clients, _ := ws.clients.ListClients(); len(clients) != 1 {
 		t.Fatalf("double approve created %d clients", len(clients))
@@ -179,7 +183,7 @@ func TestSalesBotProvisioningOrderRetry(t *testing.T) {
 // Plan validation rejects ids that break Telegram callback_data and
 // quota cycles that would fail provisioning after payment.
 func TestSalesPlanValidationShapes(t *testing.T) {
-	base := service.SalesPlan{ID: "ok-1", Name: "X", ProfilePlan: "combined", Days: 30, Price: 100, Enabled: true}
+	base := service.SalesPlan{ID: "ok-1", Name: "X", ProfilePlan: "gaming", Days: 30, Price: 100, Enabled: true}
 	for _, mutate := range []func(*service.SalesPlan){
 		func(p *service.SalesPlan) { p.ID = "bad id:with:colons" },
 		func(p *service.SalesPlan) { p.ID = strings.Repeat("a", 41) },

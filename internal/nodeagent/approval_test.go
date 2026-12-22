@@ -199,7 +199,7 @@ func TestHeartbeatReconnectKeepsServingCached(t *testing.T) {
 	if !serving || state != "offline" {
 		t.Fatalf("offline node serving=%v state=%q", serving, state)
 	}
-	if got := answerIP(queryDNS(t, cfg.DNSPort, "discord.com")); got != "127.0.0.1" {
+	if got := answerIP(queryDNS(t, cfg.DNSPort, "store.steampowered.com")); got != "127.0.0.1" {
 		t.Fatalf("offline DNS answer = %q", got)
 	}
 	// Reconnect.
@@ -289,7 +289,8 @@ func TestPortalSubscriptionAndIPRegistration(t *testing.T) {
 	if err := agent.applyRemoteConfig(conf, true); err != nil {
 		t.Fatal(err)
 	}
-	// Combined plan proxies both gaming and social once IP is registered.
+	// Legacy combined migrates to gaming: games proxy once the IP is
+	// registered, social categories never do.
 	// Before registration the source is unknown: refused.
 	if resp := queryDNS(t, cfg.DNSPort, "riotgames.com"); resp.Rcode == 0 && answerIP(resp) == "127.0.0.1" {
 		t.Fatal("unregistered IP proxied before portal registration")
@@ -314,8 +315,8 @@ func TestPortalSubscriptionAndIPRegistration(t *testing.T) {
 	if got := answerIP(queryDNS(t, cfg.DNSPort, "riotgames.com")); got != "127.0.0.1" {
 		t.Fatalf("gaming after registration = %q", got)
 	}
-	if got := answerIP(queryDNS(t, cfg.DNSPort, "discord.com")); got != "127.0.0.1" {
-		t.Fatalf("social (combined) after registration = %q", got)
+	if resp := queryDNS(t, cfg.DNSPort, "discord.com"); resp.Rcode == 0 && answerIP(resp) == "127.0.0.1" {
+		t.Fatal("discord proxied for legacy combined client, want locked direct")
 	}
 }
 
@@ -374,7 +375,7 @@ func TestTenantCapsExpiryAndClientDisable(t *testing.T) {
 	if err := agent.applyRemoteConfig(conf2, true); err != nil {
 		t.Fatal(err)
 	}
-	if route, ok := agent.Route("127.0.0.1", "discord.com", true, cfg.HTTPSPort); ok && route.TenantID == "social-tenant" {
+	if route, ok := agent.Route("127.0.0.1", "store.steampowered.com", true, cfg.HTTPSPort); ok && route.TenantID == "legacy-tenant" {
 		t.Fatal("expired tenant still routed")
 	}
 	resp := queryDNS(t, cfg.DNSPort, "riotgames.com")

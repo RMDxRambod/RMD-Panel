@@ -325,15 +325,30 @@ func maskBotToken(token string) string {
 	return "••••••••" + token[len(token)-4:]
 }
 
+// migrateBotProfiles rewrites legacy social/combined sales plans and
+// trial profile to gaming in place (stored-data migration).
+func migrateBotProfiles(bot *salesBotSettings) {
+	for i := range bot.Plans {
+		if bot.Plans[i].ProfilePlan == "social" || bot.Plans[i].ProfilePlan == "combined" {
+			bot.Plans[i].ProfilePlan = "gaming"
+		}
+	}
+	if bot.TrialProfile == "social" || bot.TrialProfile == "combined" {
+		bot.TrialProfile = "gaming"
+	}
+}
+
 func (ws *WebServer) loadSalesBot() salesBotSettings {
 	var bot salesBotSettings
 	if ws.db != nil {
 		_ = ws.db.GetSetting(salesBotSettingKey, &bot)
 	}
+	migrateBotProfiles(&bot)
 	return bot
 }
 
 func (ws *WebServer) botView(bot salesBotSettings) salesBotView {
+	migrateBotProfiles(&bot)
 	plans := bot.Plans
 	if plans == nil {
 		plans = []service.SalesPlan{}
@@ -355,7 +370,7 @@ func (ws *WebServer) botView(bot salesBotSettings) salesBotView {
 	state := ws.loadSalesBotState()
 	orders := make([]salesBotOrderView, 0, len(state.Orders))
 	for _, o := range state.Orders {
-		orders = append(orders, salesBotOrderView{ID: o.ID, Kind: o.Kind, TelegramUserID: o.TelegramUserID, Username: o.Username, Profile: o.Profile, Price: o.Price, Days: o.Days, QuotaGB: o.QuotaGB, ReceiptText: o.ReceiptText, HasReceiptFile: o.ReceiptFileID != "", Status: o.Status, CreatedAt: o.CreatedAt})
+		orders = append(orders, salesBotOrderView{ID: o.ID, Kind: o.Kind, TelegramUserID: o.TelegramUserID, Username: o.Username, Profile: sbGamingProfile(o.Profile), Price: o.Price, Days: o.Days, QuotaGB: o.QuotaGB, ReceiptText: o.ReceiptText, HasReceiptFile: o.ReceiptFileID != "", Status: o.Status, CreatedAt: o.CreatedAt})
 	}
 	sort.Slice(orders, func(i, j int) bool { return orders[i].CreatedAt > orders[j].CreatedAt })
 	if len(orders) > 50 {
@@ -482,7 +497,8 @@ func (ws *WebServer) handleBotSettings(w http.ResponseWriter, r *http.Request) {
 			bot.SupportFA, bot.SupportEN = c.SupportFA, c.SupportEN
 			bot.CardNumber, bot.CardHolder = c.CardNumber, c.CardHolder
 			bot.TrialEnabled, bot.TrialDays = c.TrialEnabled, c.TrialDays
-			bot.TrialQuotaGB, bot.TrialProfile = c.TrialQuotaGB, c.TrialProfile
+			// Gaming-only trial: legacy/unknown trial profiles save as gaming.
+			bot.TrialQuotaGB, bot.TrialProfile = c.TrialQuotaGB, "gaming"
 			bot.AlertTelegramID = c.AlertTelegramID
 			bot.RenewalTelegramID = c.RenewalTelegramID
 			bot.OrderTelegramID = c.OrderTelegramID

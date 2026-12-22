@@ -72,11 +72,9 @@ var salesBotText = map[string]map[string]string{
 		"pick_variant":       "Now choose duration & volume:",
 		"renew_pick":         "♻️ <b>Renew</b>\nPick the subscription to renew:",
 		"from_price":         "from %s", "options": "%d options", "selected": "Selected",
-		"desc_gaming":   "For online gaming — stable connection, low ping first.",
-		"desc_social":   "For social networks and messengers.",
-		"desc_combined": "Gaming + social networks in one subscription.",
-		"pay_title":     "💳 <b>Card-to-card payment</b>",
-		"amount_due":    "Amount due", "card_number": "Card number", "card_holder": "Holder",
+		"desc_gaming": "For online gaming — stable connection, low ping first.",
+		"pay_title":   "💳 <b>Card-to-card payment</b>",
+		"amount_due":  "Amount due", "card_number": "Card number", "card_holder": "Holder",
 		"order_placed":     "⏳ <b>Order registered</b>\nYour payment is being reviewed. As soon as it is confirmed, your subscription will be sent right here.",
 		"order_expired":    "This session expired; please choose again.",
 		"cancelled":        "✖️ Cancelled.",
@@ -146,11 +144,9 @@ var salesBotText = map[string]map[string]string{
 		"pick_variant":       "حالا مدت و حجم را انتخاب کنید:",
 		"renew_pick":         "♻️ <b>تمدید</b>\nاشتراک موردنظر برای تمدید را انتخاب کنید:",
 		"from_price":         "از %s", "options": "%d گزینه", "selected": "انتخاب شما",
-		"desc_gaming":   "مناسب بازی آنلاین؛ اتصال پایدار و پینگ پایین.",
-		"desc_social":   "مناسب شبکه‌های اجتماعی و پیام‌رسان‌ها.",
-		"desc_combined": "گیمینگ + شبکه‌های اجتماعی در یک اشتراک.",
-		"pay_title":     "💳 <b>پرداخت کارت‌به‌کارت</b>",
-		"amount_due":    "مبلغ قابل پرداخت", "card_number": "شماره کارت", "card_holder": "به نام",
+		"desc_gaming": "مناسب بازی آنلاین؛ اتصال پایدار و پینگ پایین.",
+		"pay_title":   "💳 <b>پرداخت کارت‌به‌کارت</b>",
+		"amount_due":  "مبلغ قابل پرداخت", "card_number": "شماره کارت", "card_holder": "به نام",
 		"order_placed":     "⏳ <b>سفارش ثبت شد</b>\nپرداخت شما در حال بررسی است؛ به‌محض تأیید، اشتراک همین‌جا ارسال می‌شود.",
 		"order_expired":    "این مرحله منقضی شده؛ دوباره انتخاب کنید.",
 		"cancelled":        "✖️ لغو شد.",
@@ -213,53 +209,32 @@ func sbTr(lang, key string) string {
 	return salesBotText["en"][key]
 }
 
+// sbGamingProfile migrates any legacy social/combined (or unknown)
+// profile value to gaming. The bot sells gaming only; old sessions,
+// orders and subscriptions keep working as gaming.
+func sbGamingProfile(profile string) string {
+	if n := matcher.NormalizePlan(profile); n != "" {
+		return n
+	}
+	return matcher.PlanGaming
+}
+
 func sbProfileLabel(profile, lang string) string {
+	_ = sbGamingProfile(profile)
 	if lang == "fa" {
-		switch profile {
-		case matcher.PlanGaming:
-			return "گیمینگ"
-		case matcher.PlanSocial:
-			return "شبکه‌های اجتماعی"
-		case matcher.PlanCombined:
-			return "ترکیبی"
-		}
+		return "گیمینگ"
 	}
-	switch profile {
-	case matcher.PlanGaming:
-		return "Gaming"
-	case matcher.PlanSocial:
-		return "Social"
-	case matcher.PlanCombined:
-		return "Combined"
-	}
-	if profile == "" {
-		return "—"
-	}
-	return profile
+	return "Gaming"
 }
 
 func sbProfileIcon(profile string) string {
-	switch profile {
-	case matcher.PlanGaming:
-		return "🎮"
-	case matcher.PlanSocial:
-		return "💬"
-	case matcher.PlanCombined:
-		return "✨"
-	}
-	return "📦"
+	_ = sbGamingProfile(profile)
+	return "🎮"
 }
 
 func sbProfileDesc(profile, lang string) string {
-	switch profile {
-	case matcher.PlanGaming:
-		return sbTr(lang, "desc_gaming")
-	case matcher.PlanSocial:
-		return sbTr(lang, "desc_social")
-	case matcher.PlanCombined:
-		return sbTr(lang, "desc_combined")
-	}
-	return ""
+	_ = sbGamingProfile(profile)
+	return sbTr(lang, "desc_gaming")
 }
 
 // sbEsc escapes operator/buyer-supplied text for the HTML screens.
@@ -563,6 +538,33 @@ func (ws *WebServer) loadSalesBotState() *salesBotState {
 	if st.LinkAttempts == nil {
 		st.LinkAttempts = map[string][]int64{}
 	}
+	// Gaming-only migration: legacy social/combined sessions, orders
+	// and linked subscriptions become gaming in memory and persist as
+	// gaming on the next saveState.
+	for _, u := range st.Users {
+		if u == nil {
+			continue
+		}
+		if u.Session.Profile != "" {
+			u.Session.Profile = sbGamingProfile(u.Session.Profile)
+		}
+		if u.Session.SnapProfile != "" {
+			u.Session.SnapProfile = sbGamingProfile(u.Session.SnapProfile)
+		}
+		if u.Session.TrialProfile != "" {
+			u.Session.TrialProfile = sbGamingProfile(u.Session.TrialProfile)
+		}
+	}
+	for _, o := range st.Orders {
+		if o != nil && o.Profile != "" {
+			o.Profile = sbGamingProfile(o.Profile)
+		}
+	}
+	for _, sub := range st.Subscriptions {
+		if sub != nil && sub.Profile != "" {
+			sub.Profile = sbGamingProfile(sub.Profile)
+		}
+	}
 	return st
 }
 
@@ -650,6 +652,7 @@ func (rt *salesBotRuntime) saveState() { rt.ws.saveSalesBotState(rt.state) }
 // saveBot persists bot settings mutated by a bot command (/setprice etc.)
 // so the panel and the bot stay in sync through the one record.
 func (rt *salesBotRuntime) saveBot() {
+	migrateBotProfiles(&rt.bot)
 	rt.ws.saveSalesBot(rt.bot)
 	rt.cfg = service.LoadSalesBotConfig(rt.ws.db)
 }
@@ -880,6 +883,12 @@ func (rt *salesBotRuntime) enabledPlans() []service.SalesPlan {
 	allowed, _ := rt.ws.allowedPlans()
 	var out []service.SalesPlan
 	for _, p := range rt.cfg.Plans {
+		// Legacy social/combined catalogue entries sell as gaming;
+		// unknown profiles never sell.
+		if matcher.NormalizePlan(p.ProfilePlan) == "" {
+			continue
+		}
+		p.ProfilePlan = matcher.PlanGaming
 		if !sbValidPlan(p) {
 			continue
 		}
@@ -953,28 +962,19 @@ func sbPlanLine(p service.SalesPlan, lang string) string {
 	return sbEsc(label) + " — " + sbPlanButton(p, lang)
 }
 
-// planProfiles groups the sellable plans by profile in display order
-// (gaming, social, combined); profiles with nothing to sell are absent.
+// planProfiles is gaming only: the bot never offers a social/combined
+// profile step. Legacy plans already migrated to gaming in
+// enabledPlans, so this is ["gaming"] whenever anything is sellable.
 func (rt *salesBotRuntime) planProfiles() []string {
-	seen := map[string]bool{}
-	for _, p := range rt.enabledPlans() {
-		seen[p.ProfilePlan] = true
+	if len(rt.enabledPlans()) == 0 {
+		return nil
 	}
-	var out []string
-	for _, profile := range []string{matcher.PlanGaming, matcher.PlanSocial, matcher.PlanCombined} {
-		if seen[profile] {
-			out = append(out, profile)
-			delete(seen, profile)
-		}
-	}
-	for profile := range seen { // any unexpected profile still sells
-		out = append(out, profile)
-	}
-	sort.Strings(out[len(out)-len(seen):])
-	return out
+	return []string{matcher.PlanGaming}
 }
 
 func (rt *salesBotRuntime) plansForProfile(profile string) []service.SalesPlan {
+	// Old profile:social / rprofile:combined buttons land on gaming.
+	profile = sbGamingProfile(profile)
 	var out []service.SalesPlan
 	for _, p := range rt.enabledPlans() {
 		if p.ProfilePlan == profile {
@@ -1157,6 +1157,7 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 // showVariants is step 2: duration/volume options for the chosen
 // profile, with the previous selection summarised on top.
 func (rt *salesBotRuntime) showVariants(chatID int64, lang, mode, profile string) {
+	profile = sbGamingProfile(profile)
 	plans := rt.plansForProfile(profile)
 	if len(plans) == 0 {
 		rt.presentHTML(chatID, sbTr(lang, "plan_unavailable"), inlineKeyboard(sbMainRow(lang)))
@@ -1675,7 +1676,7 @@ func (rt *salesBotRuntime) trialTerms() (string, int, float64) {
 		}
 	}
 	if profile == "" {
-		profile = matcher.PlanCombined
+		profile = matcher.PlanGaming
 	}
 	days := rt.cfg.TrialDays
 	if days < 1 {
@@ -1888,6 +1889,7 @@ func (rt *salesBotRuntime) subscriptionCard(lang string, sub *salesBotSubscripti
 	if client != nil && client.ProfilePlan != "" {
 		profile = client.ProfilePlan
 	}
+	profile = sbGamingProfile(profile)
 	var expiry int64
 	if sub != nil {
 		expiry = sub.ExpiresAt
@@ -2102,7 +2104,7 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		rt.answerCallback(cb.ID, "")
 		rt.showAdmin(chatID, lang, userID)
 	case strings.HasPrefix(data, "profile:"):
-		profile := strings.TrimPrefix(data, "profile:")
+		profile := sbGamingProfile(strings.TrimPrefix(data, "profile:"))
 		if len(rt.plansForProfile(profile)) == 0 {
 			rt.answerCallback(cb.ID, sbTr(lang, "plan_unavailable"))
 			rt.showProfiles(chatID, lang, "buy")
@@ -2114,7 +2116,7 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		rt.showVariants(chatID, lang, "buy", profile)
 	case strings.HasPrefix(data, "rprofile:"):
 		rt.answerCallback(cb.ID, "")
-		profile := strings.TrimPrefix(data, "rprofile:")
+		profile := sbGamingProfile(strings.TrimPrefix(data, "rprofile:"))
 		if u.Session.Kind != "renewal" || u.Session.PanelClientID == "" {
 			rt.showRenewPick(chatID, lang, userID)
 			return
@@ -2619,6 +2621,8 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 // renewal checks whether the expiry already moved past the recorded
 // pre-renewal expiry.
 func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Client, error) {
+	// A pending legacy social/combined order provisions as gaming.
+	order.Profile = sbGamingProfile(order.Profile)
 	if rt.ws.clients == nil {
 		return nil, fmt.Errorf("client service unavailable")
 	}
@@ -2894,26 +2898,7 @@ func (rt *salesBotRuntime) finishLink(chatID int64, lang string, msg *tgMessage,
 		bad()
 		return
 	}
-	profile := matcher.NormalizePlan(client.ProfilePlan)
-	if profile == "" {
-		profile = matcher.PlanCombined
-		for _, name := range []string{matcher.PlanGaming, matcher.PlanSocial} {
-			keys := map[string]bool{}
-			for _, k := range matcher.PlanPolicyKeys(name) {
-				keys[k] = true
-			}
-			subset := len(client.CustomPolicies) > 0
-			for _, p := range client.CustomPolicies {
-				if !keys[p] {
-					subset = false
-				}
-			}
-			if subset {
-				profile = name
-				break
-			}
-		}
-	}
+	profile := sbGamingProfile(client.ProfilePlan)
 	var expiry int64
 	if !client.ExpiresAt.IsZero() {
 		expiry = client.ExpiresAt.Unix()

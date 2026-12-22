@@ -27,12 +27,9 @@ type Client struct {
 	CustomPolicies   []string  `json:"custom_policies"` // empty = inherit global policies
 
 	// ProfilePlan is the subscriber profile this account was sold:
-	// "gaming", "social" or "combined". It must be one of the
-	// allowed plans to proxy; if that plan is later dropped the
-	// account stops proxying (the stored value is kept, so restoring the
-	// plan restores service). Records written before this field existed
-	// decode with "" and the client service backfills a valid default
-	// from the allowed plans.
+	// gaming only. Legacy stored "social"/"combined" values (and ""
+	// from records written before this field existed) are migrated to
+	// gaming by the client service; social categories stay locked.
 	ProfilePlan string `json:"profile_plan"`
 
 	// RegisterSecret is the second credential the subscriber's IP-registration

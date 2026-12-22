@@ -131,5 +131,5 @@ export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp:
   }
   const dohBase = dohUrl.replace(/\/+$/, '')
   const doh = dohBase && c.token && c.register_secret ? `${dohBase}/${c.token}/${c.register_secret}` : ''
-  return { portal, reg, card: (cl, lifetime) => telegramMessage(cl.id, cl.profile_plan === 'social' ? 'شبکه‌های اجتماعی' : cl.profile_plan === 'combined' ? 'ترکیبی' : 'گیمینگ', expiryText(cl, lifetime), portal, reg, cl.register_secret, dns, doh) }
+  return { portal, reg, card: (cl, lifetime) => telegramMessage(cl.id, 'گیمینگ', expiryText(cl, lifetime), portal, reg, cl.register_secret, dns, doh) }
 }
