@@ -1830,7 +1830,7 @@ def master_lang(conn, cookie_lang=""):
     if cookie_lang in LANGS:
         return cookie_lang
     stored = get_setting(conn, "master_lang", "")
-    return stored if stored in LANGS else "en"
+    return stored if stored in LANGS else "fa"
 
 
 def session_ttl_seconds(conn):
@@ -3086,6 +3086,50 @@ def retry_admin_notifications(app, conn, transport=None, limit=20):
 
 
 
+def process_node_monitoring(app, conn, transport=None):
+    """Offline/recovery/high-usage alerts with per-node state.
+
+    State is stored in settings so a condition alerts once, recovery
+    alerts once, and periodic checks do not spam Telegram.
+    """
+    now = app.now()
+    lost_after = get_int_setting(
+        conn, "heartbeat_lost_minutes",
+        DEFAULT_HEARTBEAT_LOST_MINUTES, 1, 10080) * 60
+    usage_limit_gb = get_int_setting(
+        conn, "node_usage_alert_gb", 500, 1, 1000000)
+    alerts = 0
+    for gw in conn.execute(
+            "SELECT * FROM gateways WHERE approval_status='approved' "
+            "AND enabled=1").fetchall():
+        key = "monitor_state_%s" % gw["id"]
+        state = get_setting(conn, key, "")
+        last = int(gw["last_heartbeat_at"] or 0)
+        offline = bool(last and now - last > lost_after)
+        high_usage = int(gw["usage_bytes"] or 0) >= usage_limit_gb * 1024 ** 3
+        wanted = "offline" if offline else (
+            "high_usage" if high_usage else "online")
+        if state == wanted:
+            continue
+        name = gw["name"] or ("Node %d" % gw["id"])
+        if wanted == "offline":
+            text = "🚨 نود «%s» قطع شد.\nآخرین اتصال: %s" % (
+                name, fmt_ts(last))
+        elif wanted == "high_usage":
+            text = "⚠️ مصرف نود «%s» از %d گیگابایت گذشت.\nمصرف فعلی: %s" % (
+                name, usage_limit_gb, human_bytes(gw["usage_bytes"]))
+        elif state in ("offline", "high_usage"):
+            text = "✅ نود «%s» دوباره سالم و آنلاین است." % name
+        else:
+            set_setting(conn, key, wanted)
+            continue
+        notify_admin(app, conn, "node_" + wanted, text,
+                     subject_id=str(gw["id"]), transport=transport)
+        set_setting(conn, key, wanted)
+        alerts += 1
+    return alerts
+
+
 # --------------------------------------------------------------------------
 # exports + central backup (no tokens, no key hashes)
 # --------------------------------------------------------------------------
@@ -3094,7 +3138,7 @@ SAFE_SETTING_KEYS = [
     "neon_color", "customer_neon_color", "master_lang",
     "admin_username", "session_days", "lockout_max_failures",
     "lockout_window_minutes", "lockout_minutes",
-    "heartbeat_lost_minutes", "reseller_domain",
+    "heartbeat_lost_minutes", "node_usage_alert_gb", "reseller_domain",
     "bot_enabled", "bot_admin_telegram_id",
     "bot_welcome_text", "bot_plans_json",
     "bot_notify_admin", "bot_trial_enabled", "bot_trial_price_1",
@@ -3267,6 +3311,28 @@ def restore_central_backup(app, conn, data):
     return counts
 
 
+def verify_backup_restore(app, conn):
+    """Encrypt, decrypt and restore into a throwaway database."""
+    payload = json.dumps(
+        build_central_backup(app, conn, include_secrets=True),
+        ensure_ascii=False).encode("utf-8")
+    plain = decrypt_backup(app, encrypt_backup(app, payload))
+    if plain is None:
+        raise ValueError("backup decrypt verification failed")
+    data = json.loads(plain.decode("utf-8"))
+    temp = sqlite3.connect(":memory:")
+    temp.row_factory = sqlite3.Row
+    try:
+        temp.executescript(SCHEMA)
+        counts = restore_central_backup(app, temp, data)
+        integrity = temp.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise ValueError("restored database integrity check failed")
+        return counts
+    finally:
+        temp.close()
+
+
 def _backup_key(app, salt, iterations):
     material = _secret_material(app, create=True)
     return hashlib.pbkdf2_hmac("sha256", material, salt, iterations)
@@ -3408,7 +3474,8 @@ def process_periodic(app, conn, transport=None):
     result = {
         "reminders": 0,
         "sales_reminders": _sales_periodic(app, conn, transport),
-        "heartbeat_lost": 0,
+        "heartbeat_lost": process_node_monitoring(
+            app, conn, transport),
         "backup_sent": process_scheduled_backup(app, conn, transport),
         "notifications_retried": retry_admin_notifications(
             app, conn, transport),
@@ -3762,6 +3829,7 @@ MSG_FA = {
     "account_saved": "اطلاعات ورود ذخیره شد.",
     "sessions_revoked": "همه نشست‌ها باطل شدند؛ دوباره وارد شوید.",
     "backup_sent": "بکاپ رمزگذاری‌شده به تلگرام ارسال شد.",
+    "backup_verified": "تست بازیابی بکاپ سالم انجام شد.",
     "reminders_processed": "یادآوری‌های انقضا و هشدارها بررسی شدند.",
     "totp_enabled": "ورود دومرحله‌ای فعال شد.",
     "totp_disabled": "ورود دومرحله‌ای غیرفعال شد.",
@@ -3812,6 +3880,7 @@ MSG_EN = {
     "account_saved": "Login details saved.",
     "sessions_revoked": "All sessions revoked; log in again.",
     "backup_sent": "Encrypted backup sent to Telegram.",
+    "backup_verified": "Backup restore verification passed.",
     "reminders_processed": "Expiry reminders and alerts checked.",
     "totp_enabled": "Two-factor login enabled.",
     "totp_disabled": "Two-factor login disabled.",
@@ -4042,7 +4111,7 @@ def page(req, title, body, authed=False, csrf=""):
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link rel="preload" href="/assets/vazirmatn-var.woff2" as="font" type="font/woff2" crossorigin>'
             '<title>%s — RMD PANEL</title>'
-            '<link rel="icon" href="/assets/rmd-panel.svg">'
+            '<link rel="icon" href="/assets/rambod-panel.svg">'
             '<style>:root{--neon:%s}%s</style></head>'
             % (lang, direction, esc(title_text), neon, CSS))
     lang_switch = ('<span class="lang-switch">'
@@ -4085,7 +4154,7 @@ def page(req, title, body, authed=False, csrf=""):
         '<body><div class="shell">'
         '<aside class="sidebar">'
         '<a class="side-brand" href="/admin/dashboard">'
-        '<img src="/assets/rmd-panel.svg" alt="" '
+        '<img src="/assets/rambod-panel.svg" alt="" '
         'onerror="this.style.display=\'none\'">'
         '<span><span class="name">RMD PANEL</span><br>'
         '<span class="sub">%s</span></span></a>'
@@ -4350,7 +4419,7 @@ def login_page(req, error="", status=200, totp_required=False):
     lang = getattr(req, "lang", "en")
     msg = req.query.get("msg", "")
     body = ('<div class="brand-hero">'
-            '<img src="/assets/rmd-panel.svg" alt="RMD PANEL" '
+            '<img src="/assets/rambod-panel.svg" alt="RMD PANEL" '
             'onerror="this.style.display=\'none\'"></div>'
             '<div class="card"><h1>%s</h1>'
             '<p class="muted">RMD PANEL — %s</p>%s'
@@ -5646,6 +5715,9 @@ def handle_system(app, req, conn):
         '</div>'
         '<div><label>%s</label>'
         '<input type="number" name="heartbeat_lost_minutes" min="1" '
+        'value="%d"></div>'
+        '<div><label>%s</label>'
+        '<input type="number" name="node_usage_alert_gb" min="1" '
         'value="%d"></div></div>'
         '<p class="muted small">%s</p></details></div>'
         '<div class="form-foot"><button class="btn" type="submit">%s'
@@ -5683,6 +5755,9 @@ def handle_system(app, req, conn):
            "هشدار قطع اتصال خودکار پس از (دقیقه)",
            get_int_setting(conn, "heartbeat_lost_minutes",
                            DEFAULT_HEARTBEAT_LOST_MINUTES, 1, 10080),
+           "Node usage alert after (GB)" if en else
+           "هشدار مصرف نود پس از (گیگابایت)",
+           get_int_setting(conn, "node_usage_alert_gb", 500, 1, 1000000),
            "The lockout protects panel sign-in attempts." if en else
            "قفل برای محافظت از تلاش‌های ورود به پنل است.",
            "Save settings" if en else "ذخیره تنظیمات"))
@@ -5761,6 +5836,8 @@ def handle_system(app, req, conn):
         '<form method="post" action="/admin/backup/send-telegram">%s'
         '<button class="btn ghost small" type="submit">%s</button></form>'
         '<a class="btn ghost small" href="/admin/backup/download">%s</a>'
+        '<form method="post" action="/admin/backup/verify">%s'
+        '<button class="btn ghost small" type="submit">%s</button></form>'
         '<form method="post" action="/admin/reminders/process">%s'
         '<button class="btn ghost small" type="submit">%s</button></form>'
         '</div><p class="muted small">%s</p></div>'
@@ -5800,6 +5877,8 @@ def handle_system(app, req, conn):
            "ارسال بکاپ رمزگذاری‌شده به تلگرام",
            "Download encrypted backup" if en else
            "دانلود بکاپ رمزگذاری‌شده",
+           csrf_field(csrf),
+           "Verify backup restore" if en else "تست بازیابی بکاپ",
            csrf_field(csrf),
            "Check expiry reminders & alerts now" if en else
            "بررسی فوری یادآوری انقضا و هشدارها",
@@ -5961,6 +6040,8 @@ def handle_general_settings(app, req, conn):
             "lockout_minutes": int(form.get("lockout_minutes") or 0),
             "heartbeat_lost_minutes": int(
                 form.get("heartbeat_lost_minutes") or 0),
+            "node_usage_alert_gb": int(
+                form.get("node_usage_alert_gb") or 500),
         }
     except ValueError:
         return _settings_error(
@@ -5970,7 +6051,8 @@ def handle_general_settings(app, req, conn):
               "lockout_max_failures": (1, 1000),
               "lockout_window_minutes": (1, 10080),
               "lockout_minutes": (1, 10080),
-              "heartbeat_lost_minutes": (1, 10080)}
+              "heartbeat_lost_minutes": (1, 10080),
+              "node_usage_alert_gb": (1, 1000000)}
     for key, (low, high) in bounds.items():
         if not low <= values[key] <= high:
             return _settings_error(
@@ -6178,6 +6260,26 @@ def handle_backup_send(app, req, conn):
     return redirect(req, "/admin/settings?tab=backup&msg=backup_sent")
 
 
+def handle_backup_verify(app, req, conn):
+    lang = getattr(req, "lang", "fa")
+    try:
+        counts = verify_backup_restore(app, conn)
+    except Exception as exc:
+        set_setting(conn, "backup_last_status", "verify_failed")
+        set_setting(conn, "backup_last_error", str(exc)[:300])
+        conn.commit()
+        return _settings_error(
+            req, ("Backup restore verification failed: %s" % exc)
+            if lang == "en" else
+            ("تست بازیابی بکاپ انجام نشد: %s" % exc), 500)
+    set_setting(conn, "backup_last_status", "verified")
+    set_setting(conn, "backup_last_error", "")
+    set_setting(conn, "backup_last_verified_at", app.now())
+    conn.commit()
+    return redirect(
+        req, "/admin/settings?tab=backup&msg=backup_verified")
+
+
 def handle_backup_download(app, req, conn):
     payload = json.dumps(build_central_backup(app, conn, include_secrets=True),
                          ensure_ascii=False, indent=2).encode("utf-8")
@@ -6275,6 +6377,25 @@ def handle_dashboard(app, req, conn):
     sales_pending = conn.execute("SELECT COUNT(*) AS c FROM sales_orders WHERE status='pending'").fetchone()["c"]
     sales_approved = conn.execute("SELECT COUNT(*) AS c FROM sales_orders WHERE status='approved'").fetchone()["c"]
     revenue = conn.execute("SELECT COALESCE(SUM(price),0) AS s FROM sales_orders WHERE status='approved'").fetchone()["s"]
+    revenue_today = conn.execute(
+        "SELECT COALESCE(SUM(price),0) AS s FROM sales_orders "
+        "WHERE status='approved' AND created_at>=?",
+        (now - 86400,)).fetchone()["s"]
+    revenue_month = conn.execute(
+        "SELECT COALESCE(SUM(price),0) AS s FROM sales_orders "
+        "WHERE status='approved' AND created_at>=?",
+        (now - 30 * 86400,)).fetchone()["s"]
+    top_reseller = conn.execute(
+        "SELECT owner, COALESCE(SUM(price),0) AS s FROM sales_orders "
+        "WHERE status='approved' GROUP BY owner ORDER BY s DESC LIMIT 1"
+    ).fetchone()
+    top_node = conn.execute(
+        "SELECT name, COALESCE(usage_bytes,0) AS u FROM gateways "
+        "ORDER BY u DESC LIMIT 1").fetchone()
+    expiring_7 = sum(
+        1 for u in users if u["expires_at"]
+        and now < u["expires_at"] <= now + 7 * 86400
+        and user_status_key(u, now) == "active")
     recent_users = users[:8]
     recent_orders = conn.execute("SELECT * FROM sales_orders ORDER BY created_at DESC LIMIT 8").fetchall()
     bot = load_bot_settings(app, conn)
@@ -6311,6 +6432,26 @@ def handle_dashboard(app, req, conn):
                       ("Expiring users" if en else "کاربر نزدیک انقضا", users_expiring),
                       ("Approved sales" if en else "فروش تأییدشده", sales_approved),
                       ("Revenue (Toman)" if en else "درآمد (تومان)", format(int(revenue or 0),","))])
+        + stat_cards([("Revenue today" if en else "درآمد امروز", format(int(revenue_today or 0),",")),
+                      ("Revenue 30 days" if en else "درآمد ۳۰ روز", format(int(revenue_month or 0),",")),
+                      ("Expiring in 7 days" if en else "انقضا تا ۷ روز", expiring_7),
+                      ("Top node usage" if en else "پرمصرف‌ترین نود",
+                       "%s · %s" % (top_node["name"], human_bytes(top_node["u"]))
+                       if top_node else "—")])
+        + stat_cards([("Top seller" if en else "پرفروش‌ترین فروشنده",
+                       "%s · %s" % (top_reseller["owner"],
+                                     format(int(top_reseller["s"] or 0), ","))
+                       if top_reseller else "—"),
+                      ("Total usage" if en else "مصرف کل",
+                       human_bytes(sum(int(gw["usage_bytes"] or 0)
+                                       for gw in gateways))),
+                      ("Offline nodes" if en else "نود آفلاین",
+                       sum(1 for gw in gateways if gw["enabled"]
+                           and gw["last_heartbeat_at"]
+                           and now - int(gw["last_heartbeat_at"])
+                           > NODE_ONLINE_WINDOW_SECONDS)),
+                      ("Backup status" if en else "وضعیت بکاپ",
+                       backup["last_status"] or "—")])
         + '<div class="card"><div class="bot-strip"><span class="status-dot %s"></span><div><b>%s</b><div class="muted small">%s · <span class="mono">%s</span></div></div><a style="margin-inline-start:auto" href="/admin/sales">%s</a></div></div>' % (
             "ok" if bot_connected else "err" if bot["enabled"] else "", "Sales bot" if en else "ربات فروش", bot_label,
             esc("@" + bot["username"] if bot.get("username") else "—"), t(lang,"sales"))
@@ -9301,12 +9442,12 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link rel="preload" href="/assets/vazirmatn-var.woff2" as="font" type="font/woff2" crossorigin>'
         '<title>%s — %s</title>'
-        '<link rel="icon" href="/assets/rmd-panel.svg">'
+        '<link rel="icon" href="/assets/rambod-panel.svg">'
         '<style>:root{--neon:%s}%s</style></head>'
         '<body><div class="shell">'
         '<aside class="sidebar">'
         '<a class="side-brand" href="/reseller">'
-        '<img src="/assets/rmd-panel.svg" alt="" '
+        '<img src="/assets/rambod-panel.svg" alt="" '
         'onerror="this.style.display=\'none\'">'
         '<span><span class="name">%s</span><br>'
         '<span class="sub">%s</span></span></a>'
@@ -9339,7 +9480,7 @@ def reseller_login_page(req, error="", status=200):
     en = lang == "en"
     body = (
         '<div class="brand-hero">'
-        '<img src="/assets/rmd-panel.svg" alt="RMD PANEL" '
+        '<img src="/assets/rambod-panel.svg" alt="RMD PANEL" '
         'onerror="this.style.display=\'none\'"></div>'
         '<div class="card"><h1>%s</h1>'
         '<p class="muted">RMD PANEL — %s</p>%s'
@@ -13557,7 +13698,7 @@ FALLBACK_LOGO_SVG = (
 
 
 def handle_logo(app, req):
-    """Serve panel-host/assets/rmd-panel.svg when present.
+    """Serve panel-host/assets/rambod-panel.svg when present.
 
     The real logo file is produced separately; until it exists (and if
     it is ever missing on the host) a simple neon badge is served so
@@ -13565,7 +13706,7 @@ def handle_logo(app, req):
     """
     path = os.path.join(app.cfg.get("assets_dir")
                         or os.path.join(BASE_DIR, "assets"),
-                        "rmd-panel.svg")
+                        "rambod-panel.svg")
     body = None
     try:
         with open(path, "rb") as fh:
@@ -13868,7 +14009,7 @@ def dispatch(app, req):
                 "status": "ok", "panel": "RMD PANEL",
                 "server_time": app.now(),
                 "heartbeat_interval_seconds": HEARTBEAT_INTERVAL_SECONDS})
-        if path == "/assets/rmd-panel.svg" and method == "GET":
+        if path == "/assets/rambod-panel.svg" and method == "GET":
             return handle_logo(app, req)
         if path == "/assets/vazirmatn-var.woff2" and method == "GET":
             return handle_font(app, req)
@@ -14290,6 +14431,8 @@ def dispatch(app, req):
                 return handle_backup_settings(app, req, conn)
             if path == "/admin/backup/send-telegram" and method == "POST":
                 return handle_backup_send(app, req, conn)
+            if path == "/admin/backup/verify" and method == "POST":
+                return handle_backup_verify(app, req, conn)
             if path == "/admin/backup/download" and method == "GET":
                 return handle_backup_download(app, req, conn)
             if path == "/admin/reminders/process" and method == "POST":

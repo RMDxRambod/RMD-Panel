@@ -151,6 +151,7 @@ def make_client(test_case, **overrides):
     cfg.update(overrides)
     wsgi_app = create_app(cfg)
     client = Client(wsgi_app)
+    client.cookies["wpd_lang"] = "en"
     client.db_path = cfg["db_path"]
     client.telegram_transport = cfg["telegram_transport"]
     return client

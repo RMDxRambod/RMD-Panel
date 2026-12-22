@@ -1329,7 +1329,7 @@ class SubscriptionThemeDomainTest(unittest.TestCase):
                          row["reg_password_enc"])
         # Extract the raw password shown to the owner.
         pw_match = re.search(
-            r'IP registration password</label>\s*'
+            r'(?:IP registration password|رمز ثبت IP)</label>\s*'
             r'<input[^>]*value="([A-Za-z0-9_-]{8,})"',
             users_page)
         self.assertIsNotNone(pw_match, users_page[:800])

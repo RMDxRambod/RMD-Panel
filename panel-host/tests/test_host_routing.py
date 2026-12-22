@@ -134,7 +134,7 @@ class ResellerDomainTest(unittest.TestCase):
                       dict(resp["headers"]).get("Location", ""))
         resp = anon.request("GET", "/reseller/login", headers=RESELLER)
         self.assertEqual(resp["status"], 200, resp["body"][:300])
-        self.assertIn("Reseller login", resp["body"])
+        self.assertIn("ورود نماینده", resp["body"])
         # Admin surface is closed, with a signpost to the admin domain.
         for path in ("/login", "/setup", "/admin/dashboard",
                      "/admin/settings"):

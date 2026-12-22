@@ -31,6 +31,8 @@
   <a href="#-قابلیت‌ها">✨ قابلیت‌ها</a> ·
   <a href="#-معماری">🏗️ معماری</a> ·
   <a href="#-پرسش‌های-پرتکرار">❓ پرسش‌ها</a> ·
+  <a href="docs/QUICKSTART-FA.md">📘 راهنمای سریع</a> ·
+  <a href="docs/RMD-PANEL-Quickstart-fa.mp4">🎬 ویدیو</a> ·
   <a href="https://github.com/RMDxRambod/RMD-Panel/releases">📦 ریلیزها</a>
 </p>
 
