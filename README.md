@@ -55,6 +55,7 @@
 - [DNS limits — and how this differs from a VPN](#-dns-limits--and-how-this-differs-from-a-vpn)
 - [FAQ](#-faq)
 - [Contributing](#-contributing)
+- [Support the project](#-support-the-project)
 - [License](#-license)
 
 ---
@@ -456,6 +457,20 @@ Issues and pull requests are welcome:
   [docs/ARCHITECTURE-FA.md](docs/ARCHITECTURE-FA.md) ·
   [docs/RMD-NODE-INSTALLER-FA.md](docs/RMD-NODE-INSTALLER-FA.md) ·
   [license-server/README.fa.md](license-server/README.fa.md)
+
+---
+
+## ❤️ Support the project
+
+RMD PANEL is free and open source. If it helps you, you can support
+development voluntarily with **USDT on the TRON (TRC20) network**:
+
+```text
+TSbcBbpcTiHtXUKNifQZf3e6Mua5dT2Tvm
+```
+
+> ⚠️ Send **only USDT on TRC20** to this address. Sending from another
+> network (ERC20, BEP20, etc.) may permanently lose the funds.
 
 ---
 

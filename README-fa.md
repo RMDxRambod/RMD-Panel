@@ -56,6 +56,7 @@
 - [محدودیت‌های DNS و تفاوت با VPN](#-محدودیت‌های-dns-و-تفاوت-با-vpn)
 - [پرسش‌های پرتکرار](#-پرسش‌های-پرتکرار)
 - [مشارکت](#-مشارکت)
+- [حمایت از پروژه](#-حمایت-از-پروژه)
 - [لایسنس](#-لایسنس)
 
 ---
@@ -467,6 +468,20 @@ Issue و Pull Request خوش‌آمد است:
   [docs/ARCHITECTURE-FA.md](docs/ARCHITECTURE-FA.md) ·
   [docs/RMD-NODE-INSTALLER-FA.md](docs/RMD-NODE-INSTALLER-FA.md) ·
   [license-server/README.fa.md](license-server/README.fa.md)
+
+---
+
+## ❤️ حمایت از پروژه
+
+RMD PANEL رایگان و اوپن‌سورس است. اگر برایتان مفید بود، می‌توانید
+داوطلبانه با **تتر (USDT) روی شبکه TRON (TRC20)** از توسعه‌اش حمایت کنید:
+
+```text
+TSbcBbpcTiHtXUKNifQZf3e6Mua5dT2Tvm
+```
+
+> ⚠️ فقط **USDT روی شبکه TRC20** به این آدرس بفرستید. ارسال از شبکه‌های
+> دیگر (ERC20، BEP20 و…) ممکن است باعث از دست رفتن دائمی مبلغ شود.
 
 ---
 
