@@ -2,18 +2,18 @@
   <img src="docs/assets/readme/banner.png" alt="RMD PANEL — پنل واحد، نود، نماینده و ربات فروش" width="100%">
 </p>
 
-<p align="center">
-  <a href="README.md"><strong>🇬🇧 English</strong></a> ·
-  <a href="README-fa.md"><strong>🇮🇷 فارسی</strong></a>
+<p align="center" dir="ltr">
+  <a href="README.md"><strong>EN · English</strong></a> &nbsp;|&nbsp;
+  <a href="README-fa.md"><strong>FA · فارسی</strong></a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/license-AGPL--3.0-22d3ee?style=for-the-badge" alt="AGPL-3.0">
-  <img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.26">
-  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
-  <img src="https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-a855f7?style=for-the-badge&logo=linux&logoColor=white" alt="Linux amd64/arm64">
-  <img src="https://img.shields.io/badge/Telegram-sales%20bots-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="ربات تلگرام">
-  <img src="https://img.shields.io/badge/status-beta-f59e0b?style=for-the-badge" alt="بتا">
+  <img src="docs/assets/readme/badges/license.svg" alt="AGPL-3.0">
+  <img src="docs/assets/readme/badges/go.svg" alt="Go 1.26">
+  <img src="docs/assets/readme/badges/python.svg" alt="Python">
+  <img src="docs/assets/readme/badges/linux.svg" alt="Linux amd64/arm64">
+  <img src="docs/assets/readme/badges/telegram.svg" alt="ربات تلگرام">
+  <img src="docs/assets/readme/badges/status.svg" alt="بتا">
 </p>
 
 
