@@ -92,7 +92,8 @@ RMD PANEL یک پنل مستر یکپارچه و اوپن‌سورس (AGPL-3.0) 
    | `RMD_BOT_SECRET_KEY` یا `RMD_BOT_SECRET_KEY_FILE` | کلید رمزنگاری توکن ربات‌ها |
    | `RMD_PRIVATE_KEY_B64` یا `RMD_PRIVATE_KEY_FILE` | کلید امضای داخلی پنل (اختیاری) |
    | `RMD_CENTRAL_URL` | آدرس عمومی پنل مدیر (اختیاری) |
-   | `RMD_RESELLER_DOMAIN` | دامنهٔ ورود نماینده‌ها (اختیاری؛ پیش‌فرض `reseller.example.com` و از تنظیمات پنل هم قابل تغییر است) |
+   | `RMD_CONNECT_DOMAIN` | دامنهٔ API نودها (اختیاری؛ اگر خالی باشد `connect.` کنار دامنهٔ مدیر استفاده می‌شود) |
+   | `RMD_RESELLER_DOMAIN` | دامنهٔ ورود نماینده‌ها (اختیاری؛ اگر خالی باشد از دامنهٔ مدیر ساخته می‌شود، مثلاً `license.example.org` ← `reseller.example.org`؛ از تنظیمات پنل هم قابل تغییر است) |
    | `RMD_COOKIE_SECURE` / `RMD_TRUST_X_FORWARDED_FOR` | تنظیمات کوکی و پروکسی (اختیاری) |
 
    نصب‌های قدیمی که نام‌های قبلی متغیرها را دارند همچنان خوانده

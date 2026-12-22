@@ -961,6 +961,7 @@ def load_config(overrides=None):
         # from a loopback/private proxy peer, never from the client.
         "trust_x_forwarded_for": _env("TRUST_X_FORWARDED_FOR"),
         "central_url": (_env("CENTRAL_URL") or CENTRAL_URL).rstrip("/"),
+        "connect_domain": _env("CONNECT_DOMAIN"),
         "reseller_domain": _env("RESELLER_DOMAIN"),
         # Key material for encrypting secrets stored in the DB (bot
         # token, undelivered secrets). It lives OUTSIDE the DB:
@@ -1905,18 +1906,62 @@ def admin_domains(app):
     return domains
 
 
+def sibling_domain(app, label):
+    """``<label>.<parent>`` beside the configured admin hostname.
+
+    Existing deployments configure only CENTRAL_URL (for example
+    ``license.customer.example``) and create the conventional
+    ``reseller.``/``connect.`` subdomains on the same parent domain.
+    Deriving those siblings keeps such a deployment working after an
+    upgrade instead of silently falling back to the documentation
+    placeholder domains and answering every reseller request 404.
+    """
+    central = normalize_host_domain(app.cfg.get("central_url"))
+    if not central:
+        return ""
+    labels = central.split(".")
+    parent = ".".join(labels[1:]) if len(labels) > 2 else central
+    domain = label + "." + parent
+    return domain if valid_domain(domain) else ""
+
+
+def connect_domain(app):
+    """Neutral node-API hostname: env/config, then the conventional
+    ``connect.`` sibling of the admin domain, then the default."""
+    for candidate in (app.cfg.get("connect_domain") or "",
+                      sibling_domain(app, "connect"),
+                      CONNECT_DOMAIN):
+        domain = normalize_host_domain(candidate)
+        # A stale placeholder must not shadow a real configured
+        # deployment's sibling domain.
+        if domain == CONNECT_DOMAIN and \
+                sibling_domain(app, "connect") not in ("", CONNECT_DOMAIN):
+            continue
+        if domain and domain not in admin_domains(app):
+            return domain
+    return CONNECT_DOMAIN
+
+
 def reseller_domain(app, conn):
     """The reseller sign-in hostname: admin setting, then env/config,
+    then the conventional ``reseller.`` sibling of the admin domain,
     then the built-in default. A value colliding with the admin or
     connect host is ignored rather than merging the two panels."""
+    sibling = sibling_domain(app, "reseller")
     for candidate in (get_setting(conn, "reseller_domain", ""),
                       app.cfg.get("reseller_domain") or "",
+                      sibling,
                       RESELLER_DOMAIN):
         domain = normalize_host_domain(candidate)
-        if domain and domain != CONNECT_DOMAIN and \
+        # Settings saved from a fresh-install form can contain the
+        # documentation placeholder; on a real deployment that stale
+        # value must not shadow the actual reseller subdomain.
+        if domain == RESELLER_DOMAIN and sibling not in ("", RESELLER_DOMAIN):
+            continue
+        if domain and domain != connect_domain(app) and \
                 domain not in admin_domains(app):
             return domain
-    return RESELLER_DOMAIN
+    return sibling or RESELLER_DOMAIN
 
 
 def reseller_login_url(app, conn):
@@ -6226,7 +6271,7 @@ def handle_general_settings(app, req, conn):
                 if lang == "en" else
                 "دامنه نماینده معتبر نیست.")
         if domain and (domain in admin_domains(app)
-                       or domain == CONNECT_DOMAIN):
+                       or domain == connect_domain(app)):
             return _settings_error(
                 req, "Reseller domain must differ from the admin "
                 "and connect domains." if lang == "en" else
@@ -10549,7 +10594,7 @@ def _apply_sub_domain(app, req, conn, reseller, domain_raw):
     if not valid_domain(domain) or "." not in domain:
         return ("Subscription domain is not valid." if en else
                 "دامنهٔ اشتراک معتبر نیست.")
-    if domain in admin_domains(app) or domain == CONNECT_DOMAIN or \
+    if domain in admin_domains(app) or domain == connect_domain(app) or \
             domain == reseller_domain(app, conn) or \
             domain.endswith("." + "example.com"):
         return ("This domain cannot be used as a subscription domain."
@@ -14036,7 +14081,7 @@ def dispatch(app, req):
         res_domain = reseller_domain(app, conn)
         is_admin_host = req.host in admin_domains(app) or \
             req.host in ("localhost", "127.0.0.1", "::1")
-        if req.host == CONNECT_DOMAIN:
+        if req.host == connect_domain(app):
             if path not in CUSTOMER_API_PATHS:
                 return json_respond(req, 404, {"status": "not_found"})
         elif path in CUSTOMER_API_PATHS:
@@ -14066,7 +14111,7 @@ def dispatch(app, req):
         # every other route stay closed (neutral 404).
         host_reseller = None
         if not is_admin_host and req.host not in (
-                CONNECT_DOMAIN, res_domain):
+                connect_domain(app), res_domain):
             claimed = conn.execute(
                 "SELECT * FROM resellers WHERE sub_domain=?",
                 (req.host,)).fetchone()

@@ -268,6 +268,49 @@ class ResellerDomainTest(unittest.TestCase):
             headers={"Host": "panel-resellers.example.org"})
         self.assertEqual(resp["status"], 200)
 
+class ConfiguredCentralSiblingDomainsTest(unittest.TestCase):
+    """Regression: a deployment configuring only CENTRAL_URL must
+    serve its conventional reseller/connect sibling subdomains."""
+
+    def test_sibling_reseller_and_connect_hosts(self):
+        client = make_client(
+            self, central_url="https://license.customer.test",
+            reseller_domain="", connect_domain="")
+        # Even a stale placeholder saved by an old settings form must
+        # not shadow the real sibling domain.
+        import sqlite3
+        conn = sqlite3.connect(client.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO settings(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("reseller_domain", "reseller.example.com"))
+            conn.commit()
+        finally:
+            conn.close()
+        anon = Client(client.app)
+        resp = anon.request(
+            "GET", "/reseller/login",
+            headers={"Host": "reseller.customer.test"})
+        self.assertEqual(resp["status"], 200, resp["body"][:300])
+        resp = anon.request(
+            "GET", "/login",
+            headers={"Host": "license.customer.test"})
+        self.assertEqual(resp["status"], 200, resp["body"][:300])
+        resp = anon.request(
+            "GET", "/", headers={"Host": "connect.customer.test"})
+        self.assertEqual(resp["status"], 404)
+        self.assertEqual(json.loads(resp["body"]),
+                         {"status": "not_found"})
+        resp = anon.request(
+            "POST", "/api/node/join", json_body={},
+            headers={"Host": "connect.customer.test"})
+        self.assertNotEqual(resp["status"], 404, resp["body"])
+        resp = anon.request(
+            "GET", "/reseller/login",
+            headers={"Host": "unknown.customer.test"})
+        self.assertEqual(resp["status"], 404)
+
 
 if __name__ == "__main__":
     unittest.main()
