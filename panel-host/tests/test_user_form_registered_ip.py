@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
-from test_license_server import Client, login, make_client  # noqa: E402
+from test_panel_host import Client, login, make_client  # noqa: E402
 
 
 class UserFormRegisteredIpTest(unittest.TestCase):
@@ -244,12 +244,12 @@ class IpCapAndPasswordTest(UserFormRegisteredIpTest):
             "SELECT * FROM node_users WHERE username='reselleruser'"
         ).fetchone()
         self.assertEqual(
-            master.subscription_url(self.client.app.license_app, conn, user),
+            master.subscription_url(self.client.app.panel_app, conn, user),
             "https://sub.example.com/sub/" + token)
         import dns_sales
         self.assertEqual(
             dns_sales.subscription_url(
-                self.client.app.license_app, conn, user, "res1"),
+                self.client.app.panel_app, conn, user, "res1"),
             "https://sub.example.com/sub/" + token)
         conn.execute(
             "UPDATE node_users SET reseller_id='' WHERE id=?",
@@ -260,7 +260,7 @@ class IpCapAndPasswordTest(UserFormRegisteredIpTest):
             (user["id"],)).fetchone()
         self.assertEqual(
             dns_sales.subscription_url(
-                self.client.app.license_app, conn, admin_user, dns_sales.MAIN),
+                self.client.app.panel_app, conn, admin_user, dns_sales.MAIN),
             "https://panel.example.com/sub/" + token)
         conn.close()
 

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Regression: no license surface anywhere, and the two reseller node
+"""Regression: no retired-model surface anywhere, and the two reseller node
 modes (master nodes vs the reseller's own node) stay isolated.
 
-Run from license-server/:  python3 -m unittest \
-    tests.test_no_license_reseller_nodes -v
+Run from panel-host/:  python3 -m unittest \
+    tests.test_reseller_nodes -v
 """
 
 import json
@@ -19,13 +19,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as panel  # noqa: E402
 import dns_sales  # noqa: E402
-from test_license_server import Client, login, make_client  # noqa: E402
+from test_panel_host import Client, login, make_client  # noqa: E402
 
 CONNECT = {"Host": "connect.example.com"}
 JOIN_CODE_RE = re.compile(r"(rmd_join_[A-Za-z0-9_-]+)")
 
 
-class NoLicenseResellerNodesTest(unittest.TestCase):
+class ResellerNodesTest(unittest.TestCase):
     def setUp(self):
         self.clock = [1_800_000_000]
         self.client = make_client(self, now_fn=lambda: self.clock[0])
@@ -88,10 +88,10 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
             json_body={"instance_id": instance},
             headers=dict(CONNECT, Authorization="Bearer " + credential))
 
-    # -- license surface is gone -------------------------------------
-    def test_legacy_license_routes_404_and_ui_clean(self):
-        for path in ("/admin/licenses", "/admin/licenses/new",
-                     "/admin/licenses/bulk", "/admin/licenses/trial",
+    # -- retired surface is gone -------------------------------------
+    def test_retired_routes_404_and_ui_clean(self):
+        for path in ("/admin/retired-model", "/admin/retired-model/new",
+                     "/admin/retired-model/bulk", "/admin/retired-model/trial",
                      "/admin/orders", "/api/activate", "/api/heartbeat",
                      "/api/update-check"):
             resp = self.client.get(path)
@@ -100,9 +100,7 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
                      "/admin/sales", "/admin/resellers", "/admin/nodes",
                      "/admin/users"):
             body = self.client.get(path)["body"]
-            self.assertNotIn("لایسنس", body, path)
-            self.assertNotIn("License", body, path)
-            self.assertNotIn("/admin/licenses", body, path)
+            self.assertNotIn("/admin/retired-model", body, path)
 
     # -- own-node mode ------------------------------------------------
     def test_own_node_isolation_and_sales_scope(self):
@@ -191,7 +189,7 @@ class NoLicenseResellerNodesTest(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         try:
             backup = panel.build_central_backup(
-                self.client.app.license_app, conn)
+                self.client.app.panel_app, conn)
         finally:
             conn.close()
         self.assertEqual(

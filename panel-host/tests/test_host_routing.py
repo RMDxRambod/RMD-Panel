@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_license_server import Client, login, make_client  # noqa: E402
+from test_panel_host import Client, login, make_client  # noqa: E402
 
 CONNECT = {"Host": "connect.example.com"}
 MASTER = {"Host": "panel.example.com"}
@@ -41,7 +41,7 @@ class HostRoutingTest(unittest.TestCase):
 
     def test_connect_host_only_customer_api(self):
         for path in ("/", "/login", "/setup", "/admin/dashboard",
-                     "/admin/licenses", "/admin/settings",
+                     "/admin/retired-model", "/admin/settings",
                      "/admin/system", "/healthz",
                      "/assets/rmd-panel.svg",
                      "/assets/vazirmatn-var.woff2", "/lang/fa"):
@@ -213,7 +213,7 @@ class ResellerDomainTest(unittest.TestCase):
         # Spoofed/odd Host values are not trusted either.
         for host in ("panel.example.com.evil.com",
                      "reseller.example.com@evil.com",
-                     "license_example_shop"):
+                     "panel_example_shop"):
             resp = anon.request("GET", "/login",
                                 headers={"Host": host})
             self.assertEqual(resp["status"], 404, host)
@@ -248,7 +248,7 @@ class ResellerDomainTest(unittest.TestCase):
                 "SELECT * FROM resellers WHERE username='shop1'"
             ).fetchone()
             text = dns_sales.reseller_delivery_text(
-                self.client.app.license_app, conn, reseller,
+                self.client.app.panel_app, conn, reseller,
                 "shop1", None, "fa")
         finally:
             conn.close()
@@ -274,7 +274,7 @@ class ConfiguredCentralSiblingDomainsTest(unittest.TestCase):
 
     def test_sibling_reseller_and_connect_hosts(self):
         client = make_client(
-            self, central_url="https://license.customer.test",
+            self, central_url="https://panel.customer.test",
             reseller_domain="", connect_domain="")
         # Even a stale placeholder saved by an old settings form must
         # not shadow the real sibling domain.
@@ -295,7 +295,7 @@ class ConfiguredCentralSiblingDomainsTest(unittest.TestCase):
         self.assertEqual(resp["status"], 200, resp["body"][:300])
         resp = anon.request(
             "GET", "/login",
-            headers={"Host": "license.customer.test"})
+            headers={"Host": "panel.customer.test"})
         self.assertEqual(resp["status"], 200, resp["body"][:300])
         resp = anon.request(
             "GET", "/", headers={"Host": "connect.customer.test"})

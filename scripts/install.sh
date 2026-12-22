@@ -503,7 +503,7 @@ if command -v ufw >/dev/null 2>&1; then
         fi
         if ufw allow "${p}" >/dev/null 2>&1; then
             # `ufw allow` on a rule that already exists prints "Skipping adding existing
-            # rule" and still exits 0, so a repeat install must not read that as licence to
+            # rule" and still exits 0, so a repeat install must not read that as permission to
             # append a second identical line. The uninstaller would then run the same delete
             # twice and report double the rules it really removed.
             if ! grep -qxF "ufw ${p}" "${FIREWALL_MARKER}" 2>/dev/null; then

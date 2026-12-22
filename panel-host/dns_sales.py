@@ -179,13 +179,6 @@ def settings_for(app, conn, scope):
 
 
 def _clean_legacy_text(value):
-    """Exact old license-shop welcome defaults become the new DNS
-    welcome; any custom text is returned untouched."""
-    text = (value or "").strip()
-    if text in master.LEGACY_WELCOME_FA:
-        return master.BOT_TEXT_DEFAULTS["welcome_fa"]
-    if text in master.LEGACY_WELCOME_EN:
-        return master.BOT_TEXT_DEFAULTS["welcome_en"]
     return value or ""
 
 

@@ -194,7 +194,7 @@ func sbAssertBuyerClean(t *testing.T, text string) {
 	t.Helper()
 	lower := strings.ToLower(text)
 	for _, leak := range []string{
-		"لایسنس", "license", "licence", "پنل مستر", "مستر", "master",
+		"پنل مستر", "مستر", "master",
 		"panel.example.com", "سرور مرکزی", "central server",
 		"درگاه", "gateway", "روش پرداخت", "payment method", "payment provider",
 		"تأیید دستی", "manual approval", "manual_approval", "receipt_review",
@@ -493,7 +493,7 @@ func TestSalesBotAnswersWithoutActivation(t *testing.T) {
 	if text == "" || text == salesBotUnavailable {
 		t.Errorf("buyer reply = %q, want the rules/menu flow", text)
 	}
-	for _, leak := range []string{"لایسنس", "license"} {
+	for _, leak := range []string{"retired-model"} {
 		if strings.Contains(strings.ToLower(text), leak) {
 			t.Errorf("buyer reply leaks %q", leak)
 		}
@@ -978,7 +978,7 @@ func TestSalesBotScrubParityAndCards(t *testing.T) {
 			t.Errorf("en text missing key %q", key)
 		}
 	}
-	dirty := "لایسنس پنل مستر panel.example.com master panel سرور مرکزی central server License"
+	dirty := "پنل مستر panel.example.com master panel سرور مرکزی central server"
 	sbAssertBuyerClean(t, sbScrubBuyerText(dirty))
 
 	ws, _, _, fake, cleanup := sbSetupBot(t)

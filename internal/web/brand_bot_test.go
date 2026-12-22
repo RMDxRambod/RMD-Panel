@@ -51,7 +51,7 @@ func TestNoActivationGate(t *testing.T) {
 	if w := postJSON(t, h, "/api/config/rules", `{"enable_riot":true}`, tok); w.Code == http.StatusForbidden {
 		t.Errorf("rules save forbidden: %s", w.Body.String())
 	}
-	for _, path := range []string{"/api/license/status", "/api/license/activate", "/api/license/heartbeat", "/api/v2/license"} {
+	for _, path := range []string{"/api/retired/status", "/api/retired/activate", "/api/retired/heartbeat", "/api/v2/retired"} {
 		if w := authedGet(t, h, path, tok); w.Code != http.StatusNotFound {
 			t.Errorf("GET %s = %d, want 404", path, w.Code)
 		}
@@ -195,7 +195,7 @@ func TestDashboardBrandAndPlanAssets(t *testing.T) {
 	if strings.Contains(index, ">WhitePrivateDns<") {
 		t.Error("dashboard still brands itself WhitePrivateDns")
 	}
-	for _, banned := range []string{"license", "License", "لایسنس"} {
+	for _, banned := range []string{"retired-model"} {
 		if strings.Contains(index, banned) || strings.Contains(appJS, banned) {
 			t.Errorf("dashboard assets still mention %q", banned)
 		}

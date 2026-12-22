@@ -3,10 +3,9 @@
 
 - Passenger loads passenger_wsgi.py as module ``app``; it must not
   import itself (RecursionError) and dns_sales must share the module.
-- migrate_db backfills trial identities; register_trial_identities
-  must exist and be idempotent.
-- Stored exact old license-shop welcome defaults migrate to the DNS
-  welcome; custom text is never rewritten.
+- migrate_db drops retired-model tables and renames the retired
+  subject column; register_trial_identities is idempotent.
+- Custom bot text is never rewritten.
 - Subscription page/guide: no ports/SNI, register-IP button present
   in every builtin theme preview.
 """
@@ -22,7 +21,7 @@ sys.path.insert(0, BASE)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as panel  # noqa: E402
-from test_license_server import login, make_client  # noqa: E402
+from test_panel_host import login, make_client  # noqa: E402
 
 
 class PassengerLoaderTest(unittest.TestCase):
@@ -55,47 +54,42 @@ class MigrateRegressionTest(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         return conn
 
-    def test_trial_backfill_and_welcome_migration(self):
+    def test_retired_tables_dropped_and_subject_renamed(self):
         conn = self.fresh_db()
-        panel.migrate_db(conn)
-        conn.execute(
-            "INSERT INTO licenses(id,customer,plan,issued_at,is_trial,"
-            "telegram_id,created_at,updated_at,activation_key_hash) "
-            "VALUES('t1','c','gaming',1,1,'@buyer',100,100,'h1')")
-        conn.execute(
-            "INSERT INTO settings(key,value) VALUES('bot_welcome_text',?)",
-            (panel.LEGACY_WELCOME_FA[0],))
-        conn.execute(
-            "INSERT INTO settings(key,value) VALUES('bot_welcome_fa',?)",
-            ("متن سفارشی من با لایسنس",))
-        conn.execute(
-            "INSERT INTO settings(key,value) VALUES('bot_welcome_en',?)",
-            (panel.LEGACY_WELCOME_EN[0],))
+        # Pre-upgrade shape: a retired table plus the old subject
+        # column name in a surviving table.
+        conn.executescript("""
+        CREATE TABLE retired_model (id TEXT PRIMARY KEY, plan TEXT);
+        INSERT INTO retired_model VALUES('old1','social');
+        CREATE TABLE trial_identities (
+            identity_hash TEXT PRIMARY KEY, kind TEXT NOT NULL,
+            old_subject TEXT NOT NULL, created_at INTEGER NOT NULL);
+        INSERT INTO trial_identities
+            VALUES('h1','telegram_id','t1',100);
+        """)
         conn.commit()
-        panel.migrate_db(conn)  # must not raise / duplicate
         panel.migrate_db(conn)
+        panel.migrate_db(conn)  # idempotent
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertNotIn("retired_model", tables)
         rows = conn.execute(
-            "SELECT kind,license_id FROM trial_identities").fetchall()
+            "SELECT kind,subject_id FROM trial_identities").fetchall()
         self.assertEqual([(r[0], r[1]) for r in rows],
                          [("telegram_id", "t1")])
-        settings = dict(conn.execute(
-            "SELECT key,value FROM settings WHERE key LIKE "
-            "'bot_welcome%'").fetchall())
-        self.assertEqual(settings["bot_welcome_text"],
-                         panel.BOT_TEXT_DEFAULTS["welcome_fa"])
-        self.assertEqual(settings["bot_welcome_en"],
-                         panel.BOT_TEXT_DEFAULTS["welcome_en"])
-        self.assertEqual(settings["bot_welcome_fa"],
-                         "متن سفارشی من با لایسنس")
+        panel.register_trial_identities(
+            conn, [("telegram_id", "h1")], "t1", 100,
+            ignore_existing=True)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM trial_identities").fetchone()[0], 1)
         conn.close()
 
     def test_effective_text_custom_untouched(self):
         self.assertEqual(
-            panel.effective_bot_text("welcome_fa", "سلام لایسنس من"),
-            "سلام لایسنس من")
+            panel.effective_bot_text("welcome_fa", "سلام من"),
+            "سلام من")
         self.assertEqual(
-            panel.effective_bot_text(
-                "welcome_fa", panel.LEGACY_WELCOME_FA[1]),
+            panel.effective_bot_text("welcome_fa", ""),
             panel.BOT_TEXT_DEFAULTS["welcome_fa"])
 
 
@@ -124,7 +118,7 @@ class SubscriptionGuideTest(unittest.TestCase):
             body = re.sub(r"<[^>]+>", " ", body)
             for bad in ("افزودن gateway", "نام gateway", "gatewayها",
                         "heartbeat", "tenant", "نود منطقی",
-                        "دامنه‌های SNI", "لایسنس"):
+                        "دامنه‌های SNI"):
                 self.assertNotIn(bad, body, (path, bad))
 
 
@@ -181,7 +175,7 @@ class AddUserButtonTest(unittest.TestCase):
             "allowed_plans": ["gaming"],
             "node_mode": "own", "node_ids": []})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
-        from test_license_server import Client
+        from test_panel_host import Client
         rc = Client(self.client.app)
         rc.get("/reseller/login")
         resp = rc.post_form("/reseller/login", {

@@ -9,7 +9,7 @@ import (
 )
 
 // The payloads below are byte-shaped like the Python RMD PANEL
-// (license-server/app.py handle_api_node_join / heartbeat /
+// (panel-host/app.py handle_api_node_join / heartbeat /
 // gateway_config), so a field rename on either side fails here.
 
 func TestPanelShapedJoinPending(t *testing.T) {

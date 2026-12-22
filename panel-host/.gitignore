@@ -1,0 +1,9 @@
+# Never commit the panel database or secret keys.
+*.db
+*.db-wal
+*.db-shm
+data/
+panel-data/
+*.key
+private*.txt
+__pycache__/

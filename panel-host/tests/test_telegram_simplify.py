@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
-from test_license_server import login, make_client  # noqa: E402
+from test_panel_host import login, make_client  # noqa: E402
 
 
 class TelegramSimplifyMasterTest(unittest.TestCase):

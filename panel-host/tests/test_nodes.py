@@ -13,7 +13,7 @@
   end-user service ports in config/UI are the standard DNS 53,
   HTTPS/SNI 443 and HTTP 80.
 
-Run from license-server/:  python3 -m unittest tests.test_nodes -v
+Run from panel-host/:  python3 -m unittest tests.test_nodes -v
 """
 
 import hashlib
@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_license_server import login, make_client  # noqa: E402
+from test_panel_host import login, make_client  # noqa: E402
 
 CONNECT = {"Host": "connect.example.com"}
 MASTER = {"Host": "panel.example.com"}
@@ -738,7 +738,7 @@ class NodeModeTest(unittest.TestCase):
 
     def reseller_client(self, username="reseller1",
                         password="password123"):
-        from test_license_server import Client
+        from test_panel_host import Client
         client = Client(self.client.app)
         client.get("/reseller/login")
         resp = client.post_form(
@@ -879,7 +879,7 @@ class NodeModeTest(unittest.TestCase):
         self.assertFalse(capuser["effective_enabled"])
 
     def test_public_brand_is_rmd_panel_and_legacy_hidden(self):
-        from test_license_server import Client
+        from test_panel_host import Client
         fresh = Client(self.client.app)
         body = fresh.get("/login")["body"]
         self.assertIn("RMD PANEL", body)
@@ -893,8 +893,8 @@ class NodeModeTest(unittest.TestCase):
                      "/admin/settings"):
             self.assertIn('href="%s"' % href, dash)
         nav = dash.split('class="side-nav"', 1)[1].split("</nav>", 1)[0]
-        self.assertNotIn("/admin/licenses", nav)
-        self.assertEqual(self.client.get("/admin/licenses")["status"],
+        self.assertNotIn("/admin/retired-model", nav)
+        self.assertEqual(self.client.get("/admin/retired-model")["status"],
                          404)
         self.assertEqual(self.client.get("/admin/orders")["status"],
                          404)
@@ -939,10 +939,10 @@ class NodeModeTest(unittest.TestCase):
         # columns) must upgrade in place without losing the gateway.
         import base64
         import tempfile
-        from test_license_server import ADMIN_PASSWORD, TEST_SEED
+        from test_panel_host import ADMIN_PASSWORD
         from app import create_app, hash_password
         tmp = tempfile.mkdtemp(prefix="wpd-node-migration-")
-        db = os.path.join(tmp, "licenses.db")
+        db = os.path.join(tmp, "panel.db")
         conn = sqlite3.connect(db)
         conn.executescript(
             "CREATE TABLE gateways (id TEXT PRIMARY KEY, name TEXT "
@@ -981,8 +981,6 @@ class NodeModeTest(unittest.TestCase):
         conn.close()
         create_app({
             "db_path": db,
-            "private_key_b64": base64.b64encode(TEST_SEED).decode(),
-            "private_key_file": "",
             "admin_password_hash": hash_password(
                 ADMIN_PASSWORD, iterations=1000),
             "setup_token": "", "cookie_secure": "1"})

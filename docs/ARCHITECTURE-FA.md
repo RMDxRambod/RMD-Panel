@@ -61,12 +61,12 @@ RMD PANEL یک پنل مستر یکپارچه و اوپن‌سورس (AGPL-3.0) 
   دستی لازم نیست. ربات‌ها پیش‌فرض خاموش‌اند تا کارت، پلن، توکن و
   آیدی تأیید تنظیم شوند.
 
-جزئیات ربات‌ها: [`../license-server/BOT-README.fa.md`](../license-server/BOT-README.fa.md).
+جزئیات ربات‌ها: [`../panel-host/BOT-README.fa.md`](../panel-host/BOT-README.fa.md).
 
 ## نصب و تحویل
 
 1. **پنل:** روی cPanel طبق
-   [`../license-server/README.fa.md`](../license-server/README.fa.md)
+   [`../panel-host/README.fa.md`](../panel-host/README.fa.md)
    یا روی VPS اوبونتو/دبیان با
    [`../scripts/install-rmd-panel.sh`](../scripts/install-rmd-panel.sh).
    دامنهٔ پنل باید HTTPS داشته باشد.

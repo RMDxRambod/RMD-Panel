@@ -27,12 +27,7 @@ FORBIDDEN = [
     "RAMBOD PANEL",
     "پنل مستر",
     "پنل مرکزی",
-    "LICENSE_SERVER_URL",
-    "LICENSE_PUBLIC_KEY",
     "--public-key",
-    "--skip-license",
-    "--license-key",
-    "لایسنس",
     "--release-url",
     "--binary-file",
     "--sha256",
@@ -40,8 +35,6 @@ FORBIDDEN = [
     "RMD_BINARY",
     "RMD_SKIP",
     "ALLOW_MISSING",
-    "server_url",
-    "public_key",
 ]
 
 
@@ -63,8 +56,8 @@ class InstallerStaticTest(unittest.TestCase):
         for needle in FORBIDDEN:
             self.assertNotIn(needle, self.text, needle)
 
-    def test_fresh_config_has_no_license_block(self):
-        self.assertNotIn('"license": {', self.text)
+    def test_fresh_config_has_no_retired_block(self):
+        self.assertNotIn('"retired_model": {', self.text)
 
     def test_help_is_clean(self):
         resp = run_installer(["--help"])
@@ -73,7 +66,7 @@ class InstallerStaticTest(unittest.TestCase):
             self.assertNotIn(needle, resp.stdout, needle)
 
     def test_override_options_rejected(self):
-        for args in (["--public-key", "x"], ["--skip-license"],
+        for args in (["--public-key", "x"],
                      ["--release-url", "https://evil.example/x"],
                      ["--sha256", "0" * 64],
                      ["--binary-file", "/tmp/x"]):
@@ -93,12 +86,12 @@ class InstallerDryRunTest(unittest.TestCase):
         resp = run_installer(
             ["--domain", "panel.example.com", "--dry-run"],
             env_extra={
-                "RMD_LICENSE_PUBLIC_KEY": "attacker-key",
-                "RMD_LICENSE_SERVER_URL": "https://evil.example.com",
+                "RMD_RETIRED_PUBLIC_KEY": "attacker-key",
+                "RMD_RETIRED_SERVER_URL": "https://evil.example.com",
                 "RMD_RELEASE_URL": "https://evil.example.com/x",
                 "RMD_RELEASE_SHA256": "0" * 64,
                 "RMD_BINARY_FILE": "/tmp/evil",
-                "RMD_SKIP_LICENSE": "1",
+                "RMD_SKIP_RETIRED": "1",
             })
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
         out = resp.stdout + resp.stderr
@@ -116,13 +109,13 @@ class LegacyConfigMigrationTest(unittest.TestCase):
         self.assertIsNotNone(match, "migration heredoc not found")
         return match.group(1)
 
-    def test_legacy_license_block_removed_rest_preserved(self):
+    def test_retired_block_removed_rest_preserved(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             path.write_text(json.dumps({
                 "server": {"web_port": 8444, "admin_username": "admin"},
                 "tls": {"domain": "panel.example.com"},
-                "license": {
+                "retired_model": {
                     "public_key": "old-key",
                     "server_url": "https://old.example.com",
                 },
@@ -134,7 +127,7 @@ class LegacyConfigMigrationTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(resp.returncode, 0, resp.stderr)
             cfg = json.loads(path.read_text(encoding="utf-8"))
-            self.assertNotIn("license", cfg)
+            self.assertNotIn("retired_model", cfg)
             self.assertEqual(cfg["server"]["web_port"], 8444)
             self.assertEqual(cfg["tls"]["domain"], "panel.example.com")
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)

@@ -29,7 +29,6 @@ from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs
 
-import ed25519
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEHRAN = timezone(timedelta(hours=3, minutes=30))
@@ -447,16 +446,16 @@ def compat_plan(allowed):
     return normalize_allowed_plans(allowed)[0]
 
 
-def allowed_plans_of(lic):
-    """allowed_plans of a license/order row (dict or sqlite3.Row)."""
+def allowed_plans_of(row):
+    """allowed_plans of a panel row (dict or sqlite3.Row)."""
     raw = None
     plan = None
     try:
-        raw = lic["allowed_plans"]
+        raw = row["allowed_plans"]
     except Exception:
         raw = None
     try:
-        plan = lic["plan"]
+        plan = row["plan"]
     except Exception:
         plan = None
     return normalize_allowed_plans(raw, fallback=plan)
@@ -571,15 +570,12 @@ def trial_identities_from(telegram_id="", phone="", domain="",
     return pairs
 
 
-def register_trial_identities(conn, identities, license_id, created_at,
+def register_trial_identities(conn, identities, subject_id, created_at,
                               ignore_existing=False):
     """Record trial identity hashes (one free trial per identity).
 
-    Restored after the license-surface removal dropped the function
-    while migrate_db still backfilled from legacy trial rows; the
-    missing name crashed startup on the host. Idempotent: existing
-    hashes are kept unless ignore_existing is False, in which case
-    the newest registration wins.
+    Idempotent: existing hashes are kept unless ignore_existing is
+    False, in which case the newest registration wins.
     """
     verb = "INSERT OR IGNORE" if ignore_existing else \
         "INSERT OR REPLACE"
@@ -589,9 +585,9 @@ def register_trial_identities(conn, identities, license_id, created_at,
             continue
         conn.execute(
             verb + " INTO trial_identities"
-            "(identity_hash,kind,license_id,created_at) "
+            "(identity_hash,kind,subject_id,created_at) "
             "VALUES(?,?,?,?)",
-            (digest, kind, str(license_id), int(created_at or 0)))
+            (digest, kind, str(subject_id), int(created_at or 0)))
         count += 1
     return count
 
@@ -936,22 +932,18 @@ def verify_totp(secret_b32, code, at_time):
 def default_db_path():
     home = os.path.expanduser("~")
     if home and os.path.isdir(home):
-        return os.path.join(home, "license-data", "licenses.db")
-    return os.path.join(BASE_DIR, "data", "licenses.db")
+        return os.path.join(home, "panel-data", "panel.db")
+    return os.path.join(BASE_DIR, "data", "panel.db")
 
 
 def _env(name, default=""):
-    """RMD_* env var, falling back to the legacy LICENSE_* name so an
-    existing host deployment keeps working after the rename."""
-    return os.environ.get("RMD_" + name) or \
-        os.environ.get("LICENSE_" + name, default)
+    """RMD_* environment variable."""
+    return os.environ.get("RMD_" + name, default)
 
 
 def load_config(overrides=None):
     cfg = {
         "db_path": _env("DB_PATH") or default_db_path(),
-        "private_key_b64": _env("PRIVATE_KEY_B64"),
-        "private_key_file": _env("PRIVATE_KEY_FILE"),
         "admin_password_hash": _env("ADMIN_PASSWORD_HASH"),
         "admin_username": _env("ADMIN_USERNAME"),
         "setup_token": _env("SETUP_TOKEN"),
@@ -976,80 +968,12 @@ def load_config(overrides=None):
     return cfg
 
 
-def load_private_seed(cfg):
-    """Return (seed_bytes_or_None, source_label). Never logs the value."""
-    raw_b64 = (cfg.get("private_key_b64") or "").strip()
-    if raw_b64:
-        try:
-            seed = b64_decode_loose(raw_b64)
-        except Exception:
-            return None, "env-invalid"
-        return (seed, "env") if len(seed) == 32 else (None, "env-invalid")
-    path = (cfg.get("private_key_file") or "").strip()
-    if path:
-        try:
-            with open(path, "rb") as fh:
-                content = fh.read().strip()
-        except OSError:
-            return None, "file-missing"
-        if len(content) == 32:
-            return content, "file"
-        try:
-            seed = b64_decode_loose(content.decode("ascii"))
-        except Exception:
-            return None, "file-invalid"
-        return (seed, "file") if len(seed) == 32 else (None, "file-invalid")
-    return None, "none"
-
 
 # --------------------------------------------------------------------------
 # database schema + migration
 # --------------------------------------------------------------------------
 
-LICENSE_COLUMNS = [
-    # (name, definition) — also used to add missing columns to an old DB.
-    ("id", "TEXT PRIMARY KEY"),
-    ("customer", "TEXT NOT NULL"),
-    ("telegram_id", "TEXT NOT NULL DEFAULT ''"),
-    ("phone", "TEXT NOT NULL DEFAULT ''"),
-    ("amount_paid", "INTEGER NOT NULL DEFAULT 0"),
-    ("domain", "TEXT NOT NULL DEFAULT ''"),
-    ("server_ip", "TEXT NOT NULL DEFAULT ''"),
-    ("activation_key_hash", "TEXT NOT NULL UNIQUE"),
-    ("activation_key_hint", "TEXT NOT NULL DEFAULT ''"),
-    ("status", "TEXT NOT NULL DEFAULT 'active'"),
-    ("max_clients", "INTEGER NOT NULL DEFAULT 0"),
-    ("plan", "TEXT NOT NULL DEFAULT 'gaming'"),
-    ("allowed_plans", "TEXT NOT NULL DEFAULT '[]'"),
-    ("paused_at", "INTEGER"),
-    ("heartbeat_lost_alerted_at", "INTEGER"),
-    ("features", "TEXT NOT NULL DEFAULT '[]'"),
-    ("grace_hours", "INTEGER NOT NULL DEFAULT 72"),
-    ("enforcement", "TEXT NOT NULL DEFAULT 'block_clients'"),
-    ("bind_on_activation", "INTEGER NOT NULL DEFAULT 1"),
-    ("duration_months", "INTEGER NOT NULL DEFAULT 0"),
-    ("duration_days", "INTEGER NOT NULL DEFAULT 0"),
-    ("is_trial", "INTEGER NOT NULL DEFAULT 0"),
-    ("source", "TEXT NOT NULL DEFAULT 'master'"),
-    ("notes", "TEXT NOT NULL DEFAULT ''"),
-    ("issued_at", "INTEGER NOT NULL"),
-    # NULL until the first activation computes it from the duration.
-    ("expires_at", "INTEGER"),
-    ("installation_id", "TEXT"),
-    ("first_activated_at", "INTEGER"),
-    ("last_activated_at", "INTEGER"),
-    ("last_heartbeat_at", "INTEGER"),
-    ("last_reported_ip", "TEXT NOT NULL DEFAULT ''"),
-    ("last_reported_domain", "TEXT NOT NULL DEFAULT ''"),
-    ("last_version", "TEXT NOT NULL DEFAULT ''"),
-    ("last_client_count", "INTEGER"),
-    ("last_reported_status", "TEXT NOT NULL DEFAULT ''"),
-    ("created_at", "INTEGER NOT NULL"),
-    ("updated_at", "INTEGER NOT NULL"),
-]
-
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS licenses (%s);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -1066,72 +990,21 @@ CREATE TABLE IF NOT EXISTS attempts (
     ts INTEGER NOT NULL,
     success INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS license_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    license_id TEXT NOT NULL,
-    event TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT '',
-    ip TEXT NOT NULL DEFAULT '',
-    ts INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS orders (
-    id TEXT PRIMARY KEY,
-    telegram_user_id TEXT NOT NULL DEFAULT '',
-    telegram_username TEXT NOT NULL DEFAULT '',
-    customer TEXT NOT NULL DEFAULT '',
-    phone TEXT NOT NULL DEFAULT '',
-    plan TEXT NOT NULL,
-    price INTEGER NOT NULL DEFAULT 0,
-    duration_months INTEGER NOT NULL DEFAULT 0,
-    duration_days INTEGER NOT NULL DEFAULT 0,
-    max_clients INTEGER NOT NULL DEFAULT 0,
-    payment_mode TEXT NOT NULL DEFAULT 'manual_approval',
-    receipt_text TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending',
-    license_id TEXT,
-    activation_key_enc TEXT NOT NULL DEFAULT '',
-    decided_by TEXT NOT NULL DEFAULT '',
-    decided_at INTEGER,
-    delivered_at INTEGER,
-    delivery_error TEXT NOT NULL DEFAULT '',
-    reject_reason TEXT NOT NULL DEFAULT '',
-    receipt_resubmits INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS trial_identities (
     identity_hash TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
-    license_id TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
     created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS reminders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    license_id TEXT NOT NULL,
-    days_before INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    channel TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued',
-    detail TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    sent_at INTEGER,
-    UNIQUE(license_id, days_before, expires_at, channel)
 );
 CREATE TABLE IF NOT EXISTS admin_notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event TEXT NOT NULL,
-    license_id TEXT NOT NULL DEFAULT '',
+    subject_id TEXT NOT NULL DEFAULT '',
     text TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'queued',
     error TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     sent_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS bulk_batches (
-    id TEXT PRIMARY KEY,
-    keys_enc TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    downloaded_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS bot_sessions (
     telegram_user_id TEXT PRIMARY KEY,
@@ -1425,12 +1298,7 @@ CREATE INDEX IF NOT EXISTS idx_sales_orders_owner
     ON sales_orders(owner, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_sales_orders_user
     ON sales_orders(owner, telegram_user_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_licenses_customer ON licenses(customer);
 CREATE INDEX IF NOT EXISTS idx_attempts ON attempts(kind, ip, ts);
-CREATE INDEX IF NOT EXISTS idx_events_license ON license_events(license_id, ts);
-CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at);
-CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(telegram_user_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_reminders_license ON reminders(license_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_notifications_status ON admin_notifications(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_gateways_credential ON gateways(credential_hash);
 CREATE INDEX IF NOT EXISTS idx_nodes_gateway ON nodes(gateway_id, created_at);
@@ -1438,7 +1306,7 @@ CREATE INDEX IF NOT EXISTS idx_gateway_join_codes_gateway ON gateway_join_codes(
 CREATE INDEX IF NOT EXISTS idx_node_users_node ON node_users(node_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_node_events_gateway ON node_events(gateway_id, ts);
 CREATE INDEX IF NOT EXISTS idx_reseller_nodes_node ON reseller_nodes(node_id);
-""" % ",\n    ".join("%s %s" % col for col in LICENSE_COLUMNS)
+"""
 
 
 def _migrate_gaming_only(conn):
@@ -1452,8 +1320,7 @@ def _migrate_gaming_only(conn):
     is preserved; a legacy social/combined-only allowance becomes
     gaming. Caller commits.
     """
-    for table in ("licenses", "orders", "nodes", "node_users",
-                  "sales_offers"):
+    for table in ("nodes", "node_users", "sales_offers"):
         cols = {row[1] for row in conn.execute(
             "PRAGMA table_info(%s)" % table).fetchall()}
         if "plan" in cols:
@@ -1623,77 +1490,52 @@ def _migrate_gaming_only(conn):
 
 
 
-def migrate_db(conn):
-    """Create the schema and upgrade an older DB in place. Idempotent.
 
-    Old DBs had expires_at NOT NULL (counted from creation), free-form
-    plan names and none of the customer/order/heartbeat columns. The
-    upgrade: add missing columns, rebuild the table if expires_at is
-    still NOT NULL, normalise every plan to 'gaming' (gaming-only:
-    retired social/combined rows migrate, never stay active), backfill the
-    duration from issued_at->expires_at, and for licenses that were
-    never activated clear expires_at so their duration starts at the
-    first activation like every new license.
+CURRENT_TABLES = {
+    "settings", "sessions", "attempts", "trial_identities",
+    "admin_notifications", "bot_sessions", "telegram_updates",
+    "gateways", "nodes", "node_users", "resellers", "sub_themes",
+    "reseller_nodes", "reseller_sessions", "node_events",
+    "gateway_join_codes", "sales_offers", "sales_orders",
+    "sales_bot_users", "sales_bot_sessions", "dns_trial_claims",
+    "sales_reminders",
+}
+
+
+def _drop_retired_tables(conn):
+    """Drop tables from retired panel models.
+
+    The panel database is owned by this app; anything outside the
+    current schema is leftover from a retired model and is removed
+    so an upgraded host carries no trace of it. Back up before
+    upgrading, as the release notes say.
     """
-    conn.executescript(SCHEMA)
-    info = conn.execute("PRAGMA table_info(licenses)").fetchall()
-    existing = {row[1]: row for row in info}  # name -> (cid,name,type,notnull,...)
-    for name, definition in LICENSE_COLUMNS:
-        if name not in existing:
-            # PRIMARY KEY / UNIQUE cannot be added with ALTER TABLE; the
-            # columns that need them already exist in any old DB.
-            add_def = definition.replace(" PRIMARY KEY", "") \
-                                .replace(" UNIQUE", "")
-            if "NOT NULL" in add_def and "DEFAULT" not in add_def:
-                add_def += " DEFAULT 0"
-            conn.execute("ALTER TABLE licenses ADD COLUMN %s %s"
-                         % (name, add_def))
-    info = conn.execute("PRAGMA table_info(licenses)").fetchall()
-    notnull = {row[1]: row[3] for row in info}
-    if notnull.get("expires_at"):
-        cols = ", ".join(name for name, _ in LICENSE_COLUMNS)
-        conn.execute("CREATE TABLE licenses_new (%s)"
-                     % ",\n    ".join("%s %s" % c for c in LICENSE_COLUMNS))
-        conn.execute("INSERT INTO licenses_new(%s) SELECT %s FROM licenses"
-                     % (cols, cols))
-        conn.execute("DROP TABLE licenses")
-        conn.execute("ALTER TABLE licenses_new RENAME TO licenses")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_licenses_customer "
-                     "ON licenses(customer)")
-    conn.execute(
-        "UPDATE licenses SET plan='gaming' WHERE plan<>'gaming'")
     rows = conn.execute(
-        "SELECT id, issued_at, expires_at, installation_id, "
-        "first_activated_at FROM licenses "
-        "WHERE duration_months=0 AND duration_days=0 "
-        "AND expires_at IS NOT NULL").fetchall()
-    for row in rows:
-        days = max(1, -(-(int(row[2]) - int(row[1])) // 86400))
-        conn.execute("UPDATE licenses SET duration_days=? WHERE id=?",
-                     (days, row[0]))
-    # Never activated under the old model: the clock had already been
-    # ticking since creation. Under the new model it starts at the
-    # first activation, so clear the precomputed expiry.
-    conn.execute(
-        "UPDATE licenses SET expires_at=NULL "
-        "WHERE installation_id IS NULL AND first_activated_at IS NULL "
-        "AND expires_at IS NOT NULL "
-        "AND (duration_months>0 OR duration_days>0)")
-    # orders: allowed_plans + trial columns (added after first release)
-    order_cols = {row[1] for row in
-                  conn.execute("PRAGMA table_info(orders)").fetchall()}
-    for name, definition in (
-            ("allowed_plans", "TEXT NOT NULL DEFAULT '[]'"),
-            ("is_trial", "INTEGER NOT NULL DEFAULT 0"),
-            ("trial_days", "INTEGER NOT NULL DEFAULT 0"),
-            ("domain", "TEXT NOT NULL DEFAULT ''"),
-            ("server_ip", "TEXT NOT NULL DEFAULT ''"),
-            ("reject_reason", "TEXT NOT NULL DEFAULT ''"),
-            ("receipt_resubmits",
-             "INTEGER NOT NULL DEFAULT 0")):
-        if name not in order_cols:
-            conn.execute("ALTER TABLE orders ADD COLUMN %s %s"
-                         % (name, definition))
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    for (name,) in rows:
+        if name not in CURRENT_TABLES and name != "sqlite_sequence":
+            conn.execute('DROP TABLE IF EXISTS "%s"' % name.replace('"', ""))
+    # Retired subject column in tables that survive: rename the one
+    # unknown column to subject_id, preserving its values.
+    for table, known in (
+            ("trial_identities",
+             {"identity_hash", "kind", "subject_id", "created_at"}),
+            ("admin_notifications",
+             {"id", "event", "subject_id", "text", "status", "error",
+              "created_at", "sent_at"})):
+        cols = [row[1] for row in conn.execute(
+            "PRAGMA table_info(%s)" % table).fetchall()]
+        unknown = [c for c in cols if c not in known]
+        if "subject_id" not in cols and len(unknown) == 1:
+            conn.execute(
+                'ALTER TABLE %s RENAME COLUMN "%s" TO subject_id'
+                % (table, unknown[0].replace('"', "")))
+
+
+def migrate_db(conn):
+    """Create the schema and upgrade an older DB in place. Idempotent."""
+    conn.executescript(SCHEMA)
+    _drop_retired_tables(conn)
     # gateways: approval/health columns (added with pending-approval)
     gateway_cols = {row[1] for row in
                     conn.execute("PRAGMA table_info(gateways)").fetchall()}
@@ -1820,46 +1662,7 @@ def migrate_db(conn):
                      "TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_subject "
                  "ON attempts(kind, subject, ts)")
-    # allowed_plans backfill from the legacy single plan
-    for row in conn.execute(
-            "SELECT id, plan, allowed_plans FROM licenses").fetchall():
-        allowed = normalize_allowed_plans(row[2], fallback=row[1])
-        conn.execute(
-            "UPDATE licenses SET allowed_plans=?, plan=? WHERE id=?",
-            (json.dumps(allowed), compat_plan(allowed), row[0]))
-    for row in conn.execute(
-            "SELECT id, plan, allowed_plans FROM orders").fetchall():
-        allowed = normalize_allowed_plans(row[2], fallback=row[1])
-        conn.execute(
-            "UPDATE orders SET allowed_plans=?, plan=? WHERE id=?",
-            (json.dumps(allowed), compat_plan(allowed), row[0]))
     _migrate_gaming_only(conn)
-    # trial identities backfill from existing trial licenses
-    for row in conn.execute(
-            "SELECT id, telegram_id, phone, domain, server_ip, "
-            "created_at FROM licenses WHERE is_trial=1").fetchall():
-        register_trial_identities(
-            conn,
-            trial_identities_from(telegram_id=row[1], phone=row[2],
-                                  domain=row[3], server_ip=row[4]),
-            row[0], row[5] or 0, ignore_existing=True)
-    # Stored default welcome texts from the removed license shop:
-    # rewrite only the exact old defaults, never custom user text.
-    for key, old_texts, new_text in (
-            ("bot_welcome_text", LEGACY_WELCOME_FA,
-             BOT_TEXT_DEFAULTS["welcome_fa"]),
-            ("bot_welcome_fa", LEGACY_WELCOME_FA,
-             BOT_TEXT_DEFAULTS["welcome_fa"]),
-            ("bot_welcome_en", LEGACY_WELCOME_EN,
-             BOT_TEXT_DEFAULTS["welcome_en"])):
-        for old_text in old_texts:
-            conn.execute(
-                "UPDATE settings SET value=? WHERE key=? AND value=?",
-                (new_text, key, old_text))
-    for old_text in LEGACY_WELCOME_FA + LEGACY_WELCOME_EN:
-        conn.execute(
-            "UPDATE resellers SET bot_welcome='' WHERE bot_welcome=?",
-            (old_text,))
     conn.commit()
 
 
@@ -1910,7 +1713,7 @@ def sibling_domain(app, label):
     """``<label>.<parent>`` beside the configured admin hostname.
 
     Existing deployments configure only CENTRAL_URL (for example
-    ``license.customer.example``) and create the conventional
+    ``sub.customer.example``) and create the conventional
     ``reseller.``/``connect.`` subdomains on the same parent domain.
     Deriving those siblings keeps such a deployment working after an
     upgrade instead of silently falling back to the documentation
@@ -2254,22 +2057,6 @@ DEFAULT_RULES_EN = (
     "6) Support is through this bot; include your order code and a "
     "description of the problem.\n\n"
     "Tap the button below to accept these rules.")
-# Exact stored defaults of the removed license shop. Migration and
-# display rewrite only these strings; custom text is never touched.
-LEGACY_WELCOME_FA = (
-    "سلام! به ربات فروش لایسنس RMD PANEL خوش آمدید.",
-    "سلام! به ربات فروش لایسنس RAMBOD PANEL خوش آمدید.",
-    "سلام! به ربات فروش لایسنس خوش آمدید.",
-    "به ربات فروش لایسنس RMD PANEL خوش آمدید.",
-    "به ربات فروش لایسنس RAMBOD PANEL خوش آمدید.",
-)
-LEGACY_WELCOME_EN = (
-    "Hello! Welcome to the RMD PANEL license shop.",
-    "Hello! Welcome to the RAMBOD PANEL license shop.",
-    "Welcome to the RMD PANEL license shop.",
-    "Welcome to the RAMBOD PANEL license shop.",
-)
-
 BOT_TEXT_DEFAULTS = {
     "welcome_fa": "سلام! به ربات فروش DNS و نمایندگی RMD PANEL خوش آمدید.",
     "welcome_en": "Hello! Welcome to the RMD PANEL DNS and reseller shop.",
@@ -2299,16 +2086,9 @@ def effective_bot_text(key, custom, welcome_text=""):
     """
     custom = (custom or "").strip()
     if custom:
-        if key == "welcome_fa" and custom in LEGACY_WELCOME_FA:
-            return BOT_TEXT_DEFAULTS["welcome_fa"]
-        if key == "welcome_en" and custom in LEGACY_WELCOME_EN:
-            return BOT_TEXT_DEFAULTS["welcome_en"]
         return custom
     if key == "welcome_fa" and (welcome_text or "").strip():
-        legacy = welcome_text.strip()
-        if legacy in LEGACY_WELCOME_FA:
-            return BOT_TEXT_DEFAULTS["welcome_fa"]
-        return legacy
+        return welcome_text.strip()
     return BOT_TEXT_DEFAULTS.get(key, "")
 
 
@@ -2563,13 +2343,8 @@ def load_bot_settings(app, conn, include_token=False):
         "admin_telegram_id": get_setting(conn, "bot_admin_telegram_id", ""),
         "manager_chat_id": get_setting(conn, "bot_manager_chat_id", ""),
         "manager_username": get_setting(conn, "bot_manager_username", ""),
-        "welcome_text": (
-            BOT_TEXT_DEFAULTS["welcome_fa"]
-            if get_setting(conn, "bot_welcome_text", "")
-            in LEGACY_WELCOME_FA
-            else get_setting(
-                conn, "bot_welcome_text",
-                BOT_TEXT_DEFAULTS["welcome_fa"])),
+        "welcome_text": get_setting(
+            conn, "bot_welcome_text", BOT_TEXT_DEFAULTS["welcome_fa"]),
         "plans": plans,
         "payment_mode": payment_mode,
         "last_status": get_setting(conn, "bot_last_status", ""),
@@ -3069,14 +2844,12 @@ def maybe_sync_bot_webhook(app, conn, force=False):
 
 
 # --------------------------------------------------------------------------
-# application object + shared license/order operations
+# application object + shared panel operations
 # --------------------------------------------------------------------------
 
-class LicenseApp:
+class PanelApp:
     def __init__(self, cfg):
         self.cfg = cfg
-        self._seed, self._seed_source = load_private_seed(cfg)
-        self._public_key = None
         db_dir = os.path.dirname(os.path.abspath(cfg["db_path"]))
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
@@ -3096,43 +2869,6 @@ class LicenseApp:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
-    @property
-    def public_key(self):
-        if self._seed is None:
-            return None
-        if self._public_key is None:
-            self._public_key = ed25519.public_key_from_seed(self._seed)
-        return self._public_key
-
-    def issue_token(self, lic, installation_id):
-        claims = {
-            "license_id": lic["id"],
-            "customer": lic["customer"],
-            "domain": lic["domain"],
-            "server_ip": lic["server_ip"],
-            "installation_id": installation_id,
-            "issued_at": self.now(),
-            # 0 only for a legacy perpetual license; normal licenses
-            # have expires_at computed at first activation.
-            "expires_at": int(lic["expires_at"] or 0),
-            "max_clients": int(lic["max_clients"]),
-            "allowed_plans": allowed_plans_of(lic),
-            "plan": compat_plan(allowed_plans_of(lic)),
-            "features": json.loads(lic["features"] or "[]"),
-            "grace_hours": int(lic["grace_hours"]),
-            # Grace covers a master-panel outage only; expiry itself
-            # applies immediately, even while offline.
-            "grace_applies_to": "master_outage_only",
-            "expiry_enforcement": "immediate",
-            "enforcement": lic["enforcement"],
-        }
-        payload = json.dumps(claims, ensure_ascii=False, sort_keys=True,
-                             separators=(",", ":")).encode("utf-8")
-        payload_b64 = b64url_nopad(payload)
-        signing_input = ("WPDNS1." + payload_b64).encode("ascii")
-        signature = ed25519.sign(self._seed, signing_input, self.public_key)
-        return "WPDNS1." + payload_b64 + "." + b64url_nopad(signature)
-
     def admin_password_hash(self, conn):
         if self.cfg.get("admin_password_hash"):
             return self.cfg["admin_password_hash"]
@@ -3145,12 +2881,6 @@ class LicenseApp:
 
     def telegram_transport(self):
         return self.cfg.get("telegram_transport")
-
-    def log_event(self, conn, license_id, event, detail="", ip=""):
-        conn.execute(
-            "INSERT INTO license_events(license_id,event,detail,ip,ts) "
-            "VALUES(?,?,?,?,?)",
-            (license_id, event, detail[:500], ip, self.now()))
 
     def record_attempt(self, conn, kind, ip, success, subject=""):
         conn.execute(
@@ -3174,7 +2904,7 @@ class LicenseApp:
         return row["c"]
 
     def lockout_retry_after(self, conn, subjects):
-        """Seconds until activation unlocks, or 0 when not locked.
+        """Seconds until the lockout lifts, or 0 when not locked.
 
         `subjects` is a list of (kind, ip, subject) scopes (key, IP,
         installation). A scope locks when its failures inside the
@@ -3233,7 +2963,7 @@ class LicenseApp:
 # Buyer-facing delivery: never names or addresses the central/master
 # panel. The only public address a buyer ever sees is the generic
 # installer download, and only inside the install guide.
-INSTALL_COMMAND = ("curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/main/scripts/"
+INSTALL_COMMAND = ("curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/"
                    "install-rmd-panel.sh | sudo bash")
 
 
@@ -3265,7 +2995,7 @@ INSTALL_COMMAND = ("curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-
 
 
 
-def notify_admin(app, conn, event, text, license_id="",
+def notify_admin(app, conn, event, text, subject_id="",
                  throttle_seconds=0, transport=None):
     """Queue + try to send an admin notification. Caller commits.
 
@@ -3274,17 +3004,17 @@ def notify_admin(app, conn, event, text, license_id="",
     is always kept for the dashboard. Returns the notification id.
     """
     now = app.now()
-    if throttle_seconds and license_id:
+    if throttle_seconds and subject_id:
         row = conn.execute(
             "SELECT id FROM admin_notifications WHERE event=? "
-            "AND license_id=? AND created_at>=? ORDER BY id DESC LIMIT 1",
-            (event, license_id, now - throttle_seconds)).fetchone()
+            "AND subject_id=? AND created_at>=? ORDER BY id DESC LIMIT 1",
+            (event, subject_id, now - throttle_seconds)).fetchone()
         if row:
             return row["id"]
     cursor = conn.execute(
-        "INSERT INTO admin_notifications(event,license_id,text,status,"
+        "INSERT INTO admin_notifications(event,subject_id,text,status,"
         "created_at) VALUES(?,?,?,'queued',?)",
-        (event, license_id or "", text[:2000], now))
+        (event, subject_id or "", text[:2000], now))
     notification_id = cursor.lastrowid
     settings = load_bot_settings(app, conn, include_token=True)
     if not settings["notify_admin"]:
@@ -3329,12 +3059,6 @@ def retry_admin_notifications(app, conn, transport=None, limit=20):
     if not settings["token"] or not settings["notify_admin"]:
         return 0
     for row in rows:
-        if "لایسنس" in (row["text"] or "") or \
-                "license" in (row["text"] or "").lower():
-            conn.execute(
-                "UPDATE admin_notifications SET status='disabled' "
-                "WHERE id=?", (row["id"],))
-            continue
         recipient = destination_chat_id(
             settings,
             "renewal" if row["event"] == "expiry_reminder" else "alert")
@@ -3363,7 +3087,7 @@ def retry_admin_notifications(app, conn, transport=None, limit=20):
 
 
 # --------------------------------------------------------------------------
-# exports + central backup (no tokens, no private key, no key hashes)
+# exports + central backup (no tokens, no key hashes)
 # --------------------------------------------------------------------------
 
 SAFE_SETTING_KEYS = [
@@ -3462,8 +3186,7 @@ def build_central_backup(app, conn, include_secrets=False):
     The plain export (include_secrets=False) carries no credential/
     password hashes and no encrypted token blobs; the encrypted
     backup includes them so restore_central_backup() can bring the
-    panel back with nodes still connected. The private signing key
-    is never included in either form.
+    panel back with nodes still connected.
     """
     settings = {key: get_setting(conn, key, "")
                 for key in SAFE_SETTING_KEYS}
@@ -3513,9 +3236,6 @@ def restore_central_backup(app, conn, data):
             if isinstance(item.get("allowed_plans"), list):
                 item["allowed_plans"] = json.dumps(
                     item["allowed_plans"])
-            if table == "licenses" \
-                    and not item.get("activation_key_hash"):
-                continue  # plain export: cannot restore the key
             if table == "resellers" and not item.get("password_hash"):
                 item["password_hash"] = "!reset-required"
             if table == "gateways" \
@@ -3533,10 +3253,6 @@ def restore_central_backup(app, conn, data):
             done += 1
         counts[table] = done
 
-    restore_table("licenses", data.get("licenses"))
-    restore_table("orders", data.get("orders"))
-    restore_table("license_events", data.get("events"))
-    restore_table("reminders", data.get("reminders"))
     for table in BACKUP_TABLES:
         restore_table(table, data.get(table))
     settings = data.get("settings") or {}
@@ -3564,7 +3280,7 @@ def encrypt_backup(app, plaintext_bytes):
     material that lives OUTSIDE the DB (RMD_BOT_SECRET_KEY or the
     bot-secret.key file); HMAC-SHA256 counter-mode keystream with
     encrypt-then-MAC. Recovery needs that same secret file/env plus
-    decrypt_backup() — the raw private signing key is never included.
+    decrypt_backup().
     """
     iterations = 200000
     salt = secrets.token_bytes(16)
@@ -4143,7 +3859,6 @@ def msg_text(req, msg):
 
 ICONS = {
     "dashboard": '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
-    "licenses": '<circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3"/><path d="M16.5 6.5l3 3"/>',
     "orders": '<path d="M5 8h14l-1.2 11a2 2 0 0 1-2 1.8H8.2a2 2 0 0 1-2-1.8L5 8Z"/><path d="M8.5 10V6.5a3.5 3.5 0 0 1 7 0V10"/>',
     "settings": '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/>',
@@ -4833,7 +4548,7 @@ def handle_setup(app, req, conn):
 
 
 # --------------------------------------------------------------------------
-# master panel: licenses
+# master panel: resellers
 # --------------------------------------------------------------------------
 
 
@@ -9751,7 +9466,7 @@ def _ensure_own_logical_node(conn, reseller, gateway, now):
 def _reseller_join_code_page(req, reseller, gateway, raw_code):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
-    command = ("curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/main/scripts/"
+    command = ("curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/"
                "install-rmd-node.sh -o install-rmd-node.sh && "
                "sudo bash install-rmd-node.sh install")
     body = (
@@ -12578,13 +12293,13 @@ def _theme_import_form(lang, action, scope_note=""):
         ("Bring an existing subscription template: an .html file, "
          "a .zip containing it, or a GitHub file link "
          "(github.com/owner/repo/blob/main/index.html). Only use "
-         "templates you have the right to use; check its licence "
+         "templates you have the right to use; check its terms "
          "before putting it in a public repo." if en else
          "یک تم صفحه اشتراک موجود بیاورید: فایل HTML، فایل ZIP "
          "حاوی آن، یا لینک فایل در GitHub "
          "(github.com/owner/repo/blob/main/index.html). فقط تمی را "
          "استفاده کنید که حق استفاده‌اش را دارید؛ قبل از گذاشتن در "
-         "ریپوی عمومی لایسنسش را بررسی کنید."),
+         "شرایط استفاده از ریپوی عمومی را بررسی کنید."),
         ("Paste the HTML, upload the file, or paste the GitHub "
          "link below — one of the three is enough. Max 1 MB."
          if en else
@@ -13842,7 +13557,7 @@ FALLBACK_LOGO_SVG = (
 
 
 def handle_logo(app, req):
-    """Serve license-server/assets/rmd-panel.svg when present.
+    """Serve panel-host/assets/rmd-panel.svg when present.
 
     The real logo file is produced separately; until it exists (and if
     it is ever missing on the host) a simple neon badge is served so
@@ -14594,7 +14309,7 @@ def dispatch(app, req):
 
 
 def create_app(overrides=None):
-    app = LicenseApp(load_config(overrides))
+    app = PanelApp(load_config(overrides))
 
     def wsgi(environ, start_response):
         req = Request(app, environ)
@@ -14602,7 +14317,7 @@ def create_app(overrides=None):
         start_response(status, headers)
         return [body]
 
-    wsgi.license_app = app  # for tests/tools
+    wsgi.panel_app = app  # for tests/tools
     return wsgi
 
 

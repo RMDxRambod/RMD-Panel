@@ -1066,7 +1066,7 @@ ensure_env_file() {
 write_join_code_env() {
     ensure_env_file
     local tmp="${INST_ENV_FILE}.new"
-    grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|WHITEPRIVATEDNS_LICENSE_ACTIVATION_KEY)=' \
+    grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY)=' \
         "${INST_ENV_FILE}" > "${tmp}" || true
     printf 'WPDNS_NODE_JOIN_CODE=%s\n' "${JOIN_CODE}" >> "${tmp}"
     chmod 0600 "${tmp}"
@@ -1078,7 +1078,7 @@ write_join_code_env() {
 scrub_join_code_env() {
     [ -f "${INST_ENV_FILE}" ] || return 0
     local tmp="${INST_ENV_FILE}.new"
-    grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|WHITEPRIVATEDNS_LICENSE_ACTIVATION_KEY)=' \
+    grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY)=' \
         "${INST_ENV_FILE}" > "${tmp}" || true
     if [ ! -s "${tmp}" ]; then
         printf '# RMD node environment; join code removed after join.\n' > "${tmp}"
@@ -1676,7 +1676,7 @@ redact_stream() { # redact_stream <env-file...>
     local f
     for f in "$@"; do
         if [ -f "${f}" ]; then
-            sed -n 's/^\(WPDNS_NODE_JOIN_CODE\|RMD_NODE_JOIN_CODE\|RMD_NODE_JOIN_TOKEN\|WHITEPRIVATEDNS_LICENSE_ACTIVATION_KEY\)=//p' "${f}" >> "${secrets_file}"
+            sed -n 's/^\(WPDNS_NODE_JOIN_CODE\|RMD_NODE_JOIN_CODE\|RMD_NODE_JOIN_TOKEN\|[A-Z_]*ACTIVATION_KEY\)=//p' "${f}" >> "${secrets_file}"
         fi
     done
     awk '
@@ -1689,7 +1689,7 @@ redact_stream() { # redact_stream <env-file...>
                 }
             }
             gsub(/Authorization[=: ]+Bearer[ ]+[^ ]+/, "[حذف‌شده]", line)
-            gsub(/(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|WHITEPRIVATEDNS_LICENSE_ACTIVATION_KEY|join_code|node_credential|credential|api_key|admin_password|Authorization)[=: ]+[^ ]+/, "[حذف‌شده]", line)
+            gsub(/(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY|join_code|node_credential|credential|api_key|admin_password|Authorization)[=: ]+[^ ]+/, "[حذف‌شده]", line)
             print line
         }' "${secrets_file}" -
     rm -f "${secrets_file}"

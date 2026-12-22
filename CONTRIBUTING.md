@@ -21,7 +21,7 @@ Thanks for helping! Issues and pull requests are welcome at
 
 ```bash
 # Panel (Python)
-python3 -m unittest discover -s license-server/tests
+python3 -m unittest discover -s panel-host/tests
 
 # Installers
 python3 -m unittest discover -s tests/scripts

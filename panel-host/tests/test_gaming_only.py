@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
 import dns_sales  # noqa: E402
-from test_license_server import login, make_client  # noqa: E402
+from test_panel_host import login, make_client  # noqa: E402
 
 NOW = 1_800_000_000
 
@@ -140,11 +140,6 @@ class GamingOnlyMigrationTest(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         master.migrate_db(conn)
         conn.executescript("""
-        INSERT INTO licenses(id,customer,activation_key_hash,plan,
-            allowed_plans,issued_at,created_at,updated_at)
-            VALUES('lic1','C','h1','social','["social"]',1,1,1);
-        INSERT INTO orders(id,plan,allowed_plans,created_at,updated_at)
-            VALUES('ord1','combined','["gaming","social"]',1,1);
         INSERT INTO gateways(id,name,created_at,updated_at)
             VALUES('gw1','GW',1,1);
         INSERT INTO nodes(id,gateway_id,tenant_id,name,plan,
@@ -204,14 +199,6 @@ class GamingOnlyMigrationTest(unittest.TestCase):
         def one(sql):
             return conn.execute(sql).fetchone()[0]
 
-        self.assertEqual(one("SELECT plan FROM licenses"), "gaming")
-        self.assertEqual(
-            json.loads(one("SELECT allowed_plans FROM licenses")),
-            ["gaming"])
-        self.assertEqual(one("SELECT plan FROM orders"), "gaming")
-        self.assertEqual(
-            json.loads(one("SELECT allowed_plans FROM orders")),
-            ["gaming"])
         self.assertEqual(one("SELECT plan FROM nodes"), "gaming")
         self.assertEqual(one("SELECT plan FROM node_users"), "gaming")
         self.assertEqual(
@@ -259,7 +246,7 @@ class GamingOnlyMigrationTest(unittest.TestCase):
         self.assertEqual([(p["plan"], p["price"]) for p in plans],
                          [("gaming", 100)])
         # No retired plan value survives anywhere checked above.
-        for table in ("licenses", "orders", "nodes", "node_users",
+        for table in ("nodes", "node_users",
                       "sales_offers"):
             self.assertEqual(
                 one("SELECT COUNT(*) FROM %s WHERE plan<>'gaming'"

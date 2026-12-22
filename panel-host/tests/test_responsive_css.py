@@ -7,7 +7,7 @@ These tests pin the CSS contract that keeps 320-430px layouts inside
 the viewport in both directions; the visual audit (Playwright, widths
 320/360/390/430, fa+en) is run manually against a seeded local server.
 
-Run from license-server/:  python3 -m unittest tests.test_responsive_css -v
+Run from panel-host/:  python3 -m unittest tests.test_responsive_css -v
 """
 
 import os
@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
-from test_license_server import login, make_client  # noqa: E402
+from test_panel_host import login, make_client  # noqa: E402
 
 CSS = master.CSS
 
@@ -99,7 +99,7 @@ class ResponsivePageShellTest(unittest.TestCase):
             resp["body"])
         self.assertIn('<html lang="fa" dir="rtl">', resp["body"])
         client.get("/lang/en")
-        resp = client.get("/admin/licenses")
+        resp = client.get("/admin/retired-model")
         self.assertIn('<html lang="en" dir="ltr">', resp["body"])
 
 

@@ -382,9 +382,14 @@ try:
         cfg = json.load(fh)
 except Exception:
     sys.exit(0)  # unreadable/legacy JSON: leave untouched, binary ignores it
-if not isinstance(cfg, dict) or "license" not in cfg:
+if not isinstance(cfg, dict):
     sys.exit(0)
-cfg.pop("license", None)
+retired = [k for k, v in cfg.items() if isinstance(v, dict)
+           and "public_key" in v and "server_url" in v]
+if not retired:
+    sys.exit(0)
+for k in retired:
+    cfg.pop(k, None)
 st = os.stat(path)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config-")
 try:

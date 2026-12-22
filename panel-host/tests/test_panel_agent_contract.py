@@ -6,7 +6,7 @@ The payloads below are shaped exactly like internal/nodeagent
 agent parses (JoinResponse/HeartbeatResponse/RemoteConfig), so a
 field rename on either side fails here instead of on a live node.
 
-Run from license-server/:
+Run from panel-host/:
     python3 -m unittest tests.test_panel_agent_contract -v
 """
 
@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
-from test_license_server import login, make_client  # noqa: E402
+from test_panel_host import login, make_client  # noqa: E402
 
 CONNECT = {"Host": "connect.example.com"}
 JOIN_CODE_RE = re.compile(r"(rmd_join_[A-Za-z0-9_-]+)")
@@ -364,15 +364,15 @@ class CentralBackupRestoreTest(unittest.TestCase):
 
         app = self.client.app.__self__ \
             if hasattr(self.client.app, "__self__") else None
-        # Reach the LicenseApp through a fresh create on same DB.
-        license_app = master.LicenseApp(master.load_config(
+        # Reach the PanelApp through a fresh create on same DB.
+        panel_app = master.PanelApp(master.load_config(
             {"db_path": self.client.db_path,
              "now_fn": lambda: self.clock[0]}))
-        conn = license_app.db()
+        conn = panel_app.db()
         try:
-            plain = master.build_central_backup(license_app, conn)
+            plain = master.build_central_backup(panel_app, conn)
             encrypted_payload = master.build_central_backup(
-                license_app, conn, include_secrets=True)
+                panel_app, conn, include_secrets=True)
         finally:
             conn.close()
         for key in ("gateways", "nodes", "node_users", "resellers",
@@ -386,12 +386,12 @@ class CentralBackupRestoreTest(unittest.TestCase):
         self.assertNotIn(final, plain_text)
         # Encrypted backup round-trip + restore into a fresh DB.
         blob = master.encrypt_backup(
-            license_app,
+            panel_app,
             json.dumps(encrypted_payload).encode("utf-8"))
         restored_data = json.loads(
-            master.decrypt_backup(license_app, blob).decode("utf-8"))
+            master.decrypt_backup(panel_app, blob).decode("utf-8"))
         fresh = make_client(self, now_fn=lambda: self.clock[0])
-        fresh_app = master.LicenseApp(master.load_config(
+        fresh_app = master.PanelApp(master.load_config(
             {"db_path": fresh.db_path,
              "now_fn": lambda: self.clock[0]}))
         conn = fresh_app.db()

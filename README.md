@@ -301,7 +301,7 @@ users can always import a theme themselves.
 ### Ubuntu / Debian VPS (from GitHub)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/main/scripts/install-rmd-panel.sh -o install-rmd-panel.sh
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
 sudo bash install-rmd-panel.sh --domain panel.example.com
 ```
 
@@ -312,10 +312,10 @@ Re-running the same command updates in place with backup + rollback.
 
 ### cPanel host
 
-Download `license-server-cpanel.zip` from
+Download `RMD-PANEL-Host-cPanel.zip` from
 [Releases](https://github.com/RMDxRambod/RMD-Panel/releases), extract it
 outside `public_html`, and create a Python app pointing at it —
-step-by-step guide: [license-server/README.fa.md](license-server/README.fa.md).
+step-by-step guide: [panel-host/README.fa.md](panel-host/README.fa.md).
 
 ### Build from source
 
@@ -332,7 +332,7 @@ go build -trimpath -ldflags="-s -w" -o bin/rmd-panel ./cmd/whiteprivatedns
 Get a one-time join code from the panel first (Nodes → Add), then on the node server:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/main/scripts/install-rmd-node.sh -o install-rmd-node.sh
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh -o install-rmd-node.sh
 
 # Check ports first — read-only, changes nothing:
 sudo bash install-rmd-node.sh preflight --name node-1
@@ -352,7 +352,7 @@ only that instance.
 ## 🔄 Update
 
 - **Panel (VPS):** re-run the panel installer; config/data are kept, previous binary is retained, failed updates roll back automatically.
-- **Panel (cPanel):** extract the new `license-server-cpanel.zip` over the app folder and restart the Python app. Back up first.
+- **Panel (cPanel):** extract the new `RMD-PANEL-Host-cPanel.zip` over the app folder and restart the Python app. Back up first.
 - **Nodes:** updates are staged from the panel with checksum + health check + automatic rollback; `install-rmd-node.sh update --name <name>` does it manually.
 - Binaries and checksums: [GitHub Releases](https://github.com/RMDxRambod/RMD-Panel/releases).
 
@@ -431,11 +431,6 @@ Card-to-card with a receipt and manual approval in the Telegram bots. No buyer n
 Yes — Themes → “Import subscription template”: upload HTML/ZIP or a GitHub link, preview, then activate for the whole panel or one reseller. Imported JavaScript is not executed.
 </details>
 
-<details>
-<summary><b>Is there a license key or activation?</b></summary>
-
-No. It is open source (AGPL-3.0): install the panel, join nodes, sell if you want. Nobody can lock your install.
-</details>
 
 <details>
 <summary><b>What does the subscription page show buyers?</b></summary>
@@ -452,11 +447,11 @@ Issues and pull requests are welcome:
 
 - Keep FA/EN strings in sync and test RTL/LTR at 320/360/390/430px.
 - Never commit secrets, real domains, tokens or chat IDs — use `example.com` placeholders.
-- Run the panel tests (`python3 -m unittest discover -s license-server/tests`) and installer tests before opening a PR.
+- Run the panel tests (`python3 -m unittest discover -s panel-host/tests`) and installer tests before opening a PR.
 - See [CONTRIBUTING.md](CONTRIBUTING.md), and the docs folder for architecture notes:
   [docs/ARCHITECTURE-FA.md](docs/ARCHITECTURE-FA.md) ·
   [docs/RMD-NODE-INSTALLER-FA.md](docs/RMD-NODE-INSTALLER-FA.md) ·
-  [license-server/README.fa.md](license-server/README.fa.md)
+  [panel-host/README.fa.md](panel-host/README.fa.md)
 
 ---
 
@@ -479,7 +474,7 @@ TSbcBbpcTiHtXUKNifQZf3e6Mua5dT2Tvm
 [AGPL-3.0](LICENSE). If you run a modified version as a network service,
 the AGPL requires offering its source to your users. Third-party assets
 keep their own licenses (e.g. Vazirmatn — see
-`license-server/assets/LICENSE-Vazirmatn.txt`).
+`panel-host/assets/LICENSE-Vazirmatn.txt`).
 
 <p align="center">
   <sub>Built for operators who want one panel, honest limits, and a shop that runs itself. 🎮</sub>

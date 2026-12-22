@@ -67,82 +67,48 @@ jobs:
         run: go test -race -count=1 -timeout 10m ./...
 
   build-and-release:
-    name: Build & Release Cross-Platform Binaries
+    name: Build & Release (minimal assets)
     needs: verify
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # Read from go.mod. This was pinned to '1.24' while the module required 1.26.4,
-      # which meant every tagged build failed before it compiled anything — a toolchain
-      # will not build a module that asks for a newer one than itself.
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           check-latest: true
 
-      - name: Build Cross-Platform Binaries
+      - name: Build minimal release assets
         run: |
           mkdir -p dist
-          
-          # Linux AMD64
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o dist/whiteprivatedns-linux-amd64 ./cmd/whiteprivatedns
-          
-          # Linux ARM64
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-s -w" -o dist/whiteprivatedns-linux-arm64 ./cmd/whiteprivatedns
-          
-          # Windows AMD64
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" -o dist/whiteprivatedns-windows-amd64.exe ./cmd/whiteprivatedns
-          
-          # macOS ARM64 (Apple Silicon)
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w" -o dist/whiteprivatedns-darwin-arm64 ./cmd/whiteprivatedns
-          
-          # macOS AMD64 (Intel)
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags "-s -w" -o dist/whiteprivatedns-darwin-amd64 ./cmd/whiteprivatedns
-          
-          # Build Offline Bundle. scripts/uninstall.sh is the canonical copy;
-          # offline-bundle/scripts/ holds the mirror kept
-          # byte-identical. The uninstaller is not optional: install.sh copies it
-          # to /opt/whiteprivatedns/scripts/uninstall.sh, and when it is missing the
-          # TUI's "Complete Uninstall" falls back to an rm -rf that takes data.db
-          # and master.key with it and restores neither the resolver nor the
-          # firewall. version.json ships so the daemon's startup drift check has
-          # a matching file.
-          # config.example.json keeps its example name in the bundle: install.sh
-          # looks for exactly that file to seed a fresh /opt/whiteprivatedns/config.json
-          # with per-install credentials. Shipping it as config.json would skip
-          # that branch entirely (the beta zip shipped it correctly).
-          mkdir -p offline_temp/scripts
-          cp dist/whiteprivatedns-linux-amd64 offline_temp/whiteprivatedns
-          cp offline-bundle/install.sh offline_temp/install.sh
-          cp config.example.json offline_temp/config.example.json
-          cp offline-bundle/version.json offline_temp/version.json
-          cp scripts/uninstall.sh offline_temp/scripts/uninstall.sh
-          cp scripts/restore.sh offline_temp/scripts/restore.sh
-          cp scripts/update.sh offline_temp/scripts/update.sh
-          cp offline-bundle/README.txt offline_temp/README.txt
-          cp LICENSE offline_temp/LICENSE
-          cp offline-bundle/migrate-from-v1.sh offline_temp/migrate-from-v1.sh
-          chmod +x offline_temp/install.sh offline_temp/whiteprivatedns offline_temp/scripts/*.sh offline_temp/migrate-from-v1.sh
-          
-          tar -czvf dist/whiteprivatedns-offline-bundle.tar.gz -C offline_temp .
-          (cd offline_temp && zip -r ../dist/whiteprivatedns-offline-bundle.zip .)
-          cp scripts/update.sh dist/whiteprivatedns-update.sh
-          cp dist/whiteprivatedns-linux-amd64 dist/rmd-panel-linux-amd64
-          cp dist/whiteprivatedns-linux-arm64 dist/rmd-panel-linux-arm64
-          
-          # Generate SHA256 Checksums
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/rmd-panel-linux-amd64 ./cmd/whiteprivatedns
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/rmd-panel-linux-arm64 ./cmd/whiteprivatedns
+          cp scripts/install-rmd-panel.sh scripts/install-rmd-node.sh dist/
+          # Pin this release's binary checksums into the shipped
+          # installers so installer and binary always match.
+          AMD64_SHA="$(sha256sum dist/rmd-panel-linux-amd64 | cut -d' ' -f1)"
+          ARM64_SHA="$(sha256sum dist/rmd-panel-linux-arm64 | cut -d' ' -f1)"
+          sed -i "s/^RELEASE_SHA256_AMD64=.*/RELEASE_SHA256_AMD64=\"$AMD64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
+          sed -i "s/^RELEASE_SHA256_ARM64=.*/RELEASE_SHA256_ARM64=\"$ARM64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
+          # cPanel host package: runtime files only, no tests/screenshots.
+          zip -r dist/RMD-PANEL-Host-cPanel.zip panel-host/app.py panel-host/dns_sales.py panel-host/passenger_wsgi.py panel-host/admin_cli.py panel-host/requirements.txt panel-host/README.fa.md panel-host/BOT-README.fa.md panel-host/assets
           cd dist
-          sha256sum * > checksums.txt
-          cat checksums.txt
+          sha256sum install-rmd-panel.sh install-rmd-node.sh rmd-panel-linux-amd64 rmd-panel-linux-arm64 RMD-PANEL-Host-cPanel.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -la
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
-            dist/*
-          generate_release_notes: true
+            dist/install-rmd-panel.sh
+            dist/install-rmd-node.sh
+            dist/rmd-panel-linux-amd64
+            dist/rmd-panel-linux-arm64
+            dist/RMD-PANEL-Host-cPanel.zip
+            dist/SHA256SUMS.txt
+          body_path: docs/RELEASE-NOTES.md
           prerelease: ${{ contains(github.ref_name, '-beta') }}

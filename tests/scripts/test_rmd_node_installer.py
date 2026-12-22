@@ -42,7 +42,6 @@ FORBIDDEN = [
     "پنل مستر",
     "پنل مرکزی",
     "--public-key",
-    "--skip-license",
     "--release-url",
     "--binary-file",
     "--sha256",

@@ -129,7 +129,7 @@ func TestCustomProxyCannotBypassTheLock(t *testing.T) {
 	}
 }
 
-// The license gate: with the proxy plane disabled, game names resolve direct
+// The proxy gate: with the proxy plane disabled, game names resolve direct
 // (real upstream answers) and custom records for proxy-plane names are
 // suppressed; re-enabling restores the operator's configuration untouched.
 func TestProxyGateFallsBackToDirect(t *testing.T) {
@@ -148,7 +148,7 @@ func TestProxyGateFallsBackToDirect(t *testing.T) {
 		t.Fatal("ProxyEnabled() = true after SetProxyEnabled(false)")
 	}
 	if rule := mustMatch(t, m, "riotgames.com", ActionDirect); rule == "Direct" {
-		t.Error("license-gated verdict carries the plain Direct label; the log must say why")
+		t.Error("proxy-gated verdict carries the plain Direct label; the log must say why")
 	}
 	mustMatchClient(t, m, "auth.riotgames.com", []string{"enable_riot"}, ActionDirect)
 	if _, ok := m.GetCustomRecord("auth.riotgames.com"); ok {
@@ -159,7 +159,7 @@ func TestProxyGateFallsBackToDirect(t *testing.T) {
 	}
 	// Rule toggles are not the gate's business.
 	if !m.IsRuleEnabled("enable_riot") {
-		t.Error("closing the license gate rewrote the operator's rule toggles")
+		t.Error("closing the proxy gate rewrote the operator's rule toggles")
 	}
 
 	m.SetProxyEnabled(true)

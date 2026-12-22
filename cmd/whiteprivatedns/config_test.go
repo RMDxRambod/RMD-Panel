@@ -331,16 +331,16 @@ func TestConfigNilTargetsAreRejected(t *testing.T) {
 	}
 }
 
-// TestConfigLegacyLicenseBlockIgnored: an old install's config.json may
-// still carry a license block with server_url/public_key. The new binary
+// TestConfigRetiredBlockIgnored: an old install's config.json may
+// still carry a retired block with server_url/public_key. The new binary
 // embeds both values, so the block must be ignored without breaking the
 // rest of the config (the installer also migrates it out on update).
-func TestConfigLegacyLicenseBlockIgnored(t *testing.T) {
+func TestConfigRetiredBlockIgnored(t *testing.T) {
 	server, dns, sni, tls := defaults()
 	path := writeConfig(t, `{
 		"server": {"web_port": 8444},
 		"tls": {"domain": "panel.example.com"},
-		"license": {
+		"retired_model": {
 			"public_key": "attacker-controlled-key",
 			"server_url": "https://evil.example.com"
 		}

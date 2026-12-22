@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_license_server import Client, login, make_client  # noqa: E402
+from test_panel_host import Client, login, make_client  # noqa: E402
 
 
 class ResellerSettingsSectionsTest(unittest.TestCase):

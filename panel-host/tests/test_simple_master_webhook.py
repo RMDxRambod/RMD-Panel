@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
-from test_license_server import login, make_client  # noqa: E402
+from test_panel_host import login, make_client  # noqa: E402
 
 TOKEN = "123456789:AAEtest-token-value-for-tests-only-1234"
 TOKEN2 = "987654321:AAEsecond-test-token-value-for-tests-5678"
@@ -59,11 +59,10 @@ class SimpleMasterWebhookTest(unittest.TestCase):
         for label in ("داشبورد", "نودها", "کاربران", "نماینده‌ها",
                       "فروش DNS", "تنظیمات"):
             self.assertIn(label, resp["body"])
-        self.assertNotIn("لایسنس", resp["body"])
-        self.assertNotIn("/admin/licenses", resp["body"])
+        self.assertNotIn("/admin/retired-model", resp["body"])
         self.assertNotIn("/admin/orders", resp["body"])
         self.assertIn('action="/admin/users"', resp["body"])
-        for path in ("/admin/licenses", "/admin/licenses/new",
+        for path in ("/admin/retired-model", "/admin/retired-model/new",
                      "/admin/orders"):
             self.assertEqual(self.client.get(path)["status"], 404)
         for tab, label in (("general", "عمومی"), ("bot", "ربات فروش"),
@@ -71,7 +70,6 @@ class SimpleMasterWebhookTest(unittest.TestCase):
             resp = self.client.get("/admin/settings?tab=" + tab)
             self.assertEqual(resp["status"], 200)
             self.assertIn(label, resp["body"])
-            self.assertNotIn("لایسنس", resp["body"])
             self.assertNotIn("Cron Jobs", resp["body"])
 
     def test_save_bot_registers_webhook_and_start_works(self):
@@ -136,7 +134,7 @@ class SimpleMasterWebhookTest(unittest.TestCase):
         self.assertEqual(self.setting("bot_webhook_secret_hash"), "")
 
     def test_existing_saved_token_auto_connects_on_panel_open(self):
-        app_obj = master.LicenseApp(master.load_config(
+        app_obj = master.PanelApp(master.load_config(
             {"db_path": self.client.db_path}))
         conn = app_obj.db()
         try:

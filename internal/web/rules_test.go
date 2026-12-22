@@ -96,7 +96,7 @@ func TestConfigRulesPartialSaveKeepsCustomLists(t *testing.T) {
 
 	rules := rulesFromConfig(t, h, tok)
 	// custom_blocked/custom_direct survive a preset-only save;
-	// custom_proxied/custom_records are locked empty on licensed plans.
+	// custom_proxied/custom_records are locked empty on the gaming plan.
 	for key, want := range map[string]string{
 		"custom_blocked": "ads.example.com",
 		"custom_direct":  "intranet.example.test",

@@ -51,7 +51,7 @@
 | **[docs/TUTORIAL.fa.md](docs/TUTORIAL.fa.md)** | آموزش گام‌به‌گام و کامل: از خرید سرور تا اضافه‌کردن کلاینت و دامنهٔ کاستوم برای پورتال مشترکین. **بهترین نقطهٔ شروع.** |
 | **[docs/DASHBOARD_GUIDE.fa.md](docs/DASHBOARD_GUIDE.fa.md)** | راهنمای تمام بخش‌های پنل، معنی فیلدها و مقادیر پیشنهادی؛ به‌ویژه Active relay IPv4 و Public DoH URL. |
 | **[docs/ARCHITECTURE-FA.md](docs/ARCHITECTURE-FA.md)** | معماری و تحویل RMD PANEL: پنل واحد، نودها، نماینده‌ها و ربات‌های فروش. |
-| **[license-server/README.fa.md](license-server/README.fa.md)** | نصب پنل واحد روی cPanel و راه‌اندازی اولیه. |
+| **[panel-host/README.fa.md](panel-host/README.fa.md)** | نصب پنل واحد روی cPanel و راه‌اندازی اولیه. |
 | **[docs/RMD-NODE-INSTALLER-FA.md](docs/RMD-NODE-INSTALLER-FA.md)** | نصب نود کنار سرویس‌های دیگر. |
 
 ---
@@ -83,18 +83,18 @@
   ربات‌ها خودکار ثبت می‌شود و کرون لازم نیست.
 
 نصب پنل روی cPanel در
-[license-server/README.fa.md](license-server/README.fa.md) است و روی
+[panel-host/README.fa.md](panel-host/README.fa.md) است و روی
 VPS اوبونتو/دبیان مستقیم از گیت‌هاب نصب می‌شود:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/main/scripts/install-rmd-panel.sh -o install-rmd-panel.sh
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
 sudo bash install-rmd-panel.sh
 ```
 
 نصب نود روی سرور هم از گیت‌هاب است (کد اتصال یک‌بارمصرف را پنل می‌دهد):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/main/scripts/install-rmd-node.sh -o install-rmd-node.sh
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh -o install-rmd-node.sh
 sudo bash install-rmd-node.sh install
 ```
 

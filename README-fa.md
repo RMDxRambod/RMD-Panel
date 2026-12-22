@@ -307,7 +307,7 @@ sudo bash install-rmd-node.sh install --name node-2
 
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/main/scripts/install-rmd-panel.sh -o install-rmd-panel.sh
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
 sudo bash install-rmd-panel.sh --domain panel.example.com
 ```
 
@@ -319,10 +319,10 @@ sudo bash install-rmd-panel.sh --domain panel.example.com
 
 ### هاست cPanel
 
-`license-server-cpanel.zip` را از
+`RMD-PANEL-Host-cPanel.zip` را از
 [Releases](https://github.com/RMDxRambod/RMD-Panel/releases) بگیرید،
 بیرون از `public_html` Extract کنید و یک Python App به آن وصل کنید —
-راهنمای قدم‌به‌قدم: [license-server/README.fa.md](license-server/README.fa.md).
+راهنمای قدم‌به‌قدم: [panel-host/README.fa.md](panel-host/README.fa.md).
 
 ### ساخت از سورس
 
@@ -342,7 +342,7 @@ go build -trimpath -ldflags="-s -w" -o bin/rmd-panel ./cmd/whiteprivatedns
 
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/main/scripts/install-rmd-node.sh -o install-rmd-node.sh
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh -o install-rmd-node.sh
 
 # اول پورت‌ها را چک کنید — فقط‌خواندنی، هیچ تغییری نمی‌دهد:
 sudo bash install-rmd-node.sh preflight --name node-1
@@ -363,7 +363,7 @@ sudo bash install-rmd-node.sh install --name node-1
 ## 🔄 آپدیت
 
 - **پنل (VPS):** نصاب پنل را دوباره اجرا کنید؛ کانفیگ/داده می‌ماند، باینری قبلی نگه داشته می‌شود و آپدیت ناموفق خودکار برمی‌گردد.
-- **پنل (cPanel):** زیپ تازه `license-server-cpanel.zip` را روی پوشه اپ Extract و Python App را Restart کنید. اول بکاپ بگیرید.
+- **پنل (cPanel):** زیپ تازه `RMD-PANEL-Host-cPanel.zip` را روی پوشه اپ Extract و Python App را Restart کنید. اول بکاپ بگیرید.
 - **نودها:** آپدیت از پنل مرحله‌ای با checksum + بررسی سلامت + برگشت خودکار اعمال می‌شود؛ دستی هم با `install-rmd-node.sh update --name <name>`.
 - باینری و checksum: [GitHub Releases](https://github.com/RMDxRambod/RMD-Panel/releases).
 
@@ -442,11 +442,6 @@ sudo bash install-rmd-node.sh install --name node-1
 بله — تم‌ها ← «وارد کردن تم صفحه اشتراک»: آپلود HTML/ZIP یا لینک GitHub، پیش‌نمایش و فعال‌سازی برای کل پنل یا یک نماینده. جاوااسکریپت واردشده اجرا نمی‌شود.
 </details>
 
-<details>
-<summary><b>کلید لایسنس یا فعال‌سازی دارد؟</b></summary>
-
-نه. اوپن‌سورس است (AGPL-3.0): پنل را نصب کنید، نود وصل کنید و اگر خواستید بفروشید. هیچ‌کس نصب شما را قفل نمی‌کند.
-</details>
 
 <details>
 <summary><b>صفحه اشتراک به خریدار چه نشان می‌دهد؟</b></summary>
@@ -463,11 +458,11 @@ Issue و Pull Request خوش‌آمد است:
 
 - متن‌های فارسی/انگلیسی را همگام نگه دارید و RTL/LTR را در عرض‌های 320/360/390/430 تست کنید.
 - هیچ secret، دامنه واقعی، توکن یا chat_id کامیت نکنید — از placeholder مثل `example.com` استفاده کنید.
-- قبل از PR تست‌های پنل (`python3 -m unittest discover -s license-server/tests`) و نصاب‌ها را اجرا کنید.
+- قبل از PR تست‌های پنل (`python3 -m unittest discover -s panel-host/tests`) و نصاب‌ها را اجرا کنید.
 - [CONTRIBUTING.md](CONTRIBUTING.md) و اسناد معماری:
   [docs/ARCHITECTURE-FA.md](docs/ARCHITECTURE-FA.md) ·
   [docs/RMD-NODE-INSTALLER-FA.md](docs/RMD-NODE-INSTALLER-FA.md) ·
-  [license-server/README.fa.md](license-server/README.fa.md)
+  [panel-host/README.fa.md](panel-host/README.fa.md)
 
 ---
 
@@ -490,7 +485,7 @@ TSbcBbpcTiHtXUKNifQZf3e6Mua5dT2Tvm
 [AGPL-3.0](LICENSE). اگر نسخه تغییریافته را به‌صورت سرویس شبکه‌ای اجرا
 می‌کنید، AGPL می‌خواهد سورسش را به کاربرانتان عرضه کنید. دارایی‌های شخص
 ثالث لایسنس خودشان را دارند (مثلاً وزیرمتن —
-`license-server/assets/LICENSE-Vazirmatn.txt`).
+`panel-host/assets/LICENSE-Vazirmatn.txt`).
 
 <p align="center">
   <sub>ساخته‌شده برای اپراتوری که یک پنل، محدودیت صادقانه و فروشگاهی می‌خواهد که خودش بچرخد. 🎮</sub>

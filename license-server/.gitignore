@@ -1,9 +1,0 @@
-# Never commit the license database or private keys.
-*.db
-*.db-wal
-*.db-shm
-data/
-license-data/
-*.key
-private*.txt
-__pycache__/

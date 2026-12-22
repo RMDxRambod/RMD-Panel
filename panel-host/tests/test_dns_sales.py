@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
 import dns_sales  # noqa: E402
-from test_license_server import (  # noqa: E402
+from test_panel_host import (  # noqa: E402
     FakeTelegramTransport, login, make_client)
 
 CARD = "6037991234567890"
@@ -51,20 +51,18 @@ class DnsSalesTest(unittest.TestCase):
         login(self.client)
         self.app = self.client.app_obj if hasattr(
             self.client, "app_obj") else None
-        # make_client stores the WSGI app; rebuild a LicenseApp on
+        # make_client stores the WSGI app; rebuild a PanelApp on
         # the same DB for direct engine calls.
-        self.license_app = master.LicenseApp(
+        self.panel_app = master.PanelApp(
             master.load_config({
                 "db_path": self.client.db_path,
                 "now_fn": lambda: self.clock[0],
                 "telegram_transport": self.transport,
-                "private_key_b64": __import__("base64").b64encode(
-                    bytes(range(32))).decode(),
             }))
         self.seed_node()
 
     def conn(self):
-        return self.license_app.db()
+        return self.panel_app.db()
 
     def db(self, sql, params=()):
         conn = sqlite3.connect(self.client.db_path)
@@ -135,7 +133,7 @@ class DnsSalesTest(unittest.TestCase):
         master.set_setting(conn, "bot_enabled", "1")
         master.set_setting(conn, "bot_token_enc",
                            master.encrypt_secret(
-                               self.license_app, "123:main-token"))
+                               self.panel_app, "123:main-token"))
         master.set_setting(conn, "bot_manager_chat_id", "999")
         conn.commit()
         conn.close()
@@ -146,7 +144,7 @@ class DnsSalesTest(unittest.TestCase):
             "UPDATE resellers SET bot_enabled=1,bot_username='@RBot',"
             "bot_token_enc=?,bot_card_number=?,bot_card_holder='R',"
             "bot_admin_telegram_id=? WHERE id=?",
-            (master.encrypt_secret(self.license_app, "456:res-token"),
+            (master.encrypt_secret(self.panel_app, "456:res-token"),
              CARD, admin_id, rid))
         conn.commit()
         conn.close()
@@ -159,7 +157,7 @@ class DnsSalesTest(unittest.TestCase):
     def test_main_dns_buy_approve_deliver_and_renew(self):
         self.enable_main_sales()
         offer_id = self.add_offer("main")
-        bot = dns_sales.DnsSalesBot(self.license_app, "main",
+        bot = dns_sales.DnsSalesBot(self.panel_app, "main",
                                     transport=self.transport)
         self.assertTrue(bot.process_update(msg(111, "/start")))
         self.assertTrue(bot.process_update(
@@ -240,7 +238,7 @@ class DnsSalesTest(unittest.TestCase):
     def test_renew_callback_within_telegram_limit_and_snapshot(self):
         self.enable_main_sales()
         offer_id = self.add_offer("main")
-        bot = dns_sales.DnsSalesBot(self.license_app, "main",
+        bot = dns_sales.DnsSalesBot(self.panel_app, "main",
                                     transport=self.transport)
         bot.process_update(msg(111, "/start"))
         bot.process_update(cb(111, "ds:rules:accept"))
@@ -272,7 +270,7 @@ class DnsSalesTest(unittest.TestCase):
     def test_reject_and_resend_receipt(self):
         self.enable_main_sales()
         offer_id = self.add_offer("main")
-        bot = dns_sales.DnsSalesBot(self.license_app, "main",
+        bot = dns_sales.DnsSalesBot(self.panel_app, "main",
                                     transport=self.transport)
         bot.process_update(cb(111, "ds:rules:accept"))
         bot.process_update(cb(111, "ds:offer:" + offer_id))
@@ -295,7 +293,7 @@ class DnsSalesTest(unittest.TestCase):
         self.enable_main_sales()
         offer_id = self.add_offer("main", kind="reseller",
                                   max_users=20, cap_gb=500)
-        bot = dns_sales.DnsSalesBot(self.license_app, "main",
+        bot = dns_sales.DnsSalesBot(self.panel_app, "main",
                                     transport=self.transport)
         bot.process_update(cb(222, "ds:rules:accept"))
         bot.process_update(cb(222, "ds:offer:" + offer_id))
@@ -324,7 +322,7 @@ class DnsSalesTest(unittest.TestCase):
         master.set_setting(conn, "dns_sales_trial_days", "1")
         conn.commit()
         conn.close()
-        bot = dns_sales.DnsSalesBot(self.license_app, "main",
+        bot = dns_sales.DnsSalesBot(self.panel_app, "main",
                                     transport=self.transport)
         bot.process_update(cb(333, "ds:rules:accept"))
         bot.process_update(cb(333, "ds:trial"))
@@ -336,7 +334,7 @@ class DnsSalesTest(unittest.TestCase):
         rid = self.make_reseller(max_users=1)
         self.enable_reseller_bot(rid)
         offer_id = self.add_offer(rid)
-        bot = dns_sales.DnsSalesBot(self.license_app, rid,
+        bot = dns_sales.DnsSalesBot(self.panel_app, rid,
                                     transport=self.transport)
         bot.process_update(cb(444, "ds:rules:accept"))
         bot.process_update(cb(444, "ds:offer:" + offer_id))
@@ -421,7 +419,7 @@ class DnsSalesTest(unittest.TestCase):
         conn = self.conn()
         reseller = master.get_reseller(conn, rid)
         result = dns_sales.sync_reseller_webhook(
-            self.license_app, conn, reseller,
+            self.panel_app, conn, reseller,
             transport=self.transport)
         conn.commit()
         fresh = master.get_reseller(conn, rid)
@@ -470,7 +468,7 @@ class DnsSalesTest(unittest.TestCase):
         self.add_offer("main")
         conn = self.conn()
         backup = master.build_central_backup(
-            self.license_app, conn, include_secrets=True)
+            self.panel_app, conn, include_secrets=True)
         conn.close()
         self.assertEqual(len(backup["sales_offers"]), 1)
         self.assertIn("sales_orders", backup)

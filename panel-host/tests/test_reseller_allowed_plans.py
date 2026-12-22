@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
 import dns_sales  # noqa: E402
-from test_license_server import Client, login, make_client  # noqa: E402
+from test_panel_host import Client, login, make_client  # noqa: E402
 
 
 class ResellerAllowedPlansTest(unittest.TestCase):
@@ -221,21 +221,19 @@ class ResellerAllowedPlansTest(unittest.TestCase):
                 conn, rid, "dns", enabled_only=True)],
             ["offer-legacy"])
         offer = dns_sales.get_offer(conn, "offer-legacy")
-        license_app = master.LicenseApp(master.load_config({
+        panel_app = master.PanelApp(master.load_config({
             "db_path": self.client.db_path,
             "now_fn": lambda: self.clock[0],
-            "private_key_b64": __import__("base64").b64encode(
-                bytes(range(32))).decode(),
         }))
         user = dns_sales.provision_dns(
-            license_app, conn, rid, offer, 123, now=self.clock[0])
+            panel_app, conn, rid, offer, 123, now=self.clock[0])
         self.assertEqual(user["plan"], "gaming")
         conn.execute(
             "UPDATE resellers SET bot_trial_days=1,"
             "bot_trial_plan='social' WHERE id=?", (rid,))
         conn.commit()
         trial_user = dns_sales.provision_dns(
-            license_app, conn, rid, offer, 124,
+            panel_app, conn, rid, offer, 124,
             trial_days=1, now=self.clock[0])
         self.assertEqual(trial_user["plan"], "gaming")
         conn.close()
