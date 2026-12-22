@@ -1,0 +1,440 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/httpx"
+)
+
+// The customer sales bot runs inside this binary. Telegram delivers updates
+// to a secret-gated webhook on the panel's own public origin; there is no
+// separate bot process, polling loop or cron job to install. Saving the bot
+// settings (or pressing "test connection") reconciles the webhook with
+// Telegram automatically: getMe + setWebhook when enabled, deleteWebhook
+// when disabled or when the token is cleared/replaced. The bot token and
+// the webhook secret live only in the encrypted settings bucket and are
+// never returned by an API, printed, or logged.
+
+const salesBotWebhookPath = "/telegram/sales-bot/webhook"
+
+// salesBotStateSettingKey holds the bot's runtime state (users, orders,
+// linked subscriptions, support requests, reminders) in the same encrypted
+// settings bucket, beside — never inside — the sales_bot settings record,
+// so a settings save can never clobber shop state and vice versa.
+const salesBotStateSettingKey = "sales_bot_state"
+
+const (
+	salesBotStatusConnected     = "connected"
+	salesBotStatusDisabled      = "disabled"
+	salesBotStatusError         = "error"
+	salesBotStatusNotConfigured = "not_configured"
+)
+
+// --- Telegram Bot API client -------------------------------------------------
+
+// telegramError is a sanitised Bot API failure. It never carries the bot
+// token or the request URL (which embeds the token).
+type telegramError struct {
+	msg          string
+	unauthorized bool
+}
+
+func (e *telegramError) Error() string { return e.msg }
+
+// telegramCall POSTs one Bot API method and decodes result into out (may be
+// nil). The token travels only in the request path to Telegram itself.
+func (ws *WebServer) telegramCall(ctx context.Context, token, method string, payload any, out any) error {
+	base := ws.telegramAPIBase
+	if base == "" {
+		base = "https://api.telegram.org"
+	}
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return &telegramError{msg: "could not encode telegram request"}
+		}
+		body = bytes.NewReader(raw)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
+		strings.TrimRight(base, "/")+"/bot"+token+"/"+method, body)
+	if err != nil {
+		return &telegramError{msg: "could not build telegram request"}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := ws.telegramHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		// err may embed the URL (and with it the token): never surface it.
+		return &telegramError{msg: "could not reach telegram"}
+	}
+	defer resp.Body.Close()
+	var answer struct {
+		OK          bool            `json:"ok"`
+		Result      json.RawMessage `json:"result"`
+		Description string          `json:"description"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&answer)
+	if resp.StatusCode != http.StatusOK || !answer.OK {
+		desc := scrubTelegramSecret(answer.Description, token)
+		if desc == "" {
+			desc = fmt.Sprintf("telegram answered HTTP %d", resp.StatusCode)
+		}
+		return &telegramError{
+			msg:          desc,
+			unauthorized: resp.StatusCode == http.StatusUnauthorized || strings.Contains(strings.ToLower(desc), "unauthorized"),
+		}
+	}
+	if out != nil && len(answer.Result) > 0 {
+		if err := json.Unmarshal(answer.Result, out); err != nil {
+			return &telegramError{msg: "telegram sent an unreadable answer"}
+		}
+	}
+	return nil
+}
+
+func scrubTelegramSecret(text, token string) string {
+	if token != "" {
+		text = strings.ReplaceAll(text, token, "***")
+	}
+	return strings.TrimSpace(text)
+}
+
+// friendlyTelegramError turns a Bot API failure into the bilingual message
+// stored as last_error and shown to the operator. It names the fix, never
+// the token.
+func friendlyTelegramError(err error, what string) string {
+	var te *telegramError
+	if ok := errorAsTelegram(err, &te); ok && te.unauthorized {
+		return "تلگرام توکن ربات را قبول نکرد؛ توکن را از BotFather دوباره بگیرید / Telegram rejected the bot token; get a fresh token from BotFather"
+	}
+	detail := ""
+	if err != nil {
+		detail = err.Error()
+	}
+	switch what {
+	case "webhook":
+		return "اتصال webhook ربات به تلگرام برقرار نشد (" + detail + ")؛ دامنه و HTTPS پنل را بررسی و دوباره «تست اتصال» را بزنید / Could not register the bot webhook with Telegram (" + detail + "); check the panel domain/HTTPS and run the connection test again"
+	case "delete":
+		return "ربات خاموش شد ولی حذف webhook در تلگرام ناموفق بود (" + detail + ")؛ پیام‌های ورودی نادیده گرفته می‌شوند / The bot is off but removing its Telegram webhook failed (" + detail + "); incoming updates are ignored"
+	default:
+		return "اتصال به تلگرام برقرار نشد (" + detail + ") / Could not reach Telegram (" + detail + ")"
+	}
+}
+
+func errorAsTelegram(err error, target **telegramError) bool {
+	for err != nil {
+		if te, ok := err.(*telegramError); ok {
+			*target = te
+			return true
+		}
+		type unwrapper interface{ Unwrap() error }
+		u, ok := err.(unwrapper)
+		if !ok {
+			return false
+		}
+		err = u.Unwrap()
+	}
+	return false
+}
+
+// --- webhook URL --------------------------------------------------------------
+
+// salesBotWebhookURL builds the public webhook address from the configured
+// domains only — never from a request's Host header. The subscription
+// origin wins when it names an HTTPS domain (the subscriber listener and
+// the panel listener both serve the webhook path, so a customer domain on
+// its own port still receives updates); otherwise the effective panel
+// domain on the panel port is used. Telegram requires an HTTPS domain, so
+// an IP-only or plain-HTTP panel gets a clear error instead of a webhook
+// registration that can never work.
+func (ws *WebServer) salesBotWebhookURL() (string, error) {
+	if ws.subSettings == nil || ws.subSettings.IsEnabled() {
+		if origin := ws.subscriptionOrigin(); origin != "" {
+			if u, err := url.Parse(origin); err == nil && u.Scheme == "https" && isDomainHost(u.Hostname()) {
+				return origin + salesBotWebhookPath, nil
+			}
+		}
+	}
+	if domain := ws.effectivePanelDomain(); domain != "" {
+		origin := "https://" + domain
+		if port := ws.settings.WebPort; port > 0 && port != 443 {
+			origin += ":" + strconv.Itoa(port)
+		}
+		return origin + salesBotWebhookPath, nil
+	}
+	return "", fmt.Errorf("no https panel domain is configured")
+}
+
+func isDomainHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	return strings.Contains(host, ".")
+}
+
+const salesBotNoDomainError = "برای ربات فروش اول دامنهٔ HTTPS پنل (یا دامنهٔ اشتراک) را تنظیم کنید تا webhook تلگرام وصل شود / Set an HTTPS panel (or subscription) domain first so the Telegram webhook can connect"
+
+func newSalesBotWebhookSecret() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b)
+}
+
+// --- reconciliation: settings save / test / scheduler -------------------------
+
+type salesBotReconcileMode int
+
+const (
+	reconcileOnSave salesBotReconcileMode = iota
+	reconcileOnTest
+	reconcileOnSchedule
+)
+
+// reconcileSalesBotLocked brings Telegram in line with the saved settings
+// and records username/id/status/last_error/webhook_connected on bot,
+// persisting it. The caller holds salesBotMu and has already saved bot, so
+// the webhook handler can authenticate updates the moment setWebhook lands.
+// A Telegram failure never undoes the settings save: it is reported through
+// bot.LastError (and the returned friendly string) instead.
+//
+// oldToken is the token stored before this save ("" when unchanged is not
+// distinguishable, so callers pass the previous value verbatim).
+func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken string, bot *salesBotSettings, mode salesBotReconcileMode) string {
+	// A replaced or cleared token must not keep receiving updates.
+	if oldToken != "" && oldToken != bot.Token {
+		_ = ws.telegramCall(ctx, oldToken, "deleteWebhook", map[string]any{"drop_pending_updates": false}, nil)
+	}
+	if bot.Token == "" {
+		bot.BotStatus = salesBotStatusNotConfigured
+		bot.WebhookConnected = false
+		bot.WebhookURL = ""
+		bot.LastTestOK = false
+		ws.saveSalesBot(*bot)
+		return ""
+	}
+	if !bot.Enabled {
+		bot.WebhookConnected = false
+		bot.BotStatus = salesBotStatusDisabled
+		if mode == reconcileOnSave {
+			// Turning the bot off removes its webhook with the stored
+			// token. Even if Telegram refuses, the handler drops updates
+			// while disabled, so the shop is off either way.
+			if err := ws.telegramCall(ctx, bot.Token, "deleteWebhook", map[string]any{"drop_pending_updates": false}, nil); err != nil {
+				bot.LastError = friendlyTelegramError(err, "delete")
+				bot.LastTestOK = false
+				ws.saveSalesBot(*bot)
+				return bot.LastError
+			}
+			bot.WebhookURL = ""
+			bot.LastError = ""
+			bot.LastTestOK = false
+			ws.saveSalesBot(*bot)
+			return ""
+		}
+		// Test/scheduler while disabled: verify the token only; never
+		// resurrect a webhook the operator switched off.
+		if mode == reconcileOnSchedule {
+			ws.saveSalesBot(*bot)
+			return ""
+		}
+	}
+
+	// getMe first: the username/id are worth recording even when the
+	// webhook step then fails (e.g. no HTTPS domain yet).
+	bot.LastTestAt = time.Now().Unix()
+	var me struct {
+		ID       int64  `json:"id"`
+		Username string `json:"username"`
+	}
+	if err := ws.telegramCall(ctx, bot.Token, "getMe", map[string]any{}, &me); err != nil {
+		bot.LastTestOK = false
+		bot.WebhookConnected = false
+		bot.BotStatus = salesBotStatusError
+		bot.LastError = friendlyTelegramError(err, "getme")
+		ws.saveSalesBot(*bot)
+		return bot.LastError
+	}
+	bot.BotID = me.ID
+	bot.BotUsername = me.Username
+	if !bot.Enabled { // connection test of a disabled bot
+		bot.LastTestOK = true
+		bot.LastError = ""
+		ws.saveSalesBot(*bot)
+		return ""
+	}
+
+	webhookURL, err := ws.salesBotWebhookURL()
+	if err != nil {
+		bot.LastTestOK = false
+		bot.WebhookConnected = false
+		bot.BotStatus = salesBotStatusError
+		bot.LastError = salesBotNoDomainError
+		ws.saveSalesBot(*bot)
+		return bot.LastError
+	}
+	if bot.WebhookSecret == "" {
+		bot.WebhookSecret = newSalesBotWebhookSecret()
+	}
+	// Persist the secret before Telegram can call back with it.
+	ws.saveSalesBot(*bot)
+	err = ws.telegramCall(ctx, bot.Token, "setWebhook", map[string]any{
+		"url":             webhookURL,
+		"secret_token":    bot.WebhookSecret,
+		"allowed_updates": []string{"message", "callback_query"},
+	}, nil)
+	if err != nil {
+		bot.LastTestOK = false
+		bot.WebhookConnected = false
+		bot.BotStatus = salesBotStatusError
+		bot.LastError = friendlyTelegramError(err, "webhook")
+		ws.saveSalesBot(*bot)
+		return bot.LastError
+	}
+	// Modern command menu (best effort; never blocks the connection).
+	_ = ws.telegramCall(ctx, bot.Token, "setMyCommands", map[string]any{
+		"commands": []map[string]string{
+			{"command": "start", "description": "Main menu"},
+			{"command": "buy", "description": "Buy subscription"},
+			{"command": "mysubs", "description": "My subscriptions"},
+			{"command": "myorders", "description": "My orders"},
+			{"command": "support", "description": "Support"},
+			{"command": "rules", "description": "Rules"},
+			{"command": "language", "description": "Language / زبان"},
+			{"command": "cancel", "description": "Cancel"},
+		},
+	}, nil)
+	_ = ws.telegramCall(ctx, bot.Token, "setMyCommands", map[string]any{
+		"language_code": "fa",
+		"commands": []map[string]string{
+			{"command": "start", "description": "منوی اصلی"},
+			{"command": "buy", "description": "خرید اشتراک"},
+			{"command": "mysubs", "description": "اشتراک‌های من"},
+			{"command": "myorders", "description": "سفارش‌های من"},
+			{"command": "support", "description": "پشتیبانی"},
+			{"command": "rules", "description": "قوانین"},
+			{"command": "language", "description": "زبان / Language"},
+			{"command": "cancel", "description": "لغو"},
+		},
+	}, nil)
+	bot.WebhookURL = webhookURL
+	bot.WebhookConnected = true
+	bot.BotStatus = salesBotStatusConnected
+	bot.LastTestOK = true
+	bot.LastError = ""
+	ws.saveSalesBot(*bot)
+	return ""
+}
+
+func (ws *WebServer) saveSalesBot(bot salesBotSettings) {
+	if ws.db != nil {
+		_ = ws.db.SetSetting(salesBotSettingKey, bot)
+	}
+}
+
+// --- webhook endpoint ----------------------------------------------------------
+
+// handleSalesBotWebhook is the public Telegram entry point. It is mounted
+// in BuildHandler (panel listener) and on the subscriber surface (a
+// customer subscription domain on its own port), always behind the domain
+// lock and the per-bot secret Telegram echoes in
+// X-Telegram-Bot-Api-Secret-Token, compared in constant time. Updates are
+// processed synchronously and always acknowledged once authenticated, so
+// Telegram does not redeliver (and duplicate) them; update_id dedupe in
+// the stored state covers the retries that still happen.
+func (ws *WebServer) handleSalesBotWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httpx.WriteMethodNotAllowed(w, "POST")
+		return
+	}
+	ws.salesBotMu.Lock()
+	defer ws.salesBotMu.Unlock()
+	bot := ws.loadSalesBot()
+	secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
+	if bot.WebhookSecret == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(bot.WebhookSecret)) != 1 {
+		httpx.WriteJSONError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	var update salesBotUpdate
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&update); err != nil {
+		httpx.WriteJSONError(w, http.StatusBadRequest, "invalid update")
+		return
+	}
+	if bot.Enabled && bot.Token != "" {
+		ws.processSalesBotUpdate(r.Context(), bot, update)
+	}
+	// Disabled bot: acknowledge and drop, so a webhook Telegram could not
+	// delete does not retry forever.
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+}
+
+// --- internal scheduler --------------------------------------------------------
+
+// runSalesBotScheduler is the in-binary replacement for the old cron job:
+// expiry reminders (7/3/1 days) and webhook self-healing (a domain
+// configured after the bot was enabled, or a webhook Telegram dropped,
+// reconnects without operator action). Started by Start beside the backup
+// and auto-update loops; the timed backup schedule is untouched.
+func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
+	tick := func() {
+		ws.salesBotMu.Lock()
+		defer ws.salesBotMu.Unlock()
+		bot := ws.loadSalesBot()
+		if !bot.Enabled || bot.Token == "" {
+			return
+		}
+		if !bot.WebhookConnected || bot.WebhookURL != mustSalesBotWebhookURL(ws) {
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			ws.reconcileSalesBotLocked(cctx, bot.Token, &bot, reconcileOnSchedule)
+			cancel()
+			bot = ws.loadSalesBot()
+		}
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		ws.sendSalesBotReminders(cctx, bot)
+		cancel()
+	}
+	// Catch up shortly after boot (reminders that fell due while the panel
+	// was down), then settle into a half-hour rhythm; reminder dedupe in
+	// the stored state makes every extra pass harmless.
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			tick()
+			timer.Reset(30 * time.Minute)
+		}
+	}
+}
+
+func mustSalesBotWebhookURL(ws *WebServer) string {
+	u, err := ws.salesBotWebhookURL()
+	if err != nil {
+		return ""
+	}
+	return u
+}

@@ -1,0 +1,444 @@
+// Package nodeagent is the outbound-managed node mode of the
+// WhitePrivateDns binary.
+//
+// A node process has NO management listener: it joins the panel with a
+// one-time code and then heartbeats outbound over HTTPS to the panel
+// address in its config (panel_url), receiving a versioned configuration
+// snapshot in return. The only inbound listeners are the end-user service itself on
+// the standard ports — DNS 53 (UDP+TCP), HTTP 80 and HTTPS/SNI 443, plus
+// the historical game relay ports — bound to exactly one configured IP.
+//
+// Two shapes share this runtime:
+//
+//   - dedicated: one logical node/tenant on its own IP. Several instances
+//     on one host each get their own config file, data directory, log file
+//     and bind IP.
+//   - gateway: several logical nodes/tenants share ONE IP and the standard
+//     ports. Logical nodes never bind separately; a single gateway entry
+//     routes each DNS query / SNI connection to a tenant by the client's
+//     registered source IP, disambiguated by the queried domain or
+//     SNI/Host destination when an address is registered under more than
+//     one tenant. Users, plans, usage and enable/disable are per tenant.
+package nodeagent
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Mode selects dedicated (one tenant, own IP) or gateway (many logical
+// tenants behind one shared IP/port set).
+type Mode string
+
+const (
+	ModeDedicated Mode = "dedicated"
+	ModeGateway   Mode = "gateway"
+)
+
+// Standard end-user ports. Console/router DNS settings accept an address,
+// not address:port, so a node on a random DNS port is unusable for the
+// customers it exists for; the config refuses non-standard 53/80/443
+// unless the operator explicitly marks the instance as a lab setup.
+const (
+	StandardDNSPort   = 53
+	StandardHTTPPort  = 80
+	StandardHTTPSPort = 443
+	StandardDoTPort   = 853
+	StandardDoHPort   = 8443
+)
+
+// InstanceConfig is the per-instance file the installer/operator writes.
+// It carries the panel address (panel_url, shown in the panel's join
+// instructions) but no credential: the join code arrives out of band
+// once, and the long-lived credential the join returns is stored by the
+// agent in a 0600 file inside DataDir.
+type InstanceConfig struct {
+	// InstanceID is this process's stable identity, sent at join so a
+	// retried join (response lost after the code was consumed) can be
+	// recognised server-side. Empty: generated once and persisted in
+	// DataDir/identity.json.
+	InstanceID string `json:"instance_id,omitempty"`
+	Mode       Mode   `json:"mode,omitempty"` // dedicated (default) | gateway
+	// Name is a human label reported to the panel.
+	Name string `json:"name,omitempty"`
+	// PanelURL is the base address of the RMD panel this node joins
+	// (https://…), exactly as shown in the panel's join instructions.
+	// The RMD_PANEL_URL environment variable overrides it. Required:
+	// the open-source binary embeds no panel address.
+	PanelURL string `json:"panel_url,omitempty"`
+
+	// BindIP is the single IPv4 address every end-user listener binds.
+	// Empty (the normal case) means the node detects it itself; set it
+	// only as an override on a multi-IP host to pin this instance to one
+	// address. It must be a specific address: 0.0.0.0 would collide with
+	// sibling instances and serve tenants on addresses that are not
+	// theirs.
+	BindIP string `json:"bind_ip,omitempty"`
+	// PublicIP is the address proxied DNS answers point at. Defaults to
+	// BindIP; set it when BindIP is a private NAT address.
+	PublicIP string `json:"public_ip,omitempty"`
+	// Domain is this node's/gateway's own hostname. Empty (normal) means
+	// detect the machine FQDN, and the panel may assign/confirm
+	// the domain at approval. Tenant domains arrive in the central
+	// config.
+	Domain string `json:"domain,omitempty"`
+
+	// DataDir holds the credential, identity, applied-config cache,
+	// status file and per-tenant databases. Relative paths resolve
+	// against the config file's directory. Default: <configdir>/data.
+	DataDir string `json:"data_dir,omitempty"`
+	// LogFile receives the process log (also mirrored to stderr).
+	// Default: <data_dir>/node.log.
+	LogFile string `json:"log_file,omitempty"`
+	// CredentialFile overrides where the join credential is stored.
+	// Default: <data_dir>/node-credential.json (0600).
+	CredentialFile string `json:"credential_file,omitempty"`
+
+	DNSPort   int `json:"dns_port,omitempty"`   // default 53
+	HTTPPort  int `json:"http_port,omitempty"`  // default 80
+	HTTPSPort int `json:"https_port,omitempty"` // default 443
+	// Game relay ports; 0 in the file means "use the historical
+	// default", a negative value disables that listener.
+	GameChatTLSPort  int `json:"game_chat_tls_port,omitempty"`  // default 5223
+	GameChatXMPPPort int `json:"game_chat_xmpp_port,omitempty"` // default 5222
+	RiotRTMPort      int `json:"riot_rtm_port,omitempty"`       // default 2099
+	RiotPatcherPort  int `json:"riot_patcher_port,omitempty"`   // default 8393
+
+	// AllowNonstandardPorts permits dns/http/https ports other than
+	// 53/80/443. Lab/testing only: end-user devices and routers cannot
+	// be pointed at a non-standard DNS port.
+	AllowNonstandardPorts bool `json:"allow_nonstandard_ports,omitempty"`
+
+	Upstreams []string `json:"upstreams,omitempty"`
+
+	// HeartbeatIntervalSec is the outbound heartbeat cadence. The
+	// central response may suggest a different value; both are clamped
+	// to [5, 300] seconds. Default 30.
+	HeartbeatIntervalSec int `json:"heartbeat_interval_sec,omitempty"`
+
+	// CacheSize is the per-tenant DNS cache capacity. Default 20000
+	// dedicated, 5000 per tenant in gateway mode.
+	CacheSize int `json:"cache_size,omitempty"`
+	// RateLimitQPS is the per-source DNS query cap per tenant.
+	// 0 in the file = default 200; negative disables limiting.
+	RateLimitQPS int `json:"rate_limit_qps,omitempty"`
+
+	// TLS optionally enables DoT (853) and DoH (8443) on BindIP with a
+	// certificate for Domain. In gateway mode this is one gateway
+	// certificate for all tenants (routing stays by source IP);
+	// per-tenant DoT hostnames are not part of this MVP.
+	TLS *TLSConfig `json:"tls,omitempty"`
+
+	// configDir is where the file was loaded from (path resolution).
+	configDir string
+	// configPath is the file itself.
+	configPath string
+}
+
+type TLSConfig struct {
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
+	DoTPort  int    `json:"dot_port,omitempty"` // default 853
+	DoHPort  int    `json:"doh_port,omitempty"` // default 8443
+}
+
+var instanceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// LoadInstanceConfig reads and validates one instance config file,
+// applying defaults and resolving relative paths against the file's
+// directory so several instances can sit side by side.
+func LoadInstanceConfig(path string) (*InstanceConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read node config: %w", err)
+	}
+	var cfg InstanceConfig
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("parse node config %s: %w", path, err)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	cfg.configPath = abs
+	cfg.configDir = filepath.Dir(abs)
+	if err := cfg.applyDefaultsAndValidate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *InstanceConfig) resolve(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(c.configDir, p)
+}
+
+func (c *InstanceConfig) applyDefaultsAndValidate() error {
+	if env := strings.TrimSpace(os.Getenv("RMD_PANEL_URL")); env != "" {
+		c.PanelURL = env
+	}
+	c.PanelURL = strings.TrimSuffix(strings.TrimSpace(c.PanelURL), "/")
+	if c.Mode == "" {
+		c.Mode = ModeDedicated
+	}
+	if c.Mode != ModeDedicated && c.Mode != ModeGateway {
+		return fmt.Errorf("node config: mode %q is not %q or %q", c.Mode, ModeDedicated, ModeGateway)
+	}
+	if c.InstanceID != "" && !instanceIDPattern.MatchString(c.InstanceID) {
+		return fmt.Errorf("node config: instance_id %q must match %s", c.InstanceID, instanceIDPattern)
+	}
+	if strings.TrimSpace(c.BindIP) == "" {
+		detected, err := detectBindIP()
+		if err != nil {
+			return err
+		}
+		c.BindIP = detected
+	}
+	bind := net.ParseIP(strings.TrimSpace(c.BindIP))
+	if bind == nil || bind.To4() == nil {
+		return fmt.Errorf("node config: bind_ip %q must be a specific IPv4 address (the DNS/SNI core answers with IPv4; IPv6-only nodes are not supported yet)", c.BindIP)
+	}
+	if bind.IsUnspecified() {
+		return fmt.Errorf("node config: bind_ip must be one specific address, not %s — sibling instances on this host would collide and tenants would be served on addresses that are not theirs", c.BindIP)
+	}
+	c.BindIP = bind.String()
+	if strings.TrimSpace(c.PublicIP) == "" {
+		c.PublicIP = c.BindIP
+	}
+	pub := net.ParseIP(strings.TrimSpace(c.PublicIP))
+	if pub == nil || pub.To4() == nil || pub.IsUnspecified() {
+		return fmt.Errorf("node config: public_ip %q must be a specific IPv4 address", c.PublicIP)
+	}
+	c.PublicIP = pub.String()
+	c.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Domain), "."))
+	if c.Domain == "" {
+		c.Domain = detectHostname()
+	}
+
+	if c.DNSPort == 0 {
+		c.DNSPort = StandardDNSPort
+	}
+	if c.HTTPPort == 0 {
+		c.HTTPPort = StandardHTTPPort
+	}
+	if c.HTTPSPort == 0 {
+		c.HTTPSPort = StandardHTTPSPort
+	}
+	for name, p := range map[string]int{"dns_port": c.DNSPort, "http_port": c.HTTPPort, "https_port": c.HTTPSPort} {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("node config: %s %d is not a valid port", name, p)
+		}
+	}
+	if !c.AllowNonstandardPorts &&
+		(c.DNSPort != StandardDNSPort || c.HTTPPort != StandardHTTPPort || c.HTTPSPort != StandardHTTPSPort) {
+		return fmt.Errorf("node config: end-user ports must be the standard DNS %d, HTTP %d, HTTPS %d (got %d/%d/%d) — routers and consoles cannot use a random DNS port; set allow_nonstandard_ports only for a lab setup",
+			StandardDNSPort, StandardHTTPPort, StandardHTTPSPort, c.DNSPort, c.HTTPPort, c.HTTPSPort)
+	}
+	gamePorts := []struct {
+		name string
+		dst  *int
+		def  int
+	}{
+		{"game_chat_tls_port", &c.GameChatTLSPort, 5223},
+		{"game_chat_xmpp_port", &c.GameChatXMPPPort, 5222},
+		{"riot_rtm_port", &c.RiotRTMPort, 2099},
+		{"riot_patcher_port", &c.RiotPatcherPort, 8393},
+	}
+	for _, gp := range gamePorts {
+		if *gp.dst == 0 {
+			*gp.dst = gp.def
+		}
+		if *gp.dst < 0 {
+			*gp.dst = 0 // explicitly disabled
+		}
+		if *gp.dst > 65535 {
+			return fmt.Errorf("node config: %s %d is not a valid port", gp.name, *gp.dst)
+		}
+	}
+	// No two TCP listeners may claim the same port on the bind IP; DNS
+	// TCP shares its port number with DNS UDP only.
+	tcpPorts := map[int]string{}
+	for name, p := range map[string]int{
+		"dns_port (TCP)": c.DNSPort, "http_port": c.HTTPPort, "https_port": c.HTTPSPort,
+		"game_chat_tls_port": c.GameChatTLSPort, "game_chat_xmpp_port": c.GameChatXMPPPort,
+		"riot_rtm_port": c.RiotRTMPort, "riot_patcher_port": c.RiotPatcherPort,
+	} {
+		if p == 0 {
+			continue
+		}
+		if other, dup := tcpPorts[p]; dup {
+			return fmt.Errorf("node config: %s and %s both claim TCP %s:%d", other, name, c.BindIP, p)
+		}
+		tcpPorts[p] = name
+	}
+
+	if c.TLS != nil {
+		if c.TLS.CertFile == "" || c.TLS.KeyFile == "" {
+			return fmt.Errorf("node config: tls.cert_file and tls.key_file are both required when tls is set")
+		}
+		c.TLS.CertFile = c.resolve(c.TLS.CertFile)
+		c.TLS.KeyFile = c.resolve(c.TLS.KeyFile)
+		if c.TLS.DoTPort == 0 {
+			c.TLS.DoTPort = StandardDoTPort
+		}
+		if c.TLS.DoHPort == 0 {
+			c.TLS.DoHPort = StandardDoHPort
+		}
+		if !c.AllowNonstandardPorts && (c.TLS.DoTPort != StandardDoTPort || c.TLS.DoHPort != StandardDoHPort) {
+			return fmt.Errorf("node config: DoT/DoH ports must be the standard %d/%d (got %d/%d); set allow_nonstandard_ports only for a lab setup",
+				StandardDoTPort, StandardDoHPort, c.TLS.DoTPort, c.TLS.DoHPort)
+		}
+		for name, p := range map[string]int{"tls.dot_port": c.TLS.DoTPort, "tls.doh_port": c.TLS.DoHPort} {
+			if p < 1 || p > 65535 {
+				return fmt.Errorf("node config: %s %d is not a valid port", name, p)
+			}
+			if other, dup := tcpPorts[p]; dup {
+				return fmt.Errorf("node config: %s and %s both claim TCP %s:%d", other, name, c.BindIP, p)
+			}
+			tcpPorts[p] = name
+		}
+	}
+
+	if len(c.Upstreams) == 0 {
+		c.Upstreams = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53", "1.0.0.1:53"}
+	}
+	for _, u := range c.Upstreams {
+		host, port, err := net.SplitHostPort(strings.TrimSpace(u))
+		if err != nil || host == "" || port == "" {
+			return fmt.Errorf("node config: upstream %q must be host:port", u)
+		}
+	}
+	if c.HeartbeatIntervalSec == 0 {
+		c.HeartbeatIntervalSec = 30
+	}
+	c.HeartbeatIntervalSec = clampHeartbeatSec(c.HeartbeatIntervalSec)
+	if c.CacheSize == 0 {
+		if c.Mode == ModeGateway {
+			c.CacheSize = 5000
+		} else {
+			c.CacheSize = 20000
+		}
+	}
+	if c.CacheSize < 0 {
+		return fmt.Errorf("node config: cache_size must not be negative")
+	}
+	if c.RateLimitQPS == 0 {
+		c.RateLimitQPS = 200
+	}
+
+	if c.DataDir == "" {
+		c.DataDir = filepath.Join(c.configDir, "data")
+	} else {
+		c.DataDir = c.resolve(c.DataDir)
+	}
+	if c.LogFile == "" {
+		c.LogFile = filepath.Join(c.DataDir, "node.log")
+	} else {
+		c.LogFile = c.resolve(c.LogFile)
+	}
+	if c.CredentialFile == "" {
+		c.CredentialFile = filepath.Join(c.DataDir, "node-credential.json")
+	} else {
+		c.CredentialFile = c.resolve(c.CredentialFile)
+	}
+	return nil
+}
+
+func clampHeartbeatSec(sec int) int {
+	if sec < 5 {
+		return 5
+	}
+	if sec > 300 {
+		return 300
+	}
+	return sec
+}
+
+// HeartbeatInterval is the configured cadence as a duration.
+func (c *InstanceConfig) HeartbeatInterval() time.Duration {
+	return time.Duration(c.HeartbeatIntervalSec) * time.Second
+}
+
+// BindSpec is one socket the instance will own.
+type BindSpec struct {
+	Network string // "udp" | "tcp"
+	Addr    string // ip:port
+	What    string // human label for errors
+}
+
+// BindSpecs lists every inbound socket, all on BindIP and nothing else.
+// Management has no entry here by design: it is outbound only.
+func (c *InstanceConfig) BindSpecs() []BindSpec {
+	specs := []BindSpec{
+		{"udp", net.JoinHostPort(c.BindIP, itoa(c.DNSPort)), "DNS UDP"},
+		{"tcp", net.JoinHostPort(c.BindIP, itoa(c.DNSPort)), "DNS TCP"},
+		{"tcp", net.JoinHostPort(c.BindIP, itoa(c.HTTPPort)), "HTTP/SNI"},
+		{"tcp", net.JoinHostPort(c.BindIP, itoa(c.HTTPSPort)), "HTTPS/SNI"},
+	}
+	for _, gp := range []struct {
+		port int
+		what string
+	}{
+		{c.GameChatTLSPort, "game chat TLS"},
+		{c.GameChatXMPPPort, "game chat XMPP"},
+		{c.RiotRTMPort, "Riot RTM"},
+		{c.RiotPatcherPort, "Riot patcher"},
+	} {
+		if gp.port > 0 {
+			specs = append(specs, BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(gp.port)), gp.what})
+		}
+	}
+	if c.TLS != nil {
+		specs = append(specs,
+			BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(c.TLS.DoTPort)), "DoT"},
+			BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(c.TLS.DoHPort)), "DoH"},
+		)
+	}
+	return specs
+}
+
+func itoa(n int) string { return fmt.Sprintf("%d", n) }
+
+// PreflightBinds proves every configured socket can be bound on BindIP
+// right now, before the agent joins, heartbeats or announces itself.
+// The probe sockets are closed again; the real listeners re-bind under
+// StartStrict, which reports the same class of error if a race is lost
+// between probe and start. A conflict — another instance or service on
+// the same IP/port — is a clear startup error, never a half-started node.
+func (c *InstanceConfig) PreflightBinds() error {
+	var closers []func() error
+	closeAll := func() {
+		for _, fn := range closers {
+			_ = fn()
+		}
+	}
+	for _, spec := range c.BindSpecs() {
+		if spec.Network == "udp" {
+			pc, err := net.ListenPacket("udp", spec.Addr)
+			if err != nil {
+				closeAll()
+				return fmt.Errorf("bind conflict: cannot bind %s %s: %w (another instance or service already owns this IP/port; logical gateway tenants must share one gateway process, not bind separately)", spec.What, spec.Addr, err)
+			}
+			closers = append(closers, pc.Close)
+			continue
+		}
+		ln, err := net.Listen("tcp", spec.Addr)
+		if err != nil {
+			closeAll()
+			return fmt.Errorf("bind conflict: cannot bind %s %s: %w (another instance or service already owns this IP/port; logical gateway tenants must share one gateway process, not bind separately)", spec.What, spec.Addr, err)
+		}
+		closers = append(closers, ln.Close)
+	}
+	closeAll()
+	return nil
+}

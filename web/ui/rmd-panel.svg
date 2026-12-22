@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 128" role="img" aria-labelledby="rmdTitle rmdDesc">
+  <title id="rmdTitle">RMD PANEL</title>
+  <desc id="rmdDesc">Angular neon R inside a shield with an orbit ring, on black.</desc>
+  <defs>
+    <linearGradient id="rmdGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset=".52" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#e879f9"/>
+    </linearGradient>
+  </defs>
+  <!-- Mark -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#050810" stroke="url(#rmdGrad)" stroke-opacity=".55" stroke-width="2"/>
+  <ellipse cx="64" cy="64" rx="52" ry="20" fill="none" stroke="url(#rmdGrad)" stroke-width="3" opacity=".85" transform="rotate(-24 64 64)"/>
+  <path d="M64 18 L98 32 V60 C98 84 84 100 64 110 C44 100 30 84 30 60 V32 Z" fill="#0a1020" fill-opacity=".88" stroke="url(#rmdGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <path d="M49 88 V42 H68 L79 53.5 L68 65 H49 M64 65 L81 88" fill="none" stroke="url(#rmdGrad)" stroke-width="8.5" stroke-linecap="square" stroke-linejoin="miter"/>
+  <circle cx="88" cy="36" r="5" fill="#22d3ee"/>
+  <circle cx="88" cy="36" r="2" fill="#ffffff"/>
+  <!-- Wordmark -->
+  <text x="148" y="72" font-family="Arial, Helvetica, sans-serif" font-size="43" font-weight="800" letter-spacing="2"><tspan fill="#f8fafc">RMD </tspan><tspan fill="url(#rmdGrad)">PANEL</tspan></text>
+  <rect x="150" y="88" width="176" height="4" rx="2" fill="url(#rmdGrad)"/>
+</svg>

@@ -1,0 +1,60 @@
+// Mobile responsive regression tests for the customer (RMD) panel.
+// Pins the CSS/template contract that keeps 320-430px layouts inside
+// the viewport in RTL and LTR. Visual audit (Playwright, widths
+// 320/360/390/430, fa+en, mocked API) is run manually.
+//
+// Run: node --test tests/responsive-css.test.mjs
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const read = (p) => readFileSync(join(root, p), 'utf8')
+const css = read('src/styles.css')
+const layout = read('src/layout/AppLayout.tsx')
+const admins = read('src/pages/settings/panelSections/AdminsSection.tsx')
+const clients = read('src/pages/Clients.tsx')
+
+test('no horizontal page scroll, sticky header preserved', () => {
+  assert.match(css, /overflow-x:\s*clip/)
+})
+
+test('svg icons are not stretched by max-width', () => {
+  // max-width:100% on svg blew antd InputNumber stepper icons up to
+  // 760px wide; icons are sized by font/CSS instead.
+  assert.doesNotMatch(css, /img,\s*svg,/)
+})
+
+test('topbar search fits on mobile next to language and profile', () => {
+  // Search must render on mobile too (not hidden behind !mobile) and
+  // be allowed to shrink instead of pushing actions off-screen.
+  assert.doesNotMatch(layout, /\{!mobile && \(\s*<Input/)
+  assert.match(layout, /flex: '1 1 auto', minWidth: 0/)
+  assert.match(css, /\.ant-layout-header \.ant-input-affix-wrapper \{[^}]*min-width: 0/)
+})
+
+test('modals and dropdowns stay inside the viewport', () => {
+  assert.match(css, /\.ant-modal \{\s*max-width: calc\(100vw - 24px\)/)
+  assert.match(css, /max-height: calc\(100dvh - 32px\)/)
+  assert.match(css, /\.ant-dropdown \.ant-dropdown-menu \{\s*max-width: calc\(100vw - 24px\)/)
+  assert.match(css, /\.ant-drawer-content-wrapper \{\s*max-width: 88vw/)
+})
+
+test('tables fit instead of scrolling sideways', () => {
+  assert.match(css, /\.ant-table-wrapper \.ant-table-cell \{\s*overflow-wrap: anywhere/)
+  assert.match(css, /@media \(max-width: 767px\)/)
+  // Staff-accounts table uses fixed layout with mobile column widths
+  // (scroll={{x:true}} forced a 314px table into a 266px card).
+  assert.match(admins, /tableLayout="fixed"/)
+  assert.doesNotMatch(admins, /scroll=\{\{ x: true \}\}/)
+})
+
+test('clients filter row wraps full-width on mobile', () => {
+  assert.match(clients, /flex: mobile \? '1 1 150px'/)
+})
+
+test('form text is 16px on mobile (no iOS focus zoom)', () => {
+  assert.match(css, /textarea\.ant-input \{\s*font-size: 16px/)
+})

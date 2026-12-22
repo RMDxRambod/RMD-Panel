@@ -1,0 +1,627 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# RMD PANEL — نصب یک‌خطی پنل واحد روی اوبونتو/دبیان
+#
+# RMD PANEL یک پنل واحد اوپن‌سورس (AGPL-3.0) شبیه پاسارگارد است:
+# مدیر آن را روی سرور/هاست خودش نصب می‌کند و از همان‌جا کاربران،
+# نماینده‌ها و نودها (نود مستر یا نود خود نماینده) و ربات‌های فروش
+# اشتراک DNS و حساب نمایندگی را مدیریت می‌کند. هیچ کلید فعال‌سازی،
+# قفل دامنه/IP یا پنل جداگانه‌ای وجود ندارد؛ نصب یعنی دانلود باینری
+# انتشار عمومی، بررسی checksum و ساخت سرویس systemd.
+#
+# تنظیمات انتشار داخل اسکریپت ثبت شده‌اند: آدرس دانلود باینری از
+# GitHub Releases و checksum اجباری جداگانه برای amd64/arm64. هیچ
+# آرگومان یا متغیر محیطی منبع دانلود یا checksum را عوض نمی‌کند.
+# (نام مالک مخزن در آدرس انتشار هنگام انتشار رسمی جایگزین می‌شود.)
+#
+# حداقل سرور پیشنهادی (پیشنهاد است، نه تضمین ظرفیت؛ ظرفیت به ترافیک بستگی دارد):
+#   شروع و تست:        2 vCPU ، 2GB RAM ، 20GB SSD ، حداقل 1TB ترافیک ماهانه
+#   فروش جدی:          4 vCPU ، 4 تا 8GB RAM ، 40 تا 80GB NVMe ، 4TB+ ترافیک ماهانه
+#   هر دو: اوبونتو 20.04+ یا دبیان 11+ ، amd64/arm64 ، پورت شبکهٔ 1Gbps (اشتراکی هم کافی است)
+#
+# آپدیت با اجرای دوبارهٔ همین دستور انجام می‌شود و به هیچ فعال‌سازی‌ای
+# وابسته نیست. قبل از جایگزینی باینری، از کانفیگ/داده بکاپ گرفته و
+# نسخهٔ قبلی نگه داشته می‌شود؛ اگر نسخهٔ جدید بالا نیاید، نصب‌کننده
+# خودش به نسخهٔ قبلی برمی‌گردد (rollback).
+# انتقال به سرور جدید: اول بکاپ رمزگذاری‌شده بگیرید، روی سرور جدید
+# همین نصب‌کننده را اجرا کنید و بکاپ را برگردانید؛ قفلی برای بازکردن
+# وجود ندارد.
+# ==============================================================================
+
+set -Eeuo pipefail
+umask 077
+
+# ------------------------------------------------------------------------------
+# تنظیمات انتشار نهایی.
+# {arch} در آدرس با amd64 یا arm64 جایگزین می‌شود.
+# ------------------------------------------------------------------------------
+RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
+RELEASE_SHA256_AMD64="1cabf287e29364e0ce78352e7b3099ae111121fedf9b470e4644c9acfeb1c452"
+RELEASE_SHA256_ARM64="95dec9042b0c8204040c4f8d2b3bd647f49a6e7b12640a682e11c06508b8fff9"
+
+INSTALL_DIR="/opt/rmd-panel"
+ENV_DIR="/etc/rmd-panel"
+ENV_FILE="${ENV_DIR}/rmd-panel.env"
+SERVICE_NAME="rmd-panel"
+SERVICE_USER="rmd-panel"
+UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+
+# ورودی‌ها: آرگومان بر متغیر محیطی اولویت دارد. فقط همین سه ورودی وجود
+# دارد؛ منبع دانلود/checksum هیچ overrideای ندارد.
+DOMAIN="${RMD_DOMAIN:-}"
+ADMIN_EMAIL="${RMD_ADMIN_EMAIL:-}"
+DRY_RUN="${RMD_DRY_RUN:-0}"
+RELEASE_SHA256=""
+
+TMP_BIN=""
+GENERATED_ADMIN_PASSWORD=""
+PANEL_PORT=""
+FRESH_INSTALL=0
+
+# ------------------------------------------------------------------------------
+# پیام‌ها (فارسی و قابل فهم)
+# ------------------------------------------------------------------------------
+info()  { printf '\033[0;36m%s\033[0m\n' "$*"; }
+ok()    { printf '\033[0;32m✓ %s\033[0m\n' "$*"; }
+warn()  { printf '\033[1;33m⚠ %s\033[0m\n' "$*" >&2; }
+die()   { printf '\033[0;31m✕ خطا: %s\033[0m\n' "$*" >&2; exit 1; }
+
+cleanup() {
+    if [ -n "${TMP_BIN}" ] && [ -f "${TMP_BIN}" ]; then
+        rm -f "${TMP_BIN}"
+    fi
+}
+trap cleanup EXIT
+
+usage() {
+    cat <<'EOF'
+RMD PANEL — نصب‌کنندهٔ پنل واحد (اوبونتو/دبیان، با دسترسی root)
+
+استفاده:
+  sudo bash install-rmd-panel.sh [گزینه‌ها]
+
+گزینه‌ها:
+  --domain <دامنه>        دامنهٔ پنل، مثل panel.example.com (رکورد A باید به همین سرور اشاره کند)
+  --email <ایمیل>         ایمیل اختیاری برای گواهی Let's Encrypt
+  --dry-run               فقط بررسی کن (سیستم، دامنه و آماده‌بودن نسخهٔ
+                          انتشار)؛ چیزی دانلود یا نصب نمی‌شود
+  -h, --help              همین راهنما
+
+متغیرهای محیطی معادل: RMD_DOMAIN, RMD_ADMIN_EMAIL, RMD_DRY_RUN
+
+RMD PANEL اوپن‌سورس است (AGPL-3.0): هیچ کلید فعال‌سازی، قفل دامنه/IP
+یا پنل جداگانه‌ای وجود ندارد. مدیر پنل را روی سرور خودش نصب می‌کند و
+کاربران، نماینده‌ها، نودها و ربات‌های فروش را از همان پنل مدیریت
+می‌کند. رمز سرور را برای کسی نفرستید.
+
+حداقل سرور پیشنهادی:
+  شروع و تست:  2 vCPU ، 2GB RAM ، 20GB SSD ، حداقل 1TB ترافیک ماهانه
+  فروش جدی:    4 vCPU ، 4 تا 8GB RAM ، 40 تا 80GB NVMe ، 4TB+ ترافیک ماهانه
+  اوبونتو 20.04+ یا دبیان 11+ ، amd64/arm64 ، رکورد A دامنه به IP همین سرور،
+  پورت‌های 53, 80, 443, 853, 8443 و پورت پنل باز باشند.
+
+آپدیت و برگشت (rollback):
+  اجرای دوبارهٔ همین دستور آپدیت درجا است؛ کانفیگ و داده حفظ می‌شود.
+  قبل از آپدیت از کانفیگ/داده در /opt/rmd-panel/backups/ بکاپ گرفته می‌شود و
+  باینری قبلی در /opt/rmd-panel/rmd-panel.prev می‌ماند. اگر نسخهٔ جدید بالا
+  نیاید، نصب‌کننده خودش به نسخهٔ قبلی برمی‌گردد. برگشت دستی:
+    sudo systemctl stop rmd-panel
+    sudo cp /opt/rmd-panel/rmd-panel.prev /opt/rmd-panel/rmd-panel
+    sudo systemctl start rmd-panel
+
+انتقال به سرور جدید و بکاپ:
+  اول بکاپ رمزگذاری‌شده بگیرید و رمز/کلید بکاپ را جدا از خود فایل نگه
+  دارید؛ بکاپ رمزنشده را در تلگرام/ایمیل نفرستید. بعد روی سرور جدید
+  همین نصب‌کننده را اجرا و بکاپ را برگردانید؛ قفلی برای بازکردن وجود
+  ندارد و تأیید کسی لازم نیست.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --domain)       [ $# -ge 2 ] || die "برای --domain مقدار بدهید."; DOMAIN="$2"; shift 2 ;;
+        --email)        [ $# -ge 2 ] || die "برای --email مقدار بدهید."; ADMIN_EMAIL="$2"; shift 2 ;;
+        --dry-run)      DRY_RUN=1; shift ;;
+        -h|--help)      usage; exit 0 ;;
+        *)              die "گزینهٔ ناشناخته: $1 (راهنما: --help)" ;;
+    esac
+done
+
+# ------------------------------------------------------------------------------
+# پرسش از کاربر؛ حتی وقتی اسکریپت با curl | bash اجرا می‌شود از /dev/tty می‌خواند.
+# ------------------------------------------------------------------------------
+ask() { # ask <پیام> <مخفی:0/1> -> مقدار در ASK_VALUE
+    local prompt="$1" secret="${2:-0}"
+    ASK_VALUE=""
+    if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+        printf '%s' "${prompt}" >/dev/tty
+        if [ "${secret}" = "1" ]; then
+            IFS= read -r -s ASK_VALUE </dev/tty || ASK_VALUE=""
+            printf '\n' >/dev/tty
+        else
+            IFS= read -r ASK_VALUE </dev/tty || ASK_VALUE=""
+        fi
+    elif [ -t 0 ]; then
+        printf '%s' "${prompt}" >&2
+        if [ "${secret}" = "1" ]; then
+            IFS= read -r -s ASK_VALUE || ASK_VALUE=""
+            printf '\n' >&2
+        else
+            IFS= read -r ASK_VALUE || ASK_VALUE=""
+        fi
+    fi
+}
+
+valid_domain() {
+    case "$1" in
+        ""|.*|*.|*..*|-*|*[!a-z0-9.-]*) return 1 ;;
+        *.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+random_hex() { # random_hex <بایت>
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex "$1"
+    else
+        od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'
+    fi
+}
+
+# ------------------------------------------------------------------------------
+info "RMD PANEL — نصب پنل واحد"
+echo
+
+# ۱) root و سیستم‌عامل ---------------------------------------------------------
+if [ "$(id -u)" -ne 0 ]; then
+    die "این نصب‌کننده باید با دسترسی root اجرا شود. دستور را با sudo اجرا کنید."
+fi
+
+if [ ! -r /etc/os-release ]; then
+    die "سیستم‌عامل شناسایی نشد (/etc/os-release نیست). فقط اوبونتو و دبیان پشتیبانی می‌شوند."
+fi
+# shellcheck disable=SC1091
+. /etc/os-release
+case "${ID:-}" in
+    ubuntu)
+        case "${VERSION_ID:-}" in
+            2[0-9].*|[3-9][0-9].*) : ;;
+            *) warn "نسخهٔ اوبونتو (${VERSION_ID:-نامشخص}) قدیمی است؛ اوبونتو 20.04 یا جدیدتر توصیه می‌شود." ;;
+        esac
+        ;;
+    debian)
+        case "${VERSION_ID:-}" in
+            1[1-9]|[2-9][0-9]) : ;;
+            *) warn "نسخهٔ دبیان (${VERSION_ID:-نامشخص}) قدیمی است؛ دبیان 11 یا جدیدتر توصیه می‌شود." ;;
+        esac
+        ;;
+    *)
+        die "سیستم‌عامل «${PRETTY_NAME:-${ID:-نامشخص}}» پشتیبانی نمی‌شود. فقط اوبونتو و دبیان."
+        ;;
+esac
+ok "سیستم‌عامل: ${PRETTY_NAME:-${ID}}"
+
+command -v systemctl >/dev/null 2>&1 || die "systemd پیدا نشد؛ این نصب‌کننده به systemd نیاز دارد."
+
+case "$(uname -m)" in
+    x86_64|amd64)   ARCH="amd64" ;;
+    aarch64|arm64)  ARCH="arm64" ;;
+    *) die "معماری پردازنده «$(uname -m)» پشتیبانی نمی‌شود (فقط amd64 و arm64)." ;;
+esac
+ok "معماری: ${ARCH}"
+
+# checksum انتشار برای هر معماری جداگانه، اجباری و ثابت است.
+case "${ARCH}" in
+    amd64) RELEASE_SHA256="${RELEASE_SHA256_AMD64}" ;;
+    arm64) RELEASE_SHA256="${RELEASE_SHA256_ARM64}" ;;
+esac
+
+# منابع سرور: فقط هشدار (نصب را متوقف نمی‌کند) تا مدیر قبل از فروش بداند.
+CPU_CORES="$(nproc 2>/dev/null || echo 0)"
+RAM_MB="$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+DISK_FREE_GB="$(df -Pk /opt 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}')"
+info "منابع این سرور: ${CPU_CORES} هسته CPU ، ${RAM_MB}MB RAM ، ${DISK_FREE_GB:-نامشخص}GB فضای آزاد دیسک"
+info "پیشنهاد شروع: 2 vCPU و 2GB RAM و 20GB SSD و حداقل 1TB ترافیک ماهانه؛ فروش جدی: 4 vCPU و 4 تا 8GB RAM و 40 تا 80GB NVMe و 4TB+ ترافیک."
+if [ "${CPU_CORES:-0}" -lt 2 ] 2>/dev/null; then
+    warn "CPU این سرور کمتر از پیشنهاد شروع (2 vCPU) است؛ برای تست شاید کافی باشد، برای فروش نه."
+fi
+if [ "${RAM_MB:-0}" -gt 0 ] && [ "${RAM_MB}" -lt 1800 ]; then
+    warn "RAM این سرور کمتر از پیشنهاد شروع (2GB) است؛ زیر بار فروش ممکن است کند شود یا سرویس ری‌استارت شود."
+fi
+if [ -n "${DISK_FREE_GB:-}" ] && [ "${DISK_FREE_GB}" -lt 10 ] 2>/dev/null; then
+    warn "فضای آزاد دیسک کمتر از 10GB است؛ برای بکاپ و لاگ جا کم می‌آورید. حداقل 20GB SSD برای شروع پیشنهاد می‌شود."
+fi
+
+
+# ۲) وابستگی‌های حداقلی ---------------------------------------------------------
+need_pkgs=""
+command -v curl >/dev/null 2>&1 || need_pkgs="${need_pkgs} curl"
+command -v sha256sum >/dev/null 2>&1 || need_pkgs="${need_pkgs} coreutils"
+[ -r /etc/ssl/certs/ca-certificates.crt ] || need_pkgs="${need_pkgs} ca-certificates"
+if [ -n "${need_pkgs}" ] && [ "${DRY_RUN}" = "1" ]; then
+    warn "حالت بررسی (dry-run): وابستگی‌های${need_pkgs} در نصب واقعی نصب می‌شوند؛ الان چیزی نصب نشد."
+elif [ -n "${need_pkgs}" ]; then
+    info "نصب وابستگی‌های لازم:${need_pkgs}"
+    # shellcheck disable=SC2086
+    if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq || \
+        ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${need_pkgs}; then
+        die "نصب وابستگی‌ها ناموفق بود. اتصال اینترنت سرور و مخازن apt را بررسی کنید."
+    fi
+fi
+
+# ۳) دامنه --------------------------------------------------------------------
+if [ -f "${INSTALL_DIR}/config.json" ]; then
+    FRESH_INSTALL=0
+    EXISTING_DOMAIN="$(sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
+    [ -n "${DOMAIN}" ] || DOMAIN="${EXISTING_DOMAIN}"
+else
+    FRESH_INSTALL=1
+fi
+
+DOMAIN="$(printf '%s' "${DOMAIN}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ -z "${DOMAIN}" ]; then
+    ask "دامنهٔ پنل را وارد کنید (مثل panel.example.com): " 0
+    DOMAIN="$(printf '%s' "${ASK_VALUE}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+fi
+valid_domain "${DOMAIN}" || die "دامنهٔ «${DOMAIN}» معتبر نیست. فقط نام دامنه بدهید، بدون https:// و بدون پورت؛ مثل panel.example.com"
+
+# حالت بررسی خشک: همهٔ بررسی‌های بالا انجام شده؛ چیزی دانلود/نصب نمی‌شود.
+if [ "${DRY_RUN}" = "1" ]; then
+    case "${RELEASE_URL}" in
+        https://*) ok "منبع باینری: دانلود HTTPS آماده است (در dry-run دانلود نشد)." ;;
+        *) die "آدرس دانلود باید با https:// شروع شود." ;;
+    esac
+    [ -n "${RELEASE_SHA256}" ] || die "checksum انتشار برای معماری ${ARCH} تنظیم نشده است؛ نصب متوقف شد."
+    EXPECTED_SHA="$(printf '%s' "${RELEASE_SHA256}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "${EXPECTED_SHA}" in
+        *[!0-9a-f]*) die "مقدار checksum (sha256) معتبر نیست." ;;
+    esac
+    [ "${#EXPECTED_SHA}" -eq 64 ] || die "مقدار checksum (sha256) باید ۶۴ نویسه باشد."
+    ok "checksum اجباری ${ARCH} در نصب واقعی حتماً بررسی می‌شود."
+    echo
+    ok "بررسی خشک (dry-run) تمام شد؛ هیچ چیزی روی سرور تغییر نکرد."
+    echo "  دامنه: ${DOMAIN} | معماری: ${ARCH}"
+    echo "  برای نصب واقعی، همان دستور را بدون --dry-run اجرا کنید."
+    exit 0
+fi
+
+# ۴) دانلود/دریافت باینری -------------------------------------------------------
+TMP_BIN="$(mktemp /tmp/rmd-panel-bin.XXXXXX)"
+case "${RELEASE_URL}" in
+    https://*) : ;;
+    *) die "آدرس دانلود باید با https:// شروع شود." ;;
+esac
+DOWNLOAD_URL="${RELEASE_URL//\{arch\}/${ARCH}}"
+info "در حال دانلود پنل (${ARCH})…"
+curl -fL --retry 3 --connect-timeout 15 --proto '=https' --tlsv1.2 \
+    -o "${TMP_BIN}" "${DOWNLOAD_URL}" \
+    || die "دانلود پنل ناموفق بود. اینترنت سرور را بررسی کنید و دوباره اجرا کنید."
+[ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ دوباره اجرا کنید."
+ok "دانلود تمام شد."
+
+# checksum انتشار اجباری و ثابت است؛ برای هر معماری جداگانه داخل اسکریپت
+# ثبت شده و هیچ ورودی‌ای جای آن را نمی‌گیرد.
+[ -n "${RELEASE_SHA256}" ] || die "checksum انتشار برای معماری ${ARCH} تنظیم نشده است؛ فایل نصب نشد."
+EXPECTED_SHA="$(printf '%s' "${RELEASE_SHA256}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+case "${EXPECTED_SHA}" in
+    *[!0-9a-f]*)
+        die "مقدار checksum (sha256) معتبر نیست." ;;
+esac
+[ "${#EXPECTED_SHA}" -eq 64 ] || die "مقدار checksum (sha256) باید ۶۴ نویسه باشد."
+ACTUAL_SHA="$(sha256sum "${TMP_BIN}" | awk '{print $1}')"
+if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+    die "checksum فایل دانلودشده با مقدار مورد انتظار یکی نیست؛ فایل نصب نشد. دوباره اجرا کنید و اگر باز هم خطا بود به پشتیبانی اطلاع دهید."
+fi
+ok "checksum فایل درست است."
+
+# فایل باید باینری لینوکسی همین معماری باشد.
+ELF_MAGIC="$(od -An -N4 -tx1 "${TMP_BIN}" | tr -d ' \n')"
+[ "${ELF_MAGIC}" = "7f454c46" ] || die "فایل دانلودشده باینری لینوکسی نیست؛ نصب متوقف شد."
+chmod 0755 "${TMP_BIN}"
+if command -v timeout >/dev/null 2>&1; then
+    timeout 5 "${TMP_BIN}" -version >/dev/null 2>&1 \
+        || die "باینری روی این سرور اجرا نشد (معماری یا فایل اشتباه). نصب متوقف شد."
+fi
+
+# ۵) کاربر و دایرکتوری‌ها -------------------------------------------------------
+if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
+    useradd --system --no-create-home --home-dir "${INSTALL_DIR}" \
+        --shell /usr/sbin/nologin "${SERVICE_USER}" \
+        || die "ساخت کاربر سیستمی ${SERVICE_USER} ناموفق بود."
+    ok "کاربر سیستمی ${SERVICE_USER} ساخته شد."
+fi
+
+install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0750 "${INSTALL_DIR}"
+install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 "${INSTALL_DIR}/certs"
+install -d -o root -g root -m 0750 "${ENV_DIR}"
+
+# ۶) کانفیگ اولیه (فقط نصب تازه؛ آپدیت کانفیگ و داده را دست نمی‌زند) ----------
+if [ "${FRESH_INSTALL}" = "1" ]; then
+    GENERATED_ADMIN_PASSWORD="$(random_hex 12)"
+    GENERATED_API_KEY="rmd_live_$(random_hex 16)"
+    PANEL_PORT="$(( (RANDOM % 40000) + 20000 ))"
+    # دامنه و ایمیل قبلاً اعتبارسنجی شده‌اند و نویسهٔ خطرناک برای JSON ندارند.
+    case "${ADMIN_EMAIL}" in
+        *[!A-Za-z0-9@._%+-]*)
+            warn "ایمیل واردشده معتبر به نظر نمی‌رسد و نادیده گرفته شد."
+            ADMIN_EMAIL="" ;;
+    esac
+    cat > "${INSTALL_DIR}/config.json" <<EOF
+{
+  "server": {
+    "bind_host": "0.0.0.0",
+    "web_port": ${PANEL_PORT},
+    "admin_username": "admin",
+    "admin_password": "${GENERATED_ADMIN_PASSWORD}",
+    "api_key": "${GENERATED_API_KEY}",
+    "api_bind": "127.0.0.1"
+  },
+  "tls": {
+    "auto_cert": true,
+    "domain": "${DOMAIN}",
+    "email": "${ADMIN_EMAIL}",
+    "cert_file": "certs/cert.pem",
+    "key_file": "certs/key.pem"
+  }
+}
+EOF
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/config.json"
+    chmod 0600 "${INSTALL_DIR}/config.json"
+    ok "کانفیگ اولیه ساخته شد (دامنه: ${DOMAIN}، پورت پنل: ${PANEL_PORT})."
+else
+    # مهاجرت امن کانفیگ قدیمی: بلاک تنظیمات قدیمیِ مدل قبلی
+    # از config.json حذف می‌شود؛ باینری جدید آن را نمی‌خواند. اگر
+    # python3 نباشد یا JSON خراب باشد، فایل دست‌نخورده می‌ماند و نصب
+    # نمی‌شکند (مقادیر قدیمی در هر حال نادیده گرفته می‌شوند).
+    if command -v python3 >/dev/null 2>&1; then
+        if python3 - "${INSTALL_DIR}/config.json" <<'PYEOF'
+import json, os, stat, sys, tempfile
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+except Exception:
+    sys.exit(0)  # unreadable/legacy JSON: leave untouched, binary ignores it
+if not isinstance(cfg, dict) or "license" not in cfg:
+    sys.exit(0)
+cfg.pop("license", None)
+st = os.stat(path)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config-")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass  # ownership is best-effort; removal must not fail over it
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    sys.exit(0)
+PYEOF
+        then
+            ok "کانفیگ قدیمی مهاجرت شد (تنظیمات مدل قبلی حذف شد)."
+        fi
+    fi
+    PANEL_PORT="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
+    [ -n "${PANEL_PORT}" ] || PANEL_PORT="8080"
+    ok "نصب قبلی پیدا شد؛ کانفیگ و دادهٔ فعلی حفظ می‌شود (آپدیت درجا)."
+    if [ "${DOMAIN}" != "${EXISTING_DOMAIN:-}" ] && [ -n "${EXISTING_DOMAIN:-}" ]; then
+        warn "دامنهٔ کانفیگ فعلی «${EXISTING_DOMAIN}» است و با آپدیت عوض نمی‌شود؛ تغییر دامنه را از داخل پنل انجام دهید."
+        DOMAIN="${EXISTING_DOMAIN}"
+    fi
+fi
+
+# ۷) فایل env سرویس (خالی؛ فقط برای سازگاری unit و پاک‌سازی نصب‌های قبلی) ----
+# فایل env از نو نوشته می‌شود، پس متغیرهای قدیمیِ مدل قبلی از نصب‌های
+# قبلی خودکار حذف می‌شوند. پنل برای کارکردن به هیچ متغیر محیطی نیاز ندارد.
+printf '# RMD PANEL: no environment variables are required.\n' > "${ENV_FILE}.new"
+chmod 0600 "${ENV_FILE}.new"
+mv -f "${ENV_FILE}.new" "${ENV_FILE}"
+
+# ۸) پورت ۵۳: آزادکردن از systemd-resolved (فقط اگر stub فعال است) ------------
+if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+    if [ ! -f /etc/systemd/resolved.conf.d/rmd-panel.conf ]; then
+        info "آزادکردن پورت ۵۳ از systemd-resolved…"
+        install -d -m 0755 /etc/systemd/resolved.conf.d
+        printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/rmd-panel.conf
+        chmod 0644 /etc/systemd/resolved.conf.d/rmd-panel.conf
+        # resolv.conf فعلی را برای برگشت نگه می‌داریم، بعد به DNS عمومی اشاره می‌دهیم.
+        if [ ! -f "${INSTALL_DIR}/.resolv-backup" ]; then
+            if [ -L /etc/resolv.conf ]; then
+                printf 'symlink\n%s\n' "$(readlink /etc/resolv.conf)" > "${INSTALL_DIR}/.resolv-backup"
+            elif [ -f /etc/resolv.conf ]; then
+                { printf 'file\n'; cat /etc/resolv.conf; } > "${INSTALL_DIR}/.resolv-backup"
+            else
+                printf 'absent\n' > "${INSTALL_DIR}/.resolv-backup"
+            fi
+            chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/.resolv-backup"
+            chmod 0600 "${INSTALL_DIR}/.resolv-backup"
+        fi
+        rm -f /etc/resolv.conf
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > /etc/resolv.conf
+        chmod 0644 /etc/resolv.conf
+        systemctl restart systemd-resolved || warn "ری‌استارت systemd-resolved ناموفق بود؛ اگر پنل بالا نیامد پورت ۵۳ را بررسی کنید."
+        ok "پورت ۵۳ آزاد شد."
+    fi
+fi
+
+# ۹) فایروال (فقط اگر ufw فعال است؛ قانون تکراری ساخته نمی‌شود) ----------------
+UFW_STATUS=""
+if command -v ufw >/dev/null 2>&1; then
+    UFW_STATUS="$(ufw status 2>/dev/null || true)"
+fi
+case "${UFW_STATUS}" in
+    "Status: active"*) UFW_ACTIVE=1 ;;
+    *) UFW_ACTIVE=0 ;;
+esac
+if [ "${UFW_ACTIVE}" = "1" ]; then
+    info "بازکردن پورت‌های لازم در فایروال (ufw)…"
+    for port in 53 80 443 853 8443 5222 5223 2099 8393 "${PANEL_PORT}"; do
+        ufw allow "${port}" >/dev/null 2>&1 || warn "بازکردن پورت ${port} در ufw ناموفق بود."
+    done
+    ok "قوانین فایروال تنظیم شد."
+else
+    warn "فایروال ufw فعال نیست؛ اگر فایروال دیگری دارید پورت‌های 53, 80, 443, 853, 8443 و پورت پنل (${PANEL_PORT}) را خودتان باز کنید."
+fi
+
+# هشدار رکورد A (فقط هشدار؛ انتشار DNS ممکن است طول بکشد)
+PUBLIC_IP="$(curl -fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+RESOLVED_IP="$(getent hosts "${DOMAIN}" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+if [ -n "${PUBLIC_IP}" ] && [ -n "${RESOLVED_IP}" ] && [ "${RESOLVED_IP}" != "${PUBLIC_IP}" ]; then
+    warn "دامنهٔ ${DOMAIN} الان به ${RESOLVED_IP} اشاره می‌کند، نه به IP این سرور (${PUBLIC_IP}). تا رکورد A درست نشود گواهی HTTPS صادر نمی‌شود."
+elif [ -z "${RESOLVED_IP}" ]; then
+    warn "برای دامنهٔ ${DOMAIN} هنوز رکورد A پیدا نشد. رکورد A را به IP همین سرور وصل کنید تا گواهی HTTPS صادر شود."
+fi
+
+# ۱۰) نصب باینری (اتمیک، با نسخهٔ قبلی برای برگشت) ------------------------------
+if systemctl is-active --quiet whiteprivatedns 2>/dev/null; then
+    die "سرویس قدیمی whiteprivatedns روی این سرور فعال است و پورت‌ها را گرفته است. اول آن را متوقف کنید (systemctl stop whiteprivatedns) و بعد دوباره اجرا کنید."
+fi
+# دایرکتوری runtime قدیمیِ root اگر بماند، سرویس با کاربر اختصاصی بالا نمی‌آید.
+# فقط وقتی هیچ سرویسی فعال نیست پاک می‌شود (tmpfs است و دادهٔ ماندگار ندارد).
+if [ -d /run/whiteprivatedns ] && ! systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+    rm -rf /run/whiteprivatedns
+fi
+
+systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+if [ -f "${INSTALL_DIR}/rmd-panel" ]; then
+    cp -f "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/rmd-panel.prev"
+    chmod 0755 "${INSTALL_DIR}/rmd-panel.prev"
+    # بکاپ قبل از آپدیت (سرویس متوقف است تا دیتابیس یکدست کپی شود).
+    # این بکاپ محلی و رمزنشده است؛ بکاپ اصلی و رمزگذاری‌شده از ربات بکاپ است
+    # و این پوشه را نباید جایی آپلود/ارسال کنید.
+    BACKUP_DIR="${INSTALL_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)"
+    install -d -o root -g root -m 0700 "${INSTALL_DIR}/backups" "${BACKUP_DIR}"
+    for f in config.json data.db master.key; do
+        if [ -f "${INSTALL_DIR}/${f}" ]; then
+            cp -a "${INSTALL_DIR}/${f}" "${BACKUP_DIR}/${f}"
+            chmod 0600 "${BACKUP_DIR}/${f}"
+        fi
+    done
+    ok "بکاپ قبل از آپدیت گرفته شد: ${BACKUP_DIR} (محلی و رمزنشده؛ ارسالش نکنید)"
+    # فقط ۳ بکاپ آخر قبل از آپدیت نگه داشته می‌شود تا دیسک پر نشود.
+    # shellcheck disable=SC2012
+    ls -1dt "${INSTALL_DIR}/backups"/pre-update-* 2>/dev/null | tail -n +4 | while IFS= read -r old_backup; do
+        case "${old_backup}" in
+            "${INSTALL_DIR}/backups/pre-update-"*) rm -rf "${old_backup}" ;;
+        esac
+    done
+fi
+install -o root -g root -m 0755 "${TMP_BIN}" "${INSTALL_DIR}/rmd-panel.new"
+mv -f "${INSTALL_DIR}/rmd-panel.new" "${INSTALL_DIR}/rmd-panel"
+ln -sf "${INSTALL_DIR}/rmd-panel" /usr/local/bin/rmd-panel
+ok "باینری پنل نصب شد: ${INSTALL_DIR}/rmd-panel"
+
+# ۱۱) سرویس systemd --------------------------------------------------------------
+# سوکت کنترلی مسیر ثابت /run/whiteprivatedns دارد؛ systemd آن را با مالک
+# کاربر سرویس و mode دقیق 0700 می‌سازد تا با کاربر اختصاصی سازگار باشد.
+cat > "${UNIT_FILE}" <<EOF
+[Unit]
+Description=RMD PANEL — single open-source panel
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${INSTALL_DIR}
+RuntimeDirectory=whiteprivatedns
+RuntimeDirectoryMode=0700
+EnvironmentFile=${ENV_FILE}
+ExecStart=${INSTALL_DIR}/rmd-panel -daemon -config ${INSTALL_DIR}/config.json -db ${INSTALL_DIR}/data.db -key ${INSTALL_DIR}/master.key
+Restart=always
+RestartSec=3s
+TimeoutStopSec=15s
+SyslogIdentifier=${SERVICE_NAME}
+LimitNOFILE=65535
+OOMPolicy=continue
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ReadWritePaths=${INSTALL_DIR}
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${UNIT_FILE}"
+
+systemctl daemon-reload
+systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+systemctl restart "${SERVICE_NAME}" || die "شروع سرویس ناموفق بود. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+
+# ۱۲) بررسی سلامت ----------------------------------------------------------------
+# سرویس باید ۵ ثانیهٔ پیاپی فعال بماند (کرش‌لوپ هم «بالا نیامدن» حساب می‌شود).
+service_stays_up() {
+    local stable=0 attempt=0
+    while [ "${attempt}" -lt 45 ]; do
+        attempt=$((attempt + 1))
+        if systemctl is-active --quiet "${SERVICE_NAME}"; then
+            stable=$((stable + 1))
+            if [ "${stable}" -ge 5 ]; then
+                return 0
+            fi
+        else
+            stable=0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+if ! service_stays_up; then
+    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
+        warn "نسخهٔ جدید بالا نیامد؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
+        systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+        mv -f "${INSTALL_DIR}/rmd-panel.prev" "${INSTALL_DIR}/rmd-panel"
+        chmod 0755 "${INSTALL_DIR}/rmd-panel"
+        if systemctl restart "${SERVICE_NAME}" && service_stays_up; then
+            die "آپدیت ناموفق بود و پنل به نسخهٔ قبلی برگشت و الان فعال است. داده دست نخورده است. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+        fi
+        die "آپدیت ناموفق بود و نسخهٔ قبلی هم بالا نیامد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
+    fi
+    die "سرویس پنل شروع نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — اگر خطای گواهی/دامنه بود، رکورد A و بازبودن پورت ۸۰ را بررسی کنید."
+fi
+ok "سرویس RMD PANEL فعال است."
+
+# ۱۳) پیام پایانی -----------------------------------------------------------------
+echo
+info "════════════════════════════════════════════════════════════"
+ok "نصب RMD PANEL تمام شد."
+echo
+echo "  دامنهٔ پنل:        ${DOMAIN}"
+echo "  پورت پنل:          ${PANEL_PORT}"
+echo
+echo "  قدم بعدی:"
+echo "  ۱) چند دقیقه صبر کنید تا گواهی HTTPS دامنه صادر شود"
+echo "     (رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد)."
+echo "  ۲) آدرس ورود را از لاگ بگیرید:"
+echo "       journalctl -u ${SERVICE_NAME} --no-pager | grep -E 'Dashboard|admin panel path' | tail"
+echo "     آدرس به شکل https://${DOMAIN}:${PANEL_PORT}/<مسیر-مخفی>/dash/login است."
+if [ "${FRESH_INSTALL}" = "1" ]; then
+    echo "  ۳) با نام کاربری admin و رمز زیر وارد شوید (فقط همین یک بار نشان داده می‌شود):"
+    echo "       ${GENERATED_ADMIN_PASSWORD}"
+    echo "     بلافاصله بعد از ورود، رمز را از داخل پنل عوض کنید."
+else
+    echo "  ۳) با همان نام کاربری و رمز قبلی خودتان وارد شوید."
+fi
+echo "  ۴) از داخل پنل نودها را با کد یک‌بارمصرف وصل و تأیید کنید،"
+echo "     نماینده و کاربر بسازید و ربات‌های فروش را تنظیم کنید."
+echo
+echo "  ۵) زبان پنل پیش‌فرض انگلیسی (EN) است؛ از داخل پنل فارسی (FA) هم می‌شود."
+echo "     برند، شعار و رنگ نئون پنل و صفحهٔ اشتراک را از تنظیمات خودتان بگذارید."
+echo "  ۶) بکاپ رمزگذاری‌شده را فعال کنید و رمز بکاپ را جدا نگه دارید."
+echo
+echo "  وضعیت سرویس:  systemctl status ${SERVICE_NAME}"
+echo "  لاگ سرویس:    journalctl -u ${SERVICE_NAME} -f"
+echo "  آپدیت:        اجرای دوبارهٔ همین دستور (با بکاپ و برگشت خودکار اگر خراب بود)"
+echo "  انتقال سرور:  بکاپ رمزگذاری‌شده + نصب روی سرور جدید و برگرداندن بکاپ؛ رمز سرور نفرستید"
+info "════════════════════════════════════════════════════════════"

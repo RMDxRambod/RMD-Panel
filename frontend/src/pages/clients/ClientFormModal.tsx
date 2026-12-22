@@ -1,0 +1,298 @@
+import { CopyOutlined, EyeInvisibleOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { App, Button, Collapse, Form, Input, InputNumber, Modal, Radio, Select, Space, Switch, Typography } from 'antd'
+import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { post, request } from '../../api/client'
+import type { ClientRow, PolicyEntry } from '../../api/types'
+import { profileLabel } from '../../lib/panel'
+import { copyText, fromLocalInput, isProbablyIP, toLocalInput } from './helpers'
+
+interface FormValues {
+  name: string
+  duration: string // '7' | '30' | '90' | '180' | '365' | 'unlimited' | 'manual'
+  manualDays: number | null
+  expiry: string
+  ip: string
+  traffic: number | null
+  cycle: string
+  policies: string[]
+  profile_plan: string
+  note: string
+  enabled: boolean
+  uuid: string
+}
+
+const QUICK_DAYS = [7, 30, 90, 180, 365]
+const expiryForDays = (days: number) => toLocalInput(new Date(Date.now() + days * 86400000).toISOString())
+
+// client === null creates; otherwise edits that client. onCreated receives the server's record
+// so the page can show the one-time credentials.
+//
+// Short form first (name, quick duration, volume, plan, optional initial IP);
+// exact expiry, reset cycle, custom policies, note, UUID, secret and traffic
+// reset live under "Advanced". The quick-duration control only rewrites the
+// exact-expiry field when the admin actually picks a duration, so editing a
+// user without touching it never moves their expiry. There is no per-user IP
+// limit in the model (only the registered-IP list), so the IP field is the
+// optional initial/registered address, not a cap.
+export default function ClientFormModal({ open, client, onClose, onCreated, allowedPlans = [] }: { open: boolean; client: ClientRow | null; onClose: () => void; onCreated: (c: ClientRow) => void; allowedPlans?: string[] }) {
+  const { t, i18n } = useTranslation()
+  const { message, modal } = App.useApp()
+  const qc = useQueryClient()
+  const [form] = Form.useForm<FormValues>()
+  const [secret, setSecret] = useState('')
+  const [showSecret, setShowSecret] = useState(false)
+  const editing = client !== null
+  const duration = Form.useWatch('duration', form)
+  const expiry = Form.useWatch('expiry', form)
+
+  const catalog = useQuery({
+    queryKey: ['policy-catalog'],
+    queryFn: () => request<{ catalog: PolicyEntry[] | null }>('/api/policies'),
+    enabled: open,
+    staleTime: 5 * 60_000,
+  })
+
+  // Re-seed on every open so an abandoned attempt never leaks into the next one.
+  // New users default to 30 days, unlimited volume, first allowed plan.
+  useEffect(() => {
+    if (!open) return
+    setShowSecret(false)
+    setSecret(client?.register_secret ?? '')
+    form.resetFields()
+    form.setFieldsValue({
+      name: client?.name ?? '',
+      duration: client ? 'manual' : '30',
+      manualDays: client?.expires_at && !client.expires_at.startsWith('0001-')
+        ? Math.max(1, Math.ceil((new Date(client.expires_at).getTime() - Date.now()) / 86400000))
+        : 30,
+      expiry: client ? toLocalInput(client.expires_at) : expiryForDays(30),
+      ip: client?.allowed_ips?.[0] ?? '',
+      traffic: client?.traffic_limit_gb || null,
+      cycle: ['daily', 'weekly', 'monthly'].includes(client?.traffic_reset_cycle ?? '') ? client?.traffic_reset_cycle : '',
+      policies: client?.custom_policies ?? [],
+      profile_plan: client?.profile_plan ?? allowedPlans[0] ?? 'gaming',
+      note: client?.note ?? '',
+      enabled: client?.enabled ?? true,
+      uuid: client?.uuid ?? '',
+    })
+  }, [open, client, form, allowedPlans])
+
+  const pickDuration = (value: string) => {
+    if (value === 'unlimited') form.setFieldValue('expiry', '')
+    else if (value === 'manual') {
+      const days = form.getFieldValue('manualDays')
+      if (days && days > 0) form.setFieldValue('expiry', expiryForDays(days))
+    } else form.setFieldValue('expiry', expiryForDays(Number(value)))
+  }
+
+  const refresh = () => qc.invalidateQueries({ queryKey: ['clients'] })
+  const fail = (e: Error) => void message.error(e.message)
+
+  const save = useMutation({
+    mutationFn: async (v: FormValues) => {
+      const base = {
+        traffic_limit_gb: v.traffic ?? 0,
+        traffic_reset_cycle: v.cycle ?? '',
+        custom_policies: v.policies ?? [],
+        profile_plan: v.profile_plan,
+      }
+      const exp = fromLocalInput(v.expiry)
+      if (!client) {
+        return post<ClientRow>('/api/clients/add', { ...base, name: v.name.trim(), initial_ip: (v.ip ?? '').trim(), expires_at: exp || undefined })
+      }
+      return request<ClientRow>(`/api/clients/${client.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ ...base, name: v.name.trim(), uuid: v.uuid.trim(), allowed_ip: (v.ip ?? '').trim(), expires_at: exp || '0001-01-01T00:00:00Z', enabled: v.enabled, note: (v.note ?? '').trim() }),
+      })
+    },
+    onSuccess: async (res) => {
+      await refresh()
+      onClose()
+      if (client) void message.success(t('clients.saved'))
+      else onCreated(res)
+    },
+    onError: fail,
+  })
+
+  const regenSecret = useMutation({
+    mutationFn: () => post<{ register_secret: string }>(`/api/clients/${client?.id}/regenerate-register-secret`, {}),
+    onSuccess: (r) => {
+      setSecret(r.register_secret)
+      setShowSecret(true)
+      void refresh()
+      void message.success(t('clients.secretRegen'))
+    },
+    onError: fail,
+  })
+  const regenUuid = useMutation({
+    mutationFn: () => post<{ uuid: string }>(`/api/clients/${client?.id}/regenerate-uuid`, {}),
+    onSuccess: (r) => {
+      form.setFieldValue('uuid', r.uuid)
+      void refresh()
+      void message.success(t('clients.uuidRegen'))
+    },
+    onError: fail,
+  })
+  const resetTraffic = useMutation({
+    mutationFn: () => post(`/api/clients/${client?.id}/reset-traffic`, {}),
+    onSuccess: () => {
+      void refresh()
+      void message.success(t('clients.trafficReset'))
+    },
+    onError: fail,
+  })
+
+  const expiryHint = expiry
+    ? t('clients.durationUntil', { date: new Date(expiry).toLocaleDateString(i18n.language) })
+    : t('clients.lifetime')
+
+  return (
+    <Modal
+      open={open}
+      title={editing ? t('clients.edit') : t('clients.add')}
+      onCancel={onClose}
+      onOk={() => form.submit()}
+      okText={editing ? t('clients.save') : t('clients.add')}
+      cancelText={t('common.cancel')}
+      confirmLoading={save.isPending}
+      destroyOnHidden
+      width="min(520px, calc(100vw - 24px))"
+    >
+      <Form form={form} layout="vertical" onFinish={(v) => save.mutate(v)} style={{ marginTop: 16 }}>
+        <Form.Item name="name" label={t('clients.fName')} rules={[{ required: true, whitespace: true, message: t('clients.required') }]}>
+          <Input maxLength={80} autoFocus />
+        </Form.Item>
+
+        <Form.Item name="duration" label={t('clients.fDuration')} extra={expiryHint}>
+          <Radio.Group
+            optionType="button"
+            style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}
+            onChange={(e) => pickDuration(e.target.value as string)}
+            options={[
+              ...QUICK_DAYS.map((d) => ({ value: String(d), label: t('clients.days', { n: d }) })),
+              { value: 'unlimited', label: t('clients.unlimited') },
+              { value: 'manual', label: t('clients.manualDays') },
+            ]}
+          />
+        </Form.Item>
+        {duration === 'manual' && (
+          <Form.Item name="manualDays" label={t('clients.manualDaysLabel')}>
+            <InputNumber
+              min={1}
+              step={1}
+              style={{ width: '100%' }}
+              onChange={(days) => {
+                if (days && days > 0) form.setFieldValue('expiry', expiryForDays(days))
+              }}
+            />
+          </Form.Item>
+        )}
+
+        <Space align="start" style={{ display: 'flex', flexWrap: 'wrap' }} styles={{ item: { flex: '1 1 160px' } }}>
+          <Form.Item name="traffic" label={t('clients.fTrafficShort')} extra={t('clients.fTrafficShortHint')}>
+            <InputNumber min={0} step={1} style={{ width: '100%' }} placeholder={t('clients.unlimited')} />
+          </Form.Item>
+          <Form.Item name="profile_plan" label={t('clients.fProfile')}>
+            <Select
+              options={(allowedPlans.length ? allowedPlans : ['gaming', 'social', 'combined']).map((p) => ({
+                value: p,
+                label: profileLabel(p, i18n.language === 'fa'),
+              }))}
+            />
+          </Form.Item>
+        </Space>
+
+        <Collapse
+          ghost
+          items={[
+            {
+              key: 'advanced',
+              label: t('clients.advanced'),
+              forceRender: true,
+              children: (
+                <>
+                  <Form.Item
+                    name="ip"
+                    label={editing ? t('clients.colIp') : t('clients.fIpOptional')}
+                    extra={editing ? undefined : t('clients.fIpHint')}
+                    rules={[{ validator: (_, v: string) => (!v || isProbablyIP(v.trim()) ? Promise.resolve() : Promise.reject(new Error(t('clients.ipInvalid')))) }]}
+                  >
+                    <Input dir="ltr" placeholder="2.189.86.32" />
+                  </Form.Item>
+
+                  {editing && (
+                    <Form.Item name="enabled" label={t('clients.fEnabled')} valuePropName="checked">
+                      <Switch />
+                    </Form.Item>
+                  )}
+
+                  <Form.Item name="expiry" label={t('clients.fExpiry')} extra={t('clients.fExpiryHint')}>
+                    <Input type="datetime-local" dir="ltr" />
+                  </Form.Item>
+                  <Form.Item name="cycle" label={t('clients.fCycle')}>
+                    <Select
+                      options={[
+                        { value: '', label: t('clients.cycleNone') },
+                        { value: 'daily', label: t('clients.cycleDaily') },
+                        { value: 'weekly', label: t('clients.cycleWeekly') },
+                        { value: 'monthly', label: t('clients.cycleMonthly') },
+                      ]}
+                    />
+                  </Form.Item>
+                  <Form.Item name="policies" label={t('clients.fPolicies')} extra={t('clients.fPoliciesHint')}>
+                    <Select
+                      mode="multiple"
+                      allowClear
+                      loading={catalog.isLoading}
+                      optionFilterProp="label"
+                      options={(catalog.data?.catalog ?? []).map((p) => ({ value: p.key, label: p.label || p.key }))}
+                    />
+                  </Form.Item>
+                  {editing && (
+                    <>
+                      <Form.Item name="note" label={t('clients.fNote')}>
+                        <Input.TextArea rows={2} maxLength={500} />
+                      </Form.Item>
+                      <Form.Item label={t('clients.fUuid')}>
+                        <Space.Compact style={{ width: '100%' }}>
+                          <Form.Item name="uuid" noStyle>
+                            <Input dir="ltr" />
+                          </Form.Item>
+                          <Button icon={<ReloadOutlined />} title={t('clients.regenUuid')} aria-label={t('clients.regenUuid')} loading={regenUuid.isPending} onClick={() => regenUuid.mutate()} />
+                        </Space.Compact>
+                      </Form.Item>
+                      <Form.Item label={t('clients.fSecret')}>
+                        <Space.Compact style={{ width: '100%' }}>
+                          <Input dir="ltr" readOnly value={showSecret ? secret : '•'.repeat(Math.min(secret.length, 24))} />
+                          <Button icon={showSecret ? <EyeInvisibleOutlined /> : <EyeOutlined />} title={showSecret ? t('clients.hide') : t('clients.show')} aria-label={showSecret ? t('clients.hide') : t('clients.show')} onClick={() => setShowSecret((s) => !s)} />
+                          <Button icon={<CopyOutlined />} aria-label={t('clients.copy')} disabled={!secret} onClick={async () => void ((await copyText(secret)) && message.success(t('clients.copied')))} />
+                          <Button
+                            icon={<ReloadOutlined />}
+                            title={t('clients.regenSecret')}
+                            aria-label={t('clients.regenSecret')}
+                            loading={regenSecret.isPending}
+                            onClick={() => modal.confirm({ title: t('clients.regenSecret'), content: t('clients.regenSecretConfirm'), okText: t('clients.regenSecret'), cancelText: t('common.cancel'), onOk: () => regenSecret.mutateAsync() })}
+                          />
+                        </Space.Compact>
+                      </Form.Item>
+                      <Button danger loading={resetTraffic.isPending} onClick={() => resetTraffic.mutate()}>
+                        {t('clients.resetTraffic')}
+                      </Button>
+                    </>
+                  )}
+                  {!editing && (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {t('clients.fPoliciesHint')}
+                    </Typography.Text>
+                  )}
+                </>
+              ),
+            },
+          ]}
+        />
+      </Form>
+    </Modal>
+  )
+}

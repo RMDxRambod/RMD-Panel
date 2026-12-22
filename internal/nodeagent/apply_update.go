@@ -1,0 +1,208 @@
+package nodeagent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Automatic staged-update application. The running agent only downloads
+// and checksum-verifies a panel-pushed update into its data dir; a
+// per-instance systemd .path unit then starts a root oneshot running
+// a root-owned installer helper (never the staged binary), which
+// swaps the binary, restarts only
+// this instance, health-checks it and rolls back to the previous
+// binary on failure. The installer no longer has to be run by hand
+// for a panel-pushed update.
+
+var updateUnitPattern = regexp.MustCompile(`^rmd-node-[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.service$`)
+
+type updateRunner func(ctx context.Context, name string, args ...string) error
+
+type stagedUpdateApplier struct {
+	cfg        *InstanceConfig
+	unit       string
+	binaryPath string
+	run        updateRunner
+	healthWait time.Duration
+	sleep      func(time.Duration)
+	now        func() time.Time
+}
+
+func defaultUpdateRunner(ctx context.Context, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %s: %w (%s)", name, strings.Join(args, " "),
+			err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ApplyStagedUpdate applies a verified staged update for this
+// instance. unit must be this instance's own systemd service.
+func ApplyStagedUpdate(cfg *InstanceConfig, unit string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate node binary: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	a := &stagedUpdateApplier{
+		cfg: cfg, unit: unit, binaryPath: exe,
+		run: defaultUpdateRunner, healthWait: 45 * time.Second,
+		sleep: time.Sleep, now: time.Now,
+	}
+	return a.apply(context.Background())
+}
+
+func (a *stagedUpdateApplier) apply(ctx context.Context) error {
+	if !updateUnitPattern.MatchString(a.unit) {
+		return fmt.Errorf("update unit %q is not an rmd-node instance service", a.unit)
+	}
+	metaRaw, err := os.ReadFile(a.cfg.stagedUpdateMeta())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // path unit fired with nothing staged
+		}
+		return fmt.Errorf("read staged update metadata: %w", err)
+	}
+	var meta stagedUpdate
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		return fmt.Errorf("staged update metadata is corrupt; nothing changed: %w", err)
+	}
+	want := strings.ToLower(strings.TrimSpace(meta.SHA256))
+	if meta.Version == "" || len(want) != 64 {
+		return fmt.Errorf("staged update metadata is incomplete; nothing changed")
+	}
+	staged := a.cfg.stagedUpdateBinary()
+	got, err := fileSHA256(staged)
+	if err != nil {
+		return fmt.Errorf("read staged update binary: %w", err)
+	}
+	if got != want {
+		return fmt.Errorf("staged update checksum mismatch; current binary untouched")
+	}
+	current, err := fileSHA256(a.binaryPath)
+	if err != nil {
+		return fmt.Errorf("read current binary: %w", err)
+	}
+	if current == want {
+		_ = os.Remove(staged)
+		_ = os.Remove(a.cfg.stagedUpdateMeta())
+		return nil
+	}
+	prev := a.binaryPath + ".prev"
+	if err := copyFileAtomic(a.binaryPath, prev, 0o755); err != nil {
+		return fmt.Errorf("back up current binary: %w", err)
+	}
+	if err := copyFileAtomic(staged, a.binaryPath, 0o755); err != nil {
+		return fmt.Errorf("install staged binary: %w", err)
+	}
+	started := a.now()
+	if err := a.restartAndCheck(ctx, started); err == nil {
+		_ = os.Remove(staged)
+		_ = os.Remove(a.cfg.stagedUpdateMeta())
+		return nil
+	} else {
+		healthErr := err
+		if rbErr := copyFileAtomic(prev, a.binaryPath, 0o755); rbErr != nil {
+			return fmt.Errorf("update %s failed health check (%v) and rollback copy failed: %w",
+				meta.Version, healthErr, rbErr)
+		}
+		if rbErr := a.restartAndCheck(ctx, a.now()); rbErr != nil {
+			return fmt.Errorf("update %s failed health check (%v); rolled back but service still unhealthy: %w",
+				meta.Version, healthErr, rbErr)
+		}
+		// Keep the staged files for inspection, but rename the meta
+		// so the .path unit does not retry the same broken update in
+		// a loop. A fresh panel directive re-stages it.
+		_ = os.Rename(a.cfg.stagedUpdateMeta(),
+			a.cfg.stagedUpdateMeta()+".failed")
+		return fmt.Errorf("update %s failed health check and was rolled back: %w",
+			meta.Version, healthErr)
+	}
+}
+
+func (a *stagedUpdateApplier) restartAndCheck(ctx context.Context, since time.Time) error {
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err := a.run(rctx, "systemctl", "restart", a.unit)
+	cancel()
+	if err != nil {
+		return err
+	}
+	deadline := a.now().Add(a.healthWait)
+	stable := 0
+	for {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		activeErr := a.run(rctx, "systemctl", "is-active", "--quiet", a.unit)
+		cancel()
+		if activeErr == nil && a.statusFresh(since) {
+			stable++
+			if stable >= 3 {
+				return nil
+			}
+		} else {
+			stable = 0
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			failedErr := a.run(rctx, "systemctl", "is-failed", "--quiet", a.unit)
+			cancel()
+			if failedErr == nil {
+				return fmt.Errorf("service %s entered failed state", a.unit)
+			}
+		}
+		if !a.now().Before(deadline) {
+			return fmt.Errorf("service %s did not become healthy within %s", a.unit, a.healthWait)
+		}
+		a.sleep(time.Second)
+	}
+}
+
+// statusFresh reports whether the restarted process has written its
+// status file since the restart began (proof the new binary runs,
+// not just that systemd forked something).
+func (a *stagedUpdateApplier) statusFresh(since time.Time) bool {
+	st, err := LoadStatus(a.cfg)
+	if err != nil {
+		return false
+	}
+	return st.UpdatedAt >= since.Unix()-2 && st.StartedAt >= since.Unix()-2
+}
+
+func copyFileAtomic(src, dst string, perm os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".rmd-update-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
+}

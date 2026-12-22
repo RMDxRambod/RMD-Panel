@@ -1,0 +1,462 @@
+import {
+  CheckCircleOutlined,
+  CopyOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  FieldTimeOutlined,
+  InfoCircleOutlined,
+  LinkOutlined,
+  MoreOutlined,
+  PlusOutlined,
+  SearchOutlined,
+  SendOutlined,
+  StopOutlined,
+} from '@ant-design/icons'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Alert, App, Button, Card, Descriptions, Dropdown, Empty, Form, Grid, Input, Modal, Progress, Select, Space, Table, Typography } from 'antd'
+import { useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router'
+import { useTranslation } from 'react-i18next'
+import { post, request } from '../api/client'
+import type { ClientRow, ClientsResponse, PanelConfig } from '../api/types'
+import { PageHeader, StatusPill } from '../components/ui'
+import { profileLabel } from '../lib/panel'
+import { useMode } from '../theme'
+import ClientFormModal from './clients/ClientFormModal'
+import { copyText, expiryDate, formatBytes, isProbablyIP, lastSeenDate, linksFor, statusOf, type Links, type Status } from './clients/helpers'
+
+// Pasarguard-style users page: title, search, one status filter, one primary
+// "Create user" button and a quiet table. Each row carries only a status
+// badge and a three-dot menu — edit, renew, copy links, IP, details,
+// enable/disable and delete all live in that menu, never as a button row.
+interface Actions {
+  edit: (c: ClientRow) => void
+  toggle: (c: ClientRow) => void
+  renew: (c: ClientRow) => void
+  remove: (c: ClientRow) => void
+  setIp: (c: ClientRow) => void
+  removeIp: (c: ClientRow, ip: string) => void
+  details: (c: ClientRow) => void
+  copy: (text: string, doneMsg?: string) => void
+  links: (c: ClientRow) => Links
+}
+
+function Expiry({ c }: { c: ClientRow }) {
+  const { t, i18n } = useTranslation()
+  const d = expiryDate(c)
+  if (!d) return <Typography.Text type="secondary">{t('clients.lifetime')}</Typography.Text>
+  const ms = d.getTime() - Date.now()
+  return (
+    <div style={{ whiteSpace: 'nowrap' }}>
+      <div>{d.toLocaleDateString(i18n.language)}</div>
+      <Typography.Text type={ms > 0 ? 'secondary' : 'danger'} style={{ fontSize: 12 }}>
+        {ms > 0 ? t('clients.remaining', { d: Math.floor(ms / 86400000), h: Math.floor((ms % 86400000) / 3600000) }) : t('clients.expired')}
+      </Typography.Text>
+    </div>
+  )
+}
+
+function Traffic({ c }: { c: ClientRow }) {
+  const { t, i18n } = useTranslation()
+  const { neon } = useMode()
+  const used = c.traffic_used_bytes > 0 ? c.traffic_used_bytes : 0
+  const limit = c.traffic_limit_gb > 0 ? c.traffic_limit_gb : 0
+  const next = c.next_traffic_reset ? new Date(c.next_traffic_reset) : null
+  const pct = limit ? Math.min(100, Math.round((used / (limit * 1024 ** 3)) * 100)) : 0
+  return (
+    <div style={{ minWidth: 132 }}>
+      <Typography.Text style={{ fontSize: 12.5 }}>
+        <bdi dir="ltr">
+          {formatBytes(used)}
+          {limit ? ` / ${limit} GB` : ''}
+        </bdi>
+        {!limit && <Typography.Text type="secondary"> · {t('clients.unlimited')}</Typography.Text>}
+      </Typography.Text>
+      {limit > 0 && (
+        <Progress
+          percent={pct}
+          size="small"
+          showInfo={false}
+          status={c.quota_exceeded ? 'exception' : 'normal'}
+          strokeColor={c.quota_exceeded ? undefined : pct >= 80 ? '#f59e0b' : neon}
+          style={{ margin: '2px 0 0', lineHeight: 1 }}
+        />
+      )}
+      {next && !isNaN(next.getTime()) && (
+        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+          {t('clients.resets', { date: next.toLocaleDateString(i18n.language) })}
+        </Typography.Text>
+      )}
+    </div>
+  )
+}
+
+function RowMenu({ c, a }: { c: ClientRow; a: Actions }) {
+  const { t } = useTranslation()
+  const l = a.links(c)
+  const ips = c.allowed_ips ?? []
+  return (
+    <Dropdown
+      trigger={['click']}
+      placement="bottomRight"
+      menu={{
+        items: [
+          { key: 'edit', icon: <EditOutlined />, label: t('clients.edit'), onClick: () => a.edit(c) },
+          { key: 'renew', icon: <FieldTimeOutlined />, label: t('clients.renew'), onClick: () => a.renew(c) },
+          { key: 'details', icon: <InfoCircleOutlined />, label: t('clients.details'), onClick: () => a.details(c) },
+          { type: 'divider' },
+          { key: 'portal', icon: <LinkOutlined />, label: t('clients.copyPortal'), onClick: () => a.copy(l.portal) },
+          { key: 'reg', icon: <LinkOutlined />, label: t('clients.copyReg'), onClick: () => a.copy(l.reg) },
+          { key: 'card', icon: <SendOutlined />, label: t('clients.copyCard'), onClick: () => a.copy(l.card(c, t('clients.lifetime')), t('clients.cardCopied')) },
+          { key: 'uuid', icon: <CopyOutlined />, label: t('clients.copyUuid'), disabled: !c.uuid, onClick: () => a.copy(c.uuid) },
+          { type: 'divider' },
+          { key: 'setip', icon: <LinkOutlined />, label: ips.length ? t('clients.changeIp') : t('clients.setIp'), onClick: () => a.setIp(c) },
+          ...(ips.length
+            ? [{ key: 'removeip', icon: <StopOutlined />, label: t('clients.removeIp'), onClick: () => a.removeIp(c, ips[0]) }]
+            : []),
+          { type: 'divider' },
+          {
+            key: 'toggle',
+            icon: c.enabled ? <StopOutlined /> : <CheckCircleOutlined />,
+            label: c.enabled ? t('clients.disable') : t('clients.enable'),
+            onClick: () => a.toggle(c),
+          },
+          { key: 'delete', icon: <DeleteOutlined />, label: t('clients.delete'), danger: true, onClick: () => a.remove(c) },
+        ],
+      }}
+    >
+      <Button type="text" icon={<MoreOutlined style={{ fontSize: 18 }} />} aria-label={t('clients.colActions')} />
+    </Dropdown>
+  )
+}
+
+function DetailsModal({ c, onClose }: { c: ClientRow | null; onClose: () => void }) {
+  const { t, i18n } = useTranslation()
+  const seen = c ? lastSeenDate(c) : null
+  const exp = c ? expiryDate(c) : null
+  return (
+    <Modal open={c !== null} title={c?.name} onCancel={onClose} footer={null} destroyOnHidden width="min(480px, calc(100vw - 24px))">
+      {c && (
+        <Descriptions column={1} size="small" styles={{ label: { width: 130 } }}>
+          <Descriptions.Item label={t('clients.colStatus')}>
+            <StatusPill c={c} />
+          </Descriptions.Item>
+          <Descriptions.Item label="ID">
+            <Typography.Text code dir="ltr">{c.id}</Typography.Text>
+          </Descriptions.Item>
+          <Descriptions.Item label={t('clients.colProfile')}>{profileLabel(c.profile_plan, i18n.language === 'fa')}</Descriptions.Item>
+          <Descriptions.Item label={t('clients.colIp')}>
+            {(c.allowed_ips ?? []).length ? <span dir="ltr">{(c.allowed_ips ?? []).join(', ')}</span> : t('clients.noIp')}
+          </Descriptions.Item>
+          <Descriptions.Item label={t('clients.colExpiry')}>{exp ? exp.toLocaleString(i18n.language) : t('clients.lifetime')}</Descriptions.Item>
+          <Descriptions.Item label={t('clients.colTraffic')}>
+            <bdi dir="ltr">
+              {formatBytes(Math.max(0, c.traffic_used_bytes || 0))}
+              {c.traffic_limit_gb > 0 ? ` / ${c.traffic_limit_gb} GB` : ''}
+            </bdi>
+          </Descriptions.Item>
+          <Descriptions.Item label={t('clients.colQueries')}>{c.total_queries.toLocaleString(i18n.language)}</Descriptions.Item>
+          <Descriptions.Item label={t('clients.colSeen')}>{seen ? seen.toLocaleString(i18n.language) : t('clients.never')}</Descriptions.Item>
+          {c.custom_policies?.length ? (
+            <Descriptions.Item label={t('clients.fPolicies')}>{c.custom_policies.join(', ')}</Descriptions.Item>
+          ) : null}
+          {c.note ? <Descriptions.Item label={t('clients.fNote')}>{c.note}</Descriptions.Item> : null}
+          {c.uuid ? (
+            <Descriptions.Item label="UUID">
+              <Typography.Text code copyable dir="ltr" style={{ fontSize: 12 }}>{c.uuid}</Typography.Text>
+            </Descriptions.Item>
+          ) : null}
+        </Descriptions>
+      )}
+    </Modal>
+  )
+}
+
+function ClientCard({ c, a }: { c: ClientRow; a: Actions }) {
+  const { t, i18n } = useTranslation()
+  const ips = c.allowed_ips ?? []
+  return (
+    <Card size="small" styles={{ body: { padding: '12px 14px' } }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <b style={{ overflowWrap: 'anywhere', minWidth: 0 }}>{c.name}</b>
+        <StatusPill c={c} />
+        <span style={{ marginInlineStart: 'auto', flex: 'none' }}>
+          <RowMenu c={c} a={a} />
+        </span>
+      </div>
+      <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+        {profileLabel(c.profile_plan, i18n.language === 'fa')}
+        {ips.length ? (
+          <>
+            {' · '}
+            <span dir="ltr">{ips.join(', ')}</span>
+          </>
+        ) : (
+          <> · {t('clients.noIp')}</>
+        )}
+      </Typography.Text>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, marginTop: 10 }}>
+        <div>
+          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>{t('clients.colExpiry')}</Typography.Text>
+          <Expiry c={c} />
+        </div>
+        <div style={{ flex: 1, maxWidth: 200 }}>
+          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>{t('clients.colTraffic')}</Typography.Text>
+          <Traffic c={c} />
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function SetIpModal({ client, onClose }: { client: ClientRow | null; onClose: () => void }) {
+  const { t } = useTranslation()
+  const { message } = App.useApp()
+  const qc = useQueryClient()
+  const [form] = Form.useForm<{ ip: string }>()
+  const save = useMutation({
+    mutationFn: (ip: string) => post('/api/clients/add_ip', { id: client?.id, ip }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ['clients'] })
+      void message.success(t('clients.ipSet'))
+      onClose()
+    },
+    onError: (e: Error) => void message.error(e.message),
+  })
+  return (
+    <Modal
+      open={client !== null}
+      title={t('clients.setIpTitle')}
+      onCancel={onClose}
+      onOk={() => form.submit()}
+      okText={t('clients.save')}
+      cancelText={t('common.cancel')}
+      confirmLoading={save.isPending}
+      afterOpenChange={(o) => o && form.setFieldsValue({ ip: client?.allowed_ips?.[0] ?? '' })}
+      destroyOnHidden
+      width="min(420px, calc(100vw - 24px))"
+    >
+      <Form form={form} layout="vertical" onFinish={(v) => save.mutate(v.ip.trim())} initialValues={{ ip: client?.allowed_ips?.[0] ?? '' }} style={{ marginTop: 12 }}>
+        <Form.Item name="ip" label={t('clients.ipLabel')} extra={t('clients.setIpHint')} rules={[{ required: true, whitespace: true, message: t('clients.required') }, { validator: (_, v: string) => (!v || isProbablyIP(v.trim()) ? Promise.resolve() : Promise.reject(new Error(t('clients.ipInvalid')))) }]}>
+          <Input dir="ltr" placeholder="2.189.86.32" autoFocus />
+        </Form.Item>
+      </Form>
+    </Modal>
+  )
+}
+
+export default function Clients() {
+  const { t, i18n } = useTranslation()
+  const { message, modal } = App.useApp()
+  const qc = useQueryClient()
+  const screens = Grid.useBreakpoint()
+  const mobile = !screens.md
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<Status | 'all'>('all')
+  const [formFor, setFormFor] = useState<ClientRow | null | undefined>(undefined) // undefined = closed, null = create
+  const [ipFor, setIpFor] = useState<ClientRow | null>(null)
+  const [detailsFor, setDetailsFor] = useState<ClientRow | null>(null)
+  const [created, setCreated] = useState<ClientRow | null>(null)
+  const [params, setParams] = useSearchParams()
+  useEffect(() => {
+    if (params.get('new') === '1') {
+      setFormFor(null)
+      const next = new URLSearchParams(params)
+      next.delete('new')
+      setParams(next, { replace: true })
+    }
+    const q = params.get('q')
+    if (q !== null) {
+      setSearch(q)
+      const next = new URLSearchParams(params)
+      next.delete('q')
+      setParams(next, { replace: true })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params])
+
+  const list = useQuery({ queryKey: ['clients'], queryFn: () => request<ClientsResponse>('/api/clients'), refetchInterval: 15_000 })
+  const config = useQuery({ queryKey: ['config'], queryFn: () => request<PanelConfig>('/api/config'), staleTime: 60_000 })
+
+  const invalidate = () => qc.invalidateQueries({ queryKey: ['clients'] })
+  const fail = (e: Error) => void message.error(e.message)
+  const act = useMutation({
+    mutationFn: ({ path, body }: { path: string; body: unknown; ok: string }) => post(path, body),
+    onSuccess: async (_r, v) => {
+      await invalidate()
+      void message.success(v.ok)
+    },
+    onError: fail,
+  })
+
+  const data = list.data
+  const all = useMemo(() => data?.clients ?? [], [data])
+  const origin = config.data?.subscription_origin ?? ''
+  const dohUrl = config.data?.doh_url ?? ''
+  const publicIp = data?.public_ip ?? ''
+
+  const filtered = useMemo(() => {
+    const q = search.toLowerCase().trim()
+    return all.filter(
+      (c) =>
+        (statusFilter === 'all' || statusOf(c) === statusFilter) &&
+        (!q || c.name.toLowerCase().includes(q) || c.id.includes(q) || (c.allowed_ips ?? []).some((ip) => ip.includes(q))),
+    )
+  }, [all, search, statusFilter])
+
+  const actions: Actions = {
+    edit: (c) => setFormFor(c),
+    toggle: (c) => act.mutate({ path: '/api/clients/toggle', body: { id: c.id, enabled: !c.enabled }, ok: c.enabled ? t('clients.toggledOff') : t('clients.toggledOn') }),
+    renew: (c) => act.mutate({ path: '/api/clients/renew', body: { id: c.id, extend_days: 30 }, ok: t('clients.renewed') }),
+    remove: (c) =>
+      modal.confirm({
+        title: t('clients.deleteTitle'),
+        content: t('clients.deleteBody', { name: c.name, id: c.id }),
+        okText: t('clients.deleteOk'),
+        okButtonProps: { danger: true },
+        cancelText: t('common.cancel'),
+        onOk: () => act.mutateAsync({ path: '/api/clients/delete', body: { id: c.id }, ok: t('clients.deleted') }),
+      }),
+    setIp: (c) => setIpFor(c),
+    removeIp: (c, ip) =>
+      modal.confirm({
+        title: t('clients.removeIpTitle'),
+        content: t('clients.removeIpBody', { ip }),
+        okText: t('clients.removeIp'),
+        okButtonProps: { danger: true },
+        cancelText: t('common.cancel'),
+        onOk: () => act.mutateAsync({ path: '/api/clients/remove_ip', body: { id: c.id, ip }, ok: t('clients.ipRemoved') }),
+      }),
+    details: (c) => setDetailsFor(c),
+    copy: async (text, doneMsg) => void ((await copyText(text)) ? message.success(doneMsg ?? t('clients.copied')) : message.error(text)),
+    links: (c) => linksFor(c, origin, dohUrl, publicIp),
+  }
+
+  if (list.error && !data) {
+    return <Alert type="error" showIcon title={t('clients.loadFailed')} description={`${list.error.message}. ${t('clients.loadFailedBody')}`} action={<Button size="small" onClick={() => void list.refetch()}>{t('common.retry')}</Button>} />
+  }
+
+  const empty =
+    all.length === 0 ? (
+      <Empty description={<><div><b>{t('clients.emptyTitle')}</b></div>{t('clients.emptyBody')}</>}>
+        <Button type="primary" icon={<PlusOutlined />} onClick={() => setFormFor(null)}>{t('clients.add')}</Button>
+      </Empty>
+    ) : (
+      <Empty description={<><div><b>{t('clients.noMatch')}</b></div>{t('clients.noMatchBody', { n: all.length })}</>}>
+        <Button onClick={() => { setSearch(''); setStatusFilter('all') }}>{t('clients.clearFilters')}</Button>
+      </Empty>
+    )
+
+  return (
+    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      <PageHeader
+        title={t('clients.title')}
+        subtitle={t('clients.countSubtitle', { n: all.length.toLocaleString(i18n.language) })}
+        action={
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => setFormFor(null)}>
+            {t('clients.add')}
+          </Button>
+        }
+      />
+
+      {data && data.allow_all && <Alert type="warning" showIcon title={t('clients.modeWarnTitle')} description={t('clients.modeWarnBody')} />}
+
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <Input
+          allowClear
+          prefix={<SearchOutlined style={{ opacity: 0.5 }} />}
+          placeholder={t('clients.search')}
+          aria-label={t('clients.search')}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          style={{ flex: '1 1 220px', minWidth: 0, maxWidth: mobile ? undefined : 360 }}
+        />
+        <Select
+          value={statusFilter}
+          onChange={setStatusFilter}
+          style={{ flex: mobile ? '1 1 150px' : undefined, minWidth: 150 }}
+          aria-label={t('clients.colStatus')}
+          options={[{ value: 'all', label: t('clients.allStatuses') }, ...(['active', 'disabled', 'expired', 'noQuota'] as const).map((s) => ({ value: s, label: t(`clients.${s}`) }))]}
+        />
+      </div>
+
+      {mobile ? (
+        <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+          {!data && <Card loading />}
+          {data && filtered.length === 0 && <Card>{empty}</Card>}
+          {filtered.map((c) => (
+            <ClientCard key={c.id} c={c} a={actions} />
+          ))}
+        </Space>
+      ) : (
+        <Card styles={{ body: { padding: '4px 6px 8px' } }}>
+          <Table<ClientRow>
+            rowKey="id"
+            size="middle"
+            loading={list.isLoading}
+            dataSource={filtered}
+            pagination={filtered.length > 20 ? { pageSize: 20, showSizeChanger: false } : false}
+            locale={{ emptyText: empty }}
+            scroll={{ x: 'max-content' }}
+            columns={[
+              {
+                title: t('clients.colName'),
+                key: 'name',
+                render: (_, c) => (
+                  <div style={{ minWidth: 0 }}>
+                    <b style={{ overflowWrap: 'anywhere' }}>{c.name}</b>
+                    <div>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }} dir="ltr">
+                        {c.id}
+                      </Typography.Text>
+                    </div>
+                  </div>
+                ),
+              },
+              { title: t('clients.colStatus'), key: 'status', render: (_, c) => <StatusPill c={c} /> },
+              {
+                title: t('clients.colProfile'),
+                key: 'profile',
+                render: (_, c) => <Typography.Text type="secondary">{profileLabel(c.profile_plan, i18n.language === 'fa')}</Typography.Text>,
+              },
+              {
+                title: t('clients.colIp'),
+                key: 'ip',
+                render: (_, c) =>
+                  (c.allowed_ips ?? []).length ? (
+                    <span dir="ltr" style={{ fontSize: 13 }}>{(c.allowed_ips ?? []).join(', ')}</span>
+                  ) : (
+                    <Typography.Text type="secondary">—</Typography.Text>
+                  ),
+              },
+              { title: t('clients.colExpiry'), key: 'exp', render: (_, c) => <Expiry c={c} /> },
+              { title: t('clients.colTraffic'), key: 'traffic', render: (_, c) => <Traffic c={c} /> },
+              { title: '', key: 'actions', fixed: 'end', width: 52, render: (_, c) => <RowMenu c={c} a={actions} /> },
+            ]}
+          />
+        </Card>
+      )}
+
+      <ClientFormModal open={formFor !== undefined} client={formFor ?? null} allowedPlans={data?.allowed_plans ?? []} onClose={() => setFormFor(undefined)} onCreated={setCreated} />
+      <SetIpModal client={ipFor} onClose={() => setIpFor(null)} />
+      <DetailsModal c={detailsFor} onClose={() => setDetailsFor(null)} />
+      <Modal open={created !== null} title={t('clients.created')} onCancel={() => setCreated(null)} footer={<Button onClick={() => setCreated(null)}>OK</Button>} destroyOnHidden width="min(480px, calc(100vw - 24px))">
+        {created && (() => {
+          const l = actions.links(created)
+          return (
+            <Space orientation="vertical" style={{ width: '100%' }}>
+              <Typography.Text>{t('clients.createdBody')}</Typography.Text>
+              <Typography.Text strong>{created.name} · {created.id}</Typography.Text>
+              <Typography.Text type="secondary">{t('clients.fSecret')}</Typography.Text>
+              <Typography.Text code copyable dir="ltr">{created.register_secret}</Typography.Text>
+              <Space wrap>
+                <Button icon={<LinkOutlined />} onClick={() => actions.copy(l.portal)}>{t('clients.copyPortal')}</Button>
+                <Button icon={<SendOutlined />} onClick={() => actions.copy(l.card(created, t('clients.lifetime')), t('clients.cardCopied'))}>{t('clients.copyCard')}</Button>
+              </Space>
+            </Space>
+          )
+        })()}
+      </Modal>
+    </Space>
+  )
+}

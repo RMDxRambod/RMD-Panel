@@ -1,0 +1,242 @@
+package nodeagent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"whiteprivatedns/internal/database"
+)
+
+// The subscription portal on the node itself, as far as the current
+// architecture allows: the same /sub/<token> and POST /ip/<token>
+// (token + register secret) contract as the customer panel, served
+//
+//   - on plain HTTP 80 when the Host is the gateway/tenant domain
+//     (the shared SNI entry point routes that name locally instead of
+//     relaying it), and
+//   - on the DoH HTTPS listener (8443) when a certificate is configured.
+//
+// There is no TLS termination on 443 for the tenant domain in this MVP
+// (that needs a publicly trusted per-tenant certificate), so the
+// canonical subscription link should be hosted by the central/customer
+// panel over HTTPS and this surface is the node's local equivalent.
+// Token + secret only exist here when the central config syncs them.
+
+type portalHandler struct {
+	agent *Agent
+
+	mu       sync.Mutex
+	attempts map[string]time.Time // per-IP POST /ip cooldown
+}
+
+func (a *Agent) portal() http.Handler {
+	return &portalHandler{agent: a, attempts: map[string]time.Time{}}
+}
+
+// tenantForToken finds the tenant owning a subscription token.
+func (a *Agent) tenantForToken(token string) (*tenantRuntime, *database.Client, error) {
+	table := a.table.Load()
+	if table == nil || token == "" {
+		return nil, nil, database.ErrClientNotFound
+	}
+	for _, id := range table.order {
+		t := table.tenants[id]
+		if client, err := t.clients.LookupByToken(token); err == nil || errors.Is(err, database.ErrClientExpired) {
+			return t, client, err
+		}
+	}
+	return nil, nil, database.ErrClientNotFound
+}
+
+func (p *portalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/sub/"):
+		p.serveSubscription(w, r, strings.TrimPrefix(r.URL.Path, "/sub/"))
+	case strings.HasPrefix(r.URL.Path, "/api/sub/"):
+		p.serveSubscriptionJSON(w, r, strings.TrimPrefix(r.URL.Path, "/api/sub/"))
+	case strings.HasPrefix(r.URL.Path, "/ip/"):
+		p.serveRegisterIP(w, r, strings.TrimPrefix(r.URL.Path, "/ip/"))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (p *portalHandler) subscriptionView(tenant *tenantRuntime, client *database.Client) map[string]any {
+	used := tenant.clients.TrafficUsed(client)
+	view := map[string]any{
+		"name":               client.Name,
+		"tenant_id":          tenant.id,
+		"domain":             tenant.status().Domain,
+		"dns_ip":             p.agent.cfg.PublicIP,
+		"profile_plan":       client.ProfilePlan,
+		"enabled":            client.Enabled && tenant.isEnabled(),
+		"allowed_ips":        client.AllowedIPs,
+		"traffic_used_bytes": used,
+		"traffic_limit_gb":   client.TrafficLimitGB,
+		"quota_exceeded":     tenant.clients.QuotaExceeded(client),
+	}
+	if !client.ExpiresAt.IsZero() {
+		view["expires_at"] = client.ExpiresAt.Unix()
+	}
+	if d := tenant.status().Domain; d != "" {
+		view["dot_hostname"] = d
+		view["subscription_path"] = "/sub/" + client.Token
+	}
+	return view
+}
+
+func (p *portalHandler) serveSubscriptionJSON(w http.ResponseWriter, r *http.Request, token string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenant, client, err := p.agent.tenantForToken(token)
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil && !errors.Is(err, database.ErrClientExpired) {
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid subscription link"})
+		return
+	}
+	view := p.subscriptionView(tenant, client)
+	if errors.Is(err, database.ErrClientExpired) {
+		view["expired"] = true
+	}
+	_ = json.NewEncoder(w).Encode(view)
+}
+
+func (p *portalHandler) serveSubscription(w http.ResponseWriter, r *http.Request, token string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		p.serveSubscriptionJSON(w, r, token)
+		return
+	}
+	tenant, client, err := p.agent.tenantForToken(token)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err != nil && !errors.Is(err, database.ErrClientExpired) {
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, "<!doctype html><html lang=\"fa\" dir=\"rtl\"><meta charset=\"utf-8\"><title>اشتراک</title><body style=\"font-family:sans-serif;background:#0b0b10;color:#eee;padding:2rem\"><h1>لینک اشتراک معتبر نیست</h1></body></html>")
+		return
+	}
+	view := p.subscriptionView(tenant, client)
+	expires := "—"
+	if ts, ok := view["expires_at"].(int64); ok {
+		expires = time.Unix(ts, 0).Format("2006-01-02")
+	}
+	fmt.Fprintf(w, `<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>اشتراک %s</title><body style="font-family:sans-serif;background:#0b0b10;color:#eee;padding:2rem;line-height:2">
+<h1>%s</h1>
+<p>DNS: <b dir="ltr">%s</b></p>
+<p>پلن: %s</p>
+<p>انقضا: %s</p>
+<p>مصرف: %d بایت</p>
+<p>برای ثبت آی‌پی جدید، با رمز ثبت به <code dir="ltr">POST /ip/&lt;token&gt;</code> درخواست بفرستید.</p>
+</body></html>`,
+		html.EscapeString(client.Name), html.EscapeString(client.Name),
+		html.EscapeString(p.agent.cfg.PublicIP), html.EscapeString(client.ProfilePlan),
+		expires, view["traffic_used_bytes"])
+}
+
+// serveRegisterIP is the subscriber's one write, mirroring the panel:
+// token in the path, register secret in the JSON body, optional explicit
+// IP (default: the caller's own address). Wrong token and wrong secret
+// are indistinguishable.
+func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, token string) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "POST with your registration secret", "reason": "method"})
+		return
+	}
+	clientIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if clientIP == "" {
+		clientIP = r.RemoteAddr
+	}
+	if !p.allowAttempt(clientIP) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many attempts", "reason": "rate_limited"})
+		return
+	}
+	var req struct {
+		Secret string `json:"secret"`
+		IP     string `json:"ip"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "body must be JSON {secret, ip?}", "reason": "invalid"})
+		return
+	}
+	tenant, _, lookupErr := p.agent.tenantForToken(token)
+	if lookupErr != nil && !errors.Is(lookupErr, database.ErrClientExpired) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Invalid subscription token or registration secret", "reason": "secret"})
+		return
+	}
+	if !tenant.isEnabled() {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "This service is disabled. Contact your provider.", "reason": "disabled"})
+		return
+	}
+	bindIP := strings.TrimSpace(req.IP)
+	if bindIP == "" {
+		bindIP = clientIP
+	}
+	client, already, err := tenant.clients.RegisterIP(token, req.Secret, bindIP)
+	if err != nil {
+		status, reason, msg := http.StatusBadRequest, "invalid", err.Error()
+		switch {
+		case errors.Is(err, database.ErrClientNotFound):
+			status, reason, msg = http.StatusUnauthorized, "secret", "Invalid subscription token or registration secret"
+		case errors.Is(err, database.ErrClientSuspended):
+			status, reason, msg = http.StatusForbidden, "suspended", "This subscription has been suspended. Contact your provider."
+		case errors.Is(err, database.ErrClientExpired):
+			status, reason, msg = http.StatusForbidden, "expired", "This subscription has expired."
+		case errors.Is(err, database.ErrQuotaExceeded):
+			status, reason, msg = http.StatusForbidden, "quota", "This subscription's traffic allowance is exhausted."
+		case errors.Is(err, database.ErrDuplicateIPConflict):
+			status, reason, msg = http.StatusConflict, "conflict", "This IP address is already registered to another subscription. Contact your provider."
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "reason": reason})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success":            true,
+		"already_bound":      already,
+		"bound_ip":           bindIP,
+		"detected_ip":        clientIP,
+		"dns_ip":             p.agent.cfg.PublicIP,
+		"traffic_used_bytes": tenant.clients.TrafficUsed(client),
+		"traffic_limit_gb":   client.TrafficLimitGB,
+	})
+}
+
+// allowAttempt is a small per-IP cooldown on registration attempts.
+func (p *portalHandler) allowAttempt(ip string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if last, ok := p.attempts[ip]; ok && now.Sub(last) < time.Second {
+		return false
+	}
+	if len(p.attempts) > 10000 {
+		for k, v := range p.attempts {
+			if now.Sub(v) > time.Minute {
+				delete(p.attempts, k)
+			}
+		}
+	}
+	p.attempts[ip] = now
+	return true
+}

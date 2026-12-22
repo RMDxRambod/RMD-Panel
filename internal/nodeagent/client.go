@@ -1,0 +1,513 @@
+package nodeagent
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/version"
+)
+
+// The outbound management contract. The node only ever dials out:
+//
+//	POST /api/node/join       one-time join code -> node_id + credential
+//	POST /api/node/heartbeat  Bearer credential -> desired state + config
+//
+// Both go to the panel address from the instance config (panel_url, or
+// the RMD_PANEL_URL environment variable) — the open-source binary
+// embeds no panel address. There is no inbound management listener, and
+// neither the join code nor the credential is ever logged or written
+// anywhere except the 0600 credential file.
+//
+// Join idempotency (server requirement): a join whose response is lost
+// after the one-time code was consumed must be retryable with the same
+// code + instance_id and return the same node_id/pending credential. The
+// agent persists instance_id before spending the code for exactly this
+// reason.
+//
+// Approval flow: join lands in pending_approval. The pending credential
+// may only poll heartbeat; the panel must not send user/plan
+// config and the node serves nobody until an admin approves it in the
+// panel (approving the reported IP/domain and key fingerprint). The
+// heartbeat that first reports approved carries the final credential
+// (and may carry an issued node certificate for the node's CSR plus the
+// confirmed public_ip/domain); the server must keep delivering that same
+// final credential to the pending credential until the node heartbeats
+// with it, so a lost approval response cannot strand the node.
+
+type JoinRequest struct {
+	JoinCode   string `json:"join_code"`
+	InstanceID string `json:"instance_id"`
+	Mode       Mode   `json:"mode"`
+	Name       string `json:"name,omitempty"`
+	Version    string `json:"version"`
+	BindIP     string `json:"bind_ip"`
+	PublicIP   string `json:"public_ip"`
+	Domain     string `json:"domain,omitempty"`
+	Hostname   string `json:"hostname,omitempty"`
+	// The node-generated identity the admin approves: Ed25519 public key,
+	// its SHA-256 fingerprint, and a CSR for an issued certificate.
+	PublicKey      string `json:"public_key,omitempty"`
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	CSRPEM         string `json:"csr_pem,omitempty"`
+	// Ports are the standard end-user ports this instance binds; reported
+	// so the panel can show what customers should configure.
+	Ports map[string]int `json:"ports"`
+}
+
+type JoinResponse struct {
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+	NodeID string `json:"node_id"`
+	// GatewayID is the panel's name for the same id (alias).
+	GatewayID            string `json:"gateway_id,omitempty"`
+	Credential           string `json:"credential"`
+	NodeCredential       string `json:"node_credential"`
+	Token                string `json:"token"`
+	Enabled              *bool  `json:"enabled,omitempty"`
+	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec,omitempty"`
+	// HeartbeatIntervalSeconds is the panel's alias for the above.
+	HeartbeatIntervalSeconds int           `json:"heartbeat_interval_seconds,omitempty"`
+	ConfigVersion            int64         `json:"config_version,omitempty"`
+	Config                   *RemoteConfig `json:"config,omitempty"`
+	ServerTime               int64         `json:"server_time,omitempty"`
+	// PendingToken is the pre-approval polling credential (status
+	// pending_approval). Credential/NodeCredential/Token are the final
+	// credential when the join was pre-approved.
+	PendingToken    string `json:"pending_token,omitempty"`
+	PublicIP        string `json:"public_ip,omitempty"`
+	Domain          string `json:"domain,omitempty"`
+	NodeCertificate string `json:"node_certificate,omitempty"`
+	ExpiresAt       int64  `json:"expires_at,omitempty"`
+}
+
+// credentialValue accepts the field-name variants a central implementation
+// might reasonably choose; the documented contract is "credential".
+func (r *JoinResponse) credentialValue() string {
+	for _, v := range []string{r.Credential, r.NodeCredential, r.Token, r.PendingToken} {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+type HeartbeatRequest struct {
+	NodeID         string         `json:"node_id"`
+	InstanceID     string         `json:"instance_id"`
+	Mode           Mode           `json:"mode"`
+	Name           string         `json:"name,omitempty"`
+	Version        string         `json:"version"`
+	BindIP         string         `json:"bind_ip"`
+	PublicIP       string         `json:"public_ip"`
+	Domain         string         `json:"domain,omitempty"`
+	Hostname       string         `json:"hostname,omitempty"`
+	KeyFingerprint string         `json:"key_fingerprint,omitempty"`
+	Ports          map[string]int `json:"ports"`
+	State          string         `json:"state"`
+	Enabled        bool           `json:"enabled"`
+	Serving        bool           `json:"serving"`
+	ConfigVersion  int64          `json:"config_version"` // last successfully applied
+	Health         HealthReport   `json:"health"`
+	Usage          NodeUsage      `json:"usage"`
+	Tenants        []TenantUsage  `json:"tenants,omitempty"`
+	Alerts         []string       `json:"alerts,omitempty"`
+	UpdateStatus   string         `json:"update_status,omitempty"`
+}
+
+type HealthReport struct {
+	State         string         `json:"state"`
+	Serving       bool           `json:"serving"`
+	Enabled       bool           `json:"enabled"`
+	ConfigVersion int64          `json:"config_version"`
+	LastError     string         `json:"last_error,omitempty"`
+	UptimeSec     int64          `json:"uptime_sec"`
+	Tenants       []TenantStatus `json:"tenants,omitempty"`
+}
+
+// NodeUsage is approximate-but-real usage from the core counters since
+// process start. BootID changes every start so the central side can tell
+// a counter reset from negative usage. Per-client traffic is cumulative
+// (persisted), not since-boot.
+type NodeUsage struct {
+	BootID           string  `json:"boot_id"`
+	UptimeSec        int64   `json:"uptime_sec"`
+	DNSQueries       uint64  `json:"dns_queries"`
+	AccessDenied     uint64  `json:"access_denied"`
+	RateLimited      uint64  `json:"rate_limited"`
+	ActiveRelays     int64   `json:"active_relays"`
+	TotalRelays      uint64  `json:"total_relays"`
+	BytesSent        uint64  `json:"bytes_sent"`
+	BytesRecv        uint64  `json:"bytes_recv"`
+	RelaysRefused    uint64  `json:"relays_refused"`
+	RelaysUnreadable uint64  `json:"relays_unreadable"`
+	CacheItems       int     `json:"cache_items"`
+	CacheHits        uint64  `json:"cache_hits"`
+	CacheMisses      uint64  `json:"cache_misses"`
+	CPUPercent       float64 `json:"cpu_percent,omitempty"`
+	MemUsedMB        float64 `json:"mem_used_mb,omitempty"`
+	MemTotalMB       float64 `json:"mem_total_mb,omitempty"`
+	MemPercent       float64 `json:"mem_percent,omitempty"`
+	Goroutines       int     `json:"goroutines"`
+	DiskPercent      float64 `json:"disk_percent,omitempty"`
+	DiskFreeMB       float64 `json:"disk_free_mb,omitempty"`
+}
+
+type TenantUsage struct {
+	TenantID     string        `json:"tenant_id"`
+	Enabled      bool          `json:"enabled"`
+	Domain       string        `json:"domain,omitempty"`
+	AllowedPlans []string      `json:"allowed_plans,omitempty"`
+	Clients      int           `json:"clients"`
+	MaxClients   int           `json:"max_clients,omitempty"`
+	ExpiresAt    int64         `json:"expires_at,omitempty"`
+	TrafficUsed  uint64        `json:"traffic_used_bytes"`
+	TrafficCap   uint64        `json:"traffic_cap_bytes,omitempty"`
+	DNSQueries   uint64        `json:"dns_queries"`
+	AccessDenied uint64        `json:"access_denied"`
+	RateLimited  uint64        `json:"rate_limited"`
+	RelayBytes   uint64        `json:"relay_bytes"` // both directions + handshake, since boot
+	ActiveRelays int64         `json:"active_relays"`
+	TotalRelays  uint64        `json:"total_relays"`
+	CacheItems   int           `json:"cache_items"`
+	CacheHits    uint64        `json:"cache_hits"`
+	CacheMisses  uint64        `json:"cache_misses"`
+	ClientUsage  []ClientUsage `json:"client_usage,omitempty"`
+}
+
+type ClientUsage struct {
+	ID               string  `json:"id"`
+	TrafficUsedBytes uint64  `json:"traffic_used_bytes"` // cumulative, persisted + pending
+	TrafficLimitGB   float64 `json:"traffic_limit_gb"`
+	Enabled          bool    `json:"enabled"`
+	ExpiresAt        int64   `json:"expires_at,omitempty"`
+	// AllowedIPs/MaxClients report the account's registered
+	// IPs/devices so a registration made on the node portal is
+	// persisted by the panel instead of being overwritten by the
+	// next config snapshot.
+	AllowedIPs []string `json:"allowed_ips,omitempty"`
+	MaxClients int      `json:"max_clients,omitempty"`
+}
+
+type HeartbeatResponse struct {
+	// Status: pending_approval | approved | ok | rejected | disabled |
+	// expired | revoked | invalid_credential | duplicate_credential …
+	Status                   string        `json:"status"`
+	Error                    string        `json:"error,omitempty"`
+	NodeID                   string        `json:"node_id,omitempty"`
+	GatewayID                string        `json:"gateway_id,omitempty"`
+	Enabled                  *bool         `json:"enabled,omitempty"`
+	HeartbeatIntervalSec     int           `json:"heartbeat_interval_sec,omitempty"`
+	HeartbeatIntervalSeconds int           `json:"heartbeat_interval_seconds,omitempty"`
+	ConfigVersion            int64         `json:"config_version,omitempty"`
+	Config                   *RemoteConfig `json:"config,omitempty"`
+	ServerTime               int64         `json:"server_time,omitempty"`
+	// Credential carries the final credential on approval (and on
+	// rotation/renewal). PendingToken may refresh the polling credential.
+	Credential      string           `json:"credential,omitempty"`
+	NodeCredential  string           `json:"node_credential,omitempty"`
+	Token           string           `json:"token,omitempty"`
+	PendingToken    string           `json:"pending_token,omitempty"`
+	PublicIP        string           `json:"public_ip,omitempty"`
+	Domain          string           `json:"domain,omitempty"`
+	NodeCertificate string           `json:"node_certificate,omitempty"`
+	ExpiresAt       int64            `json:"expires_at,omitempty"`
+	Update          *UpdateDirective `json:"update,omitempty"`
+}
+
+// heartbeatIntervalSec accepts both field-name variants.
+func (r *JoinResponse) heartbeatIntervalSec() int {
+	if r.HeartbeatIntervalSec > 0 {
+		return r.HeartbeatIntervalSec
+	}
+	return r.HeartbeatIntervalSeconds
+}
+
+func (r *HeartbeatResponse) heartbeatIntervalSec() int {
+	if r.HeartbeatIntervalSec > 0 {
+		return r.HeartbeatIntervalSec
+	}
+	return r.HeartbeatIntervalSeconds
+}
+
+func (r *HeartbeatResponse) finalCredential() string {
+	for _, v := range []string{r.Credential, r.NodeCredential, r.Token} {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func normalizedStatus(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func (r *HeartbeatResponse) isPending() bool {
+	switch normalizedStatus(r.Status) {
+	case "pending_approval", "pending", "awaiting_approval":
+		return true
+	}
+	return false
+}
+
+func (r *HeartbeatResponse) isApproved() bool {
+	switch normalizedStatus(r.Status) {
+	case "approved", "ok", "active", "enabled", "joined":
+		return true
+	}
+	return false
+}
+
+func (r *HeartbeatResponse) isRejected() bool {
+	switch normalizedStatus(r.Status) {
+	case "rejected", "denied", "refused":
+		return true
+	}
+	return false
+}
+
+func (r *HeartbeatResponse) isExpired() bool {
+	switch normalizedStatus(r.Status) {
+	case "expired", "credential_expired":
+		return true
+	}
+	return false
+}
+
+// isAuthInvalid: the credential itself is wrong/unknown. Unlike a
+// transport failure (keep serving the cached config), this fails closed.
+func (r *HeartbeatResponse) isAuthInvalid() bool {
+	switch normalizedStatus(r.Status) {
+	case "invalid_credential", "invalid_gateway_credential", "gateway_mismatch",
+		"unauthorized", "invalid_token", "unknown_node":
+		return true
+	}
+	return false
+}
+
+func (r *HeartbeatResponse) isDuplicate() bool {
+	switch normalizedStatus(r.Status) {
+	case "duplicate_credential", "duplicate", "credential_conflict", "already_joined",
+		"instance_mismatch":
+		return true
+	}
+	return false
+}
+
+// desiredEnabled interprets the response's enable/disable signal. An
+// explicit enabled flag wins; otherwise a disabled-ish status means
+// disabled and anything else keeps the current state (nil = unchanged).
+func (r *HeartbeatResponse) desiredEnabled() *bool {
+	if r.Enabled != nil {
+		return r.Enabled
+	}
+	if r.Config != nil && r.Config.Enabled != nil {
+		return r.Config.Enabled
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Status)) {
+	case "disabled", "suspended", "unavailable", "inactive", "paused", "pause", "revoked",
+		"pending_approval", "pending", "awaiting_approval", "rejected", "denied",
+		"expired", "credential_expired", "invalid_credential",
+		"invalid_gateway_credential", "gateway_mismatch", "unauthorized",
+		"duplicate_credential", "credential_conflict", "instance_mismatch":
+		f := false
+		return &f
+	case "ok", "active", "enabled", "joined", "approved":
+		t := true
+		return &t
+	}
+	return nil
+}
+
+func (r *HeartbeatResponse) revoked() bool {
+	return strings.EqualFold(strings.TrimSpace(r.Status), "revoked")
+}
+
+// centralClient is the outbound HTTPS client. baseURL is the embedded
+// connect endpoint in production; tests point it at an httptest server.
+type centralClient struct {
+	baseURL  string
+	http     *http.Client
+	identity *nodeIdentity
+}
+
+// setIdentity installs the node key: requests are signed and the node
+// certificate is presented as a TLS client certificate.
+func (c *centralClient) setIdentity(id *nodeIdentity) {
+	c.identity = id
+	if id == nil {
+		return
+	}
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{id.certificate},
+		},
+	}
+	if c.http == nil {
+		c.http = &http.Client{Timeout: 20 * time.Second, Transport: transport}
+	} else if c.http.Transport == nil {
+		clone := *c.http
+		clone.Transport = transport
+		c.http = &clone
+	}
+}
+
+func newCentralClient(panelURL string) *centralClient {
+	return &centralClient{
+		baseURL: strings.TrimSuffix(strings.TrimSpace(panelURL), "/"),
+		http:    &http.Client{Timeout: 20 * time.Second},
+	}
+}
+
+// validateBaseURL enforces HTTPS for the management channel. Plain HTTP
+// is accepted only for loopback (tests / local development), never for a
+// routable address: the join code and credential travel on this channel.
+func validateBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("panel_url is not set or not a valid URL (set panel_url in the node config or RMD_PANEL_URL to the panel address shown in the join instructions)")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		if host == "localhost" {
+			return nil
+		}
+	}
+	return fmt.Errorf("panel_url must be https (got scheme %q)", u.Scheme)
+}
+
+func (c *centralClient) post(ctx context.Context, path, bearer string, payload, out any) (int, error) {
+	if err := validateBaseURL(c.baseURL); err != nil {
+		return 0, err
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, fmt.Errorf("build central request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "RMD-NODE/"+version.Display())
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if c.identity != nil {
+		ts := time.Now().Unix()
+		req.Header.Set("X-Node-Timestamp", strconv.FormatInt(ts, 10))
+		req.Header.Set("X-Node-Signature", c.identity.sign(path, body, ts))
+		req.Header.Set("X-Node-Public-Key", c.identity.publicKeyHex())
+		req.Header.Set("X-Node-Key-Fingerprint", c.identity.fingerprint)
+	}
+	hc := c.http
+	if hc == nil {
+		hc = &http.Client{Timeout: 20 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		// The error may carry the URL (host) but never the payload, so
+		// the join code / credential cannot leak through it.
+		return 0, fmt.Errorf("could not reach central service: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return resp.StatusCode, fmt.Errorf("read central response: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return resp.StatusCode, fmt.Errorf("central service answered HTTP %d with an empty body", resp.StatusCode)
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return resp.StatusCode, fmt.Errorf("central service answered HTTP %d with a non-JSON body", resp.StatusCode)
+	}
+	return resp.StatusCode, nil
+}
+
+func centralRefusal(op string, code int, status, msg string) error {
+	msg = strings.TrimSpace(msg)
+	if len(msg) > 300 {
+		msg = msg[:300]
+	}
+	if status != "" && msg != "" {
+		return fmt.Errorf("%s refused by central service (HTTP %d, %s): %s", op, code, status, msg)
+	}
+	if status != "" {
+		return fmt.Errorf("%s refused by central service (HTTP %d, %s)", op, code, status)
+	}
+	if msg != "" {
+		return fmt.Errorf("%s refused by central service (HTTP %d): %s", op, code, msg)
+	}
+	return fmt.Errorf("%s refused by central service (HTTP %d)", op, code)
+}
+
+// Join spends the one-time code exactly once per call. The caller must
+// not retry with a fresh code automatically; a transport failure may be
+// retried with the same code + instance_id (see contract note above).
+func (c *centralClient) Join(ctx context.Context, req JoinRequest) (*JoinResponse, error) {
+	var resp JoinResponse
+	code, err := c.post(ctx, "/api/node/join", "", req, &resp)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK && code != http.StatusCreated {
+		return nil, centralRefusal("join", code, resp.Status, resp.Error)
+	}
+	switch normalizedStatus(resp.Status) {
+	case "", "pending_approval", "pending", "awaiting_approval", "approved", "joined", "ok", "active":
+	default:
+		return nil, centralRefusal("join", code, resp.Status, resp.Error)
+	}
+	if resp.NodeID == "" {
+		resp.NodeID = resp.GatewayID
+	}
+	if resp.HeartbeatIntervalSec == 0 {
+		resp.HeartbeatIntervalSec = resp.HeartbeatIntervalSeconds
+	}
+	if resp.NodeID == "" || resp.credentialValue() == "" {
+		return nil, fmt.Errorf("join response is missing node_id or credential")
+	}
+	return &resp, nil
+}
+
+// Heartbeat reports health/usage and returns the desired state plus, when
+// the applied config_version is behind, the full versioned snapshot.
+func (c *centralClient) Heartbeat(ctx context.Context, cred *Credential, req HeartbeatRequest) (*HeartbeatResponse, error) {
+	var resp HeartbeatResponse
+	code, err := c.post(ctx, "/api/node/heartbeat", cred.Credential, req, &resp)
+	if err != nil {
+		return nil, err
+	}
+	// Decision/auth states arrive as a refusal status with a JSON body
+	// the agent must still act on (pending, rejected, disabled, expired,
+	// wrong/duplicate credential), so they are not transport errors.
+	if resp.HeartbeatIntervalSec == 0 {
+		resp.HeartbeatIntervalSec = resp.HeartbeatIntervalSeconds
+	}
+	if resp.isPending() || resp.isRejected() || resp.isExpired() ||
+		resp.isAuthInvalid() || resp.isDuplicate() || resp.revoked() ||
+		(resp.desiredEnabled() != nil && !*resp.desiredEnabled()) {
+		return &resp, nil
+	}
+	if code != http.StatusOK {
+		return nil, centralRefusal("heartbeat", code, resp.Status, resp.Error)
+	}
+	return &resp, nil
+}

@@ -1,0 +1,270 @@
+package nodeagent
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// UpdateDirective is a panel-pushed node update: download the binary
+// over HTTPS, verify SHA-256, stage it in the data dir. Applying is
+// done by the per-instance systemd path watcher running a
+// root-owned installer helper, which swaps the
+// binary, health-checks the service and rolls back on failure — the
+// running agent never replaces itself mid-flight and the installer
+// does not need to be run by hand.
+type UpdateDirective struct {
+	Version string `json:"version"`
+	URL     string `json:"url"`
+	SHA256  string `json:"sha256"`
+}
+
+type stagedUpdate struct {
+	Version  string `json:"version"`
+	SHA256   string `json:"sha256"`
+	StagedAt int64  `json:"staged_at"`
+}
+
+func (c *InstanceConfig) stagedUpdateBinary() string {
+	return filepath.Join(c.DataDir, "rmd-node.update")
+}
+
+func (c *InstanceConfig) stagedUpdateMeta() string {
+	return filepath.Join(c.DataDir, "update-staged.json")
+}
+
+// maybeStageUpdate downloads+verifies a directive once per
+// version+checksum. It runs in the background so a slow download
+// never delays heartbeat/config application.
+func (a *Agent) maybeStageUpdate(d *UpdateDirective) {
+	if d == nil || d.Version == "" || d.URL == "" || d.SHA256 == "" {
+		return
+	}
+	key := d.Version + "|" + strings.ToLower(d.SHA256)
+	a.mu.Lock()
+	if a.updateKey == key {
+		a.mu.Unlock()
+		return
+	}
+	a.updateKey = key
+	a.updateStatus = "downloading " + d.Version
+	a.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(),
+			10*time.Minute)
+		defer cancel()
+		status, err := a.stageUpdate(ctx, d)
+		a.mu.Lock()
+		if err != nil {
+			a.updateStatus = "failed: " + err.Error()
+			// Allow a later heartbeat to retry the same directive.
+			a.updateKey = ""
+			log.Printf("[Node] update staging failed: %v", err)
+		} else {
+			a.updateStatus = status
+			log.Printf("[Node] update %s", status)
+		}
+		a.mu.Unlock()
+		a.writeStatus()
+	}()
+}
+
+func (a *Agent) stageUpdate(ctx context.Context,
+	d *UpdateDirective) (string, error) {
+	parsed, err := url.Parse(d.URL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+		return "", fmt.Errorf("update URL must be HTTPS")
+	}
+	want := strings.ToLower(strings.TrimSpace(d.SHA256))
+	if len(want) != 64 {
+		return "", fmt.Errorf("update sha256 malformed")
+	}
+	if _, err := hex.DecodeString(want); err != nil {
+		return "", fmt.Errorf("update sha256 malformed")
+	}
+	// Already staged and intact: nothing to download again.
+	if meta, err := os.ReadFile(a.cfg.stagedUpdateMeta()); err == nil {
+		var staged stagedUpdate
+		if json.Unmarshal(meta, &staged) == nil &&
+			staged.Version == d.Version && staged.SHA256 == want {
+			if sum, err := fileSHA256(
+				a.cfg.stagedUpdateBinary()); err == nil &&
+				sum == want {
+				return "staged " + d.Version +
+					" (auto-apply watcher will install it)", nil
+			}
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		d.URL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "RMD-Node-Update")
+	client := &http.Client{Timeout: 10 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("download: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download HTTP %d", resp.StatusCode)
+	}
+	tmp, err := os.CreateTemp(a.cfg.DataDir, "rmd-node-update-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	hash := sha256.New()
+	// 256MB hard cap: a node binary is ~20MB; anything bigger is
+	// not our update and must not fill the disk.
+	written, err := io.Copy(io.MultiWriter(tmp, hash),
+		io.LimitReader(resp.Body, 256<<20+1))
+	if err != nil {
+		tmp.Close()
+		return "", fmt.Errorf("download: %w", err)
+	}
+	if written > 256<<20 {
+		tmp.Close()
+		return "", fmt.Errorf("update binary too large")
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	got := hex.EncodeToString(hash.Sum(nil))
+	if got != want {
+		return "", fmt.Errorf(
+			"checksum mismatch (got %s, want %s); staged update discarded",
+			got[:12], want[:12])
+	}
+	if err := os.Rename(tmpName,
+		a.cfg.stagedUpdateBinary()); err != nil {
+		return "", err
+	}
+	meta, _ := json.Marshal(stagedUpdate{
+		Version: d.Version, SHA256: want,
+		StagedAt: time.Now().Unix()})
+	if err := writeFileAtomic(a.cfg.stagedUpdateMeta(), meta,
+		0o644); err != nil {
+		return "", err
+	}
+	return "staged " + d.Version +
+		" (auto-apply watcher will install it)", nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// heartbeatWait is the delay before the next heartbeat: the panel
+// interval normally, exponential backoff with jitter on failures,
+// and a fast poll while pending approval so approval lands quickly.
+func heartbeatWait(interval time.Duration, failures int,
+	pending bool, jitter func() float64) time.Duration {
+	if pending && failures == 0 {
+		if interval > 5*time.Second {
+			return 5 * time.Second
+		}
+		return interval
+	}
+	wait := interval
+	if failures > 0 {
+		shift := failures
+		if shift > 3 {
+			shift = 3
+		}
+		wait = interval << shift
+		if wait > 5*time.Minute {
+			wait = 5 * time.Minute
+		}
+	}
+	if jitter != nil {
+		// ±20% jitter so a fleet reconnecting after a panel outage
+		// does not stampede in lockstep.
+		wait = time.Duration(float64(wait) *
+			(0.8 + 0.4*jitter()))
+	}
+	if wait < time.Second {
+		wait = time.Second
+	}
+	return wait
+}
+
+// randFloat returns [0,1) from crypto/rand for heartbeat jitter.
+func randFloat() float64 {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0.5
+	}
+	return float64(uint16(b[0])<<8|uint16(b[1])) / 65536.0
+}
+
+// rotateLogFile moves an oversized log to <path>.1 (one generation;
+// the installer/systemd journal keeps the rest of the history).
+func rotateLogFile(path string, maxBytes int64) {
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < maxBytes {
+		return
+	}
+	_ = os.Rename(path, path+".1")
+}
+
+// rotatingWriter caps the node log file: at maxBytes it rotates to
+// <path>.1 and starts fresh, so a chatty node cannot fill the disk.
+type rotatingWriter struct {
+	path     string
+	file     *os.File
+	maxBytes int64
+	written  int64
+}
+
+func (w *rotatingWriter) Write(p []byte) (int, error) {
+	if w.written == 0 {
+		if info, err := w.file.Stat(); err == nil {
+			w.written = info.Size()
+		}
+	}
+	if w.written+int64(len(p)) > w.maxBytes {
+		_ = w.file.Close()
+		_ = os.Rename(w.path, w.path+".1")
+		f, err := os.OpenFile(w.path,
+			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		w.file = f
+		w.written = 0
+	}
+	n, err := w.file.Write(p)
+	w.written += int64(n)
+	return n, err
+}

@@ -1,0 +1,363 @@
+package nodeagent
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/core/matcher"
+)
+
+// RemoteConfig is the versioned snapshot the central service sends at
+// join and whenever config_version moves. It is a full snapshot, not a
+// delta: tenants or clients absent from it are removed locally. That
+// makes application idempotent — re-applying the same version is a
+// no-op, and a failed apply is retried by simply receiving it again.
+//
+// Canonical shape (gateway; dedicated is the same with one tenant):
+//
+//	{
+//	  "config_version": 42,
+//	  "enabled": true,
+//	  "default_tenant_id": "t1",            // optional, for unknown IPs
+//	  "tenants": [{
+//	    "tenant_id": "t1", "enabled": true, "domain": "t1.example.com",
+//	    "allowed_plans": ["gaming"], "allow_all": false,
+//	    "rules": {"enable_riot": true},
+//	    "custom_blocked": [], "custom_direct": [],
+//	    "clients": [{
+//	      "id": "c1", "name": "…", "allowed_ips": ["203.0.113.7"],
+//	      "profile_plan": "gaming", "custom_policies": [],
+//	      "traffic_limit_gb": 50, "traffic_used_bytes": 123,
+//	      "expires_at": 1798761600, "enabled": true
+//	    }]
+//	  }]
+//	}
+//
+// A legacy single-tenant shape ({enabled, allowed_plans, clients, …} with
+// no tenants array) is normalised to one tenant named after the node.
+type RemoteConfig struct {
+	ConfigVersion int64 `json:"config_version"`
+	Enabled       *bool `json:"enabled,omitempty"`
+	// ExpiresAt is the whole node/gateway expiry (unix/RFC3339); past it
+	// listeners close exactly like a disable.
+	ExpiresAt       FlexUnix       `json:"expires_at,omitempty"`
+	DefaultTenantID string         `json:"default_tenant_id,omitempty"`
+	Tenants         []RemoteTenant `json:"tenants,omitempty"`
+
+	// Legacy single-tenant fields (used only when Tenants is empty).
+	Domain       string   `json:"domain,omitempty"`
+	AllowedPlans []string `json:"allowed_plans,omitempty"`
+	// PlanDefinitions is the panel-synced category set per plan
+	// (enable_* keys). Absent = built-in defaults; present replaces
+	// the default definition of each named plan.
+	PlanDefinitions map[string][]string `json:"plan_definitions,omitempty"`
+	AllowAll        bool                `json:"allow_all,omitempty"`
+	Rules           map[string]bool     `json:"rules,omitempty"`
+	CustomBlocked   []string            `json:"custom_blocked,omitempty"`
+	CustomDirect    []string            `json:"custom_direct,omitempty"`
+	Clients         []RemoteClient      `json:"clients,omitempty"`
+}
+
+type RemoteTenant struct {
+	TenantID string `json:"tenant_id"`
+	NodeID   string `json:"node_id,omitempty"` // alias for tenant_id
+	Enabled  *bool  `json:"enabled,omitempty"`
+	Domain   string `json:"domain,omitempty"`
+	// SNIDomains are the tenant's extra names (panel sni_domains);
+	// they serve the subscription portal on plain HTTP like Domain.
+	SNIDomains   []string `json:"sni_domains,omitempty"`
+	AllowedPlans []string `json:"allowed_plans,omitempty"`
+	// PlanDefinitions is the panel-synced category set per plan for
+	// this tenant; absent = built-in defaults.
+	PlanDefinitions map[string][]string `json:"plan_definitions,omitempty"`
+	AllowAll        bool                `json:"allow_all,omitempty"`
+	Rules           map[string]bool     `json:"rules,omitempty"`
+	CustomBlocked   []string            `json:"custom_blocked,omitempty"`
+	CustomDirect    []string            `json:"custom_direct,omitempty"`
+	// RateLimitQPS overrides the instance default for this tenant when
+	// present; negative disables limiting for the tenant.
+	RateLimitQPS *int `json:"rate_limit_qps,omitempty"`
+	// ExpiresAt is this logical node's expiry; MaxClients and
+	// TrafficLimitGB/Bytes are its caps (0 = uncapped). A snapshot whose
+	// client list exceeds MaxClients is rejected whole.
+	ExpiresAt         FlexUnix       `json:"expires_at,omitempty"`
+	MaxClients        int            `json:"max_clients,omitempty"`
+	TrafficLimitGB    float64        `json:"traffic_limit_gb,omitempty"`
+	TrafficLimitBytes uint64         `json:"traffic_limit_bytes,omitempty"`
+	Clients           []RemoteClient `json:"clients,omitempty"`
+}
+
+func (t *RemoteTenant) ID() string {
+	if strings.TrimSpace(t.TenantID) != "" {
+		return strings.TrimSpace(t.TenantID)
+	}
+	return strings.TrimSpace(t.NodeID)
+}
+
+func (t *RemoteTenant) IsEnabled() bool { return t.Enabled == nil || *t.Enabled }
+
+// FlexUnix accepts unix seconds or an RFC3339 string for expires_at.
+type FlexUnix int64
+
+func (f *FlexUnix) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*f = 0
+		return nil
+	}
+	var secs int64
+	if err := json.Unmarshal(data, &secs); err == nil {
+		*f = FlexUnix(secs)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("expires_at must be unix seconds or RFC3339")
+	}
+	if strings.TrimSpace(s) == "" {
+		*f = 0
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return fmt.Errorf("expires_at %q is not RFC3339: %w", s, err)
+	}
+	*f = FlexUnix(t.Unix())
+	return nil
+}
+
+func (f FlexUnix) MarshalJSON() ([]byte, error) { return json.Marshal(int64(f)) }
+
+// RemoteClient is one subscriber account as the node needs it. DNS/SNI
+// access is by registered IP + plan + quota. Token/RegisterSecret are
+// optional: send them only when this node should serve the subscription
+// portal / IP-registration surface for the account (they are stored
+// sealed in the tenant database, like the panel). Absent, the node keeps
+// a local synthetic token nobody knows and the portal cannot be used for
+// that account.
+type RemoteClient struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name,omitempty"`
+	AllowedIPs     []string `json:"allowed_ips,omitempty"`
+	ProfilePlan    string   `json:"profile_plan,omitempty"`
+	CustomPolicies []string `json:"custom_policies,omitempty"`
+	TrafficLimitGB float64  `json:"traffic_limit_gb,omitempty"`
+	// MaxClients caps this account's registered IPs/devices
+	// (0 = uncapped, hard ceiling maxIPsPerClient). A snapshot
+	// carrying more allowed_ips than the cap is rejected whole.
+	MaxClients       int      `json:"max_clients,omitempty"`
+	TrafficUsedBytes *uint64  `json:"traffic_used_bytes,omitempty"`
+	ExpiresAt        FlexUnix `json:"expires_at,omitempty"`
+	Enabled          *bool    `json:"enabled,omitempty"`
+	// TrafficResetCycle: "", "daily", "weekly", "monthly" (existing core
+	// semantics). The anchor is kept locally from first sight.
+	TrafficResetCycle string `json:"traffic_reset_cycle,omitempty"`
+	Token             string `json:"token,omitempty"`
+	RegisterSecret    string `json:"register_secret,omitempty"`
+}
+
+func (c *RemoteClient) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
+
+var (
+	tenantIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	clientIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+)
+
+const (
+	maxTenants        = 256
+	maxClientsPerNode = 100000
+	maxIPsPerClient   = 16
+)
+
+// normalized is a validated snapshot ready to apply.
+type normalizedConfig struct {
+	version         int64
+	enabled         bool
+	expiresAt       int64
+	defaultTenantID string
+	tenants         []RemoteTenant
+}
+
+// normalize validates the snapshot and folds the legacy shape into one
+// tenant. fallbackTenantID names that tenant (the node_id). Validation
+// failure rejects the whole snapshot: the previous config keeps serving
+// and the version does not advance, so the central side sees the error
+// in the next heartbeat and can fix and re-send.
+func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normalizedConfig, error) {
+	if rc == nil {
+		return nil, fmt.Errorf("remote config is empty")
+	}
+	if rc.ExpiresAt < 0 {
+		return nil, fmt.Errorf("remote config expires_at must not be negative")
+	}
+	out := &normalizedConfig{version: rc.ConfigVersion, enabled: rc.Enabled == nil || *rc.Enabled, expiresAt: int64(rc.ExpiresAt)}
+	tenants := rc.Tenants
+	if len(tenants) == 0 {
+		id := fallbackTenantID
+		if id == "" {
+			id = "default"
+		}
+		tenants = []RemoteTenant{{
+			TenantID:        id,
+			Domain:          rc.Domain,
+			AllowedPlans:    rc.AllowedPlans,
+			PlanDefinitions: rc.PlanDefinitions,
+			AllowAll:        rc.AllowAll,
+			Rules:           rc.Rules,
+			CustomBlocked:   rc.CustomBlocked,
+			CustomDirect:    rc.CustomDirect,
+			Clients:         rc.Clients,
+		}}
+	}
+	if mode == ModeDedicated && len(tenants) > 1 {
+		return nil, fmt.Errorf("dedicated node received %d tenants; a dedicated instance serves exactly one logical node (use gateway mode for several on one IP)", len(tenants))
+	}
+	if len(tenants) > maxTenants {
+		return nil, fmt.Errorf("remote config has %d tenants, limit is %d", len(tenants), maxTenants)
+	}
+	out.defaultTenantID = strings.TrimSpace(rc.DefaultTenantID)
+
+	seenTenants := map[string]bool{}
+	totalClients := 0
+	for i := range tenants {
+		t := &tenants[i]
+		id := t.ID()
+		if !tenantIDPattern.MatchString(id) || id == "." || id == ".." {
+			return nil, fmt.Errorf("tenant_id %q is invalid (letters, digits, '.', '_', '-', max 64)", id)
+		}
+		t.TenantID = id
+		if seenTenants[id] {
+			return nil, fmt.Errorf("duplicate tenant_id %q in remote config", id)
+		}
+		seenTenants[id] = true
+		t.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t.Domain), "."))
+		for i, d := range t.SNIDomains {
+			t.SNIDomains[i] = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+		}
+		if err := validateDomains(id, "sni_domains", t.SNIDomains); err != nil {
+			return nil, err
+		}
+		if t.Domain == "" && len(t.SNIDomains) > 0 {
+			t.Domain = t.SNIDomains[0]
+		}
+		plans := matcher.NormalizePlans(t.AllowedPlans)
+		if len(t.AllowedPlans) > 0 && len(plans) == 0 {
+			return nil, fmt.Errorf("tenant %s: allowed_plans %v contains no known plan (gaming, social, combined)", id, t.AllowedPlans)
+		}
+		t.AllowedPlans = plans
+		if t.PlanDefinitions != nil {
+			defs, err := matcher.NormalizePlanDefinitions(t.PlanDefinitions)
+			if err != nil {
+				return nil, fmt.Errorf("tenant %s: %w", id, err)
+			}
+			t.PlanDefinitions = defs
+		}
+		for key := range t.Rules {
+			if _, known := matcher.PresetRuleKeys[key]; !known {
+				return nil, fmt.Errorf("tenant %s: unknown rule key %q", id, key)
+			}
+		}
+		if err := validateDomains(id, "custom_blocked", t.CustomBlocked); err != nil {
+			return nil, err
+		}
+		if err := validateDomains(id, "custom_direct", t.CustomDirect); err != nil {
+			return nil, err
+		}
+		if t.ExpiresAt < 0 || t.MaxClients < 0 || t.TrafficLimitGB < 0 {
+			return nil, fmt.Errorf("tenant %s: expires_at/max_clients/traffic_limit_gb must not be negative", id)
+		}
+		if t.MaxClients > 0 && len(t.Clients) > t.MaxClients {
+			return nil, fmt.Errorf("tenant %s: %d clients exceeds max_clients cap %d", id, len(t.Clients), t.MaxClients)
+		}
+		totalClients += len(t.Clients)
+		if totalClients > maxClientsPerNode {
+			return nil, fmt.Errorf("remote config has more than %d clients", maxClientsPerNode)
+		}
+		seenClients := map[string]bool{}
+		for j := range t.Clients {
+			c := &t.Clients[j]
+			c.ID = strings.TrimSpace(c.ID)
+			if !clientIDPattern.MatchString(c.ID) {
+				return nil, fmt.Errorf("tenant %s: client id %q is invalid", id, c.ID)
+			}
+			if seenClients[c.ID] {
+				return nil, fmt.Errorf("tenant %s: duplicate client id %q", id, c.ID)
+			}
+			seenClients[c.ID] = true
+			if len(c.AllowedIPs) > maxIPsPerClient {
+				return nil, fmt.Errorf("tenant %s client %s: %d allowed_ips, limit is %d", id, c.ID, len(c.AllowedIPs), maxIPsPerClient)
+			}
+			ips := make([]string, 0, len(c.AllowedIPs))
+			seenIP := map[string]bool{}
+			for _, raw := range c.AllowedIPs {
+				raw = strings.TrimSpace(raw)
+				// A host-route CIDR (/32, /128) is the same single
+				// address; wider CIDRs are rejected, never widened.
+				if strings.Contains(raw, "/") {
+					if ip, network, err := net.ParseCIDR(raw); err == nil {
+						ones, bits := network.Mask.Size()
+						if ones == bits {
+							raw = ip.String()
+						}
+					}
+				}
+				ip := net.ParseIP(raw)
+				if ip == nil {
+					return nil, fmt.Errorf("tenant %s client %s: allowed_ip %q is not an IP address", id, c.ID, raw)
+				}
+				s := ip.String()
+				if !seenIP[s] {
+					seenIP[s] = true
+					ips = append(ips, s)
+				}
+			}
+			c.AllowedIPs = ips
+			if c.MaxClients < 0 {
+				return nil, fmt.Errorf("tenant %s client %s: max_clients must not be negative", id, c.ID)
+			}
+			if c.MaxClients > 0 && len(c.AllowedIPs) > c.MaxClients {
+				return nil, fmt.Errorf("tenant %s client %s: %d allowed_ips exceeds max_clients cap %d", id, c.ID, len(c.AllowedIPs), c.MaxClients)
+			}
+			if strings.TrimSpace(c.ProfilePlan) != "" {
+				plan := matcher.NormalizePlan(c.ProfilePlan)
+				if plan == "" {
+					return nil, fmt.Errorf("tenant %s client %s: profile_plan %q is not gaming, social or combined", id, c.ID, c.ProfilePlan)
+				}
+				c.ProfilePlan = plan
+			}
+			if c.TrafficLimitGB < 0 {
+				return nil, fmt.Errorf("tenant %s client %s: traffic_limit_gb must not be negative", id, c.ID)
+			}
+			if c.ExpiresAt < 0 {
+				return nil, fmt.Errorf("tenant %s client %s: expires_at must not be negative", id, c.ID)
+			}
+			switch strings.ToLower(strings.TrimSpace(c.TrafficResetCycle)) {
+			case "", "daily", "weekly", "monthly":
+				c.TrafficResetCycle = strings.ToLower(strings.TrimSpace(c.TrafficResetCycle))
+			default:
+				return nil, fmt.Errorf("tenant %s client %s: traffic_reset_cycle %q is not daily, weekly or monthly", id, c.ID, c.TrafficResetCycle)
+			}
+		}
+	}
+	if out.defaultTenantID != "" && !seenTenants[out.defaultTenantID] {
+		return nil, fmt.Errorf("default_tenant_id %q is not one of the tenants", out.defaultTenantID)
+	}
+	out.tenants = tenants
+	return out, nil
+}
+
+func validateDomains(tenantID, field string, domains []string) error {
+	if len(domains) > 10000 {
+		return fmt.Errorf("tenant %s: %s has %d entries, limit is 10000", tenantID, field, len(domains))
+	}
+	for _, d := range domains {
+		d = strings.TrimSpace(d)
+		if d == "" || strings.ContainsAny(d, " \t/\\") || !strings.Contains(strings.TrimPrefix(d, "*."), ".") {
+			return fmt.Errorf("tenant %s: %s entry %q is not a domain", tenantID, field, d)
+		}
+	}
+	return nil
+}

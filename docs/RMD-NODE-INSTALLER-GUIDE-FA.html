@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>راهنمای نصاب نود RMD PANEL</title>
+<style>
+@font-face{font-family:'Vazirmatn';src:url('../license-server/assets/vazirmatn-var.woff2') format('woff2');font-weight:100 900}
+*{box-sizing:border-box}
+body{font-family:'Vazirmatn',Tahoma,sans-serif;background:#07090b;color:#e9f1ef;margin:0;line-height:1.9;font-size:13.5px}
+.page{padding:28px 34px}
+h1{font-size:24px;margin:0 0 4px}
+h2{font-size:16px;color:#22d3ee;margin:22px 0 6px;border-bottom:1px solid #1d242a;padding-bottom:4px}
+p{margin:6px 0}
+.sub{color:#8d9d97}
+.card{background:#0c0f12;border:1px solid #1d242a;border-radius:12px;padding:14px 18px;margin:12px 0}
+.warn{background:#2a2210;border:1px solid #6b5518;border-radius:12px;padding:12px 16px;margin:12px 0}
+.ok{background:#0a1a16;border:1px solid #14532d;border-radius:12px;padding:12px 16px;margin:12px 0}
+code{direction:ltr;unicode-bidi:isolate;font-family:ui-monospace,Consolas,monospace;background:#101418;border:1px solid #28323a;border-radius:6px;padding:1px 6px;font-size:12px}
+pre{direction:ltr;text-align:left;background:#050607;border:1px solid #28323a;border-radius:10px;padding:12px 14px;overflow:hidden;font-size:12px;line-height:1.7}
+pre code{background:none;border:0;padding:0}
+table{width:100%;border-collapse:collapse;margin:8px 0}
+th,td{border-bottom:1px solid #1d242a;padding:7px 8px;text-align:right;vertical-align:top}
+th{color:#8d9d97;font-size:12px}
+ol,ul{margin:6px 0;padding-inline-start:22px}
+li{margin:3px 0}
+.badge{display:inline-block;background:rgba(34,211,238,.14);color:#22d3ee;border-radius:999px;padding:0 12px;font-weight:700;font-size:12px}
+.foot{color:#64746d;font-size:11.5px;margin-top:26px;border-top:1px solid #1d242a;padding-top:8px}
+@page{size:A4;margin:11mm}
+@media print{body{background:#07090b;-webkit-print-color-adjust:exact;print-color-adjust:exact;width:100%;zoom:.93}.page{padding:0 4px;max-width:100%;overflow:hidden;transform:translateX(-7px)}}
+</style>
+</head>
+<body>
+<div class="page">
+<h1>راهنمای نصاب نود <span class="badge">RMD PANEL</span></h1>
+<p class="sub">نصب نود روی سرور مشتری/نماینده، اتصال با کد یک‌بارمصرف و تأیید مدیر — بدون آسیب به سرویس‌های دیگر روی همان سرور.</p>
+
+<h2>۱) قبل از شروع</h2>
+<div class="card">
+<ul>
+<li>سرور لینوکسی (Ubuntu/Debian) با دسترسی <code>sudo</code> و معماری amd64 یا arm64.</li>
+<li>یک <b>IP جدا و آزاد</b> برای نود؛ سرویس کاربر نهایی روی همان IP و پورت‌های استاندارد <code>53</code> (DNS)، <code>80</code> (HTTP) و <code>443</code> (HTTPS/SNI) بالا می‌آید.</li>
+<li>کد اتصال یک‌بارمصرف و <b>آدرس پنل</b> را مدیر می‌دهد (بخش «نودها» ← افزودن gateway). اگر نماینده در حالت «نود خود نماینده» است، خودش از پنلش (بخش «نود من») کد می‌سازد و نود فقط به حساب خودش وصل می‌شود؛ در حالت «نود پنل مستر» نماینده نود جدا ندارد و از نودهای مستر مجاز استفاده می‌کند. کد فقط <b>۳۰ دقیقه</b> اعتبار دارد.</li>
+<li>مدیریت نود کاملاً خروجی است (heartbeat هر ۳۰ ثانیه)؛ هیچ پورت ورودی مدیریتی لازم نیست.</li>
+</ul>
+</div>
+
+<h2>۲) preflight — بررسی بدون تغییر</h2>
+<p>اول فقط بررسی کنید؛ این دستور هیچ فایل یا سرویسی را تغییر نمی‌دهد و کد اتصال را هم مصرف نمی‌کند:</p>
+<pre><code>sudo bash install-rmd-node.sh preflight
+sudo bash install-rmd-node.sh install --dry-run</code></pre>
+<p>preflight این‌ها را چک می‌کند: معماری و سیستم‌عامل، IP آزاد، و اشغال‌نبودن پورت‌های 53/80/443 روی IP انتخاب‌شده. اگر پورتی گرفته باشد، نصب <b>قبل از هر تغییری و قبل از مصرف کد</b> متوقف می‌شود و می‌گوید کدام پروسس پورت را گرفته است.</p>
+
+<h2>۳) تعارض پورت 53 / 80 / 443</h2>
+<table>
+<tr><th>پورت</th><th>کاربرد</th><th>اگر اشغال بود</th></tr>
+<tr><td><code>53 UDP/TCP</code></td><td>DNS کاربر نهایی</td><td>معمولاً systemd-resolved یا DNS دیگری است. نود را روی <b>IP جدا</b> نصب کنید؛ سرویس دیگر را stop نکنید.</td></tr>
+<tr><td><code>80 TCP</code></td><td>HTTP / پورتال اشتراک</td><td>وب‌سرور یا پنل دیگری روی همان IP است؛ IP جدا بگیرید یا حالت gateway را روی IP آزاد اجرا کنید.</td></tr>
+<tr><td><code>443 TCP</code></td><td>HTTPS/SNI</td><td>پروکسی/پنل دیگری (مثلاً PasarGuard یا Sanaei/3x-ui) روی همان IP است؛ این طبیعی است و راه‌حلش IP جداست، نه بستن آن سرویس.</td></tr>
+</table>
+<div class="warn"><b>قانون طلایی:</b> روی یک IP فقط یک سرویس می‌تواند 443 را بگیرد. برای هر نود مستقل یک IP جدا بدهید؛ برای چند نماینده روی یک سرور، از حالت <b>gateway</b> استفاده کنید (بخش ۵).</div>
+
+<h2>۴) نصب و اتصال</h2>
+<ol>
+<li>مدیر (یا نمایندهٔ صاحب نود) gateway می‌سازد و آدرس پنل و کد اتصال را به نصاب می‌دهد. هیچ آدرس پنلی داخل باینری نیست؛ نصاب آدرس پنل را می‌پرسد یا با <code>--panel-url https://panel.example.com</code> داده می‌شود.</li>
+<li>نصاب روی سرور اجرا می‌کند و کد را فقط در پرسش مخفی وارد می‌کند (در آرگومان خط فرمان ندهید تا در history نماند):</li>
+</ol>
+<pre><code>sudo bash install-rmd-node.sh install --panel-url https://panel.example.com
+# با نام و IP:
+sudo bash install-rmd-node.sh install --panel-url https://panel.example.com --name node1 --ip 203.0.113.10</code></pre>
+<ol start="3">
+<li>IP خودکار تشخیص داده می‌شود و دامنه اختیاری است (<code>--domain</code> یا <code>--no-domain</code>). checksum باینری قبل از نصب بررسی می‌شود.</li>
+<li>خروجی موفق یعنی «<b>منتظر تأیید مدیر</b>». تا تأیید، هیچ کانفیگ کاربر/پلنی روی نود نمی‌آید و سرویس کاربر نهایی فعال نیست.</li>
+<li>مدیر در پنل، IP/دامنه/نسخهٔ گزارش‌شده را می‌بیند و <b>تأیید</b> می‌کند؛ بعد از آن credential نهایی و کانفیگ نسخه‌دار خودکار می‌رسد و نود سرویس می‌دهد.</li>
+</ol>
+<p>اگر پاسخ اتصال گم شد، همان کد با همان نمونه دوباره قابل استفاده است؛ اگر کد منقضی شد (۳۰ دقیقه)، مدیر کد تازه می‌سازد و <code>join</code> دوباره اجرا می‌شود:</p>
+<pre><code>sudo bash install-rmd-node.sh join --name node1</code></pre>
+
+<h2>۵) چند نود روی یک سرور — gateway و IP جدا</h2>
+<div class="card">
+<ul>
+<li><b>standalone</b> (پیش‌فرض): هر نود مستقل روی IP جدا، با 53/80/443 خودش. برای نمایندهٔ بزرگ یا ایزولاسیون کامل.</li>
+<li><b>gateway</b>: یک gateway روی یک IP؛ چند نود منطقی (tenant) زیر آن در پنل تعریف می‌شوند و bind/پورت/کد جدا ندارند. برای چند نمایندهٔ کوچک روی یک سرور:</li>
+</ul>
+<pre><code>sudo bash install-rmd-node.sh install --mode gateway --name gw1</code></pre>
+<ul>
+<li>چند نمونهٔ مستقل روی یک سرور هم ممکن است، به شرط IP جدا برای هر نمونه و نام متفاوت (<code>--name node2 --ip …</code>). هر نمونه کاربر سیستمی، داده و سرویس systemd جدا دارد و update/uninstall فقط همان نمونه را لمس می‌کند.</li>
+<li>فایروال را نصاب دست نمی‌زند؛ 53 (UDP/TCP) و 80 و 443 را فقط روی IP نود خودتان باز کنید.</li>
+</ul>
+</div>
+
+<h2>۶) وضعیت، لاگ، به‌روزرسانی و حذف</h2>
+<pre><code>sudo bash install-rmd-node.sh list
+sudo bash install-rmd-node.sh status --name node1
+sudo bash install-rmd-node.sh logs --name node1 --lines 80
+sudo bash install-rmd-node.sh update --name node1
+sudo bash install-rmd-node.sh restart --name node1
+sudo bash install-rmd-node.sh uninstall --name node1            # حذف نمونه
+sudo bash install-rmd-node.sh uninstall --name node1 --keep-data # نگه‌داشتن داده</code></pre>
+<ul>
+<li><code>status</code> وضعیت اتصال/تأیید/سرویس را بدون نمایش credential نشان می‌دهد.</li>
+<li>اجرای دوبارهٔ <code>install</code> با همان نام، آپدیت درجا و امن است؛ اگر آپدیت ناموفق شود، نسخهٔ قبلی برمی‌گردد.</li>
+<li><b>آپدیت خودکار از پنل:</b> مدیر نسخه/آدرس HTTPS/SHA-256 را در پنل می‌گذارد؛ نود دانلود و checksum را بررسی و آماده می‌کند و با <code>update</code> یا <code>restart</code> همان نمونه اعمال می‌شود. اگر نسخهٔ جدید سالم بالا نیاید، rollback خودکار به باینری قبلی انجام می‌شود. نودهای قدیمی برای فعال‌شدن watcher آپدیت، یک بار installer جدید می‌خواهند.</li>
+<li><code>restart</code> فقط سرویس همین نمونه را restart می‌کند. preflight علاوه بر پورت/IP، RAM آزاد، CPU و فضای دیسک را هم فقط‌خواندنی بررسی می‌کند.</li>
+<li><code>uninstall --purge</code> کاربر سیستمی نمونه را هم حذف می‌کند. حذف فقط همان نمونه است.</li>
+</ul>
+
+<h2>۷) کنار PasarGuard و Sanaei/3x-ui</h2>
+<div class="ok">
+نصاب هیچ سرویس دیگری را stop/restart/kill نمی‌کند و فایروال، Docker، کرنل و کانفیگ دیگران را دست نمی‌زند. تنها شرط هم‌زیستی، <b>IP جدا</b> برای پورت‌های 53/80/443 است؛ اگر آن IP آزاد نباشد، preflight قبل از هر تغییری متوقف می‌شود. نود در دایرکتوری و با کاربر سیستمی خودش اجرا می‌شود و حذفش به بقیهٔ سرور کاری ندارد.
+</div>
+
+<h2>۸) عیب‌یابی سریع</h2>
+<table>
+<tr><th>نشانه</th><th>معنا و کار درست</th></tr>
+<tr><td>«در انتظار تأیید» می‌ماند</td><td>مدیر هنوز در پنل تأیید نکرده است. IP/دامنهٔ گزارش‌شده را با مدیر چک و تأیید کنید.</td></tr>
+<tr><td>کد منقضی/استفاده‌شده</td><td>کد ۳۰ دقیقه‌ای و یک‌بارمصرف است؛ مدیر کد تازه بسازد و <code>join</code> را دوباره اجرا کنید.</td></tr>
+<tr><td>تعارض پورت در preflight</td><td>IP دیگری بدهید یا gateway را روی IP آزاد نصب کنید؛ سرویس اشغال‌کننده را نبندید.</td></tr>
+<tr><td>نود آفلاین دیده می‌شود</td><td><code>status</code> و <code>logs</code> را ببینید؛ خروجی HTTPS به آدرس پنل و ساعت سرور را چک کنید. کانفیگ قبلی تا برگشت اتصال سرویس می‌دهد، مگر نود غیرفعال/رد شده باشد.</td></tr>
+<tr><td>کاربر وصل نمی‌شود</td><td>IP ثبت‌شدهٔ کاربر، فعال‌بودن کاربر/نود منطقی/نماینده و انقضا را در پنل چک کنید؛ تغییرها در heartbeat بعدی (حداکثر ~۳۰ ثانیه) اعمال می‌شوند.</td></tr>
+</table>
+
+<p class="foot">RMD PANEL — راهنمای نصاب نود. کد اتصال و credential را هیچ‌جا چاپ یا ارسال نکنید؛ کد فقط در پرسش مخفی یا فایل <code>--join-code-file</code> داده می‌شود.</p>
+</div>
+</body>
+</html>

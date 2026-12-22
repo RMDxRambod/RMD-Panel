@@ -1,0 +1,378 @@
+/* RMD PANEL — quiet black-neon, Pasarguard-like density.
+   Ant Design does the components; this file only removes the visual noise:
+   flat cards, hairline borders, borderless badges, calm table headers. */
+
+:root {
+  --rmd-radius: 12px;
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Cards: flat, hairline border, no glow/shadow stacks. */
+.ant-card {
+  border-radius: var(--rmd-radius);
+  box-shadow: none;
+}
+.ant-card .ant-card-head {
+  min-height: 48px;
+  padding: 0 16px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.ant-card .ant-card-body {
+  padding: 16px;
+}
+.ant-card-small .ant-card-body {
+  padding: 14px 16px;
+}
+
+/* Sidebar menu: roomy rows, soft selected pill instead of a neon block. */
+.ant-menu-inline {
+  padding: 4px 10px;
+}
+.ant-menu-inline .ant-menu-item {
+  height: 40px;
+  line-height: 40px;
+  margin: 2px 0;
+  border-radius: 9px;
+  font-size: 14px;
+}
+.ant-menu-inline .ant-menu-item .ant-menu-item-icon {
+  font-size: 16px;
+}
+
+/* Tables: quiet header, hairline rows, no zebra, no heavy borders. */
+.ant-table-wrapper .ant-table {
+  background: transparent;
+}
+.ant-table-wrapper .ant-table-thead > tr > th {
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 10px 14px;
+}
+.ant-table-wrapper .ant-table-thead > tr > th::before {
+  display: none;
+}
+.ant-table-wrapper .ant-table-tbody > tr > td {
+  padding: 12px 14px;
+  vertical-align: middle;
+}
+.ant-table-wrapper .ant-table-tbody > tr:last-child > td {
+  border-bottom: 0;
+}
+
+/* Badges/tags: soft tinted pills, no outline. */
+.ant-tag {
+  border: 0;
+  border-radius: 999px;
+  padding: 1px 9px;
+  font-size: 12px;
+  line-height: 20px;
+}
+
+/* Buttons & inputs: no primary glow, consistent radius. */
+.ant-btn {
+  box-shadow: none;
+}
+.ant-btn-primary {
+  box-shadow: none;
+  font-weight: 600;
+}
+.ant-input,
+.ant-input-affix-wrapper,
+.ant-input-number,
+.ant-select-selector,
+.ant-picker {
+  border-radius: 9px;
+}
+
+/* Statistic: label small/muted, value strong but not oversized. */
+.ant-statistic .ant-statistic-title {
+  font-size: 12.5px;
+  margin-bottom: 2px;
+}
+.ant-statistic .ant-statistic-content {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+/* Progress: thin and quiet. */
+.ant-progress .ant-progress-inner {
+  border-radius: 999px;
+}
+
+/* Dropdown menus (the users three-dot menu): padded, roomy items. */
+.ant-dropdown .ant-dropdown-menu {
+  border-radius: 12px;
+  padding: 6px;
+  min-width: 208px;
+}
+.ant-dropdown .ant-dropdown-menu-item {
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13.5px;
+}
+
+/* Modal / drawer: rounder, calmer header. */
+.ant-modal .ant-modal-content {
+  border-radius: 16px;
+  padding: 20px 22px;
+}
+.ant-modal .ant-modal-header {
+  margin-bottom: 4px;
+}
+.ant-modal .ant-modal-title {
+  font-size: 16px;
+  font-weight: 700;
+}
+.ant-modal .ant-modal-footer {
+  margin-top: 18px;
+}
+
+/* Form labels: small, muted, close to their field. */
+.ant-form-item .ant-form-item-label > label {
+  font-size: 13px;
+  font-weight: 500;
+}
+.ant-form-vertical .ant-form-item {
+  margin-bottom: 16px;
+}
+
+/* Tabs: no heavy ink bar glow; simple text tabs. */
+.ant-tabs .ant-tabs-tab {
+  font-size: 14px;
+  padding: 10px 2px;
+}
+
+/* Status pill used in the users table / mobile cards. */
+.rmd-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.rmd-status::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.rmd-status-active {
+  color: #34d399;
+  background: rgba(52, 211, 153, 0.12);
+}
+.rmd-status-expired {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.12);
+}
+.rmd-status-disabled {
+  color: #9ca3af;
+  background: rgba(156, 163, 175, 0.14);
+}
+.rmd-status-noQuota {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+}
+html[data-theme='light'] .rmd-status-active {
+  color: #059669;
+}
+html[data-theme='light'] .rmd-status-expired {
+  color: #dc2626;
+}
+html[data-theme='light'] .rmd-status-disabled {
+  color: #6b7280;
+}
+html[data-theme='light'] .rmd-status-noQuota {
+  color: #d97706;
+}
+
+/* Settings section list rows (Pasarguard-style list, not a button row). */
+.rmd-list-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 13px 16px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid rgba(128, 140, 160, 0.14);
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  text-align: start;
+  cursor: pointer;
+}
+.rmd-list-row:last-child {
+  border-bottom: 0;
+}
+.rmd-list-row:hover {
+  background: rgba(128, 140, 160, 0.07);
+}
+.rmd-list-row .rmd-list-chevron {
+  margin-inline-start: auto;
+  opacity: 0.45;
+  font-size: 12px;
+}
+[dir='rtl'] .rmd-list-row .rmd-list-chevron {
+  transform: scaleX(-1);
+}
+
+/* Thin scrollbars inside the shell. */
+.ant-layout-sider-children::-webkit-scrollbar {
+  width: 6px;
+}
+.ant-layout-sider-children::-webkit-scrollbar-thumb {
+  background: rgba(128, 140, 160, 0.35);
+  border-radius: 999px;
+}
+/* ---- Mobile hardening (320–430px, RTL + LTR) ----
+   No horizontal page scroll, no clipped cards/topbar, tables and modals
+   stay inside the viewport. `overflow-x: clip` (not hidden) keeps the
+   sticky header working while swallowing any stray wide child. */
+html,
+body {
+  overflow-x: clip;
+  max-width: 100%;
+}
+img,
+video {
+  max-width: 100%;
+}
+.ant-layout,
+.ant-layout-content,
+.ant-space,
+.ant-card,
+.ant-card-body {
+  min-width: 0;
+}
+.ant-card-head-title,
+.ant-card-extra {
+  min-width: 0;
+}
+.ant-btn {
+  max-width: 100%;
+}
+.ant-modal {
+  max-width: calc(100vw - 24px);
+}
+.ant-dropdown .ant-dropdown-menu {
+  max-width: calc(100vw - 24px);
+}
+.ant-drawer-content-wrapper {
+  max-width: 88vw;
+}
+.ant-table-wrapper .ant-table-cell {
+  overflow-wrap: anywhere;
+}
+.ant-descriptions-item-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ant-form-item-control-input-content > * {
+  max-width: 100%;
+}
+
+@media (max-width: 767px) {
+  /* Topbar: menu + search + language + profile share one row. */
+  .ant-layout-header {
+    gap: 4px !important;
+    padding-inline: 8px !important;
+  }
+  .ant-layout-header .ant-input-affix-wrapper {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .ant-layout-header .ant-input {
+    min-width: 0;
+  }
+
+  .ant-card .ant-card-body {
+    padding: 14px;
+  }
+  .ant-card-small .ant-card-body {
+    padding: 12px 14px;
+  }
+  .ant-card .ant-card-head {
+    padding: 0 14px;
+  }
+
+  /* Tables: tighter cells so columns fit instead of scrolling sideways. */
+  .ant-table-wrapper .ant-table-thead > tr > th,
+  .ant-table-wrapper .ant-table-tbody > tr > td {
+    padding: 10px 8px;
+  }
+  .ant-table-wrapper .ant-select {
+    max-width: 100%;
+  }
+  .ant-table-wrapper .ant-table-small .ant-table-thead > tr > th,
+  .ant-table-wrapper .ant-table-small .ant-table-tbody > tr > td {
+    padding: 8px 6px;
+  }
+  .ant-table-wrapper .ant-table-thead > tr > th {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* Modals: safe full-width sheet with wrapping footer buttons. */
+  .ant-modal {
+    margin-inline: auto;
+  }
+  .ant-modal .ant-modal-content {
+    padding: 18px 16px;
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+  }
+  .ant-modal .ant-modal-footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ant-modal .ant-modal-footer .ant-btn {
+    flex: 1 1 auto;
+    margin-inline-start: 0 !important;
+  }
+  .ant-modal .ant-modal-title {
+    overflow-wrap: anywhere;
+    padding-inline-end: 28px;
+  }
+
+  /* Tabs / segmented controls wrap instead of overflowing. */
+  .ant-tabs-nav-list {
+    flex-wrap: wrap;
+  }
+  .ant-segmented {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  /* 16px form text stops iOS Safari zooming the whole page on focus. */
+  .ant-input,
+  .ant-input-number-input,
+  .ant-select-selection-search-input,
+  textarea.ant-input {
+    font-size: 16px;
+  }
+
+  .ant-alert {
+    padding: 10px 12px;
+  }
+  .ant-alert-action {
+    margin-inline-start: 8px;
+  }
+  .ant-pagination {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+}

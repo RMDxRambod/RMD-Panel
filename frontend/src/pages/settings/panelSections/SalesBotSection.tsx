@@ -1,0 +1,612 @@
+import { DeleteOutlined, PlusOutlined } from '@ant-design/icons'
+import { Alert, App, Button, Card, Collapse, Input, InputNumber, Segmented, Select, Space, Switch, Typography } from 'antd'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { post } from '../../../api/client'
+import type { SalesPlan } from '../../../api/types'
+import { errText, profileLabel, useSalesBot } from '../../../lib/panel'
+
+// Sales bot (Settings > Sales bot, also the "Orders / Sales bot" nav entry):
+// connection, plans & prices, card-to-card payment, then bot texts folded
+// away. Payment is card-to-card only — there is no payment-method or
+// gateway choice and no buyer name/mobile fields anywhere in this UI; the
+// card number, card holder and plan prices are all that is configured, and
+//
+// No cron is needed: saving the token makes the backend connect the Telegram
+// webhook automatically.
+export default function SalesBotSection() {
+  const { i18n } = useTranslation()
+  const fa = i18n.language === 'fa'
+  const L = (en: string, faText: string) => (fa ? faText : en)
+  const { message } = App.useApp()
+  const qc = useQueryClient()
+  const bot = useSalesBot()
+
+  const [plans, setPlans] = useState<SalesPlan[]>([])
+  const [botToken, setBotToken] = useState('')
+  const [botChannel, setBotChannel] = useState('')
+  const [textLang, setTextLang] = useState<'fa' | 'en'>(fa ? 'fa' : 'en')
+  const [connectInfo, setConnectInfo] = useState<{ command: string; bot_username?: string } | null>(null)
+  const [previewKey, setPreviewKey] = useState('')
+  const [cfgForm, setCfgForm] = useState<Record<string, string | number | boolean>>({})
+  const initialized = useRef(false)
+  const dirty = useRef(false)
+  useEffect(() => {
+    if (bot.data && !initialized.current) {
+      initialized.current = true
+      setPlans(bot.data.plans ?? [])
+      setBotChannel(bot.data.channel_id ?? '')
+      setCfgForm((bot.data.config ?? {}) as Record<string, string | number | boolean>)
+    }
+  }, [bot.data])
+  const cfgSet = (key: string, value: string | number | boolean) => { dirty.current = true; setCfgForm((c) => ({ ...c, [key]: value })) }
+  const field = (label: string, node: React.ReactNode) => (
+    <div>
+      <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{label}</Typography.Text>
+      <div style={{ marginTop: 6 }}>{node}</div>
+    </div>
+  )
+  const cfgField = (key: string, label: string, area = false, ltr = false) =>
+    field(
+      label,
+      area ? (
+        <Input.TextArea value={String(cfgForm[key] ?? '')} onChange={(e) => cfgSet(key, e.target.value)} rows={2} />
+      ) : (
+        <Input value={String(cfgForm[key] ?? '')} dir={ltr ? 'ltr' : undefined} style={ltr ? { textAlign: 'left' } : undefined} onChange={(e) => cfgSet(key, e.target.value)} />
+      ),
+    )
+
+  const textDefaults = bot.data?.text_defaults ?? {}
+  const templates: Array<{ base: string; en: string; fa: string }> = [
+    { base: 'welcome', en: 'Welcome', fa: 'خوش‌آمد' },
+    { base: 'rules', en: 'Rules', fa: 'قوانین' },
+    { base: 'support', en: 'Support text', fa: 'متن پشتیبانی' },
+    { base: 'renewal_message', en: 'Renewal reminder — {plan} {days} {expiry}', fa: 'یادآوری تمدید — {plan} {days} {expiry}' },
+    { base: 'broadcast', en: 'Broadcast template — {message}', fa: 'الگوی پیام همگانی — {message}' },
+    { base: 'reply', en: 'Support-reply template — {message}', fa: 'الگوی پاسخ پشتیبانی — {message}' },
+  ]
+  const textField = (base: string, labelEn: string, labelFa: string) => {
+    const key = `${base}_${textLang}`
+    const value = String(cfgForm[key] ?? textDefaults[key] ?? '')
+    const sample = value
+      .split('{plan}').join(fa ? 'ترکیبی' : 'Combined')
+      .split('{days}').join('3')
+      .split('{expiry}').join('2027-01-01')
+      .split('{message}').join(fa ? 'متن نمونه' : 'Sample message')
+    return (
+      <div key={key}>
+        <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+          {fa ? labelFa : labelEn} ({textLang === 'fa' ? 'FA' : 'EN'})
+        </Typography.Text>
+        <Input.TextArea
+          value={value}
+          onChange={(e) => cfgSet(key, e.target.value)}
+          rows={4}
+          dir={textLang === 'fa' ? 'rtl' : 'ltr'}
+          style={{ marginTop: 6 }}
+        />
+        <Space wrap style={{ marginTop: 6 }}>
+          <Button size="small" type="text" onClick={() => cfgSet(key, textDefaults[key] ?? '')}>
+            {L('Reset to default', 'بازگردانی پیش‌فرض')}
+          </Button>
+          <Button size="small" type="text" onClick={() => setPreviewKey(previewKey === key ? '' : key)}>
+            {L('Preview', 'پیش‌نمایش')}
+          </Button>
+        </Space>
+        {previewKey === key && (
+          <div
+            dir={textLang === 'fa' ? 'rtl' : 'ltr'}
+            style={{ whiteSpace: 'pre-wrap', border: '1px dashed rgba(148,163,184,0.35)', borderRadius: 10, padding: '10px 12px', marginTop: 8, overflowWrap: 'anywhere' }}
+          >
+            {sample}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const saveBot = useMutation({
+    mutationFn: (body: unknown) => post('/api/settings/bot', body),
+    onSuccess: async () => {
+      setBotToken('')
+      await qc.invalidateQueries({ queryKey: ['sales-bot'] })
+      void message.success(L('Saved', 'ذخیره شد'))
+    },
+    onError: (e) => void message.error(errText(e, 'Failed')),
+  })
+  const testBot = useMutation({
+    mutationFn: () => post<Record<string, unknown>>('/api/settings/bot/test', {}),
+    onSuccess: async (res) => {
+      await qc.invalidateQueries({ queryKey: ['sales-bot'] })
+      const nested = (res?.bot ?? {}) as Record<string, unknown>; const name = res?.bot_username || res?.username || nested.bot_username || nested.username
+      void message.success(
+        name
+          ? `${L('Connected', 'متصل است')}: @${String(name).replace(/^@/, '')}`
+          : L('Connection OK', 'اتصال برقرار است'),
+      )
+    },
+    onError: (e) => void message.error(errText(e, 'Failed')),
+  })
+
+  const connectManager = useMutation({
+    mutationFn: () => post<{ command: string; bot_username?: string }>('/api/settings/bot/connect-code', {}),
+    onSuccess: (res) => setConnectInfo(res),
+    onError: (e) => void message.error(errText(e, 'Failed')),
+  })
+
+  const allowed = bot.data?.allowed_plans ?? []
+  const botName = bot.data?.bot_username || bot.data?.username
+  const enabled = bot.data?.enabled ?? false
+
+  const saveConnection = (nextEnabled: boolean) =>
+    saveBot.mutate({ enabled: nextEnabled, token: botToken, channel_id: botChannel })
+
+  // Card-to-card only: legacy payment keys from an older config are
+  // stripped on save; there is no method/provider/instruction setting.
+  const saveConfig = () => {
+    const { payment_mode: _pm, payment_provider: _pp, payment_instructions_fa: _pif, payment_instructions_en: _pie, ...config } = cfgForm
+    saveBot.mutate({
+      enabled,
+      token: botToken,
+      channel_id: botChannel,
+      config,
+    })
+  }
+
+  const statusText = [
+    enabled ? L('On', 'روشن') : L('Off', 'خاموش'),
+    botName ? `@${botName.replace(/^@/, '')}` : null,
+    bot.data && !bot.data.has_token ? L('No token saved', 'توکنی ثبت نشده') : null,
+    bot.data?.webhook_connected === true ? L('Webhook connected', 'Webhook وصل است') : null,
+    bot.data?.webhook_connected === false && bot.data.has_token ? L('Webhook not connected', 'Webhook وصل نیست') : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  return (
+    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      <Card title={L('Sales bot', 'ربات فروش')} loading={bot.isLoading}>
+        <div style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <Switch checked={enabled} loading={saveBot.isPending} onChange={saveConnection} aria-label={L('Sales bot enabled', 'فعال بودن ربات فروش')} />
+            <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+            <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+              {statusText}
+            </Typography.Text>
+          </div>
+          {bot.data?.last_error && <Alert type="error" showIcon title={bot.data.last_error} />}
+          {field(
+            L('Bot token', 'توکن ربات'),
+            <>
+              <Input.Password
+                placeholder={bot.data?.has_token ? bot.data.token_masked : L('Bot token', 'توکن ربات')}
+                value={botToken}
+                onChange={(e) => setBotToken(e.target.value)}
+                dir="ltr"
+                style={{ textAlign: 'left' }}
+              />
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {L(
+                  'No cron needed — saving the token connects the webhook automatically.',
+                  'بدون کرون؛ با ذخیره توکن Webhook خودکار وصل می‌شود.',
+                )}
+              </Typography.Text>
+            </>,
+          )}
+          <div>
+            <Typography.Text strong>{L('Telegram manager', 'مدیر تلگرام')}</Typography.Text>
+            <div>
+              <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                {bot.data?.manager_connected
+                  ? L(
+                      `Connected${bot.data.manager_username ? `: ${bot.data.manager_username}` : ''} — order approvals, alerts, renewal reminders and backups all go to this account.`,
+                      `وصل است${bot.data.manager_username ? `: ${bot.data.manager_username}` : ''} — تأیید سفارش‌ها، هشدارها، یادآوری تمدید و بکاپ همه به همین حساب می‌روند.`,
+                    )
+                  : L(
+                      'Not connected yet. Tap connect, open the bot, press /start and send the one-time code. No numeric ID to type.',
+                      'هنوز وصل نیست. دکمهٔ اتصال را بزنید، ربات را باز کنید، /start بزنید و کد یک‌بارمصرف را بفرستید. آیدی عددی لازم نیست.',
+                    )}
+              </Typography.Text>
+            </div>
+            <Space wrap style={{ marginTop: 10 }}>
+              <Button loading={connectManager.isPending} onClick={() => connectManager.mutate()}>
+                {L('Connect / reconnect manager', 'اتصال / اتصال دوبارهٔ مدیر')}
+              </Button>
+            </Space>
+            {connectInfo && (
+              <div style={{ marginTop: 10 }}>
+                <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                  {L(
+                    `Open ${connectInfo.bot_username ? '@' + connectInfo.bot_username.replace(/^@/, '') : 'the bot'}, press /start, then send this within one hour:`,
+                    `ربات ${connectInfo.bot_username ? '@' + connectInfo.bot_username.replace(/^@/, '') : ''} را باز کنید، /start بزنید و این را ظرف یک ساعت بفرستید:`,
+                  )}
+                </Typography.Text>
+                <div dir="ltr" style={{ textAlign: 'left', fontFamily: 'monospace', border: '1px dashed rgba(148,163,184,0.35)', borderRadius: 10, padding: '10px 12px', marginTop: 6, overflowWrap: 'anywhere' }}>
+                  {connectInfo.command}
+                </div>
+              </div>
+            )}
+          </div>
+          {field(
+            L('Public support contact (shown to buyers)', 'آیدی تماس عمومی پشتیبانی (به خریدار نشان داده می‌شود)'),
+            <>
+              <Input
+                value={String(cfgForm.renewal_contact ?? '@YourSupport')}
+                dir="ltr"
+                style={{ textAlign: 'left' }}
+                onChange={(e) => cfgSet('renewal_contact', e.target.value)}
+              />
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {L('One field only; the manager above receives everything.', 'فقط همین یک فیلد است؛ دریافت همه‌چیز با مدیر تلگرام بالاست.')}
+              </Typography.Text>
+            </>,
+          )}
+          <Space wrap>
+            <Button type="primary" loading={saveBot.isPending} onClick={() => saveConnection(enabled)}>
+              {L('Save & connect automatically', 'ذخیره و وصل‌کردن خودکار')}
+            </Button>
+            <Button type="text" loading={testBot.isPending} onClick={() => testBot.mutate()}>
+              {L('Test connection', 'تست اتصال')}
+            </Button>
+          </Space>
+        </div>
+      </Card>
+
+      <Card title={L('Sale packages', 'بسته‌های فروش')} loading={bot.isLoading} onChangeCapture={() => { dirty.current = true }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+          {L(
+            'The only place prices live: the bot and /setprice read and write these same cards.',
+            'تنها جای قیمت‌ها همین‌جاست؛ ربات و /setprice همین کارت‌ها را می‌خوانند و می‌نویسند.',
+          )}
+        </Typography.Text>
+        <Space orientation="vertical" size={14} style={{ width: '100%', marginTop: 14 }}>
+          {plans.length === 0 && (
+            <Typography.Text type="secondary">{L('No sale package yet.', 'هنوز بستهٔ فروشی نیست.')}</Typography.Text>
+          )}
+          {plans.map((p, i) => {
+            const upd = (patch: Partial<SalesPlan>) => setPlans(plans.map((x, j) => (j === i ? { ...x, ...patch } : x)))
+            const profileOptions = Array.from(new Set([...(allowed.length ? allowed : ['gaming', 'social', 'combined']), p.profile_plan].filter(Boolean)))
+            const months = Math.floor(p.days / 30)
+            const remDays = p.days % 30
+            const durationTitle = p.days <= 0
+              ? L('Lifetime', 'مادام‌العمر')
+              : remDays === 0
+                ? `${months} ${L(months === 1 ? 'month' : 'months', 'ماه')}`
+                : `${p.days} ${L('days', 'روز')}`
+            const volumeTitle = p.traffic_gb > 0 ? `${p.traffic_gb} GB` : L('unlimited volume', 'حجم نامحدود')
+            const priceTitle = p.price > 0 ? `${p.price.toLocaleString('en-US')} ${L('Toman', 'تومان')}` : L('no price', 'بدون قیمت')
+            const title = `${profileLabel(p.profile_plan, fa)} • ${durationTitle} • ${volumeTitle} • ${priceTitle}`
+            // Exact buyer wording from the bot (sbPlanButton/sbPlanLine).
+            const botDays = p.days <= 0 ? L('lifetime', 'مادام‌العمر') : `${p.days} ${L('days', 'روز')}`
+            const botVolume = p.traffic_gb > 0 ? `${p.traffic_gb} GB` : L('unlimited', 'نامحدود')
+            const botPrice = p.price > 0 ? `${p.price.toLocaleString('en-US')} ${L('Toman', 'تومان')}` : L('free', 'رایگان')
+            const botButton = `${botDays} · ${botVolume} · ${botPrice}`
+            const displayName = (fa ? p.label_fa : p.label_en) || p.name
+            const botLine = displayName && displayName !== profileLabel(p.profile_plan, fa) ? `${displayName} — ${botButton}` : botButton
+            const dupKey = (x: SalesPlan) => [x.profile_plan, x.days, x.traffic_gb, x.price].join('|')
+            const errors: string[] = []
+            if (!p.profile_plan) errors.push(L('Pick a plan.', 'یک پلن انتخاب کنید.'))
+            else if (allowed.length && !allowed.includes(p.profile_plan)) errors.push(L('This plan is not allowed by your subscription.', 'این پلن در اشتراک شما مجاز نیست.'))
+            if (p.enabled && p.price <= 0) errors.push(L('An enabled package needs a price.', 'بستهٔ فعال باید قیمت داشته باشد.'))
+            if (plans.some((x, j) => j < i && dupKey(x) === dupKey(p))) errors.push(L('Duplicate package — change or delete one.', 'این بسته تکراری است؛ یکی را تغییر دهید یا حذف کنید.'))
+            const chip = (active: boolean): React.CSSProperties => ({
+              padding: '9px 18px',
+              borderRadius: 999,
+              cursor: 'pointer',
+              fontSize: 14,
+              fontWeight: active ? 800 : 600,
+              border: `1px solid ${active ? 'var(--ant-color-primary, #22d3ee)' : 'rgba(148,163,184,0.35)'}`,
+              background: active ? 'var(--ant-color-primary, #22d3ee)' : 'transparent',
+              color: active ? '#02141a' : 'inherit',
+            })
+            return (
+              <div
+                key={p.id || i}
+                data-plan-card
+                style={{
+                  border: `1px solid ${errors.length ? 'rgba(255,82,109,0.65)' : 'rgba(148,163,184,0.25)'}`,
+                  borderRadius: 14,
+                  padding: 16,
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                  <Typography.Text strong style={{ fontSize: 15, flex: '1 1 220px', minWidth: 0 }}>{title}</Typography.Text>
+                  <Space size={8}>
+                    <Switch checked={p.enabled} onChange={(v) => upd({ enabled: v })} aria-label={L('Package enabled', 'فعال بودن بسته')} />
+                    <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+                  </Space>
+                </div>
+
+                <div style={{ marginTop: 14 }}>
+                  {field(
+                    L('Allowed plan', 'پلن مجاز'),
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {profileOptions.map((x) => (
+                        <button
+                          key={x}
+                          type="button"
+                          style={chip(p.profile_plan === x)}
+                          onClick={() => {
+                            const autoNames = [profileLabel(p.profile_plan, true), profileLabel(p.profile_plan, false)]
+                            upd({ profile_plan: x, name: autoNames.includes(p.name) || !p.name.trim() ? profileLabel(x, fa) : p.name })
+                          }}
+                        >
+                          {profileLabel(x, fa)}
+                        </button>
+                      ))}
+                    </div>,
+                  )}
+                </div>
+
+                <div style={{ marginTop: 14 }}>
+                  {field(
+                    L('Duration', 'مدت'),
+                    <>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+                        {[1, 3, 6, 12].map((m) => (
+                          <Button key={m} size="small" type={p.days === m * 30 ? 'primary' : 'default'} onClick={() => upd({ days: m * 30 })}>
+                            {m} {L('mo', 'ماه')}
+                          </Button>
+                        ))}
+                        <Button size="small" type={p.days <= 0 ? 'primary' : 'default'} onClick={() => upd({ days: 0 })}>
+                          {L('Lifetime', 'مادام‌العمر')}
+                        </Button>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                        <InputNumber
+                          value={months}
+                          min={0}
+                          max={120}
+                          disabled={p.days <= 0}
+                          addonAfter={L('months', 'ماه')}
+                          style={{ width: '100%' }}
+                          onChange={(v) => upd({ days: Math.max(0, (v ?? 0) * 30 + remDays) })}
+                          aria-label={L('Months', 'ماه')}
+                        />
+                        <InputNumber
+                          value={remDays}
+                          min={0}
+                          max={3650}
+                          disabled={p.days <= 0}
+                          addonAfter={L('days', 'روز')}
+                          style={{ width: '100%' }}
+                          onChange={(v) => upd({ days: Math.max(0, months * 30 + (v ?? 0)) })}
+                          aria-label={L('Days', 'روز')}
+                        />
+                      </div>
+                    </>,
+                  )}
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 16, marginTop: 14 }}>
+                  {field(
+                    L('Volume cap', 'سقف حجم'),
+                    <>
+                      <Space size={8} style={{ marginBottom: 8 }}>
+                        <Switch
+                          checked={p.traffic_gb <= 0}
+                          onChange={(v) => upd({ traffic_gb: v ? 0 : 100 })}
+                          aria-label={L('Unlimited volume', 'حجم نامحدود')}
+                        />
+                        <Typography.Text>{L('Unlimited', 'نامحدود')}</Typography.Text>
+                      </Space>
+                      <InputNumber
+                        value={p.traffic_gb}
+                        min={0}
+                        disabled={p.traffic_gb <= 0}
+                        addonAfter="GB"
+                        style={{ width: '100%' }}
+                        onChange={(v) => upd({ traffic_gb: v ?? 0 })}
+                        aria-label={L('Volume (GB)', 'حجم (گیگ)')}
+                      />
+                    </>,
+                  )}
+                  {field(
+                    L('Price (Toman)', 'قیمت (تومان)'),
+                    <InputNumber
+                      value={p.price || null}
+                      min={0}
+                      placeholder="150,000"
+                      formatter={(v) => (v === undefined || v === null ? '' : Number(v).toLocaleString('en-US'))}
+                      parser={(v) => Number(String(v ?? '').replace(/[۰-۹]/g, (c) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c))).replace(/[^0-9]/g, '')) as 0}
+                      style={{ width: '100%' }}
+                      onChange={(v) => upd({ price: v ?? 0 })}
+                      aria-label={L('Price (Toman)', 'قیمت (تومان)')}
+                    />,
+                  )}
+                </div>
+
+                <Collapse
+                  ghost
+                  size="small"
+                  style={{ marginTop: 8 }}
+                  items={[{
+                    key: 'name',
+                    label: L('Display name (optional)', 'نام نمایشی (اختیاری)'),
+                    children: (
+                      <Input
+                        value={p.name}
+                        placeholder={profileLabel(p.profile_plan, fa)}
+                        onChange={(e) => upd({ name: e.target.value })}
+                        aria-label={L('Display name', 'نام نمایشی')}
+                      />
+                    ),
+                  }]}
+                />
+
+                <div style={{ marginTop: 10, border: '1px dashed rgba(148,163,184,0.35)', borderRadius: 12, padding: '12px 14px' }}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                    {L('What the buyer sees in the bot', 'چیزی که خریدار در ربات می‌بیند')}
+                  </Typography.Text>
+                  <div style={{ fontWeight: 700, margin: '6px 0', overflowWrap: 'anywhere' }}>
+                    {profileLabel(p.profile_plan, fa)}
+                  </div>
+                  <div style={{ border: '1px solid rgba(148,163,184,0.35)', borderRadius: 10, padding: '7px 12px', textAlign: 'center', overflowWrap: 'anywhere' }}>
+                    {botLine}
+                  </div>
+                  {!p.enabled && (
+                    <Typography.Text type="warning" style={{ fontSize: 12.5 }}>
+                      {L('Disabled — not shown in the bot', 'غیرفعال است؛ در ربات نشان داده نمی‌شود')}
+                    </Typography.Text>
+                  )}
+                </div>
+
+                {errors.length > 0 && (
+                  <Alert type="error" showIcon style={{ marginTop: 12 }} title={errors.join(' ')} />
+                )}
+
+                <Space wrap style={{ marginTop: 14 }}>
+                  <Button
+                    onClick={() => {
+                      const copy = { ...p, id: `plan-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
+                      setPlans([...plans.slice(0, i + 1), copy, ...plans.slice(i + 1)])
+                    }}
+                  >
+                    {L('Copy', 'کپی')}
+                  </Button>
+                  <Button danger icon={<DeleteOutlined />} onClick={() => setPlans(plans.filter((_, j) => j !== i))}>
+                    {L('Delete', 'حذف')}
+                  </Button>
+                </Space>
+              </div>
+            )
+          })}
+          <Space wrap>
+            <Button
+              type="primary"
+              loading={saveBot.isPending}
+              onClick={() => {
+                const seen = new Set<string>()
+                for (const x of plans) {
+                  const key = [x.profile_plan, x.days, x.traffic_gb, x.price].join('|')
+                  if (!x.profile_plan || (allowed.length && !allowed.includes(x.profile_plan)) || (x.enabled && x.price <= 0) || seen.has(key)) {
+                    void message.error(L('Fix the highlighted package first.', 'اول بستهٔ مشخص‌شده را درست کنید.'))
+                    return
+                  }
+                  seen.add(key)
+                }
+                saveBot.mutate({
+                  enabled,
+                  token: '',
+                  channel_id: botChannel,
+                  plans: plans.map((x) => ({ ...x, name: x.name.trim() || profileLabel(x.profile_plan, fa) })),
+                })
+              }}
+            >
+              {L('Save packages', 'ذخیره بسته‌ها')}
+            </Button>
+            <Button
+              icon={<PlusOutlined />}
+              onClick={() => {
+                const profile = allowed[0] ?? 'gaming'
+                setPlans([
+                  ...plans,
+                  { id: `plan-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, name: profileLabel(profile, fa), profile_plan: profile, days: 30, traffic_gb: 0, price: 0, currency: 'تومان', enabled: false },
+                ])
+              }}
+            >
+              {L('Add package', 'افزودن بسته')}
+            </Button>
+          </Space>
+        </Space>
+      </Card>
+
+      <Card title={L('Recent bot orders', 'سفارش‌های اخیر ربات')} loading={bot.isLoading}>
+        <Space orientation="vertical" size={8} style={{ width: '100%' }}>
+          {(bot.data?.orders ?? []).length === 0 ? <Typography.Text type="secondary">{L('No orders yet.', 'هنوز سفارشی نیست.')}</Typography.Text> : (bot.data?.orders ?? []).map((o) => (
+            <div key={o.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', borderBottom: '1px solid rgba(148,163,184,0.12)', paddingBottom: 8 }}>
+              <span>{o.kind === 'renewal' ? L('Renewal', 'تمدید') : L('New', 'خرید')} · {profileLabel(o.profile, fa)} · {o.days} {L('days', 'روز')} · {o.quota_gb || '∞'} GB</span>
+              <span>{o.price.toLocaleString()} {L('Toman', 'تومان')} · {o.status}{o.has_receipt_file ? ' · 🧾' : ''}</span>
+            </div>
+          ))}
+        </Space>
+      </Card>
+
+      <Card title={L('Card-to-card payment', 'پرداخت کارت‌به‌کارت')} loading={bot.isLoading}>
+        <div style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+            {L(
+              'Buyers pay card-to-card to this card and send the receipt in the bot; the subscription is created after your approval.',
+              'خریدار به این کارت کارت‌به‌کارت می‌کند و رسید را در ربات می‌فرستد؛ اشتراک بعد از تأیید شما ساخته می‌شود.',
+            )}
+          </Typography.Text>
+          {cfgField('card_number', L('Card number', 'شماره کارت'), false, true)}
+          {cfgField('card_holder', L('Card holder', 'نام صاحب کارت'))}
+          <div>
+            <Button type="primary" loading={saveBot.isPending} onClick={saveConfig}>
+              {L('Save card', 'ذخیره کارت')}
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      <Card title={L('Bot texts', 'متن‌های ربات')} loading={bot.isLoading}>
+        <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+            {L(
+              'Each box shows the text the bot sends now. Untouched defaults stay defaults when saved.',
+              'هر کادر متن فعلی ربات را نشان می‌دهد؛ پیش‌فرضِ دست‌نخورده با ذخیره همان پیش‌فرض می‌ماند.',
+            )}
+          </Typography.Text>
+          <Segmented
+            value={textLang}
+            onChange={(v) => setTextLang(v as 'fa' | 'en')}
+            options={[
+              { label: 'فارسی', value: 'fa' },
+              { label: 'English', value: 'en' },
+            ]}
+          />
+          <div style={{ maxWidth: 560 }}>{cfgField('brand_name', L('Brand name', 'نام برند'))}</div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 16 }}>
+            {templates.map((t) => textField(t.base, t.en, t.fa))}
+          </div>
+          <Space wrap align="center">
+            <Switch checked={Boolean(cfgForm.trial_enabled)} onChange={(v) => cfgSet('trial_enabled', v)} aria-label={L('Trial', 'تست رایگان')} />
+            <Typography.Text>{L('Trial', 'تست رایگان')}</Typography.Text>
+            <InputNumber value={Number(cfgForm.trial_days ?? 1)} min={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', v ?? 0)} />
+            <InputNumber value={Number(cfgForm.trial_quota_gb ?? 0)} min={0} addonAfter="GB" onChange={(v) => cfgSet('trial_quota_gb', v ?? 0)} />
+            <Select
+              value={String(cfgForm.trial_profile || allowed[0] || 'gaming')}
+              style={{ width: 150, maxWidth: '100%' }}
+              options={(allowed.length ? allowed : ['gaming', 'social', 'combined']).map((x) => ({ value: x, label: profileLabel(x, fa) }))}
+              onChange={(v) => cfgSet('trial_profile', v)}
+            />
+          </Space>
+          <Collapse
+            ghost
+            items={[
+              {
+                key: 'advanced',
+                label: L('Advanced (optional destination overrides)', 'پیشرفته (مقصدهای جایگزین اختیاری)'),
+                forceRender: true,
+                children: (
+                  <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                      {L('Leave empty to use the Telegram manager for everything.', 'خالی بگذارید تا همه‌چیز به مدیر تلگرام برود.')}
+                    </Typography.Text>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 16 }}>
+                      {cfgField('order_telegram_id', L('Order-approval chat override (empty = manager)', 'مقصد جایگزین تأیید سفارش (خالی = مدیر)'), false, true)}
+                      {cfgField('alert_telegram_id', L('Alert chat override (empty = manager)', 'مقصد جایگزین هشدارها (خالی = مدیر)'), false, true)}
+                      {cfgField('renewal_telegram_id', L('Renewal-reminder chat override (empty = manager)', 'مقصد جایگزین یادآوری تمدید (خالی = مدیر)'), false, true)}
+                      {field(
+                        L('Channel id override', 'آیدی کانال (اختیاری)'),
+                        <Input value={botChannel} dir="ltr" style={{ textAlign: 'left' }} onChange={(e) => setBotChannel(e.target.value)} />,
+                      )}
+                    </div>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+          <div>
+            <Button type="primary" loading={saveBot.isPending} onClick={saveConfig}>
+              {L('Save texts & contact', 'ذخیره متن‌ها و تماس')}
+            </Button>
+          </div>
+        </Space>
+      </Card>
+    </Space>
+  )
+}

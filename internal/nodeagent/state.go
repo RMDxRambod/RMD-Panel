@@ -1,0 +1,243 @@
+package nodeagent
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// Credential is the node identity the central service returns, in two
+// stages. Joining with the one-time code yields a PENDING credential:
+// it may only poll heartbeat for the admin's decision and receives no
+// user/plan config and serves nobody. Approval delivers the FINAL
+// credential (Approved=true), which replaces the pending one in the same
+// 0600 file. It is never logged and never sent anywhere except as the
+// Authorization bearer on outbound heartbeat requests.
+type Credential struct {
+	NodeID     string `json:"node_id"`
+	Credential string `json:"credential"`
+	InstanceID string `json:"instance_id"`
+	JoinedAt   int64  `json:"joined_at"`
+	// Pending marks the pre-approval polling credential. Files written
+	// before pending approval existed have neither flag and are final.
+	Pending  bool `json:"pending,omitempty"`
+	Approved bool `json:"approved,omitempty"`
+	// PublicIP/Domain are the values the central service confirmed or
+	// assigned at approval (the node detects candidates itself; the
+	// panel is the authority). Persisted so a restart is stable.
+	PublicIP string `json:"public_ip,omitempty"`
+	Domain   string `json:"domain,omitempty"`
+	// KeyFingerprint is the node public key the admin approved.
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+}
+
+// IsApproved reports whether this is the final, post-approval credential.
+func (c *Credential) IsApproved() bool {
+	return c != nil && (c.Approved || !c.Pending)
+}
+
+// identity is the pre-join stable instance identity, persisted before the
+// join code is spent so a retry after a lost response presents the same
+// instance_id (the server contract requires join to be idempotent for
+// the same code + instance_id pair).
+type identity struct {
+	InstanceID string `json:"instance_id"`
+	CreatedAt  int64  `json:"created_at"`
+}
+
+// appliedConfig is the last successfully applied central snapshot, cached
+// 0600 (it carries subscriber IPs) so a restart can serve the last known
+// configuration while the central service is unreachable. A cached
+// disabled snapshot stays disabled across restarts.
+type appliedConfig struct {
+	ConfigVersion int64         `json:"config_version"`
+	Enabled       bool          `json:"enabled"`
+	Config        *RemoteConfig `json:"config"`
+	AppliedAt     int64         `json:"applied_at"`
+}
+
+// Status is the operator-visible state, written to <data_dir>/status.json
+// on every transition and heartbeat. It carries no credential and no
+// subscriber data. `whiteprivatedns node status -config ...` prints it.
+type Status struct {
+	InstanceID     string         `json:"instance_id"`
+	NodeID         string         `json:"node_id,omitempty"`
+	Mode           Mode           `json:"mode"`
+	State          string         `json:"state"` // unjoined|joining|pending_approval|serving|disabled|rejected|expired|credential_invalid|duplicate_credential|degraded|offline|error|stopped
+	Approved       bool           `json:"approved"`
+	KeyFingerprint string         `json:"key_fingerprint,omitempty"`
+	Enabled        bool           `json:"enabled"`
+	Serving        bool           `json:"serving"`
+	BindIP         string         `json:"bind_ip"`
+	PublicIP       string         `json:"public_ip"`
+	Domain         string         `json:"domain,omitempty"`
+	Version        string         `json:"version"`
+	ConfigVersion  int64          `json:"config_version"`
+	Joined         bool           `json:"joined"`
+	LastHeartbeat  int64          `json:"last_heartbeat_at,omitempty"`
+	LastError      string         `json:"last_error,omitempty"`
+	StartedAt      int64          `json:"started_at"`
+	UpdatedAt      int64          `json:"updated_at"`
+	Tenants        []TenantStatus `json:"tenants,omitempty"`
+}
+
+type TenantStatus struct {
+	TenantID     string   `json:"tenant_id"`
+	Enabled      bool     `json:"enabled"`
+	Domain       string   `json:"domain,omitempty"`
+	AllowedPlans []string `json:"allowed_plans,omitempty"`
+	Clients      int      `json:"clients"`
+	MaxClients   int      `json:"max_clients,omitempty"`
+	ExpiresAt    int64    `json:"expires_at,omitempty"`
+	TrafficUsed  uint64   `json:"traffic_used_bytes,omitempty"`
+	TrafficCap   uint64   `json:"traffic_cap_bytes,omitempty"`
+	AllowAll     bool     `json:"allow_all"`
+	LastError    string   `json:"last_error,omitempty"`
+	Warnings     []string `json:"warnings,omitempty"`
+}
+
+// writeFileAtomic0600 writes via a same-directory temp file + rename so a
+// crash never leaves a torn credential/config, and the result is 0600
+// regardless of umask or a pre-existing looser file.
+func writeFileAtomic0600(path string, data []byte) error {
+	return writeFileAtomic(path, data, 0o600)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	// Rename preserves the temp file's mode; assert it anyway in case a
+	// filesystem ignored the chmod.
+	return os.Chmod(path, perm)
+}
+
+func writeJSON0600(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic0600(path, append(data, '\n'))
+}
+
+func readJSONFile(path string, v any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
+}
+
+// loadOrCreateIdentity returns the configured instance_id, else the
+// persisted one, else generates and persists a fresh one (0600).
+func loadOrCreateIdentity(cfg *InstanceConfig) (string, error) {
+	if cfg.InstanceID != "" {
+		return cfg.InstanceID, nil
+	}
+	path := filepath.Join(cfg.DataDir, "identity.json")
+	var id identity
+	if err := readJSONFile(path, &id); err == nil && id.InstanceID != "" {
+		return id.InstanceID, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read node identity: %w", err)
+	}
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	id = identity{InstanceID: "node-" + hex.EncodeToString(b), CreatedAt: time.Now().Unix()}
+	if err := writeJSON0600(path, id); err != nil {
+		return "", fmt.Errorf("store node identity: %w", err)
+	}
+	return id.InstanceID, nil
+}
+
+func loadCredential(path string) (*Credential, error) {
+	var cred Credential
+	if err := readJSONFile(path, &cred); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read node credential: %w", err)
+	}
+	if cred.NodeID == "" || cred.Credential == "" {
+		return nil, fmt.Errorf("node credential file %s is incomplete (missing node_id or credential); remove it and join again with a fresh code", path)
+	}
+	return &cred, nil
+}
+
+func storeCredential(path string, cred *Credential) error {
+	if err := writeJSON0600(path, cred); err != nil {
+		return fmt.Errorf("store node credential: %w", err)
+	}
+	return nil
+}
+
+func (c *InstanceConfig) appliedConfigPath() string {
+	return filepath.Join(c.DataDir, "applied-config.json")
+}
+
+func (c *InstanceConfig) statusPath() string {
+	return filepath.Join(c.DataDir, "status.json")
+}
+
+func loadAppliedConfig(cfg *InstanceConfig) (*appliedConfig, error) {
+	var ac appliedConfig
+	if err := readJSONFile(cfg.appliedConfigPath(), &ac); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read cached node config: %w", err)
+	}
+	return &ac, nil
+}
+
+func storeAppliedConfig(cfg *InstanceConfig, ac *appliedConfig) error {
+	if err := writeJSON0600(cfg.appliedConfigPath(), ac); err != nil {
+		return fmt.Errorf("cache applied node config: %w", err)
+	}
+	return nil
+}
+
+// LoadStatus reads the status file for `node status`. It needs only the
+// instance config (for the data dir) and never touches the credential.
+func LoadStatus(cfg *InstanceConfig) (*Status, error) {
+	var st Status
+	if err := readJSONFile(cfg.statusPath(), &st); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("no status file at %s — the node has not run yet with this config", cfg.statusPath())
+		}
+		return nil, err
+	}
+	return &st, nil
+}

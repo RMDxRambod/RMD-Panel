@@ -1,0 +1,178 @@
+      <!-- ============================================== -->
+      <!-- TAB: DEVELOPER REST API GATEWAY -->
+      <!-- ============================================== -->
+      <section id="tab-api" class="tab-content space-y-6 hidden">
+
+        <!-- Header Banner -->
+        <div class="glass-panel p-5 sm:p-6 border border-cyan-500/30">
+          <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div class="flex items-center gap-3">
+              <div class="w-12 h-12 rounded-2xl bg-cyan-500/20 text-cyan-400 border border-cyan-500/30 flex items-center justify-center">
+                <i data-feather="code" class="w-6 h-6"></i>
+              </div>
+              <div>
+                <h2 class="text-base sm:text-lg font-bold text-white tracking-wide font-heading">Developer REST API v1</h2>
+                <p class="text-xs text-slate-400">Automate client creation, whitelist sync, and dynamic IP updates</p>
+              </div>
+            </div>
+            <a href="/api/v1/docs" target="_blank" class="px-4 py-2 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-onfill font-bold rounded-xl text-xs font-heading flex items-center gap-2 transition shadow-lg shadow-purple-500/20">
+              <i data-feather="book-open" class="w-4 h-4"></i>
+              <span>Interactive Swagger Docs</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- API Security & Network Binding Configuration -->
+        <div class="glass-panel p-5 sm:p-6 border border-slate-800 space-y-4">
+          <div class="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div class="flex items-center gap-2">
+              <span class="policy-icon"><i data-feather="lock" class="w-4 h-4"></i></span>
+              <div>
+                <h3 class="text-sm font-bold text-white font-heading">API Network Binding & Security</h3>
+                <p class="text-xs text-slate-400">Control interface exposure and remote API access</p>
+              </div>
+            </div>
+            <span id="api-bind-badge" class="px-2.5 py-1 rounded-full text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+              127.0.0.1 (Localhost Only)
+            </span>
+          </div>
+
+          <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-4 rounded-xl bg-slate-950/80 border border-slate-800">
+            <div>
+              <div class="text-xs font-bold text-white font-heading flex items-center gap-2">
+                <span>Expose API to Public (<code class="text-cyan-400">0.0.0.0</code>)</span>
+              </div>
+              <p class="text-[11px] text-slate-400 mt-1 leading-relaxed max-w-xl">
+                Allows external bots, web services, and billing systems to call REST API v1 directly. <strong class="text-amber-300">Security requirement:</strong> Requires an active custom domain and valid SSL/HTTPS on the server to prevent credential leakage.
+              </p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-public-api">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Master API Key Card -->
+        <div class="glass-panel p-5 sm:p-6 border border-slate-800 space-y-4">
+          <div class="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div class="flex items-center gap-2">
+              <span class="policy-icon"><i data-feather="key" class="w-4 h-4"></i></span>
+              <div>
+                <h3 class="text-sm font-bold text-white font-heading">Master API Authentication Key</h3>
+                <p class="text-xs text-slate-400">Full administrative access key for headers (<code class="text-cyan-400">X-API-Key: wpdns_live_...</code>)</p>
+              </div>
+            </div>
+            <button id="regenerate-api-key-btn" class="px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 text-xs font-bold font-heading flex items-center gap-1.5 transition">
+              <i data-feather="refresh-cw" class="w-3.5 h-3.5"></i>
+              <span>Regenerate Key</span>
+            </button>
+          </div>
+
+          <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <div class="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between font-mono text-xs text-slate-300">
+              <span id="api-key-display" class="truncate">••••••••••••••••••••••••••••••••••••••••••••</span>
+              <button id="toggle-api-key-visibility" class="shrink-0 text-slate-500 hover:text-cyan-400 ms-2 p-1" title="Show/Hide Key" aria-label="Show/Hide Key">
+                <i data-feather="eye" class="w-4 h-4"></i>
+              </button>
+            </div>
+            <button id="copy-api-key-btn" class="shrink-0 px-4 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold rounded-xl text-xs font-heading flex items-center justify-center gap-2 transition whitespace-nowrap">
+              <i data-feather="copy" class="w-4 h-4"></i>
+              <span>Copy API Key</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Quick Code Integration Samples -->
+        <div class="glass-panel p-5 sm:p-6 border border-slate-800 space-y-4">
+          <div class="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <h3 class="text-sm font-bold text-white font-heading flex items-center gap-2">
+              <i data-feather="terminal" class="w-4 h-4 text-purple-400"></i>
+              <span>Quick Integration Code Snippets</span>
+            </h3>
+          </div>
+
+          <!-- Code Tabs -->
+          <div class="flex gap-2 border-b border-slate-800 pb-2">
+            <button class="api-snippet-tab px-3 py-1.5 rounded-lg text-xs font-bold font-heading bg-cyan-500/20 text-cyan-300 border border-cyan-500/30" data-snippet="curl">cURL</button>
+            <button class="api-snippet-tab px-3 py-1.5 rounded-lg text-xs font-bold font-heading bg-slate-900 text-slate-400 hover:text-white" data-snippet="python">Python (Requests)</button>
+            <button class="api-snippet-tab px-3 py-1.5 rounded-lg text-xs font-bold font-heading bg-slate-900 text-slate-400 hover:text-white" data-snippet="nodejs">Node.js / Telegram Bot</button>
+          </div>
+
+          <pre id="snippet-curl" class="api-snippet-content p-4 rounded-xl bg-slate-950 font-mono text-xs text-slate-300 overflow-x-auto border border-slate-800/80"># 1. Check Engine Health
+curl -X GET "http://127.0.0.1:8080/api/v1/status" \
+  -H "X-API-Key: wpdns_live_your_key_here"
+
+# 2. Create User Account (30 Days)
+curl -X POST "http://127.0.0.1:8080/api/v1/clients" \
+  -H "X-API-Key: wpdns_live_your_key_here" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Gamer-VIP","expires_days":30}'</pre>
+
+          <pre id="snippet-python" class="api-snippet-content p-4 rounded-xl bg-slate-950 font-mono text-xs text-slate-300 overflow-x-auto border border-slate-800/80 hidden">import requests
+
+API_URL = "http://127.0.0.1:8080/api/v1"
+HEADERS = {"X-API-Key": "wpdns_live_your_key_here"}
+
+# Create subscriber account on plan purchase
+def create_smartdns_user(username, days=30):
+    res = requests.post(f"{API_URL}/clients", headers=HEADERS, json={
+        "name": username,
+        "expires_days": days
+    }).json()
+    if res.get("success"):
+        return res["data"]["register_url"]
+    return None</pre>
+
+          <pre id="snippet-nodejs" class="api-snippet-content p-4 rounded-xl bg-slate-950 font-mono text-xs text-slate-300 overflow-x-auto border border-slate-800/80 hidden">const axios = require('axios');
+
+const client = axios.create({
+  baseURL: 'http://127.0.0.1:8080/api/v1',
+  headers: { 'X-API-Key': 'wpdns_live_your_key_here' }
+});
+
+// Example Telegram Bot Handler
+async function onBuySubscription(ctx, username) {
+  const { data } = await client.post('/clients', { name: username, expires_days: 30 });
+  if (data.success) {
+    ctx.reply(`🎉 SmartDNS Created!\n🔗 Register IP: ${data.data.register_url}`);
+  }
+}</pre>
+        </div>
+
+        <!-- Sales bot settings (Bot/API) -->
+        <div class="glass-panel p-5 sm:p-6 border border-cyan-500/30 space-y-4">
+          <div class="flex items-center gap-3">
+            <div class="p-2 rounded-xl bg-cyan-500/20 text-cyan-400"><i data-feather="message-circle" class="w-5 h-5"></i></div>
+            <div>
+              <h3 class="text-sm font-bold text-white font-heading">Sales Bot / Bot-API</h3>
+              <p class="text-[11px] text-slate-400">Store your Telegram sales-bot settings securely and test the connection. The token is encrypted at rest and never shown again.</p>
+            </div>
+          </div>
+          <label class="flex items-center gap-2 text-xs text-slate-300">
+            <input type="checkbox" id="bot-enabled-input" class="accent-emerald-500 w-4 h-4"> Bot enabled
+          </label>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <input type="password" id="bot-token-input" dir="ltr" autocomplete="off" aria-label="Telegram bot token" placeholder="Telegram bot token (leave empty to keep saved token)"
+              class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-cyan-400">
+            <div class="text-xs text-slate-300 space-y-2">
+              <p><b>مدیر تلگرام</b> <span id="bot-manager-state" class="text-slate-400"></span></p>
+              <button id="bot-connect-manager-btn" type="button" class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-lg text-xs">اتصال / اتصال دوبارهٔ مدیر</button>
+              <p id="bot-connect-code" class="font-mono" dir="ltr" style="text-align:left"></p>
+            </div>
+            <details>
+              <summary class="text-xs text-slate-400" style="cursor:pointer">پیشرفته (اختیاری)</summary>
+              <input type="text" id="bot-channel-id-input" dir="ltr" inputmode="numeric" aria-label="Bot channel Telegram ID" placeholder="Channel ID (optional)"
+                class="mt-2 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-cyan-400">
+            </details>
+          </div>
+          <p id="bot-status" class="text-[11px] text-slate-400" dir="auto"></p>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button id="bot-save-btn" type="button" class="px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold rounded-lg text-xs font-heading transition">Save bot settings</button>
+            <button id="bot-test-btn" type="button" class="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-lg text-xs font-heading transition">Test connection (getMe)</button>
+            <button id="bot-clear-token-btn" type="button" class="px-4 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 font-bold rounded-lg text-xs font-heading transition">Remove token</button>
+          </div>
+          <pre id="bot-api-guide" dir="rtl" class="p-4 rounded-xl bg-slate-950 font-mono text-xs text-slate-300 overflow-x-auto border border-slate-800/80"></pre>
+        </div>
+
+      </section>

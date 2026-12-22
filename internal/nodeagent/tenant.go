@@ -1,0 +1,438 @@
+package nodeagent
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"whiteprivatedns/internal/core/cache"
+	"whiteprivatedns/internal/core/dns"
+	"whiteprivatedns/internal/core/matcher"
+	"whiteprivatedns/internal/core/upstream"
+	"whiteprivatedns/internal/crypto"
+	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/service"
+)
+
+// tenantRuntime is one logical node inside the process: its own encrypted
+// database (users), matcher (plans/rules), cache, stats and DNS handler.
+// Isolation is structural — there is no shared client table or matcher
+// for a query to leak across — and the gateway routing table is the only
+// place tenants meet.
+type tenantRuntime struct {
+	id  string
+	cfg *InstanceConfig
+
+	db      *database.DB
+	clients *service.ClientService
+	matcher *matcher.Matcher
+	cache   *cache.Cache
+	stats   *service.StatsService
+
+	mu       sync.RWMutex
+	handler  *dns.Handler
+	remote   RemoteTenant
+	enabled  bool
+	warnings []string
+	lastErr  string
+
+	relayBytes   atomic.Uint64
+	activeRelays atomic.Int64
+	totalRelays  atomic.Uint64
+	// Traffic-cap accounting: baselineUsed is the summed cumulative
+	// client usage at last sync, baselineRelay the relay counter then;
+	// current tenant usage ≈ baselineUsed + relay bytes since.
+	baselineUsed  atomic.Uint64
+	baselineRelay atomic.Uint64
+
+	stopFlusher func()
+	stopWatcher chan struct{}
+	closeOnce   sync.Once
+}
+
+func newTenantRuntime(cfg *InstanceConfig, pool *upstream.UpstreamPool, remote RemoteTenant) (*tenantRuntime, error) {
+	dir := filepath.Join(cfg.DataDir, "tenants", remote.ID())
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("tenant %s: create data dir: %w", remote.ID(), err)
+	}
+	cipher, err := crypto.LoadOrGenerateMasterKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		return nil, fmt.Errorf("tenant %s: %w", remote.ID(), err)
+	}
+	db, err := database.Open(filepath.Join(dir, "data.db"), cipher)
+	if err != nil {
+		return nil, fmt.Errorf("tenant %s: open database: %w", remote.ID(), err)
+	}
+	t := &tenantRuntime{id: remote.ID(), cfg: cfg, db: db}
+	t.clients = service.NewClientService(db, remote.AllowAll)
+	t.matcher = matcher.NewMatcher()
+	// Fail closed until the first snapshot applies plans: a bare matcher
+	// would proxy the legacy game set for whoever asks.
+	t.matcher.SetAllowedPlans(nil)
+	t.matcher.SetProxyEnabled(true)
+	t.cache = cache.NewCache(cfg.CacheSize, 60, 86400)
+	t.cache.SetStaleWindow(30 * time.Second)
+	t.stats = service.NewStatsService(db, nil, t.cache.GetStats)
+	t.handler = t.newHandler(pool, rateLimitFor(cfg, remote))
+	t.stats.SetGuardStatsSource(func() (uint64, int) {
+		h := t.currentHandler()
+		return h.RateLimited(), h.RateLimitQPS()
+	})
+	t.stats.SetAccessDeniedSource(func() uint64 { return t.currentHandler().AccessDenied() })
+	t.stopWatcher = t.clients.StartExpirationWatcher(time.Minute)
+	t.stopFlusher = t.clients.StartTrafficFlusher(0)
+	return t, nil
+}
+
+func rateLimitFor(cfg *InstanceConfig, remote RemoteTenant) int {
+	if remote.RateLimitQPS != nil {
+		return *remote.RateLimitQPS
+	}
+	return cfg.RateLimitQPS
+}
+
+func (t *tenantRuntime) newHandler(pool *upstream.UpstreamPool, rateLimitQPS int) *dns.Handler {
+	h := dns.NewHandler(t.clients, t.cache, t.matcher, pool, t.stats, t.cfg.PublicIP)
+	h.SetRateLimit(rateLimitQPS)
+	return h
+}
+
+func (t *tenantRuntime) currentHandler() *dns.Handler {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.handler
+}
+
+// remoteSnapshot returns the last applied tenant snapshot.
+func (t *tenantRuntime) remoteSnapshot() RemoteTenant {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.remote
+}
+
+func (t *tenantRuntime) isEnabled() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.enabled
+}
+
+// servable is enabled, unexpired and under the tenant traffic cap.
+func (t *tenantRuntime) servable() bool {
+	return t.isEnabled() && !t.expired(time.Now()) && !t.capExceeded()
+}
+
+// close stops the tenant's background loops and flushes usage. The
+// database handle is closed last; a retired tenant that is re-added in a
+// later snapshot gets a fresh runtime over the same on-disk data.
+func (t *tenantRuntime) close() {
+	t.closeOnce.Do(func() {
+		if t.stopWatcher != nil {
+			close(t.stopWatcher)
+		}
+		if t.stopFlusher != nil {
+			t.stopFlusher() // final traffic flush
+		}
+		t.stats.Close()
+		t.cache.Close()
+		_ = t.db.Close()
+	})
+}
+
+// applyRemote folds one tenant snapshot into the runtime: plans, rule
+// toggles, custom lists, allow_all, rate limit and the full client set.
+// It is idempotent; partial failure returns an error and the caller keeps
+// the config version un-advanced so the snapshot is re-sent.
+func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTenant) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	var warnings []string
+	if len(remote.AllowedPlans) == 0 {
+		warnings = append(warnings, "no allowed_plans: nothing proxies for this tenant")
+	}
+	if err := t.matcher.SetPlanDefinitions(remote.PlanDefinitions); err != nil {
+		t.lastErr = err.Error()
+		return fmt.Errorf("tenant %s: plan definitions: %w", t.id, err)
+	}
+	t.matcher.SetAllowedPlans(remote.AllowedPlans)
+	for _, entry := range matcher.PolicyCatalog() {
+		want, present := remote.Rules[entry.Key]
+		if !present {
+			want = t.matcher.DefaultRuleEnabled(entry.Key)
+		}
+		if !t.matcher.SetRuleEnabled(entry.Key, want) && want {
+			warnings = append(warnings, fmt.Sprintf("rule %s refused: outside allowed_plans %v", entry.Key, remote.AllowedPlans))
+		}
+	}
+	// Custom proxied domains / pinned records stay locked empty, exactly
+	// as in the customer panel: they would walk around the plan lock.
+	t.matcher.SetCustomRules(nil, remote.CustomBlocked, remote.CustomDirect, nil)
+	t.cache.Flush()
+
+	if t.clients.IsAllowAll() != remote.AllowAll {
+		if err := t.clients.SetAllowAll(remote.AllowAll); err != nil {
+			t.lastErr = err.Error()
+			return fmt.Errorf("tenant %s: set allow_all: %w", t.id, err)
+		}
+	}
+	if want := rateLimitFor(t.cfg, remote); want != t.handler.RateLimitQPS() && !(want <= 0 && t.handler.RateLimitQPS() == 0) {
+		// The limiter is swapped by replacing the handler (the query path
+		// reads it unsynchronised by design); in-flight queries finish on
+		// the old handler, new ones land on the new limit.
+		t.handler = t.newHandler(pool, want)
+	}
+
+	if err := t.syncClientsLocked(remote); err != nil {
+		t.lastErr = err.Error()
+		return err
+	}
+	t.remote = remote
+	t.enabled = remote.IsEnabled()
+	t.warnings = warnings
+	t.lastErr = ""
+	return nil
+}
+
+// syncClientsLocked replaces the tenant's subscriber set with the
+// snapshot's. Local-only fields are preserved across updates: the
+// synthetic token/register secret (never sent by central, never usable
+// anywhere — the node has no portal), UUID, creation time, last seen,
+// query count and the traffic-cycle anchor. TrafficUsedBytes is
+// authoritative only when the snapshot carries it; otherwise the local
+// cumulative counter (stored + pending) stands, so a config push can
+// never rewind usage the central side has not seen yet.
+func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
+	// Flush pending metered bytes first so the stored totals we merge
+	// against are current.
+	if err := t.clients.FlushTraffic(); err != nil {
+		log.Printf("[Node] tenant %s: traffic flush before sync failed: %v", t.id, err)
+	}
+	existing, err := t.db.ListClients()
+	if err != nil {
+		return fmt.Errorf("tenant %s: list clients: %w", t.id, err)
+	}
+	byID := make(map[string]*database.Client, len(existing))
+	for i := range existing {
+		byID[existing[i].ID] = &existing[i]
+	}
+	now := time.Now()
+	keep := make(map[string]bool, len(remote.Clients))
+	for _, rc := range remote.Clients {
+		keep[rc.ID] = true
+		old := byID[rc.ID]
+		c := database.Client{
+			ID:                rc.ID,
+			Name:              strings.TrimSpace(rc.Name),
+			AllowedIPs:        append([]string(nil), rc.AllowedIPs...),
+			TrafficLimitGB:    rc.TrafficLimitGB,
+			MaxClients:        rc.MaxClients,
+			Enabled:           rc.IsEnabled(),
+			CustomPolicies:    t.matcher.FilterClientPoliciesForPlan(rc.ProfilePlan, rc.CustomPolicies),
+			ProfilePlan:       rc.ProfilePlan,
+			TrafficResetCycle: rc.TrafficResetCycle,
+		}
+		if c.Name == "" {
+			c.Name = rc.ID
+		}
+		if c.ProfilePlan == "" && len(remote.AllowedPlans) > 0 {
+			c.ProfilePlan = remote.AllowedPlans[0]
+		}
+		if rc.ExpiresAt > 0 {
+			c.ExpiresAt = time.Unix(int64(rc.ExpiresAt), 0).UTC()
+		}
+		if rc.Token != "" {
+			c.Token = rc.Token
+		}
+		if rc.RegisterSecret != "" {
+			c.RegisterSecret = rc.RegisterSecret
+		}
+		if old != nil {
+			c.UUID = old.UUID
+			if c.Token == "" {
+				c.Token = old.Token
+			}
+			if c.RegisterSecret == "" {
+				c.RegisterSecret = old.RegisterSecret
+			}
+			c.CreatedAt = old.CreatedAt
+			c.LastSeen = old.LastSeen
+			c.TotalQueries = old.TotalQueries
+			c.Note = old.Note
+			c.TrafficUsedBytes = old.TrafficUsedBytes
+			c.TrafficResetAnchor = old.TrafficResetAnchor
+			c.TrafficResetCount = old.TrafficResetCount
+			c.TrafficPrevCycleBytes = old.TrafficPrevCycleBytes
+			if rc.TrafficResetCycle != old.TrafficResetCycle && rc.TrafficResetCycle != "" {
+				// A newly switched-on cycle anchors now, so the first
+				// rollover is a whole period away (core semantics).
+				c.TrafficResetAnchor = now
+				c.TrafficResetCount = 0
+			}
+		} else {
+			c.CreatedAt = now
+			if c.Token == "" {
+				c.Token = syntheticLocalToken()
+			}
+			if c.RegisterSecret == "" {
+				c.RegisterSecret = service.GenerateRegisterSecret()
+			}
+			if rc.TrafficResetCycle != "" {
+				c.TrafficResetAnchor = now
+			}
+		}
+		if rc.TrafficUsedBytes != nil {
+			c.TrafficUsedBytes = *rc.TrafficUsedBytes
+		}
+		if err := t.db.SaveClient(c); err != nil {
+			return fmt.Errorf("tenant %s: save client %s: %w", t.id, rc.ID, err)
+		}
+	}
+	for id := range byID {
+		if !keep[id] {
+			if err := t.db.DeleteClient(id); err != nil {
+				return fmt.Errorf("tenant %s: delete removed client %s: %w", t.id, id, err)
+			}
+		}
+	}
+	t.clients.Reload()
+	if clients, err := t.db.ListClients(); err == nil {
+		var sum uint64
+		for i := range clients {
+			sum += clients[i].TrafficUsedBytes
+		}
+		t.baselineUsed.Store(sum)
+		t.baselineRelay.Store(t.relayBytes.Load())
+	}
+	return nil
+}
+
+// capBytes is the tenant traffic cap in bytes (0 = uncapped).
+func (t *tenantRuntime) capBytes() uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.remote.TrafficLimitBytes > 0 {
+		return t.remote.TrafficLimitBytes
+	}
+	if t.remote.TrafficLimitGB > 0 {
+		return uint64(t.remote.TrafficLimitGB * (1 << 30))
+	}
+	return 0
+}
+
+// trafficUsedApprox is the tenant's aggregate usage for cap/heartbeat.
+func (t *tenantRuntime) trafficUsedApprox() uint64 {
+	relay := t.relayBytes.Load()
+	base := t.baselineRelay.Load()
+	var since uint64
+	if relay > base {
+		since = relay - base
+	}
+	return t.baselineUsed.Load() + since
+}
+
+func (t *tenantRuntime) capExceeded() bool {
+	cap := t.capBytes()
+	return cap > 0 && t.trafficUsedApprox() >= cap
+}
+
+func (t *tenantRuntime) expired(now time.Time) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.remote.ExpiresAt > 0 && now.Unix() >= int64(t.remote.ExpiresAt)
+}
+
+// syntheticLocalToken mints the placeholder credential a stored client
+// record requires. It is random per account, sealed in the tenant DB and
+// never leaves this process; the node exposes no surface that accepts it.
+func syntheticLocalToken() string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	return "node-local-" + hex.EncodeToString(b)
+}
+
+func (t *tenantRuntime) status() TenantStatus {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var capB uint64
+	if t.remote.TrafficLimitBytes > 0 {
+		capB = t.remote.TrafficLimitBytes
+	} else if t.remote.TrafficLimitGB > 0 {
+		capB = uint64(t.remote.TrafficLimitGB * (1 << 30))
+	}
+	return TenantStatus{
+		TenantID:     t.id,
+		Enabled:      t.enabled,
+		Domain:       t.remote.Domain,
+		AllowedPlans: append([]string(nil), t.remote.AllowedPlans...),
+		Clients:      t.clients.Count(),
+		MaxClients:   t.remote.MaxClients,
+		ExpiresAt:    int64(t.remote.ExpiresAt),
+		TrafficUsed:  t.trafficUsedApprox(),
+		TrafficCap:   capB,
+		AllowAll:     t.remote.AllowAll,
+		LastError:    t.lastErr,
+		Warnings:     append([]string(nil), t.warnings...),
+	}
+}
+
+func (t *tenantRuntime) usage() TenantUsage {
+	st := t.status()
+	live := t.stats.GetLiveStats()
+	u := TenantUsage{
+		TenantID:     t.id,
+		Enabled:      st.Enabled,
+		Domain:       st.Domain,
+		AllowedPlans: st.AllowedPlans,
+		Clients:      st.Clients,
+		MaxClients:   st.MaxClients,
+		ExpiresAt:    st.ExpiresAt,
+		TrafficUsed:  st.TrafficUsed,
+		TrafficCap:   st.TrafficCap,
+		DNSQueries:   live.TotalQueries,
+		AccessDenied: live.AccessDenied,
+		RateLimited:  live.RateLimited,
+		RelayBytes:   t.relayBytes.Load(),
+		ActiveRelays: t.activeRelays.Load(),
+		TotalRelays:  t.totalRelays.Load(),
+		CacheItems:   live.CacheItems,
+		CacheHits:    live.CacheHits,
+		CacheMisses:  live.CacheMisses,
+	}
+	if clients, err := t.clients.ListClients(); err == nil {
+		u.ClientUsage = make([]ClientUsage, 0, len(clients))
+		for i := range clients {
+			c := &clients[i]
+			cu := ClientUsage{
+				ID:               c.ID,
+				TrafficUsedBytes: t.clients.TrafficUsed(c),
+				TrafficLimitGB:   c.TrafficLimitGB,
+				Enabled:          c.Enabled,
+				AllowedIPs:       append([]string(nil), c.AllowedIPs...),
+				MaxClients:       c.MaxClients,
+			}
+			if !c.ExpiresAt.IsZero() {
+				cu.ExpiresAt = c.ExpiresAt.Unix()
+			}
+			u.ClientUsage = append(u.ClientUsage, cu)
+		}
+		sort.Slice(u.ClientUsage, func(i, j int) bool { return u.ClientUsage[i].ID < u.ClientUsage[j].ID })
+	}
+	return u
+}
+
+// registeredClient returns the tenant's account for a source IP, or nil
+// when the address is not registered here (allow_all does not make an
+// unknown address "registered" — that distinction is what routing keys
+// on).
+func (t *tenantRuntime) registeredClient(ip string) *database.Client {
+	c, _ := t.clients.IsIPAllowed(ip)
+	return c
+}
