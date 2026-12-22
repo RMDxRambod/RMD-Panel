@@ -1146,6 +1146,9 @@ CREATE TABLE IF NOT EXISTS resellers (
     bot_admin_telegram_id TEXT NOT NULL DEFAULT '',
     bot_trial_days INTEGER NOT NULL DEFAULT 0,
     bot_trial_plan TEXT NOT NULL DEFAULT 'gaming',
+    bot_gateways_enc TEXT NOT NULL DEFAULT '',
+    bot_referral_percent INTEGER NOT NULL DEFAULT 0,
+    bot_banner TEXT NOT NULL DEFAULT '',
     bot_webhook_secret_hash TEXT NOT NULL DEFAULT '',
     bot_webhook_secret_hash_prev TEXT NOT NULL DEFAULT '',
     bot_webhook_status TEXT NOT NULL DEFAULT '',
@@ -1252,6 +1255,11 @@ CREATE TABLE IF NOT EXISTS sales_orders (
     decided_at INTEGER,
     delivered_at INTEGER,
     delivery_error TEXT NOT NULL DEFAULT '',
+    payment_method TEXT NOT NULL DEFAULT 'card',
+    gateway_ref TEXT NOT NULL DEFAULT '',
+    gateway_txn TEXT NOT NULL DEFAULT '',
+    discount_code TEXT NOT NULL DEFAULT '',
+    discount_amount INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1263,6 +1271,8 @@ CREATE TABLE IF NOT EXISTS sales_bot_users (
     rules_version TEXT NOT NULL DEFAULT '',
     rules_accepted_at INTEGER,
     blocked INTEGER NOT NULL DEFAULT 0,
+    balance INTEGER NOT NULL DEFAULT 0,
+    referrer_id TEXT NOT NULL DEFAULT '',
     first_seen_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(scope, telegram_user_id)
@@ -1292,6 +1302,43 @@ CREATE TABLE IF NOT EXISTS sales_reminders (
     sent_at INTEGER NOT NULL,
     PRIMARY KEY(subject_type, subject_id, days_before, expires_at)
 );
+CREATE TABLE IF NOT EXISTS sales_discounts (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT 'main',
+    code TEXT NOT NULL,
+    percent INTEGER NOT NULL DEFAULT 0,
+    amount INTEGER NOT NULL DEFAULT 0,
+    max_uses INTEGER NOT NULL DEFAULT 0,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    UNIQUE(owner, code)
+);
+CREATE TABLE IF NOT EXISTS sales_wallet_tx (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    telegram_user_id TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
+    order_id TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sales_tickets (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    telegram_user_id TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    has_photo INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at INTEGER NOT NULL,
+    answered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_sales_tickets_scope
+    ON sales_tickets(scope, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_sales_wallet_user
+    ON sales_wallet_tx(scope, telegram_user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sales_offers_owner
     ON sales_offers(owner, kind, enabled, sort);
 CREATE INDEX IF NOT EXISTS idx_sales_orders_owner
@@ -1498,7 +1545,8 @@ CURRENT_TABLES = {
     "reseller_nodes", "reseller_sessions", "node_events",
     "gateway_join_codes", "sales_offers", "sales_orders",
     "sales_bot_users", "sales_bot_sessions", "dns_trial_claims",
-    "sales_reminders",
+    "sales_reminders", "sales_discounts",
+    "sales_wallet_tx", "sales_tickets",
 }
 
 
@@ -1608,6 +1656,11 @@ def migrate_db(conn):
                 ("bot_trial_days", "INTEGER NOT NULL DEFAULT 0"),
                 ("bot_trial_plan",
                  "TEXT NOT NULL DEFAULT 'gaming'"),
+                ("bot_gateways_enc",
+                 "TEXT NOT NULL DEFAULT ''"),
+                ("bot_referral_percent",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("bot_banner", "TEXT NOT NULL DEFAULT ''"),
                 ("bot_webhook_secret_hash",
                  "TEXT NOT NULL DEFAULT ''"),
                 ("bot_webhook_secret_hash_prev",
@@ -1617,7 +1670,17 @@ def migrate_db(conn):
                 ("bot_webhook_checked_at", "INTEGER"),
                 ("node_mode", "TEXT NOT NULL DEFAULT 'master'"))),
             ("sales_orders", (
-                ("offer_snapshot", "TEXT NOT NULL DEFAULT ''"),)),
+                ("offer_snapshot", "TEXT NOT NULL DEFAULT ''"),
+                ("payment_method",
+                 "TEXT NOT NULL DEFAULT 'card'"),
+                ("gateway_ref", "TEXT NOT NULL DEFAULT ''"),
+                ("gateway_txn", "TEXT NOT NULL DEFAULT ''"),
+                ("discount_code", "TEXT NOT NULL DEFAULT ''"),
+                ("discount_amount",
+                 "INTEGER NOT NULL DEFAULT 0"))),
+            ("sales_bot_users", (
+                ("balance", "INTEGER NOT NULL DEFAULT 0"),
+                ("referrer_id", "TEXT NOT NULL DEFAULT ''"))),
             ("node_users", (
                 ("sub_token_hash", "TEXT NOT NULL DEFAULT ''"),
                 ("sub_token_enc", "TEXT NOT NULL DEFAULT ''"),
@@ -2882,6 +2945,9 @@ class PanelApp:
     def telegram_transport(self):
         return self.cfg.get("telegram_transport")
 
+    def gateway_http(self):
+        return self.cfg.get("gateway_http")
+
     def record_attempt(self, conn, kind, ip, success, subject=""):
         conn.execute(
             "INSERT INTO attempts(kind,ip,ts,success,subject) "
@@ -3190,7 +3256,8 @@ BACKUP_TABLES = (
     "gateways", "nodes", "resellers", "reseller_nodes", "node_users",
     "sub_themes", "node_events", "gateway_join_codes",
     "trial_identities", "sales_offers", "sales_orders",
-    "dns_trial_claims",
+    "dns_trial_claims", "sales_discounts",
+    "sales_wallet_tx", "sales_bot_users", "sales_tickets",
 )
 BACKUP_SECRET_COLUMNS = {
     "gateways": ("credential_hash", "provisional_credential_hash",
@@ -3199,13 +3266,14 @@ BACKUP_SECRET_COLUMNS = {
     "node_users": ("sub_token_hash", "sub_token_enc",
                    "reg_password_hash", "reg_password_enc"),
     "resellers": ("password_hash", "bot_token_enc",
-                  "sub_domain_token", "bot_webhook_secret_hash",
+                  "sub_domain_token", "bot_gateways_enc",
+                  "bot_webhook_secret_hash",
                   "bot_webhook_secret_hash_prev"),
     "gateway_join_codes": ("code_hash",),
 }
 BACKUP_SECRET_SETTING_KEYS = (
     "admin_password_hash", "totp_secret_enc", "bot_token_enc",
-    "backup_bot_token_enc",
+    "backup_bot_token_enc", "dns_sales_gateways_enc",
 )
 
 
@@ -4304,6 +4372,7 @@ class Request:
             length = 0
         length = max(0, min(length, 2 * 1024 * 1024))
         raw = environ["wsgi.input"].read(length) if length > 0 else b""
+        self.raw_body = raw
         ctype = environ.get("CONTENT_TYPE", "")
         if self.method == "POST" and "application/json" in ctype:
             try:
@@ -13955,6 +14024,7 @@ def dispatch(app, req):
             if not (path == "/reseller"
                     or path.startswith("/reseller/")
                     or path.startswith("/assets/")
+                    or path.startswith("/pay/callback/")
                     or re.match(r"^/lang/(en|fa)$", path)):
                 return json_respond(req, 404,
                                     {"status": "not_found"})
@@ -14048,6 +14118,14 @@ def dispatch(app, req):
                 app, req, conn, match.group(1))
         if path == "/telegram/webhook":
             return handle_telegram_webhook(app, req, conn)
+        match = re.match(
+            r"^/pay/callback/([a-z0-9_-]+)(?:/([A-Za-z0-9-]+))?$",
+            path)
+        if match:
+            import dns_sales
+            return dns_sales.handle_gateway_callback(
+                app, req, conn, match.group(1),
+                match.group(2) or "")
         if path in LEGACY_REMOVED_API_PATHS:
             return json_respond(req, 404, {"status": "not_found"})
         if path == "/api/node/join":
@@ -14161,6 +14239,21 @@ def dispatch(app, req):
                     app, req, conn, reseller["id"],
                     "/reseller/sales", match.group(1),
                     match.group(2))
+            if path == "/reseller/sales/discounts/new" \
+                    and method == "POST":
+                import dns_sales
+                return dns_sales.handle_discount_action(
+                    app, req, conn, reseller["id"],
+                    "/reseller/sales", None, "new")
+            match = re.match(
+                r"^/reseller/sales/discounts/([A-Za-z0-9-]+)/"
+                r"(delete|toggle)$", path)
+            if match and method == "POST":
+                import dns_sales
+                return dns_sales.handle_discount_action(
+                    app, req, conn, reseller["id"],
+                    "/reseller/sales", match.group(1),
+                    match.group(2))
             if path == "/reseller/settings":
                 return handle_reseller_settings(app, req, conn,
                                                 reseller)
@@ -14266,6 +14359,20 @@ def dispatch(app, req):
             if match and method == "POST":
                 import dns_sales
                 return dns_sales.handle_order_action(
+                    app, req, conn, "main", "/admin/sales",
+                    match.group(1), match.group(2))
+            if path == "/admin/sales/discounts/new" \
+                    and method == "POST":
+                import dns_sales
+                return dns_sales.handle_discount_action(
+                    app, req, conn, "main", "/admin/sales", None,
+                    "new")
+            match = re.match(
+                r"^/admin/sales/discounts/([A-Za-z0-9-]+)/"
+                r"(delete|toggle)$", path)
+            if match and method == "POST":
+                import dns_sales
+                return dns_sales.handle_discount_action(
                     app, req, conn, "main", "/admin/sales",
                     match.group(1), match.group(2))
             if path == "/admin/nodes" and method == "GET":

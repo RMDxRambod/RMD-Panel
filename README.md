@@ -127,7 +127,7 @@ RMD PANEL turns that into a product you can actually operate:
 One panel manages everything. Nodes connect **outbound** to the panel — no inbound
 management port is opened on node servers. End users only talk DNS/HTTP/HTTPS to a node.
 
-Technically, this is **SmartDNS**: for selected domains only, DNS sends the user to a node, and the connection continues from there to the real destination.
+For selected domains only, DNS sends the user to a node, and the connection continues from there to the real destination.
 
 ```mermaid
 flowchart TB
@@ -266,7 +266,7 @@ never the admin's or another reseller's data.
 
 - **Main bot** — sells DNS subscriptions and reseller accounts; on approval the account is created/extended and credentials are delivered automatically.
 - **Reseller bots** — each reseller configures token, card, prices, texts, rules and support from their own panel.
-- Flow: rules acceptance → plan → duration → order summary → card-to-card payment → receipt → manual approval → automatic delivery of subscription link + IP password.
+- Flow: rules acceptance → plan → duration → order summary → payment method (card-to-card by default, optional seller-configured gateways — Zarinpal, Tronado, TonPay, CubePay, BluPal, Variza, AbanGateway, NOWPayments, Plisio, AtlasPay, Rialit, Tetraminator, Residesh — or wallet balance, with discount codes) → manual receipt approval or automatic gateway verification → automatic delivery of subscription link + IP password. Wallet top-up, referral commission and support tickets live in the same panel; there is no separate admin panel.
 - Renewals work exactly like purchases; expiry reminders include a renew button.
 - Expired resellers' bots switch off automatically. Blocked users cannot bypass via another bot path.
 

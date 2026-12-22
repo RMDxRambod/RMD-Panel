@@ -129,6 +129,7 @@ def main_settings(app, conn):
         "welcome": master.get_setting(conn, "dns_sales_welcome"),
         "rules": master.get_setting(conn, "dns_sales_rules"),
         "faq": master.get_setting(conn, "dns_sales_faq"),
+        "banner": master.get_setting(conn, "dns_sales_banner"),
         "admin_id": str(bot.get("destinations", {}).get("orders")
                         or bot.get("manager_chat_id") or ""),
         "trial_days": master.get_int_setting(
@@ -138,6 +139,11 @@ def main_settings(app, conn):
         "default_node_id": master.get_setting(
             conn, "dns_sales_default_node_id", ""),
         "brand": "RMD PANEL",
+        "referral_percent": master.get_int_setting(
+            conn, "dns_sales_referral_percent", 0, 0, 100),
+        "gateways": load_gateway_config(
+            app, master.get_setting(
+                conn, "dns_sales_gateways_enc", "")),
     }
 
 
@@ -158,6 +164,8 @@ def reseller_settings(app, conn, reseller):
         "welcome": reseller["bot_welcome"],
         "rules": reseller["bot_rules"],
         "faq": reseller["bot_faq"],
+        "banner": reseller["bot_banner"]
+        if "bot_banner" in reseller.keys() else "",
         "admin_id": str(reseller["bot_admin_telegram_id"] or ""),
         "trial_days": int(reseller["bot_trial_days"] or 0),
         "trial_plan": master.normalize_plan(
@@ -165,6 +173,12 @@ def reseller_settings(app, conn, reseller):
         "default_node_id": "",
         "brand": reseller["brand_name"] or reseller["name"] or
         "RMD PANEL",
+        "referral_percent": int(
+            reseller["bot_referral_percent"] or 0)
+        if "bot_referral_percent" in reseller.keys() else 0,
+        "gateways": load_gateway_config(
+            app, reseller["bot_gateways_enc"]
+            if "bot_gateways_enc" in reseller.keys() else ""),
         "reseller": reseller,
     }
 
@@ -176,6 +190,22 @@ def settings_for(app, conn, scope):
     if reseller is None:
         return None
     return reseller_settings(app, conn, reseller)
+
+
+def load_gateway_config(app, stored):
+    """Decrypted per-seller gateway config dict ({} when unset)."""
+    if not stored:
+        return {}
+    try:
+        data = json.loads(master.decrypt_secret(app, stored) or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def dump_gateway_config(app, config):
+    return master.encrypt_secret(
+        app, json.dumps(config or {}, ensure_ascii=False))
 
 
 def _clean_legacy_text(value):
@@ -238,6 +268,26 @@ def list_offers(conn, owner, kind=None, enabled_only=False):
 def get_offer(conn, offer_id):
     return conn.execute("SELECT * FROM sales_offers WHERE id=?",
                         (offer_id,)).fetchone()
+
+
+def offer_sellable(conn, scope, offer):
+    """An offer a buyer may pay for right now in this scope.
+
+    Old buttons stay tappable in chat history, so ownership,
+    enabled state and (for resellers) the currently allowed plans
+    are rechecked at payment time, not only when listing.
+    """
+    if offer is None or offer["owner"] != scope or \
+            not offer["enabled"]:
+        return False
+    if scope != MAIN and offer["kind"] == "dns":
+        reseller = master.get_reseller(conn, scope)
+        if reseller is None:
+            return False
+        plan = master.normalize_plan(offer["plan"]) or "gaming"
+        if plan not in master.reseller_allowed_plans(reseller):
+            return False
+    return True
 
 
 def offer_title(offer, lang="fa"):
@@ -438,7 +488,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
     if trial_days:
         plan = master.normalize_plan(
             (settings or {}).get("trial_plan")) or "gaming"
-        months, days, cap, max_clients = 0, int(trial_days), 0, 0
+        months, days, cap, max_clients = 0, int(trial_days), 0, 1
         if owner != MAIN:
             _r = master.get_reseller(conn, owner)
             if _r is not None:
@@ -702,21 +752,110 @@ def reseller_delivery_text(app, conn, reseller, username, password,
 
 
 # ---------------------------------------------------------------------------
+# wallet / discount / referral
+# ---------------------------------------------------------------------------
+
+def wallet_balance(conn, scope, telegram_user_id):
+    row = conn.execute(
+        "SELECT balance FROM sales_bot_users WHERE scope=? AND "
+        "telegram_user_id=?", (scope, str(telegram_user_id))).fetchone()
+    return int(row["balance"] or 0) if row else 0
+
+
+def wallet_move(conn, scope, telegram_user_id, amount, kind,
+                order_id="", now=None):
+    """Credit (positive) or debit (negative) a buyer wallet.
+
+    Caller commits. Raises ProvisionError when a debit exceeds the
+    balance; the balance never goes negative.
+    """
+    now = int(now or time.time())
+    amount = int(amount)
+    cur = conn.execute(
+        "UPDATE sales_bot_users SET balance=balance+?,updated_at=? "
+        "WHERE scope=? AND telegram_user_id=? AND balance+?>=0",
+        (amount, now, scope, str(telegram_user_id), amount))
+    if cur.rowcount == 0:
+        raise ProvisionError("insufficient wallet balance")
+    conn.execute(
+        "INSERT INTO sales_wallet_tx(id,scope,telegram_user_id,"
+        "amount,kind,order_id,created_at) VALUES(?,?,?,?,?,?,?)",
+        (uuid.uuid4().hex, scope, str(telegram_user_id), amount,
+         kind, order_id, now))
+    return wallet_balance(conn, scope, telegram_user_id)
+
+
+def find_discount(conn, owner, code, now=None):
+    now = int(now or time.time())
+    row = conn.execute(
+        "SELECT * FROM sales_discounts WHERE owner=? AND code=? "
+        "AND enabled=1", (owner, (code or "").strip().upper())
+    ).fetchone()
+    if row is None:
+        return None
+    if row["expires_at"] and int(row["expires_at"]) < now:
+        return None
+    if row["max_uses"] and int(row["used_count"]) >= \
+            int(row["max_uses"]):
+        return None
+    return row
+
+
+def discount_amount(discount, price):
+    if discount is None:
+        return 0
+    off = int(price) * int(discount["percent"] or 0) // 100
+    off += int(discount["amount"] or 0)
+    return max(0, min(int(price), off))
+
+
+def apply_referral_commission(app, conn, order):
+    """Credit the buyer's referrer after an approved paid order."""
+    if order["kind"] == "wallet" or int(order["price"] or 0) <= 0:
+        return 0
+    settings = settings_for(app, conn, order["owner"])
+    percent = int((settings or {}).get("referral_percent") or 0)
+    if percent <= 0:
+        return 0
+    buyer = conn.execute(
+        "SELECT referrer_id FROM sales_bot_users WHERE scope=? "
+        "AND telegram_user_id=?",
+        (order["owner"], str(order["telegram_user_id"]))).fetchone()
+    referrer = (buyer["referrer_id"] if buyer else "") or ""
+    if not referrer or referrer == str(order["telegram_user_id"]):
+        return 0
+    exists = conn.execute(
+        "SELECT 1 FROM sales_bot_users WHERE scope=? AND "
+        "telegram_user_id=?", (order["owner"], referrer)).fetchone()
+    if not exists:
+        return 0
+    amount = int(order["price"]) * percent // 100
+    if amount <= 0:
+        return 0
+    wallet_move(conn, order["owner"], referrer, amount,
+                "referral", order["id"], now=app.now())
+    return amount
+
+
+# ---------------------------------------------------------------------------
 # orders
 # ---------------------------------------------------------------------------
 
 def create_order(conn, owner, offer, telegram_user_id,
                  telegram_username, receipt_file_id="",
                  receipt_kind="", receipt_text="",
-                 renew_user_id="", renew_reseller_id="", now=None):
+                 renew_user_id="", renew_reseller_id="", now=None,
+                 price=None, payment_method="card",
+                 discount_code="", discount_off=0):
     now = int(now or time.time())
     order_id = uuid.uuid4().hex
     conn.execute(
         "INSERT INTO sales_orders(id,owner,kind,offer_id,offer_title,"
         "offer_snapshot,telegram_user_id,telegram_username,price,status,"
         "receipt_file_id,receipt_kind,receipt_text,renew_user_id,"
-        "renew_reseller_id,created_at,updated_at) VALUES(?,?,?,?,?,"
-        "?,?,?,?,'pending',?,?,?,?,?,?,?)",
+        "renew_reseller_id,payment_method,discount_code,"
+        "discount_amount,created_at,updated_at) VALUES(?,?,?,?,?,"
+        "?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?)",
         (order_id, owner, offer["kind"], offer["id"],
          offer_title(offer, "fa"),
          json.dumps(dict(dict(offer), plan="gaming",
@@ -725,10 +864,28 @@ def create_order(conn, owner, offer, telegram_user_id,
                                  dict(offer).get("allowed_plans"),
                                  fallback="gaming")))),
          str(telegram_user_id),
-         telegram_username or "", int(offer["price"] or 0),
+         telegram_username or "",
+         int(offer["price"] or 0) if price is None else int(price),
          receipt_file_id, receipt_kind, (receipt_text or "")[:2000],
-         renew_user_id, renew_reseller_id, now, now))
+         renew_user_id, renew_reseller_id, payment_method,
+         discount_code, int(discount_off or 0), now, now))
     return get_order(conn, order_id)
+
+
+def create_wallet_order(conn, owner, amount, telegram_user_id,
+                        telegram_username="", receipt_file_id="",
+                        receipt_kind="", receipt_text="",
+                        payment_method="card", now=None):
+    offer = {"id": "", "kind": "wallet", "plan": "gaming",
+             "allowed_plans": '["gaming"]', "price": int(amount),
+             "title_fa": "شارژ کیف پول", "title_en": "Wallet charge",
+             "duration_months": 0, "duration_days": 0,
+             "traffic_cap_bytes": 0, "max_users": 0,
+             "max_clients": 1}
+    return create_order(
+        conn, owner, offer, telegram_user_id, telegram_username,
+        receipt_file_id, receipt_kind, receipt_text, now=now,
+        price=int(amount), payment_method=payment_method)
 
 
 def get_order(conn, order_id):
@@ -788,6 +945,22 @@ def approve_order(app, conn, order_id, decided_by, lang="fa",
 def _approve_claimed(app, conn, order, offer, owner, decided_by,
                      lang, now):
     order_id = order["id"]
+    if order["kind"] == "wallet":
+        conn.execute(
+            "UPDATE sales_orders SET status='approved',"
+            "decided_by=?,decided_at=?,updated_at=? WHERE id=? "
+            "AND status='pending'",
+            (decided_by, now, now, order_id))
+        balance = wallet_move(
+            conn, owner, order["telegram_user_id"],
+            int(order["price"] or 0), "charge", order_id, now=now)
+        text = ("✅ کیف پول شما شارژ شد.\nمبلغ: %s\nموجودی: %s"
+                % (fmt_price(order["price"], lang),
+                   fmt_price(balance, lang)) if lang == "fa" else
+                "✅ Wallet charged.\nAmount: %s\nBalance: %s"
+                % (fmt_price(order["price"], lang),
+                   fmt_price(balance, lang)))
+        return get_order(conn, order_id), text
     if order["kind"] == "reseller":
         if owner != MAIN:
             raise ProvisionError("reseller sales are main-bot only")
@@ -813,6 +986,12 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
             "updated_at=? WHERE id=? AND status='pending'",
             (user["id"], decided_by, now, now, order_id))
         text = dns_delivery_text(app, conn, user, owner, lang)
+    if order["discount_code"]:
+        conn.execute(
+            "UPDATE sales_discounts SET used_count=used_count+1 "
+            "WHERE owner=? AND code=?",
+            (owner, order["discount_code"]))
+    apply_referral_commission(app, conn, get_order(conn, order_id))
     return get_order(conn, order_id), text
 
 
@@ -911,6 +1090,13 @@ T = {
     "reject": ("❌ رد رسید", "❌ Reject receipt"),
     "resend_receipt": ("🧾 ارسال رسید جدید", "🧾 Send a new receipt"),
     "pay_now": ("💳 پرداخت کارت‌به‌کارت", "💳 Card-to-card payment"),
+    "wallet": ("👛 کیف پول", "👛 Wallet"),
+    "charge": ("➕ شارژ کیف پول", "➕ Charge wallet"),
+    "referral": ("👥 زیرمجموعه‌گیری", "👥 Referral"),
+    "discount": ("🏷 کد تخفیف", "🏷 Discount code"),
+    "pay_wallet": ("👛 پرداخت از کیف پول", "👛 Pay from wallet"),
+    "pay_card": ("💳 کارت‌به‌کارت", "💳 Card-to-card"),
+    "ticket": ("🎫 تیکت پشتیبانی", "🎫 Support ticket"),
 }
 
 
@@ -1017,6 +1203,11 @@ class DnsSalesBot:
             (self.scope, str(user_id))).fetchone()
         if row is None:
             return "", {}
+        # A half-finished purchase/renew flow must not stay armed
+        # forever: a receipt photo sent days later is not an order.
+        if int(row["updated_at"] or 0) < self.app.now() - 86400:
+            self.clear_session(conn, user_id)
+            return "", {}
         try:
             data = json.loads(row["data_json"] or "{}")
         except ValueError:
@@ -1086,6 +1277,8 @@ class DnsSalesBot:
         rows.append(second)
         rows.append([btn(tr(lang, "renew"), "ds:renew"),
                      btn(tr(lang, "orders"), "ds:orders")])
+        rows.append([btn(tr(lang, "wallet"), "ds:wallet"),
+                     btn(tr(lang, "referral"), "ds:referral")])
         rows.append([btn(tr(lang, "faq"), "ds:faq"),
                      btn(tr(lang, "support"), "ds:support")])
         rows.append([btn(tr(lang, "rules"), "ds:rules"),
@@ -1099,6 +1292,13 @@ class DnsSalesBot:
 
     def show_menu(self, conn, settings, token, chat_id, lang,
                   user_id, message_id=None, intro=""):
+        banner = str(settings.get("banner") or "").strip()
+        if message_id is None and banner.startswith("https://"):
+            try:
+                self.api(token, "sendPhoto",
+                         {"chat_id": chat_id, "photo": banner})
+            except RuntimeError:
+                pass
         text = intro or esc(welcome_text(settings, lang))
         self.present(token, chat_id, text,
                      self.menu_markup(conn, settings, lang, user_id),
@@ -1126,6 +1326,13 @@ class DnsSalesBot:
                 "renew_user_id": renew_user_id,
                 "renew_reseller_id": renew_reseller_id})
             conn.commit()
+        elif user_id is not None:
+            # A plain buy list must not inherit a renew target left
+            # in the session by an earlier, abandoned renew flow.
+            state, _data = self.get_session(conn, user_id)
+            if state == "choosing_renew_offer":
+                self.clear_session(conn, user_id)
+                conn.commit()
         rows = []
         for offer in offers[:20]:
             rows.append([btn(offer_summary(offer, lang),
@@ -1137,43 +1344,191 @@ class DnsSalesBot:
     def show_payment(self, conn, settings, token, chat_id, lang,
                      offer, renew_user_id="", renew_reseller_id="",
                      message_id=None, user_id=None):
-        if not valid_card(settings.get("card_number")):
-            text = ("پرداخت فعلاً فعال نیست؛ با پشتیبانی در تماس "
-                    "باشید." if lang == "fa" else
-                    "Payment is not configured yet; contact support.")
-            self.present(token, chat_id, esc(text),
-                         kb([btn(tr(lang, "menu"), "ds:menu")]),
-                         message_id)
-            return
-        self.set_session(conn, user_id if user_id is not None else chat_id, "awaiting_receipt", {
-            "offer_id": offer["id"],
+        uid = user_id if user_id is not None else chat_id
+        self.set_session(conn, uid, "choosing_payment", {
+            "kind": offer["kind"], "offer_id": offer["id"],
             "renew_user_id": renew_user_id,
-            "renew_reseller_id": renew_reseller_id})
+            "renew_reseller_id": renew_reseller_id,
+            "discount_code": "", "discount_off": 0})
+        conn.commit()
+        # Card-to-card is the default and stays one step when it is
+        # the only method: no gateway, no wallet balance covering
+        # the price and no active discount code for this seller.
+        import gateways as gw
+        amount = int(offer["price"] or 0)
+        has_discount = conn.execute(
+            "SELECT 1 FROM sales_discounts WHERE owner=? AND "
+            "enabled=1 LIMIT 1", (self.scope,)).fetchone()
+        if not gw.enabled_gateways(settings.get("gateways") or {}) \
+                and wallet_balance(conn, self.scope, uid) < amount \
+                and not has_discount:
+            self.show_card_payment(
+                conn, settings, token, chat_id, lang, uid,
+                message_id)
+            return
+        self.show_payment_methods(
+            conn, settings, token, chat_id, lang, uid, message_id)
+
+    def _pay_session(self, conn, user_id):
+        state, data = self.get_session(conn, user_id)
+        return data if state == "choosing_payment" else None
+
+    def _pay_amount(self, conn, data):
+        if data.get("kind") == "wallet":
+            return int(data.get("amount") or 0), None
+        offer = get_offer(conn, data.get("offer_id", ""))
+        if offer is None:
+            return 0, None
+        price = int(offer["price"] or 0) - int(
+            data.get("discount_off") or 0)
+        return max(0, price), offer
+
+    def show_payment_methods(self, conn, settings, token, chat_id,
+                             lang, user_id, message_id=None):
+        data = self._pay_session(conn, user_id)
+        if data is None:
+            self.show_menu(conn, settings, token, chat_id, lang,
+                           user_id, message_id)
+            return
+        amount, offer = self._pay_amount(conn, data)
+        title = ("شارژ کیف پول" if lang == "fa" else "Wallet charge") \
+            if data.get("kind") == "wallet" else \
+            offer_summary(offer, lang) if offer else ""
+        balance = wallet_balance(conn, self.scope, user_id)
+        lines = ["🧾 <b>%s</b>" % esc(title),
+                 "%s: <b>%s</b>" % (
+                     "مبلغ قابل پرداخت" if lang == "fa" else "Amount",
+                     esc(fmt_price(amount, lang)))]
+        if data.get("discount_off"):
+            lines.append("🏷 %s: %s" % (
+                esc(data.get("discount_code") or ""),
+                esc(fmt_price(data["discount_off"], lang))))
+        lines.append("%s: %s" % (
+            "موجودی کیف پول" if lang == "fa" else "Wallet balance",
+            esc(fmt_price(balance, lang))))
+        lines.append("")
+        lines.append("روش پرداخت را انتخاب کنید:" if lang == "fa"
+                     else "Choose a payment method:")
+        rows = []
+        if valid_card(settings.get("card_number")):
+            rows.append([btn(tr(lang, "pay_card"), "ds:pay:card")])
+        import gateways as gw
+        for gw_id, label in gw.enabled_gateways(
+                settings.get("gateways") or {}, lang):
+            rows.append([btn("🌐 " + label, "ds:pay:gw:" + gw_id)])
+        if data.get("kind") != "wallet" and balance >= amount \
+                and amount > 0:
+            rows.append([btn(tr(lang, "pay_wallet"),
+                             "ds:pay:wallet")])
+        if data.get("kind") != "wallet":
+            rows.append([btn(tr(lang, "discount"),
+                             "ds:discount")])
+        if not rows:
+            lines.append("پرداخت فعلاً فعال نیست؛ با پشتیبانی در "
+                         "تماس باشید." if lang == "fa" else
+                         "Payment is not configured yet.")
+        rows.append([btn(tr(lang, "cancel"), "ds:cancel")])
+        self.present(token, chat_id, "\n".join(lines), kb(*rows),
+                     message_id)
+
+    def show_card_payment(self, conn, settings, token, chat_id,
+                          lang, user_id, message_id=None):
+        data = self._pay_session(conn, user_id)
+        if data is None or not valid_card(
+                settings.get("card_number")):
+            self.show_payment_methods(
+                conn, settings, token, chat_id, lang, user_id,
+                message_id)
+            return
+        amount, _offer = self._pay_amount(conn, data)
+        data = dict(data, price=amount)
+        self.set_session(conn, user_id, "awaiting_receipt", data)
+        conn.commit()
         if lang == "fa":
             text = (
-                "🧾 <b>%s</b>\nمبلغ: <b>%s</b>\n\n"
-                "مبلغ را کارت‌به‌کارت به کارت زیر واریز کنید و "
-                "رسید (عکس یا متن) را همین‌جا بفرستید. بعد از "
-                "تأیید مدیر، اشتراک خودکار تحویل می‌شود.\n\n"
+                "مبلغ <b>%s</b> را کارت‌به‌کارت به کارت زیر واریز "
+                "کنید و رسید (عکس یا متن) را همین‌جا بفرستید. بعد "
+                "از تأیید مدیر، تحویل خودکار انجام می‌شود.\n\n"
                 "شماره کارت:\n<code>%s</code>\nبه نام: %s"
-                % (esc(offer_summary(offer, lang)),
-                   esc(fmt_price(offer["price"], lang)),
+                % (esc(fmt_price(amount, lang)),
                    esc(grouped_card(settings["card_number"])),
                    esc(settings.get("card_holder") or "—")))
         else:
             text = (
-                "🧾 <b>%s</b>\nAmount: <b>%s</b>\n\n"
-                "Transfer card-to-card to the card below and send "
-                "the receipt (photo or text) here. After admin "
-                "approval delivery is automatic.\n\n"
+                "Transfer <b>%s</b> card-to-card to the card below "
+                "and send the receipt (photo or text) here. "
+                "Delivery is automatic after admin approval.\n\n"
                 "Card:\n<code>%s</code>\nHolder: %s"
-                % (esc(offer_summary(offer, lang)),
-                   esc(fmt_price(offer["price"], lang)),
+                % (esc(fmt_price(amount, lang)),
                    esc(grouped_card(settings["card_number"])),
                    esc(settings.get("card_holder") or "—")))
         self.present(token, chat_id, text,
                      kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                      message_id)
+
+    def show_wallet(self, conn, settings, token, chat_id, lang,
+                    user_id, message_id=None):
+        balance = wallet_balance(conn, self.scope, user_id)
+        txs = conn.execute(
+            "SELECT * FROM sales_wallet_tx WHERE scope=? AND "
+            "telegram_user_id=? ORDER BY created_at DESC LIMIT 5",
+            (self.scope, str(user_id))).fetchall()
+        lines = ["👛 %s: <b>%s</b>" % (
+            "موجودی کیف پول" if lang == "fa" else "Wallet balance",
+            esc(fmt_price(balance, lang)))]
+        for tx in txs:
+            lines.append("%s %s · %s" % (
+                "➕" if tx["amount"] > 0 else "➖",
+                esc(fmt_price(abs(tx["amount"]), lang)),
+                esc(tx["kind"])))
+        rows = [[btn("%s %s" % (tr(lang, "charge"),
+                                fmt_price(amount, lang)),
+                     "ds:charge:%d" % amount)]
+                for amount in (50000, 100000, 200000, 500000)]
+        rows.append([btn("✏️ " + ("مبلغ دلخواه" if lang == "fa"
+                                  else "Custom amount"),
+                         "ds:charge:custom")])
+        rows.append([btn(tr(lang, "menu"), "ds:menu")])
+        self.present(token, chat_id, "\n".join(lines), kb(*rows),
+                     message_id)
+
+    def show_referral(self, conn, settings, token, chat_id, lang,
+                      user_id, message_id=None):
+        percent = int(settings.get("referral_percent") or 0)
+        invited = conn.execute(
+            "SELECT COUNT(*) AS c FROM sales_bot_users WHERE "
+            "scope=? AND referrer_id=?",
+            (self.scope, str(user_id))).fetchone()["c"]
+        earned = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) AS s FROM "
+            "sales_wallet_tx WHERE scope=? AND telegram_user_id=? "
+            "AND kind='referral'",
+            (self.scope, str(user_id))).fetchone()["s"]
+        username = (settings.get("bot_username") or "").lstrip("@")
+        link = ("https://t.me/%s?start=ref_%s" % (username, user_id)
+                if username else "")
+        if lang == "fa":
+            lines = ["👥 زیرمجموعه‌گیری",
+                     "با لینک شما خرید کنند، %d٪ مبلغ خرید به کیف "
+                     "پول شما اضافه می‌شود." % percent,
+                     "دعوت‌شده‌ها: %d" % invited,
+                     "درآمد شما: %s" % fmt_price(earned, lang)]
+            if link:
+                lines += ["", "لینک دعوت شما:",
+                          "<code>%s</code>" % esc(link)]
+        else:
+            lines = ["👥 Referral",
+                     "Earn %d%% of purchases made through your link, "
+                     "credited to your wallet." % percent,
+                     "Invited: %d" % invited,
+                     "Earned: %s" % fmt_price(earned, lang)]
+            if link:
+                lines += ["", "Your invite link:",
+                          "<code>%s</code>" % esc(link)]
+        self.present(token, chat_id, "\n".join(
+            esc(line) if "<code>" not in line else line
+            for line in lines),
+            kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
 
     def my_subs(self, conn, user_id):
         if self.scope == MAIN:
@@ -1522,12 +1877,15 @@ class DnsSalesBot:
     def handle_message(self, conn, settings, token, message):
         chat = message.get("chat") or {}
         user = message.get("from") or {}
+        if not isinstance(chat, dict) or not isinstance(user, dict):
+            return False
         chat_id, user_id = chat.get("id"), user.get("id")
         if chat_id is None or user_id is None:
             return False
         if chat.get("type") not in (None, "private"):
             return False
-        text = (message.get("text") or "").strip()
+        raw_text = message.get("text")
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
         lang = self.lang_of(conn, user_id, user.get("username", ""))
         if self.scope == MAIN and text.startswith("/connectadmin"):
             parts = text.split(maxsplit=1)
@@ -1549,6 +1907,22 @@ class DnsSalesBot:
             conn.commit()
             return True
         if text.startswith("/start"):
+            payload = text[6:].strip()
+            if payload.startswith("ref_"):
+                referrer = payload[4:].strip()
+                row = self.get_user(
+                    conn, user_id, user.get("username", ""))
+                if referrer.isdigit() and \
+                        referrer != str(user_id) and \
+                        not row["referrer_id"] and conn.execute(
+                            "SELECT 1 FROM sales_bot_users WHERE "
+                            "scope=? AND telegram_user_id=?",
+                            (self.scope, referrer)).fetchone():
+                    conn.execute(
+                        "UPDATE sales_bot_users SET referrer_id=? "
+                        "WHERE scope=? AND telegram_user_id=?",
+                        (referrer, self.scope, str(user_id)))
+                    conn.commit()
             self.clear_session(conn, user_id)
             if not self._gate(conn, settings, token, chat_id, user):
                 return True
@@ -1556,6 +1930,12 @@ class DnsSalesBot:
                            user_id)
             conn.commit()
             return True
+        if self.is_admin(settings, user_id):
+            _state, _data = self.get_session(conn, user_id)
+            if _state == "awaiting_admin_reply":
+                return self._admin_reply_message(
+                    conn, settings, token, chat_id, lang, user,
+                    message, _data)
         if not self._gate(conn, settings, token, chat_id, user):
             return True
         if text.startswith("/") and not text.startswith("/start"):
@@ -1571,6 +1951,21 @@ class DnsSalesBot:
             return self._receipt_message(
                 conn, settings, token, chat_id, lang, user, message,
                 state, data)
+        if state == "awaiting_discount":
+            return self._discount_message(
+                conn, settings, token, chat_id, lang, user, text,
+                data)
+        if state == "awaiting_charge_amount":
+            return self._charge_amount_message(
+                conn, settings, token, chat_id, lang, user, text)
+        if state == "awaiting_support":
+            return self._support_message(
+                conn, settings, token, chat_id, lang, user, message)
+        if state == "awaiting_admin_reply" and \
+                self.is_admin(settings, user_id):
+            return self._admin_reply_message(
+                conn, settings, token, chat_id, lang, user, message,
+                data)
         self.show_menu(conn, settings, token, chat_id, lang, user_id)
         conn.commit()
         return True
@@ -1580,14 +1975,15 @@ class DnsSalesBot:
         user_id = user.get("id")
         file_id, kind = "", ""
         photos = message.get("photo")
-        if isinstance(photos, list) and photos:
+        if isinstance(photos, list) and photos and \
+                isinstance(photos[-1], dict):
             file_id = photos[-1].get("file_id", "")
             kind = "photo"
         elif isinstance(message.get("document"), dict):
             file_id = message["document"].get("file_id", "")
             kind = "document"
-        text = (message.get("text") or message.get("caption")
-                or "").strip()
+        raw = message.get("text") or message.get("caption") or ""
+        text = raw.strip() if isinstance(raw, str) else ""
         if not file_id and len(text) < 4:
             self.send(token, chat_id, esc(
                 "رسید را به‌صورت عکس یا متن بفرستید."
@@ -1606,10 +2002,14 @@ class DnsSalesBot:
                     "This order cannot be resubmitted."))
                 return True
             order = get_order(conn, order_id)
+        elif data.get("kind") == "wallet":
+            order = create_wallet_order(
+                conn, self.scope, int(data.get("amount") or 0),
+                user_id, user.get("username", ""), file_id, kind,
+                text, now=self.app.now())
         else:
             offer = get_offer(conn, data.get("offer_id", ""))
-            if offer is None or offer["owner"] != self.scope or \
-                    not offer["enabled"]:
+            if not offer_sellable(conn, self.scope, offer):
                 self.clear_session(conn, user_id)
                 conn.commit()
                 self.send(token, chat_id, esc(
@@ -1635,7 +2035,7 @@ class DnsSalesBot:
                     "receipt_kind=?,receipt_text=?,updated_at=? "
                     "WHERE id=?",
                     (file_id, kind, text[:2000],
-                     int(time.time()), dup["id"]))
+                     self.app.now(), dup["id"]))
                 order = get_order(conn, dup["id"])
             else:
                 order = create_order(
@@ -1643,7 +2043,11 @@ class DnsSalesBot:
                     user.get("username", ""), file_id, kind, text,
                     renew_user_id=data.get("renew_user_id", ""),
                     renew_reseller_id=data.get(
-                        "renew_reseller_id", ""))
+                        "renew_reseller_id", ""),
+                    now=self.app.now(),
+                    price=data.get("price"),
+                    discount_code=data.get("discount_code", ""),
+                    discount_off=data.get("discount_off", 0))
         self.clear_session(conn, user_id)
         conn.commit()
         self.send(token, chat_id, esc(
@@ -1658,12 +2062,292 @@ class DnsSalesBot:
         self.notify_admin_order(conn, settings, token, order)
         return True
 
+    def _discount_message(self, conn, settings, token, chat_id,
+                          lang, user, text, data):
+        user_id = user.get("id")
+        discount = find_discount(conn, self.scope, text,
+                                 now=self.app.now())
+        offer = get_offer(conn, data.get("offer_id", ""))
+        if discount is None or offer is None:
+            self.send(token, chat_id, esc(
+                "کد تخفیف معتبر نیست." if lang == "fa"
+                else "Invalid discount code."))
+            return True
+        off = discount_amount(discount, int(offer["price"] or 0))
+        data = dict(data, discount_code=discount["code"],
+                    discount_off=off)
+        self.set_session(conn, user_id, "choosing_payment", data)
+        conn.commit()
+        self.send(token, chat_id, esc(
+            "🏷 تخفیف %s اعمال شد." % fmt_price(off, lang)
+            if lang == "fa" else
+            "🏷 Discount of %s applied." % fmt_price(off, lang)))
+        self.show_payment_methods(conn, settings, token, chat_id,
+                                  lang, user_id)
+        return True
+
+    def _charge_amount_message(self, conn, settings, token,
+                               chat_id, lang, user, text):
+        digits = "".join(ch for ch in text.translate(
+            str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+            if ch.isdigit())
+        amount = int(digits or 0)
+        if amount < 1000 or amount > 100000000:
+            self.send(token, chat_id, esc(
+                "مبلغ شارژ را به تومان بفرستید (حداقل ۱٬۰۰۰)."
+                if lang == "fa" else
+                "Send the charge amount in Toman (min 1,000)."))
+            return True
+        self.set_session(conn, user.get("id"), "choosing_payment", {
+            "kind": "wallet", "amount": amount, "offer_id": "",
+            "renew_user_id": "", "renew_reseller_id": "",
+            "discount_code": "", "discount_off": 0})
+        conn.commit()
+        self.show_payment_methods(conn, settings, token, chat_id,
+                                  lang, user.get("id"))
+        return True
+
+    def _support_message(self, conn, settings, token, chat_id,
+                         lang, user, message):
+        user_id = user.get("id")
+        self.clear_session(conn, user_id)
+        conn.commit()
+        admin_id = settings.get("admin_id")
+        raw = message.get("text") or message.get("caption") or ""
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not admin_id:
+            self.send(token, chat_id, esc(
+                "پشتیبانی فعلاً فعال نیست." if lang == "fa"
+                else "Support is not available right now."))
+            return True
+        try:
+            conn.execute(
+                "INSERT INTO sales_tickets(id,scope,"
+                "telegram_user_id,username,text,has_photo,status,"
+                "created_at) VALUES(?,?,?,?,?,?, 'open', ?)",
+                (uuid.uuid4().hex, self.scope, str(user_id),
+                 str(user.get("username") or ""), text[:3000],
+                 1 if isinstance(message.get("photo"), list)
+                 and message.get("photo") else 0, self.app.now()))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        head = "🎫 تیکت پشتیبانی از %s (<code>%s</code>)" % (
+            esc("@" + user["username"] if user.get("username")
+                else "—"), esc(user_id))
+        markup = kb([btn("✉️ پاسخ", "ds:adm:reply:" + str(user_id))])
+        try:
+            photos = message.get("photo")
+            if isinstance(photos, list) and photos and \
+                    isinstance(photos[-1], dict):
+                self.api(token, "sendPhoto", {
+                    "chat_id": admin_id,
+                    "photo": photos[-1].get("file_id", ""),
+                    "caption": (head + "\n" + esc(text))[:1000],
+                    "parse_mode": "HTML", "reply_markup": markup})
+            else:
+                self.send(token, admin_id,
+                          head + "\n\n" + esc(text[:3000]), markup)
+        except RuntimeError:
+            pass
+        self.send(token, chat_id, esc(
+            "🎫 تیکت شما ثبت شد؛ پاسخ همین‌جا می‌آید."
+            if lang == "fa" else
+            "🎫 Ticket received; the reply will arrive here."),
+            kb([btn(tr(lang, "menu"), "ds:menu")]))
+        return True
+
+    def _admin_reply_message(self, conn, settings, token, chat_id,
+                             lang, user, message, data):
+        self.clear_session(conn, user.get("id"))
+        conn.commit()
+        target = data.get("target_user_id", "")
+        raw = message.get("text") or message.get("caption") or ""
+        text = raw.strip() if isinstance(raw, str) else ""
+        try:
+            photos = message.get("photo")
+            if isinstance(photos, list) and photos and \
+                    isinstance(photos[-1], dict):
+                self.api(token, "sendPhoto", {
+                    "chat_id": target,
+                    "photo": photos[-1].get("file_id", ""),
+                    "caption": ("💬 پاسخ پشتیبانی\n" +
+                                esc(text))[:1000],
+                    "parse_mode": "HTML"})
+            else:
+                self.send(token, target,
+                          "💬 پاسخ پشتیبانی\n\n" + esc(text[:3000]))
+            try:
+                conn.execute(
+                    "UPDATE sales_tickets SET status='answered',"
+                    "answered_at=? WHERE scope=? AND "
+                    "telegram_user_id=? AND status='open'",
+                    (self.app.now(), self.scope, str(target)))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+            self.send(token, chat_id, esc("✅ پاسخ ارسال شد."))
+        except RuntimeError:
+            self.send(token, chat_id,
+                      esc("ارسال پاسخ ناموفق بود."))
+        return True
+
+    def pay_from_wallet(self, conn, settings, token, chat_id, lang,
+                        user, message_id=None):
+        user_id = user.get("id")
+        data = self._pay_session(conn, user_id)
+        if data is None or data.get("kind") == "wallet":
+            self.show_menu(conn, settings, token, chat_id, lang,
+                           user_id, message_id)
+            return
+        offer = get_offer(conn, data.get("offer_id", ""))
+        if not offer_sellable(conn, self.scope, offer):
+            self.present(token, chat_id, esc(
+                "این پلن دیگر فعال نیست." if lang == "fa"
+                else "This plan is no longer available."),
+                kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
+            return
+        amount, _o = self._pay_amount(conn, data)
+        order = create_order(
+            conn, self.scope, offer, user_id,
+            user.get("username", ""),
+            renew_user_id=data.get("renew_user_id", ""),
+            renew_reseller_id=data.get("renew_reseller_id", ""),
+            now=self.app.now(), price=amount,
+            payment_method="wallet",
+            discount_code=data.get("discount_code", ""),
+            discount_off=data.get("discount_off", 0))
+        try:
+            wallet_move(conn, self.scope, user_id, -amount,
+                        "purchase", order["id"], now=self.app.now())
+        except ProvisionError:
+            conn.rollback()
+            self.present(token, chat_id, esc(
+                "موجودی کیف پول کافی نیست." if lang == "fa"
+                else "Insufficient wallet balance."),
+                kb([btn(tr(lang, "charge"), "ds:wallet")],
+                   [btn(tr(lang, "menu"), "ds:menu")]), message_id)
+            return
+        self.clear_session(conn, user_id)
+        try:
+            order, delivery = approve_order(
+                self.app, conn, order["id"], "wallet", lang=lang)
+        except ProvisionError as exc:
+            conn.rollback()
+            self.present(token, chat_id, esc(
+                "تحویل انجام نشد و مبلغ به کیف پول برگشت: %s" % exc
+                if lang == "fa" else
+                "Delivery failed; the amount was refunded: %s" % exc),
+                kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
+            return
+        conn.execute(
+            "UPDATE sales_orders SET delivered_at=? WHERE id=?",
+            (self.app.now(), order["id"]))
+        conn.commit()
+        self.present(token, chat_id,
+                     "🧾 <code>%s</code>\n\n%s" % (
+                         esc(order_code(order["id"])), delivery),
+                     kb([btn(tr(lang, "menu"), "ds:menu")]),
+                     message_id)
+        self.notify_admin_order(conn, settings, token, order)
+
+    def pay_via_gateway(self, conn, settings, token, chat_id, lang,
+                        user, gateway_id, message_id=None):
+        import gateways as gw
+        user_id = user.get("id")
+        data = self._pay_session(conn, user_id)
+        config = (settings.get("gateways") or {}).get(gateway_id)
+        if data is None or not config or \
+                not config.get("enabled"):
+            self.show_payment_methods(
+                conn, settings, token, chat_id, lang, user_id,
+                message_id)
+            return
+        amount, offer = self._pay_amount(conn, data)
+        if data.get("kind") == "wallet":
+            order = create_wallet_order(
+                conn, self.scope, amount, user_id,
+                user.get("username", ""),
+                payment_method="gateway:" + gateway_id,
+                now=self.app.now())
+        else:
+            if not offer_sellable(conn, self.scope, offer):
+                self.present(token, chat_id, esc(
+                    "این پلن دیگر فعال نیست." if lang == "fa"
+                    else "This plan is no longer available."),
+                    kb([btn(tr(lang, "menu"), "ds:menu")]),
+                    message_id)
+                return
+            order = create_order(
+                conn, self.scope, offer, user_id,
+                user.get("username", ""),
+                renew_user_id=data.get("renew_user_id", ""),
+                renew_reseller_id=data.get("renew_reseller_id", ""),
+                now=self.app.now(), price=amount,
+                payment_method="gateway:" + gateway_id,
+                discount_code=data.get("discount_code", ""),
+                discount_off=data.get("discount_off", 0))
+        conn.commit()
+        callback = gateway_callback_url(
+            self.app, conn, self.scope, gateway_id, order["id"])
+        try:
+            result = gw.create_payment(
+                gateway_id, config, amount, order["id"], callback,
+                http=self.app.gateway_http())
+            url, ref = result[0], result[1]
+            note = result[2] if len(result) > 2 else ""
+        except Exception:
+            conn.execute(
+                "UPDATE sales_orders SET status='rejected',"
+                "reject_reason='other',updated_at=? WHERE id=?",
+                (self.app.now(), order["id"]))
+            conn.commit()
+            self.present(token, chat_id, esc(
+                "ساخت لینک پرداخت ناموفق بود؛ روش دیگری را "
+                "انتخاب کنید." if lang == "fa" else
+                "Could not create the payment link; choose "
+                "another method."),
+                kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
+            return
+        conn.execute(
+            "UPDATE sales_orders SET gateway_ref=?,updated_at=? "
+            "WHERE id=?", (ref, self.app.now(), order["id"]))
+        self.clear_session(conn, user_id)
+        conn.commit()
+        label = gw.gateway_label(gateway_id, lang)
+        text = esc(
+            "🧾 سفارش %s\nمبلغ: %s\nبرای پرداخت روی دکمه زیر "
+            "بزنید؛ بعد از پرداخت موفق، تحویل خودکار انجام "
+            "می‌شود." % (order_code(order["id"]),
+                         fmt_price(amount, lang))
+            if lang == "fa" else
+            "🧾 Order %s\nAmount: %s\nTap below to pay; delivery "
+            "is automatic after successful payment."
+            % (order_code(order["id"]), fmt_price(amount, lang)))
+        if note:
+            # Note is built by our adapter (exact amount / card);
+            # card digits stay copyable, the rest is plain text.
+            text += "\n\n" + note
+        rows = []
+        if url:
+            rows.append([{"text": "🌐 " + label, "url": url}])
+        rows.append([btn(tr(lang, "orders"), "ds:orders")])
+        rows.append([btn(tr(lang, "menu"), "ds:menu")])
+        self.present(token, chat_id, text,
+                     {"inline_keyboard": rows}, message_id)
+
     def handle_callback(self, conn, settings, token, callback):
         user = callback.get("from") or {}
         message = callback.get("message") or {}
+        if not isinstance(user, dict) or \
+                not isinstance(message, dict):
+            return False
         chat = message.get("chat") or {}
+        if not isinstance(chat, dict):
+            return False
         chat_id, user_id = chat.get("id"), user.get("id")
-        data = callback.get("data") or ""
+        raw_data = callback.get("data") or ""
+        data = raw_data if isinstance(raw_data, str) else ""
         message_id = message.get("message_id")
         if chat_id is None or user_id is None:
             return False
@@ -1717,7 +2401,7 @@ class DnsSalesBot:
             if kind == "reseller" and self.scope != MAIN:
                 kind = "dns"
             self.show_offers(conn, settings, token, chat_id, lang,
-                             kind, message_id)
+                             kind, message_id, user_id=user_id)
         elif action == "offer" and len(parts) > 2:
             offer = get_offer(conn, parts[2])
             renew_user = renew_reseller = ""
@@ -1731,8 +2415,7 @@ class DnsSalesBot:
                     renew_user = _data.get("renew_user_id", "")
                     renew_reseller = _data.get(
                         "renew_reseller_id", "")
-            if offer is None or offer["owner"] != self.scope or \
-                    not offer["enabled"]:
+            if not offer_sellable(conn, self.scope, offer):
                 self.present(token, chat_id, esc(
                     "این پلن دیگر فعال نیست." if lang == "fa" else
                     "This plan is no longer available."),
@@ -1787,6 +2470,67 @@ class DnsSalesBot:
                     % order_code(order["id"])),
                     kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                     message_id)
+        elif action == "wallet":
+            self.show_wallet(conn, settings, token, chat_id, lang,
+                             user_id, message_id)
+        elif action == "referral":
+            self.show_referral(conn, settings, token, chat_id,
+                               lang, user_id, message_id)
+        elif action == "charge" and len(parts) > 2:
+            if parts[2] == "custom":
+                self.set_session(conn, user_id,
+                                 "awaiting_charge_amount", {})
+                conn.commit()
+                self.present(token, chat_id, esc(
+                    "مبلغ شارژ را به تومان بفرستید."
+                    if lang == "fa" else
+                    "Send the charge amount in Toman."),
+                    kb([btn(tr(lang, "cancel"), "ds:cancel")]),
+                    message_id)
+            elif parts[2].isdigit():
+                self.set_session(conn, user_id, "choosing_payment", {
+                    "kind": "wallet", "amount": int(parts[2]),
+                    "offer_id": "", "renew_user_id": "",
+                    "renew_reseller_id": "", "discount_code": "",
+                    "discount_off": 0})
+                conn.commit()
+                self.show_payment_methods(
+                    conn, settings, token, chat_id, lang, user_id,
+                    message_id)
+            else:
+                self.show_wallet(conn, settings, token, chat_id,
+                                 lang, user_id, message_id)
+        elif action == "discount":
+            data = self._pay_session(conn, user_id)
+            if data is None:
+                self.show_menu(conn, settings, token, chat_id,
+                               lang, user_id, message_id)
+            else:
+                self.set_session(conn, user_id,
+                                 "awaiting_discount", data)
+                conn.commit()
+                self.present(token, chat_id, esc(
+                    "کد تخفیف را بفرستید." if lang == "fa"
+                    else "Send your discount code."),
+                    kb([btn(tr(lang, "cancel"), "ds:cancel")]),
+                    message_id)
+        elif action == "pay" and len(parts) > 2:
+            if parts[2] == "card":
+                self.show_card_payment(
+                    conn, settings, token, chat_id, lang, user_id,
+                    message_id)
+            elif parts[2] == "wallet":
+                self.pay_from_wallet(
+                    conn, settings, token, chat_id, lang, user,
+                    message_id)
+            elif parts[2] == "gw" and len(parts) > 3:
+                self.pay_via_gateway(
+                    conn, settings, token, chat_id, lang, user,
+                    parts[3], message_id)
+            else:
+                self.show_payment_methods(
+                    conn, settings, token, chat_id, lang, user_id,
+                    message_id)
         elif action == "faq":
             self.present(token, chat_id,
                          esc(faq_text(settings, lang)[:3500]),
@@ -1794,15 +2538,17 @@ class DnsSalesBot:
                          message_id)
         elif action == "support":
             support = (settings.get("support") or "").strip()
-            text = ("پشتیبانی: %s" % support if support else
-                    "پشتیبانی از همین ربات انجام می‌شود؛ سفارش و "
-                    "رسید را همین‌جا پیگیری کنید.") \
-                if lang == "fa" else \
-                ("Support: %s" % support if support else
-                 "Support is handled in this bot; track your order "
-                 "here.")
+            self.set_session(conn, user_id, "awaiting_support", {})
+            conn.commit()
+            text = ("🎫 پیام پشتیبانی را همین‌جا بفرستید (متن یا "
+                    "عکس)؛ پاسخ در همین ربات می‌آید."
+                    + ("\nپشتیبانی: %s" % support if support else "")
+                    if lang == "fa" else
+                    "🎫 Send your support message here (text or "
+                    "photo); the reply arrives in this bot."
+                    + ("\nSupport: %s" % support if support else ""))
             self.present(token, chat_id, esc(text),
-                         kb([btn(tr(lang, "menu"), "ds:menu")]),
+                         kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                          message_id)
         elif action == "rules":
             self.present(token, chat_id,
@@ -1829,6 +2575,15 @@ class DnsSalesBot:
                 self.admin_decide(conn, settings, token, chat_id,
                                   lang, user_id, parts[3], False,
                                   message_id)
+            elif sub == "reply" and len(parts) > 3:
+                self.set_session(conn, user_id,
+                                 "awaiting_admin_reply",
+                                 {"target_user_id": parts[3]})
+                conn.commit()
+                self.present(token, chat_id, esc(
+                    "پاسخ پشتیبانی را بفرستید."),
+                    kb([btn(tr(lang, "cancel"), "ds:cancel")]),
+                    message_id)
             elif sub == "rej" and len(parts) > 4:
                 self.admin_reject(conn, settings, token, chat_id,
                                   lang, user_id, parts[3], parts[4],
@@ -1846,6 +2601,16 @@ class DnsSalesBot:
 # ---------------------------------------------------------------------------
 # webhook registration (automatic, no cron)
 # ---------------------------------------------------------------------------
+
+def gateway_callback_url(app, conn, scope, gateway_id, order_id):
+    if scope == MAIN:
+        base = (app.cfg.get("central_url") or
+                master.CENTRAL_URL).rstrip("/")
+    else:
+        base = master.reseller_login_url(app, conn).rsplit(
+            "/reseller/login", 1)[0]
+    return "%s/pay/callback/%s/%s" % (base, gateway_id, order_id)
+
 
 def reseller_webhook_url(app, reseller_id):
     base = (app.cfg.get("central_url") or
@@ -2024,8 +2789,13 @@ def process_sales_reminders(app, conn, transport=None):
     for kind, subject_id, owner, telegram_id, expires, name in \
             subjects:
         days_left = (expires - now) / 86400.0
+        # Catch-up windows: a reminder missed while the panel was
+        # quiet is still sent (3-day any time in (1,3], 1-day in
+        # (0,1]); dedupe keeps each to once per expiry.
         for days_before in (3, 1):
-            if not (days_before - 1 < days_left <= days_before):
+            if days_before == 3 and not (1 < days_left <= 3):
+                continue
+            if days_before == 1 and not (0 < days_left <= 1):
                 continue
             seen = conn.execute(
                 "SELECT 1 FROM sales_reminders WHERE "
@@ -2559,12 +3329,428 @@ def _sales_flash(req, lang):
     return out
 
 
+def _parse_gateway_form(form, current):
+    """Merge submitted gateway fields into the stored config.
+
+    Secret fields left blank keep their stored value.
+    """
+    import gateways as gw
+    config = dict(current or {})
+    for gateway_id, (_fa, _en, fields) in gw.GATEWAYS.items():
+        entry = dict(config.get(gateway_id) or {})
+        entry["enabled"] = bool(form.get("gw_%s_enabled" % gateway_id))
+        for field, _ffa, _fen, _secret in fields:
+            value = (form.get("gw_%s_%s" % (gateway_id, field))
+                     or "").strip()
+            if value:
+                entry[field] = value[:500]
+        config[gateway_id] = entry
+    return config
+
+
+def _gateways_html(lang, config):
+    import gateways as gw
+    en = lang == "en"
+    if not gw.GATEWAYS:
+        return ""
+    blocks = []
+    for gateway_id, (label_fa, label_en, fields) in \
+            gw.GATEWAYS.items():
+        entry = (config or {}).get(gateway_id) or {}
+        inputs = []
+        for field, ffa, fen, secret in fields:
+            value = "" if secret else esc(entry.get(field) or "")
+            placeholder = ("unchanged" if en else "بدون تغییر") \
+                if secret and entry.get(field) else ""
+            inputs.append(
+                '<div><label>%s</label><input type="%s" '
+                'name="gw_%s_%s" dir="ltr" autocomplete="off" '
+                'value="%s" placeholder="%s"></div>'
+                % (esc(fen if en else ffa),
+                   "password" if secret else "text",
+                   gateway_id, field, value, placeholder))
+        blocks.append(
+            '<fieldset class="gw"><legend>%s</legend>'
+            '<label class="check"><input type="checkbox" '
+            'name="gw_%s_enabled" value="1"%s><span>%s</span>'
+            '</label><div class="grid2">%s</div></fieldset>'
+            % (esc(label_en if en else label_fa), gateway_id,
+               " checked" if entry.get("enabled") else "",
+               "Enabled" if en else "فعال باشد",
+               "".join(inputs)))
+    return ('<h3>%s</h3><p class="muted small">%s</p>%s'
+            % ("Payment gateways (optional)" if en else
+               "درگاه‌های پرداخت (اختیاری)",
+               "Card-to-card stays available; a gateway is offered "
+               "only when you enable it with your own merchant "
+               "credentials." if en else
+               "کارت‌به‌کارت همیشه می‌ماند؛ درگاه فقط وقتی فعال "
+               "می‌شود که با مرچنت خودتان روشنش کنید. برای "
+               "بلوپال، واریزا، اطلس‌پی و ریالیت آدرس وب‌هوک را "
+               "در پنل همان درگاه روی "
+               "https://دامنه‌پنل/pay/callback/نام‌درگاه بگذارید "
+               "(مثل blupal).",
+               "".join(blocks)))
+
+
+def _discounts_html(conn, lang, owner, base, csrf):
+    en = lang == "en"
+    rows = conn.execute(
+        "SELECT * FROM sales_discounts WHERE owner=? "
+        "ORDER BY created_at DESC", (owner,)).fetchall()
+    items = []
+    for d in rows:
+        items.append(
+            '<tr><td><code>%s</code></td><td>%s</td><td>%d/%s</td>'
+            '<td>%s</td><td>'
+            '<form method="post" action="%s/sales/discounts/%s/'
+            'toggle">%s<button class="btn small" type="submit">'
+            '%s</button></form> '
+            '<form method="post" action="%s/sales/discounts/%s/'
+            'delete">%s<button class="btn small danger" '
+            'type="submit">%s</button></form></td></tr>'
+            % (esc(d["code"]),
+               esc(("%d%%" % d["percent"]) if d["percent"] else
+                   fmt_price(d["amount"], lang)),
+               d["used_count"],
+               d["max_uses"] or "∞",
+               ("on" if d["enabled"] else "off") if en else
+               ("فعال" if d["enabled"] else "خاموش"),
+               base.rsplit("/sales", 1)[0], d["id"],
+               master.csrf_field(csrf),
+               "Toggle" if en else "روشن/خاموش",
+               base.rsplit("/sales", 1)[0], d["id"],
+               master.csrf_field(csrf),
+               "Delete" if en else "حذف"))
+    return (
+        '<div class="card"><h2>%s</h2>'
+        '<form method="post" action="%s/sales/discounts/new">%s'
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="text" name="code" dir="ltr" required></div>'
+        '<div><label>%s</label><input type="number" name="percent" '
+        'min="0" max="100" dir="ltr" value="0"></div></div>'
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="number" name="amount" min="0" dir="ltr" '
+        'value="0"></div>'
+        '<div><label>%s</label><input type="number" '
+        'name="max_uses" min="0" dir="ltr" value="0"></div></div>'
+        '<div class="form-foot"><button class="btn" type="submit">'
+        '%s</button></div></form>'
+        '<table class="table"><tbody>%s</tbody></table></div>'
+        % ("Discount codes" if en else "کدهای تخفیف",
+           base.rsplit("/sales", 1)[0], master.csrf_field(csrf),
+           "Code" if en else "کد",
+           "Percent off" if en else "درصد تخفیف",
+           "Amount off (Toman)" if en else "مبلغ تخفیف (تومان)",
+           "Max uses (0=unlimited)" if en else
+           "سقف استفاده (۰=نامحدود)",
+           "Add code" if en else "افزودن کد",
+           "".join(items)))
+
+
+def handle_discount_action(app, req, conn, owner, base,
+                           discount_id, action):
+    if action == "new":
+        code = re.sub(r"[^A-Za-z0-9_-]", "",
+                      (req.form.get("code") or "").strip()).upper()
+        percent = max(0, min(100, int(re.sub(
+            r"\D", "", req.form.get("percent") or "") or 0)))
+        amount = max(0, int(re.sub(
+            r"\D", "", req.form.get("amount") or "") or 0))
+        max_uses = max(0, int(re.sub(
+            r"\D", "", req.form.get("max_uses") or "") or 0))
+        if not code or (percent == 0 and amount == 0):
+            return _sales_error(req, owner, base,
+                                "کد تخفیف نامعتبر است.")
+        conn.execute(
+            "INSERT INTO sales_discounts(id,owner,code,percent,"
+            "amount,max_uses,enabled,created_at) VALUES(?,?,?,?,?,"
+            "?,1,?) ON CONFLICT(owner,code) DO UPDATE SET "
+            "percent=excluded.percent,amount=excluded.amount,"
+            "max_uses=excluded.max_uses,enabled=1",
+            (uuid.uuid4().hex, owner, code, percent, amount,
+             max_uses, app.now()))
+    elif action == "toggle":
+        conn.execute(
+            "UPDATE sales_discounts SET enabled=1-enabled "
+            "WHERE id=? AND owner=?", (discount_id, owner))
+    elif action == "delete":
+        conn.execute(
+            "DELETE FROM sales_discounts WHERE id=? AND owner=?",
+            (discount_id, owner))
+    else:
+        return _sales_error(req, owner, base, "Invalid action.",
+                            status=404)
+    conn.commit()
+    return master.redirect(req, base + "?msg=sales_saved")
+
+
+def handle_gateway_callback(app, req, conn, gateway_id, order_id):
+    """Gateway return/webhook: verify, approve once, deliver."""
+    import gateways as gw
+    params = dict(req.query or {})
+    params.update(req.form or {})
+    if isinstance(req.json_body, dict):
+        params.update(req.json_body)
+    params["_headers"] = {
+        key[5:].replace("_", "-").lower(): value
+        for key, value in (getattr(req, "environ", {}) or {}).items()
+        if key.startswith("HTTP_")}
+    params["_raw_body"] = getattr(req, "raw_body", b"") or b""
+    params["_client_ip"] = getattr(req, "ip", "") or ""
+    order = get_order(conn, order_id) if order_id else None
+    if order is None and not order_id:
+        # Webhooks registered in the gateway panel carry no order
+        # id in the URL: resolve by the gateway reference (or the
+        # order ref the gateway echoes back).
+        data = params.get("data") if isinstance(
+            params.get("data"), dict) else {}
+        candidates = [params.get(key) for key in (
+            "invoice_id", "slug", "txn_id", "orderId", "token",
+            "id", "PaymentId", "PaymentID")]
+        candidates += [data.get("id")]
+        for candidate in candidates:
+            if candidate in (None, ""):
+                continue
+            row = conn.execute(
+                "SELECT * FROM sales_orders WHERE "
+                "payment_method=? AND (gateway_ref=? OR "
+                "gateway_ref LIKE ?) ORDER BY created_at DESC",
+                ("gateway:" + gateway_id, str(candidate),
+                 str(candidate) + ":%")).fetchone()
+            if row is not None:
+                order = row
+                order_id = row["id"]
+                break
+        if order is None:
+            for key in ("order_id", "order_number",
+                        "merchantOrderRef", "ref"):
+                value = params.get(key) or data.get(key)
+                if value:
+                    row = get_order(conn, str(value))
+                    if row is not None and row["payment_method"] == \
+                            "gateway:" + gateway_id:
+                        order = row
+                        order_id = row["id"]
+                        break
+    page_ok = ("✅ پرداخت موفق بود؛ اشتراک در ربات تحویل شد."
+               )
+    page_fail = "❌ پرداخت تأیید نشد؛ اگر مبلغ کم شده، با "
+    page_fail += "پشتیبانی در تماس باشید."
+    def respond_page(text, status=200):
+        body = ('<!doctype html><html lang="fa" dir="rtl"><head>'
+                '<meta charset="utf-8"><title>RMD PANEL</title>'
+                '</head><body style="font-family:sans-serif;'
+                'text-align:center;padding:3rem"><h2>%s</h2>'
+                '<p>می‌توانید این صفحه را ببندید و به ربات '
+                'برگردید.</p></body></html>' % esc(text))
+        return master.respond(req, status, body)
+    if order is None or \
+            order["payment_method"] != "gateway:" + gateway_id:
+        return respond_page(page_fail, 404)
+    if order["status"] == "approved":
+        return respond_page(page_ok)
+    if order["status"] != "pending":
+        return respond_page(page_fail)
+    settings = settings_for(app, conn, order["owner"])
+    config = ((settings or {}).get("gateways") or {}).get(
+        gateway_id) or {}
+    try:
+        ok, txn = gw.verify_payment(
+            gateway_id, config, int(order["price"] or 0),
+            dict(order), params, http=app.gateway_http())
+    except Exception:
+        ok, txn = False, ""
+    if not ok:
+        return respond_page(page_fail)
+    if txn:
+        dup = conn.execute(
+            "SELECT id FROM sales_orders WHERE gateway_txn=? AND "
+            "id<>? AND status='approved'", (txn, order_id)).fetchone()
+        if dup is not None:
+            return respond_page(page_fail)
+        conn.execute(
+            "UPDATE sales_orders SET gateway_txn=? WHERE id=?",
+            (txn, order_id))
+        conn.commit()
+    bot = DnsSalesBot(app, order["owner"],
+                      transport=app.telegram_transport())
+    lang = bot.lang_of(conn, order["telegram_user_id"])
+    try:
+        order, delivery = approve_order(
+            app, conn, order_id, "gateway:" + gateway_id, lang=lang)
+    except ProvisionError:
+        conn.rollback()
+        return respond_page(
+            "✅ پرداخت موفق بود ولی تحویل خودکار انجام نشد؛ "
+            "پشتیبانی پیگیری می‌کند.")
+    conn.commit()
+    token = (settings or {}).get("token") or ""
+    if token:
+        try:
+            bot.send(token, order["telegram_user_id"],
+                     "🧾 <code>%s</code>\n\n%s" % (
+                         esc(order_code(order["id"])), delivery),
+                     kb([btn(tr(lang, "menu"), "ds:menu")]))
+            conn.execute(
+                "UPDATE sales_orders SET delivered_at=? WHERE id=?",
+                (app.now(), order_id))
+            conn.commit()
+        except RuntimeError:
+            pass
+        bot.notify_admin_order(conn, settings, token, order)
+    return respond_page(page_ok)
+
+
+
+def _wallet_html(conn, lang, owner, base, csrf):
+    """Buyer wallets of this seller: balances, recent moves and a
+    manual adjustment, all inside the same panel."""
+    en = lang == "en"
+    rows = conn.execute(
+        "SELECT telegram_user_id,username,balance FROM "
+        "sales_bot_users WHERE scope=? AND balance<>0 "
+        "ORDER BY balance DESC LIMIT 20", (owner,)).fetchall()
+    total = conn.execute(
+        "SELECT COALESCE(SUM(balance),0) AS s FROM sales_bot_users "
+        "WHERE scope=?", (owner,)).fetchone()["s"]
+    items = "".join(
+        '<tr><td dir="ltr">%s</td><td>%s</td><td>%s</td></tr>' % (
+            esc(r["telegram_user_id"]),
+            esc("@" + r["username"] if r["username"] else "—"),
+            esc(fmt_price(r["balance"], lang))) for r in rows)
+    if not items:
+        items = '<tr><td colspan="3" class="muted">%s</td></tr>' % (
+            "No wallet balance yet." if en
+            else "هنوز موجودی کیف پولی نیست.")
+    tx = conn.execute(
+        "SELECT * FROM sales_wallet_tx WHERE scope=? "
+        "ORDER BY created_at DESC LIMIT 10", (owner,)).fetchall()
+    tx_items = "".join(
+        '<tr><td dir="ltr">%s</td><td>%s</td><td>%s</td></tr>' % (
+            esc(t["telegram_user_id"]), esc(t["kind"] or "—"),
+            esc(fmt_price(t["amount"], lang))) for t in tx)
+    return (
+        '<div class="card"><h2>%s</h2>'
+        '<p class="muted small">%s: <b>%s</b></p>'
+        '<table class="tbl"><tr><th>Telegram ID</th><th>%s</th>'
+        '<th>%s</th></tr>%s</table>'
+        '<h3>%s</h3><table class="tbl"><tr><th>Telegram ID</th>'
+        '<th>%s</th><th>%s</th></tr>%s</table>'
+        '<form method="post" action="%s">%s'
+        '<input type="hidden" name="wallet_form" value="1">'
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="text" name="wallet_user_id" dir="ltr" '
+        'inputmode="numeric"></div>'
+        '<div><label>%s</label>'
+        '<input type="number" name="wallet_amount" dir="ltr">'
+        '</div></div>'
+        '<div class="form-foot"><button class="btn" type="submit">'
+        '%s</button></div></form></div>'
+        % ("Buyer wallets" if en else "کیف پول خریداران",
+           "Total balance" if en else "مجموع موجودی",
+           esc(fmt_price(total, lang)),
+           "Username" if en else "یوزرنیم",
+           "Balance" if en else "موجودی", items,
+           "Recent wallet moves" if en else "آخرین تراکنش‌های کیف پول",
+           "Kind" if en else "نوع",
+           "Amount" if en else "مبلغ", tx_items,
+           base, master.csrf_field(csrf),
+           "Telegram numeric ID" if en else "آیدی عددی تلگرام",
+           "Amount Toman (+ credit / - debit)" if en
+           else "مبلغ تومان (+ شارژ / − کسر)",
+           "Apply" if en else "اعمال"))
+
+
+def _tickets_html(conn, lang, owner):
+    en = lang == "en"
+    try:
+        rows = conn.execute(
+            "SELECT * FROM sales_tickets WHERE scope=? "
+            "ORDER BY created_at DESC LIMIT 20",
+            (owner,)).fetchall()
+    except Exception:
+        rows = []
+    items = "".join(
+        '<tr><td dir="ltr">%s</td><td>%s</td><td>%s</td>'
+        '<td>%s</td></tr>' % (
+            esc(r["telegram_user_id"]),
+            esc("@" + r["username"] if r["username"] else "—"),
+            esc((r["text"] or "")[:160] +
+                (" 📷" if r["has_photo"] else "")),
+            esc("پاسخ داده شد" if r["status"] == "answered"
+                else "باز") if not en else esc(r["status"]))
+        for r in rows)
+    if not items:
+        items = '<tr><td colspan="4" class="muted">%s</td></tr>' % (
+            "No support ticket yet." if en
+            else "هنوز تیکتی ثبت نشده است.")
+    return (
+        '<div class="card"><h2>%s</h2>'
+        '<p class="muted small">%s</p>'
+        '<table class="tbl"><tr><th>Telegram ID</th><th>%s</th>'
+        '<th>%s</th><th>%s</th></tr>%s</table></div>'
+        % ("Support tickets" if en else "تیکت‌های پشتیبانی",
+           "Tickets also arrive in the bot with a reply button; "
+           "this list is the panel record." if en else
+           "تیکت در ربات هم با دکمه پاسخ می‌آید؛ این فهرست سابقهٔ "
+           "پنل است.",
+           "Username" if en else "یوزرنیم",
+           "Message" if en else "پیام",
+           "Status" if en else "وضعیت", items))
+
+
+def handle_wallet_adjust(app, conn, owner, form):
+    """Manual wallet credit/debit from the panel. Returns bool."""
+    user_id = re.sub(r"\D", "", form.get("wallet_user_id") or "")
+    raw = (form.get("wallet_amount") or "").strip()
+    try:
+        amount = int(raw)
+    except ValueError:
+        return False
+    if not user_id or amount == 0 or abs(amount) > 100000000:
+        return False
+    now = app.now()
+    conn.execute(
+        "INSERT OR IGNORE INTO sales_bot_users(scope,"
+        "telegram_user_id,username,lang,first_seen_at,updated_at) "
+        "VALUES(?,?,'','fa',?,?)", (owner, user_id, now, now))
+    try:
+        wallet_move(conn, owner, user_id, amount, "manual",
+                    now=now)
+    except ProvisionError:
+        conn.rollback()
+        return False
+    conn.commit()
+    return True
+
+
 def handle_admin_sales(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     csrf = req.csrf_token()
     if req.method == "POST":
         form = req.form
+        if form.get("wallet_form"):
+            handle_wallet_adjust(app, conn, MAIN, form)
+            return master.redirect(
+                req, "/admin/sales?msg=sales_saved")
+        if form.get("gateways_form"):
+            master.set_setting(
+                conn, "dns_sales_referral_percent",
+                str(max(0, min(100, int(re.sub(
+                    r"\D", "", form.get("referral_percent") or "")
+                    or 0)))))
+            current = load_gateway_config(
+                app, master.get_setting(
+                    conn, "dns_sales_gateways_enc", ""))
+            master.set_setting(
+                conn, "dns_sales_gateways_enc",
+                dump_gateway_config(
+                    app, _parse_gateway_form(form, current)))
+            conn.commit()
+            return master.redirect(
+                req, "/admin/sales?msg=sales_saved")
         card = re.sub(r"\D", "", form.get("card_number") or "")
         if card and not valid_card(card):
             return master.redirect(req, "/admin/sales?err=card")
@@ -2582,6 +3768,10 @@ def handle_admin_sales(app, req, conn):
             "dns_sales_rules":
                 (form.get("rules") or "").strip()[:8000],
             "dns_sales_faq": (form.get("faq") or "").strip()[:8000],
+            "dns_sales_banner":
+                (form.get("banner") or "").strip()[:500]
+                if (form.get("banner") or "").strip()
+                .startswith("https://") else "",
             "dns_sales_trial_days": str(max(0, min(30, int(
                 re.sub(r"\D", "", form.get("trial_days") or "")
                 or 0)))),
@@ -2597,6 +3787,17 @@ def handle_admin_sales(app, req, conn):
         }
         for key, value in values.items():
             master.set_setting(conn, key, value)
+        master.set_setting(
+            conn, "dns_sales_referral_percent",
+            str(max(0, min(100, int(re.sub(
+                r"\D", "", form.get("referral_percent") or "")
+                or 0)))))
+        current = load_gateway_config(app, master.get_setting(
+            conn, "dns_sales_gateways_enc", ""))
+        master.set_setting(
+            conn, "dns_sales_gateways_enc",
+            dump_gateway_config(
+                app, _parse_gateway_form(form, current)))
         conn.commit()
         return master.redirect(req, "/admin/sales?msg=sales_saved")
     settings = main_settings(app, conn)
@@ -2663,6 +3864,8 @@ def handle_admin_sales(app, req, conn):
         '</textarea>'
         '<label>%s</label><textarea name="faq" rows="5">%s'
         '</textarea>'
+        '<label>%s</label><input type="text" name="banner" '
+        'dir="ltr" value="%s">'
         '<p class="muted small">%s</p>'
         '<div class="form-foot"><button class="btn" type="submit">'
         '%s</button></div></form></div>'
@@ -2687,6 +3890,9 @@ def handle_admin_sales(app, req, conn):
            esc(settings["welcome"]),
            "Rules" if en else "قوانین", esc(settings["rules"]),
            "FAQ" if en else "سؤالات متداول", esc(settings["faq"]),
+           "Start banner image URL (optional, https)" if en
+           else "لینک عکس بنر شروع (اختیاری، https)",
+           esc(settings.get("banner") or ""),
            "Bot token/webhook are managed in Settings → Bot; "
            "this section only adds DNS + reseller sales to it."
            if en else
@@ -2694,6 +3900,24 @@ def handle_admin_sales(app, req, conn):
            "می‌شود؛ این بخش فقط فروش DNS و نمایندگی را به همان "
            "ربات اضافه می‌کند.",
            "Save" if en else "ذخیره")
+        + '<div class="card"><h2>%s</h2>'
+        '<form method="post" action="/admin/sales">%s'
+        '<input type="hidden" name="gateways_form" value="1">'
+        '<label>%s</label><input type="number" '
+        'name="referral_percent" min="0" max="100" dir="ltr" '
+        'value="%s">%s'
+        '<div class="form-foot"><button class="btn" '
+        'type="submit">%s</button></div></form></div>'
+        % ("Referral & gateways" if en else "زیرمجموعه و درگاه‌ها",
+           master.csrf_field(csrf),
+           "Referral commission %" if en else
+           "درصد کمیسیون زیرمجموعه",
+           settings["referral_percent"],
+           _gateways_html(lang, settings.get("gateways") or {}),
+           "Save" if en else "ذخیره")
+        + _wallet_html(conn, lang, MAIN, "/admin/sales", csrf)
+        + _tickets_html(conn, lang, MAIN)
+        + _discounts_html(conn, lang, MAIN, "/admin/sales", csrf)
         + _offers_html(conn, lang, MAIN, "/admin/sales", csrf)
         + _orders_html(app, conn, lang, MAIN, "/admin/sales", csrf,
                        req))
@@ -2708,6 +3932,10 @@ def handle_reseller_sales(app, req, conn, reseller):
     csrf = req.csrf_token()
     if req.method == "POST":
         form = req.form
+        if form.get("wallet_form"):
+            handle_wallet_adjust(app, conn, reseller["id"], form)
+            return master.redirect(
+                req, "/reseller/sales?msg=sales_saved")
         card = re.sub(r"\D", "", form.get("card_number") or "")
         if card and not valid_card(card):
             return master.redirect(req, "/reseller/sales?err=card")
@@ -2732,7 +3960,9 @@ def handle_reseller_sales(app, req, conn, reseller):
             "bot_token_enc=?,bot_card_number=?,bot_card_holder=?,"
             "bot_support=?,bot_welcome=?,bot_rules=?,bot_faq=?,"
             "bot_admin_telegram_id=?,bot_trial_days=?,"
-            "bot_trial_plan=?,updated_at=? WHERE id=?",
+            "bot_trial_plan=?,bot_gateways_enc=?,"
+            "bot_referral_percent=?,bot_banner=?,updated_at=? "
+            "WHERE id=?",
             (1 if form.get("enabled") else 0, bot_username,
              master.encrypt_secret(app, new_token) if new_token
              else reseller["bot_token_enc"],
@@ -2743,7 +3973,19 @@ def handle_reseller_sales(app, req, conn, reseller):
              (form.get("faq") or "").strip()[:8000], admin_id,
              max(0, min(30, int(re.sub(
                  r"\D", "", form.get("trial_days") or "") or 0))),
-             plan, app.now(), reseller["id"]))
+             plan,
+             dump_gateway_config(app, _parse_gateway_form(
+                 form, load_gateway_config(
+                     app, reseller["bot_gateways_enc"]
+                     if "bot_gateways_enc" in reseller.keys()
+                     else ""))),
+             max(0, min(100, int(re.sub(
+                 r"\D", "", form.get("referral_percent") or "")
+                 or 0))),
+             (form.get("banner") or "").strip()[:500]
+             if (form.get("banner") or "").strip()
+             .startswith("https://") else "",
+             app.now(), reseller["id"]))
         conn.commit()
         fresh = master.get_reseller(conn, reseller["id"])
         result = sync_reseller_webhook(
@@ -2827,6 +4069,11 @@ def handle_reseller_sales(app, req, conn, reseller):
         '</textarea>'
         '<label>%s</label><textarea name="faq" rows="5">%s'
         '</textarea>'
+        '<label>%s</label><input type="text" name="banner" '
+        'dir="ltr" value="%s">'
+        '<label>%s</label><input type="number" '
+        'name="referral_percent" min="0" max="100" dir="ltr" '
+        'value="%s">%s'
         '<p class="muted small">%s</p>'
         '<div class="form-foot"><button class="btn" type="submit">'
         '%s</button></div></form></div>'
@@ -2856,12 +4103,24 @@ def handle_reseller_sales(app, req, conn, reseller):
            esc(settings["welcome"]),
            "Rules" if en else "قوانین", esc(settings["rules"]),
            "FAQ" if en else "سؤالات متداول", esc(settings["faq"]),
+           "Start banner image URL (optional, https)" if en
+           else "لینک عکس بنر شروع (اختیاری، https)",
+           esc(settings.get("banner") or ""),
+           "Referral commission %" if en else
+           "درصد کمیسیون زیرمجموعه",
+           settings["referral_percent"],
+           _gateways_html(lang, settings.get("gateways") or {}),
            "Payment is card-to-card with your manual approval; "
            "delivery is automatic. No buyer name/phone is asked."
            if en else
            "پرداخت کارت‌به‌کارت با تأیید دستی شماست و تحویل "
            "خودکار انجام می‌شود. نام/شماره خریدار گرفته نمی‌شود.",
            "Save & connect" if en else "ذخیره و اتصال")
+        + _wallet_html(conn, lang, reseller["id"],
+                       "/reseller/sales", csrf)
+        + _tickets_html(conn, lang, reseller["id"])
+        + _discounts_html(conn, lang, reseller["id"],
+                          "/reseller/sales", csrf)
         + _offers_html(conn, lang, reseller["id"],
                        "/reseller/sales", csrf)
         + _orders_html(app, conn, lang, reseller["id"],
