@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/readme/banner.png" alt="RMD PANEL — one panel, nodes, resellers and Telegram sales bots" width="100%">
+  <img src="docs/assets/readme/banner.png" alt="RMD PANEL — Gaming DNS panel with nodes, resellers & Telegram sales bots" width="100%">
 </p>
 
 <p align="center" dir="ltr">
@@ -19,7 +19,7 @@
 <h1 align="center">RMD PANEL</h1>
 
 <p align="center">
-  <strong>One open-source panel for SmartDNS subscriptions — nodes, resellers and Telegram sales bots, PasarGuard-style.</strong><br>
+  <strong>Gaming DNS panel with nodes, resellers & Telegram sales bots</strong><br>
   Install one panel on your own host or server, join node servers with a one-time code,<br>
   sell gaming / social / combined DNS plans, and let resellers run their own shop inside your panel.
 </p>
@@ -52,7 +52,7 @@
 - [Update](#-update)
 - [Backup](#-backup)
 - [Security](#-security)
-- [SmartDNS/SNI limits — and how this differs from a VPN](#-smartdnssni-limits--and-how-this-differs-from-a-vpn)
+- [DNS limits — and how this differs from a VPN](#-dns-limits--and-how-this-differs-from-a-vpn)
 - [FAQ](#-faq)
 - [Contributing](#-contributing)
 - [License](#-license)
@@ -61,7 +61,7 @@
 
 ## 💡 Why RMD PANEL?
 
-Most SmartDNS setups are a pile of scripts: one server, manual users, no resellers, no shop.
+Most gaming DNS setups are a pile of scripts: one server, manual users, no resellers, no shop.
 RMD PANEL turns that into a product you can actually operate:
 
 | | |
@@ -75,9 +75,9 @@ RMD PANEL turns that into a product you can actually operate:
 | 🔓 **Fully open source** | AGPL-3.0. Run your own panel, your own nodes, your own shop. |
 
 > [!NOTE]
-> RMD PANEL is **SmartDNS + transparent SNI relay**, not a full VPN.
+> RMD PANEL is a **gaming DNS panel**, not a full VPN.
 > Users only set a DNS address on their console, phone, PC or router — no client app.
-> Read [the limits section](#-smartdnssni-limits--and-how-this-differs-from-a-vpn) before you sell it as something it is not.
+> Read [the limits section](#-dns-limits--and-how-this-differs-from-a-vpn) before you sell it as something it is not.
 
 ---
 
@@ -125,6 +125,8 @@ RMD PANEL turns that into a product you can actually operate:
 
 One panel manages everything. Nodes connect **outbound** to the panel — no inbound
 management port is opened on node servers. End users only talk DNS/HTTP/HTTPS to a node.
+
+Technically, this is **SmartDNS**: for selected domains only, DNS sends the user to a node, and the connection continues from there to the real destination.
 
 ```mermaid
 flowchart TB
@@ -378,9 +380,9 @@ only that instance.
 
 ---
 
-## ⚠️ SmartDNS/SNI limits — and how this differs from a VPN
+## ⚠️ DNS limits — and how this differs from a VPN
 
-Be honest with your users; this is where SmartDNS products usually oversell.
+Be honest with your users; this is where gaming DNS products usually oversell.
 
 - **It is not a VPN.** Only DNS answers for selected domains point at the node, and the following TCP/TLS connection is relayed. Everything else goes direct.
 - **Game UDP traffic goes direct** to the game servers (voice, physics, tick rate). Login, lobby, matchmaking, store and TCP APIs may pass through the node.
