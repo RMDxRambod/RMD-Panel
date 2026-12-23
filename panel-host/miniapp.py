@@ -1,0 +1,1305 @@
+# -*- coding: utf-8 -*-
+"""RMD PANEL — Telegram Mini App for the DNS sales bots.
+
+One engine, two scopes (main bot / a reseller bot), exactly like
+dns_sales: a reseller mini app only ever sells that reseller's DNS
+subscriptions and can never sell a panel (enforced server-side, not
+just hidden in the UI).
+
+Security model:
+  * Telegram initData is validated server-side with the bot token
+    (HMAC-SHA256, "WebAppData" secret). The client-sent user id is
+    never trusted; identity comes only from the signed payload.
+  * auth_date must be fresh (<= 1h, small clock skew allowed) and
+    each initData hash may be exchanged exactly once (replay-safe).
+  * A successful exchange returns a short-lived (30 min) opaque
+    session token + CSRF token; only their SHA-256 hashes are
+    stored. API calls need both headers, so a cross-site form can
+    never drive the API (no cookies are used at all).
+  * Mutating purchase/charge calls accept an idempotency key; a
+    replayed key returns the original response instead of creating
+    a second order/charge.
+"""
+
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import re
+import secrets
+import time
+import uuid
+from urllib.parse import parse_qsl
+
+import app as master
+import dns_sales
+
+MAIN = dns_sales.MAIN
+SESSION_TTL = 1800
+INITDATA_MAX_AGE = 3600
+
+
+def esc(value):
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _sha(text):
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def ensure_tables(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS miniapp_sessions ("
+        "token_hash TEXT PRIMARY KEY, scope TEXT NOT NULL,"
+        "telegram_user_id TEXT NOT NULL, username TEXT NOT NULL"
+        " DEFAULT '', csrf_hash TEXT NOT NULL,"
+        "init_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL,"
+        "expires_at INTEGER NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS miniapp_idempotency ("
+        "scope TEXT NOT NULL, telegram_user_id TEXT NOT NULL,"
+        "idem_key TEXT NOT NULL, response_json TEXT NOT NULL,"
+        "created_at INTEGER NOT NULL,"
+        "PRIMARY KEY(scope, telegram_user_id, idem_key))")
+
+
+def miniapp_enabled(settings):
+    cfg = (settings or {}).get("config") or {}
+    return bool(cfg.get("miniapp_enabled", True))
+
+
+def miniapp_button_text(settings):
+    cfg = (settings or {}).get("config") or {}
+    text = str(cfg.get("miniapp_button_text") or "").strip()
+    return (text or "🚀 ورود به مینی‌اپ")[:40]
+
+
+def miniapp_url(app, conn, scope):
+    """Mini app URL on the seller's own panel domain.
+
+    Main bot: the configured central panel URL. Reseller bot: the
+    shared reseller domain (never the admin domain), scoped by the
+    reseller id. Returns '' when no usable https domain exists.
+    """
+    if scope == MAIN:
+        base = (app.cfg.get("central_url") or master.CENTRAL_URL)
+        base = str(base).rstrip("/")
+        if not base.startswith("https://"):
+            return ""
+        return base + "/miniapp"
+    domain = master.reseller_domain(app, conn)
+    if not domain:
+        return ""
+    return "https://%s/miniapp/%s" % (domain, scope)
+
+
+def validate_init_data(init_data, bot_token, now=None):
+    """Validate Telegram WebApp initData. Returns user dict or None."""
+    if not init_data or not bot_token or len(init_data) > 8192:
+        return None
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True,
+                          strict_parsing=True)
+    except ValueError:
+        return None
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            return None
+        data[key] = value
+    received = data.pop("hash", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", received or ""):
+        return None
+    check = "\n".join("%s=%s" % (k, data[k]) for k in sorted(data))
+    secret = hmac.new(b"WebAppData", bot_token.encode("utf-8"),
+                      hashlib.sha256).digest()
+    expected = hmac.new(secret, check.encode("utf-8"),
+                        hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, received.lower()):
+        return None
+    now = int(now or time.time())
+    try:
+        auth_date = int(data.get("auth_date") or 0)
+    except ValueError:
+        return None
+    if auth_date <= 0 or auth_date > now + 300 or \
+            now - auth_date > INITDATA_MAX_AGE:
+        return None
+    try:
+        user = json.loads(data.get("user") or "{}")
+    except ValueError:
+        return None
+    if not isinstance(user, dict) or not str(user.get("id") or "") \
+            .isdigit():
+        return None
+    return {"id": str(user["id"]),
+            "username": str(user.get("username") or "")[:64],
+            "first_name": str(user.get("first_name") or "")[:64],
+            "hash": received.lower()}
+
+
+class MiniAppError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+class MiniApp:
+    def __init__(self, app, scope, transport=None):
+        self.app = app
+        self.scope = scope or MAIN
+        self.transport = transport
+        self.bot = dns_sales.DnsSalesBot(app, self.scope,
+                                         transport=transport)
+
+    # -- plumbing ------------------------------------------------------
+    def settings(self, conn):
+        settings = dns_sales.settings_for(self.app, conn, self.scope)
+        if settings is None or not settings.get("enabled") or \
+                not settings.get("token"):
+            raise MiniAppError("مینی‌اپ فعلاً فعال نیست.", 404)
+        if not miniapp_enabled(settings):
+            raise MiniAppError("مینی‌اپ فعلاً غیرفعال است.", 404)
+        return settings
+
+    def auth(self, conn, init_data):
+        settings = self.settings(conn)
+        ensure_tables(conn)
+        user = validate_init_data(init_data, settings["token"],
+                                  now=self.app.now())
+        if user is None:
+            raise MiniAppError("ورود تلگرام معتبر نیست یا منقضی شده "
+                               "است؛ مینی‌اپ را دوباره باز کنید.", 401)
+        if self.bot.is_blocked(conn, user["id"], user["username"]):
+            raise MiniAppError("دسترسی شما محدود شده است.", 403)
+        now = self.app.now()
+        conn.execute("DELETE FROM miniapp_sessions WHERE expires_at<?",
+                     (now,))
+        token = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(24)
+        try:
+            conn.execute(
+                "INSERT INTO miniapp_sessions(token_hash,scope,"
+                "telegram_user_id,username,csrf_hash,init_hash,"
+                "created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+                (_sha(token), self.scope, user["id"], user["username"],
+                 _sha(csrf), user["hash"], now, now + SESSION_TTL))
+        except Exception:
+            conn.rollback()
+            raise MiniAppError("این ورود قبلاً استفاده شده است؛ "
+                               "مینی‌اپ را دوباره باز کنید.", 401)
+        self.bot.get_user(conn, user["id"], user["username"])
+        conn.commit()
+        return {"session": token, "csrf": csrf,
+                "expires_in": SESSION_TTL}
+
+    def session_user(self, conn, req):
+        ensure_tables(conn)
+        auth = req.authorization or ""
+        token = auth[7:].strip() if auth.lower().startswith(
+            "bearer ") else ""
+        csrf = (req.environ.get("HTTP_X_CSRF_TOKEN") or "").strip()
+        if not token or not csrf:
+            raise MiniAppError("نشست معتبر نیست.", 401)
+        row = conn.execute(
+            "SELECT * FROM miniapp_sessions WHERE token_hash=? "
+            "AND scope=?", (_sha(token), self.scope)).fetchone()
+        if row is None or int(row["expires_at"]) <= self.app.now() \
+                or not hmac.compare_digest(row["csrf_hash"],
+                                           _sha(csrf)):
+            raise MiniAppError("نشست منقضی شده است؛ مینی‌اپ را "
+                               "دوباره باز کنید.", 401)
+        return {"id": row["telegram_user_id"],
+                "username": row["username"] or ""}
+
+    def _idem_get(self, conn, user_id, key):
+        if not key:
+            return None
+        row = conn.execute(
+            "SELECT response_json FROM miniapp_idempotency WHERE "
+            "scope=? AND telegram_user_id=? AND idem_key=?",
+            (self.scope, str(user_id), key)).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return None
+
+    def _idem_put(self, conn, user_id, key, response):
+        if not key:
+            return
+        conn.execute(
+            "INSERT OR IGNORE INTO miniapp_idempotency(scope,"
+            "telegram_user_id,idem_key,response_json,created_at) "
+            "VALUES(?,?,?,?,?)",
+            (self.scope, str(user_id), key,
+             json.dumps(response, ensure_ascii=False), self.app.now()))
+        conn.execute(
+            "DELETE FROM miniapp_idempotency WHERE created_at<?",
+            (self.app.now() - 7 * 86400,))
+
+    # -- read model ------------------------------------------------------
+    def _server_online(self, conn):
+        if self.scope == MAIN:
+            rows = conn.execute(
+                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "approval_status='approved' AND "
+                "owner_reseller_id=''").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT DISTINCT g.* FROM gateways g JOIN nodes n "
+                "ON n.gateway_id=g.id JOIN reseller_nodes rn "
+                "ON rn.node_id=n.id WHERE rn.reseller_id=? AND "
+                "g.enabled=1 AND g.approval_status='approved'",
+                (self.scope,)).fetchall()
+            own = conn.execute(
+                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "approval_status='approved' AND owner_reseller_id=?",
+                (self.scope,)).fetchall()
+            rows = list(rows) + [g for g in own
+                                 if g["id"] not in
+                                 {r["id"] for r in rows}]
+        return any(master.gateway_online(g, self.app.now())
+                   for g in rows)
+
+    def _sub_json(self, conn, user):
+        now = self.app.now()
+        cap = int(user["traffic_cap_bytes"] or 0)
+        url = dns_sales.subscription_url(self.app, conn, user,
+                                         self.scope)
+        password = ""
+        if user["reg_password_enc"]:
+            password = master.decrypt_secret(
+                self.app, user["reg_password_enc"]) or ""
+        ips = master.parse_registered_ips(user["registered_ip"]) \
+            if hasattr(master, "parse_registered_ips") else \
+            [i for i in (user["registered_ip"] or "").split(",") if i]
+        return {
+            "id": user["id"], "username": user["username"],
+            "status": master.user_status_key(user, now),
+            "expires_at": user["expires_at"],
+            "expires_text": master.fmt_ts(user["expires_at"])
+            if user["expires_at"] else "نامحدود",
+            "days_left": max(0, (int(user["expires_at"]) - now +
+                                 86399) // 86400)
+            if user["expires_at"] else None,
+            "usage_text": master.human_bytes(
+                int(user["usage_bytes"] or 0)),
+            "cap_text": master.human_bytes(cap) if cap else "نامحدود",
+            "max_clients": max(1, min(5, int(
+                user["max_clients"] or 1))),
+            "registered_ips": ips,
+            "subscription_url": url,
+            "reg_password": password,
+            "auto_renew": bool(user["auto_renew"])
+            if "auto_renew" in user.keys() else False,
+        }
+
+    def _panel_json(self, conn, user_id):
+        if self.scope != MAIN:
+            return None
+        prices = master.payg_prices(conn)
+        card = {
+            "display_dns_price": prices["display_dns_price"],
+            "fixed_hourly": prices["fixed_hourly"],
+            "user_hourly": prices["user_hourly"],
+            "monthly_per_user": prices["user_hourly"] * 24 * 30,
+            "min_charge": prices["min_charge"],
+        }
+        if not dns_sales.kind_allowed(conn, MAIN, "reseller"):
+            return {"sellable": False, "card": card, "panel": None}
+        existing = self.bot._my_panel(conn, user_id)
+        panel = None
+        if existing is not None:
+            wallet, active = master.reseller_wallet_state(
+                conn, existing, self.app.now())
+            panel = {
+                "username": existing["username"],
+                "balance_text": master.fmt_micro(
+                    wallet["balance_micro"]),
+                "active": bool(active),
+                "billing_mode": wallet["billing_mode"],
+                "login_url": master.reseller_login_url(
+                    self.app, conn),
+            }
+        return {
+            "sellable": True, "card": card, "panel": panel,
+            "cap_reached": dns_sales.panel_sales_cap_reached(conn),
+            "invite_required": bool(self.settings_cache.get(
+                "panel_invite_required")) if hasattr(
+                    self, "settings_cache") else False,
+            "trial_days": int(self.settings_cache.get(
+                "panel_trial_days") or 0) if hasattr(
+                    self, "settings_cache") else 0,
+        }
+
+    def bootstrap(self, conn, user):
+        settings = self.settings(conn)
+        self.settings_cache = settings
+        cfg = settings.get("config") or {}
+        offers = []
+        if dns_sales.kind_allowed(conn, self.scope, "dns"):
+            for offer in dns_sales.list_offers(
+                    conn, self.scope, "dns", enabled_only=True):
+                if not dns_sales.offer_sellable(
+                        conn, self.scope, offer):
+                    continue
+                offers.append({
+                    "id": offer["id"],
+                    "title": dns_sales.offer_title(offer, "fa"),
+                    "summary": dns_sales.offer_summary(
+                        offer, "fa",
+                        price=dns_sales.offer_price(conn, offer)),
+                    "price": dns_sales.offer_price(conn, offer),
+                    "months": int(offer["duration_months"] or 0),
+                    "days": int(offer["duration_days"] or 0),
+                    "cap_text": ("%d گیگ" % (
+                        int(offer["traffic_cap_bytes"] or 0) //
+                        dns_sales.GB))
+                    if offer["traffic_cap_bytes"] else "نامحدود",
+                    "max_clients": max(1, min(5, int(
+                        offer["max_clients"] or 1))),
+                })
+        subs = [self._sub_json(conn, u)
+                for u in self.bot.my_subs(conn, user["id"])]
+        orders = [{
+            "code": dns_sales.order_code(o["id"]), "id": o["id"],
+            "title": o["offer_title"] or o["kind"],
+            "price": int(o["price"] or 0), "status": o["status"],
+            "status_text": master.order_status_label(
+                o["status"], "fa"),
+            "created_text": master.fmt_ts(o["created_at"]),
+            "reject_reason": (dns_sales.REJECT_REASONS.get(
+                o["reject_reason"], ("", ""))[0]
+                if o["status"] == "rejected" else ""),
+        } for o in conn.execute(
+            "SELECT * FROM sales_orders WHERE owner=? AND "
+            "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
+            (self.scope, str(user["id"]))).fetchall()]
+        wallet_txs = [{
+            "amount": int(t["amount"] or 0), "kind": t["kind"],
+            "created_text": master.fmt_ts(t["created_at"]),
+        } for t in conn.execute(
+            "SELECT * FROM sales_wallet_tx WHERE scope=? AND "
+            "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
+            (self.scope, str(user["id"]))).fetchall()]
+        tickets = [{
+            "text": (t["text"] or "")[:300], "status": t["status"],
+            "created_text": master.fmt_ts(t["created_at"]),
+        } for t in conn.execute(
+            "SELECT * FROM sales_tickets WHERE scope=? AND "
+            "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
+            (self.scope, str(user["id"]))).fetchall()]
+        invited = conn.execute(
+            "SELECT COUNT(*) AS c FROM sales_bot_users WHERE "
+            "scope=? AND referrer_id=?",
+            (self.scope, str(user["id"]))).fetchone()["c"]
+        earned = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) AS s FROM "
+            "sales_wallet_tx WHERE scope=? AND telegram_user_id=? "
+            "AND kind='referral'",
+            (self.scope, str(user["id"]))).fetchone()["s"]
+        bot_username = (settings.get("bot_username") or "").lstrip("@")
+        methods = [{"id": m, "label": label} for m, label in
+                   dns_sales.payment_methods(settings, "dns")]
+        charge_methods = [{"id": m, "label": label} for m, label in
+                          dns_sales.payment_methods(settings, "wallet")]
+        panel_methods = [{"id": m, "label": label} for m, label in
+                         dns_sales.payment_methods(
+                             settings, "panel_wallet")] \
+            if self.scope == MAIN else []
+        data = {
+            "brand": settings.get("brand") or "RMD PANEL",
+            "server_online": self._server_online(conn),
+            "rules_accepted": self.bot.rules_ok(
+                conn, settings, user["id"], user["username"]),
+            "rules": dns_sales.rules_text(settings, "fa"),
+            "faq": dns_sales.faq_text(settings, "fa"),
+            "welcome": dns_sales.welcome_text(settings, "fa"),
+            "support": settings.get("support") or "",
+            "offers": offers, "subs": subs, "orders": orders,
+            "wallet": {
+                "balance": dns_sales.wallet_balance(
+                    conn, self.scope, user["id"]),
+                "enabled": bool(cfg.get("pay_wallet", True)),
+                "min_charge": int(cfg.get("min_charge") or 1000),
+                "max_charge": int(cfg.get("max_charge") or
+                                  100000000),
+                "charge_amounts": cfg.get("charge_amounts") or [],
+                "txs": wallet_txs,
+            },
+            "methods": methods, "charge_methods": charge_methods,
+            "panel_methods": panel_methods,
+            "card": {
+                "number": dns_sales.grouped_card(
+                    settings.get("card_number")),
+                "holder": settings.get("card_holder") or "",
+            } if dns_sales.payment_method_enabled(
+                settings, "card") else None,
+            "trial_days": int(settings.get("trial_days") or 0)
+            if dns_sales.kind_allowed(conn, self.scope, "dns") else 0,
+            "referral": {
+                "percent": int(settings.get("referral_percent") or 0),
+                "invited": invited, "earned": int(earned or 0),
+                "link": ("https://t.me/%s?start=ref_%s" %
+                         (bot_username, user["id"]))
+                if bot_username else "",
+            },
+            "tickets": tickets,
+            "panel": self._panel_json(conn, user["id"]),
+            "is_main": self.scope == MAIN,
+        }
+        conn.commit()
+        return data
+
+    # -- actions ---------------------------------------------------------
+    def _gate(self, conn, settings, user):
+        if self.bot.is_blocked(conn, user["id"], user["username"]):
+            raise MiniAppError("دسترسی شما محدود شده است.", 403)
+        if not self.bot.rules_ok(conn, settings, user["id"],
+                                 user["username"]):
+            raise MiniAppError("اول قوانین را قبول کنید.", 403)
+
+    def _join_gate(self, conn, settings, user):
+        if self.bot.is_admin(settings, user["id"], conn):
+            return
+        missing = self.bot.join_missing(
+            settings, settings["token"], user["id"])
+        if missing:
+            raise MiniAppError(
+                "برای خرید اول در کانال‌های ربات عضو شوید: " +
+                "، ".join(c.get("title") or c.get("chat")
+                          for c in missing), 403)
+
+    def _pay(self, conn, settings, user, kind, amount, method,
+             create, discount_code="", discount_off=0):
+        """Create + settle one order. create(method) -> order row."""
+        if not dns_sales.payment_method_enabled(
+                settings, method, kind):
+            raise MiniAppError(dns_sales.method_disabled_text("fa"))
+        if method == "wallet":
+            if kind in ("wallet", "panel_wallet"):
+                raise MiniAppError("شارژ از خود کیف پول ممکن نیست.")
+            order = create("wallet")
+            try:
+                dns_sales.wallet_move(
+                    conn, self.scope, user["id"], -amount,
+                    "purchase", order["id"], now=self.app.now())
+            except dns_sales.ProvisionError:
+                conn.rollback()
+                raise MiniAppError("موجودی کیف پول کافی نیست.")
+            try:
+                order, delivery = dns_sales.approve_order(
+                    self.app, conn, order["id"], "wallet", lang="fa")
+            except dns_sales.ProvisionError as exc:
+                conn.rollback()
+                raise MiniAppError(
+                    "تحویل انجام نشد و مبلغ برگشت: %s" % exc)
+            conn.execute(
+                "UPDATE sales_orders SET delivered_at=? WHERE id=?",
+                (self.app.now(), order["id"]))
+            conn.commit()
+            self.bot.notify_admin_order(
+                conn, settings, settings["token"], order)
+            return {"status": "approved",
+                    "order_code": dns_sales.order_code(order["id"]),
+                    "message": "✅ پرداخت و تحویل انجام شد.",
+                    "delivery": _plain(delivery)}
+        if method == "card":
+            order = create("card")
+            conn.commit()
+            self.bot.notify_admin_order(
+                conn, settings, settings["token"], order)
+            return {"status": "pending",
+                    "order_code": dns_sales.order_code(order["id"]),
+                    "message": "🧾 رسید ثبت شد و در انتظار تأیید "
+                               "مدیر است."}
+        if method.startswith("gateway:"):
+            gateway_id = method.split(":", 1)[1]
+            import gateways as gw
+            order = create(method)
+            conn.commit()
+            callback = dns_sales.gateway_callback_url(
+                self.app, conn, self.scope, gateway_id, order["id"])
+            config = (settings.get("gateways") or {}).get(
+                gateway_id) or {}
+            try:
+                result = gw.create_payment(
+                    gateway_id, config, amount, order["id"], callback,
+                    http=self.app.gateway_http())
+                url, ref = result[0], result[1]
+                note = result[2] if len(result) > 2 else ""
+            except Exception:
+                conn.execute(
+                    "UPDATE sales_orders SET status='rejected',"
+                    "reject_reason='other',updated_at=? WHERE id=?",
+                    (self.app.now(), order["id"]))
+                conn.commit()
+                raise MiniAppError("ساخت لینک پرداخت ناموفق بود؛ "
+                                   "روش دیگری را انتخاب کنید.")
+            conn.execute(
+                "UPDATE sales_orders SET gateway_ref=?,updated_at=? "
+                "WHERE id=?", (ref, self.app.now(), order["id"]))
+            conn.commit()
+            return {"status": "pending",
+                    "order_code": dns_sales.order_code(order["id"]),
+                    "payment_url": url, "note": _plain(note),
+                    "message": "برای پرداخت روی دکمه پرداخت بزنید؛ "
+                               "بعد از پرداخت موفق تحویل خودکار "
+                               "انجام می‌شود."}
+        raise MiniAppError("روش پرداخت معتبر نیست.")
+
+    def _amount_off(self, conn, settings, user, offer, code):
+        base = dns_sales.offer_price(conn, offer)
+        off, used = 0, ""
+        if code:
+            discount = dns_sales.find_discount(
+                conn, self.scope, code, now=self.app.now())
+            if discount is None:
+                raise MiniAppError("کد تخفیف معتبر نیست.")
+            off = dns_sales.discount_amount(discount, base)
+            used = discount["code"]
+        camp = dns_sales.campaign_off(settings, base,
+                                      now=self.app.now())
+        if camp > off:
+            off, used = camp, ""
+        first = dns_sales.first_buy_off(conn, settings,
+                                        user["id"], base)
+        if first > off:
+            off, used = first, ""
+        return max(0, base - off), off, used
+
+    def action(self, conn, req, user, name, body):
+        settings = self.settings(conn)
+        self.settings_cache = settings
+        body = body if isinstance(body, dict) else {}
+        if name == "rules/accept":
+            self.bot.accept_rules(conn, settings, user["id"],
+                                  user["username"])
+            conn.commit()
+            return {"message": "✅ قوانین قبول شد."}
+        self._gate(conn, settings, user)
+        idem = str(body.get("idempotency_key") or "")[:80]
+        if name in ("buy", "wallet/charge", "panel/charge",
+                    "panel/create", "panel/trial", "trial"):
+            cached = self._idem_get(conn, user["id"], idem)
+            if cached is not None:
+                return cached
+        result = self._action(conn, settings, req, user, name, body)
+        if idem and name in ("buy", "wallet/charge", "panel/charge",
+                             "panel/create", "panel/trial", "trial"):
+            self._idem_put(conn, user["id"], idem, result)
+            conn.commit()
+        return result
+
+    def _action(self, conn, settings, req, user, name, body):
+        uid = user["id"]
+        if name == "buy":
+            self._join_gate(conn, settings, user)
+            offer = dns_sales.get_offer(conn, body.get("offer_id", ""))
+            if offer is None or offer["kind"] != "dns" or \
+                    not dns_sales.offer_sellable(
+                        conn, self.scope, offer):
+                raise MiniAppError("این پلن فعال نیست.", 404)
+            renew_id = str(body.get("renew_user_id") or "")
+            if renew_id:
+                sub = master.get_node_user(conn, renew_id)
+                owner = "" if self.scope == MAIN else self.scope
+                if sub is None or str(sub["telegram_user_id"]) != \
+                        str(uid) or (sub["reseller_id"] or "") != owner:
+                    raise MiniAppError("اشتراک پیدا نشد.", 404)
+            amount, off, code = self._amount_off(
+                conn, settings, user, offer,
+                str(body.get("discount_code") or "").strip())
+            method = str(body.get("method") or "")
+            receipt = str(body.get("receipt_text") or "").strip()
+            if method == "card" and len(receipt) < 4:
+                raise MiniAppError("رسید کارت‌به‌کارت را به‌صورت "
+                                   "متن وارد کنید.")
+            pending_limit = int((settings.get("config") or {}).get(
+                "pending_limit") or 0)
+            if pending_limit and not self.bot.is_admin(
+                    settings, uid, conn):
+                pending = conn.execute(
+                    "SELECT COUNT(*) AS c FROM sales_orders WHERE "
+                    "owner=? AND telegram_user_id=? AND "
+                    "status='pending'", (self.scope, str(uid))
+                ).fetchone()["c"]
+                if pending >= pending_limit:
+                    raise MiniAppError(
+                        "سفارش در انتظار شما زیاد است.")
+            return self._pay(
+                conn, settings, user, "dns", amount, method,
+                lambda m: dns_sales.create_order(
+                    conn, self.scope, offer, uid, user["username"],
+                    receipt_text=receipt if m == "card" else "",
+                    receipt_kind="text" if m == "card" else "",
+                    renew_user_id=renew_id, now=self.app.now(),
+                    price=amount, payment_method=m,
+                    discount_code=code, discount_off=off))
+        if name == "wallet/charge":
+            cfg = settings.get("config") or {}
+            if not cfg.get("pay_wallet", True):
+                raise MiniAppError("کیف پول فعلاً غیرفعال است.")
+            amount = _amount(body.get("amount"))
+            if amount < int(cfg.get("min_charge") or 1000) or \
+                    amount > int(cfg.get("max_charge") or 100000000):
+                raise MiniAppError("مبلغ شارژ در بازه مجاز نیست.")
+            method = str(body.get("method") or "")
+            receipt = str(body.get("receipt_text") or "").strip()
+            if method == "card" and len(receipt) < 4:
+                raise MiniAppError("رسید را به‌صورت متن وارد کنید.")
+            return self._pay(
+                conn, settings, user, "wallet", amount, method,
+                lambda m: dns_sales.create_wallet_order(
+                    conn, self.scope, amount, uid, user["username"],
+                    receipt_text=receipt if m == "card" else "",
+                    receipt_kind="text" if m == "card" else "",
+                    payment_method=m, now=self.app.now()))
+        if name == "gift":
+            try:
+                amount = dns_sales.redeem_gift_code(
+                    conn, self.scope,
+                    str(body.get("code") or "").strip(), uid,
+                    now=self.app.now())
+            except dns_sales.ProvisionError as exc:
+                conn.rollback()
+                raise MiniAppError(str(exc))
+            conn.commit()
+            return {"message": "🎁 کد هدیه اعمال شد؛ %s به کیف پول "
+                               "شما اضافه شد." %
+                    dns_sales.fmt_price(amount)}
+        if name == "trial":
+            days = int(settings.get("trial_days") or 0)
+            if days <= 0 or not dns_sales.kind_allowed(
+                    conn, self.scope, "dns"):
+                raise MiniAppError("تست رایگان فعال نیست.", 404)
+            claimed = conn.execute(
+                "SELECT 1 FROM dns_trial_claims WHERE scope=? AND "
+                "telegram_user_id=?", (self.scope, str(uid))).fetchone()
+            if claimed:
+                raise MiniAppError("تست رایگان قبلاً استفاده شده است.")
+            try:
+                sub = dns_sales.provision_dns(
+                    self.app, conn, self.scope, None, uid,
+                    user["username"], trial_days=days)
+            except dns_sales.ProvisionError as exc:
+                conn.rollback()
+                raise MiniAppError("تست فعلاً ممکن نیست: %s" % exc)
+            conn.execute(
+                "INSERT INTO dns_trial_claims(scope,telegram_user_id,"
+                "user_id,created_at) VALUES(?,?,?,?)",
+                (self.scope, str(uid), sub["id"], self.app.now()))
+            delivery = dns_sales.dns_delivery_text(
+                self.app, conn, sub, self.scope, "fa")
+            conn.commit()
+            return {"message": "✅ تست رایگان فعال شد.",
+                    "delivery": _plain(delivery)}
+        if name == "ticket":
+            text = str(body.get("text") or "").strip()
+            if len(text) < 3:
+                raise MiniAppError("متن تیکت را بنویسید.")
+            targets = dns_sales.admin_ids(conn, settings)
+            if not targets:
+                raise MiniAppError("پشتیبانی فعلاً فعال نیست.", 404)
+            conn.execute(
+                "INSERT INTO sales_tickets(id,scope,telegram_user_id,"
+                "username,text,has_photo,status,created_at) "
+                "VALUES(?,?,?,?,?,0,'open',?)",
+                (uuid.uuid4().hex, self.scope, str(uid),
+                 user["username"], text[:3000], self.app.now()))
+            conn.commit()
+            head = "🎫 تیکت پشتیبانی از %s (<code>%s</code>)" % (
+                esc("@" + user["username"] if user["username"]
+                    else "—"), esc(uid))
+            markup = dns_sales.kb([dns_sales.btn(
+                "✉️ پاسخ", "ds:adm:reply:" + str(uid))])
+            for admin_id in targets:
+                try:
+                    self.bot.send(settings["token"], admin_id,
+                                  head + "\n\n" + esc(text[:3000]),
+                                  markup)
+                except RuntimeError:
+                    continue
+            return {"message": "🎫 تیکت شما ثبت شد؛ پاسخ در ربات "
+                               "می‌آید."}
+        if name == "orders/resend":
+            order = dns_sales.get_order(conn, body.get("order_id", ""))
+            receipt = str(body.get("receipt_text") or "").strip()
+            if order is None or order["owner"] != self.scope or \
+                    str(order["telegram_user_id"]) != str(uid):
+                raise MiniAppError("سفارش پیدا نشد.", 404)
+            if len(receipt) < 4 or not dns_sales.resubmit_receipt(
+                    conn, order["id"], uid, "", "text", receipt,
+                    now=self.app.now()):
+                raise MiniAppError("این سفارش قابل ارسال مجدد نیست.")
+            conn.commit()
+            self.bot.notify_admin_order(
+                conn, settings, settings["token"],
+                dns_sales.get_order(conn, order["id"]))
+            return {"message": "🧾 رسید جدید ثبت شد."}
+        if name in ("sub/register-ip", "sub/reset-ip",
+                    "sub/auto-renew"):
+            sub = master.get_node_user(conn, body.get("sub_id", ""))
+            owner = "" if self.scope == MAIN else self.scope
+            if sub is None or str(sub["telegram_user_id"]) != \
+                    str(uid) or (sub["reseller_id"] or "") != owner:
+                raise MiniAppError("اشتراک پیدا نشد.", 404)
+            if name == "sub/auto-renew":
+                conn.execute(
+                    "UPDATE node_users SET auto_renew=?,updated_at=? "
+                    "WHERE id=?",
+                    (1 if body.get("enabled") else 0,
+                     self.app.now(), sub["id"]))
+                conn.commit()
+                return {"message": "✅ تمدید خودکار %s شد." % (
+                    "روشن" if body.get("enabled") else "خاموش")}
+            if name == "sub/reset-ip":
+                conn.execute(
+                    "UPDATE node_users SET registered_ip='',"
+                    "updated_at=? WHERE id=?",
+                    (self.app.now(), sub["id"]))
+                node = master.get_logical_node(conn, sub["node_id"])
+                if node is not None:
+                    master.bump_gateway_config(
+                        conn, node["gateway_id"], self.app.now())
+                conn.commit()
+                return {"message": "🧹 IP ثبت‌شده پاک شد."}
+            password = str(body.get("password") or "")
+            expected = sub["reg_password_hash"] or ""
+            if not expected or not hmac.compare_digest(
+                    master.node_secret_hash(password), expected):
+                raise MiniAppError("رمز ثبت IP اشتباه است.", 403)
+            if master.user_status_key(sub, self.app.now()) != "active":
+                raise MiniAppError("این اشتراک فعال نیست.")
+            try:
+                current_ip = str(ipaddress.ip_address(req.ip))
+            except ValueError:
+                raise MiniAppError("IP شما خوانده نشد.")
+            ips = [i for i in (sub["registered_ip"] or "").split(",")
+                   if i]
+            cap = max(1, int(sub["max_clients"] or 1))
+            action = str(body.get("ip_action") or "register")
+            if action.startswith("delete:"):
+                delete_ip = action.split(":", 1)[1]
+                if delete_ip not in ips:
+                    raise MiniAppError("این IP ثبت نشده است.", 404)
+                ips = [i for i in ips if i != delete_ip]
+                message = "IP حذف شد."
+            elif current_ip in ips:
+                message = "IP شما از قبل ثبت شده است."
+            elif len(ips) < cap:
+                ips.append(current_ip)
+                message = "✅ IP شما ثبت شد."
+            elif cap == 1 or action == "replace":
+                ips = ips[1:] + [current_ip] if ips else [current_ip]
+                message = "✅ IP شما ثبت شد."
+            else:
+                raise MiniAppError(
+                    "سقف IP پر است؛ یک IP را حذف کنید یا "
+                    "قدیمی‌ترین را جایگزین کنید.")
+            conn.execute(
+                "UPDATE node_users SET registered_ip=?,updated_at=? "
+                "WHERE id=?", (",".join(ips), self.app.now(),
+                               sub["id"]))
+            node = master.get_logical_node(conn, sub["node_id"])
+            if node is not None:
+                master.bump_gateway_config(
+                    conn, node["gateway_id"], self.app.now())
+            conn.commit()
+            return {"message": message, "registered_ips": ips}
+        # Panel (Pay as you go) — main bot only, server-side closed
+        # for reseller scopes even if the client asks directly.
+        if name.startswith("panel/"):
+            if self.scope != MAIN or not dns_sales.kind_allowed(
+                    conn, MAIN, "reseller"):
+                raise MiniAppError("خرید پنل در این ربات نیست.", 404)
+            if name == "panel/create":
+                self._join_gate(conn, settings, user)
+                if self.bot._my_panel(conn, uid) is not None:
+                    raise MiniAppError("شما پنل دارید؛ کیف پول پنل "
+                                       "را شارژ کنید.")
+                if dns_sales.panel_sales_cap_reached(conn):
+                    raise MiniAppError("سقف فروش پنل تکمیل شده است.")
+                invite = str(body.get("invite_code") or "").strip()
+                if settings.get("panel_invite_required"):
+                    found = dns_sales.find_invite_code(conn, invite)
+                    if found is None:
+                        raise MiniAppError("کد دعوت معتبر نیست.")
+                    invite = found["code"]
+                node_mode = str(body.get("node_mode") or "")
+                if node_mode not in ("master", "own"):
+                    raise MiniAppError("حالت سرور پنل را انتخاب کنید.")
+                offer = {"duration_months": 0, "duration_days": 0,
+                         "allowed_plans": '["gaming"]',
+                         "plan": "gaming", "max_users": 0,
+                         "traffic_cap_bytes": 0,
+                         "node_mode": node_mode}
+                reseller, username, password = \
+                    dns_sales.provision_reseller(
+                        self.app, conn, offer, uid, user["username"])
+                if invite:
+                    conn.execute(
+                        "UPDATE sales_invite_codes SET "
+                        "used_count=used_count+1 WHERE code=?",
+                        (invite.upper(),))
+                delivery = dns_sales.reseller_delivery_text(
+                    self.app, conn, reseller, username, password, "fa")
+                conn.commit()
+                return {"message": "👑 پنل شما ساخته شد؛ برای "
+                                   "فعال‌شدن کاربرها کیف پول پنل "
+                                   "را شارژ کنید.",
+                        "delivery": _plain(delivery)}
+            if name == "panel/trial":
+                days = int(settings.get("panel_trial_days") or 0)
+                if days <= 0:
+                    raise MiniAppError("تست رایگان پنل فعال نیست.",
+                                       404)
+                claimed = conn.execute(
+                    "SELECT 1 FROM dns_trial_claims WHERE scope=? "
+                    "AND telegram_user_id=?",
+                    ("main-panel", str(uid))).fetchone()
+                if claimed or self.bot._my_panel(conn, uid):
+                    raise MiniAppError(
+                        "تست رایگان پنل قبلاً استفاده شده است.")
+                offer = {"duration_months": 0, "duration_days": days,
+                         "allowed_plans": '["gaming"]',
+                         "plan": "gaming",
+                         "max_users": int(settings.get(
+                             "panel_trial_max_users") or 5),
+                         "traffic_cap_bytes": 0,
+                         "node_mode": "master", "panel_trial": True}
+                reseller, username, password = \
+                    dns_sales.provision_reseller(
+                        self.app, conn, offer, uid, user["username"])
+                conn.execute(
+                    "INSERT INTO dns_trial_claims(scope,"
+                    "telegram_user_id,user_id,created_at) "
+                    "VALUES(?,?,?,?)",
+                    ("main-panel", str(uid), reseller["id"],
+                     self.app.now()))
+                delivery = dns_sales.reseller_delivery_text(
+                    self.app, conn, reseller, username, password, "fa")
+                conn.commit()
+                return {"message": "🎁 تست رایگان پنل فعال شد.",
+                        "delivery": _plain(delivery)}
+            if name == "panel/charge":
+                reseller = self.bot._my_panel(conn, uid)
+                if reseller is None:
+                    raise MiniAppError("اول پنل بسازید.", 404)
+                amount = _amount(body.get("amount"))
+                prices = master.payg_prices(conn)
+                if amount < prices["min_charge"]:
+                    raise MiniAppError(
+                        "حداقل شارژ کیف پول پنل %s تومان است." %
+                        "{:,}".format(prices["min_charge"]))
+                method = str(body.get("method") or "")
+                receipt = str(body.get("receipt_text") or "").strip()
+                if method == "card" and len(receipt) < 4:
+                    raise MiniAppError("رسید را به‌صورت متن وارد کنید.")
+                return self._pay(
+                    conn, settings, user, "panel_wallet", amount,
+                    method,
+                    lambda m: dns_sales.create_panel_wallet_order(
+                        conn, amount, uid, reseller["id"],
+                        user["username"],
+                        receipt_text=receipt if m == "card" else "",
+                        receipt_kind="text" if m == "card" else "",
+                        payment_method=m, now=self.app.now()))
+        raise MiniAppError("درخواست شناخته‌شده نیست.", 404)
+
+
+def _amount(value):
+    digits = "".join(ch for ch in str(value or "").translate(
+        str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")) if ch.isdigit())
+    return int(digits or 0)
+
+
+def _plain(text):
+    text = re.sub(r"</?code>", "", str(text or ""))
+    text = re.sub(r"</?b>", "", text)
+    return html.unescape(text)
+
+
+def handle_miniapp(app, req, conn, scope, action=None):
+    """WSGI entry: page (GET) + JSON API (POST/GET)."""
+    mini = MiniApp(app, scope, transport=app.telegram_transport())
+    if action is None:
+        if req.method != "GET":
+            return master.json_respond(req, 405,
+                                       {"error": "method"})
+        return master.respond(req, 200, page_html(scope).encode(
+            "utf-8"), telegram=True)
+    try:
+        if action == "auth":
+            if req.method != "POST" or not isinstance(
+                    req.json_body, dict):
+                raise MiniAppError("درخواست نامعتبر است.")
+            result = mini.auth(conn, req.json_body.get("init_data"))
+            return master.json_respond(req, 200, result)
+        user = mini.session_user(conn, req)
+        if action == "bootstrap":
+            if req.method != "GET":
+                raise MiniAppError("درخواست نامعتبر است.", 405)
+            return master.json_respond(
+                req, 200, mini.bootstrap(conn, user))
+        if req.method != "POST" or not isinstance(req.json_body,
+                                                  dict):
+            raise MiniAppError("درخواست نامعتبر است.")
+        result = mini.action(conn, req, user, action, req.json_body)
+        return master.json_respond(req, 200, result)
+    except MiniAppError as exc:
+        conn.rollback()
+        return master.json_respond(req, exc.status,
+                                   {"error": str(exc)})
+    except dns_sales.ProvisionError as exc:
+        conn.rollback()
+        return master.json_respond(req, 400, {"error": str(exc)})
+
+
+def page_html(scope):
+    scope_json = json.dumps(scope or MAIN)
+    return """<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>مینی‌اپ DNS گیمینگ</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+@font-face{font-family:Vazirmatn;src:url(/assets/vazirmatn-var.woff2) format('woff2');font-display:swap}
+*{box-sizing:border-box}html,body{margin:0;padding:0}
+body{font-family:Vazirmatn,system-ui,sans-serif;background:#05070a;color:#eef6f8;
+background-image:radial-gradient(600px 300px at 85% -80px,rgba(0,229,255,.16),transparent 60%),
+radial-gradient(500px 260px at 0% 110%,rgba(0,255,170,.08),transparent 60%);
+min-height:100vh;padding:14px 14px 92px}
+.wrap{max-width:560px;margin:0 auto}
+header{display:flex;align-items:center;gap:10px;padding:6px 2px 14px}
+.logo{width:42px;height:42px;border-radius:13px;background:#0a1118;border:1px solid rgba(0,229,255,.45);
+display:grid;place-items:center;font-size:21px;box-shadow:0 0 18px rgba(0,229,255,.25)}
+h1{font-size:18px;margin:0}.sub{color:#8fb3bd;font-size:12px;margin-top:2px}
+.pill{margin-inline-start:auto;font-size:12px;padding:6px 10px;border-radius:999px;border:1px solid #1d2c35;background:#0a1118;white-space:nowrap}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#ff5470;margin-inline-end:6px}
+.dot.on{background:#00e5a0;box-shadow:0 0 10px #00e5a0}
+.card{background:linear-gradient(160deg,rgba(16,26,34,.92),rgba(8,13,18,.94));
+border:1px solid #1b2b35;border-radius:18px;padding:16px;margin:0 0 12px;
+box-shadow:0 10px 30px rgba(0,0,0,.35)}
+.card h2{font-size:15px;margin:0 0 10px}
+.muted{color:#8fb3bd;font-size:13px;line-height:1.9}
+.big{font-size:24px;font-weight:800}
+.price{color:#00e5ff;font-weight:800}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.spacer{flex:1}
+button{font-family:inherit;cursor:pointer;border:0;border-radius:13px;padding:12px 16px;
+font-size:14px;font-weight:700;background:linear-gradient(135deg,#00c2ff,#00e5a0);color:#02141a}
+button.ghost{background:#0d1821;color:#cfeef5;border:1px solid #213845}
+button.danger{background:#2a1218;color:#ff8fa3;border:1px solid #4a1e2a}
+button:disabled{opacity:.45;cursor:default}
+button.block{width:100%}
+input,textarea,select{width:100%;font-family:inherit;font-size:14px;color:#eef6f8;
+background:#081017;border:1px solid #213845;border-radius:12px;padding:12px;margin:6px 0}
+textarea{min-height:84px;resize:vertical}
+label{font-size:12px;color:#8fb3bd}
+.mono{direction:ltr;text-align:left;font-family:ui-monospace,monospace;font-size:12px;
+word-break:break-all;background:#060b10;border:1px dashed #24404e;border-radius:10px;padding:10px;margin:8px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(max-width:380px){.grid{grid-template-columns:1fr}}
+.chip{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;background:#0d2129;color:#7ee7ff;border:1px solid #17414f}
+.chip.off{background:#26131a;color:#ff8fa3;border-color:#4a1e2a}
+nav{position:fixed;inset-inline:0;bottom:0;background:rgba(5,9,13,.94);backdrop-filter:blur(12px);
+border-top:1px solid #1b2b35;padding:8px 8px calc(8px + env(safe-area-inset-bottom));z-index:5}
+nav .inner{max-width:560px;margin:0 auto;display:flex;gap:4px}
+nav button{flex:1;background:transparent;color:#8fb3bd;padding:9px 2px;font-size:11px;border-radius:12px}
+nav button.active{background:#0d2129;color:#00e5ff}
+.toast{position:fixed;inset-inline:14px;bottom:86px;max-width:532px;margin:0 auto;z-index:9;
+background:#0b1c24;border:1px solid rgba(0,229,255,.5);color:#dff8ff;border-radius:14px;
+padding:13px 15px;font-size:13px;line-height:1.9;display:none;white-space:pre-wrap}
+.toast.err{border-color:#ff5470;background:#240d14}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.66);z-index:8;display:none;align-items:flex-end}
+.sheet.open{display:flex}
+.sheet .box{background:#0a1219;border-top:1px solid #24404e;border-radius:22px 22px 0 0;
+width:100%;max-width:560px;margin:0 auto;padding:18px 16px calc(18px + env(safe-area-inset-bottom));
+max-height:88vh;overflow:auto}
+.method{display:flex;align-items:center;gap:10px;width:100%;text-align:right;background:#0d1821;
+color:#eef6f8;border:1px solid #213845;margin:0 0 8px}
+.method.sel{border-color:#00e5ff;box-shadow:0 0 0 1px #00e5ff inset}
+pre{white-space:pre-wrap;font-family:inherit;font-size:13px;line-height:2;margin:0}
+.empty{text-align:center;color:#8fb3bd;padding:22px 8px;font-size:13px;line-height:2}
+a{color:#00e5ff}
+</style></head><body>
+<div class="wrap">
+<header><div class="logo">🎮</div><div><h1 id="brand">DNS گیمینگ</h1>
+<div class="sub">مینی‌اپ فروش اشتراک</div></div>
+<div class="pill"><span class="dot" id="srvDot"></span><span id="srvText">سرورها: …</span></div></header>
+<main id="view"><div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div></main>
+</div>
+<div class="toast" id="toast"></div>
+<div class="sheet" id="sheet"><div class="box" id="sheetBox"></div></div>
+<nav><div class="inner" id="nav"></div></nav>
+<script>
+"use strict";
+const SCOPE=__SCOPE__;
+const tg=window.Telegram&&window.Telegram.WebApp;
+if(tg){tg.ready();tg.expand();}
+let session=sessionStorage.getItem("rmd_mini_session")||"";
+let csrf=sessionStorage.getItem("rmd_mini_csrf")||"";
+let data=null,tab="home",busy=false;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fa=n=>Number(n||0).toLocaleString("fa-IR");
+function toast(msg,err){const t=$("toast");t.textContent=msg;t.className="toast"+(err?" err":"");
+t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",5200);
+if(tg&&tg.HapticFeedback)tg.HapticFeedback.notificationOccurred(err?"error":"success");}
+async function api(path,body){
+ const opt={method:body===undefined?"GET":"POST",
+  headers:{"Authorization":"Bearer "+session,"X-CSRF-Token":csrf}};
+ if(body!==undefined){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body);}
+ const r=await fetch("/miniapp/api/"+path,opt);
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(j.error||"خطا رخ داد.");
+ return j;}
+async function auth(){
+ if(session){try{await load();return;}catch(e){session="";csrf="";}}
+ const init=tg?tg.initData:"";
+ if(!init){$("view").innerHTML='<div class="card"><div class="empty">این مینی‌اپ را از داخل ربات تلگرام باز کنید.</div></div>';return;}
+ const r=await fetch("/miniapp/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({scope:SCOPE,init_data:init})});
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(j.error||"ورود ناموفق بود.");
+ session=j.session;csrf=j.csrf;
+ sessionStorage.setItem("rmd_mini_session",session);
+ sessionStorage.setItem("rmd_mini_csrf",csrf);
+ await load();}
+async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE));render();}
+function nav(){
+ const items=[["home","🏠 خانه"],["buy","🛒 خرید"],["subs","🎮 اشتراک من"],
+  ["wallet","👛 کیف پول"],["more","••• بیشتر"]];
+ if(data&&data.panel&&data.panel.sellable)items.splice(3,0,["panel","👑 پنل"]);
+ $("nav").innerHTML=items.map(i=>'<button class="'+(tab===i[0]?"active":"")+
+  '" onclick="go(\\''+i[0]+'\\')">'+i[1]+"</button>").join("");}
+window.go=t=>{tab=t;render();window.scrollTo(0,0);};
+function copyText(t){if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast("کپی شد ✅"));}
+window.copyText=copyText;
+function render(){
+ if(!data)return;
+ $("brand").textContent=data.brand;
+ $("srvDot").className="dot"+(data.server_online?" on":"");
+ $("srvText").textContent="سرورها: "+(data.server_online?"آنلاین":"آفلاین");
+ nav();
+ if(!data.rules_accepted){$("view").innerHTML=
+  '<div class="card"><h2>📜 قوانین خرید</h2><pre>'+esc(data.rules)+
+  '</pre><br><button class="block" onclick="acceptRules()">قوانین را قبول دارم</button></div>';return;}
+ ({home:vHome,buy:vBuy,subs:vSubs,wallet:vWallet,panel:vPanel,more:vMore}[tab]||vHome)();}
+window.acceptRules=async()=>{try{await api("rules/accept?scope="+encodeURIComponent(SCOPE),{});await load();}
+catch(e){toast(e.message,1);}};
+function offerCard(o,renew){
+ return '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(o.title)+
+ '</h2><span class="spacer"></span><span class="price">'+fa(o.price)+' تومان</span></div>'+
+ '<p class="muted">مدت: '+(o.months?fa(o.months)+" ماه":fa(o.days)+" روز")+
+ ' · حجم: '+esc(o.cap_text)+' · دستگاه: '+fa(o.max_clients)+'</p>'+
+ '<button class="block" onclick="checkout(\\''+o.id+"','"+(renew||"")+'\\')">'+
+ (renew?"🔁 تمدید با این پلن":"🛒 خرید")+"</button></div>";}
+function vHome(){
+ let h='<div class="card"><div class="row"><div><div class="muted">موجودی کیف پول</div>'+
+ '<div class="big">'+fa(data.wallet.balance)+' تومان</div></div><span class="spacer"></span>'+
+ '<button class="ghost" onclick="go(\\'wallet\\')">شارژ</button></div></div>';
+ if(data.subs.length){const s=data.subs[0];
+  h+='<div class="card"><h2>🎮 اشتراک شما</h2><p class="muted">'+esc(s.username)+
+  ' · '+(s.status==="active"?"✅ فعال":"⛔ غیرفعال/منقضی")+' · انقضا: '+esc(s.expires_text)+
+  '</p><button class="block ghost" onclick="go(\\'subs\\')">مشاهده اشتراک</button></div>';}
+ if(data.trial_days)h+='<div class="card"><h2>🎁 تست رایگان</h2><p class="muted">'+
+  fa(data.trial_days)+' روز تست DNS گیمینگ، بدون پرداخت.</p>'+
+  '<button class="block" onclick="claimTrial()">فعال‌کردن تست</button></div>';
+ h+='<h2 style="font-size:15px;margin:16px 2px 10px">پلن‌های گیمینگ</h2>';
+ h+=data.offers.length?data.offers.map(o=>offerCard(o)).join(""):
+  '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>';
+ $("view").innerHTML=h;}
+function vBuy(){
+ $("view").innerHTML='<h2 style="font-size:15px;margin:4px 2px 10px">خرید اشتراک DNS گیمینگ</h2>'+
+ (data.offers.length?data.offers.map(o=>offerCard(o)).join(""):
+ '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>');}
+function vSubs(){
+ if(!data.subs.length){$("view").innerHTML=
+  '<div class="card"><div class="empty">هنوز اشتراکی ندارید.<br><br>'+
+  '<button onclick="go(\\'buy\\')">خرید اشتراک</button></div></div>';return;}
+ $("view").innerHTML=data.subs.map(s=>
+ '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(s.username)+'</h2>'+
+ '<span class="spacer"></span><span class="chip'+(s.status==="active"?"":" off")+'">'+
+ (s.status==="active"?"فعال":"غیرفعال/منقضی")+'</span></div>'+
+ '<p class="muted">انقضا: '+esc(s.expires_text)+(s.days_left!=null?" · "+fa(s.days_left)+" روز مانده":"")+
+ '<br>مصرف: '+esc(s.usage_text)+' از '+esc(s.cap_text)+' · دستگاه: '+fa(s.max_clients)+
+ '<br>IP ثبت‌شده: '+(s.registered_ips.length?esc(s.registered_ips.join("، ")):"—")+'</p>'+
+ '<label>لینک اشتراک</label><div class="mono">'+esc(s.subscription_url)+'</div>'+
+ '<div class="row"><button class="ghost" onclick="copyText(\\''+esc(s.subscription_url)+'\\')">📋 کپی لینک</button>'+
+ '<a href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener"><button class="ghost">بازکردن</button></a></div>'+
+ '<label>رمز ثبت IP</label><div class="mono">'+esc(s.reg_password||"—")+'</div>'+
+ '<div class="row"><input id="pw-'+s.id+'" placeholder="رمز ثبت IP" style="flex:1;min-width:140px">'+
+ '<button onclick="registerIp(\\''+s.id+'\\')">ثبت IP من</button></div>'+
+ '<div class="row" style="margin-top:8px"><button class="ghost" onclick="renewSub(\\''+s.id+'\\')">🔁 تمدید</button>'+
+ '<button class="ghost" onclick="autoRenew(\\''+s.id+"',"+(!s.auto_renew)+')">'+
+ (s.auto_renew?"🔕 خاموش‌کردن تمدید خودکار":"🔔 تمدید خودکار از کیف پول")+'</button>'+
+ '<button class="danger" onclick="resetIp(\\''+s.id+'\\')">🧹 بازنشانی IP</button></div></div>'
+ ).join("");}
+window.renewSub=id=>{$("view").innerHTML=
+ '<h2 style="font-size:15px;margin:4px 2px 10px">تمدید اشتراک</h2>'+
+ data.offers.map(o=>offerCard(o,id)).join("");window.scrollTo(0,0);};
+function vWallet(){
+ const w=data.wallet;
+ let h='<div class="card"><div class="muted">موجودی کیف پول</div><div class="big">'+
+ fa(w.balance)+' تومان</div></div>';
+ if(w.enabled){h+='<div class="card"><h2>➕ شارژ کیف پول</h2><div class="grid">'+
+  w.charge_amounts.map(a=>'<button class="ghost" onclick="chargeWallet('+a+')">'+
+  fa(a)+' تومان</button>').join("")+'</div>'+
+  '<div class="row" style="margin-top:10px"><input id="chargeAmt" inputmode="numeric" '+
+  'placeholder="مبلغ دلخواه (تومان)" style="flex:1;min-width:150px">'+
+  '<button onclick="chargeWallet(0)">شارژ</button></div>'+
+  '<p class="muted">حداقل '+fa(w.min_charge)+' تومان</p></div>';
+  h+='<div class="card"><h2>🎁 کد هدیه</h2><div class="row">'+
+  '<input id="giftCode" placeholder="کد هدیه" style="flex:1;min-width:150px">'+
+  '<button onclick="redeemGift()">اعمال</button></div></div>';}
+ if(w.txs.length)h+='<div class="card"><h2>آخرین تراکنش‌ها</h2>'+
+  w.txs.map(t=>'<p class="muted">'+(t.amount>0?"➕ ":"➖ ")+fa(Math.abs(t.amount))+
+  ' تومان · '+esc(t.kind)+' · '+esc(t.created_text)+"</p>").join("")+"</div>";
+ $("view").innerHTML=h;}
+function vPanel(){
+ const p=data.panel;if(!p||!p.sellable){go("home");return;}
+ const c=p.card;
+ let h='<div class="card"><h2>🛒 🎮 گیمینگ { دی‌ان‌اس کاربری '+fa(c.display_dns_price)+' تومان }</h2>'+
+ '<pre>🌐 ترافیک: نامحدود ♾<br>👤 تعداد کاربر: نامحدود<br>📱 دستگاه هر کاربر: ۱ تا ۵ قابل انتخاب<br>'+
+ '⏳ اعتبار پنل: نامحدود تا وقتی موجودی تمام نشده<br>💵 هر کاربر فعال: '+fa(c.user_hourly)+
+ ' تومان در ساعت<br>⏱ هزینهٔ ثابت پنل: '+fa(c.fixed_hourly)+' تومان در ساعت<br>'+
+ '📅 هر کاربر فعال در ماه: '+fa(c.monthly_per_user)+' تومان<br><br>'+
+ '🔋 فقط کاربرهای فعال حساب می‌شن: پیش‌پرداختی نداره و ترافیک آزاده. هر کاربر فقط به اندازهٔ '+
+ 'دقیقه‌هایی که فعاله از موجودی پنلت کم می‌شه. (Pay as you go)</pre></div>';
+ if(p.panel){h+='<div class="card"><h2>👑 پنل شما: '+esc(p.panel.username)+'</h2>'+
+  '<p class="muted">موجودی کیف پول پنل: <b>'+esc(p.panel.balance_text)+' تومان</b><br>وضعیت: '+
+  (p.panel.active?"✅ فعال":"⛔ متوقف — کیف پول پنل را شارژ کنید")+'</p>'+
+  '<div class="row"><input id="panelAmt" inputmode="numeric" placeholder="مبلغ شارژ (تومان)" '+
+  'style="flex:1;min-width:150px"><button onclick="chargePanel()">➕ شارژ کیف پول پنل</button></div>'+
+  '<p class="muted">حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
+  '<a href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">'+
+  '<button class="ghost block">ورود به پنل نماینده</button></a></div>';}
+ else if(p.cap_reached)h+='<div class="card"><div class="empty">سقف فروش پنل تکمیل شده است.</div></div>';
+ else{h+='<div class="card"><h2>ساخت پنل</h2><label>حالت سرور پنل</label>'+
+  '<select id="nodeMode"><option value="master">🖥 سرور پنل مستر</option>'+
+  '<option value="own">🧩 سرور خودم</option></select>'+
+  (p.invite_required?'<label>کد دعوت نماینده</label><input id="inviteCode" placeholder="کد دعوت">':"")+
+  '<button class="block" onclick="createPanel()">👑 ساخت پنل</button>'+
+  (p.trial_days?'<br><button class="ghost block" onclick="panelTrial()">🎁 تست رایگان پنل ('+
+   fa(p.trial_days)+' روز)</button>':"")+"</div>";}
+ $("view").innerHTML=h;}
+function vMore(){
+ const r=data.referral;
+ let h='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
+ fa(r.percent)+'٪ مبلغ خرید به کیف پول شما اضافه می‌شود.<br>دعوت‌شده‌ها: '+fa(r.invited)+
+ ' · درآمد: '+fa(r.earned)+' تومان</p>'+
+ (r.link?'<div class="mono">'+esc(r.link)+'</div><button class="ghost" onclick="copyText(\\''+
+  esc(r.link)+'\\')">📋 کپی لینک دعوت</button>':"")+"</div>";
+ h+='<div class="card"><h2>🧾 سفارش‌های من</h2>'+
+ (data.orders.length?data.orders.map(o=>'<p class="muted"><b>'+esc(o.code)+'</b> · '+
+  esc(o.title)+' · '+fa(o.price)+' تومان · '+esc(o.status_text)+
+  (o.reject_reason?"<br>❌ "+esc(o.reject_reason):"")+
+  (o.status==="rejected"?'<br><button class="ghost" onclick="resendReceipt(\\''+o.id+
+   '\\')">ارسال رسید جدید</button>':"")+"</p>").join(""):
+  '<div class="empty">سفارشی ندارید.</div>')+"</div>";
+ h+='<div class="card"><h2>🎫 پشتیبانی</h2>'+
+ (data.support?'<p class="muted">پشتیبانی: '+esc(data.support)+"</p>":"")+
+ '<textarea id="ticketText" placeholder="پیام شما برای پشتیبانی…"></textarea>'+
+ '<button class="block" onclick="sendTicket()">ارسال تیکت</button>'+
+ data.tickets.map(t=>'<p class="muted">🎫 '+esc(t.text)+' · '+
+  (t.status==="answered"?"پاسخ داده شد":"باز")+"</p>").join("")+"</div>";
+ h+='<div class="card"><h2>❓ سؤالات متداول</h2><pre>'+esc(data.faq)+"</pre></div>";
+ h+='<div class="card"><h2>📜 قوانین</h2><pre>'+esc(data.rules)+"</pre></div>";
+ $("view").innerHTML=h;}
+// ---- payment sheet ----
+let payCtx=null;
+function openSheet(html){$("sheetBox").innerHTML=html;$("sheet").className="sheet open";}
+window.closeSheet=()=>{$("sheet").className="sheet";};
+$("sheet").addEventListener("click",e=>{if(e.target.id==="sheet")closeSheet();});
+function paySheet(title,amount,methods,extra){
+ payCtx={method:(methods[0]||{}).id||"",extra:extra||""};
+ openSheet('<h2 style="margin:0 0 8px">'+esc(title)+'</h2>'+
+ '<p class="muted">مبلغ قابل پرداخت: <b class="price">'+fa(amount)+' تومان</b></p>'+
+ (extra||"")+
+ '<div id="methods">'+methods.map(m=>'<button class="method'+
+  (m.id===payCtx.method?" sel":"")+'" data-m="'+esc(m.id)+'" onclick="pickMethod(this)">'+
+  (m.id==="card"?"💳 ":m.id==="wallet"?"👛 ":"🌐 ")+esc(m.label)+"</button>").join("")+"</div>"+
+ '<div id="cardBox"></div>'+
+ '<button class="block" id="payBtn" onclick="submitPay()">پرداخت</button>'+
+ '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');
+ pickMethod(document.querySelector(".method"));}
+window.pickMethod=el=>{if(!el)return;payCtx.method=el.dataset.m;
+ document.querySelectorAll(".method").forEach(b=>b.classList.toggle("sel",b===el));
+ $("cardBox").innerHTML=payCtx.method==="card"&&data.card?
+  '<p class="muted">مبلغ را کارت‌به‌کارت به کارت زیر واریز کنید و رسید را متنی وارد کنید. '+
+  'بعد از تأیید مدیر، تحویل خودکار انجام می‌شود.</p><div class="mono">'+
+  esc(data.card.number)+'</div><p class="muted">به نام: '+esc(data.card.holder)+'</p>'+
+  '<button class="ghost" onclick="copyText(\\''+esc(data.card.number.replace(/ /g,""))+
+  '\\')">📋 کپی شماره کارت</button>'+
+  '<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>':"";};
+async function submitPay(){
+ if(busy||!payCtx||!payCtx.method)return;busy=true;
+ const btn=$("payBtn");btn.disabled=true;btn.textContent="در حال انجام…";
+ try{
+  const body=Object.assign({},payCtx.body,{method:payCtx.method,
+   receipt_text:($("receipt")||{}).value||"",
+   discount_code:($("discount")||{}).value||"",
+   idempotency_key:payCtx.idem});
+  const r=await api(payCtx.path+"?scope="+encodeURIComponent(SCOPE),body);
+  closeSheet();
+  toast((r.message||"انجام شد.")+(r.delivery?"\\n\\n"+r.delivery:""));
+  if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
+   else window.open(r.payment_url,"_blank");}
+  await load();
+ }catch(e){toast(e.message,1);}
+ busy=false;}
+window.submitPay=submitPay;
+const idem=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+window.checkout=(offerId,renew)=>{
+ const o=data.offers.find(x=>x.id===offerId);if(!o)return;
+ payCtx={path:"buy",body:{offer_id:offerId,renew_user_id:renew||""},idem:idem()};
+ paySheet((renew?"تمدید: ":"خرید: ")+o.title,o.price,data.methods,
+  '<label>کد تخفیف (اختیاری)</label><input id="discount" placeholder="کد تخفیف">');
+ payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};payCtx.idem=idem();};
+window.chargeWallet=amt=>{
+ const amount=amt||Number(String(($("chargeAmt")||{}).value||"").replace(/[^0-9]/g,""));
+ if(!amount){toast("مبلغ شارژ را وارد کنید.",1);return;}
+ payCtx={path:"wallet/charge",body:{amount:amount},idem:idem()};
+ paySheet("شارژ کیف پول",amount,data.charge_methods);
+ payCtx.path="wallet/charge";payCtx.body={amount:amount};payCtx.idem=idem();};
+window.chargePanel=()=>{
+ const amount=Number(String(($("panelAmt")||{}).value||"").replace(/[^0-9]/g,""));
+ if(!amount){toast("مبلغ شارژ را وارد کنید.",1);return;}
+ payCtx={path:"panel/charge",body:{amount:amount},idem:idem()};
+ paySheet("شارژ کیف پول پنل",amount,data.panel_methods);
+ payCtx.path="panel/charge";payCtx.body={amount:amount};payCtx.idem=idem();};
+async function simple(path,body,after){
+ if(busy)return;busy=true;
+ try{const r=await api(path+"?scope="+encodeURIComponent(SCOPE),
+  Object.assign({idempotency_key:idem()},body||{}));
+  toast((r.message||"انجام شد.")+(r.delivery?"\\n\\n"+r.delivery:""));
+  await load();if(after)after();}
+ catch(e){toast(e.message,1);}
+ busy=false;}
+window.claimTrial=()=>simple("trial",{});
+window.panelTrial=()=>simple("panel/trial",{});
+window.createPanel=()=>simple("panel/create",
+ {node_mode:($("nodeMode")||{}).value||"master",
+  invite_code:($("inviteCode")||{}).value||""});
+window.redeemGift=()=>simple("gift",{code:($("giftCode")||{}).value||""});
+window.sendTicket=()=>simple("ticket",{text:($("ticketText")||{}).value||""});
+window.registerIp=id=>simple("sub/register-ip",
+ {sub_id:id,password:($("pw-"+id)||{}).value||""});
+window.resetIp=id=>simple("sub/reset-ip",{sub_id:id});
+window.autoRenew=(id,on)=>simple("sub/auto-renew",{sub_id:id,enabled:on});
+window.resendReceipt=id=>{
+ openSheet('<h2 style="margin:0 0 8px">ارسال رسید جدید</h2>'+
+ '<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'+
+ '<button class="block" onclick="submitResend(\\''+id+'\\')">ارسال</button>'+
+ '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+window.submitResend=async id=>{closeSheet();
+ await simple("orders/resend",{order_id:id,
+  receipt_text:($("receipt")||{}).value||""});};
+auth().catch(e=>{$("view").innerHTML='<div class="card"><div class="empty">'+
+ esc(e.message)+"</div></div>";});
+</script></body></html>""".replace("__SCOPE__", scope_json)

@@ -251,6 +251,8 @@ CONFIG_DEFAULTS = {
     "pause_message": "",
     "support_text": "",
     "delivery_footer": "",
+    "miniapp_enabled": True,
+    "miniapp_button_text": "🚀 ورود به مینی‌اپ",
 }
 
 
@@ -282,6 +284,9 @@ def normalize_bot_config(raw):
         for key in CONFIG_DEFAULTS:
             if key in raw:
                 cfg[key] = raw[key]
+    cfg["miniapp_enabled"] = bool(cfg.get("miniapp_enabled", True))
+    cfg["miniapp_button_text"] = str(
+        cfg.get("miniapp_button_text") or "🚀 ورود به مینی‌اپ")[:40]
     cfg["pay_card"] = bool(cfg["pay_card"])
     cfg["pay_wallet"] = bool(cfg["pay_wallet"])
     cfg["daily_report"] = bool(cfg["daily_report"])
@@ -2025,7 +2030,16 @@ class DnsSalesBot:
         self.present(token, chat_id, text, markup, message_id)
 
     def menu_markup(self, conn, settings, lang, user_id):
-        rows = [[btn(tr(lang, "buy"), "ds:buy")]]
+        rows = []
+        cfg = settings.get("config") or {}
+        if cfg.get("miniapp_enabled", True):
+            import miniapp as miniapp_mod
+            url = miniapp_mod.miniapp_url(self.app, conn, self.scope)
+            if url:
+                rows.append([{
+                    "text": miniapp_mod.miniapp_button_text(settings),
+                    "web_app": {"url": url}}])
+        rows.append([btn(tr(lang, "buy"), "ds:buy")])
         second = []
         if kind_allowed(conn, self.scope, "dns") and \
                 int(settings.get("trial_days") or 0) > 0:
@@ -3109,6 +3123,15 @@ class DnsSalesBot:
             rows.append([self._toggle_btn(
                 "گزارش روزانه فروش", cfg.get("daily_report"),
                 "ds:adm:tog:daily_report")])
+            lines.append("مینی‌اپ تلگرام: %s · دکمه: %s" % (
+                "روشن" if cfg.get("miniapp_enabled", True)
+                else "خاموش",
+                cfg.get("miniapp_button_text") or "🚀 ورود به مینی‌اپ"))
+            rows.append([self._toggle_btn(
+                "مینی‌اپ تلگرام", cfg.get("miniapp_enabled", True),
+                "ds:adm:tog:miniapp_enabled"),
+                btn("✏️ متن دکمه مینی‌اپ",
+                    "ds:adm:set:miniapp_button_text")])
         elif section == "pay":
             lines.append("💳 روش‌های پرداخت")
             lines.append("هر روش جدا روشن/خاموش می‌شود؛ خریدار "
@@ -3588,9 +3611,10 @@ class DnsSalesBot:
             return
         if sub == "tog" and len(parts) > 3:
             key = parts[3]
-            if key in ("pay_card", "pay_wallet", "daily_report"):
+            if key in ("pay_card", "pay_wallet", "daily_report",
+                       "miniapp_enabled"):
                 update_bot_config(conn, self.scope,
-                                  {key: not cfg.get(key)},
+                                  {key: not cfg.get(key, True)},
                                   now=self.app.now())
                 section = "pay" if key.startswith("pay_") \
                     else "sales"
@@ -3654,6 +3678,7 @@ class DnsSalesBot:
                 "banner": "لینک https عکس بنر شروع را بفرستید (برای حذف «-»):",
                 "pause_message": "متن توقف فروش را بفرستید (برای پاک‌کردن «-»):",
                 "delivery_footer": "متن پایان پیام تحویل را بفرستید (برای پاک‌کردن «-»):",
+                "miniapp_button_text": "متن دکمه مینی‌اپ را بفرستید:",
             }
             if field.startswith("panel_") and self.scope != MAIN:
                 done(None, "این تنظیم فقط در ربات اصلی است.")
@@ -4508,6 +4533,14 @@ class DnsSalesBot:
             self._save_seller(conn, key, value)
             self._log(conn, user_id, "set:" + field)
             return finish(section, "✅ ذخیره شد.")
+        if field == "miniapp_button_text":
+            value = text[:40] or "🚀 ورود به مینی‌اپ"
+            update_bot_config(conn, self.scope,
+                              {"miniapp_button_text": value},
+                              now=self.app.now())
+            self._log(conn, user_id, "set:miniapp_button_text",
+                      value)
+            return finish("sales", "✅ ذخیره شد.")
         if field in ("support_text", "pause_message",
                      "delivery_footer"):
             value = "" if text == "-" else text[:2000]
@@ -6873,7 +6906,9 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
         receipt = order["receipt_kind"] or (
             "text" if order["receipt_text"] else "—")
         rows.append(
-            '<tr><td data-label="%s"><b class="mono">%s</b>'
+            '<tr><td><input type="checkbox" name="order_ids" '
+            'value="%s" form="bulkOrders"></td>'
+            '<td data-label="%s"><b class="mono">%s</b>'
             '<span class="sub">%s</span></td>'
             '<td data-label="%s">%s<span class="sub">%s</span></td>'
             '<td data-label="%s">%s</td>'
@@ -6881,7 +6916,7 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
             '<td data-label="%s"><span class="badge %s">%s</span>'
             '%s</td>'
             '<td class="actions-cell">%s</td></tr>'
-            % ("Order" if en else "سفارش",
+            % (oid, "Order" if en else "سفارش",
                esc(order_code(order["id"])),
                esc(master.fmt_ts(order["created_at"])),
                "Buyer" if en else "خریدار",
@@ -6898,8 +6933,9 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
                    "receipt" if en else "رسید", esc(receipt))),
                master.dots_menu(actions) if actions else ""))
     table = ('<div class="table-wrap"><table class="responsive">'
-             '<thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th>'
-             '<th>%s</th><th></th></tr></thead><tbody>%s</tbody>'
+             '<thead><tr><th></th><th>%s</th><th>%s</th><th>%s</th>'
+             '<th>%s</th><th>%s</th><th></th></tr></thead>'
+             '<tbody>%s</tbody>'
              '</table></div>'
              % ("Order" if en else "سفارش",
                 "Buyer" if en else "خریدار",
@@ -6923,11 +6959,23 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
         'value="%s" placeholder="%s"></span>'
         '<select name="status">%s</select>'
         '<button class="btn ghost" type="submit">%s</button></form>'
+        '<form id="bulkOrders" method="post" action="%s">%s'
+        '<input type="hidden" name="section" value="stats">'
+        '<div style="margin:8px 0;display:flex;gap:8px;flex-wrap:wrap">'
+        '<button class="btn small" type="submit" name="action" '
+        'value="bulk_approve">✅ %s</button>'
+        '<button class="btn small danger" type="submit" '
+        'name="action" value="bulk_reject">❌ %s</button></div></form>'
         '%s</div>'
         % ("Orders" if en else "سفارش‌ها", base,
            master.icon("search"), esc(req.query.get("q") or ""),
            "Search code/buyer…" if en else "جست‌وجوی کد/خریدار…",
-           status_opts, "Search" if en else "جست‌وجو", table))
+           status_opts, "Search" if en else "جست‌وجو", base,
+           master.csrf_field(csrf),
+           "Bulk approve selected" if en else
+           "تأیید گروهی انتخاب‌شده‌ها",
+           "Bulk reject selected" if en else
+           "رد گروهی انتخاب‌شده‌ها", table))
 
 
 def _deliver_from_panel(app, conn, owner, order, delivery):
@@ -7694,13 +7742,17 @@ def _wallet_html(conn, lang, owner, base, csrf):
            "Apply" if en else "اعمال"))
 
 
-def _tickets_html(conn, lang, owner, base="", csrf=""):
+def _tickets_html(conn, lang, owner, base="", csrf="", status=""):
     en = lang == "en"
     try:
-        rows = conn.execute(
-            "SELECT * FROM sales_tickets WHERE scope=? "
-            "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END,"
-            "created_at DESC LIMIT 30", (owner,)).fetchall()
+        sql = "SELECT * FROM sales_tickets WHERE scope=?"
+        params = [owner]
+        if status in ("open", "answered"):
+            sql += " AND status=?"
+            params.append(status)
+        sql += (" ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 "
+                "END, created_at DESC LIMIT 30")
+        rows = conn.execute(sql, params).fetchall()
     except Exception:
         rows = []
     items = ""
@@ -7747,7 +7799,12 @@ def _tickets_html(conn, lang, owner, base="", csrf=""):
            "Reply here or in the bot; the buyer gets it in the "
            "bot." if en else
            "پاسخ را همین‌جا یا در ربات بدهید؛ خریدار در ربات "
-           "می‌گیرد.",
+           "می‌گیرد." + (
+               ' <a href="%s?tab=tickets">همه</a> · '
+               '<a href="%s?tab=tickets&tstatus=open">باز</a> · '
+               '<a href="%s?tab=tickets&tstatus=answered">'
+               'پاسخ‌داده‌شده</a>' % (base, base, base)
+               if base and not en else ""),
            "Username" if en else "یوزرنیم",
            "Message" if en else "پیام",
            "Status" if en else "وضعیت", items))
@@ -8020,6 +8077,10 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                                        0, 100),
                 "reminder_days": amounts or [3, 1],
                 "daily_report": bool(form.get("daily_report")),
+                "miniapp_enabled": bool(form.get("miniapp_enabled")),
+                "miniapp_button_text": (
+                    form.get("miniapp_button_text") or
+                    "🚀 ورود به مینی‌اپ")[:40],
             }, now=app.now())
             conn.commit()
             fresh = master.get_reseller(conn, scope)
@@ -8045,6 +8106,10 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             "pending_limit": _fint(form, "pending_limit", 0, 0, 100),
             "reminder_days": amounts or [3, 1],
             "daily_report": bool(form.get("daily_report")),
+            "miniapp_enabled": bool(form.get("miniapp_enabled")),
+            "miniapp_button_text": (
+                form.get("miniapp_button_text") or
+                "🚀 ورود به مینی‌اپ")[:40],
         }, now=app.now())
         log_admin(conn, scope, actor, "sales_settings",
                   now=app.now())
@@ -8336,7 +8401,60 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             return back("admins")
         return back("admins")
 
+    if section == "plans":
+        percent = _fint(form, "bulk_percent", 0, -90, 500)
+        if percent:
+            sql = ("UPDATE sales_offers SET price=MAX(0, "
+                   "CAST(price*(100+?)/100 AS INTEGER)),updated_at=? "
+                   "WHERE owner=? AND kind='dns'")
+            params = [percent, app.now(), scope]
+            if form.get("bulk_enabled_only"):
+                sql += " AND enabled=1"
+            cur = conn.execute(sql, params)
+            log_admin(conn, scope, actor, "bulk_price",
+                      "%d%% x%d" % (percent, cur.rowcount),
+                      now=app.now())
+            conn.commit()
+            return back("plans", note="قیمت %d پلن به‌روز شد." %
+                        cur.rowcount)
+        return back("plans", err="درصد تغییر قیمت را وارد کنید.")
+
     if section == "stats":
+        if action in ("bulk_approve", "bulk_reject"):
+            ids = [i for i in (getattr(req, "form_multi", {}) or {})
+                   .get("order_ids", []) if i][:50]
+            done = failed = 0
+            for oid in ids:
+                order = get_order(conn, oid)
+                if order is None or order["owner"] != scope or \
+                        order["status"] != "pending":
+                    failed += 1
+                    continue
+                if action == "bulk_reject":
+                    if reject_order(conn, oid, "panel", "other",
+                                    now=app.now()):
+                        done += 1
+                    else:
+                        failed += 1
+                    continue
+                try:
+                    order, delivery = approve_order(
+                        app, conn, oid, "panel", lang="fa")
+                except ProvisionError:
+                    conn.rollback()
+                    failed += 1
+                    continue
+                conn.commit()
+                _deliver_from_panel(app, conn, scope, order,
+                                    delivery)
+                conn.commit()
+                done += 1
+            log_admin(conn, scope, actor, action,
+                      "%d ok %d failed" % (done, failed),
+                      now=app.now())
+            conn.commit()
+            return back("stats", note="انجام شد: %d · ناموفق: %d" %
+                        (done, failed))
         if action == "report_now":
             sent = send_daily_report(
                 app, conn, scope,
@@ -8446,6 +8564,99 @@ def _legacy_sales_post(app, req, conn, scope, base, reseller=None):
     return _handle_sales_section_post(app, req, conn, scope, base,
                                       reseller)
 
+
+
+def _dashboard_html(app, conn, lang, scope):
+    """14-day sales/user chart + finance breakdown (web panel).
+
+    Pure inline bars (no JS library): revenue per day, approved
+    orders and new buyers, plus revenue split by kind and payment
+    method. Scoped to this seller only.
+    """
+    en = lang == "en"
+    now = app.now()
+    day = 86400
+    start = now - 13 * day
+    rows = []
+    max_rev = 1
+    for i in range(14):
+        lo = start + i * day
+        hi = lo + day
+        r = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(price),0) AS rev "
+            "FROM sales_orders WHERE owner=? AND status='approved' "
+            "AND created_at>=? AND created_at<?",
+            (scope, lo, hi)).fetchone()
+        users = conn.execute(
+            "SELECT COUNT(*) AS c FROM sales_bot_users WHERE "
+            "scope=? AND first_seen_at>=? AND first_seen_at<?",
+            (scope, lo, hi)).fetchone()["c"]
+        rows.append((lo, r["n"] or 0, r["rev"] or 0, users))
+        max_rev = max(max_rev, r["rev"] or 0)
+    bars = "".join(
+        '<div style="flex:1;text-align:center;min-width:0">'
+        '<div title="%s · %s" style="height:%dpx;background:'
+        'linear-gradient(180deg,#00e5ff,#00e5a0);border-radius:4px '
+        '4px 0 0;margin:0 2px"></div>'
+        '<div class="muted" style="font-size:10px">%s</div></div>' % (
+            esc(master.fmt_ts(lo)), esc(fmt_price(rev, lang)),
+            max(3, int(90 * rev / max_rev)),
+            esc(master.fmt_ts(lo)[5:10]))
+        for lo, _n, rev, _u in rows)
+    total_rev = sum(r[2] for r in rows)
+    total_orders = sum(r[1] for r in rows)
+    total_users = sum(r[3] for r in rows)
+    kind_rows = "".join(
+        '<tr><td>%s</td><td>%d</td><td>%s</td></tr>' % (
+            esc({"dns": "اشتراک DNS", "reseller": "پنل نمایندگی",
+                 "wallet": "شارژ کیف پول",
+                 "panel_wallet": "شارژ کیف پول پنل"}.get(
+                     r["kind"], r["kind"]) if not en else r["kind"]),
+            r["n"], esc(fmt_price(r["rev"], lang)))
+        for r in conn.execute(
+            "SELECT kind,COUNT(*) AS n,COALESCE(SUM(price),0) AS rev "
+            "FROM sales_orders WHERE owner=? AND status='approved' "
+            "GROUP BY kind ORDER BY rev DESC", (scope,)).fetchall())
+    method_rows = "".join(
+        '<tr><td dir="ltr">%s</td><td>%d</td><td>%s</td></tr>' % (
+            esc(r["payment_method"] or "—"), r["n"],
+            esc(fmt_price(r["rev"], lang)))
+        for r in conn.execute(
+            "SELECT payment_method,COUNT(*) AS n,"
+            "COALESCE(SUM(price),0) AS rev FROM sales_orders WHERE "
+            "owner=? AND status='approved' GROUP BY payment_method "
+            "ORDER BY rev DESC", (scope,)).fetchall())
+    pending = conn.execute(
+        "SELECT COUNT(*) AS c,COALESCE(SUM(price),0) AS rev FROM "
+        "sales_orders WHERE owner=? AND status='pending'",
+        (scope,)).fetchone()
+    open_tickets = conn.execute(
+        "SELECT COUNT(*) AS c FROM sales_tickets WHERE scope=? AND "
+        "status='open'", (scope,)).fetchone()["c"]
+    return (
+        '<div class="card"><h2>%s</h2>'
+        '<p class="muted small">%s: <b>%s</b> · %s: %d · %s: %d · '
+        '%s: %d (%s) · %s: %d</p>'
+        '<div style="display:flex;align-items:flex-end;gap:2px;'
+        'padding-top:8px">%s</div></div>'
+        '<div class="card"><h2>%s</h2><div class="grid2">'
+        '<div><h3>%s</h3><table class="tbl">%s</table></div>'
+        '<div><h3>%s</h3><table class="tbl">%s</table></div>'
+        '</div></div>' % (
+            "Sales dashboard (14 days)" if en else
+            "داشبورد فروش (۱۴ روز اخیر)",
+            "Revenue" if en else "درآمد", esc(fmt_price(total_rev, lang)),
+            "Approved orders" if en else "سفارش تأییدشده", total_orders,
+            "New buyers" if en else "خریدار تازه", total_users,
+            "Pending" if en else "در انتظار تأیید", pending["c"],
+            esc(fmt_price(pending["rev"], lang)),
+            "Open tickets" if en else "تیکت باز", open_tickets,
+            bars,
+            "Finance report" if en else "گزارش مالی",
+            "By product" if en else "بر اساس محصول",
+            kind_rows or '<tr><td class="muted">—</td></tr>',
+            "By payment method" if en else "بر اساس روش پرداخت",
+            method_rows or '<tr><td class="muted">—</td></tr>'))
 
 
 def _render_sales_page(app, req, conn, scope, base, reseller=None):
@@ -8613,6 +8824,23 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                         L("گزارش روزانه فروش",
                           "Daily sales report"),
                         cfg.get("daily_report"))
+        inner += _check(
+            "miniapp_enabled",
+            L("مینی‌اپ تلگرام فعال باشد",
+              "Telegram Mini App enabled"),
+            cfg.get("miniapp_enabled", True))
+        inner += _field(
+            L("متن دکمه مینی‌اپ", "Mini App button text"),
+            "miniapp_button_text",
+            cfg.get("miniapp_button_text") or "🚀 ورود به مینی‌اپ",
+            kind="text")
+        import miniapp as miniapp_mod
+        _mini_url = miniapp_mod.miniapp_url(app, conn, scope)
+        if _mini_url:
+            inner += ('<p class="muted small">%s: '
+                      '<span dir="ltr">%s</span></p>' % (
+                          L("آدرس مینی‌اپ", "Mini App URL"),
+                          esc(_mini_url)))
         body += _section_card(
             L("فروش و حالت فروش", "Sales & sell mode"), base, csrf,
             "sales", inner, en)
@@ -8678,6 +8906,20 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
 
     elif tab == "plans":
         body += _offers_html(conn, lang, scope, base, csrf)
+        body += _section_card(
+            L("تغییر گروهی قیمت پلن‌ها", "Bulk plan price change"),
+            base, csrf, "plans",
+            '<p class="muted small">%s</p><div class="grid2">%s%s</div>' % (
+                L("درصد مثبت یعنی گران‌تر، منفی یعنی ارزان‌تر؛ فقط "
+                  "پلن‌های اشتراک همین ربات تغییر می‌کنند.",
+                  "Positive percent raises prices, negative lowers; "
+                  "only this bot's DNS plans change."),
+                _field(L("درصد تغییر قیمت", "Price change percent"),
+                       "bulk_percent", 0,
+                       attrs='min="-90" max="500"'),
+                _check("bulk_enabled_only",
+                       L("فقط پلن‌های فعال", "Enabled plans only"),
+                       True)), en)
 
     elif tab == "panel" and scope == MAIN:
         cap = int(settings["panel_sales_cap"] or 0)
@@ -8783,7 +9025,8 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                      items or '<tr><td class="muted">—</td></tr>'))
 
     elif tab == "tickets":
-        body += _tickets_html(conn, lang, scope, base, csrf)
+        body += _tickets_html(conn, lang, scope, base, csrf,
+                              status=req.query.get("tstatus") or "")
 
     elif tab == "texts":
         inner = ""
@@ -8923,6 +9166,7 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                      items or '<tr><td class="muted">—</td></tr>'))
 
     elif tab == "stats":
+        body += _dashboard_html(app, conn, lang, scope)
         now = app.now()
         rows_html = ""
         for label, since in ((L("۲۴ ساعت", "24 hours"),
@@ -8979,6 +9223,16 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                 (scope,)).fetchall()
         items = ""
         for row in buyers:
+            _uid = row["telegram_user_id"]
+            _subs = conn.execute(
+                "SELECT COUNT(*) AS c FROM node_users WHERE "
+                "telegram_user_id=? AND reseller_id=?",
+                (_uid, "" if scope == MAIN else scope)).fetchone()["c"]
+            _ord = conn.execute(
+                "SELECT COUNT(*) AS c,COALESCE(SUM(price),0) AS rev "
+                "FROM sales_orders WHERE owner=? AND "
+                "telegram_user_id=? AND status='approved'",
+                (scope, _uid)).fetchone()
             items += (
                 '<tr><td dir="ltr">%s</td><td>%s</td><td>%s</td>'
                 '<td>%s</td><td>'
@@ -8993,7 +9247,12 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                         if row["username"] else "—"),
                     esc(fmt_price(row["balance"], lang)),
                     esc(L("بن شده", "banned") if row["blocked"]
-                        else L("فعال", "active")),
+                        else L("فعال", "active")) +
+                    ('<span class="sub">%s: %d · %s: %d · %s: %s</span>'
+                     % (L("اشتراک", "Subs"), _subs,
+                        L("خرید", "Orders"), _ord["c"],
+                        L("خرج‌کرده", "Spent"),
+                        esc(fmt_price(_ord["rev"], lang)))),
                     base, master.csrf_field(csrf),
                     esc(row["telegram_user_id"]),
                     "" if row["blocked"] else "danger",

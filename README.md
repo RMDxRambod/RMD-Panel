@@ -215,6 +215,8 @@ flowchart TB
 - Per-reseller Telegram bot for their own users.
 - Card-to-card only, receipt upload, manual approval, order codes, rejection reasons, re-upload, trials, renewals, expiry reminders, FAQ, rules acceptance.
 - No buyer name or phone number is collected. Webhooks register themselves — no manual cron.
+- **Telegram Mini App** (Persian, mobile-first, black/neon) in both bots: server status (online/offline), buy/renew gaming DNS, free trial, my subscriptions (link, IP registration), buyer wallet + charge, discount/gift codes, referral, support tickets, rules & FAQ; the main bot's Mini App also sells the Pay-as-you-go panel and charges its panel wallet, while reseller Mini Apps can never sell panels (enforced server-side). Login is validated server-side from Telegram initData; enable/disable and button text are configurable in the bot web panel and in-bot admin.
+- Bot web panel: 14-day sales dashboard with chart, finance report by product/payment method, bulk order approve/reject, bulk plan price change, ticket filter and buyer summary.
 
 ### Subscription page
 - Status, plan, expiry, quota ring, DNS addresses with copy buttons, current/registered IPs.

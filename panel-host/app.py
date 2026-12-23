@@ -1452,6 +1452,24 @@ CREATE TABLE IF NOT EXISTS sales_admin_log (
 );
 CREATE INDEX IF NOT EXISTS idx_sales_admin_log_scope
     ON sales_admin_log(scope, created_at);
+CREATE TABLE IF NOT EXISTS miniapp_sessions (
+    token_hash TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    telegram_user_id TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    csrf_hash TEXT NOT NULL,
+    init_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS miniapp_idempotency (
+    scope TEXT NOT NULL,
+    telegram_user_id TEXT NOT NULL,
+    idem_key TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(scope, telegram_user_id, idem_key)
+);
 CREATE TABLE IF NOT EXISTS sales_scheduled_broadcasts (
     id TEXT PRIMARY KEY,
     scope TEXT NOT NULL,
@@ -4637,7 +4655,7 @@ class Request:
 
 
 def respond(req, status, body, content_type="text/html; charset=utf-8",
-            extra_headers=None, embeddable=False):
+            extra_headers=None, embeddable=False, telegram=False):
     # embeddable=True only for same-origin theme preview iframes.
     headers = [("Content-Type", content_type),
                ("Content-Length", str(len(body))),
@@ -4646,12 +4664,14 @@ def respond(req, status, body, content_type="text/html; charset=utf-8",
                ("X-Frame-Options",
                 "SAMEORIGIN" if embeddable else "DENY"),
                ("Content-Security-Policy",
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "default-src 'self'; script-src 'self' 'unsafe-inline'%s; "
                 "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
                 "font-src 'self'; connect-src 'self'; "
                 "frame-ancestors %s; base-uri 'none'; "
                 "form-action 'self'"
-                % ("'self'" if embeddable else "'none'")),
+                % (" https://telegram.org" if telegram else "",
+                   "'self' https://web.telegram.org" if telegram
+                   else "'self'" if embeddable else "'none'")),
                ("Permissions-Policy",
                 "camera=(), microphone=(), geolocation=()")]
     if not extra_headers or not any(
@@ -14850,6 +14870,27 @@ def wrong_host_page(app, req, conn, for_reseller):
     return respond(req, 403, page(req, title, body))
 
 
+def _miniapp_route(app, req, conn):
+    """Telegram Mini App page + API, or None when not a miniapp path.
+
+    Scope comes from the path (page) or ?scope=/body (API) and is
+    always re-validated against that bot's token server-side.
+    """
+    path = req.path
+    if path != "/miniapp" and not path.startswith("/miniapp/"):
+        return None
+    import miniapp as miniapp_mod
+    if path.startswith("/miniapp/api/"):
+        action = path[len("/miniapp/api/"):]
+        scope = req.query.get("scope") or ""
+        if not scope and isinstance(req.json_body, dict):
+            scope = str(req.json_body.get("scope") or "")
+        return miniapp_mod.handle_miniapp(
+            app, req, conn, scope or "main", action=action)
+    scope = path[len("/miniapp"):].strip("/") or "main"
+    return miniapp_mod.handle_miniapp(app, req, conn, scope)
+
+
 def dispatch(app, req):
     conn = app.db()
     try:
@@ -14887,6 +14928,8 @@ def dispatch(app, req):
                     or path.startswith("/reseller/")
                     or path.startswith("/assets/")
                     or path.startswith("/pay/callback/")
+                    or path == "/miniapp"
+                    or path.startswith("/miniapp/")
                     or re.match(r"^/lang/(en|fa)$", path)):
                 return json_respond(req, 404,
                                     {"status": "not_found"})
@@ -14929,10 +14972,16 @@ def dispatch(app, req):
             if path == "/status" and method == "GET":
                 return public_server_status_page(
                     app, req, conn, host_reseller["id"])
+            mini = _miniapp_route(app, req, conn)
+            if mini is not None:
+                return mini
             if path in ("/assets/vazirmatn-var.woff2",) \
                     and method == "GET":
                 return handle_font(app, req)
             return json_respond(req, 404, {"status": "not_found"})
+        mini = _miniapp_route(app, req, conn)
+        if mini is not None:
+            return mini
         match = re.match(r"^/sub/([A-Za-z0-9_-]+)$", path)
         if match and method == "GET":
             return handle_subscription(app, req, conn, match.group(1))
