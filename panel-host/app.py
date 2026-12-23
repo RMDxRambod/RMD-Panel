@@ -4635,7 +4635,7 @@ def page(req, title, body, authed=False, csrf=""):
             ("appearance", "appearance", t(lang, "appearance")),
             ("update", "update", "Update" if en else "آپدیت"),
             ("advanced", "api",
-             "API & advanced" if en else "API و پیشرفته")))
+             "Advanced" if en else "پیشرفته")))
     links = (
         side_section("Main menu" if en else "منوی اصلی")
         + side_link("/admin/dashboard", "dashboard",
@@ -4728,7 +4728,7 @@ def settings_tabs(lang, active):
               "appearance": t(lang, "appearance"),
               "update": "Update" if lang == "en" else "آپدیت",
               "advanced": "API & advanced" if lang == "en"
-              else "API و پیشرفته"}
+              else "پیشرفته"}
     return ('<div class="page-head"><div><h1>%s</h1>'
             '<div class="sub">%s</div></div></div>'
             % (esc(labels.get(active, t(lang, "settings"))),
@@ -8345,7 +8345,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.17"
+PANEL_VERSION = "1.0.18"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -13180,17 +13180,20 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         if user["node_id"] else None
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
     dns_items = []
-    if gateway and gateway["domain"]:
-        dns_items.append(gateway["domain"])
     if gateway and gateway["server_ip"]:
         dns_items.append(gateway["server_ip"])
-    dns_items = list(dict.fromkeys(dns_items)) or ["—"]
+    if gateway and gateway["domain"]:
+        dns_items.append(gateway["domain"])
+    dns_items = list(dict.fromkeys(dns_items))
+    primary = dns_items[0] if dns_items else "—"
+    secondary = dns_items[1] if len(dns_items) > 1 else "1.1.1.1"
     dns_rows = "".join(
-        '<div class="dns-row"><code dir="ltr">%s</code>'
+        '<div class="dns-row"><span>%s</span><code dir="ltr">%s</code>'
         '<button class="copy" type="button" data-copy="%s">%s</button>'
-        '</div>' % (esc(item), esc(item),
+        '</div>' % (label, esc(item), esc(item),
                     "Copy" if en else "کپی")
-        for item in dns_items)
+        for label, item in (("Primary", primary),
+                            ("Secondary", secondary)))
     logo = ""
     if reseller and reseller["sub_logo_data"]:
         logo = '<img src="%s" alt="">' % esc(reseller["sub_logo_data"])
@@ -13248,8 +13251,12 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
            esc(req.ip or "—"),
            register_ip_form_html(req, sub_token or "sample", req.ip,
                                  reg_message, reg_ok, user=user)))
-    dns_card = ('<div class="card" id="dns"><h2>%s</h2>%s</div>'
-                % ("DNS servers" if en else "سرورهای DNS", dns_rows))
+    games = "".join('<span class="pill">%s</span> ' % esc(fa if not en else en_name)
+                    for _k, en_name, fa in PLAN_POLICY_CATALOG)
+    dns_card = ('<div class="card" id="dns"><h2>%s</h2>%s'
+                '<h2 style="margin-top:14px">%s</h2><p>%s</p></div>'
+                % ("DNS servers" if en else "سرورهای DNS", dns_rows,
+                   "Active games" if en else "بازی‌های فعال", games))
     clock_card = ""
     if style["family"] == "clock":
         clock_card = ('<div class="card"><div class="clock" '
@@ -13604,6 +13611,20 @@ def _reg_password_note(app, conn, user, lang, action_url=""):
             'formaction="%s" formnovalidate>%s</button>'
             % (esc(action_url),
                "New password" if en else "ساخت رمز تازه"))
+    _node = get_logical_node(conn, user["node_id"]) if user["node_id"] else None
+    _gw = get_gateway(conn, _node["gateway_id"]) if _node else None
+    _primary = ((_gw["server_ip"] or _gw["domain"]) if _gw else "") or "—"
+    _dns_html = (
+        '<label style="margin-top:10px">Primary DNS</label>'
+        '<div class="grid2" style="align-items:end">'
+        '<input type="text" readonly dir="ltr" value="%s">'
+        '<div><button class="btn ghost small" type="button" data-copy="%s">%s</button></div></div>'
+        '<label style="margin-top:10px">Secondary DNS</label>'
+        '<div class="grid2" style="align-items:end">'
+        '<input type="text" readonly dir="ltr" value="1.1.1.1">'
+        '<div><button class="btn ghost small" type="button" data-copy="1.1.1.1">%s</button></div></div>'
+        % (esc(_primary), esc(_primary), "Copy" if en else "کپی",
+           "Copy" if en else "کپی"))
     return (
         '<div class="card delivery-card" style="margin:12px 0;padding:14px">'
         '<b>%s</b>'
@@ -13618,7 +13639,7 @@ def _reg_password_note(app, conn, user, lang, action_url=""):
         '<input type="text" readonly dir="ltr" value="%s">'
         '<div><button class="btn ghost small" type="button" '
         'data-copy="%s">%s</button></div></div>'
-        '<p class="muted small">%s</p></div>'
+        '<p class="muted small">%s</p>%s</div>'
         % ("Subscription delivery" if en else "تحویل اشتراک به کاربر",
            "IP registration password" if en else "رمز ثبت IP",
            esc(password), esc(password),
@@ -13631,7 +13652,7 @@ def _reg_password_note(app, conn, user, lang, action_url=""):
            "invalidates the old one." if en else
            "هر دو را به کاربر بدهید؛ لینک را باز می‌کند، این رمز را "
            "وارد می‌کند و «ثبت IP من» را می‌زند. ساخت رمز تازه، رمز "
-           "قبلی را باطل می‌کند."))
+           "قبلی را باطل می‌کند.", _dns_html))
 
 
 def register_ip_form_html(req, token, current_ip, message="",
@@ -13740,7 +13761,7 @@ def subscription_values(conn, user, reseller, req):
         if user["expires_at"] else "—",
         "subscription_url": "",
         "configs": "\n".join(configs),
-        "dns_servers": dns,
+        "dns_servers": (dns + "\n1.1.1.1") if dns else "1.1.1.1",
         "registered_ip": ", ".join(
             parse_registered_ips(user["registered_ip"])) or "—",
         "registration_password": "",
