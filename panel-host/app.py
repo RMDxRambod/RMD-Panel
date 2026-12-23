@@ -4546,7 +4546,8 @@ def page(req, title, body, authed=False, csrf=""):
         '<main>%s</main></div></div>%s%s</body></html>'
         % (t(lang, "master_panel"),
            "Platform" if lang == "en" else "پلتفرم", links,
-           "Online" if lang == "en" else "آنلاین",
+           ("Online · v" if lang == "en" else "آنلاین · نسخه ")
+           + PANEL_VERSION,
            icon("search"), search_ph, search_ph, lang_switch,
            esc(username[:1].upper()), esc(username),
            t(lang, "master_panel"),
@@ -8153,7 +8154,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.3"
+PANEL_VERSION = "1.0.4"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",

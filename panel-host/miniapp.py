@@ -88,11 +88,11 @@ def miniapp_url(app, conn, scope):
         base = str(base).rstrip("/")
         if not base.startswith("https://"):
             return ""
-        return base + "/miniapp"
+        return base + "/miniapp?v=" + master.PANEL_VERSION
     domain = master.reseller_domain(app, conn)
     if not domain:
         return ""
-    return "https://%s/miniapp/%s" % (domain, scope)
+    return "https://%s/miniapp/%s?v=%s" % (domain, scope, master.PANEL_VERSION)
 
 
 def validate_init_data(init_data, bot_token, now=None):
@@ -1213,7 +1213,7 @@ async function fetchJson(url,opt){
  const ctl=("AbortController" in window)?new AbortController():null;
  const timer=ctl?setTimeout(()=>ctl.abort(),15000):null;
  try{
-  const r=await fetch(url,Object.assign({},opt,ctl?{signal:ctl.signal}:{}));
+  const r=await fetch(url,Object.assign({cache:"no-store"},opt,ctl?{signal:ctl.signal}:{}));
   const j=await r.json().catch(()=>({}));
   if(!r.ok){const e=new Error(j.error||"خطا رخ داد.");e.status=r.status;throw e;}
   return j;
@@ -1556,7 +1556,7 @@ async function simple(path,body,after){
  busy=false;}
 window.chargePanelAmt=amt=>{const i=$("panelAmt");if(i)i.value=amt;chargePanel();};
 window.copyPanelInfo=()=>{const p=data.panel&&data.panel.panel;if(!p)return;
- copyText("نام پنل: "+p.username+"\nآدرس ورود: "+p.login_url+"\nنام کاربری: "+p.username);};
+ copyText("نام پنل: "+p.username+"\\nآدرس ورود: "+p.login_url+"\\nنام کاربری: "+p.username);};
 window.claimTrial=()=>simple("trial",{});
 window.panelTrial=()=>simple("panel/trial",{});
 window.createPanel=()=>simple("panel/create",{});
@@ -1586,5 +1586,7 @@ window.resendReceipt=id=>{
 window.submitResend=async id=>{closeSheet();
  await simple("orders/resend",{order_id:id,
   receipt_text:($("receipt")||{}).value||""});};
+window.addEventListener("error",e=>{if(!data)showError("خطای بارگذاری مینی‌اپ؛ دوباره تلاش کنید.");});
+setTimeout(()=>{if(!data)showError("ورود طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید.");},25000);
 auth().catch(e=>showError(e.message));
 </script></body></html>""".replace("__SCOPE__", scope_json)

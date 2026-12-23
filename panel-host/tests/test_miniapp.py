@@ -140,7 +140,7 @@ class MiniAppTest(unittest.TestCase):
                    for b in row]
         web = [b for b in buttons if b.get("web_app")]
         self.assertTrue(web)
-        self.assertTrue(web[0]["web_app"]["url"].endswith("/miniapp"))
+        self.assertIn("/miniapp?v=", web[0]["web_app"]["url"])
         self.assertIn("مینی‌اپ", web[0]["text"])
 
     # purchase flows ----------------------------------------------------
