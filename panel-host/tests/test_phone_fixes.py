@@ -71,6 +71,14 @@ class PhoneFixesTest(MiniAppTest):
         self.assertNotIn("tab=tools\">تنظیم", page["body"])
         self.assertIn("tab=sales\">تنظیم", page["body"])
         self.assertIn("tree-settings", page["body"])
+        # Categories live inside the hamburger/sidebar drawer,
+        # not stacked on the page itself.
+        aside = page["body"].split('<aside class="sidebar">')[1] \
+            .split("</aside>")[0]
+        self.assertIn("sales-tree", aside)
+        self.assertIn("مدیریت", aside)
+        main = page["body"].split("<main>")[1]
+        self.assertNotIn("sales-tree", main)
         for label in ("مدیریت", "پیکربندی", "تنظیمات",
                       "متن‌های ربات", "چیدمان کیبورد",
                       "منوی سفارشی", "چیدمان حساب",

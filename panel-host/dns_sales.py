@@ -11809,7 +11809,7 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
               esc(settings["bot_username"] or "—")),
     ]
     body += '<div class="stats">%s</div>' % "".join(stat_items)
-    body += _sales_tabs(lang, base, tab, scope, sub)
+    req.sidebar_extra = _sales_tabs(lang, base, tab, scope, sub)
 
     if tab == "readiness":
         bot = DnsSalesBot(app, scope,

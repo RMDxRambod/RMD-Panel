@@ -3839,7 +3839,7 @@ p{margin:6px 0}.muted{color:var(--muted)}.small{font-size:13px;line-height:1.85}
 .mono{direction:ltr;unicode-bidi:isolate;font-family:ui-monospace,'Cascadia Mono',Consolas,'Vazirmatn',monospace;word-break:break-all;font-size:12.5px}
 /* ---- clean shell: narrow sidebar + simple topbar ---- */
 .shell{display:flex;min-height:100vh}
-.sidebar{position:sticky;top:0;height:100vh;width:224px;flex:0 0 224px;display:flex;flex-direction:column;padding:18px 14px;border-inline-end:1px solid var(--line);background:rgba(9,11,13,.96);z-index:30}
+.sidebar{position:sticky;top:0;height:100vh;overflow-y:auto;width:224px;flex:0 0 224px;display:flex;flex-direction:column;padding:18px 14px;border-inline-end:1px solid var(--line);background:rgba(9,11,13,.96);z-index:30}
 .side-brand{display:flex;align-items:center;gap:10px;padding:2px 8px 18px;color:#fff}
 .side-brand img{width:38px;height:38px;object-fit:cover;object-position:left center;border-radius:10px}
 .side-brand .name{font-weight:850;font-size:14.5px;line-height:1.35;letter-spacing:.4px}
@@ -4144,7 +4144,9 @@ details:not([open])>.menu{display:none}
 .sales-sub a{padding:6px 13px;border-radius:999px;color:var(--muted);font-size:13px;font-weight:650;border:1px solid var(--line)}
 .sales-sub a:hover{color:#fff;text-decoration:none}
 .sales-sub a.active{color:var(--neon);border-color:color-mix(in srgb,var(--neon) 45%,transparent)}
-.sales-tree{display:flex;flex-direction:column;gap:2px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px;margin:0 0 18px}
+.sales-tree{display:flex;flex-direction:column;gap:2px;margin:14px 0 6px;padding-top:12px;border-top:1px solid var(--line)}
+.sidebar .sales-tree a{font-size:13.5px;padding:8px 12px}
+.sidebar .sales-tree summary{font-size:13.5px}
 .sales-tree .tree-group{color:var(--faint);font-size:11.5px;font-weight:700;margin:10px 10px 4px}
 .sales-tree a{display:block;padding:9px 12px;border-radius:10px;color:var(--muted);font-weight:650}
 .sales-tree a:hover{color:#fff;text-decoration:none;background:rgba(255,255,255,.04)}
@@ -4526,7 +4528,7 @@ def page(req, title, body, authed=False, csrf=""):
         '<span><span class="name">RMD PANEL</span><br>'
         '<span class="sub">%s</span></span></a>'
         '<div class="side-group">%s</div>'
-        '<nav class="side-nav">%s</nav>'
+        '<nav class="side-nav">%s</nav>%s'
         '<div class="side-foot"><span class="status-dot ok"></span>%s</div>'
         '</aside>'
         '<div class="main-wrap">'
@@ -4546,6 +4548,7 @@ def page(req, title, body, authed=False, csrf=""):
         '<main>%s</main></div></div>%s%s</body></html>'
         % (t(lang, "master_panel"),
            "Platform" if lang == "en" else "پلتفرم", links,
+           getattr(req, "sidebar_extra", ""),
            ("Online · v" if lang == "en" else "آنلاین · نسخه ")
            + PANEL_VERSION,
            icon("search"), search_ph, search_ph, lang_switch,
@@ -8154,7 +8157,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.4"
+PANEL_VERSION = "1.0.5"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -10796,7 +10799,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<span><span class="name">%s</span><br>'
         '<span class="sub">%s</span></span></a>'
         '<div class="side-group">%s</div>'
-        '<nav class="side-nav">%s</nav>'
+        '<nav class="side-nav">%s</nav>%s'
         '<div class="side-foot"><span class="status-dot ok"></span>%s'
         '</div></aside>'
         '<div class="main-wrap"><div class="topbar">'
@@ -10813,7 +10816,8 @@ def reseller_page(req, reseller, title, body, csrf=""):
         % (lang, direction, esc(title), esc(brand), neon, CSS,
            esc(brand), "Reseller panel" if en else "پنل نمایندگی",
            "Platform" if en else "پلتفرم",
-           links, "Online" if en else "آنلاین", lang_switch,
+           links, getattr(req, "sidebar_extra", ""),
+           "Online" if en else "آنلاین", lang_switch,
            esc((reseller["username"] or "R")[:1].upper()),
            esc(reseller["username"]),
            "Reseller" if en else "نماینده",
