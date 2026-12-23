@@ -333,7 +333,7 @@ sudo bash install-rmd-panel.sh --ip
 ```
 
 The panel comes up over HTTP at `http://<server-IP>:<panel-port>` (the
-installer prints the exact address). The Telegram mini-app, bot webhooks
+installer prints the full address, `admin` username and password in a clear box; re-show them anytime with `sudo bash install-rmd-panel.sh --show-info`). The Telegram mini-app, bot webhooks
 and an HTTPS certificate need a real domain; you can attach one later by
 re-running the installer with `--domain`.
 

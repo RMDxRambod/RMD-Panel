@@ -13,6 +13,12 @@ sudo bash install-rmd-panel.sh --ip   # no domain: HTTP on server IP
 sudo bash install-rmd-panel.sh --domain panel.<your-real-domain>
 ```
 
+در پایان نصب، آدرس کامل پنل، نام کاربری `admin` و رمز داخل یک باکس واضح چاپ می‌شود. برای دیدن دوبارهٔ همان اطلاعات:
+
+```bash
+sudo bash install-rmd-panel.sh --show-info
+```
+
 ## نصب پنل روی هاست
 
 ۱. فایل زیر را از همین صفحه دانلود کنید:

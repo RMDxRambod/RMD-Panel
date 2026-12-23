@@ -74,6 +74,42 @@ class InstallerStaticTest(unittest.TestCase):
             self.assertNotEqual(resp.returncode, 0, args)
             self.assertIn("گزینهٔ ناشناخته", resp.stderr, args)
 
+    def test_final_access_box_and_show_info(self):
+        # The operator must not hunt through journalctl for the login:
+        # install/update ends with a clear box (full URL incl. hidden
+        # path, admin username, password) and --show-info re-prints it.
+        for needle in ("--show-info", "print_access_box", "wait_admin_path",
+                       "اطلاعات ورود پنل", "آدرس کامل پنل", "نام کاربری",
+                       "رمز عبور", "دیدن دوباره"):
+            self.assertIn(needle, self.text, needle)
+        self.assertIn('print_access_box "http" "${PUBLIC_IP', self.text)
+        self.assertIn('print_access_box "https" "${DOMAIN}"', self.text)
+        # IP mode must print the real server IP, never a bind address.
+        self.assertNotIn('print_access_box "http" "0.0.0.0"', self.text)
+        self.assertNotIn('print_access_box "http" "127.0.0.1"', self.text)
+
+    def test_access_box_renders_full_credentials(self):
+        match = re.search(
+            r"(print_access_box\(\) \{.*?\n\})\n", self.text, re.S)
+        self.assertIsNotNone(match, "print_access_box not found")
+        script = (
+            "info() { printf '%s\\n' \"$*\"; }\n"
+            "warn() { printf '%s\\n' \"$*\" >&2; }\n"
+            + match.group(1) + "\n"
+            "print_access_box http 203.0.113.8 44077 "
+            "0123456789abcdef admin s3cret-pass\n")
+        resp = subprocess.run(["bash", "-c", script],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(resp.returncode, 0, resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn(
+            "http://203.0.113.8:44077/0123456789abcdef/dash/", out)
+        self.assertIn("admin", out)
+        self.assertIn("s3cret-pass", out)
+        self.assertIn("--show-info", out)
+        self.assertNotIn("0.0.0.0", out)
+        self.assertNotIn("localhost", out)
+
 
 @unittest.skipUnless(
     os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0

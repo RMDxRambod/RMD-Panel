@@ -52,6 +52,7 @@ DOMAIN="${RMD_DOMAIN:-}"
 IP_MODE="${RMD_IP:-0}"
 ADMIN_EMAIL="${RMD_ADMIN_EMAIL:-}"
 DRY_RUN="${RMD_DRY_RUN:-0}"
+SHOW_INFO=0
 RELEASE_SHA256=""
 
 TMP_BIN=""
@@ -93,6 +94,8 @@ RMD PANEL — نصب‌کنندهٔ پنل واحد (اوبونتو/دبیان،
   --email <ایمیل>         ایمیل اختیاری برای گواهی Let's Encrypt
   --dry-run               فقط بررسی کن (سیستم، دامنه و آماده‌بودن نسخهٔ
                           انتشار)؛ چیزی دانلود یا نصب نمی‌شود
+  --show-info             فقط اطلاعات ورود پنل نصب‌شده را دوباره نشان بده:
+                          آدرس کامل، نام کاربری و رمز ثبت‌شده در کانفیگ
   -h, --help              همین راهنما
 
 متغیرهای محیطی معادل: RMD_DOMAIN, RMD_IP=1, RMD_ADMIN_EMAIL, RMD_DRY_RUN
@@ -132,6 +135,7 @@ while [ $# -gt 0 ]; do
         --ip)           IP_MODE=1; shift ;;
         --email)        [ $# -ge 2 ] || die "برای --email مقدار بدهید."; ADMIN_EMAIL="$2"; shift 2 ;;
         --dry-run)      DRY_RUN=1; shift ;;
+        --show-info)    SHOW_INFO=1; shift ;;
         -h|--help)      usage; exit 0 ;;
         *)              die "گزینهٔ ناشناخته: $1 (راهنما: --help)" ;;
     esac
@@ -197,6 +201,103 @@ random_hex() { # random_hex <بایت>
         od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'
     fi
 }
+
+
+config_string() { # config_string <key> -> first JSON string value in config.json
+    [ -f "${INSTALL_DIR}/config.json" ] || return 0
+    sed -n "s/.*\"$1\":[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+        "${INSTALL_DIR}/config.json" | head -n 1
+}
+
+detect_public_ip() {
+    local ip=""
+    ip="$(curl -fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+    if ! is_ipv4 "${ip:-}"; then
+        ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
+    fi
+    if ! is_ipv4 "${ip:-}"; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    fi
+    if is_ipv4 "${ip:-}"; then
+        printf '%s' "${ip}"
+    fi
+}
+
+admin_path_from_journal() {
+    journalctl -u "${SERVICE_NAME}" --no-pager -n 300 2>/dev/null \
+        | grep -oE '/[0-9a-f]{16}/dash/' | tail -n 1 | cut -d/ -f2 || true
+}
+
+wait_admin_path() {
+    local path="" attempt=0
+    while [ "${attempt}" -lt 15 ]; do
+        path="$(admin_path_from_journal)"
+        if [ -n "${path}" ]; then
+            printf '%s' "${path}"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+}
+
+print_access_box() { # print_access_box <scheme> <host> <port> <admin-path> <username> <password>
+    local scheme="$1" host="$2" port="$3" admin_path="$4" username="$5" password="$6"
+    local url="${scheme}://${host}:${port}"
+    if [ -n "${admin_path}" ]; then
+        url="${url}/${admin_path}/dash/"
+    else
+        url="${url}/<مسیر-مخفی>/dash/"
+    fi
+    echo
+    info "╔════════════════════════════════════════════════════════════╗"
+    info "║              ✅ اطلاعات ورود پنل RMD PANEL                 ║"
+    info "╚════════════════════════════════════════════════════════════╝"
+    echo "  🌐 آدرس کامل پنل:  ${url}"
+    echo "  👤 نام کاربری:     ${username}"
+    if [ -n "${password}" ]; then
+        echo "  🔑 رمز عبور:       ${password}"
+    else
+        echo "  🔑 رمز عبور:       رمز فعلی خودتان (از روی هش قابل بازیابی نیست)"
+    fi
+    echo "  🔁 دیدن دوبارهٔ همین اطلاعات:"
+    echo "       sudo bash install-rmd-panel.sh --show-info"
+    echo "  ⚠ این اطلاعات را همین حالا ذخیره کنید و برای کسی نفرستید."
+    if [ -z "${admin_path}" ]; then
+        warn "مسیر مخفی پنل از لاگ خوانده نشد؛ سرویس را ری‌استارت کنید و --show-info را بزنید: sudo systemctl restart ${SERVICE_NAME}"
+    fi
+    info "══════════════════════════════════════════════════════════════"
+    echo
+}
+
+show_installed_info() {
+    [ "$(id -u)" -eq 0 ] || die "برای دیدن اطلاعات ورود با sudo اجرا کنید: sudo bash install-rmd-panel.sh --show-info"
+    [ -f "${INSTALL_DIR}/config.json" ] || die "پنل نصب‌شده‌ای پیدا نشد (${INSTALL_DIR}/config.json نیست). اول نصب کنید."
+    local domain ip_mode port username password scheme host admin_path
+    domain="$(config_string domain)"
+    ip_mode="$(sed -n 's/.*"ip_mode":[[:space:]]*\(true\|false\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
+    port="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
+    [ -n "${port}" ] || port="8080"
+    username="$(config_string admin_username)"
+    [ -n "${username}" ] || username="admin"
+    password="$(config_string admin_password)"
+    case "${password}" in
+        ""|pbkdf2-sha256\$*|change-me*|*placeholder*) password="" ;;
+    esac
+    if [ -n "${domain}" ] && [ "${ip_mode}" != "true" ] && ! example_domain "${domain}"; then
+        scheme="https"; host="${domain}"
+    else
+        scheme="http"; host="$(detect_public_ip)"
+        [ -n "${host}" ] || die "IP واقعی سرور پیدا نشد؛ اتصال شبکه را بررسی کنید و دوباره --show-info را بزنید."
+    fi
+    admin_path="$(admin_path_from_journal)"
+    print_access_box "${scheme}" "${host}" "${port}" "${admin_path}" "${username}" "${password}"
+}
+
+if [ "${SHOW_INFO}" = "1" ]; then
+    show_installed_info
+    exit 0
+fi
 
 # ------------------------------------------------------------------------------
 info "RMD PANEL — نصب پنل واحد"
@@ -575,10 +676,7 @@ else
 fi
 
 # هشدار رکورد A (فقط هشدار؛ انتشار DNS ممکن است طول بکشد)
-PUBLIC_IP="$(curl -fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
-if ! is_ipv4 "${PUBLIC_IP:-}"; then
-    PUBLIC_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
-fi
+PUBLIC_IP="$(detect_public_ip)"
 if [ "${IP_MODE}" != "1" ]; then
     RESOLVED_IP="$(getent hosts "${DOMAIN}" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
     if [ -n "${PUBLIC_IP}" ] && [ -n "${RESOLVED_IP}" ] && [ "${RESOLVED_IP}" != "${PUBLIC_IP}" ]; then
@@ -725,30 +823,43 @@ else
 fi
 echo "  پورت پنل:          ${PANEL_PORT}"
 echo
+# باکس اطلاعات ورود: آدرس کامل با مسیر مخفی واقعی از لاگ همین اجرا،
+# نام کاربری و رمز؛ کاربر نباید برای ورود دنبال لاگ بگردد.
+ADMIN_PATH="$(wait_admin_path)"
+ACCESS_USERNAME="$(config_string admin_username)"
+[ -n "${ACCESS_USERNAME}" ] || ACCESS_USERNAME="admin"
+if [ "${FRESH_INSTALL}" = "1" ]; then
+    ACCESS_PASSWORD="${GENERATED_ADMIN_PASSWORD}"
+else
+    ACCESS_PASSWORD="$(config_string admin_password)"
+    case "${ACCESS_PASSWORD}" in
+        ""|pbkdf2-sha256\$*|change-me*|*placeholder*) ACCESS_PASSWORD="" ;;
+    esac
+fi
+if [ "${IP_MODE}" = "1" ]; then
+    [ -n "${PUBLIC_IP:-}" ] || PUBLIC_IP="$(detect_public_ip)"
+    print_access_box "http" "${PUBLIC_IP:-<IP-سرور>}" "${PANEL_PORT}" "${ADMIN_PATH}" "${ACCESS_USERNAME}" "${ACCESS_PASSWORD}"
+else
+    print_access_box "https" "${DOMAIN}" "${PANEL_PORT}" "${ADMIN_PATH}" "${ACCESS_USERNAME}" "${ACCESS_PASSWORD}"
+fi
 echo "  قدم بعدی:"
 if [ "${IP_MODE}" = "1" ]; then
-    echo "  ۱) پنل روی IP بالا آمده است؛ گواهی HTTPS ندارد."
+    echo "  ۱) با آدرس و اطلاعات بالا وارد پنل شوید؛ حالت IP گواهی HTTPS ندارد."
     echo "     مینی‌اپ تلگرام و وبهوک ربات دامنهٔ واقعی و HTTPS می‌خواهد."
     echo "     بعداً رکورد A دامنه را به IP همین سرور وصل کنید، پورت ۸۰ را باز"
     echo "     بگذارید و دوباره بزنید: sudo bash install-rmd-panel.sh --domain <دامنهٔ واقعی شما>"
 else
-    echo "  ۱) چند دقیقه صبر کنید تا گواهی HTTPS دامنه صادر شود"
-    echo "     (رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد)."
-fi
-echo "  ۲) آدرس ورود را از لاگ بگیرید:"
-echo "       journalctl -u ${SERVICE_NAME} --no-pager | grep -E 'Dashboard|admin panel path' | tail"
-if [ "${IP_MODE}" = "1" ]; then
-    echo "     آدرس به شکل http://${PUBLIC_IP:-<IP-سرور>}:${PANEL_PORT}/<مسیر-مخفی>/dash/login است."
-else
-    echo "     آدرس به شکل https://${DOMAIN}:${PANEL_PORT}/<مسیر-مخفی>/dash/login است."
+    echo "  ۱) اگر گواهی HTTPS هنوز صادر نشده، چند دقیقه صبر کنید"
+    echo "     (رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد)،"
+    echo "     بعد با آدرس و اطلاعات بالا وارد پنل شوید."
 fi
 if [ "${FRESH_INSTALL}" = "1" ]; then
-    echo "  ۳) با نام کاربری admin و رمز زیر وارد شوید (فقط همین یک بار نشان داده می‌شود):"
-    echo "       ${GENERATED_ADMIN_PASSWORD}"
-    echo "     بلافاصله بعد از ورود، رمز را از داخل پنل عوض کنید."
+    echo "  ۲) بلافاصله بعد از ورود، رمز را از داخل پنل عوض کنید."
 else
-    echo "  ۳) با همان نام کاربری و رمز قبلی خودتان وارد شوید."
+    echo "  ۲) اگر رمز را قبلاً از داخل پنل عوض کرده‌اید، همان رمز تازه معتبر است."
 fi
+echo "  ۳) هر وقت اطلاعات ورود را خواستید، دوباره بزنید:"
+echo "       sudo bash install-rmd-panel.sh --show-info"
 echo "  ۴) از داخل پنل نودها را با کد یک‌بارمصرف وصل و تأیید کنید،"
 echo "     نماینده و کاربر بسازید و ربات‌های فروش را تنظیم کنید."
 echo
