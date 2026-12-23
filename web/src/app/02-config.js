@@ -211,7 +211,6 @@ function renderConfig(cfg) {
   setSwitch('preset-pubg', cfg.rules.enable_pubg);
   setSwitch('preset-cod', cfg.rules.enable_call_of_duty);
   setSwitch('preset-supercell', cfg.rules.enable_supercell);
-  setSwitch('preset-discord', false); // gaming-only: always locked
   setSwitch('preset-ea', cfg.rules.enable_ea);
   setSwitch('preset-blizzard', cfg.rules.enable_blizzard);
   setSwitch('preset-ubisoft', cfg.rules.enable_ubisoft);
@@ -223,30 +222,10 @@ function renderConfig(cfg) {
   setSwitch('preset-anime-gacha', cfg.rules.enable_anime_gacha);
   setSwitch('preset-sports-racing', cfg.rules.enable_sports_racing);
   setSwitch('preset-coop-survival', cfg.rules.enable_coop_survival);
-  setSwitch('preset-platforms-extra', cfg.rules.enable_platforms_extra);
-  // Social/streaming switches are always locked off (gaming-only).
-  setSwitch('preset-spotify', false); // gaming-only: always locked
-  setSwitch('preset-twitch', false); // gaming-only: always locked
-  setSwitch('preset-kick', false); // gaming-only: always locked
-  setSwitch('preset-google', false); // gaming-only: always locked
-  setSwitch('preset-ai', cfg.rules.enable_ai);
-  setSwitch('preset-social', false); // gaming-only: always locked
-  setSwitch('preset-dev403', cfg.rules.enable_dev403);
-  setSwitch('preset-adblock', cfg.rules.enable_adblock);
-  setSwitch('preset-familysafe', cfg.rules.enable_familysafe);
-  // Off by default, unlike every switch above it. The server sends the value, so a
-  // missing key means an older config.json that predates the category — treat that
-  // as off rather than letting `undefined` read as "leave it wherever the DOM was",
-  // which on a re-render after a save is whatever the operator last clicked.
-  setSwitch('preset-downloads', cfg.rules.enable_downloads === true);
 
   // Render Custom Rules Lists (with safe optional chaining)
   renderList('custom-blocked-list', cfg.rules?.custom_blocked || [], 'remove-blocked');
   renderList('tokens-list', cfg.access?.doh_tokens || [], 'remove-token');
-  // Always-locked categories stay locked in every plan (see
-  // applyPlanPolicyLocks): whatever the stored config says, their switches
-  // render off and disabled, and saveRules never sends them back as on.
-  applyPlanPolicyLocks();
 }
 
 function setSwitch(id, val) {

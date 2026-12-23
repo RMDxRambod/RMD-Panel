@@ -182,8 +182,8 @@ func TestSalesBotSettingsMasked(t *testing.T) {
 	}
 }
 
-// The classic dashboard assets carry the RMD PANEL brand and the plan
-// locks, and no activation UI at all.
+// The classic dashboard assets carry the RMD PANEL brand, show only
+// gaming policies (no locked non-gaming traces), and no activation UI.
 func TestDashboardBrandAndPlanAssets(t *testing.T) {
 	index := readAsset(t, "index.html")
 	appJS := readAsset(t, "js/app.js")
@@ -200,8 +200,8 @@ func TestDashboardBrandAndPlanAssets(t *testing.T) {
 			t.Errorf("dashboard assets still mention %q", banned)
 		}
 	}
-	if !strings.Contains(appJS, "applyPlanPolicyLocks") {
-		t.Error("app.js missing plan-lock logic")
+	if strings.Contains(appJS, "applyPlanPolicyLocks") || strings.Contains(index, "data-plan-locked") {
+		t.Error("dashboard still shows locked non-gaming policies")
 	}
 	login := readAsset(t, "login.html")
 	if !strings.Contains(login, "RMD PANEL") || strings.Contains(login, ">WhitePrivateDns<") {

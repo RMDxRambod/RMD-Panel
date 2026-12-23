@@ -440,7 +440,6 @@
     'Pro Gamer': 'گیمر حرفه‌ای',
     'All 13 game routes': 'همهٔ ۱۳ مسیر گیم',
     'Streamer': 'استریمر',
-    'Locked — gaming only': 'قفل‌شده — فقط گیمینگ',
     'Dev 403': 'توسعه‌دهنده ۴۰۳',
     'Docker, AI, npm': 'Docker، AI، npm',
     'Safe DNS': 'DNS ایمن',
@@ -876,8 +875,6 @@
     'Server IP': 'IP سرور',
     'Plan': 'پلن',
     'Allowed': 'مجاز',
-    'Locked': 'قفل',
-    'Locked in every plan': 'در همهٔ پلن‌ها قفل است',
 
     /* --- language + theme switcher labels (this file's own UI) --- */
     'Language': 'زبان',

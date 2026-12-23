@@ -1019,25 +1019,3 @@ input:checked + .slider:before {
   filter: drop-shadow(0 0 6px rgba(0, 240, 255, 0.6));
 }
 
-/* Always-locked policy categories: visible so the operator sees what the
-   plans deliberately exclude, dimmed, switches inert. */
-.policy-card-plan-locked { opacity: 0.55; }
-.policy-card-plan-locked .switch { pointer-events: none; }
-.policy-lock-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-inline-start: 8px;
-  padding: 1px 8px;
-  border-radius: 999px;
-  border: 1px solid rgb(var(--c-amber-500) / 0.5);
-  background: rgb(var(--c-amber-500) / 0.12);
-  color: rgb(var(--c-amber-400));
-  font-size: 10px;
-  font-weight: 700;
-  vertical-align: middle;
-  white-space: nowrap;
-}
-.policy-lock-badge svg { width: 11px; height: 11px; }
-.policy-locked-profile { opacity: 0.45; cursor: not-allowed; }
-.policy-locked-profile:hover { transform: none; box-shadow: none; }

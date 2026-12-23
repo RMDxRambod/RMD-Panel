@@ -866,7 +866,6 @@ function renderConfig(cfg) {
   setSwitch('preset-pubg', cfg.rules.enable_pubg);
   setSwitch('preset-cod', cfg.rules.enable_call_of_duty);
   setSwitch('preset-supercell', cfg.rules.enable_supercell);
-  setSwitch('preset-discord', false); // gaming-only: always locked
   setSwitch('preset-ea', cfg.rules.enable_ea);
   setSwitch('preset-blizzard', cfg.rules.enable_blizzard);
   setSwitch('preset-ubisoft', cfg.rules.enable_ubisoft);
@@ -878,30 +877,10 @@ function renderConfig(cfg) {
   setSwitch('preset-anime-gacha', cfg.rules.enable_anime_gacha);
   setSwitch('preset-sports-racing', cfg.rules.enable_sports_racing);
   setSwitch('preset-coop-survival', cfg.rules.enable_coop_survival);
-  setSwitch('preset-platforms-extra', cfg.rules.enable_platforms_extra);
-  // Social/streaming switches are always locked off (gaming-only).
-  setSwitch('preset-spotify', false); // gaming-only: always locked
-  setSwitch('preset-twitch', false); // gaming-only: always locked
-  setSwitch('preset-kick', false); // gaming-only: always locked
-  setSwitch('preset-google', false); // gaming-only: always locked
-  setSwitch('preset-ai', cfg.rules.enable_ai);
-  setSwitch('preset-social', false); // gaming-only: always locked
-  setSwitch('preset-dev403', cfg.rules.enable_dev403);
-  setSwitch('preset-adblock', cfg.rules.enable_adblock);
-  setSwitch('preset-familysafe', cfg.rules.enable_familysafe);
-  // Off by default, unlike every switch above it. The server sends the value, so a
-  // missing key means an older config.json that predates the category — treat that
-  // as off rather than letting `undefined` read as "leave it wherever the DOM was",
-  // which on a re-render after a save is whatever the operator last clicked.
-  setSwitch('preset-downloads', cfg.rules.enable_downloads === true);
 
   // Render Custom Rules Lists (with safe optional chaining)
   renderList('custom-blocked-list', cfg.rules?.custom_blocked || [], 'remove-blocked');
   renderList('tokens-list', cfg.access?.doh_tokens || [], 'remove-token');
-  // Always-locked categories stay locked in every plan (see
-  // applyPlanPolicyLocks): whatever the stored config says, their switches
-  // render off and disabled, and saveRules never sends them back as on.
-  applyPlanPolicyLocks();
 }
 
 function setSwitch(id, val) {
@@ -953,7 +932,7 @@ async function saveRules(successMessage = 'Policies updated & active!') {
     enable_pubg: getSwitch('preset-pubg'),
     enable_call_of_duty: getSwitch('preset-cod'),
     enable_supercell: getSwitch('preset-supercell'),
-    enable_discord: getSwitch('preset-discord'),
+    enable_discord: false,
     enable_ea: getSwitch('preset-ea'),
     enable_blizzard: getSwitch('preset-blizzard'),
     enable_ubisoft: getSwitch('preset-ubisoft'),
@@ -965,37 +944,25 @@ async function saveRules(successMessage = 'Policies updated & active!') {
     enable_anime_gacha: getSwitch('preset-anime-gacha'),
     enable_sports_racing: getSwitch('preset-sports-racing'),
     enable_coop_survival: getSwitch('preset-coop-survival'),
-    enable_platforms_extra: getSwitch('preset-platforms-extra'),
-    enable_spotify: getSwitch('preset-spotify'),
-    enable_soundcloud: getSwitch('preset-spotify'),
-    enable_twitch: getSwitch('preset-twitch'),
-    enable_kick: getSwitch('preset-kick'),
-    enable_google: getSwitch('preset-google'),
-    enable_ai: getSwitch('preset-ai'),
-    enable_social: getSwitch('preset-social'),
-    enable_dev403: getSwitch('preset-dev403'),
-    enable_adblock: getSwitch('preset-adblock'),
-    enable_familysafe: getSwitch('preset-familysafe'),
-    enable_downloads: getSwitch('preset-downloads'),
+    enable_platforms_extra: false,
+    enable_spotify: false,
+    enable_soundcloud: false,
+    enable_twitch: false,
+    enable_kick: false,
+    enable_google: false,
+    enable_ai: false,
+    enable_social: false,
+    enable_dev403: false,
+    enable_adblock: false,
+    enable_familysafe: false,
+    enable_downloads: false,
     custom_proxied: [],
     custom_blocked: currentConfig.rules.custom_blocked,
     custom_direct: currentConfig.rules.custom_direct,
     custom_records: {}
   };
-  // Plan-locked categories are forced off so a stale stored config can
-  // never re-enable one through a save of something else. The server
-  // enforces the same whitelist in the matcher.
-  const plan = 'gaming'; // gaming-only: social categories always forced off below
-  const gamingKeys = ['enable_riot','enable_epic','enable_steam','enable_pubg','enable_call_of_duty',
-    'enable_supercell','enable_ea','enable_blizzard','enable_ubisoft','enable_rockstar','enable_xbox',
-    'enable_playstation','enable_roblox','enable_shooters_extra','enable_anime_gacha',
-    'enable_sports_racing','enable_coop_survival'];
-  const socialKeys = ['enable_discord','enable_twitch','enable_kick','enable_spotify',
-    'enable_soundcloud','enable_google','enable_social'];
-  const alwaysLockedKeys = ['enable_platforms_extra','enable_ai','enable_dev403',
-    'enable_adblock','enable_familysafe','enable_downloads'];
-  alwaysLockedKeys.forEach((k) => { payload[k] = false; });
-  socialKeys.forEach((k) => { payload[k] = false; });
+  // Gaming-only: non-gaming categories have no UI and are always sent
+  // off above, so a stale stored config can never re-enable one.
 
   try {
     const res = await fetch(api('/api/config/rules'), {
@@ -2721,7 +2688,6 @@ function initEventListeners() {
     await saveRules('Pro Gamer Profile (All 171 Games) Activated!');
   });
 
-  // Streamer/social profile is locked (gaming-only): no activation handler.
 
 
 
@@ -2730,11 +2696,7 @@ function initEventListeners() {
     'preset-riot', 'preset-epic', 'preset-steam', 'preset-pubg', 'preset-cod', 'preset-supercell',
     'preset-ea', 'preset-blizzard', 'preset-ubisoft', 'preset-rockstar',
     'preset-xbox', 'preset-playstation', 'preset-roblox',
-    'preset-shooters-extra', 'preset-anime-gacha', 'preset-sports-racing', 'preset-coop-survival', 'preset-platforms-extra',
-    'preset-dev403', 'preset-adblock', 'preset-familysafe',
-    // Deliberately absent from every Quick Action profile above: "Pro Gamer" turning
-    // this on with one click is the exact bill nobody expects. It is opt-in only.
-    'preset-downloads'
+    'preset-shooters-extra', 'preset-anime-gacha', 'preset-sports-racing', 'preset-coop-survival'
   ];
   switches.forEach(id => {
     const el = document.getElementById(id);
@@ -4261,14 +4223,16 @@ function showToast(msg, type = 'info') {
   // filled from a Go map reshuffles on every open.
   let policyCatalog = [];
   let policyLabels = {};
-  // Gaming-only: social/streaming categories are always locked and can
-  // never be attached to a subscriber, whatever the catalogue says.
-  const LOCKED_SOCIAL_POLICY_KEYS = new Set([
+  // Gaming-only: non-gaming categories are not shown at all — no locked
+  // rows, no badges — whatever the catalogue says.
+  const NON_GAMING_POLICY_KEYS = new Set([
     'enable_discord', 'enable_twitch', 'enable_kick', 'enable_spotify',
-    'enable_soundcloud', 'enable_google', 'enable_social'
+    'enable_soundcloud', 'enable_google', 'enable_social',
+    'enable_platforms_extra', 'enable_ai', 'enable_dev403',
+    'enable_adblock', 'enable_familysafe', 'enable_downloads'
   ]);
-  const isLockedPolicy = (e) => !!e && (e.locked === true || LOCKED_SOCIAL_POLICY_KEYS.has(e.key));
-  const isLockedPolicyKey = (k) => LOCKED_SOCIAL_POLICY_KEYS.has(k) ||
+  const isNonGamingPolicy = (e) => !!e && (e.locked === true || NON_GAMING_POLICY_KEYS.has(e.key));
+  const isNonGamingPolicyKey = (k) => NON_GAMING_POLICY_KEYS.has(k) ||
     policyCatalog.some(e => e.key === k && e.locked === true);
   let policyCatalogError = '';
   let policyCatalogPromise = null;
@@ -4290,7 +4254,7 @@ function showToast(msg, type = 'info') {
         // not an error worth blocking on — but it is still an empty picker, so say so
         // rather than leave the operator looking at "No matching policies found".
         if (list.length === 0) throw new Error('empty catalog');
-        policyCatalog = list.filter(e => e && typeof e.key === 'string' && e.key !== '');
+        policyCatalog = list.filter(e => e && typeof e.key === 'string' && e.key !== '' && !isNonGamingPolicy(e));
         policyLabels = {};
         policyCatalog.forEach(e => { policyLabels[e.key] = e.label || e.key; });
         policyCatalogError = '';
@@ -4382,17 +4346,6 @@ function showToast(msg, type = 'info') {
         const k = e.key;
         const label = e.label || k;
         const isSelected = selected.includes(k);
-        if (isLockedPolicy(e)) {
-          return `
-          <button type="button" disabled class="policy-option-item flex w-full items-center justify-between px-3 py-2 text-slate-500 cursor-not-allowed text-xs text-start" data-key="${escapeHTML(k)}" data-locked="1" aria-pressed="false" title="Locked — gaming only">
-            <span class="flex items-center gap-2">
-              <span class="w-1.5 h-1.5 rounded-full bg-slate-600"></span>
-              <span>${escapeHTML(label)} 🔒</span>
-            </span>
-            <span class="text-[10px]">Locked</span>
-          </button>
-        `;
-        }
         // A sinkholing category takes domains away instead of routing them. Marked,
         // because "FamilySafe Protection" beside twenty games reads like one more game.
         const kindDot = e.blocking
@@ -4463,7 +4416,7 @@ function showToast(msg, type = 'info') {
       const option = e.target.closest('.policy-option-item');
       if (!option) return;
       const key = option.getAttribute('data-key');
-      if (!key || option.dataset.locked === '1' || isLockedPolicyKey(key)) return;
+      if (!key || isNonGamingPolicyKey(key)) return;
 
       if (selected.includes(key)) {
         selected = selected.filter(p => p !== key);
@@ -4487,7 +4440,7 @@ function showToast(msg, type = 'info') {
         // nothing and then render "Inheriting all global policies" — the exact opposite
         // of what was asked for.
         await loadPolicyCatalog();
-        selected = policyCatalog.filter(e => !isLockedPolicy(e)).map(e => e.key);
+        selected = policyCatalog.map(e => e.key);
         if (selected.length === 0) {
           showToast(policyCatalogError || 'No policies available to select', 'error');
         }
@@ -4516,15 +4469,15 @@ function showToast(msg, type = 'info') {
     });
 
     return {
-      get: () => selected.filter(k => !isLockedPolicyKey(k)),
+      get: () => selected.filter(k => !isNonGamingPolicyKey(k)),
       // set() also prefetches the catalogue: the tags fall back to the raw key until
       // it arrives, so an operator who only glances at the attached policies should
       // read "Riot Games & Valorant", not "enable_riot".
       set: (arr) => {
-        selected = (Array.isArray(arr) ? [...arr] : []).filter(k => !LOCKED_SOCIAL_POLICY_KEYS.has(k));
+        selected = (Array.isArray(arr) ? [...arr] : []).filter(k => !NON_GAMING_POLICY_KEYS.has(k));
         renderTags();
         loadPolicyCatalog().then(() => {
-          selected = selected.filter(k => !isLockedPolicyKey(k));
+          selected = selected.filter(k => !isNonGamingPolicyKey(k));
           renderTags();
         });
       },
@@ -5262,99 +5215,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 
-// =======================================================
-// PLAN POLICY LOCKS
-// =======================================================
-// Gaming-only: Discord/Twitch/Kick/Spotify/SoundCloud/Google/Social
-// are always locked, as are platforms-extra, ai, dev403, adblock,
-// familysafe and downloads. The server enforces the same lock in the
-// matcher; this only mirrors it so a locked category never looks
-// switchable.
-const PLAN_GAMING_PRESETS = [
-  'preset-riot', 'preset-epic', 'preset-steam', 'preset-pubg', 'preset-cod',
-  'preset-supercell', 'preset-ea', 'preset-blizzard', 'preset-ubisoft',
-  'preset-rockstar', 'preset-xbox', 'preset-playstation', 'preset-roblox',
-  'preset-shooters-extra', 'preset-anime-gacha', 'preset-sports-racing',
-  'preset-coop-survival'
-];
-const PLAN_SOCIAL_PRESETS = [
-  'preset-discord', 'preset-spotify', 'preset-twitch', 'preset-kick',
-  'preset-google', 'preset-social'
-];
-const PLAN_ALWAYS_LOCKED_PRESETS = [
-  ...PLAN_SOCIAL_PRESETS,
-  'preset-platforms-extra', 'preset-ai', 'preset-dev403',
-  'preset-adblock', 'preset-familysafe', 'preset-downloads'
-];
-
-// applyPlanPolicyLocks renders the always-locked categories: dimmed,
-// switches off and disabled, lock badge by the title. Called from
-// renderConfig (after the stored values are painted) and once at boot,
-// so no render path can leave a locked category looking on.
-function applyPlanPolicyLocks() {
-  const locked = new Set(PLAN_ALWAYS_LOCKED_PRESETS);
-  const all = [...PLAN_GAMING_PRESETS, ...PLAN_ALWAYS_LOCKED_PRESETS];
-  all.forEach((id) => {
-    const input = document.getElementById(id);
-    if (!input) return;
-    const card = input.closest('.policy-card');
-    if (locked.has(id)) {
-      input.checked = false;
-      input.disabled = true;
-      input.dataset.planLocked = '1';
-      if (card) {
-        card.classList.add('policy-card-plan-locked');
-        if (!card.querySelector('.policy-lock-badge')) {
-          const badge = document.createElement('span');
-          badge.className = 'policy-lock-badge';
-          badge.title = 'Locked in every plan';
-          const icon = document.createElement('i');
-          icon.setAttribute('data-feather', 'lock');
-          icon.setAttribute('aria-hidden', 'true');
-          const label = document.createElement('span');
-          label.textContent = 'Locked';
-          badge.appendChild(icon);
-          badge.appendChild(label);
-          const title = card.querySelector('h4');
-          if (title) title.appendChild(badge);
-        }
-      }
-    } else {
-      delete input.dataset.planLocked;
-      input.disabled = false;
-      if (card) {
-        card.classList.remove('policy-card-plan-locked');
-        card.querySelector('.policy-lock-badge')?.remove();
-      }
-    }
-  });
-  // Quick profiles: only gaming is available; streamer/dev/privacy
-  // stay locked (gaming-only).
-  const profileState = {
-    'profile-gaming-btn': true,
-    'profile-streamer-btn': false,
-    'profile-dev-btn': false,
-    'profile-privacy-btn': false
-  };
-  Object.entries(profileState).forEach(([id, allowed]) => {
-    const btn = document.getElementById(id);
-    if (!btn) return;
-    btn.disabled = !allowed;
-    btn.classList.toggle('policy-locked-profile', !allowed);
-    if (!allowed) btn.title = 'Locked — gaming only'; else btn.removeAttribute('title');
-  });
-  safeFeatherReplace();
-}
-
 function initPanelExtras() {
-  applyPlanPolicyLocks();
   loadBotSettings();
   loadSubscriptionLogo();
 }
-
-document.addEventListener('DOMContentLoaded', () => {
-  applyPlanPolicyLocks();
-});
 
 function panelT(s) {
   return (window.HyperI18N && window.HyperI18N.t) ? window.HyperI18N.t(s) : s;

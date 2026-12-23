@@ -4,7 +4,7 @@ import { Alert, App as AntApp, Button, Card, Col, Empty, Flex, Input, List, Row,
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
-import { GROUPS, KNOWN, LOCKED_SOCIAL_KEYS, PROFILES, type GroupId } from './policyMeta'
+import { GROUPS, KNOWN, NON_GAMING_KEYS, PROFILES, type GroupId } from './policyMeta'
 
 type Rules = Record<string, boolean | string[] | Record<string, string>>
 interface ConfigResponse {
@@ -125,7 +125,6 @@ interface PresetView {
   desc: string
   tags: string
   blocking: boolean
-  locked: boolean
 }
 
 function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; busy: boolean; onToggle: (next: boolean) => void }) {
@@ -136,14 +135,13 @@ function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; bus
         <div style={{ minWidth: 0 }}>
           <Typography.Text strong>{p.name}</Typography.Text>
           {p.blocking && <Tag color="red" style={{ marginInlineStart: 8 }}>{t('policies.blocking')}</Tag>}
-          {p.locked && <Tag color="default" style={{ marginInlineStart: 8 }}>🔒 {t('policies.locked')}</Tag>}
           {p.tags && (
             <div>
               <Typography.Text type="secondary" style={{ fontSize: 12 }} dir="ltr">{p.tags}</Typography.Text>
             </div>
           )}
         </div>
-        <Switch checked={p.locked ? false : on} disabled={p.locked} loading={busy} onChange={onToggle} aria-label={p.name} />
+        <Switch checked={on} loading={busy} onChange={onToggle} aria-label={p.name} />
       </Flex>
       <Typography.Text type="secondary" style={{ fontSize: 13 }}>{p.desc}</Typography.Text>
     </Card>
@@ -152,7 +150,7 @@ function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; bus
 
 export default function Policies() {
   const { t, i18n } = useTranslation()
-  const { message, modal } = AntApp.useApp()
+  const { message } = AntApp.useApp()
   const save = useRulesMutation()
   const [q, setQ] = useState('')
   const [tab, setTab] = useState<string>()
@@ -169,16 +167,15 @@ export default function Policies() {
       return {
         key, name: t(`policies.preset.${id}.name`), desc: t(`policies.preset.${id}.desc`), tags,
         blocking: catalog.get(key)?.blocking === true,
-        // Gaming-only: social categories are locked even if an old
-        // server catalog forgot to say so.
-        locked: catalog.get(key)?.locked === true || LOCKED_SOCIAL_KEYS.has(key),
       }
     }
     const out: { id: GroupId | 'other'; items: PresetView[] }[] = GROUPS.map((g) => ({ id: g.id, items: g.presets.map((p) => view(p.id, p.tags)) }))
-    // Keys the server knows that this panel has no copy for: show them rather than hide a live switch.
+    // Keys the server knows that this panel has no copy for: show them
+    // rather than hide a live switch — except non-gaming categories,
+    // which are never shown at all.
     const extra = Object.keys(rules ?? {})
-      .filter((k) => k.startsWith('enable_') && !KNOWN.has(k))
-      .map((k) => ({ key: k, name: catalog.get(k)?.label ?? k, desc: '', tags: '', blocking: catalog.get(k)?.blocking === true, locked: catalog.get(k)?.locked === true || LOCKED_SOCIAL_KEYS.has(k) }))
+      .filter((k) => k.startsWith('enable_') && !KNOWN.has(k) && !NON_GAMING_KEYS.has(k) && catalog.get(k)?.locked !== true)
+      .map((k) => ({ key: k, name: catalog.get(k)?.label ?? k, desc: '', tags: '', blocking: catalog.get(k)?.blocking === true }))
     if (extra.length) out.push({ id: 'other', items: extra })
     return out
     // i18n.language re-translates the memoised strings on language switch.
@@ -191,13 +188,11 @@ export default function Policies() {
 
   const needle = q.trim().toLowerCase()
   const match = (p: PresetView) => !needle || `${p.name} ${p.tags} ${p.desc} ${p.key}`.toLowerCase().includes(needle)
-  const lockedKeys = new Set(groups.flatMap((g) => g.items).filter((p) => p.locked).map((p) => p.key))
-  const isOn = (k: string) => !lockedKeys.has(k) && !LOCKED_SOCIAL_KEYS.has(k) && rules[k] === true
+  const isOn = (k: string) => !NON_GAMING_KEYS.has(k) && rules[k] === true
   const totalOn = groups.flatMap((g) => g.items).filter((p) => isOn(p.key)).length
 
   const setKeys = (rawKeys: string[], value: boolean, done?: () => void) => {
-    // Locked (social) categories can never be switched on from here.
-    const keys = value ? rawKeys.filter((k) => !lockedKeys.has(k) && !LOCKED_SOCIAL_KEYS.has(k)) : rawKeys
+    const keys = rawKeys.filter((k) => !NON_GAMING_KEYS.has(k))
     if (!keys.length) return
     setPending((s) => new Set([...s, ...keys]))
     save.mutate(Object.fromEntries(keys.map((k) => [k, value])), {
@@ -205,23 +200,9 @@ export default function Policies() {
       onSettled: () => setPending((s) => new Set([...s].filter((k) => !keys.includes(k)))),
     })
   }
-  const toggle = (key: string, next: boolean) => {
-    if (key === 'enable_downloads' && next) {
-      modal.confirm({
-        title: t('policies.downloadsConfirmTitle'),
-        content: <ul style={{ paddingInlineStart: 18, margin: 0 }}>{(t('policies.downloadsWarn', { returnObjects: true }) as string[]).map((s) => <li key={s}>{s}</li>)}</ul>,
-        okText: t('policies.downloadsConfirmOk'),
-        okButtonProps: { danger: true },
-        cancelText: t('common.cancel'),
-        onOk: () => setKeys([key], true),
-      })
-      return
-    }
-    setKeys([key], next)
-  }
+  const toggle = (key: string, next: boolean) => setKeys([key], next)
 
   const visible = groups.map((g) => ({ ...g, shown: g.items.filter(match) })).filter((g) => g.shown.length > 0)
-  const warn = t('policies.downloadsWarn', { returnObjects: true }) as string[]
 
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
@@ -269,9 +250,6 @@ export default function Policies() {
                     </Col>
                   ))}
                 </Row>
-                {g.items.some((p) => p.key === 'enable_downloads') && (
-                  <Alert style={{ marginTop: 12 }} type="warning" showIcon title={t('policies.downloadsWarnTitle')} description={<ul style={{ paddingInlineStart: 18, margin: 0 }}>{warn.map((s) => <li key={s}>{s}</li>)}</ul>} />
-                )}
               </>
             ),
           })),

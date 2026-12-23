@@ -2,7 +2,7 @@
 // names and descriptions are translated under i18n `policies.preset.<key without "enable_">`.
 // `tags` are brand names, shown verbatim in every language.
 
-export type GroupId = 'gaming' | 'streaming' | 'security' | 'bandwidth'
+export type GroupId = 'gaming'
 
 export interface PresetMeta {
   id: string // key without the enable_ prefix
@@ -29,44 +29,19 @@ export const GROUPS: { id: GroupId; presets: PresetMeta[] }[] = [
       { id: 'shooters_extra', tags: 'Tarkov · The Finals · R6' },
       { id: 'anime_gacha', tags: 'Genshin · ZZZ · PoE 2' },
       { id: 'sports_racing', tags: 'FC 25 · SF6 · Tekken 8' },
-      { id: 'coop_survival', tags: 'Palworld · Among Us · ARK' },
-      { id: 'platforms_extra', tags: 'GeForce Now · AMD · GameLoop' },
-    ],
+      { id: 'coop_survival', tags: 'Palworld · Among Us · ARK' },    ],
   },
-  {
-    id: 'streaming',
-    presets: [
-      { id: 'discord', tags: 'Updates · RTC voice' },
-      { id: 'spotify', tags: 'Music' },
-      { id: 'soundcloud', tags: 'Music' },
-      { id: 'twitch', tags: 'Streams · Chat' },
-      { id: 'kick', tags: 'Live streaming' },
-      { id: 'google', tags: 'Search · Gmail · YouTube' },
-      { id: 'ai', tags: 'Copilot · Gemini · Grok' },
-      { id: 'social', tags: 'X · Instagram · Telegram' },
-    ],
-  },
-  {
-    id: 'security',
-    presets: [
-      { id: 'dev403', tags: 'Docker · OpenAI · Claude · npm' },
-      { id: 'adblock', tags: 'Sinkhole · 0.0.0.0' },
-      { id: 'familysafe', tags: 'Adult content filter' },
-    ],
-  },
-  { id: 'bandwidth', presets: [{ id: 'downloads', tags: 'Steam · Epic · Xbox · PSN · Battle.net · Riot · EA · GOG' }] },
 ]
 
 export const KNOWN = new Set(GROUPS.flatMap((g) => g.presets.map((p) => `enable_${p.id}`)))
 
-// One-click bundles, gaming-only. The streamer/social bundle is gone:
-// Discord/Twitch/Kick/Spotify/SoundCloud/Google/Social are always
-// locked. Deliberately never include `downloads` or `platforms_extra`
-// (locked): turning downloads on in one click is the bill nobody expects.
-export const LOCKED_SOCIAL_KEYS = new Set([
+// Gaming-only: non-gaming categories are not shown anywhere in the UI.
+export const NON_GAMING_KEYS = new Set([
   'enable_discord', 'enable_twitch', 'enable_kick', 'enable_spotify',
   'enable_soundcloud', 'enable_google', 'enable_social',
+  'enable_platforms_extra', 'enable_ai', 'enable_dev403',
+  'enable_adblock', 'enable_familysafe', 'enable_downloads',
 ])
 export const PROFILES: { id: 'gamer'; keys: string[] }[] = [
-  { id: 'gamer', keys: GROUPS[0].presets.map((p) => `enable_${p.id}`).filter((k) => k !== 'enable_platforms_extra') },
+  { id: 'gamer', keys: GROUPS[0].presets.map((p) => `enable_${p.id}`) },
 ]

@@ -11,7 +11,7 @@ async function saveRules(successMessage = 'Policies updated & active!') {
     enable_pubg: getSwitch('preset-pubg'),
     enable_call_of_duty: getSwitch('preset-cod'),
     enable_supercell: getSwitch('preset-supercell'),
-    enable_discord: getSwitch('preset-discord'),
+    enable_discord: false,
     enable_ea: getSwitch('preset-ea'),
     enable_blizzard: getSwitch('preset-blizzard'),
     enable_ubisoft: getSwitch('preset-ubisoft'),
@@ -23,37 +23,25 @@ async function saveRules(successMessage = 'Policies updated & active!') {
     enable_anime_gacha: getSwitch('preset-anime-gacha'),
     enable_sports_racing: getSwitch('preset-sports-racing'),
     enable_coop_survival: getSwitch('preset-coop-survival'),
-    enable_platforms_extra: getSwitch('preset-platforms-extra'),
-    enable_spotify: getSwitch('preset-spotify'),
-    enable_soundcloud: getSwitch('preset-spotify'),
-    enable_twitch: getSwitch('preset-twitch'),
-    enable_kick: getSwitch('preset-kick'),
-    enable_google: getSwitch('preset-google'),
-    enable_ai: getSwitch('preset-ai'),
-    enable_social: getSwitch('preset-social'),
-    enable_dev403: getSwitch('preset-dev403'),
-    enable_adblock: getSwitch('preset-adblock'),
-    enable_familysafe: getSwitch('preset-familysafe'),
-    enable_downloads: getSwitch('preset-downloads'),
+    enable_platforms_extra: false,
+    enable_spotify: false,
+    enable_soundcloud: false,
+    enable_twitch: false,
+    enable_kick: false,
+    enable_google: false,
+    enable_ai: false,
+    enable_social: false,
+    enable_dev403: false,
+    enable_adblock: false,
+    enable_familysafe: false,
+    enable_downloads: false,
     custom_proxied: [],
     custom_blocked: currentConfig.rules.custom_blocked,
     custom_direct: currentConfig.rules.custom_direct,
     custom_records: {}
   };
-  // Plan-locked categories are forced off so a stale stored config can
-  // never re-enable one through a save of something else. The server
-  // enforces the same whitelist in the matcher.
-  const plan = 'gaming'; // gaming-only: social categories always forced off below
-  const gamingKeys = ['enable_riot','enable_epic','enable_steam','enable_pubg','enable_call_of_duty',
-    'enable_supercell','enable_ea','enable_blizzard','enable_ubisoft','enable_rockstar','enable_xbox',
-    'enable_playstation','enable_roblox','enable_shooters_extra','enable_anime_gacha',
-    'enable_sports_racing','enable_coop_survival'];
-  const socialKeys = ['enable_discord','enable_twitch','enable_kick','enable_spotify',
-    'enable_soundcloud','enable_google','enable_social'];
-  const alwaysLockedKeys = ['enable_platforms_extra','enable_ai','enable_dev403',
-    'enable_adblock','enable_familysafe','enable_downloads'];
-  alwaysLockedKeys.forEach((k) => { payload[k] = false; });
-  socialKeys.forEach((k) => { payload[k] = false; });
+  // Gaming-only: non-gaming categories have no UI and are always sent
+  // off above, so a stale stored config can never re-enable one.
 
   try {
     const res = await fetch(api('/api/config/rules'), {

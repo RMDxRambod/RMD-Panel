@@ -315,7 +315,6 @@ function initEventListeners() {
     await saveRules('Pro Gamer Profile (All 171 Games) Activated!');
   });
 
-  // Streamer/social profile is locked (gaming-only): no activation handler.
 
 
 
@@ -324,11 +323,7 @@ function initEventListeners() {
     'preset-riot', 'preset-epic', 'preset-steam', 'preset-pubg', 'preset-cod', 'preset-supercell',
     'preset-ea', 'preset-blizzard', 'preset-ubisoft', 'preset-rockstar',
     'preset-xbox', 'preset-playstation', 'preset-roblox',
-    'preset-shooters-extra', 'preset-anime-gacha', 'preset-sports-racing', 'preset-coop-survival', 'preset-platforms-extra',
-    'preset-dev403', 'preset-adblock', 'preset-familysafe',
-    // Deliberately absent from every Quick Action profile above: "Pro Gamer" turning
-    // this on with one click is the exact bill nobody expects. It is opt-in only.
-    'preset-downloads'
+    'preset-shooters-extra', 'preset-anime-gacha', 'preset-sports-racing', 'preset-coop-survival'
   ];
   switches.forEach(id => {
     const el = document.getElementById(id);

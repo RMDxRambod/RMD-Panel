@@ -95,6 +95,11 @@ class FakeServer:
               "worker_processes 1; # untouched\n", 0o644)
         write(self.root / "var/lib/docker/containers/abc/config.json",
               '{"docker": "untouched"}\n', 0o640)
+        write(self.root / "proc/meminfo",
+              "MemTotal:       8192000 kB\nMemAvailable:    4194304 kB\n",
+              0o644)
+        write(self.root / "proc/loadavg", "0.10 0.20 0.30 1/100 123\n",
+              0o644)
         write(self.root / "etc/os-release",
               'ID=ubuntu\nVERSION_ID="22.04"\nPRETTY_NAME="Ubuntu 22.04 LTS"\n',
               0o644)
@@ -369,6 +374,18 @@ class StaticSafetyTest(unittest.TestCase):
         self.assertNotIn("منطقی", resp.stdout)
         self.assertNotIn("کد جدا ندارد", resp.stdout)
 
+    def test_binary_checksums_match_panel_installer(self):
+        # Both installers download the same release binary; a stale
+        # checksum in either one breaks installs after preflight.
+        panel = (ROOT / "scripts" / "install-rmd-panel.sh").read_text(
+            encoding="utf-8")
+        for var in ("RELEASE_SHA256_AMD64", "RELEASE_SHA256_ARM64"):
+            node_val = re.search(rf'{var}="([0-9a-f]{{64}})"', self.text)
+            panel_val = re.search(rf'{var}="([0-9a-f]{{64}})"', panel)
+            self.assertIsNotNone(node_val, var)
+            self.assertIsNotNone(panel_val, var)
+            self.assertEqual(node_val.group(1), panel_val.group(1), var)
+
     def test_unknown_option_rejected(self):
         resp = subprocess.run(["bash", str(SCRIPT), "install", "--sha256", "0" * 64],
                               capture_output=True, text=True, timeout=30)
@@ -413,6 +430,13 @@ class PreflightTest(InstallerTestCase):
         resp = self.srv.run(["preflight", "--ip", IP1])
         self.assertEqual(resp.returncode, 2, resp.stdout + resp.stderr)
         self.assertIn("nginx", resp.stdout + resp.stderr)
+
+    def test_ss_failure_is_a_clear_persian_error_not_silent(self):
+        write(self.srv.bin / "ss", '#!/bin/sh\nexit 1\n')
+        resp = self.srv.run(["preflight", "--ip", IP1])
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("بررسی پورت‌های سرور با ss ناموفق بود",
+                      resp.stdout + resp.stderr)
 
     def test_ip_not_on_host_rejected(self):
         resp = self.srv.run(["preflight", "--ip", "198.51.100.99"])
@@ -844,6 +868,32 @@ class GatewayTest(InstallerTestCase):
         panels = self.config("gw1")["panels"]
         self.assertEqual(panels[-1]["name"], "alpha")
         self.assertEqual(panels[-1]["panel_url"], PANEL_B)
+
+    def test_install_host_name_reaches_panel_and_code_prompts(self):
+        # Regression: "node host" (space) is rejected and re-asked, then
+        # a valid name like "host" must continue to the panel-address
+        # and join-code prompts — never exit silently. A hostname that
+        # does not resolve (hostname -f fails) must not kill the
+        # installer either; the domain is optional.
+        write(self.srv.bin / "hostname",
+              '#!/bin/sh\necho "hostname: Name or service not known" >&2\nexit 1\n')
+        rc, text = self.run_pty(
+            ["install", "--ip", IP2], {},
+            ["node host", "host", PANEL_B, CODE2])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("نام نود معتبر نیست", text)
+        self.assertIn("اسم نود: «host»", text)
+        self.assertIn("آدرس پنل همین مشتری", text)
+        self.assertIn("کد یک‌بارمصرف اتصال همین مشتری", text)
+        self.assertLess(text.index("اسم نود: «host»"),
+                        text.index("آدرس پنل"))
+        self.assertLess(text.index("آدرس پنل"),
+                        text.index("کد یک‌بارمصرف"))
+        self.assertTrue((self.srv.root / "opt/rmd-node-host").exists(),
+                        text)
+        cfg = self.config("host")
+        self.assertEqual(cfg["panels"][0]["name"], "host")
+        self.assertEqual(cfg["panels"][0]["panel_url"], PANEL_B)
 
     def test_install_prompts_node_name(self):
         # No --name on a free IP: installer asks for the node name and

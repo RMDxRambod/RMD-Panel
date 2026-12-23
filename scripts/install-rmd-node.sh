@@ -52,9 +52,9 @@ umask 077
 # هم‌زمان با نصب‌کنندهٔ پنل به‌روز شوند.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="e229f24756463f5e213ce3dddcc24a14d6a9f58d2a3bd249d1e7459f62d43162"
-RELEASE_SHA256_ARM64="d6de314246b2b1232664382b73fd5e81c63945c4f520baa304de46839369a76e"
-INSTALLER_VERSION="1.2.0"
+RELEASE_SHA256_AMD64="479dd2884ed87f4862f056f44c374a4666bf9f0a47a373b20987155877d56f0c"
+RELEASE_SHA256_ARM64="99ea74e31a53636ea5e798c181c8aaa852025ffa4fd13683890e687eb5e71ca1"
+INSTALLER_VERSION="1.2.1"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار
 # می‌گیرد تا همهٔ مسیرها زیر یک پوشهٔ موقت بروند و هیچ مسیر واقعی لمس نشود.
@@ -150,6 +150,16 @@ cleanup() {
     return 0
 }
 trap cleanup EXIT
+
+# خروج خاموش ممنوع: هر دستور پیش‌بینی‌نشده‌ای که با set -e نصب را متوقف
+# کند، باید با پیام فارسی روشن تمام شود تا نصاب بداند نصب کامل نشده است.
+on_unexpected_error() {
+    local rc=$?
+    printf '✕ خطا: نصب‌کنندهٔ نود در مرحله‌ای پیش‌بینی‌نشده متوقف شد (کد خروج %s، خط %s). نصب کامل نشده است؛ خروجی همین دستور را نگه دارید و دوباره با همان دستور اجرا کنید. اگر باز هم همین‌جا متوقف شد، این پیام و چند خط قبلش را برای پشتیبانی بفرستید.\n' \
+        "${rc}" "${BASH_LINENO[0]:-نامشخص}" >&2
+    exit "${rc}"
+}
+trap on_unexpected_error ERR
 
 usage() {
     cat <<'EOF'
@@ -556,7 +566,9 @@ ask() { # ask <پیام> <مخفی:0/1> -> ASK_VALUE
     local prompt="$1" secret="${2:-0}"
     ASK_VALUE=""
     # فقط در اجرای تعاملی پرسیده می‌شود تا اجرای غیرتعاملی/تست گیر نکند.
-    if [ -t 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    # وقتی اسکریپت با curl پایپ شده، stdin پایپ است ولی ترمینال واقعی
+    # همان /dev/tty است؛ آدرس پنل و کد هم باید از همان‌جا پرسیده شوند.
+    if { [ -t 0 ] || [ -p /dev/stdin ]; } && (exec 3<>/dev/tty) 2>/dev/null; then
         printf '%s' "${prompt}" >/dev/tty
         if [ "${secret}" = "1" ]; then
             IFS= read -r -s ASK_VALUE </dev/tty || ASK_VALUE=""
@@ -641,12 +653,12 @@ check_systemd() {
 
 # IPهای IPv4 سراسری همین سرور (فقط خواندن).
 host_ipv4_list() {
-    ip -o -4 addr show scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]}'
+    ip -o -4 addr show scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]}' || true
 }
 
 # IP پیش‌فرض خروجی همین سرور (فقط خواندن route؛ هیچ ترافیکی فرستاده نمی‌شود).
 default_route_ipv4() {
-    ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}'
+    ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true
 }
 
 is_private_ipv4() {
@@ -697,7 +709,9 @@ resolve_domain() {
         return 0
     fi
     local host=""
-    host="$(hostname -f 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    # hostname -f روی سروری که اسمش در DNS/hosts نیست خطا می‌دهد؛ دامنه
+    # اختیاری است، پس این خطا نباید نصب را خاموش متوقف کند.
+    host="$(hostname -f 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)"
     case "${host}" in
         ""|localhost|*.local|*.lan|*.home|*.internal) DOMAIN="" ;;
         *)
@@ -788,7 +802,7 @@ collect_listeners() {
     if ! command -v ss >/dev/null 2>&1; then
         die "ابزار ss پیدا نشد (بستهٔ iproute2). بدون بررسی پورت، روی سرور مشترک نصب نمی‌کنیم؛ اول iproute2 را نصب کنید."
     fi
-    ss -H -lntup 2>/dev/null | awk '
+    if ! ss -H -lntup 2>/dev/null | awk '
         {
             proto = $1; local = $5
             n = split(local, parts, ":")
@@ -803,7 +817,9 @@ collect_listeners() {
                 pid = substr($0, RSTART + 4, RLENGTH - 4)
             }
             printf "%s\t%s\t%s\t%s\t%s\n", proto, addr, port, pid, proc
-        }' > "${LISTENERS_FILE}"
+        }' > "${LISTENERS_FILE}"; then
+        die "بررسی پورت‌های سرور با ss ناموفق بود؛ بدون بررسی پورت نصب نمی‌کنیم و چیزی تغییر نکرد و کد مصرف نشد."
+    fi
 }
 
 # مالک یک شنونده: own (همین نمونه)، own-other (نمونهٔ RMD دیگر)، foreign.
@@ -966,7 +982,7 @@ load_manifest_fields() {
 known_services_report() {
     local units="" found="" name
     if command -v systemctl >/dev/null 2>&1; then
-        units="$(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}')"
+        units="$(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' || true)"
     fi
     for name in marzban x-ui 3x-ui sanaei hiddify docker nginx apache2 caddy haproxy systemd-resolved named unbound rmd-panel whiteprivatedns; do
         case "
@@ -994,8 +1010,8 @@ resources_report() {
     # منابع: RAM/CPU فقط خوانده می‌شود؛ کمبود شدید قبل از هر تغییری
     # متوقف می‌کند، کمبود خفیف فقط هشدار است.
     local mem_kb="" cpus=""
-    if [ -r /proc/meminfo ]; then
-        mem_kb="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)"
+    if [ -r "${ROOT}/proc/meminfo" ]; then
+        mem_kb="$(awk '/^MemAvailable:/ {print $2}' "${ROOT}/proc/meminfo" 2>/dev/null || true)"
     fi
     case "${mem_kb}" in
         ""|*[!0-9]*) warn "RAM آزاد خوانده نشد." ;;
@@ -1014,8 +1030,8 @@ resources_report() {
         ""|*[!0-9]*) : ;;
         *) info "هستهٔ CPU: ${cpus}" ;;
     esac
-    if [ -r /proc/loadavg ]; then
-        info "Load میانگین: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+    if [ -r "${ROOT}/proc/loadavg" ]; then
+        info "Load میانگین: $(cut -d' ' -f1-3 "${ROOT}/proc/loadavg" 2>/dev/null || true)"
     fi
 }
 
@@ -1023,7 +1039,7 @@ disk_report() {
     local target="${ROOT}/opt"
     [ -d "${target}" ] || target="${ROOT:-/}"
     local avail_kb avail_mb
-    avail_kb="$(df -Pk "${target}" 2>/dev/null | awk 'NR==2 {print $4}')"
+    avail_kb="$(df -Pk "${target}" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
     case "${avail_kb}" in ""|*[!0-9]*) warn "فضای آزاد دیسک خوانده نشد."; return 0 ;; esac
     avail_mb=$((avail_kb / 1024))
     info "فضای آزاد دیسک: ${avail_mb}MB"
@@ -1613,18 +1629,37 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
 # تا نصب خودکار گیر نکند.
 prompt_node_name() {
     [ -n "${NAME}" ] && return 0
-    local answer=""
+    local answer="" interactive=0 use_tty=0 read_ok=1
     if (exec 3<>/dev/tty) 2>/dev/null; then
-        printf 'اسم نود را وارد کنید [node1]: ' > /dev/tty
-        IFS= read -r answer < /dev/tty || answer=""
+        interactive=1; use_tty=1
     elif [ -t 0 ]; then
-        printf 'اسم نود را وارد کنید [node1]: '
-        IFS= read -r answer || answer=""
+        interactive=1
     fi
-    # trim spaces
-    answer="$(printf '%s' "${answer}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    NAME="${answer:-node1}"
-    valid_name "${NAME}" || die "نام نود معتبر نیست: «${NAME}» (حروف کوچک انگلیسی، عدد و خط تیره، شروع با حرف، حداکثر ۲۰ نویسه)."
+    if [ "${interactive}" != "1" ]; then
+        NAME="node1"
+        return 0
+    fi
+    while true; do
+        answer=""; read_ok=1
+        if [ "${use_tty}" = "1" ]; then
+            printf 'اسم نود را وارد کنید [node1]: ' > /dev/tty
+            IFS= read -r answer < /dev/tty || read_ok=0
+        else
+            printf 'اسم نود را وارد کنید [node1]: '
+            IFS= read -r answer || read_ok=0
+        fi
+        # trim spaces
+        answer="$(printf '%s' "${answer}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        if [ "${read_ok}" != "1" ] && [ -z "${answer}" ]; then
+            die "ورودی اسم نود خوانده نشد و نصب متوقف شد؛ چیزی تغییر نکرد. دستور را در ترمینال دوباره اجرا کنید یا اسم را با --name بدهید."
+        fi
+        NAME="${answer:-node1}"
+        if valid_name "${NAME}"; then
+            break
+        fi
+        warn "نام نود معتبر نیست: «${NAME}» — فقط حروف کوچک انگلیسی، عدد و خط تیره، شروع با حرف، حداکثر ۲۰ نویسه و بدون فاصله (مثل host یا node1). دوباره وارد کنید."
+    done
+    info "اسم نود: «${NAME}» — حالا سرور و پورت‌ها بررسی می‌شود، بعد آدرس پنل و کد اتصال همین مشتری پرسیده می‌شود."
 }
 
 # افزودن/وصل‌کردن یک اتصال جدا روی نمونهٔ موجود (gateway یا نمونهٔ

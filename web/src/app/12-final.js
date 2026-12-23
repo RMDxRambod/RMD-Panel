@@ -314,14 +314,16 @@ function showToast(msg, type = 'info') {
   // filled from a Go map reshuffles on every open.
   let policyCatalog = [];
   let policyLabels = {};
-  // Gaming-only: social/streaming categories are always locked and can
-  // never be attached to a subscriber, whatever the catalogue says.
-  const LOCKED_SOCIAL_POLICY_KEYS = new Set([
+  // Gaming-only: non-gaming categories are not shown at all — no locked
+  // rows, no badges — whatever the catalogue says.
+  const NON_GAMING_POLICY_KEYS = new Set([
     'enable_discord', 'enable_twitch', 'enable_kick', 'enable_spotify',
-    'enable_soundcloud', 'enable_google', 'enable_social'
+    'enable_soundcloud', 'enable_google', 'enable_social',
+    'enable_platforms_extra', 'enable_ai', 'enable_dev403',
+    'enable_adblock', 'enable_familysafe', 'enable_downloads'
   ]);
-  const isLockedPolicy = (e) => !!e && (e.locked === true || LOCKED_SOCIAL_POLICY_KEYS.has(e.key));
-  const isLockedPolicyKey = (k) => LOCKED_SOCIAL_POLICY_KEYS.has(k) ||
+  const isNonGamingPolicy = (e) => !!e && (e.locked === true || NON_GAMING_POLICY_KEYS.has(e.key));
+  const isNonGamingPolicyKey = (k) => NON_GAMING_POLICY_KEYS.has(k) ||
     policyCatalog.some(e => e.key === k && e.locked === true);
   let policyCatalogError = '';
   let policyCatalogPromise = null;
@@ -343,7 +345,7 @@ function showToast(msg, type = 'info') {
         // not an error worth blocking on — but it is still an empty picker, so say so
         // rather than leave the operator looking at "No matching policies found".
         if (list.length === 0) throw new Error('empty catalog');
-        policyCatalog = list.filter(e => e && typeof e.key === 'string' && e.key !== '');
+        policyCatalog = list.filter(e => e && typeof e.key === 'string' && e.key !== '' && !isNonGamingPolicy(e));
         policyLabels = {};
         policyCatalog.forEach(e => { policyLabels[e.key] = e.label || e.key; });
         policyCatalogError = '';
@@ -435,17 +437,6 @@ function showToast(msg, type = 'info') {
         const k = e.key;
         const label = e.label || k;
         const isSelected = selected.includes(k);
-        if (isLockedPolicy(e)) {
-          return `
-          <button type="button" disabled class="policy-option-item flex w-full items-center justify-between px-3 py-2 text-slate-500 cursor-not-allowed text-xs text-start" data-key="${escapeHTML(k)}" data-locked="1" aria-pressed="false" title="Locked — gaming only">
-            <span class="flex items-center gap-2">
-              <span class="w-1.5 h-1.5 rounded-full bg-slate-600"></span>
-              <span>${escapeHTML(label)} 🔒</span>
-            </span>
-            <span class="text-[10px]">Locked</span>
-          </button>
-        `;
-        }
         // A sinkholing category takes domains away instead of routing them. Marked,
         // because "FamilySafe Protection" beside twenty games reads like one more game.
         const kindDot = e.blocking
@@ -516,7 +507,7 @@ function showToast(msg, type = 'info') {
       const option = e.target.closest('.policy-option-item');
       if (!option) return;
       const key = option.getAttribute('data-key');
-      if (!key || option.dataset.locked === '1' || isLockedPolicyKey(key)) return;
+      if (!key || isNonGamingPolicyKey(key)) return;
 
       if (selected.includes(key)) {
         selected = selected.filter(p => p !== key);
@@ -540,7 +531,7 @@ function showToast(msg, type = 'info') {
         // nothing and then render "Inheriting all global policies" — the exact opposite
         // of what was asked for.
         await loadPolicyCatalog();
-        selected = policyCatalog.filter(e => !isLockedPolicy(e)).map(e => e.key);
+        selected = policyCatalog.map(e => e.key);
         if (selected.length === 0) {
           showToast(policyCatalogError || 'No policies available to select', 'error');
         }
@@ -569,15 +560,15 @@ function showToast(msg, type = 'info') {
     });
 
     return {
-      get: () => selected.filter(k => !isLockedPolicyKey(k)),
+      get: () => selected.filter(k => !isNonGamingPolicyKey(k)),
       // set() also prefetches the catalogue: the tags fall back to the raw key until
       // it arrives, so an operator who only glances at the attached policies should
       // read "Riot Games & Valorant", not "enable_riot".
       set: (arr) => {
-        selected = (Array.isArray(arr) ? [...arr] : []).filter(k => !LOCKED_SOCIAL_POLICY_KEYS.has(k));
+        selected = (Array.isArray(arr) ? [...arr] : []).filter(k => !NON_GAMING_POLICY_KEYS.has(k));
         renderTags();
         loadPolicyCatalog().then(() => {
-          selected = selected.filter(k => !isLockedPolicyKey(k));
+          selected = selected.filter(k => !isNonGamingPolicyKey(k));
           renderTags();
         });
       },

@@ -162,99 +162,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 
-// =======================================================
-// PLAN POLICY LOCKS
-// =======================================================
-// Gaming-only: Discord/Twitch/Kick/Spotify/SoundCloud/Google/Social
-// are always locked, as are platforms-extra, ai, dev403, adblock,
-// familysafe and downloads. The server enforces the same lock in the
-// matcher; this only mirrors it so a locked category never looks
-// switchable.
-const PLAN_GAMING_PRESETS = [
-  'preset-riot', 'preset-epic', 'preset-steam', 'preset-pubg', 'preset-cod',
-  'preset-supercell', 'preset-ea', 'preset-blizzard', 'preset-ubisoft',
-  'preset-rockstar', 'preset-xbox', 'preset-playstation', 'preset-roblox',
-  'preset-shooters-extra', 'preset-anime-gacha', 'preset-sports-racing',
-  'preset-coop-survival'
-];
-const PLAN_SOCIAL_PRESETS = [
-  'preset-discord', 'preset-spotify', 'preset-twitch', 'preset-kick',
-  'preset-google', 'preset-social'
-];
-const PLAN_ALWAYS_LOCKED_PRESETS = [
-  ...PLAN_SOCIAL_PRESETS,
-  'preset-platforms-extra', 'preset-ai', 'preset-dev403',
-  'preset-adblock', 'preset-familysafe', 'preset-downloads'
-];
-
-// applyPlanPolicyLocks renders the always-locked categories: dimmed,
-// switches off and disabled, lock badge by the title. Called from
-// renderConfig (after the stored values are painted) and once at boot,
-// so no render path can leave a locked category looking on.
-function applyPlanPolicyLocks() {
-  const locked = new Set(PLAN_ALWAYS_LOCKED_PRESETS);
-  const all = [...PLAN_GAMING_PRESETS, ...PLAN_ALWAYS_LOCKED_PRESETS];
-  all.forEach((id) => {
-    const input = document.getElementById(id);
-    if (!input) return;
-    const card = input.closest('.policy-card');
-    if (locked.has(id)) {
-      input.checked = false;
-      input.disabled = true;
-      input.dataset.planLocked = '1';
-      if (card) {
-        card.classList.add('policy-card-plan-locked');
-        if (!card.querySelector('.policy-lock-badge')) {
-          const badge = document.createElement('span');
-          badge.className = 'policy-lock-badge';
-          badge.title = 'Locked in every plan';
-          const icon = document.createElement('i');
-          icon.setAttribute('data-feather', 'lock');
-          icon.setAttribute('aria-hidden', 'true');
-          const label = document.createElement('span');
-          label.textContent = 'Locked';
-          badge.appendChild(icon);
-          badge.appendChild(label);
-          const title = card.querySelector('h4');
-          if (title) title.appendChild(badge);
-        }
-      }
-    } else {
-      delete input.dataset.planLocked;
-      input.disabled = false;
-      if (card) {
-        card.classList.remove('policy-card-plan-locked');
-        card.querySelector('.policy-lock-badge')?.remove();
-      }
-    }
-  });
-  // Quick profiles: only gaming is available; streamer/dev/privacy
-  // stay locked (gaming-only).
-  const profileState = {
-    'profile-gaming-btn': true,
-    'profile-streamer-btn': false,
-    'profile-dev-btn': false,
-    'profile-privacy-btn': false
-  };
-  Object.entries(profileState).forEach(([id, allowed]) => {
-    const btn = document.getElementById(id);
-    if (!btn) return;
-    btn.disabled = !allowed;
-    btn.classList.toggle('policy-locked-profile', !allowed);
-    if (!allowed) btn.title = 'Locked — gaming only'; else btn.removeAttribute('title');
-  });
-  safeFeatherReplace();
-}
-
 function initPanelExtras() {
-  applyPlanPolicyLocks();
   loadBotSettings();
   loadSubscriptionLogo();
 }
-
-document.addEventListener('DOMContentLoaded', () => {
-  applyPlanPolicyLocks();
-});
 
 function panelT(s) {
   return (window.HyperI18N && window.HyperI18N.t) ? window.HyperI18N.t(s) : s;

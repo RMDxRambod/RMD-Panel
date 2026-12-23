@@ -24,11 +24,12 @@ interface FormValues {
 }
 
 const QUICK_DAYS = [7, 30, 90, 180, 365]
-// Gaming-only: social/streaming categories are always locked and can
-// never be attached to a subscriber.
-const LOCKED_SOCIAL_POLICIES = new Set([
+// Gaming-only: non-gaming categories are never shown or attached.
+const NON_GAMING_POLICIES = new Set([
   'enable_discord', 'enable_twitch', 'enable_kick', 'enable_spotify',
   'enable_soundcloud', 'enable_google', 'enable_social',
+  'enable_platforms_extra', 'enable_ai', 'enable_dev403',
+  'enable_adblock', 'enable_familysafe', 'enable_downloads',
 ])
 const expiryForDays = (days: number) => toLocalInput(new Date(Date.now() + days * 86400000).toISOString())
 
@@ -77,7 +78,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       ip: client?.allowed_ips?.[0] ?? '',
       traffic: client?.traffic_limit_gb || null,
       cycle: ['daily', 'weekly', 'monthly'].includes(client?.traffic_reset_cycle ?? '') ? client?.traffic_reset_cycle : '',
-      policies: (client?.custom_policies ?? []).filter((k) => !LOCKED_SOCIAL_POLICIES.has(k)),
+      policies: (client?.custom_policies ?? []).filter((k) => !NON_GAMING_POLICIES.has(k)),
       // Legacy social/combined records edit as gaming.
       profile_plan: 'gaming',
       note: client?.note ?? '',
@@ -103,7 +104,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       const base = {
         traffic_limit_gb: v.traffic ?? 0,
         traffic_reset_cycle: v.cycle ?? '',
-        custom_policies: (v.policies ?? []).filter((k) => !LOCKED_SOCIAL_POLICIES.has(k) && !lockedKeys.has(k)),
+        custom_policies: (v.policies ?? []).filter((k) => !NON_GAMING_POLICIES.has(k) && !lockedKeys.has(k)),
         profile_plan: 'gaming',
       }
       const exp = fromLocalInput(v.expiry)
@@ -255,7 +256,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                       allowClear
                       loading={catalog.isLoading}
                       optionFilterProp="label"
-                      options={(catalog.data?.catalog ?? []).map((p) => ({ value: p.key, label: p.locked ? `${p.label || p.key} 🔒` : p.label || p.key, disabled: p.locked === true || LOCKED_SOCIAL_POLICIES.has(p.key) }))}
+                      options={(catalog.data?.catalog ?? []).filter((p) => !p.locked && !NON_GAMING_POLICIES.has(p.key)).map((p) => ({ value: p.key, label: p.label || p.key }))}
                     />
                   </Form.Item>
                   {editing && (
