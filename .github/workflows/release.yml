@@ -85,7 +85,9 @@ jobs:
           mkdir -p dist
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/rmd-panel-linux-amd64 ./cmd/whiteprivatedns
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/rmd-panel-linux-arm64 ./cmd/whiteprivatedns
-          cp scripts/install-rmd-panel.sh scripts/install-rmd-node.sh dist/
+          cp scripts/install-rmd-panel.sh scripts/install-rmd-node.sh scripts/rmd.sh dist/
+          PANEL_VERSION="$(sed -n 's/^PANEL_VERSION = "\([^"]*\)"/\1/p' panel-host/app.py | head -1)"
+          printf '{\"version\": \"%s\"}\n' "$PANEL_VERSION" > dist/panel-version.json
           # Pin this release's binary checksums into the shipped
           # installers so installer and binary always match.
           AMD64_SHA="$(sha256sum dist/rmd-panel-linux-amd64 | cut -d' ' -f1)"
@@ -93,9 +95,9 @@ jobs:
           sed -i "s/^RELEASE_SHA256_AMD64=.*/RELEASE_SHA256_AMD64=\"$AMD64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
           sed -i "s/^RELEASE_SHA256_ARM64=.*/RELEASE_SHA256_ARM64=\"$ARM64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
           # cPanel host package: runtime files only, no tests/screenshots.
-          zip -r dist/RMD-PANEL-Host-cPanel.zip panel-host/app.py panel-host/dns_sales.py panel-host/passenger_wsgi.py panel-host/admin_cli.py panel-host/requirements.txt panel-host/README.fa.md panel-host/BOT-README.fa.md panel-host/assets
+          zip -r dist/RMD-PANEL-Host-cPanel.zip panel-host/app.py panel-host/dns_sales.py panel-host/miniapp.py panel-host/gateways.py panel-host/passenger_wsgi.py panel-host/admin_cli.py panel-host/requirements.txt panel-host/README.fa.md panel-host/BOT-README.fa.md panel-host/assets
           cd dist
-          sha256sum install-rmd-panel.sh install-rmd-node.sh rmd-panel-linux-amd64 rmd-panel-linux-arm64 RMD-PANEL-Host-cPanel.zip > SHA256SUMS.txt
+          sha256sum install-rmd-panel.sh install-rmd-node.sh rmd.sh panel-version.json rmd-panel-linux-amd64 rmd-panel-linux-arm64 RMD-PANEL-Host-cPanel.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -la
 
@@ -106,6 +108,8 @@ jobs:
           files: |
             dist/install-rmd-panel.sh
             dist/install-rmd-node.sh
+            dist/rmd.sh
+            dist/panel-version.json
             dist/rmd-panel-linux-amd64
             dist/rmd-panel-linux-arm64
             dist/RMD-PANEL-Host-cPanel.zip

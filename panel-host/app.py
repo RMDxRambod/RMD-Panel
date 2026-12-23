@@ -8398,7 +8398,7 @@ def join_code_shown_page(req, gateway, raw_code, rotated=False):
            "Join endpoint (outbound from the gateway; no inbound port "
            "needed):" if en else
            "آدرس اتصال (خروجی از سرور نود؛ پورت ورودی لازم نیست):",
-           CONNECT_URL,
+           "https://" + (getattr(req, "host", "") or CONNECT_DOMAIN),
            ("Run the node installer on the server, enter the panel "
             "address above and this code; the node detects its "
             "IP/domain and connects outbound, then waits in pending "
@@ -8456,7 +8456,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.23"
+PANEL_VERSION = "1.0.24"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -11326,10 +11326,10 @@ def _reseller_join_code_page(req, reseller, gateway, raw_code):
            "دستور را با دسترسی root اجرا کنید.",
            ("The installer asks for the node name first; then, when "
             "asked for the panel address, enter %s and paste the "
-            "join code above." % CONNECT_URL) if en else
+            "join code above." % ("https://" + (getattr(req, "host", "") or CONNECT_DOMAIN))) if en else
            ("نصاب اول اسم نود را می‌پرسد؛ بعد وقتی آدرس پنل را "
             "خواست، %s را وارد کنید و کد بالا را بزنید."
-            % CONNECT_URL),
+            % ("https://" + (getattr(req, "host", "") or CONNECT_DOMAIN))),
            "Come back here and approve the pending server. "
            "Until approval, no user service or config is active."
            if en else

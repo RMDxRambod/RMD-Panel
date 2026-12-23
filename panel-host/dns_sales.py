@@ -964,13 +964,16 @@ def bulk_extend_dns(conn, scope, days, now=None):
     now = int(now or time.time())
     owner = "" if scope == MAIN else scope
     rows = conn.execute(
-        "SELECT id,expires_at FROM node_users WHERE "
-        "COALESCE(reseller_id,'')=?", (owner,)).fetchall()
+        "SELECT u.id,u.expires_at,n.gateway_id FROM node_users u "
+        "JOIN nodes n ON n.id=u.node_id WHERE "
+        "COALESCE(u.reseller_id,'')=?", (owner,)).fetchall()
     for row in rows:
         base = max(now, int(row["expires_at"] or 0))
         conn.execute(
             "UPDATE node_users SET expires_at=?,updated_at=? "
             "WHERE id=?", (base + days * 86400, now, row["id"]))
+    for gateway_id in {row["gateway_id"] for row in rows}:
+        master.bump_gateway_config(conn, gateway_id, now)
     return len(rows)
 
 
@@ -6348,15 +6351,19 @@ class DnsSalesBot:
             owner = "" if self.scope == MAIN else self.scope
             now = self.app.now()
             rows = conn.execute(
-                "SELECT id,expires_at FROM node_users WHERE "
-                "telegram_user_id=? AND COALESCE(reseller_id,'')=? "
-                "AND enabled=1", (target, owner)).fetchall()
+                "SELECT u.id,u.expires_at,n.gateway_id "
+                "FROM node_users u JOIN nodes n ON n.id=u.node_id "
+                "WHERE u.telegram_user_id=? "
+                "AND COALESCE(u.reseller_id,'')=? "
+                "AND u.enabled=1", (target, owner)).fetchall()
             for x in rows:
                 base = max(now, int(x["expires_at"] or 0))
                 conn.execute(
                     "UPDATE node_users SET expires_at=?,"
                     "updated_at=? WHERE id=?",
                     (base + days * 86400, now, x["id"]))
+            for gateway_id in {x["gateway_id"] for x in rows}:
+                master.bump_gateway_config(conn, gateway_id, now)
             self._log(conn, user_id, "user_extend",
                       "%s:%d:%d" % (target, days, len(rows)))
             self.clear_session(conn, user_id)
