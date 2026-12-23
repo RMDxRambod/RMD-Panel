@@ -1348,6 +1348,15 @@ CREATE TABLE IF NOT EXISTS sales_orders (
     gateway_txn TEXT NOT NULL DEFAULT '',
     discount_code TEXT NOT NULL DEFAULT '',
     discount_amount INTEGER NOT NULL DEFAULT 0,
+    -- 1 while this order holds one reserved use of discount_code
+    -- (counted in sales_discounts.used_count from creation, so a
+    -- pending order cannot be bypassed past max_uses; released on
+    -- reject/expiry, kept on approve).
+    discount_reserved INTEGER NOT NULL DEFAULT 0,
+    -- When the current receipt was submitted; the auto-approve
+    -- timer runs from here, not from created_at, so a resubmitted
+    -- receipt waits the full review window again.
+    receipt_submitted_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1844,6 +1853,9 @@ def migrate_db(conn):
                 ("discount_code", "TEXT NOT NULL DEFAULT ''"),
                 ("discount_amount",
                  "INTEGER NOT NULL DEFAULT 0"),
+                ("discount_reserved",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("receipt_submitted_at", "INTEGER"),
                 ("trust_posted_at", "INTEGER"))),
             ("sales_bot_users", (
                 ("balance", "INTEGER NOT NULL DEFAULT 0"),
@@ -1956,6 +1968,33 @@ def migrate_db(conn):
         "reseller_id,started_at) SELECT id,reseller_id,created_at "
         "FROM node_users WHERE reseller_id<>''")
     _migrate_gaming_only(conn)
+    conn.commit()
+    # Discount reservations + receipt timer backfill (idempotent,
+    # serialized so two processes migrating at once cannot count a
+    # legacy pending order twice): pending orders created before
+    # reservations existed hold their discount use from now on, and
+    # a receipt already on file counts as submitted at its last
+    # update (the resubmit time for a replaced receipt).
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "UPDATE sales_discounts SET used_count=used_count+("
+            "SELECT COUNT(*) FROM sales_orders o "
+            "WHERE o.owner=sales_discounts.owner "
+            "AND o.discount_code=sales_discounts.code "
+            "AND o.status='pending' AND o.discount_reserved=0)")
+        conn.execute(
+            "UPDATE sales_orders SET discount_reserved=1 "
+            "WHERE status='pending' AND discount_code<>'' "
+            "AND discount_reserved=0")
+        conn.execute(
+            "UPDATE sales_orders SET receipt_submitted_at="
+            "COALESCE(NULLIF(updated_at,0),created_at) "
+            "WHERE receipt_submitted_at IS NULL AND "
+            "(receipt_file_id<>'' OR receipt_text<>'')")
+    except Exception:
+        conn.rollback()
+        raise
     conn.commit()
 
 
@@ -8456,7 +8495,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.24"
+PANEL_VERSION = "1.0.25"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -10708,6 +10747,32 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
             "revoked_at IS NULL", (now, reseller_id))
         conn.execute("UPDATE node_users SET reseller_id='' "
                      "WHERE reseller_id=?", (reseller_id,))
+        # Pending orders move to main below; their discount
+        # reservations must move with them, or a later reject
+        # would release (decrement) a same-named main code.
+        for _disc in conn.execute(
+                "SELECT discount_code AS code,COUNT(*) AS c "
+                "FROM sales_orders "
+                "WHERE owner=? AND status='pending' "
+                "AND discount_reserved=1 AND discount_code<>'' "
+                "GROUP BY discount_code",
+                (reseller_id,)).fetchall():
+            _main_disc = conn.execute(
+                "SELECT id FROM sales_discounts WHERE owner='main' "
+                "AND code=?", (_disc["code"],)).fetchone()
+            if _main_disc is None:
+                conn.execute(
+                    "UPDATE sales_discounts SET owner='main' "
+                    "WHERE owner=? AND code=?",
+                    (reseller_id, _disc["code"]))
+            else:
+                conn.execute(
+                    "UPDATE sales_discounts SET "
+                    "used_count=used_count+? WHERE owner='main' "
+                    "AND code=?", (_disc["c"], _disc["code"]))
+                conn.execute(
+                    "DELETE FROM sales_discounts WHERE owner=? "
+                    "AND code=?", (reseller_id, _disc["code"]))
         conn.execute("UPDATE sales_orders SET owner='main' "
                      "WHERE owner=? AND status='pending'",
                      (reseller_id,))

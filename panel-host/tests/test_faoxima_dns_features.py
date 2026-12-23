@@ -257,6 +257,42 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
             conn, order["id"])["status"], "approved")
         conn.close()
 
+    def test_auto_timer_runs_from_resubmitted_receipt(self):
+        self.main_bot()
+        offer_id = self.add_offer("main")
+        self.seed_buyer("main", 111)
+        conn = self.conn()
+        offer = dns_sales.get_offer(conn, offer_id)
+        # Created long ago and rejected: created_at is far past
+        # the auto window, but the new receipt is not.
+        order = dns_sales.create_order(
+            conn, "main", offer, 111, "buyer",
+            receipt_kind="text", receipt_text="old receipt",
+            now=self.clock[0] - 7200, payment_method="card")
+        dns_sales.reject_order(conn, order["id"], "panel",
+                               now=self.clock[0] - 3600)
+        conn.commit()
+        self.set_config("main", card_review_mode="auto",
+                        card_auto_minutes=30)
+        self.assertTrue(dns_sales.resubmit_receipt(
+            conn, order["id"], 111, "", "text", "new receipt",
+            now=self.clock[0]))
+        conn.commit()
+        fresh = dns_sales.get_order(conn, order["id"])
+        self.assertEqual(fresh["receipt_submitted_at"],
+                         self.clock[0])
+        self.assertEqual(dns_sales.process_auto_receipts(
+            self.panel_app, conn, transport=self.transport), 0)
+        self.clock[0] += 29 * 60
+        self.assertEqual(dns_sales.process_auto_receipts(
+            self.panel_app, conn, transport=self.transport), 0)
+        self.clock[0] += 2 * 60
+        self.assertEqual(dns_sales.process_auto_receipts(
+            self.panel_app, conn, transport=self.transport), 1)
+        self.assertEqual(dns_sales.get_order(
+            conn, order["id"])["status"], "approved")
+        conn.close()
+
     def test_card_hidden_until_first_paid_order(self):
         bot = self.main_bot()
         offer_id = self.add_offer("main")

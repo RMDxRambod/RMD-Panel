@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import sys
+import threading
 import unittest
 from urllib.parse import urlencode
 
@@ -286,6 +287,130 @@ class MiniAppTest(unittest.TestCase):
         url = miniapp.miniapp_url(self.panel_app, conn, rid)
         conn.close()
         self.assertIn("reseller.example.com/miniapp/", url)
+
+    def test_concurrent_same_idempotency_key_executes_once(self):
+        headers = self.session(111)
+        self.accept(headers)
+        barrier = threading.Barrier(8)
+        results, errors = [], []
+
+        def worker():
+            try:
+                barrier.wait(timeout=10)
+                results.append(self.api(headers, "buy", {
+                    "offer_id": self.offer_id, "method": "card",
+                    "receipt_text": "receipt concurrent",
+                    "idempotency_key": "concurrent-1"}))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker)
+                   for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse(errors)
+        self.assertEqual([r["status"] for r in results], [200] * 8)
+        codes = {json.loads(r["body"])["order_code"]
+                 for r in results}
+        self.assertEqual(len(codes), 1)
+        self.assertEqual(
+            len(self.db("SELECT * FROM sales_orders")), 1)
+        # A failed action releases its claim: the same key can be
+        # retried after fixing the input.
+        resp = self.api(headers, "buy", {
+            "offer_id": self.offer_id, "method": "card",
+            "receipt_text": "receipt retry",
+            "discount_code": "NOPE",
+            "idempotency_key": "retry-1"})
+        self.assertEqual(resp["status"], 400)
+        resp = self.api(headers, "buy", {
+            "offer_id": self.offer_id, "method": "card",
+            "receipt_text": "receipt retry",
+            "idempotency_key": "retry-1"})
+        self.assertEqual(resp["status"], 200, resp["body"])
+        self.assertEqual(
+            len(self.db("SELECT * FROM sales_orders")), 2)
+        # An abandoned pending claim (owner crashed) is taken over
+        # instead of locking the key forever.
+        conn = self.conn()
+        miniapp.ensure_tables(conn)
+        conn.execute(
+            "INSERT INTO miniapp_idempotency(scope,"
+            "telegram_user_id,idem_key,response_json,created_at,"
+            "state) VALUES('main','111','stale-1','',?,'pending')",
+            (self.clock[0] - miniapp.IDEM_PENDING_TTL - 1,))
+        conn.commit(); conn.close()
+        resp = self.api(headers, "buy", {
+            "offer_id": self.offer_id, "method": "card",
+            "receipt_text": "receipt stale",
+            "idempotency_key": "stale-1"})
+        self.assertEqual(resp["status"], 200, resp["body"])
+        self.assertEqual(
+            len(self.db("SELECT * FROM sales_orders")), 3)
+
+    def test_resend_receipt_auto_timer_and_none_parity(self):
+        headers = self.session(111)
+        self.accept(headers)
+        conn = self.conn()
+        offer = dns_sales.get_offer(conn, self.offer_id)
+        # Old order, rejected; the resubmitted receipt must wait
+        # the full auto window from resubmission, not created_at.
+        order = dns_sales.create_order(
+            conn, "main", offer, 111, "buyer",
+            receipt_kind="text", receipt_text="old receipt",
+            now=self.clock[0] - 7200, payment_method="card")
+        dns_sales.reject_order(conn, order["id"], "panel",
+                               now=self.clock[0] - 3600)
+        dns_sales.update_bot_config(
+            conn, "main", {"card_review_mode": "auto",
+                           "card_auto_minutes": 30},
+            now=self.clock[0])
+        conn.commit(); conn.close()
+        resp = self.api(headers, "orders/resend", {
+            "order_id": order["id"],
+            "receipt_text": "new receipt",
+            "idempotency_key": "resend-auto-1"})
+        self.assertEqual(resp["status"], 200, resp["body"])
+        self.assertEqual(json.loads(resp["body"])["status"],
+                         "pending")
+        row = self.db("SELECT * FROM sales_orders WHERE id=?",
+                      (order["id"],))[0]
+        self.assertEqual(row["receipt_submitted_at"],
+                         self.clock[0])
+        conn = self.conn()
+        self.assertEqual(dns_sales.process_auto_receipts(
+            self.panel_app, conn, transport=self.transport), 0)
+        self.clock[0] += 31 * 60
+        self.assertEqual(dns_sales.process_auto_receipts(
+            self.panel_app, conn, transport=self.transport), 1)
+        conn.close()
+        # "none" parity with the bot: a resubmitted receipt is
+        # approved immediately in the mini app too.
+        headers = self.session(111)
+        conn = self.conn()
+        offer = dns_sales.get_offer(conn, self.offer_id)
+        order2 = dns_sales.create_order(
+            conn, "main", offer, 111, "buyer",
+            receipt_kind="text", receipt_text="old receipt 2",
+            now=self.clock[0] - 7200, payment_method="card")
+        dns_sales.reject_order(conn, order2["id"], "panel",
+                               now=self.clock[0] - 3600)
+        dns_sales.update_bot_config(
+            conn, "main", {"card_review_mode": "none"},
+            now=self.clock[0])
+        conn.commit(); conn.close()
+        resp = self.api(headers, "orders/resend", {
+            "order_id": order2["id"],
+            "receipt_text": "new receipt 2",
+            "idempotency_key": "resend-none-1"})
+        self.assertEqual(resp["status"], 200, resp["body"])
+        self.assertEqual(json.loads(resp["body"])["status"],
+                         "approved")
+        self.assertEqual(
+            self.db("SELECT status FROM sales_orders WHERE id=?",
+                    (order2["id"],))[0]["status"], "approved")
 
     def test_miniapp_disable_setting(self):
         conn = self.conn()

@@ -1028,7 +1028,15 @@ def apply_cashback(app, conn, order):
 
 
 def process_auto_receipts(app, conn, transport=None):
-    """Approve card receipts per card_review_mode; no cron needed."""
+    """Approve card receipts per card_review_mode; no cron needed.
+
+    The auto timer runs from receipt_submitted_at (when the current
+    receipt arrived), never from created_at: a receipt resubmitted
+    after rejection waits the full card_auto_minutes again. Also
+    sweeps expired unpaid-gateway discount reservations.
+    """
+    if release_expired_discount_reservations(conn, now=app.now()):
+        conn.commit()
     done = 0
     scopes = [MAIN] + [r["id"] for r in conn.execute(
         "SELECT id FROM resellers WHERE bot_enabled=1").fetchall()]
@@ -1045,8 +1053,10 @@ def process_auto_receipts(app, conn, transport=None):
         rows = conn.execute(
             "SELECT * FROM sales_orders WHERE owner=? AND "
             "status='pending' AND payment_method='card' AND "
-            "created_at<=? AND (receipt_file_id<>'' OR "
-            "receipt_text<>'') ORDER BY created_at LIMIT 20",
+            "COALESCE(receipt_submitted_at,created_at)<=? AND "
+            "(receipt_file_id<>'' OR receipt_text<>'') "
+            "ORDER BY COALESCE(receipt_submitted_at,created_at) "
+            "LIMIT 20",
             (scope, cutoff)).fetchall()
         bot = DnsSalesBot(app, scope, transport=transport)
         for order in rows:
@@ -2128,8 +2138,82 @@ def wallet_move(conn, scope, telegram_user_id, amount, kind,
     return wallet_balance(conn, scope, telegram_user_id)
 
 
+# An unpaid gateway order holds its discount reservation for at
+# most this long; after that the reservation expires (the order is
+# rejected as expired) so a never-paid checkout cannot block a
+# max_uses code forever. Card orders wait for the admin instead.
+DISCOUNT_RESERVATION_TTL = 86400
+
+
+def _reserve_discount(conn, owner, code, now):
+    """Atomically claim one use of a discount code.
+
+    used_count is incremented at order creation (the reservation),
+    not at approval, so pending orders count against max_uses and
+    concurrent orders cannot both take the last use: the conditional
+    UPDATE is the claim. Caller commits or rolls back. Raises
+    ProvisionError when the code is unknown, disabled, outside its
+    window, or exhausted (including by pending reservations).
+    """
+    code = (code or "").strip().upper()
+    release_expired_discount_reservations(conn, now=now)
+    cur = conn.execute(
+        "UPDATE sales_discounts SET used_count=used_count+1 "
+        "WHERE owner=? AND code=? AND enabled=1 "
+        "AND (starts_at IS NULL OR starts_at<=?) "
+        "AND (expires_at IS NULL OR expires_at>=?) "
+        "AND (max_uses=0 OR used_count<max_uses)",
+        (owner, code, now, now))
+    if cur.rowcount == 0:
+        raise ProvisionError(
+            "کد تخفیف معتبر نیست یا ظرفیت استفاده‌اش تمام شده است.")
+    return code
+
+
+def _release_discount(conn, owner, code):
+    """Give back one reserved use. Caller commits."""
+    conn.execute(
+        "UPDATE sales_discounts SET used_count="
+        "CASE WHEN used_count>0 THEN used_count-1 ELSE 0 END "
+        "WHERE owner=? AND code=?",
+        (owner, (code or "").strip().upper()))
+
+
+def release_expired_discount_reservations(conn, now=None):
+    """Expire stale unpaid gateway orders, freeing their discount.
+
+    Only gateway checkouts expire: a card receipt pending admin
+    review keeps its reservation until approved or rejected.
+    Caller commits. Returns how many orders expired.
+    """
+    now = int(now or time.time())
+    rows = conn.execute(
+        "SELECT id,owner,discount_code FROM sales_orders WHERE "
+        "status='pending' AND discount_reserved=1 AND "
+        "discount_code<>'' AND payment_method LIKE 'gateway:%' "
+        "AND created_at<=?",
+        (now - DISCOUNT_RESERVATION_TTL,)).fetchall()
+    done = 0
+    for row in rows:
+        cur = conn.execute(
+            "UPDATE sales_orders SET status='rejected',"
+            "reject_reason='other',decided_by='expired',"
+            "decided_at=?,updated_at=?,discount_reserved=0 "
+            "WHERE id=? AND status='pending' "
+            "AND discount_reserved=1",
+            (now, now, row["id"]))
+        if cur.rowcount:
+            _release_discount(conn, row["owner"],
+                              row["discount_code"])
+            done += 1
+    return done
+
+
 def find_discount(conn, owner, code, now=None):
     now = int(now or time.time())
+    # Lazy expiry: a stale unpaid gateway reservation must not make
+    # a still-valid code look exhausted here.
+    release_expired_discount_reservations(conn, now=now)
     row = conn.execute(
         "SELECT * FROM sales_discounts WHERE owner=? AND code=? "
         "AND enabled=1", (owner, (code or "").strip().upper())
@@ -2201,13 +2285,36 @@ def create_order(conn, owner, offer, telegram_user_id,
         raise ProvisionError("this product is not on sale")
     now = int(now or time.time())
     order_id = uuid.uuid4().hex
+    discount_code = (discount_code or "").strip().upper()
+    reserved = 0
+    if discount_code:
+        # Reserve the discount use atomically with the pending
+        # order: BEGIN IMMEDIATE takes the write lock up front so a
+        # concurrent order cannot slip between the max_uses check
+        # and the claim (the conditional UPDATE in _reserve_discount
+        # is the claim itself). Caller commits/rolls back as before.
+        began = False
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            began = True
+        try:
+            discount_code = _reserve_discount(
+                conn, owner, discount_code, now)
+            reserved = 1
+        except Exception:
+            if began:
+                conn.rollback()
+            raise
+    has_receipt = bool(receipt_file_id or
+                       (receipt_text or "").strip())
     conn.execute(
         "INSERT INTO sales_orders(id,owner,kind,offer_id,offer_title,"
         "offer_snapshot,telegram_user_id,telegram_username,price,status,"
         "receipt_file_id,receipt_kind,receipt_text,renew_user_id,"
         "renew_reseller_id,payment_method,discount_code,"
-        "discount_amount,created_at,updated_at) VALUES(?,?,?,?,?,"
-        "?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?)",
+        "discount_amount,discount_reserved,receipt_submitted_at,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,"
+        "?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?)",
         (order_id, owner, offer["kind"], offer["id"],
          offer_title(offer, "fa"),
          json.dumps(dict(dict(offer), plan="gaming",
@@ -2223,7 +2330,8 @@ def create_order(conn, owner, offer, telegram_user_id,
          int(offer["price"] or 0) if price is None else int(price),
          receipt_file_id, receipt_kind, (receipt_text or "")[:2000],
          renew_user_id, renew_reseller_id, payment_method,
-         discount_code, int(discount_off or 0), now, now))
+         discount_code, int(discount_off or 0), reserved,
+         now if has_receipt else None, now, now))
     return get_order(conn, order_id)
 
 
@@ -2443,7 +2551,12 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
         conn.execute(
             "UPDATE sales_invite_codes SET used_count=used_count+1 "
             "WHERE code=?", (invite,))
-    if order["discount_code"]:
+    if order["discount_code"] and not (
+            "discount_reserved" in order.keys()
+            and order["discount_reserved"]):
+        # Legacy order created before reservations: count its use
+        # now. A reserved order already counted at creation, so
+        # approving it must not count twice.
         conn.execute(
             "UPDATE sales_discounts SET used_count=used_count+1 "
             "WHERE owner=? AND code=?",
@@ -2484,31 +2597,84 @@ def _redelivery_text(app, conn, order, lang):
 
 def reject_order(conn, order_id, decided_by, reason="other",
                  now=None):
+    """Reject a pending order, releasing its discount reservation.
+
+    The conditional UPDATE is the claim: only the caller that moves
+    pending -> rejected releases the reserved use, exactly once.
+    Caller commits.
+    """
     now = int(now or time.time())
     if reason not in REJECT_REASONS:
         reason = "other"
+    order = get_order(conn, order_id)
     cur = conn.execute(
         "UPDATE sales_orders SET status='rejected',reject_reason=?,"
-        "decided_by=?,decided_at=?,updated_at=? WHERE id=? AND "
-        "status='pending'",
+        "decided_by=?,decided_at=?,updated_at=?,discount_reserved=0 "
+        "WHERE id=? AND status='pending'",
         (reason, decided_by, now, now, order_id))
+    if cur.rowcount and order is not None and \
+            order["discount_code"] and \
+            "discount_reserved" in order.keys() and \
+            order["discount_reserved"]:
+        _release_discount(conn, order["owner"],
+                          order["discount_code"])
     return cur.rowcount > 0
 
 
 def resubmit_receipt(conn, order_id, telegram_user_id,
                      receipt_file_id="", receipt_kind="",
                      receipt_text="", now=None):
-    """Buyer sends a new receipt for a rejected order -> pending."""
+    """Buyer sends a new receipt for a rejected order -> pending.
+
+    The auto-approve timer restarts from this receipt
+    (receipt_submitted_at=now), and the discount use released on
+    reject is reserved again atomically; if the code has since
+    filled up or expired, the resubmit fails and the order stays
+    rejected. Caller commits.
+    """
     now = int(now or time.time())
+    order = get_order(conn, order_id)
+    if order is None or \
+            str(order["telegram_user_id"]) != str(telegram_user_id) \
+            or order["status"] != "rejected":
+        return False
     cur = conn.execute(
         "UPDATE sales_orders SET status='pending',receipt_file_id=?,"
         "receipt_kind=?,receipt_text=?,reject_reason='',"
         "receipt_resubmits=receipt_resubmits+1,decided_by='',"
-        "decided_at=NULL,updated_at=? WHERE id=? AND "
-        "telegram_user_id=? AND status='rejected'",
+        "decided_at=NULL,receipt_submitted_at=?,updated_at=? "
+        "WHERE id=? AND telegram_user_id=? AND status='rejected'",
         (receipt_file_id, receipt_kind, (receipt_text or "")[:2000],
-         now, order_id, str(telegram_user_id)))
-    return cur.rowcount > 0
+         now, now, order_id, str(telegram_user_id)))
+    if not cur.rowcount:
+        return False
+    if order["discount_code"]:
+        try:
+            _reserve_discount(conn, order["owner"],
+                              order["discount_code"], now)
+        except ProvisionError:
+            # Undo the claim above; the order stays rejected and
+            # no reservation is held.
+            conn.execute(
+                "UPDATE sales_orders SET status='rejected',"
+                "receipt_file_id=?,receipt_kind=?,receipt_text=?,"
+                "reject_reason=?,decided_by=?,decided_at=?,"
+                "receipt_submitted_at=?,"
+                "receipt_resubmits=receipt_resubmits-1,"
+                "discount_reserved=0,updated_at=? WHERE id=? AND "
+                "status='pending'",
+                (order["receipt_file_id"], order["receipt_kind"],
+                 order["receipt_text"], order["reject_reason"],
+                 order["decided_by"], order["decided_at"],
+                 order["receipt_submitted_at"]
+                 if "receipt_submitted_at" in order.keys()
+                 else None,
+                 now, order_id))
+            return False
+        conn.execute(
+            "UPDATE sales_orders SET discount_reserved=1 "
+            "WHERE id=?", (order_id,))
+    return True
 
 
 def owner_stats(conn, owner):
@@ -7359,27 +7525,42 @@ class DnsSalesBot:
                  data.get("renew_user_id", ""),
                  data.get("renew_reseller_id", ""))).fetchone()
             if dup is not None:
-                # A corrected receipt replaces the pending one.
-                conn.execute(
-                    "UPDATE sales_orders SET receipt_file_id=?,"
-                    "receipt_kind=?,receipt_text=?,updated_at=? "
-                    "WHERE id=?",
-                    (file_id, kind, text[:2000],
-                     self.app.now(), dup["id"]))
+                # A corrected receipt replaces the pending one and
+                # restarts the auto-approve timer; re-sending the
+                # identical receipt changes nothing.
+                if (dup["receipt_file_id"], dup["receipt_kind"],
+                        dup["receipt_text"]) != (
+                        file_id, kind, text[:2000]):
+                    conn.execute(
+                        "UPDATE sales_orders SET receipt_file_id=?,"
+                        "receipt_kind=?,receipt_text=?,"
+                        "receipt_submitted_at=?,updated_at=? "
+                        "WHERE id=?",
+                        (file_id, kind, text[:2000],
+                         self.app.now(), self.app.now(), dup["id"]))
                 order = get_order(conn, dup["id"])
             else:
-                order = create_order(
-                    conn, self.scope, offer, user_id,
-                    user.get("username", ""), file_id, kind, text,
-                    renew_user_id=data.get("renew_user_id", ""),
-                    renew_reseller_id=data.get(
-                        "renew_reseller_id", ""),
-                    now=self.app.now(),
-                    price=data.get("price"),
-                    discount_code=data.get("discount_code", ""),
-                    discount_off=data.get("discount_off", 0),
-                    node_mode=data.get("node_mode", ""),
-            invite_code=data.get("invite_code", ""))
+                try:
+                    order = create_order(
+                        conn, self.scope, offer, user_id,
+                        user.get("username", ""), file_id, kind, text,
+                        renew_user_id=data.get("renew_user_id", ""),
+                        renew_reseller_id=data.get(
+                            "renew_reseller_id", ""),
+                        now=self.app.now(),
+                        price=data.get("price"),
+                        discount_code=data.get("discount_code", ""),
+                        discount_off=data.get("discount_off", 0),
+                        node_mode=data.get("node_mode", ""),
+                        invite_code=data.get("invite_code", ""))
+                except ProvisionError as exc:
+                    conn.rollback()
+                    self.clear_session(conn, user_id)
+                    conn.commit()
+                    self.send(token, chat_id, esc(str(exc)),
+                              kb([btn(tr(lang, "menu"),
+                                      "ds:menu")]))
+                    return True
         self.clear_session(conn, user_id)
         conn.commit()
         self.send(token, chat_id, esc(
@@ -7614,19 +7795,26 @@ class DnsSalesBot:
                 kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
         amount, _o = self._pay_amount(conn, data, settings, user_id)
-        order = create_order(
-            conn, self.scope, offer, user_id,
-            user.get("username", ""),
-            renew_user_id=data.get("renew_user_id", ""),
-            renew_reseller_id=data.get("renew_reseller_id", ""),
-            now=self.app.now(), price=amount,
-            payment_method="wallet",
-            discount_code=self._effective_off(
-                conn, data, settings, user_id)[1],
-            discount_off=self._effective_off(
-                conn, data, settings, user_id)[0],
-            node_mode=data.get("node_mode", ""),
-            invite_code=data.get("invite_code", ""))
+        try:
+            order = create_order(
+                conn, self.scope, offer, user_id,
+                user.get("username", ""),
+                renew_user_id=data.get("renew_user_id", ""),
+                renew_reseller_id=data.get("renew_reseller_id", ""),
+                now=self.app.now(), price=amount,
+                payment_method="wallet",
+                discount_code=self._effective_off(
+                    conn, data, settings, user_id)[1],
+                discount_off=self._effective_off(
+                    conn, data, settings, user_id)[0],
+                node_mode=data.get("node_mode", ""),
+                invite_code=data.get("invite_code", ""))
+        except ProvisionError as exc:
+            conn.rollback()
+            self.present(token, chat_id, esc(str(exc)),
+                         kb([btn(tr(lang, "menu"), "ds:menu")]),
+                         message_id)
+            return
         try:
             wallet_move(conn, self.scope, user_id, -amount,
                         "purchase", order["id"], now=self.app.now())
@@ -7716,19 +7904,27 @@ class DnsSalesBot:
                     kb([btn(tr(lang, "menu"), "ds:menu")]),
                     message_id)
                 return
-            order = create_order(
-                conn, self.scope, offer, user_id,
-                user.get("username", ""),
-                renew_user_id=data.get("renew_user_id", ""),
-                renew_reseller_id=data.get("renew_reseller_id", ""),
-                now=self.app.now(), price=amount,
-                payment_method="gateway:" + gateway_id,
-                discount_code=self._effective_off(
-                    conn, data, settings, user_id)[1],
-                discount_off=self._effective_off(
-                    conn, data, settings, user_id)[0],
-                node_mode=data.get("node_mode", ""),
-                invite_code=data.get("invite_code", ""))
+            try:
+                order = create_order(
+                    conn, self.scope, offer, user_id,
+                    user.get("username", ""),
+                    renew_user_id=data.get("renew_user_id", ""),
+                    renew_reseller_id=data.get(
+                        "renew_reseller_id", ""),
+                    now=self.app.now(), price=amount,
+                    payment_method="gateway:" + gateway_id,
+                    discount_code=self._effective_off(
+                        conn, data, settings, user_id)[1],
+                    discount_off=self._effective_off(
+                        conn, data, settings, user_id)[0],
+                    node_mode=data.get("node_mode", ""),
+                    invite_code=data.get("invite_code", ""))
+            except ProvisionError as exc:
+                conn.rollback()
+                self.present(token, chat_id, esc(str(exc)),
+                             kb([btn(tr(lang, "menu"),
+                                     "ds:menu")]), message_id)
+                return
         conn.commit()
         callback = gateway_callback_url(
             self.app, conn, self.scope, gateway_id, order["id"])
@@ -7739,10 +7935,10 @@ class DnsSalesBot:
             url, ref = result[0], result[1]
             note = result[2] if len(result) > 2 else ""
         except Exception:
-            conn.execute(
-                "UPDATE sales_orders SET status='rejected',"
-                "reject_reason='other',updated_at=? WHERE id=?",
-                (self.app.now(), order["id"]))
+            # Reject through reject_order so a reserved discount
+            # use is released, not held by the dead checkout.
+            reject_order(conn, order["id"], "gateway",
+                         now=self.app.now())
             conn.commit()
             self.present(token, chat_id, esc(
                 "ساخت لینک پرداخت ناموفق بود؛ روش دیگری را "
@@ -10019,10 +10215,8 @@ def handle_reseller_wallet(app, req, conn, reseller):
                         http=app.gateway_http())
                     url, ref = result[0], result[1]
                 except Exception:
-                    conn.execute(
-                        "UPDATE sales_orders SET status='rejected',"
-                        "reject_reason='other',updated_at=? "
-                        "WHERE id=?", (now, order["id"]))
+                    reject_order(conn, order["id"], "gateway",
+                                 now=now)
                     conn.commit()
                     error = "ساخت لینک پرداخت ناموفق بود."
                 else:

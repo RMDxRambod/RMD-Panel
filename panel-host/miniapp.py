@@ -16,9 +16,13 @@ Security model:
     session token + CSRF token; only their SHA-256 hashes are
     stored. API calls need both headers, so a cross-site form can
     never drive the API (no cookies are used at all).
-  * Mutating purchase/charge calls accept an idempotency key; a
-    replayed key returns the original response instead of creating
-    a second order/charge.
+  * Mutating purchase/charge calls accept an idempotency key; the
+    key is claimed atomically (BEGIN IMMEDIATE + a pending
+    reservation row) before the action runs, so concurrent calls
+    with the same key execute exactly once: the others wait and
+    then return the original response instead of creating a second
+    order/charge. A failed action releases its claim so the buyer
+    can fix the input and retry with the same key.
 """
 
 import hashlib
@@ -39,6 +43,18 @@ MAIN = dns_sales.MAIN
 SESSION_TTL = 1800
 SESSION_ABSOLUTE_TTL = 12 * 3600
 INITDATA_MAX_AGE = 3600
+# Actions whose result is claimed/replayed by idempotency key.
+IDEMPOTENT_ACTIONS = frozenset((
+    "buy", "wallet/charge", "panel/charge", "panel/create",
+    "panel/trial", "trial", "wallet/transfer", "gift", "ticket",
+    "orders/resend"))
+# A pending claim older than this is treated as abandoned (the
+# owner crashed mid-action) and may be taken over. It must exceed
+# the slowest action (gateway link creation, ~20s HTTP timeout).
+IDEM_PENDING_TTL = 180
+# How long a concurrent duplicate waits for the owner to finish
+# before answering 409 instead of executing a second time.
+IDEM_WAIT_SECONDS = 30
 
 
 def esc(value):
@@ -62,7 +78,23 @@ def ensure_tables(conn):
         "scope TEXT NOT NULL, telegram_user_id TEXT NOT NULL,"
         "idem_key TEXT NOT NULL, response_json TEXT NOT NULL,"
         "created_at INTEGER NOT NULL,"
+        "state TEXT NOT NULL DEFAULT 'done',"
         "PRIMARY KEY(scope, telegram_user_id, idem_key))")
+    cols = {row[1] for row in conn.execute(
+        "PRAGMA table_info(miniapp_idempotency)").fetchall()}
+    if cols and "state" not in cols:
+        # Rows written before reservations existed are completed
+        # responses, hence the 'done' default.
+        try:
+            conn.execute(
+                "ALTER TABLE miniapp_idempotency ADD COLUMN state "
+                "TEXT NOT NULL DEFAULT 'done'")
+        except Exception:
+            # A concurrent first request added it first.
+            cols = {row[1] for row in conn.execute(
+                "PRAGMA table_info(miniapp_idempotency)").fetchall()}
+            if "state" not in cols:
+                raise
 
 
 def miniapp_enabled(settings):
@@ -233,32 +265,112 @@ class MiniApp:
         return {"id": row["telegram_user_id"],
                 "username": row["username"] or ""}
 
-    def _idem_get(self, conn, user_id, key):
-        if not key:
-            return None
-        row = conn.execute(
-            "SELECT response_json FROM miniapp_idempotency WHERE "
-            "scope=? AND telegram_user_id=? AND idem_key=?",
+    def _idem_row(self, conn, user_id, key):
+        return conn.execute(
+            "SELECT response_json,created_at,state FROM "
+            "miniapp_idempotency WHERE scope=? AND "
+            "telegram_user_id=? AND idem_key=?",
             (self.scope, str(user_id), key)).fetchone()
-        if row is None:
-            return None
-        try:
-            return json.loads(row[0])
-        except ValueError:
-            return None
 
-    def _idem_put(self, conn, user_id, key, response):
-        if not key:
-            return
+    def _idem_reserve(self, conn, user_id, key):
+        """Claim an idempotency key atomically before executing.
+
+        Returns the stored response when the key already completed
+        (including when a concurrent owner finishes while we wait),
+        or None when this caller owns the claim and must execute,
+        then call _idem_complete/_idem_release. The claim itself is
+        taken under BEGIN IMMEDIATE so two concurrent calls can
+        never both own it; the reservation row is committed before
+        the action runs, so duplicates see it and wait instead of
+        executing a second time.
+        """
+        ensure_tables(conn)
+        if conn.in_transaction:
+            conn.commit()
+        deadline = time.monotonic() + IDEM_WAIT_SECONDS
+        while True:
+            row = self._idem_row(conn, user_id, key)
+            now = self.app.now()
+            if row is not None and row["state"] == "done":
+                try:
+                    return json.loads(row["response_json"])
+                except ValueError:
+                    row = None  # corrupt row: reclaim below
+            if row is not None and row["state"] == "pending" and \
+                    now - int(row["created_at"]) < \
+                    IDEM_PENDING_TTL:
+                if time.monotonic() >= deadline:
+                    raise MiniAppError(
+                        "درخواست قبلی هنوز در حال انجام است؛ کمی "
+                        "بعد دوباره تلاش کنید.", 409)
+                time.sleep(0.05)
+                continue
+            # No row, an abandoned pending claim, or a corrupt row:
+            # take the claim under the write lock and re-check, so
+            # a racer that claimed first is never overwritten.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._idem_row(conn, user_id, key)
+                now = self.app.now()
+                if row is not None and row["state"] == "done":
+                    try:
+                        cached = json.loads(row["response_json"])
+                    except ValueError:
+                        cached = None
+                    if cached is not None:
+                        conn.rollback()
+                        return cached
+                if row is not None and row["state"] == "pending" \
+                        and now - int(row["created_at"]) < \
+                        IDEM_PENDING_TTL:
+                    conn.rollback()
+                    continue
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO miniapp_idempotency(scope,"
+                        "telegram_user_id,idem_key,response_json,"
+                        "created_at,state) VALUES(?,?,?,'',?,"
+                        "'pending')",
+                        (self.scope, str(user_id), key, now))
+                else:
+                    conn.execute(
+                        "UPDATE miniapp_idempotency SET "
+                        "response_json='',created_at=?,"
+                        "state='pending' WHERE scope=? AND "
+                        "telegram_user_id=? AND idem_key=?",
+                        (now, self.scope, str(user_id), key))
+                conn.commit()
+                return None
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    def _idem_complete(self, conn, user_id, key, response):
         conn.execute(
-            "INSERT OR IGNORE INTO miniapp_idempotency(scope,"
-            "telegram_user_id,idem_key,response_json,created_at) "
-            "VALUES(?,?,?,?,?)",
-            (self.scope, str(user_id), key,
-             json.dumps(response, ensure_ascii=False), self.app.now()))
+            "UPDATE miniapp_idempotency SET state='done',"
+            "response_json=? WHERE scope=? AND "
+            "telegram_user_id=? AND idem_key=? AND "
+            "state='pending'",
+            (json.dumps(response, ensure_ascii=False), self.scope,
+             str(user_id), key))
         conn.execute(
-            "DELETE FROM miniapp_idempotency WHERE created_at<?",
+            "DELETE FROM miniapp_idempotency WHERE created_at<? "
+            "AND state='done'",
             (self.app.now() - 7 * 86400,))
+        conn.commit()
+
+    def _idem_release(self, conn, user_id, key):
+        """Drop a pending claim after a failed action (retryable)."""
+        try:
+            conn.execute(
+                "DELETE FROM miniapp_idempotency WHERE scope=? "
+                "AND telegram_user_id=? AND idem_key=? AND "
+                "state='pending'",
+                (self.scope, str(user_id), key))
+            conn.commit()
+        except Exception:
+            conn.rollback()
 
     # -- read model ------------------------------------------------------
     def _server_online(self, conn):
@@ -556,12 +668,22 @@ class MiniApp:
         if not dns_sales.payment_method_enabled(
                 settings, method, kind):
             raise MiniAppError(dns_sales.method_disabled_text("fa"))
+
+        def make(m):
+            # Order creation reserves the discount use atomically;
+            # a code that filled up since the price was shown is a
+            # buyer-facing error, not a 500.
+            try:
+                return create(m)
+            except dns_sales.ProvisionError as exc:
+                conn.rollback()
+                raise MiniAppError(str(exc))
         if method == "wallet":
             if not dns_sales.feature_on(settings, "wallet"):
                 raise MiniAppError("کیف پول فعلاً غیرفعال است.")
             if kind in ("wallet", "panel_wallet"):
                 raise MiniAppError("شارژ از خود کیف پول ممکن نیست.")
-            order = create("wallet")
+            order = make("wallet")
             try:
                 dns_sales.wallet_move(
                     conn, self.scope, user["id"], -amount,
@@ -599,7 +721,7 @@ class MiniApp:
                         "شماره کارت بعد از اولین پرداخت موفق "
                         "نمایش داده می‌شود؛ از درگاه یا پشتیبانی "
                         "استفاده کنید.")
-            order = create("card")
+            order = make("card")
             conn.commit()
             self.bot.notify_admin_order(
                 conn, settings, settings["token"], order)
@@ -621,7 +743,7 @@ class MiniApp:
         if method.startswith("gateway:"):
             gateway_id = method.split(":", 1)[1]
             import gateways as gw
-            order = create(method)
+            order = make(method)
             conn.commit()
             callback = dns_sales.gateway_callback_url(
                 self.app, conn, self.scope, gateway_id, order["id"])
@@ -634,10 +756,12 @@ class MiniApp:
                 url, ref = result[0], result[1]
                 note = result[2] if len(result) > 2 else ""
             except Exception:
-                conn.execute(
-                    "UPDATE sales_orders SET status='rejected',"
-                    "reject_reason='other',updated_at=? WHERE id=?",
-                    (self.app.now(), order["id"]))
+                # Reject through reject_order so a reserved
+                # discount use is released (custom gateways take
+                # this same path; nothing gateway-specific changes).
+                dns_sales.reject_order(
+                    conn, order["id"], "gateway",
+                    now=self.app.now())
                 conn.commit()
                 raise MiniAppError("ساخت لینک پرداخت ناموفق بود؛ "
                                    "روش دیگری را انتخاب کنید.")
@@ -684,18 +808,22 @@ class MiniApp:
             return {"message": "✅ قوانین قبول شد."}
         self._gate(conn, settings, user)
         idem = str(body.get("idempotency_key") or "")[:80]
-        if name in ("buy", "wallet/charge", "panel/charge",
-                    "panel/create", "panel/trial", "trial",
-                    "wallet/transfer", "gift"):
-            cached = self._idem_get(conn, user["id"], idem)
-            if cached is not None:
-                return cached
-        result = self._action(conn, settings, req, user, name, body)
-        if idem and name in ("buy", "wallet/charge", "panel/charge",
-                             "panel/create", "panel/trial", "trial",
-                    "wallet/transfer", "gift"):
-            self._idem_put(conn, user["id"], idem, result)
-            conn.commit()
+        if not idem or name not in IDEMPOTENT_ACTIONS:
+            return self._action(conn, settings, req, user, name,
+                                body)
+        # Claim the key before executing: a concurrent duplicate
+        # waits inside _idem_reserve and replays this result.
+        cached = self._idem_reserve(conn, user["id"], idem)
+        if cached is not None:
+            return cached
+        try:
+            result = self._action(conn, settings, req, user, name,
+                                  body)
+        except BaseException:
+            conn.rollback()
+            self._idem_release(conn, user["id"], idem)
+            raise
+        self._idem_complete(conn, user["id"], idem, result)
         return result
 
     def _action(self, conn, settings, req, user, name, body):
@@ -827,10 +955,7 @@ class MiniApp:
             return {"message": "✅ تست رایگان فعال شد.",
                     "delivery": _plain(delivery)}
         if name == "ticket":
-            idem = str(body.get("idempotency_key") or "")[:80]
-            cached = self._idem_get(conn, uid, idem)
-            if cached:
-                return cached
+            # Idempotency is claimed centrally in action().
             if not dns_sales.feature_on(settings, "support") or \
                     not dns_sales.feature_on(settings, "tickets"):
                 raise MiniAppError("پشتیبانی فعلاً غیرفعال است.", 404)
@@ -855,8 +980,6 @@ class MiniApp:
             conn.commit()
             result = {"message": "🎫 تیکت شما ثبت شد؛ پاسخ در ربات "
                                  "می‌آید."}
-            self._idem_put(conn, uid, idem, result)
-            conn.commit()
             head = "🎫 تیکت پشتیبانی [%s] از %s (<code>%s</code>)" % (
                 esc(department),
                 esc("@" + user["username"] if user["username"]
@@ -903,7 +1026,26 @@ class MiniApp:
             self.bot.notify_admin_order(
                 conn, settings, settings["token"],
                 dns_sales.get_order(conn, order["id"]))
-            return {"message": "🧾 رسید جدید ثبت شد."}
+            # Parity with the bot receipt flow: in "none" review
+            # mode a resubmitted receipt is approved immediately,
+            # exactly like a first receipt. In "auto" mode the
+            # timer runs from receipt_submitted_at (just reset by
+            # resubmit_receipt), so it is not approved early.
+            if (settings.get("config") or {}).get(
+                    "card_review_mode") == "none":
+                dns_sales.process_auto_receipts(self.app, conn)
+                fresh = dns_sales.get_order(conn, order["id"])
+                if fresh is not None and \
+                        fresh["status"] == "approved":
+                    return {"status": "approved",
+                            "order_code": dns_sales.order_code(
+                                order["id"]),
+                            "message": "✅ رسید تأیید و تحویل "
+                                       "انجام شد؛ جزئیات در ربات "
+                                       "ارسال شد."}
+            return {"status": "pending",
+                    "order_code": dns_sales.order_code(order["id"]),
+                    "message": "🧾 رسید جدید ثبت شد."}
         if name in ("sub/register-ip", "sub/reset-ip",
                     "sub/auto-renew"):
             sub = master.get_node_user(conn, body.get("sub_id", ""))

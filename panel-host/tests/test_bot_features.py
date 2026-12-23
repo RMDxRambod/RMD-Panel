@@ -3,6 +3,7 @@
 
 import os
 import sys
+import threading
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(
@@ -76,6 +77,194 @@ class BotFeaturesTest(DnsSalesTest):
         conn = self.conn()
         self.assertIsNone(dns_sales.find_discount(
             conn, "main", "OFF20", now=self.clock[0]))
+        conn.close()
+
+    def test_discount_pending_reservation_reject_and_expiry(self):
+        self.main_bot()
+        offer_id = self.add_offer("main", price=100000)
+        conn = self.conn()
+        conn.execute(
+            "INSERT INTO sales_discounts(id,owner,code,percent,"
+            "amount,max_uses,enabled,created_at) VALUES"
+            "('d1','main','OFF20',20,0,1,1,?),"
+            "('d2','main','EXP10',10,0,1,1,?)",
+            (self.clock[0], self.clock[0]))
+        conn.commit()
+        offer = dns_sales.get_offer(conn, offer_id)
+
+        def used(code):
+            return conn.execute(
+                "SELECT used_count FROM sales_discounts "
+                "WHERE code=?", (code,)).fetchone()[0]
+
+        # A pending order reserves the only use immediately.
+        order = dns_sales.create_order(
+            conn, "main", offer, 111, "buyer",
+            receipt_kind="text", receipt_text="receipt",
+            now=self.clock[0], price=80000, payment_method="card",
+            discount_code="OFF20", discount_off=20000)
+        conn.commit()
+        self.assertEqual(order["discount_reserved"], 1)
+        self.assertEqual(used("OFF20"), 1)
+        self.assertIsNone(dns_sales.find_discount(
+            conn, "main", "OFF20", now=self.clock[0]))
+        # max_uses cannot be bypassed by a second pending order.
+        with self.assertRaises(dns_sales.ProvisionError):
+            dns_sales.create_order(
+                conn, "main", offer, 222, "buyer2",
+                receipt_kind="text", receipt_text="receipt",
+                now=self.clock[0], price=80000,
+                payment_method="card", discount_code="OFF20",
+                discount_off=20000)
+        conn.rollback()
+        # Reject releases the reservation; resubmit re-reserves it;
+        # approve does not count it a second time.
+        self.assertTrue(dns_sales.reject_order(
+            conn, order["id"], "panel", now=self.clock[0]))
+        conn.commit()
+        self.assertEqual(used("OFF20"), 0)
+        self.assertIsNotNone(dns_sales.find_discount(
+            conn, "main", "OFF20", now=self.clock[0]))
+        self.assertTrue(dns_sales.resubmit_receipt(
+            conn, order["id"], 111, "", "text", "new receipt",
+            now=self.clock[0]))
+        conn.commit()
+        self.assertEqual(used("OFF20"), 1)
+        dns_sales.approve_order(self.panel_app, conn, order["id"],
+                                "panel")
+        conn.commit()
+        self.assertEqual(used("OFF20"), 1)
+        # An unpaid gateway checkout expires and frees its use.
+        gw_order = dns_sales.create_order(
+            conn, "main", offer, 333, "buyer3",
+            now=self.clock[0], price=90000,
+            payment_method="gateway:custom_api",
+            discount_code="EXP10", discount_off=10000)
+        conn.commit()
+        self.assertEqual(used("EXP10"), 1)
+        later = self.clock[0] + \
+            dns_sales.DISCOUNT_RESERVATION_TTL + 1
+        self.assertEqual(
+            dns_sales.release_expired_discount_reservations(
+                conn, now=later), 1)
+        conn.commit()
+        self.assertEqual(used("EXP10"), 0)
+        expired = dns_sales.get_order(conn, gw_order["id"])
+        self.assertEqual(expired["status"], "rejected")
+        self.assertEqual(expired["decided_by"], "expired")
+        self.assertIsNotNone(dns_sales.find_discount(
+            conn, "main", "EXP10", now=later))
+        # Resubmit fails (stays rejected) when the freed slot was
+        # taken by someone else in the meantime.
+        card_order = dns_sales.create_order(
+            conn, "main", offer, 444, "buyer4",
+            receipt_kind="text", receipt_text="receipt",
+            now=later, price=90000, payment_method="card",
+            discount_code="EXP10", discount_off=10000)
+        conn.commit()
+        dns_sales.reject_order(conn, card_order["id"], "panel",
+                               now=later)
+        conn.commit()
+        self.assertEqual(used("EXP10"), 0)
+        dns_sales.create_order(
+            conn, "main", offer, 555, "buyer5",
+            receipt_kind="text", receipt_text="receipt",
+            now=later, price=90000, payment_method="card",
+            discount_code="EXP10", discount_off=10000)
+        conn.commit()
+        self.assertEqual(used("EXP10"), 1)
+        self.assertFalse(dns_sales.resubmit_receipt(
+            conn, card_order["id"], 444, "", "text",
+            "another receipt", now=later))
+        conn.commit()
+        self.assertEqual(
+            dns_sales.get_order(conn, card_order["id"])["status"],
+            "rejected")
+        self.assertEqual(used("EXP10"), 1)
+        conn.close()
+
+    def test_discount_last_use_concurrent_orders(self):
+        self.main_bot()
+        offer_id = self.add_offer("main", price=100000)
+        conn = self.conn()
+        conn.execute(
+            "INSERT INTO sales_discounts(id,owner,code,percent,"
+            "amount,max_uses,enabled,created_at) VALUES"
+            "('d1','main','ONE',20,0,1,1,?)", (self.clock[0],))
+        conn.commit(); conn.close()
+        barrier = threading.Barrier(6)
+        outcomes, errors = [], []
+
+        def worker(index):
+            local = self.conn()
+            try:
+                offer = dns_sales.get_offer(local, offer_id)
+                barrier.wait(timeout=10)
+                dns_sales.create_order(
+                    local, "main", offer, 1000 + index, "buyer",
+                    receipt_kind="text", receipt_text="receipt",
+                    now=self.clock[0], price=80000,
+                    payment_method="card", discount_code="ONE",
+                    discount_off=20000)
+                local.commit()
+                outcomes.append("ok")
+            except dns_sales.ProvisionError:
+                local.rollback()
+                outcomes.append("full")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                local.close()
+
+        threads = [threading.Thread(target=worker, args=(i,))
+                   for i in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse(errors)
+        self.assertEqual(sorted(outcomes),
+                         ["full"] * 5 + ["ok"])
+        self.assertEqual(
+            self.db("SELECT used_count FROM sales_discounts")[0]
+            ["used_count"], 1)
+        self.assertEqual(len(self.db(
+            "SELECT * FROM sales_orders "
+            "WHERE discount_code='ONE'")), 1)
+
+    def test_legacy_pending_discount_backfilled_once(self):
+        self.main_bot()
+        offer_id = self.add_offer("main", price=100000)
+        conn = self.conn()
+        conn.execute(
+            "INSERT INTO sales_discounts(id,owner,code,percent,"
+            "amount,max_uses,used_count,enabled,created_at) VALUES"
+            "('d1','main','LEGACY',20,0,1,0,1,?)",
+            (self.clock[0],))
+        offer = dns_sales.get_offer(conn, offer_id)
+        order = dns_sales.create_order(
+            conn, "main", offer, 111, "buyer",
+            receipt_kind="text", receipt_text="receipt",
+            now=self.clock[0] - 7200, price=80000,
+            payment_method="card", discount_code="LEGACY",
+            discount_off=20000)
+        # Simulate a pre-reservation pending order.
+        conn.execute(
+            "UPDATE sales_orders SET discount_reserved=0,"
+            "receipt_submitted_at=NULL WHERE id=?", (order["id"],))
+        conn.execute(
+            "UPDATE sales_discounts SET used_count=0 "
+            "WHERE code='LEGACY'")
+        conn.commit()
+        master.migrate_db(conn)
+        master.migrate_db(conn)
+        row = dns_sales.get_order(conn, order["id"])
+        self.assertEqual(row["discount_reserved"], 1)
+        self.assertEqual(row["receipt_submitted_at"],
+                         row["updated_at"])
+        self.assertEqual(conn.execute(
+            "SELECT used_count FROM sales_discounts "
+            "WHERE code='LEGACY'").fetchone()[0], 1)
         conn.close()
 
     def test_referral_commission_credits_referrer(self):
