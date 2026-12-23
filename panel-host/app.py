@@ -1095,6 +1095,9 @@ CREATE TABLE IF NOT EXISTS gateways (
     last_applied_config_version INTEGER,
     joined_at INTEGER,
     last_heartbeat_at INTEGER,
+    -- 1 once the automatic default logical node was created, so
+    -- deleting it later does not resurrect it on every restart.
+    default_node_done INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1804,6 +1807,9 @@ def migrate_db(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_node_users_reseller "
                  "ON node_users(reseller_id)")
     for table, columns in (
+            ("gateways", (
+                ("default_node_done",
+                 "INTEGER NOT NULL DEFAULT 0"),)),
             ("resellers", (
                 ("sub_slogan", "TEXT NOT NULL DEFAULT ''"),
                 ("sub_logo_data", "TEXT NOT NULL DEFAULT ''"),
@@ -1900,9 +1906,23 @@ def migrate_db(conn):
     import time as _time
     _now = int(_time.time())
     for _gw in conn.execute("SELECT * FROM gateways WHERE approval_status='approved'").fetchall():
-        if not conn.execute(
+        if _gw["default_node_done"]:
+            continue
+        if conn.execute(
+                "SELECT 1 FROM node_events WHERE gateway_id=? "
+                "AND event='logical_node_deleted'",
+                (_gw["id"],)).fetchone():
+            conn.execute(
+                "UPDATE gateways SET default_node_done=1 WHERE id=?",
+                (_gw["id"],))
+            continue
+        if conn.execute(
                 "SELECT 1 FROM nodes WHERE gateway_id=?",
                 (_gw["id"],)).fetchone():
+            conn.execute(
+                "UPDATE gateways SET default_node_done=1 WHERE id=?",
+                (_gw["id"],))
+        else:
             _slug = re.sub(r"[^a-z0-9]+", "-",
                            _gw["name"].lower()).strip("-")
             conn.execute(
@@ -1911,6 +1931,9 @@ def migrate_db(conn):
                 (str(uuid.uuid4()), _gw["id"],
                  "%s-%s" % (_slug[:40] or "node", secrets.token_hex(3)),
                  _gw["name"], "gaming", _now, _now))
+            conn.execute(
+                "UPDATE gateways SET default_node_done=1 WHERE id=?",
+                (_gw["id"],))
     # Normalise any legacy/partial download flag: missing or
     # non-zero means open, only an explicit 0 means closed.
     conn.execute(
@@ -7305,7 +7328,12 @@ def ensure_gateway_logical_node(conn, gateway, now):
     """Every gateway gets one default logical node automatically."""
     existing = logical_nodes_of(conn, gateway["id"])
     if existing:
+        conn.execute(
+            "UPDATE gateways SET default_node_done=1 WHERE id=?",
+            (gateway["id"],))
         return existing[0]
+    if gateway["default_node_done"]:
+        return None
     slug = re.sub(r"[^a-z0-9]+", "-", gateway["name"].lower()).strip("-")
     tenant = "%s-%s" % (slug[:40] or "node", secrets.token_hex(3))
     node_id = str(uuid.uuid4())
@@ -7314,6 +7342,9 @@ def ensure_gateway_logical_node(conn, gateway, now):
         "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
         (node_id, gateway["id"], tenant, gateway["name"], "gaming",
          now, now))
+    conn.execute(
+        "UPDATE gateways SET default_node_done=1 WHERE id=?",
+        (gateway["id"],))
     return get_logical_node(conn, node_id)
 
 
@@ -8500,7 +8531,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.27"
+PANEL_VERSION = "1.0.28"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -9166,6 +9197,9 @@ def handle_logical_node_create(app, req, conn):
              values["name"], values["plan"],
              json.dumps(values["sni_domains"]),
              json.dumps(values["registered_user_ips"]), now, now))
+        conn.execute(
+            "UPDATE gateways SET default_node_done=1 WHERE id=?",
+            (gateway_id,))
     except sqlite3.IntegrityError:
         conn.rollback()
         return _nodes_error(
@@ -9238,6 +9272,9 @@ def handle_logical_node_action(app, req, conn, node_id, action):
         conn.execute("DELETE FROM reseller_nodes WHERE node_id=?",
                      (node_id,))
         conn.execute("DELETE FROM nodes WHERE id=?", (node_id,))
+        conn.execute(
+            "UPDATE gateways SET default_node_done=1 WHERE id=?",
+            (gateway_id,))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "logical_node_deleted",
                        "tenant=%s" % node["tenant_id"], req.ip, now,
@@ -11352,7 +11389,12 @@ def _own_gateway_or_none(conn, reseller, gateway_id):
 def _ensure_own_logical_node(conn, reseller, gateway, now):
     existing = logical_nodes_of(conn, gateway["id"])
     if existing:
+        conn.execute(
+            "UPDATE gateways SET default_node_done=1 WHERE id=?",
+            (gateway["id"],))
         return existing[0]
+    if gateway["default_node_done"]:
+        return None
     tenant = "rs-%s-%s" % (
         re.sub(r"[^a-z0-9]+", "-", reseller["username"].lower())
         .strip("-")[:32] or "node", secrets.token_hex(3))
@@ -11362,6 +11404,9 @@ def _ensure_own_logical_node(conn, reseller, gateway, now):
         "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
         (node_id, gateway["id"], tenant,
          gateway["name"], "gaming", now, now))
+    conn.execute(
+        "UPDATE gateways SET default_node_done=1 WHERE id=?",
+        (gateway["id"],))
     return get_logical_node(conn, node_id)
 
 
@@ -11748,6 +11793,9 @@ def handle_reseller_logical_create(app, req, conn, reseller):
         "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
         (str(uuid.uuid4()), gateway["id"], tenant, name, plan,
          now, now))
+    conn.execute(
+        "UPDATE gateways SET default_node_done=1 WHERE id=?",
+        (gateway["id"],))
     bump_gateway_config(conn, gateway["id"], now)
     conn.commit()
     return redirect(req, "/reseller/nodes?msg=node_saved")

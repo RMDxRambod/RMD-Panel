@@ -4,6 +4,77 @@ set -u
 PANEL_DIR="${RMD_PANEL_DIR:-/opt/rmd-panel}"
 CONFIG="$PANEL_DIR/config.json"
 REL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download"
+CTRL_SOCK="${RMD_CTRL_SOCK:-/run/whiteprivatedns/control.sock}"
+
+# Talk to the running daemon over its root-local control socket.
+# The database wins over config.json after first boot, so editing
+# the file alone never changed the password/port; these calls do.
+# Secret travels via environment, never argv.
+control_call() { # method path ; JSON body on stdin
+  [ -S "$CTRL_SOCK" ] || { echo "پنل در حال اجرا نیست (سوکت کنترلی نیست)؛ اول rmd start بزنید." >&2; return 1; }
+  local body; body=$(cat)
+  RMD_CTRL_BODY="$body" RMD_CTRL_METHOD="$1" RMD_CTRL_PATH="$2" \
+    RMD_CTRL_SOCK="$CTRL_SOCK" python3 - <<'PYEOF'
+import json, os, socket, sys
+body = os.environ.get("RMD_CTRL_BODY", "").encode()
+req = ("%s %s HTTP/1.1\r\nHost: localhost\r\n"
+       "X-WhitePrivateDns-Control-Version: v1\r\n"
+       "Content-Type: application/json\r\n"
+       "Content-Length: %d\r\nConnection: close\r\n\r\n"
+       % (os.environ["RMD_CTRL_METHOD"], os.environ["RMD_CTRL_PATH"],
+          len(body))).encode() + body
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(10)
+try:
+    sock.connect(os.environ["RMD_CTRL_SOCK"])
+    sock.sendall(req)
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+except OSError as exc:
+    print("ارتباط با پنل ناموفق بود: %s" % exc, file=sys.stderr)
+    raise SystemExit(1)
+head, _, payload = data.partition(b"\r\n\r\n")
+status = int(head.split(b" ")[1]) if b" " in head else 0
+if 200 <= status < 300:
+    raise SystemExit(0)
+msg = payload.decode("utf-8", "replace").strip()
+try:
+    msg = json.loads(msg).get("message") or msg
+except Exception:
+    pass
+print("پنل رد کرد (%d): %s" % (status, msg[:300]), file=sys.stderr)
+raise SystemExit(1)
+PYEOF
+}
+reset_password() {
+  [ -n "$1" ] || { echo "رمز نمی‌تواند خالی باشد." >&2; return 1; }
+  user=$(python3 - "$CONFIG" <<'PYEOF'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("server", {})
+          .get("admin_username") or "admin")
+except Exception:
+    print("admin")
+PYEOF
+)
+  RMD_NEW_PASS="$1" RMD_ADMIN_USER="$user" python3 -c '
+import json, os, sys
+sys.stdout.write(json.dumps({"username": os.environ["RMD_ADMIN_USER"],
+                             "password": os.environ["RMD_NEW_PASS"]}))' \
+    | control_call POST /v1/admin/reset || return 1
+  echo "رمز عوض شد و نشست‌های قبلی باطل شدند."
+}
+set_port() {
+  case "$1" in ''|*[!0-9]*) echo "پورت نامعتبر است." >&2; return 1;; esac
+  [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || { echo "پورت نامعتبر است." >&2; return 1; }
+  printf '{"port":%s}' "$1" | control_call PUT /v1/settings/panel-port || return 1
+  systemctl restart rmd-panel 2>/dev/null || true
+  echo "پورت پنل $1 شد و پنل ری‌استارت شد."
+}
 
 svc() { systemctl "$1" "$2" 2>/dev/null || echo "سرویس $2 پیدا نشد یا خطا داد"; }
 status_all() {
@@ -57,7 +128,13 @@ backup() {
 update_all() {
   tmp=$(mktemp -d)
   curl -fsSL "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" && bash "$tmp/p.sh" || echo "آپدیت پنل ناموفق بود"
-  curl -fsSL "$REL/rmd.sh" -o /usr/local/bin/rmd && chmod +x /usr/local/bin/rmd || true
+  if curl -fsSL "$REL/rmd.sh" -o "$tmp/rmd.new" && bash -n "$tmp/rmd.new"; then
+    chmod +x "$tmp/rmd.new"
+    cp "$tmp/rmd.new" /usr/local/bin/.rmd.tmp && mv -f /usr/local/bin/.rmd.tmp /usr/local/bin/rmd
+  else
+    echo "آپدیت دستور rmd ناموفق بود؛ نسخه فعلی دست نخورد."
+  fi
+  rm -rf "$tmp"
 }
 uninstall() {
   read -r -p "برای حذف کامل پنل و نودها DELETE را تایپ کنید: " a
@@ -80,8 +157,8 @@ case "${1:-menu}" in
   info|show-info) show_info ;;
   update) update_all ;;
   backup) backup ;;
-  reset-password) read -r -s -p "رمز تازه: " p; echo; edit_config password "$p" ;;
-  port) edit_config port "${2:?پورت را بدهید}" ;;
+  reset-password) read -r -s -p "رمز تازه: " p; echo; reset_password "$p" ;;
+  port) set_port "${2:?پورت را بدهید}" ;;
   domain) edit_config domain "${2:?دامنه را بدهید}" ;;
   ip) edit_config ip "" ;;
   uninstall) uninstall ;;
@@ -96,8 +173,8 @@ case "${1:-menu}" in
       case "$n" in
         1) status_all;; 2) svc start rmd-panel;; 3) svc stop rmd-panel;;
         4) svc restart rmd-panel;; 5) logs;; 6) show_info;; 7) update_all;;
-        8) backup;; 9) read -r -s -p "رمز تازه: " p; echo; edit_config password "$p";;
-        10) read -r -p "پورت تازه: " p; edit_config port "$p";;
+        8) backup;; 9) read -r -s -p "رمز تازه: " p; echo; reset_password "$p";;
+        10) read -r -p "پورت تازه: " p; set_port "$p";;
         11) read -r -p "دامنه واقعی: " p; edit_config domain "$p";;
         12) edit_config ip "";; 13) uninstall;; 0) exit 0;;
         *) echo "انتخاب نامعتبر";;

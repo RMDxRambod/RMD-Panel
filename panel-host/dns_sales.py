@@ -5088,7 +5088,8 @@ class DnsSalesBot:
                     (t["text"] or "")[:120]))
                 rows.append([
                     btn("✉️ پاسخ " + str(t["telegram_user_id"]),
-                        "ds:adm:reply:" + str(t["telegram_user_id"])),
+                        "ds:adm:reply:%s:%s" % (
+                            t["telegram_user_id"], t["id"])),
                     btn("✔️ بستن", "ds:adm:ticket:%s:close" %
                         t["id"])])
             answered = conn.execute(
@@ -7683,12 +7684,13 @@ class DnsSalesBot:
         try:
             department = str((data or {}).get("department")
                              or "")[:40]
+            ticket_id = uuid.uuid4().hex
             conn.execute(
                 "INSERT INTO sales_tickets(id,scope,"
                 "telegram_user_id,username,text,has_photo,status,"
                 "created_at,department) VALUES(?,?,?,?,?,?,"
                 "'open',?,?)",
-                (uuid.uuid4().hex, self.scope, str(user_id),
+                (ticket_id, self.scope, str(user_id),
                  str(user.get("username") or ""), text[:3000],
                  1 if isinstance(message.get("photo"), list)
                  and message.get("photo") else 0, self.app.now(),
@@ -7703,7 +7705,7 @@ class DnsSalesBot:
                 else "—"), esc(user_id))
         self.report_event(conn, settings, token, "ticket",
                           head + "\n" + esc(text[:1000]))
-        markup = kb([btn("✉️ پاسخ", "ds:adm:reply:" + str(user_id))])
+        markup = kb([btn("✉️ پاسخ", "ds:adm:reply:%s:%s" % (user_id, ticket_id))])
         for admin_id in targets:
             try:
                 photos = message.get("photo")
@@ -7749,14 +7751,18 @@ class DnsSalesBot:
                 self.send(token, target,
                           "💬 پاسخ پشتیبانی\n\n" + esc(text[:3000]))
             try:
-                conn.execute(
-                    "UPDATE sales_tickets SET status='answered',"
-                    "answered_at=?,answered_by=? WHERE scope=? AND "
-                    "telegram_user_id=? AND status='open'",
-                    (self.app.now(), str(user.get("id")),
-                     self.scope, str(target)))
+                ticket_id = str(data.get("ticket_id") or "")
+                if ticket_id:
+                    conn.execute(
+                        "UPDATE sales_tickets SET "
+                        "status='answered',answered_at=?,"
+                        "answered_by=? WHERE id=? AND scope=? AND "
+                        "telegram_user_id=? AND status='open'",
+                        (self.app.now(), str(user.get("id")),
+                         ticket_id, self.scope, str(target)))
                 log_admin(conn, self.scope, user.get("id"),
-                          "ticket_reply", str(target),
+                          "ticket_reply" if ticket_id
+                          else "direct_message", str(target),
                           now=self.app.now())
                 conn.commit()
             except Exception:
@@ -8500,7 +8506,9 @@ class DnsSalesBot:
             elif sub == "reply" and len(parts) > 3:
                 self.set_session(conn, user_id,
                                  "awaiting_admin_reply",
-                                 {"target_user_id": parts[3]})
+                                 {"target_user_id": parts[3],
+                                  "ticket_id": parts[4]
+                                  if len(parts) > 4 else ""})
                 conn.commit()
                 self.present(token, chat_id, esc(
                     "پاسخ پشتیبانی را بفرستید."),

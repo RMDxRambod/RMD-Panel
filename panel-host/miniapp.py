@@ -970,11 +970,12 @@ class MiniApp:
             department = str(body.get("department") or "").strip()
             if department not in departments:
                 department = departments[0]
+            ticket_id = uuid.uuid4().hex
             conn.execute(
                 "INSERT INTO sales_tickets(id,scope,telegram_user_id,"
                 "username,text,has_photo,status,created_at,department) "
                 "VALUES(?,?,?,?,?,0,'open',?,?)",
-                (uuid.uuid4().hex, self.scope, str(uid),
+                (ticket_id, self.scope, str(uid),
                  user["username"], text[:3000], self.app.now(),
                  department))
             conn.commit()
@@ -985,7 +986,8 @@ class MiniApp:
                 esc("@" + user["username"] if user["username"]
                     else "—"), esc(uid))
             markup = dns_sales.kb([dns_sales.btn(
-                "✉️ پاسخ", "ds:adm:reply:" + str(uid))])
+                "✉️ پاسخ",
+                "ds:adm:reply:%s:%s" % (uid, ticket_id))])
             # Notify best-effort with a short timeout: the ticket
             # is already saved, so a slow Telegram API must not
             # hang the request past the client's abort window
