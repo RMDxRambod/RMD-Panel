@@ -996,6 +996,17 @@ class NodeModeTest(unittest.TestCase):
         conn.close()
 
 
+    def test_approved_gateway_without_manual_node_is_selectable(self):
+        gateway_id, code, _ = self.create_gateway("host")
+        resp = self.join(code)
+        provisional = json.loads(resp["body"])["credential"]
+        self.approve_and_final(gateway_id, provisional)
+        self.assertEqual(len(self.db("SELECT * FROM nodes")), 1)
+        page = self.client.get("/admin/users")["body"]
+        self.assertIn("host", page)
+        self.assertNotIn("هنوز نودی وصل نشده است", page)
+
+
 class SubscriptionThemeDomainTest(unittest.TestCase):
     """Reseller subscription theme/domain + template converter."""
 

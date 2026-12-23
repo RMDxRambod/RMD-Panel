@@ -1881,6 +1881,23 @@ def migrate_db(conn):
                  "ON gateways(owner_reseller_id)")
     conn.execute("UPDATE resellers SET node_mode='master' "
                  "WHERE node_mode NOT IN ('master','own')")
+    # Existing gateways (incl. approved/online ones created before
+    # auto logical nodes) get their default node so user creation
+    # and node counters see them immediately after update.
+    import time as _time
+    _now = int(_time.time())
+    for _gw in conn.execute("SELECT * FROM gateways WHERE approval_status='approved'").fetchall():
+        if not conn.execute(
+                "SELECT 1 FROM nodes WHERE gateway_id=?",
+                (_gw["id"],)).fetchone():
+            _slug = re.sub(r"[^a-z0-9]+", "-",
+                           _gw["name"].lower()).strip("-")
+            conn.execute(
+                "INSERT INTO nodes(id,gateway_id,tenant_id,name,plan,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                (str(uuid.uuid4()), _gw["id"],
+                 "%s-%s" % (_slug[:40] or "node", secrets.token_hex(3)),
+                 _gw["name"], "gaming", _now, _now))
     # Normalise any legacy/partial download flag: missing or
     # non-zero means open, only an explicit 0 means closed.
     conn.execute(
@@ -6983,6 +7000,22 @@ def logical_nodes_of(conn, gateway_id):
         (gateway_id,)).fetchall()
 
 
+def ensure_gateway_logical_node(conn, gateway, now):
+    """Every gateway gets one default logical node automatically."""
+    existing = logical_nodes_of(conn, gateway["id"])
+    if existing:
+        return existing[0]
+    slug = re.sub(r"[^a-z0-9]+", "-", gateway["name"].lower()).strip("-")
+    tenant = "%s-%s" % (slug[:40] or "node", secrets.token_hex(3))
+    node_id = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO nodes(id,gateway_id,tenant_id,name,plan,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+        (node_id, gateway["id"], tenant, gateway["name"], "gaming",
+         now, now))
+    return get_logical_node(conn, node_id)
+
+
 def _json_list(raw):
     try:
         value = json.loads(raw or "[]")
@@ -8166,7 +8199,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.13"
+PANEL_VERSION = "1.0.14"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -8596,6 +8629,7 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
             "pending_credential_enc=? WHERE id=?",
             (now, node_secret_hash(final_credential),
              encrypt_secret(app, final_credential), gateway_id))
+        ensure_gateway_logical_node(conn, gateway, now)
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "approved",
                        "instance=%s ip=%s domain=%s" % (
