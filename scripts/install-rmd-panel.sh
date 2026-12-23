@@ -36,8 +36,8 @@ umask 077
 # {arch} در آدرس با amd64 یا arm64 جایگزین می‌شود.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="479dd2884ed87f4862f056f44c374a4666bf9f0a47a373b20987155877d56f0c"
-RELEASE_SHA256_ARM64="99ea74e31a53636ea5e798c181c8aaa852025ffa4fd13683890e687eb5e71ca1"
+RELEASE_SHA256_AMD64="69c8bf158a0ce7ffb352bb15ee483c41d31e7c2c44e63262f1c1fdc34f5f5ff7"
+RELEASE_SHA256_ARM64="c8c19bf6632032074753b1cc67117b8a90c96714a025ef2bf659d4363186bbf3"
 
 INSTALL_DIR="/opt/rmd-panel"
 ENV_DIR="/etc/rmd-panel"
