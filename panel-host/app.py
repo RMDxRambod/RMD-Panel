@@ -6158,6 +6158,116 @@ def handle_bot_test_connection(app, req, conn):
         authed=True, csrf=req.csrf_token()))
 
 
+def advanced_html(app, conn, lang, csrf="", plan_rules_card=""):
+    """Real server-panel features in master Settings -> Advanced:
+    node status/health, usage, active games, API + connection guide."""
+    en = lang == "en"
+    now = app.now()
+    gateways = conn.execute(
+        "SELECT * FROM gateways ORDER BY created_at").fetchall()
+    total_usage = sum(int(g["usage_bytes"] or 0) for g in gateways)
+    total_clients = sum(int(g["last_client_count"] or 0) for g in gateways)
+    online = sum(1 for g in gateways
+                 if gateway_status_key(g, now) == "online")
+    rows = ""
+    for gw in gateways:
+        health = [gw["last_health_status"] or "—"]
+        if gw["cpu_percent"] is not None:
+            health.append("CPU %.0f%%" % gw["cpu_percent"])
+        if gw["memory_percent"] is not None:
+            health.append("RAM %.0f%%" % gw["memory_percent"])
+        if gw["disk_percent"] is not None:
+            health.append("Disk %.0f%%" % gw["disk_percent"])
+        if gw["last_health_message"]:
+            health.append(gw["last_health_message"])
+        rows += (
+            '<tr><td data-label="%s"><b>%s</b><span class="sub mono">%s</span></td>'
+            '<td data-label="%s">%s %s<span class="sub">%s: %s</span></td>'
+            '<td data-label="%s">%s</td>'
+            '<td data-label="%s"><span class="mono">%s · %s</span></td>'
+            '<td data-label="%s">%s</td>'
+            '<td class="actions-cell">%s</td></tr>'
+            % ("Node" if en else "نود", esc(gw["name"]),
+               esc(gw["server_ip"] or gw["domain"] or "—"),
+               "Status" if en else "وضعیت",
+               _gateway_badge(gw, now, lang), _approval_badge(gw, lang),
+               "last heartbeat" if en else "آخرین اتصال خودکار",
+               esc(ago_text(gw["last_heartbeat_at"], now, lang)),
+               "Health" if en else "سلامت", esc(" · ".join(health)),
+               "Usage (clients · traffic)" if en else "مصرف (کلاینت · ترافیک)",
+               "—" if gw["last_client_count"] is None else gw["last_client_count"],
+               esc(human_bytes(gw["usage_bytes"])),
+               "Version" if en else "نسخه", esc(gw["version"] or "—"),
+               ('<form method="post" action="/admin/nodes/gateways/%s/update-latest">%s'
+                '<button class="btn small" type="submit">%s</button></form>'
+                '<form method="post" action="/admin/nodes/gateways/%s/%s">%s'
+                '<button class="btn ghost small" type="submit">%s</button></form>'
+                '<form method="post" action="/admin/nodes/gateways/%s/join-code">%s'
+                '<button class="btn ghost small" type="submit">%s</button></form>'
+                % (esc(gw["id"]), csrf_field(csrf),
+                   "⬆ Update node" if en else "⬆ آپدیت نود",
+                   esc(gw["id"]),
+                   "disable" if gw["enabled"] else "enable",
+                   csrf_field(csrf),
+                   ("Disable" if en else "غیرفعال‌کردن") if gw["enabled"]
+                   else ("Enable" if en else "فعال‌کردن"),
+                   esc(gw["id"]), csrf_field(csrf),
+                   "New join code" if en else "کد اتصال تازه"))))
+    nodes_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<p class="muted">%s: <b>%d/%d</b> · %s: <b>%d</b> · %s: <b>%s</b></p>%s</div>'
+        % ("Node status & health" if en else "وضعیت و سلامت نودها",
+           "Online" if en else "آنلاین", online, len(gateways),
+           "Clients" if en else "کلاینت", total_clients,
+           "Total usage" if en else "مصرف کل", esc(human_bytes(total_usage)),
+           ('<div class="table-wrap"><table class="responsive"><thead><tr>'
+            '<th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th></th>'
+            '</tr></thead><tbody>%s</tbody></table></div>'
+            % ("Node" if en else "نود", "Status" if en else "وضعیت",
+               "Health" if en else "سلامت",
+               "Usage" if en else "مصرف", "Version" if en else "نسخه",
+               rows)) if rows else
+           '<div class="empty">%s</div>' % (
+               "No node connected yet." if en else "هنوز نودی وصل نشده است.")))
+    plan_defs = get_plan_definitions(conn)
+    active_keys = plan_defs.get("gaming", [])
+    games = "".join(
+        '<span class="badge %s">%s</span> '
+        % ("b-active" if key in active_keys else "b-disabled",
+           esc(label_en if en else label_fa))
+        for key, label_en, label_fa in PLAN_POLICY_CATALOG)
+    games_card = (
+        '<div class="card"><h2>%s (%d/%d)</h2><p>%s</p>'
+        '<p class="muted small">%s</p></div>'
+        % ("Active games" if en else "بازی‌های فعال",
+           len([k for k in active_keys if k in PLAN_POLICY_KEYS]),
+           len(PLAN_POLICY_CATALOG), games,
+           "Change them under Settings → General → Plan rules; "
+           "they sync to every node on its next heartbeat." if en else
+           "از تنظیمات ← عمومی ← قوانین پلن‌ها تغییرشان بده؛ "
+           "در اتصال خودکار بعدی به همه نودها همگام می‌شود."))
+    api_card = (
+        '<div class="card"><h2>API</h2>'
+        '<p class="mono">POST /api/node/join</p>'
+        '<p class="mono">POST /api/node/heartbeat</p>'
+        '<p>%s</p><p class="mono">curl -fsSL '
+        'https://github.com/RMDxRambod/RMD-Panel/releases/latest/'
+        'download/install-rmd-node.sh | sudo bash -s -- install</p>'
+        '<p class="muted small">%s</p></div>'
+        % ("Node connection guide: create a node in Servers, copy its "
+           "one-time join code, run the installer on the node server, "
+           "enter this panel address and the code, then approve it here."
+           if en else
+           "راهنمای اتصال نود: در سرورها نود بساز، کد یک‌بارمصرفش را "
+           "کپی کن، نصب‌کننده را روی سرور نود بزن، آدرس همین پنل و کد "
+           "را بده و بعد اینجا تأییدش کن.",
+           "The DNS engine, live queries and DoH run on the node/server "
+           "itself, not on shared hosting." if en else
+           "موتور DNS، کوئری زنده و DoH روی خود نود/سرور اجرا می‌شوند، "
+           "نه روی هاست اشتراکی."))
+    return nodes_card + games_card + plan_rules_card + api_card
+
+
 def handle_system(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
@@ -6497,13 +6607,7 @@ def handle_system(app, req, conn):
     if tab not in ("general", "backup", "appearance", "update", "advanced"):
         tab = "general"
     if tab == "advanced":
-        content = ('<div class="card"><h2>API</h2><p>%s</p>'
-                   '<p class="mono">POST /api/node/join · POST /api/node/heartbeat</p>'
-                   '<p>%s</p></div>' % (
-                       "Node join/heartbeat API is built into this panel; the server panel also exposes its REST API under Settings → Advanced."
-                       if en else "API اتصال و وضعیت نود داخل همین پنل است؛ پنل سرور هم API خودش را زیر تنظیمات ← پیشرفته دارد.",
-                       "Same sections in both panels: dashboard, servers, users, resellers, sales, settings. Mini-app and resellers live here; DNS engine, policies, live queries and API gateway live on the server panel under Advanced."
-                       if en else "بخش‌های هر دو پنل یکی است: داشبورد، سرورها، کاربران، نماینده‌ها، فروش، تنظیمات. مینی‌اپ و نماینده اینجاست؛ موتور DNS، سیاست‌ها، کوئری زنده و درگاه API در پنل سرور زیر پیشرفته است.")) + exports + system
+        content = advanced_html(app, conn, lang, csrf, plan_rules_card) + exports + system
     elif tab == "update":
         content = ('<div class="card"><h2>%s</h2>'
                    '<p>%s: <span class="mono">%s</span></p>'
@@ -8345,7 +8449,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.18"
+PANEL_VERSION = "1.0.19"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
