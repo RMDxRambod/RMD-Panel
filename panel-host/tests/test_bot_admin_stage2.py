@@ -546,7 +546,7 @@ class Stage2Test(DnsSalesTest):
                 ("stats", "آمار، گزارش و سفارش‌ها"),
                 ("users", "کاربران و جست‌وجو"),
                 ("admins", "ادمین‌های ربات"),
-                ("tools", "خروجی، بکاپ و لاگ")):
+                ("tools", "بکاپ و لاگ")):
             body = self.client.get(
                 "/admin/sales?tab=" + tab)["body"]
             self.assertIn(label, body, tab)

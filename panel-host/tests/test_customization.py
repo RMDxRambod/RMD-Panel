@@ -104,7 +104,13 @@ class CustomizationTest(unittest.TestCase):
         self.assertLess(texts.index("👛 کیف پول و شارژ"),
                         texts.index("🛒 خرید اشتراک DNS"))
         self.assertNotIn("❓ سؤالات متداول", texts)
-        self.assertTrue(any("اعتماد ما" in t for t in texts))
+        # Trust channel moved off the short main menu into
+        # education; it still shows there.
+        self.assertFalse(any("اعتماد ما" in t for t in texts))
+        self.bot.process_update(cb(111, "ds:education"))
+        edu_rows = self.last_markup()
+        edu_texts = [b["text"] for row in edu_rows for b in row]
+        self.assertTrue(any("اعتماد ما" in t for t in edu_texts))
         self.assertTrue(all(len(row) == 1 for row in rows[:-1]))
         self.assertTrue(any(b.get("style") == "success"
                             for row in rows for b in row))

@@ -273,17 +273,26 @@ TEXT_CATALOG = {
     "trust_intro": ("اعتماد", "متن کانال اعتماد",
                     "✅ خریدهای موفق در کانال اعتماد منتشر می‌شود."),
 }
-MENU_ITEMS = ("miniapp", "buy", "renew", "trial", "mysubs",
-              "wallet", "referral", "tariff", "education",
-              "support", "faq", "orders", "rules", "trust")
+# Main menu stays short: only the primary actions. Renewal lives
+# in "اشتراک‌های من", trial/tariff in buy, orders/referral in the
+# wallet and faq/rules/trust in education.
+MENU_ITEMS = ("miniapp", "buy", "mysubs", "wallet", "education",
+              "support")
 MENU_LABELS = {
     "miniapp": "مینی‌اپ", "buy": "خرید اشتراک DNS",
-    "renew": "تمدید", "trial": "تست رایگان",
     "mysubs": "اشتراک‌های من", "wallet": "کیف پول و شارژ",
-    "referral": "زیرمجموعه‌گیری", "tariff": "تعرفه",
-    "education": "آموزش", "support": "پشتیبانی",
-    "faq": "سؤالات متداول", "orders": "سفارش‌ها",
-    "rules": "قوانین", "trust": "کانال اعتماد"}
+    "education": "آموزش و راهنما", "support": "پشتیبانی"}
+# Reaction picker: one side is the command/section, the other is
+# the emoji. Only sections that really trigger on a user message.
+REACTION_SECTIONS = (
+    ("start", "🚀 شروع ربات (/start)"),
+    ("buy", "🛒 پیام خرید"),
+    ("mysubs", "🎮 پیام اشتراک"),
+    ("wallet", "👛 پیام کیف پول"),
+    ("support", "💬 پیام پشتیبانی"),
+    ("message", "✉️ هر پیام دیگر"))
+REACTION_EMOJIS = ("❤", "🔥", "👍", "🎉", "😍", "👏", "🙏",
+                   "💯", "⚡", "🏆", "😎", "🤩")
 PROFILE_FIELDS = ("id", "referral_code", "username", "subs",
                   "orders", "invited", "balance", "transactions")
 PROFILE_LABELS = {
@@ -328,8 +337,6 @@ CONFIG_DEFAULTS = {
     "features": {"rules": True, "trial": True, "referral": True,
                  "wallet": True, "tickets": True, "miniapp": True,
                  "new_user_notify": False, "support": True},
-    "renew_cashback_percent": 0,
-    "wholesale_min_amount": 0,
     "card_cashback_percent": 0,
     # manual = admin reviews; none = approve on receipt;
     # auto = approve after card_auto_minutes (periodic, no cron).
@@ -486,12 +493,11 @@ def normalize_bot_config(raw):
         for key, default in CONFIG_DEFAULTS["features"].items()}
     if not cfg["features"]["miniapp"]:
         cfg["miniapp_enabled"] = False
-    cfg["renew_cashback_percent"] = _int(
-        cfg.get("renew_cashback_percent"), 0, 0, 100)
     cfg["card_cashback_percent"] = _int(
         cfg.get("card_cashback_percent"), 0, 0, 100)
-    cfg["wholesale_min_amount"] = _int(
-        cfg.get("wholesale_min_amount"), 0, 0, 10 ** 12)
+    # Removed features: legacy values are ignored entirely.
+    cfg.pop("renew_cashback_percent", None)
+    cfg.pop("wholesale_min_amount", None)
     cfg["card_review_mode"] = cfg.get("card_review_mode") \
         if cfg.get("card_review_mode") in ("manual", "none",
                                            "auto") else "manual"
@@ -532,10 +538,13 @@ def normalize_bot_config(raw):
         cfg.get("antispam"), dict) else {}
     reactions = {}
     if isinstance(anti.get("reactions"), dict):
+        known = {key for key, _label in REACTION_SECTIONS}
         for key, value in list(anti["reactions"].items())[:20]:
             emoji = str(value or "").strip()[:8]
-            if emoji:
-                reactions[str(key)[:30]] = emoji
+            if emoji == "❤️":
+                emoji = "❤"
+            if key in known and emoji in REACTION_EMOJIS:
+                reactions[str(key)] = emoji
     cfg["antispam"] = {
         "max_messages": _int(anti.get("max_messages"), 0, 0, 1000),
         "window_seconds": _int(
@@ -862,22 +871,83 @@ def transfer_wallet(conn, scope, from_id, to_id, amount, now=None):
     return transfer_id
 
 
-def bulk_charge_wallets(conn, scope, amount, now=None):
+BULK_CHARGE_MODES = ("panel", "bot", "smart")
+
+
+def _panel_owner(conn, telegram_user_id):
+    """Reseller row owning a panel for this Telegram user, or None."""
+    try:
+        return conn.execute(
+            "SELECT * FROM resellers WHERE telegram_user_id=? "
+            "ORDER BY created_at LIMIT 1",
+            (str(telegram_user_id),)).fetchone()
+    except Exception:
+        return None
+
+
+def bulk_charge_wallets(conn, scope, amount, mode="smart",
+                        now=None, batch_id=None):
+    """Bulk wallet charge in one of three modes.
+
+    panel: only panel owners, into their panel wallet.
+    bot:   every bot user, into the bot wallet.
+    smart: panel owners get it in the panel wallet (not the bot
+           wallet); everyone else gets it in the bot wallet.
+    Panel/smart only exist on the main bot. Idempotent per
+    batch_id: replaying the same batch never double-charges.
+    Returns a report dict. Caller commits.
+    """
     amount = int(amount or 0)
-    if amount == 0:
-        raise ProvisionError("مبلغ شارژ همگانی صفر است.")
+    if amount <= 0:
+        raise ProvisionError("مبلغ شارژ همگانی باید بیشتر از صفر باشد.")
+    if mode not in BULK_CHARGE_MODES:
+        raise ProvisionError("حالت شارژ همگانی نامعتبر است.")
+    if mode in ("panel", "smart") and scope != MAIN:
+        raise ProvisionError(
+            "شارژ کیف پول پنل فقط در ربات اصلی است.")
+    now = int(now or time.time())
+    batch = str(batch_id or uuid.uuid4().hex)
     rows = conn.execute(
         "SELECT telegram_user_id FROM sales_bot_users WHERE scope=? "
-        "AND blocked=0", (scope,)).fetchall()
-    done = 0
+        "AND blocked=0 ORDER BY telegram_user_id",
+        (scope,)).fetchall()
+    report = {"mode": mode, "amount": amount, "panel_count": 0,
+              "bot_count": 0, "skipped": 0, "batch_id": batch}
     for row in rows:
-        try:
-            wallet_move(conn, scope, row["telegram_user_id"],
-                        amount, "bulk_charge", now=now)
-            done += 1
-        except ProvisionError:
+        uid = str(row["telegram_user_id"])
+        owner = _panel_owner(conn, uid) if mode in (
+            "panel", "smart") else None
+        if mode == "panel" and owner is None:
+            report["skipped"] += 1
             continue
-    return done
+        if owner is not None:
+            _wallet, credited = master.credit_reseller_wallet(
+                conn, owner["id"], amount, kind="bulk_charge",
+                order_id="bulk:%s:%s" % (batch, owner["id"]),
+                now=now, detail="bulk_charge:%s" % mode)
+            if credited:
+                report["panel_count"] += 1
+            else:
+                report["skipped"] += 1
+        else:
+            seen = conn.execute(
+                "SELECT 1 FROM sales_wallet_tx WHERE scope=? AND "
+                "telegram_user_id=? AND kind='bulk_charge' AND "
+                "order_id=?",
+                (scope, uid, "bulk:%s:%s" % (batch, uid))).fetchone()
+            if seen:
+                report["skipped"] += 1
+                continue
+            wallet_move(conn, scope, uid, amount, "bulk_charge",
+                        order_id="bulk:%s:%s" % (batch, uid),
+                        now=now)
+            report["bot_count"] += 1
+    report["total_count"] = report["panel_count"] + \
+        report["bot_count"]
+    report["panel_amount"] = report["panel_count"] * amount
+    report["bot_amount"] = report["bot_count"] * amount
+    report["total_amount"] = report["total_count"] * amount
+    return report
 
 
 def bulk_extend_dns(conn, scope, days, now=None):
@@ -925,14 +995,12 @@ def filtered_buyers(conn, scope, kind="all", limit=15):
 
 
 def apply_cashback(app, conn, order):
-    """Renewal + card cashback into the buyer wallet (idempotent)."""
+    """Card-to-card cashback into the buyer wallet (idempotent)."""
     if order["kind"] in ("wallet", "panel_wallet"):
         return 0
     settings = settings_for(app, conn, order["owner"]) or {}
     cfg = settings.get("config") or {}
     percent = 0
-    if order["renew_user_id"] or order["renew_reseller_id"]:
-        percent += int(cfg.get("renew_cashback_percent") or 0)
     if order["payment_method"] == "card":
         percent += int(cfg.get("card_cashback_percent") or 0)
     percent = min(100, percent)
@@ -1150,6 +1218,26 @@ def panel_offer_price(conn, offer):
             conn, "dns_sales_panel_qty_discount", 0, 0, 100)
     disc = min(100, disc)
     return max(0, total * (100 - disc) // 100)
+
+
+def reaction_section_for(text):
+    """Which reaction section a user message belongs to."""
+    text = (text or "").strip()
+    if text.startswith("/start"):
+        return "start"
+    for key, words in (("buy", ("خرید", "buy")),
+                       ("mysubs", ("اشتراک",)),
+                       ("wallet", ("کیف پول", "شارژ")),
+                       ("support", ("پشتیبانی", "تیکت"))):
+        if any(word in text for word in words):
+            return key
+    return "message"
+
+
+def offer_category(offer):
+    cat = (offer["category"] if "category" in offer.keys()
+           else "") or ""
+    return "گیمینگ" if cat == "عمده" else cat
 
 
 def offer_price(conn, offer):
@@ -1518,7 +1606,9 @@ def parse_offer_form(form, owner, kind, conn=None):
         "enabled": 1 if form.get("enabled") else 0,
         "sort": _int("sort", 100000),
         "stock_limit": max(0, _int("stock_limit", 10 ** 6)),
-        "category": (form.get("category") or "").strip()[:40],
+        "category": ("گیمینگ" if (form.get("category") or "")
+                     .strip() == "عمده" else
+                     (form.get("category") or "").strip()[:40]),
     }, None
 
 
@@ -2533,6 +2623,43 @@ class DnsSalesBot:
             return False
         return count >= limit
 
+    def show_reactions(self, conn, settings, token, chat_id,
+                       section="", message_id=None):
+        anti = (settings.get("config") or {}).get(
+            "antispam") or {}
+        reactions = anti.get("reactions") or {}
+        if section:
+            label = dict(REACTION_SECTIONS).get(section, section)
+            current = reactions.get(section) or "خاموش"
+            lines = ["😀 ری‌اکشن «%s»" % label,
+                     "الان: %s" % current, "",
+                     "یکی از ری‌اکشن‌ها را انتخاب کنید؛ ربات "
+                     "همان را روی پیام کاربر می‌گذارد."]
+            rows = []
+            for idx in range(0, len(REACTION_EMOJIS), 4):
+                rows.append([
+                    btn(("✅ " if reactions.get(section) == e
+                         else "") + e,
+                        "ds:adm:reactset:%s:%d" % (section, i))
+                    for i, e in enumerate(
+                        REACTION_EMOJIS[idx:idx + 4], idx)])
+            rows.append([btn("🚫 خاموش", "ds:adm:reactset:%s:-1"
+                             % section)])
+            rows.append([btn("⬅️ ری‌اکشن‌ها", "ds:adm:react")])
+        else:
+            lines = ["😀 ری‌اکشن‌ها",
+                     "برای هر دستور/بخش یک ری‌اکشن انتخاب کنید؛ "
+                     "ربات روی پیام کاربر همان ایموجی را "
+                     "می‌گذارد. روی هر بخش بزنید تا ری‌اکشنش "
+                     "را انتخاب کنید.", ""]
+            rows = [[btn("%s  ←  %s" % (
+                label, reactions.get(key) or "خاموش"),
+                "ds:adm:react:" + key)]
+                for key, label in REACTION_SECTIONS]
+            rows.append(self._sec_back("features"))
+        self.present(token, chat_id, esc("\n".join(lines)),
+                     kb(*rows), message_id)
+
     def react(self, settings, token, chat_id, message_id, section):
         cfg = settings.get("config") or {}
         emoji = ((cfg.get("antispam") or {}).get("reactions")
@@ -2729,35 +2856,15 @@ class DnsSalesBot:
                     "text": miniapp_mod.miniapp_button_text(settings),
                     "web_app": {"url": url}}
         buttons["buy"] = btn("🛒 خرید اشتراک DNS", "ds:buy")
-        buttons["renew"] = btn(tr(lang, "renew"), "ds:renew")
-        if feature_on(settings, "trial") and \
-                kind_allowed(conn, self.scope, "dns") and \
-                int(settings.get("trial_days") or 0) > 0:
-            buttons["trial"] = btn(tr(lang, "trial"), "ds:trial")
         buttons["mysubs"] = btn("🎮 اشتراک‌های من", "ds:mysubs")
         if feature_on(settings, "wallet"):
             buttons["wallet"] = btn("👛 کیف پول و شارژ", "ds:wallet")
-        if feature_on(settings, "referral"):
-            buttons["referral"] = btn(tr(lang, "referral"),
-                                      "ds:referral")
-        buttons["tariff"] = btn(tr(lang, "tariff"), "ds:tariff")
-        buttons["education"] = btn(tr(lang, "education"),
+        buttons["education"] = btn("📚 آموزش و راهنما",
                                    "ds:education")
         if feature_on(settings, "support") and \
                 feature_on(settings, "tickets"):
             buttons["support"] = btn(tr(lang, "support"),
                                      "ds:support")
-        buttons["faq"] = btn(tr(lang, "faq"), "ds:faq")
-        buttons["orders"] = btn(tr(lang, "orders"), "ds:orders")
-        if feature_on(settings, "rules"):
-            buttons["rules"] = btn(tr(lang, "rules"), "ds:rules")
-        trust = trust_channel(settings)
-        if trust.get("enabled") and trust.get("show_button") and \
-                trust.get("link"):
-            buttons["trust"] = {
-                "text": "✅ " + (trust.get("title")
-                                 or "کانال اعتماد خرید"),
-                "url": trust["link"]}
         order = [key for key in layout.get("order") or MENU_ITEMS
                  if key in buttons and key not in hidden]
         order += [key for key in MENU_ITEMS
@@ -2819,10 +2926,16 @@ class DnsSalesBot:
             return
         text = ("چه چیزی می‌خرید؟" if lang == "fa"
                 else "What would you like to buy?")
-        markup = kb(
-            [btn(tr(lang, "buy_dns"), "ds:offers:dns")],
-            [btn(tr(lang, "buy_reseller"), "ds:offers:reseller")],
-            [btn(tr(lang, "back"), "ds:menu")])
+        rows = [[btn(tr(lang, "buy_dns"), "ds:offers:dns")],
+                [btn(tr(lang, "buy_reseller"),
+                     "ds:offers:reseller")]]
+        if feature_on(settings, "trial") and \
+                kind_allowed(conn, self.scope, "dns") and \
+                int(settings.get("trial_days") or 0) > 0:
+            rows.append([btn(tr(lang, "trial"), "ds:trial")])
+        rows.append([btn(tr(lang, "tariff"), "ds:tariff")])
+        rows.append([btn(tr(lang, "back"), "ds:menu")])
+        markup = kb(*rows)
         self.present(token, chat_id, esc(text), markup, message_id)
 
     def server_status_line(self, conn, lang):
@@ -3079,14 +3192,18 @@ class DnsSalesBot:
                 "🎁 تست رایگان پنل" if lang == "fa"
                 else "🎁 Free panel trial", "ds:paneltrial")])
         for offer in offers[:20]:
-            cat = (offer["category"] if "category" in offer.keys()
-                   else "") or ""
+            cat = offer_category(offer)
             label = offer_summary(offer, lang,
                                   price=offer_price(conn, offer))
             if cat:
                 label = cat + " · " + label
             rows.append([btn(label[:64],
                              "ds:offer:%s" % offer["id"])])
+        if kind == "dns" and not renew_user_id:
+            if feature_on(settings, "trial") and \
+                    int(settings.get("trial_days") or 0) > 0:
+                rows.append([btn(tr(lang, "trial"), "ds:trial")])
+            rows.append([btn(tr(lang, "tariff"), "ds:tariff")])
         rows.append([btn(tr(lang, "back"),
                          "ds:mysubs" if (renew_user_id
                                          or renew_reseller_id)
@@ -3122,17 +3239,6 @@ class DnsSalesBot:
                        [btn(tr(lang, "menu"), "ds:menu")]),
                     message_id)
                 return
-        cfg = settings.get("config") or {}
-        category = (offer["category"] if "category" in
-                    offer.keys() else "") or ""
-        wholesale_min = int(cfg.get("wholesale_min_amount") or 0)
-        if wholesale_min and category == "عمده" and \
-                offer_price(conn, offer) < wholesale_min:
-            self.present(token, chat_id, esc(
-                "حداقل خرید عمده %s است." %
-                fmt_price(wholesale_min, lang)),
-                kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
-            return
         self.set_session(conn, uid, "choosing_payment", {
             "kind": offer["kind"], "offer_id": offer["id"],
             "renew_user_id": renew_user_id,
@@ -3399,10 +3505,13 @@ class DnsSalesBot:
                                       else "Custom amount"),
                              "ds:charge:custom")])
             rows.append([btn("🎁 کد هدیه", "ds:gift")])
+        if feature_on(settings, "referral"):
+            rows.append([btn(tr(lang, "referral"),
+                             "ds:referral")])
+        rows.append([btn(tr(lang, "orders"), "ds:orders")])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
-
 
     def show_tariff(self, conn, settings, token, chat_id, lang,
                     user_id, message_id=None):
@@ -3414,15 +3523,13 @@ class DnsSalesBot:
                   if offer_sellable(conn, self.scope, o)]
         categories = []
         for offer in offers:
-            cat = (offer["category"] if "category" in offer.keys()
-                   else "") or "گیمینگ"
+            cat = offer_category(offer) or "گیمینگ"
             if cat not in categories:
                 categories.append(cat)
         for cat in categories:
             lines.append("— %s" % cat)
             for offer in offers:
-                oc = (offer["category"] if "category" in
-                      offer.keys() else "") or "گیمینگ"
+                oc = offer_category(offer) or "گیمینگ"
                 if oc == cat:
                     lines.append("🎮 " + offer_summary(
                         offer, lang, price=offer_price(conn, offer)))
@@ -3433,7 +3540,8 @@ class DnsSalesBot:
             lines += ["", self.payg_card_text(conn, settings)]
         self.present(token, chat_id, esc("\n".join(lines)[:3900]),
                      kb([btn("🛒 خرید اشتراک DNS", "ds:buy")],
-                        [btn(tr(lang, "menu"), "ds:menu")]),
+                        [btn("⬅️ آموزش و راهنما",
+                             "ds:education")]),
                      message_id)
 
     def education_items(self, settings):
@@ -3468,6 +3576,17 @@ class DnsSalesBot:
             return
         rows = [[btn(item["title"][:48], "ds:edu:%d" % i)]
                 for i, item in enumerate(items)]
+        rows.append([btn(tr(lang, "tariff"), "ds:tariff"),
+                     btn("❓ سؤالات متداول", "ds:faq")])
+        if feature_on(settings, "rules"):
+            rows.append([btn(tr(lang, "rules"), "ds:rules")])
+        trust = trust_channel(settings)
+        if trust.get("enabled") and trust.get("show_button") and \
+                trust.get("link"):
+            rows.append([{
+                "text": "✅ " + (trust.get("title")
+                                 or "کانال اعتماد خرید"),
+                "url": trust["link"]}])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
         self.present(token, chat_id, esc(custom_text(settings, "education_intro")), kb(*rows),
             message_id)
@@ -3540,7 +3659,7 @@ class DnsSalesBot:
         self.present(token, chat_id, "\n".join(
             esc(line) if "<code>" not in line else line
             for line in lines),
-            kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
+            kb([btn("⬅️ کیف پول", "ds:wallet")]), message_id)
 
     def my_subs(self, conn, user_id):
         if self.scope == MAIN:
@@ -3566,9 +3685,13 @@ class DnsSalesBot:
         if not subs and reseller is None:
             text = ("اشتراکی ندارید." if lang == "fa"
                     else "You have no subscription yet.")
-            self.present(token, chat_id, esc(text),
-                         kb([btn(tr(lang, "buy"), "ds:buy")],
-                            [btn(tr(lang, "menu"), "ds:menu")]),
+            rows = [[btn(tr(lang, "buy"), "ds:buy")]]
+            if feature_on(settings, "trial") and \
+                    int(settings.get("trial_days") or 0) > 0:
+                rows.append([btn(tr(lang, "trial"), "ds:trial")])
+            rows.append([btn(tr(lang, "orders"), "ds:orders")])
+            rows.append([btn(tr(lang, "menu"), "ds:menu")])
+            self.present(token, chat_id, esc(text), kb(*rows),
                          message_id)
             return
         now = self.app.now()
@@ -3616,6 +3739,7 @@ class DnsSalesBot:
                 "🔑 بازنشانی رمز پنل" if lang == "fa"
                 else "🔑 Reset panel password",
                 "ds:resetpw:" + reseller["id"])])
+        rows.append([btn(tr(lang, "orders"), "ds:orders")])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
@@ -3702,7 +3826,7 @@ class DnsSalesBot:
             text = ("سفارشی ندارید." if lang == "fa"
                     else "No orders yet.")
             self.present(token, chat_id, esc(text),
-                         kb([btn(tr(lang, "menu"), "ds:menu")]),
+                         kb([btn("⬅️ کیف پول", "ds:wallet")]),
                          message_id)
             return
         lines, rows = [esc(custom_text(settings, "orders_intro"))], []
@@ -3721,7 +3845,7 @@ class DnsSalesBot:
                     "%s %s" % (tr(lang, "resend_receipt"),
                                order_code(order["id"])),
                     "ds:resend:" + order["id"])])
-        rows.append([btn(tr(lang, "menu"), "ds:menu")])
+        rows.append([btn("⬅️ کیف پول", "ds:wallet")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
 
@@ -3881,12 +4005,10 @@ class DnsSalesBot:
     def _adm_rows(self, settings):
         return [
             [btn("💖 حمایت مالی (دونیت)", "ds:adm:sec:donate")],
-            [btn("📊 آمار ربات", "ds:adm:sec:stats"),
-             btn("🚦 آمادگی فروش", "ds:adm:sec:readiness")],
-            [btn("📁 مدیریت پنل‌ها و سرورها",
+            [btn("🚦 آمادگی فروش", "ds:adm:sec:readiness"),
+             btn("📁 مدیریت پنل‌ها و سرورها",
                  "ds:adm:sec:panels")],
-            [btn("💎 مالی و گزارشات", "ds:adm:sec:finance"),
-             btn("🏢 تنظیمات فروشگاه", "ds:adm:sec:shop")],
+            [btn("🏢 فروشگاه و مالی", "ds:adm:sec:shop")],
             [btn("👥 مدیریت کاربران", "ds:adm:sec:users")],
             [btn("📚 بخش آموزش", "ds:adm:sec:education"),
              btn("👍 بخش پشتیبانی", "ds:adm:sec:support")],
@@ -3929,20 +4051,21 @@ class DnsSalesBot:
     # One-step-back parents: every admin page returns exactly one
     # level up (e.g. sales -> shop settings -> admin panel).
     ADMIN_PARENTS = {
-        "donate": None, "stats": None, "readiness": None,
-        "panels": None, "finance": None, "shop": None,
+        "donate": None, "readiness": None,
+        "panels": None, "shop": None,
         "users": None, "education": None, "support": None,
         "channel": None, "technical": None,
         "sales": "shop", "plans": "shop", "pay": "shop",
-        "discount": "shop", "referral": "shop", "panel": "shop",
-        "wallet": "finance", "tickets": "support",
+        "discount": "shop", "referral": "shop",
+        "panel": "panels", "stats": "shop",
+        "wallet": "shop", "tickets": "support",
         "join": "channel", "bcast": "channel",
         "admins": "technical", "tools": "technical",
         "features": "technical",
     }
     ADMIN_PARENT_LABELS = {
-        None: "⬅️ مدیریت ربات", "shop": "⬅️ تنظیمات فروشگاه",
-        "finance": "⬅️ مالی و گزارشات",
+        None: "⬅️ مدیریت ربات", "shop": "⬅️ فروشگاه و مالی",
+        "panels": "⬅️ پنل‌ها و سرورها",
         "support": "⬅️ بخش پشتیبانی",
         "channel": "⬅️ کانال و اطلاع‌رسانی",
         "technical": "⬅️ تنظیمات فنی و ربات",
@@ -4055,54 +4178,33 @@ class DnsSalesBot:
             rows.append([btn("✏️ تنظیم لینک حمایت",
                              "ds:adm:set:donate_url")])
         elif section == "finance":
-            stats = owner_stats(conn, self.scope)
-            lines += ["💎 مالی و گزارشات",
-                      "درآمد تأییدشده: %s" %
-                      fmt_price(stats["revenue"]),
-                      "سفارش در انتظار: %d" % stats["pending"]]
-            rows = [
-                [btn("🧾 سفارش‌های در انتظار",
-                     "ds:adm:pending"),
-                 btn("📊 آمار و گزارش", "ds:adm:sec:stats")],
-                [btn("💳 روش‌های پرداخت", "ds:adm:sec:pay"),
-                 btn("👛 کیف پول", "ds:adm:sec:wallet")],
-                [btn("🎁 تخفیف و کمپین",
-                     "ds:adm:sec:discount"),
-                 btn("👥 زیرمجموعه‌گیری",
-                     "ds:adm:sec:referral")],
-            ]
-            if self.scope == MAIN:
-                rows.append([btn(
-                    "👑 قیمت و کیف پول پنل‌ها",
-                    "ds:adm:sec:panel")])
+            # Merged into shop: old buttons land in the one place.
+            return self._show_admin_hub(
+                conn, settings, token, chat_id, lang, "shop",
+                message_id, intro=intro)
         elif section == "shop":
-            lines.append("🏢 تنظیمات فروشگاه")
+            stats = owner_stats(conn, self.scope)
+            lines += ["🏢 فروشگاه و مالی",
+                      "درآمد تأییدشده: %s · سفارش در انتظار: %d"
+                      % (fmt_price(stats["revenue"]),
+                         stats["pending"])]
             rows = [
                 [btn("🛒 فروش و حالت فروش",
                      "ds:adm:sec:sales")],
                 [btn("🏷 پلن‌ها و قیمت‌ها",
                      "ds:adm:sec:plans"),
                  btn("💳 روش‌های پرداخت", "ds:adm:sec:pay")],
+                [btn("👛 کیف پول", "ds:adm:sec:wallet"),
+                 btn("🧾 سفارش‌های در انتظار",
+                     "ds:adm:pending")],
                 [btn("🎁 تخفیف و کمپین",
                      "ds:adm:sec:discount"),
                  btn("👥 زیرمجموعه‌گیری",
                      "ds:adm:sec:referral")],
-                [btn("🎁 کش‌بک تمدید: %d٪" %
-                     int(cfg.get("renew_cashback_percent") or 0),
-                     "ds:adm:set:renew_cashback"),
-                 btn("📦 حداقل خرید عمده",
-                     "ds:adm:set:wholesale_min")],
+                [btn("📊 آمار و گزارش", "ds:adm:sec:stats")],
             ]
-            lines.append("کش‌بک تمدید: %d٪ · حداقل خرید عمده: %s"
-                         % (int(cfg.get(
-                             "renew_cashback_percent") or 0),
-                            fmt_price(cfg.get(
-                                "wholesale_min_amount") or 0)))
             lines.append("🎨 ظاهر، چیدمان، بنر و متن‌ها در پنل "
                          "تحت وب ربات تنظیم می‌شوند.")
-            if self.scope == MAIN:
-                rows.append([btn("👑 پنل نمایندگی",
-                                 "ds:adm:sec:panel")])
         elif section == "support":
             open_count = conn.execute(
                 "SELECT COUNT(*) AS c FROM sales_tickets WHERE "
@@ -4156,7 +4258,6 @@ class DnsSalesBot:
                      "ds:adm:sec:admins"),
                  btn("🧾 لاگ ادمین‌ها", "ds:adm:log")],
                 [btn("🧰 ابزارها و بکاپ", "ds:adm:sec:tools")],
-                [btn("🚀 تنظیم مینی‌اپ", "ds:adm:sec:sales")],
                 [btn("🎛 مرکز وضعیت قابلیت‌ها",
                      "ds:adm:sec:features")],
             ]
@@ -4320,16 +4421,18 @@ class DnsSalesBot:
                     label, feature_on(settings, key),
                     "ds:adm:feature:" + key)])
             anti = cfg.get("antispam") or {}
-            lines.append("آنتی‌اسپم: %s پیام در %d ثانیه · "
-                         "ری‌اکشن‌ها: %s" % (
-                             anti.get("max_messages") or "خاموش",
-                             int(anti.get("window_seconds") or 60),
-                             anti.get("reactions") or "—"))
+            reactions = anti.get("reactions") or {}
+            lines.append("آنتی‌اسپم: %s پیام در %d ثانیه" % (
+                anti.get("max_messages") or "خاموش",
+                int(anti.get("window_seconds") or 60)))
+            lines.append("ری‌اکشن‌ها: %s" % (
+                " · ".join("%s %s" % (label, reactions[key])
+                           for key, label in REACTION_SECTIONS
+                           if reactions.get(key)) or "همه خاموش"))
             rows.append([
                 btn("🛡 سقف پیام آنتی‌اسپم",
                     "ds:adm:set:antispam_max"),
-                btn("😀 ری‌اکشن بخشی",
-                    "ds:adm:set:reaction_set")])
+                btn("😀 ری‌اکشن‌ها", "ds:adm:react")])
             rows.append(self._sec_back("features"))
             self.present(token, chat_id,
                          esc("\n".join(lines)[:3900]),
@@ -4345,8 +4448,7 @@ class DnsSalesBot:
         if section in ("appearance", "texts", "invite"):
             # Appearance/layout/banners/texts live in the web
             # panel now; invite codes were removed entirely.
-            note = ("🎟 کد دعوت نماینده حذف شده است؛ ساخت پنل "
-                    "فقط با حداقل موجودی کیف پول انجام می‌شود."
+            note = ("این بخش حذف شده است."
                     if section == "invite" else
                     "🎨 ظاهر، چیدمان، بنر و متن‌ها از ربات "
                     "برداشته شدند؛ در پنل تحت وب ربات ← محتوا "
@@ -4404,9 +4506,6 @@ class DnsSalesBot:
                 str(d) for d in cfg.get("reminder_days") or []))
             rows.append([btn("⏰ روزهای یادآوری انقضا",
                              "ds:adm:set:reminder_days")])
-            rows.append([self._toggle_btn(
-                "گزارش روزانه فروش", cfg.get("daily_report"),
-                "ds:adm:tog:daily_report")])
             lines.append("مینی‌اپ تلگرام: %s · دکمه: %s" % (
                 "روشن" if cfg.get("miniapp_enabled", True)
                 else "خاموش",
@@ -4707,11 +4806,10 @@ class DnsSalesBot:
                     "ds:adm:userfilter:active_sub"),
                 btn("👑 نماینده", "ds:adm:userfilter:reseller")])
             rows.append([btn("👥 کل کاربران",
-                             "ds:adm:userfilter:all"),
-                         btn("🧾 صف رسیدها", "ds:adm:pending")])
+                             "ds:adm:userfilter:all")])
             rows.append([
                 btn("➕ شارژ همگانی کیف پول",
-                    "ds:adm:set:bulk_charge"),
+                    "ds:adm:bulkmenu"),
                 btn("🔁 تمدید همگانی DNS",
                     "ds:adm:set:bulk_extend")])
             lines.append("خریداران اخیر:")
@@ -4814,18 +4912,11 @@ class DnsSalesBot:
             rows.append([btn("➕ افزودن ادمین",
                              "ds:adm:set:admin_add")])
         elif section == "tools":
-            lines.append("🧰 ابزارها و بکاپ")
-            rows.append([btn("⬇️ خروجی اکسل/CSV فروش و سفارش‌ها",
-                             "ds:adm:export")])
+            lines.append("🧰 بکاپ تنظیمات ربات")
             rows.append([btn("💾 بکاپ تنظیمات ربات",
                              "ds:adm:backup"),
                          btn("♻️ برگرداندن بکاپ",
                              "ds:adm:restore")])
-            rows.append([btn("🧪 تست اتصال ربات",
-                             "ds:adm:conntest"),
-                         btn("🖥 وضعیت سرورها", "ds:adm:servers")])
-            rows.append([btn("🧾 لاگ کارهای ادمین‌ها",
-                             "ds:adm:log")])
             lines.append("توکن ربات و مرچنت درگاه در بکاپ نیست "
                          "و فقط در پنل تحت وب مدیریت می‌شود.")
         else:
@@ -4847,7 +4938,6 @@ class DnsSalesBot:
         "payg_fixed": "panel", "payg_user": "panel",
         "payg_min": "panel", "panel_cap": "panel",
         "cap_alert": "panel", "panel_min_balance": "panel",
-        "renew_cashback": "shop", "wholesale_min": "shop",
         "campaign_percent": "discount", "campaign_days": "discount",
         "campaign_title": "discount", "first_buy": "discount",
         "referral_percent": "referral", "wallet_user": "wallet",
@@ -4870,6 +4960,11 @@ class DnsSalesBot:
         self.present(token, chat_id, esc(label),
                      kb([btn("✖️ لغو", back)]), message_id)
 
+    def _user_panel(self, conn, target_id):
+        if self.scope != MAIN:
+            return None
+        return _panel_owner(conn, target_id)
+
     def show_admin_user(self, conn, settings, token, chat_id, lang,
                         target_id, message_id=None, intro=""):
         row = conn.execute(
@@ -4882,33 +4977,85 @@ class DnsSalesBot:
                 kb([btn("⬅️ کاربران", "ds:adm:sec:users")]),
                 message_id)
             return
+        owner = "" if self.scope == MAIN else self.scope
+        subs = conn.execute(
+            "SELECT * FROM node_users WHERE telegram_user_id=? "
+            "AND COALESCE(reseller_id,'')=? ORDER BY created_at DESC",
+            (str(target_id), owner)).fetchall()
         orders = conn.execute(
             "SELECT * FROM sales_orders WHERE owner=? AND "
             "telegram_user_id=? ORDER BY created_at DESC LIMIT 5",
             (self.scope, str(target_id))).fetchall()
+        txs = conn.execute(
+            "SELECT * FROM sales_wallet_tx WHERE scope=? AND "
+            "telegram_user_id=? ORDER BY created_at DESC LIMIT 5",
+            (self.scope, str(target_id))).fetchall()
+        panel = self._user_panel(conn, target_id)
         lines = [intro] if intro else []
         lines.append("👤 %s (%s)%s" % (
             "@" + row["username"] if row["username"] else "—",
             row["telegram_user_id"],
             " · 🚫 بن شده" if row["blocked"] else ""))
-        lines.append("کیف پول: %s" % fmt_price(row["balance"]))
-        for order in orders:
+        lines.append("کیف پول ربات: %s" % fmt_price(row["balance"]))
+        active = [x for x in subs if x["enabled"]]
+        lines.append("اشتراک DNS: %d فعال از %d" %
+                     (len(active), len(subs)))
+        for sub in subs[:3]:
+            lines.append("🎮 %s · %s · تا %s" % (
+                sub["username"], "فعال" if sub["enabled"]
+                else "غیرفعال",
+                master.fmt_ts(sub["expires_at"])
+                if sub["expires_at"] else "نامحدود"))
+        if panel is not None:
+            wallet = master.ensure_reseller_wallet(
+                conn, panel["id"], now=self.app.now())
+            lines.append("👑 پنل %s: %s · کیف پول پنل %s تومان" % (
+                panel["username"],
+                "فعال" if panel["enabled"] else "موقت غیرفعال",
+                master.fmt_micro(wallet["balance_micro"])))
+        for order in orders[:3]:
             lines.append("🧾 %s · %s · %s · %s" % (
                 order_code(order["id"]),
                 order["offer_title"] or order["kind"],
                 fmt_price(order["price"]),
                 master.order_status_label(order["status"], "fa")))
-        rows = [[
+        for tx in txs[:3]:
+            lines.append("💳 %s · %s" % (
+                tx["kind"] or "—", fmt_price(tx["amount"])))
+        tid = str(target_id)
+        rows = [
+            [btn("✉️ پیام مستقیم به کاربر",
+                 "ds:adm:reply:" + tid)],
+            [btn("🎮 اشتراک‌ها", "ds:adm:user:%s:subs" % tid),
+             btn("🧾 سفارش‌ها", "ds:adm:user:%s:orders" % tid),
+             btn("💳 تراکنش‌ها", "ds:adm:user:%s:txs" % tid)],
+            [btn("👛 شارژ/کسر کیف پول ربات",
+                 "ds:adm:user:%s:wallet" % tid)],
+        ]
+        if panel is not None:
+            rows.append([btn(
+                "👑 شارژ/کسر کیف پول پنل",
+                "ds:adm:user:%s:panelwallet" % tid)])
+        if subs:
+            rows.append([
+                btn("🔁 تمدید اشتراک",
+                    "ds:adm:user:%s:extend" % tid),
+                btn("⛔ غیرفعال‌کردن اشتراک" if active else
+                    "✅ فعال‌کردن اشتراک",
+                    "ds:adm:user:%s:subtoggle" % tid)])
+        if panel is not None:
+            rows.append([
+                btn("👑 وضعیت پنل",
+                    "ds:adm:panelres:" + panel["id"]),
+                btn("⛔ غیرفعال موقت پنل" if panel["enabled"]
+                    else "✅ فعال‌کردن پنل",
+                    "ds:adm:user:%s:paneltoggle" % tid)])
+        rows.append([
             btn("✅ رفع بن" if row["blocked"] else "🚫 بن خریدار",
                 "ds:adm:user:%s:%s" % (
-                    target_id,
-                    "unban" if row["blocked"] else "ban")),
-            btn("👛 شارژ/کسر کیف پول",
-                "ds:adm:user:%s:wallet" % target_id)],
-            [btn("✉️ پاسخ پشتیبانی",
-                 "ds:adm:reply:" + str(target_id))],
-            [btn("⬅️ کاربران", "ds:adm:sec:users")]]
-        self.present(token, chat_id, esc("\n".join(lines)),
+                    tid, "unban" if row["blocked"] else "ban"))])
+        rows.append([btn("⬅️ کاربران", "ds:adm:sec:users")])
+        self.present(token, chat_id, esc("\n".join(lines)[:3900]),
                      kb(*rows), message_id)
 
     def show_admin_order(self, conn, settings, token, chat_id, lang,
@@ -4963,12 +5110,50 @@ class DnsSalesBot:
             self.show_admin_section(conn, settings, token, chat_id,
                                     lang, parts[3], message_id)
             return
+        if sub == "react":
+            section = parts[3] if len(parts) > 3 else ""
+            if section not in dict(REACTION_SECTIONS):
+                section = ""
+            self.show_reactions(conn, settings, token, chat_id,
+                                section, message_id)
+            return
+        if sub == "reactset" and len(parts) > 4:
+            section = parts[3]
+            if section in dict(REACTION_SECTIONS):
+                anti = dict(cfg.get("antispam") or {})
+                reactions = dict(anti.get("reactions") or {})
+                try:
+                    idx = int(parts[4])
+                except ValueError:
+                    idx = -1
+                if 0 <= idx < len(REACTION_EMOJIS):
+                    reactions[section] = REACTION_EMOJIS[idx]
+                else:
+                    reactions.pop(section, None)
+                anti["reactions"] = reactions
+                update_bot_config(conn, self.scope,
+                                  {"antispam": anti},
+                                  now=self.app.now())
+                self._log(conn, user_id, "reaction",
+                          "%s=%s" % (section,
+                                     reactions.get(section,
+                                                   "off")))
+                conn.commit()
+            self.show_reactions(conn, self._fresh(conn), token,
+                                chat_id, section, message_id)
+            return
+        if sub == "set" and len(parts) > 3 and \
+                parts[3] == "reaction_set":
+            # Old free-text button: open the clear picker.
+            self.show_reactions(conn, settings, token, chat_id,
+                                "", message_id)
+            return
 
         if sub in ("layout", "menucols", "style", "trust",
                    "misc", "errors", "textview", "textreset",
                    "inv", "invnew"):
             done("shop", "این تنظیم در پنل تحت وب ربات ← محتوا "
-                         "است؛ کد دعوت هم حذف شده است.")
+                         "است.")
             return
         if sub == "panelres" and len(parts) > 3:
             if self.scope != MAIN:
@@ -5108,7 +5293,9 @@ class DnsSalesBot:
                                   {key: not cfg.get(key, True)},
                                   now=self.app.now())
                 section = "pay" if key.startswith("pay_") or \
-                    key == "card_show_after_first" else "sales"
+                    key == "card_show_after_first" else (
+                        "stats" if key == "daily_report"
+                        else "sales")
             elif key in ("pause_dns", "pause_panel"):
                 if key == "pause_panel" and self.scope != MAIN:
                     done(None, "این تنظیم فقط در ربات اصلی است.")
@@ -5152,9 +5339,7 @@ class DnsSalesBot:
                 "panel_qty_thr": "تخفیف تعداد پنل از چند کاربر؟",
                 "panel_qty_disc": "درصد تخفیف تعداد پنل:",
                 "panel_cap": "سقف فروش پنل (۰=نامحدود):",
-                "renew_cashback": "درصد کش‌بک تمدید (۰ تا ۱۰۰):",
                 "card_cashback": "درصد کش‌بک کارت (۰ تا ۱۰۰):",
-                "wholesale_min": "حداقل خرید عمده (تومان):",
                 "card_auto_minutes": "دقیقه تأیید خودکار رسید:",
                 "bulk_charge": "مبلغ شارژ همگانی هر کاربر (تومان):",
                 "bulk_extend": "تمدید همگانی چند روز؟",
@@ -5162,7 +5347,6 @@ class DnsSalesBot:
                 "edu_add": "عنوان آموزش تازه:",
                 "report_group": "آیدی عددی گروه گزارش و تاپیک‌ها را بفرستید، مثل: -100123 11 22 33 (خرید تیکت خطا)؛ برای حذف 0:",
                 "antispam_max": "سقف پیام در دقیقه (۰=خاموش):",
-                "reaction_set": "ری‌اکشن بخشی را بفرستید، مثل: start ❤️ یا buy 🔥",
                 "stats_date": "تاریخ آمار را بفرستید، مثل 2026-12-23:",
                 "cap_alert": "وقتی چند جای خالی برای پنل تازه ماند هشدار بدهم؟ (۰=فقط وقتی سقف پر شد):",
                 "panel_min_balance": "حداقل موجودی کیف پول ربات برای ساخت پنل (تومان؛ از کیف پول ربات کم و به کیف پول پنل اضافه می‌شود):",
@@ -5363,9 +5547,124 @@ class DnsSalesBot:
             elif act == "wallet":
                 self._adm_prompt(
                     conn, token, chat_id, user_id, "wallet_amount",
-                    "مبلغ شارژ (+) یا کسر (−) کیف پول %s "
+                    "مبلغ شارژ (+) یا کسر (−) کیف پول ربات %s "
                     "(تومان):" % target,
                     {"target": str(target)}, message_id)
+            elif act in ("subs", "orders", "txs"):
+                owner = "" if self.scope == MAIN else self.scope
+                if act == "subs":
+                    items = conn.execute(
+                        "SELECT * FROM node_users WHERE "
+                        "telegram_user_id=? AND "
+                        "COALESCE(reseller_id,'')=? ORDER BY "
+                        "created_at DESC LIMIT 20",
+                        (str(target), owner)).fetchall()
+                    lines = ["🎮 اشتراک‌های %s" % target] + [
+                        "%s · %s · تا %s" % (
+                            x["username"],
+                            "فعال" if x["enabled"] else "غیرفعال",
+                            master.fmt_ts(x["expires_at"])
+                            if x["expires_at"] else "نامحدود")
+                        for x in items] or ["اشتراکی نیست."]
+                elif act == "orders":
+                    items = conn.execute(
+                        "SELECT * FROM sales_orders WHERE owner=? "
+                        "AND telegram_user_id=? ORDER BY "
+                        "created_at DESC LIMIT 20",
+                        (self.scope, str(target))).fetchall()
+                    lines = ["🧾 سفارش‌های %s" % target] + [
+                        "%s · %s · %s · %s" % (
+                            order_code(x["id"]),
+                            x["offer_title"] or x["kind"],
+                            fmt_price(x["price"]),
+                            master.order_status_label(
+                                x["status"], "fa"))
+                        for x in items] or ["سفارشی نیست."]
+                else:
+                    items = conn.execute(
+                        "SELECT * FROM sales_wallet_tx WHERE "
+                        "scope=? AND telegram_user_id=? ORDER BY "
+                        "created_at DESC LIMIT 20",
+                        (self.scope, str(target))).fetchall()
+                    lines = ["💳 تراکنش‌های %s" % target] + [
+                        "%s · %s · %s" % (
+                            master.fmt_ts(x["created_at"]),
+                            x["kind"] or "—",
+                            fmt_price(x["amount"]))
+                        for x in items] or ["تراکنشی نیست."]
+                self.present(
+                    token, chat_id, esc("\n".join(lines)[:3900]),
+                    kb([btn("⬅️ کاربر",
+                            "ds:adm:user:%s:view" % target)]),
+                    message_id)
+            elif act == "panelwallet":
+                panel = self._user_panel(conn, target)
+                if panel is None:
+                    self.show_admin_user(
+                        conn, settings, token, chat_id, lang,
+                        target, message_id,
+                        intro="این کاربر پنل ندارد.")
+                else:
+                    self._adm_prompt(
+                        conn, token, chat_id, user_id,
+                        "user_panel_wallet_amount",
+                        "مبلغ شارژ (+) یا کسر (−) کیف پول پنل "
+                        "%s (تومان):" % panel["username"],
+                        {"target": str(target),
+                         "reseller_id": panel["id"]}, message_id)
+            elif act == "extend":
+                self._adm_prompt(
+                    conn, token, chat_id, user_id, "user_extend_days",
+                    "اشتراک‌های فعال %s چند روز تمدید شود؟"
+                    % target, {"target": str(target)}, message_id)
+            elif act == "subtoggle":
+                owner = "" if self.scope == MAIN else self.scope
+                active = conn.execute(
+                    "SELECT COUNT(*) AS c FROM node_users WHERE "
+                    "telegram_user_id=? AND "
+                    "COALESCE(reseller_id,'')=? AND enabled=1",
+                    (str(target), owner)).fetchone()["c"]
+                conn.execute(
+                    "UPDATE node_users SET enabled=?,updated_at=? "
+                    "WHERE telegram_user_id=? AND "
+                    "COALESCE(reseller_id,'')=?",
+                    (0 if active else 1, self.app.now(),
+                     str(target), owner))
+                master._bump_all_gateway_configs(
+                    conn, self.app.now())
+                self._log(conn, user_id, "user_sub_toggle",
+                          str(target))
+                conn.commit()
+                self.show_admin_user(
+                    conn, self._fresh(conn), token, chat_id, lang,
+                    target, message_id,
+                    intro="⛔ اشتراک غیرفعال شد." if active
+                    else "✅ اشتراک فعال شد.")
+            elif act == "paneltoggle":
+                panel = self._user_panel(conn, target)
+                if panel is None:
+                    self.show_admin_user(
+                        conn, settings, token, chat_id, lang,
+                        target, message_id,
+                        intro="این کاربر پنل ندارد.")
+                else:
+                    enabled = 0 if panel["enabled"] else 1
+                    conn.execute(
+                        "UPDATE resellers SET enabled=?,"
+                        "updated_at=? WHERE id=?",
+                        (enabled, self.app.now(), panel["id"]))
+                    master._bump_all_gateway_configs(
+                        conn, self.app.now())
+                    self._log(conn, user_id,
+                              "reseller_enable" if enabled
+                              else "reseller_disable",
+                              panel["username"])
+                    conn.commit()
+                    self.show_admin_user(
+                        conn, self._fresh(conn), token, chat_id,
+                        lang, target, message_id,
+                        intro="✅ پنل فعال شد." if enabled
+                        else "⛔ پنل موقت غیرفعال شد.")
             return
         if sub == "ticket" and len(parts) > 4 and \
                 parts[4] == "close":
@@ -5584,6 +5883,30 @@ class DnsSalesBot:
             self.present(token, chat_id, esc("\n".join(lines)),
                          kb(*btns), message_id)
             return
+        if sub == "bulkmenu":
+            rows = []
+            if self.scope == MAIN:
+                rows.append([btn(
+                    "👑 فقط کیف پول پنل پنل‌دارها",
+                    "ds:adm:bulkcharge:panel")])
+                rows.append([btn(
+                    "🧠 هوشمند: پنل‌دار ← پنل، بقیه ← ربات",
+                    "ds:adm:bulkcharge:smart")])
+            rows.append([btn(
+                "👛 کیف پول ربات همه کاربران",
+                "ds:adm:bulkcharge:bot")])
+            rows.append([btn("⬅️ کاربران", "ds:adm:sec:users")])
+            self.present(token, chat_id, esc(
+                "➕ شارژ همگانی کیف پول\nحالت شارژ را انتخاب کنید:"),
+                kb(*rows), message_id)
+            return
+        if sub == "bulkcharge" and len(parts) > 3 and \
+                parts[3] in BULK_CHARGE_MODES:
+            self._adm_prompt(
+                conn, token, chat_id, user_id, "bulk_charge",
+                "مبلغ شارژ همگانی هر کاربر (تومان):",
+                {"mode": parts[3]}, message_id)
+            return
         if sub in ("bulkchargeok", "bulkextendok"):
             state, data = self.get_session(conn, user_id)
             if state != "adm_bulk_confirm":
@@ -5591,11 +5914,16 @@ class DnsSalesBot:
                 return
             try:
                 if sub == "bulkchargeok":
-                    count = bulk_charge_wallets(
+                    report = bulk_charge_wallets(
                         conn, self.scope, data.get("amount"),
-                        now=self.app.now())
-                    detail = "charge:%s:%d" % (
-                        data.get("amount"), count)
+                        mode=data.get("mode") or "smart",
+                        now=self.app.now(),
+                        batch_id=data.get("batch_id"))
+                    count = report["total_count"]
+                    detail = "charge:%s:%s:panel%d:bot%d" % (
+                        report["mode"], data.get("amount"),
+                        report["panel_count"],
+                        report["bot_count"])
                 else:
                     count = bulk_extend_dns(
                         conn, self.scope, data.get("days"),
@@ -5608,8 +5936,19 @@ class DnsSalesBot:
                 return
             self.clear_session(conn, user_id)
             self._log(conn, user_id, "bulk", detail)
-            done("users", "✅ عملیات همگانی روی %d مورد انجام شد."
-                 % count)
+            if sub == "bulkchargeok":
+                done("users",
+                     "✅ شارژ همگانی انجام شد: %d پنل (%s) + "
+                     "%d ربات (%s) = %s" % (
+                         report["panel_count"],
+                         fmt_price(report["panel_amount"]),
+                         report["bot_count"],
+                         fmt_price(report["bot_amount"]),
+                         fmt_price(report["total_amount"])))
+            else:
+                done("users",
+                     "✅ عملیات همگانی روی %d مورد انجام شد."
+                     % count)
             return
         if sub == "deptdel" and len(parts) > 3 and \
                 parts[3].isdigit():
@@ -5858,12 +6197,69 @@ class DnsSalesBot:
                               "❌ موجودی برای کسر کافی نیست.")
             self._log(conn, user_id, "wallet_adjust",
                       "%s:%d" % (target, amount))
-            return finish("wallet", "✅ کیف پول %s به‌روز شد؛ "
-                                    "موجودی: %s" % (
-                                        target,
-                                        fmt_price(wallet_balance(
-                                            conn, self.scope,
-                                            target))))
+            self.clear_session(conn, user_id)
+            conn.commit()
+            self.show_admin_user(
+                conn, self._fresh(conn), token, chat_id, lang,
+                target,
+                intro="✅ کیف پول ربات به‌روز شد؛ موجودی: %s"
+                % fmt_price(wallet_balance(
+                    conn, self.scope, target)))
+            return True
+        if field == "user_extend_days":
+            days = num()
+            target = str(data.get("target") or "")
+            if not days or days <= 0 or days > 3650 or not target:
+                return fail("روز درست بفرستید:")
+            owner = "" if self.scope == MAIN else self.scope
+            now = self.app.now()
+            rows = conn.execute(
+                "SELECT id,expires_at FROM node_users WHERE "
+                "telegram_user_id=? AND COALESCE(reseller_id,'')=? "
+                "AND enabled=1", (target, owner)).fetchall()
+            for x in rows:
+                base = max(now, int(x["expires_at"] or 0))
+                conn.execute(
+                    "UPDATE node_users SET expires_at=?,"
+                    "updated_at=? WHERE id=?",
+                    (base + days * 86400, now, x["id"]))
+            self._log(conn, user_id, "user_extend",
+                      "%s:%d:%d" % (target, days, len(rows)))
+            self.clear_session(conn, user_id)
+            conn.commit()
+            self.show_admin_user(
+                conn, self._fresh(conn), token, chat_id, lang,
+                target,
+                intro="✅ %d اشتراک %d روز تمدید شد."
+                % (len(rows), days))
+            return True
+        if field == "user_panel_wallet_amount":
+            amount = num()
+            target = str(data.get("target") or "")
+            reseller_id = str(data.get("reseller_id") or "")
+            if not amount or not reseller_id or \
+                    abs(amount) > 100000000:
+                return fail("مبلغ درست بفرستید:")
+            try:
+                if amount > 0:
+                    master.credit_reseller_wallet(
+                        conn, reseller_id, amount, kind="manual",
+                        now=self.app.now())
+                else:
+                    master.debit_reseller_wallet(
+                        conn, reseller_id, -amount, kind="manual",
+                        now=self.app.now())
+            except (ProvisionError, ValueError) as exc:
+                conn.rollback()
+                return fail("❌ " + str(exc))
+            self._log(conn, user_id, "panel_wallet_adjust",
+                      "%s:%d" % (reseller_id, amount))
+            self.clear_session(conn, user_id)
+            conn.commit()
+            self.show_admin_user(
+                conn, self._fresh(conn), token, chat_id, lang,
+                target, intro="✅ کیف پول پنل به‌روز شد.")
+            return True
         if field in ("offer_price", "offer_stock"):
             value = num()
             offer = get_offer(conn, data.get("offer_id", ""))
@@ -5939,13 +6335,21 @@ class DnsSalesBot:
             value = num()
             if not value or value <= 0:
                 return fail("عدد درست بفرستید:")
-            data2 = {"amount": value} if field == "bulk_charge" \
-                else {"days": value}
+            mode = data.get("mode") or "smart"
+            data2 = {"amount": value, "mode": mode,
+                     "batch_id": uuid.uuid4().hex} \
+                if field == "bulk_charge" else {"days": value}
             self.set_session(conn, user_id, "adm_bulk_confirm",
                              data2)
             conn.commit()
-            label = ("شارژ همگانی %s به همه کاربران" %
-                     fmt_price(value)) if field == "bulk_charge" \
+            mode_label = {
+                "panel": "فقط کیف پول پنل پنل‌دارها",
+                "bot": "کیف پول ربات همه کاربران",
+                "smart": "هوشمند (پنل‌دار ← پنل، بقیه ← ربات)",
+            }.get(mode, mode)
+            label = ("شارژ همگانی %s — %s" %
+                     (fmt_price(value), mode_label)) \
+                if field == "bulk_charge" \
                 else "تمدید همگانی %d روزه همه اشتراک‌های DNS" \
                 % value
             self.send(token, chat_id, esc(
@@ -5954,7 +6358,7 @@ class DnsSalesBot:
                         "ds:adm:bulkchargeok"
                         if field == "bulk_charge"
                         else "ds:adm:bulkextendok")],
-                   [btn("✖️ لغو", "ds:adm")]))
+                   [btn("✖️ لغو", "ds:adm:sec:users")]))
             return True
         if field == "dept_add":
             if not text:
@@ -6015,18 +6419,6 @@ class DnsSalesBot:
                 now=self.app.now())
             self._log(conn, user_id, "report_group", nums[0])
             return finish("channel", "✅ گروه گزارش ذخیره شد.")
-        if field == "reaction_set":
-            parts2 = text.split()
-            if len(parts2) < 2:
-                return fail("مثل start ❤️ بفرستید:")
-            anti = dict(cfg.get("antispam") or {})
-            reactions = dict(anti.get("reactions") or {})
-            reactions[parts2[0][:30]] = parts2[1][:8]
-            anti["reactions"] = reactions
-            update_bot_config(conn, self.scope,
-                              {"antispam": anti},
-                              now=self.app.now())
-            return finish("features", "✅ ری‌اکشن ذخیره شد.")
         if field == "stats_date":
             import datetime
             try:
@@ -6099,17 +6491,13 @@ class DnsSalesBot:
             "max_charge": (100, 10 ** 10, "pay"),
             "first_buy_percent": (0, 100, "discount"),
             "cap_alert_remaining": (0, 1000000, "panel"),
-            "renew_cashback_percent": (0, 100, "shop"),
             "card_cashback_percent": (0, 100, "pay"),
-            "wholesale_min_amount": (0, 10 ** 12, "shop"),
             "card_auto_minutes": (1, 10080, "pay"),
             "antispam_max": (0, 1000, "features"),
         }
         field_alias = {"first_buy": "first_buy_percent",
                        "cap_alert": "cap_alert_remaining",
-                       "renew_cashback": "renew_cashback_percent",
-                       "card_cashback": "card_cashback_percent",
-                       "wholesale_min": "wholesale_min_amount"}
+                       "card_cashback": "card_cashback_percent"}
         if field in field_alias or field in config_ints:
             key = field_alias.get(field, field)
             lo, hi, section = config_ints[key]
@@ -6608,8 +6996,7 @@ class DnsSalesBot:
             return True
         self.react(settings, token, chat_id,
                    message.get("message_id"),
-                   "start" if text.startswith("/start") else
-                   "message")
+                   reaction_section_for(text))
         if self.scope == MAIN and text.startswith("/connectadmin"):
             parts = text.split(maxsplit=1)
             code = parts[1].strip() if len(parts) > 1 else ""
@@ -7626,7 +8013,8 @@ class DnsSalesBot:
             self.send_section_banner(settings, token, chat_id, "faq")
             self.present(token, chat_id,
                          esc(faq_text(settings, lang)[:3500]),
-                         kb([btn(tr(lang, "menu"), "ds:menu")]),
+                         kb([btn("⬅️ آموزش و راهنما",
+                                 "ds:education")]),
                          message_id)
         elif action == "support":
             if not feature_on(settings, "support") or \
@@ -8593,7 +8981,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
         'dir="ltr" value="%s"></div>'
         '<div><label>%s</label>'
         '<input type="text" name="category" maxlength="40" '
-        'value="%s" placeholder="گیمینگ / عمده"></div></div>'
+        'value="%s" placeholder="گیمینگ"></div></div>'
         % (kind,
            "Title (FA)" if en else "عنوان فارسی", val("title_fa"),
            "Title (EN)" if en else "عنوان انگلیسی", val("title_en"),
@@ -9717,7 +10105,7 @@ SALES_TABS_MAIN = (
     ("stats", "آمار، گزارش و سفارش‌ها", "Stats, report & orders"),
     ("users", "کاربران و جست‌وجو", "Users & search"),
     ("admins", "ادمین‌های ربات", "Bot admins"),
-    ("tools", "خروجی، بکاپ و لاگ", "Export, backup & log"),
+    ("tools", "بکاپ و لاگ", "Backup & log"),
     ("education", "آموزش", "Guides"),
     ("features", "مرکز قابلیت‌ها", "Feature centre"),
 )
@@ -10303,11 +10691,12 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         anti["window_seconds"] = _fint(
             form, "antispam_window", 60, 5, 86400)
         reactions = {}
-        for part in re.split(r"[,،\n]+",
-                             form.get("reactions") or ""):
-            bits = part.strip().split()
-            if len(bits) >= 2:
-                reactions[bits[0][:30]] = bits[1][:8]
+        for key, _label in REACTION_SECTIONS:
+            emoji = (form.get("reaction_" + key) or "").strip()
+            if emoji == "❤️":
+                emoji = "❤"
+            if emoji in REACTION_EMOJIS:
+                reactions[key] = emoji
         anti["reactions"] = reactions
         update_bot_config(conn, scope, {
             "features": feats,
@@ -10455,10 +10844,13 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                                          "تأیید را بزنید.")
             try:
                 if action == "bulk_charge":
-                    count = bulk_charge_wallets(
+                    report = bulk_charge_wallets(
                         conn, scope,
                         _fint(form, "bulk_amount", 0, 0, 10 ** 9),
-                        now=app.now())
+                        mode=form.get("bulk_mode") or "smart",
+                        now=app.now(),
+                        batch_id=form.get("bulk_batch") or None)
+                    count = report["total_count"]
                 else:
                     count = bulk_extend_dns(
                         conn, scope,
@@ -10470,6 +10862,16 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             log_admin(conn, scope, actor, action, str(count),
                       now=app.now())
             conn.commit()
+            if action == "bulk_charge":
+                return back(
+                    "users",
+                    note="شارژ همگانی: %d پنل (%s) + %d ربات "
+                         "(%s) = %s" % (
+                             report["panel_count"],
+                             fmt_price(report["panel_amount"]),
+                             report["bot_count"],
+                             fmt_price(report["bot_amount"]),
+                             fmt_price(report["total_amount"])))
             return back("users",
                         note="عملیات همگانی روی %d مورد انجام شد."
                         % count)
@@ -10517,10 +10919,6 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             return back("plans", note="قیمت %d پلن به‌روز شد." %
                         cur.rowcount)
         update_bot_config(conn, scope, {
-            "renew_cashback_percent": _fint(
-                form, "renew_cashback_percent", 0, 0, 100),
-            "wholesale_min_amount": _fint(
-                form, "wholesale_min_amount", 0, 0, 10 ** 12),
         }, now=app.now())
         log_admin(conn, scope, actor, "shop_settings",
                   now=app.now())
@@ -11169,13 +11567,35 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                      "Antispam window seconds"),
                    "antispam_window",
                    anti.get("window_seconds") or 60)))
-        inner += _field(
-            L("ری‌اکشن بخشی (مثل start ❤️, buy 🔥)",
-              "Section reactions"),
-            "reactions",
-            ", ".join("%s %s" % kv for kv in
-                      (anti.get("reactions") or {}).items()),
-            kind="text")
+        reactions_now = anti.get("reactions") or {}
+        inner += (
+            '<div class="card" style="margin-top:10px">'
+            '<b>%s</b><p class="muted">%s</p>%s</div>' % (
+                L("😀 ری‌اکشن‌ها", "😀 Reactions"),
+                L("برای هر دستور/بخش یک ری‌اکشن انتخاب کنید؛ "
+                  "ربات روی پیام کاربر همان ایموجی را "
+                  "می‌گذارد.",
+                  "Pick one reaction per command/section; the "
+                  "bot puts that emoji on the user message."),
+                "".join(
+                    '<div style="display:flex;gap:10px;'
+                    'align-items:center;justify-content:'
+                    'space-between;padding:7px 0;border-top:'
+                    '1px solid rgba(128,128,128,.25)">'
+                    '<span>%s</span>'
+                    '<select name="reaction_%s" '
+                    'style="min-width:110px;font-size:18px">'
+                    '<option value="">🚫 خاموش</option>%s'
+                    '</select></div>' % (
+                        esc(label), key,
+                        "".join(
+                            '<option value="%s"%s>%s</option>' % (
+                                emoji,
+                                " selected" if reactions_now.get(
+                                    key) == emoji else "",
+                                emoji)
+                            for emoji in REACTION_EMOJIS))
+                    for key, label in REACTION_SECTIONS)))
         body += _section_card(
             L("مرکز وضعیت قابلیت‌ها", "Feature centre"), base,
             csrf, "features", inner, en)
@@ -11435,20 +11855,6 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                        L("فقط پلن‌های فعال", "Enabled plans only"),
                        True)), en)
 
-        body += _section_card(
-            L("کش‌بک تمدید و خرید عمده",
-              "Renewal cashback & wholesale"), base, csrf,
-            "plans",
-            '<div class="grid2">%s%s</div>' % (
-                _field(L("کش‌بک تمدید (٪)",
-                         "Renewal cashback %"),
-                       "renew_cashback_percent",
-                       cfg.get("renew_cashback_percent") or 0,
-                       attrs='min="0" max="100"'),
-                _field(L("حداقل خرید عمده (تومان)",
-                         "Wholesale minimum (Toman)"),
-                       "wholesale_min_amount",
-                       cfg.get("wholesale_min_amount") or 0)), en)
     elif tab == "panel" and scope == MAIN:
         cap = int(settings["panel_sales_cap"] or 0)
         count = conn.execute(
@@ -11887,6 +12293,25 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
         body += _section_card(
             L("عملیات همگانی", "Bulk actions"), base, csrf,
             "users",
+            ('<label>%s</label><select name="bulk_mode">%s'
+             '</select><input type="hidden" name="bulk_batch" '
+             'value="%s">' % (
+                 L("حالت شارژ همگانی", "Bulk charge mode"),
+                 "".join(
+                     '<option value="%s">%s</option>' % (v, L(f, e))
+                     for v, f, e in (
+                         ("smart",
+                          "هوشمند: پنل‌دار ← کیف پول پنل، "
+                          "بقیه ← کیف پول ربات",
+                          "Smart: panel owners to panel wallet, "
+                          "others to bot wallet"),
+                         ("panel",
+                          "فقط کیف پول پنل پنل‌دارها",
+                          "Panel wallet of panel owners only"),
+                         ("bot", "کیف پول ربات همه کاربران",
+                          "Bot wallet of all users"))
+                     if scope == MAIN or v == "bot"),
+                 uuid.uuid4().hex)) +
             '<div class="grid2">%s%s</div>' % (
                 _field(L("شارژ همگانی هر کاربر (تومان)",
                          "Bulk charge per user"),
@@ -11941,11 +12366,9 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                      L("افزودن ادمین", "Add admin")))
 
     elif tab == "tools":
-        inner = ('<p><a class="btn ghost" href="%s/export.csv">'
-                 '⬇️ %s</a> <a class="btn ghost" '
+        inner = ('<p><a class="btn ghost" '
                  'href="%s/backup.json">💾 %s</a></p>' % (
-                     base, L("خروجی اکسل/CSV فروش و سفارش‌ها",
-                             "Excel/CSV export"), base,
+                     base,
                      L("بکاپ تنظیمات ربات",
                        "Bot settings backup")))
         inner += ('<p class="muted small">%s</p>' % L(
@@ -11971,8 +12394,8 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                  'name="action" value="conn_test">%s</button>'
                  '<button class="btn" type="submit" name="action" '
                  'value="restore">%s</button></div></form></div>' % (
-                     L("خروجی، بکاپ و برگرداندن",
-                       "Export, backup & restore"), base,
+                     L("بکاپ و برگرداندن",
+                       "Backup & restore"), base,
                      master.csrf_field(csrf), inner,
                      L("🧪 تست اتصال ربات", "🧪 Test bot connection"),
                      L("♻️ برگرداندن بکاپ", "♻️ Restore backup")))

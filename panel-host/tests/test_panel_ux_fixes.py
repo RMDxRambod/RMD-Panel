@@ -220,7 +220,7 @@ class PanelUxTest(unittest.TestCase):
         self.assertIn("ds:adm:sec:shop", self.callbacks())
         bot.process_update(cb(999, "ds:adm:sec:wallet",
                               username="admin"))
-        self.assertIn("ds:adm:sec:finance", self.callbacks())
+        self.assertIn("ds:adm:sec:shop", self.callbacks())
         bot.process_update(cb(999, "ds:adm:sec:shop",
                               username="admin"))
         self.assertIn("ds:adm", self.callbacks())

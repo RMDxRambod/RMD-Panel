@@ -365,8 +365,7 @@ class MiniApp:
                     if offer["traffic_cap_bytes"] else "نامحدود",
                     "max_clients": max(1, min(5, int(
                         offer["max_clients"] or 1))),
-                    "category": (offer["category"] if
-                                 "category" in offer.keys() else "")
+                    "category": dns_sales.offer_category(offer)
                     or "گیمینگ",
                 })
         subs = [self._sub_json(conn, u)
@@ -439,8 +438,6 @@ class MiniApp:
             "ticket_departments": list(
                 cfg.get("ticket_departments") or ["فروش"]),
             "cashback": {
-                "renew_percent": int(
-                    cfg.get("renew_cashback_percent") or 0),
                 "card_percent": int(
                     cfg.get("card_cashback_percent") or 0)},
             "profile": {
@@ -696,15 +693,6 @@ class MiniApp:
             amount, off, code = self._amount_off(
                 conn, settings, user, offer,
                 str(body.get("discount_code") or "").strip())
-            category = (offer["category"] if
-                        "category" in offer.keys() else "") or ""
-            wholesale_min = int((settings.get("config") or {}).get(
-                "wholesale_min_amount") or 0)
-            if category == "عمده" and wholesale_min and \
-                    amount < wholesale_min:
-                raise MiniAppError(
-                    "حداقل خرید عمده %s تومان است." %
-                    dns_sales.fmt_price(wholesale_min))
             method = str(body.get("method") or "")
             receipt = str(body.get("receipt_text") or "").strip()
             if method == "card" and len(receipt) < 4:
@@ -1226,7 +1214,7 @@ async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE
 function nav(){
  const items=[["home","🏠 خانه"],["buy","🛒 خرید"],["subs","🎮 اشتراک من"]];
  if(!data||!data.features||data.features.wallet)items.push(["wallet","👛 کیف پول"]);
- items.push(["more","••• بیشتر"]);
+ items.push(["more","📚 آموزش"]);
  if(data&&data.panel&&data.panel.sellable)items.splice(3,0,["panel","👑 پنل"]);
  $("nav").innerHTML=items.map(i=>'<button class="'+(tab===i[0]?"active":"")+
   '" onclick="go(\\''+i[0]+'\\')">'+i[1]+"</button>").join("");}
@@ -1330,9 +1318,8 @@ function vWallet(){
  '</h2><p class="muted">'+fields.map(k=>vals[k]).join('<br>')+'</p></div>';
  h+='<div class="card"><div class="muted">موجودی کیف پول</div><div class="big">'+
  fa(w.balance)+' تومان</div>'+
- ((data.cashback&&(data.cashback.renew_percent||data.cashback.card_percent))?
- '<p class="muted">کش‌بک تمدید: '+fa(data.cashback.renew_percent)+
- '٪ · کش‌بک کارت‌به‌کارت: '+fa(data.cashback.card_percent)+'٪</p>':"")+'</div>';
+ ((data.cashback&&data.cashback.card_percent)?
+ '<p class="muted">کش‌بک کارت‌به‌کارت: '+fa(data.cashback.card_percent)+'٪</p>':"")+'</div>';
  if(w.enabled){h+='<div class="card"><h2>➕ شارژ کیف پول</h2><div class="grid">'+
   w.charge_amounts.map(a=>'<button class="ghost" onclick="chargeWallet('+a+')">'+
   fa(a)+' تومان</button>').join("")+'</div>'+
@@ -1348,6 +1335,19 @@ function vWallet(){
   '<input id="transferTarget" inputmode="numeric" placeholder="شناسه تلگرام گیرنده">'+
   '<input id="transferAmt" inputmode="numeric" placeholder="مبلغ (تومان)">'+
   '<button class="block ghost" onclick="transferWallet()">بررسی و تأیید انتقال</button></div>';
+ const r=data.referral;const f=data.features||{};
+ if(f.referral!==false)h+='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
+ fa(r.percent)+'٪ مبلغ خرید به کیف پول شما اضافه می‌شود.<br>دعوت‌شده‌ها: '+fa(r.invited)+
+ ' · درآمد: '+fa(r.earned)+' تومان</p>'+
+ (r.link?'<div class="mono">'+esc(r.link)+'</div><button class="ghost" onclick="copyText(\\''+
+  esc(r.link)+'\\')">📋 کپی لینک دعوت</button>':"")+"</div>";
+ h+='<div class="card"><h2>🧾 سفارش‌های من</h2>'+
+ (data.orders.length?data.orders.map(o=>'<p class="muted"><b>'+esc(o.code)+'</b> · '+
+  esc(o.title)+' · '+fa(o.price)+' تومان · '+esc(o.status_text)+
+  (o.reject_reason?"<br>❌ "+esc(o.reject_reason):"")+
+  (o.status==="rejected"?'<br><button class="ghost" onclick="resendReceipt(\\''+o.id+
+   '\\')">ارسال رسید جدید</button>':"")+"</p>").join(""):
+  '<div class="empty">سفارشی ندارید.</div>')+"</div>";
  if(w.txs.length)h+='<div class="card"><h2>آخرین تراکنش‌ها</h2>'+
   w.txs.map(t=>'<p class="muted">'+(t.amount>0?"➕ ":"➖ ")+fa(Math.abs(t.amount))+
   ' تومان · '+esc(t.kind)+' · '+esc(t.created_text)+"</p>").join("")+"</div>";
@@ -1378,20 +1378,9 @@ function vPanel(){
    fa(p.trial_days)+' روز)</button>':"")+"</div>";}
  $("view").innerHTML=h;}
 function vMore(){
- const r=data.referral;const f=data.features||{};
+ const f=data.features||{};
  let h=banner('trust')+trustCard();
- if(f.referral!==false)h+='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
- fa(r.percent)+'٪ مبلغ خرید به کیف پول شما اضافه می‌شود.<br>دعوت‌شده‌ها: '+fa(r.invited)+
- ' · درآمد: '+fa(r.earned)+' تومان</p>'+
- (r.link?'<div class="mono">'+esc(r.link)+'</div><button class="ghost" onclick="copyText(\\''+
-  esc(r.link)+'\\')">📋 کپی لینک دعوت</button>':"")+"</div>";
- h+='<div class="card"><h2>🧾 سفارش‌های من</h2>'+
- (data.orders.length?data.orders.map(o=>'<p class="muted"><b>'+esc(o.code)+'</b> · '+
-  esc(o.title)+' · '+fa(o.price)+' تومان · '+esc(o.status_text)+
-  (o.reject_reason?"<br>❌ "+esc(o.reject_reason):"")+
-  (o.status==="rejected"?'<br><button class="ghost" onclick="resendReceipt(\\''+o.id+
-   '\\')">ارسال رسید جدید</button>':"")+"</p>").join(""):
-  '<div class="empty">سفارشی ندارید.</div>')+"</div>";
+
  h+='<div class="card"><h2>📚 آموزش راه‌اندازی DNS</h2>'+
  (data.education||[]).map(e=>'<p class="muted"><b>'+esc(e.title)+'</b><br>'+esc(e.body)+'</p>').join("")+'</div>';
  if(f.support!==false&&f.tickets!==false){h+='<div class="card"><h2>🎫 پشتیبانی</h2>'+

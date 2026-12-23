@@ -23,6 +23,7 @@ import secrets
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -6796,7 +6797,21 @@ def handle_dashboard(app, req, conn):
     bot_connected = bot.get("webhook_status") == "connected"
     bot_label = ("Connected" if en else "متصل") if bot_connected else ("Off" if en else "خاموش") if not bot["enabled"] else ("Needs attention" if en else "نیازمند بررسی")
     msg = req.query.get("msg","")
-    body = ((alert_html("ok", msg_text(req,msg)) if msg in MSG_FA else "") + warnings
+    try:
+        upd = panel_update_status(app, conn)
+    except Exception:
+        conn.rollback()
+        upd = {"available": False, "version": PANEL_VERSION}
+    update_banner = ""
+    if upd.get("available"):
+        update_banner = (
+            '<div class="card"><b>⬆ آپدیت تازه پنل مستر: '
+            'نسخه %s</b> <span class="muted">(فعلی %s)</span>'
+            '<a class="btn" style="margin-inline-start:10px" '
+            'href="/admin/update">آپدیت</a></div>'
+            % (esc(upd.get("version") or ""),
+               esc(PANEL_VERSION)))
+    body = ((alert_html("ok", msg_text(req,msg)) if msg in MSG_FA else "") + warnings + update_banner
         + '<div class="page-head"><h1>%s</h1><a class="btn" href="/admin/nodes">+ %s</a></div>' % (t(lang,"dashboard"), t(lang,"nodes"))
         + stat_cards([("Gateways online" if en else "سرور نود آنلاین", "%d/%d" % (gateways_online,len(gateways))),
                       ("Active users" if en else "کاربر فعال", users_active),
@@ -8124,6 +8139,317 @@ def handle_gateway_create(app, req, conn):
 
 UPDATE_REPO = "RMDxRambod/RMD-Panel"
 
+# --- master panel self-update -------------------------------------
+# Every master panel (not reseller panels) checks the public GitHub
+# release. Bump PANEL_VERSION on every published build and ship a
+# panel-version.json asset with the same version, so older panels
+# see the update button.
+PANEL_VERSION = "1.0.1"
+PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
+_UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
+                 "release-assets.githubusercontent.com",
+                 "api.github.com")
+
+
+def _version_tuple(value):
+    parts = []
+    for bit in re.split(r"[^0-9]+", str(value or "")):
+        if bit:
+            parts.append(int(bit))
+    return tuple(parts) or (0,)
+
+
+def _update_opener(opener=None):
+    return opener or (lambda url: urllib.request.urlopen(
+        urllib.request.Request(url, headers={
+            "User-Agent": "RMD-PANEL",
+            "Accept": "application/vnd.github+json"}), timeout=6))
+
+
+def _safe_update_url(url):
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+    except Exception:
+        return False
+    return parsed.scheme == "https" and \
+        parsed.hostname in _UPDATE_HOSTS
+
+
+def fetch_panel_update(opener=None):
+    """Latest release info for the master panel, or None."""
+    open_url = _update_opener(opener)
+    try:
+        with open_url("https://api.github.com/repos/%s/"
+                      "releases/latest" % UPDATE_REPO) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+        assets = {a.get("name"): a.get("browser_download_url")
+                  for a in release.get("assets") or []
+                  if isinstance(a, dict)}
+        version = str(release.get("tag_name") or "").lstrip("v")
+        version_url = assets.get("panel-version.json") or ""
+        if _safe_update_url(version_url):
+            with open_url(version_url) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+            version = str(info.get("version") or version)
+        zip_url = assets.get(PANEL_ZIP_ASSET) or ""
+        sums_url = assets.get("SHA256SUMS.txt") or ""
+        sha = ""
+        if _safe_update_url(sums_url):
+            with open_url(sums_url) as resp:
+                sums = resp.read().decode("utf-8", "replace")
+            for line in sums.splitlines():
+                bits = line.split()
+                if len(bits) >= 2 and \
+                        bits[-1].lstrip("*") == PANEL_ZIP_ASSET and \
+                        re.fullmatch(r"[0-9a-fA-F]{64}", bits[0]):
+                    sha = bits[0].lower()
+        if not version or not _safe_update_url(zip_url):
+            return None
+        return {"version": version, "current": PANEL_VERSION,
+                "available": _version_tuple(version) >
+                _version_tuple(PANEL_VERSION),
+                "zip_url": zip_url, "sha256": sha,
+                "release_url": str(
+                    release.get("html_url") or
+                    "https://github.com/%s/releases/latest"
+                    % UPDATE_REPO),
+                "published_at": str(
+                    release.get("published_at") or "")}
+    except Exception:
+        return None
+
+
+def panel_update_status(app, conn, force=False, opener=None):
+    """Cached update status; checks GitHub at most every 6 hours."""
+    now = app.now()
+    cached = {}
+    try:
+        cached = json.loads(get_setting(
+            conn, "panel_update_latest", "") or "{}")
+    except Exception:
+        cached = {}
+    try:
+        checked = int(get_setting(
+            conn, "panel_update_checked_at", "0") or 0)
+    except ValueError:
+        checked = 0
+    if force or now - checked >= 6 * 3600 or not cached:
+        found = fetch_panel_update(opener)
+        set_setting(conn, "panel_update_checked_at", now)
+        if found:
+            cached = found
+            set_setting(conn, "panel_update_latest",
+                        json.dumps(found))
+        conn.commit()
+    if not cached:
+        cached = {"version": PANEL_VERSION,
+                  "current": PANEL_VERSION, "available": False,
+                  "zip_url": "", "sha256": "",
+                  "release_url": "https://github.com/%s/"
+                  "releases/latest" % UPDATE_REPO,
+                  "published_at": ""}
+    cached["current"] = PANEL_VERSION
+    cached["available"] = _version_tuple(
+        cached.get("version")) > _version_tuple(PANEL_VERSION)
+    cached["checked_at"] = checked
+    return cached
+
+
+def apply_panel_update(app, conn, opener=None, install_dir=None):
+    """Download, verify, back up, install, rollback on failure.
+
+    Only code files from the official zip are replaced; panel-data
+    (database/settings) is never touched. Returns (ok, message).
+    """
+    import hashlib
+    import shutil
+    import tempfile
+    import zipfile
+    status = panel_update_status(app, conn, force=True,
+                                 opener=opener)
+    if not status.get("available"):
+        return False, "نسخه تازه‌ای نیست؛ پنل به‌روز است."
+    if not status.get("sha256"):
+        return False, ("چک‌سام رسمی پیدا نشد؛ آپدیت خودکار "
+                       "انجام نشد. از راهنمای دستی استفاده کنید.")
+    install_dir = install_dir or os.path.dirname(
+        os.path.abspath(__file__))
+    if not os.access(install_dir, os.W_OK):
+        return False, ("پوشه پنل قابل نوشتن نیست؛ آپدیت خودکار "
+                       "روی این هاست ممکن نیست. از راهنمای "
+                       "دستی استفاده کنید.")
+    open_url = _update_opener(opener)
+    try:
+        with open_url(status["zip_url"]) as resp:
+            payload = resp.read(50 * 1024 * 1024 + 1)
+    except Exception:
+        return False, "دانلود زیپ رسمی ناموفق بود؛ دوباره تلاش کنید."
+    if len(payload) > 50 * 1024 * 1024:
+        return False, "حجم زیپ غیرعادی است؛ آپدیت متوقف شد."
+    if hashlib.sha256(payload).hexdigest() != status["sha256"]:
+        return False, ("SHA256 زیپ با چک‌سام رسمی یکی نیست؛ "
+                       "آپدیت متوقف شد و چیزی تغییر نکرد.")
+    data_dir = os.path.dirname(os.path.abspath(
+        app.cfg["db_path"]))
+    backup_dir = os.path.join(data_dir, "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    backup_path = os.path.join(
+        backup_dir, "rmd-panel-backup-%d.zip" % app.now())
+    skip = ("__pycache__", "panel-data", "tmp")
+    try:
+        with zipfile.ZipFile(backup_path, "w",
+                             zipfile.ZIP_DEFLATED) as zf:
+            for base, dirs, files in os.walk(install_dir):
+                dirs[:] = [d for d in dirs if d not in skip]
+                for name in files:
+                    full = os.path.join(base, name)
+                    zf.write(full, os.path.relpath(
+                        full, install_dir))
+    except Exception:
+        return False, "بکاپ قبل از آپدیت ساخته نشد؛ آپدیت متوقف شد."
+    staging = tempfile.mkdtemp(prefix="rmd-update-")
+    try:
+        import io
+        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            for info in zf.infolist():
+                name = info.filename.replace("\\", "/")
+                if name.startswith("/") or ".." in \
+                        name.split("/"):
+                    continue  # never extract outside staging
+                if not name.startswith("panel-host/"):
+                    continue
+                rel = name[len("panel-host/"):]
+                if not rel or rel.split("/")[0] in skip:
+                    continue
+                target = os.path.join(staging, rel)
+                os.makedirs(os.path.dirname(target),
+                            exist_ok=True)
+                if not name.endswith("/"):
+                    with open(target, "wb") as fh:
+                        fh.write(zf.read(info))
+        for name in ("app.py", "dns_sales.py", "miniapp.py"):
+            staged = os.path.join(staging, name)
+            if not os.path.exists(staged):
+                raise ValueError("missing " + name)
+            compile(open(staged, encoding="utf-8").read(),
+                    name, "exec")
+        for base, _dirs, files in os.walk(staging):
+            for name in files:
+                src = os.path.join(base, name)
+                rel = os.path.relpath(src, staging)
+                dst = os.path.join(install_dir, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+    except Exception:
+        # Rollback from the pre-update backup.
+        try:
+            with zipfile.ZipFile(backup_path) as zf:
+                zf.extractall(install_dir)
+        except Exception:
+            pass
+        return False, ("آپدیت خراب شد و به نسخه قبلی برگشت "
+                       "(rollback). بکاپ: %s"
+                       % os.path.basename(backup_path))
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    # Keep only the newest backup.
+    for name in os.listdir(backup_dir):
+        if name.startswith("rmd-panel-backup-") and \
+                name != os.path.basename(backup_path):
+            try:
+                os.remove(os.path.join(backup_dir, name))
+            except OSError:
+                pass
+    # Ask Passenger (cPanel Python App) to restart.
+    try:
+        os.makedirs(os.path.join(install_dir, "tmp"),
+                    exist_ok=True)
+        with open(os.path.join(install_dir, "tmp",
+                               "restart.txt"), "w") as fh:
+            fh.write(str(app.now()))
+    except OSError:
+        pass
+    set_setting(conn, "panel_update_latest", json.dumps(
+        dict(status, available=False)))
+    conn.commit()
+    return True, ("✅ پنل به نسخه %s آپدیت شد. اگر صفحه عوض نشد، "
+                  "Python App را در cPanel یک بار Restart کنید. "
+                  "بکاپ نسخه قبلی نگه داشته شد."
+                  % status["version"])
+
+
+def handle_panel_update(app, req, conn):
+    lang = getattr(req, "lang", "fa")
+    en = lang == "en"
+    message = ""
+    if req.method == "POST":
+        action = (req.form.get("action") or "").strip()
+        if action == "check":
+            panel_update_status(app, conn, force=True)
+            message = "بررسی نسخه انجام شد."
+        elif action == "apply":
+            _ok, message = apply_panel_update(app, conn)
+    status = panel_update_status(app, conn)
+    csrf = req.csrf_token()
+    avail = bool(status.get("available"))
+    head = ("⬆ آپدیت تازه پنل: نسخه %s" % esc(status["version"])
+            if avail else "✅ پنل به‌روز است")
+    body = (
+        '<div class="page-head"><h1>⬆ آپدیت پنل مستر</h1></div>'
+        + (alert_html("ok", message) if message else "")
+        + '<div class="card"><h2>%s</h2>'
+          '<p>نسخه فعلی: <b>%s</b> · آخرین نسخه رسمی: <b>%s</b></p>'
+          '%s'
+          '<form method="post" action="/admin/update">%s'
+          '<button class="btn" name="action" value="check">'
+          '🔄 بررسی نسخه تازه</button> %s</form>'
+          '<p class="muted small">منبع رسمی: <a href="%s" '
+          'target="_blank" rel="noopener">GitHub Releases</a>%s'
+          '</p></div>'
+        % (esc(head), esc(PANEL_VERSION),
+           esc(status.get("version") or PANEL_VERSION),
+           ('<p>SHA256 زیپ رسمی: <span class="mono">%s</span></p>'
+            % esc(status["sha256"])) if status.get("sha256")
+           else "",
+           csrf_field(csrf),
+           ('<button class="btn" name="action" value="apply" '
+            'onclick="return confirm(\'آپدیت خودکار با بکاپ و '
+            'بررسی SHA256 انجام شود؟\')">⬆ آپدیت خودکار امن'
+            '</button>' if avail else ""),
+           esc(status.get("release_url") or ""),
+           (' · <a href="%s">دانلود زیپ رسمی</a>'
+            % esc(status["zip_url"]))
+           if status.get("zip_url") else "")
+        + '<div class="card"><h2>آپدیت خودکار چطور امن است؟</h2>'
+          '<ol>'
+          '<li>زیپ فقط از ریلیز رسمی GitHub دانلود می‌شود.</li>'
+          '<li>SHA256 زیپ با چک‌سام رسمی بررسی می‌شود؛ یکی '
+          'نباشد چیزی تغییر نمی‌کند.</li>'
+          '<li>قبل از آپدیت از فایل‌های پنل بکاپ گرفته می‌شود '
+          '(فقط آخرین بکاپ می‌ماند).</li>'
+          '<li><span class="mono">panel-data</span> و تنظیمات و '
+          'دیتابیس دست نمی‌خورند.</li>'
+          '<li>اگر نصب خراب شود، خودکار به نسخه قبلی برمی‌گردد '
+          '(rollback).</li></ol></div>'
+        + '<div class="card"><h2>اگر آپدیت خودکار ممکن نبود '
+          '(دستی)</h2><ol>'
+          '<li>از پوشه پنل و <span class="mono">panel-data'
+          '</span> بکاپ بگیرید.</li>'
+          '<li>زیپ رسمی را از لینک بالا دانلود کنید و SHA256 '
+          'آن را با مقدار بالا مقایسه کنید.</li>'
+          '<li>در File Manager هاست، زیپ را روی پوشه اپ Extract '
+          'کنید؛ <span class="mono">panel-data</span> را حذف '
+          'نکنید.</li>'
+          '<li>در cPanel ← Setup Python App دکمه Restart را '
+          'بزنید.</li>'
+          '<li>اگر مشکلی بود، بکاپ را برگردانید و دوباره '
+          'Restart کنید.</li></ol></div>')
+    return respond(req, 200, page(req, "آپدیت پنل", body,
+                                  authed=True, csrf=csrf))
+
+
+
+
 
 def fetch_latest_release_update(arch, opener=None):
     """Latest GitHub release directive for one arch, or None.
@@ -9210,6 +9536,41 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
     if not (mode == "trial" and wallet["trial_ends_at"] and
             now < int(wallet["trial_ends_at"])):
         _set_wallet_suspended(conn, wallet, False, now)
+    return get_reseller_wallet(conn, reseller_id), True
+
+
+def debit_reseller_wallet(conn, reseller_id, amount_toman,
+                          kind="manual", order_id="", now=None,
+                          detail=""):
+    """Debit a panel wallet; never goes negative. Idempotent
+    with an order_id. Caller commits. Returns (wallet, debited).
+    Raises ValueError when the balance is insufficient."""
+    now = int(now if now is not None else time.time())
+    amount = int(amount_toman or 0) * MICRO
+    if amount <= 0:
+        return get_reseller_wallet(conn, reseller_id), False
+    wallet = bill_reseller_wallet(conn, reseller_id, now)
+    if order_id:
+        seen = conn.execute(
+            "SELECT 1 FROM reseller_wallet_tx WHERE order_id=? "
+            "AND kind=?", (order_id, kind)).fetchone()
+        if seen:
+            return wallet, False
+    balance = int(wallet["balance_micro"] or 0) - amount
+    if balance < 0:
+        raise ValueError("موجودی کیف پول پنل برای کسر کافی نیست.")
+    conn.execute(
+        "UPDATE reseller_wallets SET balance_micro=?,"
+        "updated_at=? WHERE reseller_id=?",
+        (balance, now, reseller_id))
+    try:
+        _wallet_tx(conn, reseller_id, -amount, balance, kind, now,
+                   order_id=order_id, detail=detail)
+    except sqlite3.IntegrityError:
+        return get_reseller_wallet(conn, reseller_id), False
+    wallet = get_reseller_wallet(conn, reseller_id)
+    if balance == 0 and wallet["billing_mode"] == "payg":
+        _set_wallet_suspended(conn, wallet, True, now)
     return get_reseller_wallet(conn, reseller_id), True
 
 
@@ -15349,6 +15710,8 @@ def dispatch(app, req):
                 maybe_process_periodic(app, conn, interval=60)
             if path in ("/admin", "/admin/dashboard") and method == "GET":
                 return handle_dashboard(app, req, conn)
+            if path == "/admin/update":
+                return handle_panel_update(app, req, conn)
             if path == "/admin/sales":
                 import dns_sales
                 return dns_sales.handle_admin_sales(app, req, conn)

@@ -67,11 +67,16 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         bot.process_update(msg(111, "/start"))
         bot.process_update(cb(111, "ds:rules:accept"))
         buttons = self.buttons()
-        for label in ("🛒 خرید اشتراک DNS", "🔁 تمدید",
+        # Main menu is short: only primary actions.
+        for label in ("🛒 خرید اشتراک DNS",
                       "🎮 اشتراک‌های من", "👛 کیف پول و شارژ",
-                      "👥 زیرمجموعه‌گیری", "💎 تعرفه اشتراک‌ها",
-                      "📚 آموزش", "💬 پشتیبانی"):
+                      "📚 آموزش و راهنما", "💬 پشتیبانی"):
             self.assertIn(label, buttons)
+        for gone in ("🔁 تمدید", "👥 زیرمجموعه‌گیری",
+                     "💎 تعرفه اشتراک‌ها", "سفارش‌ها",
+                     "سؤالات متداول", "📜 قوانین"):
+            self.assertFalse(any(gone in b for b in buttons),
+                             gone)
         self.assertFalse(any("درخواست نمایندگی" in b or
                              "دریافت نمایندگی" in b for b in buttons))
         bot.process_update(cb(111, "ds:buy"))
@@ -146,11 +151,11 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         self.assertEqual(all_stats["sales"], 3)
         conn.close()
 
-    def test_offer_category_and_wholesale_minimum(self):
+    def test_legacy_wholesale_category_is_gaming(self):
         bot = self.main_bot()
         conn = self.conn()
         values, error = dns_sales.parse_offer_form({
-            "title_fa": "عمده", "plan": "gaming", "price": "50000",
+            "title_fa": "پلن قدیمی", "plan": "gaming", "price": "50000",
             "duration_months": "1", "traffic_cap_gb": "0",
             "category": "عمده", "enabled": "1"}, "main", "dns")
         self.assertIsNone(error)
@@ -158,24 +163,27 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
             conn, values, now=self.clock[0])
         conn.commit()
         offer = dns_sales.get_offer(conn, offer_id)
-        self.assertEqual(offer["category"], "عمده")
+        self.assertEqual(offer["category"], "گیمینگ")
         conn.close()
         self.set_config("main", wholesale_min_amount=100000)
+        cfg = dns_sales.bot_config(self.conn(), "main")
+        self.assertNotIn("wholesale_min_amount", cfg)
         bot.process_update(msg(111, "/start"))
         bot.process_update(cb(111, "ds:rules:accept"))
-        bot.process_update(cb(111, "ds:offer:" + offer_id))
-        self.assertTrue(any("حداقل خرید عمده" in t
-                            for t in self.sent_texts()))
-        self.assertEqual(self.db("SELECT * FROM sales_orders"), [])
         bot.process_update(cb(111, "ds:tariff"))
-        self.assertTrue(any("— عمده" in t for t in self.sent_texts()))
+        self.assertTrue(any("— گیمینگ" in t
+                            for t in self.sent_texts()))
+        self.assertFalse(any("عمده" in t
+                             for t in self.sent_texts()))
 
-    def test_cashback_renew_and_card_idempotent(self):
+    def test_card_cashback_only_idempotent(self):
         self.main_bot()
         offer_id = self.add_offer("main", price=100000)
         self.seed_buyer("main", 111)
         self.set_config("main", renew_cashback_percent=10,
                         card_cashback_percent=5)
+        cfg = dns_sales.bot_config(self.conn(), "main")
+        self.assertNotIn("renew_cashback_percent", cfg)
         conn = self.conn()
         offer = dns_sales.get_offer(conn, offer_id)
         order = dns_sales.create_order(
@@ -199,12 +207,12 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         conn.commit()
         self.assertIn("کش‌بک", delivery)
         self.assertEqual(
-            dns_sales.wallet_balance(conn, "main", 111), 15000)
+            dns_sales.wallet_balance(conn, "main", 111), 5000)
         dns_sales.approve_order(
             self.panel_app, conn, order["id"], "admin")
         conn.commit()
         self.assertEqual(
-            dns_sales.wallet_balance(conn, "main", 111), 15000)
+            dns_sales.wallet_balance(conn, "main", 111), 5000)
         cashback = conn.execute(
             "SELECT * FROM sales_wallet_tx WHERE kind='cashback'"
         ).fetchall()
@@ -290,10 +298,28 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         self.assertEqual([r["telegram_user_id"] for r in
                           dns_sales.filtered_buyers(
                               conn, "main", "reseller")], ["222"])
-        self.assertEqual(dns_sales.bulk_charge_wallets(
-            conn, "main", 5000, now=self.clock[0]), 2)
+        report = dns_sales.bulk_charge_wallets(
+            conn, "main", 5000, mode="smart",
+            now=self.clock[0], batch_id="bulk-test-1")
+        self.assertEqual(report["panel_count"], 1)
+        self.assertEqual(report["bot_count"], 1)
+        self.assertEqual(report["total_amount"], 10000)
+        # 111 has no panel -> bot wallet; 222 has a panel ->
+        # panel wallet only, bot wallet untouched.
         self.assertEqual(
             dns_sales.wallet_balance(conn, "main", 111), 6000)
+        self.assertEqual(
+            dns_sales.wallet_balance(conn, "main", 222), 0)
+        panel_wallet = conn.execute(
+            "SELECT balance_micro FROM reseller_wallets "
+            "WHERE reseller_id='r1'").fetchone()
+        self.assertEqual(panel_wallet["balance_micro"],
+                         5000 * master.MICRO)
+        # Same batch replayed: nothing double-charges.
+        again = dns_sales.bulk_charge_wallets(
+            conn, "main", 5000, mode="smart",
+            now=self.clock[0], batch_id="bulk-test-1")
+        self.assertEqual(again["total_count"], 0)
         self.assertEqual(
             dns_sales.wallet_balance(conn, "other", 333), 9000)
         before = conn.execute(
@@ -401,7 +427,7 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         # Seed balance after auth created the buyer row.
         conn = self.conn()
         conn.execute(
-            "UPDATE sales_bot_users SET balance=100000 WHERE "
+            "UPDATE sales_bot_users SET balance=300000 WHERE "
             "scope='main' AND telegram_user_id='111'")
         conn.commit()
         conn.close()
@@ -409,16 +435,17 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
             "GET", "/miniapp/api/bootstrap?scope=main",
             headers=headers)
         data = json.loads(resp["body"])
-        self.assertEqual(data["offers"][0]["category"], "عمده")
+        self.assertEqual(data["offers"][0]["category"], "گیمینگ")
         self.assertEqual(data["education"][0]["title"], "روتر")
         self.assertEqual(data["profile"]["telegram_user_id"], "111")
         self.assertIn("wallet", data["features"])
-        # Wholesale minimum is enforced server-side.
+        # Legacy wholesale data no longer blocks buying.
         resp = self.client.post_json(
             "/miniapp/api/buy?scope=main",
             {"offer_id": offer_id, "method": "wallet",
-             "idempotency_key": "wholesale-1"}, headers=headers)
-        self.assertNotEqual(resp["status"], 200)
+             "idempotency_key": "legacy-wholesale-1"},
+            headers=headers)
+        self.assertEqual(resp["status"], 200, resp["body"])
         # Transfer needs explicit confirmation, then moves once.
         resp = self.client.post_json(
             "/miniapp/api/wallet/transfer?scope=main",
@@ -455,7 +482,7 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
                 ("stats", ("پیش‌بینی ماه", "Forecast")),
                 ("users", ("عملیات همگانی", "Bulk")),
                 ("tickets", ("دپارتمان", "Department")),
-                ("plans", ("کش‌بک تمدید", "Renewal cashback")),
+                ("plans", ("تغییر گروهی قیمت", "Bulk plan")),
                 ("pay", ("تأیید رسید", "receipt")),
                 ("join", ("گروه گزارش", "Report group")),
                 ("education", ("آموزش", "Buyer guides"))):

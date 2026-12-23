@@ -22,15 +22,19 @@ class AdminMenuTest(Stage2Test):
         bot.process_update(cb(999, "ds:adm", username="admin"))
         buttons = self.buttons()
         for label in (
-                "💖 حمایت مالی (دونیت)", "📊 آمار ربات",
+                "💖 حمایت مالی (دونیت)",
                 "🚦 آمادگی فروش", "📁 مدیریت پنل‌ها و سرورها",
-                "💎 مالی و گزارشات", "🏢 تنظیمات فروشگاه",
+                "🏢 فروشگاه و مالی",
                 "👥 مدیریت کاربران", "📚 بخش آموزش",
                 "👍 بخش پشتیبانی", "📣 کانال و اطلاع‌رسانی",
                 "⚙️ تنظیمات فنی و ربات",
                 "🏠 بازگشت به منوی اصلی"):
             self.assertIn(label, buttons)
         self.assertFalse(any("زبان" in b for b in buttons))
+        # Deduped: no separate stats/finance/shop entries.
+        for gone in ("آمار ربات", "مالی و گزارشات",
+                     "تنظیمات فروشگاه"):
+            self.assertFalse(any(gone in b for b in buttons))
         for section in ("readiness", "finance", "shop",
                         "support", "channel", "technical",
                         "education", "edu_miniapp", "panels",
