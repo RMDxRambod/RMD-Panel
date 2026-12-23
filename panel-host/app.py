@@ -8166,7 +8166,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.12"
+PANEL_VERSION = "1.0.13"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -15418,7 +15418,12 @@ def dispatch(app, req):
         if req.host == connect_domain(app):
             if path not in CUSTOMER_API_PATHS:
                 return json_respond(req, 404, {"status": "not_found"})
-        elif path in CUSTOMER_API_PATHS:
+        elif path in CUSTOMER_API_PATHS and not (
+                is_admin_host or req.host == res_domain):
+            # Node join/heartbeat are authenticated by the one-time
+            # join code / node credential, so they also work on the
+            # panel address the installer asks for. Unknown hosts and
+            # custom subscription domains still get nothing.
             return json_respond(req, 404, {"status": "not_found"})
         if req.host == res_domain:
             if path == "/" and method == "GET":
@@ -15431,6 +15436,7 @@ def dispatch(app, req):
                 return wrong_host_page(app, req, conn,
                                        for_reseller=False)
             if not (path == "/reseller"
+                    or path in CUSTOMER_API_PATHS
                     or path == "/status"
                     or path.startswith("/reseller/")
                     or path.startswith("/assets/")

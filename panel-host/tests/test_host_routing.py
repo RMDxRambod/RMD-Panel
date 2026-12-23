@@ -98,7 +98,7 @@ class HostRoutingTest(unittest.TestCase):
         self.assertNotEqual(resp["status"], 404, resp["body"])
         resp = self.client.request(
             "POST", "/api/node/join", json_body={}, headers=MASTER)
-        self.assert_neutral_404(resp)
+        self.assertNotEqual(resp["status"], 404, resp["body"])
 
 
 class ResellerDomainTest(unittest.TestCase):

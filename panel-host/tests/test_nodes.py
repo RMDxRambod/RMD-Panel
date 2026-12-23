@@ -377,15 +377,16 @@ class NodeModeTest(unittest.TestCase):
         self.assertNotIn("gw-1", self.client.get("/admin/nodes")["body"])
 
     # -- host routing ---------------------------------------------------
-    def test_node_api_only_on_connect_host(self):
+    def test_node_api_on_panel_and_connect_hosts_only(self):
         gateway_id, code, _ = self.create_gateway()
-        for headers in (MASTER, {"Host": "evil.example.com"}):
-            resp = self.join(code, headers=headers)
-            self.assertEqual(resp["status"], 404, resp["body"])
-            resp = self.heartbeat("whatever", headers=headers)
-            self.assertEqual(resp["status"], 404, resp["body"])
-        # The code was not consumed by the closed-host attempts.
-        self.assertEqual(self.join(code)["status"], 200)
+        resp = self.join(code, headers={"Host": "evil.example.com"})
+        self.assertEqual(resp["status"], 404, resp["body"])
+        resp = self.heartbeat(
+            "whatever", headers={"Host": "evil.example.com"})
+        self.assertEqual(resp["status"], 404, resp["body"])
+        # The installer asks for the panel address, so join works
+        # there too (authenticated by the one-time code).
+        self.assertEqual(self.join(code, headers=MASTER)["status"], 200)
         # UI/login stay closed on the connect host, session or not.
         for path in ("/", "/login", "/admin/nodes",
                      "/admin/dashboard"):
