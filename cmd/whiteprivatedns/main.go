@@ -794,6 +794,12 @@ func main() {
 	if listenHost == "" {
 		listenHost = "0.0.0.0"
 	}
+	// The banner must name the address the panel listener actually bound:
+	// no domain and no explicit IP mode means web.Start failed closed to
+	// loopback, whatever bind_host says.
+	if tlsSettings.GetDomain() == "" && !tlsSettings.IPMode {
+		listenHost = "127.0.0.1"
+	}
 	dashboardScheme := "http"
 	if tlsSettings.PanelHTTPS {
 		dashboardScheme = "https"

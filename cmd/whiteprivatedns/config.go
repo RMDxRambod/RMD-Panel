@@ -91,6 +91,7 @@ type fileConfig struct {
 	Access         *accessFile   `json:"access"`
 	TLS            *struct {
 		AutoCert *bool   `json:"auto_cert"`
+		IPMode   *bool   `json:"ip_mode"`
 		Domain   *string `json:"domain"`
 		Email    *string `json:"email"`
 		CertFile *string `json:"cert_file"`
@@ -226,12 +227,17 @@ func applyConfigFile(path string, server *database.ServerSettings, dns *database
 		if t.AutoCert != nil {
 			tls.AutoRenewACME = *t.AutoCert
 		}
+		if t.IPMode != nil {
+			tls.IPMode = *t.IPMode
+		}
 		if t.Domain != nil {
 			tls.Domain = *t.Domain
 			// A non-empty domain implies the panel serves TLS (v2.1.0 installer
-			// contract). An explicitly empty domain is the supported loopback-only
-			// development/recovery mode and must remain HTTP; otherwise startup tries
-			// to validate a CA certificate for no hostname and fails closed.
+			// contract). An explicitly empty domain remains HTTP: with
+			// ip_mode=true it is the installer's IP install (binds the
+			// configured address), without it the loopback-only
+			// development/recovery mode. Either way startup must not try
+			// to validate a CA certificate for no hostname.
 			tls.PanelHTTPS = strings.TrimSpace(*t.Domain) != ""
 		}
 		if t.Email != nil {

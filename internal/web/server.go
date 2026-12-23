@@ -946,15 +946,21 @@ const contentSecurityPolicy = "default-src 'self'; " +
 	"frame-ancestors 'none'"
 
 func (ws *WebServer) Start() error {
-	// Panel exposure policy (v2.1.0 remediation, installer contract): the
-	// dashboard is an ADMIN surface and must not be reachable as a bare
-	// IP:port over plain HTTP.
+	// Panel exposure policy (installer contract): the dashboard is an
+	// ADMIN surface, so plain HTTP on a public address needs the
+	// operator's explicit opt-in.
 	//   - A configured domain → the panel serves HTTPS (forced here, so a
 	//     config that only names the domain cannot accidentally come up as
-	//     http://panel) and binds the configured address.
-	//   - No domain → the panel FAILS CLOSED to loopback only: the operator
-	//     can still reach it via an SSH tunnel on the same box, but the
-	//     internet cannot open an unencrypted login page on the VPS IP.
+	//     http://panel) and binds the configured address. A domain always
+	//     wins over IP mode.
+	//   - No domain + explicit IP mode (installer --ip) → plain HTTP on
+	//     the configured bind address (0.0.0.0 by default), so the panel
+	//     really answers on http://<server-IP>:<port>. The installer
+	//     warns that miniapp/webhook/HTTPS still need a real domain.
+	//   - No domain and no IP mode → FAILS CLOSED to loopback only: the
+	//     operator can still reach it via an SSH tunnel on the same box,
+	//     but the internet cannot open an unencrypted login page on the
+	//     VPS IP just because a domain went missing.
 	domain := ""
 	if ws.tlsSettings != nil {
 		domain = strings.TrimSpace(ws.tlsSettings.GetDomain())
@@ -964,8 +970,9 @@ func (ws *WebServer) Start() error {
 	}
 	https := ws.tlsSettings != nil && ws.tlsSettings.PanelHTTPS
 
+	ipMode := domain == "" && ws.tlsSettings != nil && ws.tlsSettings.IPMode
 	bindHost := ws.settings.BindHost
-	if domain != "" && (bindHost == "" || bindHost == "0.0.0.0") {
+	if (domain != "" || ipMode) && (bindHost == "" || bindHost == "0.0.0.0") {
 		// Dual-stack on the wildcard: "::" accepts IPv4 and IPv6, so a host
 		// with AAAA records is reachable on both families (a v6-only visitor
 		// to a 0.0.0.0-bound panel gets connection refused). Loopback-only
@@ -973,10 +980,15 @@ func (ws *WebServer) Start() error {
 		bindHost = "::"
 	}
 	addr := net.JoinHostPort(bindHost, strconv.Itoa(ws.settings.WebPort))
-	if domain == "" {
+	if ipMode {
+		log.Printf("[Web] IP mode (no domain): the dashboard serves plain HTTP on %s — reachable at http://<server-IP>:%d. "+
+			"Telegram miniapp, bot webhook and HTTPS still need a real domain.",
+			addr, ws.settings.WebPort)
+	} else if domain == "" {
 		addr = fmt.Sprintf("127.0.0.1:%d", ws.settings.WebPort)
 		log.Printf("[Web] SECURITY: no panel domain configured — the dashboard is bound to %s (loopback only). "+
-			"Reach it via an SSH tunnel (ssh -L %d:127.0.0.1:%d user@server) or set the panel domain to expose HTTPS.",
+			"Reach it via an SSH tunnel (ssh -L %d:127.0.0.1:%d user@server), set the panel domain to expose HTTPS, "+
+			"or reinstall with --ip to serve plain HTTP on the server IP.",
 			addr, ws.settings.WebPort, ws.settings.WebPort)
 	}
 

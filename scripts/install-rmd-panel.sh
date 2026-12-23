@@ -36,8 +36,8 @@ umask 077
 # {arch} در آدرس با amd64 یا arm64 جایگزین می‌شود.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="e229f24756463f5e213ce3dddcc24a14d6a9f58d2a3bd249d1e7459f62d43162"
-RELEASE_SHA256_ARM64="d6de314246b2b1232664382b73fd5e81c63945c4f520baa304de46839369a76e"
+RELEASE_SHA256_AMD64="94eb37e048641908ce015b1627f2d5def9bedff1841f318ec08fd3676cd6bcbc"
+RELEASE_SHA256_ARM64="ee87c5d7c4f07c488926b0ac21c3105e4a8fb6ea0249940ad7985681ef73c67d"
 
 INSTALL_DIR="/opt/rmd-panel"
 ENV_DIR="/etc/rmd-panel"
@@ -417,7 +417,7 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
             warn "ایمیل واردشده معتبر به نظر نمی‌رسد و نادیده گرفته شد."
             ADMIN_EMAIL="" ;;
     esac
-    if [ "${IP_MODE}" = "1" ]; then AUTO_CERT=false; else AUTO_CERT=true; fi
+    if [ "${IP_MODE}" = "1" ]; then AUTO_CERT=false; IP_MODE_JSON=true; else AUTO_CERT=true; IP_MODE_JSON=false; fi
     cat > "${INSTALL_DIR}/config.json" <<EOF
 {
   "server": {
@@ -430,6 +430,7 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
   },
   "tls": {
     "auto_cert": ${AUTO_CERT},
+    "ip_mode": ${IP_MODE_JSON},
     "domain": "${DOMAIN}",
     "email": "${ADMIN_EMAIL}",
     "cert_file": "certs/cert.pem",
@@ -478,6 +479,12 @@ if want_domain is not None:
         changed = True
     if tls.get("auto_cert") is not (not ip_mode):
         tls["auto_cert"] = not ip_mode
+        changed = True
+    # ip_mode is the explicit opt-in that lets the binary bind 0.0.0.0
+    # over plain HTTP with no domain; without it the panel fails closed
+    # to loopback and http://<server-IP>:<port> never answers.
+    if tls.get("ip_mode") is not ip_mode:
+        tls["ip_mode"] = ip_mode
         changed = True
 if not changed:
     sys.exit(0)
@@ -693,6 +700,17 @@ if ! service_stays_up; then
     die "سرویس پنل شروع نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — اگر خطای گواهی/دامنه بود، رکورد A و بازبودن پورت ۸۰ را بررسی کنید."
 fi
 ok "سرویس RMD PANEL فعال است."
+# در حالت IP پنل باید واقعاً روی 0.0.0.0 گوش بدهد، نه فقط loopback؛
+# فعال‌بودن سرویس و جواب localhost به‌تنهایی کافی نیست.
+if [ "${IP_MODE}" = "1" ] && command -v ss >/dev/null 2>&1; then
+    LISTEN_LINE="$(ss -tln 2>/dev/null | grep -E ":${PANEL_PORT}[[:space:]]" || true)"
+    case "${LISTEN_LINE}" in
+        *"0.0.0.0:${PANEL_PORT}"*|*"[::]:${PANEL_PORT}"*|*"*:${PANEL_PORT}"*)
+            ok "پنل روی همهٔ اینترفیس‌ها گوش می‌دهد (0.0.0.0:${PANEL_PORT})؛ با IP سرور باز می‌شود." ;;
+        *)
+            die "پنل فقط روی loopback گوش می‌دهد و با IP سرور باز نمی‌شود. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager" ;;
+    esac
+fi
 
 # ۱۳) پیام پایانی -----------------------------------------------------------------
 echo

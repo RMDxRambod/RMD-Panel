@@ -158,6 +158,9 @@ class LegacyConfigMigrationTest(unittest.TestCase):
             cfg = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(cfg["tls"]["domain"], "")
             self.assertIs(cfg["tls"]["auto_cert"], False)
+            # ip_mode is the explicit opt-in that makes the binary bind
+            # 0.0.0.0 instead of failing closed to loopback.
+            self.assertIs(cfg["tls"]["ip_mode"], True)
 
     def test_malformed_config_left_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:

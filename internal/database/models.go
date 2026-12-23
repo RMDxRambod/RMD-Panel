@@ -244,6 +244,13 @@ type TLSSettings struct {
 	// WebPort. It is fixed at startup (it therefore sits outside mu, like the
 	// certificate paths) and a restart is what makes a toggle take effect.
 	PanelHTTPS bool `json:"panel_https"`
+	// IPMode is the operator's explicit choice to run the panel on the
+	// server IP over plain HTTP with no domain (installer --ip). It is the
+	// ONLY no-domain state that may bind a non-loopback address: an empty
+	// domain without IPMode still fails closed to loopback, so a config
+	// that merely lost its domain never exposes an unencrypted login page.
+	// A configured domain always wins over IPMode (HTTPS, see web.Start).
+	IPMode bool `json:"ip_mode"`
 	// RedirectPort, when non-zero, binds an extra plain-HTTP listener that
 	// answers GET/HEAD with a redirect to the HTTPS panel. Zero disables it. The
 	// value is the literal port alongside the panel listener, so 80 is the
