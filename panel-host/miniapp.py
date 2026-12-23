@@ -1659,6 +1659,7 @@ window.pickMethod=el=>{if(!el)return;payCtx.method=el.dataset.m;
   const r=new FileReader();r.onload=()=>{payCtx.receiptImage=r.result;
    $("receiptName").textContent="عکس انتخاب شد: "+f.name;};
   r.readAsDataURL(f);});};
+const digits=v=>String(v||"").replace(/[۰-۹]/g,d=>"۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g,d=>"٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[^0-9]/g,"");
 async function submitPay(){
  if(busy||!payCtx||!payCtx.method)return;busy=true;
  const btn=$("payBtn");btn.disabled=true;btn.textContent="در حال انجام…";
@@ -1674,7 +1675,7 @@ async function submitPay(){
   if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
    else window.open(r.payment_url,"_blank");}
   await load();
- }catch(e){toast(e.message,1);}
+ }catch(e){toast(e.message,1);btn.disabled=false;btn.textContent="پرداخت";}
  busy=false;}
 window.submitPay=submitPay;
 const idem=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,10);
@@ -1685,13 +1686,13 @@ window.checkout=(offerId,renew)=>{
   '<label>کد تخفیف (اختیاری)</label><input id="discount" placeholder="کد تخفیف">');
  payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};payCtx.idem=idem();};
 window.chargeWallet=amt=>{
- const amount=amt||Number(String(($("chargeAmt")||{}).value||"").replace(/[^0-9]/g,""));
+ const amount=amt||Number(digits(($("chargeAmt")||{}).value));
  if(!amount){toast("مبلغ شارژ را وارد کنید.",1);return;}
  payCtx={path:"wallet/charge",body:{amount:amount},idem:idem()};
  paySheet("شارژ کیف پول",amount,data.charge_methods);
  payCtx.path="wallet/charge";payCtx.body={amount:amount};payCtx.idem=idem();};
 window.chargePanel=()=>{
- const amount=Number(String(($("panelAmt")||{}).value||"").replace(/[^0-9]/g,""));
+ const amount=Number(digits(($("panelAmt")||{}).value));
  if(!amount){toast("مبلغ شارژ را وارد کنید.",1);return;}
  payCtx={path:"panel/charge",body:{amount:amount},idem:idem()};
  paySheet("شارژ کیف پول پنل",amount,data.panel_methods);
@@ -1714,8 +1715,8 @@ window.redeemGift=()=>simple("gift",{code:($("giftCode")||{}).value||""});
 window.sendTicket=()=>simple("ticket",{text:($("ticketText")||{}).value||"",
  department:($("ticketDept")||{}).value||""});
 window.transferWallet=()=>{
- const target=String(($("transferTarget")||{}).value||"").replace(/[^0-9]/g,"");
- const amount=Number(String(($("transferAmt")||{}).value||"").replace(/[^0-9]/g,""));
+ const target=digits(($("transferTarget")||{}).value);
+ const amount=Number(digits(($("transferAmt")||{}).value));
  if(!target||!amount){toast("شناسه گیرنده و مبلغ را وارد کنید.",1);return;}
  openSheet('<h2 style="margin:0 0 8px">تأیید انتقال موجودی</h2>'+
  '<p class="muted">مبلغ <b class="price">'+fa(amount)+' تومان</b> به شناسه <span dir="ltr">'+
