@@ -85,10 +85,36 @@ type Status struct {
 	StartedAt      int64          `json:"started_at"`
 	UpdatedAt      int64          `json:"updated_at"`
 	Tenants        []TenantStatus `json:"tenants,omitempty"`
+	// Panels is present only on a multi-panel gateway: one entry per
+	// panel connection, so the seller can see which customer's node
+	// is pending/rejected/disabled while the others keep serving.
+	// Like the rest of the status file it carries no credential and
+	// no subscriber data.
+	Panels []PanelStatus `json:"panels,omitempty"`
+}
+
+// PanelStatus is one panel connection's operator-visible state.
+type PanelStatus struct {
+	Name           string `json:"name"`
+	NodeID         string `json:"node_id,omitempty"`
+	InstanceID     string `json:"instance_id,omitempty"`
+	State          string `json:"state"`
+	Approved       bool   `json:"approved"`
+	Enabled        bool   `json:"enabled"`
+	Serving        bool   `json:"serving"`
+	ConfigVersion  int64  `json:"config_version"`
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	Domain         string `json:"domain,omitempty"`
+	LastHeartbeat  int64  `json:"last_heartbeat_at,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
 }
 
 type TenantStatus struct {
+	// TenantID is always the panel's own tenant_id, never the
+	// internal namespaced key. Panel (multi-panel status file only,
+	// never sent in a heartbeat) names the connection it came from.
 	TenantID string `json:"tenant_id"`
+	Panel    string `json:"panel,omitempty"`
 	// Name is the logical node's display name from the panel snapshot.
 	// The seller-facing usage report shows this name only — never a
 	// subscriber name, address or subscription link.

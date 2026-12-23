@@ -29,16 +29,20 @@ import (
 	"whiteprivatedns/internal/version"
 )
 
-// Agent is one node process: outbound management (join + heartbeat) plus
-// the shared end-user entry point for its logical tenant(s).
+// Agent is one node process: outbound management (join + heartbeat)
+// for one or more panel connections, plus the shared end-user entry
+// point for their logical tenant(s). The ports are bound once, here;
+// each panelConnection owns everything customer-specific (panel
+// address, join code, instance_id, key, credential, applied config,
+// tenants, enable/blocked state), so a node sold to one customer can
+// never join, heartbeat to, or serve users of another customer's
+// panel. See panel.go.
 type Agent struct {
-	cfg    *InstanceConfig
-	client *centralClient
+	cfg         *InstanceConfig
+	connections []*panelConnection
 
-	instanceID string
-	identity   *nodeIdentity
-	bootID     string
-	startedAt  time.Time
+	bootID    string
+	startedAt time.Time
 
 	pool        *upstream.UpstreamPool
 	dnsServer   *dns.Server
@@ -48,11 +52,27 @@ type Agent struct {
 	table      atomic.Pointer[routingTable]
 	refusedDNS atomic.Uint64
 
-	mu                sync.Mutex
+	mu      sync.Mutex
+	tenants map[string]*tenantRuntime // every runtime ever created (active + retired), internal keys
+	serving bool
+	logFile *os.File
+	// Update staging is process-wide (one binary), whichever panel
+	// pushed the directive.
+	updateKey    string
+	updateStatus string
+	// legacyJoinCodeFile is the -join-code-file of the single-panel
+	// CLI shape; deleted after a successful join like a panel's.
+	legacyJoinCodeFile string
+
+	// Legacy single-panel mirrors of the primary connection, kept in
+	// sync by syncLegacyLocked. With several panels they describe the
+	// first connection (state/enabled/lastErr aggregate); the
+	// per-panel truth is in connections and in the status file.
+	client            *centralClient
+	instanceID        string
+	identity          *nodeIdentity
 	cred              *Credential
-	tenants           map[string]*tenantRuntime // every runtime ever created (active + retired)
-	enabled           bool                      // desired global state from central
-	serving           bool
+	enabled           bool
 	configVersion     int64
 	hasApplied        bool
 	lastHeartbeat     time.Time
@@ -60,13 +80,7 @@ type Agent struct {
 	state             string
 	heartbeatInterval time.Duration
 	nodeExpiresAt     int64
-	// blockedState is a central decision that keeps listeners closed
-	// regardless of the enable flag: rejected / expired /
-	// credential_invalid / duplicate_credential. Cleared on approval.
-	blockedState string
-	logFile      *os.File
-	updateKey    string
-	updateStatus string
+	blockedState      string
 }
 
 func NewAgent(cfg *InstanceConfig) *Agent {
@@ -76,15 +90,31 @@ func NewAgent(cfg *InstanceConfig) *Agent {
 func newAgent(cfg *InstanceConfig, client *centralClient) *Agent {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
-	return &Agent{
+	a := &Agent{
 		cfg:               cfg,
-		client:            client,
 		bootID:            hex.EncodeToString(b),
 		startedAt:         time.Now(),
 		tenants:           map[string]*tenantRuntime{},
 		state:             "unjoined",
 		heartbeatInterval: cfg.HeartbeatInterval(),
 	}
+	a.connections = buildConnections(a, cfg, client)
+	a.client = a.primary().client
+	return a
+}
+
+// primary is the first (or only) panel connection.
+func (a *Agent) primary() *panelConnection { return a.connections[0] }
+
+func (a *Agent) multiPanel() bool { return len(a.connections) > 1 }
+
+func (a *Agent) connectionByName(name string) *panelConnection {
+	for _, conn := range a.connections {
+		if conn.name == name {
+			return conn
+		}
+	}
+	return nil
 }
 
 func (a *Agent) ports() map[string]int {
@@ -98,41 +128,27 @@ func (a *Agent) ports() map[string]int {
 	return ports
 }
 
-// prepare sets up identity, credential, cached config, core servers and
-// tenant runtimes. Listeners are not started here; reconcileLocked owns
-// that so enable/disable transitions share one path.
+// publicIPForSelf is the address the SNI relay treats as itself: the
+// shared gateway public IP (the primary connection's confirmed
+// address in the single-panel shape).
+func (a *Agent) publicIPForSelf() string {
+	if a.multiPanel() {
+		return a.cfg.PublicIP
+	}
+	return a.primary().publicIP()
+}
+
+// prepare sets up the shared servers and every panel connection
+// (identity, credential, cached config, tenant runtimes). Listeners
+// are not started here; reconcileLocked owns that so enable/disable
+// transitions share one path. A connection that fails to prepare is
+// isolated and retried by its own loop; it only fails the process
+// when it is the only connection (historical behaviour) or when
+// every connection failed.
 func (a *Agent) prepare() error {
 	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
-	id, err := loadOrCreateIdentity(a.cfg)
-	if err != nil {
-		return err
-	}
-	a.instanceID = id
-
-	identity, err := loadOrCreateNodeIdentity(a.cfg, id)
-	if err != nil {
-		return err
-	}
-	a.identity = identity
-	a.client.setIdentity(identity)
-
-	cred, err := loadCredential(a.cfg.CredentialFile)
-	if err != nil {
-		return err
-	}
-	a.cred = cred
-	if cred != nil {
-		// Central-confirmed values from approval win over detection.
-		if cred.PublicIP != "" {
-			a.cfg.PublicIP = cred.PublicIP
-		}
-		if cred.Domain != "" {
-			a.cfg.Domain = cred.Domain
-		}
-	}
-
 	a.pool = upstream.NewUpstreamPool(a.cfg.Upstreams, 2*time.Second, true, "")
 	go a.pool.BenchmarkAll()
 	a.gateway = &gatewayDNSHandler{agent: a}
@@ -166,80 +182,244 @@ func (a *Agent) prepare() error {
 	}
 	a.proxyServer = proxy.NewServer(sniSettings, a.cfg.BindIP, a.cfg.Domain, nil)
 	a.proxyServer.SetRouter(a)
-	a.proxyServer.SetSelfAddrProvider(func() string { return a.cfg.PublicIP })
+	a.proxyServer.SetSelfAddrProvider(a.publicIPForSelf)
 
-	// Cached snapshot: serve the last known config while central is
-	// unreachable; a cached disabled state stays disabled.
-	cached, err := loadAppliedConfig(a.cfg)
+	var errs []error
+	prepared := 0
+	for _, conn := range a.connections {
+		if err := a.prepareConnection(conn); err != nil {
+			log.Printf("[Node] panel %s: prepare failed: %v", conn.label(), err)
+			a.mu.Lock()
+			conn.state = "error"
+			conn.lastErr = err.Error()
+			conn.refreshGateLocked()
+			a.mu.Unlock()
+			errs = append(errs, fmt.Errorf("panel %s: %w", conn.label(), err))
+			continue
+		}
+		prepared++
+	}
+	a.writeStatus()
+	if prepared == 0 {
+		return errors.Join(errs...)
+	}
+	if !a.multiPanel() && len(errs) > 0 {
+		return errs[0]
+	}
+	return nil
+}
+
+// prepareConnection loads one connection's identity, credential and
+// cached config from its own data dir.
+func (a *Agent) prepareConnection(conn *panelConnection) error {
+	if err := os.MkdirAll(conn.cfg.DataDir, 0o700); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+	id, err := loadOrCreateIdentity(conn.cfg)
 	if err != nil {
 		return err
 	}
-	// A cached snapshot only serves an APPROVED node. Pending approval
-	// receives no config and serves nobody, cache or not.
-	if cached != nil && a.cred.IsApproved() {
-		a.enabled = cached.Enabled
+	identity, err := loadOrCreateNodeIdentity(conn.cfg, id)
+	if err != nil {
+		return err
+	}
+	cred, err := loadCredential(conn.cfg.CredentialFile)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	conn.instanceID = id
+	conn.identity = identity
+	conn.cred = cred
+	if cred != nil {
+		// Central-confirmed values from approval win over detection,
+		// for this connection only.
+		if cred.PublicIP != "" {
+			conn.cfg.PublicIP = cred.PublicIP
+		}
+		if cred.Domain != "" {
+			conn.cfg.Domain = cred.Domain
+		}
+	}
+	conn.setConfirmedAddress(conn.cfg.PublicIP, conn.cfg.Domain)
+	conn.refreshGateLocked()
+	a.mu.Unlock()
+	conn.client.setIdentity(identity)
+
+	// Cached snapshot: serve the last known config while this panel
+	// is unreachable; a cached disabled state stays disabled. A
+	// cached snapshot only serves an APPROVED connection. Pending
+	// approval receives no config and serves nobody, cache or not.
+	cached, err := loadAppliedConfig(conn.cfg)
+	if err != nil {
+		return err
+	}
+	if cached != nil && cred.IsApproved() {
+		a.mu.Lock()
+		conn.enabled = cached.Enabled
+		conn.refreshGateLocked()
+		a.mu.Unlock()
 		if cached.Config != nil {
-			if err := a.applyRemoteConfig(cached.Config, false); err != nil {
+			if err := a.applyRemoteConfigFor(conn, cached.Config, false); err != nil {
 				// A cache that no longer applies (corrupt tenant DB,
 				// mode changed) must not brick the node: stay
-				// non-serving and let the next heartbeat's fresh
-				// snapshot repair it.
-				log.Printf("[Node] cached config v%d could not be applied: %v", cached.ConfigVersion, err)
-				a.setStateLocked("degraded", err.Error())
+				// non-serving for this panel and let the next
+				// heartbeat's fresh snapshot repair it.
+				log.Printf("[Node] panel %s: cached config v%d could not be applied: %v", conn.label(), cached.ConfigVersion, err)
+				a.mu.Lock()
+				conn.state = "degraded"
+				conn.lastErr = err.Error()
+				a.mu.Unlock()
+			} else {
+				// The persisted desired flag is newer than the
+				// snapshot's own enabled field (a later heartbeat
+				// verdict): it wins across a restart.
+				a.mu.Lock()
+				conn.enabled = cached.Enabled
+				conn.refreshGateLocked()
+				a.reconcileLocked()
+				a.mu.Unlock()
 			}
 		}
 	}
-	if a.cred != nil && a.state == "unjoined" {
-		if a.cred.IsApproved() {
-			a.state = "offline" // approved before; first heartbeat pending
+	a.mu.Lock()
+	if conn.cred != nil && conn.state == "unjoined" {
+		if conn.cred.IsApproved() {
+			conn.state = "offline" // approved before; first heartbeat pending
 		} else {
-			a.state = "pending_approval"
+			conn.state = "pending_approval"
 		}
 	}
+	conn.prepared = true
+	conn.refreshGateLocked()
+	a.syncLegacyLocked()
+	a.mu.Unlock()
 	a.writeStatus()
 	return nil
 }
 
-// joinIfNeeded spends the one-time code when no credential is stored.
-// With a stored credential the code (if any was passed again) is ignored:
-// it is one-time and must not be replayed.
+// joinIfNeeded is the single-panel entry point: it spends the
+// one-time code when no credential is stored. On a multi-panel
+// gateway a supplied code is never spent on any panel (each
+// connection reads only its own join_code_file); joinAll runs instead.
 func (a *Agent) joinIfNeeded(ctx context.Context, joinCode string) error {
-	if a.cred != nil {
+	if a.cfg.MultiPanel() {
 		if strings.TrimSpace(joinCode) != "" {
-			log.Printf("[Node] already joined as %s; ignoring supplied join code", a.cred.NodeID)
+			log.Printf("[Node] multi-panel gateway: ignoring supplied join code; each panel connection uses only its own join_code_file")
 		}
+		return a.joinAll(ctx)
+	}
+	conn := a.primary()
+	if a.legacyJoinCodeFile != "" && conn.joinCodeFile == "" {
+		conn.joinCodeFile = a.legacyJoinCodeFile
+	}
+	return a.joinConnection(ctx, conn, joinCode)
+}
+
+// joinAll attempts every connection's join, in config order. One
+// panel failing (down, bad code) never blocks the others: the error
+// is returned only when no connection holds a credential afterwards.
+func (a *Agent) joinAll(ctx context.Context) error {
+	var errs []error
+	joined := 0
+	for _, conn := range a.connections {
+		if err := a.joinConnection(ctx, conn, ""); err != nil {
+			errs = append(errs, fmt.Errorf("panel %s: %w", conn.label(), err))
+			continue
+		}
+		joined++
+	}
+	if joined == 0 && len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// deleteJoinCodeFile removes a connection's spent join code file.
+// The code is one-time; leaving it on disk after a successful join
+// would keep a live secret around for no reason.
+func (a *Agent) deleteJoinCodeFile(conn *panelConnection) {
+	if conn.joinCodeFile == "" {
+		return
+	}
+	if err := os.Remove(conn.joinCodeFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[Node] panel %s: warning: could not delete spent join code file %s: %v", conn.label(), conn.joinCodeFile, err)
+	}
+}
+
+// joinConnection spends this connection's one-time code — supplied
+// directly (single-panel CLI) or read from its own join_code_file —
+// against its own panel only. With a stored credential the code (if
+// any was supplied again) is ignored: it is one-time and must not be
+// replayed, and a stale code file is cleaned up.
+func (a *Agent) joinConnection(ctx context.Context, conn *panelConnection, suppliedCode string) error {
+	conn.opMu.Lock()
+	defer conn.opMu.Unlock()
+	return a.joinConnectionLocked(ctx, conn, suppliedCode)
+}
+
+func (a *Agent) joinConnectionLocked(ctx context.Context, conn *panelConnection, suppliedCode string) error {
+	a.mu.Lock()
+	a.adoptLegacyLocked()
+	cred := conn.cred
+	a.mu.Unlock()
+	if cred != nil {
+		if strings.TrimSpace(suppliedCode) != "" {
+			log.Printf("[Node] panel %s: already joined as %s; ignoring supplied join code", conn.label(), cred.NodeID)
+		}
+		a.deleteJoinCodeFile(conn)
 		return nil
 	}
-	joinCode = strings.TrimSpace(joinCode)
+	joinCode := strings.TrimSpace(suppliedCode)
+	if joinCode == "" && conn.joinCodeFile != "" {
+		raw, err := os.ReadFile(conn.joinCodeFile)
+		if err != nil {
+			return fmt.Errorf("panel %s: read join code file: %w", conn.label(), err)
+		}
+		joinCode = strings.TrimSpace(string(raw))
+	}
 	if joinCode == "" {
+		if a.multiPanel() {
+			return fmt.Errorf("panel %s is not joined and its join_code_file supplied no code (the code is one-time and is never stored)", conn.label())
+		}
 		return fmt.Errorf("node is not joined and no join code was supplied (use -join-code-file or the WPDNS_NODE_JOIN_CODE environment variable; the code is one-time and is never stored)")
 	}
 	a.mu.Lock()
-	a.state = "joining"
+	conn.state = "joining"
+	a.syncLegacyLocked()
 	a.mu.Unlock()
 	a.writeStatus()
 
+	name := conn.cfg.Name
+	if name == "" {
+		name = conn.name
+	}
 	joinReq := JoinRequest{
 		JoinCode:   joinCode,
-		InstanceID: a.instanceID,
+		InstanceID: conn.instanceID,
 		Mode:       a.cfg.Mode,
-		Name:       a.cfg.Name,
+		Name:       name,
 		Version:    version.Display(),
 		BindIP:     a.cfg.BindIP,
-		PublicIP:   a.cfg.PublicIP,
-		Domain:     a.cfg.Domain,
+		PublicIP:   conn.publicIP(),
+		Domain:     conn.domain(),
 		Hostname:   detectHostname(),
 		Ports:      a.ports(),
 	}
-	if a.identity != nil {
-		joinReq.PublicKey = a.identity.publicKeyHex()
-		joinReq.KeyFingerprint = a.identity.fingerprint
-		joinReq.CSRPEM = string(a.identity.csrPEM)
+	if conn.identity != nil {
+		joinReq.PublicKey = conn.identity.publicKeyHex()
+		joinReq.KeyFingerprint = conn.identity.fingerprint
+		joinReq.CSRPEM = string(conn.identity.csrPEM)
 	}
-	resp, err := a.client.Join(ctx, joinReq)
+	resp, err := conn.client.Join(ctx, joinReq)
 	if err != nil {
+		// The code file stays: a lost response is retried with the
+		// same code + instance_id (server-side idempotent), and a
+		// refused code is the operator's to replace.
 		a.mu.Lock()
-		a.setStateLocked("error", err.Error())
+		conn.state = "error"
+		conn.lastErr = err.Error()
+		a.syncLegacyLocked()
 		a.mu.Unlock()
 		a.writeStatus()
 		return err
@@ -248,49 +428,56 @@ func (a *Agent) joinIfNeeded(ctx context.Context, joinCode string) error {
 		normalizedStatus(resp.Status) == "pending" ||
 		normalizedStatus(resp.Status) == "awaiting_approval" ||
 		(resp.PendingToken != "" && resp.Credential == "" && resp.NodeCredential == "" && resp.Token == "")
-	cred := &Credential{
+	newCred := &Credential{
 		NodeID:     resp.NodeID,
 		Credential: resp.credentialValue(),
-		InstanceID: a.instanceID,
+		InstanceID: conn.instanceID,
 		JoinedAt:   time.Now().Unix(),
 		Pending:    pending,
 		Approved:   !pending,
 		PublicIP:   resp.PublicIP,
 		Domain:     resp.Domain,
 	}
-	if a.identity != nil {
-		cred.KeyFingerprint = a.identity.fingerprint
+	if conn.identity != nil {
+		newCred.KeyFingerprint = conn.identity.fingerprint
 	}
-	if err := storeCredential(a.cfg.CredentialFile, cred); err != nil {
+	if err := storeCredential(conn.cfg.CredentialFile, newCred); err != nil {
 		return err
 	}
+	// Join succeeded and the credential is safely stored: the
+	// one-time code file has done its job.
+	a.deleteJoinCodeFile(conn)
 	a.mu.Lock()
-	a.cred = cred
-	if resp.HeartbeatIntervalSec > 0 {
-		a.heartbeatInterval = time.Duration(clampHeartbeatSec(resp.HeartbeatIntervalSec)) * time.Second
+	conn.cred = newCred
+	if resp.heartbeatIntervalSec() > 0 {
+		conn.heartbeatInterval = time.Duration(clampHeartbeatSec(resp.heartbeatIntervalSec())) * time.Second
 	}
 	if resp.ExpiresAt > 0 {
-		a.nodeExpiresAt = resp.ExpiresAt
+		conn.nodeExpiresAt = resp.ExpiresAt
 	}
+	conn.refreshGateLocked()
+	a.syncLegacyLocked()
 	a.mu.Unlock()
-	a.applyConfirmedAddress(resp.PublicIP, resp.Domain)
-	if err := a.storeIssuedCertificate(resp.NodeCertificate); err != nil {
-		log.Printf("[Node] warning: %v", err)
+	a.applyConfirmedAddressFor(conn, resp.PublicIP, resp.Domain)
+	if err := conn.storeIssuedCertificate(resp.NodeCertificate); err != nil {
+		log.Printf("[Node] panel %s: warning: %v", conn.label(), err)
 	}
 	if pending {
-		// No config, no listeners: the admin approves IP/domain and key
-		// fingerprint in the panel first. Heartbeat polls the decision.
+		// No config, no serving for this panel: the admin approves
+		// IP/domain and key fingerprint in that panel first.
+		// Heartbeat polls the decision. Other panels keep serving.
 		a.mu.Lock()
-		a.enabled = false
-		a.setStateLocked("pending_approval", "")
+		conn.enabled = false
+		conn.state = "pending_approval"
+		conn.refreshGateLocked()
 		a.reconcileLocked()
 		a.mu.Unlock()
-		log.Printf("[Node] joined as %s, pending approval (mode=%s bind=%s fingerprint=%s); not serving until approved",
-			cred.NodeID, a.cfg.Mode, a.cfg.BindIP, cred.KeyFingerprint)
+		log.Printf("[Node] panel %s: joined as %s, pending approval (mode=%s bind=%s fingerprint=%s); not serving this panel until approved",
+			conn.label(), newCred.NodeID, a.cfg.Mode, a.cfg.BindIP, newCred.KeyFingerprint)
 		a.writeStatus()
 		return nil
 	}
-	log.Printf("[Node] joined as %s (mode=%s bind=%s)", cred.NodeID, a.cfg.Mode, a.cfg.BindIP)
+	log.Printf("[Node] panel %s: joined as %s (mode=%s bind=%s)", conn.label(), newCred.NodeID, a.cfg.Mode, a.cfg.BindIP)
 
 	if resp.Config != nil {
 		cfg := resp.Config
@@ -300,54 +487,67 @@ func (a *Agent) joinIfNeeded(ctx context.Context, joinCode string) error {
 		if cfg.Enabled == nil && resp.Enabled != nil {
 			cfg.Enabled = resp.Enabled
 		}
-		if err := a.applyRemoteConfig(cfg, true); err != nil {
-			log.Printf("[Node] initial config apply failed: %v", err)
+		if err := a.applyRemoteConfigFor(conn, cfg, true); err != nil {
+			log.Printf("[Node] panel %s: initial config apply failed: %v", conn.label(), err)
 			a.mu.Lock()
-			a.setStateLocked("degraded", err.Error())
+			conn.state = "degraded"
+			conn.lastErr = err.Error()
+			a.syncLegacyLocked()
 			a.mu.Unlock()
 		}
 	} else if resp.Enabled != nil {
-		a.setEnabled(*resp.Enabled)
+		a.setEnabledFor(conn, *resp.Enabled)
 	}
 	a.writeStatus()
 	return nil
 }
 
-// applyRemoteConfig validates and applies one snapshot, swaps the
-// routing table and reconciles listeners. Stale versions are ignored;
-// re-applying the applied version is a no-op. persist=false is the
-// cached-config path (already on disk).
+// applyRemoteConfig applies a snapshot to the primary connection
+// (single-panel shape).
 func (a *Agent) applyRemoteConfig(rc *RemoteConfig, persist bool) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.applyRemoteConfigLocked(rc, persist)
+	return a.applyRemoteConfigFor(a.primary(), rc, persist)
 }
 
-func (a *Agent) applyRemoteConfigLocked(rc *RemoteConfig, persist bool) error {
-	if !a.cred.IsApproved() {
+// applyRemoteConfigFor validates and applies one panel's snapshot,
+// swaps the merged routing table and reconciles the shared
+// listeners. Stale versions are ignored; re-applying the applied
+// version is a no-op. persist=false is the cached-config path
+// (already on disk). Version tracking is per connection: two panels
+// both at config v1 apply independently.
+func (a *Agent) applyRemoteConfigFor(conn *panelConnection, rc *RemoteConfig, persist bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.adoptLegacyLocked()
+	return a.applyRemoteConfigLockedFor(conn, rc, persist)
+}
+
+func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConfig, persist bool) error {
+	if !conn.cred.IsApproved() {
 		// Pending approval must not receive or apply user/plan config,
-		// even if a buggy/misrouted central sends it.
-		return fmt.Errorf("refusing config before approval (state=%s)", a.state)
+		// even if a buggy/misrouted panel sends it.
+		return fmt.Errorf("panel %s: refusing config before approval (state=%s)", conn.label(), conn.state)
 	}
 	fallbackID := ""
-	if a.cred != nil {
-		fallbackID = a.cred.NodeID
+	if conn.cred != nil {
+		fallbackID = conn.cred.NodeID
 	}
 	norm, err := rc.normalize(fallbackID, a.cfg.Mode)
 	if err != nil {
-		a.lastErr = err.Error()
+		conn.lastErr = err.Error()
+		a.syncLegacyLocked()
 		return err
 	}
-	if a.hasApplied && norm.version < a.configVersion {
-		log.Printf("[Node] ignoring stale config v%d (applied v%d)", norm.version, a.configVersion)
+	if conn.hasApplied && norm.version < conn.configVersion {
+		log.Printf("[Node] panel %s: ignoring stale config v%d (applied v%d)", conn.label(), norm.version, conn.configVersion)
 		return nil
 	}
-	if a.hasApplied && norm.version == a.configVersion {
+	if conn.hasApplied && norm.version == conn.configVersion {
 		// Same snapshot again: only the enable flag may have moved.
-		if norm.enabled != a.enabled {
-			a.enabled = norm.enabled
+		if norm.enabled != conn.enabled {
+			conn.enabled = norm.enabled
+			conn.refreshGateLocked()
 			a.reconcileLocked()
-			a.persistDesiredEnabledLocked()
+			a.persistDesiredEnabledLockedFor(conn)
 		}
 		return nil
 	}
@@ -355,29 +555,33 @@ func (a *Agent) applyRemoteConfigLocked(rc *RemoteConfig, persist bool) error {
 	// Stage the whole snapshot first. Existing tenants are mutated
 	// in place by applyRemote, so keep their previous remote
 	// snapshot: on any failure the previous config is re-applied
-	// (rollback) and the routing table / enable flag / expiry of
-	// the last good config stay exactly as they were. A corrupt or
-	// half-applicable snapshot must never take the node down or
-	// leave a mix of old and new tenants serving.
+	// (rollback) and this panel's routing entries / enable flag /
+	// expiry stay exactly as they were. A corrupt snapshot from one
+	// panel must never take the gateway or another panel down.
 	type stagedTenant struct {
 		tenant  *tenantRuntime
 		prev    RemoteTenant
 		created bool
 	}
 	var staged []stagedTenant
-	table := &routingTable{tenants: map[string]*tenantRuntime{}, defaultTenantID: norm.defaultTenantID}
+	var keys []string
 	var applyErrs []error
 	for _, remote := range norm.tenants {
-		tenant, ok := a.tenants[remote.ID()]
+		key := conn.tenantKey(remote.ID())
+		tenant, ok := a.tenants[key]
 		created := false
 		var prev RemoteTenant
+		if ok && tenant.conn != nil && tenant.conn != conn {
+			applyErrs = append(applyErrs, fmt.Errorf("tenant %s already owned by panel %s", key, tenant.panelName))
+			continue
+		}
 		if !ok {
-			tenant, err = newTenantRuntime(a.cfg, a.pool, remote)
+			tenant, err = newTenantRuntimeForPanel(conn, a.pool, remote, key)
 			if err != nil {
 				applyErrs = append(applyErrs, err)
 				continue
 			}
-			a.tenants[remote.ID()] = tenant
+			a.tenants[key] = tenant
 			created = true
 		} else {
 			prev = tenant.remoteSnapshot()
@@ -386,106 +590,141 @@ func (a *Agent) applyRemoteConfigLocked(rc *RemoteConfig, persist bool) error {
 			applyErrs = append(applyErrs, err)
 		}
 		staged = append(staged, stagedTenant{tenant, prev, created})
-		table.tenants[remote.ID()] = tenant
-		table.order = append(table.order, remote.ID())
+		keys = append(keys, key)
 	}
-	sort.Strings(table.order)
 	if len(applyErrs) > 0 {
 		for _, st := range staged {
 			if st.created {
 				st.tenant.close()
 				delete(a.tenants, st.tenant.id)
 			} else if rbErr := st.tenant.applyRemote(a.pool, st.prev); rbErr != nil {
-				log.Printf("[Node] config rollback tenant %s failed: %v", st.tenant.id, rbErr)
+				log.Printf("[Node] panel %s: config rollback tenant %s failed: %v", conn.label(), st.tenant.id, rbErr)
 			}
 		}
 		err := errors.Join(applyErrs...)
-		a.lastErr = err.Error()
-		a.setStateLocked("degraded", err.Error())
+		conn.lastErr = err.Error()
+		conn.state = "degraded"
 		a.reconcileLocked()
 		a.writeStatusLocked()
 		// Version deliberately not advanced and snapshot not cached:
 		// the next heartbeat re-sends it and application retries.
 		return err
 	}
-	// Tenants absent from the snapshot leave the routing table at once
-	// (isolation: a removed logical node serves nobody). Their runtimes
-	// stay open until shutdown so in-flight relays can finish metering
-	// and a re-added tenant reuses its database without a lock fight.
-	a.table.Store(table)
-	a.enabled = norm.enabled
-	a.nodeExpiresAt = norm.expiresAt
-	a.configVersion = norm.version
-	a.hasApplied = true
-	a.lastErr = ""
+	// Tenants absent from this panel's snapshot leave the routing
+	// table at once (isolation: a removed logical node serves
+	// nobody). Their runtimes stay open until shutdown so in-flight
+	// relays can finish metering and a re-added tenant reuses its
+	// database without a lock fight. Other panels' tenants are not
+	// part of this snapshot and stay exactly as they were.
+	sort.Strings(keys)
+	conn.tenantKeys = keys
+	conn.defaultTenantKey = ""
+	if norm.defaultTenantID != "" {
+		conn.defaultTenantKey = conn.tenantKey(norm.defaultTenantID)
+	}
+	conn.enabled = norm.enabled
+	conn.nodeExpiresAt = norm.expiresAt
+	conn.configVersion = norm.version
+	conn.hasApplied = true
+	conn.lastErr = ""
+	conn.refreshGateLocked()
+	a.rebuildRoutingTableLocked()
 	if persist {
-		if err := storeAppliedConfig(a.cfg, &appliedConfig{
+		if err := storeAppliedConfig(conn.cfg, &appliedConfig{
 			ConfigVersion: norm.version,
 			Enabled:       norm.enabled,
 			Config:        rc,
 			AppliedAt:     time.Now().Unix(),
 		}); err != nil {
-			log.Printf("[Node] warning: %v", err)
+			log.Printf("[Node] panel %s: warning: %v", conn.label(), err)
 		}
 	}
-	log.Printf("[Node] applied config v%d: %d tenant(s), enabled=%v", norm.version, len(table.tenants), norm.enabled)
+	log.Printf("[Node] panel %s: applied config v%d: %d tenant(s), enabled=%v", conn.label(), norm.version, len(keys), norm.enabled)
 	a.reconcileLocked()
 	a.writeStatusLocked()
 	return nil
 }
 
-// setEnabled applies a desired-state change that arrived without a new
-// config snapshot (heartbeat enabled flag / disabled status).
+// rebuildRoutingTableLocked merges every connection's current tenant
+// set into the shared routing table. Caller holds agent.mu.
+func (a *Agent) rebuildRoutingTableLocked() {
+	table := &routingTable{tenants: map[string]*tenantRuntime{}}
+	for _, conn := range a.connections {
+		for _, key := range conn.tenantKeys {
+			if tenant, ok := a.tenants[key]; ok {
+				table.tenants[key] = tenant
+				table.order = append(table.order, key)
+			}
+		}
+		if conn.defaultTenantKey != "" {
+			if _, ok := table.tenants[conn.defaultTenantKey]; ok {
+				table.defaultTenantIDs = append(table.defaultTenantIDs, conn.defaultTenantKey)
+			}
+		}
+	}
+	sort.Strings(table.order)
+	a.table.Store(table)
+}
+
+// setEnabled applies a desired-state change for the primary
+// connection (single-panel shape).
 func (a *Agent) setEnabled(enabled bool) {
+	a.setEnabledFor(a.primary(), enabled)
+}
+
+// setEnabledFor applies one panel's desired-state change that arrived
+// without a new config snapshot. Only that panel's gate moves.
+func (a *Agent) setEnabledFor(conn *panelConnection, enabled bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.enabled == enabled && a.hasApplied {
+	a.adoptLegacyLocked()
+	if conn.enabled == enabled && conn.hasApplied {
 		a.reconcileLocked()
 		return
 	}
-	a.enabled = enabled
+	conn.enabled = enabled
+	conn.refreshGateLocked()
 	a.reconcileLocked()
-	a.persistDesiredEnabledLocked()
+	a.persistDesiredEnabledLockedFor(conn)
 	a.writeStatusLocked()
 }
 
-// persistDesiredEnabledLocked records the enable flag beside the cached
-// snapshot so a restart does not resurrect a disabled node.
-func (a *Agent) persistDesiredEnabledLocked() {
-	cached, err := loadAppliedConfig(a.cfg)
+// persistDesiredEnabledLockedFor records the enable flag beside the
+// connection's cached snapshot so a restart does not resurrect a
+// node its panel disabled.
+func (a *Agent) persistDesiredEnabledLockedFor(conn *panelConnection) {
+	cached, err := loadAppliedConfig(conn.cfg)
 	if err != nil {
 		return
 	}
 	if cached == nil {
-		cached = &appliedConfig{ConfigVersion: a.configVersion}
+		cached = &appliedConfig{ConfigVersion: conn.configVersion}
 	}
-	cached.Enabled = a.enabled
-	if err := storeAppliedConfig(a.cfg, cached); err != nil {
-		log.Printf("[Node] warning: could not persist desired state: %v", err)
+	cached.Enabled = conn.enabled
+	if err := storeAppliedConfig(conn.cfg, cached); err != nil {
+		log.Printf("[Node] panel %s: warning: could not persist desired state: %v", conn.label(), err)
 	}
 }
 
 // reconcileLocked starts or stops the shared listeners to match the
-// desired state. Serving requires global enable plus at least one
-// enabled tenant. Disabled means the DNS/SNI sockets are closed — new
-// queries/connections get no listener at all — while heartbeat keeps
-// running outbound so re-enable is learned promptly.
-func (a *Agent) nodeExpired() bool {
-	return a.nodeExpiresAt > 0 && time.Now().Unix() >= a.nodeExpiresAt
-}
-
+// merged desired state: they serve while at least one tenant of any
+// panel is servable, and close only when none is. Disabling,
+// rejecting, expiring or deleting one panel's node therefore never
+// closes the listeners under another panel's node. Heartbeats keep
+// running outbound either way so re-enable is learned promptly.
+// Caller holds agent.mu.
 func (a *Agent) reconcileLocked() {
-	shouldServe := a.cred.IsApproved() && a.blockedState == "" && a.enabled &&
-		!a.nodeExpired() && a.table.Load().anyEnabled()
+	a.adoptLegacyLocked()
+	shouldServe := a.table.Load().anyEnabled()
 	if shouldServe && !a.serving {
 		if err := a.dnsServer.StartStrict(); err != nil {
-			a.setStateLocked("degraded", err.Error())
+			a.markBindFailureLocked(err)
 			log.Printf("[Node] DNS start failed: %v", err)
 			return
 		}
 		if err := a.proxyServer.StartStrict(); err != nil {
 			a.dnsServer.Stop()
-			a.setStateLocked("degraded", err.Error())
+			a.markBindFailureLocked(err)
 			log.Printf("[Node] SNI start failed: %v", err)
 			return
 		}
@@ -495,109 +734,258 @@ func (a *Agent) reconcileLocked() {
 		a.proxyServer.Stop()
 		a.dnsServer.Stop()
 		a.serving = false
-		log.Printf("[Node] listeners closed (enabled=%v)", a.enabled)
+		log.Printf("[Node] listeners closed (no servable tenant on any panel)")
 	}
-	switch {
-	case a.blockedState != "":
-		a.state = a.blockedState
-	case a.cred != nil && !a.cred.IsApproved():
-		a.state = "pending_approval"
-	case a.nodeExpired():
-		a.state = "expired"
-	case a.serving && a.lastErr == "":
-		a.state = "serving"
-	case !a.enabled:
-		a.state = "disabled"
-	case a.serving:
-		a.state = "serving"
-	case a.cred == nil:
-		a.state = "unjoined"
-	case !a.table.Load().anyEnabled() && a.hasApplied:
-		a.state = "disabled" // every logical tenant disabled
-	default:
-		if a.state != "degraded" {
-			a.state = "offline"
+	for _, conn := range a.connections {
+		conn.state = a.deriveConnStateLocked(conn)
+	}
+	a.syncLegacyLocked()
+}
+
+// markBindFailureLocked records a shared-listener bind failure on the
+// connections that wanted to serve. Caller holds agent.mu.
+func (a *Agent) markBindFailureLocked(err error) {
+	for _, conn := range a.connections {
+		if a.connAnyTenantServableLocked(conn) {
+			conn.state = "degraded"
+			conn.lastErr = err.Error()
 		}
 	}
+	a.syncLegacyLocked()
 }
 
-func (a *Agent) setStateLocked(state, lastErr string) {
-	a.state = state
-	if lastErr != "" {
-		a.lastErr = lastErr
+// connAnyTenantServableLocked reports whether any of the connection's
+// current tenants could serve right now. Caller holds agent.mu.
+func (a *Agent) connAnyTenantServableLocked(conn *panelConnection) bool {
+	for _, key := range conn.tenantKeys {
+		if tenant, ok := a.tenants[key]; ok && tenant.servable() {
+			return true
+		}
+	}
+	return false
+}
+
+// deriveConnStateLocked computes one connection's operator state.
+// Caller holds agent.mu.
+func (a *Agent) deriveConnStateLocked(conn *panelConnection) string {
+	connServing := a.serving && a.connAnyTenantServableLocked(conn)
+	switch {
+	case conn.blockedState != "":
+		return conn.blockedState
+	case conn.cred != nil && !conn.cred.IsApproved():
+		return "pending_approval"
+	case conn.expired():
+		return "expired"
+	case conn.cred == nil:
+		if conn.state == "joining" || conn.state == "error" {
+			return conn.state
+		}
+		return "unjoined"
+	case connServing && conn.lastErr == "":
+		return "serving"
+	case !conn.enabled:
+		return "disabled"
+	case connServing:
+		return "serving"
+	case !a.connAnyTenantServableLocked(conn) && conn.hasApplied:
+		return "disabled" // every logical tenant of this panel disabled/expired/capped
+	case conn.state == "degraded":
+		return "degraded"
+	default:
+		return "offline"
 	}
 }
 
-// blockWithState fails closed on a central decision: listeners close,
-// state is explicit, heartbeat keeps polling so a reversed decision or a
-// renewed credential is learned without a restart.
-func (a *Agent) blockWithState(state, reason string) {
-	log.Printf("[Node] %s: %s; closing listeners", state, reason)
-	a.mu.Lock()
-	a.blockedState = state
+// adoptLegacyLocked picks up a credential assigned directly to the
+// legacy mirror field (tests, single-panel callers) into the primary
+// connection. Caller holds agent.mu.
+func (a *Agent) adoptLegacyLocked() {
+	primary := a.primary()
+	if primary.cred == nil && a.cred != nil {
+		primary.cred = a.cred
+		primary.refreshGateLocked()
+	}
+	if primary.instanceID == "" && a.instanceID != "" {
+		primary.instanceID = a.instanceID
+	}
+	if primary.identity == nil && a.identity != nil {
+		primary.identity = a.identity
+	}
+}
+
+// syncLegacyLocked refreshes the legacy mirror fields from the
+// connections. Caller holds agent.mu.
+func (a *Agent) syncLegacyLocked() {
+	primary := a.primary()
+	a.client = primary.client
+	a.instanceID = primary.instanceID
+	a.identity = primary.identity
+	a.cred = primary.cred
+	a.configVersion = primary.configVersion
+	a.hasApplied = primary.hasApplied
+	a.heartbeatInterval = primary.heartbeatInterval
+	a.nodeExpiresAt = primary.nodeExpiresAt
+	a.blockedState = primary.blockedState
 	a.enabled = false
-	a.lastErr = reason
+	a.lastHeartbeat = time.Time{}
+	var errs []string
+	for _, conn := range a.connections {
+		if conn.enabled {
+			a.enabled = true
+		}
+		if conn.lastHeartbeat.After(a.lastHeartbeat) {
+			a.lastHeartbeat = conn.lastHeartbeat
+		}
+		if conn.lastErr != "" {
+			if a.multiPanel() {
+				errs = append(errs, conn.label()+": "+conn.lastErr)
+			} else {
+				errs = append(errs, conn.lastErr)
+			}
+		}
+	}
+	a.lastErr = strings.Join(errs, "; ")
+	a.state = a.aggregateStateLocked()
+}
+
+// aggregateStateLocked is the process-level state: serving while any
+// panel serves, else the most significant connection state. The
+// per-panel states are in the status file. Caller holds agent.mu.
+func (a *Agent) aggregateStateLocked() string {
+	if !a.multiPanel() {
+		// Historical single-panel state, including "offline" while
+		// serving the cached config with the panel unreachable.
+		return a.primary().state
+	}
+	for _, conn := range a.connections {
+		if conn.state == "serving" {
+			return "serving"
+		}
+	}
+	if a.serving {
+		// Listeners open on cached config while every serving
+		// panel is unreachable.
+		for _, conn := range a.connections {
+			if conn.state == "offline" {
+				return "offline"
+			}
+		}
+	}
+	for _, want := range []string{
+		"rejected", "credential_invalid", "duplicate_credential",
+		"expired", "pending_approval", "disabled", "degraded",
+		"error", "offline", "joining", "unjoined", "stopped",
+	} {
+		for _, conn := range a.connections {
+			if conn.state == want {
+				return want
+			}
+		}
+	}
+	return a.primary().state
+}
+
+// blockWithState fails the primary connection closed (single-panel).
+func (a *Agent) blockWithState(state, reason string) {
+	a.blockConnection(a.primary(), state, reason)
+}
+
+// blockConnection fails one panel connection closed on that panel's
+// decision: its tenants stop serving, its heartbeat keeps polling so
+// a reversed decision is learned without a restart, and every other
+// panel (and the shared listeners, while any tenant remains
+// servable) is untouched.
+func (a *Agent) blockConnection(conn *panelConnection, state, reason string) {
+	log.Printf("[Node] panel %s: %s: %s; closing this panel's tenants", conn.label(), state, reason)
+	a.mu.Lock()
+	conn.blockedState = state
+	conn.enabled = false
+	conn.lastErr = reason
+	conn.refreshGateLocked()
 	a.reconcileLocked()
 	a.mu.Unlock()
 	a.writeStatus()
 }
 
-// storeFinalCredential replaces the pending credential with the approved
-// final one (or rotates an existing final credential), 0600.
+// storeFinalCredential replaces the primary connection's pending
+// credential with the approved final one (single-panel shape).
 func (a *Agent) storeFinalCredential(final string, resp *HeartbeatResponse) error {
+	return a.storeFinalCredentialFor(a.primary(), final, resp)
+}
+
+// storeFinalCredentialFor replaces one connection's pending
+// credential with the approved final one (or rotates an existing
+// final credential), 0600 in that connection's own data dir.
+func (a *Agent) storeFinalCredentialFor(conn *panelConnection, final string, resp *HeartbeatResponse) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	next := &Credential{
-		NodeID:     a.cred.NodeID,
+		NodeID:     conn.cred.NodeID,
 		Credential: final,
-		InstanceID: a.instanceID,
-		JoinedAt:   a.cred.JoinedAt,
+		InstanceID: conn.instanceID,
+		JoinedAt:   conn.cred.JoinedAt,
 		Approved:   true,
 		PublicIP:   resp.PublicIP,
 		Domain:     resp.Domain,
 	}
 	if next.PublicIP == "" {
-		next.PublicIP = a.cred.PublicIP
+		next.PublicIP = conn.cred.PublicIP
 	}
 	if next.Domain == "" {
-		next.Domain = a.cred.Domain
+		next.Domain = conn.cred.Domain
 	}
-	if a.identity != nil {
-		next.KeyFingerprint = a.identity.fingerprint
+	if conn.identity != nil {
+		next.KeyFingerprint = conn.identity.fingerprint
 	}
-	if err := storeCredential(a.cfg.CredentialFile, next); err != nil {
+	if err := storeCredential(conn.cfg.CredentialFile, next); err != nil {
 		return err
 	}
-	wasPending := !a.cred.IsApproved()
-	a.cred = next
+	wasPending := !conn.cred.IsApproved()
+	conn.cred = next
+	conn.refreshGateLocked()
+	a.syncLegacyLocked()
 	if wasPending {
-		log.Printf("[Node] approved by admin; final credential stored")
+		log.Printf("[Node] panel %s: approved by admin; final credential stored", conn.label())
 	}
 	return nil
 }
 
-// applyConfirmedAddress adopts the public IP/domain the central service
-// confirmed or assigned at approval, updating live tenant handlers.
+// applyConfirmedAddress adopts the primary connection's confirmed
+// address (single-panel shape).
 func (a *Agent) applyConfirmedAddress(publicIP, domain string) {
+	a.applyConfirmedAddressFor(a.primary(), publicIP, domain)
+}
+
+// applyConfirmedAddressFor adopts the public IP/domain one panel
+// confirmed or assigned at approval, updating only that connection's
+// tenant handlers.
+func (a *Agent) applyConfirmedAddressFor(conn *panelConnection, publicIP, domain string) {
 	publicIP = strings.TrimSpace(publicIP)
 	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
 	a.mu.Lock()
 	changed := false
-	if publicIP != "" && publicIP != a.cfg.PublicIP {
+	if publicIP != "" && publicIP != conn.cfg.PublicIP {
 		if ip := parseIPv4(publicIP); ip != "" {
-			a.cfg.PublicIP = ip
+			conn.cfg.PublicIP = ip
 			changed = true
 		}
 	}
-	if domain != "" && domain != a.cfg.Domain {
-		a.cfg.Domain = domain
+	if domain != "" && domain != conn.cfg.Domain {
+		conn.cfg.Domain = domain
 		changed = true
 	}
-	table := a.table.Load()
+	conn.setConfirmedAddress(conn.cfg.PublicIP, conn.cfg.Domain)
+	var tenants []*tenantRuntime
+	for _, key := range conn.tenantKeys {
+		if tenant, ok := a.tenants[key]; ok {
+			tenants = append(tenants, tenant)
+		}
+	}
+	newPublicIP := conn.cfg.PublicIP
 	a.mu.Unlock()
-	if changed && table != nil {
-		for _, id := range table.order {
-			table.tenants[id].currentHandler().SetPublicIP(a.cfg.PublicIP)
+	if changed {
+		for _, tenant := range tenants {
+			tenant.currentHandler().SetPublicIP(newPublicIP)
 		}
 	}
 }
@@ -610,79 +998,116 @@ func parseIPv4(raw string) string {
 	return ip.String()
 }
 
-// heartbeatOnce performs one outbound heartbeat and applies whatever it
-// returns: desired enable state, interval, and a newer config snapshot.
+// heartbeatOnce heartbeats every panel connection once, in config
+// order, each to its own panel with its own credential. Every
+// connection is attempted even when an earlier one fails; the first
+// error is returned. The long-lived Run loops heartbeat connections
+// in parallel instead.
 func (a *Agent) heartbeatOnce(ctx context.Context) error {
+	var firstErr error
+	for _, conn := range a.connections {
+		if err := a.heartbeatConnectionOnce(ctx, conn); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// heartbeatPanelOnce heartbeats one named panel connection.
+func (a *Agent) heartbeatPanelOnce(ctx context.Context, name string) error {
+	conn := a.connectionByName(name)
+	if conn == nil {
+		return fmt.Errorf("no panel connection named %q", name)
+	}
+	return a.heartbeatConnectionOnce(ctx, conn)
+}
+
+// heartbeatConnectionOnce performs one outbound heartbeat to this
+// connection's panel and applies whatever it returns: desired enable
+// state, interval, and a newer config snapshot. Nothing it returns
+// can move another connection's state.
+func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnection) error {
+	conn.opMu.Lock()
+	defer conn.opMu.Unlock()
 	a.mu.Lock()
-	cred := a.cred
+	a.adoptLegacyLocked()
+	cred := conn.cred
 	a.mu.Unlock()
 	if cred == nil {
-		return fmt.Errorf("not joined")
+		return fmt.Errorf("panel %s: not joined", conn.label())
 	}
-	req := a.buildHeartbeatRequest(cred)
-	resp, err := a.client.Heartbeat(ctx, cred, req)
+	req := a.buildHeartbeatRequestFor(conn, cred)
+	resp, err := conn.client.Heartbeat(ctx, cred, req)
 	if err != nil {
 		a.mu.Lock()
-		a.lastErr = err.Error()
-		if a.serving {
-			a.state = "offline" // serving cached config, central unreachable
-		} else if a.enabled {
-			a.state = "degraded"
+		conn.lastErr = err.Error()
+		if a.serving && a.connAnyTenantServableLocked(conn) {
+			conn.state = "offline" // serving cached config, this panel unreachable
+		} else if conn.enabled {
+			conn.state = "degraded"
 		}
+		a.syncLegacyLocked()
 		a.mu.Unlock()
 		a.writeStatus()
 		return err
 	}
 
 	a.mu.Lock()
-	a.lastHeartbeat = time.Now()
-	if resp.HeartbeatIntervalSec > 0 {
-		a.heartbeatInterval = time.Duration(clampHeartbeatSec(resp.HeartbeatIntervalSec)) * time.Second
+	conn.lastHeartbeat = time.Now()
+	if resp.heartbeatIntervalSec() > 0 {
+		conn.heartbeatInterval = time.Duration(clampHeartbeatSec(resp.heartbeatIntervalSec())) * time.Second
 	}
+	a.syncLegacyLocked()
 	a.mu.Unlock()
 
-	// Central decision states. Pending/rejected/expired/invalid/duplicate
-	// all fail closed (listeners closed, no config applied); only an
-	// approved heartbeat may deliver the final credential + config.
-	a.applyConfirmedAddress(resp.PublicIP, resp.Domain)
-	if err := a.storeIssuedCertificate(resp.NodeCertificate); err != nil {
-		log.Printf("[Node] warning: %v", err)
+	// This panel's decision states. Pending/rejected/expired/invalid/
+	// duplicate all fail this connection closed (its tenants stop, no
+	// config applied); only an approved heartbeat may deliver the
+	// final credential + config. Other panels are untouched.
+	a.applyConfirmedAddressFor(conn, resp.PublicIP, resp.Domain)
+	if err := conn.storeIssuedCertificate(resp.NodeCertificate); err != nil {
+		log.Printf("[Node] panel %s: warning: %v", conn.label(), err)
 	}
 	if resp.ExpiresAt > 0 {
 		a.mu.Lock()
-		a.nodeExpiresAt = resp.ExpiresAt
+		conn.nodeExpiresAt = resp.ExpiresAt
+		conn.refreshGateLocked()
+		a.syncLegacyLocked()
 		a.mu.Unlock()
 	}
 	switch {
 	case resp.isPending():
 		a.mu.Lock()
-		a.enabled = false
+		conn.enabled = false
+		conn.refreshGateLocked()
 		a.reconcileLocked()
 		a.mu.Unlock()
 		a.writeStatus()
 		return nil
 	case resp.isRejected():
-		a.blockWithState("rejected", "rejected by admin in central panel")
+		a.blockConnection(conn, "rejected", "rejected by admin in central panel")
 		return nil
 	case resp.isDuplicate():
-		a.blockWithState("duplicate_credential", "central reports this credential/instance is duplicated")
+		a.blockConnection(conn, "duplicate_credential", "central reports this credential/instance is duplicated")
 		return nil
 	case resp.isAuthInvalid():
-		a.blockWithState("credential_invalid", "central rejected the node credential as wrong/unknown")
+		a.blockConnection(conn, "credential_invalid", "central rejected the node credential as wrong/unknown")
 		return nil
 	case resp.revoked():
-		a.blockWithState("disabled", "revoked by central service")
+		a.blockConnection(conn, "disabled", "revoked by central service")
 		return nil
 	case resp.isExpired() && resp.finalCredential() == "":
-		a.blockWithState("expired", "node credential expired")
+		a.blockConnection(conn, "expired", "node credential expired")
 		return nil
 	}
 	// Approved (or a plain ok from an already-approved node): store the
 	// final credential first — securely, 0600 — then apply config.
 	if final := resp.finalCredential(); final != "" {
-		if err := a.storeFinalCredential(final, resp); err != nil {
+		if err := a.storeFinalCredentialFor(conn, final, resp); err != nil {
 			a.mu.Lock()
-			a.setStateLocked("degraded", err.Error())
+			conn.state = "degraded"
+			conn.lastErr = err.Error()
+			a.syncLegacyLocked()
 			a.mu.Unlock()
 			a.writeStatus()
 			return err
@@ -691,19 +1116,22 @@ func (a *Agent) heartbeatOnce(ctx context.Context) error {
 		// Approved in words but no final credential delivered: stay
 		// pending and keep polling; the server must redeliver it.
 		a.mu.Lock()
-		a.enabled = false
-		a.lastErr = "central reports approved but sent no final credential"
+		conn.enabled = false
+		conn.lastErr = "central reports approved but sent no final credential"
+		conn.refreshGateLocked()
 		a.reconcileLocked()
 		a.mu.Unlock()
 		a.writeStatus()
 		return nil
 	}
 	a.mu.Lock()
-	a.blockedState = ""
+	conn.blockedState = ""
+	conn.refreshGateLocked()
+	a.syncLegacyLocked()
 	a.mu.Unlock()
 	desired := resp.desiredEnabled()
 	if desired != nil {
-		a.setEnabled(*desired)
+		a.setEnabledFor(conn, *desired)
 	}
 	if resp.Config != nil {
 		if desired != nil && !*desired {
@@ -716,69 +1144,109 @@ func (a *Agent) heartbeatOnce(ctx context.Context) error {
 		if cfg.ConfigVersion == 0 && resp.ConfigVersion != 0 {
 			cfg.ConfigVersion = resp.ConfigVersion
 		}
-		if err := a.applyRemoteConfig(cfg, true); err != nil {
-			log.Printf("[Node] config apply failed: %v", err)
+		if err := a.applyRemoteConfigFor(conn, cfg, true); err != nil {
+			log.Printf("[Node] panel %s: config apply failed: %v", conn.label(), err)
 			a.writeStatus()
 			return err
 		}
-	} else if resp.ConfigVersion > a.currentConfigVersion() {
-		// Central says a newer snapshot exists but sent none. Keep
+	} else if resp.ConfigVersion > a.connectionConfigVersion(conn) {
+		// This panel says a newer snapshot exists but sent none. Keep
 		// serving the applied one and say so; the version mismatch in
-		// the next heartbeat is what makes central re-send it.
+		// the next heartbeat is what makes the panel re-send it.
 		a.mu.Lock()
-		a.lastErr = fmt.Sprintf("central reports config v%d but sent no snapshot (applied v%d)", resp.ConfigVersion, a.configVersion)
+		conn.lastErr = fmt.Sprintf("central reports config v%d but sent no snapshot (applied v%d)", resp.ConfigVersion, conn.configVersion)
+		a.syncLegacyLocked()
 		a.mu.Unlock()
 	}
 	if resp.Update != nil {
-		a.maybeStageUpdate(resp.Update)
+		if a.multiPanel() {
+			// One customer's panel must not replace the shared
+			// binary under every other customer's node. Updates on
+			// a multi-panel gateway are operator-managed.
+			log.Printf("[Node] panel %s: ignoring panel-pushed update %s on multi-panel gateway", conn.label(), resp.Update.Version)
+			a.mu.Lock()
+			conn.updateStatus = "ignored: multi-panel gateway updates are operator-managed"
+			a.mu.Unlock()
+		} else {
+			a.maybeStageUpdate(resp.Update)
+		}
 	}
-	// Retry listener start if a previous bind failure left us degraded
-	// while desired-enabled (e.g. the conflicting process went away).
+	// Retry listener start if a previous bind failure left the
+	// gateway degraded while some tenant is servable (e.g. the
+	// conflicting process went away), and clear the offline mark
+	// now this panel answered again.
 	a.mu.Lock()
-	if a.enabled && !a.serving && a.table.Load().anyEnabled() {
-		a.lastErr = ""
+	if !a.serving && a.table.Load().anyEnabled() {
+		conn.lastErr = ""
 		a.reconcileLocked()
 	}
-	if a.serving && a.state == "offline" {
-		a.state = "serving"
-		a.lastErr = ""
+	if a.serving && conn.state == "offline" {
+		conn.state = "serving"
+		conn.lastErr = ""
 	}
+	a.syncLegacyLocked()
 	a.mu.Unlock()
 	a.writeStatus()
 	return nil
 }
 
 func (a *Agent) currentConfigVersion() int64 {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.configVersion
+	return a.connectionConfigVersion(a.primary())
 }
 
-func (a *Agent) buildHeartbeatRequest(cred *Credential) HeartbeatRequest {
+func (a *Agent) connectionConfigVersion(conn *panelConnection) int64 {
 	a.mu.Lock()
-	state, enabled, serving, cfgVersion, lastErr := a.state, a.enabled, a.serving, a.configVersion, a.lastErr
-	updateStatus := a.updateStatus
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	return conn.configVersion
+}
 
-	table := a.table.Load()
-	var tenants []TenantUsage
-	var tenantStatuses []TenantStatus
-	var alerts []string
-	if table != nil {
-		for _, id := range table.order {
-			t := table.tenants[id]
-			tenants = append(tenants, t.usage())
-			st := t.status()
-			tenantStatuses = append(tenantStatuses, st)
-			if st.LastError != "" {
-				alerts = append(alerts, "tenant_error:"+id)
-			}
-			if !st.Enabled {
-				alerts = append(alerts, "tenant_disabled:"+id)
-			}
+// buildHeartbeatRequest builds the primary connection's heartbeat
+// (single-panel shape).
+func (a *Agent) buildHeartbeatRequest(cred *Credential) HeartbeatRequest {
+	return a.buildHeartbeatRequestFor(a.primary(), cred)
+}
+
+// buildHeartbeatRequestFor reports only this connection's tenants and
+// usage to its panel, under the panel's own tenant_ids. Another
+// customer's tenants, clients and usage never appear here.
+func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential) HeartbeatRequest {
+	a.mu.Lock()
+	state, enabled, cfgVersion, lastErr := conn.state, conn.enabled, conn.configVersion, conn.lastErr
+	serving := a.serving && a.connAnyTenantServableLocked(conn)
+	updateStatus := a.updateStatus
+	if conn.updateStatus != "" {
+		updateStatus = conn.updateStatus
+	}
+	name := conn.cfg.Name
+	if name == "" {
+		name = conn.name
+	}
+	domain, publicIP := conn.domain(), conn.publicIP()
+	instanceID := conn.instanceID
+	fingerprint := fingerprintOf(conn.identity)
+	var tenants []*tenantRuntime
+	for _, key := range conn.tenantKeys {
+		if tenant, ok := a.tenants[key]; ok {
+			tenants = append(tenants, tenant)
 		}
 	}
-	usage := a.nodeUsage(tenants)
+	a.mu.Unlock()
+
+	var tenantUsages []TenantUsage
+	var tenantStatuses []TenantStatus
+	var alerts []string
+	for _, tenant := range tenants {
+		tenantUsages = append(tenantUsages, tenant.usage())
+		st := tenant.status()
+		tenantStatuses = append(tenantStatuses, st)
+		if st.LastError != "" {
+			alerts = append(alerts, "tenant_error:"+st.TenantID)
+		}
+		if !st.Enabled {
+			alerts = append(alerts, "tenant_disabled:"+st.TenantID)
+		}
+	}
+	usage := a.nodeUsageFor(conn, tenantUsages)
 	if usage.CPUPercent >= 90 {
 		alerts = append(alerts, "high_cpu")
 	}
@@ -796,16 +1264,16 @@ func (a *Agent) buildHeartbeatRequest(cred *Credential) HeartbeatRequest {
 	}
 	return HeartbeatRequest{
 		NodeID:         cred.NodeID,
-		InstanceID:     a.instanceID,
+		InstanceID:     instanceID,
 		Mode:           a.cfg.Mode,
-		Name:           a.cfg.Name,
+		Name:           name,
 		Version:        version.Display(),
 		Arch:           runtime.GOARCH,
 		BindIP:         a.cfg.BindIP,
-		PublicIP:       a.cfg.PublicIP,
-		Domain:         a.cfg.Domain,
+		PublicIP:       publicIP,
+		Domain:         domain,
 		Hostname:       detectHostname(),
-		KeyFingerprint: fingerprintOf(a.identity),
+		KeyFingerprint: fingerprint,
 		Ports:          a.ports(),
 		State:          state,
 		Enabled:        enabled,
@@ -821,13 +1289,17 @@ func (a *Agent) buildHeartbeatRequest(cred *Credential) HeartbeatRequest {
 			Tenants:       tenantStatuses,
 		},
 		Usage:        usage,
-		Tenants:      tenants,
+		Tenants:      tenantUsages,
 		Alerts:       alerts,
 		UpdateStatus: updateStatus,
 	}
 }
 
-func (a *Agent) nodeUsage(tenants []TenantUsage) NodeUsage {
+// nodeUsageFor aggregates only this connection's tenant usage. On a
+// multi-panel gateway the process-global relay counters are not
+// reported to any panel (they would mix customers' traffic); relay
+// totals come from this connection's own tenants instead.
+func (a *Agent) nodeUsageFor(conn *panelConnection, tenants []TenantUsage) NodeUsage {
 	u := NodeUsage{
 		BootID:     a.bootID,
 		UptimeSec:  int64(time.Since(a.startedAt).Seconds()),
@@ -840,11 +1312,18 @@ func (a *Agent) nodeUsage(tenants []TenantUsage) NodeUsage {
 		u.CacheItems += t.CacheItems
 		u.CacheHits += t.CacheHits
 		u.CacheMisses += t.CacheMisses
+		if a.multiPanel() {
+			u.ActiveRelays += t.ActiveRelays
+			u.TotalRelays += t.TotalRelays
+			u.BytesSent += t.RelayBytes
+		}
 	}
-	u.AccessDenied += a.refusedDNS.Load()
-	if a.proxyServer != nil {
-		u.ActiveRelays, u.TotalRelays, u.BytesSent, u.BytesRecv = a.proxyServer.GetStats()
-		u.RelaysRefused, u.RelaysUnreadable = a.proxyServer.GuardStats()
+	if !a.multiPanel() {
+		u.AccessDenied += a.refusedDNS.Load()
+		if a.proxyServer != nil {
+			u.ActiveRelays, u.TotalRelays, u.BytesSent, u.BytesRecv = a.proxyServer.GetStats()
+			u.RelaysRefused, u.RelaysUnreadable = a.proxyServer.GuardStats()
+		}
 	}
 	if cpu := sysmetrics.CPUPercent(); cpu >= 0 {
 		u.CPUPercent = cpu
@@ -852,7 +1331,7 @@ func (a *Agent) nodeUsage(tenants []TenantUsage) NodeUsage {
 	if used, total, pct := sysmetrics.Memory(); pct >= 0 {
 		u.MemUsedMB, u.MemTotalMB, u.MemPercent = used, total, pct
 	}
-	if pct, freeMB := sysmetrics.Disk(a.cfg.DataDir); pct >= 0 {
+	if pct, freeMB := sysmetrics.Disk(conn.cfg.DataDir); pct >= 0 {
 		u.DiskPercent, u.DiskFreeMB = pct, freeMB
 	}
 	return u
@@ -864,12 +1343,20 @@ func (a *Agent) writeStatus() {
 	a.writeStatusLocked()
 }
 
+// writeStatusLocked writes the aggregated seller/operator status:
+// every panel connection's state and every tenant's name, online
+// flag and usage — and nothing else about subscribers (no client
+// IPs, names, tokens or subscription links ever enter this file).
+// Caller holds agent.mu.
 func (a *Agent) writeStatusLocked() {
 	if a.cfg == nil {
 		return
 	}
+	a.adoptLegacyLocked()
+	a.syncLegacyLocked()
+	primary := a.primary()
 	st := Status{
-		InstanceID:    a.instanceID,
+		InstanceID:    primary.instanceID,
 		Name:          a.cfg.Name,
 		Mode:          a.cfg.Mode,
 		State:         a.state,
@@ -879,25 +1366,64 @@ func (a *Agent) writeStatusLocked() {
 		PublicIP:      a.cfg.PublicIP,
 		Domain:        a.cfg.Domain,
 		Version:       version.Display(),
-		ConfigVersion: a.configVersion,
-		Joined:        a.cred != nil,
-		Approved:      a.cred.IsApproved(),
+		ConfigVersion: primary.configVersion,
 		LastError:     a.lastErr,
 		StartedAt:     a.startedAt.Unix(),
 		UpdatedAt:     time.Now().Unix(),
 	}
-	if a.cred != nil {
-		st.NodeID = a.cred.NodeID
+	if !a.multiPanel() {
+		st.PublicIP = primary.publicIP()
+		st.Domain = primary.domain()
 	}
-	if a.identity != nil {
-		st.KeyFingerprint = a.identity.fingerprint
+	if primary.cred != nil {
+		st.NodeID = primary.cred.NodeID
+	}
+	if primary.identity != nil {
+		st.KeyFingerprint = primary.identity.fingerprint
 	}
 	if !a.lastHeartbeat.IsZero() {
 		st.LastHeartbeat = a.lastHeartbeat.Unix()
 	}
-	if table := a.table.Load(); table != nil {
-		for _, id := range table.order {
-			st.Tenants = append(st.Tenants, table.tenants[id].status())
+	for _, conn := range a.connections {
+		if conn.cred != nil {
+			st.Joined = true
+		}
+		if conn.cred.IsApproved() {
+			st.Approved = true
+		}
+		for _, key := range conn.tenantKeys {
+			tenant, ok := a.tenants[key]
+			if !ok {
+				continue
+			}
+			ts := tenant.status()
+			if a.cfg.MultiPanel() {
+				ts.Panel = conn.name
+			}
+			st.Tenants = append(st.Tenants, ts)
+		}
+		if a.cfg.MultiPanel() {
+			ps := PanelStatus{
+				Name:          conn.name,
+				InstanceID:    conn.instanceID,
+				State:         conn.state,
+				Approved:      conn.cred.IsApproved(),
+				Enabled:       conn.enabled,
+				Serving:       a.serving && a.connAnyTenantServableLocked(conn),
+				ConfigVersion: conn.configVersion,
+				Domain:        conn.domain(),
+				LastError:     conn.lastErr,
+			}
+			if conn.cred != nil {
+				ps.NodeID = conn.cred.NodeID
+			}
+			if conn.identity != nil {
+				ps.KeyFingerprint = conn.identity.fingerprint
+			}
+			if !conn.lastHeartbeat.IsZero() {
+				ps.LastHeartbeat = conn.lastHeartbeat.Unix()
+			}
+			st.Panels = append(st.Panels, ps)
 		}
 	}
 	data, err := marshalJSONIndent(st)
@@ -919,18 +1445,25 @@ func marshalJSONIndent(v any) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-// Run is the node process lifecycle: preflight bind check, prepare,
-// join if needed, serve the cached/applied config, heartbeat outbound
-// until ctx is cancelled.
+// Run is the node process lifecycle: preflight bind check (the shared
+// ports, once), prepare every panel connection, join, serve the
+// cached/applied configs, heartbeat outbound to each panel until ctx
+// is cancelled.
+//
+// Single-panel: a join failure is fatal, as before. Multi-panel:
+// each connection joins/heartbeats in its own loop, so one panel
+// being down, pending or rejecting its node never stops the others
+// from joining, heartbeating and serving.
 func (a *Agent) Run(ctx context.Context, joinCode string) error {
 	if err := a.setupLog(); err != nil {
 		return err
 	}
 	defer a.closeLog()
 
-	// Conflict check before anything else: a second instance on the
+	// Conflict check before anything else: a second process on the
 	// same IP/port fails here with a clear error, before it can join,
-	// heartbeat or half-start.
+	// heartbeat or half-start. Logical nodes and panel connections
+	// inside this process never bind separately.
 	if err := a.cfg.PreflightBinds(); err != nil {
 		return err
 	}
@@ -939,19 +1472,24 @@ func (a *Agent) Run(ctx context.Context, joinCode string) error {
 	}
 	defer a.shutdown()
 
-	if err := a.joinIfNeeded(ctx, joinCode); err != nil {
-		return err
+	if !a.cfg.MultiPanel() {
+		if err := a.joinIfNeeded(ctx, joinCode); err != nil {
+			return err
+		}
+	} else if strings.TrimSpace(joinCode) != "" {
+		log.Printf("[Node] multi-panel gateway: ignoring supplied join code; each panel connection uses only its own join_code_file")
 	}
-	// Serve the cached/applied config immediately; the first heartbeat
-	// below confirms or corrects it.
+	// Serve the cached/applied configs immediately; the first
+	// heartbeats below confirm or correct them per panel.
 	a.mu.Lock()
 	a.reconcileLocked()
 	a.mu.Unlock()
 	a.writeStatus()
 
-	// Expiry/cap enforcement between heartbeats: a tenant or the node
-	// crossing its expiry, or a tenant hitting its traffic cap, closes
-	// within half a minute instead of at the next heartbeat.
+	// Expiry/cap enforcement between heartbeats: a tenant or a panel
+	// connection crossing its expiry, or a tenant hitting its traffic
+	// cap, closes within half a minute instead of at the next
+	// heartbeat — for that tenant/panel only.
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -972,26 +1510,80 @@ func (a *Agent) Run(ctx context.Context, joinCode string) error {
 		}
 	}()
 
+	var wg sync.WaitGroup
+	for _, conn := range a.connections {
+		wg.Add(1)
+		go func(conn *panelConnection) {
+			defer wg.Done()
+			a.connectionLoop(ctx, conn)
+		}(conn)
+	}
+	<-ctx.Done()
+	wg.Wait()
+	return nil
+}
+
+// connectionLoop is one panel connection's outbound lifecycle:
+// prepare (retrying local failures), join with its own code when it
+// has no credential, then heartbeat its own panel at its own cadence
+// with its own backoff. It shares nothing with the other loops but
+// the agent lock around state transitions.
+func (a *Agent) connectionLoop(ctx context.Context, conn *panelConnection) {
 	failures := 0
 	for {
-		hbCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := a.heartbeatOnce(hbCtx)
-		cancel()
-		if err != nil {
-			failures++
-			log.Printf("[Node] heartbeat failed (%d in a row): %v", failures, err)
-		} else {
-			failures = 0
+		if ctx.Err() != nil {
+			return
 		}
 		a.mu.Lock()
-		interval := a.heartbeatInterval
-		pending := a.cred != nil && !a.cred.IsApproved()
+		prepared := conn.prepared
+		joined := conn.cred != nil
 		a.mu.Unlock()
-		wait := heartbeatWait(interval, failures, pending,
-			randFloat)
+
+		var err error
+		what := "heartbeat"
+		switch {
+		case !prepared:
+			what = "prepare"
+			err = a.prepareConnection(conn)
+			if err != nil {
+				a.mu.Lock()
+				conn.state = "error"
+				conn.lastErr = err.Error()
+				conn.refreshGateLocked()
+				a.syncLegacyLocked()
+				a.mu.Unlock()
+				a.writeStatus()
+			}
+		case !joined:
+			what = "join"
+			err = a.joinConnection(ctx, conn, "")
+		default:
+			hbCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			err = a.heartbeatConnectionOnce(hbCtx, conn)
+			cancel()
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			failures++
+			log.Printf("[Node] panel %s: %s failed (%d in a row): %v", conn.label(), what, failures, err)
+		} else {
+			failures = 0
+			if what != "heartbeat" {
+				// Just prepared/joined: heartbeat immediately, the
+				// way the single-panel process always has.
+				continue
+			}
+		}
+		a.mu.Lock()
+		interval := conn.heartbeatInterval
+		pending := conn.cred != nil && !conn.cred.IsApproved()
+		a.mu.Unlock()
+		wait := heartbeatWait(interval, failures, pending, randFloat)
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-time.After(wait):
 		}
 	}
@@ -1028,11 +1620,15 @@ func (a *Agent) shutdown() {
 		a.dnsServer.Stop()
 		a.serving = false
 	}
-	a.state = "stopped"
+	for _, conn := range a.connections {
+		conn.state = "stopped"
+		conn.refreshGateLocked()
+	}
 	tenants := make([]*tenantRuntime, 0, len(a.tenants))
 	for _, t := range a.tenants {
 		tenants = append(tenants, t)
 	}
+	a.syncLegacyLocked()
 	a.mu.Unlock()
 	a.writeStatus()
 	for _, t := range tenants {

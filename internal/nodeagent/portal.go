@@ -41,19 +41,31 @@ func (a *Agent) portal() http.Handler {
 	return &portalHandler{agent: a, attempts: map[string]time.Time{}}
 }
 
-// tenantForToken finds the tenant owning a subscription token.
+// tenantForToken finds the tenant owning a subscription token. The
+// same token string arriving from two panels is ambiguous by
+// construction: it refuses rather than serving one customer's
+// subscription (or registering an IP) under the other's tenant.
 func (a *Agent) tenantForToken(token string) (*tenantRuntime, *database.Client, error) {
 	table := a.table.Load()
 	if table == nil || token == "" {
 		return nil, nil, database.ErrClientNotFound
 	}
+	var found *tenantRuntime
+	var foundClient *database.Client
+	var foundErr error
 	for _, id := range table.order {
 		t := table.tenants[id]
 		if client, err := t.clients.LookupByToken(token); err == nil || errors.Is(err, database.ErrClientExpired) {
-			return t, client, err
+			if found != nil {
+				return nil, nil, database.ErrClientNotFound
+			}
+			found, foundClient, foundErr = t, client, err
 		}
 	}
-	return nil, nil, database.ErrClientNotFound
+	if found == nil {
+		return nil, nil, database.ErrClientNotFound
+	}
+	return found, foundClient, foundErr
 }
 
 func (p *portalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -76,13 +88,17 @@ func (p *portalHandler) subscriptionView(tenant *tenantRuntime, client *database
 	if n := matcher.NormalizePlan(profilePlan); n != "" {
 		profilePlan = n // legacy social/combined display as gaming
 	}
+	dnsIP := tenant.currentHandler().PublicIP()
+	if dnsIP == "" {
+		dnsIP = p.agent.cfg.PublicIP
+	}
 	view := map[string]any{
 		"name":               client.Name,
-		"tenant_id":          tenant.id,
+		"tenant_id":          tenant.originalID(),
 		"domain":             tenant.status().Domain,
-		"dns_ip":             p.agent.cfg.PublicIP,
+		"dns_ip":             dnsIP,
 		"profile_plan":       profilePlan,
-		"enabled":            client.Enabled && tenant.isEnabled(),
+		"enabled":            client.Enabled && tenant.accepting(),
 		"allowed_ips":        client.AllowedIPs,
 		"traffic_used_bytes": used,
 		"traffic_limit_gb":   client.TrafficLimitGB,
@@ -148,7 +164,7 @@ func (p *portalHandler) serveSubscription(w http.ResponseWriter, r *http.Request
 <p>برای ثبت آی‌پی جدید، با رمز ثبت به <code dir="ltr">POST /ip/&lt;token&gt;</code> درخواست بفرستید.</p>
 </body></html>`,
 		html.EscapeString(client.Name), html.EscapeString(client.Name),
-		html.EscapeString(p.agent.cfg.PublicIP), html.EscapeString(fmt.Sprint(view["profile_plan"])),
+		html.EscapeString(fmt.Sprint(view["dns_ip"])), html.EscapeString(fmt.Sprint(view["profile_plan"])),
 		expires, view["traffic_used_bytes"])
 }
 
@@ -188,7 +204,7 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Invalid subscription token or registration secret", "reason": "secret"})
 		return
 	}
-	if !tenant.isEnabled() {
+	if !tenant.accepting() {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "This service is disabled. Contact your provider.", "reason": "disabled"})
 		return
@@ -221,7 +237,7 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		"already_bound":      already,
 		"bound_ip":           bindIP,
 		"detected_ip":        clientIP,
-		"dns_ip":             p.agent.cfg.PublicIP,
+		"dns_ip":             tenant.currentHandler().PublicIP(),
 		"traffic_used_bytes": tenant.clients.TrafficUsed(client),
 		"traffic_limit_gb":   client.TrafficLimitGB,
 	})

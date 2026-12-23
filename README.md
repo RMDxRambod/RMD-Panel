@@ -143,7 +143,7 @@ flowchart TB
 
     subgraph Nodes["🌐 Node servers"]
         N1["Node A<br/>DNS 53 · HTTP 80 · SNI 443"]
-        N2["Node B / gateway<br/>logical nodes on one IP"]
+        N2["Node B / gateway<br/>separate panel connections, shared ports"]
         N3["Reseller's own node"]
     end
 
@@ -178,7 +178,7 @@ flowchart TB
 - One-time, short-lived join code + admin approval; outbound-only management.
 - Read-only **preflight** for OS, arch, IPs and ports 53/80/443 — conflicts stop the install *before* any change.
 - Safe next to other panels / Sanaei/3x-ui: no stopping other services, no firewall flush, no Docker prune, no global sysctl changes.
-- Multiple logical nodes behind one gateway IP, or a dedicated IP per node.
+- Multiple nodes on one gateway IP, or a dedicated IP per node. Every customer has their own panel, join code, key/credential and data; the gateway only shares ports 53/80/443.
 - Per-instance user, folders, config, logs and systemd unit; resource limits; rollback of its own files only.
 - Heartbeat, health (CPU/RAM/disk), usage reporting, versioned config sync, credential rotation/revocation.
 - Staged node updates with checksum, health check and automatic rollback.
@@ -232,19 +232,21 @@ Before changing anything, the installer runs a **read-only preflight**: OS, arch
 server IPs, resources, and who owns 53/80/443 on the chosen IP.
 
 - Ports free → install proceeds, bound to that exact IP only.
-- 443 or 53 taken (common on config-selling servers) → install stops with a clear report. Use a dedicated IP, or add a logical node under an existing RMD gateway.
+- 443 or 53 taken by another service (common on config-selling servers) → install stops with a clear report. Use a dedicated IP. If an RMD gateway already owns that IP, a fresh install adds a separate connection to it with that customer's own panel address and join code.
 - Other services are never stopped, restarted or reconfigured.
 
-Multiple nodes on one server — run install once per node; it asks for
-the node name each time:
+Multiple nodes on one server — run install once per node; each time it
+asks for the node name, that customer's panel address and that
+customer's join code, and adds it as a separate connection to the
+existing gateway. The second node never joins the first customer's panel:
 
 ```bash
 sudo bash install-rmd-node.sh install
 sudo bash install-rmd-node.sh install
 ```
 
-Each instance is fully separate (user, folders, config, service, credential).
-On a single IP, one gateway owns 53/80/443 and logical nodes share it;
+Each connection is fully separate (panel, join code, key/credential,
+data and usage). On a single IP the gateway only shares 53/80/443;
 traffic is routed by the user's registered IP and requested domain.
 
 ---
@@ -346,7 +348,15 @@ Then approve the node in the panel. Until approval, no end-user service is activ
 Full guide: [docs/RMD-NODE-INSTALLER-FA.md](docs/RMD-NODE-INSTALLER-FA.md).
 
 Useful commands: `status`, `logs`, `restart`, `update`, `uninstall` — each touches
-only that instance.
+only that node/instance. For usage, run one command with no node name in it:
+
+```bash
+sudo bash install-rmd-node.sh usage
+```
+
+A numbered list of nodes appears; pick a number and only that node's
+name, online/offline state and today/month/total usage are shown — no
+user IP.
 
 ---
 
@@ -411,7 +421,7 @@ Yes, if 53/443 are free on the node's IP. The installer preflights first and sto
 <details>
 <summary><b>How many nodes can one server run?</b></summary>
 
-One gateway per IP owns 53/80/443; under it you can run multiple logical nodes (separate users/plans/usage). With extra IPs, each node can be fully independent.
+One gateway per IP shares 53/80/443 between multiple nodes. Each customer has their own panel, join code, key/credential, users and usage; the gateway only shares the ports. With extra IPs, each node can be fully independent.
 </details>
 
 <details>

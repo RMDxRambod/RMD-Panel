@@ -27,7 +27,10 @@ const EnvJoinCode = "WPDNS_NODE_JOIN_CODE"
 //
 // The run form is the long-lived node process (one per instance: own
 // config, data dir, log and bind IP; gateway mode hosts several logical
-// tenants in that one process). check validates the config and proves
+// tenants in that one process, and a panels array hosts several
+// independent panel connections — one per customer — behind the same
+// shared ports, each joining only its own panel with its own
+// join_code_file). check validates the config and proves
 // the standard ports can bind on the configured IP, then exits. status
 // prints the status file the running node maintains.
 func RunCLI(args []string, stdout, stderr io.Writer) int {
@@ -84,6 +87,10 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "node config OK: mode=%s bind_ip=%s public_ip=%s domain=%q dns=%d http=%d https=%d data_dir=%s log_file=%s\n",
 			cfg.Mode, cfg.BindIP, cfg.PublicIP, cfg.Domain, cfg.DNSPort, cfg.HTTPPort, cfg.HTTPSPort, cfg.DataDir, cfg.LogFile)
+		for _, panel := range cfg.Panels {
+			fmt.Fprintf(stdout, "  panel %s: panel_url=%s data_dir=%s join_code_file=%s\n",
+				panel.Name, panel.PanelURL, panel.DataDir, panel.JoinCodeFile)
+		}
 		return 0
 	case "apply-staged-update":
 		if *unitFlag == "" {
@@ -119,7 +126,15 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	}
 
 	joinCode := ""
+	legacyJoinCodeFile := ""
 	switch {
+	case cfg.MultiPanel():
+		// A single CLI/env join code must never be spent on one of
+		// several customers' panels: each connection reads only its
+		// own join_code_file from the panels array.
+		if *joinCodeFile != "" || os.Getenv(EnvJoinCode) != "" || *joinCodeFlag != "" {
+			fmt.Fprintln(stderr, "node: warning: multi-panel config: ignoring -join-code/-join-code-file/"+EnvJoinCode+"; each panel connection uses only its own join_code_file")
+		}
 	case *joinCodeFile != "":
 		raw, err := os.ReadFile(*joinCodeFile)
 		if err != nil {
@@ -127,6 +142,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		joinCode = strings.TrimSpace(string(raw))
+		legacyJoinCodeFile = *joinCodeFile
 	case os.Getenv(EnvJoinCode) != "":
 		joinCode = strings.TrimSpace(os.Getenv(EnvJoinCode))
 	case *joinCodeFlag != "":
@@ -137,6 +153,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	agent := NewAgent(cfg)
+	agent.legacyJoinCodeFile = legacyJoinCodeFile
 	if err := agent.Run(ctx, joinCode); err != nil {
 		fmt.Fprintln(stderr, "node:", err)
 		return 1

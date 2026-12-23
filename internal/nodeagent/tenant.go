@@ -28,8 +28,17 @@ import (
 // for a query to leak across — and the gateway routing table is the only
 // place tenants meet.
 type tenantRuntime struct {
-	id  string
-	cfg *InstanceConfig
+	// id is the internal routing-table key. On a multi-panel gateway
+	// it is namespaced by panel connection ("alpha/<tenant_id>") so
+	// the same tenant_id from two panels never collides; tenantID is
+	// the panel's own id, the only one ever reported back to that
+	// panel or shown in the seller status. panelName/conn identify
+	// the owning connection (empty/nil for a standalone runtime).
+	id        string
+	tenantID  string
+	panelName string
+	conn      *panelConnection
+	cfg       *InstanceConfig
 
 	db      *database.DB
 	clients *service.ClientService
@@ -62,6 +71,18 @@ type tenantRuntime struct {
 }
 
 func newTenantRuntime(cfg *InstanceConfig, pool *upstream.UpstreamPool, remote RemoteTenant) (*tenantRuntime, error) {
+	return newTenantRuntimeInternal(cfg, pool, remote, remote.ID(), "", nil)
+}
+
+// newTenantRuntimeForPanel creates a tenant owned by one panel
+// connection: its database, master key and usage ledger live under
+// that connection's data dir, and its internal key is namespaced by
+// the connection name.
+func newTenantRuntimeForPanel(conn *panelConnection, pool *upstream.UpstreamPool, remote RemoteTenant, internalID string) (*tenantRuntime, error) {
+	return newTenantRuntimeInternal(conn.cfg, pool, remote, internalID, conn.name, conn)
+}
+
+func newTenantRuntimeInternal(cfg *InstanceConfig, pool *upstream.UpstreamPool, remote RemoteTenant, internalID, panelName string, conn *panelConnection) (*tenantRuntime, error) {
 	dir := filepath.Join(cfg.DataDir, "tenants", remote.ID())
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("tenant %s: create data dir: %w", remote.ID(), err)
@@ -78,7 +99,7 @@ func newTenantRuntime(cfg *InstanceConfig, pool *upstream.UpstreamPool, remote R
 	if ledgerErr != nil {
 		log.Printf("[Node] tenant %s: %v", remote.ID(), ledgerErr)
 	}
-	t := &tenantRuntime{id: remote.ID(), cfg: cfg, db: db, usageLedger: ledger}
+	t := &tenantRuntime{id: internalID, tenantID: remote.ID(), panelName: panelName, conn: conn, cfg: cfg, db: db, usageLedger: ledger}
 	t.clients = service.NewClientService(db, remote.AllowAll)
 	t.matcher = matcher.NewMatcher()
 	// Fail closed until the first snapshot applies plans: a bare matcher
@@ -131,9 +152,35 @@ func (t *tenantRuntime) isEnabled() bool {
 	return t.enabled
 }
 
-// servable is enabled, unexpired and under the tenant traffic cap.
+// servable is enabled, unexpired and under the tenant traffic cap,
+// and its owning panel connection's gate is open (approved, enabled,
+// not rejected/expired/blocked by that panel). Closing one panel's
+// gate makes only its tenants unservable; the shared listeners and
+// the other panels' tenants are unaffected.
 func (t *tenantRuntime) servable() bool {
+	if t.conn != nil && !t.conn.gateOpen() {
+		return false
+	}
 	return t.isEnabled() && !t.expired(time.Now()) && !t.capExceeded()
+}
+
+// accepting reports whether the tenant may take portal actions
+// (subscription view as enabled, IP registration): enabled, its
+// panel gate open, and unexpired. Traffic cap is the client's own
+// quota check, not this gate.
+func (t *tenantRuntime) accepting() bool {
+	if t.conn != nil && !t.conn.gateOpen() {
+		return false
+	}
+	return t.isEnabled() && !t.expired(time.Now())
+}
+
+// originalID is the tenant_id its panel knows it by.
+func (t *tenantRuntime) originalID() string {
+	if t.tenantID != "" {
+		return t.tenantID
+	}
+	return t.id
 }
 
 // close stops the tenant's background loops and flushes usage. The
@@ -386,13 +433,17 @@ func (t *tenantRuntime) status() TenantStatus {
 	}
 	name := t.remote.Name
 	if name == "" {
-		name = t.id
+		name = t.originalID()
 	}
+	// Online includes the owning panel's gate: a node whose panel
+	// disabled/rejected/expired it reports offline in the seller
+	// report even while another panel keeps the listeners open.
 	online := t.enabled &&
+		(t.conn == nil || t.conn.gateOpen()) &&
 		!(t.remote.ExpiresAt > 0 && time.Now().Unix() >= int64(t.remote.ExpiresAt)) &&
 		!(capB > 0 && t.trafficUsedApprox() >= capB)
 	return TenantStatus{
-		TenantID:        t.id,
+		TenantID:        t.originalID(),
 		Name:            name,
 		Enabled:         t.enabled,
 		Online:          online,
@@ -416,7 +467,7 @@ func (t *tenantRuntime) usage() TenantUsage {
 	st := t.status()
 	live := t.stats.GetLiveStats()
 	u := TenantUsage{
-		TenantID:     t.id,
+		TenantID:     t.originalID(),
 		Enabled:      st.Enabled,
 		Domain:       st.Domain,
 		AllowedPlans: st.AllowedPlans,

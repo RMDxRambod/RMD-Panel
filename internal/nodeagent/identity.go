@@ -213,20 +213,27 @@ func csrFor(priv ed25519.PrivateKey, cfg *InstanceConfig, instanceID string) ([]
 }
 
 // storeIssuedCertificate persists a certificate the central service
-// issued for this node's key at approval time, replacing the self-signed
-// one. A certificate for a different key is refused.
+// issued for the primary connection's key (single-panel shape).
 func (a *Agent) storeIssuedCertificate(pemText string) error {
-	if a.identity == nil || strings.TrimSpace(pemText) == "" {
+	return a.primary().storeIssuedCertificate(pemText)
+}
+
+// storeIssuedCertificate persists a certificate this connection's
+// panel issued for its key at approval time, replacing the
+// self-signed one in its own data dir. A certificate for a different
+// key is refused.
+func (c *panelConnection) storeIssuedCertificate(pemText string) error {
+	if c.identity == nil || strings.TrimSpace(pemText) == "" {
 		return nil
 	}
-	if !certMatchesIdentity([]byte(pemText), a.identity.publicKey) {
+	if !certMatchesIdentity([]byte(pemText), c.identity.publicKey) {
 		return fmt.Errorf("issued node certificate does not match this node's key")
 	}
-	path := filepath.Join(a.cfg.DataDir, "node-cert.pem")
+	path := filepath.Join(c.cfg.DataDir, "node-cert.pem")
 	if err := writeFileAtomic(path, []byte(pemText), 0o644); err != nil {
 		return err
 	}
-	a.identity.certPEM = []byte(pemText)
+	c.identity.certPEM = []byte(pemText)
 	return nil
 }
 

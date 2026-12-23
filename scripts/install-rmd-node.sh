@@ -16,10 +16,14 @@
 # پورت رندوم هرگز جای DNS استاندارد نمی‌نشیند.
 #
 # دو حالت نصب:
-#   ۱) standalone (dedicated): نود مستقل روی یک IP جدا.
-#   ۲) gateway: یک gateway مشترک روی یک IP و چند نود منطقی زیر آن؛ نود
-#      منطقی پروسه/bind/پورت جدا و کد جدا ندارد و در پنل زیر همان gateway
-#      تأیید می‌شود.
+#   ۱) standalone (dedicated): یک نود روی یک IP جدا.
+#   ۲) gateway: چند نود روی یک IP و پورت‌های مشترک 53/80/443. درگاه فقط
+#      پورت (و پروسهٔ شنوندهٔ همان پورت‌ها) را شریک می‌کند؛ هر نود/مشتری
+#      اتصال جدا دارد: آدرس پنل خودش، کد یک‌بارمصرف خودش، کلید/credential
+#      خودش و پوشهٔ دادهٔ خودش در node.json زیر panels[].
+# نصب نود تازه روی همان سرور/IP، اسم نود، آدرس پنل همان مشتری و کد همان
+# مشتری را می‌پرسد و آن را به‌عنوان اتصال جدا به gateway موجود اضافه
+# می‌کند؛ نود دوم هرگز به پنل مشتری اول وصل نمی‌شود.
 #
 # این نصب‌کننده برای سرور مشترک طراحی شده است: پنل‌های دیگر، Sanaei/3x-ui،
 # Marzban، Docker، nginx و نودهای دیگر روی همان سرور می‌مانند و این اسکریپت
@@ -48,9 +52,9 @@ umask 077
 # هم‌زمان با نصب‌کنندهٔ پنل به‌روز شوند.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="36fd551c0350d582a4a182d6bf13e54bc31d81821ddf2757bc8bec6129937533"
-RELEASE_SHA256_ARM64="46cd529d48d19482b622208d0dca3b51180c095ac06272bdb2acf99dccd6ed75"
-INSTALLER_VERSION="1.1.0"
+RELEASE_SHA256_AMD64="e229f24756463f5e213ce3dddcc24a14d6a9f58d2a3bd249d1e7459f62d43162"
+RELEASE_SHA256_ARM64="d6de314246b2b1232664382b73fd5e81c63945c4f520baa304de46839369a76e"
+INSTALLER_VERSION="1.2.0"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار
 # می‌گیرد تا همهٔ مسیرها زیر یک پوشهٔ موقت بروند و هیچ مسیر واقعی لمس نشود.
@@ -96,6 +100,17 @@ JOIN_CODE="${RMD_NODE_JOIN_CODE:-${RMD_NODE_JOIN_TOKEN:-}}"
 # آدرس پنل از --panel-url، RMD_PANEL_URL یا پرسش تعاملی؛ باینری اوپن‌سورس
 # هیچ آدرس پنلی داخل خودش ندارد.
 PANEL_URL="${RMD_PANEL_URL:-}"
+PANEL_URL_GIVEN=0
+[ -n "${PANEL_URL}" ] && PANEL_URL_GIVEN=1
+# اتصال‌های پنلِ نمونهٔ جاری (از node.json خوانده/در آن نوشته می‌شوند).
+# هر ورودی یک نود/مشتری جداست؛ هیچ‌کدام پنل، کد یا کلید دیگری را نمی‌گیرد.
+PANEL_NAMES=()
+PANEL_URLS=()
+PANEL_DATA_DIRS=()
+PANEL_JOIN_FILES=()
+TARGET_PANEL_NAME=""
+NAME_GIVEN=0
+ADD_TO_GATEWAY=""
 JOIN_WAIT_SECONDS="${RMD_NODE_JOIN_WAIT_SECONDS:-10}"
 case "${JOIN_WAIT_SECONDS}" in *[!0-9]*|"") JOIN_WAIT_SECONDS=10 ;; esac
 [ "${JOIN_WAIT_SECONDS}" -gt 60 ] && JOIN_WAIT_SECONDS=60
@@ -125,7 +140,7 @@ die_conflict() {
     printf '✕ تعارض پورت — نصب قبل از هر تغییری متوقف شد.\n' >&2
     printf '%s\n' "${CONFLICT_REPORT}" >&2
     printf '%s\n' "هیچ سرویس دیگری متوقف یا دست‌کاری نشد و چیزی روی سرور تغییر نکرد." >&2
-    printf '%s\n' "کد یک‌بارمصرف مصرف نشد. راه‌حل: برای نود مستقل یک IP آزاد دیگر با --ip بدهید، یا اگر روی همین IP چند نود می‌خواهید از حالت gateway و نود منطقی زیر همان gateway استفاده کنید، یا سرویس اشغال‌کننده را خودتان جابه‌جا کنید." >&2
+    printf '%s\n' "کد یک‌بارمصرف مصرف نشد. راه‌حل: برای نود مستقل یک IP آزاد دیگر با --ip بدهید، یا روی همین IP نود تازه را با install و اسم و آدرس پنل و کد همان مشتری به‌عنوان اتصال جدا به gateway موجود اضافه کنید، یا سرویس اشغال‌کننده را خودتان جابه‌جا کنید." >&2
     exit 2
 }
 
@@ -140,10 +155,11 @@ usage() {
     cat <<'EOF'
 RMD NODE — نصب ایزولهٔ نود روی سرور مشترک (اوبونتو/دبیان، با دسترسی root)
 
-اتصال فقط با کد یک‌بارمصرف کوتاه‌عمر است: نصاب فقط کد را وارد می‌کند.
-IP خودکار تشخیص داده می‌شود، دامنه اختیاری است، کلید/سرتیفیکیت نود خودش
-ساخته می‌شود و نود outbound وصل می‌شود. خروجی نصب یعنی «منتظر تأیید مدیر
-در پنل»؛ تا تأیید، سرویس کاربر نهایی روی 53/80/443 فعال نیست.
+هر نود اتصال جدا دارد: اسم نود، آدرس پنل همان مشتری و کد یک‌بارمصرف
+همان مشتری پرسیده می‌شود؛ کلید/credential و دادهٔ هر اتصال هم جداست.
+IP خودکار تشخیص داده می‌شود، دامنه اختیاری است و نود outbound وصل
+می‌شود. خروجی نصب یعنی «منتظر تأیید مدیر در پنل همان مشتری»؛ تا تأیید،
+سرویس کاربر نهایی آن نود روی 53/80/443 فعال نیست.
 
 کنار پنل‌های دیگر و Sanaei/3x-ui و نودهای دیگر هیچ سرویس دیگری
 stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ دیگران دست
@@ -151,45 +167,61 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
 تغییری و قبل از مصرف کد متوقف می‌کند.
 
 دو حالت نصب:
-  standalone   نود مستقل (dedicated) روی IP جدا؛ DNS 53، HTTP 80،
-               HTTPS/SNI 443 روی همان IP دقیق.
-  gateway      یک gateway روی یک IP؛ نودهای منطقی زیر آن در پنل تأیید
-               می‌شوند و bind/پورت/کد جدا ندارند.
+  standalone   یک نود روی IP جدا؛ DNS 53، HTTP 80، HTTPS/SNI 443 روی
+               همان IP دقیق.
+  gateway      چند نود روی یک IP؛ درگاه فقط پورت‌های مشترک 53/80/443
+               را شریک می‌کند. هر نود پنل، کد، کلید/credential و دادهٔ
+               جدا دارد و در پنل خودش تأیید می‌شود.
 
-استفادهٔ معمول (فقط کد پرسیده می‌شود):
+نصب نود تازه روی همان سرور (اسم، آدرس پنل و کد همان مشتری پرسیده می‌شود
+و به‌عنوان اتصال جدا به gateway موجود اضافه می‌شود؛ به پنل مشتری اول
+نمی‌رود):
   sudo bash install-rmd-node.sh install
-  sudo bash install-rmd-node.sh install --mode gateway   (اسم نود پرسیده می‌شود)
+  sudo bash install-rmd-node.sh install --gateway <نام-gateway> --name <نام-نود>
 
 استفادهٔ کامل:
   sudo bash install-rmd-node.sh preflight [--name <نام>] [--mode standalone|gateway] [--ip <IP>]
-  sudo bash install-rmd-node.sh install [--mode standalone|gateway]   (اسم نود پرسیده می‌شود)
-                                        [--ip <IP>] [--domain <دامنه>|--no-domain]
+  sudo bash install-rmd-node.sh install [--mode standalone|gateway] [--gateway <نام-gateway>]
+                                        [--name <نام>] [--ip <IP>]
+                                        [--panel-url <آدرس-پنل-همین-مشتری>]
+                                        [--domain <دامنه>|--no-domain]
                                         [--join-code-file <فایل>] [--dry-run]
-  sudo bash install-rmd-node.sh join [--name <نام>] [--join-code-file <فایل>]
-  sudo bash install-rmd-node.sh join --gateway <نام-gateway> --name <نام-نود-منطقی>
+  sudo bash install-rmd-node.sh join --name <نام>
+                        اتصالِ ساخته‌شدهٔ بدون کد را با کد خودش وصل می‌کند؛
+                        اگر پنلش ثبت نشده باشد آدرس پنل همان مشتری هم
+                        پرسیده می‌شود.
   sudo bash install-rmd-node.sh update [--name <نام>]  (آپدیت پنل خودکار اعمال می‌شود؛ این برای دستی است)
   sudo bash install-rmd-node.sh restart [--name <نام>]
-  sudo bash install-rmd-node.sh status [--name <نام>] [--gateway <نام-gateway>]
-  sudo bash install-rmd-node.sh usage [--name <نام>] [--gateway <نام-gateway>]
-                        مصرف هر نود جدا روی همین سرور: نام نود، آنلاین/آفلاین،
-                        مصرف امروز/این ماه/کل (بدون آی‌پی یا نام کاربر)
-  sudo bash install-rmd-node.sh logs [--name <نام>] [--gateway <نام-gateway>] [--lines <عدد>]
-  sudo bash install-rmd-node.sh uninstall [--name <نام>] [--gateway <نام-gateway>] [--keep-data] [--purge] [--yes]
+  sudo bash install-rmd-node.sh status --name <نام> [--gateway <نام-gateway>]
+  sudo bash install-rmd-node.sh usage
+                        لیست شماره‌دار نودها می‌آید؛ شمارهٔ نود را انتخاب
+                        می‌کنید و فقط اسم نود، آنلاین/آفلاین و مصرف
+                        امروز/این ماه/کل همان نود نشان داده می‌شود
+                        (بدون آی‌پی یا نام کاربر و بدون نوشتن اسم در دستور)
+  sudo bash install-rmd-node.sh logs --name <نام> [--gateway <نام-gateway>] [--lines <عدد>]
+  sudo bash install-rmd-node.sh uninstall --name <نام> [--gateway <نام-gateway>] [--keep-data] [--purge] [--yes]
+                        با --gateway فقط همان اتصال حذف می‌شود و بقیهٔ
+                        نودها و gateway دست‌نخورده می‌مانند.
   sudo bash install-rmd-node.sh list
 
 گزینه‌ها:
-  --name <نام>          نام نمونه (پیش‌فرض node1؛ حروف کوچک، عدد، خط تیره)
-  --gateway <نام>       نود منطقی زیر این gateway (join/status/logs/uninstall)
-  --mode <حالت>         standalone/dedicated (پیش‌فرض) یا gateway
+  --name <نام>          نام نود/نمونه (پیش‌فرض node1؛ حروف کوچک، عدد، خط تیره)
+  --gateway <نام>       در install: افزودن اتصال جدا به این gateway؛ در
+                        status/logs/uninstall: انتخاب همان اتصال
+  --mode <حالت>         standalone/dedicated یا gateway؛ روی IPای که از
+                        قبل gateway دارد، install بدون standalone نود
+                        تازه را اتصال جدا به همان gateway می‌کند
   --join-code-file <فایل>
-                        فایل حاوی کد یک‌بارمصرف (به‌جای پرسش مخفی)؛ کد در
-                        آرگومان خط فرمان داده نمی‌شود تا در history/ps نماند
+                        فایل حاوی کد یک‌بارمصرف همین مشتری (به‌جای پرسش
+                        مخفی)؛ کد در آرگومان خط فرمان داده نمی‌شود تا در
+                        history/ps نماند
   --ip <IP>             فقط برای انتخاب دستی IP آزادِ نود مستقل بعدی؛ در
                         حالت معمول IP خودکار تشخیص داده می‌شود
   --public-ip <IP>      فقط پشت NAT، اگر IP عمومی با IP bind فرق دارد
-  --panel-url <آدرس>    آدرس پنل RMD (همان که در صفحهٔ کد اتصال پنل نوشته
-                        شده، مثل https://connect.example.com)؛ یا
-                        RMD_PANEL_URL؛ اگر ندهید پرسیده می‌شود
+  --panel-url <آدرس>    آدرس پنل همین مشتری (همان که در صفحهٔ کد اتصال
+                        پنل او نوشته شده، مثل https://panel-a.example.com)؛
+                        یا RMD_PANEL_URL؛ اگر ندهید پرسیده می‌شود و از
+                        پنل مشتری قبلی برداشته نمی‌شود
   --domain <دامنه>      دامنهٔ اختیاری؛ اگر ندهید از hostname معتبر تشخیص
                         داده می‌شود و اگر نبود، نود بدون دامنه بالا می‌آید
   --no-domain           دامنهٔ تشخیص‌داده‌شده استفاده نشود
@@ -199,16 +231,18 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
   --cpu-quota <درصد>    سقف CPU نمونه، مثل 100% (پیش‌فرض 100%)
   --disable-extra-ports فقط 53/80/443؛ پورت‌های 853/8443/5222/5223/2099/8393
                         گرفته نمی‌شوند
-  --keep-data           در uninstall کانفیگ و دادهٔ نمونه بماند
-  --purge               در uninstall کاربر سیستمی نمونه هم حذف شود
+  --keep-data           در uninstall دادهٔ همان نود/نمونه بماند
+  --purge               در uninstall نمونه، کاربر سیستمی نمونه هم حذف شود
   --yes                 بدون پرسش تأیید ادامه بده
   --lines <عدد>         تعداد خط لاگ (پیش‌فرض 80)
   -h, --help            همین راهنما
 
 کد از پرسش مخفی، RMD_NODE_JOIN_CODE یا --join-code-file گرفته می‌شود
-(RMD_NODE_JOIN_TOKEN نام قدیمی و سازگار است) و هیچ‌جا چاپ نمی‌شود.
-فایروال دست نمی‌خورد؛ 53 (UDP/TCP) و 80 و 443 را فقط روی IP نود خودتان
-باز کنید. اجرای دوبارهٔ install با همان نام، آپدیت درجا و امن است.
+(RMD_NODE_JOIN_TOKEN نام قدیمی و سازگار است)، فقط در join-code_file
+همان اتصال (0600) می‌نشیند، بعد از اتصال پاک می‌شود و هیچ‌جا چاپ
+نمی‌شود. فایروال دست نمی‌خورد؛ 53 (UDP/TCP) و 80 و 443 را فقط روی IP
+نود خودتان باز کنید. اجرای دوبارهٔ install با همان نام، آپدیت درجا و
+امن است و اتصال‌های دیگر را حفظ می‌کند.
 EOF
 }
 
@@ -282,6 +316,232 @@ instance_paths() { # instance_paths <name>
 manifest_get() { # manifest_get <file> <key>
     [ -f "$1" ] || return 0
     sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+
+# ------------------------------------------------------------------------------
+# اتصال‌های پنل (panels[]): هر ورودی یک نود/مشتری جداست با panel_url،
+# data_dir و join_code_file خودش. gateway فقط پورت‌های مشترک را شریک
+# می‌کند؛ پنل، کد و کلید/credential هیچ اتصالی از اتصال دیگر برداشته
+# نمی‌شود.
+# ------------------------------------------------------------------------------
+reset_panels() {
+    PANEL_NAMES=(); PANEL_URLS=(); PANEL_DATA_DIRS=(); PANEL_JOIN_FILES=()
+}
+
+panel_canonical_data_dir() { # <node-name> -> مسیر واقعی در کانفیگ
+    printf '%s/data/panels/%s' "${INST_DIR_REAL}" "$1"
+}
+
+add_panel_entry() { # add_panel_entry <name> <panel_url> [data_dir] [join_code_file]
+    local pname="$1" purl="$2" pdata="${3:-}" pjoin="${4:-}"
+    [ -n "${pdata}" ] || pdata="$(panel_canonical_data_dir "${pname}")"
+    [ -n "${pjoin}" ] || pjoin="${pdata}/join-code"
+    PANEL_NAMES+=("${pname}")
+    PANEL_URLS+=("${purl}")
+    PANEL_DATA_DIRS+=("${pdata}")
+    PANEL_JOIN_FILES+=("${pjoin}")
+}
+
+panel_index() { # panel_index <name> -> چاپ اندیس؛ نبود یعنی خطا
+    local i
+    for i in "${!PANEL_NAMES[@]}"; do
+        if [ "${PANEL_NAMES[$i]}" = "$1" ]; then
+            printf '%s' "${i}"; return 0
+        fi
+    done
+    return 1
+}
+
+panel_url_of() { # panel_url_of <name>
+    local idx
+    idx="$(panel_index "$1")" || return 1
+    printf '%s' "${PANEL_URLS[$idx]}"
+}
+
+# مسیر فایل‌سیستم یک مسیر کانفیگ (با پیشوند fake root در تست).
+config_fs_path() { # config_fs_path <real-path>
+    case "$1" in
+        /*) printf '%s%s' "${ROOT}" "$1" ;;
+        *)  printf '%s/%s' "${INST_DIR}" "$1" ;;
+    esac
+}
+
+panel_data_fs_dir() { # panel_data_fs_dir <name>
+    local idx
+    if idx="$(panel_index "$1")"; then
+        config_fs_path "${PANEL_DATA_DIRS[$idx]}"
+    else
+        printf '%s/data/panels/%s' "${INST_DIR}" "$1"
+    fi
+}
+
+panel_join_fs_file() { # panel_join_fs_file <name>
+    local idx
+    if idx="$(panel_index "$1")"; then
+        config_fs_path "${PANEL_JOIN_FILES[$idx]}"
+    else
+        printf '%s/data/panels/%s/join-code' "${INST_DIR}" "$1"
+    fi
+}
+
+# خواندن panels[] از node.json همین نمونه. قالب کانفیگ را خود نصاب
+# می‌نویسد (name/panel_url/data_dir/join_code_file) و مقادیر اعتبارسنجی
+# می‌شوند؛ ورودی ناقص یا تکراری یعنی کانفیگ خراب و هیچ تغییری داده
+# نمی‌شود. کانفیگ قدیمیِ بدون panels ولی با panel_url سطح بالا، به یک
+# اتصال با اسم خود نمونه مهاجرت می‌کند (در حافظه؛ با نوشتن بعدی کانفیگ
+# panels[] می‌شود).
+load_panels() {
+    reset_panels
+    [ -f "${INST_CONFIG}" ] || return 0
+    local line key value pname="" purl="" pdata="" pjoin="" in_panels=0
+    while IFS= read -r line || [ -n "${line}" ]; do
+        case "${line}" in
+            *'"panels"'*) in_panels=1; continue ;;
+        esac
+        if [ "${in_panels}" = "1" ]; then
+            case "${line}" in
+                *']'*) in_panels=0; continue ;;
+            esac
+        fi
+        key="$(printf '%s' "${line}" | sed -n 's/^[[:space:]]*"\([a-z_]*\)"[[:space:]]*:.*/\1/p')"
+        value="$(printf '%s' "${line}" | sed -n 's/^[[:space:]]*"[a-z_]*"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+        [ -n "${key}" ] || continue
+        if [ "${in_panels}" = "1" ]; then
+            case "${key}" in
+                name) pname="${value}" ;;
+                panel_url) purl="${value}" ;;
+                data_dir) pdata="${value}" ;;
+                join_code_file)
+                    pjoin="${value}"
+                    valid_name "${pname}" \
+                        || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: نام اتصال در panels معتبر نیست. چیزی تغییر نکرد."
+                    case "${purl}" in
+                        https://*) : ;;
+                        *) die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: panel_url اتصال «${pname}» معتبر نیست. چیزی تغییر نکرد." ;;
+                    esac
+                    [ -n "${pdata}" ] && [ -n "${pjoin}" ] \
+                        || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: data_dir/join_code_file اتصال «${pname}» نیست. چیزی تغییر نکرد."
+                    if panel_index "${pname}" >/dev/null; then
+                        die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: اتصال «${pname}» دوبار در panels آمده است. چیزی تغییر نکرد."
+                    fi
+                    add_panel_entry "${pname}" "${purl}" "${pdata}" "${pjoin}"
+                    pname=""; purl=""; pdata=""; pjoin=""
+                    ;;
+            esac
+        fi
+    done <<EOF_PANELS
+$(sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' -e 's/{/{\n/g' -e 's/}/\n}/g' "${INST_CONFIG}")
+EOF_PANELS
+    if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
+        # مهاجرت کانفیگ قدیمی: panel_url سطح بالا = اتصال خود نمونه.
+        local legacy_url
+        legacy_url="$(sed -n 's/.*"panel_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${INST_CONFIG}" | head -n 1)"
+        case "${legacy_url}" in
+            https://*) add_panel_entry "${INST_NAME}" "${legacy_url}" ;;
+        esac
+    fi
+}
+
+# پوشهٔ دادهٔ هر اتصال (0700، مالک کاربر نمونه)؛ credential و کلید هر
+# مشتری فقط داخل پوشهٔ خودش ساخته می‌شود.
+ensure_panel_dirs() {
+    local i dir
+    mkdir -p "${INST_DIR}/data/panels"
+    chmod 0700 "${INST_DIR}/data" "${INST_DIR}/data/panels"
+    chown "${INST_USER}:${INST_USER}" "${INST_DIR}/data" "${INST_DIR}/data/panels" 2>/dev/null || true
+    for i in "${!PANEL_NAMES[@]}"; do
+        dir="$(panel_data_fs_dir "${PANEL_NAMES[$i]}")"
+        case "${dir}" in
+            "${INST_DIR}/"*) : ;;
+            *) continue ;; # data_dir بیرون نمونه را نصاب نمی‌سازد/دست نمی‌زند
+        esac
+        mkdir -p "${dir}"
+        chmod 0700 "${dir}"
+        chown "${INST_USER}:${INST_USER}" "${dir}" 2>/dev/null || true
+        # مهاجرت credential قدیمیِ سطح نمونه به پوشهٔ اتصال خودش (کپی،
+        # نه جابه‌جایی؛ اصلش برای برگشت می‌ماند).
+        if [ "${PANEL_NAMES[$i]}" = "${INST_NAME}" ] \
+            && [ -f "${INST_CREDENTIAL_FILE}" ] \
+            && [ ! -f "${dir}/node-credential.json" ]; then
+            cp -f "${INST_CREDENTIAL_FILE}" "${dir}/node-credential.json"
+            chmod 0600 "${dir}/node-credential.json"
+            chown "${INST_USER}:${INST_USER}" "${dir}/node-credential.json" 2>/dev/null || true
+        fi
+    done
+}
+
+write_panel_join_code() { # write_panel_join_code <name> <code>
+    local file dir
+    file="$(panel_join_fs_file "$1")"
+    dir="$(dirname "${file}")"
+    mkdir -p "${dir}"
+    chmod 0700 "${dir}"
+    chown "${INST_USER}:${INST_USER}" "${dir}" 2>/dev/null || true
+    printf '%s\n' "$2" > "${file}.new"
+    chmod 0600 "${file}.new"
+    chown "${INST_USER}:${INST_USER}" "${file}.new" 2>/dev/null || true
+    mv -f "${file}.new" "${file}"
+    chmod 0600 "${file}"
+}
+
+scrub_panel_join_code() { # scrub_panel_join_code <name>
+    local file
+    file="$(panel_join_fs_file "$1")"
+    [ -e "${file}" ] || return 0
+    : > "${file}" 2>/dev/null || rm -f "${file}"
+    chmod 0600 "${file}" 2>/dev/null || true
+}
+
+panel_joined() { # panel_joined <name>: credential جدا در پوشهٔ خودش
+    local dir
+    dir="$(panel_data_fs_dir "$1")"
+    [ -f "${dir}/node-credential.json" ] && return 0
+    [ -f "${dir}/credential.json" ] && return 0
+    # credential قدیمیِ سطح نمونه فقط مال اتصال هم‌نام نمونه است.
+    if [ "$1" = "${INST_NAME}" ] && [ -f "${INST_CREDENTIAL_FILE}" ]; then
+        return 0
+    fi
+    return 1
+}
+
+panel_join_code_stored() { # panel_join_code_stored <name>
+    local file
+    file="$(panel_join_fs_file "$1")"
+    [ -s "${file}" ] && grep -q '[^[:space:]]' "${file}"
+}
+
+status_file_bool() { # status_file_bool <file> <key>
+    [ -f "$1" ] || return 1
+    grep -Eq "\"$2\"[[:space:]]*:[[:space:]]*true" "$1"
+}
+
+# خروجی: active | pending-approval | joining | not-joined (فقط همان اتصال)
+panel_state() { # panel_state <name>
+    local dir
+    dir="$(panel_data_fs_dir "$1")"
+    if panel_joined "$1"; then
+        if status_file_bool "${dir}/status.json" serving; then
+            printf 'active'; return 0
+        fi
+        # status سطح نمونه فقط وقتی یک اتصال هست مال همان اتصال است.
+        if [ "${#PANEL_NAMES[@]}" -le 1 ] && status_file_bool "${INST_STATUS_FILE}" serving; then
+            printf 'active'; return 0
+        fi
+        printf 'pending-approval'; return 0
+    fi
+    if panel_join_code_stored "$1"; then
+        printf 'joining'; return 0
+    fi
+    printf 'not-joined'
+}
+
+# رکورد قدیمیِ بدون پنل/کد جدا (نسخهٔ قبلی نصاب)؛ اتصال واقعی نیست و
+# فقط برای پاک‌سازی/راهنمایی شناخته می‌شود.
+legacy_record_dir() { # legacy_record_dir <name>
+    printf '%s/nodes/%s' "${INST_DIR}" "$1"
+}
+legacy_record_exists() { # legacy_record_exists <name>
+    [ -f "$(legacy_record_dir "$1")/.rmd-node-logical" ]
 }
 
 random_hex() {
@@ -447,19 +707,27 @@ resolve_domain() {
     if [ -n "${DOMAIN}" ]; then DOMAIN_SOURCE="auto"; else DOMAIN_SOURCE="none"; fi
 }
 
-# وضعیت اتصال/تأیید از روی credential و status.json خود نود؛ محتوای
-# credential خوانده/چاپ نمی‌شود، فقط بودنش بررسی می‌شود.
+# وضعیت اتصال/تأیید از روی credential و status.json خود همان اتصال؛
+# محتوای credential خوانده/چاپ نمی‌شود، فقط بودنش بررسی می‌شود.
 node_joined() {
-    [ -f "${INST_CREDENTIAL_FILE}" ]
+    # آیا دست‌کم یک اتصال این نمونه وصل شده است؟
+    local i
+    for i in "${!PANEL_NAMES[@]}"; do
+        panel_joined "${PANEL_NAMES[$i]}" && return 0
+    done
+    [ "${#PANEL_NAMES[@]}" -eq 0 ] && [ -f "${INST_CREDENTIAL_FILE}" ]
 }
 
 join_code_stored() {
+    local i
+    for i in "${!PANEL_NAMES[@]}"; do
+        panel_join_code_stored "${PANEL_NAMES[$i]}" && return 0
+    done
     [ -f "${INST_ENV_FILE}" ] && grep -q '^WPDNS_NODE_JOIN_CODE=.\+' "${INST_ENV_FILE}"
 }
 
-status_json_bool() { # status_json_bool <key>
-    [ -f "${INST_STATUS_FILE}" ] || return 1
-    grep -Eq "\"$1\"[[:space:]]*:[[:space:]]*true" "${INST_STATUS_FILE}"
+status_json_bool() { # status_json_bool <key> (status سطح نمونه)
+    status_file_bool "${INST_STATUS_FILE}" "$1"
 }
 
 status_json_state() {
@@ -467,37 +735,49 @@ status_json_state() {
     sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([a-z-]*\)".*/\1/p' "${INST_STATUS_FILE}" | head -n 1
 }
 
+# بدون آرگومان: وضعیت کلی نمونه. با اسم نود: فقط همان اتصال.
 # خروجی: active | pending-approval | joining | not-joined
-derive_join_state() {
-    if node_joined; then
-        if status_json_bool serving; then
-            printf 'active'
-        else
-            printf 'pending-approval'
-        fi
-    elif join_code_stored; then
-        printf 'joining'
-    else
-        printf 'not-joined'
+derive_join_state() { # derive_join_state [node-name]
+    if [ -n "${1:-}" ]; then
+        panel_state "$1"; return 0
     fi
+    local i st any_pending=0 any_joining=0 any_active=0
+    for i in "${!PANEL_NAMES[@]}"; do
+        st="$(panel_state "${PANEL_NAMES[$i]}")"
+        case "${st}" in
+            active) any_active=1 ;;
+            pending-approval) any_pending=1 ;;
+            joining) any_joining=1 ;;
+        esac
+    done
+    if [ "${any_pending}" = "1" ]; then printf 'pending-approval'; return 0; fi
+    if [ "${any_active}" = "1" ]; then printf 'active'; return 0; fi
+    if [ "${any_joining}" = "1" ]; then printf 'joining'; return 0; fi
+    if [ "${#PANEL_NAMES[@]}" -eq 0 ] && [ -f "${INST_CREDENTIAL_FILE}" ]; then
+        if status_json_bool serving; then printf 'active'; else printf 'pending-approval'; fi
+        return 0
+    fi
+    if join_code_stored; then printf 'joining'; return 0; fi
+    printf 'not-joined'
 }
 
-print_join_state() { # print_join_state <state>
+print_join_state() { # print_join_state <state> [node-name]
+    local node_label="${2:-${TARGET_PANEL_NAME:-${NAME}}}"
     case "$1" in
         active)
-            ok "نود تأیید شده و سرویس کاربر نهایی روی ${BIND_IP} فعال است (DNS 53، HTTP 80، HTTPS/SNI 443)."
+            ok "نود «${node_label}» در پنل خودش تأیید شده و سرویس کاربر نهایی روی ${BIND_IP} فعال است (DNS 53، HTTP 80، HTTPS/SNI 443)."
             ;;
         pending-approval)
-            ok "اتصال outbound برقرار است؛ منتظر تأیید مدیر در پنل بمانید."
-            info "تا تأیید مدیر، سرویس کاربر نهایی فعال نیست. بعد از تأیید، نود خودش روی همین IP سرویس می‌دهد و لازم نیست دوباره نصب کنید."
+            ok "اتصال outbound نود «${node_label}» به پنل خودش برقرار است؛ منتظر تأیید مدیر در پنل همان مشتری بمانید."
+            info "تا تأیید مدیر، سرویس کاربر نهایی این نود فعال نیست. بعد از تأیید، نود خودش روی همین IP سرویس می‌دهد و لازم نیست دوباره نصب کنید."
             ;;
         joining)
-            ok "درخواست اتصال outbound در حال ارسال است؛ منتظر تأیید مدیر در پنل بمانید."
-            info "تا تأیید مدیر، سرویس کاربر نهایی فعال نیست. وضعیت را با status ببینید؛ اگر کد منقضی شده بود، کد تازه بگیرید و join را دوباره اجرا کنید."
+            ok "درخواست اتصال outbound نود «${node_label}» به پنل خودش در حال ارسال است؛ منتظر تأیید مدیر در پنل همان مشتری بمانید."
+            info "تا تأیید مدیر، سرویس کاربر نهایی این نود فعال نیست. وضعیت را با status ببینید؛ اگر کد منقضی شده بود، از پنل همان مشتری کد تازه بگیرید و join را دوباره اجرا کنید."
             ;;
         *)
-            warn "نود هنوز وصل نشده است؛ کد یک‌بارمصرف تازه بگیرید و اجرا کنید: sudo bash install-rmd-node.sh join --name ${NAME}"
-            info "تا اتصال و تأیید مدیر، سرویس کاربر نهایی فعال نیست."
+            warn "نود «${node_label}» هنوز به پنل خودش وصل نشده است؛ از پنل همان مشتری کد یک‌بارمصرف تازه بگیرید و اجرا کنید: sudo bash install-rmd-node.sh join --name ${node_label}"
+            info "تا اتصال و تأیید مدیر در پنل همان مشتری، سرویس کاربر نهایی این نود فعال نیست."
             ;;
     esac
 }
@@ -535,8 +815,10 @@ listener_owner() { # listener_owner <pid> <proc>
             if [ -n "${NAME}" ] && grep -q "rmd-node-${NAME}\.service" "${cgroup_file}" 2>/dev/null; then
                 printf 'own'; return 0
             fi
-            if grep -q 'rmd-node-[a-z0-9-]*\.service' "${cgroup_file}" 2>/dev/null; then
-                printf 'own-other'; return 0
+            local other
+            other="$(sed -n 's/.*rmd-node-\([a-z0-9-]*\)\.service.*/\1/p' "${cgroup_file}" | head -n 1)"
+            if [ -n "${other}" ]; then
+                printf 'own-other:%s' "${other}"; return 0
             fi
         fi
     fi
@@ -562,10 +844,14 @@ check_port() { # check_port <proto> <port> <label>
             own)
                 info "  ${proto}/${port} (${label}): در اختیار همین نمونه است (نصب دوباره/آپدیت)."
                 ;;
-            own-other)
-                CONFLICTS=$((CONFLICTS + 1))
-                CONFLICT_REPORT="${CONFLICT_REPORT}
-  - ${proto}/${port} (${label}) روی ${BIND_IP} در اختیار یک نمونهٔ RMD دیگر روی همین IP است. روی یک IP فقط یک gateway می‌تواند 53/80/443 را بگیرد؛ نود بعدی را به‌صورت نود منطقی زیر همان gateway اضافه کنید: join --gateway <نام-gateway> --name <نام-نود> (بدون کد جدا؛ تأیید در پنل)"
+            own-other:*)
+                if [ -n "${ADD_TO_GATEWAY}" ] && [ "${owner#own-other:}" = "${ADD_TO_GATEWAY}" ]; then
+                    info "  ${proto}/${port} (${label}): در اختیار gateway موجود «${ADD_TO_GATEWAY}» است؛ نود تازه اتصال جدا به همان درگاه مشترک می‌شود و bind جدا نمی‌گیرد."
+                else
+                    CONFLICTS=$((CONFLICTS + 1))
+                    CONFLICT_REPORT="${CONFLICT_REPORT}
+  - ${proto}/${port} (${label}) روی ${BIND_IP} در اختیار نمونهٔ RMD «${owner#own-other:}» روی همین IP است. روی یک IP فقط یک gateway می‌تواند 53/80/443 را بگیرد؛ نود تازه را با install و اسم و آدرس پنل و کد همان مشتری به‌عنوان اتصال جدا به همان gateway اضافه کنید (بدون --mode standalone)، یا IP جدا بدهید."
+                fi
                 ;;
             *)
                 CONFLICTS=$((CONFLICTS + 1))
@@ -591,6 +877,90 @@ scan_instances() {
         iip="$(manifest_get "${manifest}" ip)"
         printf '%s\t%s\t%s\n' "${iname}" "${imode}" "${iip}"
     done
+}
+
+# نمونهٔ RMD روی یک IP (به‌جز نام داده‌شده)؛ خروجی در FOUND_INSTANCE.
+FOUND_INSTANCE=""
+FOUND_INSTANCE_COUNT=0
+find_instance_on_ip() { # find_instance_on_ip <ip> <exclude-name>
+    FOUND_INSTANCE=""; FOUND_INSTANCE_COUNT=0
+    local iname imode iip
+    while IFS="$(printf '\t')" read -r iname imode iip; do
+        [ -n "${iname}" ] || continue
+        [ "${iname}" = "$2" ] && continue
+        if [ "${iip}" = "$1" ]; then
+            FOUND_INSTANCE_COUNT=$((FOUND_INSTANCE_COUNT + 1))
+            [ -n "${FOUND_INSTANCE}" ] || FOUND_INSTANCE="${iname}"
+        fi
+    done <<EOF_FIND_IP
+$(scan_instances)
+EOF_FIND_IP
+    [ "${FOUND_INSTANCE_COUNT}" -ge 1 ]
+}
+
+# اتصال پنل با این اسم در کدام نمونه است؟ خروجی در CONN_GATEWAY و
+# CONN_COUNT. هر اتصال فقط در panels[] نمونهٔ خودش پیدا می‌شود.
+CONN_GATEWAY=""
+CONN_COUNT=0
+find_panel_connection() { # find_panel_connection <node-name>
+    CONN_GATEWAY=""; CONN_COUNT=0
+    local iname imode iip
+    while IFS="$(printf '\t')" read -r iname imode iip; do
+        [ -n "${iname}" ] || continue
+        instance_paths "${iname}"
+        load_panels
+        if panel_index "$1" >/dev/null; then
+            CONN_COUNT=$((CONN_COUNT + 1))
+            [ -n "${CONN_GATEWAY}" ] || CONN_GATEWAY="${iname}"
+        fi
+    done <<EOF_FIND_CONN
+$(scan_instances)
+EOF_FIND_CONN
+    [ "${CONN_COUNT}" -ge 1 ]
+}
+
+LEGACY_GATEWAY=""
+LEGACY_COUNT=0
+find_legacy_record() { # find_legacy_record <node-name>
+    LEGACY_GATEWAY=""; LEGACY_COUNT=0
+    local iname imode iip
+    while IFS="$(printf '\t')" read -r iname imode iip; do
+        [ -n "${iname}" ] || continue
+        instance_paths "${iname}"
+        if legacy_record_exists "$1"; then
+            LEGACY_COUNT=$((LEGACY_COUNT + 1))
+            [ -n "${LEGACY_GATEWAY}" ] || LEGACY_GATEWAY="${iname}"
+        fi
+    done <<EOF_FIND_LEGACY
+$(scan_instances)
+EOF_FIND_LEGACY
+    [ "${LEGACY_COUNT}" -ge 1 ]
+}
+
+# فیلدهای manifest نمونهٔ جاری در متغیرهای سراسری (برای بازنویسی manifest
+# بدون از دست دادن IP/دامنه/سقف‌ها وقتی فقط یک اتصال عوض شده است).
+load_manifest_fields() {
+    MODE="$(manifest_get "${INST_MANIFEST}" mode)"
+    [ "${MODE}" = "gateway" ] || MODE="standalone"
+    if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then MODE="gateway"; fi
+    BIND_IP="$(manifest_get "${INST_MANIFEST}" ip)"
+    IP_SOURCE="$(manifest_get "${INST_MANIFEST}" ip_source)"
+    [ -n "${IP_SOURCE}" ] || IP_SOURCE="existing"
+    PUBLIC_IP="$(manifest_get "${INST_MANIFEST}" public_ip)"
+    [ -n "${PUBLIC_IP}" ] || PUBLIC_IP="${BIND_IP}"
+    DOMAIN="$(manifest_get "${INST_MANIFEST}" domain)"
+    DOMAIN_SOURCE="$(manifest_get "${INST_MANIFEST}" domain_source)"
+    [ -n "${DOMAIN_SOURCE}" ] || DOMAIN_SOURCE="existing"
+    INSTANCE_ID="$(manifest_get "${INST_MANIFEST}" instance_id)"
+    CERT_READY="$(manifest_get "${INST_MANIFEST}" cert_ready)"
+    case "${CERT_READY}" in 0|1) : ;; *) CERT_READY=0 ;; esac
+    if [ "$(manifest_get "${INST_MANIFEST}" extra_ports)" = "disabled" ]; then
+        DISABLE_EXTRA=1
+    fi
+    MEMORY_MAX="$(manifest_get "${INST_MANIFEST}" memory_max)"
+    [ -n "${MEMORY_MAX}" ] || MEMORY_MAX="768M"
+    CPU_QUOTA="$(manifest_get "${INST_MANIFEST}" cpu_quota)"
+    [ -n "${CPU_QUOTA}" ] || CPU_QUOTA="100%"
 }
 
 known_services_report() {
@@ -732,9 +1102,13 @@ ${BIND_IP}
         [ -n "${iname}" ] || continue
         [ "${iname}" = "${NAME}" ] && continue
         if [ "${iip}" = "${BIND_IP}" ]; then
+            if [ -n "${ADD_TO_GATEWAY}" ] && [ "${iname}" = "${ADD_TO_GATEWAY}" ]; then
+                info "gateway موجود «${iname}» روی ${BIND_IP} است؛ نود تازه با پنل و کد خودش اتصال جدا به همان درگاه مشترک می‌شود."
+                continue
+            fi
             CONFLICTS=$((CONFLICTS + 1))
             CONFLICT_REPORT="${CONFLICT_REPORT}
-  - نمونهٔ RMD «${iname}» (حالت ${imode}) از قبل روی IP ${BIND_IP} ثبت شده است. روی یک IP فقط یک gateway/نود مستقل می‌تواند 53/80/443 را بگیرد؛ این نود را منطقی زیر همان gateway اضافه کنید یا IP جدا بدهید."
+  - نمونهٔ RMD «${iname}» (حالت ${imode}) از قبل روی IP ${BIND_IP} ثبت شده است. روی یک IP فقط یک gateway می‌تواند 53/80/443 را بگیرد؛ نود تازه را با install و اسم و آدرس پنل و کد همان مشتری به‌عنوان اتصال جدا به همان gateway اضافه کنید (بدون --mode standalone)، یا IP جدا بدهید."
         fi
     done <<EOF_SCAN
 $(scan_instances)
@@ -786,12 +1160,17 @@ fetch_binary() {
 # ------------------------------------------------------------------------------
 # تولید کانفیگ و unit فقط برای همین نمونه.
 # ------------------------------------------------------------------------------
-# کانفیگ نود (node.json)؛ آدرس پنل در آن هست ولی هیچ credentialی نیست. کد
-# یک‌بارمصرف فقط در env با دسترسی 0600 می‌نشیند و بعد از join پاک می‌شود.
+# کانفیگ نود (node.json): panels[] با یک ورودی برای هر نود/مشتری —
+# name، panel_url همان مشتری، data_dir و join_code_file خودش. هیچ
+# credential یا کد خامی در کانفیگ نیست؛ کد فقط در join_code_file همان
+# اتصال (0600) است و بعد از اتصال پاک می‌شود. panel_url سطح بالا وجود
+# ندارد تا نود دوم به پنل مشتری اول نرود.
 write_node_config() { # write_node_config <path>
     local path="$1"
     local mode="dedicated"
-    [ "${MODE}" = "gateway" ] && mode="gateway"
+    if [ "${MODE}" = "gateway" ] || [ "${#PANEL_NAMES[@]}" -gt 1 ]; then
+        mode="gateway"
+    fi
     local game_tls=5223 game_xmpp=5222 riot_rtm=2099 riot_patch=8393
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         game_tls=-1; game_xmpp=-1; riot_rtm=-1; riot_patch=-1
@@ -809,12 +1188,32 @@ write_node_config() { # write_node_config <path>
     local domain_block=""
     [ -n "${DOMAIN}" ] && domain_block="
   \"domain\": \"${DOMAIN}\","
+    local panels_block i
+    if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
+        panels_block='"panels": [],'
+    else
+        panels_block='"panels": ['
+        for i in "${!PANEL_NAMES[@]}"; do
+            panels_block="${panels_block}
+    {
+      \"name\": \"${PANEL_NAMES[$i]}\",
+      \"panel_url\": \"${PANEL_URLS[$i]}\",
+      \"data_dir\": \"${PANEL_DATA_DIRS[$i]}\",
+      \"join_code_file\": \"${PANEL_JOIN_FILES[$i]}\"
+    }"
+            if [ "${i}" -lt $((${#PANEL_NAMES[@]} - 1)) ]; then
+                panels_block="${panels_block},"
+            fi
+        done
+        panels_block="${panels_block}
+  ],"
+    fi
     cat > "${path}.new" <<EOF
 {
   "instance_id": "${INSTANCE_ID}",
   "mode": "${mode}",
-  "name": "${NAME}",
-  "panel_url": "${PANEL_URL}",
+  "name": "${INST_NAME}",
+  ${panels_block}
   "bind_ip": "${BIND_IP}",
   "public_ip": "${PUBLIC_IP:-${BIND_IP}}",${domain_block}
   "data_dir": "${INST_DIR_REAL}/data",
@@ -850,7 +1249,7 @@ ensure_node_certificate() {
         warn "openssl پیدا نشد؛ کلید/سرتیفیکیت نود ساخته نشد و DoT/DoH خاموش می‌ماند. اتصال با کد و سرویس 53/80/443 بعد از تأیید مدیر کار می‌کند."
         return 0
     fi
-    local cn="${DOMAIN:-${NAME}}"
+    local cn="${DOMAIN:-${INST_NAME}}"
     local san="IP:${BIND_IP}"
     [ -n "${DOMAIN}" ] && san="${san},DNS:${DOMAIN}"
     local tmp_key="${INST_CERT_FILE}.key.new" tmp_cert="${INST_CERT_FILE}.new"
@@ -1053,29 +1452,23 @@ EOF
     mv -f "${INST_MANIFEST}.new" "${INST_MANIFEST}"
 }
 
-# env فقط برای رساندن کد یک‌بارمصرف به باینری است (0600، مالک root؛ systemd
-# آن را قبل از اجرای سرویس با کاربر نمونه می‌خواند). بعد از join موفق، کد
-# از env پاک می‌شود و credential بلندمدت را خود نود در data نگه می‌دارد.
+# env نمونه دیگر کد اتصال نگه نمی‌دارد: کد هر مشتری فقط در
+# join_code_file همان اتصال است. env فقط برای سازگاری unit می‌ماند و کد
+# قدیمیِ مانده در آن، هنگام مهاجرت به join-code همان اتصال منتقل و از
+# env پاک می‌شود تا یک کد دوبار مصرف نشود.
 ensure_env_file() {
     mkdir -p "${INST_ETC}"
     chmod 0750 "${INST_ETC}"
     if [ ! -f "${INST_ENV_FILE}" ]; then
-        printf '# RMD node environment; join code is removed after a successful join.\n' > "${INST_ENV_FILE}"
+        printf '# RMD node environment; join codes live in each panel join_code_file.\n' > "${INST_ENV_FILE}"
     fi
     chmod 0600 "${INST_ENV_FILE}"
     chown root:root "${INST_ENV_FILE}" 2>/dev/null || true
 }
 
-write_join_code_env() {
-    ensure_env_file
-    local tmp="${INST_ENV_FILE}.new"
-    grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY)=' \
-        "${INST_ENV_FILE}" > "${tmp}" || true
-    printf 'WPDNS_NODE_JOIN_CODE=%s\n' "${JOIN_CODE}" >> "${tmp}"
-    chmod 0600 "${tmp}"
-    chown root:root "${tmp}" 2>/dev/null || true
-    mv -f "${tmp}" "${INST_ENV_FILE}"
-    chmod 0600 "${INST_ENV_FILE}"
+legacy_env_join_code() {
+    [ -f "${INST_ENV_FILE}" ] || return 0
+    sed -n 's/^WPDNS_NODE_JOIN_CODE=//p' "${INST_ENV_FILE}" | head -n 1 | tr -d '[:space:]'
 }
 
 scrub_join_code_env() {
@@ -1084,7 +1477,7 @@ scrub_join_code_env() {
     grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY)=' \
         "${INST_ENV_FILE}" > "${tmp}" || true
     if [ ! -s "${tmp}" ]; then
-        printf '# RMD node environment; join code removed after join.\n' > "${tmp}"
+        printf '# RMD node environment; join codes live in each panel join_code_file.\n' > "${tmp}"
     fi
     chmod 0600 "${tmp}"
     chown root:root "${tmp}" 2>/dev/null || true
@@ -1092,13 +1485,20 @@ scrub_join_code_env() {
     chmod 0600 "${INST_ENV_FILE}"
 }
 
-# بعد از شروع سرویس، مدت کوتاهی منتظر credential می‌مانیم تا کد مصرف‌شده
-# از env پاک شود. نبودنش یعنی اتصال هنوز کامل نشده؛ کد برای تلاش دوبارهٔ
-# همان نمونه می‌ماند و خروجی همچنان pending approval است.
-wait_for_join() {
-    local waited=0
+# بعد از شروع سرویس، مدت کوتاهی منتظر credential همان اتصال می‌مانیم تا
+# کد مصرف‌شده از join-code خودش پاک شود. نبودنش یعنی اتصال هنوز کامل
+# نشده؛ کد برای تلاش دوبارهٔ همان اتصال می‌ماند و خروجی همچنان pending
+# approval است. اتصال‌های دیگر در این انتظار دست نمی‌خورند.
+wait_for_join() { # wait_for_join [node-name]
+    local waited=0 target="${1:-${TARGET_PANEL_NAME}}"
     while :; do
-        if node_joined; then
+        if [ -n "${target}" ] && panel_joined "${target}"; then
+            scrub_panel_join_code "${target}"
+            scrub_join_code_env
+            JOIN_STATE="$(derive_join_state)"
+            return 0
+        fi
+        if [ -z "${target}" ] && node_joined; then
             scrub_join_code_env
             JOIN_STATE="$(derive_join_state)"
             return 0
@@ -1140,7 +1540,7 @@ check_foreign_collision() {
     if [ -f "${INST_MANIFEST}" ]; then
         local mname
         mname="$(manifest_get "${INST_MANIFEST}" name)"
-        [ "${mname}" = "${NAME}" ] || die "manifest موجود در ${INST_DIR_REAL} متعلق به نمونهٔ دیگری است؛ چیزی دست نخورد."
+        [ "${mname}" = "${INST_NAME}" ] || die "manifest موجود در ${INST_DIR_REAL} متعلق به نمونهٔ دیگری است؛ چیزی دست نخورد."
         EXISTING=1
         return 0
     fi
@@ -1153,7 +1553,7 @@ check_foreign_collision() {
 }
 
 rollback_fresh() {
-    warn "برگشت نصب تازه: فقط فایل‌ها و سرویس همین نمونه («${NAME}») پاک می‌شود."
+    warn "برگشت نصب تازه: فقط فایل‌ها و سرویس همین نمونه («${INST_NAME}») پاک می‌شود."
     systemctl stop "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
     systemctl disable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
     systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
@@ -1189,6 +1589,21 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         cp -f "${backup_dir}/node.env" "${INST_ENV_FILE}"
         chmod 0600 "${INST_ENV_FILE}"
     fi
+    # کد اتصال هدف: اگر قبل از آپدیت فایلش بود برگردد، وگرنه فایل تازهٔ
+    # این تلاش پاک شود تا کد مصرف‌نشده/اشتباه برای اتصال دیگری نماند.
+    if [ -n "${backup_dir}" ] && [ -n "${TARGET_PANEL_NAME}" ]; then
+        load_panels
+        local join_file
+        join_file="$(panel_join_fs_file "${TARGET_PANEL_NAME}")"
+        if [ -f "${backup_dir}/panel-join-code" ]; then
+            mkdir -p "$(dirname "${join_file}")"
+            cp -f "${backup_dir}/panel-join-code" "${join_file}"
+            chmod 0600 "${join_file}"
+            chown "${INST_USER}:${INST_USER}" "${join_file}" 2>/dev/null || true
+        elif [ -f "${backup_dir}/panel-join-code.absent" ]; then
+            rm -f "${join_file}"
+        fi
+    fi
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
@@ -1212,6 +1627,154 @@ prompt_node_name() {
     valid_name "${NAME}" || die "نام نود معتبر نیست: «${NAME}» (حروف کوچک انگلیسی، عدد و خط تیره، شروع با حرف، حداکثر ۲۰ نویسه)."
 }
 
+# افزودن/وصل‌کردن یک اتصال جدا روی نمونهٔ موجود (gateway یا نمونهٔ
+# هم‌IP): اسم نود، آدرس پنل همان مشتری و کد همان مشتری گرفته می‌شود و
+# ورودی تازه به panels[] اضافه می‌شود. پنل/کد/کلید اتصال‌های دیگر
+# خوانده یا عوض نمی‌شود؛ فقط پروسهٔ درگاه مشترک restart می‌شود تا
+# اتصال تازه بالا بیاید و اگر بالا نیامد کانفیگ قبلی برمی‌گردد.
+migrate_legacy_env_code() {
+    local legacy_code
+    legacy_code="$(legacy_env_join_code)"
+    [ -n "${legacy_code}" ] || return 0
+    if panel_index "${INST_NAME}" >/dev/null \
+        && ! panel_joined "${INST_NAME}" \
+        && ! panel_join_code_stored "${INST_NAME}"; then
+        write_panel_join_code "${INST_NAME}" "${legacy_code}"
+    fi
+    scrub_join_code_env
+}
+
+add_or_join_connection() { # add_or_join_connection <instance> <node-name>
+    local gateway_name="$1" node_name="$2"
+    valid_name "${gateway_name}" || die "نام gateway معتبر نیست."
+    valid_name "${node_name}" || die "نام نود معتبر نیست."
+    instance_paths "${gateway_name}"
+    [ -f "${INST_MANIFEST}" ] && [ -f "${INST_CONFIG}" ] \
+        || die "gateway با نام «${gateway_name}» پیدا نشد؛ اول نود اول را روی این سرور نصب کنید: sudo bash install-rmd-node.sh install --mode gateway"
+    [ -x "${INST_DIR}/bin/rmd-node" ] && [ -f "${INST_UNIT_FILE}" ] \
+        || die "باینری/سرویس gateway «${gateway_name}» کامل نیست؛ اول update همان نمونه را اجرا کنید. چیزی تغییر نکرد و کد مصرف نشد."
+    load_panels
+    load_manifest_fields
+    TARGET_PANEL_NAME="${node_name}"
+    local entry_exists=0 existing_url=""
+    if panel_index "${node_name}" >/dev/null; then
+        entry_exists=1
+        existing_url="$(panel_url_of "${node_name}")"
+    fi
+
+    if [ "${DRY_RUN}" = "1" ]; then
+        if [ "${entry_exists}" = "1" ]; then
+            ok "dry-run: اتصال «${node_name}» از قبل روی gateway «${gateway_name}» هست (پنل خودش: ${existing_url})."
+        else
+            ok "dry-run: نود تازهٔ «${node_name}» به‌عنوان اتصال جدا به gateway «${gateway_name}» روی ${BIND_IP} اضافه می‌شود."
+            info "در نصب واقعی اسم نود، آدرس پنل همان مشتری و کد همان مشتری پرسیده می‌شود؛ درگاه فقط پورت‌های مشترک 53/80/443 را شریک می‌کند."
+        fi
+        info "هیچ فایل یا سرویسی تغییر نکرد و کد یک‌بارمصرف پرسیده/مصرف نشد."
+        return 0
+    fi
+
+    if [ "${entry_exists}" = "1" ]; then
+        if [ "${PANEL_URL_GIVEN}" = "1" ]; then
+            read_panel_url 1
+            if [ "${PANEL_URL}" != "${existing_url}" ]; then
+                die "نود «${node_name}» از قبل به پنل خودش (${existing_url}) ثبت شده است و با این دستور به پنل دیگری منتقل نمی‌شود. چیزی تغییر نکرد و کد مصرف نشد؛ برای مشتری دیگر اسم نود تازه بدهید."
+            fi
+        fi
+        PANEL_URL="${existing_url}"
+        if panel_joined "${node_name}"; then
+            if [ -n "${JOIN_CODE}" ] || [ -n "${JOIN_CODE_FILE}" ]; then
+                warn "نود «${node_name}» قبلاً به پنل خودش وصل شده است؛ کد داده‌شده ذخیره یا مصرف نمی‌شود."
+                JOIN_CODE=""; JOIN_CODE_FILE=""
+            fi
+            info "نود «${node_name}» روی gateway «${gateway_name}» | پنل خودش: ${existing_url} | درگاه فقط پورت‌های مشترک 53/80/443 است."
+            print_join_state "$(panel_state "${node_name}")" "${node_name}"
+            return 0
+        fi
+        # پنل این اتصال از قبل ثبت است؛ فقط کد خودش پرسیده می‌شود.
+        JOIN_PANEL_KNOWN=1
+        read_join_code 1
+        JOIN_PANEL_KNOWN=0
+    else
+        # نود تازه: پنل و کد همان مشتری اجباری است و از مشتری قبلی
+        # برداشته نمی‌شود.
+        read_new_connection_inputs 1
+        add_panel_entry "${node_name}" "${PANEL_URL}"
+    fi
+
+    # بکاپ فقط کانفیگ/manifest/env همین نمونه و join-code همین اتصال.
+    mkdir -p "${INST_DIR}/backups"
+    chmod 0700 "${INST_DIR}/backups"
+    chown root:root "${INST_DIR}/backups" 2>/dev/null || true
+    local backup_dir="${INST_DIR}/backups/pre-connection-${node_name}-$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir -p "${backup_dir}"
+    chmod 0700 "${backup_dir}"
+    cp -f "${INST_CONFIG}" "${backup_dir}/node.json"; chmod 0600 "${backup_dir}/node.json"
+    cp -f "${INST_MANIFEST}" "${backup_dir}/manifest.prev"
+    if [ -f "${INST_ENV_FILE}" ]; then
+        cp -f "${INST_ENV_FILE}" "${backup_dir}/node.env"; chmod 0600 "${backup_dir}/node.env"
+    fi
+    local join_file
+    join_file="$(panel_join_fs_file "${node_name}")"
+    if [ -f "${join_file}" ]; then
+        cp -f "${join_file}" "${backup_dir}/panel-join-code"; chmod 0600 "${backup_dir}/panel-join-code"
+    else
+        : > "${backup_dir}/panel-join-code.absent"
+    fi
+    local was_active=0
+    systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
+
+    ensure_panel_dirs
+    migrate_legacy_env_code
+    write_panel_join_code "${node_name}" "${JOIN_CODE}"
+    JOIN_CODE=""
+    if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then MODE="gateway"; fi
+    write_node_config "${INST_CONFIG}"
+    JOIN_STATE="$(derive_join_state)"
+    write_manifest
+    ensure_env_file
+    scrub_join_code_env
+
+    systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
+    if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
+        warn "اتصال تازه بالا نیامد؛ کانفیگ قبلی gateway برمی‌گردد تا نودهای دیگر آسیب نبینند…"
+        restore_existing_backup "${backup_dir}"
+        if [ "${entry_exists}" != "1" ]; then
+            rm -rf "$(panel_data_fs_dir "${node_name}")"
+        fi
+        load_panels
+        if [ "${was_active}" = "1" ]; then
+            systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
+            service_stays_up || true
+        else
+            systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+        fi
+        die "افزودن نود «${node_name}» ناموفق بود و gateway به کانفیگ قبلی برگشت؛ اتصال‌های دیگر حفظ شدند. لاگ: bash install-rmd-node.sh logs --gateway ${gateway_name} --name ${node_name}"
+    fi
+    wait_for_join "${node_name}"
+    JOIN_STATE="$(derive_join_state)"
+    write_manifest
+
+    # رکورد قدیمیِ هم‌نام (بدون پنل/کد جدا) حالا اتصال واقعی شده است.
+    if legacy_record_exists "${node_name}"; then
+        rm -f "$(legacy_record_dir "${node_name}")/.rmd-node-logical" \
+              "$(legacy_record_dir "${node_name}")/node.env"
+        rmdir "$(legacy_record_dir "${node_name}")" 2>/dev/null || true
+    fi
+
+    echo
+    if [ "${entry_exists}" = "1" ]; then
+        ok "نود «${node_name}» با کد خودش به پنل خودش وصل شد."
+    else
+        ok "نود تازهٔ «${node_name}» به‌عنوان اتصال جدا به gateway «${gateway_name}» اضافه شد."
+    fi
+    info "  پنل این نود: ${PANEL_URL} | IP/پورت مشترک درگاه: ${BIND_IP} — DNS 53 (UDP/TCP)، HTTP 80، HTTPS/SNI 443"
+    info "  هر مشتری پنل، کد و کلید/credential جدا دارد؛ درگاه فقط پورت‌های مشترک را شریک می‌کند و این نود به پنل مشتری دیگری نرفت."
+    info "  دادهٔ این اتصال: $(panel_canonical_data_dir "${node_name}")"
+    print_join_state "$(panel_state "${node_name}")" "${node_name}"
+    info "  وضعیت این نود: bash install-rmd-node.sh status --gateway ${gateway_name} --name ${node_name}"
+    info "  مصرف نودها: bash install-rmd-node.sh usage (لیست شماره‌دار می‌آید و شماره را انتخاب می‌کنید)"
+}
+
 cmd_install() {
     require_root
     valid_name "${NAME}" || die "نام نمونه معتبر نیست: فقط حروف کوچک انگلیسی، عدد و خط تیره، شروع با حرف، حداکثر ۲۰ نویسه (مثل node1)."
@@ -1228,8 +1791,55 @@ cmd_install() {
     case "${MEMORY_MAX}" in *[!0-9KMG]*|"") die "سقف حافظه معتبر نیست؛ مثل 768M یا 1G بدهید." ;; esac
     case "${CPU_QUOTA}" in *[!0-9%]*|"") die "سقف CPU معتبر نیست؛ مثل 100% بدهید." ;; esac
 
+    # نصب نود تازه روی سروری که از قبل gateway/نمونه روی همان IP دارد:
+    # اتصال جدا به همان درگاه مشترک اضافه می‌شود و اسم، آدرس پنل و کد
+    # همان مشتری پرسیده می‌شود. standalone صریح روی همان IP تعارض است.
+    if [ -n "${GATEWAY}" ]; then
+        if [ "${MODE_GIVEN}" = "1" ] && [ "${MODE}" = "standalone" ]; then
+            die "--gateway با --mode standalone نمی‌شود؛ نود تازه روی gateway اتصال جدا با پنل و کد خودش است. چیزی تغییر نکرد و کد مصرف نشد."
+        fi
+        add_or_join_connection "${GATEWAY}" "${NAME}"
+        return 0
+    fi
     instance_paths "${NAME}"
+    if [ ! -f "${INST_MANIFEST}" ]; then
+        if [ -e "${INST_DIR}" ] || [ -e "${INST_UNIT_FILE}" ] || [ -e "${INST_ETC}" ]; then
+            check_foreign_collision
+        fi
+        if find_panel_connection "${NAME}"; then
+            if [ "${CONN_COUNT}" -gt 1 ]; then
+                die "نود «${NAME}» روی چند gateway هست؛ gateway را مشخص کنید: install --gateway <نام-gateway> --name ${NAME}. چیزی تغییر نکرد و کد مصرف نشد."
+            fi
+            local conn_gateway="${CONN_GATEWAY}" conn_ip
+            instance_paths "${conn_gateway}"
+            conn_ip="$(manifest_get "${INST_MANIFEST}" ip)"
+            if [ -n "${BIND_IP}" ] && [ "${BIND_IP}" != "${conn_ip}" ]; then
+                die "نود «${NAME}» روی gateway «${conn_gateway}» با IP ${conn_ip} است، نه ${BIND_IP}. چیزی تغییر نکرد و کد مصرف نشد."
+            fi
+            add_or_join_connection "${conn_gateway}" "${NAME}"
+            return 0
+        fi
+        local probe_ip="${BIND_IP}"
+        if [ -z "${probe_ip}" ]; then
+            resolve_bind_ip
+            probe_ip="${BIND_IP}"
+        fi
+        if find_instance_on_ip "${probe_ip}" "${NAME}"; then
+            if [ "${FOUND_INSTANCE_COUNT}" -gt 1 ]; then
+                die "روی IP ${probe_ip} چند نمونهٔ RMD ثبت شده است؛ gateway را مشخص کنید: install --gateway <نام-gateway> --name ${NAME}. چیزی تغییر نکرد و کد مصرف نشد."
+            fi
+            if ! { [ "${MODE_GIVEN}" = "1" ] && [ "${MODE}" = "standalone" ]; }; then
+                ADD_TO_GATEWAY="${FOUND_INSTANCE}"
+                add_or_join_connection "${FOUND_INSTANCE}" "${NAME}"
+                return 0
+            fi
+        fi
+        instance_paths "${NAME}"
+        reset_panels
+    fi
     check_foreign_collision
+    load_panels
+    TARGET_PANEL_NAME="${NAME}"
 
     # مقادیر نمونهٔ موجود حفظ می‌شود تا نصب دوباره idempotent باشد و هویت،
     # IP، دامنه، credential، داده و سرتیفیکیت نود بی‌دلیل عوض نشود.
@@ -1260,13 +1870,21 @@ cmd_install() {
         if [ "${CPU_GIVEN}" != "1" ] && [ -n "$(manifest_get "${INST_MANIFEST}" cpu_quota)" ]; then
             CPU_QUOTA="$(manifest_get "${INST_MANIFEST}" cpu_quota)"
         fi
-        if [ "${old_mode}" = "gateway" ] && [ "${MODE}" = "standalone" ]; then
-            if [ -d "${INST_DIR}/nodes" ] && [ -n "$(ls -A "${INST_DIR}/nodes" 2>/dev/null)" ]; then
-                die "این نمونه gateway است و نود منطقی زیرش ثبت شده؛ تبدیل به standalone بدون حذف آن نودها ممکن نیست. چیزی تغییر نکرد و کد مصرف نشد."
-            fi
+        if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then
+            MODE="gateway"
         fi
-        if node_joined && [ -n "${old_mode}" ] && [ "${old_mode}" != "${MODE}" ]; then
-            die "این نود قبلاً وصل شده و حالت آن (${old_mode}) را نمی‌شود با install عوض کرد؛ چیزی تغییر نکرد و کد مصرف نشد."
+        if [ "${old_mode}" = "gateway" ] && [ "${MODE}" = "standalone" ] \
+            && { [ "${#PANEL_NAMES[@]}" -gt 1 ] \
+                 || { [ -d "${INST_DIR}/nodes" ] && [ -n "$(ls -A "${INST_DIR}/nodes" 2>/dev/null)" ]; }; }; then
+            die "این gateway چند اتصال جدا دارد؛ تبدیل به standalone بدون حذف اتصال‌های دیگر ممکن نیست. چیزی تغییر نکرد و کد مصرف نشد."
+        fi
+        # standalone -> gateway ارتقای همان نمونه است (پورت‌ها همان‌اند و
+        # اتصال اول با پنل/کد/کلید خودش می‌ماند)؛ برعکس فقط با یک اتصال.
+        if [ "${PANEL_URL_GIVEN}" = "1" ] && panel_index "${NAME}" >/dev/null; then
+            read_panel_url 1
+            if [ "${PANEL_URL}" != "$(panel_url_of "${NAME}")" ]; then
+                die "نود «${NAME}» از قبل به پنل خودش ($(panel_url_of "${NAME}")) ثبت شده است و با install به پنل دیگری منتقل نمی‌شود. چیزی تغییر نکرد و کد مصرف نشد؛ برای مشتری دیگر اسم نود تازه بدهید."
+            fi
         fi
     fi
     if [ -z "${INSTANCE_ID}" ] && [ -f "${INST_CONFIG}" ]; then
@@ -1274,7 +1892,8 @@ cmd_install() {
     fi
     [ -n "${INSTANCE_ID}" ] || INSTANCE_ID="node-${NAME}-$(random_hex 8)"
 
-    resolve_bind_ip
+    [ -n "${BIND_IP}" ] || resolve_bind_ip
+    [ -n "${IP_SOURCE}" ] || IP_SOURCE="manual"
     resolve_domain
     if [ -z "${PUBLIC_IP}" ]; then
         PUBLIC_IP="${BIND_IP}"
@@ -1289,24 +1908,34 @@ cmd_install() {
     if [ "${DRY_RUN}" = "1" ]; then
         ok "dry-run تمام شد: نمونهٔ «${NAME}» (${MODE}) روی ${BIND_IP} قابل نصب است."
         info "هیچ فایل یا سرویسی تغییر نکرد و کد یک‌بارمصرف پرسیده/مصرف نشد."
-        info "برای نصب واقعی: sudo bash install-rmd-node.sh install --mode ${MODE} (اسم نود و کد پرسیده می‌شود)"
+        info "برای نصب واقعی: sudo bash install-rmd-node.sh install --mode ${MODE} (اسم نود، آدرس پنل همان مشتری و کد همان مشتری پرسیده می‌شود)"
         return 0
     fi
 
     # دانلود و بررسی checksum قبل از هر تغییری روی سرور.
     fetch_binary
 
-    # کد فقط بعد از preflight موفق خوانده می‌شود. نود وصل‌شده کد تازه
-    # نمی‌خواهد و کد اضافه ذخیره/مصرف نمی‌شود.
+    # پنل و کد فقط بعد از preflight موفق خوانده می‌شود. اتصال وصل‌شده کد
+    # تازه نمی‌خواهد و کد اضافه ذخیره/مصرف نمی‌شود؛ اتصال‌های دیگر هم
+    # در نصب دوباره دست نمی‌خورند.
     local have_code=0
-    if node_joined; then
+    if panel_index "${NAME}" >/dev/null && panel_joined "${NAME}"; then
         if [ -n "${JOIN_CODE}" ] || [ -n "${JOIN_CODE_FILE}" ]; then
-            warn "این نود قبلاً وصل شده است؛ کد داده‌شده ذخیره یا مصرف نمی‌شود."
+            warn "نود «${NAME}» قبلاً به پنل خودش وصل شده است؛ کد داده‌شده ذخیره یا مصرف نمی‌شود."
         fi
         JOIN_CODE=""; JOIN_CODE_FILE=""
-        read_panel_url 0
-    else
+        PANEL_URL="$(panel_url_of "${NAME}")"
+    elif panel_index "${NAME}" >/dev/null; then
+        PANEL_URL="$(panel_url_of "${NAME}")"
+        JOIN_PANEL_KNOWN=1
         read_join_code 0
+        JOIN_PANEL_KNOWN=0
+        [ -n "${JOIN_CODE}" ] && have_code=1
+    else
+        read_new_connection_inputs 0
+        if [ -n "${PANEL_URL}" ]; then
+            add_panel_entry "${NAME}" "${PANEL_URL}"
+        fi
         [ -n "${JOIN_CODE}" ] && have_code=1
     fi
 
@@ -1321,10 +1950,6 @@ cmd_install() {
 
     mkdir -p "${INST_DIR}/bin" "${INST_DIR}/data" "${INST_DIR}/certs" \
         "${INST_DIR}/logs" "${INST_DIR}/run" "${INST_DIR}/backups"
-    if [ "${MODE}" = "gateway" ]; then
-        mkdir -p "${INST_DIR}/nodes"
-        chmod 0700 "${INST_DIR}/nodes"
-    fi
     chmod 0750 "${INST_DIR}" "${INST_DIR}/bin" "${INST_DIR}/logs"
     chmod 0700 "${INST_DIR}/data" "${INST_DIR}/certs" "${INST_DIR}/run" "${INST_DIR}/backups"
     chown "${INST_USER}:${INST_USER}" "${INST_DIR}" "${INST_DIR}/data" \
@@ -1352,6 +1977,14 @@ cmd_install() {
             cp -f "${INST_ENV_FILE}" "${backup_dir}/node.env"
             chmod 0600 "${backup_dir}/node.env"
         fi
+        local target_join_file
+        target_join_file="$(panel_join_fs_file "${NAME}")"
+        if [ -f "${target_join_file}" ]; then
+            cp -f "${target_join_file}" "${backup_dir}/panel-join-code"
+            chmod 0600 "${backup_dir}/panel-join-code"
+        else
+            : > "${backup_dir}/panel-join-code.absent"
+        fi
         ok "بکاپ قبل از آپدیت گرفته شد: ${INST_DIR_REAL}/backups/ (محلی؛ ارسالش نکنید)"
         # فقط ۳ بکاپ آخر همین نمونه نگه داشته می‌شود.
         # shellcheck disable=SC2012
@@ -1370,16 +2003,17 @@ cmd_install() {
         rollback_fresh
         die "ساخت سرتیفیکیت ناموفق بود و نصب تازه فقط با پاک‌کردن فایل‌های خودش برگشت؛ سرویس‌های دیگر دست‌نخورده ماندند."
     fi
+    ensure_panel_dirs
     write_node_config "${INST_CONFIG}"
-    ok "کانفیگ نود ساخته شد (bind دقیق روی ${BIND_IP}؛ دامنه: ${DOMAIN:-ندارد})."
+    ok "کانفیگ نود ساخته شد (bind دقیق روی ${BIND_IP}؛ دامنه: ${DOMAIN:-ندارد}؛ اتصال‌ها: ${#PANEL_NAMES[@]})."
 
     ensure_env_file
+    migrate_legacy_env_code
     if [ "${have_code}" = "1" ]; then
-        write_join_code_env
+        write_panel_join_code "${NAME}" "${JOIN_CODE}"
         JOIN_CODE=""
-    elif node_joined; then
-        scrub_join_code_env
     fi
+    scrub_join_code_env
     JOIN_STATE="$(derive_join_state)"
     write_manifest
 
@@ -1416,13 +2050,13 @@ cmd_install() {
             rollback_fresh
             die "سرویس نمونه شروع نشد و نصب تازه به‌طور کامل برگشت (فقط فایل‌های همین نمونه پاک شد؛ سرویس‌های دیگر دست‌نخورده ماندند). علت معمول: پورت در لحظهٔ شروع گرفته شده یا کد/اتصال outbound. preflight را دوباره اجرا کنید."
         fi
-        wait_for_join
+        wait_for_join "${NAME}"
         write_manifest
     else
         # بدون کد و بدون credential، سرویس را روشن نمی‌کنیم تا کرش‌لوپ
         # نسازد و سرویس کاربر نهایی هم فعال نشود.
         systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
-        JOIN_STATE="not-joined"
+        JOIN_STATE="$(derive_join_state)"
         write_manifest
     fi
 
@@ -1438,13 +2072,18 @@ cmd_install() {
     fi
     info "  پوشه: ${INST_DIR_REAL} | سرویس: ${INST_UNIT} | کاربر: ${INST_USER}"
     info "  سقف منابع: حافظه ${MEMORY_MAX}، CPU ${CPU_QUOTA}"
-    if [ "${MODE}" = "gateway" ]; then
-        info "  نودهای منطقی زیر این gateway کد و bind جدا ندارند؛ در پنل زیر همین gateway تأیید می‌شوند:"
-        info "    sudo bash install-rmd-node.sh join --gateway ${NAME} --name <نام-نود>"
+    local pi
+    for pi in "${!PANEL_NAMES[@]}"; do
+        info "  اتصال «${PANEL_NAMES[$pi]}» | پنل خودش: ${PANEL_URLS[$pi]} | وضعیت: $(panel_state "${PANEL_NAMES[$pi]}")"
+    done
+    info "  نود تازه روی همین سرور: sudo bash install-rmd-node.sh install (اسم نود، آدرس پنل همان مشتری و کد همان مشتری پرسیده می‌شود و اتصال جدا به همین درگاه مشترک اضافه می‌شود؛ درگاه فقط پورت‌های مشترک را شریک می‌کند)"
+    if panel_index "${NAME}" >/dev/null; then
+        print_join_state "$(panel_state "${NAME}")" "${NAME}"
+    else
+        print_join_state "${JOIN_STATE}" "${NAME}"
     fi
-    print_join_state "${JOIN_STATE}"
     info "  در فایروال خودتان فقط روی IP ${BIND_IP} پورت‌های 53 (UDP/TCP) و 80 و 443 را باز کنید؛ نصب‌کننده فایروال را دست نزد و پورت مدیریتی ورودی وجود ندارد."
-    info "  وضعیت: bash install-rmd-node.sh status --name ${NAME} | لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+    info "  وضعیت: bash install-rmd-node.sh status --name ${NAME} | مصرف: bash install-rmd-node.sh usage (لیست شماره‌دار) | لاگ: bash install-rmd-node.sh logs --name ${NAME}"
     info "  سرویس‌های دیگر این سرور دست‌نخورده ماندند."
 }
 
@@ -1493,9 +2132,31 @@ apply_staged_update() {
     die "آپدیت برگشت ولی سرویس هنوز سالم نیست؛ لاگ را ببینید: bash install-rmd-node.sh logs --name ${NAME}"
 }
 
+# restart/update پروسهٔ درگاه مشترک است؛ اسم اتصال هم پذیرفته می‌شود و
+# به نمونهٔ gateway خودش می‌رسد، ولی اتصال‌ها و پنل‌ها عوض نمی‌شوند.
+resolve_process_instance() {
+    if [ -n "${GATEWAY}" ]; then
+        valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
+        info "نود «${NAME}» روی gateway «${GATEWAY}» است؛ فقط پروسهٔ درگاه مشترک restart/update می‌شود و پنل و کد و کلید هر اتصال جدا می‌ماند."
+        NAME="${GATEWAY}"
+        GATEWAY=""
+        return 0
+    fi
+    instance_paths "${NAME}"
+    [ -f "${INST_MANIFEST}" ] && return 0
+    if find_panel_connection "${NAME}"; then
+        if [ "${CONN_COUNT}" -gt 1 ]; then
+            die "نود «${NAME}» روی چند gateway هست؛ gateway را با --gateway مشخص کنید."
+        fi
+        info "نود «${NAME}» روی gateway «${CONN_GATEWAY}» است؛ فقط پروسهٔ درگاه مشترک restart/update می‌شود و پنل و کد و کلید هر اتصال جدا می‌ماند."
+        NAME="${CONN_GATEWAY}"
+    fi
+}
+
 cmd_restart() {
     require_root
     valid_name "${NAME}" || die "نام نمونه معتبر نیست."
+    resolve_process_instance
     instance_paths "${NAME}"
     [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد."
     if staged_update_ready; then
@@ -1511,6 +2172,7 @@ cmd_restart() {
 cmd_update() {
     require_root
     valid_name "${NAME}" || die "نام نمونه معتبر نیست."
+    resolve_process_instance
     instance_paths "${NAME}"
     [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد؛ اول install کنید."
     MODE="$(manifest_get "${INST_MANIFEST}" mode)"
@@ -1519,7 +2181,7 @@ cmd_update() {
     IP_SOURCE="existing"
     PUBLIC_IP="$(manifest_get "${INST_MANIFEST}" public_ip)"
     DOMAIN="$(manifest_get "${INST_MANIFEST}" domain)"
-    info "آپدیت نمونهٔ «${NAME}» (حالت ${MODE}، IP ${BIND_IP})؛ فقط همین نمونه لمس می‌شود و کد تازه لازم نیست."
+    info "آپدیت نمونهٔ «${NAME}» (حالت ${MODE}، IP ${BIND_IP})؛ فقط همین نمونه لمس می‌شود، همهٔ اتصال‌ها با پنل و کد و کلید خودشان حفظ می‌شوند و کد تازه لازم نیست."
     if staged_update_ready; then
         apply_staged_update
         return 0
@@ -1528,39 +2190,42 @@ cmd_update() {
 }
 
 # ------------------------------------------------------------------------------
-# join: اتصال outbound با کد یک‌بارمصرف کوتاه‌عمر. کد فقط در env همان نمونه
-# (0600) می‌نشیند، بعد از join موفق پاک می‌شود و هیچ‌جا چاپ نمی‌شود. نود
-# منطقی کد جدا ندارد و زیر gateway در پنل تأیید می‌شود.
+# join: اتصال outbound با کد یک‌بارمصرف کوتاه‌عمر همان مشتری. کد فقط در
+# join_code_file همان اتصال (0600) می‌نشیند، بعد از join موفق پاک می‌شود
+# و هیچ‌جا چاپ نمی‌شود.
 # ------------------------------------------------------------------------------
-# آدرس پنل: اعتبارسنجی https و پرسش تعاملی. در آپدیت درجا، آدرس قبلی از
-# کانفیگ موجود خوانده می‌شود تا دوباره پرسیده نشود.
+# آدرس پنل همان مشتری: اعتبارسنجی https و پرسش تعاملی. آدرس از کانفیگ
+# نمونه یا پنل مشتری قبلی برداشته نمی‌شود تا نود دوم به پنل مشتری اول
+# نرود؛ فقط اتصال موجودِ خودش پنل ثبت‌شده‌اش را دارد.
 read_panel_url() { # read_panel_url <required:0/1>
     local required="${1:-1}"
     PANEL_URL="$(printf '%s' "${PANEL_URL}" | tr -d '[:space:]')"
     PANEL_URL="${PANEL_URL%/}"
-    if [ -z "${PANEL_URL}" ] && [ -n "${INST_CONFIG:-}" ] && [ -f "${INST_CONFIG}" ]; then
-        PANEL_URL="$(sed -n 's/.*"panel_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${INST_CONFIG}" | head -n 1)"
-    fi
     if [ -z "${PANEL_URL}" ]; then
-        ask "آدرس پنل RMD را وارد کنید (همان که در صفحهٔ کد اتصال نوشته شده، مثل https://connect.example.com): " 0
+        if [ "${required}" = "1" ]; then
+            ask "آدرس پنل همین مشتری را وارد کنید (همان که در صفحهٔ کد اتصال پنل او نوشته شده، مثل https://panel-a.example.com): " 0
+        else
+            ask "آدرس پنل همین مشتری را وارد کنید (همان که در صفحهٔ کد اتصال پنل او نوشته شده، مثل https://panel-a.example.com؛ خالی یعنی فعلاً بدون اتصال): " 0
+        fi
         PANEL_URL="$(printf '%s' "${ASK_VALUE}" | tr -d '[:space:]')"
         ASK_VALUE=""
         PANEL_URL="${PANEL_URL%/}"
     fi
     if [ -z "${PANEL_URL}" ]; then
         if [ "${required}" = "1" ]; then
-            die "آدرس پنل داده نشد. آن را از صفحهٔ کد اتصال در پنل بردارید و با --panel-url یا RMD_PANEL_URL بدهید. چیزی تغییر نکرد."
+            die "آدرس پنل همین مشتری داده نشد. آن را از صفحهٔ کد اتصال در پنل او بردارید و با --panel-url یا RMD_PANEL_URL بدهید. چیزی تغییر نکرد و کد مصرف نشد."
         fi
         return 0
     fi
     case "${PANEL_URL}" in
         https://*[A-Za-z0-9]*) ;;
-        *) die "آدرس پنل باید با https:// شروع شود (مثل https://connect.example.com). چیزی تغییر نکرد." ;;
+        *) die "آدرس پنل باید با https:// شروع شود (مثل https://panel-a.example.com). چیزی تغییر نکرد و کد مصرف نشد." ;;
     esac
     case "${PANEL_URL}" in
         *[!A-Za-z0-9.:/_-]*)
-            die "قالب آدرس پنل درست نیست؛ آن را دقیقاً از صفحهٔ کد اتصال کپی کنید. چیزی تغییر نکرد." ;;
+            die "قالب آدرس پنل درست نیست؛ آن را دقیقاً از صفحهٔ کد اتصال پنل همین مشتری کپی کنید. چیزی تغییر نکرد و کد مصرف نشد." ;;
     esac
+    PANEL_URL_GIVEN=1
 }
 
 read_join_code() { # read_join_code <required:0/1>
@@ -1572,126 +2237,82 @@ read_join_code() { # read_join_code <required:0/1>
     fi
     if [ -z "${JOIN_CODE}" ]; then
         if [ "${required}" = "1" ]; then
-            ask "کد یک‌بارمصرف اتصال نود را وارد کنید (هنگام تایپ دیده نمی‌شود): " 1
+            ask "کد یک‌بارمصرف اتصال همین مشتری را وارد کنید (هنگام تایپ دیده نمی‌شود): " 1
         else
-            ask "کد یک‌بارمصرف اتصال نود را وارد کنید (هنگام تایپ دیده نمی‌شود؛ خالی یعنی فعلاً بدون اتصال): " 1
+            ask "کد یک‌بارمصرف اتصال همین مشتری را وارد کنید (هنگام تایپ دیده نمی‌شود؛ خالی یعنی فعلاً بدون اتصال): " 1
         fi
         JOIN_CODE="$(printf '%s' "${ASK_VALUE}" | tr -d '[:space:]')"
         ASK_VALUE=""
     fi
     if [ -z "${JOIN_CODE}" ]; then
         if [ "${required}" = "1" ]; then
-            die "کد یک‌بارمصرف داده نشد. کد را با پرسش مخفی، RMD_NODE_JOIN_CODE یا --join-code-file بدهید؛ در آرگومان خط فرمان ندهید."
+            die "کد یک‌بارمصرف همین مشتری داده نشد. کد را با پرسش مخفی، RMD_NODE_JOIN_CODE یا --join-code-file بدهید؛ در آرگومان خط فرمان ندهید. چیزی تغییر نکرد."
         fi
         return 0
     fi
     case "${JOIN_CODE}" in
         *[!A-Za-z0-9._-]*)
-            die "قالب کد یک‌بارمصرف درست نیست؛ کد را دوباره از پنل بگیرید. چیزی تغییر نکرد." ;;
+            die "قالب کد یک‌بارمصرف درست نیست؛ کد را دوباره از پنل همین مشتری بگیرید. چیزی تغییر نکرد." ;;
     esac
     [ "${#JOIN_CODE}" -ge 6 ] || die "کد یک‌بارمصرف خیلی کوتاه است؛ احتمالاً ناقص کپی شده است."
     [ "${#JOIN_CODE}" -le 256 ] || die "کد یک‌بارمصرف بیش از حد بلند است؛ احتمالاً اشتباه کپی شده است."
-    # با کد اتصال، آدرس پنل هم اجباری است.
-    read_panel_url 1
+    # با کد اتصال، آدرس پنل همان مشتری هم اجباری است (مگر اتصال موجود
+    # پنل ثبت‌شدهٔ خودش را داشته باشد).
+    if [ "${JOIN_PANEL_KNOWN:-0}" != "1" ]; then
+        read_panel_url 1
+    fi
 }
 
-logical_paths() { # logical_paths <gateway> <node>  (instance_paths gateway را صدا زده باشد)
-    LOGICAL_DIR="${INST_DIR}/nodes/$2"
-    LOGICAL_MANIFEST="${LOGICAL_DIR}/.rmd-node-logical"
-    LOGICAL_ENV_FILE="${LOGICAL_DIR}/node.env"
+# ورودی اتصال تازه به ترتیب: آدرس پنل همان مشتری، بعد کد همان مشتری.
+read_new_connection_inputs() { # read_new_connection_inputs <required:0/1>
+    local required="${1:-1}"
+    if [ "${required}" = "1" ]; then
+        read_panel_url 1
+        JOIN_PANEL_KNOWN=1
+        read_join_code 1
+        JOIN_PANEL_KNOWN=0
+        return 0
+    fi
+    read_panel_url 0
+    if [ -n "${PANEL_URL}" ]; then
+        JOIN_PANEL_KNOWN=1
+        read_join_code 0
+        JOIN_PANEL_KNOWN=0
+    else
+        JOIN_PANEL_KNOWN=0
+        read_join_code 0
+    fi
 }
 
 cmd_join() {
     require_root
     valid_name "${NAME}" || die "نام نود معتبر نیست."
     if [ -n "${GATEWAY}" ]; then
-        valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
-        instance_paths "${GATEWAY}"
-        [ -f "${INST_MANIFEST}" ] || die "gateway با نام «${GATEWAY}» پیدا نشد؛ اول آن را با --mode gateway نصب کنید."
-        [ "$(manifest_get "${INST_MANIFEST}" mode)" = "gateway" ] \
-            || die "نمونهٔ «${GATEWAY}» gateway نیست (standalone است)؛ نود منطقی فقط زیر gateway ثبت می‌شود."
-        if [ -n "${JOIN_CODE}" ] || [ -n "${JOIN_CODE_FILE}" ]; then
-            warn "نود منطقی کد جدا ندارد؛ کد داده‌شده ذخیره یا مصرف نمی‌شود."
-            JOIN_CODE=""; JOIN_CODE_FILE=""
-        fi
-        logical_paths "${GATEWAY}" "${NAME}"
-        mkdir -p "${LOGICAL_DIR}"
-        chmod 0700 "${LOGICAL_DIR}"
-        # رکورد قدیمی env نود منطقی (کلید نسخهٔ قبلی) پاک می‌شود؛ اتصال
-        # واقعی نود منطقی از snapshot تأییدشدهٔ gateway می‌آید.
-        rm -f "${LOGICAL_ENV_FILE}"
-        cat > "${LOGICAL_MANIFEST}.new" <<EOF
-name=${NAME}
-gateway=${GATEWAY}
-mode=logical
-join_state=pending-approval
-installer_version=${INSTALLER_VERSION}
-EOF
-        chmod 0644 "${LOGICAL_MANIFEST}.new"
-        mv -f "${LOGICAL_MANIFEST}.new" "${LOGICAL_MANIFEST}"
-        BIND_IP="$(manifest_get "${INST_MANIFEST}" ip)"
-        ok "نود منطقی «${NAME}» زیر gateway «${GATEWAY}» ثبت شد؛ منتظر تأیید مدیر در پنل بمانید."
-        info "این نود پروسه، bind، پورت و کد جدا ندارد؛ تا تأیید مدیر در پنل، سرویس کاربر نهایی آن فعال نیست."
-        info "gateway و سرویس‌های دیگر restart یا دست‌کاری نشدند."
-        return 0
+        die "دستور قدیمی join با --gateway حذف شده است و چیزی ساخته نشد و کد مصرف نشد. نود تازه روی همان سرور با install اضافه می‌شود و اسم نود، آدرس پنل همان مشتری و کد همان مشتری را می‌پرسد: sudo bash install-rmd-node.sh install --gateway ${GATEWAY} --name ${NAME} — برای وصل‌کردن اتصال موجود با کد خودش: sudo bash install-rmd-node.sh join --name ${NAME}"
     fi
-
     instance_paths "${NAME}"
-    [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد؛ اول install کنید."
-    BIND_IP="$(manifest_get "${INST_MANIFEST}" ip)"
-    MODE="$(manifest_get "${INST_MANIFEST}" mode)"
-    if node_joined; then
-        if [ -n "${JOIN_CODE}" ] || [ -n "${JOIN_CODE_FILE}" ]; then
-            warn "این نود قبلاً وصل شده است؛ کد داده‌شده ذخیره یا مصرف نمی‌شود."
-            JOIN_CODE=""; JOIN_CODE_FILE=""
-        fi
-        scrub_join_code_env
-        JOIN_STATE="$(derive_join_state)"
-        print_join_state "${JOIN_STATE}"
+    if [ -f "${INST_MANIFEST}" ]; then
+        add_or_join_connection "${NAME}" "${NAME}"
         return 0
     fi
-
-    read_join_code 1
-    ensure_env_file
-    local backup_env=""
-    if [ -f "${INST_ENV_FILE}" ]; then
-        backup_env="${INST_ENV_FILE}.prev"
-        cp -f "${INST_ENV_FILE}" "${backup_env}"
-        chmod 0600 "${backup_env}"
-    fi
-    write_join_code_env
-    JOIN_CODE=""
-    systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
-    if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
-        if [ -n "${backup_env}" ]; then
-            mv -f "${backup_env}" "${INST_ENV_FILE}"
-            chmod 0600 "${INST_ENV_FILE}"
+    if find_panel_connection "${NAME}"; then
+        if [ "${CONN_COUNT}" -gt 1 ]; then
+            die "نود «${NAME}» روی چند gateway هست؛ اتصال موجود را با install و gateway مشخص وصل کنید: install --gateway <نام-gateway> --name ${NAME}. چیزی تغییر نکرد و کد مصرف نشد."
         fi
-        die "شروع اتصال ناموفق بود و تنظیم قبلی همین نمونه برگشت؛ سرویس دیگری لمس نشد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+        add_or_join_connection "${CONN_GATEWAY}" "${NAME}"
+        return 0
     fi
-    rm -f "${backup_env}"
-    wait_for_join
-    # manifest فقط وضعیت لحظهٔ join را نگه می‌دارد؛ status وضعیت زنده را
-    # از credential/status.json می‌خواند.
-    INSTANCE_ID="$(manifest_get "${INST_MANIFEST}" instance_id)"
-    DOMAIN="$(manifest_get "${INST_MANIFEST}" domain)"
-    DOMAIN_SOURCE="$(manifest_get "${INST_MANIFEST}" domain_source)"
-    IP_SOURCE="$(manifest_get "${INST_MANIFEST}" ip_source)"
-    PUBLIC_IP="$(manifest_get "${INST_MANIFEST}" public_ip)"
-    CERT_READY="$(manifest_get "${INST_MANIFEST}" cert_ready)"
-    [ "$(manifest_get "${INST_MANIFEST}" extra_ports)" = "disabled" ] && DISABLE_EXTRA=1
-    MEMORY_MAX="$(manifest_get "${INST_MANIFEST}" memory_max)"; [ -n "${MEMORY_MAX}" ] || MEMORY_MAX="768M"
-    CPU_QUOTA="$(manifest_get "${INST_MANIFEST}" cpu_quota)"; [ -n "${CPU_QUOTA}" ] || CPU_QUOTA="100%"
-    write_manifest
-    print_join_state "${JOIN_STATE}"
-    info "اتصال مدیریت outbound است و پورت ورودی تازه‌ای باز نشد؛ سرویس دیگری هم لمس نشد."
+    if find_legacy_record "${NAME}"; then
+        die "برای «${NAME}» فقط رکورد قدیمی بدون پنل و کد جدا هست و اتصال واقعی نیست؛ چیزی تغییر نکرد و کد مصرف نشد. آن را با نصب تازه و پنل و کد خودش بسازید: sudo bash install-rmd-node.sh install --gateway ${LEGACY_GATEWAY} --name ${NAME}"
+    fi
+    die "نودی با نام «${NAME}» پیدا نشد؛ نود تازه را با install بسازید تا اسم، آدرس پنل همان مشتری و کد همان مشتری پرسیده شود."
 }
 
 # ------------------------------------------------------------------------------
-# status / logs / list — فقط خواندن، با حذف credential از خروجی.
+# status / usage / logs / list — فقط خواندن، با حذف credential از خروجی.
 # ------------------------------------------------------------------------------
-# حذف کلیدهای ذخیره‌شده و الگوهای credential از متن ورودی.
-redact_stream() { # redact_stream <env-file...>
+# حذف کدهای ذخیره‌شده و الگوهای credential از متن ورودی.
+redact_stream() { # redact_stream <secret-file...>
     local secrets_file
     secrets_file="$(mktemp "${TMPDIR:-/tmp}/rmd-node-secrets.XXXXXX")"
     chmod 0600 "${secrets_file}"
@@ -1699,7 +2320,10 @@ redact_stream() { # redact_stream <env-file...>
     local f
     for f in "$@"; do
         if [ -f "${f}" ]; then
-            sed -n 's/^\(WPDNS_NODE_JOIN_CODE\|RMD_NODE_JOIN_CODE\|RMD_NODE_JOIN_TOKEN\|[A-Z_]*ACTIVATION_KEY\)=//p' "${f}" >> "${secrets_file}"
+            case "${f}" in
+                */join-code) cat "${f}" >> "${secrets_file}" ;;
+                *) sed -n 's/^\(WPDNS_NODE_JOIN_CODE\|RMD_NODE_JOIN_CODE\|RMD_NODE_JOIN_TOKEN\|[A-Z_]*ACTIVATION_KEY\)=//p' "${f}" >> "${secrets_file}" ;;
+            esac
         fi
     done
     awk '
@@ -1718,13 +2342,54 @@ redact_stream() { # redact_stream <env-file...>
     rm -f "${secrets_file}"
 }
 
-instance_env_files() {
+instance_secret_files() {
     printf '%s\n' "${INST_ENV_FILE}"
-    local d
+    local i d
+    for i in "${!PANEL_NAMES[@]}"; do
+        printf '%s\n' "$(panel_join_fs_file "${PANEL_NAMES[$i]}")"
+    done
     for d in "${INST_DIR}"/nodes/*/node.env; do
         [ -f "${d}" ] && printf '%s\n' "${d}"
     done
     return 0
+}
+
+print_connection_status() { # print_connection_status <gateway> <node>
+    instance_paths "$1"
+    [ -f "${INST_MANIFEST}" ] || die "gateway با نام «$1» پیدا نشد."
+    load_panels
+    panel_index "$2" >/dev/null \
+        || die "نود «$2» روی gateway «$1» پیدا نشد."
+    load_manifest_fields
+    local active state
+    active="$(systemctl is-active "${INST_UNIT}" 2>/dev/null || true)"
+    state="$(panel_state "$2")"
+    info "نود: $2"
+    info "  gateway: $1 (IP ${BIND_IP} — DNS 53 (UDP/TCP)، HTTP 80، HTTPS/SNI 443؛ درگاه فقط پورت‌های مشترک است)"
+    info "  پنل خودش: $(panel_url_of "$2")"
+    info "  دادهٔ خودش: $(panel_canonical_data_dir "$2") | پروسهٔ درگاه: ${active:-نامشخص}"
+    case "${state}" in
+        active)
+            info "  وضعیت: تأیید شده در پنل خودش و سرویس کاربر نهایی این نود فعال است."
+            ;;
+        pending-approval)
+            info "  وضعیت: وصل شده و منتظر تأیید مدیر در پنل خودش است (pending approval)؛ تا تأیید، سرویس کاربر نهایی این نود فعال نیست."
+            ;;
+        joining)
+            info "  وضعیت: کد خودش ثبت شده و اتصال outbound به پنل خودش در حال انجام است؛ منتظر تأیید مدیر در پنل همان مشتری بمانید و تا تأیید سرویس کاربر نهایی این نود فعال نیست."
+            ;;
+        *)
+            info "  وضعیت: هنوز به پنل خودش وصل نشده است؛ با join و کد تازهٔ همان مشتری وصل کنید. تا تأیید مدیر سرویس کاربر نهایی این نود فعال نیست."
+            ;;
+    esac
+}
+
+print_legacy_status() { # print_legacy_status <gateway> <node>
+    instance_paths "$1"
+    info "نود: $2"
+    info "  gateway: $1 (IP $(manifest_get "${INST_MANIFEST}" ip))"
+    warn "برای این اسم فقط رکورد قدیمی بدون پنل و کد جدا هست؛ اتصال واقعی نیست و سرویس کاربر نهایی ندارد."
+    info "  با نصب تازه و پنل و کد خودش بسازیدش: sudo bash install-rmd-node.sh install --gateway $1 --name $2"
 }
 
 cmd_status() {
@@ -1732,18 +2397,37 @@ cmd_status() {
     if [ -n "${GATEWAY}" ]; then
         valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
         instance_paths "${GATEWAY}"
-        logical_paths "${GATEWAY}" "${NAME}"
-        [ -f "${LOGICAL_MANIFEST}" ] || die "نود منطقی «${NAME}» زیر gateway «${GATEWAY}» پیدا نشد."
-        info "نود منطقی: ${NAME}"
-        info "  gateway: ${GATEWAY} (IP $(manifest_get "${INST_MANIFEST}" ip))"
-        info "  پروسه/bind/پورت/کد جدا: ندارد؛ 53/80/443 فقط روی gateway است."
-        info "  وضعیت: منتظر تأیید مدیر در پنل (pending approval)؛ تا تأیید، سرویس کاربر نهایی این نود فعال نیست."
-        return 0
+        [ -f "${INST_MANIFEST}" ] || die "gateway با نام «${GATEWAY}» پیدا نشد."
+        load_panels
+        if panel_index "${NAME}" >/dev/null; then
+            print_connection_status "${GATEWAY}" "${NAME}"
+            return 0
+        fi
+        if legacy_record_exists "${NAME}"; then
+            print_legacy_status "${GATEWAY}" "${NAME}"
+            return 0
+        fi
+        die "نود «${NAME}» روی gateway «${GATEWAY}» پیدا نشد."
     fi
     instance_paths "${NAME}"
-    [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد."
-    local mode ip domain active enabled state node_state
+    if [ ! -f "${INST_MANIFEST}" ]; then
+        if find_panel_connection "${NAME}"; then
+            if [ "${CONN_COUNT}" -gt 1 ]; then
+                die "نود «${NAME}» روی چند gateway هست؛ gateway را با --gateway مشخص کنید."
+            fi
+            print_connection_status "${CONN_GATEWAY}" "${NAME}"
+            return 0
+        fi
+        if find_legacy_record "${NAME}"; then
+            print_legacy_status "${LEGACY_GATEWAY}" "${NAME}"
+            return 0
+        fi
+        die "نمونه‌ای با نام «${NAME}» پیدا نشد."
+    fi
+    load_panels
+    local mode ip domain active enabled state node_state i d
     mode="$(manifest_get "${INST_MANIFEST}" mode)"
+    if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then mode="gateway"; fi
     ip="$(manifest_get "${INST_MANIFEST}" ip)"
     domain="$(manifest_get "${INST_MANIFEST}" domain)"
     BIND_IP="${ip}"
@@ -1757,46 +2441,210 @@ cmd_status() {
     info "  پوشه: ${INST_DIR_REAL} | کاربر: ${INST_USER} | پورت مدیریتی ورودی: ندارد (outbound)"
     case "${state}" in
         active)
-            info "  اتصال/تأیید: تأیید شده و سرویس کاربر نهایی فعال است${node_state:+ (state=${node_state})}."
+            info "  اتصال/تأیید: دست‌کم یک نود تأیید شده و سرویس کاربر نهایی فعال است${node_state:+ (state=${node_state})}."
             ;;
         pending-approval)
-            info "  اتصال/تأیید: وصل شده و منتظر تأیید مدیر در پنل است (pending approval)${node_state:+ (state=${node_state})}؛ تا تأیید، سرویس کاربر نهایی فعال نیست."
+            info "  اتصال/تأیید: وصل شده و منتظر تأیید مدیر در پنل خودش است (pending approval)${node_state:+ (state=${node_state})}؛ تا تأیید، سرویس کاربر نهایی آن نود فعال نیست."
             ;;
         joining)
-            info "  اتصال/تأیید: کد یک‌بارمصرف ثبت شده و اتصال outbound در حال انجام است؛ منتظر تأیید مدیر در پنل بمانید و تا تأیید سرویس کاربر نهایی فعال نیست."
+            info "  اتصال/تأیید: کد یک‌بارمصرف ثبت شده و اتصال outbound در حال انجام است؛ منتظر تأیید مدیر در پنل همان مشتری بمانید و تا تأیید سرویس کاربر نهایی آن نود فعال نیست."
             ;;
         *)
-            info "  اتصال/تأیید: هنوز وصل نشده است؛ با join و کد یک‌بارمصرف تازه وصل کنید. تا تأیید مدیر سرویس کاربر نهایی فعال نیست."
+            info "  اتصال/تأیید: هنوز وصل نشده است؛ با join و کد یک‌بارمصرف تازهٔ همان مشتری وصل کنید. تا تأیید مدیر سرویس کاربر نهایی فعال نیست."
             ;;
     esac
-    if [ "${mode}" = "gateway" ]; then
-        local nodes="" d
-        for d in "${INST_DIR}"/nodes/*; do
-            [ -f "${d}/.rmd-node-logical" ] && nodes="${nodes} $(basename "${d}")"
+    if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
+        info "  اتصال‌ها: (هیچ‌کدام؛ نود تازه با install و پنل و کد خودش اضافه می‌شود)"
+    else
+        info "  اتصال‌ها (هر مشتری پنل، کد و کلید جدا دارد؛ درگاه فقط پورت مشترک است):"
+        for i in "${!PANEL_NAMES[@]}"; do
+            info "  └ نود «${PANEL_NAMES[$i]}» | پنل خودش: ${PANEL_URLS[$i]} | وضعیت: $(panel_state "${PANEL_NAMES[$i]}")"
         done
-        info "  نودهای منطقی زیر این gateway:${nodes:- (هیچ‌کدام)}"
     fi
+    for d in "${INST_DIR}"/nodes/*; do
+        if [ -f "${d}/.rmd-node-logical" ]; then
+            warn "رکورد قدیمی «$(basename "${d}")» بدون پنل و کد جدا هست و اتصال واقعی نیست؛ با install و پنل و کد خودش بسازیدش."
+        fi
+    done
 }
 
-# usage: گزارش مصرف هر نود منطقی روی همین سرور، از باینری خود نمونه.
-# خروجی فقط نام نود، آنلاین/آفلاین و مصرف امروز/این ماه/کل است؛ آی‌پی
-# کاربر، نام کاربر و لینک اشتراک هیچ‌جا چاپ نمی‌شود.
-cmd_usage() {
-    valid_name "${NAME}" || die "نام نود معتبر نیست."
-    if [ -n "${GATEWAY}" ]; then
-        valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
-        instance_paths "${GATEWAY}"
-        logical_paths "${GATEWAY}" "${NAME}"
-        [ -f "${LOGICAL_MANIFEST}" ] || die "نود منطقی «${NAME}» زیر gateway «${GATEWAY}» پیدا نشد."
-        [ -f "${INST_MANIFEST}" ] || die "gateway با نام «${GATEWAY}» پیدا نشد."
-        [ -x "${INST_DIR}/bin/rmd-node" ] || die "باینری نود پیدا نشد؛ اول update را اجرا کنید."
-        "${INST_DIR}/bin/rmd-node" node usage -config "${INST_DIR}/node.json" -tenant "${NAME}"
-        return $?
+# usage: یک دستور مشخص، بدون نوشتن اسم نود در دستور. لیست شماره‌دار
+# نودها می‌آید، شماره انتخاب می‌شود و فقط اسم نود، آنلاین/آفلاین و
+# مصرف امروز/این ماه/کل همان نود نشان داده می‌شود. آی‌پی کاربر، نام
+# کاربر و لینک اشتراک هیچ‌جا چاپ نمی‌شود.
+persian_number() { # persian_number <n>
+    printf '%s' "$1" | sed 'y/0123456789/۰۱۲۳۴۵۶۷۸۹/'
+}
+
+format_usage_bytes() { # format_usage_bytes <bytes>
+    awk -v n="$1" 'BEGIN {
+        if (n < 1024) { printf "%d بایت", n; exit }
+        split("کیلوبایت مگابایت گیگابایت ترابایت", units, " ")
+        value = n
+        for (i = 1; i <= 4; i++) {
+            value /= 1024; unit = units[i]
+            if (value < 1024) break
+        }
+        text = sprintf("%.2f", value)
+        sub(/0+$/, "", text); sub(/\.$/, "", text)
+        printf "%s %s", text, unit
+    }'
+}
+
+# مصرف یک اتصال از status.json درگاه: tenantهای همان panel جمع می‌شوند
+# (tenant_id دو مشتری می‌تواند یکی باشد؛ ملاک panel است). فقط اسم نود،
+# آنلاین/آفلاین و مصرف امروز/ماه/کل چاپ می‌شود. اگر status این اتصال را
+# نداشت، خطا برمی‌گردد تا گزارش باینری استفاده شود.
+usage_from_status() { # usage_from_status <node-name>
+    local node_name="$1"
+    [ -f "${INST_STATUS_FILE}" ] || return 1
+    local parsed
+    parsed="$(sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' \
+        -e 's/{/{\n/g' -e 's/}/\n}/g' "${INST_STATUS_FILE}" | awk -v want="${node_name}" '
+        function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
+        {
+            line = trim($0)
+            if (line == "[") { if (section != "") depth++; next }
+            if (line == "]") {
+                if (section != "") { depth--; if (depth <= 0) section = "" }
+                next
+            }
+            if (line == "{") {
+                if (section == "tenants") {
+                    panel = ""; online = 0; today = 0; month = 0; total = 0
+                }
+                next
+            }
+            if (line == "}") {
+                if (section == "tenants" && panel == want) {
+                    found = 1
+                    if (online) any_online = 1
+                    sum_today += today; sum_month += month; sum_total += total
+                }
+                next
+            }
+            if (!match(line, /^"[^"]+"[ \t]*:/)) next
+            key = substr(line, 2, RLENGTH - 3)
+            gsub(/[ \t]/, "", key)
+            value = trim(substr(line, RLENGTH + 1))
+            gsub(/^"|"$/, "", value)
+            if (section == "" && key == "tenants") { section = "tenants"; depth = 0; next }
+            if (section == "" && key == "panels") { section = "panels"; depth = 0; next }
+            if (section == "tenants") {
+                if (key == "panel") panel = value
+                else if (key == "online") online = (value == "true")
+                else if (key == "usage_today_bytes") today = value + 0
+                else if (key == "usage_month_bytes") month = value + 0
+                else if (key == "usage_total_bytes") total = value + 0
+            } else if (section == "") {
+                if (key == "serving") serving = (value == "true")
+                else if (key == "updated_at") updated = value + 0
+            }
+        }
+        END {
+            printf "%d\t%d\t%.0f\t%.0f\t%.0f\t%d\t%.0f\n", found, any_online,
+                sum_today, sum_month, sum_total, serving, updated
+        }')"
+    local found any_online today month total serving updated
+    IFS="$(printf '\t')" read -r found any_online today month total serving updated <<EOF_USAGE_STATUS
+${parsed}
+EOF_USAGE_STATUS
+    [ "${found}" = "1" ] || return 1
+    local interval now fresh_for state_word="آفلاین"
+    interval="$(sed -n 's/.*"heartbeat_interval_sec"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "${INST_CONFIG}" | head -n 1)"
+    case "${interval}" in ""|*[!0-9]*|0) interval=30 ;; esac
+    fresh_for=$((3 * interval + 30))
+    now="$(date +%s)"
+    if [ "${serving}" = "1" ] && [ "${any_online}" = "1" ] \
+        && [ "${updated}" -gt 0 ] && [ $((now - updated)) -le "${fresh_for}" ]; then
+        state_word="آنلاین"
     fi
-    instance_paths "${NAME}"
-    [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد."
+    info "نام نود: ${node_name}"
+    info "  وضعیت: ${state_word}"
+    info "  مصرف امروز: $(format_usage_bytes "${today}")"
+    info "  مصرف این ماه: $(format_usage_bytes "${month}")"
+    info "  مصرف کل: $(format_usage_bytes "${total}")"
+    return 0
+}
+
+cmd_usage() {
+    if [ "${NAME_GIVEN}" = "1" ] || [ -n "${GATEWAY}" ]; then
+        die "برای مصرف فقط همین دستور را بزنید: sudo bash install-rmd-node.sh usage — لیست شماره‌دار نودها می‌آید و شمارهٔ نود را انتخاب می‌کنید؛ اسم نود داخل دستور نوشته نمی‌شود."
+    fi
+    local -a usage_nodes=() usage_gateways=()
+    local iname imode iip i
+    while IFS="$(printf '\t')" read -r iname imode iip; do
+        [ -n "${iname}" ] || continue
+        instance_paths "${iname}"
+        load_panels
+        for i in "${!PANEL_NAMES[@]}"; do
+            usage_nodes+=("${PANEL_NAMES[$i]}")
+            usage_gateways+=("${iname}")
+        done
+    done <<EOF_USAGE_SCAN
+$(scan_instances)
+EOF_USAGE_SCAN
+    if [ "${#usage_nodes[@]}" -eq 0 ]; then
+        info "هیچ نودی روی این سرور ثبت نشده است."
+        return 0
+    fi
+    info "نودها:"
+    for i in "${!usage_nodes[@]}"; do
+        info "$(persian_number $((i + 1))). ${usage_nodes[$i]}"
+    done
+    printf '%s' "یکی از نودها را انتخاب کن (شماره را وارد کن): "
+    local choice=""
+    if [ -t 0 ] && [ -r /dev/tty ]; then
+        IFS= read -r choice </dev/tty || choice=""
+    else
+        IFS= read -r choice || choice=""
+    fi
+    choice="$(printf '%s' "${choice}" | sed 'y/۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩/01234567890123456789/' | tr -d '[:space:]')"
+    case "${choice}" in
+        ""|*[!0-9]*)
+            die "شمارهٔ نود معتبر نیست؛ دوباره usage را اجرا کن و شمارهٔ یکی از نودهای لیست را وارد کن." ;;
+    esac
+    if [ "${choice}" -lt 1 ] || [ "${choice}" -gt "${#usage_nodes[@]}" ]; then
+        die "شمارهٔ ${choice} در لیست نیست؛ دوباره usage را اجرا کن و شمارهٔ یکی از نودهای لیست را وارد کن."
+    fi
+    local node_name="${usage_nodes[$((choice - 1))]}"
+    local gateway_name="${usage_gateways[$((choice - 1))]}"
+    instance_paths "${gateway_name}"
+    [ -f "${INST_MANIFEST}" ] || die "gateway نود انتخاب‌شده پیدا نشد."
+    load_panels
+    if usage_from_status "${node_name}"; then
+        return 0
+    fi
     [ -x "${INST_DIR}/bin/rmd-node" ] || die "باینری نود پیدا نشد؛ اول update را اجرا کنید."
-    "${INST_DIR}/bin/rmd-node" node usage -config "${INST_DIR}/node.json"
+    local raw rc
+    raw="$("${INST_DIR}/bin/rmd-node" node usage -config "${INST_DIR}/node.json" -tenant "${node_name}" 2>&1)"
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+        printf '%s\n' "${raw}" | redact_stream $(instance_secret_files) \
+            | sed -E 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/[حذف‌شده]/g' >&2
+        die "گزارش مصرف نود «${node_name}» خوانده نشد."
+    fi
+    # فقط اسم، آنلاین/آفلاین و مصرف امروز/ماه/کل؛ بقیهٔ خروجی باینری و
+    # هر آی‌پی‌ای حذف می‌شود.
+    local filtered
+    filtered="$(printf '%s\n' "${raw}" | grep -E 'نام نود|وضعیت|آنلاین|آفلاین|مصرف امروز|مصرف این ماه|مصرف ماه|مصرف کل|^[[:space:]]*(node|status|today|month|total)[[:space:]]*:' || true)"
+    if [ -z "${filtered}" ]; then
+        local active_word="آفلاین"
+        if panel_joined "${node_name}" \
+            && systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
+            active_word="آنلاین"
+        fi
+        info "نام نود: ${node_name}"
+        info "  وضعیت: ${active_word}"
+        warn "مصرف این نود خوانده نشد."
+        return 1
+    fi
+    case "${filtered}" in
+        *"${node_name}"*) : ;;
+        *) info "نام نود: ${node_name}" ;;
+    esac
+    printf '%s\n' "${filtered}" | redact_stream $(instance_secret_files) \
+        | sed -E 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/[حذف‌شده]/g'
 }
 
 cmd_logs() {
@@ -1805,67 +2653,219 @@ cmd_logs() {
     if [ -n "${GATEWAY}" ]; then
         valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
         instance_paths "${GATEWAY}"
-        logical_paths "${GATEWAY}" "${NAME}"
-        [ -f "${LOGICAL_MANIFEST}" ] || die "نود منطقی «${NAME}» زیر gateway «${GATEWAY}» پیدا نشد."
-        info "نود منطقی «${NAME}» پروسه و لاگ جدا ندارد؛ لاگ gateway «${GATEWAY}» نشان داده می‌شود:"
+        [ -f "${INST_MANIFEST}" ] || die "gateway با نام «${GATEWAY}» پیدا نشد."
+        load_panels
+        if panel_index "${NAME}" >/dev/null; then
+            info "نود «${NAME}» پنل و کد و کلید جدا دارد؛ لاگ پروسهٔ درگاه مشترک «${GATEWAY}» نشان داده می‌شود:"
+        elif legacy_record_exists "${NAME}"; then
+            warn "برای «${NAME}» فقط رکورد قدیمی بدون پنل و کد جدا هست؛ لاگ gateway «${GATEWAY}» نشان داده می‌شود:"
+        else
+            die "نود «${NAME}» روی gateway «${GATEWAY}» پیدا نشد."
+        fi
     else
         instance_paths "${NAME}"
-        [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد."
+        if [ ! -f "${INST_MANIFEST}" ]; then
+            if find_panel_connection "${NAME}"; then
+                if [ "${CONN_COUNT}" -gt 1 ]; then
+                    die "نود «${NAME}» روی چند gateway هست؛ gateway را با --gateway مشخص کنید."
+                fi
+                instance_paths "${CONN_GATEWAY}"
+                load_panels
+                info "نود «${NAME}» پنل و کد و کلید جدا دارد؛ لاگ پروسهٔ درگاه مشترک «${CONN_GATEWAY}» نشان داده می‌شود:"
+            else
+                die "نمونه‌ای با نام «${NAME}» پیدا نشد."
+            fi
+        else
+            load_panels
+        fi
     fi
-    local env_list
-    env_list="$(instance_env_files)"
+    local secret_list
+    secret_list="$(instance_secret_files)"
     # shellcheck disable=SC2086
     journalctl -u "${INST_UNIT}" -n "${LOG_LINES}" --no-pager 2>/dev/null \
-        | redact_stream ${env_list}
+        | redact_stream ${secret_list}
 }
 
 cmd_list() {
-    local found=0 iname imode iip
+    local found=0 iname imode iip i d active state
     while IFS="$(printf '\t')" read -r iname imode iip; do
         [ -n "${iname}" ] || continue
         found=1
-        local active state
         active="$(systemctl is-active "rmd-node-${iname}.service" 2>/dev/null || true)"
         instance_paths "${iname}"
+        load_panels
+        if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then imode="gateway"; fi
         state="$(derive_join_state)"
         info "${iname} | حالت: ${imode} | IP: ${iip} | سرویس: ${active:-نامشخص} | اتصال/تأیید: ${state}"
-        if [ "${imode}" = "gateway" ]; then
-            local d
-            for d in "${ROOT}/opt/rmd-node-${iname}"/nodes/*; do
-                [ -f "${d}/.rmd-node-logical" ] && info "  └ نود منطقی: $(basename "${d}") | pending approval"
-            done
-        fi
+        for i in "${!PANEL_NAMES[@]}"; do
+            info "  └ نود «${PANEL_NAMES[$i]}» | پنل خودش: ${PANEL_URLS[$i]} | وضعیت: $(panel_state "${PANEL_NAMES[$i]}")"
+        done
+        for d in "${INST_DIR}"/nodes/*; do
+            if [ -f "${d}/.rmd-node-logical" ]; then
+                warn "رکورد قدیمی «$(basename "${d}")» بدون پنل و کد جدا هست و اتصال واقعی نیست."
+            fi
+        done
     done <<EOF_LIST
 $(scan_instances)
 EOF_LIST
     [ "${found}" = "1" ] || info "هیچ نمونهٔ RMD روی این سرور ثبت نشده است."
+    if [ "${found}" = "1" ]; then
+        info "مصرف هر نود: sudo bash install-rmd-node.sh usage (لیست شماره‌دار می‌آید و شماره را انتخاب می‌کنید)"
+    fi
 }
 
 # ------------------------------------------------------------------------------
-# uninstall: فقط همان نمونه/نود منطقی. سرویس و فایل دیگران لمس نمی‌شود.
+# uninstall: فقط همان اتصال یا همان نمونه. سرویس و فایل دیگران و
+# اتصال‌های دیگر لمس نمی‌شود.
 # ------------------------------------------------------------------------------
+delete_connection() { # delete_connection <gateway> <node>
+    local gateway_name="$1" node_name="$2"
+    instance_paths "${gateway_name}"
+    [ -f "${INST_MANIFEST}" ] || die "gateway با نام «${gateway_name}» پیدا نشد؛ چیزی حذف نشد."
+    load_panels
+    if ! panel_index "${node_name}" >/dev/null; then
+        if legacy_record_exists "${node_name}"; then
+            confirm "رکورد قدیمی «${node_name}» از gateway «${gateway_name}» حذف شود؟ gateway و نودهای دیگر دست‌نخورده می‌مانند." \
+                || die "حذف لغو شد؛ چیزی تغییر نکرد."
+            rm -rf "$(legacy_record_dir "${node_name}")"
+            ok "رکورد قدیمی «${node_name}» حذف شد؛ gateway «${gateway_name}» و نودهای دیگر دست‌نخورده ماندند."
+            return 0
+        fi
+        die "نود «${node_name}» روی gateway «${gateway_name}» پیدا نشد؛ چیزی حذف نشد."
+    fi
+    load_manifest_fields
+    TARGET_PANEL_NAME="${node_name}"
+    confirm "نود «${node_name}» (پنل خودش: $(panel_url_of "${node_name}")) از gateway «${gateway_name}» حذف شود؟ gateway و نودهای دیگر دست‌نخورده می‌مانند." \
+        || die "حذف لغو شد؛ چیزی تغییر نکرد."
+
+    mkdir -p "${INST_DIR}/backups"
+    chmod 0700 "${INST_DIR}/backups"
+    local backup_dir="${INST_DIR}/backups/pre-uninstall-${node_name}-$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir -p "${backup_dir}"
+    chmod 0700 "${backup_dir}"
+    cp -f "${INST_CONFIG}" "${backup_dir}/node.json"; chmod 0600 "${backup_dir}/node.json"
+    cp -f "${INST_MANIFEST}" "${backup_dir}/manifest.prev"
+    [ -f "${INST_ENV_FILE}" ] && cp -f "${INST_ENV_FILE}" "${backup_dir}/node.env"
+    local join_file data_dir trash_dir=""
+    join_file="$(panel_join_fs_file "${node_name}")"
+    data_dir="$(panel_data_fs_dir "${node_name}")"
+    if [ -f "${join_file}" ]; then
+        cp -f "${join_file}" "${backup_dir}/panel-join-code"; chmod 0600 "${backup_dir}/panel-join-code"
+    else
+        : > "${backup_dir}/panel-join-code.absent"
+    fi
+    local was_active=0
+    systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
+
+    # ورودی همین اتصال از panels[] برداشته می‌شود؛ بقیه عیناً می‌مانند.
+    local -a keep_names=() keep_urls=() keep_data=() keep_join=()
+    local i
+    for i in "${!PANEL_NAMES[@]}"; do
+        [ "${PANEL_NAMES[$i]}" = "${node_name}" ] && continue
+        keep_names+=("${PANEL_NAMES[$i]}")
+        keep_urls+=("${PANEL_URLS[$i]}")
+        keep_data+=("${PANEL_DATA_DIRS[$i]}")
+        keep_join+=("${PANEL_JOIN_FILES[$i]}")
+    done
+    PANEL_NAMES=("${keep_names[@]}")
+    PANEL_URLS=("${keep_urls[@]}")
+    PANEL_DATA_DIRS=("${keep_data[@]}")
+    PANEL_JOIN_FILES=("${keep_join[@]}")
+    if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then MODE="gateway"; fi
+
+    if [ "${KEEP_DATA}" != "1" ]; then
+        case "${data_dir}" in
+            "${INST_DIR}/data/panels/"*)
+                if [ -d "${data_dir}" ]; then
+                    trash_dir="${backup_dir}/panel-data"
+                    mv -f "${data_dir}" "${trash_dir}"
+                fi
+                ;;
+            *)
+                warn "data_dir این اتصال بیرون پوشهٔ نمونه است و دست نخورد: ${data_dir}"
+                ;;
+        esac
+    else
+        # داده می‌ماند ولی کد یک‌بارمصرفش پاک می‌شود.
+        scrub_panel_join_code "${node_name}"
+    fi
+
+    write_node_config "${INST_CONFIG}"
+    JOIN_STATE="$(derive_join_state)"
+    write_manifest
+
+    local restart_ok=1
+    if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
+        systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+        systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
+    elif [ "${was_active}" = "1" ] || node_joined || join_code_stored; then
+        systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
+        if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
+            restart_ok=0
+        fi
+    fi
+    if [ "${restart_ok}" != "1" ]; then
+        warn "gateway بعد از حذف بالا نیامد؛ کانفیگ و دادهٔ قبلی برمی‌گردد تا نودهای دیگر آسیب نبینند…"
+        restore_existing_backup "${backup_dir}"
+        if [ -n "${trash_dir}" ] && [ -d "${trash_dir}" ] && [ ! -e "${data_dir}" ]; then
+            mkdir -p "$(dirname "${data_dir}")"
+            mv -f "${trash_dir}" "${data_dir}"
+        fi
+        load_panels
+        systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
+        service_stays_up || true
+        die "حذف نود «${node_name}» ناموفق بود و gateway به وضعیت قبلی برگشت؛ نودهای دیگر حفظ شدند."
+    fi
+    if [ -n "${trash_dir}" ] && [ -d "${trash_dir}" ]; then
+        rm -rf "${trash_dir}"
+    fi
+    if legacy_record_exists "${node_name}"; then
+        rm -rf "$(legacy_record_dir "${node_name}")"
+    fi
+    if [ "${KEEP_DATA}" = "1" ]; then
+        ok "نود «${node_name}» از gateway «${gateway_name}» حذف شد؛ داده‌اش ماند و کد یک‌بارمصرفش پاک شد. gateway و نودهای دیگر دست‌نخورده ماندند."
+    else
+        ok "نود «${node_name}» از gateway «${gateway_name}» حذف شد؛ gateway و نودهای دیگر دست‌نخورده ماندند."
+    fi
+    if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
+        info "دیگر اتصالی روی این gateway نیست و سرویسش خاموش شد؛ نود تازه با install و پنل و کد خودش اضافه می‌شود."
+    fi
+}
+
 cmd_uninstall() {
     require_root
     valid_name "${NAME}" || die "نام نود معتبر نیست."
     if [ -n "${GATEWAY}" ]; then
         valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
-        instance_paths "${GATEWAY}"
-        logical_paths "${GATEWAY}" "${NAME}"
-        [ -f "${LOGICAL_MANIFEST}" ] || die "نود منطقی «${NAME}» زیر gateway «${GATEWAY}» پیدا نشد."
-        confirm "نود منطقی «${NAME}» از زیر gateway «${GATEWAY}» حذف شود؟ خود gateway و نودهای دیگر دست‌نخورده می‌مانند." \
-            || die "حذف لغو شد؛ چیزی تغییر نکرد."
-        rm -rf "${LOGICAL_DIR}"
-        ok "نود منطقی «${NAME}» حذف شد؛ gateway «${GATEWAY}» و سرویس‌های دیگر دست‌نخورده ماندند."
+        delete_connection "${GATEWAY}" "${NAME}"
         return 0
     fi
 
     instance_paths "${NAME}"
-    [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد؛ چیزی حذف نشد."
-    local mode
+    if [ ! -f "${INST_MANIFEST}" ]; then
+        if find_panel_connection "${NAME}"; then
+            if [ "${CONN_COUNT}" -gt 1 ]; then
+                die "نود «${NAME}» روی چند gateway هست؛ gateway را با --gateway مشخص کنید. چیزی حذف نشد."
+            fi
+            delete_connection "${CONN_GATEWAY}" "${NAME}"
+            return 0
+        fi
+        if find_legacy_record "${NAME}"; then
+            delete_connection "${LEGACY_GATEWAY}" "${NAME}"
+            return 0
+        fi
+        die "نمونه‌ای با نام «${NAME}» پیدا نشد؛ چیزی حذف نشد."
+    fi
+    load_panels
+    local mode i
     mode="$(manifest_get "${INST_MANIFEST}" mode)"
-    if [ "${mode}" = "gateway" ] && [ -d "${INST_DIR}/nodes" ] \
-        && [ -n "$(ls -A "${INST_DIR}/nodes" 2>/dev/null)" ]; then
-        warn "این gateway نود منطقی زیرش دارد؛ با حذف gateway رکورد آن نودها هم پاک می‌شود."
+    if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then mode="gateway"; fi
+    if [ "${#PANEL_NAMES[@]}" -gt 0 ]; then
+        warn "حذف نمونهٔ «${NAME}» همهٔ اتصال‌هایش را پاک می‌کند:"
+        for i in "${!PANEL_NAMES[@]}"; do
+            warn "  - نود «${PANEL_NAMES[$i]}» (پنل خودش: ${PANEL_URLS[$i]})"
+        done
+        warn "برای حذف فقط یک نود: uninstall --gateway ${NAME} --name <نام-نود>"
     fi
     confirm "نمونهٔ «${NAME}» (${mode}) حذف شود؟ فقط سرویس و فایل‌های همین نمونه پاک می‌شود." \
         || die "حذف لغو شد؛ چیزی تغییر نکرد."
@@ -1878,8 +2878,11 @@ cmd_uninstall() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     rm -rf "${INST_ETC}"
     if [ "${KEEP_DATA}" = "1" ]; then
+        for i in "${!PANEL_NAMES[@]}"; do
+            scrub_panel_join_code "${PANEL_NAMES[$i]}"
+        done
         rm -f "${INST_MANIFEST}"
-        ok "سرویس نمونهٔ «${NAME}» حذف شد؛ کانفیگ و داده در ${INST_DIR_REAL} ماند (کد یک‌بارمصرف پاک شد)."
+        ok "سرویس نمونهٔ «${NAME}» حذف شد؛ کانفیگ و داده در ${INST_DIR_REAL} ماند (کدهای یک‌بارمصرف پاک شدند)."
     else
         rm -rf "${INST_DIR}"
         ok "نمونهٔ «${NAME}» به‌طور کامل حذف شد."
@@ -1914,7 +2917,7 @@ main() {
 
     while [ $# -gt 0 ]; do
         case "$1" in
-            --name)    [ $# -ge 2 ] || die "برای --name مقدار بدهید."; NAME="$2"; shift 2 ;;
+            --name)    [ $# -ge 2 ] || die "برای --name مقدار بدهید."; NAME="$2"; NAME_GIVEN=1; shift 2 ;;
             --gateway) [ $# -ge 2 ] || die "برای --gateway مقدار بدهید."; GATEWAY="$2"; shift 2 ;;
             --ip)      [ $# -ge 2 ] || die "برای --ip مقدار بدهید."; BIND_IP="$2"; shift 2 ;;
             --public-ip) [ $# -ge 2 ] || die "برای --public-ip مقدار بدهید."; PUBLIC_IP="$2"; shift 2 ;;
@@ -1927,7 +2930,7 @@ main() {
                 esac
                 shift 2 ;;
             --join-code-file) [ $# -ge 2 ] || die "برای --join-code-file مقدار بدهید."; JOIN_CODE_FILE="$2"; shift 2 ;;
-            --panel-url) [ $# -ge 2 ] || die "برای --panel-url مقدار بدهید."; PANEL_URL="$2"; shift 2 ;;
+            --panel-url) [ $# -ge 2 ] || die "برای --panel-url مقدار بدهید."; PANEL_URL="$2"; PANEL_URL_GIVEN=1; shift 2 ;;
             --join-code|--join-token)
                 die "کد یک‌بارمصرف را در آرگومان خط فرمان ندهید (در history و فهرست پروسه‌ها می‌ماند)؛ از پرسش مخفی، RMD_NODE_JOIN_CODE یا --join-code-file استفاده کنید." ;;
             --domain)  [ $# -ge 2 ] || die "برای --domain مقدار بدهید."; DOMAIN="$2"; DOMAIN_GIVEN=1; shift 2 ;;
@@ -1955,14 +2958,36 @@ main() {
             fi
             resolve_bind_ip
             resolve_domain
+            # اگر روی این IP از قبل gateway هست و اسم تازه است، نصب یعنی
+            # اتصال جدا به همان درگاه مشترک، نه تعارض پورت.
+            instance_paths "${NAME}"
+            if [ -n "${GATEWAY}" ]; then
+                ADD_TO_GATEWAY="${GATEWAY}"
+            elif [ ! -f "${INST_MANIFEST}" ] \
+                && ! { [ "${MODE_GIVEN}" = "1" ] && [ "${MODE}" = "standalone" ]; } \
+                && find_instance_on_ip "${BIND_IP}" "${NAME}"; then
+                ADD_TO_GATEWAY="${FOUND_INSTANCE}"
+                MODE="gateway"
+            fi
+            instance_paths "${NAME}"
             run_preflight
-            info "این فقط بررسی بود؛ هیچ چیزی تغییر نکرد و کد مصرف نشد. برای نصب: sudo bash install-rmd-node.sh install --mode ${MODE} (اسم نود و کد پرسیده می‌شود)"
+            if [ -n "${ADD_TO_GATEWAY}" ]; then
+                info "این فقط بررسی بود؛ هیچ چیزی تغییر نکرد و کد مصرف نشد. برای نصب نود تازه: sudo bash install-rmd-node.sh install (اسم نود، آدرس پنل همان مشتری و کد همان مشتری پرسیده می‌شود و اتصال جدا به gateway «${ADD_TO_GATEWAY}» اضافه می‌شود)"
+            else
+                info "این فقط بررسی بود؛ هیچ چیزی تغییر نکرد و کد مصرف نشد. برای نصب: sudo bash install-rmd-node.sh install --mode ${MODE} (اسم نود، آدرس پنل همان مشتری و کد همان مشتری پرسیده می‌شود)"
+            fi
             ;;
         install)
             prompt_node_name
             cmd_install
             ;;
-        join|update|restart|status|usage|logs|uninstall)
+        usage)
+            if [ "${DRY_RUN}" = "1" ]; then
+                die "--dry-run فقط برای preflight و install است."
+            fi
+            cmd_usage
+            ;;
+        join|update|restart|status|logs|uninstall)
             if [ "${DRY_RUN}" = "1" ]; then
                 die "--dry-run فقط برای preflight و install است."
             fi
@@ -1972,7 +2997,6 @@ main() {
                 update) cmd_update ;;
                 restart) cmd_restart ;;
                 status) cmd_status ;;
-                usage) cmd_usage ;;
                 logs) cmd_logs ;;
                 uninstall) cmd_uninstall ;;
             esac

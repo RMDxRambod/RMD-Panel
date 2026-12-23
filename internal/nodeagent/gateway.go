@@ -18,9 +18,14 @@ import (
 // atomically; in-flight queries/connections finish on the tenant they
 // started with.
 type routingTable struct {
-	tenants         map[string]*tenantRuntime
-	order           []string
-	defaultTenantID string
+	// tenants is keyed by the internal tenant key, namespaced by
+	// panel connection on a multi-panel gateway ("alpha/<id>"), and
+	// merges the tenants of every panel connection. order is the
+	// deterministic iteration order. defaultTenantIDs holds each
+	// panel's default tenant (internal keys) for unknown addresses.
+	tenants          map[string]*tenantRuntime
+	order            []string
+	defaultTenantIDs []string
 }
 
 func (rt *routingTable) anyEnabled() bool {
@@ -108,10 +113,22 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, routeOutcome) 
 	case len(disabled) > 0:
 		return nil, routeDisabled
 	}
-	// Unknown address.
-	if rt.defaultTenantID != "" {
-		if t, ok := rt.tenants[rt.defaultTenantID]; ok && t.servable() {
-			return t, routeOK
+	// Unknown address. Each panel may name a default tenant; with
+	// several panels' defaults servable at once there is no safe
+	// guess about which customer an unknown address belongs to, so
+	// it refuses as ambiguous instead of leaking into one of them.
+	if len(rt.defaultTenantIDs) > 0 {
+		var defaults []*tenantRuntime
+		for _, id := range rt.defaultTenantIDs {
+			if t, ok := rt.tenants[id]; ok && t.servable() {
+				defaults = append(defaults, t)
+			}
+		}
+		if len(defaults) == 1 {
+			return defaults[0], routeOK
+		}
+		if len(defaults) > 1 {
+			return nil, routeAmbiguous
 		}
 		return nil, routeUnknown
 	}
@@ -293,7 +310,16 @@ func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*p
 // tenant domain (unique; a domain shared by several tenants still serves
 // the portal, which routes by token).
 func (a *Agent) isPortalHostname(hostname string) bool {
-	if a.cfg.Domain != "" && hostname == a.cfg.Domain {
+	// The gateway domain and every panel connection's confirmed
+	// domain serve the portal; tenant domains below do too. The
+	// portal then routes by subscription token, so a name shared by
+	// two panels still cannot reach the wrong tenant.
+	for _, conn := range a.connections {
+		if d := conn.domain(); d != "" && hostname == d {
+			return true
+		}
+	}
+	if len(a.connections) == 0 && a.cfg.Domain != "" && hostname == a.cfg.Domain {
 		return true
 	}
 	table := a.table.Load()

@@ -6,8 +6,11 @@ one-time join code only (no manual certificate/IP), auto IP/domain,
 self-generated node key/certificate, outbound join with pending approval
 (end-user service inactive until approval), read-only preflight/dry-run,
 stop before any change or code consumption on a same-IP port conflict,
-per-instance user/dir/unit/bind/limits, gateway mode with logical nodes
-that bind nothing, and update/uninstall touching only the named instance.
+per-instance user/dir/unit/bind/limits, gateway mode where every node is
+a separate panel connection (own panel URL, join code, credential and
+data dir under panels[]; the gateway only shares 53/80/443), a numbered
+usage menu with no node name in the command, and update/uninstall
+touching only the named node/instance.
 Foreign files and foreign service calls are snapshotted and must be
 untouched.
 
@@ -33,6 +36,11 @@ SCRIPT = ROOT / "scripts" / "install-rmd-node.sh"
 IP1 = "203.0.113.10"
 IP2 = "203.0.113.11"
 CODE = "RMD-JOIN-CODE-9876543210"
+CODE2 = "RMD-JOIN-CODE-1111111111"
+CODE3 = "RMD-JOIN-CODE-2222222222"
+PANEL_A = "https://panel-a.example.com"
+PANEL_B = "https://panel-b.example.com"
+PANEL_C = "https://panel-c.example.com"
 FAKE_CREDENTIAL = "fake-node-credential-do-not-print"
 
 # Things that must never appear in the script or its output: the central
@@ -180,19 +188,24 @@ case "$cmd" in
       echo "Job for $unit failed" >&2; exit 1
     fi
     touch "{state}/units/$unit.active"
-    # Simulate the node agent spending the one-time code outbound and
-    # landing in pending approval: credential stored, serving=false.
+    # Simulate the node agent spending each panel connection's own
+    # one-time code outbound and landing in pending approval: separate
+    # credential/status in that panel's data dir, code file scrubbed.
     case "$unit" in
       rmd-node-*.service)
         inst=$(printf '%s' "$unit" | sed 's/^rmd-node-//; s/\\.service$//')
-        env_file="{self.root}/etc/rmd-node-$inst/node.env"
-        if [ -f "$env_file" ] && grep -q '^WPDNS_NODE_JOIN_CODE=.' "$env_file"; then
-          mkdir -p "{self.root}/opt/rmd-node-$inst/data"
-          printf '{{"node_id":"fake","credential":"{FAKE_CREDENTIAL}"}}\n' \
-            > "{self.root}/opt/rmd-node-$inst/data/node-credential.json"
-          printf '{{"state":"disabled","enabled":false,"serving":false,"joined":true}}\n' \
-            > "{self.root}/opt/rmd-node-$inst/data/status.json"
-        fi
+        for join_file in "{self.root}/opt/rmd-node-$inst"/data/panels/*/join-code; do
+          [ -f "$join_file" ] || continue
+          if grep -q '[^[:space:]]' "$join_file"; then
+            panel_dir=$(dirname "$join_file")
+            panel_name=$(basename "$panel_dir")
+            printf '{{"node_id":"%s","credential":"{FAKE_CREDENTIAL}-%s"}}\n' \
+              "$panel_name" "$panel_name" > "$panel_dir/node-credential.json"
+            printf '{{"state":"disabled","enabled":false,"serving":false,"joined":true}}\n' \
+              > "$panel_dir/status.json"
+            : > "$join_file"
+          fi
+        done
         ;;
     esac ;;
   stop) rm -f "{state}/units/$1.active" ;;
@@ -235,7 +248,7 @@ rm -f "{state}/users/$1"
         write(self.bin / "docker", '#!/bin/sh\necho "other-panel-app"\n')
 
     # -- running ----------------------------------------------------------
-    def run(self, args, env_extra=None):
+    def run(self, args, env_extra=None, input_text=None):
         env = dict(os.environ)
         env["PATH"] = f"{self.bin}:{env['PATH']}"
         env["RMD_NODE_ROOT"] = str(self.root)
@@ -245,12 +258,13 @@ rm -f "{state}/users/$1"
         env["TMPDIR"] = str(self.tmpdir)
         env.pop("RMD_NODE_JOIN_CODE", None)
         env.pop("RMD_NODE_JOIN_TOKEN", None)
-        env["RMD_PANEL_URL"] = "https://connect.example.com"
+        env["RMD_PANEL_URL"] = PANEL_A
         env.update(env_extra or {})
         return subprocess.run(
             ["bash", str(SCRIPT)] + args,
             capture_output=True, text=True, env=env, timeout=60,
-            stdin=subprocess.DEVNULL)
+            input=input_text,
+            stdin=None if input_text is not None else subprocess.DEVNULL)
 
     def tree(self):
         return sorted(str(p.relative_to(self.root))
@@ -303,13 +317,20 @@ class InstallerTestCase(unittest.TestCase):
         self.srv = FakeServer(self.tmp)
 
     def install(self, name="node1", ip=IP1, mode="standalone", extra=None,
-                env_extra=None):
-        args = ["install", "--name", name, "--mode", mode]
+                env_extra=None, panel=PANEL_A, code=CODE):
+        args = ["install", "--name", name]
+        if mode:
+            args += ["--mode", mode]
         if ip:
             args += ["--ip", ip]
-        env = {"RMD_NODE_JOIN_CODE": CODE}
+        env = {"RMD_NODE_JOIN_CODE": code, "RMD_PANEL_URL": panel}
         env.update(env_extra or {})
         return self.srv.run(args + (extra or []), env)
+
+    def config(self, instance):
+        return json.loads(
+            (self.srv.root / f"opt/rmd-node-{instance}/node.json")
+            .read_text(encoding="utf-8"))
 
 
 class StaticSafetyTest(unittest.TestCase):
@@ -339,6 +360,14 @@ class StaticSafetyTest(unittest.TestCase):
         self.assertIn("--dry-run", resp.stdout)
         self.assertIn("منتظر تأیید مدیر", resp.stdout)
         self.assertIn("سرویس کاربر نهایی", resp.stdout)
+        self.assertIn("هر نود پنل، کد، کلید", resp.stdout)
+        self.assertIn("درگاه فقط پورت", resp.stdout)
+        self.assertIn("install-rmd-node.sh usage\n", resp.stdout)
+        self.assertNotIn("usage --name", resp.stdout)
+        self.assertNotIn("usage --gateway", resp.stdout)
+        self.assertNotIn("join --gateway", resp.stdout)
+        self.assertNotIn("منطقی", resp.stdout)
+        self.assertNotIn("کد جدا ندارد", resp.stdout)
 
     def test_unknown_option_rejected(self):
         resp = subprocess.run(["bash", str(SCRIPT), "install", "--sha256", "0" * 64],
@@ -414,11 +443,18 @@ class InstallTest(InstallerTestCase):
         self.assertNotIn(CODE, out)
         self.assertNotIn(FAKE_CREDENTIAL, out)
         self.assertIn("منتظر تأیید مدیر در پنل", out)
-        self.assertIn("سرویس کاربر نهایی فعال نیست", out)
+        self.assertIn("سرویس کاربر نهایی این نود فعال نیست", out)
         inst = self.srv.root / "opt/rmd-node-node1"
         cfg = json.loads((inst / "node.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg["mode"], "dedicated")
-        self.assertEqual(cfg["panel_url"], "https://connect.example.com")
+        self.assertNotIn("panel_url", cfg)
+        self.assertEqual(cfg["panels"], [{
+            "name": "node1",
+            "panel_url": PANEL_A,
+            "data_dir": "/opt/rmd-node-node1/data/panels/node1",
+            "join_code_file":
+                "/opt/rmd-node-node1/data/panels/node1/join-code",
+        }])
         self.assertEqual(cfg["bind_ip"], IP1)
         self.assertEqual(cfg["public_ip"], IP1)
         self.assertEqual(cfg["dns_port"], 53)
@@ -455,9 +491,15 @@ class InstallTest(InstallerTestCase):
                          "etc/rmd-node-node1/apply-staged-update.sh").exists())
         env_file = self.srv.root / "etc/rmd-node-node1/node.env"
         self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
-        # One-time code was spent outbound and scrubbed from env.
+        # One-time code was spent outbound and scrubbed from its own
+        # join-code file and from env; credential is in its own data dir.
         self.assertNotIn(CODE, env_file.read_text(encoding="utf-8"))
-        self.assertTrue((inst / "data/node-credential.json").exists())
+        join_file = inst / "data/panels/node1/join-code"
+        self.assertEqual(join_file.read_text(encoding="utf-8"), "")
+        self.assertEqual(stat.S_IMODE(os.stat(join_file).st_mode), 0o600)
+        self.assertTrue(
+            (inst / "data/panels/node1/node-credential.json").exists())
+        self.assertFalse((inst / "data/node-credential.json").exists())
         self.assertTrue((self.srv.state / "users/rmd-node-node1").exists())
         log = self.srv.systemctl_log()
         self.assertIn("systemctl restart rmd-node-node1.service", log)
@@ -489,6 +531,41 @@ class InstallTest(InstallerTestCase):
         self.assertIn("gateway", resp.stdout + resp.stderr)
         self.assertFalse((self.srv.root / "opt/rmd-node-node2").exists())
 
+    def test_fresh_install_same_ip_adds_separate_connection(self):
+        # First customer standalone on IP1; a fresh install on the same
+        # server/IP asks for the second customer's own panel/code and
+        # adds a separate connection to the shared gateway. The second
+        # node must not land on the first customer's panel.
+        self.assertEqual(self.install("node1", IP1).returncode, 0)
+        resp = self.install("alpha", IP1, mode=None, panel=PANEL_B,
+                            code=CODE2)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertNotIn(CODE2, out)
+        self.assertIn(PANEL_B, out)
+        self.assertIn("اتصال جدا", out)
+        cfg = self.config("node1")
+        self.assertEqual(cfg["mode"], "gateway")
+        self.assertEqual([p["name"] for p in cfg["panels"]],
+                         ["node1", "alpha"])
+        self.assertEqual(cfg["panels"][0]["panel_url"], PANEL_A)
+        self.assertEqual(cfg["panels"][1], {
+            "name": "alpha",
+            "panel_url": PANEL_B,
+            "data_dir": "/opt/rmd-node-node1/data/panels/alpha",
+            "join_code_file":
+                "/opt/rmd-node-node1/data/panels/alpha/join-code",
+        })
+        inst = self.srv.root / "opt/rmd-node-node1"
+        self.assertTrue(
+            (inst / "data/panels/node1/node-credential.json").exists())
+        self.assertTrue(
+            (inst / "data/panels/alpha/node-credential.json").exists())
+        self.assertNotEqual(
+            (inst / "data/panels/node1/node-credential.json").read_bytes(),
+            (inst / "data/panels/alpha/node-credential.json").read_bytes())
+        self.assertFalse((self.srv.root / "opt/rmd-node-alpha").exists())
+
     def test_reinstall_idempotent_preserves_identity_cert_credential(self):
         self.assertEqual(self.install().returncode, 0)
         inst = self.srv.root / "opt/rmd-node-node1"
@@ -496,7 +573,7 @@ class InstallTest(InstallerTestCase):
         instance_id = cfg["instance_id"]
         cert_before = (inst / "certs/node.crt").read_bytes()
         key_before = (inst / "certs/node.key").read_bytes()
-        credential_before = (inst / "data/node-credential.json").read_bytes()
+        credential_before = (inst / "data/panels/node1/node-credential.json").read_bytes()
         # Already joined: a fresh code is neither stored nor consumed.
         resp = self.srv.run(["join", "--name", "node1"],
                             {"RMD_NODE_JOIN_CODE": CODE})
@@ -520,7 +597,7 @@ class InstallTest(InstallerTestCase):
         self.assertEqual(cfg2["instance_id"], instance_id)
         self.assertEqual((inst / "certs/node.crt").read_bytes(), cert_before)
         self.assertEqual((inst / "certs/node.key").read_bytes(), key_before)
-        self.assertEqual((inst / "data/node-credential.json").read_bytes(),
+        self.assertEqual((inst / "data/panels/node1/node-credential.json").read_bytes(),
                          credential_before)
 
     def test_foreign_directory_refused_untouched(self):
@@ -581,7 +658,8 @@ class InstallTest(InstallerTestCase):
 class GatewayTest(InstallerTestCase):
     def setUp(self):
         super().setUp()
-        resp = self.install("gw1", IP1, mode="gateway")
+        resp = self.install("gw1", IP1, mode="gateway",
+                            panel=PANEL_A, code=CODE)
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
         # Gateway now owns 53/80/443 on IP1.
         self.srv.set_listeners([
@@ -593,55 +671,117 @@ class GatewayTest(InstallerTestCase):
               "0::/system.slice/rmd-node-gw1.service\n", 0o644)
         self.srv.clear_systemctl_log()
 
-    def join_logical(self, name):
-        return self.srv.run(["join", "--gateway", "gw1", "--name", name],
-                            {"RMD_NODE_JOIN_CODE": CODE})
+    def add_node(self, name, panel, code, extra=None):
+        # Fresh install on the same server/IP: separate connection to
+        # the existing gateway, with this customer's own panel/code.
+        return self.install(name, IP1, mode=None, panel=panel, code=code,
+                            extra=extra)
 
-    def test_logical_nodes_bind_nothing(self):
-        for name in ("alpha", "beta"):
-            resp = self.join_logical(name)
+    def test_each_node_separate_panel_code_and_credential(self):
+        for name, panel, code in (("alpha", PANEL_B, CODE2),
+                                  ("beta", PANEL_C, CODE3)):
+            resp = self.add_node(name, panel, code)
             self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
-            self.assertNotIn(CODE, resp.stdout + resp.stderr)
-            self.assertIn("منتظر تأیید مدیر در پنل", resp.stdout)
-            self.assertIn("سرویس کاربر نهایی", resp.stdout)
-            node_dir = self.srv.root / f"opt/rmd-node-gw1/nodes/{name}"
-            manifest = (node_dir / ".rmd-node-logical").read_text(
-                encoding="utf-8")
-            self.assertIn("join_state=pending-approval", manifest)
-            # Logical nodes have no separate code/env/bind/process.
-            self.assertFalse((node_dir / "node.env").exists())
-            for path in node_dir.rglob("*"):
-                if path.is_file():
-                    self.assertNotIn(CODE, path.read_text(encoding="utf-8"))
-        # No extra unit, no restart of the gateway or anything else.
+            out = resp.stdout + resp.stderr
+            self.assertNotIn(code, out)
+            self.assertIn(panel, out)
+            self.assertIn("اتصال جدا", out)
+            self.assertIn("منتظر تأیید مدیر در پنل همان مشتری", out)
+            self.assertFalse((self.srv.root / f"opt/rmd-node-{name}").exists())
+        cfg = self.config("gw1")
+        self.assertEqual(cfg["mode"], "gateway")
+        self.assertNotIn("panel_url", cfg)
+        self.assertEqual(cfg["panels"], [
+            {"name": "gw1", "panel_url": PANEL_A,
+             "data_dir": "/opt/rmd-node-gw1/data/panels/gw1",
+             "join_code_file": "/opt/rmd-node-gw1/data/panels/gw1/join-code"},
+            {"name": "alpha", "panel_url": PANEL_B,
+             "data_dir": "/opt/rmd-node-gw1/data/panels/alpha",
+             "join_code_file":
+                 "/opt/rmd-node-gw1/data/panels/alpha/join-code"},
+            {"name": "beta", "panel_url": PANEL_C,
+             "data_dir": "/opt/rmd-node-gw1/data/panels/beta",
+             "join_code_file": "/opt/rmd-node-gw1/data/panels/beta/join-code"},
+        ])
+        inst = self.srv.root / "opt/rmd-node-gw1"
+        credentials = set()
+        for name in ("gw1", "alpha", "beta"):
+            cred = inst / f"data/panels/{name}/node-credential.json"
+            self.assertTrue(cred.exists(), name)
+            credentials.add(cred.read_bytes())
+            join_file = inst / f"data/panels/{name}/join-code"
+            self.assertEqual(join_file.read_text(encoding="utf-8"), "")
+            self.assertEqual(
+                stat.S_IMODE(os.stat(join_file).st_mode), 0o600)
+        self.assertEqual(len(credentials), 3)
+        # One shared gateway process/unit only; no extra bind/unit.
         units = sorted(p.name for p in
                        (self.srv.root / "etc/systemd/system").glob("*.service"))
         self.assertEqual(units, ["rmd-node-gw1-update.service",
                                  "rmd-node-gw1.service"])
-        self.assertTrue((self.srv.root / "etc/systemd/system"
-                         / "rmd-node-gw1-update.path").exists())
         log = self.srv.systemctl_log()
-        self.assertNotIn("restart", log)
-        self.assertNotIn("stop", log)
+        self.assertIn("systemctl restart rmd-node-gw1.service", log)
+        self.srv.assert_only_own_service_calls(
+            self, ["rmd-node-gw1.service", "rmd-node-gw1-update.service",
+                   "rmd-node-gw1-update.path"])
 
-    def test_logical_status_and_list(self):
-        self.assertEqual(self.join_logical("alpha").returncode, 0)
+    def test_old_join_gateway_command_removed(self):
+        before = self.config("gw1")
+        resp = self.srv.run(["join", "--gateway", "gw1", "--name", "alpha"],
+                            {"RMD_NODE_JOIN_CODE": CODE2,
+                             "RMD_PANEL_URL": PANEL_B})
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("حذف شده", resp.stdout + resp.stderr)
+        self.assertIn("install --gateway gw1 --name alpha",
+                      resp.stdout + resp.stderr)
+        self.assertEqual(self.config("gw1"), before)
+        self.assertFalse(
+            (self.srv.root / "opt/rmd-node-gw1/data/panels/alpha").exists())
+
+    def test_add_node_requires_own_panel_and_code(self):
+        # Panel is never taken from the first customer.
+        resp = self.add_node("alpha", "", CODE2)
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("آدرس پنل همین مشتری", resp.stdout + resp.stderr)
+        resp = self.add_node("alpha", PANEL_B, "")
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("کد یک‌بارمصرف همین مشتری", resp.stdout + resp.stderr)
+        self.assertEqual([p["name"] for p in self.config("gw1")["panels"]],
+                         ["gw1"])
+
+    def test_node_cannot_move_to_another_panel(self):
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
+        before = self.config("gw1")
+        resp = self.add_node("alpha", PANEL_A, CODE3)
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("به پنل دیگری منتقل نمی‌شود",
+                      resp.stdout + resp.stderr)
+        self.assertEqual(self.config("gw1"), before)
+
+    def test_status_and_list_per_node(self):
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
         resp = self.srv.run(["status", "--gateway", "gw1", "--name", "alpha"])
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
-        self.assertIn("نود منطقی", resp.stdout)
+        self.assertIn("نود: alpha", resp.stdout)
+        self.assertIn(PANEL_B, resp.stdout)
         self.assertIn("pending approval", resp.stdout)
-        self.assertNotIn(CODE, resp.stdout + resp.stderr)
+        self.assertNotIn(CODE2, resp.stdout + resp.stderr)
+        # Without --gateway the connection is found on its own.
+        resp = self.srv.run(["status", "--name", "alpha"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertIn(PANEL_B, resp.stdout)
         resp = self.srv.run(["status", "--name", "gw1"])
         self.assertIn("alpha", resp.stdout)
+        self.assertIn(PANEL_A, resp.stdout)
+        self.assertIn(PANEL_B, resp.stdout)
         resp = self.srv.run(["list"])
         self.assertIn("gw1", resp.stdout)
         self.assertIn("alpha", resp.stdout)
+        self.assertIn(PANEL_B, resp.stdout)
         self.assertIn("pending-approval", resp.stdout)
 
-    def test_install_prompts_node_name(self):
-        # No --name: installer asks for the node name on the terminal
-        # and installs under exactly that name.
-        import pty, select
+    def run_pty(self, args, env_extra, inputs):
+        import fcntl, pty, select, termios
         env = dict(os.environ)
         env["PATH"] = f"{self.srv.bin}:{env['PATH']}"
         env["RMD_NODE_ROOT"] = str(self.srv.root)
@@ -649,15 +789,22 @@ class GatewayTest(InstallerTestCase):
         env["RMD_NODE_HEALTH_STABLE"] = "1"
         env["RMD_NODE_JOIN_WAIT_SECONDS"] = "0"
         env["TMPDIR"] = str(self.srv.tmpdir)
-        env["RMD_PANEL_URL"] = "https://connect.example.com"
-        env["RMD_NODE_JOIN_CODE"] = CODE
+        env.pop("RMD_PANEL_URL", None)
+        env.pop("RMD_NODE_JOIN_CODE", None)
+        env.update(env_extra or {})
         master, slave = pty.openpty()
+
+        def preexec():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
         proc = subprocess.Popen(
-            ["bash", str(SCRIPT), "install", "--ip", IP2],
+            ["bash", str(SCRIPT)] + args,
             stdin=slave, stdout=slave, stderr=slave, env=env,
-            close_fds=True)
+            close_fds=True, preexec_fn=preexec)
         os.close(slave)
-        os.write(master, b"alpha-node\n")
+        for line in inputs:
+            os.write(master, (line + "\n").encode())
         out = b""
         while True:
             r, _, _ = select.select([master], [], [], 30)
@@ -671,7 +818,6 @@ class GatewayTest(InstallerTestCase):
                 break
             out += chunk
             if proc.poll() is not None:
-                # drain
                 try:
                     while True:
                         chunk = os.read(master, 4096)
@@ -682,66 +828,189 @@ class GatewayTest(InstallerTestCase):
                 break
         proc.wait(timeout=30)
         os.close(master)
-        text = out.decode("utf-8", "replace")
-        self.assertEqual(proc.returncode, 0, text)
+        return proc.returncode, out.decode("utf-8", "replace")
+
+    def test_install_prompts_node_name_panel_and_code(self):
+        # Fresh node on the same server: name, this customer's panel
+        # address and this customer's code are all asked, in order.
+        rc, text = self.run_pty(
+            ["install", "--ip", IP1], {}, ["alpha", PANEL_B, CODE2])
+        self.assertEqual(rc, 0, text)
         self.assertIn("اسم نود را وارد کنید", text)
-        self.assertTrue((self.srv.root / "opt/rmd-node-alpha-node").exists(), text)
+        self.assertIn("آدرس پنل همین مشتری", text)
+        self.assertIn("کد یک‌بارمصرف اتصال همین مشتری", text)
+        self.assertLess(text.index("اسم نود"), text.index("آدرس پنل"))
+        self.assertLess(text.index("آدرس پنل"), text.index("کد یک‌بارمصرف"))
+        panels = self.config("gw1")["panels"]
+        self.assertEqual(panels[-1]["name"], "alpha")
+        self.assertEqual(panels[-1]["panel_url"], PANEL_B)
+
+    def test_install_prompts_node_name(self):
+        # No --name on a free IP: installer asks for the node name and
+        # installs under exactly that name.
+        rc, text = self.run_pty(
+            ["install", "--ip", IP2],
+            {"RMD_PANEL_URL": PANEL_A, "RMD_NODE_JOIN_CODE": CODE},
+            ["alpha-node"])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("اسم نود را وارد کنید", text)
+        self.assertTrue((self.srv.root / "opt/rmd-node-alpha-node").exists(),
+                        text)
         # With --name given, it must not ask again.
         self.srv.set_listeners([])
         resp = self.srv.run(["install", "--name", "alpha-node", "--ip", IP2],
-                            {"RMD_NODE_JOIN_CODE": CODE})
+                            {"RMD_NODE_JOIN_CODE": CODE,
+                             "RMD_PANEL_URL": PANEL_A})
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
         self.assertNotIn("اسم نود را وارد کنید", resp.stdout + resp.stderr)
 
-    def test_usage_report_per_node(self):
-        self.assertEqual(self.join_logical("alpha").returncode, 0)
-        # The installed binary renders the report; the installer must
-        # delegate to it for this gateway/logical node only.
+    def test_usage_numbered_menu(self):
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
+        self.assertEqual(self.add_node("beta", PANEL_C, CODE3).returncode, 0)
+        # The installed binary renders the report; the installer shows a
+        # numbered list, reads the choice and prints only name,
+        # online/offline and today/month/total — no user IP.
         write(self.srv.root / "opt/rmd-node-gw1/bin/rmd-node",
               '#!/bin/sh\n'
+              'tenant=""; prev=""\n'
+              'for a in "$@"; do [ "$prev" = "-tenant" ] && tenant="$a"; prev="$a"; done\n'
               'echo "args:$*"\n'
-              'echo "نام نود: alpha"\n'
+              'echo "نام نود: $tenant"\n'
               'echo "  وضعیت: آنلاین"\n'
               'echo "  مصرف امروز: 4 مگابایت"\n'
-              'echo "  مصرف این ماه: 4 مگابایت"\n'
-              'echo "  مصرف کل: 4 مگابایت"\n')
-        resp = self.srv.run(["usage", "--gateway", "gw1", "--name", "alpha"])
+              'echo "  مصرف این ماه: 9 مگابایت"\n'
+              'echo "  مصرف کل: 12 مگابایت"\n'
+              'echo "  آی‌پی کاربر: 198.51.100.7"\n'
+              f'echo "  join_code={CODE3}"\n')
+        # Choose beta (3rd) with a Persian digit; no name in the command.
+        resp = self.srv.run(["usage"], input_text="۳\n")
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
-        self.assertIn("node usage", resp.stdout)
-        self.assertIn("-tenant alpha", resp.stdout)
-        self.assertIn("مصرف امروز", resp.stdout)
-        self.assertNotIn(CODE, resp.stdout + resp.stderr)
-        resp = self.srv.run(["usage", "--name", "gw1"])
-        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
-        self.assertNotIn("-tenant", resp.stdout)
+        out = resp.stdout + resp.stderr
+        self.assertIn("۱. gw1", out)
+        self.assertIn("۲. alpha", out)
+        self.assertIn("۳. beta", out)
+        self.assertIn("یکی از نودها را انتخاب کن", out)
+        self.assertIn("نام نود: beta", out)
+        self.assertIn("آنلاین", out)
+        self.assertIn("مصرف امروز", out)
+        self.assertIn("مصرف این ماه", out)
+        self.assertIn("مصرف کل", out)
+        self.assertNotIn("198.51.100.7", out)
+        self.assertNotIn("آی‌پی کاربر", out)
+        self.assertNotIn("args:", out)
+        self.assertNotIn(CODE3, out)
+        # Invalid choice and name-in-command are refused.
+        resp = self.srv.run(["usage"], input_text="9\n")
+        self.assertNotEqual(resp.returncode, 0)
+        resp = self.srv.run(["usage", "--name", "alpha"], input_text="1\n")
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("لیست شماره‌دار", resp.stdout + resp.stderr)
 
-    def test_uninstall_logical_only_itself(self):
-        self.assertEqual(self.join_logical("alpha").returncode, 0)
-        self.assertEqual(self.join_logical("beta").returncode, 0)
+    def test_compact_config_and_usage_by_panel_status(self):
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
+        # A compact (single-line) node.json must still be read exactly.
+        cfg_path = self.srv.root / "opt/rmd-node-gw1/node.json"
+        cfg_path.write_text(json.dumps(self.config("gw1")),
+                            encoding="utf-8")
+        self.assertEqual(self.add_node("beta", PANEL_C, CODE3).returncode, 0)
+        self.assertEqual(
+            [(p["name"], p["panel_url"])
+             for p in self.config("gw1")["panels"]],
+            [("gw1", PANEL_A), ("alpha", PANEL_B), ("beta", PANEL_C)])
+        # Same tenant_id on two panels: usage follows the panel field,
+        # sums only alpha, and never shows a user IP.
+        import time
+        status = {
+            "name": "gw1", "serving": True,
+            "updated_at": int(time.time()),
+            "tenants": [
+                {"tenant_id": "node-1", "panel": "alpha",
+                 "name": "نود آلفا", "online": True,
+                 "usage_today_bytes": 1048576,
+                 "usage_month_bytes": 2097152,
+                 "usage_total_bytes": 3145728},
+                {"tenant_id": "node-1", "panel": "beta",
+                 "name": "نود بتا", "online": True,
+                 "usage_today_bytes": 999999999,
+                 "usage_month_bytes": 999999999,
+                 "usage_total_bytes": 999999999},
+            ],
+            "panels": [
+                {"name": "alpha", "state": "serving", "serving": True},
+                {"name": "beta", "state": "serving", "serving": True},
+            ],
+        }
+        write(self.srv.root / "opt/rmd-node-gw1/data/status.json",
+              json.dumps(status), 0o644)
+        write(self.srv.root / "opt/rmd-node-gw1/bin/rmd-node",
+              '#!/bin/sh\necho should-not-run 198.51.100.9\nexit 9\n')
+        resp = self.srv.run(["usage"], input_text="2\n")
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("نام نود: alpha", out)
+        self.assertIn("وضعیت: آنلاین", out)
+        self.assertIn("مصرف امروز: 1 مگابایت", out)
+        self.assertIn("مصرف این ماه: 2 مگابایت", out)
+        self.assertIn("مصرف کل: 3 مگابایت", out)
+        self.assertNotIn("should-not-run", out)
+        self.assertNotIn("198.51.100.9", out)
+        self.assertNotIn("999", out)
+
+    def test_uninstall_one_node_only_itself(self):
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
+        self.assertEqual(self.add_node("beta", PANEL_C, CODE3).returncode, 0)
+        inst = self.srv.root / "opt/rmd-node-gw1"
+        beta_cred = (inst / "data/panels/beta/node-credential.json").read_bytes()
         self.srv.clear_systemctl_log()
         resp = self.srv.run(["uninstall", "--gateway", "gw1",
                              "--name", "alpha", "--yes"])
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
-        self.assertFalse((self.srv.root / "opt/rmd-node-gw1/nodes/alpha").exists())
-        self.assertTrue((self.srv.root / "opt/rmd-node-gw1/nodes/beta").exists())
+        self.assertFalse((inst / "data/panels/alpha").exists())
+        self.assertTrue((inst / "data/panels/beta").exists())
+        self.assertEqual(
+            (inst / "data/panels/beta/node-credential.json").read_bytes(),
+            beta_cred)
+        self.assertEqual([p["name"] for p in self.config("gw1")["panels"]],
+                         ["gw1", "beta"])
         self.assertTrue((self.srv.root /
                          "etc/systemd/system/rmd-node-gw1.service").exists())
         log = self.srv.systemctl_log()
-        self.assertNotIn("stop", log)
-        self.assertNotIn("restart", log)
+        self.assertIn("systemctl restart rmd-node-gw1.service", log)
+        self.srv.assert_only_own_service_calls(
+            self, ["rmd-node-gw1.service", "rmd-node-gw1-update.service",
+                   "rmd-node-gw1-update.path"])
+        # Deleting by node name alone finds its gateway too.
+        resp = self.srv.run(["uninstall", "--name", "beta", "--yes"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertEqual([p["name"] for p in self.config("gw1")["panels"]],
+                         ["gw1"])
 
-    def test_reinstall_gateway_without_mode_preserves_gateway(self):
-        resp = self.srv.run(["install", "--name", "gw1"])
+    def test_reinstall_gateway_preserves_all_connections(self):
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
+        before = self.config("gw1")["panels"]
+        resp = self.srv.run(["install", "--name", "gw1"],
+                            {"RMD_PANEL_URL": "", "RMD_NODE_JOIN_CODE": ""})
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
         manifest = (self.srv.root / "opt/rmd-node-gw1/.rmd-node-instance"
                     ).read_text(encoding="utf-8")
         self.assertIn("mode=gateway", manifest)
+        self.assertEqual(self.config("gw1")["panels"], before)
 
-    def test_join_logical_under_standalone_refused(self):
-        self.assertEqual(self.install("solo", IP2).returncode, 0)
-        resp = self.srv.run(["join", "--gateway", "solo", "--name", "alpha"],
-                            {"RMD_NODE_JOIN_CODE": CODE})
-        self.assertNotEqual(resp.returncode, 0)
+    def test_join_existing_connection_uses_its_own_panel(self):
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
+        inst = self.srv.root / "opt/rmd-node-gw1"
+        # Simulate a connection whose join never completed.
+        (inst / "data/panels/alpha/node-credential.json").unlink()
+        (inst / "data/panels/alpha/status.json").unlink()
+        resp = self.srv.run(["join", "--name", "alpha"],
+                            {"RMD_NODE_JOIN_CODE": CODE3,
+                             "RMD_PANEL_URL": ""})
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertIn(PANEL_B, resp.stdout)
+        panels = {p["name"]: p for p in self.config("gw1")["panels"]}
+        self.assertEqual(panels["alpha"]["panel_url"], PANEL_B)
+        self.assertTrue(
+            (inst / "data/panels/alpha/node-credential.json").exists())
 
 
 class UpdateUninstallTest(InstallerTestCase):
@@ -774,7 +1043,7 @@ class UpdateUninstallTest(InstallerTestCase):
         foreign_before = self.srv.foreign_snapshot()
         inst = self.srv.root / "opt/rmd-node-node1"
         old_binary = (inst / "bin/rmd-node").read_text(encoding="utf-8")
-        credential_before = (inst / "data/node-credential.json").read_bytes()
+        credential_before = (inst / "data/panels/node1/node-credential.json").read_bytes()
         # New release binary differs; first start after update fails.
         write(self.srv.fake_binary, '#!/bin/sh\necho "rmd-node fake 2.0.0"\n')
         self.srv.fail_next_start("rmd-node-node1.service")
@@ -783,7 +1052,7 @@ class UpdateUninstallTest(InstallerTestCase):
         self.assertIn("برگشت", resp.stdout + resp.stderr)
         self.assertEqual((inst / "bin/rmd-node").read_text(encoding="utf-8"),
                          old_binary)
-        self.assertEqual((inst / "data/node-credential.json").read_bytes(),
+        self.assertEqual((inst / "data/panels/node1/node-credential.json").read_bytes(),
                          credential_before)
         self.assertTrue((self.srv.root / "opt/rmd-node-node2").exists())
         self.srv.assert_only_own_service_calls(
@@ -856,11 +1125,11 @@ class UpdateUninstallTest(InstallerTestCase):
         self.assertNotIn(CODE, resp.stdout + resp.stderr)
         self.assertNotIn(FAKE_CREDENTIAL, resp.stdout + resp.stderr)
         self.assertIn("pending approval", resp.stdout)
-        self.assertIn("سرویس کاربر نهایی فعال نیست", resp.stdout)
+        self.assertIn("سرویس کاربر نهایی آن نود فعال نیست", resp.stdout)
         for needle in FORBIDDEN:
             self.assertNotIn(needle, resp.stdout + resp.stderr, needle)
         # After admin approval the agent reports serving=true.
-        write(self.srv.root / "opt/rmd-node-node1/data/status.json",
+        write(self.srv.root / "opt/rmd-node-node1/data/panels/node1/status.json",
               '{"state":"serving","enabled":true,"serving":true,'
               '"joined":true}\n', 0o600)
         resp = self.srv.run(["status", "--name", "node1"])
@@ -882,7 +1151,7 @@ class JoinCodeAutoDetectTest(InstallerTestCase):
         self.assertNotIn(CODE, out)
         self.assertIn("IP نود خودکار تشخیص داده شد: " + IP2, out)
         self.assertIn("منتظر تأیید مدیر در پنل", out)
-        self.assertIn("سرویس کاربر نهایی فعال نیست", out)
+        self.assertIn("سرویس کاربر نهایی این نود فعال نیست", out)
         inst = self.srv.root / "opt/rmd-node-node1"
         cfg = json.loads((inst / "node.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg["bind_ip"], IP2)
@@ -949,7 +1218,7 @@ class JoinCodeAutoDetectTest(InstallerTestCase):
     def test_install_without_code_waits_then_legacy_env_join(self):
         resp = self.install(env_extra={"RMD_NODE_JOIN_CODE": ""})
         self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
-        self.assertIn("هنوز وصل نشده", resp.stdout + resp.stderr)
+        self.assertIn("هنوز به پنل خودش وصل نشده", resp.stdout + resp.stderr)
         log = self.srv.systemctl_log()
         self.assertNotIn("restart rmd-node-node1.service", log)
         resp = self.srv.run(["status", "--name", "node1"])
@@ -975,7 +1244,7 @@ class JoinCodeAutoDetectTest(InstallerTestCase):
         self.assertNotIn(CODE, resp.stdout + resp.stderr)
         self.assertIn("منتظر تأیید مدیر در پنل", resp.stdout)
         self.assertTrue((self.srv.root /
-                         "opt/rmd-node-node2/data/node-credential.json"
+                         "opt/rmd-node-node2/data/panels/node2/node-credential.json"
                          ).exists())
 
     def test_no_domain_option_skips_detected_hostname(self):

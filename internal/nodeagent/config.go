@@ -19,6 +19,13 @@
 //     registered source IP, disambiguated by the queried domain or
 //     SNI/Host destination when an address is registered under more than
 //     one tenant. Users, plans, usage and enable/disable are per tenant.
+//
+// A gateway may also carry several panel connections (the panels array):
+// each logical node sold to a different customer joins ONLY that
+// customer's panel, with its own join code, instance_id, Ed25519 key,
+// credential, applied config and tenants, while the shared ports are
+// still bound exactly once by this one process. With no panels array the
+// historical single-panel behaviour (panel_url + data_dir) is unchanged.
 package nodeagent
 
 import (
@@ -62,7 +69,9 @@ type InstanceConfig struct {
 	// InstanceID is this process's stable identity, sent at join so a
 	// retried join (response lost after the code was consumed) can be
 	// recognised server-side. Empty: generated once and persisted in
-	// DataDir/identity.json.
+	// DataDir/identity.json. With Panels set each connection gets its
+	// own instance_id (this value, when set, is only a prefix:
+	// "<instance_id>-<panel name>"), persisted in its own data dir.
 	InstanceID string `json:"instance_id,omitempty"`
 	Mode       Mode   `json:"mode,omitempty"` // dedicated (default) | gateway
 	// Name is a human label reported to the panel.
@@ -70,8 +79,16 @@ type InstanceConfig struct {
 	// PanelURL is the base address of the RMD panel this node joins
 	// (https://…), exactly as shown in the panel's join instructions.
 	// The RMD_PANEL_URL environment variable overrides it. Required:
-	// the open-source binary embeds no panel address.
+	// the open-source binary embeds no panel address. Ignored when
+	// Panels is set: each connection then carries its own panel_url,
+	// and neither this field nor RMD_PANEL_URL may redirect another
+	// customer's node to the first panel.
 	PanelURL string `json:"panel_url,omitempty"`
+
+	// Panels lists the independent panel connections this gateway
+	// serves, one per customer/panel. Empty (the historical shape)
+	// means one connection built from PanelURL/DataDir above.
+	Panels []PanelConnectionConfig `json:"panels,omitempty"`
 
 	// BindIP is the single IPv4 address every end-user listener binds.
 	// Empty (the normal case) means the node detects it itself; set it
@@ -97,7 +114,9 @@ type InstanceConfig struct {
 	// Default: <data_dir>/node.log.
 	LogFile string `json:"log_file,omitempty"`
 	// CredentialFile overrides where the join credential is stored.
-	// Default: <data_dir>/node-credential.json (0600).
+	// Default: <data_dir>/node-credential.json (0600). Ignored with
+	// Panels set: every connection stores its credential inside its
+	// own data dir, never in a file shared with another panel.
 	CredentialFile string `json:"credential_file,omitempty"`
 
 	DNSPort   int `json:"dns_port,omitempty"`   // default 53
@@ -139,6 +158,26 @@ type InstanceConfig struct {
 	configDir string
 	// configPath is the file itself.
 	configPath string
+}
+
+// PanelConnectionConfig is one panel connection of a multi-panel
+// gateway: a logical node sold to one customer joins only this panel.
+//
+//	{"name":"alpha","panel_url":"https://panel-a.example.com",
+//	 "data_dir":"panels/alpha","join_code_file":"panels/alpha.join"}
+//
+// Name namespaces the connection's tenants internally, so the same
+// tenant_id arriving from two panels never collides. DataDir holds
+// this connection's identity, Ed25519 key, credential, applied-config
+// cache and tenant databases — never shared with another connection.
+// JoinCodeFile holds this connection's one-time join code; it is read
+// only for this panel and deleted after a successful join. Relative
+// paths resolve against the config file's directory.
+type PanelConnectionConfig struct {
+	Name         string `json:"name"`
+	PanelURL     string `json:"panel_url"`
+	DataDir      string `json:"data_dir,omitempty"`
+	JoinCodeFile string `json:"join_code_file,omitempty"`
 }
 
 type TLSConfig struct {
@@ -184,12 +223,23 @@ func (c *InstanceConfig) resolve(p string) string {
 }
 
 func (c *InstanceConfig) applyDefaultsAndValidate() error {
-	if env := strings.TrimSpace(os.Getenv("RMD_PANEL_URL")); env != "" {
-		c.PanelURL = env
+	// RMD_PANEL_URL is a single-panel override. With a panels array it
+	// must not redirect every customer's node to one panel, so it is
+	// ignored there (each connection's panel_url is authoritative).
+	if len(c.Panels) == 0 {
+		if env := strings.TrimSpace(os.Getenv("RMD_PANEL_URL")); env != "" {
+			c.PanelURL = env
+		}
 	}
 	c.PanelURL = strings.TrimSuffix(strings.TrimSpace(c.PanelURL), "/")
 	if c.Mode == "" {
-		c.Mode = ModeDedicated
+		if len(c.Panels) > 0 {
+			// Several panels behind one shared IP/port set is the
+			// gateway shape by construction.
+			c.Mode = ModeGateway
+		} else {
+			c.Mode = ModeDedicated
+		}
 	}
 	if c.Mode != ModeDedicated && c.Mode != ModeGateway {
 		return fmt.Errorf("node config: mode %q is not %q or %q", c.Mode, ModeDedicated, ModeGateway)
@@ -351,8 +401,66 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 	} else {
 		c.CredentialFile = c.resolve(c.CredentialFile)
 	}
+	return c.validatePanels()
+}
+
+// validatePanels resolves and checks the multi-panel connections. The
+// isolation rules are enforced here, at load time, so a config that
+// would mix two customers fails loudly instead of at runtime: unique
+// names, unique data directories (identity/key/credential/applied
+// config/tenants live there) and unique join-code files (one
+// customer's one-time code can never be spent on another panel).
+func (c *InstanceConfig) validatePanels() error {
+	if len(c.Panels) == 0 {
+		return nil
+	}
+	if len(c.Panels) > 64 {
+		return fmt.Errorf("node config: panels has %d entries, limit is 64", len(c.Panels))
+	}
+	names := map[string]bool{}
+	dataDirs := map[string]string{}
+	joinFiles := map[string]string{}
+	for i := range c.Panels {
+		p := &c.Panels[i]
+		p.Name = strings.TrimSpace(p.Name)
+		if !instanceIDPattern.MatchString(p.Name) {
+			return fmt.Errorf("node config: panels[%d].name %q must match %s", i, p.Name, instanceIDPattern)
+		}
+		if names[p.Name] {
+			return fmt.Errorf("node config: duplicate panel name %q in panels", p.Name)
+		}
+		names[p.Name] = true
+		if c.InstanceID != "" && len(c.InstanceID)+1+len(p.Name) > 64 {
+			return fmt.Errorf("node config: instance_id %q plus panel name %q exceeds 64 characters; shorten instance_id or drop it so each panel generates its own", c.InstanceID, p.Name)
+		}
+		p.PanelURL = strings.TrimSuffix(strings.TrimSpace(p.PanelURL), "/")
+		if err := validateBaseURL(p.PanelURL); err != nil {
+			return fmt.Errorf("node config: panel %q: %w", p.Name, err)
+		}
+		if strings.TrimSpace(p.DataDir) == "" {
+			p.DataDir = filepath.Join(c.DataDir, "panels", p.Name)
+		} else {
+			p.DataDir = c.resolve(strings.TrimSpace(p.DataDir))
+		}
+		p.DataDir = filepath.Clean(p.DataDir)
+		if other, dup := dataDirs[p.DataDir]; dup {
+			return fmt.Errorf("node config: panels %q and %q share data_dir %s — each panel connection needs its own identity, credential and tenants", other, p.Name, p.DataDir)
+		}
+		dataDirs[p.DataDir] = p.Name
+		if strings.TrimSpace(p.JoinCodeFile) != "" {
+			p.JoinCodeFile = filepath.Clean(c.resolve(strings.TrimSpace(p.JoinCodeFile)))
+			if other, dup := joinFiles[p.JoinCodeFile]; dup {
+				return fmt.Errorf("node config: panels %q and %q share join_code_file %s — a one-time join code belongs to exactly one panel", other, p.Name, p.JoinCodeFile)
+			}
+			joinFiles[p.JoinCodeFile] = p.Name
+		}
+	}
 	return nil
 }
+
+// MultiPanel reports whether this instance serves several independent
+// panel connections behind the shared gateway ports.
+func (c *InstanceConfig) MultiPanel() bool { return len(c.Panels) > 0 }
 
 func clampHeartbeatSec(sec int) int {
 	if sec < 5 {

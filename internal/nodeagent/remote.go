@@ -44,11 +44,14 @@ type RemoteConfig struct {
 	Enabled       *bool `json:"enabled,omitempty"`
 	// ExpiresAt is the whole node/gateway expiry (unix/RFC3339); past it
 	// listeners close exactly like a disable.
-	ExpiresAt       FlexUnix       `json:"expires_at,omitempty"`
-	DefaultTenantID string         `json:"default_tenant_id,omitempty"`
-	Tenants         []RemoteTenant `json:"tenants,omitempty"`
+	ExpiresAt       FlexUnix `json:"expires_at,omitempty"`
+	DefaultTenantID string   `json:"default_tenant_id,omitempty"`
+	// Tenants has no omitempty: an explicit empty array (every
+	// logical node deleted) must survive a JSON round trip and stay
+	// distinguishable from the legacy shape with no tenants field.
+	Tenants []RemoteTenant `json:"tenants"`
 
-	// Legacy single-tenant fields (used only when Tenants is empty).
+	// Legacy single-tenant fields (used only when Tenants is absent).
 	Domain       string   `json:"domain,omitempty"`
 	AllowedPlans []string `json:"allowed_plans,omitempty"`
 	// PlanDefinitions is the panel-synced gaming category set
@@ -199,7 +202,11 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 	}
 	out := &normalizedConfig{version: rc.ConfigVersion, enabled: rc.Enabled == nil || *rc.Enabled, expiresAt: int64(rc.ExpiresAt)}
 	tenants := rc.Tenants
-	if len(tenants) == 0 {
+	// An explicit empty tenants array is a snapshot with every
+	// logical node deleted: it applies as zero tenants (this panel
+	// serves nobody; other panels on the gateway are untouched).
+	// Only an ABSENT tenants field is the legacy single-tenant shape.
+	if len(tenants) == 0 && rc.Tenants == nil {
 		id := fallbackTenantID
 		if id == "" {
 			id = "default"
