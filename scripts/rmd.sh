@@ -28,6 +28,11 @@ print(f"رمز ثبت‌شده در کانفیگ: {s.get('admin_password','')}")
 PY
 }
 edit_config() { # key value
+  case "$1" in
+    port) case "$2" in ''|*[!0-9]*) echo "پورت نامعتبر است." >&2; return 1;; esac; [ "$2" -ge 1 ] && [ "$2" -le 65535 ] || { echo "پورت نامعتبر است." >&2; return 1; } ;;
+    password) [ -n "$2" ] || { echo "رمز نمی‌تواند خالی باشد." >&2; return 1; } ;;
+    domain) case "$2" in ''|*/*|*' '*|*example.com*) echo "دامنه نامعتبر است." >&2; return 1;; esac ;;
+  esac
   python3 - "$CONFIG" "$1" "$2" <<'PY'
 import json,sys
 p,k,v=sys.argv[1],sys.argv[2],sys.argv[3]
@@ -40,6 +45,7 @@ elif k=="ip":
 elif k=="password": c.setdefault("server",{})["admin_password"]=v
 json.dump(c,open(p,"w"),ensure_ascii=False,indent=2)
 PY
+  [ $? -eq 0 ] || { echo "تغییر کانفیگ ناموفق بود." >&2; return 1; }
   systemctl restart rmd-panel 2>/dev/null || true
   echo "انجام شد و پنل ری‌استارت شد."
 }

@@ -54,6 +54,8 @@ ADMIN_EMAIL="${RMD_ADMIN_EMAIL:-}"
 DRY_RUN="${RMD_DRY_RUN:-0}"
 SHOW_INFO=0
 WITH_NODE="${RMD_WITH_NODE:-0}"
+WITH_NODE_GIVEN=0
+[ -n "${RMD_WITH_NODE:-}" ] && WITH_NODE_GIVEN=1
 RELEASE_SHA256=""
 
 TMP_BIN=""
@@ -138,7 +140,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --domain)       [ $# -ge 2 ] || die "برای --domain مقدار بدهید."; DOMAIN="$2"; shift 2 ;;
         --ip)           IP_MODE=1; shift ;;
-        --with-node)    WITH_NODE=1; shift ;;
+        --with-node)    WITH_NODE=1; WITH_NODE_GIVEN=1; shift ;;
+        --without-node) WITH_NODE=0; WITH_NODE_GIVEN=1; shift ;;
         --email)        [ $# -ge 2 ] || die "برای --email مقدار بدهید."; ADMIN_EMAIL="$2"; shift 2 ;;
         --dry-run)      DRY_RUN=1; shift ;;
         --show-info)    SHOW_INFO=1; shift ;;
@@ -561,12 +564,13 @@ else
     # python3 نباشد یا JSON خراب باشد، فایل دست‌نخورده می‌ماند و نصب
     # نمی‌شکند (مقادیر قدیمی در هر حال نادیده گرفته می‌شوند).
     if command -v python3 >/dev/null 2>&1; then
-        if python3 - "${INSTALL_DIR}/config.json" "${DOMAIN}" "${IP_MODE}" "${WITH_NODE}" <<'PYEOF'
+        if python3 - "${INSTALL_DIR}/config.json" "${DOMAIN}" "${IP_MODE}" "${WITH_NODE}" "${WITH_NODE_GIVEN}" <<'PYEOF'
 import json, os, stat, sys, tempfile
 path = sys.argv[1]
 want_domain = sys.argv[2] if len(sys.argv) > 2 else None
 ip_mode = len(sys.argv) > 3 and sys.argv[3] == "1"
 with_node = len(sys.argv) > 4 and sys.argv[4] == "1"
+with_node_given = len(sys.argv) > 5 and sys.argv[5] == "1"
 try:
     with open(path, encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -579,14 +583,15 @@ retired = [k for k, v in cfg.items() if isinstance(v, dict)
 for k in retired:
     cfg.pop(k, None)
 changed = bool(retired)
-for section in ("dns", "sniproxy"):
-    sec = cfg.get(section)
-    if not isinstance(sec, dict):
-        sec = {}
-        cfg[section] = sec
-    if sec.get("enabled") is not (not with_node):
-        sec["enabled"] = not with_node
-        changed = True
+if with_node_given:
+    for section in ("dns", "sniproxy"):
+        sec = cfg.get(section)
+        if not isinstance(sec, dict):
+            sec = {}
+            cfg[section] = sec
+        if sec.get("enabled") is not (not with_node):
+            sec["enabled"] = not with_node
+            changed = True
 if want_domain is not None:
     tls = cfg.get("tls")
     if not isinstance(tls, dict):

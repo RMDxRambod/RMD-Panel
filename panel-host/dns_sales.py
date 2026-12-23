@@ -2636,14 +2636,16 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
     order = get_order(conn, order_id)
     if order is None or \
             str(order["telegram_user_id"]) != str(telegram_user_id) \
-            or order["status"] != "rejected":
+            or order["status"] != "rejected" \
+            or int(order["receipt_resubmits"] or 0) >= 3:
         return False
     cur = conn.execute(
         "UPDATE sales_orders SET status='pending',receipt_file_id=?,"
         "receipt_kind=?,receipt_text=?,reject_reason='',"
         "receipt_resubmits=receipt_resubmits+1,decided_by='',"
         "decided_at=NULL,receipt_submitted_at=?,updated_at=? "
-        "WHERE id=? AND telegram_user_id=? AND status='rejected'",
+        "WHERE id=? AND telegram_user_id=? AND status='rejected' "
+        "AND receipt_resubmits < 3",
         (receipt_file_id, receipt_kind, (receipt_text or "")[:2000],
          now, now, order_id, str(telegram_user_id)))
     if not cur.rowcount:

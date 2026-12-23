@@ -3515,7 +3515,11 @@ SAFE_SETTING_KEYS = [
     "dns_sales_panel_discount_12m",
     "dns_sales_panel_qty_threshold",
     "dns_sales_panel_qty_discount",
-    "active_sub_theme_id",
+    "dns_sales_payg_display_dns_price",
+    "dns_sales_payg_fixed_hourly", "dns_sales_payg_user_hourly",
+    "dns_sales_payg_min_charge", "dns_sales_panel_min_balance",
+    "dns_sales_panel_default_node_mode", "dns_sales_referral_percent",
+    "dns_sales_banner", "active_sub_theme_id",
     "plan_rules_json",
 ]
 
@@ -8495,7 +8499,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.25"
+PANEL_VERSION = "1.0.26"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
