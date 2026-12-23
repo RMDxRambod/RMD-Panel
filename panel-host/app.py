@@ -1089,6 +1089,7 @@ CREATE TABLE IF NOT EXISTS gateways (
     update_url TEXT NOT NULL DEFAULT '',
     update_sha256 TEXT NOT NULL DEFAULT '',
     update_status TEXT NOT NULL DEFAULT '',
+    arch TEXT NOT NULL DEFAULT '',
     uptime_seconds INTEGER,
     last_applied_config_version INTEGER,
     joined_at INTEGER,
@@ -1686,6 +1687,7 @@ def migrate_db(conn):
             ("update_url", "TEXT NOT NULL DEFAULT ''"),
             ("update_sha256", "TEXT NOT NULL DEFAULT ''"),
             ("update_status", "TEXT NOT NULL DEFAULT ''"),
+            ("arch", "TEXT NOT NULL DEFAULT ''"),
             ("owner_reseller_id", "TEXT NOT NULL DEFAULT ''")):
         if gateway_cols and name not in gateway_cols:
             conn.execute("ALTER TABLE gateways ADD COLUMN %s %s"
@@ -7679,6 +7681,11 @@ def handle_nodes(app, req, conn):
             "update-gw-%s" % gid,
             "Node update" if en else "آپدیت نود",
             '<form method="post" action="/admin/nodes/gateways/%s/'
+            'update-latest">%s'
+            '<button class="btn" type="submit" style="width:100%%">'
+            '%s</button></form>'
+            '<p class="muted small">%s</p>'
+            '<form method="post" action="/admin/nodes/gateways/%s/'
             'update-directive">%s'
             '<label>%s</label>'
             '<input type="text" name="update_version" dir="ltr" '
@@ -7696,6 +7703,16 @@ def handle_nodes(app, req, conn):
             '</button><button class="btn" type="submit">%s</button>'
             '</div></form>'
             % (gid, csrf_field(csrf),
+               "⬆ Update to latest version" if en else
+               "⬆ آپدیت به آخرین نسخه",
+               "One click: the panel fetches the latest release "
+               "and its checksum; the server verifies it and "
+               "rolls back automatically if anything fails."
+               if en else
+               "با یک کلیک آخرین نسخه و چک‌سامش گرفته می‌شود؛ "
+               "سرور خودش بررسی می‌کند و اگر مشکلی پیش بیاید "
+               "خودکار به نسخه قبلی برمی‌گردد.",
+               gid, csrf_field(csrf),
                "Version" if en else "نسخه",
                esc(gw["update_version"]),
                "Binary URL (HTTPS)" if en else
@@ -7930,6 +7947,104 @@ def handle_gateway_create(app, req, conn):
                                 raw_code)
 
 
+
+UPDATE_REPO = "RMDxRambod/RMD-Panel"
+
+
+def fetch_latest_release_update(arch, opener=None):
+    """Latest GitHub release directive for one arch, or None.
+
+    Returns (version, url, sha256) for the matching linux binary,
+    with the checksum taken from the release SHA256SUMS.txt. The
+    agent still downloads and verifies the checksum itself and the
+    staged update rolls back on a failed health check.
+    """
+    arch = arch if arch in ("amd64", "arm64") else "amd64"
+    asset = "rmd-panel-linux-" + arch
+    open_url = opener or (
+        lambda url: urllib.request.urlopen(
+            urllib.request.Request(
+                url, headers={"User-Agent": "RMD-PANEL",
+                              "Accept": "application/vnd.github+json"}),
+            timeout=10))
+    try:
+        with open_url(
+                "https://api.github.com/repos/%s/releases/latest"
+                % UPDATE_REPO) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+        version = str(release.get("tag_name") or "")[:64]
+        assets = {a.get("name"): a.get("browser_download_url")
+                  for a in release.get("assets") or []
+                  if isinstance(a, dict)}
+        url = assets.get(asset) or ""
+        sums_url = assets.get("SHA256SUMS.txt") or ""
+        if not version or not url.startswith("https://") \
+                or not sums_url.startswith("https://"):
+            return None
+        with open_url(sums_url) as resp:
+            sums = resp.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+    for line in sums.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == asset \
+                and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            return version, url, parts[0].lower()
+    return None
+
+
+def public_server_status_page(app, req, conn, owner_reseller_id=""):
+    """Public buyer status: server(s), online/offline, nothing else.
+
+    No node wording, no names, no IPs, no numbers beyond the plain
+    server label. Scoped to the master servers, or to one
+    reseller's own servers on their custom domain.
+    """
+    rows = conn.execute(
+        "SELECT * FROM gateways WHERE enabled=1 AND "
+        "approval_status='approved' AND owner_reseller_id=? "
+        "ORDER BY created_at", (owner_reseller_id,)).fetchall()
+    if not rows and owner_reseller_id:
+        rows = conn.execute(
+            "SELECT * FROM gateways WHERE enabled=1 AND "
+            "approval_status='approved' AND owner_reseller_id='' "
+            "ORDER BY created_at").fetchall()
+    now = app.now()
+    en = getattr(req, "lang", "fa") == "en"
+    word = ("Servers" if len(rows) != 1 else "Server") if en else \
+        ("سرورها" if len(rows) != 1 else "سرور")
+    items = []
+    for index, gw in enumerate(rows, 1):
+        online = gateway_online(gw, now)
+        label = word if len(rows) == 1 else "%s %d" % (word, index)
+        state = ("online" if online else "offline") if en else \
+            ("آنلاین" if online else "آفلاین")
+        items.append(
+            '<div class="status-row"><span class="dot %s"></span>'
+            '<span>%s</span><strong>%s</strong></div>'
+            % ("on" if online else "off", esc(label), esc(state)))
+    if not items:
+        items.append(
+            '<div class="status-row"><span class="dot off"></span>'
+            '<span>%s</span><strong>%s</strong></div>'
+            % (esc(word), "offline" if en else "آفلاین"))
+    title = "Server status" if en else "وضعیت سرورها"
+    body = (
+        '<style>.status-wrap{max-width:420px;margin:8vh auto;'
+        'padding:0 16px}.status-card{background:var(--card,#111);'
+        'border:1px solid var(--line,#333);border-radius:18px;'
+        'padding:22px}.status-row{display:flex;align-items:center;'
+        'gap:10px;padding:12px 2px;border-top:1px solid '
+        'var(--line,#333)}.status-row:first-of-type{border-top:0}'
+        '.status-row strong{margin-inline-start:auto}'
+        '.dot{width:11px;height:11px;border-radius:50%%;flex:none}'
+        '.dot.on{background:#22c55e;box-shadow:0 0 10px #22c55e88}'
+        '.dot.off{background:#ef4444;box-shadow:0 0 10px #ef444488}'
+        '</style><div class="status-wrap"><div class="status-card">'
+        '<h1>%s</h1>%s</div></div>' % (esc(title), "".join(items)))
+    return respond(req, 200, page(req, title, body))
+
+
 def handle_gateway_action(app, req, conn, gateway_id, action):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
@@ -8016,6 +8131,23 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         conn.commit()
         return redirect(
             req, "/admin/nodes?msg=gateway_credential_rotated")
+    if action == "update-latest":
+        found = fetch_latest_release_update(gateway["arch"] or "")
+        if not found:
+            return _nodes_error(
+                req, "Could not fetch the latest release. "
+                "Try again or use the manual form." if en else
+                "دریافت آخرین نسخه ممکن نشد؛ دوباره تلاش کنید "
+                "یا از فرم دستی استفاده کنید.")
+        version, url, sha = found
+        conn.execute(
+            "UPDATE gateways SET update_version=?,update_url=?,"
+            "update_sha256=?,update_status='' WHERE id=?",
+            (version, url, sha, gateway_id))
+        log_node_event(conn, gateway_id, "update_directive_set",
+                       version, req.ip, now)
+        conn.commit()
+        return redirect(req, "/admin/nodes?msg=saved")
     if action == "update-directive":
         version = (req.form.get("update_version") or "").strip()[:64]
         url = (req.form.get("update_url") or "").strip()[:500]
@@ -13376,6 +13508,7 @@ def parse_node_fields(req):
             # The Go agent reports public_ip/bind_ip, not server_ip.
             ("server_ip", ("server_ip", "public_ip", "bind_ip", "ip")),
             ("version", ("version", "node_version")),
+            ("arch", ("arch",)),
             ("reported_status",
              ("reported_status", "status", "state"))):
         value = ""
@@ -13392,6 +13525,8 @@ def parse_node_fields(req):
     fields["domain"] = normalize_domain(fields["domain"])
     fields["server_ip"] = normalize_ip(fields["server_ip"])
     fields["version"] = fields["version"][:64]
+    fields["arch"] = fields["arch"] \
+        if fields["arch"] in ("amd64", "arm64") else ""
     fields["reported_status"] = fields["reported_status"][:64]
     for name in ("client_count", "traffic_bytes", "rx_bytes", "tx_bytes"):
         value = _node_int_field(data, name)
@@ -13611,6 +13746,7 @@ def _record_gateway_report(conn, gateway, fields, now):
         "ELSE last_reported_domain END,"
         "last_reported_ip=CASE WHEN ?<>'' THEN ? ELSE last_reported_ip END,"
         "version=CASE WHEN ?<>'' THEN ? ELSE version END,"
+        "arch=CASE WHEN ?<>'' THEN ? ELSE arch END,"
         "last_client_count=COALESCE(?,last_client_count),"
         "usage_bytes=COALESCE(?,usage_bytes),"
         "last_reported_status=CASE WHEN ?<>'' THEN ? "
@@ -13635,6 +13771,7 @@ def _record_gateway_report(conn, gateway, fields, now):
          fields["domain"], fields["domain"],
          fields["server_ip"], fields["server_ip"],
          fields["version"], fields["version"],
+         fields.get("arch", ""), fields.get("arch", ""),
          fields["client_count"], fields["usage_bytes"],
          fields["reported_status"], fields["reported_status"],
          fields["health_status"], fields["health_status"],
@@ -14287,6 +14424,7 @@ def dispatch(app, req):
                 return wrong_host_page(app, req, conn,
                                        for_reseller=False)
             if not (path == "/reseller"
+                    or path == "/status"
                     or path.startswith("/reseller/")
                     or path.startswith("/assets/")
                     or path.startswith("/pay/callback/")
@@ -14329,6 +14467,9 @@ def dispatch(app, req):
                 return handle_register_ip(
                     app, req, conn, match.group(1),
                     host_reseller=host_reseller)
+            if path == "/status" and method == "GET":
+                return public_server_status_page(
+                    app, req, conn, host_reseller["id"])
             if path in ("/assets/vazirmatn-var.woff2",) \
                     and method == "GET":
                 return handle_font(app, req)
@@ -14339,6 +14480,8 @@ def dispatch(app, req):
         match = re.match(r"^/sub/([A-Za-z0-9_-]+)/register-ip$", path)
         if match and method == "POST":
             return handle_register_ip(app, req, conn, match.group(1))
+        if path == "/status" and method == "GET":
+            return public_server_status_page(app, req, conn)
         if path == "/healthz" and method == "GET":
             return json_respond(req, 200, {
                 "status": "ok", "panel": "RMD PANEL",
@@ -14660,7 +14803,7 @@ def dispatch(app, req):
                 return handle_gateway_create(app, req, conn)
             match = re.match(
                 r"^/admin/nodes/gateways/([A-Za-z0-9-]+)/"
-                r"(join-code|revoke-join-code|revoke-credential|rotate-credential|update-directive|approve|reject|enable|"
+                r"(join-code|revoke-join-code|revoke-credential|rotate-credential|update-directive|update-latest|approve|reject|enable|"
                 r"disable|delete)$", path)
             if match and method == "POST":
                 return handle_gateway_action(app, req, conn,

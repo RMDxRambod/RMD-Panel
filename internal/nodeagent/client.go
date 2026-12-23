@@ -107,6 +107,7 @@ type HeartbeatRequest struct {
 	Mode           Mode           `json:"mode"`
 	Name           string         `json:"name,omitempty"`
 	Version        string         `json:"version"`
+	Arch           string         `json:"arch,omitempty"`
 	BindIP         string         `json:"bind_ip"`
 	PublicIP       string         `json:"public_ip"`
 	Domain         string         `json:"domain,omitempty"`

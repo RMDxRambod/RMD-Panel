@@ -2044,9 +2044,8 @@ class DnsSalesBot:
                      if lang == "fa" else
                      "🏷 %d%% campaign discount on all plans\n%s"
                      % (int(camp.get("percent") or 0), title))
-        if kind == "reseller":
-            title = self.server_status_line(conn, lang) + \
-                "\n" + title
+        title = self.server_status_line(conn, lang) + \
+            "\n" + title
         if (renew_user_id or renew_reseller_id) and user_id is not None:
             # Renew target lives in the session: offer+target ids in
             # callback_data would exceed Telegram's 64-byte limit.

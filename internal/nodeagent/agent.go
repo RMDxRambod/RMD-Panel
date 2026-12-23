@@ -800,6 +800,7 @@ func (a *Agent) buildHeartbeatRequest(cred *Credential) HeartbeatRequest {
 		Mode:           a.cfg.Mode,
 		Name:           a.cfg.Name,
 		Version:        version.Display(),
+		Arch:           runtime.GOARCH,
 		BindIP:         a.cfg.BindIP,
 		PublicIP:       a.cfg.PublicIP,
 		Domain:         a.cfg.Domain,
