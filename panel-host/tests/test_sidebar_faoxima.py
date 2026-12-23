@@ -24,15 +24,37 @@ class SidebarFaoximaTest(unittest.TestCase):
         self.assertNotIn("پلتفرم", html)
 
     def test_sales_tree_inside_collapsible(self):
-        extra = dns_sales._sales_tabs("fa", "/admin/sales", "sales",
-                                      dns_sales.MAIN)
-        html = render("/admin/sales", {"tab": "sales"}, extra)
+        html = render("/admin/sales", {"tab": "sales"})
         self.assertIn("sales-tree", html)
         self.assertIn("فروش و حالت فروش", html)
         # tree lives inside the sidebar, after the sales summary
         aside = html[html.index('<aside class="sidebar">'):]
         self.assertLess(aside.index("پنل تحت وب ربات"),
                         aside.index("sales-tree"))
+
+    def test_sales_last_accordion_with_three_groups(self):
+        # From any page: bot web panel is the last sidebar item, an
+        # accordion (not a link into the page), with مدیریت /
+        # پیکربندی / تنظیمات underneath, each expandable itself.
+        html = render()
+        aside = html[html.index('<aside class="sidebar">'):
+                     html.index("</aside>")]
+        self.assertNotIn('href="/admin/sales"', aside)
+        self.assertGreater(aside.index("پنل تحت وب ربات"),
+                           aside.index("تم‌های اشتراک"))
+        self.assertGreater(aside.index("پنل تحت وب ربات"),
+                           aside.index("تنظیمات"))
+        tree = aside[aside.index("sales-tree"):]
+        for group in ("مدیریت", "پیکربندی", "تنظیمات"):
+            self.assertIn(group, tree)
+        self.assertEqual(tree.count('class="tree-settings"'), 3)
+        # items of each group are nested under it
+        self.assertLess(tree.index("مدیریت"),
+                        tree.index("آمادگی فروش"))
+        self.assertLess(tree.index("پیکربندی"),
+                        tree.index("فروش و حالت فروش"))
+        self.assertLess(tree.index("تنظیمات", tree.index("پیکربندی")),
+                        tree.index("متن‌های ربات"))
 
     def test_settings_no_top_tabs(self):
         head = app.settings_tabs("fa", "general")

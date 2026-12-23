@@ -10377,7 +10377,7 @@ def _sales_tabs(lang, base, tab, scope, sub=""):
         links = "".join(link(*item) for item in items)
         if links:
             group_open = any(
-                key == tab and not item_sub
+                key == tab and (item_sub or "") == (sub or "")
                 for key, item_sub, _fa, _en in items)
             group_icon = "sliders" if group_en == "Management" \
                 else "settings"

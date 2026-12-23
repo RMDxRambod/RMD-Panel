@@ -4406,6 +4406,30 @@ def side_sub_link(href, icon_key, label, active=False):
         href, ' class="active"' if active else "", icon(icon_key),
         esc(label)))
 
+
+def sales_sidebar_item(lang, base, path, query, scope):
+    """Bot web panel: last sidebar item, an accordion (never a link).
+
+    Clicking it only expands مدیریت / پیکربندی / تنظیمات underneath;
+    each of those expands its own items. The tree is built on every
+    page so the accordion works from anywhere, not just sales pages.
+    """
+    en = lang == "en"
+    on_sales = path.startswith(base)
+    query = query or {}
+    try:
+        import dns_sales
+        extra = dns_sales._sales_tabs(
+            lang, base,
+            query.get("tab", "") if on_sales else "",
+            scope,
+            query.get("sub", "") if on_sales else "")
+    except Exception:
+        extra = ""
+    label = "Bot web panel" if en else "پنل تحت وب ربات"
+    return side_collapsible("store", label, extra,
+                            open_=on_sales, active=on_sales)
+
 PAGE_JS = """
 <script>(function(){
 /* In-app confirm modal for consequential actions. The native
@@ -4598,14 +4622,8 @@ def page(req, title, body, authed=False, csrf=""):
                                      "/admin/export")),
     }
     en = lang == "en"
-    extra = getattr(req, "sidebar_extra", "")
-    if extra:
-        sales_item = side_collapsible(
-            "store", t(lang, "sales"), extra, open_=True,
-            active=active["sales"])
-    else:
-        sales_item = side_link("/admin/sales", "store",
-                               t(lang, "sales"), active["sales"])
+    sales_item = sales_sidebar_item(
+        lang, "/admin/sales", path, getattr(req, "query", {}), "main")
     tab = (getattr(req, "query", {}) or {}).get("tab", "general")
     settings_sub = "".join(
         side_sub_link("/admin/settings?tab=" + key, icon_key, label,
@@ -4629,7 +4647,6 @@ def page(req, title, body, authed=False, csrf=""):
                     active["users"])
         + side_link("/admin/resellers", "resellers",
                     t(lang, "resellers"), active["resellers"])
-        + sales_item
         + side_section("Configuration" if en else "پیکربندی")
         + side_collapsible("settings", t(lang, "settings"),
                            settings_sub, open_=active["settings"],
@@ -4648,7 +4665,8 @@ def page(req, title, body, authed=False, csrf=""):
                 path.startswith("/admin/themes")
                 and tab == "import"),
             open_=path.startswith("/admin/themes"),
-            active=path.startswith("/admin/themes")))
+            active=path.startswith("/admin/themes"))
+        + sales_item)
     username = getattr(req, "admin_name", "") or "admin"
     search_ph = ("Search users…" if lang == "en"
                  else "جست‌وجوی کاربران…")
@@ -8327,7 +8345,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.16"
+PANEL_VERSION = "1.0.17"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -10932,16 +10950,9 @@ def reseller_page(req, reseller, title, body, csrf=""):
         normalize_neon_color(getattr(req, "neon", "")) or DEFAULT_NEON
     brand = reseller["brand_name"] or "RMD PANEL"
     path = getattr(req, "path", "")
-    extra = getattr(req, "sidebar_extra", "")
-    sales_label = "Bot web panel" if en else "پنل تحت وب ربات"
-    if extra:
-        sales_item = side_collapsible(
-            "store", sales_label, extra, open_=True,
-            active=path.startswith("/reseller/sales"))
-    else:
-        sales_item = side_link(
-            "/reseller/sales", "store", sales_label,
-            path.startswith("/reseller/sales"))
+    sales_item = sales_sidebar_item(
+        lang, "/reseller/sales", path, getattr(req, "query", {}),
+        reseller["id"])
     links = (
         side_section("Main menu" if en else "منوی اصلی")
         + side_link("/reseller", "dashboard",
@@ -10957,7 +10968,6 @@ def reseller_page(req, reseller, title, body, csrf=""):
         + side_link("/reseller/nodes", "nodes",
                     "My node" if en else "نود من",
                     path.startswith("/reseller/nodes"))
-        + sales_item
         + side_section("Configuration" if en else "پیکربندی")
         + side_collapsible(
             "settings", "Settings" if en else "تنظیمات",
@@ -10992,7 +11002,8 @@ def reseller_page(req, reseller, title, body, csrf=""):
                 and (getattr(req, "query", {}) or {}).get(
                     "tab", "") == "import"),
             open_=path.startswith("/reseller/themes"),
-            active=path.startswith("/reseller/themes")))
+            active=path.startswith("/reseller/themes"))
+        + sales_item)
     lang_switch = ('<span class="lang-switch">'
                    '<a href="/lang/en"%s>EN</a> · '
                    '<a href="/lang/fa"%s>FA</a></span>'
