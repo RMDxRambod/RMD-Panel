@@ -552,7 +552,7 @@ class Stage2Test(DnsSalesTest):
             body = self.client.get(
                 "/admin/sales?tab=" + tab)["body"]
             self.assertIn(label, body, tab)
-            self.assertIn('class="tabs"', body, tab)
+            self.assertIn('class="sales-nav"', body, tab)
             self.assertIn('dir="rtl"', body, tab)
         # Saving texts does not wipe payment switches.
         self.set_config("main", pay_card=False)

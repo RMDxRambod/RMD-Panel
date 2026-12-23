@@ -176,6 +176,12 @@ class MiniApp:
         now = self.app.now()
         conn.execute("DELETE FROM miniapp_sessions WHERE expires_at<?",
                      (now,))
+        # Re-opening the mini app replays the same signed initData;
+        # rotate that session instead of locking the user out.
+        conn.execute(
+            "DELETE FROM miniapp_sessions WHERE init_hash=? "
+            "AND scope=? AND telegram_user_id=?",
+            (user["hash"], self.scope, user["id"]))
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
         try:
@@ -1062,6 +1068,11 @@ def handle_miniapp(app, req, conn, scope, action=None):
                 raise MiniAppError("درخواست نامعتبر است.")
             result = mini.auth(conn, req.json_body.get("init_data"))
             return master.json_respond(req, 200, result)
+        if action == "status":
+            if req.method != "GET":
+                raise MiniAppError("درخواست نامعتبر است.", 405)
+            return master.json_respond(req, 200, {
+                "server_online": mini._server_online(conn)})
         user = mini.session_user(conn, req)
         if action == "bootstrap":
             if req.method != "GET":
@@ -1164,8 +1175,11 @@ a{color:var(--accent,#00e5ff)}.banner{width:100%;border-radius:18px;margin:0 0 1
 const SCOPE=__SCOPE__;
 const tg=window.Telegram&&window.Telegram.WebApp;
 if(tg){tg.ready();tg.expand();}
-let session=sessionStorage.getItem("rmd_mini_session")||"";
-let csrf=sessionStorage.getItem("rmd_mini_csrf")||"";
+const store={get(k){try{return sessionStorage.getItem(k)||"";}catch(e){return "";}},
+ set(k,v){try{sessionStorage.setItem(k,v);}catch(e){}},
+ del(k){try{sessionStorage.removeItem(k);}catch(e){}}};
+let session=store.get("rmd_mini_session_"+SCOPE);
+let csrf=store.get("rmd_mini_csrf_"+SCOPE);
 let data=null,tab="home",busy=false;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1173,25 +1187,51 @@ const fa=n=>Number(n||0).toLocaleString("fa-IR");
 function toast(msg,err){const t=$("toast");t.textContent=msg;t.className="toast"+(err?" err":"");
 t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",5200);
 if(tg&&tg.HapticFeedback)tg.HapticFeedback.notificationOccurred(err?"error":"success");}
+async function fetchJson(url,opt){
+ const ctl=("AbortController" in window)?new AbortController():null;
+ const timer=ctl?setTimeout(()=>ctl.abort(),15000):null;
+ try{
+  const r=await fetch(url,Object.assign({},opt,ctl?{signal:ctl.signal}:{}));
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.error||"خطا رخ داد.");
+  return j;
+ }catch(e){
+  if(e&&e.name==="AbortError")throw new Error("اتصال طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید.");
+  if(e instanceof TypeError)throw new Error("اتصال به سرور برقرار نشد؛ دوباره تلاش کنید.");
+  throw e;
+ }finally{if(timer)clearTimeout(timer);}}
 async function api(path,body){
  const opt={method:body===undefined?"GET":"POST",
   headers:{"Authorization":"Bearer "+session,"X-CSRF-Token":csrf}};
  if(body!==undefined){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body);}
- const r=await fetch("/miniapp/api/"+path,opt);
- const j=await r.json().catch(()=>({}));
- if(!r.ok)throw new Error(j.error||"خطا رخ داد.");
- return j;}
+ return fetchJson("/miniapp/api/"+path,opt);}
+function showError(msg){
+ $("view").innerHTML='<div class="card"><div class="empty">⚠️ '+esc(msg)+
+ '<br><br><button onclick="retryAuth()">تلاش دوباره</button></div></div>';}
+window.retryAuth=()=>{session="";csrf="";
+ store.del("rmd_mini_session_"+SCOPE);store.del("rmd_mini_csrf_"+SCOPE);
+ $("view").innerHTML='<div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div>';
+ auth().catch(e=>showError(e.message));};
+async function loadStatus(){
+ try{const j=await fetchJson("/miniapp/api/status?scope="+
+   encodeURIComponent(SCOPE),{method:"GET"});
+  $("srvDot").className="dot"+(j.server_online?" on":"");
+  $("srvText").textContent="سرورها: "+(j.server_online?"آنلاین":"آفلاین");
+ }catch(e){$("srvText").textContent="سرورها: نامشخص";}}
 async function auth(){
- if(session){try{await load();return;}catch(e){session="";csrf="";}}
+ loadStatus();
+ if(session){try{await load();return;}
+  catch(e){session="";csrf="";
+   store.del("rmd_mini_session_"+SCOPE);
+   store.del("rmd_mini_csrf_"+SCOPE);}}
  const init=tg?tg.initData:"";
- if(!init){$("view").innerHTML='<div class="card"><div class="empty">این مینی‌اپ را از داخل ربات تلگرام باز کنید.</div></div>';return;}
- const r=await fetch("/miniapp/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},
+ if(!init)throw new Error("این مینی‌اپ را از داخل ربات تلگرام باز کنید.");
+ const j=await fetchJson("/miniapp/api/auth",{method:"POST",
+  headers:{"Content-Type":"application/json"},
   body:JSON.stringify({scope:SCOPE,init_data:init})});
- const j=await r.json().catch(()=>({}));
- if(!r.ok)throw new Error(j.error||"ورود ناموفق بود.");
  session=j.session;csrf=j.csrf;
- sessionStorage.setItem("rmd_mini_session",session);
- sessionStorage.setItem("rmd_mini_csrf",csrf);
+ store.set("rmd_mini_session_"+SCOPE,session);
+ store.set("rmd_mini_csrf_"+SCOPE,csrf);
  await load();}
 async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE));render();}
 function nav(){
@@ -1460,7 +1500,7 @@ window.transferWallet=()=>{
  openSheet('<h2 style="margin:0 0 8px">تأیید انتقال موجودی</h2>'+
  '<p class="muted">مبلغ <b class="price">'+fa(amount)+' تومان</b> به شناسه <span dir="ltr">'+
  esc(target)+'</span> منتقل شود؟ این کار برگشت‌پذیر نیست.</p>'+
- '<button class="block" onclick="confirmTransfer(\''+target+'\','+amount+')">✅ تأیید انتقال</button>'+
+ '<button class="block" onclick="confirmTransfer(\\''+target+'\\','+amount+')">✅ تأیید انتقال</button>'+
  '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');};
 window.confirmTransfer=async(target,amount)=>{closeSheet();
  await simple("wallet/transfer",{target_id:target,amount:amount,confirm:true});};
@@ -1476,6 +1516,5 @@ window.resendReceipt=id=>{
 window.submitResend=async id=>{closeSheet();
  await simple("orders/resend",{order_id:id,
   receipt_text:($("receipt")||{}).value||""});};
-auth().catch(e=>{$("view").innerHTML='<div class="card"><div class="empty">'+
- esc(e.message)+"</div></div>";});
+auth().catch(e=>showError(e.message));
 </script></body></html>""".replace("__SCOPE__", scope_json)

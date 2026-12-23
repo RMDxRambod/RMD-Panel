@@ -101,7 +101,17 @@ class MiniAppTest(unittest.TestCase):
             "/miniapp/api/auth",
             {"scope": "main", "init_data": raw})
         self.assertEqual(first["status"], 200)
-        self.assertEqual(second["status"], 401)
+        # Re-opening rotates the session instead of locking out.
+        self.assertEqual(second["status"], 200)
+        old = json.loads(first["body"])
+        old_headers = {"Authorization": "Bearer " + old["session"],
+                       "X-CSRF-Token": old["csrf"]}
+        self.assertEqual(self.api(old_headers, "bootstrap")["status"],
+                         401)
+        # Public server status loads even before auth.
+        status = self.client.get("/miniapp/api/status?scope=main")
+        self.assertEqual(status["status"], 200)
+        self.assertIn("server_online", json.loads(status["body"]))
         # Client-sent user_id is never trusted.
         self.assertIsNone(miniapp.validate_init_data(
             "user=" + urlencode({"x": 1}) +
@@ -114,6 +124,10 @@ class MiniAppTest(unittest.TestCase):
         self.assertEqual(resp["status"], 200)
         self.assertIn("telegram-web-app.js", resp["body"])
         self.assertIn("مینی‌اپ DNS گیمینگ", resp["body"])
+        # Regression: a JS syntax error froze the real Telegram app.
+        self.assertIn("confirmTransfer(\\'", resp["body"])
+        self.assertIn("retryAuth", resp["body"])
+        self.assertIn("AbortController", resp["body"])
         self.assertNotIn("زبان", resp["body"].split("nav")[0][-200:])
         bot = dns_sales.DnsSalesBot(self.panel_app, "main",
                                     transport=self.transport)

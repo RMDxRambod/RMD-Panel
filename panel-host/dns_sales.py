@@ -9910,15 +9910,40 @@ SALES_TABS_RESELLER = tuple(
     tab for tab in SALES_TABS_MAIN if tab[0] != "panel")
 
 
+SALES_GROUPS = (
+    ("overview", "نمای کلی", "Overview", ("readiness", "stats")),
+    ("shop", "فروشگاه", "Shop", ("sales", "plans", "panel")),
+    ("pay", "پرداخت", "Payments", ("pay", "wallet", "discount")),
+    ("people", "کاربران", "People", ("users", "tickets", "admins")),
+    ("content", "محتوا", "Content",
+     ("texts", "appearance", "education", "join", "bcast")),
+    ("settings", "تنظیمات", "Settings", ("features", "tools")),
+)
+
+
 def _sales_tabs(lang, base, tab, scope):
     tabs = SALES_TABS_MAIN if scope == MAIN else \
         SALES_TABS_RESELLER
     en = lang == "en"
-    return '<nav class="tabs">%s</nav>' % "".join(
+    by_key = {key: (label_fa, label_en)
+              for key, label_fa, label_en in tabs}
+    active_group = next(
+        (g for g in SALES_GROUPS if tab in g[3]), SALES_GROUPS[0])
+    groups = "".join(
+        '<a href="%s?tab=%s"%s>%s</a>' % (
+            base,
+            next(k for k in keys if k in by_key),
+            ' class="active"' if group == active_group[0] else "",
+            esc(label_en if en else label_fa))
+        for group, label_fa, label_en, keys in SALES_GROUPS
+        if any(k in by_key for k in keys))
+    sub = "".join(
         '<a href="%s?tab=%s"%s>%s</a>' % (
             base, key, ' class="active"' if key == tab else "",
-            esc(label_en if en else label_fa))
-        for key, label_fa, label_en in tabs)
+            esc(by_key[key][1] if en else by_key[key][0]))
+        for key in active_group[3] if key in by_key)
+    return ('<nav class="sales-nav"><div class="sales-groups">%s</div>'
+            '<div class="sales-sub">%s</div></nav>' % (groups, sub))
 
 
 def _fint(form, name, default=0, lo=0, hi=10 ** 12):
@@ -11131,29 +11156,16 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
     if req.query.get("note_text"):
         body += master.alert_html(
             "ok", req.query.get("note_text")[:300])
-    body += ('<div class="page-head"><div><h1>%s</h1>'
-             '<div class="sub">%s</div></div></div>' % (
-                 L("پنل تحت وب ربات", "Bot web panel"),
-                 L("مدیریت کامل ربات فروش همین‌جا و داخل خود ربات؛ "
-                   "هر بخش جدا ذخیره می‌شود.",
-                   "Full sales-bot management here and inside the "
-                   "bot; each section saves independently.")))
+    body += '<div class="page-head"><h1>%s</h1></div>' % L(
+        "پنل تحت وب ربات", "Bot web panel")
     stat_items = [
         _stat(L("در انتظار", "Pending"), stats["pending"]),
         _stat(L("تأییدشده", "Approved"), stats["approved"]),
         _stat(L("درآمد", "Revenue"),
               esc(fmt_price(stats["revenue"], lang))),
-        _stat(L("فروش اشتراک", "Subscription sales"),
-              "%d · %s" % (stats["dns"]["approved"], esc(
-                  fmt_price(stats["dns"]["revenue"], lang)))),
+        _stat(L("ربات", "Bot"),
+              esc(settings["bot_username"] or "—")),
     ]
-    if scope == MAIN:
-        stat_items.append(_stat(
-            L("فروش پنل", "Panel sales"),
-            "%d · %s" % (stats["panel"]["approved"], esc(
-                fmt_price(stats["panel"]["revenue"], lang)))))
-    stat_items.append(_stat(L("ربات", "Bot"),
-                            esc(settings["bot_username"] or "—")))
     body += '<div class="stats">%s</div>' % "".join(stat_items)
     body += _sales_tabs(lang, base, tab, scope)
 

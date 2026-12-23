@@ -4128,6 +4128,42 @@ table.responsive thead{display:none}
 .node-table td{overflow-wrap:break-word}
 .node-table .usage-cell{white-space:nowrap}
 details:not([open])>.menu{display:none}
+
+/* ---- clean panel v2: grouped nav, drawer on mobile ---- */
+.side-group{color:var(--faint);font-size:11.5px;font-weight:700;margin:14px 12px 6px}
+.nav-toggle{position:absolute;opacity:0;pointer-events:none}
+.hamburger{display:none}
+.scrim{display:none}
+.sales-nav{margin:0 0 18px}
+.sales-groups{display:flex;gap:4px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:4px}
+.sales-groups a{padding:8px 16px;border-radius:9px;color:var(--muted);font-weight:700}
+.sales-groups a:hover{color:#fff;text-decoration:none}
+.sales-groups a.active{background:color-mix(in srgb,var(--neon) 14%,#0a0f10);color:var(--neon)}
+.sales-sub{display:flex;gap:4px;flex-wrap:wrap;margin-top:8px}
+.sales-sub a{padding:6px 13px;border-radius:999px;color:var(--muted);font-size:13px;font-weight:650;border:1px solid var(--line)}
+.sales-sub a:hover{color:#fff;text-decoration:none}
+.sales-sub a.active{color:var(--neon);border-color:color-mix(in srgb,var(--neon) 45%,transparent)}
+.node-list{display:flex;flex-direction:column}
+.node-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 2px;border-bottom:1px solid var(--line)}
+.node-row:last-child{border-bottom:0}
+.node-row .sub{color:var(--faint);font-size:12.5px}
+@media(max-width:860px){
+ .sidebar{position:fixed;top:0;bottom:0;inset-inline-start:0;height:100dvh;width:min(280px,84vw);flex:none;flex-direction:column;padding:18px 14px calc(18px + env(safe-area-inset-bottom));border-inline-end:1px solid var(--line);border-top:0;z-index:70;transition:transform .2s ease;overflow-y:auto}
+ [dir=rtl] .sidebar{transform:translateX(110%)}
+ [dir=ltr] .sidebar{transform:translateX(-110%)}
+ .nav-toggle:checked~.sidebar{transform:none;box-shadow:0 0 60px rgba(0,0,0,.6)}
+ .side-brand,.side-foot{display:flex}
+ .side-nav{flex-direction:column;gap:3px}
+ .side-nav a{flex:none;flex-direction:row;gap:11px;padding:10px 12px;font-size:14px}
+ .side-nav a span{font-size:14px;text-align:start}
+ .hamburger{display:grid;place-items:center;width:38px;height:38px;border-radius:10px;border:1px solid var(--line);color:var(--text);cursor:pointer;font-size:19px;flex:0 0 38px}
+ .scrim{display:block;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:65;opacity:0;pointer-events:none;transition:opacity .2s}
+ .nav-toggle:checked~.scrim{opacity:1;pointer-events:auto}
+ main{padding-bottom:40px}
+ .sales-groups{display:grid;grid-template-columns:repeat(3,1fr)}
+ .sales-groups a{text-align:center;padding:8px 4px;font-size:13px}
+ .sales-sub a{flex:1 1 40%;text-align:center}
+}
 """
 
 MSG_FA = {
@@ -4471,17 +4507,21 @@ def page(req, title, body, authed=False, csrf=""):
                  else "جست‌وجوی کاربران…")
     shell = (
         '<body><div class="shell">'
+        '<input class="nav-toggle" type="checkbox" id="nav-toggle">'
+        '<label class="scrim" for="nav-toggle" aria-hidden="true"></label>'
         '<aside class="sidebar">'
         '<a class="side-brand" href="/admin/dashboard">'
         '<img src="/assets/rambod-panel.svg" alt="" '
         'onerror="this.style.display=\'none\'">'
         '<span><span class="name">RMD PANEL</span><br>'
         '<span class="sub">%s</span></span></a>'
+        '<div class="side-group">%s</div>'
         '<nav class="side-nav">%s</nav>'
         '<div class="side-foot"><span class="status-dot ok"></span>%s</div>'
         '</aside>'
         '<div class="main-wrap">'
         '<div class="topbar">'
+        '<label class="hamburger" for="nav-toggle" aria-label="Menu">☰</label>'
         '<form class="top-search" method="get" action="/admin/users">%s'
         '<input type="text" name="q" placeholder="%s" aria-label="%s">'
         '</form>'
@@ -4494,7 +4534,8 @@ def page(req, title, body, authed=False, csrf=""):
         '<button class="menu-item" type="submit">%s</button></form>'
         '</div></details></div></div>'
         '<main>%s</main></div></div>%s%s</body></html>'
-        % (t(lang, "master_panel"), links,
+        % (t(lang, "master_panel"),
+           "Platform" if lang == "en" else "پلتفرم", links,
            "Online" if lang == "en" else "آنلاین",
            icon("search"), search_ph, search_ph, lang_switch,
            esc(username[:1].upper()), esc(username),
@@ -6758,22 +6799,24 @@ def handle_dashboard(app, req, conn):
     body = ((alert_html("ok", msg_text(req,msg)) if msg in MSG_FA else "") + warnings
         + '<div class="page-head"><h1>%s</h1><a class="btn" href="/admin/nodes">+ %s</a></div>' % (t(lang,"dashboard"), t(lang,"nodes"))
         + stat_cards([("Gateways online" if en else "سرور نود آنلاین", "%d/%d" % (gateways_online,len(gateways))),
-                      ("Logical nodes" if en else "نود", nodes_total),
                       ("Active users" if en else "کاربر فعال", users_active),
-                      ("Pending sales" if en else "فروش در انتظار", sales_pending)])
-        + stat_cards([("Resellers" if en else "نماینده‌ها", "%d/%d" % (resellers_active,len(resellers))),
+                      ("Pending sales" if en else "فروش در انتظار", sales_pending),
+                      ("Revenue (Toman)" if en else "درآمد (تومان)", format(int(revenue or 0),","))])
+        + '<details class="advanced"><summary>%s</summary>%s</details>' % (
+            "More stats" if en else "آمار بیشتر",
+            stat_cards([("Logical nodes" if en else "نود", nodes_total),
+                      ("Resellers" if en else "نماینده‌ها", "%d/%d" % (resellers_active,len(resellers))),
                       ("Expiring users" if en else "کاربر نزدیک انقضا", users_expiring),
                       ("Approved sales" if en else "فروش تأییدشده", sales_approved),
-                      ("Revenue (Toman)" if en else "درآمد (تومان)", format(int(revenue or 0),","))])
-        + stat_cards([("Subscription revenue" if en else "درآمد اشتراک", format(int(revenue_dns or 0),",")),
+                      ("Subscription revenue" if en else "درآمد اشتراک", format(int(revenue_dns or 0),",")),
                       ("Panel revenue" if en else "درآمد پنل", format(int(revenue_panel or 0),",")),
                       ("Revenue today" if en else "درآمد امروز", format(int(revenue_today or 0),",")),
                       ("Revenue 30 days" if en else "درآمد ۳۰ روز", format(int(revenue_month or 0),",")),
                       ("Expiring in 7 days" if en else "انقضا تا ۷ روز", expiring_7),
                       ("Top node usage" if en else "پرمصرف‌ترین نود",
                        "%s · %s" % (top_node["name"], human_bytes(top_node["u"]))
-                       if top_node else "—")])
-        + stat_cards([("Top seller" if en else "پرفروش‌ترین فروشنده",
+                       if top_node else "—"),
+                      ("Top seller" if en else "پرفروش‌ترین فروشنده",
                        "%s · %s" % (top_reseller["owner"],
                                      format(int(top_reseller["s"] or 0), ","))
                        if top_reseller else "—"),
@@ -6786,7 +6829,7 @@ def handle_dashboard(app, req, conn):
                            and now - int(gw["last_heartbeat_at"])
                            > NODE_ONLINE_WINDOW_SECONDS)),
                       ("Backup status" if en else "وضعیت بکاپ",
-                       backup["last_status"] or "—")])
+                       backup["last_status"] or "—")]))
         + '<div class="card"><div class="bot-strip"><span class="status-dot %s"></span><div><b>%s</b><div class="muted small">%s · <span class="mono">%s</span></div></div><a style="margin-inline-start:auto" href="/admin/sales">%s</a></div></div>' % (
             "ok" if bot_connected else "err" if bot["enabled"] else "", "Sales bot" if en else "ربات فروش", bot_label,
             esc("@" + bot["username"] if bot.get("username") else "—"), t(lang,"sales"))
@@ -6796,7 +6839,7 @@ def handle_dashboard(app, req, conn):
         + '<div class="card"><div class="page-head"><h2>%s</h2><a href="/admin/sales">%s</a></div><div class="table-wrap"><table class="responsive"><thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div>%s</div>' % (
             "Recent sales orders" if en else "سفارش‌های فروش اخیر", "View all" if en else "مشاهده همه", "Order" if en else "سفارش", "Buyer" if en else "خریدار", t(lang,"status"), "Price" if en else "قیمت", order_rows,
             "" if recent_orders else '<div class="empty">%s</div>' % ("No sales orders yet." if en else "هنوز سفارش فروشی نیست."))
-        + '<details class="advanced"><summary>%s</summary>%s</details>' % ("System" if en else "سیستم", stat_cards([("Backup" if en else "بکاپ", backup["last_status"] or "—"),("Gateways pending" if en else "سرور نود در انتظار", gateways_pending),("Total users" if en else "کل کاربران", len(users)),("Total resellers" if en else "کل نماینده‌ها", len(resellers))])))
+)
     return respond(req,200,page(req,t(lang,"dashboard"),body,authed=True,csrf=csrf))
 
 def api_error(req, status, code, lic=None, app=None, extra=None):
@@ -10371,16 +10414,20 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<link rel="icon" href="/assets/rambod-panel.svg">'
         '<style>:root{--neon:%s}%s</style></head>'
         '<body><div class="shell">'
+        '<input class="nav-toggle" type="checkbox" id="nav-toggle">'
+        '<label class="scrim" for="nav-toggle" aria-hidden="true"></label>'
         '<aside class="sidebar">'
         '<a class="side-brand" href="/reseller">'
         '<img src="/assets/rambod-panel.svg" alt="" '
         'onerror="this.style.display=\'none\'">'
         '<span><span class="name">%s</span><br>'
         '<span class="sub">%s</span></span></a>'
+        '<div class="side-group">%s</div>'
         '<nav class="side-nav">%s</nav>'
         '<div class="side-foot"><span class="status-dot ok"></span>%s'
         '</div></aside>'
         '<div class="main-wrap"><div class="topbar">'
+        '<label class="hamburger" for="nav-toggle" aria-label="Menu">☰</label>'
         '<span class="top-actions">%s'
         '<details class="profile"><summary>'
         '<span class="avatar">%s</span>'
@@ -10392,6 +10439,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<main>%s</main></div></div>%s%s</body></html>'
         % (lang, direction, esc(title), esc(brand), neon, CSS,
            esc(brand), "Reseller panel" if en else "پنل نمایندگی",
+           "Platform" if en else "پلتفرم",
            links, "Online" if en else "آنلاین", lang_switch,
            esc((reseller["username"] or "R")[:1].upper()),
            esc(reseller["username"]),
@@ -10956,16 +11004,14 @@ def handle_reseller_dashboard(app, req, conn, reseller):
         online = gateway and gateway_online(gateway, now) and \
             gateway["approval_status"] == "approved"
         node_cards.append(
-            '<div class="card"><h2>%s %s</h2>'
-            '<p class="muted small">%s · <span class="mono">%s</span> · '
-            '%s</p></div>'
+            '<div class="node-row"><b>%s</b> %s'
+            '<span class="sub">%s · %s</span></div>'
             % (esc(node["name"]),
                '<span class="badge b-active">%s</span>'
                % ("Online" if en else "آنلاین") if online else
                '<span class="badge b-expired">%s</span>'
                % ("Offline" if en else "آفلاین"),
                esc(gateway["name"] if gateway else "—"),
-               esc(node["tenant_id"]),
                esc(plan_label(node["plan"], lang))))
 
     def stat(label, value):
@@ -11009,7 +11055,8 @@ def handle_reseller_dashboard(app, req, conn, reseller):
             if reseller_node_mode(reseller) == "own" else
             ("Master nodes I may use" if en else
              "نودهای مستری که می‌توانم استفاده کنم"))
-        + ("".join(node_cards) or
+        + ('<div class="card"><div class="node-list">%s</div></div>'
+           % "".join(node_cards) if node_cards else "") + ("" if node_cards else
            '<div class="card"><div class="empty">%s</div></div>' % (
                ("No node connected yet. Open «My node» to connect "
                 "your server." if en else
