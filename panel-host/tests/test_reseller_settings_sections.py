@@ -65,7 +65,10 @@ class ResellerSettingsSectionsTest(unittest.TestCase):
             body = self.rc.get(
                 "/reseller/settings?tab=" + tab)["body"]
             self.assertIn(label, body, tab)
-            self.assertIn('class="tabs"', body, tab)
+            # Faoxima pattern: no top tabs, sidebar accordion instead.
+            self.assertNotIn('<div class="tabs">', body, tab)
+            self.assertIn('class="side-collapse"', body, tab)
+            self.assertIn('/reseller/settings?tab=' + tab, body, tab)
         # Saving one section does not wipe the others.
         resp = self.rc.post_form("/reseller/settings", {
             "section": "texts", "support": "@ShopSupport",

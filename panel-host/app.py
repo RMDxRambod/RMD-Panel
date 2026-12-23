@@ -4193,6 +4193,41 @@ details:not([open])>.menu{display:none}
  .sales-groups a{text-align:center;padding:8px 4px;font-size:13px}
  .sales-sub a{flex:1 1 40%;text-align:center}
 }
+
+/* ---- Faoxima-style sidebar: sections + collapsible submenus ---- */
+.sidebar{width:264px;flex-basis:264px;padding:14px 12px;background:#090b0e}
+.side-brand{border:1px solid var(--line);border-radius:13px;padding:8px 12px;margin-bottom:6px;background:rgba(255,255,255,.015)}
+.side-brand img{width:34px;height:34px;border-radius:9px}
+.side-brand>span:nth-child(2){flex:1;text-align:start}.side-brand .name,.side-brand .sub{display:block;text-align:start}.side-brand .chev{margin-inline-start:auto;color:var(--faint);font-size:15px;line-height:1}
+.side-section{color:var(--faint);font-size:12px;font-weight:700;margin:18px 12px 7px}
+.side-nav{gap:2px}
+.side-nav a,.side-collapse>summary{position:relative;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:11px;color:#c3d0ca;font-weight:650;font-size:14px;cursor:pointer;list-style:none}
+.side-nav a svg,.side-collapse>summary svg{width:20px;height:20px;flex:0 0 20px;opacity:.9}
+.side-nav a:hover,.side-collapse>summary:hover{background:#12181d;text-decoration:none;color:#fff}
+.side-nav a.active,.side-collapse>summary.active{background:color-mix(in srgb,var(--neon) 15%,#0a0f10);color:var(--neon)}
+.side-nav a.active::before,.side-collapse>summary.active::before{content:'';position:absolute;inset-inline-start:-12px;top:20%;height:60%;width:3.5px;border-radius:99px;background:var(--neon)}
+.side-collapse>summary::-webkit-details-marker{display:none}
+.side-collapse>summary::after{content:'⌄';margin-inline-start:auto;color:var(--faint);font-size:16px;line-height:1;transition:transform .18s}
+.side-collapse[open]>summary::after{transform:rotate(180deg)}
+.side-sub{margin:2px 0 4px;margin-inline-start:21px;border-inline-start:1px solid var(--line2);padding-inline-start:8px;display:flex;flex-direction:column;gap:2px}
+.side-sub a{display:flex;align-items:center;gap:9px;padding:8px 11px;border-radius:9px;color:var(--muted);font-weight:600;font-size:13.5px}
+.side-sub a svg{width:17px;height:17px;flex:0 0 17px}
+.side-sub a:hover{background:#12181d;color:#fff;text-decoration:none}
+.side-sub a.active{background:color-mix(in srgb,var(--neon) 15%,#0a0f10);color:var(--neon)}
+.side-badge{margin-inline-start:auto;background:#1a222a;color:#c3d0ca;border-radius:7px;padding:0 8px;font-size:12px;font-weight:700;line-height:1.7}
+.side-foot{justify-content:flex-start;gap:9px;padding:13px 10px 2px;font-size:12.5px}
+.side-foot img{width:24px;height:24px;border-radius:7px;object-fit:cover}
+.side-foot .ver{margin-inline-start:auto;color:var(--muted);font-weight:650}
+.sales-tree{margin:0;padding:0;border:0;gap:2px}
+.sales-tree details.tree-settings{margin:0}
+.sales-tree details.tree-settings>summary{position:relative;display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:10px;font-weight:650;font-size:13.5px;color:#c3d0ca;cursor:pointer;list-style:none}
+.sales-tree details.tree-settings>summary svg{width:18px;height:18px;flex:0 0 18px}
+.sales-tree details.tree-settings>summary:hover{background:#12181d;color:#fff}
+.sales-tree details.tree-settings>summary::after{content:'⌄';margin-inline-start:auto;color:var(--faint);font-size:15px;line-height:1;transition:transform .18s}
+.sales-tree details.tree-settings[open]>summary::after{transform:rotate(180deg)}
+.sales-tree .tree-sub{margin-inline-start:19px;border-inline-start:1px solid var(--line2);padding-inline-start:8px;gap:2px}
+.sales-tree .tree-sub a{display:flex;align-items:center;gap:8px;padding:7.5px 10px;border-radius:9px;font-size:13px}
+@media(max-width:860px){.sidebar{width:min(292px,86vw);padding:14px 12px calc(14px + env(safe-area-inset-bottom))}.side-nav a,.side-collapse>summary{font-size:14.5px;padding:11px 12px}}
 """
 
 MSG_FA = {
@@ -4318,6 +4353,23 @@ ICONS = {
     "nodes": '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
     "users": '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c.8-3.2 3-4.8 6-4.8s5.2 1.6 6 4.8"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.3M18.5 15.4c1.4.7 2.3 2 2.7 4.6"/>',
     "resellers": '<path d="M4 20V9l8-5 8 5v11"/><path d="M9.5 20v-6h5v6"/><path d="M2.5 20h19"/>',
+    "store": '<path d="M4 7 5.5 3h13L20 7"/><path d="M4 7v13h16V7"/><path d="M4 7a2.7 2.7 0 0 0 5.3 0 2.7 2.7 0 0 0 5.4 0A2.7 2.7 0 0 0 20 7"/><path d="M9.5 20v-6h5v6"/>',
+    "wallet": '<path d="M3 7a2 2 0 0 1 2-2h13a1 1 0 0 1 1 1v2"/><path d="M3 7v11a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1H5a2 2 0 0 1-2-2Z"/><path d="M16.5 14.5h.01"/>',
+    "sliders": '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/>',
+    "bot": '<rect x="4" y="8" width="16" height="11" rx="2.5"/><path d="M12 8V4.5"/><circle cx="12" cy="3.5" r="1"/><path d="M9 13.5h.01M15 13.5h.01M9.5 16.5h5"/>',
+    "backup": '<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+    "appearance": '<circle cx="12" cy="12" r="3.4"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.2 5.2l1.8 1.8M17 17l1.8 1.8M18.8 5.2 17 7M7 17l-1.8 1.8"/>',
+    "update": '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3.5V8h-4.5"/>',
+    "api": '<path d="m8 7-5 5 5 5M16 7l5 5-5 5"/>',
+    "general": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z"/>',
+    "profile": '<circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c.9-3.4 3.8-5 7.5-5s6.6 1.6 7.5 5"/>',
+    "theme": '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M8 9v11"/>',
+    "domain": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z"/>',
+    "prices": '<path d="M3.5 12.5v-9h9L21 12l-8.5 8.5z"/><path d="M7.5 7.5h.01"/>',
+    "texts": '<path d="M5 5h14M12 5v14M9 19h6"/>',
+    "security": '<path d="M12 3 5 5.8v5.4c0 4.6 3 7.7 7 9.3 4-1.6 7-4.7 7-9.3V5.8z"/><path d="m9 11.8 2.2 2.2L15.5 9.5"/>',
+    "stats": '<path d="M4 20V10M10 20V4M16 20v-8M21 20H3"/>',
+    "import": '<path d="M12 4v11M7.5 11 12 15.5 16.5 11"/><path d="M4 20h16"/>',
     "sales": '<path d="M4 19V5"/><path d="M4 15c3-2 5 1 8-1s5 1 8-1V5c-3 2-5-1-8 1S7 5 4 7"/><circle cx="17" cy="17" r="3.2"/><path d="m19.4 19.4 2 2"/>',
 }
 
@@ -4328,6 +4380,31 @@ def icon(name):
             'stroke-linejoin="round" aria-hidden="true">%s</svg>'
             % ICONS[name])
 
+
+
+def side_section(label):
+    return '<div class="side-section">%s</div>' % esc(label)
+
+
+def side_link(href, icon_key, label, active=False):
+    return ('<a href="%s"%s>%s<span>%s</span></a>' % (
+        href, ' class="active"' if active else "", icon(icon_key),
+        esc(label)))
+
+
+def side_collapsible(icon_key, label, inner, open_=False, active=False):
+    return ('<details class="side-collapse"%s><summary%s>%s'
+            '<span>%s</span></summary><div class="side-sub">%s</div>'
+            '</details>' % (
+                " open" if open_ else "",
+                ' class="active"' if active else "", icon(icon_key),
+                esc(label), inner))
+
+
+def side_sub_link(href, icon_key, label, active=False):
+    return ('<a href="%s"%s>%s<span>%s</span></a>' % (
+        href, ' class="active"' if active else "", icon(icon_key),
+        esc(label)))
 
 PAGE_JS = """
 <script>(function(){
@@ -4520,17 +4597,58 @@ def page(req, title, body, authed=False, csrf=""):
                                      "/admin/bot", "/admin/backup",
                                      "/admin/export")),
     }
-    links = "".join(
-        '<a href="%s"%s>%s<span>%s</span></a>'
-        % (href, ' class="active"' if active[key] else "", icon(key),
-           t(lang, key))
-        # One main RMD PANEL: nodes/users/resellers/sales/settings.
-        for key, href in (("dashboard", "/admin/dashboard"),
-                          ("nodes", "/admin/nodes"),
-                          ("users", "/admin/users"),
-                          ("resellers", "/admin/resellers"),
-                          ("sales", "/admin/sales"),
-                          ("settings", "/admin/settings")))
+    en = lang == "en"
+    extra = getattr(req, "sidebar_extra", "")
+    if extra:
+        sales_item = side_collapsible(
+            "store", t(lang, "sales"), extra, open_=True,
+            active=active["sales"])
+    else:
+        sales_item = side_link("/admin/sales", "store",
+                               t(lang, "sales"), active["sales"])
+    tab = (getattr(req, "query", {}) or {}).get("tab", "general")
+    settings_sub = "".join(
+        side_sub_link("/admin/settings?tab=" + key, icon_key, label,
+                      active["settings"] and tab == key)
+        for key, icon_key, label in (
+            ("general", "general", t(lang, "general")),
+            ("bot", "bot", "Sales bot" if en else "ربات فروش"),
+            ("backup", "backup", t(lang, "backup")),
+            ("appearance", "appearance", t(lang, "appearance")),
+            ("update", "update", "Update" if en else "آپدیت"),
+            ("advanced", "api",
+             "API & advanced" if en else "API و پیشرفته")))
+    links = (
+        side_section("Main menu" if en else "منوی اصلی")
+        + side_link("/admin/dashboard", "dashboard",
+                    t(lang, "dashboard"), active["dashboard"])
+        + side_section("Management" if en else "مدیریت")
+        + side_link("/admin/nodes", "nodes", t(lang, "nodes"),
+                    active["nodes"])
+        + side_link("/admin/users", "users", t(lang, "users"),
+                    active["users"])
+        + side_link("/admin/resellers", "resellers",
+                    t(lang, "resellers"), active["resellers"])
+        + sales_item
+        + side_section("Configuration" if en else "پیکربندی")
+        + side_collapsible("settings", t(lang, "settings"),
+                           settings_sub, open_=active["settings"],
+                           active=active["settings"])
+        + side_collapsible(
+            "theme",
+            "Subscription themes" if en else "تم‌های اشتراک",
+            side_sub_link(
+                "/admin/themes?tab=builtin", "theme",
+                "Exclusive templates" if en else "تمپلیت‌های اختصاصی",
+                path.startswith("/admin/themes")
+                and tab == "builtin")
+            + side_sub_link(
+                "/admin/themes?tab=import", "import",
+                "Import template" if en else "وارد کردن تم",
+                path.startswith("/admin/themes")
+                and tab == "import"),
+            open_=path.startswith("/admin/themes"),
+            active=path.startswith("/admin/themes")))
     username = getattr(req, "admin_name", "") or "admin"
     search_ph = ("Search users…" if lang == "en"
                  else "جست‌وجوی کاربران…")
@@ -4543,10 +4661,13 @@ def page(req, title, body, authed=False, csrf=""):
         '<img src="/assets/rambod-panel.svg" alt="" '
         'onerror="this.style.display=\'none\'">'
         '<span><span class="name">RMD PANEL</span><br>'
-        '<span class="sub">%s</span></span></a>'
-        '<div class="side-group">%s</div>'
-        '<nav class="side-nav">%s</nav>%s'
-        '<div class="side-foot"><span class="status-dot ok"></span>%s</div>'
+        '<span class="sub">%s</span></span>'
+        '<span class="chev">⌄</span></a>'
+        '<nav class="side-nav">%s</nav>'
+        '<div class="side-foot">'
+        '<img src="/assets/rambod-panel.svg" alt="" '
+        'onerror="this.style.display=\'none\'">'
+        '<span>Version</span><span class="ver">%s</span></div>'
         '</aside>'
         '<div class="main-wrap">'
         '<div class="topbar">'
@@ -4563,11 +4684,7 @@ def page(req, title, body, authed=False, csrf=""):
         '<button class="menu-item" type="submit">%s</button></form>'
         '</div></details></div></div>'
         '<main>%s</main></div></div>%s%s</body></html>'
-        % (t(lang, "master_panel"),
-           "Platform" if lang == "en" else "پلتفرم", links,
-           getattr(req, "sidebar_extra", ""),
-           ("Online · v" if lang == "en" else "آنلاین · نسخه ")
-           + PANEL_VERSION,
+        % (t(lang, "master_panel"), links, PANEL_VERSION,
            icon("search"), search_ph, search_ph, lang_switch,
            esc(username[:1].upper()), esc(username),
            t(lang, "master_panel"),
@@ -4585,17 +4702,19 @@ def csrf_field(csrf):
 
 
 def settings_tabs(lang, active):
-    items = (("general", t(lang, "general")),
-             ("bot", "Sales bot" if lang == "en" else "ربات فروش"),
-             ("backup", t(lang, "backup")),
-             ("appearance", t(lang, "appearance")),
-             ("update", "Update" if lang == "en" else "آپدیت"),
-             ("advanced", "API & advanced" if lang == "en" else "API و پیشرفته"))
-    return '<div class="page-head"><h1>%s</h1></div><div class="tabs">%s</div>' % (
-        t(lang, "settings"), "".join(
-            '<a href="/admin/settings?tab=%s"%s>%s</a>' % (
-                key, ' class="active"' if key == active else "", label)
-            for key, label in items))
+    # Faoxima pattern: no top tabs. Sections live as an accordion
+    # under "Settings" in the sidebar; the page only shows its title.
+    labels = {"general": t(lang, "general"),
+              "bot": "Sales bot" if lang == "en" else "ربات فروش",
+              "backup": t(lang, "backup"),
+              "appearance": t(lang, "appearance"),
+              "update": "Update" if lang == "en" else "آپدیت",
+              "advanced": "API & advanced" if lang == "en"
+              else "API و پیشرفته"}
+    return ('<div class="page-head"><div><h1>%s</h1>'
+            '<div class="sub">%s</div></div></div>'
+            % (esc(labels.get(active, t(lang, "settings"))),
+               t(lang, "settings")))
 
 
 
@@ -8208,7 +8327,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.15"
+PANEL_VERSION = "1.0.16"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -10813,21 +10932,67 @@ def reseller_page(req, reseller, title, body, csrf=""):
         normalize_neon_color(getattr(req, "neon", "")) or DEFAULT_NEON
     brand = reseller["brand_name"] or "RMD PANEL"
     path = getattr(req, "path", "")
-    links = "".join(
-        '<a href="%s"%s>%s<span>%s</span></a>'
-        % (href, ' class="active"' if path == href else "", icon(key),
-           label)
-        for key, href, label in (
-            ("dashboard", "/reseller",
-             "Dashboard" if en else "داشبورد"),
-            ("users", "/reseller/users", "Users" if en else "کاربران"),
-            ("sales", "/reseller/wallet",
-             "Panel wallet" if en else "کیف پول پنل"),
-            ("nodes", "/reseller/nodes", "My node" if en else "نود من"),
-            ("sales", "/reseller/sales",
-             "Bot web panel" if en else "پنل تحت وب ربات"),
-            ("settings", "/reseller/settings",
-             "Settings" if en else "تنظیمات")))
+    extra = getattr(req, "sidebar_extra", "")
+    sales_label = "Bot web panel" if en else "پنل تحت وب ربات"
+    if extra:
+        sales_item = side_collapsible(
+            "store", sales_label, extra, open_=True,
+            active=path.startswith("/reseller/sales"))
+    else:
+        sales_item = side_link(
+            "/reseller/sales", "store", sales_label,
+            path.startswith("/reseller/sales"))
+    links = (
+        side_section("Main menu" if en else "منوی اصلی")
+        + side_link("/reseller", "dashboard",
+                    "Dashboard" if en else "داشبورد",
+                    path == "/reseller")
+        + side_section("Management" if en else "مدیریت")
+        + side_link("/reseller/users", "users",
+                    "Users" if en else "کاربران",
+                    path.startswith("/reseller/users"))
+        + side_link("/reseller/wallet", "wallet",
+                    "Panel wallet" if en else "کیف پول پنل",
+                    path.startswith("/reseller/wallet"))
+        + side_link("/reseller/nodes", "nodes",
+                    "My node" if en else "نود من",
+                    path.startswith("/reseller/nodes"))
+        + sales_item
+        + side_section("Configuration" if en else "پیکربندی")
+        + side_collapsible(
+            "settings", "Settings" if en else "تنظیمات",
+            "".join(
+                side_sub_link(
+                    "/reseller/settings?tab=" + key,
+                    {"profile": "profile", "theme": "theme",
+                     "domain": "domain", "bot": "bot",
+                     "prices": "prices", "texts": "texts",
+                     "security": "security",
+                     "stats": "stats"}[key],
+                    label_en if en else label_fa,
+                    path.startswith("/reseller/settings")
+                    and (getattr(req, "query", {}) or {}).get(
+                        "tab", "profile") == key)
+                for key, label_en, label_fa in RESELLER_SETTING_TABS),
+            open_=path.startswith("/reseller/settings"),
+            active=path.startswith("/reseller/settings"))
+        + side_collapsible(
+            "theme",
+            "Subscription themes" if en else "تم‌های اشتراک",
+            side_sub_link(
+                "/reseller/themes?tab=builtin", "theme",
+                "Exclusive templates" if en else "تمپلیت‌های اختصاصی",
+                path.startswith("/reseller/themes")
+                and (getattr(req, "query", {}) or {}).get(
+                    "tab", "builtin") == "builtin")
+            + side_sub_link(
+                "/reseller/themes?tab=import", "import",
+                "Import template" if en else "وارد کردن تم",
+                path.startswith("/reseller/themes")
+                and (getattr(req, "query", {}) or {}).get(
+                    "tab", "") == "import"),
+            open_=path.startswith("/reseller/themes"),
+            active=path.startswith("/reseller/themes")))
     lang_switch = ('<span class="lang-switch">'
                    '<a href="/lang/en"%s>EN</a> · '
                    '<a href="/lang/fa"%s>FA</a></span>'
@@ -10849,10 +11014,13 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<img src="/assets/rambod-panel.svg" alt="" '
         'onerror="this.style.display=\'none\'">'
         '<span><span class="name">%s</span><br>'
-        '<span class="sub">%s</span></span></a>'
-        '<div class="side-group">%s</div>'
-        '<nav class="side-nav">%s</nav>%s'
-        '<div class="side-foot"><span class="status-dot ok"></span>%s'
+        '<span class="sub">%s</span></span>'
+        '<span class="chev">⌄</span></a>'
+        '<nav class="side-nav">%s</nav>'
+        '<div class="side-foot">'
+        '<img src="/assets/rambod-panel.svg" alt="" '
+        'onerror="this.style.display=\'none\'">'
+        '<span>Version</span><span class="ver">%s</span>'
         '</div></aside>'
         '<div class="main-wrap"><div class="topbar">'
         '<label class="hamburger" for="nav-toggle" aria-label="Menu">☰</label>'
@@ -10867,9 +11035,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<main>%s</main></div></div>%s%s</body></html>'
         % (lang, direction, esc(title), esc(brand), neon, CSS,
            esc(brand), "Reseller panel" if en else "پنل نمایندگی",
-           "Platform" if en else "پلتفرم",
-           links, getattr(req, "sidebar_extra", ""),
-           "Online" if en else "آنلاین", lang_switch,
+           links, PANEL_VERSION, lang_switch,
            esc((reseller["username"] or "R")[:1].upper()),
            esc(reseller["username"]),
            "Reseller" if en else "نماینده",
@@ -12193,12 +12359,9 @@ RESELLER_SETTING_TABS = (
 
 
 def _settings_tabs_html(lang, active):
-    en = lang == "en"
-    return '<div class="tabs">%s</div>' % "".join(
-        '<a href="/reseller/settings?tab=%s"%s>%s</a>'
-        % (key, ' class="active"' if key == active else "",
-           esc(label_en if en else label_fa))
-        for key, label_en, label_fa in RESELLER_SETTING_TABS)
+    # Faoxima pattern: no top tabs; sections are an accordion under
+    # "Settings" in the sidebar.
+    return ""
 
 
 def _section_form(csrf, section, title, note, fields, lang,
@@ -14001,16 +14164,9 @@ def _theme_import_form(lang, action, scope_note=""):
 
 
 def _theme_tabs_html(lang, base, active):
-    en = lang == "en"
-    return '<div class="tabs">%s</div>' % "".join(
-        '<a href="%s?tab=%s"%s>%s</a>'
-        % (base, key, ' class="active"' if key == active else "",
-           esc(label))
-        for key, label in (
-            ("builtin", "Panel exclusive templates" if en else
-             "تمپلیت‌های اختصاصی پنل"),
-            ("import", "Import subscription template" if en else
-             "وارد کردن تم صفحه اشتراک")))
+    # Faoxima pattern: no top tabs; builtin/import are an accordion
+    # under "Subscription themes" in the sidebar.
+    return ""
 
 
 def _fetch_github_theme(app, url):

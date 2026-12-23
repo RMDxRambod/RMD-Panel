@@ -10379,11 +10379,14 @@ def _sales_tabs(lang, base, tab, scope, sub=""):
             group_open = any(
                 key == tab and not item_sub
                 for key, item_sub, _fa, _en in items)
+            group_icon = "sliders" if group_en == "Management" \
+                else "settings"
             out.append(
                 '<details class="tree-settings"%s>'
-                '<summary>%s</summary>'
+                '<summary>%s<span>%s</span></summary>'
                 '<div class="tree-sub">%s</div></details>' % (
                     " open" if group_open else "",
+                    master.icon(group_icon),
                     esc(group_en if en else group_fa), links))
     settings_links = "".join(
         link(*item) for item in SALES_SETTINGS_TREE)
@@ -10391,9 +10394,9 @@ def _sales_tabs(lang, base, tab, scope, sub=""):
         key == tab and (item_sub or "") == (sub or "")
         for key, item_sub, _fa, _en in SALES_SETTINGS_TREE)
     out.append(
-        '<details class="tree-settings"%s><summary>⚙️ %s</summary>'
-        '<div class="tree-sub">%s</div></details>' % (
-            " open" if settings_open else "",
+        '<details class="tree-settings"%s><summary>%s<span>%s</span>'
+        '</summary><div class="tree-sub">%s</div></details>' % (
+            " open" if settings_open else "", master.icon("appearance"),
             "Settings" if en else "تنظیمات", settings_links))
     out.append("</nav>")
     return "".join(out)
