@@ -158,6 +158,7 @@ def main_settings(app, conn):
         "payg": master.payg_prices(conn),
         "panel_default_node_mode":
             master.default_panel_node_mode(conn),
+        "webhook_status": bot.get("webhook_status", ""),
         "panel_price_per_user_month": master.get_int_setting(
             conn, "dns_sales_panel_price_per_user_month", 0,
             0, 10 ** 12),
@@ -216,6 +217,8 @@ def reseller_settings(app, conn, reseller):
         "pause_panel": True,
         "panel_trial_days": 0,
         "panel_trial_max_users": 0,
+        "webhook_status": reseller["bot_webhook_status"]
+        if "bot_webhook_status" in reseller.keys() else "",
         "config": bot_config(conn, reseller["id"]),
     }
 
@@ -255,6 +258,7 @@ CONFIG_DEFAULTS = {
     "delivery_footer": "",
     "miniapp_enabled": True,
     "miniapp_button_text": "🚀 ورود به مینی‌اپ",
+    "donate_url": "",
 }
 
 
@@ -289,6 +293,9 @@ def normalize_bot_config(raw):
     cfg["miniapp_enabled"] = bool(cfg.get("miniapp_enabled", True))
     cfg["miniapp_button_text"] = str(
         cfg.get("miniapp_button_text") or "🚀 ورود به مینی‌اپ")[:40]
+    donate = str(cfg.get("donate_url") or "").strip()
+    cfg["donate_url"] = donate[:300] if donate.startswith(
+        ("https://", "http://")) else ""
     cfg["pay_card"] = bool(cfg["pay_card"])
     cfg["pay_wallet"] = bool(cfg["pay_wallet"])
     cfg["daily_report"] = bool(cfg["daily_report"])
@@ -2954,37 +2961,23 @@ class DnsSalesBot:
         return True
 
     def _adm_rows(self, settings):
-        rows = [
-            [btn("🧾 سفارش‌های در انتظار", "ds:adm:pending"),
-             btn("📊 آمار و گزارش", "ds:adm:sec:stats")],
-            [btn("🛒 فروش و حالت فروش", "ds:adm:sec:sales"),
-             btn("💳 روش‌های پرداخت", "ds:adm:sec:pay")],
-            [btn("🏷 پلن‌ها و قیمت‌ها", "ds:adm:sec:plans"),
-             btn("👛 کیف پول", "ds:adm:sec:wallet")],
-            [btn("🎁 تخفیف و کمپین", "ds:adm:sec:discount"),
-             btn("👥 زیرمجموعه‌گیری", "ds:adm:sec:referral")],
-            [btn("🎫 تیکت‌ها", "ds:adm:sec:tickets"),
-             btn("👤 کاربران و جست‌وجو", "ds:adm:sec:users")],
-            [btn("📢 جوین اجباری", "ds:adm:sec:join"),
-             btn("🖼 بنر و متن‌ها", "ds:adm:sec:texts")],
-            [btn("📣 پیام همگانی", "ds:adm:sec:bcast"),
-             btn("🧰 ابزارها و بکاپ", "ds:adm:sec:tools")],
+        return [
+            [btn("💖 حمایت مالی (دونیت)", "ds:adm:sec:donate")],
+            [btn("📊 آمار ربات", "ds:adm:sec:stats"),
+             btn("🚦 آمادگی فروش", "ds:adm:sec:readiness")],
+            [btn("📁 مدیریت پنل‌ها و سرورها",
+                 "ds:adm:sec:panels")],
+            [btn("💎 مالی و گزارشات", "ds:adm:sec:finance"),
+             btn("🏢 تنظیمات فروشگاه", "ds:adm:sec:shop")],
+            [btn("👥 مدیریت کاربران", "ds:adm:sec:users")],
+            [btn("📚 بخش آموزش", "ds:adm:sec:education"),
+             btn("👍 بخش پشتیبانی", "ds:adm:sec:support")],
+            [btn("📣 کانال و اطلاع‌رسانی",
+                 "ds:adm:sec:channel")],
+            [btn("⚙️ تنظیمات فنی و ربات",
+                 "ds:adm:sec:technical")],
+            [btn("🏠 بازگشت به منوی اصلی", "ds:menu")],
         ]
-        if self.scope == MAIN:
-            mode = settings.get("sell_mode") or "both"
-            labels = {"both": "هم پنل و هم اشتراک",
-                      "dns": "فقط اشتراک", "panel": "فقط پنل"}
-            rows.insert(2, [btn(
-                ("✅ " if value == mode else "") + labels[value],
-                "ds:adm:mode:" + value) for value in SELL_MODES])
-            rows.insert(4, [btn("👑 پنل نمایندگی",
-                                "ds:adm:sec:panel"),
-                            btn("🎟 کد دعوت نماینده",
-                                "ds:adm:sec:invite")])
-        rows.append([btn("🛡 ادمین‌های ربات", "ds:adm:sec:admins"),
-                     btn("🧾 لاگ ادمین‌ها", "ds:adm:log")])
-        rows.append([btn("🏠 منوی اصلی", "ds:menu")])
-        return rows
 
     def show_admin(self, conn, settings, token, chat_id, lang,
                    message_id=None, intro=""):
@@ -3021,12 +3014,322 @@ class DnsSalesBot:
     def _toggle_btn(self, label, on, data):
         return btn(("✅ " if on else "⛔ ") + label, data)
 
+
+    def _online_gateways(self, conn):
+        now = self.app.now()
+        if self.scope == MAIN:
+            rows = conn.execute(
+                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "approval_status='approved'").fetchall()
+        else:
+            reseller = master.get_reseller(conn, self.scope)
+            if reseller and reseller["node_mode"] == "master":
+                rows = conn.execute(
+                    "SELECT g.* FROM gateways g JOIN nodes n "
+                    "ON n.gateway_id=g.id JOIN reseller_nodes rn "
+                    "ON rn.node_id=n.id WHERE rn.reseller_id=? "
+                    "AND g.enabled=1 AND n.enabled=1 AND "
+                    "g.approval_status='approved'",
+                    (self.scope,)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM gateways WHERE enabled=1 AND "
+                    "approval_status='approved' AND "
+                    "owner_reseller_id=?", (self.scope,)).fetchall()
+        seen = {}
+        for row in rows:
+            seen[row["id"]] = row
+        rows = list(seen.values())
+        return rows, [g for g in rows
+                      if master.gateway_online(g, now)]
+
+    def _readiness_items(self, conn, settings):
+        cfg = settings.get("config") or {}
+        methods = payment_methods(settings)
+        import gateways as gw
+        gateway_ok = any(
+            (entry or {}).get("enabled") and
+            gw._configured(gw_id, entry or {})
+            for gw_id, entry in
+            (settings.get("gateways") or {}).items())
+        card_ok = bool(cfg.get("pay_card") and
+                       valid_card(settings.get("card_number")) and
+                       settings.get("card_holder"))
+        offers = [o for o in list_offers(conn, self.scope, "dns")
+                  if o["enabled"]]
+        gateways, online = self._online_gateways(conn)
+        webhook = str(settings.get("webhook_status") or "")
+        return [
+            ("توکن ربات", bool(settings.get("token")),
+             "technical"),
+            ("وبهوک ربات", webhook == "connected",
+             "technical"),
+            ("پلن فعال", bool(offers), "plans"),
+            ("روش پرداخت فعال", bool(methods), "pay"),
+            ("کارت یا درگاه آماده", card_ok or gateway_ok,
+             "pay"),
+            ("کانال جوین اجباری",
+             True, "join"),
+            ("مینی‌اپ", bool(cfg.get("miniapp_enabled", True)),
+             "sales"),
+            ("نود آنلاین", bool(online), "panels"),
+            ("متن قوانین", bool(rules_text(settings, "fa").strip()),
+             "texts"),
+        ]
+
+    def _show_admin_hub(self, conn, settings, token, chat_id,
+                        lang, section, message_id=None, intro=""):
+        cfg = settings.get("config") or {}
+        lines = [intro] if intro else []
+        rows = []
+        if section == "readiness":
+            lines.append("🚦 آمادگی فروش")
+            for label, ok, target in self._readiness_items(
+                    conn, settings):
+                detail = ""
+                if label == "کانال جوین اجباری":
+                    detail = " (%d کانال)" % len(
+                        cfg.get("join_channels") or []) \
+                        if cfg.get("join_channels") else \
+                        " (اختیاری، فعال نیست)"
+                lines.append("%s %s%s" % (
+                    "✅" if ok else "❌", label, detail))
+                rows.append([btn(
+                    "تنظیم: " + label,
+                    "ds:adm:sec:" + target)])
+        elif section == "donate":
+            lines.append("💖 حمایت مالی (دونیت)")
+            url = cfg.get("donate_url") or ""
+            lines.append("لینک حمایت: %s" % (url or "تنظیم نشده"))
+            if url:
+                rows.append([{"text": "💖 باز کردن لینک حمایت",
+                              "url": url}])
+            rows.append([btn("✏️ تنظیم لینک حمایت",
+                             "ds:adm:set:donate_url")])
+        elif section == "finance":
+            stats = owner_stats(conn, self.scope)
+            lines += ["💎 مالی و گزارشات",
+                      "درآمد تأییدشده: %s" %
+                      fmt_price(stats["revenue"]),
+                      "سفارش در انتظار: %d" % stats["pending"]]
+            rows = [
+                [btn("🧾 سفارش‌های در انتظار",
+                     "ds:adm:pending"),
+                 btn("📊 آمار و گزارش", "ds:adm:sec:stats")],
+                [btn("💳 روش‌های پرداخت", "ds:adm:sec:pay"),
+                 btn("👛 کیف پول", "ds:adm:sec:wallet")],
+                [btn("🎁 تخفیف و کمپین",
+                     "ds:adm:sec:discount"),
+                 btn("👥 زیرمجموعه‌گیری",
+                     "ds:adm:sec:referral")],
+            ]
+            if self.scope == MAIN:
+                rows.append([btn(
+                    "👑 قیمت و کیف پول پنل‌ها",
+                    "ds:adm:sec:panel")])
+        elif section == "shop":
+            lines.append("🏢 تنظیمات فروشگاه")
+            rows = [
+                [btn("🛒 فروش و حالت فروش",
+                     "ds:adm:sec:sales")],
+                [btn("🏷 پلن‌ها و قیمت‌ها",
+                     "ds:adm:sec:plans"),
+                 btn("💳 روش‌های پرداخت", "ds:adm:sec:pay")],
+                [btn("🎁 تخفیف و کمپین",
+                     "ds:adm:sec:discount"),
+                 btn("👥 زیرمجموعه‌گیری",
+                     "ds:adm:sec:referral")],
+                [btn("🖼 بنر و متن‌ها", "ds:adm:sec:texts")],
+            ]
+            if self.scope == MAIN:
+                rows.append([
+                    btn("👑 پنل نمایندگی",
+                        "ds:adm:sec:panel"),
+                    btn("🎟 کد دعوت نماینده",
+                        "ds:adm:sec:invite")])
+        elif section == "support":
+            open_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM sales_tickets WHERE "
+                "scope=? AND status='open'",
+                (self.scope,)).fetchone()["c"]
+            lines += ["👍 بخش پشتیبانی",
+                      "تیکت باز: %d" % open_count,
+                      "آیدی پشتیبانی: %s" %
+                      (settings.get("support") or "—")]
+            rows = [[btn("🎫 تیکت‌ها", "ds:adm:sec:tickets")],
+                    [btn("💬 آیدی و متن پشتیبانی",
+                         "ds:adm:sec:texts")]]
+        elif section == "channel":
+            lines.append("📣 کانال و اطلاع‌رسانی")
+            rows = [
+                [btn("📢 جوین اجباری کانال",
+                     "ds:adm:sec:join")],
+                [btn("📣 پیام همگانی", "ds:adm:sec:bcast")],
+                [btn("🖼 بنر و متن‌ها", "ds:adm:sec:texts")],
+            ]
+        elif section == "technical":
+            lines += ["⚙️ تنظیمات فنی و ربات",
+                      "ربات: @%s" %
+                      (settings.get("bot_username") or "—"),
+                      "وبهوک: %s" %
+                      (settings.get("webhook_status") or
+                       "ثبت نشده"),
+                      "مینی‌اپ: %s" % (
+                          "روشن" if cfg.get(
+                              "miniapp_enabled", True)
+                          else "خاموش")]
+            rows = [
+                [btn("🧪 تست اتصال ربات", "ds:adm:conntest"),
+                 btn("🖥 وضعیت سرورها", "ds:adm:servers")],
+                [btn("🛡 ادمین‌های ربات",
+                     "ds:adm:sec:admins"),
+                 btn("🧾 لاگ ادمین‌ها", "ds:adm:log")],
+                [btn("🧰 ابزارها و بکاپ", "ds:adm:sec:tools")],
+                [btn("🚀 تنظیم مینی‌اپ", "ds:adm:sec:sales")],
+            ]
+        elif section == "education":
+            lines.append("📚 بخش آموزش")
+            rows = [
+                [btn("📌 آموزش فعال‌سازی مینی‌اپ در BotFather",
+                     "ds:adm:sec:edu_miniapp")],
+                [btn("🖥 اتصال نود", "ds:adm:sec:edu_node"),
+                 btn("👑 ساخت نماینده",
+                     "ds:adm:sec:edu_reseller")],
+                [btn("👛 شارژ کیف پول پنل",
+                     "ds:adm:sec:edu_wallet"),
+                 btn("🌐 دامنه اشتراک",
+                     "ds:adm:sec:edu_domain")],
+            ]
+        elif section.startswith("edu_"):
+            guides = {
+                "edu_miniapp": (
+                    "📌 آموزش فعال‌سازی مینی‌اپ در BotFather",
+                    "۱. در BotFather دستور /mybots را بزنید.\n"
+                    "۲. ربات را انتخاب کنید.\n"
+                    "۳. Bot Settings ← Menu Button ← "
+                    "Configure Menu Button را بزنید.\n"
+                    "۴. آدرس مینی‌اپ پنل را وارد کنید؛ همان "
+                    "آدرسی که در پنل تحت وب ربات ← فروش "
+                    "نشان داده می‌شود.\n"
+                    "۵. متن دکمه را بنویسید و ذخیره کنید.\n"
+                    "دکمه ورود به مینی‌اپ داخل خود ربات هم "
+                    "خودکار هست."),
+                "edu_node": (
+                    "🖥 اتصال نود",
+                    "در پنل مستر ← نودها یک نود بسازید و کد "
+                    "اتصال یک‌بارمصرف بگیرید. روی سرور دستور "
+                    "نصب اسم‌پرس ریلیز را بزنید، اسم نود، "
+                    "آدرس پنل و کد همان مشتری را بدهید؛ بعد "
+                    "نود را در پنل تأیید کنید تا آنلاین شود."),
+                "edu_reseller": (
+                    "👑 ساخت نماینده",
+                    "نماینده از خرید پنل در ربات اصلی یا ساخت "
+                    "دستی در پنل مستر ساخته می‌شود. حالت سرور "
+                    "را فقط مدیر تعیین می‌کند: نودهای مستر یا "
+                    "نود خودش. خریدار این انتخاب را نمی‌بیند."),
+                "edu_wallet": (
+                    "👛 شارژ کیف پول پنل",
+                    "نماینده از ربات اصلی یا داخل پنل خودش "
+                    "مبلغ دلخواه شارژ می‌کند. هزینه ثابت پنل "
+                    "و هر کاربر از ساخته‌شدن تا حذف‌شدن "
+                    "دقیقه‌ای از همان کیف پول کم می‌شود."),
+                "edu_domain": (
+                    "🌐 دامنه اشتراک",
+                    "نماینده در تنظیمات پنل خودش دامنه اشتراک "
+                    "را وارد می‌کند، رکورد CNAME و TXT نشان‌"
+                    "داده‌شده را در DNS دامنه می‌گذارد و دکمه "
+                    "بررسی اتصال را می‌زند. نیم‌سرور عوض "
+                    "نمی‌شود."),
+            }
+            title, body = guides.get(section, guides["edu_node"])
+            lines += [title, body]
+            rows = [[btn("⬅️ بخش آموزش",
+                         "ds:adm:sec:education")]]
+        elif section == "panels":
+            lines.append("📁 مدیریت پنل‌ها و سرورها")
+            gateways, online = self._online_gateways(conn)
+            lines.append("سرورها: %d آنلاین از %d" % (
+                len(online), len(gateways)))
+            if self.scope == MAIN:
+                rows.append([btn(
+                    "👑 قیمت و تنظیمات پنل نمایندگی",
+                    "ds:adm:sec:panel"),
+                    btn("🎟 کد دعوت نماینده",
+                        "ds:adm:sec:invite")])
+                for row in conn.execute(
+                        "SELECT r.*,COALESCE(w.balance_micro,0) "
+                        "AS balance_micro,COALESCE(w.billing_mode,"
+                        "'legacy') AS billing_mode,COALESCE("
+                        "w.suspended,0) AS suspended FROM "
+                        "resellers r LEFT JOIN reseller_wallets w "
+                        "ON w.reseller_id=r.id ORDER BY "
+                        "r.created_at DESC LIMIT 10").fetchall():
+                    users = conn.execute(
+                        "SELECT COUNT(*) AS c FROM node_users "
+                        "WHERE reseller_id=?",
+                        (row["id"],)).fetchone()["c"]
+                    lines.append(
+                        "%s %s · %s · کیف پول %s تومان · "
+                        "%d کاربر" % (
+                            "✅" if row["enabled"] else "⛔",
+                            row["username"],
+                            "نودهای مستر" if row["node_mode"]
+                            == "master" else "نود خودش",
+                            master.fmt_micro(
+                                row["balance_micro"]), users))
+                    rows.append([btn(
+                        "👑 " + row["username"],
+                        "ds:adm:panelres:" + row["id"])])
+            else:
+                reseller = master.get_reseller(conn, self.scope)
+                wallet = master.ensure_reseller_wallet(
+                    conn, self.scope, now=self.app.now()) if reseller else None
+                if reseller and wallet:
+                    lines.append(
+                        "پنل شما: %s · کیف پول %s تومان" % (
+                            "نودهای مستر" if
+                            reseller["node_mode"] == "master"
+                            else "نود خودش",
+                            master.fmt_micro(
+                                wallet["balance_micro"])))
+                lines.append(
+                    "حالت سرور را مدیر پنل اصلی تعیین می‌کند.")
+            for gw_row in gateways[:10]:
+                is_online = master.gateway_online(
+                    gw_row, self.app.now())
+                lines.append("%s %s · %s%s" % (
+                    "🟢" if is_online else "🔴",
+                    gw_row["name"],
+                    "آنلاین" if is_online else "آفلاین",
+                    " · نسخه " + gw_row["version"]
+                    if gw_row["version"] else ""))
+                if self.scope == MAIN or \
+                        gw_row["owner_reseller_id"] == self.scope:
+                    rows.append([btn(
+                        "⬆ آپدیت نود " + gw_row["name"][:24],
+                        "ds:adm:nodeupd:" + gw_row["id"])])
+            if not gateways:
+                lines.append("هنوز سروری وصل نشده است.")
+        else:
+            return False
+        rows.append(self._sec_back())
+        self.present(token, chat_id, esc("\n".join(lines)[:3900]),
+                     kb(*rows), message_id)
+        return True
+
     def show_admin_section(self, conn, settings, token, chat_id,
                            lang, section, message_id=None,
                            intro=""):
         cfg = settings.get("config") or {}
         lines = [intro] if intro else []
         rows = []
+        if section in ("readiness", "donate", "finance", "shop",
+                       "support", "channel", "technical",
+                       "education", "panels") or \
+                section.startswith("edu_"):
+            self._show_admin_hub(conn, settings, token, chat_id,
+                                 lang, section, message_id, intro)
+            return
         if section == "panel" and self.scope != MAIN or \
                 section == "invite" and self.scope != MAIN:
             self.present(token, chat_id, esc(
@@ -3575,6 +3878,108 @@ class DnsSalesBot:
             self.show_admin_section(conn, settings, token, chat_id,
                                     lang, parts[3], message_id)
             return
+
+        if sub == "panelres" and len(parts) > 3:
+            if self.scope != MAIN:
+                done("panels", "این بخش فقط در ربات اصلی است.")
+                return
+            reseller = master.get_reseller(conn, parts[3])
+            if reseller is None:
+                done("panels", "نماینده پیدا نشد.")
+                return
+            wallet = master.ensure_reseller_wallet(
+                conn, reseller["id"], now=self.app.now())
+            users = conn.execute(
+                "SELECT COUNT(*) AS c FROM node_users WHERE "
+                "reseller_id=?", (reseller["id"],)).fetchone()["c"]
+            lines = [
+                "👑 نماینده %s" % reseller["username"],
+                "وضعیت: %s" % ("فعال" if reseller["enabled"]
+                                else "غیرفعال"),
+                "حالت سرور: %s" % (
+                    "نودهای مستر" if reseller["node_mode"]
+                    == "master" else "نود خودش"),
+                "کیف پول پنل: %s تومان · %s%s" % (
+                    master.fmt_micro(wallet["balance_micro"]),
+                    wallet["billing_mode"],
+                    " · متوقف" if wallet["suspended"] else ""),
+                "کاربران: %d" % users,
+            ]
+            rows = [
+                [btn("🖥 تغییر حالت سرور",
+                     "ds:adm:panelmode:" + reseller["id"])],
+                [btn("👛 شارژ دستی کیف پول پنل",
+                     "ds:adm:panelcharge:" + reseller["id"])],
+                [btn("⬅️ پنل‌ها و سرورها",
+                     "ds:adm:sec:panels")],
+            ]
+            self.present(token, chat_id, esc("\n".join(lines)),
+                         kb(*rows), message_id)
+            return
+        if sub == "panelmode" and len(parts) > 3:
+            if self.scope != MAIN:
+                done("panels", "این بخش فقط در ربات اصلی است.")
+                return
+            reseller = master.get_reseller(conn, parts[3])
+            if reseller is None:
+                done("panels", "نماینده پیدا نشد.")
+                return
+            mode = "own" if reseller["node_mode"] == "master" \
+                else "master"
+            conn.execute(
+                "UPDATE resellers SET node_mode=?,updated_at=? "
+                "WHERE id=?", (mode, self.app.now(),
+                               reseller["id"]))
+            self._log(conn, user_id, "reseller_node_mode",
+                      reseller["username"] + ":" + mode)
+            conn.commit()
+            self.admin_callback(
+                conn, self._fresh(conn), token, chat_id, lang,
+                user, ["ds", "adm", "panelres", reseller["id"]],
+                message_id)
+            return
+        if sub == "panelcharge" and len(parts) > 3:
+            if self.scope != MAIN:
+                done("panels", "این بخش فقط در ربات اصلی است.")
+                return
+            reseller = master.get_reseller(conn, parts[3])
+            if reseller is None:
+                done("panels", "نماینده پیدا نشد.")
+                return
+            self._adm_prompt(
+                conn, token, chat_id, user_id,
+                "panel_wallet_amount",
+                "مبلغ شارژ دستی کیف پول پنل %s (تومان):" %
+                reseller["username"],
+                {"reseller_id": reseller["id"]}, message_id)
+            return
+        if sub == "nodeupd" and len(parts) > 3:
+            gateway = conn.execute(
+                "SELECT * FROM gateways WHERE id=?",
+                (parts[3],)).fetchone()
+            if gateway is None or not (
+                    self.scope == MAIN or
+                    gateway["owner_reseller_id"] == self.scope):
+                done("panels", "سرور پیدا نشد.")
+                return
+            found = master.fetch_latest_release_update(
+                gateway["arch"] or "")
+            if not found:
+                done("panels", "دریافت آخرین نسخه ممکن نشد؛ "
+                               "دوباره تلاش کنید.")
+                return
+            version, url, sha = found
+            conn.execute(
+                "UPDATE gateways SET update_version=?,"
+                "update_url=?,update_sha256=?,update_status='' "
+                "WHERE id=?", (version, url, sha, gateway["id"]))
+            master.log_node_event(
+                conn, gateway["id"], "update_directive_set",
+                version, "", self.app.now())
+            self._log(conn, user_id, "node_update", gateway["name"])
+            done("panels", "⬆ آپدیت %s برای نود %s ثبت شد." %
+                 (version, gateway["name"]))
+            return
         if sub == "tog" and len(parts) > 3:
             key = parts[3]
             if key in ("pay_card", "pay_wallet", "daily_report",
@@ -3652,6 +4057,7 @@ class DnsSalesBot:
                 "pause_message": "متن توقف فروش را بفرستید (برای پاک‌کردن «-»):",
                 "delivery_footer": "متن پایان پیام تحویل را بفرستید (برای پاک‌کردن «-»):",
                 "miniapp_button_text": "متن دکمه مینی‌اپ را بفرستید:",
+                "donate_url": "لینک حمایت مالی را بفرستید (برای حذف «-»):",
             }
             if field.startswith("panel_") and self.scope != MAIN:
                 done(None, "این تنظیم فقط در ربات اصلی است.")
@@ -4506,6 +4912,32 @@ class DnsSalesBot:
             self._save_seller(conn, key, value)
             self._log(conn, user_id, "set:" + field)
             return finish(section, "✅ ذخیره شد.")
+        if field == "donate_url":
+            value = "" if text == "-" else text[:300]
+            if value and not value.startswith(
+                    ("https://", "http://")):
+                return fail("لینک حمایت باید با https:// "
+                            "شروع شود:")
+            update_bot_config(conn, self.scope,
+                              {"donate_url": value},
+                              now=self.app.now())
+            self._log(conn, user_id, "set:donate_url")
+            return finish("donate", "✅ ذخیره شد.")
+        if field == "panel_wallet_amount":
+            if self.scope != MAIN:
+                return finish("panels",
+                              "این بخش فقط در ربات اصلی است.")
+            amount = int(re.sub(r"[^0-9]", "", text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))) or 0)
+            reseller_id = str(data.get("reseller_id") or "")
+            if amount <= 0 or not master.get_reseller(
+                    conn, reseller_id):
+                return fail("مبلغ درست را بفرستید:")
+            master.credit_reseller_wallet(
+                conn, reseller_id, amount, kind="manual",
+                now=self.app.now(), detail="bot_admin")
+            self._log(conn, user_id, "panel_wallet_charge",
+                      reseller_id)
+            return finish("panels", "✅ کیف پول پنل شارژ شد.")
         if field == "miniapp_button_text":
             value = text[:40] or "🚀 ورود به مینی‌اپ"
             update_bot_config(conn, self.scope,
@@ -7826,6 +8258,7 @@ def _invite_codes_html(conn, lang, csrf):
 
 
 SALES_TABS_MAIN = (
+    ("readiness", "آمادگی فروش", "Sales readiness"),
     ("sales", "فروش و حالت فروش", "Sales & sell mode"),
     ("pay", "روش‌های پرداخت و درگاه‌ها", "Payment & gateways"),
     ("plans", "پلن‌ها و قیمت‌ها", "Plans & prices"),
@@ -7841,6 +8274,7 @@ SALES_TABS_MAIN = (
     ("users", "کاربران و جست‌وجو", "Users & search"),
     ("admins", "ادمین‌های ربات", "Bot admins"),
     ("tools", "خروجی، بکاپ و لاگ", "Export, backup & log"),
+    ("education", "آموزش", "Guides"),
 )
 SALES_TABS_RESELLER = tuple(
     tab for tab in SALES_TABS_MAIN if tab[0] != "panel")
@@ -8188,10 +8622,16 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                            ("banner", 500)):
             bot._save_seller(conn, key,
                              (form.get(key) or "").strip()[:limit])
-        update_bot_config(conn, scope, {
+        donate = (form.get("donate_url") or "").strip()[:300]
+        if donate and not donate.startswith(
+                ("https://", "http://")):
+            return back("texts",
+                        err="لینک حمایت باید با https:// شروع شود.")
+        update_bot_config(conn, scope, dict({
             key: (form.get(key) or "").strip()[:2000]
             for key in ("support_text", "pause_message",
-                        "delivery_footer")}, now=app.now())
+                        "delivery_footer")},
+            donate_url=donate), now=app.now())
         log_admin(conn, scope, actor, "texts_settings",
                   now=app.now())
         conn.commit()
@@ -8665,7 +9105,50 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
     body += '<div class="stats">%s</div>' % "".join(stat_items)
     body += _sales_tabs(lang, base, tab, scope)
 
-    if tab == "sales":
+    if tab == "readiness":
+        bot = DnsSalesBot(app, scope,
+                          transport=app.telegram_transport())
+        rows_html = "".join(
+            '<tr><td>%s</td><td>%s</td><td><a class="btn small" '
+            'href="%s?tab=%s">%s</a></td></tr>' % (
+                "✅" if ok else "❌", esc(label), base,
+                {"plans": "plans", "pay": "pay", "join": "join",
+                 "sales": "sales", "panels": "panel",
+                 "texts": "texts",
+                 "technical": "tools"}.get(target, "sales"),
+                L("تنظیم", "Configure"))
+            for label, ok, target in bot._readiness_items(
+                conn, settings))
+        body += ('<div class="card"><h2>%s</h2>'
+                 '<table class="tbl">%s</table></div>' % (
+                     L("آمادگی فروش", "Sales readiness"),
+                     rows_html))
+    elif tab == "education":
+        guides = [
+            ("📌 آموزش فعال‌سازی مینی‌اپ در BotFather",
+             "BotFather ← /mybots ← ربات ← Bot Settings ← "
+             "Menu Button ← Configure Menu Button؛ آدرس "
+             "مینی‌اپ همین پنل را وارد و متن دکمه را ذخیره "
+             "کنید."),
+            ("🖥 اتصال نود",
+             "از پنل مستر کد اتصال یک‌بارمصرف بگیرید، روی "
+             "سرور دستور نصب اسم‌پرس را بزنید و بعد نود را "
+             "در پنل تأیید کنید."),
+            ("👑 ساخت نماینده",
+             "نماینده از خرید پنل یا ساخت دستی ساخته می‌شود؛ "
+             "حالت سرور را فقط مدیر تعیین می‌کند."),
+            ("👛 شارژ کیف پول پنل",
+             "شارژ از ربات اصلی یا پنل نماینده انجام می‌شود "
+             "و هزینه‌ها دقیقه‌ای از همان کیف پول کم می‌شود."),
+            ("🌐 دامنه اشتراک",
+             "رکورد CNAME و TXT نشان‌داده‌شده را در DNS "
+             "دامنه بگذارید و بررسی اتصال را بزنید؛ "
+             "نیم‌سرور عوض نمی‌شود."),
+        ]
+        body += "".join(
+            '<div class="card"><h2>%s</h2><p>%s</p></div>' %
+            (esc(title), esc(text)) for title, text in guides)
+    elif tab == "sales":
         inner = ""
         if scope == MAIN:
             mode_opts = "".join(
@@ -9038,6 +9521,9 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                       'rows="2">%s</textarea>' % (
                           L(label_fa, label_en), key,
                           esc(cfg.get(key) or "")))
+        inner += _field(L("لینک حمایت مالی (دونیت)",
+                          "Donation link"), "donate_url",
+                        cfg.get("donate_url") or "", kind="text")
         body += _section_card(L("بنر و متن‌ها", "Banner & texts"),
                               base, csrf, "texts", inner, en)
 

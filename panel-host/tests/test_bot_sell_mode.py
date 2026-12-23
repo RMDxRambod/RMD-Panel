@@ -115,6 +115,8 @@ class SellModeTest(DnsSalesTest):
     def test_admin_can_switch_mode_in_bot(self):
         bot = self.main_bot()
         bot.process_update(cb(999, "ds:adm", username="admin"))
+        bot.process_update(cb(999, "ds:adm:sec:sales",
+                              username="admin"))
         self.assertIn("✅ هم پنل و هم اشتراک", self.buttons())
         bot.process_update(cb(999, "ds:adm:mode:panel",
                               username="admin"))
