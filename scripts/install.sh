@@ -673,7 +673,7 @@ fi
 echo -e "${CYAN}${BOLD}[5/6] Creating & Starting Systemd Background Service...${NC}"
 cat << 'EOF' > /etc/systemd/system/whiteprivatedns.service
 [Unit]
-Description=WhitePrivateDns — Standalone SmartDNS & Gaming Gateway
+Description=WhitePrivateDns — Standalone Gaming DNS Gateway
 After=network.target network-online.target
 Wants=network-online.target
 
