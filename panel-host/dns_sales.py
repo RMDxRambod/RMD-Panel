@@ -249,9 +249,15 @@ TEXT_CATALOG = {
     "welcome": ("شروع", "متن خوش‌آمد", ""),
     "rules": ("شروع", "قوانین", ""),
     "faq": ("پشتیبانی", "سؤالات متداول", ""),
-    "support_text": ("پشتیبانی", "متن راهنمای پشتیبانی", ""),
-    "pause_message": ("فروش", "متن توقف فروش", ""),
-    "delivery_footer": ("تحویل", "متن پایان تحویل", ""),
+    "support_text": ("پشتیبانی", "متن راهنمای پشتیبانی",
+                     "برای پشتیبانی، دپارتمان را انتخاب و پیامتان "
+                     "را بنویسید؛ پاسخ در همین ربات می‌آید."),
+    "pause_message": ("فروش", "متن توقف فروش",
+                      "⛔ فروش فعلاً متوقف است؛ کمی بعد دوباره "
+                      "تلاش کنید."),
+    "delivery_footer": ("تحویل", "متن پایان تحویل",
+                        "✅ اشتراک شما فعال شد؛ لینک اشتراک را "
+                        "باز کنید و DNS را روی دستگاه تنظیم کنید."),
     "buy_intro": ("فروش", "متن بخش خرید",
                   "پلن مناسب DNS گیمینگ را انتخاب کنید:"),
     "renew_intro": ("فروش", "متن بخش تمدید",
@@ -1401,7 +1407,8 @@ def custom_text(settings, key):
     if key == "faq":
         return faq_text(settings, "fa")
     if key in ("support_text", "pause_message", "delivery_footer"):
-        return str(cfg.get(key) or "").strip()
+        return str(cfg.get(key) or "").strip() or \
+            TEXT_CATALOG[key][2]
     return TEXT_CATALOG.get(key, ("", "", ""))[2]
 
 
@@ -2578,7 +2585,8 @@ class DnsSalesBot:
 
     # -- users / sessions ----------------------------------------------
 
-    def report_event(self, conn, settings, token, kind, text):
+    def report_event(self, conn, settings, token, kind, text,
+                     timeout=15):
         cfg = settings.get("config") or {}
         group = cfg.get("report_group") or {}
         chat = group.get("chat") or ""
@@ -2590,7 +2598,8 @@ class DnsSalesBot:
         if topic:
             payload["message_thread_id"] = int(topic)
         try:
-            self.api(token, "sendMessage", payload)
+            self.api(token, "sendMessage", payload,
+                     timeout=timeout)
             return True
         except Exception:
             return False
@@ -2856,7 +2865,9 @@ class DnsSalesBot:
                     "text": miniapp_mod.miniapp_button_text(settings),
                     "web_app": {"url": url}}
         buttons["buy"] = btn("🛒 خرید اشتراک DNS", "ds:buy")
-        buttons["mysubs"] = btn("🎮 اشتراک‌های من", "ds:mysubs")
+        buttons["mysubs"] = btn(
+            "🎮 اشتراک‌ها و پنل‌های من" if self.scope == MAIN
+            else "🎮 اشتراک‌های من", "ds:mysubs")
         if feature_on(settings, "wallet"):
             buttons["wallet"] = btn("👛 کیف پول و شارژ", "ds:wallet")
         buttons["education"] = btn("📚 آموزش و راهنما",
@@ -3673,8 +3684,10 @@ class DnsSalesBot:
             (str(user_id), self.scope)).fetchall()
 
     def show_my_subs(self, conn, settings, token, chat_id, lang,
-                     user_id, message_id=None):
+                     user_id, message_id=None, view="hub"):
         self.send_section_banner(settings, token, chat_id, "mysubs")
+        if self.scope != MAIN:
+            view = "subs"
         subs = self.my_subs(conn, user_id)
         reseller = None
         if self.scope == MAIN:
@@ -3682,32 +3695,63 @@ class DnsSalesBot:
                 "SELECT * FROM resellers WHERE telegram_user_id=? "
                 "AND telegram_user_id<>'' ORDER BY created_at "
                 "LIMIT 1", (str(user_id),)).fetchone()
-        if not subs and reseller is None:
-            text = ("اشتراکی ندارید." if lang == "fa"
-                    else "You have no subscription yet.")
+        if view == "hub":
+            text = ("🎮 <b>اشتراک‌ها و پنل‌های من</b>\n"
+                    "کدام را می‌خواهید ببینید؟")
+            rows = [
+                [btn("👑 پنل‌های من", "ds:mypanels")],
+                [btn("🎮 اشتراک‌های من", "ds:mysubslist")],
+                [btn(tr(lang, "menu"), "ds:menu")],
+            ]
+            self.present(token, chat_id, text, kb(*rows),
+                         message_id)
+            return
+        if view == "subs" and not subs:
+            text = ("🎮 <b>اشتراک‌های من</b>\n"
+                    "هنوز اشتراکی ندارید.\n"
+                    "قدم بعدی: یک پلن گیمینگ بخرید یا تست "
+                    "رایگان بگیرید.")
             rows = [[btn(tr(lang, "buy"), "ds:buy")]]
             if feature_on(settings, "trial") and \
                     int(settings.get("trial_days") or 0) > 0:
                 rows.append([btn(tr(lang, "trial"), "ds:trial")])
-            rows.append([btn(tr(lang, "orders"), "ds:orders")])
+            rows.append([btn("⬅️ اشتراک‌ها و پنل‌های من",
+                             "ds:mysubs")])
             rows.append([btn(tr(lang, "menu"), "ds:menu")])
-            self.present(token, chat_id, esc(text), kb(*rows),
+            self.present(token, chat_id, text, kb(*rows),
+                         message_id)
+            return
+        if view == "panels" and reseller is None:
+            text = ("👑 <b>پنل‌های من</b>\n"
+                    "هنوز پنلی ندارید.\n"
+                    "قدم بعدی: از بخش خرید، پنل نمایندگی "
+                    "بسازید.")
+            rows = [[btn("👑 ساخت پنل", "ds:panel")],
+                    [btn("⬅️ اشتراک‌ها و پنل‌های من",
+                         "ds:mysubs")],
+                    [btn(tr(lang, "menu"), "ds:menu")]]
+            self.present(token, chat_id, text, kb(*rows),
                          message_id)
             return
         now = self.app.now()
-        lines = [esc(custom_text(settings, "mysubs_intro"))]
+        lines = ["🎮 <b>اشتراک‌ها و پنل شما</b>"]
         rows = []
-        for user in subs:
+        for user in (subs if view == "subs" else []):
             status = master.user_status_key(user, now)
             label = {"active": "✅", "disabled": "⛔",
                      "expired": "⌛"}.get(status, "•")
+            status_text = {
+                "active": "فعال", "disabled": "غیرفعال",
+                "expired": "منقضی"}.get(status, status)
             lines.append(
-                "%s <code>%s</code> · %s · %s: %s" % (
+                "\n%s <b>اشتراک</b> <code>%s</code>"
+                "\nوضعیت: %s · پلن: %s"
+                "\nانقضا: %s" % (
                     label, esc(user["username"]),
+                    esc(status_text),
                     esc(master.plan_label(user["plan"], lang)),
-                    "انقضا" if lang == "fa" else "expires",
                     esc(master.fmt_ts(user["expires_at"]))
-                    if user["expires_at"] else "—"))
+                    if user["expires_at"] else "نامحدود"))
             rows.append([btn(
                 "📋 جزئیات %s" % user["username"],
                 "ds:sub:" + user["id"])])
@@ -3715,23 +3759,35 @@ class DnsSalesBot:
                 rows.append([btn(
                     "%s %s" % (tr(lang, "renew"), user["username"]),
                     "ds:renew:u:" + user["id"])])
-        if reseller is not None:
+        if view == "panels" and reseller is not None:
             wallet, active = master.reseller_wallet_state(
                 conn, reseller, now)
             conn.commit()
             if wallet["billing_mode"] == "legacy":
                 lines.append(
-                    "👑 <code>%s</code> · انقضا: %s" % (
+                    "\n👑 <b>پنل شما</b> <code>%s</code>"
+                    "\nموجودی کیف پول پنل: <b>%s تومان</b>"
+                    "\nوضعیت: %s · انقضا: %s"
+                    "\nقدم بعدی: برای فعال‌ماندن پنل، کیف پول "
+                    "پنل را شارژ کنید." % (
                         esc(reseller["username"]),
+                        esc(master.fmt_micro(
+                            wallet["balance_micro"])),
+                        "✅ فعال" if active else "⛔ متوقف",
                         esc(master.fmt_ts(reseller["expires_at"]))
-                        if reseller["expires_at"] else "—"))
+                        if reseller["expires_at"] else "نامحدود"))
             else:
                 lines.append(
-                    "👑 <code>%s</code> · کیف پول پنل: %s تومان · %s"
-                    % (esc(reseller["username"]),
-                       esc(master.fmt_micro(
-                           wallet["balance_micro"])),
-                       "فعال" if active else "متوقف"))
+                    "\n👑 <b>پنل شما</b> <code>%s</code>"
+                    "\nموجودی کیف پول پنل: <b>%s تومان</b>"
+                    "\nوضعیت: %s%s" % (
+                        esc(reseller["username"]),
+                        esc(master.fmt_micro(
+                            wallet["balance_micro"])),
+                        "✅ فعال" if active else "⛔ متوقف",
+                        "" if active else
+                        "\nقدم بعدی: کیف پول پنل را شارژ کنید "
+                        "تا پنل و کاربرانش دوباره فعال شوند."))
             if kind_allowed(conn, self.scope, "reseller"):
                 rows.append([btn("➕ شارژ کیف پول پنل",
                                  "ds:panelcharge")])
@@ -3740,6 +3796,9 @@ class DnsSalesBot:
                 else "🔑 Reset panel password",
                 "ds:resetpw:" + reseller["id"])])
         rows.append([btn(tr(lang, "orders"), "ds:orders")])
+        if self.scope == MAIN:
+            rows.append([btn("⬅️ اشتراک‌ها و پنل‌های من",
+                             "ds:mysubs")])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
@@ -3903,7 +3962,20 @@ class DnsSalesBot:
              btn(tr(lang, "reject"), "ds:adm:no:" + order["id"])])
         for admin_id in targets:
             try:
-                if order["receipt_file_id"] and \
+                if order["receipt_file_id"] and str(
+                        order["receipt_file_id"]).startswith(
+                        "data:image/"):
+                    import base64 as _b64
+                    raw = _b64.b64decode(
+                        str(order["receipt_file_id"]).split(
+                            ",", 1)[1])
+                    master.telegram_send_document(
+                        token, admin_id, "receipt.jpg", raw,
+                        caption="🧾 عکس رسید سفارش %s" %
+                        order_code(order["id"]),
+                        transport=self.transport)
+                    self.send(token, admin_id, text, markup)
+                elif order["receipt_file_id"] and \
                         order["receipt_kind"] in ("photo", "document"):
                     method = "sendPhoto" if \
                         order["receipt_kind"] == "photo" else \
@@ -4266,14 +4338,16 @@ class DnsSalesBot:
             rows = [
                 [btn("📌 آموزش فعال‌سازی مینی‌اپ در BotFather",
                      "ds:adm:sec:edu_miniapp")],
-                [btn("🖥 اتصال نود", "ds:adm:sec:edu_node"),
-                 btn("👑 ساخت نماینده",
-                     "ds:adm:sec:edu_reseller")],
                 [btn("👛 شارژ کیف پول پنل",
                      "ds:adm:sec:edu_wallet"),
                  btn("🌐 دامنه اشتراک",
                      "ds:adm:sec:edu_domain")],
             ]
+            if self.scope == MAIN:
+                rows.insert(1, [
+                    btn("🖥 اتصال نود", "ds:adm:sec:edu_node"),
+                    btn("👑 ساخت نماینده",
+                        "ds:adm:sec:edu_reseller")])
             lines.append("آموزش‌های خریدار (قابل افزودن/ویرایش/"
                          "حذف):")
             for idx, item in enumerate(
@@ -4314,10 +4388,10 @@ class DnsSalesBot:
                     "نود خودش. خریدار این انتخاب را نمی‌بیند."),
                 "edu_wallet": (
                     "👛 شارژ کیف پول پنل",
-                    "نماینده از ربات اصلی یا داخل پنل خودش "
-                    "مبلغ دلخواه شارژ می‌کند. هزینه ثابت پنل "
-                    "و هر کاربر از ساخته‌شدن تا حذف‌شدن "
-                    "دقیقه‌ای از همان کیف پول کم می‌شود."),
+                    "از داخل پنل خودتان مبلغ دلخواه شارژ "
+                    "می‌کنید. هزینه ثابت پنل و هر کاربر از "
+                    "ساخته‌شدن تا حذف‌شدن دقیقه‌ای از همان "
+                    "کیف پول کم می‌شود."),
                 "edu_domain": (
                     "🌐 دامنه اشتراک",
                     "نماینده در تنظیمات پنل خودش دامنه اشتراک "
@@ -4326,7 +4400,11 @@ class DnsSalesBot:
                     "بررسی اتصال را می‌زند. نیم‌سرور عوض "
                     "نمی‌شود."),
             }
-            title, body = guides.get(section, guides["edu_node"])
+            if self.scope != MAIN and section in (
+                    "edu_node", "edu_reseller"):
+                section = "edu_wallet"
+            title, body = guides.get(section,
+                                     guides["edu_wallet"])
             lines += [title, body]
             rows = [[btn("⬅️ بخش آموزش",
                          "ds:adm:sec:education")]]
@@ -7144,9 +7222,25 @@ class DnsSalesBot:
             kind = "document"
         raw = message.get("text") or message.get("caption") or ""
         text = raw.strip() if isinstance(raw, str) else ""
+        wallet_charge = data.get("kind") in (
+            "wallet", "panel_wallet")
+        if state == "awaiting_resend":
+            _existing = get_order(conn, data.get("order_id", ""))
+            wallet_charge = bool(_existing) and _existing[
+                "kind"] in ("wallet", "panel_wallet")
+        if wallet_charge and kind != "photo":
+            self.send(token, chat_id, esc(
+                "📷 برای شارژ کیف پول فقط عکس رسید را بفرستید؛ "
+                "متن قبول نمی‌شود."
+                if lang == "fa" else
+                "📷 Send only a photo of the receipt for wallet "
+                "charges; text is not accepted."))
+            return True
+        if wallet_charge:
+            text = ""
         if not file_id and len(text) < 4:
             self.send(token, chat_id, esc(
-                "رسید را به‌صورت عکس یا متن بفرستید."
+                "رسید را به‌صورت عکس بفرستید."
                 if lang == "fa" else
                 "Send the receipt as a photo or text."))
             return True
@@ -7761,6 +7855,12 @@ class DnsSalesBot:
         elif action == "mysubs":
             self.show_my_subs(conn, settings, token, chat_id, lang,
                               user_id, message_id)
+        elif action == "mypanels":
+            self.show_my_subs(conn, settings, token, chat_id, lang,
+                              user_id, message_id, view="panels")
+        elif action == "mysubslist":
+            self.show_my_subs(conn, settings, token, chat_id, lang,
+                              user_id, message_id, view="subs")
         elif action == "renew":
             if len(parts) > 3 and parts[2] == "u" and \
                     kind_allowed(conn, self.scope, "dns"):
@@ -9435,7 +9535,7 @@ def _sales_flash(req, lang):
     return out
 
 
-def _parse_gateway_form(form, current):
+def _parse_gateway_form(form, current, only_ids=None):
     """Merge submitted gateway fields into the stored config.
 
     Secret fields left blank keep their stored value.
@@ -9443,6 +9543,8 @@ def _parse_gateway_form(form, current):
     import gateways as gw
     config = dict(current or {})
     for gateway_id, (_fa, _en, fields) in gw.GATEWAYS.items():
+        if only_ids and gateway_id not in only_ids:
+            continue
         entry = dict(config.get(gateway_id) or {})
         entry["enabled"] = bool(form.get("gw_%s_enabled" % gateway_id))
         for field, _ffa, _fen, _secret in fields:
@@ -9454,7 +9556,7 @@ def _parse_gateway_form(form, current):
     return config
 
 
-def _gateways_html(lang, config):
+def _gateways_html(lang, config, only_ids=None):
     import gateways as gw
     en = lang == "en"
     if not gw.GATEWAYS:
@@ -9462,6 +9564,8 @@ def _gateways_html(lang, config):
     blocks = []
     for gateway_id, (label_fa, label_en, fields) in \
             gw.GATEWAYS.items():
+        if only_ids and gateway_id not in only_ids:
+            continue
         entry = (config or {}).get(gateway_id) or {}
         inputs = []
         for field, ffa, fen, secret in fields:
@@ -9798,16 +9902,19 @@ def handle_reseller_wallet(app, req, conn, reseller):
             elif method not in [m for m, _l in methods]:
                 error = "این روش پرداخت فعال نیست."
             elif method == "card":
-                receipt = (req.form.get("receipt_text") or "").strip()
-                if len(receipt) < 4:
-                    error = ("اول مبلغ را کارت‌به‌کارت کنید و متن "
-                             "رسید را اینجا بنویسید.")
+                receipt = (req.form.get("receipt_image")
+                           or "").strip()
+                if not validate_image_data(receipt):
+                    error = ("📷 فقط عکس رسید قبول می‌شود؛ عکس "
+                             "رسید کارت‌به‌کارت را انتخاب کنید "
+                             "(PNG/JPEG/WebP تا ۶۰۰ کیلوبایت).")
                 else:
                     order = create_panel_wallet_order(
                         conn, amount,
                         reseller["telegram_user_id"] or
                         ("web:" + reseller["id"]), reseller["id"],
-                        receipt_text=receipt, now=now)
+                        receipt_file_id=receipt,
+                        receipt_kind="photo", now=now)
                     conn.commit()
                     notice = ("🧾 رسید شارژ سفارش %s ثبت شد و در "
                               "انتظار تأیید مدیر است."
@@ -9891,7 +9998,7 @@ def handle_reseller_wallet(app, req, conn, reseller):
         card_note = (
             '<p class="muted small">کارت‌به‌کارت: '
             '<span class="mono" dir="ltr">%s</span> به نام %s — '
-            'بعد از واریز، متن رسید را بنویسید.</p>'
+            'بعد از واریز، فقط عکس رسید را انتخاب کنید؛ متن قبول نمی‌شود.</p>'
             % (esc(grouped_card(settings.get("card_number") or "")),
                esc(settings.get("card_holder") or "—")))
     body = (
@@ -9919,8 +10026,25 @@ def handle_reseller_wallet(app, req, conn, reseller):
         'min="%d" required></div>'
         '<div><label>روش پرداخت</label><select name="method">%s'
         '</select></div></div>'
-        '<div><label>متن رسید کارت‌به‌کارت</label>'
-        '<input type="text" name="receipt_text"></div>%s'
+        '<div><label>📷 عکس رسید کارت‌به‌کارت</label>'
+        '<input type="file" id="receipt-file" '
+        'accept="image/png,image/jpeg,image/webp">'
+        '<input type="hidden" name="receipt_image" '
+        'id="receipt-image" value="">'
+        '<p class="muted small" id="receipt-name">فقط عکس '
+        'رسید قبول می‌شود؛ متن قبول نمی‌شود.</p>'
+        '<script>document.getElementById('
+        "'receipt-file').addEventListener('change',function(){"
+        'var f=this.files[0];if(!f)return;'
+        'if(f.size>600*1024){alert('
+        "'عکس رسید حداکثر ۶۰۰ کیلوبایت باشد.');"
+        'this.value="";return}'
+        'var r=new FileReader();r.onload=function(){'
+        'document.getElementById('
+        "'receipt-image').value=r.result;"
+        'document.getElementById('
+        "'receipt-name').textContent='عکس انتخاب شد: '+f.name};"
+        'r.readAsDataURL(f)});</script></div>%s'
         '<div class="form-foot"><button class="btn" '
         'type="submit">شارژ کیف پول پنل</button></div></form></div>'
         % (master.csrf_field(req.csrf_token()),
@@ -10113,40 +10237,93 @@ SALES_TABS_RESELLER = tuple(
     tab for tab in SALES_TABS_MAIN if tab[0] != "panel")
 
 
-SALES_GROUPS = (
-    ("overview", "نمای کلی", "Overview", ("readiness", "stats")),
-    ("shop", "فروشگاه", "Shop", ("sales", "plans", "panel")),
-    ("pay", "پرداخت", "Payments", ("pay", "wallet", "discount")),
-    ("people", "کاربران", "People", ("users", "tickets", "admins")),
-    ("content", "محتوا", "Content",
-     ("texts", "appearance", "education", "join", "bcast")),
-    ("settings", "تنظیمات", "Settings", ("features", "tools")),
+# Faoxima-like tree: مدیریت / پیکربندی / تنظیمات with expandable
+# sub-options under تنظیمات; each sub-option is its own clean page.
+SALES_TREE = (
+    ("مدیریت", "Management", (
+        ("readiness", "", "🚦 آمادگی فروش", "Sales readiness"),
+        ("stats", "", "📊 آمار و سفارش‌ها", "Stats & orders"),
+        ("users", "", "👥 کاربران", "Users"),
+        ("tickets", "", "🎫 تیکت‌ها", "Tickets"),
+        ("bcast", "", "📣 پیام همگانی", "Broadcast"),
+    )),
+    ("پیکربندی", "Configuration", (
+        ("sales", "", "🏪 فروش و حالت فروش", "Sales & sell mode"),
+        ("plans", "", "🏷 پلن‌ها و قیمت‌ها", "Plans & prices"),
+        ("panel", "", "👑 پنل نمایندگی", "Reseller panel"),
+        ("pay", "", "💳 روش‌های پرداخت", "Payment methods"),
+        ("wallet", "", "👛 کیف پول", "Wallet"),
+        ("discount", "", "🎁 تخفیف، کمپین و کمیسیون",
+         "Discount & commission"),
+        ("join", "", "🔗 جوین اجباری", "Forced join"),
+        ("admins", "", "🛡 ادمین‌های ربات", "Bot admins"),
+        ("education", "", "📚 آموزش", "Guides"),
+        ("features", "", "🎛 مرکز قابلیت‌ها", "Feature centre"),
+        ("tools", "", "💾 بکاپ و لاگ", "Backup & log"),
+    )),
+)
+SALES_SETTINGS_TREE = (
+    ("texts", "", "T متن‌های ربات", "Bot texts"),
+    ("appearance", "keyboard", "⌨️ چیدمان کیبورد",
+     "Keyboard layout"),
+    ("appearance", "menu", "🧩 منوی سفارشی", "Custom menu"),
+    ("appearance", "account", "👤 چیدمان حساب",
+     "Account layout"),
+    ("appearance", "colors", "🎨 رنگ‌بندی دکمه‌ها",
+     "Button colors"),
+    ("appearance", "look", "✨ تنظیمات ظاهر", "Appearance"),
+    ("appearance", "misc", "⚙️ تنظیمات متفرقه", "Misc"),
+    ("appearance", "trust", "🛡 کانال اعتماد", "Trust channel"),
+    ("appearance", "banners", "🖼 تنظیم بنر", "Banners"),
+    ("pay", "custom_api", "🖥 درگاه سفارشی API",
+     "Custom gateway API"),
+    ("pay", "payment_connector", "🔗 کانکتور پرداخت",
+     "Payment connector"),
 )
 
 
-def _sales_tabs(lang, base, tab, scope):
+def _sales_tabs(lang, base, tab, scope, sub=""):
     tabs = SALES_TABS_MAIN if scope == MAIN else \
         SALES_TABS_RESELLER
+    valid = {t[0] for t in tabs}
     en = lang == "en"
-    by_key = {key: (label_fa, label_en)
-              for key, label_fa, label_en in tabs}
-    active_group = next(
-        (g for g in SALES_GROUPS if tab in g[3]), SALES_GROUPS[0])
-    groups = "".join(
-        '<a href="%s?tab=%s"%s>%s</a>' % (
-            base,
-            next(k for k in keys if k in by_key),
-            ' class="active"' if group == active_group[0] else "",
-            esc(label_en if en else label_fa))
-        for group, label_fa, label_en, keys in SALES_GROUPS
-        if any(k in by_key for k in keys))
-    sub = "".join(
-        '<a href="%s?tab=%s"%s>%s</a>' % (
-            base, key, ' class="active"' if key == tab else "",
-            esc(by_key[key][1] if en else by_key[key][0]))
-        for key in active_group[3] if key in by_key)
-    return ('<nav class="sales-nav"><div class="sales-groups">%s</div>'
-            '<div class="sales-sub">%s</div></nav>' % (groups, sub))
+
+    def link(key, item_sub, label_fa, label_en):
+        if key not in valid:
+            return ""
+        href = "%s?tab=%s" % (base, key)
+        if item_sub:
+            href += "&sub=" + item_sub
+        active = key == tab and (item_sub or "") == (sub or "")
+        return ('<a href="%s"%s>%s</a>' % (
+            href, ' class="active"' if active else "",
+            esc(label_en if en else label_fa)))
+
+    out = ['<nav class="sales-tree">']
+    for group_fa, group_en, items in SALES_TREE:
+        links = "".join(link(*item) for item in items)
+        if links:
+            group_open = any(
+                key == tab and not item_sub
+                for key, item_sub, _fa, _en in items)
+            out.append(
+                '<details class="tree-settings"%s>'
+                '<summary>%s</summary>'
+                '<div class="tree-sub">%s</div></details>' % (
+                    " open" if group_open else "",
+                    esc(group_en if en else group_fa), links))
+    settings_links = "".join(
+        link(*item) for item in SALES_SETTINGS_TREE)
+    settings_open = any(
+        key == tab and (item_sub or "") == (sub or "")
+        for key, item_sub, _fa, _en in SALES_SETTINGS_TREE)
+    out.append(
+        '<details class="tree-settings"%s><summary>⚙️ %s</summary>'
+        '<div class="tree-sub">%s</div></details>' % (
+            " open" if settings_open else "",
+            "Settings" if en else "تنظیمات", settings_links))
+    out.append("</nav>")
+    return "".join(out)
 
 
 def _fint(form, name, default=0, lo=0, hi=10 ** 12):
@@ -10360,6 +10537,24 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             conn.commit()
             return back("pay", note=message if ok else "",
                         err="" if ok else message)
+        pay_part = form.get("pay_part") or ""
+        if pay_part in ("custom_api", "payment_connector"):
+            current = load_gateway_config(
+                app, master.get_setting(
+                    conn, "dns_sales_gateways_enc", "")
+                if scope == MAIN else
+                (reseller["bot_gateways_enc"] or ""))
+            _save_gateway_config(
+                app, conn, scope,
+                _parse_gateway_form(form, current,
+                                    only_ids=(pay_part,)))
+            log_admin(conn, scope, actor, "gateway_settings",
+                      pay_part, now=app.now())
+            conn.commit()
+            import urllib.parse as _up2
+            return master.redirect(
+                req, "%s?tab=pay&sub=%s&msg=sales_saved" % (
+                    base, pay_part))
         card = re.sub(r"\D", "", form.get("card_number") or "")
         if card and not valid_card(card):
             return back("pay", err="شماره کارت باید ۱۶ رقم باشد.")
@@ -10528,91 +10723,121 @@ def _handle_sales_section_post(app, req, conn, scope, base,
 
     if section == "appearance":
         multi = getattr(req, "form_multi", {}) or {}
-        def layout(prefix, allowed):
+        part = form.get("appearance_part") or "all"
+        if part not in ("all", "keyboard", "menu", "account",
+                        "colors", "look", "misc", "trust",
+                        "banners"):
+            part = "all"
+
+        def layout(prefix, allowed, old):
             raw_order = multi.get(prefix + "_order") or []
             order = [key for key in raw_order if key in allowed]
-            # Numeric position fields are the no-JS fallback.
-            if len(order) < len(allowed):
-                positioned = sorted(
-                    allowed,
-                    key=lambda key: _fint(
-                        form, prefix + "_pos_" + key,
-                        allowed.index(key) + 1, 1, 99))
-                order = positioned
+            if not order:
+                return dict(old or {})
+            order += [key for key in allowed
+                      if key not in order]
             hidden = [key for key in allowed
                       if not form.get(prefix + "_show_" + key)]
             return {"order": order, "hidden": hidden}
-        menu = layout("menu", MENU_ITEMS)
-        menu["columns"] = _fint(form, "menu_columns", 2, 1, 3)
-        old_banners = cfg.get("section_banners") or {}
-        banners = {}
-        for key in BANNER_SECTIONS:
-            data = (form.get("banner_data_" + key) or "").strip()
-            if data and not validate_image_data(data):
-                return back("appearance", err="عکس بنر %s معتبر "
-                            "نیست؛ PNG/JPEG/WebP تا ۶۰۰ کیلوبایت "
+
+        changes = {}
+        old_menu = dict(cfg.get("menu_layout") or {})
+        if part in ("all", "keyboard", "menu", "colors"):
+            menu = layout("menu", MENU_ITEMS, old_menu)
+            if "menu_columns" in form:
+                menu["columns"] = _fint(form, "menu_columns",
+                                        2, 1, 3)
+            elif old_menu.get("columns"):
+                menu["columns"] = old_menu["columns"]
+            changes["menu_layout"] = menu
+        if part in ("all", "account"):
+            changes["profile_layout"] = layout(
+                "profile", PROFILE_FIELDS,
+                cfg.get("profile_layout") or {})
+        if part in ("all", "banners"):
+            old_banners = cfg.get("section_banners") or {}
+            banners = {}
+            for key in BANNER_SECTIONS:
+                data = (form.get("banner_data_" + key)
+                        or "").strip()
+                if data and not validate_image_data(data):
+                    return back(
+                        "appearance",
+                        err="عکس بنر %s معتبر نیست؛ "
+                            "PNG/JPEG/WebP تا ۶۰۰ کیلوبایت "
                             "انتخاب کنید." % BANNER_LABELS[key])
-            if form.get("banner_remove_" + key):
-                continue
-            value = data or old_banners.get(key) or ""
-            if value:
-                banners[key] = value
-        old_appearance = cfg.get("appearance") or {}
-        logos = {}
-        for key in ("logo_url", "panel_logo_url"):
-            data = (form.get(key + "_data") or "").strip()
-            if data and not validate_image_data(data):
-                return back("appearance", err="عکس لوگو معتبر "
-                            "نیست؛ PNG/JPEG/WebP تا ۶۰۰ کیلوبایت "
-                            "انتخاب کنید.")
-            logos[key] = "" if form.get(key + "_remove") else \
-                (data or old_appearance.get(key) or "")
-        button_styles = {
-            key: form.get("menu_style_" + key)
-            for key in MENU_ITEMS
-            if form.get("menu_style_" + key) in (
-                "primary", "success", "danger")}
-        trust_chat = (form.get("trust_chat") or "").strip()
-        trust = _clean_join_channel({
-            "chat": trust_chat,
-            "title": form.get("trust_title") or "",
-            "link": form.get("trust_link") or ""}) if trust_chat \
-            else {"chat": "", "title": "کانال اعتماد خرید",
-                  "link": ""}
-        if trust_chat and trust is None:
-            return back("appearance",
-                        err="آیدی کانال اعتماد نامعتبر است.")
-        update_bot_config(conn, scope, {
-            "menu_layout": menu,
-            "profile_layout": layout("profile", PROFILE_FIELDS),
-            "appearance": {
-                "button_style": form.get("button_style")
-                or "default",
-                "button_styles": button_styles,
-                "accent_color": form.get("accent_color")
-                or "#00e5ff",
-                "logo_url": logos["logo_url"],
-                "panel_logo_url": logos["panel_logo_url"]},
-            "section_banners": banners,
-            "trust_channel": {
+                if form.get("banner_remove_" + key):
+                    continue
+                value = data or old_banners.get(key) or ""
+                if value:
+                    banners[key] = value
+            changes["section_banners"] = banners
+        if part in ("all", "colors", "look"):
+            old_appearance = dict(cfg.get("appearance") or {})
+            appearance = dict(old_appearance)
+            if "button_style" in form:
+                appearance["button_style"] = (
+                    form.get("button_style") or "default")
+            if "accent_color" in form:
+                appearance["accent_color"] = (
+                    form.get("accent_color") or "#00e5ff")
+            if any(("menu_style_" + key) in form
+                   for key in MENU_ITEMS):
+                appearance["button_styles"] = {
+                    key: form.get("menu_style_" + key)
+                    for key in MENU_ITEMS
+                    if form.get("menu_style_" + key) in (
+                        "primary", "success", "danger")}
+            if part in ("all", "look"):
+                for key in ("logo_url", "panel_logo_url"):
+                    data = (form.get(key + "_data")
+                            or "").strip()
+                    if data and not validate_image_data(data):
+                        return back(
+                            "appearance",
+                            err="عکس لوگو معتبر نیست؛ "
+                                "PNG/JPEG/WebP تا ۶۰۰ "
+                                "کیلوبایت انتخاب کنید.")
+                    appearance[key] = "" if form.get(
+                        key + "_remove") else (
+                        data or old_appearance.get(key) or "")
+            changes["appearance"] = appearance
+        if part in ("all", "trust"):
+            trust_chat = (form.get("trust_chat") or "").strip()
+            trust = _clean_join_channel({
+                "chat": trust_chat,
+                "title": form.get("trust_title") or "",
+                "link": form.get("trust_link") or ""}) \
+                if trust_chat else {
+                    "chat": "", "title": "کانال اعتماد خرید",
+                    "link": ""}
+            if trust_chat and trust is None:
+                return back("appearance",
+                            err="آیدی کانال اعتماد نامعتبر است.")
+            changes["trust_channel"] = {
                 "enabled": bool(form.get("trust_enabled")),
                 "chat": trust["chat"], "link": trust["link"],
                 "title": trust["title"],
                 "post_purchases": bool(
                     form.get("trust_post_purchases")),
                 "show_button": bool(
-                    form.get("trust_show_button"))},
-            "misc": {
+                    form.get("trust_show_button"))}
+        if part in ("all", "misc"):
+            changes["misc"] = {
                 "receipt_to_topic": bool(
                     form.get("misc_receipt_to_topic")),
                 "get_link_button": bool(
                     form.get("misc_get_link_button")),
                 "show_errors": bool(
-                    form.get("misc_show_errors"))},
-        }, now=app.now())
+                    form.get("misc_show_errors"))}
+        update_bot_config(conn, scope, changes, now=app.now())
         log_admin(conn, scope, actor, "appearance_settings",
-                  now=app.now())
+                  part, now=app.now())
         conn.commit()
+        if part != "all":
+            return master.redirect(
+                req, "%s?tab=appearance&sub=%s&msg=sales_saved"
+                % (base, part))
         return back("appearance")
 
     if section == "join":
@@ -11272,7 +11497,7 @@ def _layout_rows(prefix, allowed, labels, layout, styles=None):
     return rows + "</div>"
 
 
-def _appearance_html(settings, cfg, base, csrf, en):
+def _appearance_html(settings, cfg, base, csrf, en, sub=""):
     def L(fa, en_text):
         return en_text if en else fa
     appearance = cfg.get("appearance") or {}
@@ -11280,6 +11505,18 @@ def _appearance_html(settings, cfg, base, csrf, en):
     profile = cfg.get("profile_layout") or {}
     trust = cfg.get("trust_channel") or {}
     misc = cfg.get("misc") or {}
+    part = sub or "all"
+    titles = {
+        "keyboard": L("چیدمان کیبورد", "Keyboard layout"),
+        "menu": L("منوی سفارشی", "Custom menu"),
+        "account": L("چیدمان حساب", "Account layout"),
+        "colors": L("رنگ‌بندی دکمه‌ها", "Button colors"),
+        "look": L("تنظیمات ظاهر", "Appearance"),
+        "misc": L("تنظیمات متفرقه", "Misc"),
+        "trust": L("کانال اعتماد", "Trust channel"),
+        "banners": L("تنظیم بنر", "Banners"),
+        "all": L("ظاهر و چیدمان", "Appearance & layout"),
+    }
     inner = ('<style>.drag-list{display:grid;gap:6px}'
              '.layout-row{display:flex;align-items:center;gap:8px;'
              'border:1px solid #22313a;border-radius:12px;'
@@ -11292,110 +11529,138 @@ def _appearance_html(settings, cfg, base, csrf, en):
              '.layout-label{min-width:0}.layout-row label{'
              'margin:0;display:flex;gap:4px;align-items:center}'
              '.img-picker{border-top:1px solid #22313a;'
-             'padding:10px 0}</style>')
-    inner += "<h3>%s</h3>" % L("چیدمان کیبورد منوی خریدار",
-                              "Buyer menu keyboard layout")
-    inner += ('<p class="muted small">%s</p>' % L(
-        "دکمه‌ها را با دست بکشید و رها کنید (با موس یا لمس)؛ "
-        "رنگ هر دکمه و نمایشش همین‌جاست و پیش‌نمایش زنده "
-        "پایین است. دکمه‌های غیرفعال قابلیت یا فروش پنل در "
-        "ربات نماینده خودکار دیده نمی‌شوند.",
-        "Drag buttons to reorder; per-button color and "
-        "visibility here, live preview below."))
-    inner += _layout_rows("menu", MENU_ITEMS, MENU_LABELS, menu,
-                          appearance.get("button_styles"))
-    inner += _field(L("تعداد ستون منو (۱ تا ۳)", "Menu columns"),
-                    "menu_columns", menu.get("columns") or 2,
-                    attrs='min="1" max="3"')
-    inner += ('<div id="menu-preview" class="card" '
-              'style="display:grid;gap:6px"></div>')
-    inner += "<h3>%s</h3>" % L("چیدمان حساب/پروفایل",
-                               "Account/profile layout")
-    inner += _layout_rows("profile", PROFILE_FIELDS,
-                          PROFILE_LABELS, profile)
-    style_opts = "".join(
-        '<option value="%s"%s>%s</option>' % (
-            value,
-            " selected" if appearance.get("button_style") == value
-            else "", label)
-        for value, label in (
-            ("default", L("پیش‌فرض تلگرام", "Telegram default")),
-            ("primary", L("اصلی/آبی", "Primary")),
-            ("success", L("موفق/سبز", "Success")),
-            ("danger", L("خطر/قرمز", "Danger"))))
-    inner += ('<div class="grid2"><div><label>%s</label>'
-              '<select name="button_style">%s</select></div>%s</div>'
-              % (L("رنگ دکمه‌های تلگرام", "Telegram button style"),
-                 style_opts,
-                 _field(L("رنگ اصلی مینی‌اپ/پنل",
-                          "Mini App/panel accent"),
-                        "accent_color",
-                        appearance.get("accent_color") or "#00e5ff",
-                        kind="color")))
-    inner += _image_picker(
-        "logo_url", L("لوگوی ربات", "Bot logo"),
-        appearance.get("logo_url") or "")
-    inner += _image_picker(
-        "panel_logo_url", L("لوگوی پنل/مینی‌اپ",
-                            "Panel/Mini App logo"),
-        appearance.get("panel_logo_url") or "")
-    inner += "<h3>%s</h3>" % L("بنر تصویری هر بخش",
-                               "Banner image per section")
-    banners = cfg.get("section_banners") or {}
-    for key in BANNER_SECTIONS:
-        inner += _image_picker("banner_" + key,
-                               BANNER_LABELS[key],
-                               banners.get(key) or "")
-    inner += "<h3>%s</h3>" % L("کانال اعتماد خرید",
-                               "Purchase trust channel")
-    inner += _check("trust_enabled",
-                    L("کانال اعتماد فعال باشد", "Trust channel on"),
-                    trust.get("enabled"))
-    inner += ('<div class="grid2">%s%s</div>' % (
-        _field(L("آیدی کانال (مثل @channel)", "Channel ID"),
-               "trust_chat", trust.get("chat") or "", kind="text"),
-        _field(L("عنوان کانال", "Channel title"), "trust_title",
-               trust.get("title") or "", kind="text")))
-    inner += _field(L("لینک کانال", "Channel link"), "trust_link",
-                    trust.get("link") or "", kind="text")
-    inner += _check(
-        "trust_post_purchases",
-        L("خرید موفق ناشناس در کانال منتشر شود",
-          "Post anonymized successful purchases"),
-        trust.get("post_purchases", True))
-    inner += _check("trust_show_button",
-                    L("دکمه کانال در منو و مینی‌اپ دیده شود",
-                      "Show channel button"),
-                    trust.get("show_button", True))
-    inner += "<h3>%s</h3>" % L("تنظیمات متفرقه", "Misc settings")
-    inner += _check(
-        "misc_receipt_to_topic",
-        L("رسید/سفارش به تاپیک خرید گروه گزارش هم برود",
-          "Send receipts to report purchase topic"),
-        misc.get("receipt_to_topic"))
-    inner += _check(
-        "misc_get_link_button",
-        L("دکمه دریافت لینک اشتراک دیده شود",
-          "Show get-subscription-link button"),
-        misc.get("get_link_button", True))
-    inner += _check(
-        "misc_show_errors",
-        L("مشاهده خطاهای اخیر در مدیریت ربات",
-          "Show recent errors in bot admin"),
-        misc.get("show_errors"))
+             'padding:10px 0}</style>'
+             '<input type="hidden" name="appearance_part" '
+             'value="%s">' % part)
+    if part in ("all", "keyboard", "menu"):
+        inner += "<h3>%s</h3>" % L(
+            "چیدمان کیبورد منوی خریدار" if part != "menu"
+            else "دکمه‌های منوی خریدار",
+            "Buyer menu keyboard layout")
+        inner += ('<p class="muted small">%s</p>' % L(
+            "دکمه‌ها را با دست بکشید و رها کنید (با موس یا لمس)؛ "
+            "نمایش هر دکمه همین‌جاست و پیش‌نمایش زنده پایین است.",
+            "Drag buttons to reorder; visibility here, live "
+            "preview below."))
+        inner += _layout_rows("menu", MENU_ITEMS, MENU_LABELS,
+                              menu,
+                              appearance.get("button_styles"))
+        inner += _field(L("تعداد ستون منو (۱ تا ۳)",
+                          "Menu columns"),
+                        "menu_columns", menu.get("columns") or 2,
+                        attrs='min="1" max="3"')
+        inner += ('<div id="menu-preview" class="card" '
+                  'style="display:grid;gap:6px"></div>')
+    if part in ("all", "account"):
+        inner += "<h3>%s</h3>" % L("چیدمان حساب/پروفایل",
+                                   "Account/profile layout")
+        inner += _layout_rows("profile", PROFILE_FIELDS,
+                              PROFILE_LABELS, profile)
+    if part in ("all", "colors", "look"):
+        style_opts = "".join(
+            '<option value="%s"%s>%s</option>' % (
+                value,
+                " selected" if appearance.get("button_style")
+                == value else "", label)
+            for value, label in (
+                ("default", L("پیش‌فرض تلگرام",
+                              "Telegram default")),
+                ("primary", L("اصلی/آبی", "Primary")),
+                ("success", L("موفق/سبز", "Success")),
+                ("danger", L("خطر/قرمز", "Danger"))))
+        inner += ('<div class="grid2"><div><label>%s</label>'
+                  '<select name="button_style">%s</select></div>'
+                  '%s</div>' % (
+                      L("رنگ دکمه‌های تلگرام",
+                        "Telegram button style"), style_opts,
+                      _field(L("رنگ اصلی مینی‌اپ/پنل",
+                               "Mini App/panel accent"),
+                             "accent_color",
+                             appearance.get("accent_color")
+                             or "#00e5ff", kind="color")))
+    if part == "colors":
+        inner += ('<p class="muted small">%s</p>' % L(
+            "رنگ هر دکمه جدا از چیدمان کیبورد انتخاب می‌شود.",
+            "Per-button colors are picked in keyboard layout."))
+        inner += _layout_rows("menu", MENU_ITEMS, MENU_LABELS,
+                              menu,
+                              appearance.get("button_styles"))
+    if part in ("all", "look"):
+        inner += _image_picker(
+            "logo_url", L("لوگوی ربات", "Bot logo"),
+            appearance.get("logo_url") or "")
+        inner += _image_picker(
+            "panel_logo_url", L("لوگوی پنل/مینی‌اپ",
+                                "Panel/Mini App logo"),
+            appearance.get("panel_logo_url") or "")
+    if part in ("all", "banners"):
+        inner += "<h3>%s</h3>" % L("بنر تصویری هر بخش",
+                                   "Banner image per section")
+        banners = cfg.get("section_banners") or {}
+        for key in BANNER_SECTIONS:
+            inner += _image_picker("banner_" + key,
+                                   BANNER_LABELS[key],
+                                   banners.get(key) or "")
+    if part in ("all", "trust"):
+        inner += "<h3>%s</h3>" % L("کانال اعتماد خرید",
+                                   "Purchase trust channel")
+        inner += _check("trust_enabled",
+                        L("کانال اعتماد فعال باشد",
+                          "Trust channel on"),
+                        trust.get("enabled"))
+        inner += ('<div class="grid2">%s%s</div>' % (
+            _field(L("آیدی کانال (مثل @channel)", "Channel ID"),
+                   "trust_chat", trust.get("chat") or "",
+                   kind="text"),
+            _field(L("عنوان کانال", "Channel title"),
+                   "trust_title", trust.get("title") or "",
+                   kind="text")))
+        inner += _field(L("لینک کانال", "Channel link"),
+                        "trust_link", trust.get("link") or "",
+                        kind="text")
+        inner += _check(
+            "trust_post_purchases",
+            L("خرید موفق ناشناس در کانال منتشر شود",
+              "Post anonymized successful purchases"),
+            trust.get("post_purchases", True))
+        inner += _check("trust_show_button",
+                        L("دکمه کانال در منو و مینی‌اپ دیده شود",
+                          "Show channel button"),
+                        trust.get("show_button", True))
+    if part in ("all", "misc"):
+        inner += "<h3>%s</h3>" % L("تنظیمات متفرقه",
+                                   "Misc settings")
+        inner += _check(
+            "misc_receipt_to_topic",
+            L("رسید/سفارش به تاپیک خرید گروه گزارش هم برود",
+              "Send receipts to report purchase topic"),
+            misc.get("receipt_to_topic"))
+        inner += _check(
+            "misc_get_link_button",
+            L("دکمه دریافت لینک اشتراک دیده شود",
+              "Show get-subscription-link button"),
+            misc.get("get_link_button", True))
+        inner += _check(
+            "misc_show_errors",
+            L("مشاهده خطاهای اخیر در مدیریت ربات",
+              "Show recent errors in bot admin"),
+            misc.get("show_errors"))
     inner += _IMAGE_PICKER_JS + (r"""<script>
 (function(){
 var box=document.getElementById('menu-preview');
 var colors={primary:'#2a7fff',success:'#1faa59',danger:'#d64545'};
 function draw(){
+if(!box)return;
 var list=document.querySelector('.drag-list[data-prefix=menu]');
-var cols=+document.querySelector('[name=menu_columns]').value||2;
+if(!list)return;
+var colsEl=document.querySelector('[name=menu_columns]');
+var cols=colsEl?+colsEl.value||2:2;
 box.style.gridTemplateColumns='repeat('+cols+',1fr)';box.innerHTML='';
 [].slice.call(list.querySelectorAll('.layout-row')).forEach(function(r){
 if(!r.querySelector('input[type=checkbox]').checked)return;
 var b=document.createElement('button');b.type='button';
 b.className='btn ghost';b.textContent=r.dataset.label;
-var st=r.querySelector('select').value;
+var sel=r.querySelector('select');var st=sel?sel.value:'';
 if(colors[st]){b.style.background=colors[st];b.style.color='#fff';
 b.style.borderColor=colors[st]}
 box.appendChild(b)})}
@@ -11413,7 +11678,6 @@ if(!row||row===drag)return;
 var rect=row.getBoundingClientRect();
 var after=(e.clientY-rect.top)>rect.height/2;
 list.insertBefore(drag,after?row.nextSibling:row);draw()});
-// touch: drag by the handle
 list.querySelectorAll('.drag-handle').forEach(function(h){
 h.addEventListener('pointerdown',function(e){
 var row=h.closest('.layout-row');row.classList.add('dragging');
@@ -11434,9 +11698,8 @@ e.preventDefault()})});
 document.addEventListener('input',draw);
 document.addEventListener('change',draw);draw()})();
 </script>""")
-    return _section_card(L("ظاهر و چیدمان", "Appearance & layout"),
-                         base, csrf, "appearance", inner, en)
-
+    return _section_card(titles.get(part, titles["all"]), base,
+                         csrf, "appearance", inner, en)
 
 
 def _render_sales_page(app, req, conn, scope, base, reseller=None):
@@ -11451,6 +11714,11 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
     tab = req.query.get("tab") or "sales"
     if tab not in [t[0] for t in tabs]:
         tab = "sales"
+    sub = req.query.get("sub") or ""
+    if sub not in ("keyboard", "menu", "account", "colors",
+                   "look", "misc", "trust", "banners",
+                   "custom_api", "payment_connector"):
+        sub = ""
     def L(fa, en_text):
         return en_text if en else fa
     body = _sales_flash(req, lang)
@@ -11468,7 +11736,7 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
               esc(settings["bot_username"] or "—")),
     ]
     body += '<div class="stats">%s</div>' % "".join(stat_items)
-    body += _sales_tabs(lang, base, tab, scope)
+    body += _sales_tabs(lang, base, tab, scope, sub)
 
     if tab == "readiness":
         bot = DnsSalesBot(app, scope,
@@ -11478,9 +11746,10 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             'href="%s?tab=%s">%s</a></td></tr>' % (
                 "✅" if ok else "❌", esc(label), base,
                 {"plans": "plans", "pay": "pay", "join": "join",
-                 "sales": "sales", "panels": "panel",
-                 "texts": "texts",
-                 "technical": "tools"}.get(target, "sales"),
+                 "sales": "sales",
+                 "panels": "panel" if scope == MAIN else "sales",
+                 "texts": "texts", "shop": "texts",
+                 "technical": "sales"}.get(target, "sales"),
                 L("تنظیم", "Configure"))
             for label, ok, target in bot._readiness_items(
                 conn, settings))
@@ -11495,16 +11764,12 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
              "Menu Button ← Configure Menu Button؛ آدرس "
              "مینی‌اپ همین پنل را وارد و متن دکمه را ذخیره "
              "کنید."),
-            ("🖥 اتصال نود",
-             "از پنل مستر کد اتصال یک‌بارمصرف بگیرید، روی "
-             "سرور دستور نصب اسم‌پرس را بزنید و بعد نود را "
-             "در پنل تأیید کنید."),
-            ("👑 ساخت نماینده",
-             "نماینده از خرید پنل یا ساخت دستی ساخته می‌شود؛ "
-             "حالت سرور را فقط مدیر تعیین می‌کند."),
+            ("🖥 سرورهای اشتراک",
+             "وضعیت سرورها در داشبورد دیده می‌شود؛ اگر سروری "
+             "آفلاین بود، از پشتیبانی پیگیری کنید."),
             ("👛 شارژ کیف پول پنل",
-             "شارژ از ربات اصلی یا پنل نماینده انجام می‌شود "
-             "و هزینه‌ها دقیقه‌ای از همان کیف پول کم می‌شود."),
+             "شارژ از همین پنل انجام می‌شود و هزینه‌ها "
+             "دقیقه‌ای از همان کیف پول کم می‌شود."),
             ("🌐 دامنه اشتراک",
              "رکورد CNAME و TXT نشان‌داده‌شده را در DNS "
              "دامنه بگذارید و بررسی اتصال را بزنید؛ "
@@ -11751,6 +12016,18 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             L("فروش و حالت فروش", "Sales & sell mode"), base, csrf,
             "sales", inner, en)
 
+    elif tab == "pay" and sub in ("custom_api",
+                                   "payment_connector"):
+        inner = ('<input type="hidden" name="pay_part" '
+                 'value="%s">' % sub)
+        inner += _gateways_html(lang, settings.get("gateways")
+                                or {}, only_ids=(sub,))
+        body += _section_card(
+            L("درگاه سفارشی API" if sub == "custom_api"
+              else "کانکتور پرداخت",
+              "Custom gateway API" if sub == "custom_api"
+              else "Payment connector"),
+            base, csrf, "pay", inner, en)
     elif tab == "pay":
         inner = ('<p class="muted small">%s</p>' % L(
             "هر روش پرداخت جدا روشن/خاموش می‌شود؛ خریدار فقط روش "
@@ -12014,7 +12291,7 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
     elif tab == "texts":
         body += _texts_html(settings, cfg, base, csrf, en)
     elif tab == "appearance":
-        body += _appearance_html(settings, cfg, base, csrf, en)
+        body += _appearance_html(settings, cfg, base, csrf, en, sub)
     elif tab == "join":
         rows_html = ""
         for idx, channel in enumerate(cfg.get("join_channels")
@@ -12376,10 +12653,32 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             "توکن ربات و مرچنت درگاه در آن نیست.",
             "Backup covers settings, plans, discounts and "
             "admins; no bot token or gateway secrets."))
-        inner += ('<label>%s</label><textarea name="backup_json" '
-                  'rows="6" dir="ltr"></textarea>' % L(
-                      "متن بکاپ برای برگرداندن",
-                      "Backup JSON to restore"))
+        inner += ('<label>%s</label>'
+                  '<input type="file" id="backup-file" '
+                  'accept=".json,application/json">'
+                  '<input type="hidden" name="backup_json" '
+                  'id="backup-json" value="">'
+                  '<p class="muted small" id="backup-name">%s</p>'
+                  '<script>document.getElementById('
+                  "'backup-file').addEventListener('change',"
+                  'function(){var f=this.files[0];if(!f)return;'
+                  'if(f.size>2*1024*1024){alert('
+                  "'فایل بکاپ حداکثر ۲ مگابایت باشد.');"
+                  'this.value="";return}'
+                  'var r=new FileReader();r.onload=function(){'
+                  'document.getElementById('
+                  "'backup-json').value=r.result;"
+                  'document.getElementById('
+                  "'backup-name').textContent="
+                  "'فایل انتخاب شد: '+f.name};"
+                  'r.readAsText(f)});</script>' % (
+                      L("فایل بکاپ برای برگرداندن",
+                        "Backup file to restore"),
+                      L("همان فایلی را انتخاب کنید که با دکمه "
+                        "«بکاپ تنظیمات ربات» دانلود کرده‌اید؛ "
+                        "متن خام لازم نیست.",
+                        "Pick the file downloaded with the "
+                        "backup button; no raw text needed.")))
         inner += _check(
             "confirm_restore",
             L("تأیید می‌کنم تنظیمات و پلن‌های فعلی با بکاپ "

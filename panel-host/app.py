@@ -4144,6 +4144,15 @@ details:not([open])>.menu{display:none}
 .sales-sub a{padding:6px 13px;border-radius:999px;color:var(--muted);font-size:13px;font-weight:650;border:1px solid var(--line)}
 .sales-sub a:hover{color:#fff;text-decoration:none}
 .sales-sub a.active{color:var(--neon);border-color:color-mix(in srgb,var(--neon) 45%,transparent)}
+.sales-tree{display:flex;flex-direction:column;gap:2px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px;margin:0 0 18px}
+.sales-tree .tree-group{color:var(--faint);font-size:11.5px;font-weight:700;margin:10px 10px 4px}
+.sales-tree a{display:block;padding:9px 12px;border-radius:10px;color:var(--muted);font-weight:650}
+.sales-tree a:hover{color:#fff;text-decoration:none;background:rgba(255,255,255,.04)}
+.sales-tree a.active{color:var(--neon);background:color-mix(in srgb,var(--neon) 13%,#0a0f10)}
+.sales-tree details.tree-settings{margin-top:6px}
+.sales-tree details.tree-settings>summary{cursor:pointer;list-style:none;padding:10px 12px;border-radius:10px;font-weight:800;color:var(--text)}
+.sales-tree details.tree-settings>summary::-webkit-details-marker{display:none}
+.sales-tree .tree-sub{margin-inline-start:14px;border-inline-start:1px solid var(--line);padding-inline-start:6px;display:flex;flex-direction:column;gap:2px}
 .node-list{display:flex;flex-direction:column}
 .node-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 2px;border-bottom:1px solid var(--line)}
 .node-row:last-child{border-bottom:0}
@@ -8144,7 +8153,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.1"
+PANEL_VERSION = "1.0.2"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",

@@ -37,6 +37,7 @@ import dns_sales
 
 MAIN = dns_sales.MAIN
 SESSION_TTL = 1800
+SESSION_ABSOLUTE_TTL = 12 * 3600
 INITDATA_MAX_AGE = 3600
 
 
@@ -211,11 +212,24 @@ class MiniApp:
         row = conn.execute(
             "SELECT * FROM miniapp_sessions WHERE token_hash=? "
             "AND scope=?", (_sha(token), self.scope)).fetchone()
-        if row is None or int(row["expires_at"]) <= self.app.now() \
+        now = self.app.now()
+        if row is None or int(row["expires_at"]) <= now \
                 or not hmac.compare_digest(row["csrf_hash"],
                                            _sha(csrf)):
             raise MiniAppError("نشست منقضی شده است؛ مینی‌اپ را "
                                "دوباره باز کنید.", 401)
+        # Sliding session: activity extends the idle window, but
+        # never past the absolute cap from the original login.
+        if int(row["expires_at"]) - now < SESSION_TTL // 2:
+            hard_cap = int(row["created_at"]) + \
+                SESSION_ABSOLUTE_TTL
+            new_expiry = min(now + SESSION_TTL, hard_cap)
+            if new_expiry > int(row["expires_at"]):
+                conn.execute(
+                    "UPDATE miniapp_sessions SET expires_at=? "
+                    "WHERE token_hash=?",
+                    (new_expiry, _sha(token)))
+                conn.commit()
         return {"id": row["telegram_user_id"],
                 "username": row["username"] or ""}
 
@@ -728,15 +742,18 @@ class MiniApp:
                     amount > int(cfg.get("max_charge") or 100000000):
                 raise MiniAppError("مبلغ شارژ در بازه مجاز نیست.")
             method = str(body.get("method") or "")
-            receipt = str(body.get("receipt_text") or "").strip()
-            if method == "card" and len(receipt) < 4:
-                raise MiniAppError("رسید را به‌صورت متن وارد کنید.")
+            receipt = str(body.get("receipt_image") or "").strip()
+            if method == "card" and not \
+                    dns_sales.validate_image_data(receipt):
+                raise MiniAppError(
+                    "📷 فقط عکس رسید قبول می‌شود؛ عکس رسید را "
+                    "انتخاب کنید.")
             return self._pay(
                 conn, settings, user, "wallet", amount, method,
                 lambda m: dns_sales.create_wallet_order(
                     conn, self.scope, amount, uid, user["username"],
-                    receipt_text=receipt if m == "card" else "",
-                    receipt_kind="text" if m == "card" else "",
+                    receipt_file_id=receipt if m == "card" else "",
+                    receipt_kind="photo" if m == "card" else "",
                     payment_method=m, now=self.app.now()))
         if name == "gift":
             if not dns_sales.feature_on(settings, "wallet"):
@@ -799,6 +816,10 @@ class MiniApp:
             return {"message": "✅ تست رایگان فعال شد.",
                     "delivery": _plain(delivery)}
         if name == "ticket":
+            idem = str(body.get("idempotency_key") or "")[:80]
+            cached = self._idem_get(conn, uid, idem)
+            if cached:
+                return cached
             if not dns_sales.feature_on(settings, "support") or \
                     not dns_sales.feature_on(settings, "tickets"):
                 raise MiniAppError("پشتیبانی فعلاً غیرفعال است.", 404)
@@ -821,27 +842,38 @@ class MiniApp:
                  user["username"], text[:3000], self.app.now(),
                  department))
             conn.commit()
+            result = {"message": "🎫 تیکت شما ثبت شد؛ پاسخ در ربات "
+                                 "می‌آید."}
+            self._idem_put(conn, uid, idem, result)
+            conn.commit()
             head = "🎫 تیکت پشتیبانی [%s] از %s (<code>%s</code>)" % (
                 esc(department),
                 esc("@" + user["username"] if user["username"]
                     else "—"), esc(uid))
             markup = dns_sales.kb([dns_sales.btn(
                 "✉️ پاسخ", "ds:adm:reply:" + str(uid))])
+            # Notify best-effort with a short timeout: the ticket
+            # is already saved, so a slow Telegram API must not
+            # hang the request past the client's abort window
+            # (that showed as "connection failed" on the phone).
             for admin_id in targets:
                 try:
-                    self.bot.send(settings["token"], admin_id,
-                                  head + "\n\n" + esc(text[:3000]),
-                                  markup)
-                except RuntimeError:
+                    self.bot.api(settings["token"], "sendMessage",
+                                 {"chat_id": admin_id,
+                                  "text": head + "\n\n" +
+                                  esc(text[:3000]),
+                                  "parse_mode": "HTML",
+                                  "reply_markup": markup},
+                                 timeout=3)
+                except Exception:
                     continue
             try:
                 self.bot.report_event(
                     conn, settings, settings["token"], "ticket",
-                    head + "\n\n" + esc(text[:3000]))
+                    head + "\n\n" + esc(text[:3000]), timeout=3)
             except Exception:
                 pass
-            return {"message": "🎫 تیکت شما ثبت شد؛ پاسخ در ربات "
-                               "می‌آید."}
+            return result
         if name == "orders/resend":
             order = dns_sales.get_order(conn, body.get("order_id", ""))
             receipt = str(body.get("receipt_text") or "").strip()
@@ -1002,17 +1034,22 @@ class MiniApp:
                         "حداقل شارژ کیف پول پنل %s تومان است." %
                         "{:,}".format(prices["min_charge"]))
                 method = str(body.get("method") or "")
-                receipt = str(body.get("receipt_text") or "").strip()
-                if method == "card" and len(receipt) < 4:
-                    raise MiniAppError("رسید را به‌صورت متن وارد کنید.")
+                receipt = str(body.get("receipt_image")
+                              or "").strip()
+                if method == "card" and not \
+                        dns_sales.validate_image_data(receipt):
+                    raise MiniAppError(
+                        "📷 فقط عکس رسید قبول می‌شود؛ عکس رسید "
+                        "را انتخاب کنید.")
                 return self._pay(
                     conn, settings, user, "panel_wallet", amount,
                     method,
                     lambda m: dns_sales.create_panel_wallet_order(
                         conn, amount, uid, reseller["id"],
                         user["username"],
-                        receipt_text=receipt if m == "card" else "",
-                        receipt_kind="text" if m == "card" else "",
+                        receipt_file_id=receipt
+                        if m == "card" else "",
+                        receipt_kind="photo" if m == "card" else "",
                         payment_method=m, now=self.app.now()))
         raise MiniAppError("درخواست شناخته‌شده نیست.", 404)
 
@@ -1157,7 +1194,7 @@ const store={get(k){try{return sessionStorage.getItem(k)||"";}catch(e){return ""
  del(k){try{sessionStorage.removeItem(k);}catch(e){}}};
 let session=store.get("rmd_mini_session_"+SCOPE);
 let csrf=store.get("rmd_mini_csrf_"+SCOPE);
-let data=null,tab="home",busy=false;
+let data=null,tab="home",busy=false,subView="hub";
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fa=n=>Number(n||0).toLocaleString("fa-IR");
@@ -1170,18 +1207,28 @@ async function fetchJson(url,opt){
  try{
   const r=await fetch(url,Object.assign({},opt,ctl?{signal:ctl.signal}:{}));
   const j=await r.json().catch(()=>({}));
-  if(!r.ok)throw new Error(j.error||"خطا رخ داد.");
+  if(!r.ok){const e=new Error(j.error||"خطا رخ داد.");e.status=r.status;throw e;}
   return j;
  }catch(e){
   if(e&&e.name==="AbortError")throw new Error("اتصال طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید.");
   if(e instanceof TypeError)throw new Error("اتصال به سرور برقرار نشد؛ دوباره تلاش کنید.");
   throw e;
  }finally{if(timer)clearTimeout(timer);}}
-async function api(path,body){
+async function api(path,body,retried){
  const opt={method:body===undefined?"GET":"POST",
   headers:{"Authorization":"Bearer "+session,"X-CSRF-Token":csrf}};
  if(body!==undefined){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body);}
- return fetchJson("/miniapp/api/"+path,opt);}
+ try{return await fetchJson("/miniapp/api/"+path,opt);}
+ catch(e){
+  // Session expired mid-use: silently re-auth with the signed
+  // initData and retry once instead of failing the action.
+  if(!retried&&e.status===401&&tg&&tg.initData){
+   session="";csrf="";
+   store.del("rmd_mini_session_"+SCOPE);
+   store.del("rmd_mini_csrf_"+SCOPE);
+   await exchangeAuth();
+   return api(path,body,true);}
+  throw e;}}
 function showError(msg){
  $("view").innerHTML='<div class="card"><div class="empty">⚠️ '+esc(msg)+
  '<br><br><button onclick="retryAuth()">تلاش دوباره</button></div></div>';}
@@ -1201,6 +1248,9 @@ async function auth(){
   catch(e){session="";csrf="";
    store.del("rmd_mini_session_"+SCOPE);
    store.del("rmd_mini_csrf_"+SCOPE);}}
+ await exchangeAuth();
+ await load();}
+async function exchangeAuth(){
  const init=tg?tg.initData:"";
  if(!init)throw new Error("این مینی‌اپ را از داخل ربات تلگرام باز کنید.");
  const j=await fetchJson("/miniapp/api/auth",{method:"POST",
@@ -1208,8 +1258,7 @@ async function auth(){
   body:JSON.stringify({scope:SCOPE,init_data:init})});
  session=j.session;csrf=j.csrf;
  store.set("rmd_mini_session_"+SCOPE,session);
- store.set("rmd_mini_csrf_"+SCOPE,csrf);
- await load();}
+ store.set("rmd_mini_csrf_"+SCOPE,csrf);}
 async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE));render();}
 function nav(){
  const items=[["home","🏠 خانه"],["buy","🛒 خرید"],["subs","🎮 اشتراک من"]];
@@ -1218,7 +1267,8 @@ function nav(){
  if(data&&data.panel&&data.panel.sellable)items.splice(3,0,["panel","👑 پنل"]);
  $("nav").innerHTML=items.map(i=>'<button class="'+(tab===i[0]?"active":"")+
   '" onclick="go(\\''+i[0]+'\\')">'+i[1]+"</button>").join("");}
-window.go=t=>{tab=t;render();window.scrollTo(0,0);};
+window.go=t=>{tab=t;if(t==="subs")subView="hub";render();window.scrollTo(0,0);};
+window.subGo=v=>{subView=v;render();window.scrollTo(0,0);};
 function copyText(t){if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast("کپی شد ✅"));}
 window.copyText=copyText;
 function banner(sec){const b=(data.section_banners||{})[sec]||
@@ -1278,8 +1328,14 @@ function vBuy(){
  (data.offers.length?groupedOffers(""):
  '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>');}
 function vSubs(){
+ if(subView==="hub"){$("view").innerHTML=
+  '<div class="card"><h2>🎮 اشتراک‌ها و پنل‌های من</h2>'+
+  '<p class="muted">کدام را می‌خواهید ببینید؟</p>'+
+  '<button class="block" onclick="subGo(\\'panels\\')">👑 پنل‌های من</button><br>'+
+  '<button class="block ghost" onclick="subGo(\\'subs\\')">🎮 اشتراک‌های من</button></div>';return;}
+ if(subView==="panels"){vPanel();return;}
  if(!data.subs.length){$("view").innerHTML=
-  '<div class="card"><div class="empty">هنوز اشتراکی ندارید.<br><br>'+
+  '<div class="card"><h2>🎮 اشتراک‌های من</h2><div class="empty">هنوز اشتراکی ندارید.<br>قدم بعدی: یک پلن گیمینگ بخرید.<br><br>'+
   '<button onclick="go(\\'buy\\')">خرید اشتراک</button></div></div>';return;}
  $("view").innerHTML=data.subs.map(s=>
  '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(s.username)+'</h2>'+
@@ -1355,27 +1411,29 @@ function vWallet(){
 function vPanel(){
  const p=data.panel;if(!p||!p.sellable){go("home");return;}
  const c=p.card;
- let h='<div class="card"><h2>🛒 🎮 گیمینگ { دی‌ان‌اس کاربری '+fa(c.display_dns_price)+' تومان }</h2>'+
- '<pre>🌐 ترافیک: نامحدود ♾<br>👤 تعداد کاربر: نامحدود<br>📱 دستگاه هر کاربر: ۱ تا ۵ قابل انتخاب<br>'+
- '⏳ اعتبار پنل: نامحدود تا وقتی موجودی تمام نشده<br>💵 هر کاربر فعال: '+fa(c.user_hourly)+
- ' تومان در ساعت<br>⏱ هزینهٔ ثابت پنل: '+fa(c.fixed_hourly)+' تومان در ساعت<br>'+
- '📅 هر کاربر فعال در ماه: '+fa(c.monthly_per_user)+' تومان<br><br>'+
- '🔋 فقط کاربرهای فعال حساب می‌شن: پیش‌پرداختی نداره و ترافیک آزاده. هر کاربر فقط به اندازهٔ '+
- 'دقیقه‌هایی که فعاله از موجودی پنلت کم می‌شه. (Pay as you go)</pre></div>';
- if(p.panel){h+='<div class="card"><h2>👑 پنل شما: '+esc(p.panel.username)+'</h2>'+
-  '<p class="muted">موجودی کیف پول پنل: <b>'+esc(p.panel.balance_text)+' تومان</b><br>وضعیت: '+
-  (p.panel.active?"✅ فعال":"⛔ متوقف — کیف پول پنل را شارژ کنید")+'</p>'+
+ const details='<details><summary>جزئیات و قیمت‌ها</summary>'+
+ '<p class="muted">🎮 گیمینگ · دی‌ان‌اس کاربری '+fa(c.display_dns_price)+' تومان'+
+ '<br>🌐 ترافیک نامحدود · 👤 کاربر نامحدود · 📱 دستگاه هر کاربر ۱ تا ۵'+
+ '<br>⏱ هزینهٔ ثابت پنل: '+fa(c.fixed_hourly)+' تومان در ساعت'+
+ '<br>💵 هر کاربر فعال: '+fa(c.user_hourly)+' تومان در ساعت ('+
+ fa(c.monthly_per_user)+' تومان در ماه)'+
+ '<br>🔋 فقط به اندازهٔ دقیقه‌های فعال از موجودی پنل کم می‌شود؛ پیش‌پرداخت ندارد.</p></details>';
+ let h="";
+ if(p.panel){h+='<div class="card"><h2>👑 پنل شما</h2>'+
+  '<p class="muted">نام پنل: <b dir="ltr">'+esc(p.panel.username)+'</b>'+
+  '<br>موجودی کیف پول پنل: <b>'+esc(p.panel.balance_text)+' تومان</b>'+
+  '<br>وضعیت: '+(p.panel.active?"✅ فعال":"⛔ متوقف — کیف پول پنل را شارژ کنید")+'</p>'+
   '<div class="row"><input id="panelAmt" inputmode="numeric" placeholder="مبلغ شارژ (تومان)" '+
   'style="flex:1;min-width:150px"><button onclick="chargePanel()">➕ شارژ کیف پول پنل</button></div>'+
   '<p class="muted">حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
   '<a href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">'+
-  '<button class="ghost block">ورود به پنل نماینده</button></a></div>';}
+  '<button class="ghost block">ورود به پنل نماینده</button></a>'+details+'</div>';}
  else if(p.cap_reached)h+='<div class="card"><div class="empty">سقف فروش پنل تکمیل شده است.</div></div>';
- else{h+='<div class="card"><h2>ساخت پنل</h2>'+
-  '<p class="muted">برای ساخت پنل حداقل '+fa(p.min_balance)+' تومان موجودی کیف پول ربات لازم است؛ همان مبلغ به کیف پول پنل شما منتقل می‌شود.</p>'+
-  '<button class="block" onclick="createPanel()">👑 ساخت پنل</button>'+
+ else{h+='<div class="card"><h2>👑 پنل‌های من</h2><p class="muted">هنوز پنلی ندارید.</p><h2>ساخت پنل</h2>'+
+  '<p class="muted">حداقل '+fa(p.min_balance)+' تومان موجودی کیف پول ربات لازم است؛ همان مبلغ به کیف پول پنل شما منتقل می‌شود.</p>'+
+  '<button class="block" onclick="createPanel()">ساخت پنل</button>'+
   (p.trial_days?'<br><button class="ghost block" onclick="panelTrial()">🎁 تست رایگان پنل ('+
-   fa(p.trial_days)+' روز)</button>':"")+"</div>";}
+   fa(p.trial_days)+' روز)</button>':"")+details+"</div>";}
  $("view").innerHTML=h;}
 function vMore(){
  const f=data.features||{};
@@ -1413,19 +1471,31 @@ function paySheet(title,amount,methods,extra){
  pickMethod(document.querySelector(".method"));}
 window.pickMethod=el=>{if(!el)return;payCtx.method=el.dataset.m;
  document.querySelectorAll(".method").forEach(b=>b.classList.toggle("sel",b===el));
+ const walletCharge=payCtx.path==="wallet/charge"||payCtx.path==="panel/charge";
  $("cardBox").innerHTML=payCtx.method==="card"&&data.card?
-  '<p class="muted">مبلغ را کارت‌به‌کارت به کارت زیر واریز کنید و رسید را متنی وارد کنید. '+
-  'بعد از تأیید مدیر، تحویل خودکار انجام می‌شود.</p><div class="mono">'+
+  '<p class="muted">مبلغ را کارت‌به‌کارت به کارت زیر واریز کنید و '+
+  (walletCharge?'فقط عکس رسید را انتخاب کنید؛ متن قبول نمی‌شود.':'رسید را متنی وارد کنید.')+
+  ' بعد از تأیید مدیر، تحویل خودکار انجام می‌شود.</p><div class="mono">'+
   esc(data.card.number)+'</div><p class="muted">به نام: '+esc(data.card.holder)+'</p>'+
   '<button class="ghost" onclick="copyText(\\''+esc(data.card.number.replace(/ /g,""))+
   '\\')">📋 کپی شماره کارت</button>'+
-  '<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>':"";};
+  (walletCharge?
+   '<label>📷 عکس رسید</label><input type="file" id="receiptFile" accept="image/png,image/jpeg,image/webp">'+
+   '<p class="muted" id="receiptName">فقط عکس رسید قبول می‌شود.</p>'
+   :'<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'):"";
+ const rf=$("receiptFile");
+ if(rf)rf.addEventListener("change",()=>{const f=rf.files[0];if(!f)return;
+  if(f.size>600*1024){toast("عکس رسید حداکثر ۶۰۰ کیلوبایت باشد.",1);rf.value="";return;}
+  const r=new FileReader();r.onload=()=>{payCtx.receiptImage=r.result;
+   $("receiptName").textContent="عکس انتخاب شد: "+f.name;};
+  r.readAsDataURL(f);});};
 async function submitPay(){
  if(busy||!payCtx||!payCtx.method)return;busy=true;
  const btn=$("payBtn");btn.disabled=true;btn.textContent="در حال انجام…";
  try{
   const body=Object.assign({},payCtx.body,{method:payCtx.method,
    receipt_text:($("receipt")||{}).value||"",
+   receipt_image:payCtx.receiptImage||"",
    discount_code:($("discount")||{}).value||"",
    idempotency_key:payCtx.idem});
   const r=await api(payCtx.path+"?scope="+encodeURIComponent(SCOPE),body);

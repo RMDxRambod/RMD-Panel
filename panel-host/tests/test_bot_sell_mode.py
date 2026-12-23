@@ -203,6 +203,7 @@ class SellModeTest(DnsSalesTest):
         old = self.db("SELECT password_hash FROM resellers")[0]
         bot.process_update(cb(111, "ds:rules:accept"))
         bot.process_update(cb(111, "ds:mysubs"))
+        bot.process_update(cb(111, "ds:mypanels"))
         self.assertIn("🔑 بازنشانی رمز پنل", self.buttons())
         bot.process_update(cb(111, "ds:resetpw:" + rid))
         new = self.db("SELECT password_hash FROM resellers")[0]

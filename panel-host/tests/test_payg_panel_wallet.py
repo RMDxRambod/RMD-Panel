@@ -297,7 +297,7 @@ class PaygTest(unittest.TestCase):
         self.enable_main_sales()
         resp = rc.post_form("/reseller/wallet", {
             "amount": "30000", "method": "card",
-            "receipt_text": "receipt-1234"})
+            "receipt_image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="})
         self.assertEqual(resp["status"], 200)
         orders = self.db("SELECT * FROM sales_orders "
                          "WHERE kind='panel_wallet'")

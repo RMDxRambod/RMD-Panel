@@ -534,23 +534,23 @@ class Stage2Test(DnsSalesTest):
         self.client.cookies["wpd_lang"] = "fa"
         for tab, label in (
                 ("sales", "فروش و حالت فروش"),
-                ("pay", "روش‌های پرداخت و درگاه‌ها"),
+                ("pay", "روش‌های پرداخت"),
                 ("plans", "پلن‌ها و قیمت‌ها"),
                 ("panel", "پنل نمایندگی"),
                 ("wallet", "کیف پول"),
                 ("discount", "تخفیف، کمپین و کمیسیون"),
                 ("tickets", "تیکت‌ها"),
-                ("texts", "بنر و متن‌ها"),
+                ("texts", "متن‌های ربات"),
                 ("join", "جوین اجباری"),
                 ("bcast", "پیام همگانی"),
-                ("stats", "آمار، گزارش و سفارش‌ها"),
-                ("users", "کاربران و جست‌وجو"),
+                ("stats", "آمار و سفارش‌ها"),
+                ("users", "کاربران"),
                 ("admins", "ادمین‌های ربات"),
                 ("tools", "بکاپ و لاگ")):
             body = self.client.get(
                 "/admin/sales?tab=" + tab)["body"]
             self.assertIn(label, body, tab)
-            self.assertIn('class="sales-nav"', body, tab)
+            self.assertIn('class="sales-tree"', body, tab)
             self.assertIn('dir="rtl"', body, tab)
         # Saving texts does not wipe payment switches.
         self.set_config("main", pay_card=False)

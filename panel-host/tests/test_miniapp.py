@@ -163,7 +163,7 @@ class MiniAppTest(unittest.TestCase):
         # Wallet charge by card -> pending; admin approves.
         resp = self.api(headers, "wallet/charge", {
             "amount": 200000, "method": "card",
-            "receipt_text": "tracking 12345",
+            "receipt_image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
             "idempotency_key": "charge-1"})
         self.assertEqual(resp["status"], 200, resp["body"])
         self.assertEqual(json.loads(resp["body"])["status"],
@@ -239,7 +239,7 @@ class MiniAppTest(unittest.TestCase):
         self.assertIsNotNone(data["panel"]["panel"])
         resp = self.api(headers, "panel/charge", {
             "amount": 50000, "method": "card",
-            "receipt_text": "receipt text",
+            "receipt_image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
             "idempotency_key": "pcharge-1"})
         self.assertEqual(resp["status"], 200, resp["body"])
         order = self.db("SELECT * FROM sales_orders "

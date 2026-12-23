@@ -235,6 +235,7 @@ class DedupeBulkUserTest(PanelUxTest):
             self.assertFalse(any(gone in b for b in labels), gone)
         # Renewal inside my subs (per sub) + orders there.
         bot.process_update(cb(111, "ds:mysubs"))
+        bot.process_update(cb(111, "ds:mysubslist"))
         labels = self.buttons()
         self.assertTrue(any("تمدید" in b for b in labels))
         self.assertTrue(any("سفارش" in b for b in labels))

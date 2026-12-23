@@ -69,7 +69,7 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         buttons = self.buttons()
         # Main menu is short: only primary actions.
         for label in ("🛒 خرید اشتراک DNS",
-                      "🎮 اشتراک‌های من", "👛 کیف پول و شارژ",
+                      "🎮 اشتراک‌ها و پنل‌های من", "👛 کیف پول و شارژ",
                       "📚 آموزش و راهنما", "💬 پشتیبانی"):
             self.assertIn(label, buttons)
         for gone in ("🔁 تمدید", "👥 زیرمجموعه‌گیری",
