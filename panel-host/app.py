@@ -4589,6 +4589,7 @@ def settings_tabs(lang, active):
              ("bot", "Sales bot" if lang == "en" else "ربات فروش"),
              ("backup", t(lang, "backup")),
              ("appearance", t(lang, "appearance")),
+             ("update", "Update" if lang == "en" else "آپدیت"),
              ("advanced", "API & advanced" if lang == "en" else "API و پیشرفته"))
     return '<div class="page-head"><h1>%s</h1></div><div class="tabs">%s</div>' % (
         t(lang, "settings"), "".join(
@@ -6356,7 +6357,7 @@ def handle_system(app, req, conn):
            "فاصله اتصال خودکار نود (ثانیه)", HEARTBEAT_INTERVAL_SECONDS,
            "Server time" if en else "زمان سرور", fmt_ts(app.now())))
     tab = req.query.get("tab", "general")
-    if tab not in ("general", "backup", "appearance", "advanced"):
+    if tab not in ("general", "backup", "appearance", "update", "advanced"):
         tab = "general"
     if tab == "advanced":
         content = ('<div class="card"><h2>API</h2><p>%s</p>'
@@ -6366,6 +6367,14 @@ def handle_system(app, req, conn):
                        if en else "API اتصال و وضعیت نود داخل همین پنل است؛ پنل سرور هم API خودش را زیر تنظیمات ← پیشرفته دارد.",
                        "Same sections in both panels: dashboard, servers, users, resellers, sales, settings. Mini-app and resellers live here; DNS engine, policies, live queries and API gateway live on the server panel under Advanced."
                        if en else "بخش‌های هر دو پنل یکی است: داشبورد، سرورها، کاربران، نماینده‌ها، فروش، تنظیمات. مینی‌اپ و نماینده اینجاست؛ موتور DNS، سیاست‌ها، کوئری زنده و درگاه API در پنل سرور زیر پیشرفته است.")) + exports + system
+    elif tab == "update":
+        content = ('<div class="card"><h2>%s</h2>'
+                   '<p>%s: <span class="mono">%s</span></p>'
+                   '<p><a class="btn" href="/admin/update">%s</a></p></div>'
+                   % ("Panel update" if en else "آپدیت پنل",
+                      "Current version" if en else "نسخه فعلی",
+                      esc(PANEL_VERSION),
+                      "Check and install update" if en else "بررسی و نصب آپدیت"))
     elif tab == "appearance":
         content = appearance
     elif tab == "backup":
@@ -8199,7 +8208,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.14"
+PANEL_VERSION = "1.0.15"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
