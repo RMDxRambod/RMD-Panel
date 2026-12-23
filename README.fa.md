@@ -88,7 +88,11 @@ VPS اوبونتو/دبیان مستقیم از گیت‌هاب نصب می‌ش
 
 ```bash
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
-sudo bash install-rmd-panel.sh
+# روی IP سرور، بدون دامنه (HTTP):
+sudo bash install-rmd-panel.sh --ip
+# یا با دامنهٔ واقعی خودتان (HTTPS) — قبلش رکورد A دامنه را به IP سرور
+# وصل کنید و پورت ۸۰ را باز بگذارید؛ دامنهٔ مثالی قبول نمی‌شود:
+sudo bash install-rmd-panel.sh --domain panel.<دامنهٔ-واقعی-شما>
 ```
 
 نصب نود روی سرور هم از گیت‌هاب است (کد اتصال یک‌بارمصرف را پنل می‌دهد):

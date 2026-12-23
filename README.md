@@ -325,9 +325,28 @@ users can always import a theme themselves.
 
 ### Ubuntu / Debian VPS (from GitHub)
 
+**Option A — on the server IP, no domain:**
+
 ```bash
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
-sudo bash install-rmd-panel.sh --domain panel.example.com
+sudo bash install-rmd-panel.sh --ip
+```
+
+The panel comes up over HTTP at `http://<server-IP>:<panel-port>` (the
+installer prints the exact address). The Telegram mini-app, bot webhooks
+and an HTTPS certificate need a real domain; you can attach one later by
+re-running the installer with `--domain`.
+
+**Option B — with your real domain (HTTPS):**
+
+Before installing, point an **A record** for your domain at this server's
+IP and keep **port 80 open** so the certificate can be issued. Replace
+`<your-real-domain>` with your own domain — example domains such as
+`example.com` are rejected by the installer.
+
+```bash
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
+sudo bash install-rmd-panel.sh --domain panel.<your-real-domain>
 ```
 
 The installer downloads the release binary from

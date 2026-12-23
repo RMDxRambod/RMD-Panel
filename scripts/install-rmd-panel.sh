@@ -49,6 +49,7 @@ UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 # ورودی‌ها: آرگومان بر متغیر محیطی اولویت دارد. فقط همین سه ورودی وجود
 # دارد؛ منبع دانلود/checksum هیچ overrideای ندارد.
 DOMAIN="${RMD_DOMAIN:-}"
+IP_MODE="${RMD_IP:-0}"
 ADMIN_EMAIL="${RMD_ADMIN_EMAIL:-}"
 DRY_RUN="${RMD_DRY_RUN:-0}"
 RELEASE_SHA256=""
@@ -81,13 +82,21 @@ RMD PANEL — نصب‌کنندهٔ پنل واحد (اوبونتو/دبیان،
   sudo bash install-rmd-panel.sh [گزینه‌ها]
 
 گزینه‌ها:
-  --domain <دامنه>        دامنهٔ پنل، مثل panel.example.com (رکورد A باید به همین سرور اشاره کند)
+  --domain <دامنهٔ واقعی شما>  نصب با دامنه و HTTPS. قبل از نصب: رکورد A دامنه
+                          را به IP همین سرور وصل کنید و پورت ۸۰ را باز بگذارید
+                          تا گواهی صادر شود. دامنهٔ مثالی (example.com و مشابه)
+                          قبول نمی‌شود؛ دامنهٔ واقعی خودتان را جایگزین کنید.
+  --ip                    نصب روی IP سرور بدون دامنه: پنل با HTTP روی
+                          http://<IP-سرور>:<پورت-پنل> بالا می‌آید. مینی‌اپ
+                          تلگرام، وبهوک ربات و گواهی HTTPS دامنهٔ واقعی
+                          می‌خواهد؛ بعداً با اجرای دوباره با --domain وصل می‌شود.
   --email <ایمیل>         ایمیل اختیاری برای گواهی Let's Encrypt
   --dry-run               فقط بررسی کن (سیستم، دامنه و آماده‌بودن نسخهٔ
                           انتشار)؛ چیزی دانلود یا نصب نمی‌شود
   -h, --help              همین راهنما
 
-متغیرهای محیطی معادل: RMD_DOMAIN, RMD_ADMIN_EMAIL, RMD_DRY_RUN
+متغیرهای محیطی معادل: RMD_DOMAIN, RMD_IP=1, RMD_ADMIN_EMAIL, RMD_DRY_RUN
+بدون --domain و --ip، نصب‌کننده می‌پرسد؛ خالی‌گذاشتن دامنه یعنی نصب روی IP.
 
 RMD PANEL اوپن‌سورس است (AGPL-3.0): هیچ کلید فعال‌سازی، قفل دامنه/IP
 یا پنل جداگانه‌ای وجود ندارد. مدیر پنل را روی سرور خودش نصب می‌کند و
@@ -120,6 +129,7 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain)       [ $# -ge 2 ] || die "برای --domain مقدار بدهید."; DOMAIN="$2"; shift 2 ;;
+        --ip)           IP_MODE=1; shift ;;
         --email)        [ $# -ge 2 ] || die "برای --email مقدار بدهید."; ADMIN_EMAIL="$2"; shift 2 ;;
         --dry-run)      DRY_RUN=1; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -158,6 +168,26 @@ valid_domain() {
         *.*) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+example_domain() {
+    case "$1" in
+        example.*|*.example.*|*.example|*example.com*|*example.net*|*example.org*|        yourdomain*|*.yourdomain*|your-domain*|*.your-domain*|mydomain*|*.mydomain*|        placeholder*|*.placeholder*|localhost|*.localhost|*.local|*.test|*.invalid)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_ipv4() {
+    case "$1" in
+        *[!0-9.]*) return 1 ;;
+    esac
+    local IFS=. part count=0
+    for part in $1; do
+        count=$((count + 1))
+        [ -n "${part}" ] && [ "${part}" -le 255 ] 2>/dev/null || return 1
+    done
+    [ "${count}" -eq 4 ]
 }
 
 random_hex() { # random_hex <بایت>
@@ -250,20 +280,57 @@ elif [ -n "${need_pkgs}" ]; then
 fi
 
 # ۳) دامنه --------------------------------------------------------------------
+DOMAIN="$(printf '%s' "${DOMAIN}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+EXPLICIT_DOMAIN="${DOMAIN}"
+EXISTING_DOMAIN=""
 if [ -f "${INSTALL_DIR}/config.json" ]; then
     FRESH_INSTALL=0
-    EXISTING_DOMAIN="$(sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
-    [ -n "${DOMAIN}" ] || DOMAIN="${EXISTING_DOMAIN}"
+    EXISTING_DOMAIN="$(sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1 | tr '[:upper:]' '[:lower:]')"
+    # آپدیت بدون دامنهٔ تازه: دامنهٔ واقعی قبلی حفظ می‌شود؛ دامنهٔ مثالی
+    # قبلی یا حالت IP قبلی (دامنهٔ خالی) به حالت IP می‌رود.
+    if [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ] && [ -n "${EXISTING_DOMAIN}" ] \
+       && ! example_domain "${EXISTING_DOMAIN}"; then
+        DOMAIN="${EXISTING_DOMAIN}"
+    fi
 else
     FRESH_INSTALL=1
 fi
-
-DOMAIN="$(printf '%s' "${DOMAIN}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-if [ -z "${DOMAIN}" ]; then
-    ask "دامنهٔ پنل را وارد کنید (مثل panel.example.com): " 0
-    DOMAIN="$(printf '%s' "${ASK_VALUE}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+# نصب قبلی با دامنهٔ مثالی خراب شده است؛ اجرای دوباره بدون دامنه آن را
+# به حالت IP برمی‌گرداند تا سرویس بالا بیاید.
+if [ "${FRESH_INSTALL}" = "0" ] && [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ] \
+   && [ -n "${EXISTING_DOMAIN:-}" ] && example_domain "${EXISTING_DOMAIN}"; then
+    warn "دامنهٔ نصب قبلی «${EXISTING_DOMAIN}» مثالی است و واقعی نیست؛ این اجرا پنل را روی IP سرور بالا می‌آورد."
+    IP_MODE=1
+    DOMAIN=""
 fi
-valid_domain "${DOMAIN}" || die "دامنهٔ «${DOMAIN}» معتبر نیست. فقط نام دامنه بدهید، بدون https:// و بدون پورت؛ مثل panel.example.com"
+if [ "${IP_MODE}" = "1" ] && [ -n "${EXPLICIT_DOMAIN}" ]; then
+    die "هم --ip و هم --domain داده‌اید؛ فقط یکی را انتخاب کنید."
+fi
+if [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ] && [ "${FRESH_INSTALL}" = "0" ]; then
+    IP_MODE=1
+fi
+if [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ]; then
+    info "قبل از نصب با دامنه: رکورد A دامنهٔ واقعی‌تان را به IP همین سرور وصل کنید و پورت ۸۰ را باز بگذارید."
+    ask "دامنهٔ واقعی پنل را وارد کنید (خالی = نصب روی IP سرور): " 0
+    DOMAIN="$(printf '%s' "${ASK_VALUE}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    if [ -z "${DOMAIN}" ]; then
+        IP_MODE=1
+    fi
+fi
+if [ "${IP_MODE}" = "1" ]; then
+    DOMAIN=""
+    warn "حالت IP: پنل با HTTP روی IP سرور بالا می‌آید. مینی‌اپ تلگرام، وبهوک ربات و گواهی HTTPS دامنهٔ واقعی می‌خواهد؛ بعداً با اجرای دوباره با --domain دامنه وصل می‌شود."
+else
+    if is_ipv4 "${DOMAIN}"; then
+        IP_MODE=1
+        DOMAIN=""
+        warn "به‌جای دامنه IP داده‌اید؛ نصب روی IP سرور انجام می‌شود (HTTP، بدون گواهی)."
+    elif example_domain "${DOMAIN}"; then
+        die "دامنهٔ «${DOMAIN}» مثالی است و واقعی نیست؛ نصب با آن انجام نمی‌شود. دامنهٔ واقعی خودتان را بدهید (رکورد A به IP همین سرور + پورت ۸۰ باز) یا برای نصب روی IP این را بزنید: sudo bash install-rmd-panel.sh --ip"
+    else
+        valid_domain "${DOMAIN}" || die "دامنهٔ «${DOMAIN}» معتبر نیست. فقط نام دامنهٔ واقعی بدهید، بدون https:// و بدون پورت؛ یا برای نصب روی IP: sudo bash install-rmd-panel.sh --ip"
+    fi
+fi
 
 # حالت بررسی خشک: همهٔ بررسی‌های بالا انجام شده؛ چیزی دانلود/نصب نمی‌شود.
 if [ "${DRY_RUN}" = "1" ]; then
@@ -280,7 +347,11 @@ if [ "${DRY_RUN}" = "1" ]; then
     ok "checksum اجباری ${ARCH} در نصب واقعی حتماً بررسی می‌شود."
     echo
     ok "بررسی خشک (dry-run) تمام شد؛ هیچ چیزی روی سرور تغییر نکرد."
-    echo "  دامنه: ${DOMAIN} | معماری: ${ARCH}"
+    if [ "${IP_MODE}" = "1" ]; then
+        echo "  حالت: نصب روی IP سرور (HTTP) | معماری: ${ARCH}"
+    else
+        echo "  دامنه: ${DOMAIN} | معماری: ${ARCH}"
+    fi
     echo "  برای نصب واقعی، همان دستور را بدون --dry-run اجرا کنید."
     exit 0
 fi
@@ -346,6 +417,7 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
             warn "ایمیل واردشده معتبر به نظر نمی‌رسد و نادیده گرفته شد."
             ADMIN_EMAIL="" ;;
     esac
+    if [ "${IP_MODE}" = "1" ]; then AUTO_CERT=false; else AUTO_CERT=true; fi
     cat > "${INSTALL_DIR}/config.json" <<EOF
 {
   "server": {
@@ -357,7 +429,7 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
     "api_bind": "127.0.0.1"
   },
   "tls": {
-    "auto_cert": true,
+    "auto_cert": ${AUTO_CERT},
     "domain": "${DOMAIN}",
     "email": "${ADMIN_EMAIL}",
     "cert_file": "certs/cert.pem",
@@ -367,16 +439,22 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
 EOF
     chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/config.json"
     chmod 0600 "${INSTALL_DIR}/config.json"
-    ok "کانفیگ اولیه ساخته شد (دامنه: ${DOMAIN}، پورت پنل: ${PANEL_PORT})."
+    if [ "${IP_MODE}" = "1" ]; then
+        ok "کانفیگ اولیه ساخته شد (حالت IP، پورت پنل: ${PANEL_PORT})."
+    else
+        ok "کانفیگ اولیه ساخته شد (دامنه: ${DOMAIN}، پورت پنل: ${PANEL_PORT})."
+    fi
 else
     # مهاجرت امن کانفیگ قدیمی: بلاک تنظیمات قدیمیِ مدل قبلی
     # از config.json حذف می‌شود؛ باینری جدید آن را نمی‌خواند. اگر
     # python3 نباشد یا JSON خراب باشد، فایل دست‌نخورده می‌ماند و نصب
     # نمی‌شکند (مقادیر قدیمی در هر حال نادیده گرفته می‌شوند).
     if command -v python3 >/dev/null 2>&1; then
-        if python3 - "${INSTALL_DIR}/config.json" <<'PYEOF'
+        if python3 - "${INSTALL_DIR}/config.json" "${DOMAIN}" "${IP_MODE}" <<'PYEOF'
 import json, os, stat, sys, tempfile
 path = sys.argv[1]
+want_domain = sys.argv[2] if len(sys.argv) > 2 else None
+ip_mode = len(sys.argv) > 3 and sys.argv[3] == "1"
 try:
     with open(path, encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -386,10 +464,23 @@ if not isinstance(cfg, dict):
     sys.exit(0)
 retired = [k for k, v in cfg.items() if isinstance(v, dict)
            and "public_key" in v and "server_url" in v]
-if not retired:
-    sys.exit(0)
 for k in retired:
     cfg.pop(k, None)
+changed = bool(retired)
+if want_domain is not None:
+    tls = cfg.get("tls")
+    if not isinstance(tls, dict):
+        tls = {}
+        cfg["tls"] = tls
+    new_domain = "" if ip_mode else want_domain
+    if tls.get("domain") != new_domain:
+        tls["domain"] = new_domain
+        changed = True
+    if tls.get("auto_cert") is not (not ip_mode):
+        tls["auto_cert"] = not ip_mode
+        changed = True
+if not changed:
+    sys.exit(0)
 st = os.stat(path)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config-")
 try:
@@ -416,9 +507,10 @@ PYEOF
     PANEL_PORT="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
     [ -n "${PANEL_PORT}" ] || PANEL_PORT="8080"
     ok "نصب قبلی پیدا شد؛ کانفیگ و دادهٔ فعلی حفظ می‌شود (آپدیت درجا)."
-    if [ "${DOMAIN}" != "${EXISTING_DOMAIN:-}" ] && [ -n "${EXISTING_DOMAIN:-}" ]; then
-        warn "دامنهٔ کانفیگ فعلی «${EXISTING_DOMAIN}» است و با آپدیت عوض نمی‌شود؛ تغییر دامنه را از داخل پنل انجام دهید."
-        DOMAIN="${EXISTING_DOMAIN}"
+    if [ "${IP_MODE}" = "1" ]; then
+        ok "پنل روی IP سرور تنظیم شد (HTTP)؛ دامنه بعداً با --domain وصل می‌شود."
+    elif [ -n "${EXPLICIT_DOMAIN}" ] && [ "${DOMAIN}" != "${EXISTING_DOMAIN:-}" ]; then
+        ok "دامنهٔ پنل به «${DOMAIN}» وصل شد؛ رکورد A و پورت ۸۰ را بررسی کنید تا گواهی صادر شود."
     fi
 fi
 
@@ -477,11 +569,16 @@ fi
 
 # هشدار رکورد A (فقط هشدار؛ انتشار DNS ممکن است طول بکشد)
 PUBLIC_IP="$(curl -fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
-RESOLVED_IP="$(getent hosts "${DOMAIN}" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
-if [ -n "${PUBLIC_IP}" ] && [ -n "${RESOLVED_IP}" ] && [ "${RESOLVED_IP}" != "${PUBLIC_IP}" ]; then
-    warn "دامنهٔ ${DOMAIN} الان به ${RESOLVED_IP} اشاره می‌کند، نه به IP این سرور (${PUBLIC_IP}). تا رکورد A درست نشود گواهی HTTPS صادر نمی‌شود."
-elif [ -z "${RESOLVED_IP}" ]; then
-    warn "برای دامنهٔ ${DOMAIN} هنوز رکورد A پیدا نشد. رکورد A را به IP همین سرور وصل کنید تا گواهی HTTPS صادر شود."
+if ! is_ipv4 "${PUBLIC_IP:-}"; then
+    PUBLIC_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+fi
+if [ "${IP_MODE}" != "1" ]; then
+    RESOLVED_IP="$(getent hosts "${DOMAIN}" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+    if [ -n "${PUBLIC_IP}" ] && [ -n "${RESOLVED_IP}" ] && [ "${RESOLVED_IP}" != "${PUBLIC_IP}" ]; then
+        warn "دامنهٔ ${DOMAIN} الان به ${RESOLVED_IP} اشاره می‌کند، نه به IP این سرور (${PUBLIC_IP}). تا رکورد A درست نشود گواهی HTTPS صادر نمی‌شود."
+    elif [ -z "${RESOLVED_IP}" ]; then
+        warn "برای دامنهٔ ${DOMAIN} هنوز رکورد A پیدا نشد. رکورد A را به IP همین سرور وصل کنید تا گواهی HTTPS صادر شود."
+    fi
 fi
 
 # ۱۰) نصب باینری (اتمیک، با نسخهٔ قبلی برای برگشت) ------------------------------
@@ -602,15 +699,31 @@ echo
 info "════════════════════════════════════════════════════════════"
 ok "نصب RMD PANEL تمام شد."
 echo
-echo "  دامنهٔ پنل:        ${DOMAIN}"
+if [ "${IP_MODE}" = "1" ]; then
+    echo "  حالت نصب:          روی IP سرور (بدون دامنه، HTTP)"
+    echo "  آدرس پنل:          http://${PUBLIC_IP:-<IP-سرور>}:${PANEL_PORT}"
+else
+    echo "  دامنهٔ پنل:        ${DOMAIN}"
+fi
 echo "  پورت پنل:          ${PANEL_PORT}"
 echo
 echo "  قدم بعدی:"
-echo "  ۱) چند دقیقه صبر کنید تا گواهی HTTPS دامنه صادر شود"
-echo "     (رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد)."
+if [ "${IP_MODE}" = "1" ]; then
+    echo "  ۱) پنل روی IP بالا آمده است؛ گواهی HTTPS ندارد."
+    echo "     مینی‌اپ تلگرام و وبهوک ربات دامنهٔ واقعی و HTTPS می‌خواهد."
+    echo "     بعداً رکورد A دامنه را به IP همین سرور وصل کنید، پورت ۸۰ را باز"
+    echo "     بگذارید و دوباره بزنید: sudo bash install-rmd-panel.sh --domain <دامنهٔ واقعی شما>"
+else
+    echo "  ۱) چند دقیقه صبر کنید تا گواهی HTTPS دامنه صادر شود"
+    echo "     (رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد)."
+fi
 echo "  ۲) آدرس ورود را از لاگ بگیرید:"
 echo "       journalctl -u ${SERVICE_NAME} --no-pager | grep -E 'Dashboard|admin panel path' | tail"
-echo "     آدرس به شکل https://${DOMAIN}:${PANEL_PORT}/<مسیر-مخفی>/dash/login است."
+if [ "${IP_MODE}" = "1" ]; then
+    echo "     آدرس به شکل http://${PUBLIC_IP:-<IP-سرور>}:${PANEL_PORT}/<مسیر-مخفی>/dash/login است."
+else
+    echo "     آدرس به شکل https://${DOMAIN}:${PANEL_PORT}/<مسیر-مخفی>/dash/login است."
+fi
 if [ "${FRESH_INSTALL}" = "1" ]; then
     echo "  ۳) با نام کاربری admin و رمز زیر وارد شوید (فقط همین یک بار نشان داده می‌شود):"
     echo "       ${GENERATED_ADMIN_PASSWORD}"

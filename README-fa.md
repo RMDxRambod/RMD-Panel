@@ -333,9 +333,26 @@ sudo bash install-rmd-node.sh install
 ### VPS اوبونتو / دبیان (از GitHub)
 
 
+**حالت اول — روی IP سرور، بدون دامنه:**
+
 ```bash
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
-sudo bash install-rmd-panel.sh --domain panel.example.com
+sudo bash install-rmd-panel.sh --ip
+```
+
+پنل با HTTP روی `http://<IP-سرور>:<پورت-پنل>` بالا می‌آید و آدرس دقیق را
+خود نصاب چاپ می‌کند. مینی‌اپ تلگرام، وبهوک ربات و گواهی HTTPS دامنهٔ واقعی
+می‌خواهد؛ بعداً با اجرای دوباره با `--domain` دامنه وصل می‌شود.
+
+**حالت دوم — با دامنهٔ واقعی خودتان (HTTPS):**
+
+قبل از نصب، **رکورد A** دامنه را به IP همین سرور وصل کنید و **پورت ۸۰**
+را باز بگذارید تا گواهی صادر شود. به‌جای `<دامنهٔ-واقعی-شما>` دامنهٔ واقعی
+خودتان را بگذارید؛ دامنهٔ مثالی مثل `example.com` را نصاب قبول نمی‌کند.
+
+```bash
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
+sudo bash install-rmd-panel.sh --domain panel.<دامنهٔ-واقعی-شما>
 ```
 
 

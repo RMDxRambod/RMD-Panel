@@ -84,7 +84,7 @@ class InstallerStaticTest(unittest.TestCase):
 class InstallerDryRunTest(unittest.TestCase):
     def test_dry_run_clean_and_env_overrides_ignored(self):
         resp = run_installer(
-            ["--domain", "panel.example.com", "--dry-run"],
+            ["--domain", "panel.rmd-test.ir", "--dry-run"],
             env_extra={
                 "RMD_RETIRED_PUBLIC_KEY": "attacker-key",
                 "RMD_RETIRED_SERVER_URL": "https://evil.example.com",
@@ -98,6 +98,17 @@ class InstallerDryRunTest(unittest.TestCase):
         for needle in FORBIDDEN + ["evil.example.com", "attacker-key"]:
             self.assertNotIn(needle, out, needle)
         self.assertIn("dry-run", out)
+
+    def test_example_domain_rejected(self):
+        resp = run_installer(["--domain", "panel.example.com", "--dry-run"])
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("مثالی است", resp.stdout + resp.stderr)
+        self.assertIn("--ip", resp.stdout + resp.stderr)
+
+    def test_ip_mode_dry_run(self):
+        resp = run_installer(["--ip", "--dry-run"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertIn("نصب روی IP", resp.stdout + resp.stderr)
 
 
 class LegacyConfigMigrationTest(unittest.TestCase):
@@ -131,6 +142,22 @@ class LegacyConfigMigrationTest(unittest.TestCase):
             self.assertEqual(cfg["server"]["web_port"], 8444)
             self.assertEqual(cfg["tls"]["domain"], "panel.example.com")
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_ip_mode_clears_example_domain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({
+                "server": {"web_port": 44077},
+                "tls": {"domain": "panel.example.com", "auto_cert": True},
+            }), encoding="utf-8")
+            resp = subprocess.run(
+                [sys.executable, "-", str(path), "", "1"],
+                input=self.migration_snippet(),
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(resp.returncode, 0, resp.stderr)
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["tls"]["domain"], "")
+            self.assertIs(cfg["tls"]["auto_cert"], False)
 
     def test_malformed_config_left_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:

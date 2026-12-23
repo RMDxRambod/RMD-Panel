@@ -8,7 +8,9 @@
 
 ```bash
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
-sudo bash install-rmd-panel.sh --domain panel.example.com
+sudo bash install-rmd-panel.sh --ip   # no domain: HTTP on server IP
+# or, with your real domain (A record -> server IP, port 80 open first):
+sudo bash install-rmd-panel.sh --domain panel.<your-real-domain>
 ```
 
 ## نصب پنل روی هاست
