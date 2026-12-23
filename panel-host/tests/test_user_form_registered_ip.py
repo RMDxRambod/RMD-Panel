@@ -345,3 +345,47 @@ class IpCapAndPasswordTest(UserFormRegisteredIpTest):
             self.user("fulluser")["registered_ip"],
             "203.0.113.3,198.51.100.7")
         self.assertIn("2 از 3 IP ثبت شده", resp["body"])
+
+
+class TwoClientCapTest(UserFormRegisteredIpTest):
+    def test_edit_to_two_clients_shows_and_fills_second_slot(self):
+        resp = self.client.post_form("/admin/nodes/users/new", {
+            "node_id": "node1", "customer": "Cust",
+            "username": "twouser", "plan": "gaming",
+            "traffic_cap_gb": "0", "max_clients": "1",
+            "expires_at_input": ""})
+        self.assertEqual(resp["status"], 302, resp["body"][:300])
+        user = self.user("twouser")
+        conn = self.conn()
+        conn.execute(
+            "UPDATE node_users SET registered_ip='203.0.113.10' "
+            "WHERE id=?", (user["id"],))
+        conn.commit()
+        conn.close()
+        # Admin raises the subscription to two clients.
+        resp = self.client.post_form(
+            "/admin/nodes/users/%s/edit" % user["id"], {
+                "customer": "Cust", "username": "twouser",
+                "plan": "gaming", "traffic_cap_gb": "0",
+                "max_clients": "2", "expires_at_input": ""})
+        self.assertEqual(resp["status"], 302, resp["body"][:300])
+        self.assertEqual(self.user("twouser")["max_clients"], 2)
+        page = self.client.get("/admin/users")["body"]
+        token = re.findall(
+            r"/sub/(rmd_sub_[A-Za-z0-9_-]+)", page)[-1]
+        password = re.search(
+            r'رمز ثبت IP</label>\s*<input[^>]*value="([^"]+)"',
+            page).group(1)
+        body = self.client.get("/sub/" + token)["body"]
+        self.assertIn("1 از 2 IP ثبت شده", body)
+        self.assertIn("جای خالی IP", body)
+        self.assertIn("می‌توانید 1 IP دیگر ثبت کنید", body)
+        # Registering the current IP fills the second slot and
+        # keeps the first one.
+        resp = self.client.post_form(
+            "/sub/%s/register-ip" % token,
+            {"reg_password": password}, csrf=False)
+        self.assertEqual(resp["status"], 200, resp["body"][:300])
+        self.assertEqual(self.user("twouser")["registered_ip"],
+                         "203.0.113.10,198.51.100.7")
+        self.assertIn("2 از 2 IP ثبت شده", resp["body"])

@@ -1819,7 +1819,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
             (user_id, node["id"],
              ("@" + telegram_username) if telegram_username else
              str(telegram_user_id), username, plan,
-             values["traffic_cap_bytes"], max_clients,
+             values["traffic_cap_bytes"], values["max_clients"],
              values["expires_at"],
              "" if owner == MAIN else owner,
              str(telegram_user_id), now, now))

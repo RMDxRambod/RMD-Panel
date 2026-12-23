@@ -8449,7 +8449,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.19"
+PANEL_VERSION = "1.0.20"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -13783,6 +13783,25 @@ def register_ip_form_html(req, token, current_ip, message="",
             'border-radius:10px;background:transparent;color:inherit;'
             'font:inherit;cursor:pointer">%s</button></div>'
             % (esc(ip), esc(ip), "Delete" if en else "حذف"))
+    # Show every slot the cap allows, not only the filled ones: a
+    # 2-client subscription with one IP registered must visibly
+    # have a second, empty place for the other IP.
+    remaining = max(0, cap - len(ips))
+    for _ in range(min(remaining, 10)):
+        rows += (
+            '<div style="display:flex;justify-content:space-between;'
+            'align-items:center;gap:8px;margin:6px 0;opacity:.65">'
+            '<span>%s</span><span>%s</span></div>'
+            % ("Empty IP slot" if en else "جای خالی IP",
+               "—"))
+    if remaining > 10:
+        rows += '<p style="margin:6px 0">%s</p>' % (
+            "%d more empty IP slots" % (remaining - 10) if en else
+            "%d جای خالی IP دیگر" % (remaining - 10))
+    if remaining:
+        rows += '<p style="margin:6px 0">%s</p>' % (
+            "You can register %d more IP(s)." % remaining if en else
+            "می‌توانید %d IP دیگر ثبت کنید." % remaining)
     if not rows:
         rows = '<p style="margin:6px 0">%s</p>' % (
             "No IP registered yet." if en else
