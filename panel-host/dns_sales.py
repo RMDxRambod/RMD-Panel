@@ -153,8 +153,11 @@ def main_settings(app, conn):
             conn, "dns_sales_panel_trial_days", 1, 0, 30),
         "panel_sales_cap": master.get_int_setting(
             conn, "dns_sales_panel_sales_cap", 0, 0, 1000000),
-        "panel_invite_required": master.get_setting(
-            conn, "dns_sales_panel_invite_required", "0") == "1",
+        # Invite codes were removed; legacy setting is ignored.
+        "panel_invite_required": False,
+        "panel_min_balance": master.get_int_setting(
+            conn, "dns_sales_panel_min_balance",
+            master.payg_prices(conn)["min_charge"], 0, 10 ** 12),
         "payg": master.payg_prices(conn),
         "panel_default_node_mode":
             master.default_panel_node_mode(conn),
@@ -306,14 +309,14 @@ CONFIG_DEFAULTS = {
     "pay_wallet": True,
     "join_channels": [],
     "daily_report": True,
-    "cap_alert_percent": 90,
+    "cap_alert_remaining": 5,
     "campaign": {"enabled": False, "percent": 0, "title": "",
                  "starts_at": 0, "ends_at": 0},
     "first_buy_percent": 0,
     "min_charge": 1000,
     "max_charge": 100000000,
     "charge_amounts": [50000, 100000, 200000, 500000],
-    "pending_limit": 0,
+    "pending_limit": 3,
     "reminder_days": [3, 1],
     "pause_message": "",
     "support_text": "",
@@ -375,6 +378,39 @@ def _clean_join_channel(raw):
             "link": link[:200]}
 
 
+def validate_image_data(value, max_bytes=600 * 1024):
+    """Uploaded PNG/JPEG/WebP data URL, magic-checked."""
+    match = re.fullmatch(
+        r"data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)",
+        str(value or "").strip())
+    if not match:
+        return False
+    import base64 as _b64
+    try:
+        raw = _b64.b64decode(match.group(2), validate=True)
+    except Exception:
+        return False
+    if not raw or len(raw) > max_bytes:
+        return False
+    kind = match.group(1)
+    return ((kind == "png" and raw.startswith(b"\x89PNG\r\n\x1a\n"))
+            or (kind == "jpeg" and raw.startswith(b"\xff\xd8\xff"))
+            or (kind == "webp" and raw[:4] == b"RIFF"
+                and raw[8:12] == b"WEBP"))
+
+
+def _banner_value(value):
+    """Uploaded banner (data URL) or a legacy https banner."""
+    value = str(value or "").strip()
+    if value.startswith("https://") and len(value) <= 500:
+        return value
+    if re.fullmatch(
+            r"data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+",
+            value) and len(value) <= 900000:
+        return value
+    return ""
+
+
 def normalize_bot_config(raw):
     cfg = dict(CONFIG_DEFAULTS)
     cfg["campaign"] = dict(CONFIG_DEFAULTS["campaign"])
@@ -399,11 +435,14 @@ def normalize_bot_config(raw):
                     [c["chat"] for c in channels]:
                 channels.append(cleaned)
     cfg["join_channels"] = channels
+    # Legacy percent alert is ignored: warn when this many panel
+    # slots remain (0 = only when the cap is full).
     try:
-        cfg["cap_alert_percent"] = max(
-            0, min(100, int(cfg["cap_alert_percent"])))
+        cfg["cap_alert_remaining"] = max(
+            0, min(1000000, int(cfg.get("cap_alert_remaining", 5))))
     except (TypeError, ValueError):
-        cfg["cap_alert_percent"] = 90
+        cfg["cap_alert_remaining"] = 5
+    cfg.pop("cap_alert_percent", None)
     camp = cfg["campaign"] if isinstance(cfg["campaign"], dict) \
         else {}
     def _int(value, default=0, lo=0, hi=10 ** 12):
@@ -533,17 +572,25 @@ def normalize_bot_config(raw):
     def _https(value):
         value = str(value or "").strip()[:500]
         return value if value.startswith("https://") else ""
+    styles_raw = app_raw.get("button_styles") if isinstance(
+        app_raw.get("button_styles"), dict) else {}
     cfg["appearance"] = {
         "button_style": style if style in (
             "default", "primary", "success", "danger") else "default",
+        "button_styles": {
+            key: value for key, value in styles_raw.items()
+            if key in MENU_ITEMS and value in (
+                "primary", "success", "danger")},
         "accent_color": accent.lower(),
-        "logo_url": _https(app_raw.get("logo_url")),
-        "panel_logo_url": _https(app_raw.get("panel_logo_url"))}
+        "logo_url": _banner_value(app_raw.get("logo_url")),
+        "panel_logo_url": _banner_value(
+            app_raw.get("panel_logo_url"))}
     banners = cfg.get("section_banners") if isinstance(
         cfg.get("section_banners"), dict) else {}
     cfg["section_banners"] = {
-        key: _https(banners.get(key)) for key in BANNER_SECTIONS
-        if _https(banners.get(key))}
+        key: _banner_value(banners.get(key))
+        for key in BANNER_SECTIONS
+        if _banner_value(banners.get(key))}
     trust_raw = cfg.get("trust_channel") if isinstance(
         cfg.get("trust_channel"), dict) else {}
     trust = _clean_join_channel(trust_raw) or {
@@ -1124,6 +1171,78 @@ def panel_sales_cap_reached(conn):
     return count >= cap
 
 
+def panel_cap_state(conn):
+    """(active, cap, remaining_or_None) in plain counts."""
+    cap = master.get_int_setting(
+        conn, "dns_sales_panel_sales_cap", 0, 0, 1000000)
+    count = conn.execute(
+        "SELECT COUNT(*) AS c FROM resellers WHERE enabled=1"
+    ).fetchone()["c"]
+    return count, cap, (max(0, cap - count) if cap else None)
+
+
+def panel_min_balance(conn):
+    return master.get_int_setting(
+        conn, "dns_sales_panel_min_balance",
+        master.payg_prices(conn)["min_charge"], 0, 10 ** 12)
+
+
+def create_panel_with_min_balance(app, conn, telegram_user_id,
+                                  telegram_username=""):
+    """Create a PAYG panel, moving the minimum balance from the
+    buyer's bot wallet into the new panel wallet atomically.
+
+    Returns (reseller, username, password, moved_amount).
+    Raises ProvisionError with a plain message when the buyer
+    wallet is short; nothing is created or debited then.
+    Caller commits. A repeat call for a buyer who already has a
+    panel returns that panel and moves nothing (idempotent).
+    """
+    existing = conn.execute(
+        "SELECT * FROM resellers WHERE telegram_user_id=? AND "
+        "telegram_user_id<>'' ORDER BY created_at LIMIT 1",
+        (str(telegram_user_id),)).fetchone()
+    if existing is not None:
+        return existing, existing["username"], None, 0
+    amount = panel_min_balance(conn)
+    balance = wallet_balance(conn, MAIN, telegram_user_id)
+    if balance < amount:
+        raise ProvisionError(
+            "برای ساخت پنل حداقل %s تومان موجودی در کیف پول "
+            "ربات لازم است؛ موجودی شما %s تومان است. اول کیف "
+            "پول ربات را شارژ کنید." % (
+                "{:,}".format(amount), "{:,}".format(balance)))
+    offer = {"duration_months": 0, "duration_days": 0,
+             "allowed_plans": '["gaming"]', "plan": "gaming",
+             "max_users": 0, "traffic_cap_bytes": 0}
+    conn.execute("SAVEPOINT panel_create")
+    try:
+        reseller, username, password = provision_reseller(
+            app, conn, offer, telegram_user_id, telegram_username)
+        if amount:
+            order_id = "panel-create:" + reseller["id"]
+            seen = conn.execute(
+                "SELECT 1 FROM sales_wallet_tx WHERE scope=? AND "
+                "telegram_user_id=? AND kind='panel_create' AND "
+                "order_id=?", (MAIN, str(telegram_user_id),
+                               order_id)).fetchone()
+            if not seen:
+                wallet_move(conn, MAIN, telegram_user_id, -amount,
+                            "panel_create", order_id=order_id,
+                            now=app.now())
+                master.credit_reseller_wallet(
+                    conn, reseller["id"], amount,
+                    kind="panel_create", order_id=order_id,
+                    now=app.now(), detail="minimum balance")
+        conn.execute("RELEASE panel_create")
+    except Exception:
+        conn.execute("ROLLBACK TO panel_create")
+        conn.execute("RELEASE panel_create")
+        raise
+    return (master.get_reseller(conn, reseller["id"]), username,
+            password, amount)
+
+
 def find_invite_code(conn, code):
     code = (code or "").strip().upper()
     if not code:
@@ -1198,9 +1317,11 @@ def custom_text(settings, key):
     return TEXT_CATALOG.get(key, ("", "", ""))[2]
 
 
-def styled_button(settings, button):
-    style = (((settings or {}).get("config") or {}).get(
-        "appearance") or {}).get("button_style")
+def styled_button(settings, button, key=None):
+    appearance = (((settings or {}).get("config") or {}).get(
+        "appearance") or {})
+    style = (appearance.get("button_styles") or {}).get(key) \
+        or appearance.get("button_style")
     if style in ("primary", "success", "danger"):
         button = dict(button)
         button["style"] = style
@@ -2645,7 +2766,7 @@ class DnsSalesBot:
         columns = max(1, min(3, int(layout.get("columns") or 2)))
         rows = []
         for idx in range(0, len(order), columns):
-            rows.append([styled_button(settings, buttons[key])
+            rows.append([styled_button(settings, buttons[key], key)
                          for key in order[idx:idx + columns]])
         if self.is_admin(settings, user_id, conn):
             rows.append([btn("🛠 پنل مدیریت", "ds:adm")])
@@ -2654,6 +2775,15 @@ class DnsSalesBot:
     def send_section_banner(self, settings, token, chat_id,
                             section):
         banner = section_banner(settings, section)
+        if banner.startswith("data:image/"):
+            # Uploaded in the web panel; Telegram fetches it from
+            # the panel's public banner endpoint.
+            import hashlib as _hl
+            base = (self.app.cfg.get("central_url")
+                    or master.CENTRAL_URL).rstrip("/")
+            banner = "%s/sales/banner/%s/%s?v=%s" % (
+                base, self.scope, section,
+                _hl.sha256(banner.encode()).hexdigest()[:12])
         if banner.startswith("https://"):
             try:
                 self.api(token, "sendPhoto",
@@ -2723,11 +2853,14 @@ class DnsSalesBot:
             "📅 هر کاربر فعال در ماه: %s تومان\n\n"
             "🔋 فقط کاربرهای فعال حساب می‌شن: پیش‌پرداختی نداره "
             "و ترافیک آزاده. هر کاربر فقط به اندازهٔ دقیقه‌هایی "
-            "که فعاله از موجودی پنلت کم می‌شه. (Pay as you go)"
+            "که فعاله از موجودی پنلت کم می‌شه. (Pay as you go)\n"
+            "🔋 حداقل موجودی ساخت پنل: %s تومان — از کیف پول "
+            "رباتت کم و به کیف پول پنلت اضافه می‌شه."
             % ("{:,}".format(prices["display_dns_price"]),
                "{:,}".format(prices["user_hourly"]),
                "{:,}".format(prices["fixed_hourly"]),
-               "{:,}".format(monthly)))
+               "{:,}".format(monthly),
+               "{:,}".format(panel_min_balance(conn))))
 
     def _my_panel(self, conn, user_id):
         if self.scope != MAIN:
@@ -2770,7 +2903,9 @@ class DnsSalesBot:
             if int(settings.get("panel_trial_days") or 0) > 0:
                 rows.append([btn("🎁 تست رایگان پنل",
                                  "ds:paneltrial")])
-        rows.append([btn(tr(lang, "back"), "ds:menu")])
+        rows.append([btn(tr(lang, "back"),
+                         "ds:buy" if sell_mode_for(conn, self.scope)
+                         == "both" else "ds:menu")])
         self.present(token, chat_id, text, kb(*rows), message_id)
 
     def start_panel_create(self, conn, settings, token, chat_id,
@@ -2792,31 +2927,24 @@ class DnsSalesBot:
                 "فروخته نمی‌شود."),
                 kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
-        if settings.get("panel_invite_required") and not invite_code:
-            self.set_session(conn, user_id, "awaiting_invite",
-                             {"offer_id": "", "payg": True})
-            conn.commit()
-            self.present(token, chat_id, esc(
-                "کد دعوت نماینده را بفرستید."),
-                kb([btn(tr(lang, "cancel"), "ds:cancel")]),
-                message_id)
+        try:
+            reseller, username, password, moved = \
+                create_panel_with_min_balance(
+                    self.app, conn, user_id,
+                    user.get("username", ""))
+        except ProvisionError as exc:
+            self.present(token, chat_id, esc(str(exc)),
+                         kb([btn("👛 کیف پول و شارژ", "ds:wallet")],
+                            [btn(tr(lang, "back"), "ds:offers:reseller")]),
+                         message_id)
             return
-        offer = {"duration_months": 0, "duration_days": 0,
-                 "allowed_plans": '["gaming"]', "plan": "gaming",
-                 "max_users": 0, "traffic_cap_bytes": 0}
-        reseller, username, password = provision_reseller(
-            self.app, conn, offer, user_id,
-            user.get("username", ""))
-        if invite_code:
-            conn.execute(
-                "UPDATE sales_invite_codes SET "
-                "used_count=used_count+1 WHERE code=?",
-                (invite_code.upper(),))
         self.clear_session(conn, user_id)
         text = reseller_delivery_text(
             self.app, conn, reseller, username, password, lang)
-        text += ("\n\nبرای فعال‌شدن کاربرها، کیف پول پنل را "
-                 "شارژ کنید.")
+        if moved:
+            text += ("\n\n✅ %s تومان از کیف پول ربات شما کم و "
+                     "به کیف پول پنل اضافه شد."
+                     % "{:,}".format(moved))
         conn.commit()
         self.send(token, chat_id, text,
                   kb([btn("➕ شارژ کیف پول پنل",
@@ -2959,7 +3087,12 @@ class DnsSalesBot:
                 label = cat + " · " + label
             rows.append([btn(label[:64],
                              "ds:offer:%s" % offer["id"])])
-        rows.append([btn(tr(lang, "back"), "ds:menu")])
+        rows.append([btn(tr(lang, "back"),
+                         "ds:mysubs" if (renew_user_id
+                                         or renew_reseller_id)
+                         else "ds:buy" if sell_mode_for(
+                             conn, self.scope) == "both"
+                         else "ds:menu")])
         self.present(token, chat_id, esc(title), kb(*rows),
                      message_id)
 
@@ -2981,25 +3114,14 @@ class DnsSalesBot:
             ).fetchone()["c"]
             if pending >= pending_limit:
                 self.present(token, chat_id, esc(
-                    "سفارش در انتظار شما زیاد است؛ اول تکلیف "
-                    "آن‌ها مشخص شود." if lang == "fa" else
+                    "شما %d سفارش پرداخت‌نشده/در انتظار تأیید دارید؛ "
+                    "اول تکلیف آن‌ها مشخص شود، بعد سفارش تازه "
+                    "بزنید." % pending if lang == "fa" else
                     "You have too many pending orders."),
                     kb([btn(tr(lang, "orders"), "ds:orders")],
                        [btn(tr(lang, "menu"), "ds:menu")]),
                     message_id)
                 return
-        if offer["kind"] == "reseller" and not renew_reseller_id \
-                and settings.get("panel_invite_required") \
-                and not invite_code:
-            self.set_session(conn, uid, "awaiting_invite", {
-                "offer_id": offer["id"]})
-            conn.commit()
-            self.present(token, chat_id, esc(
-                "کد دعوت نماینده را بفرستید." if lang == "fa"
-                else "Send your reseller invite code."),
-                kb([btn(tr(lang, "cancel"), "ds:cancel")]),
-                message_id)
-            return
         cfg = settings.get("config") or {}
         category = (offer["category"] if "category" in
                     offer.keys() else "") or ""
@@ -3714,8 +3836,7 @@ class DnsSalesBot:
             "panel_trial_max_users":
                 "dns_sales_panel_trial_max_users",
             "panel_sales_cap": "dns_sales_panel_sales_cap",
-            "panel_invite_required":
-                "dns_sales_panel_invite_required",
+            "panel_min_balance": "dns_sales_panel_min_balance",
             "panel_price_per_user_month":
                 "dns_sales_panel_price_per_user_month",
             "panel_discount_3m": "dns_sales_panel_discount_3m",
@@ -3805,7 +3926,37 @@ class DnsSalesBot:
         self.present(token, chat_id, esc("\n".join(lines)),
                      kb(*self._adm_rows(settings)), message_id)
 
+    # One-step-back parents: every admin page returns exactly one
+    # level up (e.g. sales -> shop settings -> admin panel).
+    ADMIN_PARENTS = {
+        "donate": None, "stats": None, "readiness": None,
+        "panels": None, "finance": None, "shop": None,
+        "users": None, "education": None, "support": None,
+        "channel": None, "technical": None,
+        "sales": "shop", "plans": "shop", "pay": "shop",
+        "discount": "shop", "referral": "shop", "panel": "shop",
+        "wallet": "finance", "tickets": "support",
+        "join": "channel", "bcast": "channel",
+        "admins": "technical", "tools": "technical",
+        "features": "technical",
+    }
+    ADMIN_PARENT_LABELS = {
+        None: "⬅️ مدیریت ربات", "shop": "⬅️ تنظیمات فروشگاه",
+        "finance": "⬅️ مالی و گزارشات",
+        "support": "⬅️ بخش پشتیبانی",
+        "channel": "⬅️ کانال و اطلاع‌رسانی",
+        "technical": "⬅️ تنظیمات فنی و ربات",
+        "education": "⬅️ بخش آموزش",
+        "panels": "⬅️ پنل‌ها و سرورها", "users": "⬅️ کاربران",
+    }
+
     def _sec_back(self, section=None):
+        parent = self.ADMIN_PARENTS.get(section)
+        if section and section.startswith("edu_"):
+            parent = "education"
+        if parent:
+            return [btn(self.ADMIN_PARENT_LABELS[parent],
+                        "ds:adm:sec:" + parent)]
         return [btn("⬅️ مدیریت ربات", "ds:adm")]
 
     def _toggle_btn(self, label, on, data):
@@ -3870,8 +4021,8 @@ class DnsSalesBot:
             ("مینی‌اپ", bool(cfg.get("miniapp_enabled", True)),
              "sales"),
             ("نود آنلاین", bool(online), "panels"),
-            ("متن قوانین", bool(rules_text(settings, "fa").strip()),
-             "texts"),
+            ("متن قوانین (در پنل تحت وب)",
+             bool(rules_text(settings, "fa").strip()), "shop"),
         ]
 
     def _show_admin_hub(self, conn, settings, token, chat_id,
@@ -3936,9 +4087,6 @@ class DnsSalesBot:
                      "ds:adm:sec:discount"),
                  btn("👥 زیرمجموعه‌گیری",
                      "ds:adm:sec:referral")],
-                [btn("🖼 بنر و متن‌ها", "ds:adm:sec:texts"),
-                 btn("🎨 ظاهر و چیدمان",
-                     "ds:adm:sec:appearance")],
                 [btn("🎁 کش‌بک تمدید: %d٪" %
                      int(cfg.get("renew_cashback_percent") or 0),
                      "ds:adm:set:renew_cashback"),
@@ -3950,12 +4098,11 @@ class DnsSalesBot:
                              "renew_cashback_percent") or 0),
                             fmt_price(cfg.get(
                                 "wholesale_min_amount") or 0)))
+            lines.append("🎨 ظاهر، چیدمان، بنر و متن‌ها در پنل "
+                         "تحت وب ربات تنظیم می‌شوند.")
             if self.scope == MAIN:
-                rows.append([
-                    btn("👑 پنل نمایندگی",
-                        "ds:adm:sec:panel"),
-                    btn("🎟 کد دعوت نماینده",
-                        "ds:adm:sec:invite")])
+                rows.append([btn("👑 پنل نمایندگی",
+                                 "ds:adm:sec:panel")])
         elif section == "support":
             open_count = conn.execute(
                 "SELECT COUNT(*) AS c FROM sales_tickets WHERE "
@@ -3965,9 +4112,9 @@ class DnsSalesBot:
                       "تیکت باز: %d" % open_count,
                       "آیدی پشتیبانی: %s" %
                       (settings.get("support") or "—")]
-            rows = [[btn("🎫 تیکت‌ها", "ds:adm:sec:tickets")],
-                    [btn("💬 آیدی و متن پشتیبانی",
-                         "ds:adm:sec:texts")]]
+            rows = [[btn("🎫 تیکت‌ها", "ds:adm:sec:tickets")]]
+            lines.append("آیدی و متن پشتیبانی در پنل تحت وب "
+                         "ربات ← محتوا ← متن‌ها تنظیم می‌شود.")
             lines.append("دپارتمان‌ها: " + "، ".join(
                 cfg.get("ticket_departments") or []))
             for idx, dep in enumerate(
@@ -3982,12 +4129,11 @@ class DnsSalesBot:
                 [btn("📢 جوین اجباری کانال",
                      "ds:adm:sec:join")],
                 [btn("📣 پیام همگانی", "ds:adm:sec:bcast")],
-                [btn("🖼 بنر و متن‌ها", "ds:adm:sec:texts"),
-                 btn("✅ کانال اعتماد خرید",
-                     "ds:adm:sec:appearance")],
                 [btn("🧾 گروه گزارش و تاپیک‌ها",
                      "ds:adm:set:report_group")],
             ]
+            lines.append("بنر، متن و کانال اعتماد در پنل تحت "
+                         "وب ربات ← محتوا تنظیم می‌شوند.")
             rg = cfg.get("report_group") or {}
             lines.append("گروه گزارش: %s · تاپیک‌ها: %s" % (
                 rg.get("chat") or "تنظیم نشده",
@@ -4091,9 +4237,7 @@ class DnsSalesBot:
             if self.scope == MAIN:
                 rows.append([btn(
                     "👑 قیمت و تنظیمات پنل نمایندگی",
-                    "ds:adm:sec:panel"),
-                    btn("🎟 کد دعوت نماینده",
-                        "ds:adm:sec:invite")])
+                    "ds:adm:sec:panel")])
                 for row in conn.execute(
                         "SELECT r.*,COALESCE(w.balance_micro,0) "
                         "AS balance_micro,COALESCE(w.billing_mode,"
@@ -4150,7 +4294,7 @@ class DnsSalesBot:
                 lines.append("هنوز سروری وصل نشده است.")
         else:
             return False
-        rows.append(self._sec_back())
+        rows.append(self._sec_back(section))
         self.present(token, chat_id, esc("\n".join(lines)[:3900]),
                      kb(*rows), message_id)
         return True
@@ -4186,7 +4330,7 @@ class DnsSalesBot:
                     "ds:adm:set:antispam_max"),
                 btn("😀 ری‌اکشن بخشی",
                     "ds:adm:set:reaction_set")])
-            rows.append(self._sec_back())
+            rows.append(self._sec_back("features"))
             self.present(token, chat_id,
                          esc("\n".join(lines)[:3900]),
                          kb(*rows), message_id)
@@ -4198,106 +4342,22 @@ class DnsSalesBot:
             self._show_admin_hub(conn, settings, token, chat_id,
                                  lang, section, message_id, intro)
             return
-        if section == "panel" and self.scope != MAIN or \
-                section == "invite" and self.scope != MAIN:
+        if section in ("appearance", "texts", "invite"):
+            # Appearance/layout/banners/texts live in the web
+            # panel now; invite codes were removed entirely.
+            note = ("🎟 کد دعوت نماینده حذف شده است؛ ساخت پنل "
+                    "فقط با حداقل موجودی کیف پول انجام می‌شود."
+                    if section == "invite" else
+                    "🎨 ظاهر، چیدمان، بنر و متن‌ها از ربات "
+                    "برداشته شدند؛ در پنل تحت وب ربات ← محتوا "
+                    "با کشیدن دکمه‌ها و آپلود عکس تنظیمشان کنید.")
+            self.present(token, chat_id, esc(note),
+                         kb(self._sec_back("sales")), message_id)
+            return
+        if section == "panel" and self.scope != MAIN:
             self.present(token, chat_id, esc(
                 "این بخش فقط در ربات اصلی است."),
                 kb(self._sec_back()), message_id)
-            return
-        if section == "appearance":
-            lines.append("🎨 ظاهر و چیدمان")
-            lines.append("پیش‌نمایش منوی خریدار:")
-            menu = cfg.get("menu_layout") or {}
-            hidden = set(menu.get("hidden") or [])
-            preview = [MENU_LABELS[key] for key in
-                       menu.get("order") or MENU_ITEMS
-                       if key not in hidden]
-            cols = int(menu.get("columns") or 2)
-            for idx in range(0, len(preview), cols):
-                lines.append(" | ".join(preview[idx:idx + cols]))
-            lines.append("چیدمان منو (⬆⬇ ترتیب، 👁 نمایش):")
-            for key in menu.get("order") or MENU_ITEMS:
-                rows.append([
-                    btn(("👁 " if key not in hidden else "🚫 ") +
-                        MENU_LABELS[key],
-                        "ds:adm:layout:menu:%s:tog" % key),
-                    btn("⬆", "ds:adm:layout:menu:%s:up" % key),
-                    btn("⬇", "ds:adm:layout:menu:%s:down" % key)])
-            rows.append([btn("ستون منو: %d" % cols,
-                             "ds:adm:menucols")])
-            lines.append("چیدمان حساب/پروفایل:")
-            profile = cfg.get("profile_layout") or {}
-            phidden = set(profile.get("hidden") or [])
-            for key in profile.get("order") or PROFILE_FIELDS:
-                rows.append([
-                    btn(("👁 " if key not in phidden else "🚫 ") +
-                        PROFILE_LABELS[key],
-                        "ds:adm:layout:profile:%s:tog" % key),
-                    btn("⬆", "ds:adm:layout:profile:%s:up" % key),
-                    btn("⬇",
-                        "ds:adm:layout:profile:%s:down" % key)])
-            appearance = cfg.get("appearance") or {}
-            lines.append("رنگ دکمه: %s · رنگ اصلی: %s" % (
-                appearance.get("button_style") or "default",
-                appearance.get("accent_color") or "#00e5ff"))
-            rows.append([btn("رنگ دکمه: " + label,
-                             "ds:adm:style:" + value)
-                         for value, label in (
-                             ("default", "پیش‌فرض"),
-                             ("primary", "آبی"),
-                             ("success", "سبز"),
-                             ("danger", "قرمز"))])
-            rows.append([
-                btn("🎨 رنگ اصلی مینی‌اپ",
-                    "ds:adm:set:accent_color"),
-                btn("🖼 لوگوی ربات", "ds:adm:set:logo_url")])
-            rows.append([btn("🖼 لوگوی پنل/مینی‌اپ",
-                             "ds:adm:set:panel_logo_url")])
-            lines.append("بنر هر بخش:")
-            banners = cfg.get("section_banners") or {}
-            for key in BANNER_SECTIONS:
-                rows.append([btn(
-                    ("🖼 " if banners.get(key) else "➕ ") +
-                    "بنر " + BANNER_LABELS[key],
-                    "ds:adm:set:banner_" + key)])
-            trust = cfg.get("trust_channel") or {}
-            lines.append("کانال اعتماد: %s · %s" % (
-                "روشن" if trust.get("enabled") else "خاموش",
-                trust.get("chat") or "تنظیم نشده"))
-            rows.append([
-                self._toggle_btn("کانال اعتماد",
-                                 trust.get("enabled"),
-                                 "ds:adm:trust:tog"),
-                btn("✅ آیدی کانال اعتماد",
-                    "ds:adm:set:trust_chat")])
-            rows.append([
-                self._toggle_btn(
-                    "انتشار خرید ناشناس",
-                    trust.get("post_purchases", True),
-                    "ds:adm:trust:post"),
-                self._toggle_btn(
-                    "دکمه کانال در منو",
-                    trust.get("show_button", True),
-                    "ds:adm:trust:button")])
-            misc = cfg.get("misc") or {}
-            rows.append([
-                self._toggle_btn(
-                    "رسید به تاپیک خرید",
-                    misc.get("receipt_to_topic"),
-                    "ds:adm:misc:receipt_to_topic"),
-                self._toggle_btn(
-                    "دکمه دریافت لینک",
-                    misc.get("get_link_button", True),
-                    "ds:adm:misc:get_link_button")])
-            rows.append([
-                self._toggle_btn(
-                    "مشاهده خطاها", misc.get("show_errors"),
-                    "ds:adm:misc:show_errors"),
-                btn("🧾 خطاهای اخیر", "ds:adm:errors")])
-            rows.append(self._sec_back())
-            self.present(token, chat_id,
-                         esc("\n".join(lines)[:3900]),
-                         kb(*rows), message_id)
             return
         if section == "sales":
             lines.append("🛒 فروش و حالت فروش")
@@ -4333,9 +4393,12 @@ class DnsSalesBot:
                         "ds:adm:set:panel_trial_days"),
                     btn("👥 سقف کاربر تست پنل",
                         "ds:adm:set:panel_trial_max_users")])
-            lines.append("سقف سفارش در انتظار هر خریدار: %s" % (
-                cfg.get("pending_limit") or "نامحدود"))
-            rows.append([btn("🧾 سقف سفارش در انتظار",
+            lines.append(
+                "سفارش پرداخت‌نشده/در انتظار تأیید هر خریدار: "
+                "حداکثر %s تا؛ بیشتر از آن سفارش تازه نمی‌تواند "
+                "بزند تا تکلیف قبلی‌ها مشخص شود."
+                % (cfg.get("pending_limit") or "نامحدود"))
+            rows.append([btn("🧾 حداکثر سفارش پرداخت‌نشده",
                              "ds:adm:set:pending_limit")])
             lines.append("یادآوری انقضا: %s روز قبل" % " و ".join(
                 str(d) for d in cfg.get("reminder_days") or []))
@@ -4484,14 +4547,23 @@ class DnsSalesBot:
                     "ds:adm:set:payg_user"),
                 btn("➕ حداقل شارژ پنل",
                     "ds:adm:set:payg_min")])
+            _count, _cap, _remain = panel_cap_state(conn)
+            if _cap:
+                lines.append("جای خالی پنل تازه: %d تا" % _remain)
+            lines.append(
+                "حداقل موجودی ساخت پنل: %s تومان (از کیف پول "
+                "ربات خریدار کم و به کیف پول پنلش اضافه می‌شود)"
+                % fmt_price(settings.get("panel_min_balance") or 0))
+            lines.append(
+                "هشدار سقف: وقتی فقط %d جای خالی ماند خبر بده "
+                "(۰=فقط وقتی پر شد)"
+                % int(cfg.get("cap_alert_remaining", 5)))
             rows.append([btn("🚧 سقف فروش پنل",
                              "ds:adm:set:panel_cap"),
-                         btn("🔔 هشدار سقف (٪)",
+                         btn("🔔 هشدار جای خالی",
                              "ds:adm:set:cap_alert")])
-            rows.append([self._toggle_btn(
-                "خرید پنل کد دعوت بخواهد",
-                settings.get("panel_invite_required"),
-                "ds:adm:tog:panel_invite")])
+            rows.append([btn("🔋 حداقل موجودی ساخت پنل",
+                             "ds:adm:set:panel_min_balance")])
             _dnm = settings.get("panel_default_node_mode") or "own"
             lines.append(
                 "سرور پنل‌های تازه: %s (خریدار انتخاب نمی‌کند؛ "
@@ -4503,20 +4575,6 @@ class DnsSalesBot:
                     "نودهای مستر" if _dnm == "master"
                     else "نود خودش"),
                 "ds:adm:tog:panel_default_node")])
-        elif section == "invite":
-            lines.append("🎟 کدهای دعوت نماینده")
-            for row in conn.execute(
-                    "SELECT * FROM sales_invite_codes "
-                    "ORDER BY created_at DESC LIMIT 20").fetchall():
-                lines.append("%s %s · %d/%s" % (
-                    "✅" if row["enabled"] else "⛔", row["code"],
-                    row["used_count"], row["max_uses"] or "∞"))
-                rows.append([
-                    btn(("⛔ " if row["enabled"] else "✅ ") +
-                        row["code"],
-                        "ds:adm:inv:%s:tog" % row["id"]),
-                    btn("🗑", "ds:adm:inv:%s:del" % row["id"])])
-            rows.append([btn("➕ کد دعوت جدید", "ds:adm:invnew")])
         elif section == "wallet":
             total = conn.execute(
                 "SELECT COALESCE(SUM(balance),0) AS s FROM "
@@ -4683,27 +4741,6 @@ class DnsSalesBot:
             rows.append([btn("➕ افزودن کانال",
                              "ds:adm:set:join_add"),
                          btn("🧪 تست کانال‌ها", "ds:adm:jointest")])
-        elif section == "texts":
-            lines.append("🖼 بنر و متن‌ها")
-            lines.append("پشتیبانی: %s · بنر شروع: %s" % (
-                settings.get("support") or "—",
-                settings.get("banner") or "—"))
-            category = ""
-            for key, (cat, label, _d) in TEXT_CATALOG.items():
-                if cat != category:
-                    category = cat
-                    lines.append("— " + cat)
-                field = key if key in (
-                    "welcome", "rules", "faq", "support_text",
-                    "pause_message", "delivery_footer") \
-                    else "text_" + key
-                rows.append([
-                    btn("✏️ " + label, "ds:adm:set:" + field),
-                    btn("👁", "ds:adm:textview:" + key),
-                    btn("↩️", "ds:adm:textreset:" + key)])
-            rows.append([
-                btn("💬 آیدی پشتیبانی", "ds:adm:set:support"),
-                btn("🖼 بنر شروع", "ds:adm:set:banner")])
         elif section == "bcast":
             lines.append("📣 پیام همگانی")
             rows.append([btn("👥 خریدارهای اشتراک",
@@ -4795,17 +4832,43 @@ class DnsSalesBot:
             self.show_admin(conn, settings, token, chat_id, lang,
                             message_id, intro=intro)
             return
-        rows.append(self._sec_back())
+        rows.append(self._sec_back(section))
         self.present(token, chat_id, esc("\n".join(lines)[:3900]),
                      kb(*rows), message_id)
+
+    FIELD_SECTIONS = {
+        "trial_days": "sales", "panel_trial_days": "sales",
+        "panel_trial_max_users": "sales", "pending_limit": "sales",
+        "reminder_days": "sales", "miniapp_button_text": "sales",
+        "card_number": "pay", "card_holder": "pay",
+        "min_charge": "pay", "max_charge": "pay",
+        "charge_amounts": "pay", "card_auto_minutes": "pay",
+        "card_cashback": "pay", "payg_display": "panel",
+        "payg_fixed": "panel", "payg_user": "panel",
+        "payg_min": "panel", "panel_cap": "panel",
+        "cap_alert": "panel", "panel_min_balance": "panel",
+        "renew_cashback": "shop", "wholesale_min": "shop",
+        "campaign_percent": "discount", "campaign_days": "discount",
+        "campaign_title": "discount", "first_buy": "discount",
+        "referral_percent": "referral", "wallet_user": "wallet",
+        "search_user": "users", "search_order": "users",
+        "bulk_charge": "users", "bulk_extend": "users",
+        "dept_add": "support", "edu_add": "education",
+        "report_group": "channel", "antispam_max": "features",
+        "reaction_set": "features", "stats_date": "stats",
+        "join_add": "join", "admin_add": "admins",
+        "donate_url": "donate", "panel_wallet_amount": "panels",
+    }
 
     def _adm_prompt(self, conn, token, chat_id, user_id, field,
                     label, data=None, message_id=None):
         payload = dict(data or {}, field=field)
         self.set_session(conn, user_id, "adm_input", payload)
         conn.commit()
+        section = self.FIELD_SECTIONS.get(field)
+        back = ("ds:adm:sec:" + section) if section else "ds:adm"
         self.present(token, chat_id, esc(label),
-                     kb([btn("✖️ لغو", "ds:adm")]), message_id)
+                     kb([btn("✖️ لغو", back)]), message_id)
 
     def show_admin_user(self, conn, settings, token, chat_id, lang,
                         target_id, message_id=None, intro=""):
@@ -4901,115 +4964,11 @@ class DnsSalesBot:
                                     lang, parts[3], message_id)
             return
 
-        if sub == "layout" and len(parts) > 5:
-            kind, key, act = parts[3], parts[4], parts[5]
-            allowed = MENU_ITEMS if kind == "menu" else \
-                PROFILE_FIELDS if kind == "profile" else ()
-            if key not in allowed:
-                done("appearance", "مورد چیدمان شناخته‌شده نیست.")
-                return
-            config_key = kind + "_layout"
-            layout = dict(cfg.get(config_key) or {})
-            order = list(layout.get("order") or allowed)
-            hidden = list(layout.get("hidden") or [])
-            if act == "tog":
-                if key in hidden:
-                    hidden.remove(key)
-                else:
-                    hidden.append(key)
-            elif act in ("up", "down"):
-                idx = order.index(key)
-                swap = idx - 1 if act == "up" else idx + 1
-                if 0 <= swap < len(order):
-                    order[idx], order[swap] = order[swap], order[idx]
-            layout["order"], layout["hidden"] = order, hidden
-            update_bot_config(conn, self.scope,
-                              {config_key: layout},
-                              now=self.app.now())
-            self._log(conn, user_id, "layout:" + kind, key)
-            done("appearance", "✅ چیدمان ذخیره شد.")
-            return
-        if sub == "menucols":
-            layout = dict(cfg.get("menu_layout") or {})
-            layout["columns"] = int(layout.get("columns") or 2) % 3 + 1
-            update_bot_config(conn, self.scope,
-                              {"menu_layout": layout},
-                              now=self.app.now())
-            done("appearance", "✅ تعداد ستون منو ذخیره شد.")
-            return
-        if sub == "style" and len(parts) > 3:
-            appearance = dict(cfg.get("appearance") or {})
-            appearance["button_style"] = parts[3]
-            update_bot_config(conn, self.scope,
-                              {"appearance": appearance},
-                              now=self.app.now())
-            done("appearance", "✅ رنگ دکمه ذخیره شد.")
-            return
-        if sub in ("trust", "misc") and len(parts) > 3:
-            config_key = "trust_channel" if sub == "trust" else "misc"
-            values = dict(cfg.get(config_key) or {})
-            field = {"tog": "enabled", "post": "post_purchases",
-                     "button": "show_button"}.get(parts[3], parts[3])
-            if field not in ("enabled", "post_purchases",
-                             "show_button", "receipt_to_topic",
-                             "get_link_button", "show_errors"):
-                done("appearance", "تنظیم شناخته‌شده نیست.")
-                return
-            values[field] = not values.get(
-                field, field in ("post_purchases", "show_button",
-                                 "get_link_button"))
-            update_bot_config(conn, self.scope,
-                              {config_key: values},
-                              now=self.app.now())
-            done("appearance", "✅ ذخیره شد.")
-            return
-        if sub == "errors":
-            if not (cfg.get("misc") or {}).get("show_errors"):
-                done("appearance",
-                     "مشاهده خطاها خاموش است؛ اول روشنش کنید.")
-                return
-            rows_data = conn.execute(
-                "SELECT * FROM sales_admin_log WHERE scope=? AND "
-                "(action LIKE '%error%' OR action LIKE '%fail%') "
-                "ORDER BY created_at DESC LIMIT 10",
-                (self.scope,)).fetchall()
-            lines = ["🧾 خطاهای اخیر"] + [
-                "%s · %s · %s" % (master.fmt_ts(r["created_at"]),
-                                  r["action"], r["detail"])
-                for r in rows_data] or ["🧾 خطای ثبت‌شده‌ای نیست."]
-            self.present(token, chat_id, esc("\n".join(lines)),
-                         kb([btn("⬅️ ظاهر و چیدمان",
-                                 "ds:adm:sec:appearance")]),
-                         message_id)
-            return
-        if sub in ("textview", "textreset") and len(parts) > 3:
-            key = parts[3]
-            if key not in TEXT_CATALOG:
-                done("texts", "متن شناخته‌شده نیست.")
-                return
-            if sub == "textview":
-                self.present(
-                    token, chat_id,
-                    esc("👁 %s\n\n%s" % (
-                        TEXT_CATALOG[key][1],
-                        custom_text(settings, key)[:3500])),
-                    kb([btn("⬅️ متن‌ها", "ds:adm:sec:texts")]),
-                    message_id)
-                return
-            if key in ("welcome", "rules", "faq"):
-                self._save_seller(conn, key, "")
-            elif key in ("support_text", "pause_message",
-                         "delivery_footer"):
-                update_bot_config(conn, self.scope, {key: ""},
-                                  now=self.app.now())
-            else:
-                texts = dict(cfg.get("custom_texts") or {})
-                texts.pop(key, None)
-                update_bot_config(conn, self.scope,
-                                  {"custom_texts": texts},
-                                  now=self.app.now())
-            self._log(conn, user_id, "text_reset", key)
-            done("texts", "↩️ متن به پیش‌فرض برگشت.")
+        if sub in ("layout", "menucols", "style", "trust",
+                   "misc", "errors", "textview", "textreset",
+                   "inv", "invnew"):
+            done("shop", "این تنظیم در پنل تحت وب ربات ← محتوا "
+                         "است؛ کد دعوت هم حذف شده است.")
             return
         if sub == "panelres" and len(parts) > 3:
             if self.scope != MAIN:
@@ -5027,7 +4986,8 @@ class DnsSalesBot:
             lines = [
                 "👑 نماینده %s" % reseller["username"],
                 "وضعیت: %s" % ("فعال" if reseller["enabled"]
-                                else "غیرفعال"),
+                                else "موقت غیرفعال — کاربرانش "
+                                     "از نود حذف شده‌اند"),
                 "حالت سرور: %s" % (
                     "نودهای مستر" if reseller["node_mode"]
                     == "master" else "نود خودش"),
@@ -5038,6 +4998,10 @@ class DnsSalesBot:
                 "کاربران: %d" % users,
             ]
             rows = [
+                [btn("⛔ غیرفعال‌کردن موقت پنل"
+                     if reseller["enabled"] else
+                     "✅ فعال‌کردن دوباره پنل",
+                     "ds:adm:paneltoggle:" + reseller["id"])],
                 [btn("🖥 تغییر حالت سرور",
                      "ds:adm:panelmode:" + reseller["id"])],
                 [btn("👛 شارژ دستی کیف پول پنل",
@@ -5047,6 +5011,30 @@ class DnsSalesBot:
             ]
             self.present(token, chat_id, esc("\n".join(lines)),
                          kb(*rows), message_id)
+            return
+        if sub == "paneltoggle" and len(parts) > 3:
+            if self.scope != MAIN:
+                done("panels", "این بخش فقط در ربات اصلی است.")
+                return
+            reseller = master.get_reseller(conn, parts[3])
+            if reseller is None:
+                done("panels", "نماینده پیدا نشد.")
+                return
+            enabled = 0 if reseller["enabled"] else 1
+            conn.execute(
+                "UPDATE resellers SET enabled=?,updated_at=? "
+                "WHERE id=?",
+                (enabled, self.app.now(), reseller["id"]))
+            master._bump_all_gateway_configs(conn, self.app.now())
+            self._log(conn, user_id,
+                      "reseller_enable" if enabled
+                      else "reseller_disable",
+                      reseller["username"])
+            conn.commit()
+            self.admin_callback(
+                conn, self._fresh(conn), token, chat_id, lang,
+                user, ["ds", "adm", "panelres", reseller["id"]],
+                message_id)
             return
         if sub == "panelmode" and len(parts) > 3:
             if self.scope != MAIN:
@@ -5128,11 +5116,6 @@ class DnsSalesBot:
                 cur = settings.get(key)
                 self._save_seller(conn, key, 0 if cur else 1)
                 section = "sales"
-            elif key == "panel_invite" and self.scope == MAIN:
-                cur = settings.get("panel_invite_required")
-                self._save_seller(conn, "panel_invite_required",
-                                  0 if cur else 1)
-                section = "panel"
             elif key == "panel_default_node" \
                     and self.scope == MAIN:
                 cur = settings.get("panel_default_node_mode")
@@ -5152,7 +5135,7 @@ class DnsSalesBot:
                 "trial_days": "روز تست رایگان اشتراک را بفرستید (۰=خاموش):",
                 "panel_trial_days": "روز تست رایگان پنل را بفرستید (۰=خاموش):",
                 "panel_trial_max_users": "سقف کاربر تست پنل را بفرستید:",
-                "pending_limit": "سقف سفارش در انتظار هر خریدار (۰=نامحدود):",
+                "pending_limit": "هر خریدار حداکثر چند سفارش پرداخت‌نشده/در انتظار تأیید داشته باشد؟ (۰=نامحدود):",
                 "reminder_days": "روزهای یادآوری انقضا را با ویرگول بفرستید، مثل 3,1:",
                 "card_number": "شماره کارت ۱۶ رقمی را بفرستید:",
                 "card_holder": "نام صاحب کارت را بفرستید:",
@@ -5181,7 +5164,8 @@ class DnsSalesBot:
                 "antispam_max": "سقف پیام در دقیقه (۰=خاموش):",
                 "reaction_set": "ری‌اکشن بخشی را بفرستید، مثل: start ❤️ یا buy 🔥",
                 "stats_date": "تاریخ آمار را بفرستید، مثل 2026-12-23:",
-                "cap_alert": "هشدار نزدیک‌شدن به سقف فروش پنل از چند درصد؟ (۰=فقط وقتی پر شد)",
+                "cap_alert": "وقتی چند جای خالی برای پنل تازه ماند هشدار بدهم؟ (۰=فقط وقتی سقف پر شد):",
+                "panel_min_balance": "حداقل موجودی کیف پول ربات برای ساخت پنل (تومان؛ از کیف پول ربات کم و به کیف پول پنل اضافه می‌شود):",
                 "campaign_percent": "درصد کمپین تخفیف:",
                 "campaign_days": "کمپین چند روز از الان فعال باشد؟",
                 "campaign_title": "عنوان کمپین را بفرستید:",
@@ -5192,27 +5176,9 @@ class DnsSalesBot:
                 "search_order": "کد سفارش، آیدی یا یوزرنیم خریدار را بفرستید:",
                 "join_add": "آیدی کانال را بفرستید، مثل @mychannel:",
                 "admin_add": "آیدی عددی ادمین جدید را بفرستید:",
-                "welcome": "متن خوش‌آمد را بفرستید (خالی=پیش‌فرض، برای پاک‌کردن «-»):",
-                "rules": "متن قوانین را بفرستید (برای پیش‌فرض «-»):",
-                "faq": "متن سؤالات متداول را بفرستید (برای پیش‌فرض «-»):",
-                "support": "آیدی پشتیبانی را بفرستید:",
-                "support_text": "متن راهنمای پشتیبانی را بفرستید (برای پاک‌کردن «-»):",
-                "banner": "لینک https عکس بنر شروع را بفرستید (برای حذف «-»):",
-                "pause_message": "متن توقف فروش را بفرستید (برای پاک‌کردن «-»):",
-                "delivery_footer": "متن پایان پیام تحویل را بفرستید (برای پاک‌کردن «-»):",
                 "miniapp_button_text": "متن دکمه مینی‌اپ را بفرستید:",
                 "donate_url": "لینک حمایت مالی را بفرستید (برای حذف «-»):",
-                "accent_color": "رنگ اصلی را مثل #00e5ff بفرستید:",
-                "logo_url": "لینک https لوگوی ربات (حذف «-»):",
-                "panel_logo_url": "لینک https لوگوی پنل/مینی‌اپ (حذف «-»):",
-                "trust_chat": "آیدی کانال اعتماد را مثل @channel بفرستید (حذف «-»):",
             }
-            for _key, _label in BANNER_LABELS.items():
-                labels["banner_" + _key] = (
-                    "لینک https بنر بخش %s (حذف «-»):" % _label)
-            for _key, (_cat, _label, _d) in TEXT_CATALOG.items():
-                labels["text_" + _key] = (
-                    "متن «%s» را بفرستید (پیش‌فرض «-»):" % _label)
             if field.startswith("panel_") and self.scope != MAIN:
                 done(None, "این تنظیم فقط در ربات اصلی است.")
                 return
@@ -5336,31 +5302,6 @@ class DnsSalesBot:
             self._log(conn, user_id, "campaign_toggle")
             done("discount", "✅ کمپین %s شد." % (
                 "روشن" if camp["enabled"] else "خاموش"))
-            return
-        if sub == "inv" and len(parts) > 4 and self.scope == MAIN:
-            row = conn.execute(
-                "SELECT * FROM sales_invite_codes WHERE id=?",
-                (parts[3],)).fetchone()
-            if row is None:
-                done("invite", "کد دعوت پیدا نشد.")
-                return
-            if parts[4] == "tog":
-                conn.execute(
-                    "UPDATE sales_invite_codes SET "
-                    "enabled=1-enabled WHERE id=?", (row["id"],))
-            elif parts[4] == "del":
-                conn.execute(
-                    "DELETE FROM sales_invite_codes WHERE id=?",
-                    (row["id"],))
-            self._log(conn, user_id, "invite:" + parts[4],
-                      row["code"])
-            done("invite", "✅ ذخیره شد.")
-            return
-        if sub == "invnew" and self.scope == MAIN:
-            self._adm_prompt(conn, token, chat_id, user_id,
-                             "invite_code",
-                             "کد دعوت نماینده را بفرستید:",
-                             message_id=message_id)
             return
         if sub == "join" and len(parts) > 4 and parts[4] == "del":
             channels = list(cfg.get("join_channels") or [])
@@ -5830,28 +5771,6 @@ class DnsSalesBot:
             self._log(conn, user_id, "discount_create",
                       data["code"])
             return finish("discount", "✅ کد تخفیف ساخته شد.")
-        if field == "invite_code":
-            code = re.sub(r"[^A-Za-z0-9_-]", "", text).upper()
-            if not code or self.scope != MAIN:
-                return fail("کد دعوت نامعتبر است:")
-            self._adm_prompt(conn, token, chat_id, user_id,
-                             "invite_max",
-                             "سقف استفاده کد %s (۰=نامحدود):"
-                             % code, {"code": code})
-            return True
-        if field == "invite_max":
-            max_uses = num()
-            if max_uses is None or max_uses < 0:
-                return fail("عدد درست بفرستید:")
-            conn.execute(
-                "INSERT INTO sales_invite_codes(id,code,max_uses,"
-                "used_count,enabled,created_at) VALUES(?,?,?,0,1,?) "
-                "ON CONFLICT(code) DO UPDATE SET "
-                "max_uses=excluded.max_uses,enabled=1",
-                (uuid.uuid4().hex, data["code"], max_uses,
-                 self.app.now()))
-            self._log(conn, user_id, "invite_create", data["code"])
-            return finish("invite", "✅ کد دعوت ساخته شد.")
         if field == "offer_new_title":
             if not text:
                 return fail("عنوان پلن را بفرستید:")
@@ -6156,6 +6075,8 @@ class DnsSalesBot:
             "panel_qty_disc": ("panel_qty_discount", 0, 100,
                                "panel"),
             "panel_cap": ("panel_sales_cap", 0, 1000000, "panel"),
+            "panel_min_balance": ("panel_min_balance", 0,
+                                  10 ** 12, "panel"),
             "referral_percent": ("referral_percent", 0, 100,
                                  "referral"),
         }
@@ -6177,7 +6098,7 @@ class DnsSalesBot:
             "min_charge": (100, 10 ** 9, "pay"),
             "max_charge": (100, 10 ** 10, "pay"),
             "first_buy_percent": (0, 100, "discount"),
-            "cap_alert_percent": (0, 100, "panel"),
+            "cap_alert_remaining": (0, 1000000, "panel"),
             "renew_cashback_percent": (0, 100, "shop"),
             "card_cashback_percent": (0, 100, "pay"),
             "wholesale_min_amount": (0, 10 ** 12, "shop"),
@@ -6185,7 +6106,7 @@ class DnsSalesBot:
             "antispam_max": (0, 1000, "features"),
         }
         field_alias = {"first_buy": "first_buy_percent",
-                       "cap_alert": "cap_alert_percent",
+                       "cap_alert": "cap_alert_remaining",
                        "renew_cashback": "renew_cashback_percent",
                        "card_cashback": "card_cashback_percent",
                        "wholesale_min": "wholesale_min_amount"}
@@ -6288,18 +6209,10 @@ class DnsSalesBot:
             return finish("admins", "✅ ادمین اضافه شد.")
         text_fields = {
             "card_holder": ("card_holder", "pay", 80),
-            "welcome": ("welcome", "texts", 2000),
-            "rules": ("rules", "texts", 8000),
-            "faq": ("faq", "texts", 8000),
-            "support": ("support", "texts", 120),
-            "banner": ("banner", "texts", 500),
         }
         if field in text_fields:
             key, section, limit = text_fields[field]
             value = "" if text == "-" else text[:limit]
-            if field == "banner" and value and \
-                    not value.startswith("https://"):
-                return fail("لینک بنر باید با https:// شروع شود:")
             self._save_seller(conn, key, value)
             self._log(conn, user_id, "set:" + field)
             return finish(section, "✅ ذخیره شد.")
@@ -6338,75 +6251,12 @@ class DnsSalesBot:
                       value)
             return finish("sales", "✅ ذخیره شد.")
         if field in ("support_text", "pause_message",
-                     "delivery_footer"):
-            value = "" if text == "-" else text[:2000]
-            update_bot_config(conn, self.scope, {field: value},
-                              now=self.app.now())
-            self._log(conn, user_id, "set:" + field)
-            return finish("texts", "✅ ذخیره شد.")
-        if field.startswith("text_") and \
-                field[5:] in TEXT_CATALOG:
-            key = field[5:]
-            texts = dict(cfg.get("custom_texts") or {})
-            if text == "-":
-                texts.pop(key, None)
-            else:
-                texts[key] = text[:8000]
-            update_bot_config(conn, self.scope,
-                              {"custom_texts": texts},
-                              now=self.app.now())
-            self._log(conn, user_id, "set:" + field)
-            return finish("texts", "✅ متن ذخیره شد.")
-        if field.startswith("banner_") and \
-                field[7:] in BANNER_SECTIONS:
-            value = "" if text == "-" else text[:500]
-            if value and not value.startswith("https://"):
-                return fail("لینک بنر باید https باشد:")
-            banners = dict(cfg.get("section_banners") or {})
-            if value:
-                banners[field[7:]] = value
-            else:
-                banners.pop(field[7:], None)
-            update_bot_config(conn, self.scope,
-                              {"section_banners": banners},
-                              now=self.app.now())
-            self._log(conn, user_id, "set:" + field)
-            return finish("appearance", "✅ بنر ذخیره شد.")
-        if field in ("accent_color", "logo_url",
-                     "panel_logo_url"):
-            appearance = dict(cfg.get("appearance") or {})
-            value = "" if text == "-" else text.strip()[:500]
-            if field == "accent_color" and not re.fullmatch(
-                    r"#[0-9a-fA-F]{6}", value):
-                return fail("رنگ را مثل #00e5ff بفرستید:")
-            if field != "accent_color" and value and \
-                    not value.startswith("https://"):
-                return fail("لینک لوگو باید https باشد:")
-            appearance[field] = value or (
-                "#00e5ff" if field == "accent_color" else "")
-            update_bot_config(conn, self.scope,
-                              {"appearance": appearance},
-                              now=self.app.now())
-            self._log(conn, user_id, "set:" + field)
-            return finish("appearance", "✅ ذخیره شد.")
-        if field == "trust_chat":
-            if text == "-":
-                trust = {"enabled": False, "chat": "",
-                         "link": "", "title": "کانال اعتماد خرید",
-                         "post_purchases": True,
-                         "show_button": True}
-            else:
-                cleaned = _clean_join_channel({"chat": text})
-                if cleaned is None:
-                    return fail("آیدی کانال درست نیست:")
-                trust = dict(cfg.get("trust_channel") or {})
-                trust.update(cleaned)
-                trust["enabled"] = True
-            update_bot_config(conn, self.scope,
-                              {"trust_channel": trust},
-                              now=self.app.now())
-            self._log(conn, user_id, "set:trust_chat")
-            return finish("appearance", "✅ کانال اعتماد ذخیره شد.")
+                     "delivery_footer", "welcome", "rules", "faq",
+                     "support", "banner", "accent_color",
+                     "logo_url", "panel_logo_url", "trust_chat") \
+                or field.startswith(("text_", "banner_")):
+            return finish("shop", "این تنظیم در پنل تحت وب ربات "
+                                  "← محتوا است.")
         return finish(None, "این ورودی شناخته‌شده نیست.")
 
     def _download_telegram_file(self, token, file_id):
@@ -6445,7 +6295,8 @@ class DnsSalesBot:
                          esc("سفارش در انتظاری نیست."
                              if lang == "fa" else
                              "No pending orders."),
-                         kb([btn(tr(lang, "back"), "ds:adm")]),
+                         kb([btn(tr(lang, "back"),
+                                 "ds:adm:sec:finance")]),
                          message_id)
             return
         lines, rows = [], []
@@ -6459,7 +6310,8 @@ class DnsSalesBot:
                     "ds:adm:ok:" + order["id"]),
                 btn("❌ " + order_code(order["id"]),
                     "ds:adm:no:" + order["id"])])
-        rows.append([btn(tr(lang, "back"), "ds:adm")])
+        rows.append([btn(tr(lang, "back"),
+                         "ds:adm:sec:finance")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
 
@@ -6855,27 +6707,11 @@ class DnsSalesBot:
                 conn, settings, token, chat_id, lang, user, message,
                 data)
         if state == "awaiting_invite":
-            offer = get_offer(conn, data.get("offer_id", ""))
-            invite = find_invite_code(conn, text)
-            if data.get("payg"):
-                if invite is None:
-                    self.send(token, chat_id, esc(
-                        "کد دعوت معتبر نیست."))
-                    return True
-                self.start_panel_create(
-                    conn, settings, token, chat_id, lang, user,
-                    invite_code=invite["code"])
-                return True
-            if offer is None or invite is None or \
-                    not offer_sellable(conn, self.scope, offer):
-                self.send(token, chat_id, esc(
-                    "کد دعوت معتبر نیست." if lang == "fa"
-                    else "Invalid invite code."))
-                return True
-            self.show_payment(
-                conn, settings, token, chat_id, lang, offer,
-                message_id=None, user_id=user_id,
-                invite_code=invite["code"])
+            # Invite codes were removed; old sessions just reset.
+            self.clear_session(conn, user.get("id"))
+            conn.commit()
+            self.show_menu(conn, settings, token, chat_id, lang,
+                           user.get("id"))
             return True
         if state == "awaiting_broadcast" and \
                 self.is_admin(settings, user_id, conn):
@@ -8005,30 +7841,31 @@ def process_daily_report(app, conn, transport=None):
 
 
 def check_panel_cap_alert(app, conn, transport=None):
-    """Warn main admins once when panel sales near/reach the cap."""
-    cap = master.get_int_setting(
-        conn, "dns_sales_panel_sales_cap", 0, 0, 1000000)
-    if cap <= 0:
+    """Warn main admins once when few panel slots remain / full.
+
+    Plain counts, no percent: the admin sets how many remaining
+    slots trigger the warning (0 = only when full)."""
+    count, cap, remaining = panel_cap_state(conn)
+    if not cap:
         return 0
-    count = conn.execute(
-        "SELECT COUNT(*) AS c FROM resellers WHERE enabled=1"
-    ).fetchone()["c"]
     settings = main_settings(app, conn)
-    percent = int((settings.get("config") or {}).get(
-        "cap_alert_percent", 90))
-    threshold = cap if percent <= 0 else max(
-        1, (cap * percent + 99) // 100)
-    if count < threshold:
+    warn_at = int((settings.get("config") or {}).get(
+        "cap_alert_remaining", 5))
+    if remaining > warn_at:
         return 0
-    key = "%d:%d:%d" % (cap, threshold, count >= cap)
+    key = "%d:%d:%d" % (cap, warn_at, remaining)
     if master.get_setting(conn, "dns_sales_cap_alert_key", "") == key:
         return 0
     if not settings.get("token"):
         return 0
     bot = DnsSalesBot(app, MAIN, transport=transport
                       or app.telegram_transport())
-    text = ("🚧 سقف فروش پنل %s: %d از %d نماینده فعال." % (
-        "تکمیل شد" if count >= cap else "نزدیک است", count, cap))
+    if remaining == 0:
+        text = ("🚧 سقف فروش پنل پر شد: %d پنل فعال از سقف %d؛ "
+                "پنل تازه ساخته نمی‌شود." % (count, cap))
+    else:
+        text = ("🚧 فقط %d جای خالی برای پنل تازه مانده است "
+                "(%d پنل فعال از سقف %d)." % (remaining, count, cap))
     sent = bot.notify_admins(conn, settings, settings["token"],
                              esc(text))
     if sent:
@@ -8058,6 +7895,34 @@ def process_scheduled_broadcasts(app, conn, transport=None):
 
 
 # ---------------------------------------------------------------------------
+def handle_banner_image(app, req, conn, scope, section):
+    """Public uploaded-banner image (banners are public by design)."""
+    if section not in BANNER_SECTIONS and section != "logo":
+        return master.json_respond(req, 404, {"status": "not_found"})
+    if scope != MAIN and master.get_reseller(conn, scope) is None:
+        return master.json_respond(req, 404, {"status": "not_found"})
+    settings = settings_for(app, conn, scope)
+    if section == "logo":
+        cfg = settings.get("config") or {}
+        value = (cfg.get("appearance") or {}).get("logo_url") or ""
+    else:
+        value = section_banner(settings, section)
+    match = re.fullmatch(
+        r"data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)",
+        value or "")
+    if not match:
+        return master.json_respond(req, 404, {"status": "not_found"})
+    import base64 as _b64
+    try:
+        raw = _b64.b64decode(match.group(2), validate=True)
+    except Exception:
+        return master.json_respond(req, 404, {"status": "not_found"})
+    return master.respond(
+        req, 200, raw,
+        content_type="image/" + match.group(1),
+        extra_headers=[("Cache-Control", "public, max-age=86400")])
+
+
 # bot-settings backup / restore (no token, no gateway secrets)
 # ---------------------------------------------------------------------------
 
@@ -8095,14 +7960,11 @@ def export_bot_settings(app, conn, scope):
             key: settings.get(key) for key in (
                 "sell_mode", "pause_panel", "panel_trial_days",
                 "panel_trial_max_users", "panel_sales_cap",
-                "panel_invite_required",
+                "panel_min_balance",
                 "panel_price_per_user_month", "panel_discount_3m",
                 "panel_discount_6m", "panel_discount_12m",
                 "panel_qty_threshold", "panel_qty_discount",
                 "payg")}
-        payload["invite_codes"] = [dict(r) for r in conn.execute(
-            "SELECT code,max_uses,enabled FROM sales_invite_codes"
-        ).fetchall()]
     return payload
 
 
@@ -8141,7 +8003,7 @@ def import_bot_settings(app, conn, scope, payload):
             "panel_trial_days": "panel_trial_days",
             "panel_trial_max_users": "panel_trial_max_users",
             "panel_sales_cap": "panel_sales_cap",
-            "panel_invite_required": "panel_invite_required",
+            "panel_min_balance": "panel_min_balance",
             "panel_price_per_user_month":
                 "panel_price_per_user_month",
             "panel_discount_3m": "panel_discount_3m",
@@ -8256,20 +8118,6 @@ def import_bot_settings(app, conn, scope, payload):
                 "telegram_user_id,added_by,created_at) "
                 "VALUES(?,?,'restore',?)",
                 (scope, admin_id, app.now()))
-    if scope == MAIN and isinstance(
-            payload.get("invite_codes"), list):
-        conn.execute("DELETE FROM sales_invite_codes")
-        for row in payload["invite_codes"]:
-            if isinstance(row, dict) and row.get("code"):
-                conn.execute(
-                    "INSERT OR IGNORE INTO sales_invite_codes(id,"
-                    "code,max_uses,used_count,enabled,created_at) "
-                    "VALUES(?,?,?,0,?,?)",
-                    (uuid.uuid4().hex,
-                     re.sub(r"[^A-Za-z0-9_-]", "",
-                            str(row["code"])).upper(),
-                     max(0, int(row.get("max_uses") or 0)),
-                     1 if row.get("enabled", 1) else 0, app.now()))
     return "%d پلن و %d کد تخفیف" % (offer_count, discount_count)
 
 
@@ -9852,45 +9700,12 @@ def handle_wallet_adjust(app, conn, owner, form):
     return True
 
 
-def _invite_codes_html(conn, lang, csrf):
-    en = lang == "en"
-    rows = conn.execute(
-        "SELECT * FROM sales_invite_codes ORDER BY created_at DESC"
-    ).fetchall()
-    items = "".join(
-        '<tr><td><b class="mono">%s</b></td><td>%d/%s</td></tr>'
-        % (esc(r["code"]), r["used_count"],
-           r["max_uses"] or "∞") for r in rows)
-    table = ('<div class="table-wrap"><table class="responsive">'
-             '<tbody>%s</tbody></table></div>' % items) if items \
-        else '<div class="empty">%s</div>' % (
-            "No invite code yet." if en
-            else "هنوز کد دعوتی نیست.")
-    return ('<div class="card"><h2>%s</h2>%s'
-            '<form method="post" action="/admin/sales">%s'
-            '<input type="hidden" name="invite_form" value="1">'
-            '<div class="grid2"><div><label>%s</label>'
-            '<input type="text" name="invite_code" dir="ltr">'
-            '</div><div><label>%s</label>'
-            '<input type="number" name="invite_max_uses" min="0" '
-            'dir="ltr" value="0"></div></div>'
-            '<div class="form-foot"><button class="btn" '
-            'type="submit">%s</button></div></form></div>'
-            % ("Reseller invite codes" if en
-               else "کدهای دعوت نماینده", table,
-               master.csrf_field(csrf),
-               "Code" if en else "کد",
-               "Max uses (0=unlimited)" if en
-               else "سقف استفاده (۰=نامحدود)",
-               "Add" if en else "افزودن"))
-
-
 SALES_TABS_MAIN = (
     ("readiness", "آمادگی فروش", "Sales readiness"),
     ("sales", "فروش و حالت فروش", "Sales & sell mode"),
     ("pay", "روش‌های پرداخت و درگاه‌ها", "Payment & gateways"),
     ("plans", "پلن‌ها و قیمت‌ها", "Plans & prices"),
-    ("panel", "پنل نمایندگی و کد دعوت", "Reseller panel & invites"),
+    ("panel", "پنل نمایندگی", "Reseller panel"),
     ("wallet", "کیف پول", "Wallet"),
     ("discount", "تخفیف، کمپین و کمیسیون",
      "Discount, campaign & commission"),
@@ -10039,21 +9854,6 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         conn.commit()
         return back("bcast", note="پیام همگانی به %d نفر ارسال شد."
                     % sent)
-    if form.get("invite_form") and scope == MAIN:
-        code = re.sub(r"[^A-Za-z0-9_-]", "",
-                      form.get("invite_code") or "").upper()
-        if code:
-            conn.execute(
-                "INSERT INTO sales_invite_codes(id,code,max_uses,"
-                "used_count,enabled,created_at) VALUES(?,?,?,0,1,?) "
-                "ON CONFLICT(code) DO UPDATE SET "
-                "max_uses=excluded.max_uses,enabled=1",
-                (uuid.uuid4().hex, code,
-                 _fint(form, "invite_max_uses"), app.now()))
-            log_admin(conn, scope, actor, "invite_create", code,
-                      now=app.now())
-            conn.commit()
-        return back("panel")
     if form.get("gateways_form") and not section:
         section = "pay"
         form = dict(form, pay_card="1" if cfg.get("pay_card")
@@ -10234,16 +10034,16 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                 _fint(form, field, 1 if key == "payg_min_charge"
                       else 0, 1 if key == "payg_min_charge" else 0,
                       hi))
-        bot._save_seller(conn, "panel_invite_required",
-                         1 if form.get("panel_invite_required")
-                         else 0)
+        bot._save_seller(
+            conn, "panel_min_balance",
+            _fint(form, "panel_min_balance", 0, 0, 10 ** 12))
         bot._save_seller(
             conn, "panel_default_node_mode",
             "master" if form.get("panel_default_node_mode")
             == "master" else "own")
         update_bot_config(conn, scope, {
-            "cap_alert_percent": _fint(
-                form, "cap_alert_percent", 90, 0, 100)},
+            "cap_alert_remaining": _fint(
+                form, "cap_alert_remaining", 5, 0, 1000000)},
             now=app.now())
         log_admin(conn, scope, actor, "panel_settings",
                   now=app.now())
@@ -10298,13 +10098,16 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                       now=app.now())
             conn.commit()
             return back("texts", note="متن به پیش‌فرض برگشت.")
-        banner = (form.get("banner") or "").strip()[:500]
-        if banner and not banner.startswith("https://"):
-            return back("texts",
-                        err="لینک بنر باید با https:// شروع شود.")
+        banner_data = (form.get("banner_data") or "").strip()
+        if banner_data and not validate_image_data(banner_data):
+            return back("texts", err="عکس بنر معتبر نیست؛ "
+                        "PNG/JPEG/WebP تا ۶۰۰ کیلوبایت انتخاب کنید.")
+        if form.get("banner_remove"):
+            bot._save_seller(conn, "banner", "")
+        elif banner_data:
+            bot._save_seller(conn, "banner", banner_data)
         for key, limit in (("welcome", 2000), ("rules", 8000),
-                           ("faq", 8000), ("support", 120),
-                           ("banner", 500)):
+                           ("faq", 8000), ("support", 120)):
             value = form.get("text_" + key)
             if value is None:
                 value = form.get(key) or ""
@@ -10353,19 +10156,34 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             return {"order": order, "hidden": hidden}
         menu = layout("menu", MENU_ITEMS)
         menu["columns"] = _fint(form, "menu_columns", 2, 1, 3)
+        old_banners = cfg.get("section_banners") or {}
         banners = {}
         for key in BANNER_SECTIONS:
-            value = (form.get("banner_" + key) or "").strip()[:500]
-            if value and not value.startswith("https://"):
-                return back("appearance",
-                            err="لینک بنرها باید https باشد.")
+            data = (form.get("banner_data_" + key) or "").strip()
+            if data and not validate_image_data(data):
+                return back("appearance", err="عکس بنر %s معتبر "
+                            "نیست؛ PNG/JPEG/WebP تا ۶۰۰ کیلوبایت "
+                            "انتخاب کنید." % BANNER_LABELS[key])
+            if form.get("banner_remove_" + key):
+                continue
+            value = data or old_banners.get(key) or ""
             if value:
                 banners[key] = value
+        old_appearance = cfg.get("appearance") or {}
+        logos = {}
         for key in ("logo_url", "panel_logo_url"):
-            value = (form.get(key) or "").strip()
-            if value and not value.startswith("https://"):
-                return back("appearance",
-                            err="لینک لوگو باید https باشد.")
+            data = (form.get(key + "_data") or "").strip()
+            if data and not validate_image_data(data):
+                return back("appearance", err="عکس لوگو معتبر "
+                            "نیست؛ PNG/JPEG/WebP تا ۶۰۰ کیلوبایت "
+                            "انتخاب کنید.")
+            logos[key] = "" if form.get(key + "_remove") else \
+                (data or old_appearance.get(key) or "")
+        button_styles = {
+            key: form.get("menu_style_" + key)
+            for key in MENU_ITEMS
+            if form.get("menu_style_" + key) in (
+                "primary", "success", "danger")}
         trust_chat = (form.get("trust_chat") or "").strip()
         trust = _clean_join_channel({
             "chat": trust_chat,
@@ -10382,11 +10200,11 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             "appearance": {
                 "button_style": form.get("button_style")
                 or "default",
+                "button_styles": button_styles,
                 "accent_color": form.get("accent_color")
                 or "#00e5ff",
-                "logo_url": (form.get("logo_url") or "").strip(),
-                "panel_logo_url": (
-                    form.get("panel_logo_url") or "").strip()},
+                "logo_url": logos["logo_url"],
+                "panel_logo_url": logos["panel_logo_url"]},
             "section_banners": banners,
             "trust_channel": {
                 "enabled": bool(form.get("trust_enabled")),
@@ -10974,13 +10792,11 @@ def _texts_html(settings, cfg, base, csrf, en):
                 esc(value), L("پیش‌نمایش", "Preview"),
                 esc(value).replace("\n", "<br>"), key,
                 L("بازگردانی به پیش‌فرض", "Reset to default")))
-    inner += ('<div class="grid2">%s%s</div>' % (
-        _field(L("پشتیبانی", "Support"), "support",
-               settings["support"], kind="text"),
-        _field(L("لینک عکس بنر شروع (https)",
-                 "Start banner image URL (https)"),
-               "banner", settings.get("banner") or "",
-               kind="text")))
+    inner += _field(L("پشتیبانی", "Support"), "support",
+                    settings["support"], kind="text")
+    inner += _image_picker("banner", L("عکس بنر شروع",
+                                       "Start banner image"),
+                           settings.get("banner") or "")
     inner += _field(L("لینک حمایت مالی (دونیت)", "Donation link"),
                     "donate_url", cfg.get("donate_url") or "",
                     kind="text")
@@ -10989,26 +10805,73 @@ def _texts_html(settings, cfg, base, csrf, en):
               ".trim();document.querySelectorAll('.text-item')"
               ".forEach(function(el){el.style.display="
               "(!q||el.dataset.search.indexOf(q)>-1)?'':'none'})});"
-              "</script>")
+              "</script>" + _IMAGE_PICKER_JS)
     return _section_card(L("متن‌های ربات", "Bot texts"), base, csrf,
                          "texts", inner, en)
 
 
-def _layout_rows(prefix, allowed, labels, layout):
-    order = layout.get("order") or list(allowed)
+_IMAGE_PICKER_JS = """<script>
+document.querySelectorAll('input[type=file][data-img-target]')
+.forEach(function(f){f.addEventListener('change',function(){
+var file=f.files[0];if(!file)return;
+if(file.size>600*1024){alert('عکس حداکثر ۶۰۰ کیلوبایت باشد.');
+f.value='';return}
+var r=new FileReader();r.onload=function(){
+document.querySelector('[name='+f.dataset.imgTarget+']').value=r.result;
+var img=document.querySelector('[data-img-preview='+f.dataset.imgTarget+']');
+if(img){img.src=r.result;img.style.display=''}};
+r.readAsDataURL(file)})});
+</script>"""
+
+
+def _image_picker(name, label, current):
+    preview = ('<img data-img-preview="%s_data" alt="" '
+               'style="max-width:100%%;max-height:160px;'
+               'border-radius:10px;%s" src="%s">' % (
+                   name, "" if current else "display:none",
+                   esc(current) if current else ""))
+    remove = _check(name + "_remove", "حذف عکس فعلی", False) \
+        if current else ""
+    return ('<div class="img-picker"><label>%s</label>%s'
+            '<input type="file" accept="image/png,image/jpeg,'
+            'image/webp" data-img-target="%s_data">'
+            '<input type="hidden" name="%s_data" value="">'
+            '<p class="muted small">عکس را مستقیم انتخاب کنید '
+            '(PNG/JPEG/WebP تا ۶۰۰ کیلوبایت)؛ لینک لازم نیست.</p>'
+            '%s</div>' % (esc(label), preview, name, name, remove))
+
+
+def _layout_rows(prefix, allowed, labels, layout, styles=None):
+    order = [k for k in (layout.get("order") or []) if k in allowed]
+    order += [k for k in allowed if k not in order]
     hidden = set(layout.get("hidden") or [])
-    rows = ""
-    for pos, key in enumerate(order, 1):
+    styles = styles or {}
+    rows = ('<div class="drag-list" data-prefix="%s">' % prefix)
+    for key in order:
+        color = ""
+        if prefix == "menu":
+            opts = "".join(
+                '<option value="%s"%s>%s</option>' % (
+                    value,
+                    " selected" if styles.get(key, "default")
+                    == value else "", label)
+                for value, label in (
+                    ("default", "رنگ پیش‌فرض"),
+                    ("primary", "🔵 آبی"), ("success", "🟢 سبز"),
+                    ("danger", "🔴 قرمز")))
+            color = ('<select name="menu_style_%s" '
+                     'aria-label="رنگ دکمه">%s</select>' % (key, opts))
         rows += (
-            '<div class="layout-row" data-key="%s" data-label="%s">'
-            '<label>%s</label><div class="grid2">'
-            '<input type="number" name="%s_pos_%s" min="1" max="99" '
-            'value="%d" aria-label="position">%s</div></div>' % (
-                key, esc(labels[key]), esc(labels[key]), prefix,
-                key, pos,
-                _check(prefix + "_show_" + key, "نمایش داده شود",
+            '<div class="layout-row" draggable="true" '
+            'data-key="%s" data-label="%s">'
+            '<span class="drag-handle" title="بکشید">⠿</span>'
+            '<input type="hidden" name="%s_order" value="%s">'
+            '<span class="layout-label">%s</span>%s%s</div>' % (
+                key, esc(labels[key]), prefix, key,
+                esc(labels[key]), color,
+                _check(prefix + "_show_" + key, "نمایش",
                        key not in hidden)))
-    return rows
+    return rows + "</div>"
 
 
 def _appearance_html(settings, cfg, base, csrf, en):
@@ -11019,19 +10882,30 @@ def _appearance_html(settings, cfg, base, csrf, en):
     profile = cfg.get("profile_layout") or {}
     trust = cfg.get("trust_channel") or {}
     misc = cfg.get("misc") or {}
-    inner = ('<style>.layout-row{border-top:1px solid #22313a;'
-             'padding:6px 0}.layout-row .grid2{align-items:center}'
-             '@media(max-width:560px){.layout-row .grid2{'
-             'grid-template-columns:90px 1fr}}</style>')
+    inner = ('<style>.drag-list{display:grid;gap:6px}'
+             '.layout-row{display:flex;align-items:center;gap:8px;'
+             'border:1px solid #22313a;border-radius:12px;'
+             'padding:8px 10px;background:rgba(255,255,255,.03);'
+             'cursor:grab}.layout-row.dragging{opacity:.45}'
+             '.layout-row.drop-target{border-color:#00e5ff}'
+             '.drag-handle{font-size:18px;touch-action:none;'
+             'cursor:grab;padding:4px}.layout-label{flex:1}'
+             '.layout-row select{width:auto;max-width:30vw;flex:none}'
+             '.layout-label{min-width:0}.layout-row label{'
+             'margin:0;display:flex;gap:4px;align-items:center}'
+             '.img-picker{border-top:1px solid #22313a;'
+             'padding:10px 0}</style>')
     inner += "<h3>%s</h3>" % L("چیدمان کیبورد منوی خریدار",
                               "Buyer menu keyboard layout")
     inner += ('<p class="muted small">%s</p>' % L(
-        "ترتیب با عدد، نمایش با تیک؛ پیش‌نمایش زنده پایین است. "
-        "دکمه‌های غیرفعال قابلیت یا فروش پنل در ربات نماینده "
-        "خودکار دیده نمی‌شوند.",
-        "Order by number, visibility by checkbox; live preview "
-        "below."))
-    inner += _layout_rows("menu", MENU_ITEMS, MENU_LABELS, menu)
+        "دکمه‌ها را با دست بکشید و رها کنید (با موس یا لمس)؛ "
+        "رنگ هر دکمه و نمایشش همین‌جاست و پیش‌نمایش زنده "
+        "پایین است. دکمه‌های غیرفعال قابلیت یا فروش پنل در "
+        "ربات نماینده خودکار دیده نمی‌شوند.",
+        "Drag buttons to reorder; per-button color and "
+        "visibility here, live preview below."))
+    inner += _layout_rows("menu", MENU_ITEMS, MENU_LABELS, menu,
+                          appearance.get("button_styles"))
     inner += _field(L("تعداد ستون منو (۱ تا ۳)", "Menu columns"),
                     "menu_columns", menu.get("columns") or 2,
                     attrs='min="1" max="3"')
@@ -11060,28 +10934,20 @@ def _appearance_html(settings, cfg, base, csrf, en):
                         "accent_color",
                         appearance.get("accent_color") or "#00e5ff",
                         kind="color")))
-    inner += ('<div class="grid2">%s%s</div>' % (
-        _field(L("لوگوی ربات (لینک https)", "Bot logo URL"),
-               "logo_url", appearance.get("logo_url") or "",
-               kind="text"),
-        _field(L("لوگوی پنل/مینی‌اپ (لینک https)",
-                 "Panel/Mini App logo URL"),
-               "panel_logo_url",
-               appearance.get("panel_logo_url") or "",
-               kind="text")))
-    if appearance.get("logo_url") or appearance.get(
-            "panel_logo_url"):
-        inner += ('<p><img alt="" style="max-width:96px;'
-                  'max-height:96px" src="%s"></p>' % esc(
-                      appearance.get("panel_logo_url")
-                      or appearance.get("logo_url")))
+    inner += _image_picker(
+        "logo_url", L("لوگوی ربات", "Bot logo"),
+        appearance.get("logo_url") or "")
+    inner += _image_picker(
+        "panel_logo_url", L("لوگوی پنل/مینی‌اپ",
+                            "Panel/Mini App logo"),
+        appearance.get("panel_logo_url") or "")
     inner += "<h3>%s</h3>" % L("بنر تصویری هر بخش",
                                "Banner image per section")
     banners = cfg.get("section_banners") or {}
     for key in BANNER_SECTIONS:
-        inner += _field("%s (https)" % BANNER_LABELS[key],
-                        "banner_" + key, banners.get(key) or "",
-                        kind="text")
+        inner += _image_picker("banner_" + key,
+                               BANNER_LABELS[key],
+                               banners.get(key) or "")
     inner += "<h3>%s</h3>" % L("کانال اعتماد خرید",
                                "Purchase trust channel")
     inner += _check("trust_enabled",
@@ -11119,19 +10985,56 @@ def _appearance_html(settings, cfg, base, csrf, en):
         L("مشاهده خطاهای اخیر در مدیریت ربات",
           "Show recent errors in bot admin"),
         misc.get("show_errors"))
-    inner += (r"""<script>
-(function(){var box=document.getElementById('menu-preview');
-function draw(){var rows=[].slice.call(document.querySelectorAll(
-'.layout-row[data-key]')).slice(0,14);rows.sort(function(a,b){
-return (+a.querySelector('input[type=number]').value||99)-
-(+b.querySelector('input[type=number]').value||99)});
+    inner += _IMAGE_PICKER_JS + (r"""<script>
+(function(){
+var box=document.getElementById('menu-preview');
+var colors={primary:'#2a7fff',success:'#1faa59',danger:'#d64545'};
+function draw(){
+var list=document.querySelector('.drag-list[data-prefix=menu]');
 var cols=+document.querySelector('[name=menu_columns]').value||2;
 box.style.gridTemplateColumns='repeat('+cols+',1fr)';box.innerHTML='';
-rows.forEach(function(r){if(!r.querySelector(
-'input[type=checkbox]').checked)return;var b=document.createElement(
-'button');b.type='button';b.className='btn ghost';
-b.textContent=r.dataset.label;box.appendChild(b)})}
-document.addEventListener('input',draw);draw()})();
+[].slice.call(list.querySelectorAll('.layout-row')).forEach(function(r){
+if(!r.querySelector('input[type=checkbox]').checked)return;
+var b=document.createElement('button');b.type='button';
+b.className='btn ghost';b.textContent=r.dataset.label;
+var st=r.querySelector('select').value;
+if(colors[st]){b.style.background=colors[st];b.style.color='#fff';
+b.style.borderColor=colors[st]}
+box.appendChild(b)})}
+document.querySelectorAll('.drag-list').forEach(function(list){
+var drag=null;
+list.addEventListener('dragstart',function(e){
+drag=e.target.closest('.layout-row');
+if(drag)drag.classList.add('dragging')});
+list.addEventListener('dragend',function(){
+if(drag)drag.classList.remove('dragging');drag=null;draw()});
+list.addEventListener('dragover',function(e){
+e.preventDefault();if(!drag)return;
+var row=e.target.closest('.layout-row');
+if(!row||row===drag)return;
+var rect=row.getBoundingClientRect();
+var after=(e.clientY-rect.top)>rect.height/2;
+list.insertBefore(drag,after?row.nextSibling:row);draw()});
+// touch: drag by the handle
+list.querySelectorAll('.drag-handle').forEach(function(h){
+h.addEventListener('pointerdown',function(e){
+var row=h.closest('.layout-row');row.classList.add('dragging');
+function move(ev){
+var el=document.elementFromPoint(ev.clientX,ev.clientY);
+var over=el&&el.closest?el.closest('.layout-row'):null;
+if(over&&over!==row&&over.parentNode===list){
+var rect=over.getBoundingClientRect();
+var after=(ev.clientY-rect.top)>rect.height/2;
+list.insertBefore(row,after?over.nextSibling:over);draw()}}
+function up(){row.classList.remove('dragging');
+document.removeEventListener('pointermove',move);
+document.removeEventListener('pointerup',up);draw()}
+document.addEventListener('pointermove',move);
+document.addEventListener('pointerup',up);
+e.preventDefault()})});
+});
+document.addEventListener('input',draw);
+document.addEventListener('change',draw);draw()})();
 </script>""")
     return _section_card(L("ظاهر و چیدمان", "Appearance & layout"),
                          base, csrf, "appearance", inner, en)
@@ -11377,10 +11280,20 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                      "Free trial days (0=off)"),
                    "trial_days", settings["trial_days"],
                    attrs='min="0" max="30"'),
-            _field(L("سقف سفارش در انتظار هر خریدار (۰=نامحدود)",
-                     "Pending-order limit per buyer (0=off)"),
-                   "pending_limit", cfg.get("pending_limit") or 0,
+            _field(L("هر خریدار حداکثر چند سفارش "
+                     "پرداخت‌نشده/در انتظار تأیید داشته باشد؟ "
+                     "(پیش‌فرض ۳؛ ۰=نامحدود)",
+                     "Max unpaid/pending orders per buyer "
+                     "(default 3; 0=unlimited)"),
+                   "pending_limit",
+                   cfg.get("pending_limit", 3),
                    attrs='min="0"')))
+        inner += ('<p class="muted small">%s</p>' % L(
+            "سفارش در انتظار یعنی خریدار سفارش را ساخته ولی "
+            "هنوز پولش پرداخت یا رسیدش تأیید نشده است؛ این "
+            "سقف جلوی سفارش‌های الکی و اسپم را می‌گیرد.",
+            "A pending order is created but not paid/approved "
+            "yet; this limit stops spam orders."))
         inner += ('<label>%s</label><select name="trial_plan">'
                   '<option value="gaming"%s>%s</option></select>' % (
                       L("پلن تست رایگان", "Free trial plan"),
@@ -11541,18 +11454,31 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
         count = conn.execute(
             "SELECT COUNT(*) AS c FROM resellers WHERE enabled=1"
         ).fetchone()["c"]
-        inner = ('<p class="muted small">%s: %d%s</p>' % (
-            L("نماینده فعال", "Active resellers"), count,
-            (" / %d" % cap) if cap else ""))
+        _active, _cap, _left = panel_cap_state(conn)
+        inner = ('<p class="muted small">%s</p>' % L(
+            ("%d پنل فعال است؛ سقف فروش %s و %s جای خالی "
+             "مانده است." % (
+                 _active, _cap if _cap else "نامحدود",
+                 _left if _left is not None else "—")),
+            "%d active panels." % _active))
         inner += ('<div class="grid2">%s%s</div>' % (
             _field(L("سقف فروش پنل (۰=نامحدود)",
                      "Panel sales cap (0=unlimited)"),
                    "panel_sales_cap", cap),
-            _field(L("هشدار سقف فروش از چند درصد (۰=فقط پرشدن)",
-                     "Cap alert at percent (0=only full)"),
-                   "cap_alert_percent",
-                   cfg.get("cap_alert_percent", 90),
-                   attrs='min="0" max="100"')))
+            _field(L("وقتی چند جای خالی ماند هشدار بدهم؟ "
+                     "(۰=فقط وقتی سقف پر شد)",
+                     "Alert when this many slots remain "
+                     "(0=only when full)"),
+                   "cap_alert_remaining",
+                   cfg.get("cap_alert_remaining", 5),
+                   attrs='min="0"')))
+        inner += _field(
+            L("حداقل موجودی کیف پول ربات برای ساخت پنل "
+              "(تومان؛ هنگام ساخت از کیف پول ربات کم و به "
+              "کیف پول پنل همان کاربر اضافه می‌شود)",
+              "Min bot-wallet balance to create a panel "
+              "(moved into the panel wallet)"),
+            "panel_min_balance", panel_min_balance(conn))
         _payg = master.payg_prices(conn)
         inner += ('<p class="muted small">مدل فروش پنل: '
                   'Pay as you go — هزینهٔ ثابت و هر کاربر فعال '
@@ -11597,15 +11523,10 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                   "Can be changed per reseller in the reseller "
                   "edit form; allowed master nodes are picked "
                   "there.")))
-        inner += _check(
-            "panel_invite_required",
-            L("خرید پنل کد دعوت بخواهد",
-              "Panel purchase needs an invite code"),
-            settings["panel_invite_required"])
         body += _section_card(
-            L("قیمت‌گذاری Pay as you go پنل", "Panel Pay-as-you-go pricing"),
+            L("پنل نمایندگی و قیمت‌گذاری Pay as you go",
+              "Reseller panel & Pay-as-you-go pricing"),
             base, csrf, "panel", inner, en)
-        body += _invite_codes_html(conn, lang, csrf)
 
     elif tab == "wallet":
         body += _wallet_html(conn, lang, scope, base, csrf)
@@ -12086,7 +12007,6 @@ def handle_admin_sales(app, req, conn):
         form = req.form
         if form.get("section") or form.get("wallet_form") or \
                 form.get("broadcast_form") or \
-                form.get("invite_form") or \
                 form.get("gateways_form"):
             return _handle_sales_section_post(
                 app, req, conn, MAIN, "/admin/sales")

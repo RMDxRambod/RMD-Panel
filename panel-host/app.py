@@ -9537,16 +9537,18 @@ def handle_resellers(app, req, conn):
         if reseller["enabled"]:
             menu.append(menu_action(
                 csrf, "/admin/resellers/%s/disable" % rid,
-                "Disable" if en else "غیرفعال‌کردن",
-                confirm=("Disable this reseller? Its users are "
-                         "disabled in the next config." if en else
-                         "این نماینده غیرفعال شود؟ کاربرانش در تنظیمات "
-                         "بعدی غیرفعال می‌شوند."),
-                confirm_ok="Disable" if en else "غیرفعال‌کردن"))
+                "Temporarily disable panel" if en else "⛔ غیرفعال‌کردن موقت پنل",
+                confirm=("Temporarily disable this panel? Its users "
+                         "leave the node until re-enabled; nothing "
+                         "is deleted." if en else
+                         "این پنل موقت غیرفعال شود؟ کاربرانش تا "
+                         "فعال‌سازی دوباره از نود حذف می‌شوند و "
+                         "هیچ داده‌ای پاک نمی‌شود."),
+                confirm_ok="Disable" if en else "غیرفعال‌کردن موقت"))
         else:
             menu.append(menu_action(
                 csrf, "/admin/resellers/%s/enable" % rid,
-                "Enable" if en else "فعال‌کردن"))
+                "Re-enable panel" if en else "✅ فعال‌کردن دوباره پنل"))
         menu.append(menu_link(
             "/admin/resellers/%s/settings" % rid,
             "Sections & settings" if en else "بخش‌ها و تنظیمات"))
@@ -15041,6 +15043,12 @@ def dispatch(app, req):
                 return handle_register_ip(
                     app, req, conn, match.group(1),
                     host_reseller=host_reseller)
+            match = re.match(
+                r"^/sales/banner/([A-Za-z0-9-]+)/([a-z_]+)$", path)
+            if match and method == "GET":
+                import dns_sales
+                return dns_sales.handle_banner_image(
+                    app, req, conn, match.group(1), match.group(2))
             if path == "/status" and method == "GET":
                 return public_server_status_page(
                     app, req, conn, host_reseller["id"])
@@ -15060,6 +15068,12 @@ def dispatch(app, req):
         match = re.match(r"^/sub/([A-Za-z0-9_-]+)/register-ip$", path)
         if match and method == "POST":
             return handle_register_ip(app, req, conn, match.group(1))
+        match = re.match(
+            r"^/sales/banner/([A-Za-z0-9-]+)/([a-z_]+)$", path)
+        if match and method == "GET":
+            import dns_sales
+            return dns_sales.handle_banner_image(
+                app, req, conn, match.group(1), match.group(2))
         if path == "/status" and method == "GET":
             return public_server_status_page(app, req, conn)
         if path == "/healthz" and method == "GET":

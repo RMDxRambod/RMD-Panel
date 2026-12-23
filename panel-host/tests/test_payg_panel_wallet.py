@@ -211,12 +211,18 @@ class PaygTest(unittest.TestCase):
                       if "50,000" in card[-1] else card[-1])
         self.assertIn("50,400", card[-1])
         self.assertIn("تعداد کاربر: نامحدود", card[-1])
+        conn = self.conn()
+        dns_sales.wallet_move(conn, "main", 222, 10000, "charge",
+                              "seed-payg")
+        conn.commit(); conn.close()
         bot.process_update(cb(222, "ds:panelcreate"))
         resellers = self.db("SELECT * FROM resellers")
         self.assertEqual(len(resellers), 1)
         rid = resellers[0]["id"]
         self.assertEqual(self.wallet(rid)["billing_mode"], "payg")
-        self.assertEqual(self.wallet(rid)["balance_micro"], 0)
+        # Minimum balance moved bot wallet -> panel wallet.
+        self.assertEqual(self.wallet(rid)["balance_micro"],
+                         10000 * master.MICRO)
         # Charge below minimum is rejected in the bot flow.
         bot.process_update(cb(222, "ds:panelcharge"))
         bot.process_update(msg(222, "100"))
@@ -230,8 +236,8 @@ class PaygTest(unittest.TestCase):
         bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
                               username="admin"))
         self.assertEqual(self.wallet(rid)["balance_micro"],
-                         50000 * master.MICRO)
-        # Buyer wallet was not touched.
+                         60000 * master.MICRO)
+        # Buyer wallet paid the minimum and is back to zero.
         self.assertEqual(dns_sales.wallet_balance(
             self.conn(), "main", 222), 0)
         # Approving again does not double-credit.
@@ -241,7 +247,7 @@ class PaygTest(unittest.TestCase):
         conn.commit()
         conn.close()
         self.assertEqual(self.wallet(rid)["balance_micro"],
-                         50000 * master.MICRO)
+                         60000 * master.MICRO)
 
     def test_language_button_removed_and_old_callback(self):
         self.enable_main_sales()

@@ -215,15 +215,18 @@ class CustomizationTest(unittest.TestCase):
         conn.close()
         self.bot.process_update(msg(111, "/start"))
         self.bot.process_update(cb(111, "ds:rules:accept"))
+        # Appearance/layout lives in the web panel now; the bot
+        # only points there and old layout callbacks change
+        # nothing.
+        before = list(self.settings()["config"]
+                      ["menu_layout"]["order"])
         self.bot.process_update(cb(111, "ds:adm:sec:appearance"))
         text = "\n".join(self.sent_texts())
-        self.assertIn("ظاهر و چیدمان", text)
+        self.assertIn("پنل تحت وب", text)
         self.bot.process_update(
             cb(111, "ds:adm:layout:menu:wallet:up"))
         cfg = self.settings()["config"]
-        order = cfg["menu_layout"]["order"]
-        self.assertLess(order.index("wallet"),
-                        order.index("mysubs"))
+        self.assertEqual(cfg["menu_layout"]["order"], before)
 
 
 if __name__ == "__main__":

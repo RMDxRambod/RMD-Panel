@@ -281,54 +281,47 @@ class SellModeTest(DnsSalesTest):
         self.assertIn("Bot web panel", resp["body"])
 
     def test_panel_cap_invite_and_per_user_pricing(self):
+        # Invite codes are gone: legacy invite settings are ignored
+        # and panel creation only needs the minimum bot-wallet
+        # balance, which moves into the panel wallet.
         bot = self.main_bot()
-        panel_id = self.add_offer("main", kind="reseller",
-                                  price=999999, months=3,
-                                  max_users=10)
         conn = self.conn()
-        # 10000/user/month x10 users x3 months = 300000,
-        # -10% duration, -5% quantity (from 10) = 255000.
-        for key, value in (
-                ("dns_sales_panel_price_per_user_month", "10000"),
-                ("dns_sales_panel_discount_3m", "10"),
-                ("dns_sales_panel_qty_threshold", "10"),
-                ("dns_sales_panel_qty_discount", "5"),
-                ("dns_sales_panel_invite_required", "1")):
-            master.set_setting(conn, key, value)
-        conn.execute(
-            "INSERT INTO sales_invite_codes(id,code,max_uses,"
-            "used_count,enabled,created_at) VALUES"
-            "('i1','INV1',1,0,1,?)", (self.clock[0],))
-        conn.commit()
-        offer = dns_sales.get_offer(conn, panel_id)
-        self.assertEqual(
-            dns_sales.offer_price(conn, offer), 255000)
-        conn.close()
+        master.set_setting(
+            conn, "dns_sales_panel_invite_required", "1")
+        master.set_setting(
+            conn, "dns_sales_panel_min_balance", "10000")
+        conn.commit(); conn.close()
         bot.process_update(cb(111, "ds:rules:accept"))
-        bot.process_update(cb(111, "ds:offer:" + panel_id))
-        self.assertTrue(any("کد دعوت" in t
-                            for t in self.sent_texts()))
-        bot.process_update(msg(111, "wrong"))
-        self.assertEqual(self.db("SELECT * FROM sales_orders"), [])
-        bot.process_update(msg(111, "inv1"))
-        bot.process_update(photo_msg(111))
-        order = self.db("SELECT * FROM sales_orders")[0]
-        self.assertEqual(order["price"], 255000)
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
-                              username="admin"))
-        self.assertEqual(len(self.db("SELECT * FROM resellers")), 1)
+        conn = self.conn()
+        dns_sales.wallet_move(conn, "main", 111, 10000, "charge",
+                              "seed-111")
+        conn.commit(); conn.close()
+        bot.process_update(cb(111, "ds:offers:reseller"))
+        self.assertFalse(any("کد دعوت" in t
+                             for t in self.sent_texts()))
+        bot.process_update(cb(111, "ds:panelcreate"))
+        rows = self.db("SELECT * FROM resellers")
+        self.assertEqual(len(rows), 1)
+        conn = self.conn()
         self.assertEqual(
-            self.db("SELECT used_count FROM sales_invite_codes")
-            [0]["used_count"], 1)
+            dns_sales.wallet_balance(conn, "main", 111), 0)
+        wallet = conn.execute(
+            "SELECT balance_micro FROM reseller_wallets "
+            "WHERE reseller_id=?", (rows[0]["id"],)).fetchone()
+        self.assertEqual(wallet["balance_micro"],
+                         10000 * master.MICRO)
+        conn.close()
         # Cap of 1 active panel blocks further panel sales.
         conn = self.conn()
         master.set_setting(conn, "dns_sales_panel_sales_cap", "1")
         conn.commit(); conn.close()
         bot.process_update(cb(222, "ds:rules:accept"))
-        bot.process_update(cb(222, "ds:offer:" + panel_id))
-        bot.process_update(photo_msg(222))
-        self.assertEqual(
-            len(self.db("SELECT * FROM sales_orders")), 1)
+        conn = self.conn()
+        dns_sales.wallet_move(conn, "main", 222, 10000, "charge",
+                              "seed-222")
+        conn.commit(); conn.close()
+        bot.process_update(cb(222, "ds:panelcreate"))
+        self.assertEqual(len(self.db("SELECT * FROM resellers")), 1)
 
     def test_daily_report_once(self):
         self.main_bot()
@@ -370,6 +363,10 @@ class PanelNodeModeAdminTest(SellModeTest):
         bot.process_update(cb(111, "ds:nodemode:own"))
         self.assertEqual(self.db("SELECT * FROM resellers"), [])
         self.assertNotIn("🧩 سرور خودم", self.buttons())
+        conn = self.conn()
+        dns_sales.wallet_move(conn, "main", 111, 10000, "charge",
+                              "seed-mode")
+        conn.commit(); conn.close()
         bot.process_update(cb(111, "ds:panelcreate"))
         rows = self.db("SELECT * FROM resellers")
         self.assertEqual(len(rows), 1)
@@ -380,6 +377,10 @@ class PanelNodeModeAdminTest(SellModeTest):
     def test_safe_default_is_own(self):
         bot = self.main_bot()
         bot.process_update(cb(112, "ds:rules:accept"))
+        conn = self.conn()
+        dns_sales.wallet_move(conn, "main", 112, 10000, "charge",
+                              "seed-own")
+        conn.commit(); conn.close()
         bot.process_update(cb(112, "ds:panelcreate"))
         rows = self.db("SELECT * FROM resellers")
         self.assertEqual(rows[0]["node_mode"], "own")

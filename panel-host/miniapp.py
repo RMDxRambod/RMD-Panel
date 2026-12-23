@@ -333,9 +333,7 @@ class MiniApp:
         return {
             "sellable": True, "card": card, "panel": panel,
             "cap_reached": dns_sales.panel_sales_cap_reached(conn),
-            "invite_required": bool(self.settings_cache.get(
-                "panel_invite_required")) if hasattr(
-                    self, "settings_cache") else False,
+            "min_balance": dns_sales.panel_min_balance(conn),
             "trial_days": int(self.settings_cache.get(
                 "panel_trial_days") or 0) if hasattr(
                     self, "settings_cache") else 0,
@@ -954,32 +952,23 @@ class MiniApp:
                                        "را شارژ کنید.")
                 if dns_sales.panel_sales_cap_reached(conn):
                     raise MiniAppError("سقف فروش پنل تکمیل شده است.")
-                invite = str(body.get("invite_code") or "").strip()
-                if settings.get("panel_invite_required"):
-                    found = dns_sales.find_invite_code(conn, invite)
-                    if found is None:
-                        raise MiniAppError("کد دعوت معتبر نیست.")
-                    invite = found["code"]
                 # Node mode is set by the master admin, never by
                 # the buyer; any node_mode in the body is ignored.
-                offer = {"duration_months": 0, "duration_days": 0,
-                         "allowed_plans": '["gaming"]',
-                         "plan": "gaming", "max_users": 0,
-                         "traffic_cap_bytes": 0}
-                reseller, username, password = \
-                    dns_sales.provision_reseller(
-                        self.app, conn, offer, uid, user["username"])
-                if invite:
-                    conn.execute(
-                        "UPDATE sales_invite_codes SET "
-                        "used_count=used_count+1 WHERE code=?",
-                        (invite.upper(),))
+                # Minimum balance moves bot wallet -> panel wallet
+                # atomically; insufficient balance creates nothing.
+                try:
+                    reseller, username, password, moved = \
+                        dns_sales.create_panel_with_min_balance(
+                            self.app, conn, uid, user["username"])
+                except dns_sales.ProvisionError as exc:
+                    raise MiniAppError(str(exc))
                 delivery = dns_sales.reseller_delivery_text(
                     self.app, conn, reseller, username, password, "fa")
                 conn.commit()
-                return {"message": "👑 پنل شما ساخته شد؛ برای "
-                                   "فعال‌شدن کاربرها کیف پول پنل "
-                                   "را شارژ کنید.",
+                return {"message": "👑 پنل شما ساخته شد؛ %s تومان "
+                                   "از کیف پول ربات به کیف پول "
+                                   "پنل منتقل شد." % format(
+                                       moved, ","),
                         "delivery": _plain(delivery)}
             if name == "panel/trial":
                 days = int(settings.get("panel_trial_days") or 0)
@@ -1383,7 +1372,7 @@ function vPanel(){
   '<button class="ghost block">ورود به پنل نماینده</button></a></div>';}
  else if(p.cap_reached)h+='<div class="card"><div class="empty">سقف فروش پنل تکمیل شده است.</div></div>';
  else{h+='<div class="card"><h2>ساخت پنل</h2>'+
-  (p.invite_required?'<label>کد دعوت نماینده</label><input id="inviteCode" placeholder="کد دعوت">':"")+
+  '<p class="muted">برای ساخت پنل حداقل '+fa(p.min_balance)+' تومان موجودی کیف پول ربات لازم است؛ همان مبلغ به کیف پول پنل شما منتقل می‌شود.</p>'+
   '<button class="block" onclick="createPanel()">👑 ساخت پنل</button>'+
   (p.trial_days?'<br><button class="ghost block" onclick="panelTrial()">🎁 تست رایگان پنل ('+
    fa(p.trial_days)+' روز)</button>':"")+"</div>";}
@@ -1488,8 +1477,7 @@ async function simple(path,body,after){
  busy=false;}
 window.claimTrial=()=>simple("trial",{});
 window.panelTrial=()=>simple("panel/trial",{});
-window.createPanel=()=>simple("panel/create",
- {invite_code:($("inviteCode")||{}).value||""});
+window.createPanel=()=>simple("panel/create",{});
 window.redeemGift=()=>simple("gift",{code:($("giftCode")||{}).value||""});
 window.sendTicket=()=>simple("ticket",{text:($("ticketText")||{}).value||"",
  department:($("ticketDept")||{}).value||""});

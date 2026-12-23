@@ -223,6 +223,10 @@ class MiniAppTest(unittest.TestCase):
     def test_panel_create_and_charge_main_only(self):
         headers = self.session(555)
         self.accept(headers)
+        conn = self.conn()
+        dns_sales.wallet_move(conn, "main", 555, 10000, "charge",
+                              "seed-mini")
+        conn.commit(); conn.close()
         resp = self.api(headers, "panel/create", {
             "node_mode": "master", "idempotency_key": "panel-1"})
         self.assertEqual(resp["status"], 200, resp["body"])
@@ -248,8 +252,9 @@ class MiniAppTest(unittest.TestCase):
                                 "panel")
         conn.commit(); conn.close()
         wallet = self.db("SELECT * FROM reseller_wallets")[0]
+        # 10k minimum moved in at creation + 50k charge.
         self.assertEqual(wallet["balance_micro"],
-                         50000 * master.MICRO)
+                         60000 * master.MICRO)
 
     def test_reseller_scope_isolation_and_no_panel(self):
         rid = self.make_reseller()

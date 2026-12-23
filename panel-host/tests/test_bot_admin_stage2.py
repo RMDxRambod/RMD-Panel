@@ -352,7 +352,7 @@ class Stage2Test(DnsSalesTest):
         self.set_config("main", pending_limit=1)
         offer2 = self.add_offer("main")
         bot.process_update(cb(111, "ds:offer:" + offer2))
-        self.assertTrue(any("سفارش در انتظار شما زیاد است" in t
+        self.assertTrue(any("سفارش پرداخت‌نشده/در انتظار تأیید دارید" in t
                             for t in self.sent_texts()))
 
     # -- bot admin settings prompts ----------------------------------
@@ -369,22 +369,20 @@ class Stage2Test(DnsSalesTest):
         bot.process_update(cb(999, "ds:adm:set:trial_days",
                               username="admin"))
         bot.process_update(msg(999, "2", username="admin"))
+        # Texts/appearance/invite moved out of the bot: old
+        # callbacks only point to the web panel.
         bot.process_update(cb(999, "ds:adm:set:welcome",
                               username="admin"))
-        bot.process_update(msg(999, "سلام به فروشگاه ما",
-                               username="admin"))
         bot.process_update(cb(999, "ds:adm:invnew",
                               username="admin"))
-        bot.process_update(msg(999, "VIP1", username="admin"))
-        bot.process_update(msg(999, "2", username="admin"))
         conn = self.conn()
         settings = dns_sales.main_settings(self.panel_app, conn)
         self.assertEqual(settings["payg"]["user_hourly"], 80)
         self.assertEqual(settings["panel_sales_cap"], 3)
         self.assertEqual(settings["trial_days"], 2)
-        self.assertEqual(settings["welcome"], "سلام به فروشگاه ما")
-        self.assertIsNotNone(dns_sales.find_invite_code(conn,
-                                                        "VIP1"))
+        self.assertEqual(settings["welcome"], "")
+        self.assertTrue(any("پنل تحت وب" in t
+                            for t in self.sent_texts()))
         # Legacy reseller offers keep their stored price for old
         # pending orders; new panel sales are PAYG.
         offer = dns_sales.get_offer(conn, panel_id)
@@ -412,7 +410,7 @@ class Stage2Test(DnsSalesTest):
         self.assertTrue(any("درگاه پاسخ داد" in t
                             for t in self.sent_texts()))
         self.assertEqual(self.db("SELECT * FROM sales_orders"), [])
-        # Cap alert at 90% of 10 with 9 active resellers.
+        # Cap alert: 1 slot remains of 10 (warn at <=5 remaining).
         conn = self.conn()
         master.set_setting(conn, "dns_sales_panel_sales_cap", "10")
         for i in range(9):
@@ -427,7 +425,7 @@ class Stage2Test(DnsSalesTest):
         conn.commit()
         conn.close()
         self.assertEqual(sent, 1)
-        self.assertTrue(any("سقف فروش پنل" in t
+        self.assertTrue(any("جای خالی برای پنل تازه" in t
                             for t in self.sent_texts()))
         # Once only for the same cap state.
         conn = self.conn()
@@ -538,7 +536,7 @@ class Stage2Test(DnsSalesTest):
                 ("sales", "فروش و حالت فروش"),
                 ("pay", "روش‌های پرداخت و درگاه‌ها"),
                 ("plans", "پلن‌ها و قیمت‌ها"),
-                ("panel", "پنل نمایندگی و کد دعوت"),
+                ("panel", "پنل نمایندگی"),
                 ("wallet", "کیف پول"),
                 ("discount", "تخفیف، کمپین و کمیسیون"),
                 ("tickets", "تیکت‌ها"),
@@ -572,17 +570,18 @@ class Stage2Test(DnsSalesTest):
         # Panel section save.
         resp = self.client.post_form("/admin/sales", {
             "section": "panel", "panel_sales_cap": "5",
-            "cap_alert_percent": "80",
+            "cap_alert_remaining": "2",
+            "panel_min_balance": "15000",
             "payg_display_dns_price": "60000",
             "payg_fixed_hourly": "70", "payg_user_hourly": "80",
-            "payg_min_charge": "20000",
-            "panel_invite_required": "1"})
+            "payg_min_charge": "20000"})
         self.assertEqual(resp["status"], 302)
         conn = self.conn()
         settings = dns_sales.main_settings(self.panel_app, conn)
         conn.close()
         self.assertEqual(settings["panel_sales_cap"], 5)
-        self.assertTrue(settings["panel_invite_required"])
+        self.assertEqual(settings["panel_min_balance"], 15000)
+        self.assertFalse(settings["panel_invite_required"])
 
     def test_web_reseller_sections_no_panel(self):
         rid = self.make_reseller()
@@ -595,7 +594,7 @@ class Stage2Test(DnsSalesTest):
         rc.cookies["wpd_lang"] = "fa"
         body = rc.get("/reseller/sales")["body"]
         self.assertIn("پنل تحت وب ربات", body)
-        self.assertNotIn("پنل نمایندگی و کد دعوت", body)
+        self.assertNotIn("کد دعوت", body)
         self.assertNotIn('name="sell_mode"', body)
         self.assertNotIn("panel_sales_cap", body)
         # Pay section: card off, gateway stays configurable.
