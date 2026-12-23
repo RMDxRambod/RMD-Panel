@@ -44,7 +44,10 @@ type tenantRuntime struct {
 	warnings []string
 	lastErr  string
 
-	relayBytes   atomic.Uint64
+	relayBytes atomic.Uint64
+	// usageLedger persists this logical node's relayed bytes by local
+	// day/month/total, in this tenant's own data directory.
+	usageLedger  *tenantUsageLedger
 	activeRelays atomic.Int64
 	totalRelays  atomic.Uint64
 	// Traffic-cap accounting: baselineUsed is the summed cumulative
@@ -71,7 +74,11 @@ func newTenantRuntime(cfg *InstanceConfig, pool *upstream.UpstreamPool, remote R
 	if err != nil {
 		return nil, fmt.Errorf("tenant %s: open database: %w", remote.ID(), err)
 	}
-	t := &tenantRuntime{id: remote.ID(), cfg: cfg, db: db}
+	ledger, ledgerErr := loadTenantUsageLedger(filepath.Join(dir, "usage.json"))
+	if ledgerErr != nil {
+		log.Printf("[Node] tenant %s: %v", remote.ID(), ledgerErr)
+	}
+	t := &tenantRuntime{id: remote.ID(), cfg: cfg, db: db, usageLedger: ledger}
 	t.clients = service.NewClientService(db, remote.AllowAll)
 	t.matcher = matcher.NewMatcher()
 	// Fail closed until the first snapshot applies plans: a bare matcher
@@ -140,6 +147,7 @@ func (t *tenantRuntime) close() {
 		if t.stopFlusher != nil {
 			t.stopFlusher() // final traffic flush
 		}
+		t.usageLedger.flush()
 		t.stats.Close()
 		t.cache.Close()
 		_ = t.db.Close()
@@ -358,7 +366,16 @@ func syntheticLocalToken() string {
 	return "node-local-" + hex.EncodeToString(b)
 }
 
+// addTraffic accounts relayed bytes to this logical node only: the
+// in-memory relay counter (cap/heartbeat) and the persisted day/month/
+// total ledger behind the seller-facing terminal report.
+func (t *tenantRuntime) addTraffic(delta uint64) {
+	t.relayBytes.Add(delta)
+	t.usageLedger.add(delta)
+}
+
 func (t *tenantRuntime) status() TenantStatus {
+	usage := t.usageLedger.snapshotAndFlush()
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	var capB uint64
@@ -367,19 +384,31 @@ func (t *tenantRuntime) status() TenantStatus {
 	} else if t.remote.TrafficLimitGB > 0 {
 		capB = uint64(t.remote.TrafficLimitGB * (1 << 30))
 	}
+	name := t.remote.Name
+	if name == "" {
+		name = t.id
+	}
+	online := t.enabled &&
+		!(t.remote.ExpiresAt > 0 && time.Now().Unix() >= int64(t.remote.ExpiresAt)) &&
+		!(capB > 0 && t.trafficUsedApprox() >= capB)
 	return TenantStatus{
-		TenantID:     t.id,
-		Enabled:      t.enabled,
-		Domain:       t.remote.Domain,
-		AllowedPlans: append([]string(nil), t.remote.AllowedPlans...),
-		Clients:      t.clients.Count(),
-		MaxClients:   t.remote.MaxClients,
-		ExpiresAt:    int64(t.remote.ExpiresAt),
-		TrafficUsed:  t.trafficUsedApprox(),
-		TrafficCap:   capB,
-		AllowAll:     t.remote.AllowAll,
-		LastError:    t.lastErr,
-		Warnings:     append([]string(nil), t.warnings...),
+		TenantID:        t.id,
+		Name:            name,
+		Enabled:         t.enabled,
+		Online:          online,
+		UsageTodayBytes: usage.Today,
+		UsageMonthBytes: usage.Month,
+		UsageTotalBytes: usage.Total,
+		Domain:          t.remote.Domain,
+		AllowedPlans:    append([]string(nil), t.remote.AllowedPlans...),
+		Clients:         t.clients.Count(),
+		MaxClients:      t.remote.MaxClients,
+		ExpiresAt:       int64(t.remote.ExpiresAt),
+		TrafficUsed:     t.trafficUsedApprox(),
+		TrafficCap:      capB,
+		AllowAll:        t.remote.AllowAll,
+		LastError:       t.lastErr,
+		Warnings:        append([]string(nil), t.warnings...),
 	}
 }
 

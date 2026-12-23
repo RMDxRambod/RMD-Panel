@@ -30,8 +30,8 @@ footer{color:#64748b;text-align:center;padding:20px;font-size:11.5px}
 <li>نصاب اسکریپت را روی سرور اجرا می‌کند. قبل از هر تغییری بررسی فقط‌خواندنی انجام می‌شود: سیستم‌عامل، معماری، آی‌پی‌ها و اشغال بودن پورت‌های ۵۳ و ۸۰ و ۴۴۳.</li>
 <li>اگر پورت لازم روی آی‌پی انتخابی اشغال باشد، نصب قبل از تغییر متوقف می‌شود و گزارش روشن می‌دهد. هیچ سرویس دیگری متوقف یا ری‌استارت نمی‌شود و به تنظیمات سرویس‌های دیگر دست زده نمی‌شود.</li></ol>
 <h1>نصب</h1>
-<pre>curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install --name node-1</pre>
-<p>اسکریپت آدرس پنل و کد اتصال را می‌پرسد. نود آی‌پی و دامنهٔ سرور را خودش پیدا می‌کند، کلید خودش را می‌سازد و به پنل وصل می‌شود. بعد مدیر نود را در پنل تأیید می‌کند تا آنلاین شود. برای اجرای خودکار، آدرس پنل و کد با متغیر محیطی داده می‌شوند.</p>
+<pre>curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install</pre>
+<p>اسکریپت اول اسم نود را می‌پرسد، بعد آدرس پنل و کد اتصال را. نود آی‌پی و دامنهٔ سرور را خودش پیدا می‌کند، کلید خودش را می‌سازد و به پنل وصل می‌شود. بعد مدیر نود را در پنل تأیید می‌کند تا آنلاین شود. برای اجرای خودکار، آدرس پنل و کد با متغیر محیطی داده می‌شوند.</p>
 <h2>خروجی نصب</h2>
 <ul><li>اسم نود، آی‌پی و دامنهٔ آن و وضعیت اتصال به پنل.</li>
 <li>DNSهایی که باید به کاربر داده شود: DNS اصلی آی‌پی سرور نود و در صورت وجود نود دوم، DNS دوم.</li>
@@ -48,7 +48,7 @@ footer{color:#64748b;text-align:center;padding:20px;font-size:11.5px}
 <p>قدم‌ها:</p>
 <ol><li>مدیر در پنل «افزودن نود» را می‌زند و کد یک‌بارمصرف درگاه مشترک را می‌گیرد.</li>
 <li>درگاه مشترک روی سرور نصب می‌شود و مدیر آن را در پنل تأیید می‌کند:</li></ol>
-<pre>curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install --name gw1 --mode gateway</pre>
+<pre>curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install --mode gateway</pre>
 <ol start="3"><li>نود دوم و سوم با اسم متفاوت زیر همان درگاه ساخته می‌شوند:</li></ol>
 <pre>curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- join --gateway gw1 --name alpha
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- join --gateway gw1 --name beta</pre>
@@ -58,7 +58,12 @@ curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/inst
 sudo bash install-rmd-node.sh logs --gateway gw1 --name alpha
 sudo bash install-rmd-node.sh uninstall --gateway gw1 --name alpha</pre>
 <div class="note">اگر یک نود سنگین شد یا مشتری زیادی گرفت، برایش آی‌پی جدا بگیرید و آن را نود مستقل روی همان آی‌پی تازه نصب کنید؛ روی آی‌پی جدا، پورت‌های ۵۳ و ۸۰ و ۴۴۳ دوباره آزادند و درگاه مشترک لازم نیست.</div>
-<pre>curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install --name node-2 --ip &lt;IP-دوم&gt;</pre>
+<pre>curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install --ip &lt;IP-دوم&gt;</pre>
+<h2>دیدن مصرف هر نود روی سرور</h2>
+<p>نودفروش روی خود سرور می‌بیند هر نود چقدر مصرف کرده است؛ نودی که به یک مشتری داده شده جدا از نودی که به مشتری دیگر داده شده:</p>
+<pre>sudo bash install-rmd-node.sh usage --name gw1
+sudo bash install-rmd-node.sh usage --gateway gw1 --name alpha</pre>
+<p>خروجی برای هر نود فقط نام نود، آنلاین یا آفلاین، مصرف امروز، مصرف این ماه و مصرف کل را نشان می‌دهد. مصرف، ترافیک واقعی رله‌شدهٔ همان نود است، جدا شمرده و روی سرور ذخیره می‌شود تا بعد از ری‌استارت هم بماند. آی‌پی کاربر، نام کاربر و لینک اشتراک در این گزارش نمی‌آید.</p>
 <h2>آپدیت و حذف</h2>
 <p>آپدیت از داخل پنل با نسخه، لینک و SHA256 انجام می‌شود؛ فایل بررسی و نسخهٔ قبلی برای برگشت نگه داشته می‌شود. حذف با دستور حذف همان نمونه در خروجی نصب انجام می‌شود و فقط همان نود را پاک می‌کند.</p>
 <h1>رفع اشکال</h1>

@@ -15,10 +15,10 @@ curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/inst
 در پنل، بخش نودها، «افزودن نود» را بزنید و کد اتصال را بگیرید. روی سرور نود:
 
 ```bash
-curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install --name node-1
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install
 ```
 
-کد اتصال را وارد کنید، سپس نود را در پنل تأیید کنید. نصاب قبل از تغییر، پورت‌های 53 و 80 و 443 را بررسی می‌کند و سرویس‌های دیگر را متوقف نمی‌کند.
+نصاب اسم نود و کد اتصال را می‌پرسد؛ وارد کنید و سپس نود را در پنل تأیید کنید. نصاب قبل از تغییر، پورت‌های 53 و 80 و 443 را بررسی می‌کند و سرویس‌های دیگر را متوقف نمی‌کند.
 
 ## تست نود
 

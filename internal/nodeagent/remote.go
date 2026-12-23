@@ -66,8 +66,11 @@ type RemoteConfig struct {
 type RemoteTenant struct {
 	TenantID string `json:"tenant_id"`
 	NodeID   string `json:"node_id,omitempty"` // alias for tenant_id
-	Enabled  *bool  `json:"enabled,omitempty"`
-	Domain   string `json:"domain,omitempty"`
+	// Name is the logical node's display name (panel node name), shown
+	// in the seller-facing terminal usage report.
+	Name    string `json:"name,omitempty"`
+	Enabled *bool  `json:"enabled,omitempty"`
+	Domain  string `json:"domain,omitempty"`
 	// SNIDomains are the tenant's extra names (panel sni_domains);
 	// they serve the subscription portal on plain HTTP like Domain.
 	SNIDomains   []string `json:"sni_domains,omitempty"`

@@ -48,8 +48,8 @@ umask 077
 # هم‌زمان با نصب‌کنندهٔ پنل به‌روز شوند.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="4676cde2933bbdb99943bb6d2dbeb2bdc7448cde9b80cf74e921ec63aa7a3f1b"
-RELEASE_SHA256_ARM64="fa66ae9d45b6d9f59ede64fe099a2ec3d311a868e0a0cfeb4bbc758dfcf0a1b6"
+RELEASE_SHA256_AMD64="36fd551c0350d582a4a182d6bf13e54bc31d81821ddf2757bc8bec6129937533"
+RELEASE_SHA256_ARM64="46cd529d48d19482b622208d0dca3b51180c095ac06272bdb2acf99dccd6ed75"
 INSTALLER_VERSION="1.1.0"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار
@@ -158,11 +158,11 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
 
 استفادهٔ معمول (فقط کد پرسیده می‌شود):
   sudo bash install-rmd-node.sh install
-  sudo bash install-rmd-node.sh install --mode gateway --name gw1
+  sudo bash install-rmd-node.sh install --mode gateway   (اسم نود پرسیده می‌شود)
 
 استفادهٔ کامل:
   sudo bash install-rmd-node.sh preflight [--name <نام>] [--mode standalone|gateway] [--ip <IP>]
-  sudo bash install-rmd-node.sh install [--name <نام>] [--mode standalone|gateway]
+  sudo bash install-rmd-node.sh install [--mode standalone|gateway]   (اسم نود پرسیده می‌شود)
                                         [--ip <IP>] [--domain <دامنه>|--no-domain]
                                         [--join-code-file <فایل>] [--dry-run]
   sudo bash install-rmd-node.sh join [--name <نام>] [--join-code-file <فایل>]
@@ -170,6 +170,9 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
   sudo bash install-rmd-node.sh update [--name <نام>]  (آپدیت پنل خودکار اعمال می‌شود؛ این برای دستی است)
   sudo bash install-rmd-node.sh restart [--name <نام>]
   sudo bash install-rmd-node.sh status [--name <نام>] [--gateway <نام-gateway>]
+  sudo bash install-rmd-node.sh usage [--name <نام>] [--gateway <نام-gateway>]
+                        مصرف هر نود جدا روی همین سرور: نام نود، آنلاین/آفلاین،
+                        مصرف امروز/این ماه/کل (بدون آی‌پی یا نام کاربر)
   sudo bash install-rmd-node.sh logs [--name <نام>] [--gateway <نام-gateway>] [--lines <عدد>]
   sudo bash install-rmd-node.sh uninstall [--name <نام>] [--gateway <نام-gateway>] [--keep-data] [--purge] [--yes]
   sudo bash install-rmd-node.sh list
@@ -1189,6 +1192,26 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
+# prompt_node_name: هنگام نصب، اگر اسم نود با --name داده نشده باشد از
+# نصاب پرسیده می‌شود (از ترمینال، حتی وقتی اسکریپت با curl پایپ شده).
+# خالی یعنی node1. در اجرای غیرتعاملی (بدون ترمینال) همان node1 می‌ماند
+# تا نصب خودکار گیر نکند.
+prompt_node_name() {
+    [ -n "${NAME}" ] && return 0
+    local answer=""
+    if (exec 3<>/dev/tty) 2>/dev/null; then
+        printf 'اسم نود را وارد کنید [node1]: ' > /dev/tty
+        IFS= read -r answer < /dev/tty || answer=""
+    elif [ -t 0 ]; then
+        printf 'اسم نود را وارد کنید [node1]: '
+        IFS= read -r answer || answer=""
+    fi
+    # trim spaces
+    answer="$(printf '%s' "${answer}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    NAME="${answer:-node1}"
+    valid_name "${NAME}" || die "نام نود معتبر نیست: «${NAME}» (حروف کوچک انگلیسی، عدد و خط تیره، شروع با حرف، حداکثر ۲۰ نویسه)."
+}
+
 cmd_install() {
     require_root
     valid_name "${NAME}" || die "نام نمونه معتبر نیست: فقط حروف کوچک انگلیسی، عدد و خط تیره، شروع با حرف، حداکثر ۲۰ نویسه (مثل node1)."
@@ -1266,7 +1289,7 @@ cmd_install() {
     if [ "${DRY_RUN}" = "1" ]; then
         ok "dry-run تمام شد: نمونهٔ «${NAME}» (${MODE}) روی ${BIND_IP} قابل نصب است."
         info "هیچ فایل یا سرویسی تغییر نکرد و کد یک‌بارمصرف پرسیده/مصرف نشد."
-        info "برای نصب واقعی فقط کد را وارد کنید: sudo bash install-rmd-node.sh install --name ${NAME} --mode ${MODE}"
+        info "برای نصب واقعی: sudo bash install-rmd-node.sh install --mode ${MODE} (اسم نود و کد پرسیده می‌شود)"
         return 0
     fi
 
@@ -1755,6 +1778,27 @@ cmd_status() {
     fi
 }
 
+# usage: گزارش مصرف هر نود منطقی روی همین سرور، از باینری خود نمونه.
+# خروجی فقط نام نود، آنلاین/آفلاین و مصرف امروز/این ماه/کل است؛ آی‌پی
+# کاربر، نام کاربر و لینک اشتراک هیچ‌جا چاپ نمی‌شود.
+cmd_usage() {
+    valid_name "${NAME}" || die "نام نود معتبر نیست."
+    if [ -n "${GATEWAY}" ]; then
+        valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
+        instance_paths "${GATEWAY}"
+        logical_paths "${GATEWAY}" "${NAME}"
+        [ -f "${LOGICAL_MANIFEST}" ] || die "نود منطقی «${NAME}» زیر gateway «${GATEWAY}» پیدا نشد."
+        [ -f "${INST_MANIFEST}" ] || die "gateway با نام «${GATEWAY}» پیدا نشد."
+        [ -x "${INST_DIR}/bin/rmd-node" ] || die "باینری نود پیدا نشد؛ اول update را اجرا کنید."
+        "${INST_DIR}/bin/rmd-node" node usage -config "${INST_DIR}/node.json" -tenant "${NAME}"
+        return $?
+    fi
+    instance_paths "${NAME}"
+    [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد."
+    [ -x "${INST_DIR}/bin/rmd-node" ] || die "باینری نود پیدا نشد؛ اول update را اجرا کنید."
+    "${INST_DIR}/bin/rmd-node" node usage -config "${INST_DIR}/node.json"
+}
+
 cmd_logs() {
     valid_name "${NAME}" || die "نام نود معتبر نیست."
     case "${LOG_LINES}" in ""|*[!0-9]*) die "تعداد خط لاگ باید عدد باشد." ;; esac
@@ -1860,7 +1904,7 @@ main() {
         exit 1
     fi
     case "$1" in
-        preflight|install|join|update|restart|status|logs|uninstall|list)
+        preflight|install|join|update|restart|status|usage|logs|uninstall|list)
             COMMAND="$1"; shift ;;
         -h|--help)
             usage; exit 0 ;;
@@ -1912,13 +1956,13 @@ main() {
             resolve_bind_ip
             resolve_domain
             run_preflight
-            info "این فقط بررسی بود؛ هیچ چیزی تغییر نکرد و کد مصرف نشد. برای نصب فقط کد را وارد کنید: sudo bash install-rmd-node.sh install --name ${NAME} --mode ${MODE}"
+            info "این فقط بررسی بود؛ هیچ چیزی تغییر نکرد و کد مصرف نشد. برای نصب: sudo bash install-rmd-node.sh install --mode ${MODE} (اسم نود و کد پرسیده می‌شود)"
             ;;
         install)
-            [ -n "${NAME}" ] || NAME="node1"
+            prompt_node_name
             cmd_install
             ;;
-        join|update|restart|status|logs|uninstall)
+        join|update|restart|status|usage|logs|uninstall)
             if [ "${DRY_RUN}" = "1" ]; then
                 die "--dry-run فقط برای preflight و install است."
             fi
@@ -1928,6 +1972,7 @@ main() {
                 update) cmd_update ;;
                 restart) cmd_restart ;;
                 status) cmd_status ;;
+                usage) cmd_usage ;;
                 logs) cmd_logs ;;
                 uninstall) cmd_uninstall ;;
             esac

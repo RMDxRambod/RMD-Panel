@@ -638,6 +638,83 @@ class GatewayTest(InstallerTestCase):
         self.assertIn("alpha", resp.stdout)
         self.assertIn("pending-approval", resp.stdout)
 
+    def test_install_prompts_node_name(self):
+        # No --name: installer asks for the node name on the terminal
+        # and installs under exactly that name.
+        import pty, select
+        env = dict(os.environ)
+        env["PATH"] = f"{self.srv.bin}:{env['PATH']}"
+        env["RMD_NODE_ROOT"] = str(self.srv.root)
+        env["RMD_NODE_TEST_BINARY"] = str(self.srv.fake_binary)
+        env["RMD_NODE_HEALTH_STABLE"] = "1"
+        env["RMD_NODE_JOIN_WAIT_SECONDS"] = "0"
+        env["TMPDIR"] = str(self.srv.tmpdir)
+        env["RMD_PANEL_URL"] = "https://connect.example.com"
+        env["RMD_NODE_JOIN_CODE"] = CODE
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            ["bash", str(SCRIPT), "install", "--ip", IP2],
+            stdin=slave, stdout=slave, stderr=slave, env=env,
+            close_fds=True)
+        os.close(slave)
+        os.write(master, b"alpha-node\n")
+        out = b""
+        while True:
+            r, _, _ = select.select([master], [], [], 30)
+            if not r:
+                proc.kill(); self.fail("installer prompt timed out")
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+            if proc.poll() is not None:
+                # drain
+                try:
+                    while True:
+                        chunk = os.read(master, 4096)
+                        if not chunk: break
+                        out += chunk
+                except OSError:
+                    pass
+                break
+        proc.wait(timeout=30)
+        os.close(master)
+        text = out.decode("utf-8", "replace")
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn("اسم نود را وارد کنید", text)
+        self.assertTrue((self.srv.root / "opt/rmd-node-alpha-node").exists(), text)
+        # With --name given, it must not ask again.
+        self.srv.set_listeners([])
+        resp = self.srv.run(["install", "--name", "alpha-node", "--ip", IP2],
+                            {"RMD_NODE_JOIN_CODE": CODE})
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertNotIn("اسم نود را وارد کنید", resp.stdout + resp.stderr)
+
+    def test_usage_report_per_node(self):
+        self.assertEqual(self.join_logical("alpha").returncode, 0)
+        # The installed binary renders the report; the installer must
+        # delegate to it for this gateway/logical node only.
+        write(self.srv.root / "opt/rmd-node-gw1/bin/rmd-node",
+              '#!/bin/sh\n'
+              'echo "args:$*"\n'
+              'echo "نام نود: alpha"\n'
+              'echo "  وضعیت: آنلاین"\n'
+              'echo "  مصرف امروز: 4 مگابایت"\n'
+              'echo "  مصرف این ماه: 4 مگابایت"\n'
+              'echo "  مصرف کل: 4 مگابایت"\n')
+        resp = self.srv.run(["usage", "--gateway", "gw1", "--name", "alpha"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertIn("node usage", resp.stdout)
+        self.assertIn("-tenant alpha", resp.stdout)
+        self.assertIn("مصرف امروز", resp.stdout)
+        self.assertNotIn(CODE, resp.stdout + resp.stderr)
+        resp = self.srv.run(["usage", "--name", "gw1"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertNotIn("-tenant", resp.stdout)
+
     def test_uninstall_logical_only_itself(self):
         self.assertEqual(self.join_logical("alpha").returncode, 0)
         self.assertEqual(self.join_logical("beta").returncode, 0)

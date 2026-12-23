@@ -67,11 +67,11 @@ sudo bash install-rmd-node.sh install
 sudo bash install-rmd-node.sh status
 ```
 
-نام پیش‌فرض نمونه `node1` است. نود مستقل دوم روی IP آزاد دیگری نصب
-می‌شود و برای آن نام و IP جدا می‌دهید:
+هنگام نصب، اسم نود پرسیده می‌شود (خالی یعنی `node1`). نود مستقل دوم روی IP آزاد دیگری نصب
+می‌شود و هنگام نصب اسم تازه‌اش را وارد می‌کنید:
 
 ```bash
-sudo bash install-rmd-node.sh install --name node2 --ip 203.0.113.11
+sudo bash install-rmd-node.sh install --ip 203.0.113.11
 ```
 
 دو نود مستقل روی یک IP ممکن نیست، چون هر دو 53/80/443 را می‌خواهند؛
@@ -94,7 +94,7 @@ sudo bash install-rmd-node.sh install --name node2 --ip 203.0.113.11
 نود منطقی پروسه، bind، پورت و **کد جدا ندارد**:
 
 ```bash
-sudo bash install-rmd-node.sh install --name gw1 --mode gateway
+sudo bash install-rmd-node.sh install --mode gateway
 sudo bash install-rmd-node.sh join --gateway gw1 --name alpha
 sudo bash install-rmd-node.sh join --gateway gw1 --name beta
 sudo bash install-rmd-node.sh status --name gw1
@@ -106,6 +106,23 @@ sudo bash install-rmd-node.sh uninstall --gateway gw1 --name alpha
 restart نمی‌شود و تا تأیید مدیر در پنل، سرویس کاربر نهایی آن نود منطقی
 فعال نیست. افزودن نود منطقی، حتی وقتی 53/80/443 روی آن IP در اختیار
 gateway خودمان است، تعارض پورت ندارد.
+
+## دیدن مصرف هر نود روی سرور
+
+نودفروش روی خود سرور می‌بیند هر نود منطقی چقدر مصرف کرده است؛ مثلاً
+نودی که به یک مشتری داده شده جدا از نودی که به مشتری دیگر داده شده:
+
+```bash
+sudo bash install-rmd-node.sh usage --name gw1
+sudo bash install-rmd-node.sh usage --gateway gw1 --name alpha
+```
+
+خروجی ساده و فارسی است و برای هر نود فقط این‌ها را نشان می‌دهد: نام
+نود، آنلاین یا آفلاین، مصرف امروز، مصرف این ماه و مصرف کل. مصرف،
+ترافیک واقعی رله‌شدهٔ همان نود است، جدا شمرده و روی سرور ذخیره می‌شود
+تا بعد از ری‌استارت هم بماند؛ روز و ماه با ساعت خود سرور حساب می‌شود.
+برای حریم خصوصی، آی‌پی کاربر، نام کاربر و لینک اشتراک در این گزارش
+نمی‌آید.
 
 ## بررسی قبل از نصب (preflight) و dry-run — فقط خواندنی
 
@@ -228,10 +245,10 @@ sudo bash install-rmd-node.sh install --dry-run
 
 # نصب معمول: فقط کد یک‌بارمصرف پرسیده می‌شود
 sudo bash install-rmd-node.sh install
-sudo bash install-rmd-node.sh install --name gw1 --mode gateway
+sudo bash install-rmd-node.sh install --mode gateway
 
 # نصب با انتخاب‌های پیشرفته (همه اختیاری‌اند)
-sudo bash install-rmd-node.sh install --name node2 --ip <IP-آزاد-دیگر>
+sudo bash install-rmd-node.sh install --ip <IP-آزاد-دیگر>
                                      [--domain <دامنه>|--no-domain]
                                      [--join-code-file <فایل>]
                                      [--disable-extra-ports]
@@ -246,6 +263,7 @@ sudo bash install-rmd-node.sh update --name <نام>
 
 # وضعیت و لاگ فقط همان نمونه (بدون کد/credential)
 sudo bash install-rmd-node.sh status --name <نام> [--gateway <نام-gateway>]
+sudo bash install-rmd-node.sh usage --name <نام> [--gateway <نام-gateway>]
 sudo bash install-rmd-node.sh logs --name <نام> [--lines 80]
 sudo bash install-rmd-node.sh list
 

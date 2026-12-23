@@ -66,6 +66,7 @@ type appliedConfig struct {
 // subscriber data. `whiteprivatedns node status -config ...` prints it.
 type Status struct {
 	InstanceID     string         `json:"instance_id"`
+	Name           string         `json:"name,omitempty"`
 	NodeID         string         `json:"node_id,omitempty"`
 	Mode           Mode           `json:"mode"`
 	State          string         `json:"state"` // unjoined|joining|pending_approval|serving|disabled|rejected|expired|credential_invalid|duplicate_credential|degraded|offline|error|stopped
@@ -87,18 +88,30 @@ type Status struct {
 }
 
 type TenantStatus struct {
-	TenantID     string   `json:"tenant_id"`
-	Enabled      bool     `json:"enabled"`
-	Domain       string   `json:"domain,omitempty"`
-	AllowedPlans []string `json:"allowed_plans,omitempty"`
-	Clients      int      `json:"clients"`
-	MaxClients   int      `json:"max_clients,omitempty"`
-	ExpiresAt    int64    `json:"expires_at,omitempty"`
-	TrafficUsed  uint64   `json:"traffic_used_bytes,omitempty"`
-	TrafficCap   uint64   `json:"traffic_cap_bytes,omitempty"`
-	AllowAll     bool     `json:"allow_all"`
-	LastError    string   `json:"last_error,omitempty"`
-	Warnings     []string `json:"warnings,omitempty"`
+	TenantID string `json:"tenant_id"`
+	// Name is the logical node's display name from the panel snapshot.
+	// The seller-facing usage report shows this name only — never a
+	// subscriber name, address or subscription link.
+	Name    string `json:"name,omitempty"`
+	Enabled bool   `json:"enabled"`
+	// Online is enabled, unexpired and under the traffic cap; the CLI
+	// also requires the gateway itself to be serving and fresh.
+	Online bool `json:"online"`
+	// Relayed-traffic totals for this logical node alone (server-local
+	// day/month), persisted across restarts in its own usage ledger.
+	UsageTodayBytes uint64   `json:"usage_today_bytes"`
+	UsageMonthBytes uint64   `json:"usage_month_bytes"`
+	UsageTotalBytes uint64   `json:"usage_total_bytes"`
+	Domain          string   `json:"domain,omitempty"`
+	AllowedPlans    []string `json:"allowed_plans,omitempty"`
+	Clients         int      `json:"clients"`
+	MaxClients      int      `json:"max_clients,omitempty"`
+	ExpiresAt       int64    `json:"expires_at,omitempty"`
+	TrafficUsed     uint64   `json:"traffic_used_bytes,omitempty"`
+	TrafficCap      uint64   `json:"traffic_cap_bytes,omitempty"`
+	AllowAll        bool     `json:"allow_all"`
+	LastError       string   `json:"last_error,omitempty"`
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // writeFileAtomic0600 writes via a same-directory temp file + rename so a

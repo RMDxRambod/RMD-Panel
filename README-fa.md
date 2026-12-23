@@ -247,8 +247,8 @@ IPهای سرور، منابع و اینکه روی IP انتخابی چه کس�
 
 
 ```bash
-sudo bash install-rmd-node.sh install --name node-1
-sudo bash install-rmd-node.sh install --name node-2
+sudo bash install-rmd-node.sh install
+sudo bash install-rmd-node.sh install
 ```
 
 
@@ -363,10 +363,10 @@ go build -trimpath -ldflags="-s -w" -o bin/rmd-panel ./cmd/whiteprivatedns
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh -o install-rmd-node.sh
 
 # اول پورت‌ها را چک کنید — فقط‌خواندنی، هیچ تغییری نمی‌دهد:
-sudo bash install-rmd-node.sh preflight --name node-1
+sudo bash install-rmd-node.sh preflight
 
 # نصب (آدرس پنل + کد اتصال را می‌پرسد):
-sudo bash install-rmd-node.sh install --name node-1
+sudo bash install-rmd-node.sh install
 ```
 
 

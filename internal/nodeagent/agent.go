@@ -869,6 +869,7 @@ func (a *Agent) writeStatusLocked() {
 	}
 	st := Status{
 		InstanceID:    a.instanceID,
+		Name:          a.cfg.Name,
 		Mode:          a.cfg.Mode,
 		State:         a.state,
 		Enabled:       a.enabled,

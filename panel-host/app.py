@@ -6974,6 +6974,7 @@ def gateway_config(conn, gateway, now=None):
             tenants.append({
                 "tenant_id": node["tenant_id"],
                 "node_id": node["id"],
+                "name": node["name"],
                 "enabled": node_enabled,
                 "domain": sni_domains[0] if sni_domains else "",
                 "sni_domains": sni_domains,
@@ -9958,10 +9959,12 @@ def _reseller_join_code_page(req, reseller, gateway, raw_code):
            esc(command),
            "Run the command as root." if en else
            "دستور را با دسترسی root اجرا کنید.",
-           ("When asked for the panel address, enter %s and then "
-            "paste the join code above." % CONNECT_URL) if en else
-           ("وقتی آدرس پنل را خواست، %s را وارد کنید و بعد کد بالا "
-            "را بزنید." % CONNECT_URL),
+           ("The installer asks for the node name first; then, when "
+            "asked for the panel address, enter %s and paste the "
+            "join code above." % CONNECT_URL) if en else
+           ("نصاب اول اسم نود را می‌پرسد؛ بعد وقتی آدرس پنل را "
+            "خواست، %s را وارد کنید و کد بالا را بزنید."
+            % CONNECT_URL),
            "Come back here and approve the pending server. "
            "Until approval, no user service or config is active."
            if en else

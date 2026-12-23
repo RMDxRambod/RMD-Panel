@@ -283,7 +283,7 @@ func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*p
 			action, _ := tenant.matcher.Match(host)
 			return action == matcher.ActionProxy
 		},
-		OnTraffic:    func(delta uint64) { tenant.relayBytes.Add(delta) },
+		OnTraffic:    func(delta uint64) { tenant.addTraffic(delta) },
 		OnRelayStart: func() { tenant.activeRelays.Add(1); tenant.totalRelays.Add(1) },
 		OnRelayEnd:   func() { tenant.activeRelays.Add(-1) },
 	}, true

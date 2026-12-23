@@ -235,11 +235,12 @@ server IPs, resources, and who owns 53/80/443 on the chosen IP.
 - 443 or 53 taken (common on config-selling servers) → install stops with a clear report. Use a dedicated IP, or add a logical node under an existing RMD gateway.
 - Other services are never stopped, restarted or reconfigured.
 
-Multiple nodes on one server:
+Multiple nodes on one server — run install once per node; it asks for
+the node name each time:
 
 ```bash
-sudo bash install-rmd-node.sh install --name node-1
-sudo bash install-rmd-node.sh install --name node-2
+sudo bash install-rmd-node.sh install
+sudo bash install-rmd-node.sh install
 ```
 
 Each instance is fully separate (user, folders, config, service, credential).
@@ -335,10 +336,10 @@ Get a one-time join code from the panel first (Nodes → Add), then on the node 
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh -o install-rmd-node.sh
 
 # Check ports first — read-only, changes nothing:
-sudo bash install-rmd-node.sh preflight --name node-1
+sudo bash install-rmd-node.sh preflight
 
-# Install (asks for panel URL + join code):
-sudo bash install-rmd-node.sh install --name node-1
+# Install (asks for the node name, panel URL + join code):
+sudo bash install-rmd-node.sh install
 ```
 
 Then approve the node in the panel. Until approval, no end-user service is active.

@@ -41,8 +41,8 @@ panel-host/README.fa.md
 
 ```bash
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh -o install-rmd-node.sh
-sudo bash install-rmd-node.sh preflight --name node-1
-sudo bash install-rmd-node.sh install --name node-1
+sudo bash install-rmd-node.sh preflight
+sudo bash install-rmd-node.sh install
 ```
 
 ۳. در پایان، نود را داخل پنل تأیید کنید.

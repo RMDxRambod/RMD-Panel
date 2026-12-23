@@ -66,7 +66,7 @@ sudo bash install-rmd-node.sh install --dry-run</code></pre>
 </ol>
 <pre><code>sudo bash install-rmd-node.sh install --panel-url https://panel.example.com
 # با نام و IP:
-sudo bash install-rmd-node.sh install --panel-url https://panel.example.com --name node1 --ip 203.0.113.10</code></pre>
+sudo bash install-rmd-node.sh install --panel-url https://panel.example.com --ip 203.0.113.10</code></pre>
 <ol start="3">
 <li>IP خودکار تشخیص داده می‌شود و دامنه اختیاری است (<code>--domain</code> یا <code>--no-domain</code>). checksum باینری قبل از نصب بررسی می‌شود.</li>
 <li>خروجی موفق یعنی «<b>منتظر تأیید مدیر</b>». تا تأیید، هیچ کانفیگ کاربر/پلنی روی نود نمی‌آید و سرویس کاربر نهایی فعال نیست.</li>
@@ -81,7 +81,7 @@ sudo bash install-rmd-node.sh install --panel-url https://panel.example.com --na
 <li><b>standalone</b> (پیش‌فرض): هر نود مستقل روی IP جدا، با 53/80/443 خودش. برای نمایندهٔ بزرگ یا ایزولاسیون کامل.</li>
 <li><b>gateway</b>: یک gateway روی یک IP؛ چند نود منطقی (tenant) زیر آن در پنل تعریف می‌شوند و bind/پورت/کد جدا ندارند. برای چند نمایندهٔ کوچک روی یک سرور:</li>
 </ul>
-<pre><code>sudo bash install-rmd-node.sh install --mode gateway --name gw1</code></pre>
+<pre><code>sudo bash install-rmd-node.sh install --mode gateway</code></pre>
 <ul>
 <li>چند نمونهٔ مستقل روی یک سرور هم ممکن است، به شرط IP جدا برای هر نمونه و نام متفاوت (<code>--name node2 --ip …</code>). هر نمونه کاربر سیستمی، داده و سرویس systemd جدا دارد و update/uninstall فقط همان نمونه را لمس می‌کند.</li>
 <li>فایروال را نصاب دست نمی‌زند؛ 53 (UDP/TCP) و 80 و 443 را فقط روی IP نود خودتان باز کنید.</li>
