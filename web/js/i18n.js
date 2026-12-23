@@ -31,7 +31,7 @@
      only the trimmed core is looked up — so an entry never needs padding. */
   var FA = {
     /* --- shell, auth, login --- */
-    'RMD PANEL — SmartDNS Controller':
+    'RMD PANEL — Gaming DNS Controller':
       'RMD PANEL — کنترلر هوشمند DNS',
     'STANDALONE CONTROLLER': 'کنترلر مستقل',
     'ADMIN USERNAME': 'نام کاربری مدیر',
@@ -41,8 +41,8 @@
     'Enter your admin password': 'رمز عبور مدیر را وارد کنید',
     'Sign Out': 'خروج',
     'ONLINE · SMARTDNS': 'آنلاین · SMARTDNS',
-    'RMD PANEL Smart Controller — Low-Latency SmartDNS Engine ·':
-      'کنترلر هوشمند RMD PANEL — موتور SmartDNS با تأخیر پایین ·',
+    'RMD PANEL Smart Controller — Low-Latency Gaming DNS Engine ·':
+      'کنترلر هوشمند RMD PANEL — موتور DNS گیمینگ با تأخیر پایین ·',
 
     /* --- security setup modal --- */
     'Security Setup': 'تنظیم امنیتی',

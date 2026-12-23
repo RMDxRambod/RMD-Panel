@@ -616,7 +616,7 @@ func (a *API) handleDocs(w http.ResponseWriter, r *http.Request) {
         info: {
           title: "RMD PANEL Core REST API",
           version: "%s",
-          description: "REST API for the RMD PANEL SmartDNS Controller: AES-256-GCM encrypted subscribers, gaming presets and real-time DNS telemetry.\n\n**Authentication.** Press Authorize and paste the master API key from Settings. It travels as the X-API-Key header, or as Authorization: Bearer <key> — both are accepted, and a live dashboard session token works in either.\n\n**If Try it out answers 403 rather than 401**, the key is not the problem: the REST API is bound to localhost and this browser is not on the server. Turn on Public API in Settings, or call the API from the machine itself."
+          description: "REST API for the RMD PANEL Gaming DNS Controller: AES-256-GCM encrypted subscribers, gaming presets and real-time DNS telemetry.\n\n**Authentication.** Press Authorize and paste the master API key from Settings. It travels as the X-API-Key header, or as Authorization: Bearer <key> — both are accepted, and a live dashboard session token works in either.\n\n**If Try it out answers 403 rather than 401**, the key is not the problem: the REST API is bound to localhost and this browser is not on the server. Turn on Public API in Settings, or call the API from the machine itself."
         },
         servers: [{ url: "%s", description: "This RMD PANEL instance. Since v2.1 the API lives below the install's hidden 16-hex admin path, so the base is that path and not the host root — Try it out resolves against this value." }],
         security: [{ ApiKeyAuth: [] }, { BearerAuth: [] }],

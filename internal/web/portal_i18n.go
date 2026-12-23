@@ -365,7 +365,7 @@ var portalFa = portalText{
 var portalEn = portalText{
 	DocTitle:     "Smart Subscription",
 	ErrDocTitle:  "Subscription Error",
-	Subtitle:     "WhitePrivateDns %s • Low-Latency SmartDNS Engine",
+	Subtitle:     "WhitePrivateDns %s • Low-Latency Gaming DNS Engine",
 	PillActive:   "ACTIVE",
 	ThemeToLight: "Light mode",
 	ThemeToDark:  "Dark mode",

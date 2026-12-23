@@ -1991,6 +1991,13 @@ def normalize_host_domain(value):
     return raw if valid_domain(raw) else ""
 
 
+def panel_domain(app):
+    """The real configured panel hostname, never the documentation
+    placeholder. Empty when central_url is not configured."""
+    configured = normalize_host_domain(app.cfg.get("central_url"))
+    return "" if configured in ("", CENTRAL_DOMAIN) else configured
+
+
 def admin_domains(app):
     """Hostnames that serve the admin panel: the configured central
     URL host plus the built-in default (so changing CENTRAL_URL can
@@ -6590,7 +6597,7 @@ def handle_system(app, req, conn):
         '<dt>%s</dt><dd>%s</dd></dl></div>'
         % ("System" if en else "سیستم",
            "Panel" if en else "پنل",
-           "Panel domain" if en else "دامنه پنل", CENTRAL_DOMAIN,
+           "Panel domain" if en else "دامنه پنل", panel_domain(app) or "—",
            "Database path" if en else "مسیر دیتابیس",
            esc(app.cfg["db_path"]),
            "Gateways / nodes / users / resellers" if en else
@@ -8449,7 +8456,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.20"
+PANEL_VERSION = "1.0.21"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -12371,7 +12378,7 @@ def domain_guide_html(app, conn, reseller, lang, csrf, check_action):
            _copy_row("Type" if en else "نوع", "CNAME", lang),
            _copy_row("Name / Host", domain, lang),
            _copy_row("Target / Value" if en else "مقدار (Target)",
-                     CENTRAL_DOMAIN, lang),
+                     panel_domain(app) or "—", lang),
            _copy_row("TTL", "300", lang),
            "Record 2 — TXT (proves the domain is yours)" if en else
            "رکورد ۲ — TXT (مالکیت دامنه را ثابت می‌کند)",
@@ -14170,8 +14177,9 @@ def check_domain_dns(app, domain):
     """
     if not valid_domain(domain):
         return False, "invalid"
+    target = panel_domain(app)
     cnames = _doh_records(app, domain, "CNAME")
-    if CENTRAL_DOMAIN in cnames:
+    if target and target in cnames:
         return True, "cname"
     mine = set()
     for record in _doh_records(app, domain, "A"):
@@ -14183,7 +14191,7 @@ def check_domain_dns(app, domain):
     if not mine:
         return False, "no-public-a"
     panel = set()
-    for record in _doh_records(app, CENTRAL_DOMAIN, "A"):
+    for record in _doh_records(app, target, "A") if target else []:
         try:
             if ipaddress.ip_address(record).is_global:
                 panel.add(record)

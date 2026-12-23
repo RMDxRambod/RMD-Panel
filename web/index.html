@@ -15,7 +15,7 @@
        autofill dropdown) in the theme actually in force. Kept in sync with the
        data-theme attribute below by app.js. -->
   <meta name="color-scheme" content="dark light">
-  <title>RMD PANEL — SmartDNS Controller</title>
+  <title>RMD PANEL — Gaming DNS Controller</title>
   <!-- A drawn mark rather than the ⚡ emoji this used to be. An emoji favicon is rendered
        by the platform's emoji font, so the tab showed a different glyph on every OS — flat
        yellow on Windows, a blue-grey bolt on macOS, nothing at all in some Linux builds —
@@ -1823,7 +1823,7 @@ const client = axios.create({
 async function onBuySubscription(ctx, username) {
   const { data } = await client.post('/clients', { name: username, expires_days: 30 });
   if (data.success) {
-    ctx.reply(`🎉 SmartDNS Created!\n🔗 Register IP: ${data.data.register_url}`);
+    ctx.reply(`🎉 Gaming DNS subscription created!\n🔗 Register IP: ${data.data.register_url}`);
   }
 }</pre>
         </div>
@@ -2379,7 +2379,7 @@ async function onBuySubscription(ctx, username) {
 
     <!-- FOOTER (Clean desktop footer) -->
     <footer class="hidden md:block border-t border-slate-800/60 bg-slate-950/40 py-4 text-center text-xs text-slate-500 font-mono">
-      <span>RMD PANEL Smart Controller — Low-Latency SmartDNS Engine · <span id="app-version-footer">v2.2.0-beta</span></span>
+      <span>RMD PANEL Gaming DNS Controller — Low-Latency Gaming DNS Engine · <span id="app-version-footer">v2.2.0-beta</span></span>
     </footer>
     </main>
 

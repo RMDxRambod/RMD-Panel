@@ -180,7 +180,7 @@ async function onBuySubscription(ctx, username) {
   // window.location does not exist.
   const { data, status } = await client.post('/clients', { display_name: username, validity_days: 30 });
   if (status === 201) {
-    ctx.reply(\`SmartDNS Created! Register IP: \${ORIGIN}/ip/\${data.token}\`);
+    ctx.reply(\`Gaming DNS subscription created! Register IP: \${ORIGIN}/ip/\${data.token}\`);
   }
 }`;
   }

@@ -80,7 +80,7 @@ func TestPlainPaletteOnNonTerminal(t *testing.T) {
 // version interpolates, and it is sanitized by the caller.
 func TestBannerHasNoInterpolatedBytes(t *testing.T) {
 	b := Banner("2.2.0")
-	if !strings.Contains(b, "WhitePrivateDns") && !strings.Contains(b, "Standalone SmartDNS") {
+	if !strings.Contains(b, "WhitePrivateDns") && !strings.Contains(b, "Standalone Gaming DNS") {
 		t.Errorf("banner lost its wordmark: %q", b)
 	}
 	if strings.ContainsAny(b, "\x1b") {

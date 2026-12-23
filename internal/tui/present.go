@@ -83,7 +83,7 @@ func Banner(version string) string {
 		" | |  | | |_| | |_) |  __/ |      | |__| | |\\  |____) |",
 		" |_|  |_|\\__, | .__/ \\___|_|      |_____/|_| \\_|_____/ ",
 		"          __/ | |                                      ",
-		"         |___/|_|      Standalone SmartDNS Controller",
+		"         |___/|_|      Standalone Gaming DNS Controller",
 	}, "\n")
 }
 

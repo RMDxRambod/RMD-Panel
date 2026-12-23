@@ -135,7 +135,7 @@ const client = axios.create({
 async function onBuySubscription(ctx, username) {
   const { data } = await client.post('/clients', { name: username, expires_days: 30 });
   if (data.success) {
-    ctx.reply(`🎉 SmartDNS Created!\n🔗 Register IP: ${data.data.register_url}`);
+    ctx.reply(`🎉 Gaming DNS subscription created!\n🔗 Register IP: ${data.data.register_url}`);
   }
 }</pre>
         </div>

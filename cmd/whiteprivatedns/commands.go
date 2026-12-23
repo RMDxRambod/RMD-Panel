@@ -120,7 +120,7 @@ func dispatchPreDBCommand(args []string, cfgPath string, out, errOut io.Writer) 
 
 	switch strings.ToLower(args[0]) {
 	case "help", "-h", "--help":
-		fmt.Fprintln(out, "WhitePrivateDns - Standalone Next-Gen SmartDNS Controller")
+		fmt.Fprintln(out, "WhitePrivateDns - Standalone Gaming DNS Controller")
 		fmt.Fprintln(out, "Usage: whiteprivatedns [flags] [subcommand]")
 		fmt.Fprintln(out, "Subcommands:")
 		fmt.Fprintln(out, "  node        run one outbound-managed node instance (node -config <node.json>; node check/status too)")
