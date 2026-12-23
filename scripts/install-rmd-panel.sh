@@ -53,6 +53,7 @@ IP_MODE="${RMD_IP:-0}"
 ADMIN_EMAIL="${RMD_ADMIN_EMAIL:-}"
 DRY_RUN="${RMD_DRY_RUN:-0}"
 SHOW_INFO=0
+WITH_NODE="${RMD_WITH_NODE:-0}"
 RELEASE_SHA256=""
 
 TMP_BIN=""
@@ -91,6 +92,10 @@ RMD PANEL — نصب‌کنندهٔ پنل واحد (اوبونتو/دبیان،
                           http://<IP-سرور>:<پورت-پنل> بالا می‌آید. مینی‌اپ
                           تلگرام، وبهوک ربات و گواهی HTTPS دامنهٔ واقعی
                           می‌خواهد؛ بعداً با اجرای دوباره با --domain وصل می‌شود.
+  --with-node             پنل+نود روی همین سرور: موتور DNS داخلی پنل خاموش
+                          می‌شود تا نود جدا مالک 53/80/443 شود؛ بعد نصب‌کننده
+                          نود را روی همین IP بزنید. بدون این گزینه خود پنل
+                          نود داخلی است و DNS کاربر همین IP سرور است.
   --email <ایمیل>         ایمیل اختیاری برای گواهی Let's Encrypt
   --dry-run               فقط بررسی کن (سیستم، دامنه و آماده‌بودن نسخهٔ
                           انتشار)؛ چیزی دانلود یا نصب نمی‌شود
@@ -133,6 +138,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --domain)       [ $# -ge 2 ] || die "برای --domain مقدار بدهید."; DOMAIN="$2"; shift 2 ;;
         --ip)           IP_MODE=1; shift ;;
+        --with-node)    WITH_NODE=1; shift ;;
         --email)        [ $# -ge 2 ] || die "برای --email مقدار بدهید."; ADMIN_EMAIL="$2"; shift 2 ;;
         --dry-run)      DRY_RUN=1; shift ;;
         --show-info)    SHOW_INFO=1; shift ;;
@@ -519,6 +525,7 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
             ADMIN_EMAIL="" ;;
     esac
     if [ "${IP_MODE}" = "1" ]; then AUTO_CERT=false; IP_MODE_JSON=true; else AUTO_CERT=true; IP_MODE_JSON=false; fi
+    if [ "${WITH_NODE}" = "1" ]; then DNS_ENABLED=false; else DNS_ENABLED=true; fi
     cat > "${INSTALL_DIR}/config.json" <<EOF
 {
   "server": {
@@ -529,6 +536,8 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
     "api_key": "${GENERATED_API_KEY}",
     "api_bind": "127.0.0.1"
   },
+  "dns": {"enabled": ${DNS_ENABLED}},
+  "sniproxy": {"enabled": ${DNS_ENABLED}},
   "tls": {
     "auto_cert": ${AUTO_CERT},
     "ip_mode": ${IP_MODE_JSON},
@@ -552,11 +561,12 @@ else
     # python3 نباشد یا JSON خراب باشد، فایل دست‌نخورده می‌ماند و نصب
     # نمی‌شکند (مقادیر قدیمی در هر حال نادیده گرفته می‌شوند).
     if command -v python3 >/dev/null 2>&1; then
-        if python3 - "${INSTALL_DIR}/config.json" "${DOMAIN}" "${IP_MODE}" <<'PYEOF'
+        if python3 - "${INSTALL_DIR}/config.json" "${DOMAIN}" "${IP_MODE}" "${WITH_NODE}" <<'PYEOF'
 import json, os, stat, sys, tempfile
 path = sys.argv[1]
 want_domain = sys.argv[2] if len(sys.argv) > 2 else None
 ip_mode = len(sys.argv) > 3 and sys.argv[3] == "1"
+with_node = len(sys.argv) > 4 and sys.argv[4] == "1"
 try:
     with open(path, encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -569,6 +579,14 @@ retired = [k for k, v in cfg.items() if isinstance(v, dict)
 for k in retired:
     cfg.pop(k, None)
 changed = bool(retired)
+for section in ("dns", "sniproxy"):
+    sec = cfg.get(section)
+    if not isinstance(sec, dict):
+        sec = {}
+        cfg[section] = sec
+    if sec.get("enabled") is not (not with_node):
+        sec["enabled"] = not with_node
+        changed = True
 if want_domain is not None:
     tls = cfg.get("tls")
     if not isinstance(tls, dict):
@@ -872,3 +890,4 @@ echo "  لاگ سرویس:    journalctl -u ${SERVICE_NAME} -f"
 echo "  آپدیت:        اجرای دوبارهٔ همین دستور (با بکاپ و برگشت خودکار اگر خراب بود)"
 echo "  انتقال سرور:  بکاپ رمزگذاری‌شده + نصب روی سرور جدید و برگرداندن بکاپ؛ رمز سرور نفرستید"
 info "════════════════════════════════════════════════════════════"
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o /usr/local/bin/rmd 2>/dev/null && chmod +x /usr/local/bin/rmd && echo 'دستور مدیریت: rmd' || true

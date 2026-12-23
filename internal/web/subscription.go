@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,11 +22,33 @@ import (
 // explicitly resolving the visitor's own view of the server (the portal's
 // display-only Host fallback, which never persists anything).
 
+// isExampleHost reports placeholder names that must never reach a subscriber.
+func isExampleHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.TrimSuffix(h, ".")
+	for _, bad := range []string{"example.com", "example.net", "example.org", "example", "yourdomain", "your-domain", "mydomain", "my-domain", "placeholder", "localhost"} {
+		if h == bad || strings.HasSuffix(h, "."+bad) || strings.HasPrefix(h, bad+".") {
+			return true
+		}
+	}
+	return strings.HasSuffix(h, ".example") || strings.HasSuffix(h, ".test") || strings.HasSuffix(h, ".invalid") || strings.HasSuffix(h, ".local")
+}
+
+func isIPLiteral(h string) bool { return net.ParseIP(strings.Trim(h, "[]")) != nil }
+
+func realHost(host string) string {
+	h := safeHostDisplay(strings.TrimSpace(host))
+	if isExampleHost(h) {
+		return ""
+	}
+	return h
+}
+
 // effectivePanelDomain returns the hostname the panel presents: the configured
 // TLS domain when there is one, else "" and the caller falls back to an IP.
 func (ws *WebServer) effectivePanelDomain() string {
 	if ws.tlsSettings != nil {
-		if d := safeHostDisplay(ws.tlsSettings.GetDomain()); d != "" {
+		if d := realHost(ws.tlsSettings.GetDomain()); d != "" {
 			return d
 		}
 	}
@@ -38,7 +61,7 @@ func (ws *WebServer) effectivePanelDomain() string {
 // once instead of twice.
 func (ws *WebServer) effectiveSubscriptionDomain() string {
 	if ws.subSettings != nil {
-		if d := safeHostDisplay(ws.subSettings.GetDomain()); d != "" {
+		if d := realHost(ws.subSettings.GetDomain()); d != "" {
 			return d
 		}
 	}
@@ -99,7 +122,7 @@ func (ws *WebServer) subscriptionOrigin() string {
 // hardcoded 8443), and no two guesses agreed.
 func (ws *WebServer) dohURL() string {
 	ws.dnsMu.RLock()
-	if ws.dnsCfg != nil && ws.dnsCfg.PublicDoHURL != "" {
+	if ws.dnsCfg != nil && ws.dnsCfg.PublicDoHURL != "" && !strings.Contains(strings.ToLower(ws.dnsCfg.PublicDoHURL), "example.") {
 		url := ws.dnsCfg.PublicDoHURL
 		ws.dnsMu.RUnlock()
 		return url
@@ -111,13 +134,16 @@ func (ws *WebServer) dohURL() string {
 	ws.dnsMu.RUnlock()
 	host := ""
 	if ws.tlsSettings != nil {
-		host = strings.TrimSpace(ws.tlsSettings.GetDoTDomain())
+		host = realHost(ws.tlsSettings.GetDoTDomain())
 	}
 	if host == "" {
 		host = ws.effectivePanelDomain()
 	}
 	if host == "" {
-		host = ws.effectiveSubscriptionDomain()
+		// DoH needs a real HTTPS domain; an IP/example link would fail cert checks.
+		if d := realHost(ws.effectiveSubscriptionDomain()); d != "" && !isIPLiteral(d) {
+			host = d
+		}
 	}
 	if host == "" {
 		return ""

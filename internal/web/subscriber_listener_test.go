@@ -197,7 +197,7 @@ func TestSubscriberTLSFollowsThePanelScheme(t *testing.T) {
 	// A domain forces HTTPS on the panel (see Start), so the portal follows and
 	// now needs a certificate it does not have — which is an error, not a
 	// silent fall back to the panel's cert for a name it does not cover.
-	ws.tlsSettings.Domain = "portal.example"
+	ws.tlsSettings.Domain = "portal.rmd.ir"
 	if _, err := ws.subscriberTLSConfig(); err == nil {
 		t.Error("an HTTPS panel with no certificate produced a plain portal config; the " +
 			"subscriber link says https and the handshake would fail")
@@ -222,13 +222,13 @@ func TestSubscriberOwnCertificateIsHTTPSOnAnHTTPPanel(t *testing.T) {
 	// package believe a certificate exists.
 	ws.SetACMEManager(acme.NewManager("", "", filepath.Join(t.TempDir(), "acme"), nil))
 
-	certPath, keyPath, _ := writeTestChainPair(t, "sub.example")
+	certPath, keyPath, _ := writeTestChainPair(t, "sub.rmd.ir")
 	acmeDir := ws.acmeDir()
 	if err := os.MkdirAll(acmeDir, 0o700); err != nil {
 		t.Fatalf("mkdir acme dir: %v", err)
 	}
-	acmeCert := filepath.Join(acmeDir, "sub.example.crt")
-	acmeKey := filepath.Join(acmeDir, "sub.example.key")
+	acmeCert := filepath.Join(acmeDir, "sub.rmd.ir.crt")
+	acmeKey := filepath.Join(acmeDir, "sub.rmd.ir.key")
 	if err := os.Rename(certPath, acmeCert); err != nil {
 		t.Fatalf("move cert: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestSubscriberOwnCertificateIsHTTPSOnAnHTTPPanel(t *testing.T) {
 	}
 
 	if err := ws.subSettings.Apply(database.SubscriptionSnapshot{
-		Enabled: true, URIPath: "/sub", Domain: "sub.example",
+		Enabled: true, URIPath: "/sub", Domain: "sub.rmd.ir",
 		Port: 18443,
 	}, nil); err != nil {
 		t.Fatalf("Apply: %v", err)
@@ -254,7 +254,7 @@ func TestSubscriberOwnCertificateIsHTTPSOnAnHTTPPanel(t *testing.T) {
 		t.Fatal("a distinct subscription domain produced no TLS config — the " +
 			"listener would speak plain HTTP while the links say https")
 	}
-	if origin := ws.subscriptionOrigin(); !strings.HasPrefix(origin, "https://sub.example:18443") {
+	if origin := ws.subscriptionOrigin(); !strings.HasPrefix(origin, "https://sub.rmd.ir:18443") {
 		t.Errorf("subscriptionOrigin = %q, want an https origin naming the record's domain and port", origin)
 	}
 }
@@ -276,15 +276,15 @@ func TestSubscriberDomainChangeRefusesWithoutTheNewPairsCert(t *testing.T) {
 	if err := os.MkdirAll(acmeDir, 0o700); err != nil {
 		t.Fatalf("mkdir acme dir: %v", err)
 	}
-	certPath, keyPath, _ := writeTestChainPair(t, "x.example")
-	if err := os.Rename(certPath, filepath.Join(acmeDir, "x.example.crt")); err != nil {
+	certPath, keyPath, _ := writeTestChainPair(t, "x.rmd.ir")
+	if err := os.Rename(certPath, filepath.Join(acmeDir, "x.rmd.ir.crt")); err != nil {
 		t.Fatalf("move cert: %v", err)
 	}
-	if err := os.Rename(keyPath, filepath.Join(acmeDir, "x.example.key")); err != nil {
+	if err := os.Rename(keyPath, filepath.Join(acmeDir, "x.rmd.ir.key")); err != nil {
 		t.Fatalf("move key: %v", err)
 	}
 	if err := ws.subSettings.Apply(database.SubscriptionSnapshot{
-		Enabled: true, URIPath: "/sub", Domain: "x.example", Port: 18443,
+		Enabled: true, URIPath: "/sub", Domain: "x.rmd.ir", Port: 18443,
 	}, nil); err != nil {
 		t.Fatalf("Apply X: %v", err)
 	}
@@ -296,10 +296,10 @@ func TestSubscriberDomainChangeRefusesWithoutTheNewPairsCert(t *testing.T) {
 	// The old record shape (manual paths pointing at X) is what the legacy
 	// save produced; the new listener must not honor it for Y.
 	if err := ws.subSettings.Apply(database.SubscriptionSnapshot{
-		Enabled: true, URIPath: "/sub", Domain: "y.example", Port: 18443,
+		Enabled: true, URIPath: "/sub", Domain: "y.rmd.ir", Port: 18443,
 		UsePanelCertificate: false,
-		CertPath:            filepath.Join(acmeDir, "x.example.crt"),
-		KeyPath:             filepath.Join(acmeDir, "x.example.key"),
+		CertPath:            filepath.Join(acmeDir, "x.rmd.ir.crt"),
+		KeyPath:             filepath.Join(acmeDir, "x.rmd.ir.key"),
 	}, nil); err != nil {
 		t.Fatalf("Apply Y: %v", err)
 	}

@@ -565,7 +565,7 @@ func (ws *WebServer) BuildDoHHandler() http.Handler {
 // Every other shape follows the panel's scheme.
 func (ws *WebServer) subscriberHTTPS() bool {
 	if ws.subSettings != nil {
-		if d := strings.TrimSpace(ws.subSettings.GetDomain()); d != "" {
+		if d := realHost(ws.subSettings.GetDomain()); d != "" {
 			panel := ws.effectivePanelDomain()
 			if panel == "" {
 				panel = ws.settings.GetPublicIP()
@@ -1248,8 +1248,11 @@ func (ws *WebServer) panelHTTPS() bool {
 	if ws.tlsSettings == nil {
 		return false
 	}
-	if strings.TrimSpace(ws.tlsSettings.GetDomain()) != "" {
+	if realHost(ws.tlsSettings.GetDomain()) != "" {
 		return true
+	}
+	if isExampleHost(ws.tlsSettings.GetDomain()) {
+		return false
 	}
 	return ws.tlsSettings.PanelHTTPS
 }

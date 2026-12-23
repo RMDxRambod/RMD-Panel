@@ -140,6 +140,10 @@ die_conflict() {
     printf '✕ تعارض پورت — نصب قبل از هر تغییری متوقف شد.\n' >&2
     printf '%s\n' "${CONFLICT_REPORT}" >&2
     printf '%s\n' "هیچ سرویس دیگری متوقف یا دست‌کاری نشد و چیزی روی سرور تغییر نکرد." >&2
+    case "${CONFLICT_REPORT}" in
+        *rmd-panel*)
+            printf '%s\n' "پنل روی همین سرور است: اگر کاربرها داخل همان پنل‌اند نود جدا لازم نیست و DNS کاربر همین IP سرور است. اگر نود برای پنل هاست می‌خواهید، اول بزنید: sudo bash install-rmd-panel.sh --with-node و بعد دوباره نصب نود را روی همین IP بزنید." >&2 ;;
+    esac
     printf '%s\n' "کد یک‌بارمصرف مصرف نشد. راه‌حل: برای نود مستقل یک IP آزاد دیگر با --ip بدهید، یا روی همین IP نود تازه را با install و اسم و آدرس پنل و کد همان مشتری به‌عنوان اتصال جدا به gateway موجود اضافه کنید، یا سرویس اشغال‌کننده را خودتان جابه‌جا کنید." >&2
     exit 2
 }
@@ -3043,3 +3047,5 @@ main() {
 }
 
 main "$@"
+# دستور مدیریت rmd (منوی فارسی)
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o /usr/local/bin/rmd 2>/dev/null && chmod +x /usr/local/bin/rmd && echo 'دستور مدیریت: rmd' || true

@@ -236,6 +236,14 @@ func main() {
 		log.Fatalf("[Main] Refusing to start with unreadable persisted settings: %v", err)
 	}
 
+	if isExampleDomain(tlsSettings.Domain) {
+		tlsSettings.Domain = ""
+		tlsSettings.PanelHTTPS = false
+	}
+	if isExampleDomain(subscriptionSettings.Domain) {
+		subscriptionSettings.Domain = ""
+	}
+
 	// One-time v2.2.0 convergence: an upgrading database lands on the whitelist
 	// default. The load above already ran and holds the pre-migration value; the
 	// migration writes allow_all=false only when its marker is absent, so the

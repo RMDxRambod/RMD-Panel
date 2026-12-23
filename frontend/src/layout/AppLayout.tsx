@@ -8,6 +8,8 @@ import {
   SettingOutlined,
   ShoppingOutlined,
   TeamOutlined,
+  CloudServerOutlined,
+  CrownOutlined,
 } from '@ant-design/icons'
 import { Avatar, Button, Drawer, Dropdown, Grid, Input, Layout, Menu, Typography } from 'antd'
 import { useState } from 'react'
@@ -27,8 +29,10 @@ const { Sider, Header, Content } = Layout
 // theme, sign-out — lives under Settings or the profile menu.
 const ITEMS = [
   { key: '/overview', icon: <DashboardOutlined />, label: 'nav.dashboard', adminOnly: false },
+  { key: '/servers', icon: <CloudServerOutlined />, label: 'nav.servers', adminOnly: false },
   { key: '/clients', icon: <TeamOutlined />, label: 'nav.users', adminOnly: false },
-  { key: '/settings?tab=bot', icon: <ShoppingOutlined />, label: 'nav.orders', adminOnly: true },
+  { key: '/resellers', icon: <CrownOutlined />, label: 'nav.resellers', adminOnly: true },
+  { key: '/sales', icon: <ShoppingOutlined />, label: 'nav.orders', adminOnly: true },
   { key: '/settings', icon: <SettingOutlined />, label: 'nav.settings', adminOnly: true },
 ]
 
@@ -37,7 +41,7 @@ export default function AppLayout() {
   const { mode, setMode, slogan } = useMode()
   const { data: me } = useMe()
   const nav = useNavigate()
-  const { pathname, search } = useLocation()
+  const { pathname } = useLocation()
   const screens = Grid.useBreakpoint()
   const mobile = screens.md === false
   const [collapsed, setCollapsed] = useState(false)
@@ -48,13 +52,12 @@ export default function AppLayout() {
     <Menu
       mode="inline"
       selectedKeys={[
-        pathname.startsWith('/clients')
-          ? '/clients'
-          : pathname.startsWith('/settings')
-            ? new URLSearchParams(search).get('tab') === 'bot'
-              ? '/settings?tab=bot'
-              : '/settings'
-            : '/overview',
+        pathname.startsWith('/clients') ? '/clients'
+          : pathname.startsWith('/servers') ? '/servers'
+          : pathname.startsWith('/resellers') ? '/resellers'
+          : pathname.startsWith('/sales') ? '/sales'
+          : pathname.startsWith('/settings') ? '/settings'
+          : '/overview',
       ]}
       items={ITEMS.filter((i) => !i.adminOnly || !me || me.role === 'admin').map((i) => ({ key: i.key, icon: i.icon, label: t(i.label) }))}
       onClick={({ key }) => {

@@ -86,7 +86,7 @@ ${dohLink}`
     : ''
   const serverLine = dnsIP || '(server address not configured)'
   const secretLine = secret ? secret : '(no secret on file — regenerate it in the panel)'
-  return `🎮 اکانت SmartDNS شما آماده است
+  return `🎮 اشتراک DNS گیمینگ شما آماده است
 
 🔹 پروفایل : ${profileFa}
 🔹 کد کاربری : ${clientId}

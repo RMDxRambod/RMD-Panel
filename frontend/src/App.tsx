@@ -15,6 +15,7 @@ import Logs from './pages/Logs'
 import Overview from './pages/Overview'
 import Policies from './pages/Policies'
 import Settings from './pages/Settings'
+import { Resellers, Servers } from './pages/Unified'
 import { themeFor, ThemeModeProvider, useMode } from './theme'
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 1000, refetchOnWindowFocus: false } } })
@@ -37,6 +38,9 @@ function Themed() {
               <Route index element={<Navigate to="/overview" replace />} />
               <Route path="overview" element={<Overview />} />
               <Route path="clients" element={<Clients />} />
+              <Route path="servers" element={<Servers />} />
+              <Route path="resellers" element={<Resellers />} />
+              <Route path="sales" element={<Navigate to="/settings?tab=bot" replace />} />
               <Route path="policies" element={<Policies />} />
               <Route path="logs" element={<Logs />} />
               <Route path="api" element={<ApiGateway />} />

@@ -232,13 +232,16 @@ func applyConfigFile(path string, server *database.ServerSettings, dns *database
 		}
 		if t.Domain != nil {
 			tls.Domain = *t.Domain
+			if isExampleDomain(tls.Domain) {
+				tls.Domain = ""
+			}
 			// A non-empty domain implies the panel serves TLS (v2.1.0 installer
 			// contract). An explicitly empty domain remains HTTP: with
 			// ip_mode=true it is the installer's IP install (binds the
 			// configured address), without it the loopback-only
 			// development/recovery mode. Either way startup must not try
 			// to validate a CA certificate for no hostname.
-			tls.PanelHTTPS = strings.TrimSpace(*t.Domain) != ""
+			tls.PanelHTTPS = strings.TrimSpace(tls.Domain) != ""
 		}
 		if t.Email != nil {
 			tls.Email = *t.Email
@@ -310,4 +313,14 @@ func applyRulesFromConfig(path string, m *matcher.Matcher) {
 	if applied > 0 {
 		log.Printf("[Main] Applied %d rule toggles from config file %s", applied, path)
 	}
+}
+
+func isExampleDomain(d string) bool {
+	h := strings.ToLower(strings.TrimSpace(d))
+	for _, bad := range []string{"example.com", "example.net", "example.org", "yourdomain", "your-domain", "mydomain", "placeholder", "localhost"} {
+		if h == bad || strings.HasSuffix(h, "."+bad) || strings.HasPrefix(h, bad+".") {
+			return true
+		}
+	}
+	return strings.HasSuffix(h, ".example") || strings.HasSuffix(h, ".test") || strings.HasSuffix(h, ".invalid")
 }

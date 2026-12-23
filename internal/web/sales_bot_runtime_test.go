@@ -224,7 +224,7 @@ func sbSaveBot(t *testing.T, h http.Handler, tok, body string) map[string]any {
 func sbSetupBot(t *testing.T) (*WebServer, http.Handler, string, *fakeTelegram, func()) {
 	t.Helper()
 	ws, h, tok, cleanup := panelWeb(t)
-	ws.tlsSettings.Domain = "panel.example.com"
+	ws.tlsSettings.Domain = "panel.rmd.ir"
 	ws.settings.WebPort = 443
 	fake := newFakeTelegram(t, ws)
 	body := fmt.Sprintf(`{"enabled":true,"token":%q,"admin_id":"111",
@@ -239,7 +239,7 @@ func sbSetupBot(t *testing.T) (*WebServer, http.Handler, string, *fakeTelegram, 
 func sbWebhook(t *testing.T, ws *WebServer, secret, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, salesBotWebhookPath, strings.NewReader(body))
-	req.Host = "panel.example.com"
+	req.Host = "panel.rmd.ir"
 	req.Header.Set("Content-Type", "application/json")
 	if secret != "" {
 		req.Header.Set("X-Telegram-Bot-Api-Secret-Token", secret)
@@ -277,7 +277,7 @@ func TestSalesBotSaveConnectsWebhook(t *testing.T) {
 	if stored.WebhookSecret == "" {
 		t.Fatal("webhook secret not stored")
 	}
-	if url, _ := sets[0].payload["url"].(string); url != "https://panel.example.com"+salesBotWebhookPath {
+	if url, _ := sets[0].payload["url"].(string); url != "https://panel.rmd.ir"+salesBotWebhookPath {
 		t.Errorf("webhook url = %q", url)
 	}
 	if secret, _ := sets[0].payload["secret_token"].(string); secret != stored.WebhookSecret {
@@ -480,7 +480,7 @@ func TestSalesBotWebhookRulesGateAndPurchase(t *testing.T) {
 func TestSalesBotAnswersWithoutActivation(t *testing.T) {
 	ws, _, _, cleanup := panelWeb(t)
 	defer cleanup()
-	ws.tlsSettings.Domain = "panel.example.com"
+	ws.tlsSettings.Domain = "panel.rmd.ir"
 	fake := newFakeTelegram(t, ws)
 	ws.saveSalesBot(salesBotSettings{
 		Enabled: true, Token: sbTestToken1, AdminID: "111",
@@ -536,7 +536,7 @@ func TestSalesBotExpiryReminders(t *testing.T) {
 func TestSalesBotTelegramFailureKeepsSettings(t *testing.T) {
 	ws, h, tok, cleanup := panelWeb(t)
 	defer cleanup()
-	ws.tlsSettings.Domain = "panel.example.com"
+	ws.tlsSettings.Domain = "panel.rmd.ir"
 	ws.settings.WebPort = 443
 	fake := newFakeTelegram(t, ws)
 	fake.fail = map[string]bool{"setWebhook": true}
@@ -736,19 +736,19 @@ func TestSalesBotWebhookOnSubscriptionDomain(t *testing.T) {
 	ws, _, _, fake, cleanup := sbSetupBot(t)
 	defer cleanup()
 	ws.SetSubscriptionSettings(&database.SubscriptionSettings{
-		Enabled: true, Domain: "sub.example.com", Port: 8443, URIPath: "/sub",
+		Enabled: true, Domain: "sub.rmd.ir", Port: 8443, URIPath: "/sub",
 	})
 	url, err := ws.salesBotWebhookURL()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if url != "https://sub.example.com:8443"+salesBotWebhookPath {
+	if url != "https://sub.rmd.ir:8443"+salesBotWebhookPath {
 		t.Errorf("webhook url = %q", url)
 	}
 	secret := ws.loadSalesBot().WebhookSecret
 	fake.reset()
 	req := httptest.NewRequest(http.MethodPost, salesBotWebhookPath, strings.NewReader(sbMsgUpdate(1, 222, "buyer", "/start")))
-	req.Host = "sub.example.com:8443"
+	req.Host = "sub.rmd.ir:8443"
 	req.Header.Set("X-Telegram-Bot-Api-Secret-Token", secret)
 	w := httptest.NewRecorder()
 	ws.subscriberSurface().ServeHTTP(w, req)

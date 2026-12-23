@@ -4571,7 +4571,8 @@ def settings_tabs(lang, active):
     items = (("general", t(lang, "general")),
              ("bot", "Sales bot" if lang == "en" else "ربات فروش"),
              ("backup", t(lang, "backup")),
-             ("appearance", t(lang, "appearance")))
+             ("appearance", t(lang, "appearance")),
+             ("advanced", "API & advanced" if lang == "en" else "API و پیشرفته"))
     return '<div class="page-head"><h1>%s</h1></div><div class="tabs">%s</div>' % (
         t(lang, "settings"), "".join(
             '<a href="/admin/settings?tab=%s"%s>%s</a>' % (
@@ -6338,9 +6339,17 @@ def handle_system(app, req, conn):
            "فاصله اتصال خودکار نود (ثانیه)", HEARTBEAT_INTERVAL_SECONDS,
            "Server time" if en else "زمان سرور", fmt_ts(app.now())))
     tab = req.query.get("tab", "general")
-    if tab not in ("general", "backup", "appearance"):
+    if tab not in ("general", "backup", "appearance", "advanced"):
         tab = "general"
-    if tab == "appearance":
+    if tab == "advanced":
+        content = ('<div class="card"><h2>API</h2><p>%s</p>'
+                   '<p class="mono">POST /api/node/join · POST /api/node/heartbeat</p>'
+                   '<p>%s</p></div>' % (
+                       "Node join/heartbeat API is built into this panel; the server panel also exposes its REST API under Settings → Advanced."
+                       if en else "API اتصال و وضعیت نود داخل همین پنل است؛ پنل سرور هم API خودش را زیر تنظیمات ← پیشرفته دارد.",
+                       "Same sections in both panels: dashboard, servers, users, resellers, sales, settings. Mini-app and resellers live here; DNS engine, policies, live queries and API gateway live on the server panel under Advanced."
+                       if en else "بخش‌های هر دو پنل یکی است: داشبورد، سرورها، کاربران، نماینده‌ها، فروش، تنظیمات. مینی‌اپ و نماینده اینجاست؛ موتور DNS، سیاست‌ها، کوئری زنده و درگاه API در پنل سرور زیر پیشرفته است.")) + exports + system
+    elif tab == "appearance":
         content = appearance
     elif tab == "backup":
         content = backup_section + exports
@@ -8157,7 +8166,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.9"
+PANEL_VERSION = "1.0.10"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",

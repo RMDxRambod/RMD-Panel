@@ -117,7 +117,7 @@ func TestSalesBotSettingsMasked(t *testing.T) {
 	ws, h, tok, cleanup := panelWeb(t)
 	defer cleanup()
 
-	ws.tlsSettings.Domain = "panel.example.com"
+	ws.tlsSettings.Domain = "panel.rmd.ir"
 	ws.settings.WebPort = 443
 	var gotPaths []string
 	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

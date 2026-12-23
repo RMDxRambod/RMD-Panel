@@ -298,7 +298,7 @@ func TestConfigTLSBlock(t *testing.T) {
 	path := writeConfig(t, `{
 	  "tls": {
 	    "auto_cert": true,
-	    "domain": "dns.example",
+	    "domain": "dns.rmd.ir",
 	    "email": "ops@example",
 	    "cert_file": "/etc/ssl/x.pem",
 	    "key_file": "/etc/ssl/x.key"
@@ -311,7 +311,7 @@ func TestConfigTLSBlock(t *testing.T) {
 	if !tls.AutoRenewACME {
 		t.Error("auto_cert was not mapped onto AutoRenewACME")
 	}
-	if tls.Domain != "dns.example" || tls.Email != "ops@example" {
+	if tls.Domain != "dns.rmd.ir" || tls.Email != "ops@example" {
 		t.Errorf("tls domain/email = %q/%q", tls.Domain, tls.Email)
 	}
 	if tls.CertPath != "/etc/ssl/x.pem" || tls.KeyPath != "/etc/ssl/x.key" {
@@ -339,7 +339,7 @@ func TestConfigRetiredBlockIgnored(t *testing.T) {
 	server, dns, sni, tls := defaults()
 	path := writeConfig(t, `{
 		"server": {"web_port": 8444},
-		"tls": {"domain": "panel.example.com"},
+		"tls": {"domain": "panel.rmd.ir"},
 		"retired_model": {
 			"public_key": "attacker-controlled-key",
 			"server_url": "https://evil.example.com"
@@ -349,7 +349,7 @@ func TestConfigRetiredBlockIgnored(t *testing.T) {
 	if server.WebPort != 8444 {
 		t.Errorf("web_port = %d, want 8444 (rest of config still applied)", server.WebPort)
 	}
-	if tls.Domain != "panel.example.com" {
-		t.Errorf("tls domain = %q, want panel.example.com", tls.Domain)
+	if tls.Domain != "panel.rmd.ir" {
+		t.Errorf("tls domain = %q, want panel.rmd.ir", tls.Domain)
 	}
 }

@@ -165,7 +165,7 @@ func TestPortalShowsProfileOnAnyHost(t *testing.T) {
 
 	// Portal shows the profile while active.
 	req := httptest.NewRequest(http.MethodGet, "/sub/"+subToken, nil)
-	req.Host = "panel.example.com"
+	req.Host = "panel.rmd.ir"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Gaming") ||
@@ -189,7 +189,7 @@ func TestSalesBotContractEndpoints(t *testing.T) {
 	defer cleanup()
 	// The in-binary bot reconciles its webhook on save; point Telegram at
 	// a local fake so the test never calls the real Bot API.
-	ws.tlsSettings.Domain = "panel.example.com"
+	ws.tlsSettings.Domain = "panel.rmd.ir"
 	ws.settings.WebPort = 443
 	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

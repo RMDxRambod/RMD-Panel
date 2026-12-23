@@ -11,21 +11,21 @@ func TestPublicDoHURLIsAuthenticatedValidatedAndPersisted(t *testing.T) {
 	ws, h, token, cleanup := authedServer(t)
 	defer cleanup()
 	path := "/api/settings/doh-url"
-	if w := postJSON(t, h, path, `{"url":"https://doh.example.com/dns-query"}`, ""); w.Code != http.StatusUnauthorized {
+	if w := postJSON(t, h, path, `{"url":"https://doh.rmd.ir/dns-query"}`, ""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous save = %d, want 401", w.Code)
 	}
 	for _, raw := range []string{
-		"http://doh.example.com/dns-query",
-		"https://user:pass@doh.example.com/dns-query",
-		"https://doh.example.com/other",
-		"https://doh.example.com/dns-query?token=secret",
-		"https://doh.example.com/dns-query#fragment",
+		"http://doh.rmd.ir/dns-query",
+		"https://user:pass@doh.rmd.ir/dns-query",
+		"https://doh.rmd.ir/other",
+		"https://doh.rmd.ir/dns-query?token=secret",
+		"https://doh.rmd.ir/dns-query#fragment",
 	} {
 		if w := postJSON(t, h, path, `{"url":"`+raw+`"}`, token); w.Code != http.StatusBadRequest {
 			t.Errorf("invalid URL %q saved: %d", raw, w.Code)
 		}
 	}
-	const address = "https://doh.example.com/dns-query"
+	const address = "https://doh.rmd.ir/dns-query"
 	if w := postJSON(t, h, path, `{"url":"`+address+`"}`, token); w.Code != http.StatusOK {
 		t.Fatalf("save = %d: %s", w.Code, w.Body.String())
 	}

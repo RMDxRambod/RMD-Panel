@@ -276,7 +276,10 @@ var sbForbiddenBuyerRefs = []struct {
 	{sbPattern([]byte{0x2d, 0xf2, 0x32, 0x06, 0xcf, 0x7d, 0x6c, 0xa3, 0x0e, 0xf1, 0x66, 0x05, 0x87, 0x45}, 10), "shop"},
 }
 
+var sbExampleHostRe = regexp.MustCompile(`(?i)([a-z0-9-]+\.)*example\.(com|net|org)`)
+
 func sbScrubBuyerText(text string) string {
+	text = sbExampleHostRe.ReplaceAllString(text, "اشتراک")
 	for _, f := range sbForbiddenBuyerRefs {
 		text = f.re.ReplaceAllString(text, f.with)
 	}

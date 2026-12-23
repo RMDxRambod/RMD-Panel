@@ -33,15 +33,15 @@ func TestSubscriptionOriginFallsBackThroughTheChain(t *testing.T) {
 	}
 
 	// Panel domain configured: the subscription host is the panel's.
-	ws.tlsSettings.Domain = "panel.example"
-	if got := ws.effectiveSubscriptionDomain(); got != "panel.example" {
-		t.Errorf("with only the panel domain, host = %q, want panel.example", got)
+	ws.tlsSettings.Domain = "panel.rmd.ir"
+	if got := ws.effectiveSubscriptionDomain(); got != "panel.rmd.ir" {
+		t.Errorf("with only the panel domain, host = %q, want panel.rmd.ir", got)
 	}
 
 	// Subscription domain of its own: it wins.
-	ws.subSettings.Domain = "sub.example"
-	if got := ws.effectiveSubscriptionDomain(); got != "sub.example" {
-		t.Errorf("with a subscription domain, host = %q, want sub.example", got)
+	ws.subSettings.Domain = "sub.rmd.ir"
+	if got := ws.effectiveSubscriptionDomain(); got != "sub.rmd.ir" {
+		t.Errorf("with a subscription domain, host = %q, want sub.rmd.ir", got)
 	}
 }
 
@@ -51,19 +51,19 @@ func TestRegisterLinkSchemeAndPort(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
 
-	ws.tlsSettings = &database.TLSSettings{Domain: "panel.example", PanelHTTPS: true}
-	ws.subSettings = &database.SubscriptionSettings{Domain: "panel.example"}
+	ws.tlsSettings = &database.TLSSettings{Domain: "panel.rmd.ir", PanelHTTPS: true}
+	ws.subSettings = &database.SubscriptionSettings{Domain: "panel.rmd.ir"}
 	ws.settings.WebPort = 8443
 	ws.settings.PublicIP = "203.0.113.10"
 
 	link := ws.registerLink("tok123")
-	if link != "https://panel.example:8443/ip/tok123" {
-		t.Errorf("registerLink = %q, want https://panel.example:8443/ip/tok123", link)
+	if link != "https://panel.rmd.ir:8443/ip/tok123" {
+		t.Errorf("registerLink = %q, want https://panel.rmd.ir:8443/ip/tok123", link)
 	}
 
 	// Port 443 is the https default and must not be appended.
 	ws.settings.WebPort = 443
-	if link := ws.registerLink("tok123"); link != "https://panel.example/ip/tok123" {
+	if link := ws.registerLink("tok123"); link != "https://panel.rmd.ir/ip/tok123" {
 		t.Errorf("registerLink with port 443 = %q, want the port-free form", link)
 	}
 
@@ -98,7 +98,7 @@ func TestSubscriptionOriginSameAsPanel(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
 
-	ws.tlsSettings = &database.TLSSettings{Domain: "panel.example"}
+	ws.tlsSettings = &database.TLSSettings{Domain: "panel.rmd.ir"}
 	ws.subSettings = &database.SubscriptionSettings{UsePanelCertificate: true}
 	ws.settings.PublicIP = "203.0.113.10"
 
@@ -106,18 +106,18 @@ func TestSubscriptionOriginSameAsPanel(t *testing.T) {
 		t.Error("an unset subscription domain must read as the panel origin")
 	}
 
-	ws.subSettings.Domain = "PANEL.example"
+	ws.subSettings.Domain = "PANEL.rmd.ir"
 	if !ws.subscriptionOriginSameAsPanel() {
-		t.Error("domain comparison is case-insensitive: PANEL.example is panel.example")
+		t.Error("domain comparison is case-insensitive: PANEL.rmd.ir is panel.rmd.ir")
 	}
 
-	ws.subSettings.Domain = "sub.example"
+	ws.subSettings.Domain = "sub.rmd.ir"
 	ws.subSettings.UsePanelCertificate = true
 	if ws.subscriptionOriginSameAsPanel() {
 		t.Error("a different domain with the panel-cert flag is still a different origin")
 	}
 
-	ws.subSettings.Domain = "panel.example"
+	ws.subSettings.Domain = "panel.rmd.ir"
 	ws.subSettings.UsePanelCertificate = false
 	if ws.subscriptionOriginSameAsPanel() {
 		t.Error("the same domain with the panel-cert flag off means the operator intends a separate pair")
@@ -136,16 +136,16 @@ func TestSubscriptionSettingsRequireSeparateCertificate(t *testing.T) {
 	// Isolated CertDir so no leaked pair can satisfy the check.
 	ws.SetACMEManager(acme.NewManager("", "", filepath.Join(t.TempDir(), "acme"), nil))
 
-	ws.tlsSettings = &database.TLSSettings{Domain: "panel.example"}
+	ws.tlsSettings = &database.TLSSettings{Domain: "panel.rmd.ir"}
 
-	ws.subSettings = &database.SubscriptionSettings{Domain: "panel.example", UsePanelCertificate: true}
+	ws.subSettings = &database.SubscriptionSettings{Domain: "panel.rmd.ir", UsePanelCertificate: true}
 	if problem := ws.validateSubscriptionCertificate(); problem != "" {
 		t.Errorf("same-origin mode reported %q, want no problem", problem)
 	}
 
 	// Different domain, no ACME pair on disk: refusing the save is the whole
 	// point, and the refusal must name the Let's Encrypt button.
-	ws.subSettings.Domain = "sub.example"
+	ws.subSettings.Domain = "sub.rmd.ir"
 	ws.subSettings.CertPath = "certs/manual.pem" // legacy form paths are ignored
 	ws.subSettings.KeyPath = "certs/manual.key"
 	problem := ws.validateSubscriptionCertificate()
@@ -163,15 +163,15 @@ func TestSubscriptionSettingsRequireSeparateCertificate(t *testing.T) {
 	if err := os.MkdirAll(acmeDir, 0o700); err != nil {
 		t.Fatalf("mkdir acme dir: %v", err)
 	}
-	certPath, keyPath, _ := writeTestChainPair(t, "sub.example")
-	if err := os.Rename(certPath, filepath.Join(acmeDir, "sub.example.crt")); err != nil {
+	certPath, keyPath, _ := writeTestChainPair(t, "sub.rmd.ir")
+	if err := os.Rename(certPath, filepath.Join(acmeDir, "sub.rmd.ir.crt")); err != nil {
 		t.Fatalf("move cert: %v", err)
 	}
-	if err := os.Rename(keyPath, filepath.Join(acmeDir, "sub.example.key")); err != nil {
+	if err := os.Rename(keyPath, filepath.Join(acmeDir, "sub.rmd.ir.key")); err != nil {
 		t.Fatalf("move key: %v", err)
 	}
 	if problem := ws.validateSubscriptionCertificate(); problem != "" {
-		t.Errorf("a valid ACME pair for sub.example was refused: %s", problem)
+		t.Errorf("a valid ACME pair for sub.rmd.ir was refused: %s", problem)
 	}
 }
 
@@ -184,7 +184,7 @@ func TestSubscriptionSettingsRequireSeparateCertificate(t *testing.T) {
 func TestSubscriptionPortCollisionIsRefused(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
-	ws.tlsSettings = &database.TLSSettings{Domain: "panel.example"}
+	ws.tlsSettings = &database.TLSSettings{Domain: "panel.rmd.ir"}
 	panelPort := ws.settings.WebPort
 
 	cases := []struct {
@@ -194,22 +194,22 @@ func TestSubscriptionPortCollisionIsRefused(t *testing.T) {
 	}{
 		{
 			name:     "distinct domain on the panel's port",
-			in:       SubscriptionSettingsInput{Enabled: true, Domain: "sub.example", Port: panelPort},
+			in:       SubscriptionSettingsInput{Enabled: true, Domain: "sub.rmd.ir", Port: panelPort},
 			wantProb: true,
 		},
 		{
 			name:     "distinct domain on port 0, which resolves to the panel's",
-			in:       SubscriptionSettingsInput{Enabled: true, Domain: "sub.example", Port: 0},
+			in:       SubscriptionSettingsInput{Enabled: true, Domain: "sub.rmd.ir", Port: 0},
 			wantProb: true,
 		},
 		{
 			name:     "distinct domain on its own port",
-			in:       SubscriptionSettingsInput{Enabled: true, Domain: "sub.example", Port: panelPort + 1},
+			in:       SubscriptionSettingsInput{Enabled: true, Domain: "sub.rmd.ir", Port: panelPort + 1},
 			wantProb: false,
 		},
 		{
 			name:     "the panel's own name on the panel's port",
-			in:       SubscriptionSettingsInput{Enabled: true, Domain: "panel.example", Port: panelPort},
+			in:       SubscriptionSettingsInput{Enabled: true, Domain: "panel.rmd.ir", Port: panelPort},
 			wantProb: false,
 		},
 		{
@@ -244,7 +244,7 @@ func TestSubscriptionPortCollisionIsRefused(t *testing.T) {
 	// The refusal must name the public IP rather than emit an empty name.
 	ws.tlsSettings = &database.TLSSettings{}
 	_, problem := ws.sanitizeSubscriptionSnapshot(SubscriptionSettingsInput{
-		Enabled: true, Domain: "sub.example", Port: panelPort,
+		Enabled: true, Domain: "sub.rmd.ir", Port: panelPort,
 	})
 	if problem == "" {
 		t.Fatal("an IP-addressed panel accepted a named subscription domain on its own port")
@@ -261,7 +261,7 @@ func TestSubscriptionPortCollisionIsRefused(t *testing.T) {
 func TestSubscriptionSettingsHandler(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
-	ws.tlsSettings = &database.TLSSettings{Domain: "panel.example"}
+	ws.tlsSettings = &database.TLSSettings{Domain: "panel.rmd.ir"}
 	ws.subSettings = &database.SubscriptionSettings{}
 	h := ws.buildAdminHandler()
 
@@ -288,7 +288,7 @@ func TestSubscriptionSettingsHandler(t *testing.T) {
 	}
 
 	// POST persists; the stored record matches.
-	body := `{"enabled":true,"domain":"panel.example","port":8080,"uri_path":"/sub","title":"ResellerDNS","theme_css":"","use_panel_certificate":true,"cert_path":"","key_path":""}`
+	body := `{"enabled":true,"domain":"panel.rmd.ir","port":8080,"uri_path":"/sub","title":"ResellerDNS","theme_css":"","use_panel_certificate":true,"cert_path":"","key_path":""}`
 	req = httptest.NewRequest(http.MethodPost, "/api/settings/subscription", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
@@ -318,13 +318,13 @@ func TestSubscriptionSettingsHandler(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
 		t.Fatalf("decode save response: %v", err)
 	}
-	if !strings.HasPrefix(saved.Origin, "https://panel.example") {
+	if !strings.HasPrefix(saved.Origin, "https://panel.rmd.ir") {
 		t.Errorf("subscription_origin = %q, want the recomputed https origin", saved.Origin)
 	}
 
 	// And the origin moves when the port does, with no restart and no re-fetch.
 	req = httptest.NewRequest(http.MethodPost, "/api/settings/subscription",
-		strings.NewReader(`{"enabled":true,"domain":"panel.example","port":9090,"uri_path":"/sub","use_panel_certificate":true}`))
+		strings.NewReader(`{"enabled":true,"domain":"panel.rmd.ir","port":9090,"uri_path":"/sub","use_panel_certificate":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
 	w = httptest.NewRecorder()
@@ -336,8 +336,8 @@ func TestSubscriptionSettingsHandler(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
 		t.Fatalf("decode port-change response: %v", err)
 	}
-	if saved.Origin != "https://panel.example:9090" {
-		t.Errorf("subscription_origin after the port change = %q, want https://panel.example:9090", saved.Origin)
+	if saved.Origin != "https://panel.rmd.ir:9090" {
+		t.Errorf("subscription_origin after the port change = %q, want https://panel.rmd.ir:9090", saved.Origin)
 	}
 
 	// An unusable path is refused outright rather than stored.
@@ -357,7 +357,7 @@ func TestSubscriptionSettingsHandler(t *testing.T) {
 func TestSubscriptionDefaultsSeedOnce(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
-	ws.tlsSettings = &database.TLSSettings{Domain: "panel.example"}
+	ws.tlsSettings = &database.TLSSettings{Domain: "panel.rmd.ir"}
 	ws.settings.WebPort = 8080
 	ws.subSettings = &database.SubscriptionSettings{}
 
@@ -367,7 +367,7 @@ func TestSubscriptionDefaultsSeedOnce(t *testing.T) {
 		return nil
 	}
 
-	seeded, err := database.EnsureSubscriptionDefaults(ws.subSettings, "panel.example", 8080, persist)
+	seeded, err := database.EnsureSubscriptionDefaults(ws.subSettings, "panel.rmd.ir", 8080, persist)
 	if err != nil || !seeded {
 		t.Fatalf("first seed = %v, %v; want seeded", seeded, err)
 	}
@@ -375,22 +375,22 @@ func TestSubscriptionDefaultsSeedOnce(t *testing.T) {
 		t.Errorf("seed does not carry the documented defaults (title=%q path=%q panel-cert=%v enabled=%v)",
 			ws.subSettings.Title, ws.subSettings.URIPath, ws.subSettings.UsePanelCertificate, ws.subSettings.Enabled)
 	}
-	if ws.subSettings.Domain != "panel.example" || ws.subSettings.Port != 8080 {
+	if ws.subSettings.Domain != "panel.rmd.ir" || ws.subSettings.Port != 8080 {
 		t.Errorf("seed origin = %s:%d, want the panel origin", ws.subSettings.Domain, ws.subSettings.Port)
 	}
 
 	// An operator edit.
-	ws.subSettings.Domain = "sub.example"
+	ws.subSettings.Domain = "sub.rmd.ir"
 	ws.subSettings.Title = "ResellerDNS"
 
-	seeded, err = database.EnsureSubscriptionDefaults(ws.subSettings, "panel.example", 8080, persist)
+	seeded, err = database.EnsureSubscriptionDefaults(ws.subSettings, "panel.rmd.ir", 8080, persist)
 	if err != nil {
 		t.Fatalf("second seed errored: %v", err)
 	}
 	if seeded {
 		t.Error("the second EnsureSubscriptionDefaults reported a seed; the record already exists")
 	}
-	if ws.subSettings.Domain != "sub.example" || ws.subSettings.Title != "ResellerDNS" {
+	if ws.subSettings.Domain != "sub.rmd.ir" || ws.subSettings.Title != "ResellerDNS" {
 		t.Errorf("a restart rewrote the operator's record: domain=%q title=%q", ws.subSettings.Domain, ws.subSettings.Title)
 	}
 }
@@ -532,5 +532,33 @@ func TestSwaggerDocsAreVendoredSameOrigin(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Errorf("GET %s = %d, want 200 — the vendored viewer is missing", rel, w.Code)
 		}
+	}
+}
+
+// Example domains left from a first install must never reach the user card:
+// IP mode links use http://IP:port and DoH is hidden without a real domain.
+func TestExampleDomainNeverInUserLinks(t *testing.T) {
+	ws, _, cleanup := setupTestWebServer(t)
+	defer cleanup()
+	ws.tlsSettings = &database.TLSSettings{Domain: "panel.example.com", PanelHTTPS: true, IPMode: true}
+	ws.subSettings = &database.SubscriptionSettings{Domain: "panel.example.com"}
+	ws.settings.PublicIP = "203.0.113.10"
+	ws.settings.WebPort = 44077
+	if got := ws.subscriptionLink("tok"); got != "http://203.0.113.10:44077/sub/tok" {
+		t.Errorf("subscriptionLink = %q", got)
+	}
+	if got := ws.registerLink("tok"); got != "http://203.0.113.10:44077/ip/tok" {
+		t.Errorf("registerLink = %q", got)
+	}
+	if got := ws.dohURL(); got != "" {
+		t.Errorf("dohURL in IP mode = %q, want empty", got)
+	}
+	ws.tlsSettings.Domain = "panel.rmd.ir"
+	ws.subSettings.Domain = ""
+	if got := ws.subscriptionLink("tok"); got != "https://panel.rmd.ir:44077/sub/tok" {
+		t.Errorf("domain subscriptionLink = %q", got)
+	}
+	if got := ws.dohURL(); got != "https://panel.rmd.ir:8443/dns-query" {
+		t.Errorf("domain dohURL = %q", got)
 	}
 }
