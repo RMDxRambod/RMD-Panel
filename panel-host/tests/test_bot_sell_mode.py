@@ -39,7 +39,7 @@ class SellModeTest(DnsSalesTest):
         self.add_offer("main")
         self.add_offer("main", kind="reseller", max_users=5)
         bot.process_update(cb(111, "ds:rules:accept"))
-        self.assertIn("🛒 خرید", self.buttons())
+        self.assertIn("🛒 خرید اشتراک DNS", self.buttons())
         bot.process_update(cb(111, "ds:buy"))
         self.assertIn("🛒 خرید اشتراک", self.buttons())
         self.assertIn("👑 خرید پنل", self.buttons())

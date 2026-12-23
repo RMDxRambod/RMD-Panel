@@ -1313,6 +1313,7 @@ CREATE TABLE IF NOT EXISTS sales_offers (
     enabled INTEGER NOT NULL DEFAULT 1,
     sort INTEGER NOT NULL DEFAULT 0,
     stock_limit INTEGER NOT NULL DEFAULT 0,
+    category TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1428,7 +1429,8 @@ CREATE TABLE IF NOT EXISTS sales_tickets (
     status TEXT NOT NULL DEFAULT 'open',
     created_at INTEGER NOT NULL,
     answered_at INTEGER,
-    answered_by TEXT NOT NULL DEFAULT ''
+    answered_by TEXT NOT NULL DEFAULT '',
+    department TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sales_bot_config (
     scope TEXT PRIMARY KEY,
@@ -1481,6 +1483,13 @@ CREATE TABLE IF NOT EXISTS sales_scheduled_broadcasts (
     created_by TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sales_message_log (
+    scope TEXT NOT NULL,
+    telegram_user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sales_message_log_user
+    ON sales_message_log(scope, telegram_user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sales_tickets_scope
     ON sales_tickets(scope, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_sales_wallet_user
@@ -1696,7 +1705,7 @@ CURRENT_TABLES = {
     "sales_bot_config", "sales_bot_admins", "sales_admin_log",
     "sales_scheduled_broadcasts", "reseller_wallets",
     "reseller_wallet_tx", "reseller_user_billing",
-    "sales_gift_codes", "sales_gift_redemptions",
+    "sales_gift_codes", "sales_gift_redemptions", "sales_message_log",
 }
 
 
@@ -1839,9 +1848,11 @@ def migrate_db(conn):
             ("sales_discounts", (
                 ("starts_at", "INTEGER"),)),
             ("sales_offers", (
-                ("stock_limit", "INTEGER NOT NULL DEFAULT 0"),)),
+                ("stock_limit", "INTEGER NOT NULL DEFAULT 0"),
+                ("category", "TEXT NOT NULL DEFAULT ''"),)),
             ("sales_tickets", (
-                ("answered_by", "TEXT NOT NULL DEFAULT ''"),)),
+                ("answered_by", "TEXT NOT NULL DEFAULT ''"),
+                ("department", "TEXT NOT NULL DEFAULT ''"),)),
             ("node_users", (
                 ("sub_token_hash", "TEXT NOT NULL DEFAULT ''"),
                 ("sub_token_enc", "TEXT NOT NULL DEFAULT ''"),
@@ -3471,7 +3482,7 @@ BACKUP_TABLES = (
     "sales_invite_codes", "sales_bot_config", "sales_bot_admins",
     "sales_scheduled_broadcasts", "reseller_wallets",
     "reseller_wallet_tx", "reseller_user_billing",
-    "sales_gift_codes", "sales_gift_redemptions",
+    "sales_gift_codes", "sales_gift_redemptions", "sales_message_log",
 )
 BACKUP_SECRET_COLUMNS = {
     "gateways": ("credential_hash", "provisional_credential_hash",
@@ -3756,6 +3767,8 @@ def _sales_periodic(app, conn, transport=None):
     """DNS-sales reminders + reseller webhook repair (no cron)."""
     try:
         import dns_sales
+        dns_sales.process_auto_receipts(app, conn,
+                                        transport=transport)
         dns_sales.process_auto_renew(app, conn,
                                      transport=transport)
         sent = dns_sales.process_sales_reminders(

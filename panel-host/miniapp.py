@@ -361,6 +361,9 @@ class MiniApp:
                     if offer["traffic_cap_bytes"] else "نامحدود",
                     "max_clients": max(1, min(5, int(
                         offer["max_clients"] or 1))),
+                    "category": (offer["category"] if
+                                 "category" in offer.keys() else "")
+                    or "گیمینگ",
                 })
         subs = [self._sub_json(conn, u)
                 for u in self.bot.my_subs(conn, user["id"])]
@@ -387,6 +390,8 @@ class MiniApp:
             (self.scope, str(user["id"]))).fetchall()]
         tickets = [{
             "text": (t["text"] or "")[:300], "status": t["status"],
+            "department": (t["department"] if
+                           "department" in t.keys() else "") or "",
             "created_text": master.fmt_ts(t["created_at"]),
         } for t in conn.execute(
             "SELECT * FROM sales_tickets WHERE scope=? AND "
@@ -410,10 +415,42 @@ class MiniApp:
                          dns_sales.payment_methods(
                              settings, "panel_wallet")] \
             if self.scope == MAIN else []
+        prior_paid = conn.execute(
+            "SELECT 1 FROM sales_orders WHERE owner=? AND "
+            "telegram_user_id=? AND status='approved' LIMIT 1",
+            (self.scope, str(user["id"]))).fetchone()
+        card_visible = dns_sales.payment_method_enabled(
+            settings, "card") and not (
+                cfg.get("card_show_after_first") and not prior_paid)
+        profile_row = conn.execute(
+            "SELECT * FROM sales_bot_users WHERE scope=? AND "
+            "telegram_user_id=?", (self.scope, str(user["id"]))).fetchone()
         data = {
             "brand": settings.get("brand") or "RMD PANEL",
+            "features": {name: dns_sales.feature_on(settings, name)
+                         for name in ("rules", "trial", "referral",
+                                      "wallet", "tickets", "miniapp",
+                                      "support")},
+            "education": self.bot.education_items(settings),
+            "ticket_departments": list(
+                cfg.get("ticket_departments") or ["فروش"]),
+            "cashback": {
+                "renew_percent": int(
+                    cfg.get("renew_cashback_percent") or 0),
+                "card_percent": int(
+                    cfg.get("card_cashback_percent") or 0)},
+            "profile": {
+                "telegram_user_id": str(user["id"]),
+                "username": user["username"] or "",
+                "referral_code": "ref_" + str(user["id"]),
+                "subs": len(subs), "orders": len(orders),
+                "invited": invited,
+                "balance": dns_sales.wallet_balance(
+                    conn, self.scope, user["id"]),
+            },
             "server_online": self._server_online(conn),
-            "rules_accepted": self.bot.rules_ok(
+            "rules_accepted": (not dns_sales.feature_on(
+                settings, "rules")) or self.bot.rules_ok(
                 conn, settings, user["id"], user["username"]),
             "rules": dns_sales.rules_text(settings, "fa"),
             "faq": dns_sales.faq_text(settings, "fa"),
@@ -423,7 +460,7 @@ class MiniApp:
             "wallet": {
                 "balance": dns_sales.wallet_balance(
                     conn, self.scope, user["id"]),
-                "enabled": bool(cfg.get("pay_wallet", True)),
+                "enabled": dns_sales.feature_on(settings, "wallet"),
                 "min_charge": int(cfg.get("min_charge") or 1000),
                 "max_charge": int(cfg.get("max_charge") or
                                   100000000),
@@ -436,16 +473,18 @@ class MiniApp:
                 "number": dns_sales.grouped_card(
                     settings.get("card_number")),
                 "holder": settings.get("card_holder") or "",
-            } if dns_sales.payment_method_enabled(
-                settings, "card") else None,
+            } if card_visible else None,
             "trial_days": int(settings.get("trial_days") or 0)
-            if dns_sales.kind_allowed(conn, self.scope, "dns") else 0,
+            if dns_sales.kind_allowed(conn, self.scope, "dns")
+            and dns_sales.feature_on(settings, "trial") else 0,
             "referral": {
-                "percent": int(settings.get("referral_percent") or 0),
+                "percent": int(settings.get("referral_percent") or 0)
+                if dns_sales.feature_on(settings, "referral") else 0,
                 "invited": invited, "earned": int(earned or 0),
                 "link": ("https://t.me/%s?start=ref_%s" %
                          (bot_username, user["id"]))
-                if bot_username else "",
+                if bot_username and dns_sales.feature_on(
+                    settings, "referral") else "",
             },
             "tickets": tickets,
             "panel": self._panel_json(conn, user["id"]),
@@ -458,8 +497,9 @@ class MiniApp:
     def _gate(self, conn, settings, user):
         if self.bot.is_blocked(conn, user["id"], user["username"]):
             raise MiniAppError("دسترسی شما محدود شده است.", 403)
-        if not self.bot.rules_ok(conn, settings, user["id"],
-                                 user["username"]):
+        if dns_sales.feature_on(settings, "rules") and \
+                not self.bot.rules_ok(conn, settings, user["id"],
+                                      user["username"]):
             raise MiniAppError("اول قوانین را قبول کنید.", 403)
 
     def _join_gate(self, conn, settings, user):
@@ -480,6 +520,8 @@ class MiniApp:
                 settings, method, kind):
             raise MiniAppError(dns_sales.method_disabled_text("fa"))
         if method == "wallet":
+            if not dns_sales.feature_on(settings, "wallet"):
+                raise MiniAppError("کیف پول فعلاً غیرفعال است.")
             if kind in ("wallet", "panel_wallet"):
                 raise MiniAppError("شارژ از خود کیف پول ممکن نیست.")
             order = create("wallet")
@@ -508,10 +550,32 @@ class MiniApp:
                     "message": "✅ پرداخت و تحویل انجام شد.",
                     "delivery": _plain(delivery)}
         if method == "card":
+            cfg = settings.get("config") or {}
+            if cfg.get("card_show_after_first"):
+                prior = conn.execute(
+                    "SELECT 1 FROM sales_orders WHERE owner=? AND "
+                    "telegram_user_id=? AND status='approved' "
+                    "LIMIT 1", (self.scope, str(user["id"]))).fetchone()
+                if not prior:
+                    raise MiniAppError(
+                        "شماره کارت بعد از اولین پرداخت موفق "
+                        "نمایش داده می‌شود؛ از درگاه یا پشتیبانی "
+                        "استفاده کنید.")
             order = create("card")
             conn.commit()
             self.bot.notify_admin_order(
                 conn, settings, settings["token"], order)
+            if (settings.get("config") or {}).get(
+                    "card_review_mode") == "none":
+                dns_sales.process_auto_receipts(self.app, conn)
+                fresh = dns_sales.get_order(conn, order["id"])
+                if fresh is not None and fresh["status"] == "approved":
+                    return {"status": "approved",
+                            "order_code": dns_sales.order_code(
+                                order["id"]),
+                            "message": "✅ رسید تأیید و تحویل "
+                                       "انجام شد؛ جزئیات در ربات "
+                                       "ارسال شد."}
             return {"status": "pending",
                     "order_code": dns_sales.order_code(order["id"]),
                     "message": "🧾 رسید ثبت شد و در انتظار تأیید "
@@ -613,6 +677,15 @@ class MiniApp:
             amount, off, code = self._amount_off(
                 conn, settings, user, offer,
                 str(body.get("discount_code") or "").strip())
+            category = (offer["category"] if
+                        "category" in offer.keys() else "") or ""
+            wholesale_min = int((settings.get("config") or {}).get(
+                "wholesale_min_amount") or 0)
+            if category == "عمده" and wholesale_min and \
+                    amount < wholesale_min:
+                raise MiniAppError(
+                    "حداقل خرید عمده %s تومان است." %
+                    dns_sales.fmt_price(wholesale_min))
             method = str(body.get("method") or "")
             receipt = str(body.get("receipt_text") or "").strip()
             if method == "card" and len(receipt) < 4:
@@ -641,7 +714,7 @@ class MiniApp:
                     discount_code=code, discount_off=off))
         if name == "wallet/charge":
             cfg = settings.get("config") or {}
-            if not cfg.get("pay_wallet", True):
+            if not dns_sales.feature_on(settings, "wallet"):
                 raise MiniAppError("کیف پول فعلاً غیرفعال است.")
             amount = _amount(body.get("amount"))
             if amount < int(cfg.get("min_charge") or 1000) or \
@@ -659,6 +732,8 @@ class MiniApp:
                     receipt_kind="text" if m == "card" else "",
                     payment_method=m, now=self.app.now()))
         if name == "gift":
+            if not dns_sales.feature_on(settings, "wallet"):
+                raise MiniAppError("کیف پول فعلاً غیرفعال است.")
             try:
                 amount = dns_sales.redeem_gift_code(
                     conn, self.scope,
@@ -671,10 +746,29 @@ class MiniApp:
             return {"message": "🎁 کد هدیه اعمال شد؛ %s به کیف پول "
                                "شما اضافه شد." %
                     dns_sales.fmt_price(amount)}
+        if name == "wallet/transfer":
+            if not dns_sales.feature_on(settings, "wallet"):
+                raise MiniAppError("کیف پول فعلاً غیرفعال است.")
+            if body.get("confirm") is not True:
+                raise MiniAppError("برای انتقال، تأیید لازم است.")
+            target = str(body.get("target_id") or "").strip()
+            amount = _amount(body.get("amount"))
+            try:
+                dns_sales.transfer_wallet(
+                    conn, self.scope, uid, target, amount,
+                    now=self.app.now())
+            except dns_sales.ProvisionError as exc:
+                conn.rollback()
+                raise MiniAppError(str(exc))
+            conn.commit()
+            return {"message": "✅ انتقال انجام شد؛ %s از کیف پول "
+                               "شما کم شد." %
+                    dns_sales.fmt_price(amount)}
         if name == "trial":
             days = int(settings.get("trial_days") or 0)
             if days <= 0 or not dns_sales.kind_allowed(
-                    conn, self.scope, "dns"):
+                    conn, self.scope, "dns") or not \
+                    dns_sales.feature_on(settings, "trial"):
                 raise MiniAppError("تست رایگان فعال نیست.", 404)
             claimed = conn.execute(
                 "SELECT 1 FROM dns_trial_claims WHERE scope=? AND "
@@ -698,20 +792,30 @@ class MiniApp:
             return {"message": "✅ تست رایگان فعال شد.",
                     "delivery": _plain(delivery)}
         if name == "ticket":
+            if not dns_sales.feature_on(settings, "support") or \
+                    not dns_sales.feature_on(settings, "tickets"):
+                raise MiniAppError("پشتیبانی فعلاً غیرفعال است.", 404)
             text = str(body.get("text") or "").strip()
             if len(text) < 3:
                 raise MiniAppError("متن تیکت را بنویسید.")
             targets = dns_sales.admin_ids(conn, settings)
             if not targets:
                 raise MiniAppError("پشتیبانی فعلاً فعال نیست.", 404)
+            departments = list((settings.get("config") or {}).get(
+                "ticket_departments") or ["فروش"])
+            department = str(body.get("department") or "").strip()
+            if department not in departments:
+                department = departments[0]
             conn.execute(
                 "INSERT INTO sales_tickets(id,scope,telegram_user_id,"
-                "username,text,has_photo,status,created_at) "
-                "VALUES(?,?,?,?,?,0,'open',?)",
+                "username,text,has_photo,status,created_at,department) "
+                "VALUES(?,?,?,?,?,0,'open',?,?)",
                 (uuid.uuid4().hex, self.scope, str(uid),
-                 user["username"], text[:3000], self.app.now()))
+                 user["username"], text[:3000], self.app.now(),
+                 department))
             conn.commit()
-            head = "🎫 تیکت پشتیبانی از %s (<code>%s</code>)" % (
+            head = "🎫 تیکت پشتیبانی [%s] از %s (<code>%s</code>)" % (
+                esc(department),
                 esc("@" + user["username"] if user["username"]
                     else "—"), esc(uid))
             markup = dns_sales.kb([dns_sales.btn(
@@ -723,6 +827,12 @@ class MiniApp:
                                   markup)
                 except RuntimeError:
                     continue
+            try:
+                self.bot.report_event(
+                    conn, settings, settings["token"], "ticket",
+                    head + "\n\n" + esc(text[:3000]))
+            except Exception:
+                pass
             return {"message": "🎫 تیکت شما ثبت شد؛ پاسخ در ربات "
                                "می‌آید."}
         if name == "orders/resend":
@@ -1070,8 +1180,9 @@ async function auth(){
  await load();}
 async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE));render();}
 function nav(){
- const items=[["home","🏠 خانه"],["buy","🛒 خرید"],["subs","🎮 اشتراک من"],
-  ["wallet","👛 کیف پول"],["more","••• بیشتر"]];
+ const items=[["home","🏠 خانه"],["buy","🛒 خرید"],["subs","🎮 اشتراک من"]];
+ if(!data||!data.features||data.features.wallet)items.push(["wallet","👛 کیف پول"]);
+ items.push(["more","••• بیشتر"]);
  if(data&&data.panel&&data.panel.sellable)items.splice(3,0,["panel","👑 پنل"]);
  $("nav").innerHTML=items.map(i=>'<button class="'+(tab===i[0]?"active":"")+
   '" onclick="go(\\''+i[0]+'\\')">'+i[1]+"</button>").join("");}
@@ -1093,10 +1204,14 @@ catch(e){toast(e.message,1);}};
 function offerCard(o,renew){
  return '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(o.title)+
  '</h2><span class="spacer"></span><span class="price">'+fa(o.price)+' تومان</span></div>'+
- '<p class="muted">مدت: '+(o.months?fa(o.months)+" ماه":fa(o.days)+" روز")+
+ '<p class="muted"><span class="chip">'+esc(o.category||"گیمینگ")+'</span> مدت: '+(o.months?fa(o.months)+" ماه":fa(o.days)+" روز")+
  ' · حجم: '+esc(o.cap_text)+' · دستگاه: '+fa(o.max_clients)+'</p>'+
  '<button class="block" onclick="checkout(\\''+o.id+"','"+(renew||"")+'\\')">'+
  (renew?"🔁 تمدید با این پلن":"🛒 خرید")+"</button></div>";}
+function groupedOffers(renew){
+ const cats=[];data.offers.forEach(o=>{const c=o.category||"گیمینگ";if(!cats.includes(c))cats.push(c);});
+ return cats.map(c=>'<h2 style="font-size:14px;margin:14px 2px 8px">— '+esc(c)+'</h2>'+
+  data.offers.filter(o=>(o.category||"گیمینگ")===c).map(o=>offerCard(o,renew)).join("")).join("");}
 function vHome(){
  let h='<div class="card"><div class="row"><div><div class="muted">موجودی کیف پول</div>'+
  '<div class="big">'+fa(data.wallet.balance)+' تومان</div></div><span class="spacer"></span>'+
@@ -1109,12 +1224,12 @@ function vHome(){
   fa(data.trial_days)+' روز تست DNS گیمینگ، بدون پرداخت.</p>'+
   '<button class="block" onclick="claimTrial()">فعال‌کردن تست</button></div>';
  h+='<h2 style="font-size:15px;margin:16px 2px 10px">پلن‌های گیمینگ</h2>';
- h+=data.offers.length?data.offers.map(o=>offerCard(o)).join(""):
+ h+=data.offers.length?groupedOffers(""):
   '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>';
  $("view").innerHTML=h;}
 function vBuy(){
  $("view").innerHTML='<h2 style="font-size:15px;margin:4px 2px 10px">خرید اشتراک DNS گیمینگ</h2>'+
- (data.offers.length?data.offers.map(o=>offerCard(o)).join(""):
+ (data.offers.length?groupedOffers(""):
  '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>');}
 function vSubs(){
  if(!data.subs.length){$("view").innerHTML=
@@ -1140,11 +1255,19 @@ function vSubs(){
  ).join("");}
 window.renewSub=id=>{$("view").innerHTML=
  '<h2 style="font-size:15px;margin:4px 2px 10px">تمدید اشتراک</h2>'+
- data.offers.map(o=>offerCard(o,id)).join("");window.scrollTo(0,0);};
+ groupedOffers(id);window.scrollTo(0,0);};
 function vWallet(){
  const w=data.wallet;
- let h='<div class="card"><div class="muted">موجودی کیف پول</div><div class="big">'+
- fa(w.balance)+' تومان</div></div>';
+ const pr=data.profile||{};
+ let h='<div class="card"><h2>👤 پروفایل</h2><p class="muted">شناسه: <span dir="ltr">'+
+ esc(pr.telegram_user_id||"")+'</span>'+(pr.username?" · @"+esc(pr.username):"")+
+ '<br>کد معرف: '+esc(pr.referral_code||"")+' · اشتراک: '+fa(pr.subs)+
+ ' · سفارش: '+fa(pr.orders)+' · زیرمجموعه: '+fa(pr.invited)+'</p></div>';
+ h+='<div class="card"><div class="muted">موجودی کیف پول</div><div class="big">'+
+ fa(w.balance)+' تومان</div>'+
+ ((data.cashback&&(data.cashback.renew_percent||data.cashback.card_percent))?
+ '<p class="muted">کش‌بک تمدید: '+fa(data.cashback.renew_percent)+
+ '٪ · کش‌بک کارت‌به‌کارت: '+fa(data.cashback.card_percent)+'٪</p>':"")+'</div>';
  if(w.enabled){h+='<div class="card"><h2>➕ شارژ کیف پول</h2><div class="grid">'+
   w.charge_amounts.map(a=>'<button class="ghost" onclick="chargeWallet('+a+')">'+
   fa(a)+' تومان</button>').join("")+'</div>'+
@@ -1155,6 +1278,11 @@ function vWallet(){
   h+='<div class="card"><h2>🎁 کد هدیه</h2><div class="row">'+
   '<input id="giftCode" placeholder="کد هدیه" style="flex:1;min-width:150px">'+
   '<button onclick="redeemGift()">اعمال</button></div></div>';}
+ if(w.enabled)h+='<div class="card"><h2>🔁 انتقال موجودی</h2>'+
+  '<p class="muted">فقط به خریدار همین ربات؛ گیرنده باید قبلاً ربات را استارت کرده باشد.</p>'+
+  '<input id="transferTarget" inputmode="numeric" placeholder="شناسه تلگرام گیرنده">'+
+  '<input id="transferAmt" inputmode="numeric" placeholder="مبلغ (تومان)">'+
+  '<button class="block ghost" onclick="transferWallet()">بررسی و تأیید انتقال</button></div>';
  if(w.txs.length)h+='<div class="card"><h2>آخرین تراکنش‌ها</h2>'+
   w.txs.map(t=>'<p class="muted">'+(t.amount>0?"➕ ":"➖ ")+fa(Math.abs(t.amount))+
   ' تومان · '+esc(t.kind)+' · '+esc(t.created_text)+"</p>").join("")+"</div>";
@@ -1185,8 +1313,9 @@ function vPanel(){
    fa(p.trial_days)+' روز)</button>':"")+"</div>";}
  $("view").innerHTML=h;}
 function vMore(){
- const r=data.referral;
- let h='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
+ const r=data.referral;const f=data.features||{};
+ let h="";
+ if(f.referral!==false)h+='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
  fa(r.percent)+'٪ مبلغ خرید به کیف پول شما اضافه می‌شود.<br>دعوت‌شده‌ها: '+fa(r.invited)+
  ' · درآمد: '+fa(r.earned)+' تومان</p>'+
  (r.link?'<div class="mono">'+esc(r.link)+'</div><button class="ghost" onclick="copyText(\\''+
@@ -1198,14 +1327,18 @@ function vMore(){
   (o.status==="rejected"?'<br><button class="ghost" onclick="resendReceipt(\\''+o.id+
    '\\')">ارسال رسید جدید</button>':"")+"</p>").join(""):
   '<div class="empty">سفارشی ندارید.</div>')+"</div>";
- h+='<div class="card"><h2>🎫 پشتیبانی</h2>'+
+ h+='<div class="card"><h2>📚 آموزش راه‌اندازی DNS</h2>'+
+ (data.education||[]).map(e=>'<p class="muted"><b>'+esc(e.title)+'</b><br>'+esc(e.body)+'</p>').join("")+'</div>';
+ if(f.support!==false&&f.tickets!==false){h+='<div class="card"><h2>🎫 پشتیبانی</h2>'+
  (data.support?'<p class="muted">پشتیبانی: '+esc(data.support)+"</p>":"")+
+ '<label>دپارتمان</label><select id="ticketDept">'+
+ (data.ticket_departments||["فروش"]).map(d=>'<option value="'+esc(d)+'">'+esc(d)+'</option>').join("")+'</select>'+
  '<textarea id="ticketText" placeholder="پیام شما برای پشتیبانی…"></textarea>'+
  '<button class="block" onclick="sendTicket()">ارسال تیکت</button>'+
  data.tickets.map(t=>'<p class="muted">🎫 '+esc(t.text)+' · '+
-  (t.status==="answered"?"پاسخ داده شد":"باز")+"</p>").join("")+"</div>";
+  (t.status==="answered"?"پاسخ داده شد":"باز")+(t.department?" · "+esc(t.department):"")+"</p>").join("")+"</div>";}
  h+='<div class="card"><h2>❓ سؤالات متداول</h2><pre>'+esc(data.faq)+"</pre></div>";
- h+='<div class="card"><h2>📜 قوانین</h2><pre>'+esc(data.rules)+"</pre></div>";
+ if(f.rules!==false)h+='<div class="card"><h2>📜 قوانین</h2><pre>'+esc(data.rules)+"</pre></div>";
  $("view").innerHTML=h;}
 // ---- payment sheet ----
 let payCtx=null;
@@ -1282,7 +1415,19 @@ window.panelTrial=()=>simple("panel/trial",{});
 window.createPanel=()=>simple("panel/create",
  {invite_code:($("inviteCode")||{}).value||""});
 window.redeemGift=()=>simple("gift",{code:($("giftCode")||{}).value||""});
-window.sendTicket=()=>simple("ticket",{text:($("ticketText")||{}).value||""});
+window.sendTicket=()=>simple("ticket",{text:($("ticketText")||{}).value||"",
+ department:($("ticketDept")||{}).value||""});
+window.transferWallet=()=>{
+ const target=String(($("transferTarget")||{}).value||"").replace(/[^0-9]/g,"");
+ const amount=Number(String(($("transferAmt")||{}).value||"").replace(/[^0-9]/g,""));
+ if(!target||!amount){toast("شناسه گیرنده و مبلغ را وارد کنید.",1);return;}
+ openSheet('<h2 style="margin:0 0 8px">تأیید انتقال موجودی</h2>'+
+ '<p class="muted">مبلغ <b class="price">'+fa(amount)+' تومان</b> به شناسه <span dir="ltr">'+
+ esc(target)+'</span> منتقل شود؟ این کار برگشت‌پذیر نیست.</p>'+
+ '<button class="block" onclick="confirmTransfer(\''+target+'\','+amount+')">✅ تأیید انتقال</button>'+
+ '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+window.confirmTransfer=async(target,amount)=>{closeSheet();
+ await simple("wallet/transfer",{target_id:target,amount:amount,confirm:true});};
 window.registerIp=id=>simple("sub/register-ip",
  {sub_id:id,password:($("pw-"+id)||{}).value||""});
 window.resetIp=id=>simple("sub/reset-ip",{sub_id:id});
