@@ -1340,6 +1340,7 @@ CREATE TABLE IF NOT EXISTS sales_orders (
     decided_by TEXT NOT NULL DEFAULT '',
     decided_at INTEGER,
     delivered_at INTEGER,
+    trust_posted_at INTEGER,
     delivery_error TEXT NOT NULL DEFAULT '',
     payment_method TEXT NOT NULL DEFAULT 'card',
     gateway_ref TEXT NOT NULL DEFAULT '',
@@ -1841,7 +1842,8 @@ def migrate_db(conn):
                 ("gateway_txn", "TEXT NOT NULL DEFAULT ''"),
                 ("discount_code", "TEXT NOT NULL DEFAULT ''"),
                 ("discount_amount",
-                 "INTEGER NOT NULL DEFAULT 0"))),
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("trust_posted_at", "INTEGER"))),
             ("sales_bot_users", (
                 ("balance", "INTEGER NOT NULL DEFAULT 0"),
                 ("referrer_id", "TEXT NOT NULL DEFAULT ''"))),

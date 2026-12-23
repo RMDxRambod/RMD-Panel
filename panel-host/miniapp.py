@@ -487,6 +487,20 @@ class MiniApp:
                     settings, "referral") else "",
             },
             "tickets": tickets,
+            "appearance": cfg.get("appearance") or {},
+            "section_banners": cfg.get("section_banners") or {},
+            "start_banner": dns_sales.section_banner(
+                settings, "start"),
+            "texts": {key: dns_sales.custom_text(settings, key)
+                      for key in dns_sales.TEXT_CATALOG},
+            "profile_layout": cfg.get("profile_layout") or {},
+            "menu_layout": cfg.get("menu_layout") or {},
+            "trust_channel": (
+                cfg.get("trust_channel") or {}
+                if (cfg.get("trust_channel") or {}).get("enabled")
+                and (cfg.get("trust_channel") or {}).get(
+                    "show_button") else {}),
+            "misc": cfg.get("misc") or {},
             "panel": self._panel_json(conn, user["id"]),
             "is_main": self.scope == MAIN,
         }
@@ -543,6 +557,7 @@ class MiniApp:
                 "UPDATE sales_orders SET delivered_at=? WHERE id=?",
                 (self.app.now(), order["id"]))
             conn.commit()
+            dns_sales.post_trust_purchase(self.app, conn, order)
             self.bot.notify_admin_order(
                 conn, settings, settings["token"], order)
             return {"status": "approved",
@@ -1095,7 +1110,7 @@ box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .card h2{font-size:15px;margin:0 0 10px}
 .muted{color:#8fb3bd;font-size:13px;line-height:1.9}
 .big{font-size:24px;font-weight:800}
-.price{color:#00e5ff;font-weight:800}
+.price{color:var(--accent,#00e5ff);font-weight:800}
 .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .spacer{flex:1}
 button{font-family:inherit;cursor:pointer;border:0;border-radius:13px;padding:12px 16px;
@@ -1118,7 +1133,7 @@ nav{position:fixed;inset-inline:0;bottom:0;background:rgba(5,9,13,.94);backdrop-
 border-top:1px solid #1b2b35;padding:8px 8px calc(8px + env(safe-area-inset-bottom));z-index:5}
 nav .inner{max-width:560px;margin:0 auto;display:flex;gap:4px}
 nav button{flex:1;background:transparent;color:#8fb3bd;padding:9px 2px;font-size:11px;border-radius:12px}
-nav button.active{background:#0d2129;color:#00e5ff}
+nav button.active{background:#0d2129;color:var(--accent,#00e5ff)}
 .toast{position:fixed;inset-inline:14px;bottom:86px;max-width:532px;margin:0 auto;z-index:9;
 background:#0b1c24;border:1px solid rgba(0,229,255,.5);color:#dff8ff;border-radius:14px;
 padding:13px 15px;font-size:13px;line-height:1.9;display:none;white-space:pre-wrap}
@@ -1133,10 +1148,10 @@ color:#eef6f8;border:1px solid #213845;margin:0 0 8px}
 .method.sel{border-color:#00e5ff;box-shadow:0 0 0 1px #00e5ff inset}
 pre{white-space:pre-wrap;font-family:inherit;font-size:13px;line-height:2;margin:0}
 .empty{text-align:center;color:#8fb3bd;padding:22px 8px;font-size:13px;line-height:2}
-a{color:#00e5ff}
+a{color:var(--accent,#00e5ff)}.banner{width:100%;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:cover;border-radius:13px}
 </style></head><body>
 <div class="wrap">
-<header><div class="logo">🎮</div><div><h1 id="brand">DNS گیمینگ</h1>
+<header><div class="logo" id="logo">🎮</div><div><h1 id="brand">DNS گیمینگ</h1>
 <div class="sub">مینی‌اپ فروش اشتراک</div></div>
 <div class="pill"><span class="dot" id="srvDot"></span><span id="srvText">سرورها: …</span></div></header>
 <main id="view"><div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div></main>
@@ -1189,9 +1204,23 @@ function nav(){
 window.go=t=>{tab=t;render();window.scrollTo(0,0);};
 function copyText(t){if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast("کپی شد ✅"));}
 window.copyText=copyText;
+function banner(sec){const b=(data.section_banners||{})[sec]||
+ (sec==="start"?data.start_banner:"");
+ return b?'<img class="banner" alt="" src="'+esc(b)+'">':"";}
+function trustCard(){const t=data.trust_channel||{};
+ return t.link?'<div class="card"><h2>✅ '+esc(t.title||
+ "کانال اعتماد خرید")+'</h2><p class="muted">'+
+ esc((data.texts||{}).trust_intro||"")+
+ '</p><a href="'+esc(t.link)+'" target="_blank" rel="noopener">'+
+ '<button class="ghost block">مشاهده کانال اعتماد</button></a></div>':"";}
 function render(){
  if(!data)return;
  $("brand").textContent=data.brand;
+ const ap=data.appearance||{};
+ if(ap.accent_color)document.documentElement.style.setProperty(
+  "--accent",ap.accent_color);
+ const logo=ap.panel_logo_url||ap.logo_url;
+ if(logo)$("logo").innerHTML='<img alt="" src="'+esc(logo)+'">';
  $("srvDot").className="dot"+(data.server_online?" on":"");
  $("srvText").textContent="سرورها: "+(data.server_online?"آنلاین":"آفلاین");
  nav();
@@ -1213,7 +1242,7 @@ function groupedOffers(renew){
  return cats.map(c=>'<h2 style="font-size:14px;margin:14px 2px 8px">— '+esc(c)+'</h2>'+
   data.offers.filter(o=>(o.category||"گیمینگ")===c).map(o=>offerCard(o,renew)).join("")).join("");}
 function vHome(){
- let h='<div class="card"><div class="row"><div><div class="muted">موجودی کیف پول</div>'+
+ let h=banner('start')+'<div class="card"><div class="row"><div><div class="muted">موجودی کیف پول</div>'+
  '<div class="big">'+fa(data.wallet.balance)+' تومان</div></div><span class="spacer"></span>'+
  '<button class="ghost" onclick="go(\\'wallet\\')">شارژ</button></div></div>';
  if(data.subs.length){const s=data.subs[0];
@@ -1226,9 +1255,9 @@ function vHome(){
  h+='<h2 style="font-size:15px;margin:16px 2px 10px">پلن‌های گیمینگ</h2>';
  h+=data.offers.length?groupedOffers(""):
   '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>';
- $("view").innerHTML=h;}
+ h+=trustCard();$("view").innerHTML=h;}
 function vBuy(){
- $("view").innerHTML='<h2 style="font-size:15px;margin:4px 2px 10px">خرید اشتراک DNS گیمینگ</h2>'+
+ $("view").innerHTML=banner('buy')+'<h2 style="font-size:15px;margin:4px 2px 10px">'+esc((data.texts||{}).buy_intro||'خرید اشتراک DNS گیمینگ')+'</h2>'+
  (data.offers.length?groupedOffers(""):
  '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>');}
 function vSubs(){
@@ -1259,10 +1288,17 @@ window.renewSub=id=>{$("view").innerHTML=
 function vWallet(){
  const w=data.wallet;
  const pr=data.profile||{};
- let h='<div class="card"><h2>👤 پروفایل</h2><p class="muted">شناسه: <span dir="ltr">'+
- esc(pr.telegram_user_id||"")+'</span>'+(pr.username?" · @"+esc(pr.username):"")+
- '<br>کد معرف: '+esc(pr.referral_code||"")+' · اشتراک: '+fa(pr.subs)+
- ' · سفارش: '+fa(pr.orders)+' · زیرمجموعه: '+fa(pr.invited)+'</p></div>';
+ const vals={id:'شناسه: <span dir="ltr">'+esc(pr.telegram_user_id||"")+'</span>',
+ referral_code:'کد معرف: '+esc(pr.referral_code||""),
+ username:'یوزرنیم: '+(pr.username?'@'+esc(pr.username):'—'),
+ subs:'اشتراک DNS: '+fa(pr.subs),orders:'سفارش: '+fa(pr.orders),
+ invited:'زیرمجموعه: '+fa(pr.invited),
+ balance:'موجودی کیف پول: '+fa(pr.balance)+' تومان',
+ transactions:'تراکنش‌های اخیر: '+fa((w.txs||[]).length)};
+ const lay=data.profile_layout||{};const hidden=lay.hidden||[];
+ const fields=(lay.order||Object.keys(vals)).filter(k=>!hidden.includes(k)&&vals[k]);
+ let h=banner('wallet')+'<div class="card"><h2>'+esc((data.texts||{}).wallet_intro||'👤 پروفایل')+
+ '</h2><p class="muted">'+fields.map(k=>vals[k]).join('<br>')+'</p></div>';
  h+='<div class="card"><div class="muted">موجودی کیف پول</div><div class="big">'+
  fa(w.balance)+' تومان</div>'+
  ((data.cashback&&(data.cashback.renew_percent||data.cashback.card_percent))?
@@ -1314,7 +1350,7 @@ function vPanel(){
  $("view").innerHTML=h;}
 function vMore(){
  const r=data.referral;const f=data.features||{};
- let h="";
+ let h=banner('trust')+trustCard();
  if(f.referral!==false)h+='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
  fa(r.percent)+'٪ مبلغ خرید به کیف پول شما اضافه می‌شود.<br>دعوت‌شده‌ها: '+fa(r.invited)+
  ' · درآمد: '+fa(r.earned)+' تومان</p>'+

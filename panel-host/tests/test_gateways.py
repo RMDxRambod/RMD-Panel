@@ -61,7 +61,7 @@ class GatewayUnitTest(unittest.TestCase):
     def test_registry_complete(self):
         self.assertEqual(set(gw.GATEWAYS), set(gw._CREATE))
         self.assertEqual(set(gw.GATEWAYS), set(gw._VERIFY))
-        self.assertEqual(len(gw.GATEWAYS), 13)
+        self.assertEqual(len(gw.GATEWAYS), 15)
 
     def test_zarinpal(self):
         cfg = {"merchant_id": "m1"}

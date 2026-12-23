@@ -18,12 +18,83 @@ redirect_url may be "" for card-based gateways (Residesh), where
 the note carries the card + exact amount for the buyer.
 verify_payment returns (ok, transaction_id). Callback params may
 carry _headers (lower-cased), _raw_body and _client_ip.
+
+Custom gateways (``custom_api`` and ``payment_connector``)
+----------------------------------------------------------
+Both speak the same seller/connector-implemented protocol; the
+connector additionally sends its configured ``merchant_id`` in
+every request body. ``label_optional`` only renames the method
+shown to buyers. Amounts are exact integer Toman
+(``amount_toman``); no buyer name/phone is sent.
+
+``base_url`` must be a public HTTPS origin (optionally with a
+path prefix): no userinfo, no query/fragment, port 443 or
+omitted, no localhost/single-label/private/reserved/link-local
+host, and *every* DNS answer must be a global IP. The default
+HTTP transport re-validates, pins the TLS connection to a
+validated IP (certificate/SNI still checked against the
+hostname), never follows redirects, and caps responses at
+64 KiB. A 3xx is therefore a failed create/verify, not a hop.
+
+Create: ``POST {base_url}/payments`` with JSON
+``{order_id, amount_toman, currency: "IRT", callback_url,
+return_url, idempotency_key[, merchant_id]}``.
+``idempotency_key`` is the stable SHA-256 hex of
+``rmd-panel:v1:{gateway_id}:{order_id}`` (also sent as the
+``Idempotency-Key`` header), so a retried create for the same
+order must return the original payment; the same key with a
+different payload must be rejected (409) by the gateway.
+A 2xx JSON reply must echo ``order_id`` and ``amount_toman``
+exactly and carry ``status: "pending"``, a non-empty ``ref``
+(the gateway reference, <=128 chars) and an HTTPS
+``payment_url`` (no userinfo, port 443 or omitted) where the
+buyer pays; afterwards the gateway redirects the buyer (GET)
+to ``return_url``.
+
+Request signing: every panel->gateway request carries
+``Authorization: Bearer <api_key>``, ``X-RMD-Timestamp``
+(unix seconds; gateways reject skew over 300s) and
+``X-RMD-Signature: sha256=<hex>``, the HMAC-SHA256 (key:
+``signing_secret``) of
+``{gateway_id}\\n{timestamp}\\n{method}\\n{path}\\n{canonical_json}``
+where canonical_json is the body dumped with sorted keys,
+``(",", ":")`` separators and no ASCII escaping, and path is
+the full URL path (base prefix included).
+
+Webhook: on payment the gateway POSTs JSON
+``{order_id, amount_toman, ref, status: "paid"
+[, transaction_id]}`` to ``callback_url`` with headers
+``X-RMD-Webhook-Timestamp`` and
+``X-RMD-Webhook-Signature: sha256=<hex>``, the HMAC-SHA256
+(key: ``webhook_secret``, distinct from ``signing_secret``) of
+``{gateway_id}.{timestamp}.`` followed by the exact raw body.
+Timestamps outside +/-300s are rejected; the gateway retries
+until it gets a 2xx, and duplicate webhooks are harmless. An
+unsigned callback (the buyer's GET return) is never proof of
+payment by itself -- it only triggers the inquiry below. A
+callback carrying a body or either webhook header must carry
+a valid signature over that exact body or it is rejected
+without any inquiry.
+
+Verify: the panel always confirms server-to-server with a
+signed ``POST {base_url}/payments/verify`` JSON
+``{order_id, ref, amount_toman[, merchant_id]}``. Payment is
+accepted only when the webhook (if signed) and the 2xx inquiry
+reply both echo the exact ``order_id``, ``amount_toman`` and
+stored ``ref`` with ``status: "paid"``; any other status,
+mismatch, redirect or non-2xx leaves the order unpaid.
 """
 
 import hashlib
 import hmac
+import http.client
+import inspect
+import ipaddress
 import json
 import secrets
+import socket
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -82,7 +153,38 @@ GATEWAYS = {
         ("base_url", "آدرس پایه درگاه (https)", "Gateway base URL",
          False),
         ("api_key", "کلید API", "API key", True)]),
+    "custom_api": ("درگاه سفارشی (API امن)",
+                   "Custom gateway (secure API)", [
+        ("label_optional", "برچسب نمایشی برای خریدار (اختیاری)",
+         "Buyer-facing label (optional)", False),
+        ("base_url", "آدرس پایه درگاه (https عمومی)",
+         "Gateway base URL (public https)", False),
+        ("api_key", "کلید API", "API key", True),
+        ("signing_secret", "سیکرت امضای درخواست",
+         "Request signing secret", True),
+        ("webhook_secret", "سیکرت امضای وب‌هوک",
+         "Webhook signing secret", True)]),
+    "payment_connector": ("کانکتور پرداخت", "Payment connector", [
+        ("label_optional", "برچسب نمایشی برای خریدار (اختیاری)",
+         "Buyer-facing label (optional)", False),
+        ("base_url", "آدرس پایه کانکتور (https عمومی)",
+         "Connector base URL (public https)", False),
+        ("merchant_id", "شناسه پذیرنده", "Merchant ID", False),
+        ("api_key", "کلید API", "API key", True),
+        ("signing_secret", "سیکرت امضای درخواست",
+         "Request signing secret", True),
+        ("webhook_secret", "سیکرت امضای وب‌هوک",
+         "Webhook signing secret", True)]),
 }
+
+CUSTOM_GATEWAYS = ("custom_api", "payment_connector")
+# Response cap for the custom gateways' default HTTP transport.
+CUSTOM_MAX_RESPONSE_BYTES = 64 * 1024
+# Injectable DNS resolver for the custom gateways (tests): a
+# callable hostname -> iterable of IP strings (or getaddrinfo
+# tuples). None means real DNS. A callable "_resolver" in the
+# gateway config takes precedence over this module-level hook.
+CUSTOM_GATEWAY_RESOLVER = None
 
 # Gateways whose webhook URL the seller registers in the gateway
 # panel (no per-order callback): point it at
@@ -90,10 +192,27 @@ GATEWAYS = {
 PANEL_WEBHOOK_GATEWAYS = ("blupal", "variza", "atlaspay", "rialit")
 
 
-def gateway_label(gateway_id, lang="fa"):
+def _custom_label(cfg):
+    label = " ".join(str((cfg or {}).get("label_optional") or "")
+                     .split())
+    # Drop control / bidi-override characters (label spoofing),
+    # but keep ZWNJ/ZWJ so Persian labels render correctly.
+    label = "".join(
+        ch for ch in label
+        if ord(ch) >= 32 and not 127 <= ord(ch) < 160
+        and ch not in "\u202a\u202b\u202c\u202d\u202e"
+                      "\u2066\u2067\u2068\u2069\ufeff").strip()
+    return label[:48].strip()
+
+
+def gateway_label(gateway_id, lang="fa", config=None):
     info = GATEWAYS.get(gateway_id)
     if not info:
         return gateway_id
+    if gateway_id in CUSTOM_GATEWAYS:
+        label = _custom_label(config)
+        if label:
+            return label
     return info[0] if lang == "fa" else info[1]
 
 
@@ -101,8 +220,17 @@ def enabled_gateways(config, lang="fa"):
     out = []
     for gateway_id in GATEWAYS:
         cfg = (config or {}).get(gateway_id) or {}
-        if cfg.get("enabled") and _configured(gateway_id, cfg):
-            out.append((gateway_id, gateway_label(gateway_id, lang)))
+        if not (cfg.get("enabled")
+                and _configured(gateway_id, cfg)):
+            continue
+        # A custom gateway with a non-public / non-HTTPS base
+        # is never offered (syntax only here; DNS answers are
+        # validated again on every request).
+        if gateway_id in CUSTOM_GATEWAYS and \
+                _public_https_syntax(cfg.get("base_url")) is None:
+            continue
+        out.append((gateway_id,
+                    gateway_label(gateway_id, lang, cfg)))
     return out
 
 
@@ -113,8 +241,233 @@ def _configured(gateway_id, cfg):
                if not field.endswith("_optional"))
 
 
+def _is_global_ip(ip):
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return bool(ip.is_global and not (
+        ip.is_private or ip.is_loopback or ip.is_link_local
+        or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+        or getattr(ip, "is_site_local", False)))
+
+
+def _public_https_syntax(value, allow_query=False,
+                         normalize_path=True,
+                         allow_fragment=False):
+    """(normalized_url, ascii_host, is_ip) or None.
+
+    Syntax only, no DNS: HTTPS, no userinfo, port 443/omitted,
+    no fragment, and a host that is either a global IP literal
+    or a public-looking FQDN (never localhost, a single label,
+    a numeric/hex inet_aton form, or a .local/.internal name).
+    """
+    value = str(value or "").strip()
+    if not value or len(value) > 2048:
+        return None
+    if any(ord(ch) <= 32 or ord(ch) == 127 or ch == "\\"
+           for ch in value):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return None
+    if parsed.username is not None or \
+            parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if port not in (None, 443) or \
+            (parsed.fragment and not allow_fragment):
+        return None
+    if parsed.query and not allow_query:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if not _is_global_ip(ip):
+            return None
+        host_ascii = str(ip)
+        netloc = "[%s]" % host_ascii if ip.version == 6 \
+            else host_ascii
+        is_ip = True
+    else:
+        host = host[:-1] if host.endswith(".") else host
+        if host == "localhost" or host.endswith(
+                (".localhost", ".local", ".internal")):
+            return None
+        labels = host.split(".")
+        if len(labels) < 2 or len(host) > 253:
+            return None
+        for label in labels:
+            if not label or len(label) > 63 or \
+                    label.startswith("-") or label.endswith("-") or \
+                    not all(ch.isalnum() or ch == "-"
+                            for ch in label):
+                return None
+        # Reject 127.1 / 0x7f.1 style forms a resolver might
+        # still interpret as an address.
+        if labels[-1].isdigit() or \
+                labels[-1].lower().startswith("0x"):
+            return None
+        try:
+            host_ascii = host.encode("idna").decode("ascii")
+        except (UnicodeError, ValueError):
+            return None
+        netloc = host_ascii
+        is_ip = False
+    path = parsed.path or ""
+    if normalize_path:
+        path = path.rstrip("/")
+    normalized = "https://" + netloc + path
+    if allow_query and parsed.query:
+        normalized += "?" + parsed.query
+    if allow_fragment and parsed.fragment:
+        normalized += "#" + parsed.fragment
+    return normalized, host_ascii, is_ip
+
+
+def _default_resolver(hostname):
+    return [sockaddr[0] for _family, _type, _proto, _canon,
+            sockaddr in socket.getaddrinfo(
+                hostname, 443, type=socket.SOCK_STREAM)]
+
+
+def _config_resolver(config):
+    resolver = (config or {}).get("_resolver")
+    return resolver if callable(resolver) else None
+
+
+def _resolver_ips(hostname, resolver=None):
+    """All DNS answers for hostname, each a global IP string."""
+    effective = resolver if callable(resolver) else \
+        CUSTOM_GATEWAY_RESOLVER
+    if not callable(effective):
+        effective = _default_resolver
+    try:
+        answers = effective(hostname)
+    except Exception:
+        raise GatewayError(
+            "gateway base_url host cannot be resolved")
+    if isinstance(answers, str):
+        answers = [answers]
+    ips = []
+    for answer in answers or []:
+        candidate = answer
+        if isinstance(answer, (tuple, list)):
+            if len(answer) >= 5 and \
+                    isinstance(answer[4], (tuple, list)) and \
+                    answer[4]:
+                candidate = answer[4][0]
+            elif answer and isinstance(answer[0], str):
+                candidate = answer[0]
+            else:
+                candidate = None
+        try:
+            ip = ipaddress.ip_address(str(candidate).strip())
+        except ValueError:
+            raise GatewayError(
+                "gateway base_url host cannot be resolved")
+        if not _is_global_ip(ip):
+            raise GatewayError(
+                "gateway base_url must be a public https URL")
+        if str(ip) not in ips:
+            ips.append(str(ip))
+    if not ips:
+        raise GatewayError(
+            "gateway base_url host cannot be resolved")
+    return ips
+
+
+def _validated_public_https(value, resolver=None,
+                            allow_query=False,
+                            normalize_path=True):
+    """(normalized_url, ascii_host, [global IP, ...])."""
+    syntax = _public_https_syntax(
+        value, allow_query=allow_query,
+        normalize_path=normalize_path)
+    if syntax is None:
+        raise GatewayError(
+            "gateway base_url must be a public https URL")
+    normalized, host, is_ip = syntax
+    ips = [host] if is_ip else _resolver_ips(host, resolver)
+    return normalized, host, ips
+
+
+def _pinned_https_request(method, url, data, headers, timeout,
+                          resolver, max_response_bytes):
+    """One HTTPS request to a validated public IP; no redirects.
+
+    The socket goes to a DNS answer that passed the SSRF check
+    while TLS SNI/certificate verification still use the
+    hostname, so a rebinding answer between check and connect
+    cannot redirect the request to a private address.
+    Returns (status, body_bytes); reads at most cap+1 bytes.
+    """
+    normalized, host, ips = _validated_public_https(
+        url, resolver, allow_query=True, normalize_path=False)
+    parsed = urllib.parse.urlsplit(normalized)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    hdrs = dict(headers or {})
+    hdrs.setdefault("Accept-Encoding", "identity")
+    hdrs.setdefault("Connection", "close")
+    last_error = None
+    for ip in ips:
+        raw = None
+        conn = None
+        sent = False
+        try:
+            raw = socket.create_connection((ip, 443),
+                                           timeout=timeout)
+            context = ssl.create_default_context()
+            try:
+                context.set_alpn_protocols(["http/1.1"])
+            except (NotImplementedError, ssl.SSLError):
+                pass
+            tls = context.wrap_socket(raw, server_hostname=host)
+            raw = None
+            conn = http.client.HTTPSConnection(
+                host, 443, timeout=timeout, context=context)
+            conn.sock = tls
+            sent = True
+            conn.request(method, path, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            try:
+                length = int(resp.getheader("Content-Length"))
+            except (TypeError, ValueError):
+                length = None
+            if length is not None and \
+                    length > max_response_bytes:
+                raise GatewayError("gateway response too large")
+            body = resp.read(max_response_bytes + 1)
+            if len(body) > max_response_bytes:
+                raise GatewayError("gateway response too large")
+            return resp.status, body
+        except GatewayError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            last_error = exc
+            if sent:
+                break
+        finally:
+            if conn is not None:
+                conn.close()
+            if raw is not None:
+                raw.close()
+    raise GatewayError("gateway unreachable: %s" % last_error)
+
+
 def default_http(method, url, json_body=None, form=None,
-                 headers=None, timeout=20):
+                 headers=None, timeout=20, *,
+                 public_https_only=False,
+                 max_response_bytes=None, resolver=None):
     data = None
     hdrs = {"User-Agent": "RMD-PANEL/1.0"}
     if headers:
@@ -126,17 +479,44 @@ def default_http(method, url, json_body=None, form=None,
         data = urllib.parse.urlencode(form).encode("utf-8")
         hdrs.setdefault(
             "Content-Type", "application/x-www-form-urlencoded")
-    request = urllib.request.Request(
-        url, data=data, headers=hdrs, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", "replace")
-            status = resp.status
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")
-        status = exc.code
-    except (urllib.error.URLError, OSError) as exc:
-        raise GatewayError("gateway unreachable: %s" % exc)
+    if public_https_only:
+        # Custom gateways: SSRF-validated, IP-pinned, redirects
+        # never followed, response capped (see module docstring).
+        cap = max_response_bytes or CUSTOM_MAX_RESPONSE_BYTES
+        _validated_public_https(url, resolver, allow_query=True,
+                                normalize_path=False)
+        status, body_bytes = _pinned_https_request(
+            method, url, data, hdrs, timeout, resolver, cap)
+        if len(body_bytes) > cap:
+            raise GatewayError("gateway response too large")
+        body = body_bytes.decode("utf-8", "replace")
+    else:
+        request = urllib.request.Request(
+            url, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=timeout) as resp:
+                if max_response_bytes:
+                    body_bytes = resp.read(max_response_bytes + 1)
+                    if len(body_bytes) > max_response_bytes:
+                        raise GatewayError(
+                            "gateway response too large")
+                    body = body_bytes.decode("utf-8", "replace")
+                else:
+                    body = resp.read().decode("utf-8", "replace")
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            if max_response_bytes:
+                body_bytes = exc.read(max_response_bytes + 1)
+                if len(body_bytes) > max_response_bytes:
+                    raise GatewayError(
+                        "gateway response too large")
+                body = body_bytes.decode("utf-8", "replace")
+            else:
+                body = exc.read().decode("utf-8", "replace")
+            status = exc.code
+        except (urllib.error.URLError, OSError) as exc:
+            raise GatewayError("gateway unreachable: %s" % exc)
     try:
         return status, json.loads(body)
     except ValueError:
@@ -879,6 +1259,237 @@ def _residesh_verify(config, amount, order, params, http):
     return True, "residesh:" + gateway_order
 
 
+# -- Custom secure API / payment connector -------------------------
+# Protocol: see the module docstring. Both ids share this code;
+# the connector additionally requires and sends merchant_id.
+
+def _custom_base(config):
+    base, _host, _ips = _validated_public_https(
+        _cfg(config, "base_url"), _config_resolver(config))
+    return base
+
+
+def _custom_required(gateway_id, config):
+    fields = ["base_url", "api_key", "signing_secret",
+              "webhook_secret"]
+    if gateway_id == "payment_connector":
+        fields.append("merchant_id")
+    if any(not _cfg(config, field) for field in fields):
+        _fail("custom gateway config incomplete")
+
+
+def _clean_ref(value):
+    if isinstance(value, bool) or \
+            not isinstance(value, (str, int)):
+        return ""
+    ref = str(value).strip()
+    if not ref or len(ref) > 128 or \
+            any(ch.isspace() or not ch.isprintable()
+                for ch in ref):
+        return ""
+    return ref
+
+
+def _exact_amount(value, amount):
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return value.is_integer() and int(value) == amount
+    if isinstance(value, str):
+        value = value.strip()
+        return value.isdigit() and int(value) == amount
+    return isinstance(value, int) and value == amount
+
+
+def _custom_echo_ok(data, order_id, amount, status, ref=None):
+    if not isinstance(data, dict):
+        return False
+    echoed_order = data.get("order_id")
+    if isinstance(echoed_order, bool) or \
+            not isinstance(echoed_order, (str, int)) or \
+            str(echoed_order) != order_id:
+        return False
+    if not _exact_amount(data.get("amount_toman"), amount):
+        return False
+    if data.get("status") != status:
+        return False
+    if ref is not None and _clean_ref(data.get("ref")) != ref:
+        return False
+    return True
+
+
+def _custom_idempotency_key(gateway_id, order_id):
+    return hashlib.sha256(
+        ("rmd-panel:v1:%s:%s" % (gateway_id, order_id))
+        .encode("utf-8")).hexdigest()
+
+
+def _custom_signed_headers(gateway_id, config, url, body,
+                           extra=None):
+    timestamp = str(int(time.time()))
+    path = urllib.parse.urlsplit(url).path or "/"
+    canonical_json = json.dumps(
+        body, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False)
+    canonical = "\n".join(
+        [gateway_id, timestamp, "POST", path, canonical_json])
+    signature = hmac.new(
+        _cfg(config, "signing_secret").encode("utf-8"),
+        canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    headers = {
+        "Authorization": "Bearer " + _cfg(config, "api_key"),
+        "X-RMD-Timestamp": timestamp,
+        "X-RMD-Signature": "sha256=" + signature,
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _custom_http(http, url, body, headers, resolver):
+    """POST via http, asking capable transports for the SSRF /
+    no-redirect / response-cap restrictions. Plain injected
+    fakes with the legacy signature are called as before (the
+    base_url was already validated by the adapter)."""
+    kwargs = {}
+    try:
+        params = inspect.signature(http).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "public_https_only" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in params.values()):
+        kwargs = {
+            "public_https_only": True,
+            "max_response_bytes": CUSTOM_MAX_RESPONSE_BYTES,
+            "resolver": resolver,
+        }
+    return http("POST", url, json_body=body, headers=headers,
+                **kwargs)
+
+
+def _custom_create(gateway_id, config, amount, order_id,
+                   callback, http):
+    if amount <= 0 or not order_id:
+        _fail("custom gateway order invalid")
+    _custom_required(gateway_id, config)
+    try:
+        callback_parts = urllib.parse.urlsplit(
+            str(callback or ""))
+    except ValueError:
+        callback_parts = None
+    if callback_parts is None or \
+            callback_parts.scheme.lower() != "https" or \
+            not callback_parts.hostname or \
+            callback_parts.username is not None or \
+            callback_parts.password is not None:
+        _fail("custom gateway callback_url must be https")
+    base = _custom_base(config)
+    idempotency_key = _custom_idempotency_key(
+        gateway_id, order_id)
+    body = {
+        "order_id": order_id,
+        "amount_toman": amount,
+        "currency": "IRT",
+        "callback_url": callback,
+        "return_url": callback,
+        "idempotency_key": idempotency_key,
+    }
+    if gateway_id == "payment_connector":
+        body["merchant_id"] = _cfg(config, "merchant_id")
+    url = base + "/payments"
+    headers = _custom_signed_headers(
+        gateway_id, config, url, body,
+        extra={"Idempotency-Key": idempotency_key})
+    status, data = _custom_http(
+        http, url, body, headers, _config_resolver(config))
+    if not 200 <= status < 300 or not _custom_echo_ok(
+            data, order_id, amount, "pending"):
+        _fail("custom gateway order failed")
+    ref = _clean_ref(data.get("ref"))
+    payment = _public_https_syntax(
+        data.get("payment_url"), allow_query=True,
+        normalize_path=False, allow_fragment=True)
+    if not ref or payment is None:
+        _fail("custom gateway order failed")
+    return payment[0], ref
+
+
+def _custom_verify(gateway_id, config, amount, order, params,
+                   http):
+    order_id = str(order.get("id") or "")
+    ref = _clean_ref(order.get("gateway_ref"))
+    if amount <= 0 or not order_id or not ref:
+        return False, ""
+    _custom_required(gateway_id, config)
+    headers = _headers(params)
+    raw = _raw_body(params)
+    signature = headers.get("x-rmd-webhook-signature", "")
+    timestamp = headers.get("x-rmd-webhook-timestamp", "")
+    if raw or signature or timestamp:
+        # A signed webhook: signature over the exact raw body
+        # is mandatory, and only the signed JSON is trusted --
+        # query/form params can never override it.
+        if not raw or not signature or not timestamp:
+            return False, ""
+        try:
+            sent_at = int(timestamp)
+        except ValueError:
+            return False, ""
+        if abs(time.time() - sent_at) > 300:
+            return False, ""
+        canonical = ("%s.%s." % (gateway_id, timestamp)) \
+            .encode("utf-8") + raw
+        if not _hmac_ok(hashlib.sha256,
+                        _cfg(config, "webhook_secret"),
+                        canonical, signature):
+            return False, ""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False, ""
+        if not _custom_echo_ok(payload, order_id, amount,
+                               "paid", ref=ref):
+            return False, ""
+    # Always confirm server-to-server; an unsigned buyer return
+    # only reaches this inquiry and proves nothing by itself.
+    base = _custom_base(config)
+    body = {"order_id": order_id, "ref": ref,
+            "amount_toman": amount}
+    if gateway_id == "payment_connector":
+        body["merchant_id"] = _cfg(config, "merchant_id")
+    url = base + "/payments/verify"
+    status, data = _custom_http(
+        http, url, body,
+        _custom_signed_headers(gateway_id, config, url, body),
+        _config_resolver(config))
+    if not 200 <= status < 300 or not _custom_echo_ok(
+            data, order_id, amount, "paid", ref=ref):
+        return False, ""
+    transaction_id = _clean_ref(data.get("transaction_id"))
+    return True, transaction_id or "%s:%s" % (gateway_id, ref)
+
+
+def _custom_api_create(config, amount, order_id, callback, http):
+    return _custom_create("custom_api", config, amount, order_id,
+                          callback, http)
+
+
+def _custom_api_verify(config, amount, order, params, http):
+    return _custom_verify("custom_api", config, amount, order,
+                          params, http)
+
+
+def _connector_create(config, amount, order_id, callback, http):
+    return _custom_create("payment_connector", config, amount,
+                          order_id, callback, http)
+
+
+def _connector_verify(config, amount, order, params, http):
+    return _custom_verify("payment_connector", config, amount,
+                          order, params, http)
+
+
 _CREATE = {
     "zarinpal": _zarinpal_create,
     "tronado": _tronado_create,
@@ -893,6 +1504,8 @@ _CREATE = {
     "rialit": _rialit_create,
     "tetraminator": _tetraminator_create,
     "residesh": _residesh_create,
+    "custom_api": _custom_api_create,
+    "payment_connector": _connector_create,
 }
 _VERIFY = {
     "zarinpal": _zarinpal_verify,
@@ -908,4 +1521,6 @@ _VERIFY = {
     "rialit": _rialit_verify,
     "tetraminator": _tetraminator_verify,
     "residesh": _residesh_verify,
+    "custom_api": _custom_api_verify,
+    "payment_connector": _connector_verify,
 }
