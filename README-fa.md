@@ -322,12 +322,25 @@ sudo bash install-rmd-panel.sh --domain panel.example.com
 دانلود می‌کند، checksum پین‌شده SHA-256 را بررسی می‌کند و سرویس systemd می‌سازد.
 اجرای دوباره همان دستور، آپدیت درجا با بکاپ + برگشت خودکار است.
 
-### هاست cPanel
+### نصب روی هاست
 
-`RMD-PANEL-Host-cPanel.zip` را از
-[Releases](https://github.com/RMDxRambod/RMD-Panel/releases) بگیرید،
-بیرون از `public_html` Extract کنید و یک Python App به آن وصل کنید —
-راهنمای قدم‌به‌قدم: [panel-host/README.fa.md](panel-host/README.fa.md).
+۱. فایل زیر را از صفحهٔ ریلیزها دانلود کنید:
+
+```text
+RMD-PANEL-Host-cPanel.zip
+```
+
+[صفحهٔ ریلیزها](https://github.com/RMDxRambod/RMD-Panel/releases)
+
+۲. فایل را در هاست، بیرون از پوشهٔ اصلی سایت، از حالت فشرده خارج کنید.
+
+۳. در هاست یک برنامهٔ پایتون بسازید و آن را به پوشهٔ زیر وصل کنید:
+
+```text
+panel-host
+```
+
+۴. آموزش قدم‌به‌قدم: [راهنمای نصب روی هاست](panel-host/README.fa.md)
 
 ### ساخت از سورس
 

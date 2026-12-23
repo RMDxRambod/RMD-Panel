@@ -1,23 +1,43 @@
-# RMD PANEL
+# RMD PANEL v1.0.0
 
-پنل اوپن‌سورس DNS **فقط گیمینگ** با نود، نماینده و ربات فروش تلگرام.
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
 
-## نصب پنل — VPS اوبونتو/دبیان
+## نصب پنل روی سرور
+
+روی سرور اوبونتو یا دبیان این دو دستور را بزنید:
 
 ```bash
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-panel.sh -o install-rmd-panel.sh
 sudo bash install-rmd-panel.sh --domain panel.example.com
 ```
 
-## نصب پنل — هاست cPanel
+## نصب پنل روی هاست
 
-`RMD-PANEL-Host-cPanel.zip` را از همین ریلیز بگیرید، بیرون از
-`public_html` Extract کنید و Python App را به پوشهٔ `panel-host`
-وصل کنید. راهنما: `panel-host/README.fa.md`
+۱. فایل زیر را از همین صفحه دانلود کنید:
+
+```text
+RMD-PANEL-Host-cPanel.zip
+```
+
+۲. فایل را در هاست، بیرون از پوشهٔ اصلی سایت، از حالت فشرده خارج کنید.
+
+۳. در هاست یک برنامهٔ پایتون بسازید و آن را به پوشهٔ زیر وصل کنید:
+
+```text
+panel-host
+```
+
+۴. آموزش قدم‌به‌قدم نصب روی هاست در فایل زیر است:
+
+```text
+panel-host/README.fa.md
+```
 
 ## نصب نود
 
-از پنل کد اتصال یک‌بارمصرف بگیرید، بعد روی سرور نود:
+۱. از پنل کد اتصال یک‌بارمصرف بگیرید.
+
+۲. روی سرور نود این دستورها را بزنید:
 
 ```bash
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh -o install-rmd-node.sh
@@ -25,27 +45,33 @@ sudo bash install-rmd-node.sh preflight --name node-1
 sudo bash install-rmd-node.sh install --name node-1
 ```
 
-در پایان نود را داخل پنل تأیید کنید.
+۳. در پایان، نود را داخل پنل تأیید کنید.
 
-## فایل‌های این ریلیز
+## فایل‌های این نسخه
 
-نصب‌کنندهٔ پنل و نود، باینری لینوکس amd64/arm64، پکیج هاست
-cPanel و `SHA256SUMS.txt`. قبل از آپگرید بکاپ بگیرید.
+- نصب‌کنندهٔ پنل
+- نصب‌کنندهٔ نود
+- فایل اجرایی لینوکس برای دو معماری
+- پکیج نصب روی هاست
+- سه آموزش فارسی: هاست، سرور و نصاب نود
+- فایل بررسی سالم‌بودن دانلودها
+
+قبل از آپگرید حتماً بکاپ بگیرید.
 
 ## حمایت
 
-USDT روی شبکهٔ **TRC20**:
+تتر روی شبکهٔ زیر:
 
 ```text
+TRC20
 TSbcBbpcTiHtXUKNifQZf3e6Mua5dT2Tvm
 ```
 
 ---
 
-Open-source **gaming-only** DNS panel with nodes, resellers and
-Telegram sales bots. Install the panel on a VPS with
-`install-rmd-panel.sh`, on a cPanel host with
-`RMD-PANEL-Host-cPanel.zip`, and nodes with
-`install-rmd-node.sh` (preflight first, then install, then approve
-in the panel). Back up before upgrading. Support: USDT on TRC20
-to the address above.
+Open-source gaming-only DNS panel with nodes, resellers and Telegram
+sales bots. Install the panel on a VPS with `install-rmd-panel.sh`,
+on a cPanel host with `RMD-PANEL-Host-cPanel.zip`, and nodes with
+`install-rmd-node.sh` (preflight first, then install, then approve in
+the panel). Back up before upgrading. Support: USDT on TRC20 to the
+address above.
