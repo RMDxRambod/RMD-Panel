@@ -487,6 +487,12 @@ class InstallTest(InstallerTestCase):
         self.assertTrue(cfg["instance_id"].startswith("node-node1-"))
         self.assertEqual(cfg["tls"]["dot_port"], 853)
         self.assertEqual(stat.S_IMODE(os.stat(inst / "node.json").st_mode), 0o600)
+        # Regression: bin stays root-owned, but the per-instance service
+        # user must be able to traverse it and execute the public binary.
+        # 0750 root:root made systemd fail with Permission denied.
+        self.assertEqual(stat.S_IMODE(os.stat(inst / "bin").st_mode), 0o755)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(inst / "bin/rmd-node").st_mode), 0o755)
         # Self-generated key/certificate; nothing was entered manually.
         key = inst / "certs/node.key"
         cert = inst / "certs/node.crt"

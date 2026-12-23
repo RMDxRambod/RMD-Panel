@@ -1989,7 +1989,12 @@ cmd_install() {
 
     mkdir -p "${INST_DIR}/bin" "${INST_DIR}/data" "${INST_DIR}/certs" \
         "${INST_DIR}/logs" "${INST_DIR}/run" "${INST_DIR}/backups"
-    chmod 0750 "${INST_DIR}" "${INST_DIR}/bin" "${INST_DIR}/logs"
+    # bin مالک root می‌ماند تا کاربر سرویس نتواند باینری را عوض کند، ولی
+    # باید برای همان کاربر قابل عبور (x) باشد؛ با 0750 root:root سرویس با
+    # Permission denied اصلاً اجرا نمی‌شد و نصب rollback می‌شد. باینری
+    # عمومی ریلیز است و رازی در bin نیست، پس 0755 امن است.
+    chmod 0750 "${INST_DIR}" "${INST_DIR}/logs"
+    chmod 0755 "${INST_DIR}/bin"
     chmod 0700 "${INST_DIR}/data" "${INST_DIR}/certs" "${INST_DIR}/run" "${INST_DIR}/backups"
     chown "${INST_USER}:${INST_USER}" "${INST_DIR}" "${INST_DIR}/data" \
         "${INST_DIR}/certs" "${INST_DIR}/logs" "${INST_DIR}/run" 2>/dev/null || true
