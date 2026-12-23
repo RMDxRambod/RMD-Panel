@@ -8456,7 +8456,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.21"
+PANEL_VERSION = "1.0.22"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -12305,6 +12305,15 @@ def domain_guide_html(app, conn, reseller, lang, csrf, check_action):
             "دامنه را بالا وارد و ذخیره کنید؛ رکوردهای دقیق DNS "
             "همین‌جا نمایش داده می‌شوند."))
     detail = _domain_detail(reseller)
+    target = panel_domain(app)
+    missing_target = "" if target else (
+        '<p class="muted small">%s</p>' % (
+            "The panel domain is not configured yet, so the CNAME "
+            "target cannot be shown. Ask the panel admin to set the "
+            "real panel domain first." if en else
+            "دامنه واقعی پنل هنوز تنظیم نشده است، پس مقدار CNAME "
+            "قابل نمایش نیست. اول از مدیر پنل بخواهید دامنه واقعی "
+            "پنل را تنظیم کند."))
     checks = ""
     if detail:
         def mark(ok):
@@ -12363,7 +12372,7 @@ def domain_guide_html(app, conn, reseller, lang, csrf, check_action):
          "بزنید. هر سه مورد باید سبز شوند."),
     ]
     return (
-        '<p><b>%s:</b> %s</p>%s'
+        '<p><b>%s:</b> %s</p>%s%s'
         '<ol>%s</ol>'
         '<h3>%s</h3>%s%s%s%s'
         '<h3>%s</h3>%s%s%s'
@@ -12372,6 +12381,7 @@ def domain_guide_html(app, conn, reseller, lang, csrf, check_action):
         '%s</button></div></form>'
         % ("Status" if en else "وضعیت",
            esc(domain_status_label(reseller, lang)), checks,
+           missing_target,
            "".join("<li>%s</li>" % esc(step) for step in steps),
            "Record 1 — CNAME (points the domain at the panel)"
            if en else "رکورد ۱ — CNAME (دامنه را به پنل می‌رساند)",

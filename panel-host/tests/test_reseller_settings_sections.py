@@ -20,6 +20,8 @@ class ResellerSettingsSectionsTest(unittest.TestCase):
         self.records = {}
         self.client = make_client(
             self,
+            central_url="https://panel.shopone.example",
+            reseller_domain="reseller.shopone.example",
             dns_record_resolver=lambda name, rtype:
                 self.records.get((name, rtype), []),
             tls_checker=lambda domain: True)
@@ -34,6 +36,9 @@ class ResellerSettingsSectionsTest(unittest.TestCase):
         self.reseller = self.db(
             "SELECT * FROM resellers WHERE username='shop1'")[0]
         self.rc = Client(self.client.app)
+        _orig = self.rc.request
+        self.rc.request = lambda m, p, **kw: _orig(
+            m, p, headers={"Host": "reseller.shopone.example"}, **kw)
         self.rc.get("/reseller/login")
         resp = self.rc.post_form("/reseller/login", {
             "username": "shop1", "password": "Reseller-Pass-1"})
@@ -93,7 +98,7 @@ class ResellerSettingsSectionsTest(unittest.TestCase):
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         body = self.rc.get("/reseller/settings?tab=domain")["body"]
         for needle in ("CNAME", "TXT", "TTL", "300",
-                       "panel.example.com",
+                       "panel.shopone.example",
                        "_rmd-verify.sub.shopone.example",
                        "خاکستری", "نیم‌سرور", "AutoSSL",
                        "منتظر اتصال", "بررسی اتصال", "data-copy"):
@@ -112,7 +117,7 @@ class ResellerSettingsSectionsTest(unittest.TestCase):
         self.records[("_rmd-verify.sub.shopone.example", "TXT")] = \
             [token]
         self.records[("sub.shopone.example", "CNAME")] = \
-            ["panel.example.com"]
+            ["panel.shopone.example"]
         resp = self.rc.post_form(
             "/reseller/settings/check-domain", {})
         self.assertEqual(resp["status"], 302)
@@ -130,6 +135,9 @@ class ResellerSettingsSectionsTest(unittest.TestCase):
             "expires_at_input": "", "allowed_plans": ["gaming"],
             "node_mode": "own", "node_ids": []})
         rc2 = Client(self.client.app)
+        _orig2 = rc2.request
+        rc2.request = lambda m, p, **kw: _orig2(
+            m, p, headers={"Host": "reseller.shopone.example"}, **kw)
         rc2.get("/reseller/login")
         rc2.post_form("/reseller/login", {
             "username": "shop2", "password": "Reseller-Pass-1"})

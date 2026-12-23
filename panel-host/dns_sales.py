@@ -1763,8 +1763,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
         base = max(now, int(user["expires_at"] or 0))
         expires = master.add_duration(base, months, days)
         values = {"node_id": user["node_id"], "plan": plan,
-                  "traffic_cap_bytes": cap or
-                  int(user["traffic_cap_bytes"] or 0),
+                  "traffic_cap_bytes": cap,
                   "max_clients": max_clients or
                   int(user["max_clients"] or 1),
                   "expires_at": expires}
@@ -8943,7 +8942,9 @@ def process_auto_renew(app, conn, transport=None):
         owner = user["reseller_id"] or MAIN
         offers = [o for o in list_offers(conn, owner, "dns",
                                          enabled_only=True)
-                  if offer_sellable(conn, owner, o)]
+                  if offer_sellable(conn, owner, o)
+                  and master.normalize_plan(o["plan"]) ==
+                  master.normalize_plan(user["plan"])]
         if not offers:
             continue
         offer = min(offers, key=lambda o: offer_price(conn, o))
@@ -8963,6 +8964,7 @@ def process_auto_renew(app, conn, transport=None):
         except ProvisionError:
             conn.rollback()
             continue
+        conn.commit()
         renewed += 1
         settings = settings_for(app, conn, owner)
         if settings and settings.get("token") and \

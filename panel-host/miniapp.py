@@ -685,13 +685,15 @@ class MiniApp:
         self._gate(conn, settings, user)
         idem = str(body.get("idempotency_key") or "")[:80]
         if name in ("buy", "wallet/charge", "panel/charge",
-                    "panel/create", "panel/trial", "trial"):
+                    "panel/create", "panel/trial", "trial",
+                    "wallet/transfer", "gift"):
             cached = self._idem_get(conn, user["id"], idem)
             if cached is not None:
                 return cached
         result = self._action(conn, settings, req, user, name, body)
         if idem and name in ("buy", "wallet/charge", "panel/charge",
-                             "panel/create", "panel/trial", "trial"):
+                             "panel/create", "panel/trial", "trial",
+                    "wallet/transfer", "gift"):
             self._idem_put(conn, user["id"], idem, result)
             conn.commit()
         return result
@@ -797,6 +799,7 @@ class MiniApp:
                                "شما کم شد." %
                     dns_sales.fmt_price(amount)}
         if name == "trial":
+            self._join_gate(conn, settings, user)
             days = int(settings.get("trial_days") or 0)
             if days <= 0 or not dns_sales.kind_allowed(
                     conn, self.scope, "dns") or not \
@@ -888,6 +891,10 @@ class MiniApp:
             if order is None or order["owner"] != self.scope or \
                     str(order["telegram_user_id"]) != str(uid):
                 raise MiniAppError("سفارش پیدا نشد.", 404)
+            if order["kind"] in ("wallet", "panel_wallet"):
+                raise MiniAppError(
+                    "📷 فقط عکس رسید قبول می‌شود؛ از ربات عکس "
+                    "رسید را بفرستید.")
             if len(receipt) < 4 or not dns_sales.resubmit_receipt(
                     conn, order["id"], uid, "", "text", receipt,
                     now=self.app.now()):
@@ -999,6 +1006,7 @@ class MiniApp:
                                        moved, ","),
                         "delivery": _plain(delivery)}
             if name == "panel/trial":
+                self._join_gate(conn, settings, user)
                 days = int(settings.get("panel_trial_days") or 0)
                 if days <= 0:
                     raise MiniAppError("تست رایگان پنل فعال نیست.",
