@@ -360,9 +360,9 @@ class Stage2Test(DnsSalesTest):
         bot = self.main_bot()
         panel_id = self.add_offer("main", kind="reseller",
                                   max_users=5, price=200000)
-        bot.process_update(cb(999, "ds:adm:set:panel_price",
+        bot.process_update(cb(999, "ds:adm:set:payg_user",
                               username="admin"))
-        bot.process_update(msg(999, "10000", username="admin"))
+        bot.process_update(msg(999, "80", username="admin"))
         bot.process_update(cb(999, "ds:adm:set:panel_cap",
                               username="admin"))
         bot.process_update(msg(999, "3", username="admin"))
@@ -379,16 +379,16 @@ class Stage2Test(DnsSalesTest):
         bot.process_update(msg(999, "2", username="admin"))
         conn = self.conn()
         settings = dns_sales.main_settings(self.panel_app, conn)
-        self.assertEqual(settings["panel_price_per_user_month"],
-                         10000)
+        self.assertEqual(settings["payg"]["user_hourly"], 80)
         self.assertEqual(settings["panel_sales_cap"], 3)
         self.assertEqual(settings["trial_days"], 2)
         self.assertEqual(settings["welcome"], "سلام به فروشگاه ما")
         self.assertIsNotNone(dns_sales.find_invite_code(conn,
                                                         "VIP1"))
-        # Per-user price: 10000 x 5 users x 1 month.
+        # Legacy reseller offers keep their stored price for old
+        # pending orders; new panel sales are PAYG.
         offer = dns_sales.get_offer(conn, panel_id)
-        self.assertEqual(dns_sales.offer_price(conn, offer), 50000)
+        self.assertEqual(dns_sales.offer_price(conn, offer), 200000)
         conn.close()
         # Offer price edit + new offer wizard.
         bot.process_update(cb(
@@ -573,10 +573,9 @@ class Stage2Test(DnsSalesTest):
         resp = self.client.post_form("/admin/sales", {
             "section": "panel", "panel_sales_cap": "5",
             "cap_alert_percent": "80",
-            "panel_price_per_user_month": "10000",
-            "panel_discount_3m": "5", "panel_discount_6m": "10",
-            "panel_discount_12m": "20",
-            "panel_qty_threshold": "50", "panel_qty_discount": "5",
+            "payg_display_dns_price": "60000",
+            "payg_fixed_hourly": "70", "payg_user_hourly": "80",
+            "payg_min_charge": "20000",
             "panel_invite_required": "1"})
         self.assertEqual(resp["status"], 302)
         conn = self.conn()

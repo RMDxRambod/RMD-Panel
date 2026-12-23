@@ -35,6 +35,26 @@
 
 ---
 
+## 🟢⚡ Ready RMD node? Get it from **Rebecca Lorna** ⚡🟢
+
+<p align="center">
+  <a href="https://t.me/Rebecca_Lorna_Bot">
+    <img src="docs/assets/readme/badges/lorna-node.svg" alt="Buy a ready RMD node from Rebecca Lorna — @Rebecca_Lorna_Bot" width="520">
+  </a>
+</p>
+
+> ### 🚀 Don't want to set up a node server yourself?
+> **Buy a ready-to-use RMD node from Lorna (Rebecca Lorna)** and connect it to your panel with your panel address + one-time join code.
+>
+> | 🤖 **Node shop bot** | 📣 **Channel** |
+> |---|---|
+> | **[👉 @Rebecca_Lorna_Bot — buy a ready RMD node](https://t.me/Rebecca_Lorna_Bot)** | **[👉 t.me/rebeccalorna](https://t.me/rebeccalorna)** |
+>
+> Pick a node in the bot, send your RMD panel address and join code, approve the node in your panel — done. Current offers, locations and prices are shown inside the bot.
+
+
+---
+
 ## 📑 Table of contents
 
 - [Why RMD PANEL?](#-why-rmd-panel)
@@ -69,8 +89,8 @@ RMD PANEL turns that into a product you can actually operate:
 |---|---|
 | 🧩 **One panel, everything inside** | Users, nodes, resellers, orders, sales bots, themes and settings — one unified master panel. No separate customer panel, no activation key, no domain/IP lock. |
 | 🖥️ **Nodes that join safely** | A node installer with a read-only **preflight** checks ports 53/80/443 before touching anything, so it can sit next to other panels, Sanaei/3x-ui and services without breaking them. |
-| 👥 **Real resellers** | Isolated reseller accounts with caps, allowed plans/nodes, their own subscription domain & theme, and their own Telegram sales bot. |
-| 🤖 **Sales built in** | Main bot sells DNS subscriptions and reseller accounts; every reseller gets their own bot. Card-to-card payment with receipt + manual approval, automatic delivery. |
+| 👥 **Real resellers** | Isolated **Pay-as-you-go** reseller panels with their own panel wallet, allowed plans/nodes, their own subscription domain & theme, and their own Telegram sales bot. |
+| 🤖 **Sales built in** | Main bot sells DNS subscriptions and **Pay-as-you-go reseller panels**; every reseller gets their own bot. Card-to-card payment with receipt + manual approval, automatic delivery. |
 | 🎨 **Subscription pages people like** | 12 built-in theme families, live preview, custom themes, and a subscription-template converter. |
 | 🌍 **Persian & English** | Full FA/EN UI, RTL/LTR, self-hosted Vazirmatn font, responsive down to 320px. |
 | 🔓 **Fully open source** | AGPL-3.0. Run your own panel, your own nodes, your own shop. |
@@ -191,7 +211,7 @@ flowchart TB
 - Admin can lock/reset a reseller's theme and domain, and revoke their session.
 
 ### Sales
-- Main Telegram bot: sells DNS subscriptions **and** reseller accounts; approved reseller accounts are created/extended automatically.
+- Main Telegram bot: sells DNS subscriptions **and** reseller accounts; reseller panels are created with no upfront fee and charged per minute from their panel wallet (fixed panel fee + per active user, unlimited users, 1–5 devices per user).
 - Per-reseller Telegram bot for their own users.
 - Card-to-card only, receipt upload, manual approval, order codes, rejection reasons, re-upload, trials, renewals, expiry reminders, FAQ, rules acceptance.
 - No buyer name or phone number is collected. Webhooks register themselves — no manual cron.
@@ -267,9 +287,9 @@ never the admin's or another reseller's data.
 
 ## 🤖 Telegram sales bots
 
-- **Main bot** — sells DNS subscriptions and reseller accounts; on approval the account is created/extended and credentials are delivered automatically.
+- **Main bot** — sells DNS subscriptions and reseller accounts; the panel is created with no upfront fee, credentials are delivered, and the owner charges the panel wallet to activate users.
 - **Reseller bots** — each reseller configures token, card, prices, texts, rules and support from their own panel.
-- Flow: rules acceptance → plan → duration → order summary → payment method (card-to-card by default, optional seller-configured gateways — Zarinpal, Tronado, TonPay, CubePay, BluPal, Variza, AbanGateway, NOWPayments, Plisio, AtlasPay, Rialit, Tetraminator, Residesh — or wallet balance, with discount codes) → manual receipt approval or automatic gateway verification → automatic delivery of subscription link + IP password. Wallet top-up, referral commission and support tickets live in the same panel; there is no separate admin panel. The main bot sells both subscriptions and reseller panels from one Buy button, with a sell mode (both/subscription only/panel only), separate maintenance pauses, a panel sales cap, reseller invite codes, per-user monthly panel pricing with duration/quantity discounts, a free panel trial and separate broadcasts, managed from the bot web panel inside the same panel and from the bot admin menu; reseller bots never sell panels.
+- Flow: rules acceptance → plan → duration → order summary → payment method (card-to-card by default, optional seller-configured gateways — Zarinpal, Tronado, TonPay, CubePay, BluPal, Variza, AbanGateway, NOWPayments, Plisio, AtlasPay, Rialit, Tetraminator, Residesh — or wallet balance, with discount codes) → manual receipt approval or automatic gateway verification → automatic delivery of subscription link + IP password. Wallet top-up, referral commission and support tickets live in the same panel; there is no separate admin panel. The main bot sells both subscriptions and reseller panels from one Buy button, with a sell mode (both/subscription only/panel only), separate maintenance pauses, a panel sales cap, reseller invite codes, Pay-as-you-go panel pricing (display DNS price, fixed hourly fee, per-active-user hourly fee, minimum panel-wallet charge — all set in the master panel), a free 1-day/5-user panel trial, panel-wallet charging from the bot and the reseller web panel, gift codes, subscription details/redelivery and opt-in auto-renewal from the buyer wallet and separate broadcasts, managed from the bot web panel inside the same panel and from the bot admin menu; reseller bots never sell panels.
 - Renewals work exactly like purchases; expiry reminders include a renew button.
 - Expired resellers' bots switch off automatically. Blocked users cannot bypass via another bot path.
 

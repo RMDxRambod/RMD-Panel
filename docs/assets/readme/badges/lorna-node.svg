@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="64" viewBox="0 0 520 64" role="img" aria-label="Buy a ready RMD node from Rebecca Lorna bot">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#00f5d4"/>
+      <stop offset="1" stop-color="#00bbf9"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="516" height="60" rx="16" fill="#05080a" stroke="url(#g)" stroke-width="3"/>
+  <circle cx="34" cy="32" r="15" fill="none" stroke="#00f5d4" stroke-width="3"/>
+  <path d="M27 32h14M34 25v14" stroke="#00f5d4" stroke-width="3" stroke-linecap="round"/>
+  <text x="62" y="28" font-family="Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">READY RMD NODE — REBECCA LORNA</text>
+  <text x="62" y="50" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#00f5d4">@Rebecca_Lorna_Bot</text>
+</svg>

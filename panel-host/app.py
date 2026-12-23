@@ -1130,6 +1130,7 @@ CREATE TABLE IF NOT EXISTS node_users (
     -- domains go through the service), 0 = closed (direct).
     -- Default open for every creation path and legacy rows.
     download_enabled INTEGER NOT NULL DEFAULT 1,
+    auto_renew INTEGER NOT NULL DEFAULT 0,
     -- Owning reseller; NULL/'' = created directly by the admin.
     reseller_id TEXT NOT NULL DEFAULT '',
     sub_token_hash TEXT NOT NULL DEFAULT '',
@@ -1198,6 +1199,60 @@ CREATE TABLE IF NOT EXISTS resellers (
     active_theme_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reseller_wallets (
+    reseller_id TEXT PRIMARY KEY REFERENCES resellers(id),
+    -- legacy = pre-PAYG reseller, exempt until admin converts;
+    -- trial = free trial window; payg = Pay as you go.
+    billing_mode TEXT NOT NULL DEFAULT 'legacy',
+    balance_micro INTEGER NOT NULL DEFAULT 0,
+    trial_ends_at INTEGER,
+    last_billed_at INTEGER NOT NULL DEFAULT 0,
+    suspended INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reseller_wallet_tx (
+    id TEXT PRIMARY KEY,
+    reseller_id TEXT NOT NULL REFERENCES resellers(id),
+    amount_micro INTEGER NOT NULL,
+    balance_after_micro INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
+    order_id TEXT NOT NULL DEFAULT '',
+    period_start INTEGER,
+    period_end INTEGER,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reseller_wallet_order
+    ON reseller_wallet_tx(order_id, kind) WHERE order_id<>'';
+CREATE INDEX IF NOT EXISTS idx_reseller_wallet_tx_user
+    ON reseller_wallet_tx(reseller_id, created_at);
+CREATE TABLE IF NOT EXISTS reseller_user_billing (
+    user_id TEXT PRIMARY KEY,
+    reseller_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_reseller_user_billing_reseller
+    ON reseller_user_billing(reseller_id, started_at, ended_at);
+CREATE TABLE IF NOT EXISTS sales_gift_codes (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT 'main',
+    code TEXT NOT NULL,
+    amount INTEGER NOT NULL DEFAULT 0,
+    max_uses INTEGER NOT NULL DEFAULT 1,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    UNIQUE(owner, code)
+);
+CREATE TABLE IF NOT EXISTS sales_gift_redemptions (
+    code_id TEXT NOT NULL,
+    telegram_user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(code_id, telegram_user_id)
 );
 CREATE TABLE IF NOT EXISTS sub_themes (
     id TEXT PRIMARY KEY,
@@ -1621,7 +1676,9 @@ CURRENT_TABLES = {
     "sales_reminders", "sales_discounts",
     "sales_wallet_tx", "sales_tickets", "sales_invite_codes",
     "sales_bot_config", "sales_bot_admins", "sales_admin_log",
-    "sales_scheduled_broadcasts",
+    "sales_scheduled_broadcasts", "reseller_wallets",
+    "reseller_wallet_tx", "reseller_user_billing",
+    "sales_gift_codes", "sales_gift_redemptions",
 }
 
 
@@ -1777,7 +1834,9 @@ def migrate_db(conn):
                 # Legacy users migrate to download-open (the new
                 # default); only an explicit 0 stays closed.
                 ("download_enabled",
-                 "INTEGER NOT NULL DEFAULT 1")))):
+                 "INTEGER NOT NULL DEFAULT 1"),
+                ("auto_renew",
+                 "INTEGER NOT NULL DEFAULT 0")))):
         cols = {row[1] for row in conn.execute(
             "PRAGMA table_info(%s)" % table).fetchall()}
         for name, definition in columns:
@@ -1831,6 +1890,22 @@ def migrate_db(conn):
                      "TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_subject "
                  "ON attempts(kind, subject, ts)")
+    # PAYG migration is deliberately conservative: every reseller
+    # that already exists becomes legacy/exempt with a zero wallet,
+    # so an upgrade never suddenly suspends or charges them. Only
+    # panels bought/trialled after this version (or converted by
+    # the admin) are billed. Existing users get billing segments
+    # starting at their creation time for a later conversion.
+    _now = int(time.time())
+    conn.execute(
+        "INSERT OR IGNORE INTO reseller_wallets(reseller_id,"
+        "billing_mode,balance_micro,last_billed_at,created_at,"
+        "updated_at) SELECT id,'legacy',0,?, ?,? FROM resellers",
+        (_now, _now, _now))
+    conn.execute(
+        "INSERT OR IGNORE INTO reseller_user_billing(user_id,"
+        "reseller_id,started_at) SELECT id,reseller_id,created_at "
+        "FROM node_users WHERE reseller_id<>''")
     _migrate_gaming_only(conn)
     conn.commit()
 
@@ -3376,7 +3451,9 @@ BACKUP_TABLES = (
     "dns_trial_claims", "sales_discounts",
     "sales_wallet_tx", "sales_bot_users", "sales_tickets",
     "sales_invite_codes", "sales_bot_config", "sales_bot_admins",
-    "sales_scheduled_broadcasts",
+    "sales_scheduled_broadcasts", "reseller_wallets",
+    "reseller_wallet_tx", "reseller_user_billing",
+    "sales_gift_codes", "sales_gift_redemptions",
 )
 BACKUP_SECRET_COLUMNS = {
     "gateways": ("credential_hash", "provisional_credential_hash",
@@ -3661,6 +3738,8 @@ def _sales_periodic(app, conn, transport=None):
     """DNS-sales reminders + reseller webhook repair (no cron)."""
     try:
         import dns_sales
+        dns_sales.process_auto_renew(app, conn,
+                                     transport=transport)
         sent = dns_sales.process_sales_reminders(
             app, conn, transport=transport)
         dns_sales.process_daily_report(
@@ -3677,6 +3756,7 @@ def _sales_periodic(app, conn, transport=None):
 
 def process_periodic(app, conn, transport=None):
     """DNS/reseller reminders, scheduled backup and retry queue."""
+    bill_all_reseller_wallets(conn, app.now())
     result = {
         "reminders": 0,
         "sales_reminders": _sales_periodic(app, conn, transport),
@@ -6845,12 +6925,14 @@ def user_status_key(user, now):
 
 
 def _assigned_user_config(user, node, gateway_enabled, now,
-                          reseller=None):
+                          reseller=None, wallet_active=True,
+                          expiry_applies=True):
     status = user_status_key(user, now)
     reseller_ok = True
     if user["reseller_id"]:
         reseller_ok = bool(reseller) and bool(reseller["enabled"]) \
-            and not (reseller["expires_at"]
+            and wallet_active \
+            and not (expiry_applies and reseller["expires_at"]
                      and int(reseller["expires_at"]) <= now)
         if not reseller_ok and status == "active":
             status = "disabled"
@@ -6900,8 +6982,18 @@ def gateway_config(conn, gateway, now=None):
     all_users = []
     plan_definitions = get_plan_definitions(conn) if approved else {}
     if approved:
+        # Settle PAYG wallets so an exhausted panel drops out of
+        # this very config instead of the next periodic run.
+        bill_all_reseller_wallets(conn, now)
         resellers = {r["id"]: r for r in conn.execute(
             "SELECT * FROM resellers").fetchall()}
+        wallet_active = {}
+        for rid, rrow in resellers.items():
+            _w, wallet_active[rid] = reseller_wallet_state(
+                conn, rrow, now, bill=False)
+            wallet_active[rid] = (
+                wallet_active[rid],
+                _w is None or _w["billing_mode"] == "legacy")
         owner_id = gateway["owner_reseller_id"] or ""
         for node in logical_nodes_of(conn, gateway["id"]):
             node_enabled = bool(node["enabled"])
@@ -6914,7 +7006,9 @@ def gateway_config(conn, gateway, now=None):
                              if u["reseller_id"] == owner_id]
             users = [_assigned_user_config(
                 user, node, enabled, now,
-                resellers.get(user["reseller_id"]))
+                resellers.get(user["reseller_id"]),
+                *wallet_active.get(user["reseller_id"],
+                                   (True, True)))
                 for user in raw_users]
             all_users.extend(users)
             sni_domains = _json_list(node["sni_domains"])
@@ -6943,6 +7037,8 @@ def gateway_config(conn, gateway, now=None):
                 allowed_ips = parse_registered_ips(
                     user["registered_ip"])
                 cap = int(user["max_clients"] or 0)
+                if user.get("reseller_id"):
+                    cap = max(1, min(5, cap or 1))
                 allowed_ips = allowed_ips[:cap if cap > 1 else 1]
                 # Per-user download routing: open adds the
                 # enable_downloads client policy (the node lifts
@@ -8391,7 +8487,8 @@ def handle_logical_node_action(app, req, conn, node_id, action):
                         status=404)
 
 
-def _user_form_fields(lang, values=None, allowed_plans=None):
+def _user_form_fields(lang, values=None, allowed_plans=None,
+                      max_clients_cap=1000000):
     en = lang == "en"
     v = values or {}
 
@@ -8490,7 +8587,7 @@ def _user_form_fields(lang, values=None, allowed_plans=None):
         '<div class="grid2">'
         '<div><label>%s</label>'
         '<input type="number" name="max_clients" dir="ltr" '
-        'min="1" max="1000000" step="1" required value="%s"></div>'
+        'min="1" max="%d" step="1" required value="%s"></div>'
         '<div><label>%s</label>'
         '<input type="datetime-local" name="expires_at_input" value="%s">'
         '</div></div>'
@@ -8503,7 +8600,8 @@ def _user_form_fields(lang, values=None, allowed_plans=None):
            "سقف ترافیک (گیگابایت، ۰ = نامحدود)", val("traffic_cap_gb"),
            registered_ip_note,
            "Number of clients (number of IPs that can be registered)" if en else
-           "تعداد کلاینت (تعداد IP های قابل ثبت)", ip_cap,
+           "تعداد کلاینت (تعداد IP های قابل ثبت)",
+           max_clients_cap, min(ip_cap, max_clients_cap),
            "Expiry (Tehran time, empty = none)" if en else
            "انقضا (به وقت تهران، خالی = بدون انقضا)",
            val("expires_at_input"),
@@ -8708,6 +8806,7 @@ def handle_node_user_action(app, req, conn, user_id, action):
         conn.commit()
         return redirect(req, "/admin/nodes?msg=user_%sd" % action)
     if action == "delete":
+        end_reseller_user_billing(conn, user_id, now)
         conn.execute("DELETE FROM node_users WHERE id=?", (user_id,))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "user_deleted",
@@ -8800,6 +8899,280 @@ def _bump_all_gateway_configs(conn, now):
     conn.execute(
         "UPDATE gateways SET config_version=config_version+1,"
         "updated_at=?", (now,))
+
+
+# --------------------------------------------------------------------------
+# Reseller panel wallet (Pay as you go)
+#
+# Money is stored in micro-Toman so per-minute billing of an hourly
+# price is exact in the ledger (70 Toman/hour = 1.1666.../minute).
+# The fixed panel fee accrues even with zero users; each reseller
+# user accrues from creation until deletion. Billing only runs
+# while the panel has balance (or is in its free trial): once the
+# balance is exhausted the panel is suspended, accrual pauses, and
+# a later charge reactivates it without back-billing the suspended
+# period. Legacy (pre-PAYG) resellers are exempt until converted.
+# --------------------------------------------------------------------------
+
+MICRO = 1000000
+
+
+def payg_prices(conn):
+    """PAYG prices from master settings (defaults = the example)."""
+    def _int(key, default):
+        try:
+            return max(0, min(10 ** 12, int(get_setting(
+                conn, key, str(default)) or default)))
+        except (TypeError, ValueError):
+            return default
+    return {
+        "display_dns_price": _int(
+            "dns_sales_payg_display_dns_price", 50000),
+        "fixed_hourly": _int("dns_sales_payg_fixed_hourly", 70),
+        "user_hourly": _int("dns_sales_payg_user_hourly", 70),
+        "min_charge": max(1, _int(
+            "dns_sales_payg_min_charge", 10000)),
+    }
+
+
+def fmt_micro(micro):
+    """Micro-Toman as a grouped Toman string (2 decimals if needed)."""
+    micro = int(micro or 0)
+    sign = "-" if micro < 0 else ""
+    whole, frac = divmod(abs(micro), MICRO)
+    text = "{:,}".format(whole)
+    if frac:
+        text += "." + ("%06d" % frac).rstrip("0")[:2].ljust(2, "0")
+    return sign + text
+
+
+def ensure_reseller_wallet(conn, reseller_id, mode="legacy",
+                           now=None, trial_ends_at=None):
+    now = int(now if now is not None else time.time())
+    conn.execute(
+        "INSERT OR IGNORE INTO reseller_wallets(reseller_id,"
+        "billing_mode,balance_micro,trial_ends_at,last_billed_at,"
+        "created_at,updated_at) VALUES(?,?,0,?,?,?,?)",
+        (reseller_id, mode, trial_ends_at, now, now, now))
+    return get_reseller_wallet(conn, reseller_id)
+
+
+def get_reseller_wallet(conn, reseller_id):
+    try:
+        return conn.execute(
+            "SELECT * FROM reseller_wallets WHERE reseller_id=?",
+            (reseller_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def _wallet_tx(conn, reseller_id, amount_micro, balance_after,
+               kind, now, order_id="", period_start=None,
+               period_end=None, detail=""):
+    conn.execute(
+        "INSERT INTO reseller_wallet_tx(id,reseller_id,"
+        "amount_micro,balance_after_micro,kind,order_id,"
+        "period_start,period_end,detail,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (str(uuid.uuid4()), reseller_id, int(amount_micro),
+         int(balance_after), kind, order_id or "", period_start,
+         period_end, (detail or "")[:200], int(now)))
+
+
+def _set_wallet_suspended(conn, wallet, suspended, now):
+    if bool(wallet["suspended"]) == bool(suspended):
+        return False
+    conn.execute(
+        "UPDATE reseller_wallets SET suspended=?,updated_at=? "
+        "WHERE reseller_id=?",
+        (1 if suspended else 0, int(now), wallet["reseller_id"]))
+    # Suspension/reactivation must reach nodes even though no user
+    # row changed: bump every gateway config version.
+    _bump_all_gateway_configs(conn, int(now))
+    return True
+
+
+def bill_reseller_wallet(conn, reseller_id, now=None):
+    """Accrue fixed + per-user fees up to ``now``. Idempotent:
+    last_billed_at advances in the same transaction as the ledger
+    row, so a repeated call for the same instant charges nothing.
+    Caller commits. Returns the wallet row (or None)."""
+    now = int(now if now is not None else time.time())
+    wallet = ensure_reseller_wallet(conn, reseller_id, now=now)
+    if wallet is None or wallet["billing_mode"] == "legacy":
+        return wallet
+    start = int(wallet["last_billed_at"] or now)
+    trial_end = wallet["trial_ends_at"]
+    if wallet["billing_mode"] == "trial":
+        if trial_end and now < int(trial_end):
+            return wallet
+        # Trial over: billing starts at trial end, never before.
+        start = max(start, int(trial_end or now))
+        conn.execute(
+            "UPDATE reseller_wallets SET billing_mode='payg',"
+            "last_billed_at=?,updated_at=? WHERE reseller_id=?",
+            (start, now, reseller_id))
+        wallet = get_reseller_wallet(conn, reseller_id)
+    if now <= start:
+        if int(wallet["balance_micro"] or 0) <= 0:
+            _set_wallet_suspended(conn, wallet, True, now)
+            wallet = get_reseller_wallet(conn, reseller_id)
+        return wallet
+    if int(wallet["balance_micro"] or 0) <= 0:
+        # Suspended: accrual pauses, no debt piles up.
+        conn.execute(
+            "UPDATE reseller_wallets SET last_billed_at=?,"
+            "updated_at=? WHERE reseller_id=?",
+            (now, now, reseller_id))
+        _set_wallet_suspended(conn, wallet, True, now)
+        return get_reseller_wallet(conn, reseller_id)
+    prices = payg_prices(conn)
+    segments = conn.execute(
+        "SELECT started_at,ended_at FROM reseller_user_billing "
+        "WHERE reseller_id=? AND started_at<? AND "
+        "(ended_at IS NULL OR ended_at>?)",
+        (reseller_id, now, start)).fetchall()
+    # Split [start, now] at every user start/end inside it so each
+    # user is charged exactly for the minutes they existed.
+    points = {start, now}
+    for seg in segments:
+        for point in (seg["started_at"], seg["ended_at"]):
+            if point and start < int(point) < now:
+                points.add(int(point))
+    points = sorted(points)
+    total_micro = 0
+    user_seconds = 0
+    for a, b in zip(points, points[1:]):
+        if b <= a:
+            continue
+        users = sum(
+            1 for seg in segments
+            if int(seg["started_at"]) <= a and
+            (seg["ended_at"] is None or int(seg["ended_at"]) > a))
+        user_seconds += users * (b - a)
+        hourly = prices["fixed_hourly"] + \
+            users * prices["user_hourly"]
+        # Exact integer micro-Toman, rounded half-up per segment.
+        total_micro += (hourly * MICRO * (b - a) + 1800) // 3600
+    balance = int(wallet["balance_micro"] or 0)
+    charge = min(balance, total_micro)
+    new_balance = balance - charge
+    conn.execute(
+        "UPDATE reseller_wallets SET balance_micro=?,"
+        "last_billed_at=?,updated_at=? WHERE reseller_id=?",
+        (new_balance, now, now, reseller_id))
+    if charge:
+        _wallet_tx(
+            conn, reseller_id, -charge, new_balance, "usage", now,
+            period_start=start, period_end=now,
+            detail="fixed+users user_seconds=%d" % user_seconds)
+    wallet = get_reseller_wallet(conn, reseller_id)
+    _set_wallet_suspended(conn, wallet, new_balance <= 0, now)
+    return get_reseller_wallet(conn, reseller_id)
+
+
+def bill_all_reseller_wallets(conn, now=None):
+    now = int(now if now is not None else time.time())
+    try:
+        ids = [r[0] for r in conn.execute(
+            "SELECT reseller_id FROM reseller_wallets "
+            "WHERE billing_mode<>'legacy'").fetchall()]
+    except sqlite3.Error:
+        return 0
+    for reseller_id in ids:
+        bill_reseller_wallet(conn, reseller_id, now)
+    return len(ids)
+
+
+def credit_reseller_wallet(conn, reseller_id, amount_toman,
+                           kind="charge", order_id="", now=None,
+                           detail=""):
+    """Credit a panel wallet. With an order_id the credit is
+    idempotent (duplicate payment callbacks never double-charge).
+    Caller commits. Returns (wallet, credited_bool)."""
+    now = int(now if now is not None else time.time())
+    amount = int(amount_toman or 0) * MICRO
+    if amount <= 0:
+        return get_reseller_wallet(conn, reseller_id), False
+    wallet = ensure_reseller_wallet(conn, reseller_id, now=now)
+    # Settle usage first so a charge after suspension is not eaten
+    # by the suspended period, then credit.
+    wallet = bill_reseller_wallet(conn, reseller_id, now)
+    if order_id:
+        seen = conn.execute(
+            "SELECT 1 FROM reseller_wallet_tx WHERE order_id=? "
+            "AND kind=?", (order_id, kind)).fetchone()
+        if seen:
+            return wallet, False
+    balance = int(wallet["balance_micro"] or 0) + amount
+    mode = wallet["billing_mode"]
+    if mode == "legacy":
+        mode = "payg"
+    conn.execute(
+        "UPDATE reseller_wallets SET balance_micro=?,"
+        "billing_mode=?,last_billed_at=?,updated_at=? "
+        "WHERE reseller_id=?",
+        (balance, mode, now, now, reseller_id))
+    try:
+        _wallet_tx(conn, reseller_id, amount, balance, kind, now,
+                   order_id=order_id, detail=detail)
+    except sqlite3.IntegrityError:
+        return get_reseller_wallet(conn, reseller_id), False
+    wallet = get_reseller_wallet(conn, reseller_id)
+    if not (mode == "trial" and wallet["trial_ends_at"] and
+            now < int(wallet["trial_ends_at"])):
+        _set_wallet_suspended(conn, wallet, False, now)
+    return get_reseller_wallet(conn, reseller_id), True
+
+
+def reseller_wallet_state(conn, reseller, now=None, bill=True):
+    """(wallet, service_active) for a reseller at ``now``."""
+    now = int(now if now is not None else time.time())
+    if not reseller:
+        return None, False
+    wallet = ensure_reseller_wallet(
+        conn, reseller["id"], now=now)
+    if bill:
+        wallet = bill_reseller_wallet(conn, reseller["id"], now)
+    if not reseller_active(reseller, now):
+        # PAYG panels have no expiry; reseller_active only fails
+        # here when disabled or a legacy expiry passed.
+        if not reseller["enabled"]:
+            return wallet, False
+        if wallet["billing_mode"] != "legacy":
+            pass
+        else:
+            return wallet, False
+    if wallet["billing_mode"] == "legacy":
+        return wallet, True
+    if wallet["billing_mode"] == "trial" and \
+            wallet["trial_ends_at"] and \
+            now < int(wallet["trial_ends_at"]):
+        return wallet, True
+    return wallet, int(wallet["balance_micro"] or 0) > 0 and \
+        not wallet["suspended"]
+
+
+def track_reseller_user_billing(conn, user_id, reseller_id, now):
+    if not reseller_id:
+        return
+    ensure_reseller_wallet(conn, reseller_id, now=now)
+    conn.execute(
+        "INSERT OR IGNORE INTO reseller_user_billing(user_id,"
+        "reseller_id,started_at) VALUES(?,?,?)",
+        (user_id, reseller_id, int(now)))
+
+
+def end_reseller_user_billing(conn, user_id, now):
+    row = conn.execute(
+        "SELECT * FROM reseller_user_billing WHERE user_id=?",
+        (user_id,)).fetchone()
+    if row is None or row["ended_at"]:
+        return
+    conn.execute(
+        "UPDATE reseller_user_billing SET ended_at=? "
+        "WHERE user_id=?", (int(now), user_id))
+    bill_reseller_wallet(conn, row["reseller_id"], int(now))
 
 
 def _reseller_form_fields(lang, conn, values=None, creating=True):
@@ -9414,6 +9787,33 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
              esc(orders["p"] or 0)),
             ("Revenue (Toman)" if en else "درآمد (تومان)",
              esc("{:,}".format(orders["revenue"] or 0)))]))
+    wallet, wallet_active = reseller_wallet_state(
+        conn, reseller, app.now())
+    conn.commit()
+    wallet_card = card(
+        "Panel wallet (Pay as you go)" if en else
+        "کیف پول پنل (Pay as you go)",
+        "Legacy panels are exempt until converted or charged."
+        if en else
+        "پنل‌های قدیمی تا تبدیل یا شارژ، از کسر هزینه معاف‌اند.",
+        dl([("Mode" if en else "مدل", esc(wallet["billing_mode"])),
+            ("Balance (Toman)" if en else "موجودی (تومان)",
+             esc(fmt_micro(wallet["balance_micro"]))),
+            ("Service" if en else "سرویس",
+             esc("active" if wallet_active else "suspended")
+             if en else esc("فعال" if wallet_active
+                            else "متوقف"))])
+        + '<form method="post" action="/admin/resellers/%s/'
+          'wallet-charge">%s<div class="grid2">'
+          '<div><label>%s</label><input type="number" '
+          'name="amount" dir="ltr" min="1"></div></div>'
+          '<div class="form-foot"><button class="btn" '
+          'type="submit">%s</button></div></form>'
+          % (rid, csrf_field(csrf),
+             "Manual charge (Toman)" if en else
+             "شارژ دستی (تومان)",
+             "Charge panel wallet" if en else
+             "شارژ کیف پول پنل"))
     msg = req.query.get("msg", "")
     body = (
         (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
@@ -9423,8 +9823,8 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
         % (esc(reseller["brand_name"] or reseller["username"]),
            esc(reseller["username"]),
            "Back to resellers" if en else "بازگشت به نماینده‌ها")
-        + profile + theme + domain + bot + prices + texts
-        + security + stats_card)
+        + profile + wallet_card + theme + domain + bot + prices
+        + texts + security + stats_card)
     return respond(req, 200, page(
         req, "Reseller" if en else "نماینده", body, authed=True,
         csrf=csrf))
@@ -9501,6 +9901,18 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         return redirect(
             req, "/admin/resellers/%s/settings?msg=reseller_saved"
             % reseller_id)
+    if action == "wallet-charge":
+        amount = int(re.sub(r"\D", "",
+                            req.form.get("amount") or "") or 0)
+        if amount <= 0:
+            return _resellers_error(
+                req, "مبلغ شارژ معتبر نیست.")
+        credit_reseller_wallet(
+            conn, reseller_id, amount, kind="manual", now=now)
+        conn.commit()
+        return redirect(
+            req, "/admin/resellers/%s/settings?msg=reseller_saved"
+            % reseller_id)
     if action == "settings":
         return handle_admin_reseller_detail(app, req, conn, reseller)
     if action == "preview":
@@ -9543,6 +9955,15 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
                      (reseller_id,))
         conn.execute("DELETE FROM sales_bot_sessions WHERE scope=?",
                      (reseller_id,))
+        conn.execute(
+            "DELETE FROM reseller_wallet_tx WHERE reseller_id=?",
+            (reseller_id,))
+        conn.execute(
+            "DELETE FROM reseller_user_billing WHERE reseller_id=?",
+            (reseller_id,))
+        conn.execute(
+            "DELETE FROM reseller_wallets WHERE reseller_id=?",
+            (reseller_id,))
         for _tbl in ("sales_bot_config", "sales_bot_admins",
                      "sales_admin_log",
                      "sales_scheduled_broadcasts"):
@@ -9884,6 +10305,8 @@ def reseller_page(req, reseller, title, body, csrf=""):
             ("dashboard", "/reseller",
              "Dashboard" if en else "داشبورد"),
             ("users", "/reseller/users", "Users" if en else "کاربران"),
+            ("sales", "/reseller/wallet",
+             "Panel wallet" if en else "کیف پول پنل"),
             ("nodes", "/reseller/nodes", "My node" if en else "نود من"),
             ("sales", "/reseller/sales",
              "Bot web panel" if en else "پنل تحت وب ربات"),
@@ -10504,8 +10927,14 @@ def handle_reseller_dashboard(app, req, conn, reseller):
         return ('<div class="stat"><div class="label">%s</div>'
                 '<div class="value">%s</div></div>' % (esc(label), value))
 
+    wallet, wallet_active = reseller_wallet_state(
+        conn, reseller, now)
+    conn.commit()
     users_cap = "%d / %s" % (
-        stats["users"], reseller["max_users"] or "∞")
+        stats["users"],
+        reseller["max_users"]
+        if wallet["billing_mode"] != "payg" and
+        reseller["max_users"] else "∞")
     traffic_cap = "%s / %s" % (
         human_bytes(stats["allocated"]),
         human_bytes(reseller["traffic_cap_bytes"])
@@ -10524,9 +10953,12 @@ def handle_reseller_dashboard(app, req, conn, reseller):
                 "حجم تخصیص‌یافته / سقف", esc(traffic_cap)),
            stat("Usage" if en else "مصرف واقعی",
                 esc(human_bytes(stats["usage"]))),
-           stat("Reseller expiry" if en else "انقضای نمایندگی",
-                esc(fmt_ts(reseller["expires_at"]))
-                if reseller["expires_at"] else "—"))
+           stat("Panel wallet" if en else "کیف پول پنل",
+                esc(fmt_micro(wallet["balance_micro"]) +
+                    (" تومان" if not en else " Toman"))
+                if wallet["billing_mode"] != "legacy" else
+                (esc(fmt_ts(reseller["expires_at"]))
+                 if reseller["expires_at"] else "—")))
         + '<h2>%s</h2>' % (
             ("My own node" if en else "نود خودم")
             if reseller_node_mode(reseller) == "own" else
@@ -10588,11 +11020,26 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
                         "with it is blocked.")
         if not grandfathered:
             return "This plan is not allowed for you."
+    # Device/IP count per panel user: 1..5, enforced server-side.
+    try:
+        clients = int(values.get("max_clients") or 0)
+    except (TypeError, ValueError):
+        clients = 0
+    if clients < 1 or clients > 5:
+        return "تعداد دستگاه هر کاربر باید بین ۱ تا ۵ باشد."
+    wallet, service_active = reseller_wallet_state(
+        conn, reseller, app.now() if app is not None
+        else int(time.time()))
+    mode = wallet["billing_mode"] if wallet else "legacy"
+    if existing_user_id is None and not service_active:
+        return ("موجودی کیف پول پنل تمام شده است؛ اول کیف پول "
+                "پنل را شارژ کنید.")
     stats = reseller_stats(conn, reseller["id"])
-    if existing_user_id is None and reseller["max_users"] \
+    if mode != "payg" and existing_user_id is None and \
+            reseller["max_users"] \
             and stats["users"] >= int(reseller["max_users"]):
         return "Your user cap is reached."
-    if reseller["traffic_cap_bytes"]:
+    if mode == "legacy" and reseller["traffic_cap_bytes"]:
         allocated = stats["allocated"]
         if existing_user_id:
             old = get_node_user(conn, existing_user_id)
@@ -10604,7 +11051,7 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
         if allocated + values["traffic_cap_bytes"] > \
                 int(reseller["traffic_cap_bytes"]):
             return "Your traffic cap would be exceeded."
-    if reseller["expires_at"]:
+    if mode == "legacy" and reseller["expires_at"]:
         cap_expiry = int(reseller["expires_at"])
         if not values["expires_at"] or values["expires_at"] > cap_expiry:
             values["expires_at"] = cap_expiry
@@ -10714,7 +11161,8 @@ def handle_reseller_users(app, req, conn, reseller):
                    "max_clients": user["max_clients"] or 0,
                    "expires_at_input": expires_value,
                    "download_enabled": (
-                       1 if user_download_enabled(user) else 0)}),
+                       1 if user_download_enabled(user) else 0)},
+                   max_clients_cap=5),
                _reg_password_note(app, conn, user, lang,
                    "/reseller/users/%s/regen-reg-password" % uid),
                "Cancel" if en else "لغو", "Save" if en else "ذخیره"),
@@ -10731,7 +11179,8 @@ def handle_reseller_users(app, req, conn, reseller):
            _user_form_fields(
                lang,
                {"plan": (reseller_allowed_plans(reseller) or [""])[0]},
-               allowed_plans=reseller_allowed_plans(reseller)),
+               allowed_plans=reseller_allowed_plans(reseller),
+               max_clients_cap=5),
            "Cancel" if en else "لغو",
            "" if has_usable and reseller_allowed_plans(reseller)
            else " disabled",
@@ -10803,6 +11252,8 @@ def handle_reseller_user_create(app, req, conn, reseller):
         return _reseller_user_error(
             req, reseller,
             "This username already exists on the logical node.")
+    track_reseller_user_billing(
+        conn, new_user_id, reseller["id"], now)
     bump_gateway_config(conn, node["gateway_id"], now)
     log_node_event(conn, node["gateway_id"], "user_assigned",
                    "reseller=%s tenant=%s username=%s" % (
@@ -10870,7 +11321,9 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
                 "این پلن دیگر مجاز نیست و تمدید با آن ممکن نیست.")
         base = max(now, int(user["expires_at"] or now))
         new_expiry = base + 30 * 86400
-        if reseller["expires_at"]:
+        _w = get_reseller_wallet(conn, reseller["id"])
+        if reseller["expires_at"] and \
+                (_w is None or _w["billing_mode"] == "legacy"):
             new_expiry = min(new_expiry, int(reseller["expires_at"]))
         conn.execute("UPDATE node_users SET expires_at=?,enabled=1,"
                      "updated_at=? WHERE id=? AND reseller_id=?",
@@ -10887,6 +11340,7 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         conn.commit()
         return redirect(req, "/reseller/users?msg=user_%sd" % action)
     if action == "delete":
+        end_reseller_user_billing(conn, user_id, now)
         conn.execute("DELETE FROM node_users WHERE id=? "
                      "AND reseller_id=?", (user_id, reseller["id"]))
         bump_gateway_config(conn, gateway_id, now)
@@ -12517,6 +12971,11 @@ def subscription_values(conn, user, reseller, req):
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
     now = int(time.time())
     status = user_status_key(user, now)
+    if reseller is not None and status == "active":
+        _wallet, _active = reseller_wallet_state(
+            conn, reseller, now)
+        if not _active:
+            status = "disabled"
     dns = ""
     if gateway:
         dns = gateway["domain"] or gateway["server_ip"] or ""
@@ -14582,6 +15041,10 @@ def dispatch(app, req):
                     and method == "GET":
                 return handle_reseller_dashboard(app, req, conn,
                                                  reseller)
+            if path == "/reseller/wallet":
+                import dns_sales
+                return dns_sales.handle_reseller_wallet(
+                    app, req, conn, reseller)
             if path == "/reseller/users" and method == "GET":
                 return handle_reseller_users(app, req, conn, reseller)
             if path == "/reseller/users/new" and method == "POST":
@@ -14835,7 +15298,7 @@ def dispatch(app, req):
                 return handle_reseller_create(app, req, conn)
             match = re.match(
                 r"^/admin/resellers/([A-Za-z0-9-]+)/"
-                r"(edit|enable|disable|delete|reset-theme|lock|"
+                r"(edit|enable|disable|delete|reset-theme|lock|wallet-charge|"
                 r"unlock|check-domain|revoke-sessions)$", path)
             if match and method == "POST":
                 return handle_reseller_action(app, req, conn,

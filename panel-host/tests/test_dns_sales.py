@@ -305,7 +305,12 @@ class DnsSalesTest(unittest.TestCase):
         resellers = self.db("SELECT * FROM resellers")
         self.assertEqual(len(resellers), 1)
         self.assertEqual(resellers[0]["telegram_user_id"], "222")
-        self.assertEqual(resellers[0]["max_users"], 20)
+        # PAYG: no user cap; the paid amount became panel-wallet
+        # balance instead of a fixed-duration panel.
+        self.assertEqual(resellers[0]["max_users"], 0)
+        wallet = self.db("SELECT * FROM reseller_wallets")[0]
+        self.assertEqual(wallet["billing_mode"], "payg")
+        self.assertEqual(wallet["balance_micro"], 100000 * 1000000)
         self.assertTrue(any("حساب نمایندگی" in t
                             for t in self.sent_texts()))
         # second purchase renews the same account, no duplicate
@@ -317,6 +322,8 @@ class DnsSalesTest(unittest.TestCase):
         bot.process_update(cb(999, "ds:adm:ok:" + pending[0]["id"],
                               username="admin"))
         self.assertEqual(len(self.db("SELECT * FROM resellers")), 1)
+        wallet = self.db("SELECT * FROM reseller_wallets")[0]
+        self.assertEqual(wallet["balance_micro"], 200000 * 1000000)
 
     def test_trial_once_per_scope(self):
         self.enable_main_sales()
