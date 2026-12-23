@@ -8153,7 +8153,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.2"
+PANEL_VERSION = "1.0.3"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -11402,8 +11402,57 @@ def handle_reseller_dashboard(app, req, conn, reseller):
         human_bytes(stats["allocated"]),
         human_bytes(reseller["traffic_cap_bytes"])
         if reseller["traffic_cap_bytes"] else "∞")
+    _prices = payg_prices(conn)
+    _login_url = reseller_login_url(app, conn)
+    delivery_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<p class="muted">%s</p>'
+        '<p>%s: <b dir="ltr">%s</b><br>%s: '
+        '<span dir="ltr">%s</span><br>%s: <b dir="ltr">%s</b><br>'
+        '%s: ••••••••••<br>%s: <b>%s</b><br>%s: %s<br>'
+        '%s: %s</p>'
+        '<p><a class="btn" href="%s">%s</a> '
+        '<button class="btn ghost" type="button" '
+        'onclick="navigator.clipboard&&navigator.clipboard.'
+        'writeText(this.dataset.info)" data-info="%s">%s</button></p>'
+        '<p class="muted">%s</p></div>' % (
+            "👑 Your panel is ready" if en else
+            "👑 پنل شما آماده است",
+            "Your reseller panel login details" if en else
+            "اطلاعات ورود پنل نمایندگی شما",
+            "Panel name" if en else "نام پنل",
+            esc(reseller["username"]),
+            "Login" if en else "آدرس ورود", esc(_login_url),
+            "Username" if en else "نام کاربری",
+            esc(reseller["username"]),
+            "Password" if en else "رمز عبور",
+            "Panel wallet" if en else "موجودی کیف پول پنل",
+            esc(fmt_micro(wallet["balance_micro"]) +
+                (" Toman" if en else " تومان")),
+            "Status" if en else "وضعیت",
+            "✅ Active" if wallet_active and en else
+            "✅ فعال" if wallet_active else
+            "⛔ Stopped" if en else "⛔ متوقف",
+            "Minimum charge" if en else "حداقل شارژ",
+            esc("{:,}".format(_prices["min_charge"]) +
+                (" Toman" if en else " تومان")),
+            esc(_login_url),
+            "Open panel" if en else "ورود به پنل",
+            esc("Panel: %s\nLogin: %s\nUsername: %s" % (
+                reseller["username"], _login_url,
+                reseller["username"])),
+            "📋 Copy login details" if en else
+            "📋 کپی اطلاعات ورود",
+            "Next: log in, change the password, keep the panel "
+            "wallet charged, then set up your sales bot." if en
+            else "قدم بعدی: وارد پنل شوید و رمز را عوض کنید؛ "
+            "کیف پول پنل را شارژ نگه دارید تا کاربران فعال "
+            "بمانند؛ ربات فروش و پلن‌ها را از داخل پنل تنظیم "
+            "کنید. رمز عبور فقط هنگام تحویل یا بازنشانی نشان "
+            "داده می‌شود."))
     body = (
-        '<div class="page-head"><div><h1>%s</h1>'
+        delivery_card
+        + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div>'
         '<a class="btn" href="/reseller/users">%s</a></div>'
         % ("Dashboard" if en else "داشبورد",

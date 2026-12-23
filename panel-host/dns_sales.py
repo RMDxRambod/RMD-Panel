@@ -1997,53 +1997,99 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
 
 def reseller_delivery_text(app, conn, reseller, username, password,
                            lang="fa"):
-    # Resellers sign in on their own subdomain, never the admin one.
+    """Approved panel-delivery template, identical in bot/miniapp/web.
+
+    Password is shown only at delivery/reset; otherwise masked.
+    """
     url = master.reseller_login_url(app, conn)
+    wallet = master.get_reseller_wallet(conn, reseller["id"])
+    prices = master.payg_prices(conn)
+    balance = master.fmt_micro(wallet["balance_micro"]) \
+        if wallet is not None else "0"
+    _wallet, active = master.reseller_wallet_state(
+        conn, reseller, app.now())
     expires = master.fmt_ts(reseller["expires_at"]) \
         if reseller["expires_at"] else "—"
     if lang == "fa":
-        lines = ["✅ حساب نمایندگی شما فعال شد.",
-                 "آدرس پنل: %s" % esc(url),
+        lines = ["👑 <b>پنل شما آماده است</b>",
+                 "اطلاعات ورود پنل نمایندگی شما", "",
+                 "نام پنل: <code>%s</code>" % esc(username),
+                 "آدرس ورود: %s" % esc(url),
                  "نام کاربری: <code>%s</code>" % esc(username)]
         if password:
             lines.append("رمز عبور: <code>%s</code>" % esc(password))
-            lines.append("رمز را همین حالا ذخیره کنید و بعد از ورود "
-                         "تغییر دهید.")
         else:
-            lines.append("رمز عبور قبلی شما بدون تغییر است.")
-        wallet = master.get_reseller_wallet(conn, reseller["id"])
-        if wallet is not None and \
-                wallet["billing_mode"] == "trial":
-            lines.append("تست رایگان تا: %s" % esc(expires))
-            lines.append("سقف کاربر تست: %d" %
-                         (reseller["max_users"] or 5))
+            lines.append("رمز عبور: •••••••••• "
+                         "(رمز قبلی شما بدون تغییر است)")
+        lines += [
+            "موجودی کیف پول پنل: %s تومان" % esc(balance),
+            "وضعیت: %s" % ("✅ فعال" if active else "⛔ متوقف"),
+            "حداقل شارژ: %s تومان" % "{:,}".format(
+                prices["min_charge"])]
+        if wallet is not None and wallet["billing_mode"] == "trial":
+            lines.append("تست رایگان تا: %s · سقف کاربر تست: %d"
+                         % (esc(expires),
+                            reseller["max_users"] or 5))
         elif wallet is not None and \
-                wallet["billing_mode"] != "legacy":
-            lines.append(
-                "اعتبار پنل: نامحدود تا وقتی موجودی کیف پول "
-                "پنل تمام نشده")
-            lines.append("موجودی کیف پول پنل: %s تومان" %
-                         esc(master.fmt_micro(
-                             wallet["balance_micro"])))
-            lines.append("تعداد کاربر: نامحدود")
-        else:
+                wallet["billing_mode"] == "legacy":
             lines.append("انقضا: %s" % esc(expires))
-            if reseller["max_users"]:
-                lines.append("سقف کاربر: %d" %
-                             reseller["max_users"])
+        lines += ["", "<b>قدم بعدی:</b>",
+                  "۱. وارد پنل شوید و رمز را عوض کنید.",
+                  "۲. کیف پول پنل را شارژ نگه دارید تا کاربران "
+                  "فعال بمانند.",
+                  "۳. ربات فروش و پلن‌ها را از داخل پنل تنظیم کنید.",
+                  "",
+                  "📋 کپی اطلاعات ورود: روی نام کاربری و رمز "
+                  "بزنید تا کپی شود.",
+                  "رمز عبور فقط همین یک بار هنگام تحویل یا "
+                  "بازنشانی نشان داده می‌شود؛ آن را برای کسی نفرستید."]
     else:
-        lines = ["✅ Your reseller account is active.",
-                 "Panel: %s" % esc(url),
-                 "Username: <code>%s</code>" % esc(username)]
-        if password:
-            lines.append("Password: <code>%s</code>" % esc(password))
-            lines.append("Save it now and change it after login.")
-        else:
-            lines.append("Your previous password is unchanged.")
-        lines.append("Expires: %s" % esc(expires))
-        if reseller["max_users"]:
-            lines.append("User cap: %d" % reseller["max_users"])
+        lines = ["👑 <b>Your panel is ready</b>", "",
+                 "Panel name: <code>%s</code>" % esc(username),
+                 "Login: %s" % esc(url),
+                 "Username: <code>%s</code>" % esc(username),
+                 ("Password: <code>%s</code>" % esc(password))
+                 if password else "Password: ••••••••••",
+                 "Panel wallet: %s Toman" % esc(balance),
+                 "Status: %s" % ("✅ Active" if active
+                                 else "⛔ Stopped"),
+                 "Minimum charge: %s Toman" % "{:,}".format(
+                     prices["min_charge"]), "",
+                 "Next: log in, change the password, keep the "
+                 "panel wallet charged, then set up your sales bot."]
     return "\n".join(lines) + _delivery_footer(conn, MAIN)
+
+def effective_charge_amounts(amounts, min_charge, max_charge=None):
+    """Preset charge suggestions that respect the configured minimum.
+
+    Presets below the minimum are never shown; the minimum itself is
+    always the first suggestion so a 200k minimum starts at 200k.
+    """
+    minimum = max(1, int(min_charge or 1))
+    maximum = int(max_charge or 0) or None
+    out = []
+    for value in amounts or []:
+        try:
+            amount = int(value)
+        except (TypeError, ValueError):
+            continue
+        if amount >= minimum and (maximum is None or
+                                  amount <= maximum) and \
+                amount not in out:
+            out.append(amount)
+    out.sort()
+    if minimum not in out and (maximum is None or
+                               minimum <= maximum):
+        out.insert(0, minimum)
+    if len(out) < 2:
+        for mult in (2, 5, 10):
+            amount = minimum * mult
+            if (maximum is None or amount <= maximum) and \
+                    amount not in out:
+                out.append(amount)
+            if len(out) >= 4:
+                break
+    return out[:8]
 
 
 # ---------------------------------------------------------------------------
@@ -3095,12 +3141,20 @@ class DnsSalesBot:
                          "awaiting_panel_charge_amount",
                          {"renew_reseller_id": reseller["id"]})
         conn.commit()
+        cfg = settings.get("config") or {}
+        rows = [[btn("➕ شارژ %s تومان" % "{:,}".format(amount),
+                     "ds:panelcharge:%d" % amount)]
+                for amount in effective_charge_amounts(
+                    cfg.get("charge_amounts"),
+                    prices["min_charge"])]
+        rows.append([btn(tr(lang, "cancel"), "ds:cancel")])
         self.present(token, chat_id, esc(
             "موجودی کیف پول پنل: %s تومان\n"
-            "مبلغ شارژ را به تومان بفرستید. حداقل شارژ: %s تومان"
+            "مبلغ شارژ را انتخاب کنید یا به تومان بفرستید. "
+            "حداقل شارژ: %s تومان"
             % (master.fmt_micro(wallet["balance_micro"]),
                "{:,}".format(prices["min_charge"]))),
-            kb([btn(tr(lang, "cancel"), "ds:cancel")]), message_id)
+            kb(*rows), message_id)
 
     def _panel_charge_amount_message(self, conn, settings, token,
                                      chat_id, lang, user, text,
@@ -3510,8 +3564,11 @@ class DnsSalesBot:
             rows = [[btn("%s %s" % (tr(lang, "charge"),
                                     fmt_price(amount, lang)),
                          "ds:charge:%d" % amount)]
-                    for amount in cfg.get("charge_amounts") or
-                    (50000, 100000, 200000, 500000)]
+                    for amount in effective_charge_amounts(
+                        cfg.get("charge_amounts") or
+                        (50000, 100000, 200000, 500000),
+                        cfg.get("min_charge") or 1000,
+                        cfg.get("max_charge"))]
             rows.append([btn("✏️ " + ("مبلغ دلخواه" if lang == "fa"
                                       else "Custom amount"),
                              "ds:charge:custom")])
@@ -7784,9 +7841,17 @@ class DnsSalesBot:
         elif action == "panelcharge":
             if self.join_gate(conn, settings, token, chat_id, lang,
                               user_id, message_id):
-                self.start_panel_charge(
-                    conn, settings, token, chat_id, lang, user_id,
-                    message_id)
+                if len(parts) > 2 and parts[2].isdigit():
+                    self._panel_charge_amount_message(
+                        conn, settings, token, chat_id, lang, user,
+                        parts[2],
+                        {"renew_reseller_id":
+                         (self._my_panel(conn, user_id) or
+                          {"id": ""})["id"]})
+                else:
+                    self.start_panel_charge(
+                        conn, settings, token, chat_id, lang,
+                        user_id, message_id)
         elif action == "nodemode":
             # Old buttons in chat history: the buyer never chooses
             # the node mode; the master admin sets it.
@@ -10020,7 +10085,15 @@ def handle_reseller_wallet(app, req, conn, reseller):
            "{:,}".format(prices["fixed_hourly"]),
            "{:,}".format(prices["user_hourly"]))
         + '<div class="card"><h2>شارژ کیف پول پنل</h2>'
-        '<form method="post" action="/reseller/wallet">%s'
+        + '<div class="offer-quick-row">%s</div>' % "".join(
+            '<button class="btn ghost small" type="button" '
+            'onclick="document.querySelector('
+            '\'input[name=amount]\').value=%d">%s تومان</button>'
+            % (amount, "{:,}".format(amount))
+            for amount in effective_charge_amounts(
+                (settings.get("config") or {}).get(
+                    "charge_amounts"), prices["min_charge"]))
+        + '<form method="post" action="/reseller/wallet">%s'
         '<div class="grid2"><div><label>مبلغ (تومان، حداقل %s)'
         '</label><input type="number" name="amount" dir="ltr" '
         'min="%d" required></div>'

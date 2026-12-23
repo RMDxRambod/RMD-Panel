@@ -327,6 +327,11 @@ class MiniApp:
             "user_hourly": prices["user_hourly"],
             "monthly_per_user": prices["user_hourly"] * 24 * 30,
             "min_charge": prices["min_charge"],
+            "charge_amounts": dns_sales.effective_charge_amounts(
+                (self.settings_cache.get("config") or {}).get(
+                    "charge_amounts") if hasattr(
+                        self, "settings_cache") else None,
+                prices["min_charge"]),
         }
         if not dns_sales.kind_allowed(conn, MAIN, "reseller"):
             return {"sellable": False, "card": card, "panel": None}
@@ -479,7 +484,10 @@ class MiniApp:
                 "min_charge": int(cfg.get("min_charge") or 1000),
                 "max_charge": int(cfg.get("max_charge") or
                                   100000000),
-                "charge_amounts": cfg.get("charge_amounts") or [],
+                "charge_amounts": dns_sales.effective_charge_amounts(
+                    cfg.get("charge_amounts"),
+                    cfg.get("min_charge") or 1000,
+                    cfg.get("max_charge")),
                 "txs": wallet_txs,
             },
             "methods": methods, "charge_methods": charge_methods,
@@ -1419,15 +1427,27 @@ function vPanel(){
  fa(c.monthly_per_user)+' تومان در ماه)'+
  '<br>🔋 فقط به اندازهٔ دقیقه‌های فعال از موجودی پنل کم می‌شود؛ پیش‌پرداخت ندارد.</p></details>';
  let h="";
- if(p.panel){h+='<div class="card"><h2>👑 پنل شما</h2>'+
-  '<p class="muted">نام پنل: <b dir="ltr">'+esc(p.panel.username)+'</b>'+
+ if(p.panel){h+='<div class="card"><h2>👑 پنل شما آماده است</h2>'+
+  '<p class="muted">اطلاعات ورود پنل نمایندگی شما</p>'+
+  '<p>نام پنل: <b dir="ltr">'+esc(p.panel.username)+'</b>'+
+  '<br>آدرس ورود: <span dir="ltr">'+esc(p.panel.login_url)+'</span>'+
+  '<br>نام کاربری: <b dir="ltr">'+esc(p.panel.username)+'</b>'+
+  '<br>رمز عبور: ••••••••••'+
   '<br>موجودی کیف پول پنل: <b>'+esc(p.panel.balance_text)+' تومان</b>'+
-  '<br>وضعیت: '+(p.panel.active?"✅ فعال":"⛔ متوقف — کیف پول پنل را شارژ کنید")+'</p>'+
+  '<br>وضعیت: '+(p.panel.active?"✅ فعال":"⛔ متوقف")+
+  '<br>حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
+  '<div class="grid">'+(c.charge_amounts||[]).map(a=>'<button class="ghost" onclick="chargePanelAmt('+a+')">'+fa(a)+' تومان</button>').join("")+'</div>'+
   '<div class="row"><input id="panelAmt" inputmode="numeric" placeholder="مبلغ شارژ (تومان)" '+
   'style="flex:1;min-width:150px"><button onclick="chargePanel()">➕ شارژ کیف پول پنل</button></div>'+
   '<p class="muted">حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
   '<a href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">'+
-  '<button class="ghost block">ورود به پنل نماینده</button></a>'+details+'</div>';}
+  '<button class="block">ورود به پنل</button></a>'+
+  '<button class="ghost block" onclick="copyPanelInfo()">📋 کپی اطلاعات ورود</button>'+
+  '<p class="muted"><b>قدم بعدی:</b><br>۱. وارد پنل شوید و رمز را عوض کنید.<br>'+
+  '۲. کیف پول پنل را شارژ نگه دارید تا کاربران فعال بمانند.<br>'+
+  '۳. ربات فروش و پلن‌ها را از داخل پنل تنظیم کنید.</p>'+
+  '<p class="muted">رمز عبور فقط هنگام تحویل یا بازنشانی نشان داده می‌شود؛ آن را برای کسی نفرستید.</p>'+
+  details+'</div>';}
  else if(p.cap_reached)h+='<div class="card"><div class="empty">سقف فروش پنل تکمیل شده است.</div></div>';
  else{h+='<div class="card"><h2>👑 پنل‌های من</h2><p class="muted">هنوز پنلی ندارید.</p><h2>ساخت پنل</h2>'+
   '<p class="muted">حداقل '+fa(p.min_balance)+' تومان موجودی کیف پول ربات لازم است؛ همان مبلغ به کیف پول پنل شما منتقل می‌شود.</p>'+
@@ -1534,6 +1554,9 @@ async function simple(path,body,after){
   await load();if(after)after();}
  catch(e){toast(e.message,1);}
  busy=false;}
+window.chargePanelAmt=amt=>{const i=$("panelAmt");if(i)i.value=amt;chargePanel();};
+window.copyPanelInfo=()=>{const p=data.panel&&data.panel.panel;if(!p)return;
+ copyText("نام پنل: "+p.username+"\nآدرس ورود: "+p.login_url+"\nنام کاربری: "+p.username);};
 window.claimTrial=()=>simple("trial",{});
 window.panelTrial=()=>simple("panel/trial",{});
 window.createPanel=()=>simple("panel/create",{});

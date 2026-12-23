@@ -310,7 +310,7 @@ class DnsSalesTest(unittest.TestCase):
         wallet = self.db("SELECT * FROM reseller_wallets")[0]
         self.assertEqual(wallet["billing_mode"], "payg")
         self.assertEqual(wallet["balance_micro"], 100000 * 1000000)
-        self.assertTrue(any("حساب نمایندگی" in t
+        self.assertTrue(any("پنل شما آماده است" in t
                             for t in self.sent_texts()))
         # second purchase renews the same account, no duplicate
         bot.process_update(cb(222, "ds:offer:" + offer_id))
