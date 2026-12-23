@@ -297,7 +297,6 @@ class DnsSalesTest(unittest.TestCase):
                                     transport=self.transport)
         bot.process_update(cb(222, "ds:rules:accept"))
         bot.process_update(cb(222, "ds:offer:" + offer_id))
-        bot.process_update(cb(222, "ds:nodemode:master"))
         bot.process_update(photo_msg(222))
         order_id = self.db("SELECT id FROM sales_orders")[0]["id"]
         bot.process_update(cb(999, "ds:adm:ok:" + order_id,
@@ -315,7 +314,6 @@ class DnsSalesTest(unittest.TestCase):
                             for t in self.sent_texts()))
         # second purchase renews the same account, no duplicate
         bot.process_update(cb(222, "ds:offer:" + offer_id))
-        bot.process_update(cb(222, "ds:nodemode:master"))
         bot.process_update(photo_msg(222))
         pending = self.db(
             "SELECT * FROM sales_orders WHERE status='pending'")

@@ -83,10 +83,9 @@ class SellModeTest(DnsSalesTest):
         bot.process_update(cb(111, "ds:offer:" + dns_id))
         bot.process_update(photo_msg(111))
         self.assertEqual(self.db("SELECT * FROM sales_orders"), [])
-        # Panel purchase with own-node choice provisions own mode
-        # and assigns no master nodes.
+        # Buyer never chooses the node mode: the admin default
+        # (own) applies and no master nodes are assigned.
         bot.process_update(cb(111, "ds:offer:" + panel_id))
-        bot.process_update(cb(111, "ds:nodemode:own"))
         bot.process_update(photo_msg(111))
         order = self.db("SELECT * FROM sales_orders")[0]
         bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
@@ -103,7 +102,6 @@ class SellModeTest(DnsSalesTest):
                                   max_users=5)
         bot.process_update(cb(111, "ds:rules:accept"))
         bot.process_update(cb(111, "ds:offer:" + panel_id))
-        bot.process_update(cb(111, "ds:nodemode:master"))
         bot.process_update(photo_msg(111))
         order = self.db("SELECT * FROM sales_orders")[0]
         self.set_mode("dns")
@@ -231,7 +229,6 @@ class SellModeTest(DnsSalesTest):
         self.assertEqual(self.db("SELECT * FROM sales_orders"), [])
         # Panel still sells while subscription is paused.
         bot.process_update(cb(111, "ds:offer:" + panel_id))
-        bot.process_update(cb(111, "ds:nodemode:master"))
         bot.process_update(photo_msg(111))
         self.assertEqual(len(self.db("SELECT * FROM sales_orders")), 1)
         # Admin toggles pause from the bot.
@@ -312,7 +309,6 @@ class SellModeTest(DnsSalesTest):
         bot.process_update(msg(111, "wrong"))
         self.assertEqual(self.db("SELECT * FROM sales_orders"), [])
         bot.process_update(msg(111, "inv1"))
-        bot.process_update(cb(111, "ds:nodemode:master"))
         bot.process_update(photo_msg(111))
         order = self.db("SELECT * FROM sales_orders")[0]
         self.assertEqual(order["price"], 255000)
@@ -356,3 +352,32 @@ class SellModeTest(DnsSalesTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PanelNodeModeAdminTest(SellModeTest):
+    """Buyer never chooses node mode; master admin default applies."""
+
+    def test_admin_default_master_and_old_callback_ignored(self):
+        bot = self.main_bot()
+        conn = self.conn()
+        master.set_setting(
+            conn, "dns_sales_panel_default_node_mode", "master")
+        conn.commit(); conn.close()
+        bot.process_update(cb(111, "ds:rules:accept"))
+        # Old nodemode button creates nothing and shows no choice.
+        bot.process_update(cb(111, "ds:nodemode:own"))
+        self.assertEqual(self.db("SELECT * FROM resellers"), [])
+        self.assertNotIn("🧩 سرور خودم", self.buttons())
+        bot.process_update(cb(111, "ds:panelcreate"))
+        rows = self.db("SELECT * FROM resellers")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["node_mode"], "master")
+        texts = [p.get("text", "") for _m, p in self.transport.calls]
+        self.assertFalse(any("حالت سرور" in t for t in texts))
+
+    def test_safe_default_is_own(self):
+        bot = self.main_bot()
+        bot.process_update(cb(112, "ds:rules:accept"))
+        bot.process_update(cb(112, "ds:panelcreate"))
+        rows = self.db("SELECT * FROM resellers")
+        self.assertEqual(rows[0]["node_mode"], "own")

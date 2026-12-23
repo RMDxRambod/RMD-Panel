@@ -829,14 +829,12 @@ class MiniApp:
                     if found is None:
                         raise MiniAppError("کد دعوت معتبر نیست.")
                     invite = found["code"]
-                node_mode = str(body.get("node_mode") or "")
-                if node_mode not in ("master", "own"):
-                    raise MiniAppError("حالت سرور پنل را انتخاب کنید.")
+                # Node mode is set by the master admin, never by
+                # the buyer; any node_mode in the body is ignored.
                 offer = {"duration_months": 0, "duration_days": 0,
                          "allowed_plans": '["gaming"]',
                          "plan": "gaming", "max_users": 0,
-                         "traffic_cap_bytes": 0,
-                         "node_mode": node_mode}
+                         "traffic_cap_bytes": 0}
                 reseller, username, password = \
                     dns_sales.provision_reseller(
                         self.app, conn, offer, uid, user["username"])
@@ -870,7 +868,7 @@ class MiniApp:
                          "max_users": int(settings.get(
                              "panel_trial_max_users") or 5),
                          "traffic_cap_bytes": 0,
-                         "node_mode": "master", "panel_trial": True}
+                         "panel_trial": True}
                 reseller, username, password = \
                     dns_sales.provision_reseller(
                         self.app, conn, offer, uid, user["username"])
@@ -1180,9 +1178,7 @@ function vPanel(){
   '<a href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">'+
   '<button class="ghost block">ورود به پنل نماینده</button></a></div>';}
  else if(p.cap_reached)h+='<div class="card"><div class="empty">سقف فروش پنل تکمیل شده است.</div></div>';
- else{h+='<div class="card"><h2>ساخت پنل</h2><label>حالت سرور پنل</label>'+
-  '<select id="nodeMode"><option value="master">🖥 سرور پنل مستر</option>'+
-  '<option value="own">🧩 سرور خودم</option></select>'+
+ else{h+='<div class="card"><h2>ساخت پنل</h2>'+
   (p.invite_required?'<label>کد دعوت نماینده</label><input id="inviteCode" placeholder="کد دعوت">':"")+
   '<button class="block" onclick="createPanel()">👑 ساخت پنل</button>'+
   (p.trial_days?'<br><button class="ghost block" onclick="panelTrial()">🎁 تست رایگان پنل ('+
@@ -1284,8 +1280,7 @@ async function simple(path,body,after){
 window.claimTrial=()=>simple("trial",{});
 window.panelTrial=()=>simple("panel/trial",{});
 window.createPanel=()=>simple("panel/create",
- {node_mode:($("nodeMode")||{}).value||"master",
-  invite_code:($("inviteCode")||{}).value||""});
+ {invite_code:($("inviteCode")||{}).value||""});
 window.redeemGift=()=>simple("gift",{code:($("giftCode")||{}).value||""});
 window.sendTicket=()=>simple("ticket",{text:($("ticketText")||{}).value||""});
 window.registerIp=id=>simple("sub/register-ip",

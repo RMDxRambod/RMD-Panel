@@ -213,6 +213,10 @@ class MiniAppTest(unittest.TestCase):
             "node_mode": "master", "idempotency_key": "panel-1"})
         self.assertEqual(resp["status"], 200, resp["body"])
         self.assertEqual(len(self.db("SELECT * FROM resellers")), 1)
+        # node_mode in the body is ignored: admin default (own).
+        self.assertEqual(
+            self.db("SELECT node_mode FROM resellers")[0]
+            ["node_mode"], "own")
         data = json.loads(self.api(headers, "bootstrap")["body"])
         self.assertIsNotNone(data["panel"]["panel"])
         resp = self.api(headers, "panel/charge", {

@@ -212,7 +212,6 @@ class PaygTest(unittest.TestCase):
         self.assertIn("50,400", card[-1])
         self.assertIn("تعداد کاربر: نامحدود", card[-1])
         bot.process_update(cb(222, "ds:panelcreate"))
-        bot.process_update(cb(222, "ds:nodemode:master"))
         resellers = self.db("SELECT * FROM resellers")
         self.assertEqual(len(resellers), 1)
         rid = resellers[0]["id"]

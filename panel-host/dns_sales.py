@@ -156,6 +156,8 @@ def main_settings(app, conn):
         "panel_invite_required": master.get_setting(
             conn, "dns_sales_panel_invite_required", "0") == "1",
         "payg": master.payg_prices(conn),
+        "panel_default_node_mode":
+            master.default_panel_node_mode(conn),
         "panel_price_per_user_month": master.get_int_setting(
             conn, "dns_sales_panel_price_per_user_month", 0,
             0, 10 ** 12),
@@ -1184,10 +1186,9 @@ def provision_reseller(app, conn, offer, telegram_user_id,
         return provision_reseller(
             app, conn, offer, telegram_user_id, telegram_username,
             renew_reseller_id=existing["id"], now=now)
-    node_mode = offer.get("node_mode") if isinstance(
-        offer, dict) else ""
-    if node_mode not in ("master", "own"):
-        node_mode = "master"
+    # The buyer never chooses the node mode; the master admin sets
+    # the default for new panels and can change it per reseller.
+    node_mode = master.default_panel_node_mode(conn)
     username = "rs-" + secrets.token_hex(4)
     while conn.execute("SELECT 1 FROM resellers WHERE username=?",
                        (username,)).fetchone():
@@ -1339,9 +1340,6 @@ def reseller_delivery_text(app, conn, reseller, username, password,
             if reseller["max_users"]:
                 lines.append("سقف کاربر: %d" %
                              reseller["max_users"])
-        lines.append("حالت سرور: %s" % (
-            "سرور خودتان" if master.reseller_node_mode(reseller)
-            == "own" else "سرور پنل مستر"))
     else:
         lines = ["✅ Your reseller account is active.",
                  "Panel: %s" % esc(url),
@@ -1354,9 +1352,6 @@ def reseller_delivery_text(app, conn, reseller, username, password,
         lines.append("Expires: %s" % esc(expires))
         if reseller["max_users"]:
             lines.append("User cap: %d" % reseller["max_users"])
-        lines.append("Server mode: %s" % (
-            "your own server" if master.reseller_node_mode(reseller)
-            == "own" else "master panel server"))
     return "\n".join(lines) + _delivery_footer(conn, MAIN)
 
 
@@ -1475,8 +1470,8 @@ def create_order(conn, owner, offer, telegram_user_id,
         (order_id, owner, offer["kind"], offer["id"],
          offer_title(offer, "fa"),
          json.dumps(dict(dict(offer), plan="gaming",
-                         node_mode=node_mode if node_mode in
-                         ("master", "own") else "master",
+                         node_mode=master.default_panel_node_mode(
+                             conn),
                          invite_code=(invite_code or "").upper(),
                          allowed_plans=json.dumps(
                              master.normalize_allowed_plans(
@@ -2097,25 +2092,6 @@ class DnsSalesBot:
             [btn(tr(lang, "back"), "ds:menu")])
         self.present(token, chat_id, esc(text), markup, message_id)
 
-    def show_node_mode(self, conn, settings, token, chat_id, lang,
-                       offer, renew_reseller_id, user_id,
-                       message_id=None, invite_code=""):
-        self.set_session(conn, user_id, "choosing_node_mode", {
-            "offer_id": offer["id"],
-            "invite_code": (invite_code or "").upper(),
-            "renew_reseller_id": renew_reseller_id})
-        conn.commit()
-        text = ("حالت سرور پنل را انتخاب کنید:" if lang == "fa"
-                else "Choose the panel node mode:")
-        markup = kb(
-            [btn("🖥 سرور پنل مستر" if lang == "fa"
-                 else "🖥 Master panel server",
-                 "ds:nodemode:master")],
-            [btn("🧩 سرور خودم" if lang == "fa"
-                 else "🧩 My own server", "ds:nodemode:own")],
-            [btn(tr(lang, "cancel"), "ds:cancel")])
-        self.present(token, chat_id, esc(text), markup, message_id)
-
     def server_status_line(self, conn, lang):
         rows = conn.execute(
             "SELECT * FROM gateways WHERE enabled=1 AND "
@@ -2221,24 +2197,9 @@ class DnsSalesBot:
                 kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                 message_id)
             return
-        if node_mode not in ("master", "own"):
-            self.set_session(conn, user_id, "choosing_node_mode", {
-                "offer_id": "", "payg": True,
-                "invite_code": (invite_code or "").upper(),
-                "renew_reseller_id": ""})
-            conn.commit()
-            self.present(token, chat_id, esc(
-                "حالت سرور پنل را انتخاب کنید:"),
-                kb([btn("🖥 سرور پنل مستر",
-                        "ds:nodemode:master")],
-                   [btn("🧩 سرور خودم", "ds:nodemode:own")],
-                   [btn(tr(lang, "cancel"), "ds:cancel")]),
-                message_id)
-            return
         offer = {"duration_months": 0, "duration_days": 0,
                  "allowed_plans": '["gaming"]', "plan": "gaming",
-                 "max_users": 0, "traffic_cap_bytes": 0,
-                 "node_mode": node_mode}
+                 "max_users": 0, "traffic_cap_bytes": 0}
         reseller, username, password = provision_reseller(
             self.app, conn, offer, user_id,
             user.get("username", ""))
@@ -2420,7 +2381,7 @@ class DnsSalesBot:
                 return
         if offer["kind"] == "reseller" and not renew_reseller_id \
                 and settings.get("panel_invite_required") \
-                and not node_mode:
+                and not invite_code:
             self.set_session(conn, uid, "awaiting_invite", {
                 "offer_id": offer["id"]})
             conn.commit()
@@ -2430,19 +2391,11 @@ class DnsSalesBot:
                 kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                 message_id)
             return
-        if offer["kind"] == "reseller" and not renew_reseller_id \
-                and node_mode not in ("master", "own"):
-            self.show_node_mode(conn, settings, token, chat_id,
-                                lang, offer, renew_reseller_id,
-                                uid, message_id,
-                                invite_code=invite_code)
-            return
         self.set_session(conn, uid, "choosing_payment", {
             "kind": offer["kind"], "offer_id": offer["id"],
             "renew_user_id": renew_user_id,
             "renew_reseller_id": renew_reseller_id,
-            "node_mode": node_mode if node_mode in
-            ("master", "own") else "master",
+            "node_mode": master.default_panel_node_mode(conn),
             "invite_code": (invite_code or "").upper(),
             "discount_code": "", "discount_off": 0})
         conn.commit()
@@ -2971,6 +2924,8 @@ class DnsSalesBot:
             "payg_fixed_hourly": "dns_sales_payg_fixed_hourly",
             "payg_user_hourly": "dns_sales_payg_user_hourly",
             "payg_min_charge": "dns_sales_payg_min_charge",
+            "panel_default_node_mode":
+                "dns_sales_panel_default_node_mode",
         }
         reseller_cols = {
             "card_number": "bot_card_number",
@@ -3246,6 +3201,17 @@ class DnsSalesBot:
                 "خرید پنل کد دعوت بخواهد",
                 settings.get("panel_invite_required"),
                 "ds:adm:tog:panel_invite")])
+            _dnm = settings.get("panel_default_node_mode") or "own"
+            lines.append(
+                "سرور پنل‌های تازه: %s (خریدار انتخاب نمی‌کند؛ "
+                "برای هر نماینده از پنل مستر قابل تغییر است)"
+                % ("نودهای مستر" if _dnm == "master"
+                   else "نود خودش"))
+            rows.append([btn(
+                "🖥 سرور پنل تازه: %s" % (
+                    "نودهای مستر" if _dnm == "master"
+                    else "نود خودش"),
+                "ds:adm:tog:panel_default_node")])
         elif section == "invite":
             lines.append("🎟 کدهای دعوت نماینده")
             for row in conn.execute(
@@ -3629,6 +3595,13 @@ class DnsSalesBot:
                 cur = settings.get("panel_invite_required")
                 self._save_seller(conn, "panel_invite_required",
                                   0 if cur else 1)
+                section = "panel"
+            elif key == "panel_default_node" \
+                    and self.scope == MAIN:
+                cur = settings.get("panel_default_node_mode")
+                self._save_seller(
+                    conn, "panel_default_node_mode",
+                    "own" if cur == "master" else "master")
                 section = "panel"
             else:
                 done(None, "این تنظیم در این ربات نیست.")
@@ -4985,9 +4958,10 @@ class DnsSalesBot:
                     "کد دعوت معتبر نیست." if lang == "fa"
                     else "Invalid invite code."))
                 return True
-            self.show_node_mode(
-                conn, settings, token, chat_id, lang, offer, "",
-                user_id, invite_code=invite["code"])
+            self.show_payment(
+                conn, settings, token, chat_id, lang, offer,
+                message_id=None, user_id=user_id,
+                invite_code=invite["code"])
             return True
         if state == "awaiting_broadcast" and \
                 self.is_admin(settings, user_id, conn):
@@ -5540,29 +5514,13 @@ class DnsSalesBot:
                 self.start_panel_charge(
                     conn, settings, token, chat_id, lang, user_id,
                     message_id)
-        elif action == "nodemode" and len(parts) > 2:
-            state, data = self.get_session(conn, user_id)
-            if state == "choosing_node_mode" and data.get("payg"):
-                self.start_panel_create(
-                    conn, settings, token, chat_id, lang, user,
-                    message_id, node_mode=parts[2],
-                    invite_code=data.get("invite_code", ""))
-            else:
-                offer = get_offer(conn, data.get("offer_id", "")) \
-                    if state == "choosing_node_mode" else None
-                if offer is None or not offer_sellable(
-                        conn, self.scope, offer):
-                    self.show_menu(conn, settings, token, chat_id,
-                                   lang, user_id, message_id)
-                else:
-                    self.show_payment(
-                        conn, settings, token, chat_id, lang, offer,
-                        renew_reseller_id=data.get(
-                            "renew_reseller_id", ""),
-                        message_id=message_id, user_id=user_id,
-                        node_mode=parts[2],
-                        invite_code=data.get("invite_code", ""))
-                    conn.commit()
+        elif action == "nodemode":
+            # Old buttons in chat history: the buyer never chooses
+            # the node mode; the master admin sets it.
+            self.clear_session(conn, user_id)
+            conn.commit()
+            self.show_panel_payg(conn, settings, token, chat_id,
+                                 lang, message_id, user_id)
         elif action == "paymethods":
             self.show_payment_methods(conn, settings, token,
                                       chat_id, lang, user_id,
@@ -8180,6 +8138,10 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         bot._save_seller(conn, "panel_invite_required",
                          1 if form.get("panel_invite_required")
                          else 0)
+        bot._save_seller(
+            conn, "panel_default_node_mode",
+            "master" if form.get("panel_default_node_mode")
+            == "master" else "own")
         update_bot_config(conn, scope, {
             "cap_alert_percent": _fint(
                 form, "cap_alert_percent", 90, 0, 100)},
@@ -8962,6 +8924,26 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
         inner += ('<p class="muted small">هر کاربر فعال در ماه: '
                   '%s تومان (خودکار: ساعتی × ۲۴ × ۳۰)</p>'
                   % "{:,}".format(_payg["user_hourly"] * 24 * 30))
+        _dnm = settings.get("panel_default_node_mode") or "own"
+        inner += (
+            '<div><label>%s</label>'
+            '<select name="panel_default_node_mode">'
+            '<option value="own"%s>%s</option>'
+            '<option value="master"%s>%s</option>'
+            '</select></div>'
+            '<p class="muted small">%s</p>' % (
+                L("سرور پنل‌های تازه (خریدار انتخاب نمی‌کند)",
+                  "Server for new panels (buyer never chooses)"),
+                " selected" if _dnm != "master" else "",
+                L("نود خودش", "Reseller's own node"),
+                " selected" if _dnm == "master" else "",
+                L("نودهای مستر", "Master nodes"),
+                L("برای هر نماینده جدا هم از ویرایش نماینده "
+                  "قابل تغییر است؛ در حالت نودهای مستر، "
+                  "نودهای مجاز همان‌جا انتخاب می‌شوند.",
+                  "Can be changed per reseller in the reseller "
+                  "edit form; allowed master nodes are picked "
+                  "there.")))
         inner += _check(
             "panel_invite_required",
             L("خرید پنل کد دعوت بخواهد",

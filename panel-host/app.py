@@ -8955,6 +8955,16 @@ def payg_prices(conn):
     }
 
 
+def default_panel_node_mode(conn):
+    """Node mode for a newly bought panel, set by the master admin.
+
+    The buyer never chooses it. Safe default is "own": a fresh panel
+    gets no master nodes until the admin assigns them (per reseller
+    in the master panel, or by changing this default)."""
+    mode = get_setting(conn, "dns_sales_panel_default_node_mode", "own")
+    return mode if mode in ("master", "own") else "own"
+
+
 def fmt_micro(micro):
     """Micro-Toman as a grouped Toman string (2 decimals if needed)."""
     micro = int(micro or 0)
