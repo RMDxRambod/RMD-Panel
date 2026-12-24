@@ -1,10 +1,11 @@
 import { App, Button, Card, ColorPicker, Input, Select, Typography } from 'antd'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post } from '../../../api/client'
 import type { PanelBrand } from '../../../api/types'
-import { errText, usePanelBrand } from '../../../lib/panel'
+import { errText, usePanelBrand, useSeedOnStoredChange } from '../../../lib/panel'
+import { LoadError } from '../../../components/ui'
 import { useMode } from '../../../theme'
 
 // Panel branding: neon colour, slogan, language (Settings > General / Brand).
@@ -18,12 +19,12 @@ export default function BrandSection() {
   const brand = usePanelBrand()
   const [neon, setNeon] = useState('#22d3ee')
   const [slogan, setSlogan] = useState('')
-  useEffect(() => {
-    if (brand.data) {
-      setNeon(brand.data.customer_neon_color || brand.data.neon_color)
-      setSlogan(brand.data.slogan ?? '')
-    }
-  }, [brand.data])
+  useSeedOnStoredChange(
+    brand.data
+      ? { neon: brand.data.customer_neon_color || brand.data.neon_color, slogan: brand.data.slogan ?? '' }
+      : {},
+    (key, value) => (key === 'neon' ? setNeon(value) : setSlogan(value)),
+  )
 
   const saveBrand = useMutation({
     mutationFn: (body: unknown) => post<PanelBrand>('/api/settings/panel', body),
@@ -37,6 +38,7 @@ export default function BrandSection() {
 
   return (
     <Card title={L('Panel branding', 'برند پنل')} loading={brand.isLoading}>
+      {brand.error && !brand.data && <LoadError error={brand.error} onRetry={() => void brand.refetch()} />}
       <div style={{ maxWidth: 520, display: 'flex', flexDirection: 'column', gap: 16 }}>
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{L('Neon colour', 'رنگ نئون')}</Typography.Text>
@@ -69,7 +71,19 @@ export default function BrandSection() {
               { value: 'en', label: 'English' },
               { value: 'fa', label: 'فارسی' },
             ]}
-            onChange={(language) => saveBrand.mutate({ language })}
+            onChange={(language) => {
+              const prev = i18n.language
+              void i18n.changeLanguage(language)
+              saveBrand.mutate(
+                { language },
+                {
+                  onError: () => {
+                    void i18n.changeLanguage(prev)
+                    void message.error(L('Language was not saved', 'زبان ذخیره نشد'))
+                  },
+                },
+              )
+            }}
           />
         </div>
         <div>

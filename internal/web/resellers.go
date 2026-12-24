@@ -495,6 +495,16 @@ func (ws *WebServer) deleteResellerCascade(reseller *database.Reseller, now int6
 	for _, tx := range txs {
 		note(ws.db.DeleteResellerWalletTx(tx.ID))
 	}
+	// The reseller's sales-bot state dies with the tenant; a
+	// leftover blob would resurrect its users/orders if the id
+	// were ever reused and bloats every backup until then. There
+	// is no setting-delete in the store API, so the record is
+	// cleared to an empty state under the sales lock (a scoped
+	// bot pass must not save it back afterwards).
+	ws.salesBotMu.Lock()
+	note(ws.db.SetSetting(salesBotStateKey(reseller.ID), &salesBotState{}))
+	ws.salesBotMu.Unlock()
+	note(ws.pruneResellerAllowedNodeIDs(ownedNodeIDs))
 	note(ws.db.DeleteResellerWallet(reseller.ID))
 	note(ws.db.DeleteReseller(reseller.ID))
 	if ws.sessions != nil {
@@ -767,6 +777,9 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 	if in.MaxClients < 0 || in.MaxClients > 5 {
 		return fmt.Errorf("تعداد دستگاه هر کاربر باید بین ۱ تا ۵ باشد")
 	}
+	if in.TrafficLimitGB < 0 || in.Days < 0 {
+		return fmt.Errorf("حجم یا مدت کاربر نامعتبر است")
+	}
 	wallet, active := ws.resellerWalletState(reseller, now, true)
 	mode := database.BillingLegacy
 	if wallet != nil {
@@ -862,7 +875,9 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	if err := ws.trackResellerUserBillingErr(raw.ID, reseller.ID, now); err != nil {
 		return compensate(err)
 	}
-	ws.bumpGatewayForNode(in.NodeID, now)
+	if err := ws.bumpGatewayForNodeErr(in.NodeID, now); err != nil {
+		return compensate(err)
+	}
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
@@ -1015,13 +1030,16 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		switch parts[1] {
 		case "toggle":
 			var in struct {
-				Enabled bool `json:"enabled"`
+				Enabled *bool `json:"enabled"`
 			}
-			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in)
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil || in.Enabled == nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "enabled is required")
+				return
+			}
 			ws.settleResellerBilling(reseller.ID, now)
-			client.Enabled = in.Enabled
+			client.Enabled = *in.Enabled
 			client.ServiceSuspended = false
-			client.StoredEnabled = in.Enabled
+			client.StoredEnabled = *in.Enabled
 			if err := ws.db.SaveClient(*client); err != nil {
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 				return
@@ -1030,7 +1048,10 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			var in struct {
 				ExtendDays int `json:"extend_days"`
 			}
-			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in)
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+				return
+			}
 			if in.ExtendDays <= 0 {
 				in.ExtendDays = 30
 			}
@@ -1067,7 +1088,9 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		ws.bumpGatewayForNode(client.NodeID, now)
+		if bumpFailed(w, ws.bumpGatewayForNodeErr(client.NodeID, now)) {
+			return
+		}
 		if ws.clients != nil {
 			ws.clients.Reload()
 		}
@@ -1088,23 +1111,47 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		}
 		writeJSON(w, http.StatusOK, ws.clients.ViewClient(fresh))
 	case http.MethodPut, http.MethodPost:
-		var in resellerClientInput
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		// Present-map semantics: an omitted field keeps its stored
+		// value (traffic limit and note were silently cleared by
+		// the old full-form edit); an explicit zero/empty clears.
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
-		if in.NodeID == "" {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		var in resellerClientInput
+		if err := json.Unmarshal(body, &in); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		present := func(k string) bool { _, ok := raw[k]; return ok }
+		oldNodeID := client.NodeID
+		if !present("node_id") || in.NodeID == "" {
 			in.NodeID = client.NodeID
 		}
-		if in.ProfilePlan == "" {
+		if !present("profile_plan") || in.ProfilePlan == "" {
 			in.ProfilePlan = client.ProfilePlan
 		}
+		if !present("traffic_limit_gb") {
+			in.TrafficLimitGB = client.TrafficLimitGB
+		}
+		if !present("max_clients") {
+			in.MaxClients = client.MaxClients
+		}
+		// The same caps create enforces — node, plan, devices,
+		// allocated traffic — checked against the effective
+		// (post-edit) values, not just the sent ones.
 		if err := ws.checkResellerClientCaps(reseller, in, client, now); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		ws.settleResellerBilling(reseller.ID, now)
-		if in.Name != "" {
+		if present("name") && in.Name != "" {
 			client.Name = in.Name
 		}
 		client.NodeID = in.NodeID
@@ -1113,18 +1160,37 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		if in.MaxClients > 0 {
 			client.MaxClients = in.MaxClients
 		}
-		if in.CustomPolicies != nil {
+		if present("custom_policies") && in.CustomPolicies != nil {
 			client.CustomPolicies = in.CustomPolicies
 		}
-		client.Note = in.Note
+		if present("note") {
+			client.Note = in.Note
+		}
 		if in.Days > 0 {
-			client.ExpiresAt = time.Unix(now+int64(in.Days)*86400, 0)
+			expiry := now + int64(in.Days)*86400
+			// Legacy expiry cap, exactly like create/renew.
+			wallet, _ := ws.resellerWalletState(reseller, now, false)
+			if reseller.ExpiresAt > 0 && (wallet == nil || wallet.BillingMode == database.BillingLegacy) && expiry > reseller.ExpiresAt {
+				expiry = reseller.ExpiresAt
+			}
+			client.ExpiresAt = time.Unix(expiry, 0)
 		}
 		if err := ws.db.SaveClient(*client); err != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
-		ws.bumpGatewayForNode(client.NodeID, now)
+		// A move between nodes bumps both gateways: the old one
+		// must drop the user, the new one must pick them up.
+		var bumpErr error
+		if oldNodeID != client.NodeID {
+			bumpErr = ws.bumpGatewayForNodeErr(oldNodeID, now)
+		}
+		if err := ws.bumpGatewayForNodeErr(client.NodeID, now); bumpErr == nil {
+			bumpErr = err
+		}
+		if bumpFailed(w, bumpErr) {
+			return
+		}
 		if ws.clients != nil {
 			ws.clients.Reload()
 		}
@@ -1142,9 +1208,12 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			}
 		}
 		note(ws.endResellerUserBillingErr(client.ID, now))
-		note(ws.db.DeleteClient(client.ID))
+		deleteErr := ws.db.DeleteClient(client.ID)
+		note(deleteErr)
 		note(ws.db.DeleteResellerUserBilling(client.ID))
-		ws.bumpGatewayForNode(client.NodeID, now)
+		if deleteErr == nil {
+			note(ws.bumpGatewayForNodeErr(client.NodeID, now))
+		}
 		if ws.clients != nil {
 			ws.clients.Reload()
 		}
@@ -1193,16 +1262,70 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 	case http.MethodGet, http.MethodHead:
 		writeJSON(w, http.StatusOK, ws.viewReseller(reseller, now))
 	case http.MethodPut, http.MethodPost:
-		var in resellerSettingsInput
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		var in resellerSettingsInput
+		if err := json.Unmarshal(body, &in); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		present := func(k string) bool { _, ok := raw[k]; return ok }
+		// Validate everything rejectable before mutating: an
+		// unknown theme id and a brand change under SubLocked are
+		// explicit errors, never a silent success that kept the
+		// old values. Only fields actually sent count as a brand
+		// change attempt, so a bot-only save under lock still works.
+		if present("sub_theme_id") && in.SubThemeID != "" && !ws.themeExists(in.SubThemeID) {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "تم پیدا نشد")
+			return
+		}
+		if reseller.SubLocked {
+			brandChanged :=
+				(present("brand_name") && in.BrandName != reseller.BrandName) ||
+					(present("neon_color") && in.NeonColor != reseller.NeonColor) ||
+					(present("sub_slogan") && in.SubSlogan != reseller.SubSlogan) ||
+					(present("sub_domain") && strings.ToLower(strings.TrimSpace(in.SubDomain)) != reseller.SubDomain) ||
+					(present("sub_theme_mode") && in.SubThemeMode != reseller.SubThemeMode) ||
+					(present("sub_bg_color") && in.SubBgColor != reseller.SubBgColor) ||
+					(present("sub_theme_id") && in.SubThemeID != reseller.SubThemeID)
+			if brandChanged {
+				httpx.WriteJSONError(w, http.StatusForbidden, "برند اشتراک شما توسط مدیر قفل شده است و قابل تغییر نیست")
+				return
+			}
+		}
+		if !in.ClearBotToken && strings.TrimSpace(in.BotToken) != "" &&
+			!botTokenRe.MatchString(strings.TrimSpace(in.BotToken)) {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "توکن ربات نامعتبر است")
+			return
+		}
 		if !reseller.SubLocked {
-			reseller.BrandName, reseller.NeonColor = in.BrandName, in.NeonColor
-			reseller.SubSlogan, reseller.SubDomain = in.SubSlogan, strings.ToLower(strings.TrimSpace(in.SubDomain))
-			reseller.SubThemeMode, reseller.SubBgColor = in.SubThemeMode, in.SubBgColor
-			if in.SubThemeID == "" || ws.themeExists(in.SubThemeID) {
+			if present("brand_name") {
+				reseller.BrandName = in.BrandName
+			}
+			if present("neon_color") {
+				reseller.NeonColor = in.NeonColor
+			}
+			if present("sub_slogan") {
+				reseller.SubSlogan = in.SubSlogan
+			}
+			if present("sub_domain") {
+				reseller.SubDomain = strings.ToLower(strings.TrimSpace(in.SubDomain))
+			}
+			if present("sub_theme_mode") {
+				reseller.SubThemeMode = in.SubThemeMode
+			}
+			if present("sub_bg_color") {
+				reseller.SubBgColor = in.SubBgColor
+			}
+			if present("sub_theme_id") {
 				reseller.SubThemeID = in.SubThemeID
 			}
 		}
@@ -1212,23 +1335,42 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 			reseller.BotEnabled = false
 			tokenChanged = true
 		} else if strings.TrimSpace(in.BotToken) != "" {
-			if !botTokenRe.MatchString(strings.TrimSpace(in.BotToken)) {
-				httpx.WriteJSONError(w, http.StatusBadRequest, "توکن ربات نامعتبر است")
-				return
-			}
 			reseller.BotToken = strings.TrimSpace(in.BotToken)
 			tokenChanged = true
 		}
 		if in.BotEnabled != nil {
 			reseller.BotEnabled = *in.BotEnabled && reseller.BotToken != ""
 		}
-		reseller.BotAdminTelegramID = strings.TrimSpace(in.BotAdminTelegramID)
-		reseller.BotCardNumber, reseller.BotCardHolder = in.BotCardNumber, in.BotCardHolder
-		reseller.BotSupport, reseller.BotWelcome = in.BotSupport, in.BotWelcome
-		reseller.BotRules, reseller.BotFAQ = in.BotRules, in.BotFAQ
-		reseller.BotTrialDays = in.BotTrialDays
-		reseller.BotReferralPercent = in.BotReferralPercent
-		reseller.BotBanner = in.BotBanner
+		if present("bot_admin_telegram_id") {
+			reseller.BotAdminTelegramID = strings.TrimSpace(in.BotAdminTelegramID)
+		}
+		if present("bot_card_number") {
+			reseller.BotCardNumber = in.BotCardNumber
+		}
+		if present("bot_card_holder") {
+			reseller.BotCardHolder = in.BotCardHolder
+		}
+		if present("bot_support") {
+			reseller.BotSupport = in.BotSupport
+		}
+		if present("bot_welcome") {
+			reseller.BotWelcome = in.BotWelcome
+		}
+		if present("bot_rules") {
+			reseller.BotRules = in.BotRules
+		}
+		if present("bot_faq") {
+			reseller.BotFAQ = in.BotFAQ
+		}
+		if present("bot_trial_days") {
+			reseller.BotTrialDays = in.BotTrialDays
+		}
+		if present("bot_referral_percent") {
+			reseller.BotReferralPercent = in.BotReferralPercent
+		}
+		if present("bot_banner") {
+			reseller.BotBanner = in.BotBanner
+		}
 		if in.BotPauseDNS != nil {
 			reseller.BotPauseDNS = *in.BotPauseDNS
 		}

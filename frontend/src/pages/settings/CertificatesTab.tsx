@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { AcmeStatus, IpCertStatus } from '../../api/types'
 import { errText, useConfig } from '../../lib/panel'
+import { LoadError } from '../../components/ui'
 
 type Purpose = 'panel' | 'dot' | 'subscription'
 
@@ -26,11 +27,19 @@ function IpCertCard() {
   const status = useQuery({
     queryKey: ['acme-status', 'ip-cert'],
     queryFn: () => request<AcmeStatus>('/api/tls/acme/status'),
-    refetchInterval: (query) => (query.state.data?.ip_cert?.state === 'pending' ? 700 : 15_000),
-    retry: true,
+    // Polling stops on error instead of hammering a failing endpoint.
+    refetchInterval: (query) =>
+      query.state.error ? false : query.state.data?.ip_cert?.state === 'pending' ? 700 : 15_000,
+    retry: false,
   })
 
   const cert = status.data?.ip_cert
+  if (status.error && !status.data)
+    return (
+      <Card title={t('settings.certs.ipTitle')}>
+        <LoadError error={status.error} onRetry={() => void status.refetch()} />
+      </Card>
+    )
   if (!cert?.enabled) return null
 
   const fmt = (value: string) => parseDate(value)?.toLocaleString(i18n.language) ?? null
@@ -116,11 +125,17 @@ function CertCard({ purpose, title, help, initialDomain, initialEmail, showEmail
     queryKey: ['acme-status', purpose],
     queryFn: () => request<AcmeStatus>('/api/tls/acme/status'),
     enabled: polling,
-    refetchInterval: 700,
-    retry: true,
+    refetchInterval: (query) => (query.state.error ? false : 700),
+    retry: false,
   })
 
   const s = status.data
+  useEffect(() => {
+    if (polling && status.error) {
+      setPolling(false)
+      setOutcome({ ok: false, text: errText(status.error, t('shared.failed')) })
+    }
+  }, [polling, status.error, t])
   useEffect(() => {
     if (!polling || !s || s.running) return
     setPolling(false)

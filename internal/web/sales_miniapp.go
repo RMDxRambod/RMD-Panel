@@ -161,6 +161,10 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt := ws.newSalesBotRuntime(r.Context(), bot)
+	if rt.state.loadErr != nil {
+		writeJSON(http.StatusInternalServerError, map[string]any{"ok": false, "error": "state_unavailable"})
+		return
+	}
 	defer rt.saveState()
 	shim := tgUserShim(tgUser)
 	u := rt.user(&shim)
@@ -294,6 +298,7 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		t.Status = "open"
 		t.UpdatedAt = rt.now
 		rt.saveState()
+		ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID, "from": "buyer"})
 		rt.notifyAdminTicket(t)
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
 	default:
@@ -312,6 +317,17 @@ func (rt *salesBotRuntime) miniAppOrderResult(
 		if ce, ok := err.(*checkoutError); ok {
 			writeJSON(http.StatusOK, map[string]any{
 				"ok": false, "error": ce.code, "message": checkoutErrText(lang, ce.code),
+			})
+			return
+		}
+		if order == nil || (isPanelOrderKind(order.Kind) && order.Status != "approved") {
+			// A panel settle failure is not a success: the panel
+			// was not created/charged, say so plainly.
+			writeJSON(http.StatusOK, map[string]any{
+				"ok": false, "error": "settle_failed",
+				"message": shopText(lang,
+					"فعال‌سازی پنل انجام نشد؛ مبلغی از دست نرفته و سفارش برای بررسی مدیریت ثبت شده است.",
+					"Panel activation failed; no money was lost and the order is queued for admin review."),
 			})
 			return
 		}
@@ -364,7 +380,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			"used_gb":  float64(client.TrafficUsedBytes) / (1024 * 1024 * 1024),
 			"limit_gb": client.TrafficLimitGB,
 		}
-		if link := rt.ws.subscriptionLink(client.Token); link != "" {
+		if link := rt.ws.subscriptionLinkForClient(client); link != "" {
 			entry["link"] = link
 		}
 		subs = append(subs, entry)

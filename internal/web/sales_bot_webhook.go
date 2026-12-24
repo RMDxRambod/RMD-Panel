@@ -374,11 +374,12 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 	return ""
 }
 
-func (ws *WebServer) saveSalesBot(bot salesBotSettings) {
+func (ws *WebServer) saveSalesBot(bot salesBotSettings) error {
 	migrateBotProfiles(&bot)
 	if ws.db != nil {
-		_ = ws.db.SetSetting(salesBotSettingKey, bot)
+		return ws.db.SetSetting(salesBotSettingKey, bot)
 	}
+	return nil
 }
 
 // --- webhook endpoint ----------------------------------------------------------

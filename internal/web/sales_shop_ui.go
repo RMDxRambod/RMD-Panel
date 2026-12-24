@@ -456,6 +456,22 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 		return true
 	}
 	answer := func() { rt.answerCallback(cb.ID, "") }
+	// Feature gates also bind legacy buttons already sitting in
+	// chats: a disabled section stays disabled however it is opened.
+	gate := ""
+	switch {
+	case data == "menu:wallet" || strings.HasPrefix(data, "wallet:") || strings.HasPrefix(data, "topup:"):
+		gate = "wallet"
+	case data == "menu:referral":
+		gate = "referral"
+	case data == "menu:tickets" || strings.HasPrefix(data, "ticket:"):
+		gate = "tickets"
+	}
+	if gate != "" && !rt.featureOn(gate) {
+		answer()
+		rt.presentHTML(chatID, shopText(lang, "این بخش در حال حاضر غیرفعال است.", "This section is currently disabled."), inlineKeyboard(sbMainRow(lang)))
+		return true
+	}
 	switch {
 	case data == "menu:wallet":
 		answer()
@@ -783,6 +799,7 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 		t.Status = "open"
 		t.UpdatedAt = rt.now
 		rt.saveState()
+		rt.ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID, "from": "buyer"})
 		rt.notifyAdminTicket(t)
 		rt.showTicket(chatID, lang, u, id)
 	}

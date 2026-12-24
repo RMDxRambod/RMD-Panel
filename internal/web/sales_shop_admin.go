@@ -265,7 +265,7 @@ func (rt *salesBotRuntime) shopAdminAction(chatID int64, lang string, u *salesBo
 	case strings.HasPrefix(data, "adm:gwtoggle:"):
 		id := strings.TrimPrefix(data, "adm:gwtoggle:")
 		if cfg := rt.shop().Gateways[id]; cfg != nil {
-			cfg.Enabled = !cfg.Enabled
+			setGatewayEnabled(cfg, !cfg.Enabled, rt.now)
 			rt.saveState()
 		}
 		rt.admShowGateway(chatID, lang, id)

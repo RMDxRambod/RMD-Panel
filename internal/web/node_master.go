@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -127,12 +129,60 @@ func (ws *WebServer) bumpAllGatewayConfigsErr(now int64) error {
 }
 
 func (ws *WebServer) bumpGatewayForNode(nodeID string, now int64) {
-	if nodeID == "" {
-		return
+	_ = ws.bumpGatewayForNodeErr(nodeID, now)
+}
+
+// bumpGatewayForNodeErr is bumpGatewayForNode with lookup/save errors
+// surfaced: a mutation whose gateway bump failed must not report
+// success while the external node keeps serving the old config.
+// The internal default node reads the DB directly, so it needs no
+// bump and is not an error.
+func (ws *WebServer) bumpGatewayForNodeErr(nodeID string, now int64) error {
+	if nodeID == "" || database.IsDefaultInternalNode(nodeID) || ws.db == nil {
+		return nil
 	}
-	if node, err := ws.db.GetLogicalNode(nodeID); err == nil && node != nil {
-		ws.bumpGatewayConfig(node.GatewayID, now)
+	node, err := ws.db.GetLogicalNode(nodeID)
+	if err != nil {
+		return err
 	}
+	if node == nil {
+		return fmt.Errorf("logical node not found")
+	}
+	return ws.bumpGatewayConfigErr(node.GatewayID, now)
+}
+
+// pruneResellerAllowedNodeIDs removes deleted logical-node ids from
+// every reseller's AllowedNodeIDs assignment, so a reseller never
+// keeps a dangling assignment to a node that no longer exists (and
+// a future node reusing the id cannot silently become theirs).
+func (ws *WebServer) pruneResellerAllowedNodeIDs(deleted map[string]bool) error {
+	if len(deleted) == 0 || ws.db == nil {
+		return nil
+	}
+	resellers, err := ws.db.ListResellers()
+	if err != nil {
+		return err
+	}
+	var first error
+	for i := range resellers {
+		kept := resellers[i].AllowedNodeIDs[:0:0]
+		changed := false
+		for _, id := range resellers[i].AllowedNodeIDs {
+			if deleted[id] {
+				changed = true
+				continue
+			}
+			kept = append(kept, id)
+		}
+		if !changed {
+			continue
+		}
+		resellers[i].AllowedNodeIDs = kept
+		if err := ws.db.SaveReseller(resellers[i]); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // issueJoinCode issues a fresh join code and revokes the pending
@@ -667,7 +717,9 @@ func (ws *WebServer) recordGatewayReport(g *database.Gateway, rep *nodeReport, n
 	}
 	g.LastClientCount = clientCount
 	g.UpdatedAt = now
-	_ = ws.db.SaveGateway(*g)
+	if err := ws.db.SaveGateway(*g); err != nil {
+		log.Printf("[Node] heartbeat report for gateway %s was not saved: %v", g.ID, err)
+	}
 }
 
 func nodeAPIError(w http.ResponseWriter, status int, code string) {
@@ -816,7 +868,10 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	kind := ""
 	if credential != "" {
 		digest := nodeSecretHash(credential)
-		gateways, _ := ws.db.ListGateways()
+		gateways, err := ws.db.ListGateways()
+		if err != nil {
+			log.Printf("[Node] heartbeat gateway lookup failed: %v", err)
+		}
 		for i := range gateways {
 			g := &gateways[i]
 			switch {
@@ -881,6 +936,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	delivered := ""
+	credentialCleanupErr := ""
 	switch kind {
 	case "previous", "provisional":
 		delivered = gateway.PendingCredential
@@ -892,13 +948,22 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		if gateway.ProvisionalCredentialHash != "" || gateway.PrevCredentialHash != "" {
 			gateway.ProvisionalCredentialHash, gateway.ProvisionalCredential = "", ""
 			gateway.PrevCredentialHash, gateway.PendingCredential = "", ""
-			_ = ws.db.SaveGateway(*gateway)
+			if err := ws.db.SaveGateway(*gateway); err != nil {
+				// The old credential is still valid in the store;
+				// say so in the log and the response instead of
+				// pretending the cleanup landed.
+				log.Printf("[Node] stale credential cleanup for gateway %s failed: %v", gateway.ID, err)
+				credentialCleanupErr = err.Error()
+			}
 		}
 	}
 	// Usage bookkeeping: unknown/foreign tenant ids are ignored,
 	// never created from a heartbeat. Reported IPs persist only
 	// from a node that applied the current config version.
-	logical, _ := ws.db.ListLogicalNodes(gateway.ID)
+	logical, err := ws.db.ListLogicalNodes(gateway.ID)
+	if err != nil {
+		log.Printf("[Node] heartbeat logical-node lookup for gateway %s failed: %v", gateway.ID, err)
+	}
 	byTenant := map[string]*database.LogicalNode{}
 	for i := range logical {
 		byTenant[logical[i].TenantID] = &logical[i]
@@ -913,7 +978,9 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		node.LastClientCount = int64(t.Clients)
 		node.UsageBytes = int64(t.TrafficUsed)
 		node.UpdatedAt = now
-		_ = ws.db.SaveLogicalNode(*node)
+		if err := ws.db.SaveLogicalNode(*node); err != nil {
+			log.Printf("[Node] heartbeat usage for node %s was not saved: %v", node.ID, err)
+		}
 		for _, cu := range t.ClientUsage {
 			client, err := ws.db.GetClientRaw(cu.ID)
 			if err != nil || client == nil || client.NodeID != node.ID {
@@ -940,7 +1007,9 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				}
 			}
 			if changed {
-				_ = ws.db.SaveClient(*client)
+				if err := ws.db.SaveClient(*client); err != nil {
+					log.Printf("[Node] heartbeat client %s update was not saved: %v", client.ID, err)
+				}
 			}
 		}
 	}
@@ -949,7 +1018,9 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	// it, or the agent would ignore every snapshot as stale.
 	if rep.ConfigVersion > gateway.ConfigVersion {
 		gateway.ConfigVersion = rep.ConfigVersion + 1
-		_ = ws.db.SaveGateway(*gateway)
+		if err := ws.db.SaveGateway(*gateway); err != nil {
+			log.Printf("[Node] config-version rebase for gateway %s was not saved: %v", gateway.ID, err)
+		}
 	}
 	fresh, ok = ws.reloadGateway(w, gateway.ID)
 	if !ok {
@@ -977,6 +1048,9 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			"version": gateway.UpdateVersion, "url": gateway.UpdateURL,
 			"sha256": gateway.UpdateSHA256,
 		}
+	}
+	if credentialCleanupErr != "" {
+		body["credential_cleanup_error"] = credentialCleanupErr
 	}
 	if delivered != "" {
 		body["credential"] = delivered
@@ -1260,6 +1334,7 @@ func (ws *WebServer) deleteGatewayCascade(g *database.Gateway, now int64) error 
 	for _, code := range codes {
 		note(ws.db.DeleteJoinCode(code.ID))
 	}
+	note(ws.pruneResellerAllowedNodeIDs(nodeIDs))
 	note(ws.db.DeleteGateway(g.ID))
 	if ws.clients != nil {
 		ws.clients.Reload()
@@ -1452,6 +1527,66 @@ type logicalNodeInput struct {
 
 var tenantIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
+// Logical-node list rules, mirroring the host panel's node form
+// (the same values the node then validates in its snapshot): at
+// most 100 SNI domains, each a real domain; at most 500 registered
+// IPs/CIDRs, each parseable. Values are normalised (lowercase,
+// canonical IP/CIDR) and de-duplicated; anything invalid is a 400
+// here instead of a snapshot the node rejects whole.
+var logicalDomainRe = regexp.MustCompile(`^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+
+func normalizeLogicalSNIDomains(in []string) ([]string, error) {
+	if len(in) > 100 {
+		return nil, fmt.Errorf("حداکثر ۱۰۰ دامنهٔ سرویس")
+	}
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, raw := range in {
+		domain := strings.ToLower(strings.TrimSpace(raw))
+		domain = strings.TrimPrefix(domain, "*.")
+		domain = strings.TrimSuffix(domain, ".")
+		if len(domain) > 253 || !logicalDomainRe.MatchString(domain) {
+			return nil, fmt.Errorf("دامنهٔ سرویس معتبر نیست: %s", raw)
+		}
+		if !seen[domain] {
+			seen[domain] = true
+			out = append(out, domain)
+		}
+	}
+	return out, nil
+}
+
+func normalizeLogicalRegisteredIPs(in []string) ([]string, error) {
+	if len(in) > 500 {
+		return nil, fmt.Errorf("حداکثر ۵۰۰ IP ثبت‌شدهٔ کاربر")
+	}
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, raw := range in {
+		value := strings.TrimSpace(raw)
+		var canonical string
+		if strings.Contains(value, "/") {
+			_, network, err := net.ParseCIDR(value)
+			if err != nil {
+				return nil, fmt.Errorf("IP/CIDR ثبت‌شده معتبر نیست: %s", raw)
+			}
+			ones, _ := network.Mask.Size()
+			canonical = fmt.Sprintf("%s/%d", network.IP.String(), ones)
+		} else {
+			ip := net.ParseIP(value)
+			if ip == nil {
+				return nil, fmt.Errorf("IP/CIDR ثبت‌شده معتبر نیست: %s", raw)
+			}
+			canonical = ip.String()
+		}
+		if !seen[canonical] {
+			seen[canonical] = true
+			out = append(out, canonical)
+		}
+	}
+	return out, nil
+}
+
 // handleLogicalNodes: owner "" = admin (any gateway); otherwise the
 // reseller may only touch logical nodes on its own gateways.
 func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, parts []string, owner string, now int64) {
@@ -1503,6 +1638,16 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 				httpx.WriteJSONError(w, http.StatusBadRequest, "نام یا شناسهٔ نود نامعتبر است")
 				return
 			}
+			sniDomains, err := normalizeLogicalSNIDomains(in.SNIDomains)
+			if err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			registeredIPs, err := normalizeLogicalRegisteredIPs(in.RegisteredUserIPs)
+			if err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			enabled := true
 			if in.Enabled != nil {
 				enabled = *in.Enabled
@@ -1510,7 +1655,7 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 			node := database.LogicalNode{
 				ID: sbRandomHex(16), GatewayID: in.GatewayID, TenantID: tenant,
 				Name: strings.TrimSpace(in.Name), Enabled: enabled, Plan: "gaming",
-				SNIDomains: in.SNIDomains, RegisteredUserIPs: in.RegisteredUserIPs,
+				SNIDomains: sniDomains, RegisteredUserIPs: registeredIPs,
 				CreatedAt: now, UpdatedAt: now,
 			}
 			if err := ws.db.SaveLogicalNode(node); err != nil {
@@ -1544,6 +1689,22 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
+		}
+		if in.SNIDomains != nil {
+			sniDomains, err := normalizeLogicalSNIDomains(in.SNIDomains)
+			if err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			in.SNIDomains = sniDomains
+		}
+		if in.RegisteredUserIPs != nil {
+			registeredIPs, err := normalizeLogicalRegisteredIPs(in.RegisteredUserIPs)
+			if err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			in.RegisteredUserIPs = registeredIPs
 		}
 		if in.Name != "" {
 			node.Name = in.Name
@@ -1604,6 +1765,7 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 		note(ws.db.DeleteLogicalNode(node.ID))
+		note(ws.pruneResellerAllowedNodeIDs(map[string]bool{node.ID: true}))
 		if first == nil {
 			note(ws.bumpGatewayConfigErr(node.GatewayID, now))
 		}

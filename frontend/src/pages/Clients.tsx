@@ -20,7 +20,8 @@ import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
 import type { ClientRow, ClientsResponse, PanelConfig } from '../api/types'
 import { PageHeader, StatusPill } from '../components/ui'
-import { profileLabel } from '../lib/panel'
+import { profileLabel, useRole } from '../lib/panel'
+import CopyButton from '../components/CopyButton'
 import { useMode } from '../theme'
 import ClientFormModal from './clients/ClientFormModal'
 import { copyText, expiryDate, formatBytes, isProbablyIP, lastSeenDate, linksFor, statusOf, type Links, type Status } from './clients/helpers'
@@ -30,6 +31,7 @@ import { copyText, expiryDate, formatBytes, isProbablyIP, lastSeenDate, linksFor
 // badge and a three-dot menu — edit, renew, copy links, IP, details,
 // enable/disable and delete all live in that menu, never as a button row.
 interface Actions {
+  readOnly: boolean
   edit: (c: ClientRow) => void
   toggle: (c: ClientRow) => void
   renew: (c: ClientRow) => void
@@ -101,8 +103,12 @@ function RowMenu({ c, a }: { c: ClientRow; a: Actions }) {
       placement="bottomRight"
       menu={{
         items: [
-          { key: 'edit', icon: <EditOutlined />, label: t('clients.edit'), onClick: () => a.edit(c) },
-          { key: 'renew', icon: <FieldTimeOutlined />, label: t('clients.renew'), onClick: () => a.renew(c) },
+          ...(a.readOnly
+            ? []
+            : [
+                { key: 'edit', icon: <EditOutlined />, label: t('clients.edit'), onClick: () => a.edit(c) },
+                { key: 'renew', icon: <FieldTimeOutlined />, label: t('clients.renew'), onClick: () => a.renew(c) },
+              ]),
           { key: 'details', icon: <InfoCircleOutlined />, label: t('clients.details'), onClick: () => a.details(c) },
           { type: 'divider' },
           { key: 'portal', icon: <LinkOutlined />, label: t('clients.copyPortal'), onClick: () => a.copy(l.portal) },
@@ -110,18 +116,26 @@ function RowMenu({ c, a }: { c: ClientRow; a: Actions }) {
           { key: 'card', icon: <SendOutlined />, label: t('clients.copyCard'), onClick: () => a.copy(l.card(c, t('clients.lifetime')), t('clients.cardCopied')) },
           { key: 'uuid', icon: <CopyOutlined />, label: t('clients.copyUuid'), disabled: !c.uuid, onClick: () => a.copy(c.uuid) },
           { type: 'divider' },
-          { key: 'setip', icon: <LinkOutlined />, label: ips.length ? t('clients.changeIp') : t('clients.setIp'), onClick: () => a.setIp(c) },
-          ...(ips.length
-            ? [{ key: 'removeip', icon: <StopOutlined />, label: t('clients.removeIp'), onClick: () => a.removeIp(c, ips[0]) }]
-            : []),
-          { type: 'divider' },
-          {
-            key: 'toggle',
-            icon: c.enabled ? <StopOutlined /> : <CheckCircleOutlined />,
-            label: c.enabled ? t('clients.disable') : t('clients.enable'),
-            onClick: () => a.toggle(c),
-          },
-          { key: 'delete', icon: <DeleteOutlined />, label: t('clients.delete'), danger: true, onClick: () => a.remove(c) },
+          ...(a.readOnly
+            ? []
+            : [
+                { key: 'setip', icon: <LinkOutlined />, label: ips.length ? t('clients.changeIp') : t('clients.setIp'), onClick: () => a.setIp(c) },
+                // Every registered IP is removable on its own, not just ips[0].
+                ...ips.map((ip) => ({
+                  key: `removeip-${ip}`,
+                  icon: <StopOutlined />,
+                  label: `${t('clients.removeIp')}: ${ip}`,
+                  onClick: () => a.removeIp(c, ip),
+                })),
+                { type: 'divider' as const },
+                {
+                  key: 'toggle',
+                  icon: c.enabled ? <StopOutlined /> : <CheckCircleOutlined />,
+                  label: c.enabled ? t('clients.disable') : t('clients.enable'),
+                  onClick: () => a.toggle(c),
+                },
+                { key: 'delete', icon: <DeleteOutlined />, label: t('clients.delete'), danger: true, onClick: () => a.remove(c) },
+              ]),
         ],
       }}
     >
@@ -146,7 +160,7 @@ function DetailsModal({ c, onClose }: { c: ClientRow | null; onClose: () => void
           </Descriptions.Item>
           {c.token ? (
             <Descriptions.Item label="Slug">
-              <Typography.Text code copyable dir="ltr" style={{ fontSize: 12 }}>{c.token}</Typography.Text>
+              <span dir="ltr"><Typography.Text code style={{ fontSize: 12 }}>{c.token}</Typography.Text> <CopyButton text={c.token} /></span>
             </Descriptions.Item>
           ) : null}
           <Descriptions.Item label={t('clients.colProfile')}>{profileLabel(c.profile_plan, i18n.language === 'fa')}</Descriptions.Item>
@@ -168,7 +182,7 @@ function DetailsModal({ c, onClose }: { c: ClientRow | null; onClose: () => void
           {c.note ? <Descriptions.Item label={t('clients.fNote')}>{c.note}</Descriptions.Item> : null}
           {c.uuid ? (
             <Descriptions.Item label="UUID">
-              <Typography.Text code copyable dir="ltr" style={{ fontSize: 12 }}>{c.uuid}</Typography.Text>
+              <span dir="ltr"><Typography.Text code style={{ fontSize: 12 }}>{c.uuid}</Typography.Text> <CopyButton text={c.uuid} /></span>
             </Descriptions.Item>
           ) : null}
         </Descriptions>
@@ -238,16 +252,25 @@ function SetIpModal({ client, onClose }: { client: ClientRow | null; onClose: ()
     <Modal
       open={client !== null}
       title={t('clients.setIpTitle')}
-      onCancel={onClose}
+      closable={!save.isPending}
+      maskClosable={!save.isPending}
+      keyboard={!save.isPending}
+      cancelButtonProps={{ disabled: save.isPending }}
+      onCancel={() => { if (!save.isPending) onClose() }}
       onOk={() => form.submit()}
       okText={t('clients.save')}
       cancelText={t('common.cancel')}
       confirmLoading={save.isPending}
-      afterOpenChange={(o) => o && form.setFieldsValue({ ip: client?.allowed_ips?.[0] ?? '' })}
+      afterOpenChange={(o) => o && form.setFieldsValue({ ip: '' })}
       destroyOnHidden
       width="min(420px, calc(100vw - 24px))"
     >
-      <Form form={form} layout="vertical" onFinish={(v) => save.mutate(v.ip.trim())} initialValues={{ ip: client?.allowed_ips?.[0] ?? '' }} style={{ marginTop: 12 }}>
+      {(client?.allowed_ips?.length ?? 0) > 0 && (
+        <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
+          <span dir="ltr">{(client?.allowed_ips ?? []).join(', ')}</span>
+        </Typography.Paragraph>
+      )}
+      <Form form={form} layout="vertical" onFinish={(v) => save.mutate(v.ip.trim())} initialValues={{ ip: '' }} style={{ marginTop: 12 }}>
         <Form.Item name="ip" label={t('clients.ipLabel')} extra={t('clients.setIpHint')} rules={[{ required: true, whitespace: true, message: t('clients.required') }, { validator: (_, v: string) => (!v || isProbablyIP(v.trim()) ? Promise.resolve() : Promise.reject(new Error(t('clients.ipInvalid')))) }]}>
           <Input dir="ltr" placeholder="2.189.86.32" autoFocus />
         </Form.Item>
@@ -257,6 +280,7 @@ function SetIpModal({ client, onClose }: { client: ClientRow | null; onClose: ()
 }
 
 export default function Clients() {
+  const { readOnly } = useRole()
   const { t, i18n } = useTranslation()
   const { message, modal } = App.useApp()
   const qc = useQueryClient()
@@ -317,6 +341,7 @@ export default function Clients() {
   }, [all, search, statusFilter])
 
   const actions: Actions = {
+    readOnly,
     edit: (c) => setFormFor(c),
     toggle: (c) => act.mutate({ path: '/api/clients/toggle', body: { id: c.id, enabled: !c.enabled }, ok: c.enabled ? t('clients.toggledOff') : t('clients.toggledOn') }),
     renew: (c) => act.mutate({ path: '/api/clients/renew', body: { id: c.id, extend_days: 30 }, ok: t('clients.renewed') }),
@@ -340,7 +365,7 @@ export default function Clients() {
         onOk: () => act.mutateAsync({ path: '/api/clients/remove_ip', body: { id: c.id, ip }, ok: t('clients.ipRemoved') }),
       }),
     details: (c) => setDetailsFor(c),
-    copy: async (text, doneMsg) => void ((await copyText(text)) ? message.success(doneMsg ?? t('clients.copied')) : message.error(text)),
+    copy: async (text, doneMsg) => void ((await copyText(text)) ? message.success(doneMsg ?? t('clients.copied')) : message.error(t('shared.copyFailed'))),
     links: (c) => linksFor(c, origin, dohUrl, publicIp),
   }
 
@@ -351,7 +376,9 @@ export default function Clients() {
   const empty =
     all.length === 0 ? (
       <Empty description={<><div><b>{t('clients.emptyTitle')}</b></div>{t('clients.emptyBody')}</>}>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => setFormFor(null)}>{t('clients.add')}</Button>
+        {!readOnly && (
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => setFormFor(null)}>{t('clients.add')}</Button>
+        )}
       </Empty>
     ) : (
       <Empty description={<><div><b>{t('clients.noMatch')}</b></div>{t('clients.noMatchBody', { n: all.length })}</>}>
@@ -365,9 +392,11 @@ export default function Clients() {
         title={t('clients.title')}
         subtitle={t('clients.countSubtitle', { n: all.length.toLocaleString(i18n.language) })}
         action={
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setFormFor(null)}>
-            {t('clients.add')}
-          </Button>
+          readOnly ? undefined : (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setFormFor(null)}>
+              {t('clients.add')}
+            </Button>
+          )
         }
       />
 
@@ -450,10 +479,10 @@ export default function Clients() {
         </Card>
       )}
 
-      <ClientFormModal open={formFor !== undefined} client={formFor ?? null} allowedPlans={data?.allowed_plans ?? []} onClose={() => setFormFor(undefined)} onCreated={setCreated} />
+      <ClientFormModal open={formFor !== undefined} client={formFor ?? null} allowedPlans={data?.allowed_plans ?? []} onClose={() => setFormFor(undefined)} onCreated={(c) => { setSecretShown(false); setCreated(c) }} />
       <SetIpModal client={ipFor} onClose={() => setIpFor(null)} />
       <DetailsModal c={detailsFor} onClose={() => setDetailsFor(null)} />
-      <Modal open={created !== null} title={t('clients.created')} onCancel={() => setCreated(null)} footer={<Button onClick={() => setCreated(null)}>OK</Button>} destroyOnHidden width="min(480px, calc(100vw - 24px))">
+      <Modal open={created !== null} title={t('clients.created')} onCancel={() => { setSecretShown(false); setCreated(null) }} footer={<Button onClick={() => { setSecretShown(false); setCreated(null) }}>OK</Button>} destroyOnHidden width="min(480px, calc(100vw - 24px))">
         {created && (() => {
           const l = actions.links(created)
           return (
@@ -475,7 +504,7 @@ export default function Clients() {
               {created.token ? (
                 <>
                   <Typography.Text type="secondary">Slug</Typography.Text>
-                  <Typography.Text code copyable dir="ltr">{created.token}</Typography.Text>
+                  <span dir="ltr"><Typography.Text code>{created.token}</Typography.Text> <CopyButton text={created.token} /></span>
                 </>
               ) : null}
               <Space wrap>

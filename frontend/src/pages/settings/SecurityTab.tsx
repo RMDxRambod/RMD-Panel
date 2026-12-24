@@ -1,11 +1,11 @@
 import { App, Alert, Button, Card, Form, Input, QRCode, Select, Space, Switch, Typography } from 'antd'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, setToken, signOut } from '../../api/client'
 import CopyButton from '../../components/CopyButton'
 import ReauthModal, { type Reauth } from '../../components/ReauthModal'
-import { useConfig } from '../../lib/panel'
+import { useConfig, useSeedOnStoredChange } from '../../lib/panel'
 
 // The server wipes every session on 2FA / LDAP changes: say so, then go to login.
 function useSessionEnded() {
@@ -27,7 +27,10 @@ function Credentials() {
   const [pw2, setPw2] = useState('')
   const [open, setOpen] = useState(false)
 
-  useEffect(() => setUsername(cfg?.server?.admin_username ?? ''), [cfg])
+  useSeedOnStoredChange(
+    cfg?.server?.admin_username !== undefined ? { username: cfg.server.admin_username } : {},
+    (_key, value) => setUsername(value),
+  )
 
   const nameChanged = username !== '' && username !== cfg?.server?.admin_username
   const mismatch = pw !== pw2
@@ -172,10 +175,21 @@ function Ldap() {
   const [f, setF] = useState({ enabled: false, url: '', bindDn: '', bindPw: '', baseDn: '', attr: 'uid', mode: 'local' })
   const [open, setOpen] = useState(false)
 
-  useEffect(() => {
-    if (!a) return
-    setF({ enabled: !!a.ldap_enabled, url: a.ldap_server_url ?? '', bindDn: a.ldap_bind_dn ?? '', bindPw: '', baseDn: a.ldap_base_dn ?? '', attr: a.ldap_user_attr || 'uid', mode: a.ldap_login_mode || 'local' })
-  }, [a])
+  // Per-field seeding: refetching config must not wipe LDAP edits
+  // (or the typed bind password) in fields that did not change.
+  useSeedOnStoredChange(
+    a
+      ? {
+          enabled: !!a.ldap_enabled,
+          url: a.ldap_server_url ?? '',
+          bindDn: a.ldap_bind_dn ?? '',
+          baseDn: a.ldap_base_dn ?? '',
+          attr: a.ldap_user_attr || 'uid',
+          mode: a.ldap_login_mode || 'local',
+        }
+      : {},
+    (key, value) => setF((prev) => ({ ...prev, [key]: value })),
+  )
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }))
   const urlBad = f.url !== '' && !/^ldaps?:\/\//.test(f.url)
 

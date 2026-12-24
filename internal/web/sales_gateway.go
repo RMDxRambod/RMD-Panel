@@ -70,6 +70,10 @@ type salesGatewayDef struct {
 // by gateway reference.
 var salesPanelWebhookGateways = map[string]bool{
 	"blupal": true, "variza": true, "atlaspay": true, "rialit": true,
+	// Residesh also receives the per-order callback_url, and its
+	// webhook address is shown for manual registration as a belt
+	// and braces (the seller registers it in Residesh's panel).
+	"residesh": true,
 }
 
 var salesGatewayDefs = []salesGatewayDef{
@@ -156,6 +160,44 @@ func salesGatewayDefByID(id string) (salesGatewayDef, bool) {
 type salesGatewayConfig struct {
 	Enabled bool              `json:"enabled,omitempty"`
 	Fields  map[string]string `json:"fields,omitempty"`
+	// DisabledAt is when the gateway was switched off; callbacks
+	// for orders created before that instant may still settle.
+	DisabledAt int64 `json:"disabled_at,omitempty"`
+}
+
+// setGatewayEnabled flips a gateway and stamps DisabledAt on the
+// off transition (callback settlement exception window).
+func setGatewayEnabled(cfg *salesGatewayConfig, enabled bool, now int64) {
+	if cfg.Enabled && !enabled {
+		cfg.DisabledAt = now
+	}
+	if enabled {
+		cfg.DisabledAt = 0
+	}
+	cfg.Enabled = enabled
+}
+
+// gatewayCallbackAllowed: a disabled gateway settles nothing,
+// except orders created before it was switched off.
+func gatewayCallbackAllowed(cfg *salesGatewayConfig, order *salesBotOrder) bool {
+	if cfg == nil || order == nil {
+		return false
+	}
+	if cfg.Enabled {
+		return true
+	}
+	return cfg.DisabledAt != 0 && order.CreatedAt < cfg.DisabledAt
+}
+
+// callbackAttemptsExhausted applies the rolling failed-attempt
+// window; after it expires the counter resets so a paid order is
+// never locked forever by invalid-signature spam.
+func callbackAttemptsExhausted(order *salesBotOrder, now int64) bool {
+	if now-order.CallbackWindowAt > 3600 {
+		order.CallbackAttempts = 0
+		order.CallbackWindowAt = now
+	}
+	return order.CallbackAttempts >= 10
 }
 
 func (c *salesGatewayConfig) field(name string) string {
@@ -852,6 +894,10 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 			params[k] = vs[0]
 		}
 	}
+	// bodyParams is the gateway's own payload only. Signature
+	// checks (NOWPayments/Plisio) run over this, never over our
+	// callback routing query (pay/gw/order/json).
+	bodyParams := map[string]any{}
 	var rawBody []byte
 	if r.Method == http.MethodPost {
 		rawBody, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
@@ -862,6 +908,7 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 				for k, vs := range form {
 					if len(vs) > 0 {
 						params[k] = vs[0]
+						bodyParams[k] = vs[0]
 					}
 				}
 			}
@@ -872,7 +919,19 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 			if err := dec.Decode(&payload); err == nil {
 				for k, v := range payload {
 					params[k] = v
+					bodyParams[k] = v
 				}
+			}
+		}
+	}
+	if len(bodyParams) == 0 {
+		// GET callback: the gateway payload rides the query; strip
+		// only our routing keys from the signed set.
+		for k, v := range params {
+			switch k {
+			case "pay", "gw", "order", "json":
+			default:
+				bodyParams[k] = v
 			}
 		}
 	}
@@ -882,6 +941,10 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 		verifyRaw = nil // form posts are not signed custom webhooks
 	}
 	rt := ws.newSalesBotRuntime(r.Context(), bot)
+	if rt.state.loadErr != nil {
+		http.Error(w, "state unavailable", http.StatusInternalServerError)
+		return
+	}
 	order := resolveGatewayCallbackOrder(rt, gatewayID, orderID, params)
 	if order == nil {
 		fail()
@@ -895,22 +958,39 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 		fail()
 		return
 	}
-	order.CallbackAttempts++
-	rt.saveState()
-	if order.CallbackAttempts > 10 {
+	cfg := rt.gatewayConfig(gatewayID)
+	if cfg == nil || !cfg.configured(def) {
 		fail()
 		return
 	}
-	cfg := rt.gatewayConfig(gatewayID)
+	if !gatewayCallbackAllowed(cfg, order) {
+		fail()
+		return
+	}
+	if callbackAttemptsExhausted(order, rt.now) {
+		fail()
+		return
+	}
 	// Split payment: verify only the external share the gateway
 	// collected (Price-WalletUsed); the wallet share was debited
 	// at order creation and is not the gateway's to confirm.
+	verifyParams := params
+	if gatewayID == "nowpayments" || gatewayID == "plisio" {
+		verifyParams = bodyParams
+	}
 	verified, txID := gatewayVerify(r.Context(), def, cfg, orderExternalDue(order), order,
-		params, verifyRaw, r.Header, netutil.ClientIP(r))
+		verifyParams, verifyRaw, r.Header, netutil.ClientIP(r))
 	if !verified {
+		order.CallbackAttempts++
+		if order.CallbackWindowAt == 0 {
+			order.CallbackWindowAt = rt.now
+		}
+		rt.saveState()
 		fail()
 		return
 	}
+	order.CallbackAttempts = 0
+	rt.saveState()
 	if err := rt.completeOnlineOrder(order, txID); err != nil {
 		// Money is verified and recorded; provisioning is in the
 		// admin queue and the buyer was told in the bot.

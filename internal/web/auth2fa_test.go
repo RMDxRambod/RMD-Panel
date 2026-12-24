@@ -118,21 +118,30 @@ func enrollAndEnable(t *testing.T, h http.Handler, tok string) string {
 		return w
 	}
 
-	w := post("/api/auth/2fa/setup", `{"username":"admin","current_password":"`+testAdminPassword+`"}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("2fa setup = %d — %s", w.Code, w.Body.String())
+	// The enable spends the code it validates (replay guard), so
+	// enroll with the PREVIOUS step's code and leave the current
+	// step's code free for the caller's login. If the step rolls
+	// over mid-enrollment the previous code ages out of the ±1
+	// window; re-setup (a fresh pending secret) and retry once.
+	for attempt := 0; attempt < 2; attempt++ {
+		w := post("/api/auth/2fa/setup", `{"username":"admin","current_password":"`+testAdminPassword+`"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("2fa setup = %d — %s", w.Code, w.Body.String())
+		}
+		secret, _ := decodeBody(t, w)["secret"].(string)
+		if secret == "" {
+			t.Fatal("setup returned no secret")
+		}
+		code := codeFor(t, secret, totpStepStart().Add(-auth.TOTPStep))
+		w = post("/api/auth/2fa/enable", `{"username":"admin","current_password":"`+testAdminPassword+`","code":"`+code+`"}`)
+		if w.Code == http.StatusOK {
+			return secret
+		}
+		if attempt == 1 {
+			t.Fatalf("2fa enable = %d — %s", w.Code, w.Body.String())
+		}
 	}
-	secret, _ := decodeBody(t, w)["secret"].(string)
-	if secret == "" {
-		t.Fatal("setup returned no secret")
-	}
-	code := codeFor(t, secret, totpStepStart())
-
-	w = post("/api/auth/2fa/enable", `{"username":"admin","current_password":"`+testAdminPassword+`","code":"`+code+`"}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("2fa enable = %d — %s", w.Code, w.Body.String())
-	}
-	return secret
+	return ""
 }
 
 func TestTwoFactorEnrollmentFlow(t *testing.T) {
@@ -330,8 +339,9 @@ func TestTwoFactorDisableRequiresBothFactors(t *testing.T) {
 		t.Fatal("2FA was disabled without a code")
 	}
 
-	// Both factors: disabled, sessions wiped.
-	code = codeFor(t, ws.authSettings.GetTOTPSecret(), totpStepStart())
+	// Both factors: disabled, sessions wiped. The login spent the
+	// current-step code, so the disable carries the next step's.
+	code = codeFor(t, ws.authSettings.GetTOTPSecret(), totpStepStart().Add(auth.TOTPStep))
 	w := post(`{"username":"admin","current_password":"` + testAdminPassword + `","code":"` + code + `"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("disable with both factors = %d — %s", w.Code, w.Body.String())
@@ -600,19 +610,16 @@ func TestTOTPCodeCannotBeReplayedAcrossGatedEndpoints(t *testing.T) {
 	codeA := codeFor(t, secret, anchor)
 
 	// Login with the code: accepted, and the code is now spent.
-	if w := loginWithCode(t, h, "admin", testAdminPassword, codeA); w.Code != http.StatusOK {
-		t.Fatalf("login with the fresh code = %d, want 200 — %s", w.Code, w.Body.String())
+	// (The previous step's code was spent by the enable itself.)
+	wLogin := loginWithCode(t, h, "admin", testAdminPassword, codeA)
+	tok, ok := decodeBody(t, wLogin)["token"].(string)
+	if wLogin.Code != http.StatusOK || !ok || tok == "" {
+		t.Fatalf("login with the fresh code = %d, want 200 — %s", wLogin.Code, wLogin.Body.String())
 	}
 
 	// The SAME code on a DIFFERENT gated endpoint: refused. The unlock route
 	// is the one that also accepts the master key, which makes it the highest
 	// value target for a captured code.
-	codeB := codeFor(t, secret, anchor.Add(-auth.TOTPStep))
-	wPrev := loginWithCode(t, h, "admin", testAdminPassword, codeB)
-	tok, ok := decodeBody(t, wPrev)["token"].(string)
-	if !ok || tok == "" {
-		t.Fatalf("login with the previous-step code = %d, want 200 so the guard has a session to test — %s", wPrev.Code, wPrev.Body.String())
-	}
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/unlock", strings.NewReader(`{"code":"`+codeA+`"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
@@ -623,9 +630,8 @@ func TestTOTPCodeCannotBeReplayedAcrossGatedEndpoints(t *testing.T) {
 	}
 
 	// A different valid code still works: the guard refuses REUSE, not the
-	// mechanism. This third code belongs to the next step — the previous one
-	// was spent by the login that minted the session above, and the current
-	// one by the first.
+	// mechanism. This code belongs to the next step — the previous one
+	// was spent by the enable, and the current one by the login.
 	codeC := codeFor(t, secret, anchor.Add(+auth.TOTPStep))
 	req = httptest.NewRequest(http.MethodPost, "/api/auth/unlock", strings.NewReader(`{"code":"`+codeC+`"}`))
 	req.Header.Set("Content-Type", "application/json")

@@ -284,6 +284,16 @@ func (ws *WebServer) salesPanelView() map[string]any {
 	}
 }
 
+type panelActionError struct {
+	status int
+	msg    string
+}
+
+func (e *panelActionError) Error() string { return e.msg }
+func panelErr(status int, msg string) error {
+	return &panelActionError{status: status, msg: msg}
+}
+
 func max64(a, b int64) int64 {
 	if a > b {
 		return a
@@ -314,7 +324,11 @@ func (ws *WebServer) handleSalesPanel(w http.ResponseWriter, r *http.Request) {
 		result, err := ws.salesPanelDo(r.Context(), req)
 		if err != nil {
 			ws.salesBotMu.Unlock()
-			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			status := http.StatusBadRequest
+			if pe, ok := err.(*panelActionError); ok {
+				status = pe.status
+			}
+			httpx.WriteJSONError(w, status, err.Error())
 			return
 		}
 		view := ws.salesPanelView()
@@ -344,11 +358,23 @@ func (ws *WebServer) handleSalesPanelExport(w http.ResponseWriter, r *http.Reque
 	cw := csv.NewWriter(w)
 	_ = cw.Write([]string{"id", "kind", "telegram_user_id", "username", "plan_id", "price_toman", "days", "quota_gb", "pay_method", "gateway", "status", "created_at"})
 	for _, o := range orders {
-		_ = cw.Write([]string{o.ID, o.Kind, strconv.FormatInt(o.TelegramUserID, 10), o.Username, o.PlanID,
+		_ = cw.Write([]string{csvSafe(o.ID), csvSafe(o.Kind), strconv.FormatInt(o.TelegramUserID, 10), csvSafe(o.Username), csvSafe(o.PlanID),
 			strconv.FormatInt(o.Price, 10), strconv.Itoa(o.Days), strconv.FormatFloat(o.QuotaGB, 'f', -1, 64),
-			o.PayMethod, o.GatewayID, o.Status, time.Unix(o.CreatedAt, 0).Format(time.RFC3339)})
+			csvSafe(o.PayMethod), csvSafe(o.GatewayID), csvSafe(o.Status), time.Unix(o.CreatedAt, 0).Format(time.RFC3339)})
 	}
 	cw.Flush()
+}
+
+// csvSafe neutralises spreadsheet formula injection.
+func csvSafe(v string) string {
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
 }
 
 func decodeInto(raw json.RawMessage, v any) error {
@@ -391,13 +417,19 @@ func validateShopImages(in salesShopConfig) error {
 
 // salesPanelDo runs one panel action. Caller holds salesBotMu.
 func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (any, error) {
-	bot := ws.loadSalesBot()
+	bot, err := ws.loadSalesBotErr()
+	if err != nil {
+		return nil, panelErr(http.StatusInternalServerError, "bot settings could not be read")
+	}
 	rt := ws.newSalesBotRuntime(ctx, bot)
+	if rt.state.loadErr != nil {
+		return nil, panelErr(http.StatusInternalServerError, "bot state could not be read")
+	}
 	rt.panelAdmin = true
 	st := rt.state
 	shop := rt.shop()
 
-	save := func() { rt.saveState() }
+	save := func() error { return rt.saveState() }
 
 	switch req.Action {
 	case "save_shop":
@@ -409,6 +441,11 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		in.Gateways = shop.Gateways
+		// Server-owned fields never come from the client payload.
+		in.Scheduled = shop.Scheduled
+		in.LastDailyReportAt = shop.LastDailyReportAt
+		in.LastCapAlertAt = shop.LastCapAlertAt
+		in.BulkRuns = shop.BulkRuns
 		in.ensure()
 		if in.ReferralPercent < 0 || in.ReferralPercent > 100 ||
 			in.CampaignPercent < 0 || in.CampaignPercent > 100 ||
@@ -420,7 +457,9 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		st.Shop = in
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"saved": true}, nil
 
 	case "save_gateway":
@@ -461,8 +500,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		for _, k := range in.Clear {
 			delete(cfg.Fields, k)
 		}
-		cfg.Enabled = in.Enabled
-		save()
+		setGatewayEnabled(cfg, in.Enabled, rt.now)
+		if err := save(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"configured": cfg.configured(def)}, nil
 
 	case "save_payg":
@@ -495,7 +536,9 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			changed++
 		}
 		bot.PlansUpdatedAt = rt.now
-		ws.saveSalesBot(bot)
+		if err := ws.saveSalesBot(bot); err != nil {
+			return nil, err
+		}
 		return map[string]any{"changed": changed}, nil
 
 	case "coupon_save":
@@ -520,7 +563,9 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		cp := in
 		st.Coupons[in.Code] = &cp
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"code": in.Code}, nil
 
 	case "coupon_delete":
@@ -530,8 +575,13 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if err := decodeInto(req.Data, &in); err != nil {
 			return nil, err
 		}
+		if _, ok := st.Coupons[normalizeCouponCode(in.Code)]; !ok {
+			return nil, panelErr(http.StatusNotFound, "coupon not found")
+		}
 		delete(st.Coupons, normalizeCouponCode(in.Code))
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"deleted": true}, nil
 
 	case "wallet_adjust":
@@ -545,11 +595,16 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if in.UserID == 0 || in.Delta == 0 {
 			return nil, fmt.Errorf("user_id and a non-zero delta are required")
 		}
+		if _, exists := st.Users[strconv.FormatInt(in.UserID, 10)]; !exists {
+			return nil, panelErr(http.StatusNotFound, "user not found")
+		}
 		balance, ok := rt.walletMove(in.UserID, in.Delta, "admin_adjust", "")
 		if !ok {
 			return nil, fmt.Errorf("balance would go negative")
 		}
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		lang := rt.langOf(in.UserID)
 		_ = rt.sendHTML(in.UserID, fmt.Sprintf(shopText(lang,
 			"👛 موجودی کیف پول شما توسط مدیریت تغییر کرد.\nموجودی تازه: <b>%s</b>",
@@ -565,26 +620,52 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if err := decodeInto(req.Data, &in); err != nil {
 			return nil, err
 		}
+		if in.UserID == 0 {
+			return nil, fmt.Errorf("user_id is required")
+		}
+		if _, exists := st.Users[strconv.FormatInt(in.UserID, 10)]; !exists {
+			return nil, panelErr(http.StatusNotFound, "user not found")
+		}
 		if in.Blocked {
 			st.BlockedUsers[strconv.FormatInt(in.UserID, 10)] = true
 		} else {
 			delete(st.BlockedUsers, strconv.FormatInt(in.UserID, 10))
 		}
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"blocked": in.Blocked}, nil
 
 	case "bulk_users":
 		var in struct {
-			Mode    string `json:"mode"` // bot|panel|smart
-			Amount  int64  `json:"amount"`
-			Days    int    `json:"days"`
-			Confirm bool   `json:"confirm"`
+			Mode           string `json:"mode"` // bot|panel|smart
+			Amount         int64  `json:"amount"`
+			Days           int    `json:"days"`
+			Confirm        bool   `json:"confirm"`
+			IdempotencyKey string `json:"idempotency_key"`
 		}
 		if err := decodeInto(req.Data, &in); err != nil {
 			return nil, err
 		}
 		if !in.Confirm {
 			return nil, fmt.Errorf("bulk action needs confirmation")
+		}
+		if in.Mode == "" {
+			in.Mode = "bot"
+		}
+		if in.Mode != "bot" && in.Mode != "panel" && in.Mode != "smart" {
+			return nil, fmt.Errorf("mode must be bot, panel or smart")
+		}
+		if in.Amount < 0 || in.Amount > paygMaxAmountToman || in.Days < 0 || in.Days > 3650 {
+			return nil, fmt.Errorf("amount/days out of range")
+		}
+		if in.Amount == 0 && in.Days == 0 {
+			return nil, fmt.Errorf("nothing to do: amount and days are zero")
+		}
+		if in.IdempotencyKey != "" {
+			if prev, seen := shop.BulkRuns[in.IdempotencyKey]; seen {
+				return map[string]any{"charged": prev.Charged, "extended": prev.Extended, "replayed": true}, nil
+			}
 		}
 		charged, extended := 0, 0
 		if in.Amount > 0 {
@@ -618,7 +699,25 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				}
 			}
 		}
-		save()
+		if in.IdempotencyKey != "" {
+			if shop.BulkRuns == nil {
+				shop.BulkRuns = map[string]salesBulkRun{}
+			}
+			shop.BulkRuns[in.IdempotencyKey] = salesBulkRun{Charged: charged, Extended: extended, CreatedAt: rt.now}
+			if len(shop.BulkRuns) > 100 {
+				var oldest string
+				var oldestAt int64 = 1 << 62
+				for k, v := range shop.BulkRuns {
+					if v.CreatedAt < oldestAt {
+						oldest, oldestAt = k, v.CreatedAt
+					}
+				}
+				delete(shop.BulkRuns, oldest)
+			}
+		}
+		if err := save(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"charged": charged, "extended": extended}, nil
 
 	case "ticket_reply":
@@ -630,13 +729,21 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		t, ok := st.Tickets[strconv.FormatInt(in.ID, 10)]
-		if !ok || strings.TrimSpace(in.Text) == "" {
-			return nil, fmt.Errorf("ticket or text missing")
+		if !ok {
+			return nil, panelErr(http.StatusNotFound, "ticket not found")
+		}
+		if strings.TrimSpace(in.Text) == "" {
+			return nil, fmt.Errorf("ticket text missing")
+		}
+		if t.Status == "closed" {
+			return nil, panelErr(http.StatusConflict, "ticket is closed")
 		}
 		t.Messages = append(t.Messages, salesTicketMsg{From: "admin", Text: strings.TrimSpace(in.Text), At: rt.now})
 		t.Status = "answered"
 		t.UpdatedAt = rt.now
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
 		lang := rt.langOf(t.TelegramUserID)
 		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf("🎫 <b>%s #%d</b>\n\n%s",
@@ -653,11 +760,16 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		t, ok := st.Tickets[strconv.FormatInt(in.ID, 10)]
 		if !ok {
-			return nil, fmt.Errorf("ticket not found")
+			return nil, panelErr(http.StatusNotFound, "ticket not found")
+		}
+		if t.Status == "closed" {
+			return nil, panelErr(http.StatusConflict, "ticket already closed")
 		}
 		t.Status = "closed"
 		t.UpdatedAt = rt.now
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		lang := rt.langOf(t.TelegramUserID)
 		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf(shopText(lang,
 			"🎫 تیکت #%d بسته شد.", "🎫 Ticket #%d was closed."), in.ID),
@@ -673,12 +785,15 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if err := decodeInto(req.Data, &in); err != nil {
 			return nil, err
 		}
+		if in.Action != "approve" && in.Action != "reject" {
+			return nil, fmt.Errorf("action must be approve or reject")
+		}
 		order, ok := st.Orders[in.ID]
 		if !ok {
-			return nil, fmt.Errorf("order not found")
+			return nil, panelErr(http.StatusNotFound, "order not found")
 		}
 		if order.Status != "pending" && order.Status != "provisioning" && order.Status != "awaiting_payment" {
-			return nil, fmt.Errorf("order already decided")
+			return nil, panelErr(http.StatusConflict, "order already decided")
 		}
 		reason := in.Reason
 		if reason == "" {
@@ -700,6 +815,24 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		rt.decideOrder(rt.managerChatID(), cb, data)
 		return map[string]any{"status": st.Orders[in.ID].Status}, nil
 
+	case "callback_reset":
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		order, ok := st.Orders[in.ID]
+		if !ok {
+			return nil, panelErr(http.StatusNotFound, "order not found")
+		}
+		order.CallbackAttempts = 0
+		order.CallbackWindowAt = rt.now
+		if err := save(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"reset": true}, nil
+
 	case "broadcast_send":
 		var in struct {
 			Audience string `json:"audience"`
@@ -712,7 +845,7 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, fmt.Errorf("message text is empty")
 		}
 		sent := rt.doBroadcastAudience(in.Audience, strings.TrimSpace(in.Text))
-		return map[string]any{"sent": sent}, nil
+		return map[string]any{"sent": sent, "delivered": sent > 0}, nil
 
 	case "broadcast_schedule":
 		var in struct {
@@ -732,7 +865,9 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			SendAt: rt.now + int64(in.DelayHours)*3600,
 		}
 		shop.Scheduled = append(shop.Scheduled, item)
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"id": item.ID, "send_at": item.SendAt}, nil
 
 	case "broadcast_cancel":
@@ -742,14 +877,29 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if err := decodeInto(req.Data, &in); err != nil {
 			return nil, err
 		}
-		out := shop.Scheduled[:0]
+		found, alreadySent := false, false
+		out := make([]salesScheduledBroadcast, 0, len(shop.Scheduled))
 		for _, item := range shop.Scheduled {
-			if item.ID != in.ID || item.SentAt != 0 {
-				out = append(out, item)
+			if item.ID == in.ID {
+				found = true
+				if item.SentAt != 0 {
+					alreadySent = true
+					out = append(out, item)
+				}
+				continue
 			}
+			out = append(out, item)
+		}
+		if !found {
+			return nil, panelErr(http.StatusNotFound, "scheduled broadcast not found")
+		}
+		if alreadySent {
+			return nil, panelErr(http.StatusConflict, "scheduled broadcast already sent")
 		}
 		shop.Scheduled = out
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"cancelled": true}, nil
 
 	case "gateway_test":
@@ -768,11 +918,15 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			st.Orders = map[string]*salesBotOrder{}
 		}
 		st.Orders[order.ID] = order
-		save()
+		if err := save(); err != nil {
+			return nil, err
+		}
 		payURL, note, err := rt.startOnlinePayment(order, in.ID)
 		if err != nil {
 			delete(st.Orders, order.ID)
-			save()
+			if err := save(); err != nil {
+				return nil, err
+			}
 			return nil, err
 		}
 		return map[string]any{"pay_url": payURL, "note": note, "order_id": order.ID}, nil
@@ -834,24 +988,44 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			}
 			bot.Plans = plans
 			bot.PlansUpdatedAt = rt.now
-			ws.saveSalesBot(bot)
+			if err := ws.saveSalesBot(bot); err != nil {
+				return nil, err
+			}
 		}
-		if in.Shop != nil {
-			in.Shop.Gateways = shop.Gateways
-			in.Shop.ensure()
-			st.Shop = *in.Shop
+		if in.Plans == nil && in.Shop == nil && in.Coupons == nil {
+			return nil, fmt.Errorf("backup contains nothing to restore")
 		}
+		restoredCoupons := 0
 		if in.Coupons != nil {
-			st.Coupons = map[string]*salesCoupon{}
+			next := map[string]*salesCoupon{}
 			for _, c := range in.Coupons {
 				if c != nil && couponCodeOK(normalizeCouponCode(c.Code)) {
 					c.Code = normalizeCouponCode(c.Code)
-					st.Coupons[c.Code] = c
+					next[c.Code] = c
+					restoredCoupons++
 				}
 			}
+			if len(in.Coupons) > 0 && restoredCoupons == 0 {
+				return nil, fmt.Errorf("no valid coupons in backup")
+			}
+			st.Coupons = next
 		}
-		save()
-		return map[string]any{"restored": true}, nil
+		if in.Shop != nil {
+			in.Shop.Gateways = shop.Gateways
+			in.Shop.Scheduled = shop.Scheduled
+			in.Shop.LastDailyReportAt = shop.LastDailyReportAt
+			in.Shop.LastCapAlertAt = shop.LastCapAlertAt
+			in.Shop.BulkRuns = shop.BulkRuns
+			in.Shop.ensure()
+			st.Shop = *in.Shop
+		}
+		if err := save(); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"restored": true, "plans": len(bot.Plans),
+			"coupons": restoredCoupons, "shop": in.Shop != nil,
+		}, nil
 	}
 	return nil, fmt.Errorf("unknown action %q", req.Action)
 }
@@ -867,7 +1041,9 @@ func (ws *WebServer) creditPanelWalletByTelegram(telegramID, amount int64) bool 
 		return false
 	}
 	for _, r := range resellers {
-		if r.BotAdminTelegramID != strconv.FormatInt(telegramID, 10) {
+		// Owner identity, not the bot admin: charging by admin id
+		// could credit a panel the user merely operates.
+		if r.TelegramUserID != strconv.FormatInt(telegramID, 10) {
 			continue
 		}
 		_, _, err := ws.creditResellerWallet(r.ID, amount, "admin_adjust", "", time.Now().Unix(), "شارژ همگانی")

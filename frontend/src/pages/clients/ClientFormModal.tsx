@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { ClientRow, PolicyEntry } from '../../api/types'
 import { gamingOnlyPlans, profileLabel } from '../../lib/panel'
+import { LoadError } from '../../components/ui'
 import { copyText, fromLocalInput, isProbablyIP, toLocalInput } from './helpers'
 
 interface FormValues {
@@ -87,6 +88,8 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
   useEffect(() => {
     if (!open) {
       seededFor.current = null
+      setSecret('')
+      setShowSecret(false)
       return
     }
     const seedKey = client?.id ?? '__new__'
@@ -139,9 +142,23 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       if (!client) {
         return post<ClientRow>('/api/clients/add', { ...base, name: v.name.trim(), initial_ip: (v.ip ?? '').trim(), expires_at: exp || undefined, node_id: v.node_id || defaultNodeID })
       }
+      // With several registered IPs the single IP field only shows the
+      // first; sending it back untouched would delete the rest. Omit
+      // allowed_ip entirely unless the field was actually changed.
+      const ips = client.allowed_ips ?? []
+      const ipTouched = (v.ip ?? '').trim() !== (ips[0] ?? '')
       return request<ClientRow>(`/api/clients/${client.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ ...base, name: v.name.trim(), uuid: v.uuid.trim(), allowed_ip: (v.ip ?? '').trim(), expires_at: exp || '0001-01-01T00:00:00Z', enabled: v.enabled, note: (v.note ?? '').trim(), node_id: v.node_id || defaultNodeID }),
+        body: JSON.stringify({
+          ...base,
+          name: v.name.trim(),
+          uuid: v.uuid.trim(),
+          ...(ips.length > 1 && !ipTouched ? {} : { allowed_ip: (v.ip ?? '').trim() }),
+          expires_at: exp || '0001-01-01T00:00:00Z',
+          enabled: v.enabled,
+          note: (v.note ?? '').trim(),
+          node_id: v.node_id || defaultNodeID,
+        }),
       })
     },
     onSuccess: async (res) => {
@@ -185,11 +202,16 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
     ? t('clients.durationUntil', { date: new Date(expiry).toLocaleDateString(i18n.language) })
     : t('clients.lifetime')
 
+  const pending = save.isPending || regenSecret.isPending || regenUuid.isPending || resetTraffic.isPending
   return (
     <Modal
       open={open}
       title={editing ? t('clients.edit') : t('clients.add')}
-      onCancel={onClose}
+      closable={!pending}
+      maskClosable={!pending}
+      keyboard={!pending}
+      cancelButtonProps={{ disabled: pending }}
+      onCancel={() => { if (!pending) onClose() }}
       onOk={() => form.submit()}
       okText={editing ? t('clients.save') : t('clients.add')}
       cancelText={t('common.cancel')}
@@ -241,9 +263,12 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
           </Form.Item>
         </Space>
 
+        {gateways.error && !gateways.data && (
+          <LoadError error={gateways.error} onRetry={() => void gateways.refetch()} />
+        )}
         <Form.Item name="node_id" label={i18n.language === 'fa' ? 'نود' : 'Node'}
           extra={i18n.language === 'fa' ? 'کاربر روی همین نود سرویس می‌گیرد؛ نود پیش‌فرض موتور داخلی خود پنل است.' : 'The user is served by this node; the default node is the panel\'s internal engine.'}>
-          <Select options={nodeOptions} loading={gateways.isLoading} />
+          <Select options={nodeOptions} loading={gateways.isLoading} disabled={gateways.isLoading || (gateways.isError && !gateways.data)} />
         </Form.Item>
 
         <Collapse
@@ -258,7 +283,13 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                   <Form.Item
                     name="ip"
                     label={editing ? t('clients.colIp') : t('clients.fIpOptional')}
-                    extra={editing ? undefined : t('clients.fIpHint')}
+                    extra={
+                      editing && (client?.allowed_ips?.length ?? 0) > 1
+                        ? `${i18n.language === 'fa' ? 'همهٔ IPهای ثبت‌شده' : 'All registered IPs'}: ${(client?.allowed_ips ?? []).join(', ')} — ${i18n.language === 'fa' ? 'اگر این فیلد را دست نزنید همه می‌مانند' : 'leave untouched to keep them all'}`
+                        : editing
+                          ? undefined
+                          : t('clients.fIpHint')
+                    }
                     rules={[{ validator: (_, v: string) => (!v || isProbablyIP(v.trim()) ? Promise.resolve() : Promise.reject(new Error(t('clients.ipInvalid')))) }]}
                   >
                     <Input dir="ltr" placeholder="2.189.86.32" />
@@ -290,6 +321,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                     <Space style={{ marginBottom: 8 }}>
                       <Button
                         size="small"
+                        disabled={!catalog.data}
                         onClick={() =>
                           form.setFieldValue(
                             'policies',
@@ -299,7 +331,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                       >
                         {i18n.language === 'fa' ? 'انتخاب همه' : 'Select all'}
                       </Button>
-                      <Button size="small" onClick={() => form.setFieldValue('policies', [])}>
+                      <Button size="small" disabled={!catalog.data} onClick={() => form.setFieldValue('policies', [])}>
                         {i18n.language === 'fa' ? 'پاک‌کردن همه' : 'Clear all'}
                       </Button>
                     </Space>
@@ -330,7 +362,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                         <Space.Compact style={{ width: '100%' }}>
                           <Input dir="ltr" readOnly value={showSecret ? secret : '•'.repeat(Math.min(secret.length, 24))} />
                           <Button icon={showSecret ? <EyeInvisibleOutlined /> : <EyeOutlined />} title={showSecret ? t('clients.hide') : t('clients.show')} aria-label={showSecret ? t('clients.hide') : t('clients.show')} onClick={() => setShowSecret((s) => !s)} />
-                          <Button icon={<CopyOutlined />} aria-label={t('clients.copy')} disabled={!secret} onClick={async () => void ((await copyText(secret)) && message.success(t('clients.copied')))} />
+                          <Button icon={<CopyOutlined />} aria-label={t('clients.copy')} disabled={!secret} onClick={async () => void ((await copyText(secret)) ? message.success(t('clients.copied')) : message.error(t('shared.copyFailed')))} />
                           <Button
                             icon={<ReloadOutlined />}
                             title={t('clients.regenSecret')}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/miekg/dns"
 	"whiteprivatedns/internal/netutil"
@@ -17,7 +18,8 @@ type DoHHandler struct {
 	// tokens, when non-empty, are the only values a DoH client may present as
 	// ?token= to be served. Comparison is constant-time per entry. An empty
 	// list means the endpoint is open to whoever the access layer allows.
-	tokens []string
+	tokensMu sync.RWMutex
+	tokens   []string
 
 	devices deviceLinks
 }
@@ -31,12 +33,16 @@ func NewDoHHandler(h *Handler) *DoHHandler {
 // config.json doh_tokens) — previously the card wrote the list and nothing
 // ever read it (v2.1.0 B-07 remediation).
 func (h *DoHHandler) SetDoHTokens(tokens []string) {
-	h.tokens = tokens
+	h.tokensMu.Lock()
+	defer h.tokensMu.Unlock()
+	h.tokens = append([]string(nil), tokens...)
 }
 
 // tokenOK reports whether the request's ?token= is accepted. Constant-time
 // per entry so a wrong guess reveals nothing about which prefix matched.
 func (h *DoHHandler) tokenOK(r *http.Request) bool {
+	h.tokensMu.RLock()
+	defer h.tokensMu.RUnlock()
 	if len(h.tokens) == 0 {
 		return true
 	}

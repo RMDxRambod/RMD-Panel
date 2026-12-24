@@ -60,8 +60,8 @@ export default function Logs() {
 
   const columns = useMemo<ColumnsType<QueryItem>>(() => {
     const cols: ColumnsType<QueryItem> = [
-      { title: t('logs.col.time'), key: 'time', width: wide ? 100 : 84, render: (_: unknown, q) => <Typography.Text type="secondary" style={{ fontSize: 12 }}>{timeOf(q)}</Typography.Text> },
-      { title: t('logs.col.domain'), key: 'domain', width: wide ? 220 : 170, ellipsis: true, render: (_: unknown, q) => <Typography.Text dir="ltr" style={{ fontFamily: 'monospace' }}>{q.domain || '—'}</Typography.Text> },
+      { title: t('logs.col.time'), key: 'time', width: wide ? 100 : 72, render: (_: unknown, q) => <Typography.Text type="secondary" style={{ fontSize: 12 }}>{timeOf(q)}</Typography.Text> },
+      { title: t('logs.col.domain'), key: 'domain', width: wide ? 220 : 132, ellipsis: true, render: (_: unknown, q) => <Typography.Text dir="ltr" style={{ fontFamily: 'monospace' }}>{q.domain || '—'}</Typography.Text> },
     ]
     if (wide) {
       cols.push({
@@ -88,7 +88,7 @@ export default function Logs() {
     cols.push({
       title: t('logs.col.decision'),
       key: 'decision',
-      width: wide ? 150 : 120,
+      width: wide ? 150 : 104,
       render: (_: unknown, q) => {
         const d = decisionOf(q.action)
         return (
@@ -108,7 +108,7 @@ export default function Logs() {
     cols.push({
       title: t('logs.col.latency'),
       key: 'lat',
-      width: 90,
+      width: wide ? 90 : 72,
       align: 'end',
       render: (_: unknown, q) => {
         const l = latencyOf(q)
@@ -145,7 +145,7 @@ export default function Logs() {
         dataSource={shown}
         rowKey={(q) => `${q.id ?? ''}|${q.timestamp ?? ''}|${q.domain ?? ''}|${q.client_ip ?? ''}`}
         pagination={false}
-        scroll={{ x: wide ? 930 : 470, y: tableH }}
+        scroll={{ x: wide ? 930 : 380, y: tableH }}
       />
     )
   }

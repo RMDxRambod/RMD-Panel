@@ -192,7 +192,7 @@ function TechnicalStats({ s }: { s: Stats }) {
             {
               title: t('overview.status'),
               dataIndex: 'healthy',
-              render: (v?: boolean) => <Tag color={v === false ? 'error' : 'success'}>{v === false ? t('overview.degraded') : t('overview.healthy')}</Tag>,
+              render: (v?: boolean) => (v === undefined ? <Tag>—</Tag> : <Tag color={v === false ? 'error' : 'success'}>{v === false ? t('overview.degraded') : t('overview.healthy')}</Tag>),
             },
           ]}
         />

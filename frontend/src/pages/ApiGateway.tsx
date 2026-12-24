@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { ADMIN_BASE, post, request } from '../api/client'
 import type { PanelConfig } from '../api/types'
 import CopyButton from '../components/CopyButton'
+import { LoadError } from '../components/ui'
 import ReauthModal, { type Reauth } from '../components/ReauthModal'
 import { errText, useConfig } from '../lib/panel'
 
@@ -93,6 +94,7 @@ export default function ApiGateway() {
       setShown(true)
       void message.success(t('api.regenerated'))
     },
+    onError: (e) => void message.error(errText(e, t('shared.failed'))),
   })
 
   if (error && !cfg) return <Alert type="error" showIcon title={errText(error, t('shared.failed'))} action={<a onClick={() => void refetch()}>{t('common.retry')}</a>} />
@@ -367,6 +369,7 @@ function ScopedKeysCard() {
             {L('Create key', 'ساخت کلید')}
           </Button>
         </Space>
+        {keys.error && !keys.data && <LoadError error={keys.error} onRetry={() => void keys.refetch()} />}
         <Table<ScopedKey>
           rowKey="id"
           size="small"
@@ -408,11 +411,28 @@ function ScopedKeysCard() {
                     >
                       {L('Edit', 'ویرایش')}
                     </Button>
-                    <Button size="small" loading={act.isPending} onClick={() => act.mutate({ id: k.id, kind: 'rotate' })}>
-                      {L('Rotate', 'چرخش')}
-                    </Button>
-                    <Popconfirm title={L('Revoke this key?', 'این کلید لغو شود؟')} onConfirm={() => act.mutate({ id: k.id, kind: 'revoke' })}>
-                      <Button size="small" danger>
+                    <Popconfirm
+                      title={L(
+                        `Rotate key “${k.name}”? The old key stops working immediately.`,
+                        `کلید «${k.name}» بچرخد؟ کلید قبلی همین حالا از کار می‌افتد.`,
+                      )}
+                      okText={L('Yes, rotate', 'بله، بچرخان')}
+                      cancelText={L('Cancel', 'انصراف')}
+                      okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
+                      onConfirm={() => { if (!act.isPending) act.mutate({ id: k.id, kind: 'rotate' }) }}
+                    >
+                      <Button size="small" loading={act.isPending} disabled={act.isPending}>
+                        {L('Rotate', 'چرخش')}
+                      </Button>
+                    </Popconfirm>
+                    <Popconfirm
+                      title={L(`Revoke key “${k.name}”? It stops working immediately.`, `کلید «${k.name}» لغو شود؟ همین حالا از کار می‌افتد.`)}
+                      okText={L('Yes, revoke', 'بله، لغو کن')}
+                      cancelText={L('Cancel', 'انصراف')}
+                      okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
+                      onConfirm={() => { if (!act.isPending) act.mutate({ id: k.id, kind: 'revoke' }) }}
+                    >
+                      <Button size="small" danger loading={act.isPending} disabled={act.isPending}>
                         {L('Revoke', 'لغو')}
                       </Button>
                     </Popconfirm>
@@ -428,9 +448,13 @@ function ScopedKeysCard() {
         okText={L('Save changes', 'ذخیرهٔ تغییرات')}
         cancelText={L('Cancel', 'انصراف')}
         confirmLoading={update.isPending}
-        okButtonProps={{ disabled: editScopes.length === 0 }}
+        closable={!update.isPending}
+        maskClosable={!update.isPending}
+        keyboard={!update.isPending}
+        cancelButtonProps={{ disabled: update.isPending }}
+        okButtonProps={{ disabled: editScopes.length === 0 || update.isPending }}
         onOk={() => update.mutate()}
-        onCancel={() => setEditing(null)}
+        onCancel={() => { if (!update.isPending) setEditing(null) }}
       >
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
           <div>
@@ -584,7 +608,7 @@ function WebhooksCard() {
         </Typography.Text>
         <Space wrap align="start">
           <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={L('Name (optional)', 'نام (اختیاری)')} style={{ width: 170 }} />
-          <Input value={url} onChange={(e) => setUrl(e.target.value)} dir="ltr" placeholder="https://example.com/hook" style={{ width: 280 }} />
+          <Input value={url} onChange={(e) => setUrl(e.target.value)} dir="ltr" placeholder="https://example.com/hook" style={{ width: '100%', maxWidth: 280 }} />
           <Select
             mode="multiple"
             value={events}
@@ -597,6 +621,7 @@ function WebhooksCard() {
             {L('Add webhook', 'افزودن وبهوک')}
           </Button>
         </Space>
+        {hooks.error && !hooks.data && <LoadError error={hooks.error} onRetry={() => void hooks.refetch()} />}
         <Table<WebhookRow>
           rowKey="id"
           size="small"
@@ -643,11 +668,28 @@ function WebhooksCard() {
                   <Button size="small" loading={act.isPending} onClick={() => act.mutate({ id: h.id, kind: 'test' })}>
                     {L('Test ping', 'تست پینگ')}
                   </Button>
-                  <Button size="small" loading={rotateSecret.isPending} onClick={() => rotateSecret.mutate(h.id)}>
-                    {L('Rotate secret', 'چرخش سیکرت')}
-                  </Button>
-                  <Popconfirm title={L('Delete this webhook?', 'این وبهوک حذف شود؟')} onConfirm={() => act.mutate({ id: h.id, kind: 'delete' })}>
-                    <Button size="small" danger>
+                  <Popconfirm
+                    title={L(
+                      `Rotate the secret of “${h.name || h.url}”? The old secret stops working immediately.`,
+                      `سیکرت «${h.name || h.url}» بچرخد؟ سیکرت قبلی همین حالا از کار می‌افتد.`,
+                    )}
+                    okText={L('Yes, rotate', 'بله، بچرخان')}
+                    cancelText={L('Cancel', 'انصراف')}
+                    okButtonProps={{ danger: true, loading: rotateSecret.isPending, disabled: rotateSecret.isPending }}
+                    onConfirm={() => { if (!rotateSecret.isPending) rotateSecret.mutate(h.id) }}
+                  >
+                    <Button size="small" loading={rotateSecret.isPending} disabled={rotateSecret.isPending}>
+                      {L('Rotate secret', 'چرخش سیکرت')}
+                    </Button>
+                  </Popconfirm>
+                  <Popconfirm
+                    title={L(`Delete webhook “${h.name || h.url}”?`, `وبهوک «${h.name || h.url}» حذف شود؟`)}
+                    okText={L('Yes, delete', 'بله، حذف کن')}
+                    cancelText={L('Cancel', 'انصراف')}
+                    okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
+                    onConfirm={() => { if (!act.isPending) act.mutate({ id: h.id, kind: 'delete' }) }}
+                  >
+                    <Button size="small" danger loading={act.isPending} disabled={act.isPending}>
                       {L('Delete', 'حذف')}
                     </Button>
                   </Popconfirm>
@@ -657,6 +699,7 @@ function WebhooksCard() {
           ]}
         />
         <Typography.Text strong>{L('Recent deliveries', 'تحویل‌های اخیر')}</Typography.Text>
+        {deliveries.error && !deliveries.data && <LoadError error={deliveries.error} onRetry={() => void deliveries.refetch()} />}
         <Table<DeliveryRow>
           rowKey="id"
           size="small"
@@ -681,9 +724,13 @@ function WebhooksCard() {
         okText={L('Save changes', 'ذخیرهٔ تغییرات')}
         cancelText={L('Cancel', 'انصراف')}
         confirmLoading={update.isPending}
-        okButtonProps={{ disabled: !editUrl.trim() || editEvents.length === 0 }}
+        closable={!update.isPending}
+        maskClosable={!update.isPending}
+        keyboard={!update.isPending}
+        cancelButtonProps={{ disabled: update.isPending }}
+        okButtonProps={{ disabled: !editUrl.trim() || editEvents.length === 0 || update.isPending }}
         onOk={() => update.mutate()}
-        onCancel={() => setEditing(null)}
+        onCancel={() => { if (!update.isPending) { setEditSecret(''); setEditing(null) } }}
       >
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
           <div>

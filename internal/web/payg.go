@@ -2,12 +2,17 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/database"
@@ -28,6 +33,25 @@ import (
 // Legacy (pre-PAYG) resellers are exempt until converted.
 
 const paygMicro = 1000000
+
+// paygMu serialises every wallet mutation (bill/credit/debit) so a
+// scheduler tick and a payment callback cannot interleave a
+// read-modify-write of the same balance.
+var paygMu sync.Mutex
+
+// paygMaxAmountToman caps one credit/debit; amount*paygMicro then
+// stays far inside int64.
+const paygMaxAmountToman = 1000000000000
+
+func paygAmountMicro(amountToman int64) (int64, error) {
+	if amountToman < 0 || amountToman > paygMaxAmountToman {
+		return 0, fmt.Errorf("مبلغ نامعتبر است")
+	}
+	if amountToman > math.MaxInt64/paygMicro || amountToman < math.MinInt64/paygMicro {
+		return 0, fmt.Errorf("مبلغ نامعتبر است")
+	}
+	return amountToman * paygMicro, nil
+}
 
 const paygSettingsKey = "payg_settings"
 
@@ -159,34 +183,67 @@ func (ws *WebServer) walletTx(resellerID string, amountMicro, balanceAfter int64
 	if len(detail) > 200 {
 		detail = detail[:200]
 	}
+	id := sbRandomHex(16)
+	if orderID != "" {
+		// Deterministic id: a retry rewrites the same ledger row
+		// instead of appending a second one.
+		sum := sha256.Sum256([]byte(resellerID + "|" + kind + "|" + orderID))
+		id = "ord-" + hex.EncodeToString(sum[:16])
+	}
 	return ws.db.SaveResellerWalletTx(database.ResellerWalletTx{
-		ID: sbRandomHex(16), ResellerID: resellerID, AmountMicro: amountMicro,
+		ID: id, ResellerID: resellerID, AmountMicro: amountMicro,
 		BalanceAfterMicro: balanceAfter, Kind: kind, OrderID: orderID,
 		PeriodStart: periodStart, PeriodEnd: periodEnd, Detail: detail, CreatedAt: now,
 	})
 }
 
+// saveWalletWithTx persists balance+ledger as one logical step: if
+// the ledger write fails the wallet is reverted to its previous
+// snapshot, so a retry cannot double-apply the movement.
+func (ws *WebServer) saveWalletWithTx(prev, next *database.ResellerWallet, amountMicro int64, kind, orderID string, periodStart, periodEnd, now int64, detail string) error {
+	if err := ws.db.SaveResellerWallet(*next); err != nil {
+		return err
+	}
+	if err := ws.walletTx(next.ResellerID, amountMicro, next.BalanceMicro, kind, orderID, periodStart, periodEnd, now, detail); err != nil {
+		if rerr := ws.db.SaveResellerWallet(*prev); rerr != nil {
+			return fmt.Errorf("wallet ledger failed (%v) and revert failed: %w", err, rerr)
+		}
+		return err
+	}
+	return nil
+}
+
 // setWalletSuspended flips the flag and, on a real change, bumps
 // every gateway config and rebuilds the local DNS index so suspended
 // users drop out of service (and return on charge) at once.
-func (ws *WebServer) setWalletSuspended(w *database.ResellerWallet, suspended bool, now int64) bool {
+func (ws *WebServer) setWalletSuspended(w *database.ResellerWallet, suspended bool, now int64) error {
 	if w.Suspended == suspended {
-		return false
+		return nil
 	}
+	prev := w.Suspended
 	w.Suspended = suspended
 	w.UpdatedAt = now
-	_ = ws.db.SaveResellerWallet(*w)
+	if err := ws.db.SaveResellerWallet(*w); err != nil {
+		w.Suspended = prev
+		return err
+	}
 	ws.bumpAllGatewayConfigs(now)
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
-	return true
+	return nil
 }
 
 // billResellerWallet accrues fixed + per-user fees up to now.
 // Idempotent: LastBilledAt advances with the ledger row, so a repeat
 // call for the same instant charges nothing.
 func (ws *WebServer) billResellerWallet(resellerID string, now int64) (*database.ResellerWallet, error) {
+	paygMu.Lock()
+	defer paygMu.Unlock()
+	return ws.billResellerWalletLocked(resellerID, now)
+}
+
+func (ws *WebServer) billResellerWalletLocked(resellerID string, now int64) (*database.ResellerWallet, error) {
 	wallet, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0)
 	if err != nil {
 		return nil, err
@@ -201,10 +258,14 @@ func (ws *WebServer) billResellerWallet(resellerID string, now int64) (*database
 		if now > wallet.LastBilledAt {
 			wallet.LastBilledAt = now
 			wallet.UpdatedAt = now
-			_ = ws.db.SaveResellerWallet(*wallet)
+			if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+				return nil, err
+			}
 		}
 		if wallet.BillingMode == database.BillingPayg && wallet.BalanceMicro <= 0 {
-			ws.setWalletSuspended(wallet, true, now)
+			if err := ws.setWalletSuspended(wallet, true, now); err != nil {
+				return nil, err
+			}
 		}
 		return ws.db.GetResellerWallet(resellerID)
 	}
@@ -223,11 +284,15 @@ func (ws *WebServer) billResellerWallet(resellerID string, now int64) (*database
 		wallet.BillingMode = database.BillingPayg
 		wallet.LastBilledAt = start
 		wallet.UpdatedAt = now
-		_ = ws.db.SaveResellerWallet(*wallet)
+		if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+			return nil, err
+		}
 	}
 	if now <= start {
 		if wallet.BalanceMicro <= 0 {
-			ws.setWalletSuspended(wallet, true, now)
+			if err := ws.setWalletSuspended(wallet, true, now); err != nil {
+				return nil, err
+			}
 		}
 		return ws.db.GetResellerWallet(resellerID)
 	}
@@ -235,8 +300,12 @@ func (ws *WebServer) billResellerWallet(resellerID string, now int64) (*database
 		// Suspended: accrual pauses, no debt piles up.
 		wallet.LastBilledAt = now
 		wallet.UpdatedAt = now
-		_ = ws.db.SaveResellerWallet(*wallet)
-		ws.setWalletSuspended(wallet, true, now)
+		if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+			return nil, err
+		}
+		if err := ws.setWalletSuspended(wallet, true, now); err != nil {
+			return nil, err
+		}
 		return ws.db.GetResellerWallet(resellerID)
 	}
 	prices := ws.loadPaygSettings()
@@ -257,7 +326,8 @@ func (ws *WebServer) billResellerWallet(resellerID string, now int64) (*database
 		sorted = append(sorted, p)
 	}
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	var totalMicro, userSeconds int64
+	totalMicro := new(big.Int)
+	var userSeconds int64
 	for i := 0; i+1 < len(sorted); i++ {
 		a, b := sorted[i], sorted[i+1]
 		if b <= a {
@@ -270,11 +340,20 @@ func (ws *WebServer) billResellerWallet(resellerID string, now int64) (*database
 			}
 		}
 		userSeconds += users * (b - a)
-		hourly := prices.FixedHourly + users*prices.UserHourly
-		// Exact integer micro-Toman, rounded half-up per segment.
-		totalMicro += (hourly*paygMicro*(b-a) + 1800) / 3600
+		// Exact integer micro-Toman, rounded half-up per segment,
+		// computed in big.Int so price*users*seconds cannot wrap.
+		hourly := new(big.Int).Add(big.NewInt(prices.FixedHourly),
+			new(big.Int).Mul(big.NewInt(users), big.NewInt(prices.UserHourly)))
+		seg := new(big.Int).Mul(hourly, big.NewInt(paygMicro))
+		seg.Mul(seg, big.NewInt(b-a))
+		seg.Add(seg, big.NewInt(1800))
+		seg.Quo(seg, big.NewInt(3600))
+		totalMicro.Add(totalMicro, seg)
 	}
-	charge := totalMicro
+	charge := wallet.BalanceMicro
+	if totalMicro.IsInt64() && totalMicro.Int64() < charge {
+		charge = totalMicro.Int64()
+	}
 	if charge > wallet.BalanceMicro {
 		charge = wallet.BalanceMicro
 	}
@@ -381,10 +460,19 @@ func (ws *WebServer) settleResellerBilling(resellerID string, now int64) {
 // creditResellerWallet credits a panel wallet; with an orderID the
 // credit is idempotent. Returns (wallet, credited).
 func (ws *WebServer) creditResellerWallet(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, error) {
+	paygMu.Lock()
+	defer paygMu.Unlock()
+	return ws.creditResellerWalletLocked(resellerID, amountToman, kind, orderID, now, detail)
+}
+
+func (ws *WebServer) creditResellerWalletLocked(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, error) {
 	if kind == "" {
 		kind = "charge"
 	}
-	amount := amountToman * paygMicro
+	amount, err := paygAmountMicro(amountToman)
+	if err != nil {
+		return nil, false, err
+	}
 	if amount <= 0 {
 		w, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0)
 		return w, false, err
@@ -394,7 +482,7 @@ func (ws *WebServer) creditResellerWallet(resellerID string, amountToman int64, 
 	}
 	// Settle usage first so a charge after suspension is not eaten
 	// by the suspended period, then credit.
-	wallet, err := ws.billResellerWallet(resellerID, now)
+	wallet, err := ws.billResellerWalletLocked(resellerID, now)
 	if err != nil {
 		return nil, false, err
 	}
@@ -402,42 +490,65 @@ func (ws *WebServer) creditResellerWallet(resellerID string, amountToman int64, 
 		if _, seen, err := ws.db.WalletTxByOrder(orderID, kind); err != nil {
 			return nil, false, err
 		} else if seen {
+			// Already credited; still repair a suspension flip
+			// that failed on the first attempt.
+			if wallet.BalanceMicro > 0 && !(wallet.BillingMode == database.BillingTrial && wallet.TrialEndsAt > now) {
+				if err := ws.setWalletSuspended(wallet, false, now); err != nil {
+					return nil, false, err
+				}
+			}
 			return wallet, false, nil
 		}
+	}
+	if wallet.BalanceMicro > math.MaxInt64-amount {
+		return nil, false, fmt.Errorf("مبلغ نامعتبر است")
 	}
 	balance := wallet.BalanceMicro + amount
 	mode := wallet.BillingMode
 	if mode == database.BillingLegacy || mode == "" {
 		mode = database.BillingPayg
 	}
+	prev := *wallet
 	wallet.BalanceMicro = balance
 	wallet.BillingMode = mode
 	wallet.LastBilledAt = now
 	wallet.UpdatedAt = now
-	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
-		return nil, false, err
-	}
-	if err := ws.walletTx(resellerID, amount, balance, kind, orderID, 0, 0, now, detail); err != nil {
+	if err := ws.saveWalletWithTx(&prev, wallet, amount, kind, orderID, 0, 0, now, detail); err != nil {
 		return nil, false, err
 	}
 	if !(mode == database.BillingTrial && wallet.TrialEndsAt > now) {
-		ws.setWalletSuspended(wallet, false, now)
+		if err := ws.setWalletSuspended(wallet, false, now); err != nil {
+			return nil, false, err
+		}
 	}
 	w, err := ws.db.GetResellerWallet(resellerID)
-	return w, true, err
+	if err != nil {
+		return nil, false, err
+	}
+	// Wallet charge webhook for the main money movements.
+	ws.emitPublicEvent("wallet.charged", map[string]any{
+		"reseller_id": resellerID, "amount_toman": amountToman,
+		"balance_micro": w.BalanceMicro, "kind": kind, "order_id": orderID,
+	})
+	return w, true, nil
 }
 
 // debitResellerWallet debits a panel wallet; never goes negative.
 func (ws *WebServer) debitResellerWallet(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, error) {
+	paygMu.Lock()
+	defer paygMu.Unlock()
 	if kind == "" {
 		kind = "manual"
 	}
-	amount := amountToman * paygMicro
+	amount, err := paygAmountMicro(amountToman)
+	if err != nil {
+		return nil, false, err
+	}
 	if amount <= 0 {
 		w, err := ws.db.GetResellerWallet(resellerID)
 		return w, false, err
 	}
-	wallet, err := ws.billResellerWallet(resellerID, now)
+	wallet, err := ws.billResellerWalletLocked(resellerID, now)
 	if err != nil {
 		return nil, false, err
 	}
@@ -445,6 +556,11 @@ func (ws *WebServer) debitResellerWallet(resellerID string, amountToman int64, k
 		if _, seen, err := ws.db.WalletTxByOrder(orderID, kind); err != nil {
 			return nil, false, err
 		} else if seen {
+			if wallet.BalanceMicro == 0 && wallet.BillingMode == database.BillingPayg {
+				if err := ws.setWalletSuspended(wallet, true, now); err != nil {
+					return nil, false, err
+				}
+			}
 			return wallet, false, nil
 		}
 	}
@@ -452,16 +568,16 @@ func (ws *WebServer) debitResellerWallet(resellerID string, amountToman int64, k
 	if balance < 0 {
 		return wallet, false, fmt.Errorf("موجودی کیف پول پنل برای کسر کافی نیست")
 	}
+	prev := *wallet
 	wallet.BalanceMicro = balance
 	wallet.UpdatedAt = now
-	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
-		return nil, false, err
-	}
-	if err := ws.walletTx(resellerID, -amount, balance, kind, orderID, 0, 0, now, detail); err != nil {
+	if err := ws.saveWalletWithTx(&prev, wallet, -amount, kind, orderID, 0, 0, now, detail); err != nil {
 		return nil, false, err
 	}
 	if balance == 0 && wallet.BillingMode == database.BillingPayg {
-		ws.setWalletSuspended(wallet, true, now)
+		if err := ws.setWalletSuspended(wallet, true, now); err != nil {
+			return nil, false, err
+		}
 	}
 	w, err := ws.db.GetResellerWallet(resellerID)
 	return w, true, err

@@ -61,6 +61,8 @@ export default function UpdateBanner() {
   const apply = useMutation({
     mutationFn: (version: string) => post('/api/update/apply', { version, current_password: password, code }),
     onSuccess: () => {
+      setPassword('')
+      setCode('')
       setOpen(false)
       setBusy(true)
       waitForRestart(() => {
@@ -98,7 +100,13 @@ export default function UpdateBanner() {
               size="small"
               disabled={busy || st.in_progress}
               title={st.can_apply ? undefined : st.blocked_reason}
-              onClick={() => (st.can_apply ? setOpen(true) : void message.error(st.blocked_reason ?? ''))}
+              onClick={() => {
+                if (st.can_apply) {
+                  setPassword('')
+                  setCode('')
+                  setOpen(true)
+                } else void message.error(st.blocked_reason ?? '')
+              }}
             >
               {t('update.now')}
             </Button>
@@ -125,8 +133,17 @@ export default function UpdateBanner() {
         okText={t('update.now')}
         cancelText={t('common.cancel')}
         confirmLoading={apply.isPending}
-        okButtonProps={{ disabled: !password }}
-        onCancel={() => setOpen(false)}
+        closable={!apply.isPending}
+        maskClosable={!apply.isPending}
+        keyboard={!apply.isPending}
+        cancelButtonProps={{ disabled: apply.isPending }}
+        okButtonProps={{ disabled: !password || apply.isPending }}
+        onCancel={() => {
+          if (apply.isPending) return
+          setPassword('')
+          setCode('')
+          setOpen(false)
+        }}
         onOk={() => apply.mutate(st.latest)}
       >
         <p>{t('update.confirmBody')}</p>

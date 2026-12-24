@@ -1,9 +1,10 @@
 import { App, Button, Card, Collapse, Input, InputNumber, Space, Switch, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, getToken, post, request } from '../../../api/client'
-import { errText } from '../../../lib/panel'
+import { errText, useSeedOnStoredChange } from '../../../lib/panel'
+import { LoadError } from '../../../components/ui'
 
 // Encrypted backup + Telegram backup bot (Settings > Backup).
 export default function BackupSection() {
@@ -35,12 +36,21 @@ export default function BackupSection() {
   const [bbRecipient, setBbRecipient] = useState('')
   const [bbInterval, setBbInterval] = useState(24)
   const [bbPass, setBbPass] = useState('')
-  useEffect(() => {
-    if (backupBot.data) {
-      setBbRecipient(backupBot.data.recipient_override ?? '')
-      setBbInterval(backupBot.data.interval_hours ?? 24)
-    }
-  }, [backupBot.data])
+  useSeedOnStoredChange(
+    backupBot.data
+      ? { recipient: backupBot.data.recipient_override ?? '', interval: backupBot.data.interval_hours ?? 24 }
+      : {},
+    (key, value) => (key === 'recipient' ? setBbRecipient(value) : setBbInterval(value)),
+  )
+  const [exportBusy, setExportBusy] = useState(false)
+  const sendNow = useMutation({
+    mutationFn: () => post('/api/settings/backup-bot/send', {}),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ['backup-bot'] })
+      void message.success(L('Done', 'انجام شد'))
+    },
+    onError: (e) => void message.error(errText(e, 'Failed')),
+  })
   const backupAct = useMutation({
     mutationFn: async (fn: () => Promise<unknown>) => fn(),
     onSuccess: async () => {
@@ -51,21 +61,30 @@ export default function BackupSection() {
   })
 
   const exportBackup = async () => {
-    const res = await fetch(api('/api/settings/backup/export'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
-      body: JSON.stringify({ passphrase: backupPass }),
-    })
-    if (!res.ok) {
-      void message.error((await res.json().catch(() => ({})))?.error ?? 'Failed')
-      return
+    if (exportBusy) return
+    setExportBusy(true)
+    try {
+      const res = await fetch(api('/api/settings/backup/export'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
+        body: JSON.stringify({ passphrase: backupPass }),
+      })
+      if (!res.ok) {
+        void message.error((await res.json().catch(() => ({})))?.error ?? L('Backup download failed', 'دانلود بکاپ انجام نشد'))
+        return
+      }
+      const blob = await res.blob()
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(blob)
+      a.download = 'rmd-panel-backup.enc'
+      a.click()
+      URL.revokeObjectURL(a.href)
+      setBackupPass('')
+    } catch (e) {
+      void message.error(errText(e, L('Backup download failed', 'دانلود بکاپ انجام نشد')))
+    } finally {
+      setExportBusy(false)
     }
-    const blob = await res.blob()
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
-    a.download = 'rmd-panel-backup.enc'
-    a.click()
-    URL.revokeObjectURL(a.href)
   }
   const restoreFileInput = useRef<HTMLInputElement>(null)
   const clearRestoreInputs = () => {
@@ -121,8 +140,8 @@ export default function BackupSection() {
           {field(
             L('Backup passphrase (min 10 chars)', 'رمز بکاپ (حداقل ۱۰ نویسه)'),
             <Space.Compact style={{ width: '100%' }}>
-              <Input.Password value={backupPass} onChange={(e) => setBackupPass(e.target.value)} />
-              <Button onClick={() => void exportBackup()}>{L('Download backup', 'دانلود بکاپ')}</Button>
+              <Input.Password value={backupPass} disabled={exportBusy} onChange={(e) => setBackupPass(e.target.value)} />
+              <Button loading={exportBusy} disabled={exportBusy} onClick={() => void exportBackup()}>{L('Download backup', 'دانلود بکاپ')}</Button>
             </Space.Compact>,
           )}
           {field(
@@ -150,6 +169,10 @@ export default function BackupSection() {
       </Card>
 
       <Card title={L('Backup bot (Telegram)', 'ربات بکاپ (تلگرام)')} loading={backupBot.isLoading}>
+        {backupBot.error && !backupBot.data && (
+          <LoadError error={backupBot.error} onRetry={() => void backupBot.refetch()} />
+        )}
+        <fieldset disabled={!backupBot.data} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         <div style={{ maxWidth: 520, display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <Switch
@@ -158,8 +181,8 @@ export default function BackupSection() {
                 backupAct.mutate(() =>
                   post('/api/settings/backup-bot', {
                     enabled,
-                    recipient: backupBot.data?.recipient_override ?? '',
-                    interval_hours: backupBot.data?.interval_hours ?? 24,
+                    recipient: bbRecipient,
+                    interval_hours: bbInterval,
                   }),
                 )
               }
@@ -225,24 +248,28 @@ export default function BackupSection() {
               type="primary"
               loading={backupAct.isPending}
               onClick={() =>
-                backupAct.mutate(() =>
-                  post('/api/settings/backup-bot', {
+                backupAct.mutate(async () => {
+                  const r = await post('/api/settings/backup-bot', {
                     enabled: backupBot.data?.enabled ?? false,
                     token: bbToken,
                     recipient: bbRecipient,
                     interval_hours: bbInterval,
                     passphrase: bbPass,
-                  }),
-                )
+                  })
+                  setBbToken('')
+                  setBbPass('')
+                  return r
+                })
               }
             >
               {L('Save backup bot', 'ذخیره ربات بکاپ')}
             </Button>
-            <Button onClick={() => backupAct.mutate(() => post('/api/settings/backup-bot/send', {}))}>
+            <Button loading={sendNow.isPending} disabled={sendNow.isPending} onClick={() => { if (!sendNow.isPending) sendNow.mutate() }}>
               {L('Send backup now', 'ارسال بکاپ الان')}
             </Button>
           </Space>
         </div>
+        </fieldset>
       </Card>
     </Space>
   )

@@ -225,7 +225,7 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 	case http.MethodPost:
 		ws.pubIdempotent(w, r, ident, func(w http.ResponseWriter) {
 			var in struct {
-				Action  string `json:"action"` // credit|debit (default credit)
+				Action  string `json:"action"` // credit|debit (required)
 				Amount  int64  `json:"amount"` // Toman
 				Kind    string `json:"kind"`
 				OrderID string `json:"order_id"`
@@ -236,6 +236,10 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 			}
 			if in.Amount <= 0 {
 				pubErr(w, http.StatusBadRequest, "invalid_request", "amount must be positive (Toman)")
+				return
+			}
+			if in.Action != "credit" && in.Action != "debit" {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "action must be credit or debit")
 				return
 			}
 			var wallet *database.ResellerWallet
@@ -279,8 +283,14 @@ func (ws *WebServer) pubWallet(w http.ResponseWriter, r *http.Request, ident *pu
 		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
 		return
 	}
-	if len(parts) >= 2 && parts[1] == "adjust" && r.Method == http.MethodPost {
+	if len(parts) == 2 && parts[1] == "adjust" && r.Method == http.MethodPost {
 		ws.pubWalletAdjust(w, r, ident, 0)
+		return
+	}
+	if len(parts) >= 2 && parts[1] == "adjust" {
+		// /wallet/adjust/<anything> is not the adjust route (and
+		// "adjust" is not a telegram id either).
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
 		return
 	}
 	if len(parts) < 2 {
@@ -341,12 +351,20 @@ func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ide
 		if !pubDecode(w, r, &in) {
 			return
 		}
+		if in.Action != "" && in.Action != "credit" && in.Action != "debit" {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "action must be credit or debit")
+			return
+		}
 		userID := pathUserID
 		if userID == 0 {
 			userID = in.UserID
 		}
 		delta := in.Delta
 		if delta == 0 && in.Amount != 0 {
+			if in.Action == "" {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "action must be credit or debit")
+				return
+			}
 			delta = in.Amount
 			if in.Action == "debit" {
 				delta = -in.Amount

@@ -199,6 +199,11 @@ func roleAllowed(role, method, path string) bool {
 	switch role {
 	case roleAdmin, "":
 		return true
+	case roleReseller:
+		// A reseller session reaches only its own scoped routes
+		// (gated separately); on the dashboard matrix the one
+		// thing it must always be able to do is log out.
+		return path == "/api/auth/logout"
 	case roleViewer:
 		if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
 			return !secretReadPath(path)

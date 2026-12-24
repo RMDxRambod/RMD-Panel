@@ -98,5 +98,5 @@ test('node actions are per-row busy-guarded against double submit', () => {
   assert.match(src, /const busyRef = useRef<Set<string>>/)
   assert.match(src, /if \(busyRef\.current\.has\(key\)\) return false/)
   assert.ok(src.split('rowBusy(g.id)').length - 1 >= 10)
-  assert.match(src, /loading=\{rowBusy\(g\.id\)\} disabled=\{rowBusy\(g\.id\)\}/)
+  assert.match(src, /loading=\{rowBusy\(g\.id\)\} disabled=\{readOnly \|\| rowBusy\(g\.id\)\}/)
 })

@@ -1,7 +1,8 @@
-import { Typography } from 'antd'
+import { Alert, Button, Typography } from 'antd'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { ClientRow } from '../api/types'
+import { errText } from '../lib/panel'
 import { statusOf } from '../pages/clients/helpers'
 
 // One page header everywhere: 20px title, one muted subtitle line, and at
@@ -29,4 +30,21 @@ export function StatusPill({ c }: { c: ClientRow }) {
   const { t } = useTranslation()
   const s = statusOf(c)
   return <span className={`rmd-status rmd-status-${s}`}>{t(`clients.${s}`)}</span>
+}
+
+// Load failure with retry — never render an empty/zero page instead.
+export function LoadError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  const { t } = useTranslation()
+  return (
+    <Alert
+      type="error"
+      showIcon
+      title={errText(error, t('shared.failed'))}
+      action={
+        <Button size="small" onClick={onRetry}>
+          {t('common.retry')}
+        </Button>
+      }
+    />
+  )
 }

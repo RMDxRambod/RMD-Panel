@@ -2,6 +2,7 @@ import { Alert, Input, Modal, Space } from 'antd'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useConfig } from '../lib/panel'
+import { LoadError } from './ui'
 
 export interface Reauth {
   current_password: string
@@ -23,7 +24,7 @@ export default function ReauthModal({
   onSubmit: (r: Reauth) => Promise<void>
 }) {
   const { t } = useTranslation()
-  const { data } = useConfig()
+  const { data, error, refetch } = useConfig()
   const [password, setPassword] = useState('')
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
@@ -57,13 +58,21 @@ export default function ReauthModal({
       title={title}
       okText={okText}
       cancelText={t('common.cancel')}
-      okButtonProps={{ danger, disabled: (!noPassword && !password) || (totp && code.trim().length < 6) }}
+      okButtonProps={{
+        danger,
+        disabled: busy || !data || (!noPassword && !password) || (totp && code.trim().length < 6),
+      }}
       confirmLoading={busy}
-      onCancel={onCancel}
+      closable={!busy}
+      maskClosable={!busy}
+      keyboard={!busy}
+      cancelButtonProps={{ disabled: busy }}
+      onCancel={() => { if (!busy) onCancel() }}
       onOk={() => void submit()}
       destroyOnHidden
     >
       <Space orientation="vertical" style={{ width: '100%' }}>
+        {error && !data && <LoadError error={error} onRetry={() => void refetch()} />}
         {body && <div>{body}</div>}
         {!noPassword && <Input.Password autoFocus autoComplete="current-password" placeholder={t('shared.currentPassword')} value={password} onChange={(e) => setPassword(e.target.value)} onPressEnter={() => void submit()} />}
         {totp && <Input placeholder={t('shared.totpCode')} inputMode="numeric" autoComplete="one-time-code" maxLength={6} dir="ltr" value={code} onChange={(e) => setCode(e.target.value)} onPressEnter={() => void submit()} />}

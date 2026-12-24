@@ -194,8 +194,16 @@ func (ws *WebServer) handleAuth2FAEnable(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// A validated code is spent before it can be replayed on any
+	// other gated endpoint (login included) in its validity window.
+	code := strings.TrimSpace(body.Get("code"))
+	if pending := ws.authSettings.GetPendingSecret(); pending != "" &&
+		auth.ValidateTOTP(pending, code) && !ws.totpReplay.spend(code) {
+		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+		return
+	}
 	confirmed, err := ws.authSettings.ConfirmTOTP(
-		strings.TrimSpace(body.Get("code")),
+		code,
 		time.Now().UTC().Format(time.RFC3339),
 		auth.ValidateTOTP,
 		func(a *database.AuthSettings) error { return ws.db.SetSetting("auth", a) },
@@ -236,7 +244,8 @@ func (ws *WebServer) handleAuth2FADisable(w http.ResponseWriter, r *http.Request
 	}
 	if ws.authSettings.TOTPEnabledNow() {
 		code := strings.TrimSpace(body.Get("code"))
-		if code == "" || !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) {
+		if code == "" || !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) ||
+			!ws.totpReplay.spend(code) {
 			httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}

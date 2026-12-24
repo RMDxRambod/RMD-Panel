@@ -199,7 +199,7 @@ func (rt *salesBotRuntime) extraDiscountPercent(userID int64) int {
 
 var (
 	antispamMu   sync.Mutex
-	antispamHits = map[int64][]int64{}
+	antispamHits = map[string][]int64{}
 )
 
 func (rt *salesBotRuntime) antispamBlocked(userID int64) bool {
@@ -211,14 +211,33 @@ func (rt *salesBotRuntime) antispamBlocked(userID int64) bool {
 	antispamMu.Lock()
 	defer antispamMu.Unlock()
 	cut := now - int64(shop.AntispamWin)
-	hits := antispamHits[userID][:0]
-	for _, t := range antispamHits[userID] {
+	// Prune stale keys so the map cannot grow without bound.
+	if len(antispamHits) > 512 {
+		for k, ts := range antispamHits {
+			alive := ts[:0]
+			for _, t := range ts {
+				if t > cut {
+					alive = append(alive, t)
+				}
+			}
+			if len(alive) == 0 {
+				delete(antispamHits, k)
+			} else {
+				antispamHits[k] = alive
+			}
+		}
+	}
+	// Scope+user: the same Telegram user in the master bot and a
+	// reseller bot has independent budgets.
+	key := rt.ws.salesScope + "|" + strconv.FormatInt(userID, 10)
+	var hits []int64
+	for _, t := range antispamHits[key] {
 		if t > cut {
 			hits = append(hits, t)
 		}
 	}
 	hits = append(hits, now)
-	antispamHits[userID] = hits
+	antispamHits[key] = hits
 	return len(hits) > shop.AntispamMax
 }
 
@@ -278,11 +297,21 @@ func (rt *salesBotRuntime) broadcastAudience(audience string) []*salesBotUser {
 		if err != nil {
 			return out
 		}
+		seen := map[int64]bool{}
 		for _, r := range resellers {
-			id, err := strconv.ParseInt(strings.TrimSpace(r.BotAdminTelegramID), 10, 64)
-			if err != nil || id == 0 {
+			if !r.Enabled {
 				continue
 			}
+			// Owner identity first, bot admin as fallback.
+			raw := strings.TrimSpace(r.TelegramUserID)
+			if raw == "" {
+				raw = strings.TrimSpace(r.BotAdminTelegramID)
+			}
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id == 0 || seen[id] || rt.isBlocked(id) {
+				continue
+			}
+			seen[id] = true
 			out = append(out, &salesBotUser{ID: id, Lang: "fa"})
 		}
 		return out
@@ -296,7 +325,12 @@ func (rt *salesBotRuntime) doBroadcastAudience(audience, body string) int {
 		return rt.doBroadcast(body)
 	}
 	sent := 0
+	seen := map[int64]bool{}
 	for _, u := range rt.broadcastAudience(audience) {
+		if u == nil || u.ID == 0 || seen[u.ID] || rt.isBlocked(u.ID) {
+			continue
+		}
+		seen[u.ID] = true
 		template := rt.cfg.BroadcastEN
 		if rt.langOf(u.ID) == "fa" || u.Lang == "fa" {
 			template = rt.cfg.BroadcastFA
@@ -367,15 +401,25 @@ func (rt *salesBotRuntime) runDueShopJobs() {
 	for i := range shop.Scheduled {
 		item := &shop.Scheduled[i]
 		if item.SentAt == 0 && item.SendAt <= rt.now {
-			item.SentCount = rt.doBroadcastAudience(item.Audience, item.Text)
-			item.SentAt = rt.now
+			sent := rt.doBroadcastAudience(item.Audience, item.Text)
+			item.SentCount = sent
+			if sent > 0 {
+				// Timestamp only after a real delivery.
+				item.SentAt = rt.now
+			} else {
+				item.SendAt = rt.now + 3600 // retry later, not sent
+			}
 			changed = true
 		}
 	}
 	if shop.CardReviewMode == "auto" && shop.CardAutoMinutes > 0 {
 		for _, o := range rt.state.Orders {
+			receiptAt := o.UpdatedAt
+			if receiptAt == 0 {
+				receiptAt = o.CreatedAt
+			}
 			if o.Status == "pending" && (o.PayMethod == "card" || o.PayMethod == "wallet_card") &&
-				rt.now-o.CreatedAt >= int64(shop.CardAutoMinutes)*60 {
+				rt.now-receiptAt >= int64(shop.CardAutoMinutes)*60 {
 				rt.panelAdmin = true
 				cb := &tgCallback{ID: "auto", From: &tgUser{ID: rt.managerChatID()}}
 				rt.decideOrder(rt.managerChatID(), cb, "order:approve:"+o.ID)
@@ -541,12 +585,21 @@ func (rt *salesBotRuntime) showEducationItem(chatID int64, lang string, idx int)
 // report-group copy. Runs once per approval (settle is idempotent
 // via the approved status check in settlePaidOrder).
 func (rt *salesBotRuntime) afterOrderApproved(order *salesBotOrder) {
+	if order.ApprovedHooksDone {
+		return // cashback/trust/report exactly once per order
+	}
+	order.ApprovedHooksDone = true
 	rt.ws.emitPublicEvent("order.paid", orderView(order))
 	shop := rt.shop()
-	if shop.CardCashbackPercent > 0 && (order.PayMethod == "card" || order.PayMethod == "wallet_card") && order.Price > 0 {
-		back := order.Price * int64(shop.CardCashbackPercent) / 100
-		if back > 0 {
-			rt.walletMove(order.TelegramUserID, back, "cashback", order.ID)
+	// Cashback is on the external (card-paid) share only, never on
+	// the wallet share, and never on a wallet/panel charge itself.
+	if shop.CardCashbackPercent > 0 && (order.PayMethod == "card" || order.PayMethod == "wallet_card") &&
+		order.Kind != "topup" && order.Kind != "panel_wallet" {
+		if external := orderExternalDue(order); external > 0 {
+			back := external * int64(shop.CardCashbackPercent) / 100
+			if back > 0 {
+				rt.walletMove(order.TelegramUserID, back, "cashback", order.ID)
+			}
 		}
 	}
 	rt.postTrustPurchase(order)

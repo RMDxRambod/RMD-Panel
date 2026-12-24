@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"whiteprivatedns/internal/database"
 )
 
 // The effective-URL layer (v2.1 plan §3.2).
@@ -191,6 +193,88 @@ func (ws *WebServer) subscriptionLink(token string) string {
 		return ""
 	}
 	return origin + "/sub/" + token
+}
+
+// resellerSubDomain returns the reseller's own subscription domain
+// for a client, or "" when unset/invalid. Links for a reseller's
+// buyer must carry this domain, never the master's.
+func (ws *WebServer) resellerSubDomain(client *database.Client) string {
+	if client == nil || client.OwnerResellerID == "" || ws.db == nil {
+		return ""
+	}
+	reseller, err := ws.db.GetReseller(client.OwnerResellerID)
+	if err != nil || reseller == nil {
+		return ""
+	}
+	host := realHost(strings.ToLower(strings.TrimSpace(reseller.SubDomain)))
+	if host == "" || isIPLiteral(host) || !strings.Contains(host, ".") {
+		return ""
+	}
+	return host
+}
+
+// subscriptionOriginForClient is subscriptionOrigin with the
+// reseller's SubDomain substituted when configured.
+func (ws *WebServer) subscriptionOriginForClient(client *database.Client) string {
+	host := ws.resellerSubDomain(client)
+	if host == "" {
+		return ws.subscriptionOrigin()
+	}
+	scheme := "https"
+	port := 0
+	if ws.subSettings != nil {
+		port = ws.subSettings.GetPort()
+	}
+	if port == 0 && ws.settings != nil {
+		port = ws.settings.WebPort
+	}
+	if port <= 0 || port == 443 {
+		return scheme + "://" + host
+	}
+	return scheme + "://" + host + ":" + strconv.Itoa(port)
+}
+
+func (ws *WebServer) subscriptionLinkForClient(client *database.Client) string {
+	if client == nil || client.Token == "" {
+		return ""
+	}
+	origin := ws.subscriptionOriginForClient(client)
+	if origin == "" {
+		return ""
+	}
+	return origin + "/sub/" + client.Token
+}
+
+func (ws *WebServer) registerLinkForClient(client *database.Client) string {
+	if client == nil || client.Token == "" {
+		return ""
+	}
+	origin := ws.subscriptionOriginForClient(client)
+	if origin == "" {
+		return ""
+	}
+	return origin + "/ip/" + client.Token
+}
+
+// dohURLForClient is dohURL on the reseller's SubDomain when set.
+func (ws *WebServer) dohURLForClient(client *database.Client) string {
+	host := ws.resellerSubDomain(client)
+	if host == "" {
+		return ws.dohURL()
+	}
+	ws.dnsMu.RLock()
+	port := 0
+	if ws.dnsCfg != nil {
+		port = ws.dnsCfg.DoHPort
+	}
+	ws.dnsMu.RUnlock()
+	if port == 0 {
+		port = 8443
+	}
+	if port == 443 {
+		return "https://" + host + "/dns-query"
+	}
+	return "https://" + host + ":" + strconv.Itoa(port) + "/dns-query"
 }
 
 // dashLoginURL returns the hidden login address as a display string, for the

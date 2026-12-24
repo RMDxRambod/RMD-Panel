@@ -2,7 +2,8 @@ import { Alert, App, Button, Card, Input, Popconfirm, Space, Table, Tag, Typogra
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { post, request } from '../../api/client'
+import { ApiError, post, request } from '../../api/client'
+import { LoadError } from '../../components/ui'
 import type { DiagReport, Stats } from '../../api/types'
 import { copyText, errText } from '../../lib/panel'
 
@@ -39,8 +40,12 @@ function Upstreams() {
       setTimeout(() => void refresh(), 1500)
       setTimeout(() => void refresh(), 4000)
     },
-    // 409 = a run is already in flight; that is not a failure worth a red toast.
-    onError: (e) => void message.info(errText(e, t('settings.network.benchRunning'))),
+    // Only 409 (a run is already in flight) is informational; every
+    // other failure is a real error toast.
+    onError: (e) =>
+      e instanceof ApiError && e.status === 409
+        ? void message.info(errText(e, t('settings.network.benchRunning')))
+        : void message.error(errText(e, t('shared.failed'))),
   })
 
   const rows = stats.data?.upstreams ?? []
@@ -73,7 +78,7 @@ function Upstreams() {
             locale={{ emptyText: t('overview.noData') }}
             columns={[
               { title: t('overview.address'), dataIndex: 'address', render: (v: string) => <code dir="ltr">{v}</code> },
-              { title: t('overview.status'), dataIndex: 'healthy', render: (v: boolean | undefined) => (v === false ? <Tag color="red">{t('overview.degraded')}</Tag> : <Tag color="green">{t('overview.healthy')}</Tag>) },
+              { title: t('overview.status'), dataIndex: 'healthy', render: (v: boolean | undefined) => (v === undefined ? <Tag>—</Tag> : v === false ? <Tag color="red">{t('overview.degraded')}</Tag> : <Tag color="green">{t('overview.healthy')}</Tag>) },
               { title: 'ms', dataIndex: 'latency_ms', render: (v: number | undefined) => (typeof v === 'number' && v > 0 ? v.toFixed(1) : '—') },
               {
                 key: 'rm',
@@ -178,7 +183,9 @@ function DohTokens() {
     },
     onError: (e) => void message.error(errText(e, fa ? 'انجام نشد' : 'Failed')),
   })
+  const locked = access.isLoading || access.isError || !access.data || save.isPending
   const add = () => {
+    if (locked) return
     const v = value.trim()
     if (!v) return
     if (tokens.includes(v)) {
@@ -196,12 +203,16 @@ function DohTokens() {
             : 'These tokens protect the DoH path; each one is its own endpoint secret.'}
         </Typography.Text>
         <Space.Compact style={{ width: '100%', maxWidth: 480 }}>
-          <Input dir="ltr" value={value} onChange={(e) => setValue(e.target.value)} onPressEnter={add} placeholder="token…" />
-          <Button type="primary" loading={save.isPending} disabled={!value.trim()} onClick={add}>
+          <Input dir="ltr" value={value} disabled={locked} onChange={(e) => setValue(e.target.value)} onPressEnter={add} placeholder="token…" />
+          <Button type="primary" loading={save.isPending} disabled={locked || !value.trim()} onClick={add}>
             {fa ? 'افزودن' : 'Add'}
           </Button>
         </Space.Compact>
-        {tokens.length === 0 ? (
+        {access.error && !access.data ? (
+          <LoadError error={access.error} onRetry={() => void access.refetch()} />
+        ) : access.isLoading ? (
+          <Typography.Text type="secondary">{fa ? 'در حال بارگذاری…' : 'Loading…'}</Typography.Text>
+        ) : tokens.length === 0 ? (
           <Typography.Text type="secondary">{fa ? 'توکنی ثبت نشده است.' : 'No tokens yet.'}</Typography.Text>
         ) : (
           tokens.map((tok) => (
@@ -215,8 +226,8 @@ function DohTokens() {
               <Button
                 size="small"
                 onClick={async () => {
-                  await copyText(tok)
-                  void message.success(fa ? 'کپی شد' : 'Copied')
+                  if (await copyText(tok)) void message.success(fa ? 'کپی شد' : 'Copied')
+                  else void message.error(fa ? 'کپی نشد' : 'Copy failed')
                 }}
               >
                 {fa ? 'کپی' : 'Copy'}
@@ -224,11 +235,12 @@ function DohTokens() {
               <Popconfirm
                 title={fa ? 'این توکن حذف شود؟' : 'Remove this token?'}
                 okText={fa ? 'حذف' : 'Remove'}
-                okButtonProps={{ danger: true }}
                 cancelText={fa ? 'انصراف' : 'Cancel'}
-                onConfirm={() => save.mutate(tokens.filter((x) => x !== tok))}
+                disabled={locked}
+                okButtonProps={{ danger: true, loading: save.isPending, disabled: locked }}
+                onConfirm={() => { if (!locked) save.mutate(tokens.filter((x) => x !== tok)) }}
               >
-                <Button size="small" danger>
+                <Button size="small" danger loading={save.isPending} disabled={locked}>
                   {fa ? 'حذف' : 'Remove'}
                 </Button>
               </Popconfirm>

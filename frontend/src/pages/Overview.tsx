@@ -8,8 +8,8 @@ import { request } from '../api/client'
 import type { ClientsResponse, Stats } from '../api/types'
 import { useQueryStream } from '../hooks/useQueryStream'
 import { initialQps, qpsFailure, qpsPollDelay, qpsSample, recentQueries, telemetryLabel, type QpsState } from '../lib/qps'
-import { PageHeader, StatusPill } from '../components/ui'
-import { profileLabel, useMe, useSalesBot } from '../lib/panel'
+import { LoadError, PageHeader, StatusPill } from '../components/ui'
+import { profileLabel, useRole, useSalesBot } from '../lib/panel'
 import { expiryDate, formatBytes, lastSeenDate, statusOf } from './clients/helpers'
 
 // Clean dashboard: four stat cards and the recent users table.
@@ -130,8 +130,7 @@ function RecentQueriesCard({ fa }: { fa: boolean }) {
 export default function Overview() {
   const { t, i18n } = useTranslation()
   const nav = useNavigate()
-  const { data: me } = useMe()
-  const isAdmin = !me || me.role === 'admin'
+  const { isAdmin, readOnly } = useRole()
   const bot = useSalesBot(isAdmin)
   const mobile = !Grid.useBreakpoint().md
   const clients = useQuery({
@@ -154,26 +153,28 @@ export default function Overview() {
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <PageHeader title={t('overview.dashTitle')} subtitle={t('overview.dashSubtitle')} />
+      {clients.error && !clients.data && <LoadError error={clients.error} onRetry={() => void clients.refetch()} />}
+      {isAdmin && bot.error && !bot.data && <LoadError error={bot.error} onRetry={() => void bot.refetch()} />}
 
       <Row gutter={[16, 16]}>
         <Col xs={12} xl={6}>
           <StatCard
             title={t('overview.users')}
-            value={String(userCount)}
+            value={clients.data ? String(userCount) : '—'}
             loading={clients.isLoading}
-            sub={t('overview.activeUsers', { n: activeCount })}
+            sub={clients.data ? t('overview.activeUsers', { n: activeCount }) : '—'}
           />
         </Col>
         <Col xs={12} xl={6}>
           <StatCard
             title={t('overview.activeUsersTitle')}
-            value={String(activeCount)}
+            value={clients.data ? String(activeCount) : '—'}
             loading={clients.isLoading}
-            sub={expiredCount > 0 ? t('overview.expiredUsers', { n: expiredCount }) : t('overview.users')}
+            sub={!clients.data ? '—' : expiredCount > 0 ? t('overview.expiredUsers', { n: expiredCount }) : t('overview.users')}
           />
         </Col>
         <Col xs={12} xl={6}>
-          <StatCard title={t('overview.totalUsage')} value={formatBytes(totalUsed)} loading={clients.isLoading} sub={t('overview.users')} />
+          <StatCard title={t('overview.totalUsage')} value={clients.data ? formatBytes(totalUsed) : '—'} loading={clients.isLoading} sub={t('overview.users')} />
         </Col>
         <Col xs={12} xl={6}>
           <StatCard
@@ -213,11 +214,15 @@ export default function Overview() {
         loading={clients.isLoading}
         styles={{ body: { padding: recent.length ? '4px 6px 8px' : undefined } }}
       >
-        {recent.length === 0 ? (
+        {!clients.data ? (
+          <Empty description="—" />
+        ) : recent.length === 0 ? (
           <Empty description={t('overview.noUsersYet')}>
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => nav('/clients?new=1')}>
-              {t('overview.createUser')}
-            </Button>
+            {!readOnly && (
+              <Button type="primary" icon={<PlusOutlined />} onClick={() => nav('/clients?new=1')}>
+                {t('overview.createUser')}
+              </Button>
+            )}
           </Empty>
         ) : (
           <Table

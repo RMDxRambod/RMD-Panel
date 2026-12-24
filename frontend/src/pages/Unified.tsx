@@ -6,6 +6,8 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
+import { LoadError } from '../components/ui'
+import { useRole, useSeedOnStoredChange } from '../lib/panel'
 
 // Master pages: resellers (multi-tenant panels + PAYG wallet) and
 // nodes (gateways joined outbound-only + logical nodes), mirroring
@@ -128,7 +130,33 @@ const fmtBytes = (n?: number) => {
   return `${v.toFixed(1)} ${units[i]}`
 }
 
+// Controlled ACME inputs, seeded once when the row is opened (mount);
+// heartbeat refetches never wipe what is being typed.
+function NodeAcmeForm({ g, f, busy, readOnly, onSubmit }: { g: GatewayRow; f: boolean; busy: boolean; readOnly: boolean; onSubmit: (domain: string, email: string) => void }) {
+  const [domain, setDomain] = useState(g.acme_domain ?? '')
+  const [email, setEmail] = useState(g.acme_email ?? '')
+  useEffect(() => {
+    setDomain(g.acme_domain ?? '')
+    setEmail(g.acme_email ?? '')
+    // Seed on open (per gateway) only, not on every heartbeat refetch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [g.id])
+  return (
+    <Space wrap>
+      <Input dir="ltr" placeholder="dns.example.com" value={domain} disabled={readOnly}
+        onChange={(e) => setDomain(e.target.value)} style={{ width: '100%', maxWidth: 220 }} />
+      <Input dir="ltr" placeholder="email (optional)" value={email} disabled={readOnly}
+        onChange={(e) => setEmail(e.target.value)} style={{ width: '100%', maxWidth: 200 }} />
+      <Button size="small" loading={busy} disabled={readOnly || busy} onClick={() => onSubmit(domain.trim(), email.trim())}>
+        {L(f, 'صدور/تمدید گواهی روی نود', 'Issue/renew cert on node')}
+      </Button>
+      {g.acme_status && <Tag>{g.acme_status}</Tag>}
+    </Space>
+  )
+}
+
 export function Servers() {
+  const { readOnly } = useRole()
   const { i18n } = useTranslation()
   const f = fa(i18n.language)
   const { message } = App.useApp()
@@ -158,7 +186,7 @@ export function Servers() {
   const create = useMutation({
     mutationFn: (values: Record<string, unknown>) =>
       post<{ join_code: string }>('/api/nodes/gateways', values),
-    onSuccess: (out) => { setCreateOpen(false); setJoinCode(out.join_code); invalidate() },
+    onSuccess: (out) => { form.resetFields(); setCreateOpen(false); setJoinCode(out.join_code); invalidate() },
     onError: (e: Error) => message.error(e.message),
   })
   const removeGateway = useMutation({
@@ -169,7 +197,7 @@ export function Servers() {
   const createNode = useMutation({
     mutationFn: (values: Record<string, unknown>) =>
       post('/api/nodes/logical', { ...values, gateway_id: nodeFor?.id }),
-    onSuccess: () => { setNodeFor(null); invalidate() },
+    onSuccess: () => { nodeForm.resetFields(); setNodeFor(null); invalidate() },
     onError: (e: Error) => message.error(e.message),
   })
   const removeNode = useMutation({
@@ -225,7 +253,7 @@ export function Servers() {
       title={L(f, 'کلید اتصال این نود چرخش بخورد؟ نود در heartbeat بعدی کلید تازه را می‌گیرد و کلید قبلی از کار می‌افتد.', 'Rotate this node credential? The node picks up the new key on its next heartbeat and the old key stops working.')}
       okText={L(f, 'بله، بچرخان', 'Yes, rotate')} cancelText={L(f, 'انصراف', 'Cancel')}
       onConfirm={() => void gatewayAction(g, 'rotate-credential')}>
-      <Button size="small" loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'چرخش کلید', 'Rotate key')}</Button>
+      <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>{L(f, 'چرخش کلید', 'Rotate key')}</Button>
     </Popconfirm>
   )
 
@@ -233,7 +261,7 @@ export function Servers() {
     .filter((g) => !g.is_internal && g.approval_status === 'pending_approval')
   const pendingActions = (g: GatewayRow) => (
     <Space wrap>
-      <Button type="primary" size="large" loading={rowBusy(g.id)} disabled={rowBusy(g.id)}
+      <Button type="primary" size="large" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}
         onClick={() => void gatewayAction(g, 'approve')}>
         {L(f, '✅ تأیید این نود', '✅ Approve this node')}
       </Button>
@@ -242,7 +270,7 @@ export function Servers() {
         okText={L(f, 'رد کن', 'Reject')} cancelText={L(f, 'انصراف', 'Cancel')}
         okButtonProps={{ danger: true }}
         onConfirm={() => void gatewayAction(g, 'reject')}>
-        <Button danger size="large" loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'رد', 'Reject')}</Button>
+        <Button danger size="large" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>{L(f, 'رد', 'Reject')}</Button>
       </Popconfirm>
       {deleteAction(g)}
     </Space>
@@ -253,7 +281,7 @@ export function Servers() {
       okText={L(f, 'بله، حذف کن', 'Yes, delete')} cancelText={L(f, 'انصراف', 'Cancel')}
       okButtonProps={{ danger: true }}
       onConfirm={() => void withBusy(g.id, () => removeGateway.mutateAsync(g.id))}>
-      <Button danger size="large" loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, '🗑 حذف نود', '🗑 Delete node')}</Button>
+      <Button danger size="large" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>{L(f, '🗑 حذف نود', '🗑 Delete node')}</Button>
     </Popconfirm>
   )
 
@@ -270,13 +298,14 @@ export function Servers() {
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <Space style={{ justifyContent: 'space-between', width: '100%' }}>
         <Typography.Title level={3} style={{ margin: 0 }}>{L(f, 'نودها', 'Nodes')}</Typography.Title>
-        <Button type="primary" onClick={() => setCreateOpen(true)}>
+        <Button type="primary" disabled={readOnly} onClick={() => { form.resetFields(); setCreateOpen(true) }}>
           {L(f, 'افزودن سرور نود', 'Add node server')}
         </Button>
       </Space>
       <Alert type="info" showIcon message={L(f,
         '«نود پیش‌فرض (داخلی پنل)» موتور DNS و رلهٔ خود همین پنل است: از اول اینجاست، قابل حذف نیست ولی می‌توانید غیرفعالش کنید تا پورت‌های 53/80/443 آزاد شوند و فقط پنل روی این سرور بماند و نود را جدا نصب کنید. نودهای جدا با کد اتصال یک‌بارمصرف وصل می‌شوند و بعد از تأیید شما کانفیگ می‌گیرند.',
         'The built-in default node is this panel\'s own DNS engine and relay: it is always here, cannot be deleted, but can be disabled to free 53/80/443 so only the panel stays on this server and a separate node owns the ports.')} />
+      {gateways.error && !gateways.data && <LoadError error={gateways.error} onRetry={() => void gateways.refetch()} />}
       {pendingGateways.map((g) => (
         <Alert key={g.id} type="warning" showIcon
           message={L(f, `نود «${g.name}» در انتظار تأیید است`, `Node “${g.name}” is awaiting approval`)}
@@ -311,7 +340,7 @@ export function Servers() {
                 {!g.is_internal && (
                   <Space direction="vertical" size={8} style={{ width: '100%' }}>
                     <Space wrap>
-                      <Button size="small" disabled={rowBusy(g.id)} onClick={() => openUpdate(g)}>
+                      <Button size="small" disabled={readOnly || rowBusy(g.id)} onClick={() => openUpdate(g)}>
                         {L(f, 'آپدیت نود', 'Update node')}
                       </Button>
                       {rotateAction(g)}
@@ -320,7 +349,7 @@ export function Servers() {
                         okText={L(f, 'بله، لغو کن', 'Yes, revoke')} cancelText={L(f, 'انصراف', 'Cancel')}
                         okButtonProps={{ danger: true }}
                         onConfirm={() => void gatewayAction(g, 'revoke-join-code')}>
-                        <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>
+                        <Button size="small" danger loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>
                           {L(f, 'لغو کد اتصال', 'Revoke join code')}
                         </Button>
                       </Popconfirm>
@@ -329,7 +358,7 @@ export function Servers() {
                         okText={L(f, 'بله، لغو کن', 'Yes, revoke')} cancelText={L(f, 'انصراف', 'Cancel')}
                         okButtonProps={{ danger: true }}
                         onConfirm={() => void gatewayAction(g, 'revoke-credential')}>
-                        <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>
+                        <Button size="small" danger loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>
                           {L(f, 'لغو کلید اتصال', 'Revoke credential')}
                         </Button>
                       </Popconfirm>
@@ -367,14 +396,15 @@ export function Servers() {
                   <>
                     <Space wrap>
                       <span>DoH:</span>
-                      <Switch size="small" checked={g.doh_enabled !== false} disabled={rowBusy(g.id)}
+                      <Switch size="small" checked={g.doh_enabled === true} disabled={readOnly || rowBusy(g.id) || g.doh_enabled === undefined}
                         onChange={(v) => void gatewayAction(g, v ? 'doh-enable' : 'doh-disable')} />
-                      <Tag color={g.doh_running ? 'green' : 'default'}>{g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      <Tag color={g.doh_running === true ? 'green' : 'default'}>{g.doh_running === undefined ? '—' : g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       <span>DoT:</span>
-                      <Switch size="small" checked={g.dot_enabled !== false} disabled={rowBusy(g.id)}
+                      <Switch size="small" checked={g.dot_enabled === true} disabled={readOnly || rowBusy(g.id) || g.dot_enabled === undefined}
                         onChange={(v) => void gatewayAction(g, v ? 'dot-enable' : 'dot-disable')} />
-                      <Tag color={g.dot_running ? 'green' : 'default'}>{g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
-                      {!g.transports_available && <Tag color="orange">{L(f, 'گواهی DoH/DoT ندارد', 'No DoH/DoT certificate')}</Tag>}
+                      <Tag color={g.dot_running === true ? 'green' : 'default'}>{g.dot_running === undefined ? '—' : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      {g.transports_available === false && <Tag color="orange">{L(f, 'گواهی DoH/DoT ندارد', 'No DoH/DoT certificate')}</Tag>}
+                      {g.transports_available === undefined && <Tag>—</Tag>}
                       {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {new Date(g.cert_not_after * 1000).toLocaleDateString()}</Typography.Text> : null}
                     </Space>
                     {g.transports_error && <Alert type="error" showIcon message={g.transports_error} />}
@@ -382,17 +412,8 @@ export function Servers() {
                       {L(f, 'تغییر DoH/DoT در heartbeat بعدی نود اعمال می‌شود (حداکثر حدود ۳۰ ثانیه وقتی نود آنلاین است). گواهی با ACME روی خود نود صادر می‌شود؛ دامنه باید به IP همان نود اشاره کند.',
                         'DoH/DoT changes apply on the node\'s next heartbeat (~30s when online). The certificate is issued by ACME on the node itself; the domain must point at that node.')}
                     </Typography.Text>
-                    <Space wrap>
-                      <Input id={`acme-domain-${g.id}`} dir="ltr" placeholder="dns.example.com" defaultValue={g.acme_domain}
-                        style={{ width: 220 }} />
-                      <Input id={`acme-email-${g.id}`} dir="ltr" placeholder="email (optional)" defaultValue={g.acme_email}
-                        style={{ width: 200 }} />
-                      <Button size="small" loading={rowBusy(g.id)} disabled={rowBusy(g.id)} onClick={() => void gatewayAction(g, 'acme-set', {
-                        acme_domain: (document.getElementById(`acme-domain-${g.id}`) as HTMLInputElement)?.value ?? '',
-                        acme_email: (document.getElementById(`acme-email-${g.id}`) as HTMLInputElement)?.value ?? '',
-                      })}>{L(f, 'صدور/تمدید گواهی روی نود', 'Issue/renew cert on node')}</Button>
-                      {g.acme_status && <Tag>{g.acme_status}</Tag>}
-                    </Space>
+                    <NodeAcmeForm key={g.id} g={g} f={f} busy={rowBusy(g.id)} readOnly={readOnly}
+                      onSubmit={(acme_domain, acme_email) => void gatewayAction(g, 'acme-set', { acme_domain, acme_email })} />
                     {(g.recent_queries?.length ?? 0) > 0 && (
                       <>
                         <Typography.Text strong>{L(f, 'لاگ زندهٔ کوئری (گزارش heartbeat نود، فقط مدیر)', 'Live query log (node heartbeat report, admin only)')}</Typography.Text>
@@ -421,16 +442,17 @@ export function Servers() {
                       {fmtBytes(n.usage_bytes)} · {n.last_client_count ?? 0} {L(f, 'کاربر', 'users')}
                     </Typography.Text>
                     {!n.is_internal && (
-                      <Popconfirm title={L(f, 'حذف این نود؟ کاربرانش هم حذف می‌شوند.', 'Delete this node? Its users are deleted too.')}
-                        okButtonProps={{ danger: true }}
+                      <Popconfirm title={L(f, `حذف نود «${n.name}»؟ کاربرانش هم حذف می‌شوند.`, `Delete node “${n.name}”? Its users are deleted too.`)}
+                        okText={L(f, 'بله، حذف کن', 'Yes, delete')} cancelText={L(f, 'انصراف', 'Cancel')}
+                        okButtonProps={{ danger: true, loading: rowBusy(`logical:${n.id}`), disabled: readOnly || rowBusy(`logical:${n.id}`) }}
                         onConfirm={() => void withBusy(`logical:${n.id}`, () => removeNode.mutateAsync(n.id))}>
-                        <Button size="small" danger loading={rowBusy(`logical:${n.id}`)} disabled={rowBusy(`logical:${n.id}`)}>{L(f, 'حذف', 'Delete')}</Button>
+                        <Button size="small" danger loading={rowBusy(`logical:${n.id}`)} disabled={readOnly || rowBusy(`logical:${n.id}`)}>{L(f, 'حذف', 'Delete')}</Button>
                       </Popconfirm>
                     )}
                   </Space>
                 ))}
                 {!g.is_internal && (
-                  <Button size="small" onClick={() => setNodeFor(g)}>{L(f, 'نود منطقی جدید', 'New logical node')}</Button>
+                  <Button size="small" disabled={readOnly} onClick={() => { nodeForm.resetFields(); setNodeFor(g) }}>{L(f, 'نود منطقی جدید', 'New logical node')}</Button>
                 )}
               </Space>
             ),
@@ -455,20 +477,20 @@ export function Servers() {
               render: (_, g) => (
                 <Space wrap>
                   {!g.is_internal && g.approval_status === 'pending_approval' && <>
-                    <Button size="small" type="primary" loading={rowBusy(g.id)} disabled={rowBusy(g.id)} onClick={() => void gatewayAction(g, 'approve')}>{L(f, 'تأیید', 'Approve')}</Button>
+                    <Button size="small" type="primary" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} onClick={() => void gatewayAction(g, 'approve')}>{L(f, 'تأیید', 'Approve')}</Button>
                     <Popconfirm
                       title={L(f, 'این نود رد شود؟ کانفیگ و سرویس کاربر نهایی تحویل نمی‌شود.', 'Reject this node? No config or end-user service will be delivered.')}
                       okText={L(f, 'رد کن', 'Reject')} cancelText={L(f, 'انصراف', 'Cancel')}
                       okButtonProps={{ danger: true }}
                       onConfirm={() => void gatewayAction(g, 'reject')}>
-                      <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'رد', 'Reject')}</Button>
+                      <Button size="small" danger loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>{L(f, 'رد', 'Reject')}</Button>
                     </Popconfirm>
                   </>}
                   {!g.is_internal && (
-                    <Button size="small" loading={rowBusy(g.id)} disabled={rowBusy(g.id)} onClick={() => void gatewayAction(g, 'join-code')}>{L(f, 'کد اتصال', 'Join code')}</Button>
+                    <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} onClick={() => void gatewayAction(g, 'join-code')}>{L(f, 'کد اتصال', 'Join code')}</Button>
                   )}
                   {!g.is_internal && rotateAction(g)}
-                  <Button size="small" loading={rowBusy(g.id)} disabled={rowBusy(g.id)} onClick={() => void gatewayAction(g, 'cache-flush')}>{L(f, 'پاک‌کردن کش', 'Flush cache')}</Button>
+                  <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} onClick={() => void gatewayAction(g, 'cache-flush')}>{L(f, 'پاک‌کردن کش', 'Flush cache')}</Button>
                   {g.is_internal && g.enabled ? (
                     <Popconfirm
                       title={L(f,
@@ -477,20 +499,21 @@ export function Servers() {
                       okText={L(f, 'بله، غیرفعال کن', 'Yes, disable')}
                       cancelText={L(f, 'انصراف', 'Cancel')}
                       onConfirm={() => void gatewayAction(g, 'disable', { confirm: true })}>
-                      <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'غیرفعال', 'Disable')}</Button>
+                      <Button size="small" danger loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>{L(f, 'غیرفعال', 'Disable')}</Button>
                     </Popconfirm>
                   ) : (
                     <Button size="small" type={g.is_internal ? 'primary' : 'default'}
-                      loading={rowBusy(g.id)} disabled={rowBusy(g.id)}
+                      loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}
                       onClick={() => void gatewayAction(g, g.enabled ? 'disable' : 'enable')}>
                       {g.enabled ? L(f, 'غیرفعال', 'Disable') : L(f, 'فعال', 'Enable')}
                     </Button>
                   )}
                   {!g.is_internal && (
-                    <Popconfirm title={L(f, 'حذف سرور نود و کاربرانش؟', 'Delete node server and its users?')}
-                      okButtonProps={{ danger: true }}
+                    <Popconfirm title={L(f, `حذف سرور نود «${g.name}» و کاربرانش؟`, `Delete node server “${g.name}” and its users?`)}
+                      okText={L(f, 'بله، حذف کن', 'Yes, delete')} cancelText={L(f, 'انصراف', 'Cancel')}
+                      okButtonProps={{ danger: true, loading: rowBusy(g.id), disabled: readOnly || rowBusy(g.id) }}
                       onConfirm={() => void withBusy(g.id, () => removeGateway.mutateAsync(g.id))}>
-                      <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'حذف', 'Delete')}</Button>
+                      <Button size="small" danger loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>{L(f, 'حذف', 'Delete')}</Button>
                     </Popconfirm>
                   )}
                 </Space>
@@ -500,7 +523,9 @@ export function Servers() {
         />
       </Card>
       <Modal open={createOpen} title={L(f, 'سرور نود جدید', 'New node server')}
-        onCancel={() => setCreateOpen(false)} onOk={() => form.submit()} confirmLoading={create.isPending}>
+        closable={!create.isPending} maskClosable={!create.isPending} keyboard={!create.isPending}
+        cancelButtonProps={{ disabled: create.isPending }} destroyOnHidden
+        onCancel={() => { form.resetFields(); setCreateOpen(false) }} onOk={() => form.submit()} confirmLoading={create.isPending}>
         <Form form={form} layout="vertical" onFinish={(v) => create.mutate(v)}>
           <Form.Item name="name" label={L(f, 'نام', 'Name')} rules={[{ required: true }]}>
             <Input />
@@ -510,7 +535,9 @@ export function Servers() {
         </Form>
       </Modal>
       <Modal open={!!nodeFor} title={L(f, 'نود منطقی جدید', 'New logical node')}
-        onCancel={() => setNodeFor(null)} onOk={() => nodeForm.submit()} confirmLoading={createNode.isPending}>
+        closable={!createNode.isPending} maskClosable={!createNode.isPending} keyboard={!createNode.isPending}
+        cancelButtonProps={{ disabled: createNode.isPending }} destroyOnHidden
+        onCancel={() => { nodeForm.resetFields(); setNodeFor(null) }} onOk={() => nodeForm.submit()} confirmLoading={createNode.isPending}>
         <Form form={nodeForm} layout="vertical" onFinish={(v) => createNode.mutate(v)}>
           <Form.Item name="name" label={L(f, 'نام', 'Name')} rules={[{ required: true }]}><Input /></Form.Item>
           <Form.Item name="tenant_id" label={L(f, 'شناسه tenant (اختیاری)', 'Tenant ID (optional)')}><Input dir="ltr" /></Form.Item>
@@ -527,7 +554,8 @@ export function Servers() {
       </Modal>
       <Modal open={!!updateFor}
         title={L(f, `آپدیت نود «${updateFor?.name ?? ''}»`, `Update node “${updateFor?.name ?? ''}”`)}
-        onCancel={() => setUpdateFor(null)} destroyOnHidden
+        closable={!(updateFor && rowBusy(updateFor.id))} maskClosable={!(updateFor && rowBusy(updateFor.id))} keyboard={!(updateFor && rowBusy(updateFor.id))}
+        onCancel={() => { if (!(updateFor && rowBusy(updateFor.id))) setUpdateFor(null) }} destroyOnHidden
         footer={[
           <Popconfirm key="clear"
             title={L(f, 'دستور آپدیت این نود پاک شود؟ نود دیگر برای آپدیت تلاش نمی‌کند.', 'Clear this node’s update directive? The node will stop trying to update.')}
@@ -545,7 +573,7 @@ export function Servers() {
               {L(f, 'پاک‌کردن دستور آپدیت', 'Clear directive')}
             </Button>
           </Popconfirm>,
-          <Button key="cancel" onClick={() => setUpdateFor(null)}>{L(f, 'انصراف', 'Cancel')}</Button>,
+          <Button key="cancel" disabled={updateFor ? rowBusy(updateFor.id) : false} onClick={() => setUpdateFor(null)}>{L(f, 'انصراف', 'Cancel')}</Button>,
           <Button key="save" type="primary"
             loading={updateFor ? rowBusy(updateFor.id) : false}
             disabled={updateFor ? rowBusy(updateFor.id) : false}
@@ -609,6 +637,8 @@ export function Resellers() {
   const [form] = Form.useForm()
   const [walletForm] = Form.useForm()
   const [paygForm] = Form.useForm()
+  const walletKind = Form.useWatch('kind', walletForm) as string | undefined
+  const walletAmount = Form.useWatch('amount', walletForm) as number | undefined
 
   const data = useQuery({
     queryKey: ['resellers'],
@@ -663,14 +693,26 @@ export function Resellers() {
   const walletMove = useMutation({
     mutationFn: (values: { kind: string; amount: number }) =>
       post(`/api/resellers/${walletFor?.id}/wallet`, { action: values.kind, kind: 'admin', amount: values.amount, order_id: `ui-${Date.now()}` }),
-    onSuccess: () => { setWalletFor(null); invalidate(); message.success(L(f, 'انجام شد', 'Done')) },
+    onSuccess: () => { walletForm.resetFields(); setWalletFor(null); invalidate(); message.success(L(f, 'انجام شد', 'Done')) },
     onError: (e: Error) => message.error(e.message),
   })
   const savePayg = useMutation({
-    mutationFn: (values: PaygSettings) => post('/api/payg/settings', values),
+    // Merge over the loaded settings so a field the form does not edit
+    // (display_dns_price) is never sent back as zero/undefined.
+    mutationFn: (values: PaygSettings) => {
+      if (!data.data?.payg) throw new Error(L(f, 'تنظیمات هنوز بارگذاری نشده است', 'Settings not loaded yet'))
+      return post('/api/payg/settings', { ...data.data.payg, ...values })
+    },
     onSuccess: () => { invalidate(); message.success(L(f, 'ذخیره شد', 'Saved')) },
     onError: (e: Error) => message.error(e.message),
   })
+  // Seed the PAYG form from stored values; after invalidate the fresh
+  // stored value replaces the stale snapshot field-by-field, while a
+  // refetch with unchanged values never wipes typing.
+  useSeedOnStoredChange(
+    (data.data?.payg ?? {}) as unknown as Record<string, unknown>,
+    (key, value) => paygForm.setFieldValue(key, value),
+  )
 
   const resellerFormValues = (r: ResellerRow) => ({
     username: r.username, name: r.name, brand_name: r.brand_name, enabled: r.enabled,
@@ -708,6 +750,9 @@ export function Resellers() {
           {L(f, 'نماینده جدید', 'New reseller')}
         </Button>
       </Space>
+      {data.error && !data.data && <LoadError error={data.error} onRetry={() => void data.refetch()} />}
+      {gateways.error && !gateways.data && <LoadError error={gateways.error} onRetry={() => void gateways.refetch()} />}
+      {themes.error && !themes.data && <LoadError error={themes.error} onRetry={() => void themes.refetch()} />}
       <Card>
         <Table<ResellerRow>
           rowKey="id" loading={data.isLoading}
@@ -737,10 +782,12 @@ export function Resellers() {
               render: (_, r) => (
                 <Space wrap>
                   <Button size="small" onClick={() => openEdit(r)}>{L(f, 'ویرایش', 'Edit')}</Button>
-                  <Button size="small" onClick={() => setWalletFor(r)}>{L(f, 'کیف پول پنل', 'Panel wallet')}</Button>
-                  <Popconfirm title={L(f, 'حذف نماینده و کاربرانش؟', 'Delete reseller and its users?')}
-                    onConfirm={() => remove.mutate(r.id)}>
-                    <Button size="small" danger>{L(f, 'حذف', 'Delete')}</Button>
+                  <Button size="small" onClick={() => { walletForm.resetFields(); setWalletFor(r) }}>{L(f, 'کیف پول پنل', 'Panel wallet')}</Button>
+                  <Popconfirm title={L(f, `حذف نماینده «${r.username}» و کاربرانش؟`, `Delete reseller “${r.username}” and its users?`)}
+                    okText={L(f, 'بله، حذف کن', 'Yes, delete')} cancelText={L(f, 'انصراف', 'Cancel')}
+                    okButtonProps={{ danger: true, loading: remove.isPending, disabled: remove.isPending }}
+                    onConfirm={() => { if (!remove.isPending) remove.mutate(r.id) }}>
+                    <Button size="small" danger disabled={remove.isPending}>{L(f, 'حذف', 'Delete')}</Button>
                   </Popconfirm>
                 </Space>
               ),
@@ -748,10 +795,10 @@ export function Resellers() {
           ]}
         />
       </Card>
-      <Card title={L(f, 'فروش پنل Pay as you go', 'Pay-as-you-go panel sales')}>
+      <Card title={L(f, 'فروش پنل Pay as you go', 'Pay-as-you-go panel sales')} loading={data.isLoading}>
+        {data.error && !data.data && <LoadError error={data.error} onRetry={() => void data.refetch()} />}
         <Form form={paygForm} layout="vertical"
-          initialValues={data.data?.payg}
-          key={data.data ? 'loaded' : 'loading'}
+          disabled={!data.data?.payg}
           onFinish={(v) => savePayg.mutate(v)}>
           <Space wrap align="start">
             <Form.Item name="fixed_hourly" label={L(f, 'هزینه ثابت (تومان/ساعت)', 'Fixed fee (Toman/hour)')}>
@@ -782,12 +829,17 @@ export function Resellers() {
             <Form.Item name="panel_sales_cap" label={L(f, 'سقف فروش پنل (۰=نامحدود)', 'Panel sales cap (0=unlimited)')}>
               <InputNumber min={0} />
             </Form.Item>
+            <Form.Item name="display_dns_price" label={L(f, 'قیمت نمایشی DNS (تومان)', 'Displayed DNS price (Toman)')}>
+              <InputNumber min={0} />
+            </Form.Item>
           </Space>
-          <Button type="primary" htmlType="submit" loading={savePayg.isPending}>{L(f, 'ذخیره', 'Save')}</Button>
+          <Button type="primary" htmlType="submit" loading={savePayg.isPending} disabled={!data.data?.payg || savePayg.isPending}>{L(f, 'ذخیره', 'Save')}</Button>
         </Form>
       </Card>
       <Modal open={createOpen || !!edit}
         title={edit ? L(f, 'ویرایش نماینده', 'Edit reseller') : L(f, 'نماینده جدید', 'New reseller')}
+        closable={!save.isPending} maskClosable={!save.isPending} keyboard={!save.isPending}
+        cancelButtonProps={{ disabled: save.isPending }}
         onCancel={closeResellerForm}
         destroyOnHidden
         onOk={() => form.submit()} confirmLoading={save.isPending}>
@@ -838,7 +890,24 @@ export function Resellers() {
         </Form>
       </Modal>
       <Modal open={!!walletFor} title={L(f, 'کیف پول پنل', 'Panel wallet')}
-        onCancel={() => setWalletFor(null)} onOk={() => walletForm.submit()} confirmLoading={walletMove.isPending}>
+        closable={!walletMove.isPending} maskClosable={!walletMove.isPending} keyboard={!walletMove.isPending}
+        destroyOnHidden
+        onCancel={() => { if (!walletMove.isPending) { walletForm.resetFields(); setWalletFor(null) } }}
+        footer={[
+          <Button key="cancel" disabled={walletMove.isPending}
+            onClick={() => { walletForm.resetFields(); setWalletFor(null) }}>{L(f, 'انصراف', 'Cancel')}</Button>,
+          <Popconfirm key="ok"
+            title={L(f,
+              `${walletKind === 'debit' ? 'کسر' : 'شارژ'} ${Number(walletAmount ?? 0).toLocaleString()} تومان ${walletKind === 'debit' ? 'از' : 'به'} کیف پول «${walletFor?.username ?? ''}»؟`,
+              `${walletKind === 'debit' ? 'Debit' : 'Credit'} ${Number(walletAmount ?? 0).toLocaleString()} Toman ${walletKind === 'debit' ? 'from' : 'to'} “${walletFor?.username ?? ''}” wallet?`)}
+            okText={L(f, 'بله، انجام بده', 'Yes, do it')} cancelText={L(f, 'انصراف', 'Cancel')}
+            okButtonProps={{ danger: walletKind === 'debit', loading: walletMove.isPending, disabled: walletMove.isPending || !walletAmount }}
+            onConfirm={() => { if (!walletMove.isPending) walletForm.submit() }}>
+            <Button type="primary" danger={walletKind === 'debit'} loading={walletMove.isPending} disabled={walletMove.isPending}>
+              {L(f, 'انجام', 'Apply')}
+            </Button>
+          </Popconfirm>,
+        ]}>
         <Typography.Paragraph>
           {walletFor?.username} · {L(f, 'موجودی', 'Balance')}: {walletFor?.wallet?.balance_toman ?? '0'} {L(f, 'تومان', 'Toman')}
         </Typography.Paragraph>

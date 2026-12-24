@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/database"
@@ -142,12 +143,18 @@ func (ws *WebServer) pubAuth(w http.ResponseWriter, r *http.Request, panel bool)
 // pubIdempotent runs a money operation once per Idempotency-Key:
 // a retry with the same key (same API key + route) replays the
 // first response instead of charging twice. No header = run plain.
+// pubIdempotencyMu serialises check-execute-record so two
+// concurrent retries with the same key cannot both execute.
+var pubIdempotencyMu sync.Mutex
+
 func (ws *WebServer) pubIdempotent(w http.ResponseWriter, r *http.Request, ident *pubIdentity, run func(http.ResponseWriter)) {
 	header := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if header == "" || ws.db == nil {
 		run(w)
 		return
 	}
+	pubIdempotencyMu.Lock()
+	defer pubIdempotencyMu.Unlock()
 	sum := sha256.Sum256([]byte(ident.KeyID + "|" + r.Method + "|" + r.URL.Path + "|" + header))
 	hash := hex.EncodeToString(sum[:])
 	st := ws.db.LoadPublicAPIState()
@@ -166,7 +173,7 @@ func (ws *WebServer) pubIdempotent(w http.ResponseWriter, r *http.Request, ident
 	// Only successful outcomes are pinned: a 4xx validation error
 	// must stay retryable after the caller fixes the payload.
 	if rec.status < 400 {
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 			for _, existing := range st.Idempotency {
 				if existing.Key == hash {
 					return nil
@@ -176,7 +183,13 @@ func (ws *WebServer) pubIdempotent(w http.ResponseWriter, r *http.Request, ident
 				Key: hash, Status: rec.status, Body: string(body), CreatedAt: time.Now().Unix(),
 			})
 			return nil
-		})
+		}); err != nil {
+			// The outcome could not be pinned for replay: do not
+			// report success the caller cannot safely retry.
+			pubErr(w, http.StatusInternalServerError, "internal",
+				"idempotency record could not be stored")
+			return
+		}
 	}
 	for k, vs := range rec.Header() {
 		w.Header()[k] = vs

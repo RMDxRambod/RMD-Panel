@@ -608,6 +608,9 @@ func main() {
 		sessionManager,
 		webAssets.StaticFS,
 	)
+	// Typed reference so dashboard DoH-token edits reach the live
+	// handler immediately (a removed token dies at once).
+	webServer.SetDoHTokenSetter(dohHandler)
 	webServer.SetSubscriptionSettings(subscriptionSettings)
 	webServer.SetUIFS(webAssets.UIFS)
 	webServer.SetDNSPublicIPUpdater(dnsHandler.SetPublicIP)

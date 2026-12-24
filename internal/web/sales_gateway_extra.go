@@ -868,6 +868,19 @@ func plisioVerify(cfg *salesGatewayConfig, amount int64, order *salesBotOrder,
 	if !matched || params["status"] != "completed" {
 		return false, ""
 	}
+	// Amount check: the signed TRX amount must cover the order at
+	// the configured rate (2% tolerance for rounding/fees).
+	rate, ok := cfgNum(cfg, "toman_per_trx")
+	paid, paidOK := gwNum(params["amount"])
+	if !paidOK {
+		paid, paidOK = gwNum(params["source_amount"])
+	}
+	if !ok || rate <= 0 || !paidOK || paid*rate < float64(amount)*0.98 {
+		return false, ""
+	}
+	if cur := gwParamStr(params, "currency"); cur != "" && !strings.EqualFold(cur, "TRX") {
+		return false, ""
+	}
 	return true, "plisio:" + gwParamStr(params, "txn_id")
 }
 
@@ -1113,10 +1126,13 @@ func resideshCreate(ctx context.Context, cfg *salesGatewayConfig,
 		return "", "", "", err
 	}
 	_, data, err := salesGatewayDo(ctx, salesGatewayRequest{
-		Method:     http.MethodPost,
-		URL:        base + "/api/v1/orders",
-		Headers:    map[string]string{"Authorization": "Bearer " + cfg.field("api_key")},
-		JSONBody:   map[string]any{"amount_toman": amount, "ref": orderID},
+		Method:  http.MethodPost,
+		URL:     base + "/api/v1/orders",
+		Headers: map[string]string{"Authorization": "Bearer " + cfg.field("api_key")},
+		JSONBody: map[string]any{
+			"amount_toman": amount, "ref": orderID,
+			"callback_url": callbackURL, "webhook_url": callbackURL,
+		},
 		PinnedHost: host,
 	})
 	if err != nil {

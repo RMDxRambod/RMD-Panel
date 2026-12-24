@@ -4,6 +4,7 @@ import { Alert, App as AntApp, Button, Card, Col, Empty, Flex, Input, List, Row,
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
+import { useRole } from '../lib/panel'
 import { GROUPS, KNOWN, NON_GAMING_KEYS, PROFILES, type GroupId } from './policyMeta'
 
 type Rules = Record<string, boolean | string[] | Record<string, string>>
@@ -58,6 +59,7 @@ function useRulesMutation() {
 // ---------------------------------------------------------------- custom rule editors
 
 function DomainListEditor({ listKey, wildcard, rules, hint }: { listKey: ListKey; wildcard: boolean; rules: Rules; hint: string }) {
+  const { readOnly } = useRole()
   const { t } = useTranslation()
   const save = useRulesMutation()
   const [text, setText] = useState('')
@@ -73,9 +75,18 @@ function DomainListEditor({ listKey, wildcard, rules, hint }: { listKey: ListKey
     }
     const next = [...new Set([...items, ...parts.map(normalizeDomain)])]
     if (next.length === items.length) return setError(t('policies.custom.duplicate'))
-    save.mutate({ [listKey]: next })
-    setText('')
-    setError('')
+    const submitted = text
+    // Clear the input only after the save succeeds (and only if the
+    // admin has not typed something new in the meantime).
+    save.mutate(
+      { [listKey]: next },
+      {
+        onSuccess: () => {
+          setText((cur) => (cur === submitted ? '' : cur))
+          setError('')
+        },
+      },
+    )
   }
 
   return (
@@ -83,6 +94,7 @@ function DomainListEditor({ listKey, wildcard, rules, hint }: { listKey: ListKey
       <Typography.Text type="secondary">{hint}</Typography.Text>
       <Space.Compact style={{ width: '100%' }}>
         <Input
+          disabled={readOnly}
           value={text}
           status={error ? 'error' : undefined}
           placeholder={t('policies.custom.domainPlaceholder')}
@@ -94,7 +106,7 @@ function DomainListEditor({ listKey, wildcard, rules, hint }: { listKey: ListKey
           }}
           onPressEnter={add}
         />
-        <Button type="primary" icon={<PlusOutlined />} onClick={add} loading={save.isPending}>
+        <Button type="primary" icon={<PlusOutlined />} onClick={add} loading={save.isPending} disabled={readOnly || save.isPending}>
           {t('policies.custom.add')}
         </Button>
       </Space.Compact>
@@ -107,7 +119,7 @@ function DomainListEditor({ listKey, wildcard, rules, hint }: { listKey: ListKey
         style={{ maxHeight: 280, overflowY: 'auto' }}
         renderItem={(d) => (
           <List.Item
-            actions={[<Button key="rm" type="text" danger size="small" icon={<DeleteOutlined />} aria-label={t('policies.custom.remove')} onClick={() => save.mutate({ [listKey]: items.filter((x) => x !== d) })} />]}
+            actions={[<Button key="rm" type="text" danger size="small" disabled={readOnly} icon={<DeleteOutlined />} aria-label={t('policies.custom.remove')} onClick={() => save.mutate({ [listKey]: items.filter((x) => x !== d) })} />]}
           >
             <Typography.Text code dir="ltr">{d}</Typography.Text>
           </List.Item>
@@ -128,6 +140,7 @@ interface PresetView {
 }
 
 function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; busy: boolean; onToggle: (next: boolean) => void }) {
+  const { readOnly } = useRole()
   const { t } = useTranslation()
   return (
     <Card size="small" style={{ height: '100%' }} styles={{ body: { display: 'flex', flexDirection: 'column', gap: 6 } }}>
@@ -141,7 +154,7 @@ function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; bus
             </div>
           )}
         </div>
-        <Switch checked={on} loading={busy} onChange={onToggle} aria-label={p.name} />
+        <Switch checked={on} loading={busy} disabled={readOnly} onChange={onToggle} aria-label={p.name} />
       </Flex>
       <Typography.Text type="secondary" style={{ fontSize: 13 }}>{p.desc}</Typography.Text>
     </Card>
@@ -149,6 +162,7 @@ function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; bus
 }
 
 export default function Policies() {
+  const { readOnly } = useRole()
   const { t, i18n } = useTranslation()
   const { message } = AntApp.useApp()
   const save = useRulesMutation()
@@ -221,7 +235,7 @@ export default function Policies() {
             const name = t(`policies.profile.${pr.id}.name`)
             return (
               <Col key={pr.id} xs={12} md={6}>
-                <Button block style={{ height: 'auto', padding: '8px 12px', textAlign: 'start' }} loading={pr.keys.some((k) => pending.has(k))} onClick={() => setKeys(pr.keys, true, () => void message.success(t('policies.profileApplied', { name })))}>
+                <Button block disabled={readOnly} style={{ height: 'auto', padding: '8px 12px', textAlign: 'start' }} loading={pr.keys.some((k) => pending.has(k))} onClick={() => setKeys(pr.keys, true, () => void message.success(t('policies.profileApplied', { name })))}>
                   <div style={{ fontWeight: 600 }}>{name}</div>
                   <div style={{ fontSize: 12, opacity: 0.65, whiteSpace: 'normal' }}>{t(`policies.profile.${pr.id}.desc`)}</div>
                 </Button>

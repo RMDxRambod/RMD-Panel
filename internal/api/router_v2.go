@@ -250,6 +250,10 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if err := a.bumpNode(client.NodeID); err != nil {
+			writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		w.Header().Set("Location", "/api/v2/clients/"+client.ID)
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(client)))
@@ -292,17 +296,37 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusBadRequest, "invalid_request", "allowed_ips accepts at most one address per client")
 			return
 		}
+		before, _ := a.clients.GetClient(id)
 		updated, err := a.clients.UpdateClient(id, req.toService())
 		if err != nil {
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if before != nil && before.NodeID != updated.NodeID {
+			if err := a.bumpNode(before.NodeID); err != nil {
+				writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+				return
+			}
+		}
+		if err := a.bumpNode(updated.NodeID); err != nil {
+			writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(updated)))
 
 	case http.MethodDelete:
+		// NodeID is read before the delete; the bump lands after
+		// it so the gateway re-pull sees the client gone.
+		before, _ := a.clients.GetClient(id)
 		if err := a.clients.DeleteClient(id); err != nil {
 			httpx.WriteClientError(w, err)
 			return
+		}
+		if before != nil {
+			if err := a.bumpNode(before.NodeID); err != nil {
+				writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+				return
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 
@@ -373,10 +397,20 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 		}
 		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(client)))
 	}
+	bump := func() bool {
+		if err := a.bumpClientNode(clientID); err != nil {
+			writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+			return false
+		}
+		return true
+	}
 	switch action {
 	case "reset-traffic":
 		if err := a.clients.ResetClientTraffic(clientID); err != nil {
 			httpx.WriteClientError(w, err)
+			return
+		}
+		if !bump() {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"reset": true})
@@ -386,11 +420,17 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if !bump() {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"uuid": newUUID})
 	case "regenerate-secret":
 		secret, err := a.clients.RegenerateRegisterSecret(clientID)
 		if err != nil {
 			httpx.WriteClientError(w, err)
+			return
+		}
+		if !bump() {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"register_secret": secret})
@@ -407,6 +447,9 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 		}
 		if err := a.clients.RenewClient(clientID, req.Days); err != nil {
 			httpx.WriteClientError(w, err)
+			return
+		}
+		if !bump() {
 			return
 		}
 		view()
@@ -433,6 +476,9 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if !bump() {
+			return
+		}
 		view()
 	case "add-ip", "remove-ip":
 		var req struct {
@@ -453,6 +499,9 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 		}
 		if err != nil {
 			httpx.WriteClientError(w, err)
+			return
+		}
+		if !bump() {
 			return
 		}
 		view()

@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
 import { request } from '../api/client'
 import type { Me, PanelBrand, PanelConfig, SalesBotStatus } from '../api/types'
 
@@ -47,3 +48,43 @@ export const useSalesBot = (enabled = true) =>
 // Gaming-only: legacy social/combined values display as gaming.
 export const profileLabel = (_plan: string | undefined, fa: boolean) => (fa ? 'گیمینگ' : 'Gaming')
 export const gamingOnlyPlans = (_plans: string[] | undefined) => ['gaming']
+
+// Role helpers (me.role): admin everything, operator clients/policies/logs,
+// viewer read-only. Until /api/auth/me loads the role is unknown, so
+// mutation controls stay hidden/disabled rather than flashing enabled.
+export const useRole = () => {
+  const { data: me, isLoading, error } = useMe()
+  const role = me?.role
+  return {
+    me,
+    role,
+    roleLoaded: !!me,
+    roleLoading: isLoading,
+    roleError: error,
+    isAdmin: role === 'admin',
+    canMutate: role === 'admin' || role === 'operator',
+    readOnly: role !== 'admin' && role !== 'operator',
+  }
+}
+
+// Seed form fields from stored config without wiping typing on refetch:
+// a field is (re)seeded only the first time it is seen or when its own
+// stored value actually changed since the last seed.
+export function useSeedOnStoredChange(
+  stored: Record<string, unknown>,
+  apply: (key: string, value: never) => void,
+) {
+  const seeded = useRef<Record<string, unknown>>({})
+  const applyRef = useRef(apply)
+  applyRef.current = apply
+  const snapshot = JSON.stringify(stored)
+  useEffect(() => {
+    const values = JSON.parse(snapshot) as Record<string, unknown>
+    for (const [key, value] of Object.entries(values)) {
+      if (!(key in seeded.current) || seeded.current[key] !== value) {
+        seeded.current[key] = value
+        applyRef.current(key, value as never)
+      }
+    }
+  }, [snapshot])
+}

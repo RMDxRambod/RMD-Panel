@@ -139,15 +139,30 @@ let S = null, selectedPlan = null, renewClient = "";
 let currentDue = null, cardMethod = "card";
 
 const $ = id => document.getElementById(id);
+const esc = v => String(v == null ? "" : v).replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt = n => (n||0).toLocaleString("fa-IR") + " تومان";
 function msg(t, ok){ const m=$("msg"); m.textContent=t||""; m.style.color=ok?"var(--ok)":"var(--bad)"; }
 
+let apiBusy = false;
 async function api(action, extra){
-  const r = await fetch(location.pathname + "?app=api", {
-    method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify(Object.assign({init_data:initData, action:action}, extra||{}))
-  });
-  return r.json();
+  if (apiBusy) return {ok:false, message:"در حال انجام درخواست قبلی…"};
+  apiBusy = true;
+  const btns = document.querySelectorAll("button");
+  btns.forEach(b=>{ b.disabled = true; });
+  try {
+    const r = await fetch(location.pathname + "?app=api", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(Object.assign({init_data:initData, action:action}, extra||{}))
+    });
+    try { return await r.json(); }
+    catch(e){ return {ok:false, message:"پاسخ سرور خوانا نبود؛ دوباره تلاش کنید."}; }
+  } catch(e) {
+    return {ok:false, message:"اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید."};
+  } finally {
+    apiBusy = false;
+    document.querySelectorAll("button").forEach(b=>{ b.disabled = false; });
+  }
 }
 
 function selectedDue(){
@@ -168,9 +183,9 @@ function payButtonsHTML(prefix){
       h += '<div class="muted">👛 پرداخت ترکیبی: سهم کیف پول '+fmt(S.balance)+
         ' · باقی‌مانده '+fmt(amount - S.balance)+'</div>';
     (S.online||[]).forEach(g=>{
-      if (split) h += '<button data-pay="panel:wallet_online:'+g.id+'">👛+🌐 کیف پول + '+g.label+
+      if (split) h += '<button data-pay="panel:wallet_online:'+esc(g.id)+'">👛+🌐 کیف پول + '+esc(g.label)+
         ' (باقی‌مانده '+fmt(amount - S.balance)+')</button>';
-      h += '<button data-pay="panel:online:'+g.id+'">🌐 '+g.label+'</button>';
+      h += '<button data-pay="panel:online:'+esc(g.id)+'">🌐 '+esc(g.label)+'</button>';
     });
     if (S.card_number){
       if (split) h += '<button data-pay="panel:wallet_card">👛+💳 کیف پول + کارت‌به‌کارت (باقی‌مانده '+
@@ -181,7 +196,7 @@ function payButtonsHTML(prefix){
   }
   if (prefix === "topup"){
     // A wallet top-up is never paid from the wallet, split or not.
-    (S.online||[]).forEach(g=>{ h += '<button data-pay="topup:online:'+g.id+'">🌐 '+g.label+'</button>'; });
+    (S.online||[]).forEach(g=>{ h += '<button data-pay="topup:online:'+esc(g.id)+'">🌐 '+esc(g.label)+'</button>'; });
     if (S.card_number) h += '<button class="ghost" data-pay="topup:card">💳 کارت‌به‌کارت</button>';
     return h;
   }
@@ -194,9 +209,9 @@ function payButtonsHTML(prefix){
     h += '<div class="muted">👛 پرداخت ترکیبی: سهم کیف پول '+fmt(S.balance)+
       ' · باقی‌مانده '+fmt(due - S.balance)+'</div>';
   (S.online||[]).forEach(g=>{
-    if (split) h += '<button data-pay="buy:wallet_online:'+g.id+'">👛+🌐 کیف پول + '+g.label+
+    if (split) h += '<button data-pay="buy:wallet_online:'+esc(g.id)+'">👛+🌐 کیف پول + '+esc(g.label)+
       ' (باقی‌مانده '+fmt(due - S.balance)+')</button>';
-    h += '<button data-pay="buy:online:'+g.id+'">🌐 '+g.label+'</button>';
+    h += '<button data-pay="buy:online:'+esc(g.id)+'">🌐 '+esc(g.label)+'</button>';
   });
   if (S.card_number){
     if (split) h += '<button data-pay="buy:wallet_card">👛+💳 کیف پول + کارت‌به‌کارت (باقی‌مانده '+
@@ -243,7 +258,9 @@ function render(){
   if (S.trust && S.trust.enabled && S.trust.link) {
     $("trustBox").classList.remove("hide");
     $("trustBtn").textContent = S.trust.title || "✅ کانال اعتماد";
-    $("trustBtn").onclick = () => { location.href = S.trust.link; };
+    $("trustBtn").onclick = () => {
+      if (/^https:\/\//.test(S.trust.link)) location.href = S.trust.link;
+    };
   }
   $("balanceLine").textContent = "موجودی کیف پول: " + fmt(S.balance);
   $("balance").textContent = fmt(S.balance);
@@ -253,9 +270,9 @@ function render(){
   if (rules){ $("rulesText").textContent = (S.rules_fa||"").replace(/<[^>]+>/g,""); return; }
 
   $("plans").innerHTML = (S.plans||[]).map(p =>
-    '<div class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+p.id+'">' +
-    "<div><b>"+p.label+"</b><div class='muted'>"+(p.days?p.days+" روز":"مادام‌العمر")+" · "+
-    (p.traffic_gb?p.traffic_gb+" گیگ":"نامحدود")+"</div></div><b>"+fmt(p.price)+"</b></div>").join("")
+    '<div class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+esc(p.id)+'">' +
+    "<div><b>"+esc(p.label)+"</b><div class='muted'>"+(p.days?esc(p.days)+" روز":"مادام‌العمر")+" · "+
+    (p.traffic_gb?esc(p.traffic_gb)+" گیگ":"نامحدود")+"</div></div><b>"+fmt(p.price)+"</b></div>").join("")
     || '<div class="card muted">پلنی برای فروش فعال نیست.</div>';
   document.querySelectorAll("[data-plan]").forEach(el=>el.onclick=()=>{
     selectedPlan = el.dataset.plan; renewClient=""; currentDue=null; $("dueLine").textContent=""; render();
@@ -275,27 +292,27 @@ function render(){
     "زیرمجموعه: "+(ref.invited||0)+" · پورسانت گرفته‌شده: "+fmt(ref.earned);
   $("referralLink").textContent = ref.link||"";
   $("txns").innerHTML = (S.txns||[]).map(t=>
-    "<div>"+t.label+": "+(t.delta>=0?"+":"−")+fmt(Math.abs(t.delta))+"</div>").join("") || "تراکنشی نیست.";
+    "<div>"+esc(t.label)+": "+(t.delta>=0?"+":"−")+fmt(Math.abs(t.delta))+"</div>").join("") || "تراکنشی نیست.";
   $("subs").innerHTML = (S.subs||[]).map(s=>{
     const exp = s.expires_at ? new Date(s.expires_at*1000).toLocaleDateString("fa-IR") : "—";
-    return '<div class="card"><b>اشتراک</b><div class="muted">انقضا: '+exp+" · مصرف: "+
-      s.used_gb.toFixed(2)+" / "+(s.limit_gb||"∞")+" گیگ</div>"+
-      (s.link? "<code>"+s.link+"</code>":"")+
-      '<button class="ghost" data-renew="'+s.client_id+'">♻️ تمدید</button></div>';
+    return '<div class="card"><b>اشتراک</b><div class="muted">انقضا: '+esc(exp)+" · مصرف: "+
+      s.used_gb.toFixed(2)+" / "+esc(s.limit_gb||"∞")+" گیگ</div>"+
+      (s.link? "<code>"+esc(s.link)+"</code>":"")+
+      '<button class="ghost" data-renew="'+esc(s.client_id)+'">♻️ تمدید</button></div>';
   }).join("") || '<div class="card muted">اشتراکی ندارید.</div>';
   document.querySelectorAll("[data-renew]").forEach(el=>el.onclick=()=>{
     renewClient = el.dataset.renew; switchTab("buy");
     msg("پلن تمدید را انتخاب و پرداخت کنید.", true);
   });
   $("orders").innerHTML = (S.orders||[]).map(o=>
-    "<div>"+o.code+" · "+fmt(o.price)+" · "+o.status+
+    "<div>"+esc(o.code)+" · "+fmt(o.price)+" · "+esc(o.status)+
     (o.wallet_used && o.wallet_used < o.price ?
       " · سهم کیف پول "+fmt(o.wallet_used)+" · باقی‌مانده "+fmt(o.external_due) : "")+
     "</div>").join("") || "سفارشی نیست.";
   $("tickets").innerHTML = (S.tickets||[]).map(t=>
-    '<div class="card"><b>تیکت #'+t.id+"</b> <span class='muted'>"+t.status+"</span>"+
-    t.messages.map(m=>"<div><b>"+(m.from==="admin"?"پشتیبانی":"شما")+":</b> "+m.text+"</div>").join("")+
-    (t.status!=="closed" ? '<div class="row"><input id="reply-'+t.id+'" placeholder="پاسخ"><button data-reply="'+t.id+'">ارسال</button></div>' : "")+
+    '<div class="card"><b>تیکت #'+esc(t.id)+"</b> <span class='muted'>"+esc(t.status)+"</span>"+
+    t.messages.map(m=>"<div><b>"+(m.from==="admin"?"پشتیبانی":"شما")+":</b> "+esc(m.text)+"</div>").join("")+
+    (t.status!=="closed" ? '<div class="row"><input id="reply-'+esc(t.id)+'" placeholder="پاسخ"><button data-reply="'+esc(t.id)+'">ارسال</button></div>' : "")+
     "</div>").join("");
   document.querySelectorAll("[data-reply]").forEach(el=>el.onclick=async()=>{
     const id = el.dataset.reply, text = $("reply-"+id).value.trim();
@@ -376,7 +393,7 @@ async function doPay(scope, method, gw, receipt){
     }
     return;
   }
-  if (r.pay_url){
+  if (r.pay_url && /^https:\/\//.test(r.pay_url)){
     msg("در حال انتقال به صفحهٔ پرداخت…", true);
     if (tg && tg.openLink) tg.openLink(r.pay_url); else location.href = r.pay_url;
     return;

@@ -98,7 +98,16 @@ func (ws *WebServer) setDefaultNodeEnabled(enabled, confirm bool, now int64) err
 		return fmt.Errorf("نود پیش‌فرض پیدا نشد")
 	}
 	if g.Enabled == enabled && (enabled == ws.defaultNodeRunning() || ws.defaultEngine == nil) {
-		// Already in the desired state (and the engine agrees).
+		// Already in the desired state and the engine agrees — but
+		// the mirror records may still disagree (an older build
+		// swallowed their save errors), so re-persist and surface
+		// any failure instead of a false success.
+		if err := ws.persistDefaultNodeEnabled(g, enabled, now); err != nil {
+			return err
+		}
+		if ws.clients != nil {
+			ws.clients.Reload()
+		}
 		return nil
 	}
 	if !enabled && !confirm {
@@ -106,42 +115,101 @@ func (ws *WebServer) setDefaultNodeEnabled(enabled, confirm bool, now int64) err
 			return fmt.Errorf("%w:%d", errDefaultNodeConfirm, active)
 		}
 	}
-	if enabled && ws.defaultEngine != nil {
+	if enabled && ws.defaultEngine != nil && !ws.defaultEngine.Running() {
 		if err := ws.defaultEngine.Start(); err != nil {
 			return fmt.Errorf("نود پیش‌فرض فعال نشد؛ یکی از پورت‌های نود (53/80/443) اشغال است. اول سرویس یا نود دیگری که این پورت‌ها را گرفته متوقف کنید، بعد دوباره فعال کنید. جزئیات: %v", err)
 		}
 	}
-	if !enabled && ws.defaultEngine != nil {
+	if !enabled && ws.defaultEngine != nil && ws.defaultEngine.Running() {
 		ws.defaultEngine.Stop()
 	}
-	// Persist: gateway + logical mirror + dns/sniproxy settings.
+	if err := ws.persistDefaultNodeEnabled(g, enabled, now); err != nil {
+		ws.rollbackDefaultEngine(enabled)
+		return err
+	}
+	if ws.clients != nil {
+		ws.clients.Reload()
+	}
+	return nil
+}
+
+// persistDefaultNodeEnabled writes the desired state to every
+// record that carries it — gateway, logical mirror, dns and
+// sniproxy settings — and returns the first save failure, rolling
+// the records already written (and the in-memory settings) back so
+// a reported failure never leaves a half-flipped node behind.
+func (ws *WebServer) persistDefaultNodeEnabled(g *database.Gateway, enabled bool, now int64) error {
+	oldGateway := *g
 	g.Enabled = enabled
 	g.UpdatedAt = now
 	if enabled {
 		g.LastError = ""
 	}
 	if err := ws.db.SaveGateway(*g); err != nil {
-		ws.rollbackDefaultEngine(enabled)
+		*g = oldGateway
 		return err
 	}
-	if node, err := ws.db.GetLogicalNode(database.DefaultInternalNodeID); err == nil {
-		node.Enabled = enabled
-		node.UpdatedAt = now
-		_ = ws.db.SaveLogicalNode(*node)
+	rollback := func(err error, undo ...func() error) error {
+		var rbErr error
+		for _, fn := range undo {
+			if e := fn(); e != nil && rbErr == nil {
+				rbErr = e
+			}
+		}
+		if e := ws.db.SaveGateway(oldGateway); e != nil && rbErr == nil {
+			rbErr = e
+		}
+		*g = oldGateway
+		if rbErr != nil {
+			return fmt.Errorf("%v (rollback also failed: %v)", err, rbErr)
+		}
+		return err
 	}
+	node, err := ws.db.GetLogicalNode(database.DefaultInternalNodeID)
+	if err != nil || node == nil {
+		if err == nil {
+			err = fmt.Errorf("default logical node not found")
+		}
+		return rollback(err)
+	}
+	oldNode := *node
+	node.Enabled = enabled
+	node.UpdatedAt = now
+	if err := ws.db.SaveLogicalNode(*node); err != nil {
+		return rollback(err)
+	}
+	undoNode := func() error { return ws.db.SaveLogicalNode(oldNode) }
+	oldDNSEnabled := enabled
 	if ws.dnsCfg != nil {
 		ws.dnsMu.Lock()
+		oldDNSEnabled = ws.dnsCfg.Enabled
 		ws.dnsCfg.Enabled = enabled
 		cfg := *ws.dnsCfg
 		ws.dnsMu.Unlock()
-		_ = ws.db.SetSetting("dns", &cfg)
+		if err := ws.db.SetSetting("dns", &cfg); err != nil {
+			ws.dnsMu.Lock()
+			ws.dnsCfg.Enabled = oldDNSEnabled
+			ws.dnsMu.Unlock()
+			return rollback(err, undoNode)
+		}
 	}
 	if ws.sniCfg != nil {
+		oldSNIEnabled := ws.sniCfg.Enabled
 		ws.sniCfg.Enabled = enabled
-		_ = ws.db.SetSetting("sniproxy", ws.sniCfg)
-	}
-	if ws.clients != nil {
-		ws.clients.Reload()
+		if err := ws.db.SetSetting("sniproxy", ws.sniCfg); err != nil {
+			ws.sniCfg.Enabled = oldSNIEnabled
+			undoDNS := func() error {
+				if ws.dnsCfg == nil {
+					return nil
+				}
+				ws.dnsMu.Lock()
+				ws.dnsCfg.Enabled = oldDNSEnabled
+				cfg := *ws.dnsCfg
+				ws.dnsMu.Unlock()
+				return ws.db.SetSetting("dns", &cfg)
+			}
+			return rollback(err, undoDNS, undoNode)
+		}
 	}
 	return nil
 }
@@ -192,12 +260,14 @@ func (ws *WebServer) defaultNodeStats() map[string]any {
 // owning nodeID (no-op for the internal node, which reads the DB
 // directly).
 func (ws *WebServer) bumpNodeGateway(nodeID string) {
-	if nodeID == "" || database.IsDefaultInternalNode(nodeID) || ws.db == nil {
-		return
-	}
-	if node, err := ws.db.GetLogicalNode(nodeID); err == nil {
-		ws.bumpGatewayConfig(node.GatewayID, time.Now().Unix())
-	}
+	_ = ws.bumpNodeGatewayErr(nodeID)
+}
+
+// bumpNodeGatewayErr is bumpNodeGateway with the failure surfaced,
+// for dashboard/API mutations that must answer 500 instead of a
+// success the external node will never see.
+func (ws *WebServer) bumpNodeGatewayErr(nodeID string) error {
+	return ws.bumpGatewayForNodeErr(nodeID, time.Now().Unix())
 }
 
 var _ = strings.TrimSpace

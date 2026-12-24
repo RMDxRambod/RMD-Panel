@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router'
 import { post, request } from '../api/client'
-import { PageHeader } from '../components/ui'
+import { LoadError, PageHeader } from '../components/ui'
 import { copyText, errText } from '../lib/panel'
 
 // Subscription themes: the host panel's 12 built-in templates with a
@@ -80,6 +80,7 @@ export default function Themes() {
   const qc = useQueryClient()
   const [params] = useSearchParams()
   const tab = params.get('tab') ?? 'builtin'
+  const [exporting, setExporting] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [content, setContent] = useState('')
   const themes = useQuery({
@@ -95,6 +96,8 @@ export default function Themes() {
     onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
   })
   const exportTheme = async (id: string, label: string) => {
+    if (exporting) return
+    setExporting(id)
     try {
       const data = await post<unknown>('/api/settings/themes', { action: 'export', id })
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
@@ -104,7 +107,9 @@ export default function Themes() {
       a.click()
       URL.revokeObjectURL(a.href)
     } catch (e) {
-      void message.error(errText(e, L('Failed', 'انجام نشد')))
+      void message.error(errText(e, L('Theme download failed', 'دانلود تم انجام نشد')))
+    } finally {
+      setExporting(null)
     }
   }
 
@@ -156,7 +161,9 @@ export default function Themes() {
           </Space>
         </Card>
         <Card title={L('Imported themes', 'تم‌های واردشده')} loading={themes.isLoading}>
-          {(themes.data?.imported ?? []).length === 0 ? (
+          {themes.error && !themes.data ? (
+            <LoadError error={themes.error} onRetry={() => void themes.refetch()} />
+          ) : (themes.data?.imported ?? []).length === 0 ? (
             <Empty description={L('No imported themes yet', 'هنوز تمی وارد نشده است')} />
           ) : (
             <Space orientation="vertical" size={10} style={{ width: '100%' }}>
@@ -167,14 +174,14 @@ export default function Themes() {
                   <Button size="small" type="primary" onClick={() => act.mutate({ action: 'activate', id: t.id })}>
                     {L('Activate', 'فعال‌سازی')}
                   </Button>
-                  <Button size="small" onClick={() => void exportTheme(t.id, t.name)}>
+                  <Button size="small" loading={exporting === t.id} disabled={!!exporting} onClick={() => void exportTheme(t.id, t.name)}>
                     {L('Export', 'خروجی')}
                   </Button>
                   <Button
                     size="small"
                     onClick={async () => {
-                      await copyText(t.css)
-                      void message.success(L('CSS copied', 'CSS کپی شد'))
+                      if (await copyText(t.css)) void message.success(L('CSS copied', 'CSS کپی شد'))
+                      else void message.error(L('Copy failed', 'کپی نشد'))
                     }}
                   >
                     CSS
@@ -205,6 +212,7 @@ export default function Themes() {
         title={L('Exclusive templates', 'تمپلیت‌های اختصاصی')}
         subtitle={L('Activating a theme restyles the subscription portal immediately.', 'با فعال‌سازی، ظاهر پورتال اشتراک همان لحظه عوض می‌شود.')}
       />
+      {themes.error && !themes.data && <LoadError error={themes.error} onRetry={() => void themes.refetch()} />}
       <Row gutter={[16, 16]}>
         {(themes.data?.builtin ?? []).map((t) => (
           <Col key={t.id} xs={24} sm={12} xl={8}>
@@ -219,7 +227,7 @@ export default function Themes() {
                 <Button type="primary" loading={act.isPending} onClick={() => act.mutate({ action: 'activate', id: t.id })}>
                   {L('Activate', 'فعال‌سازی')}
                 </Button>
-                <Button onClick={() => void exportTheme(t.id, t.id)}>{L('Export', 'خروجی')}</Button>
+                <Button loading={exporting === t.id} disabled={!!exporting} onClick={() => void exportTheme(t.id, t.id)}>{L('Export', 'خروجی')}</Button>
               </Space>
             </Card>
           </Col>

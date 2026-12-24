@@ -33,13 +33,20 @@ import (
 )
 
 type WebServer struct {
-	db                *database.DB
-	clients           *service.ClientService
-	stats             *service.StatsService
-	cache             *cache.Cache
-	matcher           *matcher.Matcher
-	upstreams         *upstream.UpstreamPool
-	dohHandler        http.Handler
+	db         *database.DB
+	clients    *service.ClientService
+	stats      *service.StatsService
+	cache      *cache.Cache
+	matcher    *matcher.Matcher
+	upstreams  *upstream.UpstreamPool
+	dohHandler http.Handler
+	// dohTokens is the typed view of dohHandler that can install a
+	// new bearer-token list live; main wires the real DoH handler
+	// through SetDoHTokenSetter. Keeping only the http.Handler
+	// meant a dashboard token edit persisted but never reached
+	// the running endpoint until restart — a removed token kept
+	// working.
+	dohTokens         dohTokenSetter
 	dnsPublicIPUpdate func(string)
 	updater           *update.Checker
 	ui                *uiServer
@@ -178,6 +185,18 @@ func (ws *WebServer) staticHandler() *staticServer {
 	return ws.static
 }
 
+// dohTokenSetter is the live DoH endpoint's token-list surface
+// (*dns.DoHHandler in production).
+type dohTokenSetter interface {
+	SetDoHTokens(tokens []string)
+}
+
+// SetDoHTokenSetter wires the live DoH handler so dashboard token
+// edits apply immediately. Main calls this before listeners start.
+func (ws *WebServer) SetDoHTokenSetter(s dohTokenSetter) {
+	ws.dohTokens = s
+}
+
 func NewWebServer(
 	db *database.DB,
 	clients *service.ClientService,
@@ -225,6 +244,14 @@ func NewWebServer(
 	// not be able to rotate the REST key through /api/v1/api-key when
 	// /api/settings/regenerate-api-key would demand the code.
 	apiInst.SetTOTPGate(ws.totpRequestGate)
+	// Public-API client/policy mutations bump the owning external
+	// gateway exactly like dashboard mutations do.
+	apiInst.SetGatewayBumpers(ws.bumpNodeGatewayErr, func() error {
+		return ws.bumpAllGatewayConfigsErr(time.Now().Unix())
+	})
+	if setter, ok := dohHandler.(dohTokenSetter); ok {
+		ws.dohTokens = setter
+	}
 	// Client lifecycle -> outbound webhooks (async inside emit).
 	service.ClientEventHook = func(event string, client *database.Client, days int) {
 		ws.emitPublicEvent(event, map[string]any{
@@ -1538,6 +1565,13 @@ func (ws *WebServer) loadAccessConfig() accessConfig {
 	return acc
 }
 
+// DoH token list bounds: the endpoint compares every entry per
+// request, so the list and each token stay small.
+const (
+	maxDoHTokens    = 32
+	maxDoHTokenSize = 512
+)
+
 func (ws *WebServer) handleConfigAccess(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
@@ -1545,14 +1579,40 @@ func (ws *WebServer) handleConfigAccess(w http.ResponseWriter, r *http.Request) 
 		_ = json.NewEncoder(w).Encode(ws.loadAccessConfig())
 	case http.MethodPost:
 		var acc accessConfig
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		if err := json.NewDecoder(r.Body).Decode(&acc); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request")
 			return
 		}
-		if acc.DoHTokens == nil {
-			acc.DoHTokens = []string{}
+		if len(acc.DoHTokens) > maxDoHTokens {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Too many DoH tokens")
+			return
 		}
-		_ = ws.db.SetSetting("access", acc)
+		seen := map[string]bool{}
+		tokens := make([]string, 0, len(acc.DoHTokens))
+		for _, raw := range acc.DoHTokens {
+			token := strings.TrimSpace(raw)
+			if token == "" || len(token) > maxDoHTokenSize {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid DoH token")
+				return
+			}
+			if seen[token] {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "Duplicate DoH token")
+				return
+			}
+			seen[token] = true
+			tokens = append(tokens, token)
+		}
+		acc.DoHTokens = tokens
+		if err := ws.db.SetSetting("access", acc); err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save DoH tokens")
+			return
+		}
+		// Apply live after the save: a removed token stops working
+		// now, not at the next restart.
+		if ws.dohTokens != nil {
+			ws.dohTokens.SetDoHTokens(append([]string(nil), tokens...))
+		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, POST")
@@ -1771,7 +1831,9 @@ func (ws *WebServer) handleConfigRules(w http.ResponseWriter, r *http.Request) {
 	if ws.cache != nil {
 		ws.cache.Flush()
 	}
-	ws.bumpAllGatewayConfigs(time.Now().Unix())
+	if bumpFailed(w, ws.bumpAllGatewayConfigsErr(time.Now().Unix())) {
+		return
+	}
 
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
@@ -1996,7 +2058,9 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
-		ws.bumpNodeGateway(client.NodeID)
+		if bumpFailed(w, ws.bumpNodeGatewayErr(client.NodeID)) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(ws.clientViewFor(r, ws.clients.ViewClient(client)))
 
 	default:
@@ -2032,8 +2096,7 @@ func (ws *WebServer) handleClientsDelete(w http.ResponseWriter, r *http.Request)
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Client ID required")
 		return
 	}
-	ws.bumpClientGateway(req.ID)
-	if err := ws.clients.DeleteClient(req.ID); err != nil {
+	if err := ws.deleteAdminClient(req.ID); err != nil {
 		httpx.WriteClientError(w, err)
 		return
 	}
@@ -2058,7 +2121,9 @@ func (ws *WebServer) handleClientsAddIP(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteClientError(w, err)
 		return
 	}
-	ws.bumpClientGateway(req.ID)
+	if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
@@ -2080,7 +2145,9 @@ func (ws *WebServer) handleClientsRemoveIP(w http.ResponseWriter, r *http.Reques
 		httpx.WriteClientError(w, err)
 		return
 	}
-	ws.bumpClientGateway(req.ID)
+	if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
@@ -2114,7 +2181,9 @@ func (ws *WebServer) handleClientsRenew(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteClientError(w, err)
 			return
 		}
-		ws.bumpClientGateway(req.ID)
+		if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 		return
 	}
@@ -2122,7 +2191,9 @@ func (ws *WebServer) handleClientsRenew(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteClientError(w, err)
 		return
 	}
-	ws.bumpClientGateway(req.ID)
+	if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
@@ -2144,7 +2215,9 @@ func (ws *WebServer) handleClientsToggle(w http.ResponseWriter, r *http.Request)
 		httpx.WriteClientError(w, err)
 		return
 	}
-	ws.bumpClientGateway(req.ID)
+	if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
@@ -2165,7 +2238,9 @@ func (ws *WebServer) handleAccessMode(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save access mode")
 		return
 	}
-	ws.bumpAllGatewayConfigs(time.Now().Unix())
+	if bumpFailed(w, ws.bumpAllGatewayConfigsErr(time.Now().Unix())) {
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"allow_all": req.AllowAll})
 }
 
@@ -2190,7 +2265,9 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteClientError(w, err)
 			return
 		}
-		ws.bumpClientGateway(clientID)
+		if bumpFailed(w, ws.bumpClientGatewayErr(clientID)) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"uuid": newUUID})
 		return
 	}
@@ -2208,7 +2285,9 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteClientError(w, err)
 			return
 		}
-		ws.bumpClientGateway(clientID)
+		if bumpFailed(w, ws.bumpClientGatewayErr(clientID)) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"register_secret": newSecret})
 		return
 	}
@@ -2222,7 +2301,9 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteClientError(w, err)
 			return
 		}
-		ws.bumpClientGateway(clientID)
+		if bumpFailed(w, ws.bumpClientGatewayErr(clientID)) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 		return
 	}
@@ -2254,15 +2335,20 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 		// Decorated for the same reason, and because changing the cycle moves the next
 		// reset: the panel should not have to guess the new boundary from the cycle
 		// name it just sent.
+		var bumpErr error
 		if before != nil && before.NodeID != updated.NodeID {
-			ws.bumpNodeGateway(before.NodeID)
+			bumpErr = ws.bumpNodeGatewayErr(before.NodeID)
 		}
-		ws.bumpNodeGateway(updated.NodeID)
+		if err := ws.bumpNodeGatewayErr(updated.NodeID); bumpErr == nil {
+			bumpErr = err
+		}
+		if bumpFailed(w, bumpErr) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(ws.clientViewFor(r, ws.clients.ViewClient(updated)))
 
 	case http.MethodDelete:
-		ws.bumpClientGateway(id)
-		if err := ws.clients.DeleteClient(id); err != nil {
+		if err := ws.deleteAdminClient(id); err != nil {
 			httpx.WriteClientError(w, err)
 			return
 		}
@@ -2313,7 +2399,9 @@ func (ws *WebServer) handlePolicies(w http.ResponseWriter, r *http.Request) {
 		if ws.cache != nil {
 			ws.cache.Flush()
 		}
-		ws.bumpAllGatewayConfigs(time.Now().Unix())
+		if bumpFailed(w, ws.bumpAllGatewayConfigsErr(time.Now().Unix())) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(p)
 
 	default:
@@ -2356,7 +2444,9 @@ func (ws *WebServer) handleServerRestart(w http.ResponseWriter, r *http.Request)
 	if ws.cache != nil {
 		ws.cache.Flush()
 	}
-	ws.bumpAllGatewayConfigs(time.Now().Unix())
+	if bumpFailed(w, ws.bumpAllGatewayConfigsErr(time.Now().Unix())) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]bool{"restarted": true, "success": true})
 }
@@ -2384,15 +2474,61 @@ func (ws *WebServer) reloadPoliciesIntoMatcher() {
 	ws.matcher.SetCustomRules(toStringSlice(rules["custom_proxied"]), toStringSlice(rules["custom_blocked"]), toStringSlice(rules["custom_direct"]), records)
 }
 
-// bumpClientGateway bumps the gateway owning a client (looked up
-// before a destructive change when the row is about to disappear).
+// bumpClientGateway bumps the gateway owning a client.
 func (ws *WebServer) bumpClientGateway(clientID string) {
+	_ = ws.bumpClientGatewayErr(clientID)
+}
+
+// bumpClientGatewayErr is bumpClientGateway with lookup/save
+// errors surfaced for dashboard mutations (500, never a success
+// the external node will not see).
+func (ws *WebServer) bumpClientGatewayErr(clientID string) error {
 	if ws.clients == nil {
-		return
+		return nil
 	}
-	if c, err := ws.clients.GetClient(clientID); err == nil && c != nil {
-		ws.bumpNodeGateway(c.NodeID)
+	c, err := ws.clients.GetClient(clientID)
+	if err != nil {
+		return err
 	}
+	if c == nil {
+		return fmt.Errorf("client not found")
+	}
+	return ws.bumpNodeGatewayErr(c.NodeID)
+}
+
+// bumpFailed answers 500 when a gateway bump failed and reports
+// whether the handler must stop.
+func bumpFailed(w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
+	httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not notify the node gateway")
+	return true
+}
+
+// deleteAdminClient is the shared dashboard client delete: the
+// owning node is read before the row disappears, the delete lands
+// first, then the gateway bump and the reseller-billing cleanup
+// (a reseller-owned user deleted by the admin must not keep
+// accruing PAYG billing). The first failure is returned.
+func (ws *WebServer) deleteAdminClient(id string) error {
+	before, _ := ws.clients.GetClient(id)
+	if err := ws.clients.DeleteClient(id); err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	var first error
+	note := func(err error) {
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	if before != nil {
+		note(ws.bumpNodeGatewayErr(before.NodeID))
+	}
+	note(ws.endResellerUserBillingErr(id, now))
+	note(ws.db.DeleteResellerUserBilling(id))
+	return first
 }
 
 // handleSettings reads and updates the two server settings the dashboard is

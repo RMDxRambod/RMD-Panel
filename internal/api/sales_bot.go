@@ -227,6 +227,10 @@ func (a *API) handleV1SalesBotClients(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteClientError(w, err)
 		return
 	}
+	if err := a.bumpNode(client.NodeID); err != nil {
+		httpx.WriteJSONError(w, http.StatusInternalServerError, "client created but node sync failed")
+		return
+	}
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(a.clients.ViewClient(client))
 }

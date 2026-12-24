@@ -1,10 +1,11 @@
 import { App, Button, Card, Form, Input, InputNumber, Popconfirm, Space, Switch, Typography, Upload } from 'antd'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, getToken, post } from '../../api/client'
 import type { SubscriptionConfig } from '../../api/types'
-import { errText, useConfig } from '../../lib/panel'
+import { errText, useConfig, useSeedOnStoredChange } from '../../lib/panel'
+import { LoadError } from '../../components/ui'
 
 export default function SubscriptionTab() {
   const { t, i18n } = useTranslation()
@@ -13,20 +14,24 @@ export default function SubscriptionTab() {
   const [logoErr, setLogoErr] = useState(false)
   const { message } = App.useApp()
   const qc = useQueryClient()
-  const { data: cfg } = useConfig()
+  const { data: cfg, error, refetch } = useConfig()
   const sub = cfg?.subscription
   const [enabled, setEnabled] = useState(true)
   const [domain, setDomain] = useState('')
   const [port, setPort] = useState<number | null>(0)
   const [title, setTitle] = useState('')
 
-  useEffect(() => {
-    if (!sub) return
-    setEnabled(sub.enabled)
-    setDomain(sub.domain)
-    setPort(sub.port)
-    setTitle(sub.title)
-  }, [sub])
+  // Seed per stored field: a config refetch never wipes typing in a
+  // field whose stored value did not change.
+  useSeedOnStoredChange(
+    sub ? { enabled: sub.enabled, domain: sub.domain, port: sub.port, title: sub.title } : {},
+    (key, value) => {
+      if (key === 'enabled') setEnabled(value)
+      else if (key === 'domain') setDomain(value)
+      else if (key === 'port') setPort(value)
+      else if (key === 'title') setTitle(value)
+    },
+  )
 
   const save = useMutation({
     // Fields this form does not edit are sent back as read so a save never wipes them.
@@ -48,8 +53,9 @@ export default function SubscriptionTab() {
   })
 
   return (
-    <Card loading={!cfg} title={t('settings.subscription.title')}>
-      <Form layout="vertical">
+    <Card loading={!cfg && !error} title={t('settings.subscription.title')}>
+      {error && !cfg && <LoadError error={error} onRetry={() => void refetch()} />}
+      <Form layout="vertical" disabled={!sub}>
         <Typography.Paragraph type="secondary">{t('settings.subscription.help')}</Typography.Paragraph>
         <Form.Item label={t('settings.subscription.enabled')}>
           <Switch checked={enabled} onChange={setEnabled} />
@@ -71,7 +77,7 @@ export default function SubscriptionTab() {
           <Space wrap>
             {!logoErr && (
               <img
-                src={`${api('/api/settings/subscription/logo')}?v=${logoVer}`}
+                src={`/sub-logo?v=${logoVer}`}
                 alt=""
                 width={48}
                 height={48}

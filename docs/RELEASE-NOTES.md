@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.44
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.44
+
+- **دور دوم ممیزی کامل پنل سرور**: خرید رایگان با روش پرداخت جعلی بسته شد؛ خطای ذخیرهٔ وضعیت ربات دیگر کل داده‌ها را بازنویسی نمی‌کند؛ کیف‌پول نماینده و PAYG قفل و دفتر یک‌بارمصرف گرفت تا شارژ دوبل و گم‌شدن موجودی پیش نیاید؛ سواپ ربات نماینده در هر خطا و حتی panic برمی‌گردد.
+- تغییرات کاربر و سیاست از API عمومی و تمدید ربات نماینده حالا نود خارجی را تازه می‌کند؛ حذف و جابه‌جایی کاربر هر دو نود را به‌روز می‌کند؛ توکن DoH حذف‌شده همان لحظه بی‌اعتبار می‌شود؛ ورودی نامعتبر نود رد می‌شود و خطای تازه‌سازی نود موفقیت دروغین نمی‌دهد.
+- وبهوک ربات نماینده بدون کلید مخفی رد می‌شود و ربات خاموش آپدیت نمی‌گیرد؛ پلن‌های ربات نماینده بر اساس پروفایل می‌آیند و تغییر قیمت مستر می‌رسد؛ لینک اشتراک نماینده از دامنهٔ خودش ساخته می‌شود و برند مستر به خریدار نماینده نشت نمی‌کند؛ امضای NOWPayments و Plisio درست شد، مبلغ Plisio چک می‌شود و Residesh آدرس کال‌بک را می‌گیرد.
+- فرانت: ذخیرهٔ PAYG قیمت نمایشی را صفر نمی‌کند، توکن DoH با لود ناموفق پاک نمی‌شود، نتیجهٔ تست کانال و گزارش و درگاه واقعی دیده می‌شود، ویرایش ذخیره‌نشدهٔ فروشگاه با اکشن دیگر پاک نمی‌شود، IPهای اضافهٔ کاربر هنگام ویرایش حذف نمی‌شوند، پیش‌نمایش لوگو کار می‌کند، حذف‌ها تأیید می‌خواهند، خطای لود صفحه‌ها دیده می‌شود و جدول‌ها در موبایل سرریز نمی‌شوند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.44: second full server-panel audit. Forged free checkout is rejected; bot state load/save failures no longer overwrite data; reseller wallet and PAYG are locked with idempotent ledger entries; reseller bot scope swap always restores. Public API client/policy changes and reseller-bot renewals now bump external nodes; deleted DoH tokens stop working immediately; invalid node input is rejected. Reseller bot webhooks require their secret, reseller plans follow the profile and master price changes, subscription links use the reseller domain without master brand leak, and NOWPayments/Plisio signatures and Residesh callback are fixed. Frontend data-loss, fake-success, load-error, confirmation and mobile-overflow fixes throughout. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.43
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

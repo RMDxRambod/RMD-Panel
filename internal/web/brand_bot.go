@@ -353,12 +353,19 @@ func migrateBotProfiles(bot *salesBotSettings) {
 }
 
 func (ws *WebServer) loadSalesBot() salesBotSettings {
+	bot, _ := ws.loadSalesBotErr()
+	return bot
+}
+
+func (ws *WebServer) loadSalesBotErr() (salesBotSettings, error) {
 	var bot salesBotSettings
 	if ws.db != nil {
-		_ = ws.db.GetSetting(salesBotSettingKey, &bot)
+		if err := ws.db.GetSetting(salesBotSettingKey, &bot); err != nil {
+			return bot, err
+		}
 	}
 	migrateBotProfiles(&bot)
-	return bot
+	return bot, nil
 }
 
 func (ws *WebServer) botView(bot salesBotSettings) salesBotView {
@@ -423,7 +430,12 @@ func (ws *WebServer) handleBotSettings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		_ = json.NewEncoder(w).Encode(ws.botView(ws.loadSalesBot()))
+		// Under salesBotMu: a reseller scope swap must never leak
+		// the reseller's bot/state into the master panel view.
+		ws.salesBotMu.Lock()
+		view := ws.botView(ws.loadSalesBot())
+		ws.salesBotMu.Unlock()
+		_ = json.NewEncoder(w).Encode(view)
 	case http.MethodPost:
 		var req struct {
 			Enabled    bool                    `json:"enabled"`

@@ -46,6 +46,52 @@ type API struct {
 	// subscriptionBaseFn is injected by the web server for the sales-bot
 	// contract endpoints.
 	subscriptionBaseFn func() string
+
+	// gatewayBump / gatewayBumpAll are injected by the web server
+	// (this package cannot import it) so a client/policy mutation
+	// through the public API re-pulls the owning external gateway's
+	// config exactly like a dashboard mutation does. Without them
+	// the node kept serving the pre-mutation snapshot until some
+	// unrelated dashboard change bumped it. nil in harnesses: no
+	// external gateway exists there.
+	gatewayBump    func(nodeID string) error
+	gatewayBumpAll func() error
+}
+
+// SetGatewayBumpers attaches the external-gateway config bumpers:
+// bumpNode for the gateway owning one logical node, bumpAll for
+// policy changes that reach every gateway.
+func (a *API) SetGatewayBumpers(bumpNode func(nodeID string) error, bumpAll func() error) {
+	a.gatewayBump = bumpNode
+	a.gatewayBumpAll = bumpAll
+}
+
+// bumpNode reports whether the owning gateway was told to re-pull.
+// A bump failure is an error the caller must surface (500): the
+// mutation is stored, but claiming full success would hide that
+// the node still serves the old config.
+func (a *API) bumpNode(nodeID string) error {
+	if a.gatewayBump == nil {
+		return nil
+	}
+	return a.gatewayBump(nodeID)
+}
+
+func (a *API) bumpAllGateways() error {
+	if a.gatewayBumpAll == nil {
+		return nil
+	}
+	return a.gatewayBumpAll()
+}
+
+// bumpClientNode bumps the gateway owning a client that still
+// exists (read after the mutation).
+func (a *API) bumpClientNode(clientID string) error {
+	client, err := a.clients.GetClient(clientID)
+	if err != nil {
+		return err
+	}
+	return a.bumpNode(client.NodeID)
 }
 
 // SetSubscriptionBaseProvider attaches the public subscription origin.
@@ -348,6 +394,10 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if err := a.bumpNode(client.NodeID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(client)))
 
@@ -375,6 +425,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if err := a.bumpClientNode(clientID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"uuid": newUUID})
 		return
 	}
@@ -386,6 +440,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := a.clients.ResetClientTraffic(clientID); err != nil {
 			httpx.WriteClientError(w, err)
+			return
+		}
+		if err := a.bumpClientNode(clientID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"reset": true})
@@ -417,6 +475,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if err := a.bumpNode(client.NodeID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(client)))
 		return
 	}
@@ -444,6 +506,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if err := a.bumpNode(updated.NodeID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(updated)))
 		return
 	}
@@ -455,6 +521,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		secret, err := a.clients.RegenerateRegisterSecret(clientID)
 		if err != nil {
 			httpx.WriteClientError(w, err)
+			return
+		}
+		if err := a.bumpClientNode(clientID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"register_secret": secret})
@@ -505,6 +575,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
+		if err := a.bumpNode(client.NodeID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(client)))
 		return
 	}
@@ -527,9 +601,20 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid JSON payload")
 			return
 		}
+		before, _ := a.clients.GetClient(id)
 		updated, err := a.clients.UpdateClient(id, req)
 		if err != nil {
 			httpx.WriteClientError(w, err)
+			return
+		}
+		if before != nil && before.NodeID != updated.NodeID {
+			if err := a.bumpNode(before.NodeID); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
+		}
+		if err := a.bumpNode(updated.NodeID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
 		// Changing the cycle moves the next reset, so the response carries the new
@@ -537,9 +622,19 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(updated)))
 
 	case http.MethodDelete:
+		// The owning node must be read before the row disappears;
+		// the bump itself lands after the delete so the re-pull
+		// already sees the client gone.
+		before, _ := a.clients.GetClient(id)
 		if err := a.clients.DeleteClient(id); err != nil {
 			httpx.WriteClientError(w, err)
 			return
+		}
+		if before != nil {
+			if err := a.bumpNode(before.NodeID); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"deleted": true})
 
@@ -585,6 +680,10 @@ func (a *API) handlePolicies(w http.ResponseWriter, r *http.Request) {
 		}
 		if a.matcher != nil {
 			a.matcher.SetRuleEnabled(p.Key, p.Enabled)
+		}
+		if err := a.bumpAllGateways(); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
 		}
 		_ = json.NewEncoder(w).Encode(p)
 

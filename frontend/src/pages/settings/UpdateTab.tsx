@@ -7,6 +7,7 @@ import type { UpdateStatus } from '../../api/types'
 import ReauthModal, { type Reauth } from '../../components/ReauthModal'
 import { waitForRestart } from '../../layout/UpdateBanner'
 import { errText, useConfig } from '../../lib/panel'
+import { LoadError } from '../../components/ui'
 
 export default function UpdateTab() {
   const { t } = useTranslation()
@@ -95,9 +96,13 @@ export default function UpdateTab() {
             !st.error && <Typography.Text type="secondary">{t('settings.update.upToDate')}</Typography.Text>
           )}
           {st.available && !st.can_apply && st.blocked_reason && <Alert type="warning" showIcon title={st.blocked_reason} />}
+          {settings.error && !settings.data && (
+            <LoadError error={settings.error} onRetry={() => void settings.refetch()} />
+          )}
           <Space wrap>
             <Switch
-              checked={settings.data?.auto_update ?? true}
+              checked={settings.data?.auto_update ?? false}
+              disabled={!settings.data}
               loading={setAuto.isPending}
               onChange={(v) => setAuto.mutate(v)}
               checkedChildren="Auto"

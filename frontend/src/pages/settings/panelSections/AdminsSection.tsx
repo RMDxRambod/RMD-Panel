@@ -1,10 +1,11 @@
-import { DeleteOutlined, MoreOutlined } from '@ant-design/icons'
-import { App, Button, Card, Dropdown, Form, Grid, Input, Select, Space, Switch, Table, Typography } from 'antd'
+import { DeleteOutlined } from '@ant-design/icons'
+import { App, Button, Card, Form, Grid, Input, Popconfirm, Select, Space, Switch, Table, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../../../api/client'
 import type { PanelAdmin } from '../../../api/types'
 import { errText } from '../../../lib/panel'
+import { LoadError } from '../../../components/ui'
 
 // Staff accounts (Settings > Admins).
 export default function AdminsSection() {
@@ -31,6 +32,7 @@ export default function AdminsSection() {
 
   return (
     <Card title={L('Staff accounts', 'حساب‌های مدیران')} loading={admins.isLoading}>
+      {admins.error && !admins.data && <LoadError error={admins.error} onRetry={() => void admins.refetch()} />}
       <Table<PanelAdmin>
         rowKey="username"
         size="small"
@@ -86,23 +88,18 @@ export default function AdminsSection() {
             width: mobile ? 36 : 52,
             render: (_, a) =>
               !a.primary && (
-                <Dropdown
-                  trigger={['click']}
-                  placement="bottomRight"
-                  menu={{
-                    items: [
-                      {
-                        key: 'delete',
-                        icon: <DeleteOutlined />,
-                        label: L('Delete', 'حذف'),
-                        danger: true,
-                        onClick: () => adminAct.mutate(() => request(`/api/admins/${a.username}`, { method: 'DELETE' })),
-                      },
-                    ],
+                <Popconfirm
+                  title={L(`Delete admin “${a.username}”?`, `مدیر «${a.username}» حذف شود؟`)}
+                  okText={L('Yes, delete', 'بله، حذف کن')}
+                  cancelText={L('Cancel', 'انصراف')}
+                  okButtonProps={{ danger: true, loading: adminAct.isPending, disabled: adminAct.isPending }}
+                  onConfirm={() => {
+                    if (!adminAct.isPending)
+                      adminAct.mutate(() => request(`/api/admins/${a.username}`, { method: 'DELETE' }))
                   }}
                 >
-                  <Button type="text" icon={<MoreOutlined style={{ fontSize: 18 }} />} aria-label={L('Actions', 'عملیات')} />
-                </Dropdown>
+                  <Button type="text" danger icon={<DeleteOutlined />} loading={adminAct.isPending} disabled={adminAct.isPending} aria-label={L('Delete', 'حذف')} />
+                </Popconfirm>
               ),
           },
         ]}

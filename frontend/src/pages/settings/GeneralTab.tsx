@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { ADMIN_BASE, post, request, signOutTo } from '../../api/client'
 import type { ClientsResponse, Stats } from '../../api/types'
 import CopyButton from '../../components/CopyButton'
+import { LoadError } from '../../components/ui'
 import { errText, useConfig } from '../../lib/panel'
 
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/
@@ -60,7 +61,8 @@ export default function GeneralTab() {
   // DNS access mode (whitelist/public) — moved here from the Users page so
   // that page stays a quiet table; the warning banner still shows there.
   const clientsList = useQuery({ queryKey: ['clients'], queryFn: () => request<ClientsResponse>('/api/clients'), staleTime: 15_000 })
-  const whitelist = clientsList.data ? !clientsList.data.allow_all : true
+  const whitelistKnown = !!clientsList.data
+  const whitelist = clientsList.data ? !clientsList.data.allow_all : false
   const mode = useMutation({
     mutationFn: (allowAll: boolean) => post('/api/access/mode', { allow_all: allowAll }),
     onSuccess: async (_r, allowAll) => {
@@ -79,14 +81,17 @@ export default function GeneralTab() {
 
   return (
     <div className="card-columns">
-      <Card title={t('clients.modeTitle')}>
+      <Card title={t('clients.modeTitle')} loading={clientsList.isLoading}>
+        {clientsList.error && !clientsList.data && (
+          <LoadError error={clientsList.error} onRetry={() => void clientsList.refetch()} />
+        )}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{t('clients.modeHint')}</Typography.Text>
           <Space>
-            <Typography.Text>{whitelist ? t('clients.modeWhitelist') : t('clients.modePublic')}</Typography.Text>
-            <Switch checked={whitelist} loading={mode.isPending} onChange={onMode} aria-label={t('clients.modeTitle')} />
+            <Typography.Text>{!whitelistKnown ? '—' : whitelist ? t('clients.modeWhitelist') : t('clients.modePublic')}</Typography.Text>
+            <Switch checked={whitelist} disabled={!whitelistKnown} loading={mode.isPending} onChange={onMode} aria-label={t('clients.modeTitle')} />
             <Typography.Text type="secondary">
-              {fa ? 'دسترسی ردشده' : 'Access denied'}: {(stats.data?.access_denied ?? 0).toLocaleString()}
+              {fa ? 'دسترسی ردشده' : 'Access denied'}: {stats.data ? stats.data.access_denied.toLocaleString() : '—'}
             </Typography.Text>
           </Space>
         </div>

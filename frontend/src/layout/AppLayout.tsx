@@ -99,7 +99,13 @@ export default function AppLayout() {
   const settingsTab = SETTINGS_TABS.some((s) => s.tab === rawTab) ? rawTab : (LEGACY_TAB[rawTab] ?? 'general')
   const selected = pathname.startsWith('/api')
     ? '/api'
-    : pathname.startsWith('/clients')
+    : pathname.startsWith('/policies')
+      ? '/policies'
+      : pathname.startsWith('/logs')
+        ? '/logs'
+        : pathname.startsWith('/guide')
+          ? '/guide'
+          : pathname.startsWith('/clients')
     ? '/clients'
     : pathname.startsWith('/servers')
       ? '/servers'
@@ -167,6 +173,9 @@ export default function AppLayout() {
       children: [
         { key: '/servers', icon: <CloudServerOutlined />, label: t('nav.servers') },
         { key: '/clients', icon: <TeamOutlined />, label: t('nav.users') },
+        { key: '/policies', icon: <ThunderboltOutlined />, label: t('nav.policies') },
+        { key: '/logs', icon: <GlobalOutlined />, label: t('nav.logs') },
+        { key: '/guide', icon: <SearchOutlined />, label: t('nav.guide') },
         ...(isAdmin ? [{ key: '/resellers', icon: <CrownOutlined />, label: t('nav.resellers') }] : []),
       ],
     },
@@ -182,8 +191,8 @@ export default function AppLayout() {
     try {
       if (kind === 'ip') {
         if (!publicIP) throw new Error(fa ? 'آی‌پی عمومی ثبت نشده است' : 'No public IP configured')
-        await copyText(publicIP)
-        message.success(`${fa ? 'کپی شد' : 'Copied'}: ${publicIP}`)
+        if (await copyText(publicIP)) message.success(`${fa ? 'کپی شد' : 'Copied'}: ${publicIP}`)
+        else message.error(fa ? 'کپی نشد' : 'Copy failed')
       } else if (kind === 'flush') {
         await post('/api/cache/flush', {})
         message.success(fa ? 'کش پاک شد' : 'Cache flushed')
@@ -233,7 +242,7 @@ export default function AppLayout() {
   }
 
   const quickRow = (compact: boolean) =>
-    me?.role === 'viewer' ? null : (
+    me?.role !== 'admin' ? null : (
       <div
         style={{
           display: 'flex',
@@ -441,13 +450,23 @@ export default function AppLayout() {
                   { key: 'fa', label: 'فارسی' },
                 ],
                 onClick: ({ key }) => {
+                  const prev = i18n.language
                   try {
                     localStorage.setItem('wpdns_ui_lang', key)
                   } catch {
                     /* storage blocked */
                   }
                   void i18n.changeLanguage(key)
-                  void post('/api/settings/panel', { language: key }).catch(() => {})
+                  if (me?.role !== 'admin') return
+                  void post('/api/settings/panel', { language: key }).catch((e) => {
+                    try {
+                      localStorage.setItem('wpdns_ui_lang', prev)
+                    } catch {
+                      /* storage blocked */
+                    }
+                    void i18n.changeLanguage(prev)
+                    message.error(errText(e, fa ? 'زبان ذخیره نشد' : 'Language was not saved'))
+                  })
                 },
               }}
             >

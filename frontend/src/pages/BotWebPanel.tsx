@@ -71,6 +71,15 @@ interface Panel {
 
 const fmt = (n: number) => Number(n || 0).toLocaleString('en-US')
 const date = (ts: number) => (ts ? new Date(ts * 1000).toLocaleString() : '—')
+// unix seconds -> <input type="datetime-local"> value in LOCAL time
+// (toISOString is UTC and shifts the displayed campaign end).
+const unixToLocalInput = (unix?: number) => {
+  if (!unix) return ''
+  const d = new Date(unix * 1000)
+  if (isNaN(d.getTime())) return ''
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
+}
 
 export default function BotWebPanel() {
   const { i18n } = useTranslation()
@@ -100,15 +109,38 @@ export default function BotWebPanel() {
   const act = useMutation({
     mutationFn: (body: { action: string; data?: unknown }) =>
       post<{ ok: boolean; result: any; panel: Panel }>('/api/sales-panel', body),
-    onSuccess: (r) => {
-      shopDirty.current = false
+    onSuccess: (r, vars) => {
+      // Only a successful shop save clears the dirty flag: any other
+      // action must not discard unsaved shop edits when panel data
+      // is replaced below.
+      if (vars.action === 'save_shop') shopDirty.current = false
       qc.setQueryData(['sales-panel'], r.panel)
       void qc.invalidateQueries({ queryKey: ['sales-bot'] })
-      void message.success(L('Saved', 'ذخیره شد'))
+      // Test/report actions show their real result, never a fake
+      // "Saved" toast.
+      if (vars.action === 'join_test') {
+        const results: any[] = r.result?.results ?? []
+        if (!results.length) void message.warning(L('No join channels configured', 'کانال جوین اجباری تنظیم نشده است'))
+        for (const ch of results) {
+          const line = `${ch.chat}: ${ch.detail ?? (ch.ok ? 'OK' : L('failed', 'ناموفق'))}`
+          if (ch.ok) void message.success(line)
+          else void message.error(line)
+        }
+      } else if (vars.action === 'report_now') {
+        if (r.result?.sent) void message.success(L('Daily report sent', 'گزارش روزانه ارسال شد'))
+        else void message.warning(L('Daily report was not sent (check the report group/manager)', 'گزارش روزانه ارسال نشد (گروه گزارش/مدیر را بررسی کنید)'))
+      } else if (vars.action === 'gateway_test') {
+        if (r.result?.pay_url) void message.success(L('Test payment link created', 'لینک پرداخت تست ساخته شد'))
+        else if (r.result?.note) void message.info(String(r.result.note))
+        else void message.warning(L('Gateway test returned no payment link', 'تست درگاه لینک پرداختی برنگرداند'))
+      } else {
+        void message.success(L('Saved', 'ذخیره شد'))
+      }
     },
     onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
   })
-  const doAct = (action: string, data?: unknown) => act.mutate({ action, data })
+  const doAct = (action: string, data?: unknown, onOk?: () => void) =>
+    act.mutate({ action, data }, onOk ? { onSuccess: onOk } : undefined)
   const actAsync = (action: string, data?: unknown) => act.mutateAsync({ action, data })
   const saveShop = () => doAct('save_shop', shop)
 
@@ -141,8 +173,8 @@ interface Ctx {
   shop: Shop
   set: (patch: Shop) => void
   saveShop: () => void
-  doAct: (action: string, data?: unknown) => void
-  actAsync: (action: string, data?: unknown) => Promise<{ result: any }>
+  doAct: (action: string, data?: unknown, onOk?: () => void) => void
+  actAsync: (action: string, data?: unknown) => Promise<{ result: any; panel: Panel }>
   busy: boolean
   fa: boolean
   L: (en: string, faText: string) => string
@@ -315,7 +347,9 @@ function Readiness({ ctx }: { ctx: Ctx }) {
 
 function Stats({ ctx }: { ctx: Ctx }) {
   const { d, L } = ctx
+  const { message } = App.useApp()
   const [range, setRange] = useState('all')
+  const [csvBusy, setCsvBusy] = useState(false)
   const s = d.stats[range] ?? {}
   const ranges: Array<[string, string]> = [
     ['all', L('All', 'کل')],
@@ -334,18 +368,32 @@ function Stats({ ctx }: { ctx: Ctx }) {
               {label}
             </Button>
           ))}
-          <Button onClick={() => ctx.doAct('report_now')}>{L('Send daily report now', 'ارسال گزارش روزانه')}</Button>
+          <Button loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('report_now')}>{L('Send daily report now', 'ارسال گزارش روزانه')}</Button>
           <Button
+            loading={csvBusy}
+            disabled={csvBusy}
             onClick={async () => {
-              const res = await fetch(api('/api/sales-panel/export.csv'), {
-                headers: { Authorization: `Bearer ${getToken()}` },
-              })
-              const blob = await res.blob()
-              const a = document.createElement('a')
-              a.href = URL.createObjectURL(blob)
-              a.download = 'rmd-sales-orders.csv'
-              a.click()
-              URL.revokeObjectURL(a.href)
+              if (csvBusy) return
+              setCsvBusy(true)
+              try {
+                const res = await fetch(api('/api/sales-panel/export.csv'), {
+                  headers: { Authorization: `Bearer ${getToken()}` },
+                })
+                if (!res.ok) {
+                  const body = await res.json().catch(() => null)
+                  throw new Error(body?.error ?? res.statusText)
+                }
+                const blob = await res.blob()
+                const a = document.createElement('a')
+                a.href = URL.createObjectURL(blob)
+                a.download = 'rmd-sales-orders.csv'
+                a.click()
+                URL.revokeObjectURL(a.href)
+              } catch (e) {
+                void message.error(errText(e, L('CSV download failed', 'دانلود CSV انجام نشد')))
+              } finally {
+                setCsvBusy(false)
+              }
             }}
           >
             CSV
@@ -481,15 +529,37 @@ function Users({ ctx }: { ctx: Ctx }) {
               title: '',
               render: (_: any, u: any) => (
                 <Space wrap>
-                  <Button size="small" onClick={() => ctx.doAct('wallet_adjust', { user_id: u.id, delta: 10000 })}>
-                    +10,000
-                  </Button>
-                  <Button size="small" onClick={() => ctx.doAct('wallet_adjust', { user_id: u.id, delta: -10000 })}>
-                    −10,000
-                  </Button>
-                  <Button size="small" danger={!u.blocked} onClick={() => ctx.doAct('user_block', { user_id: u.id, blocked: !u.blocked })}>
-                    {u.blocked ? L('Unblock', 'رفع مسدودی') : L('Block', 'مسدود')}
-                  </Button>
+                  {[10000, -10000].map((delta) => (
+                    <Popconfirm
+                      key={delta}
+                      title={L(
+                        `${delta > 0 ? 'Credit' : 'Debit'} 10,000 Toman ${delta > 0 ? 'to' : 'from'} ${u.username ? '@' + u.username : u.id}?`,
+                        `${delta > 0 ? 'شارژ' : 'کسر'} ۱۰٬۰۰۰ تومان ${delta > 0 ? 'به' : 'از'} کیف پول ${u.username ? '@' + u.username : u.id}؟`,
+                      )}
+                      okText={L('Yes, do it', 'بله، انجام بده')}
+                      cancelText={L('Cancel', 'انصراف')}
+                      okButtonProps={{ danger: delta < 0, loading: ctx.busy, disabled: ctx.busy }}
+                      onConfirm={() => { if (!ctx.busy) ctx.doAct('wallet_adjust', { user_id: u.id, delta }) }}
+                    >
+                      <Button size="small" loading={ctx.busy} disabled={ctx.busy}>
+                        {delta > 0 ? '+10,000' : '−10,000'}
+                      </Button>
+                    </Popconfirm>
+                  ))}
+                  <Popconfirm
+                    title={L(
+                      `${u.blocked ? 'Unblock' : 'Block'} ${u.username ? '@' + u.username : u.id}?`,
+                      `${u.blocked ? 'رفع مسدودی' : 'مسدود کردن'} ${u.username ? '@' + u.username : u.id}؟`,
+                    )}
+                    okText={L('Yes', 'بله')}
+                    cancelText={L('Cancel', 'انصراف')}
+                    okButtonProps={{ danger: !u.blocked, loading: ctx.busy, disabled: ctx.busy }}
+                    onConfirm={() => { if (!ctx.busy) ctx.doAct('user_block', { user_id: u.id, blocked: !u.blocked }) }}
+                  >
+                    <Button size="small" danger={!u.blocked} loading={ctx.busy} disabled={ctx.busy}>
+                      {u.blocked ? L('Unblock', 'رفع مسدودی') : L('Block', 'مسدود')}
+                    </Button>
+                  </Popconfirm>
                 </Space>
               ),
             },
@@ -588,14 +658,37 @@ function Tickets({ ctx }: { ctx: Ctx }) {
                         value={reply[t.id] ?? ''}
                         onChange={(e) => setReply({ ...reply, [t.id]: e.target.value })}
                         placeholder={L('Reply…', 'پاسخ…')}
-                        onPressEnter={() => ctx.doAct('ticket_reply', { id: t.id, text: reply[t.id] ?? '' })}
+                        onPressEnter={() => {
+                          const text = (reply[t.id] ?? '').trim()
+                          if (text && !ctx.busy)
+                            ctx.doAct('ticket_reply', { id: t.id, text }, () => setReply((r) => ({ ...r, [t.id]: '' })))
+                        }}
                       />
-                      <Button type="primary" onClick={() => ctx.doAct('ticket_reply', { id: t.id, text: reply[t.id] ?? '' })}>
+                      <Button
+                        type="primary"
+                        loading={ctx.busy}
+                        disabled={ctx.busy || !(reply[t.id] ?? '').trim()}
+                        onClick={() => {
+                          const text = (reply[t.id] ?? '').trim()
+                          if (text) ctx.doAct('ticket_reply', { id: t.id, text }, () => setReply((r) => ({ ...r, [t.id]: '' })))
+                        }}
+                      >
                         {L('Send', 'ارسال')}
                       </Button>
-                      <Button danger onClick={() => ctx.doAct('ticket_close', { id: t.id })}>
-                        {L('Close', 'بستن')}
-                      </Button>
+                      <Popconfirm
+                        title={L(
+                          `Close ticket #${t.id} (${t.username ? '@' + t.username : t.telegram_user_id})?`,
+                          `تیکت #${t.id} (${t.username ? '@' + t.username : t.telegram_user_id}) بسته شود؟`,
+                        )}
+                        okText={L('Close ticket', 'بستن تیکت')}
+                        cancelText={L('Cancel', 'انصراف')}
+                        okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
+                        onConfirm={() => { if (!ctx.busy) ctx.doAct('ticket_close', { id: t.id }) }}
+                      >
+                        <Button danger loading={ctx.busy} disabled={ctx.busy}>
+                          {L('Close', 'بستن')}
+                        </Button>
+                      </Popconfirm>
                     </Space.Compact>
                   )}
                 </Space>
@@ -624,7 +717,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
           <Select
             value={audience}
             onChange={setAudience}
-            style={{ width: 280 }}
+            style={{ width: '100%', maxWidth: 280 }}
             options={[
               { value: 'all', label: L('All bot users', 'همهٔ کاربران ربات') },
               { value: 'buyers', label: L('Subscription buyers', 'خریداران اشتراک') },
@@ -637,7 +730,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
               title={L('Send now?', 'همین حالا ارسال شود؟')}
               okText={L('Send', 'ارسال')}
               cancelText={L('Cancel', 'انصراف')}
-              onConfirm={() => ctx.doAct('broadcast_send', { audience, text })}
+              onConfirm={() => { if (!ctx.busy) ctx.doAct('broadcast_send', { audience, text }, () => setText('')) }}
             >
               <Button type="primary" disabled={!text.trim()} loading={ctx.busy}>
                 {L('Send now', 'ارسال الان')}
@@ -646,7 +739,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
             <Field label={L('Delay (hours)', 'تأخیر (ساعت)')}>
               <InputNumber value={delay} min={0} onChange={(v) => setDelay(v ?? 0)} />
             </Field>
-            <Button disabled={!text.trim()} onClick={() => ctx.doAct('broadcast_schedule', { audience, text, delay_hours: delay })}>
+            <Button disabled={!text.trim() || ctx.busy} loading={ctx.busy} onClick={() => ctx.doAct('broadcast_schedule', { audience, text, delay_hours: delay }, () => setText(''))}>
               {L('Schedule', 'زمان‌بندی')}
             </Button>
           </Space>
@@ -676,13 +769,36 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
   )
 }
 
+// Local PAYG edits seeded from the panel; after a save the fresh
+// server values replace the local snapshot (never a stale one).
+function usePayg(ctx: Ctx) {
+  const [payg, setPaygState] = useState<any>(null)
+  const dirty = useRef(false)
+  useEffect(() => {
+    if (ctx.d.payg && !dirty.current) setPaygState(ctx.d.payg)
+  }, [ctx.d.payg])
+  const p = payg ?? ctx.d.payg ?? {}
+  const setPayg = (next: any) => {
+    dirty.current = true
+    setPaygState(next)
+  }
+  // One save for the whole card: shop fields and PAYG fields together.
+  const saveAll = async () => {
+    try {
+      await ctx.actAsync('save_shop', ctx.shop)
+      const r = await ctx.actAsync('save_payg', p)
+      dirty.current = false
+      if (r.panel?.payg) setPaygState(r.panel.payg)
+    } catch {
+      // Error already toasted; local edits stay for a retry.
+    }
+  }
+  return { p, setPayg, saveAll }
+}
+
 function SalesMode({ ctx }: { ctx: Ctx }) {
   const { d, L } = ctx
-  const [payg, setPayg] = useState<any>(null)
-  useEffect(() => {
-    if (payg === null && d.payg) setPayg(d.payg)
-  }, [d.payg, payg])
-  const p = payg ?? d.payg ?? {}
+  const { p, setPayg, saveAll } = usePayg(ctx)
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <SalesBotSection part="connection" />
@@ -732,14 +848,11 @@ function SalesMode({ ctx }: { ctx: Ctx }) {
           <Typography.Text type="secondary">
             {L('Mini-app URL', 'آدرس مینی‌اپ')}: <code dir="ltr">{d.miniapp_url || '—'}</code>
           </Typography.Text>
-          <Space wrap>
-            <Button type="primary" loading={ctx.busy} onClick={ctx.saveShop}>
-              {L('Save', 'ذخیره')}
+          <div>
+            <Button type="primary" loading={ctx.busy} disabled={ctx.busy} onClick={() => void saveAll()}>
+              {L('Save all', 'ذخیره همه')}
             </Button>
-            <Button loading={ctx.busy} onClick={() => ctx.doAct('save_payg', p)}>
-              {L('Save sell mode', 'ذخیره حالت فروش')}
-            </Button>
-          </Space>
+          </div>
         </Space>
       </Card>
     </Space>
@@ -778,11 +891,7 @@ function Plans({ ctx }: { ctx: Ctx }) {
 
 function PanelPage({ ctx }: { ctx: Ctx }) {
   const { d, L } = ctx
-  const [payg, setPayg] = useState<any>(null)
-  useEffect(() => {
-    if (payg === null && d.payg) setPayg(d.payg)
-  }, [d.payg, payg])
-  const p = payg ?? d.payg ?? {}
+  const { p, setPayg, saveAll } = usePayg(ctx)
   const setP = (patch: any) => setPayg({ ...p, ...patch })
   const active = (d.resellers ?? []).filter((r: any) => r.enabled).length
   const cap = Number(p.panel_sales_cap ?? 0)
@@ -824,14 +933,11 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
             </Field>
           </>,
         )}
-        <Space wrap>
-          <Button type="primary" loading={ctx.busy} onClick={() => ctx.doAct('save_payg', p)}>
-            {L('Save panel pricing', 'ذخیره قیمت‌گذاری پنل')}
+        <div>
+          <Button type="primary" loading={ctx.busy} disabled={ctx.busy} onClick={() => void saveAll()}>
+            {L('Save all', 'ذخیره همه')}
           </Button>
-          <Button loading={ctx.busy} onClick={ctx.saveShop}>
-            {L('Save alert', 'ذخیره هشدار')}
-          </Button>
-        </Space>
+        </div>
       </Space>
     </Card>
   )
@@ -839,7 +945,6 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
 
 function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
   const { L, fa } = ctx
-  const { message } = App.useApp()
   const [enabled, setEnabled] = useState(gw.enabled)
   const [fields, setFields] = useState<Record<string, string>>({})
   useEffect(() => setEnabled(gw.enabled), [gw.enabled])
@@ -868,9 +973,12 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
               {f.has_value && (
                 <Popconfirm
                   title={L('Clear this stored value?', 'مقدار ذخیره‌شده پاک شود؟')}
-                  onConfirm={() => ctx.doAct('save_gateway', { id: gw.id, enabled, fields: {}, clear: [f.name] })}
+                  okText={L('Clear', 'پاک‌کردن')}
+                  cancelText={L('Cancel', 'انصراف')}
+                  okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
+                  onConfirm={() => { if (!ctx.busy) ctx.doAct('save_gateway', { id: gw.id, enabled, fields: {}, clear: [f.name] }, () => setFields({})) }}
                 >
-                  <Button danger>{L('Clear', 'پاک‌کردن')}</Button>
+                  <Button danger disabled={ctx.busy}>{L('Clear', 'پاک‌کردن')}</Button>
                 </Popconfirm>
               )}
             </Space.Compact>
@@ -899,7 +1007,8 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
             type="primary"
             size="small"
             loading={ctx.busy}
-            onClick={() => ctx.doAct('save_gateway', { id: gw.id, enabled, fields })}
+            disabled={ctx.busy}
+            onClick={() => ctx.doAct('save_gateway', { id: gw.id, enabled, fields }, () => setFields({}))}
           >
             {L('Save gateway', 'ذخیره درگاه')}
           </Button>
@@ -908,10 +1017,11 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
             loading={ctx.busy}
             disabled={!gw.enabled || !gw.configured}
             onClick={async () => {
+              // Real result (link/note/no-link) is toasted centrally;
+              // here we only open the created test link.
               const r = await ctx.actAsync('gateway_test', { id: gw.id }).catch(() => null)
               const url = r?.result?.pay_url
               if (url) window.open(url, '_blank', 'noopener')
-              else if (r?.result?.note) void message.info(String(r.result.note))
             }}
           >
             {L('Test gateway (1,000 Toman link)', 'تست درگاه (لینک ۱٬۰۰۰ تومانی)')}
@@ -1018,13 +1128,23 @@ function Wallet({ ctx }: { ctx: Ctx }) {
           <Field label={L('Delta (Toman, +/-)', 'مبلغ تغییر (تومان، +/-)')}>
             <InputNumber value={delta} onChange={(v) => setDelta(v ?? 0)} style={{ width: 200 }} />
           </Field>
-          <Button
-            type="primary"
-            disabled={!userId || !delta}
-            onClick={() => ctx.doAct('wallet_adjust', { user_id: userId, delta })}
+          <Popconfirm
+            title={L(
+              `${delta > 0 ? 'Credit' : 'Debit'} ${Math.abs(delta).toLocaleString()} Toman ${delta > 0 ? 'to' : 'from'} user ${userId ?? ''}?`,
+              `${delta > 0 ? 'شارژ' : 'کسر'} ${Math.abs(delta).toLocaleString()} تومان ${delta > 0 ? 'به' : 'از'} کیف پول کاربر ${userId ?? ''}؟`,
+            )}
+            okText={L('Yes, do it', 'بله، انجام بده')}
+            cancelText={L('Cancel', 'انصراف')}
+            okButtonProps={{ danger: delta < 0, loading: ctx.busy, disabled: ctx.busy || !userId || !delta }}
+            onConfirm={() => {
+              if (!ctx.busy && userId && delta)
+                ctx.doAct('wallet_adjust', { user_id: userId, delta }, () => { setUserId(null); setDelta(0) })
+            }}
           >
-            {L('Adjust wallet', 'شارژ/کسر دستی')}
-          </Button>
+            <Button type="primary" loading={ctx.busy} disabled={!userId || !delta || ctx.busy}>
+              {L('Adjust wallet', 'شارژ/کسر دستی')}
+            </Button>
+          </Popconfirm>
         </Space>
       </Card>
       <Card title={L('Transactions', 'تراکنش‌ها')}>
@@ -1067,7 +1187,7 @@ function Discount({ ctx }: { ctx: Ctx }) {
                 <Input
                   type="datetime-local"
                   dir="ltr"
-                  value={ctx.shop.campaign_ends_at ? new Date(ctx.shop.campaign_ends_at * 1000).toISOString().slice(0, 16) : ''}
+                  value={unixToLocalInput(ctx.shop.campaign_ends_at)}
                   onChange={(e) => ctx.set({ campaign_ends_at: e.target.value ? Math.floor(new Date(e.target.value).getTime() / 1000) : 0 })}
                 />
               </Field>
@@ -1086,7 +1206,7 @@ function Discount({ ctx }: { ctx: Ctx }) {
           <Field label={L('Kind', 'نوع')}>
             <Select
               value={coupon.kind}
-              onChange={(v) => setCoupon({ ...coupon, kind: v })}
+              onChange={(v) => setCoupon({ ...coupon, kind: v, value: v === 'percent' ? Math.min(coupon.value ?? 0, 100) : coupon.value })}
               style={{ width: 160 }}
               options={[
                 { value: 'percent', label: L('Percent', 'درصدی') },
@@ -1096,12 +1216,12 @@ function Discount({ ctx }: { ctx: Ctx }) {
             />
           </Field>
           <Field label={L('Value', 'مقدار')}>
-            <InputNumber value={coupon.value} min={1} onChange={(v) => setCoupon({ ...coupon, value: v ?? 0 })} />
+            <InputNumber value={coupon.value} min={1} max={coupon.kind === 'percent' ? 100 : undefined} onChange={(v) => setCoupon({ ...coupon, value: coupon.kind === 'percent' ? Math.min(v ?? 0, 100) : (v ?? 0) })} />
           </Field>
           <Field label={L('Max uses (0=∞)', 'سقف استفاده (۰=∞)')}>
             <InputNumber value={coupon.max_uses ?? 0} min={0} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 0 })} />
           </Field>
-          <Button type="primary" disabled={!coupon.code} onClick={() => ctx.doAct('coupon_save', coupon)}>
+          <Button type="primary" loading={ctx.busy} disabled={!coupon.code || ctx.busy || (coupon.kind === 'percent' && coupon.value > 100)} onClick={() => ctx.doAct('coupon_save', coupon, () => setCoupon({ code: '', kind: 'percent', value: 10, enabled: true }))}>
             {L('Save code', 'ذخیره کد')}
           </Button>
         </Space>
@@ -1124,9 +1244,17 @@ function Discount({ ctx }: { ctx: Ctx }) {
                   <Button size="small" onClick={() => ctx.doAct('coupon_save', { ...c, enabled: !c.enabled })}>
                     {c.enabled ? L('Disable', 'غیرفعال') : L('Enable', 'فعال')}
                   </Button>
-                  <Button size="small" danger onClick={() => ctx.doAct('coupon_delete', { code: c.code })}>
-                    {L('Delete', 'حذف')}
-                  </Button>
+                  <Popconfirm
+                    title={L(`Delete coupon “${c.code}”?`, `کوپن «${c.code}» حذف شود؟`)}
+                    okText={L('Yes, delete', 'بله، حذف کن')}
+                    cancelText={L('Cancel', 'انصراف')}
+                    okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
+                    onConfirm={() => { if (!ctx.busy) ctx.doAct('coupon_delete', { code: c.code }) }}
+                  >
+                    <Button size="small" danger loading={ctx.busy} disabled={ctx.busy}>
+                      {L('Delete', 'حذف')}
+                    </Button>
+                  </Popconfirm>
                 </Space>
               ),
             },
@@ -1196,7 +1324,7 @@ function Join({ ctx }: { ctx: Ctx }) {
             >
               {L('Add channel', 'افزودن کانال')}
             </Button>
-            <Button onClick={() => ctx.doAct('join_test')}>{L('Test channels', 'تست کانال‌ها')}</Button>
+            <Button loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('join_test')}>{L('Test channels', 'تست کانال‌ها')}</Button>
             <SaveBar ctx={ctx} />
           </Space>
           {fa && <Typography.Text type="secondary">بعد از افزودن، «ذخیره» را بزنید تا در ربات اعمال شود.</Typography.Text>}
@@ -1268,7 +1396,7 @@ function Education({ ctx }: { ctx: Ctx }) {
           <Card key={i} size="small">
             <Space orientation="vertical" size={10} style={{ width: '100%' }}>
               <Space wrap>
-                <Input value={g.title} onChange={(e) => update(i, { title: e.target.value })} placeholder={L('Title', 'عنوان')} style={{ width: 280 }} />
+                <Input value={g.title} onChange={(e) => update(i, { title: e.target.value })} placeholder={L('Title', 'عنوان')} style={{ width: '100%', maxWidth: 280 }} />
                 <Switch checked={g.enabled !== false} onChange={(v) => update(i, { enabled: v })} />
                 <Button danger size="small" onClick={() => ctx.set({ education: guides.filter((_, j) => j !== i) })}>
                   {L('Delete', 'حذف')}
@@ -1361,6 +1489,7 @@ function Tools({ ctx }: { ctx: Ctx }) {
   const { d, L } = ctx
   const { message } = App.useApp()
   const [restoreText, setRestoreText] = useState('')
+  const [backupBusy, setBackupBusy] = useState(false)
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <Card title={L('Bot settings backup', 'بکاپ تنظیمات ربات')}>
@@ -1374,14 +1503,24 @@ function Tools({ ctx }: { ctx: Ctx }) {
           <Space wrap>
             <Button
               type="primary"
+              loading={backupBusy}
+              disabled={backupBusy}
               onClick={async () => {
-                const res = await post<{ result: any }>('/api/sales-panel', { action: 'backup_export' })
-                const blob = new Blob([JSON.stringify(res.result, null, 2)], { type: 'application/json' })
-                const a = document.createElement('a')
-                a.href = URL.createObjectURL(blob)
-                a.download = 'rmd-sales-backup.json'
-                a.click()
-                URL.revokeObjectURL(a.href)
+                if (backupBusy) return
+                setBackupBusy(true)
+                try {
+                  const res = await post<{ result: any }>('/api/sales-panel', { action: 'backup_export' })
+                  const blob = new Blob([JSON.stringify(res.result, null, 2)], { type: 'application/json' })
+                  const a = document.createElement('a')
+                  a.href = URL.createObjectURL(blob)
+                  a.download = 'rmd-sales-backup.json'
+                  a.click()
+                  URL.revokeObjectURL(a.href)
+                } catch (e) {
+                  void message.error(errText(e, L('Backup download failed', 'دانلود بکاپ انجام نشد')))
+                } finally {
+                  setBackupBusy(false)
+                }
               }}
             >
               {L('Download backup', 'دانلود بکاپ')}

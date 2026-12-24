@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { post } from '../../../api/client'
 import type { SalesPlan } from '../../../api/types'
 import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../lib/panel'
+import { LoadError } from '../../../components/ui'
 
 // Sales bot (Settings > Sales bot, also the "Orders / Sales bot" nav entry):
 // connection, plans & prices, card-to-card payment, then bot texts folded
@@ -160,6 +161,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
   // built config too — otherwise that field can never be saved from
   // the connection card (e.g. BotWebPanel part="connection").
   const saveConnection = (nextEnabled: boolean) => {
+    if (!bot.data) return
     const config = buildConfig()
     saveBot.mutate({
       enabled: nextEnabled,
@@ -170,6 +172,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
   }
 
   const saveConfig = () => {
+    if (!bot.data) return
     const config = buildConfig()
     if (!config) return
     saveBot.mutate({
@@ -181,7 +184,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
   }
 
   const statusText = [
-    enabled ? L('On', 'روشن') : L('Off', 'خاموش'),
+    !bot.data ? '—' : enabled ? L('On', 'روشن') : L('Off', 'خاموش'),
     botName ? `@${botName.replace(/^@/, '')}` : null,
     bot.data && !bot.data.has_token ? L('No token saved', 'توکنی ثبت نشده') : null,
     bot.data?.webhook_connected === true ? L('Webhook connected', 'Webhook وصل است') : null,
@@ -192,6 +195,9 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
 
   const show = (p: SalesBotPart) => part === 'all' || part === p
   return (
+    <>
+    {bot.error && !bot.data && <LoadError error={bot.error} onRetry={() => void bot.refetch()} />}
+    <fieldset disabled={!bot.data} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       {show('connection') && (
       <Card title={L('Sales bot', 'ربات فروش')} loading={bot.isLoading}>
@@ -531,10 +537,10 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                   }
                   seen.add(key)
                 }
+                if (!bot.data) return
+                // Plans only: enabled/channel_id from an unloaded or
+                // stale form must never overwrite the stored values.
                 saveBot.mutate({
-                  enabled,
-                  token: '',
-                  channel_id: botChannel,
                   plans: plans.map((x) => ({ ...x, profile_plan: 'gaming', name: x.name.trim() || profileLabel('gaming', fa) })),
                 })
               }}
@@ -656,5 +662,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
       </Card>
       )}
     </Space>
+    </fieldset>
+    </>
   )
 }

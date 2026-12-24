@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -466,10 +467,18 @@ func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, dat
 	}
 	delivery.DurationMS = time.Since(start).Milliseconds()
 	if ws.db != nil {
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 			st.Deliveries = append(st.Deliveries, delivery)
 			return nil
-		})
+		}); err != nil {
+			// Never swallow a lost delivery record.
+			log.Printf("[WEBHOOK] delivery %s (%s) record failed: %v", delivery.ID, event, err)
+			delivery.Success = false
+			if delivery.Error != "" {
+				delivery.Error += "; "
+			}
+			delivery.Error += "delivery record could not be stored: " + err.Error()
+		}
 	}
 	return delivery
 }

@@ -3,16 +3,19 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"whiteprivatedns/internal/crypto"
 	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/service"
 )
 
 // Bot scopes + panel sales.
@@ -48,9 +51,28 @@ func salesBotStateKey(scope string) string {
 }
 
 func (ws *WebServer) loadSalesBotStateForScope(scope string) *salesBotState {
+	st, _ := ws.loadSalesBotStateForScopeErr(scope)
+	return st
+}
+
+func (ws *WebServer) loadSalesBotStateForScopeErr(scope string) (*salesBotState, error) {
 	st := &salesBotState{}
 	if ws.db != nil {
-		_ = ws.db.GetSetting(salesBotStateKey(scope), st)
+		if err := ws.db.GetSetting(salesBotStateKey(scope), st); err != nil {
+			st.loadErr = err
+			st.Users = map[string]*salesBotUser{}
+			st.Orders = map[string]*salesBotOrder{}
+			st.Subscriptions = map[string]*salesBotSubscription{}
+			st.Requests = map[string]*salesBotRequest{}
+			st.Reminders = map[string]int64{}
+			st.TrialClaims = map[string]*salesBotTrialClaim{}
+			st.BlockedUsers = map[string]bool{}
+			st.LinkAttempts = map[string][]int64{}
+			st.Coupons = map[string]*salesCoupon{}
+			st.Tickets = map[string]*salesTicket{}
+			st.Shop.ensure()
+			return st, err
+		}
 	}
 	if st.Users == nil {
 		st.Users = map[string]*salesBotUser{}
@@ -83,11 +105,17 @@ func (ws *WebServer) loadSalesBotStateForScope(scope string) *salesBotState {
 		st.Tickets = map[string]*salesTicket{}
 	}
 	st.Shop.ensure()
-	return st
+	return st, nil
 }
 
-func (ws *WebServer) saveSalesBotStateForScope(scope string, st *salesBotState) {
-	_ = ws.db.SetSetting(salesBotStateKey(scope), st)
+func (ws *WebServer) saveSalesBotStateForScope(scope string, st *salesBotState) error {
+	if st != nil && st.loadErr != nil {
+		return st.loadErr
+	}
+	if ws.db == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	return ws.db.SetSetting(salesBotStateKey(scope), st)
 }
 
 // resellerBotSettings builds the bot record a reseller scope runs
@@ -127,13 +155,22 @@ func (ws *WebServer) resellerBotSettings(r *database.Reseller) salesBotSettings 
 		_ = json.Unmarshal([]byte(r.BotPlansJSON), &bot.Plans)
 	}
 	if len(bot.Plans) == 0 {
-		for _, p := range master.Plans {
-			if len(r.AllowedPlans) == 0 || containsStr(r.AllowedPlans, p.ID) {
-				bot.Plans = append(bot.Plans, p)
-			}
-		}
+		bot.Plans = inheritedResellerPlans(r, master.Plans)
 	}
 	return bot
+}
+
+// inheritedResellerPlans is the master plan set a reseller bot sells
+// when it has no plans of its own. AllowedPlans names profile plans
+// (e.g. "gaming"), not plan IDs.
+func inheritedResellerPlans(r *database.Reseller, masterPlans []service.SalesPlan) []service.SalesPlan {
+	var out []service.SalesPlan
+	for _, plan := range masterPlans {
+		if len(r.AllowedPlans) == 0 || containsStr(r.AllowedPlans, plan.ProfilePlan) {
+			out = append(out, plan)
+		}
+	}
+	return out
 }
 
 func containsStr(list []string, v string) bool {
@@ -147,7 +184,8 @@ func containsStr(list []string, v string) bool {
 
 // persistResellerBotSettings writes bot-record changes made during a
 // scoped pass (admin screens inside the bot) back to the reseller.
-func (ws *WebServer) persistResellerBotSettings(r *database.Reseller, bot salesBotSettings) {
+func (ws *WebServer) persistResellerBotSettings(r *database.Reseller, bot salesBotSettings) error {
+	oldToken := r.BotToken
 	r.BotEnabled = bot.Enabled
 	if bot.Token != "" {
 		r.BotToken = bot.Token
@@ -171,13 +209,32 @@ func (ws *WebServer) persistResellerBotSettings(r *database.Reseller, bot salesB
 	} else {
 		r.BotTrialDays = 0
 	}
+	// Inherited master plans are not persisted: a later master price
+	// change must reach this bot. Only a plan set that differs from
+	// the inherited one is the reseller's own and is stored.
 	if len(bot.Plans) > 0 {
-		if raw, err := json.Marshal(bot.Plans); err == nil {
+		inherited := inheritedResellerPlans(r, ws.loadSalesBot().Plans)
+		if reflect.DeepEqual(bot.Plans, inherited) {
+			r.BotPlansJSON = ""
+		} else if raw, err := json.Marshal(bot.Plans); err == nil {
 			r.BotPlansJSON = string(raw)
+		} else {
+			return err
 		}
 	}
+	// Token rotation inside the bot: the old bot must stop receiving
+	// updates and the old webhook secret must die with it.
+	if oldToken != "" && r.BotToken != oldToken {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = ws.telegramCall(ctx, oldToken, "deleteWebhook",
+			map[string]any{"drop_pending_updates": false}, nil)
+		cancel()
+		r.BotWebhookSecret = sbRandomHex(16)
+		r.BotWebhookConnected = false
+		r.BotWebhookURL = ""
+	}
 	r.UpdatedAt = time.Now().Unix()
-	_ = ws.db.SaveReseller(*r)
+	return ws.db.SaveReseller(*r)
 }
 
 type salesScopeSwap struct {
@@ -187,83 +244,176 @@ type salesScopeSwap struct {
 }
 
 // recoverSalesScopeSwap restores master bot/state after a crash
-// mid-swap. Caller holds salesBotMu (or is starting up).
-func (ws *WebServer) recoverSalesScopeSwap() {
-	rawMsg, ok, _ := ws.db.GetSettingRaw(salesScopeSwapBackupKey)
+// mid-swap. Caller holds salesBotMu (or is starting up). The backup
+// is cleared only after a successful restore; a corrupt backup is
+// kept (and reported) instead of being silently dropped.
+func (ws *WebServer) recoverSalesScopeSwap() error {
+	if ws.db == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	rawMsg, ok, err := ws.db.GetSettingRaw(salesScopeSwapBackupKey)
+	if err != nil {
+		return err
+	}
 	raw := string(rawMsg)
 	if !ok || raw == "" || raw == `""` {
-		return
+		return nil
 	}
 	var swap salesScopeSwap
-	if err := json.Unmarshal([]byte(raw), &swap); err == nil {
-		if swap.MasterBot != "" {
-			_ = ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage(swap.MasterBot))
-		}
-		if swap.MasterState != "" {
-			_ = ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage(swap.MasterState))
+	if err := json.Unmarshal([]byte(raw), &swap); err != nil {
+		return fmt.Errorf("corrupt sales scope swap backup: %w", err)
+	}
+	for _, part := range []string{swap.MasterBot, swap.MasterState} {
+		if part != "" && !json.Valid([]byte(part)) {
+			return fmt.Errorf("corrupt sales scope swap backup: invalid master snapshot")
 		}
 	}
-	_ = ws.db.SetSettingRaw(salesScopeSwapBackupKey, json.RawMessage(`""`))
+	if swap.MasterBot != "" {
+		if err := ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage(swap.MasterBot)); err != nil {
+			return err
+		}
+	}
+	if swap.MasterState != "" {
+		if err := ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage(swap.MasterState)); err != nil {
+			return err
+		}
+	}
+	return ws.db.SetSettingRaw(salesScopeSwapBackupKey, json.RawMessage(`""`))
 }
 
 // withResellerBotScope runs fn with the reseller's bot+state swapped
-// into the runtime's setting keys. Caller holds salesBotMu.
-func (ws *WebServer) withResellerBotScope(r *database.Reseller, fn func()) {
-	ws.recoverSalesScopeSwap()
-	masterBotMsg, _, _ := ws.db.GetSettingRaw(salesBotSettingKey)
-	masterStateMsg, _, _ := ws.db.GetSettingRaw(salesBotStateSettingKey)
+// into the runtime's setting keys. Caller holds salesBotMu. Every
+// step's error is reported; the master snapshot is restored in a
+// defer (even on panic) and the crash backup is cleared only after
+// that restore succeeds.
+func (ws *WebServer) withResellerBotScope(r *database.Reseller, fn func()) (err error) {
+	if ws.db == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	if err := ws.recoverSalesScopeSwap(); err != nil {
+		return err
+	}
+	masterBotMsg, _, err := ws.db.GetSettingRaw(salesBotSettingKey)
+	if err != nil {
+		return err
+	}
+	masterStateMsg, _, err := ws.db.GetSettingRaw(salesBotStateSettingKey)
+	if err != nil {
+		return err
+	}
 	masterBot, masterState := string(masterBotMsg), string(masterStateMsg)
-	backup, _ := json.Marshal(salesScopeSwap{MasterBot: masterBot, MasterState: masterState, Scope: r.ID})
-	_ = ws.db.SetSettingRaw(salesScopeSwapBackupKey, backup)
+	backup, err := json.Marshal(salesScopeSwap{MasterBot: masterBot, MasterState: masterState, Scope: r.ID})
+	if err != nil {
+		return err
+	}
+	if err := ws.db.SetSettingRaw(salesScopeSwapBackupKey, backup); err != nil {
+		return err
+	}
+
+	// restore persists the scoped records (when persist is true) and
+	// puts the master snapshot back. The backup survives any
+	// restore failure so the next pass can recover.
+	restore := func(persist bool) error {
+		var firstErr error
+		note := func(e error) {
+			if e != nil && firstErr == nil {
+				firstErr = e
+			}
+		}
+		if persist {
+			raw, ok, e := ws.db.GetSettingRaw(salesBotStateSettingKey)
+			note(e)
+			if e == nil && ok && len(raw) > 0 {
+				note(ws.db.SetSettingRaw(salesBotStateKey(r.ID), raw))
+				var st salesBotState
+				if e := json.Unmarshal([]byte(raw), &st); e != nil {
+					note(e)
+				} else if len(st.Shop.Gateways) > 0 {
+					if gw, e := json.Marshal(st.Shop.Gateways); e != nil {
+						note(e)
+					} else {
+						r.BotGatewaysJSON = string(gw)
+					}
+					r.BotReferralPercent = st.Shop.ReferralPercent
+				}
+			}
+			raw, ok, e = ws.db.GetSettingRaw(salesBotSettingKey)
+			note(e)
+			if e == nil && ok && len(raw) > 0 {
+				var after salesBotSettings
+				if e := json.Unmarshal([]byte(raw), &after); e != nil {
+					note(e)
+				} else {
+					note(ws.persistResellerBotSettings(r, after))
+				}
+			}
+		}
+		restoreBot := masterBot
+		if restoreBot == "" {
+			restoreBot = "{}"
+		}
+		restoreState := masterState
+		if restoreState == "" {
+			restoreState = "{}"
+		}
+		botErr := ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage(restoreBot))
+		stateErr := ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage(restoreState))
+		if botErr != nil || stateErr != nil {
+			note(botErr)
+			note(stateErr)
+			return firstErr // backup kept for recovery
+		}
+		note(ws.db.SetSettingRaw(salesScopeSwapBackupKey, json.RawMessage(`""`)))
+		return firstErr
+	}
 
 	bot := ws.resellerBotSettings(r)
-	if raw, err := json.Marshal(bot); err == nil {
-		_ = ws.db.SetSettingRaw(salesBotSettingKey, raw)
+	rawBot, err := json.Marshal(bot)
+	if err != nil {
+		_ = restore(false)
+		return err
 	}
-	state := ws.loadSalesBotStateForScope(r.ID)
+	if err := ws.db.SetSettingRaw(salesBotSettingKey, rawBot); err != nil {
+		_ = restore(false)
+		return err
+	}
+	state, err := ws.loadSalesBotStateForScopeErr(r.ID)
+	if err != nil {
+		_ = restore(false)
+		return err
+	}
 	// Gateway configs live in state.Shop; seed from the reseller
 	// record when the scoped state has none yet.
 	if len(state.Shop.Gateways) == 0 && r.BotGatewaysJSON != "" {
-		_ = json.Unmarshal([]byte(r.BotGatewaysJSON), &state.Shop.Gateways)
+		if err := json.Unmarshal([]byte(r.BotGatewaysJSON), &state.Shop.Gateways); err != nil {
+			_ = restore(false)
+			return err
+		}
 	}
 	if state.Shop.ReferralPercent == 0 && r.BotReferralPercent > 0 {
 		state.Shop.ReferralPercent = r.BotReferralPercent
 	}
-	ws.saveSalesBotStateForScope("", state)
+	if err := ws.saveSalesBotStateForScope("", state); err != nil {
+		_ = restore(false)
+		return err
+	}
 
 	ws.salesScope = r.ID
-	defer func() { ws.salesScope = "" }()
+	defer func() {
+		ws.salesScope = ""
+		if rec := recover(); rec != nil {
+			_ = restore(true)
+			panic(rec)
+		}
+		if rerr := restore(true); rerr != nil && err == nil {
+			err = rerr
+		}
+		if err == nil {
+			ws.sweepResellerBotClients(r)
+		}
+	}()
 	fn()
-
-	// Persist scoped records, then restore the master snapshot.
-	if raw, ok, _ := ws.db.GetSettingRaw(salesBotStateSettingKey); ok && len(raw) > 0 {
-		_ = ws.db.SetSettingRaw(salesBotStateKey(r.ID), raw)
-		var st salesBotState
-		if err := json.Unmarshal([]byte(raw), &st); err == nil && len(st.Shop.Gateways) > 0 {
-			if gw, err := json.Marshal(st.Shop.Gateways); err == nil {
-				r.BotGatewaysJSON = string(gw)
-			}
-			r.BotReferralPercent = st.Shop.ReferralPercent
-		}
-	}
-	if raw, ok, _ := ws.db.GetSettingRaw(salesBotSettingKey); ok && len(raw) > 0 {
-		var after salesBotSettings
-		if err := json.Unmarshal([]byte(raw), &after); err == nil {
-			ws.persistResellerBotSettings(r, after)
-		}
-	}
-	if masterBot != "" {
-		_ = ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage(masterBot))
-	} else {
-		_ = ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage("{}"))
-	}
-	if masterState != "" {
-		_ = ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage(masterState))
-	} else {
-		_ = ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage("{}"))
-	}
-	_ = ws.db.SetSettingRaw(salesScopeSwapBackupKey, json.RawMessage(`""`))
-	ws.sweepResellerBotClients(r)
+	return nil
 }
 
 // sweepResellerBotClients assigns ownership for clients the scoped
@@ -291,7 +441,17 @@ func (ws *WebServer) sweepResellerBotClients(r *database.Reseller) {
 	changed := false
 	for clientID := range markers {
 		c, err := ws.db.GetClientRaw(clientID)
-		if err != nil || c.OwnerResellerID != "" {
+		if err != nil {
+			continue
+		}
+		if c.OwnerResellerID == r.ID {
+			// Renewal of an already-owned client: the gateway
+			// config must still bump so nodes see the new expiry.
+			ws.trackResellerUserBilling(c.ID, r.ID, time.Now().Unix())
+			changed = true
+			continue
+		}
+		if c.OwnerResellerID != "" {
 			continue
 		}
 		c.OwnerResellerID = r.ID
@@ -322,6 +482,13 @@ func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *htt
 		return
 	}
 	q := r.URL.Query()
+	// A disabled reseller bot serves no mini app and no updates.
+	// The payment callback stays open so an already-paid order can
+	// still settle (money already moved).
+	if !reseller.BotEnabled && q.Get("pay") != "callback" {
+		http.NotFound(w, r)
+		return
+	}
 	switch {
 	case q.Get("app") == "miniapp" && r.Method == http.MethodGet:
 		ws.serveMiniAppPage(w, r)
@@ -345,8 +512,9 @@ func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *htt
 		http.NotFound(w, r)
 		return
 	}
-	if reseller.BotWebhookSecret != "" &&
-		r.Header.Get("X-Telegram-Bot-Api-Secret-Token") != reseller.BotWebhookSecret {
+	secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
+	if reseller.BotWebhookSecret == "" ||
+		subtle.ConstantTimeCompare([]byte(secret), []byte(reseller.BotWebhookSecret)) != 1 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -367,13 +535,19 @@ func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *htt
 // token change, or disconnects it when cleared/disabled.
 func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Reseller) {
 	if r.BotToken == "" || !r.BotEnabled || !r.Enabled {
+		// Disconnect for real: delete the webhook with the stored
+		// token and rotate the secret so a leaked old secret (or a
+		// webhook Telegram kept) can never authenticate again.
+		if r.BotToken != "" {
+			_ = ws.telegramCall(ctx, r.BotToken, "deleteWebhook",
+				map[string]any{"drop_pending_updates": false}, nil)
+		}
+		r.BotWebhookSecret = sbRandomHex(16)
 		r.BotWebhookConnected = false
+		r.BotWebhookURL = ""
 		r.UpdatedAt = time.Now().Unix()
 		_ = ws.db.SaveReseller(*r)
 		return
-	}
-	if r.BotWebhookSecret == "" {
-		r.BotWebhookSecret = sbRandomHex(16)
 	}
 	origin := ws.salesPublicOrigin()
 	if origin == "" {
@@ -395,8 +569,13 @@ func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Resel
 	if me.Username != "" {
 		r.BotUsername = me.Username
 	}
+	// Fresh secret on every (re)connect: a token rotation therefore
+	// always kills the previous secret. It is stored only after
+	// Telegram accepts it, so a failed setWebhook keeps the old
+	// working pair instead of stranding the bot.
+	secret := sbRandomHex(16)
 	payload := map[string]any{
-		"url": webhookURL, "secret_token": r.BotWebhookSecret,
+		"url": webhookURL, "secret_token": secret,
 		"allowed_updates": []string{"message", "callback_query"},
 	}
 	if err := ws.telegramCall(ctx, r.BotToken, "setWebhook", payload, nil); err != nil {
@@ -405,6 +584,7 @@ func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Resel
 		_ = ws.db.SaveReseller(*r)
 		return
 	}
+	r.BotWebhookSecret = secret
 	r.BotWebhookURL = webhookURL
 	r.BotWebhookConnected = true
 	r.BotWebhookError = ""
@@ -450,8 +630,12 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 		// Repeat purchase returns the existing panel; a paid panel
 		// order tops its wallet up instead of creating a second one.
 		if order.Kind == "panel" && order.Price > 0 {
-			_, _, _ = ws.creditResellerWallet(existing.ID, order.Price, "panel_purchase", order.ID, rt.now, "شارژ پنل")
+			if _, _, err := ws.creditResellerWallet(existing.ID, order.Price, "panel_purchase", order.ID, rt.now, "شارژ پنل"); err != nil {
+				return nil, "", err
+			}
 		}
+		// No password is known for an existing panel; delivery text
+		// tells the buyer how to reset it instead of pretending.
 		return existing, "", nil
 	}
 	settings := ws.loadPaygSettings()
@@ -485,9 +669,6 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 			}
 		}
 	}
-	if err := ws.db.SaveReseller(*reseller); err != nil {
-		return nil, "", err
-	}
 	wallet := &database.ResellerWallet{ResellerID: reseller.ID, CreatedAt: now, UpdatedAt: now}
 	if trial {
 		days := rt.shop().PanelTrialDays
@@ -500,18 +681,40 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 		}
 		wallet.BillingMode = database.BillingTrial
 		wallet.TrialEndsAt = now + int64(days)*24*3600
+		// Trial caps ride the first save: a second save whose error
+		// was swallowed used to leave an uncapped trial panel.
 		reseller.MaxUsers = maxUsers
 		reseller.ExpiresAt = wallet.TrialEndsAt
-		_ = ws.db.SaveReseller(*reseller)
 	} else {
 		wallet.BillingMode = database.BillingPayg
 		wallet.LastBilledAt = now
 	}
+	if err := ws.db.SaveReseller(*reseller); err != nil {
+		return nil, "", err
+	}
 	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+		// The reseller row (and its password hash) already exists.
+		// Reset the password to a fresh known value and hand that
+		// back with the error path's retry: the next provision
+		// attempt finds the existing panel, so without this the
+		// buyer would own a panel whose password nobody knows.
+		if hash2, herr := crypto.HashPassword(password); herr == nil {
+			reseller.PasswordHash = hash2
+			_ = ws.db.SaveReseller(*reseller)
+		}
 		return nil, "", err
 	}
 	if order.Kind == "panel" && order.Price > 0 {
 		if _, _, err := ws.creditResellerWallet(reseller.ID, order.Price, "panel_purchase", order.ID, rt.now, "موجودی اولیه پنل"); err != nil {
+			// Panel exists but is unfunded; keep the password
+			// recoverable by resetting it to the value this
+			// attempt generated, and surface the error so the
+			// order stays pending for an admin retry. Delivery
+			// for an existing panel explains password reset.
+			if hash2, herr := crypto.HashPassword(password); herr == nil {
+				reseller.PasswordHash = hash2
+				_ = ws.db.SaveReseller(*reseller)
+			}
 			return nil, "", err
 		}
 	}
@@ -533,8 +736,10 @@ func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Res
 		shopText(lang, "🖥 <b>پنل شما آماده است</b>", "🖥 <b>Your panel is ready</b>"), "",
 	}
 	if origin := ws.salesPublicOrigin(); origin != "" {
+		// Never hand out the master admin path: resellers sign in
+		// on the neutral reseller surface.
 		lines = append(lines, shopText(lang, "آدرس ورود:", "Login address:"),
-			"<code>"+sbEsc(origin+ws.adminPath()+"/resellers")+"</code>")
+			"<code>"+sbEsc(origin+"/resellers")+"</code>")
 	}
 	lines = append(lines,
 		fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "نام کاربری", "Username"), sbEsc(reseller.Username)))
@@ -543,6 +748,10 @@ func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Res
 			fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "رمز عبور", "Password"), sbEsc(password)),
 			shopText(lang, "رمز را همین حالا ذخیره کنید؛ دوباره نشان داده نمی‌شود.",
 				"Save the password now; it will not be shown again."))
+	} else {
+		lines = append(lines, shopText(lang,
+			"اگر رمز پنل را ندارید، از پشتیبانی همین ربات درخواست ریست رمز کنید.",
+			"If you do not have the panel password, ask this bot's support to reset it."))
 	}
 	lines = append(lines, "",
 		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی پنل", "Panel balance"), sbFormatPrice(balance, lang)),
@@ -612,6 +821,9 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 	if !ws.panelSellEnabled() {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
+	if payMethod == "free" && !(kind == "panel_trial" && amount == 0) {
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
 	settings := ws.loadPaygSettings()
 	switch kind {
 	case "panel":
@@ -636,6 +848,10 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 	}
 	if amount > shopTopupMax {
 		return nil, "", "", &checkoutError{"amount_invalid"}
+	}
+	if payMethod == "free" && !(kind == "panel_trial" && amount == 0) {
+		// "free" is internal-only for the zero-amount trial.
+		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
 	if isSplitPayMethod(payMethod) {
 		if kind != "panel" {
@@ -1056,91 +1272,11 @@ func (ws *WebServer) handleSalesBotWebhookEntry(w http.ResponseWriter, r *http.R
 	ws.handleSalesBotWebhook(w, r)
 }
 
+// handlePanelMiniAppAPI serves panel mini-app actions through the
+// exact same gated path as the main mini app (origin, blocked,
+// rules, expected_wallet_share, settle reporting). Caller holds
+// salesBotMu.
 func (ws *WebServer) handlePanelMiniAppAPI(w http.ResponseWriter, r *http.Request, body []byte) {
-	writeJSON := func(status int, payload map[string]any) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(payload)
-	}
-	if !ws.panelSellEnabled() {
-		writeJSON(http.StatusOK, map[string]any{"ok": false, "error": "panel_unavailable"})
-		return
-	}
-	bot := ws.loadSalesBot()
-	if !bot.Enabled || bot.Token == "" {
-		writeJSON(http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "bot_off"})
-		return
-	}
-	var req miniAppRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSON(http.StatusBadRequest, map[string]any{"ok": false, "error": "bad_request"})
-		return
-	}
-	tgUser, err := verifyInitData(req.InitData, bot.Token, time.Now())
-	if err != nil {
-		writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "bad_init_data"})
-		return
-	}
-	rt := ws.newSalesBotRuntime(r.Context(), bot)
-	defer rt.saveState()
-	shim := tgUserShim(tgUser)
-	u := rt.user(&shim)
-	settings := ws.loadPaygSettings()
-	panelState := func() map[string]any {
-		out := map[string]any{
-			"sell_mode": settings.SellMode, "min_charge": settings.MinCharge,
-			"panel_min_balance": settings.PanelMinBalance,
-			"fixed_hourly":      settings.FixedHourly, "user_hourly": settings.UserHourly,
-			"has_panel": false,
-		}
-		if existing := ws.resellerByTelegramID(u.ID); existing != nil {
-			wallet, _ := ws.db.GetResellerWallet(existing.ID)
-			out["has_panel"] = true
-			out["username"] = existing.Username
-			out["node_mode"] = existing.NodeMode
-			if wallet != nil {
-				out["balance"] = wallet.BalanceMicro / paygMicro
-				out["billing_mode"] = wallet.BillingMode
-				out["suspended"] = wallet.Suspended
-			}
-		}
-		return out
-	}
-	switch req.Action {
-	case "panel_state":
-		writeJSON(http.StatusOK, map[string]any{"ok": true, "panel": panelState()})
-	case "panel_buy", "panel_charge", "panel_trial":
-		kind := map[string]string{
-			"panel_buy": "panel", "panel_charge": "panel_wallet", "panel_trial": "panel_trial",
-		}[req.Action]
-		amount := req.Amount
-		if kind == "panel" && amount < settings.PanelMinBalance {
-			amount = settings.PanelMinBalance
-		}
-		payMethod := req.PayMethod
-		if kind == "panel_trial" {
-			payMethod = "free"
-		}
-		if payMethod == "" {
-			payMethod = "wallet"
-		}
-		order, payURL, note, err := rt.createPanelOrder(u, kind, amount, payMethod, req.GatewayID, req.Receipt)
-		if err != nil {
-			code := "plan_unavailable"
-			if ce, ok := err.(*checkoutError); ok {
-				code = ce.code
-			}
-			writeJSON(http.StatusOK, map[string]any{"ok": false, "error": code,
-				"message": checkoutErrText(u.Lang, code)})
-			return
-		}
-		writeJSON(http.StatusOK, map[string]any{
-			"ok": true, "order_id": order.ID, "status": order.Status,
-			"price": order.Price, "wallet_used": order.WalletUsed,
-			"external_due": orderExternalDue(order),
-			"pay_url":      payURL, "note": note, "panel": panelState(),
-		})
-	default:
-		writeJSON(http.StatusOK, map[string]any{"ok": false, "error": "unknown_action"})
-	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	ws.handleMiniAppAPI(w, r)
 }

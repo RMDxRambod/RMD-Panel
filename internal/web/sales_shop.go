@@ -144,8 +144,15 @@ type salesShopConfig struct {
 	MiscShowErrors     bool  `json:"misc_show_errors,omitempty"`
 
 	Scheduled         []salesScheduledBroadcast `json:"scheduled_broadcasts,omitempty"`
+	BulkRuns          map[string]salesBulkRun   `json:"bulk_runs,omitempty"`
 	LastDailyReportAt int64                     `json:"last_daily_report_at,omitempty"`
 	LastCapAlertAt    int64                     `json:"last_cap_alert_at,omitempty"`
+}
+
+type salesBulkRun struct {
+	Charged   int   `json:"charged"`
+	Extended  int   `json:"extended"`
+	CreatedAt int64 `json:"created_at"`
 }
 
 func shopBool(p *bool, def bool) bool {
@@ -311,6 +318,18 @@ func (rt *salesBotRuntime) walletUser(userID int64) *salesBotUser {
 // The caller saves state; balance + ledger entry commit together.
 func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string) (int64, bool) {
 	u := rt.walletUser(userID)
+	// Idempotent credits: a settle retry after a save failure must
+	// not credit the same order twice.
+	if delta > 0 && orderID != "" {
+		switch kind {
+		case "topup_card", "topup_online", "cashback", "commission", "gift":
+			for _, txn := range rt.state.WalletTxns {
+				if txn.TelegramUser == userID && txn.Kind == kind && txn.OrderID == orderID {
+					return u.WalletBalance, true
+				}
+			}
+		}
+	}
 	if delta < 0 && u.WalletBalance+delta < 0 {
 		return u.WalletBalance, false
 	}
@@ -322,6 +341,16 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 	})
 	if len(rt.state.WalletTxns) > shopWalletTxnCap {
 		rt.state.WalletTxns = rt.state.WalletTxns[len(rt.state.WalletTxns)-shopWalletTxnCap:]
+	}
+	if delta > 0 {
+		switch kind {
+		case "topup_card", "topup_online", "gift", "commission", "cashback", "admin_adjust", "refund":
+			rt.ws.emitPublicEvent("wallet.charged", map[string]any{
+				"telegram_user_id": userID, "amount": delta,
+				"balance": u.WalletBalance, "kind": kind, "order_id": orderID,
+				"scope": rt.ws.salesScope,
+			})
+		}
 	}
 	return u.WalletBalance, true
 }
@@ -648,8 +677,10 @@ func (rt *salesBotRuntime) redeemGift(u *salesBotUser, code string) (int64, stri
 	}
 	c.UsedCount++
 	c.UsedBy[strconv.FormatInt(u.ID, 10)]++
-	rt.walletMove(u.ID, c.Value, "gift", "")
-	rt.saveState()
+	rt.walletMove(u.ID, c.Value, "gift", "gift:"+normalizeCouponCode(code)+":"+strconv.Itoa(c.UsedCount))
+	if err := rt.saveState(); err != nil {
+		return 0, "save_failed"
+	}
 	return c.Value, ""
 }
 
@@ -908,6 +939,9 @@ func (rt *salesBotRuntime) newShopOrder(u *salesBotUser, kind string, plan servi
 // order goes back to pending (Paid stays set, so an admin rejection
 // refunds to the wallet) and an error is returned.
 func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
+	if rt.state.loadErr != nil {
+		return rt.state.loadErr
+	}
 	if order.Status == "approved" {
 		return nil
 	}
@@ -920,15 +954,16 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 			return err
 		}
 		rt.afterOrderApproved(order)
-		rt.saveState()
-		return nil
+		return rt.saveState()
 	}
 	if order.Kind == "gateway_test" {
 		// 1,000-toman gateway probe from the web panel: paying it
 		// proves the gateway + callback work; nothing is credited.
 		order.Status = "approved"
 		order.UpdatedAt = rt.now
-		rt.saveState()
+		if err := rt.saveState(); err != nil {
+			return err
+		}
 		for _, id := range rt.alertTargets() {
 			_ = rt.send(id, "✅ تست درگاه "+order.GatewayID+" موفق بود (۱٬۰۰۰ تومان).", nil)
 		}
@@ -943,13 +978,17 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 		}
 		rt.walletMove(order.TelegramUserID, order.Price, kind, order.ID)
 		rt.afterOrderApproved(order)
-		rt.saveState()
+		if err := rt.saveState(); err != nil {
+			return err
+		}
 		rt.notifyWalletCredited(order)
 		return nil
 	}
 	order.Status = "provisioning"
 	order.UpdatedAt = rt.now
-	rt.saveState()
+	if err := rt.saveState(); err != nil {
+		return err
+	}
 	client, err := rt.provisionOrder(order)
 	if err != nil {
 		order.Status = "pending"
@@ -977,7 +1016,9 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 	sub.UpdatedAt = rt.now
 	rt.applyReferralCommission(order)
 	rt.afterOrderApproved(order)
-	rt.saveState()
+	if err := rt.saveState(); err != nil {
+		return err
+	}
 	buyerLang := rt.langOf(order.TelegramUserID)
 	readyKey := "sub_ready"
 	if order.Kind == "renewal" {
@@ -1030,6 +1071,9 @@ func (rt *salesBotRuntime) startOnlinePayment(order *salesBotOrder, gatewayID st
 // the order and, for online payment, the redirect URL and note.
 func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan service.SalesPlan,
 	clientID, couponCode, payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
+	if rt.state.loadErr != nil {
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
 	if !sbValidPlan(plan) {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
@@ -1073,6 +1117,14 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		couponCode = normalizeCouponCode(couponCode)
 	}
 	due := plan.Price - discount
+	if due < 0 {
+		due = 0
+	}
+	if payMethod == "free" && due > 0 {
+		// "free" is internal-only (a fully discounted order); a
+		// buyer-supplied free method must never settle a paid plan.
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
 	if due == 0 {
 		payMethod = "free"
 	}
@@ -1160,7 +1212,10 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 // is charging.
 func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 	payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
-	if isSplitPayMethod(payMethod) || payMethod == "wallet" {
+	if rt.state.loadErr != nil {
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
+	if isSplitPayMethod(payMethod) || payMethod == "wallet" || payMethod == "free" {
 		return nil, "", "", &checkoutError{"amount_invalid"}
 	}
 	if !rt.walletEnabled() {

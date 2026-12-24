@@ -516,6 +516,8 @@ type salesBotOrder struct {
 	CommissionAmount   int64 `json:"commission_amount,omitempty"`
 	CommissionCredited bool  `json:"commission_credited,omitempty"`
 	CallbackAttempts   int   `json:"callback_attempts,omitempty"`
+	CallbackWindowAt   int64 `json:"callback_window_at,omitempty"`
+	ApprovedHooksDone  bool  `json:"approved_hooks_done,omitempty"`
 }
 
 type salesBotSubscription struct {
@@ -572,12 +574,34 @@ type salesBotState struct {
 	NextTicketID int64                   `json:"next_ticket_id,omitempty"`
 	Shop         salesShopConfig         `json:"shop,omitempty"`
 	RecentErrors []string                `json:"recent_errors,omitempty"`
+	// loadErr marks a state that could not be read: saving it would
+	// overwrite the real record with an empty one, so save refuses.
+	loadErr error `json:"-"`
 }
 
 func (ws *WebServer) loadSalesBotState() *salesBotState {
+	st, _ := ws.loadSalesBotStateErr()
+	return st
+}
+
+func (ws *WebServer) loadSalesBotStateErr() (*salesBotState, error) {
 	st := &salesBotState{}
 	if ws.db != nil {
-		_ = ws.db.GetSetting(salesBotStateSettingKey, st)
+		if err := ws.db.GetSetting(salesBotStateSettingKey, st); err != nil {
+			st.loadErr = err
+			st.Users = map[string]*salesBotUser{}
+			st.Orders = map[string]*salesBotOrder{}
+			st.Subscriptions = map[string]*salesBotSubscription{}
+			st.Requests = map[string]*salesBotRequest{}
+			st.Reminders = map[string]int64{}
+			st.TrialClaims = map[string]*salesBotTrialClaim{}
+			st.BlockedUsers = map[string]bool{}
+			st.LinkAttempts = map[string][]int64{}
+			st.Coupons = map[string]*salesCoupon{}
+			st.Tickets = map[string]*salesTicket{}
+			st.Shop.ensure()
+			return st, err
+		}
 	}
 	if st.Users == nil {
 		st.Users = map[string]*salesBotUser{}
@@ -637,13 +661,17 @@ func (ws *WebServer) loadSalesBotState() *salesBotState {
 			sub.Profile = sbGamingProfile(sub.Profile)
 		}
 	}
-	return st
+	return st, nil
 }
 
-func (ws *WebServer) saveSalesBotState(st *salesBotState) {
-	if ws.db != nil {
-		_ = ws.db.SetSetting(salesBotStateSettingKey, st)
+func (ws *WebServer) saveSalesBotState(st *salesBotState) error {
+	if st != nil && st.loadErr != nil {
+		return st.loadErr
 	}
+	if ws.db != nil {
+		return ws.db.SetSetting(salesBotStateSettingKey, st)
+	}
+	return nil
 }
 
 // --- Telegram update shapes ------------------------------------------------------
@@ -727,14 +755,17 @@ func (ws *WebServer) newSalesBotRuntime(ctx context.Context, bot salesBotSetting
 	}
 }
 
-func (rt *salesBotRuntime) saveState() { rt.ws.saveSalesBotState(rt.state) }
+func (rt *salesBotRuntime) saveState() error { return rt.ws.saveSalesBotState(rt.state) }
 
 // saveBot persists bot settings mutated by a bot command (/setprice etc.)
 // so the panel and the bot stay in sync through the one record.
-func (rt *salesBotRuntime) saveBot() {
+func (rt *salesBotRuntime) saveBot() error {
 	migrateBotProfiles(&rt.bot)
-	rt.ws.saveSalesBot(rt.bot)
+	if err := rt.ws.saveSalesBot(rt.bot); err != nil {
+		return err
+	}
 	rt.cfg = service.LoadSalesBotConfig(rt.ws.db)
+	return nil
 }
 
 func (rt *salesBotRuntime) send(chatID int64, text string, keyboard any) error {
@@ -1513,6 +1544,9 @@ func (rt *salesBotRuntime) isBlocked(userID int64) bool {
 // must be durable before provisioning, via saveState).
 func (ws *WebServer) processSalesBotUpdate(ctx context.Context, bot salesBotSettings, update salesBotUpdate) {
 	rt := ws.newSalesBotRuntime(ctx, bot)
+	if rt.state.loadErr != nil {
+		return // never process (or save) over an unreadable state
+	}
 	// Dedupe redelivered updates before any side effect.
 	if update.UpdateID != 0 {
 		for _, id := range rt.state.Processed {
@@ -1550,6 +1584,19 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 	}
 	chatID, userID := msg.Chat.ID, msg.From.ID
 	rt.lastMsgID = msg.MessageID
+	private := msg.Chat.Type == "" || msg.Chat.Type == "private"
+	if !private {
+		// Group messages are not processed at all: no user record,
+		// no new-user notify, no antispam hit, no reaction.
+		lang := "en"
+		if existing := rt.state.Users[strconv.FormatInt(userID, 10)]; existing != nil && existing.Lang != "" {
+			lang = existing.Lang
+		} else if strings.HasPrefix(strings.ToLower(msg.From.LanguageCode), "fa") {
+			lang = "fa"
+		}
+		_ = rt.send(chatID, sbTr(lang, "private_only"), nil)
+		return
+	}
 	isNew := rt.state.Users[strconv.FormatInt(userID, 10)] == nil
 	u := rt.user(msg.From)
 	if isNew {
@@ -1562,11 +1609,6 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 	rt.react(chatID, msg.MessageID, "message")
 	text := strings.TrimSpace(msg.Text)
 	command := sbCommand(text)
-	private := msg.Chat.Type == "" || msg.Chat.Type == "private"
-	if !private {
-		_ = rt.send(chatID, sbTr(lang, "private_only"), nil)
-		return
-	}
 	if rt.isBlocked(userID) && !rt.isAdmin(userID) {
 		_ = rt.send(chatID, sbTr(lang, "blocked"), nil)
 		return
@@ -1670,12 +1712,24 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		rt.showOrders(chatID, lang, userID)
 		return
 	case "/wallet":
+		if !rt.featureOn("wallet") {
+			rt.presentHTML(chatID, shopText(lang, "این بخش در حال حاضر غیرفعال است.", "This section is currently disabled."), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
 		rt.showWallet(chatID, lang, u)
 		return
 	case "/referral":
+		if !rt.featureOn("referral") {
+			rt.presentHTML(chatID, shopText(lang, "این بخش در حال حاضر غیرفعال است.", "This section is currently disabled."), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
 		rt.showReferral(chatID, lang, u)
 		return
 	case "/tickets":
+		if !rt.featureOn("tickets") {
+			rt.presentHTML(chatID, shopText(lang, "این بخش در حال حاضر غیرفعال است.", "This section is currently disabled."), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
 		rt.showTickets(chatID, lang, u)
 		return
 	case "/shop":
@@ -2380,7 +2434,7 @@ func (rt *salesBotRuntime) subscriptionCard(lang string, sub *salesBotSubscripti
 		lines = append(lines, fmt.Sprintf("📊 %s: %.2f GB / %s", sbTr(lang, "used"),
 			float64(client.TrafficUsedBytes)/float64(1024*1024*1024),
 			sbQuotaText(client.TrafficLimitGB, lang)))
-		if link := rt.ws.subscriptionLink(client.Token); link != "" {
+		if link := rt.ws.subscriptionLinkForClient(client); link != "" {
 			lines = append(lines, "🔗 "+sbTr(lang, "link")+":", "<code>"+sbEsc(link)+"</code>")
 		}
 	}
@@ -2429,10 +2483,18 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 	if cb.From == nil {
 		return
 	}
-	u := rt.user(cb.From)
-	lang := u.Lang
 	userID := cb.From.ID
 	chatID := userID
+	if cb.Message != nil && cb.Message.Chat.Type != "" && cb.Message.Chat.Type != "private" {
+		lang := "en"
+		if existing := rt.state.Users[strconv.FormatInt(userID, 10)]; existing != nil && existing.Lang != "" {
+			lang = existing.Lang
+		}
+		rt.answerCallback(cb.ID, sbTr(lang, "private_only"))
+		return
+	}
+	u := rt.user(cb.From)
+	lang := u.Lang
 	if cb.Message != nil {
 		if cb.Message.Chat.ID != 0 {
 			chatID = cb.Message.Chat.ID
@@ -2440,10 +2502,6 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		rt.editChatID, rt.editMsgID = chatID, cb.Message.MessageID
 	}
 	data := strings.TrimSpace(cb.Data)
-	if cb.Message != nil && cb.Message.Chat.Type != "" && cb.Message.Chat.Type != "private" {
-		rt.answerCallback(cb.ID, sbTr(lang, "private_only"))
-		return
-	}
 	if rt.isBlocked(userID) && !rt.isAdmin(userID) {
 		rt.answerCallback(cb.ID, sbTr(lang, "blocked"))
 		return
@@ -3205,8 +3263,8 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		order.DecidedAt = rt.now
 		order.UpdatedAt = rt.now
 		rt.walletMove(order.TelegramUserID, order.Price, "topup_card", order.ID)
+		rt.afterOrderApproved(order)
 		rt.saveState()
-		rt.ws.emitPublicEvent("order.paid", orderView(order))
 		rt.notifyWalletCredited(order)
 		notify("✅ کیف پول خریدار شارژ شد.")
 		return
@@ -3244,8 +3302,10 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 	sub.ExpiresAt = expiry
 	sub.UpdatedAt = rt.now
 	rt.applyReferralCommission(order)
+	// Manual card approval runs the same post-approval hooks as
+	// online settlement: cashback, trust channel, report group.
+	rt.afterOrderApproved(order)
 	rt.saveState()
-	rt.ws.emitPublicEvent("order.paid", orderView(order))
 
 	readyKey := "sub_ready"
 	doneWord := "ساخته"
@@ -3318,6 +3378,18 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 				client = refreshed
 			}
 		}
+		// Renewal of a reseller-owned client must bump gateway
+		// configs (and billing tracking) even though ownership
+		// does not change.
+		if client.OwnerResellerID != "" {
+			rt.ws.trackResellerUserBilling(client.ID, client.OwnerResellerID, rt.now)
+			rt.ws.bumpAllGatewayConfigs(rt.now)
+			if rt.ws.clients != nil {
+				rt.ws.clients.Reload()
+			}
+		} else if rt.ws.salesScope != "" {
+			rt.ws.bumpAllGatewayConfigs(rt.now)
+		}
 		return client, nil
 	}
 	marker := "tg-order:" + order.ID
@@ -3343,7 +3415,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 
 // dnsLines lists the copyable DNS endpoints for a delivery card:
 // plain DNS (public IP), DoH URL and DoT host:port when configured.
-func (rt *salesBotRuntime) dnsLines(lang string) []string {
+func (rt *salesBotRuntime) dnsLines(lang string, dnsClient *database.Client) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(label, value string) {
@@ -3357,9 +3429,9 @@ func (rt *salesBotRuntime) dnsLines(lang string) []string {
 		net.ParseIP(ip) != nil && ip != "127.0.0.1" && ip != "0.0.0.0" {
 		add(sbTr(lang, "dns"), ip)
 	}
-	add("DoH", rt.ws.dohURL())
-	host := ""
-	if rt.ws.tlsSettings != nil {
+	add("DoH", rt.ws.dohURLForClient(dnsClient))
+	host := rt.ws.resellerSubDomain(dnsClient)
+	if host == "" && rt.ws.tlsSettings != nil {
 		host = strings.TrimSpace(rt.ws.tlsSettings.GetDoTDomain())
 	}
 	if host == "" {
@@ -3398,12 +3470,12 @@ func (rt *salesBotRuntime) deliveryText(lang, titleKey, profile string, days int
 	}
 	link := ""
 	if client != nil {
-		link = rt.ws.subscriptionLink(client.Token)
+		link = rt.ws.subscriptionLinkForClient(client)
 	}
 	if link != "" {
 		lines = append(lines, "", "🔗 "+sbTr(lang, "link")+":", "<code>"+sbEsc(link)+"</code>")
 	}
-	if dns := rt.dnsLines(lang); len(dns) > 0 {
+	if dns := rt.dnsLines(lang, client); len(dns) > 0 {
 		lines = append(lines, "", "🌐 DNS")
 		lines = append(lines, dns...)
 	}
@@ -4152,7 +4224,12 @@ func (rt *salesBotRuntime) admResult(chatID int64, lang, text, back string) {
 
 func (rt *salesBotRuntime) admBroadcastRecipients() []*salesBotUser {
 	var out []*salesBotUser
+	seen := map[int64]bool{}
 	for _, u := range rt.state.Users {
+		if u == nil || u.ID == 0 || seen[u.ID] {
+			continue
+		}
+		seen[u.ID] = true
 		if rt.rulesAccepted(u) && !rt.isBlocked(u.ID) {
 			out = append(out, u)
 		}
@@ -4612,7 +4689,12 @@ func sbApplyTemplate(template, message string) string {
 
 func (rt *salesBotRuntime) doBroadcast(body string) int {
 	sent := 0
+	seen := map[int64]bool{}
 	for _, u := range rt.admBroadcastRecipients() {
+		if seen[u.ID] {
+			continue
+		}
+		seen[u.ID] = true
 		template := rt.cfg.BroadcastEN
 		if rt.langOf(u.ID) == "fa" {
 			template = rt.cfg.BroadcastFA
