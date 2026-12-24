@@ -236,6 +236,42 @@ func main() {
 		log.Fatalf("[Main] Refusing to start with unreadable persisted settings: %v", err)
 	}
 
+	// Default internal node (1.0.38): the panel's own engine appears
+	// in the Nodes list from the first install / by migration, can be
+	// disabled to free 53/80/443 for a separate node, and its stored
+	// switch is authoritative across restarts and updates. The
+	// installer drops a one-shot desired-state marker only when the
+	// operator explicitly passes --with-node/--without-node on an
+	// update; a plain update writes nothing, so the panel toggle
+	// survives. Consume the marker here, before any listener starts.
+	defaultNodeMarker := filepath.Join(filepath.Dir(dPath), "default-node.desired")
+	if raw, err := os.ReadFile(defaultNodeMarker); err == nil {
+		switch strings.TrimSpace(string(raw)) {
+		case "on":
+			dnsSettings.Enabled, sniSettings.Enabled = true, true
+		case "off":
+			dnsSettings.Enabled, sniSettings.Enabled = false, false
+		}
+		_ = os.Remove(defaultNodeMarker)
+		if g, err := db.GetGateway(database.DefaultInternalGatewayID); err == nil {
+			g.Enabled = dnsSettings.Enabled
+			_ = db.SaveGateway(*g)
+		}
+		log.Printf("[Main] Default node desired state from installer: enabled=%v", dnsSettings.Enabled)
+	}
+	if g, err := db.EnsureDefaultInternalNode(time.Now().Unix(), dnsSettings.Enabled, serverSettings.PublicIP, tlsSettings.Domain, version.Display()); err != nil {
+		log.Printf("[Main] Warning: default internal node migration failed: %v", err)
+	} else {
+		// One switch owns both engines from now on.
+		if dnsSettings.Enabled != g.Enabled || sniSettings.Enabled != g.Enabled {
+			dnsSettings.Enabled = g.Enabled
+			sniSettings.Enabled = g.Enabled
+			_ = db.SetSetting("dns", dnsSettings)
+			_ = db.SetSetting("sniproxy", sniSettings)
+		}
+		log.Printf("[Main] Default internal node: enabled=%v (disable it in Nodes to free 53/80/443 for a separate node)", g.Enabled)
+	}
+
 	if isExampleDomain(tlsSettings.Domain) {
 		tlsSettings.Domain = ""
 		tlsSettings.PanelHTTPS = false
@@ -675,7 +711,11 @@ func main() {
 			log.Printf("[Main] Warning: SNI Proxy: %v", err)
 		}
 	}
-	webServer.StartACMEIfNeeded()
+	if dnsSettings.Enabled {
+		webServer.StartACMEIfNeeded()
+	} else {
+		log.Printf("[Main] Default node disabled: skipping panel ACME issuance so port 80 stays free for the separate node (the existing certificate keeps serving until expiry)")
+	}
 
 	tlsConfig, err := service.LoadOrGenerateTLSConfig(tlsSettings)
 	if err != nil {
@@ -715,6 +755,10 @@ func main() {
 	// lands it here, and a cleared domain lands nil so the transports fall
 	// back to the panel pair. Set + rebind under the DNS server's own lock is
 	// what keeps the stored record and the live listeners the same fact.
+	webServer.SetSNISettings(sniSettings)
+	defaultEngine := &defaultNodeEngine{sni: sniServer, dns: dnsServer}
+	webServer.SetDefaultNodeEngine(defaultEngine)
+	controlAdapter.defaultEngine = defaultEngine
 	webServer.SetDOTCertHolder(dotHolder, func(src *internalWeb.CertHolder) error {
 		dnsServer.SetDOTCertSource(src)
 		return dnsServer.RebindTLS()
@@ -745,9 +789,18 @@ func main() {
 
 	if dnsSettings.Enabled {
 		if err := dnsServer.Start(); err != nil {
-			cleanupControlAfterStartupFailure(controlServer)
-			log.Fatalf("[Main] Failed to start DNS Server: %v", err)
+			// A busy 53 (separate node already installed) must not
+			// crash-loop the panel: the web panel stays up, the
+			// default node shows offline with this error, and the
+			// operator can disable it or free the port and enable.
+			log.Printf("[Main] Default node DNS failed to start (panel stays up): %v", err)
+			if g, gerr := db.GetGateway(database.DefaultInternalGatewayID); gerr == nil {
+				g.LastError = err.Error()
+				_ = db.SaveGateway(*g)
+			}
 		}
+	} else {
+		log.Printf("[Main] Default node disabled: DNS/SNI listeners not started; 53/80/443 are free for a separate node")
 	}
 
 	// The relay already started above, before StartACMEIfNeeded — the port-80

@@ -82,6 +82,7 @@ type Server struct {
 	tcpServer *dns.Server
 	dotServer *dns.Server
 	dohServer *http.Server
+	dohLn     net.Listener
 	bindHost  string
 	port      int
 	dotPort   int
@@ -90,6 +91,13 @@ type Server struct {
 	// dotCertSource is the DoT/DoH listeners' dedicated certificate (the
 	// custom DoH/DoT domain). nil means both ride tlsConfig — the panel pair.
 	dotCertSource CertSource
+
+	// dohWanted/dotWanted are the admin's desired DoH/DoT state
+	// (1.0.38: managed from the panel, synced to nodes). Default on;
+	// turning one off closes only that TLS listener and frees its
+	// port while plain DNS keeps serving.
+	dohWanted bool
+	dotWanted bool
 
 	// running guards Start/Stop pairing: the node agent stops and restarts
 	// the same Server when the central panel disables/enables it, and a
@@ -126,6 +134,8 @@ func NewServer(
 	}
 
 	return &Server{
+		dohWanted: true,
+		dotWanted: true,
 		handler:   h,
 		tlsConfig: tlsCfg,
 		webMux:    webMux,
@@ -236,8 +246,10 @@ func (s *Server) start(strict bool) error {
 		}
 		return nil
 	}
+	s.tlsMu.Lock()
 	s.startDoT()
 	s.startHTTPS()
+	s.tlsMu.Unlock()
 	return nil
 }
 
@@ -246,7 +258,7 @@ func (s *Server) start(strict bool) error {
 // Start discards the return; RebindTLS propagates it, because a rebind that
 // leaves the listener down must not read as success.
 func (s *Server) startDoT() error {
-	if s.tlsConfig == nil {
+	if s.tlsConfig == nil || !s.dotWanted {
 		return nil
 	}
 	dotAddr := s.addr(s.dotPort)
@@ -319,16 +331,19 @@ func (s *Server) SetDOTCertSource(src CertSource) {
 func (s *Server) RebindTLS() error {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
+	if !s.running {
+		// Default node disabled: a certificate save must not bind
+		// 853/8443 behind the operator's back. The new source is
+		// stored and applies when the engine starts again.
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 	if s.dotServer != nil {
 		_ = s.dotServer.ShutdownContext(ctx)
 		s.dotServer = nil
 	}
-	if s.dohServer != nil {
-		_ = s.dohServer.Close()
-		s.dohServer = nil
-	}
+	s.closeDoHLocked()
 	var errs []error
 	if err := s.startDoT(); err != nil {
 		errs = append(errs, err)
@@ -343,7 +358,7 @@ func (s *Server) RebindTLS() error {
 // lives. Optional in the same way DoT is; the error return follows the same
 // rule as startDoT's — Start discards it, RebindTLS propagates it.
 func (s *Server) startHTTPS() error {
-	if s.tlsConfig == nil || s.webMux == nil {
+	if s.tlsConfig == nil || s.webMux == nil || !s.dohWanted {
 		return nil
 	}
 	dohAddr := s.addr(s.dohPort)
@@ -369,6 +384,7 @@ func (s *Server) startHTTPS() error {
 		WriteTimeout: 0,
 		IdleTimeout:  httpsIdleTimeout,
 	}
+	s.dohLn = dohLn
 	dohSrv := s.dohServer
 	go func() {
 		log.Printf("[DNS] Starting DoH & public portal on https://%s/dns-query", dohAddr)
@@ -377,6 +393,99 @@ func (s *Server) startHTTPS() error {
 		}
 	}()
 	return nil
+}
+
+// closeDoHLocked closes the DoH listener synchronously: http.Server
+// .Close alone races the ServeTLS goroutine registering the
+// listener, which could leave the port bound after a disable.
+// Caller holds tlsMu.
+func (s *Server) closeDoHLocked() {
+	if s.dohLn != nil {
+		_ = s.dohLn.Close()
+		s.dohLn = nil
+	}
+	if s.dohServer != nil {
+		_ = s.dohServer.Close()
+		s.dohServer = nil
+	}
+}
+
+// Running reports whether the plain-DNS listeners are up.
+func (s *Server) Running() bool {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	return s.running
+}
+
+// TransportsState reports (dohRunning, dotRunning, available):
+// available means a certificate is configured so the transports
+// could run; running means the listener is actually bound.
+func (s *Server) TransportsState() (bool, bool, bool) {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	return s.dohServer != nil, s.dotServer != nil, s.tlsConfig != nil
+}
+
+// SetTLSConfig installs (or replaces) the DoT/DoH certificate and
+// rebinds the wanted TLS listeners. Used by the node agent after a
+// panel-requested ACME issuance lands a fresh pair. A nil webMux
+// keeps the existing DoH handler.
+func (s *Server) SetTLSConfig(cfg *tls.Config, webMux http.Handler) error {
+	s.tlsMu.Lock()
+	s.tlsConfig = cfg
+	if webMux != nil {
+		s.webMux = webMux
+	}
+	running := s.running
+	s.tlsMu.Unlock()
+	if !running {
+		return nil
+	}
+	return s.RebindTLS()
+}
+
+// SetDoHEnabled / SetDoTEnabled apply the admin's desired transport
+// state live: disabling closes that listener and frees its port;
+// enabling binds it again and returns the bind error (port busy)
+// instead of pretending. When the server is stopped the desire is
+// recorded and applied on the next Start.
+func (s *Server) SetDoHEnabled(want bool) error { return s.setTransport(true, want) }
+func (s *Server) SetDoTEnabled(want bool) error { return s.setTransport(false, want) }
+
+func (s *Server) setTransport(doh bool, want bool) error {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	if doh {
+		s.dohWanted = want
+	} else {
+		s.dotWanted = want
+	}
+	if !s.running {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if doh {
+		if !want {
+			s.closeDoHLocked()
+			return nil
+		}
+		if s.dohServer != nil {
+			return nil
+		}
+		return s.startHTTPS()
+	}
+	if !want {
+		if s.dotServer != nil {
+			_ = s.dotServer.ShutdownContext(ctx)
+			s.dotServer = nil
+		}
+		return nil
+	}
+	if s.dotServer != nil {
+		return nil
+	}
+	return s.startDoT()
 }
 
 // Stop closes every listener. The same Server may be Started again
@@ -398,6 +507,10 @@ func (s *Server) Stop() {
 	s.tlsMu.Lock()
 	dotServer, dohServer := s.dotServer, s.dohServer
 	s.dotServer, s.dohServer = nil, nil
+	if s.dohLn != nil {
+		_ = s.dohLn.Close()
+		s.dohLn = nil
+	}
 	s.running = false
 	s.tlsMu.Unlock()
 	if dotServer != nil {

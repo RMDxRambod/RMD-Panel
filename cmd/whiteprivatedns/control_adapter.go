@@ -52,6 +52,8 @@ type daemonControl struct {
 	// just moved AWAY from (bindSubscriberListener) and every generated link
 	// still names it.
 	subs *database.SubscriptionSettings
+
+	defaultEngine *defaultNodeEngine
 }
 
 func (d *daemonControl) ControlStatus() (control.Status, error) {
@@ -64,19 +66,30 @@ func (d *daemonControl) ControlStatus() (control.Status, error) {
 		clientCount = d.clients.Count()
 	}
 	return control.Status{
-		TotalQueries:     st.TotalQueries,
-		QPS:              st.QPS,
-		ActiveRelays:     st.ActiveRelays,
-		CacheItems:       st.CacheItems,
-		CacheHits:        st.CacheHits,
-		CacheMisses:      st.CacheMisses,
-		UptimeSec:        st.UptimeSec,
-		SystemCPUPercent: st.SystemCPUPercent,
-		SystemMemUsedMB:  st.SystemMemUsedMB,
-		SystemMemTotalMB: st.SystemMemTotalMB,
-		SystemMemPercent: st.SystemMemPercent,
-		ClientCount:      clientCount,
+		TotalQueries:       st.TotalQueries,
+		QPS:                st.QPS,
+		ActiveRelays:       st.ActiveRelays,
+		CacheItems:         st.CacheItems,
+		CacheHits:          st.CacheHits,
+		CacheMisses:        st.CacheMisses,
+		UptimeSec:          st.UptimeSec,
+		SystemCPUPercent:   st.SystemCPUPercent,
+		SystemMemUsedMB:    st.SystemMemUsedMB,
+		SystemMemTotalMB:   st.SystemMemTotalMB,
+		SystemMemPercent:   st.SystemMemPercent,
+		ClientCount:        clientCount,
+		DefaultNodeEnabled: d.defaultNodeEnabled(),
+		DefaultNodeRunning: d.defaultEngine != nil && d.defaultEngine.Running(),
 	}, nil
+}
+
+func (d *daemonControl) defaultNodeEnabled() bool {
+	if d.db != nil {
+		if g, err := d.db.GetGateway(database.DefaultInternalGatewayID); err == nil {
+			return g.Enabled
+		}
+	}
+	return d.dnsCfg != nil && d.dnsCfg.Enabled
 }
 
 func (d *daemonControl) ControlListClients() ([]control.ClientView, error) {
@@ -169,6 +182,8 @@ func (d *daemonControl) ControlSettings() control.SettingsView {
 		AdminPath:          s.AdminPath,
 		SessionIdleMinutes: s.SessionIdleMinutes,
 	}
+	out.DefaultNodeEnabled = d.defaultNodeEnabled()
+	out.DefaultNodeRunning = d.defaultEngine != nil && d.defaultEngine.Running()
 	if d.auth != nil {
 		a := d.auth.Snapshot()
 		out.TOTPEnabled = a.TOTPEnabled

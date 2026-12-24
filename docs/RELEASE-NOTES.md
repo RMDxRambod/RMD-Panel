@@ -1,4 +1,18 @@
-# RMD PANEL v1.0.37
+# RMD PANEL v1.0.38
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.38
+
+- **نود پیش‌فرض داخلی پنل سرور**: موتور DNS و رلهٔ خود پنل از نصب اول (و با مهاجرت در نصب‌های موجود) در قسمت «نودها» با برچسب «پیش‌فرض/داخلی»، وضعیت آنلاین/آفلاین و آمار واقعی دیده می‌شود و در فرم کاربر مثل بقیهٔ نودها قابل انتخاب است. **قابل حذف نیست** (رابط دکمهٔ حذف ندارد و API حذف را با خطای روشن رد می‌کند) ولی **قابل غیرفعال‌کردن است**: با هشدار و ذکر تعداد کاربر فعال، موتور DNS و رلهٔ داخلی واقعاً متوقف و پورت‌های 53/80/443 (و 853/8443) آزاد می‌شوند تا فقط پنل روی سرور بماند و نود جدا نصب شود؛ خود پنل وب بالا می‌ماند. فعال‌کردن دوباره موتور را برمی‌گرداند و اگر پورت اشغال باشد خطای روشن فارسی می‌دهد. وضعیت غیرفعال بعد از ری‌استارت و آپدیت حفظ می‌شود؛ نصب‌کننده فقط با `--with-node`/`--without-node` صریح آن را عوض می‌کند و `rmd status` وضعیتش را نشان می‌دهد.
+- **لاگ زندهٔ کوئری در پنل هاست (و سرور)**: نودها کوئری‌های اخیر را در heartbeat گزارش می‌کنند و مدیر در قسمت نودها لاگ واقعی را می‌بیند (نمایش زنده با رفرش خودکار)؛ فقط برای مدیر، نه نماینده و نه خریدار.
+- **مدیریت DoH/DoT از راه نود در هر دو پنل**: نود وضعیت واقعی شنونده‌های DoH/DoT، نبود گواهی، خطا و انقضای گواهی را گزارش می‌کند و مدیر از پنل فعال/غیرفعالشان می‌کند؛ تغییر در heartbeat بعدی (حداکثر حدود ۳۰ ثانیه وقتی نود آنلاین است) روی خود نود اعمال و پورتش آزاد/بسته می‌شود.
+- **ACME روی خود نود**: مدیر دامنه را در پنل می‌دهد و صدور/تمدید گواهی DoH/DoT روی خود نود با پاسخ HTTP-01 از پورت ۸۰ همان نود انجام می‌شود و وضعیتش در پنل دیده می‌شود؛ هاست اشتراکی نمی‌تواند چالش دامنهٔ نود را پاسخ دهد.
+- **LDAP در پنل هاست** (همان مدل سرور): ورود دایرکتوری فقط برای مدیر اصلی، حالت‌های محلی/LDAP/هر دو، رمز Bind رمزنگاری‌شده و TOTP همچنان برقرار؛ دایرکتوری باید از هاست روی 389/636 در دسترس باشد.
+- محدودیت فیزیکی هاست اشتراکی سر جایش است: موتور DNS روی پورت ۵۳ روی هاست اشتراکی اجرا نمی‌شود؛ معادل واقعی‌اش نود جدا و مدیریت/مشاهدهٔ کامل آن از پنل هاست است (لاگ، DoH/DoT و ACME بالا).
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.38: the server panel's built-in default node — its own DNS engine + SNI relay now appears in Nodes from first install (migrated on existing installs) labelled default/internal with real status/stats and selectable in the user form; it cannot be deleted (no UI button, API refuses with a clear error) but can be disabled with an active-user warning, really stopping the engine and freeing 53/80/443 (plus 853/8443) so only the panel stays and a separate node can be installed, while the web panel stays up; re-enabling restores it with a clear Persian error on busy ports, and the disabled state persists across restarts/updates (installer only changes it on explicit --with-node/--without-node; `rmd status` shows it). Live query log in the host (and server) panel from node heartbeat reports, admin-only. DoH/DoT status + enable/disable from both panels, synced to the node on its next heartbeat. ACME issuance/renewal on the node itself, requested and observed from the panel. LDAP sign-in in the host panel mirroring the server (primary admin only, local/LDAP/both, encrypted bind password, TOTP kept). The node install command is unchanged.
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
 

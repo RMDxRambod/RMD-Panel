@@ -39,6 +39,24 @@ const (
 	nodeOnlineWindowSeconds     = 120
 )
 
+func boolOrDefault(v *bool, def bool) bool {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
+func sortGatewaysInternalFirst(gateways []database.Gateway) {
+	for i := range gateways {
+		if isInternalGateway(&gateways[i]) && i != 0 {
+			g := gateways[i]
+			copy(gateways[1:i+1], gateways[0:i])
+			gateways[0] = g
+			return
+		}
+	}
+}
+
 func nodeSecretHash(value string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(value)))
 	return hex.EncodeToString(sum[:])
@@ -145,18 +163,40 @@ type gatewayView struct {
 	Online                    bool                   `json:"online"`
 	Status                    string                 `json:"status"`
 	Nodes                     []database.LogicalNode `json:"nodes"`
+	// Default-node extras (1.0.38): active assigned users (the
+	// disable warning count), live engine counters, and the last
+	// reported query batch for external nodes (admin-only).
+	ActiveUsers   int              `json:"active_users,omitempty"`
+	EngineRunning bool             `json:"engine_running,omitempty"`
+	Stats         map[string]any   `json:"stats,omitempty"`
+	RecentQueries []map[string]any `json:"recent_queries,omitempty"`
 }
 
 func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
 	v := gatewayView{Gateway: *g}
 	v.CredentialHash, v.PrevCredentialHash, v.ProvisionalCredentialHash = "", "", ""
 	v.ProvisionalCredential, v.PendingCredential = "", ""
-	v.Online = g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+	if isInternalGateway(g) {
+		// The internal engine has no heartbeat: online is the real
+		// listener state. With no engine wired (test harness) an
+		// enabled default node reads online.
+		v.EngineRunning = ws.defaultNodeRunning()
+		v.Online = g.Enabled && (ws.defaultEngine == nil || v.EngineRunning)
+		v.ActiveUsers = ws.defaultNodeActiveUsers(now)
+		v.Stats = ws.defaultNodeStats()
+	} else {
+		v.Online = g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+		if g.RecentQueriesJSON != "" {
+			_ = json.Unmarshal([]byte(g.RecentQueriesJSON), &v.RecentQueries)
+		}
+	}
 	switch {
 	case !g.Enabled:
 		v.Status = "disabled"
 	case v.Online:
 		v.Status = "online"
+	case isInternalGateway(g):
+		v.Status = "offline"
 	case g.LastHeartbeatAt > 0:
 		v.Status = "offline"
 	default:
@@ -190,12 +230,17 @@ func (ws *WebServer) nodeViewsForReseller(reseller *database.Reseller) []map[str
 			continue
 		}
 		g := byID[n.GatewayID]
-		online := g != nil && g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
-			g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+		online := false
+		if g != nil && isInternalGateway(g) {
+			online = g.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
+		} else if g != nil {
+			online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
+				g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+		}
 		entry := map[string]any{
 			"id": n.ID, "tenant_id": n.TenantID, "name": n.Name,
 			"enabled": n.Enabled, "plan": n.Plan, "gateway_id": n.GatewayID,
-			"online": online,
+			"online": online, "is_internal": isInternalNode(&n),
 		}
 		if g != nil {
 			entry["gateway_name"] = g.Name
@@ -400,6 +445,12 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 		},
 		"nodes": nodes, "tenants": tenants, "plans": plans,
 		"plan_definitions": planDefs, "users": allUsers,
+		"transports": map[string]any{
+			"doh_enabled": boolOrDefault(g.DoHEnabled, true),
+			"dot_enabled": boolOrDefault(g.DoTEnabled, true),
+			"acme_domain": g.ACMEDomain, "acme_email": g.ACMEEmail,
+			"acme_seq": g.ACMESeq,
+		},
 	}
 }
 
@@ -454,6 +505,18 @@ type nodeReport struct {
 		} `json:"client_usage"`
 	} `json:"tenants"`
 	UpdateStatus string `json:"update_status"`
+	// RecentQueries is the node's last query-log batch for the
+	// admin live log (1.0.38). Stored verbatim (capped) on the
+	// gateway; never exposed to resellers/buyers.
+	RecentQueries []map[string]any `json:"recent_queries"`
+	Transports    struct {
+		DoHRunning bool   `json:"doh_running"`
+		DoTRunning bool   `json:"dot_running"`
+		Available  bool   `json:"available"`
+		Error      string `json:"error"`
+		CertExpiry int64  `json:"cert_not_after"`
+		ACMEStatus string `json:"acme_status"`
+	} `json:"transports"`
 }
 
 func (ws *WebServer) recordGatewayReport(g *database.Gateway, rep *nodeReport, now int64) {
@@ -506,6 +569,26 @@ func (ws *WebServer) recordGatewayReport(g *database.Gateway, rep *nodeReport, n
 	}
 	if rep.UpdateStatus != "" {
 		g.UpdateStatus = rep.UpdateStatus
+	}
+	g.DoHRunning = rep.Transports.DoHRunning
+	g.DoTRunning = rep.Transports.DoTRunning
+	g.TransportsAvail = rep.Transports.Available
+	g.TransportsError = rep.Transports.Error
+	if rep.Transports.CertExpiry > 0 {
+		g.CertNotAfter = rep.Transports.CertExpiry
+	}
+	if rep.Transports.ACMEStatus != "" {
+		g.ACMEStatus = rep.Transports.ACMEStatus
+	}
+	if len(rep.RecentQueries) > 0 {
+		batch := rep.RecentQueries
+		if len(batch) > 50 {
+			batch = batch[len(batch)-50:]
+		}
+		if raw, err := json.Marshal(batch); err == nil {
+			g.RecentQueriesJSON = string(raw)
+			g.RecentQueriesAt = now
+		}
 	}
 	stats, _ := json.Marshal(map[string]any{
 		"dns_queries": rep.Usage.DNSQueries, "bytes_sent": rep.Usage.BytesSent,
@@ -804,6 +887,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 // --- gateway / logical-node management -------------------------------------------
 
 type gatewayInput struct {
+	Confirm         bool   `json:"confirm"`
 	Name            string `json:"name"`
 	OwnerResellerID string `json:"owner_reseller_id"`
 	Enabled         *bool  `json:"enabled"`
@@ -843,7 +927,43 @@ func (ws *WebServer) createGateway(in gatewayInput, owner string, now int64) (*d
 // gatewayAction performs approve/reject/rotate/etc. Caller has
 // already authorized ownership (admin, or the owning reseller).
 func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[string]any, now int64) (map[string]any, error) {
+	if isInternalGateway(g) {
+		switch action {
+		case "enable", "disable":
+			confirm, _ := in["confirm"].(bool)
+			if err := ws.setDefaultNodeEnabled(action == "enable", confirm, now); err != nil {
+				return nil, err
+			}
+			fresh, _ := ws.db.GetGateway(g.ID)
+			return map[string]any{"gateway": ws.viewGateway(fresh, now)}, nil
+		case "cache-flush":
+			if ws.cache != nil {
+				ws.cache.Flush()
+			}
+			return map[string]any{"gateway": ws.viewGateway(g, now)}, nil
+		default:
+			return nil, fmt.Errorf("نود پیش‌فرض داخلی کد اتصال و کلید ندارد؛ فقط فعال/غیرفعال و پاک‌کردن کش روی آن انجام می‌شود")
+		}
+	}
 	switch action {
+	case "doh-enable", "doh-disable", "dot-enable", "dot-disable":
+		enabled := strings.HasSuffix(action, "enable")
+		if strings.HasPrefix(action, "doh") {
+			g.DoHEnabled = &enabled
+		} else {
+			g.DoTEnabled = &enabled
+		}
+		_ = ws.db.SaveGateway(*g)
+		ws.bumpGatewayConfig(g.ID, now)
+	case "acme-set":
+		domain, _ := in["acme_domain"].(string)
+		email, _ := in["acme_email"].(string)
+		g.ACMEDomain = strings.ToLower(strings.TrimSpace(domain))
+		g.ACMEEmail = strings.TrimSpace(email)
+		g.ACMESeq++
+		g.ACMEStatus = "requested"
+		_ = ws.db.SaveGateway(*g)
+		ws.bumpGatewayConfig(g.ID, now)
 	case "join-code":
 		raw, err := ws.issueJoinCode(g.ID, now)
 		if err != nil {
@@ -924,6 +1044,9 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 }
 
 func (ws *WebServer) deleteGatewayCascade(g *database.Gateway, now int64) {
+	if isInternalGateway(g) {
+		return // the default node can be disabled, never deleted
+	}
 	nodes, _ := ws.db.ListLogicalNodes(g.ID)
 	nodeIDs := map[string]bool{}
 	for _, n := range nodes {
@@ -960,7 +1083,9 @@ func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 		if len(parts) <= 1 {
 			switch r.Method {
 			case http.MethodGet, http.MethodHead:
+				ws.ensureDefaultNode(now)
 				gateways, _ := ws.db.ListGateways()
+				sortGatewaysInternalFirst(gateways)
 				views := make([]gatewayView, 0, len(gateways))
 				for i := range gateways {
 					views = append(views, ws.viewGateway(&gateways[i], now))
@@ -1041,6 +1166,23 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 		if in.Name != "" {
 			g.Name = in.Name
 		}
+		if isInternalGateway(g) {
+			// Domain/IP mirror the panel itself; only the name, guide
+			// fields and the enable switch are editable here.
+			if in.Enabled != nil && *in.Enabled != g.Enabled {
+				if err := ws.setDefaultNodeEnabled(*in.Enabled, in.Confirm, now); err != nil {
+					httpx.WriteJSONError(w, http.StatusConflict, err.Error())
+					return
+				}
+				g, _ = ws.db.GetGateway(g.ID)
+			}
+			g.GuidePrimary, g.GuideSecondary = in.GuidePrimary, in.GuideSecondary
+			g.GuideDoHURL, g.GuidePublicIP = in.GuideDoHURL, in.GuidePublicIP
+			g.UpdatedAt = now
+			_ = ws.db.SaveGateway(*g)
+			writeJSON(w, http.StatusOK, ws.viewGateway(g, now))
+			return
+		}
 		if in.Enabled != nil {
 			g.Enabled = *in.Enabled
 		}
@@ -1057,6 +1199,10 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 		fresh, _ := ws.db.GetGateway(g.ID)
 		writeJSON(w, http.StatusOK, ws.viewGateway(fresh, now))
 	case http.MethodDelete:
+		if isInternalGateway(g) {
+			httpx.WriteJSONError(w, http.StatusForbidden, defaultNodeDeleteError)
+			return
+		}
 		ws.deleteGatewayCascade(g, now)
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	default:
@@ -1065,6 +1211,7 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 }
 
 type logicalNodeInput struct {
+	Confirm           bool     `json:"confirm"`
 	GatewayID         string   `json:"gateway_id"`
 	TenantID          string   `json:"tenant_id"`
 	Name              string   `json:"name"`
@@ -1106,8 +1253,13 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 				httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 				return
 			}
-			if _, ok := ownGateway(in.GatewayID); !ok {
+			gw, ok := ownGateway(in.GatewayID)
+			if !ok {
 				httpx.WriteJSONError(w, http.StatusNotFound, "سرور نود پیدا نشد")
+				return
+			}
+			if isInternalGateway(gw) {
+				httpx.WriteJSONError(w, http.StatusForbidden, "نود پیش‌فرض داخلی فقط یک نود دارد و نود منطقی تازه روی آن ساخته نمی‌شود")
 				return
 			}
 			tenant := strings.ToLower(strings.TrimSpace(in.TenantID))
@@ -1160,6 +1312,15 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 		if in.Name != "" {
 			node.Name = in.Name
 		}
+		if isInternalNode(node) && in.Enabled != nil && *in.Enabled != node.Enabled {
+			if err := ws.setDefaultNodeEnabled(*in.Enabled, in.Confirm, now); err != nil {
+				httpx.WriteJSONError(w, http.StatusConflict, err.Error())
+				return
+			}
+			fresh, _ := ws.db.GetLogicalNode(node.ID)
+			writeJSON(w, http.StatusOK, fresh)
+			return
+		}
 		if in.Enabled != nil {
 			node.Enabled = *in.Enabled
 		}
@@ -1177,6 +1338,10 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 		ws.bumpGatewayConfig(node.GatewayID, now)
 		writeJSON(w, http.StatusOK, node)
 	case http.MethodDelete:
+		if isInternalNode(node) {
+			httpx.WriteJSONError(w, http.StatusForbidden, defaultNodeDeleteError)
+			return
+		}
 		clients, _ := ws.db.ListClientsRaw()
 		for _, c := range clients {
 			if c.NodeID == node.ID {
@@ -1210,6 +1375,7 @@ func (ws *WebServer) handleResellerNodes(w http.ResponseWriter, r *http.Request,
 			httpx.WriteMethodNotAllowed(w, "GET, HEAD")
 			return
 		}
+		ws.ensureDefaultNode(now)
 		gateways, _ := ws.db.ListGateways()
 		own := []gatewayView{}
 		for i := range gateways {

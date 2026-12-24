@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -88,6 +89,14 @@ type Agent struct {
 	heartbeatInterval time.Duration
 	nodeExpiresAt     int64
 	blockedState      string
+
+	// Panel-managed DoH/DoT + node-side ACME (1.0.38).
+	transportsErr  string
+	acmeStatus     string
+	acmeSeqApplied int64
+	certNotAfter   int64
+	acmeMu         sync.Mutex
+	acmeIssue      func(domain, email string) (certPEM, keyPEM []byte, err error)
 }
 
 func NewAgent(cfg *InstanceConfig) *Agent {
@@ -172,16 +181,28 @@ func (a *Agent) prepare() error {
 	a.gateway = &gatewayDNSHandler{agent: a}
 
 	var tlsCfg *tls.Config
-	var doh http.Handler
+	doh := http.Handler(&dohHandler{gateway: a.gateway})
 	dotPort, dohPort := StandardDoTPort, StandardDoHPort
-	if a.cfg.TLS != nil {
+	if acmeCfg, notAfter := a.loadACMETransportCert(); acmeCfg != nil {
+		// A panel-requested ACME pair from a previous run wins over
+		// the file pair in config.
+		tlsCfg = acmeCfg
+		a.certNotAfter = notAfter
+		if a.cfg.TLS != nil {
+			dotPort, dohPort = a.cfg.TLS.DoTPort, a.cfg.TLS.DoHPort
+		}
+	} else if a.cfg.TLS != nil {
 		cert, err := tls.LoadX509KeyPair(a.cfg.TLS.CertFile, a.cfg.TLS.KeyFile)
 		if err != nil {
 			return fmt.Errorf("load DoT/DoH certificate: %w", err)
 		}
 		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
-		doh = &dohHandler{gateway: a.gateway}
 		dotPort, dohPort = a.cfg.TLS.DoTPort, a.cfg.TLS.DoHPort
+		if len(cert.Certificate) > 0 {
+			if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+				a.certNotAfter = leaf.NotAfter.Unix()
+			}
+		}
 	}
 	a.dnsServer = dns.NewServer(a.gateway, tlsCfg, doh, a.cfg.BindIP, a.cfg.DNSPort, dotPort, dohPort)
 
@@ -569,6 +590,7 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 			a.persistDesiredEnabledLockedFor(conn)
 		}
 		a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
+		a.applyTransportsLocked(norm.transports)
 		return nil
 	}
 
@@ -661,6 +683,7 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		}
 	}
 	log.Printf("[Node] panel %s: applied config v%d: %d tenant(s), enabled=%v", conn.label(), norm.version, len(keys), norm.enabled)
+	a.applyTransportsLocked(norm.transports)
 	a.reconcileLocked()
 	a.writeStatusLocked()
 	return nil
@@ -1286,6 +1309,8 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 			tenants = append(tenants, tenant)
 		}
 	}
+	recentQueries := a.recentQueriesLocked(conn)
+	transports := a.transportReportLocked()
 	a.mu.Unlock()
 
 	var tenantUsages []TenantUsage
@@ -1344,10 +1369,12 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 			UptimeSec:     int64(time.Since(a.startedAt).Seconds()),
 			Tenants:       tenantStatuses,
 		},
-		Usage:        usage,
-		Tenants:      tenantUsages,
-		Alerts:       alerts,
-		UpdateStatus: updateStatus,
+		Usage:         usage,
+		Tenants:       tenantUsages,
+		Alerts:        alerts,
+		UpdateStatus:  updateStatus,
+		RecentQueries: recentQueries,
+		Transports:    transports,
 	}
 }
 

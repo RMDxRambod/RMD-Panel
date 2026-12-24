@@ -14,6 +14,16 @@ package database
 // delivery are inside the sealed record, never in the clear.
 
 const (
+	// DefaultInternalGatewayID / DefaultInternalNodeID are the fixed
+	// ids of the server panel's own built-in node (1.0.38). The panel
+	// process itself is the DNS engine + SNI relay; this gateway +
+	// logical node pair is how that engine appears in the Nodes list
+	// beside joined external nodes. It can be disabled (freeing
+	// 53/80/443 for a separate node) but never deleted.
+	DefaultInternalGatewayID = "default-internal"
+	DefaultInternalNodeID    = "default-internal-node"
+	DefaultInternalTenantID  = "default-internal"
+
 	BillingLegacy = "legacy"
 	BillingTrial  = "trial"
 	BillingPayg   = "payg"
@@ -138,6 +148,11 @@ type Gateway struct {
 	Name            string `json:"name"`
 	OwnerResellerID string `json:"owner_reseller_id,omitempty"` // "" = master
 	Enabled         bool   `json:"enabled"`
+	// IsInternal marks the panel's own built-in default node. It has
+	// no credential/join flow, cannot be deleted, and its Enabled
+	// flag is the persisted master switch for the in-process DNS
+	// engine + SNI relay.
+	IsInternal bool `json:"is_internal,omitempty"`
 
 	CredentialHash            string `json:"credential_hash,omitempty"`
 	PrevCredentialHash        string `json:"prev_credential_hash,omitempty"`
@@ -188,6 +203,26 @@ type Gateway struct {
 	UpdateSHA256  string `json:"update_sha256,omitempty"`
 	UpdateStatus  string `json:"update_status,omitempty"`
 
+	// DoH/DoT transport management (1.0.38): desired state set by the
+	// admin (nil = default on), reported state from the node's last
+	// heartbeat, and the node-side ACME request for its DoH/DoT
+	// certificate. The host panel mirrors these as columns.
+	DoHEnabled      *bool  `json:"doh_enabled,omitempty"`
+	DoTEnabled      *bool  `json:"dot_enabled,omitempty"`
+	DoHRunning      bool   `json:"doh_running,omitempty"`
+	DoTRunning      bool   `json:"dot_running,omitempty"`
+	TransportsAvail bool   `json:"transports_available,omitempty"`
+	TransportsError string `json:"transports_error,omitempty"`
+	CertNotAfter    int64  `json:"cert_not_after,omitempty"`
+	ACMEDomain      string `json:"acme_domain,omitempty"`
+	ACMEEmail       string `json:"acme_email,omitempty"`
+	ACMESeq         int64  `json:"acme_seq,omitempty"`
+	ACMEStatus      string `json:"acme_status,omitempty"`
+	// RecentQueriesJSON is the node's last heartbeat query-log batch
+	// (admin-only display; never sent to resellers or buyers).
+	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`
+	RecentQueriesAt   int64  `json:"recent_queries_at,omitempty"`
+
 	GuidePrimary   string `json:"guide_primary,omitempty"`
 	GuideSecondary string `json:"guide_secondary,omitempty"`
 	GuideDoHURL    string `json:"guide_doh_url,omitempty"`
@@ -204,6 +239,7 @@ type LogicalNode struct {
 	TenantID          string   `json:"tenant_id"`
 	Name              string   `json:"name"`
 	Enabled           bool     `json:"enabled"`
+	IsInternal        bool     `json:"is_internal,omitempty"`
 	Plan              string   `json:"plan"`
 	SNIDomains        []string `json:"sni_domains,omitempty"`
 	RegisteredUserIPs []string `json:"registered_user_ips,omitempty"`

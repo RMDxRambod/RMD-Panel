@@ -94,6 +94,7 @@ type UpdateClientRequest struct {
 	Enabled        *bool      `json:"enabled"`
 	Note           *string    `json:"note"`
 	CustomPolicies *[]string  `json:"custom_policies"`
+	NodeID         *string    `json:"node_id"`
 	// ProfilePlan is gaming-only; legacy social/combined values are
 	// rejected here and migrated to gaming on stored records instead.
 	ProfilePlan *string `json:"profile_plan"`
@@ -378,6 +379,11 @@ type CreateClientRequest struct {
 
 	Note           string
 	CustomPolicies []string
+	// NodeID assigns the account to a logical node (the default
+	// internal node or an external node's). Empty keeps the legacy
+	// unassigned state, which the internal engine serves; the
+	// dashboard always sends an explicit node.
+	NodeID string
 	// ProfilePlan is the sold profile: gaming only. Empty defaults to
 	// gaming; legacy social/combined values are rejected for fresh
 	// creation (stored records migrate to gaming instead).
@@ -483,6 +489,19 @@ func (s *ClientService) EnsureProfilePlans(allowed []string) int {
 func (s *ClientService) Reload() { s.reloadCache() }
 
 // ProvisionClient creates a subscriber account from a full plan in a single write.
+// validateNodeID checks an explicit node assignment exists. Empty
+// is allowed (legacy/internal-served); a named node must be real so
+// an account can never be silently assigned to nothing.
+func (s *ClientService) validateNodeID(nodeID string) error {
+	if nodeID == "" || s.db == nil {
+		return nil
+	}
+	if _, err := s.db.GetLogicalNode(nodeID); err != nil {
+		return fmt.Errorf("نود انتخاب‌شده پیدا نشد")
+	}
+	return nil
+}
+
 func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Client, error) {
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
@@ -567,6 +586,9 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	if err != nil {
 		return nil, err
 	}
+	if err := s.validateNodeID(req.NodeID); err != nil {
+		return nil, err
+	}
 	policies := s.filterPoliciesForProfile(profile, req.CustomPolicies)
 	if policies == nil {
 		policies = []string{}
@@ -585,6 +607,7 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 		Note:           req.Note,
 		CustomPolicies: policies,
 		ProfilePlan:    profile,
+		NodeID:         req.NodeID,
 
 		RegisterSecret: registerSecret,
 
@@ -672,6 +695,12 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 	}
 	if req.Enabled != nil {
 		client.Enabled = *req.Enabled
+	}
+	if req.NodeID != nil {
+		if err := s.validateNodeID(*req.NodeID); err != nil {
+			return nil, err
+		}
+		client.NodeID = *req.NodeID
 	}
 	if req.Note != nil {
 		client.Note = *req.Note

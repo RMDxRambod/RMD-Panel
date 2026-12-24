@@ -1986,7 +1986,23 @@ def migrate_db(conn):
             ("guide_doh_url", "TEXT NOT NULL DEFAULT ''"),
             ("guide_public_ip", "TEXT NOT NULL DEFAULT ''"),
             ("owner_reseller_id", "TEXT NOT NULL DEFAULT ''"),
-            ("cache_flush_seq", "INTEGER NOT NULL DEFAULT 0")):
+            ("cache_flush_seq", "INTEGER NOT NULL DEFAULT 0"),
+            # 1.0.38: panel-managed DoH/DoT + node ACME + live query
+            # log reported by heartbeat. doh/dot_enabled NULL = the
+            # default (on); running/available/error are node-reported.
+            ("doh_enabled", "INTEGER"),
+            ("dot_enabled", "INTEGER"),
+            ("doh_running", "INTEGER NOT NULL DEFAULT 0"),
+            ("dot_running", "INTEGER NOT NULL DEFAULT 0"),
+            ("transports_available", "INTEGER NOT NULL DEFAULT 0"),
+            ("transports_error", "TEXT NOT NULL DEFAULT ''"),
+            ("cert_not_after", "INTEGER"),
+            ("acme_domain", "TEXT NOT NULL DEFAULT ''"),
+            ("acme_email", "TEXT NOT NULL DEFAULT ''"),
+            ("acme_seq", "INTEGER NOT NULL DEFAULT 0"),
+            ("acme_status", "TEXT NOT NULL DEFAULT ''"),
+            ("recent_queries_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("recent_queries_at", "INTEGER")):
         if gateway_cols and name not in gateway_cols:
             conn.execute("ALTER TABLE gateways ADD COLUMN %s %s"
                          % (name, definition))
@@ -6157,6 +6173,243 @@ def totp_enabled(conn):
         get_setting(conn, "totp_secret_enc", ""))
 
 
+# --- LDAP sign-in (1.0.38, mirrors the server panel) ---------------------
+# Minimal real LDAP/LDAPS client on the standard library only (the
+# host panel has no external dependencies): simple bind with the
+# service account, subtree search for the admin's entry, then a bind
+# as that entry with the typed password. Only the primary admin
+# username may sign in through LDAP — a directory full of users must
+# never become a panel full of admins. TLS verification is never
+# disabled. The directory must be reachable from the shared host
+# (389/636 egress); a private directory stays unreachable and the
+# local admin + sub-admins + TOTP remain the fallback.
+
+def _ber_len(n):
+    if n < 128:
+        return bytes([n])
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _ber(tag, content):
+    return bytes([tag]) + _ber_len(len(content)) + content
+
+
+def _ber_int(n):
+    raw = n.to_bytes(max(1, (n.bit_length() + 8) // 8), "big",
+                     signed=True)
+    return _ber(0x02, raw)
+
+
+def _ber_str(s):
+    return _ber(0x04, s.encode("utf-8"))
+
+
+def _ber_read(data, pos):
+    """(tag, content_start, content_end, next_pos) or raise."""
+    if pos >= len(data):
+        raise ValueError("short BER")
+    tag = data[pos]
+    pos += 1
+    if pos >= len(data):
+        raise ValueError("short BER")
+    first = data[pos]
+    pos += 1
+    if first & 0x80:
+        count = first & 0x7F
+        if count == 0 or count > 4 or pos + count > len(data):
+            raise ValueError("bad BER length")
+        length = int.from_bytes(data[pos:pos + count], "big")
+        pos += count
+    else:
+        length = first
+    end = pos + length
+    if end > len(data):
+        raise ValueError("short BER body")
+    return tag, pos, end, end
+
+
+def _ldap_recv(sock):
+    """One LDAPMessage: (message_id, op_tag, op_content_bytes)."""
+    buf = b""
+    while True:
+        if len(buf) >= 2:
+            try:
+                tag, start, end, _nxt = _ber_read(buf, 0)
+                if len(buf) >= end:
+                    body = buf[start:end]
+                    _t, s1, e1, nxt = _ber_read(body, 0)
+                    msg_id = int.from_bytes(body[s1:e1], "big",
+                                            signed=True)
+                    op_tag, s2, e2, _n2 = _ber_read(body, nxt)
+                    return msg_id, op_tag, body[s2:e2]
+            except ValueError:
+                pass
+        chunk = sock.recv(8192)
+        if not chunk:
+            raise ConnectionError("directory closed the connection")
+        buf += chunk
+        if len(buf) > 262144:
+            raise ValueError("directory response too large")
+
+
+def _ldap_result_code(content):
+    _t, s, e, _n = _ber_read(content, 0)
+    return int.from_bytes(content[s:e], "big", signed=True)
+
+
+def _ldap_bind(sock, msg_id, dn, password):
+    req = _ber(0x60, _ber_int(3) + _ber_str(dn)
+               + _ber(0x80, password.encode("utf-8")))
+    sock.sendall(_ber(0x30, _ber_int(msg_id) + req))
+    _id, op_tag, content = _ldap_recv(sock)
+    if op_tag != 0x61:
+        raise ValueError("unexpected bind response")
+    return _ldap_result_code(content) == 0
+
+
+def _ldap_escape_filter(value):
+    out = []
+    for ch in value:
+        if ch in "\\*()\x00":
+            out.append("\\%02x" % ord(ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def ldap_settings(conn):
+    return {
+        "enabled": get_setting(conn, "ldap_enabled", "") == "1",
+        "url": get_setting(conn, "ldap_url", ""),
+        "bind_dn": get_setting(conn, "ldap_bind_dn", ""),
+        "base_dn": get_setting(conn, "ldap_base_dn", ""),
+        "user_attr": get_setting(conn, "ldap_user_attr", "") or "uid",
+        "mode": get_setting(conn, "ldap_login_mode", "") or "both",
+    }
+
+
+def ldap_authenticate(app, conn, username, password):
+    """True only when the directory binds the admin's entry."""
+    cfg = ldap_settings(conn)
+    if not cfg["enabled"] or not password:
+        return False
+    parsed = urllib.parse.urlparse(cfg["url"])
+    if parsed.scheme not in ("ldap", "ldaps") or not parsed.hostname:
+        return False
+    import socket
+    import ssl
+    port = parsed.port or (636 if parsed.scheme == "ldaps" else 389)
+    bind_password = ""
+    stored = get_setting(conn, "ldap_bind_password_enc", "")
+    if stored:
+        bind_password = decrypt_secret(app, stored) or ""
+    try:
+        sock = socket.create_connection((parsed.hostname, port),
+                                        timeout=8)
+        try:
+            sock.settimeout(8)
+            if parsed.scheme == "ldaps":
+                context = ssl.create_default_context()
+                sock = context.wrap_socket(
+                    sock, server_hostname=parsed.hostname)
+            msg_id = 1
+            if cfg["bind_dn"]:
+                if not _ldap_bind(sock, msg_id, cfg["bind_dn"],
+                                  bind_password):
+                    return False
+                msg_id += 1
+            # Search: subtree, equality filter on the user attr.
+            filt = _ber(0xA3, _ber_str(cfg["user_attr"]) + _ber_str(
+                _ldap_escape_filter(username)))
+            search = _ber(0x63, _ber_str(cfg["base_dn"])
+                          + _ber(0x0A, b"\x02")          # subtree
+                          + _ber(0x0A, b"\x00")          # never aliases
+                          + _ber_int(2)                  # size limit
+                          + _ber_int(8)                  # time limit
+                          + _ber(0x01, b"\x00")          # types only
+                          + filt
+                          + _ber(0x30, _ber_str("dn")))
+            sock.sendall(_ber(0x30, _ber_int(msg_id) + search))
+            user_dn = ""
+            while True:
+                _id, op_tag, content = _ldap_recv(sock)
+                if op_tag == 0x64:  # search result entry
+                    _t, s, e, _n = _ber_read(content, 0)
+                    user_dn = content[s:e].decode("utf-8", "replace")
+                elif op_tag == 0x65:  # search done
+                    if _ldap_result_code(content) != 0:
+                        return False
+                    break
+                else:
+                    return False
+            if not user_dn:
+                return False
+            return _ldap_bind(sock, msg_id + 1, user_dn, password)
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    except Exception:
+        return False
+
+
+def handle_ldap_save(app, req, conn):
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    guard = _totp_primary_guard(app, req, conn)
+    if guard is not None:
+        return guard
+    if not check_password(req.form.get("current_password", ""),
+                          app.admin_password_hash(conn)):
+        return _settings_error(
+            req, "Current password is wrong." if en else
+            "رمز فعلی اشتباه است.", 401)
+    url = (req.form.get("ldap_url") or "").strip()[:300]
+    mode = (req.form.get("ldap_login_mode") or "both").strip()
+    if mode not in ("local", "ldap", "both"):
+        mode = "both"
+    enabled = bool(req.form.get("ldap_enabled"))
+    if enabled:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("ldap", "ldaps") or \
+                not parsed.hostname:
+            return _settings_error(
+                req, "LDAP URL must be ldap:// or ldaps:// with a "
+                "host." if en else
+                "آدرس LDAP باید ldap:// یا ldaps:// با هاست باشد.")
+        if not (req.form.get("ldap_base_dn") or "").strip():
+            return _settings_error(
+                req, "Base DN is required." if en else
+                "Base DN لازم است.")
+    set_setting(conn, "ldap_enabled", "1" if enabled else "")
+    set_setting(conn, "ldap_url", url)
+    set_setting(conn, "ldap_bind_dn",
+                (req.form.get("ldap_bind_dn") or "").strip()[:300])
+    set_setting(conn, "ldap_base_dn",
+                (req.form.get("ldap_base_dn") or "").strip()[:300])
+    attr = (req.form.get("ldap_user_attr") or "uid").strip()[:64]
+    set_setting(conn, "ldap_user_attr",
+                attr if re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", attr)
+                else "uid")
+    set_setting(conn, "ldap_login_mode", mode)
+    new_bind_password = req.form.get("ldap_bind_password") or ""
+    if new_bind_password:
+        try:
+            set_setting(conn, "ldap_bind_password_enc",
+                        encrypt_secret(app, new_bind_password))
+        except Exception:
+            conn.rollback()
+            return _settings_error(
+                req, "Secure secret storage is unavailable." if en
+                else "ذخیرهٔ امن اسرار در دسترس نیست.", 503)
+    if req.form.get("ldap_clear_bind_password"):
+        set_setting(conn, "ldap_bind_password_enc", "")
+    conn.commit()
+    return redirect(req, "/admin/settings?tab=general&msg=saved")
+
+
 def handle_login(app, req, conn):
     lang = getattr(req, "lang", "en")
     stored = app.admin_password_hash(conn)
@@ -6193,11 +6446,18 @@ def handle_login(app, req, conn):
     # Primary admin first (always role admin), then an enabled
     # sub-admin from panel_admins with its stored role.
     identity = None
-    if hmac.compare_digest(username.lower(),
-                           app.admin_username(conn).lower()) \
+    ldap_cfg = ldap_settings(conn)
+    login_mode = ldap_cfg["mode"] if ldap_cfg["enabled"] else "local"
+    is_primary_name = hmac.compare_digest(
+        username.lower(), app.admin_username(conn).lower())
+    if is_primary_name and login_mode in ("local", "both") \
             and check_password(password, stored):
         identity = (app.admin_username(conn), "admin")
-    else:
+    elif is_primary_name and login_mode in ("ldap", "both") \
+            and ldap_authenticate(app, conn, username, password):
+        # Only the primary admin username may come through LDAP.
+        identity = (app.admin_username(conn), "admin")
+    elif login_mode != "ldap":
         sub = conn.execute(
             "SELECT * FROM panel_admins WHERE username=? COLLATE "
             "NOCASE", (username,)).fetchone()
@@ -9099,7 +9359,73 @@ def handle_system(app, req, conn):
                "Revoke all sessions" if en else "ابطال همهٔ نشست‌ها",
                danger=True),
            "Revoke all sessions" if en else "ابطال همه نشست‌ها"))
-    account = account[:-len("</div>")] + totp_html + "</div>"
+    ldap_html = ""
+    if getattr(req, "admin_primary", True):
+        lc = ldap_settings(conn)
+        mode_options = "".join(
+            '<option value="%s"%s>%s</option>' % (
+                m, " selected" if lc["mode"] == m else "",
+                {"local": "Local only" if en else "فقط محلی",
+                 "ldap": "LDAP only" if en else "فقط LDAP",
+                 "both": "Local + LDAP" if en else
+                 "محلی + LDAP"}[m])
+            for m in ("local", "ldap", "both"))
+        ldap_html = (
+            '<div class="card-foot"><h3>LDAP</h3>'
+            '<p class="muted small">%s</p>'
+            '<form method="post" action="/admin/settings/ldap">%s'
+            '<label class="check"><input type="checkbox" '
+            'name="ldap_enabled"%s> %s</label>'
+            '<div class="grid2">'
+            '<div><label>URL</label><input type="text" '
+            'name="ldap_url" dir="ltr" value="%s" '
+            'placeholder="ldaps://directory.example.com"></div>'
+            '<div><label>%s</label><select name="ldap_login_mode">'
+            '%s</select></div>'
+            '<div><label>Bind DN</label><input type="text" '
+            'name="ldap_bind_dn" dir="ltr" value="%s"></div>'
+            '<div><label>%s</label><input type="password" '
+            'name="ldap_bind_password" dir="ltr" '
+            'autocomplete="new-password" placeholder="%s"></div>'
+            '<div><label>Base DN</label><input type="text" '
+            'name="ldap_base_dn" dir="ltr" value="%s"></div>'
+            '<div><label>%s</label><input type="text" '
+            'name="ldap_user_attr" dir="ltr" value="%s"></div>'
+            '<div><label>%s</label><input type="password" '
+            'name="current_password" '
+            'autocomplete="current-password" required></div>'
+            '</div>'
+            '<label class="check"><input type="checkbox" '
+            'name="ldap_clear_bind_password"> %s</label>'
+            '<div class="form-foot"><button class="btn small" '
+            'type="submit">%s</button></div></form></div>'
+            % (("Directory sign-in for the primary admin only "
+                "(same model as the server panel). The directory "
+                "must be reachable from this host on 389/636; a "
+                "private directory cannot be reached from shared "
+                "hosting, and local admin + sub-admins + TOTP "
+                "remain the fallback." if en else
+                "ورود دایرکتوری فقط برای مدیر اصلی (همان مدل پنل "
+                "سرور). دایرکتوری باید از این هاست روی 389/636 در "
+                "دسترس باشد؛ دایرکتوری خصوصی از هاست اشتراکی دیده "
+                "نمی‌شود و مدیر محلی + مدیرهای فرعی + TOTP پشتیبان "
+                "می‌مانند."),
+               csrf_field(csrf),
+               " checked" if lc["enabled"] else "",
+               "Enable LDAP sign-in" if en else "فعال‌کردن ورود LDAP",
+               esc(lc["url"]),
+               "Login mode" if en else "حالت ورود", mode_options,
+               esc(lc["bind_dn"]),
+               "Bind password" if en else "رمز Bind",
+               "unchanged if empty" if en else "خالی = بدون تغییر",
+               esc(lc["base_dn"]),
+               "User attribute" if en else "ویژگی کاربر",
+               esc(lc["user_attr"]),
+               "Current password" if en else "رمز فعلی",
+               "Clear stored bind password" if en else
+               "پاک‌کردن رمز Bind ذخیره‌شده",
+               "Save LDAP" if en else "ذخیره LDAP"))
+    account = account[:-len("</div>")] + totp_html + ldap_html + "</div>"
     backup_section = (
         '<div class="card"><h2>%s</h2>'
         '<dl><dt>%s</dt><dd>%s</dd><dt>%s</dt><dd>%s</dd>'
@@ -10328,6 +10654,19 @@ def gateway_config(conn, gateway, now=None):
         } for plan in PLANS] if approved else []),
         "plan_definitions": plan_definitions,
         "users": all_users,
+        # 1.0.38: panel-managed DoH/DoT desired state + node-side
+        # ACME request, synced on the next heartbeat.
+        "transports": {
+            "doh_enabled": (gateway["doh_enabled"] is None
+                            or bool(gateway["doh_enabled"])),
+            "dot_enabled": (gateway["dot_enabled"] is None
+                            or bool(gateway["dot_enabled"])),
+            "acme_domain": gateway["acme_domain"] or "",
+            "acme_email": gateway["acme_email"] or "",
+            "acme_seq": int(gateway["acme_seq"] or 0),
+        } if "doh_enabled" in gateway.keys() else {
+            "doh_enabled": True, "dot_enabled": True,
+            "acme_domain": "", "acme_email": "", "acme_seq": 0},
     }
 
 
@@ -10997,6 +11336,122 @@ def handle_nodes(app, req, conn):
                           "Details" if en else "جزئیات",
                           esc(e["detail"] or "—"))
                        for e in gw_events)))
+
+        # 1.0.38: DoH/DoT management + live query log (admin only —
+        # this whole page is admin; resellers never see query logs).
+        def _transport_row(label, desired, running):
+            state = ("Running" if en else "در حال اجرا") if running \
+                else ("Stopped" if en else "متوقف")
+            css = "b-active" if running else "b-disabled"
+            action = ("%s-disable" % label.lower()) if desired \
+                else ("%s-enable" % label.lower())
+            btn = ("Disable" if en else "غیرفعال") if desired \
+                else ("Enable" if en else "فعال")
+            return ('<span><b>%s</b> '
+                    '<span class="badge %s">%s</span> '
+                    '<form method="post" style="display:inline" '
+                    'action="/admin/nodes/gateways/%s/%s">%s'
+                    '<button class="btn ghost small" type="submit">'
+                    '%s</button></form></span>'
+                    % (label, css, state, gid, action,
+                       csrf_field(csrf), btn))
+        doh_desired = gw["doh_enabled"] is None or bool(gw["doh_enabled"])
+        dot_desired = gw["dot_enabled"] is None or bool(gw["dot_enabled"])
+        transports_bits = [
+            _transport_row("DoH", doh_desired, bool(gw["doh_running"])),
+            _transport_row("DoT", dot_desired, bool(gw["dot_running"])),
+        ]
+        if not gw["transports_available"]:
+            transports_bits.append(
+                '<span class="badge b-pending">%s</span>' % (
+                    "No DoH/DoT certificate on node" if en else
+                    "گواهی DoH/DoT روی نود نیست"))
+        if gw["cert_not_after"]:
+            transports_bits.append(
+                '<span class="muted small">%s: %s</span>' % (
+                    "Cert expiry" if en else "انقضای گواهی",
+                    fmt_ts(gw["cert_not_after"])))
+        transports_html = (
+            '<h3>%s</h3><div style="display:flex;gap:14px;'
+            'flex-wrap:wrap;align-items:center">%s</div>'
+            '<p class="muted small">%s</p>%s'
+            '<form method="post" action="/admin/nodes/gateways/%s/'
+            'acme-set" style="display:flex;gap:8px;flex-wrap:wrap">%s'
+            '<input type="text" name="acme_domain" dir="ltr" '
+            'placeholder="dns.example.com" value="%s" '
+            'style="max-width:240px">'
+            '<input type="email" name="acme_email" dir="ltr" '
+            'placeholder="email (optional)" value="%s" '
+            'style="max-width:220px">'
+            '<button class="btn ghost small" type="submit">%s</button>'
+            '%s</form>'
+            % ("DoH / DoT" if en else "DoH / DoT (از راه نود)",
+               "".join(transports_bits),
+               ("Changes apply on the node's next heartbeat (at most "
+                "about 30 seconds while online). The certificate is "
+                "issued by ACME on the node itself — the domain must "
+                "point at that node's IP; shared hosting cannot "
+                "answer its HTTP-01 challenge." if en else
+                "تغییر در اتصال خودکار بعدی نود اعمال می‌شود (وقتی "
+                "آنلاین است حداکثر حدود ۳۰ ثانیه). گواهی با ACME روی "
+                "خود نود صادر می‌شود؛ دامنه باید به IP همان نود "
+                "اشاره کند، چون هاست اشتراکی نمی‌تواند چالش HTTP-01 "
+                "نود را پاسخ دهد."),
+               alert_html("err", gw["transports_error"])
+               if gw["transports_error"] else "",
+               gid, csrf_field(csrf), esc(gw["acme_domain"] or ""),
+               esc(gw["acme_email"] or ""),
+               "Issue/renew cert on node" if en else
+               "صدور/تمدید گواهی روی نود",
+               ('<span class="badge b-pending">%s</span>'
+                % esc(gw["acme_status"])) if gw["acme_status"] else ""))
+        recent_queries = []
+        try:
+            recent_queries = json.loads(
+                gw["recent_queries_json"] or "[]")
+        except Exception:
+            recent_queries = []
+        if recent_queries:
+            qrows = "".join(
+                '<tr><td class="mono">%s</td><td class="mono">%s</td>'
+                '<td class="mono">%s</td><td>%s</td><td>%s</td>'
+                '<td>%s</td><td class="mono">%s</td></tr>'
+                % (esc((q.get("timestamp") or "")[11:19]),
+                   esc(q.get("domain") or "—"),
+                   esc(q.get("client_ip") or "—"),
+                   esc(q.get("account_name") or "—"),
+                   esc(q.get("protocol") or "—"),
+                   esc(q.get("action") or "—"),
+                   esc(q.get("latency_ms", "—")))
+                for q in reversed(recent_queries[-20:]))
+            live_html = (
+                '<h3>%s</h3><p class="muted small">%s %s · '
+                '<a href="/admin/nodes?live=1">%s</a></p>'
+                '<div class="table-wrap"><table class="responsive">'
+                '<thead><tr><th>%s</th><th>%s</th><th>IP</th>'
+                '<th>%s</th><th>%s</th><th>%s</th><th>ms</th></tr>'
+                '</thead><tbody>%s</tbody></table></div>'
+                % ("Live query log" if en else "لاگ زندهٔ کوئری",
+                   ("Reported by the node heartbeat; last batch" if en
+                    else "گزارش اتصال خودکار نود؛ آخرین دسته"),
+                   fmt_ts(gw["recent_queries_at"]),
+                   "Live view (auto-refresh)" if en else
+                   "نمایش زنده (رفرش خودکار)",
+                   "Time" if en else "زمان",
+                   "Domain" if en else "دامنه",
+                   "Account" if en else "حساب",
+                   "Proto" if en else "پروتکل",
+                   "Action" if en else "عمل", qrows))
+        else:
+            live_html = (
+                '<h3>%s</h3><p class="muted small">%s</p>'
+                % ("Live query log" if en else "لاگ زندهٔ کوئری",
+                   "No query batch reported yet — it arrives with the "
+                   "node heartbeat once users query through it."
+                   if en else
+                   "هنوز دستهٔ کوئری گزارش نشده؛ با اتصال خودکار نود "
+                   "و کوئری کاربران می‌رسد."))
+        transports_html += live_html
         modals.append(modal(
             "update-gw-%s" % gid,
             "Node update" if en else "آپدیت نود",
@@ -11079,7 +11534,7 @@ def handle_nodes(app, req, conn):
             '<dt>%s</dt><dd>%s</dd>'
             '<dt>%s</dt><dd>%s (%s: %s)</dd>'
             '</dl>'
-            '<h3>%s (%d)</h3>%s%s%s'
+            '<h3>%s (%d)</h3>%s%s%s%s'
             '</div>'
             % (esc(gw["name"]), _gateway_badge(gw, now, lang),
                _approval_badge(gw, lang), owner_label,
@@ -11130,7 +11585,7 @@ def handle_nodes(app, req, conn):
                '<div class="empty">%s</div>' % (
                    "No logical node on this gateway yet." if en else
                    "هنوز نود روی این سرور نود نیست."),
-               users_html, events_html))
+               users_html, transports_html, events_html))
 
     add_gateway_modal = modal(
         "add-gateway-modal",
@@ -11158,8 +11613,11 @@ def handle_nodes(app, req, conn):
            "Add gateway" if en else "افزودن سرور نود"),
         lang=lang)
     msg = req.query.get("msg", "")
+    live_refresh = ('<meta http-equiv="refresh" content="15">'
+                    if req.query.get("live") == "1" else "")
     body = (
-        (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
+        live_refresh
+        + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div>'
         '<button class="btn" type="button" '
@@ -11275,7 +11733,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.37"
+PANEL_VERSION = "1.0.38"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -11922,6 +12380,36 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                        req.ip, now)
         conn.commit()
         return redirect(req, "/admin/nodes?msg=gateway_credential_revoked")
+    if action in ("doh-enable", "doh-disable",
+                  "dot-enable", "dot-disable"):
+        column = "doh_enabled" if action.startswith("doh") \
+            else "dot_enabled"
+        conn.execute(
+            "UPDATE gateways SET %s=? WHERE id=?" % column,
+            (1 if action.endswith("enable") else 0, gateway_id))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, action, "", req.ip, now)
+        conn.commit()
+        return redirect(req, "/admin/nodes?msg=saved")
+    if action == "acme-set":
+        domain = normalize_domain(
+            (req.form.get("acme_domain") or "").strip())
+        email = (req.form.get("acme_email") or "").strip()[:254]
+        if not domain or "." not in domain:
+            return _nodes_error(
+                req, "Enter the node's real domain (it must point "
+                "at the node IP)." if en else
+                "دامنهٔ واقعی نود را وارد کنید؛ باید به IP همان "
+                "نود اشاره کند.")
+        conn.execute(
+            "UPDATE gateways SET acme_domain=?,acme_email=?,"
+            "acme_seq=acme_seq+1,acme_status='requested' WHERE id=?",
+            (domain, email, gateway_id))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "acme_requested", domain,
+                       req.ip, now)
+        conn.commit()
+        return redirect(req, "/admin/nodes?msg=saved")
     if action in ("enable", "disable"):
         conn.execute("UPDATE gateways SET enabled=? WHERE id=?",
                      (1 if action == "enable" else 0, gateway_id))
@@ -13479,8 +13967,11 @@ def handle_resellers(app, req, conn):
            "Add reseller" if en else "افزودن نماینده"),
         lang=lang)
     msg = req.query.get("msg", "")
+    live_refresh = ('<meta http-equiv="refresh" content="15">'
+                    if req.query.get("live") == "1" else "")
     body = (
-        (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
+        live_refresh
+        + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div>'
         '<button class="btn" type="button" '
@@ -13795,8 +14286,11 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
              "Charge panel wallet" if en else
              "شارژ کیف پول پنل"))
     msg = req.query.get("msg", "")
+    live_refresh = ('<meta http-equiv="refresh" content="15">'
+                    if req.query.get("live") == "1" else "")
     body = (
-        (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
+        live_refresh
+        + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub"><span class="mono">%s</span></div></div>'
         '<a class="btn ghost" href="/admin/resellers">%s</a></div>'
@@ -14273,8 +14767,11 @@ def handle_admin_users(app, req, conn):
            "Add user" if en else "افزودن کاربر"),
         lang=lang)
     msg = req.query.get("msg", "")
+    live_refresh = ('<meta http-equiv="refresh" content="15">'
+                    if req.query.get("live") == "1" else "")
     body = (
-        (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
+        live_refresh
+        + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + _created_user_delivery(
             app, conn, req, lang, rows_data, "/admin/nodes/users")
         + '<div class="page-head"><div><h1>%s</h1>'
@@ -14800,8 +15297,11 @@ def handle_reseller_nodes(app, req, conn, reseller):
                        for plan in reseller_allowed_plans(reseller)),
                "Add logical node" if en else "افزودن نود"))
     msg = req.query.get("msg", "")
+    live_refresh = ('<meta http-equiv="refresh" content="15">'
+                    if req.query.get("live") == "1" else "")
     body = (
-        (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
+        live_refresh
+        + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div></div>'
         % ("My node" if en else "نود من",
@@ -15357,8 +15857,11 @@ def handle_reseller_users(app, req, conn, reseller):
            "Add user" if en else "افزودن کاربر"),
         lang=lang)
     msg = req.query.get("msg", "")
+    live_refresh = ('<meta http-equiv="refresh" content="15">'
+                    if req.query.get("live") == "1" else "")
     body = (
-        (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
+        live_refresh
+        + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + _created_user_delivery(
             app, conn, req, lang, users, "/reseller/users")
         + '<div class="page-head"><div><h1>%s</h1>'
@@ -18775,6 +19278,60 @@ def parse_node_fields(req):
             len(update_status) > 128:
         return None
     fields["update_status"] = update_status.strip()[:128]
+    # 1.0.38: recent query batch for the admin live log. Strictly
+    # shaped and capped; a malformed batch rejects the heartbeat
+    # like every other malformed field.
+    recent = []
+    raw_recent = data.get("recent_queries")
+    if raw_recent is not None:
+        if not isinstance(raw_recent, list) or len(raw_recent) > 50:
+            return None
+        for item in raw_recent:
+            if not isinstance(item, dict):
+                return None
+            entry = {}
+            for key, cap in (("timestamp", 40), ("client_ip", 64),
+                             ("account_name", 128), ("protocol", 16),
+                             ("domain", 253), ("action", 32),
+                             ("rule", 128), ("tenant_id", 128)):
+                raw = item.get(key, "")
+                if raw is None:
+                    raw = ""
+                if not isinstance(raw, str) or len(raw) > cap:
+                    return None
+                entry[key] = raw.strip()
+            latency = item.get("latency_ms", 0)
+            if isinstance(latency, bool) or \
+                    not isinstance(latency, (int, float)) or \
+                    not 0 <= latency <= 600000:
+                return None
+            entry["latency_ms"] = int(latency)
+            entry["cached"] = bool(item.get("cached"))
+            recent.append(entry)
+    fields["recent_queries"] = recent
+    transports = data.get("transports")
+    if transports is not None and not isinstance(transports, dict):
+        return None
+    transports = transports or {}
+    fields["transports"] = None
+    if transports:
+        terr = transports.get("error", "")
+        acme_status = transports.get("acme_status", "")
+        if not isinstance(terr, str) or len(terr) > 512 or \
+                not isinstance(acme_status, str) or \
+                len(acme_status) > 512:
+            return None
+        cert_expiry = _node_int_field(transports, "cert_not_after")
+        if cert_expiry == "invalid":
+            return None
+        fields["transports"] = {
+            "doh_running": bool(transports.get("doh_running")),
+            "dot_running": bool(transports.get("dot_running")),
+            "available": bool(transports.get("available")),
+            "error": terr.strip()[:512],
+            "cert_not_after": cert_expiry,
+            "acme_status": acme_status.strip()[:512],
+        }
     del fields["_agent_usage"]
     users_usage = []
     raw_users = data.get("users_usage")
@@ -18869,6 +19426,24 @@ def _record_gateway_report(conn, gateway, fields, now):
             conn.execute(
                 "UPDATE gateways SET last_error='',last_error_at=NULL "
                 "WHERE id=?", (gateway["id"],))
+    if fields.get("recent_queries"):
+        conn.execute(
+            "UPDATE gateways SET recent_queries_json=?,"
+            "recent_queries_at=? WHERE id=?",
+            (json.dumps(fields["recent_queries"]), now, gateway["id"]))
+    if fields.get("transports"):
+        t = fields["transports"]
+        conn.execute(
+            "UPDATE gateways SET doh_running=?,dot_running=?,"
+            "transports_available=?,transports_error=?,"
+            "cert_not_after=COALESCE(?,cert_not_after),"
+            "acme_status=CASE WHEN ?<>'' THEN ? ELSE acme_status END "
+            "WHERE id=?",
+            (1 if t["doh_running"] else 0,
+             1 if t["dot_running"] else 0,
+             1 if t["available"] else 0, t["error"],
+             t["cert_not_after"], t["acme_status"], t["acme_status"],
+             gateway["id"]))
     if fields["health_status"] and \
             fields["health_status"] != (gateway["last_health_status"]
                                         or ""):
@@ -22652,7 +23227,7 @@ def _dispatch_inner(app, req):
             match = re.match(
                 r"^/admin/nodes/gateways/([A-Za-z0-9-]+)/"
                 r"(join-code|revoke-join-code|revoke-credential|rotate-credential|update-directive|update-latest|approve|reject|enable|"
-                r"disable|delete)$", path)
+                r"disable|delete|doh-enable|doh-disable|dot-enable|dot-disable|acme-set)$", path)
             if match and method == "POST":
                 return handle_gateway_action(app, req, conn,
                                              match.group(1),
@@ -22821,6 +23396,8 @@ def _dispatch_inner(app, req):
                 return handle_plan_rules_settings(app, req, conn)
             if path == "/admin/settings/account" and method == "POST":
                 return handle_account_settings(app, req, conn)
+            if path == "/admin/settings/ldap" and method == "POST":
+                return handle_ldap_save(app, req, conn)
             if path == "/admin/settings/totp/setup" and method == "POST":
                 return handle_totp_setup(app, req, conn)
             if path == "/admin/settings/totp/enable" and method == "POST":

@@ -21,6 +21,7 @@ interface FormValues {
   note: string
   enabled: boolean
   uuid: string
+  node_id: string
 }
 
 const QUICK_DAYS = [7, 30, 90, 180, 365]
@@ -54,6 +55,21 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
   const duration = Form.useWatch('duration', form)
   const expiry = Form.useWatch('expiry', form)
 
+  // Node assignment: the built-in default node plus every external
+  // logical node, exactly like the Nodes page lists them.
+  const gateways = useQuery({
+    queryKey: ['gateways'],
+    queryFn: () => request<{ gateways: Array<{ id: string; name: string; is_internal?: boolean; enabled: boolean; nodes: Array<{ id: string; name: string; is_internal?: boolean }> }> }>('/api/nodes/gateways'),
+    enabled: open,
+  })
+  const nodeOptions = (gateways.data?.gateways ?? []).flatMap((g) =>
+    (g.nodes ?? []).map((n) => ({
+      value: n.id,
+      label: `${g.name} / ${n.name}${n.is_internal ? (i18n.language === 'fa' ? ' (پیش‌فرض/داخلی)' : ' (default/internal)') : ''}${g.enabled ? '' : (i18n.language === 'fa' ? ' — غیرفعال' : ' — disabled')}`,
+    })),
+  )
+  const defaultNodeID = nodeOptions.find((o) => o.value === 'default-internal-node')?.value ?? nodeOptions[0]?.value ?? ''
+
   const catalog = useQuery({
     queryKey: ['policy-catalog'],
     queryFn: () => request<{ catalog: PolicyEntry[] | null }>('/api/policies'),
@@ -84,6 +100,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       note: client?.note ?? '',
       enabled: client?.enabled ?? true,
       uuid: client?.uuid ?? '',
+      node_id: client?.node_id || 'default-internal-node',
     })
   }, [open, client, form, allowedPlans])
 
@@ -109,11 +126,11 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       }
       const exp = fromLocalInput(v.expiry)
       if (!client) {
-        return post<ClientRow>('/api/clients/add', { ...base, name: v.name.trim(), initial_ip: (v.ip ?? '').trim(), expires_at: exp || undefined })
+        return post<ClientRow>('/api/clients/add', { ...base, name: v.name.trim(), initial_ip: (v.ip ?? '').trim(), expires_at: exp || undefined, node_id: v.node_id || defaultNodeID })
       }
       return request<ClientRow>(`/api/clients/${client.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ ...base, name: v.name.trim(), uuid: v.uuid.trim(), allowed_ip: (v.ip ?? '').trim(), expires_at: exp || '0001-01-01T00:00:00Z', enabled: v.enabled, note: (v.note ?? '').trim() }),
+        body: JSON.stringify({ ...base, name: v.name.trim(), uuid: v.uuid.trim(), allowed_ip: (v.ip ?? '').trim(), expires_at: exp || '0001-01-01T00:00:00Z', enabled: v.enabled, note: (v.note ?? '').trim(), node_id: v.node_id || defaultNodeID }),
       })
     },
     onSuccess: async (res) => {
@@ -212,6 +229,11 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
             />
           </Form.Item>
         </Space>
+
+        <Form.Item name="node_id" label={i18n.language === 'fa' ? 'نود' : 'Node'}
+          extra={i18n.language === 'fa' ? 'کاربر روی همین نود سرویس می‌گیرد؛ نود پیش‌فرض موتور داخلی خود پنل است.' : 'The user is served by this node; the default node is the panel\'s internal engine.'}>
+          <Select options={nodeOptions} loading={gateways.isLoading} />
+        </Form.Item>
 
         <Collapse
           ghost

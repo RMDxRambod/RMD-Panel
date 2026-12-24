@@ -209,6 +209,29 @@ status_all() {
   else
     echo "پنل: systemctl نیست؛ وضعیت سرویس نامشخص است."
   fi
+  # نود پیش‌فرض داخلی پنل: وضعیت واقعی از خود دیمن (سوکت کنترل)؛
+  # اگر دیمن بالا نیست نامشخص گفته می‌شود، نه حدس از روی config.
+  local dn_settings
+  dn_settings=$(control_settings || true)
+  if [ -n "${dn_settings}" ]; then
+    printf '%s' "${dn_settings}" | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin)
+except Exception:
+    s = {}
+if s.get("default_node_enabled") and s.get("default_node_running"):
+    print("نود پیش‌فرض داخلی: فعال و در حال اجرا (53/80/443 دست خود پنل است)")
+elif s.get("default_node_enabled"):
+    print("نود پیش‌فرض داخلی: فعال ولی موتور بالا نیست (پورت اشغال؟ از قسمت نودهای پنل بررسی کنید)")
+elif "default_node_enabled" in s:
+    print("نود پیش‌فرض داخلی: غیرفعال (53/80/443 برای نود جدا آزاد است؛ پنل بالا می‌ماند)")
+else:
+    print("نود پیش‌فرض داخلی: نامشخص (نسخهٔ قدیمی پنل)")
+' 2>/dev/null || echo "نود پیش‌فرض داخلی: نامشخص"
+  else
+    echo "نود پیش‌فرض داخلی: نامشخص (دیمن پنل پاسخ نمی‌دهد)"
+  fi
   node_status_lines
 }
 admin_path_from_journal() {

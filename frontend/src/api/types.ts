@@ -131,6 +131,7 @@ export interface ClientRow {
   note: string
   custom_policies: string[] | null
   profile_plan?: string
+  node_id?: string
   register_secret: string
   traffic_reset_cycle: string
   quota_exceeded?: boolean

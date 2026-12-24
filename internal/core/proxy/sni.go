@@ -340,6 +340,21 @@ func (s *Server) start(strict bool) error {
 	return nil
 }
 
+// SetEnabled flips the relay's desired switch so the default-node
+// toggle can restart the same Server after a disable.
+func (s *Server) SetEnabled(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.settings.Enabled = enabled
+}
+
+// Running reports whether the relay listeners are up.
+func (s *Server) Running() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running && len(s.listeners) > 0
+}
+
 // Stop closes every listener; new connections are refused from here.
 // Established relays are not severed (the context only stops accept loops
 // and pending dials) — they drain on their idle timeout. The same Server

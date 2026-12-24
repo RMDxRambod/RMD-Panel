@@ -46,6 +46,8 @@ type WebServer struct {
 	settings          *database.ServerSettings
 	tlsSettings       *database.TLSSettings
 	dnsCfg            *database.DNSSettings
+	sniCfg            *database.SNIProxySettings
+	defaultEngine     DefaultNodeEngine
 	subSettings       *database.SubscriptionSettings
 	authSettings      *database.AuthSettings
 	sessions          *service.SessionManager
@@ -240,6 +242,13 @@ func (ws *WebServer) SetControlState(benchmark *service.BenchmarkRunner, lockout
 	if lockouts != nil {
 		ws.loginLimiter = lockouts
 	}
+}
+
+// SetSNISettings attaches the SNI relay settings record so the
+// default-node toggle can persist sniproxy.enabled beside
+// dns.enabled. Main calls this before any listener starts.
+func (ws *WebServer) SetSNISettings(s *database.SNIProxySettings) {
+	ws.sniCfg = s
 }
 
 // SetSubscriptionSettings attaches the subscription record after construction.
@@ -1839,6 +1848,7 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			CustomPolicies    []string `json:"custom_policies"`
 			ProfilePlan       string   `json:"profile_plan"`
 			Note              string   `json:"note"`
+			NodeID            string   `json:"node_id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
@@ -1860,10 +1870,18 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 		if req.ExpiresAt != nil && !req.ExpiresAt.IsZero() {
 			expiresAt = *req.ExpiresAt
 		}
+		nodeID := req.NodeID
+		if nodeID == "" {
+			// The user form always sends a node; an omitted one means
+			// the built-in default node, made explicit here.
+			ws.ensureDefaultNode(time.Now().Unix())
+			nodeID = database.DefaultInternalNodeID
+		}
 		client, err := ws.clients.ProvisionClient(service.CreateClientRequest{
-			Name: req.Name,
-			Days: days,
-			IP:   ip,
+			NodeID: nodeID,
+			Name:   req.Name,
+			Days:   days,
+			IP:     ip,
 
 			ExpiresAt: expiresAt,
 
@@ -1878,6 +1896,7 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
+		ws.bumpNodeGateway(client.NodeID)
 		_ = json.NewEncoder(w).Encode(ws.clientViewFor(r, ws.clients.ViewClient(client)))
 
 	default:
@@ -2116,6 +2135,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid JSON payload")
 			return
 		}
+		before, _ := ws.clients.GetClient(id)
 		updated, err := ws.clients.UpdateClient(id, req)
 		if err != nil {
 			httpx.WriteClientError(w, err)
@@ -2124,6 +2144,10 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 		// Decorated for the same reason, and because changing the cycle moves the next
 		// reset: the panel should not have to guess the new boundary from the cycle
 		// name it just sent.
+		if before != nil && before.NodeID != updated.NodeID {
+			ws.bumpNodeGateway(before.NodeID)
+		}
+		ws.bumpNodeGateway(updated.NodeID)
 		_ = json.NewEncoder(w).Encode(ws.clientViewFor(r, ws.clients.ViewClient(updated)))
 
 	case http.MethodDelete:

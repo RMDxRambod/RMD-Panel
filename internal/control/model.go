@@ -64,6 +64,10 @@ type Status struct {
 	// ClientCount is the number of provisioned subscriber accounts, read from
 	// the same in-memory index the resolver matches against.
 	ClientCount int `json:"client_count"`
+
+	// Default internal node (1.0.38): persisted switch + live engine.
+	DefaultNodeEnabled bool `json:"default_node_enabled"`
+	DefaultNodeRunning bool `json:"default_node_running"`
 }
 
 type ClientView struct {
@@ -118,6 +122,8 @@ type SettingsView struct {
 	TOTPEnabled        bool   `json:"totp_enabled"`
 	LDAPEnabled        bool   `json:"ldap_enabled"`
 	LDAPLoginMode      string `json:"ldap_login_mode"`
+	DefaultNodeEnabled bool   `json:"default_node_enabled"`
+	DefaultNodeRunning bool   `json:"default_node_running"`
 }
 
 type RotateAPIKeyRequest struct {

@@ -58,6 +58,17 @@ interface LogicalNode {
   plan: string
   usage_bytes?: number
   last_client_count?: number
+  is_internal?: boolean
+}
+interface RecentQuery {
+  timestamp: string
+  client_ip: string
+  account_name?: string
+  protocol?: string
+  domain: string
+  action?: string
+  latency_ms?: number
+  cached?: boolean
 }
 interface GatewayRow {
   id: string
@@ -74,6 +85,22 @@ interface GatewayRow {
   last_heartbeat_at?: number
   config_version: number
   nodes: LogicalNode[]
+  is_internal?: boolean
+  active_users?: number
+  engine_running?: boolean
+  stats?: Record<string, number | boolean>
+  recent_queries?: RecentQuery[]
+  doh_enabled?: boolean
+  dot_enabled?: boolean
+  doh_running?: boolean
+  dot_running?: boolean
+  transports_available?: boolean
+  transports_error?: string
+  cert_not_after?: number
+  acme_domain?: string
+  acme_email?: string
+  acme_status?: string
+  last_error?: string
 }
 
 const fmtBytes = (n?: number) => {
@@ -153,8 +180,8 @@ export function Servers() {
         </Button>
       </Space>
       <Alert type="info" showIcon message={L(f,
-        'پنل سرور خودش موتور DNS است و هم‌زمان master هم هست: نودها با کد اتصال یک‌بارمصرف وصل می‌شوند، بعد از تأیید شما کانفیگ tenantها را می‌گیرند.',
-        'This panel is its own DNS engine and a master too: nodes join with a one-time code and receive tenant config after your approval.')} />
+        '«نود پیش‌فرض (داخلی پنل)» موتور DNS و رلهٔ خود همین پنل است: از اول اینجاست، قابل حذف نیست ولی می‌توانید غیرفعالش کنید تا پورت‌های 53/80/443 آزاد شوند و فقط پنل روی این سرور بماند و نود را جدا نصب کنید. نودهای جدا با کد اتصال یک‌بارمصرف وصل می‌شوند و بعد از تأیید شما کانفیگ می‌گیرند.',
+        'The built-in default node is this panel\'s own DNS engine and relay: it is always here, cannot be deleted, but can be disabled to free 53/80/443 so only the panel stays on this server and a separate node owns the ports.')} />
       <Card>
         <Table<GatewayRow>
           rowKey="id" loading={gateways.isLoading}
@@ -162,25 +189,110 @@ export function Servers() {
           expandable={{
             expandedRowRender: (g) => (
               <Space direction="vertical" style={{ width: '100%' }}>
+                {g.is_internal ? (
+                  <>
+                    <Typography.Text>
+                      {L(f, 'موتور داخلی همین پنل', 'This panel\'s internal engine')} ·{' '}
+                      {g.enabled
+                        ? (g.engine_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'فعال ولی موتور بالا نیست (پورت اشغال؟)', 'Enabled but engine down (busy port?)'))
+                        : L(f, 'غیرفعال — پورت‌های 53/80/443 آزادند و پنل بالا می‌ماند', 'Disabled — 53/80/443 free, panel stays up')}
+                      {' · '}{g.active_users ?? 0} {L(f, 'کاربر فعال روی این نود', 'active users on this node')}
+                    </Typography.Text>
+                    <Typography.Text type="secondary">
+                      {L(f, 'کوئری DNS', 'DNS queries')}: {String(g.stats?.dns_queries ?? 0)} · QPS: {Number(g.stats?.qps ?? 0).toFixed(1)}
+                      {' · '}{L(f, 'رله فعال', 'Active relays')}: {String(g.stats?.active_relays ?? 0)}
+                      {' · '}{L(f, 'کش', 'Cache')}: {String(g.stats?.cache_items ?? 0)}
+                    </Typography.Text>
+                    {!g.enabled && (
+                      <Alert type="warning" showIcon message={L(f,
+                        'تا وقتی نود پیش‌فرض غیرفعال است تمدید خودکار گواهی پنل از مسیر HTTP-01 داخلی انجام نمی‌شود (پورت 80 دست نود جداست)؛ گواهی فعلی تا انقضا کار می‌کند.',
+                        'While the default node is disabled, panel certificate renewal over internal HTTP-01 cannot run (port 80 belongs to the separate node); the current certificate keeps working until expiry.')} />
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <Space wrap>
+                      <span>DoH:</span>
+                      <Switch size="small" checked={g.doh_enabled !== false}
+                        onChange={(v) => act.mutate({ id: g.id, action: v ? 'doh-enable' : 'doh-disable' })} />
+                      <Tag color={g.doh_running ? 'green' : 'default'}>{g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      <span>DoT:</span>
+                      <Switch size="small" checked={g.dot_enabled !== false}
+                        onChange={(v) => act.mutate({ id: g.id, action: v ? 'dot-enable' : 'dot-disable' })} />
+                      <Tag color={g.dot_running ? 'green' : 'default'}>{g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      {!g.transports_available && <Tag color="orange">{L(f, 'گواهی DoH/DoT ندارد', 'No DoH/DoT certificate')}</Tag>}
+                      {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {new Date(g.cert_not_after * 1000).toLocaleDateString()}</Typography.Text> : null}
+                    </Space>
+                    {g.transports_error && <Alert type="error" showIcon message={g.transports_error} />}
+                    <Typography.Text type="secondary">
+                      {L(f, 'تغییر DoH/DoT در heartbeat بعدی نود اعمال می‌شود (حداکثر حدود ۳۰ ثانیه وقتی نود آنلاین است). گواهی با ACME روی خود نود صادر می‌شود؛ دامنه باید به IP همان نود اشاره کند.',
+                        'DoH/DoT changes apply on the node\'s next heartbeat (~30s when online). The certificate is issued by ACME on the node itself; the domain must point at that node.')}
+                    </Typography.Text>
+                    <Space wrap>
+                      <Input id={`acme-domain-${g.id}`} dir="ltr" placeholder="dns.example.com" defaultValue={g.acme_domain}
+                        style={{ width: 220 }} />
+                      <Input id={`acme-email-${g.id}`} dir="ltr" placeholder="email (optional)" defaultValue={g.acme_email}
+                        style={{ width: 200 }} />
+                      <Button size="small" onClick={() => act.mutate({
+                        id: g.id, action: 'acme-set',
+                        extra: {
+                          acme_domain: (document.getElementById(`acme-domain-${g.id}`) as HTMLInputElement)?.value ?? '',
+                          acme_email: (document.getElementById(`acme-email-${g.id}`) as HTMLInputElement)?.value ?? '',
+                        },
+                      })}>{L(f, 'صدور/تمدید گواهی روی نود', 'Issue/renew cert on node')}</Button>
+                      {g.acme_status && <Tag>{g.acme_status}</Tag>}
+                    </Space>
+                    {(g.recent_queries?.length ?? 0) > 0 && (
+                      <>
+                        <Typography.Text strong>{L(f, 'لاگ زندهٔ کوئری (گزارش heartbeat نود، فقط مدیر)', 'Live query log (node heartbeat report, admin only)')}</Typography.Text>
+                        <Table<RecentQuery> size="small" pagination={false}
+                          rowKey={(q, i) => `${q.timestamp}-${i}`}
+                          dataSource={[...(g.recent_queries ?? [])].reverse().slice(0, 20)}
+                          columns={[
+                            { title: L(f, 'زمان', 'Time'), dataIndex: 'timestamp', render: (v: string) => new Date(v).toLocaleTimeString() },
+                            { title: L(f, 'دامنه', 'Domain'), dataIndex: 'domain' },
+                            { title: 'IP', dataIndex: 'client_ip' },
+                            { title: L(f, 'حساب', 'Account'), dataIndex: 'account_name', render: (v?: string) => v || '—' },
+                            { title: L(f, 'پروتکل', 'Proto'), dataIndex: 'protocol', render: (v?: string) => v || '—' },
+                            { title: L(f, 'عمل', 'Action'), dataIndex: 'action', render: (v?: string) => v || '—' },
+                            { title: 'ms', dataIndex: 'latency_ms', render: (v?: number) => v ?? '—' },
+                          ]} />
+                      </>
+                    )}
+                  </>
+                )}
                 {(g.nodes ?? []).map((n) => (
                   <Space key={n.id}>
                     <Tag>{n.tenant_id}</Tag>
                     <span>{n.name}</span>
+                    {n.is_internal && <Tag color="blue">{L(f, 'پیش‌فرض/داخلی', 'Default/internal')}</Tag>}
                     <Typography.Text type="secondary">
                       {fmtBytes(n.usage_bytes)} · {n.last_client_count ?? 0} {L(f, 'کاربر', 'users')}
                     </Typography.Text>
-                    <Popconfirm title={L(f, 'حذف این نود؟ کاربرانش هم حذف می‌شوند.', 'Delete this node? Its users are deleted too.')}
-                      onConfirm={() => removeNode.mutate(n.id)}>
-                      <Button size="small" danger>{L(f, 'حذف', 'Delete')}</Button>
-                    </Popconfirm>
+                    {!n.is_internal && (
+                      <Popconfirm title={L(f, 'حذف این نود؟ کاربرانش هم حذف می‌شوند.', 'Delete this node? Its users are deleted too.')}
+                        onConfirm={() => removeNode.mutate(n.id)}>
+                        <Button size="small" danger>{L(f, 'حذف', 'Delete')}</Button>
+                      </Popconfirm>
+                    )}
                   </Space>
                 ))}
-                <Button size="small" onClick={() => setNodeFor(g)}>{L(f, 'نود منطقی جدید', 'New logical node')}</Button>
+                {!g.is_internal && (
+                  <Button size="small" onClick={() => setNodeFor(g)}>{L(f, 'نود منطقی جدید', 'New logical node')}</Button>
+                )}
               </Space>
             ),
           }}
           columns={[
-            { title: L(f, 'نام', 'Name'), dataIndex: 'name' },
+            {
+              title: L(f, 'نام', 'Name'),
+              render: (_, g) => (
+                <Space>
+                  <span>{g.name}</span>
+                  {g.is_internal && <Tag color="blue">{L(f, 'پیش‌فرض/داخلی', 'Default/internal')}</Tag>}
+                </Space>
+              ),
+            },
             { title: L(f, 'وضعیت', 'Status'), render: (_, g) => statusTag(g) },
             { title: L(f, 'دامنه / IP', 'Domain / IP'), render: (_, g) => g.domain || g.server_ip || '—' },
             { title: L(f, 'نسخه', 'Version'), dataIndex: 'version', render: (v?: string) => v || '—' },
@@ -190,20 +302,39 @@ export function Servers() {
               title: L(f, 'عملیات', 'Actions'),
               render: (_, g) => (
                 <Space wrap>
-                  {g.approval_status === 'pending_approval' && <>
+                  {!g.is_internal && g.approval_status === 'pending_approval' && <>
                     <Button size="small" type="primary" onClick={() => act.mutate({ id: g.id, action: 'approve' })}>{L(f, 'تأیید', 'Approve')}</Button>
                     <Button size="small" danger onClick={() => act.mutate({ id: g.id, action: 'reject' })}>{L(f, 'رد', 'Reject')}</Button>
                   </>}
-                  <Button size="small" onClick={() => act.mutate({ id: g.id, action: 'join-code' })}>{L(f, 'کد اتصال', 'Join code')}</Button>
-                  <Button size="small" onClick={() => act.mutate({ id: g.id, action: 'rotate-credential' })}>{L(f, 'چرخش کلید', 'Rotate key')}</Button>
+                  {!g.is_internal && (
+                    <Button size="small" onClick={() => act.mutate({ id: g.id, action: 'join-code' })}>{L(f, 'کد اتصال', 'Join code')}</Button>
+                  )}
+                  {!g.is_internal && (
+                    <Button size="small" onClick={() => act.mutate({ id: g.id, action: 'rotate-credential' })}>{L(f, 'چرخش کلید', 'Rotate key')}</Button>
+                  )}
                   <Button size="small" onClick={() => act.mutate({ id: g.id, action: 'cache-flush' })}>{L(f, 'پاک‌کردن کش', 'Flush cache')}</Button>
-                  <Button size="small" onClick={() => act.mutate({ id: g.id, action: g.enabled ? 'disable' : 'enable' })}>
-                    {g.enabled ? L(f, 'غیرفعال', 'Disable') : L(f, 'فعال', 'Enable')}
-                  </Button>
-                  <Popconfirm title={L(f, 'حذف سرور نود و کاربرانش؟', 'Delete node server and its users?')}
-                    onConfirm={() => removeGateway.mutate(g.id)}>
-                    <Button size="small" danger>{L(f, 'حذف', 'Delete')}</Button>
-                  </Popconfirm>
+                  {g.is_internal && g.enabled ? (
+                    <Popconfirm
+                      title={L(f,
+                        `نود پیش‌فرض غیرفعال شود؟ ${g.active_users ?? 0} کاربر فعال روی آن است و سرویس DNS/رله‌اش قطع می‌شود؛ پورت‌های 53/80/443 آزاد می‌شوند و خود پنل بالا می‌ماند.`,
+                        `Disable the default node? ${g.active_users ?? 0} active users are on it; its DNS/relay stops, 53/80/443 are freed and the panel stays up.`)}
+                      okText={L(f, 'بله، غیرفعال کن', 'Yes, disable')}
+                      cancelText={L(f, 'انصراف', 'Cancel')}
+                      onConfirm={() => act.mutate({ id: g.id, action: 'disable', extra: { confirm: true } })}>
+                      <Button size="small" danger>{L(f, 'غیرفعال', 'Disable')}</Button>
+                    </Popconfirm>
+                  ) : (
+                    <Button size="small" type={g.is_internal ? 'primary' : 'default'}
+                      onClick={() => act.mutate({ id: g.id, action: g.enabled ? 'disable' : 'enable' })}>
+                      {g.enabled ? L(f, 'غیرفعال', 'Disable') : L(f, 'فعال', 'Enable')}
+                    </Button>
+                  )}
+                  {!g.is_internal && (
+                    <Popconfirm title={L(f, 'حذف سرور نود و کاربرانش؟', 'Delete node server and its users?')}
+                      onConfirm={() => removeGateway.mutate(g.id)}>
+                      <Button size="small" danger>{L(f, 'حذف', 'Delete')}</Button>
+                    </Popconfirm>
+                  )}
                 </Space>
               ),
             },
@@ -272,7 +403,7 @@ export function Resellers() {
   ]
   const nodeOptions = (gateways.data?.gateways ?? [])
     .filter((g) => !g.owner_reseller_id)
-    .flatMap((g) => (g.nodes ?? []).map((n) => ({ value: n.id, label: `${g.name} / ${n.name}` })))
+    .flatMap((g) => (g.nodes ?? []).map((n) => ({ value: n.id, label: `${g.name} / ${n.name}${n.is_internal ? ' (پیش‌فرض/داخلی)' : ''}` })))
   const invalidate = () => qc.invalidateQueries({ queryKey: ['resellers'] })
 
   const save = useMutation({

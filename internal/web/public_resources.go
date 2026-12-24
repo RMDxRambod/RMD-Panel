@@ -27,13 +27,19 @@ func methodNotAllowed(w http.ResponseWriter, allow string) {
 // --- nodes ------------------------------------------------------------------
 
 func (ws *WebServer) nodeView(n database.LogicalNode, gw *database.Gateway, now int64) map[string]any {
-	online := gw != nil && gw.Enabled && gw.ApprovalStatus == database.GatewayApproved &&
-		gw.LastHeartbeatAt > 0 && now-gw.LastHeartbeatAt <= nodeOnlineWindowSeconds
+	online := false
+	if gw != nil && isInternalGateway(gw) {
+		online = gw.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
+	} else if gw != nil {
+		online = gw.Enabled && gw.ApprovalStatus == database.GatewayApproved &&
+			gw.LastHeartbeatAt > 0 && now-gw.LastHeartbeatAt <= nodeOnlineWindowSeconds
+	}
 	v := map[string]any{
 		"id": n.ID, "name": n.Name, "tenant_id": n.TenantID, "enabled": n.Enabled,
 		"plan": n.Plan, "gateway_id": n.GatewayID, "online": online,
 		"status":  map[bool]string{true: "online", false: "offline"}[online],
 		"clients": n.LastClientCount, "usage_bytes": n.UsageBytes,
+		"is_internal": isInternalNode(&n),
 		"sni_domains": n.SNIDomains, "created_at": n.CreatedAt, "updated_at": n.UpdatedAt,
 	}
 	if gw != nil {
@@ -61,6 +67,7 @@ func (ws *WebServer) pubNodes(w http.ResponseWriter, r *http.Request, parts []st
 		return
 	}
 	now := time.Now().Unix()
+	ws.ensureDefaultNode(now)
 	nodes, _ := ws.db.ListLogicalNodes("")
 	gateways, _ := ws.db.ListGateways()
 	byID := map[string]*database.Gateway{}

@@ -23,6 +23,7 @@ import (
 
 	"github.com/miekg/dns"
 
+	"whiteprivatedns/internal/control"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/version"
 )
@@ -76,6 +77,27 @@ func runStatusCommand(configPath string, out io.Writer) error {
 		fmt.Fprintf(out, " Config         : %s not found — built-in defaults\n", configPath)
 	}
 
+	// 2b. Default internal node state from the daemon itself (the
+	// config file cannot know the panel toggle). When the daemon is
+	// unreachable the line says so instead of guessing.
+	defaultNodeKnown, defaultNodeEnabled := false, false
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if st, err := control.NewClient(control.DefaultSocketPath).Status(ctx); err == nil {
+			defaultNodeKnown, defaultNodeEnabled = true, st.DefaultNodeEnabled
+			state := "disabled (53/80/443 free for a separate node)"
+			if st.DefaultNodeEnabled && st.DefaultNodeRunning {
+				state = "enabled, engine running"
+			} else if st.DefaultNodeEnabled {
+				state = "enabled, engine NOT running (port busy?)"
+			}
+			fmt.Fprintf(out, " Default node   : %s\n", state)
+		} else {
+			fmt.Fprintln(out, " Default node   : unknown (daemon control socket unreachable)")
+		}
+		cancel()
+	}
+
 	// 3. Live listeners. A TCP connect is the honest probe: it answers "is
 	// something accepting here right now" whether the process is this
 	// binary, systemd-managed, or something else entirely.
@@ -108,7 +130,7 @@ func runStatusCommand(configPath string, out io.Writer) error {
 
 	// 4. One real DNS query through the resolver itself, so the report shows
 	// the service works rather than merely that a port is open.
-	if dnsCfg.Enabled {
+	if dnsCfg.Enabled && (!defaultNodeKnown || defaultNodeEnabled) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		m := new(dns.Msg)

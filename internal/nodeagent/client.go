@@ -123,6 +123,33 @@ type HeartbeatRequest struct {
 	Tenants        []TenantUsage  `json:"tenants,omitempty"`
 	Alerts         []string       `json:"alerts,omitempty"`
 	UpdateStatus   string         `json:"update_status,omitempty"`
+	// RecentQueries: last query-log batch for the panel admin's live
+	// log (this connection's tenants only). Transports: real
+	// DoH/DoT listener state + certificate expiry + ACME status.
+	RecentQueries []RecentQuery   `json:"recent_queries,omitempty"`
+	Transports    TransportReport `json:"transports,omitempty"`
+}
+
+type RecentQuery struct {
+	TenantID    string `json:"tenant_id,omitempty"`
+	Timestamp   string `json:"timestamp"`
+	ClientIP    string `json:"client_ip"`
+	AccountName string `json:"account_name,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	Domain      string `json:"domain"`
+	Action      string `json:"action,omitempty"`
+	Rule        string `json:"rule,omitempty"`
+	LatencyMs   int64  `json:"latency_ms,omitempty"`
+	Cached      bool   `json:"cached,omitempty"`
+}
+
+type TransportReport struct {
+	DoHRunning bool   `json:"doh_running"`
+	DoTRunning bool   `json:"dot_running"`
+	Available  bool   `json:"available"`
+	Error      string `json:"error,omitempty"`
+	CertExpiry int64  `json:"cert_not_after,omitempty"`
+	ACMEStatus string `json:"acme_status,omitempty"`
 }
 
 type HealthReport struct {

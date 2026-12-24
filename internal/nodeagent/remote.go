@@ -56,6 +56,11 @@ type RemoteConfig struct {
 	// distinguishable from the legacy shape with no tenants field.
 	Tenants []RemoteTenant `json:"tenants"`
 
+	// Transports is the panel-managed DoH/DoT desired state plus the
+	// node-side ACME request (1.0.38). Absent = defaults (both on, no
+	// ACME request). Applied even on a same-version snapshot.
+	Transports *RemoteTransports `json:"transports,omitempty"`
+
 	// Legacy single-tenant fields (used only when Tenants is absent).
 	Domain       string   `json:"domain,omitempty"`
 	AllowedPlans []string `json:"allowed_plans,omitempty"`
@@ -69,6 +74,14 @@ type RemoteConfig struct {
 	CustomBlocked   []string            `json:"custom_blocked,omitempty"`
 	CustomDirect    []string            `json:"custom_direct,omitempty"`
 	Clients         []RemoteClient      `json:"clients,omitempty"`
+}
+
+type RemoteTransports struct {
+	DoHEnabled *bool  `json:"doh_enabled,omitempty"`
+	DoTEnabled *bool  `json:"dot_enabled,omitempty"`
+	ACMEDomain string `json:"acme_domain,omitempty"`
+	ACMEEmail  string `json:"acme_email,omitempty"`
+	ACMESeq    int64  `json:"acme_seq,omitempty"`
 }
 
 type RemoteTenant struct {
@@ -241,6 +254,7 @@ type normalizedConfig struct {
 	enabled         bool
 	expiresAt       int64
 	cacheFlushSeq   int64
+	transports      *RemoteTransports
 	defaultTenantID string
 	tenants         []RemoteTenant
 }
@@ -260,7 +274,7 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 	if rc.CacheFlushSeq < 0 {
 		return nil, fmt.Errorf("remote config cache_flush_seq must not be negative")
 	}
-	out := &normalizedConfig{version: rc.ConfigVersion, enabled: rc.Enabled == nil || *rc.Enabled, expiresAt: int64(rc.ExpiresAt), cacheFlushSeq: rc.CacheFlushSeq}
+	out := &normalizedConfig{version: rc.ConfigVersion, enabled: rc.Enabled == nil || *rc.Enabled, expiresAt: int64(rc.ExpiresAt), cacheFlushSeq: rc.CacheFlushSeq, transports: rc.Transports}
 	tenants := rc.Tenants
 	// An explicit empty tenants array is a snapshot with every
 	// logical node deleted: it applies as zero tenants (this panel

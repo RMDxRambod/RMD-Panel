@@ -1,0 +1,61 @@
+package main
+
+import (
+	"sync"
+
+	"whiteprivatedns/internal/core/dns"
+	"whiteprivatedns/internal/core/proxy"
+)
+
+// defaultNodeEngine drives the panel's built-in node: the SNI relay
+// (80/443 + game ports) and the DNS server (53 + DoT 853/DoH 8443)
+// as one switch. Start binds the relay strictly first — a busy
+// 80/443 fails with nothing left bound — then plain DNS; if DNS
+// fails the relay is rolled back so the node is never half-up.
+// Stop closes every listener, freeing the ports for a separate node
+// while the web panel keeps serving.
+type defaultNodeEngine struct {
+	mu  sync.Mutex
+	sni *proxy.Server
+	dns *dns.Server
+}
+
+func (e *defaultNodeEngine) Start() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.RunningLocked() {
+		return nil
+	}
+	e.sni.SetEnabled(true)
+	if !e.sni.Running() {
+		if err := e.sni.StartStrict(); err != nil {
+			return err
+		}
+	}
+	if !e.dns.Running() {
+		if err := e.dns.Start(); err != nil {
+			e.sni.Stop()
+			e.sni.SetEnabled(false)
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *defaultNodeEngine) Stop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dns.Stop()
+	e.sni.Stop()
+	e.sni.SetEnabled(false)
+}
+
+func (e *defaultNodeEngine) Running() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.RunningLocked()
+}
+
+func (e *defaultNodeEngine) RunningLocked() bool {
+	return e.dns != nil && e.dns.Running() && e.sni != nil && e.sni.Running()
+}
