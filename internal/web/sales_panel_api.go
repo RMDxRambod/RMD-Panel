@@ -22,17 +22,17 @@ import (
 // salesBotMu and save once, exactly like a bot admin action.
 
 type salesGatewayView struct {
-	ID         string                  `json:"id"`
-	LabelFA    string                  `json:"label_fa"`
-	LabelEN    string                  `json:"label_en"`
-	Custom     bool                    `json:"custom,omitempty"`
-	Enabled    bool                    `json:"enabled"`
-	Configured bool                    `json:"configured"`
-	WebhookURL string                  `json:"webhook_url,omitempty"`
+	ID         string `json:"id"`
+	LabelFA    string `json:"label_fa"`
+	LabelEN    string `json:"label_en"`
+	Custom     bool   `json:"custom,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	Configured bool   `json:"configured"`
+	WebhookURL string `json:"webhook_url,omitempty"`
 	// PanelWebhook: seller registers WebhookURL in the gateway's own
 	// panel; otherwise it is the per-order callback base.
-	PanelWebhook bool `json:"panel_webhook,omitempty"`
-	Fields     []salesGatewayFieldView `json:"fields"`
+	PanelWebhook bool                    `json:"panel_webhook,omitempty"`
+	Fields       []salesGatewayFieldView `json:"fields"`
 }
 
 type salesGatewayFieldView struct {
