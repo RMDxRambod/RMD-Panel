@@ -108,6 +108,11 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 				return
 			}
 			secret := strings.TrimSpace(in.Secret)
+			if secret != "" && len(secret) < 16 {
+				pubErr(w, http.StatusBadRequest, "invalid_request",
+					"secret must be at least 16 characters")
+				return
+			}
 			if secret == "" {
 				secret = publicapi.GenerateSecret()
 			}
@@ -150,6 +155,34 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 		return
 	}
 	id := parts[1]
+	if len(parts) > 2 && parts[2] == "rotate-secret" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		secret := publicapi.GenerateSecret()
+		var found *database.PublicWebhook
+		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			for i := range st.Webhooks {
+				if st.Webhooks[i].ID == id {
+					st.Webhooks[i].Secret = secret
+					st.Webhooks[i].UpdatedAt = now
+					cp := st.Webhooks[i]
+					found = &cp
+				}
+			}
+			return nil
+		})
+		if found == nil {
+			pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
+			return
+		}
+		// Shown exactly once, like creation.
+		pubOK(w, http.StatusOK, map[string]any{
+			"webhook": webhookView(*found), "secret": secret,
+			"note": "shown once; store it now"})
+		return
+	}
 	if len(parts) > 2 && parts[2] == "test" {
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
@@ -205,6 +238,12 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 				return
 			}
+		}
+		if in.Secret != nil && strings.TrimSpace(*in.Secret) != "" &&
+			len(strings.TrimSpace(*in.Secret)) < 16 {
+			pubErr(w, http.StatusBadRequest, "invalid_request",
+				"secret must be at least 16 characters")
+			return
 		}
 		var events []string
 		if in.Events != nil {

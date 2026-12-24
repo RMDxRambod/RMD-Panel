@@ -63,14 +63,19 @@ var pubRoutes = []pubRoute{
 	{"POST", "/tickets/{id}/close", "tickets:write", "Close ticket", ""},
 	{"GET", "/api-keys", "admin", "List scoped API keys", ""},
 	{"POST", "/api-keys", "admin", "Create scoped key (shown once)", `{"name":"my bot","scopes":["read","clients:write"],"rate_per_min":300}`},
-	{"PATCH", "/api-keys/{id}", "admin", "Update key scopes/rate/name", `{"scopes":["read"]}`},
+	{"GET", "/api-keys/{id}", "admin", "One scoped API key", ""},
+	{"PATCH", "/api-keys/{id}", "admin", "Update key name/scopes/rate", `{"name":"my bot","scopes":["read"],"rate_per_min":300}`},
 	{"POST", "/api-keys/{id}/rotate", "admin", "Rotate key (shown once)", ""},
+	{"POST", "/api-keys/{id}/revoke", "admin", "Revoke key", ""},
 	{"DELETE", "/api-keys/{id}", "admin", "Revoke key", ""},
 	{"GET", "/webhooks", "webhooks:write", "List webhooks + events", ""},
 	{"POST", "/webhooks", "webhooks:write", "Create webhook (secret shown once)", `{"url":"https://example.com/hook","events":["order.paid","client.created"]}`},
-	{"PATCH", "/webhooks/{id}", "webhooks:write", "Update webhook", `{"enabled":false}`},
+	{"GET", "/webhooks/{id}", "webhooks:write", "One webhook", ""},
+	{"PATCH", "/webhooks/{id}", "webhooks:write", "Update webhook name/url/events/enabled/secret", `{"name":"shop","url":"https://example.com/hook","events":["order.paid"],"enabled":true}`},
 	{"DELETE", "/webhooks/{id}", "webhooks:write", "Delete webhook", ""},
 	{"POST", "/webhooks/{id}/test", "webhooks:write", "Send ping test event", ""},
+	{"POST", "/webhooks/{id}/rotate-secret", "webhooks:write", "Rotate webhook secret (shown once)", ""},
+	{"GET", "/webhooks/{id}/deliveries", "webhooks:write", "Delivery log of one webhook", ""},
 	{"GET", "/webhooks/deliveries", "webhooks:write", "Delivery log", ""},
 	{"GET", "/openapi.json", "public", "OpenAPI 3 spec (bind-gated)", ""},
 	{"GET", "/docs", "public", "This documentation (bind-gated)", ""},
@@ -97,16 +102,29 @@ func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request)
 				entry = map[string]any{}
 				paths[full] = entry
 			}
+			errResp := func(desc string) map[string]any {
+				return map[string]any{"description": desc, "content": map[string]any{
+					"application/json": map[string]any{
+						"schema": map[string]any{"$ref": "#/components/schemas/EnvelopeError"}}}}
+			}
 			op := map[string]any{
-				"summary":     rt.Summary,
-				"description": "Required scope: " + rt.Scope + ". New resources answer {ok:true,data}; legacy clients/policies/status keep their historical shape unless X-RMD-Envelope: 1 is sent.",
+				"summary": rt.Summary,
+				"description": "Required scope: " + rt.Scope +
+					". Standard envelope: send X-RMD-Envelope: 1 (or ?envelope=1) and EVERY endpoint answers {ok:true,data} / {ok:false,error:{code,message}}; without it, new resources already use the envelope and legacy routes keep their historical shape.",
+				"parameters": []map[string]any{{
+					"name": "X-RMD-Envelope", "in": "header", "required": false,
+					"description": "Send 1 (or ?envelope=1) for the standard envelope on every endpoint, errors included.",
+					"schema":      map[string]any{"type": "string", "enum": []string{"1"}},
+				}},
 				"responses": map[string]any{
-					"200": map[string]any{"description": "OK"},
-					"400": map[string]any{"description": "Invalid request"},
-					"401": map[string]any{"description": "Invalid or missing API key"},
-					"403": map[string]any{"description": "Insufficient scope / localhost bind"},
-					"404": map[string]any{"description": "Not found"},
-					"429": map[string]any{"description": "Rate limited (X-RateLimit-* headers)"},
+					"200": map[string]any{"description": "OK (envelope with X-RMD-Envelope: 1)", "content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/EnvelopeOk"}}}},
+					"400": errResp("Invalid request"),
+					"401": errResp("Invalid or missing API key"),
+					"403": errResp("Insufficient scope / localhost bind"),
+					"404": errResp("Not found"),
+					"429": errResp("Rate limited (X-RateLimit-* headers)"),
 				},
 			}
 			if rt.Body != "" {
@@ -119,26 +137,44 @@ func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request)
 			}
 			if strings.Contains(rt.Path, "{") {
 				name := rt.Path[strings.Index(rt.Path, "{")+1 : strings.Index(rt.Path, "}")]
-				op["parameters"] = []map[string]any{{
+				op["parameters"] = append(op["parameters"].([]map[string]any), map[string]any{
 					"name": name, "in": "path", "required": true,
 					"schema": map[string]any{"type": "string"},
-				}}
+				})
 			}
 			entry[strings.ToLower(rt.Method)] = op
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	spec := map[string]any{
 		"openapi": "3.0.3",
 		"info": map[string]any{
 			"title":   "RMD PANEL Public API",
 			"version": version.Get().Version,
 			"description": "Bearer API for a separate bot/website. Scopes: " +
 				strings.Join(publicapi.AllScopes, ", ") +
-				". Money operations honour Idempotency-Key. Webhooks are HMAC-SHA256 signed (X-RMD-Signature: t=…,v1=…).",
+				". Standard envelope: X-RMD-Envelope: 1 (or ?envelope=1) makes EVERY endpoint answer {ok:true,data} / {ok:false,error:{code,message}}; without it historical shapes stay. Money operations honour Idempotency-Key. Webhooks are HMAC-SHA256 signed (X-RMD-Signature: t=…,v1=…).",
 		},
 		"servers": []map[string]any{{"url": "/" + ws.settings.GetAdminPath(), "description": "This panel (hidden admin path)"}},
 		"components": map[string]any{
+			"schemas": map[string]any{
+				"EnvelopeOk": map[string]any{
+					"type": "object", "required": []string{"ok", "data"},
+					"properties": map[string]any{
+						"ok":   map[string]any{"type": "boolean", "enum": []bool{true}},
+						"data": map[string]any{},
+					}},
+				"EnvelopeError": map[string]any{
+					"type": "object", "required": []string{"ok", "error"},
+					"properties": map[string]any{
+						"ok": map[string]any{"type": "boolean", "enum": []bool{false}},
+						"error": map[string]any{
+							"type": "object", "required": []string{"code", "message"},
+							"properties": map[string]any{
+								"code":    map[string]any{"type": "string"},
+								"message": map[string]any{"type": "string"},
+							}},
+					}},
+			},
 			"securitySchemes": map[string]any{
 				"BearerAuth": map[string]any{"type": "http", "scheme": "bearer",
 					"description": "Scoped API key (rmd_live_…) or the legacy master key (admin)"},
@@ -147,7 +183,13 @@ func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request)
 		},
 		"security": []map[string]any{{"BearerAuth": []string{}}, {"ApiKeyAuth": []string{}}},
 		"paths":    paths,
-	})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if publicapi.EnvelopeWanted(r) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": spec})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(spec)
 }
 
 const pubDocsExamples = `
@@ -215,8 +257,10 @@ func (ws *WebServer) handlePublicDocs(w http.ResponseWriter, r *http.Request) {
 	intro := `<p>Build your own bot or website on this panel. Authenticate with
 <code>Authorization: Bearer YOUR_API_KEY</code> (a scoped key from the panel's API page,
 or the legacy master key = admin). New resources answer <code>{ok:true,data:…}</code>;
-errors <code>{ok:false,error:{code,message}}</code>. Legacy clients/policies/status keep
-their historical shape unless you send <code>X-RMD-Envelope: 1</code>. Every key has a
+errors <code>{ok:false,error:{code,message}}</code>. Send header
+<code>X-RMD-Envelope: 1</code> (or <code>?envelope=1</code>) and EVERY endpoint — legacy
+routes and errors included — answers in that standard envelope; without it, legacy
+routes keep their historical shape. Every key has a
 per-minute rate limit (<code>X-RateLimit-*</code> headers, 429 when exceeded). Money
 operations accept <code>Idempotency-Key</code> so retries never double-charge.
 Machine-readable spec: <a href="openapi.json">openapi.json</a> · <a href="?lang=fa">فارسی</a></p>`
@@ -225,8 +269,10 @@ Machine-readable spec: <a href="openapi.json">openapi.json</a> · <a href="?lang
 		intro = `<p>ربات یا سایت جدا‌ی خودتان را روی این پنل بسازید. احراز هویت با
 <code>Authorization: Bearer YOUR_API_KEY</code> است (کلید scoped از صفحهٔ API پنل، یا کلید
 مستر قدیمی = ادمین). منابع تازه پاسخ <code>{ok:true,data:…}</code> و خطا
-<code>{ok:false,error:{code,message}}</code> می‌دهند. مسیرهای قدیمی clients/policies/status
-شکل تاریخی‌شان را نگه می‌دارند مگر هدر <code>X-RMD-Envelope: 1</code> بفرستید. هر کلید
+<code>{ok:false,error:{code,message}}</code> می‌دهند. هدر <code>X-RMD-Envelope: 1</code>
+(یا <code>?envelope=1</code>) بفرستید تا همهٔ endpointها — مسیرهای قدیمی و خطاها هم —
+با همین قالب استاندارد پاسخ دهند؛ بدون آن مسیرهای قدیمی شکل تاریخی‌شان را نگه
+می‌دارند. هر کلید
 محدودیت نرخ دقیقه‌ای دارد (هدرهای <code>X-RateLimit-*</code> و خطای 429). عملیات پولی
 <code>Idempotency-Key</code> می‌گیرند تا تکرار درخواست دوباره شارژ نکند.
 مشخصات ماشینی: <a href="openapi.json">openapi.json</a> · <a href="?lang=en">English</a></p>`

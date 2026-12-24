@@ -60,3 +60,20 @@ test('reseller theme assignment is wired in both pages', () => {
   assert.match(themes, /action: 'assign'/)
   assert.match(unified, /sub_theme_id/)
 })
+
+test('full edit UI for keys and webhooks (1.0.37)', () => {
+  // Key edit: name/scopes/rate via PATCH on the panel twin.
+  assert.match(apiPage, /Edit API key/)
+  assert.match(apiPage, /ویرایش کلید API/)
+  assert.match(apiPage, /method: 'PATCH'/)
+  assert.match(apiPage, /editScopes/)
+  assert.match(apiPage, /editRate/)
+  // Webhook edit: name/url/events/enabled/secret + rotate-secret.
+  assert.match(apiPage, /Edit webhook/)
+  assert.match(apiPage, /ویرایش وبهوک/)
+  assert.match(apiPage, /editEvents/)
+  assert.match(apiPage, /editEnabled/)
+  assert.match(apiPage, /editSecret/)
+  assert.match(apiPage, /rotate-secret/)
+  assert.match(apiPage, /Rotate secret/)
+})

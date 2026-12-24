@@ -1,5 +1,5 @@
 import { BookOutlined, EyeInvisibleOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons'
-import { Alert, App, Button, Card, Input, InputNumber, Popconfirm, Select, Space, Switch, Table, Tabs, Tag, Typography } from 'antd'
+import { Alert, App, Button, Card, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tabs, Tag, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -212,7 +212,7 @@ export default function ApiGateway() {
   )
 }
 
-// --- Scoped API keys + webhooks (1.0.36) ------------------------------------
+// --- Scoped API keys + webhooks (1.0.36; full edit UI 1.0.37) ----------------
 // Same records the public API manages; the panel twins under
 // /api/public-api/* are admin-session only. Raw keys/secrets are
 // shown exactly once, right after creation/rotation.
@@ -285,6 +285,10 @@ function ScopedKeysCard() {
   const [name, setName] = useState('')
   const [scopes, setScopes] = useState<string[]>(['read'])
   const [rate, setRate] = useState(300)
+  const [editing, setEditing] = useState<ScopedKey | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editScopes, setEditScopes] = useState<string[]>([])
+  const [editRate, setEditRate] = useState(300)
   const keys = useQuery({
     queryKey: ['public-api-keys'],
     queryFn: () => request<{ ok: boolean; data: { items: ScopedKey[] } }>('/api/public-api/api-keys'),
@@ -311,6 +315,19 @@ function ScopedKeysCard() {
       invalidate()
       setName('')
       showOnce(r.data.api_key)
+    },
+    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+  })
+  const update = useMutation({
+    mutationFn: () =>
+      request(`/api/public-api/api-keys/${editing?.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name: editName, scopes: editScopes, rate_per_min: editRate }),
+      }),
+    onSuccess: () => {
+      invalidate()
+      setEditing(null)
+      void message.success(L('Key updated', 'کلید ویرایش شد'))
     },
     onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
   })
@@ -379,6 +396,17 @@ function ScopedKeysCard() {
               render: (_, k) =>
                 k.revoked ? null : (
                   <Space wrap>
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setEditing(k)
+                        setEditName(k.name)
+                        setEditScopes(k.scopes)
+                        setEditRate(k.rate_per_min || 300)
+                      }}
+                    >
+                      {L('Edit', 'ویرایش')}
+                    </Button>
                     <Button size="small" loading={act.isPending} onClick={() => act.mutate({ id: k.id, kind: 'rotate' })}>
                       {L('Rotate', 'چرخش')}
                     </Button>
@@ -393,6 +421,44 @@ function ScopedKeysCard() {
           ]}
         />
       </Space>
+      <Modal
+        open={!!editing}
+        title={L('Edit API key', 'ویرایش کلید API')}
+        okText={L('Save changes', 'ذخیرهٔ تغییرات')}
+        cancelText={L('Cancel', 'انصراف')}
+        confirmLoading={update.isPending}
+        okButtonProps={{ disabled: editScopes.length === 0 }}
+        onOk={() => update.mutate()}
+        onCancel={() => setEditing(null)}
+      >
+        <Space orientation="vertical" size={12} style={{ width: '100%' }}>
+          <div>
+            <Typography.Text>{L('Name', 'نام')}</Typography.Text>
+            <Input value={editName} maxLength={80} onChange={(e) => setEditName(e.target.value)} />
+          </div>
+          <div>
+            <Typography.Text>Scopes</Typography.Text>
+            <Select
+              mode="multiple"
+              value={editScopes}
+              onChange={setEditScopes}
+              style={{ width: '100%' }}
+              options={API_SCOPES.map((s) => ({ value: s, label: s }))}
+              placeholder="scopes"
+            />
+          </div>
+          <div>
+            <Typography.Text>{L('Rate limit (requests/minute)', 'سقف درخواست در دقیقه')}</Typography.Text>
+            <InputNumber
+              value={editRate}
+              min={0}
+              max={100000}
+              style={{ width: '100%' }}
+              onChange={(v) => setEditRate(v ?? 300)}
+            />
+          </div>
+        </Space>
+      </Modal>
     </Card>
   )
 }
@@ -404,6 +470,12 @@ function WebhooksCard() {
   const [name, setName] = useState('')
   const [url, setUrl] = useState('')
   const [events, setEvents] = useState<string[]>(['order.paid'])
+  const [editing, setEditing] = useState<WebhookRow | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editUrl, setEditUrl] = useState('')
+  const [editEvents, setEditEvents] = useState<string[]>([])
+  const [editEnabled, setEditEnabled] = useState(true)
+  const [editSecret, setEditSecret] = useState('')
   const hooks = useQuery({
     queryKey: ['public-webhooks'],
     queryFn: () => request<{ ok: boolean; data: { items: WebhookRow[] } }>('/api/public-api/webhooks'),
@@ -434,6 +506,42 @@ function WebhooksCard() {
                 'امضا را بررسی کنید: X-RMD-Signature با HMAC-SHA256 روی t + "." + body',
               )}
             </Typography.Text>
+            <Input readOnly dir="ltr" value={r.data.secret} style={{ fontFamily: 'monospace' }} />
+            <CopyButton type="primary" text={r.data.secret} label={L('Copy secret', 'کپی سیکرت')} />
+          </Space>
+        ),
+      })
+    },
+    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+  })
+  const update = useMutation({
+    mutationFn: () =>
+      request(`/api/public-api/webhooks/${editing?.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editName,
+          url: editUrl,
+          events: editEvents,
+          enabled: editEnabled,
+          ...(editSecret.trim() ? { secret: editSecret.trim() } : {}),
+        }),
+      }),
+    onSuccess: () => {
+      invalidate()
+      setEditing(null)
+      setEditSecret('')
+      void message.success(L('Webhook updated', 'وبهوک ویرایش شد'))
+    },
+    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+  })
+  const rotateSecret = useMutation({
+    mutationFn: (id: string) => post<{ ok: boolean; data: { secret: string } }>(`/api/public-api/webhooks/${id}/rotate-secret`, {}),
+    onSuccess: (r) => {
+      invalidate()
+      modal.success({
+        title: L('Webhook secret — shown only once', 'سیکرت وبهوک — فقط یک بار نشان داده می‌شود'),
+        content: (
+          <Space orientation="vertical" style={{ width: '100%' }}>
             <Input readOnly dir="ltr" value={r.data.secret} style={{ fontFamily: 'monospace' }} />
             <CopyButton type="primary" text={r.data.secret} label={L('Copy secret', 'کپی سیکرت')} />
           </Space>
@@ -517,8 +625,24 @@ function WebhooksCard() {
               title: L('Actions', 'عملیات'),
               render: (_, h) => (
                 <Space wrap>
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setEditing(h)
+                      setEditName(h.name ?? '')
+                      setEditUrl(h.url)
+                      setEditEvents(h.events)
+                      setEditEnabled(h.enabled)
+                      setEditSecret('')
+                    }}
+                  >
+                    {L('Edit', 'ویرایش')}
+                  </Button>
                   <Button size="small" loading={act.isPending} onClick={() => act.mutate({ id: h.id, kind: 'test' })}>
                     {L('Test ping', 'تست پینگ')}
+                  </Button>
+                  <Button size="small" loading={rotateSecret.isPending} onClick={() => rotateSecret.mutate(h.id)}>
+                    {L('Rotate secret', 'چرخش سیکرت')}
                   </Button>
                   <Popconfirm title={L('Delete this webhook?', 'این وبهوک حذف شود؟')} onConfirm={() => act.mutate({ id: h.id, kind: 'delete' })}>
                     <Button size="small" danger>
@@ -549,6 +673,46 @@ function WebhooksCard() {
           ]}
         />
       </Space>
+      <Modal
+        open={!!editing}
+        title={L('Edit webhook', 'ویرایش وبهوک')}
+        okText={L('Save changes', 'ذخیرهٔ تغییرات')}
+        cancelText={L('Cancel', 'انصراف')}
+        confirmLoading={update.isPending}
+        okButtonProps={{ disabled: !editUrl.trim() || editEvents.length === 0 }}
+        onOk={() => update.mutate()}
+        onCancel={() => setEditing(null)}
+      >
+        <Space orientation="vertical" size={12} style={{ width: '100%' }}>
+          <div>
+            <Typography.Text>{L('Name', 'نام')}</Typography.Text>
+            <Input value={editName} maxLength={80} onChange={(e) => setEditName(e.target.value)} />
+          </div>
+          <div>
+            <Typography.Text>URL</Typography.Text>
+            <Input value={editUrl} dir="ltr" onChange={(e) => setEditUrl(e.target.value)} placeholder="https://example.com/hook" />
+          </div>
+          <div>
+            <Typography.Text>{L('Events', 'رویدادها')}</Typography.Text>
+            <Select
+              mode="multiple"
+              value={editEvents}
+              onChange={setEditEvents}
+              style={{ width: '100%' }}
+              options={WEBHOOK_EVENTS.map((e) => ({ value: e, label: e }))}
+              placeholder="events"
+            />
+          </div>
+          <div>
+            <Typography.Text>{L('New secret (optional, empty = keep current)', 'سیکرت تازه (اختیاری، خالی = فعلی می‌ماند)')}</Typography.Text>
+            <Input.Password value={editSecret} dir="ltr" autoComplete="new-password" onChange={(e) => setEditSecret(e.target.value)} />
+          </div>
+          <Space>
+            <Switch checked={editEnabled} onChange={setEditEnabled} aria-label={L('Enabled', 'فعال')} />
+            <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+          </Space>
+        </Space>
+      </Modal>
     </Card>
   )
 }

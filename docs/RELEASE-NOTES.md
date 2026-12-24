@@ -1,6 +1,15 @@
-# RMD PANEL v1.0.36
+# RMD PANEL v1.0.37
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.37
+
+- **ویرایش کامل کلید API و وبهوک در رابط کاربری هر دو پنل**: کلید (نام، scopeها، سقف نرخ و در هاست فعال/غیرفعال و انقضا) و وبهوک (نام، URL، رویدادها، فعال/غیرفعال و secret تازه) مستقیم از پنل ویرایش می‌شوند؛ ساخت/فهرست/لغو/چرخش/تست ping و لاگ تحویل مثل قبل کار می‌کند.
+- **قالب استاندارد پاسخ برای همهٔ endpointها**: با هدر `X-RMD-Envelope: 1` (یا `?envelope=1`) همهٔ مسیرهای API هر دو پنل — قدیمی و جدید، موفق و خطا — پاسخ `{ok:true,data:...}` و خطای `{ok:false,error:{code,message}}` می‌دهند؛ بدون هدر، قرارداد قبلی دقیقاً حفظ شده و ربات‌های فعلی نمی‌شکنند. در مستندات فارسی/انگلیسی، OpenAPI و صفحهٔ مستندات داخل پنل توضیح داده شده است.
+- هم‌سطح‌سازی هاست و سرور: رویدادهای `node.online`/`node.offline` در پنل هاست هم ارسال می‌شوند؛ در سرور `GET /api-keys/{id}`، لغو با `POST /api-keys/{id}/revoke`، چرخش secret وبهوک و `GET /api/v2/stats` اضافه شد.
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.37: full API-key and webhook editing in both panels' UI (key name/scopes/rate, host also enabled/expiry; webhook name/URL/events/enabled/secret), the standard `{ok:true,data}` / `{ok:false,error:{code,message}}` envelope on EVERY endpoint of both panels via opt-in header `X-RMD-Envelope: 1` (or `?envelope=1`) with the legacy contract unchanged by default, host `node.online`/`node.offline` webhook events, and server `GET /api-keys/{id}`, `POST /api-keys/{id}/revoke`, webhook `rotate-secret` and `GET /api/v2/stats`. The node install command is unchanged.
 
 ## تازه‌های v1.0.36
 

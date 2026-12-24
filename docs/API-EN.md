@@ -27,6 +27,24 @@ curl -H "Authorization: Bearer $RMD_API_KEY" https://panel.example.com/api/v1/st
 
 Success: `{"ok": true, "data": {...}}` — Error: `{"ok": false, "error": {"code": "...", "message": "..."}}`.
 
+## Standard envelope
+
+New resources always answer `{ok:true,data:...}` /
+`{ok:false,error:{code,message}}`. Legacy routes
+(status/version/stats/clients/policies/cache…) keep their
+historical shapes for deployed bots — but send this header and
+**every endpoint** (legacy and new, success and error, auth and
+rate-limit failures included) answers in the standard envelope.
+Identical on the host and server panels:
+
+```http
+X-RMD-Envelope: 1
+```
+
+Or add `?envelope=1` to the URL instead. New integrations should
+always send it for one uniform shape. The HTML docs page and the
+binary backup download are not JSON and stay as they are.
+
 ## Key security
 
 - Never put the key in code, git, or browser-side frontend; server-side only.
@@ -66,9 +84,16 @@ curl -X POST https://panel.example.com/api/v1/resellers/RESELLER_ID/wallet/charg
   `GET /resellers/{id}/wallet`, charge via `POST /resellers/{id}/wallet/charge` `{"amount":100000}` (host) or `POST /resellers/{id}/wallet` `{"action":"credit","amount":100000}` (server)
 - Orders: `GET /orders`, `GET /orders/{id}`
 - Tickets: `GET /tickets`, `GET /tickets/{id}`, `POST /tickets/{id}/reply`, `POST /tickets/{id}/close`
-- API keys: `GET|POST /api-keys`, `POST /api-keys/{id}/rotate`, `DELETE /api-keys/{id}`
-- Webhooks: `GET|POST /webhooks`, `DELETE /webhooks/{id}`,
-  `POST /webhooks/{id}/test`, `GET /webhooks/{id}/deliveries`
+- API keys: `GET|POST /api-keys`, `GET /api-keys/{id}`,
+  `PUT|PATCH /api-keys/{id}` (edit name/scopes/rate; host also
+  enabled/expires_at), `POST /api-keys/{id}/rotate`,
+  `POST /api-keys/{id}/revoke` or `DELETE /api-keys/{id}`.
+  The same full edit exists in both panels' UI.
+- Webhooks: `GET|POST /webhooks`, `GET /webhooks/{id}`,
+  `PUT|PATCH /webhooks/{id}` (edit name/url/events/enabled/secret),
+  `DELETE /webhooks/{id}`, `POST /webhooks/{id}/test`,
+  `POST /webhooks/{id}/rotate-secret`,
+  `GET /webhooks/{id}/deliveries`. Same full edit in both UIs.
 
 All paths are under `/api/v1` (or `/api/v2`).
 
@@ -87,9 +112,9 @@ Verify the signature, reject timestamps older than 5 minutes, respond fast,
 and dedupe by event `id`.
 Non-2xx responses are retried with backoff; attempts appear in the delivery log.
 
-Events: `client.created`, `client.renewed`, `client.deleted`, `order.paid`,
-`wallet.charged`, `ticket.created`, `ticket.replied`, `reseller.created`,
-`node.online`, `node.offline` (server panel).
+Events (both panels): `client.created`, `client.renewed`, `client.deleted`,
+`order.paid`, `wallet.charged`, `ticket.created`, `ticket.replied`,
+`reseller.created`, `node.online`, `node.offline`, `ping` (test).
 
 ```php
 $body = file_get_contents('php://input');

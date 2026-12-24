@@ -84,8 +84,18 @@ func NewAPI(
 	}
 }
 
-// SecurityMiddleware validates APIBind access & API-Key authentication
+// SecurityMiddleware validates APIBind access & API-Key authentication.
+// The envelope opt-in wraps the WHOLE middleware (1.0.37) so auth,
+// bind, role and rate-limit failures envelop exactly like handler
+// answers; without the opt-in nothing changes.
 func (a *API) SecurityMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	inner := a.securityMiddleware(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		serveMaybeEnveloped(w, r, inner)
+	}
+}
+
+func (a *API) securityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -187,7 +197,7 @@ func (a *API) SecurityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
-		serveMaybeEnveloped(w, r, next)
+		next(w, r)
 	}
 }
 
@@ -199,7 +209,7 @@ func (a *API) SecurityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 // page (and only it) answered remote browsers on an install whose operator
 // believed the whole REST surface was loopback-only.
 func (a *API) BindGate(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+	inner := func(w http.ResponseWriter, r *http.Request) {
 		peerIP := netutil.PeerIP(r)
 		isLoopback := false
 		if ip := net.ParseIP(peerIP); ip != nil {
@@ -210,6 +220,9 @@ func (a *API) BindGate(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		next(w, r)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		serveMaybeEnveloped(w, r, inner)
 	}
 }
 
@@ -231,6 +244,7 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/docs", a.DeprecateV1(a.BindGate(a.handleDocs)))
 	mux.HandleFunc("/api/server/restart", a.DeprecateV1(a.SecurityMiddleware(a.handleRestart)))
 	mux.HandleFunc("/api/v1/stats", a.DeprecateV1(a.SecurityMiddleware(a.handleStats)))
+	mux.HandleFunc("/api/v1/", a.handleUnknownAPI)
 	mux.HandleFunc("/api/v1/stream/ws", a.DeprecateV1(a.SecurityMiddleware(a.handleStreamWS)))
 
 	// v2: the successor contract (RFC 9457 errors, cursor pagination,
@@ -756,7 +770,9 @@ func (a *API) handleDocs(w http.ResponseWriter, r *http.Request) {
       nodes:write, webhooks:write, admin</code>. The legacy master key stays valid as admin.
       Each key is rate-limited per minute (<code>X-RateLimit-*</code>, 429 when exceeded).
       New resources answer <code>{ok:true,data:…}</code>; send <code>X-RMD-Envelope: 1</code>
-      to get the same envelope on legacy routes. Money operations accept
+      (or <code>?envelope=1</code>) to get the same standard envelope
+      <code>{ok:true,data:…}</code> / <code>{ok:false,error:{code,message}}</code> on
+      EVERY endpoint, legacy routes and errors included. Money operations accept
       <code>Idempotency-Key</code>. Full bilingual guide with curl/Python/Node/PHP examples:
       <code>/api/v2/docs?lang=fa</code> (فارسی) or <code>?lang=en</code>; spec:
       <code>/api/v1/openapi.json</code>.</p>
@@ -1053,6 +1069,18 @@ func apiRoleAllowed(role, method, path string) bool {
 	return false
 }
 
+// handleUnknownAPI answers unknown /api/v1|v2 routes: plain 404 by
+// default (historical), standard error envelope on opt-in (1.0.37),
+// so the envelope really covers every API path.
+func (a *API) handleUnknownAPI(w http.ResponseWriter, r *http.Request) {
+	if publicapi.EnvelopeWanted(r) {
+		writeAPIError(w, r, http.StatusNotFound, "not_found",
+			"unknown API route")
+		return
+	}
+	http.NotFound(w, r)
+}
+
 // --- scoped keys, rate limit, opt-in envelope (1.0.36) ---------------------
 
 type apiKeyIDContextKey struct{}
@@ -1102,7 +1130,7 @@ func (e *envelopeRecorder) Flush() {
 // byte-identical, so deployed bots never break; new integrations
 // get one shape across legacy and new resources alike.
 func serveMaybeEnveloped(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-	want := r.Header.Get("X-RMD-Envelope") == "1" || r.URL.Query().Get("envelope") == "1"
+	want := publicapi.EnvelopeWanted(r)
 	if !want || strings.HasSuffix(r.URL.Path, "/stream/ws") {
 		next(w, r)
 		return
@@ -1126,17 +1154,62 @@ func serveMaybeEnveloped(w http.ResponseWriter, r *http.Request, next http.Handl
 		_, _ = w.Write(rec.body.Bytes())
 		return
 	}
+	// Already enveloped (new resources, writeAPIError): pass through.
+	if m, ok := payload.(map[string]any); ok {
+		if okFlag, isBool := m["ok"].(bool); isBool {
+			if okFlag {
+				if _, has := m["data"]; has {
+					w.Header().Del("Content-Length")
+					w.WriteHeader(status)
+					_, _ = w.Write(rec.body.Bytes())
+					return
+				}
+			} else if e, isMap := m["error"].(map[string]any); isMap {
+				if _, hasCode := e["code"]; hasCode {
+					w.Header().Del("Content-Length")
+					w.WriteHeader(status)
+					_, _ = w.Write(rec.body.Bytes())
+					return
+				}
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Del("Content-Length")
 	w.WriteHeader(status)
 	if status >= 400 {
-		code := "error"
+		code := map[int]string{
+			http.StatusBadRequest:          "bad_request",
+			http.StatusUnauthorized:        "unauthorized",
+			http.StatusForbidden:           "forbidden",
+			http.StatusNotFound:            "not_found",
+			http.StatusMethodNotAllowed:    "method_not_allowed",
+			http.StatusConflict:            "conflict",
+			http.StatusTooManyRequests:     "rate_limited",
+			http.StatusInternalServerError: "internal",
+			http.StatusServiceUnavailable:  "unavailable",
+		}[status]
+		if code == "" {
+			code = "error"
+		}
 		message := http.StatusText(status)
 		if m, ok := payload.(map[string]any); ok {
 			if e, ok := m["error"].(string); ok && e != "" {
 				message = e
 			}
+			if e, ok := m["error"].(map[string]any); ok {
+				if c, ok := e["code"].(string); ok && c != "" {
+					code = c
+				}
+				if msg, ok := e["message"].(string); ok && msg != "" {
+					message = msg
+				}
+			}
 			if d, ok := m["detail"].(string); ok && d != "" {
 				message = d
+			}
+			if st, ok := m["status"].(string); ok && st != "" {
+				code = st
 			}
 			if t, ok := m["type"].(string); ok && t != "" {
 				code = t[strings.LastIndex(t, "/")+1:]

@@ -28,13 +28,39 @@ curl -H "Authorization: Bearer $RMD_API_KEY" https://panel.example.com/api/v1/st
 پاسخ موفق:
 
 ```json
-{"ok": true, "data": {"status": "ok", "panel": "RMD PANEL", "version": "1.0.36"}}
+{"ok": true, "data": {"status": "ok", "panel": "RMD PANEL", "version": "1.0.37"}}
 ```
 
 پاسخ خطا همیشه همین قالب است:
 
 ```json
 {"ok": false, "error": {"code": "unauthorized", "message": "Missing or invalid API key"}}
+```
+
+## قالب استاندارد پاسخ (Envelope)
+
+منابع جدید همیشه با قالب `{ok:true,data:...}` و خطای
+`{ok:false,error:{code,message}}` پاسخ می‌دهند. مسیرهای قدیمی
+(status/version/stats/clients/policies/cache و…) برای سازگاری با
+ربات‌های قبلی شکل تاریخی خودشان را حفظ کرده‌اند؛ اما اگر هدر زیر
+را بفرستید، **همهٔ endpointها** — قدیمی و جدید، موفق و خطا، حتی
+خطای احراز هویت و محدودیت نرخ — با همان قالب استاندارد پاسخ
+می‌دهند. این رفتار در هر دو پنل هاست و سرور دقیقاً یکسان است:
+
+```http
+X-RMD-Envelope: 1
+```
+
+یا به‌جای هدر، پارامتر `?envelope=1` را به آدرس اضافه کنید.
+پیشنهاد ما برای اتصال‌های تازه: همیشه این هدر را بفرستید تا یک
+قالب واحد داشته باشید. صفحهٔ مستندات HTML و دانلود بکاپ (باینری)
+قالب JSON نیستند و همان‌طور می‌مانند.
+
+```bash
+curl -H "Authorization: Bearer $RMD_API_KEY" \
+  -H "X-RMD-Envelope: 1" \
+  https://panel.example.com/api/v1/clients
+# {"ok": true, "data": {"clients": [...], "total": 3}}
 ```
 
 ## امنیت کلید
@@ -128,14 +154,25 @@ curl -X POST https://panel.example.com/api/v1/resellers/RESELLER_ID/wallet/charg
 ### کلیدهای API
 - `GET /api/v1/api-keys` — فهرست (بدون نمایش کلید)
 - `POST /api/v1/api-keys` — `{"name":"my-bot","scopes":["read","clients:write"]}` ← کلید یک بار برمی‌گردد
+- `GET /api/v1/api-keys/{id}` — یک کلید
+- `PUT|PATCH /api/v1/api-keys/{id}` — ویرایش نام و scope و سقف نرخ
+  (در پنل هاست همچنین فعال/غیرفعال و زمان انقضا)
 - `POST /api/v1/api-keys/{id}/rotate` — چرخش
-- `DELETE /api/v1/api-keys/{id}` — لغو فوری
+- `POST /api/v1/api-keys/{id}/revoke` یا `DELETE /api/v1/api-keys/{id}` — لغو فوری
+
+همین ویرایش کامل در رابط کاربری هر دو پنل هم هست (بخش API و
+توسعه‌دهنده ← ویرایش کلید).
 
 ### وبهوک‌ها
 - `GET /api/v1/webhooks` / `POST /api/v1/webhooks` — `{"url":"https://your.site/hook","events":["order.paid","client.created"]}`
+- `GET /api/v1/webhooks/{id}` — یک وبهوک
+- `PUT|PATCH /api/v1/webhooks/{id}` — ویرایش کامل نام/URL/رویدادها/فعال‌غیرفعال/secret
 - `DELETE /api/v1/webhooks/{id}`
 - `POST /api/v1/webhooks/{id}/test` — ارسال ping آزمایشی
+- `POST /api/v1/webhooks/{id}/rotate-secret` — چرخش secret (یک بار نمایش داده می‌شود)
 - `GET /api/v1/webhooks/{id}/deliveries` — لاگ تحویل و نتیجهٔ retryها
+
+همین ویرایش کامل در رابط کاربری هر دو پنل هم هست (ویرایش وبهوک).
 
 ## وبهوک رویدادها
 
@@ -152,9 +189,9 @@ curl -X POST https://panel.example.com/api/v1/resellers/RESELLER_ID/wallet/charg
 اگر سرور شما 2xx ندهد، پنل با backoff چند بار retry می‌کند و نتیجه در لاگ تحویل دیده می‌شود.
 پاسخ شما باید سریع باشد؛ کار سنگین را صف کنید. رویدادها ممکن است تکراری برسند؛ با `id` رویداد dedupe کنید.
 
-رویدادها: `client.created`، `client.renewed`، `client.deleted`، `order.paid`،
+رویدادها (هر دو پنل): `client.created`، `client.renewed`، `client.deleted`، `order.paid`،
 `wallet.charged`، `ticket.created`، `ticket.replied`، `reseller.created`،
-`node.online`، `node.offline` (سرور).
+`node.online`، `node.offline` و `ping` (تست).
 
 نمونهٔ بررسی امضا در PHP:
 

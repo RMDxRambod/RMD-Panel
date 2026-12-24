@@ -3759,6 +3759,21 @@ def process_node_monitoring(app, conn, transport=None):
             continue
         notify_admin(app, conn, "node_" + wanted, text,
                      subject_id=str(gw["id"]), transport=transport)
+        # Same node.online/node.offline webhook events the server
+        # panel emits (1.0.37 parity): offline once on the drop,
+        # online once on recovery; first sighting only baselines.
+        if wanted == "offline":
+            emit_webhook_event(conn, "node.offline", {
+                "gateway_id": gw["id"], "name": gw["name"],
+                "owner_reseller_id":
+                    gw["owner_reseller_id"] or None,
+                "last_heartbeat_at": last}, now=now)
+        elif wanted == "online" and state == "offline":
+            emit_webhook_event(conn, "node.online", {
+                "gateway_id": gw["id"], "name": gw["name"],
+                "owner_reseller_id":
+                    gw["owner_reseller_id"] or None,
+                "last_heartbeat_at": last}, now=now)
         set_setting(conn, key, wanted)
         alerts += 1
     return alerts
@@ -5549,7 +5564,8 @@ API_DEFAULT_RATE_LIMIT = 120
 WEBHOOK_EVENTS = ("client.created", "client.renewed",
                   "client.deleted", "order.paid", "wallet.charged",
                   "ticket.created", "ticket.replied",
-                  "reseller.created", "ping")
+                  "reseller.created", "node.online",
+                  "node.offline", "ping")
 WEBHOOK_MAX_ATTEMPTS = 5
 # Backoff before attempt 2..5 (seconds): 1m, 5m, 30m, 2h.
 WEBHOOK_BACKOFF = (60, 300, 1800, 7200)
@@ -7666,14 +7682,20 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         '<pre class="mono" dir="ltr" style="white-space:pre-wrap">'
         '%s</pre><p class="muted small">%s</p></div>'
         % (key_html, endpoints, esc(curl),
-           "Bearer key on the admin domain only. POST clients "
+           "Bearer key on the admin domain only. Send header "
+           "X-RMD-Envelope: 1 (or ?envelope=1) for the standard "
+           "{ok:true,data} / {ok:false,error:{code,message}} "
+           "envelope on every endpoint. POST clients "
            "accepts username, node_id/tenant_id or gateway_id "
            "(default: first master node), customer, "
            "traffic_cap_gb/bytes, max_clients, expires_at/"
            "expires_days, registered_ips, custom_policies, "
            "download_enabled, note, traffic_reset_cycle. "
            "Full reference: GET /api/v1/docs." if en else
-           "کلید Bearer فقط روی دامنهٔ ادمین کار می‌کند. ساخت "
+           "کلید Bearer فقط روی دامنهٔ ادمین کار می‌کند. برای "
+           "قالب استاندارد {ok:true,data} و خطای "
+           "{ok:false,error:{code,message}} در همهٔ endpointها "
+           "هدر X-RMD-Envelope: 1 (یا ?envelope=1) بفرستید. ساخت "
            "کاربر: username و اختیاری node_id/tenant_id یا "
            "gateway_id (پیش‌فرض: اولین نود مستر)، customer، "
            "traffic_cap_gb/bytes، max_clients، "
@@ -7691,6 +7713,54 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         ).fetchall():
             state = ("revoked" if key["revoked_at"] else
                      "enabled" if key["enabled"] else "disabled")
+            key_scopes = api_key_scopes(key)
+            edit_scope_boxes = "".join(
+                '<label class="check"><input type="checkbox" '
+                'name="scopes" value="%s"%s><span class="mono">%s'
+                '</span></label>'
+                % (scope,
+                   " checked" if scope in key_scopes else "", scope)
+                for scope in API_SCOPES)
+            edit_form = (
+                '<details class="advanced"><summary>%s</summary>'
+                '<form method="post" '
+                'action="/admin/advanced/api-keys">%s'
+                '<input type="hidden" name="action" value="update">'
+                '<input type="hidden" name="key_id" value="%s">'
+                '<label>%s</label>'
+                '<input type="text" name="name" maxlength="80" '
+                'value="%s">'
+                '<label>%s</label>%s'
+                '<div class="grid2"><div><label>%s</label>'
+                '<input type="number" name="rate_limit_per_minute" '
+                'dir="ltr" min="0" max="100000" value="%d"></div>'
+                '<div><label>%s</label>'
+                '<input type="text" name="expires_at" dir="ltr" '
+                'inputmode="numeric" value="%s" '
+                'placeholder="1735689600"></div></div>'
+                '<label class="check"><input type="checkbox" '
+                'name="enabled" value="1"%s><span>%s</span></label>'
+                '<div class="form-foot"><button class="btn small" '
+                'type="submit">%s</button></div></form></details>'
+                % ("Edit key" if en else "ویرایش کلید",
+                   csrf_field(csrf), esc(key["id"]),
+                   "Name" if en else "نام",
+                   esc(key["name"] or ""),
+                   "Scopes" if en else "دسترسی‌ها (scope)",
+                   edit_scope_boxes,
+                   "Rate limit (requests/minute, 0 = unlimited)"
+                   if en else
+                   "سقف درخواست در دقیقه (۰ = نامحدود)",
+                   int(key["rate_limit_per_minute"] or 0),
+                   "Expires at (unix seconds, empty = never)"
+                   if en else
+                   "انقضا (ثانیهٔ یونیکس، خالی = بدون انقضا)",
+                   esc(str(int(key["expires_at"]))
+                       if key["expires_at"] else ""),
+                   " checked" if key["enabled"]
+                   and not key["revoked_at"] else "",
+                   "Enabled" if en else "فعال",
+                   "Save changes" if en else "ذخیرهٔ تغییرات"))
             key_rows += (
                 '<tr><td><b>%s</b><span class="sub mono" dir="ltr">'
                 '%s…</span></td><td class="mono" dir="ltr">%s</td>'
@@ -7709,7 +7779,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 '<button class="btn danger small" type="submit">%s'
                 '</button></form></td></tr>'
                 % (esc(key["name"] or "—"), esc(key["prefix"]),
-                   esc(", ".join(api_key_scopes(key))),
+                   esc(", ".join(key_scopes)),
                    int(key["rate_limit_per_minute"] or 0),
                    esc(state),
                    esc(fmt_ts(key["last_used_at"])
@@ -7718,6 +7788,8 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                    "Rotate" if en else "چرخش کلید",
                    csrf_field(csrf), esc(key["id"]),
                    "Revoke" if en else "لغو"))
+            key_rows += ('<tr><td colspan="6">%s</td></tr>'
+                         % edit_form)
         scope_boxes = "".join(
             '<label class="check"><input type="checkbox" '
             'name="scopes" value="%s"%s><span class="mono">%s'
@@ -7734,6 +7806,9 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             '<div><label>%s</label><input type="number" '
             'name="rate_limit_per_minute" dir="ltr" min="0" '
             'value="%d"></div></div>'
+            '<label>%s</label>'
+            '<input type="text" name="expires_at" dir="ltr" '
+            'inputmode="numeric" placeholder="1735689600">'
             '<label>%s</label>%s'
             '<div class="form-foot"><button class="btn" '
             'type="submit">%s</button></div></form></div>'
@@ -7755,6 +7830,8 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                "Rate limit (requests/minute, 0 = unlimited)"
                if en else "سقف درخواست در دقیقه (۰ = نامحدود)",
                API_DEFAULT_RATE_LIMIT,
+               "Expires at (unix seconds, empty = never)" if en
+               else "انقضا (ثانیهٔ یونیکس، خالی = بدون انقضا)",
                "Scopes" if en else "دسترسی‌ها (scope)", scope_boxes,
                "Create API key" if en else "ساخت کلید API"))
         hook_rows = ""
@@ -7767,6 +7844,48 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                                       last["error"] or
                                       last["status_code"] or "")
                          if last else "—")
+            hook_events = webhook_events_of(hook)
+            edit_event_boxes = "".join(
+                '<label class="check"><input type="checkbox" '
+                'name="events" value="%s"%s><span class="mono">%s'
+                '</span></label>'
+                % (event,
+                   " checked" if event in hook_events
+                   or "*" in hook_events else "", event)
+                for event in WEBHOOK_EVENTS)
+            hook_edit_form = (
+                '<details class="advanced"><summary>%s</summary>'
+                '<form method="post" '
+                'action="/admin/advanced/webhooks">%s'
+                '<input type="hidden" name="action" value="update">'
+                '<input type="hidden" name="webhook_id" value="%s">'
+                '<label>%s</label>'
+                '<input type="text" name="name" maxlength="80" '
+                'value="%s">'
+                '<label>URL</label>'
+                '<input type="url" name="url" dir="ltr" '
+                'value="%s" required>'
+                '<label>%s</label>%s'
+                '<label>%s</label>'
+                '<input type="password" name="secret" dir="ltr" '
+                'autocomplete="new-password" placeholder="%s">'
+                '<label class="check"><input type="checkbox" '
+                'name="enabled" value="1"%s><span>%s</span></label>'
+                '<div class="form-foot"><button class="btn small" '
+                'type="submit">%s</button></div></form></details>'
+                % ("Edit webhook" if en else "ویرایش وبهوک",
+                   csrf_field(csrf), esc(hook["id"]),
+                   "Name" if en else "نام",
+                   esc(hook["name"] or ""), esc(hook["url"]),
+                   "Events" if en else "رویدادها",
+                   edit_event_boxes,
+                   "New secret (optional)" if en else
+                   "secret تازه (اختیاری)",
+                   "empty = keep current secret" if en else
+                   "خالی = secret فعلی می‌ماند",
+                   " checked" if hook["enabled"] else "",
+                   "Enabled" if en else "فعال",
+                   "Save changes" if en else "ذخیرهٔ تغییرات"))
             hook_rows += (
                 '<tr><td><b>%s</b><span class="sub mono" dir="ltr">'
                 '%s</span></td><td class="mono" dir="ltr">%s</td>'
@@ -7798,7 +7917,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 '<button class="btn danger small" type="submit">%s'
                 '</button></form></td></tr>'
                 % (esc(hook["name"] or "—"), esc(hook["url"]),
-                   esc(", ".join(webhook_events_of(hook))),
+                   esc(", ".join(hook_events)),
                    esc("enabled" if hook["enabled"]
                        else "disabled"),
                    esc(last_text),
@@ -7812,6 +7931,8 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                    "Rotate secret" if en else "چرخش secret",
                    csrf_field(csrf), esc(hook["id"]),
                    "Delete" if en else "حذف"))
+            hook_rows += ('<tr><td colspan="5">%s</td></tr>'
+                          % hook_edit_form)
         delivery_rows = ""
         for delivery in conn.execute(
                 "SELECT * FROM webhook_deliveries ORDER BY "
@@ -7829,7 +7950,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             '<label class="check"><input type="checkbox" '
             'name="events" value="%s"><span class="mono">%s'
             '</span></label>' % (event, event)
-            for event in WEBHOOK_EVENTS if event != "ping")
+            for event in WEBHOOK_EVENTS)
         webhooks_card = (
             '<div class="card"><h2>%s</h2><p class="muted small">%s</p>'
             '%s%s'
@@ -7841,6 +7962,12 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             'dir="ltr" placeholder="https://example.com/hook" '
             'required></div></div>'
             '<label>%s</label>%s'
+            '<label>%s</label>'
+            '<input type="password" name="secret" dir="ltr" '
+            'autocomplete="new-password" placeholder="%s">'
+            '<label class="check"><input type="checkbox" '
+            'name="enabled" value="1" checked><span>%s</span>'
+            '</label>'
             '<div class="form-foot"><button class="btn" '
             'type="submit">%s</button></div></form></div>'
             % ("Event webhooks" if en else "وبهوک رویدادها",
@@ -7866,6 +7993,10 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                csrf_field(csrf),
                "Name" if en else "نام",
                "Events" if en else "رویدادها", event_boxes,
+               "Secret (optional)" if en else "secret (اختیاری)",
+               "empty = generated for you" if en else
+               "خالی = خودکار ساخته می‌شود",
+               "Enabled" if en else "فعال",
                "Create webhook" if en else "ساخت وبهوک"))
 
 
@@ -8349,13 +8480,64 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     return _advanced_error(req, (
                         "Rate limit out of range." if en else
                         "سقف درخواست خارج از محدوده است."))
+                expires_raw = (form.get("expires_at") or "").strip()
+                try:
+                    expires_at = int(expires_raw) \
+                        if expires_raw else None
+                except ValueError:
+                    return _advanced_error(req, (
+                        "Expires at must be unix seconds." if en
+                        else "انقضا باید ثانیهٔ یونیکس باشد."))
                 _row, raw = create_api_key(
                     conn, form.get("name") or "", scopes,
-                    rate_limit=rate, now=now)
+                    rate_limit=rate, expires_at=expires_at,
+                    now=now)
                 conn.commit()
                 return secret_page(
                     "API key" if en else "کلید API", raw)
             key_id = (form.get("key_id") or "").strip()
+            if sub_action == "update":
+                key_row = conn.execute(
+                    "SELECT * FROM api_keys WHERE id=?",
+                    (key_id,)).fetchone()
+                if key_row is None:
+                    return _advanced_error(req, (
+                        "API key not found." if en else
+                        "کلید API پیدا نشد."), 404)
+                scopes, error = normalize_api_scopes(
+                    req.form_multi.get("scopes") or [])
+                if error:
+                    return _advanced_error(req, error)
+                try:
+                    rate = int(form.get("rate_limit_per_minute")
+                               or 0)
+                except ValueError:
+                    return _advanced_error(req, (
+                        "Rate limit must be a number." if en else
+                        "سقف درخواست باید عدد باشد."))
+                if not 0 <= rate <= 100000:
+                    return _advanced_error(req, (
+                        "Rate limit out of range." if en else
+                        "سقف درخواست خارج از محدوده است."))
+                expires_raw = (form.get("expires_at") or "").strip()
+                try:
+                    expires_at = int(expires_raw) \
+                        if expires_raw else None
+                except ValueError:
+                    return _advanced_error(req, (
+                        "Expires at must be unix seconds." if en
+                        else "انقضا باید ثانیهٔ یونیکس باشد."))
+                enabled = 1 if form.get("enabled") else 0
+                conn.execute(
+                    "UPDATE api_keys SET name=?,scopes=?,"
+                    "rate_limit_per_minute=?,expires_at=?,"
+                    "enabled=?,revoked_at=CASE WHEN ?=1 THEN NULL "
+                    "ELSE revoked_at END,updated_at=? WHERE id=?",
+                    ((form.get("name") or "").strip()[:80],
+                     json.dumps(scopes), rate, expires_at,
+                     enabled, enabled, now, key_id))
+                conn.commit()
+                return redirect(req, back + "advanced_saved")
             if sub_action == "rotate":
                 _row, raw = rotate_api_key(conn, key_id, now=now)
                 if _row is None:
@@ -8383,9 +8565,16 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                 req.form_multi.get("events") or [])
             if error:
                 return _advanced_error(req, error)
+            secret = (form.get("secret") or "").strip() or None
+            if secret and len(secret) < 16:
+                return _advanced_error(req, (
+                    "Secret must be at least 16 characters."
+                    if en else
+                    "secret باید حداقل ۱۶ نویسه باشد."))
             _row, raw_secret = create_webhook(
                 app, conn, form.get("name") or "", url, events,
-                now=now)
+                secret=secret,
+                enabled=bool(form.get("enabled")), now=now)
             conn.commit()
             return secret_page(
                 "Webhook secret" if en else "secret وبهوک",
@@ -8397,6 +8586,40 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
             return _advanced_error(req, (
                 "Webhook not found." if en else
                 "وبهوک پیدا نشد."), 404)
+        if sub_action == "update":
+            url = (form.get("url") or "").strip()
+            ok, error = valid_webhook_url(url)
+            if not ok:
+                return _advanced_error(req, error)
+            events, error = normalize_webhook_events(
+                req.form_multi.get("events") or [])
+            if error:
+                return _advanced_error(req, error)
+            secret = (form.get("secret") or "").strip()
+            if secret and len(secret) < 16:
+                return _advanced_error(req, (
+                    "Secret must be at least 16 characters."
+                    if en else
+                    "secret باید حداقل ۱۶ نویسه باشد."))
+            if secret:
+                conn.execute(
+                    "UPDATE webhooks SET name=?,url=?,events=?,"
+                    "enabled=?,secret_enc=?,updated_at=? "
+                    "WHERE id=?",
+                    ((form.get("name") or "").strip()[:80], url,
+                     json.dumps(events),
+                     1 if form.get("enabled") else 0,
+                     encrypt_secret(app, secret), now, hook_id))
+            else:
+                conn.execute(
+                    "UPDATE webhooks SET name=?,url=?,events=?,"
+                    "enabled=?,updated_at=? WHERE id=?",
+                    ((form.get("name") or "").strip()[:80], url,
+                     json.dumps(events),
+                     1 if form.get("enabled") else 0,
+                     now, hook_id))
+            conn.commit()
+            return redirect(req, back + "advanced_saved")
         if sub_action == "test":
             payload = {"id": str(uuid.uuid4()), "event": "ping",
                        "created_at": now,
@@ -11052,7 +11275,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.36"
+PANEL_VERSION = "1.0.37"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -19654,19 +19877,51 @@ def _rest_openapi(version):
         path = "/api/%s/%s" % (version, rest)
         operation = {
             "summary": summary,
+            "parameters": [{
+                "name": "X-RMD-Envelope", "in": "header",
+                "required": False,
+                "description": "Send 1 (or ?envelope=1) to get "
+                "the standard envelope on EVERY endpoint: "
+                "{ok:true,data:...} on success and "
+                "{ok:false,error:{code,message}} on error. "
+                "Without it, each endpoint keeps its historical "
+                "shape (new resources already use the envelope).",
+                "schema": {"type": "string", "enum": ["1"]}}],
             "responses": {
-                "200": {"description": "OK"},
-                "400": {"description": "Bad request"},
-                "401": {"description": "Missing or invalid API key"},
-                "403": {"description": "API key lacks the scope"},
-                "404": {"description": "Not found"},
-                "409": {"description": "Conflict"},
+                "200": {"description": "OK (envelope with "
+                        "X-RMD-Envelope: 1)",
+                        "content": {"application/json": {
+                            "schema": {"$ref": "#/components/"
+                                       "schemas/EnvelopeOk"}}}},
+                "400": {"description": "Bad request",
+                        "content": {"application/json": {
+                            "schema": {"$ref": "#/components/"
+                                       "schemas/EnvelopeError"}}}},
+                "401": {"description": "Missing or invalid API key",
+                        "content": {"application/json": {
+                            "schema": {"$ref": "#/components/"
+                                       "schemas/EnvelopeError"}}}},
+                "403": {"description": "API key lacks the scope",
+                        "content": {"application/json": {
+                            "schema": {"$ref": "#/components/"
+                                       "schemas/EnvelopeError"}}}},
+                "404": {"description": "Not found",
+                        "content": {"application/json": {
+                            "schema": {"$ref": "#/components/"
+                                       "schemas/EnvelopeError"}}}},
+                "409": {"description": "Conflict",
+                        "content": {"application/json": {
+                            "schema": {"$ref": "#/components/"
+                                       "schemas/EnvelopeError"}}}},
                 "429": {"description": "Rate limited; see "
-                        "X-RateLimit-* and Retry-After"},
+                        "X-RateLimit-* and Retry-After",
+                        "content": {"application/json": {
+                            "schema": {"$ref": "#/components/"
+                                       "schemas/EnvelopeError"}}}},
             },
         }
         if "{" in rest:
-            operation["parameters"] = [{
+            operation["parameters"] += [{
                 "name": name, "in": "path", "required": True,
                 "schema": {"type": "string"}}
                 for name in re.findall(r"\{(\w+)\}", rest)]
@@ -19692,10 +19947,12 @@ def _rest_openapi(version):
             "description": (
                 "Bearer API key on the admin domain. Scopes: "
                 + ", ".join(API_SCOPES)
-                + ". New endpoints answer {ok:true,data:...} / "
-                "{ok:false,error:{code,message}}; legacy "
-                "endpoints (status/version/stats/clients CRUD/"
-                "policies/cache) keep their original shapes. "
+                + ". Standard envelope: send header "
+                "X-RMD-Envelope: 1 (or ?envelope=1) and EVERY "
+                "endpoint answers {ok:true,data:...} / "
+                "{ok:false,error:{code,message}}; without it, "
+                "new endpoints already use the envelope and "
+                "legacy endpoints keep their original shapes. "
                 "Every response carries X-RateLimit-Limit/"
                 "Remaining/Reset. Webhook events: "
                 + ", ".join(WEBHOOK_EVENTS)
@@ -19703,8 +19960,32 @@ def _rest_openapi(version):
                 "(t=<ts>,v1=<hex of ts.body>)."),
         },
         "servers": [{"url": "/"}],
-        "components": {"securitySchemes": {"bearerAuth": {
-            "type": "http", "scheme": "bearer"}}},
+        "components": {
+            "securitySchemes": {"bearerAuth": {
+                "type": "http", "scheme": "bearer"}},
+            "schemas": {
+                "EnvelopeOk": {
+                    "type": "object",
+                    "required": ["ok", "data"],
+                    "properties": {
+                        "ok": {"type": "boolean",
+                               "enum": [True]},
+                        "data": {}}},
+                "EnvelopeError": {
+                    "type": "object",
+                    "required": ["ok", "error"],
+                    "properties": {
+                        "ok": {"type": "boolean",
+                               "enum": [False]},
+                        "error": {
+                            "type": "object",
+                            "required": ["code", "message"],
+                            "properties": {
+                                "code": {"type": "string"},
+                                "message": {
+                                    "type": "string"}}}}},
+            },
+        },
         "security": [{"bearerAuth": []}],
         "paths": paths,
     }
@@ -19723,7 +20004,7 @@ def _rest_docs_html(req, version):
     examples = {
         "curl": (
             "curl -H \"Authorization: Bearer YOUR_API_KEY\" \\\n"
-            "  %s/api/%s/status\n"
+            "  -H \"X-RMD-Envelope: 1\" %s/api/%s/status\n"
             "curl -X POST -H \"Authorization: Bearer YOUR_API_KEY\" \\\n"
             "  -H \"Content-Type: application/json\" \\\n"
             "  -H \"Idempotency-Key: charge-2026-0001\" \\\n"
@@ -19765,9 +20046,12 @@ def _rest_docs_html(req, version):
     intro_fa = (
         "کلید Bearer روی دامنهٔ ادمین. کلید قدیمی مستر دسترسی "
         "admin دارد؛ کلیدهای تازه scope محدود دارند (%s) و فقط "
-        "یک‌بار نمایش داده می‌شوند. پاسخ endpointهای جدید "
-        "{ok:true,data:...} و خطا {ok:false,error:{code,message}} "
-        "است؛ endpointهای قدیمی شکل قبلی خود را حفظ کرده‌اند. "
+        "یک‌بار نمایش داده می‌شوند. قالب استاندارد پاسخ: هدر "
+        "X-RMD-Envelope: 1 (یا ?envelope=1) بفرستید تا همهٔ "
+        "endpointها — قدیمی و جدید، موفق و خطا — پاسخ "
+        "{ok:true,data:...} و خطای {ok:false,error:{code,message}} "
+        "بدهند؛ بدون این هدر endpointهای جدید همین قالب را دارند "
+        "و endpointهای قدیمی شکل قبلی خود را حفظ می‌کنند. "
         "هر پاسخ هدرهای X-RateLimit-Limit/Remaining/Reset دارد و "
         "عبور از سقف هر کلید پاسخ 429 با Retry-After می‌دهد. "
         "عملیات پولی (شارژ/تنظیم کیف پول) با هدر Idempotency-Key "
@@ -19783,9 +20067,12 @@ def _rest_docs_html(req, version):
     intro_en = (
         "Bearer key on the admin domain. The legacy master key "
         "has admin scope; new keys carry limited scopes (%s) and "
-        "are shown exactly once. New endpoints answer "
-        "{ok:true,data:...} / {ok:false,error:{code,message}}; "
-        "legacy endpoints keep their original shapes. Every "
+        "are shown exactly once. Standard envelope: send header "
+        "X-RMD-Envelope: 1 (or ?envelope=1) and EVERY endpoint "
+        "answers {ok:true,data:...} / "
+        "{ok:false,error:{code,message}}; without it, new "
+        "endpoints already use the envelope and legacy endpoints "
+        "keep their original shapes. Every "
         "response carries X-RateLimit-Limit/Remaining/Reset; "
         "exceeding a key's limit answers 429 with Retry-After. "
         "Money operations (wallet charge/adjust) honour "
@@ -21725,14 +22012,98 @@ def _handle_rest_api_legacy(app, req, conn, version, rest):
     return json_respond(req, 404, {"status": "not_found"})
 
 
+# --- standard envelope opt-in (1.0.37, identical on both panels) ---
+# Default: every endpoint keeps its historical shape byte-for-byte.
+# Opt-in with header ``X-RMD-Envelope: 1`` (also true/yes) or query
+# ``?envelope=1``: EVERY JSON answer of /api/v1|v2 -- legacy and
+# new, success and error, auth/scope/rate-limit failures included --
+# becomes {ok:true,data:...} / {ok:false,error:{code,message}}.
+# The HTML docs page is a document, not JSON, and stays HTML.
+
+_ENVELOPE_TRUE = ("1", "true", "yes")
+
+
+def _rest_envelope_wanted(req):
+    header = (req.environ.get("HTTP_X_RMD_ENVELOPE") or "") \
+        .strip().lower()
+    query = (req.query.get("envelope") or "").strip().lower()
+    return header in _ENVELOPE_TRUE or query in _ENVELOPE_TRUE
+
+
+_ENVELOPE_ERROR_CODES = {
+    400: "bad_request", 401: "unauthorized", 403: "forbidden",
+    404: "not_found", 405: "method_not_allowed",
+    409: "conflict", 429: "rate_limited", 500: "internal",
+    503: "unavailable",
+}
+
+
+def _rest_apply_envelope(req, response):
+    if not _rest_envelope_wanted(req):
+        return response
+    status_line, headers, body = response
+    try:
+        status = int(str(status_line).split()[0])
+    except (ValueError, IndexError):
+        return response
+    content_type = ""
+    for name, value in headers:
+        if name.lower() == "content-type":
+            content_type = value
+    if "json" not in content_type or not body:
+        return response
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return response
+    if isinstance(payload, dict) and payload.get("ok") is True \
+            and "data" in payload:
+        return response
+    if status >= 400:
+        code = _ENVELOPE_ERROR_CODES.get(status, "error")
+        message = code
+        if isinstance(payload, dict):
+            error = payload.get("error")
+            if isinstance(error, dict):
+                code = str(error.get("code") or code)
+                message = str(error.get("message") or message)
+            elif isinstance(error, str) and error:
+                message = error
+            if isinstance(payload.get("status"), str) \
+                    and payload["status"]:
+                code = payload["status"]
+            if isinstance(payload.get("detail"), str) \
+                    and payload["detail"]:
+                message = payload["detail"]
+        obj = {"ok": False,
+               "error": {"code": code, "message": message}}
+    else:
+        obj = {"ok": True, "data": payload}
+    new_body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    new_headers = [
+        (name, str(len(new_body))
+         if name.lower() == "content-length" else value)
+        for name, value in headers]
+    return status_line, new_headers, new_body
+
+
 def handle_rest_api(app, req, conn, version, rest):
+    """Bearer-key REST API; see _handle_rest_api_inner. The
+    envelope opt-in is applied here so no exit path (auth, scope,
+    rate limit, legacy, new) can bypass it."""
+    return _rest_apply_envelope(
+        req, _handle_rest_api_inner(app, req, conn, version, rest))
+
+
+def _handle_rest_api_inner(app, req, conn, version, rest):
     """Bearer-key REST API on the admin domain (/api/v1|v2/*).
 
     Auth: legacy master key (admin) or a scoped api_keys row.
     Every response carries X-RateLimit-* headers; exceeding the
     per-key limit answers 429 with Retry-After. Scope failures
     answer 403 in the new envelope. Legacy endpoints keep their
-    original body shapes."""
+    original body shapes unless the caller opted into the standard
+    envelope (see _rest_apply_envelope)."""
     if app.recent_failures(conn, "rest_api", req.ip, API_WINDOW) \
             >= API_MAX_FAILURES:
         return json_respond(req, 429, {

@@ -238,6 +238,23 @@ func (l *Limiter) Allow(keyID string, limit int) (bool, int, int, time.Time) {
 	return true, limit, limit - w.count, reset
 }
 
+// EnvelopeWanted reports the standard-envelope opt-in (1.0.37,
+// identical on the host and server panels): header
+// X-RMD-Envelope: 1 (also true/yes) or query ?envelope=1. With it,
+// EVERY JSON answer of /api/v1|v2 -- legacy and new, success and
+// error -- is {ok:true,data:...} / {ok:false,error:{code,message}}.
+// Without it, historical shapes are byte-identical.
+func EnvelopeWanted(r *http.Request) bool {
+	for _, v := range []string{r.Header.Get("X-RMD-Envelope"),
+		r.URL.Query().Get("envelope")} {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "yes":
+			return true
+		}
+	}
+	return false
+}
+
 // SetRateHeaders writes X-RateLimit-* on every authenticated answer.
 func SetRateHeaders(w http.ResponseWriter, limit, remaining int, reset time.Time) {
 	h := w.Header()

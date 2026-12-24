@@ -105,6 +105,10 @@ func (a *API) RegisterRoutesV2(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v2/cache/flush", a.SecurityMiddleware(a.handleV2FlushCache))
 	mux.HandleFunc("/api/v2/sales-bot/config", a.SecurityMiddleware(a.handleV2SalesBotConfig))
 	mux.HandleFunc("/api/v2/backup", a.SecurityMiddleware(a.handleV2Backup))
+	// Stats exists on v1 and on the host panel's v1+v2; v2 was the
+	// odd one out (1.0.37 parity).
+	mux.HandleFunc("/api/v2/stats", a.SecurityMiddleware(a.handleStats))
+	mux.HandleFunc("/api/v2/", a.handleUnknownAPI)
 }
 
 // DeprecateV1 wraps a v1 route handler with the deprecation markers. The

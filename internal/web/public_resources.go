@@ -598,6 +598,28 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 		return
 	}
 	id := parts[1]
+	if len(parts) > 2 && parts[2] == "revoke" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		var found bool
+		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			for i := range st.Keys {
+				if st.Keys[i].ID == id && st.Keys[i].RevokedAt == 0 {
+					st.Keys[i].RevokedAt = now
+					found = true
+				}
+			}
+			return nil
+		})
+		if !found {
+			pubErr(w, http.StatusNotFound, "not_found", "api key not found")
+			return
+		}
+		pubOK(w, http.StatusOK, map[string]any{"revoked": true, "id": id})
+		return
+	}
 	if len(parts) > 2 && parts[2] == "rotate" {
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
@@ -624,6 +646,15 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 		return
 	}
 	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		st := ws.db.LoadPublicAPIState()
+		for _, k := range st.Keys {
+			if k.ID == id {
+				pubOK(w, http.StatusOK, map[string]any{"key": apiKeyView(k)})
+				return
+			}
+		}
+		pubErr(w, http.StatusNotFound, "not_found", "api key not found")
 	case http.MethodPatch, http.MethodPut:
 		var in struct {
 			Name       *string   `json:"name"`
@@ -640,7 +671,11 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 					continue
 				}
 				if in.Name != nil {
-					st.Keys[i].Name = strings.TrimSpace(*in.Name)
+					name := strings.TrimSpace(*in.Name)
+					if len(name) > 80 {
+						name = name[:80]
+					}
+					st.Keys[i].Name = name
 				}
 				if in.Scopes != nil {
 					scopes, ok := publicapi.NormalizeScopes(*in.Scopes)
@@ -650,6 +685,9 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 					st.Keys[i].Scopes = scopes
 				}
 				if in.RatePerMin != nil {
+					if *in.RatePerMin < 0 || *in.RatePerMin > 100000 {
+						return errInvalidScopes
+					}
 					st.Keys[i].RatePerMin = *in.RatePerMin
 				}
 				cp := st.Keys[i]
@@ -683,7 +721,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 		}
 		pubOK(w, http.StatusOK, map[string]any{"revoked": true, "id": id})
 	default:
-		methodNotAllowed(w, "PATCH, PUT, DELETE")
+		methodNotAllowed(w, "GET, HEAD, PATCH, PUT, DELETE")
 	}
 }
 
