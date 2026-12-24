@@ -526,7 +526,12 @@ class NodeModeTest(unittest.TestCase):
         for text in ("Pending approval", "203.0.113.5",
                      "gw.example.com", "1.2.3",
                      "/admin/nodes/gateways/%s/approve" % gateway_id,
-                     "/admin/nodes/gateways/%s/reject" % gateway_id):
+                     "/admin/nodes/gateways/%s/reject" % gateway_id,
+                     # 1.0.41: big, unmissable approve button (not small).
+                     "✅ Approve this node",
+                     "🗑 Delete node",
+                     "/admin/nodes/gateways/%s/delete" % gateway_id,
+                     '<button class="btn" type="submit"'):
             self.assertIn(text, page)
         self.assertNotIn(provisional, page)
         self.assertNotIn(code, page)

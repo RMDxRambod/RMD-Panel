@@ -162,6 +162,33 @@ export function Servers() {
     onError: (e: Error) => message.error(e.message),
   })
 
+  const pendingGateways = (gateways.data?.gateways ?? [])
+    .filter((g) => !g.is_internal && g.approval_status === 'pending_approval')
+  const pendingActions = (g: GatewayRow) => (
+    <Space wrap>
+      <Button type="primary" size="large" loading={act.isPending}
+        onClick={() => act.mutate({ id: g.id, action: 'approve' })}>
+        {L(f, '✅ تأیید این نود', '✅ Approve this node')}
+      </Button>
+      <Popconfirm
+        title={L(f, 'این نود رد شود؟ کانفیگ و سرویس کاربر نهایی تحویل نمی‌شود.', 'Reject this node? No config or end-user service will be delivered.')}
+        okText={L(f, 'رد کن', 'Reject')} cancelText={L(f, 'انصراف', 'Cancel')}
+        onConfirm={() => act.mutate({ id: g.id, action: 'reject' })}>
+        <Button danger size="large">{L(f, 'رد', 'Reject')}</Button>
+      </Popconfirm>
+      {deleteAction(g)}
+    </Space>
+  )
+  const deleteAction = (g: GatewayRow) => (
+    <Popconfirm
+      title={L(f, `نود «${g.name}» حذف شود؟ کاربرانش هم حذف می‌شوند و کلید اتصالش از کار می‌افتد.`, `Delete node “${g.name}”? Its users are deleted too and its credential stops working.`)}
+      okText={L(f, 'بله، حذف کن', 'Yes, delete')} cancelText={L(f, 'انصراف', 'Cancel')}
+      okButtonProps={{ danger: true }}
+      onConfirm={() => removeGateway.mutate(g.id)}>
+      <Button danger size="large">{L(f, '🗑 حذف نود', '🗑 Delete node')}</Button>
+    </Popconfirm>
+  )
+
   const statusTag = (g: GatewayRow) => {
     if (g.approval_status === 'pending_approval') return <Tag color="gold">{L(f, 'در انتظار تأیید', 'Pending approval')}</Tag>
     if (g.approval_status === 'rejected') return <Tag color="red">{L(f, 'رد شده', 'Rejected')}</Tag>
@@ -182,13 +209,37 @@ export function Servers() {
       <Alert type="info" showIcon message={L(f,
         '«نود پیش‌فرض (داخلی پنل)» موتور DNS و رلهٔ خود همین پنل است: از اول اینجاست، قابل حذف نیست ولی می‌توانید غیرفعالش کنید تا پورت‌های 53/80/443 آزاد شوند و فقط پنل روی این سرور بماند و نود را جدا نصب کنید. نودهای جدا با کد اتصال یک‌بارمصرف وصل می‌شوند و بعد از تأیید شما کانفیگ می‌گیرند.',
         'The built-in default node is this panel\'s own DNS engine and relay: it is always here, cannot be deleted, but can be disabled to free 53/80/443 so only the panel stays on this server and a separate node owns the ports.')} />
+      {pendingGateways.map((g) => (
+        <Alert key={g.id} type="warning" showIcon
+          message={L(f, `نود «${g.name}» در انتظار تأیید است`, `Node “${g.name}” is awaiting approval`)}
+          description={(
+            <Space direction="vertical" size={10} style={{ width: '100%' }}>
+              <span>
+                {L(f,
+                  'تا وقتی تأییدش نکنید کانفیگ تحویل نمی‌شود و سرویس کاربر نهایی این نود فعال نیست.',
+                  'Until you approve it, no config is delivered and its end-user service stays inactive.')}
+                {' '}<span dir="ltr">{g.domain || g.server_ip || ''}</span>
+                {g.version ? <> · <span dir="ltr">{g.version}</span></> : null}
+              </span>
+              {pendingActions(g)}
+            </Space>
+          )} />
+      ))}
       <Card>
         <Table<GatewayRow>
-          rowKey="id" loading={gateways.isLoading}
+          rowKey="id" loading={gateways.isLoading} scroll={{ x: 'max-content' }}
           dataSource={gateways.data?.gateways ?? []} pagination={false}
           expandable={{
             expandedRowRender: (g) => (
               <Space direction="vertical" style={{ width: '100%' }}>
+                {!g.is_internal && g.approval_status === 'pending_approval' && (
+                  <Alert type="warning" showIcon
+                    message={L(f, 'این نود در انتظار تأیید شماست', 'This node is awaiting your approval')}
+                    description={pendingActions(g)} />
+                )}
+                {!g.is_internal && g.approval_status !== 'pending_approval' && (
+                  <Space wrap>{deleteAction(g)}</Space>
+                )}
                 {g.is_internal ? (
                   <>
                     <Typography.Text>

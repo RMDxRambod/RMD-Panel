@@ -11147,11 +11147,11 @@ def handle_nodes(app, req, conn):
                 'margin-top:10px">'
                 '<form method="post" '
                 'action="/admin/nodes/gateways/%s/approve">%s'
-                '<button class="btn small" type="submit"%s>%s</button>'
+                '<button class="btn" type="submit"%s>%s</button>'
                 '</form>'
                 '<form method="post" '
                 'action="/admin/nodes/gateways/%s/reject">%s'
-                '<button class="btn danger small" type="submit"%s>%s'
+                '<button class="btn danger" type="submit"%s>%s'
                 '</button></form></div></div>'
                 % ("Pending approval — no user/plan config is delivered "
                    "and the end-user service is inactive until you "
@@ -11174,7 +11174,7 @@ def handle_nodes(app, req, conn):
                        "تنظیمات در اتصال خودکار بعدی تحویل می‌شود.",
                        "Approve gateway" if en else "تأیید سرور نود",
                        "Approve" if en else "تأیید"),
-                   "Approve" if en else "تأیید",
+                   "✅ Approve this node" if en else "✅ تأیید این نود",
                    gid, csrf_field(csrf),
                    confirm_attrs(
                        "Reject this gateway instance? No config or "
@@ -11184,12 +11184,37 @@ def handle_nodes(app, req, conn):
                        "Reject gateway" if en else "رد سرور نود",
                        "Reject" if en else "رد", danger=True),
                    "Reject" if en else "رد"))
+        # Visible delete for every gateway (pending/online/offline):
+        # it used to hide in the dots menu only.
+        delete_form_html = (
+            '<form method="post" style="display:inline" '
+            'action="/admin/nodes/gateways/%s/delete">%s'
+            '<button class="btn danger" type="submit"%s>%s</button>'
+            '</form>'
+            % (gid, csrf_field(csrf),
+               confirm_attrs(
+                   "Delete this gateway and all logical nodes under "
+                   "it? Its credential stops working immediately."
+                   if en else
+                   "این سرور نود و همهٔ نودها زیر آن حذف شوند؟ "
+                   "کلید اتصال‌اش بلافاصله از کار می‌افتد.",
+                   "Delete gateway" if en else "حذف سرور نود",
+                   "Delete" if en else "حذف", danger=True),
+               "🗑 Delete node" if en else "🗑 حذف نود"))
+        if gw["approval_status"] == "pending_approval":
+            pending_html = pending_html.replace(
+                '</div></div>', delete_form_html + '</div></div>', 1)
         elif gw["approval_status"] == "rejected":
             pending_html = alert_html(
                 "err",
                 "Rejected — issue a new join code to let it request "
                 "approval again." if en else
                 "ردشده — برای درخواست دوباره، کد اتصال جدید بسازید.")
+        if gw["approval_status"] != "pending_approval":
+            pending_html = (
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;'
+                'margin:8px 0">' + delete_form_html + '</div>'
+                + pending_html)
         error_html = ""
         if gw["last_error"]:
             error_html = alert_html(
@@ -11733,7 +11758,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.40"
+PANEL_VERSION = "1.0.41"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",

@@ -1,3 +1,14 @@
+# RMD PANEL v1.0.41
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.41
+
+- **دکمهٔ تأیید نود در انتظار واضح شد**: در پنل سرور دکمهٔ «تأیید» فقط در ستون «عملیات» جدول پهن نودها بود و در موبایل بیرون صفحه می‌افتاد و ردیف باز نود هم تأیید نداشت. حالا بالای جدول، برای هر نود در انتظار یک هشدار با دکمهٔ بزرگ «✅ تأیید این نود»، «رد» و «🗑 حذف نود» هست و بالای ردیف باز همان نود هم همین دکمه‌ها دیده می‌شود و حذف نود برای نود آنلاین/آفلاین هم بالای ردیف باز هست؛ جدول هم افقی اسکرول می‌شود. در پنل هاست دکمهٔ تأیید و حذف کارت نود بزرگ و واضح شد و حذف دیگر فقط در منوی سه‌نقطه نیست.
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.41: pending-node approval is now unmissable. On the server panel the Approve button lived only in the wide gateways table's Actions column, off-screen on mobile, and the expanded row had no approve action; now a warning banner above the table and the top of the expanded row both carry a large "✅ Approve this node", Reject and "🗑 Delete node", delete is also at the top of every expanded row, and the table scrolls horizontally. The host panel's approve and delete buttons are large and clear too, no longer hidden in the dots menu. The node install command is unchanged.
+
 # RMD PANEL v1.0.40
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
