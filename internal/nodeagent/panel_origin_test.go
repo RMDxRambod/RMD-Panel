@@ -17,13 +17,13 @@ import (
 // status printed the hidden admin path. The panel address is an origin.
 func TestNormalizePanelOrigin(t *testing.T) {
 	cases := map[string]string{
-		"https://panel.example.com:88/hiddenpath/ui":  "https://panel.example.com:88",
-		"https://panel.example.com/hiddenpath/ui/":    "https://panel.example.com",
-		"https://panel.example.com:8443/":             "https://panel.example.com:8443",
-		"https://panel.example.com":                   "https://panel.example.com",
-		" https://panel.example.com/x?y=1#z ":         "https://panel.example.com",
-		"https://203.0.113.9:8080/abc/ui":             "https://203.0.113.9:8080",
-		"http://127.0.0.1:18080/abc/ui":               "http://127.0.0.1:18080",
+		"https://panel.example.com:88/hiddenpath/ui": "https://panel.example.com:88",
+		"https://panel.example.com/hiddenpath/ui/":   "https://panel.example.com",
+		"https://panel.example.com:8443/":            "https://panel.example.com:8443",
+		"https://panel.example.com":                  "https://panel.example.com",
+		" https://panel.example.com/x?y=1#z ":        "https://panel.example.com",
+		"https://203.0.113.9:8080/abc/ui":            "https://203.0.113.9:8080",
+		"http://127.0.0.1:18080/abc/ui":              "http://127.0.0.1:18080",
 	}
 	for in, want := range cases {
 		if got := NormalizePanelOrigin(in); got != want {
@@ -39,10 +39,10 @@ func TestLoadConfigNormalizesPanelURLToOrigin(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "node.json")
 	raw := map[string]any{
-		"mode":       "gateway",
-		"bind_ip":    "203.0.113.9",
-		"data_dir":   filepath.Join(dir, "data"),
-		"panel_url":  "https://panel.example.com:88/hiddenpath/ui",
+		"mode":      "gateway",
+		"bind_ip":   "203.0.113.9",
+		"data_dir":  filepath.Join(dir, "data"),
+		"panel_url": "https://panel.example.com:88/hiddenpath/ui",
 		"panels": []map[string]any{{
 			"name":      "cust1",
 			"panel_url": "https://panel.example.com:88/hiddenpath/ui",
