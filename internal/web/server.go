@@ -350,7 +350,8 @@ func (ws *WebServer) BuildHandler() http.Handler {
 		//    token in the path is the credential; these must stay reachable
 		//    without knowing anything about the admin namespace.
 		if strings.HasPrefix(p, "/sub/") || strings.HasPrefix(p, "/ip/") || strings.HasPrefix(p, "/api/sub/") ||
-			p == "/sub-logo" || p == "/brand/rmd-panel.svg" || p == "/brand/panel.json" {
+			p == "/sub-logo" || p == "/brand/rmd-panel.svg" || p == "/brand/rmd-panel-mark.svg" ||
+			p == "/favicon.svg" || p == "/brand/panel.json" {
 			inner.ServeHTTP(w, r)
 			return
 		}
@@ -517,7 +518,8 @@ func (ws *WebServer) subscriberSurface() http.Handler {
 		if strings.HasPrefix(p, "/sub/") ||
 			strings.HasPrefix(p, "/ip/") ||
 			strings.HasPrefix(p, "/api/sub/") ||
-			p == "/sub-logo" || p == "/brand/rmd-panel.svg" || p == "/brand/panel.json" ||
+			p == "/sub-logo" || p == "/brand/rmd-panel.svg" || p == "/brand/rmd-panel-mark.svg" ||
+			p == "/favicon.svg" || p == "/brand/panel.json" ||
 			p == "/css/portal.css" ||
 			p == "/js/portal.js" ||
 			strings.HasPrefix(p, "/fonts/") {
@@ -546,7 +548,8 @@ func (ws *WebServer) BuildDoHHandler() http.Handler {
 			strings.HasPrefix(p, "/sub/") ||
 			strings.HasPrefix(p, "/ip/") ||
 			strings.HasPrefix(p, "/api/sub/") ||
-			p == "/sub-logo" || p == "/brand/rmd-panel.svg" || p == "/brand/panel.json" ||
+			p == "/sub-logo" || p == "/brand/rmd-panel.svg" || p == "/brand/rmd-panel-mark.svg" ||
+			p == "/favicon.svg" || p == "/brand/panel.json" ||
 			p == "/css/portal.css" ||
 			p == "/js/portal.js" ||
 			strings.HasPrefix(p, "/fonts/") {
@@ -744,6 +747,8 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	mux.HandleFunc("/api/upstreams/add", ws.requireAuth(ws.handleUpstreamsAdd))
 	mux.HandleFunc("/api/upstreams/delete", ws.requireAuth(ws.handleUpstreamsDelete))
 	mux.HandleFunc("/brand/rmd-panel.svg", ws.handleBrandLogo)
+	mux.HandleFunc("/brand/rmd-panel-mark.svg", ws.handleBrandMark)
+	mux.HandleFunc("/favicon.svg", ws.handleBrandMark)
 	mux.HandleFunc("/sub-logo", ws.handleSubscriptionLogo)
 	mux.HandleFunc("/api/settings/subscription/logo", ws.requireAuth(ws.handleSubscriptionLogo))
 	mux.HandleFunc("/api/settings/bot", ws.requireAuth(ws.handleBotSettings))

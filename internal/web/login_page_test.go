@@ -43,9 +43,11 @@ func TestLoginDocumentServesUnderTheAdminNamespace(t *testing.T) {
 	}
 }
 
-// TestLoginDocumentIsSelfContained: the standalone page must request nothing —
-// no stylesheet, no script, no font from the network. Anything external would
-// put admin front-end surface back in front of an unauthenticated visitor.
+// TestLoginDocumentIsSelfContained: the standalone page must request
+// nothing beyond the public brand surface — the square mark (logo +
+// favicon) and /brand/panel.json. No stylesheet, no script, no font, no
+// dashboard bundle: anything else would put admin front-end surface back
+// in front of an unauthenticated visitor.
 func TestLoginDocumentIsSelfContained(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
@@ -56,16 +58,20 @@ func TestLoginDocumentIsSelfContained(t *testing.T) {
 	h.ServeHTTP(w, req)
 	doc := w.Body.String()
 
-	for _, ref := range []string{`src="`, `href="`, `src='`, `href='`} {
-		searchDoc := strings.ReplaceAll(doc, `href="data:image/svg+xml,`, `data-favicon="`)
-		if i := strings.Index(searchDoc, ref); i >= 0 {
-			// The embedded data favicon has no network request. The only other
-			// acceptable occurrence is inside a comment; scan the rest of the
-			// document from there for another one.
-			rest := searchDoc[i+len(ref):]
-			if j := strings.Index(rest, ref); j >= 0 || !strings.Contains(searchDoc[:i], "<!--") {
-				t.Errorf("the login document references an external resource via %q — it must be fully self-contained", ref)
-			}
+	allowed := []string{
+		`href="/brand/rmd-panel-mark.svg"`,
+		`src="/brand/rmd-panel-mark.svg"`,
+		`url('/fonts/vazirmatn-var.woff2')`,
+		`fetch('/brand/panel.json')`,
+		`fetch(BASE + '/api/auth/login'`,
+	}
+	rest := doc
+	for _, ref := range allowed {
+		rest = strings.ReplaceAll(rest, ref, "")
+	}
+	for _, ref := range []string{`src="`, `href="`, `src='`, `href='`, "fetch("} {
+		if strings.Contains(rest, ref) {
+			t.Errorf("the login document references an external resource via %q — only the public brand mark/font/panel.json may load", ref)
 		}
 	}
 	if strings.Contains(doc, "app.js") || strings.Contains(doc, "i18n.js") || strings.Contains(doc, "chart.umd") {
@@ -78,8 +84,33 @@ func TestLoginDocumentHasAccessibleHeadingAndEmbeddedFavicon(t *testing.T) {
 	if !strings.Contains(doc, `<h1 class="brand-name">RMD PANEL</h1>`) {
 		t.Error("standalone login has no page-level h1")
 	}
-	if !strings.Contains(doc, `<link rel="icon" href="data:image/svg+xml,`) {
-		t.Error("standalone login has no embedded favicon and causes a failing browser request")
+	if !strings.Contains(doc, `<link rel="icon" href="/brand/rmd-panel-mark.svg">`) {
+		t.Error("standalone login favicon is not the square RMD mark")
+	}
+}
+
+// The login defaults match the host panel: Persian, black, and the square
+// mark clear at 64px with no turquoise square behind it. A saved English
+// or light choice still wins (the JS reads storage first).
+func TestLoginDocumentDefaultsPersianBlackClearLogo(t *testing.T) {
+	doc := readAsset(t, "login.html")
+	for _, want := range []string{
+		`<html lang="fa" dir="rtl">`,
+		`<title>RMD PANEL — ورود</title>`,
+		`src="/brand/rmd-panel-mark.svg" alt="" width="64" height="64"`,
+		`.brand-logo img { width: 64px; height: 64px;`,
+		`--bg: #07090b;`,
+		`var lang = 'fa';`,
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("login document misses %q", want)
+		}
+	}
+	if strings.Contains(doc, "prefers-color-scheme: light") {
+		t.Error("login still auto-switches to light from the OS — black is the default")
+	}
+	if strings.Contains(doc, "background: var(--accent);\n    }\n    .brand-logo img") {
+		t.Error("login logo still sits on a turquoise square")
 	}
 }
 

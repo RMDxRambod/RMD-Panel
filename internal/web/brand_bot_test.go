@@ -187,7 +187,7 @@ func TestSalesBotSettingsMasked(t *testing.T) {
 func TestDashboardBrandAndPlanAssets(t *testing.T) {
 	index := readAsset(t, "index.html")
 	appJS := readAsset(t, "js/app.js")
-	for _, want := range []string{"RMD PANEL", "/brand/rmd-panel.svg", "bot-token-input", "sub-logo-input"} {
+	for _, want := range []string{"RMD PANEL", "/brand/rmd-panel-mark.svg", "bot-token-input", "sub-logo-input"} {
 		if !strings.Contains(index, want) {
 			t.Errorf("dashboard index missing %q", want)
 		}
@@ -206,5 +206,29 @@ func TestDashboardBrandAndPlanAssets(t *testing.T) {
 	login := readAsset(t, "login.html")
 	if !strings.Contains(login, "RMD PANEL") || strings.Contains(login, ">WhitePrivateDns<") {
 		t.Error("login page not rebranded to RMD PANEL")
+	}
+}
+
+// The square mark is a public route (favicon + square logo slots) on the
+// panel surface, with /favicon.svg as its alias; the wide wordmark route
+// keeps working beside it.
+func TestBrandMarkPublicRoute(t *testing.T) {
+	ws, _, cleanup := setupTestWebServer(t)
+	defer cleanup()
+	h := ws.BuildHandler()
+	for _, path := range []string{"/brand/rmd-panel-mark.svg", "/favicon.svg", "/brand/rmd-panel.svg"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200", path, w.Code)
+			continue
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "image/svg+xml" {
+			t.Errorf("GET %s Content-Type = %q, want image/svg+xml", path, ct)
+		}
+		if !strings.Contains(w.Body.String(), "<svg") {
+			t.Errorf("GET %s body is not an SVG", path)
+		}
 	}
 }

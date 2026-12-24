@@ -19,10 +19,11 @@ import (
 // Deliberate constraints, all pinned by landing_test.go:
 //   - one constant, no template: there is nothing to interpolate, and a
 //     template would be a place for a caller to interpolate the wrong thing;
-//   - no <link>, <img>, <script src> or fetch: the page must render with zero
-//     further requests, so it can never leak the visit through a subrequest
-//     nor break when the operator serves the panel from a host with no static
-//     assets routed at root;
+//   - no external <link>, <img>, <script src> or fetch: the page must render
+//     with zero further requests, so it can never leak the visit through a
+//     subrequest nor break when the operator serves the panel from a host
+//     with no static assets routed at root. The one <link> is the favicon as
+//     an inline data: URI (the square RMD mark), which requests nothing;
 //   - no credential-adjacent words anywhere in the body ("login",
 //     "dashboard", "admin", "/api/", bundle names): the exit gate asserts
 //     their absence case-insensitively, so even an HTML comment must not carry
@@ -46,6 +47,7 @@ const landingPageHTML = `<!DOCTYPE html>
 <meta name="color-scheme" content="dark">
 <meta name="robots" content="noindex, nofollow">
 <title>RMD PANEL</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect x='4' y='4' width='120' height='120' rx='28' fill='%23050810' stroke='%2322d3ee' stroke-opacity='.55' stroke-width='2'/%3E%3Cpath d='M64 18 L98 32 V60 C98 84 84 100 64 110 C44 100 30 84 30 60 V32 Z' fill='%230a1020' stroke='%2322d3ee' stroke-width='4.5' stroke-linejoin='round'/%3E%3Cpath d='M49 88 V42 H68 L79 53.5 L68 65 H49 M64 65 L81 88' fill='none' stroke='%2322d3ee' stroke-width='8.5' stroke-linecap='square'/%3E%3C/svg%3E">
 <style>
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }

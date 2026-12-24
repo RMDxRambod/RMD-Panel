@@ -27,10 +27,12 @@ func TestPanelBrandNeonSloganLanguage(t *testing.T) {
 	_, h, tok, cleanup := panelMulti(t)
 	defer cleanup()
 
-	// Product default neon, English default.
+	// Product default neon, Persian default (host panel default), and the
+	// square mark URL the favicon/logo slots use.
 	w := authedGet(t, h, "/brand/panel.json", "")
 	body := decodeBody(t, w)
-	if body["brand"] != "RMD PANEL" || body["neon_color"] != "#22d3ee" || body["language"] != "en" {
+	if body["brand"] != "RMD PANEL" || body["neon_color"] != "#22d3ee" || body["language"] != "fa" ||
+		body["mark_url"] != "/brand/rmd-panel-mark.svg" || body["logo_url"] != "/brand/rmd-panel.svg" {
 		t.Errorf("public brand = %v", body)
 	}
 	// Customer choice wins and persists.
@@ -164,7 +166,7 @@ func TestPortalShowsProfileOnAnyHost(t *testing.T) {
 	}
 
 	// Portal shows the profile while active.
-	req := httptest.NewRequest(http.MethodGet, "/sub/"+subToken, nil)
+	req := httptest.NewRequest(http.MethodGet, "/sub/"+subToken+"?lang=en", nil)
 	req.Host = "panel.rmd.ir"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

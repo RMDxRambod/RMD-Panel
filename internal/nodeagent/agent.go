@@ -560,13 +560,15 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		return nil
 	}
 	if conn.hasApplied && norm.version == conn.configVersion {
-		// Same snapshot again: only the enable flag may have moved.
+		// Same snapshot again: only the enable flag may have moved,
+		// plus a cache-flush command.
 		if norm.enabled != conn.enabled {
 			conn.enabled = norm.enabled
 			conn.refreshGateLocked()
 			a.reconcileLocked()
 			a.persistDesiredEnabledLockedFor(conn)
 		}
+		a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
 		return nil
 	}
 
@@ -644,6 +646,7 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	conn.nodeExpiresAt = norm.expiresAt
 	conn.configVersion = norm.version
 	conn.hasApplied = true
+	a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
 	conn.lastErr = ""
 	conn.refreshGateLocked()
 	a.rebuildRoutingTableLocked()
@@ -661,6 +664,23 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	a.reconcileLocked()
 	a.writeStatusLocked()
 	return nil
+}
+
+// flushCachesLockedFor runs the panel's cache-flush command for
+// this connection only: when cache_flush_seq advances, every tenant
+// cache belonging to this panel is emptied. Other panels sharing
+// the gateway keep their caches. Caller holds agent.mu.
+func (a *Agent) flushCachesLockedFor(conn *panelConnection, seq int64) {
+	if seq <= conn.cacheFlushSeq {
+		return
+	}
+	conn.cacheFlushSeq = seq
+	for _, key := range conn.tenantKeys {
+		if tenant, ok := a.tenants[key]; ok && tenant.cache != nil {
+			tenant.cache.Flush()
+		}
+	}
+	log.Printf("[Node] panel %s: DNS cache flushed (seq %d)", conn.label(), seq)
 }
 
 // rebuildRoutingTableLocked merges every connection's current tenant

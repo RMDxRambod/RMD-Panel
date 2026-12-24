@@ -319,6 +319,9 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 			{"command": "buy", "description": "Buy subscription"},
 			{"command": "mysubs", "description": "My subscriptions"},
 			{"command": "myorders", "description": "My orders"},
+			{"command": "wallet", "description": "Wallet"},
+			{"command": "referral", "description": "Invite friends"},
+			{"command": "tickets", "description": "Tickets"},
 			{"command": "support", "description": "Support"},
 			{"command": "rules", "description": "Rules"},
 			{"command": "language", "description": "Language / زبان"},
@@ -332,12 +335,24 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 			{"command": "buy", "description": "خرید اشتراک"},
 			{"command": "mysubs", "description": "اشتراک‌های من"},
 			{"command": "myorders", "description": "سفارش‌های من"},
+			{"command": "wallet", "description": "کیف پول"},
+			{"command": "referral", "description": "زیرمجموعه‌گیری"},
+			{"command": "tickets", "description": "تیکت‌ها"},
 			{"command": "support", "description": "پشتیبانی"},
 			{"command": "rules", "description": "قوانین"},
 			{"command": "language", "description": "زبان / Language"},
 			{"command": "cancel", "description": "لغو"},
 		},
 	}, nil)
+	// Mini app menu button beside the message box (best effort).
+	if origin := ws.salesPublicOrigin(); origin != "" {
+		_ = ws.telegramCall(ctx, bot.Token, "setChatMenuButton", map[string]any{
+			"menu_button": map[string]any{
+				"type": "web_app", "text": "فروشگاه",
+				"web_app": map[string]any{"url": origin + salesBotWebhookPath + "?app=miniapp"},
+			},
+		}, nil)
+	}
 	bot.WebhookURL = webhookURL
 	bot.WebhookConnected = true
 	bot.BotStatus = salesBotStatusConnected
@@ -365,12 +380,40 @@ func (ws *WebServer) saveSalesBot(bot salesBotSettings) {
 // Telegram does not redeliver (and duplicate) them; update_id dedupe in
 // the stored state covers the retries that still happen.
 func (ws *WebServer) handleSalesBotWebhook(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		httpx.WriteMethodNotAllowed(w, "POST")
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		httpx.WriteMethodNotAllowed(w, "GET, POST")
 		return
 	}
 	ws.salesBotMu.Lock()
 	defer ws.salesBotMu.Unlock()
+	// The shop layer rides this same public path (it is the only
+	// public route the panel exposes): the Telegram mini app page
+	// and its initData API, and the online-payment callback. The
+	// Telegram update flow below keeps its secret gate untouched.
+	switch r.URL.Query().Get("app") {
+	case "miniapp":
+		if r.Method != http.MethodGet {
+			httpx.WriteJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		ws.serveMiniAppPage(w, r)
+		return
+	case "api":
+		if r.Method != http.MethodPost {
+			httpx.WriteJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		ws.handleMiniAppAPI(w, r)
+		return
+	}
+	if r.URL.Query().Get("pay") == "callback" {
+		ws.handleGatewayCallback(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		httpx.WriteJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
 	bot := ws.loadSalesBot()
 	secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
 	if bot.WebhookSecret == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(bot.WebhookSecret)) != 1 {

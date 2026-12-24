@@ -9,7 +9,7 @@ import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../li
 
 // Sales bot (Settings > Sales bot, also the "Orders / Sales bot" nav entry):
 // connection, plans & prices, card-to-card payment, then bot texts folded
-// away. Payment is card-to-card only — there is no payment-method or
+// away. Payment methods are managed in the bot web panel — there is no payment-method or
 // gateway choice and no buyer name/mobile fields anywhere in this UI; the
 // card number, card holder and plan prices are all that is configured, and
 //

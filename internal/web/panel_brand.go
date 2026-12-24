@@ -15,8 +15,8 @@ import (
 // dashboard, classic dashboard, subscriber portal).
 //
 // Neon precedence: the operator's saved choice first, then the product
-// turquoise. Language defaults to English everywhere; Persian is a
-// persistent opt-in.
+// turquoise. Language defaults to Persian everywhere (the same default
+// the host panel ships); a saved English choice stays English.
 
 const (
 	panelBrandSettingKey = "panel_brand"
@@ -28,7 +28,7 @@ type panelBrandSettings struct {
 	// NeonColor is the customer's own choice; "" means "use the default".
 	NeonColor string `json:"neon_color,omitempty"`
 	Slogan    string `json:"slogan,omitempty"`
-	// Language is "en" (default) or "fa".
+	// Language is "fa" (default) or "en" once the operator saves it.
 	Language string `json:"language,omitempty"`
 }
 
@@ -44,6 +44,8 @@ type panelBrandView struct {
 	Slogan           string `json:"slogan,omitempty"`
 	Language         string `json:"language"`
 	LogoURL          string `json:"logo_url"`
+	// MarkURL is the square mark: favicon and square logo slots.
+	MarkURL string `json:"mark_url"`
 }
 
 func (ws *WebServer) loadPanelBrand() panelBrandSettings {
@@ -53,8 +55,10 @@ func (ws *WebServer) loadPanelBrand() panelBrandSettings {
 	}
 	b.NeonColor = normalizeNeon(b.NeonColor)
 	b.Slogan = strings.TrimSpace(b.Slogan)
-	if b.Language != "fa" {
-		b.Language = "en"
+	if b.Language != "en" {
+		// Unset (or anything unrecognised) is the Persian default; only a
+		// saved "en" is English, so existing English panels keep theirs.
+		b.Language = "fa"
 	}
 	return b
 }
@@ -96,6 +100,7 @@ func (ws *WebServer) panelBrandView() panelBrandView {
 		Slogan:            b.Slogan,
 		Language:          b.Language,
 		LogoURL:           "/brand/rmd-panel.svg",
+		MarkURL:           "/brand/rmd-panel-mark.svg",
 	}
 }
 

@@ -1284,6 +1284,12 @@ def handle_miniapp(app, req, conn, scope, action=None):
 
 def page_html(scope):
     scope_json = json.dumps(scope or MAIN)
+    # Main scope shows the host logo until a panel logo is set in
+    # appearance; a reseller scope keeps its neutral placeholder
+    # until the reseller's own logo arrives from the API.
+    default_logo = (
+        '<img alt="RMD PANEL" src="/assets/rambod-panel.svg">'
+        if (scope or MAIN) == MAIN else "🎮")
     return """<!doctype html>
 <html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -1348,10 +1354,10 @@ color:#eef6f8;border:1px solid #213845;margin:0 0 8px}
 .method.sel{border-color:#00e5ff;box-shadow:0 0 0 1px #00e5ff inset}
 pre{white-space:pre-wrap;font-family:inherit;font-size:13px;line-height:2;margin:0}
 .empty{text-align:center;color:#8fb3bd;padding:22px 8px;font-size:13px;line-height:2}
-a{color:var(--accent,#00e5ff)}.banner{width:100%;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:cover;border-radius:13px}
+a{color:var(--accent,#00e5ff)}.banner{width:100%;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:contain;border-radius:13px}
 </style></head><body>
 <div class="wrap">
-<header><div class="logo" id="logo">🎮</div><div><h1 id="brand">DNS گیمینگ</h1>
+<header><div class="logo" id="logo">__LOGO__</div><div><h1 id="brand">DNS گیمینگ</h1>
 <div class="sub">مینی‌اپ فروش اشتراک</div></div>
 <div class="pill"><span class="dot" id="srvDot"></span><span id="srvText">سرورها: …</span></div></header>
 <main id="view"><div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div></main>
@@ -1757,4 +1763,4 @@ window.submitResend=async id=>{closeSheet();
 window.addEventListener("error",e=>{if(!data)showError("خطای بارگذاری مینی‌اپ؛ دوباره تلاش کنید.");});
 setTimeout(()=>{if(!data)showError("ورود طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید.");},25000);
 auth().catch(e=>showError(e.message));
-</script></body></html>""".replace("__SCOPE__", scope_json)
+</script></body></html>""".replace("__SCOPE__", scope_json).replace("__LOGO__", default_logo)

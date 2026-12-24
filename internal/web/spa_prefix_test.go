@@ -87,14 +87,15 @@ func TestSPADocumentRewritesAssetReferencesToTheAdminPrefix(t *testing.T) {
 		}
 	}
 
-	// Non-asset references must not have been rewritten. The dashboard's own
-	// favicon is a data: URI and its language buttons are data attributes, not
-	// hrefs — none of those shapes match the rewrite.
+	// Non-asset references must not have been rewritten. The dashboard's
+	// favicon is the public square mark at /brand/ (not an admin asset) and
+	// its language buttons are data attributes, not hrefs — neither shape
+	// matches the rewrite.
 	if !strings.Contains(doc, `data-lang-btn="en"`) || !strings.Contains(doc, `data-lang-btn="fa"`) {
 		t.Error("the language buttons were disturbed by the prefix rewrite")
 	}
-	if !strings.Contains(doc, `rel="icon" href="data:image/svg+xml`) {
-		t.Error("the data: favicon was disturbed by the prefix rewrite")
+	if !strings.Contains(doc, `rel="icon" href="/brand/rmd-panel-mark.svg"`) {
+		t.Error("the public mark favicon was disturbed by the prefix rewrite")
 	}
 
 	// The docs anchor is rewritten too — it is the one absolute link that is

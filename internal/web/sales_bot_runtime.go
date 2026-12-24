@@ -22,9 +22,11 @@ import (
 
 // The in-binary customer sales bot: the Go successor of
 // customer-sales-bot/telegram_bot.py, with the same shop behaviour —
-// rules gate before any menu, fa/en, card-to-card payment only (no
-// other method exists in the flow or the settings), a receipt (text,
-// photo or file) and admin approval; buying asks for no name, phone
+// rules gate before any menu, fa/en, card-to-card payment with a
+// receipt (text, photo or file) and admin approval, plus the shop
+// layer in sales_shop.go / sales_gateway.go / sales_miniapp.go (buyer
+// wallet, discount/gift codes, referral commission, tickets, online
+// payment and the Telegram mini app); buying asks for no name, phone
 // or any personal information. Subscriptions are created
 // or renewed only after approval, trial, linked subscriptions, support
 // with /reply, admin orders and /setprice /setcard /setalert /broadcast,
@@ -60,6 +62,7 @@ var salesBotText = map[string]map[string]string{
 		"menu_buy": "🛒 Buy subscription", "menu_trial": "🧪 Free trial", "menu_subs": "📦 My subscriptions",
 		"menu_orders": "🧾 My orders", "menu_renew": "♻️ Renew", "menu_link": "🔗 Link subscription",
 		"menu_support": "🆘 Support", "menu_rules": "📜 Rules", "menu_lang": "🌐 فارسی", "menu_admin": "👑 Admin", "menu_faq": "❓ FAQ",
+		"menu_wallet": "👛 Wallet", "menu_referral": "👥 Invite friends", "menu_miniapp": "📱 Open shop app", "menu_tickets": "🎫 Tickets",
 		"back": "⬅️ Back", "cancel": "✖️ Cancel", "main_menu": "🏠 Main menu", "confirm_order": "✅ Confirm & pay", "edit": "✏️ Edit", "private_only": "Please use this bot in a private chat.", "blocked": "⛔ Access is blocked.", "duplicate_order": "⏳ A similar order is already awaiting review.", "receipt_reused": "⚠️ This receipt was already used; send the new payment receipt.", "link_owned": "This subscription is already linked to another account.", "support_media": "📎 Attachment received.",
 		"skip": "Skip", "copy_card": "📋 Copy card number", "send_receipt": "🧾 Send receipt",
 		"receipt_prompt": "🧾 <b>Send your payment receipt</b>\nSend it here as a photo or text.",
@@ -81,7 +84,7 @@ var salesBotText = map[string]map[string]string{
 		"price_changed":    "⚠️ The price/terms changed; please review the updated summary.",
 		"stale_button":     "This button is outdated; here is the current menu.",
 		"plan_unavailable": "That plan is no longer available; please choose again.",
-		"help":             "ℹ️ <b>Help</b>\nUse the menu buttons, or:\n/start — main menu\n/mysubs — my subscriptions\n/myorders — my orders\n/support — support\n/rules — rules\n/language — language\n/cancel — cancel",
+		"help":             "ℹ️ <b>Help</b>\nUse the menu buttons, or:\n/start — main menu\n/mysubs — my subscriptions\n/myorders — my orders\n/wallet — wallet\n/referral — invite friends\n/tickets — tickets\n/support — support\n/rules — rules\n/language — language\n/cancel — cancel",
 		"no_orders":        "🧾 You have no orders yet.", "your_orders": "🧾 <b>My orders</b>",
 		"no_subs":         "📦 No subscription is linked to your account yet.\nBuy one, take a free trial, or link an existing subscription.",
 		"your_subs":       "📦 <b>My subscriptions</b>",
@@ -97,7 +100,7 @@ var salesBotText = map[string]map[string]string{
 		"free": "Free", "currency": "Toman", "status": "Status", "active": "active", "disabled": "disabled",
 		"expired_status": "expired", "quota_done": "volume finished",
 		"expiry": "Expiry", "days_left": "%d day(s) left", "used": "Used", "link": "Subscription link",
-		"status_pending": "awaiting payment review", "status_approved": "confirmed",
+		"status_pending": "awaiting payment review", "status_approved": "confirmed", "status_awaiting_payment": "awaiting online payment",
 		"status_rejected": "rejected", "status_provisioning": "being prepared",
 		"sub_ready":      "🎉 <b>Your subscription is ready!</b>",
 		"sub_renewed":    "🎉 <b>Your subscription was renewed!</b>",
@@ -132,6 +135,7 @@ var salesBotText = map[string]map[string]string{
 		"menu_buy": "🛒 خرید اشتراک", "menu_trial": "🧪 تست رایگان", "menu_subs": "📦 اشتراک‌های من",
 		"menu_orders": "🧾 سفارش‌های من", "menu_renew": "♻️ تمدید", "menu_link": "🔗 اتصال اشتراک",
 		"menu_support": "🆘 پشتیبانی", "menu_rules": "📜 قوانین", "menu_lang": "🌐 English", "menu_admin": "👑 مدیریت", "menu_faq": "❓ سؤالات متداول",
+		"menu_wallet": "👛 کیف پول", "menu_referral": "👥 زیرمجموعه‌گیری", "menu_miniapp": "📱 فروشگاه (مینی‌اپ)", "menu_tickets": "🎫 تیکت‌ها",
 		"back": "⬅️ برگشت", "cancel": "✖️ لغو", "main_menu": "🏠 منوی اصلی", "confirm_order": "✅ تأیید و پرداخت", "edit": "✏️ ویرایش", "private_only": "لطفاً از ربات در چت خصوصی استفاده کنید.", "blocked": "⛔ دسترسی شما مسدود است.", "duplicate_order": "⏳ سفارش مشابهی در انتظار بررسی است.", "receipt_reused": "⚠️ این رسید قبلاً استفاده شده؛ رسید پرداخت جدید را بفرستید.", "link_owned": "این اشتراک قبلاً به حساب دیگری وصل شده است.", "support_media": "📎 فایل پیوست دریافت شد.",
 		"skip": "رد کردن", "copy_card": "📋 کپی شماره کارت", "send_receipt": "🧾 ارسال رسید",
 		"receipt_prompt": "🧾 <b>رسید پرداخت را بفرستید</b>\nرسید را همین‌جا به‌صورت عکس یا متن ارسال کنید.",
@@ -153,7 +157,7 @@ var salesBotText = map[string]map[string]string{
 		"price_changed":    "⚠️ قیمت/شرایط تغییر کرده؛ خلاصهٔ به‌روز را بررسی کنید.",
 		"stale_button":     "این دکمه قدیمی است؛ منوی فعلی اینجاست.",
 		"plan_unavailable": "این پلن دیگر در دسترس نیست؛ دوباره انتخاب کنید.",
-		"help":             "ℹ️ <b>راهنما</b>\nاز دکمه‌های منو استفاده کنید یا:\n/start — منوی اصلی\n/mysubs — اشتراک‌های من\n/myorders — سفارش‌های من\n/support — پشتیبانی\n/rules — قوانین\n/language — زبان\n/cancel — لغو",
+		"help":             "ℹ️ <b>راهنما</b>\nاز دکمه‌های منو استفاده کنید یا:\n/start — منوی اصلی\n/mysubs — اشتراک‌های من\n/myorders — سفارش‌های من\n/wallet — کیف پول\n/referral — زیرمجموعه‌گیری\n/tickets — تیکت‌ها\n/support — پشتیبانی\n/rules — قوانین\n/language — زبان\n/cancel — لغو",
 		"no_orders":        "🧾 هنوز سفارشی ثبت نکرده‌اید.", "your_orders": "🧾 <b>سفارش‌های من</b>",
 		"no_subs":         "📦 هنوز اشتراکی به حساب شما وصل نیست.\nاشتراک بخرید، تست رایگان بگیرید یا اشتراک موجودتان را وصل کنید.",
 		"your_subs":       "📦 <b>اشتراک‌های من</b>",
@@ -169,7 +173,7 @@ var salesBotText = map[string]map[string]string{
 		"free": "رایگان", "currency": "تومان", "status": "وضعیت", "active": "فعال", "disabled": "غیرفعال",
 		"expired_status": "منقضی‌شده", "quota_done": "اتمام حجم",
 		"expiry": "انقضا", "days_left": "%d روز مانده", "used": "مصرف", "link": "لینک اشتراک",
-		"status_pending": "در انتظار بررسی پرداخت", "status_approved": "تأییدشده",
+		"status_pending": "در انتظار بررسی پرداخت", "status_approved": "تأییدشده", "status_awaiting_payment": "در انتظار پرداخت آنلاین",
 		"status_rejected": "ردشده", "status_provisioning": "در حال آماده‌سازی",
 		"sub_ready":      "🎉 <b>اشتراک شما آماده است!</b>",
 		"sub_renewed":    "🎉 <b>اشتراک شما تمدید شد!</b>",
@@ -423,6 +427,12 @@ type salesBotSession struct {
 	AdminText   string `json:"admin_text,omitempty"`
 	AdminMsgID  int64  `json:"admin_msg_id,omitempty"`
 	AdminBack   string `json:"admin_back,omitempty"`
+	// Shop layer (sales_shop.go): applied discount code, a wallet
+	// top-up amount being charged, the ticket being replied to.
+	CouponCode   string `json:"coupon_code,omitempty"`
+	TopupAmount  int64  `json:"topup_amount,omitempty"`
+	TicketID     int64  `json:"ticket_id,omitempty"`
+	PayGatewayID string `json:"pay_gateway_id,omitempty"`
 }
 
 type salesBotUser struct {
@@ -435,6 +445,12 @@ type salesBotUser struct {
 	Session         salesBotSession `json:"session,omitempty"`
 	FirstSeenAt     int64           `json:"first_seen_at,omitempty"`
 	UpdatedAt       int64           `json:"updated_at,omitempty"`
+	// Shop layer: wallet balance (toman, ledger in state.WalletTxns),
+	// the referrer who invited this buyer, and this buyer's own
+	// referral code (generated lazily, stable once set).
+	WalletBalance int64  `json:"wallet_balance,omitempty"`
+	ReferrerID    int64  `json:"referrer_id,omitempty"`
+	RefCode       string `json:"ref_code,omitempty"`
 }
 
 type salesBotOrder struct {
@@ -463,6 +479,27 @@ type salesBotOrder struct {
 	TrafficResetDone bool    `json:"traffic_reset_done,omitempty"`
 	CreatedAt        int64   `json:"created_at"`
 	UpdatedAt        int64   `json:"updated_at"`
+	// Shop layer. Kind gains "topup" (wallet charge, no plan) and
+	// Status gains "awaiting_payment" (online payment created, not
+	// yet verified). Price is always the amount the buyer pays;
+	// ListPrice/Discount* record how it was reached. Paid marks
+	// money actually received (wallet debit / verified online
+	// payment) so a later rejection refunds to the wallet instead
+	// of silently keeping it.
+	ListPrice          int64  `json:"list_price,omitempty"`
+	DiscountCode       string `json:"discount_code,omitempty"`
+	DiscountAmount     int64  `json:"discount_amount,omitempty"`
+	CouponCounted      bool   `json:"coupon_counted,omitempty"`
+	PayMethod          string `json:"pay_method,omitempty"` // card|wallet|online|free
+	GatewayID          string `json:"gateway_id,omitempty"`
+	GatewayRef         string `json:"gateway_ref,omitempty"`
+	GatewayTxID        string `json:"gateway_tx_id,omitempty"`
+	Paid               bool   `json:"paid,omitempty"`
+	PaidAt             int64  `json:"paid_at,omitempty"`
+	WalletUsed         int64  `json:"wallet_used,omitempty"`
+	CommissionAmount   int64  `json:"commission_amount,omitempty"`
+	CommissionCredited bool   `json:"commission_credited,omitempty"`
+	CallbackAttempts   int    `json:"callback_attempts,omitempty"`
 }
 
 type salesBotSubscription struct {
@@ -510,6 +547,14 @@ type salesBotState struct {
 	Processed      []int64                          `json:"processed_updates,omitempty"`
 	BlockedUsers   map[string]bool                  `json:"blocked_users,omitempty"`
 	LinkAttempts   map[string][]int64               `json:"link_attempts,omitempty"`
+	// Shop layer (sales_shop.go). Everything money-shaped lives in
+	// this same state blob, so one saveState() is the atomic commit
+	// for a wallet debit + order + coupon redemption together.
+	Coupons      map[string]*salesCoupon `json:"coupons,omitempty"`
+	WalletTxns   []salesWalletTxn        `json:"wallet_txns,omitempty"`
+	Tickets      map[string]*salesTicket `json:"tickets,omitempty"`
+	NextTicketID int64                   `json:"next_ticket_id,omitempty"`
+	Shop         salesShopConfig         `json:"shop,omitempty"`
 }
 
 func (ws *WebServer) loadSalesBotState() *salesBotState {
@@ -541,6 +586,13 @@ func (ws *WebServer) loadSalesBotState() *salesBotState {
 	if st.LinkAttempts == nil {
 		st.LinkAttempts = map[string][]int64{}
 	}
+	if st.Coupons == nil {
+		st.Coupons = map[string]*salesCoupon{}
+	}
+	if st.Tickets == nil {
+		st.Tickets = map[string]*salesTicket{}
+	}
+	st.Shop.ensure()
 	// Gaming-only migration: legacy social/combined sessions, orders
 	// and linked subscriptions become gaming in memory and persist as
 	// gaming on the next saveState.
@@ -639,6 +691,10 @@ type salesBotRuntime struct {
 	// navigation screens edit it in place instead of stacking messages.
 	editChatID int64
 	editMsgID  int64
+	// lastMsgID is the incoming message being handled (0 for
+	// callbacks); the shop layer deletes admin messages that carry
+	// gateway secrets once they are stored.
+	lastMsgID int64
 }
 
 func (ws *WebServer) newSalesBotRuntime(ctx context.Context, bot salesBotSettings) *salesBotRuntime {
@@ -1087,6 +1143,15 @@ func (rt *salesBotRuntime) mainMenuKeyboard(lang string, userID int64) map[strin
 		rows = append(rows, []map[string]any{kbButton(sbTr(lang, "menu_subs"), "menu:subs")})
 	}
 	rows = append(rows, []map[string]any{
+		kbButton(sbTr(lang, "menu_wallet"), "menu:wallet"),
+		kbButton(sbTr(lang, "menu_referral"), "menu:referral"),
+	})
+	if appURL := rt.miniAppURL(); appURL != "" {
+		rows = append(rows, []map[string]any{
+			{"text": sbTr(lang, "menu_miniapp"), "web_app": map[string]any{"url": appURL}},
+		})
+	}
+	rows = append(rows, []map[string]any{
 		kbButton(sbTr(lang, "menu_support"), "menu:support"),
 		kbButton(sbTr(lang, "menu_faq"), "menu:faq"),
 	}, []map[string]any{
@@ -1259,6 +1324,7 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		return
 	}
 	chatID, userID := msg.Chat.ID, msg.From.ID
+	rt.lastMsgID = msg.MessageID
 	u := rt.user(msg.From)
 	lang := u.Lang
 	text := strings.TrimSpace(msg.Text)
@@ -1289,6 +1355,13 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 	}
 	if command == "/start" && private && rt.isContactUser(msg.From) {
 		rt.registerManagerChat(chatID, msg.From.Username)
+	}
+	if command == "/start" {
+		// Deep-link payload: /start ref_<code> records the referrer
+		// for a brand-new buyer (see sales_shop.go).
+		if fields := strings.Fields(text); len(fields) > 1 {
+			rt.applyReferralPayload(u, fields[1])
+		}
 	}
 
 	if command == "/rules" {
@@ -1324,7 +1397,7 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 			// is management, not a buyer flow.
 		default:
 			switch command {
-			case "/reply", "/broadcast", "/setprice", "/setcard", "/connectcode", "/setalert", "/setcontact", "/block", "/unblock", "/admin", "/sync", "/backup", "/cancel":
+			case "/reply", "/broadcast", "/setprice", "/setcard", "/connectcode", "/setalert", "/setcontact", "/block", "/unblock", "/admin", "/sync", "/backup", "/cancel", "/shop":
 				// handled below without the buyer rules gate
 			default:
 				if !rt.rulesAccepted(u) {
@@ -1362,6 +1435,20 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		return
 	case "/myorders":
 		rt.showOrders(chatID, lang, userID)
+		return
+	case "/wallet":
+		rt.showWallet(chatID, lang, u)
+		return
+	case "/referral":
+		rt.showReferral(chatID, lang, u)
+		return
+	case "/tickets":
+		rt.showTickets(chatID, lang, u)
+		return
+	case "/shop":
+		if rt.adminOnly(chatID, lang, userID) {
+			rt.admShowShop(chatID, lang)
+		}
 		return
 	case "/mysubs", "/status":
 		rt.showSubscriptions(chatID, lang, userID)
@@ -1443,6 +1530,10 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 	}
 
 	switch u.SessionState {
+	case "awaiting_coupon", "awaiting_gift", "awaiting_topup_amount",
+		"awaiting_topup_receipt", "awaiting_ticket", "awaiting_ticket_reply":
+		rt.shopSessionMessage(chatID, lang, u, msg, text)
+		return
 	case "adm_input":
 		if rt.isAdmin(userID) {
 			body := text
@@ -1562,6 +1653,15 @@ func (rt *salesBotRuntime) orderSummary(lang string, plan service.SalesPlan, ses
 		fmt.Sprintf("📊 %s: %s", sbTr(lang, "volume"), sbQuotaText(plan.TrafficGB, lang)),
 		fmt.Sprintf("💰 %s: <b>%s</b>", sbTr(lang, "price"), sbFormatPrice(plan.Price, lang)),
 	}
+	if discount := rt.sessionDiscount(sess, plan.Price); discount > 0 {
+		lines = append(lines,
+			fmt.Sprintf("🎟 %s <code>%s</code>: −%s",
+				shopText(lang, "کد تخفیف", "Discount code"), sbEsc(sess.CouponCode),
+				sbFormatPrice(discount, lang)),
+			fmt.Sprintf("💰 %s: <b>%s</b>",
+				shopText(lang, "مبلغ قابل پرداخت", "Amount due"),
+				sbFormatPrice(plan.Price-discount, lang)))
+	}
 	if sess.ReceiptText != "" {
 		lines = append(lines, fmt.Sprintf("🧾 %s: %s", sbTr(lang, "receipt"),
 			sbEsc(sbTruncateRunes(sess.ReceiptText, 300))))
@@ -1598,13 +1698,23 @@ func (rt *salesBotRuntime) askConfirm(chatID int64, lang string, u *salesBotUser
 	rt.snapshotSession(u, plan)
 	u.SessionState = "awaiting_confirm"
 	rt.touchSession(u)
-	rt.presentHTML(chatID, rt.orderSummary(lang, plan, u.Session), inlineKeyboard(
-		[]map[string]any{kbButton(sbTr(lang, "confirm_order"), "pay:"+u.Session.Nonce)},
-		[]map[string]any{
-			kbButton(sbTr(lang, "edit"), "editorder"),
-			kbButton(sbTr(lang, "cancel"), "cancel"),
-		},
-	))
+	rows := [][]map[string]any{
+		{kbButton(sbTr(lang, "confirm_order"), "pay:"+u.Session.Nonce)},
+	}
+	if u.Session.CouponCode == "" {
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "🎟 کد تخفیف دارم", "🎟 I have a discount code"), "coupon:enter"),
+		})
+	} else {
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "🎟 حذف کد تخفیف", "🎟 Remove discount code"), "coupon:clear"),
+		})
+	}
+	rows = append(rows, []map[string]any{
+		kbButton(sbTr(lang, "edit"), "editorder"),
+		kbButton(sbTr(lang, "cancel"), "cancel"),
+	})
+	rt.presentHTML(chatID, rt.orderSummary(lang, plan, u.Session), inlineKeyboard(rows...))
 }
 
 // showPayment is the card-to-card screen and nothing else: amount,
@@ -1623,9 +1733,14 @@ func (rt *salesBotRuntime) showPayment(chatID int64, lang string, u *salesBotUse
 	}
 	u.SessionState = "awaiting_receipt"
 	rt.touchSession(u)
+	due := plan.Price - rt.sessionDiscount(u.Session, plan.Price)
 	lines := []string{
 		sbTr(lang, "pay_title"), "",
-		fmt.Sprintf("💰 %s: <b>%s</b>", sbTr(lang, "amount_due"), sbFormatPrice(plan.Price, lang)),
+		fmt.Sprintf("💰 %s: <b>%s</b>", sbTr(lang, "amount_due"), sbFormatPrice(due, lang)),
+	}
+	if due != plan.Price {
+		lines = append(lines, fmt.Sprintf("🎟 %s: −%s",
+			shopText(lang, "تخفیف", "Discount"), sbFormatPrice(plan.Price-due, lang)))
 	}
 	rows := [][]map[string]any{}
 	if card := strings.TrimSpace(rt.cfg.CardNumber); card != "" {
@@ -1658,7 +1773,12 @@ func (rt *salesBotRuntime) showSupport(chatID int64, lang string, u *salesBotUse
 	rt.touchSession(u)
 	text := sbTr(lang, "support_title") + "\n" + sbEsc(rt.supportText(lang)) +
 		"\n\n" + sbTr(lang, "support_ask")
-	rt.presentHTML(chatID, text, inlineKeyboard(sbBackCancelRow(lang, "menu:main")))
+	rt.presentHTML(chatID, text, inlineKeyboard(
+		[]map[string]any{
+			kbButton(shopText(lang, "🎫 تیکت جدید", "🎫 New ticket"), "ticket:new"),
+			kbButton(sbTr(lang, "menu_tickets"), "menu:tickets"),
+		},
+		sbBackCancelRow(lang, "menu:main")))
 }
 
 // trialTerms is the one place trial profile/days/quota are resolved, so
@@ -1745,6 +1865,8 @@ func sbOrderStatusIcon(status string) string {
 		return "❌"
 	case "provisioning":
 		return "🔄"
+	case "awaiting_payment":
+		return "🌐"
 	}
 	return "⏳"
 }
@@ -1831,6 +1953,16 @@ func (rt *salesBotRuntime) showOrders(chatID int64, lang string, userID int64) {
 	lines := []string{sbTr(lang, "your_orders"), ""}
 	rows := [][]map[string]any{}
 	for _, o := range orders {
+		if o.Kind == "topup" {
+			lines = append(lines,
+				fmt.Sprintf("%s 👛 <b>%s</b>", sbOrderStatusIcon(o.Status),
+					shopText(lang, "شارژ کیف پول", "Wallet top-up")),
+				fmt.Sprintf("💰 %s · %s", sbFormatPrice(o.Price, lang),
+					sbTr(lang, "status_"+o.Status)),
+				fmt.Sprintf("%s: <code>%s</code>", sbTr(lang, "order_code"),
+					sbOrderCode(o.ID)), "")
+			continue
+		}
 		lines = append(lines,
 			fmt.Sprintf("%s %s <b>%s</b> · %s · %s", sbOrderStatusIcon(o.Status),
 				sbProfileIcon(o.Profile), sbEsc(sbProfileLabel(o.Profile, lang)),
@@ -2041,6 +2173,9 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 	if !rt.rulesAccepted(u) {
 		rt.answerCallback(cb.ID, sbTr(lang, "must_accept"))
 		rt.showRules(chatID, lang)
+		return
+	}
+	if rt.shopCallback(chatID, lang, u, cb, data) {
 		return
 	}
 
@@ -2281,6 +2416,13 @@ func (rt *salesBotRuntime) payOrder(chatID int64, lang string, u *salesBotUser, 
 		rt.createOrder(chatID, lang, u)
 		return
 	}
+	// Shop layer: a zero due (100% code) provisions at once; when the
+	// wallet can cover it or online payment is configured, the buyer
+	// picks how to pay. Card-only shops keep the original screen.
+	if rt.payChoiceNeeded(u, plan) {
+		rt.showPayChoice(chatID, lang, u, plan)
+		return
+	}
 	rt.showPayment(chatID, lang, u, plan)
 }
 
@@ -2372,10 +2514,14 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 	if kind != "renewal" {
 		kind = "new"
 	}
+	discount := rt.sessionDiscount(sess, plan.Price)
 	order := &salesBotOrder{
 		ID: sbRandomHex(12), Kind: kind, TelegramUserID: u.ID, Username: u.Username,
 		PlanID: plan.ID, Profile: plan.ProfilePlan,
-		Price: plan.Price, Days: plan.Days, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
+		Price: plan.Price - discount, ListPrice: plan.Price,
+		DiscountCode: sess.CouponCode, DiscountAmount: discount,
+		PayMethod: "card",
+		Days:      plan.Days, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
 		ReceiptText:   sess.ReceiptText,
 		ReceiptFileID: sess.ReceiptFileID, ReceiptKind: sess.ReceiptKind,
 		Status: "pending", PanelClientID: sess.PanelClientID,
@@ -2383,6 +2529,7 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 		CreatedAt: rt.now, UpdatedAt: rt.now,
 	}
 	rt.state.Orders[order.ID] = order
+	rt.countCouponUse(order)
 	u.clearSession()
 	rt.saveState()
 	rt.notifyAdminOrder(order)
@@ -2400,6 +2547,9 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
 	if order.Kind == "renewal" {
 		title = "🧾 <b>سفارش تمدید اشتراک</b>"
 	}
+	if order.Kind == "topup" {
+		title = "👛 <b>درخواست شارژ کیف پول</b>"
+	}
 	lines := []string{
 		title, "",
 		"کد سفارش: <code>" + sbOrderCode(order.ID) + "</code>",
@@ -2408,6 +2558,14 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
 			sbEsc(sbProfileLabel(order.Profile, "fa")),
 			sbDaysText(order.Days, "fa"), sbQuotaText(order.QuotaGB, "fa")),
 		"💰 مبلغ: <b>" + sbFormatPrice(order.Price, "fa") + "</b>",
+	}
+	if order.DiscountAmount > 0 {
+		lines = append(lines, fmt.Sprintf("🎟 کد تخفیف %s: −%s (قیمت اصلی %s)",
+			sbEsc(order.DiscountCode), sbFormatPrice(order.DiscountAmount, "fa"),
+			sbFormatPrice(order.ListPrice, "fa")))
+	}
+	if order.PayMethod != "" && order.PayMethod != "card" {
+		lines = append(lines, "💳 پرداخت: "+sbEsc(order.PayMethod))
 	}
 	rows := [][]map[string]any{}
 	if order.ReceiptFileID != "" {
@@ -2520,7 +2678,8 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		notify("ℹ️ این سفارش در حال ساخت است؛ برای تکمیل، دوباره «تأیید» را بزنید.")
 		return
 	}
-	if order.Status != "pending" && order.Status != "provisioning" {
+	if order.Status != "pending" && order.Status != "provisioning" &&
+		order.Status != "awaiting_payment" {
 		notify("ℹ️ این سفارش قبلاً بررسی شده است.")
 		return
 	}
@@ -2532,6 +2691,8 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 			order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
 			order.DecidedAt = rt.now
 			order.UpdatedAt = rt.now
+			rt.releaseCouponUse(order)
+			rt.refundPaidOrder(order)
 			rt.saveState()
 			buyerLang := rt.langOf(order.TelegramUserID)
 			rt.sendOrderRejected(order, buyerLang)
@@ -2563,9 +2724,36 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
 		order.DecidedAt = rt.now
 		order.UpdatedAt = rt.now
+		rt.releaseCouponUse(order)
+		refunded := rt.refundPaidOrder(order)
 		rt.saveState()
 		rt.sendOrderRejected(order, buyerLang)
-		notify("❌ سفارش رد شد.")
+		if refunded > 0 {
+			notify("❌ سفارش رد شد و مبلغ پرداختی به کیف پول خریدار برگشت.")
+		} else {
+			notify("❌ سفارش رد شد.")
+		}
+		return
+	}
+	if order.Status == "awaiting_payment" {
+		// Manual settlement of an online order the admin verified
+		// themselves (callback/verify could not complete).
+		order.Paid = true
+		order.PaidAt = rt.now
+	}
+	if order.Kind == "topup" {
+		// Wallet charge: approval credits the wallet, nothing is
+		// provisioned. The credit and the status flip save together.
+		order.Status = "approved"
+		order.Paid = true
+		order.PaidAt = rt.now
+		order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
+		order.DecidedAt = rt.now
+		order.UpdatedAt = rt.now
+		rt.walletMove(order.TelegramUserID, order.Price, "topup_card", order.ID)
+		rt.saveState()
+		rt.notifyWalletCredited(order)
+		notify("✅ کیف پول خریدار شارژ شد.")
 		return
 	}
 	// Claim first (durable) so a double-tap or a crash mid-provision
@@ -2600,6 +2788,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 	sub.PlanID = order.PlanID
 	sub.ExpiresAt = expiry
 	sub.UpdatedAt = rt.now
+	rt.applyReferralCommission(order)
 	rt.saveState()
 
 	readyKey := "sub_ready"
@@ -3134,7 +3323,7 @@ type admCounts struct {
 func (rt *salesBotRuntime) admCounts() admCounts {
 	var c admCounts
 	for _, o := range rt.state.Orders {
-		if o.Status == "pending" || o.Status == "provisioning" {
+		if o.Status == "pending" || o.Status == "provisioning" || o.Status == "awaiting_payment" {
 			c.pendingOrders++
 		}
 	}
@@ -3216,6 +3405,12 @@ func (rt *salesBotRuntime) showAdmin(chatID int64, lang string, userID int64) {
 			kbButton(admText(lang, "📣 پیام همگانی", "📣 Broadcast"), "adm:broadcast"),
 		},
 		[]map[string]any{
+			kbButton(admText(lang, "👛 فروشگاه و پرداخت", "👛 Shop & payments"), "adm:shop"),
+			kbButton(admText(lang,
+				fmt.Sprintf("🎫 تیکت‌ها (%d)", rt.openTicketCount()),
+				fmt.Sprintf("🎫 Tickets (%d)", rt.openTicketCount())), "adm:tickets"),
+		},
+		[]map[string]any{
 			kbButton(admText(lang, "💾 بکاپ", "💾 Backup"), "adm:backup"),
 			kbButton(admText(lang, "⚙️ تنظیمات", "⚙️ Settings"), "adm:settings"),
 		},
@@ -3228,7 +3423,7 @@ func (rt *salesBotRuntime) showAdmin(chatID int64, lang string, userID int64) {
 func (rt *salesBotRuntime) admShowPending(chatID int64, lang string) {
 	var pending []*salesBotOrder
 	for _, o := range rt.state.Orders {
-		if o.Status == "pending" || o.Status == "provisioning" {
+		if o.Status == "pending" || o.Status == "provisioning" || o.Status == "awaiting_payment" {
 			pending = append(pending, o)
 		}
 	}
@@ -3250,6 +3445,9 @@ func (rt *salesBotRuntime) admShowPending(chatID int64, lang string) {
 		kind := ""
 		if o.Kind == "renewal" {
 			kind = admText(lang, " (تمدید)", " (renewal)")
+		}
+		if o.Kind == "topup" {
+			kind = admText(lang, " (شارژ کیف پول)", " (wallet top-up)")
 		}
 		card := fmt.Sprintf("%d) %s <b>%s</b>%s · %s\n   %s: <code>%s</code>\n   👤 %s · ⏳ %s · 📊 %s",
 			i+1, sbProfileIcon(o.Profile), sbEsc(sbProfileLabel(o.Profile, lang)),
@@ -3604,6 +3802,9 @@ func (rt *salesBotRuntime) admShowSettings(chatID int64, lang, note string) {
 
 func (rt *salesBotRuntime) adminAction(chatID int64, lang string, userID int64, data string) {
 	u := rt.state.Users[strconv.FormatInt(userID, 10)]
+	if rt.shopAdminAction(chatID, lang, u, data) {
+		return
+	}
 	switch {
 	case data == "adm:home" || data == "adm:dashboard":
 		rt.showAdmin(chatID, lang, userID)
@@ -3884,6 +4085,9 @@ func (rt *salesBotRuntime) handleAdminInput(chatID int64, lang string, u *salesB
 		u.clearSession()
 		rt.admShowSettings(chatID, lang, note)
 	default:
+		if rt.shopAdminInput(chatID, lang, u, kind, target, body, retry) {
+			return
+		}
 		u.clearSession()
 		rt.showAdmin(chatID, lang, u.ID)
 	}

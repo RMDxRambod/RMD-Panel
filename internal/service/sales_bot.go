@@ -239,7 +239,7 @@ const DefaultRulesFA = "📜 <b>قوانین استفاده</b>\n\n" +
 	"۱) این اشتراک فقط برای استفادهٔ مجاز و مطابق قوانین کشور محل استفادهٔ شماست؛ مسئولیت نحوهٔ استفاده با خریدار است.\n" +
 	"۲) لینک اشتراک شخصی است؛ آن را با هیچ‌کس به اشتراک نگذارید. اشتراک روی یک آی‌پی فعال می‌شود و ثبت آی‌پی از داخل لینک انجام می‌شود.\n" +
 	"۳) پلن، مدت و حجم همان است که هنگام خرید انتخاب شده است. بعد از اتمام حجم یا انقضا، سرویس تا تمدید قطع می‌شود.\n" +
-	"۴) پرداخت فقط کارت‌به‌کارت و با تأیید فروشنده است؛ تا تأیید پرداخت اشتراکی ساخته یا تمدید نمی‌شود. رسید جعلی یا پرداخت برگشتی باعث قطع اشتراک می‌شود.\n" +
+	"۴) پرداخت با روش‌های فعال فروشنده است؛ کارت‌به‌کارت با تأیید فروشنده و پرداخت آنلاین پس از تأیید پرداخت آنلاین، و تا تأیید پرداخت اشتراکی ساخته یا تمدید نمی‌شود. رسید جعلی یا پرداخت برگشتی باعث قطع اشتراک می‌شود.\n" +
 	"۵) برای خرید هیچ نام یا شماره تماسی گرفته نمی‌شود؛ فقط سفارش و رسید پرداخت برای صدور و پشتیبانی نگه داشته می‌شود.\n" +
 	"۶) پشتیبانی از همین ربات است. در صورت سوءاستفاده یا اشتراک‌گذاری لینک، اشتراک قطع می‌شود.\n\n" +
 	"با زدن دکمهٔ زیر این قوانین را می‌پذیرید."
@@ -248,7 +248,7 @@ const DefaultRulesEN = "📜 <b>Terms of use</b>\n\n" +
 	"1) This subscription is for lawful use only, under the laws that apply where you use it. Buying it does not make any unlawful activity lawful; how you use it is entirely your responsibility.\n" +
 	"2) Your subscription link is personal; never share it. The subscription binds to one IP, registered from inside the link.\n" +
 	"3) Plan, duration and volume are exactly what was selected at purchase. When volume runs out or it expires, service stops until renewal.\n" +
-	"4) Payment is card-to-card only, confirmed by the seller; nothing is created or renewed before payment is confirmed. Fake receipts or chargebacks void the subscription.\n" +
+	"4) Payment uses the seller-enabled methods; card-to-card needs seller confirmation and online payment needs payment confirmation, and nothing is created or renewed before payment is confirmed. Fake receipts or chargebacks void the subscription.\n" +
 	"5) Buying asks for no name or phone number; only your order and payment receipt are kept, for issuing and support.\n" +
 	"6) Support is through this bot. Abuse or link sharing cuts the subscription.\n\n" +
 	"Tap the button below to accept these rules."

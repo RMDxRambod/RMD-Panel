@@ -190,16 +190,30 @@ func validateLogoImage(data []byte) (string, error) {
 // (e.g. a build without web/ui), so the panel never shows a broken image.
 const fallbackBrandSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="RMD PANEL"><rect x="4" y="4" width="120" height="120" rx="28" fill="#050810" stroke="#22d3ee" stroke-opacity=".55" stroke-width="2"/><path d="M49 88 V42 H68 L79 53.5 L68 65 H49 M64 65 L81 88" fill="none" stroke="#22d3ee" stroke-width="8.5" stroke-linecap="square"/></svg>`
 
-// handleBrandLogo serves web/ui/rmd-panel.svg (embedded via SetUIFS) with an
-// inline R fallback. Public: it is the product mark on the login page.
+// handleBrandLogo serves web/ui/rmd-panel.svg (the wide wordmark, embedded
+// via SetUIFS) with an inline R fallback. Public: it is the product mark on
+// the login page.
 func (ws *WebServer) handleBrandLogo(w http.ResponseWriter, r *http.Request) {
+	ws.serveBrandSVG(w, r, "rmd-panel.svg")
+}
+
+// handleBrandMark serves web/ui/rmd-panel-mark.svg — the square mark
+// (assets/brand/rmd-panel-mark.svg) used as the favicon and the clear
+// square logo on the login page, sidebar, drawer and classic panel, where
+// the wide wordmark would be squeezed illegible. Public for the same
+// reason as the wordmark; /favicon.svg is an alias for it.
+func (ws *WebServer) handleBrandMark(w http.ResponseWriter, r *http.Request) {
+	ws.serveBrandSVG(w, r, "rmd-panel-mark.svg")
+}
+
+func (ws *WebServer) serveBrandSVG(w http.ResponseWriter, r *http.Request, name string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
 		return
 	}
 	body := []byte(fallbackBrandSVG)
 	if ws.ui != nil && ws.ui.fsys != nil {
-		if raw, err := fs.ReadFile(ws.ui.fsys, "rmd-panel.svg"); err == nil && len(raw) > 0 {
+		if raw, err := fs.ReadFile(ws.ui.fsys, name); err == nil && len(raw) > 0 {
 			body = raw
 		}
 	}
@@ -310,7 +324,7 @@ type salesBotOrderView struct {
 }
 
 const salesBotGuideFA = "ربات فروش داخل خود پنل است و نصب یا کرون جدا لازم ندارد: توکن BotFather را همین‌جا وارد و ربات را فعال کنید و مدیر تلگرام را با دکمهٔ اتصال و کد یک‌بارمصرف وصل کنید (آیدی عددی لازم نیست)؛ پنل خودش webhook تلگرام را روی دامنهٔ HTTPS پنل/اشتراک وصل می‌کند (مسیر /telegram/sales-bot/webhook) و یادآوری‌های انقضا را داخلی می‌فرستد. " +
-	"پلن‌ها و قیمت‌ها از همین صفحه یا با دستور مدیر /setprice در ربات تنظیم می‌شوند و در یک رکورد همگام می‌مانند؛ پرداخت فقط کارت‌به‌کارت + ارسال رسید + تأیید مدیر است و خرید هیچ نام یا شماره تماسی نمی‌گیرد و اشتراک فقط بعد از تأیید ساخته/تمدید می‌شود. " +
+	"پلن‌ها و قیمت‌ها از همین صفحه یا با دستور مدیر /setprice در ربات تنظیم می‌شوند و در یک رکورد همگام می‌مانند؛ پرداخت کارت‌به‌کارت با رسید و تأیید مدیر، کیف پول یا پرداخت آنلاین فعال است و خرید هیچ نام یا شماره تماسی نمی‌گیرد و اشتراک فقط بعد از تأیید ساخته/تمدید می‌شود. " +
 	"خاموش‌کردن ربات یا پاک‌کردن توکن، webhook را از تلگرام حذف می‌کند و «تست اتصال» اتصال را ترمیم می‌کند. توکن ربات و راز webhook هرگز در پاسخ API برنمی‌گردند. " +
 	"API فروش (/api/v1/sales-bot/…) برای یکپارچه‌سازی خارجی همچنان در دسترس است ولی برای خود ربات لازم نیست."
 

@@ -1,0 +1,277 @@
+package web
+
+// The mini app page: one self-contained dark page (no external
+// assets besides Telegram's own script). All data and every money
+// action go through the initData-authenticated API on this same
+// path; the page itself is inert without a valid Telegram session.
+const miniAppHTML = `<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>فروشگاه</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#0b0b0f;--card:#16161e;--line:#262633;--text:#f2f2f5;--muted:#9a9aad;--accent:#7c5cff;--ok:#2ecc71;--bad:#ff5c5c}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Tahoma,system-ui,sans-serif;padding:14px 14px 84px}
+h1{font-size:19px;margin:4px 0 2px}.muted{color:var(--muted);font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
+.plan{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer}
+.plan.sel{border-color:var(--accent)}
+button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:11px 14px;font-size:15px;cursor:pointer;width:100%;margin:6px 0}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+button:disabled{opacity:.45}
+input,textarea,select{width:100%;background:#0f0f16;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:11px;margin:6px 0;font-size:15px}
+.row{display:flex;gap:8px}.row>*{flex:1}
+.tabs{position:fixed;bottom:0;right:0;left:0;background:#101018;border-top:1px solid var(--line);display:flex;padding:8px env(safe-area-inset-bottom)}
+.tabs button{background:transparent;color:var(--muted);margin:0;border-radius:8px}
+.tabs button.on{color:#fff;background:#1e1e2a}
+#msg{white-space:pre-wrap;font-size:14px;margin:10px 0}
+.big{font-size:22px;font-weight:bold}
+code{direction:ltr;unicode-bidi:embed;word-break:break-all}
+.hide{display:none}
+</style>
+</head>
+<body>
+<h1 id="brand">فروشگاه</h1>
+<div class="muted" id="balanceLine"></div>
+<div id="msg"></div>
+
+<section id="rulesBox" class="card hide">
+  <div id="rulesText" style="white-space:pre-wrap"></div>
+  <button id="acceptRules">✅ قوانین را می‌پذیرم</button>
+</section>
+
+<main id="app" class="hide">
+  <section id="tab-buy">
+    <div id="plans"></div>
+    <div class="card">
+      <input id="coupon" placeholder="🎟 کد تخفیف (اختیاری)">
+      <div class="row">
+        <button class="ghost" id="couponCheck">بررسی کد</button>
+      </div>
+      <div id="dueLine" class="muted"></div>
+      <div id="payButtons"></div>
+      <div id="cardBox" class="hide">
+        <div class="muted">شماره کارت:</div>
+        <code id="cardNumber"></code>
+        <div class="muted" id="cardHolder"></div>
+        <textarea id="receipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
+        <button id="cardPay">ثبت سفارش با رسید</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-wallet" class="hide">
+    <div class="card">
+      <div class="muted">موجودی کیف پول</div>
+      <div class="big" id="balance"></div>
+    </div>
+    <div class="card">
+      <div><b>➕ شارژ کیف پول</b></div>
+      <input id="topupAmount" inputmode="numeric" placeholder="مبلغ به تومان">
+      <div id="topupButtons"></div>
+      <div id="topupCardBox" class="hide">
+        <div class="muted">شماره کارت:</div>
+        <code id="topupCardNumber"></code>
+        <textarea id="topupReceipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
+        <button id="topupCardPay">ثبت شارژ با رسید</button>
+      </div>
+    </div>
+    <div class="card">
+      <div><b>🎁 کد هدیه</b></div>
+      <input id="giftCode" placeholder="کد هدیه">
+      <button id="giftRedeem">اعمال کد هدیه</button>
+    </div>
+    <div class="card">
+      <div><b>👥 زیرمجموعه‌گیری</b></div>
+      <div class="muted" id="referralInfo"></div>
+      <code id="referralLink"></code>
+      <button class="ghost" id="copyReferral">📋 کپی لینک دعوت</button>
+    </div>
+    <div class="card"><div><b>تراکنش‌ها</b></div><div id="txns" class="muted"></div></div>
+  </section>
+
+  <section id="tab-subs" class="hide">
+    <div id="subs"></div>
+    <div class="card"><div><b>سفارش‌ها</b></div><div id="orders" class="muted"></div></div>
+  </section>
+
+  <section id="tab-tickets" class="hide">
+    <div class="card">
+      <div><b>🎫 تیکت جدید</b></div>
+      <textarea id="ticketText" rows="3" placeholder="مشکل یا سؤال‌تان را بنویسید"></textarea>
+      <button id="ticketCreate">ارسال تیکت</button>
+    </div>
+    <div id="tickets"></div>
+  </section>
+</main>
+
+<nav class="tabs" id="tabs">
+  <button data-tab="buy" class="on">🛒 خرید</button>
+  <button data-tab="wallet">👛 کیف پول</button>
+  <button data-tab="subs">📦 اشتراک‌ها</button>
+  <button data-tab="tickets">🎫 تیکت</button>
+</nav>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+const initData = tg ? tg.initData : "";
+let S = null, selectedPlan = null, renewClient = "";
+
+const $ = id => document.getElementById(id);
+const fmt = n => (n||0).toLocaleString("fa-IR") + " تومان";
+function msg(t, ok){ const m=$("msg"); m.textContent=t||""; m.style.color=ok?"var(--ok)":"var(--bad)"; }
+
+async function api(action, extra){
+  const r = await fetch(location.pathname + "?app=api", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify(Object.assign({init_data:initData, action:action}, extra||{}))
+  });
+  return r.json();
+}
+
+function payButtonsHTML(prefix){
+  let h = "";
+  if (S.wallet_enabled) h += '<button data-pay="'+prefix+':wallet">👛 پرداخت با کیف پول ('+fmt(S.balance)+')</button>';
+  (S.online||[]).forEach(g=>{ h += '<button data-pay="'+prefix+':online:'+g.id+'">🌐 '+g.label+'</button>'; });
+  if (S.card_number) h += '<button class="ghost" data-pay="'+prefix+':card">💳 کارت‌به‌کارت</button>';
+  return h;
+}
+
+function render(){
+  if (!S) return;
+  $("brand").textContent = S.brand || "فروشگاه";
+  $("balanceLine").textContent = "موجودی کیف پول: " + fmt(S.balance);
+  $("balance").textContent = fmt(S.balance);
+  const rules = !S.rules_accepted;
+  $("rulesBox").classList.toggle("hide", !rules);
+  $("app").classList.toggle("hide", rules);
+  if (rules){ $("rulesText").textContent = (S.rules_fa||"").replace(/<[^>]+>/g,""); return; }
+
+  $("plans").innerHTML = (S.plans||[]).map(p =>
+    '<div class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+p.id+'">' +
+    "<div><b>"+p.label+"</b><div class='muted'>"+(p.days?p.days+" روز":"مادام‌العمر")+" · "+
+    (p.traffic_gb?p.traffic_gb+" گیگ":"نامحدود")+"</div></div><b>"+fmt(p.price)+"</b></div>").join("")
+    || '<div class="card muted">پلنی برای فروش فعال نیست.</div>';
+  document.querySelectorAll("[data-plan]").forEach(el=>el.onclick=()=>{
+    selectedPlan = el.dataset.plan; renewClient=""; $("dueLine").textContent=""; render();
+  });
+  $("payButtons").innerHTML = payButtonsHTML("buy");
+  $("topupButtons").innerHTML = payButtonsHTML("topup");
+  bindPay();
+  $("cardNumber").textContent = S.card_number||"";
+  $("topupCardNumber").textContent = S.card_number||"";
+  $("cardHolder").textContent = S.card_holder ? "به نام: "+S.card_holder : "";
+  const ref = S.referral||{};
+  $("referralInfo").textContent = (ref.percent? "پورسانت هر خرید زیرمجموعه: "+ref.percent+"٪ · ":"") +
+    "زیرمجموعه: "+(ref.invited||0)+" · پورسانت گرفته‌شده: "+fmt(ref.earned);
+  $("referralLink").textContent = ref.link||"";
+  $("txns").innerHTML = (S.txns||[]).map(t=>
+    "<div>"+t.label+": "+(t.delta>=0?"+":"−")+fmt(Math.abs(t.delta))+"</div>").join("") || "تراکنشی نیست.";
+  $("subs").innerHTML = (S.subs||[]).map(s=>{
+    const exp = s.expires_at ? new Date(s.expires_at*1000).toLocaleDateString("fa-IR") : "—";
+    return '<div class="card"><b>اشتراک</b><div class="muted">انقضا: '+exp+" · مصرف: "+
+      s.used_gb.toFixed(2)+" / "+(s.limit_gb||"∞")+" گیگ</div>"+
+      (s.link? "<code>"+s.link+"</code>":"")+
+      '<button class="ghost" data-renew="'+s.client_id+'">♻️ تمدید</button></div>';
+  }).join("") || '<div class="card muted">اشتراکی ندارید.</div>';
+  document.querySelectorAll("[data-renew]").forEach(el=>el.onclick=()=>{
+    renewClient = el.dataset.renew; switchTab("buy");
+    msg("پلن تمدید را انتخاب و پرداخت کنید.", true);
+  });
+  $("orders").innerHTML = (S.orders||[]).map(o=>
+    "<div>"+o.code+" · "+fmt(o.price)+" · "+o.status+"</div>").join("") || "سفارشی نیست.";
+  $("tickets").innerHTML = (S.tickets||[]).map(t=>
+    '<div class="card"><b>تیکت #'+t.id+"</b> <span class='muted'>"+t.status+"</span>"+
+    t.messages.map(m=>"<div><b>"+(m.from==="admin"?"پشتیبانی":"شما")+":</b> "+m.text+"</div>").join("")+
+    (t.status!=="closed" ? '<div class="row"><input id="reply-'+t.id+'" placeholder="پاسخ"><button data-reply="'+t.id+'">ارسال</button></div>' : "")+
+    "</div>").join("");
+  document.querySelectorAll("[data-reply]").forEach(el=>el.onclick=async()=>{
+    const id = el.dataset.reply, text = $("reply-"+id).value.trim();
+    if (!text) return;
+    const r = await api("ticket_reply", {ticket_id:+id, text:text});
+    if (r.ok){ S=r.state; render(); msg("پاسخ ارسال شد.", true);} else msg(r.message||"خطا");
+  });
+}
+
+function bindPay(){
+  document.querySelectorAll("[data-pay]").forEach(el=>el.onclick=async()=>{
+    const parts = el.dataset.pay.split(":");
+    const scope = parts[0], method = parts[1], gw = parts[2]||"";
+    if (method==="card"){
+      $(scope==="buy"?"cardBox":"topupCardBox").classList.remove("hide");
+      return;
+    }
+    await doPay(scope, method, gw, "");
+  });
+}
+
+async function doPay(scope, method, gw, receipt){
+  msg("");
+  let r;
+  if (scope==="buy"){
+    if (!selectedPlan){ msg("اول یک پلن انتخاب کنید."); return; }
+    r = await api(renewClient?"renew":"buy", {
+      plan_id:selectedPlan, client_id:renewClient,
+      coupon_code:$("coupon").value.trim(),
+      pay_method:method, online_id:gw, receipt:receipt});
+  } else {
+    const amount = parseInt(($("topupAmount").value||"").replace(/[^0-9]/g,""),10)||0;
+    r = await api("topup", {amount:amount, pay_method:method, online_id:gw, receipt:receipt});
+  }
+  if (!r.ok){ msg(r.message||"پرداخت انجام نشد."); return; }
+  if (r.pay_url){
+    msg("در حال انتقال به صفحهٔ پرداخت…", true);
+    if (tg && tg.openLink) tg.openLink(r.pay_url); else location.href = r.pay_url;
+    return;
+  }
+  if (r.state) S = r.state;
+  renewClient = "";
+  render();
+  msg(r.message || "✅ انجام شد. جزئیات در ربات ارسال شد.", true);
+}
+
+function switchTab(name){
+  ["buy","wallet","subs","tickets"].forEach(t=>$("tab-"+t).classList.toggle("hide", t!==name));
+  document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on", b.dataset.tab===name));
+}
+document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+
+$("acceptRules").onclick = async()=>{ const r=await api("accept_rules"); if(r.ok){S=r.state;render();} };
+$("couponCheck").onclick = async()=>{
+  if (!selectedPlan){ msg("اول یک پلن انتخاب کنید."); return; }
+  const r = await api("coupon_check", {plan_id:selectedPlan, coupon_code:$("coupon").value.trim()});
+  if (r.ok){ $("dueLine").textContent="تخفیف: "+fmt(r.discount)+" · قابل پرداخت: "+fmt(r.due); msg("کد تخفیف معتبر است.", true); }
+  else msg(r.message||"کد معتبر نیست.");
+};
+$("cardPay").onclick = ()=>doPay("buy","card","",$("receipt").value.trim());
+$("topupCardPay").onclick = ()=>doPay("topup","card","",$("topupReceipt").value.trim());
+$("giftRedeem").onclick = async()=>{
+  const r = await api("gift", {coupon_code:$("giftCode").value.trim()});
+  if (r.ok){ S=r.state; render(); msg("🎁 "+fmt(r.amount)+" به کیف پول اضافه شد.", true); }
+  else msg(r.message||"کد معتبر نیست.");
+};
+$("copyReferral").onclick = ()=>{
+  const link = (S.referral||{}).link||"";
+  if (navigator.clipboard) navigator.clipboard.writeText(link);
+  msg("لینک دعوت کپی شد.", true);
+};
+$("ticketCreate").onclick = async()=>{
+  const text = $("ticketText").value.trim();
+  if (!text){ msg("متن تیکت را بنویسید."); return; }
+  const r = await api("ticket_create", {text:text});
+  if (r.ok){ S=r.state; $("ticketText").value=""; render(); msg("🎫 تیکت #"+r.ticket_id+" ثبت شد.", true); }
+  else msg(r.message||"خطا");
+};
+
+(async()=>{
+  if (!initData){ msg("این صفحه را از داخل ربات تلگرام باز کنید."); return; }
+  const r = await api("me");
+  if (r.ok){ S=r.state; render(); }
+  else msg(r.message_fa || "ورود ممکن نشد؛ صفحه را از داخل ربات باز کنید.");
+})();
+</script>
+</body>
+</html>`

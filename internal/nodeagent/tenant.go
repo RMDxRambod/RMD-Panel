@@ -313,7 +313,7 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 			TrafficLimitGB:    rc.TrafficLimitGB,
 			MaxClients:        rc.MaxClients,
 			Enabled:           rc.IsEnabled(),
-			CustomPolicies:    t.matcher.FilterClientPoliciesForPlan(rc.ProfilePlan, rc.CustomPolicies),
+			CustomPolicies:    withDownloads(t.matcher.FilterClientPoliciesForPlan(rc.ProfilePlan, rc.CustomPolicies), rc.downloadsOpen()),
 			ProfilePlan:       rc.ProfilePlan,
 			TrafficResetCycle: rc.TrafficResetCycle,
 			Note:              rc.Note,

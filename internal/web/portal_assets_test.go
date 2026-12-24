@@ -51,8 +51,7 @@ var (
 	idAttrRe     = regexp.MustCompile(`\sid="([^"]*)"`)
 	ariaRefRe    = regexp.MustCompile(`\saria-(?:controls|labelledby)="([^"]*)"`)
 	styleOpenRe  = regexp.MustCompile(`<style(\s[^>]*)?>`)
-	dataTabRe    = regexp.MustCompile(`\sdata-tab="([^"]*)"`)
-	dataPanelRe  = regexp.MustCompile(`\sdata-panel="([^"]*)"`)
+	dataGuideRe  = regexp.MustCompile(`\sdata-guide="([^"]*)"`)
 	tailwindRefs = []string{"tailwind", "fonts.googleapis.com", "fonts.gstatic.com", "cdn.jsdelivr.net", "unpkg.com"}
 )
 
@@ -156,7 +155,7 @@ func TestPortalTemplatesNeedNoCSPRelaxation(t *testing.T) {
 		t.Error("portalErrorHTML carries a <script> tag; the error page needs no JavaScript")
 	}
 	if !strings.Contains(portalPageHTML, `<script src="/js/portal.js"></script>`) {
-		t.Error("portalPageHTML does not load /js/portal.js — the copy buttons, the tabs, " +
+		t.Error("portalPageHTML does not load /js/portal.js — the copy buttons, " +
 			"the countdown and the sync button are all inert without it")
 	}
 }
@@ -174,7 +173,7 @@ func TestPortalAssetsAreEmbeddedAndWired(t *testing.T) {
 	}
 
 	js := readAsset(t, "js/portal.js")
-	for _, hook := range []string{"[data-copy]", "[data-tab]", "[data-reg]", "[data-expires]"} {
+	for _, hook := range []string{"[data-copy]", "[data-reg]", "[data-expires]"} {
 		if !strings.Contains(js, hook) {
 			t.Errorf("js/portal.js handles no %s, so the markup that declares it does nothing", hook)
 		}
@@ -295,18 +294,26 @@ func TestPortalMarkupWiringMatchesTheScript(t *testing.T) {
 		t.Error(`no id="register-secret" — the register card has no secret field`)
 	}
 
-	// Two lists that have to name the same keys in the same order: the order is what the
-	// arrow keys walk, and a tab whose key names no panel switches to nothing.
-	tabs, panels := values(dataTabRe, page), values(dataPanelRe, page)
-	if !slices.Equal(tabs, panels) {
-		t.Errorf("data-tab keys %v do not match data-panel keys %v in order", tabs, panels)
+	// The device tutorials are an accordion inside the subscription page
+	// (no separate tutorial page): one native <details> per device, in a
+	// fixed order, first one open, no tablist left behind. Native details
+	// is what makes it work with no script and in every portal theme.
+	guides := values(dataGuideRe, page)
+	wantGuides := []string{"ps5", "xbox", "switch", "windows", "apple", "android", "router", "help"}
+	if !slices.Equal(guides, wantGuides) {
+		t.Errorf("data-guide keys %v, want %v", guides, wantGuides)
 	}
-	if len(tabs) == 0 {
-		t.Error("no data-tab keys at all — the device guide has no tabs")
+	if got := strings.Count(page, `<details class="guide-item"`); got != len(wantGuides) {
+		t.Errorf("%d guide <details>, want %d", got, len(wantGuides))
+	}
+	if got := strings.Count(page, `<details class="guide-item" data-guide="ps5" open>`); got != 1 {
+		t.Error("the first guide item is not the one open on first paint")
+	}
+	if strings.Contains(page, `role="tablist"`) || strings.Contains(page, "data-tab=") {
+		t.Error("the old device-guide tablist is still in the page")
 	}
 
-	// aria-controls and aria-labelledby are what pair a tab with its panel for a screen
-	// reader. A dangling reference is announced as nothing at all.
+	// aria references still have to resolve to real ids.
 	ids := map[string]bool{}
 	for _, id := range values(idAttrRe, page) {
 		ids[id] = true
@@ -315,32 +322,5 @@ func TestPortalMarkupWiringMatchesTheScript(t *testing.T) {
 		if !ids[ref] {
 			t.Errorf("aria reference to id %q, which no element in portalPageHTML has", ref)
 		}
-	}
-
-	// First paint, before any script runs: one tab selected, one panel visible, one tab
-	// in the tab order. Two visible panels is not a subtle bug — the guide shows two
-	// devices' instructions stacked — but it only appears if someone opens the page.
-	activeTabs, visiblePanels := 0, 0
-	for _, v := range values(classAttrRe, page) {
-		tokens := strings.Fields(v)
-		if slices.Contains(tokens, "tab") && slices.Contains(tokens, "is-active") {
-			activeTabs++
-		}
-		if slices.Contains(tokens, "panel") && !slices.Contains(tokens, "is-hidden") {
-			visiblePanels++
-		}
-	}
-	if activeTabs != 1 {
-		t.Errorf("%d tabs carry .is-active, want exactly 1", activeTabs)
-	}
-	if visiblePanels != 1 {
-		t.Errorf("%d panels are visible on first paint, want exactly 1", visiblePanels)
-	}
-	if got := strings.Count(page, `aria-selected="true"`); got != 1 {
-		t.Errorf(`%d elements have aria-selected="true", want exactly 1`, got)
-	}
-	if got := strings.Count(page, `tabindex="0"`); got != 1 {
-		t.Errorf(`%d elements have tabindex="0", want exactly 1 — the rest of the tablist `+
-			`is reached with the arrow keys, not with Tab`, got)
 	}
 }

@@ -8,8 +8,8 @@ export const enPages = {
     failed: 'Something went wrong', currentPassword: 'Current password', totpCode: 'Two-factor code',
   },
   settings: {
-    title: 'Settings', subtitle: 'Brand, sales bot, backup and admins. Technical options live under Advanced.',
-    tabs: { brand: 'General / Brand', bot: 'Sales bot', backup: 'Backup', admins: 'Admins', advanced: 'Advanced', general: 'General', panel: 'Panel & bots', security: 'Security', subscription: 'Subscription portal', certs: 'Certificates', network: 'Resolvers & tools', update: 'Updates', stats: 'Technical stats' },
+    title: 'Settings', subtitle: 'General, sales bot, backup, appearance and update. Technical options live under Advanced.',
+    tabs: { brand: 'Appearance', appearance: 'Appearance', bot: 'Sales bot', backup: 'Backup', admins: 'Admins', advanced: 'Advanced', general: 'General', panel: 'Panel & bots', security: 'Security', subscription: 'Subscription portal', certs: 'Certificates', network: 'Resolvers & tools', update: 'Update', stats: 'Technical stats' },
     advancedLinks: 'More tools', apiGuide: 'Sales-bot API guide',
     general: {
       network: 'Network paths', relayIp: 'Active relay IPv4', relayIpHelp: 'The public IPv4 of this server that SNI-relayed domains resolve to. Do not enter a CDN, second-server or private address.', apply: 'Apply relay address', ipSaved: 'Relay address applied to new DNS answers',
@@ -82,8 +82,8 @@ export const faPages: typeof enPages = {
     failed: 'مشکلی پیش آمد', currentPassword: 'رمز عبور فعلی', totpCode: 'کد دومرحله‌ای',
   },
   settings: {
-    title: 'تنظیمات', subtitle: 'برند، ربات فروش، بکاپ و مدیران. گزینه‌های فنی در «پیشرفته» هستند.',
-    tabs: { brand: 'عمومی / برند', bot: 'ربات فروش', backup: 'بکاپ', admins: 'مدیران', advanced: 'پیشرفته', general: 'عمومی', panel: 'پنل و ربات‌ها', security: 'امنیت', subscription: 'پرتال اشتراک', certs: 'گواهی‌ها', network: 'ریزالورها و ابزارها', update: 'به‌روزرسانی', stats: 'آمار فنی' },
+    title: 'تنظیمات', subtitle: 'عمومی، ربات فروش، بکاپ، ظاهر و آپدیت. گزینه‌های فنی در «پیشرفته» هستند.',
+    tabs: { brand: 'ظاهر', appearance: 'ظاهر', bot: 'ربات فروش', backup: 'بکاپ', admins: 'مدیران', advanced: 'پیشرفته', general: 'عمومی', panel: 'پنل و ربات‌ها', security: 'امنیت', subscription: 'پرتال اشتراک', certs: 'گواهی‌ها', network: 'ریزالورها و ابزارها', update: 'آپدیت', stats: 'آمار فنی' },
     advancedLinks: 'ابزارهای بیشتر', apiGuide: 'راهنمای API ربات فروش',
     general: {
       network: 'مسیرهای شبکه', relayIp: 'IPv4 فعال رله', relayIpHelp: 'IPv4 عمومی همین سرور که دامنه‌های رله‌شدهٔ SNI به آن resolve می‌شوند. آدرس CDN، سرور دوم یا خصوصی وارد نکنید.', apply: 'اعمال آدرس رله', ipSaved: 'آدرس رله روی پاسخ‌های جدید DNS اعمال شد',

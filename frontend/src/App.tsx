@@ -9,6 +9,7 @@ import { ADMIN_BASE } from './api/client'
 import { isRtl } from './i18n'
 import AppLayout from './layout/AppLayout'
 import ApiGateway from './pages/ApiGateway'
+import BotWebPanel from './pages/BotWebPanel'
 import Clients from './pages/Clients'
 import Guide from './pages/Guide'
 import Logs from './pages/Logs'
@@ -27,6 +28,7 @@ function Themed() {
   useEffect(() => {
     document.documentElement.dir = rtl ? 'rtl' : 'ltr'
     document.documentElement.lang = i18n.language
+    document.title = 'RMD PANEL'
   }, [rtl, i18n.language])
 
   return (
@@ -40,7 +42,7 @@ function Themed() {
               <Route path="clients" element={<Clients />} />
               <Route path="servers" element={<Servers />} />
               <Route path="resellers" element={<Resellers />} />
-              <Route path="sales" element={<Navigate to="/settings?tab=bot" replace />} />
+              <Route path="sales" element={<BotWebPanel />} />
               <Route path="policies" element={<Policies />} />
               <Route path="logs" element={<Logs />} />
               <Route path="api" element={<ApiGateway />} />

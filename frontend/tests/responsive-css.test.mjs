@@ -58,3 +58,30 @@ test('clients filter row wraps full-width on mobile', () => {
 test('form text is 16px on mobile (no iOS focus zoom)', () => {
   assert.match(css, /textarea\.ant-input \{\s*font-size: 16px/)
 })
+
+test('sidebar unified with host: headings, settings accordion, bot panel last, Version footer', () => {
+  const settings = read('src/pages/Settings.tsx')
+  const i18n = read('src/i18n/index.ts')
+  const app = read('src/App.tsx')
+  // Section headings + management entries, in order.
+  for (const key of ['nav.mainMenu', 'nav.management', 'nav.configuration']) {
+    assert.match(layout, new RegExp(key.replace('.', '\\.')))
+  }
+  assert.match(i18n, /mainMenu: 'منوی اصلی'/)
+  assert.match(i18n, /management: 'مدیریت'/)
+  assert.match(i18n, /configuration: 'پیکربندی'/)
+  assert.match(i18n, /servers: 'نودها'/)
+  assert.match(i18n, /botWebPanel: 'پنل تحت وب ربات'/)
+  // Settings accordion children map to the real Settings tabs, same order.
+  const tabs = [...layout.matchAll(/tab: '(\w+)'/g)].map((m) => m[1])
+  assert.deepEqual(tabs, ['general', 'bot', 'backup', 'appearance', 'update', 'advanced'])
+  assert.match(settings, /const TABS = \['general', 'bot', 'backup', 'appearance', 'update', 'advanced'\]/)
+  // Bot web panel is the last sidebar item and a real route, not a redirect.
+  assert.ok(layout.indexOf("key: '/sales'") > layout.indexOf("key: 'settings'"))
+  assert.match(app, /path="sales" element=\{<BotWebPanel \/>\}/)
+  // Brand mark + Version footer in sider and drawer.
+  assert.match(layout, /\/brand\/rmd-panel-mark\.svg/)
+  assert.match(layout, /<span>Version<\/span>/)
+  assert.match(layout, /cfg\?\.version\?\.display/)
+  assert.match(layout, /title=\{brand\(false\)\}/)
+})

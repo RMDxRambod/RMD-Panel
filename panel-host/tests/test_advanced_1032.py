@@ -174,7 +174,7 @@ class Advanced1032Test(unittest.TestCase):
             self.assertEqual(resp["status"], 200, path + resp["body"])
         status = json.loads(self.client.request(
             "GET", "/api/v1/status", headers=auth)["body"])
-        self.assertEqual(status["version"], "1.0.32")
+        self.assertEqual(status["version"], panel_app.PANEL_VERSION)
         self.assertEqual(status["clients"], 1)
         # create on default node + validation + duplicate
         resp = self.client.post_json("/api/v1/clients", {
@@ -574,7 +574,7 @@ class Advanced1032Test(unittest.TestCase):
         self.assertEqual(conn.execute(
             "SELECT COUNT(*) FROM sessions").fetchone()[0], 1)
         conn.close()
-        self.assertEqual(panel_app.PANEL_VERSION, "1.0.32")
+        self.assertGreaterEqual(tuple(map(int,panel_app.PANEL_VERSION.split("."))), (1,0,32))
 
 
 if __name__ == "__main__":

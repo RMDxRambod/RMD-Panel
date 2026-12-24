@@ -383,6 +383,7 @@ func (ws *WebServer) handleIPPage(w http.ResponseWriter, r *http.Request) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="noindex, nofollow">
   <title>RMD PANEL — IP registration API</title>
+  <link rel="icon" href="/brand/rmd-panel-mark.svg">
   <link rel="stylesheet" href="/css/portal.css">
 </head>
 <body class="portal center">
@@ -796,6 +797,7 @@ const portalErrorHTML = `<!DOCTYPE html>
   <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex, nofollow">
   <title>{{.T.ErrDocTitle}} — {{.Title}}</title>
+  {{- if .HasLogo}}<link rel="icon" href="/sub-logo">{{else}}<link rel="icon" href="/brand/rmd-panel-mark.svg">{{end}}
   <link rel="stylesheet" href="/css/portal.css">
   {{.NeonCSS}}
   {{.ThemeCSS}}
@@ -859,6 +861,7 @@ const portalPageHTML = `<!DOCTYPE html>
   <!-- The URL of this page contains the subscription token; it is not for indexing. -->
   <meta name="robots" content="noindex, nofollow">
   <title>{{.T.DocTitle}} - {{.Name}} | {{.Title}}</title>
+  {{- if .HasLogo}}<link rel="icon" href="/sub-logo">{{else}}<link rel="icon" href="/brand/rmd-panel-mark.svg">{{end}}
   <link rel="stylesheet" href="/css/portal.css">
   {{.NeonCSS}}
   {{.ThemeCSS}}
@@ -871,7 +874,7 @@ const portalPageHTML = `<!DOCTYPE html>
         {{- if .HasLogo}}
         <div class="brand-logo brand-logo-img"><img src="/sub-logo" alt="{{.Title}}"></div>
         {{- else}}
-        <div class="brand-logo brand-logo-fallback" aria-hidden="true">R</div>
+        <div class="brand-logo brand-logo-img"><img src="/brand/rmd-panel-mark.svg" alt=""></div>
         {{- end}}
         <div class="brand-text">
           <div class="brand-row">
@@ -1110,12 +1113,13 @@ const portalPageHTML = `<!DOCTYPE html>
         <span class="hd-note">{{.T.GuideArrowNote}}</span>
       </div>
 
-      <!-- A real tablist: role, aria-selected, aria-controls, and one tab in the tab
-           order at a time, with arrow-key movement handled in /js/portal.js. The
-           markup only has to declare data-tab; the script pairs it with data-panel.
-           There is one set of panels for both languages, not one per language: the
-           script and portal_assets_test.go both require exactly one visible panel and
-           exactly one tab in the tab order, so the text comes from the bundle instead. -->
+      <!-- Device tutorials as an accordion inside the subscription page
+           (there is no separate tutorial page): native <details>, so it
+           works with no script, in both languages and every portal theme
+           (colours come from the theme variables in portal.css). The idea
+           is a per-device walkthrough; every step names only what this
+           panel really does — register the IP on this page, copy the DNS
+           above, set it manually on the device. No app to install. -->
       <ol class="steps">
         {{- range .T.GuideSteps}}
         <li>{{.}}</li>
@@ -1125,92 +1129,108 @@ const portalPageHTML = `<!DOCTYPE html>
       <p class="para">{{.}}</p>
       {{- end}}
 
-      <div class="tabs" role="tablist" aria-label="{{.T.GuideTabsAria}}">
-        <button type="button" class="tab is-active" role="tab" id="tab-ps5" aria-controls="panel-ps5" aria-selected="true" tabindex="0" data-tab="ps5"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.T.TabPs}}</button>
-        <button type="button" class="tab" role="tab" id="tab-xbox" aria-controls="panel-xbox" aria-selected="false" tabindex="-1" data-tab="xbox"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.T.TabXbox}}</button>
-        <button type="button" class="tab" role="tab" id="tab-switch" aria-controls="panel-switch" aria-selected="false" tabindex="-1" data-tab="switch"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.T.TabSwitch}}</button>
-        <button type="button" class="tab" role="tab" id="tab-windows" aria-controls="panel-windows" aria-selected="false" tabindex="-1" data-tab="windows"><i class="ico ico-monitor" aria-hidden="true"></i>{{.T.TabWindows}}</button>
-        <button type="button" class="tab" role="tab" id="tab-apple" aria-controls="panel-apple" aria-selected="false" tabindex="-1" data-tab="apple"><i class="ico ico-command" aria-hidden="true"></i>{{.T.TabApple}}</button>
-        <button type="button" class="tab" role="tab" id="tab-android" aria-controls="panel-android" aria-selected="false" tabindex="-1" data-tab="android"><i class="ico ico-smartphone" aria-hidden="true"></i>{{.T.TabAndroid}}</button>
-        <button type="button" class="tab" role="tab" id="tab-router" aria-controls="panel-router" aria-selected="false" tabindex="-1" data-tab="router"><i class="ico ico-wifi" aria-hidden="true"></i>{{.T.TabRouter}}</button>
-      </div>
+      <div class="guide-accordion" aria-label="{{.T.GuideTabsAria}}">
 
+        <details class="guide-item" data-guide="ps5" open>
+          <summary class="guide-summary"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.T.TabPs}}</summary>
+          <div class="panel">
+            <div class="panel-title">{{.T.PsTitle}}</div>
+            <ol class="steps">
+              {{- range .T.PsSteps}}
+              <li>{{.}}</li>
+              {{- end}}
+            </ol>
+            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
+          </div>
+        </details>
 
-      <div class="panels">
+        <details class="guide-item" data-guide="xbox">
+          <summary class="guide-summary"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.T.TabXbox}}</summary>
+          <div class="panel">
+            <div class="panel-title">{{.T.XboxTitle}}</div>
+            <ol class="steps">
+              {{- range .T.XboxSteps}}
+              <li>{{.}}</li>
+              {{- end}}
+            </ol>
+            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
+          </div>
+        </details>
 
-        <!-- Every device panel has the same shape: a title, the ordered steps from the
-             bundle, and one .snippet carrying the addresses. The addresses live in the
-             snippet rather than mid-sentence because they are the only part a subscriber
-             has to copy exactly, and because a step that interpolates {{.ServerDNS}}
-             cannot come from a []string in the bundle. -->
-        <div class="panel" id="panel-ps5" role="tabpanel" aria-labelledby="tab-ps5" data-panel="ps5">
-          <div class="panel-title">{{.T.PsTitle}}</div>
-          <ol class="steps">
-            {{- range .T.PsSteps}}
-            <li>{{.}}</li>
+        <details class="guide-item" data-guide="switch">
+          <summary class="guide-summary"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.T.TabSwitch}}</summary>
+          <div class="panel">
+            <div class="panel-title">{{.T.SwitchTitle}}</div>
+            <ol class="steps">
+              {{- range .T.SwitchSteps}}
+              <li>{{.}}</li>
+              {{- end}}
+            </ol>
+            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
+          </div>
+        </details>
+
+        <details class="guide-item" data-guide="windows">
+          <summary class="guide-summary"><i class="ico ico-monitor" aria-hidden="true"></i>{{.T.TabWindows}}</summary>
+          <div class="panel">
+            <div class="panel-title">{{.T.WinTitle}}</div>
+            <ol class="steps">
+              {{- range .T.WinSteps}}
+              <li>{{.}}</li>
+              {{- end}}
+            </ol>
+            <div class="snippet">Preferred DNS: <b>{{.ServerDNS}}</b><br>Alternate DNS: <b>1.1.1.1</b></div>
+          </div>
+        </details>
+
+        <details class="guide-item" data-guide="apple">
+          <summary class="guide-summary"><i class="ico ico-command" aria-hidden="true"></i>{{.T.TabApple}}</summary>
+          <div class="panel">
+            <div class="panel-title">{{.T.AppleTitle}}</div>
+            <p class="para">{{.T.ApplePhone}}</p>
+            <p class="para">{{.T.AppleMac}}</p>
+            <div class="snippet">DNS: <b>{{.ServerDNS}}</b></div>
+          </div>
+        </details>
+
+        <details class="guide-item" data-guide="android">
+          <summary class="guide-summary"><i class="ico ico-smartphone" aria-hidden="true"></i>{{.T.TabAndroid}}</summary>
+          <div class="panel">
+            <div class="panel-title">{{.T.AndroidTitle}}</div>
+            <p class="para">{{.T.AndroidPrivate}}</p>
+            {{- if .HasDomain}}
+            <div class="snippet">Private DNS provider hostname: <b>{{.ServerHost}}</b></div>
+            {{- else}}
+            <div class="snippet">{{.T.AndroidNoDomain}}</div>
             {{- end}}
-          </ol>
-          <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
-        </div>
+            <p class="para">{{.T.AndroidStatic}}</p>
+            <div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>DNS 2: <b>1.1.1.1</b></div>
+          </div>
+        </details>
 
-        <div class="panel is-hidden" id="panel-xbox" role="tabpanel" aria-labelledby="tab-xbox" data-panel="xbox">
-          <div class="panel-title">{{.T.XboxTitle}}</div>
-          <ol class="steps">
-            {{- range .T.XboxSteps}}
-            <li>{{.}}</li>
-            {{- end}}
-          </ol>
-          <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
-        </div>
+        <details class="guide-item" data-guide="router">
+          <summary class="guide-summary"><i class="ico ico-wifi" aria-hidden="true"></i>{{.T.TabRouter}}</summary>
+          <div class="panel">
+            <div class="panel-title">{{.T.RouterTitle}}</div>
+            <ol class="steps">
+              {{- range .T.RouterSteps}}
+              <li>{{.}}</li>
+              {{- end}}
+            </ol>
+            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
+          </div>
+        </details>
 
-        <div class="panel is-hidden" id="panel-switch" role="tabpanel" aria-labelledby="tab-switch" data-panel="switch">
-          <div class="panel-title">{{.T.SwitchTitle}}</div>
-          <ol class="steps">
-            {{- range .T.SwitchSteps}}
-            <li>{{.}}</li>
-            {{- end}}
-          </ol>
-          <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
-        </div>
-
-        <div class="panel is-hidden" id="panel-windows" role="tabpanel" aria-labelledby="tab-windows" data-panel="windows">
-          <div class="panel-title">{{.T.WinTitle}}</div>
-          <ol class="steps">
-            {{- range .T.WinSteps}}
-            <li>{{.}}</li>
-            {{- end}}
-          </ol>
-          <div class="snippet">Preferred DNS: <b>{{.ServerDNS}}</b><br>Alternate DNS: <b>1.1.1.1</b></div>
-        </div>
-
-        <div class="panel is-hidden" id="panel-apple" role="tabpanel" aria-labelledby="tab-apple" data-panel="apple">
-          <div class="panel-title">{{.T.AppleTitle}}</div>
-          <p class="para">{{.T.ApplePhone}}</p>
-          <p class="para">{{.T.AppleMac}}</p>
-          <div class="snippet">DNS: <b>{{.ServerDNS}}</b></div>
-        </div>
-
-        <div class="panel is-hidden" id="panel-android" role="tabpanel" aria-labelledby="tab-android" data-panel="android">
-          <div class="panel-title">{{.T.AndroidTitle}}</div>
-          <p class="para">{{.T.AndroidPrivate}}</p>
-          {{- if .HasDomain}}
-          <div class="snippet">Private DNS provider hostname: <b>{{.ServerHost}}</b></div>
-          {{- else}}
-          <div class="snippet">{{.T.AndroidNoDomain}}</div>
-          {{- end}}
-          <p class="para">{{.T.AndroidStatic}}</p>
-          <div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>DNS 2: <b>1.1.1.1</b></div>
-        </div>
-
-        <div class="panel is-hidden" id="panel-router" role="tabpanel" aria-labelledby="tab-router" data-panel="router">
-          <div class="panel-title">{{.T.RouterTitle}}</div>
-          <ol class="steps">
-            {{- range .T.RouterSteps}}
-            <li>{{.}}</li>
-            {{- end}}
-          </ol>
-          <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
-        </div>
+        <details class="guide-item" data-guide="help">
+          <summary class="guide-summary"><i class="ico ico-info" aria-hidden="true"></i>{{.T.TabHelp}}</summary>
+          <div class="panel">
+            <ol class="steps">
+              {{- range .T.HelpSteps}}
+              <li>{{.}}</li>
+              {{- end}}
+            </ol>
+          </div>
+        </details>
 
       </div>
     </div>

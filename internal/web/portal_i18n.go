@@ -141,6 +141,8 @@ type portalText struct {
 	TabApple       string
 	TabAndroid     string
 	TabRouter      string
+	TabHelp        string
+	HelpSteps      []string
 
 	PsTitle     string
 	PsSteps     []string
@@ -281,7 +283,7 @@ var portalFa = portalText{
 		"دانلود سنگین و استریم ممکن است از حجم اشتراکت کم کند؛ برای دانلود بزرگ DNS را موقتاً خودکار کن.",
 		"برای برگشت به حالت عادی، در همان تنظیمات DNS را روی «خودکار» بگذار.",
 	},
-	GuideArrowNote: "با کلیدهای ← و → هم می‌توانید بین تب‌ها جابه‌جا شوید",
+	GuideArrowNote: "دستگاهت را باز کن و قدم‌ها را انجام بده",
 	GuideTabsAria:  "راهنمای دستگاه‌ها",
 	TabPs:          "PlayStation (PS4/PS5)",
 	TabXbox:        "Xbox (Series / One)",
@@ -290,6 +292,14 @@ var portalFa = portalText{
 	TabApple:       "iOS و macOS",
 	TabAndroid:     "Android",
 	TabRouter:      "مودم و روتر",
+	TabHelp:        "وصل نمی‌شود؟ این‌ها را چک کن",
+	HelpSteps: []string{
+		"همین صفحه را دوباره باز کن و IP را ثبت کن؛ اگر اینترنت یا مودمت عوض شده باشد، IP قبلی دیگر کار نمی‌کند.",
+		"در تنظیمات دستگاه چک کن DNS روی «دستی» باشد و آدرس بالای همین صفحه دقیق وارد شده باشد.",
+		"تاریخ پایان و حجم باقی‌ماندهٔ اشتراک را بالای همین صفحه چک کن.",
+		"یک بار دستگاه یا مودم را ری‌استارت کن و دوباره تست کن.",
+		"اگر باز هم وصل نشد، به پشتیبانی پیام بده و بگو کدام قدم را انجام داده‌ای.",
+	},
 
 	PsTitle: "تنظیم DNS روی PlayStation",
 	PsSteps: []string{
@@ -436,7 +446,7 @@ var portalEn = portalText{
 		"Heavy downloads and streaming may use your subscription volume; for big downloads, switch DNS back to automatic temporarily.",
 		"To go back to normal, set DNS to Automatic in the same settings.",
 	},
-	GuideArrowNote: "you can also move between tabs with the ← and → keys",
+	GuideArrowNote: "open your device and follow the steps",
 	GuideTabsAria:  "Device setup guides",
 	TabPs:          "PlayStation (PS4/PS5)",
 	TabXbox:        "Xbox (Series / One)",
@@ -445,6 +455,14 @@ var portalEn = portalText{
 	TabApple:       "iOS & macOS",
 	TabAndroid:     "Android",
 	TabRouter:      "Modem / router",
+	TabHelp:        "Not connecting? Check these",
+	HelpSteps: []string{
+		"Open this page again and register your IP; if your internet or modem changed, the old IP no longer works.",
+		"In the device settings, check DNS is set to manual and the address at the top of this page is entered exactly.",
+		"Check the expiry date and remaining volume at the top of this page.",
+		"Restart the device or modem once and test again.",
+		"If it still does not connect, message support and say which steps you already did.",
+	},
 
 	PsTitle: "Setting the DNS on a PlayStation",
 	PsSteps: []string{

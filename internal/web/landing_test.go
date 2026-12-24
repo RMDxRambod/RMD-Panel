@@ -31,6 +31,7 @@ func TestRootServesMatrixLandingPage(t *testing.T) {
 
 	for _, marker := range []string{
 		`<title>RMD PANEL</title>`,
+		`<link rel="icon" href="data:image/svg+xml,`,
 		`data-landing="matrix"`,
 		`<canvas id="matrix"`,
 		`<h1>RMD PANEL</h1>`,

@@ -55,6 +55,7 @@ type panelConnection struct {
 	cred              *Credential
 	enabled           bool // desired state from this panel
 	configVersion     int64
+	cacheFlushSeq     int64
 	hasApplied        bool
 	lastHeartbeat     time.Time
 	lastErr           string

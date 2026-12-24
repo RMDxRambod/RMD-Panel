@@ -2,7 +2,7 @@
 <!-- lang, dir, class and data-theme are all rewritten by the inline script in <head>
      before the first paint. The literals here are the no-JavaScript / private-mode
      fallback, and they are the dark English panel this project shipped as 1.2. -->
-<html lang="en" dir="ltr" class="dark" data-theme="dark">
+<html lang="fa" dir="rtl" class="dark" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <!-- maximum-scale=1 and user-scalable=no used to be here. Both are removed on purpose:
@@ -16,12 +16,9 @@
        data-theme attribute below by app.js. -->
   <meta name="color-scheme" content="dark light">
   <title>RMD PANEL — Gaming DNS Controller</title>
-  <!-- A drawn mark rather than the ⚡ emoji this used to be. An emoji favicon is rendered
-       by the platform's emoji font, so the tab showed a different glyph on every OS — flat
-       yellow on Windows, a blue-grey bolt on macOS, nothing at all in some Linux builds —
-       and none of them were this panel's colours. The data: URI keeps it request-free.
-       %22 for the quotes and %23 for the # are required: both are URL-significant here. -->
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22><rect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%23111713%22/><text x=%225%22 y=%2225%22 font-family=%22Arial%22 font-size=%2224%22 font-weight=%22bold%22 fill=%22%2353c887%22>W</text></svg>">
+  <!-- The square RMD mark (assets/brand/rmd-panel-mark.svg), served
+       publicly so the tab icon is the same everywhere. -->
+  <link rel="icon" href="/brand/rmd-panel-mark.svg">
   <!-- Theme and language are applied before the first paint, ahead of every other
        script and the stylesheet, so the panel never renders one theme and then flips.
        Inlined rather than imported for the same reason: an external module would be a
@@ -35,7 +32,13 @@
           t = 'dark';
         }
         var l = localStorage.getItem('whiteprivatedns_lang');
-        if (l !== 'fa' && l !== 'en') l = 'en';
+        if (l !== 'fa' && l !== 'en') {
+          // Persian by default (host panel default); seed it so the i18n
+          // engine, which reads the same key, starts in Persian too. A
+          // saved English choice above is left untouched.
+          l = 'fa';
+          try { localStorage.setItem('whiteprivatedns_lang', 'fa'); } catch (e2) {}
+        }
         var h = document.documentElement;
         h.setAttribute('data-theme', t);
         h.classList.toggle('dark', t === 'dark');

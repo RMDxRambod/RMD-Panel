@@ -9,8 +9,9 @@
 // and shared by every subscriber visit instead of re-sent inside every page.
 //
 // Everything is delegated from document, so the markup only has to declare intent:
-// data-copy on anything copyable, data-tab on a guide tab, data-sync on the sync
-// button, data-expires on the countdown.
+// data-copy on anything copyable, data-sync on the sync button, data-expires
+// on the countdown. The device guide is a native <details> accordion and
+// needs no script.
 //
 // It also shows no string of its own. One file is served to a Persian and an English
 // reader alike and it cannot ask the server which one is reading it, so every message
@@ -116,64 +117,11 @@
     });
   }
 
-  /* --- Device guide tabs ---------------------------------------------------- */
-
-  function tabButtons() {
-    return Array.prototype.slice.call(document.querySelectorAll('[data-tab]'));
-  }
-
-  function selectTab(name) {
-    tabButtons().forEach(function (btn) {
-      var on = btn.getAttribute('data-tab') === name;
-      btn.classList.toggle('is-active', on);
-      btn.setAttribute('aria-selected', on ? 'true' : 'false');
-      // Only the selected tab stays in the tab order; the rest are reached with
-      // the arrow keys, which is what a tablist is expected to do.
-      btn.setAttribute('tabindex', on ? '0' : '-1');
-    });
-    document.querySelectorAll('[data-panel]').forEach(function (panel) {
-      panel.classList.toggle('is-hidden', panel.getAttribute('data-panel') !== name);
-    });
-  }
-
-  // Arrow keys move along the tablist. The list is inside dir="rtl", so
-  // ArrowLeft advances and ArrowRight goes back — the key that points at the next
-  // tab visually is the one that should select it.
-  function activate(btn) {
-    if (!btn) return;
-    selectTab(btn.getAttribute('data-tab'));
-    // Focus follows selection: the newly selected tab is the only one left in the
-    // tab order, so leaving focus on the old one would strand it.
-    btn.focus();
-  }
-
-  document.addEventListener('keydown', function (e) {
-    var tab = e.target.closest ? e.target.closest('[data-tab]') : null;
-    if (!tab) return;
-    var btns = tabButtons();
-    var i = btns.indexOf(tab);
-    if (i < 0) return;
-    var rtl = (document.documentElement.getAttribute('dir') || '') === 'rtl';
-    var forward = rtl ? 'ArrowLeft' : 'ArrowRight';
-    var back = rtl ? 'ArrowRight' : 'ArrowLeft';
-    if (e.key === forward) activate(btns[(i + 1) % btns.length]);
-    else if (e.key === back) activate(btns[(i - 1 + btns.length) % btns.length]);
-    else if (e.key === 'Home') activate(btns[0]);
-    else if (e.key === 'End') activate(btns[btns.length - 1]);
-    else return;
-    e.preventDefault();
-  });
-
   document.addEventListener('click', function (e) {
     if (!e.target.closest) return;
     var copy = e.target.closest('[data-copy]');
     if (copy) {
       copyFrom(copy);
-      return;
-    }
-    var tab = e.target.closest('[data-tab]');
-    if (tab) {
-      selectTab(tab.getAttribute('data-tab'));
       return;
     }
     var reg = e.target.closest('[data-reg]');

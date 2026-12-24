@@ -236,7 +236,7 @@ func TestPortalPreviewOfAnExpiredAccountDoesNotRetireIt(t *testing.T) {
 		t.Fatalf("UpdateClient: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token, nil)
+	req := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token+"?lang=en", nil)
 	req.Header.Set("User-Agent", "WhatsApp/2.23.20.0")
 	req.RemoteAddr = "203.0.113.53:44324"
 	w := httptest.NewRecorder()

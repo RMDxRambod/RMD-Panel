@@ -1,91 +1,197 @@
 import {
+  ApiOutlined,
+  BgColorsOutlined,
+  CloudServerOutlined,
+  CrownOutlined,
   DashboardOutlined,
+  DatabaseOutlined,
   GlobalOutlined,
   LogoutOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  RobotOutlined,
   SearchOutlined,
   SettingOutlined,
-  ShoppingOutlined,
+  ShopOutlined,
+  SyncOutlined,
   TeamOutlined,
-  CloudServerOutlined,
-  CrownOutlined,
 } from '@ant-design/icons'
 import { Avatar, Button, Drawer, Dropdown, Grid, Input, Layout, Menu, Typography } from 'antd'
+import type { MenuProps } from 'antd'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Outlet, useLocation, useNavigate } from 'react-router'
 import { post, signOut } from '../api/client'
-import { useMe } from '../lib/panel'
+import { useConfig, useMe } from '../lib/panel'
 import i18n from '../i18n'
 import { useMode, type Mode } from '../theme'
 import UpdateBanner from './UpdateBanner'
 
 const { Sider, Header, Content } = Layout
 
-// Clean shell: a narrow sidebar with four entries (dashboard,
-// users, orders/sales bot, settings) and a quiet topbar (search, language,
-// profile). Everything else — policies, logs, API, guide, classic panel,
-// theme, sign-out — lives under Settings or the profile menu.
-const ITEMS = [
-  { key: '/overview', icon: <DashboardOutlined />, label: 'nav.dashboard', adminOnly: false },
-  { key: '/servers', icon: <CloudServerOutlined />, label: 'nav.servers', adminOnly: false },
-  { key: '/clients', icon: <TeamOutlined />, label: 'nav.users', adminOnly: false },
-  { key: '/resellers', icon: <CrownOutlined />, label: 'nav.resellers', adminOnly: true },
-  { key: '/sales', icon: <ShoppingOutlined />, label: 'nav.orders', adminOnly: true },
-  { key: '/settings', icon: <SettingOutlined />, label: 'nav.settings', adminOnly: true },
+// Sidebar unified with the host panel: section headings (Main menu /
+// Management / Configuration), dashboard, nodes, users, resellers, a
+// Settings accordion (General / Sales bot / Backup / Appearance / Update /
+// Advanced — the same tabs the Settings page renders), and the bot web
+// panel as the last item, going to the real bot route (/sales: packages,
+// orders, payment and bot texts). Everything else — policies, logs, API,
+// guide, classic panel — lives under Settings > Advanced or the profile
+// menu, exactly where it was.
+const SETTINGS_TABS = [
+  { tab: 'general', icon: <GlobalOutlined />, label: 'settings.tabs.general' },
+  { tab: 'bot', icon: <RobotOutlined />, label: 'settings.tabs.bot' },
+  { tab: 'backup', icon: <DatabaseOutlined />, label: 'settings.tabs.backup' },
+  { tab: 'appearance', icon: <BgColorsOutlined />, label: 'settings.tabs.appearance' },
+  { tab: 'update', icon: <SyncOutlined />, label: 'settings.tabs.update' },
+  { tab: 'advanced', icon: <ApiOutlined />, label: 'settings.tabs.advanced' },
 ]
+
+// Legacy ?tab= values land on the tab that now owns them, so the sidebar
+// highlights the same section the Settings page shows.
+const LEGACY_TAB: Record<string, string> = {
+  brand: 'appearance',
+  panel: 'appearance',
+  admins: 'general',
+  security: 'advanced',
+  subscription: 'advanced',
+  certs: 'advanced',
+  network: 'advanced',
+  stats: 'advanced',
+  apiguide: 'advanced',
+}
 
 export default function AppLayout() {
   const { t } = useTranslation()
   const { mode, setMode, slogan } = useMode()
   const { data: me } = useMe()
+  const { data: cfg } = useConfig()
   const nav = useNavigate()
-  const { pathname } = useLocation()
+  const { pathname, search } = useLocation()
   const screens = Grid.useBreakpoint()
   const mobile = screens.md === false
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const [query, setQuery] = useState('')
+  const [openKeys, setOpenKeys] = useState<string[]>(pathname.startsWith('/settings') ? ['settings'] : [])
+
+  const isAdmin = !me || me.role === 'admin'
+  const onSettings = pathname.startsWith('/settings')
+  // Arriving on a settings tab opens the accordion (the operator can still
+  // close it afterwards); adjusted during render, not in an effect.
+  const [wasOnSettings, setWasOnSettings] = useState(onSettings)
+  if (onSettings !== wasOnSettings) {
+    setWasOnSettings(onSettings)
+    if (onSettings) setOpenKeys((k) => (k.includes('settings') ? k : [...k, 'settings']))
+  }
+
+  const rawTab = new URLSearchParams(search).get('tab') ?? 'general'
+  const settingsTab = SETTINGS_TABS.some((s) => s.tab === rawTab) ? rawTab : (LEGACY_TAB[rawTab] ?? 'general')
+  const selected = pathname.startsWith('/clients')
+    ? '/clients'
+    : pathname.startsWith('/servers')
+      ? '/servers'
+      : pathname.startsWith('/resellers')
+        ? '/resellers'
+        : pathname.startsWith('/sales')
+          ? '/sales'
+          : onSettings
+            ? `/settings?tab=${settingsTab}`
+            : '/overview'
+
+  const items: MenuProps['items'] = [
+    {
+      type: 'group',
+      label: t('nav.mainMenu'),
+      children: [{ key: '/overview', icon: <DashboardOutlined />, label: t('nav.dashboard') }],
+    },
+    {
+      type: 'group',
+      label: t('nav.management'),
+      children: [
+        { key: '/servers', icon: <CloudServerOutlined />, label: t('nav.servers') },
+        { key: '/clients', icon: <TeamOutlined />, label: t('nav.users') },
+        ...(isAdmin ? [{ key: '/resellers', icon: <CrownOutlined />, label: t('nav.resellers') }] : []),
+      ],
+    },
+    {
+      type: 'group',
+      label: t('nav.configuration'),
+      children: [
+        ...(isAdmin
+          ? [
+              {
+                key: 'settings',
+                icon: <SettingOutlined />,
+                label: t('nav.settings'),
+                children: SETTINGS_TABS.map((s) => ({
+                  key: `/settings?tab=${s.tab}`,
+                  icon: s.icon,
+                  label: t(s.label),
+                })),
+              },
+              { key: '/sales', icon: <ShopOutlined />, label: t('nav.botWebPanel') },
+            ]
+          : []),
+      ],
+    },
+  ]
 
   const menu = (
     <Menu
       mode="inline"
-      selectedKeys={[
-        pathname.startsWith('/clients') ? '/clients'
-          : pathname.startsWith('/servers') ? '/servers'
-          : pathname.startsWith('/resellers') ? '/resellers'
-          : pathname.startsWith('/sales') ? '/sales'
-          : pathname.startsWith('/settings') ? '/settings'
-          : '/overview',
-      ]}
-      items={ITEMS.filter((i) => !i.adminOnly || !me || me.role === 'admin').map((i) => ({ key: i.key, icon: i.icon, label: t(i.label) }))}
+      selectedKeys={[selected]}
+      openKeys={collapsed && !mobile ? undefined : openKeys}
+      onOpenChange={setOpenKeys}
+      items={items}
       onClick={({ key }) => {
-        nav(key)
-        setDrawer(false)
+        if (key.startsWith('/')) {
+          nav(key)
+          setDrawer(false)
+        }
       }}
-      style={{ borderInline: 0, background: 'transparent' }}
+      style={{ borderInline: 0, background: 'transparent', flex: '1 1 auto', overflowY: 'auto' }}
     />
   )
 
   const modes: Mode[] = ['light', 'dark', 'ultra']
   const username = me?.username ?? 'admin'
-  const brand = (
-    <div style={{ minHeight: 56, padding: '10px 18px 6px', display: 'flex', flexDirection: 'column', gap: 2, whiteSpace: 'nowrap' }}>
+  const version = cfg?.version?.display
+
+  // Host-style brand block: the square mark, clear at 38px (the wide
+  // wordmark squeezed into a square slot was illegible), name and the
+  // slogan — or "Master panel" when no slogan is saved.
+  const brand = (compact: boolean) => (
+    <div className="rmd-side-brand" style={compact ? { justifyContent: 'center', paddingInline: 6 } : undefined}>
       <img
-        src="/brand/rmd-panel.svg"
+        src="/brand/rmd-panel-mark.svg"
         alt="RMD PANEL"
-        style={
-          collapsed && !mobile
-            ? { width: 32, height: 32, objectFit: 'cover', objectPosition: '0 50%', borderRadius: 8 }
-            : { height: 34, width: 'auto', alignSelf: 'flex-start' }
-        }
-        onError={(e) => { e.currentTarget.replaceWith(document.createTextNode('RMD PANEL')) }}
+        width={38}
+        height={38}
+        style={{ width: 38, height: 38, flex: 'none', display: 'block' }}
+        onError={(e) => {
+          e.currentTarget.replaceWith(document.createTextNode('R'))
+        }}
       />
-      {slogan && !(collapsed && !mobile) && (
-        <Typography.Text type="secondary" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          {slogan}
-        </Typography.Text>
+      {!compact && (
+        <span style={{ minWidth: 0 }}>
+          <span className="rmd-side-brand-name">RMD PANEL</span>
+          <span className="rmd-side-brand-sub">{slogan || t('nav.masterPanel')}</span>
+        </span>
+      )}
+    </div>
+  )
+
+  // Host-style sidebar footer: mark, "Version", the running version.
+  const footer = (compact: boolean) => (
+    <div className="rmd-side-foot" style={compact ? { justifyContent: 'center' } : undefined}>
+      <img src="/brand/rmd-panel-mark.svg" alt="" width={24} height={24} style={{ width: 24, height: 24, flex: 'none', display: 'block' }} />
+      {!compact && (
+        <>
+          <span>Version</span>
+          <span className="rmd-side-foot-ver" dir="ltr">
+            {version ?? '—'}
+          </span>
+        </>
       )}
     </div>
   )
@@ -126,17 +232,28 @@ export default function AppLayout() {
           onCollapse={setCollapsed}
           trigger={null}
           theme={mode === 'light' ? 'light' : 'dark'}
-          width={208}
+          width={240}
           collapsedWidth={64}
-          style={{ position: 'sticky', top: 0, height: '100vh', overflow: 'auto', borderInlineEnd: '1px solid rgba(148,163,184,0.12)' }}
+          style={{ position: 'sticky', top: 0, height: '100vh', borderInlineEnd: '1px solid rgba(148,163,184,0.12)' }}
         >
-          {brand}
-          {menu}
+          <div style={{ display: 'flex', flexDirection: 'column', height: '100%', padding: '14px 10px 10px' }}>
+            {brand(collapsed)}
+            {menu}
+            {footer(collapsed)}
+          </div>
         </Sider>
       )}
       {mobile && (
-        <Drawer open={drawer} onClose={() => setDrawer(false)} placement={i18n.dir() === 'rtl' ? 'right' : 'left'} size={240} styles={{ body: { padding: 0 } }} title="RMD PANEL">
+        <Drawer
+          open={drawer}
+          onClose={() => setDrawer(false)}
+          placement={i18n.dir() === 'rtl' ? 'right' : 'left'}
+          size={272}
+          styles={{ body: { padding: '10px 10px 12px', display: 'flex', flexDirection: 'column' }, header: { padding: '12px 14px' } }}
+          title={brand(false)}
+        >
           {menu}
+          {footer(false)}
         </Drawer>
       )}
       <Layout>
@@ -160,6 +277,9 @@ export default function AppLayout() {
             icon={mobile || collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
             onClick={() => (mobile ? setDrawer(true) : setCollapsed((c) => !c))}
           />
+          {mobile && (
+            <img src="/brand/rmd-panel-mark.svg" alt="RMD PANEL" width={30} height={30} style={{ width: 30, height: 30, flex: 'none', display: 'block' }} />
+          )}
           <Input
             allowClear
             prefix={<SearchOutlined style={{ opacity: 0.5 }} />}

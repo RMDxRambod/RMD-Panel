@@ -137,6 +137,7 @@ export interface PanelBrand {
   slogan?: string
   language: string
   logo_url: string
+  mark_url?: string
 }
 
 export interface Me {

@@ -1,0 +1,622 @@
+package web
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"whiteprivatedns/internal/service"
+)
+
+// Buyer-facing shop screens and callback/session routing. The admin
+// side lives in sales_shop_admin.go; money logic in sales_shop.go.
+
+func (rt *salesBotRuntime) showWallet(chatID int64, lang string, u *salesBotUser) {
+	u.clearSession()
+	lines := []string{
+		shopText(lang, "👛 <b>کیف پول</b>", "👛 <b>Wallet</b>"), "",
+		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی", "Balance"),
+			sbFormatPrice(u.WalletBalance, lang)),
+	}
+	if !rt.walletEnabled() {
+		lines = append(lines, "", shopText(lang,
+			"شارژ و پرداخت با کیف پول در حال حاضر غیرفعال است.",
+			"Wallet top-up and payment are currently disabled."))
+	}
+	if txns := rt.walletTxnsFor(u.ID, 5); len(txns) > 0 {
+		lines = append(lines, "", shopText(lang, "<b>آخرین تراکنش‌ها:</b>", "<b>Recent transactions:</b>"))
+		for _, txn := range txns {
+			sign := "+"
+			if txn.Delta < 0 {
+				sign = "−"
+			}
+			lines = append(lines, fmt.Sprintf("• %s: %s%s · %s",
+				walletTxnLabel(txn.Kind, lang), sign,
+				sbFormatPrice(abs64(txn.Delta), lang), sbFmtDate(txn.CreatedAt)))
+		}
+	}
+	rows := [][]map[string]any{}
+	if rt.walletEnabled() {
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "➕ شارژ کیف پول", "➕ Top up wallet"), "wallet:topup"),
+			kbButton(shopText(lang, "🎁 کد هدیه", "🎁 Gift code"), "wallet:gift"),
+		})
+	}
+	if appURL := rt.miniAppURL(); appURL != "" {
+		rows = append(rows, []map[string]any{
+			{"text": sbTr(lang, "menu_miniapp"), "web_app": map[string]any{"url": appURL}},
+		})
+	} else {
+		lines = append(lines, "", shopText(lang, shopNoDomainFA, shopNoDomainEN))
+	}
+	rows = append(rows, sbMainRow(lang))
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func (rt *salesBotRuntime) showReferral(chatID int64, lang string, u *salesBotUser) {
+	u.clearSession()
+	invited, earned := rt.referralStats(u.ID)
+	percent := rt.shop().ReferralPercent
+	link := rt.referralLink(u)
+	lines := []string{
+		shopText(lang, "👥 <b>زیرمجموعه‌گیری</b>", "👥 <b>Invite friends</b>"), "",
+	}
+	if percent > 0 {
+		lines = append(lines, fmt.Sprintf(shopText(lang,
+			"از هر خرید زیرمجموعه‌تان <b>%d٪</b> پورسانت به کیف پول شما اضافه می‌شود.",
+			"You earn <b>%d%%</b> commission to your wallet on every purchase by your invitees."), percent))
+	} else {
+		lines = append(lines, shopText(lang,
+			"لینک دعوت شما اینجاست؛ پورسانت در حال حاضر فعال نیست.",
+			"Your invite link is below; commission is not active right now."))
+	}
+	lines = append(lines, "",
+		shopText(lang, "لینک دعوت شما:", "Your invite link:"),
+		"<code>"+sbEsc(link)+"</code>", "",
+		fmt.Sprintf("%s: <b>%d</b> · %s: <b>%s</b>",
+			shopText(lang, "زیرمجموعه", "Invitees"), invited,
+			shopText(lang, "پورسانت گرفته‌شده", "Commission earned"),
+			sbFormatPrice(earned, lang)))
+	rows := [][]map[string]any{}
+	if len([]rune(link)) <= 256 {
+		rows = append(rows, []map[string]any{
+			kbCopyButton(shopText(lang, "📋 کپی لینک دعوت", "📋 Copy invite link"), link),
+		})
+	}
+	rows = append(rows, sbMainRow(lang))
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+// --- pay choice -----------------------------------------------------------------
+
+// payChoiceNeeded: the buyer picks how to pay only when there is a
+// real choice — wallet can cover it, online payment is configured,
+// or the due is zero. Card-only shops keep the original screen.
+func (rt *salesBotRuntime) payChoiceNeeded(u *salesBotUser, plan service.SalesPlan) bool {
+	due := plan.Price - rt.sessionDiscount(u.Session, plan.Price)
+	if due == 0 {
+		return true
+	}
+	if rt.walletEnabled() && u.WalletBalance >= due {
+		return true
+	}
+	return len(rt.enabledGateways()) > 0 && rt.ws.salesPublicOrigin() != ""
+}
+
+func (rt *salesBotRuntime) showPayChoice(chatID int64, lang string, u *salesBotUser, plan service.SalesPlan) {
+	due := plan.Price - rt.sessionDiscount(u.Session, plan.Price)
+	lines := []string{
+		shopText(lang, "💳 <b>پرداخت</b>", "💳 <b>Payment</b>"), "",
+		fmt.Sprintf("%s: <b>%s</b>", sbTr(lang, "amount_due"), sbFormatPrice(due, lang)),
+	}
+	rows := [][]map[string]any{}
+	if due == 0 {
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "🎉 فعال‌سازی رایگان", "🎉 Activate for free"), "paymethod:free"),
+		})
+	} else {
+		if rt.walletEnabled() {
+			if u.WalletBalance >= due {
+				rows = append(rows, []map[string]any{
+					kbButton(fmt.Sprintf(shopText(lang, "👛 پرداخت با کیف پول (%s)", "👛 Pay with wallet (%s)"),
+						sbFormatPrice(u.WalletBalance, lang)), "paymethod:wallet"),
+				})
+			} else if u.WalletBalance > 0 {
+				lines = append(lines, fmt.Sprintf(shopText(lang,
+					"موجودی کیف پول (%s) برای این سفارش کافی نیست.",
+					"Wallet balance (%s) does not cover this order."),
+					sbFormatPrice(u.WalletBalance, lang)))
+			}
+		}
+		if rt.ws.salesPublicOrigin() != "" {
+			for _, def := range rt.enabledGateways() {
+				rows = append(rows, []map[string]any{
+					kbButton("🌐 "+rt.gatewayConfig(def.ID).buyerLabel(def, lang),
+						"paymethod:online:"+def.ID),
+				})
+			}
+		} else if len(rt.enabledGateways()) > 0 {
+			lines = append(lines, shopText(lang, shopNoDomainFA, shopNoDomainEN))
+		}
+		if sbValidCard(rt.cfg.CardNumber) {
+			rows = append(rows, []map[string]any{
+				kbButton(shopText(lang, "💳 کارت‌به‌کارت", "💳 Card-to-card"), "paymethod:card"),
+			})
+		}
+	}
+	rows = append(rows, sbBackCancelRow(lang, "menu:main"))
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+// finishBotCheckout runs createPlanOrder from the confirm session
+// and renders the outcome (delivery already sent by settle).
+func (rt *salesBotRuntime) finishBotCheckout(chatID int64, lang string, u *salesBotUser,
+	plan service.SalesPlan, payMethod, gatewayID string) {
+	kind, clientID, coupon := u.Session.Kind, u.Session.PanelClientID, u.Session.CouponCode
+	order, payURL, err := rt.createPlanOrder(u, kind, plan, clientID, coupon, payMethod, gatewayID, "")
+	u.clearSession()
+	if err != nil {
+		if ce, ok := err.(*checkoutError); ok {
+			rt.presentHTML(chatID, checkoutErrText(lang, ce.code),
+				inlineKeyboard(sbMainRow(lang)))
+			return
+		}
+		// Paid but provisioning needs the admin; the buyer is told
+		// plainly and the order is already in the admin queue.
+		rt.presentHTML(chatID, shopText(lang,
+			"✅ پرداخت ثبت شد؛ اشتراک شما در حال آماده‌سازی است و به‌زودی همین‌جا ارسال می‌شود.",
+			"✅ Payment recorded; your subscription is being prepared and will arrive here shortly."),
+			inlineKeyboard(sbMainRow(lang)))
+		return
+	}
+	if payURL != "" {
+		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>\n%s: <b>%s</b>",
+			shopText(lang, "🌐 <b>پرداخت آنلاین</b>\nبا دکمهٔ زیر پرداخت کنید؛ بعد از پرداخت، اشتراک خودکار همین‌جا ارسال می‌شود.",
+				"🌐 <b>Online payment</b>\nPay with the button below; your subscription arrives here automatically after payment."),
+			sbTr(lang, "order_code"), sbOrderCode(order.ID),
+			sbTr(lang, "amount_due"), sbFormatPrice(order.Price, lang)),
+			inlineKeyboard(
+				[]map[string]any{kbURLButton(shopText(lang, "🌐 پرداخت", "🌐 Pay now"), payURL)},
+				sbMainRow(lang)))
+		return
+	}
+	// Wallet/free: delivery card was already sent by settlePaidOrder.
+	rt.presentHTML(chatID, shopText(lang, "✅ سفارش شما انجام شد.", "✅ Your order is complete."),
+		inlineKeyboard(
+			[]map[string]any{kbButton(sbTr(lang, "menu_subs"), "menu:subs")},
+			sbMainRow(lang)))
+}
+
+// --- top-up screens ---------------------------------------------------------------
+
+func (rt *salesBotRuntime) showTopupAmounts(chatID int64, lang string, u *salesBotUser) {
+	if !rt.walletEnabled() {
+		rt.showWallet(chatID, lang, u)
+		return
+	}
+	rows := [][]map[string]any{}
+	for _, amount := range []int64{50000, 100000, 200000, 500000} {
+		rows = append(rows, []map[string]any{
+			kbButton(sbFormatPrice(amount, lang), "topup:amount:"+strconv.FormatInt(amount, 10)),
+		})
+	}
+	rows = append(rows,
+		[]map[string]any{kbButton(shopText(lang, "✏️ مبلغ دلخواه", "✏️ Custom amount"), "topup:custom")},
+		sbBackCancelRow(lang, "menu:wallet"))
+	rt.presentHTML(chatID, shopText(lang,
+		"👛 <b>شارژ کیف پول</b>\nمبلغ شارژ را انتخاب کنید:",
+		"👛 <b>Top up wallet</b>\nChoose the amount:"),
+		inlineKeyboard(rows...))
+}
+
+func (rt *salesBotRuntime) showTopupPayChoice(chatID int64, lang string, u *salesBotUser, amount int64) {
+	u.SessionState = "topup_pay_choice"
+	u.Session = salesBotSession{TopupAmount: amount}
+	rt.touchSession(u)
+	lines := []string{
+		shopText(lang, "👛 <b>شارژ کیف پول</b>", "👛 <b>Top up wallet</b>"), "",
+		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "مبلغ شارژ", "Top-up amount"),
+			sbFormatPrice(amount, lang)),
+	}
+	rows := [][]map[string]any{}
+	if rt.ws.salesPublicOrigin() != "" {
+		for _, def := range rt.enabledGateways() {
+			rows = append(rows, []map[string]any{
+				kbButton("🌐 "+rt.gatewayConfig(def.ID).buyerLabel(def, lang),
+					"topup:online:"+def.ID),
+			})
+		}
+	} else if len(rt.enabledGateways()) > 0 {
+		lines = append(lines, shopText(lang, shopNoDomainFA, shopNoDomainEN))
+	}
+	if sbValidCard(rt.cfg.CardNumber) {
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "💳 کارت‌به‌کارت", "💳 Card-to-card"), "topup:card"),
+		})
+	}
+	if len(rows) == 0 {
+		lines = append(lines, sbTr(lang, "card_missing"))
+	}
+	rows = append(rows, sbBackCancelRow(lang, "menu:wallet"))
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+func (rt *salesBotRuntime) showTopupCard(chatID int64, lang string, u *salesBotUser) {
+	amount := u.Session.TopupAmount
+	if amount < shopTopupMin || !sbValidCard(rt.cfg.CardNumber) {
+		rt.presentHTML(chatID, sbTr(lang, "card_missing"), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
+	u.SessionState = "awaiting_topup_receipt"
+	rt.touchSession(u)
+	lines := []string{
+		sbTr(lang, "pay_title"), "",
+		fmt.Sprintf("💰 %s: <b>%s</b>", sbTr(lang, "amount_due"), sbFormatPrice(amount, lang)),
+		"", sbTr(lang, "card_number") + ":",
+		"<code>" + sbEsc(strings.TrimSpace(rt.cfg.CardNumber)) + "</code>",
+	}
+	if holder := strings.TrimSpace(rt.cfg.CardHolder); holder != "" {
+		lines = append(lines, fmt.Sprintf("%s: %s", sbTr(lang, "card_holder"), sbEsc(holder)))
+	}
+	lines = append(lines, "", sbTr(lang, "receipt_prompt"))
+	rows := [][]map[string]any{}
+	if card := strings.TrimSpace(rt.cfg.CardNumber); len([]rune(card)) <= 256 {
+		rows = append(rows, []map[string]any{kbCopyButton(sbTr(lang, "copy_card"), card)})
+	}
+	rows = append(rows, []map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")})
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+// --- tickets screens ----------------------------------------------------------------
+
+func (rt *salesBotRuntime) showTickets(chatID int64, lang string, u *salesBotUser) {
+	u.clearSession()
+	var mine []*salesTicket
+	for _, t := range rt.sortedTickets(false) {
+		if t.TelegramUserID == u.ID {
+			mine = append(mine, t)
+		}
+	}
+	lines := []string{shopText(lang, "🎫 <b>تیکت‌های من</b>", "🎫 <b>My tickets</b>"), ""}
+	if len(mine) == 0 {
+		lines = append(lines, shopText(lang, "تیکتی ندارید.", "You have no tickets."))
+	}
+	rows := [][]map[string]any{
+		{kbButton(shopText(lang, "🎫 تیکت جدید", "🎫 New ticket"), "ticket:new")},
+	}
+	shown := mine
+	if len(shown) > 6 {
+		shown = shown[:6]
+	}
+	for _, t := range shown {
+		first := ""
+		if len(t.Messages) > 0 {
+			first = sbTruncateRunes(t.Messages[0].Text, 60)
+		}
+		lines = append(lines, fmt.Sprintf("#%d · %s · %s", t.ID,
+			ticketStatusText(lang, t.Status), sbEsc(first)))
+		rows = append(rows, []map[string]any{
+			kbButton(fmt.Sprintf("🎫 #%d", t.ID), "ticket:view:"+strconv.FormatInt(t.ID, 10)),
+		})
+	}
+	rows = append(rows, sbMainRow(lang))
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+func (rt *salesBotRuntime) showTicket(chatID int64, lang string, u *salesBotUser, id int64) {
+	t, ok := rt.state.Tickets[strconv.FormatInt(id, 10)]
+	if !ok || t.TelegramUserID != u.ID {
+		rt.showTickets(chatID, lang, u)
+		return
+	}
+	rows := [][]map[string]any{}
+	if t.Status != "closed" {
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "✏️ پاسخ", "✏️ Reply"), "ticket:reply:"+strconv.FormatInt(id, 10)),
+			kbButton(shopText(lang, "🔒 بستن تیکت", "🔒 Close ticket"), "ticket:close:"+strconv.FormatInt(id, 10)),
+		})
+	}
+	rows = append(rows, []map[string]any{
+		kbButton(sbTr(lang, "menu_tickets"), "menu:tickets"),
+	}, sbMainRow(lang))
+	rt.presentHTML(chatID, rt.ticketCard(lang, t, false), inlineKeyboard(rows...))
+}
+
+// --- callback + session routing -------------------------------------------------------
+
+// shopCallback handles shop buyer callbacks; false = not ours.
+func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUser, cb *tgCallback, data string) bool {
+	answer := func() { rt.answerCallback(cb.ID, "") }
+	switch {
+	case data == "menu:wallet":
+		answer()
+		rt.showWallet(chatID, lang, u)
+	case data == "menu:referral":
+		answer()
+		rt.showReferral(chatID, lang, u)
+	case data == "menu:tickets":
+		answer()
+		rt.showTickets(chatID, lang, u)
+	case data == "wallet:topup":
+		answer()
+		rt.showTopupAmounts(chatID, lang, u)
+	case data == "wallet:gift":
+		answer()
+		u.SessionState = "awaiting_gift"
+		u.Session = salesBotSession{}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, shopText(lang,
+			"🎁 <b>کد هدیه</b>\nکد را بفرستید تا مبلغش به کیف پول شما اضافه شود.",
+			"🎁 <b>Gift code</b>\nSend the code and its amount lands in your wallet."),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+	case strings.HasPrefix(data, "topup:amount:"):
+		answer()
+		amount, _ := strconv.ParseInt(strings.TrimPrefix(data, "topup:amount:"), 10, 64)
+		if amount < shopTopupMin || amount > shopTopupMax {
+			rt.showTopupAmounts(chatID, lang, u)
+			return true
+		}
+		rt.showTopupPayChoice(chatID, lang, u, amount)
+	case data == "topup:custom":
+		answer()
+		u.SessionState = "awaiting_topup_amount"
+		u.Session = salesBotSession{}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, shopText(lang,
+			fmt.Sprintf("مبلغ شارژ را به تومان بفرستید (بین %s تا %s).",
+				sbFormatPrice(shopTopupMin, lang), sbFormatPrice(shopTopupMax, lang)),
+			fmt.Sprintf("Send the top-up amount in Toman (between %s and %s).",
+				sbFormatPrice(shopTopupMin, lang), sbFormatPrice(shopTopupMax, lang))),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+	case data == "topup:card":
+		answer()
+		if u.SessionState != "topup_pay_choice" {
+			rt.showWallet(chatID, lang, u)
+			return true
+		}
+		rt.showTopupCard(chatID, lang, u)
+	case strings.HasPrefix(data, "topup:online:"):
+		answer()
+		if u.SessionState != "topup_pay_choice" {
+			rt.showWallet(chatID, lang, u)
+			return true
+		}
+		amount := u.Session.TopupAmount
+		order, payURL, err := rt.createTopupOrder(u, amount, "online",
+			strings.TrimPrefix(data, "topup:online:"), "")
+		u.clearSession()
+		if err != nil {
+			code := "online_unavailable"
+			if ce, ok := err.(*checkoutError); ok {
+				code = ce.code
+			}
+			rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
+		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>\n%s: <b>%s</b>",
+			shopText(lang, "🌐 <b>پرداخت آنلاین</b>\nبا دکمهٔ زیر پرداخت کنید؛ کیف پول بعد از پرداخت خودکار شارژ می‌شود.",
+				"🌐 <b>Online payment</b>\nPay with the button below; your wallet is credited automatically after payment."),
+			sbTr(lang, "order_code"), sbOrderCode(order.ID),
+			shopText(lang, "مبلغ شارژ", "Top-up amount"), sbFormatPrice(order.Price, lang)),
+			inlineKeyboard(
+				[]map[string]any{kbURLButton(shopText(lang, "🌐 پرداخت", "🌐 Pay now"), payURL)},
+				sbMainRow(lang)))
+	case data == "coupon:enter":
+		answer()
+		if u.SessionState != "awaiting_confirm" {
+			rt.showMenu(chatID, lang, u.ID, "")
+			return true
+		}
+		u.SessionState = "awaiting_coupon"
+		rt.touchSession(u)
+		rt.presentHTML(chatID, shopText(lang,
+			"🎟 کد تخفیف را بفرستید.", "🎟 Send your discount code."),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+	case data == "coupon:clear":
+		answer()
+		u.Session.CouponCode = ""
+		if plan, ok := rt.planByID(u.Session.PlanID); ok && u.SessionState == "awaiting_confirm" {
+			rt.askConfirm(chatID, lang, u, plan)
+		} else {
+			rt.showMenu(chatID, lang, u.ID, "")
+		}
+	case strings.HasPrefix(data, "paymethod:"):
+		answer()
+		plan, ok := rt.planByID(u.Session.PlanID)
+		if !ok || u.SessionState != "awaiting_confirm" {
+			rt.presentHTML(chatID, sbTr(lang, "stale_button"), inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
+		method := strings.TrimPrefix(data, "paymethod:")
+		switch {
+		case method == "card":
+			rt.showPayment(chatID, lang, u, plan)
+		case method == "wallet" || method == "free":
+			rt.finishBotCheckout(chatID, lang, u, plan, method, "")
+		case strings.HasPrefix(method, "online:"):
+			rt.finishBotCheckout(chatID, lang, u, plan, "online", strings.TrimPrefix(method, "online:"))
+		default:
+			rt.showPayChoice(chatID, lang, u, plan)
+		}
+	case data == "ticket:new":
+		answer()
+		u.SessionState = "awaiting_ticket"
+		u.Session = salesBotSession{}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, shopText(lang,
+			"🎫 <b>تیکت جدید</b>\nمشکل یا سؤال‌تان را در یک پیام بنویسید؛ پاسخ همین‌جا می‌آید.",
+			"🎫 <b>New ticket</b>\nWrite your issue in one message; the reply arrives here."),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+	case strings.HasPrefix(data, "ticket:view:"):
+		answer()
+		id, _ := strconv.ParseInt(strings.TrimPrefix(data, "ticket:view:"), 10, 64)
+		rt.showTicket(chatID, lang, u, id)
+	case strings.HasPrefix(data, "ticket:reply:"):
+		answer()
+		id, _ := strconv.ParseInt(strings.TrimPrefix(data, "ticket:reply:"), 10, 64)
+		t, ok := rt.state.Tickets[strconv.FormatInt(id, 10)]
+		if !ok || t.TelegramUserID != u.ID || t.Status == "closed" {
+			rt.showTickets(chatID, lang, u)
+			return true
+		}
+		u.SessionState = "awaiting_ticket_reply"
+		u.Session = salesBotSession{TicketID: id}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, shopText(lang,
+			fmt.Sprintf("✏️ پاسخ تیکت #%d را بفرستید.", id),
+			fmt.Sprintf("✏️ Send your reply to ticket #%d.", id)),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+	case strings.HasPrefix(data, "ticket:close:"):
+		answer()
+		id, _ := strconv.ParseInt(strings.TrimPrefix(data, "ticket:close:"), 10, 64)
+		if t, ok := rt.state.Tickets[strconv.FormatInt(id, 10)]; ok && t.TelegramUserID == u.ID {
+			t.Status = "closed"
+			t.UpdatedAt = rt.now
+			rt.saveState()
+		}
+		rt.showTickets(chatID, lang, u)
+	default:
+		return false
+	}
+	return true
+}
+
+// shopSessionMessage handles typed steps of shop flows.
+func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *salesBotUser, msg *tgMessage, text string) {
+	switch u.SessionState {
+	case "awaiting_coupon":
+		plan, ok := rt.planByID(u.Session.PlanID)
+		if !ok {
+			u.clearSession()
+			rt.showMenu(chatID, lang, u.ID, "")
+			return
+		}
+		code := normalizeCouponCode(text)
+		discount, reason := rt.couponDiscountFor(code, plan.Price, u.ID)
+		u.SessionState = "awaiting_confirm"
+		if reason != "" {
+			_ = rt.sendHTML(chatID, "⚠️ "+couponReasonText(lang, reason), nil)
+			rt.editMsgID = 0
+		} else {
+			u.Session.CouponCode = code
+			_ = rt.sendHTML(chatID, fmt.Sprintf("🎟 %s: −%s",
+				shopText(lang, "کد تخفیف اعمال شد", "Discount applied"),
+				sbFormatPrice(discount, lang)), nil)
+			rt.editMsgID = 0
+		}
+		rt.askConfirm(chatID, lang, u, plan)
+	case "awaiting_gift":
+		amount, reason := rt.redeemGift(u, text)
+		u.clearSession()
+		if reason != "" {
+			msgText := couponReasonText(lang, reason)
+			if reason == "is_discount" {
+				msgText = shopText(lang, "این کد تخفیف است؛ هنگام خرید واردش کنید.", "This is a discount code; enter it at checkout.")
+			}
+			rt.presentHTML(chatID, "⚠️ "+msgText, inlineKeyboard(sbMainRow(lang)))
+			return
+		}
+		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <b>%s</b>\n%s: <b>%s</b>",
+			shopText(lang, "🎁 <b>کد هدیه اعمال شد.</b>", "🎁 <b>Gift code redeemed.</b>"),
+			shopText(lang, "مبلغ هدیه", "Gift amount"), sbFormatPrice(amount, lang),
+			shopText(lang, "موجودی کیف پول", "Wallet balance"), sbFormatPrice(u.WalletBalance, lang)),
+			inlineKeyboard(
+				[]map[string]any{kbButton(sbTr(lang, "menu_buy"), "menu:buy")},
+				sbMainRow(lang)))
+	case "awaiting_topup_amount":
+		amount, ok := sbParseAmount(text)
+		if !ok || amount < shopTopupMin || amount > shopTopupMax {
+			rt.presentHTML(chatID, "⚠️ "+checkoutErrText(lang, "amount_invalid"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return
+		}
+		rt.showTopupPayChoice(chatID, lang, u, amount)
+	case "awaiting_topup_receipt":
+		receipt := text
+		if receipt == "" {
+			receipt = strings.TrimSpace(msg.Caption)
+		}
+		fileID, fileKind := "", ""
+		if len(msg.Photo) > 0 {
+			fileID, fileKind = msg.Photo[len(msg.Photo)-1].FileID, "photo"
+		} else if msg.Document != nil && msg.Document.FileID != "" {
+			fileID, fileKind = msg.Document.FileID, "document"
+		}
+		if receipt == "" && fileID == "" {
+			rt.presentHTML(chatID, sbTr(lang, "receipt_prompt"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return
+		}
+		amount := u.Session.TopupAmount
+		if receipt == "" {
+			receipt = sbTr(lang, "receipt_photo")
+		}
+		order, _, err := rt.createTopupOrder(u, amount, "card", "", receipt)
+		u.clearSession()
+		if err != nil {
+			code := "amount_invalid"
+			if ce, ok := err.(*checkoutError); ok {
+				code = ce.code
+			}
+			rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
+		if fileID != "" {
+			order.ReceiptFileID, order.ReceiptKind = fileID, fileKind
+			rt.saveState()
+		}
+		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>",
+			shopText(lang, "⏳ <b>درخواست شارژ ثبت شد</b>\nبعد از بررسی رسید، کیف پول شما شارژ می‌شود.",
+				"⏳ <b>Top-up registered</b>\nYour wallet is credited after the receipt is checked."),
+			sbTr(lang, "order_code"), sbOrderCode(order.ID)),
+			inlineKeyboard(sbMainRow(lang)))
+	case "awaiting_ticket":
+		body := text
+		if body == "" {
+			body = strings.TrimSpace(msg.Caption)
+		}
+		if body == "" {
+			rt.presentHTML(chatID, shopText(lang, "متن تیکت را بفرستید.", "Send the ticket text."),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return
+		}
+		recent := 0
+		for _, t := range rt.state.Tickets {
+			if t.TelegramUserID == u.ID && t.CreatedAt > rt.now-3600 {
+				recent++
+			}
+		}
+		u.clearSession()
+		if recent >= 5 {
+			rt.presentHTML(chatID, sbTr(lang, "duplicate_order"), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
+		t := rt.createTicket(u, sbTruncateRunes(body, 2000))
+		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
+			"🎫 تیکت #%d ثبت شد؛ پاسخ همین‌جا می‌آید.", "🎫 Ticket #%d created; the reply arrives here."), t.ID),
+			inlineKeyboard(
+				[]map[string]any{kbButton(sbTr(lang, "menu_tickets"), "menu:tickets")},
+				sbMainRow(lang)))
+	case "awaiting_ticket_reply":
+		id := u.Session.TicketID
+		u.clearSession()
+		t, ok := rt.state.Tickets[strconv.FormatInt(id, 10)]
+		if !ok || t.TelegramUserID != u.ID || t.Status == "closed" || text == "" {
+			rt.showTickets(chatID, lang, u)
+			return
+		}
+		t.Messages = append(t.Messages, salesTicketMsg{From: "buyer", Text: sbTruncateRunes(text, 2000), At: rt.now})
+		t.Status = "open"
+		t.UpdatedAt = rt.now
+		rt.saveState()
+		rt.notifyAdminTicket(t)
+		rt.showTicket(chatID, lang, u, id)
+	}
+}

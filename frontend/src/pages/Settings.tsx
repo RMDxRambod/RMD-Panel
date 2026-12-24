@@ -3,24 +3,25 @@ import {
   AppstoreOutlined,
   ArrowLeftOutlined,
   BarChartOutlined,
-  CloudUploadOutlined,
+  BgColorsOutlined,
+  DatabaseOutlined,
   ExportOutlined,
   FileTextOutlined,
   GlobalOutlined,
   LockOutlined,
   RightOutlined,
+  RobotOutlined,
   SafetyCertificateOutlined,
-  SettingOutlined,
-  ShoppingOutlined,
-  TeamOutlined,
+  SyncOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, Card, Grid, Space, Typography } from 'antd'
+import { Alert, Button, Card, Grid, Segmented as AntSegmented, Space, Typography } from 'antd'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router'
 import { ADMIN_BASE } from '../api/client'
 import { PageHeader } from '../components/ui'
 import { errText, useConfig } from '../lib/panel'
+import { useMode, type Mode } from '../theme'
 import CertificatesTab from './settings/CertificatesTab'
 import GeneralTab from './settings/GeneralTab'
 import NetworkTab from './settings/NetworkTab'
@@ -34,13 +35,21 @@ import StatsTab from './settings/StatsTab'
 import SubscriptionTab from './settings/SubscriptionTab'
 import UpdateTab from './settings/UpdateTab'
 
-// Clean settings: a short section list (General/Brand, Sales bot,
-// Backup, Admins, Advanced) beside one clean form pane. Advanced is itself
-// a list of rows — technical tabs, stats, policies/logs/API/guide and the
-// classic panel — each opening its own pane with a back link, never a row
-// of buttons. Legacy ?tab= values still map onto this layout.
-const TABS = ['brand', 'bot', 'backup', 'admins', 'advanced'] as const
-const ADVANCED_TABS = ['general', 'security', 'subscription', 'certs', 'network', 'update', 'stats', 'apiguide'] as const
+// Settings unified with the host panel: the sidebar accordion and this
+// page share one tab set — General / Sales bot / Backup / Appearance /
+// Update / Advanced — each mapped to the real server pane that owns it:
+//   general    -> relay/session/admin-path (GeneralTab) + staff accounts
+//   bot        -> sales bot (SalesBotSection)
+//   backup     -> encrypted backup (BackupSection)
+//   appearance -> neon/slogan/language (BrandSection) + theme mode
+//   update     -> panel update (UpdateTab)
+//   advanced   -> security, subscription portal, certificates, resolvers,
+//                 stats, policies/logs/API/guide, API guide, classic panel
+// Nothing was dropped: admins moved under General (the host keeps the
+// account there), brand became Appearance, and update was promoted out of
+// Advanced. Legacy ?tab= values still resolve to their new home.
+const TABS = ['general', 'bot', 'backup', 'appearance', 'update', 'advanced'] as const
+const ADVANCED_TABS = ['security', 'subscription', 'certs', 'network', 'stats', 'apiguide'] as const
 
 type Tab = (typeof TABS)[number]
 type AdvancedTab = (typeof ADVANCED_TABS)[number]
@@ -49,8 +58,9 @@ function resolveTab(raw: string | null, sub: string | null): { tab: Tab; sub: Ad
   if (raw && (ADVANCED_TABS as readonly string[]).includes(raw)) {
     return { tab: 'advanced', sub: raw as AdvancedTab }
   }
-  if (raw === 'panel') return { tab: 'brand', sub: null }
-  const tab = raw && (TABS as readonly string[]).includes(raw) ? (raw as Tab) : 'brand'
+  if (raw === 'brand' || raw === 'panel') return { tab: 'appearance', sub: null }
+  if (raw === 'admins') return { tab: 'general', sub: null }
+  const tab = raw && (TABS as readonly string[]).includes(raw) ? (raw as Tab) : 'general'
   const adv = sub && (ADVANCED_TABS as readonly string[]).includes(sub) ? (sub as AdvancedTab) : null
   return { tab, sub: tab === 'advanced' ? adv : null }
 }
@@ -65,16 +75,34 @@ function ListRow({ icon, label, onClick }: { icon: ReactNode; label: string; onC
   )
 }
 
+// Appearance also owns the theme mode (light / dark / ultra), the same
+// control the profile menu carries — a real switch, not a preview.
+function AppearancePane() {
+  const { t } = useTranslation()
+  const { mode, setMode } = useMode()
+  const modes: Mode[] = ['light', 'dark', 'ultra']
+  return (
+    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      <BrandSection />
+      <Card title={t('common.theme')}>
+        <AntSegmented
+          value={mode}
+          onChange={(v) => setMode(v as Mode)}
+          options={modes.map((m) => ({ value: m, label: t(`common.${m}`) }))}
+        />
+      </Card>
+    </Space>
+  )
+}
+
 function AdvancedSettings({ sub, onSub }: { sub: AdvancedTab | null; onSub: (k: AdvancedTab | null) => void }) {
   const { t } = useTranslation()
   const nav = useNavigate()
   const panes: Record<AdvancedTab, ReactNode> = {
-    general: <GeneralTab />,
     security: <SecurityTab />,
     subscription: <SubscriptionTab />,
     certs: <CertificatesTab />,
     network: <NetworkTab />,
-    update: <UpdateTab />,
     stats: <StatsTab />,
     apiguide: <ApiGuideSection />,
   }
@@ -93,13 +121,11 @@ function AdvancedSettings({ sub, onSub }: { sub: AdvancedTab | null; onSub: (k: 
   }
   return (
     <Card styles={{ body: { padding: '6px 0' } }}>
-      <ListRow icon={<SettingOutlined />} label={t('settings.tabs.general')} onClick={() => onSub('general')} />
       <ListRow icon={<LockOutlined />} label={t('settings.tabs.security')} onClick={() => onSub('security')} />
       <ListRow icon={<GlobalOutlined />} label={t('settings.tabs.subscription')} onClick={() => onSub('subscription')} />
       <ListRow icon={<SafetyCertificateOutlined />} label={t('settings.tabs.certs')} onClick={() => onSub('certs')} />
       <ListRow icon={<ApiOutlined />} label={t('settings.tabs.network')} onClick={() => onSub('network')} />
       <ListRow icon={<BarChartOutlined />} label={t('settings.tabs.stats')} onClick={() => onSub('stats')} />
-      <ListRow icon={<CloudUploadOutlined />} label={t('settings.tabs.update')} onClick={() => onSub('update')} />
       <ListRow icon={<SafetyCertificateOutlined />} label={t('nav.policies')} onClick={() => nav('/policies')} />
       <ListRow icon={<FileTextOutlined />} label={t('nav.logs')} onClick={() => nav('/logs')} />
       <ListRow icon={<ApiOutlined />} label={t('nav.api')} onClick={() => nav('/api')} />
@@ -119,10 +145,16 @@ export default function Settings() {
   const { tab: active, sub } = resolveTab(params.get('tab'), params.get('sub'))
 
   const panes: Record<Tab, ReactNode> = {
-    brand: <BrandSection />,
+    general: (
+      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+        <GeneralTab />
+        <AdminsSection />
+      </Space>
+    ),
     bot: <SalesBotSection />,
     backup: <BackupSection />,
-    admins: <AdminsSection />,
+    appearance: <AppearancePane />,
+    update: <UpdateTab />,
     advanced: (
       <AdvancedSettings
         sub={sub}
@@ -132,11 +164,12 @@ export default function Settings() {
   }
 
   const sections: { key: Tab; icon: ReactNode; label: string }[] = [
-    { key: 'brand', icon: <SettingOutlined />, label: t('settings.tabs.brand') },
-    { key: 'bot', icon: <ShoppingOutlined />, label: t('settings.tabs.bot') },
-    { key: 'backup', icon: <CloudUploadOutlined />, label: t('settings.tabs.backup') },
-    { key: 'admins', icon: <TeamOutlined />, label: t('settings.tabs.admins') },
-    { key: 'advanced', icon: <AppstoreOutlined />, label: t('settings.tabs.advanced') },
+    { key: 'general', icon: <GlobalOutlined />, label: t('settings.tabs.general') },
+    { key: 'bot', icon: <RobotOutlined />, label: t('settings.tabs.bot') },
+    { key: 'backup', icon: <DatabaseOutlined />, label: t('settings.tabs.backup') },
+    { key: 'appearance', icon: <BgColorsOutlined />, label: t('settings.tabs.appearance') },
+    { key: 'update', icon: <SyncOutlined />, label: t('settings.tabs.update') },
+    { key: 'advanced', icon: <ApiOutlined />, label: t('settings.tabs.advanced') },
   ]
 
   const go = (k: Tab) => setParams({ tab: k }, { replace: true })

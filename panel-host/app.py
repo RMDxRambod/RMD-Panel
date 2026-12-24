@@ -541,6 +541,82 @@ def user_download_enabled(user):
         "0", "false", "off", "no")
 
 
+# Per-user gaming category selection (server-panel custom_policies).
+# Stored in node_users.custom_policies as '' (inherit every globally
+# enabled category) or a JSON list of enable_* keys (explicit
+# selection; '[]' means no category). Sync intersects the selection
+# with the global plan rules, so a globally-off category can never be
+# sold per user, exactly like the server panel.
+NO_POLICY_SENTINEL = "enable_none"
+
+
+def parse_custom_policies(raw):
+    """Explicit selection list, or None when inheriting globals."""
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        values = [str(v).strip() for v in raw]
+    else:
+        text = str(raw).strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = [v.strip() for v in text.split(",")]
+        if not isinstance(parsed, list):
+            return None
+        values = [str(v).strip() for v in parsed]
+    return [k for k in PLAN_POLICY_KEYS if k in set(values)]
+
+
+def normalize_custom_policies_input(value):
+    """Validate an API/form selection; return the stored string.
+
+    None means inherit (stored ''); a list is an explicit selection
+    (possibly empty). Unknown/locked keys are rejected so a typo can
+    never silently strip or widen a user's categories.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        value = [v.strip() for v in value.split(",") if v.strip()]
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("custom_policies must be a list")
+    seen = set()
+    for item in value:
+        key = str(item).strip()
+        if key not in PLAN_POLICY_KEYS:
+            raise ValueError("unknown or locked policy %r" % (key,))
+        seen.add(key)
+    return json.dumps([k for k in PLAN_POLICY_KEYS if k in seen])
+
+
+def user_custom_policies(user):
+    """Explicit per-user selection list, or None when inheriting."""
+    try:
+        raw = user["custom_policies"]
+    except Exception:
+        return None
+    return parse_custom_policies(raw)
+
+
+def effective_custom_policies(user, global_keys):
+    """Categories actually synced for one user (global ∩ selection).
+
+    An empty result is sent as the enable_none sentinel: on the node
+    an empty custom_policies list means "inherit globals", so the
+    sentinel (an unknown key, which matches nothing) is the only way
+    to say "no category" without widening access back up.
+    """
+    selection = user_custom_policies(user)
+    if selection is None:
+        effective = [k for k in PLAN_POLICY_KEYS if k in set(global_keys)]
+    else:
+        effective = [k for k in selection if k in set(global_keys)]
+    return effective or [NO_POLICY_SENTINEL]
+
+
 def plan_labels(allowed, lang="fa"):
     plans = normalize_allowed_plans(allowed, allow_empty=True)
     if not plans:
@@ -1116,6 +1192,9 @@ CREATE TABLE IF NOT EXISTS gateways (
     -- Last heartbeat usage stats (dns_queries/cache/relays/...),
     -- JSON object reported by the node agent.
     stats_json TEXT NOT NULL DEFAULT '{}',
+    -- Monotonic cache-flush command sequence synced to the node;
+    -- the agent flushes tenant DNS caches when it advances.
+    cache_flush_seq INTEGER NOT NULL DEFAULT 0,
     -- Admin-editable connection-guide values (advanced settings);
     -- empty = derive from domain/server_ip.
     guide_primary TEXT NOT NULL DEFAULT '',
@@ -1158,6 +1237,9 @@ CREATE TABLE IF NOT EXISTS node_users (
     -- domains go through the service), 0 = closed (direct).
     -- Default open for every creation path and legacy rows.
     download_enabled INTEGER NOT NULL DEFAULT 1,
+    -- '' = inherit global gaming categories; JSON list of enable_*
+    -- keys = explicit per-user selection ('[]' = none).
+    custom_policies TEXT NOT NULL DEFAULT '',
     auto_renew INTEGER NOT NULL DEFAULT 0,
     -- Owning reseller; NULL/'' = created directly by the admin.
     reseller_id TEXT NOT NULL DEFAULT '',
@@ -1822,7 +1904,8 @@ def migrate_db(conn):
             ("guide_secondary", "TEXT NOT NULL DEFAULT ''"),
             ("guide_doh_url", "TEXT NOT NULL DEFAULT ''"),
             ("guide_public_ip", "TEXT NOT NULL DEFAULT ''"),
-            ("owner_reseller_id", "TEXT NOT NULL DEFAULT ''")):
+            ("owner_reseller_id", "TEXT NOT NULL DEFAULT ''"),
+            ("cache_flush_seq", "INTEGER NOT NULL DEFAULT 0")):
         if gateway_cols and name not in gateway_cols:
             conn.execute("ALTER TABLE gateways ADD COLUMN %s %s"
                          % (name, definition))
@@ -1927,7 +2010,9 @@ def migrate_db(conn):
                 ("traffic_reset_cycle",
                  "TEXT NOT NULL DEFAULT ''"),
                 ("usage_reset_at",
-                 "INTEGER NOT NULL DEFAULT 0"))),
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("custom_policies",
+                 "TEXT NOT NULL DEFAULT ''"))),
             ("sessions", (
                 ("username", "TEXT NOT NULL DEFAULT ''"),
                 ("role", "TEXT NOT NULL DEFAULT 'admin'"),
@@ -3681,7 +3766,8 @@ BACKUP_SECRET_COLUMNS = {
     "gateway_join_codes": ("code_hash",),
 }
 BACKUP_SECRET_SETTING_KEYS = (
-    "admin_password_hash", "totp_secret_enc", "bot_token_enc",
+    "admin_password_hash", "totp_secret_enc", "totp_enabled",
+    "totp_last_counter", "bot_token_enc",
     "backup_bot_token_enc", "dns_sales_gateways_enc",
     "api_key_hash", "api_key_enc",
 )
@@ -3763,6 +3849,13 @@ def restore_central_backup(app, conn, data):
                 # default. A present flag is normalised to 0/1.
                 item["download_enabled"] = (
                     1 if user_download_enabled(item) else 0)
+                try:
+                    item["custom_policies"] = \
+                        normalize_custom_policies_input(
+                            parse_custom_policies(
+                                item.get("custom_policies")))
+                except Exception:
+                    item["custom_policies"] = ""
             if table == "resellers" and not item.get("password_hash"):
                 item["password_hash"] = "!reset-required"
             if table == "panel_admins" \
@@ -4110,7 +4203,7 @@ p{margin:6px 0}.muted{color:var(--muted)}.small{font-size:13px;line-height:1.85}
 .shell{display:flex;min-height:100vh}
 .sidebar{position:sticky;top:0;height:100vh;overflow-y:auto;width:224px;flex:0 0 224px;display:flex;flex-direction:column;padding:18px 14px;border-inline-end:1px solid var(--line);background:rgba(9,11,13,.96);z-index:30}
 .side-brand{display:flex;align-items:center;gap:10px;padding:2px 8px 18px;color:#fff}
-.side-brand img{width:38px;height:38px;object-fit:cover;object-position:left center;border-radius:10px}
+.side-brand img{width:46px;height:46px;object-fit:cover;object-position:left center;border-radius:10px;flex:0 0 auto}
 .side-brand .name{font-weight:850;font-size:14.5px;line-height:1.35;letter-spacing:.4px}
 .side-brand .sub{color:var(--faint);font-size:11.5px;line-height:1.4}
 .side-nav{display:flex;flex-direction:column;gap:3px}
@@ -4256,7 +4349,7 @@ dt{color:var(--muted)}dd{margin:0}
 .empty{text-align:center;color:var(--muted);padding:34px 12px}
 .link-list{display:flex;flex-wrap:wrap;gap:6px 18px;margin:8px 0}
 .brand-hero{text-align:center;margin-bottom:18px}
-.brand-hero img{width:64px;height:64px;border-radius:16px;object-fit:cover;object-position:left center}
+.brand-hero img{width:auto;max-width:min(260px,84vw);height:76px;border-radius:16px;object-fit:contain}
 
 /* ---- sale-package cards (the one pricing editor) ---- */
 .offer-card{border:1px solid var(--line2);border-radius:14px;padding:16px;margin-bottom:14px;background:rgba(255,255,255,.014)}
@@ -4449,7 +4542,7 @@ details:not([open])>.menu{display:none}
 /* ---- Faoxima-style sidebar: sections + collapsible submenus ---- */
 .sidebar{width:264px;flex-basis:264px;padding:14px 12px;background:#090b0e}
 .side-brand{border:1px solid var(--line);border-radius:13px;padding:8px 12px;margin-bottom:6px;background:rgba(255,255,255,.015)}
-.side-brand img{width:34px;height:34px;border-radius:9px}
+.side-brand img{width:44px;height:44px;border-radius:9px;object-fit:cover;object-position:left center}
 .side-brand>span:nth-child(2){flex:1;text-align:start}.side-brand .name,.side-brand .sub{display:block;text-align:start}.side-brand .chev{margin-inline-start:auto;color:var(--faint);font-size:15px;line-height:1}
 .side-section{color:var(--faint);font-size:12px;font-weight:700;margin:18px 12px 7px}
 .side-nav{gap:2px}
@@ -4468,7 +4561,7 @@ details:not([open])>.menu{display:none}
 .side-sub a.active{background:color-mix(in srgb,var(--neon) 15%,#0a0f10);color:var(--neon)}
 .side-badge{margin-inline-start:auto;background:#1a222a;color:#c3d0ca;border-radius:7px;padding:0 8px;font-size:12px;font-weight:700;line-height:1.7}
 .side-foot{justify-content:flex-start;gap:9px;padding:13px 10px 2px;font-size:12.5px}
-.side-foot img{width:24px;height:24px;border-radius:7px;object-fit:cover}
+.side-foot img{width:30px;height:30px;border-radius:7px;object-fit:cover;object-position:left center}
 .side-foot .ver{margin-inline-start:auto;color:var(--muted);font-weight:650}
 .sales-tree{margin:0;padding:0;border:0;gap:2px}
 .sales-tree details.tree-settings{margin:0}
@@ -4849,6 +4942,14 @@ def menu_action(csrf, action_url, label, danger=False, confirm="",
                " danger" if danger else "", attrs, esc(label)))
 
 
+DEFAULT_LOGO_URL = "/assets/rambod-panel.svg"
+
+
+def master_logo_url(req):
+    """Custom master logo (data URL) or the built-in host logo."""
+    return getattr(req, "master_logo", "") or DEFAULT_LOGO_URL
+
+
 def page(req, title, body, authed=False, csrf=""):
     neon = normalize_neon_color(getattr(req, "neon", "")) or DEFAULT_NEON
     lang = getattr(req, "lang", "en")
@@ -4862,9 +4963,10 @@ def page(req, title, body, authed=False, csrf=""):
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link rel="preload" href="/assets/vazirmatn-var.woff2" as="font" type="font/woff2" crossorigin>'
             '<title>%s — RMD PANEL</title>'
-            '<link rel="icon" href="/assets/rambod-panel.svg">'
+            '<link rel="icon" href="%s">'
             '<style>:root{--neon:%s}%s</style></head>'
-            % (lang, direction, esc(title_text), neon, CSS))
+            % (lang, direction, esc(title_text),
+               esc(master_logo_url(req)), neon, CSS))
     lang_switch = ('<span class="lang-switch">'
                    '<a href="/lang/en"%s>EN</a> · '
                    '<a href="/lang/fa"%s>FA</a></span>'
@@ -4942,14 +5044,14 @@ def page(req, title, body, authed=False, csrf=""):
         '<label class="scrim" for="nav-toggle" aria-hidden="true"></label>'
         '<aside class="sidebar">'
         '<a class="side-brand" href="/admin/dashboard">'
-        '<img src="/assets/rambod-panel.svg" alt="" '
+        '<img src="%s" alt="RMD PANEL" '
         'onerror="this.style.display=\'none\'">'
         '<span><span class="name">RMD PANEL</span><br>'
         '<span class="sub">%s</span></span>'
         '<span class="chev">⌄</span></a>'
         '<nav class="side-nav">%s</nav>'
         '<div class="side-foot">'
-        '<img src="/assets/rambod-panel.svg" alt="" '
+        '<img src="%s" alt="RMD PANEL" '
         'onerror="this.style.display=\'none\'">'
         '<span>Version</span><span class="ver">%s</span></div>'
         '</aside>'
@@ -4968,7 +5070,8 @@ def page(req, title, body, authed=False, csrf=""):
         '<button class="menu-item" type="submit">%s</button></form>'
         '</div></details></div></div>'
         '<main>%s</main></div></div>%s%s</body></html>'
-        % (t(lang, "master_panel"), links, PANEL_VERSION,
+        % (esc(master_logo_url(req)), t(lang, "master_panel"),
+           links, esc(master_logo_url(req)), PANEL_VERSION,
            icon("search"), search_ph, search_ph, lang_switch,
            esc(username[:1].upper()), esc(username),
            t(lang, "master_panel"),
@@ -5102,12 +5205,13 @@ class Request:
         raw = environ["wsgi.input"].read(length) if length > 0 else b""
         self.raw_body = raw
         ctype = environ.get("CONTENT_TYPE", "")
-        if self.method == "POST" and "application/json" in ctype:
+        if self.method in ("POST", "PUT", "PATCH") \
+                and "application/json" in ctype:
             try:
                 self.json_body = json.loads(raw.decode("utf-8") or "{}")
             except Exception:
                 self.json_body = None
-        elif self.method == "POST":
+        elif self.method in ("POST", "PUT", "PATCH"):
             parsed = parse_qs(raw.decode("utf-8", "replace"))
             self.form = {k: v[0] for k, v in parsed.items()}
             self.form_multi = parsed
@@ -5256,6 +5360,7 @@ def current_admin(app, req, conn):
         req._session_refreshed = True
     req.admin_name = identity["username"]
     req.admin_role = identity["role"]
+    req.admin_primary = bool(identity.get("primary"))
     return identity
 
 
@@ -5416,7 +5521,7 @@ def login_page(req, error="", status=200, totp_required=False, conn=None):
     lang = getattr(req, "lang", "en")
     msg = req.query.get("msg", "")
     branding = master_branding(conn) if conn is not None else {}
-    logo_src = branding.get("logo") or "/assets/rambod-panel.svg"
+    logo_src = branding.get("logo") or DEFAULT_LOGO_URL
     slogan = branding.get("slogan") or ""
     body = ('<div class="brand-hero">'
             '<img src="%s" alt="RMD PANEL" '
@@ -5451,7 +5556,10 @@ def login_page(req, error="", status=200, totp_required=False, conn=None):
 
 def setup_page(req, error="", status=200):
     lang = getattr(req, "lang", "en")
-    body = ('<div class="card">'
+    body = ('<div class="brand-hero">'
+            '<img src="%s" alt="RMD PANEL" '
+            'onerror="this.style.display=\'none\'"></div>'
+            '<div class="card">'
             '<h1>%s</h1>'
             '<p class="muted">%s</p>%s'
             '<form method="post" action="/setup">%s'
@@ -5466,7 +5574,8 @@ def setup_page(req, error="", status=200):
             '<input type="password" name="password2" required>'
             '<button class="btn" type="submit">%s</button>'
             '</form></div>'
-            % ("Master panel initial setup" if lang == "en"
+            % (esc(master_logo_url(req)),
+               "Master panel initial setup" if lang == "en"
                else "راه‌اندازی اولیه پنل مستر",
                ("No login is set yet. Enter the setup token "
                 "(RMD_SETUP_TOKEN), a username and a strong password."
@@ -5486,8 +5595,10 @@ def setup_page(req, error="", status=200):
 
 
 def totp_enabled(conn):
-    # Rambod explicitly does not want master 2FA; it stays off.
-    return False
+    """Master 2FA is in force only when the primary admin enrolled
+    and confirmed it (setup -> enable with a valid code)."""
+    return get_setting(conn, "totp_enabled", "") == "1" and bool(
+        get_setting(conn, "totp_secret_enc", ""))
 
 
 def handle_login(app, req, conn):
@@ -5547,7 +5658,8 @@ def handle_login(app, req, conn):
                           if lang == "en" else
                           "نام کاربری یا رمز عبور اشتباه است.", 401,
                           totp_required=totp_enabled(conn), conn=conn)
-    if totp_enabled(conn):
+    if totp_enabled(conn) and identity[1] == "admin" and \
+            username.lower() == app.admin_username(conn).lower():
         secret = decrypt_secret(
             app, get_setting(conn, "totp_secret_enc", "")) or ""
         counter = verify_totp(secret, req.form.get("totp_code", ""),
@@ -5560,7 +5672,7 @@ def handle_login(app, req, conn):
             return login_page(req, "Wrong two-factor code."
                               if lang == "en" else
                               "کد ورود دومرحله‌ای اشتباه است.", 401,
-                              totp_required=True)
+                              totp_required=True, conn=conn)
         set_setting(conn, "totp_last_counter", counter)
     app.record_attempt(conn, "login", req.ip, True)
     # A successful sign-in clears the failure streak, so earlier
@@ -6986,8 +7098,16 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
     endpoints = "".join(
         '<p class="mono" dir="ltr">%s</p>' % esc(line) for line in (
             "GET /api/v1/status", "GET /api/v1/version",
+            "GET /api/v1/docs", "GET /api/v1/openapi.json",
+            "GET /api/v1/stats",
             "GET /api/v1/clients", "POST /api/v1/clients",
-            "DELETE /api/v1/clients/{id}", "GET /api/v1/policies",
+            "GET /api/v1/clients/{id}",
+            "PUT /api/v1/clients/{id}",
+            "DELETE /api/v1/clients/{id}",
+            "POST /api/v1/clients/{id}/regenerate-token",
+            "POST /api/v1/clients/{id}/reset-traffic",
+            "GET /api/v1/policies", "POST /api/v1/policies",
+            "POST /api/v1/cache/flush",
             "(same under /api/v2/*)"))
     curl = (
         "curl -H \"Authorization: Bearer YOUR_API_KEY\" \\\n"
@@ -7006,14 +7126,16 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
            "accepts username, node_id/tenant_id or gateway_id "
            "(default: first master node), customer, "
            "traffic_cap_gb/bytes, max_clients, expires_at/"
-           "expires_days, registered_ip, note, "
-           "traffic_reset_cycle." if en else
+           "expires_days, registered_ips, custom_policies, "
+           "download_enabled, note, traffic_reset_cycle. "
+           "Full reference: GET /api/v1/docs." if en else
            "کلید Bearer فقط روی دامنهٔ ادمین کار می‌کند. ساخت "
            "کاربر: username و اختیاری node_id/tenant_id یا "
            "gateway_id (پیش‌فرض: اولین نود مستر)، customer، "
            "traffic_cap_gb/bytes، max_clients، "
-           "expires_at/expires_days، registered_ip، note و "
-           "traffic_reset_cycle."))
+           "expires_at/expires_days، registered_ips، "
+           "custom_policies، download_enabled، note و "
+           "traffic_reset_cycle. مرجع کامل: GET /api/v1/docs."))
 
     # --- panel admins ---
     sub_admins = conn.execute(
@@ -7553,6 +7675,9 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
         return redirect(req, back + "advanced_saved")
     if action == "cache-clear":
         for gateway in conn.execute("SELECT id FROM gateways").fetchall():
+            conn.execute(
+                "UPDATE gateways SET cache_flush_seq="
+                "cache_flush_seq+1 WHERE id=?", (gateway["id"],))
             bump_gateway_config(conn, gateway["id"], now)
             log_node_event(conn, gateway["id"], "cache_clear_requested",
                            "applies on next heartbeat", req.ip, now)
@@ -7799,6 +7924,47 @@ def handle_system(app, req, conn):
            "The lockout protects panel sign-in attempts." if en else
            "قفل برای محافظت از تلاش‌های ورود به پنل است.",
            "Save settings" if en else "ذخیره تنظیمات"))
+    totp_on = totp_enabled(conn)
+    if getattr(req, "admin_primary", True):
+        if totp_on:
+            totp_html = (
+                '<div class="card-foot"><p><span class="badge '
+                'b-active">%s</span></p>'
+                '<form method="post" '
+                'action="/admin/settings/totp/disable">%s'
+                '<div class="grid2">'
+                '<div><label>%s</label>'
+                '<input type="password" name="current_password" '
+                'autocomplete="current-password" required></div>'
+                '<div><label>%s</label>'
+                '<input type="text" name="totp_code" dir="ltr" '
+                'inputmode="numeric" autocomplete="one-time-code" '
+                'required></div></div>'
+                '<div class="form-foot"><button class="btn danger '
+                'small" type="submit">%s</button></div></form></div>'
+                % ("Two-factor login is on" if en else
+                   "ورود دومرحله‌ای فعال است",
+                   csrf_field(csrf),
+                   "Current password" if en else "رمز فعلی",
+                   t(lang, "totp_code"),
+                   "Disable 2FA" if en else "غیرفعال‌کردن 2FA"))
+        else:
+            totp_html = (
+                '<div class="card-foot"><p class="muted small">%s</p>'
+                '<form method="post" '
+                'action="/admin/settings/totp/setup">%s'
+                '<button class="btn ghost small" type="submit">%s'
+                '</button></form></div>'
+                % ("Two-factor login (TOTP) is off. Enrol an "
+                   "authenticator app to require a one-time code "
+                   "at sign-in." if en else
+                   "ورود دومرحله‌ای (TOTP) خاموش است. برای لازم‌شدن "
+                   "کد یک‌بارمصرف هنگام ورود، اپ احراز هویت را "
+                   "ثبت کنید.",
+                   csrf_field(csrf),
+                   "Set up 2FA" if en else "راه‌اندازی 2FA"))
+    else:
+        totp_html = ""
     account = (
         '<div class="card"><h2>%s</h2>'
         '<form method="post" action="/admin/settings/account">%s'
@@ -7847,6 +8013,7 @@ def handle_system(app, req, conn):
                "Revoke all sessions" if en else "ابطال همهٔ نشست‌ها",
                danger=True),
            "Revoke all sessions" if en else "ابطال همه نشست‌ها"))
+    account = account[:-len("</div>")] + totp_html + "</div>"
     backup_section = (
         '<div class="card"><h2>%s</h2>'
         '<dl><dt>%s</dt><dd>%s</dd><dt>%s</dt><dd>%s</dd>'
@@ -8253,9 +8420,28 @@ def handle_account_settings(app, req, conn):
     return redirect(req, "/admin/settings?tab=general&msg=account_saved")
 
 
+def _totp_primary_guard(app, req, conn):
+    identity = current_admin(app, req, conn)
+    if identity is None or not identity.get("primary"):
+        lang = getattr(req, "lang", "en")
+        return _settings_error(
+            req, "Only the primary admin manages two-factor login."
+            if lang == "en" else
+            "فقط مدیر اصلی ورود دومرحله‌ای را مدیریت می‌کند.", 403)
+    return None
+
+
 def handle_totp_setup(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
+    guard = _totp_primary_guard(app, req, conn)
+    if guard is not None:
+        return guard
+    if totp_enabled(conn):
+        return _settings_error(
+            req, "Two-factor login is already on; disable it first."
+            if en else
+            "ورود دومرحله‌ای فعال است؛ اول غیرفعالش کنید.", 409)
     secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
     try:
         set_setting(conn, "totp_pending_secret_enc",
@@ -8291,6 +8477,9 @@ def handle_totp_setup(app, req, conn):
 
 def handle_totp_enable(app, req, conn):
     lang = getattr(req, "lang", "en")
+    guard = _totp_primary_guard(app, req, conn)
+    if guard is not None:
+        return guard
     secret = decrypt_secret(
         app, get_setting(conn, "totp_pending_secret_enc", "")) or ""
     counter = verify_totp(secret, req.form.get("totp_code", ""), app.now())
@@ -8309,14 +8498,29 @@ def handle_totp_enable(app, req, conn):
 
 def handle_totp_disable(app, req, conn):
     lang = getattr(req, "lang", "en")
+    guard = _totp_primary_guard(app, req, conn)
+    if guard is not None:
+        return guard
     if not check_password(req.form.get("current_password", ""),
                           app.admin_password_hash(conn)):
         return _settings_error(
             req, "Current password is wrong." if lang == "en" else
             "رمز فعلی اشتباه است.", 401)
+    if totp_enabled(conn):
+        secret = decrypt_secret(
+            app, get_setting(conn, "totp_secret_enc", "")) or ""
+        counter = verify_totp(secret, req.form.get("totp_code", ""),
+                              app.now())
+        last_used = get_setting(conn, "totp_last_counter", "")
+        if counter is None or (last_used.isdigit()
+                               and counter <= int(last_used)):
+            return _settings_error(
+                req, "Wrong two-factor code." if lang == "en" else
+                "کد ورود دومرحله‌ای اشتباه است.", 401)
     set_setting(conn, "totp_enabled", "0")
     set_setting(conn, "totp_secret_enc", "")
     set_setting(conn, "totp_pending_secret_enc", "")
+    set_setting(conn, "totp_last_counter", "")
     conn.commit()
     return redirect(req, "/admin/settings?tab=general&msg=totp_disabled")
 
@@ -8842,6 +9046,7 @@ def _assigned_user_config(user, node, gateway_enabled, now,
         if user["expires_at"] else None,
         "enabled": bool(user["enabled"]),
         "download_enabled": user_download_enabled(user),
+        "custom_policies": user_custom_policies(user),
         "status": status,
         "reseller_id": user["reseller_id"] or None,
         "effective_enabled": bool(
@@ -8941,7 +9146,10 @@ def gateway_config(conn, gateway, now=None):
                 cap = int(user["max_clients"] or 0)
                 if user.get("reseller_id"):
                     cap = max(1, min(5, cap or 1))
-                allowed_ips = allowed_ips[:cap if cap > 1 else 1]
+                # Every registered IP syncs (multi-IP accounts);
+                # max_clients caps the count, 0 means uncapped up
+                # to the node's 16-IP ceiling.
+                allowed_ips = allowed_ips[:cap if cap > 0 else 16]
                 # Per-user download routing: open adds the
                 # enable_downloads client policy (the node lifts
                 # its download veto for this client only, so game
@@ -8952,8 +9160,8 @@ def gateway_config(conn, gateway, now=None):
                 # part of plan_definitions, so it cannot leak to
                 # other users through the plan rules.
                 download_enabled = bool(user["download_enabled"])
-                custom_policies = list(
-                    plan_definitions.get("gaming", []))
+                custom_policies = effective_custom_policies(
+                    user, plan_definitions.get("gaming", []))
                 if download_enabled:
                     custom_policies.append("enable_downloads")
                 clients.append({
@@ -9000,6 +9208,9 @@ def gateway_config(conn, gateway, now=None):
             tenants.append(tenant)
     return {
         "config_version": int(gateway["config_version"]),
+        "cache_flush_seq": int(
+            gateway["cache_flush_seq"] or 0)
+        if "cache_flush_seq" in gateway.keys() else 0,
         "enabled": enabled,
         "service_active": enabled,
         "approval_status": approval,
@@ -9469,6 +9680,10 @@ def handle_nodes(app, req, conn):
                            "note": user["note"],
                            "traffic_reset_cycle":
                                user["traffic_reset_cycle"],
+                           "custom_policies": (
+                               user["custom_policies"]
+                               if "custom_policies" in user.keys()
+                               else ""),
                            "reset_usage_action":
                                "/admin/nodes/users/%s/reset-usage"
                                % user["id"],
@@ -9974,7 +10189,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.32"
+PANEL_VERSION = "1.0.33"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -10914,6 +11129,42 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
             ("daily", "Daily" if en else "روزانه"),
             ("weekly", "Weekly" if en else "هفتگی"),
             ("monthly", "Monthly" if en else "ماهانه")))
+    # Per-user gaming categories: inherit the global plan rules, or
+    # an explicit subset of the 17 categories (synced to the node,
+    # intersected with the globals there).
+    policy_selection = parse_custom_policies(
+        v.get("custom_policies"))
+    policy_mode = "custom" if policy_selection is not None \
+        else "inherit"
+    policy_checked = set(policy_selection) \
+        if policy_selection is not None else set(PLAN_POLICY_KEYS)
+    policy_checks = "".join(
+        '<label class="check"><input type="checkbox" '
+        'name="custom_policy" value="%s"%s> %s</label>'
+        % (key, " checked" if key in policy_checked else "",
+           esc(label_en if en else label_fa))
+        for key, label_en, label_fa in PLAN_POLICY_CATALOG)
+    policies_html = (
+        '<div><label>%s</label>'
+        '<select name="custom_policies_mode">'
+        '<option value="inherit"%s>%s</option>'
+        '<option value="custom"%s>%s</option></select></div>'
+        '<div class="grid2">%s</div>'
+        '<p class="muted small">%s</p>'
+        % ("Gaming categories for this user" if en else
+           "دسته‌های گیمینگ این کاربر",
+           " selected" if policy_mode == "inherit" else "",
+           "Inherit global categories" if en else
+           "ارث‌بری از دسته‌های سراسری",
+           " selected" if policy_mode == "custom" else "",
+           "Only the ticked categories" if en else
+           "فقط دسته‌های تیک‌خورده",
+           policy_checks,
+           "A category switched off globally stays off for this "
+           "user too. Changes sync to the node on its next "
+           "heartbeat." if en else
+           "دسته‌ای که سراسری خاموش باشد برای این کاربر هم خاموش "
+           "می‌ماند و تغییرها خودکار اعمال می‌شوند."))
     reset_button = ""
     if v.get("reset_usage_action"):
         reset_button = (
@@ -10929,6 +11180,7 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
         '<option value="1"%s>%s</option>'
         '<option value="0"%s>%s</option>'
         '</select></div>'
+        '%s'
         '<div class="grid2">'
         '<div><label>%s</label>'
         '<input type="text" name="note" maxlength="500" value="%s">'
@@ -10947,6 +11199,7 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
            "" if download_open else " selected",
            "Closed — game downloads/updates go direct" if en else
            "بسته — دانلود/آپدیت بازی مستقیم برود",
+           policies_html,
            "Note" if en else "یادداشت", val("note"),
            "Traffic reset cycle" if en else "چرخهٔ ریست حجم",
            cycle_options, reset_button,
@@ -11001,7 +11254,8 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
 
 
 def parse_node_user_form(req, existing_registered_ip="",
-                         existing_download_enabled=1):
+                         existing_download_enabled=1,
+                         existing_custom_policies=""):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     form = req.form
@@ -11059,6 +11313,24 @@ def parse_node_user_form(req, existing_registered_ip="",
     else:
         return None, ("Download setting is not valid." if en else
                       "تنظیم دانلود معتبر نیست.")
+    # Category selection. An absent mode field (older form / bot
+    # path) keeps the existing selection untouched.
+    raw_mode = form.get("custom_policies_mode")
+    if raw_mode is None or str(raw_mode).strip() == "":
+        custom_policies = existing_custom_policies or ""
+    elif str(raw_mode).strip() == "inherit":
+        custom_policies = ""
+    elif str(raw_mode).strip() == "custom":
+        try:
+            custom_policies = normalize_custom_policies_input(
+                (getattr(req, "form_multi", {}) or {}).get(
+                    "custom_policy", []))
+        except ValueError:
+            return None, ("Gaming category is not valid." if en
+                          else "دستهٔ گیمینگ معتبر نیست.")
+    else:
+        return None, ("Gaming category mode is not valid." if en
+                      else "حالت دسته‌های گیمینگ معتبر نیست.")
     note = (form.get("note") or "").strip()
     if len(note) > 500:
         return None, ("Note is too long." if en else
@@ -11073,6 +11345,7 @@ def parse_node_user_form(req, existing_registered_ip="",
         "traffic_cap_bytes": int(cap_gb * 1024 ** 3),
         "max_clients": max_clients, "expires_at": expires_at,
         "download_enabled": download_enabled,
+        "custom_policies": custom_policies,
         "note": note, "traffic_reset_cycle": cycle,
     }, None
 
@@ -11112,15 +11385,16 @@ def handle_node_user_create(app, req, conn):
         conn.execute(
             "INSERT INTO node_users(id,node_id,customer,username,plan,"
             "registered_ip,traffic_cap_bytes,max_clients,expires_at,"
-            "download_enabled,note,traffic_reset_cycle,"
-            "created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "download_enabled,custom_policies,note,"
+            "traffic_reset_cycle,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_user_id, node["id"], values["customer"],
              values["username"], values["plan"],
              values["registered_ip"], values["traffic_cap_bytes"],
              values["max_clients"], values["expires_at"],
-             values["download_enabled"], values["note"],
-             values["traffic_reset_cycle"], now, now))
+             values["download_enabled"], values["custom_policies"],
+             values["note"], values["traffic_reset_cycle"],
+             now, now))
     except sqlite3.IntegrityError:
         conn.rollback()
         return fail( "This username already exists on the logical node."
@@ -11151,7 +11425,10 @@ def handle_node_user_action(app, req, conn, user_id, action):
         values, error = parse_node_user_form(
             req, existing_registered_ip=user["registered_ip"],
             existing_download_enabled=(
-                1 if user_download_enabled(user) else 0))
+                1 if user_download_enabled(user) else 0),
+            existing_custom_policies=(
+                user["custom_policies"]
+                if "custom_policies" in user.keys() else ""))
         if error:
             return _nodes_error(req, error)
         settle_reseller_billing(conn, user["reseller_id"], now)
@@ -11159,13 +11436,14 @@ def handle_node_user_action(app, req, conn, user_id, action):
             conn.execute(
                 "UPDATE node_users SET customer=?,username=?,plan=?,"
                 "registered_ip=?,traffic_cap_bytes=?,max_clients=?,"
-                "expires_at=?,download_enabled=?,note=?,"
-                "traffic_reset_cycle=?,updated_at=? "
+                "expires_at=?,download_enabled=?,custom_policies=?,"
+                "note=?,traffic_reset_cycle=?,updated_at=? "
                 "WHERE id=?",
                 (values["customer"], values["username"], values["plan"],
                  values["registered_ip"], values["traffic_cap_bytes"],
                  values["max_clients"], values["expires_at"],
-                 values["download_enabled"], values["note"],
+                 values["download_enabled"],
+                 values["custom_policies"], values["note"],
                  values["traffic_reset_cycle"], now, user_id))
         except sqlite3.IntegrityError:
             conn.rollback()
@@ -12780,6 +13058,9 @@ def handle_admin_users(app, req, conn):
                        1 if user_download_enabled(user) else 0),
                    "note": user["note"],
                    "traffic_reset_cycle": user["traffic_reset_cycle"],
+                   "custom_policies": (
+                       user["custom_policies"]
+                       if "custom_policies" in user.keys() else ""),
                    "reset_usage_action":
                        "/admin/nodes/users/%s/reset-usage" % uid}),
                _reg_password_note(app, conn, user, lang,
@@ -13860,6 +14141,9 @@ def handle_reseller_users(app, req, conn, reseller):
                        1 if user_download_enabled(user) else 0),
                    "note": user["note"],
                    "traffic_reset_cycle": user["traffic_reset_cycle"],
+                   "custom_policies": (
+                       user["custom_policies"]
+                       if "custom_policies" in user.keys() else ""),
                    "reset_usage_action":
                        "/reseller/users/%s/reset-usage" % uid},
                    max_clients_cap=5),
@@ -13940,15 +14224,16 @@ def handle_reseller_user_create(app, req, conn, reseller):
         conn.execute(
             "INSERT INTO node_users(id,node_id,customer,username,plan,"
             "registered_ip,traffic_cap_bytes,max_clients,expires_at,"
-            "download_enabled,note,traffic_reset_cycle,reseller_id,"
-            "created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "download_enabled,custom_policies,note,"
+            "traffic_reset_cycle,reseller_id,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_user_id, node_id, values["customer"],
              values["username"], values["plan"],
              values["registered_ip"], values["traffic_cap_bytes"],
              values["max_clients"], values["expires_at"],
-             values["download_enabled"], values["note"],
-             values["traffic_reset_cycle"], reseller["id"], now, now))
+             values["download_enabled"], values["custom_policies"],
+             values["note"], values["traffic_reset_cycle"],
+             reseller["id"], now, now))
     except sqlite3.IntegrityError:
         conn.rollback()
         return _reseller_user_error(
@@ -13982,7 +14267,10 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         values, error = parse_node_user_form(
             req, existing_registered_ip=user["registered_ip"],
             existing_download_enabled=(
-                1 if user_download_enabled(user) else 0))
+                1 if user_download_enabled(user) else 0),
+            existing_custom_policies=(
+                user["custom_policies"]
+                if "custom_policies" in user.keys() else ""))
         if error:
             return _reseller_user_error(req, reseller, error)
         error = _reseller_check_user_values(
@@ -13995,13 +14283,14 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
             conn.execute(
                 "UPDATE node_users SET customer=?,username=?,plan=?,"
                 "registered_ip=?,traffic_cap_bytes=?,max_clients=?,"
-                "expires_at=?,download_enabled=?,note=?,"
-                "traffic_reset_cycle=?,updated_at=? "
+                "expires_at=?,download_enabled=?,custom_policies=?,"
+                "note=?,traffic_reset_cycle=?,updated_at=? "
                 "WHERE id=? AND reseller_id=?",
                 (values["customer"], values["username"], values["plan"],
                  values["registered_ip"], values["traffic_cap_bytes"],
                  values["max_clients"], values["expires_at"],
-                 values["download_enabled"], values["note"],
+                 values["download_enabled"],
+                 values["custom_policies"], values["note"],
                  values["traffic_reset_cycle"], now,
                  user_id, reseller["id"]))
         except sqlite3.IntegrityError:
@@ -14887,7 +15176,7 @@ to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;
 transition:none!important}}
 .brand{text-align:center;position:relative;z-index:1}
-.brand img{width:76px;height:76px;object-fit:contain;border-radius:20px}
+.brand img{width:76px;height:76px;object-fit:cover;object-position:left center;border-radius:20px}
 .brand h1{margin:8px 0 0;font-size:27px;font-weight:900}
 .slogan{color:__MUTED__;margin:2px 0 0}
 .lang{position:relative;z-index:1;text-align:end;font-size:13px}
@@ -14944,6 +15233,15 @@ display:grid;place-items:center;background:__ACCENT__1f;color:__ACCENT__}
 .guide-steps span{color:__MUTED__;font-size:13.5px}
 .guide-note{background:__ACCENT__14;border-radius:14px;padding:12px 14px;
 margin-top:14px;font-size:13.5px}
+.device-guides{margin-top:16px}
+.device-guides h3{margin:0 0 6px;font-size:15px}
+.device-dns{color:__MUTED__;font-size:13.5px;margin:4px 0 8px}
+.device-dns code{color:__FG__;font-size:14px}
+details.device-guide{border:1px solid __ACCENT__33;border-radius:14px;
+padding:4px 14px;margin-top:8px;background:__ACCENT__0d}
+details.device-guide summary{padding:8px 0}
+details.device-guide[open]{background:__ACCENT__14}
+.device-note{font-size:13px}
 .guide-note p{margin:4px 0}
 .support{text-align:center;color:__MUTED__;margin-top:18px;
 position:relative;z-index:1}
@@ -15014,7 +15312,248 @@ font-size:13px;font-weight:700;padding:8px 10px}
 
 
 
-def _sub_guide_html(en):
+def _sub_device_guide_html(en, primary="", secondary=""):
+    """Per-device setup accordion for buyers (original RMD wording).
+
+    One <details> per device with the exact manual-DNS path for that
+    device, using this subscription's primary/secondary DNS and the
+    IP-registration rule (the registered IP must be the public IP of
+    the internet the device plays on). No app to install and no
+    feature is promised that the service does not have: Android
+    mobile-data DNS and the Private DNS hostname field are called
+    out as different things instead of being given wrong steps.
+    """
+    primary = (primary or "").strip()
+    secondary = (secondary or "").strip()
+    dns_line = ""
+    if primary:
+        dns_line = (
+            '<p class="device-dns"><span>%s</span> '
+            '<code dir="ltr">%s</code>%s</p>'
+            % ("Primary DNS" if en else "DNS اصلی", esc(primary),
+               (' · <span>%s</span> <code dir="ltr">%s</code>'
+                % ("Secondary DNS" if en else "DNS فرعی",
+                   esc(secondary))) if secondary else ""))
+    devices = [
+        ("ps5", "پلی‌استیشن ۵", "PlayStation 5",
+         ["اول با همان اینترنتی که کنسول به آن وصل است، در همین "
+          "صفحه IP را ثبت کن.",
+          "تنظیمات ← شبکه (Network) ← تنظیمات (Settings) ← "
+          "تنظیم اتصال اینترنت (Set Up Internet Connection).",
+          "شبکهٔ Wi-Fi یا کابل خودت را انتخاب کن و وارد تنظیمات "
+          "پیشرفته (Advanced Settings) شو.",
+          "DNS را روی دستی (Manual) بگذار؛ DNS اصلی و فرعی بالای "
+          "همین آموزش را وارد کن و تأیید/ذخیره کن.",
+          "یک بار کنسول را ری‌استارت کن و بازی را تست کن."],
+         ["First register your IP on this page while connected to "
+          "the same internet the console uses.",
+          "Settings → Network → Settings → Set Up Internet "
+          "Connection.",
+          "Pick your Wi-Fi network or LAN cable and open Advanced "
+          "Settings.",
+          "Set DNS to Manual, enter the primary and secondary DNS "
+          "shown above, and confirm/save.",
+          "Restart the console once and test your game."],
+         "", ""),
+        ("ps4", "پلی‌استیشن ۴", "PlayStation 4",
+         ["اول با همان اینترنتی که کنسول به آن وصل است، در همین "
+          "صفحه IP را ثبت کن.",
+          "تنظیمات ← شبکه (Network) ← تنظیم اتصال اینترنت "
+          "(Set Up Internet Connection) ← Wi-Fi یا کابل شبکه.",
+          "حالت سفارشی (Custom) را انتخاب کن؛ IP را خودکار "
+          "(Automatic) و DHCP را «مشخص نکن» (Do Not Specify) بگذار.",
+          "DNS را دستی (Manual) کن و DNS اصلی و فرعی بالای همین "
+          "آموزش را وارد کن.",
+          "MTU را خودکار و پروکسی را «استفاده نکن» (Do Not Use) "
+          "بگذار، ذخیره کن و کنسول را ری‌استارت کن."],
+         ["First register your IP on this page while connected to "
+          "the same internet the console uses.",
+          "Settings → Network → Set Up Internet Connection → "
+          "Wi-Fi or LAN cable.",
+          "Choose Custom; keep IP Automatic and DHCP Host Name on "
+          "Do Not Specify.",
+          "Set DNS to Manual and enter the primary and secondary "
+          "DNS shown above.",
+          "Keep MTU Automatic and Proxy Server on Do Not Use, "
+          "save, and restart the console."],
+         "", ""),
+        ("xbox", "ایکس‌باکس", "Xbox",
+         ["اول با همان اینترنتی که کنسول به آن وصل است، در همین "
+          "صفحه IP را ثبت کن.",
+          "تنظیمات (Settings) ← عمومی (General) ← تنظیمات شبکه "
+          "(Network settings) ← تنظیمات پیشرفته "
+          "(Advanced settings).",
+          "تنظیمات DNS (DNS settings) ← دستی (Manual).",
+          "DNS اصلی و فرعی بالای همین آموزش را وارد کن و ذخیره کن.",
+          "کنسول را یک بار ری‌استارت کن و بازی را تست کن."],
+         ["First register your IP on this page while connected to "
+          "the same internet the console uses.",
+          "Settings → General → Network settings → Advanced "
+          "settings.",
+          "DNS settings → Manual.",
+          "Enter the primary and secondary DNS shown above and "
+          "save.",
+          "Restart the console once and test your game."],
+         "", ""),
+        ("switch", "نینتندو سوییچ", "Nintendo Switch",
+         ["اول با همان اینترنتی که دستگاه به آن وصل است، در همین "
+          "صفحه IP را ثبت کن.",
+          "تنظیمات سیستم (System Settings) ← اینترنت "
+          "(Internet) ← تنظیمات اینترنت (Internet Settings).",
+          "شبکهٔ خودت را انتخاب کن ← تغییر تنظیمات "
+          "(Change Settings).",
+          "DNS را دستی (Manual) کن و DNS اصلی و فرعی بالای همین "
+          "آموزش را وارد کن و ذخیره کن.",
+          "دستگاه را یک بار ری‌استارت کن و بازی را تست کن."],
+         ["First register your IP on this page while connected to "
+          "the same internet the device uses.",
+          "System Settings → Internet → Internet Settings.",
+          "Select your network → Change Settings.",
+          "Set DNS to Manual, enter the primary and secondary DNS "
+          "shown above, and save.",
+          "Restart the device once and test your game."],
+         "", ""),
+        ("android", "گوشی اندروید (Wi-Fi)", "Android phone (Wi-Fi)",
+         ["با همان Wi-Fi که بازی می‌کنی، در همین صفحه IP را ثبت کن.",
+          "تنظیمات ← شبکه و اینترنت ← اینترنت ← روی شبکهٔ Wi-Fi "
+          "خودت بزن (چرخ‌دنده/ویرایش).",
+          "تنظیمات IP را روی ثابت (Static) بگذار تا خانه‌های DNS "
+          "باز شوند؛ IP و آدرس روتر را همان مقداری که خودش نشان "
+          "می‌دهد نگه دار و عوض نکن.",
+          "DNS 1 را DNS اصلی و DNS 2 را DNS فرعی بالای همین "
+          "آموزش بگذار و ذخیره کن.",
+          "Wi-Fi را یک بار خاموش و روشن کن و بازی را تست کن."],
+         ["Register your IP on this page over the same Wi-Fi you "
+          "play on.",
+          "Settings → Network & internet → Internet → tap your "
+          "Wi-Fi network (gear/edit).",
+          "Set IP settings to Static so the DNS fields appear; "
+          "keep the IP address and router address exactly as shown.",
+          "Put the primary DNS above in DNS 1 and the secondary "
+          "in DNS 2, then save.",
+          "Toggle Wi-Fi off and on once and test your game."],
+         "این تنظیم فقط برای همان Wi-Fi است. روی اینترنت موبایل "
+         "(دیتا) این روش کار نمی‌کند و خانهٔ «DNS خصوصی» "
+         "(Private DNS) جای دیگری است؛ آدرس عددی DNS را آنجا "
+         "وارد نکن.",
+         "This only applies to that Wi-Fi network. It does not "
+         "change mobile-data DNS, and the Private DNS field is a "
+         "different setting — do not type the numeric DNS there."),
+        ("iphone", "آیفون و آیپد (Wi-Fi)", "iPhone & iPad (Wi-Fi)",
+         ["با همان Wi-Fi که بازی می‌کنی، در همین صفحه IP را ثبت کن.",
+          "تنظیمات ← Wi-Fi ← روی علامت (i) کنار شبکهٔ خودت بزن.",
+          "پیکربندی DNS (Configure DNS) ← دستی (Manual).",
+          "سرورهای قبلی را حذف کن، با + DNS اصلی و فرعی بالای "
+          "همین آموزش را اضافه کن و ذخیره (Save) کن.",
+          "Wi-Fi را یک بار خاموش و روشن کن و بازی را تست کن."],
+         ["Register your IP on this page over the same Wi-Fi you "
+          "play on.",
+          "Settings → Wi-Fi → tap the (i) next to your network.",
+          "Configure DNS → Manual.",
+          "Remove the old servers, add the primary and secondary "
+          "DNS shown above with +, and Save.",
+          "Toggle Wi-Fi off and on once and test your game."],
+         "این تنظیم فقط برای همان شبکهٔ Wi-Fi ذخیره می‌شود؛ روی "
+         "اینترنت موبایل (دیتا) اعمال نمی‌شود.",
+         "This is saved for that Wi-Fi network only; it does not "
+         "apply to mobile data."),
+        ("windows", "کامپیوتر ویندوز", "Windows PC",
+         ["با همان اینترنتی که کامپیوتر به آن وصل است، در همین "
+          "صفحه IP را ثبت کن.",
+          "تنظیمات ← شبکه و اینترنت ← Wi-Fi یا اترنت ← اتصال "
+          "فعلی خودت.",
+          "کنار «تخصیص سرور DNS» (DNS server assignment) ویرایش "
+          "(Edit) را بزن و حالت دستی (Manual) را انتخاب کن.",
+          "IPv4 را روشن کن؛ DNS ترجیحی (Preferred) را DNS اصلی "
+          "و جایگزین (Alternate) را DNS فرعی بالای همین آموزش "
+          "بگذار و ذخیره کن.",
+          "بازی یا مرورگر را ببند و دوباره باز کن و تست کن."],
+         ["Register your IP on this page over the same internet "
+          "the PC uses.",
+          "Settings → Network & internet → Wi-Fi or Ethernet → "
+          "your current connection.",
+          "Next to DNS server assignment choose Edit, then Manual.",
+          "Turn IPv4 on; put the primary DNS above as Preferred "
+          "and the secondary as Alternate, then save.",
+          "Reopen your game or browser and test."],
+         "", ""),
+        ("macos", "مک (macOS)", "Mac (macOS)",
+         ["با همان اینترنتی که مک به آن وصل است، در همین صفحه "
+          "IP را ثبت کن.",
+          "تنظیمات سیستم ← شبکه (Network) ← سرویس فعال خودت "
+          "(Wi-Fi یا اترنت) ← جزئیات (Details).",
+          "بخش DNS را باز کن و با + DNS اصلی و فرعی بالای همین "
+          "آموزش را اضافه کن.",
+          "تأیید (OK) و اعمال (Apply) کن.",
+          "بازی یا مرورگر را ببند و دوباره باز کن و تست کن."],
+         ["Register your IP on this page over the same internet "
+          "the Mac uses.",
+          "System Settings → Network → your active service "
+          "(Wi-Fi or Ethernet) → Details.",
+          "Open DNS and add the primary and secondary DNS shown "
+          "above with +.",
+          "Confirm with OK and Apply.",
+          "Reopen your game or browser and test."],
+         "", ""),
+        ("router", "روتر (همهٔ دستگاه‌های خانه)",
+         "Router (every device at home)",
+         ["با اینترنت خانه، در همین صفحه IP را ثبت کن؛ همهٔ "
+          "دستگاه‌های پشت روتر با همان IP دیده می‌شوند.",
+          "صفحهٔ تنظیمات روتر را باز کن؛ آدرس و رمز ورود معمولاً "
+          "روی برچسب خود روتر نوشته شده.",
+          "در بخش اینترنت (Internet/WAN) یا DHCP، DNS اصلی و "
+          "فرعی بالای همین آموزش را وارد کن.",
+          "ذخیره کن و روتر را یک بار ری‌استارت کن.",
+          "روی یکی از دستگاه‌ها بازی را تست کن؛ اگر نشد، DNS را "
+          "روی خود همان دستگاه طبق آموزش خودش بگذار."],
+         ["Register your IP on this page over your home internet; "
+          "every device behind the router shares that IP.",
+          "Open the router settings page; its address and login "
+          "are usually printed on the router label.",
+          "In Internet/WAN or DHCP, enter the primary and "
+          "secondary DNS shown above.",
+          "Save and restart the router once.",
+          "Test a game on one device; if it does not work, set "
+          "the DNS on that device itself using its own steps."],
+         "بعضی اینترنت‌ها اجازهٔ تغییر DNS روتر را نمی‌دهند؛ در "
+         "آن صورت تنظیم روی خود دستگاه (کنسول/گوشی/کامپیوتر) "
+         "راه درست است.",
+         "Some providers lock the router DNS; in that case set "
+         "the DNS on the device itself (console/phone/PC)."),
+        ("tv", "تلویزیون هوشمند", "Smart TV",
+         ["با همان اینترنتی که تلویزیون به آن وصل است، در همین "
+          "صفحه IP را ثبت کن.",
+          "تنظیمات ← شبکه ← وضعیت/تنظیمات اتصال ← تنظیمات IP "
+          "یا DNS (اسم دقیقش در هر برند فرق می‌کند).",
+          "DNS را دستی کن و DNS اصلی بالای همین آموزش را وارد کن؛ "
+          "اگر خانهٔ DNS دوم هم بود، DNS فرعی را بگذار.",
+          "ذخیره کن و تلویزیون را یک بار خاموش و روشن کن."],
+         ["Register your IP on this page over the same internet "
+          "the TV uses.",
+          "Settings → Network → connection settings → IP/DNS "
+          "settings (the exact name differs by brand).",
+          "Set DNS to manual and enter the primary DNS shown "
+          "above; if there is a second DNS field, add the "
+          "secondary too.",
+          "Save and restart the TV once."],
+         "", ""),
+    ]
+    items = "".join(
+        '<details class="device-guide" data-device="%s">'
+        '<summary>%s</summary><ol>%s</ol>%s</details>'
+        % (key, esc(en_name if en else fa_name),
+           "".join("<li>%s</li>" % esc(item)
+                   for item in (en_steps if en else fa_steps)),
+           ('<p class="device-note">%s</p>'
+            % esc(en_note if en else fa_note))
+           if (en_note if en else fa_note) else "")
+        for key, fa_name, en_name, fa_steps, en_steps, fa_note,             en_note in devices)
+    return ('<div class="device-guides"><h3>%s</h3>%s%s</div>'
+            % ("Setup by device" if en else "آموزش تنظیم هر دستگاه",
+               dns_line, items))
+
+
+def _sub_guide_html(en, primary="", secondary=""):
     """Simple step-by-step setup guide for buyers. No ports, no
     technical terms: register IP, copy DNS, enter it, restart, test."""
     icons = {
@@ -15036,17 +15575,21 @@ def _sub_guide_html(en):
 
     steps = "".join([
         step("ip", "۱. اول IP خودت را ثبت کن", "1. Register your IP first",
-             "رمز ثبت IP را که از فروشنده گرفته‌ای در همین صفحه وارد "
-             "کن و دکمهٔ «ثبت IP من» "
-             "را بزن. هر وقت اینترنت یا IP‌ات عوض شد، دوباره همین کار "
-             "را بکن.",
-             "Enter the registration password you received from the "
-             "seller on this page and tap "
-             "«Register my IP». Repeat whenever your internet or IP "
-             "changes."),
+             "با همان اینترنتی که دستگاهت به آن وصل است این صفحه "
+             "را باز کن، رمز ثبت IP را که از فروشنده گرفته‌ای وارد "
+             "کن و دکمهٔ «ثبت IP من» را بزن. اگر سقف IP پر بود، "
+             "اول IP قدیمی را حذف یا جایگزین کن. هر وقت اینترنت یا "
+             "IP‌ات عوض شد، دوباره همین کار را بکن.",
+             "Open this page on the same internet your device "
+             "uses, enter the registration password you received "
+             "from the seller, and tap «Register my IP». If your IP "
+             "limit is full, delete or replace the old IP first. "
+             "Repeat whenever your internet or IP changes."),
         step("copy", "۲. DNS را کپی کن", "2. Copy the DNS",
-             "آدرس DNS بالای همین صفحه را با دکمهٔ کپی بردار.",
-             "Copy the DNS address shown above on this page."),
+             "DNS اصلی و فرعی بالای همین صفحه را با دکمهٔ کپی "
+             "بردار؛ در آموزش هر دستگاه هم نوشته شده‌اند.",
+             "Copy the primary and secondary DNS shown above; "
+             "they are also written in each device guide below."),
         step("gear", "۳. در دستگاهت واردش کن",
              "3. Enter it on your device",
              "در تنظیمات اینترنت دستگاه، DNS را روی حالت دستی بگذار و "
@@ -15068,48 +15611,8 @@ def _sub_guide_html(en):
              "check the registered IP matches your current IP and "
              "the DNS was typed correctly, then message support."),
     ])
-    devices = [
-        ("کنسول بازی (پلی‌استیشن / ایکس‌باکس)",
-         "Game console (PlayStation / Xbox)",
-         ["تنظیمات ← شبکه ← تنظیم اتصال اینترنت.",
-          "حالت دستی/سفارشی را انتخاب کن و DNS را دستی بگذار.",
-          "DNS کپی‌شده را در خانهٔ DNS اصلی وارد و ذخیره کن.",
-          "کنسول را یک بار ری‌استارت کن و بازی را تست کن."],
-         ["Settings → Network → Set up internet connection.",
-          "Choose custom/manual and set DNS to manual.",
-          "Enter the copied DNS as the primary DNS and save.",
-          "Restart the console once and test your game."]),
-        ("گوشی", "Phone",
-         ["تنظیمات ← Wi-Fi ← شبکهٔ خودت ← تنظیمات پیشرفته/IP.",
-          "DNS را دستی کن و آدرس کپی‌شده را وارد کن.",
-          "ذخیره کن، Wi-Fi را یک بار خاموش و روشن کن."],
-         ["Settings → Wi-Fi → your network → advanced/IP settings.",
-          "Set DNS to manual and enter the copied address.",
-          "Save, then toggle Wi-Fi off and on once."]),
-        ("کامپیوتر", "Computer",
-         ["تنظیمات شبکه ← اتصال فعلی ← ویرایش DNS.",
-          "DNS را دستی کن و آدرس کپی‌شده را وارد کن.",
-          "ذخیره کن و مرورگر یا بازی را دوباره باز کن."],
-         ["Network settings → your connection → edit DNS.",
-          "Set DNS to manual and enter the copied address.",
-          "Save and reopen your browser or game."]),
-        ("روتر", "Router",
-         ["وارد صفحهٔ تنظیمات روتر شو (معمولاً 192.168.1.1).",
-          "در بخش اینترنت/WAN یا DHCP، DNS اصلی را آدرس کپی‌شده بگذار.",
-          "ذخیره و روتر را یک بار ری‌استارت کن؛ همهٔ دستگاه‌های "
-          "خانه از همین DNS استفاده می‌کنند."],
-         ["Open your router settings page (usually 192.168.1.1).",
-          "In Internet/WAN or DHCP, set the primary DNS to the "
-          "copied address.",
-          "Save and restart the router once; every device at home "
-          "will use this DNS."]),
-    ]
-    device_html = "".join(
-        '<details><summary>%s</summary><ol>%s</ol></details>'
-        % (en_name if en else fa_name,
-           "".join("<li>%s</li>" % esc(item)
-                   for item in (en_steps if en else fa_steps)))
-        for fa_name, en_name, fa_steps, en_steps in devices)
+    device_html = _sub_device_guide_html(
+        en, primary, secondary)
     notes = (
         '<div class="guide-note">'
         '<p><b>%s</b> %s</p><p>%s</p><p>%s</p></div>'
@@ -15117,12 +15620,16 @@ def _sub_guide_html(en):
            "فقط DNS دستگاهت عوض می‌شود و برنامه‌ای نصب نمی‌کنی."
            if not en else
            "Only your device DNS changes; you install nothing.",
-           "دانلود سنگین و استریم ممکن است از حجم اشتراکت کم کند؛ "
-           "برای دانلود بزرگ بهتر است DNS را موقتاً خودکار کنی."
+           "اگر دستگاهت فقط IP عددی قبول می‌کند و DNS اصلی این "
+           "صفحه عددی نیست، حدس نزن؛ از فروشنده آدرس عددی بگیر. "
+           "دانلود و آپدیت بازی هم اگر برای حسابت باز باشد ممکن "
+           "است از حجم اشتراکت کم کند."
            if not en else
-           "Heavy downloads and streaming may use your subscription "
-           "volume; for big downloads, switch DNS back to automatic "
-           "temporarily.",
+           "If your device only accepts a numeric IP and the "
+           "primary DNS here is not numeric, do not guess — ask "
+           "the seller for the numeric address. Game downloads "
+           "and updates may also use your subscription volume "
+           "when they are open for your account.",
            "برای برگشت به حالت عادی، در همان تنظیمات DNS را روی "
            "«خودکار» بگذار."
            if not en else
@@ -15168,7 +15675,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
                             ("Secondary", secondary)))
     logo = ""
     logo_data = (reseller["sub_logo_data"] if reseller else "") \
-        or master_branding(conn)["logo"]
+        or master_branding(conn)["logo"] \
+        or ("" if reseller else DEFAULT_LOGO_URL)
     if logo_data:
         logo = '<img src="%s" alt="">' % esc(logo_data)
     active = values["status"] == "active"
@@ -15177,7 +15685,7 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         support = ('<p class="support">%s: <b dir="ltr">%s</b></p>'
                    % ("Support" if en else "پشتیبانی",
                       esc(reseller["bot_username"])))
-    guide = _sub_guide_html(en)
+    guide = _sub_guide_html(en, primary, secondary)
     hero = (
         '<section class="hero" id="status">'
         '<div class="hero-top"><div><div class="username">%s</div>'
@@ -15275,7 +15783,7 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         '<!DOCTYPE html><html lang="%s" dir="%s"><head>'
         '<meta charset="utf-8"><meta name="viewport" '
         'content="width=device-width,initial-scale=1">'
-        '<title>%s</title><style>'
+        '<title>%s</title>%s<style>'
         "@font-face{font-family:'Vazirmatn';"
         "src:url('/assets/vazirmatn-var.woff2') format('woff2');"
         "font-weight:100 900;font-display:swap}"
@@ -15302,6 +15810,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         'setInterval(tick,1000);}'
         '</script></body></html>'
         % (lang, direction, esc(values["brand_name"]),
+           ('<link rel="icon" href="%s">' % esc(logo_data))
+           if logo_data else "",
            _sub_rich_css(style, accent, embeddable), family,
            logo, esc(values["brand_name"]), esc(values["slogan"]),
            main, support,
@@ -15801,10 +16311,13 @@ def subscription_page(req, conn, user, reseller, sample=False,
         form_html = register_ip_form_html(
             req, sub_token or "sample", req.ip, reg_message, reg_ok,
             user=user)
+        _dns_pair = values.get("dns_servers", "").split("\n")
         wrapped = ('<div style="max-width:520px;margin:16px auto;'
                    'padding:0 16px;font-family:Vazirmatn,Tahoma,'
                    'sans-serif">%s%s</div>'
-                   % (form_html, _sub_guide_html(en)))
+                   % (form_html, _sub_guide_html(
+                       en, _dns_pair[0] if _dns_pair else "",
+                       _dns_pair[1] if len(_dns_pair) > 1 else "")))
         _ff = ("<style>@font-face{font-family:Vazirmatn;"
                "src:url(/assets/vazirmatn-var.woff2) "
                "format('woff2');font-display:swap}"
@@ -15816,7 +16329,14 @@ def subscription_page(req, conn, user, reseller, sample=False,
                "color:#0891b2}.guide-ico svg{width:20px;height:20px}"
                ".guide-steps b{display:block}.guide-note{border-radius:"
                "14px;padding:12px 14px;margin-top:14px;background:"
-               "#22d3ee14}</style>")
+               "#22d3ee14}"
+               ".device-guides{margin-top:16px}"
+               ".device-dns{font-size:13.5px}"
+               "details.device-guide{border:1px solid #22d3ee55;"
+               "border-radius:14px;padding:4px 14px;margin-top:8px}"
+               "details.device-guide summary{cursor:pointer;"
+               "font-weight:700;padding:8px 0}"
+               ".device-note{font-size:13px}</style>")
         if "</head>" in body.lower():
             _i = body.lower().rfind("</head>")
             body = body[:_i] + _ff + body[_i:]
@@ -17669,11 +18189,10 @@ def handle_landing(app, req, conn):
     """
     branding = master_branding(conn)
     slogan = branding["slogan"] or "quiet node"
-    logo = ""
-    if branding["logo"]:
-        logo = ('<img src="%s" alt="" style="width:84px;height:84px;'
-                'object-fit:contain;margin-bottom:1rem">'
-                % esc(branding["logo"]))
+    logo = ('<img src="%s" alt="RMD PANEL" '
+            'style="width:auto;max-width:min(320px,84vw);'
+            'height:92px;object-fit:contain;margin-bottom:1rem">'
+            % esc(branding["logo"] or DEFAULT_LOGO_URL))
     body = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -17682,6 +18201,7 @@ def handle_landing(app, req, conn):
 <meta name="color-scheme" content="dark">
 <meta name="robots" content="noindex, nofollow">
 <title>RMD PANEL</title>
+<link rel="icon" href="__FAVICON__">
 <style>
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
@@ -17769,7 +18289,8 @@ __LOGO__
 </html>
 """
     body = body.replace("__LOGO__", logo).replace(
-        "__SLOGAN__", esc(slogan))
+        "__SLOGAN__", esc(slogan)).replace(
+        "__FAVICON__", esc(branding["logo"] or DEFAULT_LOGO_URL))
     return respond(req, 200, body.encode("utf-8"))
 
 
@@ -17854,9 +18375,202 @@ def _rest_client_json(conn, user, now):
         "traffic_reset_cycle": user["traffic_reset_cycle"]
         if "traffic_reset_cycle" in user.keys() else "",
         "download_enabled": user_download_enabled(user),
+        # [] = inherit global categories (or explicit none when
+        # custom_policies_explicit is true).
+        "custom_policies": user_custom_policies(user) or [],
+        "custom_policies_explicit":
+            user_custom_policies(user) is not None,
+        "usage_reset_at": int(user["usage_reset_at"] or 0)
+        if "usage_reset_at" in user.keys() else 0,
         "created_at": int(user["created_at"]),
         "updated_at": int(user["updated_at"]),
     }
+
+
+
+def _rest_error(req, status, code, message):
+    return json_respond(req, status, {
+        "status": code, "error": message})
+
+
+def _rest_body(req):
+    if isinstance(req.json_body, dict):
+        return req.json_body
+    return dict(req.form)
+
+
+def _rest_parse_ips(value, max_clients=0):
+    """Strict multi-IP parse for the REST API: (ips, error)."""
+    if value is None or value == "":
+        return [], ""
+    if isinstance(value, list):
+        parts = [str(v).strip() for v in value]
+    else:
+        parts = [v.strip() for v in re.split(r"[,;\s]+", str(value))
+                 if v.strip()]
+    ips = []
+    for part in parts:
+        try:
+            if "/" in part:
+                network = ipaddress.ip_network(part, strict=False)
+                if network.num_addresses != 1:
+                    return None, "registered_ips must be host IPs"
+                item = network.network_address.compressed
+            else:
+                item = ipaddress.ip_address(part).compressed
+        except Exception:
+            return None, "registered_ips contains an invalid IP"
+        if item not in ips:
+            ips.append(item)
+    if len(ips) > 16:
+        return None, "registered_ips limit is 16"
+    if max_clients and len(ips) > max_clients:
+        return None, "registered_ips exceed max_clients"
+    return ips, ""
+
+
+def _rest_bool(value, default=None):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "on", "yes"):
+        return True
+    if text in ("0", "false", "off", "no"):
+        return False
+    return default
+
+
+REST_ENDPOINTS = (
+    ("GET", "status", "Panel, gateway, node and client counts"),
+    ("GET", "version", "Panel and API version"),
+    ("GET", "docs", "This documentation (HTML)"),
+    ("GET", "openapi.json", "OpenAPI description (JSON)"),
+    ("GET", "stats", "Aggregated gateway/node/client statistics"),
+    ("GET", "clients", "List clients"),
+    ("POST", "clients", "Create a client (username required; "
+     "node_id/tenant_id/gateway_id, customer, traffic_cap_gb/bytes, "
+     "max_clients, expires_at/expires_days, registered_ips, "
+     "custom_policies, download_enabled, note, "
+     "traffic_reset_cycle)"),
+    ("GET", "clients/{id}", "One client"),
+    ("PUT", "clients/{id}", "Update a client (any create field, "
+     "plus enabled and days_to_add; custom_policies [] inherits "
+     "globals, null clears an explicit selection)"),
+    ("DELETE", "clients/{id}", "Delete a client"),
+    ("POST", "clients/{id}/regenerate-token",
+     "Replace the subscription token; the old link stops working"),
+    ("POST", "clients/{id}/reset-traffic",
+     "Zero the client's usage (synced to the node)"),
+    ("GET", "policies", "Gaming category catalog and access policy"),
+    ("POST", "policies", "Toggle one gaming category globally: "
+     "{key, enabled}; syncs to every node"),
+    ("POST", "cache/flush",
+     "Command every gateway to flush its DNS cache on next "
+     "heartbeat (optional {gateway_id} for one gateway)"),
+)
+
+
+def _rest_openapi(version):
+    paths = {}
+    for method, rest, summary in REST_ENDPOINTS:
+        path = "/api/%s/%s" % (version, rest)
+        paths.setdefault(path, {})[method.lower()] = {
+            "summary": summary,
+            "responses": {"200": {"description": "OK"},
+                          "401": {"description":
+                                  "Missing or invalid API key"}}}
+    return {
+        "openapi": "3.0.3",
+        "info": {"title": "RMD PANEL REST API", "version": version},
+        "servers": [{"url": "/"}],
+        "components": {"securitySchemes": {"bearerAuth": {
+            "type": "http", "scheme": "bearer"}}},
+        "security": [{"bearerAuth": []}],
+        "paths": paths,
+    }
+
+
+def _rest_docs_html(req, version):
+    rows = "".join(
+        '<tr><td class="mono">%s</td><td class="mono" dir="ltr">'
+        '/api/%s/%s</td><td>%s</td></tr>'
+        % (method, version, esc(rest), esc(summary))
+        for method, rest, summary in REST_ENDPOINTS)
+    body = ('<div class="card"><h1>RMD PANEL REST API %s</h1>'
+            '<p class="muted">Bearer API key on the admin domain. '
+            'Machine-readable spec: <span class="mono" dir="ltr">'
+            'GET /api/%s/openapi.json</span></p>'
+            '<div class="table-wrap"><table class="responsive">'
+            '<tbody>%s</tbody></table></div></div>'
+            % (version, version, rows))
+    return respond(req, 200, page(req, "REST API docs", body))
+
+
+def _rest_stats(conn, now, version):
+    gateways = conn.execute("SELECT * FROM gateways").fetchall()
+    users = conn.execute("SELECT * FROM node_users").fetchall()
+    totals = {}
+    per_gateway = []
+    for gateway in gateways:
+        stats = gateway_stats(gateway)
+        for key, value in stats.items():
+            if isinstance(value, (int, float)) \
+                    and not isinstance(value, bool):
+                totals[key] = totals.get(key, 0) + value
+        per_gateway.append({
+            "id": gateway["id"], "name": gateway["name"],
+            "status": gateway_status_key(gateway, now),
+            "config_version": int(gateway["config_version"]),
+            "cache_flush_seq": int(gateway["cache_flush_seq"] or 0)
+            if "cache_flush_seq" in gateway.keys() else 0,
+            "last_heartbeat_at": gateway["last_heartbeat_at"],
+            "stats": stats,
+        })
+    by_status = {}
+    for user in users:
+        key = user_status_key(user, now)
+        by_status[key] = by_status.get(key, 0) + 1
+    hits = int(totals.get("cache_hits") or 0)
+    misses = int(totals.get("cache_misses") or 0)
+    return {
+        "status": "ok", "panel": "RMD PANEL",
+        "version": PANEL_VERSION, "api_version": version,
+        "server_time": now,
+        "gateways": len(gateways),
+        "gateways_online": sum(
+            1 for g in gateways
+            if gateway_status_key(g, now) == "online"),
+        "nodes": conn.execute(
+            "SELECT COUNT(*) AS c FROM nodes").fetchone()["c"],
+        "clients": len(users),
+        "clients_by_status": by_status,
+        "resellers": conn.execute(
+            "SELECT COUNT(*) AS c FROM resellers").fetchone()["c"],
+        "usage_bytes_total": sum(
+            int(u["usage_bytes"] or 0) for u in users),
+        "traffic_cap_bytes_total": sum(
+            int(u["traffic_cap_bytes"] or 0) for u in users),
+        "cache": {"hits": hits, "misses": misses,
+                  "items": int(totals.get("cache_items") or 0),
+                  "hit_ratio": (hits / float(hits + misses))
+                  if hits + misses else None},
+        "node_stats_totals": totals,
+        "per_gateway": per_gateway,
+    }
+
+
+def regenerate_user_sub_token(app, conn, user):
+    """Replace the subscription token; the old link stops working."""
+    raw = "rmd_sub_" + secrets.token_urlsafe(24)
+    conn.execute(
+        "UPDATE node_users SET sub_token_hash=?,sub_token_enc=?,"
+        "updated_at=? WHERE id=?",
+        (node_secret_hash(raw), encrypt_secret(app, raw),
+         app.now(), user["id"]))
+    conn.commit()
+    return raw
 
 
 def handle_rest_api(app, req, conn, version, rest):
@@ -17876,6 +18590,43 @@ def handle_rest_api(app, req, conn, version, rest):
             "error": "Missing or invalid API key"})
     now = app.now()
     method = req.method
+    if rest == "docs" and method == "GET":
+        return _rest_docs_html(req, version)
+    if rest == "openapi.json" and method == "GET":
+        return json_respond(req, 200, _rest_openapi(version))
+    if rest == "stats" and method == "GET":
+        return json_respond(req, 200, _rest_stats(conn, now, version))
+    if rest == "cache/flush" and method == "POST":
+        data = _rest_body(req)
+        gateway_id = str(data.get("gateway_id") or "").strip()
+        if gateway_id:
+            gateway = get_gateway(conn, gateway_id)
+            if gateway is None:
+                return _rest_error(req, 404, "not_found",
+                                   "gateway not found")
+            targets = [gateway]
+        else:
+            targets = conn.execute(
+                "SELECT * FROM gateways").fetchall()
+        flushed = []
+        for gateway in targets:
+            conn.execute(
+                "UPDATE gateways SET cache_flush_seq="
+                "cache_flush_seq+1 WHERE id=?", (gateway["id"],))
+            bump_gateway_config(conn, gateway["id"], now)
+            log_node_event(conn, gateway["id"],
+                           "cache_clear_requested",
+                           "api flush; applies on next heartbeat",
+                           req.ip, now)
+            row = get_gateway(conn, gateway["id"])
+            flushed.append({
+                "gateway_id": gateway["id"],
+                "cache_flush_seq": int(row["cache_flush_seq"] or 0),
+                "config_version": int(row["config_version"])})
+        conn.commit()
+        return json_respond(req, 200, {
+            "flushed": True, "gateways": flushed,
+            "applies": "next heartbeat"})
     if rest == "status" and method == "GET":
         gateways = conn.execute("SELECT * FROM gateways").fetchall()
         users = conn.execute("SELECT * FROM node_users").fetchall()
@@ -17902,14 +18653,56 @@ def handle_rest_api(app, req, conn, version, rest):
             "api_version": version})
     if rest == "policies" and method == "GET":
         policy = access_policy(conn)
+        definitions = get_plan_definitions(conn)
+        active = set(definitions.get("gaming", []))
         return json_respond(req, 200, {
-            "plan_definitions": get_plan_definitions(conn),
+            "plan_definitions": definitions,
+            "catalog": [{
+                "key": key, "label_en": label_en,
+                "label_fa": label_fa,
+                "enabled": key in active, "locked": False,
+            } for key, label_en, label_fa in PLAN_POLICY_CATALOG],
+            "policies": [{
+                "key": key, "enabled": key in active,
+            } for key in PLAN_POLICY_KEYS],
             "custom_blocked": policy["custom_blocked"],
             "custom_direct": policy["custom_direct"],
             "allow_all": policy["allow_all"],
             "rate_limit_qps": policy["rate_limit_qps"],
             "upstreams": policy["upstreams"],
         })
+    if rest == "policies" and method == "POST":
+        data = _rest_body(req)
+        key = str(data.get("key") or "").strip()
+        if key not in PLAN_POLICY_KEYS:
+            return _rest_error(
+                req, 400, "bad_request",
+                "key must be one of the gaming catalog keys")
+        enabled = _rest_bool(data.get("enabled"))
+        if enabled is None:
+            return _rest_error(req, 400, "bad_request",
+                               "enabled must be a boolean")
+        definitions = get_plan_definitions(conn)
+        keys = set(definitions.get("gaming", []))
+        if enabled:
+            keys.add(key)
+        else:
+            keys.discard(key)
+        definitions["gaming"] = [
+            k for k in PLAN_POLICY_KEYS if k in keys]
+        set_setting(conn, "plan_rules_json",
+                    json.dumps(definitions))
+        for gateway in conn.execute(
+                "SELECT id FROM gateways").fetchall():
+            bump_gateway_config(conn, gateway["id"], now)
+            log_node_event(
+                conn, gateway["id"], "policy_toggled",
+                "api %s=%s" % (key, "on" if enabled else "off"),
+                req.ip, now)
+        conn.commit()
+        return json_respond(req, 200, {
+            "key": key, "enabled": enabled,
+            "plan_definitions": definitions})
     if rest == "clients" and method == "GET":
         users = conn.execute(
             "SELECT * FROM node_users ORDER BY created_at").fetchall()
@@ -17988,7 +18781,8 @@ def handle_rest_api(app, req, conn, version, rest):
                                 * 1024 ** 3)
             else:
                 cap_bytes = 0
-            max_clients = int(data.get("max_clients") or 1)
+            max_clients = int(data["max_clients"]) \
+                if data.get("max_clients") is not None else 1
             expires_at = None
             if data.get("expires_at"):
                 expires_at = int(data["expires_at"])
@@ -17998,33 +18792,45 @@ def handle_rest_api(app, req, conn, version, rest):
             return json_respond(req, 400, {
                 "status": "bad_request",
                 "error": "numeric fields must be numbers"})
-        if cap_bytes < 0 or not 1 <= max_clients <= 1000000:
+        if cap_bytes < 0 or not 0 <= max_clients <= 1000000:
             return json_respond(req, 400, {
                 "status": "bad_request",
                 "error": "cap/max_clients out of range"})
-        raw_ips = data.get("registered_ips") or data.get(
-            "registered_ip") or ""
-        if isinstance(raw_ips, list):
-            raw_ips = ",".join(str(v) for v in raw_ips)
-        ips = parse_registered_ips(str(raw_ips))
-        if str(raw_ips).strip() and not ips:
-            return json_respond(req, 400, {
-                "status": "bad_request",
-                "error": "registered_ip is not a valid IP"})
-        if len(ips) > max_clients:
-            return json_respond(req, 400, {
-                "status": "bad_request",
-                "error": "registered_ips exceed max_clients"})
+        ips, ip_error = _rest_parse_ips(
+            data.get("registered_ips")
+            if data.get("registered_ips") is not None
+            else data.get("registered_ip"), max_clients)
+        if ip_error:
+            return _rest_error(req, 400, "bad_request", ip_error)
+        try:
+            # [] inherits globals (server contract); [] with
+            # custom_policies_explicit=true means no category.
+            if data.get("custom_policies") == [] and not \
+                    _rest_bool(
+                        data.get("custom_policies_explicit"), False):
+                custom_policies = ""
+            else:
+                custom_policies = normalize_custom_policies_input(
+                    data.get("custom_policies")
+                    if "custom_policies" in data else None)
+        except ValueError as exc:
+            return _rest_error(req, 400, "bad_request", str(exc))
+        download_enabled = _rest_bool(
+            data.get("download_enabled"), True)
+        enabled_flag = _rest_bool(data.get("enabled"), True)
         new_id = str(uuid.uuid4())
         try:
             conn.execute(
                 "INSERT INTO node_users(id,node_id,customer,username,"
                 "plan,registered_ip,traffic_cap_bytes,max_clients,"
-                "expires_at,download_enabled,note,"
-                "traffic_reset_cycle,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
+                "expires_at,enabled,download_enabled,"
+                "custom_policies,note,traffic_reset_cycle,"
+                "created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (new_id, node["id"], customer, username, "gaming",
                  ",".join(ips), cap_bytes, max_clients, expires_at,
+                 1 if enabled_flag else 0,
+                 1 if download_enabled else 0, custom_policies,
                  note, cycle, now, now))
         except sqlite3.IntegrityError:
             conn.rollback()
@@ -18039,8 +18845,56 @@ def handle_rest_api(app, req, conn, version, rest):
         user = get_node_user(conn, new_id)
         return json_respond(req, 201, {
             "client": _rest_client_json(conn, user, now)})
+    action_match = re.match(
+        r"^clients/([A-Za-z0-9-]+)/"
+        r"(regenerate-token|regenerate-uuid|reset-traffic)$", rest)
+    if action_match:
+        if method != "POST":
+            return _rest_error(req, 405, "method_not_allowed",
+                               "POST only")
+        user = get_node_user(conn, action_match.group(1))
+        if user is None:
+            return _rest_error(req, 404, "not_found",
+                               "client not found")
+        node = get_logical_node(conn, user["node_id"])
+        gateway_id = node["gateway_id"] if node else ""
+        if action_match.group(2) == "reset-traffic":
+            conn.execute(
+                "UPDATE node_users SET usage_bytes=0,"
+                "usage_reset_at=?,updated_at=? WHERE id=?",
+                (now, now, user["id"]))
+            if gateway_id:
+                bump_gateway_config(conn, gateway_id, now)
+                log_node_event(
+                    conn, gateway_id, "user_usage_reset",
+                    "api username=%s" % user["username"], req.ip,
+                    now, node_id=user["node_id"])
+            conn.commit()
+            return json_respond(req, 200, {
+                "reset": True,
+                "client": _rest_client_json(
+                    conn, get_node_user(conn, user["id"]), now)})
+        try:
+            token = regenerate_user_sub_token(app, conn, user)
+        except Exception:
+            conn.rollback()
+            return _rest_error(
+                req, 503, "unavailable",
+                "secure secret storage is unavailable")
+        if gateway_id:
+            log_node_event(
+                conn, gateway_id, "sub_token_regenerated",
+                "api username=%s" % user["username"], req.ip, now,
+                node_id=user["node_id"])
+            conn.commit()
+        return json_respond(req, 200, {
+            "token": token, "uuid": token,
+            "subscription_url": subscription_url(
+                app, conn, user, token),
+            "client": _rest_client_json(
+                conn, get_node_user(conn, user["id"]), now)})
     match = re.match(r"^clients/([A-Za-z0-9-]+)$", rest)
-    if match and method in ("GET", "DELETE"):
+    if match and method in ("GET", "PUT", "PATCH", "DELETE"):
         user = get_node_user(conn, match.group(1))
         if user is None:
             return json_respond(req, 404, {
@@ -18050,19 +18904,144 @@ def handle_rest_api(app, req, conn, version, rest):
                 "client": _rest_client_json(conn, user, now)})
         node = get_logical_node(conn, user["node_id"])
         gateway_id = node["gateway_id"] if node else ""
-        end_reseller_user_billing(conn, user["id"], now)
-        conn.execute("DELETE FROM node_users WHERE id=?",
-                     (user["id"],))
+        if method == "DELETE":
+            end_reseller_user_billing(conn, user["id"], now)
+            conn.execute("DELETE FROM node_users WHERE id=?",
+                         (user["id"],))
+            if gateway_id:
+                bump_gateway_config(conn, gateway_id, now)
+                log_node_event(conn, gateway_id, "user_deleted",
+                               "api username=%s" % user["username"],
+                               req.ip, now, node_id=user["node_id"])
+            conn.commit()
+            return json_respond(req, 200, {
+                "deleted": True, "id": user["id"]})
+        # PUT/PATCH: partial update, only sent fields change.
+        data = _rest_body(req)
+        updates = {}
+        if "username" in data:
+            username = str(data.get("username") or "").strip()
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                            username):
+                return _rest_error(req, 400, "bad_request",
+                                   "username is not valid")
+            updates["username"] = username
+        if "customer" in data:
+            updates["customer"] = str(
+                data.get("customer") or "").strip()[:80]
+        if "note" in data:
+            note = str(data.get("note") or "").strip()
+            if len(note) > 500:
+                return _rest_error(req, 400, "bad_request",
+                                   "note too long")
+            updates["note"] = note
+        if "traffic_reset_cycle" in data:
+            cycle = str(data.get("traffic_reset_cycle")
+                        or "").strip().lower()
+            if cycle not in ("", "daily", "weekly", "monthly"):
+                return _rest_error(
+                    req, 400, "bad_request",
+                    "traffic_reset_cycle must be daily, weekly "
+                    "or monthly")
+            updates["traffic_reset_cycle"] = cycle
+        try:
+            if data.get("traffic_cap_bytes") is not None:
+                updates["traffic_cap_bytes"] = int(
+                    data["traffic_cap_bytes"])
+            elif data.get("traffic_cap_gb") is not None:
+                updates["traffic_cap_bytes"] = int(
+                    float(data["traffic_cap_gb"]) * 1024 ** 3)
+            if data.get("max_clients") is not None:
+                updates["max_clients"] = int(data["max_clients"])
+            if "expires_at" in data:
+                updates["expires_at"] = int(data["expires_at"]) \
+                    if data.get("expires_at") else None
+            elif data.get("expires_days") is not None:
+                updates["expires_at"] = now + int(
+                    data["expires_days"]) * 86400
+            if data.get("days_to_add") is not None:
+                base = max(now, int(user["expires_at"] or now))
+                updates["expires_at"] = base + int(
+                    data["days_to_add"]) * 86400
+        except (TypeError, ValueError):
+            return _rest_error(req, 400, "bad_request",
+                               "numeric fields must be numbers")
+        if updates.get("traffic_cap_bytes", 0) < 0 or not \
+                0 <= updates.get("max_clients",
+                                 int(user["max_clients"] or 0)) \
+                <= 1000000:
+            return _rest_error(req, 400, "bad_request",
+                               "cap/max_clients out of range")
+        if "enabled" in data:
+            enabled_flag = _rest_bool(data.get("enabled"))
+            if enabled_flag is None:
+                return _rest_error(req, 400, "bad_request",
+                                   "enabled must be a boolean")
+            updates["enabled"] = 1 if enabled_flag else 0
+        if "download_enabled" in data:
+            download_flag = _rest_bool(data.get("download_enabled"))
+            if download_flag is None:
+                return _rest_error(
+                    req, 400, "bad_request",
+                    "download_enabled must be a boolean")
+            updates["download_enabled"] = 1 if download_flag else 0
+        if "custom_policies" in data:
+            # null clears back to inherit; [] is explicit none...
+            # except the server contract where [] inherits: keep
+            # host semantics explicit via the _explicit flag, so
+            # [] sent alone inherits and []+explicit means none.
+            if data.get("custom_policies") is None:
+                updates["custom_policies"] = ""
+            elif data.get("custom_policies") == [] and not \
+                    _rest_bool(
+                        data.get("custom_policies_explicit"), False):
+                updates["custom_policies"] = ""
+            else:
+                try:
+                    updates["custom_policies"] = \
+                        normalize_custom_policies_input(
+                            data.get("custom_policies"))
+                except ValueError as exc:
+                    return _rest_error(req, 400, "bad_request",
+                                       str(exc))
+        if "registered_ips" in data or "registered_ip" in data:
+            ips, ip_error = _rest_parse_ips(
+                data.get("registered_ips")
+                if "registered_ips" in data
+                else data.get("registered_ip"),
+                updates.get("max_clients",
+                            int(user["max_clients"] or 0)))
+            if ip_error:
+                return _rest_error(req, 400, "bad_request", ip_error)
+            updates["registered_ip"] = ",".join(ips)
+        if not updates:
+            return _rest_error(req, 400, "bad_request",
+                               "no updatable field sent")
+        settle_reseller_billing(conn, user["reseller_id"], now)
+        assignments = ",".join("%s=?" % key for key in updates)
+        try:
+            conn.execute(
+                "UPDATE node_users SET %s,updated_at=? WHERE id=?"
+                % assignments,
+                tuple(updates.values()) + (now, user["id"]))
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return _rest_error(
+                req, 409, "conflict",
+                "username already exists on this node")
         if gateway_id:
             bump_gateway_config(conn, gateway_id, now)
-            log_node_event(conn, gateway_id, "user_deleted",
-                           "api username=%s" % user["username"],
+            log_node_event(conn, gateway_id, "user_edited",
+                           "api username=%s" % updates.get(
+                               "username", user["username"]),
                            req.ip, now, node_id=user["node_id"])
         conn.commit()
         return json_respond(req, 200, {
-            "deleted": True, "id": user["id"]})
-    if rest in ("status", "version", "policies", "clients") \
-            or match:
+            "client": _rest_client_json(
+                conn, get_node_user(conn, user["id"]), now)})
+    if rest in ("status", "version", "policies", "clients",
+                "docs", "openapi.json", "stats", "cache/flush") \
+            or match or action_match:
         return json_respond(req, 405, {
             "status": "method_not_allowed"})
     return json_respond(req, 404, {"status": "not_found"})
@@ -18072,6 +19051,7 @@ def dispatch(app, req):
     conn = app.db()
     try:
         req.neon = get_neon_color(conn)
+        req.master_logo = master_branding(conn)["logo"]
         req.lang = master_lang(conn, req.cookies.get("wpd_lang", ""))
         path, method = req.path, req.method
         # Host split (allowlist — an unknown Host gets nothing):
@@ -18096,6 +19076,7 @@ def dispatch(app, req):
             # custom subscription domains still get nothing.
             return json_respond(req, 404, {"status": "not_found"})
         if req.host == res_domain:
+            req.master_logo = ""
             if path == "/" and method == "GET":
                 return redirect(
                     req, "/reseller"

@@ -42,6 +42,11 @@ import (
 type RemoteConfig struct {
 	ConfigVersion int64 `json:"config_version"`
 	Enabled       *bool `json:"enabled,omitempty"`
+	// CacheFlushSeq is the panel's monotonic cache-flush command:
+	// when it advances past the last applied value, this panel's
+	// tenant DNS caches are flushed (even on a same-version
+	// snapshot). Absent/0 = no command.
+	CacheFlushSeq int64 `json:"cache_flush_seq,omitempty"`
 	// ExpiresAt is the whole node/gateway expiry (unix/RFC3339); past it
 	// listeners close exactly like a disable.
 	ExpiresAt       FlexUnix `json:"expires_at,omitempty"`
@@ -155,7 +160,12 @@ type RemoteClient struct {
 	AllowedIPs     []string `json:"allowed_ips,omitempty"`
 	ProfilePlan    string   `json:"profile_plan,omitempty"`
 	CustomPolicies []string `json:"custom_policies,omitempty"`
-	TrafficLimitGB float64  `json:"traffic_limit_gb,omitempty"`
+	// DownloadEnabled is the per-user game download/update flag.
+	// True keeps enable_downloads in CustomPolicies (the matcher
+	// lifts its download veto for this client only); the category
+	// is otherwise locked, so the policy filters would strip it.
+	DownloadEnabled *bool   `json:"download_enabled,omitempty"`
+	TrafficLimitGB  float64 `json:"traffic_limit_gb,omitempty"`
 	// MaxClients caps this account's registered IPs/devices
 	// (0 = uncapped, hard ceiling maxIPsPerClient). A snapshot
 	// carrying more allowed_ips than the cap is rejected whole.
@@ -178,6 +188,42 @@ type RemoteClient struct {
 
 func (c *RemoteClient) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
 
+// downloadsOpen reports whether this client's download/update
+// domains go through the service: an explicit download_enabled, or
+// the enable_downloads policy an older panel sent on its own.
+func (c *RemoteClient) downloadsOpen() bool {
+	if c.DownloadEnabled != nil {
+		return *c.DownloadEnabled
+	}
+	for _, p := range c.CustomPolicies {
+		if strings.TrimSpace(p) == "enable_downloads" {
+			return true
+		}
+	}
+	return false
+}
+
+// withDownloads re-attaches enable_downloads after a policy filter
+// (which strips it as a locked category) when downloads are open,
+// and removes it when they are closed.
+func withDownloads(policies []string, open bool) []string {
+	out := policies[:0]
+	seen := false
+	for _, p := range policies {
+		if strings.TrimSpace(p) == "enable_downloads" {
+			seen = true
+			if !open {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	if open && !seen {
+		out = append(out, "enable_downloads")
+	}
+	return out
+}
+
 var (
 	tenantIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	clientIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
@@ -194,6 +240,7 @@ type normalizedConfig struct {
 	version         int64
 	enabled         bool
 	expiresAt       int64
+	cacheFlushSeq   int64
 	defaultTenantID string
 	tenants         []RemoteTenant
 }
@@ -210,7 +257,10 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 	if rc.ExpiresAt < 0 {
 		return nil, fmt.Errorf("remote config expires_at must not be negative")
 	}
-	out := &normalizedConfig{version: rc.ConfigVersion, enabled: rc.Enabled == nil || *rc.Enabled, expiresAt: int64(rc.ExpiresAt)}
+	if rc.CacheFlushSeq < 0 {
+		return nil, fmt.Errorf("remote config cache_flush_seq must not be negative")
+	}
+	out := &normalizedConfig{version: rc.ConfigVersion, enabled: rc.Enabled == nil || *rc.Enabled, expiresAt: int64(rc.ExpiresAt), cacheFlushSeq: rc.CacheFlushSeq}
 	tenants := rc.Tenants
 	// An explicit empty tenants array is a snapshot with every
 	// logical node deleted: it applies as zero tenants (this panel
@@ -376,7 +426,7 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 				}
 				c.ProfilePlan = plan
 			}
-			c.CustomPolicies = matcher.FilterClientPoliciesForPlan(matcher.PlanGaming, c.CustomPolicies)
+			c.CustomPolicies = withDownloads(matcher.FilterClientPoliciesForPlan(matcher.PlanGaming, c.CustomPolicies), c.downloadsOpen())
 			if c.TrafficLimitGB < 0 {
 				return nil, fmt.Errorf("tenant %s client %s: traffic_limit_gb must not be negative", id, c.ID)
 			}

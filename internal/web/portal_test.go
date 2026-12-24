@@ -321,7 +321,7 @@ func TestPortalClampsOverQuotaBar(t *testing.T) {
 		t.Fatalf("FlushTraffic: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token, nil)
+	req := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token+"?lang=en", nil)
 	req.RemoteAddr = "198.51.100.66:12345"
 	w := httptest.NewRecorder()
 	ws.buildAdminHandler().ServeHTTP(w, req)
@@ -403,7 +403,7 @@ func TestPortalShowsTheRenewalAndTheCutOff(t *testing.T) {
 	}
 
 	page := func() string {
-		req := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token, nil)
+		req := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token+"?lang=en", nil)
 		req.RemoteAddr = "198.51.100.71:12345"
 		w := httptest.NewRecorder()
 		ws.buildAdminHandler().ServeHTTP(w, req)
@@ -550,5 +550,74 @@ func TestPortalUnknownTokenAnswers404(t *testing.T) {
 	}
 	if body := w.Body.String(); !strings.Contains(body, "noindex") {
 		t.Error("the friendly error body did not render alongside the 404")
+	}
+}
+
+// The device tutorials live as an accordion inside the subscription page
+// itself (there is no separate tutorial page), in Persian by default and
+// in English on request. The steps only promise what this panel really
+// does — register the IP here, copy the DNS above, set it manually — and
+// carry no outside brand, app or link.
+func TestPortalDeviceGuideAccordion(t *testing.T) {
+	ws, _, cleanup := setupTestWebServer(t)
+	defer cleanup()
+
+	client, err := ws.clients.CreateClient("Guide Reader", 30, "10.0.0.31")
+	if err != nil {
+		t.Fatalf("CreateClient: %v", err)
+	}
+	page := func(query string) string {
+		req := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token+query, nil)
+		req.RemoteAddr = "198.51.100.81:12345"
+		w := httptest.NewRecorder()
+		ws.buildAdminHandler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /sub/…%s = %d, want 200", query, w.Code)
+		}
+		return w.Body.String()
+	}
+
+	fa := page("")
+	for _, want := range []string{
+		`class="guide-accordion"`,
+		`<details class="guide-item" data-guide="ps5" open>`,
+		`data-guide="xbox"`, `data-guide="switch"`, `data-guide="windows"`,
+		`data-guide="apple"`, `data-guide="android"`, `data-guide="router"`,
+		`data-guide="help"`,
+		"راهنمای تنظیم، قدم‌به‌قدم",
+		"اول IP خودت را در همین صفحه ثبت کن",
+		"وصل نمی‌شود؟ این‌ها را چک کن",
+		"Primary DNS:",
+	} {
+		if !strings.Contains(fa, want) {
+			t.Errorf("Persian portal guide misses %q", want)
+		}
+	}
+	if got := strings.Count(fa, `<details class="guide-item"`); got != 8 {
+		t.Errorf("Persian portal has %d guide accordion items, want 8", got)
+	}
+	if strings.Contains(fa, `role="tablist"`) {
+		t.Error("portal guide is still a tablist, not an accordion")
+	}
+	// No outside link anywhere in the guide card: the tutorial is text
+	// about this panel's own DNS/IP flow, not a doorway to another app.
+	guide := fa[strings.Index(fa, `class="guide-accordion"`):]
+	if i := strings.Index(guide, `class="toast"`); i >= 0 {
+		guide = guide[:i]
+	}
+	if strings.Contains(guide, "http://") || strings.Contains(guide, "https://") || strings.Contains(guide, "href=") {
+		t.Error("portal guide carries an external link")
+	}
+
+	en := page("?lang=en")
+	for _, want := range []string{
+		"Setup guide, step by step",
+		"Register your IP on this page first",
+		"Not connecting? Check these",
+		`<details class="guide-item" data-guide="ps5" open>`,
+	} {
+		if !strings.Contains(en, want) {
+			t.Errorf("English portal guide misses %q", want)
+		}
 	}
 }

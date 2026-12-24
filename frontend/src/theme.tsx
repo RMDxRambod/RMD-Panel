@@ -103,9 +103,9 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
   const applyBrand = useCallback((b: PanelBrand) => {
     if (b.neon_color) setNeon(b.neon_color)
     setSlogan(b.slogan ?? '')
-    // Panel language is persistent server-side; English is the default,
-    // Persian applies when the customer saved it.
-    const lang = b.language === 'fa' ? 'fa' : 'en'
+    // Panel language is persistent server-side; Persian is the default
+    // (same as the host panel), English applies when the customer saved it.
+    const lang = b.language === 'en' ? 'en' : 'fa'
     if (i18n.language !== lang) void i18n.changeLanguage(lang)
     try {
       localStorage.setItem('wpdns_ui_lang', lang)
