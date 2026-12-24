@@ -228,6 +228,13 @@ func (ws *WebServer) runAutoUpdate(ctx context.Context) {
 		if err != nil || !status.Available || !ws.autoUpdateEnabled() {
 			return
 		}
+		if ws.updater.AutoUpdateBlocked(status.Latest) {
+			// This release already failed health and was rolled
+			// back (or its rollback is still pending): re-applying
+			// it automatically is the install/rollback loop.
+			log.Printf("[Update] Automatic update to %s skipped: that version previously failed and was rolled back", status.Latest)
+			return
+		}
 		actx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		if err := ws.updater.Apply(actx, status.Latest); err != nil {

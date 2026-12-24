@@ -2,8 +2,8 @@ import { App, Button, Card, Form, Input, InputNumber, Popconfirm, Space, Switch,
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, getToken, post } from '../../api/client'
-import type { SubscriptionConfig } from '../../api/types'
+import { api, getToken, post, request, throwIf401 } from '../../api/client'
+import type { PanelConfig, SubscriptionConfig } from '../../api/types'
 import { errText, useConfig, useSeedOnStoredChange } from '../../lib/panel'
 import { LoadError } from '../../components/ui'
 
@@ -12,6 +12,7 @@ export default function SubscriptionTab() {
   const fa = i18n.language === 'fa'
   const [logoVer, setLogoVer] = useState(0)
   const [logoErr, setLogoErr] = useState(false)
+  const [logoBusy, setLogoBusy] = useState(false)
   const { message } = App.useApp()
   const qc = useQueryClient()
   const { data: cfg, error, refetch } = useConfig()
@@ -31,19 +32,27 @@ export default function SubscriptionTab() {
       else if (key === 'port') setPort(value)
       else if (key === 'title') setTitle(value)
     },
+    (key) => (key === 'enabled' ? enabled : key === 'domain' ? domain : key === 'port' ? port : title),
   )
 
   const save = useMutation({
-    // Fields this form does not edit are sent back as read so a save never wipes them.
-    mutationFn: (s: SubscriptionConfig) =>
-      post<{ listener_error?: string }>('/api/settings/subscription', {
+    // The endpoint takes a full snapshot, so re-read the stored
+    // config at save time and merge the edited fields over that
+    // fresh copy — never over the snapshot from page load, which
+    // would revert changes made since (e.g. a cert domain).
+    mutationFn: async (_s: SubscriptionConfig) => {
+      const fresh = await request<PanelConfig>('/api/config')
+      const s = fresh.subscription
+      if (!s) throw new Error(t('shared.failed'))
+      return post<{ listener_error?: string }>('/api/settings/subscription', {
         ...s,
         enabled,
         domain: domain.trim(),
         port: port ?? 0,
         title: title.trim(),
         uri_path: s.uri_path || '/sub',
-      }),
+      })
+    },
     onSuccess: (r) => {
       if (r.listener_error) void message.warning(`${t('settings.subscription.listenerError')}: ${r.listener_error}`)
       else void message.success(t('settings.subscription.saved'))
@@ -88,7 +97,20 @@ export default function SubscriptionTab() {
             <Upload
               accept="image/png,image/jpeg,image/webp"
               showUploadList={false}
+              beforeUpload={(file) => {
+                if (file.size > 512 * 1024) {
+                  void message.error(fa ? 'لوگو حداکثر ۵۱۲ کیلوبایت باشد' : 'Logo must be at most 512 KiB')
+                  return Upload.LIST_IGNORE
+                }
+                if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+                  void message.error(fa ? 'فقط PNG/JPG/WebP' : 'PNG/JPG/WebP only')
+                  return Upload.LIST_IGNORE
+                }
+                return true
+              }}
               customRequest={async ({ file, onSuccess, onError }) => {
+                if (logoBusy) return
+                setLogoBusy(true)
                 const fd = new FormData()
                 fd.append('logo', file as File)
                 try {
@@ -97,6 +119,7 @@ export default function SubscriptionTab() {
                     headers: { Authorization: `Bearer ${getToken()}` },
                     body: fd,
                   })
+                  throwIf401(res)
                   if (!res.ok) {
                     const body = await res.json().catch(() => null)
                     throw new Error(body?.error ?? res.statusText)
@@ -108,32 +131,39 @@ export default function SubscriptionTab() {
                 } catch (e) {
                   void message.error(errText(e, fa ? 'آپلود نشد' : 'Upload failed'))
                   onError?.(e as Error)
+                } finally {
+                  setLogoBusy(false)
                 }
               }}
             >
-              <Button>{fa ? 'آپلود لوگو' : 'Upload logo'}</Button>
+              <Button loading={logoBusy} disabled={logoBusy}>{fa ? 'آپلود لوگو' : 'Upload logo'}</Button>
             </Upload>
             <Popconfirm
               title={fa ? 'لوگو حذف شود؟' : 'Remove the logo?'}
               okText={fa ? 'حذف' : 'Remove'}
-              okButtonProps={{ danger: true }}
+              okButtonProps={{ danger: true, loading: logoBusy, disabled: logoBusy }}
               cancelText={t('common.cancel')}
               onConfirm={async () => {
+                if (logoBusy) return
+                setLogoBusy(true)
                 try {
                   const res = await fetch(api('/api/settings/subscription/logo'), {
                     method: 'DELETE',
                     headers: { Authorization: `Bearer ${getToken()}` },
                   })
+                  throwIf401(res)
                   if (!res.ok) throw new Error(res.statusText)
                   setLogoErr(true)
                   setLogoVer((v) => v + 1)
                   void message.success(fa ? 'لوگو حذف شد' : 'Logo removed')
                 } catch (e) {
                   void message.error(errText(e, fa ? 'حذف نشد' : 'Delete failed'))
+                } finally {
+                  setLogoBusy(false)
                 }
               }}
             >
-              <Button danger>{fa ? 'حذف لوگو' : 'Remove logo'}</Button>
+              <Button danger loading={logoBusy} disabled={logoBusy}>{fa ? 'حذف لوگو' : 'Remove logo'}</Button>
             </Popconfirm>
           </Space>
         </Form.Item>

@@ -90,6 +90,16 @@ func (ws *WebServer) totpGate(w http.ResponseWriter, code string) bool {
 	return true
 }
 
+// totpGateQuiet is totpGate without writing a response (callers
+// with their own envelope, e.g. the public API).
+func (ws *WebServer) totpGateQuiet(code string) bool {
+	if !ws.authSettings.TOTPEnabledNow() {
+		return true
+	}
+	code = strings.TrimSpace(code)
+	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.totpReplay.spend(code)
+}
+
 // totpRequestGate is totpGate in request-shaped form, for the v1 REST router
 // (internal/api cannot import this package to call the writer version, and
 // its handlers own their own responses). The code comes from the JSON body

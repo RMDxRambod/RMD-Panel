@@ -71,3 +71,27 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
 
 export const post = <T,>(path: string, body: unknown) =>
   request<T>(path, { method: 'POST', body: JSON.stringify(body) })
+
+// Raw-fetch call sites (blob downloads, multipart uploads) bypass
+// request(), so they must route a 401 to the login page themselves
+// instead of toasting a dead session as a generic failure.
+export function throwIf401(res: Response): void {
+  if (res.status === 401) {
+    void signOut()
+    throw new ApiError(401, 'Session expired')
+  }
+}
+
+// Save a blob as a download. The object URL is revoked on a delay:
+// revoking it in the same tick as click() cancels the download in
+// some browsers before it has read the blob.
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}

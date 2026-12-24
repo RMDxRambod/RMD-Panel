@@ -830,7 +830,8 @@ class NodeModeTest(unittest.TestCase):
         ru1 = [u for u in beat["config"]["users"]
                if u["username"] == "ru1"][0]
         self.assertFalse(ru1["effective_enabled"])
-        self.assertIsNotNone(ru1["expires_at"])
+        # Round 3: extending an unlimited user keeps it unlimited.
+        self.assertIsNone(ru1["expires_at"])
         # Disabling the reseller disables its users in next config
         # and blocks its login.
         self.client.post_form(
@@ -1201,7 +1202,9 @@ class SubscriptionThemeDomainTest(unittest.TestCase):
         preview = self.rc.get(
             "/reseller/themes/%s/preview" % theme["id"])
         self.assertEqual(preview["status"], 200)
-        self.assertIn("ru1", preview["body"])
+        # Round 3: preview sample is fabricated, never a real user.
+        self.assertIn("sample-user", preview["body"])
+        self.assertNotIn("ru1", preview["body"])
         csp = " ".join(v for k, v in preview["headers"]
                        if k.lower() == "content-security-policy")
         self.assertIn("sandbox", csp)

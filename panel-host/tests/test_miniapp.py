@@ -65,10 +65,18 @@ class MiniAppTest(unittest.TestCase):
         return {"Authorization": "Bearer " + body["session"],
                 "X-CSRF-Token": body["csrf"]}
 
+    _idem_seq = 0
+
     def api(self, headers, action, body=None, scope="main"):
         path = "/miniapp/api/%s?scope=%s" % (action, scope)
         if body is None:
             return self.client.request("GET", path, headers=headers)
+        body = dict(body)
+        if action != "rules/accept" and \
+                "idempotency_key" not in body:
+            MiniAppTest._idem_seq += 1
+            body["idempotency_key"] = "test-%d" % \
+                MiniAppTest._idem_seq
         return self.client.post_json(path, body, headers=headers)
 
     def accept(self, headers, scope="main"):
@@ -82,6 +90,13 @@ class MiniAppTest(unittest.TestCase):
         self.assertEqual(resp["status"], 200, resp["body"])
         data = json.loads(resp["body"])
         self.assertTrue(data["is_main"])
+        # Before rules acceptance nothing sellable leaks.
+        self.assertFalse(data["rules_accepted"])
+        self.assertEqual(data["offers"], [])
+        self.assertIsNone(data["card"])
+        self.accept(headers)
+        resp = self.api(headers, "bootstrap")
+        data = json.loads(resp["body"])
         self.assertEqual(len(data["offers"]), 1)
         self.assertIn("panel", data)
         # No CSRF header -> rejected.
@@ -102,13 +117,14 @@ class MiniAppTest(unittest.TestCase):
             "/miniapp/api/auth",
             {"scope": "main", "init_data": raw})
         self.assertEqual(first["status"], 200)
-        # Re-opening rotates the session instead of locking out.
-        self.assertEqual(second["status"], 200)
+        # initData is single-use: replay is rejected and the
+        # original session stays valid.
+        self.assertEqual(second["status"], 401)
         old = json.loads(first["body"])
         old_headers = {"Authorization": "Bearer " + old["session"],
                        "X-CSRF-Token": old["csrf"]}
         self.assertEqual(self.api(old_headers, "bootstrap")["status"],
-                         401)
+                         200)
         # Public server status loads even before auth.
         status = self.client.get("/miniapp/api/status?scope=main")
         self.assertEqual(status["status"], 200)
@@ -441,6 +457,7 @@ class MiniAppTest(unittest.TestCase):
         self.assertEqual(len(ids), 2)
         resp = self.client.post_form("/admin/sales", {
             "section": "stats", "action": "bulk_approve",
+            "bulk_confirm": "1",
             "order_ids": ids})
         self.assertEqual(resp["status"], 302)
         self.assertEqual(len(self.db(

@@ -34,11 +34,16 @@ def cb(user_id, data, username="buyer"):
                     "chat": {"id": user_id, "type": "private"}}}}
 
 
-def photo_msg(user_id, username="buyer"):
+_photo_seq = [0]
+
+
+def photo_msg(user_id, username="buyer", file_id=None):
+    _photo_seq[0] += 1
     return {"message": {
         "message_id": 2, "chat": {"id": user_id, "type": "private"},
         "from": {"id": user_id, "username": username},
-        "photo": [{"file_id": "receipt-photo"}]}}
+        "photo": [{"file_id": file_id or
+                   "receipt-photo-%d" % _photo_seq[0]}]}}
 
 
 class DnsSalesTest(unittest.TestCase):
@@ -172,12 +177,12 @@ class DnsSalesTest(unittest.TestCase):
         self.assertTrue(any("سفارش جدید" in t
                             for t in self.sent_texts()))
         # buyer cannot approve own order
-        bot.process_update(cb(111, "ds:adm:ok:" + orders[0]["id"]))
+        bot.process_update(cb(111, "ds:adm:okc:" + orders[0]["id"]))
         self.assertEqual(
             self.db("SELECT status FROM sales_orders")[0]["status"],
             "pending")
         # admin approves -> user provisioned + delivered
-        bot.process_update(cb(999, "ds:adm:ok:" + orders[0]["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + orders[0]["id"],
                               username="admin"))
         order = self.db("SELECT * FROM sales_orders")[0]
         self.assertEqual(order["status"], "approved")
@@ -188,7 +193,7 @@ class DnsSalesTest(unittest.TestCase):
         self.assertTrue(any("/sub/rmd_sub_" in t
                             for t in self.sent_texts()))
         # double approve does not provision twice
-        bot.process_update(cb(999, "ds:adm:ok:" + orders[0]["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + orders[0]["id"],
                               username="admin"))
         self.assertEqual(len(self.db("SELECT * FROM node_users")), 1)
         # renew extends from current expiry
@@ -200,7 +205,7 @@ class DnsSalesTest(unittest.TestCase):
         pending = self.db(
             "SELECT * FROM sales_orders WHERE status='pending'")
         self.assertEqual(len(pending), 1)
-        bot.process_update(cb(999, "ds:adm:ok:" + pending[0]["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + pending[0]["id"],
                               username="admin"))
         new_expiry = self.db("SELECT expires_at FROM node_users")[0][
             "expires_at"]
@@ -250,7 +255,7 @@ class DnsSalesTest(unittest.TestCase):
         conn.execute("DELETE FROM sales_offers WHERE id=?",
                      (offer_id,))
         conn.commit(); conn.close()
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         self.assertEqual(self.db(
             "SELECT status FROM sales_orders")[0]["status"],
@@ -299,7 +304,7 @@ class DnsSalesTest(unittest.TestCase):
         bot.process_update(cb(222, "ds:offer:" + offer_id))
         bot.process_update(photo_msg(222))
         order_id = self.db("SELECT id FROM sales_orders")[0]["id"]
-        bot.process_update(cb(999, "ds:adm:ok:" + order_id,
+        bot.process_update(cb(999, "ds:adm:okc:" + order_id,
                               username="admin"))
         resellers = self.db("SELECT * FROM resellers")
         self.assertEqual(len(resellers), 1)
@@ -317,7 +322,7 @@ class DnsSalesTest(unittest.TestCase):
         bot.process_update(photo_msg(222))
         pending = self.db(
             "SELECT * FROM sales_orders WHERE status='pending'")
-        bot.process_update(cb(999, "ds:adm:ok:" + pending[0]["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + pending[0]["id"],
                               username="admin"))
         self.assertEqual(len(self.db("SELECT * FROM resellers")), 1)
         wallet = self.db("SELECT * FROM reseller_wallets")[0]
@@ -348,12 +353,12 @@ class DnsSalesTest(unittest.TestCase):
         bot.process_update(photo_msg(444))
         order_id = self.db("SELECT id FROM sales_orders")[0]["id"]
         # main admin id is not this bot's admin
-        bot.process_update(cb(999, "ds:adm:ok:" + order_id,
+        bot.process_update(cb(999, "ds:adm:okc:" + order_id,
                               username="admin"))
         self.assertEqual(
             self.db("SELECT status FROM sales_orders")[0]["status"],
             "pending")
-        bot.process_update(cb(888, "ds:adm:ok:" + order_id,
+        bot.process_update(cb(888, "ds:adm:okc:" + order_id,
                               username="resadmin"))
         users = self.db("SELECT * FROM node_users")
         self.assertEqual(len(users), 1)
@@ -366,7 +371,7 @@ class DnsSalesTest(unittest.TestCase):
         pending = self.db(
             "SELECT * FROM sales_orders WHERE status='pending'")
         self.assertEqual(len(pending), 1)
-        bot.process_update(cb(888, "ds:adm:ok:" + pending[0]["id"],
+        bot.process_update(cb(888, "ds:adm:okc:" + pending[0]["id"],
                               username="resadmin"))
         self.assertEqual(len(self.db("SELECT * FROM node_users")), 1)
         self.assertEqual(

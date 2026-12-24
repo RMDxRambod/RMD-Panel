@@ -145,7 +145,7 @@ func (ws *WebServer) handleBackupRestore(w http.ResponseWriter, r *http.Request)
 	if ws.cache != nil {
 		ws.cache.Flush()
 	}
-	ws.bumpAllGatewayConfigs(time.Now().Unix())
+	_ = ws.flushAllGatewayCachesErr(time.Now().Unix())
 	_ = json.NewEncoder(w).Encode(result)
 }
 

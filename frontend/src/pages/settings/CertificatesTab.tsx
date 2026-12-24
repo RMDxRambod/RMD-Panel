@@ -1,6 +1,6 @@
 import { Alert, App, Button, Card, Descriptions, Form, Input, Progress, Space, Tag, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { AcmeStatus, IpCertStatus } from '../../api/types'
@@ -115,11 +115,14 @@ function CertCard({ purpose, title, help, initialDomain, initialEmail, showEmail
   const qc = useQueryClient()
   const [domain, setDomain] = useState(initialDomain)
   const [email, setEmail] = useState(initialEmail)
+  const dirty = useRef({ domain: false, email: false })
   const [polling, setPolling] = useState(false)
   const [outcome, setOutcome] = useState<{ ok: boolean; text: string } | null>(null)
 
-  useEffect(() => setDomain(initialDomain), [initialDomain])
-  useEffect(() => setEmail(initialEmail), [initialEmail])
+  // Reseed only untouched fields: issuing on one card invalidates
+  // config, and that refetch must not wipe a domain typed on another.
+  useEffect(() => { if (!dirty.current.domain) setDomain(initialDomain) }, [initialDomain])
+  useEffect(() => { if (!dirty.current.email) setEmail(initialEmail) }, [initialEmail])
 
   const status = useQuery({
     queryKey: ['acme-status', purpose],
@@ -168,11 +171,11 @@ function CertCard({ purpose, title, help, initialDomain, initialEmail, showEmail
       <Form layout="vertical">
         <Typography.Paragraph type="secondary">{help}</Typography.Paragraph>
         <Form.Item label={t('settings.certs.domain')}>
-          <Input dir="ltr" value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="dot.example.com" />
+          <Input dir="ltr" value={domain} disabled={running || issue.isPending} onChange={(e) => { dirty.current.domain = true; setDomain(e.target.value) }} placeholder="dot.example.com" />
         </Form.Item>
         {showEmail && (
           <Form.Item label={t('settings.certs.email')} help={t('settings.certs.emailHelp')}>
-            <Input dir="ltr" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="admin@example.com" />
+            <Input dir="ltr" type="email" value={email} disabled={running || issue.isPending} onChange={(e) => { dirty.current.email = true; setEmail(e.target.value) }} placeholder="admin@example.com" />
           </Form.Item>
         )}
         <Space orientation="vertical" style={{ width: '100%' }}>

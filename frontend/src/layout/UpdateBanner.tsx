@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request, ApiError, api, getToken } from '../api/client'
 import type { PanelConfig, UpdateStatus } from '../api/types'
+import { useRole } from '../lib/panel'
 
 const DISMISS = 'wpdns_update_dismissed'
 
@@ -36,6 +37,7 @@ export function waitForRestart(onTimeout: () => void) {
 
 export default function UpdateBanner() {
   const { t } = useTranslation()
+  const { isAdmin } = useRole()
   const { message } = App.useApp()
   const [open, setOpen] = useState(false)
   const [password, setPassword] = useState('')
@@ -50,13 +52,16 @@ export default function UpdateBanner() {
   })
 
   // The server re-checks GitHub every 6 hours; this only re-reads its answer.
+  // Updating is admin-only: operator/viewer sessions neither see the
+  // banner nor poll the endpoint.
   const status = useQuery({
     queryKey: ['update-status'],
     queryFn: () => request<UpdateStatus>('/api/update/status'),
     refetchInterval: 10 * 60_000,
     retry: false,
+    enabled: isAdmin,
   })
-  const config = useQuery({ queryKey: ['config'], queryFn: () => request<PanelConfig>('/api/config'), staleTime: 60_000 })
+  const config = useQuery({ queryKey: ['config'], queryFn: () => request<PanelConfig>('/api/config'), staleTime: 60_000, enabled: isAdmin })
 
   const apply = useMutation({
     mutationFn: (version: string) => post('/api/update/apply', { version, current_password: password, code }),
@@ -74,7 +79,7 @@ export default function UpdateBanner() {
   })
 
   const st = status.data
-  if (!st?.available || hidden === st.latest) return null
+  if (!isAdmin || !st?.available || hidden === st.latest) return null
 
   return (
     <>
@@ -137,7 +142,7 @@ export default function UpdateBanner() {
         maskClosable={!apply.isPending}
         keyboard={!apply.isPending}
         cancelButtonProps={{ disabled: apply.isPending }}
-        okButtonProps={{ disabled: !password || apply.isPending }}
+        okButtonProps={{ disabled: !password || apply.isPending || (!!config.data?.auth?.totp_enabled && code.trim().length < 6) }}
         onCancel={() => {
           if (apply.isPending) return
           setPassword('')
@@ -148,8 +153,8 @@ export default function UpdateBanner() {
       >
         <p>{t('update.confirmBody')}</p>
         <Space orientation="vertical" style={{ width: '100%' }}>
-          <Input.Password autoFocus placeholder={t('update.password')} value={password} onChange={(e) => setPassword(e.target.value)} onPressEnter={() => password && apply.mutate(st.latest)} />
-          {config.data?.auth?.totp_enabled && <Input placeholder={t('update.code')} inputMode="numeric" maxLength={6} value={code} onChange={(e) => setCode(e.target.value)} />}
+          <Input.Password autoFocus placeholder={t('update.password')} value={password} disabled={apply.isPending} onChange={(e) => setPassword(e.target.value)} onPressEnter={() => password && !apply.isPending && (!config.data?.auth?.totp_enabled || code.trim().length >= 6) && apply.mutate(st.latest)} />
+          {config.data?.auth?.totp_enabled && <Input placeholder={t('update.code')} inputMode="numeric" autoComplete="one-time-code" dir="ltr" maxLength={6} value={code} disabled={apply.isPending} onChange={(e) => setCode(e.target.value)} onPressEnter={() => password && code.trim().length >= 6 && !apply.isPending && apply.mutate(st.latest)} />}
         </Space>
       </Modal>
     </>

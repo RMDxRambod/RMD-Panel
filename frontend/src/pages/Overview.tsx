@@ -1,6 +1,6 @@
 import { PlusOutlined } from '@ant-design/icons'
 import { useQuery } from '@tanstack/react-query'
-import { Button, Card, Col, Empty, Grid, Row, Space, Table, Tag, Typography } from 'antd'
+import { Button, Card, Col, Empty, Row, Space, Table, Tag, Typography } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router'
@@ -40,12 +40,18 @@ function QpsCard({ fa }: { fa: boolean }) {
   const failures = useRef(0)
   useEffect(() => {
     let stop = false
-    let timer: ReturnType<typeof setTimeout>
+    let inFlight = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     const poll = async () => {
+      // One poll at a time: the visibility handler and the timer
+      // must never run parallel polls (double samples, timer leaks).
+      if (stop || inFlight) return
       if (document.visibilityState === 'hidden') {
+        clearTimeout(timer)
         timer = setTimeout(poll, 1000)
         return
       }
+      inFlight = true
       try {
         const st = await request<Stats>('/api/stats')
         if (stop) return
@@ -55,12 +61,20 @@ function QpsCard({ fa }: { fa: boolean }) {
         if (stop) return
         failures.current += 1
         setState((s) => qpsFailure(s))
+      } finally {
+        inFlight = false
       }
-      timer = setTimeout(poll, qpsPollDelay(failures.current))
+      if (!stop) {
+        clearTimeout(timer)
+        timer = setTimeout(poll, qpsPollDelay(failures.current))
+      }
     }
     void poll()
     const onVis = () => {
-      if (document.visibilityState === 'visible') void poll()
+      if (document.visibilityState === 'visible') {
+        clearTimeout(timer)
+        void poll()
+      }
     }
     document.addEventListener('visibilitychange', onVis)
     return () => {
@@ -72,10 +86,19 @@ function QpsCard({ fa }: { fa: boolean }) {
   const max = Math.max(1, ...state.points.map((v) => v ?? 0))
   const W = 600
   const H = 120
-  const path = state.points
-    .map((v, i) => (v === null ? null : `${(i / (state.points.length - 1)) * W},${H - (v / max) * (H - 8) - 4}`))
-    .filter(Boolean)
-    .join(' ')
+  // Null samples are gaps: draw one polyline per contiguous run
+  // instead of bridging missing seconds with a fake straight line.
+  const segments: string[] = []
+  let run: string[] = []
+  state.points.forEach((v, i) => {
+    if (v === null) {
+      if (run.length) segments.push(run.join(' '))
+      run = []
+    } else {
+      run.push(`${(i / (state.points.length - 1)) * W},${H - (v / max) * (H - 8) - 4}`)
+    }
+  })
+  if (run.length) segments.push(run.join(' '))
   const last = [...state.points].reverse().find((v) => v !== null)
   const color = state.telemetry === 'live' ? 'green' : state.telemetry === 'stale' ? 'red' : 'default'
   return (
@@ -90,7 +113,13 @@ function QpsCard({ fa }: { fa: boolean }) {
       }
     >
       <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 120, display: 'block' }} preserveAspectRatio="none" aria-label="QPS chart">
-        <polyline points={path} fill="none" stroke="var(--neon, #22d3ee)" strokeWidth="2" />
+        {segments.map((pts, i) =>
+          pts.includes(' ') ? (
+            <polyline key={i} points={pts} fill="none" stroke="var(--neon, #22d3ee)" strokeWidth="2" />
+          ) : (
+            <circle key={i} cx={pts.split(',')[0]} cy={pts.split(',')[1]} r="2.5" fill="var(--neon, #22d3ee)" />
+          ),
+        )}
       </svg>
     </Card>
   )
@@ -98,7 +127,7 @@ function QpsCard({ fa }: { fa: boolean }) {
 
 function RecentQueriesCard({ fa }: { fa: boolean }) {
   const nav = useNavigate()
-  const { rows } = useQueryStream(false)
+  const { rows, status, retryIn } = useQueryStream(false)
   const recent = recentQueries(rows)
   return (
     <Card
@@ -111,7 +140,21 @@ function RecentQueriesCard({ fa }: { fa: boolean }) {
       }
     >
       {recent.length === 0 ? (
-        <Empty description={fa ? 'هنوز کوئری‌ای نیامده است' : 'No queries yet'} />
+        <Empty
+          description={
+            status === 'reconnecting'
+              ? fa
+                ? `اتصال لاگ قطع است؛ تلاش مجدد تا ${Math.max(retryIn, 0)} ثانیه دیگر`
+                : `Log stream disconnected; retrying in ${Math.max(retryIn, 0)}s`
+              : status === 'connecting'
+                ? fa
+                  ? 'در حال اتصال به لاگ زنده…'
+                  : 'Connecting to the live log…'
+                : fa
+                  ? 'هنوز کوئری‌ای نیامده است'
+                  : 'No queries yet'
+          }
+        />
       ) : (
         recent.map((r, i) => (
           <div key={r.id ?? i} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, padding: '4px 0' }}>
@@ -132,7 +175,6 @@ export default function Overview() {
   const nav = useNavigate()
   const { isAdmin, readOnly } = useRole()
   const bot = useSalesBot(isAdmin)
-  const mobile = !Grid.useBreakpoint().md
   const clients = useQuery({
     queryKey: ['clients'],
     queryFn: () => request<ClientsResponse>('/api/clients'),
@@ -230,7 +272,7 @@ export default function Overview() {
             rowKey="id"
             pagination={false}
             dataSource={recent}
-            scroll={mobile ? undefined : { x: 'max-content' }}
+            scroll={{ x: 'max-content' }}
             onRow={() => ({ onClick: () => nav('/clients'), style: { cursor: 'pointer' } })}
             columns={[
               {

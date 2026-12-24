@@ -202,6 +202,15 @@ class CustomizationTest(unittest.TestCase):
         auth = mini.auth(conn, init_data("123:main-token", 111, clock=self.clock[0]))
         self.assertTrue(auth["session"])
         user = {"id": 111, "username": "buyer"}
+        # Round 3 rules gate: before acceptance the bootstrap
+        # withholds sellable/customization payloads (banners,
+        # trust channel, texts); only the rules screen renders.
+        gated = mini.bootstrap(conn, user)
+        self.assertFalse(gated["rules_accepted"])
+        self.assertEqual(gated["section_banners"], {})
+        self.assertEqual(gated["trust_channel"], {})
+        self.assertEqual(gated["texts"], {})
+        mini.action(conn, None, user, "rules/accept", {})
         data = mini.bootstrap(conn, user)
         conn.close()
         self.assertEqual(data["appearance"]["accent_color"],

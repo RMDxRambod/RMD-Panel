@@ -88,7 +88,7 @@ class SellModeTest(DnsSalesTest):
         bot.process_update(cb(111, "ds:offer:" + panel_id))
         bot.process_update(photo_msg(111))
         order = self.db("SELECT * FROM sales_orders")[0]
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         reseller = self.db("SELECT * FROM resellers")[0]
         self.assertEqual(reseller["node_mode"], "own")
@@ -105,7 +105,7 @@ class SellModeTest(DnsSalesTest):
         bot.process_update(photo_msg(111))
         order = self.db("SELECT * FROM sales_orders")[0]
         self.set_mode("dns")
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         self.assertEqual(self.db("SELECT * FROM resellers"), [])
         self.assertEqual(
@@ -251,7 +251,7 @@ class SellModeTest(DnsSalesTest):
         bot.process_update(cb(111, "ds:offer:" + dns_id))
         bot.process_update(photo_msg(111))
         order = self.db("SELECT * FROM sales_orders")[0]
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         rid = self.make_reseller()
         conn = self.conn()

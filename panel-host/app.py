@@ -134,6 +134,11 @@ DEFAULT_PLAN_DEFINITIONS = {
 TRIAL_MAX_CLIENTS = 5
 TRIAL_DAYS = (1, 3)
 DEFAULT_SESSION_DAYS = 365
+MAX_WALLET_AMOUNT_TOMAN = 10 ** 12
+MAX_THEMES_PER_OWNER = 50
+MAX_THEME_CSS_TOTAL_BYTES = 512 * 1024
+MAX_RESTORE_ROWS = 100000
+MAX_RESTORE_VALUE_CHARS = 2 * 1024 * 1024
 DEFAULT_LOCKOUT_MAX_FAILURES = 10
 DEFAULT_LOCKOUT_WINDOW_MINUTES = 10
 DEFAULT_LOCKOUT_MINUTES = 15
@@ -1394,7 +1399,8 @@ CREATE TABLE IF NOT EXISTS reseller_sessions (
     token_hash TEXT PRIMARY KEY,
     reseller_id TEXT NOT NULL REFERENCES resellers(id),
     created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    last_seen INTEGER
 );
 CREATE TABLE IF NOT EXISTS node_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2123,7 +2129,9 @@ def migrate_db(conn):
             ("sessions", (
                 ("username", "TEXT NOT NULL DEFAULT ''"),
                 ("role", "TEXT NOT NULL DEFAULT 'admin'"),
-                ("last_seen", "INTEGER")))):
+                ("last_seen", "INTEGER"))),
+            ("reseller_sessions", (
+                ("last_seen", "INTEGER"),))):
         cols = {row[1] for row in conn.execute(
             "PRAGMA table_info(%s)" % table).fetchall()}
         for name, definition in columns:
@@ -2380,6 +2388,25 @@ def connect_domain(app):
         if domain and domain not in admin_domains(app):
             return domain
     return CONNECT_DOMAIN
+
+
+def _derived_reseller_domain(app):
+    """Reseller domain from config/sibling/default (no DB setting).
+
+    Saving general settings must not freeze this derived value into
+    the settings table, or a later central-domain change would keep
+    routing resellers to the stale hostname."""
+    sibling = sibling_domain(app, "reseller")
+    for candidate in (app.cfg.get("reseller_domain") or "",
+                      sibling, RESELLER_DOMAIN):
+        domain = normalize_host_domain(candidate)
+        if domain == RESELLER_DOMAIN and sibling not in (
+                "", RESELLER_DOMAIN):
+            continue
+        if domain and domain != connect_domain(app) and \
+                domain not in admin_domains(app):
+            return domain
+    return sibling or RESELLER_DOMAIN
 
 
 def reseller_domain(app, conn):
@@ -3848,6 +3875,8 @@ SAFE_SETTING_KEYS = [
     "sub_portal_enabled", "sub_portal_title",
     "custom_blocked_domains", "custom_direct_domains",
     "access_allow_all", "rate_limit_qps", "node_upstreams",
+    "ldap_enabled", "ldap_url", "ldap_bind_dn", "ldap_base_dn",
+    "ldap_user_attr", "ldap_login_mode",
 ]
 
 
@@ -3905,6 +3934,8 @@ BACKUP_SECRET_SETTING_KEYS = (
     "totp_last_counter", "bot_token_enc",
     "backup_bot_token_enc", "dns_sales_gateways_enc",
     "api_key_hash", "api_key_enc",
+    "ldap_bind_password_enc",
+    "bot_webhook_secret_hash", "bot_webhook_secret_hash_prev",
 )
 
 
@@ -3953,23 +3984,60 @@ def build_central_backup(app, conn, include_secrets=False):
 def restore_central_backup(app, conn, data):
     """Restore a build_central_backup() dict into conn.
 
-    Insert-or-replace by primary key, in FK order, only known
-    tables/columns. Caller commits. Returns {section: row_count}.
-    A plain (secret-less) backup restores structure and data but
-    gateways come back awaiting a fresh join and resellers need a
-    password reset; only the encrypted backup restores credentials.
-    Encrypted blobs in the backup need the same secret material
+    Upsert by primary key, in FK order, only known tables/columns.
+    Caller commits. Returns {section: row_count}. A plain
+    (secret-less) backup restores structure and data but never
+    wipes credentials that already exist on this host: secret
+    columns/settings missing or empty in a plain backup keep the
+    existing values, and only an encrypted backup
+    (includes_secrets) replaces them authoritatively. Columns a
+    row does not carry keep their existing values instead of
+    falling back to defaults (INSERT OR REPLACE used to reset
+    them and could delete a different row holding a unique value).
+    Encrypted blobs need the same secret material
     (RMD_BOT_SECRET_KEY / bot-secret.key) on the target host.
     """
     if not isinstance(data, dict) or data.get("format") not in (
             "RMD-PANEL-CENTRAL-BACKUP-2",
             "RAMBOD-PANEL-CENTRAL-BACKUP-1"):
         raise ValueError("unknown central backup format")
+    includes_secrets = bool(data.get("includes_secrets"))
+    # Restore caps, validated before anything is written.
+    total_rows = 0
+    for table in BACKUP_TABLES:
+        rows = data.get(table)
+        if rows is None:
+            continue
+        if not isinstance(rows, list):
+            raise ValueError("backup section %s is not a list" % table)
+        total_rows += len(rows)
+        if total_rows > MAX_RESTORE_ROWS:
+            raise ValueError("backup has too many rows")
+        for item in rows:
+            if isinstance(item, dict):
+                for value in item.values():
+                    if isinstance(value, str) and \
+                            len(value) > MAX_RESTORE_VALUE_CHARS:
+                        raise ValueError(
+                            "backup value is too large")
+    settings_in = data.get("settings") or {}
+    if not isinstance(settings_in, dict) or \
+            len(settings_in) > 1000:
+        raise ValueError("backup settings section is invalid")
+    for value in settings_in.values():
+        if isinstance(value, str) and \
+                len(value) > MAX_RESTORE_VALUE_CHARS:
+            raise ValueError("backup setting value is too large")
     counts = {}
 
     def restore_table(table, rows):
-        columns = [row[1] for row in conn.execute(
-            "PRAGMA table_info(%s)" % table).fetchall()]
+        info = conn.execute(
+            "PRAGMA table_info(%s)" % table).fetchall()
+        columns = [row[1] for row in info]
+        pk_columns = [row[1] for row in sorted(
+            (row for row in info if row[5]),
+            key=lambda row: row[5])]
+        secret_columns = BACKUP_SECRET_COLUMNS.get(table, ())
         done = 0
         for item in rows or []:
             if not isinstance(item, dict):
@@ -3991,6 +4059,19 @@ def restore_central_backup(app, conn, data):
                                 item.get("custom_policies")))
                 except Exception:
                     item["custom_policies"] = ""
+            # Existing row (by PK) for credential preservation.
+            existing = None
+            if pk_columns and all(
+                    item.get(col) is not None for col in pk_columns):
+                existing = conn.execute(
+                    "SELECT * FROM %s WHERE %s" % (
+                        table, " AND ".join(
+                            "%s=?" % col for col in pk_columns)),
+                    [item[col] for col in pk_columns]).fetchone()
+            if not includes_secrets and existing is not None:
+                for column in secret_columns:
+                    if not item.get(column) and existing[column]:
+                        item[column] = existing[column]
             if table == "resellers" and not item.get("password_hash"):
                 item["password_hash"] = "!reset-required"
             if table == "panel_admins" \
@@ -3999,11 +4080,15 @@ def restore_central_backup(app, conn, data):
             if table == "api_keys" and not item.get("key_hash"):
                 # Plain backup: the key itself is not carried, so
                 # the row cannot authenticate; skip it rather
-                # than restoring a dead key.
+                # than restoring a dead key. An existing key row
+                # is left untouched.
                 continue
             if table == "webhooks" and not item.get("secret_enc"):
-                item["secret_enc"] = ""
-                item["enabled"] = 0
+                if existing is not None and existing["secret_enc"]:
+                    item["secret_enc"] = existing["secret_enc"]
+                else:
+                    item["secret_enc"] = ""
+                    item["enabled"] = 0
             if table == "gateways" \
                     and not item.get("credential_hash") \
                     and not item.get("provisional_credential_hash"):
@@ -4021,8 +4106,8 @@ def restore_central_backup(app, conn, data):
             if table == "sales_orders" and item.get("gateway_txn"):
                 # Old backups may carry a gateway_txn already held
                 # by another order; suffix it instead of letting
-                # INSERT OR REPLACE delete the holder via the
-                # unique index.
+                # the unique index reject (or a REPLACE delete)
+                # the holder.
                 _txn = str(item["gateway_txn"])
                 _owner = item["owner"]
                 _method = item["payment_method"]
@@ -4045,11 +4130,26 @@ def restore_central_backup(app, conn, data):
             keys = [k for k in item if k in columns]
             if not keys:
                 continue
-            conn.execute(
-                "INSERT OR REPLACE INTO %s(%s) VALUES(%s)"
-                % (table, ",".join(keys),
-                   ",".join("?" for _ in keys)),
-                [item[k] for k in keys])
+            if pk_columns and all(col in keys for col in pk_columns):
+                update_keys = [k for k in keys if k not in pk_columns]
+                sql = "INSERT INTO %s(%s) VALUES(%s)" % (
+                    table, ",".join(keys),
+                    ",".join("?" for _ in keys))
+                if update_keys:
+                    sql += " ON CONFLICT(%s) DO UPDATE SET %s" % (
+                        ",".join(pk_columns),
+                        ",".join("%s=excluded.%s" % (k, k)
+                                 for k in update_keys))
+                else:
+                    sql += " ON CONFLICT(%s) DO NOTHING" % (
+                        ",".join(pk_columns))
+                conn.execute(sql, [item[k] for k in keys])
+            else:
+                conn.execute(
+                    "INSERT INTO %s(%s) VALUES(%s)"
+                    % (table, ",".join(keys),
+                       ",".join("?" for _ in keys)),
+                    [item[k] for k in keys])
             done += 1
         counts[table] = done
 
@@ -4068,6 +4168,11 @@ def restore_central_backup(app, conn, data):
     restored_settings = 0
     for key, value in settings.items():
         if key in allowed and isinstance(value, str):
+            if not includes_secrets and \
+                    key in BACKUP_SECRET_SETTING_KEYS and \
+                    not value and get_setting(conn, key, ""):
+                # A plain backup must not wipe an existing secret.
+                continue
             set_setting(conn, key, value)
             restored_settings += 1
     counts["settings"] = restored_settings
@@ -4150,7 +4255,12 @@ def decrypt_backup(app, envelope_bytes):
         nonce = b64_decode_loose(envelope["nonce"])
         ciphertext = b64_decode_loose(envelope["ciphertext"])
         tag = b64_decode_loose(envelope["tag"])
-        master = _backup_key(app, salt, int(envelope["iterations"]))
+        iterations = int(envelope["iterations"])
+        if not 10000 <= iterations <= 2000000 or \
+                len(ciphertext) > 20 * 1024 * 1024 or \
+                len(salt) > 64 or len(nonce) > 64:
+            return None
+        master = _backup_key(app, salt, iterations)
         enc_key = hmac.new(master, b"backup-enc",
                            hashlib.sha256).digest()
         mac_key = hmac.new(master, b"backup-mac",
@@ -5471,16 +5581,16 @@ def current_admin(app, req, conn):
                      (token_hash,))
         conn.commit()
         return None
-    username = (row["username"] or "") if "username" in row.keys()         else ""
+    username = (row["username"] or "") if "username" in row.keys() else ""
     primary_name = app.admin_username(conn)
-    if not username or username.lower() == primary_name.lower():
-        identity = {"username": primary_name, "role": "admin",
-                    "primary": True}
-    else:
-        sub = conn.execute(
-            "SELECT * FROM panel_admins WHERE username=? COLLATE "
-            "NOCASE", (username,)).fetchone()
-        if sub is None or not sub["enabled"]:
+    # A panel_admins record always wins over the primary name: if a
+    # legacy rename collided the two, the session keeps the
+    # sub-admin's recorded role instead of escalating to primary.
+    sub = conn.execute(
+        "SELECT * FROM panel_admins WHERE username=? COLLATE "
+        "NOCASE", (username,)).fetchone() if username else None
+    if sub is not None:
+        if not sub["enabled"]:
             conn.execute("DELETE FROM sessions WHERE token_hash=?",
                          (token_hash,))
             conn.commit()
@@ -5488,6 +5598,14 @@ def current_admin(app, req, conn):
         role = sub["role"] if sub["role"] in PANEL_ROLES else "viewer"
         identity = {"username": sub["username"], "role": role,
                     "primary": False}
+    elif not username or username.lower() == primary_name.lower():
+        identity = {"username": primary_name, "role": "admin",
+                    "primary": True}
+    else:
+        conn.execute("DELETE FROM sessions WHERE token_hash=?",
+                     (token_hash,))
+        conn.commit()
+        return None
     if not getattr(req, "_session_refreshed", False):
         ttl = session_ttl_seconds(conn)
         slide = int(row["expires_at"]) - now < ttl // 2
@@ -5524,11 +5642,18 @@ def admin_role_forbidden(role, path, method):
         return path.startswith(("/admin/backup/", "/admin/export/",
                                 "/admin/update"))
     if role == "operator":
+        if re.match(r"^/admin/resellers/[A-Za-z0-9-]+/wallet-charge$",
+                    path):
+            return True
         return path.startswith((
             "/admin/settings", "/admin/system", "/admin/update",
             "/admin/backup/", "/admin/export/", "/admin/advanced/",
             "/admin/bot"))
     return True
+
+
+def _is_viewer(req):
+    return getattr(req, "admin_role", "admin") == "viewer"
 
 
 def ensure_api_key(app, conn):
@@ -6446,26 +6571,32 @@ def handle_login(app, req, conn):
     # Primary admin first (always role admin), then an enabled
     # sub-admin from panel_admins with its stored role.
     identity = None
+    primary_auth = False
     ldap_cfg = ldap_settings(conn)
     login_mode = ldap_cfg["mode"] if ldap_cfg["enabled"] else "local"
     is_primary_name = hmac.compare_digest(
         username.lower(), app.admin_username(conn).lower())
-    if is_primary_name and login_mode in ("local", "both") \
+    sub = conn.execute(
+        "SELECT * FROM panel_admins WHERE username=? COLLATE "
+        "NOCASE", (username,)).fetchone()
+    if sub is not None:
+        # A colliding sub-admin record owns this username; the
+        # primary password/LDAP path must not mint a primary
+        # session (or skip TOTP) under a sub-admin's name.
+        if login_mode != "ldap" and sub["enabled"] and \
+                check_password(password, sub["password_hash"]):
+            role = sub["role"] if sub["role"] in PANEL_ROLES \
+                else "viewer"
+            identity = (sub["username"], role)
+    elif is_primary_name and login_mode in ("local", "both") \
             and check_password(password, stored):
         identity = (app.admin_username(conn), "admin")
+        primary_auth = True
     elif is_primary_name and login_mode in ("ldap", "both") \
             and ldap_authenticate(app, conn, username, password):
         # Only the primary admin username may come through LDAP.
         identity = (app.admin_username(conn), "admin")
-    elif login_mode != "ldap":
-        sub = conn.execute(
-            "SELECT * FROM panel_admins WHERE username=? COLLATE "
-            "NOCASE", (username,)).fetchone()
-        if sub is not None and sub["enabled"] and check_password(
-                password, sub["password_hash"]):
-            role = sub["role"] if sub["role"] in PANEL_ROLES \
-                else "viewer"
-            identity = (sub["username"], role)
+        primary_auth = True
     if identity is None:
         app.record_attempt(conn, "login", req.ip, False,
                            subject=login_subject)
@@ -6474,8 +6605,7 @@ def handle_login(app, req, conn):
                           if lang == "en" else
                           "نام کاربری یا رمز عبور اشتباه است.", 401,
                           totp_required=totp_enabled(conn), conn=conn)
-    if totp_enabled(conn) and identity[1] == "admin" and \
-            username.lower() == app.admin_username(conn).lower():
+    if totp_enabled(conn) and primary_auth:
         secret = decrypt_secret(
             app, get_setting(conn, "totp_secret_enc", "")) or ""
         counter = verify_totp(secret, req.form.get("totp_code", ""),
@@ -9203,7 +9333,7 @@ def handle_system(app, req, conn):
         '<div class="grid2">'
         '<div><label>%s</label>'
         '<input type="text" name="reseller_domain" dir="ltr" '
-        'value="%s" placeholder="reseller.example.com"></div>'
+        'value="%s" placeholder="%s"></div>'
         '<div><p class="muted small">%s</p></div></div>'
         '<details class="advanced"><summary>%s</summary>'
         '<div class="grid2">'
@@ -9239,7 +9369,8 @@ def handle_system(app, req, conn):
                            1, 3650),
            "Reseller sign-in domain" if en else
            "دامنه ورود نماینده‌ها",
-           esc(reseller_domain(app, conn)),
+           esc(get_setting(conn, "reseller_domain", "")),
+           esc(_derived_reseller_domain(app)),
            ("Resellers sign in only on this domain; the admin panel "
             "stays on its own domain. Point the subdomain at this "
             "same app (same document root) before saving a new one."
@@ -9566,7 +9697,7 @@ def handle_system(app, req, conn):
            "Panel" if en else "پنل",
            "Panel domain" if en else "دامنه پنل", panel_domain(app) or "—",
            "Database path" if en else "مسیر دیتابیس",
-           esc(app.cfg["db_path"]),
+           "—" if _is_viewer(req) else esc(app.cfg["db_path"]),
            "Gateways / nodes / users / resellers" if en else
            "سرور نود / نود / کاربر / نماینده",
            "%d / %d / %d / %d" % (system_counts["gateways"],
@@ -9762,7 +9893,12 @@ def handle_general_settings(app, req, conn):
                 req, "That domain is already a reseller "
                 "subscription domain." if lang == "en" else
                 "این دامنه قبلاً دامنه اشتراک یک نماینده است.")
-        set_setting(conn, "reseller_domain", domain)
+        # A value equal to the derived default is stored as empty
+        # so the domain keeps following the central domain.
+        set_setting(conn, "reseller_domain",
+                    "" if domain == _derived_reseller_domain(app)
+                    else domain)
+    set_setting(conn, "master_lang", master_language)
     for key, value in values.items():
         set_setting(conn, key, value)
     if "session_idle_minutes" in form:
@@ -9799,6 +9935,13 @@ def handle_account_settings(app, req, conn):
         return _settings_error(
             req, "Username is fixed by RMD_ADMIN_USERNAME." if en
             else "نام کاربری با RMD_ADMIN_USERNAME ثابت شده است.", 403)
+    if username.lower() != app.admin_username(conn).lower() and \
+            conn.execute(
+                "SELECT 1 FROM panel_admins WHERE username=? "
+                "COLLATE NOCASE", (username,)).fetchone():
+        return _settings_error(
+            req, "That username belongs to a sub-admin." if en else
+            "این نام کاربری مال یک مدیر فرعی است.", 409)
     changing_password = bool(new_password)
     if username.lower() != app.admin_username(conn).lower() \
             or changing_password:
@@ -11116,7 +11259,8 @@ def handle_nodes(app, req, conn):
                        _reg_password_note(
                            app, conn, user, lang,
                            "/admin/nodes/users/%s/regen-reg-password"
-                           % esc(user["id"])),
+                           % esc(user["id"]),
+                           hide_secrets=_is_viewer(req)),
                        "Cancel" if en else "لغو",
                        "Save" if en else "ذخیره"),
                     lang=lang))
@@ -11758,7 +11902,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.44"
+PANEL_VERSION = "1.0.45"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -11847,8 +11991,11 @@ def panel_update_status(app, conn, force=False, opener=None):
             conn, "panel_update_checked_at", "0") or 0)
     except ValueError:
         checked = 0
+    if not isinstance(cached, dict):
+        cached = {}
     if force or now - checked >= 6 * 3600 or not cached:
         found = fetch_panel_update(opener)
+        checked = now
         set_setting(conn, "panel_update_checked_at", now)
         if found:
             cached = found
@@ -11867,6 +12014,92 @@ def panel_update_status(app, conn, force=False, opener=None):
         cached.get("version")) > _version_tuple(PANEL_VERSION)
     cached["checked_at"] = checked
     return cached
+
+
+_UPDATE_CORE_MODULES = ("app.py", "dns_sales.py", "miniapp.py",
+                        "gateways.py")
+_UPDATE_SKIP_DIRS = ("__pycache__", "panel-data", "tmp")
+
+
+def _compile_staged_panel(staging):
+    """Every core module present and every staged .py compiles."""
+    for name in _UPDATE_CORE_MODULES:
+        if not os.path.exists(os.path.join(staging, name)):
+            raise ValueError("missing " + name)
+    for base, _dirs, files in os.walk(staging):
+        for name in files:
+            if name.endswith(".py"):
+                path = os.path.join(base, name)
+                with open(path, encoding="utf-8") as fh:
+                    compile(fh.read(), name, "exec")
+
+
+def _sync_staged_panel(staging, install_dir, protect=()):
+    """Make install_dir match staging exactly (code tree only).
+
+    Files the new tree no longer carries are removed, so an
+    update cannot leave a deleted module behind and a rollback
+    cannot leave an update-added file behind. Skip dirs and
+    protected paths (database, backups) are never touched."""
+    import shutil
+    staged = set()
+    for base, _dirs, files in os.walk(staging):
+        for name in files:
+            rel = os.path.relpath(os.path.join(base, name), staging)
+            staged.add(rel)
+            dst = os.path.join(install_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(dst):
+                os.remove(dst)
+            shutil.copy2(os.path.join(base, name), dst)
+    protected = {os.path.normpath(x) for x in protect if x}
+    for base, dirs, files in os.walk(install_dir, topdown=False):
+        rel_base = os.path.relpath(base, install_dir)
+        top = "" if rel_base == "." else rel_base.split(os.sep)[0]
+        if top in _UPDATE_SKIP_DIRS:
+            continue
+        for name in files:
+            rel = name if rel_base == "." else os.path.join(
+                rel_base, name)
+            if rel in staged or os.path.normpath(rel) in protected:
+                continue
+            # Only managed release files are deleted: root modules,
+            # assets and the shipped docs. Host files (.htaccess,
+            # venv, uploads) are never the updater's to remove.
+            deletable = (
+                (os.path.dirname(rel) == "" and
+                 rel.endswith(".py"))
+                or rel.startswith("assets" + os.sep)
+                or rel in ("requirements.txt", "README.fa.md",
+                           "BOT-README.fa.md"))
+            if not deletable:
+                continue
+            if any(os.path.normpath(rel).startswith(
+                    x + os.sep) for x in protected):
+                continue
+            try:
+                os.remove(os.path.join(base, name))
+            except OSError:
+                pass
+        if rel_base != ".":
+            try:
+                os.rmdir(base)
+            except OSError:
+                pass
+
+
+def _update_protected_paths(app, install_dir):
+    protect = []
+    for path in (app.cfg.get("db_path") or "",):
+        if not path:
+            continue
+        full = os.path.abspath(path)
+        rel = os.path.relpath(full, install_dir)
+        if not rel.startswith(".."):
+            protect.append(rel)
+            protect.append(os.path.join(os.path.dirname(rel),
+                                        "backups"))
+    return protect
 
 
 def apply_panel_update(app, conn, opener=None, install_dir=None):
@@ -11925,6 +12158,9 @@ def apply_panel_update(app, conn, opener=None, install_dir=None):
     try:
         import io
         with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            if sum(info.file_size for info in zf.infolist()) > \
+                    100 * 1024 * 1024:
+                raise ValueError("update zip expands too large")
             for info in zf.infolist():
                 name = info.filename.replace("\\", "/")
                 if name.startswith("/") or ".." in \
@@ -11941,24 +12177,35 @@ def apply_panel_update(app, conn, opener=None, install_dir=None):
                 if not name.endswith("/"):
                     with open(target, "wb") as fh:
                         fh.write(zf.read(info))
-        for name in ("app.py", "dns_sales.py", "miniapp.py"):
-            staged = os.path.join(staging, name)
-            if not os.path.exists(staged):
-                raise ValueError("missing " + name)
-            with open(staged, encoding="utf-8") as fh:
-                compile(fh.read(), name, "exec")
-        for base, _dirs, files in os.walk(staging):
-            for name in files:
-                src = os.path.join(base, name)
-                rel = os.path.relpath(src, staging)
-                dst = os.path.join(install_dir, rel)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
+        _compile_staged_panel(staging)
+        _sync_staged_panel(
+            staging, install_dir,
+            _update_protected_paths(app, install_dir))
     except Exception:
-        # Rollback from the pre-update backup.
+        # Rollback from the pre-update backup, removing any file
+        # the failed update added.
         try:
-            with zipfile.ZipFile(backup_path) as zf:
-                zf.extractall(install_dir)
+            restore_dir = tempfile.mkdtemp(prefix="rmd-restore-")
+            try:
+                with zipfile.ZipFile(backup_path) as zf:
+                    for info in zf.infolist():
+                        name = info.filename.replace("\\", "/")
+                        if name.startswith("/") or ".." in \
+                                name.split("/"):
+                            continue
+                        if not name or name.split("/")[0] in skip:
+                            continue
+                        target = os.path.join(restore_dir, name)
+                        os.makedirs(os.path.dirname(target),
+                                    exist_ok=True)
+                        if not name.endswith("/"):
+                            with open(target, "wb") as fh:
+                                fh.write(zf.read(info))
+                _sync_staged_panel(
+                    restore_dir, install_dir,
+                    _update_protected_paths(app, install_dir))
+            finally:
+                shutil.rmtree(restore_dir, ignore_errors=True)
         except Exception:
             pass
         return False, ("آپدیت خراب شد و به نسخه قبلی برگشت "
@@ -11983,8 +12230,8 @@ def apply_panel_update(app, conn, opener=None, install_dir=None):
             fh.write(str(app.now()))
     except OSError:
         pass
-    set_setting(conn, "panel_update_latest", json.dumps(
-        dict(status, available=False)))
+    set_setting(conn, "panel_update_latest", "")
+    set_setting(conn, "panel_update_checked_at", 0)
     conn.commit()
     return True, ("✅ پنل به نسخه %s آپدیت شد. اگر صفحه عوض نشد، "
                   "Python App را در cPanel یک بار Restart کنید. "
@@ -12029,6 +12276,9 @@ def rollback_panel_update(app, conn, install_dir=None):
     staging = tempfile.mkdtemp(prefix="rmd-rollback-")
     try:
         with zipfile.ZipFile(backup_path) as zf:
+            if sum(info.file_size for info in zf.infolist()) > \
+                    200 * 1024 * 1024:
+                return False, "بکاپ حجم غیرعادی دارد؛ برگشت متوقف شد."
             for info in zf.infolist():
                 name = info.filename.replace("\\", "/")
                 if name.startswith("/") or ".." in name.split("/"):
@@ -12040,20 +12290,14 @@ def rollback_panel_update(app, conn, install_dir=None):
                 if not name.endswith("/"):
                     with open(target, "wb") as fh:
                         fh.write(zf.read(info))
-        for name in ("app.py", "dns_sales.py", "miniapp.py"):
-            staged = os.path.join(staging, name)
-            if not os.path.exists(staged):
-                return False, ("بکاپ ناقص است (%s نیست)؛ چیزی "
-                               "تغییر نکرد." % name)
-            with open(staged, encoding="utf-8") as fh:
-                compile(fh.read(), name, "exec")
-        for base, _dirs, files in os.walk(staging):
-            for name in files:
-                src = os.path.join(base, name)
-                rel = os.path.relpath(src, staging)
-                dst = os.path.join(install_dir, rel)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
+        try:
+            _compile_staged_panel(staging)
+        except Exception as exc:
+            return False, ("بکاپ ناقص یا خراب است (%s)؛ چیزی "
+                           "تغییر نکرد." % exc)
+        _sync_staged_panel(
+            staging, install_dir,
+            _update_protected_paths(app, install_dir))
     except Exception as exc:
         return False, "برگشت ناموفق بود: %s" % exc
     finally:
@@ -12065,6 +12309,9 @@ def rollback_panel_update(app, conn, install_dir=None):
             fh.write(str(app.now()))
     except OSError:
         pass
+    set_setting(conn, "panel_update_latest", "")
+    set_setting(conn, "panel_update_checked_at", 0)
+    conn.commit()
     return True, ("✅ پنل به بکاپ قبل از آپدیت برگشت (%s). اگر صفحه "
                   "عوض نشد، Python App را در cPanel یک بار Restart "
                   "کنید." % os.path.basename(backup_path))
@@ -12436,6 +12683,10 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         conn.commit()
         return redirect(req, "/admin/nodes?msg=saved")
     if action in ("enable", "disable"):
+        _settle_billing_for_users(conn, conn.execute(
+            "SELECT DISTINCT u.reseller_id FROM node_users u "
+            "JOIN nodes n ON n.id=u.node_id WHERE n.gateway_id=? "
+            "AND u.reseller_id<>''", (gateway_id,)).fetchall(), now)
         conn.execute("UPDATE gateways SET enabled=? WHERE id=?",
                      (1 if action == "enable" else 0, gateway_id))
         bump_gateway_config(conn, gateway_id, now)
@@ -12631,6 +12882,10 @@ def handle_logical_node_action(app, req, conn, node_id, action):
         conn.commit()
         return redirect(req, "/admin/nodes?msg=node_saved")
     if action in ("enable", "disable"):
+        _settle_billing_for_users(conn, conn.execute(
+            "SELECT DISTINCT reseller_id FROM node_users "
+            "WHERE node_id=? AND reseller_id<>''",
+            (node_id,)).fetchall(), now)
         conn.execute("UPDATE nodes SET enabled=?,updated_at=? WHERE id=?",
                      (1 if action == "enable" else 0, now, node_id))
         bump_gateway_config(conn, gateway_id, now)
@@ -12949,6 +13204,15 @@ def parse_node_user_form(req, existing_registered_ip="",
     }, None
 
 
+def _node_usable_for_new_user(conn, node):
+    if node is None or not node["enabled"]:
+        return False
+    gateway = get_gateway(conn, node["gateway_id"])
+    # Disabled node/gateway only: a pending gateway may still be
+    # pre-provisioned with users (existing behavior).
+    return bool(gateway and gateway["enabled"])
+
+
 def handle_node_user_create(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
@@ -12969,6 +13233,11 @@ def handle_node_user_create(app, req, conn):
         return fail("Node not found; pick an active node." if en else
                     "نود پیدا نشد؛ یک نود فعال انتخاب کنید.",
                     status=404)
+    if not _node_usable_for_new_user(conn, node):
+        return fail("This node is disabled or pending approval; "
+                    "pick an active node." if en else
+                    "این نود غیرفعال یا در انتظار تأیید است؛ "
+                    "یک نود فعال انتخاب کنید.", status=409)
     gateway = get_gateway(conn, node["gateway_id"])
     if gateway is not None and gateway["owner_reseller_id"]:
         return fail( "This is a reseller-owned node; only that "
@@ -13075,14 +13344,18 @@ def handle_node_user_action(app, req, conn, user_id, action):
         log_node_event(conn, gateway_id, "reg_password_regenerated",
                        "username=%s" % user["username"], req.ip, now,
                        node_id=user["node_id"])
+        conn.commit()
         return redirect(req, "/admin/users?msg=user_saved&created=%s"
                         % user_id)
     if action == "extend":
         settle_reseller_billing(conn, user["reseller_id"], now)
-        base = max(now, int(user["expires_at"] or now))
+        # An unlimited user (no expiry) stays unlimited.
+        new_expiry = None
+        if user["expires_at"]:
+            new_expiry = max(now, int(user["expires_at"])) + 30 * 86400
         conn.execute("UPDATE node_users SET expires_at=?,enabled=1,"
                      "updated_at=? WHERE id=?",
-                     (base + 30 * 86400, now, user_id))
+                     (new_expiry, now, user_id))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "user_extended",
                        "username=%s" % user["username"], req.ip, now,
@@ -13356,6 +13629,14 @@ def bill_reseller_wallet(conn, reseller_id, now=None):
             "UPDATE reseller_wallets SET billing_mode='payg',"
             "last_billed_at=?,updated_at=? WHERE reseller_id=?",
             (start, now, reseller_id))
+        # The reseller expiry mirrored the trial end; PAYG panels
+        # have no expiry, so clear it or login/guard would keep
+        # treating the converted panel as expired.
+        if trial_end:
+            conn.execute(
+                "UPDATE resellers SET expires_at=NULL,updated_at=? "
+                "WHERE id=? AND expires_at=?",
+                (now, reseller_id, int(trial_end)))
         wallet = get_reseller_wallet(conn, reseller_id)
     if now <= start:
         if int(wallet["balance_micro"] or 0) <= 0:
@@ -13373,9 +13654,13 @@ def bill_reseller_wallet(conn, reseller_id, now=None):
     prices = payg_prices(conn)
     rows = conn.execute(
         "SELECT b.started_at,b.ended_at,u.id AS user_row_id,"
-        "u.enabled AS user_enabled,u.expires_at AS user_expires_at "
+        "u.enabled AS user_enabled,u.expires_at AS user_expires_at,"
+        "n.enabled AS node_enabled,g.enabled AS gateway_enabled,"
+        "g.approval_status AS gateway_approval "
         "FROM reseller_user_billing b "
         "LEFT JOIN node_users u ON u.id=b.user_id "
+        "LEFT JOIN nodes n ON n.id=u.node_id "
+        "LEFT JOIN gateways g ON g.id=n.gateway_id "
         "WHERE b.reseller_id=? AND b.started_at<? AND "
         "(b.ended_at IS NULL OR b.ended_at>?)",
         (reseller_id, now, start)).fetchall()
@@ -13394,6 +13679,14 @@ def bill_reseller_wallet(conn, reseller_id, now=None):
                 continue
         else:
             if not row["user_enabled"]:
+                continue
+            # No per-user fee while the user's node/gateway is
+            # disabled (toggles settle billing first, so the
+            # enabled period before the toggle is already billed
+            # and the disabled period is never back-billed).
+            if not row["node_enabled"] or \
+                    not row["gateway_enabled"] or \
+                    row["gateway_approval"] != "approved":
                 continue
             if row["user_expires_at"]:
                 expiry = int(row["user_expires_at"])
@@ -13454,6 +13747,30 @@ def bill_all_reseller_wallets(conn, now=None):
     return len(ids)
 
 
+def parse_wallet_amount(raw):
+    """Strict Toman amount from a form field, or None.
+
+    Persian/Arabic digits and thousands separators are accepted;
+    signs, decimals and junk are rejected (the old digit-strip
+    turned "-500" into +500 and "1.5" into 15)."""
+    text = str(raw or "").strip()
+    for fa, en_digit in zip("۰۱۲۳۴۵۶۷۸۹", "0123456789"):
+        text = text.replace(fa, en_digit)
+    for ar, en_digit in zip("٠١٢٣٤٥٦٧٨٩", "0123456789"):
+        text = text.replace(ar, en_digit)
+    text = text.replace(",", "").replace("٬", "").replace(" ", "")
+    if not re.fullmatch(r"[0-9]{1,13}", text):
+        return None
+    amount = int(text)
+    return amount if 0 < amount <= MAX_WALLET_AMOUNT_TOMAN else None
+
+
+def _valid_wallet_amount(amount_toman):
+    return (isinstance(amount_toman, int)
+            and not isinstance(amount_toman, bool)
+            and 0 < amount_toman <= MAX_WALLET_AMOUNT_TOMAN)
+
+
 def credit_reseller_wallet(conn, reseller_id, amount_toman,
                            kind="charge", order_id="", now=None,
                            detail=""):
@@ -13461,9 +13778,12 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
     idempotent (duplicate payment callbacks never double-charge).
     Caller commits. Returns (wallet, credited_bool)."""
     now = int(now if now is not None else time.time())
-    amount = int(amount_toman or 0) * MICRO
-    if amount <= 0:
+    if amount_toman == 0 and isinstance(amount_toman, int) \
+            and not isinstance(amount_toman, bool):
         return get_reseller_wallet(conn, reseller_id), False
+    if not _valid_wallet_amount(amount_toman):
+        raise ValueError("amount_toman is out of range")
+    amount = amount_toman * MICRO
     wallet = ensure_reseller_wallet(conn, reseller_id, now=now)
     # Settle usage first so a charge after suspension is not eaten
     # by the suspended period, then credit.
@@ -13475,6 +13795,8 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
         if seen:
             return wallet, False
     balance = int(wallet["balance_micro"] or 0) + amount
+    if balance > MAX_WALLET_AMOUNT_TOMAN * MICRO:
+        raise ValueError("wallet balance would exceed the cap")
     mode = wallet["billing_mode"]
     if mode == "legacy":
         mode = "payg"
@@ -13509,9 +13831,12 @@ def debit_reseller_wallet(conn, reseller_id, amount_toman,
     with an order_id. Caller commits. Returns (wallet, debited).
     Raises ValueError when the balance is insufficient."""
     now = int(now if now is not None else time.time())
-    amount = int(amount_toman or 0) * MICRO
-    if amount <= 0:
+    if amount_toman == 0 and isinstance(amount_toman, int) \
+            and not isinstance(amount_toman, bool):
         return get_reseller_wallet(conn, reseller_id), False
+    if not _valid_wallet_amount(amount_toman):
+        raise ValueError("amount_toman is out of range")
+    amount = amount_toman * MICRO
     wallet = bill_reseller_wallet(conn, reseller_id, now)
     if order_id:
         seen = conn.execute(
@@ -13783,6 +14108,11 @@ def _sync_reseller_bot(app, conn, reseller_id, previous_token=""):
         pass
 
 
+def _settle_billing_for_users(conn, user_rows, now):
+    for reseller_id in {row[0] for row in user_rows if row[0]}:
+        settle_reseller_billing(conn, reseller_id, now)
+
+
 def _save_reseller(app, conn, values, existing=None):
     now = app.now()
     if existing is None:
@@ -13819,6 +14149,20 @@ def _save_reseller(app, conn, values, existing=None):
              bot_token_enc,
              values["bot_username"], values.get("sub_locked", 0),
              now, reseller_id))
+    if existing is not None and values.get("password"):
+        conn.execute(
+            "DELETE FROM reseller_sessions WHERE reseller_id=?",
+            (reseller_id,))
+    if existing is not None:
+        # Keep a trial wallet's end in sync with the reseller
+        # expiry the admin edits.
+        _wallet = get_reseller_wallet(conn, reseller_id)
+        if _wallet is not None and \
+                _wallet["billing_mode"] == "trial":
+            conn.execute(
+                "UPDATE reseller_wallets SET trial_ends_at=?,"
+                "updated_at=? WHERE reseller_id=?",
+                (values.get("expires_at"), now, reseller_id))
     if existing is None:
         _fresh = get_reseller(conn, reseller_id)
         if _fresh is not None:
@@ -14402,13 +14746,17 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
             req, "/admin/resellers/%s/settings?msg=reseller_saved"
             % reseller_id)
     if action == "wallet-charge":
-        amount = int(re.sub(r"\D", "",
-                            req.form.get("amount") or "") or 0)
-        if amount <= 0:
+        amount = parse_wallet_amount(req.form.get("amount"))
+        if amount is None:
             return _resellers_error(
                 req, "مبلغ شارژ معتبر نیست.")
-        credit_reseller_wallet(
-            conn, reseller_id, amount, kind="manual", now=now)
+        try:
+            credit_reseller_wallet(
+                conn, reseller_id, amount, kind="manual", now=now)
+        except ValueError:
+            conn.rollback()
+            return _resellers_error(
+                req, "مبلغ شارژ معتبر نیست.")
         conn.commit()
         return redirect(
             req, "/admin/resellers/%s/settings?msg=reseller_saved"
@@ -14432,6 +14780,8 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         conn.commit()
         return redirect(req, "/admin/resellers?msg=reseller_saved")
     if action == "delete":
+        # Settle PAYG up to the deletion instant first.
+        settle_reseller_billing(conn, reseller_id, now)
         _sync_reseller_bot(app, conn, reseller_id)
         conn.execute(
             "UPDATE gateways SET enabled=0,credential_hash='',"
@@ -14481,7 +14831,7 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         for _order in conn.execute(
                 "SELECT id,payment_method,gateway_txn "
                 "FROM sales_orders WHERE owner=? "
-                "AND status='pending' AND gateway_txn<>'' "
+                "AND gateway_txn<>'' "
                 "ORDER BY created_at,id",
                 (reseller_id,)).fetchall():
             if not conn.execute(
@@ -14496,8 +14846,7 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
             while conn.execute(
                     "SELECT 1 FROM sales_orders WHERE "
                     "payment_method=? AND gateway_txn=? AND "
-                    "id<>? AND (owner='main' OR "
-                    "(owner=? AND status='pending'))",
+                    "id<>? AND (owner='main' OR owner=?)",
                     (_order["payment_method"], _candidate,
                      _order["id"], reseller_id)).fetchone():
                 _candidate += "#dup"
@@ -14505,16 +14854,115 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
                 "UPDATE sales_orders SET gateway_txn=? "
                 "WHERE id=?", (_candidate, _order["id"]))
         conn.execute("UPDATE sales_orders SET owner='main' "
-                     "WHERE owner=? AND status='pending'",
-                     (reseller_id,))
-        conn.execute("DELETE FROM sales_orders WHERE owner=?",
-                     (reseller_id,))
+                     "WHERE owner=?", (reseller_id,))
+        conn.execute(
+            "UPDATE sales_orders SET renew_reseller_id='' "
+            "WHERE renew_reseller_id=?", (reseller_id,))
+        conn.execute(
+            "UPDATE sales_orders SET provisioned_reseller_id='' "
+            "WHERE provisioned_reseller_id=?", (reseller_id,))
         conn.execute("DELETE FROM sales_offers WHERE owner=?",
                      (reseller_id,))
-        conn.execute("DELETE FROM sales_bot_users WHERE scope=?",
-                     (reseller_id,))
-        conn.execute("DELETE FROM sales_bot_sessions WHERE scope=?",
-                     (reseller_id,))
+        # Buyer balances/history/tickets move to the main scope
+        # instead of being orphaned or deleted with the reseller.
+        for _buyer in conn.execute(
+                "SELECT * FROM sales_bot_users WHERE scope=?",
+                (reseller_id,)).fetchall():
+            _main_buyer = conn.execute(
+                "SELECT * FROM sales_bot_users WHERE scope='main' "
+                "AND telegram_user_id=?",
+                (_buyer["telegram_user_id"],)).fetchone()
+            if _main_buyer is None:
+                conn.execute(
+                    "UPDATE sales_bot_users SET scope='main' "
+                    "WHERE scope=? AND telegram_user_id=?",
+                    (reseller_id, _buyer["telegram_user_id"]))
+            else:
+                conn.execute(
+                    "UPDATE sales_bot_users SET balance=balance+?,"
+                    "updated_at=? WHERE scope='main' "
+                    "AND telegram_user_id=?",
+                    (int(_buyer["balance"] or 0), now,
+                     _buyer["telegram_user_id"]))
+                conn.execute(
+                    "DELETE FROM sales_bot_users WHERE scope=? "
+                    "AND telegram_user_id=?",
+                    (reseller_id, _buyer["telegram_user_id"]))
+        for _tbl in ("sales_wallet_tx", "sales_tickets",
+                     "sales_message_log"):
+            conn.execute(
+                "UPDATE %s SET scope='main' WHERE scope=?" % _tbl,
+                (reseller_id,))
+        # Gift codes keep their value under main (merge on a
+        # same-code/same-amount collision, suffix otherwise).
+        for _gift in conn.execute(
+                "SELECT * FROM sales_gift_codes WHERE owner=?",
+                (reseller_id,)).fetchall():
+            _main_gift = conn.execute(
+                "SELECT * FROM sales_gift_codes WHERE owner='main' "
+                "AND code=?", (_gift["code"],)).fetchone()
+            if _main_gift is None:
+                conn.execute(
+                    "UPDATE sales_gift_codes SET owner='main' "
+                    "WHERE id=?", (_gift["id"],))
+            elif int(_main_gift["amount"] or 0) == \
+                    int(_gift["amount"] or 0):
+                conn.execute(
+                    "UPDATE sales_gift_codes SET "
+                    "max_uses=max_uses+?,used_count=used_count+? "
+                    "WHERE id=?",
+                    (int(_gift["max_uses"] or 0),
+                     int(_gift["used_count"] or 0),
+                     _main_gift["id"]))
+                conn.execute(
+                    "UPDATE sales_gift_redemptions SET code_id=? "
+                    "WHERE code_id=? AND telegram_user_id NOT IN "
+                    "(SELECT telegram_user_id FROM "
+                    "sales_gift_redemptions WHERE code_id=?)",
+                    (_main_gift["id"], _gift["id"],
+                     _main_gift["id"]))
+                conn.execute(
+                    "DELETE FROM sales_gift_redemptions "
+                    "WHERE code_id=?", (_gift["id"],))
+                conn.execute(
+                    "DELETE FROM sales_gift_codes WHERE id=?",
+                    (_gift["id"],))
+            else:
+                conn.execute(
+                    "UPDATE sales_gift_codes SET owner='main',"
+                    "code=? WHERE id=?",
+                    ("%s-%s" % (_gift["code"], _gift["id"][:6]),
+                     _gift["id"]))
+        # Remaining discount codes move to main as well.
+        for _disc2 in conn.execute(
+                "SELECT * FROM sales_discounts WHERE owner=?",
+                (reseller_id,)).fetchall():
+            if conn.execute(
+                    "SELECT 1 FROM sales_discounts "
+                    "WHERE owner='main' AND code=?",
+                    (_disc2["code"],)).fetchone():
+                conn.execute(
+                    "UPDATE sales_discounts SET "
+                    "used_count=used_count+? WHERE owner='main' "
+                    "AND code=?",
+                    (int(_disc2["used_count"] or 0),
+                     _disc2["code"]))
+                conn.execute(
+                    "DELETE FROM sales_discounts WHERE id=?",
+                    (_disc2["id"],))
+            else:
+                conn.execute(
+                    "UPDATE sales_discounts SET owner='main' "
+                    "WHERE id=?", (_disc2["id"],))
+        # Sessions never transfer.
+        for _tbl in ("sales_bot_sessions", "miniapp_sessions",
+                     "miniapp_idempotency"):
+            conn.execute("DELETE FROM %s WHERE scope=?" % _tbl,
+                         (reseller_id,))
+        for _theme in conn.execute(
+                "SELECT id FROM sub_themes WHERE owner_type='reseller' "
+                "AND reseller_id=?", (reseller_id,)).fetchall():
+            _delete_theme(conn, _theme["id"])
         conn.execute(
             "DELETE FROM reseller_wallet_tx WHERE reseller_id=?",
             (reseller_id,))
@@ -14529,6 +14977,11 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
                      "sales_scheduled_broadcasts"):
             conn.execute("DELETE FROM %s WHERE scope=?" % _tbl,
                          (reseller_id,))
+        conn.execute(
+            "INSERT OR IGNORE INTO dns_trial_claims(scope,"
+            "telegram_user_id,user_id,created_at) "
+            "SELECT 'main',telegram_user_id,user_id,created_at "
+            "FROM dns_trial_claims WHERE scope=?", (reseller_id,))
         conn.execute("DELETE FROM dns_trial_claims WHERE scope=?",
                      (reseller_id,))
         conn.execute("DELETE FROM sales_reminders WHERE owner=?",
@@ -14662,10 +15115,12 @@ def handle_admin_users(app, req, conn):
         slabel, scss = labels[status]
         menu = ['<button class="menu-item" type="button" '
                 'data-open="edit-user-%s">%s</button>'
-                % (uid, "Edit / renew" if en else "ویرایش / تمدید"),
-                menu_link("/sub/%s" % esc(
-                    ensure_user_sub_token(app, conn, user)),
-                    "Subscription page" if en else "صفحهٔ اشتراک"),
+                % (uid, "Edit / renew" if en else "ویرایش / تمدید")]
+        if not _is_viewer(req):
+            menu.append(menu_link("/sub/%s" % esc(
+                ensure_user_sub_token(app, conn, user)),
+                "Subscription page" if en else "صفحهٔ اشتراک"))
+        menu += [
                 menu_action(
                     csrf, "/admin/nodes/users/%s/extend" % uid,
                     "Extend 30 days" if en else "تمدید ۳۰ روزه")]
@@ -14769,7 +15224,8 @@ def handle_admin_users(app, req, conn):
                    "reset_usage_action":
                        "/admin/nodes/users/%s/reset-usage" % uid}),
                _reg_password_note(app, conn, user, lang,
-                   "/admin/nodes/users/%s/regen-reg-password" % uid),
+                   "/admin/nodes/users/%s/regen-reg-password" % uid,
+                   hide_secrets=_is_viewer(req)),
                "Cancel" if en else "لغو", "Save" if en else "ذخیره"),
             lang=lang))
 
@@ -14850,12 +15306,34 @@ def current_reseller(app, req, conn):
     token = req.cookies.get("wpd_reseller_session", "")
     if not token:
         return None
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
     row = conn.execute(
-        "SELECT r.* FROM reseller_sessions s "
+        "SELECT r.*, s.last_seen AS session_last_seen, "
+        "s.created_at AS session_created_at "
+        "FROM reseller_sessions s "
         "JOIN resellers r ON r.id=s.reseller_id "
         "WHERE s.token_hash=? AND s.expires_at>?",
-        (hashlib.sha256(token.encode()).hexdigest(),
-         app.now())).fetchone()
+        (token_hash, app.now())).fetchone()
+    if row is None:
+        return None
+    # Same idle timeout as admin sessions (0 = off).
+    idle = session_idle_minutes(conn)
+    now = app.now()
+    last_seen = row["session_last_seen"] or row["session_created_at"]
+    if idle and last_seen and now - int(last_seen) > idle * 60:
+        conn.execute(
+            "DELETE FROM reseller_sessions WHERE token_hash=?",
+            (token_hash,))
+        conn.commit()
+        return None
+    if not last_seen or now - int(last_seen) >= 60:
+        try:
+            conn.execute(
+                "UPDATE reseller_sessions SET last_seen=? "
+                "WHERE token_hash=?", (now, token_hash))
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
     return row
 
 
@@ -15049,9 +15527,9 @@ def handle_reseller_login(app, req, conn):
     ttl = session_ttl_seconds(conn)
     conn.execute(
         "INSERT INTO reseller_sessions(token_hash,reseller_id,"
-        "created_at,expires_at) VALUES(?,?,?,?)",
+        "created_at,expires_at,last_seen) VALUES(?,?,?,?,?)",
         (hashlib.sha256(token.encode()).hexdigest(), reseller["id"],
-         app.now(), app.now() + ttl))
+         app.now(), app.now() + ttl, app.now()))
     app.clear_attempts(conn, [("reseller_login", req.ip, ""),
                               ("reseller_login", req.ip,
                                login_subject)])
@@ -15400,6 +15878,12 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         return _reseller_nodes_error(
             req, reseller, "Node not found." if en else
             "نود پیدا نشد.", status=404)
+    if reseller_node_mode(reseller) != "own":
+        return _reseller_nodes_error(
+            req, reseller,
+            "Your account uses master panel nodes." if en else
+            "حساب شما از نود پنل مستر استفاده می‌کند.", status=403)
+
     now = app.now()
     if action == "join-code":
         raw_code = issue_gateway_join_code(app, conn, gateway_id)
@@ -15447,6 +15931,10 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         conn.commit()
         return redirect(req, "/reseller/nodes?msg=gateway_rejected")
     if action in ("enable", "disable"):
+        _settle_billing_for_users(conn, conn.execute(
+            "SELECT DISTINCT u.reseller_id FROM node_users u "
+            "JOIN nodes n ON n.id=u.node_id WHERE n.gateway_id=? "
+            "AND u.reseller_id<>''", (gateway_id,)).fetchall(), now)
         conn.execute(
             "UPDATE gateways SET enabled=?,updated_at=? WHERE id=?",
             (1 if action == "enable" else 0, now, gateway_id))
@@ -15484,6 +15972,12 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
 def handle_reseller_logical_create(app, req, conn, reseller):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
+    if reseller_node_mode(reseller) != "own":
+        return _reseller_nodes_error(
+            req, reseller,
+            "Your account uses master panel nodes." if en else
+            "حساب شما از نود پنل مستر استفاده می‌کند.", status=403)
+
     gateway = _own_gateway_or_none(
         conn, reseller, (req.form.get("gateway_id") or "").strip())
     if gateway is None:
@@ -15524,11 +16018,21 @@ def handle_reseller_logical_action(app, req, conn, reseller,
         return _reseller_nodes_error(
             req, reseller, "Node not found." if en else
             "نود پیدا نشد.", status=404)
+    if reseller_node_mode(reseller) != "own":
+        return _reseller_nodes_error(
+            req, reseller,
+            "Your account uses master panel nodes." if en else
+            "حساب شما از نود پنل مستر استفاده می‌کند.", status=403)
+
     if action not in ("enable", "disable"):
         return _reseller_nodes_error(
             req, reseller, "Invalid action." if en else
             "عملیات نامعتبر.", status=404)
     now = app.now()
+    _settle_billing_for_users(conn, conn.execute(
+            "SELECT DISTINCT reseller_id FROM node_users "
+            "WHERE node_id=? AND reseller_id<>''",
+            (node_id,)).fetchall(), now)
     conn.execute("UPDATE nodes SET enabled=?,updated_at=? WHERE id=?",
                  (1 if action == "enable" else 0, now, node_id))
     bump_gateway_config(conn, gateway["id"], now)
@@ -15715,6 +16219,9 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
         clients = 0
     if clients < 1 or clients > 5:
         return "تعداد دستگاه هر کاربر باید بین ۱ تا ۵ باشد."
+    if existing_user_id is None and not _node_usable_for_new_user(
+            conn, get_logical_node(conn, node_id)):
+        return "This node is disabled or pending approval."
     wallet, service_active = reseller_wallet_state(
         conn, reseller, app.now() if app is not None
         else int(time.time()))
@@ -16029,6 +16536,11 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         return redirect(req, "/reseller/users?msg=usage_reset")
     if action == "regen-reg-password":
         regenerate_user_reg_password(app, conn, user)
+        log_node_event(conn, gateway_id, "reg_password_regenerated",
+                       "reseller=%s username=%s" % (
+                           reseller["username"], user["username"]),
+                       req.ip, now, node_id=user["node_id"])
+        conn.commit()
         return redirect(req, "/reseller/users?msg=user_saved&created=%s"
                         % user_id)
     if action == "extend":
@@ -16039,10 +16551,11 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
                 "This plan is no longer allowed; renewal with it "
                 "is blocked." if en else
                 "این پلن دیگر مجاز نیست و تمدید با آن ممکن نیست.")
-        base = max(now, int(user["expires_at"] or now))
-        new_expiry = base + 30 * 86400
+        new_expiry = None
+        if user["expires_at"]:
+            new_expiry = max(now, int(user["expires_at"])) + 30 * 86400
         _w = get_reseller_wallet(conn, reseller["id"])
-        if reseller["expires_at"] and \
+        if new_expiry is not None and reseller["expires_at"] and \
                 (_w is None or _w["billing_mode"] == "legacy"):
             new_expiry = min(new_expiry, int(reseller["expires_at"]))
         settle_reseller_billing(conn, reseller["id"], now)
@@ -16428,7 +16941,10 @@ def handle_reseller_settings(app, req, conn, reseller):
                 "Password must be at least 8 characters." if en else
                 "رمز باید حداقل ۸ نویسه باشد.")
         theme_changed = (
-            brand != reseller["brand_name"]
+            (neon is not None
+             and neon != (normalize_neon_color(
+                 reseller["neon_color"]) or ""))
+            or brand != reseller["brand_name"]
             or slogan != reseller["sub_slogan"]
             or mode != reseller["sub_theme_mode"]
             or bg != (reseller["sub_bg_color"] or "")
@@ -16483,6 +16999,15 @@ def handle_reseller_settings(app, req, conn, reseller):
              texts.get("bot_rules", reseller["bot_rules"]),
              texts.get("bot_faq", reseller["bot_faq"]),
              app.now(), reseller["id"]))
+        if password:
+            # Password change revokes every other reseller session.
+            _cur = req.cookies.get("wpd_reseller_session", "")
+            conn.execute(
+                "DELETE FROM reseller_sessions WHERE reseller_id=? "
+                "AND token_hash<>?",
+                (reseller["id"],
+                 hashlib.sha256(_cur.encode()).hexdigest()
+                 if _cur else ""))
         conn.commit()
         if bot_token:
             _prev = decrypt_secret(app, reseller["bot_token_enc"]) \
@@ -17833,12 +18358,24 @@ def _created_user_delivery(app, conn, req, lang, users,
         if user["id"] == created:
             return _reg_password_note(
                 app, conn, user, lang,
-                "%s/%s/regen-reg-password" % (action_base, user["id"]))
+                "%s/%s/regen-reg-password" % (action_base, user["id"]),
+                hide_secrets=_is_viewer(req))
     return ""
 
 
-def _reg_password_note(app, conn, user, lang, action_url=""):
+def _reg_password_note(app, conn, user, lang, action_url="",
+                       hide_secrets=False):
     en = lang == "en"
+    if hide_secrets:
+        # Viewer role: no subscription token, no registration
+        # password, and do not mint either secret just to render.
+        return ('<div class="card delivery-card" '
+                'style="margin:12px 0;padding:14px"><b>%s</b>'
+                '<p class="muted small">%s</p></div>'
+                % ("Subscription delivery" if en
+                   else "تحویل اشتراک به کاربر",
+                   "Hidden for the viewer role." if en
+                   else "برای نقش viewer پنهان است."))
     password = ensure_user_reg_password(app, conn, user)
     token = ensure_user_sub_token(app, conn, user)
     sub_url = subscription_url(app, conn, user, token)
@@ -18453,14 +18990,20 @@ def check_domain_tls(app, domain):
 
 
 def _sample_user(conn, reseller):
-    user = conn.execute(
-        "SELECT * FROM node_users WHERE reseller_id=? ORDER BY rowid "
-        "LIMIT 1", (reseller["id"] if reseller else "",)).fetchone()
-    if user is not None:
-        return user
-    node = conn.execute("SELECT * FROM nodes ORDER BY rowid LIMIT 1"
-                        ).fetchone()
-    return {"id": "sample", "node_id": node["id"] if node else "",
+    """Public/preview sample: always fabricated, never a real user.
+
+    The custom-domain root serves this unauthenticated, so it must
+    not leak a real username, registered IP, usage or DNS pair
+    (node_id stays empty so no real gateway DNS is rendered)."""
+    node_id = ""
+    if reseller is None:
+        # Admin-only theme preview may show a real DNS pair; the
+        # public/reseller sample never does.
+        row = conn.execute(
+            "SELECT id FROM nodes ORDER BY created_at LIMIT 1"
+        ).fetchone()
+        node_id = row["id"] if row else ""
+    return {"id": "sample", "node_id": node_id,
             "customer": "Sample Customer", "username": "sample-user",
             "plan": "gaming", "registered_ip": "203.0.113.10",
             "traffic_cap_bytes": 50 * 1024 ** 3, "max_clients": 5,
@@ -18634,12 +19177,20 @@ def _theme_html_from_import(app, req):
             html_text = archive.read(html_names[0]).decode(
                 "utf-8", "replace")
             css_parts = []
+            css_total = 0
             for name in names:
                 if name.lower().endswith(".css"):
                     css_info = archive.getinfo(name)
-                    if css_info.file_size <= 256 * 1024:
-                        css_parts.append(archive.read(name).decode(
-                            "utf-8", "replace"))
+                    if css_info.file_size > 256 * 1024:
+                        continue
+                    css_total += css_info.file_size
+                    if css_total > MAX_THEME_CSS_TOTAL_BYTES:
+                        return None, ("Theme ZIP CSS is larger than "
+                                      "512 KB in total.")
+                    css_parts.append(archive.read(name).decode(
+                        "utf-8", "replace"))
+            if len(html_text) + css_total > 1024 * 1024:
+                return None, "Theme HTML+CSS is larger than 1 MB."
             if css_parts:
                 html_text += "<style>%s</style>" % "\n".join(css_parts)
             return html_text, None
@@ -18710,8 +19261,37 @@ def _themes_list_html(lang, conn, owner_type, reseller_id, base,
            "بازگشت به تمپلیت اختصاصی"))
 
 
+def _delete_theme(conn, theme_id):
+    """Delete a theme and every reference to it (panel default,
+    reseller active/assigned, admin allowlists)."""
+    if get_setting(conn, "active_sub_theme_id", "") == theme_id:
+        set_setting(conn, "active_sub_theme_id", "")
+    conn.execute(
+        "UPDATE resellers SET active_theme_id='' "
+        "WHERE active_theme_id=?", (theme_id,))
+    conn.execute(
+        "UPDATE resellers SET assigned_theme_id='' "
+        "WHERE assigned_theme_id=?", (theme_id,))
+    for row in conn.execute(
+            "SELECT id,allowed_theme_ids FROM resellers").fetchall():
+        allowed = reseller_allowed_theme_ids(row)
+        if theme_id in allowed:
+            conn.execute(
+                "UPDATE resellers SET allowed_theme_ids=? WHERE id=?",
+                (json.dumps([t for t in allowed if t != theme_id]),
+                 row["id"]))
+    conn.execute("DELETE FROM sub_themes WHERE id=?", (theme_id,))
+
+
 def _handle_theme_import(app, req, conn, owner_type, reseller_id,
                          back_url, render_error):
+    count = conn.execute(
+        "SELECT COUNT(*) AS c FROM sub_themes WHERE owner_type=? "
+        "AND reseller_id=?", (owner_type, reseller_id)).fetchone()["c"]
+    if count >= MAX_THEMES_PER_OWNER:
+        return render_error(
+            "Theme limit reached (%d); delete an old theme first."
+            % MAX_THEMES_PER_OWNER)
     html_text, error = _theme_html_from_import(app, req)
     if error:
         return render_error(error)
@@ -18919,9 +19499,7 @@ def handle_admin_theme_action(app, req, conn, theme_id, action):
             extra_headers=[("Content-Disposition",
                             'attachment; filename="rmd-theme.json"')])
     if action == "delete":
-        if get_setting(conn, "active_sub_theme_id", "") == theme_id:
-            set_setting(conn, "active_sub_theme_id", "")
-        conn.execute("DELETE FROM sub_themes WHERE id=?", (theme_id,))
+        _delete_theme(conn, theme_id)
         conn.commit()
         return redirect(req, "/admin/themes?tab=import")
     return _nodes_error(req, "Invalid action.", status=404)
@@ -19040,11 +19618,7 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
             extra_headers=[("Content-Disposition",
                             'attachment; filename="rmd-theme.json"')])
     if action == "delete":
-        if reseller["active_theme_id"] == theme_id:
-            conn.execute(
-                "UPDATE resellers SET active_theme_id='' WHERE id=?",
-                (reseller["id"],))
-        conn.execute("DELETE FROM sub_themes WHERE id=?", (theme_id,))
+        _delete_theme(conn, theme_id)
         conn.commit()
         return redirect(req, "/reseller/themes?tab=import")
     return _reseller_user_error(req, reseller, "Invalid action.",
@@ -21074,42 +21648,77 @@ def _rest_required_scope(method, rest):
     return "admin"
 
 
+def _rest_amount(data, *names):
+    """Strict integer Toman amount from a JSON body, or None.
+
+    Booleans, floats (even integral ones), decimal strings and
+    magnitudes beyond the wallet cap are rejected instead of being
+    silently truncated by int()."""
+    for name in names:
+        if name not in data or data.get(name) is None:
+            continue
+        value = data[name]
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            amount = value
+        elif isinstance(value, str) and \
+                re.fullmatch(r"-?[0-9]{1,13}", value.strip()):
+            amount = int(value.strip())
+        else:
+            return None
+        if abs(amount) > MAX_WALLET_AMOUNT_TOMAN:
+            return None
+        return amount
+    return None
+
+
+def _idem_begin(conn):
+    """Take the write lock before the idempotency replay check so
+    two concurrent requests with the same key cannot both pass the
+    check and both move money. Caller commits or rolls back."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def _rest_wallet_operation(app, req, conn, identity, rest,
                            reseller, action, data, now):
     """Charge/adjust a reseller panel wallet with idempotency."""
-    replay, idem_key = _idem_replay(conn, identity, req, rest, data)
-    if replay is not None:
-        return replay
+    # Validate amounts before taking the lock.
+    if action == "charge":
+        amount = _rest_amount(data, "amount_toman", "amount")
+        if amount is None or amount <= 0:
+            return _rest_fail(req, 400, "bad_request",
+                              "amount_toman must be a positive "
+                              "integer")
+    elif data.get("balance_toman") is not None:
+        amount = _rest_amount(data, "balance_toman")
+        if amount is None or amount < 0:
+            return _rest_fail(req, 400, "bad_request",
+                              "balance_toman must be a "
+                              "non-negative integer")
+    else:
+        amount = _rest_amount(data, "amount_toman", "amount")
+        if amount is None or amount == 0:
+            return _rest_fail(req, 400, "bad_request",
+                              "amount_toman (signed) or "
+                              "balance_toman is required")
+    _idem_begin(conn)
     try:
+        replay, idem_key = _idem_replay(
+            conn, identity, req, rest, data)
+        if replay is not None:
+            conn.rollback()
+            return replay
         if action == "charge":
-            amount = int(data.get("amount_toman")
-                         or data.get("amount") or 0)
-            if amount <= 0:
-                return _rest_fail(req, 400, "bad_request",
-                                  "amount_toman must be positive")
             wallet, credited = credit_reseller_wallet(
                 conn, reseller["id"], amount, kind="api_charge",
                 now=now, detail="api key %s" % identity["id"])
             delta = amount if credited else 0
-        else:  # adjust: signed amount, or set exact balance
-            if data.get("balance_toman") is not None:
-                target = int(data["balance_toman"])
-                if target < 0:
-                    return _rest_fail(
-                        req, 400, "bad_request",
-                        "balance_toman must not be negative")
-                wallet = bill_reseller_wallet(
-                    conn, reseller["id"], now)
-                current = int(wallet["balance_micro"] or 0) // MICRO
-                delta = target - current
-            else:
-                delta = int(data.get("amount_toman")
-                            or data.get("amount") or 0)
-                if delta == 0:
-                    return _rest_fail(
-                        req, 400, "bad_request",
-                        "amount_toman (signed) or balance_toman "
-                        "is required")
+        elif data.get("balance_toman") is not None:
+            wallet = bill_reseller_wallet(conn, reseller["id"], now)
+            current = int(wallet["balance_micro"] or 0) // MICRO
+            delta = amount - current
             if delta > 0:
                 wallet, _c = credit_reseller_wallet(
                     conn, reseller["id"], delta, kind="api_adjust",
@@ -21119,16 +21728,21 @@ def _rest_wallet_operation(app, req, conn, identity, rest,
                     conn, reseller["id"], -delta,
                     kind="api_adjust", now=now,
                     detail="api key %s" % identity["id"])
+        else:
+            delta = amount
+            if delta > 0:
+                wallet, _c = credit_reseller_wallet(
+                    conn, reseller["id"], delta, kind="api_adjust",
+                    now=now, detail="api key %s" % identity["id"])
             else:
-                wallet = get_reseller_wallet(conn, reseller["id"])
+                wallet, _d = debit_reseller_wallet(
+                    conn, reseller["id"], -delta,
+                    kind="api_adjust", now=now,
+                    detail="api key %s" % identity["id"])
     except ValueError as exc:
         conn.rollback()
         return _rest_fail(req, 400, "insufficient_balance",
                           str(exc))
-    except (TypeError, ValueError):
-        conn.rollback()
-        return _rest_fail(req, 400, "bad_request",
-                          "amount must be a number (Toman)")
     fresh = get_reseller(conn, reseller["id"])
     obj = {"ok": True, "data": {
         "wallet": _rest_wallet_json(conn, fresh, now),
@@ -21296,8 +21910,10 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 return _rest_fail(req, 400, "bad_request",
                                   "days or months must be positive")
             settle_reseller_billing(conn, user["reseller_id"], now)
-            base = max(now, int(user["expires_at"] or now))
-            expires = add_duration(base, months, days)
+            expires = None
+            if user["expires_at"]:
+                expires = add_duration(
+                    max(now, int(user["expires_at"])), months, days)
             conn.execute(
                 "UPDATE node_users SET expires_at=?,enabled=1,"
                 "updated_at=? WHERE id=?", (expires, now, user["id"]))
@@ -21622,19 +22238,17 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 "balance_toman": dns_sales.wallet_balance(
                     conn, scope, telegram_id)}})
         if method == "POST" and match.group(3) == "adjust":
+            amount = _rest_amount(data, "amount_toman", "amount")
+            if amount is None or amount == 0:
+                return _rest_fail(req, 400, "bad_request",
+                                  "amount_toman (signed integer) "
+                                  "required")
+            _idem_begin(conn)
             replay, idem_key = _idem_replay(
                 conn, identity, req, rest, data)
             if replay is not None:
+                conn.rollback()
                 return replay
-            try:
-                amount = int(data.get("amount_toman")
-                             or data.get("amount") or 0)
-            except (TypeError, ValueError):
-                return _rest_fail(req, 400, "bad_request",
-                                  "amount must be a number")
-            if amount == 0:
-                return _rest_fail(req, 400, "bad_request",
-                                  "amount_toman (signed) required")
             conn.execute(
                 "INSERT OR IGNORE INTO sales_bot_users(scope,"
                 "telegram_user_id,first_seen_at,updated_at) "
@@ -22289,6 +22903,10 @@ def _handle_rest_api_legacy(app, req, conn, version, rest):
                     "status": "bad_request",
                     "error": "no master node exists yet"})
         gateway = get_gateway(conn, node["gateway_id"])
+        if not _node_usable_for_new_user(conn, node):
+            return json_respond(req, 409, {
+                "status": "conflict",
+                "error": "node is disabled or pending approval"})
         if gateway is not None and gateway["owner_reseller_id"] \
                 and (reseller is None or
                      gateway["owner_reseller_id"] != reseller["id"]):
@@ -22810,6 +23428,9 @@ def _dispatch_inner(app, req):
                                        for_reseller=False)
             if not (path == "/reseller"
                     or path in CUSTOMER_API_PATHS
+                    or re.match(r"^/sub/[A-Za-z0-9_-]+"
+                                r"(/register-ip)?$", path)
+                    or re.match(r"^/api/sub/[A-Za-z0-9_-]+$", path)
                     or path == "/status"
                     or path.startswith("/reseller/")
                     or path.startswith("/assets/")
@@ -22988,7 +23609,11 @@ def _dispatch_inner(app, req):
         if path == "/reseller/login":
             return handle_reseller_login(app, req, conn)
         if path == "/reseller/logout" and method == "POST":
-            if req.csrf_ok():
+            if not req.csrf_ok():
+                return respond(req, 403, page(
+                    req, "خروج", alert_html(
+                        "err", "درخواست نامعتبر است (CSRF).")))
+            if True:
                 token = req.cookies.get("wpd_reseller_session", "")
                 if token:
                     conn.execute(
@@ -23165,7 +23790,7 @@ def _dispatch_inner(app, req):
                 req, reseller, "Not found",
                 alert_html("err", "Page not found."),
                 csrf=req.csrf_token()))
-        if path.startswith("/admin/"):
+        if path == "/admin" or path.startswith("/admin/"):
             if not is_authed(app, req, conn):
                 return redirect(req, "/login")
             if admin_role_forbidden(
@@ -23387,11 +24012,7 @@ def _dispatch_inner(app, req):
                     conn.commit()
                     return redirect(req, "/admin/themes?tab=import")
                 if method == "POST" and match.group(2) == "delete":
-                    conn.execute(
-                        "UPDATE resellers SET active_theme_id='' "
-                        "WHERE active_theme_id=?", (theme["id"],))
-                    conn.execute("DELETE FROM sub_themes WHERE id=?",
-                                 (theme["id"],))
+                    _delete_theme(conn, theme["id"])
                     conn.commit()
                     return redirect(req, "/admin/themes?tab=import")
             match = re.match(

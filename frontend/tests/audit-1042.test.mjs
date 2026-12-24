@@ -86,7 +86,9 @@ test('5. reseller edit never keeps the previous password or drops fields', () =>
   }
   // Save always sends the three fields, expires_at as unix seconds.
   assert.match(unified, /traffic_cap_gb: Number\(values\.traffic_cap_gb \?\? 0\) \|\| 0/)
-  assert.match(unified, /Math\.floor\(new Date\(values\.expires_at as string\)\.getTime\(\) \/ 1000\)/)
+  // Round 3: an invalid date throws instead of silently becoming 0.
+  assert.match(unified, /const expiresMs = values\.expires_at \? new Date\(values\.expires_at as string\)\.getTime\(\) : 0/)
+  assert.match(unified, /if \(values\.expires_at && !Number\.isFinite\(expiresMs\)\)/)
   // Reset on cancel and on save success; modal destroyed when hidden.
   assert.match(unified, /const closeResellerForm = \(\) => \{\s*form\.resetFields\(\)/)
   assert.match(unified, /onCancel=\{closeResellerForm\}/)

@@ -2,7 +2,7 @@ import { App, Button, Card, Collapse, Input, InputNumber, Space, Switch, Typogra
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, getToken, post, request } from '../../../api/client'
+import { api, downloadBlob, getToken, post, request, throwIf401 } from '../../../api/client'
 import { errText, useSeedOnStoredChange } from '../../../lib/panel'
 import { LoadError } from '../../../components/ui'
 
@@ -41,6 +41,7 @@ export default function BackupSection() {
       ? { recipient: backupBot.data.recipient_override ?? '', interval: backupBot.data.interval_hours ?? 24 }
       : {},
     (key, value) => (key === 'recipient' ? setBbRecipient(value) : setBbInterval(value)),
+    (key) => (key === 'recipient' ? bbRecipient : bbInterval),
   )
   const [exportBusy, setExportBusy] = useState(false)
   const sendNow = useMutation({
@@ -62,6 +63,10 @@ export default function BackupSection() {
 
   const exportBackup = async () => {
     if (exportBusy) return
+    if (backupPass.length < 10) {
+      void message.error(L('Backup passphrase must be at least 10 characters', 'رمز بکاپ باید حداقل ۱۰ نویسه باشد'))
+      return
+    }
     setExportBusy(true)
     try {
       const res = await fetch(api('/api/settings/backup/export'), {
@@ -69,16 +74,22 @@ export default function BackupSection() {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
         body: JSON.stringify({ passphrase: backupPass }),
       })
+      throwIf401(res)
       if (!res.ok) {
         void message.error((await res.json().catch(() => ({})))?.error ?? L('Backup download failed', 'دانلود بکاپ انجام نشد'))
         return
       }
+      // A 200 with a JSON/HTML body is an error page, not a backup:
+      // never save it as .enc and call it a download.
+      const type = res.headers.get('content-type') ?? ''
+      if (type.includes('application/json') || type.includes('text/html')) {
+        const body = await res.json().catch(() => null)
+        void message.error(body?.error ?? L('Backup download failed', 'دانلود بکاپ انجام نشد'))
+        return
+      }
       const blob = await res.blob()
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = 'rmd-panel-backup.enc'
-      a.click()
-      URL.revokeObjectURL(a.href)
+      if (blob.size === 0) throw new Error(L('Backup download failed', 'دانلود بکاپ انجام نشد'))
+      downloadBlob(blob, 'rmd-panel-backup.enc')
       setBackupPass('')
     } catch (e) {
       void message.error(errText(e, L('Backup download failed', 'دانلود بکاپ انجام نشد')))
@@ -93,11 +104,24 @@ export default function BackupSection() {
   }
   const restore = useMutation({
     mutationFn: async ({ file, passphrase }: { file: File; passphrase: string }) => {
-      const archive = JSON.parse(await file.text())
+      if (file.size > 32 * 1024 * 1024) {
+        throw new Error(L('Backup file is too large (max 32 MiB)', 'فایل بکاپ بیش از حد بزرگ است (حداکثر ۳۲ مگابایت)'))
+      }
+      let archive: unknown
+      try {
+        archive = JSON.parse(await file.text())
+      } catch {
+        throw new Error(L('This file is not a valid backup', 'این فایل بکاپ معتبری نیست'))
+      }
       return post<{ note: string }>('/api/settings/backup/restore', { passphrase, archive })
     },
-    onSuccess: (res) => void message.success(res.note),
-    onError: (e) => void message.error(errText(e, 'Failed')),
+    onSuccess: async () => {
+      // Restored data replaces users/resellers/settings wholesale:
+      // every cached query is stale now, not just this card's.
+      await qc.invalidateQueries()
+      void message.success(L('Backup restored. Panel data was replaced; sign in again if asked.', 'بکاپ بازیابی شد و داده‌های پنل جایگزین شدند؛ اگر خواسته شد دوباره وارد شوید.'))
+    },
+    onError: (e) => void message.error(errText(e, L('Restore failed', 'بازیابی انجام نشد'))),
     // Whatever the outcome, the chosen file and passphrase do not linger.
     onSettled: clearRestoreInputs,
   })
@@ -105,6 +129,16 @@ export default function BackupSection() {
   // stashes it and asks first — nothing is sent until the admin
   // confirms, naming the exact file.
   const confirmRestore = (file: File) => {
+    if (restorePass.length < 10) {
+      void message.error(L('Restore passphrase must be at least 10 characters', 'رمز بازیابی باید حداقل ۱۰ نویسه باشد'))
+      clearRestoreInputs()
+      return
+    }
+    if (file.size > 32 * 1024 * 1024) {
+      void message.error(L('Backup file is too large (max 32 MiB)', 'فایل بکاپ بیش از حد بزرگ است (حداکثر ۳۲ مگابایت)'))
+      clearRestoreInputs()
+      return
+    }
     const passphrase = restorePass
     modal.confirm({
       title: L('Restore this backup?', 'این بکاپ بازیابی شود؟'),
@@ -141,7 +175,7 @@ export default function BackupSection() {
             L('Backup passphrase (min 10 chars)', 'رمز بکاپ (حداقل ۱۰ نویسه)'),
             <Space.Compact style={{ width: '100%' }}>
               <Input.Password value={backupPass} disabled={exportBusy} onChange={(e) => setBackupPass(e.target.value)} />
-              <Button loading={exportBusy} disabled={exportBusy} onClick={() => void exportBackup()}>{L('Download backup', 'دانلود بکاپ')}</Button>
+              <Button loading={exportBusy} disabled={exportBusy || backupPass.length < 10} onClick={() => void exportBackup()}>{L('Download backup', 'دانلود بکاپ')}</Button>
             </Space.Compact>,
           )}
           {field(
@@ -177,15 +211,13 @@ export default function BackupSection() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <Switch
               checked={backupBot.data?.enabled}
-              onChange={(enabled) =>
-                backupAct.mutate(() =>
-                  post('/api/settings/backup-bot', {
-                    enabled,
-                    recipient: bbRecipient,
-                    interval_hours: bbInterval,
-                  }),
-                )
-              }
+              disabled={backupAct.isPending}
+              loading={backupAct.isPending}
+              onChange={(enabled) => {
+                // Toggle only: unsaved recipient/interval edits are
+                // saved by the Save button, never smuggled by a switch.
+                if (!backupAct.isPending) backupAct.mutate(() => post('/api/settings/backup-bot', { enabled }))
+              }}
             />
             <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
@@ -247,6 +279,7 @@ export default function BackupSection() {
             <Button
               type="primary"
               loading={backupAct.isPending}
+              disabled={backupAct.isPending || (bbPass.length > 0 && bbPass.length < 10)}
               onClick={() =>
                 backupAct.mutate(async () => {
                   const r = await post('/api/settings/backup-bot', {

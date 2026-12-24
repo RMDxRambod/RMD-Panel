@@ -87,6 +87,13 @@ info()  { printf '\033[0;36m%s\033[0m\n' "$*"; }
 ok()    { printf '\033[0;32m✓ %s\033[0m\n' "$*"; }
 warn()  { printf '\033[1;33m⚠ %s\033[0m\n' "$*" >&2; }
 die()   { printf '\033[0;31m✕ خطا: %s\033[0m\n' "$*" >&2; exit 1; }
+# enable_or_warn: a failed enable means the service runs now but
+# will NOT come back after reboot — never swallow that silently.
+enable_or_warn() {
+    if ! systemctl enable "$1" >/dev/null 2>&1; then
+        warn "فعال‌سازی خودکار سرویس $1 برای بوت ناموفق بود؛ سرویس الان ممکن است بالا بیاید ولی بعد از ری‌بوت بالا نمی‌آید. دستی اجرا کنید: systemctl enable $1"
+    fi
+}
 
 cleanup() {
     if [ -n "${TMP_BIN}" ] && [ -f "${TMP_BIN}" ]; then
@@ -487,7 +494,7 @@ rollback_previous_panel() {
         chmod 0644 "${UNIT_FILE}"
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    enable_or_warn "${SERVICE_NAME}"
     systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 \
         && service_stays_up
 }
@@ -1162,18 +1169,18 @@ if ! systemctl daemon-reload; then
     if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
         warn "daemon-reload ناموفق بود؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
         if rollback_previous_panel; then
-            die "آپدیت ناموفق بود (daemon-reload) و پنل به نسخهٔ قبلی برگشت و الان فعال است. داده دست نخورده است. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+            die "آپدیت ناموفق بود (daemon-reload) و پنل به نسخهٔ قبلی برگشت و الان فعال است. باینری و یونیت قبلی برگشتند، ولی نسخهٔ جدید ممکن است پیش از شکست، داده را تغییر یا migrate کرده باشد؛ بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست و وضعیت پنل و لاگ را بررسی کنید. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
         fi
         die "آپدیت ناموفق بود (daemon-reload) و نسخهٔ قبلی هم فعال نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
     fi
     die "daemon-reload ناموفق بود و نصب کامل نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بعد از رفع علت، همین دستور را دوباره اجرا کنید."
 fi
-systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+enable_or_warn "${SERVICE_NAME}"
 if ! systemctl restart "${SERVICE_NAME}"; then
     if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
         warn "restart نسخهٔ جدید ناموفق بود؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
         if rollback_previous_panel; then
-            die "آپدیت ناموفق بود (restart) و پنل به نسخهٔ قبلی برگشت و الان فعال است. داده دست نخورده است. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+            die "آپدیت ناموفق بود (restart) و پنل به نسخهٔ قبلی برگشت و الان فعال است. باینری و یونیت قبلی برگشتند، ولی نسخهٔ جدید ممکن است پیش از شکست، داده را تغییر یا migrate کرده باشد؛ بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست و وضعیت پنل و لاگ را بررسی کنید. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
         fi
         die "آپدیت ناموفق بود (restart) و نسخهٔ قبلی هم فعال نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
     fi
@@ -1185,7 +1192,7 @@ if ! service_stays_up; then
     if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
         warn "نسخهٔ جدید بالا نیامد؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
         if rollback_previous_panel; then
-            die "آپدیت ناموفق بود و پنل به نسخهٔ قبلی برگشت و الان فعال است. داده دست نخورده است. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+            die "آپدیت ناموفق بود و پنل به نسخهٔ قبلی برگشت و الان فعال است. باینری و یونیت قبلی برگشتند، ولی نسخهٔ جدید ممکن است پیش از شکست، داده را تغییر یا migrate کرده باشد؛ بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست و وضعیت پنل و لاگ را بررسی کنید. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
         fi
         die "آپدیت ناموفق بود و نسخهٔ قبلی هم بالا نیامد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
     fi

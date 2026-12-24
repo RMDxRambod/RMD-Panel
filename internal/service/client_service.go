@@ -136,6 +136,42 @@ type ClientService struct {
 	// createMu serialises ProvisionClient so concurrent creates cannot
 	// interleave their writes.
 	createMu sync.Mutex
+	// nodeBump, when wired by the web layer, pushes a config re-pull
+	// to the external gateway owning a logical node. Traffic resets
+	// (manual and cycle rollover) originate here, below every HTTP
+	// handler, so without this hook an external node never learns
+	// the counter was zeroed and its next heartbeat resurrects the
+	// pre-reset usage on the panel.
+	nodeBump func(nodeID string) error
+}
+
+// SetNodeBumpHook wires the external-gateway config bumper.
+func (s *ClientService) SetNodeBumpHook(fn func(nodeID string) error) {
+	if s != nil {
+		s.nodeBump = fn
+	}
+}
+
+// bumpNodeForReset notifies the owning gateway after a traffic
+// reset. A nil hook (node-local service, tests) is a no-op; a bump
+// failure is returned so callers do not claim a reset the external
+// node will never see.
+func (s *ClientService) bumpNodeForReset(nodeID string) error {
+	if s == nil || s.nodeBump == nil || nodeID == "" {
+		return nil
+	}
+	return s.nodeBump(nodeID)
+}
+
+// nextManualResetAt is a strictly increasing reset stamp: the node
+// applies a reset only when the stamp advances, so two resets in
+// the same wall-clock second must still produce a larger value.
+func nextManualResetAt(prev int64, now time.Time) int64 {
+	stamp := now.Unix()
+	if stamp <= prev {
+		stamp = prev + 1
+	}
+	return stamp
 }
 
 func NewClientService(db *database.DB, allowAll bool) *ClientService {
@@ -1093,12 +1129,18 @@ func (s *ClientService) ResetClientTraffic(id string) error {
 	if err != nil {
 		return err
 	}
+	if client == nil {
+		return fmt.Errorf("client not found")
+	}
 	client.TrafficUsedBytes = 0
+	// The stamp is what the external node compares to zero its own
+	// counter; without it the reset never left this panel.
+	client.TrafficManualResetAt = nextManualResetAt(client.TrafficManualResetAt, time.Now())
 	if err := s.db.SaveClient(*client); err != nil {
 		return err
 	}
 	s.reloadCache()
-	return nil
+	return s.bumpNodeForReset(client.NodeID)
 }
 
 // tokenBindLock returns the per-token mutex that serializes IP registrations

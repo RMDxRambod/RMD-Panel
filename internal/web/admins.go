@@ -169,7 +169,7 @@ func (ws *WebServer) sessionIdentity(r *http.Request) service.SessionIdentity {
 // roleAllowed is the permission matrix enforced in authGate for every
 // dashboard route. path is the inner path ("/api/...").
 // secretReadPath names dashboard reads that hand out a credential: the
-// master API key rides in /api/config and /api/settings (and its own
+// master API key rides in /api/settings (and its own
 // regenerate route), DoH tokens in /api/config/access, and the bot/backup
 // records carry masked tokens plus order receipts. A non-admin who could
 // read the master key would simply call the REST API as admin, so these
@@ -180,7 +180,10 @@ func (ws *WebServer) sessionIdentity(r *http.Request) service.SessionIdentity {
 // the rest of the backup surface.
 func secretReadPath(path string) bool {
 	switch path {
-	case "/api/config", "/api/config/access", "/api/settings",
+	// /api/config is deliberately absent: handleConfig redacts the
+	// credential fields for non-admin roles, so operator/viewer get
+	// a safe read instead of a broken dashboard.
+	case "/api/config/access", "/api/settings",
 		"/api/settings/regenerate-api-key", "/api/auth/ldap":
 		return true
 	}

@@ -252,7 +252,9 @@ class GatewayUnitTest(unittest.TestCase):
                 "txn_id": "tx1",
                 "invoice_url": "https://plisio.net/i/tx1"}}))])
         body = {"status": "completed", "order_number": ORDER,
-                "txn_id": "tx1"}
+                "txn_id": "tx1", "amount": "10.000000",
+                "currency": "TRX", "source_amount": "10.000000",
+                "source_currency": "TRX"}
         ordered = {k: body[k] for k in sorted(body)}
         sig = hmac.new(b"k", gw._php_serialize(ordered).encode(),
                        hashlib.md5).hexdigest()
@@ -356,6 +358,82 @@ class GatewayUnitTest(unittest.TestCase):
                 "status": "paid", "ref": ORDER,
                 "amount_toman": AMOUNT}))])
         self.assertTrue(ok)
+
+
+    def test_fail_closed_empty_keys_and_amounts(self):
+        # Empty API key: signed callbacks are forgeable, so both
+        # create and verify refuse before any HTTP/signature use.
+        body = {"status": "paid", "order_id": ORDER,
+                "amount": AMOUNT, "payment_id": "p1",
+                "authority": "other"}
+        sig = hmac.new(b"", ("%s|%s|%s" % (
+            ORDER, "paid", AMOUNT)).encode(),
+            hashlib.sha256).hexdigest()
+        ok, _ = self.verify("cubepay", {"api_key": ""}, "au1",
+                            dict(body, sig=sig), [])
+        self.assertFalse(ok)
+        with self.assertRaises(gw.GatewayError):
+            gw.create_payment("plisio", {"api_key": "",
+                                         "toman_per_trx": "10000"},
+                              AMOUNT, ORDER, CALLBACK,
+                              http=FakeHttp([]))
+        # TonPay/BluPal final_amount=0 is not a payment.
+        ok, _ = self.verify("tonpay", {"api_key": "k"}, "7",
+                            {"invoice_id": 7},
+                            [("invoices/check/7", (200, {
+                                "order_id": ORDER, "paid": True,
+                                "status": "completed",
+                                "request_amount": AMOUNT,
+                                "final_amount": 0}))])
+        self.assertFalse(ok)
+        ok, _ = self.verify(
+            "blupal", {"api_key": "k"}, "inv1",
+            {"invoice_id": "inv1"},
+            [("invoices/inv1", (200, {
+                "success": True, "invoice_id": "inv1",
+                "status": "PAID", "amount": AMOUNT * 10,
+                "final_amount": 0}))])
+        self.assertFalse(ok)
+        # AtlasPay missing paid/base/total/received never passes.
+        for data in (
+                {"status": "confirmed",
+                 "merchantOrderRef": ORDER},
+                {"status": "confirmed", "paid": True,
+                 "merchantOrderRef": ORDER,
+                 "baseAmountToman": AMOUNT,
+                 "totalAmountToman": AMOUNT},
+                {"status": "confirmed", "paid": True,
+                 "baseAmountToman": AMOUNT,
+                 "totalAmountToman": AMOUNT,
+                 "actualReceivedAmountToman": AMOUNT}):
+            ok, _ = self.verify(
+                "atlaspay", {"api_key": "k"}, "12:%d" % AMOUNT,
+                {"orderId": 12},
+                [("/orders/12", (200, data))])
+            self.assertFalse(ok, data)
+        # NOWPayments "sending" is not settled.
+        cfg = {"api_key": "k", "ipn_secret": "ipn",
+               "toman_per_usd": "50000"}
+        body = {"payment_id": 5, "payment_status": "sending",
+                "order_id": ORDER, "invoice_id": 99,
+                "price_amount": 2.0, "pay_amount": 2.0,
+                "actually_paid": 2.0}
+        canonical = json.dumps(body, sort_keys=True,
+                               separators=(",", ":")).encode()
+        sig = hmac.new(b"ipn", canonical,
+                       hashlib.sha512).hexdigest()
+        ok, _ = self.verify("nowpayments", cfg, "99", dict(
+            body, _headers={"x-nowpayments-sig": sig}), [])
+        self.assertFalse(ok)
+        # Residesh inquiry must echo the exact ref and amount.
+        ok, _ = self.verify(
+            "residesh",
+            {"base_url": "https://res.example", "api_key": "k"},
+            "31", {"event": "order.paid", "order_id": 31,
+                   "ref": ORDER},
+            [("/api/v1/orders/31", (200, {
+                "status": "paid", "amount_toman": AMOUNT}))])
+        self.assertFalse(ok)
 
 
 class GatewayFlowTest(DnsSalesTest):

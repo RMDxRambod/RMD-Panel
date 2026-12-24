@@ -1079,7 +1079,14 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			}
 		case "reset-traffic":
 			client.TrafficUsedBytes = 0
-			client.TrafficManualResetAt = now
+			// Strictly increasing: the node applies a reset only
+			// when the stamp advances past the last one it saw,
+			// so a second reset in the same second still counts.
+			if now <= client.TrafficManualResetAt {
+				client.TrafficManualResetAt++
+			} else {
+				client.TrafficManualResetAt = now
+			}
 			if err := ws.db.SaveClient(*client); err != nil {
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 				return

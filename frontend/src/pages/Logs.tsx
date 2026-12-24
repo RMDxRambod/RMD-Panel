@@ -48,8 +48,12 @@ export default function Logs() {
 
   // The virtual table needs a numeric height. Size it to the viewport, minus the page chrome above it.
   const [h, setH] = useState(() => window.innerHeight)
+  const [vw, setVw] = useState(() => window.innerWidth)
   useEffect(() => {
-    const on = () => setH(window.innerHeight)
+    const on = () => {
+      setH(window.innerHeight)
+      setVw(window.innerWidth)
+    }
     window.addEventListener('resize', on)
     return () => window.removeEventListener('resize', on)
   }, [])
@@ -145,7 +149,7 @@ export default function Logs() {
         dataSource={shown}
         rowKey={(q) => `${q.id ?? ''}|${q.timestamp ?? ''}|${q.domain ?? ''}|${q.client_ip ?? ''}`}
         pagination={false}
-        scroll={{ x: wide ? 930 : 380, y: tableH }}
+        scroll={{ x: wide ? 930 : Math.max(260, Math.min(380, vw - 48)), y: tableH }}
       />
     )
   }

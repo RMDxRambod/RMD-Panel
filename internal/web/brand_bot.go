@@ -58,10 +58,25 @@ func (ws *WebServer) HasSubscriptionLogo() bool {
 	return ok
 }
 
+// handlePublicSubscriptionLogo is the public /sub-logo mount: the
+// portal page references it without credentials, so GET/HEAD stay
+// public — but a mutation here must never reach the shared handler.
+// Upload/delete live only on the authenticated settings mount;
+// answering them here handed logo write access to anyone who could
+// reach the panel port.
+func (ws *WebServer) handlePublicSubscriptionLogo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	ws.handleSubscriptionLogo(w, r)
+}
+
 // handleSubscriptionLogo serves the customer logo. GET is public (the portal
 // page references it; it is branding, not a secret) and also mounted under
-// the admin namespace for the settings preview. POST/DELETE are admin-only
-// (requireAuth at registration) and admin-gated.
+// the admin namespace for the settings preview. POST/DELETE are reachable
+// only through the authenticated settings mount (requireAuth plus the
+// role gate, which refuses viewer/operator mutations).
 func (ws *WebServer) handleSubscriptionLogo(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:

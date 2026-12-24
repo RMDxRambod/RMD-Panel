@@ -201,7 +201,7 @@ func (s *ClientService) applyTrafficCycles(clients []database.Client, now time.T
 			}
 			continue
 		}
-		if s.resetTrafficCycle(id, count+elapsed) {
+		if s.resetTrafficCycle(id, count+elapsed, now) {
 			changed++
 		}
 	}
@@ -231,7 +231,7 @@ func (s *ClientService) anchorTrafficCycle(id string, now time.Time) bool {
 // a while — the recorded figure is the usage of the last period that actually saw
 // traffic rather than of the period immediately before now. There is no history to
 // attribute it to a particular month, and the alternative is to discard it.
-func (s *ClientService) resetTrafficCycle(id string, newCount uint64) bool {
+func (s *ClientService) resetTrafficCycle(id string, newCount uint64, now time.Time) bool {
 	// Taken, not merely cleared: the swap is atomic, so bytes a relay adds after
 	// this point belong to the new period and every byte added before it is counted
 	// in the old one. Clearing and reading separately would lose whatever landed in
@@ -253,10 +253,17 @@ func (s *ClientService) resetTrafficCycle(id string, newCount uint64) bool {
 	client.TrafficPrevCycleBytes = client.TrafficUsedBytes + pending
 	client.TrafficUsedBytes = 0
 	client.TrafficResetCount = newCount
+	// Same contract as a manual reset: the stamp tells an external
+	// node to zero its counter, and the bump makes it re-pull now
+	// instead of reporting the old period's usage back.
+	client.TrafficManualResetAt = nextManualResetAt(client.TrafficManualResetAt, now)
 	if err := s.db.SaveClient(*client); err != nil {
 		s.traffic.add(id, pending)
 		log.Printf("[ClientService] Could not roll over the traffic cycle of %s: %v", id, err)
 		return false
+	}
+	if err := s.bumpNodeForReset(client.NodeID); err != nil {
+		log.Printf("[ClientService] Traffic cycle of %s rolled over but the node gateway bump failed: %v", id, err)
 	}
 
 	log.Printf("[ClientService] Quota period rolled over for %s (%s): %d bytes used in the period that ended",

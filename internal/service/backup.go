@@ -137,6 +137,30 @@ func BuildBackupArchive(db *database.DB, passphrase string) ([]byte, error) {
 			settings[key] = raw
 		}
 	}
+	// Present-but-empty, never null: restore distinguishes a
+	// section that was empty at backup time from a pre-reseller
+	// archive that never had the section.
+	if resellers == nil {
+		resellers = []database.Reseller{}
+	}
+	if wallets == nil {
+		wallets = []database.ResellerWallet{}
+	}
+	if walletTx == nil {
+		walletTx = []database.ResellerWalletTx{}
+	}
+	if userBilling == nil {
+		userBilling = []database.ResellerUserBilling{}
+	}
+	if gateways == nil {
+		gateways = []database.Gateway{}
+	}
+	if logicalNodes == nil {
+		logicalNodes = []database.LogicalNode{}
+	}
+	if joinCodes == nil {
+		joinCodes = []database.GatewayJoinCode{}
+	}
 	plain, err := json.Marshal(backupPayload{
 		Version: version.Get().Version, Clients: clients, Policies: policies, Settings: settings,
 		Resellers: resellers, ResellerWallets: wallets, ResellerWalletTx: walletTx,
@@ -253,7 +277,10 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 		seenPolicies[pol.Key] = true
 	}
 
-	if payload.Resellers != nil {
+	masterPresent := payload.Resellers != nil || payload.ResellerWallets != nil ||
+		payload.ResellerWalletTx != nil || payload.ResellerUserBilling != nil ||
+		payload.Gateways != nil || payload.LogicalNodes != nil || payload.JoinCodes != nil
+	if masterPresent {
 		seen := map[string]bool{}
 		seenNames := map[string]bool{}
 		for _, r := range payload.Resellers {
@@ -358,17 +385,17 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 			applied = append(applied, key)
 		}
 	}
-	if payload.Resellers != nil {
+	if masterPresent {
 		if err := restoreMasterRecords(db, payload); err != nil {
 			return RestoreResult{}, err
 		}
-		for key, raw := range payload.Settings {
-			if strings.HasPrefix(key, "sales_bot_state:") {
-				if err := db.SetSettingRaw(key, migrateBackupSettingProfiles(raw)); err != nil {
-					return RestoreResult{}, err
-				}
-				applied = append(applied, key)
+	}
+	for key, raw := range payload.Settings {
+		if strings.HasPrefix(key, "sales_bot_state:") {
+			if err := db.SetSettingRaw(key, migrateBackupSettingProfiles(raw)); err != nil {
+				return RestoreResult{}, err
 			}
+			applied = append(applied, key)
 		}
 	}
 	return RestoreResult{
@@ -427,10 +454,14 @@ func restoreMasterRecords(db *database.DB, payload backupPayload) error {
 			return err
 		}
 	}
-	if existing, err := db.ListResellers(); err == nil {
-		for _, r := range existing {
-			if !keepResellers[r.ID] {
-				_ = db.DeleteReseller(r.ID)
+	existing2, err := db.ListResellers()
+	if err != nil {
+		return err
+	}
+	for _, r := range existing2 {
+		if !keepResellers[r.ID] {
+			if err := db.DeleteReseller(r.ID); err != nil {
+				return err
 			}
 		}
 	}
@@ -441,10 +472,14 @@ func restoreMasterRecords(db *database.DB, payload backupPayload) error {
 			return err
 		}
 	}
-	if existing, err := db.ListResellerWallets(); err == nil {
-		for _, w := range existing {
-			if !keepWallets[w.ResellerID] {
-				_ = db.DeleteResellerWallet(w.ResellerID)
+	existing3, err := db.ListResellerWallets()
+	if err != nil {
+		return err
+	}
+	for _, w := range existing3 {
+		if !keepWallets[w.ResellerID] {
+			if err := db.DeleteResellerWallet(w.ResellerID); err != nil {
+				return err
 			}
 		}
 	}
@@ -455,10 +490,14 @@ func restoreMasterRecords(db *database.DB, payload backupPayload) error {
 			return err
 		}
 	}
-	if existing, err := db.ListResellerWalletTx(""); err == nil {
-		for _, tx := range existing {
-			if !keepTx[tx.ID] {
-				_ = db.DeleteResellerWalletTx(tx.ID)
+	existing4, err := db.ListResellerWalletTx("")
+	if err != nil {
+		return err
+	}
+	for _, tx := range existing4 {
+		if !keepTx[tx.ID] {
+			if err := db.DeleteResellerWalletTx(tx.ID); err != nil {
+				return err
 			}
 		}
 	}
@@ -469,10 +508,14 @@ func restoreMasterRecords(db *database.DB, payload backupPayload) error {
 			return err
 		}
 	}
-	if existing, err := db.ListResellerUserBilling(""); err == nil {
-		for _, b := range existing {
-			if !keepBilling[b.UserID] {
-				_ = db.DeleteResellerUserBilling(b.UserID)
+	existing5, err := db.ListResellerUserBilling("")
+	if err != nil {
+		return err
+	}
+	for _, b := range existing5 {
+		if !keepBilling[b.UserID] {
+			if err := db.DeleteResellerUserBilling(b.UserID); err != nil {
+				return err
 			}
 		}
 	}
@@ -483,10 +526,14 @@ func restoreMasterRecords(db *database.DB, payload backupPayload) error {
 			return err
 		}
 	}
-	if existing, err := db.ListGateways(); err == nil {
-		for _, g := range existing {
-			if !keepGateways[g.ID] {
-				_ = db.DeleteGateway(g.ID)
+	existing6, err := db.ListGateways()
+	if err != nil {
+		return err
+	}
+	for _, g := range existing6 {
+		if !keepGateways[g.ID] {
+			if err := db.DeleteGateway(g.ID); err != nil {
+				return err
 			}
 		}
 	}
@@ -497,10 +544,14 @@ func restoreMasterRecords(db *database.DB, payload backupPayload) error {
 			return err
 		}
 	}
-	if existing, err := db.ListLogicalNodes(""); err == nil {
-		for _, n := range existing {
-			if !keepNodes[n.ID] {
-				_ = db.DeleteLogicalNode(n.ID)
+	existing7, err := db.ListLogicalNodes("")
+	if err != nil {
+		return err
+	}
+	for _, n := range existing7 {
+		if !keepNodes[n.ID] {
+			if err := db.DeleteLogicalNode(n.ID); err != nil {
+				return err
 			}
 		}
 	}
@@ -511,10 +562,14 @@ func restoreMasterRecords(db *database.DB, payload backupPayload) error {
 			return err
 		}
 	}
-	if existing, err := db.ListJoinCodes(""); err == nil {
-		for _, c := range existing {
-			if !keepCodes[c.ID] {
-				_ = db.DeleteJoinCode(c.ID)
+	existing8, err := db.ListJoinCodes("")
+	if err != nil {
+		return err
+	}
+	for _, c := range existing8 {
+		if !keepCodes[c.ID] {
+			if err := db.DeleteJoinCode(c.ID); err != nil {
+				return err
 			}
 		}
 	}

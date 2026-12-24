@@ -110,6 +110,19 @@ func (ws *WebServer) pubNodes(w http.ResponseWriter, r *http.Request, parts []st
 	pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
 }
 
+// viewResellerForIdent redacts payout/identity secrets for a
+// read-only scoped key (no resellers:write): card number/holder and
+// Telegram ids are not read data.
+func (ws *WebServer) viewResellerForIdent(r *database.Reseller, now int64, ident *pubIdentity) resellerView {
+	v := ws.viewReseller(r, now)
+	if ident.readOnlyFor(publicapi.ScopeResellersWrite) {
+		v.BotCardNumber, v.BotCardHolder = "", ""
+		v.TelegramUserID, v.BotAdminTelegramID = "", ""
+		v.BotWebhookURL, v.BotWebhookError = "", ""
+	}
+	return v
+}
+
 // --- resellers ---------------------------------------------------------------
 
 func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
@@ -129,7 +142,7 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 			}
 			views := make([]resellerView, 0, len(all))
 			for i := range all {
-				views = append(views, ws.viewReseller(&all[i], now))
+				views = append(views, ws.viewResellerForIdent(&all[i], now, ident))
 			}
 			limit, offset := pubPagination(r)
 			page, total := pubPage(views, limit, offset)
@@ -171,7 +184,7 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		pubOK(w, http.StatusOK, ws.viewReseller(reseller, now))
+		pubOK(w, http.StatusOK, ws.viewResellerForIdent(reseller, now, ident))
 	case http.MethodPut, http.MethodPatch:
 		var raw map[string]json.RawMessage
 		body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -234,7 +247,7 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 			if !pubDecode(w, r, &in) {
 				return
 			}
-			if in.Amount <= 0 {
+			if in.Amount <= 0 || in.Amount > 1_000_000_000_000 {
 				pubErr(w, http.StatusBadRequest, "invalid_request", "amount must be positive (Toman)")
 				return
 			}
@@ -258,12 +271,9 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 				pubErr(w, http.StatusInternalServerError, "internal", "wallet unavailable")
 				return
 			}
-			if done && in.Action != "debit" {
-				ws.emitPublicEvent("wallet.charged", map[string]any{
-					"kind": "reseller_panel", "reseller_id": reseller.ID,
-					"amount_toman": in.Amount, "balance_micro": wallet.BalanceMicro,
-				})
-			}
+			// wallet.charged is emitted centrally by
+			// creditResellerWalletLocked; emitting here too
+			// delivered every charge twice.
 			pubOK(w, http.StatusOK, map[string]any{
 				"wallet": walletView(wallet, ws.loadPaygSettings()), "applied": done,
 			})
@@ -360,15 +370,27 @@ func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ide
 			userID = in.UserID
 		}
 		delta := in.Delta
-		if delta == 0 && in.Amount != 0 {
+		if in.Amount != 0 {
+			// amount is a magnitude: a negative amount with
+			// action=credit used to DEBIT, and vice versa.
+			if in.Amount < 0 {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "amount must be positive")
+				return
+			}
 			if in.Action == "" {
 				pubErr(w, http.StatusBadRequest, "invalid_request", "action must be credit or debit")
 				return
 			}
-			delta = in.Amount
-			if in.Action == "debit" {
-				delta = -in.Amount
+			if delta == 0 {
+				delta = in.Amount
+				if in.Action == "debit" {
+					delta = -in.Amount
+				}
 			}
+		}
+		if delta > 1_000_000_000_000 || delta < -1_000_000_000_000 {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "delta out of range")
+			return
 		}
 		if userID == 0 || delta == 0 {
 			pubErr(w, http.StatusBadRequest, "invalid_request", "user_id and a non-zero delta/amount are required")
@@ -381,18 +403,26 @@ func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ide
 		ws.salesBotMu.Lock()
 		bot := ws.loadSalesBot()
 		rt := ws.newSalesBotRuntime(r.Context(), bot)
+		rt.suppressWalletEvent = true
 		balance, ok := rt.walletMove(userID, delta, kind, "")
+		var saveErr error
 		if ok {
-			rt.saveState()
+			saveErr = rt.saveState()
 		}
 		ws.salesBotMu.Unlock()
 		if !ok {
 			pubErr(w, http.StatusBadRequest, "insufficient_balance", "balance would go negative")
 			return
 		}
+		if saveErr != nil {
+			// No fake success, no event: the movement did not
+			// persist.
+			pubErr(w, http.StatusInternalServerError, "internal", "wallet state could not be saved")
+			return
+		}
 		if delta > 0 {
 			ws.emitPublicEvent("wallet.charged", map[string]any{
-				"kind": "bot_user", "telegram_user_id": userID,
+				"kind": kind, "telegram_user_id": userID,
 				"amount_toman": delta, "balance_toman": balance,
 			})
 		}
@@ -456,7 +486,22 @@ func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, parts []s
 	pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
 }
 
-func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []string) {
+// ticketForIdent copies a ticket with message texts redacted for
+// a read-only scoped key (no tickets:write).
+func ticketForIdent(t *salesTicket, ident *pubIdentity) *salesTicket {
+	if t == nil || !ident.readOnlyFor(publicapi.ScopeTicketsWrite) {
+		return t
+	}
+	cp := *t
+	cp.Messages = make([]salesTicketMsg, len(t.Messages))
+	for i, m := range t.Messages {
+		m.Text = ""
+		cp.Messages[i] = m
+	}
+	return &cp
+}
+
+func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
 	if len(parts) > 3 || (len(parts) == 3 && parts[2] != "reply" && parts[2] != "close") {
 		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
 		return
@@ -471,7 +516,7 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []
 			items := []*salesTicket{}
 			for _, t := range st.Tickets {
 				if status == "" || t.Status == status {
-					items = append(items, t)
+					items = append(items, ticketForIdent(t, ident))
 				}
 			}
 			sort.Slice(items, func(i, j int) bool { return items[i].UpdatedAt > items[j].UpdatedAt })
@@ -499,8 +544,12 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []
 			if in.Username != "" {
 				u.Username = in.Username
 			}
-			t := rt.createTicketDept(u, strings.TrimSpace(in.Text), in.Department)
+			t, err := rt.createTicketDeptErr(u, strings.TrimSpace(in.Text), in.Department)
 			ws.salesBotMu.Unlock()
+			if err != nil {
+				pubErr(w, http.StatusInternalServerError, "internal", "ticket could not be saved")
+				return
+			}
 			pubOK(w, http.StatusCreated, t)
 		default:
 			methodNotAllowed(w, "GET, HEAD, POST")
@@ -539,7 +588,11 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []
 			t.Status = "closed"
 		}
 		t.UpdatedAt = time.Now().Unix()
-		ws.saveSalesBotState(st)
+		if err := ws.saveSalesBotState(st); err != nil {
+			ws.salesBotMu.Unlock()
+			pubErr(w, http.StatusInternalServerError, "internal", "ticket could not be saved")
+			return
+		}
 		bot := ws.loadSalesBot()
 		rt := ws.newSalesBotRuntime(r.Context(), bot)
 		lang := rt.langOf(t.TelegramUserID)
@@ -567,7 +620,7 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []
 		pubErr(w, http.StatusNotFound, "not_found", "ticket not found")
 		return
 	}
-	pubOK(w, http.StatusOK, t)
+	pubOK(w, http.StatusOK, ticketForIdent(t, ident))
 }
 
 func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []string) {
@@ -613,7 +666,29 @@ func apiKeyView(k database.PublicAPIKey) map[string]any {
 	}
 }
 
-func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []string) {
+// requireAdminKeyReauth gates minting/rotating/upgrading an
+// admin-scope key from a dashboard SESSION: a stolen session must
+// not silently mint a durable full-access credential. Master/admin
+// keys already are that credential and skip reauth.
+func (ws *WebServer) requireAdminKeyReauth(w http.ResponseWriter, ident *pubIdentity, password, code string) bool {
+	if ident == nil || !ident.Session {
+		return true
+	}
+	if !ws.reauthCurrentPassword(password) {
+		pubErr(w, http.StatusUnauthorized, "reauth_required",
+			"current_password is required to create or rotate an admin-scope key")
+		return false
+	}
+	if ws.authSettings.TOTPEnabledNow() &&
+		!ws.totpGateQuiet(code) {
+		pubErr(w, http.StatusUnauthorized, "reauth_required",
+			"a current two-factor code is required to create or rotate an admin-scope key")
+		return false
+	}
+	return true
+}
+
+func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
 	// Exact arity: api-keys, api-keys/<id>, api-keys/<id>/revoke|rotate.
 	if len(parts) > 3 || (len(parts) == 3 && parts[2] != "revoke" && parts[2] != "rotate") {
 		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
@@ -634,9 +709,11 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 			})
 		case http.MethodPost:
 			var in struct {
-				Name       string   `json:"name"`
-				Scopes     []string `json:"scopes"`
-				RatePerMin int      `json:"rate_per_min"`
+				Name            string   `json:"name"`
+				Scopes          []string `json:"scopes"`
+				RatePerMin      int      `json:"rate_per_min"`
+				CurrentPassword string   `json:"current_password"`
+				Code            string   `json:"code"`
 			}
 			if !pubDecode(w, r, &in) {
 				return
@@ -644,6 +721,14 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 			scopes, ok := publicapi.NormalizeScopes(in.Scopes)
 			if !ok || len(scopes) == 0 {
 				pubErr(w, http.StatusBadRequest, "invalid_request", "scopes must be a non-empty list of: "+strings.Join(publicapi.AllScopes, ", "))
+				return
+			}
+			if in.RatePerMin < 0 || in.RatePerMin > publicapi.MaxRatePerMin {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "rate_per_min out of range")
+				return
+			}
+			if publicapi.HasScope(scopes, publicapi.ScopeAdmin) &&
+				!ws.requireAdminKeyReauth(w, ident, in.CurrentPassword, in.Code) {
 				return
 			}
 			if strings.TrimSpace(in.Name) == "" {
@@ -707,6 +792,24 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 			methodNotAllowed(w, "POST")
 			return
 		}
+		var rin struct {
+			CurrentPassword string `json:"current_password"`
+			Code            string `json:"code"`
+		}
+		if body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10)); len(body) > 0 {
+			_ = json.Unmarshal(body, &rin)
+		}
+		if ident != nil && ident.Session {
+			st := ws.db.LoadPublicAPIState()
+			for _, k := range st.Keys {
+				if k.ID == id && publicapi.HasScope(k.Scopes, publicapi.ScopeAdmin) {
+					if !ws.requireAdminKeyReauth(w, ident, rin.CurrentPassword, rin.Code) {
+						return
+					}
+					break
+				}
+			}
+		}
 		raw := publicapi.GenerateKey()
 		var found *database.PublicAPIKey
 		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
@@ -744,12 +847,21 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 		pubErr(w, http.StatusNotFound, "not_found", "api key not found")
 	case http.MethodPatch, http.MethodPut:
 		var in struct {
-			Name       *string   `json:"name"`
-			Scopes     *[]string `json:"scopes"`
-			RatePerMin *int      `json:"rate_per_min"`
+			Name            *string   `json:"name"`
+			Scopes          *[]string `json:"scopes"`
+			RatePerMin      *int      `json:"rate_per_min"`
+			CurrentPassword string    `json:"current_password"`
+			Code            string    `json:"code"`
 		}
 		if !pubDecode(w, r, &in) {
 			return
+		}
+		if in.Scopes != nil {
+			if scopes, ok := publicapi.NormalizeScopes(*in.Scopes); ok &&
+				publicapi.HasScope(scopes, publicapi.ScopeAdmin) &&
+				!ws.requireAdminKeyReauth(w, ident, in.CurrentPassword, in.Code) {
+				return
+			}
 		}
 		var found *database.PublicAPIKey
 		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
@@ -772,7 +884,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 					st.Keys[i].Scopes = scopes
 				}
 				if in.RatePerMin != nil {
-					if *in.RatePerMin < 0 || *in.RatePerMin > 100000 {
+					if *in.RatePerMin < 0 || *in.RatePerMin > publicapi.MaxRatePerMin {
 						return errInvalidScopes
 					}
 					st.Keys[i].RatePerMin = *in.RatePerMin

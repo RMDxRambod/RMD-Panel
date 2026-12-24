@@ -187,6 +187,14 @@ func GenerateSecret() string {
 const (
 	DefaultRatePerMin = 300
 	MasterRatePerMin  = 1200
+	// MaxRatePerMin caps a scoped key's budget: a stored
+	// rate_per_min of e.g. 2^31 used to be effectively unlimited.
+	MaxRatePerMin = 10000
+	// FailedAuthPerMin caps failed authentication attempts per
+	// peer IP per minute (credential guessing brake). Only
+	// failures count, so a valid user behind shared NAT is not
+	// locked out by neighbours' successes.
+	FailedAuthPerMin = 60
 )
 
 type rateWindow struct {
@@ -213,6 +221,9 @@ func NewLimiter() *Limiter {
 func (l *Limiter) Allow(keyID string, limit int) (bool, int, int, time.Time) {
 	if limit <= 0 {
 		limit = DefaultRatePerMin
+	}
+	if limit > MaxRatePerMin {
+		limit = MaxRatePerMin
 	}
 	now := l.now()
 	l.mu.Lock()
@@ -266,3 +277,13 @@ func SetRateHeaders(w http.ResponseWriter, limit, remaining int, reset time.Time
 // Shared is the limiter both routers use, so legacy and new routes
 // draw from the same per-key budget.
 var Shared = NewLimiter()
+
+// NoteAuthFailure records one failed authentication from peer and
+// reports whether the peer is still under the failure budget.
+func NoteAuthFailure(peer string) bool {
+	if peer == "" {
+		peer = "unknown"
+	}
+	ok, _, _, _ := Shared.Allow("authfail:"+peer, FailedAuthPerMin)
+	return ok
+}

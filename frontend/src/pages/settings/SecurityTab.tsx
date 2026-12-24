@@ -30,10 +30,12 @@ function Credentials() {
   useSeedOnStoredChange(
     cfg?.server?.admin_username !== undefined ? { username: cfg.server.admin_username } : {},
     (_key, value) => setUsername(value),
+    () => username,
   )
 
   const nameChanged = username !== '' && username !== cfg?.server?.admin_username
   const mismatch = pw !== pw2
+  const pwTooShort = pw !== '' && pw.length < 10
   const dirty = nameChanged || pw !== ''
 
   const save = useMutation({
@@ -60,13 +62,13 @@ function Credentials() {
         <Form.Item label={t('settings.security.username')}>
           <Input autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} maxLength={64} />
         </Form.Item>
-        <Form.Item label={t('settings.security.newPassword')} help={t('settings.security.newPasswordHelp')}>
+        <Form.Item label={t('settings.security.newPassword')} validateStatus={pwTooShort ? 'error' : undefined} help={pwTooShort ? (t('settings.security.newPasswordHelp') + ' (min 10)') : t('settings.security.newPasswordHelp')}>
           <Input.Password autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} />
         </Form.Item>
         <Form.Item label={t('settings.security.confirmPassword')} validateStatus={pw2 && mismatch ? 'error' : undefined} help={pw2 && mismatch ? t('settings.security.mismatch') : undefined}>
           <Input.Password autoComplete="new-password" value={pw2} onChange={(e) => setPw2(e.target.value)} />
         </Form.Item>
-        <Button type="primary" disabled={!dirty || mismatch} onClick={() => setOpen(true)}>
+        <Button type="primary" disabled={!cfg || !dirty || mismatch || pwTooShort} onClick={() => setOpen(true)}>
           {t('settings.security.changeCreds')}
         </Button>
       </Form>
@@ -189,6 +191,7 @@ function Ldap() {
         }
       : {},
     (key, value) => setF((prev) => ({ ...prev, [key]: value })),
+    (key) => f[key as keyof typeof f],
   )
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }))
   const urlBad = f.url !== '' && !/^ldaps?:\/\//.test(f.url)

@@ -233,7 +233,7 @@ class PaygTest(unittest.TestCase):
         bot.process_update(photo_msg(222))
         order = self.db("SELECT * FROM sales_orders "
                         "WHERE kind='panel_wallet'")[0]
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         self.assertEqual(self.wallet(rid)["balance_micro"],
                          60000 * master.MICRO)
@@ -322,7 +322,7 @@ class PaygTest(unittest.TestCase):
         bot.process_update(cb(111, "ds:offer:" + offer_id))
         bot.process_update(photo_msg(111))
         order = self.db("SELECT * FROM sales_orders")[0]
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         user = self.db("SELECT * FROM node_users")[0]
         # Sub details screen.

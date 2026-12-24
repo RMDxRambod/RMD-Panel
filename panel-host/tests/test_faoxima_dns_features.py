@@ -485,13 +485,15 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         # Transfer needs explicit confirmation, then moves once.
         resp = self.client.post_json(
             "/miniapp/api/wallet/transfer?scope=main",
-            {"target_id": "222", "amount": 25000},
+            {"target_id": "222", "amount": 25000,
+             "idempotency_key": "transfer-noconfirm"},
             headers=headers)
         self.assertNotEqual(resp["status"], 200)
         resp = self.client.post_json(
             "/miniapp/api/wallet/transfer?scope=main",
             {"target_id": "222", "amount": 25000,
-             "confirm": True}, headers=headers)
+             "confirm": True,
+             "idempotency_key": "transfer-1"}, headers=headers)
         self.assertEqual(resp["status"], 200, resp["body"])
         conn = self.conn()
         self.assertEqual(
@@ -499,7 +501,8 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         conn.close()
         resp = self.client.post_json(
             "/miniapp/api/ticket?scope=main",
-            {"text": "مشکل DNS", "department": "فنی DNS"},
+            {"text": "مشکل DNS", "department": "فنی DNS",
+             "idempotency_key": "ticket-1"},
             headers=headers)
         self.assertEqual(resp["status"], 200, resp["body"])
         self.assertEqual(

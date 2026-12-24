@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/core/matcher"
@@ -85,6 +86,18 @@ func internalOpErr(err error) error {
 
 func isInternalOp(err error) bool { return errors.Is(err, errInternalOp) }
 
+// gatewayMu serialises every gateway read-modify-write: heartbeat
+// reports, config bumps, join-code consumption, approve/reject/
+// rotate and gateway item edits/deletes. The records are whole-row
+// sealed values, so two unsynchronised writers each save their own
+// stale copy and the later save silently undoes the earlier one —
+// a bump lost to a heartbeat, a rotated credential resurrected, a
+// one-time join code consumed twice, a deleted gateway brought
+// back by an in-flight report. Package-level (like paygMu) so two
+// WebServer values over one DB still serialise. Locked variants
+// below are for callers already holding it.
+var gatewayMu sync.Mutex
+
 func (ws *WebServer) bumpGatewayConfig(gatewayID string, now int64) {
 	_ = ws.bumpGatewayConfigErr(gatewayID, now)
 }
@@ -93,6 +106,12 @@ func (ws *WebServer) bumpGatewayConfig(gatewayID string, now int64) {
 // surfaced, for node actions whose success claim depends on the
 // node actually re-pulling its config.
 func (ws *WebServer) bumpGatewayConfigErr(gatewayID string, now int64) error {
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	return ws.bumpGatewayConfigLocked(gatewayID, now)
+}
+
+func (ws *WebServer) bumpGatewayConfigLocked(gatewayID string, now int64) error {
 	if gatewayID == "" {
 		return nil
 	}
@@ -113,12 +132,52 @@ func (ws *WebServer) bumpAllGatewayConfigs(now int64) {
 }
 
 func (ws *WebServer) bumpAllGatewayConfigsErr(now int64) error {
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	return ws.bumpAllGatewayConfigsLocked(now)
+}
+
+func (ws *WebServer) bumpAllGatewayConfigsLocked(now int64) error {
 	gateways, err := ws.db.ListGateways()
 	if err != nil {
 		return err
 	}
 	var first error
 	for _, g := range gateways {
+		g.ConfigVersion++
+		g.UpdatedAt = now
+		if err := ws.db.SaveGateway(g); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// flushAllGatewayCachesErr advances every gateway's cache-flush
+// sequence (and config version, so the next heartbeat carries the
+// snapshot the sequence rides in). A panel-local flush that never
+// reached external nodes left them serving the answers the
+// operator just asked to drop.
+func (ws *WebServer) flushAllGatewayCachesErr(now int64) error {
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	return ws.flushAllGatewayCachesLocked(now)
+}
+
+func (ws *WebServer) flushAllGatewayCachesLocked(now int64) error {
+	if ws.db == nil {
+		return nil
+	}
+	gateways, err := ws.db.ListGateways()
+	if err != nil {
+		return err
+	}
+	var first error
+	for _, g := range gateways {
+		if isInternalGateway(&g) {
+			continue
+		}
+		g.CacheFlushSeq++
 		g.ConfigVersion++
 		g.UpdatedAt = now
 		if err := ws.db.SaveGateway(g); err != nil && first == nil {
@@ -282,6 +341,21 @@ type gatewayView struct {
 	EngineRunning bool             `json:"engine_running,omitempty"`
 	Stats         map[string]any   `json:"stats,omitempty"`
 	RecentQueries []map[string]any `json:"recent_queries,omitempty"`
+}
+
+// viewGatewayForRole is viewGateway with the operator redaction:
+// an operator may watch node status, but the live query log, node
+// identity material and update directive details stay admin-only.
+func (ws *WebServer) viewGatewayForRole(g *database.Gateway, now int64, role string) gatewayView {
+	v := ws.viewGateway(g, now)
+	if role != roleAdmin {
+		v.RecentQueries = nil
+		v.RecentQueriesJSON = ""
+		v.StatsJSON = ""
+		v.PublicKey, v.KeyFingerprint, v.InstanceID = "", "", ""
+		v.UpdateURL, v.UpdateSHA256, v.ACMEEmail = "", "", ""
+	}
+	return v
 }
 
 func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
@@ -634,7 +708,42 @@ type nodeReport struct {
 	} `json:"transports"`
 }
 
+// recordGatewayReport applies a heartbeat report to the FRESHEST
+// stored gateway row under gatewayMu. Saving the caller's copy
+// (read before the report was parsed) used to overwrite any bump,
+// rotation, approval or flush that landed in between — and to
+// resurrect a gateway deleted in that window. A row that is gone
+// stays gone.
 func (ws *WebServer) recordGatewayReport(g *database.Gateway, rep *nodeReport, now int64) {
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	ws.recordGatewayReportLocked(g, rep, now)
+}
+
+func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeReport, now int64) {
+	if fresh, err := ws.db.GetGateway(g.ID); err == nil && fresh != nil {
+		*g = *fresh
+	} else {
+		log.Printf("[Node] heartbeat report for gateway %s dropped: reload failed: %v", g.ID, err)
+		return
+	}
+	// A finished node update clears its own directive: the node now
+	// runs the target version, or it reports the rolled-back
+	// failure. Leaving the directive in place re-pushed the same
+	// update on every heartbeat — after a rollback that is an
+	// install/rollback loop.
+	if g.UpdateVersion != "" {
+		reported := strings.TrimPrefix(strings.TrimSpace(rep.Version), "v")
+		target := strings.TrimPrefix(strings.TrimSpace(g.UpdateVersion), "v")
+		failed := strings.HasPrefix(rep.UpdateStatus, "failed-rolled-back:") &&
+			strings.Contains(rep.UpdateStatus, g.UpdateVersion)
+		if (reported != "" && reported == target) || failed {
+			g.UpdateVersion, g.UpdateURL, g.UpdateSHA256 = "", "", ""
+			if failed {
+				g.UpdateStatus = rep.UpdateStatus
+			}
+		}
+	}
 	wasOnline := g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
 	defer func() {
 		if !wasOnline && g.Enabled && g.ApprovalStatus == database.GatewayApproved {
@@ -749,13 +858,35 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().Unix()
+	// One-time means one-time under concurrency too: the whole
+	// check-consume-issue sequence serialises on gatewayMu, so two
+	// simultaneous joins with the same code cannot both mint a
+	// provisional credential.
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
 	code, err := ws.db.GetJoinCodeByHash(nodeSecretHash(rep.JoinCode))
-	if err != nil || code.RevokedAt != 0 {
+	if err != nil {
+		if errors.Is(err, database.ErrJoinCodeNotFound) {
+			nodeAPIError(w, http.StatusForbidden, "invalid_join_code")
+		} else {
+			// A store failure is not a bad code: answering 403
+			// would make the node discard a valid code.
+			log.Printf("[Node] join code lookup failed: %v", err)
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		}
+		return
+	}
+	if code.RevokedAt != 0 {
 		nodeAPIError(w, http.StatusForbidden, "invalid_join_code")
 		return
 	}
 	gateway, err := ws.db.GetGateway(code.GatewayID)
 	if err != nil || gateway == nil {
+		if err != nil && !errors.Is(err, database.ErrGatewayNotFound) {
+			log.Printf("[Node] join gateway lookup failed: %v", err)
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
 		nodeAPIError(w, http.StatusForbidden, "invalid_join_code")
 		return
 	}
@@ -771,7 +902,7 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 				credential, status = gateway.PendingCredential, "approved"
 			}
 			if credential != "" {
-				ws.recordGatewayReport(gateway, &rep, now)
+				ws.recordGatewayReportLocked(gateway, &rep, now)
 				fresh, ok := ws.reloadGateway(w, gateway.ID)
 				if !ok {
 					return
@@ -818,6 +949,7 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	gateway.ProvisionalCredentialHash = nodeSecretHash(provisional)
 	gateway.ProvisionalCredential = provisional
 	gateway.PendingCredential = ""
+	gateway.PrevCredentialHash = ""
 	gateway.ApprovalStatus = database.GatewayPendingApproval
 	gateway.JoinRequestedAt = now
 	gateway.ApprovedAt, gateway.RejectedAt = 0, 0
@@ -834,7 +966,7 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
-	ws.recordGatewayReport(gateway, &rep, now)
+	ws.recordGatewayReportLocked(gateway, &rep, now)
 	fresh, ok := ws.reloadGateway(w, gateway.ID)
 	if !ok {
 		return
@@ -866,11 +998,17 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	}
 	var gateway *database.Gateway
 	kind := ""
+	digest := ""
 	if credential != "" {
-		digest := nodeSecretHash(credential)
+		digest = nodeSecretHash(credential)
 		gateways, err := ws.db.ListGateways()
 		if err != nil {
+			// A store failure must not read as a bad credential:
+			// 401 tells the agent its credential is dead and it
+			// blocks the connection; 5xx is retryable.
 			log.Printf("[Node] heartbeat gateway lookup failed: %v", err)
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+			return
 		}
 		for i := range gateways {
 			g := &gateways[i]
@@ -909,18 +1047,34 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	now := time.Now().Unix()
-	approval := gateway.ApprovalStatus
 	ws.recordGatewayReport(gateway, &rep, now)
 	fresh, ok := ws.reloadGateway(w, gateway.ID)
 	if !ok {
 		return
 	}
 	gateway = fresh
+	approval := gateway.ApprovalStatus
 	if approval != database.GatewayApproved {
 		config := ws.gatewayConfig(gateway, now)
 		status := "pending_approval"
 		if approval == database.GatewayRejected {
 			status = "rejected"
+		}
+		if approval == database.GatewayRejected {
+			// One-shot decision delivery: the provisional
+			// credential carried the rejection to the node, and
+			// dies with this response. Leaving it valid let a
+			// rejected node keep authenticating indefinitely.
+			gatewayMu.Lock()
+			if cur, err := ws.db.GetGateway(gateway.ID); err == nil && cur != nil &&
+				cur.ApprovalStatus == database.GatewayRejected {
+				cur.ProvisionalCredentialHash, cur.ProvisionalCredential = "", ""
+				cur.CredentialHash, cur.PrevCredentialHash, cur.PendingCredential = "", "", ""
+				if err := ws.db.SaveGateway(*cur); err != nil {
+					log.Printf("[Node] rejected credential cleanup for gateway %s failed: %v", gateway.ID, err)
+				}
+			}
+			gatewayMu.Unlock()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status": status, "code": status, "gateway_id": gateway.ID,
@@ -939,22 +1093,47 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	credentialCleanupErr := ""
 	switch kind {
 	case "previous", "provisional":
+		// The presented credential must still be the stored
+		// previous/provisional one: a rotation that landed after
+		// the auth lookup must not hand its pending secret to the
+		// holder of an older credential.
+		stillValid := (kind == "previous" && gateway.PrevCredentialHash == digest) ||
+			(kind == "provisional" && gateway.ProvisionalCredentialHash == digest)
+		if !stillValid {
+			nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
+			return
+		}
 		delivered = gateway.PendingCredential
 		if delivered == "" {
 			nodeAPIError(w, http.StatusInternalServerError, "credential_delivery_failed")
 			return
 		}
 	case "final":
+		if gateway.CredentialHash != digest {
+			// Rotated since the auth lookup: this credential is
+			// now the previous one, and the cleanup below would
+			// wipe the new pending credential. Refuse; the next
+			// heartbeat resolves as "previous" and is delivered.
+			nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
+			return
+		}
 		if gateway.ProvisionalCredentialHash != "" || gateway.PrevCredentialHash != "" {
-			gateway.ProvisionalCredentialHash, gateway.ProvisionalCredential = "", ""
-			gateway.PrevCredentialHash, gateway.PendingCredential = "", ""
-			if err := ws.db.SaveGateway(*gateway); err != nil {
-				// The old credential is still valid in the store;
-				// say so in the log and the response instead of
-				// pretending the cleanup landed.
-				log.Printf("[Node] stale credential cleanup for gateway %s failed: %v", gateway.ID, err)
-				credentialCleanupErr = err.Error()
+			gatewayMu.Lock()
+			cur, err := ws.db.GetGateway(gateway.ID)
+			if err == nil && cur != nil && cur.CredentialHash == digest {
+				cur.ProvisionalCredentialHash, cur.ProvisionalCredential = "", ""
+				cur.PrevCredentialHash, cur.PendingCredential = "", ""
+				if err := ws.db.SaveGateway(*cur); err != nil {
+					// The old credential is still valid in the
+					// store; say so in the log and the response
+					// instead of pretending the cleanup landed.
+					log.Printf("[Node] stale credential cleanup for gateway %s failed: %v", gateway.ID, err)
+					credentialCleanupErr = err.Error()
+				} else {
+					*gateway = *cur
+				}
 			}
+			gatewayMu.Unlock()
 		}
 	}
 	// Usage bookkeeping: unknown/foreign tenant ids are ignored,
@@ -976,7 +1155,9 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		node.LastClientCount = int64(t.Clients)
-		node.UsageBytes = int64(t.TrafficUsed)
+		if !stale {
+			node.UsageBytes = int64(t.TrafficUsed)
+		}
 		node.UpdatedAt = now
 		if err := ws.db.SaveLogicalNode(*node); err != nil {
 			log.Printf("[Node] heartbeat usage for node %s was not saved: %v", node.ID, err)
@@ -987,7 +1168,14 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 			changed := false
-			if cu.TrafficUsedBytes > client.TrafficUsedBytes {
+			// A node that has not applied the current config may
+			// be reporting pre-reset cumulative usage: accepting
+			// it resurrects exactly what a manual/cycle reset
+			// (which bumps the version) just zeroed. With no reset
+			// on record the cumulative figure is legitimate even
+			// from a stale node (unrelated config change pending).
+			if !(stale && client.TrafficManualResetAt > 0) &&
+				cu.TrafficUsedBytes > client.TrafficUsedBytes {
 				client.TrafficUsedBytes = cu.TrafficUsedBytes
 				changed = true
 			}
@@ -1007,6 +1195,19 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				}
 			}
 			if changed {
+				// Merge onto the freshest row: a panel edit or
+				// reset that landed since the read above must
+				// not be overwritten by this stale copy. A newer
+				// reset stamp also voids the usage figure.
+				if freshClient, err := ws.db.GetClientRaw(cu.ID); err == nil && freshClient != nil {
+					if freshClient.TrafficManualResetAt > client.TrafficManualResetAt {
+						freshClient.AllowedIPs = client.AllowedIPs
+					} else {
+						freshClient.TrafficUsedBytes = client.TrafficUsedBytes
+						freshClient.AllowedIPs = client.AllowedIPs
+					}
+					client = freshClient
+				}
 				if err := ws.db.SaveClient(*client); err != nil {
 					log.Printf("[Node] heartbeat client %s update was not saved: %v", client.ID, err)
 				}
@@ -1017,10 +1218,15 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	// restored from an older backup) rebases the panel version past
 	// it, or the agent would ignore every snapshot as stale.
 	if rep.ConfigVersion > gateway.ConfigVersion {
-		gateway.ConfigVersion = rep.ConfigVersion + 1
-		if err := ws.db.SaveGateway(*gateway); err != nil {
-			log.Printf("[Node] config-version rebase for gateway %s was not saved: %v", gateway.ID, err)
+		gatewayMu.Lock()
+		if cur, err := ws.db.GetGateway(gateway.ID); err == nil && cur != nil &&
+			rep.ConfigVersion > cur.ConfigVersion {
+			cur.ConfigVersion = rep.ConfigVersion + 1
+			if err := ws.db.SaveGateway(*cur); err != nil {
+				log.Printf("[Node] config-version rebase for gateway %s was not saved: %v", gateway.ID, err)
+			}
 		}
+		gatewayMu.Unlock()
 	}
 	fresh, ok = ws.reloadGateway(w, gateway.ID)
 	if !ok {
@@ -1046,7 +1252,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	if gateway.UpdateVersion != "" && gateway.UpdateURL != "" && gateway.UpdateSHA256 != "" {
 		body["update"] = map[string]any{
 			"version": gateway.UpdateVersion, "url": gateway.UpdateURL,
-			"sha256": gateway.UpdateSHA256,
+			"sha256": gateway.UpdateSHA256, "issued_at": gateway.UpdateIssuedAt,
 		}
 	}
 	if credentialCleanupErr != "" {
@@ -1131,6 +1337,17 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 	if g == nil {
 		return nil, internalOpErr(fmt.Errorf("gateway not found"))
 	}
+	// Serialise against heartbeat/join/bump and re-read: the
+	// caller's copy may predate a rotation or approval, and acting
+	// on it (double approve, double rotate) must be decided on the
+	// stored state, not the stale one.
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	if fresh, err := ws.db.GetGateway(g.ID); err == nil && fresh != nil {
+		*g = *fresh
+	} else if !isInternalGateway(g) {
+		return nil, internalOpErr(fmt.Errorf("gateway reload failed: %v", err))
+	}
 	if isInternalGateway(g) {
 		switch action {
 		case "enable", "disable":
@@ -1209,19 +1426,24 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		if g.ApprovalStatus != database.GatewayPendingApproval {
 			return nil, fmt.Errorf("این سرور نود در انتظار تأیید نیست")
 		}
+		// Default node FIRST, approval second, in one final save
+		// (with the config bump folded in). The old order persisted
+		// "approved" and then failed on node creation: the gateway
+		// was approved with no node, and a retry approve was
+		// refused as "not pending" — half-approved forever. Now a
+		// failure before the final save leaves it pending and
+		// retryable, and a failure of the final save does too.
+		if err := ws.ensureDefaultLogicalNode(g, now); err != nil {
+			return nil, internalOpErr(err)
+		}
 		final := newNodeSecret("rmd_node_", 32)
 		g.ApprovalStatus = database.GatewayApproved
 		g.ApprovedAt, g.RejectedAt = now, 0
 		g.CredentialHash = nodeSecretHash(final)
+		g.PrevCredentialHash = ""
 		g.PendingCredential = final
-		if err := save(); err != nil {
+		if err := saveBump(); err != nil {
 			return nil, err
-		}
-		if err := ws.ensureDefaultLogicalNode(g, now); err != nil {
-			return nil, internalOpErr(err)
-		}
-		if err := ws.bumpGatewayConfigErr(g.ID, now); err != nil {
-			return nil, internalOpErr(err)
 		}
 	case "reject":
 		if g.ApprovalStatus != database.GatewayPendingApproval {
@@ -1229,13 +1451,23 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		}
 		g.ApprovalStatus = database.GatewayRejected
 		g.RejectedAt = now
+		// Final/previous credentials die at reject time. The
+		// provisional hash survives only to deliver the rejection
+		// on the node's next heartbeat, which clears it (one-shot).
 		g.PendingCredential, g.ProvisionalCredential = "", ""
+		g.CredentialHash, g.PrevCredentialHash = "", ""
 		if err := saveBump(); err != nil {
 			return nil, err
 		}
 	case "rotate-credential":
 		if g.ApprovalStatus != database.GatewayApproved || g.CredentialHash == "" {
 			return nil, fmt.Errorf("فقط کلید اتصال سرور نود تأییدشده قابل چرخش است")
+		}
+		if g.PendingCredential != "" {
+			// A rotation is already in flight: rotating again
+			// would replace PrevCredentialHash and strand the
+			// node on a credential the panel no longer accepts.
+			return nil, fmt.Errorf("چرخش قبلی کلید هنوز به نود تحویل نشده است؛ اول صبر کنید نود وصل شود")
 		}
 		next := newNodeSecret("rmd_node_", 32)
 		g.PrevCredentialHash = g.CredentialHash
@@ -1274,6 +1506,10 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 			}
 		}
 		g.UpdateVersion, g.UpdateURL, g.UpdateSHA256, g.UpdateStatus = version, url, sha, ""
+		g.UpdateIssuedAt = 0
+		if version != "" {
+			g.UpdateIssuedAt = now
+		}
 		if err := save(); err != nil {
 			return nil, err
 		}
@@ -1355,6 +1591,15 @@ func writeOpError(w http.ResponseWriter, err error) {
 // Admin routes: /api/nodes/gateways[/<id>[/action]], /api/nodes/logical[/<id>]
 // Exact arity: /gateways/<id>/garbage is a 404, never a delete.
 func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
+	// Admin: everything. Operator: read-only list/item (redacted
+	// view). Viewer/reseller: nothing — node topology and status
+	// are operations data, not a read-only dashboard extra.
+	role := ws.sessionIdentity(r).Role
+	readOnly := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if role != roleAdmin && !(role == roleOperator && readOnly) {
+		httpx.WriteJSONError(w, http.StatusForbidden, "فقط مدیر مستر به این بخش دسترسی دارد")
+		return
+	}
 	now := time.Now().Unix()
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/nodes"), "/")
 	parts := []string{}
@@ -1370,7 +1615,7 @@ func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 				sortGatewaysInternalFirst(gateways)
 				views := make([]gatewayView, 0, len(gateways))
 				for i := range gateways {
-					views = append(views, ws.viewGateway(&gateways[i], now))
+					views = append(views, ws.viewGatewayForRole(&gateways[i], now, role))
 				}
 				writeJSON(w, http.StatusOK, map[string]any{"gateways": views})
 			case http.MethodPost:
@@ -1423,6 +1668,26 @@ func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 // verdict from the caller (…/gateways/<id>/action), so a gateway
 // whose id happens to end in "action" is still just an item.
 func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g *database.Gateway, now int64, isAction bool) {
+	if !isAction && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// Mutations serialise with heartbeat/join/actions and act
+		// on the stored row, not the caller's possibly stale copy
+		// (a PUT must not resurrect a rotated credential, a DELETE
+		// must not race a heartbeat save back into existence).
+		gatewayMu.Lock()
+		defer gatewayMu.Unlock()
+		if fresh, err := ws.db.GetGateway(g.ID); err == nil && fresh != nil {
+			// Ownership may have changed since the caller's read;
+			// the reseller route authorised against the old row.
+			if fresh.OwnerResellerID != g.OwnerResellerID {
+				httpx.WriteJSONError(w, http.StatusNotFound, "سرور نود پیدا نشد")
+				return
+			}
+			*g = *fresh
+		} else if !isInternalGateway(g) {
+			httpx.WriteJSONError(w, http.StatusNotFound, "سرور نود پیدا نشد")
+			return
+		}
+	}
 	if isAction {
 		if r.Method != http.MethodPost {
 			httpx.WriteMethodNotAllowed(w, "POST")
@@ -1444,7 +1709,7 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		writeJSON(w, http.StatusOK, ws.viewGateway(g, now))
+		writeJSON(w, http.StatusOK, ws.viewGatewayForRole(g, now, ws.sessionIdentity(r).Role))
 	case http.MethodPut, http.MethodPost:
 		var in gatewayInput
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {

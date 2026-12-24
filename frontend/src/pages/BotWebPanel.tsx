@@ -23,7 +23,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router'
-import { ADMIN_BASE, api, getToken, post, request } from '../api/client'
+import { ADMIN_BASE, api, downloadBlob, getToken, post, request, throwIf401 } from '../api/client'
 import { PageHeader } from '../components/ui'
 import { errText } from '../lib/panel'
 import { SALES_TREE, salesHref } from '../lib/salesTree'
@@ -139,8 +139,12 @@ export default function BotWebPanel() {
     },
     onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
   })
-  const doAct = (action: string, data?: unknown, onOk?: () => void) =>
+  const doAct = (action: string, data?: unknown, onOk?: () => void) => {
+    // One action at a time across the whole page: a double click on
+    // approve/charge/broadcast must not submit twice.
+    if (act.isPending) return
     act.mutate({ action, data }, onOk ? { onSuccess: onOk } : undefined)
+  }
   const actAsync = (action: string, data?: unknown) => act.mutateAsync({ action, data })
   const saveShop = () => doAct('save_shop', shop)
 
@@ -183,7 +187,7 @@ interface Ctx {
 function SaveBar({ ctx }: { ctx: Ctx }) {
   return (
     <div>
-      <Button type="primary" loading={ctx.busy} onClick={ctx.saveShop}>
+      <Button type="primary" loading={ctx.busy} disabled={ctx.busy} onClick={ctx.saveShop}>
         {ctx.L('Save', 'ذخیره')}
       </Button>
     </div>
@@ -379,16 +383,12 @@ function Stats({ ctx }: { ctx: Ctx }) {
                 const res = await fetch(api('/api/sales-panel/export.csv'), {
                   headers: { Authorization: `Bearer ${getToken()}` },
                 })
+                throwIf401(res)
                 if (!res.ok) {
                   const body = await res.json().catch(() => null)
                   throw new Error(body?.error ?? res.statusText)
                 }
-                const blob = await res.blob()
-                const a = document.createElement('a')
-                a.href = URL.createObjectURL(blob)
-                a.download = 'rmd-sales-orders.csv'
-                a.click()
-                URL.revokeObjectURL(a.href)
+                downloadBlob(await res.blob(), 'rmd-sales-orders.csv')
               } catch (e) {
                 void message.error(errText(e, L('CSV download failed', 'دانلود CSV انجام نشد')))
               } finally {
@@ -449,17 +449,17 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
             render: (_: any, o: any) =>
               ['pending', 'awaiting_payment', 'provisioning'].includes(o.status) ? (
                 <Space>
-                  <Button size="small" type="primary" onClick={() => ctx.doAct('order_decide', { id: o.id, action: 'approve' })}>
+                  <Button size="small" type="primary" loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('order_decide', { id: o.id, action: 'approve' })}>
                     {L('Approve', 'تأیید')}
                   </Button>
                   <Popconfirm
                     title={L('Reject this order?', 'این سفارش رد شود؟')}
                     okText={L('Reject', 'رد')}
-                    okButtonProps={{ danger: true }}
+                    okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
                     cancelText={L('Cancel', 'انصراف')}
                     onConfirm={() => ctx.doAct('order_decide', { id: o.id, action: 'reject', reason: 'other' })}
                   >
-                    <Button size="small" danger>
+                    <Button size="small" danger loading={ctx.busy} disabled={ctx.busy}>
                       {L('Reject', 'رد')}
                     </Button>
                   </Popconfirm>
@@ -492,11 +492,11 @@ function Users({ ctx }: { ctx: Ctx }) {
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <Card>
         <Space wrap>
-          <Input.Search value={q} onChange={(e) => setQ(e.target.value)} placeholder={L('Telegram ID / username', 'آیدی عددی / نام کاربری')} style={{ width: 260 }} />
+          <Input.Search value={q} onChange={(e) => setQ(e.target.value)} placeholder={L('Telegram ID / username', 'آیدی عددی / نام کاربری')} style={{ width: '100%', maxWidth: 260 }} />
           <Select
             value={filter}
             onChange={setFilter}
-            style={{ width: 200 }}
+            style={{ width: '100%', maxWidth: 200 }}
             options={[
               { value: 'all', label: L('All', 'همه') },
               { value: 'balance', label: L('With balance', 'دارای موجودی') },
@@ -592,12 +592,16 @@ function Users({ ctx }: { ctx: Ctx }) {
             <InputNumber value={bulk.days} min={0} onChange={(v) => setBulk({ ...bulk, days: v ?? 0 })} />
           </Field>
           <Popconfirm
-            title={L('Apply to all bot users?', 'روی همهٔ کاربران ربات اعمال شود؟')}
+            title={L(
+              `Apply to all bot users? Charge ${bulk.amount} Toman and extend ${bulk.days} days per user.`,
+              `روی همهٔ کاربران ربات اعمال شود؟ شارژ ${bulk.amount} تومان و تمدید ${bulk.days} روز برای هر کاربر.`,
+            )}
             okText={L('Apply', 'اعمال')}
             cancelText={L('Cancel', 'انصراف')}
-            onConfirm={() => ctx.doAct('bulk_users', { ...bulk, confirm: true })}
+            okButtonProps={{ loading: ctx.busy, disabled: ctx.busy || (bulk.amount <= 0 && bulk.days <= 0) }}
+            onConfirm={() => { if (bulk.amount > 0 || bulk.days > 0) ctx.doAct('bulk_users', { ...bulk, confirm: true }) }}
           >
-            <Button type="primary" loading={ctx.busy}>
+            <Button type="primary" loading={ctx.busy} disabled={ctx.busy || (bulk.amount <= 0 && bulk.days <= 0)}>
               {L('Apply bulk', 'اعمال همگانی')}
             </Button>
           </Popconfirm>
@@ -756,7 +760,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
                 <Tag>{s.audience}</Tag>
                 <span>{s.sent_at ? `${L('Sent', 'ارسال شد')} · ${s.sent_count}` : date(s.send_at)}</span>
                 {!s.sent_at && (
-                  <Button size="small" danger onClick={() => ctx.doAct('broadcast_cancel', { id: s.id })}>
+                  <Button size="small" danger loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('broadcast_cancel', { id: s.id })}>
                     {L('Cancel', 'لغو')}
                   </Button>
                 )}
@@ -876,12 +880,13 @@ function Plans({ ctx }: { ctx: Ctx }) {
             <span>{L('Enabled plans only', 'فقط پلن‌های فعال')}</span>
           </Space>
           <Popconfirm
-            title={L('Apply to plan prices?', 'روی قیمت پلن‌ها اعمال شود؟')}
+            title={L(`Apply ${percent}% to plan prices?`, `تغییر ${percent}٪ روی قیمت پلن‌ها اعمال شود؟`)}
             okText={L('Apply', 'اعمال')}
             cancelText={L('Cancel', 'انصراف')}
-            onConfirm={() => ctx.doAct('bulk_price', { percent, enabled_only: enabledOnly })}
+            okButtonProps={{ loading: ctx.busy, disabled: ctx.busy || percent === 0 }}
+            onConfirm={() => { if (percent !== 0) ctx.doAct('bulk_price', { percent, enabled_only: enabledOnly }) }}
           >
-            <Button type="primary">{L('Apply', 'اعمال')}</Button>
+            <Button type="primary" loading={ctx.busy} disabled={ctx.busy || percent === 0}>{L('Apply', 'اعمال')}</Button>
           </Popconfirm>
         </Space>
       </Card>
@@ -945,6 +950,7 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
 
 function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
   const { L, fa } = ctx
+  const { message } = App.useApp()
   const [enabled, setEnabled] = useState(gw.enabled)
   const [fields, setFields] = useState<Record<string, string>>({})
   useEffect(() => setEnabled(gw.enabled), [gw.enabled])
@@ -976,7 +982,7 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
                   okText={L('Clear', 'پاک‌کردن')}
                   cancelText={L('Cancel', 'انصراف')}
                   okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
-                  onConfirm={() => { if (!ctx.busy) ctx.doAct('save_gateway', { id: gw.id, enabled, fields: {}, clear: [f.name] }, () => setFields({})) }}
+                  onConfirm={() => { if (!ctx.busy) ctx.doAct('save_gateway', { id: gw.id, enabled: gw.enabled, fields: {}, clear: [f.name] }, () => setFields({})) }}
                 >
                   <Button danger disabled={ctx.busy}>{L('Clear', 'پاک‌کردن')}</Button>
                 </Popconfirm>
@@ -1015,13 +1021,24 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
           <Button
             size="small"
             loading={ctx.busy}
-            disabled={!gw.enabled || !gw.configured}
+            disabled={!gw.enabled || !gw.configured || ctx.busy}
             onClick={async () => {
-              // Real result (link/note/no-link) is toasted centrally;
-              // here we only open the created test link.
+              // Open the tab synchronously inside the click: opening
+              // after the await is popup-blocked by the browser.
+              const win = window.open('', '_blank')
+              if (win) win.opener = null
               const r = await ctx.actAsync('gateway_test', { id: gw.id }).catch(() => null)
               const url = r?.result?.pay_url
-              if (url) window.open(url, '_blank', 'noopener')
+              if (url && win) {
+                win.location.href = url
+              } else {
+                win?.close()
+                if (url) {
+                  void message.warning(
+                    L(`Popup blocked. Open the test link manually: ${url}`, `پاپ‌آپ مسدود شد. لینک تست را دستی باز کنید: ${url}`),
+                  )
+                }
+              }
             }}
           >
             {L('Test gateway (1,000 Toman link)', 'تست درگاه (لینک ۱٬۰۰۰ تومانی)')}
@@ -1115,7 +1132,7 @@ function Wallet({ ctx }: { ctx: Ctx }) {
                 aria-label={L('Wallet enabled', 'کیف پول فعال')}
               />
               <span>{L('Wallet enabled', 'کیف پول فعال')}</span>
-              <Button size="small" type="primary" onClick={ctx.saveShop}>
+              <Button size="small" type="primary" loading={ctx.busy} disabled={ctx.busy} onClick={ctx.saveShop}>
                 {L('Save', 'ذخیره')}
               </Button>
             </Space>
@@ -1123,10 +1140,10 @@ function Wallet({ ctx }: { ctx: Ctx }) {
         </Row>
         <Space wrap align="end" style={{ marginTop: 16 }}>
           <Field label={L('Telegram user ID', 'آیدی عددی کاربر')}>
-            <InputNumber value={userId} onChange={setUserId} style={{ width: 200 }} />
+            <InputNumber value={userId} onChange={setUserId} style={{ width: '100%', maxWidth: 200 }} />
           </Field>
           <Field label={L('Delta (Toman, +/-)', 'مبلغ تغییر (تومان، +/-)')}>
-            <InputNumber value={delta} onChange={(v) => setDelta(v ?? 0)} style={{ width: 200 }} />
+            <InputNumber value={delta} onChange={(v) => setDelta(v ?? 0)} style={{ width: '100%', maxWidth: 200 }} />
           </Field>
           <Popconfirm
             title={L(
@@ -1241,7 +1258,7 @@ function Discount({ ctx }: { ctx: Ctx }) {
               title: '',
               render: (_: any, c: any) => (
                 <Space>
-                  <Button size="small" onClick={() => ctx.doAct('coupon_save', { ...c, enabled: !c.enabled })}>
+                  <Button size="small" loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('coupon_save', { ...c, enabled: !c.enabled })}>
                     {c.enabled ? L('Disable', 'غیرفعال') : L('Enable', 'فعال')}
                   </Button>
                   <Popconfirm
@@ -1324,7 +1341,18 @@ function Join({ ctx }: { ctx: Ctx }) {
             >
               {L('Add channel', 'افزودن کانال')}
             </Button>
-            <Button loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('join_test')}>{L('Test channels', 'تست کانال‌ها')}</Button>
+            <Button
+              loading={ctx.busy}
+              disabled={ctx.busy || draft.chat.trim() !== '' || JSON.stringify(channels) !== JSON.stringify(ctx.d.shop?.join_channels ?? [])}
+              title={
+                draft.chat.trim() !== '' || JSON.stringify(channels) !== JSON.stringify(ctx.d.shop?.join_channels ?? [])
+                  ? L('Save the channels first — the test checks the saved list', 'اول کانال‌ها را ذخیره کنید؛ تست فهرست ذخیره‌شده را بررسی می‌کند')
+                  : undefined
+              }
+              onClick={() => ctx.doAct('join_test')}
+            >
+              {L('Test channels', 'تست کانال‌ها')}
+            </Button>
             <SaveBar ctx={ctx} />
           </Space>
           {fa && <Typography.Text type="secondary">بعد از افزودن، «ذخیره» را بزنید تا در ربات اعمال شود.</Typography.Text>}
@@ -1510,12 +1538,7 @@ function Tools({ ctx }: { ctx: Ctx }) {
                 setBackupBusy(true)
                 try {
                   const res = await post<{ result: any }>('/api/sales-panel', { action: 'backup_export' })
-                  const blob = new Blob([JSON.stringify(res.result, null, 2)], { type: 'application/json' })
-                  const a = document.createElement('a')
-                  a.href = URL.createObjectURL(blob)
-                  a.download = 'rmd-sales-backup.json'
-                  a.click()
-                  URL.revokeObjectURL(a.href)
+                  downloadBlob(new Blob([JSON.stringify(res.result, null, 2)], { type: 'application/json' }), 'rmd-sales-backup.json')
                 } catch (e) {
                   void message.error(errText(e, L('Backup download failed', 'دانلود بکاپ انجام نشد')))
                 } finally {
@@ -1543,6 +1566,7 @@ function Tools({ ctx }: { ctx: Ctx }) {
               title={L('Restore settings from this file?', 'تنظیمات از این فایل بازگردانده شود؟')}
               okText={L('Restore', 'بازگردانی')}
               cancelText={L('Cancel', 'انصراف')}
+              okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
               onConfirm={() => {
                 try {
                   ctx.doAct('backup_restore', { ...JSON.parse(restoreText), confirm: true })
@@ -1551,7 +1575,7 @@ function Tools({ ctx }: { ctx: Ctx }) {
                 }
               }}
             >
-              <Button danger disabled={!restoreText}>
+              <Button danger loading={ctx.busy} disabled={!restoreText || ctx.busy}>
                 {L('Restore', 'بازگردانی')}
               </Button>
             </Popconfirm>
@@ -1668,7 +1692,7 @@ const PROFILE_ITEMS: Array<[string, string, string]> = [
   ['transactions', 'Transactions', 'تراکنش‌ها'],
 ]
 
-function LayoutPage({ ctx, kind }: { ctx: Ctx; kind: 'menu' | 'profile' }) {
+function LayoutPage({ ctx, kind, hideSave }: { ctx: Ctx; kind: 'menu' | 'profile'; hideSave?: boolean }) {
   const { L, fa } = ctx
   const items = kind === 'menu' ? MENU_ITEMS : PROFILE_ITEMS
   const layoutKey = kind === 'menu' ? 'menu_layout' : 'profile_layout'
@@ -1749,7 +1773,7 @@ function LayoutPage({ ctx, kind }: { ctx: Ctx; kind: 'menu' | 'profile' }) {
             ))}
           </div>
         </div>
-        <SaveBar ctx={ctx} />
+        {!hideSave && <SaveBar ctx={ctx} />}
       </Space>
     </Card>
   )
@@ -1762,14 +1786,14 @@ function CustomMenu({ ctx }: { ctx: Ctx }) {
     ctx.set({ custom_buttons: buttons.map((b, j) => (j === i ? { ...b, ...patch } : b)) })
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-      <LayoutPage ctx={ctx} kind="menu" />
+      <LayoutPage ctx={ctx} kind="menu" hideSave />
       <Card title={L('Custom buttons', 'دکمه‌های سفارشی')}>
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
           {buttons.map((b, i) => (
             <Space key={i} wrap>
-              <Input value={b.label} onChange={(e) => update(i, { label: e.target.value })} placeholder={L('Label', 'برچسب')} style={{ width: 200 }} />
-              <Input dir="ltr" value={b.url ?? ''} onChange={(e) => update(i, { url: e.target.value })} placeholder="https://…" style={{ width: 240 }} />
-              <Input value={b.text ?? ''} onChange={(e) => update(i, { text: e.target.value })} placeholder={L('Or reply text', 'یا متن پاسخ')} style={{ width: 240 }} />
+              <Input value={b.label} onChange={(e) => update(i, { label: e.target.value })} placeholder={L('Label', 'برچسب')} style={{ width: '100%', maxWidth: 200 }} />
+              <Input dir="ltr" value={b.url ?? ''} onChange={(e) => update(i, { url: e.target.value })} placeholder="https://…" style={{ width: '100%', maxWidth: 240 }} />
+              <Input value={b.text ?? ''} onChange={(e) => update(i, { text: e.target.value })} placeholder={L('Or reply text', 'یا متن پاسخ')} style={{ width: '100%', maxWidth: 240 }} />
               <Switch checked={b.enabled !== false} onChange={(v) => update(i, { enabled: v })} />
               <Button danger size="small" onClick={() => ctx.set({ custom_buttons: buttons.filter((_, j) => j !== i) })}>
                 {L('Delete', 'حذف')}
@@ -1805,7 +1829,7 @@ function Colors({ ctx }: { ctx: Ctx }) {
           <Select
             value={ctx.shop.button_style ?? ''}
             onChange={(v) => ctx.set({ button_style: v })}
-            style={{ width: 240 }}
+            style={{ width: '100%', maxWidth: 240 }}
             options={STYLE_OPTIONS(L)}
           />
         </Field>

@@ -431,6 +431,9 @@ func (ws *WebServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		"primary":             identity.Primary,
 		"password_weak":       needsAttention,
 		"is_default_password": needsAttention,
+		// The dashboard's 2FA prompts key off this; without it the
+		// UI could not tell an enrolled admin from a fresh one.
+		"totp_enabled": ws.authSettings.TOTPEnabledNow(),
 	})
 }
 

@@ -203,23 +203,33 @@
   // their usage was shown a stale figure by the very action meant to refresh it.
   function runRegister(btn) {
     var url = btn.getAttribute('data-reg');
-    if (!url || btn.getAttribute('aria-busy') === 'true') return;
+    if (!url || btn.getAttribute('aria-busy') === 'true' || btn.disabled) return;
     var secretEl = document.getElementById('register-secret');
     var secret = secretEl ? secretEl.value.trim() : '';
     if (!secret) {
       showToast(msg('register-fail'), 'is-bad');
+      if (secretEl) secretEl.focus();
       return;
     }
     btn.setAttribute('aria-busy', 'true');
+    btn.disabled = true;
+    if (secretEl) secretEl.disabled = true;
 
     // The one write the portal offers: the out-of-band secret is what stands
     // between a leaked link and the subscription's binding (Mantis C-03).
     // Without an explicit ip field the server binds the address it sees this
     // request from — the 1-click flow.
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var abortTimer = ctrl
+      ? setTimeout(function () {
+          ctrl.abort();
+        }, 15000)
+      : null;
     fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       credentials: 'same-origin',
+      signal: ctrl ? ctrl.signal : undefined,
       body: JSON.stringify({ secret: secret })
     })
       .then(function (res) {
@@ -257,8 +267,20 @@
           return;
         }
         var ip = document.getElementById('detected-ip');
-        if (ip && r.data.detected_ip) ip.textContent = r.data.detected_ip;
-        if (ip && r.data.bound_ip) ip.textContent = r.data.bound_ip;
+        // The label says "detected IP": show the detected address,
+        // not the bound one overwriting it.
+        if (ip && (r.data.detected_ip || r.data.bound_ip)) ip.textContent = r.data.detected_ip || r.data.bound_ip;
+        // Refresh the countdown from the returned record so a
+        // renewal that landed with the registration shows at once.
+        var exp = r.data.client && r.data.client.expires_at;
+        var host = document.querySelector('[data-expires]');
+        if (host && exp) {
+          var unix = Math.floor(Date.parse(exp) / 1000);
+          if (unix > 0) {
+            host.setAttribute('data-expires', String(unix));
+            tickCountdown();
+          }
+        }
         renderQuota(
           Number(r.data.traffic_used_bytes) || 0,
           Number(r.data.traffic_limit_gb) || 0,
@@ -271,9 +293,21 @@
         showToast(msg('register-fail'), 'is-bad');
       })
       .then(function () {
+        if (abortTimer) clearTimeout(abortTimer);
         btn.removeAttribute('aria-busy');
+        btn.disabled = false;
+        if (secretEl) secretEl.disabled = false;
       });
   }
+
+  // Enter in the secret field registers, like pressing the button.
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter') return;
+    if (!e.target || e.target.id !== 'register-secret') return;
+    e.preventDefault();
+    var btn = document.getElementById('register-btn');
+    if (btn) runRegister(btn);
+  });
 
   /* --- Boot ------------------------------------------------------------------ */
 
@@ -283,7 +317,13 @@
   // minute, so a second-by-second timer would wake the phone sixty times to write
   // the same three numbers.
   tickCountdown();
-  setInterval(tickCountdown, 30000);
+  // Tick on the minute boundary (the smallest unit shown), then
+  // every 30s, so the minute flips when it should instead of up to
+  // half a minute late.
+  setTimeout(function () {
+    tickCountdown();
+    setInterval(tickCountdown, 30000);
+  }, 60000 - (Date.now() % 60000) + 250);
 
   // A phone suspends timers while the tab is in the background; the countdown is
   // stale the moment the subscriber comes back to it.

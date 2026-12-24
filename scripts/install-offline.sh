@@ -571,7 +571,9 @@ EOF
 chmod 644 /etc/systemd/system/whiteprivatedns.service
 
 systemctl daemon-reload
-systemctl enable whiteprivatedns >/dev/null 2>&1
+if ! systemctl enable whiteprivatedns >/dev/null 2>&1; then
+    echo "WARNING: systemctl enable whiteprivatedns failed; the service may run now but will NOT start after reboot. Run manually: systemctl enable whiteprivatedns" >&2
+fi
 systemctl restart whiteprivatedns
 
 sleep 2

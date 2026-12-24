@@ -27,7 +27,7 @@ class BotDebugTest(DnsSalesTest):
         bot.process_update(photo_msg(user_id))
         order = self.db(
             "SELECT * FROM sales_orders WHERE status='pending'")[0]
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         return order
 

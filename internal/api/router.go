@@ -56,6 +56,20 @@ type API struct {
 	// external gateway exists there.
 	gatewayBump    func(nodeID string) error
 	gatewayBumpAll func() error
+	// gatewayFlushAll advances every external gateway's
+	// cache-flush sequence (panel-local flush alone never reached
+	// the nodes' own caches).
+	gatewayFlushAll func() error
+}
+
+// SetCacheFlushHook attaches the external-gateway cache flusher.
+func (a *API) SetCacheFlushHook(fn func() error) { a.gatewayFlushAll = fn }
+
+func (a *API) flushGatewayCaches() error {
+	if a.gatewayFlushAll == nil {
+		return nil
+	}
+	return a.gatewayFlushAll()
 }
 
 // SetGatewayBumpers attaches the external-gateway config bumpers:
@@ -203,6 +217,7 @@ func (a *API) securityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				authorized = true
 				rateID, rateLimit = key.ID, key.RatePerMin
 				r = r.WithContext(context.WithValue(r.Context(), apiKeyIDContextKey{}, key.ID))
+				r = r.WithContext(context.WithValue(r.Context(), apiScopesContextKey{}, key.Scopes))
 				// last_used_at is best-effort and throttled to once a
 				// minute per key so reads do not rewrite the record.
 				if time.Now().Unix()-key.LastUsedAt > 60 {
@@ -226,10 +241,19 @@ func (a *API) securityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 					return
 				}
 				r = r.WithContext(context.WithValue(r.Context(), apiRoleContextKey{}, id.Role))
+				// Sessions draw from a rate budget too: a hijacked
+				// or runaway session must not be unlimited while
+				// keys are capped.
+				rateID, rateLimit = "session:"+id.Username, publicapi.MasterRatePerMin
 				authorized = true
 			}
 		}
 		if !authorized {
+			if !publicapi.NoteAuthFailure(peerIP) {
+				w.Header().Set("Retry-After", "60")
+				writeAPIError(w, r, http.StatusTooManyRequests, "rate_limited", "Too many failed authentication attempts")
+				return
+			}
 			httpx.WriteJSONError(w, http.StatusUnauthorized, "Unauthorized: Invalid or missing API Key")
 			return
 		}
@@ -706,6 +730,10 @@ func (a *API) handleFlushCache(w http.ResponseWriter, r *http.Request) {
 	if a.cache != nil {
 		a.cache.Flush()
 	}
+	if err := a.flushGatewayCaches(); err != nil {
+		httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"flushed": true})
 }
 
@@ -713,15 +741,26 @@ func (a *API) handleAPIKey(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
+		// The master key is shown exactly once, at rotation
+		// (POST). A GET that echoes it turns any read of this
+		// endpoint into full credential disclosure.
 		key := a.settings.GetAPIKey()
 		bind := a.settings.GetAPIBind()
+		masked := ""
+		if len(key) > 8 {
+			masked = key[:8] + "…"
+		} else if key != "" {
+			masked = "…"
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"success":  true,
-			"api_key":  key,
-			"api_bind": bind,
-			"data": map[string]string{
-				"api_key":  key,
-				"api_bind": bind,
+			"success":     true,
+			"api_key_set": key != "",
+			"api_key":     masked,
+			"api_bind":    bind,
+			"data": map[string]any{
+				"api_key_set": key != "",
+				"api_key":     masked,
+				"api_bind":    bind,
 			},
 		})
 	case http.MethodPost:
@@ -1103,14 +1142,14 @@ func requestRole(r *http.Request) string {
 // viewer session; every other caller (admin, operator, master key)
 // keeps the full record.
 func redactViewForRole(r *http.Request, view service.ClientView) service.ClientView {
-	if requestRole(r) == "viewer" {
+	if requestRole(r) == "viewer" || scopedReadOnly(r, publicapi.ScopeClientsWrite) {
 		return view.RedactedForViewer()
 	}
 	return view
 }
 
 func redactViewsForRole(r *http.Request, views []service.ClientView) []service.ClientView {
-	if requestRole(r) != "viewer" {
+	if requestRole(r) != "viewer" && !scopedReadOnly(r, publicapi.ScopeClientsWrite) {
 		return views
 	}
 	out := make([]service.ClientView, len(views))
@@ -1158,6 +1197,30 @@ func apiRoleAllowed(role, method, path string) bool {
 // --- scoped keys, rate limit, opt-in envelope (1.0.36) ---------------------
 
 type apiKeyIDContextKey struct{}
+
+type apiScopesContextKey struct{}
+
+// requestScopes is the scoped key's scopes, or nil for the master
+// key / a dashboard session (both full-access identities).
+func requestScopes(r *http.Request) []string {
+	if r == nil {
+		return nil
+	}
+	scopes, _ := r.Context().Value(apiScopesContextKey{}).([]string)
+	return scopes
+}
+
+// scopedReadOnly reports a scoped key without the write scope for
+// the resource: it may read, but credential/secret fields are
+// redacted — a read-only integration key must not become a
+// credential dump.
+func scopedReadOnly(r *http.Request, writeScope string) bool {
+	scopes := requestScopes(r)
+	if scopes == nil {
+		return false
+	}
+	return !publicapi.HasScope(scopes, writeScope)
+}
 
 // writeAPIError answers in the public-API error envelope. Used for
 // the new failure modes (scope, rate limit); legacy errors keep

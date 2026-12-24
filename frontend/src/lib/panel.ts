@@ -11,6 +11,7 @@ export const useConfig = () =>
 // Clipboard API needs a secure context; the panel is often served over plain
 // http on a raw IP, so fall back to a hidden textarea.
 export async function copyText(text: string): Promise<boolean> {
+  if (!text) return false
   try {
     await navigator.clipboard.writeText(text)
     return true
@@ -73,17 +74,25 @@ export const useRole = () => {
 export function useSeedOnStoredChange(
   stored: Record<string, unknown>,
   apply: (key: string, value: never) => void,
+  // Current local value per key: when it differs from the last seed the
+  // admin has unsaved typing there, and a stored change (another save,
+  // another tab) must not wipe it. The baseline still advances so the
+  // next stored change is compared against the newest stored value.
+  current?: (key: string) => unknown,
 ) {
   const seeded = useRef<Record<string, unknown>>({})
   const applyRef = useRef(apply)
   applyRef.current = apply
+  const currentRef = useRef(current)
+  currentRef.current = current
   const snapshot = JSON.stringify(stored)
   useEffect(() => {
     const values = JSON.parse(snapshot) as Record<string, unknown>
     for (const [key, value] of Object.entries(values)) {
       if (!(key in seeded.current) || seeded.current[key] !== value) {
+        const dirty = key in seeded.current && currentRef.current !== undefined && currentRef.current(key) !== seeded.current[key]
         seeded.current[key] = value
-        applyRef.current(key, value as never)
+        if (!dirty) applyRef.current(key, value as never)
       }
     }
   }, [snapshot])

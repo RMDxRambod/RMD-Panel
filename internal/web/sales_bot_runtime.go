@@ -744,6 +744,9 @@ type salesBotRuntime struct {
 	// bot admin path but are attributed to the panel, not Telegram.
 	panelAdmin    bool
 	autoApproving bool
+	// suppressWalletEvent lets the public API emit wallet.charged
+	// itself, once, after the state save succeeds.
+	suppressWalletEvent bool
 }
 
 func (ws *WebServer) newSalesBotRuntime(ctx context.Context, bot salesBotSettings) *salesBotRuntime {
@@ -3383,12 +3386,14 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		// does not change.
 		if client.OwnerResellerID != "" {
 			rt.ws.trackResellerUserBilling(client.ID, client.OwnerResellerID, rt.now)
-			rt.ws.bumpAllGatewayConfigs(rt.now)
-			if rt.ws.clients != nil {
-				rt.ws.clients.Reload()
-			}
-		} else if rt.ws.salesScope != "" {
-			rt.ws.bumpAllGatewayConfigs(rt.now)
+		}
+		// Every renewal bumps, master-owned included: the client may
+		// sit on an external node, and without the bump that node
+		// keeps serving the pre-renewal expiry/quota (and reports
+		// the pre-reset usage back over the reset above).
+		rt.ws.bumpAllGatewayConfigs(rt.now)
+		if rt.ws.clients != nil {
+			rt.ws.clients.Reload()
 		}
 		return client, nil
 	}

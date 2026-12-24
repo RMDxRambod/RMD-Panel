@@ -487,7 +487,7 @@ class Stage2Test(DnsSalesTest):
         docs = [p for m, p in self.transport.calls
                 if m == "sendDocument"]
         payload = json.loads(docs[-1]["document"].decode("utf-8"))
-        self.assertEqual(payload["format"], "RMD-BOT-SETTINGS-1")
+        self.assertEqual(payload["format"], "BOT-SETTINGS-1")
         self.assertNotIn("token", json.dumps(payload).lower()
                          .replace("bot token", ""))
         self.assertFalse(payload["config"]["pay_card"])
@@ -683,7 +683,7 @@ class Stage2Test(DnsSalesTest):
         resp = self.client.get("/admin/sales/backup.json")
         self.assertEqual(resp["status"], 200)
         payload = json.loads(resp["body"])
-        self.assertEqual(payload["format"], "RMD-BOT-SETTINGS-1")
+        self.assertEqual(payload["format"], "BOT-SETTINGS-1")
         # Restore from web tools (needs confirm).
         resp = self.client.post_form("/admin/sales", {
             "section": "tools", "action": "restore",

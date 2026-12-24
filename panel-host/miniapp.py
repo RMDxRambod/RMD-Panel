@@ -32,6 +32,7 @@ import ipaddress
 import json
 import re
 import secrets
+import threading
 import time
 import uuid
 from urllib.parse import parse_qsl
@@ -82,19 +83,23 @@ def ensure_tables(conn):
         "PRIMARY KEY(scope, telegram_user_id, idem_key))")
     cols = {row[1] for row in conn.execute(
         "PRAGMA table_info(miniapp_idempotency)").fetchall()}
-    if cols and "state" not in cols:
-        # Rows written before reservations existed are completed
-        # responses, hence the 'done' default.
-        try:
-            conn.execute(
-                "ALTER TABLE miniapp_idempotency ADD COLUMN state "
-                "TEXT NOT NULL DEFAULT 'done'")
-        except Exception:
-            # A concurrent first request added it first.
-            cols = {row[1] for row in conn.execute(
-                "PRAGMA table_info(miniapp_idempotency)").fetchall()}
-            if "state" not in cols:
-                raise
+    for column in ("state", "action", "body_hash", "claim_token"):
+        if cols and column not in cols:
+            # Rows written before reservations existed are
+            # completed responses, hence the 'done' default.
+            default = "done" if column == "state" else ""
+            try:
+                conn.execute(
+                    "ALTER TABLE miniapp_idempotency ADD COLUMN "
+                    "%s TEXT NOT NULL DEFAULT '%s'"
+                    % (column, default))
+            except Exception:
+                # A concurrent first request added it first.
+                cols = {row[1] for row in conn.execute(
+                    "PRAGMA table_info(miniapp_idempotency)"
+                ).fetchall()}
+                if column not in cols:
+                    raise
 
 
 def miniapp_enabled(settings):
@@ -207,29 +212,45 @@ class MiniApp:
         if self.bot.is_blocked(conn, user["id"], user["username"]):
             raise MiniAppError("دسترسی شما محدود شده است.", 403)
         now = self.app.now()
-        conn.execute("DELETE FROM miniapp_sessions WHERE expires_at<?",
-                     (now,))
-        # Re-opening the mini app replays the same signed initData;
-        # rotate that session instead of locking the user out.
-        conn.execute(
-            "DELETE FROM miniapp_sessions WHERE init_hash=? "
-            "AND scope=? AND telegram_user_id=?",
-            (user["hash"], self.scope, user["id"]))
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
+        # initData is single-use: a captured payload must never
+        # mint a second session. The row stays as a tombstone
+        # past session expiry until the initData itself is too
+        # old to validate, and the claim is atomic so two
+        # concurrent exchanges cannot both win. Re-opening the
+        # mini app in Telegram produces fresh initData.
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
         try:
+            conn.execute(
+                "DELETE FROM miniapp_sessions WHERE "
+                "expires_at<? AND created_at<?",
+                (now, now - INITDATA_MAX_AGE - 300))
+            seen = conn.execute(
+                "SELECT 1 FROM miniapp_sessions WHERE "
+                "init_hash=?", (user["hash"],)).fetchone()
+            if seen is not None:
+                conn.rollback()
+                raise MiniAppError(
+                    "این ورود قبلاً استفاده شده است؛ مینی‌اپ را "
+                    "دوباره باز کنید.", 401)
             conn.execute(
                 "INSERT INTO miniapp_sessions(token_hash,scope,"
                 "telegram_user_id,username,csrf_hash,init_hash,"
                 "created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
-                (_sha(token), self.scope, user["id"], user["username"],
-                 _sha(csrf), user["hash"], now, now + SESSION_TTL))
+                (_sha(token), self.scope, user["id"],
+                 user["username"], _sha(csrf), user["hash"], now,
+                 now + SESSION_TTL))
+            self.bot.get_user(conn, user["id"], user["username"])
+            conn.commit()
+        except MiniAppError:
+            raise
         except Exception:
             conn.rollback()
             raise MiniAppError("این ورود قبلاً استفاده شده است؛ "
                                "مینی‌اپ را دوباره باز کنید.", 401)
-        self.bot.get_user(conn, user["id"], user["username"])
-        conn.commit()
         return {"session": token, "csrf": csrf,
                 "expires_in": SESSION_TTL}
 
@@ -267,22 +288,51 @@ class MiniApp:
 
     def _idem_row(self, conn, user_id, key):
         return conn.execute(
-            "SELECT response_json,created_at,state FROM "
-            "miniapp_idempotency WHERE scope=? AND "
-            "telegram_user_id=? AND idem_key=?",
+            "SELECT response_json,created_at,state,action,"
+            "body_hash,claim_token FROM miniapp_idempotency "
+            "WHERE scope=? AND telegram_user_id=? AND idem_key=?",
             (self.scope, str(user_id), key)).fetchone()
 
-    def _idem_reserve(self, conn, user_id, key):
+    @staticmethod
+    def _idem_fingerprint(action, body):
+        payload = {k: v for k, v in (body or {}).items()
+                   if k != "idempotency_key"}
+        return _sha(json.dumps(
+            {"action": action, "body": payload}, sort_keys=True,
+            ensure_ascii=False, default=str))
+
+    def _idem_bind_check(self, row, action, fingerprint):
+        # A key is bound to one action+body: reusing it for a
+        # different request must neither replay the first
+        # response nor execute the second request.
+        if row is None:
+            return
+        bound_action = row["action"] if "action" in row.keys() \
+            else ""
+        bound_hash = row["body_hash"] if "body_hash" in \
+            row.keys() else ""
+        if (bound_action and bound_action != action) or \
+                (bound_hash and bound_hash != fingerprint):
+            raise MiniAppError(
+                "کلید تکرار درخواست با درخواست دیگری استفاده "
+                "شده است؛ دوباره تلاش کنید.", 409)
+
+    def _idem_reserve(self, conn, user_id, key, action="",
+                      fingerprint=""):
         """Claim an idempotency key atomically before executing.
 
-        Returns the stored response when the key already completed
-        (including when a concurrent owner finishes while we wait),
-        or None when this caller owns the claim and must execute,
-        then call _idem_complete/_idem_release. The claim itself is
-        taken under BEGIN IMMEDIATE so two concurrent calls can
-        never both own it; the reservation row is committed before
-        the action runs, so duplicates see it and wait instead of
-        executing a second time.
+        Returns (stored_response, None) when the key already
+        completed (including when a concurrent owner finishes
+        while we wait), or (None, claim_token) when this caller
+        owns the claim and must execute, then call
+        _idem_complete/_idem_release with that token. The claim
+        is taken under BEGIN IMMEDIATE and committed before the
+        action runs, so duplicates wait instead of executing a
+        second time. A pending claim is only taken over after
+        IDEM_PENDING_TTL without a heartbeat (owner crashed);
+        the claim token stops a slow original owner from
+        completing/releasing a claim that was taken over. A
+        corrupt completed row is never re-executed.
         """
         ensure_tables(conn)
         if conn.in_transaction:
@@ -290,12 +340,15 @@ class MiniApp:
         deadline = time.monotonic() + IDEM_WAIT_SECONDS
         while True:
             row = self._idem_row(conn, user_id, key)
+            self._idem_bind_check(row, action, fingerprint)
             now = self.app.now()
             if row is not None and row["state"] == "done":
                 try:
-                    return json.loads(row["response_json"])
+                    return json.loads(row["response_json"]), None
                 except ValueError:
-                    row = None  # corrupt row: reclaim below
+                    raise MiniAppError(
+                        "این درخواست قبلاً انجام شده است؛ نتیجه "
+                        "را در سفارش‌ها ببینید.", 409)
             if row is not None and row["state"] == "pending" and \
                     now - int(row["created_at"]) < \
                     IDEM_PENDING_TTL:
@@ -305,23 +358,25 @@ class MiniApp:
                         "بعد دوباره تلاش کنید.", 409)
                 time.sleep(0.05)
                 continue
-            # No row, an abandoned pending claim, or a corrupt row:
-            # take the claim under the write lock and re-check, so
-            # a racer that claimed first is never overwritten.
+            claim_token = uuid.uuid4().hex
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = self._idem_row(conn, user_id, key)
+                self._idem_bind_check(row, action, fingerprint)
                 now = self.app.now()
                 if row is not None and row["state"] == "done":
                     try:
                         cached = json.loads(row["response_json"])
                     except ValueError:
-                        cached = None
-                    if cached is not None:
                         conn.rollback()
-                        return cached
-                if row is not None and row["state"] == "pending" \
-                        and now - int(row["created_at"]) < \
+                        raise MiniAppError(
+                            "این درخواست قبلاً انجام شده است؛ "
+                            "نتیجه را در سفارش‌ها ببینید.", 409)
+                    conn.rollback()
+                    return cached, None
+                if row is not None and \
+                        row["state"] == "pending" and \
+                        now - int(row["created_at"]) < \
                         IDEM_PENDING_TTL:
                     conn.rollback()
                     continue
@@ -329,45 +384,72 @@ class MiniApp:
                     conn.execute(
                         "INSERT INTO miniapp_idempotency(scope,"
                         "telegram_user_id,idem_key,response_json,"
-                        "created_at,state) VALUES(?,?,?,'',?,"
-                        "'pending')",
-                        (self.scope, str(user_id), key, now))
+                        "created_at,state,action,body_hash,"
+                        "claim_token) VALUES(?,?,?,'',?,"
+                        "'pending',?,?,?)",
+                        (self.scope, str(user_id), key, now,
+                         action, fingerprint, claim_token))
                 else:
                     conn.execute(
                         "UPDATE miniapp_idempotency SET "
                         "response_json='',created_at=?,"
-                        "state='pending' WHERE scope=? AND "
+                        "state='pending',action=?,body_hash=?,"
+                        "claim_token=? WHERE scope=? AND "
                         "telegram_user_id=? AND idem_key=?",
-                        (now, self.scope, str(user_id), key))
+                        (now, action, fingerprint, claim_token,
+                         self.scope, str(user_id), key))
                 conn.commit()
-                return None
+                return None, claim_token
             except BaseException:
                 if conn.in_transaction:
                     conn.rollback()
                 raise
 
-    def _idem_complete(self, conn, user_id, key, response):
-        conn.execute(
+    def _idem_heartbeat(self, user_id, key, claim_token, stop):
+        """Keep a live owner's claim fresh so a slow action
+        (gateway HTTP, admin notify) is never taken over."""
+        while not stop.wait(20):
+            try:
+                conn = self.app.db()
+                try:
+                    ensure_tables(conn)
+                    conn.execute(
+                        "UPDATE miniapp_idempotency SET "
+                        "created_at=? WHERE scope=? AND "
+                        "telegram_user_id=? AND idem_key=? AND "
+                        "state='pending' AND claim_token=?",
+                        (self.app.now(), self.scope, str(user_id),
+                         key, claim_token))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+    def _idem_complete(self, conn, user_id, key, response,
+                       claim_token=""):
+        cur = conn.execute(
             "UPDATE miniapp_idempotency SET state='done',"
             "response_json=? WHERE scope=? AND "
             "telegram_user_id=? AND idem_key=? AND "
-            "state='pending'",
+            "state='pending' AND claim_token=?",
             (json.dumps(response, ensure_ascii=False), self.scope,
-             str(user_id), key))
+             str(user_id), key, claim_token))
         conn.execute(
             "DELETE FROM miniapp_idempotency WHERE created_at<? "
             "AND state='done'",
             (self.app.now() - 7 * 86400,))
         conn.commit()
+        return cur.rowcount > 0
 
-    def _idem_release(self, conn, user_id, key):
-        """Drop a pending claim after a failed action (retryable)."""
+    def _idem_release(self, conn, user_id, key, claim_token=""):
+        """Drop our pending claim after a failed action."""
         try:
             conn.execute(
                 "DELETE FROM miniapp_idempotency WHERE scope=? "
                 "AND telegram_user_id=? AND idem_key=? AND "
-                "state='pending'",
-                (self.scope, str(user_id), key))
+                "state='pending' AND claim_token=?",
+                (self.scope, str(user_id), key, claim_token))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -473,6 +555,51 @@ class MiniApp:
     def bootstrap(self, conn, user):
         settings = self.settings(conn)
         self.settings_cache = settings
+        if self.bot.is_blocked(conn, user["id"],
+                               user["username"]):
+            raise MiniAppError("دسترسی شما محدود شده است.", 403)
+        if dns_sales.feature_on(settings, "rules") and \
+                not self.bot.rules_ok(conn, settings, user["id"],
+                                      user["username"]):
+            # Nothing sellable/personal leaks before the rules
+            # are accepted: no offers, card, subs, wallet or
+            # panel data, only what the rules screen renders.
+            cfg0 = settings.get("config") or {}
+            return {
+                "brand": settings.get("brand") or
+                "فروشگاه اشتراک",
+                "features": {name: dns_sales.feature_on(
+                    settings, name) for name in (
+                        "rules", "trial", "referral", "wallet",
+                        "tickets", "miniapp", "support")},
+                "education": [], "ticket_departments": [],
+                "cashback": {"card_percent": 0},
+                "profile": {"telegram_user_id": str(user["id"]),
+                            "username": user["username"] or "",
+                            "referral_code": "", "subs": 0,
+                            "orders": 0, "invited": 0,
+                            "balance": 0},
+                "server_online": self._server_online(conn),
+                "rules_accepted": False,
+                "rules": dns_sales.rules_text(settings, "fa"),
+                "faq": "", "welcome": "", "support": "",
+                "offers": [], "subs": [], "orders": [],
+                "wallet": {"balance": 0, "enabled": False,
+                           "min_charge": 0, "max_charge": 0,
+                           "charge_amounts": [], "txs": []},
+                "methods": [], "charge_methods": [],
+                "panel_methods": [], "card": None,
+                "trial_days": 0,
+                "referral": {"percent": 0, "invited": 0,
+                             "earned": 0, "link": ""},
+                "tickets": [],
+                "appearance": cfg0.get("appearance") or {},
+                "section_banners": {}, "start_banner": "",
+                "texts": {}, "profile_layout": {},
+                "menu_layout": {}, "trust_channel": {},
+                "misc": {}, "panel": None,
+                "is_main": self.scope == MAIN,
+            }
         cfg = settings.get("config") or {}
         offers = []
         if dns_sales.kind_allowed(conn, self.scope, "dns"):
@@ -564,7 +691,9 @@ class MiniApp:
             "SELECT * FROM sales_bot_users WHERE scope=? AND "
             "telegram_user_id=?", (self.scope, str(user["id"]))).fetchone()
         data = {
-            "brand": settings.get("brand") or "RMD PANEL",
+            "brand": settings.get("brand") or
+            ("RMD PANEL" if self.scope == MAIN
+             else "فروشگاه اشتراک"),
             "features": {name: dns_sales.feature_on(settings, name)
                          for name in ("rules", "trial", "referral",
                                       "wallet", "tickets", "miniapp",
@@ -829,9 +958,18 @@ class MiniApp:
         base = dns_sales.offer_price(conn, offer)
         off, used = 0, ""
         if code:
+            if not dns_sales.code_attempt_allowed(
+                    conn, self.scope, user["id"], "discount",
+                    now=self.app.now()):
+                raise MiniAppError(
+                    "تلاش برای کد تخفیف زیاد شده؛ کمی بعد "
+                    "دوباره تلاش کنید.", 429)
             discount = dns_sales.find_discount(
                 conn, self.scope, code, now=self.app.now())
             if discount is None:
+                dns_sales.record_code_failure(
+                    conn, self.scope, user["id"], "discount",
+                    now=self.app.now())
                 raise MiniAppError("کد تخفیف معتبر نیست.")
             off = dns_sales.discount_amount(discount, base)
             used = discount["code"]
@@ -842,13 +980,16 @@ class MiniApp:
         first = dns_sales.first_buy_off(conn, settings,
                                         user["id"], base)
         if first > off:
-            off, used = first, ""
+            off, used = first, dns_sales.FIRST_BUY_CODE
         return max(0, base - off), off, used
 
     def action(self, conn, req, user, name, body):
         settings = self.settings(conn)
         self.settings_cache = settings
         body = body if isinstance(body, dict) else {}
+        if self.bot.is_blocked(conn, user["id"],
+                               user["username"]):
+            raise MiniAppError("دسترسی شما محدود شده است.", 403)
         if name == "rules/accept":
             self.bot.accept_rules(conn, settings, user["id"],
                                   user["username"])
@@ -856,22 +997,40 @@ class MiniApp:
             return {"message": "✅ قوانین قبول شد."}
         self._gate(conn, settings, user)
         idem = str(body.get("idempotency_key") or "")[:80]
-        if not idem or name not in IDEMPOTENT_ACTIONS:
+        if name not in IDEMPOTENT_ACTIONS:
             return self._action(conn, settings, req, user, name,
                                 body)
+        if not idem:
+            # Money/ticket actions never run unkeyed: a lost
+            # response retry would otherwise execute twice.
+            raise MiniAppError(
+                "کلید تکرار درخواست لازم است؛ مینی‌اپ را "
+                "دوباره باز کنید.")
+        fingerprint = self._idem_fingerprint(name, body)
         # Claim the key before executing: a concurrent duplicate
         # waits inside _idem_reserve and replays this result.
-        cached = self._idem_reserve(conn, user["id"], idem)
+        cached, claim_token = self._idem_reserve(
+            conn, user["id"], idem, name, fingerprint)
         if cached is not None:
             return cached
+        stop = threading.Event()
+        heartbeat = threading.Thread(
+            target=self._idem_heartbeat,
+            args=(user["id"], idem, claim_token, stop),
+            daemon=True)
+        heartbeat.start()
         try:
             result = self._action(conn, settings, req, user, name,
                                   body)
         except BaseException:
+            stop.set()
             conn.rollback()
-            self._idem_release(conn, user["id"], idem)
+            self._idem_release(conn, user["id"], idem,
+                               claim_token)
             raise
-        self._idem_complete(conn, user["id"], idem, result)
+        stop.set()
+        self._idem_complete(conn, user["id"], idem, result,
+                            claim_token)
         return result
 
     def _action(self, conn, settings, req, user, name, body):
@@ -1022,23 +1181,19 @@ class MiniApp:
             department = str(body.get("department") or "").strip()
             if department not in departments:
                 department = departments[0]
-            ticket_id = uuid.uuid4().hex
-            conn.execute(
-                "INSERT INTO sales_tickets(id,scope,telegram_user_id,"
-                "username,text,has_photo,status,created_at,department) "
-                "VALUES(?,?,?,?,?,0,'open',?,?)",
-                (ticket_id, self.scope, str(uid),
-                 user["username"], text[:3000], self.app.now(),
-                 department))
-            master.emit_webhook_event(conn, "ticket.created", {
-                "ticket": {"id": ticket_id, "scope": self.scope,
-                           "telegram_user_id": str(uid),
-                           "username": user["username"],
-                           "text": text[:3000],
-                           "department": department,
-                           "status": "open"}},
-                now=self.app.now())
-            conn.commit()
+            try:
+                ticket_id, created = \
+                    dns_sales.create_support_ticket(
+                        conn, self.scope, uid, user["username"],
+                        text, department=department,
+                        now=self.app.now())
+            except dns_sales.ProvisionError as exc:
+                conn.rollback()
+                raise MiniAppError(str(exc))
+            if not created:
+                conn.commit()
+                return {"message": "🎫 تیکت شما قبلاً ثبت شده "
+                                   "است؛ پاسخ در ربات می‌آید."}
             master.kick_webhook_delivery(self.app)
             result = {"message": "🎫 تیکت شما ثبت شد؛ پاسخ در ربات "
                                  "می‌آید."}
@@ -1081,6 +1236,11 @@ class MiniApp:
                 raise MiniAppError(
                     "📷 فقط عکس رسید قبول می‌شود؛ از ربات عکس "
                     "رسید را بفرستید.")
+            if dns_sales.split_base_method(
+                    order["payment_method"]) != "card":
+                raise MiniAppError(
+                    "این سفارش کارت‌به‌کارت نیست و رسید جدید "
+                    "نمی‌گیرد.")
             if len(receipt) < 4 or not dns_sales.resubmit_receipt(
                     conn, order["id"], uid, "", "text", receipt,
                     now=self.app.now()):
@@ -1645,7 +1805,7 @@ function vWallet(){
   (o.wallet_amount&&o.external_amount?'<br>👛 از کیف پول: '+fa(o.wallet_amount)+
    ' تومان · پرداخت بیرونی: '+fa(o.external_amount)+' تومان':"")+
   (o.reject_reason?"<br>❌ "+esc(o.reject_reason):"")+
-  (o.status==="rejected"?'<br><button class="ghost" onclick="resendReceipt(\\''+o.id+
+  (o.status==="rejected"&&(o.payment_method==="card"||o.payment_method==="split:card")?'<br><button class="ghost" onclick="resendReceipt(\\''+o.id+
    '\\')">ارسال رسید جدید</button>':"")+"</p>").join(""):
   '<div class="empty">سفارشی ندارید.</div>')+"</div>";
  if(w.txs.length)h+='<div class="card"><h2>آخرین تراکنش‌ها</h2>'+
@@ -1774,9 +1934,11 @@ async function submitPay(){
   const body=Object.assign({},payCtx.body,{method:payCtx.method,
    receipt_text:($("receipt")||{}).value||"",
    receipt_image:payCtx.receiptImage||"",
-   discount_code:($("discount")||{}).value||"",
-   idempotency_key:payCtx.idem});
+   discount_code:($("discount")||{}).value||""});
+  const st=stableIdem(payCtx.path,body);
+  body.idempotency_key=st.key;
   const r=await api(payCtx.path+"?scope="+encodeURIComponent(SCOPE),body);
+  store.del(st.storeKey);
   closeSheet();
   toast((r.message||"انجام شد.")+(r.delivery?"\\n\\n"+r.delivery:""));
   if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
@@ -1786,28 +1948,43 @@ async function submitPay(){
  busy=false;}
 window.submitPay=submitPay;
 const idem=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+// Stable idempotency key per identical request: if the response
+// is lost (timeout/crash) and the buyer retries the same sheet
+// or action, the same key is reused and the server replays the
+// original result instead of creating a second order/charge.
+// The key is cleared only after a successful response, so a
+// deliberate repeat purchase gets a fresh key.
+function sigHash(str){let h=0x811c9dc5;for(let i=0;i<str.length;i++){
+ h^=str.charCodeAt(i);h=Math.imul(h,0x01000193);}
+ return (h>>>0).toString(36)+"_"+str.length.toString(36);}
+function stableIdem(path,body){
+ const k="rmd_idem_"+SCOPE+"_"+sigHash(path+"|"+JSON.stringify(body));
+ let v=store.get(k);if(!v){v=idem();store.set(k,v);}
+ return {key:v,storeKey:k};}
 window.checkout=(offerId,renew)=>{
  const o=data.offers.find(x=>x.id===offerId);if(!o)return;
- payCtx={path:"buy",body:{offer_id:offerId,renew_user_id:renew||""},idem:idem()};
+ payCtx={path:"buy",body:{offer_id:offerId,renew_user_id:renew||""}};
  paySheet((renew?"تمدید: ":"خرید: ")+o.title,o.price,data.methods,
   '<label>کد تخفیف (اختیاری)</label><input id="discount" placeholder="کد تخفیف">',true);
- payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};payCtx.idem=idem();};
+ payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};};
 window.chargeWallet=amt=>{
  const amount=amt||Number(digits(($("chargeAmt")||{}).value));
  if(!amount){toast("مبلغ شارژ را وارد کنید.",1);return;}
- payCtx={path:"wallet/charge",body:{amount:amount},idem:idem()};
+ payCtx={path:"wallet/charge",body:{amount:amount}};
  paySheet("شارژ کیف پول",amount,data.charge_methods);
- payCtx.path="wallet/charge";payCtx.body={amount:amount};payCtx.idem=idem();};
+ payCtx.path="wallet/charge";payCtx.body={amount:amount};};
 window.chargePanel=()=>{
  const amount=Number(digits(($("panelAmt")||{}).value));
  if(!amount){toast("مبلغ شارژ را وارد کنید.",1);return;}
- payCtx={path:"panel/charge",body:{amount:amount},idem:idem()};
+ payCtx={path:"panel/charge",body:{amount:amount}};
  paySheet("شارژ کیف پول پنل",amount,data.panel_methods);
- payCtx.path="panel/charge";payCtx.body={amount:amount};payCtx.idem=idem();};
+ payCtx.path="panel/charge";payCtx.body={amount:amount};};
 async function simple(path,body,after){
  if(busy)return;busy=true;
+ const st=stableIdem(path,body||{});
  try{const r=await api(path+"?scope="+encodeURIComponent(SCOPE),
-  Object.assign({idempotency_key:idem()},body||{}));
+  Object.assign({idempotency_key:st.key},body||{}));
+  store.del(st.storeKey);
   toast((r.message||"انجام شد.")+(r.delivery?"\\n\\n"+r.delivery:""));
   await load();if(after)after();}
  catch(e){toast(e.message,1);}

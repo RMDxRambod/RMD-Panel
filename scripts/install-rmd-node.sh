@@ -137,6 +137,13 @@ info() { printf '%s\n' "$*"; }
 ok()   { printf '✓ %s\n' "$*"; }
 warn() { printf '⚠ %s\n' "$*" >&2; }
 die()  { printf '✕ خطا: %s\n' "$*" >&2; exit 1; }
+# enable_or_warn: a failed enable means the service runs now but
+# will NOT come back after reboot — never swallow that silently.
+enable_or_warn() {
+    if ! systemctl enable "$1" >/dev/null 2>&1; then
+        warn "فعال‌سازی خودکار سرویس $1 برای بوت ناموفق بود؛ سرویس الان ممکن است بالا بیاید ولی بعد از ری‌بوت بالا نمی‌آید. دستی اجرا کنید: systemctl enable $1"
+    fi
+}
 die_conflict() {
     printf '✕ تعارض پورت — نصب قبل از هر تغییری متوقف شد.\n' >&2
     printf '%s\n' "${CONFLICT_REPORT}" >&2
@@ -1634,6 +1641,7 @@ if [ "${got}" != "${want}" ]; then
 fi
 current="$(sha256sum "${BIN}" 2>/dev/null | awk '{print $1}')"
 if [ "${current}" = "${want}" ]; then
+    cp -f "${META}" "${DIR}/data/update-applied.json" 2>/dev/null || true
     rm -f "${STAGED}" "${META}"
     exit 0
 fi
@@ -1663,10 +1671,15 @@ install_atomic "${BIN}" "${BIN}.prev" || exit 1
 install_atomic "${STAGED}" "${BIN}" || exit 1
 since="$(date +%s)"
 if systemctl restart "${UNIT}" && health "${since}"; then
+    cp -f "${META}" "${DIR}/data/update-applied.json" 2>/dev/null || true
     rm -f "${STAGED}" "${META}"
     exit 0
 fi
 echo "update failed health check; rolling back" >&2
+# Record the failed issuance so the agent never stages the same
+# directive again (install/rollback loop), even if the panel
+# keeps pushing it.
+cp -f "${META}" "${DIR}/data/update-failed.json" 2>/dev/null || true
 install_atomic "${BIN}.prev" "${BIN}" || exit 1
 since="$(date +%s)"
 systemctl restart "${UNIT}" || true
@@ -2207,7 +2220,7 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     ensure_env_file
     scrub_join_code_env
 
-    systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
+    enable_or_warn "${INST_UNIT}"
     if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
         warn "اتصال تازه بالا نیامد؛ کانفیگ قبلی gateway برمی‌گردد تا نودهای دیگر آسیب نبینند…"
         restore_existing_backup "${backup_dir}"
@@ -2613,9 +2626,9 @@ cmd_install() {
                 die "نصب دوباره ناموفق بود (daemon-reload)؛ دادهٔ نگه‌داشته‌شده و نشان آن سر جایشان ماندند و سرویس حذف‌شده برنگشت. علت را از لاگ systemd بررسی کنید و نصب را با همان نام دوباره اجرا کنید."
             fi
             if [ "${was_active}" = "1" ] || [ "${should_start}" = "1" ]; then
-                systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
+                enable_or_warn "${INST_UNIT}"
                 if systemctl restart "${INST_UNIT}" && service_stays_up; then
-                    die "آپدیت ناموفق بود (daemon-reload) و نمونه به نسخهٔ قبلی برگشت و الان فعال است. داده و credential دست نخورده‌اند و سرویس دیگری لمس نشد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                    die "آپدیت ناموفق بود (daemon-reload) و نمونه به نسخهٔ قبلی برگشت و الان فعال است. باینری قبلی برگشت، ولی نسخهٔ جدید ممکن است پیش از شکست داده را تغییر داده باشد؛ بکاپ در ${INST_DIR_REAL}/backups/ هست، وضعیت نود را بررسی کنید و سرویس دیگری لمس نشد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
                 fi
                 die "آپدیت ناموفق بود (daemon-reload) و نسخهٔ قبلی هم فعال نشد. بکاپ در ${INST_DIR_REAL}/backups/ هست؛ چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
             fi
@@ -2624,10 +2637,10 @@ cmd_install() {
         rollback_fresh
         die "daemon-reload ناموفق بود و نصب تازه به‌طور کامل برگشت (فقط فایل‌های همین نمونه پاک شد؛ سرویس‌های دیگر دست‌نخورده ماندند). علت را از لاگ systemd بررسی کنید و دوباره اجرا کنید."
     fi
-    systemctl enable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    enable_or_warn "${INST_UPDATE_PATH_UNIT}"
     systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
     if [ "${should_start}" = "1" ]; then
-        systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
+        enable_or_warn "${INST_UNIT}"
         if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
             if [ "${EXISTING}" = "1" ]; then
                 warn "نسخهٔ جدید بالا نیامد؛ برگشت خودکار به وضعیت قبلی همین نمونه…"
@@ -2639,7 +2652,7 @@ cmd_install() {
                     die "نصب دوباره ناموفق بود و سرویس بالا نیامد؛ دادهٔ نگه‌داشته‌شده و نشان آن سر جایشان ماندند و سرویس حذف‌شده برنگشت. لاگ: bash install-rmd-node.sh logs --name ${NAME} — علت را رفع کنید و نصب را با همان نام دوباره اجرا کنید."
                 fi
                 if systemctl restart "${INST_UNIT}" && service_stays_up; then
-                    die "آپدیت ناموفق بود و نمونه به نسخهٔ قبلی برگشت و الان فعال است. داده و credential دست نخورده‌اند و سرویس دیگری لمس نشد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                    die "آپدیت ناموفق بود و نمونه به نسخهٔ قبلی برگشت و الان فعال است. باینری قبلی برگشت، ولی نسخهٔ جدید ممکن است پیش از شکست داده را تغییر داده باشد؛ بکاپ در ${INST_DIR_REAL}/backups/ هست، وضعیت نود را بررسی کنید و سرویس دیگری لمس نشد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
                 fi
                 die "آپدیت ناموفق بود و نسخهٔ قبلی هم بالا نیامد. بکاپ در ${INST_DIR_REAL}/backups/ هست؛ چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
             fi
@@ -2722,11 +2735,14 @@ apply_staged_update() {
     mv -f "${bin}.new" "${bin}"
     info "آپدیت آمادهٔ نسخهٔ ${version:-نامشخص} اعمال شد؛ فقط سرویس همین نمونه restart می‌شود."
     if systemctl restart "${INST_UNIT}" && service_stays_up; then
+        cp -f "${meta}" "${INST_DATA_DIR}/update-applied.json" 2>/dev/null || true
         rm -f "${staged}" "${meta}"
         ok "آپدیت نسخهٔ ${version:-نامشخص} سالم بالا آمد؛ باینری قبلی در bin/rmd-node.prev ماند."
         return 0
     fi
     warn "نسخهٔ جدید سالم بالا نیامد؛ rollback به باینری قبلی…"
+    cp -f "${meta}" "${INST_DATA_DIR}/update-failed.json" 2>/dev/null || true
+    mv -f "${meta}" "${meta}.failed" 2>/dev/null || true
     mv -f "${bin}.prev" "${bin}"
     chmod 0755 "${bin}"
     systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
@@ -3450,7 +3466,7 @@ delete_connection() { # delete_connection <gateway> <node>
         systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
         systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
     elif [ "${was_active}" = "1" ] || node_joined || join_code_stored; then
-        systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
+        enable_or_warn "${INST_UNIT}"
         if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
             restart_ok=0
         fi

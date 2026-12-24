@@ -47,7 +47,8 @@ const panel = read('src/lib/panel.ts')
 
 test('1. PAYG save keeps display_dns_price, locked until loaded, reseeds fresh', () => {
   assert.match(unified, /<Form\.Item name="display_dns_price"/)
-  assert.match(unified, /\{ \.\.\.data\.data\.payg, \.\.\.values \}/)
+  // Round 3: merge over a fresh re-read, not the page-load snapshot.
+  assert.match(unified, /\{ \.\.\.fresh\.payg, \.\.\.values \}/)
   assert.match(unified, /disabled=\{!data\.data\?\.payg\}/)
   assert.match(unified, /disabled=\{!data\.data\?\.payg \|\| savePayg\.isPending\}/)
   assert.match(unified, /useSeedOnStoredChange\(\s*\(data\.data\?\.payg/)
@@ -187,11 +188,13 @@ test('16. copies check result; secret never toasted', () => {
   assert.match(clients, /message\.error\(t\('shared\.copyFailed'\)\)/)
 })
 
-test('17. sales bot locked until loaded; plans save sends only plans', () => {
+test('17. sales bot locked until loaded; plans save sends plans + stored enabled', () => {
   assert.match(salesBot, /<fieldset disabled=\{!bot\.data\}/)
   assert.match(salesBot, /<LoadError error=\{bot\.error\}/)
-  const plansSave = salesBot.slice(salesBot.indexOf('// Plans only'))
-  assert.match(plansSave, /saveBot\.mutate\(\{\s*plans:/)
+  const plansSave = salesBot.slice(salesBot.indexOf('// Plans plus the stored enabled state'))
+  // Round 3: missing enabled reads as false server-side, so the
+  // stored flag rides along; channel/config stay out.
+  assert.match(plansSave, /saveBot\.mutate\(\{\s*enabled,\s*plans:/)
   assert.doesNotMatch(plansSave.slice(plansSave.indexOf('saveBot.mutate'), plansSave.indexOf('saveBot.mutate') + 300), /channel_id/)
 })
 
@@ -231,14 +234,15 @@ test('21. viewer/operator gating and admin route guard', () => {
   assert.match(app, /function AdminRoute\(\)/)
   assert.match(app, /<Route element=\{<AdminRoute \/>\}>/)
   assert.match(clients, /a\.readOnly/)
-  assert.match(policies, /disabled=\{readOnly\}/)
-  assert.match(unified, /const \{ readOnly \} = useRole\(\)/)
+  assert.match(policies, /disabled=\{readOnly \|\|/)
+  // Round 3: Servers are admin-only; operator scope is clients/policies/logs.
+  assert.match(unified, /const \{ isAdmin \} = useRole\(\)\s*\n\s*const readOnly = !isAdmin/)
   assert.match(overview, /!readOnly && \(/)
 })
 
 test('22. mobile overflow, menu highlight, fa popconfirms, ACME, misc', () => {
   assert.doesNotMatch(logs, /470/)
-  assert.match(logs, /scroll=\{\{ x: wide \? 930 : 380/)
+  assert.match(logs, /scroll=\{\{ x: wide \? 930 : Math\.max\(260, Math\.min\(380, vw - 48\)\)/)
   assert.doesNotMatch(bot, /style=\{\{ width: 280 \}\}/)
   assert.doesNotMatch(apiGateway, /style=\{\{ width: 280 \}\}/)
   assert.match(bot, /width: '100%', maxWidth: 280/)

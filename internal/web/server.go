@@ -249,6 +249,15 @@ func NewWebServer(
 	apiInst.SetGatewayBumpers(ws.bumpNodeGatewayErr, func() error {
 		return ws.bumpAllGatewayConfigsErr(time.Now().Unix())
 	})
+	apiInst.SetCacheFlushHook(func() error {
+		return ws.flushAllGatewayCachesErr(time.Now().Unix())
+	})
+	// Traffic resets originate in the client service (manual reset,
+	// quota-cycle rollover, sales-bot renewal): wire the same bumper
+	// there so an external node re-pulls and zeroes its counter.
+	if clients != nil {
+		clients.SetNodeBumpHook(ws.bumpNodeGatewayErr)
+	}
 	if setter, ok := dohHandler.(dohTokenSetter); ok {
 		ws.dohTokens = setter
 	}
@@ -838,7 +847,7 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	mux.HandleFunc("/brand/rmd-panel.svg", ws.handleBrandLogo)
 	mux.HandleFunc("/brand/rmd-panel-mark.svg", ws.handleBrandMark)
 	mux.HandleFunc("/favicon.svg", ws.handleBrandMark)
-	mux.HandleFunc("/sub-logo", ws.handleSubscriptionLogo)
+	mux.HandleFunc("/sub-logo", ws.handlePublicSubscriptionLogo)
 	mux.HandleFunc("/api/settings/subscription/logo", ws.requireAuth(ws.handleSubscriptionLogo))
 	mux.HandleFunc("/api/settings/bot", ws.requireAuth(ws.handleBotSettings))
 	mux.HandleFunc("/api/settings/bot/test", ws.requireAuth(ws.handleBotTest))
@@ -862,8 +871,8 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	mux.HandleFunc("/api/sales-panel", ws.requireAdminOnly(ws.handleSalesPanel))
 	mux.HandleFunc("/api/sales-panel/export.csv", ws.requireAdminOnly(ws.handleSalesPanelExport))
 	mux.HandleFunc("/api/settings/themes", ws.requireAdminOnly(ws.handleThemes))
-	mux.HandleFunc("/api/nodes", ws.requireAdminOnly(ws.handleAdminNodes))
-	mux.HandleFunc("/api/nodes/", ws.requireAdminOnly(ws.handleAdminNodes))
+	mux.HandleFunc("/api/nodes", ws.requireAuth(ws.handleAdminNodes))
+	mux.HandleFunc("/api/nodes/", ws.requireAuth(ws.handleAdminNodes))
 	mux.HandleFunc("/api/reseller/login", ws.handleResellerLogin)
 	mux.HandleFunc("/api/reseller/me", ws.requireReseller(ws.handleResellerMe))
 	mux.HandleFunc("/api/reseller/wallet", ws.requireReseller(ws.handleResellerWallet))
@@ -1525,15 +1534,35 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
 		return
 	}
+	// Operator/viewer sessions read the same shape with every
+	// credential emptied: the master API key, DoH tokens, key-file
+	// paths and LDAP bind identity are admin-only, but the rest of
+	// the config (rules, version, subscription display) is what
+	// their dashboard renders from — refusing the whole read left
+	// those roles with a broken panel.
+	admin := ws.sessionIdentity(r).Role == roleAdmin
+	serverView := ws.settingsView()
+	tlsView := ws.tlsSettings.Snapshot()
+	accessView := ws.loadAccessConfig()
+	subView := ws.subSettings.Snapshot()
+	authView := ws.authSettings.Snapshot()
+	if !admin {
+		serverView.APIKey = ""
+		tlsView.CertPath, tlsView.KeyPath, tlsView.Email = "", "", ""
+		accessView.DoHTokens = []string{}
+		subView.CertPath, subView.KeyPath = "", ""
+		authView.LDAPBindDN, authView.LDAPServerURL = "", ""
+		authView.OTPAuthURI = ""
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"server":  ws.settingsView(),
-		"tls":     ws.tlsSettings.Snapshot(),
+		"server":  serverView,
+		"tls":     tlsView,
 		"version": version.Get(),
-		"access":  ws.loadAccessConfig(),
+		"access":  accessView,
 		"rules":   ws.loadRulesConfig(),
 		// The subscription record is display-only data (no secrets), so it can
 		// ride the same response the settings page already renders from.
-		"subscription": ws.subSettings.Snapshot(),
+		"subscription": subView,
 		// The origin the daemon will actually hand subscribers — scheme, host and
 		// port as the listener serves them. The dashboard builds its Reg Link and
 		// Bot Card URLs from this rather than reconstructing it, because the
@@ -1547,7 +1576,7 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"public_doh_url": ws.publicDoHURL(),
 		// Auth state for the settings panel's 2FA prompts: the snapshot type
 		// structurally cannot carry the TOTP secret or the LDAP bind password.
-		"auth": ws.authSettings.Snapshot(),
+		"auth": authView,
 	})
 }
 
@@ -2424,6 +2453,11 @@ func (ws *WebServer) handleFlushCache(w http.ResponseWriter, r *http.Request) {
 	if ws.cache != nil {
 		ws.cache.Flush()
 	}
+	// External nodes hold their own caches: advance their flush
+	// sequence or the flush never leaves this panel.
+	if bumpFailed(w, ws.flushAllGatewayCachesErr(time.Now().Unix())) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]bool{"flushed": true})
 }
@@ -2444,7 +2478,7 @@ func (ws *WebServer) handleServerRestart(w http.ResponseWriter, r *http.Request)
 	if ws.cache != nil {
 		ws.cache.Flush()
 	}
-	if bumpFailed(w, ws.bumpAllGatewayConfigsErr(time.Now().Unix())) {
+	if bumpFailed(w, ws.flushAllGatewayCachesErr(time.Now().Unix())) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
 import { LoadError } from '../components/ui'
-import { useRole, useSeedOnStoredChange } from '../lib/panel'
+import { copyText, useRole, useSeedOnStoredChange } from '../lib/panel'
 
 // Master pages: resellers (multi-tenant panels + PAYG wallet) and
 // nodes (gateways joined outbound-only + logical nodes), mirroring
@@ -156,7 +156,8 @@ function NodeAcmeForm({ g, f, busy, readOnly, onSubmit }: { g: GatewayRow; f: bo
 }
 
 export function Servers() {
-  const { readOnly } = useRole()
+  const { isAdmin } = useRole()
+  const readOnly = !isAdmin
   const { i18n } = useTranslation()
   const f = fa(i18n.language)
   const { message } = App.useApp()
@@ -296,7 +297,7 @@ export function Servers() {
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+      <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
         <Typography.Title level={3} style={{ margin: 0 }}>{L(f, 'نودها', 'Nodes')}</Typography.Title>
         <Button type="primary" disabled={readOnly} onClick={() => { form.resetFields(); setCreateOpen(true) }}>
           {L(f, 'افزودن سرور نود', 'Add node server')}
@@ -417,7 +418,7 @@ export function Servers() {
                     {(g.recent_queries?.length ?? 0) > 0 && (
                       <>
                         <Typography.Text strong>{L(f, 'لاگ زندهٔ کوئری (گزارش heartbeat نود، فقط مدیر)', 'Live query log (node heartbeat report, admin only)')}</Typography.Text>
-                        <Table<RecentQuery> size="small" pagination={false}
+                        <Table<RecentQuery> size="small" pagination={false} scroll={{ x: 'max-content' }}
                           rowKey={(q, i) => `${q.timestamp}-${i}`}
                           dataSource={[...(g.recent_queries ?? [])].reverse().slice(0, 20)}
                           columns={[
@@ -548,9 +549,19 @@ export function Servers() {
         <Alert type="warning" showIcon message={L(f,
           'این کد فقط همین یک بار نشان داده می‌شود و ۳۰ دقیقه اعتبار دارد. روی سرور نود، دستور نصب را با همین کد اجرا کنید.',
           'Shown once, valid 30 minutes. Run the node installer with this code on the node server.')} />
-        <Typography.Paragraph copyable code style={{ marginTop: 12, wordBreak: 'break-all' }}>{joinCode}</Typography.Paragraph>
+        <Space wrap style={{ marginTop: 12 }}>
+          <Typography.Text code style={{ wordBreak: 'break-all' }}>{joinCode}</Typography.Text>
+          <Button size="small" onClick={async () => void ((await copyText(joinCode)) ? message.success(L(f, 'کپی شد', 'Copied')) : message.error(L(f, 'کپی نشد؛ دستی انتخاب و کپی کنید', 'Copy failed; select and copy manually')))}>
+            {L(f, 'کپی کد', 'Copy code')}
+          </Button>
+        </Space>
         <Typography.Text type="secondary">{L(f, 'آدرس پنل برای نصاب نود (فقط همین، بدون مسیر اضافه):', 'Panel address for the node installer (exactly this, no extra path):')}</Typography.Text>
-        <Typography.Paragraph copyable code style={{ wordBreak: 'break-all' }}>{window.location.origin}</Typography.Paragraph>
+        <Space wrap>
+          <Typography.Text code style={{ wordBreak: 'break-all' }}>{window.location.origin}</Typography.Text>
+          <Button size="small" onClick={async () => void ((await copyText(window.location.origin)) ? message.success(L(f, 'کپی شد', 'Copied')) : message.error(L(f, 'کپی نشد؛ دستی انتخاب و کپی کنید', 'Copy failed; select and copy manually')))}>
+            {L(f, 'کپی آدرس', 'Copy address')}
+          </Button>
+        </Space>
       </Modal>
       <Modal open={!!updateFor}
         title={L(f, `آپدیت نود «${updateFor?.name ?? ''}»`, `Update node “${updateFor?.name ?? ''}”`)}
@@ -670,13 +681,15 @@ export function Resellers() {
       // Always send neon_color / traffic_cap_gb / expires_at so an edit
       // can never silently drop (or keep stale) values; expires_at goes
       // on the wire as unix seconds (0 = lifetime), not the form string.
+      const expiresMs = values.expires_at ? new Date(values.expires_at as string).getTime() : 0
+      if (values.expires_at && !Number.isFinite(expiresMs)) {
+        throw new Error(L(f, 'تاریخ انقضا معتبر نیست', 'Expiry date is not valid'))
+      }
       const payload = {
         ...values,
         neon_color: typeof values.neon_color === 'string' ? values.neon_color.trim() : '',
         traffic_cap_gb: Number(values.traffic_cap_gb ?? 0) || 0,
-        expires_at: values.expires_at
-          ? Math.floor(new Date(values.expires_at as string).getTime() / 1000) || 0
-          : 0,
+        expires_at: values.expires_at ? Math.floor(expiresMs / 1000) : 0,
       }
       return edit
         ? request(`/api/resellers/${edit.id}`, { method: 'PUT', body: JSON.stringify(payload) })
@@ -690,18 +703,48 @@ export function Resellers() {
     onSuccess: invalidate,
     onError: (e: Error) => message.error(e.message),
   })
+  // One idempotency key per wallet intent (reseller+kind+amount):
+  // a retry after a timeout replays the same order_id so the server
+  // dedupes instead of charging twice; changing the amount is a new
+  // intent and gets a new key.
+  const walletIntent = useRef<{ key: string; orderId: string } | null>(null)
   const walletMove = useMutation({
-    mutationFn: (values: { kind: string; amount: number }) =>
-      post(`/api/resellers/${walletFor?.id}/wallet`, { action: values.kind, kind: 'admin', amount: values.amount, order_id: `ui-${Date.now()}` }),
-    onSuccess: () => { walletForm.resetFields(); setWalletFor(null); invalidate(); message.success(L(f, 'انجام شد', 'Done')) },
+    mutationFn: (values: { kind: string; amount: number }) => {
+      if (!walletFor) throw new Error(L(f, 'نماینده انتخاب نشده است', 'No reseller selected'))
+      if (!values.amount || values.amount <= 0) throw new Error(L(f, 'مبلغ را وارد کنید', 'Enter an amount'))
+      const intentKey = `${walletFor.id}|${values.kind}|${values.amount}`
+      if (walletIntent.current?.key !== intentKey) {
+        walletIntent.current = { key: intentKey, orderId: `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` }
+      }
+      return post<{ applied?: boolean }>(`/api/resellers/${walletFor.id}/wallet`, {
+        action: values.kind,
+        kind: 'admin',
+        amount: values.amount,
+        order_id: walletIntent.current.orderId,
+      })
+    },
+    onSuccess: (r) => {
+      walletIntent.current = null
+      walletForm.resetFields()
+      setWalletFor(null)
+      invalidate()
+      if (r?.applied === false) {
+        message.warning(L(f, 'این عملیات قبلاً اعمال شده بود؛ دوباره شارژ/کسر نشد', 'This operation was already applied; it was not charged again'))
+      } else {
+        message.success(L(f, 'انجام شد', 'Done'))
+      }
+    },
     onError: (e: Error) => message.error(e.message),
   })
   const savePayg = useMutation({
     // Merge over the loaded settings so a field the form does not edit
     // (display_dns_price) is never sent back as zero/undefined.
-    mutationFn: (values: PaygSettings) => {
+    mutationFn: async (values: PaygSettings) => {
       if (!data.data?.payg) throw new Error(L(f, 'تنظیمات هنوز بارگذاری نشده است', 'Settings not loaded yet'))
-      return post('/api/payg/settings', { ...data.data.payg, ...values })
+      // Merge over a fresh read, not the page-load snapshot, so a
+      // field changed elsewhere since is not reverted by this save.
+      const fresh = await request<{ payg: PaygSettings }>('/api/resellers')
+      return post('/api/payg/settings', { ...fresh.payg, ...values })
     },
     onSuccess: () => { invalidate(); message.success(L(f, 'ذخیره شد', 'Saved')) },
     onError: (e: Error) => message.error(e.message),
@@ -712,6 +755,7 @@ export function Resellers() {
   useSeedOnStoredChange(
     (data.data?.payg ?? {}) as unknown as Record<string, unknown>,
     (key, value) => paygForm.setFieldValue(key, value),
+    (key) => paygForm.getFieldValue(key),
   )
 
   const resellerFormValues = (r: ResellerRow) => ({
@@ -744,7 +788,7 @@ export function Resellers() {
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+      <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
         <Typography.Title level={3} style={{ margin: 0 }}>{L(f, 'نماینده‌ها', 'Resellers')}</Typography.Title>
         <Button type="primary" onClick={() => { form.resetFields(); setCreateOpen(true) }}>
           {L(f, 'نماینده جدید', 'New reseller')}
@@ -755,7 +799,7 @@ export function Resellers() {
       {themes.error && !themes.data && <LoadError error={themes.error} onRetry={() => void themes.refetch()} />}
       <Card>
         <Table<ResellerRow>
-          rowKey="id" loading={data.isLoading}
+          rowKey="id" loading={data.isLoading} scroll={{ x: 'max-content' }}
           dataSource={data.data?.resellers ?? []} pagination={false}
           columns={[
             { title: L(f, 'نام کاربری', 'Username'), dataIndex: 'username' },
@@ -849,7 +893,7 @@ export function Resellers() {
             <Input dir="ltr" disabled={!!edit} />
           </Form.Item>
           <Form.Item name="password" label={L(f, edit ? 'رمز جدید (خالی = بدون تغییر)' : 'رمز عبور', edit ? 'New password (empty = keep)' : 'Password')}
-            rules={edit ? [] : [{ required: true }]}>
+            rules={edit ? [{ min: 10, message: L(f, 'رمز جدید حداقل ۱۰ نویسه باشد', 'New password must be at least 10 characters') }] : [{ required: true, min: 10, message: L(f, 'رمز عبور حداقل ۱۰ نویسه باشد', 'Password must be at least 10 characters') }]}>
             <Input.Password dir="ltr" autoComplete="new-password" />
           </Form.Item>
           <Form.Item name="brand_name" label={L(f, 'نام برند', 'Brand name')}><Input /></Form.Item>
@@ -903,13 +947,14 @@ export function Resellers() {
             okText={L(f, 'بله، انجام بده', 'Yes, do it')} cancelText={L(f, 'انصراف', 'Cancel')}
             okButtonProps={{ danger: walletKind === 'debit', loading: walletMove.isPending, disabled: walletMove.isPending || !walletAmount }}
             onConfirm={() => { if (!walletMove.isPending) walletForm.submit() }}>
-            <Button type="primary" danger={walletKind === 'debit'} loading={walletMove.isPending} disabled={walletMove.isPending}>
+            <Button type="primary" danger={walletKind === 'debit'} loading={walletMove.isPending} disabled={walletMove.isPending || !walletAmount || walletAmount <= 0}>
               {L(f, 'انجام', 'Apply')}
             </Button>
           </Popconfirm>,
         ]}>
         <Typography.Paragraph>
-          {walletFor?.username} · {L(f, 'موجودی', 'Balance')}: {walletFor?.wallet?.balance_toman ?? '0'} {L(f, 'تومان', 'Toman')}
+          {walletFor?.username} · {L(f, 'موجودی', 'Balance')}:{' '}
+          {(data.data?.resellers.find((r) => r.id === walletFor?.id) ?? walletFor)?.wallet?.balance_toman ?? '0'} {L(f, 'تومان', 'Toman')}
         </Typography.Paragraph>
         <Form form={walletForm} layout="vertical" onFinish={(v) => walletMove.mutate(v)}
           initialValues={{ kind: 'credit', amount: 10000 }}>
@@ -919,7 +964,7 @@ export function Resellers() {
               { value: 'debit', label: L(f, 'کسر', 'Debit') },
             ]} />
           </Form.Item>
-          <Form.Item name="amount" label={L(f, 'مبلغ (تومان)', 'Amount (Toman)')} rules={[{ required: true }]}>
+          <Form.Item name="amount" label={L(f, 'مبلغ (تومان)', 'Amount (Toman)')} rules={[{ required: true, type: 'number', min: 1, message: L(f, 'مبلغ باید بیشتر از صفر باشد', 'Amount must be greater than zero') }]}>
             <InputNumber min={1} style={{ width: '100%' }} />
           </Form.Item>
         </Form>

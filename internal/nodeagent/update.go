@@ -30,12 +30,17 @@ type UpdateDirective struct {
 	Version string `json:"version"`
 	URL     string `json:"url"`
 	SHA256  string `json:"sha256"`
+	// IssuedAt identifies this issuance: a directive the node
+	// already rolled back is refused, but an admin re-issuing the
+	// same version later (new IssuedAt) is a deliberate retry.
+	IssuedAt int64 `json:"issued_at,omitempty"`
 }
 
 type stagedUpdate struct {
 	Version  string `json:"version"`
 	SHA256   string `json:"sha256"`
 	StagedAt int64  `json:"staged_at"`
+	IssuedAt int64  `json:"issued_at,omitempty"`
 }
 
 func (c *InstanceConfig) stagedUpdateBinary() string {
@@ -48,6 +53,20 @@ func (c *InstanceConfig) stagedUpdateMeta() string {
 
 func (c *InstanceConfig) appliedUpdateMeta() string {
 	return filepath.Join(c.DataDir, "update-applied.json")
+}
+
+// failedUpdateMeta records the issuance that failed health and was
+// rolled back, so the same directive is never staged again (the
+// panel also clears it, but the node must not depend on that).
+func (c *InstanceConfig) failedUpdateMeta() string {
+	return filepath.Join(c.DataDir, "update-failed.json")
+}
+
+func (c *InstanceConfig) recordFailedUpdate(meta stagedUpdate) {
+	raw, err := json.Marshal(meta)
+	if err == nil {
+		_ = writeFileAtomic(c.failedUpdateMeta(), raw, 0o644)
+	}
 }
 
 // officialUpdatePrefix is the ONLY download source a panel-pushed
@@ -115,7 +134,7 @@ func (a *Agent) maybeStageUpdate(d *UpdateDirective) {
 	if d == nil || d.Version == "" || d.URL == "" || d.SHA256 == "" {
 		return
 	}
-	key := d.Version + "|" + strings.ToLower(d.SHA256)
+	key := d.Version + "|" + strings.ToLower(d.SHA256) + "|" + strconv.FormatInt(d.IssuedAt, 10)
 	a.mu.Lock()
 	if a.updateKey == key {
 		a.mu.Unlock()
@@ -167,6 +186,17 @@ func (a *Agent) stageUpdate(ctx context.Context,
 		}
 	}
 	want := strings.ToLower(strings.TrimSpace(d.SHA256))
+	if raw, err := os.ReadFile(a.cfg.failedUpdateMeta()); err == nil {
+		var failed stagedUpdate
+		if json.Unmarshal(raw, &failed) == nil &&
+			failed.Version == d.Version && failed.SHA256 == want &&
+			failed.IssuedAt == d.IssuedAt {
+			// This exact issuance already failed and rolled
+			// back. Report it (the panel clears the directive)
+			// instead of downloading and failing again.
+			return "failed-rolled-back:" + d.Version, nil
+		}
+	}
 	if len(want) != 64 {
 		return "", fmt.Errorf("update sha256 malformed")
 	}
@@ -261,7 +291,7 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	}
 	meta, _ := json.Marshal(stagedUpdate{
 		Version: d.Version, SHA256: want,
-		StagedAt: time.Now().Unix()})
+		StagedAt: time.Now().Unix(), IssuedAt: d.IssuedAt})
 	if err := writeFileAtomic(a.cfg.stagedUpdateMeta(), meta,
 		0o644); err != nil {
 		return "", err

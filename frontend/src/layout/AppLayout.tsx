@@ -68,7 +68,7 @@ const LEGACY_TAB: Record<string, string> = {
 export default function AppLayout() {
   const { t } = useTranslation()
   const fa = i18n.language === 'fa'
-  const { mode, setMode } = useMode()
+  const { mode, setMode, slogan } = useMode()
   const { data: me } = useMe()
   const { data: cfg } = useConfig()
   const nav = useNavigate()
@@ -94,7 +94,7 @@ export default function AppLayout() {
     if (section) setOpenKeys((k) => (k.includes(section) ? k : [...k, section]))
   }
 
-  const isAdmin = !me || me.role === 'admin'
+  const isAdmin = me?.role === 'admin'
   const rawTab = new URLSearchParams(search).get('tab') ?? 'general'
   const settingsTab = SETTINGS_TABS.some((s) => s.tab === rawTab) ? rawTab : (LEGACY_TAB[rawTab] ?? 'general')
   const selected = pathname.startsWith('/api')
@@ -242,7 +242,7 @@ export default function AppLayout() {
   }
 
   const quickRow = (compact: boolean) =>
-    me?.role !== 'admin' ? null : (
+    me?.role !== 'admin' && me?.role !== 'operator' ? null : (
       <div
         style={{
           display: 'flex',
@@ -313,7 +313,7 @@ export default function AppLayout() {
         <>
           <span style={{ minWidth: 0, flex: 1 }}>
             <span className="rmd-side-brand-name">RMD PANEL</span>
-            <span className="rmd-side-brand-sub">{t('nav.masterPanel')}</span>
+            <span className="rmd-side-brand-sub">{slogan || t('nav.masterPanel')}</span>
           </span>
           <DownOutlined style={{ fontSize: 11, opacity: 0.6 }} />
         </>
@@ -525,9 +525,11 @@ function WeakPasswordModal({ username, totp, onDone }: { username: string; totp:
       keyboard={false}
       title={fa ? 'رمز عبور را عوض کنید' : 'Change your password'}
       okText={fa ? 'ذخیره رمز جدید' : 'Save new password'}
-      cancelButtonProps={{ style: { display: 'none' } }}
+      cancelText={fa ? 'خروج از حساب' : 'Sign out'}
+      cancelButtonProps={{ disabled: busy }}
       confirmLoading={busy}
-      onOk={() => form.submit()}
+      onCancel={() => { if (!busy) void signOut() }}
+      onOk={() => { if (!busy) form.submit() }}
     >
       <p>
         {fa
@@ -539,6 +541,7 @@ function WeakPasswordModal({ username, totp, onDone }: { username: string; totp:
         layout="vertical"
         initialValues={{ admin_username: username }}
         onFinish={async (v: { admin_username?: string; current_password: string; admin_password: string; code?: string }) => {
+          if (busy) return
           setBusy(true)
           try {
             const r = await post<{ token?: string }>('/api/config/server', v)
@@ -553,19 +556,24 @@ function WeakPasswordModal({ username, totp, onDone }: { username: string; totp:
         }}
       >
         <Form.Item name="admin_username" label={fa ? 'نام کاربری' : 'Username'}>
-          <Input autoComplete="username" />
+          <Input autoComplete="username" disabled={busy} />
         </Form.Item>
         <Form.Item name="current_password" label={fa ? 'رمز فعلی' : 'Current password'} rules={[{ required: true }]}>
-          <Input.Password autoComplete="current-password" />
+          <Input.Password autoComplete="current-password" disabled={busy} />
         </Form.Item>
-        <Form.Item name="admin_password" label={fa ? 'رمز جدید' : 'New password'} rules={[{ required: true, min: 10 }]}>
-          <Input.Password autoComplete="new-password" />
+        <Form.Item name="admin_password" label={fa ? 'رمز جدید' : 'New password'} rules={[{ required: true, min: 10, message: fa ? 'رمز جدید حداقل ۱۰ نویسه باشد' : 'New password must be at least 10 characters' }]}>
+          <Input.Password autoComplete="new-password" disabled={busy} />
         </Form.Item>
         {totp && (
-          <Form.Item name="code" label={fa ? 'کد دومرحله‌ای' : 'Two-factor code'} rules={[{ required: true }]}>
-            <Input inputMode="numeric" autoComplete="one-time-code" />
+          <Form.Item name="code" label={fa ? 'کد دومرحله‌ای' : 'Two-factor code'} rules={[{ required: true, pattern: /^\d{6}$/, message: fa ? 'کد دومرحله‌ای ۶ رقمی را وارد کنید' : 'Enter the 6-digit two-factor code' }]}>
+            <Input inputMode="numeric" autoComplete="one-time-code" maxLength={6} dir="ltr" disabled={busy} />
           </Form.Item>
         )}
+        <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+          {fa
+            ? 'اگر رمز فعلی یا کد دومرحله‌ای را ندارید، با «خروج از حساب» بیرون بروید؛ پنل تا عوض‌کردن رمز قفل می‌ماند.'
+            : 'If you do not have the current password or two-factor code, sign out instead; the panel stays locked until the password is changed.'}
+        </Typography.Text>
       </Form>
     </Modal>
   )

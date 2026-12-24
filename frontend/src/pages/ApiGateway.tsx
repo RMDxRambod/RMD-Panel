@@ -156,7 +156,7 @@ export default function ApiGateway() {
       <Card loading={!cfg} title={t('api.exposure')} extra={<Tag color={isPublic ? 'orange' : 'green'}>{isPublic ? t('api.bindPublic') : t('api.bindLocal')}</Tag>}>
         <Space orientation="vertical" style={{ width: '100%' }}>
           <Space align="start">
-            <Switch checked={isPublic} loading={bind.isPending} onChange={onToggle} aria-label={t('api.exposeLabel')} />
+            <Switch checked={isPublic} loading={bind.isPending} disabled={!cfg || bind.isPending} onChange={onToggle} aria-label={t('api.exposeLabel')} />
             <div>
               <Typography.Text strong>{t('api.exposeLabel')}</Typography.Text>
               <div>
@@ -169,15 +169,15 @@ export default function ApiGateway() {
         </Space>
       </Card>
 
-      <Card loading={!cfg} title={t('api.masterKey')} extra={<Button danger icon={<ReloadOutlined />} onClick={() => setRegen(true)}>{t('api.regenerate')}</Button>}>
+      <Card loading={!cfg} title={t('api.masterKey')} extra={<Button danger icon={<ReloadOutlined />} disabled={!cfg || rotate.isPending} onClick={() => setRegen(true)}>{t('api.regenerate')}</Button>}>
         <Space orientation="vertical" style={{ width: '100%' }}>
           <Typography.Text type="secondary">{t('api.masterKeyHelp')}</Typography.Text>
           <Space.Compact style={{ width: '100%' }}>
             <Input readOnly dir="ltr" value={key ? (shown ? key : mask(key)) : ''} placeholder={t('api.noKey')} style={{ fontFamily: 'monospace' }} aria-label={t('api.masterKey')} />
-            <Button icon={shown ? <EyeInvisibleOutlined /> : <EyeOutlined />} aria-label={shown ? t('api.hide') : t('api.show')} onClick={() => setShown((v) => !v)} />
+            <Button icon={shown ? <EyeInvisibleOutlined /> : <EyeOutlined />} disabled={!key} aria-label={shown ? t('api.hide') : t('api.show')} onClick={() => setShown((v) => !v)} />
           </Space.Compact>
           <div>
-            <CopyButton type="primary" text={key} label={t('api.copyKey')} />
+            <CopyButton type="primary" text={key} disabled={!key} label={t('api.copyKey')} />
           </div>
         </Space>
       </Card>
@@ -288,6 +288,12 @@ function ScopedKeysCard() {
   const [scopes, setScopes] = useState<string[]>(['read'])
   const [rate, setRate] = useState(300)
   const [editing, setEditing] = useState<ScopedKey | null>(null)
+  // Minting/upgrading/rotating an admin-scope key from a session
+  // needs reauth server-side (current_password + TOTP when on);
+  // the pending action waits here while ReauthModal collects it.
+  const [reauthFor, setReauthFor] = useState<
+    { kind: 'create' } | { kind: 'update' } | { kind: 'rotate'; key: ScopedKey } | null
+  >(null)
   const [editName, setEditName] = useState('')
   const [editScopes, setEditScopes] = useState<string[]>([])
   const [editRate, setEditRate] = useState(300)
@@ -307,43 +313,47 @@ function ScopedKeysCard() {
       ),
     })
   const create = useMutation({
-    mutationFn: () =>
+    mutationFn: (r?: Reauth) =>
       post<{ ok: boolean; data: { api_key: string } }>('/api/public-api/api-keys', {
         name: name || 'API key',
         scopes,
         rate_per_min: rate,
+        ...(r ?? {}),
       }),
     onSuccess: (r) => {
       invalidate()
       setName('')
+      setReauthFor(null)
       showOnce(r.data.api_key)
     },
-    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+    onError: (e, r) => { if (!r) void message.error(errText(e, L('Failed', 'انجام نشد'))) },
   })
   const update = useMutation({
-    mutationFn: () =>
+    mutationFn: (r?: Reauth) =>
       request(`/api/public-api/api-keys/${editing?.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ name: editName, scopes: editScopes, rate_per_min: editRate }),
+        body: JSON.stringify({ name: editName, scopes: editScopes, rate_per_min: editRate, ...(r ?? {}) }),
       }),
     onSuccess: () => {
       invalidate()
       setEditing(null)
+      setReauthFor(null)
       void message.success(L('Key updated', 'کلید ویرایش شد'))
     },
-    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+    onError: (e, r) => { if (!r) void message.error(errText(e, L('Failed', 'انجام نشد'))) },
   })
   const act = useMutation({
-    mutationFn: (v: { id: string; kind: 'rotate' | 'revoke' }) =>
+    mutationFn: (v: { id: string; kind: 'rotate' | 'revoke'; reauth?: Reauth }) =>
       v.kind === 'rotate'
-        ? post<{ ok: boolean; data: { api_key: string } }>(`/api/public-api/api-keys/${v.id}/rotate`, {})
+        ? post<{ ok: boolean; data: { api_key: string } }>(`/api/public-api/api-keys/${v.id}/rotate`, { ...(v.reauth ?? {}) })
         : request(`/api/public-api/api-keys/${v.id}`, { method: 'DELETE' }),
     onSuccess: (r: any, v) => {
       invalidate()
+      setReauthFor(null)
       if (v.kind === 'rotate' && r?.data?.api_key) showOnce(r.data.api_key)
       else void message.success(L('Done', 'انجام شد'))
     },
-    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+    onError: (e, v) => { if (!v.reauth) void message.error(errText(e, L('Failed', 'انجام نشد'))) },
   })
   return (
     <Card title={L('Scoped API keys', 'کلیدهای API با دسترسی جدا')}>
@@ -355,7 +365,7 @@ function ScopedKeysCard() {
           )}
         </Typography.Text>
         <Space wrap align="start">
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={L('Key name (e.g. my bot)', 'نام کلید (مثلاً ربات من)')} style={{ width: 200 }} />
+          <Input value={name} disabled={create.isPending} onChange={(e) => setName(e.target.value)} placeholder={L('Key name (e.g. my bot)', 'نام کلید (مثلاً ربات من)')} style={{ width: '100%', maxWidth: 200 }} />
           <Select
             mode="multiple"
             value={scopes}
@@ -365,7 +375,7 @@ function ScopedKeysCard() {
             placeholder="scopes"
           />
           <InputNumber value={rate} min={1} max={100000} onChange={(v) => setRate(v ?? 300)} addonAfter={L('/min', 'در دقیقه')} />
-          <Button type="primary" loading={create.isPending} disabled={scopes.length === 0} onClick={() => create.mutate()}>
+          <Button type="primary" loading={create.isPending} disabled={scopes.length === 0 || create.isPending} onClick={() => { if (create.isPending) return; if (scopes.includes('admin')) setReauthFor({ kind: 'create' }); else create.mutate(undefined) }}>
             {L('Create key', 'ساخت کلید')}
           </Button>
         </Space>
@@ -402,6 +412,7 @@ function ScopedKeysCard() {
                   <Space wrap>
                     <Button
                       size="small"
+                      disabled={act.isPending || update.isPending}
                       onClick={() => {
                         setEditing(k)
                         setEditName(k.name)
@@ -411,20 +422,26 @@ function ScopedKeysCard() {
                     >
                       {L('Edit', 'ویرایش')}
                     </Button>
-                    <Popconfirm
-                      title={L(
-                        `Rotate key “${k.name}”? The old key stops working immediately.`,
-                        `کلید «${k.name}» بچرخد؟ کلید قبلی همین حالا از کار می‌افتد.`,
-                      )}
-                      okText={L('Yes, rotate', 'بله، بچرخان')}
-                      cancelText={L('Cancel', 'انصراف')}
-                      okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
-                      onConfirm={() => { if (!act.isPending) act.mutate({ id: k.id, kind: 'rotate' }) }}
-                    >
-                      <Button size="small" loading={act.isPending} disabled={act.isPending}>
+                    {k.scopes.includes('admin') ? (
+                      <Button size="small" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) setReauthFor({ kind: 'rotate', key: k }) }}>
                         {L('Rotate', 'چرخش')}
                       </Button>
-                    </Popconfirm>
+                    ) : (
+                      <Popconfirm
+                        title={L(
+                          `Rotate key “${k.name}”? The old key stops working immediately.`,
+                          `کلید «${k.name}» بچرخد؟ کلید قبلی همین حالا از کار می‌افتد.`,
+                        )}
+                        okText={L('Yes, rotate', 'بله، بچرخان')}
+                        cancelText={L('Cancel', 'انصراف')}
+                        okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
+                        onConfirm={() => { if (!act.isPending) act.mutate({ id: k.id, kind: 'rotate' }) }}
+                      >
+                        <Button size="small" loading={act.isPending} disabled={act.isPending}>
+                          {L('Rotate', 'چرخش')}
+                        </Button>
+                      </Popconfirm>
+                    )}
                     <Popconfirm
                       title={L(`Revoke key “${k.name}”? It stops working immediately.`, `کلید «${k.name}» لغو شود؟ همین حالا از کار می‌افتد.`)}
                       okText={L('Yes, revoke', 'بله، لغو کن')}
@@ -453,7 +470,7 @@ function ScopedKeysCard() {
         keyboard={!update.isPending}
         cancelButtonProps={{ disabled: update.isPending }}
         okButtonProps={{ disabled: editScopes.length === 0 || update.isPending }}
-        onOk={() => update.mutate()}
+        onOk={() => { if (update.isPending) return; if (editScopes.includes('admin')) setReauthFor({ kind: 'update' }); else update.mutate(undefined) }}
         onCancel={() => { if (!update.isPending) setEditing(null) }}
       >
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
@@ -484,6 +501,29 @@ function ScopedKeysCard() {
           </div>
         </Space>
       </Modal>
+      <ReauthModal
+        open={!!reauthFor}
+        danger={reauthFor?.kind === 'rotate'}
+        title={L('Confirm with your password', 'تأیید با رمز عبور')}
+        body={L(
+          'An admin-scope key is a full-access credential, so creating, upgrading or rotating one needs your current password (and the two-factor code when it is on).',
+          'کلید با دسترسی ادمین یعنی دسترسی کامل؛ برای ساخت، ارتقا یا چرخش آن رمز فعلی‌تان لازم است (و کد دومرحله‌ای اگر فعال باشد).',
+        )}
+        okText={
+          reauthFor?.kind === 'create'
+            ? L('Create key', 'ساخت کلید')
+            : reauthFor?.kind === 'rotate'
+              ? L('Yes, rotate', 'بله، بچرخان')
+              : L('Save changes', 'ذخیرهٔ تغییرات')
+        }
+        onCancel={() => setReauthFor(null)}
+        onSubmit={async (r) => {
+          if (!reauthFor) return
+          if (reauthFor.kind === 'create') await create.mutateAsync(r)
+          else if (reauthFor.kind === 'update') await update.mutateAsync(r)
+          else await act.mutateAsync({ id: reauthFor.key.id, kind: 'rotate', reauth: r })
+        }}
+      />
     </Card>
   )
 }
@@ -617,7 +657,7 @@ function WebhooksCard() {
             options={WEBHOOK_EVENTS.map((e) => ({ value: e, label: e }))}
             placeholder="events"
           />
-          <Button type="primary" loading={create.isPending} disabled={!url.trim() || events.length === 0} onClick={() => create.mutate()}>
+          <Button type="primary" loading={create.isPending} disabled={!url.trim() || events.length === 0 || create.isPending} onClick={() => { if (!create.isPending) create.mutate() }}>
             {L('Add webhook', 'افزودن وبهوک')}
           </Button>
         </Space>
@@ -645,7 +685,7 @@ function WebhooksCard() {
             {
               title: L('Enabled', 'فعال'),
               render: (_, h) => (
-                <Switch checked={h.enabled} onChange={(v) => act.mutate({ id: h.id, kind: 'toggle', enabled: v })} aria-label={h.url} />
+                <Switch checked={h.enabled} loading={act.isPending} disabled={act.isPending} onChange={(v) => { if (!act.isPending) act.mutate({ id: h.id, kind: 'toggle', enabled: v }) }} aria-label={h.url} />
               ),
             },
             {
@@ -654,6 +694,7 @@ function WebhooksCard() {
                 <Space wrap>
                   <Button
                     size="small"
+                    disabled={act.isPending || update.isPending || rotateSecret.isPending}
                     onClick={() => {
                       setEditing(h)
                       setEditName(h.name ?? '')
@@ -665,7 +706,7 @@ function WebhooksCard() {
                   >
                     {L('Edit', 'ویرایش')}
                   </Button>
-                  <Button size="small" loading={act.isPending} onClick={() => act.mutate({ id: h.id, kind: 'test' })}>
+                  <Button size="small" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) act.mutate({ id: h.id, kind: 'test' }) }}>
                     {L('Test ping', 'تست پینگ')}
                   </Button>
                   <Popconfirm

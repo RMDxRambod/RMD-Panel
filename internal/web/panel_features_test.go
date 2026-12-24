@@ -126,10 +126,19 @@ func TestMultiAdminRoles(t *testing.T) {
 	if w := postJSON(t, h, "/api/clients/add", `{"name":"by-view","days":30}`, viewTok); w.Code != http.StatusForbidden {
 		t.Errorf("viewer create = %d, want 403", w.Code)
 	}
-	// Secret-bearing reads (master API key / DoH tokens) are admin-only
-	// for both non-admin roles, on the dashboard and on the REST API:
-	// reading the master key would be a full role bypass.
-	for _, path := range []string{"/api/config", "/api/settings",
+	// Round 3: /api/config is readable by operator/viewer with
+	// secrets redacted (the frontend needs the shape); the other
+	// secret-bearing reads stay admin-only.
+	for _, tok := range []string{viewTok, opTok} {
+		w := authedGet(t, h, "/api/config", tok)
+		if w.Code != http.StatusOK {
+			t.Errorf("non-admin GET /api/config = %d, want 200 redacted", w.Code)
+		}
+		if strings.Contains(w.Body.String(), "wpdns_live_testkey123") {
+			t.Errorf("non-admin /api/config leaks master api key")
+		}
+	}
+	for _, path := range []string{"/api/settings",
 		"/api/settings/regenerate-api-key", "/api/config/access",
 		"/api/v1/api-key", "/api/v2/sales-bot/config"} {
 		if w := authedGet(t, h, path, viewTok); w.Code != http.StatusForbidden {

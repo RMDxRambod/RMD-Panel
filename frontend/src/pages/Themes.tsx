@@ -3,7 +3,7 @@ import { App, Button, Card, Col, Empty, Input, Popconfirm, Row, Select, Space, T
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router'
-import { post, request } from '../api/client'
+import { downloadBlob, post, request } from '../api/client'
 import { LoadError, PageHeader } from '../components/ui'
 import { copyText, errText } from '../lib/panel'
 
@@ -100,12 +100,7 @@ export default function Themes() {
     setExporting(id)
     try {
       const data = await post<unknown>('/api/settings/themes', { action: 'export', id })
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = `${label}.rmd-theme.json`
-      a.click()
-      URL.revokeObjectURL(a.href)
+      downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), `${label}.rmd-theme.json`)
     } catch (e) {
       void message.error(errText(e, L('Theme download failed', 'دانلود تم انجام نشد')))
     } finally {
@@ -119,8 +114,9 @@ export default function Themes() {
         <PageHeader title={L('Import theme', 'وارد کردن تم')} subtitle={L('Raw CSS, RMD-THEME-1 JSON, or HTML — scripts and external resources are stripped.', 'CSS خام، JSON با فرمت RMD-THEME-1 یا HTML؛ اسکریپت و منابع خارجی حذف می‌شوند.')} />
         <Card>
           <Space orientation="vertical" size={12} style={{ width: '100%' }}>
-            <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={L('Theme name', 'نام تم')} style={{ maxWidth: 360 }} />
+            <Input value={name} disabled={themes.isLoading || act.isPending} onChange={(e) => setName(e.target.value)} placeholder={L('Theme name', 'نام تم')} style={{ maxWidth: 360 }} />
             <Input.TextArea
+              disabled={themes.isLoading || act.isPending}
               value={content}
               onChange={(e) => setContent(e.target.value)}
               rows={10}
@@ -132,6 +128,10 @@ export default function Themes() {
                 accept=".css,.json,.html,.htm,text/css,application/json,text/html"
                 showUploadList={false}
                 beforeUpload={async (file) => {
+                  if (file.size > 64 * 1024) {
+                    void message.error(L('Theme file is too large (max 64 KiB)', 'فایل تم بیش از حد بزرگ است (حداکثر ۶۴ کیلوبایت)'))
+                    return false
+                  }
                   setContent(await file.text())
                   if (!name) setName(file.name.replace(/\.[^.]+$/, ''))
                   return false
@@ -142,7 +142,7 @@ export default function Themes() {
               <Button
                 type="primary"
                 loading={act.isPending}
-                disabled={!content.trim()}
+                disabled={!content.trim() || content.length > 64 * 1024 || act.isPending || themes.isLoading}
                 onClick={() =>
                   act.mutate(
                     { action: 'import', name, content },
@@ -171,7 +171,7 @@ export default function Themes() {
                 <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <b style={{ flex: 1 }}>{t.name}</b>
                   {themes.data?.active_id === t.id && <Tag color="green">{L('Active', 'فعال')}</Tag>}
-                  <Button size="small" type="primary" onClick={() => act.mutate({ action: 'activate', id: t.id })}>
+                  <Button size="small" type="primary" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
                     {L('Activate', 'فعال‌سازی')}
                   </Button>
                   <Button size="small" loading={exporting === t.id} disabled={!!exporting} onClick={() => void exportTheme(t.id, t.name)}>
@@ -189,11 +189,11 @@ export default function Themes() {
                   <Popconfirm
                     title={L('Delete this theme?', 'این تم حذف شود؟')}
                     okText={L('Delete', 'حذف')}
-                    okButtonProps={{ danger: true }}
+                    okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
                     cancelText={L('Cancel', 'انصراف')}
-                    onConfirm={() => act.mutate({ action: 'delete', id: t.id })}
+                    onConfirm={() => { if (!act.isPending) act.mutate({ action: 'delete', id: t.id }) }}
                   >
-                    <Button size="small" danger>
+                    <Button size="small" danger loading={act.isPending} disabled={act.isPending}>
                       {L('Delete', 'حذف')}
                     </Button>
                   </Popconfirm>
@@ -213,6 +213,7 @@ export default function Themes() {
         subtitle={L('Activating a theme restyles the subscription portal immediately.', 'با فعال‌سازی، ظاهر پورتال اشتراک همان لحظه عوض می‌شود.')}
       />
       {themes.error && !themes.data && <LoadError error={themes.error} onRetry={() => void themes.refetch()} />}
+      {themes.isLoading && !themes.data && <Card loading />}
       <Row gutter={[16, 16]}>
         {(themes.data?.builtin ?? []).map((t) => (
           <Col key={t.id} xs={24} sm={12} xl={8}>
@@ -224,7 +225,7 @@ export default function Themes() {
             >
               <Preview style={t.style} fa={fa} />
               <Space wrap style={{ marginTop: 12 }}>
-                <Button type="primary" loading={act.isPending} onClick={() => act.mutate({ action: 'activate', id: t.id })}>
+                <Button type="primary" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
                   {L('Activate', 'فعال‌سازی')}
                 </Button>
                 <Button loading={exporting === t.id} disabled={!!exporting} onClick={() => void exportTheme(t.id, t.id)}>{L('Export', 'خروجی')}</Button>
@@ -251,7 +252,8 @@ export default function Themes() {
                   style={{ minWidth: 230 }}
                   value={r.theme_id ?? ''}
                   loading={act.isPending}
-                  onChange={(themeId) => act.mutate({ action: 'assign', id: themeId, reseller_id: r.reseller_id })}
+                  disabled={act.isPending}
+                  onChange={(themeId) => { if (!act.isPending) act.mutate({ action: 'assign', id: themeId, reseller_id: r.reseller_id }) }}
                   options={[
                     { value: '', label: L('Panel default theme', 'تم پیش‌فرض پنل') },
                     ...(themes.data?.builtin ?? []).map((t) => ({ value: t.id, label: fa ? t.name_fa : t.name_en })),

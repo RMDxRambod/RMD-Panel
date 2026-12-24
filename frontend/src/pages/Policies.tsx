@@ -48,8 +48,23 @@ function useRulesMutation() {
       if (prev) qc.setQueryData<ConfigResponse>(CONFIG_KEY, { ...prev, rules: { ...prev.rules, ...patch } })
       return { prev }
     },
-    onError: (e: Error, _patch, ctx) => {
-      if (ctx?.prev) qc.setQueryData(CONFIG_KEY, ctx.prev)
+    onError: (e: Error, patch, ctx) => {
+      // Roll back only this patch's keys, and only where the cache
+      // still holds our optimistic value: a concurrent save that
+      // landed meanwhile must not be reverted by our failure.
+      if (ctx?.prev) {
+        const cur = qc.getQueryData<ConfigResponse>(CONFIG_KEY)
+        if (cur) {
+          const rules = { ...cur.rules }
+          for (const k of Object.keys(patch)) {
+            if (JSON.stringify(rules[k]) === JSON.stringify(patch[k])) {
+              if (k in ctx.prev.rules) rules[k] = ctx.prev.rules[k]
+              else delete rules[k]
+            }
+          }
+          qc.setQueryData<ConfigResponse>(CONFIG_KEY, { ...cur, rules })
+        }
+      }
       void message.error(`${t('policies.saveFailed')}: ${e.message}`)
     },
     onSettled: () => void qc.invalidateQueries({ queryKey: CONFIG_KEY }),
@@ -58,15 +73,17 @@ function useRulesMutation() {
 
 // ---------------------------------------------------------------- custom rule editors
 
-function DomainListEditor({ listKey, wildcard, rules, hint }: { listKey: ListKey; wildcard: boolean; rules: Rules; hint: string }) {
+function DomainListEditor({ listKey, wildcard, rules, hint, needle = '' }: { listKey: ListKey; wildcard: boolean; rules: Rules; hint: string; needle?: string }) {
   const { readOnly } = useRole()
   const { t } = useTranslation()
   const save = useRulesMutation()
   const [text, setText] = useState('')
   const [error, setError] = useState('')
   const items = asList(rules[listKey])
+  const shownItems = needle ? items.filter((d) => d.toLowerCase().includes(needle)) : items
 
   const add = () => {
+    if (save.isPending || readOnly) return
     const parts = text.split(/[\s,]+/).filter(Boolean)
     if (!parts.length) return
     for (const p of parts) {
@@ -94,7 +111,7 @@ function DomainListEditor({ listKey, wildcard, rules, hint }: { listKey: ListKey
       <Typography.Text type="secondary">{hint}</Typography.Text>
       <Space.Compact style={{ width: '100%' }}>
         <Input
-          disabled={readOnly}
+          disabled={readOnly || save.isPending}
           value={text}
           status={error ? 'error' : undefined}
           placeholder={t('policies.custom.domainPlaceholder')}
@@ -114,12 +131,12 @@ function DomainListEditor({ listKey, wildcard, rules, hint }: { listKey: ListKey
       <List
         size="small"
         bordered
-        dataSource={items}
-        locale={{ emptyText: t('policies.custom.empty') }}
+        dataSource={shownItems}
+        locale={{ emptyText: needle ? t('policies.noMatch', { q: needle }) : t('policies.custom.empty') }}
         style={{ maxHeight: 280, overflowY: 'auto' }}
         renderItem={(d) => (
           <List.Item
-            actions={[<Button key="rm" type="text" danger size="small" disabled={readOnly} icon={<DeleteOutlined />} aria-label={t('policies.custom.remove')} onClick={() => save.mutate({ [listKey]: items.filter((x) => x !== d) })} />]}
+            actions={[<Button key="rm" type="text" danger size="small" loading={save.isPending} disabled={readOnly || save.isPending} icon={<DeleteOutlined />} aria-label={t('policies.custom.remove')} onClick={() => { if (!save.isPending) save.mutate({ [listKey]: items.filter((x) => x !== d) }) }} />]}
           >
             <Typography.Text code dir="ltr">{d}</Typography.Text>
           </List.Item>
@@ -154,7 +171,7 @@ function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; bus
             </div>
           )}
         </div>
-        <Switch checked={on} loading={busy} disabled={readOnly} onChange={onToggle} aria-label={p.name} />
+        <Switch checked={on} loading={busy} disabled={readOnly || busy} onChange={onToggle} aria-label={p.name} />
       </Flex>
       <Typography.Text type="secondary" style={{ fontSize: 13 }}>{p.desc}</Typography.Text>
     </Card>
@@ -235,7 +252,7 @@ export default function Policies() {
             const name = t(`policies.profile.${pr.id}.name`)
             return (
               <Col key={pr.id} xs={12} md={6}>
-                <Button block disabled={readOnly} style={{ height: 'auto', padding: '8px 12px', textAlign: 'start' }} loading={pr.keys.some((k) => pending.has(k))} onClick={() => setKeys(pr.keys, true, () => void message.success(t('policies.profileApplied', { name })))}>
+                <Button block disabled={readOnly || pr.keys.some((k) => pending.has(k))} style={{ height: 'auto', padding: '8px 12px', textAlign: 'start' }} loading={pr.keys.some((k) => pending.has(k))} onClick={() => setKeys(pr.keys, true, () => void message.success(t('policies.profileApplied', { name })))}>
                   <div style={{ fontWeight: 600 }}>{name}</div>
                   <div style={{ fontSize: 12, opacity: 0.65, whiteSpace: 'normal' }}>{t(`policies.profile.${pr.id}.desc`)}</div>
                 </Button>
@@ -245,7 +262,11 @@ export default function Policies() {
         </Row>
       </Card>
 
-      {visible.length === 0 && <Empty description={t('policies.noMatch', { q: q.trim() })} />}
+      {visible.length === 0 &&
+        !asList(rules.custom_blocked).some((d) => d.toLowerCase().includes(needle)) &&
+        !asList(rules.custom_direct).some((d) => d.toLowerCase().includes(needle)) && (
+          <Empty description={t('policies.noMatch', { q: q.trim() })} />
+        )}
 
       <Tabs
         activeKey={tab === 'custom' || visible.some((g) => g.id === tab) ? tab : (visible[0]?.id ?? 'custom')}
@@ -253,7 +274,7 @@ export default function Policies() {
         items={[
           ...visible.map((g) => ({
             key: g.id,
-            label: `${t(`policies.group.${g.id}.title`)} (${g.items.filter((p) => isOn(p.key)).length}/${g.items.length})`,
+            label: `${t(`policies.group.${g.id}.title`)} (${g.shown.filter((p) => isOn(p.key)).length}/${needle ? g.shown.length : g.items.length})`,
             children: (
               <>
                 <Typography.Paragraph type="secondary">{t(`policies.group.${g.id}.desc`)}</Typography.Paragraph>
@@ -275,8 +296,8 @@ export default function Policies() {
         <Typography.Paragraph type="secondary">{t('policies.custom.subtitle')}</Typography.Paragraph>
         <Tabs
           items={[
-            { key: 'blocked', label: `${t('policies.custom.blocked')} (${asList(rules.custom_blocked).length})`, children: <DomainListEditor listKey="custom_blocked" wildcard rules={rules} hint={t('policies.custom.blockedHint')} /> },
-            { key: 'direct', label: `${t('policies.custom.direct')} (${asList(rules.custom_direct).length})`, children: <DomainListEditor listKey="custom_direct" wildcard rules={rules} hint={t('policies.custom.directHint')} /> },
+            { key: 'blocked', label: `${t('policies.custom.blocked')} (${asList(rules.custom_blocked).length})`, children: <DomainListEditor listKey="custom_blocked" wildcard rules={rules} needle={needle} hint={t('policies.custom.blockedHint')} /> },
+            { key: 'direct', label: `${t('policies.custom.direct')} (${asList(rules.custom_direct).length})`, children: <DomainListEditor listKey="custom_direct" wildcard rules={rules} needle={needle} hint={t('policies.custom.directHint')} /> },
           ]}
         />
       </>

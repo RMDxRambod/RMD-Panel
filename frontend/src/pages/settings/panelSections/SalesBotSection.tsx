@@ -38,7 +38,10 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
   const initialized = useRef(false)
   const dirty = useRef(false)
   useEffect(() => {
-    if (bot.data && !initialized.current) {
+    // Reseed from fresh server state whenever there are no unsaved
+    // edits: a price changed in the bot (/setprice) or another tab
+    // must not leave this form editing (and re-saving) a stale copy.
+    if (bot.data && !dirty.current) {
       initialized.current = true
       // Gaming-only: legacy social/combined packages and trial edit as gaming.
       setPlans((bot.data.plans ?? []).map((p) => ({ ...p, profile_plan: 'gaming' })))
@@ -116,6 +119,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
     mutationFn: (body: unknown) => post('/api/settings/bot', body),
     onSuccess: async () => {
       setBotToken('')
+      dirty.current = false
       await qc.invalidateQueries({ queryKey: ['sales-bot'] })
       void message.success(L('Saved', 'ذخیره شد'))
     },
@@ -161,7 +165,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
   // built config too — otherwise that field can never be saved from
   // the connection card (e.g. BotWebPanel part="connection").
   const saveConnection = (nextEnabled: boolean) => {
-    if (!bot.data) return
+    if (!bot.data || saveBot.isPending) return
     const config = buildConfig()
     saveBot.mutate({
       enabled: nextEnabled,
@@ -171,6 +175,13 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
     })
   }
 
+  // The switch alone must not smuggle unsaved token/channel/config
+  // edits into a save: it sends only the new enabled state.
+  const toggleEnabled = (nextEnabled: boolean) => {
+    if (!bot.data || saveBot.isPending) return
+    saveBot.mutate({ enabled: nextEnabled })
+  }
+
   const saveConfig = () => {
     if (!bot.data) return
     const config = buildConfig()
@@ -178,7 +189,6 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
     saveBot.mutate({
       enabled,
       token: botToken,
-      channel_id: botChannel,
       config,
     })
   }
@@ -203,7 +213,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
       <Card title={L('Sales bot', 'ربات فروش')} loading={bot.isLoading}>
         <div style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <Switch checked={enabled} loading={saveBot.isPending} onChange={saveConnection} aria-label={L('Sales bot enabled', 'فعال بودن ربات فروش')} />
+            <Switch checked={enabled} loading={saveBot.isPending} disabled={saveBot.isPending} onChange={toggleEnabled} aria-label={L('Sales bot enabled', 'فعال بودن ربات فروش')} />
             <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
               {statusText}
@@ -216,7 +226,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
               <Input.Password
                 placeholder={bot.data?.has_token ? bot.data.token_masked : L('Bot token', 'توکن ربات')}
                 value={botToken}
-                onChange={(e) => setBotToken(e.target.value)}
+                onChange={(e) => { dirty.current = true; setBotToken(e.target.value) }}
                 dir="ltr"
                 style={{ textAlign: 'left' }}
               />
@@ -291,7 +301,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                 okText={L('Remove token', 'حذف توکن')}
                 okButtonProps={{ danger: true }}
                 cancelText={L('Cancel', 'انصراف')}
-                onConfirm={() => saveBot.mutate({ enabled: false, clear_token: true, channel_id: botChannel })}
+                onConfirm={() => { if (!saveBot.isPending) saveBot.mutate({ enabled: false, clear_token: true }) }}
               >
                 <Button danger type="text">
                   {L('Remove token', 'حذف توکن')}
@@ -477,9 +487,9 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                     label: L('Display name (optional)', 'نام نمایشی (اختیاری)'),
                     children: (
                       <Input
-                        value={p.name}
+                        value={displayName}
                         placeholder={profileLabel(p.profile_plan, fa)}
-                        onChange={(e) => upd({ name: e.target.value })}
+                        onChange={(e) => upd({ name: e.target.value, label_fa: e.target.value, label_en: e.target.value })}
                         aria-label={L('Display name', 'نام نمایشی')}
                       />
                     ),
@@ -538,10 +548,18 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                   seen.add(key)
                 }
                 if (!bot.data) return
-                // Plans only: enabled/channel_id from an unloaded or
-                // stale form must never overwrite the stored values.
+                // Plans plus the stored enabled state: the endpoint
+                // reads a missing enabled as false, so omitting it
+                // would switch the bot off. Channel/config from an
+                // unloaded or stale form are never sent. The single
+                // display-name field is the truth, so both labels
+                // follow it instead of a stale label overriding it.
                 saveBot.mutate({
-                  plans: plans.map((x) => ({ ...x, profile_plan: 'gaming', name: x.name.trim() || profileLabel('gaming', fa) })),
+                  enabled,
+                  plans: plans.map((x) => {
+                    const name = ((fa ? x.label_fa : x.label_en) || x.name).trim() || profileLabel('gaming', fa)
+                    return { ...x, profile_plan: 'gaming', name, label_fa: name, label_en: name }
+                  }),
                 })
               }}
             >
@@ -645,7 +663,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                       {cfgField('renewal_telegram_id', L('Renewal-reminder chat override (empty = manager)', 'مقصد جایگزین یادآوری تمدید (خالی = مدیر)'), false, true)}
                       {field(
                         L('Channel id override', 'آیدی کانال (اختیاری)'),
-                        <Input value={botChannel} dir="ltr" style={{ textAlign: 'left' }} onChange={(e) => setBotChannel(e.target.value)} />,
+                        <Input value={botChannel} dir="ltr" style={{ textAlign: 'left' }} onChange={(e) => { dirty.current = true; setBotChannel(e.target.value) }} />,
                       )}
                     </div>
                   </Space>

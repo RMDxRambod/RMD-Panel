@@ -31,7 +31,7 @@ class BotFeaturesTest(DnsSalesTest):
         bot.process_update(photo_msg(111))
         order = self.db("SELECT * FROM sales_orders")[0]
         self.assertEqual(order["kind"], "wallet")
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         conn = self.conn()
         self.assertEqual(
@@ -68,7 +68,7 @@ class BotFeaturesTest(DnsSalesTest):
         order = self.db("SELECT * FROM sales_orders")[0]
         self.assertEqual(order["price"], 80000)
         self.assertEqual(order["discount_code"], "OFF20")
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         self.assertEqual(
             self.db("SELECT used_count FROM sales_discounts")[0]
@@ -281,7 +281,7 @@ class BotFeaturesTest(DnsSalesTest):
         bot.process_update(cb(222, "ds:offer:" + offer_id))
         bot.process_update(photo_msg(222))
         order = self.db("SELECT * FROM sales_orders")[0]
-        bot.process_update(cb(999, "ds:adm:ok:" + order["id"],
+        bot.process_update(cb(999, "ds:adm:okc:" + order["id"],
                               username="admin"))
         conn = self.conn()
         self.assertEqual(

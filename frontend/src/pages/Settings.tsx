@@ -9,7 +9,7 @@ import {
   RightOutlined,
   SafetyCertificateOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, Card, Segmented as AntSegmented, Space, Typography } from 'antd'
+import { Alert, Button, Card, Segmented as AntSegmented, Skeleton, Space, Typography } from 'antd'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router'
@@ -132,7 +132,7 @@ function AdvancedSettings({ sub, onSub }: { sub: AdvancedTab | null; onSub: (k: 
 export default function Settings() {
   const { t } = useTranslation()
   const [params, setParams] = useSearchParams()
-  const { error, data, refetch } = useConfig()
+  const { error, data, refetch, isLoading } = useConfig()
   const { tab: active, sub } = resolveTab(params.get('tab'), params.get('sub'))
 
   const panes: Record<Tab, ReactNode> = {
@@ -159,17 +159,23 @@ export default function Settings() {
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%', minWidth: 0 }}>
       <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
-      {error && !data && (
+      {error && !data ? (
+        // A failed config load must not leave editable forms seeded
+        // with empty defaults that a save would write over the stored
+        // settings: show the error and retry only.
         <Alert
           type="error"
           showIcon
           title={errText(error, t('shared.failed'))}
           action={
-            <a onClick={() => void refetch()}>{t('common.retry')}</a>
+            <Button size="small" onClick={() => void refetch()}>{t('common.retry')}</Button>
           }
         />
+      ) : isLoading && !data ? (
+        <Card><Skeleton active paragraph={{ rows: 6 }} /></Card>
+      ) : (
+        <div style={{ minWidth: 0 }}>{panes[active]}</div>
       )}
-      <div style={{ minWidth: 0 }}>{panes[active]}</div>
     </Space>
   )
 }

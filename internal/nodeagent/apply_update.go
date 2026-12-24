@@ -118,6 +118,10 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		return nil
 	} else {
 		healthErr := err
+		// Record the failed issuance before anything else, so
+		// the same directive can never be staged again — even if
+		// the rollback itself struggles.
+		a.cfg.recordFailedUpdate(meta)
 		if rbErr := copyFileAtomic(prev, a.binaryPath, 0o755); rbErr != nil {
 			return fmt.Errorf("update %s failed health check (%v) and rollback copy failed: %w",
 				meta.Version, healthErr, rbErr)

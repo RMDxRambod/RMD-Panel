@@ -24,6 +24,7 @@ export default function BrandSection() {
       ? { neon: brand.data.customer_neon_color || brand.data.neon_color, slogan: brand.data.slogan ?? '' }
       : {},
     (key, value) => (key === 'neon' ? setNeon(value) : setSlogan(value)),
+    (key) => (key === 'neon' ? neon : slogan),
   )
 
   const saveBrand = useMutation({
@@ -43,8 +44,8 @@ export default function BrandSection() {
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{L('Neon colour', 'رنگ نئون')}</Typography.Text>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6, flexWrap: 'wrap' }}>
-            <ColorPicker value={neon} onChange={(c) => setNeon(c.toHexString())} showText />
-            <Button type="text" size="small" loading={saveBrand.isPending} onClick={() => saveBrand.mutate({ neon_color: '' })}>
+            <ColorPicker value={neon} disabled={!brand.data || saveBrand.isPending} onChange={(c) => setNeon(c.toHexString())} showText />
+            <Button type="text" size="small" loading={saveBrand.isPending} disabled={!brand.data || saveBrand.isPending} onClick={() => saveBrand.mutate({ neon_color: '' })}>
               {L('Use default colour', 'رنگ پیش‌فرض')}
             </Button>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -57,6 +58,7 @@ export default function BrandSection() {
           <Input
             placeholder={L('Slogan under RMD PANEL', 'شعار زیر RMD PANEL')}
             value={slogan}
+            disabled={!brand.data || saveBrand.isPending}
             maxLength={120}
             onChange={(e) => setSlogan(e.target.value)}
             style={{ marginTop: 6 }}
@@ -65,6 +67,7 @@ export default function BrandSection() {
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{L('Panel language', 'زبان پنل')}</Typography.Text>
           <Select
+            disabled={!brand.data || saveBrand.isPending}
             value={fa ? 'fa' : 'en'}
             style={{ width: '100%', marginTop: 6 }}
             options={[
@@ -73,11 +76,21 @@ export default function BrandSection() {
             ]}
             onChange={(language) => {
               const prev = i18n.language
+              try {
+                localStorage.setItem('wpdns_ui_lang', language)
+              } catch {
+                /* storage blocked */
+              }
               void i18n.changeLanguage(language)
               saveBrand.mutate(
                 { language },
                 {
                   onError: () => {
+                    try {
+                      localStorage.setItem('wpdns_ui_lang', prev)
+                    } catch {
+                      /* storage blocked */
+                    }
                     void i18n.changeLanguage(prev)
                     void message.error(L('Language was not saved', 'زبان ذخیره نشد'))
                   },
@@ -87,7 +100,7 @@ export default function BrandSection() {
           />
         </div>
         <div>
-          <Button type="primary" loading={saveBrand.isPending} onClick={() => saveBrand.mutate({ neon_color: neon, slogan })}>
+          <Button type="primary" loading={saveBrand.isPending} disabled={!brand.data || saveBrand.isPending} onClick={() => saveBrand.mutate({ neon_color: neon, slogan: slogan.trim() })}>
             {L('Save', 'ذخیره')}
           </Button>
         </div>

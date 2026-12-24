@@ -375,6 +375,7 @@ class Advanced1032Test(unittest.TestCase):
             zf.writestr("app.py", "# old app\n")
             zf.writestr("dns_sales.py", "# old sales\n")
             zf.writestr("miniapp.py", "# old mini\n")
+            zf.writestr("gateways.py", "# old gateways\n")
             zf.writestr("../evil.py", "evil")
         install_dir = tempfile.mkdtemp()
         with open(os.path.join(install_dir, "app.py"), "w") as fh:

@@ -107,6 +107,205 @@ def order_code(order_id):
     return "ORD-" + str(order_id or "")[:8].upper()
 
 
+# Marker stored in sales_orders.discount_code when the discount
+# is the first-purchase percent (no sales_discounts row). The
+# pending order itself is the atomic reservation.
+FIRST_BUY_CODE = "__FIRST_BUY__"
+MAX_OPEN_TICKETS = 5
+CODE_ATTEMPT_LIMIT = 10
+CODE_ATTEMPT_WINDOW = 3600
+
+
+def parse_amount_text(value, allow_negative=False,
+                      max_abs=10 ** 12):
+    """Strict whole-Toman amount, or None when invalid.
+
+    Grouped/Persian digits are accepted as typed; decimals,
+    exponents, embedded text and over-cap values are rejected
+    instead of being mangled by stripping non-digits
+    ("50.5" must never become 505, "-5000" never +5000).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        amount = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return None
+        amount = int(value)
+    else:
+        text = str(value or "").strip().translate(str.maketrans(
+            "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩−",
+            "01234567890123456789-"))
+        text = re.sub(r"[\s,٬_]", "", text)
+        if not re.fullmatch(r"[+-]?\d+" if allow_negative
+                            else r"\+?\d+", text or ""):
+            return None
+        amount = int(text)
+    if abs(amount) > max_abs:
+        return None
+    if amount < 0 and not allow_negative:
+        return None
+    return amount
+
+
+def _ensure_code_attempts(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS sales_code_attempts("
+        "scope TEXT NOT NULL,telegram_user_id TEXT NOT NULL,"
+        "kind TEXT NOT NULL,created_at INTEGER NOT NULL)")
+
+
+def code_attempt_allowed(conn, scope, telegram_user_id, kind,
+                         now=None):
+    """False after CODE_ATTEMPT_LIMIT failed guesses/hour."""
+    now = int(now or time.time())
+    try:
+        _ensure_code_attempts(conn)
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM sales_code_attempts "
+            "WHERE scope=? AND telegram_user_id=? AND kind=? "
+            "AND created_at>=?",
+            (scope, str(telegram_user_id), kind,
+             now - CODE_ATTEMPT_WINDOW)).fetchone()["c"]
+    except Exception:
+        return True
+    return count < CODE_ATTEMPT_LIMIT
+
+
+def record_code_failure(conn, scope, telegram_user_id, kind,
+                        now=None):
+    """Record a failed code guess; commits so the caller's
+    rollback of the failed action cannot erase the attempt."""
+    now = int(now or time.time())
+    try:
+        _ensure_code_attempts(conn)
+        conn.execute(
+            "INSERT INTO sales_code_attempts(scope,"
+            "telegram_user_id,kind,created_at) VALUES(?,?,?,?)",
+            (scope, str(telegram_user_id), kind, now))
+        conn.execute(
+            "DELETE FROM sales_code_attempts WHERE created_at<?",
+            (now - CODE_ATTEMPT_WINDOW,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+
+
+def create_support_ticket(conn, scope, telegram_user_id, username,
+                          text, department="", has_photo=False,
+                          now=None):
+    """Insert one support ticket with cap + duplicate guard.
+
+    Returns (ticket_id, created). An identical open ticket from
+    the same buyer within a day is a duplicate submission, not
+    a new ticket. Raises ProvisionError on empty text or when
+    the buyer already has MAX_OPEN_TICKETS open tickets.
+    Caller commits.
+    """
+    now = int(now or time.time())
+    text = str(text or "").strip()[:3000]
+    if len(text) < 3 and not has_photo:
+        raise ProvisionError("متن تیکت را بنویسید.")
+    duplicate = conn.execute(
+        "SELECT id FROM sales_tickets WHERE scope=? AND "
+        "telegram_user_id=? AND text=? AND status='open' AND "
+        "created_at>=? ORDER BY created_at DESC LIMIT 1",
+        (scope, str(telegram_user_id), text,
+         now - 86400)).fetchone()
+    if duplicate is not None:
+        return duplicate["id"], False
+    open_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM sales_tickets WHERE scope=? "
+        "AND telegram_user_id=? AND status='open'",
+        (scope, str(telegram_user_id))).fetchone()["c"]
+    if open_count >= MAX_OPEN_TICKETS:
+        raise ProvisionError(
+            "تیکت باز شما زیاد است؛ اول پاسخ تیکت‌های قبلی را "
+            "بگیرید.")
+    ticket_id = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO sales_tickets(id,scope,telegram_user_id,"
+        "username,text,has_photo,status,created_at,department) "
+        "VALUES(?,?,?,?,?,?, 'open',?,?)",
+        (ticket_id, scope, str(telegram_user_id),
+         str(username or ""), text, 1 if has_photo else 0, now,
+         str(department or "")[:40]))
+    master.emit_webhook_event(conn, "ticket.created", {
+        "ticket": {"id": ticket_id, "scope": scope,
+                   "telegram_user_id": str(telegram_user_id),
+                   "username": str(username or ""), "text": text,
+                   "department": str(department or "")[:40],
+                   "status": "open"}}, now=now)
+    return ticket_id, True
+
+
+def claim_form_token(conn, token, now=None):
+    """One-time web form token (double-submit guard).
+
+    Returns True when this submission owns the token. An empty
+    token is allowed for legacy/direct callers; forms rendered
+    by the panel always carry one, so an accidental double
+    submit of the same form is rejected. Caller commits.
+    """
+    token = str(token or "").strip()[:128]
+    if not token:
+        return True
+    now = int(now or time.time())
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS sales_form_tokens("
+        "token TEXT PRIMARY KEY,created_at INTEGER NOT NULL)")
+    conn.execute(
+        "DELETE FROM sales_form_tokens WHERE created_at<?",
+        (now - 7 * 86400,))
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO sales_form_tokens(token,"
+        "created_at) VALUES(?,?)", (token, now))
+    return cur.rowcount > 0
+
+
+def payment_method_label(method, lang="fa", settings=None):
+    method = str(method or "")
+    base = method[len("split:"):] if method.startswith(
+        "split:") else method
+    if base == "card":
+        label = "کارت‌به‌کارت" if lang == "fa" else "Card-to-card"
+    elif base == "wallet":
+        label = "کیف پول" if lang == "fa" else "Wallet"
+    elif base.startswith("gateway:"):
+        import gateways as gw
+        gateway_id = base.split(":", 1)[1]
+        config = ((settings or {}).get("gateways") or {}).get(
+            gateway_id)
+        label = gw.gateway_label(gateway_id, lang, config)
+    else:
+        label = base or "—"
+    if method.startswith("split:"):
+        label = ("کیف پول + " + label) if lang == "fa" else \
+            ("Wallet + " + label)
+    return label
+
+
+def receipt_in_use(conn, owner, receipt_file_id,
+                   exclude_order_id=""):
+    """True when this receipt already backs another live order.
+
+    The same card receipt (Telegram file_id or mini-app/web
+    image data) must never fund two orders/charges in one bot:
+    a pending or approved order holding it blocks reuse. A
+    rejected order does not (the transfer was not accepted).
+    """
+    receipt = str(receipt_file_id or "")
+    if not receipt:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM sales_orders WHERE owner=? AND "
+        "receipt_file_id=? AND status IN ('pending','approved') "
+        "AND id<>? LIMIT 1",
+        (owner, receipt, exclude_order_id or "")).fetchone()
+    return row is not None
+
+
 # ---------------------------------------------------------------------------
 # settings
 # ---------------------------------------------------------------------------
@@ -140,6 +339,8 @@ def main_settings(app, conn):
         "default_node_id": master.get_setting(
             conn, "dns_sales_default_node_id", ""),
         "brand": "RMD PANEL",
+        "public_base": (app.cfg.get("central_url") or
+                        master.CENTRAL_URL).rstrip("/"),
         "referral_percent": master.get_int_setting(
             conn, "dns_sales_referral_percent", 0, 0, 100),
         "gateways": load_gateway_config(
@@ -208,6 +409,10 @@ def reseller_settings(app, conn, reseller):
         "default_node_id": "",
         "brand": reseller["brand_name"] or reseller["name"] or
         "فروشگاه اشتراک",
+        # Buyer-facing base is the shared reseller domain,
+        # never the admin/central domain.
+        "public_base": master.reseller_login_url(
+            app, conn).rsplit("/reseller/login", 1)[0],
         "referral_percent": int(
             reseller["bot_referral_percent"] or 0)
         if "bot_referral_percent" in reseller.keys() else 0,
@@ -473,8 +678,10 @@ def normalize_bot_config(raw):
     }
     cfg["first_buy_percent"] = _int(cfg["first_buy_percent"], 0, 0, 100)
     cfg["min_charge"] = _int(cfg["min_charge"], 1000, 100, 10 ** 9)
+    # min>max stays visible so save paths can reject it
+    # instead of silently clamping max up to min.
     cfg["max_charge"] = _int(cfg["max_charge"], 100000000,
-                             cfg["min_charge"], 10 ** 10)
+                             100, 10 ** 10)
     amounts = []
     if isinstance(cfg["charge_amounts"], list):
         for value in cfg["charge_amounts"][:8]:
@@ -726,11 +933,14 @@ def first_buy_off(conn, settings, user_id, price):
         "first_buy_percent") or 0)
     if percent <= 0 or user_id is None:
         return 0
+    # A pending purchase already reserves the first-buy slot:
+    # two concurrent checkouts must not both get the discount.
+    # Wallet/panel-wallet charges are not purchases.
     seen = conn.execute(
         "SELECT 1 FROM sales_orders WHERE owner=? AND "
-        "telegram_user_id=? AND status='approved' AND kind<>'wallet' "
-        "LIMIT 1", (settings.get("scope", MAIN),
-                    str(user_id))).fetchone()
+        "telegram_user_id=? AND status IN ('pending','approved') "
+        "AND kind IN ('dns','reseller') LIMIT 1",
+        (settings.get("scope", MAIN), str(user_id))).fetchone()
     if seen:
         return 0
     return max(0, min(int(price), int(price) * percent // 100))
@@ -859,7 +1069,7 @@ def stats_range(conn, owner, start=0, end=None):
 
 def transfer_wallet(conn, scope, from_id, to_id, amount, now=None):
     """Move buyer-wallet balance inside one bot, with ledger."""
-    amount = int(amount or 0)
+    amount = parse_amount_text(amount, max_abs=10 ** 10) or 0
     if amount <= 0:
         raise ProvisionError("مبلغ انتقال باید بیشتر از صفر باشد.")
     if str(from_id) == str(to_id):
@@ -1067,7 +1277,10 @@ def apply_cashback(app, conn, order):
     price for a plain card order, only external_amount for a
     split wallet+card order (the wallet share earns no cashback).
     """
-    if order["kind"] in ("wallet", "panel_wallet"):
+    if order["kind"] in ("wallet", "panel_wallet", "reseller"):
+        # A panel purchase price is credited back in full as
+        # panel-wallet balance; cashback on top would create
+        # value from nothing.
         return 0
     settings = settings_for(app, conn, order["owner"]) or {}
     cfg = settings.get("config") or {}
@@ -1870,7 +2083,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
             conn, user["reseller_id"], now)
         conn.execute(
             "UPDATE node_users SET plan=?,traffic_cap_bytes=?,"
-            "max_clients=?,expires_at=?,updated_at=? "
+            "max_clients=?,expires_at=?,enabled=1,updated_at=? "
             "WHERE id=?",
             (plan, values["traffic_cap_bytes"],
              max_clients or int(user["max_clients"] or 0), expires,
@@ -2376,8 +2589,10 @@ def discount_amount(discount, price):
 
 def apply_referral_commission(app, conn, order):
     """Credit the buyer's referrer after an approved paid order."""
-    if order["kind"] in ("wallet", "panel_wallet") or \
-            int(order["price"] or 0) <= 0:
+    if order["kind"] in ("wallet", "panel_wallet", "reseller") \
+            or int(order["price"] or 0) <= 0:
+        # Panel price returns as panel-wallet balance, so a
+        # referral commission on it would double-count value.
         return 0
     settings = settings_for(app, conn, order["owner"])
     if not feature_on(settings, "referral"):
@@ -2407,7 +2622,9 @@ def apply_referral_commission(app, conn, order):
         "telegram_user_id=?", (order["owner"], referrer)).fetchone()
     if not exists:
         return 0
-    amount = int(order["price"]) * percent // 100
+    # External money only: the wallet share was already
+    # charged/credited once and must not earn commission again.
+    amount = order_external_amount(order) * percent // 100
     if amount <= 0:
         return 0
     wallet_move(conn, order["owner"], referrer, amount,
@@ -2426,7 +2643,8 @@ def create_order(conn, owner, offer, telegram_user_id,
                  price=None, payment_method="card",
                  discount_code="", discount_off=0, node_mode="",
                  invite_code="", wallet_amount=None,
-                 wallet_tx_kind="purchase"):
+                 wallet_tx_kind="purchase",
+                 pending_exempt=False):
     """Create a pending order; caller commits/rolls back.
 
     Split payment (payment_method 'split:card' or
@@ -2442,53 +2660,99 @@ def create_order(conn, owner, offer, telegram_user_id,
     """
     if not kind_allowed(conn, owner, offer["kind"]):
         raise ProvisionError("this product is not on sale")
-    # Stock/cap reservation is atomic with the order insert: take
-    # the write lock first, then recount, so two concurrent buyers
-    # cannot both claim the last unit. Caller commits as before.
-    stock = 0
+    now = int(now or time.time())
+    total = int(offer["price"] or 0) if price is None \
+        else int(price)
+    discount_code = (discount_code or "").strip().upper()
+    # One write lock for every reservation below (stock, panel
+    # cap, pending limit, receipt dedupe, first-buy slot and
+    # discount use) so concurrent orders cannot race past any
+    # of them. Caller commits/rolls back as before.
+    began = False
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        began = True
+    reserved = 0
     try:
-        stock = int(offer["stock_limit"] or 0) \
-            if "stock_limit" in offer.keys() else 0
-    except Exception:
+        if total < 0 or total > 10 ** 12 or \
+                int(discount_off or 0) < 0 or \
+                int(discount_off or 0) > 10 ** 12:
+            raise ProvisionError("مبلغ سفارش معتبر نیست.")
+        if not pending_exempt:
+            # The bot's own admins are exempt (they test-buy).
+            try:
+                if conn.execute(
+                        "SELECT 1 FROM sales_bot_admins WHERE "
+                        "scope=? AND telegram_user_id=?",
+                        (owner, str(telegram_user_id))).fetchone():
+                    pending_exempt = True
+                elif owner == MAIN:
+                    row = conn.execute(
+                        "SELECT value FROM settings WHERE "
+                        "key='bot_manager_chat_id'").fetchone()
+                    pending_exempt = bool(row) and \
+                        str(row[0]) == str(telegram_user_id)
+                else:
+                    row = conn.execute(
+                        "SELECT bot_admin_telegram_id FROM "
+                        "resellers WHERE id=?", (owner,)).fetchone()
+                    pending_exempt = bool(row) and \
+                        str(row[0] or "") == str(telegram_user_id)
+            except Exception:
+                pending_exempt = False
+        if not pending_exempt:
+            limit = int(bot_config(conn, owner).get(
+                "pending_limit") or 0)
+            if limit:
+                pending = conn.execute(
+                    "SELECT COUNT(*) AS c FROM sales_orders "
+                    "WHERE owner=? AND telegram_user_id=? AND "
+                    "status='pending'",
+                    (owner, str(telegram_user_id))
+                ).fetchone()["c"]
+                if pending >= limit:
+                    raise ProvisionError(
+                        "سفارش در انتظار شما زیاد است؛ اول "
+                        "تکلیف آن‌ها مشخص شود.")
+        if receipt_file_id and receipt_in_use(
+                conn, owner, receipt_file_id):
+            raise ProvisionError(
+                "این رسید قبلاً برای سفارش دیگری ثبت شده "
+                "است؛ رسید تازه بفرستید.")
         stock = 0
-    if stock or offer["kind"] == "reseller":
-        began = False
-        if not conn.in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
-            began = True
+        try:
+            stock = int(offer["stock_limit"] or 0) \
+                if "stock_limit" in offer.keys() else 0
+        except Exception:
+            stock = 0
         if stock and offer_sold_count(conn, offer["id"]) >= stock:
-            if began:
-                conn.rollback()
             raise ProvisionError("ظرفیت این پلن تمام شده است.")
         if offer["kind"] == "reseller" and \
                 panel_sales_cap_reached(conn):
-            if began:
-                conn.rollback()
             raise ProvisionError("ظرفیت فروش پنل تمام شده است.")
-    now = int(now or time.time())
-    order_id = uuid.uuid4().hex
-    discount_code = (discount_code or "").strip().upper()
-    reserved = 0
-    if discount_code:
-        # Reserve the discount use atomically with the pending
-        # order: BEGIN IMMEDIATE takes the write lock up front so a
-        # concurrent order cannot slip between the max_uses check
-        # and the claim (the conditional UPDATE in _reserve_discount
-        # is the claim itself). Caller commits/rolls back as before.
-        began = False
-        if not conn.in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
-            began = True
-        try:
+        if discount_code == FIRST_BUY_CODE:
+            # Atomic first-buy reservation: this pending order
+            # holds the slot until approved (consumed) or
+            # rejected/expired (released).
+            seen = conn.execute(
+                "SELECT 1 FROM sales_orders WHERE owner=? AND "
+                "telegram_user_id=? AND status IN "
+                "('pending','approved') AND kind IN "
+                "('dns','reseller') LIMIT 1",
+                (owner, str(telegram_user_id))).fetchone()
+            if seen:
+                raise ProvisionError(
+                    "تخفیف خرید اول قبلاً استفاده شده است.")
+            reserved = 1
+        elif discount_code:
             discount_code = _reserve_discount(
                 conn, owner, discount_code, now)
             reserved = 1
-        except Exception:
-            if began:
-                conn.rollback()
-            raise
-    total = int(offer["price"] or 0) if price is None \
-        else int(price)
+    except Exception:
+        if began:
+            conn.rollback()
+        raise
+    order_id = uuid.uuid4().hex
     split = is_split_method(payment_method)
     if offer["kind"] in ("wallet", "panel_wallet") and \
             (split or wallet_amount):
@@ -2559,7 +2823,11 @@ def create_order(conn, owner, offer, telegram_user_id,
 def create_wallet_order(conn, owner, amount, telegram_user_id,
                         telegram_username="", receipt_file_id="",
                         receipt_kind="", receipt_text="",
-                        payment_method="card", now=None):
+                        payment_method="card", now=None,
+                        pending_exempt=False):
+    amount = parse_amount_text(amount, max_abs=10 ** 10)
+    if not amount:
+        raise ProvisionError("مبلغ شارژ معتبر نیست.")
     offer = {"id": "", "kind": "wallet", "plan": "gaming",
              "allowed_plans": '["gaming"]', "price": int(amount),
              "title_fa": "شارژ کیف پول", "title_en": "Wallet charge",
@@ -2569,14 +2837,19 @@ def create_wallet_order(conn, owner, amount, telegram_user_id,
     return create_order(
         conn, owner, offer, telegram_user_id, telegram_username,
         receipt_file_id, receipt_kind, receipt_text, now=now,
-        price=int(amount), payment_method=payment_method)
+        price=int(amount), payment_method=payment_method,
+        pending_exempt=pending_exempt)
 
 
 def create_panel_wallet_order(conn, amount, telegram_user_id,
                               reseller_id, telegram_username="",
                               receipt_file_id="", receipt_kind="",
                               receipt_text="",
-                              payment_method="card", now=None):
+                              payment_method="card", now=None,
+                              pending_exempt=False):
+    amount = parse_amount_text(amount, max_abs=10 ** 10)
+    if not amount:
+        raise ProvisionError("مبلغ شارژ معتبر نیست.")
     """Charge order for a reseller panel wallet (main bot only).
     The buyer wallet is never touched; approval credits only the
     panel wallet named by renew_reseller_id."""
@@ -2599,7 +2872,8 @@ def create_panel_wallet_order(conn, amount, telegram_user_id,
         conn, MAIN, offer, telegram_user_id, telegram_username,
         receipt_file_id, receipt_kind, receipt_text,
         renew_reseller_id=reseller_id, now=now,
-        price=int(amount), payment_method=payment_method)
+        price=int(amount), payment_method=payment_method,
+        pending_exempt=pending_exempt)
 
 
 def get_order(conn, order_id):
@@ -2845,6 +3119,15 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
 
 
 def _redelivery_text(app, conn, order, lang):
+    if order["kind"] == "wallet":
+        balance = wallet_balance(
+            conn, order["owner"], order["telegram_user_id"])
+        return ("✅ کیف پول شما شارژ شد.\nمبلغ: %s\nموجودی: %s"
+                % (fmt_price(order["price"], lang),
+                   fmt_price(balance, lang)) if lang == "fa"
+                else "✅ Wallet charged.\nAmount: %s\n"
+                "Balance: %s" % (fmt_price(order["price"], lang),
+                                 fmt_price(balance, lang)))
     if order["kind"] == "panel_wallet" and \
             order["provisioned_reseller_id"]:
         wallet = master.get_reseller_wallet(
@@ -2921,6 +3204,15 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
             or order["status"] != "rejected" \
             or int(order["receipt_resubmits"] or 0) >= 3:
         return False
+    # A receipt can only replace a card-to-card payment: a
+    # rejected/expired gateway or wallet order must never be
+    # turned into a manually approvable receipt order.
+    if split_base_method(order["payment_method"]) != "card":
+        return False
+    if receipt_file_id and receipt_in_use(
+            conn, order["owner"], receipt_file_id,
+            exclude_order_id=order_id):
+        return False
     cur = conn.execute(
         "UPDATE sales_orders SET status='pending',receipt_file_id=?,"
         "receipt_kind=?,receipt_text=?,reject_reason='',"
@@ -2964,7 +3256,26 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
         conn.execute(
             "UPDATE sales_orders SET wallet_reserved=1 "
             "WHERE id=?", (order_id,))
-    if order["discount_code"]:
+    if order["discount_code"] == FIRST_BUY_CODE:
+        seen = conn.execute(
+            "SELECT 1 FROM sales_orders WHERE owner=? AND "
+            "telegram_user_id=? AND id<>? AND status IN "
+            "('pending','approved') AND kind IN "
+            "('dns','reseller') LIMIT 1",
+            (order["owner"], str(telegram_user_id),
+             order_id)).fetchone()
+        if seen:
+            if wallet_share:
+                wallet_move(conn, order["owner"],
+                            order["telegram_user_id"],
+                            wallet_share, "wallet_refund",
+                            order_id, now=now)
+            undo()
+            return False
+        conn.execute(
+            "UPDATE sales_orders SET discount_reserved=1 "
+            "WHERE id=?", (order_id,))
+    elif order["discount_code"]:
         try:
             _reserve_discount(conn, order["owner"],
                               order["discount_code"], now)
@@ -3416,8 +3727,10 @@ class DnsSalesBot:
             # Uploaded in the web panel; Telegram fetches it from
             # the panel's public banner endpoint.
             import hashlib as _hl
-            base = (self.app.cfg.get("central_url")
-                    or master.CENTRAL_URL).rstrip("/")
+            base = str(settings.get("public_base") or "").rstrip(
+                "/")
+            if not base.startswith("https://"):
+                return
             banner = "%s/sales/banner/%s/%s?v=%s" % (
                 base, self.scope, section,
                 _hl.sha256(banner.encode()).hexdigest()[:12])
@@ -3469,10 +3782,27 @@ class DnsSalesBot:
         self.present(token, chat_id, esc(text), markup, message_id)
 
     def server_status_line(self, conn, lang):
-        rows = conn.execute(
-            "SELECT * FROM gateways WHERE enabled=1 AND "
-            "approval_status='approved' AND owner_reseller_id=''"
-        ).fetchall()
+        if self.scope == MAIN:
+            rows = conn.execute(
+                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "approval_status='approved' AND "
+                "owner_reseller_id=''").fetchall()
+        else:
+            # A reseller bot reports only its own/assigned
+            # servers, never the upstream fleet.
+            rows = conn.execute(
+                "SELECT DISTINCT g.* FROM gateways g JOIN "
+                "nodes n ON n.gateway_id=g.id JOIN "
+                "reseller_nodes rn ON rn.node_id=n.id WHERE "
+                "rn.reseller_id=? AND g.enabled=1 AND "
+                "g.approval_status='approved'",
+                (self.scope,)).fetchall()
+            own = conn.execute(
+                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "approval_status='approved' AND "
+                "owner_reseller_id=?", (self.scope,)).fetchall()
+            rows = list(rows) + [g for g in own if g["id"] not
+                                 in {r["id"] for r in rows}]
         online = any(master.gateway_online(g, self.app.now())
                      for g in rows)
         if lang == "fa":
@@ -3632,10 +3962,7 @@ class DnsSalesBot:
     def _panel_charge_amount_message(self, conn, settings, token,
                                      chat_id, lang, user, text,
                                      data):
-        digits = "".join(ch for ch in text.translate(
-            str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
-            if ch.isdigit())
-        amount = int(digits or 0)
+        amount = parse_amount_text(text) or 0
         prices = master.payg_prices(conn)
         if amount < prices["min_charge"]:
             self.send(token, chat_id, esc(
@@ -3817,13 +4144,14 @@ class DnsSalesBot:
         if offer is None:
             return 0, None
         base = offer_price(conn, offer)
-        off = int(data.get("discount_off") or 0)
-        if settings is not None:
-            off = max(off, campaign_off(
-                settings, base, now=self.app.now()))
-            if user_id is not None:
-                off = max(off, first_buy_off(
-                    conn, settings, user_id, base))
+        if settings is not None and user_id is not None:
+            off, _code = self._effective_off(
+                conn, data, settings, user_id)
+        else:
+            off = int(data.get("discount_off") or 0)
+            if settings is not None:
+                off = max(off, campaign_off(
+                    settings, base, now=self.app.now()))
         return max(0, base - off), offer
 
     def _effective_off(self, conn, data, settings, user_id):
@@ -3833,14 +4161,23 @@ class DnsSalesBot:
         if offer is None:
             return 0, ""
         base = offer_price(conn, offer)
-        best = int(data.get("discount_off") or 0)
-        code = data.get("discount_code", "") if best else ""
+        # Recalculate at purchase time: a code entered earlier
+        # may have expired, filled up, or changed value, and
+        # the offer price may have moved since it was quoted.
+        best, code = 0, ""
+        stored = str(data.get("discount_code") or "")
+        if stored:
+            discount = find_discount(
+                conn, self.scope, stored, now=self.app.now())
+            if discount is not None:
+                best = discount_amount(discount, base)
+                code = discount["code"] if best else ""
         camp = campaign_off(settings, base, now=self.app.now())
         if camp > best:
             best, code = camp, ""
         first = first_buy_off(conn, settings, user_id, base)
         if first > best:
-            best, code = first, ""
+            best, code = first, FIRST_BUY_CODE
         return best, code
 
     def show_payment_methods(self, conn, settings, token, chat_id,
@@ -4512,10 +4849,12 @@ class DnsSalesBot:
                     order["reject_reason"], REJECT_REASONS["other"])
                 lines.append("   ❌ %s" % esc(
                     reason[0] if lang == "fa" else reason[1]))
-                rows.append([btn(
-                    "%s %s" % (tr(lang, "resend_receipt"),
-                               order_code(order["id"])),
-                    "ds:resend:" + order["id"])])
+                if split_base_method(
+                        order["payment_method"]) == "card":
+                    rows.append([btn(
+                        "%s %s" % (tr(lang, "resend_receipt"),
+                                   order_code(order["id"])),
+                        "ds:resend:" + order["id"])])
         rows.append([btn("⬅️ کیف پول", "ds:wallet")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
@@ -4571,9 +4910,25 @@ class DnsSalesBot:
                 esc(order["telegram_user_id"]),
                 ("\nتمدید است." if order["renew_user_id"] or
                  order["renew_reseller_id"] else "")))
-        markup = kb(
-            [btn(tr(lang, "approve"), "ds:adm:ok:" + order["id"]),
-             btn(tr(lang, "reject"), "ds:adm:no:" + order["id"])])
+        text += "\nروش پرداخت: %s" % esc(payment_method_label(
+            order["payment_method"], lang, settings))
+        if order["status"] == "pending" and \
+                order["kind"] not in ("wallet", "panel_wallet") \
+                and split_base_method(
+                    order["payment_method"]) == "card":
+            # Only a card receipt is manually approvable; a
+            # wallet/gateway order has no receipt to check and
+            # must not offer approve.
+            markup = kb(
+                [btn("✅ بررسی و تأیید",
+                     "ds:adm:ok:" + order["id"]),
+                 btn(tr(lang, "reject"),
+                     "ds:adm:no:" + order["id"])])
+        elif order["status"] == "pending":
+            markup = kb([btn(tr(lang, "reject"),
+                             "ds:adm:no:" + order["id"])])
+        else:
+            markup = None
         for admin_id in targets:
             try:
                 if order["receipt_file_id"] and str(
@@ -5792,6 +6147,46 @@ class DnsSalesBot:
         user_id = user.get("id")
         sub = parts[2] if len(parts) > 2 else ""
         cfg = settings.get("config") or {}
+        # Extra admins are operators, not owners: money-moving
+        # and destination-changing actions stay primary-only
+        # (card destination, gateways, prices, discounts,
+        # bulk charge, wallet adjust, backup/export, panel
+        # money). They can still review orders and tickets.
+        if not self.is_primary(settings, user_id):
+            primary_only = {
+                "backup", "restore", "restoreconfirm", "export",
+                "bulkcharge", "bulkchargeok", "bulkextendok",
+                "bulkmenu", "camp", "disc", "discnew", "gw",
+                "offer", "offernew", "cardmode", "panelcharge",
+                "paneltoggle", "panelmode", "nodeupd", "admin",
+                "feature", "tog", "sched", "schednew", "join",
+                "jointest", "deptdel", "edudel", "eduedit",
+                "reportnow"}
+            sensitive_set = {
+                "card_number", "card_holder", "min_charge",
+                "max_charge", "charge_amounts", "card_cashback",
+                "card_auto_minutes", "bulk_charge",
+                "bulk_extend", "campaign_percent",
+                "campaign_days", "campaign_title", "first_buy",
+                "referral_percent", "wallet_user", "admin_add",
+                "report_group", "donate_url", "payg_display",
+                "payg_fixed", "payg_user", "payg_min",
+                "panel_min_balance", "panel_cap"}
+            blocked = sub in primary_only or (
+                sub == "set" and len(parts) > 3 and
+                (parts[3] in sensitive_set or
+                 parts[3].startswith("panel_"))) or (
+                sub == "user" and len(parts) > 4 and
+                parts[4] in ("wallet", "panelwallet", "extend",
+                             "subtoggle"))
+            if blocked:
+                conn.commit()
+                self.present(
+                    token, chat_id, esc(
+                        "فقط ادمین اصلی می‌تواند این کار را انجام دهد."),
+                    kb([btn(tr(lang, "back"), "ds:adm")]),
+                    message_id)
+                return
         def done(section, intro):
             conn.commit()
             fresh = self._fresh(conn)
@@ -6496,7 +6891,8 @@ class DnsSalesBot:
                 info = self.api(token, "getWebhookInfo", {})
                 text = ("✅ ربات وصل است: @%s\nاتصال تلگرام: %s" %
                         ((me or {}).get("username", "—"),
-                         (info or {}).get("url") or "ثبت نشده"))
+                         "ثبت شده" if (info or {}).get("url")
+                         else "ثبت نشده"))
             except Exception as exc:
                 text = "❌ تست اتصال ناموفق بود: %s" % str(exc)[:200]
             self._log(conn, user_id, "connection_test")
@@ -6715,15 +7111,15 @@ class DnsSalesBot:
             return True
 
         def num(value=None):
-            digits = (text if value is None else value).translate(
-                str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
-                              "01234567890123456789"))
-            digits = re.sub(r"[^\d-]", "", digits)
-            try:
-                return int(digits)
-            except ValueError:
-                return None
+            return parse_amount_text(
+                text if value is None else value,
+                allow_negative=True)
 
+        if state in ("awaiting_broadcast", "awaiting_restore") \
+                and not self.is_primary(settings, user_id):
+            self.clear_session(conn, user_id)
+            conn.commit()
+            return fail("فقط ادمین اصلی می‌تواند این کار را انجام دهد.")
         if state == "awaiting_broadcast":
             self.clear_session(conn, user_id)
             sent = broadcast(self.app, conn, self.scope,
@@ -6744,8 +7140,9 @@ class DnsSalesBot:
             try:
                 payload = json.loads(payload_text or "{}")
                 if not isinstance(payload, dict) or \
-                        payload.get("format") != \
-                        "RMD-BOT-SETTINGS-1":
+                        payload.get("format") not in (
+                            "BOT-SETTINGS-1",
+                            "RMD-BOT-SETTINGS-1"):
                     raise ValueError("format")
             except ValueError:
                 return fail("این فایل بکاپ تنظیمات ربات نیست؛ "
@@ -6764,6 +7161,26 @@ class DnsSalesBot:
         if state != "adm_input":
             return finish(None, "")
         field = data.get("field", "")
+        if not self.is_primary(settings, user_id) and (
+                field in {
+                    "card_number", "card_holder", "min_charge",
+                    "max_charge", "charge_amounts",
+                    "card_cashback", "card_auto_minutes",
+                    "bulk_charge", "bulk_extend",
+                    "campaign_percent", "campaign_days",
+                    "campaign_title", "first_buy",
+                    "referral_percent", "wallet_user",
+                    "wallet_amount", "user_panel_wallet_amount",
+                    "panel_wallet_amount", "admin_add",
+                    "discount_code", "discount_percent",
+                    "discount_max", "gift_amount", "gift_max",
+                    "offer_price", "offer_stock",
+                    "user_extend_days", "report_group",
+                    "donate_url"}
+                or field.startswith("panel_")):
+            self.clear_session(conn, user_id)
+            conn.commit()
+            return fail("فقط ادمین اصلی می‌تواند این کار را انجام دهد.")
         # -- multi-step wizards --------------------------------------
         if field == "discount_code":
             code = re.sub(r"[^A-Za-z0-9_-]", "", text).upper()
@@ -7211,6 +7628,16 @@ class DnsSalesBot:
             value = num()
             if value is None or not lo <= value <= hi:
                 return fail("عدد درست بفرستید:")
+            if key in ("min_charge", "max_charge"):
+                other = cfg.get("max_charge" if key ==
+                                "min_charge" else "min_charge")
+                if other and ((key == "min_charge" and
+                               value > int(other)) or
+                              (key == "max_charge" and
+                               value < int(other))):
+                    return fail(
+                        "حداقل شارژ نمی‌تواند از حداکثر بیشتر "
+                        "باشد:")
             if key == "antispam_max":
                 anti = dict(cfg.get("antispam") or {})
                 anti["max_messages"] = value
@@ -7326,7 +7753,8 @@ class DnsSalesBot:
             if self.scope != MAIN:
                 return finish("panels",
                               "این بخش فقط در ربات اصلی است.")
-            amount = int(re.sub(r"[^0-9]", "", text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))) or 0)
+            amount = parse_amount_text(
+                text, allow_negative=True) or 0
             reseller_id = str(data.get("reseller_id") or "")
             if amount <= 0 or not master.get_reseller(
                     conn, reseller_id):
@@ -7414,12 +7842,72 @@ class DnsSalesBot:
                      message_id)
 
     def admin_decide(self, conn, settings, token, chat_id, lang,
-                     user_id, order_id, approve, message_id=None):
+                     user_id, order_id, approve, message_id=None,
+                     confirm=False):
         order = get_order(conn, order_id)
         if order is None or order["owner"] != self.scope:
             self.present(token, chat_id, esc("سفارش پیدا نشد."),
                          kb([btn(tr(lang, "back"), "ds:adm")]),
                          message_id)
+            return
+        if approve and order["status"] != "pending":
+            # Already decided: never re-deliver from approve;
+            # redelivery is its own explicit action.
+            self.present(token, chat_id, esc(
+                "این سفارش قبلاً تعیین تکلیف شده است."),
+                kb([btn(tr(lang, "pending_orders"),
+                        "ds:adm:pending")]), message_id)
+            return
+        if approve and split_base_method(
+                order["payment_method"]) != "card":
+            self.present(token, chat_id, esc(
+                "این سفارش کارت‌به‌کارت نیست و تأیید دستی "
+                "ندارد؛ پرداختش خودکار بررسی می‌شود."),
+                kb([btn(tr(lang, "pending_orders"),
+                        "ds:adm:pending")]), message_id)
+            return
+        if approve and not self.is_primary(settings, user_id) \
+                and str(order["telegram_user_id"]) == str(user_id):
+            self.present(token, chat_id, esc(
+                "ادمین اضافه نمی‌تواند سفارش خودش را تأیید "
+                "کند."),
+                kb([btn(tr(lang, "pending_orders"),
+                        "ds:adm:pending")]), message_id)
+            return
+        if approve and not confirm:
+            # Two-step: show exactly what is being approved
+            # (method, amounts, receipt) before any delivery.
+            receipt = ("عکس رسید" if order["receipt_file_id"]
+                       else "متن رسید" if order["receipt_text"]
+                       else "بدون رسید")
+            lines = [
+                "🧾 تأیید سفارش %s" % order_code(order_id),
+                order["offer_title"] or order["kind"],
+                "مبلغ: %s" % fmt_price(order["price"], lang),
+                "روش پرداخت: %s" % payment_method_label(
+                    order["payment_method"], lang, settings),
+            ]
+            if int(order["wallet_amount"] or 0):
+                lines.append("سهم کیف پول: %s · سهم کارت: %s" % (
+                    fmt_price(order["wallet_amount"], lang),
+                    fmt_price(order_external_amount(order),
+                              lang)))
+            lines.append("رسید: %s" % receipt)
+            if order["receipt_text"]:
+                lines.append("متن رسید: %s" %
+                             str(order["receipt_text"])[:200])
+            lines.append("خریدار: %s (%s)" % (
+                "@" + order["telegram_username"]
+                if order["telegram_username"] else "—",
+                order["telegram_user_id"]))
+            lines.append("با تأیید، سفارش تحویل می‌شود. "
+                         "ادامه بدهم؟")
+            self.present(
+                token, chat_id, esc("\n".join(lines)),
+                kb([btn("✅ بله، تأیید و تحویل",
+                        "ds:adm:okc:" + order_id)],
+                   [btn(tr(lang, "back"), "ds:adm:pending")]),
+                message_id)
             return
         if not approve:
             rows = [[btn(label[0] if lang == "fa" else label[1],
@@ -7652,6 +8140,34 @@ class DnsSalesBot:
             if not settings or not settings["enabled"] or \
                     not settings["token"]:
                 return False
+            update_id = update.get("update_id") \
+                if isinstance(update, dict) else None
+            if isinstance(update_id, int) and \
+                    not isinstance(update_id, bool):
+                # Claim before handling: Telegram retries a
+                # webhook whose response was lost, and a retry
+                # must never create a second order/ticket/
+                # charge. The claim is committed up front; a
+                # handler failure after partial side effects
+                # still does not re-execute on retry.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS "
+                    "sales_processed_updates(scope TEXT NOT "
+                    "NULL,update_id INTEGER NOT NULL,"
+                    "created_at INTEGER NOT NULL,PRIMARY KEY"
+                    "(scope,update_id))")
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO "
+                    "sales_processed_updates(scope,update_id,"
+                    "created_at) VALUES(?,?,?)",
+                    (self.scope, update_id, self.app.now()))
+                conn.execute(
+                    "DELETE FROM sales_processed_updates WHERE "
+                    "created_at<?",
+                    (self.app.now() - 7 * 86400,))
+                conn.commit()
+                if cur.rowcount == 0:
+                    return True
             token = settings["token"]
             if isinstance(update.get("callback_query"), dict):
                 return self.handle_callback(
@@ -7902,10 +8418,19 @@ class DnsSalesBot:
                           kb([btn(tr(lang, "menu"), "ds:menu")]))
                 return True
         elif data.get("kind") == "wallet":
-            order = create_wallet_order(
-                conn, self.scope, int(data.get("amount") or 0),
-                user_id, user.get("username", ""), file_id, kind,
-                text, now=self.app.now())
+            try:
+                order = create_wallet_order(
+                    conn, self.scope,
+                    int(data.get("amount") or 0), user_id,
+                    user.get("username", ""), file_id, kind,
+                    text, now=self.app.now())
+            except ProvisionError as exc:
+                conn.rollback()
+                self.clear_session(conn, user_id)
+                conn.commit()
+                self.send(token, chat_id, esc(str(exc)),
+                          kb([btn(tr(lang, "menu"), "ds:menu")]))
+                return True
         else:
             offer = get_offer(conn, data.get("offer_id", ""))
             if not offer_sellable(conn, self.scope, offer):
@@ -7951,6 +8476,34 @@ class DnsSalesBot:
                 # identical receipt changes nothing. For a split
                 # order the wallet share was already deducted at
                 # creation, so a re-sent receipt deducts nothing.
+                if file_id and receipt_in_use(
+                        conn, self.scope, file_id,
+                        exclude_order_id=dup["id"]):
+                    self.clear_session(conn, user_id)
+                    conn.commit()
+                    self.send(token, chat_id, esc(
+                        "این رسید قبلاً برای سفارش دیگری ثبت "
+                        "شده است؛ رسید تازه بفرستید."
+                        if lang == "fa" else
+                        "This receipt was already used for "
+                        "another order."),
+                        kb([btn(tr(lang, "menu"), "ds:menu")]))
+                    return True
+                if (dup["receipt_file_id"], dup["receipt_kind"],
+                        dup["receipt_text"]) == (
+                        file_id, kind, text[:2000]):
+                    self.clear_session(conn, user_id)
+                    conn.commit()
+                    self.send(token, chat_id, esc(
+                        "🧾 رسید سفارش %s قبلاً ثبت شده و در "
+                        "انتظار تأیید مدیر است."
+                        % order_code(dup["id"])
+                        if lang == "fa" else
+                        "🧾 Receipt for order %s is already "
+                        "registered." % order_code(dup["id"])),
+                        kb([btn(tr(lang, "orders"), "ds:orders")],
+                           [btn(tr(lang, "menu"), "ds:menu")]))
+                    return True
                 if (dup["receipt_file_id"], dup["receipt_kind"],
                         dup["receipt_text"]) != (
                         file_id, kind, text[:2000]):
@@ -7963,6 +8516,32 @@ class DnsSalesBot:
                          self.app.now(), self.app.now(), dup["id"]))
                 order = get_order(conn, dup["id"])
             else:
+                # Recompute price/discount now: the quoted
+                # session values may be stale (code expired,
+                # price changed). For split, the external
+                # share already transferred stays fixed and
+                # the wallet share absorbs the difference.
+                amount, _offer = self._pay_amount(
+                    conn, data, settings, user_id)
+                off, code = self._effective_off(
+                    conn, data, settings, user_id)
+                wallet_share = 0
+                if data.get("split"):
+                    external = int(data.get("price") or 0) - \
+                        int(data.get("wallet_amount") or 0)
+                    wallet_share = amount - external
+                    if not 0 < wallet_share < amount:
+                        self.clear_session(conn, user_id)
+                        conn.commit()
+                        self.send(token, chat_id, esc(
+                            "مبلغ سفارش عوض شده است؛ دوباره روش "
+                            "پرداخت را انتخاب کنید."
+                            if lang == "fa" else
+                            "The order amount changed; choose a "
+                            "payment method again."),
+                            kb([btn(tr(lang, "menu"),
+                                    "ds:menu")]))
+                        return True
                 try:
                     order = create_order(
                         conn, self.scope, offer, user_id,
@@ -7971,13 +8550,11 @@ class DnsSalesBot:
                         renew_reseller_id=data.get(
                             "renew_reseller_id", ""),
                         now=self.app.now(),
-                        price=data.get("price"),
+                        price=amount,
                         payment_method=desired_method,
-                        wallet_amount=(
-                            int(data.get("wallet_amount") or 0)
-                            if data.get("split") else 0),
-                        discount_code=data.get("discount_code", ""),
-                        discount_off=data.get("discount_off", 0),
+                        wallet_amount=wallet_share,
+                        discount_code=code,
+                        discount_off=off,
                         node_mode=data.get("node_mode", ""),
                         invite_code=data.get("invite_code", ""))
                 except ProvisionError as exc:
@@ -8030,9 +8607,20 @@ class DnsSalesBot:
     def _discount_message(self, conn, settings, token, chat_id,
                           lang, user, text, data):
         user_id = user.get("id")
+        if not code_attempt_allowed(
+                conn, self.scope, user_id, "discount",
+                now=self.app.now()):
+            self.send(token, chat_id, esc(
+                "تلاش برای کد تخفیف زیاد شده؛ کمی بعد دوباره "
+                "تلاش کنید." if lang == "fa" else
+                "Too many discount attempts; try again later."))
+            return True
         discount = find_discount(conn, self.scope, text,
                                  now=self.app.now())
         offer = get_offer(conn, data.get("offer_id", ""))
+        if discount is None:
+            record_code_failure(conn, self.scope, user_id,
+                                "discount", now=self.app.now())
         if discount is None or offer is None:
             self.send(token, chat_id, esc(
                 "کد تخفیف معتبر نیست." if lang == "fa"
@@ -8087,13 +8675,15 @@ class DnsSalesBot:
 
     def _transfer_message(self, conn, settings, token, chat_id,
                           lang, user, text):
-        nums = re.findall(r"\d+", text.translate(
-            str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")))
-        if len(nums) < 2:
+        nums = text.translate(str.maketrans(
+            "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
+            "01234567890123456789")).split()
+        if len(nums) != 2 or not nums[0].isdigit() or \
+                parse_amount_text(nums[1]) is None:
             self.send(token, chat_id, esc(
                 "شناسه گیرنده و مبلغ را بفرستید، مثل: 123456789 50000"))
             return True
-        to_id, amount = nums[0], int(nums[1])
+        to_id, amount = nums[0], parse_amount_text(nums[1])
         # Confirmation step: show summary, confirm by button.
         self.set_session(conn, user.get("id"),
                          "awaiting_transfer_confirm",
@@ -8119,33 +8709,36 @@ class DnsSalesBot:
                 "پشتیبانی فعلاً فعال نیست." if lang == "fa"
                 else "Support is not available right now."))
             return True
+        department = str((data or {}).get("department")
+                         or "")[:40]
         try:
-            department = str((data or {}).get("department")
-                             or "")[:40]
-            ticket_id = uuid.uuid4().hex
-            conn.execute(
-                "INSERT INTO sales_tickets(id,scope,"
-                "telegram_user_id,username,text,has_photo,status,"
-                "created_at,department) VALUES(?,?,?,?,?,?,"
-                "'open',?,?)",
-                (ticket_id, self.scope, str(user_id),
-                 str(user.get("username") or ""), text[:3000],
-                 1 if isinstance(message.get("photo"), list)
-                 and message.get("photo") else 0, self.app.now(),
-                 department))
-            master.emit_webhook_event(conn, "ticket.created", {
-                "ticket": {"id": ticket_id, "scope": self.scope,
-                           "telegram_user_id": str(user_id),
-                           "username": str(user.get("username")
-                                           or ""),
-                           "text": text[:3000],
-                           "department": department,
-                           "status": "open"}},
+            ticket_id, created = create_support_ticket(
+                conn, self.scope, user_id,
+                user.get("username") or "", text,
+                department=department,
+                has_photo=isinstance(message.get("photo"), list)
+                and bool(message.get("photo")),
                 now=self.app.now())
             conn.commit()
             master.kick_webhook_delivery(self.app)
-        except Exception:
+        except Exception as exc:
             conn.rollback()
+            # Never claim success for a ticket that was not
+            # stored, and never notify admins about it.
+            self.send(token, chat_id, esc(
+                str(exc) if isinstance(exc, ProvisionError)
+                else "ثبت تیکت ناموفق بود؛ دوباره تلاش کنید."
+                if lang == "fa" else
+                "Ticket could not be saved; please retry."),
+                kb([btn(tr(lang, "menu"), "ds:menu")]))
+            return True
+        if not created:
+            self.send(token, chat_id, esc(
+                "🎫 تیکت شما قبلاً ثبت شده است؛ پاسخ همین‌جا "
+                "می‌آید." if lang == "fa" else
+                "🎫 Your ticket is already registered."),
+                kb([btn(tr(lang, "menu"), "ds:menu")]))
+            return True
         department = str((data or {}).get("department") or "")
         head = "🎫 تیکت پشتیبانی%s از %s (<code>%s</code>)" % (
             (" [" + esc(department) + "]") if department else "",
@@ -8185,6 +8778,23 @@ class DnsSalesBot:
         target = data.get("target_user_id", "")
         raw = message.get("text") or message.get("caption") or ""
         text = raw.strip() if isinstance(raw, str) else ""
+        ticket_id = str(data.get("ticket_id") or "")
+        if ticket_id:
+            # Claim the open ticket first: a double-sent reply
+            # (or two admins) must not deliver twice. Reopened
+            # below if the send fails.
+            claim = conn.execute(
+                "UPDATE sales_tickets SET status='answered',"
+                "answered_at=?,answered_by=? WHERE id=? AND "
+                "scope=? AND telegram_user_id=? AND "
+                "status='open'",
+                (self.app.now(), str(user.get("id")), ticket_id,
+                 self.scope, str(target)))
+            conn.commit()
+            if claim.rowcount == 0:
+                self.send(token, chat_id, esc(
+                    "این تیکت قبلاً پاسخ داده شده است."))
+                return True
         try:
             photos = message.get("photo")
             if isinstance(photos, list) and photos and \
@@ -8199,15 +8809,8 @@ class DnsSalesBot:
                 self.send(token, target,
                           "💬 پاسخ پشتیبانی\n\n" + esc(text[:3000]))
             try:
-                ticket_id = str(data.get("ticket_id") or "")
                 if ticket_id:
-                    conn.execute(
-                        "UPDATE sales_tickets SET "
-                        "status='answered',answered_at=?,"
-                        "answered_by=? WHERE id=? AND scope=? AND "
-                        "telegram_user_id=? AND status='open'",
-                        (self.app.now(), str(user.get("id")),
-                         ticket_id, self.scope, str(target)))
+                    pass  # claimed before sending, above
                 log_admin(conn, self.scope, user.get("id"),
                           "ticket_reply" if ticket_id
                           else "direct_message", str(target),
@@ -8227,6 +8830,13 @@ class DnsSalesBot:
                 conn.rollback()
             self.send(token, chat_id, esc("✅ پاسخ ارسال شد."))
         except RuntimeError:
+            if ticket_id:
+                conn.execute(
+                    "UPDATE sales_tickets SET status='open',"
+                    "answered_at=NULL,answered_by='' WHERE id=? "
+                    "AND status='answered'",
+                    (ticket_id,))
+                conn.commit()
             self.send(token, chat_id,
                       esc("ارسال پاسخ ناموفق بود."))
         return True
@@ -8372,11 +8982,18 @@ class DnsSalesBot:
                                      "ds:menu")]), message_id)
                 return
         elif data.get("kind") == "wallet":
-            order = create_wallet_order(
-                conn, self.scope, amount, user_id,
-                user.get("username", ""),
-                payment_method="gateway:" + gateway_id,
-                now=self.app.now())
+            try:
+                order = create_wallet_order(
+                    conn, self.scope, amount, user_id,
+                    user.get("username", ""),
+                    payment_method="gateway:" + gateway_id,
+                    now=self.app.now())
+            except ProvisionError as exc:
+                conn.rollback()
+                self.present(token, chat_id, esc(str(exc)),
+                             kb([btn(tr(lang, "menu"),
+                                     "ds:menu")]), message_id)
+                return
         else:
             if not offer_sellable(conn, self.scope, offer):
                 self.present(token, chat_id, esc(
@@ -8970,6 +9587,12 @@ class DnsSalesBot:
                 settings = settings_for(self.app, conn, self.scope)
                 self.show_admin(conn, settings, token, chat_id,
                                 lang, message_id)
+            elif sub == "bcast" and not self.is_primary(
+                    settings, user_id):
+                self.present(token, chat_id, esc(
+                    "فقط ادمین اصلی می‌تواند پیام همگانی بفرستد."),
+                    kb([btn(tr(lang, "back"), "ds:adm")]),
+                    message_id)
             elif sub == "bcast" and len(parts) > 3 and \
                     parts[3] in ("dns", "panel", "all") and \
                     not (parts[3] == "panel" and
@@ -9001,6 +9624,10 @@ class DnsSalesBot:
                 self.admin_decide(conn, settings, token, chat_id,
                                   lang, user_id, parts[3], True,
                                   message_id)
+            elif sub == "okc" and len(parts) > 3:
+                self.admin_decide(conn, settings, token, chat_id,
+                                  lang, user_id, parts[3], True,
+                                  message_id, confirm=True)
             elif sub == "no" and len(parts) > 3:
                 self.admin_decide(conn, settings, token, chat_id,
                                   lang, user_id, parts[3], False,
@@ -9205,7 +9832,7 @@ def export_bot_settings(app, conn, scope):
             (scope,)).fetchall():
         discounts.append(dict(d))
     payload = {
-        "format": "RMD-BOT-SETTINGS-1",
+        "format": "BOT-SETTINGS-1",
         "scope_kind": "main" if scope == MAIN else "reseller",
         "exported_at": app.now(),
         "settings": {
@@ -9244,8 +9871,9 @@ def import_bot_settings(app, conn, scope, payload):
     there. Gateway credentials/token are never in the backup and
     stay as they are; only enabled flags are applied.
     """
-    if not isinstance(payload, dict) or \
-            payload.get("format") != "RMD-BOT-SETTINGS-1":
+    if not isinstance(payload, dict) or payload.get(
+            "format") not in ("BOT-SETTINGS-1",
+                              "RMD-BOT-SETTINGS-1"):
         raise ProvisionError("فایل بکاپ معتبر نیست")
     bot = DnsSalesBot(app, scope)
     saved = payload.get("settings") or {}
@@ -9610,6 +10238,11 @@ def redeem_gift_code(conn, owner, code, telegram_user_id, now=None):
     """Redeem a gift code into the buyer wallet. One redemption
     per buyer per code; caller commits. Returns amount."""
     now = int(now or time.time())
+    if not code_attempt_allowed(conn, owner, telegram_user_id,
+                                "gift", now=now):
+        raise ProvisionError(
+            "تلاش برای کد هدیه زیاد شده؛ کمی بعد دوباره "
+            "تلاش کنید.")
     row = conn.execute(
         "SELECT * FROM sales_gift_codes WHERE owner=? AND code=? "
         "AND enabled=1", (owner, (code or "").strip().upper())
@@ -9618,6 +10251,8 @@ def redeem_gift_code(conn, owner, code, telegram_user_id, now=None):
                        int(row["expires_at"]) < now) or \
             (row["max_uses"] and
              int(row["used_count"]) >= int(row["max_uses"])):
+        record_code_failure(conn, owner, telegram_user_id,
+                            "gift", now=now)
         raise ProvisionError("کد هدیه معتبر نیست.")
     seen = conn.execute(
         "SELECT 1 FROM sales_gift_redemptions WHERE code_id=? "
@@ -9668,31 +10303,55 @@ def redeem_gift_code(conn, owner, code, telegram_user_id, now=None):
 
 
 def process_auto_renew(app, conn, transport=None):
-    """Opt-in auto-renewal from the buyer wallet (Faoxima-style
-    reserve/renew, adapted to DNS): when an opted-in subscription
-    is within a day of expiry (or just expired), renew it with the
-    cheapest current offer of the same plan if the wallet covers
-    it. Caller commits. Returns renewed count."""
+    """Opt-in auto-renewal from the buyer wallet: when an
+    opted-in subscription is within a day of expiry (or expired
+    within the last week), renew the SAME offer it was bought
+    with if the wallet covers it. Never charges a long-expired,
+    disabled, blocked or wallet-disabled case, and never
+    silently substitutes a different duration/cap plan.
+    Caller commits. Returns renewed count."""
     now = app.now()
     renewed = 0
     try:
         users = conn.execute(
             "SELECT * FROM node_users WHERE auto_renew=1 AND "
             "enabled=1 AND telegram_user_id<>'' AND "
-            "expires_at IS NOT NULL AND expires_at<=?",
-            (now + 86400,)).fetchall()
+            "expires_at IS NOT NULL AND expires_at<=? AND "
+            "expires_at>=?",
+            (now + 86400, now - 7 * 86400)).fetchall()
     except Exception:
         return 0
     for user in users:
         owner = user["reseller_id"] or MAIN
-        offers = [o for o in list_offers(conn, owner, "dns",
-                                         enabled_only=True)
-                  if offer_sellable(conn, owner, o)
-                  and master.normalize_plan(o["plan"]) ==
-                  master.normalize_plan(user["plan"])]
-        if not offers:
+        settings = settings_for(app, conn, owner)
+        if not settings or not settings.get("enabled"):
             continue
-        offer = min(offers, key=lambda o: offer_price(conn, o))
+        cfg = settings.get("config") or {}
+        if not cfg.get("pay_wallet", True) or \
+                not feature_on(settings, "wallet"):
+            continue
+        blocked = conn.execute(
+            "SELECT blocked FROM sales_bot_users WHERE scope=? "
+            "AND telegram_user_id=?",
+            (owner, str(user["telegram_user_id"]))).fetchone()
+        if blocked is not None and blocked["blocked"]:
+            continue
+        original = conn.execute(
+            "SELECT offer_id FROM sales_orders WHERE owner=? "
+            "AND telegram_user_id=? AND kind='dns' AND "
+            "status='approved' AND (provisioned_user_id=? OR "
+            "renew_user_id=?) ORDER BY decided_at DESC, "
+            "created_at DESC LIMIT 1",
+            (owner, str(user["telegram_user_id"]), user["id"],
+             user["id"])).fetchone()
+        if original is None:
+            continue
+        offer = get_offer(conn, original["offer_id"])
+        if offer is None or offer["owner"] != owner or \
+                not offer_sellable(conn, owner, offer) or \
+                master.normalize_plan(offer["plan"]) != \
+                master.normalize_plan(user["plan"]):
+            continue
         price = offer_price(conn, offer)
         if price <= 0 or wallet_balance(
                 conn, owner, user["telegram_user_id"]) < price:
@@ -9702,7 +10361,8 @@ def process_auto_renew(app, conn, transport=None):
                 conn, owner, offer, user["telegram_user_id"], "",
                 renew_user_id=user["id"], now=now, price=price,
                 payment_method="wallet", wallet_amount=price,
-                wallet_tx_kind="auto_renew")
+                wallet_tx_kind="auto_renew",
+                pending_exempt=True)
             approve_order(app, conn, order["id"], "auto_renew",
                           now=now)
         except ProvisionError:
@@ -10050,10 +10710,30 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
                  "rejected": "b-expired"}.get(order["status"],
                                                "b-disabled")
         actions = []
-        if order["status"] == "pending":
+        if order["status"] == "pending" and \
+                split_base_method(order["payment_method"]) == "card":
+            receipt_label = order["receipt_kind"] or (
+                "text" if order["receipt_text"] else "none")
             actions.append(master.menu_action(
                 csrf, "%s/orders/%s/approve" % (base, oid),
-                "Approve & deliver" if en else "تأیید و تحویل"))
+                "Approve & deliver" if en else "تأیید و تحویل",
+                confirm=(
+                    "Approve order %s? Method: %s, amount: %s, "
+                    "receipt: %s." % (
+                        order_code(order["id"]),
+                        payment_method_label(
+                            order["payment_method"],
+                            "en" if en else "fa"),
+                        fmt_price(order["price"], lang),
+                        receipt_label) if en else
+                    "سفارش %s تأیید شود؟ روش پرداخت: %s، مبلغ: "
+                    "%s، رسید: %s." % (
+                        order_code(order["id"]),
+                        payment_method_label(
+                            order["payment_method"], "fa"),
+                        fmt_price(order["price"], lang),
+                        receipt_label)),
+                confirm_ok="Approve" if en else "تأیید"))
             actions.append(master.menu_action(
                 csrf, "%s/orders/%s/reject" % (base, oid),
                 "Reject receipt" if en else "رد رسید", danger=True,
@@ -10125,7 +10805,10 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
         '<button class="btn ghost" type="submit">%s</button></form>'
         '<form id="bulkOrders" method="post" action="%s">%s'
         '<input type="hidden" name="section" value="stats">'
-        '<div style="margin:8px 0;display:flex;gap:8px;flex-wrap:wrap">'
+        '<div style="margin:8px 0;display:flex;gap:8px;'
+        'flex-wrap:wrap;align-items:center">'
+        '<label class="check"><input type="checkbox" '
+        'name="bulk_confirm" value="1"><span>%s</span></label>'
         '<button class="btn small" type="submit" name="action" '
         'value="bulk_approve">✅ %s</button>'
         '<button class="btn small danger" type="submit" '
@@ -10136,6 +10819,8 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
            "Search code/buyer…" if en else "جست‌وجوی کد/خریدار…",
            status_opts, "Search" if en else "جست‌وجو", base,
            master.csrf_field(csrf),
+           "I checked the selected receipts" if en else
+           "رسیدهای انتخاب‌شده را بررسی کردم",
            "Bulk approve selected" if en else
            "تأیید گروهی انتخاب‌شده‌ها",
            "Bulk reject selected" if en else
@@ -10244,6 +10929,17 @@ def handle_order_action(app, req, conn, owner, base, order_id,
                             "Order not found." if en else
                             "سفارش پیدا نشد.", status=404)
     if action == "approve":
+        if order["status"] != "pending":
+            return _sales_error(
+                req, owner, base,
+                "Order already decided." if en else
+                "این سفارش قبلاً تعیین‌تکلیف شده است.")
+        if split_base_method(order["payment_method"]) != "card":
+            return _sales_error(
+                req, owner, base,
+                "Only card-to-card orders can be approved "
+                "manually." if en else
+                "فقط سفارش کارت‌به‌کارت تأیید دستی دارد.")
         bot = DnsSalesBot(app, owner)
         buyer_lang = bot.lang_of(conn, order["telegram_user_id"])
         try:
@@ -10269,10 +10965,24 @@ def handle_order_action(app, req, conn, owner, base, order_id,
             conn.commit()
         return master.redirect(req, base + "?tab=stats&msg=sales_approved")
     if action == "redeliver":
+        if order["status"] != "approved":
+            return _sales_error(
+                req, owner, base,
+                "Only an approved order can be redelivered."
+                if en else
+                "فقط سفارش تأییدشده دوباره تحویل داده می‌شود.")
         bot = DnsSalesBot(app, owner)
         buyer_lang = bot.lang_of(conn, order["telegram_user_id"])
         delivery = _redelivery_text(app, conn, order, buyer_lang)
-        _deliver_from_panel(app, conn, owner, order, delivery)
+        if not delivery or not _deliver_from_panel(
+                app, conn, owner, order, delivery):
+            conn.commit()
+            return _sales_error(
+                req, owner, base,
+                "Redelivery failed; check the bot connection."
+                if en else
+                "ارسال دوباره ناموفق بود؛ اتصال ربات را "
+                "بررسی کنید.")
         log_admin(conn, owner, "panel", "order_redeliver",
                   order_id, now=app.now())
         conn.commit()
@@ -10302,7 +11012,10 @@ def handle_order_action(app, req, conn, owner, base, order_id,
                          % (esc(order_code(order_id)),
                             esc(label[1]))),
                         kb([btn(tr(buyer_lang, "resend_receipt"),
-                                "ds:resend:" + order_id)]))
+                                "ds:resend:" + order_id)])
+                        if split_base_method(
+                            order["payment_method"]) == "card"
+                        else None)
                 except RuntimeError:
                     pass
         if order["status"] != "pending":
@@ -10361,10 +11074,22 @@ def _parse_gateway_form(form, current, only_ids=None):
             continue
         entry = dict(config.get(gateway_id) or {})
         entry["enabled"] = bool(form.get("gw_%s_enabled" % gateway_id))
-        for field, _ffa, _fen, _secret in fields:
-            value = (form.get("gw_%s_%s" % (gateway_id, field))
-                     or "").strip()
-            if value:
+        for field, _ffa, _fen, secret in fields:
+            form_key = "gw_%s_%s" % (gateway_id, field)
+            if secret and str(form.get(
+                    "gw_%s_%s_clear" % (gateway_id, field))
+                    or "") == "1":
+                # Explicit clear: a leaked/rotated secret must
+                # be removable, not only replaceable.
+                entry[field] = ""
+                continue
+            if form_key not in form:
+                continue
+            value = (form.get(form_key) or "").strip()
+            if value or not secret:
+                # Blank non-secret fields clear too; a blank
+                # secret keeps the stored one (it is never
+                # rendered back into the form).
                 entry[field] = value[:500]
         config[gateway_id] = entry
     return config
@@ -10393,6 +11118,14 @@ def _gateways_html(lang, config, only_ids=None):
                 % (esc(fen if en else ffa),
                    "password" if secret else "text",
                    gateway_id, field, value, placeholder))
+            if secret and entry.get(field):
+                inputs.append(
+                    '<div><label class="check"><input '
+                    'type="checkbox" name="gw_%s_%s_clear" '
+                    'value="1"><span>%s</span></label></div>'
+                    % (gateway_id, field,
+                       "Clear saved value" if en else
+                       "پاک کردن مقدار ذخیره‌شده"))
         blocks.append(
             '<fieldset class="gw"><legend>%s</legend>'
             '<label class="check"><input type="checkbox" '
@@ -10625,7 +11358,7 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
     page_fail += "پشتیبانی در تماس باشید."
     def respond_page(text, status=200):
         body = ('<!doctype html><html lang="fa" dir="rtl"><head>'
-                '<meta charset="utf-8"><title>RMD PANEL</title>'
+                '<meta charset="utf-8"><title>پرداخت</title>'
                 '</head><body style="font-family:sans-serif;'
                 'text-align:center;padding:3rem"><h2>%s</h2>'
                 '<p>می‌توانید این صفحه را ببندید و به ربات '
@@ -10635,11 +11368,14 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
             "gateway:" + gateway_id,
             "split:gateway:" + gateway_id):
         return respond_page(page_fail, 404)
-    if order["status"] == "approved":
-        return respond_page(page_ok)
     settings = settings_for(app, conn, order["owner"])
     config = ((settings or {}).get("gateways") or {}).get(
         gateway_id) or {}
+    if not config.get("enabled") or \
+            not gw.gateway_ready(gateway_id, config):
+        # Fail closed: a disabled/incomplete gateway config
+        # must never approve (or bless) a callback.
+        return respond_page(page_fail, 400)
     try:
         # Verify only the external share: a split order's wallet
         # share was already deducted at creation and never went
@@ -10649,6 +11385,18 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
             dict(order), params, http=app.gateway_http())
     except Exception:
         ok, txn = False, ""
+    if order["status"] == "approved":
+        # A duplicate callback only gets the success page when
+        # it actually verifies (or carries the recorded
+        # transaction id); a bare replay of the return URL
+        # proves nothing.
+        stored_txn = str(order["gateway_txn"] or "") \
+            if "gateway_txn" in order.keys() else ""
+        param_values = {str(v) for v in params.values()
+                        if isinstance(v, (str, int))}
+        if ok or (stored_txn and stored_txn in param_values):
+            return respond_page(page_ok)
+        return respond_page(page_fail, 400)
     if not ok:
         return respond_page(page_fail)
     if order["status"] != "pending":
@@ -10743,10 +11491,14 @@ def handle_reseller_wallet(app, req, conn, reseller):
         if not req.csrf_ok():
             error = "درخواست نامعتبر است (CSRF)."
         else:
-            digits = re.sub(r"\D", "", req.form.get("amount") or "")
-            amount = int(digits or 0)
+            amount = parse_amount_text(
+                req.form.get("amount"), max_abs=10 ** 10) or 0
             method = (req.form.get("method") or "card").strip()
-            if amount < prices["min_charge"]:
+            if not claim_form_token(
+                    conn, req.form.get("form_token"), now=now):
+                conn.rollback()
+                error = "این فرم قبلاً ارسال شده است."
+            elif amount < prices["min_charge"]:
                 error = ("حداقل شارژ کیف پول پنل %s تومان است."
                          % "{:,}".format(prices["min_charge"]))
             elif method not in [m for m, _l in methods]:
@@ -10759,55 +11511,70 @@ def handle_reseller_wallet(app, req, conn, reseller):
                              "رسید کارت‌به‌کارت را انتخاب کنید "
                              "(PNG/JPEG/WebP تا ۶۰۰ کیلوبایت).")
                 else:
+                    try:
+                        order = create_panel_wallet_order(
+                            conn, amount,
+                            reseller["telegram_user_id"] or
+                            ("web:" + reseller["id"]),
+                            reseller["id"],
+                            receipt_file_id=receipt,
+                            receipt_kind="photo", now=now)
+                    except ProvisionError as exc:
+                        conn.rollback()
+                        error = str(exc)
+                        order = None
+                    if order is not None:
+                        conn.commit()
+                        notice = (
+                            "🧾 رسید شارژ سفارش %s ثبت شد و در "
+                            "انتظار تأیید مدیر است."
+                            % order_code(order["id"]))
+                        bot = DnsSalesBot(
+                            app, MAIN,
+                            transport=app.telegram_transport())
+                        if settings.get("token"):
+                            bot.notify_admin_order(
+                                conn, settings,
+                                settings["token"], order)
+            else:
+                gateway_id = method.split(":", 1)[1]
+                import gateways as gw
+                try:
                     order = create_panel_wallet_order(
                         conn, amount,
                         reseller["telegram_user_id"] or
                         ("web:" + reseller["id"]), reseller["id"],
-                        receipt_file_id=receipt,
-                        receipt_kind="photo", now=now)
+                        payment_method=method, now=now)
+                except ProvisionError as exc:
+                    conn.rollback()
+                    error = str(exc)
+                    order = None
+                if order is not None:
                     conn.commit()
-                    notice = ("🧾 رسید شارژ سفارش %s ثبت شد و در "
-                              "انتظار تأیید مدیر است."
-                              % order_code(order["id"]))
-                    bot = DnsSalesBot(
-                        app, MAIN,
-                        transport=app.telegram_transport())
-                    if settings.get("token"):
-                        bot.notify_admin_order(
-                            conn, settings, settings["token"], order)
-            else:
-                gateway_id = method.split(":", 1)[1]
-                import gateways as gw
-                order = create_panel_wallet_order(
-                    conn, amount,
-                    reseller["telegram_user_id"] or
-                    ("web:" + reseller["id"]), reseller["id"],
-                    payment_method=method, now=now)
-                conn.commit()
-                callback = gateway_callback_url(
-                    app, conn, MAIN, gateway_id, order["id"])
-                try:
-                    result = gw.create_payment(
-                        gateway_id,
-                        (settings.get("gateways") or {}).get(
-                            gateway_id),
-                        amount, order["id"], callback,
-                        http=app.gateway_http())
-                    url, ref = result[0], result[1]
-                except Exception:
-                    reject_order(conn, order["id"], "gateway",
-                                 now=now)
-                    conn.commit()
-                    error = "ساخت لینک پرداخت ناموفق بود."
-                else:
-                    conn.execute(
-                        "UPDATE sales_orders SET gateway_ref=?,"
-                        "updated_at=? WHERE id=?",
-                        (ref, now, order["id"]))
-                    conn.commit()
-                    if url:
-                        return master.redirect(req, url)
-                    notice = "سفارش پرداخت ساخته شد."
+                    callback = gateway_callback_url(
+                        app, conn, MAIN, gateway_id, order["id"])
+                    try:
+                        result = gw.create_payment(
+                            gateway_id,
+                            (settings.get("gateways") or {}).get(
+                                gateway_id),
+                            amount, order["id"], callback,
+                            http=app.gateway_http())
+                        url, ref = result[0], result[1]
+                    except Exception:
+                        reject_order(conn, order["id"], "gateway",
+                                     now=now)
+                        conn.commit()
+                        error = "ساخت لینک پرداخت ناموفق بود."
+                    else:
+                        conn.execute(
+                            "UPDATE sales_orders SET gateway_ref=?,"
+                            "updated_at=? WHERE id=?",
+                            (ref, now, order["id"]))
+                        conn.commit()
+                        if url:
+                            return master.redirect(req, url)
+                        notice = "سفارش پرداخت ساخته شد."
         wallet, active = master.reseller_wallet_state(
             conn, reseller, now)
         conn.commit()
@@ -10877,6 +11644,7 @@ def handle_reseller_wallet(app, req, conn, reseller):
                 (settings.get("config") or {}).get(
                     "charge_amounts"), prices["min_charge"]))
         + '<form method="post" action="/reseller/wallet">%s'
+        '<input type="hidden" name="form_token" value="%s">'
         '<div class="grid2"><div><label>مبلغ (تومان، حداقل %s)'
         '</label><input type="number" name="amount" dir="ltr" '
         'min="%d" required></div>'
@@ -10904,6 +11672,7 @@ def handle_reseller_wallet(app, req, conn, reseller):
         '<div class="form-foot"><button class="btn" '
         'type="submit">شارژ کیف پول پنل</button></div></form></div>'
         % (master.csrf_field(req.csrf_token()),
+           uuid.uuid4().hex,
            "{:,}".format(prices["min_charge"]),
            prices["min_charge"], method_options, card_note)
         + '<div class="card"><h2>تراکنش‌ها</h2>'
@@ -10953,6 +11722,7 @@ def _wallet_html(conn, lang, owner, base, csrf):
         '<th>%s</th><th>%s</th></tr>%s</table>'
         '<form method="post" action="%s">%s'
         '<input type="hidden" name="wallet_form" value="1">'
+        '<input type="hidden" name="form_token" value="%s">'
         '<div class="grid2"><div><label>%s</label>'
         '<input type="text" name="wallet_user_id" dir="ltr" '
         'inputmode="numeric"></div>'
@@ -10970,7 +11740,7 @@ def _wallet_html(conn, lang, owner, base, csrf):
            "Recent wallet moves" if en else "آخرین تراکنش‌های کیف پول",
            "Kind" if en else "نوع",
            "Amount" if en else "مبلغ", tx_items,
-           base, master.csrf_field(csrf),
+           base, master.csrf_field(csrf), uuid.uuid4().hex,
            "Telegram numeric ID" if en else "آیدی عددی تلگرام",
            "Amount Toman (+ credit / - debit)" if en
            else "مبلغ تومان (+ شارژ / − کسر)",
@@ -11060,6 +11830,10 @@ def handle_wallet_adjust(app, conn, owner, form):
     if not user_id or amount == 0 or abs(amount) > 100000000:
         return False
     now = app.now()
+    if not claim_form_token(conn, form.get("form_token"),
+                            now=now):
+        conn.rollback()
+        return False
     conn.execute(
         "INSERT OR IGNORE INTO sales_bot_users(scope,"
         "telegram_user_id,username,lang,first_seen_at,updated_at) "
@@ -11192,12 +11966,14 @@ def _sales_tabs(lang, base, tab, scope, sub=""):
 
 
 def _fint(form, name, default=0, lo=0, hi=10 ** 12):
-    raw = re.sub(r"[^\d-]", "", (form.get(name) or "").translate(
-        str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")))
-    try:
-        value = int(raw) if raw not in ("", "-") else default
-    except ValueError:
+    raw = form.get(name) or ""
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else ""
+    if str(raw).strip() == "":
         value = default
+    else:
+        parsed = parse_amount_text(raw, allow_negative=True)
+        value = default if parsed is None else parsed
     return max(lo, min(hi, value))
 
 
@@ -11431,6 +12207,11 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         card = re.sub(r"\D", "", form.get("card_number") or "")
         if card and not valid_card(card):
             return back("pay", err="شماره کارت باید ۱۶ رقم باشد.")
+        if _fint(form, "min_charge", 1000, 100) > _fint(
+                form, "max_charge", 100000000, 100):
+            return back(
+                "pay", err="حداقل شارژ نمی‌تواند از حداکثر "
+                "بیشتر باشد.")
         bot._save_seller(conn, "card_number", card)
         bot._save_seller(conn, "card_holder",
                          (form.get("card_holder") or "").strip()[:80])
@@ -11894,10 +12675,15 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         if row is None:
             return back("tickets", err="تیکت پیدا نشد.")
         if action == "close":
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE sales_tickets SET status='answered',"
-                "answered_at=?,answered_by=? WHERE id=?",
+                "answered_at=?,answered_by=? WHERE id=? AND "
+                "status='open'",
                 (app.now(), actor, ticket_id))
+            if cur.rowcount == 0:
+                conn.rollback()
+                return back("tickets",
+                            err="این تیکت قبلاً بسته شده است.")
             log_admin(conn, scope, actor, "ticket_close",
                       ticket_id, now=app.now())
             conn.commit()
@@ -11907,16 +12693,27 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             if not text or not settings.get("token"):
                 return back("tickets",
                             err="متن پاسخ یا توکن ربات نیست.")
+            claim = conn.execute(
+                "UPDATE sales_tickets SET status='answered',"
+                "answered_at=?,answered_by=? WHERE id=? AND "
+                "status='open'",
+                (app.now(), actor, ticket_id))
+            conn.commit()
+            if claim.rowcount == 0:
+                return back(
+                    "tickets",
+                    err="این تیکت قبلاً پاسخ داده شده است.")
             try:
                 bot.send(settings["token"],
                          row["telegram_user_id"],
                          "💬 پاسخ پشتیبانی\n\n" + esc(text))
             except RuntimeError:
+                conn.execute(
+                    "UPDATE sales_tickets SET status='open',"
+                    "answered_at=NULL,answered_by='' WHERE id=? "
+                    "AND status='answered'", (ticket_id,))
+                conn.commit()
                 return back("tickets", err="ارسال پاسخ ناموفق بود.")
-            conn.execute(
-                "UPDATE sales_tickets SET status='answered',"
-                "answered_at=?,answered_by=? WHERE id=?",
-                (app.now(), actor, ticket_id))
             log_admin(conn, scope, actor, "ticket_reply",
                       row["telegram_user_id"], now=app.now())
             master.emit_webhook_event(conn, "ticket.replied", {
@@ -12029,13 +12826,21 @@ def _handle_sales_section_post(app, req, conn, scope, base,
 
     if section == "stats":
         if action in ("bulk_approve", "bulk_reject"):
+            if not form.get("bulk_confirm"):
+                return back(
+                    "stats", err="برای عملیات گروهی، تیک تأیید "
+                    "بررسی رسیدها را بزنید.")
             ids = [i for i in (getattr(req, "form_multi", {}) or {})
                    .get("order_ids", []) if i][:50]
             done = failed = 0
             for oid in ids:
                 order = get_order(conn, oid)
                 if order is None or order["owner"] != scope or \
-                        order["status"] != "pending":
+                        order["status"] != "pending" or (
+                            action == "bulk_approve" and
+                            split_base_method(
+                                order["payment_method"])
+                            != "card"):
                     failed += 1
                     continue
                 if action == "bulk_reject":

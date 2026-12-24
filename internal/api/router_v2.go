@@ -532,7 +532,13 @@ func (a *API) handleV2FlushCache(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
-	a.cache.Flush()
+	if a.cache != nil {
+		a.cache.Flush()
+	}
+	if err := a.flushGatewayCaches(); err != nil {
+		writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"flushed": true})
 }
 

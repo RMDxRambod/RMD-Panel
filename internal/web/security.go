@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // adminPathLen is the exact length of the generated admin path: 16 hex
@@ -333,6 +334,13 @@ const maxThemeCSSBytes = 16 * 1024
 // clean. Callers still enforce the size limit and the HTML context rules
 // independently; sanitizing here is a second layer, not the only one.
 func SanitizeThemeCSS(css string) string {
+	// Normalise first: CSS escapes (u\72l, @\69mport, \75rl)
+	// and comments between tokens (url/**/()) are how the plain
+	// regexes below were bypassed. Decoding escapes and dropping
+	// comments makes the constructs visible to them; the decoded
+	// text is what gets stored (a content:"\201C" becomes the
+	// literal character, which renders identically).
+	css = normalizeThemeCSS(css)
 	css = themeCSSTagRe.ReplaceAllString(css, "&lt;$1$2")
 	css = themeCSSImportRe.ReplaceAllString(css, "")
 	css = themeCSSExternalURLRe.ReplaceAllString(css, "")
@@ -340,13 +348,120 @@ func SanitizeThemeCSS(css string) string {
 	return css
 }
 
+// normalizeThemeCSS strips /* */ comments outside strings and
+// decodes CSS backslash escapes.
+func normalizeThemeCSS(css string) string {
+	var b strings.Builder
+	b.Grow(len(css))
+	i := 0
+	for i < len(css) {
+		c := css[i]
+		// Comment outside a string -> single space (a comment is
+		// a token separator in CSS).
+		if c == '/' && i+1 < len(css) && css[i+1] == '*' {
+			end := strings.Index(css[i+2:], "*/")
+			if end < 0 {
+				break // unterminated comment swallows the rest
+			}
+			b.WriteByte(' ')
+			i += 2 + end + 2
+			continue
+		}
+		if c == '"' || c == '\'' {
+			// Copy the string verbatim, decoding escapes inside
+			// it too (url("https\3a//evil") must be visible).
+			quote := c
+			b.WriteByte(c)
+			i++
+			for i < len(css) && css[i] != quote {
+				if css[i] == '\\' {
+					r, n := decodeCSSEscape(css[i:])
+					if n > 0 {
+						if r != 0 {
+							b.WriteRune(r)
+						}
+						i += n
+						continue
+					}
+				}
+				b.WriteByte(css[i])
+				i++
+			}
+			if i < len(css) {
+				b.WriteByte(css[i])
+				i++
+			}
+			continue
+		}
+		if c == '\\' {
+			if r, n := decodeCSSEscape(css[i:]); n > 0 {
+				if r != 0 {
+					b.WriteRune(r)
+				}
+				i += n
+				continue
+			}
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
+}
+
+// decodeCSSEscape decodes one escape at the start of s (s[0] is the
+// backslash): hex escapes of 1-6 digits with one optional trailing
+// whitespace, backslash-newline (line continuation, yields 0), or
+// backslash-char (the char itself). Returns bytes consumed, 0 when
+// s is not a valid escape.
+func decodeCSSEscape(s string) (rune, int) {
+	if len(s) < 2 || s[0] != '\\' {
+		return 0, 0
+	}
+	c := s[1]
+	if c == '\n' || c == '\r' || c == '\f' {
+		n := 2
+		if c == '\r' && len(s) > 2 && s[2] == '\n' {
+			n = 3
+		}
+		return 0, n
+	}
+	isHex := func(b byte) bool {
+		return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
+	}
+	if isHex(c) {
+		n := 1
+		val := 0
+		for n < len(s) && n <= 6 && isHex(s[n]) {
+			val *= 16
+			switch d := s[n]; {
+			case d >= '0' && d <= '9':
+				val += int(d - '0')
+			case d >= 'a' && d <= 'f':
+				val += int(d-'a') + 10
+			default:
+				val += int(d-'A') + 10
+			}
+			n++
+		}
+		if n < len(s) && (s[n] == ' ' || s[n] == '\t' || s[n] == '\n' || s[n] == '\r' || s[n] == '\f') {
+			n++
+		}
+		if val == 0 || val > 0x10FFFF {
+			return '\uFFFD', n
+		}
+		return rune(val), n
+	}
+	r, size := utf8.DecodeRuneInString(s[1:])
+	return r, 1 + size
+}
+
 var (
 	// themeCSSTagRe matches an opening or closing <style>/<script> tag prefix in
 	// any case. The captured groups keep the operator's original spelling in the
 	// defanged output, so the value they see back is recognisably theirs.
 	themeCSSTagRe         = regexp.MustCompile(`(?i)<(/?)(style|script)`)
-	themeCSSImportRe      = regexp.MustCompile(`(?i)@import\s+[^;{}]*;?`)
-	themeCSSExternalURLRe = regexp.MustCompile(`(?i)url\(\s*(?:["']?)\s*(?:https?:|//)[^"')]*["']?\s*\)`)
+	themeCSSImportRe      = regexp.MustCompile(`(?i)@import(?:[\s"'(]|url\()[^;{}]*;?`)
+	themeCSSExternalURLRe = regexp.MustCompile(`(?i)url\(\s*(?:["']?)\s*(?:https?:|//|javascript:|vbscript:|file:)[^"')]*["']?\s*\)`)
 	themeCSSExpressionRe  = regexp.MustCompile(`(?i)expression\s*\([^)]*\)`)
 )
 
@@ -356,5 +471,6 @@ var (
 // a settings handler may use this to tell the operator *why* their CSS came
 // back different rather than silently changing it.
 func themeCSSHasExternalReference(css string) bool {
+	css = normalizeThemeCSS(css)
 	return themeCSSImportRe.MatchString(css) || themeCSSExternalURLRe.MatchString(css)
 }

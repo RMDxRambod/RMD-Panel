@@ -76,6 +76,12 @@ func (a *API) handleV2SalesBotConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := service.LoadSalesBotConfig(a.db)
+	if scopedReadOnly(r, "admin") {
+		// A read-scope key gets the bot's texts/plans, not the
+		// payout card or the operator's Telegram ids.
+		cfg.CardNumber, cfg.CardHolder = "", ""
+		cfg.AlertTelegramID, cfg.RenewalTelegramID, cfg.OrderTelegramID = "", "", ""
+	}
 	plans := make([]map[string]any, 0, len(cfg.Plans))
 	for _, p := range cfg.Plans {
 		plans = append(plans, salesPlanWire(p))
@@ -180,6 +186,12 @@ func (a *API) handleV1SalesBotStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := service.LoadSalesBotConfig(a.db)
+	if scopedReadOnly(r, "admin") {
+		// A read-scope key gets the bot's texts/plans, not the
+		// payout card or the operator's Telegram ids.
+		cfg.CardNumber, cfg.CardHolder = "", ""
+		cfg.AlertTelegramID, cfg.RenewalTelegramID, cfg.OrderTelegramID = "", "", ""
+	}
 	plans := make([]map[string]any, 0, len(cfg.Plans))
 	for _, p := range cfg.Plans {
 		if p.Enabled {

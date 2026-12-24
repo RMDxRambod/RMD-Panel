@@ -1,6 +1,6 @@
 import { App, Button, Card, Form, Input, InputNumber, Popconfirm, Space, Switch, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ADMIN_BASE, post, request, signOutTo } from '../../api/client'
 import type { ClientsResponse, Stats } from '../../api/types'
@@ -26,9 +26,10 @@ export default function GeneralTab() {
   const storedIp = cfg?.server?.public_ip ?? ''
   const storedDoh = cfg?.public_doh_url ?? ''
   const storedIdle = Number(cfg?.server?.session_idle_minutes)
-  useEffect(() => setIp(storedIp), [storedIp])
-  useEffect(() => setDoh(storedDoh), [storedDoh])
-  useEffect(() => setIdle(Number.isFinite(storedIdle) && storedIdle > 0 ? storedIdle : 15), [storedIdle])
+  const dirty = useRef({ ip: false, doh: false, idle: false })
+  useEffect(() => { if (!dirty.current.ip) setIp(storedIp) }, [storedIp])
+  useEffect(() => { if (!dirty.current.doh) setDoh(storedDoh) }, [storedDoh])
+  useEffect(() => { if (!dirty.current.idle) setIdle(Number.isFinite(storedIdle) && storedIdle > 0 ? storedIdle : 15) }, [storedIdle])
 
   const refresh = () => qc.invalidateQueries({ queryKey: ['config'] })
   const onErr = (e: unknown) => void message.error(errText(e, t('shared.failed')))
@@ -101,7 +102,7 @@ export default function GeneralTab() {
         <Form layout="vertical">
           <Form.Item label={t('settings.general.relayIp')} help={t('settings.general.relayIpHelp')} validateStatus={ip && !ipOk ? 'error' : undefined}>
             <Space.Compact style={{ width: '100%' }}>
-              <Input dir="ltr" value={ip} onChange={(e) => setIp(e.target.value)} placeholder="203.0.113.10" />
+              <Input dir="ltr" value={ip} onChange={(e) => { dirty.current.ip = true; setIp(e.target.value) }} placeholder="203.0.113.10" />
               <Button type="primary" loading={saveIp.isPending} disabled={!ipOk || ip.trim() === storedIp} onClick={() => saveIp.mutate()}>
                 {t('settings.general.apply')}
               </Button>
@@ -109,7 +110,7 @@ export default function GeneralTab() {
           </Form.Item>
           <Form.Item label={t('settings.general.dohUrl')} help={t('settings.general.dohUrlHelp')} style={{ marginBottom: 0 }}>
             <Space.Compact style={{ width: '100%' }}>
-              <Input dir="ltr" value={doh} onChange={(e) => setDoh(e.target.value)} placeholder="https://doh.example.com/dns-query" />
+              <Input dir="ltr" value={doh} onChange={(e) => { dirty.current.doh = true; setDoh(e.target.value) }} placeholder="https://doh.example.com/dns-query" />
               <Button type="primary" loading={saveDoh.isPending} disabled={doh.trim() === storedDoh} onClick={() => saveDoh.mutate()}>
                 {t('shared.save')}
               </Button>
@@ -122,7 +123,7 @@ export default function GeneralTab() {
         <Form layout="vertical">
           <Form.Item label={t('settings.general.idle')} help={t('settings.general.idleHelp')} style={{ marginBottom: 0 }}>
             <Space>
-              <InputNumber min={5} max={1440} value={idle} onChange={setIdle} style={{ width: 140 }} />
+              <InputNumber min={5} max={1440} value={idle} onChange={(v) => { dirty.current.idle = true; setIdle(v) }} style={{ width: 140 }} />
               <Button type="primary" loading={saveIdle.isPending} disabled={idle === null || idle < 5 || idle > 1440} onClick={() => saveIdle.mutate()}>
                 {t('shared.save')}
               </Button>
@@ -135,8 +136,14 @@ export default function GeneralTab() {
         <Space orientation="vertical" style={{ width: '100%' }}>
           <Typography.Text type="secondary">{t('settings.general.adminPathHelp')}</Typography.Text>
           <Space wrap>
-            <code dir="ltr" style={{ wordBreak: 'break-all' }}>{`${window.location.origin}/${adminPath}/`}</code>
-            <CopyButton text={`${window.location.origin}/${adminPath}/`} />
+            {adminPath ? (
+              <>
+                <code dir="ltr" style={{ wordBreak: 'break-all' }}>{`${window.location.origin}/${adminPath}/`}</code>
+                <CopyButton text={`${window.location.origin}/${adminPath}/`} />
+              </>
+            ) : (
+              <Typography.Text type="secondary">—</Typography.Text>
+            )}
           </Space>
           <Popconfirm
             title={t('settings.general.regenTitle')}

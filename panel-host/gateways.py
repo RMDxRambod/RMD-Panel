@@ -234,6 +234,14 @@ def enabled_gateways(config, lang="fa"):
     return out
 
 
+def gateway_ready(gateway_id, cfg):
+    """True when every required field is present (fail closed
+    for callbacks with incomplete/disabled config)."""
+    if gateway_id not in GATEWAYS or not isinstance(cfg, dict):
+        return False
+    return _configured(gateway_id, cfg)
+
+
 def _configured(gateway_id, cfg):
     fields = GATEWAYS[gateway_id][2]
     return all(str(cfg.get(field) or "").strip()
@@ -533,7 +541,17 @@ def create_payment(gateway_id, config, amount_toman, order_id,
     fn = _CREATE.get(gateway_id)
     if fn is None:
         raise GatewayError("unknown gateway")
-    return fn(config or {}, int(amount_toman), str(order_id),
+    config = config or {}
+    # Fail closed: a gateway with missing merchant credentials
+    # (e.g. an empty API key, which would also make webhook
+    # signatures forgeable) is never used, even if a stale
+    # enabled flag or a hand-built config reaches here.
+    if not _configured(gateway_id, config):
+        raise GatewayError("gateway config incomplete")
+    amount = int(amount_toman)
+    if amount <= 0 or not str(order_id or ""):
+        raise GatewayError("gateway order invalid")
+    return fn(config, amount, str(order_id),
               callback_url, _http(http))
 
 
@@ -543,7 +561,13 @@ def verify_payment(gateway_id, config, amount_toman, order,
     fn = _VERIFY.get(gateway_id)
     if fn is None:
         raise GatewayError("unknown gateway")
-    return fn(config or {}, int(amount_toman), order or {},
+    config = config or {}
+    if not _configured(gateway_id, config):
+        return False, ""
+    amount = int(amount_toman)
+    if amount <= 0:
+        return False, ""
+    return fn(config, amount, order or {},
               params or {}, _http(http))
 
 
@@ -599,7 +623,16 @@ def _hmac_ok(algo, secret, body_bytes, given):
 
 def _https_url(value):
     value = str(value or "").strip()
-    return value if value.startswith("https://") else ""
+    if not value.startswith("https://") or len(value) > 2048:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return ""
+    if not parsed.hostname or parsed.username is not None or \
+            parsed.password is not None:
+        return ""
+    return value
 
 
 def _base_url(config):
@@ -624,26 +657,29 @@ def _zarinpal_create(config, amount, order_id, callback, http):
                    "description": "order " + order_id,
                    "metadata": {"order_id": order_id}})
     authority = _dig(data, "data", "authority")
-    if not authority:
+    code = _dig(data, "data", "code")
+    if not authority or (code is not None and
+                         _int(code) not in (100, 101)):
         _fail("zarinpal request failed")
     return ("https://www.zarinpal.com/pg/StartPay/" + str(authority),
             str(authority))
 
 
 def _zarinpal_verify(config, amount, order, params, http):
-    authority = str(params.get("Authority") or
-                    order.get("gateway_ref") or "")
-    if params.get("Status") not in (None, "OK") or not authority:
+    authority = str(order.get("gateway_ref") or "")
+    if params.get("Status") != "OK" or not authority:
         return False, ""
-    if order.get("gateway_ref") and \
-            authority != str(order["gateway_ref"]):
+    if params.get("Authority") is not None and \
+            str(params["Authority"]) != authority:
         return False, ""
     _status, data = http(
         "POST", "https://api.zarinpal.com/pg/v4/payment/verify.json",
         json_body={"merchant_id": _cfg(config, "merchant_id"),
                    "amount": amount, "authority": authority})
     message = _dig(data, "data", "message")
-    if message in ("Verified", "Paid"):
+    code = _dig(data, "data", "code")
+    if message in ("Verified", "Paid") and \
+            (code is None or _int(code) in (100, 101)):
         return True, str(_dig(data, "data", "ref_id") or authority)
     return False, ""
 
@@ -658,7 +694,8 @@ def _tronado_create(config, amount, order_id, callback, http):
                       _dig(price, "Data", "TronPriceToman"))
     if not tron_price:
         _fail("tronado price unavailable")
-    tron_amount = round(amount / tron_price, 6)
+    import math
+    tron_amount = math.ceil(amount / tron_price * 10 ** 6) / 10 ** 6
     wage = _int(config.get("wage_percent_optional"), 0) or 0
     wage = max(0, min(100, wage))
     _status, data = http(
@@ -686,7 +723,7 @@ def _tronado_verify(config, amount, order, params, http):
                      params.get("PaymentID") or "")
     if payment_id != str(order.get("id") or ""):
         return False, ""
-    paid = _int(params.get("OrderStatusID")) == 30 or \
+    paid = _int(params.get("OrderStatusID")) == 30 and \
         params.get("IsPaid") in (True, "true", 1)
     if not paid:
         return False, ""
@@ -696,7 +733,7 @@ def _tronado_verify(config, amount, order, params, http):
     without_wage = _num(params.get("TomanAmountWithoutWage"))
     if user_paid is None or without_wage is None:
         return False, ""
-    if max(user_paid, without_wage) < amount:
+    if user_paid < amount or without_wage <= 0:
         return False, ""
     return True, "tronado:" + payment_id
 
@@ -718,8 +755,7 @@ def _tonpay_create(config, amount, order_id, callback, http):
 
 
 def _tonpay_verify(config, amount, order, params, http):
-    invoice_id = str(order.get("gateway_ref") or
-                     params.get("invoice_id") or "")
+    invoice_id = str(order.get("gateway_ref") or "")
     if not invoice_id:
         return False, ""
     if params.get("invoice_id") is not None and \
@@ -736,8 +772,12 @@ def _tonpay_verify(config, amount, order, params, http):
     if data.get("paid") not in (True, "true", 1) or \
             data.get("status") != "completed":
         return False, ""
+    if data.get("invoice_id") is not None and \
+            str(data["invoice_id"]) != invoice_id:
+        return False, ""
+    final = _num(data.get("final_amount"))
     if _num(data.get("request_amount")) != amount or \
-            data.get("final_amount") is None:
+            final is None or final <= 0:
         return False, ""
     return True, "tonpay:" + invoice_id
 
@@ -771,8 +811,7 @@ def _cubepay_create(config, amount, order_id, callback, http):
 
 
 def _cubepay_verify(config, amount, order, params, http):
-    authority = str(order.get("gateway_ref") or
-                    params.get("authority") or "")
+    authority = str(order.get("gateway_ref") or "")
     if not authority:
         return False, ""
     if params.get("authority") and \
@@ -795,8 +834,9 @@ def _cubepay_verify(config, amount, order, params, http):
         # for a smaller/partial payment never approves the order.
         if (_num(params.get("amount")) or 0) < amount:
             return False, ""
-        return True, str(params.get("payment_id") or
-                         "cubepay:" + authority)
+        if not params.get("payment_id"):
+            return False, ""
+        return True, str(params["payment_id"])
     _status, data = http(
         "POST", "https://cubevps.ir/smspay/api/verify-payment.php",
         json_body={"authority": authority},
@@ -804,6 +844,10 @@ def _cubepay_verify(config, amount, order, params, http):
     if not isinstance(data, dict) or not data.get("success"):
         return False, ""
     if str(data.get("order_id") or "") != str(order.get("id")):
+        return False, ""
+    if data.get("status") is not None and \
+            str(data["status"]).lower() not in (
+                "paid", "completed", "success"):
         return False, ""
     if (_num(data.get("amount")) or 0) < amount:
         return False, ""
@@ -825,9 +869,11 @@ def _blupal_create(config, amount, order_id, callback, http):
 
 
 def _blupal_verify(config, amount, order, params, http):
-    invoice_id = str(order.get("gateway_ref") or
-                     params.get("invoice_id") or "")
+    invoice_id = str(order.get("gateway_ref") or "")
     if not invoice_id:
+        return False, ""
+    if params.get("invoice_id") is not None and \
+            str(params["invoice_id"]) != invoice_id:
         return False, ""
     if params.get("event") not in (None, "payment.completed"):
         return False, ""
@@ -840,8 +886,9 @@ def _blupal_verify(config, amount, order, params, http):
     if str(data.get("invoice_id")) != invoice_id or \
             data.get("status") != "PAID":
         return False, ""
+    final = _num(data.get("final_amount"))
     if _num(data.get("amount")) != amount * 10 or \
-            data.get("final_amount") is None:
+            final is None or final <= 0:
         return False, ""
     return True, "blupal:" + invoice_id
 
@@ -870,8 +917,9 @@ def _variza_verify(config, amount, order, params, http):
         return False, ""
     if params.get("event") != "payment.paid":
         return False, ""
-    if str(params.get("slug") or "") != \
-            str(order.get("gateway_ref") or ""):
+    if not order.get("gateway_ref") or \
+            str(params.get("slug") or "") != \
+            str(order["gateway_ref"]):
         return False, ""
     paid = _num(params.get("amount"))
     if paid is None or paid < amount:
@@ -916,6 +964,9 @@ def _aban_verify(config, amount, order, params, http):
         return False, ""
     if str(data.get("order_id") or "") != str(order.get("id")):
         return False, ""
+    if data.get("authority") is not None and \
+            str(data["authority"]) != authority:
+        return False, ""
     if (_num(data.get("amount")) or 0) < amount * 10:
         return False, ""
     return True, "aban:" + authority
@@ -927,7 +978,8 @@ def _nowpayments_create(config, amount, order_id, callback, http):
     rate = _num(config.get("toman_per_usd"))
     if not rate:
         _fail("nowpayments rate missing")
-    usd = round(amount / rate, 2)
+    import math
+    usd = math.ceil(amount / rate * 100) / 100
     if usd <= 0:
         _fail("nowpayments amount too small")
     _status, data = http(
@@ -958,20 +1010,26 @@ def _nowpayments_verify(config, amount, order, params, http):
                            separators=(",", ":")).encode("utf-8")
     if not _hmac_ok(hashlib.sha512, secret, canonical, sig):
         return False, ""
+    if not order.get("gateway_ref"):
+        return False, ""
     status = str(params.get("payment_status") or "")
-    if status in ("finished", "confirmed", "sending"):
-        pass
-    elif status == "partially_paid":
-        actually = _num(params.get("actually_paid")) or 0
-        expected = _num(params.get("pay_amount")) or 0
-        if actually < expected - 0.000001:
-            return False, ""
-    else:
+    # "sending" is not settled: only finished/confirmed (or a
+    # partially_paid whose actually_paid covers pay_amount).
+    if status not in ("finished", "confirmed",
+                      "partially_paid"):
+        return False, ""
+    actually = _num(params.get("actually_paid"))
+    expected = _num(params.get("pay_amount"))
+    if actually is None or expected is None or expected <= 0 or \
+            actually < expected - 0.000001:
         return False, ""
     rate = _num(config.get("toman_per_usd")) or 0
     price_usd = _num(params.get("price_amount"))
-    if price_usd is not None and rate and \
+    if not rate or price_usd is None or \
             price_usd * rate < amount * 0.98:
+        return False, ""
+    if params.get("price_currency") is not None and \
+            str(params["price_currency"]).lower() != "usd":
         return False, ""
     return True, str(params.get("payment_id") or
                      "nowpayments:" + str(params.get("invoice_id")))
@@ -1003,7 +1061,8 @@ def _plisio_create(config, amount, order_id, callback, http):
     rate = _num(config.get("toman_per_trx"))
     if not rate:
         _fail("plisio rate missing")
-    trx = round(amount / rate, 6)
+    import math
+    trx = math.ceil(amount / rate * 10 ** 6) / 10 ** 6
     query = urllib.parse.urlencode({
         "currency": "TRX", "amount": trx,
         "order_number": order_id, "email": "customer@plisio.net",
@@ -1047,6 +1106,20 @@ def _plisio_verify(config, amount, order, params, http):
         return False, ""
     if params.get("status") != "completed":
         return False, ""
+    if not order.get("gateway_ref"):
+        return False, ""
+    rate = _num(config.get("toman_per_trx")) or 0
+    paid_trx = _num(params.get("source_amount"))
+    if paid_trx is None:
+        paid_trx = _num(params.get("amount"))
+    if not rate or paid_trx is None or \
+            paid_trx * rate < amount * 0.98:
+        return False, ""
+    currency = params.get("source_currency") or \
+        params.get("currency")
+    if currency is not None and \
+            str(currency).upper() != "TRX":
+        return False, ""
     return True, "plisio:" + str(params["txn_id"])
 
 
@@ -1066,7 +1139,11 @@ def _atlaspay_create(config, amount, order_id, callback, http):
     gateway_order = _dig(data, "orderId")
     if not url or gateway_order is None:
         _fail("atlaspay order failed")
+    if _num(_dig(data, "baseAmountToman")) != amount:
+        _fail("atlaspay order failed")
     total = _int(_dig(data, "totalAmountToman"))
+    if not total or total < amount:
+        _fail("atlaspay order failed")
     note = ""
     if total and total != amount:
         note = "مبلغ دقیق قابل پرداخت: {:,} تومان".format(total)
@@ -1084,9 +1161,10 @@ def _atlaspay_verify(config, amount, order, params, http):
             return False, ""
     ref = str(order.get("gateway_ref") or "")
     gateway_order, _, expected_total = ref.partition(":")
-    if not gateway_order:
-        gateway_order = str(params.get("orderId") or "")
-    if not gateway_order:
+    if not gateway_order or not expected_total:
+        return False, ""
+    if params.get("orderId") is not None and \
+            str(params["orderId"]) != gateway_order:
         return False, ""
     if params.get("merchantOrderRef") is not None and \
             str(params["merchantOrderRef"]) != str(order.get("id")):
@@ -1099,23 +1177,24 @@ def _atlaspay_verify(config, amount, order, params, http):
         return False, ""
     if data.get("status") not in ("confirmed", "settled"):
         return False, ""
-    if data.get("paid") is False:
+    if data.get("paid") is not True:
         return False, ""
-    if str(data.get("merchantOrderRef") or order.get("id")) != \
+    if str(data.get("merchantOrderRef") or "") != \
             str(order.get("id")):
         return False, ""
+    if data.get("orderId") is not None and \
+            str(data["orderId"]) != gateway_order:
+        return False, ""
     base = _num(data.get("baseAmountToman"))
-    if base is not None and base != amount:
+    if base is None or base != amount:
         return False, ""
     total = _num(data.get("totalAmountToman"))
-    if total is not None and expected_total and \
-            total != _num(expected_total):
+    if total is None or total != _num(expected_total):
         return False, ""
     if data.get("requiresManualDelivery"):
         return False, ""
     received = _num(data.get("actualReceivedAmountToman"))
-    if received is not None and total is not None and \
-            received < total:
+    if received is None or received < total:
         return False, ""
     return True, "atlaspay:" + gateway_order
 
@@ -1146,7 +1225,7 @@ def _rialit_verify(config, amount, order, params, http):
         return False, ""
     data = params.get("data") if isinstance(
         params.get("data"), dict) else {}
-    token = str(order.get("gateway_ref") or data.get("id") or "")
+    token = str(order.get("gateway_ref") or "")
     if not token:
         return False, ""
     if data.get("id") is not None and str(data["id"]) != token:
@@ -1160,8 +1239,8 @@ def _rialit_verify(config, amount, order, params, http):
         headers={"Authorization": "Bearer " + _cfg(config, "api_key")})
     if not isinstance(check, dict) or check.get("status") != "paid":
         return False, ""
-    if str(check.get("token") or token) != token or \
-            str(check.get("order_id") or order.get("id")) != \
+    if str(check.get("token") or "") != token or \
+            str(check.get("order_id") or "") != \
             str(order.get("id")) or \
             _num(check.get("amount")) != amount:
         return False, ""
@@ -1223,9 +1302,16 @@ def _residesh_create(config, amount, order_id, callback, http):
         headers={"Authorization": "Bearer " + _cfg(config, "api_key")})
     gateway_order = _dig(data, "order_id")
     if not gateway_order or \
-            str(_dig(data, "ref") or order_id) != order_id:
+            str(_dig(data, "ref") or "") != order_id:
         _fail("residesh order failed")
-    pay_toman = _int(_dig(data, "pay_toman")) or amount
+    card_digits = "".join(
+        ch for ch in str(_dig(data, "card_number") or "")
+        if ch.isdigit())
+    if len(card_digits) != 16:
+        _fail("residesh order failed")
+    pay_toman = _int(_dig(data, "pay_toman"))
+    if not pay_toman or pay_toman <= 0:
+        _fail("residesh order failed")
     note = ("💳 مبلغ دقیق {:,} تومان را به این کارت واریز کنید:\n"
             "<code>{}</code>\n{} · {}\n"
             "بعد از واریز، تحویل خودکار انجام می‌شود.").format(
@@ -1238,14 +1324,16 @@ def _residesh_create(config, amount, order_id, callback, http):
 def _residesh_verify(config, amount, order, params, http):
     secret = _cfg(config, "api_key")
     sig = _headers(params).get("x-residesh-signature", "")
-    if sig and not _hmac_ok(hashlib.sha256, secret,
-                            _raw_body(params), sig):
+    if _raw_body(params) and not _hmac_ok(
+            hashlib.sha256, secret, _raw_body(params), sig):
         return False, ""
     if params.get("event") not in (None, "order.paid"):
         return False, ""
-    gateway_order = str(order.get("gateway_ref") or
-                        params.get("order_id") or "")
+    gateway_order = str(order.get("gateway_ref") or "")
     if not gateway_order:
+        return False, ""
+    if params.get("order_id") is not None and \
+            str(params["order_id"]) != gateway_order:
         return False, ""
     if params.get("ref") is not None and \
             str(params["ref"]) != str(order.get("id")):
@@ -1256,10 +1344,12 @@ def _residesh_verify(config, amount, order, params, http):
         headers={"Authorization": "Bearer " + secret})
     if not isinstance(data, dict) or data.get("status") != "paid":
         return False, ""
-    if str(data.get("ref") or order.get("id")) != \
-            str(order.get("id")):
+    if str(data.get("ref") or "") != str(order.get("id")):
         return False, ""
-    if (_num(data.get("amount_toman")) or 0) < amount:
+    if data.get("order_id") is not None and \
+            str(data["order_id"]) != gateway_order:
+        return False, ""
+    if _num(data.get("amount_toman")) != amount:
         return False, ""
     return True, "residesh:" + gateway_order
 

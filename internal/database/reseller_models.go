@@ -202,6 +202,11 @@ type Gateway struct {
 	UpdateURL     string `json:"update_url,omitempty"`
 	UpdateSHA256  string `json:"update_sha256,omitempty"`
 	UpdateStatus  string `json:"update_status,omitempty"`
+	// UpdateIssuedAt distinguishes a re-issued directive (admin
+	// deliberately pushing the same version again) from the
+	// original one a node already rolled back: the node refuses
+	// only the exact issuance it failed.
+	UpdateIssuedAt int64 `json:"update_issued_at,omitempty"`
 
 	// DoH/DoT transport management (1.0.38): desired state set by the
 	// admin (nil = default on), reported state from the node's last

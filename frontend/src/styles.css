@@ -283,6 +283,34 @@ video {
 .ant-form-item-control-input-content > * {
   max-width: 100%;
 }
+.ant-space-item,
+.ant-col,
+.ant-row {
+  min-width: 0;
+}
+.ant-table-wrapper {
+  max-width: 100%;
+}
+.ant-card-head {
+  flex-wrap: wrap;
+}
+.ant-alert-message,
+.ant-alert-description,
+.ant-statistic-content,
+.ant-typography {
+  overflow-wrap: anywhere;
+}
+.ant-popover,
+.ant-select-dropdown {
+  max-width: calc(100vw - 24px);
+}
+/* Directional icons mirror in RTL (menu fold/unfold, back arrow). */
+[dir='rtl'] .anticon-menu-fold,
+[dir='rtl'] .anticon-menu-unfold,
+[dir='rtl'] .anticon-arrow-left,
+[dir='rtl'] .anticon-arrow-right {
+  transform: scaleX(-1);
+}
 
 @media (max-width: 767px) {
   /* Topbar: menu + search + language + profile share one row. */
@@ -374,6 +402,27 @@ video {
   .ant-pagination {
     flex-wrap: wrap;
     row-gap: 6px;
+  }
+
+  /* Header: keep search + language + profile on one 320px row. */
+  .ant-layout-header .ant-btn {
+    padding-inline: 6px;
+    flex: none;
+  }
+  .ant-layout-header .ant-input-affix-wrapper {
+    padding-inline: 8px;
+  }
+
+  /* Wallet/statistic figures and fixed-width fields stay inside. */
+  .ant-statistic-content {
+    font-size: 20px;
+  }
+  .ant-input-number {
+    max-width: 100%;
+  }
+  .ant-descriptions-item-label,
+  .ant-descriptions-item-content {
+    overflow-wrap: anywhere;
   }
 }
 

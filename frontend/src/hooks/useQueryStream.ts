@@ -54,15 +54,21 @@ export function useQueryStream(held: boolean) {
     let tick: ReturnType<typeof setInterval> | undefined
     let attempt = 0
     let closed = false
+    // Generation guard: a manual reconnect while a ticket fetch is
+    // still in flight must not leave two live EventSources (the
+    // older one would keep appending rows and scheduling retries).
+    let generation = 0
 
-    const scheduleRetry = () => {
-      if (closed) return
+    const scheduleRetry = (gen: number) => {
+      if (closed || gen !== generation) return
+      clearTimeout(retryTimer)
+      clearInterval(tick)
       const delay = Math.min(BACKOFF_MAX, BACKOFF_MIN * 2 ** attempt)
       attempt++
       setStatus('reconnecting')
       let left = Math.ceil(delay / 1000)
       setRetryIn(left)
-      tick = setInterval(() => setRetryIn(--left), 1000)
+      tick = setInterval(() => setRetryIn(Math.max(0, --left)), 1000)
       retryTimer = setTimeout(() => {
         clearInterval(tick)
         void connect()
@@ -71,16 +77,19 @@ export function useQueryStream(held: boolean) {
 
     const connect = async () => {
       if (closed) return
+      const gen = ++generation
       clearTimeout(retryTimer)
       clearInterval(tick)
       es?.close()
+      es = null
+      setRetryIn(0)
       setStatus((s) => (s === 'live' ? s : 'connecting'))
       try {
         const { ticket } = await post<{ ticket: string }>('/api/auth/sse-ticket', {})
-        if (closed) return
+        if (closed || gen !== generation) return
         es = new EventSource(`${api('/events/stream')}?ticket=${encodeURIComponent(ticket)}`)
       } catch {
-        scheduleRetry()
+        scheduleRetry(gen)
         return
       }
       const src = es
@@ -109,10 +118,15 @@ export function useQueryStream(held: boolean) {
           /* malformed frame: skip */
         }
       })
-      src.onopen = () => setStatus('live')
+      src.onopen = () => {
+        if (gen !== generation) return
+        attempt = 0
+        setStatus('live')
+      }
       src.onerror = () => {
         src.close()
-        scheduleRetry()
+        if (es === src) es = null
+        scheduleRetry(gen)
       }
     }
     connectRef.current = () => {
@@ -131,6 +145,7 @@ export function useQueryStream(held: boolean) {
     void connect()
     return () => {
       closed = true
+      generation++
       clearInterval(flush)
       clearInterval(tick)
       clearTimeout(retryTimer)

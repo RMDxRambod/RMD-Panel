@@ -263,7 +263,7 @@ class SplitPaymentTest(DnsSalesTest):
         self.assertEqual(len(self.db("SELECT * FROM node_users")), 1)
         self.assertEqual(self.balance(111), 0)
 
-    def test_split_card_cashback_external_referral_total(self):
+    def test_split_card_cashback_external_referral_external(self):
         self.main_bot()
         offer_id = self.add_offer("main", price=PRICE)
         self.set_balance(222, 0)
@@ -289,9 +289,10 @@ class SplitPaymentTest(DnsSalesTest):
         conn.close()
         # Cashback: 10% of the card share only (60000 -> 6000).
         self.assertEqual(self.balance(111), EXTERNAL // 10)
-        # Referral commission: 10% of the whole order price,
-        # exactly as before split payment existed.
-        self.assertEqual(self.balance(222), PRICE // 10)
+        # Referral commission: 10% of the external share only;
+        # the wallet share already earned its value once and
+        # must not create commission again.
+        self.assertEqual(self.balance(222), EXTERNAL // 10)
 
     def test_split_card_auto_receipt_approval(self):
         self.main_bot()

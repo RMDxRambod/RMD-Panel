@@ -337,6 +337,7 @@ class DedupeBulkUserTest(PanelUxTest):
             zf.writestr("panel-host/app.py", "# new app\n")
             zf.writestr("panel-host/dns_sales.py", "# new\n")
             zf.writestr("panel-host/miniapp.py", "# new\n")
+            zf.writestr("panel-host/gateways.py", "# new\n")
             zf.writestr("panel-host/../evil.py", "evil")
         payload = buf.getvalue()
         sha = hashlib.sha256(payload).hexdigest()

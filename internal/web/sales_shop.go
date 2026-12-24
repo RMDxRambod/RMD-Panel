@@ -333,6 +333,10 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 	if delta < 0 && u.WalletBalance+delta < 0 {
 		return u.WalletBalance, false
 	}
+	if delta > 0 && u.WalletBalance > (1<<63-1)-delta {
+		// Overflow would wrap the balance negative.
+		return u.WalletBalance, false
+	}
 	u.WalletBalance += delta
 	rt.state.WalletTxns = append(rt.state.WalletTxns, salesWalletTxn{
 		ID: sbRandomHex(8), TelegramUser: userID, Delta: delta,
@@ -342,9 +346,9 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 	if len(rt.state.WalletTxns) > shopWalletTxnCap {
 		rt.state.WalletTxns = rt.state.WalletTxns[len(rt.state.WalletTxns)-shopWalletTxnCap:]
 	}
-	if delta > 0 {
+	if delta > 0 && !rt.suppressWalletEvent {
 		switch kind {
-		case "topup_card", "topup_online", "gift", "commission", "cashback", "admin_adjust", "refund":
+		case "topup_card", "topup_online", "gift", "commission", "cashback", "admin_adjust", "refund", "api_adjust":
 			rt.ws.emitPublicEvent("wallet.charged", map[string]any{
 				"telegram_user_id": userID, "amount": delta,
 				"balance": u.WalletBalance, "kind": kind, "order_id": orderID,
@@ -809,6 +813,14 @@ func (rt *salesBotRuntime) createTicket(u *salesBotUser, text string) *salesTick
 }
 
 func (rt *salesBotRuntime) createTicketDept(u *salesBotUser, text, department string) *salesTicket {
+	t, _ := rt.createTicketDeptErr(u, text, department)
+	return t
+}
+
+// createTicketDeptErr persists before announcing: a failed save
+// returns the error and sends no event/notification for a ticket
+// that does not exist in the store.
+func (rt *salesBotRuntime) createTicketDeptErr(u *salesBotUser, text, department string) (*salesTicket, error) {
 	rt.state.NextTicketID++
 	t := &salesTicket{
 		ID: rt.state.NextTicketID, TelegramUserID: u.ID, Username: u.Username,
@@ -816,12 +828,15 @@ func (rt *salesBotRuntime) createTicketDept(u *salesBotUser, text, department st
 		Status:   "open", Department: department, CreatedAt: rt.now, UpdatedAt: rt.now,
 	}
 	rt.state.Tickets[strconv.FormatInt(t.ID, 10)] = t
-	rt.saveState()
+	if err := rt.saveState(); err != nil {
+		delete(rt.state.Tickets, strconv.FormatInt(t.ID, 10))
+		return nil, err
+	}
 	rt.ws.emitPublicEvent("ticket.created", map[string]any{
 		"id": t.ID, "telegram_user_id": t.TelegramUserID, "department": t.Department,
 	})
 	rt.notifyAdminTicket(t)
-	return t
+	return t, nil
 }
 
 func (rt *salesBotRuntime) notifyAdminTicket(t *salesTicket) {

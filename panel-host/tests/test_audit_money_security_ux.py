@@ -222,7 +222,8 @@ class AuditTest(unittest.TestCase):
             return gw.verify_payment(
                 "cubepay", cfg, 100000, order,
                 {"authority": "crypto", "order_id": "ord1",
-                 "status": "paid", "amount": amount, "sig": sig},
+                 "status": "paid", "amount": amount, "sig": sig,
+                 "payment_id": "pay1"},
                 http=lambda *a, **k: (200, {}))
 
         self.assertFalse(verify(5)[0])

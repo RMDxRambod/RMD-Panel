@@ -333,6 +333,7 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 		if rc.RegisterSecret != "" {
 			c.RegisterSecret = rc.RegisterSecret
 		}
+		resetApplied := false
 		if old != nil {
 			c.UUID = old.UUID
 			if c.Token == "" {
@@ -352,6 +353,7 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 				// flush cannot resurrect the old total.
 				c.TrafficUsedBytes = 0
 				c.TrafficManualResetAt = int64(rc.TrafficResetAt)
+				resetApplied = true
 				t.clients.DiscardPendingTraffic(rc.ID)
 			}
 			c.TrafficResetAnchor = old.TrafficResetAnchor
@@ -376,7 +378,11 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 				c.TrafficResetAnchor = now
 			}
 		}
-		if rc.TrafficUsedBytes != nil && *rc.TrafficUsedBytes > c.TrafficUsedBytes {
+		if !resetApplied && rc.TrafficUsedBytes != nil && *rc.TrafficUsedBytes > c.TrafficUsedBytes {
+			// (Skipped entirely on the snapshot that applied a
+			// reset: its usage figure may be the pre-reset total
+			// a stale heartbeat reported, and adopting it would
+			// resurrect exactly what the reset zeroed.)
 			// 1.0.43: never rewind local usage to the panel's
 			// snapshot value. The panel only knows the cumulative
 			// total from the last heartbeat; bytes relayed since

@@ -77,7 +77,31 @@ func webhookView(wh database.PublicWebhook) map[string]any {
 	}
 }
 
-func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts []string) {
+const maxPublicWebhooks = 50
+
+// webhookLoopbackURL reports a loopback target (http or https).
+// Only an admin identity may point a webhook at the panel host
+// itself; a scoped webhooks:write key doing so is an SSRF lever
+// into localhost services.
+func webhookLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func identIsAdmin(ident *pubIdentity) bool {
+	return ident != nil && (ident.Session || ident.KeyID == "master" ||
+		publicapi.HasScope(ident.Scopes, publicapi.ScopeAdmin))
+}
+
+func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
 	// Exact arity: webhooks, webhooks/deliveries, webhooks/<id>,
 	// webhooks/<id>/rotate-secret|test|deliveries. Anything else is
 	// a 404 before any mutation (a garbage segment must not delete).
@@ -112,6 +136,11 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 				return
 			}
+			if webhookLoopbackURL(in.URL) && !identIsAdmin(ident) {
+				pubErr(w, http.StatusForbidden, "insufficient_scope",
+					"loopback webhook URLs require an admin identity")
+				return
+			}
 			events, err := normalizeWebhookEvents(in.Events)
 			if err != nil {
 				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -136,9 +165,16 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 				Enabled: enabled, CreatedAt: now, UpdatedAt: now,
 			}
 			if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+				if len(st.Webhooks) >= maxPublicWebhooks {
+					return errWebhookLimit
+				}
 				st.Webhooks = append(st.Webhooks, wh)
 				return nil
 			}); err != nil {
+				if err == errWebhookLimit {
+					pubErr(w, http.StatusBadRequest, "invalid_request", "webhook limit reached")
+					return
+				}
 				pubErr(w, http.StatusInternalServerError, "internal", err.Error())
 				return
 			}
@@ -206,6 +242,11 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 		st := ws.db.LoadPublicAPIState()
 		for _, wh := range st.Webhooks {
 			if wh.ID == id {
+				if !wh.Enabled {
+					pubErr(w, http.StatusBadRequest, "invalid_request",
+						"webhook is disabled; enable it before testing")
+					return
+				}
 				delivery := ws.deliverWebhook(wh, "ping", map[string]any{
 					"message": "RMD PANEL webhook test", "at": now,
 				})
@@ -217,6 +258,10 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 		return
 	}
 	if len(parts) == 3 && parts[2] == "deliveries" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			methodNotAllowed(w, "GET, HEAD")
+			return
+		}
 		st := ws.db.LoadPublicAPIState()
 		items := []database.PublicWebhookDelivery{}
 		for i := len(st.Deliveries) - 1; i >= 0; i-- {
@@ -251,6 +296,11 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 		if in.URL != nil {
 			if err := webhookURLAllowed(*in.URL); err != nil {
 				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			if webhookLoopbackURL(*in.URL) && !identIsAdmin(ident) {
+				pubErr(w, http.StatusForbidden, "insufficient_scope",
+					"loopback webhook URLs require an admin identity")
 				return
 			}
 		}
@@ -531,3 +581,5 @@ func (ws *WebServer) startNodeOfflineWatcher() {
 		}()
 	})
 }
+
+var errWebhookLimit = &pubError{"webhook limit reached"}

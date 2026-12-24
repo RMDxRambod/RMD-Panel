@@ -106,6 +106,19 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
     // Panel language is persistent server-side; Persian is the default
     // (same as the host panel), English applies when the customer saved it.
     const lang = b.language === 'en' ? 'en' : 'fa'
+    // An explicit local choice (header switcher / login page) is the
+    // operator's own preference for this browser: the server-saved
+    // panel language must not silently revert it on every load.
+    let local: string | null = null
+    try {
+      local = localStorage.getItem('wpdns_ui_lang')
+    } catch {
+      /* storage blocked */
+    }
+    if (local === 'en' || local === 'fa') {
+      if (i18n.language !== local) void i18n.changeLanguage(local)
+      return
+    }
     if (i18n.language !== lang) void i18n.changeLanguage(lang)
     try {
       localStorage.setItem('wpdns_ui_lang', lang)

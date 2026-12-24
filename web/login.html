@@ -29,9 +29,6 @@
       var savedTheme = localStorage.getItem('wpdns_ui_theme');
       if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'ultra') document.documentElement.setAttribute('data-theme', savedTheme);
     } catch (e) { /* storage blocked: the system preference below decides */ }
-      document.querySelectorAll('.brand-logo img').forEach(function (img) {
-      img.addEventListener('error', function () { img.replaceWith(document.createTextNode('R')); });
-    });
   </script>
   <style>
     /* Colour values mirror the Ant Design tokens the React panel uses
@@ -96,6 +93,7 @@
       display: flex; align-items: center; justify-content: center;
     }
     .brand-logo img { width: 64px; height: 64px; object-fit: contain; display: block; }
+    .brand-logo-fallback { font-size: 2rem; font-weight: 800; line-height: 1; color: var(--accent); }
     .brand-logo svg { width: 1.25rem; height: 1.25rem; stroke: var(--on-accent); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     .brand-name { font-size: 1.125rem; font-weight: 800; line-height: 1.5; }
     .brand-sub { font-size: .8125rem; color: var(--muted); }
@@ -155,7 +153,7 @@
 <body>
   <main class="card">
     <div class="brand">
-      <div class="brand-logo" aria-hidden="true"><img src="/brand/rmd-panel-mark.svg" alt="" width="64" height="64"></div>
+      <div class="brand-logo" aria-hidden="true"><img id="brand-logo-img" src="/brand/rmd-panel-mark.svg" alt="" width="64" height="64"></div>
       <div>
         <h1 class="brand-name">RMD PANEL</h1>
         <p id="panel-slogan" style="margin:2px 0 0;color:var(--muted);font-size:.85rem"></p>
@@ -199,6 +197,25 @@
       // mount) degrades to the pre-v2.1 root paths.
       var BASE = m ? '/' + m[1] : ADMIN_BASE;
 
+      /* --- Brand logo fallback (CSP: no inline event handlers) ------------- */
+      var logoImg = document.getElementById('brand-logo-img');
+      if (logoImg) {
+        var logoFallback = function () {
+          if (!logoImg.isConnected) return;
+          var letter = document.createElement('span');
+          letter.className = 'brand-logo-fallback';
+          letter.textContent = 'R';
+          logoImg.replaceWith(letter);
+        };
+        logoImg.addEventListener('error', logoFallback);
+        // The error may already have fired before this script ran;
+        // a probe image replays it (naturalWidth is unreliable for
+        // viewBox-only SVGs, so it cannot tell loaded from broken).
+        var probe = new Image();
+        probe.addEventListener('error', logoFallback);
+        probe.src = logoImg.src;
+      }
+
       /* --- i18n (fa/en, client-side; no server round trip) ------------------- */
       var DICT = {
         en: {
@@ -208,6 +225,7 @@
           errGeneric: 'Invalid credentials', errNet: 'Server connection failed',
           errWait: 'Too many attempts. Wait a few minutes and try again.',
           errCode: 'Your password was accepted — enter the 6-digit code from your authenticator app.',
+          errEmpty: 'Enter your username and password.', errCodeLen: 'Enter the 6-digit two-factor code.',
           switchTo: 'فارسی'
         },
         fa: {
@@ -217,6 +235,7 @@
           errGeneric: 'نام کاربری یا رمز عبور اشتباه است', errNet: 'اتصال به سرور برقرار نشد',
           errWait: 'تلاش‌های ناموفق زیاد است. چند دقیقه بعد دوباره امتحان کنید.',
           errCode: 'رمز شما تأیید شد — کد ۶ رقمی اپلیکیشن احراز هویت را وارد کنید.',
+          errEmpty: 'نام کاربری و رمز عبور را وارد کنید.', errCodeLen: 'کد دومرحله‌ای ۶ رقمی را وارد کنید.',
           switchTo: 'English'
         }
       };
@@ -278,12 +297,29 @@
         errBox.classList.add('is-shown');
       }
 
+      ['login-username', 'login-password', 'login-code'].forEach(function (id) {
+        document.getElementById(id).addEventListener('input', function () {
+          errBox.classList.remove('is-shown');
+        });
+      });
+
       document.getElementById('login-form').addEventListener('submit', function (e) {
         e.preventDefault();
+        if (submitBtn.disabled) return;
         var username = document.getElementById('login-username').value.trim();
         var password = document.getElementById('login-password').value;
         var code = document.getElementById('login-code').value.trim();
         errBox.classList.remove('is-shown');
+        if (!username || !password) {
+          showError(DICT[lang].errEmpty);
+          document.getElementById(!username ? 'login-username' : 'login-password').focus();
+          return;
+        }
+        if (!codeRow.classList.contains('hidden') && !/^\d{6}$/.test(code)) {
+          showError(DICT[lang].errCodeLen);
+          document.getElementById('login-code').focus();
+          return;
+        }
 
         submitBtn.disabled = true;
         fetch(BASE + '/api/auth/login', {
@@ -306,18 +342,20 @@
                 // A 401's body is English server text; the page's own string is translated.
                 showError(res.status !== 401 && body && body.error ? String(body.error) : t.errGeneric);
               }
+              submitBtn.disabled = false;
               return;
             }
             if (!body || !body.token) {
               showError(DICT[lang].errNet);
+              submitBtn.disabled = false;
               return;
             }
             try { localStorage.setItem('whiteprivatedns_token', body.token); localStorage.setItem('wpdns_ui_lang', lang); } catch (e2) { /* private mode */ }
+            submitBtn.disabled = true; // stay disabled through the redirect
             window.location.replace(BASE + '/ui/');
           });
         }).catch(function () {
           showError(DICT[lang].errNet);
-        }).then(function () {
           submitBtn.disabled = false;
         });
       });

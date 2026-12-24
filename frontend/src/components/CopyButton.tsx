@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { copyText } from '../lib/panel'
 
-export default function CopyButton({ text, label, type = 'text' }: { text: string; label?: string; type?: 'text' | 'default' | 'primary' }) {
+export default function CopyButton({ text, label, type = 'text', disabled }: { text: string; label?: string; type?: 'text' | 'default' | 'primary'; disabled?: boolean }) {
   const { t } = useTranslation()
   const { message } = App.useApp()
   const [done, setDone] = useState(false)
@@ -12,6 +12,7 @@ export default function CopyButton({ text, label, type = 'text' }: { text: strin
     <Button
       size="small"
       type={type}
+      disabled={disabled || !text}
       aria-label={label ?? t('shared.copy')}
       icon={done ? <CheckOutlined /> : <CopyOutlined />}
       onClick={async () => {

@@ -1,3 +1,19 @@
+# RMD PANEL v1.0.45
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.45
+
+- **دور سوم ممیزی هر دو پنل (هاست و سرور)**: پول و یک‌بارمصرفی سفت شد؛ رسید کارت‌به‌کارت تکراری بین سفارش‌ها رد می‌شود، رزرو خرید اول اتمیک است، آپدیت تکراری تلگرام و دابل‌سابمیت مینی‌اپ/کیف‌پول فقط یک بار اثر می‌گذارد، کمیسیون و کش‌بک دوبل نمی‌شود و ادمین اضافه و اپراتور دست به پول نمی‌زنند.
+- امنیت و دسترسی: دورزدن TOTP ادمین فرعی بسته شد، نقش viewer توکن و رمز ثبت‌نام و مسیر دیتابیس نمی‌بیند، کلید API در پاسخ ماسک و scope خواندنی محدود می‌شود، ساخت/چرخش کلید ادمین reauth می‌خواهد، وبهوک‌ها گارد گرفتند و CSS تم ضد تزریق پاک‌سازی می‌شود.
+- بکاپ و بازیابی: بکاپ بدون نماینده و با نود رفت‌وبرگشت سالم دارد؛ secret وبهوک و LDAP در بکاپ/بازیابی درست می‌آیند و بازیابی ساده خراب نمی‌شود؛ حذف تم ارجاع‌ها را تمیز می‌کند و سقف واردکردن تم هست.
+- نود و آپدیت: آپدیت ناموفق نود دوباره stage نمی‌شود و لوپ نصب/رول‌بک نمی‌سازد، آپدیت خودکار بعد از رول‌بک بلاک می‌شود، رد و چرخش کد اتصال نود یک‌بارمصرف و درست است، Flush کش به نود خارجی می‌رسد و ریست ترافیک کاربر نود را تازه می‌کند.
+- ربات و مینی‌اپ و درگاه: تیکت سقف و ضدتکرار گرفت، تمدید خودکار گارد دارد و تمدید غیرفعال انجام نمی‌شود، نشت برند مستر به خریدار نماینده بسته شد، کال‌بک درگاه غیرفعال یا تأیید جعلی رد می‌شود و ارسال دوبارهٔ رسید فقط کارت‌به‌کارت است.
+- فرانت: خطای لود فرم‌ها را قفل می‌کند، مودال رمز ضعیف خروج و 2FA دارد، بنر آپدیت فقط ادمین می‌بیند، ذخیره‌ها ضد دابل‌کلیک و موفقیت دروغین‌اند و جدول‌ها در موبایل سرریز نمی‌شوند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.45: third audit round across both panels (host and server). Money paths are idempotent end to end: duplicate card receipts across orders are rejected, first-buy reservation is atomic, Telegram update retries and mini-app/wallet double-submits apply once, commission/cashback cannot double-pay, and extra admins/operators cannot touch money. Security: sub-admin TOTP bypass closed, viewer role no longer sees tokens, registration passwords or DB paths, API keys are masked with read-scope redaction, admin-key create/rotate require reauth, webhooks are guarded, and theme CSS is sanitized. Backup/restore round-trips nodes without resellers and carries webhook secrets and LDAP correctly. Node updates: a failed issuance is never re-staged (no install/rollback loop), auto-update is blocked after rollback, gateway join rotate/reject are one-shot, cache flush reaches external gateways, and traffic reset bumps nodes. Bot/mini-app/gateways: ticket caps and dedupe, auto-renew guards, no master-brand leak to reseller buyers, disabled-gateway and bogus-approval callbacks rejected. Frontend load-error, weak-password, admin-only update banner, double-click and mobile-overflow fixes throughout. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.44
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

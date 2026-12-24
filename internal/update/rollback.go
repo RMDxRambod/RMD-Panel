@@ -35,6 +35,32 @@ type UpdateState struct {
 	StartedAt       int64  `json:"started_at,omitempty"`
 	Healthy         bool   `json:"healthy,omitempty"`
 	RolledBack      bool   `json:"rolled_back,omitempty"`
+	// FailedVersion is the release that was rolled back. The
+	// automatic updater must never re-apply it: without this, the
+	// old binary booted, saw the same "newer" release, installed
+	// it, failed health, rolled back — forever. A manual apply by
+	// the admin still works (SnapshotPrevious starts a fresh
+	// state), and a newer release is unaffected.
+	FailedVersion string `json:"failed_version,omitempty"`
+}
+
+// AutoUpdateBlocked reports whether the AUTOMATIC updater must skip
+// this candidate: it is the version that already failed and was
+// rolled back, or it is the still-unhealthy pending target of an
+// update whose rollback decision has not landed yet.
+func (c *Checker) AutoUpdateBlocked(latest string) bool {
+	if latest == "" {
+		return false
+	}
+	st := c.LoadState()
+	if st.FailedVersion != "" && latest == st.FailedVersion {
+		return true
+	}
+	if st.TargetVersion == latest && !st.Healthy && !st.RolledBack &&
+		c.current != st.TargetVersion {
+		return true
+	}
+	return false
 }
 
 func (c *Checker) installDir() string {
@@ -124,6 +150,7 @@ func (c *Checker) MarkHealthy() {
 		return
 	}
 	st.Healthy = true
+	st.FailedVersion = ""
 	_ = c.saveState(st)
 }
 
@@ -164,6 +191,9 @@ func (c *Checker) Rollback() error {
 	}
 	st.RolledBack = true
 	st.Healthy = false
+	if st.TargetVersion != "" {
+		st.FailedVersion = st.TargetVersion
+	}
 	_ = c.saveState(st)
 	return nil
 }

@@ -1,6 +1,9 @@
 package database
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // Public API state (1.0.36): scoped API keys, outbound webhooks,
 // their delivery log and idempotency records for money operations.
@@ -60,6 +63,14 @@ type PublicIdempotencyRecord struct {
 	Status    int    `json:"status"`
 	Body      string `json:"body"`
 	CreatedAt int64  `json:"created_at"`
+	// BodyHash pins the request payload: the same key replayed
+	// with a different payload is a 409, never the first response.
+	BodyHash string `json:"body_hash,omitempty"`
+	// Pending marks a reserved-but-unfinished operation. It is
+	// written BEFORE the money moves; if finalising fails, the
+	// pending record stays and a retry is refused instead of
+	// executing the charge a second time.
+	Pending bool `json:"pending,omitempty"`
 }
 
 type PublicAPIState struct {
@@ -70,8 +81,13 @@ type PublicAPIState struct {
 }
 
 const (
-	maxPublicDeliveries  = 200
-	maxPublicIdempotency = 500
+	maxPublicDeliveries = 200
+	// Idempotency records are money-safety state, not a cache:
+	// they live 30 days and are never evicted early to make room.
+	// The old silent 500-record truncation meant a retry after
+	// eviction charged twice.
+	MaxPublicIdempotency     = 5000
+	IdempotencyRetentionSecs = 30 * 24 * 3600
 )
 
 // LoadPublicAPIState reads the record (empty when absent).
@@ -101,8 +117,15 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 	if len(st.Deliveries) > maxPublicDeliveries {
 		st.Deliveries = st.Deliveries[len(st.Deliveries)-maxPublicDeliveries:]
 	}
-	if len(st.Idempotency) > maxPublicIdempotency {
-		st.Idempotency = st.Idempotency[len(st.Idempotency)-maxPublicIdempotency:]
+	if len(st.Idempotency) > 0 {
+		cutoff := time.Now().Unix() - IdempotencyRetentionSecs
+		kept := st.Idempotency[:0]
+		for _, rec := range st.Idempotency {
+			if rec.CreatedAt >= cutoff {
+				kept = append(kept, rec)
+			}
+		}
+		st.Idempotency = kept
 	}
 	return db.SetSetting(publicAPISettingKey, st)
 }

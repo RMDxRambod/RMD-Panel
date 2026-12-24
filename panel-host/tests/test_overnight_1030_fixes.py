@@ -474,7 +474,8 @@ class Fixes1030Test(unittest.TestCase):
         self.insert_order("pend2", owner=rid, txn="888")
         self.insert_order("pend3", owner=rid,
                           method="gateway:blupal", txn="777")
-        # Non-pending reseller orders are deleted with it.
+        # Round 3: order history is preserved under main too
+        # (financial records never vanish with the reseller).
         self.insert_order("gone1", owner=rid,
                           status="approved", txn="999")
         resp = self.client.post_form(
@@ -485,7 +486,11 @@ class Fixes1030Test(unittest.TestCase):
                     (rid,)), [])
         orders = {r["id"]: r for r in self.db(
             "SELECT * FROM sales_orders")}
-        self.assertNotIn("gone1", orders)
+        self.assertEqual(
+            (orders["gone1"]["owner"],
+             orders["gone1"]["status"],
+             orders["gone1"]["gateway_txn"]),
+            ("main", "approved", "999"))
         self.assertEqual(orders["main1"]["gateway_txn"], "777")
         self.assertEqual(orders["pend1"]["owner"], "main")
         self.assertEqual(orders["pend1"]["status"], "pending")

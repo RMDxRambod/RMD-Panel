@@ -211,6 +211,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       maskClosable={!pending}
       keyboard={!pending}
       cancelButtonProps={{ disabled: pending }}
+      okButtonProps={{ disabled: pending || !catalog.data }}
       onCancel={() => { if (!pending) onClose() }}
       onOk={() => form.submit()}
       okText={editing ? t('clients.save') : t('clients.add')}
@@ -266,6 +267,9 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
         {gateways.error && !gateways.data && (
           <LoadError error={gateways.error} onRetry={() => void gateways.refetch()} />
         )}
+        {catalog.error && !catalog.data && (
+          <LoadError error={catalog.error} onRetry={() => void catalog.refetch()} />
+        )}
         <Form.Item name="node_id" label={i18n.language === 'fa' ? 'نود' : 'Node'}
           extra={i18n.language === 'fa' ? 'کاربر روی همین نود سرویس می‌گیرد؛ نود پیش‌فرض موتور داخلی خود پنل است.' : 'The user is served by this node; the default node is the panel\'s internal engine.'}>
           <Select options={nodeOptions} loading={gateways.isLoading} disabled={gateways.isLoading || (gateways.isError && !gateways.data)} />
@@ -302,7 +306,22 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                   )}
 
                   <Form.Item name="expiry" label={t('clients.fExpiry')} extra={t('clients.fExpiryHint')}>
-                    <Input type="datetime-local" dir="ltr" />
+                    <Input
+                      type="datetime-local"
+                      dir="ltr"
+                      onChange={(e) => {
+                        // Keep the duration control honest: a hand-edited
+                        // expiry is a manual duration (or lifetime).
+                        const v = e.target.value
+                        if (!v) {
+                          form.setFieldValue('duration', 'unlimited')
+                        } else {
+                          const days = Math.ceil((new Date(v).getTime() - Date.now()) / 86400000)
+                          form.setFieldValue('duration', 'manual')
+                          if (Number.isFinite(days)) form.setFieldValue('manualDays', Math.max(1, days))
+                        }
+                      }}
+                    />
                   </Form.Item>
                   <Form.Item name="cycle" label={t('clients.fCycle')}>
                     <Select
@@ -339,6 +358,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                       <Select
                         mode="multiple"
                         allowClear
+                        disabled={!catalog.data}
                         loading={catalog.isLoading}
                         optionFilterProp="label"
                         options={(catalog.data?.catalog ?? []).filter((p) => !p.locked && !NON_GAMING_POLICIES.has(p.key)).map((p) => ({ value: p.key, label: p.label || p.key }))}
@@ -352,10 +372,19 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                       </Form.Item>
                       <Form.Item label={t('clients.fUuid')}>
                         <Space.Compact style={{ width: '100%' }}>
-                          <Form.Item name="uuid" noStyle>
+                          <Form.Item
+                            name="uuid"
+                            noStyle
+                            rules={[
+                              {
+                                pattern: /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
+                                message: i18n.language === 'fa' ? 'UUID معتبر وارد کنید' : 'Enter a valid UUID',
+                              },
+                            ]}
+                          >
                             <Input dir="ltr" />
                           </Form.Item>
-                          <Button icon={<ReloadOutlined />} title={t('clients.regenUuid')} aria-label={t('clients.regenUuid')} loading={regenUuid.isPending} onClick={() => regenUuid.mutate()} />
+                          <Button icon={<ReloadOutlined />} title={t('clients.regenUuid')} aria-label={t('clients.regenUuid')} loading={regenUuid.isPending} disabled={pending} onClick={() => { if (!pending) regenUuid.mutate() }} />
                         </Space.Compact>
                       </Form.Item>
                       <Form.Item label={t('clients.fSecret')}>
@@ -372,7 +401,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                           />
                         </Space.Compact>
                       </Form.Item>
-                      <Button danger loading={resetTraffic.isPending} onClick={() => resetTraffic.mutate()}>
+                      <Button danger loading={resetTraffic.isPending} disabled={pending} onClick={() => { if (!pending) resetTraffic.mutate() }}>
                         {t('clients.resetTraffic')}
                       </Button>
                     </>
