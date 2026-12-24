@@ -1,6 +1,15 @@
-# RMD PANEL v1.0.35
+# RMD PANEL v1.0.36
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.36
+
+- **API عمومی کامل هر دو پنل** برای ربات جدا و اتصال سایت: کلیدهای چندگانه با scope و لغو و چرخش، rate limit، کاربران/نودها/نماینده‌ها/کیف پول/سفارش‌ها/تیکت‌ها/پلن‌ها، پاسخ و خطای استاندارد و idempotency عملیات پولی. مستندات فارسی و انگلیسی در ریپو و داخل پنل (`/api/v1/docs` و OpenAPI) با مثال آمادهٔ curl و Python و Node و PHP.
+- **وبهوک رویدادها** با امضای HMAC، retry و لاگ تحویل در هر دو پنل.
+- هر ۱۵ درگاه در پنل سرور صفحهٔ وب جدا دارند؛ اختصاص تم و تم‌های مجاز هر نماینده در هر دو پنل و اعمال در ساب نماینده بدون نشت برند مستر.
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.36: full public API on both panels for your own bot or website (scoped keys with revoke/rotate, rate limits, clients/nodes/resellers/wallet/orders/tickets/plans, standard responses, idempotent money operations), signed event webhooks with retry and delivery logs, FA/EN docs in repo and in-panel (OpenAPI) with curl/Python/Node/PHP examples, a web settings page for all 15 gateways on the server panel, and per-reseller theme assignment. The node install command is unchanged.
 
 ## تازه‌های v1.0.35
 

@@ -1,0 +1,463 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/publicapi"
+)
+
+// Outbound webhooks (1.0.36): signed event delivery to a bot/site
+// the operator runs. Delivery is async with retry+backoff and never
+// blocks or fails the request that produced the event. Signature:
+// X-RMD-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, t+"."+body)>
+// plus X-RMD-Event and X-RMD-Delivery headers.
+
+var PublicWebhookEvents = []string{
+	"client.created", "client.renewed", "client.deleted",
+	"order.paid", "wallet.charged",
+	"ticket.created", "ticket.replied",
+	"reseller.created", "node.online", "node.offline",
+	"ping",
+}
+
+func validWebhookEvent(e string) bool {
+	for _, v := range PublicWebhookEvents {
+		if v == e {
+			return true
+		}
+	}
+	return false
+}
+
+// webhookURLAllowed: public HTTPS (SSRF-guarded like gateways) or
+// plain HTTP to loopback for a bot on the same box.
+func webhookURLAllowed(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid webhook URL")
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("webhook URL must be public https (http only for localhost)")
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("webhook URL must be https")
+	}
+	// Reuse the gateway SSRF validation on the origin part.
+	origin := "https://" + u.Host
+	return validatePublicHTTPSBase(origin)
+}
+
+func webhookView(wh database.PublicWebhook) map[string]any {
+	return map[string]any{
+		"id": wh.ID, "name": wh.Name, "url": wh.URL, "events": wh.Events,
+		"enabled": wh.Enabled, "created_at": wh.CreatedAt, "updated_at": wh.UpdatedAt,
+		"has_secret": wh.Secret != "",
+	}
+}
+
+func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts []string) {
+	now := time.Now().Unix()
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			st := ws.db.LoadPublicAPIState()
+			items := make([]map[string]any, 0, len(st.Webhooks))
+			for _, wh := range st.Webhooks {
+				items = append(items, webhookView(wh))
+			}
+			pubOK(w, http.StatusOK, map[string]any{"items": items, "events": PublicWebhookEvents})
+		case http.MethodPost:
+			var in struct {
+				Name    string   `json:"name"`
+				URL     string   `json:"url"`
+				Events  []string `json:"events"`
+				Secret  string   `json:"secret"`
+				Enabled *bool    `json:"enabled"`
+			}
+			if !pubDecode(w, r, &in) {
+				return
+			}
+			if err := webhookURLAllowed(in.URL); err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			events, err := normalizeWebhookEvents(in.Events)
+			if err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			secret := strings.TrimSpace(in.Secret)
+			if secret == "" {
+				secret = publicapi.GenerateSecret()
+			}
+			enabled := true
+			if in.Enabled != nil {
+				enabled = *in.Enabled
+			}
+			wh := database.PublicWebhook{
+				ID: sbRandomHex(8), Name: strings.TrimSpace(in.Name),
+				URL: strings.TrimSpace(in.URL), Events: events, Secret: secret,
+				Enabled: enabled, CreatedAt: now, UpdatedAt: now,
+			}
+			if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+				st.Webhooks = append(st.Webhooks, wh)
+				return nil
+			}); err != nil {
+				pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+				return
+			}
+			// Secret shown once (generated or echoed back as set).
+			pubOK(w, http.StatusCreated, map[string]any{"webhook": webhookView(wh), "secret": secret})
+		default:
+			methodNotAllowed(w, "GET, HEAD, POST")
+		}
+		return
+	}
+	if parts[1] == "deliveries" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			methodNotAllowed(w, "GET, HEAD")
+			return
+		}
+		st := ws.db.LoadPublicAPIState()
+		items := make([]database.PublicWebhookDelivery, 0, len(st.Deliveries))
+		for i := len(st.Deliveries) - 1; i >= 0; i-- {
+			items = append(items, st.Deliveries[i])
+		}
+		limit, offset := pubPagination(r)
+		page, total := pubPage(items, limit, offset)
+		pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
+		return
+	}
+	id := parts[1]
+	if len(parts) > 2 && parts[2] == "test" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		st := ws.db.LoadPublicAPIState()
+		for _, wh := range st.Webhooks {
+			if wh.ID == id {
+				delivery := ws.deliverWebhook(wh, "ping", map[string]any{
+					"message": "RMD PANEL webhook test", "at": now,
+				})
+				pubOK(w, http.StatusOK, map[string]any{"delivery": delivery})
+				return
+			}
+		}
+		pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
+		return
+	}
+	if len(parts) > 2 && parts[2] == "deliveries" {
+		st := ws.db.LoadPublicAPIState()
+		items := []database.PublicWebhookDelivery{}
+		for i := len(st.Deliveries) - 1; i >= 0; i-- {
+			if st.Deliveries[i].WebhookID == id {
+				items = append(items, st.Deliveries[i])
+			}
+		}
+		pubOK(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		st := ws.db.LoadPublicAPIState()
+		for _, wh := range st.Webhooks {
+			if wh.ID == id {
+				pubOK(w, http.StatusOK, webhookView(wh))
+				return
+			}
+		}
+		pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
+	case http.MethodPatch, http.MethodPut:
+		var in struct {
+			Name    *string   `json:"name"`
+			URL     *string   `json:"url"`
+			Events  *[]string `json:"events"`
+			Secret  *string   `json:"secret"`
+			Enabled *bool     `json:"enabled"`
+		}
+		if !pubDecode(w, r, &in) {
+			return
+		}
+		if in.URL != nil {
+			if err := webhookURLAllowed(*in.URL); err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+		}
+		var events []string
+		if in.Events != nil {
+			var err error
+			events, err = normalizeWebhookEvents(*in.Events)
+			if err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+		}
+		var found *database.PublicWebhook
+		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			for i := range st.Webhooks {
+				if st.Webhooks[i].ID != id {
+					continue
+				}
+				if in.Name != nil {
+					st.Webhooks[i].Name = strings.TrimSpace(*in.Name)
+				}
+				if in.URL != nil {
+					st.Webhooks[i].URL = strings.TrimSpace(*in.URL)
+				}
+				if in.Events != nil {
+					st.Webhooks[i].Events = events
+				}
+				if in.Secret != nil && strings.TrimSpace(*in.Secret) != "" {
+					st.Webhooks[i].Secret = strings.TrimSpace(*in.Secret)
+				}
+				if in.Enabled != nil {
+					st.Webhooks[i].Enabled = *in.Enabled
+				}
+				st.Webhooks[i].UpdatedAt = now
+				cp := st.Webhooks[i]
+				found = &cp
+			}
+			return nil
+		})
+		if found == nil {
+			pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
+			return
+		}
+		pubOK(w, http.StatusOK, webhookView(*found))
+	case http.MethodDelete:
+		var found bool
+		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			out := st.Webhooks[:0]
+			for _, wh := range st.Webhooks {
+				if wh.ID == id {
+					found = true
+					continue
+				}
+				out = append(out, wh)
+			}
+			st.Webhooks = out
+			return nil
+		})
+		if !found {
+			pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
+			return
+		}
+		pubOK(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+	default:
+		methodNotAllowed(w, "GET, HEAD, PATCH, PUT, DELETE")
+	}
+}
+
+func normalizeWebhookEvents(in []string) ([]string, error) {
+	if len(in) == 0 {
+		return nil, fmt.Errorf("events must be a non-empty list")
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, e := range in {
+		e = strings.TrimSpace(e)
+		if e == "*" {
+			return append([]string{}, PublicWebhookEvents...), nil
+		}
+		if !validWebhookEvent(e) {
+			return nil, fmt.Errorf("unknown event %q (valid: %s)", e, strings.Join(PublicWebhookEvents, ", "))
+		}
+		if !seen[e] {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+// --- delivery engine ----------------------------------------------------------
+
+// webhookRetryDelays is the backoff between attempts (test seam).
+var webhookRetryDelays = []time.Duration{0, 2 * time.Second, 8 * time.Second, 30 * time.Second}
+
+// webhookHTTPDo is the outbound seam (tests stand in a receiver).
+var webhookHTTPDo = func(ctx context.Context, req *http.Request) (*http.Response, error) {
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	// Public HTTPS receivers dial pinned to a validated global IP
+	// (same SSRF/rebinding guard as the payment gateways); loopback
+	// HTTP receivers are the operator's own box by definition.
+	if req.URL.Scheme == "https" {
+		transport, err := pinnedTransport(ctx, req.URL.Hostname())
+		if err != nil {
+			return nil, err
+		}
+		client.Transport = transport
+	}
+	return client.Do(req.WithContext(ctx))
+}
+
+func signWebhook(secret string, ts int64, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(strconv.FormatInt(ts, 10) + "."))
+	mac.Write(body)
+	return "t=" + strconv.FormatInt(ts, 10) + ",v1=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// emitPublicEvent queues an event to every enabled subscribed
+// webhook. Async and panic-safe: the producing request never waits
+// and never fails because a receiver is down.
+func (ws *WebServer) emitPublicEvent(event string, data map[string]any) {
+	if ws == nil || ws.db == nil {
+		return
+	}
+	go func() {
+		defer func() { _ = recover() }()
+		st := ws.db.LoadPublicAPIState()
+		for _, wh := range st.Webhooks {
+			if !wh.Enabled {
+				continue
+			}
+			subscribed := false
+			for _, e := range wh.Events {
+				if e == event {
+					subscribed = true
+				}
+			}
+			if subscribed {
+				ws.deliverWebhook(wh, event, data)
+			}
+		}
+	}()
+}
+
+// deliverWebhook performs the retry chain and records the outcome.
+func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, data map[string]any) database.PublicWebhookDelivery {
+	deliveryID := sbRandomHex(8)
+	payload := map[string]any{
+		"id": deliveryID, "event": event, "created_at": time.Now().Unix(), "data": data,
+	}
+	body, _ := json.Marshal(payload)
+	start := time.Now()
+	delivery := database.PublicWebhookDelivery{
+		ID: deliveryID, WebhookID: wh.ID, Event: event, CreatedAt: start.Unix(),
+	}
+	for attempt, delay := range webhookRetryDelays {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		delivery.Attempts = attempt + 1
+		ts := time.Now().Unix()
+		req, err := http.NewRequest(http.MethodPost, wh.URL, bytes.NewReader(body))
+		if err != nil {
+			delivery.Error = "invalid URL"
+			break
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "RMD-PANEL-Webhook/1.0")
+		req.Header.Set("X-RMD-Event", event)
+		req.Header.Set("X-RMD-Delivery", deliveryID)
+		req.Header.Set("X-RMD-Signature", signWebhook(wh.Secret, ts, body))
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		resp, err := webhookHTTPDo(ctx, req)
+		cancel()
+		if err != nil {
+			delivery.Error = err.Error()
+			delivery.StatusCode = 0
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		delivery.StatusCode = resp.StatusCode
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			delivery.Success = true
+			delivery.Error = ""
+			break
+		}
+		delivery.Error = fmt.Sprintf("receiver answered HTTP %d", resp.StatusCode)
+		// 4xx (except 408/429) will not heal by retrying.
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+			resp.StatusCode != 408 && resp.StatusCode != 429 {
+			break
+		}
+	}
+	delivery.DurationMS = time.Since(start).Milliseconds()
+	if ws.db != nil {
+		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			st.Deliveries = append(st.Deliveries, delivery)
+			return nil
+		})
+	}
+	return delivery
+}
+
+// --- node online/offline transitions -------------------------------------------
+
+// sweepNodeOffline emits node.offline once per gateway that was
+// online at the last sweep and has since gone stale. State is
+// in-memory: a panel restart re-baselines without replaying events.
+func (ws *WebServer) sweepNodeOffline(now int64) {
+	if ws == nil || ws.db == nil {
+		return
+	}
+	gateways, err := ws.db.ListGateways()
+	if err != nil {
+		return
+	}
+	ws.nodeStateMu.Lock()
+	if ws.nodeOnlineState == nil {
+		ws.nodeOnlineState = map[string]bool{}
+	}
+	var wentOffline []database.Gateway
+	for _, g := range gateways {
+		online := g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
+			g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+		if ws.nodeOnlineState[g.ID] && !online && g.LastHeartbeatAt > 0 {
+			wentOffline = append(wentOffline, g)
+		}
+		ws.nodeOnlineState[g.ID] = online
+	}
+	ws.nodeStateMu.Unlock()
+	for _, g := range wentOffline {
+		ws.emitPublicEvent("node.offline", map[string]any{
+			"gateway_id": g.ID, "name": g.Name, "owner_reseller_id": g.OwnerResellerID,
+			"last_heartbeat_at": g.LastHeartbeatAt,
+		})
+	}
+}
+
+// startNodeOfflineWatcher begins the 60s offline sweep on the first
+// real node heartbeat (never in a panel with no nodes).
+func (ws *WebServer) startNodeOfflineWatcher() {
+	ws.nodeWatchOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(60 * time.Second)
+			defer ticker.Stop()
+			for range ticker.C {
+				ws.sweepNodeOffline(time.Now().Unix())
+			}
+		}()
+	})
+}

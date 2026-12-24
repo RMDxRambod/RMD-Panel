@@ -41,6 +41,9 @@ type DB struct {
 	bolt   *bolt.DB
 	cipher *crypto.Cipher
 	mu     sync.RWMutex
+	// publicAPIMu serialises load-modify-save of the public_api
+	// settings record (scoped keys / webhooks / idempotency).
+	publicAPIMu sync.Mutex
 }
 
 // afterExistingStoreValidation is a test seam for proving that validation and

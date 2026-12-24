@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1313,6 +1314,12 @@ CREATE TABLE IF NOT EXISTS resellers (
     sub_domain_detail TEXT NOT NULL DEFAULT '',
     sub_locked INTEGER NOT NULL DEFAULT 0,
     active_theme_id TEXT NOT NULL DEFAULT '',
+    -- Admin-assigned subscription theme for this reseller ('' =
+    -- none; wins over the reseller's own choice while set) and
+    -- the admin-set allowlist of theme ids the reseller may
+    -- activate (JSON list; '[]' = no restriction).
+    assigned_theme_id TEXT NOT NULL DEFAULT '',
+    allowed_theme_ids TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1644,6 +1651,68 @@ CREATE INDEX IF NOT EXISTS idx_gateway_join_codes_gateway ON gateway_join_codes(
 CREATE INDEX IF NOT EXISTS idx_node_users_node ON node_users(node_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_node_events_gateway ON node_events(gateway_id, ts);
 CREATE INDEX IF NOT EXISTS idx_reseller_nodes_node ON reseller_nodes(node_id);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    -- SHA-256 hex only; the raw key is shown exactly once.
+    key_hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL DEFAULT '',
+    scopes TEXT NOT NULL DEFAULT '["read"]',
+    rate_limit_per_minute INTEGER NOT NULL DEFAULT 120,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    expires_at INTEGER,
+    last_used_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS api_rate_buckets (
+    api_key_id TEXT NOT NULL,
+    window_start INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(api_key_id, window_start)
+);
+CREATE TABLE IF NOT EXISTS api_idempotency (
+    api_key_id TEXT NOT NULL,
+    idem_key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    request_hash TEXT NOT NULL DEFAULT '',
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(api_key_id, idem_key, method, path)
+);
+CREATE TABLE IF NOT EXISTS webhooks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL,
+    -- HMAC secret, encrypted at rest, shown exactly once.
+    secret_enc TEXT NOT NULL DEFAULT '',
+    events TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY,
+    webhook_id TEXT NOT NULL REFERENCES webhooks(id),
+    event TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_status_code INTEGER,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    delivered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
+    ON webhook_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_hook
+    ON webhook_deliveries(webhook_id, created_at);
 """
 
 
@@ -1843,6 +1912,8 @@ CURRENT_TABLES = {
     "reseller_wallet_tx", "reseller_user_billing",
     "sales_gift_codes", "sales_gift_redemptions", "sales_message_log",
     "miniapp_sessions", "miniapp_idempotency", "panel_admins",
+    "api_keys", "api_rate_buckets", "api_idempotency",
+    "webhooks", "webhook_deliveries",
 }
 
 
@@ -1951,6 +2022,10 @@ def migrate_db(conn):
                 ("sub_domain_detail", "TEXT NOT NULL DEFAULT ''"),
                 ("sub_locked", "INTEGER NOT NULL DEFAULT 0"),
                 ("active_theme_id", "TEXT NOT NULL DEFAULT ''"),
+                ("assigned_theme_id",
+                 "TEXT NOT NULL DEFAULT ''"),
+                ("allowed_theme_ids",
+                 "TEXT NOT NULL DEFAULT '[]'"),
                 ("telegram_user_id", "TEXT NOT NULL DEFAULT ''"),
                 ("bot_enabled", "INTEGER NOT NULL DEFAULT 0"),
                 ("bot_card_number", "TEXT NOT NULL DEFAULT ''"),
@@ -3777,6 +3852,7 @@ BACKUP_TABLES = (
     "sales_scheduled_broadcasts", "reseller_wallets",
     "reseller_wallet_tx", "reseller_user_billing",
     "sales_gift_codes", "sales_gift_redemptions", "sales_message_log",
+    "api_keys", "webhooks",
 )
 BACKUP_SECRET_COLUMNS = {
     "panel_admins": ("password_hash",),
@@ -3790,6 +3866,8 @@ BACKUP_SECRET_COLUMNS = {
                   "bot_webhook_secret_hash",
                   "bot_webhook_secret_hash_prev"),
     "gateway_join_codes": ("code_hash",),
+    "api_keys": ("key_hash",),
+    "webhooks": ("secret_enc",),
 }
 BACKUP_SECRET_SETTING_KEYS = (
     "admin_password_hash", "totp_secret_enc", "totp_enabled",
@@ -3887,6 +3965,14 @@ def restore_central_backup(app, conn, data):
             if table == "panel_admins" \
                     and not item.get("password_hash"):
                 item["password_hash"] = "!reset-required"
+            if table == "api_keys" and not item.get("key_hash"):
+                # Plain backup: the key itself is not carried, so
+                # the row cannot authenticate; skip it rather
+                # than restoring a dead key.
+                continue
+            if table == "webhooks" and not item.get("secret_enc"):
+                item["secret_enc"] = ""
+                item["enabled"] = 0
             if table == "gateways" \
                     and not item.get("credential_hash") \
                     and not item.get("provisional_credential_hash"):
@@ -4165,6 +4251,7 @@ def process_periodic(app, conn, transport=None):
         "backup_sent": process_scheduled_backup(app, conn, transport),
         "notifications_retried": retry_admin_notifications(
             app, conn, transport),
+        "webhooks": process_webhook_deliveries(app, conn),
     }
     set_setting(conn, "last_periodic_check", app.now())
     return result
@@ -5174,7 +5261,7 @@ def allowed_plans_checkboxes(selected, lang="fa", name="allowed_plans"):
 # --------------------------------------------------------------------------
 
 STATUS_LINES = {
-    200: "200 OK", 201: "201 Created", 302: "302 Found", 400: "400 Bad Request",
+    200: "200 OK", 201: "201 Created", 202: "202 Accepted", 302: "302 Found", 400: "400 Bad Request",
     401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found",
     405: "405 Method Not Allowed", 409: "409 Conflict",
     410: "410 Gone", 429: "429 Too Many Requests",
@@ -5439,6 +5526,433 @@ def api_key_ok(conn, supplied):
         return False
     digest = hashlib.sha256(supplied.strip().encode()).hexdigest()
     return hmac.compare_digest(digest, stored)
+
+
+# --------------------------------------------------------------------------
+# Public REST API keys (scoped) + event webhooks.
+#
+# The legacy master key (settings api_key_hash/api_key_enc) keeps
+# working as a full "admin" key. Scoped keys live in api_keys with
+# only a SHA-256 hash stored; the raw key is shown exactly once at
+# creation/rotation. Webhook secrets are encrypted at rest and also
+# shown exactly once. Event deliveries are an outbox: emit_webhook_
+# event() inserts pending rows inside the caller's transaction, and
+# a daemon thread (kicked after commit) or process_periodic drains
+# them, so a slow/dead receiver never slows or breaks the request
+# that produced the event.
+# --------------------------------------------------------------------------
+
+API_SCOPES = ("read", "clients:write", "resellers:write",
+              "wallet:write", "orders:write", "tickets:write",
+              "nodes:write", "webhooks:write", "admin")
+API_DEFAULT_RATE_LIMIT = 120
+WEBHOOK_EVENTS = ("client.created", "client.renewed",
+                  "client.deleted", "order.paid", "wallet.charged",
+                  "ticket.created", "ticket.replied",
+                  "reseller.created", "ping")
+WEBHOOK_MAX_ATTEMPTS = 5
+# Backoff before attempt 2..5 (seconds): 1m, 5m, 30m, 2h.
+WEBHOOK_BACKOFF = (60, 300, 1800, 7200)
+
+
+def normalize_api_scopes(value):
+    """(scopes, error): list or comma/space string of known scopes."""
+    if value is None or value == "":
+        return ["read"], ""
+    if isinstance(value, (list, tuple)):
+        parts = [str(v).strip() for v in value]
+    else:
+        parts = re.split(r"[,\s]+", str(value).strip())
+    scopes = []
+    for part in parts:
+        if not part:
+            continue
+        if part not in API_SCOPES:
+            return None, "unknown scope: %s" % part
+        if part not in scopes:
+            scopes.append(part)
+    return (scopes or ["read"]), ""
+
+
+def api_key_scopes(row):
+    try:
+        scopes = json.loads(row["scopes"] or "[]")
+    except Exception:
+        scopes = []
+    return [s for s in scopes if s in API_SCOPES] or ["read"]
+
+
+def create_api_key(conn, name, scopes, rate_limit=None,
+                   expires_at=None, now=None):
+    """Create a scoped key; returns (row_dict, raw_key_once)."""
+    now = int(now if now is not None else time.time())
+    raw = "rmd_api_" + secrets.token_urlsafe(32)
+    key_id = str(uuid.uuid4())
+    limit = API_DEFAULT_RATE_LIMIT if rate_limit is None \
+        else int(rate_limit)
+    conn.execute(
+        "INSERT INTO api_keys(id,name,key_hash,prefix,scopes,"
+        "rate_limit_per_minute,enabled,expires_at,created_at,"
+        "updated_at) VALUES(?,?,?,?,?,?,1,?,?,?)",
+        (key_id, str(name or "")[:80],
+         hashlib.sha256(raw.encode()).hexdigest(), raw[:16],
+         json.dumps(scopes), limit, expires_at, now, now))
+    row = conn.execute("SELECT * FROM api_keys WHERE id=?",
+                       (key_id,)).fetchone()
+    return row, raw
+
+
+def rotate_api_key(conn, key_id, now=None):
+    """Replace a key's secret; returns (row, raw_once) or (None, '')."""
+    now = int(now if now is not None else time.time())
+    row = conn.execute("SELECT * FROM api_keys WHERE id=?",
+                       (key_id,)).fetchone()
+    if row is None:
+        return None, ""
+    raw = "rmd_api_" + secrets.token_urlsafe(32)
+    conn.execute(
+        "UPDATE api_keys SET key_hash=?,prefix=?,enabled=1,"
+        "revoked_at=NULL,updated_at=? WHERE id=?",
+        (hashlib.sha256(raw.encode()).hexdigest(), raw[:16],
+         now, key_id))
+    return conn.execute("SELECT * FROM api_keys WHERE id=?",
+                        (key_id,)).fetchone(), raw
+
+
+def api_key_json(row):
+    return {
+        "id": row["id"], "name": row["name"],
+        "prefix": row["prefix"],
+        "scopes": api_key_scopes(row),
+        "rate_limit_per_minute":
+            int(row["rate_limit_per_minute"] or 0),
+        "enabled": bool(row["enabled"]) and not row["revoked_at"],
+        "expires_at": int(row["expires_at"])
+        if row["expires_at"] else None,
+        "last_used_at": int(row["last_used_at"])
+        if row["last_used_at"] else None,
+        "created_at": int(row["created_at"]),
+        "updated_at": int(row["updated_at"]),
+        "revoked_at": int(row["revoked_at"])
+        if row["revoked_at"] else None,
+    }
+
+
+def authenticate_api_key(conn, supplied, now):
+    """Identity dict for a Bearer key, or None.
+
+    {'id','name','scopes','rate_limit_per_minute','master'} — the
+    legacy master key maps to id 'master' with scope admin.
+    """
+    supplied = (supplied or "").strip()
+    if not supplied:
+        return None
+    if api_key_ok(conn, supplied):
+        return {"id": "master", "name": "master",
+                "scopes": ["admin"],
+                "rate_limit_per_minute":
+                    API_DEFAULT_RATE_LIMIT * 10,
+                "master": True}
+    digest = hashlib.sha256(supplied.encode()).hexdigest()
+    row = conn.execute(
+        "SELECT * FROM api_keys WHERE key_hash=?",
+        (digest,)).fetchone()
+    if row is None or not row["enabled"] or row["revoked_at"]:
+        return None
+    if row["expires_at"] and int(row["expires_at"]) <= now:
+        return None
+    return {"id": row["id"], "name": row["name"],
+            "scopes": api_key_scopes(row),
+            "rate_limit_per_minute":
+                int(row["rate_limit_per_minute"] or 0),
+            "master": False}
+
+
+def api_scope_ok(identity, scope):
+    scopes = identity.get("scopes") or []
+    return "admin" in scopes or scope in scopes
+
+
+def api_rate_limit_check(conn, identity, now):
+    """Fixed one-minute bucket per key, stored in the DB so it
+    holds across Passenger workers. Returns (allowed, limit,
+    remaining, reset_at). A limit of 0 means unlimited."""
+    limit = int(identity.get("rate_limit_per_minute") or 0)
+    window = int(now) - (int(now) % 60)
+    reset_at = window + 60
+    if limit <= 0:
+        return True, 0, 0, reset_at
+    conn.execute(
+        "INSERT INTO api_rate_buckets(api_key_id,window_start,count)"
+        " VALUES(?,?,1) ON CONFLICT(api_key_id,window_start) "
+        "DO UPDATE SET count=count+1",
+        (identity["id"], window))
+    row = conn.execute(
+        "SELECT count FROM api_rate_buckets WHERE api_key_id=? "
+        "AND window_start=?", (identity["id"], window)).fetchone()
+    count = int(row[0]) if row else 1
+    # Opportunistic cleanup of old buckets for this key.
+    conn.execute(
+        "DELETE FROM api_rate_buckets WHERE api_key_id=? "
+        "AND window_start<?", (identity["id"], window - 3600))
+    conn.commit()
+    return count <= limit, limit, max(0, limit - count), reset_at
+
+
+def normalize_webhook_events(value):
+    """(events, error): list or comma string; '*' = all events."""
+    if value is None or value == "":
+        return [], "events is required"
+    if isinstance(value, (list, tuple)):
+        parts = [str(v).strip() for v in value]
+    else:
+        parts = re.split(r"[,\s]+", str(value).strip())
+    events = []
+    for part in parts:
+        if not part:
+            continue
+        if part == "*":
+            return ["*"], ""
+        if part not in WEBHOOK_EVENTS:
+            return None, "unknown event: %s" % part
+        if part not in events:
+            events.append(part)
+    if not events:
+        return [], "events is required"
+    return events, ""
+
+
+def valid_webhook_url(url):
+    """https anywhere, http only to loopback (local dev receiver).
+    Returns (ok, error). SSRF guard: no private/link-local hosts
+    except loopback over http for a receiver on the same box."""
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:
+        return False, "url is not valid"
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False, "url must be http(s)://host/..."
+    if parsed.username or parsed.password:
+        return False, "url must not contain credentials"
+    host = parsed.hostname.lower()
+    if host in ("localhost",):
+        return True, ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return (parsed.scheme == "https"), \
+            "" if parsed.scheme == "https" else \
+            "http is only allowed to loopback; use https"
+    if ip.is_loopback:
+        return True, ""
+    if not ip.is_global:
+        return False, "url host must be a public address"
+    return (parsed.scheme == "https"), \
+        "" if parsed.scheme == "https" else \
+        "http is only allowed to loopback; use https"
+
+
+def webhook_events_of(row):
+    try:
+        events = json.loads(row["events"] or "[]")
+    except Exception:
+        events = []
+    return events if isinstance(events, list) else []
+
+
+def create_webhook(app, conn, name, url, events, secret=None,
+                   enabled=True, now=None):
+    """Create a webhook; returns (row, secret_once)."""
+    now = int(now if now is not None else app.now())
+    raw_secret = secret or ("whsec_" + secrets.token_urlsafe(32))
+    hook_id = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO webhooks(id,name,url,secret_enc,events,enabled,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+        (hook_id, str(name or "")[:80], str(url).strip(),
+         encrypt_secret(app, raw_secret), json.dumps(events),
+         1 if enabled else 0, now, now))
+    row = conn.execute("SELECT * FROM webhooks WHERE id=?",
+                       (hook_id,)).fetchone()
+    return row, raw_secret
+
+
+def webhook_json(conn, row):
+    last = conn.execute(
+        "SELECT status,last_status_code,last_error,created_at "
+        "FROM webhook_deliveries WHERE webhook_id=? "
+        "ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        (row["id"],)).fetchone()
+    return {
+        "id": row["id"], "name": row["name"], "url": row["url"],
+        "events": webhook_events_of(row),
+        "enabled": bool(row["enabled"]),
+        "created_at": int(row["created_at"]),
+        "updated_at": int(row["updated_at"]),
+        "last_delivery": ({
+            "status": last["status"],
+            "status_code": last["last_status_code"],
+            "error": last["last_error"],
+            "created_at": int(last["created_at"]),
+        } if last else None),
+    }
+
+
+def emit_webhook_event(conn, event, data, now=None):
+    """Outbox insert inside the caller's transaction.
+
+    Never raises into the caller: a webhook problem must not break
+    the operation that produced the event. Returns delivery count.
+    The caller commits, then kick_webhook_delivery(app) sends.
+    """
+    try:
+        now = int(now if now is not None else time.time())
+        hooks = conn.execute(
+            "SELECT * FROM webhooks WHERE enabled=1").fetchall()
+        made = 0
+        for hook in hooks:
+            events = webhook_events_of(hook)
+            if "*" not in events and event not in events:
+                continue
+            payload = {
+                "id": str(uuid.uuid4()), "event": event,
+                "created_at": now, "data": data or {},
+            }
+            conn.execute(
+                "INSERT INTO webhook_deliveries(id,webhook_id,event,"
+                "payload_json,status,attempts,next_attempt_at,"
+                "created_at,updated_at) VALUES(?,?,?,?,'pending',0,"
+                "?,?,?)",
+                (payload["id"], hook["id"], event,
+                 json.dumps(payload, ensure_ascii=False),
+                 now, now, now))
+            made += 1
+        return made
+    except Exception:
+        return 0
+
+
+def webhook_signature(secret, timestamp, body_bytes):
+    """HMAC-SHA256 over '<timestamp>.<body>' (hex)."""
+    mac = hmac.new(str(secret).encode(),
+                   ("%s." % timestamp).encode() + body_bytes,
+                   hashlib.sha256)
+    return mac.hexdigest()
+
+
+def _webhook_http_post(app, url, body_bytes, headers, timeout=10):
+    """POST one delivery; returns HTTP status code. Tests inject
+    cfg['webhook_transport'](url, body, headers) -> status."""
+    transport = app.cfg.get("webhook_transport")
+    if transport is not None:
+        return int(transport(url, body_bytes, headers))
+    request = urllib.request.Request(
+        url, data=body_bytes, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            return int(resp.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+
+
+def process_webhook_deliveries(app, conn, now=None, limit=20):
+    """Send due pending deliveries once each; schedule retries
+    with backoff. Returns {'sent':n,'failed':n,'retried':n}.
+    Caller commits (this function commits itself per delivery so a
+    crash mid-batch cannot resend a delivered row)."""
+    now = int(now if now is not None else app.now())
+    result = {"sent": 0, "failed": 0, "retried": 0}
+    try:
+        rows = conn.execute(
+            "SELECT d.*,w.url AS hook_url,w.secret_enc AS hook_secret,"
+            "w.enabled AS hook_enabled FROM webhook_deliveries d "
+            "JOIN webhooks w ON w.id=d.webhook_id "
+            "WHERE d.status='pending' AND d.next_attempt_at<=? "
+            "ORDER BY d.created_at LIMIT ?",
+            (now, int(limit))).fetchall()
+    except sqlite3.Error:
+        return result
+    for row in rows:
+        body = row["payload_json"].encode("utf-8")
+        attempts = int(row["attempts"] or 0) + 1
+        status_code = None
+        error = ""
+        if not row["hook_enabled"]:
+            error = "webhook disabled"
+        else:
+            secret = decrypt_secret(app, row["hook_secret"]) or ""
+            timestamp = now
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "RMD-PANEL-Webhook/1",
+                "X-RMD-Event": row["event"],
+                "X-RMD-Delivery": row["id"],
+                "X-RMD-Timestamp": str(timestamp),
+                "X-RMD-Signature": "t=%d,v1=%s" % (
+                    timestamp,
+                    webhook_signature(secret, timestamp, body)),
+            }
+            try:
+                status_code = _webhook_http_post(
+                    app, row["hook_url"], body, headers)
+                if not 200 <= status_code < 300:
+                    error = "HTTP %d" % status_code
+            except Exception as exc:
+                error = str(exc)[:300] or exc.__class__.__name__
+        if not error:
+            conn.execute(
+                "UPDATE webhook_deliveries SET status='success',"
+                "attempts=?,last_status_code=?,last_error='',"
+                "delivered_at=?,updated_at=? WHERE id=?",
+                (attempts, status_code, now, now, row["id"]))
+            result["sent"] += 1
+        elif attempts >= WEBHOOK_MAX_ATTEMPTS or \
+                not row["hook_enabled"]:
+            conn.execute(
+                "UPDATE webhook_deliveries SET status='failed',"
+                "attempts=?,last_status_code=?,last_error=?,"
+                "updated_at=? WHERE id=?",
+                (attempts, status_code, error, now, row["id"]))
+            result["failed"] += 1
+        else:
+            backoff = WEBHOOK_BACKOFF[
+                min(attempts - 1, len(WEBHOOK_BACKOFF) - 1)]
+            conn.execute(
+                "UPDATE webhook_deliveries SET attempts=?,"
+                "last_status_code=?,last_error=?,next_attempt_at=?,"
+                "updated_at=? WHERE id=?",
+                (attempts, status_code, error, now + backoff,
+                 now, row["id"]))
+            result["retried"] += 1
+        conn.commit()
+    return result
+
+
+def kick_webhook_delivery(app):
+    """Fire-and-forget drain on a daemon thread. Never blocks or
+    raises into the request path. cfg['webhook_sync']=True runs
+    inline (tests / tiny installs)."""
+    def _run():
+        conn = None
+        try:
+            conn = app.db()
+            process_webhook_deliveries(app, conn)
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    try:
+        if app.cfg.get("webhook_sync"):
+            _run()
+        else:
+            threading.Thread(target=_run, daemon=True).start()
+    except Exception:
+        pass
+
 
 
 def parse_domain_list(raw, limit=1000):
@@ -7134,6 +7648,10 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             "POST /api/v1/clients/{id}/reset-traffic",
             "GET /api/v1/policies", "POST /api/v1/policies",
             "POST /api/v1/cache/flush",
+            "GET/POST /api/v1/resellers, /orders, /tickets, "
+            "/nodes, /gateways, /plans",
+            "POST /api/v1/resellers/{id}/wallet/charge|adjust",
+            "GET/POST /api/v1/api-keys, /api/v1/webhooks",
             "(same under /api/v2/*)"))
     curl = (
         "curl -H \"Authorization: Bearer YOUR_API_KEY\" \\\n"
@@ -7162,6 +7680,194 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
            "expires_at/expires_days، registered_ips، "
            "custom_policies، download_enabled، note و "
            "traffic_reset_cycle. مرجع کامل: GET /api/v1/docs."))
+
+    # --- scoped API keys + event webhooks (admin only) ---
+    api_keys_card = ""
+    webhooks_card = ""
+    if role == "admin":
+        key_rows = ""
+        for key in conn.execute(
+                "SELECT * FROM api_keys ORDER BY created_at"
+        ).fetchall():
+            state = ("revoked" if key["revoked_at"] else
+                     "enabled" if key["enabled"] else "disabled")
+            key_rows += (
+                '<tr><td><b>%s</b><span class="sub mono" dir="ltr">'
+                '%s…</span></td><td class="mono" dir="ltr">%s</td>'
+                '<td>%d/min</td><td>%s</td><td>%s</td>'
+                '<td class="actions-cell">'
+                '<form method="post" style="display:inline" '
+                'action="/admin/advanced/api-keys">%s'
+                '<input type="hidden" name="action" value="rotate">'
+                '<input type="hidden" name="key_id" value="%s">'
+                '<button class="btn ghost small" type="submit">%s'
+                '</button></form> '
+                '<form method="post" style="display:inline" '
+                'action="/admin/advanced/api-keys">%s'
+                '<input type="hidden" name="action" value="revoke">'
+                '<input type="hidden" name="key_id" value="%s">'
+                '<button class="btn danger small" type="submit">%s'
+                '</button></form></td></tr>'
+                % (esc(key["name"] or "—"), esc(key["prefix"]),
+                   esc(", ".join(api_key_scopes(key))),
+                   int(key["rate_limit_per_minute"] or 0),
+                   esc(state),
+                   esc(fmt_ts(key["last_used_at"])
+                       if key["last_used_at"] else "—"),
+                   csrf_field(csrf), esc(key["id"]),
+                   "Rotate" if en else "چرخش کلید",
+                   csrf_field(csrf), esc(key["id"]),
+                   "Revoke" if en else "لغو"))
+        scope_boxes = "".join(
+            '<label class="check"><input type="checkbox" '
+            'name="scopes" value="%s"%s><span class="mono">%s'
+            '</span></label>'
+            % (scope, " checked" if scope == "read" else "", scope)
+            for scope in API_SCOPES)
+        api_keys_card = (
+            '<div class="card"><h2>%s</h2><p class="muted small">%s</p>'
+            '%s'
+            '<form method="post" action="/admin/advanced/api-keys">%s'
+            '<input type="hidden" name="action" value="create">'
+            '<div class="grid2"><div><label>%s</label>'
+            '<input type="text" name="name" maxlength="80"></div>'
+            '<div><label>%s</label><input type="number" '
+            'name="rate_limit_per_minute" dir="ltr" min="0" '
+            'value="%d"></div></div>'
+            '<label>%s</label>%s'
+            '<div class="form-foot"><button class="btn" '
+            'type="submit">%s</button></div></form></div>'
+            % ("Scoped API keys" if en else "کلیدهای API با دسترسی محدود",
+               "For a separate bot/website. The raw key is shown "
+               "exactly once; only its hash is stored. The master "
+               "key above keeps full admin access." if en else
+               "برای ربات یا سایت جدا. کلید خام فقط یک‌بار نمایش "
+               "داده می‌شود و فقط هش آن ذخیره می‌شود. کلید مستر "
+               "بالا همچنان دسترسی کامل admin دارد.",
+               ('<div class="table-wrap"><table class="responsive">'
+                '<tbody>%s</tbody></table></div>' % key_rows)
+               if key_rows else
+               '<p class="muted">%s</p>' % (
+                   "No scoped key yet." if en else
+                   "هنوز کلید محدودی ساخته نشده است."),
+               csrf_field(csrf),
+               "Name" if en else "نام",
+               "Rate limit (requests/minute, 0 = unlimited)"
+               if en else "سقف درخواست در دقیقه (۰ = نامحدود)",
+               API_DEFAULT_RATE_LIMIT,
+               "Scopes" if en else "دسترسی‌ها (scope)", scope_boxes,
+               "Create API key" if en else "ساخت کلید API"))
+        hook_rows = ""
+        for hook in conn.execute(
+                "SELECT * FROM webhooks ORDER BY created_at"
+        ).fetchall():
+            info = webhook_json(conn, hook)
+            last = info["last_delivery"]
+            last_text = ("%s · %s" % (last["status"],
+                                      last["error"] or
+                                      last["status_code"] or "")
+                         if last else "—")
+            hook_rows += (
+                '<tr><td><b>%s</b><span class="sub mono" dir="ltr">'
+                '%s</span></td><td class="mono" dir="ltr">%s</td>'
+                '<td>%s</td><td>%s</td>'
+                '<td class="actions-cell">'
+                '<form method="post" style="display:inline" '
+                'action="/admin/advanced/webhooks">%s'
+                '<input type="hidden" name="action" value="test">'
+                '<input type="hidden" name="webhook_id" value="%s">'
+                '<button class="btn ghost small" type="submit">%s'
+                '</button></form> '
+                '<form method="post" style="display:inline" '
+                'action="/admin/advanced/webhooks">%s'
+                '<input type="hidden" name="action" value="toggle">'
+                '<input type="hidden" name="webhook_id" value="%s">'
+                '<button class="btn ghost small" type="submit">%s'
+                '</button></form> '
+                '<form method="post" style="display:inline" '
+                'action="/admin/advanced/webhooks">%s'
+                '<input type="hidden" name="action" '
+                'value="rotate-secret">'
+                '<input type="hidden" name="webhook_id" value="%s">'
+                '<button class="btn ghost small" type="submit">%s'
+                '</button></form> '
+                '<form method="post" style="display:inline" '
+                'action="/admin/advanced/webhooks">%s'
+                '<input type="hidden" name="action" value="delete">'
+                '<input type="hidden" name="webhook_id" value="%s">'
+                '<button class="btn danger small" type="submit">%s'
+                '</button></form></td></tr>'
+                % (esc(hook["name"] or "—"), esc(hook["url"]),
+                   esc(", ".join(webhook_events_of(hook))),
+                   esc("enabled" if hook["enabled"]
+                       else "disabled"),
+                   esc(last_text),
+                   csrf_field(csrf), esc(hook["id"]),
+                   "Test ping" if en else "تست ping",
+                   csrf_field(csrf), esc(hook["id"]),
+                   ("Disable" if hook["enabled"] else "Enable")
+                   if en else
+                   ("غیرفعال" if hook["enabled"] else "فعال"),
+                   csrf_field(csrf), esc(hook["id"]),
+                   "Rotate secret" if en else "چرخش secret",
+                   csrf_field(csrf), esc(hook["id"]),
+                   "Delete" if en else "حذف"))
+        delivery_rows = ""
+        for delivery in conn.execute(
+                "SELECT * FROM webhook_deliveries ORDER BY "
+                "created_at DESC,rowid DESC LIMIT 20").fetchall():
+            delivery_rows += (
+                '<tr><td class="mono" dir="ltr">%s</td>'
+                '<td>%s</td><td>%d</td><td>%s</td><td>%s</td></tr>'
+                % (esc(delivery["event"]),
+                   esc(delivery["status"]),
+                   int(delivery["attempts"] or 0),
+                   esc(delivery["last_error"] or
+                       delivery["last_status_code"] or "—"),
+                   esc(fmt_ts(delivery["created_at"]))))
+        event_boxes = "".join(
+            '<label class="check"><input type="checkbox" '
+            'name="events" value="%s"><span class="mono">%s'
+            '</span></label>' % (event, event)
+            for event in WEBHOOK_EVENTS if event != "ping")
+        webhooks_card = (
+            '<div class="card"><h2>%s</h2><p class="muted small">%s</p>'
+            '%s%s'
+            '<form method="post" action="/admin/advanced/webhooks">%s'
+            '<input type="hidden" name="action" value="create">'
+            '<div class="grid2"><div><label>%s</label>'
+            '<input type="text" name="name" maxlength="80"></div>'
+            '<div><label>URL</label><input type="url" name="url" '
+            'dir="ltr" placeholder="https://example.com/hook" '
+            'required></div></div>'
+            '<label>%s</label>%s'
+            '<div class="form-foot"><button class="btn" '
+            'type="submit">%s</button></div></form></div>'
+            % ("Event webhooks" if en else "وبهوک رویدادها",
+               "Signed HMAC-SHA256 (X-RMD-Signature). The secret "
+               "is shown exactly once. Failed deliveries retry "
+               "with backoff; the log below is the last 20."
+               if en else
+               "امضای HMAC-SHA256 در هدر X-RMD-Signature. secret "
+               "فقط یک‌بار نمایش داده می‌شود. تحویل ناموفق با "
+               "backoff دوباره تلاش می‌شود؛ لاگ زیر ۲۰ تحویل آخر "
+               "است.",
+               ('<div class="table-wrap"><table class="responsive">'
+                '<tbody>%s</tbody></table></div>' % hook_rows)
+               if hook_rows else
+               '<p class="muted">%s</p>' % (
+                   "No webhook yet." if en else
+                   "هنوز وبهوکی ساخته نشده است."),
+               ('<h3>%s</h3><div class="table-wrap">'
+                '<table class="responsive"><tbody>%s</tbody>'
+                '</table></div>'
+                % ("Delivery log" if en else "لاگ تحویل",
+                   delivery_rows)) if delivery_rows else "",
+               csrf_field(csrf),
+               "Name" if en else "نام",
+               "Events" if en else "رویدادها", event_boxes,
+               "Create webhook" if en else "ساخت وبهوک"))
+
 
     # --- panel admins ---
     sub_admins = conn.execute(
@@ -7516,7 +8222,8 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
            "موتور DNS، کوئری زنده و DoH روی خود نود/سرور اجرا می‌شوند، "
            "نه روی هاست اشتراکی."))
     return (nodes_card + stats_card + diagnostics_card + games_card
-            + plan_rules_card + rules_card + rest_card + admins_card
+            + plan_rules_card + rules_card + rest_card
+            + api_keys_card + webhooks_card + admins_card
             + security_card + branding_card + portal_card + guide_card
             + events_card + ops_card + api_card)
 
@@ -7601,6 +8308,136 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     "COLLATE NOCASE", (sub["username"],))
             conn.commit()
             return redirect(req, back + "admin_saved")
+        return _advanced_error(req, (
+            "Invalid action." if en else "عملیات نامعتبر."), 404)
+    if action in ("api-keys", "webhooks"):
+        sub_action = (form.get("action") or "").strip()
+
+        def secret_page(title, secret):
+            body = (
+                '<div class="card"><h2>%s</h2>'
+                '<p class="alert warn">%s</p>'
+                '<p><span class="mono" dir="ltr">%s</span></p>'
+                '<p><a class="btn" href="/admin/settings?'
+                'tab=advanced">%s</a></p></div>'
+                % (esc(title),
+                   "Shown exactly once — copy it now. It cannot "
+                   "be shown again." if en else
+                   "فقط همین یک‌بار نمایش داده می‌شود؛ همین حالا "
+                   "کپی‌اش کنید. دوباره قابل نمایش نیست.",
+                   esc(secret),
+                   "Back to advanced settings" if en else
+                   "بازگشت به تنظیمات پیشرفته"))
+            return respond(req, 200, page(
+                req, title, body, authed=True,
+                csrf=req.csrf_token()))
+
+        if action == "api-keys":
+            if sub_action == "create":
+                scopes, error = normalize_api_scopes(
+                    req.form_multi.get("scopes") or [])
+                if error:
+                    return _advanced_error(req, error)
+                try:
+                    rate = int(form.get("rate_limit_per_minute")
+                               or API_DEFAULT_RATE_LIMIT)
+                except ValueError:
+                    return _advanced_error(req, (
+                        "Rate limit must be a number." if en else
+                        "سقف درخواست باید عدد باشد."))
+                if not 0 <= rate <= 100000:
+                    return _advanced_error(req, (
+                        "Rate limit out of range." if en else
+                        "سقف درخواست خارج از محدوده است."))
+                _row, raw = create_api_key(
+                    conn, form.get("name") or "", scopes,
+                    rate_limit=rate, now=now)
+                conn.commit()
+                return secret_page(
+                    "API key" if en else "کلید API", raw)
+            key_id = (form.get("key_id") or "").strip()
+            if sub_action == "rotate":
+                _row, raw = rotate_api_key(conn, key_id, now=now)
+                if _row is None:
+                    return _advanced_error(req, (
+                        "API key not found." if en else
+                        "کلید API پیدا نشد."), 404)
+                conn.commit()
+                return secret_page(
+                    "API key" if en else "کلید API", raw)
+            if sub_action == "revoke":
+                conn.execute(
+                    "UPDATE api_keys SET enabled=0,revoked_at=?,"
+                    "updated_at=? WHERE id=?", (now, now, key_id))
+                conn.commit()
+                return redirect(req, back + "advanced_saved")
+            return _advanced_error(req, (
+                "Invalid action." if en else "عملیات نامعتبر."), 404)
+        # webhooks
+        if sub_action == "create":
+            url = (form.get("url") or "").strip()
+            ok, error = valid_webhook_url(url)
+            if not ok:
+                return _advanced_error(req, error)
+            events, error = normalize_webhook_events(
+                req.form_multi.get("events") or [])
+            if error:
+                return _advanced_error(req, error)
+            _row, raw_secret = create_webhook(
+                app, conn, form.get("name") or "", url, events,
+                now=now)
+            conn.commit()
+            return secret_page(
+                "Webhook secret" if en else "secret وبهوک",
+                raw_secret)
+        hook_id = (form.get("webhook_id") or "").strip()
+        hook = conn.execute("SELECT * FROM webhooks WHERE id=?",
+                            (hook_id,)).fetchone()
+        if hook is None:
+            return _advanced_error(req, (
+                "Webhook not found." if en else
+                "وبهوک پیدا نشد."), 404)
+        if sub_action == "test":
+            payload = {"id": str(uuid.uuid4()), "event": "ping",
+                       "created_at": now,
+                       "data": {"message": "ping from RMD PANEL",
+                                "webhook_id": hook_id}}
+            conn.execute(
+                "INSERT INTO webhook_deliveries(id,webhook_id,"
+                "event,payload_json,status,attempts,"
+                "next_attempt_at,created_at,updated_at) "
+                "VALUES(?,?,'ping',?,'pending',0,?,?,?)",
+                (payload["id"], hook_id,
+                 json.dumps(payload, ensure_ascii=False),
+                 now, now, now))
+            conn.commit()
+            kick_webhook_delivery(app)
+            return redirect(req, back + "advanced_saved")
+        if sub_action == "toggle":
+            conn.execute(
+                "UPDATE webhooks SET enabled=?,updated_at=? "
+                "WHERE id=?",
+                (0 if hook["enabled"] else 1, now, hook_id))
+            conn.commit()
+            return redirect(req, back + "advanced_saved")
+        if sub_action == "rotate-secret":
+            raw_secret = "whsec_" + secrets.token_urlsafe(32)
+            conn.execute(
+                "UPDATE webhooks SET secret_enc=?,updated_at=? "
+                "WHERE id=?",
+                (encrypt_secret(app, raw_secret), now, hook_id))
+            conn.commit()
+            return secret_page(
+                "Webhook secret" if en else "secret وبهوک",
+                raw_secret)
+        if sub_action == "delete":
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE webhook_id=?",
+                (hook_id,))
+            conn.execute("DELETE FROM webhooks WHERE id=?",
+                         (hook_id,))
+            conn.commit()
+            return redirect(req, back + "advanced_saved")
         return _advanced_error(req, (
             "Invalid action." if en else "عملیات نامعتبر."), 404)
     if action == "api-key-regen":
@@ -10215,7 +11052,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.35"
+PANEL_VERSION = "1.0.36"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -11432,7 +12269,11 @@ def handle_node_user_create(app, req, conn):
                        node["tenant_id"], values["username"],
                        values["plan"]),
                    req.ip, now, node_id=node["id"])
+    emit_webhook_event(conn, "client.created", {
+        "client": _rest_client_json(
+            conn, get_node_user(conn, new_user_id), now)}, now=now)
     conn.commit()
+    kick_webhook_delivery(app)
     return redirect(
         req, "/admin/users?msg=user_saved&created=%s" % new_user_id)
 
@@ -11510,7 +12351,11 @@ def handle_node_user_action(app, req, conn, user_id, action):
         log_node_event(conn, gateway_id, "user_extended",
                        "username=%s" % user["username"], req.ip, now,
                        node_id=user["node_id"])
+        emit_webhook_event(conn, "client.renewed", {
+            "client": _rest_client_json(
+                conn, get_node_user(conn, user_id), now)}, now=now)
         conn.commit()
+        kick_webhook_delivery(app)
         return redirect(req, "/admin/users?msg=user_saved")
     if action in ("enable", "disable"):
         settle_reseller_billing(conn, user["reseller_id"], now)
@@ -11524,13 +12369,17 @@ def handle_node_user_action(app, req, conn, user_id, action):
         conn.commit()
         return redirect(req, "/admin/nodes?msg=user_%sd" % action)
     if action == "delete":
+        snapshot = _rest_client_json(conn, user, now)
         end_reseller_user_billing(conn, user_id, now)
         conn.execute("DELETE FROM node_users WHERE id=?", (user_id,))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "user_deleted",
                        "username=%s" % user["username"], req.ip, now,
                        node_id=user["node_id"])
+        emit_webhook_event(conn, "client.deleted",
+                           {"client": snapshot}, now=now)
         conn.commit()
+        kick_webhook_delivery(app)
         return redirect(req, "/admin/nodes?msg=user_deleted")
     return _nodes_error(req, "Invalid action." if en else "عملیات نامعتبر.",
                         status=404)
@@ -11907,7 +12756,14 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
     if not (mode == "trial" and wallet["trial_ends_at"] and
             now < int(wallet["trial_ends_at"])):
         _set_wallet_suspended(conn, wallet, False, now)
-    return get_reseller_wallet(conn, reseller_id), True
+    wallet = get_reseller_wallet(conn, reseller_id)
+    emit_webhook_event(conn, "wallet.charged", {
+        "reseller_id": reseller_id,
+        "amount_toman": int(amount_toman or 0),
+        "balance_micro": int(wallet["balance_micro"] or 0),
+        "balance_toman": int(wallet["balance_micro"] or 0) / MICRO,
+        "kind": kind, "order_id": order_id or None}, now=now)
+    return wallet, True
 
 
 def debit_reseller_wallet(conn, reseller_id, amount_toman,
@@ -12227,6 +13083,17 @@ def _save_reseller(app, conn, values, existing=None):
              bot_token_enc,
              values["bot_username"], values.get("sub_locked", 0),
              now, reseller_id))
+    if existing is None:
+        _fresh = get_reseller(conn, reseller_id)
+        if _fresh is not None:
+            emit_webhook_event(conn, "reseller.created", {
+                "reseller": {
+                    "id": _fresh["id"],
+                    "username": _fresh["username"],
+                    "name": _fresh["name"],
+                    "brand_name": _fresh["brand_name"],
+                    "node_mode": reseller_node_mode(_fresh),
+                }}, now=now)
     conn.execute("DELETE FROM reseller_nodes WHERE reseller_id=?",
                  (reseller_id,))
     for node_id in values["node_ids"]:
@@ -12498,19 +13365,87 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
              esc(fmt_ts(reseller["expires_at"])
                  if reseller["expires_at"] else
                  ("unlimited" if en else "نامحدود")))]))
+    _assigned = reseller["assigned_theme_id"] \
+        if "assigned_theme_id" in reseller.keys() else ""
+    _allowed = reseller_allowed_theme_ids(reseller)
+    _theme_opts = "".join(
+        '<option value="builtin:%s"%s>%s</option>'
+        % (key, " selected" if _assigned == "builtin:" + key else "",
+           esc(en_name if en else fa))
+        for key, fa, en_name, _st in BUILTIN_THEMES)
+    _theme_opts += "".join(
+        '<option value="%s"%s>%s (%s)</option>'
+        % (esc(t["id"]),
+           " selected" if _assigned == t["id"] else "",
+           esc(t["name"] or "theme"),
+           "custom" if en else "سفارشی مدیر")
+        for t in conn.execute(
+            "SELECT * FROM sub_themes WHERE owner_type='admin' "
+            "ORDER BY created_at").fetchall())
+    _allowed_opts = "".join(
+        '<option value="builtin:%s"%s>%s</option>'
+        % (key,
+           " selected" if "builtin:" + key in _allowed else "",
+           esc(en_name if en else fa))
+        for key, fa, en_name, _st in BUILTIN_THEMES)
+    _allowed_opts += "".join(
+        '<option value="%s"%s>%s (%s)</option>'
+        % (esc(t["id"]),
+           " selected" if t["id"] in _allowed else "",
+           esc(t["name"] or "theme"),
+           "custom" if en else "سفارشی مدیر")
+        for t in conn.execute(
+            "SELECT * FROM sub_themes WHERE owner_type='admin' "
+            "ORDER BY created_at").fetchall())
     theme = card(
         "Subscription theme" if en else "تم صفحه اشتراک",
+        "The assigned theme is what this reseller's users see; "
+        "the allowlist limits what the reseller may activate. "
         "Lock stops the reseller changing theme/domain; reset "
         "returns both to the panel default." if en else
-        "قفل جلوی تغییر تم و دامنه توسط نماینده را می‌گیرد؛ "
-        "بازنشانی هر دو را به پیش‌فرض پنل برمی‌گرداند.",
-        dl([("Active theme" if en else "تم فعال",
-             esc(reseller["active_theme_id"] or
+        "تم اختصاصی همان است که کاربران این نماینده می‌بینند؛ "
+        "فهرست مجاز مشخص می‌کند نماینده خودش چه تم‌هایی را "
+        "می‌تواند فعال کند. قفل جلوی تغییر تم و دامنه توسط "
+        "نماینده را می‌گیرد؛ بازنشانی هر دو را به پیش‌فرض پنل "
+        "برمی‌گرداند.",
+        dl([("Effective theme" if en else "تم مؤثر",
+             esc(active_theme_id(conn, reseller) or
                  ("panel default" if en else "پیش‌فرض پنل"))),
+            ("Assigned theme" if en else "تم اختصاصی مدیر",
+             esc(_assigned or ("none" if en else "ندارد"))),
+            ("Allowed themes" if en else "تم‌های مجاز",
+             esc(", ".join(_allowed) if _allowed else
+                 ("all" if en else "همه"))),
+            ("Reseller's own theme" if en else "تم انتخابی نماینده",
+             esc(reseller["active_theme_id"] or "—")),
             ("Mode" if en else "حالت", esc(reseller["sub_theme_mode"])),
             ("Locked" if en else "قفل",
              esc(("yes" if en else "بله") if reseller["sub_locked"]
                  else ("no" if en else "خیر")))])
+        + ('<form method="post" action="/admin/themes/assign">%s'
+           '<input type="hidden" name="reseller_id" value="%s">'
+           '<input type="hidden" name="allowed_present" value="1">'
+           '<input type="hidden" name="lock_present" value="1">'
+           '<label>%s</label><select name="theme_id">'
+           '<option value="">%s</option>%s</select>'
+           '<label>%s</label><select name="allowed_theme_ids" '
+           'multiple size="6">%s</select>'
+           '<label class="check"><input type="checkbox" '
+           'name="lock" value="1"%s><span>%s</span></label>'
+           '<div class="form-foot"><button class="btn" '
+           'type="submit">%s</button></div></form>'
+           % (csrf_field(csrf), rid,
+              "Assigned/default theme" if en else
+              "تم اختصاصی/پیش‌فرض این نماینده",
+              "None (reseller's own choice)" if en else
+              "بدون اختصاص (انتخاب خود نماینده)", _theme_opts,
+              "Allowed themes (empty = all)" if en else
+              "تم‌های مجاز (خالی = همه)", _allowed_opts,
+              " checked" if reseller["sub_locked"] else "",
+              "Lock so the reseller cannot change it" if en else
+              "قفل شود تا نماینده نتواند عوض کند",
+              "Save theme assignment" if en else
+              "ذخیرهٔ اختصاص تم"))
         + '<p><a class="btn ghost small" '
           'href="/admin/resellers/%s/preview">%s</a> %s%s</p>'
         % (rid, "Preview subscription" if en else "پیش‌نمایش اشتراک",
@@ -12748,7 +13683,9 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
             "sub_theme_mode='dark',sub_bg_color='',sub_domain=NULL,"
             "sub_domain_status='none',sub_domain_token='',"
             "sub_domain_checked_at=NULL,sub_tls_status='manual',"
-            "active_theme_id='',sub_locked=0,updated_at=? WHERE id=?",
+            "active_theme_id='',assigned_theme_id='',"
+            "allowed_theme_ids='[]',sub_locked=0,updated_at=? "
+            "WHERE id=?",
             (now, reseller_id))
         conn.commit()
         return redirect(req, "/admin/resellers?msg=reseller_saved")
@@ -14273,7 +15210,11 @@ def handle_reseller_user_create(app, req, conn, reseller):
                        reseller["username"], node["tenant_id"],
                        values["username"]),
                    req.ip, now, node_id=node_id)
+    emit_webhook_event(conn, "client.created", {
+        "client": _rest_client_json(
+            conn, get_node_user(conn, new_user_id), now)}, now=now)
     conn.commit()
+    kick_webhook_delivery(app)
     return redirect(
         req, "/reseller/users?msg=user_saved&created=%s" % new_user_id)
 
@@ -14358,7 +15299,11 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
                      "updated_at=? WHERE id=? AND reseller_id=?",
                      (new_expiry, now, user_id, reseller["id"]))
         bump_gateway_config(conn, gateway_id, now)
+        emit_webhook_event(conn, "client.renewed", {
+            "client": _rest_client_json(
+                conn, get_node_user(conn, user_id), now)}, now=now)
         conn.commit()
+        kick_webhook_delivery(app)
         return redirect(req, "/reseller/users?msg=user_saved")
     if action in ("enable", "disable"):
         settle_reseller_billing(conn, reseller["id"], now)
@@ -14370,6 +15315,7 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         conn.commit()
         return redirect(req, "/reseller/users?msg=user_%sd" % action)
     if action == "delete":
+        snapshot = _rest_client_json(conn, user, now)
         end_reseller_user_billing(conn, user_id, now)
         conn.execute("DELETE FROM node_users WHERE id=? "
                      "AND reseller_id=?", (user_id, reseller["id"]))
@@ -14378,7 +15324,10 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
                        "reseller=%s username=%s" % (
                            reseller["username"], user["username"]),
                        req.ip, now, node_id=user["node_id"])
+        emit_webhook_event(conn, "client.deleted",
+                           {"client": snapshot}, now=now)
         conn.commit()
+        kick_webhook_delivery(app)
         return redirect(req, "/reseller/users?msg=user_deleted")
     return _reseller_user_error(req, reseller, "Invalid action.",
                                 status=404)
@@ -15700,9 +16649,11 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         for label, item in (("Primary", primary),
                             ("Secondary", secondary)))
     logo = ""
+    # Reseller pages show only the reseller's own logo; the master
+    # logo is a fallback for master users only.
     logo_data = (reseller["sub_logo_data"] if reseller else "") \
-        or master_branding(conn)["logo"] \
-        or ("" if reseller else DEFAULT_LOGO_URL)
+        or ("" if reseller else
+            master_branding(conn)["logo"] or DEFAULT_LOGO_URL)
     if logo_data:
         logo = '<img src="%s" alt="">' % esc(logo_data)
     active = values["status"] == "active"
@@ -15857,13 +16808,16 @@ def builtin_theme(key):
     return None
 
 
-def _gallery_html(lang, base, csrf, active_id, resellers=None):
+def _gallery_html(lang, base, csrf, active_id, resellers=None,
+                  conn=None, allowed_ids=None):
     """Gallery cards with live sample previews (mobile-width frame;
     the preview page itself is responsive for desktop checks)."""
     en = lang == "en"
     cards = []
     for key, fa, en_name, style in BUILTIN_THEMES:
         theme_id = "builtin:" + key
+        if allowed_ids and theme_id not in allowed_ids:
+            continue
         active = active_id == theme_id
         cards.append(
             '<div class="card" style="margin:0">'
@@ -15897,12 +16851,25 @@ def _gallery_html(lang, base, csrf, active_id, resellers=None):
             '<option value="builtin:%s">%s</option>'
             % (key, esc(en_name if en else fa))
             for key, fa, en_name, _s in BUILTIN_THEMES)
+        if conn is not None:
+            theme_options += "".join(
+                '<option value="%s">%s (%s)</option>'
+                % (esc(t["id"]), esc(t["name"] or "theme"),
+                   "custom" if en else "سفارشی مدیر")
+                for t in conn.execute(
+                    "SELECT * FROM sub_themes "
+                    "WHERE owner_type='admin' ORDER BY created_at"
+                ).fetchall())
         assign = (
             '<div class="card"><h2>%s</h2>'
             '<form method="post" action="/admin/themes/assign">%s'
+            '<input type="hidden" name="allowed_present" value="1">'
             '<label>%s</label><select name="reseller_id">%s</select>'
             '<label>%s</label><select name="theme_id">'
             '<option value="">%s</option>%s</select>'
+            '<label>%s</label><select name="allowed_theme_ids" '
+            'multiple size="6">%s</select>'
+            '<p class="muted small">%s</p>'
             '<label class="check"><input type="checkbox" '
             'name="lock" value="1"><span>%s</span></label>'
             '<div class="form-foot"><button class="btn" '
@@ -15910,9 +16877,19 @@ def _gallery_html(lang, base, csrf, active_id, resellers=None):
             % ("Assign theme to a reseller" if en else
                "اختصاص تم به نماینده", csrf_field(csrf),
                "Reseller" if en else "نماینده", options,
-               "Theme" if en else "تم",
-               "Default (panel theme)" if en else
-               "پیش‌فرض (تم پنل)", theme_options,
+               "Assigned/default theme" if en else
+               "تم اختصاصی/پیش‌فرض این نماینده",
+               "None (reseller's own choice)" if en else
+               "بدون اختصاص (انتخاب خود نماینده)", theme_options,
+               "Allowed themes (empty = all)" if en else
+               "تم‌های مجاز (خالی = همه)", theme_options,
+               "The assigned theme is what this reseller's "
+               "subscription pages show; the allowlist limits "
+               "what the reseller may activate themselves."
+               if en else
+               "تم اختصاصی همان است که در صفحهٔ اشتراک کاربران "
+               "این نماینده دیده می‌شود؛ فهرست مجاز مشخص می‌کند "
+               "نماینده خودش چه تم‌هایی را می‌تواند فعال کند.",
                "Lock so the reseller cannot change it" if en else
                "قفل شود تا نماینده نتواند عوض کند",
                "Assign" if en else "اختصاص"))
@@ -16276,14 +17253,22 @@ def subscription_values(conn, user, reseller, req):
     configs = [dns] if dns else []
     portal = sub_portal_settings(conn)
     branding = master_branding(conn)
+    if reseller is not None:
+        # A reseller's subscription page never leaks the master
+        # brand: no master name, logo or slogan as fallback.
+        brand_name = reseller["brand_name"] or reseller["name"] \
+            or portal["title"] or reseller["username"]
+        logo = reseller["sub_logo_data"] or ""
+        slogan = reseller["sub_slogan"] or ""
+    else:
+        brand_name = portal["title"] or "RMD PANEL"
+        logo = branding["logo"]
+        slogan = branding["slogan"]
     return {
-        "brand_name": (reseller["brand_name"] if reseller else "")
-        or portal["title"] or "RMD PANEL",
+        "brand_name": brand_name,
         "portal_title": portal["title"],
-        "logo": (reseller["sub_logo_data"] if reseller else "")
-        or branding["logo"],
-        "slogan": (reseller["sub_slogan"] if reseller else "")
-        or branding["slogan"],
+        "logo": logo,
+        "slogan": slogan,
         "username": user["username"],
         "customer": user["customer"],
         "plan": plan_label(user["plan"],
@@ -16306,9 +17291,67 @@ def subscription_values(conn, user, reseller, req):
     }
 
 
+def reseller_allowed_theme_ids(reseller):
+    """Admin-set allowlist for a reseller ([] = no restriction)."""
+    if not reseller:
+        return []
+    try:
+        raw = reseller["allowed_theme_ids"]
+    except (KeyError, IndexError, TypeError):
+        return []
+    try:
+        value = json.loads(raw or "[]")
+    except Exception:
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def reseller_theme_allowed(reseller, theme_id):
+    allowed = reseller_allowed_theme_ids(reseller)
+    return not allowed or theme_id in allowed
+
+
+def theme_id_valid_for_reseller(conn, reseller, theme_id):
+    """A theme the admin may assign/allow for this reseller:
+    a built-in, an admin custom theme, or this reseller's own
+    custom theme. Another reseller's theme is never valid."""
+    if not theme_id:
+        return True
+    if theme_id.startswith("builtin:"):
+        return builtin_theme(theme_id.split(":", 1)[1]) is not None
+    row = conn.execute("SELECT * FROM sub_themes WHERE id=?",
+                       (theme_id,)).fetchone()
+    if row is None:
+        return False
+    if row["owner_type"] == "admin":
+        return True
+    return bool(reseller) and row["reseller_id"] == reseller["id"]
+
+
 def active_theme_id(conn, reseller):
-    if reseller and reseller["active_theme_id"]:
-        return reseller["active_theme_id"]
+    if reseller:
+        # Admin-assigned theme wins while set (the reseller's own
+        # choice is preserved underneath and returns when the
+        # assignment is cleared).
+        try:
+            assigned = reseller["assigned_theme_id"]
+        except (KeyError, IndexError, TypeError):
+            assigned = ""
+        if assigned:
+            return assigned
+        allowed = reseller_allowed_theme_ids(reseller)
+        if reseller["active_theme_id"] and (
+                not allowed
+                or reseller["active_theme_id"] in allowed):
+            return reseller["active_theme_id"]
+        # No own choice: panel default applies only when the
+        # admin allowlist (if any) permits it; otherwise the
+        # first allowed theme is the reseller's default, so an
+        # allowlist can never be bypassed by the panel default.
+        default = get_setting(conn, "active_sub_theme_id", "")
+        if allowed and default not in allowed:
+            return allowed[0]
+        return default
     return get_setting(conn, "active_sub_theme_id", "")
 
 
@@ -16318,7 +17361,13 @@ def active_theme_html(conn, reseller):
         return ""
     row = conn.execute("SELECT * FROM sub_themes WHERE id=?",
                        (theme_id,)).fetchone()
-    return row["html"] if row else ""
+    if row is None:
+        return ""
+    if reseller is not None and row["owner_type"] != "admin" \
+            and row["reseller_id"] != reseller["id"]:
+        # Never render another reseller's custom theme.
+        return ""
+    return row["html"]
 
 
 def subscription_page(req, conn, user, reseller, sample=False,
@@ -17040,7 +18089,8 @@ def handle_admin_themes(app, req, conn):
             lang, "/admin/themes", csrf,
             get_setting(conn, "active_sub_theme_id", ""),
             resellers=conn.execute(
-                "SELECT * FROM resellers ORDER BY rowid").fetchall())
+                "SELECT * FROM resellers ORDER BY rowid").fetchall(),
+            conn=conn)
     else:
         content = (
             _theme_import_form(
@@ -17154,8 +18204,10 @@ def handle_reseller_themes(app, req, conn, reseller):
         else "تم اشتراک شما توسط مدیر قفل شده است.")
         if reseller["sub_locked"] else "")
     if tab == "builtin":
-        content = _gallery_html(lang, "/reseller/themes", csrf,
-                                reseller["active_theme_id"])
+        content = _gallery_html(
+            lang, "/reseller/themes", csrf,
+            active_theme_id(conn, reseller),
+            allowed_ids=reseller_allowed_theme_ids(reseller))
     else:
         content = (
             _theme_import_form(
@@ -17218,6 +18270,11 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
             req, reseller,
             "Your subscription theme is locked by the admin.")
     if action == "activate":
+        if not reseller_theme_allowed(reseller, theme_id):
+            return _reseller_user_error(
+                req, reseller,
+                "This theme is not in the allowed list set by "
+                "the admin.")
         conn.execute("UPDATE resellers SET active_theme_id=? WHERE id=?",
                      (theme_id, reseller["id"]))
         conn.commit()
@@ -18469,32 +19526,125 @@ def _rest_bool(value, default=None):
 
 
 REST_ENDPOINTS = (
-    ("GET", "status", "Panel, gateway, node and client counts"),
-    ("GET", "version", "Panel and API version"),
-    ("GET", "docs", "This documentation (HTML)"),
-    ("GET", "openapi.json", "OpenAPI description (JSON)"),
-    ("GET", "stats", "Aggregated gateway/node/client statistics"),
-    ("GET", "clients", "List clients"),
+    ("GET", "status", "Panel, gateway, node and client counts [read]"),
+    ("GET", "version", "Panel and API version [read]"),
+    ("GET", "docs", "This documentation (HTML) [read]"),
+    ("GET", "openapi.json", "OpenAPI description (JSON) [read]"),
+    ("GET", "stats", "Aggregated gateway/node/client statistics [read]"),
+    ("GET", "clients", "List clients (?status,reseller_id,node_id,"
+     "search,limit,offset) [read]"),
     ("POST", "clients", "Create a client (username required; "
      "node_id/tenant_id/gateway_id, customer, traffic_cap_gb/bytes, "
      "max_clients, expires_at/expires_days, registered_ips, "
      "custom_policies, download_enabled, note, "
-     "traffic_reset_cycle)"),
-    ("GET", "clients/{id}", "One client"),
+     "traffic_reset_cycle, reseller_id, telegram_user_id) "
+     "[clients:write]"),
+    ("GET", "clients/{id}", "One client [read]"),
     ("PUT", "clients/{id}", "Update a client (any create field, "
      "plus enabled and days_to_add; custom_policies [] inherits "
-     "globals, null clears an explicit selection)"),
-    ("DELETE", "clients/{id}", "Delete a client"),
+     "globals, null clears an explicit selection) [clients:write]"),
+    ("PATCH", "clients/{id}", "Partial client update [clients:write]"),
+    ("DELETE", "clients/{id}", "Delete a client [clients:write]"),
     ("POST", "clients/{id}/regenerate-token",
-     "Replace the subscription token; the old link stops working"),
+     "Replace the subscription token; the old link stops working "
+     "[clients:write]"),
     ("POST", "clients/{id}/reset-traffic",
-     "Zero the client's usage (synced to the node)"),
-    ("GET", "policies", "Gaming category catalog and access policy"),
+     "Zero the client's usage (synced to the node) [clients:write]"),
+    ("POST", "clients/{id}/renew",
+     "Renew a client {days|months} [clients:write]"),
+    ("POST", "clients/{id}/toggle",
+     "Enable/disable a client {enabled?} [clients:write]"),
+    ("POST", "clients/{id}/ips/add",
+     "Add registered IP(s) {ip|ips} [clients:write]"),
+    ("POST", "clients/{id}/ips/remove",
+     "Remove registered IP(s) {ip|ips} [clients:write]"),
+    ("GET", "nodes", "List logical nodes [read]"),
+    ("GET", "nodes/{id}", "One logical node (id or tenant_id) [read]"),
+    ("GET", "gateways", "List gateways with their nodes [read]"),
+    ("GET", "gateways/{id}", "One gateway [read]"),
+    ("GET", "resellers", "List resellers [read]"),
+    ("POST", "resellers", "Create a reseller {username,password,"
+     "name,brand_name,max_users,traffic_cap_gb,expires_at/days,"
+     "allowed_plans,node_mode,node_ids,bot_username,sub_locked,"
+     "assigned_theme_id,allowed_theme_ids} [resellers:write]"),
+    ("GET", "resellers/{id}", "One reseller + panel wallet [read]"),
+    ("PUT", "resellers/{id}", "Update a reseller (partial; incl. "
+     "enabled, assigned_theme_id, allowed_theme_ids) "
+     "[resellers:write]"),
+    ("PATCH", "resellers/{id}", "Partial reseller update "
+     "[resellers:write]"),
+    ("GET", "resellers/{id}/wallet",
+     "Panel wallet (PAYG) balance/mode/prices [read]"),
+    ("POST", "resellers/{id}/wallet/charge",
+     "Charge panel wallet {amount_toman} + Idempotency-Key "
+     "[wallet:write]"),
+    ("POST", "resellers/{id}/wallet/adjust",
+     "Adjust panel wallet {amount_toman signed|balance_toman} + "
+     "Idempotency-Key [wallet:write]"),
+    ("GET", "wallet/{reseller_id}", "Panel wallet alias [read]"),
+    ("POST", "wallet/{reseller_id}/charge",
+     "Charge panel wallet alias [wallet:write]"),
+    ("POST", "wallet/{reseller_id}/adjust",
+     "Adjust panel wallet alias [wallet:write]"),
+    ("GET", "wallets/{scope}/{telegram_user_id}",
+     "Buyer wallet balance (scope main or reseller id) [read]"),
+    ("POST", "wallets/{scope}/{telegram_user_id}/adjust",
+     "Adjust buyer wallet {amount_toman signed} + "
+     "Idempotency-Key [wallet:write]"),
+    ("GET", "orders", "List orders (?owner,status,kind,"
+     "telegram_user_id,limit,offset) [read]"),
+    ("GET", "orders/{id}", "One order [read]"),
+    ("POST", "orders/{id}/approve",
+     "Approve + provision an order; returns delivery_text "
+     "[orders:write]"),
+    ("POST", "orders/{id}/reject",
+     "Reject a pending order {reason} [orders:write]"),
+    ("GET", "tickets", "List support tickets (?scope,status,"
+     "telegram_user_id,department) [read]"),
+    ("GET", "tickets/{id}", "One ticket [read]"),
+    ("POST", "tickets/{id}/reply",
+     "Reply to the buyer on Telegram {text} [tickets:write]"),
+    ("POST", "tickets/{id}/close", "Close a ticket [tickets:write]"),
+    ("GET", "plans", "Sellable plans/offers (?owner) + plan "
+     "definitions + PAYG prices [read]"),
+    ("POST", "plans", "Create a plan/offer {owner,kind,title_fa,"
+     "title_en,duration_months/days,price,traffic_cap_gb/bytes,"
+     "max_clients,max_users,enabled} [admin]"),
+    ("GET", "plans/{id}", "One plan [read]"),
+    ("PUT", "plans/{id}", "Update a plan (partial) [admin]"),
+    ("DELETE", "plans/{id}", "Delete a plan [admin]"),
+    ("GET", "policies", "Gaming category catalog and access policy [read]"),
     ("POST", "policies", "Toggle one gaming category globally: "
-     "{key, enabled}; syncs to every node"),
+     "{key, enabled}; syncs to every node [nodes:write]"),
     ("POST", "cache/flush",
      "Command every gateway to flush its DNS cache on next "
-     "heartbeat (optional {gateway_id} for one gateway)"),
+     "heartbeat (optional {gateway_id}) [nodes:write]"),
+    ("GET", "api-keys", "List scoped API keys [admin]"),
+    ("POST", "api-keys", "Create a scoped API key {name,scopes,"
+     "rate_limit_per_minute,expires_at}; key shown once [admin]"),
+    ("GET", "api-keys/{id}", "One API key [admin]"),
+    ("PUT", "api-keys/{id}", "Update name/scopes/rate/enabled/"
+     "expires_at [admin]"),
+    ("DELETE", "api-keys/{id}", "Revoke an API key [admin]"),
+    ("POST", "api-keys/{id}/rotate",
+     "Rotate an API key; new key shown once [admin]"),
+    ("POST", "api-keys/{id}/revoke", "Revoke an API key [admin]"),
+    ("GET", "webhooks", "List event webhooks [read]"),
+    ("POST", "webhooks", "Create a webhook {name,url,events,"
+     "secret?,enabled}; secret shown once [webhooks:write]"),
+    ("GET", "webhooks/{id}", "One webhook [read]"),
+    ("PUT", "webhooks/{id}", "Update name/url/events/enabled/"
+     "secret [webhooks:write]"),
+    ("DELETE", "webhooks/{id}", "Delete a webhook + its delivery "
+     "log [webhooks:write]"),
+    ("POST", "webhooks/{id}/test",
+     "Queue a signed ping delivery [webhooks:write]"),
+    ("POST", "webhooks/{id}/rotate-secret",
+     "Rotate the webhook secret; shown once [webhooks:write]"),
+    ("GET", "webhooks/{id}/deliveries",
+     "Delivery log of one webhook [read]"),
+    ("GET", "webhooks/deliveries",
+     "All deliveries (?webhook_id,event,status) [read]"),
 )
 
 
@@ -18502,14 +19652,56 @@ def _rest_openapi(version):
     paths = {}
     for method, rest, summary in REST_ENDPOINTS:
         path = "/api/%s/%s" % (version, rest)
-        paths.setdefault(path, {})[method.lower()] = {
+        operation = {
             "summary": summary,
-            "responses": {"200": {"description": "OK"},
-                          "401": {"description":
-                                  "Missing or invalid API key"}}}
+            "responses": {
+                "200": {"description": "OK"},
+                "400": {"description": "Bad request"},
+                "401": {"description": "Missing or invalid API key"},
+                "403": {"description": "API key lacks the scope"},
+                "404": {"description": "Not found"},
+                "409": {"description": "Conflict"},
+                "429": {"description": "Rate limited; see "
+                        "X-RateLimit-* and Retry-After"},
+            },
+        }
+        if "{" in rest:
+            operation["parameters"] = [{
+                "name": name, "in": "path", "required": True,
+                "schema": {"type": "string"}}
+                for name in re.findall(r"\{(\w+)\}", rest)]
+        if method in ("POST", "PUT", "PATCH"):
+            operation["requestBody"] = {
+                "required": False,
+                "content": {"application/json": {
+                    "schema": {"type": "object"}}}}
+            if "wallet" in rest:
+                operation.setdefault("parameters", []).append({
+                    "name": "Idempotency-Key", "in": "header",
+                    "required": False,
+                    "description": "Repeating the same key+body "
+                    "returns the original result without "
+                    "charging twice",
+                    "schema": {"type": "string"}})
+        paths.setdefault(path, {})[method.lower()] = operation
     return {
         "openapi": "3.0.3",
-        "info": {"title": "RMD PANEL REST API", "version": version},
+        "info": {
+            "title": "RMD PANEL REST API",
+            "version": version,
+            "description": (
+                "Bearer API key on the admin domain. Scopes: "
+                + ", ".join(API_SCOPES)
+                + ". New endpoints answer {ok:true,data:...} / "
+                "{ok:false,error:{code,message}}; legacy "
+                "endpoints (status/version/stats/clients CRUD/"
+                "policies/cache) keep their original shapes. "
+                "Every response carries X-RateLimit-Limit/"
+                "Remaining/Reset. Webhook events: "
+                + ", ".join(WEBHOOK_EVENTS)
+                + ", signed HMAC-SHA256 in X-RMD-Signature "
+                "(t=<ts>,v1=<hex of ts.body>)."),
+        },
         "servers": [{"url": "/"}],
         "components": {"securitySchemes": {"bearerAuth": {
             "type": "http", "scheme": "bearer"}}},
@@ -18519,18 +19711,101 @@ def _rest_openapi(version):
 
 
 def _rest_docs_html(req, version):
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    host = getattr(req, "host", "") or "panel.example.com"
+    base = "https://%s" % host
     rows = "".join(
         '<tr><td class="mono">%s</td><td class="mono" dir="ltr">'
         '/api/%s/%s</td><td>%s</td></tr>'
         % (method, version, esc(rest), esc(summary))
         for method, rest, summary in REST_ENDPOINTS)
-    body = ('<div class="card"><h1>RMD PANEL REST API %s</h1>'
-            '<p class="muted">Bearer API key on the admin domain. '
-            'Machine-readable spec: <span class="mono" dir="ltr">'
-            'GET /api/%s/openapi.json</span></p>'
-            '<div class="table-wrap"><table class="responsive">'
-            '<tbody>%s</tbody></table></div></div>'
-            % (version, version, rows))
+    examples = {
+        "curl": (
+            "curl -H \"Authorization: Bearer YOUR_API_KEY\" \\\n"
+            "  %s/api/%s/status\n"
+            "curl -X POST -H \"Authorization: Bearer YOUR_API_KEY\" \\\n"
+            "  -H \"Content-Type: application/json\" \\\n"
+            "  -H \"Idempotency-Key: charge-2026-0001\" \\\n"
+            "  -d '{\"amount_toman\": 100000}' \\\n"
+            "  %s/api/%s/resellers/RESELLER_ID/wallet/charge"
+            % (base, version, base, version)),
+        "Python": (
+            "import requests\n"
+            "BASE = \"%s/api/%s\"\n"
+            "H = {\"Authorization\": \"Bearer YOUR_API_KEY\"}\n"
+            "print(requests.get(BASE + \"/status\", headers=H).json())\n"
+            "r = requests.post(BASE + \"/clients\", headers=H, json={\n"
+            "    \"username\": \"ali\", \"traffic_cap_gb\": 50,\n"
+            "    \"expires_days\": 30})\n"
+            "print(r.status_code, r.json())" % (base, version)),
+        "Node": (
+            "const BASE = \"%s/api/%s\";\n"
+            "const H = {Authorization: \"Bearer YOUR_API_KEY\",\n"
+            "           \"Content-Type\": \"application/json\"};\n"
+            "const r = await fetch(BASE + \"/clients\", {\n"
+            "  method: \"POST\", headers: H,\n"
+            "  body: JSON.stringify({username: \"ali\",\n"
+            "    traffic_cap_gb: 50, expires_days: 30})});\n"
+            "console.log(r.status, await r.json());"
+            % (base, version)),
+        "PHP": (
+            "<?php\n"
+            "$ch = curl_init(\"%s/api/%s/status\");\n"
+            "curl_setopt_array($ch, [\n"
+            "  CURLOPT_RETURNTRANSFER => true,\n"
+            "  CURLOPT_HTTPHEADER => [\n"
+            "    \"Authorization: Bearer YOUR_API_KEY\"]]);\n"
+            "echo curl_exec($ch);" % (base, version)),
+    }
+    examples_html = "".join(
+        '<h3>%s</h3><pre class="mono" dir="ltr" '
+        'style="white-space:pre-wrap">%s</pre>' % (name, esc(code))
+        for name, code in examples.items())
+    intro_fa = (
+        "کلید Bearer روی دامنهٔ ادمین. کلید قدیمی مستر دسترسی "
+        "admin دارد؛ کلیدهای تازه scope محدود دارند (%s) و فقط "
+        "یک‌بار نمایش داده می‌شوند. پاسخ endpointهای جدید "
+        "{ok:true,data:...} و خطا {ok:false,error:{code,message}} "
+        "است؛ endpointهای قدیمی شکل قبلی خود را حفظ کرده‌اند. "
+        "هر پاسخ هدرهای X-RateLimit-Limit/Remaining/Reset دارد و "
+        "عبور از سقف هر کلید پاسخ 429 با Retry-After می‌دهد. "
+        "عملیات پولی (شارژ/تنظیم کیف پول) با هدر Idempotency-Key "
+        "تکرار نمی‌شوند: همان کلید و همان بدنه، نتیجهٔ اول را "
+        "برمی‌گرداند. وبهوک‌ها رویدادهای %s را با امضای "
+        "HMAC-SHA256 در هدر X-RMD-Signature "
+        "(t=timestamp,v1=hex) می‌فرستند؛ بدنه {id,event,"
+        "created_at,data} است و تحویل ناموفق با backoff تا %d بار "
+        "تلاش می‌شود. لاگ تحویل از webhooks/deliveries خوانده "
+        "می‌شود. مشخصات ماشینی: GET /api/%s/openapi.json"
+        % (", ".join(API_SCOPES), ", ".join(WEBHOOK_EVENTS),
+           WEBHOOK_MAX_ATTEMPTS, version))
+    intro_en = (
+        "Bearer key on the admin domain. The legacy master key "
+        "has admin scope; new keys carry limited scopes (%s) and "
+        "are shown exactly once. New endpoints answer "
+        "{ok:true,data:...} / {ok:false,error:{code,message}}; "
+        "legacy endpoints keep their original shapes. Every "
+        "response carries X-RateLimit-Limit/Remaining/Reset; "
+        "exceeding a key's limit answers 429 with Retry-After. "
+        "Money operations (wallet charge/adjust) honour "
+        "Idempotency-Key: same key + same body returns the "
+        "original result without charging twice. Webhooks send "
+        "%s signed HMAC-SHA256 in X-RMD-Signature "
+        "(t=timestamp,v1=hex over timestamp.body); body is "
+        "{id,event,created_at,data}; failed deliveries retry "
+        "with backoff up to %d attempts. Delivery log: "
+        "GET webhooks/deliveries. Machine-readable spec: "
+        "GET /api/%s/openapi.json"
+        % (", ".join(API_SCOPES), ", ".join(WEBHOOK_EVENTS),
+           WEBHOOK_MAX_ATTEMPTS, version))
+    body = (
+        '<div class="card"><h1>RMD PANEL REST API %s</h1>'
+        '<p>%s</p><p class="muted" dir="ltr">%s</p>'
+        '<div class="table-wrap"><table class="responsive">'
+        '<tbody>%s</tbody></table></div>%s</div>'
+        % (version, esc(intro_fa), esc(intro_en), rows,
+           examples_html))
     return respond(req, 200, page(req, "REST API docs", body))
 
 
@@ -18599,21 +19874,1331 @@ def regenerate_user_sub_token(app, conn, user):
     return raw
 
 
-def handle_rest_api(app, req, conn, version, rest):
-    """Bearer-key REST API on the admin domain (/api/v1|v2/*)."""
-    if app.recent_failures(conn, "rest_api", req.ip, API_WINDOW) \
-            >= API_MAX_FAILURES:
-        return json_respond(req, 429, {"status": "rate_limited"})
-    auth = (req.authorization or "").strip()
-    parts = auth.split(None, 1)
-    supplied = parts[1].strip() if len(parts) == 2 \
-        and parts[0].lower() == "bearer" else ""
-    if not api_key_ok(conn, supplied):
-        app.record_attempt(conn, "rest_api", req.ip, False)
+
+
+# --------------------------------------------------------------------------
+# Public API v1/v2 extension: scoped keys, resellers/wallet/orders/
+# tickets/nodes/plans/webhooks for a separate bot or website.
+# New endpoints answer {ok:true,data:...} / {ok:false,error:{code,
+# message}}; the legacy endpoints above keep their original shapes.
+# --------------------------------------------------------------------------
+
+def _rest_ok(req, status, data):
+    return json_respond(req, status, {"ok": True, "data": data})
+
+
+def _rest_fail(req, status, code, message):
+    return json_respond(req, status, {
+        "ok": False,
+        "error": {"code": code, "message": message}})
+
+
+def _rest_pagination(req):
+    try:
+        limit = int(req.query.get("limit") or 100)
+    except (TypeError, ValueError):
+        limit = 100
+    try:
+        offset = int(req.query.get("offset") or 0)
+    except (TypeError, ValueError):
+        offset = 0
+    return max(1, min(limit, 500)), max(0, offset)
+
+
+def _rest_page(req, items, total):
+    limit, offset = _rest_pagination(req)
+    return {"items": items, "total": total, "limit": limit,
+            "offset": offset}
+
+
+def _rest_gateway_json(conn, gateway, now):
+    primary, secondary = gateway_dns_pair(gateway)
+    return {
+        "id": gateway["id"], "name": gateway["name"],
+        "owner_reseller_id": gateway["owner_reseller_id"] or None,
+        "enabled": bool(gateway["enabled"]),
+        "status": gateway_status_key(gateway, now),
+        "approval_status": gateway["approval_status"],
+        "domain": gateway["domain"],
+        "server_ip": gateway["server_ip"],
+        "dns_primary": primary, "dns_secondary": secondary,
+        "version": gateway["version"],
+        "config_version": int(gateway["config_version"] or 0),
+        "cache_flush_seq": int(gateway["cache_flush_seq"] or 0)
+        if "cache_flush_seq" in gateway.keys() else 0,
+        "last_heartbeat_at": gateway["last_heartbeat_at"],
+        "last_client_count": gateway["last_client_count"],
+        "usage_bytes": gateway["usage_bytes"],
+        "cpu_percent": gateway["cpu_percent"],
+        "memory_percent": gateway["memory_percent"],
+        "disk_percent": gateway["disk_percent"],
+        "uptime_seconds": gateway["uptime_seconds"],
+        "stats": gateway_stats(gateway),
+        "nodes": [_rest_node_json(conn, n, now)
+                  for n in logical_nodes_of(conn, gateway["id"])],
+        "created_at": int(gateway["created_at"]),
+        "updated_at": int(gateway["updated_at"]),
+    }
+
+
+def _rest_node_json(conn, node, now):
+    gateway = get_gateway(conn, node["gateway_id"])
+    users = conn.execute(
+        "SELECT COUNT(*) AS c FROM node_users WHERE node_id=?",
+        (node["id"],)).fetchone()["c"]
+    return {
+        "id": node["id"], "gateway_id": node["gateway_id"],
+        "tenant_id": node["tenant_id"], "name": node["name"],
+        "enabled": bool(node["enabled"]),
+        "plan": normalize_plan(node["plan"]) or "gaming",
+        "status": gateway_status_key(gateway, now)
+        if gateway else "offline",
+        "owner_reseller_id":
+            (gateway["owner_reseller_id"] or None)
+            if gateway else None,
+        "sni_domains": _json_list(node["sni_domains"]),
+        "registered_user_ips":
+            _json_list(node["registered_user_ips"]),
+        "clients": users,
+        "last_client_count": node["last_client_count"],
+        "usage_bytes": node["usage_bytes"],
+        "created_at": int(node["created_at"]),
+        "updated_at": int(node["updated_at"]),
+    }
+
+
+def _rest_wallet_json(conn, reseller, now):
+    wallet, active = reseller_wallet_state(conn, reseller, now)
+    return {
+        "reseller_id": reseller["id"],
+        "billing_mode": wallet["billing_mode"],
+        "balance_micro": int(wallet["balance_micro"] or 0),
+        "balance_toman": int(wallet["balance_micro"] or 0) / MICRO,
+        "suspended": bool(wallet["suspended"]),
+        "service_active": bool(active),
+        "trial_ends_at": wallet["trial_ends_at"],
+        "last_billed_at": int(wallet["last_billed_at"] or 0),
+        "prices": payg_prices(conn),
+    }
+
+
+def _rest_reseller_json(conn, reseller, now, with_wallet=False):
+    stats = reseller_stats(conn, reseller["id"])
+    data = {
+        "id": reseller["id"], "username": reseller["username"],
+        "name": reseller["name"],
+        "brand_name": reseller["brand_name"],
+        "enabled": bool(reseller["enabled"]),
+        "active": reseller_active(reseller, now),
+        "max_users": int(reseller["max_users"] or 0),
+        "traffic_cap_bytes":
+            int(reseller["traffic_cap_bytes"] or 0),
+        "expires_at": int(reseller["expires_at"])
+        if reseller["expires_at"] else None,
+        "allowed_plans": reseller_allowed_plans(reseller),
+        "node_mode": reseller_node_mode(reseller),
+        "node_ids": reseller_allowed_node_ids(conn, reseller["id"]),
+        "bot_username": reseller["bot_username"],
+        "bot_enabled": bool(reseller["bot_enabled"]),
+        "sub_domain": reseller["sub_domain"],
+        "sub_domain_status": reseller["sub_domain_status"],
+        "sub_locked": bool(reseller["sub_locked"]),
+        "active_theme_id": reseller["active_theme_id"],
+        "assigned_theme_id":
+            reseller["assigned_theme_id"]
+            if "assigned_theme_id" in reseller.keys() else "",
+        "allowed_theme_ids": reseller_allowed_theme_ids(reseller),
+        "effective_theme_id": active_theme_id(conn, reseller),
+        "users": stats["users"], "usage_bytes": stats["usage"],
+        "created_at": int(reseller["created_at"]),
+        "updated_at": int(reseller["updated_at"]),
+    }
+    if with_wallet:
+        data["wallet"] = _rest_wallet_json(conn, reseller, now)
+    return data
+
+
+def _rest_order_json(order):
+    keys = order.keys()
+    return {
+        "id": order["id"], "code": order_code(order["id"]),
+        "owner": order["owner"], "kind": order["kind"],
+        "offer_id": order["offer_id"],
+        "offer_title": order["offer_title"],
+        "telegram_user_id": order["telegram_user_id"],
+        "telegram_username": order["telegram_username"],
+        "price": int(order["price"] or 0),
+        "status": order["status"],
+        "payment_method": order["payment_method"]
+        if "payment_method" in keys else "card",
+        "wallet_amount": int(order["wallet_amount"] or 0)
+        if "wallet_amount" in keys else 0,
+        "external_amount": int(order["external_amount"] or 0)
+        if "external_amount" in keys else int(order["price"] or 0),
+        "discount_code": order["discount_code"]
+        if "discount_code" in keys else "",
+        "discount_amount": int(order["discount_amount"] or 0)
+        if "discount_amount" in keys else 0,
+        "renew_user_id": order["renew_user_id"] or None,
+        "renew_reseller_id": order["renew_reseller_id"] or None,
+        "provisioned_user_id":
+            order["provisioned_user_id"] or None,
+        "provisioned_reseller_id":
+            order["provisioned_reseller_id"] or None,
+        "reject_reason": order["reject_reason"],
+        "decided_by": order["decided_by"],
+        "decided_at": order["decided_at"],
+        "delivered_at": order["delivered_at"],
+        "created_at": int(order["created_at"]),
+        "updated_at": int(order["updated_at"]),
+    }
+
+
+def _rest_ticket_json(ticket):
+    return {
+        "id": ticket["id"], "scope": ticket["scope"],
+        "telegram_user_id": ticket["telegram_user_id"],
+        "username": ticket["username"], "text": ticket["text"],
+        "has_photo": bool(ticket["has_photo"]),
+        "status": ticket["status"],
+        "department": ticket["department"]
+        if "department" in ticket.keys() else "",
+        "answered_at": ticket["answered_at"],
+        "answered_by": ticket["answered_by"]
+        if "answered_by" in ticket.keys() else "",
+        "created_at": int(ticket["created_at"]),
+    }
+
+
+def _rest_plan_json(offer):
+    return {
+        "id": offer["id"], "owner": offer["owner"],
+        "kind": offer["kind"],
+        "title_fa": offer["title_fa"],
+        "title_en": offer["title_en"],
+        "plan": normalize_plan(offer["plan"]) or "gaming",
+        "allowed_plans": normalize_allowed_plans(
+            offer["allowed_plans"], fallback=offer["plan"]),
+        "duration_months": int(offer["duration_months"] or 0),
+        "duration_days": int(offer["duration_days"] or 0),
+        "traffic_cap_bytes":
+            int(offer["traffic_cap_bytes"] or 0),
+        "max_users": int(offer["max_users"] or 0),
+        "max_clients": int(offer["max_clients"] or 0),
+        "price": int(offer["price"] or 0),
+        "enabled": bool(offer["enabled"]),
+        "sort": int(offer["sort"] or 0),
+        "stock_limit": int(offer["stock_limit"] or 0)
+        if "stock_limit" in offer.keys() else 0,
+        "category": offer["category"]
+        if "category" in offer.keys() else "",
+        "created_at": int(offer["created_at"]),
+        "updated_at": int(offer["updated_at"]),
+    }
+
+
+def _rest_delivery_json(row):
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except Exception:
+        payload = {}
+    return {
+        "id": row["id"], "webhook_id": row["webhook_id"],
+        "event": row["event"], "status": row["status"],
+        "attempts": int(row["attempts"] or 0),
+        "next_attempt_at": int(row["next_attempt_at"] or 0),
+        "last_status_code": row["last_status_code"],
+        "last_error": row["last_error"],
+        "payload": payload,
+        "created_at": int(row["created_at"]),
+        "updated_at": int(row["updated_at"]),
+        "delivered_at": row["delivered_at"],
+    }
+
+
+def _idem_key_of(req, data):
+    key = (req.environ.get("HTTP_IDEMPOTENCY_KEY") or "").strip()
+    if not key and isinstance(data, dict):
+        key = str(data.get("idempotency_key") or "").strip()
+    return key[:200]
+
+
+def _idem_replay(conn, identity, req, rest, data):
+    """Stored response for a repeated money operation, or None.
+    Same key + different body is a 409 conflict."""
+    key = _idem_key_of(req, data)
+    if not key:
+        return None, ""
+    request_hash = hashlib.sha256(json.dumps(
+        data, sort_keys=True, ensure_ascii=False,
+        default=str).encode()).hexdigest()
+    row = conn.execute(
+        "SELECT * FROM api_idempotency WHERE api_key_id=? AND "
+        "idem_key=? AND method=? AND path=?",
+        (identity["id"], key, req.method, rest)).fetchone()
+    if row is None:
+        return None, key
+    if row["request_hash"] != request_hash:
+        return _rest_fail(
+            req, 409, "idempotency_conflict",
+            "Idempotency-Key was already used with a different "
+            "request body"), key
+    return json_respond(
+        req, int(row["status_code"]),
+        json.loads(row["response_json"])), key
+
+
+def _idem_store(conn, identity, req, rest, data, key, status, obj,
+                now):
+    if not key:
+        return
+    request_hash = hashlib.sha256(json.dumps(
+        data, sort_keys=True, ensure_ascii=False,
+        default=str).encode()).hexdigest()
+    conn.execute(
+        "INSERT OR IGNORE INTO api_idempotency(api_key_id,idem_key,"
+        "method,path,request_hash,status_code,response_json,"
+        "created_at) VALUES(?,?,?,?,?,?,?,?)",
+        (identity["id"], key, req.method, rest, request_hash,
+         status, json.dumps(obj, ensure_ascii=False), now))
+
+
+def _rest_required_scope(method, rest):
+    if method == "GET":
+        return "read"
+    if rest.startswith("api-keys") or rest.startswith(
+            ("plans", "offers")):
+        return "admin"
+    if rest.startswith("webhooks"):
+        return "webhooks:write"
+    if rest.startswith("clients"):
+        return "clients:write"
+    if "/wallet" in rest or rest.startswith("wallet"):
+        return "wallet:write"
+    if rest.startswith("resellers"):
+        return "resellers:write"
+    if rest.startswith("orders"):
+        return "orders:write"
+    if rest.startswith("tickets"):
+        return "tickets:write"
+    if rest.startswith(("nodes", "gateways", "policies",
+                        "cache/")):
+        return "nodes:write"
+    return "admin"
+
+
+def _rest_wallet_operation(app, req, conn, identity, rest,
+                           reseller, action, data, now):
+    """Charge/adjust a reseller panel wallet with idempotency."""
+    replay, idem_key = _idem_replay(conn, identity, req, rest, data)
+    if replay is not None:
+        return replay
+    try:
+        if action == "charge":
+            amount = int(data.get("amount_toman")
+                         or data.get("amount") or 0)
+            if amount <= 0:
+                return _rest_fail(req, 400, "bad_request",
+                                  "amount_toman must be positive")
+            wallet, credited = credit_reseller_wallet(
+                conn, reseller["id"], amount, kind="api_charge",
+                now=now, detail="api key %s" % identity["id"])
+            delta = amount if credited else 0
+        else:  # adjust: signed amount, or set exact balance
+            if data.get("balance_toman") is not None:
+                target = int(data["balance_toman"])
+                if target < 0:
+                    return _rest_fail(
+                        req, 400, "bad_request",
+                        "balance_toman must not be negative")
+                wallet = bill_reseller_wallet(
+                    conn, reseller["id"], now)
+                current = int(wallet["balance_micro"] or 0) // MICRO
+                delta = target - current
+            else:
+                delta = int(data.get("amount_toman")
+                            or data.get("amount") or 0)
+                if delta == 0:
+                    return _rest_fail(
+                        req, 400, "bad_request",
+                        "amount_toman (signed) or balance_toman "
+                        "is required")
+            if delta > 0:
+                wallet, _c = credit_reseller_wallet(
+                    conn, reseller["id"], delta, kind="api_adjust",
+                    now=now, detail="api key %s" % identity["id"])
+            elif delta < 0:
+                wallet, _d = debit_reseller_wallet(
+                    conn, reseller["id"], -delta,
+                    kind="api_adjust", now=now,
+                    detail="api key %s" % identity["id"])
+            else:
+                wallet = get_reseller_wallet(conn, reseller["id"])
+    except ValueError as exc:
+        conn.rollback()
+        return _rest_fail(req, 400, "insufficient_balance",
+                          str(exc))
+    except (TypeError, ValueError):
+        conn.rollback()
+        return _rest_fail(req, 400, "bad_request",
+                          "amount must be a number (Toman)")
+    fresh = get_reseller(conn, reseller["id"])
+    obj = {"ok": True, "data": {
+        "wallet": _rest_wallet_json(conn, fresh, now),
+        "delta_toman": delta}}
+    _idem_store(conn, identity, req, rest, data, idem_key, 200,
+                obj, now)
+    conn.commit()
+    kick_webhook_delivery(app)
+    return json_respond(req, 200, obj)
+
+
+def _handle_rest_new(app, req, conn, version, rest, identity):
+    """New resources. Returns a response, or None to fall through
+    to the legacy handler (status/clients CRUD/policies/...)."""
+    method = req.method
+    now = app.now()
+    data = _rest_body(req)
+    limit, offset = _rest_pagination(req)
+
+    # ---- API keys (admin scope) ----
+    if rest == "api-keys":
+        if method == "GET":
+            rows = conn.execute(
+                "SELECT * FROM api_keys ORDER BY created_at"
+            ).fetchall()
+            return _rest_ok(req, 200, {
+                "api_keys": [api_key_json(r) for r in rows],
+                "scopes": list(API_SCOPES)})
+        if method == "POST":
+            scopes, error = normalize_api_scopes(
+                data.get("scopes"))
+            if error:
+                return _rest_fail(req, 400, "bad_request", error)
+            try:
+                rate = int(data["rate_limit_per_minute"]) \
+                    if data.get("rate_limit_per_minute") \
+                    is not None else None
+                expires = int(data["expires_at"]) \
+                    if data.get("expires_at") else None
+            except (TypeError, ValueError):
+                return _rest_fail(req, 400, "bad_request",
+                                  "numeric fields must be numbers")
+            if rate is not None and not 0 <= rate <= 100000:
+                return _rest_fail(req, 400, "bad_request",
+                                  "rate_limit_per_minute out of "
+                                  "range")
+            row, raw = create_api_key(
+                conn, data.get("name") or "", scopes,
+                rate_limit=rate, expires_at=expires, now=now)
+            conn.commit()
+            return _rest_ok(req, 201, {
+                "api_key": api_key_json(row), "key": raw,
+                "note": "shown once; store it now"})
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "GET or POST")
+    match = re.match(
+        r"^api-keys/([A-Za-z0-9-]+)(?:/(rotate|revoke))?$", rest)
+    if match:
+        key_id, action = match.group(1), match.group(2)
+        row = conn.execute("SELECT * FROM api_keys WHERE id=?",
+                           (key_id,)).fetchone()
+        if row is None:
+            return _rest_fail(req, 404, "not_found",
+                              "api key not found")
+        if action == "rotate" and method == "POST":
+            row, raw = rotate_api_key(conn, key_id, now=now)
+            conn.commit()
+            return _rest_ok(req, 200, {
+                "api_key": api_key_json(row), "key": raw,
+                "note": "shown once; the old key no longer works"})
+        if (action == "revoke" and method == "POST") or \
+                (not action and method == "DELETE"):
+            conn.execute(
+                "UPDATE api_keys SET enabled=0,revoked_at=?,"
+                "updated_at=? WHERE id=?", (now, now, key_id))
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM api_keys WHERE id=?",
+                (key_id,)).fetchone()
+            return _rest_ok(req, 200,
+                            {"api_key": api_key_json(row)})
+        if not action and method in ("PUT", "PATCH"):
+            updates = {}
+            if "name" in data:
+                updates["name"] = str(data.get("name") or "")[:80]
+            if "scopes" in data:
+                scopes, error = normalize_api_scopes(
+                    data.get("scopes"))
+                if error:
+                    return _rest_fail(req, 400, "bad_request",
+                                      error)
+                updates["scopes"] = json.dumps(scopes)
+            if "rate_limit_per_minute" in data:
+                try:
+                    rate = int(data["rate_limit_per_minute"])
+                except (TypeError, ValueError):
+                    return _rest_fail(req, 400, "bad_request",
+                                      "rate_limit_per_minute must "
+                                      "be a number")
+                if not 0 <= rate <= 100000:
+                    return _rest_fail(req, 400, "bad_request",
+                                      "rate_limit_per_minute out "
+                                      "of range")
+                updates["rate_limit_per_minute"] = rate
+            if "enabled" in data:
+                enabled = _rest_bool(data.get("enabled"))
+                if enabled is None:
+                    return _rest_fail(req, 400, "bad_request",
+                                      "enabled must be a boolean")
+                updates["enabled"] = 1 if enabled else 0
+                if enabled:
+                    updates["revoked_at"] = None
+            if "expires_at" in data:
+                try:
+                    updates["expires_at"] = \
+                        int(data["expires_at"]) \
+                        if data.get("expires_at") else None
+                except (TypeError, ValueError):
+                    return _rest_fail(req, 400, "bad_request",
+                                      "expires_at must be a number")
+            if not updates:
+                return _rest_fail(req, 400, "bad_request",
+                                  "no updatable field sent")
+            assignments = ",".join("%s=?" % k for k in updates)
+            conn.execute(
+                "UPDATE api_keys SET %s,updated_at=? WHERE id=?"
+                % assignments,
+                tuple(updates.values()) + (now, key_id))
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM api_keys WHERE id=?",
+                (key_id,)).fetchone()
+            return _rest_ok(req, 200,
+                            {"api_key": api_key_json(row)})
+        if not action and method == "GET":
+            return _rest_ok(req, 200,
+                            {"api_key": api_key_json(row)})
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "unsupported method for this resource")
+
+    # ---- client actions: renew / toggle / IPs ----
+    match = re.match(
+        r"^clients/([A-Za-z0-9-]+)/"
+        r"(renew|toggle|ips)(?:/(add|remove))?$", rest)
+    if match:
+        if method != "POST":
+            return _rest_fail(req, 405, "method_not_allowed",
+                              "POST only")
+        user = get_node_user(conn, match.group(1))
+        if user is None:
+            return _rest_fail(req, 404, "not_found",
+                              "client not found")
+        node = get_logical_node(conn, user["node_id"])
+        gateway_id = node["gateway_id"] if node else ""
+        action, sub = match.group(2), match.group(3)
+        if action == "renew":
+            try:
+                days = int(data.get("days")
+                           or data.get("expires_days") or 30)
+                months = int(data.get("months") or 0)
+            except (TypeError, ValueError):
+                return _rest_fail(req, 400, "bad_request",
+                                  "days/months must be numbers")
+            if days < 0 or months < 0 or (not days and not months):
+                return _rest_fail(req, 400, "bad_request",
+                                  "days or months must be positive")
+            settle_reseller_billing(conn, user["reseller_id"], now)
+            base = max(now, int(user["expires_at"] or now))
+            expires = add_duration(base, months, days)
+            conn.execute(
+                "UPDATE node_users SET expires_at=?,enabled=1,"
+                "updated_at=? WHERE id=?", (expires, now, user["id"]))
+            if gateway_id:
+                bump_gateway_config(conn, gateway_id, now)
+                log_node_event(conn, gateway_id, "user_extended",
+                               "api username=%s" % user["username"],
+                               req.ip, now, node_id=user["node_id"])
+            fresh = get_node_user(conn, user["id"])
+            emit_webhook_event(conn, "client.renewed", {
+                "client": _rest_client_json(conn, fresh, now)},
+                now=now)
+            conn.commit()
+            kick_webhook_delivery(app)
+            return _rest_ok(req, 200, {
+                "client": _rest_client_json(conn, fresh, now)})
+        if action == "toggle":
+            enabled = _rest_bool(data.get("enabled"))
+            if enabled is None:
+                enabled = not bool(user["enabled"])
+            settle_reseller_billing(conn, user["reseller_id"], now)
+            conn.execute(
+                "UPDATE node_users SET enabled=?,updated_at=? "
+                "WHERE id=?",
+                (1 if enabled else 0, now, user["id"]))
+            if gateway_id:
+                bump_gateway_config(conn, gateway_id, now)
+            conn.commit()
+            return _rest_ok(req, 200, {"client": _rest_client_json(
+                conn, get_node_user(conn, user["id"]), now)})
+        # ips add/remove
+        if sub not in ("add", "remove"):
+            return _rest_fail(req, 404, "not_found",
+                              "use clients/{id}/ips/add or /remove")
+        ips, ip_error = _rest_parse_ips(
+            data.get("ips") if data.get("ips") is not None
+            else data.get("ip") or data.get("registered_ips"))
+        if ip_error or not ips:
+            return _rest_fail(req, 400, "bad_request",
+                              ip_error or "ip is required")
+        current = parse_registered_ips(user["registered_ip"])
+        if sub == "add":
+            merged = current + [ip for ip in ips
+                                if ip not in current]
+            max_clients = int(user["max_clients"] or 0)
+            if len(merged) > 16 or (max_clients
+                                    and len(merged) > max_clients):
+                return _rest_fail(
+                    req, 400, "bad_request",
+                    "registered_ips exceed max_clients")
+            new_ips = merged
+        else:
+            new_ips = [ip for ip in current if ip not in ips]
+        conn.execute(
+            "UPDATE node_users SET registered_ip=?,updated_at=? "
+            "WHERE id=?", (",".join(new_ips), now, user["id"]))
+        if gateway_id:
+            bump_gateway_config(conn, gateway_id, now)
+            log_node_event(conn, gateway_id, "user_edited",
+                           "api ips username=%s" % user["username"],
+                           req.ip, now, node_id=user["node_id"])
         conn.commit()
-        return json_respond(req, 401, {
-            "status": "unauthorized",
-            "error": "Missing or invalid API key"})
+        return _rest_ok(req, 200, {"client": _rest_client_json(
+            conn, get_node_user(conn, user["id"]), now)})
+
+    # ---- nodes / gateways (read) ----
+    if rest in ("nodes", "gateways") and method == "GET":
+        if rest == "gateways":
+            rows = conn.execute(
+                "SELECT * FROM gateways ORDER BY created_at"
+            ).fetchall()
+            items = [_rest_gateway_json(conn, g, now) for g in rows]
+        else:
+            rows = conn.execute(
+                "SELECT * FROM nodes ORDER BY created_at").fetchall()
+            items = [_rest_node_json(conn, n, now) for n in rows]
+        return _rest_ok(req, 200, _rest_page(
+            req, items[offset:offset + limit], len(items)))
+    match = re.match(r"^(nodes|gateways)/([A-Za-z0-9-]+)$", rest)
+    if match and method == "GET":
+        if match.group(1) == "gateways":
+            gateway = get_gateway(conn, match.group(2))
+            if gateway is None:
+                return _rest_fail(req, 404, "not_found",
+                                  "gateway not found")
+            return _rest_ok(req, 200, {
+                "gateway": _rest_gateway_json(conn, gateway, now)})
+        node = get_logical_node(conn, match.group(2)) or \
+            conn.execute("SELECT * FROM nodes WHERE tenant_id=?",
+                         (match.group(2),)).fetchone()
+        if node is None:
+            return _rest_fail(req, 404, "not_found",
+                              "node not found")
+        return _rest_ok(req, 200,
+                        {"node": _rest_node_json(conn, node, now)})
+
+    # ---- plans / offers (read) ----
+    if rest in ("plans", "offers") and method == "GET":
+        owner = (req.query.get("owner") or "").strip()
+        sql = "SELECT * FROM sales_offers"
+        args = []
+        if owner:
+            sql += " WHERE owner=?"
+            args.append(owner)
+        rows = conn.execute(
+            sql + " ORDER BY owner,sort,price,created_at",
+            args).fetchall()
+        items = [_rest_plan_json(o) for o in rows]
+        return _rest_ok(req, 200, {
+            "plans": items[offset:offset + limit],
+            "total": len(items), "limit": limit,
+            "offset": offset,
+            "plan_definitions": get_plan_definitions(conn),
+            "payg_prices": payg_prices(conn)})
+
+    if rest in ("plans", "offers") and method == "POST":
+        import dns_sales
+        owner = str(data.get("owner") or "main").strip()
+        kind = str(data.get("kind") or "dns").strip()
+        if kind not in ("dns", "reseller"):
+            return _rest_fail(req, 400, "bad_request",
+                              "kind must be dns or reseller")
+        if owner != "main" and get_reseller(conn, owner) is None:
+            return _rest_fail(req, 404, "not_found",
+                              "owner reseller not found")
+        if kind == "reseller" and owner != "main":
+            return _rest_fail(req, 400, "bad_request",
+                              "reseller plans are main-owner only")
+        form = {k: ("" if v is None else
+                    "1" if v is True else
+                    "" if v is False else str(v))
+                for k, v in data.items()
+                if not isinstance(v, (list, dict))}
+        form["allowed_plans"] = data.get("allowed_plans") or ""
+        if data.get("traffic_cap_bytes") is not None and \
+                data.get("traffic_cap_gb") is None:
+            try:
+                form["traffic_cap_gb"] = str(
+                    int(data["traffic_cap_bytes"]) / 1024 ** 3)
+            except (TypeError, ValueError):
+                return _rest_fail(req, 400, "bad_request",
+                                  "traffic_cap_bytes must be a "
+                                  "number")
+        if "enabled" not in data:
+            form["enabled"] = "1"
+        values, error = dns_sales.parse_offer_form(
+            form, owner, kind, conn=conn)
+        if error:
+            return _rest_fail(req, 400, "bad_request",
+                              "invalid plan: %s" % error)
+        offer_id = dns_sales.save_offer(conn, values, now=now)
+        conn.commit()
+        offer = dns_sales.get_offer(conn, offer_id)
+        return _rest_ok(req, 201, {"plan": _rest_plan_json(offer)})
+    match = re.match(r"^(?:plans|offers)/([A-Za-z0-9-]+)$", rest)
+    if match and method in ("GET", "PUT", "PATCH", "DELETE"):
+        import dns_sales
+        offer = dns_sales.get_offer(conn, match.group(1))
+        if offer is None:
+            return _rest_fail(req, 404, "not_found",
+                              "plan not found")
+        if method == "GET":
+            return _rest_ok(req, 200,
+                            {"plan": _rest_plan_json(offer)})
+        if method == "DELETE":
+            conn.execute("DELETE FROM sales_offers WHERE id=?",
+                         (offer["id"],))
+            conn.commit()
+            return _rest_ok(req, 200, {"deleted": True,
+                                       "id": offer["id"]})
+        merged = _rest_plan_json(offer)
+        merged.update(data)
+        form = {k: ("" if v is None else
+                    "1" if v is True else
+                    "" if v is False else str(v))
+                for k, v in merged.items()
+                if not isinstance(v, (list, dict))}
+        form["allowed_plans"] = merged.get("allowed_plans") or ""
+        if data.get("traffic_cap_bytes") is not None:
+            try:
+                form["traffic_cap_gb"] = str(
+                    int(data["traffic_cap_bytes"]) / 1024 ** 3)
+            except (TypeError, ValueError):
+                return _rest_fail(req, 400, "bad_request",
+                                  "traffic_cap_bytes must be a "
+                                  "number")
+        elif merged.get("traffic_cap_bytes"):
+            form["traffic_cap_gb"] = str(
+                int(merged["traffic_cap_bytes"]) / 1024 ** 3)
+        values, error = dns_sales.parse_offer_form(
+            form, offer["owner"], offer["kind"], conn=conn)
+        if error:
+            return _rest_fail(req, 400, "bad_request",
+                              "invalid plan: %s" % error)
+        dns_sales.save_offer(conn, values, offer_id=offer["id"],
+                             now=now)
+        conn.commit()
+        return _rest_ok(req, 200, {"plan": _rest_plan_json(
+            dns_sales.get_offer(conn, offer["id"]))})
+
+
+    # ---- resellers ----
+    if rest == "resellers":
+        if method == "GET":
+            rows = conn.execute(
+                "SELECT * FROM resellers ORDER BY created_at"
+            ).fetchall()
+            items = [_rest_reseller_json(conn, r, now)
+                     for r in rows]
+            return _rest_ok(req, 200, _rest_page(
+                req, items[offset:offset + limit], len(items)))
+        if method == "POST":
+            values, error = _rest_reseller_values(
+                app, conn, data, existing=None, now=now)
+            if error:
+                return _rest_fail(req, 400, "bad_request", error)
+            try:
+                reseller_id = _save_reseller(app, conn, values)
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return _rest_fail(req, 409, "conflict",
+                                  "username already exists")
+            _apply_reseller_theme_fields(
+                conn, reseller_id, data, now)
+            fresh = get_reseller(conn, reseller_id)
+            conn.commit()
+            kick_webhook_delivery(app)
+            return _rest_ok(req, 201, {"reseller":
+                _rest_reseller_json(conn, fresh, now,
+                                    with_wallet=True)})
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "GET or POST")
+    match = re.match(
+        r"^resellers/([A-Za-z0-9-]+)"
+        r"(?:/(wallet)(?:/(charge|adjust))?)?$", rest)
+    if match:
+        reseller = get_reseller(conn, match.group(1))
+        if reseller is None:
+            return _rest_fail(req, 404, "not_found",
+                              "reseller not found")
+        if match.group(2) == "wallet":
+            if method == "GET" and not match.group(3):
+                wallet = _rest_wallet_json(conn, reseller, now)
+                conn.commit()
+                return _rest_ok(req, 200, {"wallet": wallet})
+            if method == "POST" and match.group(3):
+                return _rest_wallet_operation(
+                    app, req, conn, identity, rest, reseller,
+                    match.group(3), data, now)
+            return _rest_fail(req, 405, "method_not_allowed",
+                              "GET wallet, POST wallet/charge or "
+                              "wallet/adjust")
+        if method == "GET":
+            return _rest_ok(req, 200, {"reseller":
+                _rest_reseller_json(conn, reseller, now,
+                                    with_wallet=True)})
+        if method in ("PUT", "PATCH"):
+            values, error = _rest_reseller_values(
+                app, conn, data, existing=reseller, now=now)
+            if error:
+                return _rest_fail(req, 400, "bad_request", error)
+            try:
+                _save_reseller(app, conn, values, existing=reseller)
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return _rest_fail(req, 409, "conflict",
+                                  "username already exists")
+            error = _apply_reseller_theme_fields(
+                conn, reseller["id"], data, now)
+            if error:
+                conn.rollback()
+                return _rest_fail(req, 400, "bad_request", error)
+            if "enabled" in data:
+                enabled = _rest_bool(data.get("enabled"))
+                if enabled is None:
+                    conn.rollback()
+                    return _rest_fail(req, 400, "bad_request",
+                                      "enabled must be a boolean")
+                settle_reseller_billing(conn, reseller["id"], now)
+                conn.execute(
+                    "UPDATE resellers SET enabled=?,updated_at=? "
+                    "WHERE id=?",
+                    (1 if enabled else 0, now, reseller["id"]))
+                _bump_all_gateway_configs(conn, now)
+            conn.commit()
+            fresh = get_reseller(conn, reseller["id"])
+            return _rest_ok(req, 200, {"reseller":
+                _rest_reseller_json(conn, fresh, now,
+                                    with_wallet=True)})
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "GET or PUT/PATCH")
+
+    # ---- wallet aliases + buyer wallet ----
+    match = re.match(
+        r"^wallet/([A-Za-z0-9-]+)(?:/(charge|adjust))?$", rest)
+    if match:
+        reseller = get_reseller(conn, match.group(1))
+        if reseller is None:
+            return _rest_fail(req, 404, "not_found",
+                              "reseller not found")
+        if method == "GET" and not match.group(2):
+            wallet = _rest_wallet_json(conn, reseller, now)
+            conn.commit()
+            return _rest_ok(req, 200, {"wallet": wallet})
+        if method == "POST" and match.group(2):
+            return _rest_wallet_operation(
+                app, req, conn, identity, rest, reseller,
+                match.group(2), data, now)
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "GET, POST charge or adjust")
+    match = re.match(
+        r"^wallets/([A-Za-z0-9-]+)/([0-9]+)(?:/(adjust))?$", rest)
+    if match:
+        scope, telegram_id = match.group(1), match.group(2)
+        if scope != "main" and get_reseller(conn, scope) is None:
+            return _rest_fail(req, 404, "not_found",
+                              "scope not found")
+        import dns_sales
+        if method == "GET" and not match.group(3):
+            return _rest_ok(req, 200, {"wallet": {
+                "scope": scope, "telegram_user_id": telegram_id,
+                "balance_toman": dns_sales.wallet_balance(
+                    conn, scope, telegram_id)}})
+        if method == "POST" and match.group(3) == "adjust":
+            replay, idem_key = _idem_replay(
+                conn, identity, req, rest, data)
+            if replay is not None:
+                return replay
+            try:
+                amount = int(data.get("amount_toman")
+                             or data.get("amount") or 0)
+            except (TypeError, ValueError):
+                return _rest_fail(req, 400, "bad_request",
+                                  "amount must be a number")
+            if amount == 0:
+                return _rest_fail(req, 400, "bad_request",
+                                  "amount_toman (signed) required")
+            conn.execute(
+                "INSERT OR IGNORE INTO sales_bot_users(scope,"
+                "telegram_user_id,first_seen_at,updated_at) "
+                "VALUES(?,?,?,?)", (scope, telegram_id, now, now))
+            try:
+                balance = dns_sales.wallet_move(
+                    conn, scope, telegram_id, amount, "api_adjust",
+                    now=now)
+            except Exception as exc:
+                conn.rollback()
+                return _rest_fail(req, 400, "insufficient_balance",
+                                  str(exc))
+            obj = {"ok": True, "data": {"wallet": {
+                "scope": scope, "telegram_user_id": telegram_id,
+                "balance_toman": balance},
+                "delta_toman": amount}}
+            _idem_store(conn, identity, req, rest, data, idem_key,
+                        200, obj, now)
+            conn.commit()
+            kick_webhook_delivery(app)
+            return json_respond(req, 200, obj)
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "GET or POST adjust")
+
+    # ---- orders ----
+    if rest == "orders" and method == "GET":
+        sql = "SELECT * FROM sales_orders WHERE 1=1"
+        args = []
+        for field in ("owner", "status", "kind",
+                      "telegram_user_id"):
+            value = (req.query.get(field) or "").strip()
+            if value:
+                sql += " AND %s=?" % field
+                args.append(value)
+        rows = conn.execute(
+            sql + " ORDER BY created_at DESC", args).fetchall()
+        items = [_rest_order_json(o) for o in rows]
+        return _rest_ok(req, 200, _rest_page(
+            req, items[offset:offset + limit], len(items)))
+    match = re.match(
+        r"^orders/([A-Za-z0-9-]+)(?:/(approve|reject))?$", rest)
+    if match:
+        order = conn.execute(
+            "SELECT * FROM sales_orders WHERE id=?",
+            (match.group(1),)).fetchone()
+        if order is None:
+            return _rest_fail(req, 404, "not_found",
+                              "order not found")
+        if method == "GET" and not match.group(2):
+            return _rest_ok(req, 200,
+                            {"order": _rest_order_json(order)})
+        if method == "POST" and match.group(2):
+            import dns_sales
+            if match.group(2) == "approve":
+                try:
+                    approved, delivery = dns_sales.approve_order(
+                        app, conn, order["id"],
+                        "api:%s" % identity["id"], now=now)
+                except Exception as exc:
+                    conn.rollback()
+                    return _rest_fail(req, 400, "bad_request",
+                                      str(exc))
+                conn.commit()
+                kick_webhook_delivery(app)
+                return _rest_ok(req, 200, {
+                    "order": _rest_order_json(approved),
+                    "delivery_text": delivery})
+            reason = str(data.get("reason") or "other")
+            rejected = dns_sales.reject_order(
+                conn, order["id"], "api:%s" % identity["id"],
+                reason=reason, now=now)
+            conn.commit()
+            fresh = conn.execute(
+                "SELECT * FROM sales_orders WHERE id=?",
+                (order["id"],)).fetchone()
+            return _rest_ok(req, 200, {
+                "order": _rest_order_json(fresh),
+                "rejected": bool(rejected)})
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "GET, POST approve or reject")
+
+    # ---- tickets ----
+    if rest == "tickets" and method == "GET":
+        sql = "SELECT * FROM sales_tickets WHERE 1=1"
+        args = []
+        for field in ("scope", "status", "telegram_user_id",
+                      "department"):
+            value = (req.query.get(field) or "").strip()
+            if value:
+                sql += " AND %s=?" % field
+                args.append(value)
+        rows = conn.execute(
+            sql + " ORDER BY created_at DESC", args).fetchall()
+        items = [_rest_ticket_json(t) for t in rows]
+        return _rest_ok(req, 200, _rest_page(
+            req, items[offset:offset + limit], len(items)))
+    match = re.match(
+        r"^tickets/([A-Za-z0-9]+)(?:/(reply|close))?$", rest)
+    if match:
+        ticket = conn.execute(
+            "SELECT * FROM sales_tickets WHERE id=?",
+            (match.group(1),)).fetchone()
+        if ticket is None:
+            return _rest_fail(req, 404, "not_found",
+                              "ticket not found")
+        if method == "GET" and not match.group(2):
+            return _rest_ok(req, 200,
+                            {"ticket": _rest_ticket_json(ticket)})
+        if method == "POST" and match.group(2) == "close":
+            conn.execute(
+                "UPDATE sales_tickets SET status='answered',"
+                "answered_at=?,answered_by=? WHERE id=?",
+                (now, "api:%s" % identity["id"], ticket["id"]))
+            conn.commit()
+            fresh = conn.execute(
+                "SELECT * FROM sales_tickets WHERE id=?",
+                (ticket["id"],)).fetchone()
+            return _rest_ok(req, 200,
+                            {"ticket": _rest_ticket_json(fresh)})
+        if method == "POST" and match.group(2) == "reply":
+            text = str(data.get("text") or "").strip()[:3000]
+            if not text:
+                return _rest_fail(req, 400, "bad_request",
+                                  "text is required")
+            import dns_sales
+            settings = dns_sales.settings_for(
+                app, conn, ticket["scope"])
+            token = (settings or {}).get("token") or ""
+            if not token:
+                return _rest_fail(
+                    req, 503, "unavailable",
+                    "no bot token configured for this scope; "
+                    "the reply was not sent")
+            try:
+                send_telegram_text(
+                    token, ticket["telegram_user_id"],
+                    "💬 پاسخ پشتیبانی\n\n" + esc(text),
+                    transport=app.telegram_transport(),
+                    parse_mode="HTML")
+            except Exception:
+                return _rest_fail(req, 502, "delivery_failed",
+                                  "telegram delivery failed; "
+                                  "ticket left open")
+            conn.execute(
+                "UPDATE sales_tickets SET status='answered',"
+                "answered_at=?,answered_by=? WHERE id=?",
+                (now, "api:%s" % identity["id"], ticket["id"]))
+            fresh = conn.execute(
+                "SELECT * FROM sales_tickets WHERE id=?",
+                (ticket["id"],)).fetchone()
+            emit_webhook_event(conn, "ticket.replied", {
+                "ticket": _rest_ticket_json(fresh)}, now=now)
+            conn.commit()
+            kick_webhook_delivery(app)
+            return _rest_ok(req, 200,
+                            {"ticket": _rest_ticket_json(fresh)})
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "GET, POST reply or close")
+
+    # ---- webhooks ----
+    if rest == "webhooks":
+        if method == "GET":
+            rows = conn.execute(
+                "SELECT * FROM webhooks ORDER BY created_at"
+            ).fetchall()
+            return _rest_ok(req, 200, {
+                "webhooks": [webhook_json(conn, r) for r in rows],
+                "events": list(WEBHOOK_EVENTS)})
+        if method == "POST":
+            url = str(data.get("url") or "").strip()
+            ok, error = valid_webhook_url(url)
+            if not ok:
+                return _rest_fail(req, 400, "bad_request", error)
+            events, error = normalize_webhook_events(
+                data.get("events"))
+            if error:
+                return _rest_fail(req, 400, "bad_request", error)
+            secret = str(data.get("secret") or "").strip() or None
+            if secret and len(secret) < 16:
+                return _rest_fail(req, 400, "bad_request",
+                                  "secret must be at least 16 "
+                                  "characters")
+            enabled = _rest_bool(data.get("enabled"), True)
+            row, raw_secret = create_webhook(
+                app, conn, data.get("name") or "", url, events,
+                secret=secret, enabled=enabled, now=now)
+            conn.commit()
+            return _rest_ok(req, 201, {
+                "webhook": webhook_json(conn, row),
+                "secret": raw_secret,
+                "note": "shown once; store it now"})
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "GET or POST")
+    if rest == "webhooks/deliveries" and method == "GET":
+        sql = "SELECT * FROM webhook_deliveries WHERE 1=1"
+        args = []
+        for field in ("webhook_id", "event", "status"):
+            value = (req.query.get(field) or "").strip()
+            if value:
+                sql += " AND %s=?" % field
+                args.append(value)
+        rows = conn.execute(
+            sql + " ORDER BY created_at DESC,rowid DESC",
+            args).fetchall()
+        items = [_rest_delivery_json(r) for r in rows]
+        return _rest_ok(req, 200, _rest_page(
+            req, items[offset:offset + limit], len(items)))
+    match = re.match(
+        r"^webhooks/([A-Za-z0-9-]+)"
+        r"(?:/(test|deliveries|rotate-secret))?$", rest)
+    if match:
+        hook = conn.execute("SELECT * FROM webhooks WHERE id=?",
+                            (match.group(1),)).fetchone()
+        if hook is None:
+            return _rest_fail(req, 404, "not_found",
+                              "webhook not found")
+        action = match.group(2)
+        if method == "GET" and not action:
+            return _rest_ok(req, 200,
+                            {"webhook": webhook_json(conn, hook)})
+        if method == "GET" and action == "deliveries":
+            rows = conn.execute(
+                "SELECT * FROM webhook_deliveries "
+                "WHERE webhook_id=? ORDER BY created_at DESC,"
+                "rowid DESC", (hook["id"],)).fetchall()
+            items = [_rest_delivery_json(r) for r in rows]
+            return _rest_ok(req, 200, _rest_page(
+                req, items[offset:offset + limit], len(items)))
+        if method == "POST" and action == "test":
+            payload = {"id": str(uuid.uuid4()), "event": "ping",
+                       "created_at": now,
+                       "data": {"message": "ping from RMD PANEL",
+                                "webhook_id": hook["id"]}}
+            conn.execute(
+                "INSERT INTO webhook_deliveries(id,webhook_id,"
+                "event,payload_json,status,attempts,"
+                "next_attempt_at,created_at,updated_at) "
+                "VALUES(?,?,'ping',?,'pending',0,?,?,?)",
+                (payload["id"], hook["id"],
+                 json.dumps(payload, ensure_ascii=False),
+                 now, now, now))
+            conn.commit()
+            kick_webhook_delivery(app)
+            row = conn.execute(
+                "SELECT * FROM webhook_deliveries WHERE id=?",
+                (payload["id"],)).fetchone()
+            return _rest_ok(req, 202,
+                            {"delivery": _rest_delivery_json(row)})
+        if method == "POST" and action == "rotate-secret":
+            raw_secret = "whsec_" + secrets.token_urlsafe(32)
+            conn.execute(
+                "UPDATE webhooks SET secret_enc=?,updated_at=? "
+                "WHERE id=?",
+                (encrypt_secret(app, raw_secret), now, hook["id"]))
+            conn.commit()
+            hook = conn.execute(
+                "SELECT * FROM webhooks WHERE id=?",
+                (hook["id"],)).fetchone()
+            return _rest_ok(req, 200, {
+                "webhook": webhook_json(conn, hook),
+                "secret": raw_secret,
+                "note": "shown once; store it now"})
+        if method in ("PUT", "PATCH") and not action:
+            updates = {}
+            if "name" in data:
+                updates["name"] = str(data.get("name") or "")[:80]
+            if "url" in data:
+                url = str(data.get("url") or "").strip()
+                ok, error = valid_webhook_url(url)
+                if not ok:
+                    return _rest_fail(req, 400, "bad_request",
+                                      error)
+                updates["url"] = url
+            if "events" in data:
+                events, error = normalize_webhook_events(
+                    data.get("events"))
+                if error:
+                    return _rest_fail(req, 400, "bad_request",
+                                      error)
+                updates["events"] = json.dumps(events)
+            if "enabled" in data:
+                enabled = _rest_bool(data.get("enabled"))
+                if enabled is None:
+                    return _rest_fail(req, 400, "bad_request",
+                                      "enabled must be a boolean")
+                updates["enabled"] = 1 if enabled else 0
+            if "secret" in data:
+                secret = str(data.get("secret") or "").strip()
+                if len(secret) < 16:
+                    return _rest_fail(req, 400, "bad_request",
+                                      "secret must be at least 16 "
+                                      "characters")
+                updates["secret_enc"] = encrypt_secret(app, secret)
+            if not updates:
+                return _rest_fail(req, 400, "bad_request",
+                                  "no updatable field sent")
+            assignments = ",".join("%s=?" % k for k in updates)
+            conn.execute(
+                "UPDATE webhooks SET %s,updated_at=? WHERE id=?"
+                % assignments,
+                tuple(updates.values()) + (now, hook["id"]))
+            conn.commit()
+            hook = conn.execute(
+                "SELECT * FROM webhooks WHERE id=?",
+                (hook["id"],)).fetchone()
+            return _rest_ok(req, 200,
+                            {"webhook": webhook_json(conn, hook)})
+        if method == "DELETE" and not action:
+            conn.execute(
+                "DELETE FROM webhook_deliveries WHERE webhook_id=?",
+                (hook["id"],))
+            conn.execute("DELETE FROM webhooks WHERE id=?",
+                         (hook["id"],))
+            conn.commit()
+            return _rest_ok(req, 200, {"deleted": True,
+                                       "id": hook["id"]})
+        return _rest_fail(req, 405, "method_not_allowed",
+                          "unsupported method for this resource")
+    return None
+
+
+def _rest_reseller_values(app, conn, data, existing, now):
+    """Validate reseller create/update payload -> _save_reseller
+    values dict, or (None, error). Partial update merges."""
+    def pick(field, fallback):
+        return data[field] if field in data else fallback
+    username = str(pick(
+        "username",
+        existing["username"] if existing else "") or ""
+    ).strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9_.-]{0,63}$", username):
+        return None, "username is not valid"
+    password = str(data.get("password") or "")
+    if existing is None and len(password) < 8:
+        return None, "password must be at least 8 characters"
+    if password and len(password) < 8:
+        return None, "password must be at least 8 characters"
+    try:
+        max_users = int(pick(
+            "max_users",
+            existing["max_users"] if existing else 0) or 0)
+        if data.get("traffic_cap_bytes") is not None:
+            cap_bytes = int(data["traffic_cap_bytes"])
+        elif data.get("traffic_cap_gb") is not None:
+            cap_bytes = int(float(data["traffic_cap_gb"])
+                            * 1024 ** 3)
+        else:
+            cap_bytes = int(existing["traffic_cap_bytes"] or 0) \
+                if existing else 0
+        if "expires_at" in data:
+            expires_at = int(data["expires_at"]) \
+                if data.get("expires_at") else None
+        elif data.get("expires_days") is not None:
+            expires_at = now + int(data["expires_days"]) * 86400
+        else:
+            expires_at = existing["expires_at"] if existing else None
+    except (TypeError, ValueError):
+        return None, "numeric fields must be numbers"
+    if max_users < 0 or max_users > 1000000 or cap_bytes < 0:
+        return None, "caps out of range"
+    if "allowed_plans" in data:
+        allowed = normalize_allowed_plans(
+            data.get("allowed_plans"), allow_empty=True)
+    elif existing:
+        allowed = reseller_allowed_plans(existing)
+    else:
+        allowed = list(PLANS)
+    node_mode = str(pick(
+        "node_mode",
+        reseller_node_mode(existing) if existing else "master")
+        or "master").strip()
+    if node_mode not in ("master", "own"):
+        return None, "node_mode must be master or own"
+    master_ids = {n["id"] for n in master_node_rows(conn)}
+    if "node_ids" in data:
+        raw_ids = data.get("node_ids") or []
+        if not isinstance(raw_ids, list):
+            return None, "node_ids must be a list"
+        node_ids = [str(n) for n in raw_ids if str(n) in master_ids]
+        if len(node_ids) != len(raw_ids):
+            return None, "node_ids contains an unknown master node"
+    elif existing:
+        node_ids = reseller_allowed_node_ids(conn, existing["id"])
+    else:
+        node_ids = []
+    bot_username = str(pick(
+        "bot_username",
+        existing["bot_username"] if existing else "") or "").strip()
+    if bot_username and not re.match(r"^@?[A-Za-z0-9_]{3,64}$",
+                                     bot_username):
+        return None, "bot_username is not valid"
+    if bot_username and not bot_username.startswith("@"):
+        bot_username = "@" + bot_username
+    sub_locked = existing["sub_locked"] if existing else 0
+    if "sub_locked" in data:
+        locked = _rest_bool(data.get("sub_locked"))
+        if locked is None:
+            return None, "sub_locked must be a boolean"
+        sub_locked = 1 if locked else 0
+    return {
+        "username": username, "password": password,
+        "name": str(pick("name",
+                         existing["name"] if existing else "")
+                    or "")[:80],
+        "brand_name": str(pick(
+            "brand_name",
+            existing["brand_name"] if existing else "") or "")[:80],
+        "max_users": max_users, "traffic_cap_bytes": cap_bytes,
+        "expires_at": expires_at, "allowed_plans": allowed,
+        "node_ids": node_ids, "node_mode": node_mode,
+        "bot_username": bot_username, "sub_locked": sub_locked,
+        "bot_token": str(data.get("bot_token") or "").strip(),
+    }, ""
+
+
+def _apply_reseller_theme_fields(conn, reseller_id, data, now):
+    """assigned_theme_id / allowed_theme_ids from an API payload.
+    Returns error string or ''. Caller commits/rolls back."""
+    if "assigned_theme_id" not in data \
+            and "allowed_theme_ids" not in data:
+        return ""
+    reseller = get_reseller(conn, reseller_id)
+    updates = {}
+    if "assigned_theme_id" in data:
+        theme_id = str(data.get("assigned_theme_id") or "").strip()
+        if not theme_id_valid_for_reseller(conn, reseller, theme_id):
+            return "assigned_theme_id is not a valid theme for " \
+                   "this reseller"
+        updates["assigned_theme_id"] = theme_id
+    if "allowed_theme_ids" in data:
+        raw = data.get("allowed_theme_ids") or []
+        if not isinstance(raw, list):
+            return "allowed_theme_ids must be a list"
+        allowed = [str(v).strip() for v in raw if str(v).strip()]
+        for theme_id in allowed:
+            if not theme_id_valid_for_reseller(
+                    conn, reseller, theme_id):
+                return "allowed_theme_ids contains an invalid " \
+                       "theme for this reseller"
+        updates["allowed_theme_ids"] = json.dumps(allowed)
+    assignments = ",".join("%s=?" % k for k in updates)
+    conn.execute(
+        "UPDATE resellers SET %s,updated_at=? WHERE id=?"
+        % assignments, tuple(updates.values()) + (now, reseller_id))
+    return ""
+
+
+
+def _handle_rest_api_legacy(app, req, conn, version, rest):
+    """Legacy Bearer-key endpoints (original response shapes).
+    Auth/scope/rate-limit already done by handle_rest_api."""
     now = app.now()
     method = req.method
     if rest == "docs" and method == "GET":
@@ -18730,11 +21315,32 @@ def handle_rest_api(app, req, conn, version, rest):
             "key": key, "enabled": enabled,
             "plan_definitions": definitions})
     if rest == "clients" and method == "GET":
+        sql = "SELECT * FROM node_users WHERE 1=1"
+        args = []
+        for field in ("reseller_id", "node_id", "username",
+                      "telegram_user_id"):
+            value = (req.query.get(field) or "").strip()
+            if value:
+                sql += " AND %s=?" % field
+                args.append(value)
+        search = (req.query.get("search") or "").strip()
+        if search:
+            sql += " AND (username LIKE ? OR customer LIKE ?)"
+            args += ["%" + search + "%"] * 2
         users = conn.execute(
-            "SELECT * FROM node_users ORDER BY created_at").fetchall()
+            sql + " ORDER BY created_at", args).fetchall()
+        status_filter = (req.query.get("status") or "").strip()
+        if status_filter:
+            users = [u for u in users
+                     if user_status_key(u, now) == status_filter]
+        total = len(users)
+        limit, offset = _rest_pagination(req)
+        if "limit" in req.query or "offset" in req.query:
+            users = users[offset:offset + limit]
         return json_respond(req, 200, {
             "clients": [_rest_client_json(conn, u, now)
-                        for u in users]})
+                        for u in users],
+            "total": total})
     if rest == "clients" and method == "POST":
         data = req.json_body if isinstance(req.json_body, dict) \
             else dict(req.form)
@@ -18767,7 +21373,20 @@ def handle_rest_api(app, req, conn, version, rest):
                 return json_respond(req, 400, {
                     "status": "bad_request",
                     "error": "gateway has no logical node"})
-        else:
+        reseller = None
+        reseller_ref = str(data.get("reseller_id") or "").strip()
+        if reseller_ref:
+            reseller = get_reseller(conn, reseller_ref)
+            if reseller is None:
+                return json_respond(req, 404, {
+                    "status": "not_found",
+                    "error": "reseller not found"})
+        if node is None and reseller is not None:
+            allowed_ids = reseller_allowed_node_ids(
+                conn, reseller["id"])
+            if allowed_ids:
+                node = get_logical_node(conn, allowed_ids[0])
+        if node is None and not node_ref and not gateway_ref:
             default_id = get_setting(
                 conn, "dns_sales_default_node_id", "")
             if default_id:
@@ -18783,10 +21402,13 @@ def handle_rest_api(app, req, conn, version, rest):
                     "status": "bad_request",
                     "error": "no master node exists yet"})
         gateway = get_gateway(conn, node["gateway_id"])
-        if gateway is not None and gateway["owner_reseller_id"]:
+        if gateway is not None and gateway["owner_reseller_id"] \
+                and (reseller is None or
+                     gateway["owner_reseller_id"] != reseller["id"]):
             return json_respond(req, 403, {
                 "status": "forbidden",
-                "error": "reseller-owned node; use the reseller panel"})
+                "error": "reseller-owned node; pass that "
+                         "reseller_id"})
         customer = str(data.get("customer") or "").strip()[:80]
         note = str(data.get("note") or "").strip()
         if len(note) > 500:
@@ -18844,6 +21466,16 @@ def handle_rest_api(app, req, conn, version, rest):
         download_enabled = _rest_bool(
             data.get("download_enabled"), True)
         enabled_flag = _rest_bool(data.get("enabled"), True)
+        if reseller is not None:
+            check_values = {
+                "plan": "gaming", "max_clients": max_clients,
+                "traffic_cap_bytes": cap_bytes,
+                "expires_at": expires_at}
+            error = _reseller_check_user_values(
+                app, conn, reseller, node["id"], check_values)
+            if error:
+                return _rest_error(req, 400, "bad_request", error)
+            expires_at = check_values["expires_at"]
         new_id = str(uuid.uuid4())
         try:
             conn.execute(
@@ -18851,24 +21483,34 @@ def handle_rest_api(app, req, conn, version, rest):
                 "plan,registered_ip,traffic_cap_bytes,max_clients,"
                 "expires_at,enabled,download_enabled,"
                 "custom_policies,note,traffic_reset_cycle,"
+                "reseller_id,telegram_user_id,source,"
                 "created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (new_id, node["id"], customer, username, "gaming",
                  ",".join(ips), cap_bytes, max_clients, expires_at,
                  1 if enabled_flag else 0,
                  1 if download_enabled else 0, custom_policies,
-                 note, cycle, now, now))
+                 note, cycle,
+                 reseller["id"] if reseller else "",
+                 str(data.get("telegram_user_id") or "")[:32],
+                 "api", now, now))
         except sqlite3.IntegrityError:
             conn.rollback()
             return json_respond(req, 409, {
                 "status": "conflict",
                 "error": "username already exists on this node"})
+        if reseller is not None:
+            track_reseller_user_billing(
+                conn, new_id, reseller["id"], now)
         bump_gateway_config(conn, node["gateway_id"], now)
         log_node_event(conn, node["gateway_id"], "user_assigned",
                        "api username=%s" % username, req.ip, now,
                        node_id=node["id"])
-        conn.commit()
         user = get_node_user(conn, new_id)
+        emit_webhook_event(conn, "client.created", {
+            "client": _rest_client_json(conn, user, now)}, now=now)
+        conn.commit()
+        kick_webhook_delivery(app)
         return json_respond(req, 201, {
             "client": _rest_client_json(conn, user, now)})
     action_match = re.match(
@@ -18931,6 +21573,7 @@ def handle_rest_api(app, req, conn, version, rest):
         node = get_logical_node(conn, user["node_id"])
         gateway_id = node["gateway_id"] if node else ""
         if method == "DELETE":
+            snapshot = _rest_client_json(conn, user, now)
             end_reseller_user_billing(conn, user["id"], now)
             conn.execute("DELETE FROM node_users WHERE id=?",
                          (user["id"],))
@@ -18939,7 +21582,10 @@ def handle_rest_api(app, req, conn, version, rest):
                 log_node_event(conn, gateway_id, "user_deleted",
                                "api username=%s" % user["username"],
                                req.ip, now, node_id=user["node_id"])
+            emit_webhook_event(conn, "client.deleted",
+                               {"client": snapshot}, now=now)
             conn.commit()
+            kick_webhook_delivery(app)
             return json_respond(req, 200, {
                 "deleted": True, "id": user["id"]})
         # PUT/PATCH: partial update, only sent fields change.
@@ -19061,7 +21707,13 @@ def handle_rest_api(app, req, conn, version, rest):
                            "api username=%s" % updates.get(
                                "username", user["username"]),
                            req.ip, now, node_id=user["node_id"])
+        if data.get("days_to_add") is not None:
+            emit_webhook_event(conn, "client.renewed", {
+                "client": _rest_client_json(
+                    conn, get_node_user(conn, user["id"]), now)},
+                now=now)
         conn.commit()
+        kick_webhook_delivery(app)
         return json_respond(req, 200, {
             "client": _rest_client_json(
                 conn, get_node_user(conn, user["id"]), now)})
@@ -19073,7 +21725,80 @@ def handle_rest_api(app, req, conn, version, rest):
     return json_respond(req, 404, {"status": "not_found"})
 
 
-def dispatch(app, req):
+def handle_rest_api(app, req, conn, version, rest):
+    """Bearer-key REST API on the admin domain (/api/v1|v2/*).
+
+    Auth: legacy master key (admin) or a scoped api_keys row.
+    Every response carries X-RateLimit-* headers; exceeding the
+    per-key limit answers 429 with Retry-After. Scope failures
+    answer 403 in the new envelope. Legacy endpoints keep their
+    original body shapes."""
+    if app.recent_failures(conn, "rest_api", req.ip, API_WINDOW) \
+            >= API_MAX_FAILURES:
+        return json_respond(req, 429, {
+            "ok": False,
+            "error": {"code": "rate_limited",
+                      "message": "too many failed attempts"},
+            "status": "rate_limited"})
+    auth = (req.authorization or "").strip()
+    parts = auth.split(None, 1)
+    supplied = parts[1].strip() if len(parts) == 2 \
+        and parts[0].lower() == "bearer" else ""
+    now = app.now()
+    identity = authenticate_api_key(conn, supplied, now)
+    if identity is None:
+        app.record_attempt(conn, "rest_api", req.ip, False)
+        conn.commit()
+        return json_respond(req, 401, {
+            "ok": False,
+            "error": {"code": "unauthorized",
+                      "message": "Missing or invalid API key"},
+            "status": "unauthorized"})
+    allowed, limit, remaining, reset_at = api_rate_limit_check(
+        conn, identity, now)
+    rate_headers = [
+        ("X-RateLimit-Limit", str(limit)),
+        ("X-RateLimit-Remaining", str(remaining)),
+        ("X-RateLimit-Reset", str(reset_at)),
+    ]
+    if not allowed:
+        body = json.dumps({
+            "ok": False,
+            "error": {"code": "rate_limited",
+                      "message": "rate limit exceeded"},
+            "status": "rate_limited"},
+            ensure_ascii=False).encode("utf-8")
+        return respond(
+            req, 429, body, "application/json; charset=utf-8",
+            extra_headers=rate_headers + [
+                ("Retry-After", str(max(1, reset_at - now)))])
+    required = _rest_required_scope(req.method, rest)
+    if not api_scope_ok(identity, required):
+        body = json.dumps({
+            "ok": False,
+            "error": {"code": "forbidden",
+                      "message": "this API key lacks scope %s"
+                      % required}},
+            ensure_ascii=False).encode("utf-8")
+        return respond(
+            req, 403, body, "application/json; charset=utf-8",
+            extra_headers=rate_headers)
+    if not identity.get("master"):
+        conn.execute(
+            "UPDATE api_keys SET last_used_at=? WHERE id=?",
+            (now, identity["id"]))
+        conn.commit()
+    response = _handle_rest_new(
+        app, req, conn, version, rest, identity)
+    if response is None:
+        response = _handle_rest_api_legacy(
+            app, req, conn, version, rest)
+    status_line, headers, body = response
+    headers = list(headers) + rate_headers
+    return status_line, headers, body
+
+
+def _dispatch_inner(app, req):
     conn = app.db()
     try:
         req.neon = get_neon_color(conn)
@@ -19439,6 +22164,13 @@ def dispatch(app, req):
                         return _reseller_user_error(
                             req, reseller, "Theme not found.",
                             status=404)
+                    if not reseller_theme_allowed(
+                            reseller,
+                            "builtin:" + match.group(1)):
+                        return _reseller_user_error(
+                            req, reseller,
+                            "This theme is not in the allowed "
+                            "list set by the admin.")
                     conn.execute(
                         "UPDATE resellers SET active_theme_id=? "
                         "WHERE id=?",
@@ -19614,15 +22346,42 @@ def dispatch(app, req):
                 target = get_reseller(
                     conn, (req.form.get("reseller_id") or "").strip())
                 theme_id = (req.form.get("theme_id") or "").strip()
-                if target is None or (theme_id and not (
-                        theme_id.startswith("builtin:")
-                        and builtin_theme(theme_id.split(":", 1)[1]))):
+                allowed_ids = [v.strip() for v in
+                               (req.form_multi.get(
+                                   "allowed_theme_ids") or [])
+                               if v.strip()]
+                if target is None or not theme_id_valid_for_reseller(
+                        conn, target, theme_id) or any(
+                        not theme_id_valid_for_reseller(
+                            conn, target, item)
+                        for item in allowed_ids):
                     return _nodes_error(req, "Invalid assignment.")
-                conn.execute(
-                    "UPDATE resellers SET active_theme_id=?,"
-                    "sub_locked=? WHERE id=?",
-                    (theme_id, 1 if req.form.get("lock") else
-                     target["sub_locked"], target["id"]))
+                # The assigned theme applies on the reseller's
+                # subscription pages while set; the reseller's
+                # own active_theme_id is preserved underneath.
+                # Legacy form posts without the allowlist field
+                # keep the previous allowlist untouched.
+                _lock_value = (
+                    1 if req.form.get("lock") else 0) if \
+                    req.form.get("lock_present") else (
+                        1 if req.form.get("lock") else
+                        target["sub_locked"])
+                if "allowed_theme_ids" in req.form_multi or \
+                        req.form.get("allowed_present"):
+                    conn.execute(
+                        "UPDATE resellers SET assigned_theme_id=?,"
+                        "allowed_theme_ids=?,sub_locked=?,"
+                        "updated_at=? WHERE id=?",
+                        (theme_id, json.dumps(allowed_ids),
+                         1 if req.form.get("lock") else
+                         target["sub_locked"], app.now(),
+                         target["id"]))
+                else:
+                    conn.execute(
+                        "UPDATE resellers SET assigned_theme_id=?,"
+                        "sub_locked=?,updated_at=? WHERE id=?",
+                        (theme_id, _lock_value, app.now(),
+                         target["id"]))
                 conn.commit()
                 return redirect(req, "/admin/themes?tab=builtin")
             match = re.match(
@@ -19715,9 +22474,9 @@ def dispatch(app, req):
                 return handle_advanced_action(
                     app, req, conn, "guide", match.group(1))
             match = re.match(
-                r"^/admin/advanced/(admins|api-key-regen|"
-                r"unlock-lockout|security|branding|portal|rules|"
-                r"cache-clear)$", path)
+                r"^/admin/advanced/(admins|api-key-regen|api-keys|"
+                r"webhooks|unlock-lockout|security|branding|portal|"
+                r"rules|cache-clear)$", path)
             if match and method == "POST":
                 return handle_advanced_action(
                     app, req, conn, match.group(1))
@@ -19737,6 +22496,29 @@ def dispatch(app, req):
             "err", "صفحه پیدا نشد.")))
     finally:
         conn.close()
+
+
+def dispatch(app, req):
+    response = _dispatch_inner(app, req)
+    # Drain due webhook deliveries produced by this request (bot
+    # orders/tickets, wallet charges, ...) on a daemon thread;
+    # the response above is already complete and never waits.
+    if req.method == "GET":
+        return response
+    try:
+        conn = app.db()
+        try:
+            due = conn.execute(
+                "SELECT 1 FROM webhook_deliveries WHERE "
+                "status='pending' AND next_attempt_at<=? LIMIT 1",
+                (app.now(),)).fetchone()
+        finally:
+            conn.close()
+        if due:
+            kick_webhook_delivery(app)
+    except Exception:
+        pass
+    return response
 
 
 def create_app(overrides=None):

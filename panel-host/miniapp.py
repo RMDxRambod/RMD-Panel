@@ -1030,7 +1030,16 @@ class MiniApp:
                 (ticket_id, self.scope, str(uid),
                  user["username"], text[:3000], self.app.now(),
                  department))
+            master.emit_webhook_event(conn, "ticket.created", {
+                "ticket": {"id": ticket_id, "scope": self.scope,
+                           "telegram_user_id": str(uid),
+                           "username": user["username"],
+                           "text": text[:3000],
+                           "department": department,
+                           "status": "open"}},
+                now=self.app.now())
             conn.commit()
+            master.kick_webhook_delivery(self.app)
             result = {"message": "🎫 تیکت شما ثبت شد؛ پاسخ در ربات "
                                  "می‌آید."}
             head = "🎫 تیکت پشتیبانی [%s] از %s (<code>%s</code>)" % (

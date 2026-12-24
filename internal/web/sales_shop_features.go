@@ -541,6 +541,7 @@ func (rt *salesBotRuntime) showEducationItem(chatID int64, lang string, idx int)
 // report-group copy. Runs once per approval (settle is idempotent
 // via the approved status check in settlePaidOrder).
 func (rt *salesBotRuntime) afterOrderApproved(order *salesBotOrder) {
+	rt.ws.emitPublicEvent("order.paid", orderView(order))
 	shop := rt.shop()
 	if shop.CardCashbackPercent > 0 && (order.PayMethod == "card" || order.PayMethod == "wallet_card") && order.Price > 0 {
 		back := order.Price * int64(shop.CardCashbackPercent) / 100

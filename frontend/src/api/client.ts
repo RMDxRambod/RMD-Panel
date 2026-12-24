@@ -60,7 +60,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     let msg = res.statusText
     try {
       const body = await res.json()
-      if (body?.error) msg = String(body.error)
+      if (body?.error) msg = typeof body.error === 'string' ? body.error : String(body.error.message ?? body.error.code ?? msg)
     } catch {
       /* non-JSON error body */
     }

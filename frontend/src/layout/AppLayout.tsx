@@ -41,8 +41,9 @@ const { Sider, Header, Content } = Layout
 // Sidebar exactly like the host panel: brand block, Main menu >
 // Dashboard, Management > Nodes/Users/Resellers, Configuration >
 // Settings accordion, Subscription themes accordion, and last the
-// Bot web panel accordion with its three groups and 27 real pages.
-// Policies/logs/API/guide live inside Settings > Advanced.
+// Bot web panel accordion with its three groups. The public API
+// page (scoped keys, webhooks, docs) sits in Configuration too;
+// policies/logs/guide live inside Settings > Advanced.
 const SETTINGS_TABS = [
   { tab: 'general', icon: <GlobalOutlined />, label: 'settings.tabs.general' },
   { tab: 'bot', icon: <RobotOutlined />, label: 'settings.tabs.bot' },
@@ -96,7 +97,9 @@ export default function AppLayout() {
   const isAdmin = !me || me.role === 'admin'
   const rawTab = new URLSearchParams(search).get('tab') ?? 'general'
   const settingsTab = SETTINGS_TABS.some((s) => s.tab === rawTab) ? rawTab : (LEGACY_TAB[rawTab] ?? 'general')
-  const selected = pathname.startsWith('/clients')
+  const selected = pathname.startsWith('/api')
+    ? '/api'
+    : pathname.startsWith('/clients')
     ? '/clients'
     : pathname.startsWith('/servers')
       ? '/servers'
@@ -130,6 +133,11 @@ export default function AppLayout() {
             { key: '/themes?tab=builtin', icon: <BgColorsOutlined />, label: t('nav.themeTemplates') },
             { key: '/themes?tab=import', icon: <ImportOutlined />, label: t('nav.themeImport') },
           ],
+        },
+        {
+          key: '/api',
+          icon: <ApiOutlined />,
+          label: t('nav.api'),
         },
         {
           key: 'sales',

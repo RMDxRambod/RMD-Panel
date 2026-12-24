@@ -29,6 +29,9 @@ type salesGatewayView struct {
 	Enabled    bool                    `json:"enabled"`
 	Configured bool                    `json:"configured"`
 	WebhookURL string                  `json:"webhook_url,omitempty"`
+	// PanelWebhook: seller registers WebhookURL in the gateway's own
+	// panel; otherwise it is the per-order callback base.
+	PanelWebhook bool `json:"panel_webhook,omitempty"`
 	Fields     []salesGatewayFieldView `json:"fields"`
 }
 
@@ -55,10 +58,13 @@ func (ws *WebServer) salesPanelView() map[string]any {
 			gv.Enabled = cfg.Enabled
 			gv.Configured = cfg.configured(def)
 		}
-		if salesPanelWebhookGateways[def.ID] {
-			if origin := ws.salesPublicOrigin(); origin != "" {
-				gv.WebhookURL = origin + salesBotWebhookPath + "?pay=callback&gw=" + def.ID
-			}
+		// Every gateway shows its callback/webhook address in the web
+		// panel (all 15, not only panel-webhook ones): panel-webhook
+		// gateways need it registered in their own panel, the rest
+		// receive it per-order as the return/callback URL.
+		gv.PanelWebhook = salesPanelWebhookGateways[def.ID]
+		if origin := ws.salesPublicOrigin(); origin != "" {
+			gv.WebhookURL = origin + salesBotWebhookPath + "?pay=callback&gw=" + def.ID
 		}
 		for _, f := range def.Fields {
 			fv := salesGatewayFieldView{Name: f.Name, LabelFA: f.Label, LabelEN: f.LabelE, Secret: f.Secret}
@@ -607,6 +613,7 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		t.Status = "answered"
 		t.UpdatedAt = rt.now
 		save()
+		ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
 		lang := rt.langOf(t.TelegramUserID)
 		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf("🎫 <b>%s #%d</b>\n\n%s",
 			shopText(lang, "پاسخ پشتیبانی", "Support reply"), t.ID, sbEsc(strings.TrimSpace(in.Text))),

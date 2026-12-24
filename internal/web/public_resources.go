@@ -1,0 +1,694 @@
+package web
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/publicapi"
+	"whiteprivatedns/internal/service"
+)
+
+// Public-API resources (1.0.36): nodes, resellers (+PAYG wallet
+// charge), bot-user wallet, orders, tickets, plans, API keys and
+// webhooks. Every handler answers the {ok,data} envelope; money
+// operations honour Idempotency-Key.
+
+func methodNotAllowed(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	pubErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+}
+
+// --- nodes ------------------------------------------------------------------
+
+func (ws *WebServer) nodeView(n database.LogicalNode, gw *database.Gateway, now int64) map[string]any {
+	online := gw != nil && gw.Enabled && gw.ApprovalStatus == database.GatewayApproved &&
+		gw.LastHeartbeatAt > 0 && now-gw.LastHeartbeatAt <= nodeOnlineWindowSeconds
+	v := map[string]any{
+		"id": n.ID, "name": n.Name, "tenant_id": n.TenantID, "enabled": n.Enabled,
+		"plan": n.Plan, "gateway_id": n.GatewayID, "online": online,
+		"status":  map[bool]string{true: "online", false: "offline"}[online],
+		"clients": n.LastClientCount, "usage_bytes": n.UsageBytes,
+		"sni_domains": n.SNIDomains, "created_at": n.CreatedAt, "updated_at": n.UpdatedAt,
+	}
+	if gw != nil {
+		v["gateway_name"] = gw.Name
+		v["owner_reseller_id"] = gw.OwnerResellerID
+		v["domain"] = gw.Domain
+		v["server_ip"] = gw.ServerIP
+		if v["server_ip"] == "" {
+			v["server_ip"] = gw.LastReportedIP
+		}
+		v["version"] = gw.Version
+		v["last_heartbeat_at"] = gw.LastHeartbeatAt
+		v["approval_status"] = gw.ApprovalStatus
+	}
+	return v
+}
+
+func (ws *WebServer) pubNodes(w http.ResponseWriter, r *http.Request, parts []string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	if ws.db == nil {
+		pubErr(w, http.StatusServiceUnavailable, "unavailable", "database unavailable")
+		return
+	}
+	now := time.Now().Unix()
+	nodes, _ := ws.db.ListLogicalNodes("")
+	gateways, _ := ws.db.ListGateways()
+	byID := map[string]*database.Gateway{}
+	for i := range gateways {
+		byID[gateways[i].ID] = &gateways[i]
+	}
+	if len(parts) > 1 && parts[1] != "" {
+		for _, n := range nodes {
+			if n.ID == parts[1] || n.TenantID == parts[1] {
+				pubOK(w, http.StatusOK, ws.nodeView(n, byID[n.GatewayID], now))
+				return
+			}
+		}
+		// A gateway id resolves to the physical node itself.
+		if g := byID[parts[1]]; g != nil {
+			online := g.Enabled && g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+			pubOK(w, http.StatusOK, map[string]any{
+				"id": g.ID, "name": g.Name, "kind": "gateway", "enabled": g.Enabled,
+				"online": online, "status": map[bool]string{true: "online", false: "offline"}[online],
+				"owner_reseller_id": g.OwnerResellerID, "domain": g.Domain,
+				"server_ip": g.ServerIP, "version": g.Version,
+				"approval_status": g.ApprovalStatus, "last_heartbeat_at": g.LastHeartbeatAt,
+				"clients": g.LastClientCount, "usage_bytes": g.UsageBytes,
+			})
+			return
+		}
+		pubErr(w, http.StatusNotFound, "not_found", "node not found")
+		return
+	}
+	items := make([]map[string]any, 0, len(nodes))
+	for _, n := range nodes {
+		items = append(items, ws.nodeView(n, byID[n.GatewayID], now))
+	}
+	limit, offset := pubPagination(r)
+	page, total := pubPage(items, limit, offset)
+	pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
+}
+
+// --- resellers ---------------------------------------------------------------
+
+func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
+	now := time.Now().Unix()
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			all, err := ws.db.ListResellers()
+			if err != nil {
+				pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+				return
+			}
+			views := make([]resellerView, 0, len(all))
+			for i := range all {
+				views = append(views, ws.viewReseller(&all[i], now))
+			}
+			limit, offset := pubPagination(r)
+			page, total := pubPage(views, limit, offset)
+			pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
+		case http.MethodPost:
+			var in resellerInput
+			if !pubDecode(w, r, &in) {
+				return
+			}
+			reseller, err := ws.createReseller(in, now)
+			if err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			pubOK(w, http.StatusCreated, ws.viewReseller(reseller, now))
+		default:
+			methodNotAllowed(w, "GET, HEAD, POST")
+		}
+		return
+	}
+	reseller, err := ws.db.GetReseller(parts[1])
+	if err != nil {
+		// Username is a friendly alias for bots that store it.
+		if byName, err2 := ws.db.GetResellerByUsername(parts[1]); err2 == nil {
+			reseller, err = byName, nil
+		}
+	}
+	if err != nil {
+		pubErr(w, http.StatusNotFound, "not_found", "reseller not found")
+		return
+	}
+	if len(parts) > 2 && parts[2] == "wallet" {
+		ws.pubResellerWallet(w, r, ident, reseller, now)
+		return
+	}
+	if len(parts) > 2 {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		pubOK(w, http.StatusOK, ws.viewReseller(reseller, now))
+	case http.MethodPut, http.MethodPatch:
+		var raw map[string]json.RawMessage
+		body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err := json.Unmarshal(body, &raw); err != nil {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+			return
+		}
+		var in resellerInput
+		if err := json.Unmarshal(body, &in); err != nil {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+			return
+		}
+		present := map[string]bool{}
+		for k := range raw {
+			present[k] = true
+		}
+		if err := ws.updateReseller(reseller, in, now, present); err != nil {
+			pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		fresh, _ := ws.db.GetReseller(reseller.ID)
+		pubOK(w, http.StatusOK, ws.viewReseller(fresh, now))
+	default:
+		methodNotAllowed(w, "GET, HEAD, PUT, PATCH")
+	}
+}
+
+// pubResellerWallet: GET balance, POST charge/debit the PAYG panel
+// wallet. Idempotency-Key (or order_id) makes a charge apply once.
+func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, ident *pubIdentity, reseller *database.Reseller, now int64) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		wallet, active := ws.resellerWalletState(reseller, now, true)
+		txs, _ := ws.db.ListResellerWalletTx(reseller.ID)
+		pubOK(w, http.StatusOK, map[string]any{
+			"wallet":         walletView(wallet, ws.loadPaygSettings()),
+			"service_active": active, "transactions": txs,
+		})
+	case http.MethodPost:
+		ws.pubIdempotent(w, r, ident, func(w http.ResponseWriter) {
+			var in struct {
+				Action  string `json:"action"` // credit|debit (default credit)
+				Amount  int64  `json:"amount"` // Toman
+				Kind    string `json:"kind"`
+				OrderID string `json:"order_id"`
+				Detail  string `json:"detail"`
+			}
+			if !pubDecode(w, r, &in) {
+				return
+			}
+			if in.Amount <= 0 {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "amount must be positive (Toman)")
+				return
+			}
+			var wallet *database.ResellerWallet
+			var done bool
+			var err error
+			if in.Action == "debit" {
+				wallet, done, err = ws.debitResellerWallet(reseller.ID, in.Amount, in.Kind, in.OrderID, now, in.Detail)
+			} else {
+				wallet, done, err = ws.creditResellerWallet(reseller.ID, in.Amount, in.Kind, in.OrderID, now, in.Detail)
+			}
+			if err != nil {
+				pubErr(w, http.StatusBadRequest, "wallet_error", err.Error())
+				return
+			}
+			if done && in.Action != "debit" {
+				ws.emitPublicEvent("wallet.charged", map[string]any{
+					"kind": "reseller_panel", "reseller_id": reseller.ID,
+					"amount_toman": in.Amount, "balance_micro": wallet.BalanceMicro,
+				})
+			}
+			pubOK(w, http.StatusOK, map[string]any{
+				"wallet": walletView(wallet, ws.loadPaygSettings()), "applied": done,
+			})
+		})
+	default:
+		methodNotAllowed(w, "GET, HEAD, POST")
+	}
+}
+
+// --- bot-user wallet ----------------------------------------------------------
+
+func (ws *WebServer) pubWallet(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
+	// /wallet/{telegram_user_id} GET, /wallet/{id}/adjust POST,
+	// /wallet/adjust POST {user_id,delta}.
+	if len(parts) >= 2 && parts[1] == "adjust" && r.Method == http.MethodPost {
+		ws.pubWalletAdjust(w, r, ident, 0)
+		return
+	}
+	if len(parts) < 2 {
+		pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id is required: /wallet/{id}")
+		return
+	}
+	userID, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || userID == 0 {
+		pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id must be a number")
+		return
+	}
+	if len(parts) > 2 && parts[2] == "adjust" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		ws.pubWalletAdjust(w, r, ident, userID)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	ws.salesBotMu.Lock()
+	st := ws.loadSalesBotState()
+	u := st.Users[strconv.FormatInt(userID, 10)]
+	txns := []salesWalletTxn{}
+	for _, t := range st.WalletTxns {
+		if t.TelegramUser == userID {
+			txns = append(txns, t)
+		}
+	}
+	ws.salesBotMu.Unlock()
+	if u == nil {
+		pubOK(w, http.StatusOK, map[string]any{
+			"telegram_user_id": userID, "balance_toman": 0, "exists": false, "transactions": txns,
+		})
+		return
+	}
+	if len(txns) > 100 {
+		txns = txns[len(txns)-100:]
+	}
+	pubOK(w, http.StatusOK, map[string]any{
+		"telegram_user_id": userID, "username": u.Username, "exists": true,
+		"balance_toman": u.WalletBalance, "transactions": txns,
+	})
+}
+
+func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ident *pubIdentity, pathUserID int64) {
+	ws.pubIdempotent(w, r, ident, func(w http.ResponseWriter) {
+		var in struct {
+			UserID int64  `json:"user_id"`
+			Delta  int64  `json:"delta"` // Toman, +/- (or amount with action)
+			Amount int64  `json:"amount"`
+			Action string `json:"action"` // credit|debit
+			Kind   string `json:"kind"`
+		}
+		if !pubDecode(w, r, &in) {
+			return
+		}
+		userID := pathUserID
+		if userID == 0 {
+			userID = in.UserID
+		}
+		delta := in.Delta
+		if delta == 0 && in.Amount != 0 {
+			delta = in.Amount
+			if in.Action == "debit" {
+				delta = -in.Amount
+			}
+		}
+		if userID == 0 || delta == 0 {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "user_id and a non-zero delta/amount are required")
+			return
+		}
+		kind := in.Kind
+		if kind == "" {
+			kind = "api_adjust"
+		}
+		ws.salesBotMu.Lock()
+		bot := ws.loadSalesBot()
+		rt := ws.newSalesBotRuntime(r.Context(), bot)
+		balance, ok := rt.walletMove(userID, delta, kind, "")
+		if ok {
+			rt.saveState()
+		}
+		ws.salesBotMu.Unlock()
+		if !ok {
+			pubErr(w, http.StatusBadRequest, "insufficient_balance", "balance would go negative")
+			return
+		}
+		if delta > 0 {
+			ws.emitPublicEvent("wallet.charged", map[string]any{
+				"kind": "bot_user", "telegram_user_id": userID,
+				"amount_toman": delta, "balance_toman": balance,
+			})
+		}
+		pubOK(w, http.StatusOK, map[string]any{
+			"telegram_user_id": userID, "balance_toman": balance, "applied": true,
+		})
+	})
+}
+
+// --- orders / tickets / plans -------------------------------------------------
+
+func orderView(o *salesBotOrder) map[string]any {
+	// Receipt material and gateway references never leave via API.
+	return map[string]any{
+		"id": o.ID, "kind": o.Kind, "status": o.Status,
+		"telegram_user_id": o.TelegramUserID, "username": o.Username,
+		"plan_id": o.PlanID, "profile": o.Profile, "price_toman": o.Price,
+		"list_price_toman": o.ListPrice, "discount_code": o.DiscountCode,
+		"discount_toman": o.DiscountAmount, "days": o.Days, "quota_gb": o.QuotaGB,
+		"pay_method": o.PayMethod, "gateway_id": o.GatewayID,
+		"paid": o.Paid, "paid_at": o.PaidAt, "wallet_used_toman": o.WalletUsed,
+		"panel_client_id": o.PanelClientID, "created_at": o.CreatedAt, "updated_at": o.UpdatedAt,
+	}
+}
+
+func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, parts []string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	ws.salesBotMu.Lock()
+	st := ws.loadSalesBotState()
+	ws.salesBotMu.Unlock()
+	if len(parts) > 1 && parts[1] != "" {
+		if o := st.Orders[parts[1]]; o != nil {
+			pubOK(w, http.StatusOK, orderView(o))
+			return
+		}
+		pubErr(w, http.StatusNotFound, "not_found", "order not found")
+		return
+	}
+	status := r.URL.Query().Get("status")
+	userID := r.URL.Query().Get("telegram_user_id")
+	items := []map[string]any{}
+	for _, o := range st.Orders {
+		if status != "" && o.Status != status {
+			continue
+		}
+		if userID != "" && strconv.FormatInt(o.TelegramUserID, 10) != userID {
+			continue
+		}
+		items = append(items, orderView(o))
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i]["created_at"].(int64) > items[j]["created_at"].(int64) })
+	limit, offset := pubPagination(r)
+	page, total := pubPage(items, limit, offset)
+	pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
+}
+
+func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			ws.salesBotMu.Lock()
+			st := ws.loadSalesBotState()
+			ws.salesBotMu.Unlock()
+			status := r.URL.Query().Get("status")
+			items := []*salesTicket{}
+			for _, t := range st.Tickets {
+				if status == "" || t.Status == status {
+					items = append(items, t)
+				}
+			}
+			sort.Slice(items, func(i, j int) bool { return items[i].UpdatedAt > items[j].UpdatedAt })
+			limit, offset := pubPagination(r)
+			page, total := pubPage(items, limit, offset)
+			pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
+		case http.MethodPost:
+			var in struct {
+				TelegramUserID int64  `json:"telegram_user_id"`
+				Username       string `json:"username"`
+				Text           string `json:"text"`
+				Department     string `json:"department"`
+			}
+			if !pubDecode(w, r, &in) {
+				return
+			}
+			if in.TelegramUserID == 0 || strings.TrimSpace(in.Text) == "" {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id and text are required")
+				return
+			}
+			ws.salesBotMu.Lock()
+			bot := ws.loadSalesBot()
+			rt := ws.newSalesBotRuntime(r.Context(), bot)
+			u := rt.walletUser(in.TelegramUserID)
+			if in.Username != "" {
+				u.Username = in.Username
+			}
+			t := rt.createTicketDept(u, strings.TrimSpace(in.Text), in.Department)
+			ws.salesBotMu.Unlock()
+			pubOK(w, http.StatusCreated, t)
+		default:
+			methodNotAllowed(w, "GET, HEAD, POST")
+		}
+		return
+	}
+	id := parts[1]
+	if len(parts) > 2 && (parts[2] == "reply" || parts[2] == "close") {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		var in struct {
+			Text string `json:"text"`
+		}
+		if parts[2] == "reply" && !pubDecode(w, r, &in) {
+			return
+		}
+		ws.salesBotMu.Lock()
+		st := ws.loadSalesBotState()
+		t := st.Tickets[id]
+		if t == nil {
+			ws.salesBotMu.Unlock()
+			pubErr(w, http.StatusNotFound, "not_found", "ticket not found")
+			return
+		}
+		if parts[2] == "reply" {
+			if strings.TrimSpace(in.Text) == "" {
+				ws.salesBotMu.Unlock()
+				pubErr(w, http.StatusBadRequest, "invalid_request", "text is required")
+				return
+			}
+			t.Messages = append(t.Messages, salesTicketMsg{From: "admin", Text: strings.TrimSpace(in.Text), At: time.Now().Unix()})
+			t.Status = "answered"
+		} else {
+			t.Status = "closed"
+		}
+		t.UpdatedAt = time.Now().Unix()
+		ws.saveSalesBotState(st)
+		bot := ws.loadSalesBot()
+		rt := ws.newSalesBotRuntime(r.Context(), bot)
+		lang := rt.langOf(t.TelegramUserID)
+		if parts[2] == "reply" {
+			_ = rt.sendHTML(t.TelegramUserID, "🎫 <b>"+shopText(lang, "پاسخ پشتیبانی", "Support reply")+" #"+id+"</b>\n\n"+sbEsc(strings.TrimSpace(in.Text)), inlineKeyboard(sbMainRow(lang)))
+		} else {
+			_ = rt.sendHTML(t.TelegramUserID, shopText(lang, "🎫 تیکت #"+id+" بسته شد.", "🎫 Ticket #"+id+" was closed."), inlineKeyboard(sbMainRow(lang)))
+		}
+		ws.salesBotMu.Unlock()
+		if parts[2] == "reply" {
+			ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
+		}
+		pubOK(w, http.StatusOK, t)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	ws.salesBotMu.Lock()
+	st := ws.loadSalesBotState()
+	t := st.Tickets[id]
+	ws.salesBotMu.Unlock()
+	if t == nil {
+		pubErr(w, http.StatusNotFound, "not_found", "ticket not found")
+		return
+	}
+	pubOK(w, http.StatusOK, t)
+}
+
+func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	cfg := service.LoadSalesBotConfig(ws.db)
+	items := make([]map[string]any, 0, len(cfg.Plans))
+	for _, p := range cfg.Plans {
+		if len(parts) > 1 && parts[1] != "" && p.ID != parts[1] {
+			continue
+		}
+		items = append(items, map[string]any{
+			"id": p.ID, "name": p.Name, "label_fa": p.LabelFA, "label_en": p.LabelEN,
+			"profile_plan": "gaming", "price_toman": p.Price, "currency": p.Currency,
+			"days": p.Days, "quota_gb": p.TrafficGB, "traffic_reset_cycle": p.TrafficReset,
+			"enabled": p.Enabled,
+		})
+	}
+	if len(parts) > 1 && parts[1] != "" {
+		if len(items) == 0 {
+			pubErr(w, http.StatusNotFound, "not_found", "plan not found")
+			return
+		}
+		pubOK(w, http.StatusOK, items[0])
+		return
+	}
+	pubOK(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+}
+
+// --- API keys -----------------------------------------------------------------
+
+func apiKeyView(k database.PublicAPIKey) map[string]any {
+	return map[string]any{
+		"id": k.ID, "name": k.Name, "prefix": k.Prefix, "scopes": k.Scopes,
+		"rate_per_min": k.RatePerMin, "created_at": k.CreatedAt,
+		"last_used_at": k.LastUsedAt, "revoked": k.RevokedAt != 0, "revoked_at": k.RevokedAt,
+	}
+}
+
+func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []string) {
+	now := time.Now().Unix()
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			st := ws.db.LoadPublicAPIState()
+			items := make([]map[string]any, 0, len(st.Keys))
+			for _, k := range st.Keys {
+				items = append(items, apiKeyView(k))
+			}
+			pubOK(w, http.StatusOK, map[string]any{
+				"items": items, "scopes": publicapi.AllScopes,
+				"master_key": map[string]any{"scopes": []string{"admin"}, "note": "legacy master key stays valid as admin"},
+			})
+		case http.MethodPost:
+			var in struct {
+				Name       string   `json:"name"`
+				Scopes     []string `json:"scopes"`
+				RatePerMin int      `json:"rate_per_min"`
+			}
+			if !pubDecode(w, r, &in) {
+				return
+			}
+			scopes, ok := publicapi.NormalizeScopes(in.Scopes)
+			if !ok || len(scopes) == 0 {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "scopes must be a non-empty list of: "+strings.Join(publicapi.AllScopes, ", "))
+				return
+			}
+			if strings.TrimSpace(in.Name) == "" {
+				in.Name = "API key"
+			}
+			raw := publicapi.GenerateKey()
+			key := database.PublicAPIKey{
+				ID: sbRandomHex(8), Name: strings.TrimSpace(in.Name),
+				Prefix: publicapi.KeyDisplayPrefix(raw), Hash: publicapi.HashKey(raw),
+				Scopes: scopes, RatePerMin: in.RatePerMin, CreatedAt: now,
+			}
+			if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+				st.Keys = append(st.Keys, key)
+				return nil
+			}); err != nil {
+				pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+				return
+			}
+			// Shown exactly once; only the hash is stored.
+			pubOK(w, http.StatusCreated, map[string]any{"key": apiKeyView(key), "api_key": raw})
+		default:
+			methodNotAllowed(w, "GET, HEAD, POST")
+		}
+		return
+	}
+	id := parts[1]
+	if len(parts) > 2 && parts[2] == "rotate" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		raw := publicapi.GenerateKey()
+		var found *database.PublicAPIKey
+		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			for i := range st.Keys {
+				if st.Keys[i].ID == id && st.Keys[i].RevokedAt == 0 {
+					st.Keys[i].Hash = publicapi.HashKey(raw)
+					st.Keys[i].Prefix = publicapi.KeyDisplayPrefix(raw)
+					cp := st.Keys[i]
+					found = &cp
+				}
+			}
+			return nil
+		})
+		if err != nil || found == nil {
+			pubErr(w, http.StatusNotFound, "not_found", "api key not found")
+			return
+		}
+		pubOK(w, http.StatusOK, map[string]any{"key": apiKeyView(*found), "api_key": raw})
+		return
+	}
+	switch r.Method {
+	case http.MethodPatch, http.MethodPut:
+		var in struct {
+			Name       *string   `json:"name"`
+			Scopes     *[]string `json:"scopes"`
+			RatePerMin *int      `json:"rate_per_min"`
+		}
+		if !pubDecode(w, r, &in) {
+			return
+		}
+		var found *database.PublicAPIKey
+		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			for i := range st.Keys {
+				if st.Keys[i].ID != id {
+					continue
+				}
+				if in.Name != nil {
+					st.Keys[i].Name = strings.TrimSpace(*in.Name)
+				}
+				if in.Scopes != nil {
+					scopes, ok := publicapi.NormalizeScopes(*in.Scopes)
+					if !ok || len(scopes) == 0 {
+						return errInvalidScopes
+					}
+					st.Keys[i].Scopes = scopes
+				}
+				if in.RatePerMin != nil {
+					st.Keys[i].RatePerMin = *in.RatePerMin
+				}
+				cp := st.Keys[i]
+				found = &cp
+			}
+			return nil
+		})
+		if err == errInvalidScopes {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "invalid scopes")
+			return
+		}
+		if err != nil || found == nil {
+			pubErr(w, http.StatusNotFound, "not_found", "api key not found")
+			return
+		}
+		pubOK(w, http.StatusOK, apiKeyView(*found))
+	case http.MethodDelete:
+		var found bool
+		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			for i := range st.Keys {
+				if st.Keys[i].ID == id && st.Keys[i].RevokedAt == 0 {
+					st.Keys[i].RevokedAt = now
+					found = true
+				}
+			}
+			return nil
+		})
+		if !found {
+			pubErr(w, http.StatusNotFound, "not_found", "api key not found")
+			return
+		}
+		pubOK(w, http.StatusOK, map[string]any{"revoked": true, "id": id})
+	default:
+		methodNotAllowed(w, "PATCH, PUT, DELETE")
+	}
+}
+
+var errInvalidScopes = &pubError{"invalid scopes"}
+
+type pubError struct{ s string }
+
+func (e *pubError) Error() string { return e.s }

@@ -266,7 +266,7 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 			return
 		}
-		a.v2ClientAction(w, clientID, action)
+		a.v2ClientAction(w, r, clientID, action)
 		return
 	}
 
@@ -361,7 +361,15 @@ func (p v2PatchRequest) toService() service.UpdateClientRequest {
 	return req
 }
 
-func (a *API) v2ClientAction(w http.ResponseWriter, clientID, action string) {
+func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, action string) {
+	view := func() {
+		client, err := a.clients.GetClient(clientID)
+		if err != nil {
+			writeProblem(w, http.StatusNotFound, "not_found", "no client with that id")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(client)))
+	}
 	switch action {
 	case "reset-traffic":
 		if err := a.clients.ResetClientTraffic(clientID); err != nil {
@@ -376,8 +384,77 @@ func (a *API) v2ClientAction(w http.ResponseWriter, clientID, action string) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"uuid": newUUID})
+	case "regenerate-secret":
+		secret, err := a.clients.RegenerateRegisterSecret(clientID)
+		if err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"register_secret": secret})
+	case "renew":
+		var req struct {
+			Days int `json:"days"`
+		}
+		if !decodeStrict(w, r, &req) {
+			return
+		}
+		if req.Days <= 0 {
+			writeProblem(w, http.StatusBadRequest, "invalid_request", "days must be a positive integer")
+			return
+		}
+		if err := a.clients.RenewClient(clientID, req.Days); err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		view()
+	case "toggle":
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		// Body optional: empty toggles, {"enabled":bool} sets.
+		if r.ContentLength != 0 {
+			if !decodeStrict(w, r, &req) {
+				return
+			}
+		}
+		current, err := a.clients.GetClient(clientID)
+		if err != nil {
+			writeProblem(w, http.StatusNotFound, "not_found", "no client with that id")
+			return
+		}
+		enabled := !current.Enabled
+		if req.Enabled != nil {
+			enabled = *req.Enabled
+		}
+		if _, err := a.clients.ToggleClient(clientID, enabled); err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		view()
+	case "add-ip", "remove-ip":
+		var req struct {
+			IP string `json:"ip"`
+		}
+		if !decodeStrict(w, r, &req) {
+			return
+		}
+		if strings.TrimSpace(req.IP) == "" {
+			writeProblem(w, http.StatusBadRequest, "invalid_request", "ip is required")
+			return
+		}
+		var err error
+		if action == "add-ip" {
+			err = a.clients.SetClientIP(clientID, req.IP)
+		} else {
+			err = a.clients.RemoveClientIP(clientID, req.IP)
+		}
+		if err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		view()
 	default:
-		writeProblem(w, http.StatusNotFound, "unknown_action", "actions are reset-traffic and regenerate-uuid")
+		writeProblem(w, http.StatusNotFound, "unknown_action", "actions are reset-traffic, regenerate-uuid, regenerate-secret, renew, toggle, add-ip and remove-ip")
 	}
 }
 

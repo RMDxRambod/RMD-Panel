@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
 	"whiteprivatedns/internal/netutil"
+	"whiteprivatedns/internal/publicapi"
 	"whiteprivatedns/internal/service"
 	"whiteprivatedns/internal/version"
 )
@@ -87,7 +90,8 @@ func (a *API) SecurityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Idempotency-Key, X-RMD-Envelope")
+		w.Header().Set("Access-Control-Expose-Headers", "X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
@@ -122,27 +126,49 @@ func (a *API) SecurityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		// used to be separate field reads, so a rotation landing between them meant
 		// the request was compared against a key different from the one that had just
 		// been found non-empty.
+		// The legacy master key keeps the implicit admin scope; scoped
+		// keys (rmd_live_…) are checked against their scopes and their
+		// own rate budget (1.0.36 public API).
 		var authorized bool
+		rateID, rateLimit := "", 0
 		if master := a.settings.GetAPIKey(); apiKey != "" && master != "" {
 			if subtle.ConstantTimeCompare([]byte(apiKey), []byte(master)) == 1 {
 				authorized = true
+				rateID, rateLimit = "master", publicapi.MasterRatePerMin
+			}
+		}
+		if !authorized && apiKey != "" && a.db != nil {
+			if key := a.db.FindPublicAPIKeyByHash(publicapi.HashKey(apiKey)); key != nil {
+				if !publicapi.Allowed(key.Scopes, r.Method, r.URL.Path) {
+					writeAPIError(w, r, http.StatusForbidden, "insufficient_scope",
+						"This API key does not have the "+publicapi.RequiredScope(r.Method, r.URL.Path)+" scope")
+					return
+				}
+				authorized = true
+				rateID, rateLimit = key.ID, key.RatePerMin
+				r = r.WithContext(context.WithValue(r.Context(), apiKeyIDContextKey{}, key.ID))
+				// last_used_at is best-effort and throttled to once a
+				// minute per key so reads do not rewrite the record.
+				if time.Now().Unix()-key.LastUsedAt > 60 {
+					id := key.ID
+					_ = a.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+						for i := range st.Keys {
+							if st.Keys[i].ID == id {
+								st.Keys[i].LastUsedAt = time.Now().Unix()
+							}
+						}
+						return nil
+					})
+				}
 			}
 		}
 		if !authorized && a.sessions != nil {
 			if id, isSession := a.sessions.Identity(apiKey); isSession {
-				// A dashboard session carries its panel role onto the
-				// REST surface too: without this, a read-only viewer
-				// session could create/delete clients, read and rotate
-				// the master key and export a backup here, bypassing
-				// the dashboard role gate entirely.
 				if !apiRoleAllowed(id.Role, r.Method, r.URL.Path) {
 					httpx.WriteJSONError(w, http.StatusForbidden,
 						"Your panel role ("+id.Role+") cannot perform this action")
 					return
 				}
-				// Carry the role to the handlers: a viewer session may
-				// read the client list, but only redacted (no token,
-				// register secret, UUID or note).
 				r = r.WithContext(context.WithValue(r.Context(), apiRoleContextKey{}, id.Role))
 				authorized = true
 			}
@@ -151,8 +177,17 @@ func (a *API) SecurityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			httpx.WriteJSONError(w, http.StatusUnauthorized, "Unauthorized: Invalid or missing API Key")
 			return
 		}
+		if rateID != "" {
+			ok, limit, remaining, reset := publicapi.Shared.Allow(rateID, rateLimit)
+			publicapi.SetRateHeaders(w, limit, remaining, reset)
+			if !ok {
+				w.Header().Set("Retry-After", strconv.Itoa(max(1, int(time.Until(reset).Seconds()))))
+				writeAPIError(w, r, http.StatusTooManyRequests, "rate_limited", "Rate limit exceeded for this API key")
+				return
+			}
+		}
 
-		next(w, r)
+		serveMaybeEnveloped(w, r, next)
 	}
 }
 
@@ -339,6 +374,123 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"reset": true})
+		return
+	}
+
+	// Public-API actions (1.0.36): renew / toggle / IP bind-unbind /
+	// secret rotation, so a separate bot never has to fake them with
+	// a full PUT. Each returns the updated client view.
+	if clientID, ok := strings.CutSuffix(id, "/renew"); ok {
+		if r.Method != http.MethodPost {
+			httpx.WriteMethodNotAllowed(w, "POST")
+			return
+		}
+		var req struct {
+			Days int `json:"days"`
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Days <= 0 {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "days must be a positive integer")
+			return
+		}
+		if err := a.clients.RenewClient(clientID, req.Days); err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		client, err := a.clients.GetClient(clientID)
+		if err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(client)))
+		return
+	}
+	if clientID, ok := strings.CutSuffix(id, "/toggle"); ok {
+		if r.Method != http.MethodPost {
+			httpx.WriteMethodNotAllowed(w, "POST")
+			return
+		}
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		current, err := a.clients.GetClient(clientID)
+		if err != nil {
+			httpx.WriteJSONError(w, http.StatusNotFound, "Client not found")
+			return
+		}
+		enabled := !current.Enabled
+		if req.Enabled != nil {
+			enabled = *req.Enabled
+		}
+		updated, err := a.clients.ToggleClient(clientID, enabled)
+		if err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(updated)))
+		return
+	}
+	if clientID, ok := strings.CutSuffix(id, "/regenerate-secret"); ok {
+		if r.Method != http.MethodPost {
+			httpx.WriteMethodNotAllowed(w, "POST")
+			return
+		}
+		secret, err := a.clients.RegenerateRegisterSecret(clientID)
+		if err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"register_secret": secret})
+		return
+	}
+	if idx := strings.Index(id, "/ips"); idx > 0 && (id[idx:] == "/ips" || strings.HasPrefix(id[idx:], "/ips/")) {
+		clientID := id[:idx]
+		ipInPath := strings.TrimPrefix(id[idx:], "/ips/")
+		if ipInPath == id[idx:] {
+			ipInPath = ""
+		}
+		var req struct {
+			IP string `json:"ip"`
+		}
+		if r.Method == http.MethodPost || r.Method == http.MethodDelete {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
+		ip := strings.TrimSpace(req.IP)
+		if ip == "" {
+			ip = ipInPath
+		}
+		switch r.Method {
+		case http.MethodPost:
+			if ip == "" {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "ip is required")
+				return
+			}
+			if err := a.clients.SetClientIP(clientID, ip); err != nil {
+				httpx.WriteClientError(w, err)
+				return
+			}
+		case http.MethodDelete:
+			if ip == "" {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "ip is required")
+				return
+			}
+			if err := a.clients.RemoveClientIP(clientID, ip); err != nil {
+				httpx.WriteClientError(w, err)
+				return
+			}
+		default:
+			httpx.WriteMethodNotAllowed(w, "POST, DELETE")
+			return
+		}
+		client, err := a.clients.GetClient(clientID)
+		if err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(client)))
 		return
 	}
 
@@ -583,6 +735,12 @@ func (a *API) handleDocs(w http.ResponseWriter, r *http.Request) {
       <li>GET&nbsp;&nbsp;&nbsp;/api/v1/sales-bot/plans &mdash; plan catalogue with updated_at; PUT replaces it (bot-side price edits)</li>
       <li>POST&nbsp;&nbsp;/api/v1/sales-bot/clients &mdash; create a subscriber from {plan_id,name,ip,note}</li>
       <li>GET&nbsp;&nbsp;&nbsp;/api/v2/sales-bot/config &mdash; texts, payment, rules, plans and allowed profiles for the sales bot</li>
+      <li>GET&nbsp;&nbsp;&nbsp;/api/v1|v2/nodes, /resellers, /wallet/{telegram_id}, /orders, /tickets, /plans &mdash; public-API resources, {ok:true,data} envelope</li>
+      <li>POST&nbsp;&nbsp;/api/v1|v2/resellers/{id}/wallet &mdash; charge the PAYG panel wallet (Idempotency-Key safe)</li>
+      <li>GET/POST /api/v1|v2/api-keys &mdash; scoped API keys (admin; shown once, stored hashed)</li>
+      <li>GET/POST /api/v1|v2/webhooks &mdash; signed event webhooks + delivery log + ping test</li>
+      <li>GET&nbsp;&nbsp;&nbsp;/api/v1/openapi.json, /api/v2/openapi.json &mdash; full OpenAPI 3 spec</li>
+      <li>GET&nbsp;&nbsp;&nbsp;/api/v2/docs?lang=fa &mdash; راهنمای فارسی API عمومی (English: ?lang=en)</li>
       <li>POST&nbsp;&nbsp;/api/v2/backup &mdash; {passphrase} returns the encrypted panel backup archive</li>
     </ul>
     <h2>Selling access</h2>
@@ -592,6 +750,19 @@ func (a *API) handleDocs(w http.ResponseWriter, r *http.Request) {
       plan to expire and no quota to exceed. Traffic limits are still enforced on accounts it does
       recognise, but <b>revocation does nothing until <code>access.allow_all</code> is false</b>. Turn it
       off on any server you sell access to.</p>
+    <h2>Public API guide / راهنمای API عمومی</h2>
+    <p>Scoped keys (<code>rmd_live_…</code>, created on the panel API page) carry scopes:
+      <code>read, clients:write, resellers:write, wallet:write, orders:write, tickets:write,
+      nodes:write, webhooks:write, admin</code>. The legacy master key stays valid as admin.
+      Each key is rate-limited per minute (<code>X-RateLimit-*</code>, 429 when exceeded).
+      New resources answer <code>{ok:true,data:…}</code>; send <code>X-RMD-Envelope: 1</code>
+      to get the same envelope on legacy routes. Money operations accept
+      <code>Idempotency-Key</code>. Full bilingual guide with curl/Python/Node/PHP examples:
+      <code>/api/v2/docs?lang=fa</code> (فارسی) or <code>?lang=en</code>; spec:
+      <code>/api/v1/openapi.json</code>.</p>
+    <p>کلیدهای scoped از صفحهٔ API پنل ساخته می‌شوند و هرکدام دسترسی جدا و محدودیت نرخ
+      دقیقه‌ای دارند؛ کلید مستر قدیمی همچنان ادمین است. برای ساخت ربات جدا یا اتصال سایت،
+      راهنمای کامل فارسی در <code>/api/v2/docs?lang=fa</code> است.</p>
     <h2>Authenticating</h2>
     <p>Send the master API key from Settings as <code>X-API-Key: &lt;key&gt;</code>, or as
       <code>Authorization: Bearer &lt;key&gt;</code>. Both are accepted everywhere except
@@ -880,4 +1051,101 @@ func apiRoleAllowed(role, method, path string) bool {
 		return false
 	}
 	return false
+}
+
+// --- scoped keys, rate limit, opt-in envelope (1.0.36) ---------------------
+
+type apiKeyIDContextKey struct{}
+
+// writeAPIError answers in the public-API error envelope. Used for
+// the new failure modes (scope, rate limit); legacy errors keep
+// their historical shape unless the caller opted into the envelope.
+func writeAPIError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":    false,
+		"error": map[string]any{"code": code, "message": message},
+	})
+}
+
+type envelopeRecorder struct {
+	http.ResponseWriter
+	status int
+	body   bytes.Buffer
+}
+
+func (e *envelopeRecorder) WriteHeader(status int) {
+	if e.status == 0 {
+		e.status = status
+	}
+}
+func (e *envelopeRecorder) Write(b []byte) (int, error) {
+	if e.status == 0 {
+		e.status = http.StatusOK
+	}
+	return e.body.Write(b)
+}
+
+// Flush/Hijack passthroughs keep streaming handlers working; they
+// simply bypass enveloping because headers are already committed.
+func (e *envelopeRecorder) Flush() {
+	if f, ok := e.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// serveMaybeEnveloped wraps a legacy handler's JSON answer in the
+// public-API envelope {ok:true,data:…} / {ok:false,error:{code,
+// message}} when the caller asks with X-RMD-Envelope: 1 (or
+// ?envelope=1). Without the opt-in the historical v1/v2 shapes are
+// byte-identical, so deployed bots never break; new integrations
+// get one shape across legacy and new resources alike.
+func serveMaybeEnveloped(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
+	want := r.Header.Get("X-RMD-Envelope") == "1" || r.URL.Query().Get("envelope") == "1"
+	if !want || strings.HasSuffix(r.URL.Path, "/stream/ws") {
+		next(w, r)
+		return
+	}
+	rec := &envelopeRecorder{ResponseWriter: w}
+	next(rec, r)
+	status := rec.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	raw := bytes.TrimSpace(rec.body.Bytes())
+	ct := w.Header().Get("Content-Type")
+	if status == http.StatusNoContent || len(raw) == 0 || !strings.Contains(ct, "json") {
+		w.WriteHeader(status)
+		_, _ = w.Write(rec.body.Bytes())
+		return
+	}
+	var payload any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		w.WriteHeader(status)
+		_, _ = w.Write(rec.body.Bytes())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if status >= 400 {
+		code := "error"
+		message := http.StatusText(status)
+		if m, ok := payload.(map[string]any); ok {
+			if e, ok := m["error"].(string); ok && e != "" {
+				message = e
+			}
+			if d, ok := m["detail"].(string); ok && d != "" {
+				message = d
+			}
+			if t, ok := m["type"].(string); ok && t != "" {
+				code = t[strings.LastIndex(t, "/")+1:]
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": false, "error": map[string]any{"code": code, "message": message},
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": payload})
 }

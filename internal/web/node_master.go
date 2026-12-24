@@ -457,6 +457,16 @@ type nodeReport struct {
 }
 
 func (ws *WebServer) recordGatewayReport(g *database.Gateway, rep *nodeReport, now int64) {
+	wasOnline := g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+	defer func() {
+		if !wasOnline && g.Enabled && g.ApprovalStatus == database.GatewayApproved {
+			ws.emitPublicEvent("node.online", map[string]any{
+				"gateway_id": g.ID, "name": g.Name, "owner_reseller_id": g.OwnerResellerID,
+			})
+		}
+		ws.startNodeOfflineWatcher()
+		ws.sweepNodeOffline(now)
+	}()
 	if rep.Version != "" {
 		g.Version = rep.Version
 	}

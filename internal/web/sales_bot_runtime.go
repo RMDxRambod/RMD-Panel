@@ -3206,6 +3206,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		order.UpdatedAt = rt.now
 		rt.walletMove(order.TelegramUserID, order.Price, "topup_card", order.ID)
 		rt.saveState()
+		rt.ws.emitPublicEvent("order.paid", orderView(order))
 		rt.notifyWalletCredited(order)
 		notify("✅ کیف پول خریدار شارژ شد.")
 		return
@@ -3244,6 +3245,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 	sub.UpdatedAt = rt.now
 	rt.applyReferralCommission(order)
 	rt.saveState()
+	rt.ws.emitPublicEvent("order.paid", orderView(order))
 
 	readyKey := "sub_ready"
 	doneWord := "ساخته"

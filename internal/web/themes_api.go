@@ -147,20 +147,69 @@ func extractImportedCSS(name, content string) (string, string, error) {
 	return name, content, nil
 }
 
+// themeExists reports whether id is a built-in or imported theme.
+func (ws *WebServer) themeExists(id string) bool {
+	return ws.themeCSSByID(id) != ""
+}
+
+// themeCSSByID resolves a theme id to its portal CSS ("" = unknown).
+func (ws *WebServer) themeCSSByID(id string) string {
+	for _, t := range builtinThemes {
+		if t.ID == id {
+			return themeCSSFor(t.Style)
+		}
+	}
+	for _, t := range ws.loadThemes().Imported {
+		if t.ID == id {
+			return t.CSS
+		}
+	}
+	return ""
+}
+
+// resellerThemeCSS is the CSS a reseller's users' subscription page
+// wears: the assigned theme when set, else the reseller's own
+// background colour, else "" (panel-wide theme applies).
+func (ws *WebServer) resellerThemeCSS(reseller *database.Reseller) string {
+	if reseller == nil {
+		return ""
+	}
+	if css := ws.themeCSSByID(reseller.SubThemeID); css != "" {
+		return SanitizeThemeCSS(css)
+	}
+	if bg := normalizeNeon(reseller.SubBgColor); bg != "" {
+		return ":root{--bg:" + bg + ";--sunken:" + bg + "}"
+	}
+	return ""
+}
+
 func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		st := ws.loadThemes()
+		assignments := []map[string]any{}
+		if ws.db != nil {
+			if list, err := ws.db.ListResellers(); err == nil {
+				for _, r := range list {
+					assignments = append(assignments, map[string]any{
+						"reseller_id": r.ID, "username": r.Username,
+						"name": r.Name, "theme_id": r.SubThemeID, "locked": r.SubLocked,
+					})
+				}
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"builtin": builtinThemes, "imported": st.Imported, "active_id": st.ActiveID,
+			"resellers": assignments,
 		})
 	case http.MethodPost:
 		var req struct {
-			Action  string `json:"action"` // activate|import|delete|export
-			ID      string `json:"id"`
-			Name    string `json:"name"`
-			Content string `json:"content"`
+			Action     string `json:"action"` // activate|import|delete|export|assign
+			ID         string `json:"id"`
+			Name       string `json:"name"`
+			Content    string `json:"content"`
+			ResellerID string `json:"reseller_id"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
@@ -234,6 +283,32 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
+			return
+		case "assign":
+			// Assign (or clear, id="") a theme to one reseller; it
+			// applies on that reseller's users' subscription page.
+			if ws.db == nil || req.ResellerID == "" {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "reseller_id is required")
+				return
+			}
+			if req.ID != "" && !ws.themeExists(req.ID) {
+				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
+				return
+			}
+			reseller, err := ws.db.GetReseller(req.ResellerID)
+			if err != nil {
+				httpx.WriteJSONError(w, http.StatusNotFound, "reseller not found")
+				return
+			}
+			reseller.SubThemeID = req.ID
+			reseller.UpdatedAt = time.Now().Unix()
+			if err := ws.db.SaveReseller(*reseller); err != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "reseller_id": reseller.ID, "theme_id": reseller.SubThemeID,
+			})
 			return
 		default:
 			httpx.WriteJSONError(w, http.StatusBadRequest, "unknown action")

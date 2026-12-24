@@ -31,6 +31,8 @@ interface ResellerRow {
   node_mode: string
   allowed_node_ids?: string[]
   telegram_user_id?: string
+  sub_theme_id?: string
+  sub_locked?: boolean
   has_bot_token: boolean
   bot_username?: string
   wallet?: WalletView
@@ -256,6 +258,18 @@ export function Resellers() {
     queryKey: ['gateways'],
     queryFn: () => request<{ gateways: GatewayRow[] }>('/api/nodes/gateways'),
   })
+  const themes = useQuery({
+    queryKey: ['themes'],
+    queryFn: () =>
+      request<{ builtin: Array<{ id: string; name_fa: string; name_en: string }>; imported: Array<{ id: string; name: string }> | null }>(
+        '/api/settings/themes',
+      ),
+  })
+  const themeOptions = [
+    { value: '', label: L(f, 'تم پیش‌فرض پنل', 'Panel default theme') },
+    ...(themes.data?.builtin ?? []).map((t) => ({ value: t.id, label: f ? t.name_fa : t.name_en })),
+    ...(themes.data?.imported ?? []).map((t) => ({ value: t.id, label: t.name })),
+  ]
   const nodeOptions = (gateways.data?.gateways ?? [])
     .filter((g) => !g.owner_reseller_id)
     .flatMap((g) => (g.nodes ?? []).map((n) => ({ value: n.id, label: `${g.name} / ${n.name}` })))
@@ -293,6 +307,7 @@ export function Resellers() {
       max_users: r.max_users ?? 0, node_mode: r.node_mode,
       allowed_node_ids: r.allowed_node_ids ?? [], billing_mode: r.wallet?.billing_mode ?? 'legacy',
       telegram_user_id: r.telegram_user_id,
+      sub_theme_id: r.sub_theme_id ?? '', sub_locked: !!r.sub_locked,
     })
   }
 
@@ -315,6 +330,10 @@ export function Resellers() {
             { title: L(f, 'صورتحساب', 'Billing'), render: (_, r) => r.wallet?.billing_mode ?? 'legacy' },
             { title: L(f, 'موجودی پنل (تومان)', 'Panel balance (Toman)'), render: (_, r) => r.wallet?.balance_toman ?? '0' },
             { title: L(f, 'کاربران', 'Users'), dataIndex: 'users' },
+            {
+              title: L(f, 'تم ساب', 'Sub theme'),
+              render: (_, r) => themeOptions.find((t) => t.value === (r.sub_theme_id ?? ''))?.label ?? r.sub_theme_id,
+            },
             {
               title: L(f, 'وضعیت', 'Status'),
               render: (_, r) => !r.enabled
@@ -410,6 +429,10 @@ export function Resellers() {
           <Form.Item name="max_users" label={L(f, 'سقف کاربر (۰=نامحدود، غیر PAYG)', 'User cap (0=unlimited, non-PAYG)')}>
             <InputNumber min={0} style={{ width: '100%' }} />
           </Form.Item>
+          <Form.Item name="sub_theme_id" label={L(f, 'تم صفحهٔ اشتراک کاربران نماینده', 'Subscription theme for this reseller')}>
+            <Select options={themeOptions} />
+          </Form.Item>
+          <Form.Item name="sub_locked" label={L(f, 'قفل برند/تم (نماینده نتواند عوض کند)', 'Lock brand/theme (reseller cannot change)')} valuePropName="checked"><Switch /></Form.Item>
           <Form.Item name="enabled" label={L(f, 'فعال', 'Enabled')} valuePropName="checked"><Switch /></Form.Item>
         </Form>
       </Modal>

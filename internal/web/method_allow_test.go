@@ -35,7 +35,7 @@ import (
 
 // allowSourceFiles are the files in this package that answer a request with 405.
 // TestNoOther405SitesEscapeTheCheck keeps the list honest.
-var allowSourceFiles = []string{"server.go", "auth.go", "static.go", "portal.go", "tls.go", "landing.go", "auth2fa.go", "sse_ticket.go", "doh_public.go", "update.go", "ui.go", "brand_bot.go", "admins.go", "backup.go", "panel_brand.go", "sales_bot_webhook.go", "resellers.go", "payg.go", "node_master.go", "sales_panel_api.go", "themes_api.go"}
+var allowSourceFiles = []string{"server.go", "auth.go", "static.go", "portal.go", "tls.go", "landing.go", "auth2fa.go", "sse_ticket.go", "doh_public.go", "update.go", "ui.go", "brand_bot.go", "admins.go", "backup.go", "panel_brand.go", "sales_bot_webhook.go", "resellers.go", "payg.go", "node_master.go", "sales_panel_api.go", "themes_api.go", "public_resources.go", "public_webhooks.go", "public_docs.go"}
 
 // methodVerbs maps the net/http constant to the token that belongs in an Allow header. Only
 // these nine exist, so a guard naming anything else is a guard this file does not understand
@@ -161,6 +161,10 @@ func stringLit(e ast.Expr) (string, bool) {
 // isNotAllowedCall reports whether a call answers a request with 405, by either route in use
 // here: the shared JSON helper, or http.Error with the status handed straight to it.
 func isNotAllowedCall(call *ast.CallExpr) bool {
+	// The public API's envelope 405 helper (public_resources.go).
+	if id, ok := call.Fun.(*ast.Ident); ok {
+		return id.Name == "methodNotAllowed"
+	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return false
@@ -222,6 +226,12 @@ func allowArgOf(stmts []ast.Stmt) (string, bool) {
 		}
 		call, ok := expr.X.(*ast.CallExpr)
 		if !ok {
+			continue
+		}
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "methodNotAllowed" && len(call.Args) == 2 {
+			if v, ok := stringLit(call.Args[1]); ok {
+				return v, true
+			}
 			continue
 		}
 		sel, ok := call.Fun.(*ast.SelectorExpr)

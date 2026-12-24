@@ -531,3 +531,13 @@ keep their own licenses (e.g. Vazirmatn — see
 <p align="center">
   <sub>Built for operators who want one panel, honest limits, and a shop that runs itself. 🎮</sub>
 </p>
+
+
+## Developer API
+
+Connect your own bot or website to either panel: scoped API keys, signed webhooks, full docs and runnable Python/Node/PHP examples.
+
+- [English API guide](docs/API-EN.md)
+- [مستندات API فارسی](docs/API-FA.md)
+- [Examples](integrations/examples/)
+- In-panel docs: `/api/v1/docs`, OpenAPI at `/api/v1/openapi.json`

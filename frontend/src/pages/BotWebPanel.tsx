@@ -49,6 +49,7 @@ interface Gateway {
   enabled: boolean
   configured: boolean
   webhook_url?: string
+  panel_webhook?: boolean
   fields: GatewayField[]
 }
 interface Panel {
@@ -235,10 +236,6 @@ function renderPage(key: string, ctx: Ctx): ReactNode {
       return <PanelPage ctx={ctx} />
     case 'pay':
       return <Pay ctx={ctx} />
-    case 'pay&sub=custom_api':
-      return <GatewayPage ctx={ctx} id="custom_api" />
-    case 'pay&sub=payment_connector':
-      return <GatewayPage ctx={ctx} id="payment_connector" />
     case 'wallet':
       return <Wallet ctx={ctx} />
     case 'discount':
@@ -272,6 +269,7 @@ function renderPage(key: string, ctx: Ctx): ReactNode {
     case 'appearance&sub=banners':
       return <Banners ctx={ctx} />
     default:
+      if (key.startsWith('pay&sub=')) return <GatewayPage ctx={ctx} id={key.slice('pay&sub='.length)} />
       return <Readiness ctx={ctx} />
   }
 }
@@ -859,18 +857,41 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
       <Space orientation="vertical" size={10} style={{ width: '100%' }}>
         {gw.fields.map((f) => (
           <Field key={f.name} label={fa ? f.label_fa : f.label_en}>
-            <Input
-              dir="ltr"
-              type={f.secret ? 'password' : 'text'}
-              placeholder={f.secret ? (f.has_value ? '••••••••' : '') : f.value ?? ''}
-              value={fields[f.name] ?? (f.secret ? '' : f.value ?? '')}
-              onChange={(e) => setFields({ ...fields, [f.name]: e.target.value })}
-            />
+            <Space.Compact style={{ width: '100%' }}>
+              <Input
+                dir="ltr"
+                type={f.secret ? 'password' : 'text'}
+                placeholder={f.secret ? (f.has_value ? '••••••••' : '') : f.value ?? ''}
+                value={fields[f.name] ?? (f.secret ? '' : f.value ?? '')}
+                onChange={(e) => setFields({ ...fields, [f.name]: e.target.value })}
+              />
+              {f.has_value && (
+                <Popconfirm
+                  title={L('Clear this stored value?', 'مقدار ذخیره‌شده پاک شود؟')}
+                  onConfirm={() => ctx.doAct('save_gateway', { id: gw.id, enabled, fields: {}, clear: [f.name] })}
+                >
+                  <Button danger>{L('Clear', 'پاک‌کردن')}</Button>
+                </Popconfirm>
+              )}
+            </Space.Compact>
           </Field>
         ))}
+        {enabled && !gw.configured && (
+          <Alert
+            type="warning"
+            showIcon
+            title={L(
+              'Enabled but not configured — buyers do not see this gateway until every required field is saved.',
+              'فعال است ولی تنظیم نشده — تا وقتی همهٔ فیلدهای لازم ذخیره نشوند، خریدار این درگاه را نمی‌بیند.',
+            )}
+          />
+        )}
         {gw.webhook_url && (
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            Webhook: <code dir="ltr" style={{ overflowWrap: 'anywhere' }}>{gw.webhook_url}</code>
+            {gw.panel_webhook
+              ? L('Register this webhook URL in the gateway panel: ', 'این آدرس وبهوک را در پنل خود درگاه ثبت کنید: ')
+              : L('Callback URL (sent per order): ', 'آدرس بازگشت/کال‌بک (برای هر سفارش ارسال می‌شود): ')}
+            <code dir="ltr" style={{ overflowWrap: 'anywhere' }}>{gw.webhook_url}</code>
           </Typography.Text>
         )}
         <Space wrap>

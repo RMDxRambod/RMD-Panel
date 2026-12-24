@@ -1,0 +1,251 @@
+// Package publicapi holds the shared contract of the public REST API
+// (1.0.36): scoped API keys, scope checks per route, and the per-key
+// rate limiter. Both the legacy router (internal/api) and the new
+// resource handlers (internal/web) enforce the same rules through
+// here, so a scoped key means the same thing on every /api/v1|v2
+// route. The legacy master key stays valid everywhere with the
+// implicit "admin" scope.
+package publicapi
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Scopes. "read" covers every GET; each write scope covers its
+// resource's mutations (and reads of that resource); "admin" is all.
+const (
+	ScopeRead           = "read"
+	ScopeClientsWrite   = "clients:write"
+	ScopeResellersWrite = "resellers:write"
+	ScopeWalletWrite    = "wallet:write"
+	ScopeOrdersWrite    = "orders:write"
+	ScopeTicketsWrite   = "tickets:write"
+	ScopeNodesWrite     = "nodes:write"
+	ScopeWebhooksWrite  = "webhooks:write"
+	ScopeAdmin          = "admin"
+)
+
+var AllScopes = []string{
+	ScopeRead, ScopeClientsWrite, ScopeResellersWrite, ScopeWalletWrite,
+	ScopeOrdersWrite, ScopeTicketsWrite, ScopeNodesWrite,
+	ScopeWebhooksWrite, ScopeAdmin,
+}
+
+func ValidScope(s string) bool {
+	for _, v := range AllScopes {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeScopes validates and de-duplicates a requested scope list.
+func NormalizeScopes(in []string) ([]string, bool) {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !ValidScope(s) {
+			return nil, false
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out, true
+}
+
+func HasScope(scopes []string, want string) bool {
+	for _, s := range scopes {
+		if s == ScopeAdmin || s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// RequiredScope maps a public-API request to the scope it needs.
+// path is the full URL path (admin prefix already stripped by the
+// mux that mounted /api/v1|v2). Unknown mutations need admin, so a
+// future route never silently inherits a weak scope.
+func RequiredScope(method, path string) string {
+	rest := path
+	for _, p := range []string{"/api/v1", "/api/v2"} {
+		if strings.HasPrefix(rest, p+"/") || rest == p {
+			rest = strings.TrimPrefix(rest, p)
+			break
+		}
+	}
+	read := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+	resource := ""
+	if parts := strings.Split(strings.Trim(rest, "/"), "/"); len(parts) > 0 {
+		resource = parts[0]
+	}
+	// Reseller wallet charges are wallet operations, not reseller CRUD.
+	if resource == "resellers" && strings.Contains(rest, "/wallet") && !read {
+		return ScopeWalletWrite
+	}
+	writeScope := map[string]string{
+		"clients":   ScopeClientsWrite,
+		"resellers": ScopeResellersWrite,
+		"wallet":    ScopeWalletWrite,
+		"orders":    ScopeOrdersWrite,
+		"tickets":   ScopeTicketsWrite,
+		"nodes":     ScopeNodesWrite,
+		"webhooks":  ScopeWebhooksWrite,
+	}[resource]
+	if read {
+		// Key/webhook management reads stay admin/webhooks-scoped:
+		// listing keys is credential metadata, not plain read data.
+		if resource == "api-keys" {
+			return ScopeAdmin
+		}
+		if resource == "webhooks" {
+			return ScopeWebhooksWrite
+		}
+		if resource == "api-key" || resource == "backup" {
+			return ScopeAdmin
+		}
+		return ScopeRead
+	}
+	if writeScope != "" {
+		return writeScope
+	}
+	return ScopeAdmin
+}
+
+// Allowed reports whether scopes may perform method+path. A write
+// scope also reads its own resource (a bot that can renew clients
+// can list them) even without the blanket read scope.
+func Allowed(scopes []string, method, path string) bool {
+	want := RequiredScope(method, path)
+	if HasScope(scopes, want) {
+		return true
+	}
+	if want == ScopeRead {
+		rest := path
+		for _, p := range []string{"/api/v1", "/api/v2"} {
+			rest = strings.TrimPrefix(rest, p)
+		}
+		resource := ""
+		if parts := strings.Split(strings.Trim(rest, "/"), "/"); len(parts) > 0 {
+			resource = parts[0]
+		}
+		if ws := RequiredScope(http.MethodPost, path); ws != ScopeAdmin && resource != "" {
+			return HasScope(scopes, ws)
+		}
+	}
+	return false
+}
+
+// KeyPrefix marks scoped keys (distinct from the master wpdns_live_
+// prefix, so dashboard auth never mistakes one for a session/master).
+const KeyPrefix = "rmd_live_"
+
+// GenerateKey mints a scoped key: rmd_live_ + 48 hex chars (192 bit).
+func GenerateKey() string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	return KeyPrefix + hex.EncodeToString(b)
+}
+
+// HashKey is the stored form of a presented key.
+func HashKey(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// KeyDisplayPrefix is the identifiable head stored/shown in lists.
+func KeyDisplayPrefix(raw string) string {
+	if len(raw) > len(KeyPrefix)+6 {
+		return raw[:len(KeyPrefix)+6] + "…"
+	}
+	return KeyPrefix + "…"
+}
+
+// GenerateSecret mints a webhook signing secret.
+func GenerateSecret() string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	return "whsec_" + hex.EncodeToString(b)
+}
+
+// --- per-key rate limiter (fixed minute window) ---------------------
+
+const (
+	DefaultRatePerMin = 300
+	MasterRatePerMin  = 1200
+)
+
+type rateWindow struct {
+	start time.Time
+	count int
+}
+
+// Limiter is a process-wide fixed-window limiter keyed by API key id
+// ("master" for the legacy key). Windows are per key, so one noisy
+// integration cannot starve another.
+type Limiter struct {
+	mu      sync.Mutex
+	windows map[string]*rateWindow
+	now     func() time.Time
+}
+
+func NewLimiter() *Limiter {
+	return &Limiter{windows: map[string]*rateWindow{}, now: time.Now}
+}
+
+// Allow consumes one request for keyID. It returns the limit, the
+// remaining allowance after this request, and the window reset time.
+// limit<=0 means the default.
+func (l *Limiter) Allow(keyID string, limit int) (bool, int, int, time.Time) {
+	if limit <= 0 {
+		limit = DefaultRatePerMin
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w := l.windows[keyID]
+	if w == nil || now.Sub(w.start) >= time.Minute {
+		w = &rateWindow{start: now}
+		l.windows[keyID] = w
+		// Opportunistic sweep so revoked keys do not accumulate.
+		if len(l.windows) > 512 {
+			for k, v := range l.windows {
+				if now.Sub(v.start) >= time.Minute {
+					delete(l.windows, k)
+				}
+			}
+		}
+	}
+	reset := w.start.Add(time.Minute)
+	if w.count >= limit {
+		return false, limit, 0, reset
+	}
+	w.count++
+	return true, limit, limit - w.count, reset
+}
+
+// SetRateHeaders writes X-RateLimit-* on every authenticated answer.
+func SetRateHeaders(w http.ResponseWriter, limit, remaining int, reset time.Time) {
+	h := w.Header()
+	h.Set("X-RateLimit-Limit", strconv.Itoa(limit))
+	h.Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+}
+
+// Shared is the limiter both routers use, so legacy and new routes
+// draw from the same per-key budget.
+var Shared = NewLimiter()

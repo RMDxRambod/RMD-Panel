@@ -571,6 +571,7 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 		t.Status = "answered"
 		t.UpdatedAt = rt.now
 		rt.saveState()
+		rt.ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
 		u.clearSession()
 		buyerLang := rt.langOf(t.TelegramUserID)
 		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf("%s\n\n%s",

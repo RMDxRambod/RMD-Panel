@@ -676,6 +676,26 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		data.ServerDNS = "127.0.0.1"
 	}
 
+	// A reseller's assigned subscription theme (and its own slogan /
+	// neon) wins over the panel-wide theme on its users' pages.
+	if client != nil && client.OwnerResellerID != "" && ws.db != nil {
+		if reseller, err := ws.db.GetReseller(client.OwnerResellerID); err == nil {
+			if css := ws.resellerThemeCSS(reseller); css != "" {
+				data.ThemeCSS = wrapThemeCSS(css)
+			}
+			if reseller.SubSlogan != "" {
+				data.Slogan = reseller.SubSlogan
+			}
+			if neon := normalizeNeon(reseller.NeonColor); neon != "" {
+				data.NeonCSS = template.HTML("<style>:root{--accent:" + neon +
+					";--neon:" + neon + "}</style>")
+			}
+			if reseller.BrandName != "" {
+				data.Title = reseller.BrandName
+			}
+		}
+	}
+
 	// Prefer the configured domain for the encrypted transports. GetDomain is the
 	// name a certificate was actually issued for, so it is also the only name a
 	// DoT client will accept during the handshake. The dedicated DoH/DoT domain

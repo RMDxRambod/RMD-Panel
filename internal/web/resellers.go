@@ -195,6 +195,10 @@ type resellerInput struct {
 	BillingMode    string   `json:"billing_mode"`
 	TrialDays      int      `json:"trial_days"`
 	TelegramUserID string   `json:"telegram_user_id"`
+	// SubThemeID assigns a subscription theme to this reseller
+	// ("" clears back to the panel theme). Pointer: absent = keep.
+	SubThemeID *string `json:"sub_theme_id"`
+	SubLocked  *bool   `json:"sub_locked"`
 }
 
 func (ws *WebServer) handleAdminResellers(w http.ResponseWriter, r *http.Request) {
@@ -272,6 +276,12 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 		NodeMode: nodeMode, AllowedNodeIDs: in.AllowedNodeIDs,
 		TelegramUserID: strings.TrimSpace(in.TelegramUserID),
 		SubThemeMode:   "dark", CreatedAt: now, UpdatedAt: now,
+		SubThemeID: func() string {
+			if in.SubThemeID != nil {
+				return strings.TrimSpace(*in.SubThemeID)
+			}
+			return ""
+		}(),
 	}
 	if in.TrafficCapGB > 0 {
 		reseller.TrafficCapBytes = int64(in.TrafficCapGB * 1024 * 1024 * 1024)
@@ -310,6 +320,9 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 			_ = ws.db.SaveResellerWallet(*w)
 		}
 	}
+	ws.emitPublicEvent("reseller.created", map[string]any{
+		"id": reseller.ID, "username": reseller.Username, "name": reseller.Name,
+	})
 	return reseller, nil
 }
 
@@ -343,82 +356,9 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
-		ws.settleResellerBilling(reseller.ID, now)
-		if in.Username != "" && in.Username != reseller.Username {
-			if !resellerUsernameRe.MatchString(in.Username) {
-				httpx.WriteJSONError(w, http.StatusBadRequest, "نام کاربری نماینده نامعتبر است")
-				return
-			}
-			reseller.Username = in.Username
-		}
-		if in.Password != "" {
-			if err := crypto.ValidatePasswordStrength(reseller.Username, in.Password); err != nil {
-				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			hash, err := crypto.HashPassword(in.Password)
-			if err != nil {
-				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
-				return
-			}
-			reseller.PasswordHash = hash
-			if ws.sessions != nil {
-				ws.sessions.DeleteForUser("reseller:" + reseller.ID)
-			}
-		}
-		reseller.Name, reseller.BrandName, reseller.NeonColor = in.Name, in.BrandName, in.NeonColor
-		if in.Enabled != nil {
-			reseller.Enabled = *in.Enabled
-		}
-		reseller.MaxUsers = in.MaxUsers
-		reseller.ExpiresAt = in.ExpiresAt
-		if in.TrafficCapGB > 0 {
-			reseller.TrafficCapBytes = int64(in.TrafficCapGB * 1024 * 1024 * 1024)
-		} else {
-			reseller.TrafficCapBytes = 0
-		}
-		if len(in.AllowedPlans) > 0 {
-			reseller.AllowedPlans = in.AllowedPlans
-		}
-		// Node mode is master-admin only; this route is admin-only.
-		if in.NodeMode != "" {
-			if in.NodeMode != database.NodeModeMaster && in.NodeMode != database.NodeModeOwn {
-				httpx.WriteJSONError(w, http.StatusBadRequest, "حالت سرور نامعتبر است")
-				return
-			}
-			reseller.NodeMode = in.NodeMode
-		}
-		if in.AllowedNodeIDs != nil {
-			reseller.AllowedNodeIDs = in.AllowedNodeIDs
-		}
-		if in.TelegramUserID != "" {
-			reseller.TelegramUserID = in.TelegramUserID
-		}
-		reseller.UpdatedAt = now
-		if err := ws.db.SaveReseller(*reseller); err != nil {
+		if err := ws.updateReseller(reseller, in, now, nil); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
-		}
-		if in.BillingMode != "" {
-			wallet, _ := ws.ensureResellerWallet(reseller.ID, in.BillingMode, now, 0)
-			switch in.BillingMode {
-			case database.BillingLegacy, database.BillingPayg, database.BillingTrial:
-				wallet.BillingMode = in.BillingMode
-				wallet.LastBilledAt = now
-				if in.BillingMode == database.BillingTrial {
-					days := in.TrialDays
-					if days <= 0 {
-						days = 1
-					}
-					wallet.TrialEndsAt = now + int64(days)*86400
-					wallet.Suspended = false
-				}
-				_ = ws.db.SaveResellerWallet(*wallet)
-			}
-		}
-		ws.bumpAllGatewayConfigs(now)
-		if ws.clients != nil {
-			ws.clients.Reload()
 		}
 		writeJSON(w, http.StatusOK, ws.viewReseller(reseller, now))
 	case http.MethodDelete:
@@ -463,6 +403,115 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST, PUT, DELETE")
 	}
+}
+
+// updateReseller applies an admin reseller edit. present==nil is
+// the panel's full-form PUT (historical semantics); a present-set
+// (public API PATCH/PUT) applies only the fields actually sent, so
+// a bot toggling "enabled" cannot wipe name/caps by omission.
+func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInput, now int64, present map[string]bool) error {
+	has := func(k string) bool { return present == nil || present[k] }
+	ws.settleResellerBilling(reseller.ID, now)
+	if in.Username != "" && in.Username != reseller.Username {
+		if !resellerUsernameRe.MatchString(in.Username) {
+			return fmt.Errorf("نام کاربری نماینده نامعتبر است")
+		}
+		if _, err := ws.db.GetResellerByUsername(in.Username); err == nil {
+			return fmt.Errorf("این نام کاربری قبلاً استفاده شده است")
+		}
+		reseller.Username = in.Username
+	}
+	if in.Password != "" {
+		if err := crypto.ValidatePasswordStrength(reseller.Username, in.Password); err != nil {
+			return err
+		}
+		hash, err := crypto.HashPassword(in.Password)
+		if err != nil {
+			return err
+		}
+		reseller.PasswordHash = hash
+		if ws.sessions != nil {
+			ws.sessions.DeleteForUser("reseller:" + reseller.ID)
+		}
+	}
+	if has("name") {
+		reseller.Name = in.Name
+	}
+	if has("brand_name") {
+		reseller.BrandName = in.BrandName
+	}
+	if has("neon_color") {
+		reseller.NeonColor = in.NeonColor
+	}
+	if in.Enabled != nil {
+		reseller.Enabled = *in.Enabled
+	}
+	if has("max_users") {
+		reseller.MaxUsers = in.MaxUsers
+	}
+	if has("expires_at") {
+		reseller.ExpiresAt = in.ExpiresAt
+	}
+	if has("traffic_cap_gb") {
+		if in.TrafficCapGB > 0 {
+			reseller.TrafficCapBytes = int64(in.TrafficCapGB * 1024 * 1024 * 1024)
+		} else {
+			reseller.TrafficCapBytes = 0
+		}
+	}
+	if len(in.AllowedPlans) > 0 {
+		reseller.AllowedPlans = in.AllowedPlans
+	}
+	if in.NodeMode != "" {
+		if in.NodeMode != database.NodeModeMaster && in.NodeMode != database.NodeModeOwn {
+			return fmt.Errorf("حالت سرور نامعتبر است")
+		}
+		reseller.NodeMode = in.NodeMode
+	}
+	if in.AllowedNodeIDs != nil {
+		reseller.AllowedNodeIDs = in.AllowedNodeIDs
+	}
+	if in.TelegramUserID != "" {
+		reseller.TelegramUserID = in.TelegramUserID
+	}
+	if in.SubThemeID != nil {
+		themeID := strings.TrimSpace(*in.SubThemeID)
+		if themeID != "" && !ws.themeExists(themeID) {
+			return fmt.Errorf("تم پیدا نشد")
+		}
+		reseller.SubThemeID = themeID
+	}
+	if in.SubLocked != nil {
+		reseller.SubLocked = *in.SubLocked
+	}
+	reseller.UpdatedAt = now
+	if err := ws.db.SaveReseller(*reseller); err != nil {
+		return err
+	}
+	if in.BillingMode != "" {
+		wallet, _ := ws.ensureResellerWallet(reseller.ID, in.BillingMode, now, 0)
+		switch in.BillingMode {
+		case database.BillingLegacy, database.BillingPayg, database.BillingTrial:
+			if wallet != nil {
+				wallet.BillingMode = in.BillingMode
+				wallet.LastBilledAt = now
+				if in.BillingMode == database.BillingTrial {
+					days := in.TrialDays
+					if days <= 0 {
+						days = 1
+					}
+					wallet.TrialEndsAt = now + int64(days)*86400
+					wallet.Suspended = false
+				}
+				_ = ws.db.SaveResellerWallet(*wallet)
+			}
+		}
+	}
+	ws.bumpAllGatewayConfigs(now)
+	if ws.clients != nil {
+		ws.clients.Reload()
+	}
+	return nil
 }
 
 func (ws *WebServer) handleAdminResellerWallet(w http.ResponseWriter, r *http.Request, reseller *database.Reseller, now int64) {
@@ -926,6 +975,7 @@ type resellerSettingsInput struct {
 	SubDomain          string `json:"sub_domain"`
 	SubThemeMode       string `json:"sub_theme_mode"`
 	SubBgColor         string `json:"sub_bg_color"`
+	SubThemeID         string `json:"sub_theme_id"`
 	BotToken           string `json:"bot_token"`
 	ClearBotToken      bool   `json:"clear_bot_token"`
 	BotEnabled         *bool  `json:"bot_enabled"`
@@ -960,6 +1010,9 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 			reseller.BrandName, reseller.NeonColor = in.BrandName, in.NeonColor
 			reseller.SubSlogan, reseller.SubDomain = in.SubSlogan, strings.ToLower(strings.TrimSpace(in.SubDomain))
 			reseller.SubThemeMode, reseller.SubBgColor = in.SubThemeMode, in.SubBgColor
+			if in.SubThemeID == "" || ws.themeExists(in.SubThemeID) {
+				reseller.SubThemeID = in.SubThemeID
+			}
 		}
 		tokenChanged := false
 		if in.ClearBotToken {

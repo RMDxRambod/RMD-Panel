@@ -1878,7 +1878,11 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
         node = master.get_logical_node(conn, user["node_id"])
         if node:
             master.bump_gateway_config(conn, node["gateway_id"], now)
-        return master.get_node_user(conn, user["id"])
+        fresh = master.get_node_user(conn, user["id"])
+        master.emit_webhook_event(conn, "client.renewed", {
+            "client": master._rest_client_json(conn, fresh, now)},
+            now=now)
+        return fresh
 
     nodes = _candidate_nodes(
         conn, owner, plan,
@@ -1921,7 +1925,11 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
             master.track_reseller_user_billing(
                 conn, user_id, owner, now)
         master.bump_gateway_config(conn, node["gateway_id"], now)
-        return master.get_node_user(conn, user_id)
+        fresh = master.get_node_user(conn, user_id)
+        master.emit_webhook_event(conn, "client.created", {
+            "client": master._rest_client_json(conn, fresh, now)},
+            now=now)
+        return fresh
     raise last_err or ProvisionError("no node available")
 
 
@@ -2017,7 +2025,15 @@ def provision_reseller(app, conn, offer, telegram_user_id,
             "ON g.id=n.gateway_id WHERE n.enabled=1 AND "
             "g.enabled=1 AND g.approval_status='approved' "
             "AND g.owner_reseller_id=''", (reseller_id,))
-    return master.get_reseller(conn, reseller_id), username, password
+    fresh = master.get_reseller(conn, reseller_id)
+    master.emit_webhook_event(conn, "reseller.created", {
+        "reseller": {"id": fresh["id"],
+                     "username": fresh["username"],
+                     "name": fresh["name"],
+                     "brand_name": fresh["brand_name"],
+                     "node_mode": master.reseller_node_mode(fresh)}},
+        now=now)
+    return fresh, username, password
 
 
 def subscription_url(app, conn, user, owner):
@@ -2219,7 +2235,14 @@ def wallet_move(conn, scope, telegram_user_id, amount, kind,
         "amount,kind,order_id,created_at) VALUES(?,?,?,?,?,?,?)",
         (uuid.uuid4().hex, scope, str(telegram_user_id), amount,
          kind, order_id, now))
-    return wallet_balance(conn, scope, telegram_user_id)
+    balance = wallet_balance(conn, scope, telegram_user_id)
+    if amount > 0:
+        master.emit_webhook_event(conn, "wallet.charged", {
+            "scope": scope,
+            "telegram_user_id": str(telegram_user_id),
+            "amount_toman": amount, "balance_toman": balance,
+            "kind": kind, "order_id": order_id or None}, now=now)
+    return balance
 
 
 # An unpaid gateway order holds its discount reservation for at
@@ -2655,6 +2678,13 @@ def post_trust_purchase(app, conn, order):
     return False
 
 
+def _emit_order_paid(conn, order_id, now):
+    order = get_order(conn, order_id)
+    if order is not None:
+        master.emit_webhook_event(conn, "order.paid", {
+            "order": master._rest_order_json(order)}, now=now)
+
+
 def approve_order(app, conn, order_id, decided_by, lang="fa",
                   now=None):
     """Approve + provision atomically. Returns (order, delivery_text).
@@ -2723,6 +2753,7 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
                 "✅ Wallet charged.\nAmount: %s\nBalance: %s"
                 % (fmt_price(order["price"], lang),
                    fmt_price(balance, lang)))
+        _emit_order_paid(conn, order_id, now)
         return get_order(conn, order_id), text
     if order["kind"] == "panel_wallet":
         if owner != MAIN or not order["renew_reseller_id"]:
@@ -2745,6 +2776,7 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
                 % (fmt_price(order["price"], lang),
                    esc(master.fmt_micro(
                        wallet["balance_micro"]))))
+        _emit_order_paid(conn, order_id, now)
         return get_order(conn, order_id), text
     if not kind_allowed(conn, owner, order["kind"]):
         raise ProvisionError("this product is not on sale")
@@ -2808,6 +2840,7 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
     if cashback:
         text += "\n🎁 کش‌بک %s به کیف پول شما اضافه شد." % \
             fmt_price(cashback, lang)
+    _emit_order_paid(conn, order_id, now)
     return get_order(conn, order_id), text
 
 
@@ -8100,7 +8133,17 @@ class DnsSalesBot:
                  1 if isinstance(message.get("photo"), list)
                  and message.get("photo") else 0, self.app.now(),
                  department))
+            master.emit_webhook_event(conn, "ticket.created", {
+                "ticket": {"id": ticket_id, "scope": self.scope,
+                           "telegram_user_id": str(user_id),
+                           "username": str(user.get("username")
+                                           or ""),
+                           "text": text[:3000],
+                           "department": department,
+                           "status": "open"}},
+                now=self.app.now())
             conn.commit()
+            master.kick_webhook_delivery(self.app)
         except Exception:
             conn.rollback()
         department = str((data or {}).get("department") or "")
@@ -8169,7 +8212,17 @@ class DnsSalesBot:
                           "ticket_reply" if ticket_id
                           else "direct_message", str(target),
                           now=self.app.now())
+                if ticket_id:
+                    master.emit_webhook_event(
+                        conn, "ticket.replied", {
+                            "ticket": {"id": ticket_id,
+                                       "scope": self.scope,
+                                       "telegram_user_id":
+                                           str(target),
+                                       "status": "answered"}},
+                        now=self.app.now())
                 conn.commit()
+                master.kick_webhook_delivery(self.app)
             except Exception:
                 conn.rollback()
             self.send(token, chat_id, esc("✅ پاسخ ارسال شد."))
@@ -11866,7 +11919,11 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                 (app.now(), actor, ticket_id))
             log_admin(conn, scope, actor, "ticket_reply",
                       row["telegram_user_id"], now=app.now())
+            master.emit_webhook_event(conn, "ticket.replied", {
+                "ticket": master._rest_ticket_json(row)},
+                now=app.now())
             conn.commit()
+            master.kick_webhook_delivery(app)
             return back("tickets", note="پاسخ ارسال شد.")
         return back("tickets")
 

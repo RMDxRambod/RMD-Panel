@@ -27,6 +27,21 @@ var ErrInvalidIP = errors.New("invalid IP address")
 // portal API answers it with 409 and never deactivates either account (C-04).
 var ErrDuplicateIPConflict = database.ErrDuplicateIPConflict
 
+// ClientEventHook, when set by the web layer, receives client
+// lifecycle events ("client.created" / "client.renewed" /
+// "client.deleted") for outbound webhooks. It must be fast and
+// non-blocking (the web layer queues async delivery); a nil hook
+// (tests, TUI) means no events. The client copy carries no token
+// expectations — receivers get id/name/expiry only from the sender.
+var ClientEventHook func(event string, client *database.Client, days int)
+
+func emitClientEvent(event string, client *database.Client, days int) {
+	if ClientEventHook != nil && client != nil {
+		cp := *client
+		ClientEventHook(event, &cp, days)
+	}
+}
+
 // ErrInvalidTrafficCycle reports a quota cycle this daemon does not implement. It
 // is a sentinel for the same reason ErrInvalidIP is: a rejected value the operator
 // typed is a 400, and silently reading an unknown cycle as "never reset" would sell
@@ -582,6 +597,7 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	}
 
 	s.reloadCache()
+	emitClientEvent("client.created", &client, req.Days)
 	return &client, nil
 }
 
@@ -774,6 +790,7 @@ func (s *ClientService) RenewClient(id string, days int) error {
 		return err
 	}
 	s.reloadCache()
+	emitClientEvent("client.renewed", client, days)
 	return nil
 }
 
@@ -939,9 +956,11 @@ func (s *ClientService) ListClients() ([]database.Client, error) {
 }
 
 func (s *ClientService) DeleteClient(id string) error {
+	before, _ := s.db.GetClient(id)
 	err := s.db.DeleteClient(id)
 	if err == nil {
 		s.reloadCache()
+		emitClientEvent("client.deleted", before, 0)
 	}
 	return err
 }

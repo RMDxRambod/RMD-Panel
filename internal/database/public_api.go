@@ -1,0 +1,119 @@
+package database
+
+// Public API state (1.0.36): scoped API keys, outbound webhooks,
+// their delivery log and idempotency records for money operations.
+// One sealed settings record ("public_api") so webhook secrets sit
+// encrypted at rest exactly like gateway secrets; API keys themselves
+// are stored only as SHA-256 hashes (the raw key is shown once).
+
+const publicAPISettingKey = "public_api"
+
+// PublicAPIKey is one scoped key. Hash is hex SHA-256 of the raw key;
+// Prefix is the visible head (rmd_live_ + 6 chars) for identification.
+type PublicAPIKey struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Prefix     string   `json:"prefix"`
+	Hash       string   `json:"hash"`
+	Scopes     []string `json:"scopes"`
+	RatePerMin int      `json:"rate_per_min,omitempty"`
+	CreatedAt  int64    `json:"created_at"`
+	LastUsedAt int64    `json:"last_used_at,omitempty"`
+	RevokedAt  int64    `json:"revoked_at,omitempty"`
+}
+
+// PublicWebhook is one outbound event subscription. Secret signs
+// every delivery (HMAC-SHA256); it is sealed with the record and
+// never returned by list views after creation.
+type PublicWebhook struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name,omitempty"`
+	URL       string   `json:"url"`
+	Events    []string `json:"events"`
+	Secret    string   `json:"secret"`
+	Enabled   bool     `json:"enabled"`
+	CreatedAt int64    `json:"created_at"`
+	UpdatedAt int64    `json:"updated_at"`
+}
+
+// PublicWebhookDelivery is one delivery attempt outcome (final
+// attempt of a retry chain, or the successful one).
+type PublicWebhookDelivery struct {
+	ID         string `json:"id"`
+	WebhookID  string `json:"webhook_id"`
+	Event      string `json:"event"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Attempts   int    `json:"attempts"`
+	Success    bool   `json:"success"`
+	Error      string `json:"error,omitempty"`
+	DurationMS int64  `json:"duration_ms,omitempty"`
+	CreatedAt  int64  `json:"created_at"`
+}
+
+// PublicIdempotencyRecord stores the first response of a money
+// operation under a caller-supplied Idempotency-Key (hashed with the
+// route and the API key id), so a retried charge never double-applies.
+type PublicIdempotencyRecord struct {
+	Key       string `json:"key"` // hash, never the raw header
+	Status    int    `json:"status"`
+	Body      string `json:"body"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type PublicAPIState struct {
+	Keys        []PublicAPIKey            `json:"keys,omitempty"`
+	Webhooks    []PublicWebhook           `json:"webhooks,omitempty"`
+	Deliveries  []PublicWebhookDelivery   `json:"deliveries,omitempty"`
+	Idempotency []PublicIdempotencyRecord `json:"idempotency,omitempty"`
+}
+
+const (
+	maxPublicDeliveries  = 200
+	maxPublicIdempotency = 500
+)
+
+// LoadPublicAPIState reads the record (empty when absent).
+func (db *DB) LoadPublicAPIState() PublicAPIState {
+	var st PublicAPIState
+	if db != nil {
+		_ = db.GetSetting(publicAPISettingKey, &st)
+	}
+	return st
+}
+
+// MutatePublicAPIState runs fn against the state under the store
+// lock and persists it once. fn returning an error aborts the save.
+func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
+	if db == nil {
+		return nil
+	}
+	db.publicAPIMu.Lock()
+	defer db.publicAPIMu.Unlock()
+	st := db.LoadPublicAPIState()
+	if err := fn(&st); err != nil {
+		return err
+	}
+	if len(st.Deliveries) > maxPublicDeliveries {
+		st.Deliveries = st.Deliveries[len(st.Deliveries)-maxPublicDeliveries:]
+	}
+	if len(st.Idempotency) > maxPublicIdempotency {
+		st.Idempotency = st.Idempotency[len(st.Idempotency)-maxPublicIdempotency:]
+	}
+	return db.SetSetting(publicAPISettingKey, st)
+}
+
+// FindPublicAPIKeyByHash resolves a presented key hash to its record
+// (nil when unknown or revoked).
+func (db *DB) FindPublicAPIKeyByHash(hash string) *PublicAPIKey {
+	if db == nil || hash == "" {
+		return nil
+	}
+	st := db.LoadPublicAPIState()
+	for i := range st.Keys {
+		if st.Keys[i].Hash == hash && st.Keys[i].RevokedAt == 0 {
+			k := st.Keys[i]
+			return &k
+		}
+	}
+	return nil
+}

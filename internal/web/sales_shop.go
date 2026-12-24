@@ -781,6 +781,9 @@ func (rt *salesBotRuntime) createTicketDept(u *salesBotUser, text, department st
 	}
 	rt.state.Tickets[strconv.FormatInt(t.ID, 10)] = t
 	rt.saveState()
+	rt.ws.emitPublicEvent("ticket.created", map[string]any{
+		"id": t.ID, "telegram_user_id": t.TelegramUserID, "department": t.Department,
+	})
 	rt.notifyAdminTicket(t)
 	return t
 }

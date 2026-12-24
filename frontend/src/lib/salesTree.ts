@@ -1,5 +1,5 @@
 // The bot web panel tree — exactly the host panel's Faoxima tree:
-// three groups (management / configuration / settings), 27 pages,
+// three groups (management / configuration / settings),
 // each a real /sales?tab=… page backed by /api/sales-panel.
 export interface SalesTreeItem {
   key: string // tab or tab&sub=…
@@ -49,6 +49,21 @@ export const SALES_TREE: Array<{ groupFa: string; groupEn: string; items: SalesT
       { key: 'appearance&sub=misc', fa: 'تنظیمات متفرقه', en: 'Misc settings' },
       { key: 'appearance&sub=trust', fa: 'کانال اعتماد', en: 'Trust channel' },
       { key: 'appearance&sub=banners', fa: 'تنظیم بنر', en: 'Banners' },
+      // Every payment gateway has its own settings page (all 15),
+      // same real config the bot admin menu edits.
+      { key: 'pay&sub=zarinpal', fa: 'زرین‌پال', en: 'Zarinpal' },
+      { key: 'pay&sub=tronado', fa: 'ترونادو (ترون)', en: 'Tronado (TRX)' },
+      { key: 'pay&sub=tonpay', fa: 'تون‌پی', en: 'TonPay' },
+      { key: 'pay&sub=cubepay', fa: 'کیوب‌پی', en: 'CubePay' },
+      { key: 'pay&sub=blupal', fa: 'بلوپال', en: 'BluPal' },
+      { key: 'pay&sub=variza', fa: 'واریزا', en: 'Variza' },
+      { key: 'pay&sub=abangateway', fa: 'آبان گیت‌وی', en: 'AbanGateway' },
+      { key: 'pay&sub=nowpayments', fa: 'ناوپیمنتس (کریپتو)', en: 'NOWPayments' },
+      { key: 'pay&sub=plisio', fa: 'پلیسیو (ترون)', en: 'Plisio (TRX)' },
+      { key: 'pay&sub=atlaspay', fa: 'اطلس‌پی', en: 'AtlasPay' },
+      { key: 'pay&sub=rialit', fa: 'ریالیت', en: 'Rialit' },
+      { key: 'pay&sub=tetraminator', fa: 'تترامیناتور', en: 'Tetraminator' },
+      { key: 'pay&sub=residesh', fa: 'رسیدش (کارت دقیق)', en: 'Residesh' },
       { key: 'pay&sub=custom_api', fa: 'درگاه سفارشی API', en: 'Custom API gateway' },
       { key: 'pay&sub=payment_connector', fa: 'کانکتور پرداخت', en: 'Payment connector' },
     ],

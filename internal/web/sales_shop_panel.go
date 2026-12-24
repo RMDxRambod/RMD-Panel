@@ -515,6 +515,9 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 			return nil, "", err
 		}
 	}
+	ws.emitPublicEvent("reseller.created", map[string]any{
+		"id": reseller.ID, "username": reseller.Username, "name": reseller.Name,
+	})
 	return reseller, password, nil
 }
 

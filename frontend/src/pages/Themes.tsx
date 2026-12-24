@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Button, Card, Col, Empty, Input, Popconfirm, Row, Space, Tag, Typography, Upload } from 'antd'
+import { App, Button, Card, Col, Empty, Input, Popconfirm, Row, Select, Space, Tag, Typography, Upload } from 'antd'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router'
@@ -35,6 +35,7 @@ interface ThemesData {
   builtin: BuiltinTheme[]
   imported: ImportedTheme[] | null
   active_id: string
+  resellers?: Array<{ reseller_id: string; username: string; name?: string; theme_id: string; locked: boolean }>
 }
 
 function Preview({ style, fa }: { style: ThemeStyle; fa: boolean }) {
@@ -224,6 +225,36 @@ export default function Themes() {
           </Col>
         ))}
       </Row>
+      {(themes.data?.resellers ?? []).length > 0 && (
+        <Card title={L('Theme per reseller', 'تم اختصاصی هر نماینده')}>
+          <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+            <Typography.Text type="secondary">
+              {L(
+                'The assigned theme applies on that reseller’s users’ subscription page instead of the panel theme.',
+                'تم اختصاص‌یافته روی صفحهٔ اشتراک کاربران همان نماینده اعمال می‌شود، جای تم کلی پنل.',
+              )}
+            </Typography.Text>
+            {(themes.data?.resellers ?? []).map((r) => (
+              <div key={r.reseller_id} style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                <b style={{ flex: 1, minWidth: 140 }}>
+                  {r.name || r.username} <Typography.Text type="secondary">@{r.username}</Typography.Text>
+                </b>
+                <Select
+                  style={{ minWidth: 230 }}
+                  value={r.theme_id ?? ''}
+                  loading={act.isPending}
+                  onChange={(themeId) => act.mutate({ action: 'assign', id: themeId, reseller_id: r.reseller_id })}
+                  options={[
+                    { value: '', label: L('Panel default theme', 'تم پیش‌فرض پنل') },
+                    ...(themes.data?.builtin ?? []).map((t) => ({ value: t.id, label: fa ? t.name_fa : t.name_en })),
+                    ...(themes.data?.imported ?? []).map((t) => ({ value: t.id, label: t.name })),
+                  ]}
+                />
+              </div>
+            ))}
+          </Space>
+        </Card>
+      )}
       {(themes.data?.imported ?? []).length > 0 && (
         <Typography.Text type="secondary">
           {L('Imported themes are managed under “Import theme”.', 'تم‌های واردشده در «وارد کردن تم» مدیریت می‌شوند.')}

@@ -559,3 +559,13 @@ TSbcBbpcTiHtXUKNifQZf3e6Mua5dT2Tvm
   <sub>ساخته‌شده برای اپراتوری که یک پنل، محدودیت صادقانه و فروشگاهی می‌خواهد که خودش بچرخد. 🎮</sub>
 </p>
 
+
+
+## API و توسعه‌دهنده
+
+ربات جدا یا سایت خودتان را با API کامل هر دو پنل وصل کنید: کلیدهای scoped، وبهوک امضاشده، مستندات فارسی و مثال آمادهٔ Python/Node/PHP.
+
+- [مستندات API فارسی](docs/API-FA.md)
+- [English API guide](docs/API-EN.md)
+- [مثال‌ها](integrations/examples/)
+- مستندات داخل پنل: `/api/v1/docs` و OpenAPI در `/api/v1/openapi.json`

@@ -70,6 +70,10 @@ type WebServer struct {
 	// reminder scheduler and bot-settings saves all mutate the same
 	// settings/state records, so they take turns instead of racing.
 	salesBotMu sync.Mutex
+	// node online/offline webhook transitions (public_webhooks.go)
+	nodeStateMu     sync.Mutex
+	nodeOnlineState map[string]bool
+	nodeWatchOnce   sync.Once
 	// salesScope is "" for the master bot or a reseller ID while a
 	// reseller bot pass runs under salesBotMu (sales_shop_panel.go).
 	salesScope   string
@@ -208,6 +212,19 @@ func NewWebServer(
 	// not be able to rotate the REST key through /api/v1/api-key when
 	// /api/settings/regenerate-api-key would demand the code.
 	apiInst.SetTOTPGate(ws.totpRequestGate)
+	// Client lifecycle -> outbound webhooks (async inside emit).
+	service.ClientEventHook = func(event string, client *database.Client, days int) {
+		ws.emitPublicEvent(event, map[string]any{
+			"id": client.ID, "name": client.Name, "days": days,
+			"enabled": client.Enabled, "owner_reseller_id": client.OwnerResellerID,
+			"expires_at": func() int64 {
+				if client.ExpiresAt.IsZero() {
+					return 0
+				}
+				return client.ExpiresAt.Unix()
+			}(),
+		})
+	}
 	return ws
 }
 
@@ -675,6 +692,9 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 
 	// 1. Attach REST API v1
 	ws.api.RegisterRoutes(mux)
+	// Public API resources (nodes/resellers/wallet/orders/tickets/
+	// plans/api-keys/webhooks + openapi.json) on v1 and v2.
+	ws.registerPublicAPI(mux)
 
 	// 2. DNS-over-HTTPS (DoH) endpoint
 	if ws.dohHandler != nil {

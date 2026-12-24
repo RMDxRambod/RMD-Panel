@@ -84,6 +84,10 @@ type Reseller struct {
 	SubThemeMode string `json:"sub_theme_mode,omitempty"`
 	SubBgColor   string `json:"sub_bg_color,omitempty"`
 	SubLocked    bool   `json:"sub_locked,omitempty"`
+	// SubThemeID is the subscription theme assigned to this reseller
+	// (built-in or imported theme id from the themes page; "" = the
+	// panel-wide theme). Applied on this reseller's users' /sub page.
+	SubThemeID string `json:"sub_theme_id,omitempty"`
 
 	CreatedAt int64 `json:"created_at"`
 	UpdatedAt int64 `json:"updated_at"`
