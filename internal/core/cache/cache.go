@@ -26,11 +26,58 @@ const maxNameLen = 255
 // not collision resistance against an adversary who already knows the key.
 var shardSeed = maphash.MakeSeed()
 
+// Variant is the part of a query that changes what answer is correct, beyond
+// the question itself. DO decides whether DNSSEC records belong in the answer
+// at all, and CD tells the resolver to skip validation, so a CD answer may be
+// one a validating client must never be served (and vice versa). Keying only
+// on the question served whichever variant was fetched first to everyone.
+//
+// AD in the query is deliberately not part of the variant: it changes only
+// whether the AD bit may be echoed back, not the records, so it is applied
+// when a cached answer is rebuilt for a request (see LookupRequest).
+type Variant struct {
+	DO bool // EDNS0 DNSSEC OK
+	CD bool // Checking Disabled
+}
+
+// VariantOf extracts the cache variant a request belongs to. A request with
+// no OPT record is DO=0, exactly as a resolver upstream would read it.
+func VariantOf(req *dns.Msg) Variant {
+	if req == nil {
+		return Variant{}
+	}
+	v := Variant{CD: req.CheckingDisabled}
+	if opt := req.IsEdns0(); opt != nil {
+		v.DO = opt.Do()
+	}
+	return v
+}
+
+func (v Variant) flags() byte {
+	var f byte
+	if v.DO {
+		f |= 1
+	}
+	if v.CD {
+		f |= 2
+	}
+	return f
+}
+
 type cacheEntry struct {
+	// msg is stored stripped of its OPT record and with AD/CD cleared: those
+	// describe the exchange that fetched it, not the answer, and replaying
+	// them handed one client's EDNS0 options (an ECS echo above all) and
+	// validation bits to the next client. LookupRequest rebuilds them from
+	// the request being answered.
 	msg      *dns.Msg
 	cachedAt time.Time
 	expireAt time.Time
 	origTTL  uint32
+
+	// authenticated is the AD bit the upstream set, kept apart from msg so
+	// it can be re-applied only to a request entitled to see it.
+	authenticated bool
 }
 
 type cacheShard struct {
@@ -126,36 +173,46 @@ func (c *Cache) getShard(key string) *cacheShard {
 // Type and class are written as their raw 16-bit values rather than looked up in
 // dns.TypeToString/dns.ClassToString: two map lookups per query bought nothing
 // but a human-readable key that nothing ever reads. They go in front of the name,
-// not after it, so the four fixed-width bytes can never be confused with part of
-// a name and two different (name, type, class) triples can never derive the same
-// key. strings.ToLower returns the original string untouched when there is no
+// not after it, so the fixed-width prefix can never be confused with part of
+// a name and two different questions can never derive the same key. The last
+// prefix byte is the DO/CD variant: the same question asked with DNSSEC records
+// wanted, or with validation disabled, is a different answer and gets its own
+// entry. strings.ToLower returns the original string untouched when there is no
 // uppercase to fold. The scratch array is sized for the 255-byte DNS name limit
-// plus the four prefix bytes, so on the lookup path — where the key is not
+// plus the five prefix bytes, so on the lookup path — where the key is not
 // retained — it stays on the stack.
-func (c *Cache) cacheKey(q dns.Question) string {
+func (c *Cache) cacheKey(q dns.Question, v Variant) string {
 	name := strings.ToLower(q.Name)
 
-	var scratch [maxNameLen + 4]byte
+	var scratch [maxNameLen + 5]byte
 	var buf []byte
 	if len(name) <= maxNameLen {
 		buf = scratch[:0]
 	} else {
-		buf = make([]byte, 0, len(name)+4)
+		buf = make([]byte, 0, len(name)+5)
 	}
 
 	buf = binary.BigEndian.AppendUint16(buf, q.Qtype)
 	buf = binary.BigEndian.AppendUint16(buf, q.Qclass)
+	buf = append(buf, v.flags())
 	buf = append(buf, name...)
 	return string(buf)
 }
 
-// Get returns a cached DNS message if present and unexpired, with adjusted TTLs.
+// Get returns a cached DNS message if present and unexpired, with adjusted TTLs,
+// for the plain (DO=0, CD=0) variant. GetVariant addresses the other variants,
+// and LookupRequest is the one the resolver uses: it also rebuilds the OPT
+// record and AD/CD bits for the request being answered.
 //
 // This is the strict lookup: an expired entry is a miss and is reclaimed on the
 // spot. The resolver uses Lookup instead, which will serve an expired entry for a
 // short grace window while a replacement is fetched — see prefetch.go.
 func (c *Cache) Get(q dns.Question) *dns.Msg {
-	key := c.cacheKey(q)
+	return c.GetVariant(q, Variant{})
+}
+
+func (c *Cache) GetVariant(q dns.Question, v Variant) *dns.Msg {
+	key := c.cacheKey(q, v)
 	shard := c.getShard(key)
 
 	shard.mu.RLock()
@@ -189,13 +246,44 @@ func (c *Cache) Get(q dns.Question) *dns.Msg {
 	return resp
 }
 
-// Put caches a DNS message
+// Put caches a DNS message under the plain (DO=0, CD=0) variant.
 func (c *Cache) Put(q dns.Question, msg *dns.Msg) {
+	c.PutVariant(q, Variant{}, msg)
+}
+
+// PutRequest caches the answer to req under req's own DO/CD variant. This is
+// the resolver's write path: the variant comes from the query that produced
+// the answer, never from the answer itself, whose OPT record describes the
+// upstream exchange rather than what the client asked for.
+func (c *Cache) PutRequest(req, msg *dns.Msg) {
+	if req == nil || len(req.Question) != 1 {
+		return
+	}
+	c.PutVariant(req.Question[0], VariantOf(req), msg)
+}
+
+func (c *Cache) PutVariant(q dns.Question, v Variant, msg *dns.Msg) {
 	if msg == nil || len(msg.Question) == 0 {
 		return
 	}
 	// Do not cache errors except NXDOMAIN
 	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		return
+	}
+	// A truncated answer is an incomplete answer. The client path never
+	// caches one, but a background refresh can receive one when the TCP
+	// retry also fails; storing it would poison the entry and every later
+	// client — TCP included — would be served TC=1 from cache.
+	if msg.Truncated {
+		return
+	}
+	// A negative answer without an SOA carries no lifetime anyone vouched
+	// for (RFC 2308 §5 derives it from the SOA). Caching one anyway held it
+	// for the configured floor, so a name created seconds later — or a type
+	// added to an existing name — kept answering "not there" on no authority
+	// at all. Refusing costs one upstream query per repeat; guessing costs
+	// correctness.
+	if isNegative(msg) && !hasSOA(msg.Ns) {
 		return
 	}
 
@@ -207,7 +295,7 @@ func (c *Cache) Put(q dns.Question, msg *dns.Msg) {
 	// Clamp into the configured [minTTL, maxTTL] window.
 	minTTL = min(max(minTTL, c.minTTL), c.maxTTL)
 
-	key := c.cacheKey(q)
+	key := c.cacheKey(q, v)
 	shard := c.getShard(key)
 
 	// Copy before clamping: the caller's message is the one being sent to the
@@ -215,12 +303,25 @@ func (c *Cache) Put(q dns.Question, msg *dns.Msg) {
 	stored := msg.Copy()
 	c.ClampTTLs(stored)
 
+	// Strip what belongs to the fetching exchange, not the answer: the OPT
+	// record (whose options include any ECS the upstream echoed, scoped to
+	// whoever fetched it) and the AD/CD bits. LookupRequest rebuilds all of
+	// it from the request being answered; the upstream's AD survives only as
+	// the entry's authenticated flag. Nothing is lost with the OPT record
+	// itself: only NOERROR/NXDOMAIN are cached, so its extended-rcode field
+	// is zero by construction.
+	stripOPT(stored)
+	authenticated := stored.AuthenticatedData
+	stored.AuthenticatedData = false
+	stored.CheckingDisabled = false
+
 	now := time.Now()
 	entry := &cacheEntry{
-		msg:      stored,
-		cachedAt: now,
-		expireAt: now.Add(time.Duration(minTTL) * time.Second),
-		origTTL:  minTTL,
+		msg:           stored,
+		cachedAt:      now,
+		expireAt:      now.Add(time.Duration(minTTL) * time.Second),
+		origTTL:       minTTL,
+		authenticated: authenticated,
 	}
 
 	shard.mu.Lock()
@@ -229,6 +330,74 @@ func (c *Cache) Put(q dns.Question, msg *dns.Msg) {
 	}
 	shard.entries[key] = entry
 	shard.mu.Unlock()
+}
+
+// isNegative reports whether msg is a negative answer: NXDOMAIN, or a NOERROR
+// with an empty answer section (NODATA). A NOERROR carrying records — a CNAME
+// chain that ends elsewhere, say — is a positive answer with its own TTLs.
+func isNegative(msg *dns.Msg) bool {
+	return msg.Rcode == dns.RcodeNameError ||
+		(msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0)
+}
+
+func hasSOA(rrs []dns.RR) bool {
+	for _, rr := range rrs {
+		if _, ok := rr.(*dns.SOA); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// stripOPT removes every OPT record from a message, in whichever section a
+// confused or hostile upstream put it. Only the additional section may carry
+// one, but the cache is the wrong place to trust that.
+func stripOPT(msg *dns.Msg) {
+	msg.Answer = withoutOPT(msg.Answer)
+	msg.Ns = withoutOPT(msg.Ns)
+	msg.Extra = withoutOPT(msg.Extra)
+}
+
+func withoutOPT(rrs []dns.RR) []dns.RR {
+	kept := rrs[:0]
+	for _, rr := range rrs {
+		if rr.Header().Rrtype != dns.TypeOPT {
+			kept = append(kept, rr)
+		}
+	}
+	// Do not retain dropped records past the new length.
+	for i := len(kept); i < len(rrs); i++ {
+		rrs[i] = nil
+	}
+	return kept
+}
+
+// responseUDPSize is the EDNS0 buffer size advertised on a rebuilt OPT record.
+// It is this resolver's receive size, not an echo of the client's or the
+// upstream's: 1232 is the size that stays inside an ordinary path MTU.
+const responseUDPSize = 1232
+
+// rebuildForRequest turns a stored answer back into a reply to req: the
+// transaction ID, question and RD come from the request, CD mirrors it, AD is
+// set only when the upstream authenticated the answer AND this client asked
+// to hear about it (AD or DO in the query, RFC 4035 §3.2.3) without disabling
+// checking, and an OPT record is present exactly when the request carried
+// one, with the request's DO bit and no options — an ECS scope or NSID from
+// the fetching exchange never reaches another client.
+func rebuildForRequest(resp, req *dns.Msg, authenticated bool) {
+	resp.Id = req.Id
+	resp.Question = append([]dns.Question(nil), req.Question...)
+	resp.RecursionDesired = req.RecursionDesired
+	resp.CheckingDisabled = req.CheckingDisabled
+
+	reqOpt := req.IsEdns0()
+	do := reqOpt != nil && reqOpt.Do()
+	resp.AuthenticatedData = authenticated && !req.CheckingDisabled && (req.AuthenticatedData || do)
+
+	stripOPT(resp)
+	if reqOpt != nil {
+		resp.SetEdns0(responseUDPSize, do)
+	}
 }
 
 // ClampTTLs pins every record's TTL into the configured [minTTL, maxTTL] window.

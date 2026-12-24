@@ -262,11 +262,7 @@ func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, 
 		return nil, 0, "", errors.New("no upstream resolvers configured")
 	}
 
-	queryMsg := req
-	if ecs != nil {
-		queryMsg = req.Copy()
-		p.attachECS(queryMsg, ecs)
-	}
+	queryMsg := p.prepareQuery(req, ecs)
 
 	if racing && len(upstreams) > 1 {
 		return p.exchangeRacing(queryMsg, upstreams, timeout)
@@ -593,15 +589,71 @@ func (p *UpstreamPool) GetUpstreams() []string {
 	return out
 }
 
+// prepareQuery builds the message actually sent upstream from a client's
+// query. The client's own ECS never goes upstream: it identifies the client's
+// network to every resolver in the pool, and the answer it produces is cached
+// under a key with no subnet in it, so one client's scoped answer would be
+// served to everyone. The only ECS that leaves is the operator-configured one
+// (see attachECS); with none configured, no ECS leaves at all. The copy is
+// made only when there is something to strip or attach, so the common path
+// still sends the caller's message as-is — and the caller's message is never
+// mutated either way.
+func (p *UpstreamPool) prepareQuery(req *dns.Msg, ecs net.IP) *dns.Msg {
+	if ecs == nil && !hasECS(req) {
+		return req
+	}
+	queryMsg := req.Copy()
+	stripECS(queryMsg)
+	if ecs != nil {
+		p.attachECS(queryMsg, ecs)
+	}
+	return queryMsg
+}
+
+// hasECS reports whether a message carries a client-subnet option.
+func hasECS(msg *dns.Msg) bool {
+	opt := msg.IsEdns0()
+	if opt == nil {
+		return false
+	}
+	for _, o := range opt.Option {
+		if o.Option() == dns.EDNS0SUBNET {
+			return true
+		}
+	}
+	return false
+}
+
+// stripECS removes every client-subnet option, leaving the OPT record itself
+// (and its DO bit and other options) in place: the query is still an EDNS0
+// query, it just no longer says where the client sits.
+func stripECS(msg *dns.Msg) {
+	opt := msg.IsEdns0()
+	if opt == nil {
+		return
+	}
+	kept := opt.Option[:0]
+	for _, o := range opt.Option {
+		if o.Option() != dns.EDNS0SUBNET {
+			kept = append(kept, o)
+		}
+	}
+	for i := len(kept); i < len(opt.Option); i++ {
+		opt.Option[i] = nil
+	}
+	opt.Option = kept
+}
+
 // attachECS adds an EDNS0 Client Subnet option scoped to the configured
 // netmask. The address is masked first: sending all four octets with a /24
 // source netmask would leak the exact client host to every upstream.
 //
 // One subnet for the whole resolver, chosen by the operator, rather than each
 // client's own — and that is a decision, not a shortcut. The cache is keyed by
-// (type, class, name) and nothing else, so a per-client subnet would have every
-// CDN answer fetched for one subscriber's city served to every other subscriber
-// from then on: worse routing than sending no ECS at all, and silently wrong.
+// (type, class, DO/CD variant, name) and no subnet, so a per-client subnet
+// would have every CDN answer fetched for one subscriber's city served to
+// every other subscriber from then on: worse routing than sending no ECS at
+// all, and silently wrong.
 // Doing it properly means an RFC 7871 subnet cache — an entry per (name, scope)
 // with the upstream's returned SourceScope deciding what may be shared — which
 // multiplies entry count by the number of distinct client networks and cuts the

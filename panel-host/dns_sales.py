@@ -968,6 +968,7 @@ def bulk_extend_dns(conn, scope, days, now=None):
         "SELECT u.id,u.expires_at,n.gateway_id FROM node_users u "
         "JOIN nodes n ON n.id=u.node_id WHERE "
         "COALESCE(u.reseller_id,'')=?", (owner,)).fetchall()
+    master.settle_reseller_billing(conn, owner, now)
     for row in rows:
         base = max(now, int(row["expires_at"] or 0))
         conn.execute(
@@ -1800,6 +1801,10 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
             expires = values["expires_at"]
         # Renewal deliberately does not touch download_enabled:
         # the user's existing open/closed choice survives renewal.
+        # Settle billing under the old expiry first so the expired
+        # gap is not charged; accrual resumes from the renewal.
+        master.settle_reseller_billing(
+            conn, user["reseller_id"], now)
         conn.execute(
             "UPDATE node_users SET plan=?,traffic_cap_bytes=?,"
             "max_clients=?,expires_at=?,updated_at=? "
@@ -1880,6 +1885,9 @@ def provision_reseller(app, conn, offer, telegram_user_id,
             raise ProvisionError("reseller account not found")
         # PAYG: renewing a panel no longer extends an expiry; the
         # account becomes/stays balance-based with no user cap.
+        # Settle first: a disabled panel's off period is not billed
+        # when this renewal switches it back on.
+        master.settle_reseller_billing(conn, reseller["id"], now)
         conn.execute(
             "UPDATE resellers SET max_users=0,"
             "traffic_cap_bytes=0,allowed_plans=?,expires_at=NULL,"
@@ -1968,10 +1976,9 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
     node = master.get_logical_node(conn, user["node_id"])
     gateway = master.get_gateway(conn, node["gateway_id"]) \
         if node else None
-    dns_addr = ""
-    if gateway:
-        dns_addr = gateway["domain"] or gateway["server_ip"] or \
-            gateway["last_reported_ip"] or ""
+    # gateway_dns_pair already falls back to last_reported_ip,
+    # so bot delivery shows the same primary as every surface.
+    dns_addr = master.gateway_dns_pair(gateway)[0]
     expires = master.fmt_ts(user["expires_at"]) \
         if user["expires_at"] else "—"
     cap = int(user["traffic_cap_bytes"] or 0)
@@ -2431,6 +2438,40 @@ def create_panel_wallet_order(conn, amount, telegram_user_id,
 def get_order(conn, order_id):
     return conn.execute("SELECT * FROM sales_orders WHERE id=?",
                         (order_id,)).fetchone()
+
+
+def claim_gateway_txn(conn, order, txn, only_if_empty=False):
+    """Atomically claim a gateway transaction for one order.
+
+    A single UPDATE ... WHERE NOT EXISTS (backed by the partial
+    unique index on (owner, payment_method, gateway_txn)) so two
+    concurrent callbacks carrying the same payment can never both
+    claim it and approve two orders, whatever status the holder
+    is in. Re-claiming the same txn for the same order is a no-op
+    success (callback retry). With only_if_empty, an order that
+    already recorded a different txn keeps it. Caller commits on
+    success. Returns True when this order holds the txn."""
+    txn = str(txn or "")
+    if not txn:
+        return False
+    sql = (
+        "UPDATE sales_orders SET gateway_txn=? WHERE id=? AND "
+        "NOT EXISTS (SELECT 1 FROM sales_orders other "
+        "WHERE other.id<>sales_orders.id AND other.owner=? AND "
+        "other.payment_method=? AND other.gateway_txn=?)")
+    params = [txn, order["id"], order["owner"],
+              order["payment_method"], txn]
+    if only_if_empty:
+        sql += " AND (gateway_txn='' OR gateway_txn=?)"
+        params.append(txn)
+    try:
+        claim = conn.execute(sql, params)
+    except sqlite3.IntegrityError:
+        # Lost a race against the unique index: the other order
+        # holds this payment.
+        conn.rollback()
+        return False
+    return claim.rowcount > 0
 
 
 def post_trust_purchase(app, conn, order):
@@ -5563,6 +5604,8 @@ class DnsSalesBot:
                 done("panels", "نماینده پیدا نشد.")
                 return
             enabled = 0 if reseller["enabled"] else 1
+            master.settle_reseller_billing(
+                conn, reseller["id"], self.app.now())
             conn.execute(
                 "UPDATE resellers SET enabled=?,updated_at=? "
                 "WHERE id=?",
@@ -5981,6 +6024,8 @@ class DnsSalesBot:
                     "telegram_user_id=? AND "
                     "COALESCE(reseller_id,'')=? AND enabled=1",
                     (str(target), owner)).fetchone()["c"]
+                master.settle_reseller_billing(
+                    conn, owner, self.app.now())
                 conn.execute(
                     "UPDATE node_users SET enabled=?,updated_at=? "
                     "WHERE telegram_user_id=? AND "
@@ -6006,6 +6051,8 @@ class DnsSalesBot:
                         intro="این کاربر پنل ندارد.")
                 else:
                     enabled = 0 if panel["enabled"] else 1
+                    master.settle_reseller_billing(
+                        conn, panel["id"], self.app.now())
                     conn.execute(
                         "UPDATE resellers SET enabled=?,"
                         "updated_at=? WHERE id=?",
@@ -6576,6 +6623,7 @@ class DnsSalesBot:
                 "WHERE u.telegram_user_id=? "
                 "AND COALESCE(u.reseller_id,'')=? "
                 "AND u.enabled=1", (target, owner)).fetchall()
+            master.settle_reseller_billing(conn, owner, now)
             for x in rows:
                 base = max(now, int(x["expires_at"] or 0))
                 conn.execute(
@@ -10199,12 +10247,12 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
         # Paid after the order was rejected/expired: never lose the
         # money silently and never auto-deliver over an admin's
         # rejection. Record the transaction and alert the admins
-        # for manual delivery/refund.
-        if txn:
-            conn.execute(
-                "UPDATE sales_orders SET gateway_txn=? WHERE id=? "
-                "AND (gateway_txn IS NULL OR gateway_txn='')",
-                (txn, order_id))
+        # for manual delivery/refund. The claim is atomic and
+        # unique: if another order already holds this payment, it
+        # is not recorded here a second time (admins still get the
+        # alert below with the txn for manual follow-up).
+        if txn and claim_gateway_txn(
+                conn, order, txn, only_if_empty=True):
             conn.commit()
         try:
             bot = DnsSalesBot(app, order["owner"],
@@ -10226,14 +10274,12 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
             "✅ پرداخت شما ثبت شد؛ سفارش نیازمند پیگیری پشتیبانی "
             "است و به‌زودی بررسی می‌شود.")
     if txn:
-        dup = conn.execute(
-            "SELECT id FROM sales_orders WHERE gateway_txn=? AND "
-            "id<>? AND status='approved'", (txn, order_id)).fetchone()
-        if dup is not None:
+        # Atomic unique claim before approval: one payment can
+        # approve exactly one order, even under concurrent
+        # callbacks or when the holder is not approved yet.
+        if not claim_gateway_txn(conn, order, txn):
+            conn.rollback()
             return respond_page(page_fail)
-        conn.execute(
-            "UPDATE sales_orders SET gateway_txn=? WHERE id=?",
-            (txn, order_id))
         conn.commit()
     bot = DnsSalesBot(app, order["owner"],
                       transport=app.telegram_transport())

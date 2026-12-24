@@ -154,6 +154,13 @@ class FakeServer:
     def fail_next_start(self, unit):
         write(self.state / f"fail-once-{unit}", "1\n", 0o644)
 
+    def fail_daemon_reload(self, always=True):
+        name = "fail-daemon-reload" if always else "fail-daemon-reload-once"
+        write(self.state / name, "1\n", 0o644)
+
+    def unit_active(self, unit):
+        return (self.state / "units" / f"{unit}.active").exists()
+
     def systemctl_log(self):
         log = self.state / "systemctl.log"
         return log.read_text(encoding="utf-8") if log.exists() else ""
@@ -214,7 +221,14 @@ case "$cmd" in
         ;;
     esac ;;
   stop) rm -f "{state}/units/$1.active" ;;
-  daemon-reload) : ;;
+  daemon-reload)
+    if [ -f "{state}/fail-daemon-reload" ]; then
+      echo "daemon-reload failed" >&2; exit 1
+    fi
+    if [ -f "{state}/fail-daemon-reload-once" ]; then
+      rm -f "{state}/fail-daemon-reload-once"
+      echo "daemon-reload failed" >&2; exit 1
+    fi ;;
   *) : ;;
 esac
 exit 0
@@ -652,6 +666,18 @@ class InstallTest(InstallerTestCase):
             self.assertNotIn(f"stop {other}", log)
             self.assertNotIn(f"restart {other}", log)
 
+    def test_fresh_install_daemon_reload_failure_rolls_back(self):
+        self.srv.fail_daemon_reload(always=True)
+        resp = self.install()
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("daemon-reload", resp.stdout + resp.stderr)
+        self.assertFalse((self.srv.root / "opt/rmd-node-node1").exists())
+        self.assertFalse((self.srv.root / "etc/rmd-node-node1").exists())
+        self.assertFalse((self.srv.root /
+                          "etc/systemd/system/rmd-node-node1.service").exists())
+        self.assertFalse((self.srv.state / "users/rmd-node-node1").exists())
+        self.assertFalse(self.srv.unit_active("rmd-node-node1.service"))
+
     def test_gateway_install_conflict_with_foreign_service(self):
         # 53/80/443 already taken by someone else on this IP and it is not
         # our gateway: stop before any change, touch nothing.
@@ -1041,6 +1067,58 @@ class GatewayTest(InstallerTestCase):
         self.assertEqual([p["name"] for p in self.config("gw1")["panels"]],
                          ["gw1"])
 
+    def test_uninstall_connection_keep_data_then_reinstall_same_name(self):
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
+        inst = self.srv.root / "opt/rmd-node-gw1"
+        alpha = inst / "data/panels/alpha"
+        write(alpha / "usage-history.txt", "kept\n", 0o600)
+        resp = self.srv.run(["uninstall", "--gateway", "gw1", "--name",
+                             "alpha", "--keep-data", "--yes"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertEqual([p["name"] for p in self.config("gw1")["panels"]],
+                         ["gw1"])
+        # Data stays, but the deleted connection's code/credential/status
+        # must not make a same-name reinstall look already joined.
+        self.assertEqual((alpha / "usage-history.txt").read_text(), "kept\n")
+        self.assertFalse((alpha / "node-credential.json").exists())
+        self.assertFalse((alpha / "status.json").exists())
+        self.assertEqual((alpha / "join-code").read_text(), "")
+        # Reinstall the same name with its own panel and a fresh code.
+        resp = self.add_node("alpha", PANEL_B, CODE3)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertEqual([p["name"] for p in self.config("gw1")["panels"]],
+                         ["gw1", "alpha"])
+        self.assertTrue((alpha / "node-credential.json").exists())
+        self.assertEqual((alpha / "usage-history.txt").read_text(), "kept\n")
+        self.assertEqual((alpha / "join-code").read_text(), "")
+
+    def test_backup_join_codes_scrubbed_and_backups_pruned(self):
+        inst = self.srv.root / "opt/rmd-node-gw1"
+        backups = inst / "backups"
+        # Old backups leaking a join code in every place it can hide.
+        for prefix in ("pre-connection", "pre-uninstall"):
+            for n in range(5):
+                old = backups / f"{prefix}-alpha-2020010{n}-000000-{n}"
+                write(old / "panel-join-code", CODE2 + "\n", 0o600)
+                write(old / "node.env",
+                      f"WPDNS_NODE_JOIN_CODE={CODE2}\n", 0o600)
+                write(old / "node.json",
+                      json.dumps({"join_code": CODE2}), 0o600)
+                os.utime(old, (1_600_000_000 + n, 1_600_000_000 + n))
+        self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
+        resp = self.srv.run(["uninstall", "--gateway", "gw1", "--name",
+                             "alpha", "--yes"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        for prefix in ("pre-connection", "pre-uninstall"):
+            kept = sorted(backups.glob(prefix + "-*"))
+            self.assertLessEqual(len(kept), 3, prefix)
+            self.assertTrue(kept, prefix)
+        for path in backups.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(
+                    CODE2, path.read_text(encoding="utf-8", errors="ignore"),
+                    str(path))
+
     def test_reinstall_gateway_preserves_all_connections(self):
         self.assertEqual(self.add_node("alpha", PANEL_B, CODE2).returncode, 0)
         before = self.config("gw1")["panels"]
@@ -1114,6 +1192,205 @@ class UpdateUninstallTest(InstallerTestCase):
         self.srv.assert_only_own_service_calls(
             self, ["rmd-node-node1.service", "rmd-node-node1-update.service", "rmd-node-node1-update.path"])
         self.assertEqual(foreign_before, self.srv.foreign_snapshot())
+
+    def test_update_daemon_reload_failure_rolls_back_previous_active(self):
+        inst = self.srv.root / "opt/rmd-node-node1"
+        old_binary = (inst / "bin/rmd-node").read_text(encoding="utf-8")
+        old_config = self.config("node1")
+        credential_before = (
+            inst / "data/panels/node1/node-credential.json").read_bytes()
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+        write(self.srv.fake_binary, '#!/bin/sh\necho "rmd-node fake 2.0.0"\n')
+        # daemon-reload keeps failing: rollback must still restore the
+        # previous binary/config and bring the previous service back.
+        self.srv.fail_daemon_reload(always=True)
+        resp = self.srv.run(["update", "--name", "node1"])
+        self.assertNotEqual(resp.returncode, 0)
+        out = resp.stdout + resp.stderr
+        self.assertIn("daemon-reload", out)
+        self.assertIn("برگشت", out)
+        self.assertIn("فعال است", out)
+        self.assertEqual((inst / "bin/rmd-node").read_text(encoding="utf-8"),
+                         old_binary)
+        self.assertEqual(self.config("node1"), old_config)
+        self.assertEqual(
+            (inst / "data/panels/node1/node-credential.json").read_bytes(),
+            credential_before)
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+        self.assertTrue((self.srv.root / "opt/rmd-node-node2").exists())
+        self.srv.assert_only_own_service_calls(
+            self, ["rmd-node-node1.service", "rmd-node-node1-update.service",
+                   "rmd-node-node1-update.path"])
+
+    def test_uninstall_keep_data_then_reinstall_same_name(self):
+        inst = self.srv.root / "opt/rmd-node-node1"
+        instance_id = self.config("node1")["instance_id"]
+        credential_before = (
+            inst / "data/panels/node1/node-credential.json").read_bytes()
+        # A stale backup leaking the join code must be scrubbed too.
+        stale = inst / "backups/pre-connection-node1-20200101-000000-1"
+        write(stale / "panel-join-code", CODE + "\n", 0o600)
+        write(stale / "node.env", f"WPDNS_NODE_JOIN_CODE={CODE}\n", 0o600)
+        resp = self.srv.run(["uninstall", "--name", "node1",
+                             "--keep-data", "--yes"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertFalse((inst / ".rmd-node-instance").exists())
+        self.assertTrue((inst / ".rmd-node-keep-data").exists())
+        self.assertFalse((self.srv.root /
+                          "etc/systemd/system/rmd-node-node1.service").exists())
+        self.assertFalse(self.srv.unit_active("rmd-node-node1.service"))
+        self.assertEqual((stale / "panel-join-code").read_text(), "")
+        self.assertNotIn(CODE, (stale / "node.env").read_text())
+        # Gone from list, but reinstalling the same name reuses its data.
+        resp = self.srv.run(["list"])
+        self.assertNotIn("node1 |", resp.stdout)
+        resp = self.install("node1", IP1)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertTrue((inst / ".rmd-node-instance").exists())
+        self.assertFalse((inst / ".rmd-node-keep-data").exists())
+        self.assertEqual(self.config("node1")["instance_id"], instance_id)
+        self.assertEqual(
+            (inst / "data/panels/node1/node-credential.json").read_bytes(),
+            credential_before)
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+        self.assertTrue((self.srv.root / "opt/rmd-node-node2").exists())
+
+    def test_uninstall_keep_data_purge_then_reinstall_same_name(self):
+        resp = self.srv.run(["uninstall", "--name", "node1",
+                             "--keep-data", "--purge", "--yes"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertFalse((self.srv.state / "users/rmd-node-node1").exists())
+        resp = self.install("node1", IP1)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertTrue((self.srv.state / "users/rmd-node-node1").exists())
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+
+    def _keep_data_uninstall_node1(self):
+        inst = self.srv.root / "opt/rmd-node-node1"
+        credential_before = (
+            inst / "data/panels/node1/node-credential.json").read_bytes()
+        resp = self.srv.run(["uninstall", "--name", "node1",
+                             "--keep-data", "--yes"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertTrue((inst / ".rmd-node-keep-data").exists())
+        self.assertFalse((inst / ".rmd-node-instance").exists())
+        return inst, credential_before
+
+    def _assert_keep_data_rollback(self, inst, credential_before):
+        # Failed reinstall after uninstall --keep-data must return to
+        # exactly the kept-data state: marker + data back, and no ghost
+        # instance (manifest/unit/etc/update units without a service,
+        # or the deleted service resurrected).
+        self.assertTrue((inst / ".rmd-node-keep-data").exists())
+        self.assertFalse((inst / ".rmd-node-instance").exists())
+        systemd = self.srv.root / "etc/systemd/system"
+        for unit in ("rmd-node-node1.service",
+                     "rmd-node-node1-update.service",
+                     "rmd-node-node1-update.path"):
+            self.assertFalse((systemd / unit).exists(), unit)
+            self.assertFalse(self.srv.unit_active(unit), unit)
+            self.assertFalse(
+                (self.srv.state / "units" / f"{unit}.enabled").exists(),
+                unit)
+        self.assertFalse((self.srv.root / "etc/rmd-node-node1").exists())
+        self.assertEqual(
+            (inst / "data/panels/node1/node-credential.json").read_bytes(),
+            credential_before)
+        self.assertTrue((self.srv.root / "opt/rmd-node-node2").exists())
+
+    def _reinstall_node1_ok(self, inst):
+        resp = self.install("node1", IP1)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertTrue((inst / ".rmd-node-instance").exists())
+        self.assertFalse((inst / ".rmd-node-keep-data").exists())
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+
+    def test_keep_data_reinstall_daemon_reload_failure_rolls_back(self):
+        inst, credential_before = self._keep_data_uninstall_node1()
+        self.srv.fail_daemon_reload(always=True)
+        resp = self.install("node1", IP1)
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("سرویس حذف‌شده برنگشت", resp.stdout + resp.stderr)
+        self._assert_keep_data_rollback(inst, credential_before)
+        # The marker still works: retrying the same name reinstalls.
+        (self.srv.state / "fail-daemon-reload").unlink()
+        self._reinstall_node1_ok(inst)
+
+    def test_keep_data_reinstall_restart_failure_rolls_back(self):
+        inst, credential_before = self._keep_data_uninstall_node1()
+        self.srv.fail_next_start("rmd-node-node1.service")
+        resp = self.install("node1", IP1)
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("سرویس حذف‌شده برنگشت", resp.stdout + resp.stderr)
+        self._assert_keep_data_rollback(inst, credential_before)
+        self._reinstall_node1_ok(inst)
+
+    def test_keep_data_reinstall_cert_failure_rolls_back(self):
+        inst, credential_before = self._keep_data_uninstall_node1()
+        (inst / "certs/node.crt").unlink()
+        (inst / "certs/node.key").unlink()
+        write(self.srv.bin / "openssl",
+              "#!/bin/sh\n"
+              'if [ "$1" = rand ]; then echo abcdef0123; exit 0; fi\n'
+              "exit 1\n")
+        resp = self.install("node1", IP1)
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("سرویس حذف‌شده برنگشت", resp.stdout + resp.stderr)
+        self._assert_keep_data_rollback(inst, credential_before)
+        (self.srv.bin / "openssl").unlink()
+        self._reinstall_node1_ok(inst)
+
+    def test_update_rollback_removes_fresh_update_units_and_helper(self):
+        # Old install predating update units/helper: a failed update
+        # must not leave the freshly written ones behind.
+        inst = self.srv.root / "opt/rmd-node-node1"
+        old_binary = (inst / "bin/rmd-node").read_text(encoding="utf-8")
+        systemd = self.srv.root / "etc/systemd/system"
+        (systemd / "rmd-node-node1-update.service").unlink()
+        (systemd / "rmd-node-node1-update.path").unlink()
+        helper = self.srv.root / "etc/rmd-node-node1/apply-staged-update.sh"
+        helper.unlink()
+        write(self.srv.fake_binary, '#!/bin/sh\necho "rmd-node fake 2.0.0"\n')
+        self.srv.fail_next_start("rmd-node-node1.service")
+        resp = self.srv.run(["update", "--name", "node1"])
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertEqual((inst / "bin/rmd-node").read_text(encoding="utf-8"),
+                         old_binary)
+        self.assertTrue((systemd / "rmd-node-node1.service").exists())
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+        self.assertFalse(
+            (systemd / "rmd-node-node1-update.service").exists())
+        self.assertFalse((systemd / "rmd-node-node1-update.path").exists())
+        self.assertFalse(helper.exists())
+        self.assertFalse(
+            self.srv.unit_active("rmd-node-node1-update.path"))
+        self.assertFalse(
+            (self.srv.state / "units"
+             / "rmd-node-node1-update.path.enabled").exists())
+        # etc/env existed before and stay.
+        self.assertTrue(
+            (self.srv.root / "etc/rmd-node-node1/node.env").exists())
+
+    def test_update_rollback_restores_previous_update_units_and_helper(self):
+        systemd = self.srv.root / "etc/systemd/system"
+        helper = self.srv.root / "etc/rmd-node-node1/apply-staged-update.sh"
+        write(systemd / "rmd-node-node1-update.service",
+              "old-update-unit\n", 0o644)
+        write(systemd / "rmd-node-node1-update.path",
+              "old-update-path\n", 0o644)
+        write(helper, "old-helper\n", 0o755)
+        write(self.srv.fake_binary, '#!/bin/sh\necho "rmd-node fake 2.0.0"\n')
+        self.srv.fail_next_start("rmd-node-node1.service")
+        resp = self.srv.run(["update", "--name", "node1"])
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertEqual(
+            (systemd / "rmd-node-node1-update.service")
+            .read_text(encoding="utf-8"), "old-update-unit\n")
+        self.assertEqual(
+            (systemd / "rmd-node-node1-update.path")
+            .read_text(encoding="utf-8"), "old-update-path\n")
+        self.assertEqual(helper.read_text(encoding="utf-8"), "old-helper\n")
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
 
     def test_restart_only_named_instance(self):
         resp = self.srv.run(["restart", "--name", "node1"])

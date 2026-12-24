@@ -36,8 +36,8 @@ umask 077
 # {arch} در آدرس با amd64 یا arm64 جایگزین می‌شود.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="4dde596793a32a4632ad1892633283cf1291c50e9a623b4ee1f24a1f99052d1f"
-RELEASE_SHA256_ARM64="86a7fa7e50532d575cf03a50c537461f4a0c451780a4e8009f9f6e84289a9679"
+RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
+RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
 
 INSTALL_DIR="/opt/rmd-panel"
 ENV_DIR="/etc/rmd-panel"
@@ -45,6 +45,11 @@ ENV_FILE="${ENV_DIR}/rmd-panel.env"
 SERVICE_NAME="rmd-panel"
 SERVICE_USER="rmd-panel"
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+# یونیت قبلی برای rollback در پوشهٔ فقط‌روت env می‌ماند، نه در
+# INSTALL_DIR: آن پوشه برای کاربر سرویس قابل‌نوشتن است و سرویس می‌توانست
+# آنجا symlink بکارد تا cp روت روی data.db/config بنویسد، یا محتوای
+# جعلی بگذارد تا rollback آن را به‌عنوان یونیت روت نصب کند.
+PREV_UNIT_FILE="${ENV_DIR}/rmd-panel.unit.prev"
 
 # ورودی‌ها: آرگومان بر متغیر محیطی اولویت دارد. فقط همین سه ورودی وجود
 # دارد؛ منبع دانلود/checksum هیچ overrideای ندارد.
@@ -59,6 +64,7 @@ WITH_NODE_GIVEN=0
 RELEASE_SHA256=""
 
 TMP_BIN=""
+BACKUP_DIR=""
 GENERATED_ADMIN_PASSWORD=""
 PANEL_PORT=""
 FRESH_INSTALL=0
@@ -235,6 +241,104 @@ detect_public_ip() {
 admin_path_from_journal() {
     journalctl -u "${SERVICE_NAME}" --no-pager -n 300 2>/dev/null \
         | grep -oE '/[0-9a-f]{16}/dash/' | tail -n 1 | cut -d/ -f2 || true
+}
+
+# سرویس باید ۵ ثانیهٔ پیاپی فعال بماند (کرش‌لوپ هم «بالا نیامدن» است).
+service_stays_up() {
+    local stable=0 attempt=0
+    while [ "${attempt}" -lt 45 ]; do
+        attempt=$((attempt + 1))
+        if systemctl is-active --quiet "${SERVICE_NAME}"; then
+            stable=$((stable + 1))
+            if [ "${stable}" -ge 5 ]; then
+                return 0
+            fi
+        else
+            stable=0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+# کپی یک فایل داخل بکاپ pre-update بدون دنبال‌کردن symlink: منبع
+# symlink (کاشته‌شده در پوشهٔ قابل‌نوشتن سرویس) کپی نمی‌شود و مقصد هم
+# اول پاک می‌شود تا cp از روی symlink مقصد روی فایل دیگری ننویسد.
+copy_into_backup() { # copy_into_backup <src> <dest-name>
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    rm -f "${BACKUP_DIR}/$2"
+    cp -a "$1" "${BACKUP_DIR}/$2"
+    chmod 0600 "${BACKUP_DIR}/$2"
+}
+
+# بکاپ قبل از آپدیت در دو مرحله و در یک پوشه: اول کانفیگ/env قبل از
+# اینکه مهاجرت کانفیگ یا بازنویسی env آن‌ها را عوض کند، بعد دیتابیس و
+# کلید وقتی سرویس متوقف است تا کپی یکدست باشد. مرحلهٔ دوم کانفیگ/env
+# مرحلهٔ اول را بازنویسی نمی‌کند؛ فقط اگر مرحلهٔ اول نبوده (باینری هست
+# ولی کانفیگ نبوده) همان‌ها را هم می‌گیرد.
+backup_pre_update() { # backup_pre_update <config|data>
+    local phase="$1"
+    if [ -z "${BACKUP_DIR}" ]; then
+        BACKUP_DIR="${INSTALL_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)-$$"
+        install -d -o root -g root -m 0700 \
+            "${INSTALL_DIR}/backups" "${BACKUP_DIR}"
+    fi
+    if [ "${phase}" = "config" ]; then
+        copy_into_backup "${INSTALL_DIR}/config.json" config.json
+        copy_into_backup "${ENV_FILE}" rmd-panel.env
+    else
+        copy_into_backup "${INSTALL_DIR}/data.db" data.db
+        copy_into_backup "${INSTALL_DIR}/master.key" master.key
+        [ -f "${BACKUP_DIR}/config.json" ] \
+            || copy_into_backup "${INSTALL_DIR}/config.json" config.json
+        [ -f "${BACKUP_DIR}/rmd-panel.env" ] \
+            || copy_into_backup "${ENV_FILE}" rmd-panel.env
+    fi
+}
+
+# نگه‌داشتن یونیت فعلی برای rollback، بدون دنبال‌کردن symlink در هیچ
+# طرف: یونیت symlink کپی نمی‌شود (محتوای هدفش مال ما نیست) و مقصد در
+# پوشهٔ فقط‌روت اول پاک می‌شود تا cp روی فایل دیگری ننویسد. نسخهٔ
+# قدیمیِ داخل INSTALL_DIR (قابل‌نوشتن سرویس) هم پاک می‌شود؛ rm فقط خود
+# فایل/لینک را برمی‌دارد و هدف symlink را دست نمی‌زند.
+save_prev_unit() {
+    rm -f "${INSTALL_DIR}/.rmd-panel.unit.prev" 2>/dev/null || true
+    if [ -f "${UNIT_FILE}" ] && [ ! -L "${UNIT_FILE}" ]; then
+        mkdir -p "$(dirname "${PREV_UNIT_FILE}")"
+        rm -f "${PREV_UNIT_FILE}"
+        cp -f "${UNIT_FILE}" "${PREV_UNIT_FILE}"
+        chmod 0644 "${PREV_UNIT_FILE}"
+    else
+        rm -f "${PREV_UNIT_FILE}"
+    fi
+}
+
+# برگشت کامل به نسخهٔ قبلی: باینری و یونیت قبلی برمی‌گردند و سرویس قبلی
+# دوباره فعال می‌شود. شکست daemon-reload این برگشت را متوقف نمی‌کند:
+# اگر reload انجام نشده باشد systemd هنوز یونیت قبلیِ بارگذاری‌شده را
+# دارد و restart همان را با باینری قبلی بالا می‌آورد؛ اگر reload بعدی
+# موفق شود هم یونیت برگشته روی دیسک همان قبلی است. نبود باینری قبلی
+# (نصب تازه) یعنی برگشتی در کار نیست و ۱ برمی‌گردد.
+rollback_previous_panel() {
+    # باینری/یونیت قبلی فقط وقتی فایل معمولی‌اند برگردانده می‌شوند؛
+    # symlink در پوشهٔ قابل‌نوشتن سرویس نباید محتوای جعلی را به‌جای
+    # باینری یا یونیت روت بنشاند و مقصد symlink هم اول پاک می‌شود تا
+    # cp از روی آن روی فایل دیگری ننویسد.
+    [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
+        && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ] || return 1
+    systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    mv -f "${INSTALL_DIR}/rmd-panel.prev" "${INSTALL_DIR}/rmd-panel" \
+        || return 1
+    chmod 0755 "${INSTALL_DIR}/rmd-panel"
+    if [ -f "${PREV_UNIT_FILE}" ] && [ ! -L "${PREV_UNIT_FILE}" ]; then
+        rm -f "${UNIT_FILE}"
+        cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}" || return 1
+        chmod 0644 "${UNIT_FILE}"
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 \
+        && service_stays_up
 }
 
 wait_admin_path() {
@@ -547,6 +651,14 @@ install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0750 "${INSTALL_DIR}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 "${INSTALL_DIR}/certs"
 install -d -o root -g root -m 0750 "${ENV_DIR}"
 
+# بکاپ کانفیگ/env نصب موجود همین حالا و قبل از مهاجرت کانفیگ (بخش ۶) و
+# بازنویسی env (بخش ۷) گرفته می‌شود تا بکاپ pre-update وضعیت واقعی
+# قبل از آپدیت باشد، نه بعد از تغییرها. دیتابیس/کلید در بخش ۱۰ و بعد
+# از توقف سرویس به همین پوشه اضافه می‌شود.
+if [ "${FRESH_INSTALL}" = "0" ]; then
+    backup_pre_update config
+fi
+
 # ۶) کانفیگ اولیه (فقط نصب تازه؛ آپدیت کانفیگ و داده را دست نمی‌زند) ----------
 if [ "${FRESH_INSTALL}" = "1" ]; then
     GENERATED_ADMIN_PASSWORD="$(random_hex 12)"
@@ -765,20 +877,26 @@ if [ -d /run/whiteprivatedns ] && ! systemctl is-active --quiet "${SERVICE_NAME}
 fi
 
 systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-if [ -f "${INSTALL_DIR}/rmd-panel" ]; then
+HAD_PREV_BINARY=0
+if [ -f "${INSTALL_DIR}/rmd-panel" ] \
+    && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; then
+    # مقصد اول پاک می‌شود تا symlink کاشته‌شده در پوشهٔ سرویس، cp روت
+    # را روی data.db/config هدایت نکند.
+    rm -f "${INSTALL_DIR}/rmd-panel.prev"
     cp -f "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/rmd-panel.prev"
     chmod 0755 "${INSTALL_DIR}/rmd-panel.prev"
-    # بکاپ قبل از آپدیت (سرویس متوقف است تا دیتابیس یکدست کپی شود).
-    # این بکاپ محلی و رمزنشده است؛ بکاپ اصلی و رمزگذاری‌شده از ربات بکاپ است
-    # و این پوشه را نباید جایی آپلود/ارسال کنید.
-    BACKUP_DIR="${INSTALL_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)"
-    install -d -o root -g root -m 0700 "${INSTALL_DIR}/backups" "${BACKUP_DIR}"
-    for f in config.json data.db master.key; do
-        if [ -f "${INSTALL_DIR}/${f}" ]; then
-            cp -a "${INSTALL_DIR}/${f}" "${BACKUP_DIR}/${f}"
-            chmod 0600 "${BACKUP_DIR}/${f}"
-        fi
-    done
+    HAD_PREV_BINARY=1
+else
+    # باینری قبلیِ معمولی نیست؛ prev کهنه/کاشته‌شده هم نباید rollback
+    # را به نسخهٔ نامربوط برگرداند.
+    rm -f "${INSTALL_DIR}/rmd-panel.prev"
+fi
+if [ -n "${BACKUP_DIR}" ] || [ "${HAD_PREV_BINARY}" = "1" ]; then
+    # مرحلهٔ دوم بکاپ قبل از آپدیت: دیتابیس/کلید حالا که سرویس متوقف
+    # است یکدست کپی می‌شود و کنار کانفیگ/env قبل از تغییر (بخش ۵)
+    # می‌نشیند. این بکاپ محلی و رمزنشده است؛ بکاپ اصلی و رمزگذاری‌شده
+    # از ربات بکاپ است و این پوشه را نباید جایی آپلود/ارسال کنید.
+    backup_pre_update data
     ok "بکاپ قبل از آپدیت گرفته شد: ${BACKUP_DIR} (محلی و رمزنشده؛ ارسالش نکنید)"
     # فقط ۳ بکاپ آخر قبل از آپدیت نگه داشته می‌شود تا دیسک پر نشود.
     # shellcheck disable=SC2012
@@ -799,6 +917,13 @@ ok "باینری پنل نصب شد: ${INSTALL_DIR}/rmd-panel"
 # ۱۱) سرویس systemd --------------------------------------------------------------
 # سوکت کنترلی مسیر ثابت /run/whiteprivatedns دارد؛ systemd آن را با مالک
 # کاربر سرویس و mode دقیق 0700 می‌سازد تا با کاربر اختصاصی سازگار باشد.
+# یونیت فعلی قبل از بازنویسی در مسیر فقط‌روت نگه داشته می‌شود تا اگر
+# daemon-reload یا restart نسخهٔ جدید شکست خورد، rollback یونیت قبلی
+# را هم برگرداند (بدون دنبال‌کردن symlink؛ نگاه کنید به save_prev_unit).
+save_prev_unit
+# یونیت symlink هم با فایل معمولی جایگزین می‌شود تا نوشتن روت از روی
+# لینک روی فایل دیگری ننویسد.
+[ -L "${UNIT_FILE}" ] && rm -f "${UNIT_FILE}"
 cat > "${UNIT_FILE}" <<EOF
 [Unit]
 Description=RMD PANEL — single open-source panel
@@ -832,36 +957,36 @@ WantedBy=multi-user.target
 EOF
 chmod 0644 "${UNIT_FILE}"
 
-systemctl daemon-reload
+# شکست daemon-reload یا restart هم مثل بالا نیامدن نسخهٔ جدید است:
+# سرویس قبلی نباید خاموش بماند؛ rollback باینری/یونیت قبلی را برمی‌گرداند
+# و سرویس قبلی را دوباره فعال می‌کند، بعد نصب با خطای روشن تمام می‌شود.
+if ! systemctl daemon-reload; then
+    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
+        warn "daemon-reload ناموفق بود؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
+        if rollback_previous_panel; then
+            die "آپدیت ناموفق بود (daemon-reload) و پنل به نسخهٔ قبلی برگشت و الان فعال است. داده دست نخورده است. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+        fi
+        die "آپدیت ناموفق بود (daemon-reload) و نسخهٔ قبلی هم فعال نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
+    fi
+    die "daemon-reload ناموفق بود و نصب کامل نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بعد از رفع علت، همین دستور را دوباره اجرا کنید."
+fi
 systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
-systemctl restart "${SERVICE_NAME}" || die "شروع سرویس ناموفق بود. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+if ! systemctl restart "${SERVICE_NAME}"; then
+    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
+        warn "restart نسخهٔ جدید ناموفق بود؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
+        if rollback_previous_panel; then
+            die "آپدیت ناموفق بود (restart) و پنل به نسخهٔ قبلی برگشت و الان فعال است. داده دست نخورده است. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+        fi
+        die "آپدیت ناموفق بود (restart) و نسخهٔ قبلی هم فعال نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
+    fi
+    die "شروع سرویس ناموفق بود. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+fi
 
 # ۱۲) بررسی سلامت ----------------------------------------------------------------
-# سرویس باید ۵ ثانیهٔ پیاپی فعال بماند (کرش‌لوپ هم «بالا نیامدن» حساب می‌شود).
-service_stays_up() {
-    local stable=0 attempt=0
-    while [ "${attempt}" -lt 45 ]; do
-        attempt=$((attempt + 1))
-        if systemctl is-active --quiet "${SERVICE_NAME}"; then
-            stable=$((stable + 1))
-            if [ "${stable}" -ge 5 ]; then
-                return 0
-            fi
-        else
-            stable=0
-        fi
-        sleep 1
-    done
-    return 1
-}
-
 if ! service_stays_up; then
     if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
         warn "نسخهٔ جدید بالا نیامد؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
-        systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-        mv -f "${INSTALL_DIR}/rmd-panel.prev" "${INSTALL_DIR}/rmd-panel"
-        chmod 0755 "${INSTALL_DIR}/rmd-panel"
-        if systemctl restart "${SERVICE_NAME}" && service_stays_up; then
+        if rollback_previous_panel; then
             die "آپدیت ناموفق بود و پنل به نسخهٔ قبلی برگشت و الان فعال است. داده دست نخورده است. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
         fi
         die "آپدیت ناموفق بود و نسخهٔ قبلی هم بالا نیامد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."

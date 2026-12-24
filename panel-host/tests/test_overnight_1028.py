@@ -73,7 +73,9 @@ class TicketAndNodeTest(unittest.TestCase):
                       rmd)
         self.assertNotIn('edit_config password', rmd)
         self.assertNotIn('edit_config port', rmd)
-        self.assertIn("/usr/local/bin/.rmd.tmp", rmd)
+        # Atomic CLI self-update: mktemp in the bin dir, then rename.
+        self.assertIn('mktemp "$BIN_DIR/.rmd.XXXXXX"', rmd)
+        self.assertIn('mv -f "$cli_tmp" "$BIN_DIR/rmd"', rmd)
 
 
 if __name__ == "__main__":

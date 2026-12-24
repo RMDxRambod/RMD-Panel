@@ -51,11 +51,15 @@ const (
 	prefetchFraction = 10
 )
 
-// RefreshFunc re-resolves one question. The cache calls it from a background
+// RefreshFunc re-resolves one question in one DO/CD variant. The variant is
+// part of the contract, not a detail: refreshing a DO=1 entry with a plain
+// query would replace its DNSSEC records with an answer that has none, and
+// refreshing a CD=0 entry with checking disabled could store an answer
+// validation would have rejected. The cache calls it from a background
 // goroutine and stores whatever comes back through the normal Put path, so a
 // refreshed answer is held to the same rcode and TTL policy as a client-driven
 // one.
-type RefreshFunc func(q dns.Question) (*dns.Msg, error)
+type RefreshFunc func(q dns.Question, v Variant) (*dns.Msg, error)
 
 // SetRefresher installs the function the cache uses to renew entries. Until one
 // is set, Lookup behaves exactly like Get: with nothing to replace a stale entry,
@@ -99,7 +103,33 @@ func (c *Cache) StaleWindow() time.Duration {
 // different facts about the resolver, even though they are the same experience
 // for the client.
 func (c *Cache) Lookup(q dns.Question) (*dns.Msg, bool) {
-	key := c.cacheKey(q)
+	return c.LookupVariant(q, Variant{})
+}
+
+// LookupRequest is Lookup for a whole request: the entry is chosen by the
+// request's DO/CD variant, and the answer is rebuilt for that request — ID,
+// question, RD, CD, an AD bit only if this client may see it, and an OPT
+// record exactly when the request carried one. This is the resolver's read
+// path; Lookup/LookupVariant return the stored form, stripped of all of that.
+func (c *Cache) LookupRequest(req *dns.Msg) (*dns.Msg, bool) {
+	if req == nil || len(req.Question) != 1 {
+		return nil, false
+	}
+	resp, stale, authenticated := c.lookupVariant(req.Question[0], VariantOf(req))
+	if resp == nil {
+		return nil, false
+	}
+	rebuildForRequest(resp, req, authenticated)
+	return resp, stale
+}
+
+func (c *Cache) LookupVariant(q dns.Question, v Variant) (*dns.Msg, bool) {
+	resp, stale, _ := c.lookupVariant(q, v)
+	return resp, stale
+}
+
+func (c *Cache) lookupVariant(q dns.Question, v Variant) (*dns.Msg, bool, bool) {
+	key := c.cacheKey(q, v)
 	shard := c.getShard(key)
 	now := time.Now()
 
@@ -108,11 +138,12 @@ func (c *Cache) Lookup(q dns.Question) (*dns.Msg, bool) {
 	if !ok {
 		shard.mu.RUnlock()
 		c.misses.Add(1)
-		return nil, false
+		return nil, false, false
 	}
 
 	expireAt := entry.expireAt
 	origTTL := entry.origTTL
+	authenticated := entry.authenticated
 	expired := now.After(expireAt)
 	servable := !expired || now.Before(expireAt.Add(c.staleFor))
 
@@ -142,7 +173,7 @@ func (c *Cache) Lookup(q dns.Question) (*dns.Msg, bool) {
 	if !servable || (expired && refresh == nil) {
 		c.reclaimExpired(shard, key, now)
 		c.misses.Add(1)
-		return nil, false
+		return nil, false, false
 	}
 
 	c.hits.Add(1)
@@ -150,8 +181,8 @@ func (c *Cache) Lookup(q dns.Question) (*dns.Msg, bool) {
 	if expired {
 		c.staleServed.Add(1)
 		setTTLs(resp, staleAnswerTTL)
-		c.startRefresh(q, key, refresh)
-		return resp, true
+		c.startRefresh(q, v, key, refresh)
+		return resp, true, authenticated
 	}
 
 	adjustRRs(resp.Answer, elapsed)
@@ -159,9 +190,9 @@ func (c *Cache) Lookup(q dns.Question) (*dns.Msg, bool) {
 	adjustRRs(resp.Extra, elapsed)
 
 	if refresh != nil {
-		c.startRefresh(q, key, refresh)
+		c.startRefresh(q, v, key, refresh)
 	}
-	return resp, false
+	return resp, false, authenticated
 }
 
 // prefetchLead is how long before expiry a lookup starts a background refresh:
@@ -212,7 +243,7 @@ func (c *Cache) reclaimExpired(shard *cacheShard, key string, now time.Time) {
 // burst of identical upstream queries: the first caller claims the key and every
 // other caller for the duration is served from the entry and skips, so at most one
 // upstream query per name is ever outstanding.
-func (c *Cache) startRefresh(q dns.Question, key string, refresh RefreshFunc) bool {
+func (c *Cache) startRefresh(q dns.Question, v Variant, key string, refresh RefreshFunc) bool {
 	c.flightMu.Lock()
 	if _, busy := c.inflight[key]; busy {
 		c.flightMu.Unlock()
@@ -232,11 +263,11 @@ func (c *Cache) startRefresh(q dns.Question, key string, refresh RefreshFunc) bo
 	}
 
 	c.refreshes.Add(1)
-	go c.runRefresh(q, key, refresh)
+	go c.runRefresh(q, v, key, refresh)
 	return true
 }
 
-func (c *Cache) runRefresh(q dns.Question, key string, refresh RefreshFunc) {
+func (c *Cache) runRefresh(q dns.Question, v Variant, key string, refresh RefreshFunc) {
 	// The generation this refresh was born into (v2.1.0 B-14 remediation).
 	gen := c.generation.Load()
 	defer func() {
@@ -252,7 +283,7 @@ func (c *Cache) runRefresh(q dns.Question, key string, refresh RefreshFunc) {
 		}
 	}()
 
-	resp, err := refresh(q)
+	resp, err := refresh(q, v)
 	if err != nil || resp == nil {
 		c.refreshFailed.Add(1)
 		return
@@ -266,7 +297,7 @@ func (c *Cache) runRefresh(q dns.Question, key string, refresh RefreshFunc) {
 	// Put applies the same rcode and TTL policy a client-driven answer gets, so a
 	// SERVFAIL refresh stores nothing and the stale entry goes on being served
 	// until its window closes — which is the resilience serve-stale exists for.
-	c.Put(q, resp)
+	c.PutVariant(q, v, resp)
 }
 
 func (c *Cache) releaseFlight(key string) {

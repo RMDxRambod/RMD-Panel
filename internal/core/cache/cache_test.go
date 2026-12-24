@@ -42,8 +42,13 @@ func answerWithTTL(name string, ttl uint32) (dns.Question, *dns.Msg) {
 // second, and the suite should not spend seconds proving arithmetic.
 func backdate(t *testing.T, c *Cache, q dns.Question, age time.Duration) {
 	t.Helper()
+	backdateVariant(t, c, q, Variant{}, age)
+}
 
-	key := c.cacheKey(q)
+func backdateVariant(t *testing.T, c *Cache, q dns.Question, v Variant, age time.Duration) {
+	t.Helper()
+
+	key := c.cacheKey(q, v)
 	shard := c.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -123,11 +128,11 @@ func TestKeyDistinguishesTypeAndClass(t *testing.T) {
 	}
 }
 
-// cacheKey writes type and class as four raw bytes in front of the name. Putting
-// them in front rather than behind is what makes the encoding unambiguous: no
-// name, however crafted, can shift the boundary so that two different questions
-// derive one key. The escaped-byte spellings below are the shapes that would
-// collide if the four bytes were appended instead.
+// cacheKey writes type, class and the DO/CD variant as five raw bytes in front
+// of the name. Putting them in front rather than behind is what makes the
+// encoding unambiguous: no name, however crafted, can shift the boundary so
+// that two different questions derive one key. The escaped-byte spellings
+// below are the shapes that would collide if the prefix were appended instead.
 func TestKeyIsUnambiguous(t *testing.T) {
 	c := NewCache(1024, 30, 3600)
 	defer c.Close()
@@ -144,7 +149,7 @@ func TestKeyIsUnambiguous(t *testing.T) {
 
 	seen := make(map[string]dns.Question, len(questions))
 	for _, q := range questions {
-		key := c.cacheKey(q)
+		key := c.cacheKey(q, Variant{})
 		if prev, dup := seen[key]; dup && prev != q {
 			t.Errorf("%+v and %+v derive the same key", prev, q)
 		}
@@ -161,8 +166,8 @@ func TestKeyHandlesOversizeName(t *testing.T) {
 	long := strings.Repeat("a", maxNameLen+50) + "."
 	q := dns.Question{Name: long, Qtype: dns.TypeA, Qclass: dns.ClassINET}
 
-	key := c.cacheKey(q)
-	if want := len(long) + 4; len(key) != want {
+	key := c.cacheKey(q, Variant{})
+	if want := len(long) + 5; len(key) != want {
 		t.Fatalf("key length = %d, want %d", len(key), want)
 	}
 	if shard := c.getShard(key); shard == nil {
@@ -259,7 +264,7 @@ func TestServedTTLFloorsAtOne(t *testing.T) {
 	c.Put(q, msg)
 
 	// Age past the record's own TTL while leaving the entry itself unexpired.
-	key := c.cacheKey(q)
+	key := c.cacheKey(q, Variant{})
 	shard := c.getShard(key)
 	shard.mu.Lock()
 	shard.entries[key].cachedAt = time.Now().Add(-2 * time.Hour)
@@ -319,6 +324,15 @@ func TestRcodeCachingPolicy(t *testing.T) {
 			defer c.Close()
 			q, msg := answerFor(fmt.Sprintf("rcode-%d.example", tc.rcode))
 			msg.Rcode = tc.rcode
+			if tc.rcode == dns.RcodeNameError {
+				// A negative answer is only cached with the SOA that
+				// vouches for its lifetime (see variant_test.go).
+				soa, err := dns.NewRR(q.Name + " 300 IN SOA ns1.example. host.example. 1 7200 900 1209600 300")
+				if err != nil {
+					t.Fatal(err)
+				}
+				msg.Ns = append(msg.Ns, soa)
+			}
 			c.Put(q, msg)
 
 			if cached := c.Get(q) != nil; cached != tc.want {

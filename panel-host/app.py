@@ -1898,6 +1898,36 @@ def migrate_db(conn):
                  "idx_resellers_sub_domain ON resellers(sub_domain)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_gateways_owner "
                  "ON gateways(owner_reseller_id)")
+    # One gateway payment must never approve two orders: a
+    # gateway_txn is unique per (owner, payment_method). Repair
+    # pre-existing duplicates first (keep the approved/earliest
+    # order's txn, suffix the rest so the audit trail survives),
+    # then enforce it with a partial unique index.
+    for _owner, _method, _txn in conn.execute(
+            "SELECT owner,payment_method,gateway_txn "
+            "FROM sales_orders WHERE gateway_txn<>'' "
+            "GROUP BY owner,payment_method,gateway_txn "
+            "HAVING COUNT(*)>1").fetchall():
+        _rows = conn.execute(
+            "SELECT id FROM sales_orders WHERE owner=? AND "
+            "payment_method=? AND gateway_txn=? "
+            "ORDER BY (status='approved') DESC,created_at,id",
+            (_owner, _method, _txn)).fetchall()
+        for _row in _rows[1:]:
+            _candidate = "%s#dup-%s" % (_txn, _row[0])
+            while conn.execute(
+                    "SELECT 1 FROM sales_orders WHERE owner=? AND "
+                    "payment_method=? AND gateway_txn=?",
+                    (_owner, _method, _candidate)).fetchone():
+                _candidate += "#dup"
+            conn.execute(
+                "UPDATE sales_orders SET gateway_txn=? WHERE id=?",
+                (_candidate, _row[0]))
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS "
+        "idx_sales_orders_gateway_txn ON sales_orders"
+        "(owner,payment_method,gateway_txn) "
+        "WHERE gateway_txn<>''")
     conn.execute("UPDATE resellers SET node_mode='master' "
                  "WHERE node_mode NOT IN ('master','own')")
     # Existing gateways (incl. approved/online ones created before
@@ -3688,6 +3718,40 @@ def restore_central_backup(app, conn, data):
                     and not item.get("credential_hash") \
                     and not item.get("provisional_credential_hash"):
                 item["approval_status"] = "awaiting_join"
+            if table == "sales_orders":
+                # Normalise empty/None scope fields on the item
+                # itself, before both the collision check below
+                # and the insert, so a restored order never lands
+                # outside the (owner, payment_method) scope the
+                # check used (or violates NOT NULL).
+                if not item.get("owner"):
+                    item["owner"] = "main"
+                if not item.get("payment_method"):
+                    item["payment_method"] = "card"
+            if table == "sales_orders" and item.get("gateway_txn"):
+                # Old backups may carry a gateway_txn already held
+                # by another order; suffix it instead of letting
+                # INSERT OR REPLACE delete the holder via the
+                # unique index.
+                _txn = str(item["gateway_txn"])
+                _owner = item["owner"]
+                _method = item["payment_method"]
+                if conn.execute(
+                        "SELECT 1 FROM sales_orders WHERE owner=? "
+                        "AND payment_method=? AND gateway_txn=? "
+                        "AND id<>?",
+                        (_owner, _method, _txn,
+                         item.get("id") or "")).fetchone():
+                    _candidate = "%s#dup-%s" % (
+                        _txn, item.get("id") or "restore")
+                    while conn.execute(
+                            "SELECT 1 FROM sales_orders WHERE "
+                            "owner=? AND payment_method=? AND "
+                            "gateway_txn=?",
+                            (_owner, _method,
+                             _candidate)).fetchone():
+                        _candidate += "#dup"
+                    item["gateway_txn"] = _candidate
             keys = [k for k in item if k in columns]
             if not keys:
                 continue
@@ -7333,6 +7397,34 @@ def get_gateway(conn, gateway_id):
                         (gateway_id,)).fetchone()
 
 
+SECONDARY_DNS = "1.1.1.1"
+
+
+def gateway_dns_pair(gateway):
+    """(primary, secondary) DNS shown to a user, everywhere.
+
+    Primary is the gateway domain when set, else its server IP,
+    else the last IP the node reported; secondary is always
+    1.1.1.1. The rich subscription page, the delivery card, theme
+    values and bot delivery all use this one helper so the pair
+    can never drift between surfaces.
+    """
+    if gateway is not None:
+        for key in ("domain", "server_ip", "last_reported_ip"):
+            try:
+                value = gateway[key]
+            except (KeyError, IndexError, TypeError):
+                # Dict without the key, or a Row from a query
+                # that did not select the column.
+                continue
+            # Strip each candidate on its own: a whitespace-only
+            # domain must not shadow a real server IP.
+            primary = str(value or "").strip()
+            if primary:
+                return primary, SECONDARY_DNS
+    return "", SECONDARY_DNS
+
+
 def get_logical_node(conn, node_id):
     return conn.execute("SELECT * FROM nodes WHERE id=?",
                         (node_id,)).fetchone()
@@ -8568,7 +8660,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.30"
+PANEL_VERSION = "1.0.31"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -9116,6 +9208,11 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
     if action == "delete":
         log_node_event(conn, gateway_id, "gateway_deleted",
                        gateway["name"], req.ip, now)
+        for _uid in [r[0] for r in conn.execute(
+                "SELECT id FROM node_users WHERE node_id IN "
+                "(SELECT id FROM nodes WHERE gateway_id=?)",
+                (gateway_id,)).fetchall()]:
+            end_reseller_user_billing(conn, _uid, now)
         conn.execute(
             "DELETE FROM node_users WHERE node_id IN "
             "(SELECT id FROM nodes WHERE gateway_id=?)", (gateway_id,))
@@ -9305,6 +9402,10 @@ def handle_logical_node_action(app, req, conn, node_id, action):
         conn.commit()
         return redirect(req, "/admin/nodes?msg=node_%sd" % action)
     if action == "delete":
+        for _uid in [r[0] for r in conn.execute(
+                "SELECT id FROM node_users WHERE node_id=?",
+                (node_id,)).fetchall()]:
+            end_reseller_user_billing(conn, _uid, now)
         conn.execute("DELETE FROM node_users WHERE node_id=?", (node_id,))
         conn.execute("DELETE FROM reseller_nodes WHERE node_id=?",
                      (node_id,))
@@ -9590,6 +9691,7 @@ def handle_node_user_action(app, req, conn, user_id, action):
                 1 if user_download_enabled(user) else 0))
         if error:
             return _nodes_error(req, error)
+        settle_reseller_billing(conn, user["reseller_id"], now)
         try:
             conn.execute(
                 "UPDATE node_users SET customer=?,username=?,plan=?,"
@@ -9620,6 +9722,7 @@ def handle_node_user_action(app, req, conn, user_id, action):
         return redirect(req, "/admin/users?msg=user_saved&created=%s"
                         % user_id)
     if action == "extend":
+        settle_reseller_billing(conn, user["reseller_id"], now)
         base = max(now, int(user["expires_at"] or now))
         conn.execute("UPDATE node_users SET expires_at=?,enabled=1,"
                      "updated_at=? WHERE id=?",
@@ -9631,6 +9734,7 @@ def handle_node_user_action(app, req, conn, user_id, action):
         conn.commit()
         return redirect(req, "/admin/users?msg=user_saved")
     if action in ("enable", "disable"):
+        settle_reseller_billing(conn, user["reseller_id"], now)
         conn.execute("UPDATE node_users SET enabled=?,updated_at=? "
                      "WHERE id=?",
                      (1 if action == "enable" else 0, now, user_id))
@@ -9741,8 +9845,13 @@ def _bump_all_gateway_configs(conn, now):
 #
 # Money is stored in micro-Toman so per-minute billing of an hourly
 # price is exact in the ledger (70 Toman/hour = 1.1666.../minute).
-# The fixed panel fee accrues even with zero users; each reseller
-# user accrues from creation until deletion. Billing only runs
+# The fixed panel fee accrues even with zero users, but only while
+# the reseller panel itself is enabled; each reseller user accrues
+# only while active (enabled and not expired), matching the sales
+# text ("only active users are counted"). A disabled panel accrues
+# neither fee, and renewing/re-enabling a user (or re-enabling the
+# panel) resumes accrual from that moment without back-billing the
+# inactive period. Billing only runs
 # while the panel has balance (or is in its free trial): once the
 # balance is exhausted the panel is suspended, accrual pauses, and
 # a later charge reactivates it without back-billing the suspended
@@ -9837,15 +9946,41 @@ def _set_wallet_suspended(conn, wallet, suspended, now):
     return True
 
 
+def settle_reseller_billing(conn, reseller_id, now):
+    """Bill up to ``now`` before a state change (user/reseller
+    enable, disable, expiry edit or renewal) so the period before
+    the change is charged under the old state and the inactive
+    period after it is never back-billed. No-op for admin users."""
+    if reseller_id:
+        bill_reseller_wallet(conn, reseller_id, int(now))
+
+
 def bill_reseller_wallet(conn, reseller_id, now=None):
     """Accrue fixed + per-user fees up to ``now``. Idempotent:
     last_billed_at advances in the same transaction as the ledger
     row, so a repeated call for the same instant charges nothing.
-    Caller commits. Returns the wallet row (or None)."""
+    Only active users (enabled, not expired) accrue the per-user
+    fee, and a disabled reseller panel accrues neither fee; the
+    inactive period is skipped, never back-billed after a renewal
+    or re-enable. Caller commits. Returns the wallet row (or None)."""
     now = int(now if now is not None else time.time())
     wallet = ensure_reseller_wallet(conn, reseller_id, now=now)
     if wallet is None or wallet["billing_mode"] == "legacy":
         return wallet
+    reseller = get_reseller(conn, reseller_id)
+    if reseller is not None and not reseller["enabled"]:
+        # Disabled panel: no fixed fee, no per-user fee. Advance
+        # the billing clock so re-enabling resumes from then, not
+        # from when the panel was switched off.
+        if now > int(wallet["last_billed_at"] or 0):
+            conn.execute(
+                "UPDATE reseller_wallets SET last_billed_at=?,"
+                "updated_at=? WHERE reseller_id=?",
+                (now, now, reseller_id))
+        if wallet["billing_mode"] == "payg" and \
+                int(wallet["balance_micro"] or 0) <= 0:
+            _set_wallet_suspended(conn, wallet, True, now)
+        return get_reseller_wallet(conn, reseller_id)
     start = int(wallet["last_billed_at"] or now)
     trial_end = wallet["trial_ends_at"]
     if wallet["billing_mode"] == "trial":
@@ -9872,18 +10007,44 @@ def bill_reseller_wallet(conn, reseller_id, now=None):
         _set_wallet_suspended(conn, wallet, True, now)
         return get_reseller_wallet(conn, reseller_id)
     prices = payg_prices(conn)
-    segments = conn.execute(
-        "SELECT started_at,ended_at FROM reseller_user_billing "
-        "WHERE reseller_id=? AND started_at<? AND "
-        "(ended_at IS NULL OR ended_at>?)",
+    rows = conn.execute(
+        "SELECT b.started_at,b.ended_at,u.id AS user_row_id,"
+        "u.enabled AS user_enabled,u.expires_at AS user_expires_at "
+        "FROM reseller_user_billing b "
+        "LEFT JOIN node_users u ON u.id=b.user_id "
+        "WHERE b.reseller_id=? AND b.started_at<? AND "
+        "(b.ended_at IS NULL OR b.ended_at>?)",
         (reseller_id, now, start)).fetchall()
+    # Effective active interval per user: a disabled user accrues
+    # nothing, an expired user stops at expires_at (renewing moves
+    # expires_at forward and accrual resumes), and a deleted user
+    # stops at ended_at. An orphaned open segment (user row gone,
+    # never ended) accrues nothing instead of forever.
+    segments = []
+    for row in rows:
+        seg_start = int(row["started_at"])
+        seg_end = int(row["ended_at"]) \
+            if row["ended_at"] is not None else None
+        if row["user_row_id"] is None:
+            if seg_end is None:
+                continue
+        else:
+            if not row["user_enabled"]:
+                continue
+            if row["user_expires_at"]:
+                expiry = int(row["user_expires_at"])
+                seg_end = expiry if seg_end is None else \
+                    min(seg_end, expiry)
+        if seg_end is not None and seg_end <= seg_start:
+            continue
+        segments.append((seg_start, seg_end))
     # Split [start, now] at every user start/end inside it so each
-    # user is charged exactly for the minutes they existed.
+    # active user is charged exactly for their active minutes.
     points = {start, now}
-    for seg in segments:
-        for point in (seg["started_at"], seg["ended_at"]):
-            if point and start < int(point) < now:
-                points.add(int(point))
+    for seg_start, seg_end in segments:
+        for point in (seg_start, seg_end):
+            if point and start < point < now:
+                points.add(point)
     points = sorted(points)
     total_micro = 0
     user_seconds = 0
@@ -9891,9 +10052,9 @@ def bill_reseller_wallet(conn, reseller_id, now=None):
         if b <= a:
             continue
         users = sum(
-            1 for seg in segments
-            if int(seg["started_at"]) <= a and
-            (seg["ended_at"] is None or int(seg["ended_at"]) > a))
+            1 for seg_start, seg_end in segments
+            if seg_start <= a and
+            (seg_end is None or seg_end > a))
         user_seconds += users * (b - a)
         hourly = prices["fixed_hourly"] + \
             users * prices["user_hourly"]
@@ -10752,6 +10913,7 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         conn.commit()
         return redirect(req, "/admin/resellers?msg=reseller_saved")
     if action in ("enable", "disable"):
+        settle_reseller_billing(conn, reseller_id, now)
         conn.execute("UPDATE resellers SET enabled=?,updated_at=? "
                      "WHERE id=?",
                      (1 if action == "enable" else 0, now, reseller_id))
@@ -10852,6 +11014,38 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
                 conn.execute(
                     "DELETE FROM sales_discounts WHERE owner=? "
                     "AND code=?", (reseller_id, _disc["code"]))
+        # A pending order's gateway_txn is unique per
+        # (owner, payment_method); moving it to main could
+        # collide with a main order holding the same payment
+        # and abort the delete on the unique index. Suffix
+        # colliding txns first (audit trail survives), like
+        # the migration/restore dedupe.
+        for _order in conn.execute(
+                "SELECT id,payment_method,gateway_txn "
+                "FROM sales_orders WHERE owner=? "
+                "AND status='pending' AND gateway_txn<>'' "
+                "ORDER BY created_at,id",
+                (reseller_id,)).fetchall():
+            if not conn.execute(
+                    "SELECT 1 FROM sales_orders WHERE "
+                    "owner='main' AND payment_method=? AND "
+                    "gateway_txn=?",
+                    (_order["payment_method"],
+                     _order["gateway_txn"])).fetchone():
+                continue
+            _candidate = "%s#dup-%s" % (
+                _order["gateway_txn"], _order["id"])
+            while conn.execute(
+                    "SELECT 1 FROM sales_orders WHERE "
+                    "payment_method=? AND gateway_txn=? AND "
+                    "id<>? AND (owner='main' OR "
+                    "(owner=? AND status='pending'))",
+                    (_order["payment_method"], _candidate,
+                     _order["id"], reseller_id)).fetchone():
+                _candidate += "#dup"
+            conn.execute(
+                "UPDATE sales_orders SET gateway_txn=? "
+                "WHERE id=?", (_candidate, _order["id"]))
         conn.execute("UPDATE sales_orders SET owner='main' "
                      "WHERE owner=? AND status='pending'",
                      (reseller_id,))
@@ -12311,6 +12505,7 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
             existing_user_id=user_id)
         if error:
             return _reseller_user_error(req, reseller, error)
+        settle_reseller_billing(conn, reseller["id"], now)
         try:
             conn.execute(
                 "UPDATE node_users SET customer=?,username=?,plan=?,"
@@ -12348,6 +12543,7 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         if reseller["expires_at"] and \
                 (_w is None or _w["billing_mode"] == "legacy"):
             new_expiry = min(new_expiry, int(reseller["expires_at"]))
+        settle_reseller_billing(conn, reseller["id"], now)
         conn.execute("UPDATE node_users SET expires_at=?,enabled=1,"
                      "updated_at=? WHERE id=? AND reseller_id=?",
                      (new_expiry, now, user_id, reseller["id"]))
@@ -12355,6 +12551,7 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         conn.commit()
         return redirect(req, "/reseller/users?msg=user_saved")
     if action in ("enable", "disable"):
+        settle_reseller_billing(conn, reseller["id"], now)
         conn.execute("UPDATE node_users SET enabled=?,updated_at=? "
                      "WHERE id=? AND reseller_id=?",
                      (1 if action == "enable" else 0, now, user_id,
@@ -13465,14 +13662,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
     node = get_logical_node(conn, user["node_id"]) \
         if user["node_id"] else None
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    dns_items = []
-    if gateway and gateway["server_ip"]:
-        dns_items.append(gateway["server_ip"])
-    if gateway and gateway["domain"]:
-        dns_items.append(gateway["domain"])
-    dns_items = list(dict.fromkeys(dns_items))
-    primary = dns_items[0] if dns_items else "—"
-    secondary = dns_items[1] if len(dns_items) > 1 else "1.1.1.1"
+    primary, secondary = gateway_dns_pair(gateway)
+    primary = primary or "—"
     dns_rows = "".join(
         '<div class="dns-row"><span>%s</span><code dir="ltr">%s</code>'
         '<button class="copy" type="button" data-copy="%s">%s</button>'
@@ -13899,7 +14090,8 @@ def _reg_password_note(app, conn, user, lang, action_url=""):
                "New password" if en else "ساخت رمز تازه"))
     _node = get_logical_node(conn, user["node_id"]) if user["node_id"] else None
     _gw = get_gateway(conn, _node["gateway_id"]) if _node else None
-    _primary = ((_gw["server_ip"] or _gw["domain"]) if _gw else "") or "—"
+    _primary, _secondary = gateway_dns_pair(_gw)
+    _primary = _primary or "—"
     _dns_html = (
         '<label style="margin-top:10px">Primary DNS</label>'
         '<div class="grid2" style="align-items:end">'
@@ -13907,9 +14099,10 @@ def _reg_password_note(app, conn, user, lang, action_url=""):
         '<div><button class="btn ghost small" type="button" data-copy="%s">%s</button></div></div>'
         '<label style="margin-top:10px">Secondary DNS</label>'
         '<div class="grid2" style="align-items:end">'
-        '<input type="text" readonly dir="ltr" value="1.1.1.1">'
-        '<div><button class="btn ghost small" type="button" data-copy="1.1.1.1">%s</button></div></div>'
+        '<input type="text" readonly dir="ltr" value="%s">'
+        '<div><button class="btn ghost small" type="button" data-copy="%s">%s</button></div></div>'
         % (esc(_primary), esc(_primary), "Copy" if en else "کپی",
+           esc(_secondary), esc(_secondary),
            "Copy" if en else "کپی"))
     return (
         '<div class="card delivery-card" style="margin:12px 0;padding:14px">'
@@ -14046,9 +14239,7 @@ def subscription_values(conn, user, reseller, req):
             conn, reseller, now)
         if not _active:
             status = "disabled"
-    dns = ""
-    if gateway:
-        dns = gateway["domain"] or gateway["server_ip"] or ""
+    dns, secondary_dns = gateway_dns_pair(gateway)
     configs = [dns] if dns else []
     return {
         "brand_name": (reseller["brand_name"] if reseller else "")
@@ -14066,7 +14257,8 @@ def subscription_values(conn, user, reseller, req):
         if user["expires_at"] else "—",
         "subscription_url": "",
         "configs": "\n".join(configs),
-        "dns_servers": (dns + "\n1.1.1.1") if dns else "1.1.1.1",
+        "dns_servers": (dns + "\n" + secondary_dns)
+        if dns else secondary_dns,
         "registered_ip": ", ".join(
             parse_registered_ips(user["registered_ip"])) or "—",
         "registration_password": "",

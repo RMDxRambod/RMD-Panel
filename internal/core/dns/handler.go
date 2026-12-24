@@ -88,14 +88,32 @@ func NewHandler(
 // transaction ID or EDNS0 options into the pool. The pool attaches its own ECS
 // option from the configured public address, so a refresh is scoped exactly as a
 // client-driven query is.
-func (h *Handler) refreshUpstream(q dns.Question) (*dns.Msg, error) {
+//
+// The DO/CD variant is replayed exactly, though: it is part of the entry's
+// identity. A DO=1 entry refreshed without DO would lose its DNSSEC records,
+// and a CD=0 entry refreshed with checking disabled could be replaced by an
+// answer validation would have rejected.
+func (h *Handler) refreshUpstream(q dns.Question, v cache.Variant) (*dns.Msg, error) {
+	resp, _, _, err := h.upstreams.Exchange(buildRefreshQuery(q, v))
+	return resp, err
+}
+
+// buildRefreshQuery is the fresh query a background refresh sends: the
+// question and its DO/CD variant, nothing of the client that happened to
+// trigger it — no transaction ID, no EDNS0 options, no ECS.
+func buildRefreshQuery(q dns.Question, v cache.Variant) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetQuestion(q.Name, q.Qtype)
 	m.Question[0].Qclass = q.Qclass
 	m.RecursionDesired = true
-
-	resp, _, _, err := h.upstreams.Exchange(m)
-	return resp, err
+	m.CheckingDisabled = v.CD
+	// Ask for AD so a refresh does not silently clear the entry's
+	// authenticated flag: upstream only sets AD when the query asked.
+	m.AuthenticatedData = true
+	if v.DO {
+		m.SetEdns0(4096, true)
+	}
+	return m
 }
 
 // SetRateLimit replaces the per-source query limit. A value of zero or less turns
@@ -549,10 +567,12 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	// is refreshed early. Either way nobody waits on an upstream for a name the
 	// resolver already knows.
 	if h.cache != nil {
-		if cachedResp, stale := h.cache.Lookup(q); cachedResp != nil {
-			cachedResp.Id = r.Id
-			cachedResp.Question = r.Question
-			cachedResp.RecursionDesired = r.RecursionDesired
+		// LookupRequest, not a bare question lookup: the entry is chosen by
+		// this request's DO/CD variant and the reply's OPT record and AD/CD
+		// bits are rebuilt from this request, so nothing from the exchange
+		// that fetched the answer — an ECS echo, a DO bit, an AD the client
+		// never asked to see — is replayed to this client.
+		if cachedResp, stale := h.cache.LookupRequest(r); cachedResp != nil {
 			rule, act := "Cached", "CACHED"
 			if stale {
 				// Logged apart from a live hit: the client's experience is
@@ -582,7 +602,12 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	// a connection transport is a protocol violation. The racer now refuses to
 	// hand one back as a winner; this gate is the second fence.
 	if h.cache != nil && resp != nil && !resp.Truncated && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
-		h.cache.Put(q, resp)
+		// PutRequest keys the entry by this request's DO/CD variant and
+		// strips the OPT record (ECS echo included) from the stored copy.
+		// It runs before normalizeUpstreamReply below, which gates the AD
+		// bit for this client: the cache must keep the upstream's raw AD,
+		// or a later client that does ask for it would never see it.
+		h.cache.PutRequest(r, resp)
 		// The cached copy is clamped to the configured TTL window; clamp the
 		// answer this client gets too, so the first requester is not the one
 		// client told to hold the record for longer than the cache will.
@@ -601,8 +626,83 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 		return m
 	}
 
+	normalizeUpstreamReply(resp, r)
 	h.logQuery(start, clientIP, accountName, proto, domain, ruleName, action.String(), false)
 	return resp
+}
+
+// normalizeUpstreamReply rebuilds the parts of a fresh upstream reply that
+// describe the upstream exchange rather than the answer, for the client that
+// actually asked. The cached path gets the same treatment from
+// cache.LookupRequest; without it here the first client got whatever the
+// upstream sent and every later client got the rebuilt form.
+//
+//   - CD mirrors the request; AD survives only when the client asked to hear
+//     about authentication (AD or DO in the query, RFC 4035 §3.2.3) and did
+//     not disable checking.
+//   - An OPT record is present exactly when the request carried one
+//     (RFC 6891 §6.1.1), with the request's DO bit. Other options (an EDE
+//     explaining a refusal, say) are kept; an ECS option is not — it echoes
+//     the subnet this resolver advertised upstream, which is the operator's
+//     configuration, not the client's business.
+//   - An extended rcode cannot be delivered to a client that sent no OPT, so
+//     that reply becomes SERVFAIL rather than a NOERROR with the interesting
+//     bits silently dropped.
+func normalizeUpstreamReply(resp, req *dns.Msg) {
+	if resp == nil || req == nil {
+		return
+	}
+	reqOpt := req.IsEdns0()
+	do := reqOpt != nil && reqOpt.Do()
+
+	resp.CheckingDisabled = req.CheckingDisabled
+	resp.AuthenticatedData = resp.AuthenticatedData && !req.CheckingDisabled && (req.AuthenticatedData || do)
+
+	respOpt := resp.IsEdns0()
+	if reqOpt == nil {
+		if respOpt != nil && respOpt.ExtendedRcode() != 0 {
+			// SetRcode does not clear the sections, and a SERVFAIL carrying
+			// the answer it is disowning (OPT included) is worse than bare.
+			resp.Answer, resp.Ns, resp.Extra = nil, nil, nil
+			resp.SetRcode(req, dns.RcodeServerFailure)
+			return
+		}
+		resp.Answer = withoutOPT(resp.Answer)
+		resp.Ns = withoutOPT(resp.Ns)
+		resp.Extra = withoutOPT(resp.Extra)
+		return
+	}
+	if respOpt == nil {
+		resp.SetEdns0(1232, do)
+		return
+	}
+	respOpt.SetDo(do)
+	kept := respOpt.Option[:0]
+	for _, o := range respOpt.Option {
+		if o.Option() != dns.EDNS0SUBNET {
+			kept = append(kept, o)
+		}
+	}
+	for i := len(kept); i < len(respOpt.Option); i++ {
+		respOpt.Option[i] = nil
+	}
+	respOpt.Option = kept
+}
+
+// withoutOPT drops OPT records from a section. The cache has its own copy for
+// the stored form; this one is for a reply on its way to a client that never
+// sent OPT.
+func withoutOPT(rrs []dns.RR) []dns.RR {
+	kept := rrs[:0]
+	for _, rr := range rrs {
+		if rr.Header().Rrtype != dns.TypeOPT {
+			kept = append(kept, rr)
+		}
+	}
+	for i := len(kept); i < len(rrs); i++ {
+		rrs[i] = nil
+	}
+	return kept
 }
 
 func (h *Handler) logQuery(start time.Time, ip, account, proto, domain, rule, action string, cached bool) {

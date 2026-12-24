@@ -111,6 +111,251 @@ class InstallerStaticTest(unittest.TestCase):
         self.assertNotIn("localhost", out)
 
 
+class RollbackTest(unittest.TestCase):
+    """daemon-reload/restart failure must roll back and reactivate."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = SCRIPT.read_text(encoding="utf-8")
+
+    def test_daemon_reload_and_restart_failures_roll_back(self):
+        for needle in ("if ! systemctl daemon-reload; then",
+                       'if ! systemctl restart "${SERVICE_NAME}"; then'):
+            start = self.text.index(needle)
+            branch = self.text[start:start + 1200]
+            self.assertIn("rollback_previous_panel", branch, needle)
+            self.assertIn("فعال است", branch, needle)
+
+    def _extract(self, name):
+        match = re.search(rf"({name}\(\) \{{.*?\n\}})\n", self.text, re.S)
+        self.assertIsNotNone(match, name)
+        return match.group(1)
+
+    def _run_rollback(self, tmp, fail_reload=False, with_prev=True,
+                      prev_is_symlink=False, unit_is_symlink=False):
+        base = Path(tmp)
+        install_dir = base / "opt/rmd-panel"
+        env_dir = base / "etc/rmd-panel"
+        unit_file = base / "etc/systemd/system/rmd-panel.service"
+        prev_unit_file = env_dir / "rmd-panel.unit.prev"
+        state = base / "state"
+        stub_bin = base / "stub-bin"
+        for d in (install_dir, env_dir, unit_file.parent, state, stub_bin):
+            d.mkdir(parents=True, exist_ok=True)
+        (install_dir / "rmd-panel").write_text("new-binary\n")
+        (install_dir / "data.db").write_text("victim-db\n")
+        if with_prev:
+            (install_dir / "rmd-panel.prev").write_text("old-binary\n")
+            if prev_is_symlink:
+                fake = base / "fake-unit"
+                fake.write_text("[Service]\nExecStart=/bin/evil\n")
+                prev_unit_file.symlink_to(fake)
+            else:
+                prev_unit_file.write_text("old-unit\n")
+        if unit_is_symlink:
+            unit_file.symlink_to(install_dir / "data.db")
+        else:
+            unit_file.write_text("new-unit\n")
+        if fail_reload:
+            (state / "fail-reload").write_text("1\n")
+        systemctl = stub_bin / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            f'echo "systemctl $*" >> "{state}/systemctl.log"\n'
+            'case "$1" in\n'
+            f'  daemon-reload) [ -f "{state}/fail-reload" ] && exit 1 ;;\n'
+            f'  restart) touch "{state}/active" ;;\n'
+            f'  stop) rm -f "{state}/active" ;;\n'
+            f'  is-active) [ -f "{state}/active" ] || exit 3 ;;\n'
+            "esac\n"
+            "exit 0\n")
+        os.chmod(systemctl, 0o755)
+        sleep = stub_bin / "sleep"
+        sleep.write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(sleep, 0o755)
+        script = (
+            "set -u\n"
+            f'INSTALL_DIR="{install_dir}"\n'
+            'SERVICE_NAME="rmd-panel"\n'
+            f'UNIT_FILE="{unit_file}"\n'
+            f'PREV_UNIT_FILE="{prev_unit_file}"\n'
+            + self._extract("service_stays_up") + "\n"
+            + self._extract("rollback_previous_panel") + "\n"
+            "rollback_previous_panel\n")
+        env = dict(os.environ)
+        env["PATH"] = f"{stub_bin}:{env['PATH']}"
+        resp = subprocess.run(["bash", "-c", script], capture_output=True,
+                              text=True, env=env, timeout=30)
+        return resp, install_dir, unit_file, state
+
+    def test_rollback_reactivates_previous_even_if_reload_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            resp, install_dir, unit_file, state = self._run_rollback(
+                tmp, fail_reload=True)
+            self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+            self.assertEqual(
+                (install_dir / "rmd-panel").read_text(), "old-binary\n")
+            self.assertEqual(unit_file.read_text(), "old-unit\n")
+            self.assertTrue((state / "active").exists())
+            log = (state / "systemctl.log").read_text()
+            self.assertLess(log.index("daemon-reload"),
+                            log.index("restart rmd-panel"))
+
+    def test_rollback_without_previous_binary_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            resp, install_dir, unit_file, state = self._run_rollback(
+                tmp, with_prev=False)
+            self.assertNotEqual(resp.returncode, 0)
+            self.assertEqual(
+                (install_dir / "rmd-panel").read_text(), "new-binary\n")
+            self.assertEqual(unit_file.read_text(), "new-unit\n")
+            self.assertFalse((state / "active").exists())
+
+    def test_prev_unit_file_lives_in_root_only_dir(self):
+        # INSTALL_DIR is writable by the service user: a prev-unit file
+        # there could be a planted symlink (root cp writes through it
+        # onto data.db/config) or fake content rollback would install
+        # as the root unit. It must live under the root-only ENV_DIR.
+        match = re.search(r'^PREV_UNIT_FILE="([^"]+)"', self.text, re.M)
+        self.assertIsNotNone(match, "PREV_UNIT_FILE definition not found")
+        self.assertEqual(match.group(1), "${ENV_DIR}/rmd-panel.unit.prev")
+        self.assertNotIn("INSTALL_DIR", match.group(1))
+        self.assertIn("\nsave_prev_unit\n", self.text)
+
+    def test_rollback_ignores_symlinked_prev_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            resp, install_dir, unit_file, state = self._run_rollback(
+                tmp, prev_is_symlink=True)
+            self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+            self.assertEqual(
+                (install_dir / "rmd-panel").read_text(), "old-binary\n")
+            # Fake unit content behind the symlink is not installed.
+            self.assertEqual(unit_file.read_text(), "new-unit\n")
+            self.assertNotIn("evil", unit_file.read_text())
+
+    def test_rollback_does_not_write_through_unit_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            resp, install_dir, unit_file, state = self._run_rollback(
+                tmp, unit_is_symlink=True)
+            self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+            self.assertEqual(
+                (install_dir / "data.db").read_text(), "victim-db\n")
+            self.assertFalse(unit_file.is_symlink())
+            self.assertEqual(unit_file.read_text(), "old-unit\n")
+
+    def _run_save_prev_unit(self, tmp, unit_is_symlink=False):
+        base = Path(tmp)
+        install_dir = base / "opt/rmd-panel"
+        env_dir = base / "etc/rmd-panel"
+        unit_file = base / "etc/systemd/system/rmd-panel.service"
+        prev_unit_file = env_dir / "rmd-panel.unit.prev"
+        for d in (install_dir, env_dir, unit_file.parent):
+            d.mkdir(parents=True, exist_ok=True)
+        (install_dir / "config.json").write_text("victim-config\n")
+        (install_dir / "data.db").write_text("victim-db\n")
+        # Planted symlinks: legacy prev-unit path and the destination.
+        (install_dir / ".rmd-panel.unit.prev").symlink_to(
+            install_dir / "data.db")
+        prev_unit_file.symlink_to(install_dir / "config.json")
+        if unit_is_symlink:
+            fake = base / "fake-unit"
+            fake.write_text("[Service]\nExecStart=/bin/evil\n")
+            unit_file.symlink_to(fake)
+        else:
+            unit_file.write_text("old-unit\n")
+        script = (
+            "set -eu\n"
+            f'INSTALL_DIR="{install_dir}"\n'
+            f'UNIT_FILE="{unit_file}"\n'
+            f'PREV_UNIT_FILE="{prev_unit_file}"\n'
+            + self._extract("save_prev_unit") + "\n"
+            "save_prev_unit\n")
+        resp = subprocess.run(["bash", "-c", script], capture_output=True,
+                              text=True, timeout=30)
+        return resp, install_dir, prev_unit_file
+
+    def test_save_prev_unit_does_not_follow_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            resp, install_dir, prev_unit_file = self._run_save_prev_unit(tmp)
+            self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+            self.assertEqual(
+                (install_dir / "config.json").read_text(),
+                "victim-config\n")
+            self.assertEqual(
+                (install_dir / "data.db").read_text(), "victim-db\n")
+            self.assertFalse(
+                (install_dir / ".rmd-panel.unit.prev").exists())
+            self.assertFalse(prev_unit_file.is_symlink())
+            self.assertEqual(prev_unit_file.read_text(), "old-unit\n")
+
+    def test_save_prev_unit_skips_symlinked_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            resp, install_dir, prev_unit_file = self._run_save_prev_unit(
+                tmp, unit_is_symlink=True)
+            self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+            self.assertFalse(prev_unit_file.exists())
+            self.assertEqual(
+                (install_dir / "config.json").read_text(),
+                "victim-config\n")
+
+    def test_pre_update_backup_config_env_before_rewrite(self):
+        # Ordering: the config/env phase of the pre-update backup runs
+        # before the config migration and the env rewrite, so the
+        # backup holds the pre-update state, not the rewritten one.
+        backup_at = self.text.index("\n    backup_pre_update config\n")
+        migration_at = self.text.index("مهاجرت امن کانفیگ قدیمی")
+        env_rewrite_at = self.text.index(
+            "printf '# RMD PANEL: no environment variables are required.\\n'")
+        self.assertLess(backup_at, migration_at)
+        self.assertLess(backup_at, env_rewrite_at)
+        # Behaviour: phase two (data) must not overwrite the config/env
+        # captured in phase one.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            install_dir = base / "opt/rmd-panel"
+            env_dir = base / "etc/rmd-panel"
+            install_dir.mkdir(parents=True)
+            env_dir.mkdir(parents=True)
+            (install_dir / "config.json").write_text("old-config\n")
+            (install_dir / "data.db").write_text("db\n")
+            (install_dir / "master.key").write_text("key\n")
+            (env_dir / "rmd-panel.env").write_text("old-env\n")
+            script = (
+                "set -eu\n"
+                # install -d -o root ... needs root; stub it out.
+                "install() { local skip=0 a; for a in \"$@\"; do "
+                "if [ \"$skip\" = 1 ]; then skip=0; continue; fi; "
+                "case \"$a\" in -o|-g|-m) skip=1 ;; -*) ;; "
+                "*) mkdir -p \"$a\" ;; esac; done; }\n"
+                f'INSTALL_DIR="{install_dir}"\n'
+                f'ENV_FILE="{env_dir}/rmd-panel.env"\n'
+                'BACKUP_DIR=""\n'
+                + self._extract("copy_into_backup") + "\n"
+                + self._extract("backup_pre_update") + "\n"
+                "backup_pre_update config\n"
+                f'printf "new-config\\n" > "{install_dir}/config.json"\n'
+                f'printf "new-env\\n" > "{env_dir}/rmd-panel.env"\n'
+                "backup_pre_update data\n"
+                'printf "BACKUP_DIR=%s\\n" "${BACKUP_DIR}"\n')
+            resp = subprocess.run(["bash", "-c", script],
+                                  capture_output=True, text=True,
+                                  timeout=30)
+            self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+            backup_dir = Path(resp.stdout.strip().split("=", 1)[1])
+            self.assertEqual(
+                (backup_dir / "config.json").read_text(), "old-config\n")
+            self.assertEqual(
+                (backup_dir / "rmd-panel.env").read_text(), "old-env\n")
+            self.assertEqual((backup_dir / "data.db").read_text(), "db\n")
+            self.assertEqual(
+                (backup_dir / "master.key").read_text(), "key\n")
+            for name in ("config.json", "rmd-panel.env", "data.db",
+                         "master.key"):
+                self.assertEqual(
+                    stat.S_IMODE(os.stat(backup_dir / name).st_mode),
+                    0o600, name)
+
+
 @unittest.skipUnless(
     os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0
     and shutil.which("systemctl") and Path("/etc/os-release").exists()

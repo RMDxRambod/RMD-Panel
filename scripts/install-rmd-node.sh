@@ -52,8 +52,8 @@ umask 077
 # هم‌زمان با نصب‌کنندهٔ پنل به‌روز شوند.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="4dde596793a32a4632ad1892633283cf1291c50e9a623b4ee1f24a1f99052d1f"
-RELEASE_SHA256_ARM64="86a7fa7e50532d575cf03a50c537461f4a0c451780a4e8009f9f6e84289a9679"
+RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
+RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
 INSTALLER_VERSION="1.2.1"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار
@@ -122,6 +122,7 @@ LISTENERS_FILE=""
 CONFLICTS=0
 CONFLICT_REPORT=""
 EXISTING=0
+KEPT_DATA=0
 CREATED_USER=0
 TMP_BIN=""
 IP_SOURCE=""
@@ -245,7 +246,9 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
   --cpu-quota <درصد>    سقف CPU نمونه، مثل 100% (پیش‌فرض 100%)
   --disable-extra-ports فقط 53/80/443؛ پورت‌های 853/8443/5222/5223/2099/8393
                         گرفته نمی‌شوند
-  --keep-data           در uninstall دادهٔ همان نود/نمونه بماند
+  --keep-data           در uninstall دادهٔ همان نود/نمونه بماند و نصب
+                        دوباره با همان نام ممکن باشد (کد/credential
+                        اتصال حذف‌شده پاک می‌شود)
   --purge               در uninstall نمونه، کاربر سیستمی نمونه هم حذف شود
   --yes                 بدون پرسش تأیید ادامه بده
   --lines <عدد>         تعداد خط لاگ (پیش‌فرض 80)
@@ -313,6 +316,10 @@ instance_paths() { # instance_paths <name>
     INST_DIR="${ROOT}${INST_DIR_REAL}"
     INST_ETC="${ROOT}${INST_ETC_REAL}"
     INST_MANIFEST="${INST_DIR}/.rmd-node-instance"
+    # نشان uninstall --keep-data: سرویس/manifest رفته ولی پوشه و دادهٔ
+    # همین نمونه مانده است؛ نصب دوباره با همان نام از همین نشان شناخته
+    # می‌شود (نه فایل خارجی) و فیلدهای نمونه از آن خوانده می‌شود.
+    INST_KEEP_DATA_FILE="${INST_DIR}/.rmd-node-keep-data"
     INST_CONFIG="${INST_DIR}/node.json"
     INST_DATA_DIR="${INST_DIR}/data"
     INST_CREDENTIAL_FILE="${INST_DATA_DIR}/node-credential.json"
@@ -1705,6 +1712,11 @@ installer_version=${INSTALLER_VERSION}
 EOF
     chmod 0644 "${INST_MANIFEST}.new"
     mv -f "${INST_MANIFEST}.new" "${INST_MANIFEST}"
+    # نشان keep-data اینجا پاک نمی‌شود: manifest تازه هنوز ثابت نکرده
+    # نصب موفق است. نشان فقط بعد از موفقیت کامل نصب (daemon-reload و
+    # restart/سلامت) در cmd_install پاک می‌شود تا اگر وسط راه شکست
+    # خورد، rollback بتواند نمونه را به همان حالت keep-data برگرداند
+    # و نمونهٔ شبح (manifest/یونیت بدون سرویس) نماند.
 }
 
 # env نمونه دیگر کد اتصال نگه نمی‌دارد: کد هر مشتری فقط در
@@ -1738,6 +1750,73 @@ scrub_join_code_env() {
     chown root:root "${tmp}" 2>/dev/null || true
     mv -f "${tmp}" "${INST_ENV_FILE}"
     chmod 0600 "${INST_ENV_FILE}"
+}
+
+# کد اتصال نباید در بکاپ‌ها بماند: کپی join-code و کد قدیمیِ داخل
+# node.env/node.json فقط تا پایان همان عملیات (برای rollback) لازم است؛
+# بعد از موفقیت یا برگشت، از همهٔ بکاپ‌های همین نمونه scrub می‌شود.
+# آرگومان اختیاری: پوشهٔ بکاپ جاری که هنوز برای rollback لازم است و
+# فعلاً دست نمی‌خورد (بکاپ‌های قدیمی‌تر همان اول scrub می‌شوند).
+scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
+    local except_dir="${1:-}" d f tmp
+    [ -d "${INST_DIR}/backups" ] || return 0
+    for d in "${INST_DIR}/backups"/*; do
+        [ -d "${d}" ] || continue
+        [ -n "${except_dir}" ] && [ "${d}" = "${except_dir}" ] && continue
+        if [ -f "${d}/panel-join-code" ]; then
+            : > "${d}/panel-join-code" 2>/dev/null || rm -f "${d}/panel-join-code"
+            chmod 0600 "${d}/panel-join-code" 2>/dev/null || true
+        fi
+        # فایل موقت بیرون پوشهٔ بکاپ است تا mtime پوشه عوض نشود و
+        # هرس بر اساس تازگی، بکاپ جاری را اشتباهی حذف نکند.
+        tmp="${INST_DIR}/backups/.scrub-$$"
+        if [ -f "${d}/node.env" ]; then
+            grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY)=' \
+                "${d}/node.env" > "${tmp}" || true
+            cat "${tmp}" > "${d}/node.env" 2>/dev/null || true
+            rm -f "${tmp}"
+            chmod 0600 "${d}/node.env" 2>/dev/null || true
+        fi
+        for f in "${d}/node.json" "${d}/config.json"; do
+            [ -f "${f}" ] || continue
+            if sed -E 's/("(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|join_code)"[[:space:]]*:[[:space:]]*")[^"]*"/\1"/g' \
+                "${f}" > "${tmp}" 2>/dev/null; then
+                cat "${tmp}" > "${f}" 2>/dev/null || true
+            fi
+            rm -f "${tmp}"
+            chmod 0600 "${f}" 2>/dev/null || true
+        done
+    done
+    rm -f "${INST_DIR}/backups/.scrub-$$"
+    return 0
+}
+
+# هرس بکاپ‌های یک نوع: فقط ۳ تای آخر همین نمونه می‌ماند تا
+# pre-connection/pre-uninstall (و pre-update) دیسک را پر نکنند.
+prune_backups() { # prune_backups <pre-connection|pre-uninstall|pre-update> [except-backup-dir]
+    case "$1" in
+        pre-connection|pre-uninstall|pre-update) : ;;
+        *) return 0 ;;
+    esac
+    [ -d "${INST_DIR}/backups" ] || return 0
+    # بکاپ جاری عملیات (آرگومان دوم) هرگز هرس نمی‌شود؛ با آن ۲ تای دیگر
+    # و بدون آن ۳ تای آخر می‌ماند.
+    local except_dir="${2:-}" keep_from=4
+    [ -n "${except_dir}" ] && keep_from=3
+    # shellcheck disable=SC2012
+    ls -1dt "${INST_DIR}/backups/$1"-* 2>/dev/null \
+        | { if [ -n "${except_dir}" ]; then
+                grep -vxF "${except_dir}" || true
+            else
+                cat
+            fi; } \
+        | tail -n "+${keep_from}" \
+        | while IFS= read -r old_backup; do
+            case "${old_backup}" in
+                "${INST_DIR}/backups/$1-"*) rm -rf "${old_backup}" ;;
+            esac
+        done || true
+    return 0
 }
 
 # بعد از شروع سرویس، مدت کوتاهی منتظر credential همان اتصال می‌مانیم تا
@@ -1790,13 +1869,30 @@ service_stays_up() {
 # نصب / آپدیت درجا. ترتیب امن: preflight، دانلود و بررسی، بعد تغییرات —
 # و تغییرات فقط داخل پوشه و unit همین نمونه است.
 # ------------------------------------------------------------------------------
+# نشان معتبر keep-data همین نمونه؟ (uninstall --keep-data آن را گذاشته
+# است؛ اسم داخلش باید همان اسم نمونه باشد وگرنه فایل خارجی حساب می‌شود.)
+kept_data_marker_valid() {
+    [ -f "${INST_KEEP_DATA_FILE}" ] \
+        && [ "$(manifest_get "${INST_KEEP_DATA_FILE}" name)" = "${INST_NAME}" ]
+}
+
 check_foreign_collision() {
     EXISTING=0
+    KEPT_DATA=0
     if [ -f "${INST_MANIFEST}" ]; then
         local mname
         mname="$(manifest_get "${INST_MANIFEST}" name)"
         [ "${mname}" = "${INST_NAME}" ] || die "manifest موجود در ${INST_DIR_REAL} متعلق به نمونهٔ دیگری است؛ چیزی دست نخورد."
         EXISTING=1
+        return 0
+    fi
+    if kept_data_marker_valid; then
+        # نصب دوبارهٔ همان نام بعد از uninstall --keep-data: پوشه، کانفیگ
+        # و دادهٔ خود نمونه مانده و کاربر سیستمی هم اگر purge نشده باشد
+        # مال خودش است؛ این فایل خارجی نیست و نصب از همان داده ادامه
+        # می‌دهد. یونیت/etc در uninstall پاک شده‌اند و از نو ساخته می‌شوند.
+        EXISTING=1
+        KEPT_DATA=1
         return 0
     fi
     if [ -e "${INST_DIR}" ] || [ -e "${INST_UNIT_FILE}" ] || [ -e "${INST_UPDATE_UNIT_FILE}" ] || [ -e "${INST_UPDATE_PATH_FILE}" ] || [ -e "${INST_ETC}" ]; then
@@ -1821,28 +1917,97 @@ rollback_fresh() {
     fi
 }
 
+# برگرداندن یک فایل از بکاپ عملیات: اگر قبل از عملیات بود نسخهٔ قبلی
+# برمی‌گردد و اگر نبود (نشان .absent در بکاپ) فایل تازهٔ همین تلاش پاک
+# می‌شود. نبود هر دو نشان یعنی آن عملیات اصلاً این فایل را دست نزده
+# (مثل add/delete اتصال) و اینجا هم دست نمی‌خورد.
+restore_backup_file() { # restore_backup_file <backup_dir> <name> <dest> <mode>
+    local backup_dir="$1" name="$2" dest="$3" mode="$4"
+    [ -n "${backup_dir}" ] || return 0
+    if [ -f "${backup_dir}/${name}.prev" ]; then
+        mkdir -p "$(dirname "${dest}")"
+        rm -f "${dest}"
+        cp -f "${backup_dir}/${name}.prev" "${dest}"
+        chmod "${mode}" "${dest}"
+    elif [ -f "${backup_dir}/${name}.absent" ]; then
+        rm -f "${dest}"
+    fi
+}
+
+# عکسِ قبل از عملیات از یک فایل برای rollback: بودنش با .prev و نبودنش
+# با .absent ثبت می‌شود تا rollback دقیقاً همان وضعیت را برگرداند.
+snapshot_backup_file() { # snapshot_backup_file <backup_dir> <name> <src>
+    local backup_dir="$1" name="$2" src="$3"
+    if [ -f "${src}" ]; then
+        cp -f "${src}" "${backup_dir}/${name}.prev"
+        rm -f "${backup_dir}/${name}.absent"
+    else
+        : > "${backup_dir}/${name}.absent"
+        rm -f "${backup_dir}/${name}.prev"
+    fi
+}
+
 restore_existing_backup() { # restore_existing_backup <backup_dir>
     local backup_dir="$1"
     systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+    # یونیت‌هایی که قبل از این تلاش نبودند و تازه ساخته/فعال شده‌اند
+    # اول خاموش و غیرفعال می‌شوند تا بعد از پاک‌شدن فایلشان سرویس یا
+    # watcher شبحی نماند (نصب دوباره بعد از uninstall --keep-data و
+    # آپدیت نمونهٔ قدیمی بدون یونیت update/helper).
+    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/unit.absent" ]; then
+        systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
+    fi
+    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/update-path.absent" ]; then
+        systemctl stop "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+        systemctl disable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    fi
+    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/update-unit.absent" ]; then
+        systemctl stop "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
+        systemctl disable "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
+    fi
     if [ -f "${INST_DIR}/bin/rmd-node.prev" ]; then
         mv -f "${INST_DIR}/bin/rmd-node.prev" "${INST_DIR}/bin/rmd-node"
         chmod 0755 "${INST_DIR}/bin/rmd-node"
+    elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/bin.absent" ]; then
+        rm -f "${INST_DIR}/bin/rmd-node" "${INST_DIR}/bin/rmd-node.new"
     fi
-    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/unit.prev" ]; then
-        cp -f "${backup_dir}/unit.prev" "${INST_UNIT_FILE}"
-    fi
+    restore_backup_file "${backup_dir}" unit "${INST_UNIT_FILE}" 0644
+    restore_backup_file "${backup_dir}" update-unit \
+        "${INST_UPDATE_UNIT_FILE}" 0644
+    restore_backup_file "${backup_dir}" update-path \
+        "${INST_UPDATE_PATH_FILE}" 0644
+    restore_backup_file "${backup_dir}" update-helper \
+        "${INST_UPDATE_HELPER}" 0755
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/manifest.prev" ]; then
         cp -f "${backup_dir}/manifest.prev" "${INST_MANIFEST}"
+    elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/manifest.absent" ]; then
+        # قبل از این تلاش manifest نبود (keep-data): manifest تازه پاک
+        # و نشان keep-data برگردانده می‌شود تا نمونه شبح نشود و نصب
+        # دوباره با همان نام از دادهٔ نگه‌داشته‌شده ادامه دهد.
+        rm -f "${INST_MANIFEST}"
+    fi
+    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/keep-data.prev" ]; then
+        cp -f "${backup_dir}/keep-data.prev" "${INST_KEEP_DATA_FILE}"
+        chmod 0600 "${INST_KEEP_DATA_FILE}"
     fi
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.json" ]; then
         cp -f "${backup_dir}/node.json" "${INST_CONFIG}"
         chmod 0600 "${INST_CONFIG}"
         chown "${INST_USER}:${INST_USER}" "${INST_CONFIG}" 2>/dev/null || true
+    elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.json.absent" ]; then
+        rm -f "${INST_CONFIG}"
     fi
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.env" ]; then
         mkdir -p "${INST_ETC}"
         cp -f "${backup_dir}/node.env" "${INST_ENV_FILE}"
         chmod 0600 "${INST_ENV_FILE}"
+    elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.env.absent" ]; then
+        rm -f "${INST_ENV_FILE}"
+    fi
+    # پوشهٔ etc هم اگر قبل از این تلاش نبود تازه ساخته شده است و با
+    # env/helper تازه‌اش پاک می‌شود؛ دادهٔ نمونه دست نمی‌خورد.
+    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/etc.absent" ]; then
+        rm -rf "${INST_ETC}"
     fi
     # کد اتصال هدف: اگر قبل از آپدیت فایلش بود برگردد، وگرنه فایل تازهٔ
     # این تلاش پاک شود تا کد مصرف‌نشده/اشتباه برای اتصال دیگری نماند.
@@ -1994,8 +2159,23 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     else
         : > "${backup_dir}/panel-join-code.absent"
     fi
+    # کد بکاپ‌های قدیمی scrub و pre-connection/pre-uninstall هرس می‌شود؛
+    # بکاپ جاری تا پایان عملیات برای rollback می‌ماند.
+    scrub_backups_join_codes "${backup_dir}"
+    prune_backups pre-connection "${backup_dir}"
+    prune_backups pre-uninstall
     local was_active=0
     systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
+    # دادهٔ نگه‌داشته‌شدهٔ همین نام (uninstall --keep-data قبلی) در
+    # rollback این تلاش نباید پاک شود؛ فقط credential تازهٔ تلاش ناموفق
+    # برداشته می‌شود تا نصب دوبارهٔ بعدی را دور نزند.
+    local data_dir_pre data_existed=0 cred_existed=0
+    data_dir_pre="$(panel_data_fs_dir "${node_name}")"
+    [ -d "${data_dir_pre}" ] && data_existed=1
+    if [ -f "${data_dir_pre}/node-credential.json" ] \
+        || [ -f "${data_dir_pre}/credential.json" ]; then
+        cred_existed=1
+    fi
 
     ensure_panel_dirs
     migrate_legacy_env_code
@@ -2012,8 +2192,13 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
         warn "اتصال تازه بالا نیامد؛ کانفیگ قبلی gateway برمی‌گردد تا نودهای دیگر آسیب نبینند…"
         restore_existing_backup "${backup_dir}"
-        if [ "${entry_exists}" != "1" ]; then
+        scrub_backups_join_codes
+        if [ "${entry_exists}" != "1" ] && [ "${data_existed}" != "1" ]; then
             rm -rf "$(panel_data_fs_dir "${node_name}")"
+        elif [ "${entry_exists}" != "1" ] && [ "${cred_existed}" != "1" ]; then
+            rm -f "${data_dir_pre}/node-credential.json" \
+                  "${data_dir_pre}/credential.json" \
+                  "${data_dir_pre}/status.json"
         fi
         load_panels
         if [ "${was_active}" = "1" ]; then
@@ -2027,6 +2212,10 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     wait_for_join "${node_name}"
     JOIN_STATE="$(derive_join_state)"
     write_manifest
+    # موفقیت: کد اتصال از همهٔ بکاپ‌ها scrub و بکاپ‌ها هرس می‌شوند.
+    scrub_backups_join_codes
+    prune_backups pre-connection
+    prune_backups pre-uninstall
 
     # رکورد قدیمیِ هم‌نام (بدون پنل/کد جدا) حالا اتصال واقعی شده است.
     if legacy_record_exists "${node_name}"; then
@@ -2096,7 +2285,10 @@ cmd_install() {
         return 0
     fi
     instance_paths "${NAME}"
-    if [ ! -f "${INST_MANIFEST}" ]; then
+    # نصب دوبارهٔ همان نام بعد از uninstall --keep-data: دادهٔ خود نمونه
+    # مانده است و نصب از همان‌جا ادامه می‌دهد؛ به gateway دیگری اضافه
+    # نمی‌شود و دادهٔ نگه‌داشته‌شده رها نمی‌شود.
+    if [ ! -f "${INST_MANIFEST}" ] && ! kept_data_marker_valid; then
         if [ -e "${INST_DIR}" ] || [ -e "${INST_UNIT_FILE}" ] || [ -e "${INST_ETC}" ]; then
             check_foreign_collision
         fi
@@ -2137,10 +2329,12 @@ cmd_install() {
 
     # مقادیر نمونهٔ موجود حفظ می‌شود تا نصب دوباره idempotent باشد و هویت،
     # IP، دامنه، credential، داده و سرتیفیکیت نود بی‌دلیل عوض نشود.
-    local old_mode="" old_ip=""
+    local old_mode="" old_ip="" manifest_src="${INST_MANIFEST}"
+    # بعد از uninstall --keep-data فیلدهای نمونه در نشان keep-data است.
+    [ "${KEPT_DATA}" = "1" ] && manifest_src="${INST_KEEP_DATA_FILE}"
     if [ "${EXISTING}" = "1" ]; then
-        old_mode="$(manifest_get "${INST_MANIFEST}" mode)"
-        old_ip="$(manifest_get "${INST_MANIFEST}" ip)"
+        old_mode="$(manifest_get "${manifest_src}" mode)"
+        old_ip="$(manifest_get "${manifest_src}" ip)"
         if [ "${MODE_GIVEN}" != "1" ] && [ -n "${old_mode}" ]; then
             MODE="${old_mode}"
         fi
@@ -2148,21 +2342,21 @@ cmd_install() {
             BIND_IP="${old_ip}"; IP_SOURCE="existing"
         fi
         if [ "${DOMAIN_GIVEN}" != "1" ] && [ "${NO_DOMAIN}" != "1" ] && [ -z "${DOMAIN}" ]; then
-            DOMAIN="$(manifest_get "${INST_MANIFEST}" domain)"
+            DOMAIN="$(manifest_get "${manifest_src}" domain)"
         fi
         if [ -z "${PUBLIC_IP}" ]; then
-            PUBLIC_IP="$(manifest_get "${INST_MANIFEST}" public_ip)"
+            PUBLIC_IP="$(manifest_get "${manifest_src}" public_ip)"
         fi
-        INSTANCE_ID="$(manifest_get "${INST_MANIFEST}" instance_id)"
+        INSTANCE_ID="$(manifest_get "${manifest_src}" instance_id)"
         if [ "${DISABLE_EXTRA_GIVEN}" != "1" ] \
-            && [ "$(manifest_get "${INST_MANIFEST}" extra_ports)" = "disabled" ]; then
+            && [ "$(manifest_get "${manifest_src}" extra_ports)" = "disabled" ]; then
             DISABLE_EXTRA=1
         fi
-        if [ "${MEMORY_GIVEN}" != "1" ] && [ -n "$(manifest_get "${INST_MANIFEST}" memory_max)" ]; then
-            MEMORY_MAX="$(manifest_get "${INST_MANIFEST}" memory_max)"
+        if [ "${MEMORY_GIVEN}" != "1" ] && [ -n "$(manifest_get "${manifest_src}" memory_max)" ]; then
+            MEMORY_MAX="$(manifest_get "${manifest_src}" memory_max)"
         fi
-        if [ "${CPU_GIVEN}" != "1" ] && [ -n "$(manifest_get "${INST_MANIFEST}" cpu_quota)" ]; then
-            CPU_QUOTA="$(manifest_get "${INST_MANIFEST}" cpu_quota)"
+        if [ "${CPU_GIVEN}" != "1" ] && [ -n "$(manifest_get "${manifest_src}" cpu_quota)" ]; then
+            CPU_QUOTA="$(manifest_get "${manifest_src}" cpu_quota)"
         fi
         validate_resource_limits
         # Bind IP changed without an explicit public IP: the old
@@ -2241,6 +2435,10 @@ cmd_install() {
     fi
 
     # از اینجا تغییرات شروع می‌شود؛ فقط داخل همین نمونه.
+    # فعال‌بودن سرویس قبلی ثبت می‌شود تا اگر daemon-reload/restart شکست
+    # خورد، rollback همان سرویس قبلی را دوباره فعال کند و خاموش نماند.
+    local was_active=0
+    systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
     if ! id "${INST_USER}" >/dev/null 2>&1; then
         useradd --system --no-create-home --home-dir "${INST_DIR_REAL}" \
             --shell /usr/sbin/nologin "${INST_USER}" \
@@ -2257,16 +2455,26 @@ cmd_install() {
     # عمومی ریلیز است و رازی در bin نیست، پس 0755 امن است.
     chmod 0750 "${INST_DIR}" "${INST_DIR}/logs"
     chmod 0755 "${INST_DIR}/bin"
+    # A setgid parent would otherwise leave bin at 2755; chmod 0755 alone
+    # does not clear an inherited setgid bit in every environment.
+    chmod g-s "${INST_DIR}/bin" 2>/dev/null || true
     chmod 0700 "${INST_DIR}/data" "${INST_DIR}/certs" "${INST_DIR}/run" "${INST_DIR}/backups"
     chown "${INST_USER}:${INST_USER}" "${INST_DIR}" "${INST_DIR}/data" \
         "${INST_DIR}/certs" "${INST_DIR}/logs" "${INST_DIR}/run" 2>/dev/null || true
     chown root:root "${INST_DIR}/bin" "${INST_DIR}/backups" 2>/dev/null || true
+    if [ "${KEPT_DATA}" = "1" ]; then
+        # دادهٔ نگه‌داشته‌شده ممکن است مال uid کاربر حذف‌شده (purge) باشد؛
+        # مالکیتش به کاربر نمونه برمی‌گردد تا credential خوانده شود.
+        chown -R "${INST_USER}:${INST_USER}" "${INST_DIR}/data" \
+            "${INST_DIR}/certs" "${INST_DIR}/logs" "${INST_DIR}/run" \
+            2>/dev/null || true
+    fi
 
     # بکاپ قبل از آپدیت، فقط فایل‌های همین نمونه. credential/data کپی
     # نمی‌شود و در rollback هم دست نمی‌خورد.
     local backup_dir=""
     if [ "${EXISTING}" = "1" ]; then
-        backup_dir="${INST_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)"
+        backup_dir="${INST_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)-$$"
         mkdir -p "${backup_dir}"
         chmod 0700 "${backup_dir}"
         local f
@@ -2276,13 +2484,42 @@ cmd_install() {
                 chmod 0600 "${backup_dir}/${f}"
             fi
         done
-        [ -f "${INST_DIR}/bin/rmd-node" ] && cp -f "${INST_DIR}/bin/rmd-node" "${INST_DIR}/bin/rmd-node.prev"
-        [ -f "${INST_UNIT_FILE}" ] && cp -f "${INST_UNIT_FILE}" "${backup_dir}/unit.prev"
-        [ -f "${INST_MANIFEST}" ] && cp -f "${INST_MANIFEST}" "${backup_dir}/manifest.prev"
+        [ -f "${INST_CONFIG}" ] || : > "${backup_dir}/node.json.absent"
+        if [ -f "${INST_DIR}/bin/rmd-node" ]; then
+            cp -f "${INST_DIR}/bin/rmd-node" "${INST_DIR}/bin/rmd-node.prev"
+        else
+            : > "${backup_dir}/bin.absent"
+        fi
+        # یونیت اصلی و یونیت‌های update/helper هم با بود/نبودشان ثبت
+        # می‌شوند: در نصب دوباره بعد از uninstall --keep-data هیچ‌کدام
+        # نیستند و در نمونهٔ قدیمی ممکن است update/helper نباشد؛
+        # rollback باید تازه‌ساخته‌ها را پاک و قبلی‌ها را برگرداند.
+        snapshot_backup_file "${backup_dir}" unit "${INST_UNIT_FILE}"
+        snapshot_backup_file "${backup_dir}" update-unit \
+            "${INST_UPDATE_UNIT_FILE}"
+        snapshot_backup_file "${backup_dir}" update-path \
+            "${INST_UPDATE_PATH_FILE}"
+        snapshot_backup_file "${backup_dir}" update-helper \
+            "${INST_UPDATE_HELPER}"
+        if [ "${KEPT_DATA}" = "1" ]; then
+            # manifest قبل از این تلاش نیست و نشان keep-data هست؛ هر دو
+            # همان‌طور ثبت می‌شوند تا rollback نشان را برگرداند و
+            # manifest شبح نسازد.
+            cp -f "${INST_KEEP_DATA_FILE}" "${backup_dir}/keep-data.prev"
+            chmod 0600 "${backup_dir}/keep-data.prev"
+            : > "${backup_dir}/manifest.absent"
+        elif [ -f "${INST_MANIFEST}" ]; then
+            cp -f "${INST_MANIFEST}" "${backup_dir}/manifest.prev"
+        else
+            : > "${backup_dir}/manifest.absent"
+        fi
         if [ -f "${INST_ENV_FILE}" ]; then
             cp -f "${INST_ENV_FILE}" "${backup_dir}/node.env"
             chmod 0600 "${backup_dir}/node.env"
+        else
+            : > "${backup_dir}/node.env.absent"
         fi
+        [ -d "${INST_ETC}" ] || : > "${backup_dir}/etc.absent"
         local target_join_file
         target_join_file="$(panel_join_fs_file "${NAME}")"
         if [ -f "${target_join_file}" ]; then
@@ -2292,18 +2529,21 @@ cmd_install() {
             : > "${backup_dir}/panel-join-code.absent"
         fi
         ok "بکاپ قبل از آپدیت گرفته شد: ${INST_DIR_REAL}/backups/ (محلی؛ ارسالش نکنید)"
-        # فقط ۳ بکاپ آخر همین نمونه نگه داشته می‌شود.
-        # shellcheck disable=SC2012
-        ls -1dt "${INST_DIR}/backups"/pre-update-* 2>/dev/null | tail -n +4 | while IFS= read -r old_backup; do
-            case "${old_backup}" in
-                "${INST_DIR}/backups/pre-update-"*) rm -rf "${old_backup}" ;;
-            esac
-        done
+        # کد اتصال از بکاپ‌های قدیمی scrub و هر نوع بکاپ به ۳ تای آخر
+        # هرس می‌شود؛ بکاپ جاری تا پایان عملیات برای rollback می‌ماند.
+        scrub_backups_join_codes "${backup_dir}"
+        prune_backups pre-update "${backup_dir}"
+        prune_backups pre-connection
+        prune_backups pre-uninstall
     fi
 
     if ! ensure_node_certificate; then
         if [ "${EXISTING}" = "1" ]; then
             restore_existing_backup "${backup_dir}"
+            scrub_backups_join_codes
+            if [ "${KEPT_DATA}" = "1" ]; then
+                die "ساخت سرتیفیکیت ناموفق بود؛ نصب دوباره انجام نشد و دادهٔ نگه‌داشته‌شده و نشان آن سر جایشان ماندند و سرویس حذف‌شده برنگشت. علت را رفع کنید و نصب را با همان نام دوباره اجرا کنید."
+            fi
             die "ساخت سرتیفیکیت ناموفق بود و نمونه به وضعیت قبلی خودش برگشت؛ سرویس دیگری لمس نشد."
         fi
         rollback_fresh
@@ -2334,20 +2574,51 @@ cmd_install() {
     write_unit "${INST_UNIT_FILE}.new"
     mv -f "${INST_UNIT_FILE}.new" "${INST_UNIT_FILE}"
     write_update_units
-    systemctl daemon-reload || die "systemctl daemon-reload ناموفق بود."
-    systemctl enable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
-    systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
-
     local should_start=0
     if node_joined || [ "${have_code}" = "1" ] || join_code_stored; then
         should_start=1
     fi
+    # شکست daemon-reload نباید نمونهٔ قبلی را خاموش و نیمه‌کاره بگذارد:
+    # باینری/یونیت/کانفیگ قبلی برمی‌گردد و سرویس قبلی دوباره فعال می‌شود
+    # (حتی اگر reload باز هم شکست بخورد، systemd یونیت قبلیِ بارگذاری‌شده
+    # را دارد و restart همان را با باینری قبلی بالا می‌آورد). نصب تازه
+    # هم فقط فایل‌های خودش را پاک می‌کند.
+    if ! systemctl daemon-reload; then
+        if [ "${EXISTING}" = "1" ]; then
+            warn "daemon-reload ناموفق بود؛ برگشت خودکار به وضعیت قبلی همین نمونه…"
+            restore_existing_backup "${backup_dir}"
+            scrub_backups_join_codes
+            if [ "${KEPT_DATA}" = "1" ]; then
+                # سرویس قبلی‌ای در کار نیست که دوباره فعال شود: یونیت و
+                # etc تازه پاک و نشان keep-data برگشته است.
+                die "نصب دوباره ناموفق بود (daemon-reload)؛ دادهٔ نگه‌داشته‌شده و نشان آن سر جایشان ماندند و سرویس حذف‌شده برنگشت. علت را از لاگ systemd بررسی کنید و نصب را با همان نام دوباره اجرا کنید."
+            fi
+            if [ "${was_active}" = "1" ] || [ "${should_start}" = "1" ]; then
+                systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
+                if systemctl restart "${INST_UNIT}" && service_stays_up; then
+                    die "آپدیت ناموفق بود (daemon-reload) و نمونه به نسخهٔ قبلی برگشت و الان فعال است. داده و credential دست نخورده‌اند و سرویس دیگری لمس نشد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                fi
+                die "آپدیت ناموفق بود (daemon-reload) و نسخهٔ قبلی هم فعال نشد. بکاپ در ${INST_DIR_REAL}/backups/ هست؛ چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+            fi
+            die "آپدیت ناموفق بود (daemon-reload) و نمونه به وضعیت قبلی خودش برگشت؛ سرویس دیگری لمس نشد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+        fi
+        rollback_fresh
+        die "daemon-reload ناموفق بود و نصب تازه به‌طور کامل برگشت (فقط فایل‌های همین نمونه پاک شد؛ سرویس‌های دیگر دست‌نخورده ماندند). علت را از لاگ systemd بررسی کنید و دوباره اجرا کنید."
+    fi
+    systemctl enable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
     if [ "${should_start}" = "1" ]; then
         systemctl enable "${INST_UNIT}" >/dev/null 2>&1 || true
         if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
             if [ "${EXISTING}" = "1" ]; then
-                warn "نسخهٔ جدید بالا نیامد؛ برگشت خودکار به نسخهٔ قبلی همین نمونه…"
+                warn "نسخهٔ جدید بالا نیامد؛ برگشت خودکار به وضعیت قبلی همین نمونه…"
                 restore_existing_backup "${backup_dir}"
+                scrub_backups_join_codes
+                if [ "${KEPT_DATA}" = "1" ]; then
+                    # سرویس قبلی‌ای در کار نیست که دوباره فعال شود:
+                    # یونیت و etc تازه پاک و نشان keep-data برگشته است.
+                    die "نصب دوباره ناموفق بود و سرویس بالا نیامد؛ دادهٔ نگه‌داشته‌شده و نشان آن سر جایشان ماندند و سرویس حذف‌شده برنگشت. لاگ: bash install-rmd-node.sh logs --name ${NAME} — علت را رفع کنید و نصب را با همان نام دوباره اجرا کنید."
+                fi
                 if systemctl restart "${INST_UNIT}" && service_stays_up; then
                     die "آپدیت ناموفق بود و نمونه به نسخهٔ قبلی برگشت و الان فعال است. داده و credential دست نخورده‌اند و سرویس دیگری لمس نشد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
                 fi
@@ -2365,6 +2636,14 @@ cmd_install() {
         JOIN_STATE="$(derive_join_state)"
         write_manifest
     fi
+    # نصب کاملاً موفق شد (daemon-reload و restart/سلامت یا خاموش‌ماندن
+    # عمدی بدون کد): حالا نشان keep-data دیگر لازم نیست و پاک می‌شود.
+    rm -f "${INST_KEEP_DATA_FILE}"
+    # نصب موفق: کد اتصال از همهٔ بکاپ‌ها scrub و بکاپ‌ها هرس می‌شوند.
+    scrub_backups_join_codes
+    prune_backups pre-update
+    prune_backups pre-connection
+    prune_backups pre-uninstall
 
     echo
     ok "نصب نمونهٔ «${NAME}» تمام شد (حالت: ${MODE})."
@@ -3067,6 +3346,11 @@ delete_connection() { # delete_connection <gateway> <node>
     else
         : > "${backup_dir}/panel-join-code.absent"
     fi
+    # کد بکاپ‌های قدیمی scrub و pre-connection/pre-uninstall هرس می‌شود؛
+    # بکاپ جاری تا پایان حذف برای rollback می‌ماند.
+    scrub_backups_join_codes "${backup_dir}"
+    prune_backups pre-connection
+    prune_backups pre-uninstall "${backup_dir}"
     local was_active=0
     systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
 
@@ -3086,6 +3370,7 @@ delete_connection() { # delete_connection <gateway> <node>
     PANEL_JOIN_FILES=("${keep_join[@]}")
     if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then MODE="gateway"; fi
 
+    local secret_dir=""
     if [ "${KEEP_DATA}" != "1" ]; then
         case "${data_dir}" in
             "${INST_DIR}/data/panels/"*)
@@ -3099,8 +3384,36 @@ delete_connection() { # delete_connection <gateway> <node>
                 ;;
         esac
     else
-        # داده می‌ماند ولی کد یک‌بارمصرفش پاک می‌شود.
-        scrub_panel_join_code "${node_name}"
+        # داده می‌ماند تا نصب دوباره با همان نام ممکن باشد، ولی کد
+        # یک‌بارمصرف و credential/status اتصال حذف‌شده نمی‌ماند؛ وگرنه
+        # نصب دوبارهٔ همان نام با credential قبلی «وصل‌شده» دیده می‌شود
+        # و کد تازه‌اش مصرف نمی‌شود. تا موفقیت حذف، این فایل‌ها در بکاپ
+        # جاری نگه داشته می‌شوند تا rollback آن‌ها را برگرداند.
+        if [ -e "${join_file}" ]; then
+            : > "${join_file}" 2>/dev/null || rm -f "${join_file}"
+            chmod 0600 "${join_file}" 2>/dev/null || true
+        fi
+        case "${data_dir}" in
+            "${INST_DIR}/data/panels/"*)
+                secret_dir="${backup_dir}/panel-secrets"
+                mkdir -p "${secret_dir}"
+                chmod 0700 "${secret_dir}"
+                local sf
+                for sf in node-credential.json credential.json status.json; do
+                    if [ -f "${data_dir}/${sf}" ]; then
+                        mv -f "${data_dir}/${sf}" "${secret_dir}/${sf}"
+                    fi
+                done
+                if [ "${node_name}" = "${INST_NAME}" ] \
+                    && [ -f "${INST_CREDENTIAL_FILE}" ]; then
+                    mv -f "${INST_CREDENTIAL_FILE}" \
+                        "${secret_dir}/instance-credential.json"
+                fi
+                ;;
+            *)
+                warn "data_dir این اتصال بیرون پوشهٔ نمونه است و دست نخورد: ${data_dir}"
+                ;;
+        esac
     fi
 
     write_node_config "${INST_CONFIG}"
@@ -3120,9 +3433,25 @@ delete_connection() { # delete_connection <gateway> <node>
     if [ "${restart_ok}" != "1" ]; then
         warn "gateway بعد از حذف بالا نیامد؛ کانفیگ و دادهٔ قبلی برمی‌گردد تا نودهای دیگر آسیب نبینند…"
         restore_existing_backup "${backup_dir}"
+        scrub_backups_join_codes
         if [ -n "${trash_dir}" ] && [ -d "${trash_dir}" ] && [ ! -e "${data_dir}" ]; then
             mkdir -p "$(dirname "${data_dir}")"
             mv -f "${trash_dir}" "${data_dir}"
+        fi
+        if [ -n "${secret_dir}" ] && [ -d "${secret_dir}" ]; then
+            local sf
+            for sf in node-credential.json credential.json status.json; do
+                if [ -f "${secret_dir}/${sf}" ] && [ ! -e "${data_dir}/${sf}" ]; then
+                    mkdir -p "${data_dir}"
+                    mv -f "${secret_dir}/${sf}" "${data_dir}/${sf}"
+                fi
+            done
+            if [ -f "${secret_dir}/instance-credential.json" ] \
+                && [ ! -e "${INST_CREDENTIAL_FILE}" ]; then
+                mv -f "${secret_dir}/instance-credential.json" \
+                    "${INST_CREDENTIAL_FILE}"
+            fi
+            rm -rf "${secret_dir}"
         fi
         load_panels
         systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
@@ -3132,11 +3461,18 @@ delete_connection() { # delete_connection <gateway> <node>
     if [ -n "${trash_dir}" ] && [ -d "${trash_dir}" ]; then
         rm -rf "${trash_dir}"
     fi
+    if [ -n "${secret_dir}" ] && [ -d "${secret_dir}" ]; then
+        rm -rf "${secret_dir}"
+    fi
+    # موفقیت: کد اتصال از همهٔ بکاپ‌ها scrub و بکاپ‌ها هرس می‌شوند.
+    scrub_backups_join_codes
+    prune_backups pre-connection
+    prune_backups pre-uninstall
     if legacy_record_exists "${node_name}"; then
         rm -rf "$(legacy_record_dir "${node_name}")"
     fi
     if [ "${KEEP_DATA}" = "1" ]; then
-        ok "نود «${node_name}» از gateway «${gateway_name}» حذف شد؛ داده‌اش ماند و کد یک‌بارمصرفش پاک شد. gateway و نودهای دیگر دست‌نخورده ماندند."
+        ok "نود «${node_name}» از gateway «${gateway_name}» حذف شد؛ داده‌اش ماند و کد و credentialش پاک شد تا نصب دوباره با همان نام ممکن باشد. gateway و نودهای دیگر دست‌نخورده ماندند."
     else
         ok "نود «${node_name}» از gateway «${gateway_name}» حذف شد؛ gateway و نودهای دیگر دست‌نخورده ماندند."
     fi
@@ -3194,8 +3530,17 @@ cmd_uninstall() {
         for i in "${!PANEL_NAMES[@]}"; do
             scrub_panel_join_code "${PANEL_NAMES[$i]}"
         done
-        rm -f "${INST_MANIFEST}"
-        ok "سرویس نمونهٔ «${NAME}» حذف شد؛ کانفیگ و داده در ${INST_DIR_REAL} ماند (کدهای یک‌بارمصرف پاک شدند)."
+        # کد اتصال از بکاپ‌های داخل دادهٔ نگه‌داشته‌شده هم scrub و
+        # pre-connection/pre-uninstall هرس می‌شود.
+        scrub_backups_join_codes
+        prune_backups pre-connection
+        prune_backups pre-uninstall
+        # manifest به نشان keep-data تبدیل می‌شود (نه حذف): نمونه از
+        # list/status می‌رود، ولی نصب دوباره با همان نام دادهٔ خودش را
+        # می‌شناسد و از همان کانفیگ/credential ادامه می‌دهد.
+        mv -f "${INST_MANIFEST}" "${INST_KEEP_DATA_FILE}"
+        chmod 0600 "${INST_KEEP_DATA_FILE}"
+        ok "سرویس نمونهٔ «${NAME}» حذف شد؛ کانفیگ و داده در ${INST_DIR_REAL} ماند (کدهای یک‌بارمصرف پاک شدند) و نصب دوباره با همان نام ممکن است: sudo bash install-rmd-node.sh install --name ${NAME}"
     else
         rm -rf "${INST_DIR}"
         ok "نمونهٔ «${NAME}» به‌طور کامل حذف شد."

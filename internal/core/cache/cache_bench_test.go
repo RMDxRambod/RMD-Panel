@@ -114,6 +114,6 @@ func BenchmarkCacheKey(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		_ = c.getShard(c.cacheKey(q))
+		_ = c.getShard(c.cacheKey(q, Variant{}))
 	}
 }

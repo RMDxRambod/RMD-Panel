@@ -108,7 +108,7 @@ func TestLookupWithoutRefresherIsStrict(t *testing.T) {
 func TestStaleWindowZeroDisablesServeStale(t *testing.T) {
 	c := NewCache(1024, 60, 3600)
 	defer c.Close()
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) { return refreshedAnswer(q), nil })
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) { return refreshedAnswer(q), nil })
 	c.SetStaleWindow(0)
 
 	q, msg := answerFor("no-stale.example")
@@ -129,7 +129,7 @@ func TestStaleWindowZeroDisablesServeStale(t *testing.T) {
 func TestServeStaleAnswersImmediatelyAndRefreshes(t *testing.T) {
 	c := NewCache(1024, 60, 3600)
 	defer c.Close()
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) { return refreshedAnswer(q), nil })
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) { return refreshedAnswer(q), nil })
 
 	q, msg := answerFor("stale.example")
 	c.Put(q, msg)
@@ -178,7 +178,7 @@ func TestServeStaleAnswersImmediatelyAndRefreshes(t *testing.T) {
 func TestLookupDropsEntryPastStaleWindow(t *testing.T) {
 	c := NewCache(1024, 60, 3600)
 	defer c.Close()
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) { return refreshedAnswer(q), nil })
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) { return refreshedAnswer(q), nil })
 
 	q, msg := answerFor("long-gone.example")
 	c.Put(q, msg)
@@ -192,31 +192,42 @@ func TestLookupDropsEntryPastStaleWindow(t *testing.T) {
 	}
 }
 
-// TestStaleAnswerLeavesOPTAlone covers the record a real upstream answer always
-// carries. EDNS0 keeps the extended rcode and flags in the OPT record's TTL field,
-// so rewriting it to the stale TTL would corrupt the header of every stale answer
-// the resolver serves.
-func TestStaleAnswerLeavesOPTAlone(t *testing.T) {
+// TestStaleAnswerRebuildsOPT covers the record a real upstream answer always
+// carries. The OPT record is not stored — it describes the fetching exchange,
+// ECS echo and all — so a stale answer's OPT is rebuilt from the request, and
+// the stale-TTL rewrite must not touch it: EDNS0 keeps the extended rcode and
+// flags in that TTL field, so writing a lifetime there would corrupt the
+// header of every stale answer the resolver serves.
+func TestStaleAnswerRebuildsOPT(t *testing.T) {
 	c := NewCache(1024, 60, 3600)
 	defer c.Close()
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) { return nil, errors.New("upstream down") })
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) { return nil, errors.New("upstream down") })
 
 	q, msg := answerFor("edns-stale.example")
-	msg.SetEdns0(1232, true)
-	before := msg.IsEdns0().Hdr.Ttl
-	c.Put(q, msg)
-	backdate(t, c, q, 310*time.Second)
+	msg.SetEdns0(4096, true)
+	c.PutVariant(q, Variant{DO: true}, msg)
+	backdateVariant(t, c, q, Variant{DO: true}, 310*time.Second)
 
-	got, stale := c.Lookup(q)
+	req := new(dns.Msg)
+	req.SetQuestion(q.Name, q.Qtype)
+	req.SetEdns0(1232, true)
+
+	got, stale := c.LookupRequest(req)
 	if got == nil || !stale {
 		t.Fatal("the stale entry was not served")
 	}
 	opt := got.IsEdns0()
 	if opt == nil {
-		t.Fatal("the OPT record did not survive the cache")
+		t.Fatal("the reply to an EDNS0 query carries no OPT record")
 	}
-	if opt.Hdr.Ttl != before {
-		t.Errorf("OPT TTL field = %d, want %d unchanged", opt.Hdr.Ttl, before)
+	if !opt.Do() {
+		t.Error("rebuilt OPT lost the request's DO bit")
+	}
+	if opt.UDPSize() != responseUDPSize {
+		t.Errorf("rebuilt OPT UDP size = %d, want this resolver's %d, not the upstream's 4096", opt.UDPSize(), responseUDPSize)
+	}
+	if len(opt.Option) != 0 {
+		t.Errorf("rebuilt OPT carries %d options from the fetching exchange, want none", len(opt.Option))
 	}
 	if ttl := got.Answer[0].Header().Ttl; ttl != staleAnswerTTL {
 		t.Errorf("answer TTL = %d, want %d", ttl, staleAnswerTTL)
@@ -230,7 +241,7 @@ func TestPrefetchRenewsBeforeExpiry(t *testing.T) {
 	c := NewCache(1024, 60, 3600)
 	defer c.Close()
 	entered := make(chan struct{}, 1)
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) {
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) {
 		select {
 		case entered <- struct{}{}:
 		default:
@@ -273,7 +284,7 @@ func TestNoPrefetchInTheMiddleOfLife(t *testing.T) {
 	c := NewCache(1024, 60, 3600)
 	defer c.Close()
 	var calls atomic.Int64
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) {
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) {
 		calls.Add(1)
 		return refreshedAnswer(q), nil
 	})
@@ -308,7 +319,7 @@ func TestRefreshIsSingleFlighted(t *testing.T) {
 	var calls atomic.Int64
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) {
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) {
 		calls.Add(1)
 		select {
 		case entered <- struct{}{}:
@@ -359,7 +370,7 @@ func TestFailedRefreshKeepsServingStale(t *testing.T) {
 	c := NewCache(1024, 60, 3600)
 	defer c.Close()
 	var calls atomic.Int64
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) {
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) {
 		calls.Add(1)
 		return nil, errors.New("upstream unreachable")
 	})
@@ -397,7 +408,7 @@ func TestRefreshHonoursCachingPolicy(t *testing.T) {
 	c := NewCache(1024, 60, 3600)
 	defer c.Close()
 	done := make(chan struct{}, 1)
-	c.SetRefresher(func(q dns.Question) (*dns.Msg, error) {
+	c.SetRefresher(func(q dns.Question, _ Variant) (*dns.Msg, error) {
 		bad := refreshedAnswer(q)
 		bad.Rcode = dns.RcodeServerFailure
 		select {
