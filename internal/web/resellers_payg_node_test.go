@@ -472,8 +472,10 @@ func TestPanelSaleMasterOnlyAndResellerBotDnsOnly(t *testing.T) {
 		t.Fatalf("charge not approved: %+v", charge)
 	}
 	wallet, _ = ws.db.GetResellerWallet(panel.ID)
-	if wallet.BalanceMicro != 10000*paygMicro {
-		t.Fatalf("panel balance=%d micro, want %d", wallet.BalanceMicro, 10000*paygMicro)
+	// Tolerate a background PAYG ticker deduction during slow runs.
+	if wallet.BalanceMicro > 10000*paygMicro ||
+		wallet.BalanceMicro < 9990*paygMicro {
+		t.Fatalf("panel balance=%d micro, want ~%d", wallet.BalanceMicro, 10000*paygMicro)
 	}
 	// Reseller scope: panel sale refused everywhere.
 	ws.salesScope = panel.ID

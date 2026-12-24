@@ -482,8 +482,11 @@ func TestSplitPanelPurchaseAndChargeExclusion(t *testing.T) {
 	h.callback("gw=zarinpal&order=" + onlineOrder.ID + "&Authority=APANEL1&Status=OK")
 	panel := h.ws.resellerByTelegramID(222)
 	wallet, _ := h.ws.db.GetResellerWallet(panel.ID)
-	if wallet == nil || wallet.BalanceMicro != 20000*paygMicro {
-		t.Fatalf("panel balance after split online = %+v, want 20000 toman", wallet)
+	// The background PAYG ticker may deduct a fraction of a toman
+	// during a slow (race) run; the credited total is 20000.
+	if wallet == nil || wallet.BalanceMicro > 20000*paygMicro ||
+		wallet.BalanceMicro < 19990*paygMicro {
+		t.Fatalf("panel balance after split online = %+v, want ~20000 toman", wallet)
 	}
 
 	// Charging the panel wallet never splits.
