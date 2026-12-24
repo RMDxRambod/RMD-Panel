@@ -364,6 +364,8 @@ export function Servers() {
           'این کد فقط همین یک بار نشان داده می‌شود و ۳۰ دقیقه اعتبار دارد. روی سرور نود، دستور نصب را با همین کد اجرا کنید.',
           'Shown once, valid 30 minutes. Run the node installer with this code on the node server.')} />
         <Typography.Paragraph copyable code style={{ marginTop: 12, wordBreak: 'break-all' }}>{joinCode}</Typography.Paragraph>
+        <Typography.Text type="secondary">{L(f, 'آدرس پنل برای نصاب نود (فقط همین، بدون مسیر اضافه):', 'Panel address for the node installer (exactly this, no extra path):')}</Typography.Text>
+        <Typography.Paragraph copyable code style={{ wordBreak: 'break-all' }}>{window.location.origin}</Typography.Paragraph>
       </Modal>
     </Space>
   )

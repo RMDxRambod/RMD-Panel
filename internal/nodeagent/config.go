@@ -231,7 +231,7 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 			c.PanelURL = env
 		}
 	}
-	c.PanelURL = strings.TrimSuffix(strings.TrimSpace(c.PanelURL), "/")
+	c.PanelURL = NormalizePanelOrigin(c.PanelURL)
 	if c.Mode == "" {
 		if len(c.Panels) > 0 {
 			// Several panels behind one shared IP/port set is the
@@ -433,7 +433,7 @@ func (c *InstanceConfig) validatePanels() error {
 		if c.InstanceID != "" && len(c.InstanceID)+1+len(p.Name) > 64 {
 			return fmt.Errorf("node config: instance_id %q plus panel name %q exceeds 64 characters; shorten instance_id or drop it so each panel generates its own", c.InstanceID, p.Name)
 		}
-		p.PanelURL = strings.TrimSuffix(strings.TrimSpace(p.PanelURL), "/")
+		p.PanelURL = NormalizePanelOrigin(p.PanelURL)
 		if err := validateBaseURL(p.PanelURL); err != nil {
 			return fmt.Errorf("node config: panel %q: %w", p.Name, err)
 		}

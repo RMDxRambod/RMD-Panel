@@ -179,7 +179,7 @@ func buildConnections(agent *Agent, cfg *InstanceConfig, legacyClient *centralCl
 	for _, panel := range cfg.Panels {
 		clone := *cfg
 		clone.Panels = nil
-		clone.PanelURL = strings.TrimSuffix(strings.TrimSpace(panel.PanelURL), "/")
+		clone.PanelURL = NormalizePanelOrigin(panel.PanelURL)
 		clone.DataDir = panel.DataDir
 		if clone.DataDir == "" {
 			clone.DataDir = filepath.Join(cfg.DataDir, "panels", panel.Name)

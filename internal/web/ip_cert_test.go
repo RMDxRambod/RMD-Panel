@@ -167,7 +167,11 @@ func TestIPModeFallsBackToHTTPAndSwapsLive(t *testing.T) {
 
 	// A pair lands (issuance finally succeeded): the same port
 	// must start speaking HTTPS without a restart.
-	ws.settings.PublicIP = "203.0.113.9"
+	if err := ws.settings.UpdateAndPersist(func(m *database.MutableSettings) {
+		m.PublicIP = "203.0.113.9"
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
 	certPath, keyPath, notAfter := writeIPCertPair(t, acmeDir, "203.0.113.9")
 	ws.applyIPCertPair("203.0.113.9", certPath, keyPath, notAfter)
 	if !ws.panelHTTPS() {

@@ -353,8 +353,27 @@ panel_canonical_data_dir() { # <node-name> -> مسیر واقعی در کانف�
     printf '%s/data/panels/%s' "${INST_DIR_REAL}" "$1"
 }
 
+
+# آدرس پنل فقط origin است (scheme://host:port): مسیر اضافه — مثل مسیر
+# مخفی ادمین و /ui که از مرورگر کپی می‌شود — حذف می‌شود، وگرنه join به
+# .../<مسیر-مخفی>/ui/api/node/join می‌رود و 404 می‌گیرد. مسیر مخفی هم
+# نباید در status یا هیچ خروجی دیگری چاپ شود.
+normalize_panel_url() { # <url> -> origin روی stdout
+    local u="$1" scheme rest hostport
+    u="$(printf '%s' "${u}" | tr -d '[:space:]')"
+    case "${u}" in
+        *://*) scheme="${u%%://*}"; rest="${u#*://}" ;;
+        *) printf '%s' "${u}"; return 0 ;;
+    esac
+    hostport="${rest%%/*}"
+    hostport="${hostport%%\?*}"
+    hostport="${hostport%%#*}"
+    printf '%s://%s' "${scheme}" "${hostport}"
+}
+
 add_panel_entry() { # add_panel_entry <name> <panel_url> [data_dir] [join_code_file]
     local pname="$1" purl="$2" pdata="${3:-}" pjoin="${4:-}"
+    purl="$(normalize_panel_url "${purl}")"
     [ -n "${pdata}" ] || pdata="$(panel_canonical_data_dir "${pname}")"
     [ -n "${pjoin}" ] || pjoin="${pdata}/join-code"
     PANEL_NAMES+=("${pname}")
@@ -2801,6 +2820,12 @@ read_panel_url() { # read_panel_url <required:0/1>
             die "آدرس پنل همین مشتری داده نشد. آن را از صفحهٔ کد اتصال در پنل او بردارید و با --panel-url یا RMD_PANEL_URL بدهید. چیزی تغییر نکرد و کد مصرف نشد."
         fi
         return 0
+    fi
+    local normalized_url
+    normalized_url="$(normalize_panel_url "${PANEL_URL}")"
+    if [ "${normalized_url}" != "${PANEL_URL}" ]; then
+        info "مسیر اضافهٔ آدرس پنل حذف شد؛ آدرس پنل همین مشتری: ${normalized_url}"
+        PANEL_URL="${normalized_url}"
     fi
     case "${PANEL_URL}" in
         https://*[A-Za-z0-9]*) ;;

@@ -463,9 +463,28 @@ func (c *centralClient) setIdentity(id *nodeIdentity) {
 
 func newCentralClient(panelURL string) *centralClient {
 	return &centralClient{
-		baseURL: strings.TrimSuffix(strings.TrimSpace(panelURL), "/"),
+		baseURL: NormalizePanelOrigin(panelURL),
 		http:    &http.Client{Timeout: 20 * time.Second},
 	}
+}
+
+// NormalizePanelOrigin reduces a panel address to its origin
+// (scheme://host[:port]), dropping any path, query or fragment. The join
+// and heartbeat endpoints live at the panel root (/api/node/join), so a
+// panel address copied from the browser — which carries the hidden admin
+// path and /ui — must never become the base URL: join would POST to
+// .../<hidden>/ui/api/node/join, 404, and the node would sit in error.
+// Normalizing at config load also self-heals installs already stored with
+// the full browser URL, and keeps the hidden admin path out of status
+// output. An unparseable value is returned trimmed, so validateBaseURL
+// still reports it as invalid.
+func NormalizePanelOrigin(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.TrimSuffix(raw, "/")
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // validateBaseURL enforces HTTPS for the management channel. Plain HTTP
@@ -566,6 +585,17 @@ func (c *centralClient) Join(ctx context.Context, req JoinRequest) (*JoinRespons
 		return nil, err
 	}
 	if code != http.StatusOK && code != http.StatusCreated {
+		// The operator reading node status is Persian-speaking: a dead
+		// join code must say plainly that a fresh code from the panel is
+		// the fix, not just an HTTP refusal.
+		switch {
+		case strings.Contains(resp.Error, "join_code_expired"):
+			return nil, fmt.Errorf("کد اتصال منقضی شده است؛ از پنل مشتری کد اتصال تازه بگیرید و با همان دستور نصب دوباره اجرا کنید (HTTP %d)", code)
+		case strings.Contains(resp.Error, "join_code_used"):
+			return nil, fmt.Errorf("این کد اتصال قبلاً استفاده شده است؛ از پنل مشتری کد اتصال تازه بگیرید و با همان دستور نصب دوباره اجرا کنید (HTTP %d)", code)
+		case strings.Contains(resp.Error, "invalid_join_code"):
+			return nil, fmt.Errorf("کد اتصال معتبر نیست؛ کد را دوباره از پنل مشتری کپی کنید یا کد تازه بگیرید (HTTP %d)", code)
+		}
 		return nil, centralRefusal("join", code, resp.Status, resp.Error)
 	}
 	switch normalizedStatus(resp.Status) {

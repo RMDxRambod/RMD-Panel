@@ -568,6 +568,25 @@ class InstallTest(InstallerTestCase):
         self.assertTrue((self.srv.root /
                          "etc/systemd/system/rmd-node-node2.service").exists())
 
+    def test_panel_url_with_hidden_path_normalized_to_origin(self):
+        # Regression: the customer copied the panel address from the
+        # browser (hidden admin path + /ui, custom port). Join must go
+        # to the panel root, the stored config must hold only the
+        # origin, and no output may print the hidden path.
+        browser_url = "https://panel-a.example.com:88/hiddenpath/ui"
+        resp = self.install(panel=browser_url)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("مسیر اضافهٔ آدرس پنل حذف شد", out)
+        self.assertIn("https://panel-a.example.com:88", out)
+        self.assertNotIn("hiddenpath", out)
+        cfg = self.config("node1")
+        self.assertEqual(cfg["panels"][0]["panel_url"],
+                         "https://panel-a.example.com:88")
+        # status on the healed install also shows only the origin.
+        resp = self.srv.run(["status", "--name", "node1"])
+        self.assertNotIn("hiddenpath", resp.stdout + resp.stderr)
+
     def test_second_standalone_same_ip_refused_gateway_suggested(self):
         self.assertEqual(self.install("node1", IP1).returncode, 0)
         resp = self.install("node2", IP1)
