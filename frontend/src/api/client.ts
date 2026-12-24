@@ -1,18 +1,28 @@
 // The panel lives under /<16-hex admin path>/ui/. Every API call goes through
-// api() so it carries that prefix; the legacy dashboard does the same.
+// api() so it carries that prefix.
 export const ADMIN_BASE = (() => {
   const m = window.location.pathname.match(/^\/([0-9a-f]{16})(?=\/|$)/)
   return m ? `/${m[1]}` : ''
 })()
 
-const TOKEN_KEY = 'whiteprivatedns_token' // shared with the login page and the legacy dashboard
+const TOKEN_KEY = 'whiteprivatedns_token' // shared with the login page
 
 export const api = (path: string) => ADMIN_BASE + path
 export const getToken = () => localStorage.getItem(TOKEN_KEY) ?? ''
 export const setToken = (v: string) => localStorage.setItem(TOKEN_KEY, v)
 export const loginUrl = () => `${ADMIN_BASE}/login`
 
-export function signOut() {
+// Sign-out revokes the session server-side first (POST /api/auth/logout),
+// then drops the local token. A failed revoke never traps the operator.
+export async function signOut() {
+  try {
+    await fetch(api('/api/auth/logout'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${getToken()}` },
+    })
+  } catch {
+    /* offline: local sign-out still proceeds */
+  }
   localStorage.removeItem(TOKEN_KEY)
   window.location.assign(loginUrl())
 }
@@ -43,7 +53,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     },
   })
   if (res.status === 401) {
-    signOut()
+    void signOut()
     throw new ApiError(401, 'Session expired')
   }
   if (!res.ok) {

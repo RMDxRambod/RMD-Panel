@@ -43,7 +43,7 @@ func TestIPModeBindsNonLoopback(t *testing.T) {
 		t.Fatalf("Start in IP mode: %v", err)
 	}
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	resp, err := client.Get(fmt.Sprintf("http://%s:%d/%s/dash/", extIP, port, ws.AdminPath()))
+	resp, err := client.Get(fmt.Sprintf("http://%s:%d/%s/ui/", extIP, port, ws.AdminPath()))
 	if err != nil {
 		t.Fatalf("IP-mode panel not reachable via non-loopback %s: %v", extIP, err)
 	}
@@ -61,11 +61,11 @@ func TestNoDomainWithoutIPModeStaysLoopback(t *testing.T) {
 		t.Fatalf("Start loopback-only: %v", err)
 	}
 	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	if resp, err := client.Get(fmt.Sprintf("http://%s:%d/%s/dash/", extIP, port, ws.AdminPath())); err == nil {
+	if resp, err := client.Get(fmt.Sprintf("http://%s:%d/%s/ui/", extIP, port, ws.AdminPath())); err == nil {
 		resp.Body.Close()
 		t.Errorf("no-domain panel without IP mode answered on non-loopback %s; want loopback only", extIP)
 	}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/%s/dash/", port, ws.AdminPath()))
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/%s/ui/", port, ws.AdminPath()))
 	if err != nil {
 		t.Fatalf("loopback panel not reachable via 127.0.0.1: %v", err)
 	}

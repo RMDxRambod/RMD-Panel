@@ -3,22 +3,16 @@ import {
   AppstoreOutlined,
   ArrowLeftOutlined,
   BarChartOutlined,
-  BgColorsOutlined,
-  DatabaseOutlined,
-  ExportOutlined,
   FileTextOutlined,
   GlobalOutlined,
   LockOutlined,
   RightOutlined,
-  RobotOutlined,
   SafetyCertificateOutlined,
-  SyncOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, Card, Grid, Segmented as AntSegmented, Space, Typography } from 'antd'
+import { Alert, Button, Card, Segmented as AntSegmented, Space, Typography } from 'antd'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router'
-import { ADMIN_BASE } from '../api/client'
 import { PageHeader } from '../components/ui'
 import { errText, useConfig } from '../lib/panel'
 import { useMode, type Mode } from '../theme'
@@ -44,7 +38,7 @@ import UpdateTab from './settings/UpdateTab'
 //   appearance -> neon/slogan/language (BrandSection) + theme mode
 //   update     -> panel update (UpdateTab)
 //   advanced   -> security, subscription portal, certificates, resolvers,
-//                 stats, policies/logs/API/guide, API guide, classic panel
+//                 stats, policies/logs/API/guide, API guide
 // Nothing was dropped: admins moved under General (the host keeps the
 // account there), brand became Appearance, and update was promoted out of
 // Advanced. Legacy ?tab= values still resolve to their new home.
@@ -131,7 +125,6 @@ function AdvancedSettings({ sub, onSub }: { sub: AdvancedTab | null; onSub: (k: 
       <ListRow icon={<ApiOutlined />} label={t('nav.api')} onClick={() => nav('/api')} />
       <ListRow icon={<AppstoreOutlined />} label={t('nav.guide')} onClick={() => nav('/guide')} />
       <ListRow icon={<FileTextOutlined />} label={t('settings.apiGuide')} onClick={() => onSub('apiguide')} />
-      <ListRow icon={<ExportOutlined />} label={t('nav.classic')} onClick={() => window.location.assign(`${ADMIN_BASE}/dash/`)} />
     </Card>
   )
 }
@@ -140,8 +133,6 @@ export default function Settings() {
   const { t } = useTranslation()
   const [params, setParams] = useSearchParams()
   const { error, data, refetch } = useConfig()
-  const screens = Grid.useBreakpoint()
-  const mobile = !screens.md
   const { tab: active, sub } = resolveTab(params.get('tab'), params.get('sub'))
 
   const panes: Record<Tab, ReactNode> = {
@@ -163,17 +154,8 @@ export default function Settings() {
     ),
   }
 
-  const sections: { key: Tab; icon: ReactNode; label: string }[] = [
-    { key: 'general', icon: <GlobalOutlined />, label: t('settings.tabs.general') },
-    { key: 'bot', icon: <RobotOutlined />, label: t('settings.tabs.bot') },
-    { key: 'backup', icon: <DatabaseOutlined />, label: t('settings.tabs.backup') },
-    { key: 'appearance', icon: <BgColorsOutlined />, label: t('settings.tabs.appearance') },
-    { key: 'update', icon: <SyncOutlined />, label: t('settings.tabs.update') },
-    { key: 'advanced', icon: <ApiOutlined />, label: t('settings.tabs.advanced') },
-  ]
-
-  const go = (k: Tab) => setParams({ tab: k }, { replace: true })
-
+  // No second navigation inside Settings: the sidebar accordion is
+  // the one selector, exactly like the host panel.
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%', minWidth: 0 }}>
       <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
@@ -187,40 +169,7 @@ export default function Settings() {
           }
         />
       )}
-      {mobile ? (
-        <>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {sections.map((s) => (
-              <Button key={s.key} type={active === s.key ? 'primary' : 'default'} icon={s.icon} onClick={() => go(s.key)} style={{ flex: '1 1 auto' }}>
-                {s.label}
-              </Button>
-            ))}
-          </div>
-          <div style={{ minWidth: 0 }}>{panes[active]}</div>
-        </>
-      ) : (
-        <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
-          <Card styles={{ body: { padding: '6px 0' } }} style={{ width: 224, flex: 'none', position: 'sticky', top: 80 }}>
-            {sections.map((s) => (
-              <button
-                key={s.key}
-                type="button"
-                className="rmd-list-row"
-                onClick={() => go(s.key)}
-                style={
-                  active === s.key
-                    ? { background: 'rgba(34,211,238,0.10)', color: 'var(--neon, #22d3ee)', fontWeight: 600 }
-                    : undefined
-                }
-              >
-                <span style={{ opacity: 0.65, display: 'flex' }}>{s.icon}</span>
-                <span>{s.label}</span>
-              </button>
-            ))}
-          </Card>
-          <div style={{ flex: 1, minWidth: 0 }}>{panes[active]}</div>
-        </div>
-      )}
+      <div style={{ minWidth: 0 }}>{panes[active]}</div>
     </Space>
   )
 }

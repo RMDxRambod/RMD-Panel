@@ -16,6 +16,7 @@ import Logs from './pages/Logs'
 import Overview from './pages/Overview'
 import Policies from './pages/Policies'
 import Settings from './pages/Settings'
+import Themes from './pages/Themes'
 import { Resellers, Servers } from './pages/Unified'
 import { themeFor, ThemeModeProvider, useMode } from './theme'
 
@@ -43,6 +44,7 @@ function Themed() {
               <Route path="servers" element={<Servers />} />
               <Route path="resellers" element={<Resellers />} />
               <Route path="sales" element={<BotWebPanel />} />
+              <Route path="themes" element={<Themes />} />
               <Route path="policies" element={<Policies />} />
               <Route path="logs" element={<Logs />} />
               <Route path="api" element={<ApiGateway />} />

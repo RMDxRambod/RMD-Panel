@@ -289,33 +289,6 @@ func (ws *WebServer) settingsView() serverSettingsView {
 	}
 }
 
-// spaLookup normalises a request path the way the dashboard's own router does before it
-// is matched against the SPA route table.
-//
-// handleRouteFromURL in web/js/app.js reads the address bar as
-//
-//	pathname.toLowerCase().replace(/\/$/, '')
-//
-// so the front end has always treated /Clients and /clients/ as the clients tab. The
-// server matched the raw path exactly, so both returned "404 page not found" — a trailing
-// slash is one keystroke, and it is what a link written by hand or a proxy that normalises
-// directories tends to produce.
-//
-// That snippet is an indented block rather than inline backticks because gofmt reformats
-// doc comment prose and applies the TeX quoting convention to it, which rewrites a pair of
-// straight single quotes into a closing typographic quote. Indented blocks are copied
-// through untouched.
-//
-// Only the SPA table is looked up through here. Asset paths keep their original case and
-// slash, because an embedded file name is matched exactly and /js/App.js is not /js/app.js.
-func spaLookup(path string) string {
-	p := strings.ToLower(path)
-	if len(p) > 1 {
-		p = strings.TrimSuffix(p, "/")
-	}
-	return p
-}
-
 func (ws *WebServer) BuildHandler() http.Handler {
 	inner := ws.buildAdminMux()
 
@@ -401,28 +374,14 @@ func (ws *WebServer) BuildHandler() http.Handler {
 			return
 		}
 
-		// 5. The admin namespace below the generated path. /<p> and /<p>/dash
-		//    redirect to the dashboard root for an operator who typed the bare
-		//    path; /<p>/login serves the standalone sign-in document (Phase A):
-		//    a self-contained page that never loads the dashboard bundle, so
-		//    the whole admin front-end is no longer readable pre-auth. The
-		//    retired /<p>/dash/login — which used to serve the full SPA shell
-		//    with an overlay — redirects here, keeping older bookmarks alive
-		//    without publishing anything the new page does not already show.
-		//    /<p>/dash/ and below strip only the /dash segment and hit the SPA
-		//    route table; every other admin URL strips the whole prefix and
-		//    reaches the API and asset handlers. /<p>/api/v1/... lands on the
-		//    versioned external API exactly as /api/v1/... used to sit at the
-		//    root.
+		// 5. The admin namespace below the generated path: /<p> redirects
+		//    to the React panel, /<p>/login serves the standalone sign-in
+		//    document, /<p>/guide-fa.html the Persian guide, retired
+		//    /<p>/dash bookmarks redirect to their React equivalent, and
+		//    every other admin URL strips the prefix into the API mux.
 		ap := "/" + ws.adminPath()
-		// The bare admin path opens the React panel when it is attached; the
-		// classic dashboard stays reachable at /dash/ as a fallback.
-		if p == ap && ws.ui != nil {
+		if p == ap {
 			http.Redirect(w, r, ap+"/ui/", http.StatusFound)
-			return
-		}
-		if p == ap || p == ap+"/dash" {
-			http.Redirect(w, r, ap+"/dash/", http.StatusFound)
 			return
 		}
 		if p == ap+"/login" {
@@ -431,8 +390,29 @@ func (ws *WebServer) BuildHandler() http.Handler {
 			}
 			return
 		}
-		if p == ap+"/dash/login" {
-			http.Redirect(w, r, ap+"/login", http.StatusFound)
+		if p == ap+"/guide-fa.html" {
+			if !ws.staticHandler().serveGuide(w, r) {
+				http.Error(w, "guide not found", http.StatusNotFound)
+			}
+			return
+		}
+		// Retired classic dashboard bookmarks land on the React
+		// equivalent; classic assets below /dash/ are gone (404).
+		if p == ap+"/dash" || strings.HasPrefix(p, ap+"/dash/") {
+			rest := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(p, ap+"/dash"), "/"))
+			targets := map[string]string{
+				"": "/ui/overview", "/home": "/ui/overview", "/dashboard": "/ui/overview",
+				"/panel": "/ui/overview", "/clients": "/ui/clients", "/rules": "/ui/policies",
+				"/policy": "/ui/policies", "/logs": "/ui/logs", "/stream": "/ui/logs",
+				"/api": "/ui/api", "/settings": "/ui/settings", "/servers": "/ui/servers",
+				"/resellers": "/ui/resellers", "/guide": "/ui/guide", "/connect": "/ui/guide",
+				"/login": "/login",
+			}
+			if target, ok := targets[rest]; ok {
+				http.Redirect(w, r, ap+target, http.StatusFound)
+				return
+			}
+			http.NotFound(w, r)
 			return
 		}
 		if p == ap+"/ui" {
@@ -441,10 +421,6 @@ func (ws *WebServer) BuildHandler() http.Handler {
 		}
 		if strings.HasPrefix(p, ap+"/ui/") {
 			ws.serveUI(w, r, ap, p)
-			return
-		}
-		if strings.HasPrefix(p, ap+"/dash/") {
-			http.StripPrefix(ap+"/dash", inner).ServeHTTP(w, r)
 			return
 		}
 		if strings.HasPrefix(p, ap+"/") {
@@ -794,6 +770,9 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	mux.HandleFunc("/api/resellers", ws.requireAdminOnly(ws.handleAdminResellers))
 	mux.HandleFunc("/api/resellers/", ws.requireAdminOnly(ws.handleAdminResellerItem))
 	mux.HandleFunc("/api/payg/settings", ws.requireAdminOnly(ws.handlePaygSettings))
+	mux.HandleFunc("/api/sales-panel", ws.requireAdminOnly(ws.handleSalesPanel))
+	mux.HandleFunc("/api/sales-panel/export.csv", ws.requireAdminOnly(ws.handleSalesPanelExport))
+	mux.HandleFunc("/api/settings/themes", ws.requireAdminOnly(ws.handleThemes))
 	mux.HandleFunc("/api/nodes", ws.requireAdminOnly(ws.handleAdminNodes))
 	mux.HandleFunc("/api/nodes/", ws.requireAdminOnly(ws.handleAdminNodes))
 	mux.HandleFunc("/api/reseller/login", ws.handleResellerLogin)
@@ -816,70 +795,12 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	// reload of the panel re-downloaded every asset in full and uncompressed. The
 	// replacement hashes and gzips each file once at startup.
 	//
-	// Since v2.1 Phase 3 this mux lives below the generated admin prefix: the SPA
-	// is mounted at /<admin-path>/dash/... and everything else at
-	// /<admin-path>/..., so the paths matched here are the prefix-stripped forms
-	// (see BuildHandler). "/" inside this mux is the dashboard document itself,
-	// not the public root — the landing page lives outside, on the bare "/".
+	// This mux lives below the generated admin prefix, so the paths matched
+	// here are the prefix-stripped forms (see BuildHandler). The catch-all
+	// serves the remaining embedded assets (login, guide, portal, swagger,
+	// fonts); the React panel itself is served by serveUI.
 	assets := ws.staticHandler()
-	spaHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Clean SPA direct routes. These are the paths the dashboard's own router
-		// owns; a browser that lands on one directly, or reloads on one, must get
-		// index.html rather than a 404, and the JS then renders the right tab.
-		//
-		// This set has to be exactly the key set of routeTabs in web/js/app.js, and
-		// three keys used to be missing from it: /policy, /stream and /connect, the
-		// aliases the front-end router accepts alongside /rules, /logs and /guide.
-		// Typing or bookmarking one of those three returned "404 page not found",
-		// even though the JS would have rendered the right tab had it ever been
-		// handed index.html. Nothing pushes them — switchTab pushes the tabRoutes
-		// value — so the only way to reach one is by hand, which is exactly the case
-		// nobody clicks through while testing. dashboardRoutesMatchSPARoutes in
-		// dashboard_ids_test.go now fails if the two lists drift again.
-		//
-		// "/" is in the table on purpose here: after the admin prefix and the /dash
-		// segment are stripped, "/" is /<admin-path>/dash/, the dashboard document
-		// an operator who follows the login link actually asked for.
-		spaRoutes := map[string]bool{
-			"/":          true,
-			"/dashboard": true,
-			"/panel":     true,
-			"/home":      true,
-			"/clients":   true,
-			"/rules":     true,
-			"/policy":    true,
-			"/logs":      true,
-			"/stream":    true,
-			"/api":       true,
-			"/settings":  true,
-			"/guide":     true,
-			"/connect":   true,
-			// /login is the address the plan names for the hidden sign-in page and
-			// the one the regeneration flow sends the operator to. There is no
-			// separate login document: unauthenticated, the dashboard shell shows
-			// the sign-in overlay on any tab, so /login renders that shell.
-			"/login":     true,
-			"/resellers": true,
-			"/servers":   true,
-		}
-
-		if spaRoutes[spaLookup(r.URL.Path)] {
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				w.Header().Set("Allow", "GET, HEAD")
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			if !assets.serveIndex(w, r, ws.adminPath()) {
-				http.Error(w, "index.html not found", http.StatusNotFound)
-			}
-			return
-		}
-
-		// Static assets
-		assets.ServeHTTP(w, r)
-	})
-
-	mux.Handle("/", spaHandler)
+	mux.Handle("/", assets)
 	return mux
 }
 
@@ -1153,7 +1074,7 @@ func (ws *WebServer) Start() error {
 	// The URL must be the live one (v2.1.0 B-21 remediation): printing the
 	// retired /dashboard route sent a freshly started operator to a 404 their
 	// own daemon produced.
-	log.Printf("[Web] %s Dashboard running at %s://%s/%s/dash/", strings.ToUpper(scheme), scheme, addr, ws.adminPath())
+	log.Printf("[Web] %s Dashboard running at %s://%s/%s/ui/", strings.ToUpper(scheme), scheme, addr, ws.adminPath())
 	if https {
 		go func() {
 			if err := ws.httpServer.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {

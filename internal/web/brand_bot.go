@@ -199,7 +199,7 @@ func (ws *WebServer) handleBrandLogo(w http.ResponseWriter, r *http.Request) {
 
 // handleBrandMark serves web/ui/rmd-panel-mark.svg — the square mark
 // (assets/brand/rmd-panel-mark.svg) used as the favicon and the clear
-// square logo on the login page, sidebar, drawer and classic panel, where
+// square logo on the login page, sidebar and drawer, where
 // the wide wordmark would be squeezed illegible. Public for the same
 // reason as the wordmark; /favicon.svg is an alias for it.
 func (ws *WebServer) handleBrandMark(w http.ResponseWriter, r *http.Request) {

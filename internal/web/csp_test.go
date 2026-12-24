@@ -60,41 +60,11 @@ var inlineHandlerRe = regexp.MustCompile(`[\s"']on[a-z]+\s*=`)
 // dynamic markup, so a handler attribute written into one of its template strings
 // blocks the policy exactly as much as one in the static document.
 func TestDashboardCarriesNoInlineEventHandlers(t *testing.T) {
-	html := readAsset(t, "index.html")
-	app := readAsset(t, "js/app.js")
-
-	for _, f := range []struct{ name, body string }{
-		{"index.html", html},
-		{"js/app.js", app},
-		// i18n.js writes attributes onto live elements — title, aria-label, data-feather —
-		// so it is exactly the kind of file where an on* would arrive by accident.
-		{"js/i18n.js", readAsset(t, "js/i18n.js")},
-	} {
-		if found := inlineHandlerRe.FindAllString(f.body, -1); len(found) != 0 {
-			t.Errorf("%s has %d inline event handler(s): %v\n"+
-				"Use a delegated listener with a data- attribute instead — inline "+
-				"handlers are what keep 'unsafe-inline' in the CSP.",
-				f.name, len(found), found)
+	for _, name := range []string{"login.html", "guide-fa.html"} {
+		body := readAsset(t, name)
+		if found := inlineHandlerRe.FindAllString(body, -1); len(found) != 0 {
+			t.Errorf("%s has %d inline event handler(s): %v", name, len(found), found)
 		}
-	}
-
-	// And the replacement has to actually be wired, or removing the attributes would
-	// have silently broken the copy buttons in the setup guide.
-	for _, id := range []string{
-		"guide-win-ip", "guide-console-ip", "guide-dot-hostname", "guide-doh-url",
-	} {
-		if !strings.Contains(html, `data-copy-target="`+id+`"`) {
-			t.Errorf("no data-copy-target for %q — the copy box lost its handler", id)
-		}
-	}
-	if !strings.Contains(app, `closest('[data-copy-target]')`) {
-		t.Error("app.js has no delegated [data-copy-target] listener, so the guide's copy boxes do nothing")
-	}
-	// A focusable control with no visible focus state is a control a keyboard user
-	// cannot find, and these boxes became focusable when they stopped being onclick
-	// attributes.
-	if !strings.Contains(readCSSRules(t, "css/style.css"), ".code-box:focus-visible") {
-		t.Error("no .code-box:focus-visible rule — the copy boxes are tabbable with no visible focus ring")
 	}
 }
 
@@ -145,42 +115,18 @@ var scriptOpenRe = regexp.MustCompile(`<script(\s[^>]*)?>`)
 // inline block cannot arrive unnoticed, which is what keeps 'unsafe-inline' from
 // quietly regaining residents.
 func TestInlineScriptBlocksAreAccountedFor(t *testing.T) {
-	html := readAsset(t, "index.html")
-
+	html := readAsset(t, "login.html")
 	inline := 0
 	for _, m := range scriptOpenRe.FindAllStringSubmatch(html, -1) {
 		if !strings.Contains(m[1], "src=") {
 			inline++
 		}
 	}
-
-	if inline != 1 {
-		t.Errorf("index.html has %d inline <script> block(s), want 1 (the pre-paint theme "+
-
-			"restore).\nEvery inline block is a reason 'unsafe-inline' cannot be dropped; if a new "+
-
-			"one is truly necessary, account for it here by name.", inline)
+	if inline != 2 {
+		t.Errorf("login.html has %d inline <script> block(s), want 2 (pre-paint theme restore + sign-in logic)", inline)
 	}
-	if !strings.Contains(html, "whiteprivatedns_theme") {
-		t.Errorf("no inline script contains %q — the pre-paint restore is gone or changed "+
-
-			"shape; update this test to say what is there now.", "whiteprivatedns_theme")
-	}
-
-	// The restore has to run before any external script: behind them it still sets
-	// the attribute, but a paint can already have happened by then, which is the
-	// flash it exists to prevent. The comparison is against the first <script src=>
-	// tag — the restore's own opening tag necessarily precedes the string inside it.
-	if restore, firstExternal := strings.Index(html, "whiteprivatedns_theme"), strings.Index(html, `<script src=`); restore > firstExternal {
-		t.Error("the pre-paint theme restore is no longer the first script in the document, so the panel can " +
-
-			"paint in the wrong theme before the restore runs — put it back at the top of <head>.")
-	}
-
-	// The purged stylesheet must be linked: it is what replaced both the JIT
-	// engine and its config block.
-	if !strings.Contains(html, "/css/tailwind.purged.css") {
-		t.Error("index.html does not link /css/tailwind.purged.css — the dashboard will render unstyled")
+	if !strings.Contains(html, "wpdns_ui_theme") {
+		t.Error("the pre-paint theme restore is gone from login.html")
 	}
 }
 
@@ -197,7 +143,7 @@ var offOriginRe = regexp.MustCompile(`(?:src|href)\s*=\s*["'](?:https?:)?//[^"']
 // that is frequently unreachable from one end or the other. It is also a privacy
 // claim — a CDN in the page tells that CDN who administers this resolver and when.
 func TestDashboardLoadsNothingOffOrigin(t *testing.T) {
-	for _, name := range []string{"index.html", "css/style.css", "js/app.js", "js/i18n.js"} {
+	for _, name := range []string{"login.html", "css/portal.css", "js/portal.js"} {
 		body := readAsset(t, name)
 		if found := offOriginRe.FindAllString(body, -1); len(found) != 0 {
 			t.Errorf("%s references %d off-origin resource(s): %v", name, len(found), found)
@@ -212,25 +158,13 @@ func TestDashboardLoadsNothingOffOrigin(t *testing.T) {
 // drawing with the fallback stacks. Re-adding it would not look broken — it would
 // look exactly like this — which is why the guard is a test and not a comment.
 func TestStylesheetFetchesNoWebfontsTheCSPWouldRefuse(t *testing.T) {
-	css := readCSSRules(t, "css/style.css")
-
+	css := readCSSRules(t, "css/portal.css")
 	if strings.Contains(css, "@import") {
-		t.Error("css/style.css has an @import. Nothing off-origin can load under this " +
-			"CSP, and an @import of a local file should just be part of the file.")
+		t.Error("css/portal.css has an @import; nothing off-origin can load under this CSP.")
 	}
 	for _, host := range []string{"fonts.googleapis.com", "fonts.gstatic.com", "cdn.jsdelivr.net", "unpkg.com"} {
 		if strings.Contains(css, host) {
-			t.Errorf("css/style.css references %s — blocked by font-src/style-src 'self'", host)
-		}
-	}
-
-	// The three families are still named first in the stacks so that self-hosting
-	// them later is purely additive: a @font-face block plus .woff2 files under css/,
-	// which font-src 'self' already permits, and no policy change.
-	for _, prop := range []string{"--font-body:", "--font-heading:", "--font-mono:"} {
-		if !strings.Contains(css, prop) {
-			t.Errorf("css/style.css no longer defines %s — the font stacks are the "+
-				"replacement for the blocked @import and are what actually renders", prop)
+			t.Errorf("css/portal.css references %s — blocked by font-src/style-src 'self'", host)
 		}
 	}
 }

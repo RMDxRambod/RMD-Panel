@@ -745,7 +745,7 @@ for _ in $(seq 1 40); do
     if [ -z "${_JOURNAL}" ]; then
         _JOURNAL=$(journalctl -u whiteprivatedns --no-pager --since "@${BOOT_TIME}" 2>/dev/null)
     fi
-    ADMIN_PATH=$(printf '%s' "${_JOURNAL}" | grep -oE "/[0-9a-f]{16}/dash/login" | tail -1 | cut -d'/' -f2)
+    ADMIN_PATH=$(printf '%s' "${_JOURNAL}" | grep -oE "/[0-9a-f]{16}/(dash/)?login" | tail -1 | cut -d'/' -f2)
     PANEL_PORT_LIVE=$(printf '%s' "${_JOURNAL}" | grep -oE "Dashboard : https://0\.0\.0\.0:[0-9]+/" | grep -oE "[0-9]+" | tail -1)
     [ -n "$ADMIN_PATH" ] && [ -n "$PANEL_PORT_LIVE" ] && break
     # Narrate the issuance stage once the daemon has logged which one it is in,
@@ -784,7 +784,7 @@ HEALTH_DETAIL=""
 HEALTH_DEADLINE=$(( $(date +%s) + 120 ))
 if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ] && [ -n "$ADMIN_PATH" ] && [ -n "$PANEL_PORT_LIVE" ]; then
     _resolve="--resolve ${USER_DOMAIN}:${PANEL_PORT_LIVE}:127.0.0.1"
-    for _probe in "dash:${ADMIN_PATH}/dash/" "css:${ADMIN_PATH}/css/tailwind.purged.css" "js:${ADMIN_PATH}/js/app.js"; do
+    for _probe in "ui:${ADMIN_PATH}/ui/" "login:${ADMIN_PATH}/login" "css:css/portal.css"; do
         _name="${_probe%%:*}"
         _path="${_probe#*:}"
         _code=000
@@ -843,10 +843,10 @@ echo ""
 
 if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ]; then
     if [ -n "$ADMIN_PATH" ]; then
-        echo -e "  ${BOLD}?? Web Dashboard (HTTPS):${NC}  ${CYAN}https://${USER_DOMAIN}:${PANEL_PORT:-8443}/${ADMIN_PATH}/dash/${NC}"
+        echo -e "  ${BOLD}?? Web Dashboard (HTTPS):${NC}  ${CYAN}https://${USER_DOMAIN}:${PANEL_PORT:-8443}/${ADMIN_PATH}/ui/${NC}"
         echo -e "  ${BOLD}?? Hidden admin path:${NC}      ${YELLOW}${ADMIN_PATH}${NC}  ${YELLOW}(recovered: journalctl -u whiteprivatedns | grep 'admin panel path')${NC}"
     else
-        echo -e "  ${BOLD}?? Web Dashboard (HTTPS):${NC}  ${CYAN}https://${USER_DOMAIN}:${PANEL_PORT:-8443}/<admin-path>/dash/${NC}"
+        echo -e "  ${BOLD}?? Web Dashboard (HTTPS):${NC}  ${CYAN}https://${USER_DOMAIN}:${PANEL_PORT:-8443}/<admin-path>/ui/${NC}"
         echo -e "  ${BOLD}?? Hidden admin path:${NC}      read it with: ${YELLOW}journalctl -u whiteprivatedns | grep 'admin panel path'${NC}"
     fi
     echo -e "  ${BOLD}?? Private DNS (DoT):${NC}      ${CYAN}${USER_DOMAIN}:853${NC}"
@@ -854,7 +854,7 @@ if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ]; then
 else
     _display_port="${PANEL_PORT:-8080}"
     echo -e "  ${BOLD}?? Web Dashboard:${NC}          ${CYAN}bound to 127.0.0.1:${_display_port} ONLY (no domain configured)${NC}"
-    echo -e "  ${BOLD}?? Reach it via tunnel:${NC}    ${CYAN}ssh -L ${_display_port}:127.0.0.1:${_display_port} root@${PUBLIC_IP}${NC} then open http://127.0.0.1:${_display_port}/<admin-path>/dash/"
+    echo -e "  ${BOLD}?? Reach it via tunnel:${NC}    ${CYAN}ssh -L ${_display_port}:127.0.0.1:${_display_port} root@${PUBLIC_IP}${NC} then open http://127.0.0.1:${_display_port}/<admin-path>/ui/"
     echo -e "${YELLOW}  ??  Panel is NOT exposed publicly without a domain+HTTPS - by design.${NC}"
 fi
 

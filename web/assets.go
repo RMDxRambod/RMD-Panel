@@ -49,21 +49,12 @@ import "embed"
 // /<admin-path>/login with the namespace spliced in at serve time, and it replaces the
 // old practice of handing the full dashboard shell to unauthenticated visitors.
 
-//go:embed index.html
 //go:embed login.html
 //go:embed guide-fa.html
-//go:embed css/tailwind.purged.css
-//go:embed css/style.css
-//go:embed css/modern.css
 //go:embed css/portal.css
-//go:embed js/app.js
-//go:embed js/i18n.js
-//go:embed js/modules/twofa.js
 //go:embed swagger/swagger-ui.css
 //go:embed swagger/swagger-ui-bundle.js
 //go:embed js/portal.js
-//go:embed js/feather.min.js
-//go:embed js/chart.umd.min.js
 //go:embed fonts/vazirmatn-var.woff2
 //go:embed fonts/jetbrains-mono-var.woff2
 var StaticFS embed.FS

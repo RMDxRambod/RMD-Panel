@@ -1,0 +1,583 @@
+package web
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Bot web-panel features (1.0.35): everything the host panel's bot
+// web panel (Faoxima tree) configures, wired into this bot runtime.
+// Config lives in salesShopConfig; defaults preserve old behaviour.
+
+// --- feature switches -------------------------------------------------------
+
+func (rt *salesBotRuntime) featureOn(key string) bool { return rt.shop().featureOn(key) }
+
+// --- texts catalog ----------------------------------------------------------
+
+// shopTextCatalog: page intro texts the operator can override from
+// the web panel (Texts map). Empty = built-in default.
+var shopTextDefaults = map[string][2]string{
+	"pause_message":   {"⏸ فروش موقتاً متوقف است؛ کمی بعد دوباره سر بزنید.", "⏸ Sales are paused for now; please check back soon."},
+	"buy_intro":       {"🛒 پلن مناسب را انتخاب کنید:", "🛒 Pick a plan:"},
+	"renew_intro":     {"♻️ اشتراکی که می‌خواهید تمدید شود را انتخاب کنید:", "♻️ Pick the subscription to renew:"},
+	"trial_intro":     {"🎁 تست رایگان اشتراک گیمینگ:", "🎁 Free gaming trial:"},
+	"wallet_intro":    {"👛 کیف پول شما:", "👛 Your wallet:"},
+	"mysubs_intro":    {"📦 اشتراک‌های شما:", "📦 Your subscriptions:"},
+	"orders_intro":    {"🧾 سفارش‌های شما:", "🧾 Your orders:"},
+	"tariff_intro":    {"💎 تعرفه‌ها:", "💎 Tariffs:"},
+	"education_intro": {"📚 آموزش و راهنما:", "📚 Guides:"},
+	"referral_intro":  {"👥 زیرمجموعه‌گیری:", "👥 Referral:"},
+	"panel_intro":     {"🖥 پنل نمایندگی:", "🖥 Reseller panel:"},
+	"trust_intro":     {"✅ کانال اعتماد:", "✅ Trust channel:"},
+	"delivery_footer": {"", ""},
+}
+
+// introLine returns the operator's custom section intro, or "" when
+// unset so the historical page title stands alone.
+func (rt *salesBotRuntime) introLine(key string) string {
+	if v := strings.TrimSpace(rt.shop().Texts[key]); v != "" {
+		return sbEsc(v) + "\n\n"
+	}
+	return ""
+}
+
+func (rt *salesBotRuntime) catalogText(key, lang string) string {
+	if v := strings.TrimSpace(rt.shop().Texts[key]); v != "" {
+		return v
+	}
+	d := shopTextDefaults[key]
+	if lang == "fa" {
+		return d[0]
+	}
+	return d[1]
+}
+
+// --- pause / pending limit --------------------------------------------------
+
+func (rt *salesBotRuntime) pendingLimit() int {
+	if rt.shop().PendingLimit == nil {
+		return 3
+	}
+	return *rt.shop().PendingLimit
+}
+
+func (rt *salesBotRuntime) salesPaused(panel bool) bool {
+	if panel {
+		return rt.shop().PausePanel
+	}
+	return rt.shop().PauseDNS
+}
+
+func (rt *salesBotRuntime) showPaused(chatID int64, lang string) {
+	rt.presentHTML(chatID, sbEsc(rt.catalogText("pause_message", lang)),
+		inlineKeyboard(sbMainRow(lang)))
+}
+
+// --- join gate --------------------------------------------------------------
+
+func joinChatRef(chat string) any {
+	chat = strings.TrimSpace(chat)
+	if id, err := strconv.ParseInt(chat, 10, 64); err == nil {
+		return id
+	}
+	if !strings.HasPrefix(chat, "@") {
+		chat = "@" + chat
+	}
+	return chat
+}
+
+func (rt *salesBotRuntime) isChannelMember(chat string, userID int64) (bool, string) {
+	var res struct {
+		Status string `json:"status"`
+	}
+	err := rt.ws.telegramCall(rt.ctx, rt.bot.Token, "getChatMember",
+		map[string]any{"chat_id": joinChatRef(chat), "user_id": userID}, &res)
+	if err != nil {
+		return false, err.Error()
+	}
+	switch res.Status {
+	case "creator", "administrator", "member", "restricted":
+		return true, res.Status
+	}
+	return false, res.Status
+}
+
+// testJoinChannel verifies the bot itself can see the channel (it
+// must be an admin there for membership checks to work).
+func (rt *salesBotRuntime) testJoinChannel(ch salesJoinChannel) (bool, string) {
+	var me struct {
+		ID int64 `json:"id"`
+	}
+	if err := rt.ws.telegramCall(rt.ctx, rt.bot.Token, "getMe", map[string]any{}, &me); err != nil {
+		return false, err.Error()
+	}
+	ok, detail := rt.isChannelMember(ch.Chat, me.ID)
+	if !ok {
+		return false, "bot is not a member/admin: " + detail
+	}
+	return true, detail
+}
+
+// joinGateOK returns false (and shows the join screen) when the buyer
+// still has to join a required channel.
+func (rt *salesBotRuntime) joinGateOK(chatID int64, lang string, userID int64) bool {
+	channels := rt.shop().JoinChannels
+	if len(channels) == 0 || rt.isAdmin(userID) {
+		return true
+	}
+	var missing []salesJoinChannel
+	for _, ch := range channels {
+		if ok, _ := rt.isChannelMember(ch.Chat, userID); !ok {
+			missing = append(missing, ch)
+		}
+	}
+	if len(missing) == 0 {
+		return true
+	}
+	rows := [][]map[string]any{}
+	for _, ch := range missing {
+		link := strings.TrimSpace(ch.Link)
+		if link == "" {
+			link = "https://t.me/" + strings.TrimPrefix(strings.TrimSpace(ch.Chat), "@")
+		}
+		title := ch.Title
+		if title == "" {
+			title = ch.Chat
+		}
+		rows = append(rows, []map[string]any{kbURLButton("📣 "+title, link)})
+	}
+	rows = append(rows, []map[string]any{
+		kbButton(shopText(lang, "✅ عضو شدم", "✅ I joined"), "menu:buy"),
+	}, sbMainRow(lang))
+	rt.presentHTML(chatID, shopText(lang,
+		"📣 برای خرید، اول عضو کانال‌های زیر شوید و بعد «عضو شدم» را بزنید:",
+		"📣 To buy, first join the channels below, then tap “I joined”:"),
+		inlineKeyboard(rows...))
+	return false
+}
+
+// --- campaign / first-buy discount ------------------------------------------
+
+// extraDiscountPercent is the campaign + first-buy percentage that
+// applies on top of any coupon (coupon first, then this percent of
+// the remainder — never double-counted past the list price).
+func (rt *salesBotRuntime) extraDiscountPercent(userID int64) int {
+	shop := rt.shop()
+	pct := 0
+	if shop.CampaignEnabled && shop.CampaignPercent > 0 &&
+		(shop.CampaignEndsAt == 0 || rt.now < shop.CampaignEndsAt) {
+		pct += shop.CampaignPercent
+	}
+	if shop.FirstBuyPercent > 0 && userID != 0 {
+		bought := false
+		for _, o := range rt.state.Orders {
+			if o.TelegramUserID == userID && o.Status == "approved" {
+				bought = true
+				break
+			}
+		}
+		if !bought {
+			pct += shop.FirstBuyPercent
+		}
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return pct
+}
+
+// --- antispam + reactions + new-user notify ---------------------------------
+
+var (
+	antispamMu   sync.Mutex
+	antispamHits = map[int64][]int64{}
+)
+
+func (rt *salesBotRuntime) antispamBlocked(userID int64) bool {
+	shop := rt.shop()
+	if shop.AntispamMax <= 0 || shop.AntispamWin <= 0 || rt.isAdmin(userID) {
+		return false
+	}
+	now := time.Now().Unix()
+	antispamMu.Lock()
+	defer antispamMu.Unlock()
+	cut := now - int64(shop.AntispamWin)
+	hits := antispamHits[userID][:0]
+	for _, t := range antispamHits[userID] {
+		if t > cut {
+			hits = append(hits, t)
+		}
+	}
+	hits = append(hits, now)
+	antispamHits[userID] = hits
+	return len(hits) > shop.AntispamMax
+}
+
+var allowedReactions = map[string]bool{
+	"❤": true, "👍": true, "🔥": true, "🎉": true, "👏": true,
+	"😍": true, "🤩": true, "🙏": true, "💯": true, "⚡": true,
+}
+
+func (rt *salesBotRuntime) react(chatID, messageID int64, section string) {
+	emoji := strings.TrimSpace(rt.shop().Reactions[section])
+	if emoji == "" || !allowedReactions[emoji] || messageID == 0 {
+		return
+	}
+	_ = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "setMessageReaction", map[string]any{
+		"chat_id": chatID, "message_id": messageID,
+		"reaction": []map[string]any{{"type": "emoji", "emoji": emoji}},
+	}, nil)
+}
+
+func (rt *salesBotRuntime) notifyNewUser(u *salesBotUser) {
+	if !rt.featureOn("new_user_notify") || rt.isAdmin(u.ID) {
+		return
+	}
+	name := u.Username
+	if name == "" {
+		name = strconv.FormatInt(u.ID, 10)
+	}
+	for _, id := range rt.alertTargets() {
+		_ = rt.send(id, "🆕 کاربر جدید ربات: "+name, nil)
+	}
+}
+
+// --- broadcast audiences ----------------------------------------------------
+
+func (rt *salesBotRuntime) broadcastAudience(audience string) []*salesBotUser {
+	switch audience {
+	case "buyers":
+		seen := map[int64]bool{}
+		var out []*salesBotUser
+		for _, sub := range rt.state.Subscriptions {
+			if seen[sub.TelegramUserID] {
+				continue
+			}
+			seen[sub.TelegramUserID] = true
+			if u := rt.state.Users[strconv.FormatInt(sub.TelegramUserID, 10)]; u != nil &&
+				!rt.state.BlockedUsers[strconv.FormatInt(u.ID, 10)] {
+				out = append(out, u)
+			}
+		}
+		return out
+	case "resellers":
+		var out []*salesBotUser
+		if rt.ws.db == nil {
+			return out
+		}
+		resellers, err := rt.ws.db.ListResellers()
+		if err != nil {
+			return out
+		}
+		for _, r := range resellers {
+			id, err := strconv.ParseInt(strings.TrimSpace(r.BotAdminTelegramID), 10, 64)
+			if err != nil || id == 0 {
+				continue
+			}
+			out = append(out, &salesBotUser{ID: id, Lang: "fa"})
+		}
+		return out
+	default: // all
+		return rt.admBroadcastRecipients()
+	}
+}
+
+func (rt *salesBotRuntime) doBroadcastAudience(audience, body string) int {
+	if audience == "" || audience == "all" {
+		return rt.doBroadcast(body)
+	}
+	sent := 0
+	for _, u := range rt.broadcastAudience(audience) {
+		template := rt.cfg.BroadcastEN
+		if rt.langOf(u.ID) == "fa" || u.Lang == "fa" {
+			template = rt.cfg.BroadcastFA
+		}
+		if rt.send(u.ID, sbTruncateRunes(sbApplyTemplate(template, body), 4096), nil) == nil {
+			sent++
+		}
+	}
+	return sent
+}
+
+// --- daily report / scheduled broadcasts / card auto-approve ----------------
+
+func (rt *salesBotRuntime) sendDailyReport(force bool) int {
+	shop := rt.shop()
+	if !force {
+		if !shopBool(shop.DailyReport, true) {
+			return 0
+		}
+		if rt.now-shop.LastDailyReportAt < 20*3600 {
+			return 0
+		}
+	}
+	since := rt.now - 86400
+	var sales int
+	var revenue int64
+	for _, o := range rt.state.Orders {
+		if o.Status == "approved" && o.CreatedAt >= since {
+			sales++
+			revenue += o.Price
+		}
+	}
+	pending := 0
+	for _, o := range rt.state.Orders {
+		if o.Status == "pending" || o.Status == "awaiting_payment" {
+			pending++
+		}
+	}
+	text := fmt.Sprintf("📊 گزارش روزانه فروش\nفروش ۲۴ ساعت اخیر: %d سفارش · %s تومان\nدر انتظار بررسی: %d\nکاربران ربات: %d",
+		sales, sbFormatPrice(revenue, "fa"), pending, len(rt.state.Users))
+	sent := 0
+	for _, id := range rt.alertTargets() {
+		if rt.send(id, text, nil) == nil {
+			sent++
+		}
+	}
+	if shop.ReportChat != "" {
+		payload := map[string]any{"chat_id": joinChatRef(shop.ReportChat), "text": text}
+		if topic := shop.ReportTopics["buy"]; topic != 0 {
+			payload["message_thread_id"] = topic
+		}
+		if rt.ws.telegramCall(rt.ctx, rt.bot.Token, "sendMessage", payload, nil) == nil {
+			sent++
+		}
+	}
+	if sent > 0 {
+		shop.LastDailyReportAt = rt.now
+		rt.saveState()
+	}
+	return sent
+}
+
+// runDueShopJobs: scheduled broadcasts, daily report, card
+// auto-approve. Called from the sales scheduler pass.
+func (rt *salesBotRuntime) runDueShopJobs() {
+	shop := rt.shop()
+	changed := false
+	for i := range shop.Scheduled {
+		item := &shop.Scheduled[i]
+		if item.SentAt == 0 && item.SendAt <= rt.now {
+			item.SentCount = rt.doBroadcastAudience(item.Audience, item.Text)
+			item.SentAt = rt.now
+			changed = true
+		}
+	}
+	if shop.CardReviewMode == "auto" && shop.CardAutoMinutes > 0 {
+		for _, o := range rt.state.Orders {
+			if o.Status == "pending" && (o.PayMethod == "card" || o.PayMethod == "wallet_card") &&
+				rt.now-o.CreatedAt >= int64(shop.CardAutoMinutes)*60 {
+				rt.panelAdmin = true
+				cb := &tgCallback{ID: "auto", From: &tgUser{ID: rt.managerChatID()}}
+				rt.decideOrder(rt.managerChatID(), cb, "order:approve:"+o.ID)
+				rt.panelAdmin = false
+			}
+		}
+	}
+	// Panel-cap low-water alert.
+	if shop.CapAlertRemaining > 0 && rt.ws.db != nil {
+		if resellers, err := rt.ws.db.ListResellers(); err == nil {
+			cap := rt.ws.loadPaygSettings().PanelSalesCap
+			if cap > 0 && cap-len(resellers) <= shop.CapAlertRemaining &&
+				rt.now-shop.LastCapAlertAt > 24*3600 {
+				shop.LastCapAlertAt = rt.now
+				changed = true
+				for _, id := range rt.alertTargets() {
+					_ = rt.send(id, fmt.Sprintf("⚠️ ظرفیت فروش پنل رو به اتمام است: %d جای خالی از %d.", cap-len(resellers), cap), nil)
+				}
+			}
+		}
+	}
+	rt.sendDailyReport(false)
+	if changed {
+		rt.saveState()
+	}
+}
+
+// --- trust channel ----------------------------------------------------------
+
+func (rt *salesBotRuntime) postTrustPurchase(order *salesBotOrder) {
+	shop := rt.shop()
+	if !shop.TrustEnabled || shop.TrustChat == "" || !shopBool(shop.TrustPostPurchases, true) {
+		return
+	}
+	// Anonymous: no buyer identity, ever.
+	text := fmt.Sprintf("✅ یک خرید موفق ثبت شد\nپلن: %s · %d روز\nمبلغ: %s تومان",
+		sbProfileLabel(order.Profile, "fa"), order.Days, sbFormatPrice(order.Price, "fa"))
+	if order.Kind == "panel" || order.Kind == "panel_wallet" {
+		text = fmt.Sprintf("✅ یک پنل نمایندگی فعال/شارژ شد\nمبلغ: %s تومان", sbFormatPrice(order.Price, "fa"))
+	}
+	_ = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "sendMessage",
+		map[string]any{"chat_id": joinChatRef(shop.TrustChat), "text": text}, nil)
+}
+
+// reportToGroup sends an order/ticket/error notice to the report
+// group topic when configured.
+func (rt *salesBotRuntime) reportToGroup(topic, text string) {
+	shop := rt.shop()
+	if shop.ReportChat == "" {
+		return
+	}
+	payload := map[string]any{"chat_id": joinChatRef(shop.ReportChat), "text": text}
+	if id := shop.ReportTopics[topic]; id != 0 {
+		payload["message_thread_id"] = id
+	}
+	_ = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "sendMessage", payload, nil)
+}
+
+// --- banners (data URL -> real photo) ---------------------------------------
+
+func (rt *salesBotRuntime) sendBanner(chatID int64, section string) {
+	shop := rt.shop()
+	data := shop.SectionBanners[section]
+	if data == "" && section == "start" {
+		data = shop.BannerData
+	}
+	if data == "" {
+		return
+	}
+	raw, err := decodeDataURLImage(data)
+	if err != nil {
+		return
+	}
+	_ = rt.sendPhotoBytes(chatID, raw)
+}
+
+func decodeDataURLImage(data string) ([]byte, error) {
+	i := strings.Index(data, ",")
+	if i < 0 || !strings.HasPrefix(data, "data:image/") {
+		return nil, fmt.Errorf("not an image data URL")
+	}
+	raw, err := base64.StdEncoding.DecodeString(data[i+1:])
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 700_000 {
+		return nil, fmt.Errorf("image too large")
+	}
+	return raw, nil
+}
+
+func (rt *salesBotRuntime) sendPhotoBytes(chatID int64, raw []byte) error {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
+	fw, err := mw.CreateFormFile("photo", "banner.jpg")
+	if err != nil {
+		return err
+	}
+	if _, err := fw.Write(raw); err != nil {
+		return err
+	}
+	_ = mw.Close()
+	url := "https://api.telegram.org/bot" + rt.bot.Token + "/sendPhoto"
+	if rt.ws.telegramAPIBase != "" {
+		url = strings.TrimSuffix(rt.ws.telegramAPIBase, "/") + "/bot" + rt.bot.Token + "/sendPhoto"
+	}
+	req, err := http.NewRequestWithContext(rt.ctx, http.MethodPost, url, &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if !out.OK {
+		return fmt.Errorf("telegram sendPhoto: %s", out.Description)
+	}
+	return nil
+}
+
+// --- education / custom buttons ---------------------------------------------
+
+func (rt *salesBotRuntime) showEducation(chatID int64, lang string) {
+	lines := []string{"📚 <b>" + sbEsc(rt.catalogText("education_intro", lang)) + "</b>", ""}
+	rows := [][]map[string]any{}
+	for i, g := range rt.shop().Education {
+		if !g.Enabled {
+			continue
+		}
+		rows = append(rows, []map[string]any{
+			kbButton("📖 "+g.Title, "edu:"+strconv.Itoa(i)),
+		})
+	}
+	if len(rows) == 0 {
+		lines = append(lines, shopText(lang, "هنوز آموزشی ثبت نشده است.", "No guides yet."))
+	}
+	rows = append(rows, sbMainRow(lang))
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+func (rt *salesBotRuntime) showEducationItem(chatID int64, lang string, idx int) {
+	guides := rt.shop().Education
+	if idx < 0 || idx >= len(guides) || !guides[idx].Enabled {
+		rt.showEducation(chatID, lang)
+		return
+	}
+	g := guides[idx]
+	rt.presentHTML(chatID, "📖 <b>"+sbEsc(g.Title)+"</b>\n\n"+sbEsc(g.Body),
+		inlineKeyboard([]map[string]any{
+			kbButton(sbTr(lang, "back"), "menu:education"),
+		}, sbMainRow(lang)))
+}
+
+// afterOrderApproved: card cashback, trust-channel post and the
+// report-group copy. Runs once per approval (settle is idempotent
+// via the approved status check in settlePaidOrder).
+func (rt *salesBotRuntime) afterOrderApproved(order *salesBotOrder) {
+	shop := rt.shop()
+	if shop.CardCashbackPercent > 0 && (order.PayMethod == "card" || order.PayMethod == "wallet_card") && order.Price > 0 {
+		back := order.Price * int64(shop.CardCashbackPercent) / 100
+		if back > 0 {
+			rt.walletMove(order.TelegramUserID, back, "cashback", order.ID)
+		}
+	}
+	rt.postTrustPurchase(order)
+	if shop.MiscReceiptToTopic {
+		rt.reportToGroup("buy", fmt.Sprintf("🧾 سفارش تأیید شد: %s · %s تومان · روش: %s",
+			sbOrderCode(order.ID), sbFormatPrice(order.Price, "fa"), order.PayMethod))
+	}
+}
+
+// reminderDays from the web panel; empty = the historical 7/3/1.
+func (rt *salesBotRuntime) reminderDays() []int64 {
+	if len(rt.shop().ReminderDays) == 0 {
+		return salesBotReminderDays
+	}
+	out := []int64{}
+	for _, d := range rt.shop().ReminderDays {
+		if d > 0 && d <= 60 {
+			out = append(out, int64(d))
+		}
+	}
+	if len(out) == 0 {
+		return salesBotReminderDays
+	}
+	return out
+}
+
+// noteError keeps the last 20 shop errors for the bot admin screen
+// (MiscShowErrors). Caller saves state.
+func (rt *salesBotRuntime) noteError(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	rt.state.RecentErrors = append([]string{msg}, rt.state.RecentErrors...)
+	if len(rt.state.RecentErrors) > 20 {
+		rt.state.RecentErrors = rt.state.RecentErrors[:20]
+	}
+}

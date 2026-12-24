@@ -1,0 +1,234 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { App, Button, Card, Col, Empty, Input, Popconfirm, Row, Space, Tag, Typography, Upload } from 'antd'
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { useSearchParams } from 'react-router'
+import { post, request } from '../api/client'
+import { PageHeader } from '../components/ui'
+import { copyText, errText } from '../lib/panel'
+
+// Subscription themes: the host panel's 12 built-in templates with a
+// live preview, plus import (raw CSS / RMD-THEME-1 JSON / HTML with
+// <style>). Activating writes the portal theme CSS server-side.
+interface ThemeStyle {
+  bg: string
+  fg: string
+  card: string
+  muted: string
+  accent: string
+  radius: string
+  family: string
+}
+interface BuiltinTheme {
+  id: string
+  name_fa: string
+  name_en: string
+  style: ThemeStyle
+}
+interface ImportedTheme {
+  id: string
+  name: string
+  css: string
+  created_at: number
+}
+interface ThemesData {
+  builtin: BuiltinTheme[]
+  imported: ImportedTheme[] | null
+  active_id: string
+}
+
+function Preview({ style, fa }: { style: ThemeStyle; fa: boolean }) {
+  return (
+    <div
+      style={{
+        background: style.bg,
+        color: style.fg,
+        borderRadius: 14,
+        padding: 14,
+        minHeight: 132,
+        fontFamily: style.family === 'terminal' ? 'monospace' : undefined,
+      }}
+    >
+      <div style={{ fontWeight: 800, marginBottom: 8 }}>RMD PANEL</div>
+      <div style={{ background: style.card, borderRadius: style.radius, padding: 12 }}>
+        <div style={{ color: style.muted, fontSize: 12 }}>{fa ? 'اشتراک گیمینگ' : 'Gaming subscription'}</div>
+        <div style={{ fontWeight: 700, fontSize: 18 }}>{fa ? 'فعال' : 'Active'} · 30 {fa ? 'روز' : 'days'}</div>
+        <div
+          style={{
+            marginTop: 10,
+            background: style.accent,
+            color: '#fff',
+            borderRadius: 999,
+            textAlign: 'center',
+            padding: '6px 0',
+            fontWeight: 700,
+          }}
+        >
+          {fa ? 'تمدید' : 'Renew'}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export default function Themes() {
+  const { i18n } = useTranslation()
+  const fa = i18n.language === 'fa'
+  const L = (en: string, faText: string) => (fa ? faText : en)
+  const { message } = App.useApp()
+  const qc = useQueryClient()
+  const [params] = useSearchParams()
+  const tab = params.get('tab') ?? 'builtin'
+  const [name, setName] = useState('')
+  const [content, setContent] = useState('')
+  const themes = useQuery({
+    queryKey: ['themes'],
+    queryFn: () => request<ThemesData>('/api/settings/themes'),
+  })
+  const act = useMutation({
+    mutationFn: (body: unknown) => post<ThemesData & { theme?: ImportedTheme }>('/api/settings/themes', body),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ['themes'] })
+      void message.success(L('Done', 'انجام شد'))
+    },
+    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+  })
+  const exportTheme = async (id: string, label: string) => {
+    try {
+      const data = await post<unknown>('/api/settings/themes', { action: 'export', id })
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(blob)
+      a.download = `${label}.rmd-theme.json`
+      a.click()
+      URL.revokeObjectURL(a.href)
+    } catch (e) {
+      void message.error(errText(e, L('Failed', 'انجام نشد')))
+    }
+  }
+
+  if (tab === 'import') {
+    return (
+      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+        <PageHeader title={L('Import theme', 'وارد کردن تم')} subtitle={L('Raw CSS, RMD-THEME-1 JSON, or HTML — scripts and external resources are stripped.', 'CSS خام، JSON با فرمت RMD-THEME-1 یا HTML؛ اسکریپت و منابع خارجی حذف می‌شوند.')} />
+        <Card>
+          <Space orientation="vertical" size={12} style={{ width: '100%' }}>
+            <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={L('Theme name', 'نام تم')} style={{ maxWidth: 360 }} />
+            <Input.TextArea
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+              rows={10}
+              dir="ltr"
+              placeholder={':root{--bg:#0b0618;--ink:#f3eaff;--cyan:#a855f7}'}
+            />
+            <Space wrap>
+              <Upload
+                accept=".css,.json,.html,.htm,text/css,application/json,text/html"
+                showUploadList={false}
+                beforeUpload={async (file) => {
+                  setContent(await file.text())
+                  if (!name) setName(file.name.replace(/\.[^.]+$/, ''))
+                  return false
+                }}
+              >
+                <Button>{L('Load from file', 'خواندن از فایل')}</Button>
+              </Upload>
+              <Button
+                type="primary"
+                loading={act.isPending}
+                disabled={!content.trim()}
+                onClick={() =>
+                  act.mutate(
+                    { action: 'import', name, content },
+                    {
+                      onSuccess: () => {
+                        setName('')
+                        setContent('')
+                      },
+                    },
+                  )
+                }
+              >
+                {L('Import', 'وارد کردن')}
+              </Button>
+            </Space>
+          </Space>
+        </Card>
+        <Card title={L('Imported themes', 'تم‌های واردشده')} loading={themes.isLoading}>
+          {(themes.data?.imported ?? []).length === 0 ? (
+            <Empty description={L('No imported themes yet', 'هنوز تمی وارد نشده است')} />
+          ) : (
+            <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+              {(themes.data?.imported ?? []).map((t) => (
+                <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <b style={{ flex: 1 }}>{t.name}</b>
+                  {themes.data?.active_id === t.id && <Tag color="green">{L('Active', 'فعال')}</Tag>}
+                  <Button size="small" type="primary" onClick={() => act.mutate({ action: 'activate', id: t.id })}>
+                    {L('Activate', 'فعال‌سازی')}
+                  </Button>
+                  <Button size="small" onClick={() => void exportTheme(t.id, t.name)}>
+                    {L('Export', 'خروجی')}
+                  </Button>
+                  <Button
+                    size="small"
+                    onClick={async () => {
+                      await copyText(t.css)
+                      void message.success(L('CSS copied', 'CSS کپی شد'))
+                    }}
+                  >
+                    CSS
+                  </Button>
+                  <Popconfirm
+                    title={L('Delete this theme?', 'این تم حذف شود؟')}
+                    okText={L('Delete', 'حذف')}
+                    okButtonProps={{ danger: true }}
+                    cancelText={L('Cancel', 'انصراف')}
+                    onConfirm={() => act.mutate({ action: 'delete', id: t.id })}
+                  >
+                    <Button size="small" danger>
+                      {L('Delete', 'حذف')}
+                    </Button>
+                  </Popconfirm>
+                </div>
+              ))}
+            </Space>
+          )}
+        </Card>
+      </Space>
+    )
+  }
+
+  return (
+    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      <PageHeader
+        title={L('Exclusive templates', 'تمپلیت‌های اختصاصی')}
+        subtitle={L('Activating a theme restyles the subscription portal immediately.', 'با فعال‌سازی، ظاهر پورتال اشتراک همان لحظه عوض می‌شود.')}
+      />
+      <Row gutter={[16, 16]}>
+        {(themes.data?.builtin ?? []).map((t) => (
+          <Col key={t.id} xs={24} sm={12} xl={8}>
+            <Card
+              size="small"
+              loading={themes.isLoading}
+              title={fa ? t.name_fa : t.name_en}
+              extra={themes.data?.active_id === t.id ? <Tag color="green">{L('Active', 'فعال')}</Tag> : undefined}
+            >
+              <Preview style={t.style} fa={fa} />
+              <Space wrap style={{ marginTop: 12 }}>
+                <Button type="primary" loading={act.isPending} onClick={() => act.mutate({ action: 'activate', id: t.id })}>
+                  {L('Activate', 'فعال‌سازی')}
+                </Button>
+                <Button onClick={() => void exportTheme(t.id, t.id)}>{L('Export', 'خروجی')}</Button>
+              </Space>
+            </Card>
+          </Col>
+        ))}
+      </Row>
+      {(themes.data?.imported ?? []).length > 0 && (
+        <Typography.Text type="secondary">
+          {L('Imported themes are managed under “Import theme”.', 'تم‌های واردشده در «وارد کردن تم» مدیریت می‌شوند.')}
+        </Typography.Text>
+      )}
+    </Space>
+  )
+}

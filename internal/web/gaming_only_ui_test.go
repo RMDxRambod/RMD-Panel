@@ -1,42 +1,34 @@
 package web
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
 
-// Gaming-only panel: non-gaming services must not appear in the UI at
-// all — no locked cards, badges or sections, only the gaming presets.
+// Gaming-only panel: non-gaming services must not appear in the React
+// UI at all — no locked cards, badges or sections, only gaming presets.
 func TestDashboardShowsOnlyGamingPolicies(t *testing.T) {
-	html := readAsset(t, "index.html")
-	js := readAsset(t, "js/app.js")
+	meta, err := os.ReadFile("../../frontend/src/pages/policyMeta.ts")
+	if err != nil {
+		t.Fatalf("read policyMeta.ts: %v", err)
+	}
+	src := string(meta)
 	for _, gone := range []string{
-		"data-plan-locked", "policy-locked", "Locked — gaming only",
-		"preset-discord", "preset-spotify", "preset-twitch", "preset-kick",
-		"preset-google", "preset-ai", "preset-social", "preset-dev403",
-		"preset-adblock", "preset-familysafe", "preset-downloads",
-		"preset-platforms-extra", "profile-streamer-btn",
-		"profile-dev-btn", "profile-privacy-btn",
-		"Streaming &amp; Media", "Streaming & Media",
-		"Developer &amp; Security", "Developer & Security",
+		"discord", "spotify", "twitch", "kick", "google", "social",
+		"dev403", "adblock", "familysafe", "downloads", "platforms-extra",
+		"data-plan-locked", "policy-locked",
 	} {
-		if strings.Contains(html, gone) {
-			t.Errorf("index.html still shows non-gaming trace %q", gone)
-		}
-		if strings.Contains(js, gone) {
-			t.Errorf("app.js still references non-gaming trace %q", gone)
+		if strings.Contains(src, "'"+gone+"'") {
+			t.Errorf("policyMeta still lists non-gaming preset %q", gone)
 		}
 	}
-	gaming := []string{
-		"preset-riot", "preset-epic", "preset-steam", "preset-pubg",
-		"preset-cod", "preset-supercell", "preset-ea", "preset-blizzard",
-		"preset-ubisoft", "preset-rockstar", "preset-xbox",
-		"preset-playstation", "preset-roblox", "preset-shooters-extra",
-		"preset-anime-gacha", "preset-sports-racing", "preset-coop-survival",
-	}
-	for _, id := range gaming {
-		if !strings.Contains(html, `id="`+id+`"`) {
-			t.Errorf("gaming preset %q missing from index.html", id)
+	for _, id := range []string{
+		"riot", "epic", "steam", "pubg", "supercell", "ea", "blizzard",
+		"ubisoft", "rockstar", "xbox", "playstation", "roblox",
+	} {
+		if !strings.Contains(src, "'"+id+"'") {
+			t.Errorf("gaming preset %q missing from policyMeta", id)
 		}
 	}
 }

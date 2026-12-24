@@ -157,14 +157,18 @@ func runStatusCommand(configPath string, out io.Writer) error {
 	if runtime.GOOS != "windows" {
 		if journalOutput, err := exec.Command("journalctl", "-u", "whiteprivatedns", "--no-pager", "-b", "-n", "400").Output(); err == nil {
 			for _, line := range strings.Split(string(journalOutput), "\n") {
-				if i := strings.Index(line, "/dash/"); i >= 16 {
+				i := strings.Index(line, "/ui/")
+				if i < 16 {
+					i = strings.Index(line, "/dash/") // pre-1.0.35 journals
+				}
+				if i >= 16 {
 					ap := line[i-16 : i]
 					if _, err := hex.DecodeString(ap); err == nil {
 						scheme := "http"
 						if domain != "" {
 							scheme = "https"
 						}
-						fmt.Fprintf(out, " Dashboard URL  : %s://%s:%d/%s/dash/\n", scheme, displayHost(server.GetPublicIP()), server.WebPort, ap)
+						fmt.Fprintf(out, " Dashboard URL  : %s://%s:%d/%s/ui/\n", scheme, displayHost(server.GetPublicIP()), server.WebPort, ap)
 						break
 					}
 				}

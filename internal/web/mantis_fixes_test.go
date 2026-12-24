@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"whiteprivatedns/internal/auth"
@@ -106,11 +107,18 @@ func TestAPIKeyRotationReadsCodeFromBody(t *testing.T) {
 // ("days" field, bare view response).
 func TestSnippetsUseLiveConfigAndRealContract(t *testing.T) {
 	// renderConfig supplies currentConfig; simulate the fields the builder reads.
-	app := readAsset(t, "js/app.js")
-	for _, banned := range []string{`"expires_days"`, "res[\"data\"][\"register_url\"]"} {
+	raw, err := os.ReadFile("../../frontend/src/pages/ApiGateway.tsx")
+	if err != nil {
+		t.Fatalf("read ApiGateway.tsx: %v", err)
+	}
+	app := string(raw)
+	for _, banned := range []string{`"expires_days"`, "register_url"} {
 		if strings.Contains(app, banned) {
-			t.Errorf("app.js snippets still contain %q — they must send days and read the bare view", banned)
+			t.Errorf("API snippets still contain %q — they must use the v2 contract", banned)
 		}
+	}
+	if !strings.Contains(app, "/api/v2") || !strings.Contains(app, "validity_days") {
+		t.Error("API snippets no longer use the v2 contract")
 	}
 }
 
@@ -121,8 +129,8 @@ func TestStartupLogNamesAdminNamespace(t *testing.T) {
 	if strings.Contains(src, `Dashboard running at %s://%s/dashboard`) {
 		t.Error("web startup log still advertises the retired /dashboard route")
 	}
-	if !strings.Contains(src, "/%s/dash/") {
-		t.Error("web startup log no longer prints the /<admin-path>/dash/ URL")
+	if !strings.Contains(src, "/%s/ui/") {
+		t.Error("web startup log no longer prints the /<admin-path>/ui/ URL")
 	}
 }
 

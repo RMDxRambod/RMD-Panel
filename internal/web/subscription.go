@@ -219,7 +219,7 @@ func (ws *WebServer) dashLoginURL() string {
 	if port > 0 && !((scheme == "https" && port == 443) || (scheme == "http" && port == 80)) {
 		base += ":" + strconv.Itoa(port)
 	}
-	return base + "/" + ws.adminPath() + "/dash/"
+	return base + "/" + ws.adminPath() + "/ui/"
 }
 
 // subscriptionOriginSameAsPanel reports whether the subscription record points

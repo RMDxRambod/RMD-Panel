@@ -103,7 +103,7 @@ class InstallerStaticTest(unittest.TestCase):
         self.assertEqual(resp.returncode, 0, resp.stderr)
         out = resp.stdout + resp.stderr
         self.assertIn(
-            "http://203.0.113.8:44077/0123456789abcdef/dash/", out)
+            "http://203.0.113.8:44077/0123456789abcdef/ui/", out)
         self.assertIn("admin", out)
         self.assertIn("s3cret-pass", out)
         self.assertIn("--show-info", out)

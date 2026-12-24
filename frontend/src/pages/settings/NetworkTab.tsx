@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { DiagReport, Stats } from '../../api/types'
-import { errText } from '../../lib/panel'
+import { copyText, errText } from '../../lib/panel'
 
 function Upstreams() {
   const { t } = useTranslation()
@@ -153,10 +153,98 @@ function Maintenance() {
   )
 }
 
+
+// DoH secret tokens: add/remove, saved through /api/config/access.
+// Tokens are secrets — masked in the list, copy on demand.
+function DohTokens() {
+  const { i18n } = useTranslation()
+  const fa = i18n.language === 'fa'
+  const { message } = App.useApp()
+  const qc = useQueryClient()
+  const [value, setValue] = useState('')
+  const [shown, setShown] = useState<string | null>(null)
+  const access = useQuery({
+    queryKey: ['config-access'],
+    queryFn: () => request<{ doh_tokens?: string[] }>('/api/config/access'),
+  })
+  const tokens = access.data?.doh_tokens ?? []
+  const save = useMutation({
+    mutationFn: (next: string[]) => post('/api/config/access', { doh_tokens: next }),
+    onSuccess: () => {
+      setValue('')
+      void message.success(fa ? 'ذخیره شد' : 'Saved')
+      void qc.invalidateQueries({ queryKey: ['config-access'] })
+      void qc.invalidateQueries({ queryKey: ['config'] })
+    },
+    onError: (e) => void message.error(errText(e, fa ? 'انجام نشد' : 'Failed')),
+  })
+  const add = () => {
+    const v = value.trim()
+    if (!v) return
+    if (tokens.includes(v)) {
+      void message.warning(fa ? 'این توکن از قبل هست' : 'Token already exists')
+      return
+    }
+    save.mutate([...tokens, v])
+  }
+  return (
+    <Card title={fa ? 'توکن‌های مخفی DoH' : 'DoH secret tokens'}>
+      <Space orientation="vertical" style={{ width: '100%' }}>
+        <Typography.Text type="secondary">
+          {fa
+            ? 'مسیر DoH با این توکن‌ها محافظت می‌شود؛ هر توکن یک آدرس اختصاصی می‌سازد.'
+            : 'These tokens protect the DoH path; each one is its own endpoint secret.'}
+        </Typography.Text>
+        <Space.Compact style={{ width: '100%', maxWidth: 480 }}>
+          <Input dir="ltr" value={value} onChange={(e) => setValue(e.target.value)} onPressEnter={add} placeholder="token…" />
+          <Button type="primary" loading={save.isPending} disabled={!value.trim()} onClick={add}>
+            {fa ? 'افزودن' : 'Add'}
+          </Button>
+        </Space.Compact>
+        {tokens.length === 0 ? (
+          <Typography.Text type="secondary">{fa ? 'توکنی ثبت نشده است.' : 'No tokens yet.'}</Typography.Text>
+        ) : (
+          tokens.map((tok) => (
+            <div key={tok} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <code dir="ltr" style={{ flex: 1, overflowWrap: 'anywhere' }}>
+                {shown === tok ? tok : `${tok.slice(0, 4)}••••${tok.slice(-2)}`}
+              </code>
+              <Button size="small" onClick={() => setShown(shown === tok ? null : tok)}>
+                {shown === tok ? (fa ? 'پنهان' : 'Hide') : fa ? 'نمایش' : 'Show'}
+              </Button>
+              <Button
+                size="small"
+                onClick={async () => {
+                  await copyText(tok)
+                  void message.success(fa ? 'کپی شد' : 'Copied')
+                }}
+              >
+                {fa ? 'کپی' : 'Copy'}
+              </Button>
+              <Popconfirm
+                title={fa ? 'این توکن حذف شود؟' : 'Remove this token?'}
+                okText={fa ? 'حذف' : 'Remove'}
+                okButtonProps={{ danger: true }}
+                cancelText={fa ? 'انصراف' : 'Cancel'}
+                onConfirm={() => save.mutate(tokens.filter((x) => x !== tok))}
+              >
+                <Button size="small" danger>
+                  {fa ? 'حذف' : 'Remove'}
+                </Button>
+              </Popconfirm>
+            </div>
+          ))
+        )}
+      </Space>
+    </Card>
+  )
+}
+
 export default function NetworkTab() {
   return (
     <div className="card-columns">
       <Upstreams />
+      <DohTokens />
       <Maintenance />
     </div>
   )

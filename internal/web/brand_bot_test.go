@@ -185,27 +185,14 @@ func TestSalesBotSettingsMasked(t *testing.T) {
 // The classic dashboard assets carry the RMD PANEL brand, show only
 // gaming policies (no locked non-gaming traces), and no activation UI.
 func TestDashboardBrandAndPlanAssets(t *testing.T) {
-	index := readAsset(t, "index.html")
-	appJS := readAsset(t, "js/app.js")
-	for _, want := range []string{"RMD PANEL", "/brand/rmd-panel-mark.svg", "bot-token-input", "sub-logo-input"} {
-		if !strings.Contains(index, want) {
-			t.Errorf("dashboard index missing %q", want)
-		}
-	}
-	if strings.Contains(index, ">WhitePrivateDns<") {
-		t.Error("dashboard still brands itself WhitePrivateDns")
-	}
-	for _, banned := range []string{"retired-model"} {
-		if strings.Contains(index, banned) || strings.Contains(appJS, banned) {
-			t.Errorf("dashboard assets still mention %q", banned)
-		}
-	}
-	if strings.Contains(appJS, "applyPlanPolicyLocks") || strings.Contains(index, "data-plan-locked") {
-		t.Error("dashboard still shows locked non-gaming policies")
-	}
 	login := readAsset(t, "login.html")
 	if !strings.Contains(login, "RMD PANEL") || strings.Contains(login, ">WhitePrivateDns<") {
 		t.Error("login page not rebranded to RMD PANEL")
+	}
+	for _, gone := range []string{"index.html", "js/app.js", "css/style.css"} {
+		if assetExists(gone) {
+			t.Errorf("classic asset %s is still embedded", gone)
+		}
 	}
 }
 

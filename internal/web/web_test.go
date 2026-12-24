@@ -93,6 +93,7 @@ func setupTestWebServer(t *testing.T) (*WebServer, *database.DB, func()) {
 
 	sessions := service.NewSessionManager(time.Hour)
 	ws := NewWebServer(db, clients, stats, c, m, u, nil, settings, tlsSettings, nil, sessions, webAssets.StaticFS)
+	ws.SetUIFS(webAssets.UIFS)
 
 	cleanup := func() {
 		// Everything with a background goroutine gets stopped, not just the session
@@ -113,26 +114,13 @@ func setupTestWebServer(t *testing.T) (*WebServer, *database.DB, func()) {
 	return ws, db, cleanup
 }
 
-func TestWebServer_SPARoutingAndAssets(t *testing.T) {
+func TestWebServer_EmbeddedAssets(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
 
 	handler := ws.buildAdminHandler()
 
-	// 1. Verify Clean SPA Paths
-	routes := []string{"/home", "/clients", "/logs", "/rules", "/api", "/guide", "/settings", "/dashboard", "/panel"}
-	for _, route := range routes {
-		req := httptest.NewRequest(http.MethodGet, route, nil)
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
-
-		if w.Code != http.StatusOK {
-			t.Errorf("expected 200 OK for SPA route %s, got %d", route, w.Code)
-		}
-	}
-
-	// 2. Verify Local Embedded Assets
-	assets := []string{"/js/feather.min.js", "/js/chart.umd.min.js", "/js/app.js", "/css/style.css", "/css/tailwind.purged.css"}
+	assets := []string{"/login.html", "/guide-fa.html", "/css/portal.css", "/js/portal.js", "/swagger/swagger-ui.css"}
 	for _, asset := range assets {
 		req := httptest.NewRequest(http.MethodGet, asset, nil)
 		w := httptest.NewRecorder()
@@ -143,6 +131,15 @@ func TestWebServer_SPARoutingAndAssets(t *testing.T) {
 		}
 		if w.Body.Len() == 0 {
 			t.Errorf("expected non-empty content for asset %s", asset)
+		}
+	}
+	// Classic dashboard routes/assets are gone from the admin mux.
+	for _, gone := range []string{"/home", "/clients", "/index.html", "/js/app.js", "/css/style.css"} {
+		req := httptest.NewRequest(http.MethodGet, gone, nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("classic %s = %d, want 404", gone, w.Code)
 		}
 	}
 }
@@ -209,4 +206,31 @@ func TestWebServer_AutoRegisterIP(t *testing.T) {
 	if !strings.Contains(w3.Body.String(), "95.179.140.241") {
 		t.Errorf("expected sub page to display server public IP '95.179.140.241' instead of 127.0.0.1")
 	}
+}
+
+// readGoSource reads a file from this package's own directory (go test
+// runs with the package directory as the working directory).
+func readGoSource(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(b)
+}
+
+// goFuncBody slices a top-level declaration from its header to the
+// first line that closes a brace in column 0 (gofmt guarantees that
+// line is the declaration's own closing brace).
+func goFuncBody(t *testing.T, src, decl string) string {
+	t.Helper()
+	start := strings.Index(src, "\n"+decl)
+	if start < 0 {
+		t.Fatalf("could not find %q — the scan is broken", decl)
+	}
+	end := strings.Index(src[start+1:], "\n}")
+	if end < 0 {
+		t.Fatalf("could not find the end of %q", decl)
+	}
+	return src[start : start+1+end]
 }

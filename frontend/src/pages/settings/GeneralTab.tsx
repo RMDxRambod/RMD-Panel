@@ -3,14 +3,16 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ADMIN_BASE, post, request, signOutTo } from '../../api/client'
-import type { ClientsResponse } from '../../api/types'
+import type { ClientsResponse, Stats } from '../../api/types'
 import CopyButton from '../../components/CopyButton'
 import { errText, useConfig } from '../../lib/panel'
 
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/
 
 export default function GeneralTab() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const fa = i18n.language === 'fa'
+  const stats = useQuery({ queryKey: ['stats'], queryFn: () => request<Stats>('/api/stats'), refetchInterval: 5000 })
   const { message, modal } = App.useApp()
   const qc = useQueryClient()
   const { data: cfg } = useConfig()
@@ -83,6 +85,9 @@ export default function GeneralTab() {
           <Space>
             <Typography.Text>{whitelist ? t('clients.modeWhitelist') : t('clients.modePublic')}</Typography.Text>
             <Switch checked={whitelist} loading={mode.isPending} onChange={onMode} aria-label={t('clients.modeTitle')} />
+            <Typography.Text type="secondary">
+              {fa ? 'دسترسی ردشده' : 'Access denied'}: {(stats.data?.access_denied ?? 0).toLocaleString()}
+            </Typography.Text>
           </Space>
         </div>
       </Card>

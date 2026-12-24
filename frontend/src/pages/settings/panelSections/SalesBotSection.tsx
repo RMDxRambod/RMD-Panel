@@ -1,5 +1,5 @@
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons'
-import { Alert, App, Button, Card, Collapse, Input, InputNumber, Segmented, Select, Space, Switch, Typography } from 'antd'
+import { Alert, App, Button, Card, Collapse, Input, InputNumber, Popconfirm, Segmented, Select, Space, Switch, Typography } from 'antd'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -15,7 +15,11 @@ import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../li
 //
 // No cron is needed: saving the token makes the backend connect the Telegram
 // webhook automatically.
-export default function SalesBotSection() {
+export type SalesBotPart = 'all' | 'connection' | 'plans' | 'orders' | 'card' | 'texts'
+
+// part lets the bot web panel pages reuse one card (plans page, texts
+// page, …) while Settings > Sales bot keeps the full section.
+export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart }) {
   const { i18n } = useTranslation()
   const fa = i18n.language === 'fa'
   const L = (en: string, faText: string) => (fa ? faText : en)
@@ -166,8 +170,10 @@ export default function SalesBotSection() {
     .filter(Boolean)
     .join(' · ')
 
+  const show = (p: SalesBotPart) => part === 'all' || part === p
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      {show('connection') && (
       <Card title={L('Sales bot', 'ربات فروش')} loading={bot.isLoading}>
         <div style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -251,10 +257,25 @@ export default function SalesBotSection() {
             <Button type="text" loading={testBot.isPending} onClick={() => testBot.mutate()}>
               {L('Test connection', 'تست اتصال')}
             </Button>
+            {bot.data?.has_token && (
+              <Popconfirm
+                title={L('Remove the bot token?', 'توکن ربات حذف شود؟')}
+                description={L('The webhook is removed and the bot turns off until a new token is saved.', 'Webhook حذف و ربات تا ذخیرهٔ توکن تازه خاموش می‌شود.')}
+                okText={L('Remove token', 'حذف توکن')}
+                okButtonProps={{ danger: true }}
+                cancelText={L('Cancel', 'انصراف')}
+                onConfirm={() => saveBot.mutate({ enabled: false, clear_token: true, channel_id: botChannel })}
+              >
+                <Button danger type="text">
+                  {L('Remove token', 'حذف توکن')}
+                </Button>
+              </Popconfirm>
+            )}
           </Space>
         </div>
       </Card>
-
+      )}
+      {show('plans') && (
       <Card title={L('Sale packages', 'بسته‌های فروش')} loading={bot.isLoading} onChangeCapture={() => { dirty.current = true }}>
         <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
           {L(
@@ -514,7 +535,8 @@ export default function SalesBotSection() {
           </Space>
         </Space>
       </Card>
-
+      )}
+      {show('orders') && (
       <Card title={L('Recent bot orders', 'سفارش‌های اخیر ربات')} loading={bot.isLoading}>
         <Space orientation="vertical" size={8} style={{ width: '100%' }}>
           {(bot.data?.orders ?? []).length === 0 ? <Typography.Text type="secondary">{L('No orders yet.', 'هنوز سفارشی نیست.')}</Typography.Text> : (bot.data?.orders ?? []).map((o) => (
@@ -525,7 +547,8 @@ export default function SalesBotSection() {
           ))}
         </Space>
       </Card>
-
+      )}
+      {show('card') && (
       <Card title={L('Card-to-card payment', 'پرداخت کارت‌به‌کارت')} loading={bot.isLoading}>
         <div style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 16 }}>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
@@ -543,7 +566,8 @@ export default function SalesBotSection() {
           </div>
         </div>
       </Card>
-
+      )}
+      {show('texts') && (
       <Card title={L('Bot texts', 'متن‌های ربات')} loading={bot.isLoading}>
         <Space orientation="vertical" size={16} style={{ width: '100%' }}>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
@@ -609,6 +633,7 @@ export default function SalesBotSection() {
           </div>
         </Space>
       </Card>
+      )}
     </Space>
   )
 }

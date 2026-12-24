@@ -65,7 +65,8 @@ def stub(command, args):
                 return 0
             port = json.loads(Path('/opt/whiteprivatedns/config.json').read_text())['server']['web_port'] if Path('/opt/whiteprivatedns/config.json').exists() else 0
             probes = [f'https://{DOMAIN}:{port}/{ADMIN_PATH}/{path}'
-                      for path in ('dash/', 'css/tailwind.purged.css', 'js/app.js')]
+                      for path in ('ui/', 'login')]
+            probes.append(f'https://{DOMAIN}:{port}/css/portal.css')
             if url in probes and '-w' in args:
                 print('200', end='')  # Synthetic health, NOT a TLS/ACME test.
                 return 0
@@ -89,7 +90,7 @@ def stub(command, args):
             return 0
         if args == ['-u', 'whiteprivatedns', '--no-pager', '--after-cursor=smoke-cursor']:
             port = json.loads(Path('/opt/whiteprivatedns/config.json').read_text())['server']['web_port']
-            print(f'Dashboard : https://0.0.0.0:{port}/{ADMIN_PATH}/dash/login')
+            print(f'Dashboard : https://0.0.0.0:{port}/{ADMIN_PATH}/login')
             return 0
     elif command == 'ufw':
         if args == ['show', 'added'] or (len(args) == 2 and args[0] == 'allow' and args[1].isdigit()):

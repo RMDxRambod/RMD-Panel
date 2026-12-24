@@ -213,7 +213,7 @@ status_all() {
 }
 admin_path_from_journal() {
   journalctl -u rmd-panel --no-pager -n 300 2>/dev/null \
-    | grep -oE '/[0-9a-f]{16}/dash/' | tail -n 1 | cut -d/ -f2 || true
+    | grep -oE '/[0-9a-f]{16}/(dash|ui)/' | tail -n 1 | cut -d/ -f2 || true
 }
 # اطلاعات ورود واقعی: اول از دیمون در حال اجرا (دیتابیس)، وگرنه از
 # config.json. مقدار ساختگی/جای‌نگهدار چاپ نمی‌شود؛ هرچه پیدا نشود
@@ -303,7 +303,7 @@ else:
         raise SystemExit(1)
 url = "%s://%s:%d" % (scheme, host, port)
 if admin_path:
-    url += "/%s/dash/" % admin_path
+    url += "/%s/ui/" % admin_path
 print("آدرس پنل: %s" % url)
 if not admin_path:
     print("مسیر مخفی پنل پیدا نشد؛ سرویس را ری‌استارت کنید (rmd restart) و دوباره بزنید: rmd show-info",

@@ -33,7 +33,9 @@ code{direction:ltr;unicode-bidi:embed;word-break:break-all}
 </style>
 </head>
 <body>
+<img id="logo" alt="" style="max-height:56px;display:none">
 <h1 id="brand">فروشگاه</h1>
+<div id="trustBox" class="hide"><button class="ghost" id="trustBtn"></button></div>
 <div class="muted" id="balanceLine"></div>
 <div id="msg"></div>
 
@@ -236,6 +238,13 @@ function renderPanel(){
 function render(){
   if (!S) return;
   $("brand").textContent = S.brand || "فروشگاه";
+  if (S.accent) document.documentElement.style.setProperty("--accent", S.accent);
+  if (S.logo) { const lg = $("logo"); lg.src = S.logo; lg.style.display = "block"; }
+  if (S.trust && S.trust.enabled && S.trust.link) {
+    $("trustBox").classList.remove("hide");
+    $("trustBtn").textContent = S.trust.title || "✅ کانال اعتماد";
+    $("trustBtn").onclick = () => { location.href = S.trust.link; };
+  }
   $("balanceLine").textContent = "موجودی کیف پول: " + fmt(S.balance);
   $("balance").textContent = fmt(S.balance);
   const rules = !S.rules_accepted;

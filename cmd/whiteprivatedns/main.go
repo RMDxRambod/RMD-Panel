@@ -369,7 +369,7 @@ func main() {
 	if ensureAdminPath(serverSettings) {
 		log.Printf("[Main] ──────────────────────────────────────────────────────────")
 		log.Printf("[Main] Generated admin panel path for this install:")
-		log.Printf("[Main]     https://<domain>/%s/dash/login", serverSettings.AdminPath)
+		log.Printf("[Main]     https://<domain>/%s/login", serverSettings.AdminPath)
 		log.Printf("[Main] Save it now — it is not printed again. Regenerate it in Settings.")
 		log.Printf("[Main] ──────────────────────────────────────────────────────────")
 		settingsDirty = true
@@ -816,7 +816,7 @@ func main() {
 	// The dashboard URL carries the hidden admin namespace: the panel has not
 	// lived at /dashboard since v2.1, and a banner that printed the retired
 	// route would send the operator to a 404.
-	log.Printf(" WhitePrivateDns Dashboard : %s://%s/%s/dash/", dashboardScheme, net.JoinHostPort(listenHost, strconv.Itoa(serverSettings.WebPort)), serverSettings.AdminPath)
+	log.Printf(" WhitePrivateDns Dashboard : %s://%s/%s/ui/", dashboardScheme, net.JoinHostPort(listenHost, strconv.Itoa(serverSettings.WebPort)), serverSettings.AdminPath)
 	log.Printf(" Standard DNS       : %s (UDP/TCP)", net.JoinHostPort(listenHost, strconv.Itoa(dnsSettings.Port)))
 	log.Printf(" DNS-over-TLS (DoT) : %s (TCP/TLS)", net.JoinHostPort(listenHost, strconv.Itoa(dnsSettings.DoTPort)))
 	log.Printf(" DNS-over-HTTPS     : https://%s/dns-query", net.JoinHostPort(listenHost, strconv.Itoa(dnsSettings.DoHPort)))

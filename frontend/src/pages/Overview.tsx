@@ -1,10 +1,13 @@
 import { PlusOutlined } from '@ant-design/icons'
 import { useQuery } from '@tanstack/react-query'
-import { Button, Card, Col, Empty, Grid, Row, Space, Table, Typography } from 'antd'
+import { Button, Card, Col, Empty, Grid, Row, Space, Table, Tag, Typography } from 'antd'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router'
 import { request } from '../api/client'
-import type { ClientsResponse } from '../api/types'
+import type { ClientsResponse, Stats } from '../api/types'
+import { useQueryStream } from '../hooks/useQueryStream'
+import { initialQps, qpsFailure, qpsPollDelay, qpsSample, recentQueries, telemetryLabel, type QpsState } from '../lib/qps'
 import { PageHeader, StatusPill } from '../components/ui'
 import { profileLabel, useMe, useSalesBot } from '../lib/panel'
 import { expiryDate, formatBytes, lastSeenDate, statusOf } from './clients/helpers'
@@ -24,6 +27,101 @@ function StatCard({ title, value, sub, loading, extra }: { title: string; value:
         <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
           {sub}
         </Typography.Text>
+      )}
+    </Card>
+  )
+}
+
+
+// Live QPS: 60 one-second points polled from /api/stats with the
+// telemetry badge (WAITING/LIVE/STALE). Hidden tabs do not poll.
+function QpsCard({ fa }: { fa: boolean }) {
+  const [state, setState] = useState<QpsState>(initialQps)
+  const failures = useRef(0)
+  useEffect(() => {
+    let stop = false
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      if (document.visibilityState === 'hidden') {
+        timer = setTimeout(poll, 1000)
+        return
+      }
+      try {
+        const st = await request<Stats>('/api/stats')
+        if (stop) return
+        failures.current = 0
+        setState((s) => qpsSample(s, st.qps))
+      } catch {
+        if (stop) return
+        failures.current += 1
+        setState((s) => qpsFailure(s))
+      }
+      timer = setTimeout(poll, qpsPollDelay(failures.current))
+    }
+    void poll()
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void poll()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      stop = true
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [])
+  const max = Math.max(1, ...state.points.map((v) => v ?? 0))
+  const W = 600
+  const H = 120
+  const path = state.points
+    .map((v, i) => (v === null ? null : `${(i / (state.points.length - 1)) * W},${H - (v / max) * (H - 8) - 4}`))
+    .filter(Boolean)
+    .join(' ')
+  const last = [...state.points].reverse().find((v) => v !== null)
+  const color = state.telemetry === 'live' ? 'green' : state.telemetry === 'stale' ? 'red' : 'default'
+  return (
+    <Card
+      size="small"
+      title={fa ? 'نرخ کوئری (۶۰ ثانیه)' : 'Query rate (60s)'}
+      extra={
+        <Space>
+          <b dir="ltr">{last === undefined ? '—' : `${last} qps`}</b>
+          <Tag color={color}>{telemetryLabel(state.telemetry)}</Tag>
+        </Space>
+      }
+    >
+      <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 120, display: 'block' }} preserveAspectRatio="none" aria-label="QPS chart">
+        <polyline points={path} fill="none" stroke="var(--neon, #22d3ee)" strokeWidth="2" />
+      </svg>
+    </Card>
+  )
+}
+
+function RecentQueriesCard({ fa }: { fa: boolean }) {
+  const nav = useNavigate()
+  const { rows } = useQueryStream(false)
+  const recent = recentQueries(rows)
+  return (
+    <Card
+      size="small"
+      title={fa ? '۵ کوئری اخیر' : 'Last 5 queries'}
+      extra={
+        <Button type="link" size="small" onClick={() => nav('/logs')}>
+          {fa ? 'لاگ زنده' : 'Live log'}
+        </Button>
+      }
+    >
+      {recent.length === 0 ? (
+        <Empty description={fa ? 'هنوز کوئری‌ای نیامده است' : 'No queries yet'} />
+      ) : (
+        recent.map((r, i) => (
+          <div key={r.id ?? i} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, padding: '4px 0' }}>
+            <span dir="ltr" style={{ overflowWrap: 'anywhere' }}>{String(r.domain ?? '')}</span>
+            <Typography.Text type="secondary" dir="ltr">
+              {String(r.client_ip ?? '')} · {String(r.action ?? '')}
+              {r.latency_ms !== undefined ? ` · ${r.latency_ms}ms` : ''}
+            </Typography.Text>
+          </div>
+        ))
       )}
     </Card>
   )
@@ -92,6 +190,15 @@ export default function Overview() {
               )
             }
           />
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]}>
+        <Col xs={24} xl={12}>
+          <QpsCard fa={i18n.language === 'fa'} />
+        </Col>
+        <Col xs={24} xl={12}>
+          <RecentQueriesCard fa={i18n.language === 'fa'} />
         </Col>
       </Row>
 

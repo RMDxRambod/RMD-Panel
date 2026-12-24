@@ -42,9 +42,7 @@ func TestPublicSurfaceSurvivesTheAdminMove(t *testing.T) {
 
 	// Every dashboard asset: inside the namespace only.
 	for _, path := range []string{
-		"/js/app.js", "/js/i18n.js",
-		"/js/feather.min.js", "/js/chart.umd.min.js", "/css/style.css",
-		"/css/tailwind.purged.css",
+		"/login.html", "/guide-fa.html", "/swagger/swagger-ui.css",
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		w := httptest.NewRecorder()
@@ -83,11 +81,11 @@ func TestAdminPathFallbackIsStableAndValid(t *testing.T) {
 	}
 	h1 := ws.BuildHandler()
 	h2 := ws.BuildHandler()
-	req := httptest.NewRequest(http.MethodGet, "/"+first+"/dash/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/"+first+"/ui/", nil)
 	w := httptest.NewRecorder()
 	h2.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Errorf("GET /%s/dash/ on a second BuildHandler = %d, want 200", first, w.Code)
+		t.Errorf("GET /%s/ui/ on a second BuildHandler = %d, want 200", first, w.Code)
 	}
 	_ = h1
 }
@@ -156,9 +154,9 @@ func TestAdminPathRegeneration(t *testing.T) {
 		h.ServeHTTP(w, req)
 		return w
 	}
-	old404 := miss("/" + oldPath + "/dash/")
+	old404 := miss("/" + oldPath + "/ui/")
 	if old404.Code != http.StatusNotFound {
-		t.Errorf("GET /%s/dash/ after regeneration = %d, want 404", oldPath, old404.Code)
+		t.Errorf("GET /%s/ui/ after regeneration = %d, want 404", oldPath, old404.Code)
 	}
 	random404 := miss("/totally-unrelated")
 	if old404.Body.String() != random404.Body.String() {
@@ -166,8 +164,8 @@ func TestAdminPathRegeneration(t *testing.T) {
 	}
 
 	// The new namespace serves the dashboard without a restart.
-	if w := miss("/" + newPath + "/dash/"); w.Code != http.StatusOK {
-		t.Errorf("GET /%s/dash/ = %d, want 200", newPath, w.Code)
+	if w := miss("/" + newPath + "/ui/"); w.Code != http.StatusOK {
+		t.Errorf("GET /%s/ui/ = %d, want 200", newPath, w.Code)
 	}
 
 	// Every session died with the old path.

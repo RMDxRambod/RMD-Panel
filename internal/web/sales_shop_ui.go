@@ -13,17 +13,70 @@ import (
 
 func (rt *salesBotRuntime) showWallet(chatID int64, lang string, u *salesBotUser) {
 	u.clearSession()
+	rt.sendBanner(chatID, "wallet")
 	lines := []string{
-		shopText(lang, "👛 <b>کیف پول</b>", "👛 <b>Wallet</b>"), "",
-		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی", "Balance"),
-			sbFormatPrice(u.WalletBalance, lang)),
+		rt.introLine("wallet_intro") + shopText(lang, "👛 <b>کیف پول</b>", "👛 <b>Wallet</b>"), "",
+	}
+	// Account layout from the web panel: order/hide profile fields.
+	{
+		subs, orders, invited := 0, 0, 0
+		for _, sub := range rt.state.Subscriptions {
+			if sub.TelegramUserID == u.ID {
+				subs++
+			}
+		}
+		for _, o := range rt.state.Orders {
+			if o.TelegramUserID == u.ID {
+				orders++
+			}
+		}
+		for _, other := range rt.state.Users {
+			if other != nil && other.ReferrerID == u.ID {
+				invited++
+			}
+		}
+		fields := map[string]string{
+			"id":            fmt.Sprintf("🆔 <code>%d</code>", u.ID),
+			"referral_code": fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "کد دعوت", "Referral code"), sbEsc(u.RefCode)),
+			"username":      fmt.Sprintf("%s: %s", shopText(lang, "نام کاربری", "Username"), sbEsc(u.Username)),
+			"subs":          fmt.Sprintf("%s: <b>%d</b>", shopText(lang, "اشتراک‌ها", "Subscriptions"), subs),
+			"orders":        fmt.Sprintf("%s: <b>%d</b>", shopText(lang, "سفارش‌ها", "Orders"), orders),
+			"invited":       fmt.Sprintf("%s: <b>%d</b>", shopText(lang, "زیرمجموعه‌ها", "Invitees"), invited),
+			"balance":       fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی", "Balance"), sbFormatPrice(u.WalletBalance, lang)),
+		}
+		layout := rt.shop().ProfileLayout
+		order := layout.Order
+		if len(order) == 0 {
+			order = []string{"balance"}
+		}
+		hidden := map[string]bool{}
+		for _, h := range layout.Hidden {
+			hidden[h] = true
+		}
+		for _, k := range order {
+			if hidden[k] || k == "transactions" {
+				continue
+			}
+			if line, ok := fields[k]; ok && !strings.HasSuffix(line, "<code></code>") {
+				lines = append(lines, line)
+			}
+		}
+		if len(lines) == 2 {
+			lines = append(lines, fields["balance"])
+		}
 	}
 	if !rt.walletEnabled() {
 		lines = append(lines, "", shopText(lang,
 			"شارژ و پرداخت با کیف پول در حال حاضر غیرفعال است.",
 			"Wallet top-up and payment are currently disabled."))
 	}
-	if txns := rt.walletTxnsFor(u.ID, 5); len(txns) > 0 {
+	txnsHidden := false
+	for _, h := range rt.shop().ProfileLayout.Hidden {
+		if h == "transactions" {
+			txnsHidden = true
+		}
+	}
+	if txns := rt.walletTxnsFor(u.ID, 5); len(txns) > 0 && !txnsHidden {
 		lines = append(lines, "", shopText(lang, "<b>آخرین تراکنش‌ها:</b>", "<b>Recent transactions:</b>"))
 		for _, txn := range txns {
 			sign := "+"
@@ -67,11 +120,12 @@ func abs64(v int64) int64 {
 
 func (rt *salesBotRuntime) showReferral(chatID int64, lang string, u *salesBotUser) {
 	u.clearSession()
+	rt.sendBanner(chatID, "referral")
 	invited, earned := rt.referralStats(u.ID)
 	percent := rt.shop().ReferralPercent
 	link := rt.referralLink(u)
 	lines := []string{
-		shopText(lang, "👥 <b>زیرمجموعه‌گیری</b>", "👥 <b>Invite friends</b>"), "",
+		rt.introLine("referral_intro") + shopText(lang, "👥 <b>زیرمجموعه‌گیری</b>", "👥 <b>Invite friends</b>"), "",
 	}
 	if percent > 0 {
 		lines = append(lines, fmt.Sprintf(shopText(lang,
@@ -184,7 +238,7 @@ func (rt *salesBotRuntime) showPayChoice(chatID int64, lang string, u *salesBotU
 		} else if len(rt.enabledGateways()) > 0 {
 			lines = append(lines, shopText(lang, shopNoDomainFA, shopNoDomainEN))
 		}
-		if sbValidCard(rt.cfg.CardNumber) {
+		if sbValidCard(rt.cfg.CardNumber) && rt.cardEnabled() {
 			if split {
 				rows = append(rows, []map[string]any{
 					kbButton(fmt.Sprintf(shopText(lang,
@@ -263,7 +317,11 @@ func (rt *salesBotRuntime) showTopupAmounts(chatID int64, lang string, u *salesB
 		return
 	}
 	rows := [][]map[string]any{}
-	for _, amount := range []int64{50000, 100000, 200000, 500000} {
+	amounts := rt.shop().ChargeAmounts
+	if len(amounts) == 0 {
+		amounts = []int64{50000, 100000, 200000, 500000}
+	}
+	for _, amount := range amounts {
 		rows = append(rows, []map[string]any{
 			kbButton(sbFormatPrice(amount, lang), "topup:amount:"+strconv.FormatInt(amount, 10)),
 		})
@@ -523,8 +581,36 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 		}
 	case data == "ticket:new":
 		answer()
+		if !rt.featureOn("tickets") {
+			rt.showSupport(chatID, lang, u)
+			return true
+		}
+		if depts := rt.shop().TicketDepartments; len(depts) > 0 {
+			rows := [][]map[string]any{}
+			for i, d := range depts {
+				rows = append(rows, []map[string]any{kbButton("🎫 "+d, "ticket:dept:"+strconv.Itoa(i))})
+			}
+			rows = append(rows, sbMainRow(lang))
+			rt.presentHTML(chatID, shopText(lang, "🎫 دپارتمان تیکت را انتخاب کنید:", "🎫 Pick a ticket department:"),
+				inlineKeyboard(rows...))
+			return true
+		}
 		u.SessionState = "awaiting_ticket"
 		u.Session = salesBotSession{}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, shopText(lang,
+			"🎫 <b>تیکت جدید</b>\nمشکل یا سؤال‌تان را در یک پیام بنویسید؛ پاسخ همین‌جا می‌آید.",
+			"🎫 <b>New ticket</b>\nWrite your issue in one message; the reply arrives here."),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+	case strings.HasPrefix(data, "ticket:dept:"):
+		answer()
+		idx, _ := strconv.Atoi(strings.TrimPrefix(data, "ticket:dept:"))
+		dept := ""
+		if idx >= 0 && idx < len(rt.shop().TicketDepartments) {
+			dept = rt.shop().TicketDepartments[idx]
+		}
+		u.SessionState = "awaiting_ticket"
+		u.Session = salesBotSession{AdminTarget: dept}
 		rt.touchSession(u)
 		rt.presentHTML(chatID, shopText(lang,
 			"🎫 <b>تیکت جدید</b>\nمشکل یا سؤال‌تان را در یک پیام بنویسید؛ پاسخ همین‌جا می‌آید.",
@@ -611,7 +697,8 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 				sbMainRow(lang)))
 	case "awaiting_topup_amount":
 		amount, ok := sbParseAmount(text)
-		if !ok || amount < shopTopupMin || amount > shopTopupMax {
+		lo, hi := rt.topupLimits()
+		if !ok || amount < lo || amount > hi {
 			rt.presentHTML(chatID, "⚠️ "+checkoutErrText(lang, "amount_invalid"),
 				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
 			return
@@ -672,12 +759,13 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 				recent++
 			}
 		}
+		dept := u.Session.AdminTarget
 		u.clearSession()
 		if recent >= 5 {
 			rt.presentHTML(chatID, sbTr(lang, "duplicate_order"), inlineKeyboard(sbMainRow(lang)))
 			return
 		}
-		t := rt.createTicket(u, sbTruncateRunes(body, 2000))
+		t := rt.createTicketDept(u, sbTruncateRunes(body, 2000), dept)
 		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
 			"🎫 تیکت #%d ثبت شد؛ پاسخ همین‌جا می‌آید.", "🎫 Ticket #%d created; the reply arrives here."), t.ID),
 			inlineKeyboard(

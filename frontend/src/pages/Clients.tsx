@@ -144,6 +144,11 @@ function DetailsModal({ c, onClose }: { c: ClientRow | null; onClose: () => void
           <Descriptions.Item label="ID">
             <Typography.Text code dir="ltr">{c.id}</Typography.Text>
           </Descriptions.Item>
+          {c.token ? (
+            <Descriptions.Item label="Slug">
+              <Typography.Text code copyable dir="ltr" style={{ fontSize: 12 }}>{c.token}</Typography.Text>
+            </Descriptions.Item>
+          ) : null}
           <Descriptions.Item label={t('clients.colProfile')}>{profileLabel(c.profile_plan, i18n.language === 'fa')}</Descriptions.Item>
           <Descriptions.Item label={t('clients.colIp')}>
             {(c.allowed_ips ?? []).length ? <span dir="ltr">{(c.allowed_ips ?? []).join(', ')}</span> : t('clients.noIp')}
@@ -194,6 +199,12 @@ function ClientCard({ c, a }: { c: ClientRow; a: Actions }) {
         ) : (
           <> · {t('clients.noIp')}</>
         )}
+        {c.token ? (
+          <>
+            {' · '}
+            <span dir="ltr">{c.token.slice(0, 10)}…</span>
+          </>
+        ) : null}
       </Typography.Text>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, marginTop: 10 }}>
         <div>
@@ -257,6 +268,7 @@ export default function Clients() {
   const [ipFor, setIpFor] = useState<ClientRow | null>(null)
   const [detailsFor, setDetailsFor] = useState<ClientRow | null>(null)
   const [created, setCreated] = useState<ClientRow | null>(null)
+  const [secretShown, setSecretShown] = useState(false)
   const [params, setParams] = useSearchParams()
   useEffect(() => {
     if (params.get('new') === '1') {
@@ -300,7 +312,7 @@ export default function Clients() {
     return all.filter(
       (c) =>
         (statusFilter === 'all' || statusOf(c) === statusFilter) &&
-        (!q || c.name.toLowerCase().includes(q) || c.id.includes(q) || (c.allowed_ips ?? []).some((ip) => ip.includes(q))),
+        (!q || c.name.toLowerCase().includes(q) || c.id.includes(q) || (c.token ?? '').toLowerCase().includes(q) || (c.allowed_ips ?? []).some((ip) => ip.includes(q))),
     )
   }, [all, search, statusFilter])
 
@@ -408,6 +420,7 @@ export default function Clients() {
                     <div>
                       <Typography.Text type="secondary" style={{ fontSize: 12 }} dir="ltr">
                         {c.id}
+                        {c.token ? ` · ${c.token.slice(0, 10)}…` : ''}
                       </Typography.Text>
                     </div>
                   </div>
@@ -448,7 +461,23 @@ export default function Clients() {
               <Typography.Text>{t('clients.createdBody')}</Typography.Text>
               <Typography.Text strong>{created.name} · {created.id}</Typography.Text>
               <Typography.Text type="secondary">{t('clients.fSecret')}</Typography.Text>
-              <Typography.Text code copyable dir="ltr">{created.register_secret}</Typography.Text>
+              <Space wrap>
+                <Typography.Text code dir="ltr">
+                  {secretShown ? created.register_secret : '••••••••••••'}
+                </Typography.Text>
+                <Button size="small" onClick={() => setSecretShown((v) => !v)}>
+                  {secretShown ? t('clients.hide') : t('clients.show')}
+                </Button>
+                <Button size="small" icon={<CopyOutlined />} onClick={() => actions.copy(created.register_secret)}>
+                  {t('clients.copy')}
+                </Button>
+              </Space>
+              {created.token ? (
+                <>
+                  <Typography.Text type="secondary">Slug</Typography.Text>
+                  <Typography.Text code copyable dir="ltr">{created.token}</Typography.Text>
+                </>
+              ) : null}
               <Space wrap>
                 <Button icon={<LinkOutlined />} onClick={() => actions.copy(l.portal)}>{t('clients.copyPortal')}</Button>
                 <Button icon={<SendOutlined />} onClick={() => actions.copy(l.card(created, t('clients.lifetime')), t('clients.cardCopied'))}>{t('clients.copyCard')}</Button>

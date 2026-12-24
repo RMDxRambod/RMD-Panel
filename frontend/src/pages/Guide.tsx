@@ -43,7 +43,7 @@ function ValueRow({ label, value, missing }: { label: string; value: string; mis
 }
 
 export default function Guide() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { data: cfg, error, refetch } = useConfig()
 
   if (error && !cfg) return <Alert type="error" showIcon title={errText(error, t('shared.failed'))} action={<a onClick={() => void refetch()}>{t('common.retry')}</a>} />
@@ -98,8 +98,8 @@ export default function Guide() {
 
       <Typography.Text type="secondary">
         {t('guide.moreHelp')}{' '}
-        <a href={`${ADMIN_BASE}/dash/guide`} target="_blank" rel="noopener noreferrer">
-          {t('common.openLegacy')}
+        <a href={`${ADMIN_BASE}/guide-fa.html`} target="_blank" rel="noopener noreferrer">
+          {i18n.language === 'fa' ? 'راهنمای فارسی کامل' : 'Full Persian guide'}
         </a>
       </Typography.Text>
     </Space>

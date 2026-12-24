@@ -71,7 +71,7 @@ INSTALL (3 STEPS)
 
    Then open:
 
-     https://panel.example.com:<panel-port>/<admin-path>/dash/login
+     https://panel.example.com:<panel-port>/<admin-path>/login
 
    The installer health-checks the dashboard, a stylesheet and a script
    over TRUSTED HTTPS before it prints success. If certificate issuance

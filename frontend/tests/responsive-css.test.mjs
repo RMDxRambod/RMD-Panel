@@ -77,7 +77,9 @@ test('sidebar unified with host: headings, settings accordion, bot panel last, V
   assert.deepEqual(tabs, ['general', 'bot', 'backup', 'appearance', 'update', 'advanced'])
   assert.match(settings, /const TABS = \['general', 'bot', 'backup', 'appearance', 'update', 'advanced'\]/)
   // Bot web panel is the last sidebar item and a real route, not a redirect.
-  assert.ok(layout.indexOf("key: '/sales'") > layout.indexOf("key: 'settings'"))
+  assert.ok(layout.indexOf("key: 'themes'") > layout.indexOf("key: 'settings'"))
+  assert.ok(layout.indexOf("key: 'sales'") > layout.indexOf("key: 'themes'"))
+  assert.match(app, /path="themes" element=\{<Themes \/>\}/)
   assert.match(app, /path="sales" element=\{<BotWebPanel \/>\}/)
   // Brand mark + Version footer in sider and drawer.
   assert.match(layout, /\/brand\/rmd-panel-mark\.svg/)

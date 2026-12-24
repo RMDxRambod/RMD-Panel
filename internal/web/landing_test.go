@@ -147,18 +147,18 @@ func TestAdminNamespaceServesDashboardUnderGeneratedPath(t *testing.T) {
 	if w.Code != http.StatusFound {
 		t.Errorf("GET /%s = %d, want 302", ap, w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "/"+ap+"/dash/" {
-		t.Errorf("GET /%s Location = %q, want /%s/dash/", ap, loc, ap)
+	if loc := w.Header().Get("Location"); loc != "/"+ap+"/ui/" {
+		t.Errorf("GET /%s Location = %q, want /%s/ui/", ap, loc, ap)
 	}
 
 	// The dashboard document, every clean route under the mount, and the assets.
 	for _, path := range []string{
-		"/" + ap + "/dash/",
-		"/" + ap + "/dash/home",
-		"/" + ap + "/dash/clients",
-		"/" + ap + "/dash/settings",
-		"/" + ap + "/js/app.js",
-		"/" + ap + "/css/style.css",
+		"/" + ap + "/ui/",
+		"/" + ap + "/ui/overview",
+		"/" + ap + "/ui/clients",
+		"/" + ap + "/ui/settings",
+		"/" + ap + "/guide-fa.html",
+		"/" + ap + "/login",
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		w := httptest.NewRecorder()
@@ -167,10 +167,9 @@ func TestAdminNamespaceServesDashboardUnderGeneratedPath(t *testing.T) {
 			t.Errorf("GET %s = %d, want 200", path, w.Code)
 			continue
 		}
-		if strings.HasSuffix(path, "/dash/") || strings.HasSuffix(path, "home") ||
-			strings.HasSuffix(path, "clients") || strings.HasSuffix(path, "settings") {
-			if !strings.Contains(w.Body.String(), `id="tab-dashboard"`) {
-				t.Errorf("GET %s returned 200 but not the dashboard document", path)
+		if strings.Contains(path, "/ui/") {
+			if !strings.Contains(w.Body.String(), `id="root"`) {
+				t.Errorf("GET %s returned 200 but not the React panel document", path)
 			}
 		}
 	}

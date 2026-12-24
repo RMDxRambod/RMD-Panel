@@ -12,7 +12,7 @@ import (
 // Panel branding the customer controls: neon accent, slogan under the
 // RMD PANEL brand, and the panel language. Stored in the encrypted
 // settings bucket; applied immediately by every surface (login, React
-// dashboard, classic dashboard, subscriber portal).
+// dashboard, subscriber portal).
 //
 // Neon precedence: the operator's saved choice first, then the product
 // turquoise. Language defaults to Persian everywhere (the same default

@@ -16,11 +16,25 @@ export interface UpstreamStat {
 // Subset of GET /api/stats that the Overview uses.
 export interface Stats {
   qps: number
+  cache_hits: number
+  cache_misses: number
+  cache_hit_rate: number
+  active_proxy_conns: number
+  total_proxy_conns: number
+  total_relays: number
+  alloc_memory_mb: number
+  sys_memory_mb: number
+  cpu_usage: number
+  cpu_usage_percent: number
+  total_bytes_transferred: number
+  stale_served: number
+  refresh_started: number
+  refresh_failed: number
+  refresh_dropped: number
   total_queries: number
   cache_entries: number
   cache_hit_ratio: number
   active_relays: number
-  total_relays: number
   bytes_sent: number
   bytes_recv: number
   speed_in_kbps: number
@@ -91,6 +105,7 @@ export interface ServerConfig {
 }
 
 export interface PanelConfig {
+  access?: { doh_tokens?: string[] }
   version?: Version
   server?: ServerConfig
   tls?: TlsConfig
@@ -144,6 +159,9 @@ export interface Me {
   username: string
   role: 'admin' | 'operator' | 'viewer'
   primary: boolean
+  password_weak?: boolean
+  is_default_password?: boolean
+  totp_enabled?: boolean
 }
 
 export interface PanelAdmin {

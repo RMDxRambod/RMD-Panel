@@ -438,6 +438,7 @@ type salesBotSession struct {
 	// wallet share quoted on that card screen. The share is only
 	// debited when the order is created from the receipt, and only
 	// if the balance still yields exactly that share.
+	UserID      int64  `json:"user_id,omitempty"`
 	PayMethod   string `json:"pay_method,omitempty"`
 	WalletShare int64  `json:"wallet_share,omitempty"`
 }
@@ -570,6 +571,7 @@ type salesBotState struct {
 	Tickets      map[string]*salesTicket `json:"tickets,omitempty"`
 	NextTicketID int64                   `json:"next_ticket_id,omitempty"`
 	Shop         salesShopConfig         `json:"shop,omitempty"`
+	RecentErrors []string                `json:"recent_errors,omitempty"`
 }
 
 func (ws *WebServer) loadSalesBotState() *salesBotState {
@@ -710,6 +712,10 @@ type salesBotRuntime struct {
 	// callbacks); the shop layer deletes admin messages that carry
 	// gateway secrets once they are stored.
 	lastMsgID int64
+	// panelAdmin marks a web-panel action: order decisions reuse the
+	// bot admin path but are attributed to the panel, not Telegram.
+	panelAdmin    bool
+	autoApproving bool
 }
 
 func (ws *WebServer) newSalesBotRuntime(ctx context.Context, bot salesBotSettings) *salesBotRuntime {
@@ -920,8 +926,34 @@ func (rt *salesBotRuntime) destinationChatID(kind string) int64 {
 }
 
 func (rt *salesBotRuntime) isAdmin(userID int64) bool {
-	return userID != 0 && (userID == rt.managerChatID() ||
-		userID == rt.destinationChatID("orders"))
+	if rt.panelAdmin {
+		return true
+	}
+	if userID == 0 {
+		return false
+	}
+	if userID == rt.managerChatID() || userID == rt.destinationChatID("orders") {
+		return true
+	}
+	for _, id := range rt.shop().ExtraAdmins {
+		if id == userID {
+			return true
+		}
+	}
+	return false
+}
+
+// isMainAdmin: backup and admin management stay with the connected
+// manager even when extra admins are configured.
+func (rt *salesBotRuntime) isMainAdmin(userID int64) bool {
+	return rt.panelAdmin || (userID != 0 && userID == rt.managerChatID())
+}
+
+func (rt *salesBotRuntime) decidedBy(adminID int64) string {
+	if rt.panelAdmin {
+		return "panel"
+	}
+	return fmt.Sprintf("telegram:%d", adminID)
 }
 
 // alertTargets are the numeric chats that receive order/support
@@ -929,7 +961,7 @@ func (rt *salesBotRuntime) isAdmin(userID int64) bool {
 // both the manager unless an advanced override points elsewhere.
 func (rt *salesBotRuntime) alertTargets() []int64 {
 	var out []int64
-	for _, id := range []int64{rt.destinationChatID("orders"), rt.destinationChatID("alert")} {
+	for _, id := range append([]int64{rt.destinationChatID("orders"), rt.destinationChatID("alert")}, rt.shop().ExtraAdmins...) {
 		if id == 0 {
 			continue
 		}
@@ -1108,6 +1140,9 @@ func (rt *salesBotRuntime) langOf(userID int64) string {
 }
 
 func (rt *salesBotRuntime) rulesAccepted(u *salesBotUser) bool {
+	if !rt.featureOn("rules") {
+		return true
+	}
 	return u.RulesAcceptedAt > 0 && u.RulesVersion == rt.rulesVersion()
 }
 
@@ -1141,47 +1176,200 @@ func (rt *salesBotRuntime) showRules(chatID int64, lang string) {
 // subscriptions, free trial (when enabled), support, language.
 // Renewal/orders/link live inside "My subscriptions"; rules stay on
 // /rules. Admins get one extra row.
-func (rt *salesBotRuntime) mainMenuKeyboard(lang string, userID int64) map[string]any {
+// menuItemButton builds one main-menu entry; ok=false hides it.
+// Keys are the web panel's keyboard-layout items.
+func (rt *salesBotRuntime) menuItemButton(key, lang string, userID int64) (map[string]any, bool) {
 	other := "fa"
 	if lang == "fa" {
 		other = "en"
 	}
-	rows := [][]map[string]any{}
-	// sell_mode=panel: no DNS buy/subs/trial entries; sell_mode=dns:
-	// no panel entry. Reseller bots only ever sell DNS.
-	if rt.ws.dnsSellEnabled() {
-		rows = append(rows, []map[string]any{kbButton(sbTr(lang, "menu_buy"), "menu:buy")})
-		if rt.cfg.TrialEnabled {
-			rows = append(rows, []map[string]any{
-				kbButton(sbTr(lang, "menu_subs"), "menu:subs"),
-				kbButton(sbTr(lang, "menu_trial"), "menu:trial"),
-			})
-		} else {
-			rows = append(rows, []map[string]any{kbButton(sbTr(lang, "menu_subs"), "menu:subs")})
+	var btn map[string]any
+	switch key {
+	case "buy":
+		if !rt.ws.dnsSellEnabled() {
+			return nil, false
+		}
+		btn = kbButton(sbTr(lang, "menu_buy"), "menu:buy")
+	case "mysubs":
+		if !rt.ws.dnsSellEnabled() {
+			return nil, false
+		}
+		btn = kbButton(sbTr(lang, "menu_subs"), "menu:subs")
+	case "trial":
+		if !rt.ws.dnsSellEnabled() || !rt.cfg.TrialEnabled || !rt.featureOn("trial") {
+			return nil, false
+		}
+		btn = kbButton(sbTr(lang, "menu_trial"), "menu:trial")
+	case "panel":
+		if !rt.ws.panelSellEnabled() {
+			return nil, false
+		}
+		btn = kbButton(shopText(lang, "🖥 پنل من / خرید پنل", "🖥 My panel / Buy panel"), "menu:panel")
+	case "wallet":
+		if !rt.featureOn("wallet") {
+			return nil, false
+		}
+		btn = kbButton(sbTr(lang, "menu_wallet"), "menu:wallet")
+	case "referral":
+		if !rt.featureOn("referral") {
+			return nil, false
+		}
+		btn = kbButton(sbTr(lang, "menu_referral"), "menu:referral")
+	case "miniapp":
+		appURL := rt.miniAppURL()
+		if appURL == "" || !rt.featureOn("miniapp") || !shopBool(rt.shop().MiniAppOn, true) {
+			return nil, false
+		}
+		label := strings.TrimSpace(rt.shop().MiniAppText)
+		if label == "" {
+			label = sbTr(lang, "menu_miniapp")
+		}
+		btn = map[string]any{"text": label, "web_app": map[string]any{"url": appURL}}
+	case "support":
+		if !rt.featureOn("support") {
+			return nil, false
+		}
+		btn = kbButton(sbTr(lang, "menu_support"), "menu:support")
+	case "faq":
+		btn = kbButton(sbTr(lang, "menu_faq"), "menu:faq")
+	case "education":
+		btn = kbButton(shopText(lang, "📚 آموزش و راهنما", "📚 Guides"), "menu:education")
+	case "trust":
+		shop := rt.shop()
+		if !shop.TrustEnabled || !shopBool(shop.TrustShowButton, true) {
+			return nil, false
+		}
+		link := strings.TrimSpace(shop.TrustLink)
+		if link == "" && shop.TrustChat != "" {
+			link = "https://t.me/" + strings.TrimPrefix(strings.TrimSpace(shop.TrustChat), "@")
+		}
+		if link == "" {
+			return nil, false
+		}
+		title := shop.TrustTitle
+		if title == "" {
+			title = shopText(lang, "✅ کانال اعتماد", "✅ Trust channel")
+		}
+		btn = kbURLButton(title, link)
+	case "donate":
+		link := strings.TrimSpace(rt.shop().DonateURL)
+		if link == "" {
+			return nil, false
+		}
+		btn = kbURLButton(shopText(lang, "❤️ حمایت مالی", "❤️ Donate"), link)
+	case "language":
+		btn = kbButton(sbTr(lang, "menu_lang"), "lang:"+other)
+	case "admin":
+		if !rt.isAdmin(userID) {
+			return nil, false
+		}
+		btn = kbButton(sbTr(lang, "menu_admin"), "menu:admin")
+	default:
+		return nil, false
+	}
+	// Button colour: per-item style wins over the global style.
+	style := rt.shop().ButtonStyles[key]
+	if style == "" {
+		style = rt.shop().ButtonStyle
+	}
+	switch style {
+	case "primary", "success", "danger":
+		btn["style"] = style
+	}
+	return btn, true
+}
+
+var defaultMenuOrder = []string{"buy", "mysubs", "trial", "panel", "wallet", "referral", "miniapp", "support", "faq", "language", "admin"}
+
+func (rt *salesBotRuntime) mainMenuKeyboard(lang string, userID int64) map[string]any {
+	layout := rt.shop().MenuLayout
+	if len(layout.Order) == 0 {
+		// No custom layout: the historical pairing, with feature
+		// switches and custom buttons applied.
+		rows := [][]map[string]any{}
+		add := func(keys ...string) {
+			var row []map[string]any
+			for _, k := range keys {
+				if b, ok := rt.menuItemButton(k, lang, userID); ok {
+					row = append(row, b)
+				}
+			}
+			if len(row) > 0 {
+				rows = append(rows, row)
+			}
+		}
+		add("buy")
+		add("mysubs", "trial")
+		add("panel")
+		add("wallet", "referral")
+		add("miniapp")
+		// Education/trust only join the default menu when the
+		// operator configured them.
+		if len(rt.shop().Education) > 0 {
+			add("education")
+		}
+		add("trust", "donate")
+		add("support", "faq")
+		add("language")
+		for i, cb := range rt.shop().CustomButtons {
+			if !cb.Enabled {
+				continue
+			}
+			if cb.URL != "" {
+				rows = append(rows, []map[string]any{kbURLButton(cb.Label, cb.URL)})
+			} else {
+				rows = append(rows, []map[string]any{kbButton(cb.Label, "custom:"+strconv.Itoa(i))})
+			}
+		}
+		add("admin")
+		return inlineKeyboard(rows...)
+	}
+	hidden := map[string]bool{}
+	for _, h := range layout.Hidden {
+		hidden[h] = true
+	}
+	cols := layout.Columns
+	if cols < 1 || cols > 3 {
+		cols = 2
+	}
+	var flat []map[string]any
+	seen := map[string]bool{}
+	for _, key := range layout.Order {
+		seen[key] = true
+		if hidden[key] {
+			continue
+		}
+		if b, ok := rt.menuItemButton(key, lang, userID); ok {
+			flat = append(flat, b)
 		}
 	}
-	if rt.ws.panelSellEnabled() {
-		rows = append(rows, []map[string]any{
-			kbButton(shopText(lang, "🖥 پنل من / خرید پنل", "🖥 My panel / Buy panel"), "menu:panel"),
-		})
+	// Items the layout never mentioned (newer features) append at
+	// the end instead of vanishing.
+	for _, key := range defaultMenuOrder {
+		if seen[key] || hidden[key] {
+			continue
+		}
+		if b, ok := rt.menuItemButton(key, lang, userID); ok {
+			flat = append(flat, b)
+		}
 	}
-	rows = append(rows, []map[string]any{
-		kbButton(sbTr(lang, "menu_wallet"), "menu:wallet"),
-		kbButton(sbTr(lang, "menu_referral"), "menu:referral"),
-	})
-	if appURL := rt.miniAppURL(); appURL != "" {
-		rows = append(rows, []map[string]any{
-			{"text": sbTr(lang, "menu_miniapp"), "web_app": map[string]any{"url": appURL}},
-		})
+	for i, cb := range rt.shop().CustomButtons {
+		if !cb.Enabled {
+			continue
+		}
+		if cb.URL != "" {
+			flat = append(flat, kbURLButton(cb.Label, cb.URL))
+		} else {
+			flat = append(flat, kbButton(cb.Label, "custom:"+strconv.Itoa(i)))
+		}
 	}
-	rows = append(rows, []map[string]any{
-		kbButton(sbTr(lang, "menu_support"), "menu:support"),
-		kbButton(sbTr(lang, "menu_faq"), "menu:faq"),
-	}, []map[string]any{
-		kbButton(sbTr(lang, "menu_lang"), "lang:"+other),
-	})
-	if rt.isAdmin(userID) {
-		rows = append(rows, []map[string]any{kbButton(sbTr(lang, "menu_admin"), "menu:admin")})
+	rows := [][]map[string]any{}
+	for i := 0; i < len(flat); i += cols {
+		end := i + cols
+		if end > len(flat) {
+			end = len(flat)
+		}
+		rows = append(rows, flat[i:end])
 	}
 	return inlineKeyboard(rows...)
 }
@@ -1200,6 +1388,9 @@ func (rt *salesBotRuntime) showMenu(chatID int64, lang string, userID int64, int
 	if intro != "" {
 		text = rt.brandLine() + intro + "\n\n" + welcome
 	}
+	if rt.editMsgID == 0 {
+		rt.sendBanner(chatID, "start")
+	}
 	rt.presentHTML(chatID, text, rt.mainMenuKeyboard(lang, userID))
 }
 
@@ -1207,6 +1398,13 @@ func (rt *salesBotRuntime) showMenu(chatID int64, lang string, userID int64, int
 // sellable profile (icon, short use, starting price), glass select
 // buttons, back/cancel. Only allowed, enabled profiles appear.
 func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
+	if rt.salesPaused(false) && !rt.isAdmin(chatID) {
+		rt.showPaused(chatID, lang)
+		return
+	}
+	if mode == "buy" && !rt.joinGateOK(chatID, lang, chatID) {
+		return
+	}
 	profiles := rt.planProfiles()
 	if len(profiles) == 0 {
 		rt.presentHTML(chatID, sbTr(lang, "no_plans"), inlineKeyboard(sbMainRow(lang)))
@@ -1218,7 +1416,11 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 		prefix = "rprofile:"
 		titleKey = "renew_profile_pick"
 	}
-	lines := []string{sbTr(lang, titleKey), ""}
+	introKey := "buy_intro"
+	if mode == "renewal" {
+		introKey = "renew_intro"
+	}
+	lines := []string{rt.introLine(introKey) + sbTr(lang, titleKey), ""}
 	rows := make([][]map[string]any, 0, len(profiles)+1)
 	for _, profile := range profiles {
 		plans := rt.plansForProfile(profile)
@@ -1348,8 +1550,16 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 	}
 	chatID, userID := msg.Chat.ID, msg.From.ID
 	rt.lastMsgID = msg.MessageID
+	isNew := rt.state.Users[strconv.FormatInt(userID, 10)] == nil
 	u := rt.user(msg.From)
+	if isNew {
+		rt.notifyNewUser(u)
+	}
 	lang := u.Lang
+	if rt.antispamBlocked(userID) {
+		return
+	}
+	rt.react(chatID, msg.MessageID, "message")
 	text := strings.TrimSpace(msg.Text)
 	command := sbCommand(text)
 	private := msg.Chat.Type == "" || msg.Chat.Type == "private"
@@ -1705,6 +1915,7 @@ func sbRandomHex(n int) string {
 }
 
 func (rt *salesBotRuntime) snapshotSession(u *salesBotUser, plan service.SalesPlan) {
+	u.Session.UserID = u.ID
 	u.Session.SnapPrice = plan.Price
 	u.Session.SnapDays = plan.Days
 	u.Session.SnapQuotaGB = plan.TrafficGB
@@ -1783,7 +1994,22 @@ func (rt *salesBotRuntime) showPayment(chatID int64, lang string, u *salesBotUse
 			shopText(lang, "تخفیف", "Discount"), sbFormatPrice(plan.Price-due, lang)))
 	}
 	rows := [][]map[string]any{}
-	if card := strings.TrimSpace(rt.cfg.CardNumber); card != "" {
+	card := strings.TrimSpace(rt.cfg.CardNumber)
+	if rt.shop().CardShowAfterFirst && card != "" {
+		paidBefore := false
+		for _, o := range rt.state.Orders {
+			if o.TelegramUserID == u.ID && o.Status == "approved" {
+				paidBefore = true
+			}
+		}
+		if !paidBefore {
+			lines = append(lines, "", shopText(lang,
+				"شماره کارت بعد از اولین پرداخت موفق نشان داده می‌شود؛ برای پرداخت اول به پشتیبانی پیام بدهید.",
+				"The card number is shown after your first successful payment; message support for the first payment."))
+			card = ""
+		}
+	}
+	if card != "" {
 		lines = append(lines, "",
 			sbTr(lang, "card_number")+":",
 			"<code>"+sbEsc(card)+"</code>")
@@ -1808,6 +2034,10 @@ func (rt *salesBotRuntime) showReceiptPrompt(chatID int64, lang string) {
 }
 
 func (rt *salesBotRuntime) showSupport(chatID int64, lang string, u *salesBotUser) {
+	if !rt.featureOn("support") && !rt.isAdmin(u.ID) {
+		rt.presentHTML(chatID, sbEsc(rt.supportText(lang)), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
 	u.SessionState = "awaiting_support"
 	u.Session = salesBotSession{}
 	rt.touchSession(u)
@@ -1859,7 +2089,14 @@ func (rt *salesBotRuntime) trialTerms() (string, int, float64) {
 }
 
 func (rt *salesBotRuntime) showTrial(chatID int64, lang string, u *salesBotUser) {
-	if !rt.cfg.TrialEnabled {
+	if rt.salesPaused(false) && !rt.isAdmin(u.ID) {
+		rt.showPaused(chatID, lang)
+		return
+	}
+	if !rt.joinGateOK(chatID, lang, u.ID) {
+		return
+	}
+	if !rt.cfg.TrialEnabled || !rt.featureOn("trial") {
 		rt.presentHTML(chatID, sbTr(lang, "trial_disabled"), inlineKeyboard(sbMainRow(lang)))
 		return
 	}
@@ -1868,7 +2105,7 @@ func (rt *salesBotRuntime) showTrial(chatID int64, lang string, u *salesBotUser)
 	rt.touchSession(u)
 	profile, days, quota := rt.trialTerms()
 	u.Session.TrialProfile, u.Session.TrialDays, u.Session.TrialQuotaGB = profile, days, quota
-	text := sbTr(lang, "trial_title") + "\n" + fmt.Sprintf(sbTr(lang, "trial_info"),
+	text := rt.introLine("trial_intro") + sbTr(lang, "trial_title") + "\n" + fmt.Sprintf(sbTr(lang, "trial_info"),
 		sbProfileIcon(profile)+" "+sbEsc(sbProfileLabel(profile, lang)), days, sbQuotaText(quota, lang))
 	rt.presentHTML(chatID, text, inlineKeyboard(
 		[]map[string]any{kbButton(sbTr(lang, "trial_start"), "trial:start:"+u.Session.TrialNonce)},
@@ -2017,6 +2254,7 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 }
 
 func (rt *salesBotRuntime) showOrders(chatID int64, lang string, userID int64) {
+	rt.sendBanner(chatID, "orders")
 	orders := rt.ownOrders(userID)
 	if len(orders) == 0 {
 		rt.presentHTML(chatID, sbTr(lang, "no_orders"), inlineKeyboard(
@@ -2028,7 +2266,7 @@ func (rt *salesBotRuntime) showOrders(chatID int64, lang string, userID int64) {
 	if len(orders) > 5 {
 		orders = orders[:5]
 	}
-	lines := []string{sbTr(lang, "your_orders"), ""}
+	lines := []string{rt.introLine("orders_intro") + sbTr(lang, "your_orders"), ""}
 	rows := [][]map[string]any{}
 	for _, o := range orders {
 		if o.Kind == "topup" {
@@ -2150,6 +2388,7 @@ func (rt *salesBotRuntime) subscriptionCard(lang string, sub *salesBotSubscripti
 }
 
 func (rt *salesBotRuntime) showSubscriptions(chatID int64, lang string, userID int64) {
+	rt.sendBanner(chatID, "mysubs")
 	subs := rt.ownSubscriptions(userID)
 	footer := [][]map[string]any{
 		{kbButton(sbTr(lang, "menu_link"), "menu:link"),
@@ -2165,7 +2404,7 @@ func (rt *salesBotRuntime) showSubscriptions(chatID int64, lang string, userID i
 		rt.presentHTML(chatID, sbTr(lang, "no_subs"), inlineKeyboard(append(rows, footer...)...))
 		return
 	}
-	parts := []string{sbTr(lang, "your_subs"), ""}
+	parts := []string{rt.introLine("mysubs_intro") + sbTr(lang, "your_subs"), ""}
 	rows := [][]map[string]any{}
 	for _, sub := range subs {
 		client := rt.clientFor(sub)
@@ -2271,16 +2510,36 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		rt.showMenu(chatID, lang, userID, "")
 	case data == "menu:rules":
 		rt.answerCallback(cb.ID, "")
+		rt.sendBanner(chatID, "rules")
 		rt.showRules(chatID, lang)
 	case data == "menu:buy":
 		rt.answerCallback(cb.ID, "")
+		rt.sendBanner(chatID, "buy")
 		rt.showProfiles(chatID, lang, "buy")
 	case data == "menu:subs":
 		rt.answerCallback(cb.ID, "")
 		rt.showSubscriptions(chatID, lang, userID)
 	case data == "menu:faq":
 		rt.answerCallback(cb.ID, "")
+		rt.sendBanner(chatID, "faq")
 		rt.showFAQ(chatID, lang)
+	case data == "menu:education":
+		rt.answerCallback(cb.ID, "")
+		rt.sendBanner(chatID, "education")
+		rt.showEducation(chatID, lang)
+	case strings.HasPrefix(data, "edu:"):
+		rt.answerCallback(cb.ID, "")
+		idx, _ := strconv.Atoi(strings.TrimPrefix(data, "edu:"))
+		rt.showEducationItem(chatID, lang, idx)
+	case strings.HasPrefix(data, "custom:"):
+		rt.answerCallback(cb.ID, "")
+		idx, _ := strconv.Atoi(strings.TrimPrefix(data, "custom:"))
+		if idx >= 0 && idx < len(rt.shop().CustomButtons) {
+			cb2 := rt.shop().CustomButtons[idx]
+			if cb2.Enabled && cb2.Text != "" {
+				rt.presentHTML(chatID, sbEsc(cb2.Text), inlineKeyboard(sbMainRow(lang)))
+			}
+		}
 	case strings.HasPrefix(data, "order:resend:"):
 		rt.answerCallback(cb.ID, "")
 		rt.startResendReceipt(chatID, lang, u, strings.TrimPrefix(data, "order:resend:"))
@@ -2289,6 +2548,7 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		rt.showOrders(chatID, lang, userID)
 	case data == "menu:renew":
 		rt.answerCallback(cb.ID, "")
+		rt.sendBanner(chatID, "renew")
 		rt.showRenewPick(chatID, lang, userID)
 	case data == "menu:renewprofiles":
 		rt.answerCallback(cb.ID, "")
@@ -2302,9 +2562,11 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		rt.showLink(chatID, lang, u)
 	case data == "menu:support":
 		rt.answerCallback(cb.ID, "")
+		rt.sendBanner(chatID, "support")
 		rt.showSupport(chatID, lang, u)
 	case data == "menu:trial":
 		rt.answerCallback(cb.ID, "")
+		rt.sendBanner(chatID, "trial")
 		rt.showTrial(chatID, lang, u)
 	case strings.HasPrefix(data, "trial:start"):
 		nonce := strings.TrimPrefix(data, "trial:start:")
@@ -2572,7 +2834,7 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 			pending++
 		}
 	}
-	if pending >= 3 {
+	if limit := rt.pendingLimit(); limit > 0 && pending >= limit {
 		u.clearSession()
 		rt.presentHTML(chatID, sbTr(lang, "duplicate_order"), inlineKeyboard(sbMainRow(lang)))
 		return
@@ -2745,6 +3007,18 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
 		}
 		_ = rt.sendHTML(target, strings.Join(lines, "\n"), kb)
 	}
+	// Card review mode "none": no human check — approve right away
+	// through the same decision path as the admin button.
+	if rt.shop().CardReviewMode == "none" && !rt.autoApproving &&
+		order.Status == "pending" && (order.PayMethod == "card" || order.PayMethod == "wallet_card") {
+		rt.autoApproving = true
+		wasPanel := rt.panelAdmin
+		rt.panelAdmin = true
+		cb := &tgCallback{ID: "auto", From: &tgUser{ID: rt.managerChatID()}}
+		rt.decideOrder(rt.managerChatID(), cb, "order:approve:"+order.ID)
+		rt.panelAdmin = wasPanel
+		rt.autoApproving = false
+	}
 }
 
 // sendOrderRejected tells the buyer the ready-made reason + order
@@ -2854,7 +3128,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		if !ok || sub.TelegramUserID != order.TelegramUserID || rt.clientFor(sub) == nil {
 			order.Status = "rejected"
 			order.RejectReason = "other"
-			order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
+			order.DecidedBy = rt.decidedBy(adminID)
 			order.DecidedAt = rt.now
 			order.UpdatedAt = rt.now
 			rt.releaseCouponUse(order)
@@ -2887,7 +3161,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 	if action == "reject" {
 		order.Status = "rejected"
 		order.RejectReason = reason
-		order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
+		order.DecidedBy = rt.decidedBy(adminID)
 		order.DecidedAt = rt.now
 		order.UpdatedAt = rt.now
 		rt.releaseCouponUse(order)
@@ -2910,7 +3184,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		order.PaidAt = rt.now
 	}
 	if isPanelOrderKind(order.Kind) {
-		order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
+		order.DecidedBy = rt.decidedBy(adminID)
 		order.DecidedAt = rt.now
 		order.UpdatedAt = rt.now
 		rt.saveState()
@@ -2927,7 +3201,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		order.Status = "approved"
 		order.Paid = true
 		order.PaidAt = rt.now
-		order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
+		order.DecidedBy = rt.decidedBy(adminID)
 		order.DecidedAt = rt.now
 		order.UpdatedAt = rt.now
 		rt.walletMove(order.TelegramUserID, order.Price, "topup_card", order.ID)
@@ -2955,7 +3229,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 	}
 	order.Status = "approved"
 	order.PanelClientID = client.ID
-	order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
+	order.DecidedBy = rt.decidedBy(adminID)
 	order.DecidedAt = rt.now
 	order.UpdatedAt = rt.now
 	sub, exists := rt.state.Subscriptions[client.ID]
@@ -3137,7 +3411,7 @@ func (rt *salesBotRuntime) deliveryText(lang, titleKey, profile string, days int
 
 func (rt *salesBotRuntime) deliveryKeyboard(lang, link string) map[string]any {
 	rows := [][]map[string]any{}
-	if link != "" && len([]rune(link)) <= 256 {
+	if link != "" && len([]rune(link)) <= 256 && shopBool(rt.shop().MiscGetLinkButton, true) {
 		rows = append(rows, []map[string]any{kbCopyButton(sbTr(lang, "copy_link"), link)})
 	}
 	if link != "" {
@@ -3564,6 +3838,12 @@ func (rt *salesBotRuntime) showAdmin(chatID int64, lang string, userID int64) {
 				c.pendingSupport, c.expiring)),
 		"",
 		admText(lang, "یک بخش را انتخاب کنید:", "Pick a section:"),
+	}
+	if rt.shop().MiscShowErrors && len(rt.state.RecentErrors) > 0 {
+		lines = append(lines, "", admText(lang, "⚠️ <b>خطاهای اخیر:</b>", "⚠️ <b>Recent errors:</b>"))
+		for _, e := range rt.state.RecentErrors {
+			lines = append(lines, "• "+sbEsc(e))
+		}
 	}
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(
 		[]map[string]any{
@@ -4311,7 +4591,7 @@ func (rt *salesBotRuntime) doReply(reqID int64, body string, adminID int64, lang
 			"⚠️ Sending the reply failed.")
 	}
 	req.Status = "answered"
-	req.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
+	req.DecidedBy = rt.decidedBy(adminID)
 	req.DecidedAt = rt.now
 	req.UpdatedAt = rt.now
 	rt.saveState()
@@ -4523,6 +4803,7 @@ var salesBotReminderDays = []int64{7, 3, 1}
 func (ws *WebServer) sendSalesBotReminders(ctx context.Context, bot salesBotSettings) int {
 	rt := ws.newSalesBotRuntime(ctx, bot)
 	sent := rt.sendReminders()
+	rt.runDueShopJobs()
 	rt.saveState()
 	return sent
 }
@@ -4538,7 +4819,13 @@ func (rt *salesBotRuntime) sendReminders() int {
 				sub.UpdatedAt = rt.now
 			}
 		}
-		if expiry <= rt.now || expiry > rt.now+7*86400 {
+		maxDay := int64(7)
+		for _, d := range rt.reminderDays() {
+			if d > maxDay {
+				maxDay = d
+			}
+		}
+		if expiry <= rt.now || expiry > rt.now+maxDay*86400 {
 			continue
 		}
 		daysLeft := (expiry - rt.now + 86399) / 86400
@@ -4546,7 +4833,7 @@ func (rt *salesBotRuntime) sendReminders() int {
 			daysLeft = 1
 		}
 		var bucket int64
-		for _, d := range salesBotReminderDays {
+		for _, d := range rt.reminderDays() {
 			if daysLeft <= d {
 				bucket = d
 			}

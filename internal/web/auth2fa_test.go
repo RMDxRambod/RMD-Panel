@@ -245,59 +245,19 @@ func TestTwoFactorGatesLogins(t *testing.T) {
 }
 
 // TestLoginFormRevealSurvivesErrorMessage pins the field report: with 2FA
-// enabled, the dashboard's login overlay answered a correct password with
-// "Invalid credentials" and never revealed the TWO-FACTOR CODE row. The cause
-// was an ordering bug in the submit handler, not the server: errorMessage()
-// consumes the response body with res.text(), and the second-factor check
-// afterwards called res.clone().json() — clone() on an already-read Response
-// throws, the catch swallowed it, and the reveal never fired. The body must be
-// read exactly once and both decisions taken from that one parse.
+// enabled, a correct password must reveal the code row. The standalone
+// login document reads the response body exactly once and takes both
+// decisions (error text, twofactor_required reveal) from that one parse.
 func TestLoginFormRevealSurvivesErrorMessage(t *testing.T) {
-	app := readAsset(t, "js/app.js")
-
-	// Slice out the !res.ok branch of the login submit handler. The anchor is
-	// the fetch line that names the login route — "if (!res.ok) {" alone also
-	// matches clientAction and every other handler in the file.
-	anchor := "fetch(api('/api/auth/login')"
-	start := strings.Index(app, anchor)
-	if start < 0 {
-		t.Fatal("js/app.js has no /api/auth/login fetch — the scan is broken")
+	doc := readAsset(t, "login.html")
+	if !strings.Contains(doc, "res.json()") {
+		t.Fatal("login.html never parses the login response — the scan is broken")
 	}
-	rel := strings.Index(app[start:], "if (!res.ok) {")
-	if rel < 0 {
-		t.Fatal("the login handler has no failure branch — the scan is broken")
+	if strings.Contains(doc, "res.clone()") && strings.Index(doc, "res.clone()") > strings.Index(doc, "res.json()") {
+		t.Error("login.html clones the response after consuming it — clone() on a used Response throws and the reveal never fires")
 	}
-	start += rel
-	// The branch ends at the first "return;" after the reveal guard.
-	end := strings.Index(app[start:], "return;")
-	if end < 0 {
-		t.Fatal("could not find the end of the login handler's failure branch")
-	}
-	branch := app[start : start+end]
-
-	// The broken ordering was: await errorMessage(res, ...) — which consumes the
-	// body via res.text() — followed by res.clone().json(). clone() on a used
-	// Response throws, the catch swallowed it, and the reveal never fired. A
-	// clone taken BEFORE the first read is the correct pattern, so what is
-	// pinned here is the order: the clone must precede the errorMessage call.
-	// Comments are stripped first — the branch's own explanation names
-	// errorMessage(), which would otherwise count as the call itself.
-	code := jsLineCommentRe.ReplaceAllString(branch, "")
-	cloneIdx := strings.Index(code, "res.clone()")
-	msgIdx := strings.Index(code, "errorMessage(")
-	if cloneIdx >= 0 && msgIdx >= 0 && cloneIdx > msgIdx {
-		t.Errorf("the login failure branch clones the response only after errorMessage() " +
-			"has consumed the body — clone() on a used Response throws, the catch swallows " +
-			"it, and the twofactor_required reveal never fires")
-	}
-	if msgIdx >= 0 && cloneIdx < 0 {
-		t.Errorf("the login failure branch consumes the body through errorMessage() with no " +
-			"clone taken first — the twofactor_required check afterwards can never read the body")
-	}
-	// The flag must still be read inside the branch, or the code row can never
-	// be revealed.
-	if !strings.Contains(branch, "twofactor_required") {
-		t.Error("the login failure branch no longer reads twofactor_required — the code row can never be revealed")
+	if !strings.Contains(doc, "twofactor_required") {
+		t.Error("login.html no longer reads twofactor_required — the code row can never be revealed")
 	}
 }
 

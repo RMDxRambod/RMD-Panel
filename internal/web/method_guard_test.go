@@ -34,6 +34,8 @@ import (
 // package, with the reason it does. The list is checked against the routes actually found, so an
 // exemption whose route is gone fails rather than lingering as permission nobody needs.
 var guardExemptions = map[string]string{
+	"/": "the catch-all is staticServer.ServeHTTP (static.go), which refuses " +
+		"every verb but GET and HEAD with Allow: GET, HEAD before the asset lookup.",
 	"/dns-query": "ws.dohHandler is built in internal/core/dns. Its switch on r.Method and the " +
 		"Allow: GET, POST it sets live in doh.go — RFC 8484 defines exactly those two verbs — and " +
 		"are covered by that package's own tests.",

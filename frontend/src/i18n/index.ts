@@ -5,8 +5,8 @@ import { policiesEn, policiesFa } from './policies'
 import { enPages, faPages } from './panelPages'
 
 const en = {
-  nav: { dashboard: 'Dashboard', users: 'Users', orders: 'Sales', servers: 'Nodes', resellers: 'Resellers', mainMenu: 'Main menu', management: 'Management', configuration: 'Configuration', botWebPanel: 'Bot web panel', masterPanel: 'Master panel', overview: 'Overview', clients: 'Clients', policies: 'Policies', logs: 'Live queries', api: 'API gateway', settings: 'Settings', guide: 'Connect guide', classic: 'Classic panel' },
-  common: { signOut: 'Sign out', theme: 'Theme', light: 'Light', dark: 'Dark', ultra: 'Ultra dark', language: 'Language', loading: 'Loading…', retry: 'Retry', cancel: 'Cancel', openLegacy: 'Open in classic panel', migrating: 'This page is being migrated to the new panel.', migratingHint: 'Everything still works in the classic panel in the meantime.' },
+  nav: { dashboard: 'Dashboard', users: 'Users', orders: 'Sales', servers: 'Nodes', resellers: 'Resellers', mainMenu: 'Main menu', management: 'Management', configuration: 'Configuration', botWebPanel: 'Bot web panel', themes: 'Subscription themes', themeTemplates: 'Exclusive templates', themeImport: 'Import theme', masterPanel: 'Master panel', overview: 'Overview', clients: 'Clients', policies: 'Policies', logs: 'Live queries', api: 'API gateway', settings: 'Settings', guide: 'Connect guide' },
+  common: { signOut: 'Sign out', theme: 'Theme', light: 'Light', dark: 'Dark', ultra: 'Ultra dark', language: 'Language', loading: 'Loading…', retry: 'Retry', cancel: 'Cancel' },
   overview: {
     title: 'Overview', subtitle: 'DNS traffic, resolver health and system load in one place.',
     queryRate: 'Query rate', totalQueries: 'Total queries', cache: 'Cache', hitRatio: 'hit ratio', items: 'items',
@@ -52,8 +52,8 @@ const en = {
 }
 
 const fa: typeof en = {
-  nav: { dashboard: 'داشبورد', users: 'کاربران', orders: 'فروش', servers: 'نودها', resellers: 'نماینده‌ها', mainMenu: 'منوی اصلی', management: 'مدیریت', configuration: 'پیکربندی', botWebPanel: 'پنل تحت وب ربات', masterPanel: 'پنل مستر', overview: 'نمای کلی', clients: 'مشترکین', policies: 'سیاست‌ها', logs: 'کوئری‌های زنده', api: 'درگاه API', settings: 'تنظیمات', guide: 'راهنمای اتصال', classic: 'پنل کلاسیک' },
-  common: { signOut: 'خروج', theme: 'پوسته', light: 'روشن', dark: 'تیره', ultra: 'تیرهٔ مطلق', language: 'زبان', loading: 'در حال بارگذاری…', retry: 'تلاش مجدد', cancel: 'انصراف', openLegacy: 'باز کردن در پنل کلاسیک', migrating: 'این صفحه در حال انتقال به پنل جدید است.', migratingHint: 'تا آن زمان همه‌چیز در پنل کلاسیک کار می‌کند.' },
+  nav: { dashboard: 'داشبورد', users: 'کاربران', orders: 'فروش', servers: 'نودها', resellers: 'نماینده‌ها', mainMenu: 'منوی اصلی', management: 'مدیریت', configuration: 'پیکربندی', botWebPanel: 'پنل تحت وب ربات', themes: 'تم‌های اشتراک', themeTemplates: 'تمپلیت‌های اختصاصی', themeImport: 'وارد کردن تم', masterPanel: 'پنل مستر', overview: 'نمای کلی', clients: 'مشترکین', policies: 'سیاست‌ها', logs: 'کوئری‌های زنده', api: 'درگاه API', settings: 'تنظیمات', guide: 'راهنمای اتصال' },
+  common: { signOut: 'خروج', theme: 'پوسته', light: 'روشن', dark: 'تیره', ultra: 'تیرهٔ مطلق', language: 'زبان', loading: 'در حال بارگذاری…', retry: 'تلاش مجدد', cancel: 'انصراف' },
   overview: {
     title: 'نمای کلی', subtitle: 'ترافیک DNS، سلامت ریزالور و بار سیستم در یک نگاه.',
     queryRate: 'نرخ کوئری', totalQueries: 'مجموع کوئری‌ها', cache: 'کش', hitRatio: 'نسبت برخورد', items: 'مورد',

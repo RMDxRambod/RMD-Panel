@@ -2,7 +2,6 @@ package web
 
 import (
 	"net/http"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -208,117 +207,5 @@ func TestTLSIssueStoresTheDomainAndReportsIssuanceHonestly(t *testing.T) {
 	}
 	if stored.Domain != "dns.example.com" || stored.Email != "Ali.R@Example.com" {
 		t.Errorf("stored contact = %q / %q, want the normalised pair", stored.Domain, stored.Email)
-	}
-}
-
-// tlsUnusedKeys are the response fields the panel deliberately does not read, with the
-// reason. "success" duplicates the status line: the handler sends it only on the path
-// that already answered 200, and the panel has branched on res.ok before it parses
-// anything.
-var tlsUnusedKeys = map[string]string{
-	"success": "it repeats the 200 the panel has already branched on",
-	// v2.2.0: the echoed-back normalised domain is no longer read from the
-	// response body — the shared bindLEButton refreshes the whole config
-	// (loadConfig) after a run, and renderConfig is what puts the name in
-	// the box, from the same source the rest of the page uses.
-	"domain": "the button re-reads the name from /api/config instead of the echo",
-}
-
-// The response and the panel are two halves of one contract and only one half is Go, so
-// nothing but a test like this connects them. The old panel read none of the four keys:
-// it checked res.ok, and on anything else did nothing at all — a refused domain produced
-// a "Requesting…" toast and then silence.
-//
-// The keys are derived from tls.go rather than listed here, so adding one to the response
-// and forgetting the panel fails this test instead of going unnoticed.
-func TestTLSPanelReadsEveryFieldTheHandlerAnswers(t *testing.T) {
-	handler := goFuncBody(t, readGoSource(t, "tls.go"), "func (ws *WebServer) handleTLSSettings(")
-	keys := values(diagJSONKeyRe, handler)
-	if len(keys) < 4 {
-		t.Fatalf("only %d response keys parsed out of handleTLSSettings — the scan is broken, "+
-			"which would make this test vacuously pass", len(keys))
-	}
-
-	// Looked for inside the button-binding code, rather than anywhere in a
-	// five-thousand-line file: a body.detail belonging to some other panel must
-	// not stand in for this one. The handler moved from initEventListeners to
-	// bindLEButton when the three Let's Encrypt buttons (panel, subscription,
-	// DoH/DoT) began sharing it; both scopes are scanned so whichever holds
-	// the binding tomorrow still satisfies the contract.
-	appJS := readAsset(t, "js/app.js")
-	panel := functionBody(t, appJS, "initEventListeners")
-	bindStart := strings.Index(appJS, "window.bindLEButton = function")
-	if bindStart >= 0 {
-		bindEnd := strings.Index(appJS[bindStart:], "\n  window.bindLEButton(document")
-		if bindEnd < 0 {
-			bindEnd = strings.Index(appJS[bindStart:], "\n\n")
-		}
-		if bindEnd >= 0 {
-			panel += "\n" + appJS[bindStart:bindStart+bindEnd]
-		}
-	}
-
-	for _, key := range keys {
-		if why, ok := tlsUnusedKeys[key]; ok {
-			if strings.Contains(panel, "body."+key) {
-				t.Errorf("the SSL panel now reads body.%s, which tlsUnusedKeys says it does not "+
-					"(%s). Drop the entry.", key, why)
-			}
-			continue
-		}
-		if !strings.Contains(panel, "body."+key) {
-			t.Errorf("handleTLSSettings answers %q and the SSL panel never reads body.%s.\n"+
-				"issuing is the whole difference between a certificate having been requested and "+
-				"a domain merely having been stored, and detail is the only place the reason for "+
-				"the second appears. Without them the panel is back to announcing success for "+
-				"both.", key, key)
-		}
-	}
-}
-
-// showToastToneRe matches the tone argument of a single-line showToast call. Calls split
-// across lines are missed by construction, which is why the count is asserted below: a
-// reformatting pass that wrapped every call would otherwise leave this test checking an
-// empty set and still passing.
-var showToastToneRe = regexp.MustCompile(`showToast\([^\n]*?,\s*'([a-z]+)'\s*\)`)
-
-// A tone showToast does not recognise fails silently in the only way a toast can: it
-// falls through to the else branch and is drawn as the cyan informational one. "The
-// domain was saved and no certificate was requested" would then look exactly like
-// "Copied!", which is the same defect this panel already had, one layer down.
-//
-// The set of tones is derived from the call sites, so a new one has to be given a branch
-// rather than merely being passed.
-func TestEveryToastToneHasABranchInShowToast(t *testing.T) {
-	app := readAsset(t, "js/app.js")
-
-	calls := values(showToastToneRe, app)
-	if len(calls) < 40 {
-		t.Fatalf("only %d showToast calls with a literal tone found in js/app.js — the scan is "+
-			"broken", len(calls))
-	}
-
-	tones := map[string]bool{}
-	for _, tone := range calls {
-		tones[tone] = true
-	}
-	if len(tones) < 3 {
-		t.Fatalf("only %d distinct tone(s) found — the scan is broken", len(tones))
-	}
-
-	body := functionBody(t, app, "showToast")
-	for tone := range tones {
-		// 'info' is the parameter's default and the else branch, so it is handled by
-		// having no branch of its own.
-		if tone == "info" {
-			continue
-		}
-		// Matched as the comparison rather than as the bare literal, so a comment naming a
-		// tone cannot stand in for the branch that handles it.
-		if !strings.Contains(body, "=== '"+tone+"'") {
-			t.Errorf("at least one call site passes the tone %q and showToast never compares against "+
-				"it, so those toasts are drawn as the informational cyan one. Either give it a "+
-				"branch or stop passing it.", tone)
-		}
 	}
 }

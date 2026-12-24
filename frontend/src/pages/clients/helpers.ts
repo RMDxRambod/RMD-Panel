@@ -45,7 +45,7 @@ export const fromLocalInput = (v: string | undefined): string => {
   return isNaN(d.getTime()) ? '' : d.toISOString()
 }
 
-// Loose check, as the classic panel: the server is the real validator.
+// Loose check; the server is the real validator.
 export const isProbablyIP = (v: string) =>
   /^(\d{1,3}\.){3}\d{1,3}$/.test(v) || (v.includes(':') && /^[0-9a-fA-F:.]+$/.test(v))
 

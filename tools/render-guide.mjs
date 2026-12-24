@@ -84,3 +84,22 @@ export function renderGuide(markdown) {
     '</style></head><body><main><nav><a href="./">← بازگشت به پنل</a></nav>' +
     body.join('\n') + '</main></body></html>\n';
 }
+
+// CLI: node tools/render-guide.mjs [--check]
+// Renders docs/DASHBOARD_GUIDE.fa.md into web/guide-fa.html, or verifies
+// the checked-in copy matches with --check.
+import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const source = readFileSync(new URL('../docs/DASHBOARD_GUIDE.fa.md', import.meta.url), 'utf8');
+  const rendered = renderGuide(source);
+  const target = new URL('../web/guide-fa.html', import.meta.url);
+  if (process.argv.includes('--check')) {
+    if (readFileSync(target, 'utf8') !== rendered) {
+      console.error('web/guide-fa.html is stale; run node tools/render-guide.mjs');
+      process.exit(1);
+    }
+  } else {
+    writeFileSync(target, rendered);
+  }
+}

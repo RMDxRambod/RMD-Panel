@@ -11,31 +11,35 @@ import { errText, useConfig } from '../lib/panel'
 
 const mask = (k: string) => (k.length > 14 ? `${k.slice(0, 10)}${'•'.repeat(24)}` : '•'.repeat(24))
 
-// Same shapes the classic panel shows, against this server's real API origin.
-function snippets(base: string, key: string): Record<'curl' | 'python' | 'node', string> {
+// API v2 contract: POST /clients {display_name, validity_days} ->
+// 201 with the client object itself; the registration link is
+// <origin>/ip/<client.token>.
+function snippets(base: string, origin: string, key: string): Record<'curl' | 'python' | 'node', string> {
   return {
     curl: `# 1. Engine health
-curl -X GET "${base}/status" \\
+curl -X GET "${base}/status" \
   -H "X-API-Key: ${key}"
 
-# 2. Create a client (30 days)
-curl -X POST "${base}/clients" \\
-  -H "X-API-Key: ${key}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"name":"Gamer-VIP","expires_days":30}'`,
+# 2. Create a client (30 days) — 201 returns the client object
+curl -X POST "${base}/clients" \
+  -H "X-API-Key: ${key}" \
+  -H "Content-Type: application/json" \
+  -d '{"display_name":"Gamer-VIP","validity_days":30}'
+# registration link: ${origin}/ip/<token from the response>`,
     python: `import requests
 
 API_URL = "${base}"
+ORIGIN = "${origin}"
 HEADERS = {"X-API-Key": "${key}"}
 
-# Create a subscriber account on plan purchase
 def create_smartdns_user(username, days=30):
     res = requests.post(f"{API_URL}/clients", headers=HEADERS, json={
-        "name": username,
-        "expires_days": days,
-    }).json()
-    if res.get("success"):
-        return res["data"]["register_url"]
+        "display_name": username,
+        "validity_days": days,
+    })
+    if res.status_code == 201:
+        client = res.json()
+        return f"{ORIGIN}/ip/{client['token']}"
     return None`,
     node: `const axios = require('axios');
 
@@ -44,12 +48,9 @@ const client = axios.create({
   headers: { 'X-API-Key': '${key}' },
 });
 
-// Example bot handler
 async function onBuySubscription(ctx, username) {
-  const { data } = await client.post('/clients', { name: username, expires_days: 30 });
-  if (data.success) {
-    ctx.reply(\`Created. Register IP: \${data.data.register_url}\`);
-  }
+  const { data } = await client.post('/clients', { display_name: username, validity_days: 30 });
+  ctx.reply(\`Created. Register IP: ${origin}/ip/\${data.token}\`);
 }`,
   }
 }
@@ -86,9 +87,15 @@ export default function ApiGateway() {
   const key = cfg?.server?.api_key ?? ''
   const isPublic = cfg?.server?.api_bind === '0.0.0.0'
   const hasDomain = !!cfg?.tls?.domain?.trim()
-  const base = `${window.location.origin}${ADMIN_BASE}/api/v1`
-  const code = snippets(base, key ? (shown ? key : mask(key)) : 'YOUR_API_KEY')
-  const realCode = snippets(base, key || 'YOUR_API_KEY')
+  // Origin: TLS domain wins over the raw IP; default ports are dropped.
+  const scheme = cfg?.tls?.panel_https ? 'https' : window.location.protocol.replace(':', '')
+  const host = cfg?.tls?.domain?.trim() || window.location.hostname
+  const port = cfg?.server?.web_port ?? Number(window.location.port || 0)
+  const portPart = port && !((scheme === 'https' && port === 443) || (scheme === 'http' && port === 80)) ? `:${port}` : ''
+  const origin = `${scheme}://${host}${portPart}`
+  const base = `${origin}${ADMIN_BASE}/api/v2`
+  const code = snippets(base, origin, key ? (shown ? key : mask(key)) : 'YOUR_API_KEY')
+  const realCode = snippets(base, origin, key || 'YOUR_API_KEY')
 
   const onToggle = (want: boolean) => {
     if (!want) return bind.mutate('127.0.0.1')

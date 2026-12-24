@@ -28,7 +28,7 @@ type uiServer struct {
 }
 
 // SetUIFS attaches the embedded React panel (the "ui" directory of web.UIFS).
-// Without it /<admin-path>/ui/ answers 404 and only the classic dashboard exists.
+// Without it /<admin-path>/ui/ answers 404.
 func (ws *WebServer) SetUIFS(root fs.FS) {
 	sub, err := fs.Sub(root, "ui")
 	if err != nil {

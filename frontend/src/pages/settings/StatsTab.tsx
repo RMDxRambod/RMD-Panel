@@ -34,7 +34,8 @@ function Gauge({ label, value, sub }: { label: string; value: number | null; sub
 // The old technical overview (QPS, cache, latency, upstreams, system load),
 // kept intact but folded away under "advanced" so the dashboard stays clean.
 function TechnicalStats({ s }: { s: Stats }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const fa = i18n.language === 'fa'
   const lat = s.latency_uncached ?? s.latency
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
@@ -120,11 +121,58 @@ function TechnicalStats({ s }: { s: Stats }) {
           </Card>
         </Col>
         <Col xs={24} sm={12} lg={8}>
+          <Card size="small" title={fa ? 'تأخیر همهٔ کوئری‌ها' : 'All-query latency'} style={{ height: '100%' }}>
+            <Row gutter={[8, 8]}>
+              {(
+                [
+                  ['p50', s.latency?.p50_ms],
+                  ['p95', s.latency?.p95_ms],
+                  ['p99', s.latency?.p99_ms],
+                  ['max', s.latency?.max_ms],
+                ] as const
+              ).map(([k, v]) => (
+                <Col span={12} key={k}>
+                  <Statistic title={t(`overview.${k}`)} value={ms(v)} />
+                </Col>
+              ))}
+            </Row>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {fa ? 'حل‌شده از بالادستی' : 'Resolved upstream'}: {(s.latency_uncached?.count ?? 0).toLocaleString()}
+            </Typography.Text>
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} lg={8}>
           <Card size="small" title={t('overview.limits')} style={{ height: '100%' }}>
             <Space size="large" wrap>
               <Statistic title={t('overview.rateLimited')} value={s.rate_limited} />
               <Statistic title={t('overview.accessDenied')} value={s.access_denied} />
               <Statistic title={t('overview.limit')} value={s.rate_limit_qps || '—'} suffix={s.rate_limit_qps ? '/s' : undefined} />
+            </Space>
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]}>
+        <Col xs={24} lg={12}>
+          <Card size="small" title={fa ? 'سلامت تازه‌سازی کش' : 'Cache refresh health'} style={{ height: '100%' }}>
+            <Space size="large" wrap>
+              <Statistic title={fa ? 'شروع‌شده' : 'Started'} value={s.refresh_started ?? 0} />
+              <Statistic title={fa ? 'ناموفق' : 'Failed'} value={s.refresh_failed ?? 0} valueStyle={(s.refresh_failed ?? 0) > 0 ? { color: '#ff4d4f' } : undefined} />
+              <Statistic title={fa ? 'ردشده (اشباع)' : 'Skipped (saturated)'} value={s.refresh_dropped ?? 0} />
+              <Statistic title={fa ? 'پاسخ کهنه' : 'Stale served'} value={s.stale_served ?? 0} />
+            </Space>
+            {(s.refresh_failed ?? 0) > 0 && (s.stale_served ?? 0) > 0 && (
+              <Alert type="warning" showIcon style={{ marginTop: 8 }} title={fa ? 'تازه‌سازی ناموفق همراه پاسخ کهنه است؛ بالادستی را بررسی کنید.' : 'Failed refreshes with stale answers — check the upstreams.'} />
+            )}
+          </Card>
+        </Col>
+        <Col xs={24} lg={12}>
+          <Card size="small" title={fa ? 'پردازش پنل' : 'Panel process'} style={{ height: '100%' }}>
+            <Space size="large" wrap>
+              <Statistic title="CPU" value={(s.cpu_usage_percent ?? 0).toFixed(1)} suffix="%" />
+              <Statistic title="RAM" value={Math.round(s.ram_usage_mb ?? 0)} suffix="MB" />
+              <Statistic title={fa ? 'حافظهٔ تخصیصی' : 'Alloc'} value={Math.round(s.alloc_memory_mb ?? 0)} suffix="MB" />
+              <Statistic title={fa ? 'حافظهٔ سیستم پروسه' : 'Sys'} value={Math.round(s.sys_memory_mb ?? 0)} suffix="MB" />
             </Space>
           </Card>
         </Col>

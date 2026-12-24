@@ -240,7 +240,7 @@ detect_public_ip() {
 
 admin_path_from_journal() {
     journalctl -u "${SERVICE_NAME}" --no-pager -n 300 2>/dev/null \
-        | grep -oE '/[0-9a-f]{16}/dash/' | tail -n 1 | cut -d/ -f2 || true
+        | grep -oE '/[0-9a-f]{16}/(dash|ui)/' | tail -n 1 | cut -d/ -f2 || true
 }
 
 # سرویس باید ۵ ثانیهٔ پیاپی فعال بماند (کرش‌لوپ هم «بالا نیامدن» است).
@@ -358,9 +358,9 @@ print_access_box() { # print_access_box <scheme> <host> <port> <admin-path> <use
     local scheme="$1" host="$2" port="$3" admin_path="$4" username="$5" password="$6"
     local url="${scheme}://${host}:${port}"
     if [ -n "${admin_path}" ]; then
-        url="${url}/${admin_path}/dash/"
+        url="${url}/${admin_path}/ui/"
     else
-        url="${url}/<مسیر-مخفی>/dash/"
+        url="${url}/<مسیر-مخفی>/ui/"
     fi
     echo
     info "╔════════════════════════════════════════════════════════════╗"

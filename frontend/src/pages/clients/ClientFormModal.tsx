@@ -251,6 +251,22 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                     />
                   </Form.Item>
                   <Form.Item name="policies" label={t('clients.fPolicies')} extra={t('clients.fPoliciesHint')}>
+                    <Space style={{ marginBottom: 8 }}>
+                      <Button
+                        size="small"
+                        onClick={() =>
+                          form.setFieldValue(
+                            'policies',
+                            (catalog.data?.catalog ?? []).filter((p) => !p.locked && !NON_GAMING_POLICIES.has(p.key)).map((p) => p.key),
+                          )
+                        }
+                      >
+                        {i18n.language === 'fa' ? 'انتخاب همه' : 'Select all'}
+                      </Button>
+                      <Button size="small" onClick={() => form.setFieldValue('policies', [])}>
+                        {i18n.language === 'fa' ? 'پاک‌کردن همه' : 'Clear all'}
+                      </Button>
+                    </Space>
                     <Select
                       mode="multiple"
                       allowClear

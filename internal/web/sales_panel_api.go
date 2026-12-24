@@ -1,0 +1,841 @@
+package web
+
+import (
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/httpx"
+	"whiteprivatedns/internal/service"
+)
+
+// Bot web panel API (1.0.35): the React /sales tree (host-panel
+// Faoxima layout) edits the same sales_bot_state / sales_bot records
+// the Telegram bot runtime uses. One GET returns the whole panel
+// state (secrets masked/write-only); POST actions mutate under
+// salesBotMu and save once, exactly like a bot admin action.
+
+type salesGatewayView struct {
+	ID         string                  `json:"id"`
+	LabelFA    string                  `json:"label_fa"`
+	LabelEN    string                  `json:"label_en"`
+	Custom     bool                    `json:"custom,omitempty"`
+	Enabled    bool                    `json:"enabled"`
+	Configured bool                    `json:"configured"`
+	WebhookURL string                  `json:"webhook_url,omitempty"`
+	Fields     []salesGatewayFieldView `json:"fields"`
+}
+
+type salesGatewayFieldView struct {
+	Name     string `json:"name"`
+	LabelFA  string `json:"label_fa"`
+	LabelEN  string `json:"label_en"`
+	Secret   bool   `json:"secret,omitempty"`
+	Value    string `json:"value,omitempty"` // non-secret only
+	HasValue bool   `json:"has_value"`
+}
+
+func (ws *WebServer) salesPanelView() map[string]any {
+	bot := ws.loadSalesBot()
+	st := ws.loadSalesBotState()
+	st.Shop.ensure()
+	shop := st.Shop
+
+	gateways := make([]salesGatewayView, 0, len(salesGatewayDefs))
+	for _, def := range salesGatewayDefs {
+		cfg := shop.Gateways[def.ID]
+		gv := salesGatewayView{ID: def.ID, LabelFA: def.Label, LabelEN: def.LabelE, Custom: def.Custom}
+		if cfg != nil {
+			gv.Enabled = cfg.Enabled
+			gv.Configured = cfg.configured(def)
+		}
+		if salesPanelWebhookGateways[def.ID] {
+			if origin := ws.salesPublicOrigin(); origin != "" {
+				gv.WebhookURL = origin + salesBotWebhookPath + "?pay=callback&gw=" + def.ID
+			}
+		}
+		for _, f := range def.Fields {
+			fv := salesGatewayFieldView{Name: f.Name, LabelFA: f.Label, LabelEN: f.LabelE, Secret: f.Secret}
+			if cfg != nil {
+				v := cfg.field(f.Name)
+				fv.HasValue = v != ""
+				if !f.Secret {
+					fv.Value = v
+				}
+			}
+			gv.Fields = append(gv.Fields, fv)
+		}
+		gateways = append(gateways, gv)
+	}
+	// Gateways config without secrets: the panel edits fields through
+	// the gateway views above; shop.gateways is stripped here.
+	shopView := shop
+	shopView.Gateways = nil
+
+	users := make([]map[string]any, 0, len(st.Users))
+	for _, u := range st.Users {
+		if u == nil {
+			continue
+		}
+		subs, orders := 0, 0
+		var spent int64
+		for _, sub := range st.Subscriptions {
+			if sub.TelegramUserID == u.ID {
+				subs++
+			}
+		}
+		for _, o := range st.Orders {
+			if o.TelegramUserID == u.ID && o.Status == "approved" {
+				orders++
+				spent += o.Price
+			}
+		}
+		invited := 0
+		for _, other := range st.Users {
+			if other != nil && other.ReferrerID == u.ID {
+				invited++
+			}
+		}
+		users = append(users, map[string]any{
+			"id": u.ID, "username": u.Username, "lang": u.Lang,
+			"wallet_balance": u.WalletBalance, "referrer_id": u.ReferrerID,
+			"ref_code": u.RefCode, "blocked": st.BlockedUsers[strconv.FormatInt(u.ID, 10)],
+			"first_seen_at": u.FirstSeenAt, "updated_at": u.UpdatedAt,
+			"rules_accepted": u.RulesAcceptedAt > 0,
+			"subs":           subs, "orders": orders, "spent": spent, "invited": invited,
+		})
+	}
+	sort.Slice(users, func(i, j int) bool {
+		return users[i]["updated_at"].(int64) > users[j]["updated_at"].(int64)
+	})
+
+	orders := make([]*salesBotOrder, 0, len(st.Orders))
+	for _, o := range st.Orders {
+		orders = append(orders, o)
+	}
+	sort.Slice(orders, func(i, j int) bool { return orders[i].CreatedAt > orders[j].CreatedAt })
+	if len(orders) > 300 {
+		orders = orders[:300]
+	}
+
+	coupons := make([]*salesCoupon, 0, len(st.Coupons))
+	for _, c := range st.Coupons {
+		coupons = append(coupons, c)
+	}
+	sort.Slice(coupons, func(i, j int) bool { return coupons[i].CreatedAt > coupons[j].CreatedAt })
+
+	tickets := make([]*salesTicket, 0, len(st.Tickets))
+	for _, t := range st.Tickets {
+		tickets = append(tickets, t)
+	}
+	sort.Slice(tickets, func(i, j int) bool { return tickets[i].UpdatedAt > tickets[j].UpdatedAt })
+
+	txns := st.WalletTxns
+	if len(txns) > 200 {
+		txns = txns[len(txns)-200:]
+	}
+	// newest first for the panel
+	txnsView := make([]salesWalletTxn, 0, len(txns))
+	for i := len(txns) - 1; i >= 0; i-- {
+		txnsView = append(txnsView, txns[i])
+	}
+
+	now := time.Now().Unix()
+	statsFor := func(since int64) map[string]any {
+		var sales, renewals, trials int
+		var revenue int64
+		buyers := map[int64]bool{}
+		for _, o := range st.Orders {
+			if o.CreatedAt < since || o.Status != "approved" {
+				continue
+			}
+			sales++
+			revenue += o.Price
+			buyers[o.TelegramUserID] = true
+			if o.Kind == "renewal" {
+				renewals++
+			}
+		}
+		for _, tc := range st.TrialClaims {
+			if tc.CreatedAt >= since {
+				trials++
+			}
+		}
+		usersIn := 0
+		for _, u := range st.Users {
+			if u != nil && u.FirstSeenAt >= since {
+				usersIn++
+			}
+		}
+		conv := 0.0
+		if usersIn > 0 {
+			conv = float64(len(buyers)) * 100 / float64(usersIn)
+		}
+		avg := int64(0)
+		if sales > 0 {
+			avg = revenue / int64(sales)
+		}
+		return map[string]any{
+			"users": usersIn, "buyers": len(buyers), "trials": trials,
+			"sales": sales, "revenue": revenue, "renewals": renewals,
+			"conversion_percent": conv, "avg_purchase": avg,
+			"forecast_month": revenue * 30 / max64(1, (now-since)/86400),
+		}
+	}
+	_ = now
+
+	var walletTotal int64
+	for _, u := range st.Users {
+		if u != nil {
+			walletTotal += u.WalletBalance
+		}
+	}
+	pending, approved, openTickets := 0, 0, 0
+	var revenue int64
+	for _, o := range st.Orders {
+		switch o.Status {
+		case "pending", "awaiting_payment", "provisioning":
+			pending++
+		case "approved":
+			approved++
+			revenue += o.Price
+		}
+	}
+	for _, t := range st.Tickets {
+		if t.Status == "open" {
+			openTickets++
+		}
+	}
+
+	payg := ws.loadPaygSettings()
+	resellers := []map[string]any{}
+	if ws.db != nil {
+		if list, err := ws.db.ListResellers(); err == nil {
+			for _, r := range list {
+				resellers = append(resellers, map[string]any{
+					"id": r.ID, "username": r.Username, "name": r.Name,
+					"brand_name": r.BrandName, "enabled": r.Enabled,
+				})
+			}
+		}
+	}
+
+	return map[string]any{
+		"bot":           ws.botView(bot),
+		"shop":          shopView,
+		"gateways":      gateways,
+		"users":         users,
+		"orders":        orders,
+		"coupons":       coupons,
+		"tickets":       tickets,
+		"wallet_txns":   txnsView,
+		"payg":          payg,
+		"resellers":     resellers,
+		"public_origin": ws.salesPublicOrigin(),
+		"miniapp_url": func() string {
+			rt := ws.newSalesBotRuntime(context.Background(), bot)
+			return rt.miniAppURL()
+		}(),
+		"summary": map[string]any{
+			"pending": pending, "approved": approved, "revenue": revenue,
+			"users": len(st.Users), "open_tickets": openTickets,
+			"wallet_total": walletTotal, "coupons": len(st.Coupons),
+			"broadcast_recipients": func() int {
+				rt := ws.newSalesBotRuntime(context.Background(), bot)
+				return len(rt.admBroadcastRecipients())
+			}(),
+		},
+		"stats": map[string]any{
+			"all":   statsFor(0),
+			"hour":  statsFor(now - 3600),
+			"today": statsFor(now - 86400),
+			"yesterday": func() map[string]any {
+				// yesterday = last 48h minus last 24h, approximated from
+				// the two windows the panel shows side by side.
+				a, b := statsFor(now-2*86400), statsFor(now-86400)
+				out := map[string]any{}
+				for k, v := range a {
+					switch av := v.(type) {
+					case int:
+						out[k] = av - b[k].(int)
+					case int64:
+						out[k] = av - b[k].(int64)
+					default:
+						out[k] = v
+					}
+				}
+				return out
+			}(),
+			"month":      statsFor(now - 30*86400),
+			"prev_month": statsFor(now - 60*86400),
+		},
+	}
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+type salesPanelAction struct {
+	Action string          `json:"action"`
+	Data   json.RawMessage `json:"data"`
+}
+
+func (ws *WebServer) handleSalesPanel(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		ws.salesBotMu.Lock()
+		view := ws.salesPanelView()
+		ws.salesBotMu.Unlock()
+		_ = json.NewEncoder(w).Encode(view)
+	case http.MethodPost:
+		var req salesPanelAction
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		ws.salesBotMu.Lock()
+		result, err := ws.salesPanelDo(r.Context(), req)
+		if err != nil {
+			ws.salesBotMu.Unlock()
+			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		view := ws.salesPanelView()
+		ws.salesBotMu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result, "panel": view})
+	default:
+		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
+	}
+}
+
+// handleSalesPanelExport streams orders as CSV (stats page export).
+func (ws *WebServer) handleSalesPanelExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	ws.salesBotMu.Lock()
+	st := ws.loadSalesBotState()
+	ws.salesBotMu.Unlock()
+	orders := make([]*salesBotOrder, 0, len(st.Orders))
+	for _, o := range st.Orders {
+		orders = append(orders, o)
+	}
+	sort.Slice(orders, func(i, j int) bool { return orders[i].CreatedAt > orders[j].CreatedAt })
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="rmd-sales-orders.csv"`)
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"id", "kind", "telegram_user_id", "username", "plan_id", "price_toman", "days", "quota_gb", "pay_method", "gateway", "status", "created_at"})
+	for _, o := range orders {
+		_ = cw.Write([]string{o.ID, o.Kind, strconv.FormatInt(o.TelegramUserID, 10), o.Username, o.PlanID,
+			strconv.FormatInt(o.Price, 10), strconv.Itoa(o.Days), strconv.FormatFloat(o.QuotaGB, 'f', -1, 64),
+			o.PayMethod, o.GatewayID, o.Status, time.Unix(o.CreatedAt, 0).Format(time.RFC3339)})
+	}
+	cw.Flush()
+}
+
+func decodeInto(raw json.RawMessage, v any) error {
+	if len(raw) == 0 {
+		return fmt.Errorf("missing data")
+	}
+	return json.Unmarshal(raw, v)
+}
+
+// salesPanelDo runs one panel action. Caller holds salesBotMu.
+func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (any, error) {
+	bot := ws.loadSalesBot()
+	rt := ws.newSalesBotRuntime(ctx, bot)
+	rt.panelAdmin = true
+	st := rt.state
+	shop := rt.shop()
+
+	save := func() { rt.saveState() }
+
+	switch req.Action {
+	case "save_shop":
+		// Whole extended shop config from a settings page. Gateway
+		// secrets never ride this payload (edited via save_gateway),
+		// so the stored gateways are preserved.
+		var in salesShopConfig
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		in.Gateways = shop.Gateways
+		in.ensure()
+		if in.ReferralPercent < 0 || in.ReferralPercent > 100 ||
+			in.CampaignPercent < 0 || in.CampaignPercent > 100 ||
+			in.FirstBuyPercent < 0 || in.FirstBuyPercent > 100 ||
+			in.CardCashbackPercent < 0 || in.CardCashbackPercent > 100 {
+			return nil, fmt.Errorf("percent out of range")
+		}
+		for _, img := range []string{in.LogoData, in.PanelLogoData, in.BannerData} {
+			if len(img) > 900_000 {
+				return nil, fmt.Errorf("image too large (max ~600 KiB)")
+			}
+		}
+		for _, img := range in.SectionBanners {
+			if len(img) > 900_000 {
+				return nil, fmt.Errorf("banner image too large (max ~600 KiB)")
+			}
+		}
+		st.Shop = in
+		save()
+		return map[string]any{"saved": true}, nil
+
+	case "save_gateway":
+		var in struct {
+			ID      string            `json:"id"`
+			Enabled bool              `json:"enabled"`
+			Fields  map[string]string `json:"fields"`
+			Clear   []string          `json:"clear"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		def, ok := salesGatewayDefByID(in.ID)
+		if !ok {
+			return nil, fmt.Errorf("unknown gateway")
+		}
+		cfg := shop.Gateways[in.ID]
+		if cfg == nil {
+			cfg = &salesGatewayConfig{Fields: map[string]string{}}
+			shop.Gateways[in.ID] = cfg
+		}
+		if cfg.Fields == nil {
+			cfg.Fields = map[string]string{}
+		}
+		allowed := map[string]bool{}
+		for _, f := range def.Fields {
+			allowed[f.Name] = true
+		}
+		for k, v := range in.Fields {
+			if !allowed[k] {
+				continue
+			}
+			if strings.TrimSpace(v) == "" {
+				continue // blank keeps the stored secret/value
+			}
+			cfg.Fields[k] = strings.TrimSpace(v)
+		}
+		for _, k := range in.Clear {
+			delete(cfg.Fields, k)
+		}
+		cfg.Enabled = in.Enabled
+		save()
+		return map[string]any{"configured": cfg.configured(def)}, nil
+
+	case "save_payg":
+		var in paygSettings
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if err := ws.savePaygSettings(in); err != nil {
+			return nil, err
+		}
+		return map[string]any{"saved": true}, nil
+
+	case "bulk_price":
+		var in struct {
+			Percent     int  `json:"percent"`
+			EnabledOnly bool `json:"enabled_only"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if in.Percent < -90 || in.Percent > 500 {
+			return nil, fmt.Errorf("percent out of range")
+		}
+		changed := 0
+		for i := range bot.Plans {
+			if in.EnabledOnly && !bot.Plans[i].Enabled {
+				continue
+			}
+			bot.Plans[i].Price = bot.Plans[i].Price * int64(100+in.Percent) / 100
+			changed++
+		}
+		bot.PlansUpdatedAt = rt.now
+		ws.saveSalesBot(bot)
+		return map[string]any{"changed": changed}, nil
+
+	case "coupon_save":
+		var in salesCoupon
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		in.Code = normalizeCouponCode(in.Code)
+		if !couponCodeOK(in.Code) {
+			return nil, fmt.Errorf("code must be 3-32 chars A-Z 0-9 - _")
+		}
+		if in.Kind != "percent" && in.Kind != "fixed" && in.Kind != "gift" {
+			return nil, fmt.Errorf("unknown coupon kind")
+		}
+		if in.Value <= 0 || (in.Kind == "percent" && in.Value > 100) {
+			return nil, fmt.Errorf("invalid coupon value")
+		}
+		if old, ok := st.Coupons[in.Code]; ok {
+			in.UsedCount, in.UsedBy, in.CreatedAt = old.UsedCount, old.UsedBy, old.CreatedAt
+		} else {
+			in.CreatedAt = rt.now
+		}
+		cp := in
+		st.Coupons[in.Code] = &cp
+		save()
+		return map[string]any{"code": in.Code}, nil
+
+	case "coupon_delete":
+		var in struct {
+			Code string `json:"code"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		delete(st.Coupons, normalizeCouponCode(in.Code))
+		save()
+		return map[string]any{"deleted": true}, nil
+
+	case "wallet_adjust":
+		var in struct {
+			UserID int64 `json:"user_id"`
+			Delta  int64 `json:"delta"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if in.UserID == 0 || in.Delta == 0 {
+			return nil, fmt.Errorf("user_id and a non-zero delta are required")
+		}
+		balance, ok := rt.walletMove(in.UserID, in.Delta, "admin_adjust", "")
+		if !ok {
+			return nil, fmt.Errorf("balance would go negative")
+		}
+		save()
+		lang := rt.langOf(in.UserID)
+		_ = rt.sendHTML(in.UserID, fmt.Sprintf(shopText(lang,
+			"👛 موجودی کیف پول شما توسط مدیریت تغییر کرد.\nموجودی تازه: <b>%s</b>",
+			"👛 Your wallet balance was adjusted by the admin.\nNew balance: <b>%s</b>"),
+			sbFormatPrice(balance, lang)), inlineKeyboard(sbMainRow(lang)))
+		return map[string]any{"balance": balance}, nil
+
+	case "user_block":
+		var in struct {
+			UserID  int64 `json:"user_id"`
+			Blocked bool  `json:"blocked"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if in.Blocked {
+			st.BlockedUsers[strconv.FormatInt(in.UserID, 10)] = true
+		} else {
+			delete(st.BlockedUsers, strconv.FormatInt(in.UserID, 10))
+		}
+		save()
+		return map[string]any{"blocked": in.Blocked}, nil
+
+	case "bulk_users":
+		var in struct {
+			Mode    string `json:"mode"` // bot|panel|smart
+			Amount  int64  `json:"amount"`
+			Days    int    `json:"days"`
+			Confirm bool   `json:"confirm"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if !in.Confirm {
+			return nil, fmt.Errorf("bulk action needs confirmation")
+		}
+		charged, extended := 0, 0
+		if in.Amount > 0 {
+			for _, u := range st.Users {
+				if u == nil || st.BlockedUsers[strconv.FormatInt(u.ID, 10)] {
+					continue
+				}
+				if in.Mode == "panel" || in.Mode == "smart" {
+					if ws.creditPanelWalletByTelegram(u.ID, in.Amount) {
+						charged++
+						continue
+					}
+					if in.Mode == "panel" {
+						continue
+					}
+				}
+				if _, ok := rt.walletMove(u.ID, in.Amount, "admin_adjust", ""); ok {
+					charged++
+				}
+			}
+		}
+		if in.Days > 0 && ws.clients != nil {
+			seen := map[string]bool{}
+			for _, sub := range st.Subscriptions {
+				if seen[sub.PanelClientID] {
+					continue
+				}
+				seen[sub.PanelClientID] = true
+				if err := ws.clients.RenewClient(sub.PanelClientID, in.Days); err == nil {
+					extended++
+				}
+			}
+		}
+		save()
+		return map[string]any{"charged": charged, "extended": extended}, nil
+
+	case "ticket_reply":
+		var in struct {
+			ID   int64  `json:"id"`
+			Text string `json:"text"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		t, ok := st.Tickets[strconv.FormatInt(in.ID, 10)]
+		if !ok || strings.TrimSpace(in.Text) == "" {
+			return nil, fmt.Errorf("ticket or text missing")
+		}
+		t.Messages = append(t.Messages, salesTicketMsg{From: "admin", Text: strings.TrimSpace(in.Text), At: rt.now})
+		t.Status = "answered"
+		t.UpdatedAt = rt.now
+		save()
+		lang := rt.langOf(t.TelegramUserID)
+		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf("🎫 <b>%s #%d</b>\n\n%s",
+			shopText(lang, "پاسخ پشتیبانی", "Support reply"), t.ID, sbEsc(strings.TrimSpace(in.Text))),
+			inlineKeyboard(sbMainRow(lang)))
+		return map[string]any{"answered": true}, nil
+
+	case "ticket_close":
+		var in struct {
+			ID int64 `json:"id"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		t, ok := st.Tickets[strconv.FormatInt(in.ID, 10)]
+		if !ok {
+			return nil, fmt.Errorf("ticket not found")
+		}
+		t.Status = "closed"
+		t.UpdatedAt = rt.now
+		save()
+		lang := rt.langOf(t.TelegramUserID)
+		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf(shopText(lang,
+			"🎫 تیکت #%d بسته شد.", "🎫 Ticket #%d was closed."), in.ID),
+			inlineKeyboard(sbMainRow(lang)))
+		return map[string]any{"closed": true}, nil
+
+	case "order_decide":
+		var in struct {
+			ID     string `json:"id"`
+			Action string `json:"action"` // approve|reject
+			Reason string `json:"reason"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		order, ok := st.Orders[in.ID]
+		if !ok {
+			return nil, fmt.Errorf("order not found")
+		}
+		if order.Status != "pending" && order.Status != "provisioning" && order.Status != "awaiting_payment" {
+			return nil, fmt.Errorf("order already decided")
+		}
+		reason := in.Reason
+		if reason == "" {
+			reason = "other"
+		}
+		// Same code path as the bot admin button.
+		cb := &tgCallback{ID: "panel", From: &tgUser{ID: rt.managerChatID()}}
+		data := "order:approve:" + in.ID
+		if in.Action == "reject" {
+			// ord:rj:<id>:<picker> — map free reason onto picker keys.
+			pick := "5"
+			for k, v := range sbRejectPicker {
+				if v == reason {
+					pick = k
+				}
+			}
+			data = "ord:rj:" + in.ID + ":" + pick
+		}
+		rt.decideOrder(rt.managerChatID(), cb, data)
+		return map[string]any{"status": st.Orders[in.ID].Status}, nil
+
+	case "broadcast_send":
+		var in struct {
+			Audience string `json:"audience"`
+			Text     string `json:"text"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Text) == "" {
+			return nil, fmt.Errorf("message text is empty")
+		}
+		sent := rt.doBroadcastAudience(in.Audience, strings.TrimSpace(in.Text))
+		return map[string]any{"sent": sent}, nil
+
+	case "broadcast_schedule":
+		var in struct {
+			Audience   string `json:"audience"`
+			Text       string `json:"text"`
+			DelayHours int    `json:"delay_hours"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Text) == "" || in.DelayHours < 0 {
+			return nil, fmt.Errorf("text and delay are required")
+		}
+		item := salesScheduledBroadcast{
+			ID: sbRandomHex(6), Audience: in.Audience,
+			Text:   strings.TrimSpace(in.Text),
+			SendAt: rt.now + int64(in.DelayHours)*3600,
+		}
+		shop.Scheduled = append(shop.Scheduled, item)
+		save()
+		return map[string]any{"id": item.ID, "send_at": item.SendAt}, nil
+
+	case "broadcast_cancel":
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		out := shop.Scheduled[:0]
+		for _, item := range shop.Scheduled {
+			if item.ID != in.ID || item.SentAt != 0 {
+				out = append(out, item)
+			}
+		}
+		shop.Scheduled = out
+		save()
+		return map[string]any{"cancelled": true}, nil
+
+	case "gateway_test":
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		order := &salesBotOrder{
+			ID: sbRandomHex(8), Kind: "gateway_test", Price: 1000,
+			PayMethod: "online", Status: "awaiting_payment",
+			CreatedAt: rt.now, UpdatedAt: rt.now,
+		}
+		if st.Orders == nil {
+			st.Orders = map[string]*salesBotOrder{}
+		}
+		st.Orders[order.ID] = order
+		save()
+		payURL, note, err := rt.startOnlinePayment(order, in.ID)
+		if err != nil {
+			delete(st.Orders, order.ID)
+			save()
+			return nil, err
+		}
+		return map[string]any{"pay_url": payURL, "note": note, "order_id": order.ID}, nil
+
+	case "join_test":
+		results := []map[string]any{}
+		for _, ch := range shop.JoinChannels {
+			ok, detail := rt.testJoinChannel(ch)
+			results = append(results, map[string]any{"chat": ch.Chat, "ok": ok, "detail": detail})
+		}
+		return map[string]any{"results": results}, nil
+
+	case "report_now":
+		sent := rt.sendDailyReport(true)
+		return map[string]any{"sent": sent}, nil
+
+	case "backup_export":
+		// Settings/plans/coupons/admins — no bot token, no gateway secrets.
+		shopCopy := *shop
+		shopCopy.Gateways = nil
+		return map[string]any{
+			"format": "RMD-SALES-BACKUP-1",
+			"plans":  bot.Plans,
+			"config": service.LoadSalesBotConfig(ws.db),
+			"shop":   shopCopy,
+			"coupons": func() []*salesCoupon {
+				out := []*salesCoupon{}
+				for _, c := range st.Coupons {
+					out = append(out, c)
+				}
+				return out
+			}(),
+		}, nil
+
+	case "backup_restore":
+		var in struct {
+			Format  string              `json:"format"`
+			Plans   []service.SalesPlan `json:"plans"`
+			Shop    *salesShopConfig    `json:"shop"`
+			Coupons []*salesCoupon      `json:"coupons"`
+			Confirm bool                `json:"confirm"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if !in.Confirm || in.Format != "RMD-SALES-BACKUP-1" {
+			return nil, fmt.Errorf("not an RMD sales backup or not confirmed")
+		}
+		if in.Plans != nil {
+			allowed, _ := ws.allowedPlans()
+			plans, err := service.ValidateSalesPlans(in.Plans, allowed)
+			if err != nil {
+				return nil, err
+			}
+			bot.Plans = plans
+			bot.PlansUpdatedAt = rt.now
+			ws.saveSalesBot(bot)
+		}
+		if in.Shop != nil {
+			in.Shop.Gateways = shop.Gateways
+			in.Shop.ensure()
+			st.Shop = *in.Shop
+		}
+		if in.Coupons != nil {
+			st.Coupons = map[string]*salesCoupon{}
+			for _, c := range in.Coupons {
+				if c != nil && couponCodeOK(normalizeCouponCode(c.Code)) {
+					c.Code = normalizeCouponCode(c.Code)
+					st.Coupons[c.Code] = c
+				}
+			}
+		}
+		save()
+		return map[string]any{"restored": true}, nil
+	}
+	return nil, fmt.Errorf("unknown action %q", req.Action)
+}
+
+// creditPanelWalletByTelegram tops up the PAYG panel wallet of the
+// reseller this Telegram user bought (bulk charge smart/panel modes).
+func (ws *WebServer) creditPanelWalletByTelegram(telegramID, amount int64) bool {
+	if ws.db == nil || amount <= 0 {
+		return false
+	}
+	resellers, err := ws.db.ListResellers()
+	if err != nil {
+		return false
+	}
+	for _, r := range resellers {
+		if r.BotAdminTelegramID != strconv.FormatInt(telegramID, 10) {
+			continue
+		}
+		_, _, err := ws.creditResellerWallet(r.ID, amount, "admin_adjust", "", time.Now().Unix(), "شارژ همگانی")
+		return err == nil
+	}
+	return false
+}

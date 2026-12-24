@@ -1,13 +1,16 @@
-import { App, Button, Card, Form, Input, InputNumber, Switch, Typography } from 'antd'
+import { App, Button, Card, Form, Input, InputNumber, Popconfirm, Space, Switch, Typography, Upload } from 'antd'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { post } from '../../api/client'
+import { api, getToken, post } from '../../api/client'
 import type { SubscriptionConfig } from '../../api/types'
 import { errText, useConfig } from '../../lib/panel'
 
 export default function SubscriptionTab() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const fa = i18n.language === 'fa'
+  const [logoVer, setLogoVer] = useState(0)
+  const [logoErr, setLogoErr] = useState(false)
   const { message } = App.useApp()
   const qc = useQueryClient()
   const { data: cfg } = useConfig()
@@ -62,6 +65,71 @@ export default function SubscriptionTab() {
         </Form.Item>
         <Form.Item label={t('settings.subscription.origin')}>
           <code dir="ltr" style={{ wordBreak: 'break-all' }}>{cfg?.subscription_origin || t('settings.subscription.noOrigin')}</code>
+        </Form.Item>
+
+        <Form.Item label={fa ? 'لوگوی پورتال اشتراک' : 'Subscription portal logo'} help={fa ? 'PNG/JPG/WebP تا ۵۱۲ کیلوبایت' : 'PNG/JPG/WebP, up to 512 KiB'}>
+          <Space wrap>
+            {!logoErr && (
+              <img
+                src={`${api('/api/settings/subscription/logo')}?v=${logoVer}`}
+                alt=""
+                width={48}
+                height={48}
+                style={{ objectFit: 'contain', borderRadius: 8 }}
+                onError={() => setLogoErr(true)}
+              />
+            )}
+            <Upload
+              accept="image/png,image/jpeg,image/webp"
+              showUploadList={false}
+              customRequest={async ({ file, onSuccess, onError }) => {
+                const fd = new FormData()
+                fd.append('logo', file as File)
+                try {
+                  const res = await fetch(api('/api/settings/subscription/logo'), {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${getToken()}` },
+                    body: fd,
+                  })
+                  if (!res.ok) {
+                    const body = await res.json().catch(() => null)
+                    throw new Error(body?.error ?? res.statusText)
+                  }
+                  setLogoErr(false)
+                  setLogoVer((v) => v + 1)
+                  void message.success(fa ? 'لوگو ذخیره شد' : 'Logo saved')
+                  onSuccess?.({})
+                } catch (e) {
+                  void message.error(errText(e, fa ? 'آپلود نشد' : 'Upload failed'))
+                  onError?.(e as Error)
+                }
+              }}
+            >
+              <Button>{fa ? 'آپلود لوگو' : 'Upload logo'}</Button>
+            </Upload>
+            <Popconfirm
+              title={fa ? 'لوگو حذف شود؟' : 'Remove the logo?'}
+              okText={fa ? 'حذف' : 'Remove'}
+              okButtonProps={{ danger: true }}
+              cancelText={t('common.cancel')}
+              onConfirm={async () => {
+                try {
+                  const res = await fetch(api('/api/settings/subscription/logo'), {
+                    method: 'DELETE',
+                    headers: { Authorization: `Bearer ${getToken()}` },
+                  })
+                  if (!res.ok) throw new Error(res.statusText)
+                  setLogoErr(true)
+                  setLogoVer((v) => v + 1)
+                  void message.success(fa ? 'لوگو حذف شد' : 'Logo removed')
+                } catch (e) {
+                  void message.error(errText(e, fa ? 'حذف نشد' : 'Delete failed'))
+                }
+              }}
+            >
+              <Button danger>{fa ? 'حذف لوگو' : 'Remove logo'}</Button>
+            </Popconfirm>
+          </Space>
         </Form.Item>
         <Button type="primary" loading={save.isPending} disabled={!sub} onClick={() => sub && save.mutate(sub)}>
           {t('shared.save')}

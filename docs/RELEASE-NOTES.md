@@ -1,6 +1,14 @@
-# RMD PANEL v1.0.34
+# RMD PANEL v1.0.35
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.35
+
+- پنل کلاسیک سرور کامل برداشته شد؛ همه قابلیت‌هایش (نمودار QPS و کوئری‌های اخیر داشبورد، Diagnostics/Flush/ریست runtime، توکن‌های DoH، لوگوی پورتال، حذف توکن ربات، اسنیپت API v2، راهنمای فارسی، مودال رمز ضعیف، خروج با باطل‌کردن نشست، اسلاگ کاربر و انتخاب همه سیاست‌ها) به پنل React منتقل شدند. لینک‌های قدیمی `/dash/...` به معادل React ریدایرکت می‌شوند.
+- سایدبار پنل سرور دقیقاً مثل پنل هاست شد: تنظیمات آکاردئونی، تم‌های اشتراک (۱۲ تم آماده + وارد کردن تم) و «پنل تحت وب ربات» با همان سه گروه و ۲۷ بخش هاست — هر بخش صفحه واقعی خودش را دارد و روی ربات و مینی‌اپ اثر می‌گذارد.
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.35: the classic server dashboard is removed; every capability moved into the React panel, whose sidebar now matches the host panel exactly (settings accordion, subscription themes, and the full 27-page bot web panel wired to the bot and mini app). Old `/dash/...` links redirect to the React equivalent. The node install command is unchanged.
 
 ## تازه‌های v1.0.34
 

@@ -436,6 +436,9 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 	return map[string]any{
 		"dns_enabled": rt.ws.dnsSellEnabled(), "panel": panel,
 		"lang": lang, "brand": brand,
+		"accent": rt.shop().AccentColor, "logo": rt.shop().PanelLogoData,
+		"trust": map[string]any{"enabled": rt.shop().TrustEnabled && shopBool(rt.shop().TrustShowButton, true),
+			"title": rt.shop().TrustTitle, "link": rt.shop().TrustLink},
 		"rules_accepted": rt.rulesAccepted(u),
 		"rules_fa":       rt.rulesFA(), "rules_en": rt.rulesEN(),
 		"wallet_enabled": rt.walletEnabled(),

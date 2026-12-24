@@ -490,9 +490,17 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 	}
 	wallet := &database.ResellerWallet{ResellerID: reseller.ID, CreatedAt: now, UpdatedAt: now}
 	if trial {
+		days := rt.shop().PanelTrialDays
+		if days < 1 {
+			days = 1
+		}
+		maxUsers := rt.shop().PanelTrialCap
+		if maxUsers < 1 {
+			maxUsers = 5
+		}
 		wallet.BillingMode = database.BillingTrial
-		wallet.TrialEndsAt = now + 24*3600
-		reseller.MaxUsers = 5
+		wallet.TrialEndsAt = now + int64(days)*24*3600
+		reseller.MaxUsers = maxUsers
 		reseller.ExpiresAt = wallet.TrialEndsAt
 		_ = ws.db.SaveReseller(*reseller)
 	} else {
@@ -717,9 +725,17 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 
 func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser) {
 	u.clearSession()
+	if rt.salesPaused(true) && !rt.isAdmin(u.ID) && rt.ws.resellerByTelegramID(u.ID) == nil {
+		rt.showPaused(chatID, lang)
+		return
+	}
+	if !rt.joinGateOK(chatID, lang, u.ID) {
+		return
+	}
 	ws := rt.ws
 	settings := ws.loadPaygSettings()
-	lines := []string{shopText(lang, "🖥 <b>پنل فروش DNS</b>", "🖥 <b>DNS sales panel</b>"), ""}
+	rt.sendBanner(chatID, "panel")
+	lines := []string{rt.introLine("panel_intro") + shopText(lang, "🖥 <b>پنل فروش DNS</b>", "🖥 <b>DNS sales panel</b>"), ""}
 	rows := [][]map[string]any{}
 	if existing := ws.resellerByTelegramID(u.ID); existing != nil {
 		wallet, _ := ws.db.GetResellerWallet(existing.ID)

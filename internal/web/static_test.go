@@ -314,7 +314,7 @@ func TestStaticPathHandling(t *testing.T) {
 		// which http.FileServer would have provided. Traversal collapses through
 		// path.Clean and then simply misses the map. Keys are case-sensitive, because
 		// embed keys are.
-		{"/", http.StatusOK},
+		{"/", http.StatusNotFound},
 		{"/index.html", http.StatusOK},
 		{"/js/app.js", http.StatusOK},
 		{"/js/", http.StatusNotFound},
@@ -348,8 +348,8 @@ func TestStaticSurvivesAnEmptyAssetTree(t *testing.T) {
 		}
 
 		w := httptest.NewRecorder()
-		if s.serveIndex(w, httptest.NewRequest(http.MethodGet, "/dashboard", nil), "") {
-			t.Errorf("%s: serveIndex reported success with no index.html", name)
+		if s.serveGuide(w, httptest.NewRequest(http.MethodGet, "/guide-fa.html", nil)) {
+			t.Errorf("%s: serveGuide reported success with no guide embedded", name)
 		}
 	}
 }
@@ -362,12 +362,12 @@ func TestStaticSurvivesAnEmptyAssetTree(t *testing.T) {
 //
 // v2.1 Phase 2 removed "/" from this list on purpose: the root serves the
 // Matrix landing page now (landing_test.go), not the dashboard document.
-func TestSPARoutesRevalidateThroughTheAssetServer(t *testing.T) {
+func TestEmbeddedAssetsRevalidateThroughTheAssetServer(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
 	h := ws.buildAdminHandler()
 
-	for _, route := range []string{"/dashboard", "/panel", "/settings", "/clients"} {
+	for _, route := range []string{"/guide-fa.html", "/login.html", "/css/portal.css", "/js/portal.js"} {
 		req := httptest.NewRequest(http.MethodGet, route, nil)
 		req.Header.Set("Accept-Encoding", "gzip")
 		w := httptest.NewRecorder()
@@ -384,9 +384,7 @@ func TestSPARoutesRevalidateThroughTheAssetServer(t *testing.T) {
 		if got := w.Header().Get("Content-Encoding"); got != "gzip" {
 			t.Errorf("GET %s → Content-Encoding %q, want gzip", route, got)
 		}
-		if body := gunzip(t, w.Body.Bytes()); !bytes.Contains(body, []byte("<!DOCTYPE html>")) {
-			t.Errorf("GET %s did not return the dashboard document", route)
-		}
+		_ = gunzip(t, w.Body.Bytes())
 
 		req = httptest.NewRequest(http.MethodGet, route, nil)
 		req.Header.Set("Accept-Encoding", "gzip")
@@ -413,7 +411,7 @@ func TestUnusableVendorStylesheetIsNotEmbedded(t *testing.T) {
 	defer cleanup()
 	h := ws.buildAdminHandler()
 
-	for _, gone := range []string{"/css/tailwind.min.css", "/js/tailwind.js"} {
+	for _, gone := range []string{"/css/tailwind.min.css", "/js/tailwind.js", "/index.html", "/css/style.css", "/css/tailwind.purged.css", "/css/modern.css", "/js/app.js", "/js/i18n.js", "/js/feather.min.js", "/js/chart.umd.min.js", "/js/modules/twofa.js"} {
 		req := httptest.NewRequest(http.MethodGet, gone, nil)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
@@ -428,8 +426,8 @@ func TestUnusableVendorStylesheetIsNotEmbedded(t *testing.T) {
 	// compression that make a reload cheap. These are the real vendored files, so
 	// the byte counts here are the ones the operator's browser actually downloads.
 	for _, asset := range []string{
-		"/index.html", "/css/style.css", "/css/tailwind.purged.css", "/js/app.js",
-		"/js/feather.min.js", "/js/chart.umd.min.js",
+		"/login.html", "/guide-fa.html", "/css/portal.css", "/js/portal.js",
+		"/swagger/swagger-ui.css", "/swagger/swagger-ui-bundle.js",
 	} {
 		req := httptest.NewRequest(http.MethodGet, asset, nil)
 		req.Header.Set("Accept-Encoding", "gzip")

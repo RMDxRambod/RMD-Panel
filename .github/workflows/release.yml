@@ -30,7 +30,7 @@ jobs:
           node-version: '22'
 
       - name: Check generated dashboard assets
-        run: node tools/build-web-assets.mjs --check
+        run: node tools/render-guide.mjs --check
 
       - name: React panel builds and is up to date
         working-directory: frontend
@@ -40,7 +40,7 @@ jobs:
           git diff --exit-code -- ../web/ui
 
       - name: Dashboard chart regression tests
-        run: node --test tests/web/*.test.cjs
+        run: node --test frontend/tests/qps-chart.test.mjs
 
       - name: Maintenance script regression tests
         run: |

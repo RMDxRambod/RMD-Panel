@@ -53,22 +53,8 @@ type staticAsset struct {
 // reduce to.
 type staticServer struct {
 	assets map[string]*staticAsset
-	index  *staticAsset
 
-	// prefixedIndex caches the dashboard document rewritten for one admin
-	// namespace. Since v2.1 the SPA is served below a generated 16-hex path,
-	// but index.html was written when the panel lived at the host root: its
-	// stylesheet and script tags name /css/... and /js/... absolutely, and a
-	// browser landing on /<admin-path>/dash/ resolved them against the host
-	// root — where nothing has been mounted since v2.1 — and drew a styled-
-	// nothing page full of 404s. The fix serves the document with those
-	// references rewritten below the live prefix. Only one namespace is live
-	// at a time (a regeneration retires the old one along with every session),
-	// so a single slot is the whole cache; a miss costs one pass of string
-	// replacement over the document.
 	prefixMu sync.Mutex
-	prefix   string
-	prefixed *staticAsset
 
 	// loginRaw is the pristine embedded login document; loginDoc is the copy
 	// rewritten for one admin namespace, cached the same way the dashboard
@@ -100,7 +86,6 @@ func newStaticServer(fsys fs.FS) *staticServer {
 		return nil
 	})
 
-	s.index = s.assets["index.html"]
 	return s
 }
 
@@ -229,48 +214,28 @@ func (s *staticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // attacker-controlled and cleaning it costs nothing.
 func (s *staticServer) lookup(p string) *staticAsset {
 	if p == "" || p == "/" {
-		return s.index
+		return nil
 	}
 	key := strings.TrimPrefix(path.Clean("/"+p), "/")
 	if key == "" {
-		return s.index
+		return nil
 	}
 	return s.assets[key]
 }
 
-// assetPathPrefixes are the root-absolute prefixes inside index.html that name
-// the panel's own assets. The document was written for the pre-v2.1 root
-// mount; every reference below these prefixes has to be moved under the
-// install's admin namespace or the browser resolves it against the host root,
-// where the dashboard's assets have not been served since v2.1. Only the five
-// literal tags the document actually carries are rewritten — see
-// TestDashboardDocumentReferencesAssetsUnderTheAdminPrefix.
-var assetPathPrefixes = []string{
-	"/css/", "/js/", "/fonts/", "/swagger/",
-}
-
-// prefixDocument rewrites index.html's root-absolute asset references to sit
-// below the given admin namespace, returning the result as an asset that
-// carries its own validator and pre-compressed body. The input is the server's
-// own embedded document, so the exact byte pattern of each reference is known:
-// attribute opens with `="`, the value is root-absolute, and the attribute
-// closes at the next `"`. Anything that does not match that shape — data: URIs,
-// ?lang= links, scheme and protocol-relative URLs — is passed through
-// untouched.
-func (s *staticServer) prefixDocument(adminPath string) *staticAsset {
-	if adminPath == "" {
-		return s.index
+// serveGuide writes the standalone Persian guide document.
+func (s *staticServer) serveGuide(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return true
 	}
-	prefix := "/" + adminPath
-	html := string(s.index.body)
-	for _, p := range assetPathPrefixes {
-		html = strings.ReplaceAll(html, `="`+p, `="`+prefix+p)
+	a := s.assets["guide-fa.html"]
+	if a == nil {
+		return false
 	}
-	// The docs anchor is the one absolute reference that is not an asset, and
-	// app.js also rewrites it at runtime; rewriting it here keeps the link
-	// correct before any script runs.
-	html = strings.ReplaceAll(html, `href="/api/v1/docs"`, `href="`+prefix+`/api/v1/docs"`)
-	return newStaticAsset("index.html", []byte(html))
+	s.write(w, r, a)
+	return true
 }
 
 // assets map, so a build that carries the embed cannot miss it; newStaticServer
@@ -307,35 +272,6 @@ func (s *staticServer) serveLogin(w http.ResponseWriter, r *http.Request, adminP
 		s.loginPrefix = adminPath
 	}
 	doc := s.loginDoc
-	s.prefixMu.Unlock()
-
-	s.write(w, r, doc)
-	return true
-}
-
-// serveIndex answers one of the SPA's client-side routes with index.html, with the
-// same validator and compression as any other asset. It reports false when the
-// dashboard was not embedded at all, which lets the caller answer 404 rather than
-// an empty 200.
-//
-// The document is served rewritten below the given admin namespace: index.html
-// names its stylesheets and scripts root-absolute, and since v2.1 those paths
-// resolve against the host root where nothing is mounted. adminPath comes from
-// the caller because the static server has no access to the settings record.
-func (s *staticServer) serveIndex(w http.ResponseWriter, r *http.Request, adminPath string) bool {
-	if s.index == nil {
-		return false
-	}
-
-	// One cached rewrite per namespace. The slot changes only when an operator
-	// regenerates the admin path, and that flow invalidates every session, so a
-	// stale entry cannot be observed by a browser that would still load it.
-	s.prefixMu.Lock()
-	if s.prefixed == nil || s.prefix != adminPath {
-		s.prefixed = s.prefixDocument(adminPath)
-		s.prefix = adminPath
-	}
-	doc := s.prefixed
 	s.prefixMu.Unlock()
 
 	s.write(w, r, doc)

@@ -37,15 +37,154 @@ const (
 
 // salesShopConfig is the operator's shop configuration, edited from
 // the bot's admin section (the panel UI is untouched by this layer).
+type salesLayout struct {
+	Order   []string `json:"order,omitempty"`
+	Hidden  []string `json:"hidden,omitempty"`
+	Columns int      `json:"columns,omitempty"`
+}
+
+type salesJoinChannel struct {
+	Chat  string `json:"chat"`
+	Title string `json:"title,omitempty"`
+	Link  string `json:"link,omitempty"`
+}
+
+type salesGuideItem struct {
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+	Enabled bool   `json:"enabled"`
+}
+
+type salesCustomButton struct {
+	Label   string `json:"label"`
+	URL     string `json:"url,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Enabled bool   `json:"enabled"`
+}
+
+type salesScheduledBroadcast struct {
+	ID        string `json:"id"`
+	Audience  string `json:"audience"`
+	Text      string `json:"text"`
+	SendAt    int64  `json:"send_at"`
+	SentAt    int64  `json:"sent_at,omitempty"`
+	SentCount int    `json:"sent_count,omitempty"`
+}
+
+// salesShopConfig is the operator's shop configuration. The extended
+// fields mirror the host panel's bot web panel (Faoxima tree): every
+// page there edits this one record and the bot runtime reads it, so a
+// save in the web panel changes the live bot. Pointer bools are
+// default-on switches (nil = on, preserving pre-1.0.35 behaviour).
 type salesShopConfig struct {
 	Gateways        map[string]*salesGatewayConfig `json:"gateways,omitempty"`
 	ReferralPercent int                            `json:"referral_percent,omitempty"`
 	WalletDisabled  bool                           `json:"wallet_disabled,omitempty"`
+
+	ExtraAdmins    []int64           `json:"extra_admins,omitempty"`
+	Features       map[string]bool   `json:"features,omitempty"`
+	AntispamMax    int               `json:"antispam_max,omitempty"`
+	AntispamWin    int               `json:"antispam_window,omitempty"`
+	Reactions      map[string]string `json:"reactions,omitempty"`
+	PauseDNS       bool              `json:"pause_dns,omitempty"`
+	PausePanel     bool              `json:"pause_panel,omitempty"`
+	PendingLimit   *int              `json:"pending_limit,omitempty"`
+	ReminderDays   []int             `json:"reminder_days,omitempty"`
+	DailyReport    *bool             `json:"daily_report,omitempty"`
+	MiniAppOn      *bool             `json:"miniapp_enabled,omitempty"`
+	MiniAppText    string            `json:"miniapp_button_text,omitempty"`
+	PanelTrialDays int               `json:"panel_trial_days,omitempty"`
+	PanelTrialCap  int               `json:"panel_trial_max_users,omitempty"`
+
+	PayCard             *bool   `json:"pay_card,omitempty"`
+	PayWallet           *bool   `json:"pay_wallet,omitempty"`
+	MinCharge           int64   `json:"min_charge,omitempty"`
+	MaxCharge           int64   `json:"max_charge,omitempty"`
+	ChargeAmounts       []int64 `json:"charge_amounts,omitempty"`
+	CardReviewMode      string  `json:"card_review_mode,omitempty"`
+	CardAutoMinutes     int     `json:"card_auto_minutes,omitempty"`
+	CardCashbackPercent int     `json:"card_cashback_percent,omitempty"`
+	CardShowAfterFirst  bool    `json:"card_show_after_first,omitempty"`
+
+	CampaignEnabled   bool   `json:"campaign_enabled,omitempty"`
+	CampaignPercent   int    `json:"campaign_percent,omitempty"`
+	CampaignTitle     string `json:"campaign_title,omitempty"`
+	CampaignEndsAt    int64  `json:"campaign_ends_at,omitempty"`
+	FirstBuyPercent   int    `json:"first_buy_percent,omitempty"`
+	CapAlertRemaining int    `json:"cap_alert_remaining,omitempty"`
+
+	TicketDepartments []string           `json:"ticket_departments,omitempty"`
+	JoinChannels      []salesJoinChannel `json:"join_channels,omitempty"`
+	ReportChat        string             `json:"report_chat,omitempty"`
+	ReportTopics      map[string]int64   `json:"report_topics,omitempty"`
+	Texts             map[string]string  `json:"texts,omitempty"`
+	Education         []salesGuideItem   `json:"education,omitempty"`
+	DonateURL         string             `json:"donate_url,omitempty"`
+
+	MenuLayout     salesLayout         `json:"menu_layout,omitempty"`
+	ProfileLayout  salesLayout         `json:"profile_layout,omitempty"`
+	CustomButtons  []salesCustomButton `json:"custom_buttons,omitempty"`
+	ButtonStyle    string              `json:"button_style,omitempty"`
+	ButtonStyles   map[string]string   `json:"button_styles,omitempty"`
+	AccentColor    string              `json:"accent_color,omitempty"`
+	LogoData       string              `json:"logo_data,omitempty"`
+	PanelLogoData  string              `json:"panel_logo_data,omitempty"`
+	BannerData     string              `json:"banner_data,omitempty"`
+	SectionBanners map[string]string   `json:"section_banners,omitempty"`
+
+	TrustEnabled       bool   `json:"trust_enabled,omitempty"`
+	TrustChat          string `json:"trust_chat,omitempty"`
+	TrustTitle         string `json:"trust_title,omitempty"`
+	TrustLink          string `json:"trust_link,omitempty"`
+	TrustPostPurchases *bool  `json:"trust_post_purchases,omitempty"`
+	TrustShowButton    *bool  `json:"trust_show_button,omitempty"`
+
+	MiscReceiptToTopic bool  `json:"misc_receipt_to_topic,omitempty"`
+	MiscGetLinkButton  *bool `json:"misc_get_link_button,omitempty"`
+	MiscShowErrors     bool  `json:"misc_show_errors,omitempty"`
+
+	Scheduled         []salesScheduledBroadcast `json:"scheduled_broadcasts,omitempty"`
+	LastDailyReportAt int64                     `json:"last_daily_report_at,omitempty"`
+	LastCapAlertAt    int64                     `json:"last_cap_alert_at,omitempty"`
+}
+
+func shopBool(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+// featureOn: known features default on; an explicit false turns off.
+func (c *salesShopConfig) featureOn(key string) bool {
+	if c.Features == nil {
+		return true
+	}
+	on, ok := c.Features[key]
+	return !ok || on
 }
 
 func (c *salesShopConfig) ensure() {
 	if c.Gateways == nil {
 		c.Gateways = map[string]*salesGatewayConfig{}
+	}
+	if c.Features == nil {
+		c.Features = map[string]bool{}
+	}
+	if c.Reactions == nil {
+		c.Reactions = map[string]string{}
+	}
+	if c.Texts == nil {
+		c.Texts = map[string]string{}
+	}
+	if c.ButtonStyles == nil {
+		c.ButtonStyles = map[string]string{}
+	}
+	if c.SectionBanners == nil {
+		c.SectionBanners = map[string]string{}
+	}
+	if c.ReportTopics == nil {
+		c.ReportTopics = map[string]int64{}
 	}
 	if c.ReferralPercent < 0 {
 		c.ReferralPercent = 0
@@ -60,7 +199,22 @@ func (rt *salesBotRuntime) shop() *salesShopConfig {
 	return &rt.state.Shop
 }
 
-func (rt *salesBotRuntime) walletEnabled() bool { return !rt.shop().WalletDisabled }
+func (rt *salesBotRuntime) walletEnabled() bool {
+	return !rt.shop().WalletDisabled && shopBool(rt.shop().PayWallet, true) && rt.featureOn("wallet")
+}
+
+func (rt *salesBotRuntime) cardEnabled() bool { return shopBool(rt.shop().PayCard, true) }
+
+func (rt *salesBotRuntime) topupLimits() (int64, int64) {
+	lo, hi := int64(shopTopupMin), int64(shopTopupMax)
+	if rt.shop().MinCharge > 0 {
+		lo = rt.shop().MinCharge
+	}
+	if rt.shop().MaxCharge > 0 {
+		hi = rt.shop().MaxCharge
+	}
+	return lo, hi
+}
 
 // enabledGateways lists configured+enabled gateways in registry order.
 func (rt *salesBotRuntime) enabledGateways() []salesGatewayDef {
@@ -394,6 +548,19 @@ func couponReasonText(lang, reason string) string {
 // carries (revalidated against the live coupon every time, so a
 // code disabled mid-checkout stops applying).
 func (rt *salesBotRuntime) sessionDiscount(sess salesBotSession, listPrice int64) int64 {
+	coupon := rt.couponDiscount(sess, listPrice)
+	// Campaign / first-buy percent applies to the remainder after
+	// the coupon, so the two never double-count.
+	if pct := rt.extraDiscountPercent(sess.UserID); pct > 0 && listPrice > coupon {
+		coupon += (listPrice - coupon) * int64(pct) / 100
+	}
+	if coupon > listPrice {
+		coupon = listPrice
+	}
+	return coupon
+}
+
+func (rt *salesBotRuntime) couponDiscount(sess salesBotSession, listPrice int64) int64 {
 	if sess.CouponCode == "" {
 		return 0
 	}
@@ -586,6 +753,7 @@ type salesTicket struct {
 	Username       string           `json:"username,omitempty"`
 	Messages       []salesTicketMsg `json:"messages,omitempty"`
 	Status         string           `json:"status"` // open|answered|closed
+	Department     string           `json:"department,omitempty"`
 	CreatedAt      int64            `json:"created_at"`
 	UpdatedAt      int64            `json:"updated_at"`
 }
@@ -601,11 +769,15 @@ func (rt *salesBotRuntime) openTicketCount() int {
 }
 
 func (rt *salesBotRuntime) createTicket(u *salesBotUser, text string) *salesTicket {
+	return rt.createTicketDept(u, text, "")
+}
+
+func (rt *salesBotRuntime) createTicketDept(u *salesBotUser, text, department string) *salesTicket {
 	rt.state.NextTicketID++
 	t := &salesTicket{
 		ID: rt.state.NextTicketID, TelegramUserID: u.ID, Username: u.Username,
 		Messages: []salesTicketMsg{{From: "buyer", Text: text, At: rt.now}},
-		Status:   "open", CreatedAt: rt.now, UpdatedAt: rt.now,
+		Status:   "open", Department: department, CreatedAt: rt.now, UpdatedAt: rt.now,
 	}
 	rt.state.Tickets[strconv.FormatInt(t.ID, 10)] = t
 	rt.saveState()
@@ -631,6 +803,7 @@ func (rt *salesBotRuntime) notifyAdminTicket(t *salesTicket) {
 		}
 		_ = rt.sendHTML(target, text, kb)
 	}
+	rt.reportToGroup("ticket", fmt.Sprintf("🎫 تیکت #%d (%s)", t.ID, t.Department))
 }
 
 func ticketStatusText(lang, status string) string {
@@ -738,6 +911,19 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 			rt.notifyAdminOrder(order)
 			return err
 		}
+		rt.afterOrderApproved(order)
+		rt.saveState()
+		return nil
+	}
+	if order.Kind == "gateway_test" {
+		// 1,000-toman gateway probe from the web panel: paying it
+		// proves the gateway + callback work; nothing is credited.
+		order.Status = "approved"
+		order.UpdatedAt = rt.now
+		rt.saveState()
+		for _, id := range rt.alertTargets() {
+			_ = rt.send(id, "✅ تست درگاه "+order.GatewayID+" موفق بود (۱٬۰۰۰ تومان).", nil)
+		}
 		return nil
 	}
 	if order.Kind == "topup" {
@@ -748,6 +934,7 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 			kind = "topup_card"
 		}
 		rt.walletMove(order.TelegramUserID, order.Price, kind, order.ID)
+		rt.afterOrderApproved(order)
 		rt.saveState()
 		rt.notifyWalletCredited(order)
 		return nil
@@ -781,6 +968,7 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 	sub.ExpiresAt = expiry
 	sub.UpdatedAt = rt.now
 	rt.applyReferralCommission(order)
+	rt.afterOrderApproved(order)
 	rt.saveState()
 	buyerLang := rt.langOf(order.TelegramUserID)
 	readyKey := "sub_ready"
@@ -925,6 +1113,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		rt.saveState()
 		payURL, note, err := rt.startOnlinePayment(order, gatewayID)
 		if err != nil {
+			rt.noteError("gateway %s: %v", gatewayID, err)
 			// The gateway never took the external share: return the
 			// debited wallet share exactly once, drop the shell
 			// order and free the code.
@@ -979,6 +1168,7 @@ func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 		rt.saveState()
 		payURL, note, err := rt.startOnlinePayment(order, gatewayID)
 		if err != nil {
+			rt.noteError("gateway %s: %v", gatewayID, err)
 			delete(rt.state.Orders, order.ID)
 			rt.saveState()
 			return nil, "", "", err
