@@ -50,6 +50,17 @@ UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 # آنجا symlink بکارد تا cp روت روی data.db/config بنویسد، یا محتوای
 # جعلی بگذارد تا rollback آن را به‌عنوان یونیت روت نصب کند.
 PREV_UNIT_FILE="${ENV_DIR}/rmd-panel.unit.prev"
+# وضعیت گواهی IP را خود باینری اینجا می‌نویسد (قرارداد ثابت با باینری):
+# ip, state (valid|pending|failed|disabled), https, not_after,
+# last_attempt_at, last_error_fa, next_retry_at. گواهی کنارش <IP>.crt است.
+IP_CERT_STATUS_FILE="/opt/whiteprivatedns/certs/acme/ip-cert-status.json"
+IP_CERT_FOUND=0
+IP_CERT_IP=""
+IP_CERT_STATE=""
+IP_CERT_HTTPS="false"
+IP_CERT_NOT_AFTER=""
+IP_CERT_ERROR_FA=""
+IP_CERT_NEXT_RETRY=""
 
 # ورودی‌ها: آرگومان بر متغیر محیطی اولویت دارد. فقط همین سه ورودی وجود
 # دارد؛ منبع دانلود/checksum هیچ overrideای ندارد.
@@ -96,10 +107,18 @@ RMD PANEL — نصب‌کنندهٔ پنل واحد (اوبونتو/دبیان،
                           را به IP همین سرور وصل کنید و پورت ۸۰ را باز بگذارید
                           تا گواهی صادر شود. دامنهٔ مثالی (example.com و مشابه)
                           قبول نمی‌شود؛ دامنهٔ واقعی خودتان را جایگزین کنید.
-  --ip                    نصب روی IP سرور بدون دامنه: پنل با HTTP روی
-                          http://<IP-سرور>:<پورت-پنل> بالا می‌آید. مینی‌اپ
-                          تلگرام، وبهوک ربات و گواهی HTTPS دامنهٔ واقعی
-                          می‌خواهد؛ بعداً با اجرای دوباره با --domain وصل می‌شود.
+  --ip                    نصب روی IP سرور بدون دامنه: پنل خودش برای IP عمومی
+                          سرور از Let's Encrypt گواهی کوتاه‌عمر (اعتبار حدود
+                          ۶ روز، تمدید خودکار) می‌گیرد و روی
+                          https://<IP-سرور>:<پورت-پنل> بالا می‌آید؛ پورت 80
+                          باید از اینترنت باز باشد. اگر صدور نشد، پنل موقت با
+                          HTTP می‌ماند و خودش دوره‌ای دوباره تلاش می‌کند.
+                          محدودیت تلگرام: وبهوک فقط پورت‌های 443/80/88/8443
+                          را قبول می‌کند؛ اگر پورت پنل یکی از این‌ها نیست
+                          وبهوک روی IP وصل نمی‌شود و دامنه یا پورت 8443 لازم
+                          است. مینی‌اپ روی https://IP ممکن است توسط تلگرام
+                          رد شود و دامنه مطمئن‌تر است؛ بعداً با اجرای دوباره
+                          با --domain دامنه وصل می‌شود.
   --with-node             پنل+نود روی همین سرور: نود پیش‌فرض داخلی پنل
                           غیرفعال می‌شود تا نود جدا مالک 53/80/443 شود؛
                           بعد نصب‌کننده نود را روی همین IP بزنید. بدون این
@@ -240,6 +259,134 @@ detect_public_ip() {
     if is_ipv4 "${ip:-}"; then
         printf '%s' "${ip}"
     fi
+}
+
+# خواندن وضعیت گواهی IP از فایلی که باینری می‌نویسد. نتیجه در متغیرهای
+# IP_CERT_* می‌نشیند؛ نبودن/خراب‌بودن فایل خطای نصب نیست (پنل با HTTP
+# بالا است و صدور خودکار ادامه دارد) و فقط IP_CERT_FOUND=0 می‌شود.
+# متن خطای فارسی باینری قبل از چاپ از نویسه‌های کنترلی پاک و کوتاه
+# می‌شود تا چیزی از فایل وضعیت ترمینال را به‌هم نریزد.
+load_ip_cert_status() {
+    IP_CERT_FOUND=0
+    IP_CERT_IP=""
+    IP_CERT_STATE=""
+    IP_CERT_HTTPS="false"
+    IP_CERT_NOT_AFTER=""
+    IP_CERT_ERROR_FA=""
+    IP_CERT_NEXT_RETRY=""
+    [ -f "${IP_CERT_STATUS_FILE}" ] || return 1
+    local parsed=""
+    if command -v python3 >/dev/null 2>&1; then
+        parsed="$(python3 - "${IP_CERT_STATUS_FILE}" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    raise SystemExit(1)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+def clean(value, limit=300):
+    text = str(value or "")
+    text = "".join(ch for ch in text
+                   if ch >= " " and ch != "\x7f")
+    return text.strip()[:limit]
+state = clean(data.get("state"), 32)
+if state not in ("valid", "pending", "failed", "disabled"):
+    state = ""
+print("\x1f".join([
+    clean(data.get("ip"), 64),
+    state,
+    "true" if data.get("https") is True else "false",
+    clean(data.get("not_after"), 64),
+    clean(data.get("last_error_fa")),
+    clean(data.get("next_retry_at"), 64),
+]))
+PYEOF
+)" || return 1
+    else
+        # بدون python3 همان خواندن سادهٔ قدیمی: فیلدهای رشته‌ای/بولین
+        # مستقیم از JSON برداشته می‌شوند.
+        local field value
+        parsed=""
+        for field in ip state not_after last_error_fa next_retry_at; do
+            value="$(sed -n "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+                "${IP_CERT_STATUS_FILE}" | head -n 1 \
+                | tr -d '\000-\010\013-\037\177' | cut -c1-300)"
+            if [ "${field}" = "state" ]; then
+                case "${value}" in
+                    valid|pending|failed|disabled) : ;;
+                    *) value="" ;;
+                esac
+            fi
+            if [ "${field}" = "not_after" ]; then
+                local https_value
+                https_value="$(sed -n 's/.*"https"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' \
+                    "${IP_CERT_STATUS_FILE}" | head -n 1)"
+                [ "${https_value}" = "true" ] || https_value="false"
+                parsed="${parsed}$(printf '\037')${https_value}"
+            fi
+            parsed="${parsed}$(printf '\037')${value}"
+        done
+        parsed="${parsed#$(printf '\037')}"
+        [ -n "${parsed}" ] || return 1
+    fi
+    IFS="$(printf '\037')" read -r IP_CERT_IP IP_CERT_STATE IP_CERT_HTTPS \
+        IP_CERT_NOT_AFTER IP_CERT_ERROR_FA IP_CERT_NEXT_RETRY <<EOF_CERT
+${parsed}
+EOF_CERT
+    [ "${IP_CERT_HTTPS}" = "true" ] || IP_CERT_HTTPS="false"
+    IP_CERT_FOUND=1
+    return 0
+}
+
+# بعد از شروع سرویس در نصب/آپدیت IP: فقط وقتی صدور در جریان است
+# (state=pending و هنوز https فعال نشده) حداکثر حدود ۹۰ ثانیه هر
+# ۳ ثانیه وضعیت دوباره خوانده می‌شود؛ بقیهٔ حالت‌ها همان لحظه چاپ
+# می‌شوند و نصب برای گواهی معطل نمی‌ماند.
+wait_for_ip_cert_status() {
+    load_ip_cert_status || true
+    local attempt=0
+    while [ "${IP_CERT_STATE}" = "pending" ] \
+        && [ "${IP_CERT_HTTPS}" != "true" ] \
+        && [ "${attempt}" -lt "${IP_CERT_POLL_ATTEMPTS:-30}" ]; do
+        attempt=$((attempt + 1))
+        sleep "${IP_CERT_POLL_INTERVAL:-3}"
+        load_ip_cert_status || true
+    done
+}
+
+# خط‌های وضعیت گواهی IP برای زیر باکس اطلاعات ورود (نصب/آپدیت و
+# --show-info): اگر https فعال است اعتبار و تمدید خودکار، وگرنه علت
+# فارسی و راه‌حل و اینکه تلاش خودکار ادامه دارد.
+print_ip_cert_status_lines() {
+    if [ "${IP_CERT_HTTPS}" = "true" ]; then
+        if [ -n "${IP_CERT_NOT_AFTER}" ]; then
+            echo "  🔒 گواهی IP: معتبر تا ${IP_CERT_NOT_AFTER} (اعتبار هر گواهی حدود ۶ روز و تمدید خودکار است؛ پورت 80 باید از اینترنت باز بماند)."
+        else
+            echo "  🔒 گواهی IP: فعال است و پنل با HTTPS روی IP بالا است (اعتبار هر گواهی حدود ۶ روز و تمدید خودکار است؛ پورت 80 باید از اینترنت باز بماند)."
+        fi
+        if [ "${IP_CERT_STATE}" = "pending" ]; then
+            echo "     تمدید گواهی در حال انجام است؛ تا تمام‌شدن، همین گواهی فعلی معتبر است."
+        elif [ "${IP_CERT_STATE}" = "failed" ]; then
+            echo "     ⚠ تمدید گواهی ناموفق بود${IP_CERT_ERROR_FA:+: ${IP_CERT_ERROR_FA}}؛ گواهی فعلی هنوز معتبر است و تلاش خودکار ادامه دارد${IP_CERT_NEXT_RETRY:+ (تلاش بعدی: ${IP_CERT_NEXT_RETRY})}."
+        fi
+        return 0
+    fi
+    case "${IP_CERT_STATE}" in
+        pending)
+            echo "  ⏳ گواهی IP در حال صدور است؛ پنل فعلاً با HTTP بالا است و صدور خودکار ادامه دارد. چند دقیقه بعد وضعیت را ببینید: rmd status" ;;
+        failed)
+            echo "  ⚠ صدور گواهی IP ناموفق بود${IP_CERT_ERROR_FA:+: ${IP_CERT_ERROR_FA}}"
+            echo "     پنل فعلاً با HTTP بالا است و خودش دوره‌ای دوباره تلاش می‌کند${IP_CERT_NEXT_RETRY:+ (تلاش بعدی: ${IP_CERT_NEXT_RETRY})}." ;;
+        disabled)
+            echo "  ⚠ گواهی IP غیرفعال است؛ پنل با HTTP روی IP بالا است. برای فعال‌شدن صدور، نصب‌کننده را با --ip دوباره اجرا کنید." ;;
+        valid)
+            echo "  ⚠ گواهی IP صادر شده ولی https روی پنل فعال نیست؛ پنل فعلاً با HTTP بالا است و تلاش خودکار ادامه دارد. وضعیت را ببینید: rmd status" ;;
+        *)
+            echo "  ⏳ وضعیت گواهی IP هنوز ثبت نشده است؛ پنل فعلاً با HTTP بالا است و صدور خودکار در پس‌زمینه تلاش می‌شود. وضعیت را ببینید: rmd status" ;;
+    esac
+    echo "     راه‌حل صدور: پورت 80 باید از اینترنت باز باشد و IP عمومی واقعی همین سرور باشد (نه NAT یا IP خصوصی)؛ فایروال سرور و پنل ارائه‌دهنده را بررسی کنید."
 }
 
 admin_path_from_journal() {
@@ -435,11 +582,30 @@ EOF_INFO
     if [ -n "${domain}" ] && [ "${ip_mode}" != "true" ] && ! example_domain "${domain}"; then
         scheme="https"; host="${domain}"
     else
-        scheme="http"; host="$(detect_public_ip)"
+        # حالت IP: آدرس واقعی همان است که وضعیت گواهی باینری می‌گوید؛
+        # https فقط وقتی گواهی IP فعال است، وگرنه HTTP و علت زیر باکس.
+        # اینجا انتظار/پولینگ نیست؛ وضعیت همین لحظه نشان داده می‌شود.
+        load_ip_cert_status || true
+        if [ "${IP_CERT_HTTPS}" = "true" ]; then
+            scheme="https"
+        else
+            scheme="http"
+        fi
+        # IP فایل وضعیت فقط وقتی مبنای آدرس است که گواهی برای همان IP
+        # فعال باشد؛ در شکست صدور ممکن است IP خصوصی/NAT ثبت شده باشد.
+        if [ "${scheme}" = "https" ] && is_ipv4 "${IP_CERT_IP}"; then
+            host="${IP_CERT_IP}"
+        else
+            host="$(detect_public_ip)"
+        fi
         [ -n "${host}" ] || die "IP واقعی سرور پیدا نشد؛ اتصال شبکه را بررسی کنید و دوباره --show-info را بزنید."
     fi
     admin_path="$(admin_path_from_journal)"
     print_access_box "${scheme}" "${host}" "${port}" "${admin_path}" "${username}" "${password}"
+    if [ "${ip_mode}" = "true" ] || [ -z "${domain}" ] || example_domain "${domain}"; then
+        print_ip_cert_status_lines
+        echo
+    fi
 }
 
 if [ "${SHOW_INFO}" = "1" ]; then
@@ -568,12 +734,13 @@ if [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ]; then
 fi
 if [ "${IP_MODE}" = "1" ]; then
     DOMAIN=""
-    warn "حالت IP: پنل با HTTP روی IP سرور بالا می‌آید. مینی‌اپ تلگرام، وبهوک ربات و گواهی HTTPS دامنهٔ واقعی می‌خواهد؛ بعداً با اجرای دوباره با --domain دامنه وصل می‌شود."
+    warn "حالت IP: برای IP عمومی سرور گواهی Let's Encrypt خودکار گرفته می‌شود (اعتبار حدود ۶ روز، تمدید خودکار) و پنل روی https://IP بالا می‌آید؛ پورت 80 باید از اینترنت باز باشد. اگر صدور نشد، پنل موقت با HTTP می‌ماند و خودش دوره‌ای دوباره تلاش می‌کند."
+    warn "محدودیت تلگرام: وبهوک فقط پورت‌های 443/80/88/8443 را قبول می‌کند؛ اگر پورت پنل یکی از این‌ها نیست وبهوک روی IP وصل نمی‌شود و دامنه یا پورت 8443 لازم است. مینی‌اپ روی https://IP ممکن است توسط تلگرام رد شود و دامنه مطمئن‌تر است؛ بعداً با اجرای دوباره با --domain دامنه وصل می‌شود."
 else
     if is_ipv4 "${DOMAIN}"; then
         IP_MODE=1
         DOMAIN=""
-        warn "به‌جای دامنه IP داده‌اید؛ نصب روی IP سرور انجام می‌شود (HTTP، بدون گواهی)."
+        warn "به‌جای دامنه IP داده‌اید؛ نصب روی IP سرور انجام می‌شود و گواهی IP خودکار گرفته می‌شود (پورت 80 باید از اینترنت باز باشد؛ تا صدور، پنل با HTTP بالا است)."
     elif example_domain "${DOMAIN}"; then
         die "دامنهٔ «${DOMAIN}» مثالی است و واقعی نیست؛ نصب با آن انجام نمی‌شود. دامنهٔ واقعی خودتان را بدهید (رکورد A به IP همین سرور + پورت ۸۰ باز) یا برای نصب روی IP این را بزنید: sudo bash install-rmd-panel.sh --ip"
     else
@@ -597,7 +764,7 @@ if [ "${DRY_RUN}" = "1" ]; then
     echo
     ok "بررسی خشک (dry-run) تمام شد؛ هیچ چیزی روی سرور تغییر نکرد."
     if [ "${IP_MODE}" = "1" ]; then
-        echo "  حالت: نصب روی IP سرور (HTTP) | معماری: ${ARCH}"
+        echo "  حالت: نصب روی IP سرور (گواهی IP خودکار با پورت 80 باز؛ تا صدور HTTP) | معماری: ${ARCH}"
     else
         echo "  دامنه: ${DOMAIN} | معماری: ${ARCH}"
     fi
@@ -674,7 +841,11 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
             warn "ایمیل واردشده معتبر به نظر نمی‌رسد و نادیده گرفته شد."
             ADMIN_EMAIL="" ;;
     esac
-    if [ "${IP_MODE}" = "1" ]; then AUTO_CERT=false; IP_MODE_JSON=true; else AUTO_CERT=true; IP_MODE_JSON=false; fi
+    # auto_cert در هر دو حالت true است: با دامنه گواهی دامنه و در حالت
+    # IP گواهی کوتاه‌عمر خود IP گرفته می‌شود؛ ip_mode فقط می‌گوید
+    # دامنه‌ای در کار نیست.
+    AUTO_CERT=true
+    if [ "${IP_MODE}" = "1" ]; then IP_MODE_JSON=true; else IP_MODE_JSON=false; fi
     if [ "${WITH_NODE}" = "1" ]; then DNS_ENABLED=false; else DNS_ENABLED=true; fi
     cat > "${INSTALL_DIR}/config.json" <<EOF
 {
@@ -756,12 +927,18 @@ if want_domain is not None:
     if tls.get("domain") != new_domain:
         tls["domain"] = new_domain
         changed = True
-    if tls.get("auto_cert") is not (not ip_mode):
-        tls["auto_cert"] = not ip_mode
+    # auto_cert stays on in both modes: domain mode issues the domain
+    # certificate, IP mode issues the short-lived certificate for the
+    # server IP itself. An update with no --ip on an existing IP
+    # install lands here with ip_mode inferred, so it only turns
+    # issuance on and changes nothing else about that install.
+    if tls.get("auto_cert") is not True:
+        tls["auto_cert"] = True
         changed = True
     # ip_mode is the explicit opt-in that lets the binary bind 0.0.0.0
-    # over plain HTTP with no domain; without it the panel fails closed
-    # to loopback and http://<server-IP>:<port> never answers.
+    # with no domain (HTTPS once the IP certificate is issued, plain
+    # HTTP until then); without it the panel fails closed to loopback
+    # and <server-IP>:<port> never answers.
     if tls.get("ip_mode") is not ip_mode:
         tls["ip_mode"] = ip_mode
         changed = True
@@ -800,7 +977,7 @@ PYEOF
     [ -n "${PANEL_PORT}" ] || PANEL_PORT="8080"
     ok "نصب قبلی پیدا شد؛ کانفیگ و دادهٔ فعلی حفظ می‌شود (آپدیت درجا)."
     if [ "${IP_MODE}" = "1" ]; then
-        ok "پنل روی IP سرور تنظیم شد (HTTP)؛ دامنه بعداً با --domain وصل می‌شود."
+        ok "پنل روی IP سرور تنظیم شد؛ گواهی IP خودکار گرفته می‌شود (پورت 80 باز) و تا صدور پنل با HTTP بالا است؛ دامنه بعداً با --domain وصل می‌شود."
     elif [ -n "${EXPLICIT_DOMAIN}" ] && [ "${DOMAIN}" != "${EXISTING_DOMAIN:-}" ]; then
         ok "دامنهٔ پنل به «${DOMAIN}» وصل شد؛ رکورد A و پورت ۸۰ را بررسی کنید تا گواهی صادر شود."
     fi
@@ -1027,14 +1204,33 @@ if [ "${IP_MODE}" = "1" ] && command -v ss >/dev/null 2>&1; then
     esac
 fi
 
+# در حالت IP بعد از شروع سرویس وضعیت گواهی IP خوانده می‌شود؛ اگر
+# صدور در جریان است حداکثر حدود ۹۰ ثانیه صبر می‌شود تا آدرس پایانی
+# همان https واقعی باشد، نه حدس. اگر نشد آدرس HTTP با علت چاپ می‌شود
+# و تلاش خودکار باینری ادامه دارد.
+IP_SCHEME="http"
+IP_HOST="${PUBLIC_IP:-}"
+if [ "${IP_MODE}" = "1" ]; then
+    [ -n "${PUBLIC_IP:-}" ] || PUBLIC_IP="$(detect_public_ip)"
+    IP_HOST="${PUBLIC_IP:-}"
+    info "در حال بررسی وضعیت گواهی IP (اگر صدور در جریان باشد حداکثر حدود ۹۰ ثانیه صبر می‌شود)…"
+    wait_for_ip_cert_status
+    if [ "${IP_CERT_HTTPS}" = "true" ]; then
+        IP_SCHEME="https"
+    fi
+    if [ "${IP_SCHEME}" = "https" ] && is_ipv4 "${IP_CERT_IP}"; then
+        IP_HOST="${IP_CERT_IP}"
+    fi
+fi
+
 # ۱۳) پیام پایانی -----------------------------------------------------------------
 echo
 info "════════════════════════════════════════════════════════════"
 ok "نصب RMD PANEL تمام شد."
 echo
 if [ "${IP_MODE}" = "1" ]; then
-    echo "  حالت نصب:          روی IP سرور (بدون دامنه، HTTP)"
-    echo "  آدرس پنل:          http://${PUBLIC_IP:-<IP-سرور>}:${PANEL_PORT}"
+    echo "  حالت نصب:          روی IP سرور (بدون دامنه، گواهی IP خودکار)"
+    echo "  آدرس پنل:          ${IP_SCHEME}://${IP_HOST:-<IP-سرور>}:${PANEL_PORT}"
 else
     echo "  دامنهٔ پنل:        ${DOMAIN}"
 fi
@@ -1054,16 +1250,27 @@ else
     esac
 fi
 if [ "${IP_MODE}" = "1" ]; then
-    [ -n "${PUBLIC_IP:-}" ] || PUBLIC_IP="$(detect_public_ip)"
-    print_access_box "http" "${PUBLIC_IP:-<IP-سرور>}" "${PANEL_PORT}" "${ADMIN_PATH}" "${ACCESS_USERNAME}" "${ACCESS_PASSWORD}"
+    print_access_box "${IP_SCHEME}" "${IP_HOST:-<IP-سرور>}" "${PANEL_PORT}" "${ADMIN_PATH}" "${ACCESS_USERNAME}" "${ACCESS_PASSWORD}"
+    print_ip_cert_status_lines
+    echo
 else
     print_access_box "https" "${DOMAIN}" "${PANEL_PORT}" "${ADMIN_PATH}" "${ACCESS_USERNAME}" "${ACCESS_PASSWORD}"
 fi
 echo "  قدم بعدی:"
 if [ "${IP_MODE}" = "1" ]; then
-    echo "  ۱) با آدرس و اطلاعات بالا وارد پنل شوید؛ حالت IP گواهی HTTPS ندارد."
-    echo "     مینی‌اپ تلگرام و وبهوک ربات دامنهٔ واقعی و HTTPS می‌خواهد."
-    echo "     بعداً رکورد A دامنه را به IP همین سرور وصل کنید، پورت ۸۰ را باز"
+    echo "  ۱) با آدرس و اطلاعات بالا وارد پنل شوید."
+    echo "     گواهی IP خودکار گرفته و تمدید می‌شود (اعتبار هر گواهی حدود ۶ روز)؛"
+    echo "     پورت 80 باید از اینترنت باز بماند. اگر صدور بالا ناموفق بود، پنل"
+    echo "     موقت با HTTP می‌ماند و خودش دوره‌ای دوباره تلاش می‌کند (وضعیت: rmd status)."
+    echo "     محدودیت تلگرام: وبهوک فقط پورت‌های 443/80/88/8443 را قبول می‌کند."
+    case "${PANEL_PORT}" in
+        443|80|88|8443)
+            echo "     پورت فعلی پنل (${PANEL_PORT}) یکی از همین‌هاست و وبهوک روی IP می‌تواند وصل شود." ;;
+        *)
+            echo "     پورت فعلی پنل (${PANEL_PORT}) یکی از این‌ها نیست؛ برای وبهوک روی IP پورت پنل باید 8443 شود یا دامنه وصل شود." ;;
+    esac
+    echo "     مینی‌اپ روی https://IP ممکن است توسط تلگرام رد شود و دامنه مطمئن‌تر است."
+    echo "     برای دامنه: رکورد A دامنه را به IP همین سرور وصل کنید، پورت 80 را باز"
     echo "     بگذارید و دوباره بزنید: sudo bash install-rmd-panel.sh --domain <دامنهٔ واقعی شما>"
 else
     echo "  ۱) اگر گواهی HTTPS هنوز صادر نشده، چند دقیقه صبر کنید"

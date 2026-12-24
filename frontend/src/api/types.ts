@@ -230,6 +230,21 @@ export interface UpdateStatus {
   error?: string
 }
 
+// IP-address certificate status (1.0.39), reported by
+// GET /api/tls/acme/status when the panel runs on an IP instead of a
+// domain. enabled=false means domain mode — the UI shows nothing.
+export interface IpCertStatus {
+  enabled: boolean
+  ip: string
+  state: 'valid' | 'pending' | 'failed' | 'disabled'
+  https: boolean
+  not_after: string
+  last_attempt_at: string
+  last_error_fa: string
+  next_retry_at: string
+  telegram_note_fa: string
+}
+
 export interface AcmeStatus {
   running: boolean
   purpose?: string
@@ -239,6 +254,7 @@ export interface AcmeStatus {
   detail?: string
   error?: string
   last_detail?: string
+  ip_cert?: IpCertStatus
 }
 
 export interface DiagResult {
@@ -266,6 +282,7 @@ export interface AcmeStatus {
   detail?: string
   error?: string
   last_detail?: string
+  ip_cert?: IpCertStatus
 }
 
 export interface DiagResult {

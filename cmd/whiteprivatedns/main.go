@@ -711,11 +711,14 @@ func main() {
 			log.Printf("[Main] Warning: SNI Proxy: %v", err)
 		}
 	}
-	if dnsSettings.Enabled {
-		webServer.StartACMEIfNeeded()
-	} else {
-		log.Printf("[Main] Default node disabled: skipping panel ACME issuance so port 80 stays free for the separate node (the existing certificate keeps serving until expiry)")
-	}
+	// Issuance runs even with the default node disabled: the
+	// challenge is answered by a temporary challenge-only
+	// listener on port 80 when the relay is not serving it, so
+	// the panel certificate (domain or shortlived IP) renews in
+	// the panel-only topology too. If a separate node holds
+	// port 80 the attempt fails, is recorded in Persian, and
+	// retries — the panel itself never crash-loops over it.
+	webServer.StartACMEIfNeeded()
 
 	tlsConfig, err := service.LoadOrGenerateTLSConfig(tlsSettings)
 	if err != nil {

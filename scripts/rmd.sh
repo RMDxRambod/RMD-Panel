@@ -7,6 +7,10 @@ REL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download"
 CTRL_SOCK="${RMD_CTRL_SOCK:-/run/whiteprivatedns/control.sock}"
 OPT_DIR="${RMD_OPT_DIR:-/opt}"
 BIN_DIR="${RMD_BIN_DIR:-/usr/local/bin}"
+# وضعیت گواهی IP را خود باینری اینجا می‌نویسد (قرارداد ثابت با باینری):
+# ip, state (valid|pending|failed|disabled), https, not_after,
+# last_attempt_at, last_error_fa, next_retry_at.
+IP_CERT_STATUS_FILE="${RMD_IP_CERT_STATUS_FILE:-/opt/whiteprivatedns/certs/acme/ip-cert-status.json}"
 
 # Talk to the running daemon over its root-local control socket.
 # The database wins over config.json after first boot, so editing
@@ -196,6 +200,71 @@ if not found:
     print("نود: نمونه‌ای روی این سرور ثبت نشده است.")
 PYEOF
 }
+# خط وضعیت گواهی IP از فایلی که باینری می‌نویسد؛ فقط وقتی فایل هست
+# چاپ می‌شود (نصب دامنه‌ای یا نسخهٔ قدیمی چنین خطی ندارد). متن خطای
+# فارسی باینری از نویسه‌های کنترلی پاک و کوتاه می‌شود.
+ip_cert_status_line() {
+  [ -f "$IP_CERT_STATUS_FILE" ] || return 0
+  python3 - "$IP_CERT_STATUS_FILE" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    print("گواهی IP: فایل وضعیت (%s) خوانده نشد (خراب است)؛ وضعیت نامشخص است."
+          % path)
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    print("گواهی IP: فایل وضعیت (%s) قالب درستی ندارد؛ وضعیت نامشخص است."
+          % path)
+    raise SystemExit(0)
+def clean(value, limit=300):
+    text = str(value or "")
+    text = "".join(ch for ch in text if ch >= " " and ch != "\x7f")
+    return text.strip()[:limit]
+state = clean(data.get("state"), 32)
+https = data.get("https") is True
+not_after = clean(data.get("not_after"), 64)
+error = clean(data.get("last_error_fa"))
+next_retry = clean(data.get("next_retry_at"), 64)
+if https and state not in ("pending", "failed"):
+    line = "گواهی IP: معتبر"
+    if not_after:
+        line += " تا %s" % not_after
+    line += " (https روی IP فعال است؛ اعتبار هر گواهی حدود ۶ روز و تمدید خودکار است)"
+    print(line)
+elif state == "pending":
+    if https:
+        line = "گواهی IP: در حال تمدید؛ گواهی فعلی هنوز معتبر و https فعال است"
+        if not_after:
+            line += " (تا %s)" % not_after
+        print(line)
+    else:
+        print("گواهی IP: در حال صدور؛ پنل فعلاً با HTTP بالا است و صدور خودکار ادامه دارد (پورت 80 باید از اینترنت باز باشد)")
+elif state == "failed":
+    line = "گواهی IP: صدور ناموفق"
+    if error:
+        line += "؛ علت: %s" % error
+    if https:
+        line += "؛ گواهی فعلی هنوز معتبر و https فعال است"
+        if not_after:
+            line += " (تا %s)" % not_after
+    else:
+        line += "؛ پنل فعلاً با HTTP بالا است (پورت 80 باید از اینترنت باز باشد و IP عمومی واقعی همین سرور باشد، نه NAT/خصوصی)"
+    line += " و تلاش خودکار ادامه دارد"
+    if next_retry:
+        line += " (تلاش بعدی: %s)" % next_retry
+    print(line)
+elif state == "disabled":
+    print("گواهی IP: غیرفعال است؛ پنل با HTTP روی IP بالا است (برای فعال‌شدن صدور، نصب‌کننده را با --ip دوباره اجرا کنید)")
+elif state == "valid":
+    print("گواهی IP: صادر شده ولی https روی پنل فعال نیست؛ پنل فعلاً با HTTP بالا است و تلاش خودکار ادامه دارد")
+else:
+    print("گواهی IP: وضعیت نامشخص است؛ پنل فعلاً با %s بالا است و صدور خودکار تلاش می‌شود"
+          % ("https" if https else "HTTP"))
+PYEOF
+}
 status_all() {
   echo "== وضعیت RMD =="
   if command -v systemctl >/dev/null 2>&1; then
@@ -232,6 +301,7 @@ else:
   else
     echo "نود پیش‌فرض داخلی: نامشخص (دیمن پنل پاسخ نمی‌دهد)"
   fi
+  ip_cert_status_line
   node_status_lines
 }
 admin_path_from_journal() {
@@ -242,10 +312,11 @@ admin_path_from_journal() {
 # config.json. مقدار ساختگی/جای‌نگهدار چاپ نمی‌شود؛ هرچه پیدا نشود
 # خطای روشن است.
 show_info() {
-  local settings=""
+  local settings="" rc=0
   settings=$(control_settings || true)
   RMD_CTRL_SETTINGS="$settings" RMD_ADMIN_PATH_JOURNAL="$(admin_path_from_journal)" \
-  RMD_PUBLIC_IP="${RMD_PUBLIC_IP:-}" python3 - "$CONFIG" <<'PYEOF'
+  RMD_PUBLIC_IP="${RMD_PUBLIC_IP:-}" \
+  RMD_IP_CERT_STATUS_FILE="$IP_CERT_STATUS_FILE" python3 - "$CONFIG" <<'PYEOF' || rc=$?
 import json, os, re, subprocess, sys
 
 config_path = sys.argv[1]
@@ -299,10 +370,25 @@ def valid_ipv4(value):
 if domain and not ip_mode and not example:
     scheme, host = "https", domain
 else:
-    scheme = "http"
+    # حالت IP: https فقط وقتی گواهی IP واقعاً فعال است (وضعیت باینری)؛
+    # وگرنه آدرس HTTP فعلی چاپ می‌شود و خط وضعیت گواهی زیرش می‌آید.
+    cert = {}
+    try:
+        with open(os.environ.get("RMD_IP_CERT_STATUS_FILE", ""),
+                  encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            cert = loaded
+    except Exception:
+        cert = {}
+    scheme = "https" if cert.get("https") is True else "http"
     host = ""
-    for cand in (settings.get("public_ip"), server.get("public_ip"),
-                 os.environ.get("RMD_PUBLIC_IP")):
+    # IP فایل وضعیت فقط وقتی مبنای آدرس است که گواهی برای همان IP
+    # فعال باشد؛ در شکست صدور ممکن است IP خصوصی/NAT ثبت شده باشد.
+    candidates = (cert.get("ip"),) if scheme == "https" else ()
+    candidates += (settings.get("public_ip"), server.get("public_ip"),
+                   os.environ.get("RMD_PUBLIC_IP"))
+    for cand in candidates:
         if valid_ipv4(cand):
             host = cand
             break
@@ -341,6 +427,11 @@ if password and not password.startswith("pbkdf2-sha256$") \
 else:
     print("رمز عبور: رمز فعلی خودتان (از روی هش قابل بازیابی نیست؛ بازنشانی: rmd reset-password)")
 PYEOF
+  if [ "$rc" -eq 0 ] \
+      && grep -Eq '"ip_mode"[[:space:]]*:[[:space:]]*true' "$CONFIG" 2>/dev/null; then
+    ip_cert_status_line
+  fi
+  return "$rc"
 }
 valid_domain() {
   local d="$1" label
@@ -409,7 +500,9 @@ if mode == "domain":
 else:
     tls["domain"] = ""
     tls["ip_mode"] = True
-    tls["auto_cert"] = False
+    # auto_cert در حالت IP هم روشن می‌ماند تا باینری گواهی کوتاه‌عمر
+    # خود IP را بگیرد و تمدید کند؛ تا صدور، پنل با HTTP بالا است.
+    tls["auto_cert"] = True
 st = os.stat(path)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".config-")
 try:
@@ -463,7 +556,8 @@ PYEOF
     echo "دامنهٔ پنل «$domain» شد و پنل ری‌استارت و فعال است."
     echo "رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد تا گواهی HTTPS صادر شود."
   else
-    echo "پنل روی حالت IP رفت (HTTP، بدون دامنه) و ری‌استارت و فعال است؛ آدرس را با rmd show-info ببینید."
+    echo "پنل روی حالت IP رفت (بدون دامنه) و ری‌استارت و فعال است؛ گواهی IP خودکار گرفته می‌شود (اعتبار حدود ۶ روز، تمدید خودکار؛ پورت 80 باید از اینترنت باز باشد) و تا صدور پنل با HTTP بالا است. آدرس را با rmd show-info و وضعیت گواهی را با rmd status ببینید."
+    echo "محدودیت تلگرام: وبهوک فقط پورت‌های 443/80/88/8443 را قبول می‌کند و مینی‌اپ روی https://IP ممکن است رد شود؛ برای آن‌ها دامنه مطمئن‌تر است."
   fi
   echo "اگر قبلاً دامنه را از داخل خود پنل عوض کرده‌اید، تنظیم داخل پنل اولویت دارد و باید همان‌جا عوض شود."
 }

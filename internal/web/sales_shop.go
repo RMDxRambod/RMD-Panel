@@ -233,20 +233,29 @@ func (rt *salesBotRuntime) gatewayConfig(id string) *salesGatewayConfig {
 
 // --- public origin (mini app + payment callback) -------------------------------
 
-// salesPublicOrigin is the HTTPS origin the webhook already uses, or
-// "" when the panel has no HTTPS domain (IP mode): the mini app and
-// online-payment callbacks cannot exist there, and callers say so
-// plainly instead of handing out a link that can never open.
+// salesPublicOrigin is the public HTTPS origin for the mini app
+// and payment callbacks: the subscription/panel domain when one is
+// configured, else — in IP mode with a valid shortlived
+// certificate — https://<IP>:<panel-port>. Unlike the Telegram
+// webhook this surface has no port whitelist, so any panel port
+// works once the IP certificate is live. "" means no HTTPS origin
+// exists yet and callers say so plainly.
 func (ws *WebServer) salesPublicOrigin() string {
-	u, err := ws.salesBotWebhookURL()
-	if err != nil {
-		return ""
+	if u, err := ws.salesBotWebhookURL(); err == nil {
+		return strings.TrimSuffix(u, salesBotWebhookPath)
 	}
-	return strings.TrimSuffix(u, salesBotWebhookPath)
+	if ip, ok := ws.ipCertHTTPSReady(); ok {
+		origin := "https://" + ip
+		if port := ws.settings.WebPort; port > 0 && port != 443 {
+			origin += ":" + strconv.Itoa(port)
+		}
+		return origin
+	}
+	return ""
 }
 
-const shopNoDomainFA = "برای مینی‌اپ و پرداخت آنلاین اول دامنهٔ HTTPS پنل (یا دامنهٔ اشتراک) را تنظیم کنید؛ در حالت IP این دو کار نمی‌کنند."
-const shopNoDomainEN = "Set an HTTPS panel (or subscription) domain first: the mini app and online payment cannot work in IP mode."
+const shopNoDomainFA = "برای مینی‌اپ و پرداخت آنلاین یا دامنهٔ HTTPS پنل (یا دامنهٔ اشتراک) را تنظیم کنید، یا در حالت IP صبر کنید گواهی IP صادر شود (پورت 80 باید باز باشد)؛ وضعیت گواهی در تنظیمات ← گواهی‌ها دیده می‌شود. توجه: مینی‌اپ روی https://IP ممکن است توسط تلگرام رد شود و دامنهٔ واقعی مطمئن‌تر است."
+const shopNoDomainEN = "Set an HTTPS panel (or subscription) domain, or in IP mode wait for the IP certificate to be issued (port 80 must be open); see Settings → Certificates. Note: Telegram may reject a mini app on https://IP — a real domain is the reliable option."
 
 func (rt *salesBotRuntime) miniAppURL() string {
 	if !rt.bot.Enabled {

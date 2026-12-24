@@ -82,8 +82,16 @@ class InstallerStaticTest(unittest.TestCase):
                        "اطلاعات ورود پنل", "آدرس کامل پنل", "نام کاربری",
                        "رمز عبور", "دیدن دوباره"):
             self.assertIn(needle, self.text, needle)
-        self.assertIn('print_access_box "http" "${PUBLIC_IP', self.text)
+        # IP mode prints https only when the binary's IP-certificate
+        # status says https is really active, otherwise http + reason.
+        self.assertIn(
+            'print_access_box "${IP_SCHEME}" "${IP_HOST', self.text)
         self.assertIn('print_access_box "https" "${DOMAIN}"', self.text)
+        self.assertIn(
+            "/opt/whiteprivatedns/certs/acme/ip-cert-status.json",
+            self.text)
+        self.assertIn("wait_for_ip_cert_status", self.text)
+        self.assertIn("print_ip_cert_status_lines", self.text)
         # IP mode must print the real server IP, never a bind address.
         self.assertNotIn('print_access_box "http" "0.0.0.0"', self.text)
         self.assertNotIn('print_access_box "http" "127.0.0.1"', self.text)
@@ -440,7 +448,9 @@ class LegacyConfigMigrationTest(unittest.TestCase):
             self.assertEqual(resp.returncode, 0, resp.stderr)
             cfg = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(cfg["tls"]["domain"], "")
-            self.assertIs(cfg["tls"]["auto_cert"], False)
+            # auto_cert stays on in IP mode so the binary issues and
+            # renews the short-lived certificate for the IP itself.
+            self.assertIs(cfg["tls"]["auto_cert"], True)
             # ip_mode is the explicit opt-in that makes the binary bind
             # 0.0.0.0 instead of failing closed to loopback.
             self.assertIs(cfg["tls"]["ip_mode"], True)
@@ -455,6 +465,159 @@ class LegacyConfigMigrationTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(resp.returncode, 0, resp.stderr)
             self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
+
+
+class IpCertificateTest(unittest.TestCase):
+    """IP mode: automatic short-lived IP certificate, honest limits."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = SCRIPT.read_text(encoding="utf-8")
+
+    def test_help_and_messages_are_not_absolute_about_no_cert(self):
+        resp = run_installer(["--help"])
+        self.assertEqual(resp.returncode, 0, resp.stderr)
+        for needle in ("گواهی کوتاه‌عمر", "حدود\n                          ۶ روز",
+                       "تمدید خودکار", "پورت 80",
+                       "443/80/88/8443", "پورت 8443",
+                       "https://IP", "دامنه مطمئن‌تر است",
+                       "موقت با\n                          HTTP می‌ماند",
+                       "دوره‌ای دوباره تلاش می‌کند"):
+            self.assertIn(needle, resp.stdout, needle)
+        for gone in ("حالت IP گواهی HTTPS ندارد",
+                     "مینی‌اپ تلگرام، وبهوک ربات و گواهی HTTPS دامنهٔ واقعی",
+                     "بدون گواهی", "AUTO_CERT=false"):
+            self.assertNotIn(gone, self.text, gone)
+        # Fresh IP config enables issuance too.
+        self.assertIn("AUTO_CERT=true", self.text)
+
+    def _extract(self, name):
+        match = re.search(rf"({name}\(\) \{{.*?\n\}})\n", self.text, re.S)
+        self.assertIsNotNone(match, name)
+        return match.group(1)
+
+    def _run_status(self, tmp, data, transition_to=None):
+        status = Path(tmp) / "ip-cert-status.json"
+        if data is not None:
+            status.write_text(json.dumps(data, ensure_ascii=False),
+                              encoding="utf-8")
+        funcs = "\n".join(self._extract(name) for name in (
+            "load_ip_cert_status", "wait_for_ip_cert_status",
+            "print_ip_cert_status_lines"))
+        script = (
+            f'IP_CERT_STATUS_FILE="{status}"\n'
+            "IP_CERT_POLL_ATTEMPTS=30\n"
+            "IP_CERT_POLL_INTERVAL=0.1\n" + funcs + "\n")
+        if transition_to is not None:
+            payload = json.dumps(transition_to, ensure_ascii=False)
+            script += (f"( sleep 0.35; printf '%s' '{payload}' "
+                       f"> \"{status}\" ) &\n")
+        script += (
+            "wait_for_ip_cert_status\n"
+            'echo "FOUND=$IP_CERT_FOUND STATE=$IP_CERT_STATE '
+            'HTTPS=$IP_CERT_HTTPS IP=$IP_CERT_IP"\n'
+            "print_ip_cert_status_lines\n")
+        resp = subprocess.run(["bash", "-c", script],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        return resp.stdout
+
+    def test_valid_status_prints_https_validity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._run_status(tmp, {
+                "ip": "203.0.113.8", "state": "valid", "https": True,
+                "not_after": "2026-12-31T00:00:00Z",
+                "last_attempt_at": "2026-12-24T00:00:00Z",
+                "last_error_fa": "", "next_retry_at": ""})
+            self.assertIn("STATE=valid HTTPS=true IP=203.0.113.8", out)
+            self.assertIn("معتبر تا 2026-12-31T00:00:00Z", out)
+            self.assertIn("تمدید خودکار", out)
+
+    def test_failed_status_prints_http_reason_and_fix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._run_status(tmp, {
+                "ip": "192.168.1.5", "state": "failed", "https": False,
+                "not_after": "", "last_attempt_at": "2026-12-24T00:00:00Z",
+                "last_error_fa": "پورت 80 بسته است",
+                "next_retry_at": "2026-12-24T21:00:00Z"})
+            self.assertIn("STATE=failed HTTPS=false", out)
+            self.assertIn("صدور گواهی IP ناموفق بود: پورت 80 بسته است",
+                          out)
+            self.assertIn("فعلاً با HTTP", out)
+            self.assertIn("دوره‌ای دوباره تلاش می‌کند", out)
+            self.assertIn("تلاش بعدی: 2026-12-24T21:00:00Z", out)
+            self.assertIn("پورت 80 باید از اینترنت باز باشد", out)
+            self.assertIn("NAT", out)
+
+    def test_missing_status_is_http_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._run_status(tmp, None)
+            self.assertIn("FOUND=0", out)
+            self.assertIn("HTTPS=false", out)
+            self.assertIn("فعلاً با HTTP", out)
+
+    def test_show_info_uses_cert_status_for_scheme(self):
+        funcs = "\n".join(self._extract(name) for name in (
+            "is_ipv4", "example_domain", "config_string",
+            "load_ip_cert_status", "print_ip_cert_status_lines",
+            "print_access_box", "show_installed_info"))
+        cases = [
+            ({"ip": "203.0.113.8", "state": "valid", "https": True,
+              "not_after": "2026-12-31T00:00:00Z", "last_error_fa": "",
+              "next_retry_at": ""},
+             "https://203.0.113.8:44077/0123456789abcdef/ui/"),
+            ({"ip": "192.168.1.5", "state": "failed", "https": False,
+              "not_after": "", "last_error_fa": "پورت 80 بسته است",
+              "next_retry_at": ""},
+             "http://203.0.113.9:44077/0123456789abcdef/ui/"),
+        ]
+        for status, url in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                (base / "config.json").write_text(json.dumps({
+                    "server": {"web_port": 44077,
+                               "admin_username": "admin"},
+                    "tls": {"domain": "", "ip_mode": True,
+                            "auto_cert": True},
+                }), encoding="utf-8")
+                status_file = base / "ip-cert-status.json"
+                status_file.write_text(
+                    json.dumps(status, ensure_ascii=False),
+                    encoding="utf-8")
+                script = (
+                    "info() { printf '%s\\n' \"$*\"; }\n"
+                    "warn() { printf '%s\\n' \"$*\" >&2; }\n"
+                    "die() { printf 'DIE %s\\n' \"$*\" >&2; exit 1; }\n"
+                    "id() { echo 0; }\n"
+                    "detect_public_ip() { echo 203.0.113.9; }\n"
+                    "admin_path_from_journal() { echo 0123456789abcdef; }\n"
+                    'SERVICE_NAME="rmd-panel"\n'
+                    f'INSTALL_DIR="{base}"\n'
+                    f'IP_CERT_STATUS_FILE="{status_file}"\n'
+                    + funcs + "\nshow_installed_info\n")
+                resp = subprocess.run(["bash", "-c", script],
+                                      capture_output=True, text=True,
+                                      timeout=30)
+                self.assertEqual(resp.returncode, 0,
+                                 resp.stdout + resp.stderr)
+                self.assertIn(url, resp.stdout)
+                self.assertIn("گواهی IP", resp.stdout)
+                if status["https"]:
+                    self.assertIn("معتبر تا", resp.stdout)
+                else:
+                    self.assertIn("ناموفق بود: پورت 80 بسته است",
+                                  resp.stdout)
+                    self.assertNotIn("192.168.1.5", resp.stdout)
+
+    def test_pending_is_polled_until_valid(self):
+        pending = {"ip": "203.0.113.8", "state": "pending",
+                   "https": False, "not_after": "", "last_error_fa": "",
+                   "next_retry_at": ""}
+        valid = dict(pending, state="valid", https=True,
+                     not_after="2026-12-31T00:00:00Z")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._run_status(tmp, pending, transition_to=valid)
+            self.assertIn("STATE=valid HTTPS=true", out)
 
 
 if __name__ == "__main__":

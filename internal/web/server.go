@@ -108,6 +108,17 @@ type WebServer struct {
 	// through SetACMEManager, like the other post-construction seams.
 	acmeManager *acme.Manager
 
+	// IP-mode certificate state (1.0.39, ip_cert.go) and the panel
+	// listener identity the live HTTP->HTTPS swap needs.
+	ipCertMu     sync.Mutex
+	ipCert       ipCertStatus
+	ipCertLoaded bool
+	panelMu      sync.Mutex
+	panelAddr    string
+	panelHandler http.Handler
+	panelCtx     context.Context
+	panelScheme  string
+
 	// certHolder is the hot-swappable TLS certificate source behind every
 	// listener's GetCertificate; nil in harnesses that never serve TLS.
 	// certHolderMu only guards the field itself (Start and SetCertHolder can
@@ -957,10 +968,11 @@ func (ws *WebServer) Start() error {
 	//     config that only names the domain cannot accidentally come up as
 	//     http://panel) and binds the configured address. A domain always
 	//     wins over IP mode.
-	//   - No domain + explicit IP mode (installer --ip) → plain HTTP on
-	//     the configured bind address (0.0.0.0 by default), so the panel
-	//     really answers on http://<server-IP>:<port>. The installer
-	//     warns that miniapp/webhook/HTTPS still need a real domain.
+	//   - No domain + explicit IP mode (installer --ip) → HTTPS on
+	//     https://<server-IP>:<port> with the shortlived Let's
+	//     Encrypt IP certificate when one is valid on disk, else
+	//     plain HTTP on the same address while issuance retries in
+	//     the background (1.0.39, ip_cert.go).
 	//   - No domain and no IP mode → FAILS CLOSED to loopback only: the
 	//     operator can still reach it via an SSH tunnel on the same box,
 	//     but the internet cannot open an unencrypted login page on the
@@ -972,9 +984,25 @@ func (ws *WebServer) Start() error {
 	if domain != "" {
 		ws.tlsSettings.PanelHTTPS = true
 	}
-	https := ws.tlsSettings != nil && ws.tlsSettings.PanelHTTPS
-
 	ipMode := domain == "" && ws.tlsSettings != nil && ws.tlsSettings.IPMode
+	https := ws.tlsSettings != nil && ws.tlsSettings.PanelHTTPS
+	if ipMode {
+		// IP mode serves HTTPS only with a currently valid
+		// shortlived IP certificate on disk. An expired or missing
+		// pair must NOT fail closed like a domain install: the
+		// panel comes up plain HTTP (the pre-1.0.39 behaviour),
+		// records why, and the retry loop swaps it to HTTPS live
+		// the moment issuance lands.
+		https = false
+		ws.tlsSettings.PanelHTTPS = false
+		if ip, problem := ws.ipCertAddress(); problem == "" {
+			if certPath, keyPath, _, ok := ws.ipCertValidPair(ip); ok {
+				https = true
+				ws.tlsSettings.PanelHTTPS = true
+				ws.tlsSettings.CertPath, ws.tlsSettings.KeyPath = certPath, keyPath
+			}
+		}
+	}
 	bindHost := ws.settings.BindHost
 	if (domain != "" || ipMode) && (bindHost == "" || bindHost == "0.0.0.0") {
 		// Dual-stack on the wildcard: "::" accepts IPv4 and IPv6, so a host
@@ -984,9 +1012,12 @@ func (ws *WebServer) Start() error {
 		bindHost = "::"
 	}
 	addr := net.JoinHostPort(bindHost, strconv.Itoa(ws.settings.WebPort))
-	if ipMode {
-		log.Printf("[Web] IP mode (no domain): the dashboard serves plain HTTP on %s — reachable at http://<server-IP>:%d. "+
-			"Telegram miniapp, bot webhook and HTTPS still need a real domain.",
+	if ipMode && https {
+		log.Printf("[Web] IP mode (no domain): the dashboard serves HTTPS on %s with the Let's Encrypt IP certificate — reachable at https://<server-IP>:%d.",
+			addr, ws.settings.WebPort)
+	} else if ipMode {
+		log.Printf("[Web] IP mode (no domain): no valid IP certificate yet, the dashboard serves plain HTTP on %s — reachable at http://<server-IP>:%d. "+
+			"Issuance retries automatically; port 80 must be reachable from the internet.",
 			addr, ws.settings.WebPort)
 	} else if domain == "" {
 		addr = fmt.Sprintf("127.0.0.1:%d", ws.settings.WebPort)
@@ -1020,6 +1051,14 @@ func (ws *WebServer) Start() error {
 		IdleTimeout:  60 * time.Second,
 		BaseContext:  func(net.Listener) context.Context { return serverCtx },
 	}
+	ws.panelMu.Lock()
+	ws.panelAddr = addr
+	ws.panelHandler = ws.httpServer.Handler
+	ws.panelCtx = serverCtx
+	ws.panelMu.Unlock()
+	if ipMode && ws.acmeManager != nil {
+		go ws.runIPCertLoop(serverCtx)
+	}
 
 	scheme := "http"
 	if https {
@@ -1034,7 +1073,11 @@ func (ws *WebServer) Start() error {
 		// than serve a panel that no modern browser will accept. The error
 		// propagates to main, which in service mode logs it as a fatal startup
 		// failure.
-		if err := ValidatePanelCertificate(ws.tlsSettings.CertPath, ws.tlsSettings.KeyPath, ws.tlsSettings.GetDomain()); err != nil {
+		certName := ws.tlsSettings.GetDomain()
+		if ipMode {
+			certName, _ = ws.ipCertAddress()
+		}
+		if err := ValidatePanelCertificate(ws.tlsSettings.CertPath, ws.tlsSettings.KeyPath, certName); err != nil {
 			// The stored pair no longer covers the domain (a rename whose
 			// issuance never landed). The resolver checks the ACME pair for
 			// the live domain before failing: a rename back to a previously
@@ -1072,6 +1115,9 @@ func (ws *WebServer) Start() error {
 	// dead, and it would leave the caller holding a Start that "succeeded" with no
 	// listener. Binding here means a conflict is a Start error, and it means the
 	// port is actually accepting connections by the time Start returns.
+	ws.panelMu.Lock()
+	ws.panelScheme = scheme
+	ws.panelMu.Unlock()
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("panel listener: %w", err)
@@ -1259,6 +1305,17 @@ func (ws *WebServer) panelHTTPS() bool {
 	}
 	if isExampleHost(ws.tlsSettings.GetDomain()) {
 		return false
+	}
+	if ws.ipCertMode() {
+		// Live scheme wins: PanelHTTPS is set the moment a pair is
+		// applied, but links must not claim https until the
+		// listener actually speaks it.
+		ws.panelMu.Lock()
+		scheme := ws.panelScheme
+		ws.panelMu.Unlock()
+		if scheme != "" {
+			return scheme == "https"
+		}
 	}
 	return ws.tlsSettings.PanelHTTPS
 }

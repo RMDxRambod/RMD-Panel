@@ -11,10 +11,14 @@
 // that is already running, ships inside the single binary, and adds no module:
 // golang.org/x/crypto/acme was already an indirect dependency of this build.
 //
-// Scope kept deliberately small: one domain (the panel domain), HTTP-01 only,
-// renewal at <=30 days remaining, single-flight issuance. No autocert Manager:
-// it wants to own the HTTP listener outright, and here port 80 is shared with
-// the proxy relay.
+// Scope kept deliberately small: one identifier (the panel domain, or a
+// public IP address), HTTP-01 only, single-flight issuance. An IP identifier
+// is ordered with Let's Encrypt's "shortlived" profile (see shortlived_ip.go):
+// IP certificates are only issued under that profile and live ~160 hours, so
+// the renewal window is min(30 days, half the certificate's lifetime) rather
+// than a flat 30 days — a flat window would read a fresh 160-hour certificate
+// as already due. No autocert Manager: it wants to own the HTTP listener
+// outright, and here port 80 is shared with the proxy relay.
 package acme
 
 import (
@@ -27,6 +31,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,9 +59,15 @@ type Manager struct {
 	// CertDir is where issued pairs land (atomic temp+rename).
 	CertDir string
 
-	mu           sync.Mutex
-	client       *acme.Client
-	accountKey   crypto.Signer
+	mu         sync.Mutex
+	client     *acme.Client
+	accountKey crypto.Signer
+	// accountURI is the account URL the CA returned at registration (the
+	// Location of the newAccount/update response). x/crypto/acme caches it
+	// privately as the JWS "kid" for its own requests, but the hand-built
+	// shortlived IP order (shortlived_ip.go) signs its own JWS and needs the
+	// same kid, so ensureClient keeps the value Register/UpdateReg returned.
+	accountURI   string
 	running      bool
 	lastResult   string
 	lastRunAt    time.Time
@@ -81,7 +92,12 @@ type Result struct {
 	NotAfter time.Time
 }
 
-// renewBefore is how much remaining validity triggers a renewal check.
+// renewBefore caps the renewal window: a certificate is renewed once less
+// than min(renewBefore, half its lifetime) remains. The cap keeps the
+// classic 90-day certificate renewing at 30 days remaining, while the
+// half-lifetime term keeps a ~160-hour shortlived IP certificate from
+// reading as perpetually due — it renews once ~80 hours remain, around
+// day three of its life.
 const renewBefore = 30 * 24 * time.Hour
 
 // NewManager builds a manager from persisted state. accountKeyPEM may be nil
@@ -111,7 +127,9 @@ func NewManager(directoryURL, contactEmail, certDir string, accountKeyPEM []byte
 // that sends "Host: dns.example.com:80" — legal HTTP/1.1, and what some
 // non-Go ACME clients emit — otherwise misses the pendingDomains entry and
 // the challenge falls through to the relay path, failing an otherwise sound
-// issuance.
+// issuance. For an IP order the Host is the address itself ("203.0.113.10",
+// "203.0.113.10:80", or "[2001:db8::1]:80" for IPv6); normalizeHostKey folds
+// every spelling of the same identifier to the one pendingDomains key.
 func (m *Manager) ChallengeResponse(host, token string) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -119,10 +137,26 @@ func (m *Manager) ChallengeResponse(host, token string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if !m.pendingDomains[stripHostPort(strings.ToLower(strings.TrimSpace(host)))] {
+	if !m.pendingDomains[normalizeHostKey(host)] {
 		return "", false
 	}
 	return body, true
+}
+
+// normalizeHostKey canonicalises an identifier or a Host header value into
+// the pendingDomains key form: lower-cased, port stripped, IPv6 brackets
+// removed, and an IP address in its canonical textual form (so an expanded
+// IPv6 Host still matches the compressed identifier the order was placed
+// for). A DNS name passes through lower-cased.
+func normalizeHostKey(host string) string {
+	h := stripHostPort(strings.ToLower(strings.TrimSpace(host)))
+	if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+		h = h[1 : len(h)-1]
+	}
+	if ip, ok := parseIPIdentifier(h); ok {
+		return ip
+	}
+	return h
 }
 
 // stripHostPort removes a trailing ":port" from an authority-form Host value.
@@ -205,15 +239,30 @@ func (m *Manager) State() RunState {
 	return m.run
 }
 
-// NeedsRenewal reports whether the certificate in PEM form expires within the
-// renewal window. A parse failure reads as "needs renewal" — the safe
-// direction is to try, not to keep serving a possibly-broken pair.
+// NeedsRenewal reports whether the certificate in PEM form expires within
+// the renewal window, min(30 days, half the certificate's lifetime). A
+// parse failure reads as "needs renewal" — the safe direction is to try,
+// not to keep serving a possibly-broken pair.
 func NeedsRenewal(certPEM []byte) bool {
+	return needsRenewalAt(certPEM, time.Now())
+}
+
+// needsRenewalAt is NeedsRenewal with the clock injected, so the window
+// arithmetic is testable against fixed certificate lifetimes.
+func needsRenewalAt(certPEM []byte, now time.Time) bool {
 	leaf, err := parseLeaf(certPEM)
 	if err != nil {
 		return true
 	}
-	return time.Until(leaf.NotAfter) < renewBefore
+	lifetime := leaf.NotAfter.Sub(leaf.NotBefore)
+	if lifetime <= 0 {
+		return true
+	}
+	window := renewBefore
+	if half := lifetime / 2; half < window {
+		window = half
+	}
+	return leaf.NotAfter.Sub(now) < window
 }
 
 func parseLeaf(certPEM []byte) (*x509.Certificate, error) {
@@ -226,11 +275,22 @@ func parseLeaf(certPEM []byte) (*x509.Certificate, error) {
 
 // Issue obtains (or renews) a certificate for domain via HTTP-01, using
 // challengeResponse as the source the port-80 listener serves tokens from.
+// domain may be a DNS name or a public IP address: an IP is detected here
+// (callers need no separate entry point) and ordered under Let's Encrypt's
+// "shortlived" profile, the only profile that issues for IP identifiers.
 // purpose names the surface the certificate is for ("panel", "subscription",
 // "dot") and rides RunState so each settings section can recognise its own
 // run. The returned Result carries the pair in memory; the caller decides
 // whether to persist and hot-swap.
 func (m *Manager) Issue(ctx context.Context, domain, purpose string) (*Result, error) {
+	domain = strings.TrimSpace(domain)
+	// An IP identifier is canonicalised once, up front, so the order, the
+	// CSR's IP SAN, the pendingDomains Host key and RunState all spell the
+	// address the same way the CA will echo it back.
+	canonicalIP, isIP := parseIPIdentifier(domain)
+	if isIP {
+		domain = canonicalIP
+	}
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
@@ -247,20 +307,28 @@ func (m *Manager) Issue(ctx context.Context, domain, purpose string) (*Result, e
 		m.mu.Unlock()
 	}()
 
-	client, key, keyPEM, err := m.ensureClient(ctx)
+	client, key, keyPEM, accountURI, err := m.ensureClient(ctx)
 	if err != nil {
 		m.fail("account", 10, fmt.Sprintf("ACME account setup failed: %v", err))
 		return nil, err
 	}
-	_ = key
 	m.mu.Lock()
 	m.AccountKeyPEM = keyPEM
 	m.mu.Unlock()
 
-	// The RFC 8555 order flow: AuthorizeOrder -> complete each authorization's
-	// http-01 challenge -> WaitOrder reaches "ready" -> CreateOrderCert
-	// finalizes with the CSR.
-	order, err := client.AuthorizeOrder(ctx, acme.DomainIDs(domain))
+	// The RFC 8555 order flow: create the order -> complete each
+	// authorization's http-01 challenge -> WaitOrder reaches "ready" ->
+	// CreateOrderCert finalizes with the CSR. Only the order creation
+	// differs by identifier kind: a domain goes through AuthorizeOrder,
+	// while an IP needs the "shortlived" profile field x/crypto/acme
+	// cannot send, so its newOrder POST is hand-built and signed (see
+	// shortlived_ip.go) and the rest of the flow runs on the same client.
+	var order *acme.Order
+	if isIP {
+		order, err = createShortlivedIPOrder(ctx, client, key, accountURI, domain)
+	} else {
+		order, err = client.AuthorizeOrder(ctx, acme.DomainIDs(domain))
+	}
 	if err != nil {
 		m.fail("order", 25, fmt.Sprintf("order creation failed for %s: %v", domain, err))
 		return nil, err
@@ -295,14 +363,18 @@ func (m *Manager) Issue(ctx context.Context, domain, purpose string) (*Result, e
 			m.fail("challenge", 40, fmt.Sprintf("could not derive the challenge response: %v", err))
 			return nil, err
 		}
+		// The Host the validator will send is the identifier itself — the
+		// domain, or the IP address for an IP order — folded to the same
+		// key ChallengeResponse looks up.
+		hostKey := normalizeHostKey(domain)
 		m.mu.Lock()
 		m.pendingToken[chal.Token] = body
-		m.pendingDomains[strings.ToLower(domain)] = true
+		m.pendingDomains[hostKey] = true
 		m.mu.Unlock()
 		cleanup := func() {
 			m.mu.Lock()
 			delete(m.pendingToken, chal.Token)
-			delete(m.pendingDomains, strings.ToLower(domain))
+			delete(m.pendingDomains, hostKey)
 			m.mu.Unlock()
 		}
 
@@ -369,7 +441,10 @@ func (m *Manager) Issue(ctx context.Context, domain, purpose string) (*Result, e
 }
 
 // ensureClient lazily builds the ACME client, registering the account on
-// first use and reusing the persisted account key afterwards.
+// first use and reusing the persisted account key afterwards. It also
+// returns the account URI the CA assigned (Register's, or UpdateReg's when
+// the key already had an account) and keeps it on the manager: that URI is
+// the JWS "kid" the hand-built shortlived IP order signs with.
 //
 // The lock covers only the key material and the fields read alongside it —
 // deliberately NOT the network calls. ChallengeResponse takes this same mutex
@@ -380,7 +455,7 @@ func (m *Manager) Issue(ctx context.Context, domain, purpose string) (*Result, e
 // the pile-up (Mantis A-5). A fresh key is published to AccountKeyPEM before
 // the lock is released, so a reader (the renewal loop's persistence) and a
 // retrying caller see the same key the registration is using.
-func (m *Manager) ensureClient(ctx context.Context) (*acme.Client, crypto.Signer, []byte, error) {
+func (m *Manager) ensureClient(ctx context.Context) (*acme.Client, crypto.Signer, []byte, string, error) {
 	m.mu.Lock()
 	var key crypto.Signer
 	var keyPEM []byte
@@ -388,7 +463,7 @@ func (m *Manager) ensureClient(ctx context.Context) (*acme.Client, crypto.Signer
 		k, err := parseAccountKey(m.AccountKeyPEM)
 		if err != nil {
 			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("stored account key unreadable: %w", err)
+			return nil, nil, nil, "", fmt.Errorf("stored account key unreadable: %w", err)
 		}
 		key = k
 		keyPEM = make([]byte, len(m.AccountKeyPEM))
@@ -397,12 +472,12 @@ func (m *Manager) ensureClient(ctx context.Context) (*acme.Client, crypto.Signer
 		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			m.mu.Unlock()
-			return nil, nil, nil, err
+			return nil, nil, nil, "", err
 		}
 		der, err := x509.MarshalPKCS8PrivateKey(k)
 		if err != nil {
 			m.mu.Unlock()
-			return nil, nil, nil, err
+			return nil, nil, nil, "", err
 		}
 		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 		key = k
@@ -419,20 +494,28 @@ func (m *Manager) ensureClient(ctx context.Context) (*acme.Client, crypto.Signer
 	}
 	// Register is idempotent for an existing key: the CA returns the existing
 	// account, and the ToS prompt answers true (the operator opted in by
-	// saving a domain in the panel).
-	if _, err := client.Register(ctx, acct, func(string) bool { return true }); err != nil {
+	// saving a domain in the panel). Whichever call succeeds, its account
+	// URI is kept: it is the kid for the hand-built IP order's JWS.
+	var accountURI string
+	registered, err := client.Register(ctx, acct, func(string) bool { return true })
+	if err != nil {
 		// A key that already has an account reports an acceptable error on
 		// re-registration (100/urn:ietf:params:acme:error:accountDoesNotExist
 		// is the only fatal one). Retry as an update.
-		if _, uerr := client.UpdateReg(ctx, acct); uerr != nil {
-			return nil, nil, nil, fmt.Errorf("account registration failed: %w", err)
+		updated, uerr := client.UpdateReg(ctx, acct)
+		if uerr != nil {
+			return nil, nil, nil, "", fmt.Errorf("account registration failed: %w (update: %v)", err, uerr)
 		}
+		accountURI = updated.URI
+	} else {
+		accountURI = registered.URI
 	}
 
 	m.mu.Lock()
 	m.client = client
+	m.accountURI = accountURI
 	m.mu.Unlock()
-	return client, key, keyPEM, nil
+	return client, key, keyPEM, accountURI, nil
 }
 
 func parseAccountKey(pemBytes []byte) (crypto.Signer, error) {
@@ -452,10 +535,16 @@ func parseAccountKey(pemBytes []byte) (crypto.Signer, error) {
 	return nil, fmt.Errorf("account key is neither PKCS8 nor SEC1 ECDSA")
 }
 
-// certRequest builds a CSR for exactly one DNS name.
+// certRequest builds a CSR for exactly one identifier: a DNS name goes in
+// as a DNS SAN, an IP address as an IP SAN (never as a DNS name — a CA
+// issuing for an IP identifier rejects a CSR whose SANs do not carry the
+// address as an iPAddress entry).
 func certRequest(key crypto.Signer, domain string) ([]byte, error) {
-	tpl := &x509.CertificateRequest{
-		DNSNames: []string{domain},
+	tpl := &x509.CertificateRequest{}
+	if ip, ok := parseIPIdentifier(domain); ok {
+		tpl.IPAddresses = []net.IP{net.ParseIP(ip)}
+	} else {
+		tpl.DNSNames = []string{domain}
 	}
 	return x509.CreateCertificateRequest(rand.Reader, tpl, key)
 }

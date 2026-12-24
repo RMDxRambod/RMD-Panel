@@ -181,6 +181,22 @@ func (ws *WebServer) salesBotWebhookURL() (string, error) {
 		}
 		return origin + salesBotWebhookPath, nil
 	}
+	// IP mode with a valid shortlived certificate: Telegram accepts
+	// an HTTPS webhook on an IP host, but only on ports
+	// 443/80/88/8443. On any other panel port the registration
+	// could never work, so refuse here with the real reason
+	// instead of letting setWebhook fail opaquely.
+	if ip, ok := ws.ipCertHTTPSReady(); ok {
+		switch ws.settings.WebPort {
+		case 443, 80, 88, 8443:
+			origin := "https://" + ip
+			if ws.settings.WebPort != 443 {
+				origin += ":" + strconv.Itoa(ws.settings.WebPort)
+			}
+			return origin + salesBotWebhookPath, nil
+		}
+		return "", fmt.Errorf("telegram webhook port not allowed for IP panel")
+	}
 	return "", fmt.Errorf("no https panel domain is configured")
 }
 
@@ -192,7 +208,7 @@ func isDomainHost(host string) bool {
 	return strings.Contains(host, ".")
 }
 
-const salesBotNoDomainError = "برای ربات فروش اول دامنهٔ HTTPS پنل (یا دامنهٔ اشتراک) را تنظیم کنید تا webhook تلگرام وصل شود / Set an HTTPS panel (or subscription) domain first so the Telegram webhook can connect"
+const salesBotNoDomainError = "برای ربات فروش یا دامنهٔ HTTPS پنل (یا دامنهٔ اشتراک) را تنظیم کنید، یا در حالت IP صبر کنید گواهی IP صادر شود و پورت پنل یکی از 443/80/88/8443 باشد (تلگرام وبهوک را فقط روی این پورت‌ها قبول می‌کند) / Set an HTTPS panel (or subscription) domain, or in IP mode wait for the IP certificate and use panel port 443/80/88/8443 (Telegram accepts webhooks only on those ports)"
 
 func newSalesBotWebhookSecret() string {
 	b := make([]byte, 32)

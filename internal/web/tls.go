@@ -74,7 +74,7 @@ func validACMEDomain(raw string) (string, error) {
 	case strings.HasSuffix(domain, "."):
 		return "", errors.New("domain cannot end with '.'")
 	case net.ParseIP(domain) != nil:
-		return "", errors.New("a certificate cannot be issued for an IP address; use a domain name pointed at this server")
+		return "", errors.New("that is an IP address, not a domain name; a certificate for the server IP itself is issued automatically in IP mode (install --ip), no domain needed")
 	case !strings.Contains(domain, "."):
 		return "", errors.New("domain must be a fully qualified name, such as dns.example.com")
 	}
@@ -329,7 +329,7 @@ func (ws *WebServer) handleACMEStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ws.acmeManager == nil {
-		_ = json.NewEncoder(w).Encode(map[string]any{"running": false})
+		_ = json.NewEncoder(w).Encode(map[string]any{"running": false, "ip_cert": ws.ipCertStatusView()})
 		return
 	}
 	state := ws.acmeManager.State()
@@ -344,6 +344,7 @@ func (ws *WebServer) handleACMEStatus(w http.ResponseWriter, r *http.Request) {
 		"error":       state.Err,
 		"last_detail": lastDetail,
 		"last_run_at": lastAt,
+		"ip_cert":     ws.ipCertStatusView(),
 	})
 }
 
@@ -382,10 +383,22 @@ func (ws *WebServer) startACMEIssuance(domain, email, purpose string) (bool, str
 // manager reports progress (0-90); applyIssuedPurpose + Complete close the
 // run at 100 when the certificate is on disk, validated, and live.
 func (ws *WebServer) runEmbeddedACME(domain, email, purpose string) {
+	ws.runEmbeddedACMEWithTimeout(domain, email, purpose, acmeIssueTimeout)
+}
+
+func (ws *WebServer) runEmbeddedACMEWithTimeout(domain, email, purpose string, timeout time.Duration) {
 	defer ws.acmeRunning.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), acmeIssueTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+
+	// When the SNI relay is not serving port 80 (default node
+	// disabled, proxy off), answer HTTP-01 from a temporary
+	// challenge-only listener so issuance and renewal keep
+	// working in exactly the topology where the panel stands
+	// alone on the server.
+	stopChallenge := ws.ensureChallengeListener()
+	defer stopChallenge()
 
 	ws.acmeManager.ContactEmail = email
 	res, err := ws.acmeManager.Issue(ctx, domain, purpose)
@@ -424,6 +437,20 @@ func (ws *WebServer) runEmbeddedACME(domain, email, purpose string) {
 // and a human problem otherwise; nothing partial persists.
 func (ws *WebServer) applyIssuedPurpose(domain, purpose, certPath, keyPath string) string {
 	switch purpose {
+	case ipCertPurpose:
+		// The IP pair becomes the panel certificate: persisted
+		// paths + PanelHTTPS + status, and a live HTTP->HTTPS
+		// listener swap when the panel is already serving.
+		certPEM, err := os.ReadFile(certPath)
+		if err != nil {
+			return fmt.Sprintf("could not read the issued IP certificate: %v", err)
+		}
+		leaf := parseLeafCert(certPEM)
+		if leaf == nil {
+			return "the issued IP certificate did not parse"
+		}
+		ws.applyIPCertPair(domain, certPath, keyPath, leaf.NotAfter)
+		return ""
 	case "panel":
 		if err := ws.tlsSettings.SetCertPaths(certPath, keyPath, func(s *database.TLSSettings) error {
 			return ws.db.SetSetting("tls", s)
@@ -568,6 +595,12 @@ func (ws *WebServer) applyDotPurpose(domain, certPath, keyPath string) string {
 // uses. Safe to call on any cadence — the gate and NeedsRenewal make a
 // too-early call a no-op.
 func (ws *WebServer) RenewIfDue() {
+	if ws.ipCertMode() {
+		if ws.ipCertDue() {
+			ws.attemptIPCertIssuance(acmeIssueTimeout)
+		}
+		return
+	}
 	domain, email := ws.tlsSettings.ACMEContact()
 	ws.renewPurposeIfDue(acmePurposePanel, domain, email)
 }
@@ -663,6 +696,10 @@ func (ws *WebServer) renewPurposeIfDue(purpose, domain, email string) {
 // while the daemon runs, instead of the v2.1 dance of stopping the service
 // so certbot could have port 80.
 func (ws *WebServer) StartACMEIfNeeded() {
+	if ws.ipCertMode() {
+		ws.prepareIPCertAtBoot()
+		return
+	}
 	domain, email := ws.tlsSettings.ACMEContact()
 	if strings.TrimSpace(domain) == "" {
 		return

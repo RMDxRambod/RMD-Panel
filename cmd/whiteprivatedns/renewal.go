@@ -7,7 +7,9 @@ import (
 	"whiteprivatedns/internal/service/acme"
 )
 
-// startACMERenewalLoop runs one renewal pass per day. Each pass persists the
+// startACMERenewalLoop runs one renewal pass every six hours
+// (the shortlived IP certificate lives ~160 hours and renews at
+// half-life, so a daily pass would leave too little retry margin). Each pass persists the
 // ACME account key and then runs every surface's renewal check: the panel
 // domain, the subscription portal's own certificate, and the DoH/DoT
 // transports' certificate. The checks themselves live on the web server,
@@ -23,7 +25,7 @@ import (
 func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func()) (stop chan struct{}) {
 	stop = make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(24 * time.Hour)
+		ticker := time.NewTicker(6 * time.Hour)
 		defer ticker.Stop()
 		persistAccountKey := func() {
 			key := m.AccountKey()

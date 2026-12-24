@@ -1,12 +1,102 @@
-import { Alert, App, Button, Card, Form, Input, Progress, Space, Typography } from 'antd'
+import { Alert, App, Button, Card, Descriptions, Form, Input, Progress, Space, Tag, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
-import type { AcmeStatus } from '../../api/types'
+import type { AcmeStatus, IpCertStatus } from '../../api/types'
 import { errText, useConfig } from '../../lib/panel'
 
 type Purpose = 'panel' | 'dot' | 'subscription'
+
+// RFC3339 from the API, or empty / Go zero time when unset.
+function parseDate(value: string): Date | null {
+  if (!value || value.startsWith('0001-')) return null
+  const d = new Date(value)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+// Status of the short-lived Let's Encrypt certificate issued for the
+// server IP itself (1.0.39). Rendered only in IP mode: the backend
+// reports ip_cert.enabled=false in domain mode, and older backends omit
+// ip_cert entirely — both show nothing. Polling follows this page's
+// pattern: fast (700 ms, like an issuance run) while issuing, then a
+// slow refresh so expiry/retry times stay current.
+function IpCertCard() {
+  const { t, i18n } = useTranslation()
+  const status = useQuery({
+    queryKey: ['acme-status', 'ip-cert'],
+    queryFn: () => request<AcmeStatus>('/api/tls/acme/status'),
+    refetchInterval: (query) => (query.state.data?.ip_cert?.state === 'pending' ? 700 : 15_000),
+    retry: true,
+  })
+
+  const cert = status.data?.ip_cert
+  if (!cert?.enabled) return null
+
+  const fmt = (value: string) => parseDate(value)?.toLocaleString(i18n.language) ?? null
+  const expiry = parseDate(cert.not_after)
+  // Days left as of the last poll, so render stays pure and the count
+  // refreshes with the status instead of the wall clock.
+  const daysLeft = expiry ? Math.ceil((expiry.getTime() - status.dataUpdatedAt) / 86_400_000) : null
+  const stateMeta: Record<IpCertStatus['state'], { color?: string; label: string }> = {
+    valid: { color: 'green', label: t('settings.certs.ipStateValid') },
+    pending: { color: 'blue', label: t('settings.certs.ipStatePending') },
+    failed: { color: 'red', label: t('settings.certs.ipStateFailed') },
+    disabled: { label: t('settings.certs.ipStateDisabled') },
+  }
+  const meta = stateMeta[cert.state] ?? stateMeta.disabled
+
+  return (
+    <Card title={t('settings.certs.ipTitle')} extra={<Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>}>
+      <Space orientation="vertical" style={{ width: '100%' }}>
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>{t('settings.certs.ipHelp')}</Typography.Paragraph>
+        {cert.state === 'failed' && (
+          <Alert
+            type="error"
+            showIcon
+            title={t('settings.certs.ipFailedTitle')}
+            description={
+              <>
+                {cert.last_error_fa && <div>{cert.last_error_fa}</div>}
+                <div>{t('settings.certs.ipFailedHelp')}</div>
+              </>
+            }
+          />
+        )}
+        {cert.state !== 'failed' && cert.last_error_fa && (
+          <Alert type="warning" showIcon title={t('settings.certs.ipErrorTitle')} description={cert.last_error_fa} />
+        )}
+        <Descriptions column={1} size="small" bordered>
+          <Descriptions.Item label={t('settings.certs.ipStatus')}>
+            <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>
+          </Descriptions.Item>
+          <Descriptions.Item label={t('settings.certs.ipAddress')}>
+            {cert.ip ? <span dir="ltr">{cert.ip}</span> : '—'}
+          </Descriptions.Item>
+          <Descriptions.Item label={t('settings.certs.ipHttps')}>
+            <Tag color={cert.https ? 'green' : 'orange'} style={{ marginInlineEnd: 0 }}>
+              {cert.https ? t('settings.certs.ipHttpsOn') : t('settings.certs.ipHttpsOff')}
+            </Tag>
+          </Descriptions.Item>
+          <Descriptions.Item label={t('settings.certs.ipExpiry')}>
+            {expiry && daysLeft !== null
+              ? `${expiry.toLocaleString(i18n.language)} · ${daysLeft > 0 ? t('settings.certs.ipDaysLeft', { days: daysLeft.toLocaleString(i18n.language) }) : t('settings.certs.ipExpired')}`
+              : t('settings.certs.ipNoExpiry')}
+          </Descriptions.Item>
+          <Descriptions.Item label={t('settings.certs.ipLastAttempt')}>
+            {fmt(cert.last_attempt_at) ?? t('settings.certs.ipNever')}
+          </Descriptions.Item>
+          <Descriptions.Item label={t('settings.certs.ipNextRetry')}>
+            {fmt(cert.next_retry_at) ?? '—'}
+          </Descriptions.Item>
+        </Descriptions>
+        {cert.telegram_note_fa && (
+          <Alert type="info" showIcon title={t('settings.certs.ipTelegramNote')} description={cert.telegram_note_fa} />
+        )}
+      </Space>
+    </Card>
+  )
+}
 
 // One Let's Encrypt issuance card. The daemon single-flights ACME runs, so all
 // three cards share one status endpoint and only the one that started it polls.
@@ -89,6 +179,7 @@ export default function CertificatesTab() {
   if (!cfg) return <Card loading />
   return (
     <div className="card-columns">
+      <IpCertCard />
       <CertCard purpose="dot" title={t('settings.certs.dotTitle')} help={t('settings.certs.dotHelp')} initialDomain={cfg.tls?.dot_domain ?? ''} initialEmail={cfg.tls?.email ?? ''} showEmail={false} />
       <CertCard purpose="subscription" title={t('settings.certs.subTitle')} help={t('settings.certs.subHelp')} initialDomain={cfg.subscription?.domain ?? ''} initialEmail={cfg.tls?.email ?? ''} showEmail={false} />
       <CertCard purpose="panel" title={t('settings.certs.panelTitle')} help={t('settings.certs.panelHelp')} initialDomain={cfg.tls?.domain ?? ''} initialEmail={cfg.tls?.email ?? ''} showEmail />

@@ -1,3 +1,18 @@
+# RMD PANEL v1.0.39
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.39
+
+- **گواهی HTTPS برای IP سرور (حالت بدون دامنه)**: وقتی پنل سرور با `--ip` یا دامنهٔ خالی بالا می‌آید، خودش خودکار برای IP عمومی سرور از Let's Encrypt با پروفایل `shortlived` گواهی می‌گیرد و روی `https://<IP-سرور>:<پورت-پنل>` بدون هشدار مرورگر بالا می‌آید. این گواهی‌ها حدود ۱۶۰ ساعت (نزدیک ۶ روز) اعتبار دارند و پنل قبل از انقضا (از نیمهٔ عمر) خودکار تمدیدشان می‌کند و بدون ری‌استارت دستی تعویض می‌شوند. اعتبارسنجی با HTTP-01 روی پورت ۸۰ است؛ پورت ۸۰ باید از اینترنت باز باشد.
+- **شکست صدور پنل را نمی‌خواباند**: اگر پورت ۸۰ بسته باشد، IP خصوصی/NAT باشد یا Let's Encrypt موقتاً محدود کند، پنل با HTTP بالا می‌ماند، علت و راه‌حل فارسی در تنظیمات ← گواهی‌ها و `rmd status` دیده می‌شود و تلاش با فاصلهٔ پلکانی ادامه پیدا می‌کند؛ به‌محض موفقیت، پنل زنده به HTTPS سوییچ می‌کند. نصب‌های IP موجود هم با آپدیت خودکار گواهی می‌گیرند.
+- **تعامل با نود پیش‌فرض**: وقتی نود پیش‌فرض فعال است چالش صدور از همان پورت ۸۰ رله پاسخ داده می‌شود؛ وقتی غیرفعال است پنل موقتاً فقط برای چالش روی پورت ۸۰ گوش می‌دهد تا تمدید در حالت «فقط پنل» هم کار کند. اگر نود جدا روی همین سرور پورت ۸۰ را گرفته باشد صدور ناموفق می‌شود و علتش فارسی گفته می‌شود.
+- **تلگرام روی IP، صادقانه**: وبهوک ربات روی `https://IP` فقط وقتی وصل می‌شود که پورت پنل یکی از 443/80/88/8443 باشد (محدودیت خود تلگرام)؛ مینی‌اپ و پرداخت آنلاین با گواهی IP فعال می‌شوند ولی تلگرام ممکن است مینی‌اپ روی IP را رد کند و دامنهٔ واقعی مطمئن‌تر است. این محدودیت در پنل و نصب‌کننده صریح نوشته شده.
+- نصب‌کننده در پایان نصب IP آدرس HTTPS و وضعیت گواهی را چاپ می‌کند و `--show-info` هم همین را نشان می‌دهد.
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.39: HTTPS for the server IP. In IP mode (--ip or empty domain) the server panel automatically obtains a Let's Encrypt "shortlived" certificate (~160 hours) for the server's public IP over HTTP-01 and serves https://<IP>:<panel-port> with no browser warning, renewing automatically from half-life and hot-swapping without a manual restart. Issuance failure (closed port 80, private/NAT address, CA rate limit) never takes the panel down: it stays on plain HTTP, shows the Persian cause and fix in Settings → Certificates and `rmd status`, retries with backoff, and switches live to HTTPS the moment an attempt lands. Existing IP installs get a certificate on update. With the default node enabled the challenge is answered by the relay's port 80; with it disabled the panel briefly listens on port 80 for the challenge only, so renewal works panel-only. Telegram limits are stated honestly: the bot webhook on https://IP connects only on panel ports 443/80/88/8443 (Telegram's own whitelist); the mini app and online payment activate with the IP certificate but Telegram may reject a mini app on an IP host — a real domain remains the reliable option. The installer prints the HTTPS address and certificate status at the end of an IP install and in --show-info. The node install command is unchanged.
+
 # RMD PANEL v1.0.38
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
