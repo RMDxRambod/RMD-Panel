@@ -1005,7 +1005,22 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    -- Who signed in: '' / the primary username = primary admin
+    -- (always role admin); otherwise a panel_admins username.
+    username TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'admin',
+    last_seen INTEGER
+);
+CREATE TABLE IF NOT EXISTS panel_admins (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    -- admin | operator | viewer (primary admin is not a row here)
+    role TEXT NOT NULL DEFAULT 'viewer',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1098,6 +1113,15 @@ CREATE TABLE IF NOT EXISTS gateways (
     -- 1 once the automatic default logical node was created, so
     -- deleting it later does not resurrect it on every restart.
     default_node_done INTEGER NOT NULL DEFAULT 0,
+    -- Last heartbeat usage stats (dns_queries/cache/relays/...),
+    -- JSON object reported by the node agent.
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    -- Admin-editable connection-guide values (advanced settings);
+    -- empty = derive from domain/server_ip.
+    guide_primary TEXT NOT NULL DEFAULT '',
+    guide_secondary TEXT NOT NULL DEFAULT '',
+    guide_doh_url TEXT NOT NULL DEFAULT '',
+    guide_public_ip TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1145,6 +1169,12 @@ CREATE TABLE IF NOT EXISTS node_users (
     last_client_count INTEGER,
     telegram_user_id TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'panel',
+    note TEXT NOT NULL DEFAULT '',
+    -- '' | daily | weekly | monthly, synced to the node client.
+    traffic_reset_cycle TEXT NOT NULL DEFAULT '',
+    -- Last manual usage reset; synced so the node zeroes its own
+    -- cumulative counter instead of reporting the old total back.
+    usage_reset_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE(node_id, username)
@@ -1720,7 +1750,7 @@ CURRENT_TABLES = {
     "sales_scheduled_broadcasts", "reseller_wallets",
     "reseller_wallet_tx", "reseller_user_billing",
     "sales_gift_codes", "sales_gift_redemptions", "sales_message_log",
-    "miniapp_sessions", "miniapp_idempotency",
+    "miniapp_sessions", "miniapp_idempotency", "panel_admins",
 }
 
 
@@ -1787,6 +1817,11 @@ def migrate_db(conn):
             ("update_sha256", "TEXT NOT NULL DEFAULT ''"),
             ("update_status", "TEXT NOT NULL DEFAULT ''"),
             ("arch", "TEXT NOT NULL DEFAULT ''"),
+            ("stats_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("guide_primary", "TEXT NOT NULL DEFAULT ''"),
+            ("guide_secondary", "TEXT NOT NULL DEFAULT ''"),
+            ("guide_doh_url", "TEXT NOT NULL DEFAULT ''"),
+            ("guide_public_ip", "TEXT NOT NULL DEFAULT ''"),
             ("owner_reseller_id", "TEXT NOT NULL DEFAULT ''")):
         if gateway_cols and name not in gateway_cols:
             conn.execute("ALTER TABLE gateways ADD COLUMN %s %s"
@@ -1887,7 +1922,16 @@ def migrate_db(conn):
                 ("download_enabled",
                  "INTEGER NOT NULL DEFAULT 1"),
                 ("auto_renew",
-                 "INTEGER NOT NULL DEFAULT 0")))):
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("note", "TEXT NOT NULL DEFAULT ''"),
+                ("traffic_reset_cycle",
+                 "TEXT NOT NULL DEFAULT ''"),
+                ("usage_reset_at",
+                 "INTEGER NOT NULL DEFAULT 0"))),
+            ("sessions", (
+                ("username", "TEXT NOT NULL DEFAULT ''"),
+                ("role", "TEXT NOT NULL DEFAULT 'admin'"),
+                ("last_seen", "INTEGER")))):
         cols = {row[1] for row in conn.execute(
             "PRAGMA table_info(%s)" % table).fetchall()}
         for name, definition in columns:
@@ -3585,6 +3629,10 @@ SAFE_SETTING_KEYS = [
     "dns_sales_panel_default_node_mode", "dns_sales_referral_percent",
     "dns_sales_banner", "active_sub_theme_id",
     "plan_rules_json",
+    "session_idle_minutes", "master_slogan", "master_logo_data",
+    "sub_portal_enabled", "sub_portal_title",
+    "custom_blocked_domains", "custom_direct_domains",
+    "access_allow_all", "rate_limit_qps", "node_upstreams",
 ]
 
 
@@ -3608,6 +3656,7 @@ def _export_rows(app, conn, kind):
 # blanks them out entirely. Plaintext secrets are never stored, so
 # they can never be exported either.
 BACKUP_TABLES = (
+    "panel_admins",
     "gateways", "nodes", "resellers", "reseller_nodes", "node_users",
     "sub_themes", "node_events", "gateway_join_codes",
     "trial_identities", "sales_offers", "sales_orders",
@@ -3619,6 +3668,7 @@ BACKUP_TABLES = (
     "sales_gift_codes", "sales_gift_redemptions", "sales_message_log",
 )
 BACKUP_SECRET_COLUMNS = {
+    "panel_admins": ("password_hash",),
     "gateways": ("credential_hash", "provisional_credential_hash",
                  "provisional_credential_enc",
                  "pending_credential_enc", "prev_credential_hash"),
@@ -3633,6 +3683,7 @@ BACKUP_SECRET_COLUMNS = {
 BACKUP_SECRET_SETTING_KEYS = (
     "admin_password_hash", "totp_secret_enc", "bot_token_enc",
     "backup_bot_token_enc", "dns_sales_gateways_enc",
+    "api_key_hash", "api_key_enc",
 )
 
 
@@ -3713,6 +3764,9 @@ def restore_central_backup(app, conn, data):
                 item["download_enabled"] = (
                     1 if user_download_enabled(item) else 0)
             if table == "resellers" and not item.get("password_hash"):
+                item["password_hash"] = "!reset-required"
+            if table == "panel_admins" \
+                    and not item.get("password_hash"):
                 item["password_hash"] = "!reset-required"
             if table == "gateways" \
                     and not item.get("credential_hash") \
@@ -3953,9 +4007,37 @@ def _sales_periodic(app, conn, transport=None):
         return 0
 
 
+def process_auto_update(app, conn, opener=None):
+    """Install the official update when auto_update_enabled is on.
+
+    Throttled to one attempt per 6 hours (the update check itself is
+    cached the same way); apply_panel_update verifies the checksum
+    and rolls back on failure. Returns True when an update ran.
+    """
+    if not get_bool_setting(conn, "auto_update_enabled", False):
+        return False
+    last = get_setting(conn, "auto_update_last_attempt_at", "")
+    if last.isdigit() and app.now() - int(last) < 6 * 3600:
+        return False
+    set_setting(conn, "auto_update_last_attempt_at", app.now())
+    conn.commit()
+    status = panel_update_status(app, conn, opener=opener)
+    if not status.get("available"):
+        return False
+    ok, message = apply_panel_update(app, conn, opener=opener)
+    set_setting(conn, "auto_update_last_result",
+                ("ok: " if ok else "failed: ") + message[:300])
+    conn.commit()
+    return ok
+
+
 def process_periodic(app, conn, transport=None):
     """DNS/reseller reminders, scheduled backup and retry queue."""
     bill_all_reseller_wallets(conn, app.now())
+    try:
+        process_auto_update(app, conn)
+    except Exception:
+        conn.rollback()
     result = {
         "reminders": 0,
         "sales_reminders": _sales_periodic(app, conn, transport),
@@ -4451,6 +4533,13 @@ MSG_FA = {
                          "غیرفعال می‌شوند.",
     "reseller_deleted": "نماینده حذف شد؛ کاربرانش به مدیر منتقل شدند.",
     "gateway_credential_rotated": "تعویض کلید اتصال شروع شد؛ کلید اتصالٔ جدید در اتصال خودکار بعدی تحویل و قدیمی بعد از اولین استفاده از جدید باطل می‌شود.",
+    "advanced_saved": "تنظیمات پیشرفته ذخیره شد؛ در اتصال خودکار بعدی نودها اعمال می‌شود.",
+    "cache_cleared": "درخواست خالی‌کردن کش ثبت شد؛ در اتصال خودکار بعدی (heartbeat) روی نودها اعمال می‌شود.",
+    "backup_restored": "بکاپ مرکزی بازیابی شد؛ تنظیمات تازه در اتصال خودکار بعدی به نودها می‌رسد.",
+    "lockout_unlocked": "قفل ورود باز شد.",
+    "api_key_regenerated": "کلید API تازه ساخته شد؛ کلید قبلی دیگر کار نمی‌کند.",
+    "admin_saved": "مدیر ذخیره شد.",
+    "usage_reset": "مصرف کاربر ریست شد؛ در اتصال خودکار بعدی روی نود هم صفر می‌شود.",
 }
 
 MSG_EN = {
@@ -4506,6 +4595,13 @@ MSG_EN = {
     "reseller_deleted": "Reseller deleted; its users moved to the "
                         "admin.",
     "gateway_credential_rotated": "Credential rotation started; the new credential is delivered on the next heartbeat and the old one dies when the new one is first used.",
+    "advanced_saved": "Advanced settings saved; they apply on the nodes' next heartbeat.",
+    "cache_cleared": "Cache clear requested; it applies on the nodes' next heartbeat.",
+    "backup_restored": "Central backup restored; nodes pick it up on their next heartbeat.",
+    "lockout_unlocked": "Login lockout cleared.",
+    "api_key_regenerated": "A new API key was generated; the old key no longer works.",
+    "admin_saved": "Admin saved.",
+    "usage_reset": "User usage reset; the node zeroes its counter on its next heartbeat.",
 }
 
 
@@ -4949,7 +5045,7 @@ def allowed_plans_checkboxes(selected, lang="fa", name="allowed_plans"):
 # --------------------------------------------------------------------------
 
 STATUS_LINES = {
-    200: "200 OK", 302: "302 Found", 400: "400 Bad Request",
+    200: "200 OK", 201: "201 Created", 302: "302 Found", 400: "400 Bad Request",
     401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found",
     405: "405 Method Not Allowed", 409: "409 Conflict",
     410: "410 Gone", 429: "429 Too Many Requests",
@@ -5002,7 +5098,7 @@ class Request:
             length = int(environ.get("CONTENT_LENGTH") or 0)
         except (TypeError, ValueError):
             length = 0
-        length = max(0, min(length, 2 * 1024 * 1024))
+        length = max(0, min(length, 16 * 1024 * 1024))
         raw = environ["wsgi.input"].read(length) if length > 0 else b""
         self.raw_body = raw
         ctype = environ.get("CONTENT_TYPE", "")
@@ -5089,43 +5185,244 @@ def json_respond(req, status, obj):
     return respond(req, status, body, "application/json; charset=utf-8")
 
 
-def is_authed(app, req, conn):
-    """Persistent session: no idle timeout. The cookie/row live for
-    the configured session_days (default a year) and slide forward on
-    activity once half the lifetime has passed."""
+# --------------------------------------------------------------------------
+# panel admins / roles / advanced-settings helpers (1.0.32)
+# --------------------------------------------------------------------------
+
+PANEL_ROLES = ("admin", "operator", "viewer")
+
+
+def session_idle_minutes(conn):
+    return get_int_setting(conn, "session_idle_minutes", 0, 0, 10080)
+
+
+def current_admin(app, req, conn):
+    """{'username','role','primary'} for the session cookie, or None.
+
+    The primary admin (legacy sessions with no username, or the
+    configured admin username) is always role admin. A sub-admin's
+    role/enabled state is read fresh from panel_admins on every
+    request, so a role change or disable applies immediately. The
+    optional idle timeout (session_idle_minutes, 0 = off) is enforced
+    against sessions.last_seen, which is refreshed on activity.
+    """
     token = req.cookies.get("wpd_session", "")
     if not token:
-        return False
+        return None
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     row = conn.execute(
-        "SELECT expires_at FROM sessions WHERE token_hash=?",
+        "SELECT * FROM sessions WHERE token_hash=?",
         (token_hash,)).fetchone()
     if not row or int(row["expires_at"]) <= app.now():
-        return False
+        return None
+    now = app.now()
+    idle = session_idle_minutes(conn)
+    last_seen = row["last_seen"] if "last_seen" in row.keys() else None
+    if idle and last_seen and now - int(last_seen) > idle * 60:
+        conn.execute("DELETE FROM sessions WHERE token_hash=?",
+                     (token_hash,))
+        conn.commit()
+        return None
+    username = (row["username"] or "") if "username" in row.keys()         else ""
+    primary_name = app.admin_username(conn)
+    if not username or username.lower() == primary_name.lower():
+        identity = {"username": primary_name, "role": "admin",
+                    "primary": True}
+    else:
+        sub = conn.execute(
+            "SELECT * FROM panel_admins WHERE username=? COLLATE "
+            "NOCASE", (username,)).fetchone()
+        if sub is None or not sub["enabled"]:
+            conn.execute("DELETE FROM sessions WHERE token_hash=?",
+                         (token_hash,))
+            conn.commit()
+            return None
+        role = sub["role"] if sub["role"] in PANEL_ROLES else "viewer"
+        identity = {"username": sub["username"], "role": role,
+                    "primary": False}
     if not getattr(req, "_session_refreshed", False):
         ttl = session_ttl_seconds(conn)
-        if int(row["expires_at"]) - app.now() < ttl // 2:
+        slide = int(row["expires_at"]) - now < ttl // 2
+        touch = idle > 0 or not last_seen or now - int(last_seen) >= 60
+        if slide or touch:
             conn.execute(
-                "UPDATE sessions SET expires_at=? WHERE token_hash=?",
-                (app.now() + ttl, token_hash))
+                "UPDATE sessions SET expires_at=?,last_seen=? "
+                "WHERE token_hash=?",
+                (now + ttl if slide else int(row["expires_at"]),
+                 now, token_hash))
             conn.commit()
-            req.set_cookie("wpd_session", token, max_age=ttl)
+            if slide:
+                req.set_cookie("wpd_session", token, max_age=ttl)
         req._session_refreshed = True
+    req.admin_name = identity["username"]
+    req.admin_role = identity["role"]
+    return identity
+
+
+def admin_role_forbidden(role, path, method):
+    """Role matrix for /admin/* (primary admin passes everything).
+
+    viewer: read-only -- every POST is refused, and secret-bearing
+    downloads/exports/update are refused even on GET.
+    operator: day-to-day management, but no settings, backup,
+    update, API key or admin management.
+    """
+    if role == "admin":
+        return False
+    if role == "viewer":
+        if method == "POST":
+            return True
+        return path.startswith(("/admin/backup/", "/admin/export/",
+                                "/admin/update"))
+    if role == "operator":
+        return path.startswith((
+            "/admin/settings", "/admin/system", "/admin/update",
+            "/admin/backup/", "/admin/export/", "/admin/advanced/",
+            "/admin/bot"))
     return True
 
 
+def ensure_api_key(app, conn):
+    """The master REST API key (hash + encrypted copy), created once."""
+    stored_hash = get_setting(conn, "api_key_hash", "")
+    stored_enc = get_setting(conn, "api_key_enc", "")
+    if stored_hash and stored_enc:
+        key = decrypt_secret(app, stored_enc)
+        if key:
+            return key
+    return regenerate_api_key(app, conn)
+
+
+def regenerate_api_key(app, conn):
+    key = "rmd_api_" + secrets.token_urlsafe(32)
+    set_setting(conn, "api_key_hash",
+                hashlib.sha256(key.encode()).hexdigest())
+    set_setting(conn, "api_key_enc", encrypt_secret(app, key))
+    conn.commit()
+    return key
+
+
+def api_key_ok(conn, supplied):
+    stored = get_setting(conn, "api_key_hash", "")
+    if not stored or not supplied:
+        return False
+    digest = hashlib.sha256(supplied.strip().encode()).hexdigest()
+    return hmac.compare_digest(digest, stored)
+
+
+def parse_domain_list(raw, limit=1000):
+    """(domains, error): newline/comma domains, *.wildcards allowed."""
+    out, seen = [], set()
+    for part in re.split(r"[\s,;]+", str(raw or "")):
+        item = part.strip().lower().rstrip(".")
+        if not item:
+            continue
+        bare = item[2:] if item.startswith("*.") else item
+        if not valid_domain(bare):
+            return None, item
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+        if len(out) > limit:
+            return None, item
+    return out, ""
+
+
+def access_policy(conn):
+    """Custom domain rules + allow_all + rate limit + upstreams."""
+    blocked, _ = parse_domain_list(
+        get_setting(conn, "custom_blocked_domains", ""))
+    direct, _ = parse_domain_list(
+        get_setting(conn, "custom_direct_domains", ""))
+    upstreams, _ = parse_upstream_list(
+        get_setting(conn, "node_upstreams", ""))
+    return {
+        "custom_blocked": blocked or [],
+        "custom_direct": direct or [],
+        "allow_all": get_bool_setting(conn, "access_allow_all", False),
+        "rate_limit_qps": get_int_setting(
+            conn, "rate_limit_qps", 0, 0, 100000),
+        "upstreams": upstreams or [],
+    }
+
+
+def parse_upstream_list(raw, limit=8):
+    """(upstreams, error): public-IP DNS upstreams, port 53 only.
+
+    The node applies these per tenant with its own pool, so one
+    panel can never move another panel's traffic; restricting to
+    public IPs on port 53 keeps a panel setting from turning the
+    node into an internal-network probe.
+    """
+    out, seen = [], set()
+    for part in re.split(r"[\s,;]+", str(raw or "")):
+        item = part.strip()
+        if not item:
+            continue
+        host, sep, port = item.rpartition(":")
+        if sep and port.isdigit():
+            if int(port) != 53:
+                return None, item
+        else:
+            host = item
+        host = host.strip("[]")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return None, item
+        if not ip.is_global:
+            return None, item
+        value = "%s:53" % ip.compressed if ip.version == 4 \
+            else "[%s]:53" % ip.compressed
+        if value not in seen:
+            seen.add(value)
+            out.append(value)
+        if len(out) > limit:
+            return None, item
+    return out, ""
+
+
+def master_branding(conn):
+    return {
+        "slogan": get_setting(conn, "master_slogan", ""),
+        "logo": get_setting(conn, "master_logo_data", ""),
+    }
+
+
+def sub_portal_settings(conn):
+    return {
+        "enabled": get_bool_setting(conn, "sub_portal_enabled", True),
+        "title": get_setting(conn, "sub_portal_title", ""),
+    }
+
+
+def gateway_stats(gateway):
+    try:
+        data = json.loads(gateway["stats_json"] or "{}")
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {}
 
 
 
+def is_authed(app, req, conn):
+    """Persistent session with optional idle timeout (see
+    current_admin). The cookie/row live for the configured
+    session_days (default a year) and slide forward on activity."""
+    return current_admin(app, req, conn) is not None
 
-def login_page(req, error="", status=200, totp_required=False):
+
+def login_page(req, error="", status=200, totp_required=False, conn=None):
     lang = getattr(req, "lang", "en")
     msg = req.query.get("msg", "")
+    branding = master_branding(conn) if conn is not None else {}
+    logo_src = branding.get("logo") or "/assets/rambod-panel.svg"
+    slogan = branding.get("slogan") or ""
     body = ('<div class="brand-hero">'
-            '<img src="/assets/rambod-panel.svg" alt="RMD PANEL" '
+            '<img src="%s" alt="RMD PANEL" '
             'onerror="this.style.display=\'none\'"></div>'
             '<div class="card"><h1>%s</h1>'
-            '<p class="muted">RMD PANEL — %s</p>%s'
+            '<p class="muted">RMD PANEL — %s</p>%s%s'
             '<form method="post" action="/login">%s'
             '<label>%s</label>'
             '<input type="text" name="username" dir="ltr" required '
@@ -5135,9 +5432,11 @@ def login_page(req, error="", status=200, totp_required=False):
             'autocomplete="current-password">%s'
             '<div class="form-foot"><button class="btn block" '
             'type="submit">%s</button></div></form></div>'
-            % (t(lang, "login_title"),
+            % (esc(logo_src), t(lang, "login_title"),
                "Only the admin has access." if lang == "en"
                else "فقط مدیر دسترسی دارد.",
+               ('<p class="muted">%s</p>' % esc(slogan))
+               if slogan else "",
                alert_html("err", error) if error else "",
                csrf_field(req.csrf_token()),
                t(lang, "username"), t(lang, "password"),
@@ -5203,11 +5502,11 @@ def handle_login(app, req, conn):
     if req.method == "GET":
         if is_authed(app, req, conn):
             return redirect(req, "/admin/dashboard")
-        return login_page(req, totp_required=totp_enabled(conn))
+        return login_page(req, totp_required=totp_enabled(conn), conn=conn)
     if not req.csrf_ok():
         return login_page(req, "Invalid request (CSRF)." if lang == "en"
                           else "درخواست نامعتبر است (CSRF).", 403,
-                          totp_required=totp_enabled(conn))
+                          totp_required=totp_enabled(conn), conn=conn)
     login_subject = hashlib.sha256(
         ("login:" + (req.form.get("username", "") or "").strip().lower())
         .encode()).hexdigest()
@@ -5221,20 +5520,33 @@ def handle_login(app, req, conn):
                           if lang == "en" else
                           "تلاش‌های ناموفق زیاد است؛ کمی بعد دوباره "
                           "تلاش کنید.", 429,
-                          totp_required=totp_enabled(conn))
+                          totp_required=totp_enabled(conn), conn=conn)
     username = (req.form.get("username", "") or "").strip()
     password = req.form.get("password", "")
-    username_ok = hmac.compare_digest(
-        username.lower(), app.admin_username(conn).lower())
-    password_ok = check_password(password, stored)
-    if not username_ok or not password_ok:
+    # Primary admin first (always role admin), then an enabled
+    # sub-admin from panel_admins with its stored role.
+    identity = None
+    if hmac.compare_digest(username.lower(),
+                           app.admin_username(conn).lower()) \
+            and check_password(password, stored):
+        identity = (app.admin_username(conn), "admin")
+    else:
+        sub = conn.execute(
+            "SELECT * FROM panel_admins WHERE username=? COLLATE "
+            "NOCASE", (username,)).fetchone()
+        if sub is not None and sub["enabled"] and check_password(
+                password, sub["password_hash"]):
+            role = sub["role"] if sub["role"] in PANEL_ROLES \
+                else "viewer"
+            identity = (sub["username"], role)
+    if identity is None:
         app.record_attempt(conn, "login", req.ip, False,
                            subject=login_subject)
         conn.commit()
         return login_page(req, "Wrong username or password."
                           if lang == "en" else
                           "نام کاربری یا رمز عبور اشتباه است.", 401,
-                          totp_required=totp_enabled(conn))
+                          totp_required=totp_enabled(conn), conn=conn)
     if totp_enabled(conn):
         secret = decrypt_secret(
             app, get_setting(conn, "totp_secret_enc", "")) or ""
@@ -5258,10 +5570,10 @@ def handle_login(app, req, conn):
     token = secrets.token_urlsafe(32)
     ttl = session_ttl_seconds(conn)
     conn.execute(
-        "INSERT INTO sessions(token_hash,created_at,expires_at) "
-        "VALUES(?,?,?)",
+        "INSERT INTO sessions(token_hash,created_at,expires_at,"
+        "username,role,last_seen) VALUES(?,?,?,?,?,?)",
         (hashlib.sha256(token.encode()).hexdigest(), app.now(),
-         app.now() + ttl))
+         app.now() + ttl, identity[0], identity[1], app.now()))
     conn.execute("DELETE FROM sessions WHERE expires_at<?", (app.now(),))
     conn.commit()
     req.set_cookie("wpd_session", token, max_age=ttl)
@@ -6333,11 +6645,26 @@ def handle_bot_test_connection(app, req, conn):
         authed=True, csrf=req.csrf_token()))
 
 
-def advanced_html(app, conn, lang, csrf="", plan_rules_card=""):
+def _advanced_error(req, message, status=400):
+    lang = getattr(req, "lang", "en")
+    body = ('<div class="card"><h1>%s</h1>%s'
+            '<p><a href="/admin/settings?tab=advanced">%s</a></p></div>'
+            % ("Advanced" if lang == "en" else "پیشرفته",
+               alert_html("err", message), t(lang, "back")))
+    return respond(req, status, page(
+        req, "Advanced" if lang == "en" else "پیشرفته", body,
+        authed=True, csrf=req.csrf_token()))
+
+
+def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
+                  req=None, role="admin"):
     """Real server-panel features in master Settings -> Advanced:
-    node status/health, usage, active games, API + connection guide."""
+    node status/health/stats, diagnostics, access policy, REST API,
+    panel admins, security, branding, subscription portal, connection
+    guide, event log and cache/update operations."""
     en = lang == "en"
     now = app.now()
+    query = getattr(req, "query", {}) or {}
     gateways = conn.execute(
         "SELECT * FROM gateways ORDER BY created_at").fetchall()
     total_usage = sum(int(g["usage_bytes"] or 0) for g in gateways)
@@ -6404,6 +6731,156 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card=""):
                rows)) if rows else
            '<div class="empty">%s</div>' % (
                "No node connected yet." if en else "هنوز نودی وصل نشده است.")))
+
+    # --- heartbeat stats (summary + per node, cache hit ratio) ---
+    def _hit_ratio(stats):
+        hits = int(stats.get("cache_hits") or 0)
+        misses = int(stats.get("cache_misses") or 0)
+        if hits + misses == 0:
+            return "—"
+        return "%.1f%%" % (100.0 * hits / (hits + misses))
+
+    totals = {}
+    stat_rows = ""
+    for gw in gateways:
+        stats = gateway_stats(gw)
+        for key in ("dns_queries", "access_denied", "rate_limited",
+                    "active_relays", "total_relays", "cache_items",
+                    "cache_hits", "cache_misses", "goroutines"):
+            totals[key] = totals.get(key, 0) + int(stats.get(key) or 0)
+        mem = stats.get("mem_used_mb")
+        stat_rows += (
+            '<tr><td><b>%s</b></td><td class="mono">%s</td>'
+            '<td class="mono">%s / %s</td><td class="mono">%s</td>'
+            '<td class="mono">%s (%s)</td><td class="mono">%s / %s</td>'
+            '<td class="mono">%s</td><td class="mono">%s</td></tr>'
+            % (esc(gw["name"]),
+               stats.get("dns_queries", "—"),
+               stats.get("access_denied", "—"),
+               stats.get("rate_limited", "—"),
+               "%s/%s" % (stats.get("active_relays", "—"),
+                          stats.get("total_relays", "—")),
+               stats.get("cache_items", "—"), _hit_ratio(stats),
+               stats.get("cache_hits", "—"),
+               stats.get("cache_misses", "—"),
+               stats.get("goroutines", "—"),
+               ("%.0f MB" % mem) if isinstance(mem, (int, float))
+               else "—"))
+    stats_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<p class="muted">%s: <b>%d</b> · %s: <b>%d</b> · %s: <b>%d</b>'
+        ' · %s: <b>%d/%d</b> · %s: <b>%d</b> (%s) · %s: <b>%d</b></p>%s'
+        '<p class="muted small">%s</p></div>'
+        % ("Node heartbeat stats" if en else "آمار heartbeat نودها",
+           "DNS queries" if en else "کوئری DNS",
+           totals.get("dns_queries", 0),
+           "Access denied" if en else "دسترسی ردشده",
+           totals.get("access_denied", 0),
+           "Rate limited" if en else "محدودشده با نرخ",
+           totals.get("rate_limited", 0),
+           "Relays active/total" if en else "رله فعال/کل",
+           totals.get("active_relays", 0),
+           totals.get("total_relays", 0),
+           "Cache items" if en else "آیتم کش",
+           totals.get("cache_items", 0),
+           _hit_ratio(totals),
+           "Goroutines", totals.get("goroutines", 0),
+           ('<div class="table-wrap"><table class="responsive">'
+            '<thead><tr><th>%s</th><th>DNS</th><th>%s</th><th>%s</th>'
+            '<th>%s</th><th>%s</th><th>Goroutines</th>'
+            '<th>RAM</th></tr></thead><tbody>%s</tbody></table></div>'
+            % ("Node" if en else "نود",
+               "denied/limited" if en else "ردشده/محدودشده",
+               "relays" if en else "رله",
+               "cache (hit ratio)" if en else "کش (نسبت hit)",
+               "hits/misses", stat_rows)) if stat_rows else
+           '<div class="empty">%s</div>' % (
+               "No node stats yet." if en else
+               "هنوز آماری از نودها نیامده است."),
+           "Counters are since node start, reported on heartbeat."
+           if en else
+           "شمارنده‌ها از شروع نودند و با heartbeat گزارش می‌شوند."))
+
+    # --- diagnostics ---
+    diag_rows = ""
+    for gw in gateways:
+        applied = gw["last_applied_config_version"]
+        config_v = int(gw["config_version"] or 0)
+        age = (now - int(gw["last_heartbeat_at"])
+               if gw["last_heartbeat_at"] else None)
+        status_key = gateway_status_key(gw, now)
+        if gw["approval_status"] != "approved":
+            verdict = ("Awaiting approval" if en else
+                       "در انتظار تأیید مدیر")
+        elif status_key != "online":
+            verdict = ("Offline — check the node service/network"
+                       if en else
+                       "آفلاین — سرویس/شبکهٔ نود را بررسی کنید")
+        elif applied is None:
+            verdict = ("No applied config reported yet" if en else
+                       "هنوز نسخهٔ اعمال‌شده گزارش نشده")
+        elif int(applied) < config_v:
+            verdict = ("Config pending next heartbeat" if en else
+                       "کانفیگ در انتظار heartbeat بعدی")
+        elif int(applied) > config_v:
+            verdict = ("Node config is ahead of panel (restored "
+                       "backup?); it rebases on heartbeat" if en else
+                       "کانفیگ نود از پنل جلوتر است (بکاپ قدیمی؟)؛ "
+                       "در heartbeat هم‌تراز می‌شود")
+        else:
+            verdict = "Healthy" if en else "سالم"
+        diag_rows += (
+            '<tr><td><b>%s</b></td><td>%s</td>'
+            '<td class="mono">%s / %s</td><td class="mono">%s</td>'
+            '<td>%s</td></tr>'
+            % (esc(gw["name"]), esc(status_key),
+               "—" if applied is None else applied, config_v,
+               ("%ds" % age) if age is not None else "—",
+               esc(verdict)))
+    domain = panel_domain(app)
+    domain_result = ""
+    if query.get("diag") == "1":
+        if not domain:
+            domain_result = (
+                "Panel domain is not configured (central_url)."
+                if en else
+                "دامنهٔ پنل تنظیم نشده است (central_url).")
+        else:
+            try:
+                answers = _doh_records(app, domain, "A")
+                domain_result = (
+                    "%s → %s" % (domain, ", ".join(answers))
+                    if answers else
+                    ("%s has no A record." % domain if en else
+                     "برای %s رکورد A پیدا نشد." % domain))
+            except Exception as exc:
+                domain_result = (
+                    "Resolving %s failed: %s" % (domain, exc)
+                    if en else
+                    "رزولوشن %s ناموفق بود: %s" % (domain, exc))
+    diagnostics_card = (
+        '<div class="card"><h2>%s</h2>%s'
+        '<p><a class="btn ghost small" '
+        'href="/admin/settings?tab=advanced&amp;diag=1">%s</a></p>%s'
+        '</div>'
+        % ("Diagnostics" if en else "عیب‌یابی",
+           ('<div class="table-wrap"><table class="responsive">'
+            '<thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th>'
+            '<th>%s</th></tr></thead><tbody>%s</tbody></table></div>'
+            % ("Node" if en else "نود", "Status" if en else "وضعیت",
+               "applied/config" if en else "اعمال‌شده/کانفیگ",
+               "heartbeat age" if en else "سن heartbeat",
+               "Verdict" if en else "نتیجه", diag_rows))
+           if diag_rows else
+           '<div class="empty">%s</div>' % (
+               "No node yet." if en else "هنوز نودی نیست."),
+           "Resolve panel domain" if en else "رزولوشن دامنهٔ پنل",
+           ('<p class="mono">%s</p>' % esc(domain_result))
+           if domain_result else
+           ('<p class="muted small">%s: <span class="mono">%s</span></p>'
+            % ("Panel domain" if en else "دامنهٔ پنل",
+               esc(domain or "—")))))
+
     plan_defs = get_plan_definitions(conn)
     active_keys = plan_defs.get("gaming", [])
     games = "".join(
@@ -6421,6 +6898,456 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card=""):
            "they sync to every node on its next heartbeat." if en else
            "از تنظیمات ← عمومی ← قوانین پلن‌ها تغییرشان بده؛ "
            "در اتصال خودکار بعدی به همه نودها همگام می‌شود."))
+
+    # --- access policy: custom domains / allow_all / rate / upstreams ---
+    policy = access_policy(conn)
+    rules_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<form method="post" action="/admin/advanced/rules">%s'
+        '<div class="grid2">'
+        '<div><label>%s</label>'
+        '<textarea name="custom_blocked_domains" dir="ltr" rows="5">'
+        '%s</textarea></div>'
+        '<div><label>%s</label>'
+        '<textarea name="custom_direct_domains" dir="ltr" rows="5">'
+        '%s</textarea></div></div>'
+        '<div class="grid2">'
+        '<div><label class="check"><input type="checkbox" '
+        'name="access_allow_all"%s> %s</label>'
+        '<p class="muted small">%s</p></div>'
+        '<div><label>%s</label>'
+        '<input type="number" name="rate_limit_qps" dir="ltr" '
+        'min="0" max="100000" value="%d"></div></div>'
+        '<label>%s</label>'
+        '<textarea name="node_upstreams" dir="ltr" rows="3">%s'
+        '</textarea>'
+        '<p class="muted small">%s</p>'
+        '<div class="form-foot"><button class="btn" type="submit">%s'
+        '</button></div></form></div>'
+        % ("Custom domain rules & access" if en else
+           "قوانین سفارشی دامنه و دسترسی",
+           csrf_field(csrf),
+           "Blocked domains (one per line, *.example.com ok)"
+           if en else
+           "دامنه‌های مسدود (هر خط یکی، *.example.com مجاز)",
+           esc("\n".join(policy["custom_blocked"])),
+           "Direct domains (one per line)" if en else
+           "دامنه‌های مستقیم (هر خط یکی)",
+           esc("\n".join(policy["custom_direct"])),
+           " checked" if policy["allow_all"] else "",
+           "allow_all — serve unknown IPs too" if en else
+           "allow_all — به IPهای ناشناس هم سرویس بده",
+           "Off by default; only registered IPs are served."
+           if en else
+           "پیش‌فرض خاموش است؛ فقط IPهای ثبت‌شده سرویس می‌گیرند.",
+           "Rate limit QPS per tenant (0 = node default)" if en else
+           "محدودیت نرخ QPS هر نود منطقی (۰ = پیش‌فرض نود)",
+           policy["rate_limit_qps"],
+           "Upstream DNS servers (public IPs, port 53, one per line; "
+           "empty = node default)" if en else
+           "آپ‌استریم‌های DNS (IP عمومی، پورت ۵۳، هر خط یکی؛ "
+           "خالی = پیش‌فرض نود)",
+           esc("\n".join(policy["upstreams"])),
+           "Saved rules sync to every gateway on its next "
+           "heartbeat; each tenant gets its own upstream pool on "
+           "the node, so panels sharing a node stay isolated."
+           if en else
+           "قوانین ذخیره‌شده در heartbeat بعدی به همهٔ گیت‌وی‌ها "
+           "می‌رسد؛ هر نود منطقی روی نود pool آپ‌استریم جدا دارد "
+           "تا پنل‌های هم‌نود از هم جدا بمانند.",
+           "Save rules" if en else "ذخیرهٔ قوانین"))
+
+    # --- REST API ---
+    host = getattr(req, "host", "") or panel_domain(app) \
+        or "panel.example.com"
+    scheme = getattr(req, "scheme", "https") or "https"
+    base = "%s://%s" % (scheme, host)
+    if role == "admin":
+        api_key = ensure_api_key(app, conn)
+        key_html = ('<p><span class="mono" dir="ltr">%s</span></p>'
+                    '<form method="post" '
+                    'action="/admin/advanced/api-key-regen">%s'
+                    '<button class="btn ghost small" type="submit"%s>'
+                    '%s</button></form>'
+                    % (esc(api_key), csrf_field(csrf),
+                       confirm_attrs(
+                           "The old API key stops working "
+                           "immediately." if en else
+                           "کلید قبلی بلافاصله از کار می‌افتد.",
+                           "Regenerate API key?" if en else
+                           "ساخت کلید API تازه؟",
+                           "Regenerate" if en else "ساخت تازه",
+                           danger=True),
+                       "Regenerate key" if en else "تولید دوبارهٔ کلید"))
+    else:
+        key_html = ('<p class="muted">%s</p>' % (
+            "Only the primary admin can see the API key." if en else
+            "فقط مدیر اصلی کلید API را می‌بیند."))
+    endpoints = "".join(
+        '<p class="mono" dir="ltr">%s</p>' % esc(line) for line in (
+            "GET /api/v1/status", "GET /api/v1/version",
+            "GET /api/v1/clients", "POST /api/v1/clients",
+            "DELETE /api/v1/clients/{id}", "GET /api/v1/policies",
+            "(same under /api/v2/*)"))
+    curl = (
+        "curl -H \"Authorization: Bearer YOUR_API_KEY\" \\\n"
+        "  %s/api/v1/status\n"
+        "curl -X POST -H \"Authorization: Bearer YOUR_API_KEY\" \\\n"
+        "  -H \"Content-Type: application/json\" \\\n"
+        "  -d '{\"username\":\"ali\",\"traffic_cap_gb\":50,"
+        "\"expires_days\":30}' \\\n"
+        "  %s/api/v1/clients" % (base, base))
+    rest_card = (
+        '<div class="card"><h2>REST API</h2>%s%s'
+        '<pre class="mono" dir="ltr" style="white-space:pre-wrap">'
+        '%s</pre><p class="muted small">%s</p></div>'
+        % (key_html, endpoints, esc(curl),
+           "Bearer key on the admin domain only. POST clients "
+           "accepts username, node_id/tenant_id or gateway_id "
+           "(default: first master node), customer, "
+           "traffic_cap_gb/bytes, max_clients, expires_at/"
+           "expires_days, registered_ip, note, "
+           "traffic_reset_cycle." if en else
+           "کلید Bearer فقط روی دامنهٔ ادمین کار می‌کند. ساخت "
+           "کاربر: username و اختیاری node_id/tenant_id یا "
+           "gateway_id (پیش‌فرض: اولین نود مستر)، customer، "
+           "traffic_cap_gb/bytes، max_clients، "
+           "expires_at/expires_days، registered_ip، note و "
+           "traffic_reset_cycle."))
+
+    # --- panel admins ---
+    sub_admins = conn.execute(
+        "SELECT * FROM panel_admins ORDER BY created_at").fetchall()
+    admin_rows = (
+        '<tr><td><b>%s</b></td><td>admin</td><td>%s</td><td></td></tr>'
+        % (esc(app.admin_username(conn)),
+           "primary" if en else "مدیر اصلی"))
+    for sub in sub_admins:
+        if role == "admin":
+            role_options = "".join(
+                '<option value="%s"%s>%s</option>'
+                % (r, " selected" if sub["role"] == r else "", r)
+                for r in PANEL_ROLES)
+            actions = (
+                '<form method="post" action="/admin/advanced/admins">'
+                '%s<input type="hidden" name="action" value="update">'
+                '<input type="hidden" name="admin_id" value="%s">'
+                '<select name="role">%s</select> '
+                '<label class="check"><input type="checkbox" '
+                'name="enabled"%s> %s</label> '
+                '<input type="password" name="password" '
+                'placeholder="%s" autocomplete="new-password"> '
+                '<button class="btn small" type="submit">%s</button>'
+                '</form>'
+                '<form method="post" action="/admin/advanced/admins">'
+                '%s<input type="hidden" name="action" value="delete">'
+                '<input type="hidden" name="admin_id" value="%s">'
+                '<button class="btn danger small" type="submit"%s>%s'
+                '</button></form>'
+                % (csrf_field(csrf), esc(sub["id"]), role_options,
+                   " checked" if sub["enabled"] else "",
+                   "enabled" if en else "فعال",
+                   "new password (optional)" if en else
+                   "رمز تازه (اختیاری)",
+                   "Save" if en else "ذخیره",
+                   csrf_field(csrf), esc(sub["id"]),
+                   confirm_attrs(
+                       "This admin is deleted and signed out."
+                       if en else
+                       "این مدیر حذف و از نشستش خارج می‌شود.",
+                       "Delete admin?" if en else "حذف مدیر؟",
+                       "Delete" if en else "حذف", danger=True),
+                   "Delete" if en else "حذف"))
+        else:
+            actions = ""
+        admin_rows += (
+            '<tr><td><b>%s</b></td><td>%s</td><td>%s</td>'
+            '<td class="actions-cell">%s</td></tr>'
+            % (esc(sub["username"]), esc(sub["role"]),
+               ("enabled" if en else "فعال") if sub["enabled"]
+               else ("disabled" if en else "غیرفعال"), actions))
+    create_admin = ""
+    if role == "admin":
+        create_admin = (
+            '<form method="post" action="/admin/advanced/admins">%s'
+            '<input type="hidden" name="action" value="create">'
+            '<div class="grid">'
+            '<div><label>%s</label><input type="text" name="username" '
+            'dir="ltr" required maxlength="64"></div>'
+            '<div><label>%s</label><input type="password" '
+            'name="password" required autocomplete="new-password">'
+            '</div>'
+            '<div><label>%s</label><select name="role">'
+            '<option value="admin">admin</option>'
+            '<option value="operator">operator</option>'
+            '<option value="viewer" selected>viewer</option>'
+            '</select></div></div>'
+            '<div class="form-foot"><button class="btn" type="submit">'
+            '%s</button></div></form>'
+            % (csrf_field(csrf), t(lang, "username"),
+               t(lang, "password"),
+               "Role" if en else "نقش",
+               "Create admin" if en else "ساخت مدیر"))
+    admins_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<div class="table-wrap"><table class="responsive"><thead>'
+        '<tr><th>%s</th><th>%s</th><th>%s</th><th></th></tr></thead>'
+        '<tbody>%s</tbody></table></div>%s'
+        '<p class="muted small">%s</p></div>'
+        % ("Panel admins & roles" if en else "مدیران پنل و نقش‌ها",
+           t(lang, "username"), "Role" if en else "نقش",
+           "Status" if en else "وضعیت", admin_rows, create_admin,
+           "viewer is read-only; operator cannot open settings, "
+           "backup, update, the API key or admin management; the "
+           "primary admin is always admin." if en else
+           "viewer فقط خواندن است؛ operator به تنظیمات، بکاپ، "
+           "آپدیت، کلید API و مدیریت مدیران دسترسی ندارد؛ مدیر "
+           "اصلی همیشه admin است."))
+
+    # --- security: idle timeout + lockout unlock ---
+    failures = conn.execute(
+        "SELECT ip, COUNT(*) AS c, MAX(ts) AS last_ts FROM attempts "
+        "WHERE kind='login' AND success=0 AND ts>=? GROUP BY ip "
+        "ORDER BY c DESC LIMIT 20", (now - 86400,)).fetchall()
+    failure_rows = "".join(
+        '<tr><td class="mono">%s</td><td>%d</td><td>%s</td>'
+        '<td><form method="post" '
+        'action="/admin/advanced/unlock-lockout">%s'
+        '<input type="hidden" name="ip" value="%s">'
+        '<button class="btn ghost small" type="submit">%s</button>'
+        '</form></td></tr>'
+        % (esc(row["ip"]), row["c"], fmt_ts(row["last_ts"]),
+           csrf_field(csrf), esc(row["ip"]),
+           "Unlock" if en else "بازکردن قفل")
+        for row in failures)
+    security_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<form method="post" action="/admin/advanced/security">%s'
+        '<label>%s</label>'
+        '<input type="number" name="session_idle_minutes" min="0" '
+        'max="10080" value="%d">'
+        '<div class="form-foot"><button class="btn" type="submit">%s'
+        '</button></div></form>'
+        '<h3>%s</h3>%s'
+        '<form method="post" action="/admin/advanced/unlock-lockout">'
+        '%s<button class="btn ghost small" type="submit">%s</button>'
+        '</form></div>'
+        % ("Session & login lockout" if en else "نشست و قفل ورود",
+           csrf_field(csrf),
+           "Idle session timeout (minutes, 0 = off)" if en else
+           "مهلت بی‌کاری نشست (دقیقه، ۰ = خاموش)",
+           session_idle_minutes(conn),
+           "Save" if en else "ذخیره",
+           "Failed logins (24h)" if en else "ورودهای ناموفق (۲۴ ساعت)",
+           ('<div class="table-wrap"><table class="responsive">'
+            '<tbody>%s</tbody></table></div>' % failure_rows)
+           if failure_rows else
+           '<p class="muted">%s</p>' % (
+               "None." if en else "موردی نیست."),
+           csrf_field(csrf),
+           "Unlock all" if en else "بازکردن قفل همه"))
+
+    # --- branding + subscription portal ---
+    branding = master_branding(conn)
+    branding_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<form method="post" action="/admin/advanced/branding">%s'
+        '<label>%s</label>'
+        '<input type="text" name="master_slogan" maxlength="120" '
+        'value="%s">'
+        '<label>%s</label>%s'
+        '<input type="file" accept="image/png,image/jpeg,image/webp" '
+        'onchange="var f=this.files[0];if(!f)return;'
+        'if(f.size&gt;200*1024){alert(\'200KB\');return}'
+        'var r=new FileReader();r.onload=function(){'
+        'document.getElementById(\'master-logo-data\').value='
+        'r.result};r.readAsDataURL(f);">'
+        '<input type="hidden" name="master_logo_data" '
+        'id="master-logo-data">'
+        '<label class="check"><input type="checkbox" '
+        'name="master_logo_remove" value="1"><span>%s</span></label>'
+        '<p class="muted small">%s</p>'
+        '<div class="form-foot"><button class="btn" type="submit">%s'
+        '</button></div></form></div>'
+        % ("Master slogan & logo" if en else "شعار و لوگوی مستر",
+           csrf_field(csrf),
+           "Slogan" if en else "شعار", esc(branding["slogan"]),
+           "Logo (PNG/JPEG/WebP, max 200 KB)" if en else
+           "لوگو (PNG/JPEG/WebP، حداکثر ۲۰۰ کیلوبایت)",
+           ('<img alt="" src="%s" style="max-width:120px;'
+            'max-height:80px;display:block">' % esc(branding["logo"]))
+           if branding["logo"] else "",
+           "Remove logo" if en else "حذف لوگو",
+           "Shown on the landing page, sign-in and the default "
+           "subscription page." if en else
+           "در لندینگ، صفحهٔ ورود و صفحهٔ اشتراک پیش‌فرض نمایش "
+           "داده می‌شود.",
+           "Save branding" if en else "ذخیرهٔ برند"))
+    portal = sub_portal_settings(conn)
+    portal_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<form method="post" action="/admin/advanced/portal">%s'
+        '<label class="check"><input type="checkbox" '
+        'name="sub_portal_enabled"%s> %s</label>'
+        '<label>%s</label>'
+        '<input type="text" name="sub_portal_title" maxlength="80" '
+        'value="%s">'
+        '<p class="muted small">%s</p>'
+        '<div class="form-foot"><button class="btn" type="submit">%s'
+        '</button></div></form></div>'
+        % ("Subscription portal" if en else "پورتال اشتراک",
+           csrf_field(csrf),
+           " checked" if portal["enabled"] else "",
+           "Portal enabled" if en else "پورتال فعال",
+           "Portal title" if en else "عنوان پورتال",
+           esc(portal["title"]),
+           "Disabled means /sub/… and /api/sub/… answer 404."
+           if en else
+           "غیرفعال یعنی ‎/sub/…‎ و ‎/api/sub/…‎ پاسخ 404 می‌دهند.",
+           "Save portal" if en else "ذخیرهٔ پورتال"))
+
+    # --- connection guide per node ---
+    guide_forms = ""
+    for gw in gateways:
+        primary, secondary = gateway_dns_pair(gw)
+        doh = gw["guide_doh_url"] or (
+            "https://%s/dns-query" % gw["domain"]
+            if gw["domain"] else "")
+        guide_forms += (
+            '<form method="post" action="/admin/advanced/guide/%s">%s'
+            '<h3>%s</h3><div class="grid2">'
+            '<div><label>Primary DNS</label>'
+            '<input type="text" name="guide_primary" dir="ltr" '
+            'value="%s"></div>'
+            '<div><label>Secondary DNS</label>'
+            '<input type="text" name="guide_secondary" dir="ltr" '
+            'value="%s"></div>'
+            '<div><label>DoH URL</label>'
+            '<input type="text" name="guide_doh_url" dir="ltr" '
+            'value="%s" placeholder="https://…/dns-query"></div>'
+            '<div><label>%s</label>'
+            '<input type="text" name="guide_public_ip" dir="ltr" '
+            'value="%s"></div></div>'
+            '<div class="form-foot"><button class="btn ghost small" '
+            'type="submit">%s</button></div></form>'
+            % (esc(gw["id"]), csrf_field(csrf), esc(gw["name"]),
+               esc(gw["guide_primary"] or primary),
+               esc(gw["guide_secondary"] or secondary),
+               esc(doh),
+               "Public IP" if en else "IP عمومی",
+               esc(gw["guide_public_ip"] or gw["server_ip"]
+                   or gw["last_reported_ip"] or ""),
+               "Save guide" if en else "ذخیرهٔ راهنما"))
+    steps = (
+        "<ol><li>Android: Settings → Network → Private DNS → "
+        "hostname, or Wi-Fi DNS = Primary/Secondary.</li>"
+        "<li>iOS: Wi-Fi → Configure DNS → Manual → Primary/"
+        "Secondary (DoH via a profile/app).</li>"
+        "<li>Windows: Settings → Network → DNS server assignment "
+        "→ Manual → Primary/Secondary, DoH template if offered.</li>"
+        "<li>Router/console: DNS 1 = Primary, DNS 2 = Secondary.</li>"
+        "<li>Register the device IP from the subscription link "
+        "first, then test a game.</li></ol>" if en else
+        "<ol><li>اندروید: تنظیمات ← شبکه ← DNS خصوصی ← نام میزبان، "
+        "یا DNS وای‌فای = Primary/Secondary.</li>"
+        "<li>iOS: وای‌فای ← Configure DNS ← Manual ← "
+        "Primary/Secondary (DoH با پروفایل/اپ).</li>"
+        "<li>ویندوز: تنظیمات ← شبکه ← DNS ← دستی ← "
+        "Primary/Secondary و قالب DoH اگر بود.</li>"
+        "<li>مودم/کنسول: DNS 1 = Primary و DNS 2 = Secondary.</li>"
+        "<li>اول IP دستگاه را از لینک اشتراک ثبت کنید، بعد بازی "
+        "را تست کنید.</li></ol>")
+    guide_card = (
+        '<div class="card"><h2>%s</h2>%s%s</div>'
+        % ("Admin connection guide" if en else "راهنمای اتصال ادمین",
+           guide_forms or ('<div class="empty">%s</div>' % (
+               "No node yet." if en else "هنوز نودی نیست.")),
+           steps))
+
+    # --- event log (node_events + login attempts, searchable) ---
+    q = (query.get("q") or "").strip()
+    event_filter = (query.get("event") or "").strip()
+    like = "%%%s%%" % q
+    event_rows_data = conn.execute(
+        "SELECT e.*, g.name AS gateway_name FROM node_events e "
+        "LEFT JOIN gateways g ON g.id=e.gateway_id "
+        "WHERE (?='' OR e.event LIKE ? OR e.detail LIKE ? "
+        "OR e.ip LIKE ? OR g.name LIKE ?) "
+        "AND (?='' OR e.event=?) ORDER BY e.id DESC LIMIT 100",
+        (q, like, like, like, like, event_filter,
+         event_filter)).fetchall()
+    attempt_rows_data = conn.execute(
+        "SELECT * FROM attempts WHERE (?='' OR kind LIKE ? "
+        "OR ip LIKE ?) ORDER BY id DESC LIMIT 50",
+        (q, like, like)).fetchall()
+    event_rows = "".join(
+        '<tr><td>%s</td><td>%s</td><td class="mono">%s</td>'
+        '<td>%s</td><td class="mono">%s</td></tr>'
+        % (fmt_ts(row["ts"]), esc(row["gateway_name"] or "—"),
+           esc(row["event"]), esc(row["detail"]), esc(row["ip"]))
+        for row in event_rows_data)
+    attempt_rows = "".join(
+        '<tr><td>%s</td><td class="mono">%s</td>'
+        '<td class="mono">%s</td><td>%s</td></tr>'
+        % (fmt_ts(row["ts"]), esc(row["kind"]), esc(row["ip"]),
+           ("ok" if row["success"] else
+            ("failed" if en else "ناموفق")))
+        for row in attempt_rows_data)
+    events_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<form method="get" action="/admin/settings" class="toolbar">'
+        '<input type="hidden" name="tab" value="advanced">'
+        '<input type="text" name="q" value="%s" placeholder="%s">'
+        '<input type="text" name="event" value="%s" placeholder="%s">'
+        '<button class="btn ghost small" type="submit">%s</button>'
+        '</form>%s%s</div>'
+        % ("Event log" if en else "لاگ رویدادها",
+           esc(q), "Search…" if en else "جست‌وجو…",
+           esc(event_filter),
+           "event filter" if en else "فیلتر رویداد",
+           "Search" if en else "جست‌وجو",
+           ('<div class="table-wrap"><table class="responsive">'
+            '<tbody>%s</tbody></table></div>' % event_rows)
+           if event_rows else
+           '<p class="muted">%s</p>' % (
+               "No events." if en else "رویدادی نیست."),
+           ('<h3>%s</h3><div class="table-wrap">'
+            '<table class="responsive"><tbody>%s</tbody></table>'
+            '</div>' % (("Attempts" if en else "تلاش‌ها"),
+                        attempt_rows)) if attempt_rows else ""))
+
+    # --- cache clear + auto update ---
+    auto_update = get_bool_setting(conn, "auto_update_enabled", False)
+    ops_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<form method="post" action="/admin/advanced/cache-clear">%s'
+        '<button class="btn ghost" type="submit">%s</button></form>'
+        '<p class="muted small">%s</p>'
+        '<form method="post" action="/admin/update">%s'
+        '<label class="check"><input type="checkbox" '
+        'name="auto_update_enabled"%s> %s</label> '
+        '<button class="btn ghost small" type="submit" name="action" '
+        'value="auto-toggle">%s</button></form>'
+        '<p class="muted small">%s</p></div>'
+        % ("Node cache & panel update" if en else
+           "کش نودها و آپدیت پنل",
+           csrf_field(csrf),
+           "Clear node caches" if en else "خالی‌کردن کش نودها",
+           "Bumps every gateway config; nodes flush their DNS "
+           "cache when the new config applies on the next "
+           "heartbeat." if en else
+           "کانفیگ همهٔ گیت‌وی‌ها bump می‌شود؛ نودها با اعمال "
+           "کانفیگ تازه در heartbeat بعدی کش DNS را خالی می‌کنند.",
+           csrf_field(csrf),
+           " checked" if auto_update else "",
+           "Automatic panel update" if en else "آپدیت خودکار پنل",
+           "Save" if en else "ذخیره",
+           "Checked periodically; installs only the official "
+           "checksum-verified release, with rollback backup. "
+           "Manual rollback lives on the Update tab." if en else
+           "دوره‌ای بررسی می‌شود؛ فقط ریلیز رسمی با چک‌سام نصب "
+           "می‌شود و بکاپ برگشت دارد. برگشت دستی در تب آپدیت است."))
+
     api_card = (
         '<div class="card"><h2>API</h2>'
         '<p class="mono">POST /api/node/join</p>'
@@ -6440,7 +7367,294 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card=""):
            "itself, not on shared hosting." if en else
            "موتور DNS، کوئری زنده و DoH روی خود نود/سرور اجرا می‌شوند، "
            "نه روی هاست اشتراکی."))
-    return nodes_card + games_card + plan_rules_card + api_card
+    return (nodes_card + stats_card + diagnostics_card + games_card
+            + plan_rules_card + rules_card + rest_card + admins_card
+            + security_card + branding_card + portal_card + guide_card
+            + events_card + ops_card + api_card)
+
+
+def handle_advanced_action(app, req, conn, action, gateway_id=""):
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    now = app.now()
+    form = req.form
+    back = "/admin/settings?tab=advanced&msg="
+    if action == "admins":
+        sub_action = (form.get("action") or "").strip()
+        if sub_action == "create":
+            username = (form.get("username") or "").strip()
+            password = form.get("password", "")
+            role = (form.get("role") or "viewer").strip()
+            if not re.match(r"^[A-Za-z0-9_.\-]{2,64}$", username):
+                return _advanced_error(req, (
+                    "Username must be 2-64 letters/digits/._-."
+                    if en else
+                    "نام کاربری باید ۲ تا ۶۴ نویسهٔ حرف/عدد/._- باشد."))
+            if username.lower() == app.admin_username(conn).lower():
+                return _advanced_error(req, (
+                    "That is the primary admin username." if en else
+                    "این نام کاربری مدیر اصلی است."))
+            if role not in PANEL_ROLES:
+                return _advanced_error(req, (
+                    "Role is not valid." if en else "نقش معتبر نیست."))
+            if len(password) < 10:
+                return _advanced_error(req, (
+                    "Password must be at least 10 characters."
+                    if en else "رمز باید حداقل ۱۰ نویسه باشد."))
+            try:
+                conn.execute(
+                    "INSERT INTO panel_admins(id,username,"
+                    "password_hash,role,enabled,created_at,updated_at) "
+                    "VALUES(?,?,?,?,1,?,?)",
+                    (str(uuid.uuid4()), username,
+                     hash_password(password), role, now, now))
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return _advanced_error(req, (
+                    "That username already exists." if en else
+                    "این نام کاربری قبلاً هست."))
+            conn.commit()
+            return redirect(req, back + "admin_saved")
+        sub = conn.execute(
+            "SELECT * FROM panel_admins WHERE id=?",
+            ((form.get("admin_id") or "").strip(),)).fetchone()
+        if sub is None:
+            return _advanced_error(req, (
+                "Admin not found." if en else "مدیر پیدا نشد."), 404)
+        if sub_action == "delete":
+            conn.execute("DELETE FROM panel_admins WHERE id=?",
+                         (sub["id"],))
+            conn.execute(
+                "DELETE FROM sessions WHERE username=? COLLATE NOCASE",
+                (sub["username"],))
+            conn.commit()
+            return redirect(req, back + "admin_saved")
+        if sub_action == "update":
+            role = (form.get("role") or "viewer").strip()
+            if role not in PANEL_ROLES:
+                return _advanced_error(req, (
+                    "Role is not valid." if en else "نقش معتبر نیست."))
+            enabled = 1 if form.get("enabled") else 0
+            password = form.get("password", "")
+            if password and len(password) < 10:
+                return _advanced_error(req, (
+                    "Password must be at least 10 characters."
+                    if en else "رمز باید حداقل ۱۰ نویسه باشد."))
+            conn.execute(
+                "UPDATE panel_admins SET role=?,enabled=?,"
+                "password_hash=CASE WHEN ?<>'' THEN ? "
+                "ELSE password_hash END,updated_at=? WHERE id=?",
+                (role, enabled, password,
+                 hash_password(password) if password else "",
+                 now, sub["id"]))
+            if not enabled or password:
+                conn.execute(
+                    "DELETE FROM sessions WHERE username=? "
+                    "COLLATE NOCASE", (sub["username"],))
+            conn.commit()
+            return redirect(req, back + "admin_saved")
+        return _advanced_error(req, (
+            "Invalid action." if en else "عملیات نامعتبر."), 404)
+    if action == "api-key-regen":
+        regenerate_api_key(app, conn)
+        return redirect(req, back + "api_key_regenerated")
+    if action == "unlock-lockout":
+        ip = (form.get("ip") or "").strip()
+        if ip:
+            if not valid_ip(ip):
+                return _advanced_error(req, (
+                    "IP is not valid." if en else "IP معتبر نیست."))
+            conn.execute(
+                "DELETE FROM attempts WHERE kind='login' AND ip=? "
+                "AND success=0", (normalize_ip(ip),))
+        else:
+            conn.execute(
+                "DELETE FROM attempts WHERE kind='login' "
+                "AND success=0")
+        conn.commit()
+        return redirect(req, back + "lockout_unlocked")
+    if action == "security":
+        try:
+            idle = int(form.get("session_idle_minutes") or 0)
+        except ValueError:
+            return _advanced_error(req, (
+                "Idle timeout must be a number." if en else
+                "مهلت بی‌کاری باید عدد باشد."))
+        if not 0 <= idle <= 10080:
+            return _advanced_error(req, (
+                "Idle timeout must be 0-10080 minutes." if en else
+                "مهلت بی‌کاری باید بین ۰ تا ۱۰۰۸۰ دقیقه باشد."))
+        set_setting(conn, "session_idle_minutes", idle)
+        conn.commit()
+        return redirect(req, back + "advanced_saved")
+    if action == "branding":
+        slogan = (form.get("master_slogan") or "").strip()[:120]
+        logo_data = (form.get("master_logo_data") or "").strip()
+        if logo_data:
+            ok, error = validate_logo_data(logo_data)
+            if not ok:
+                return _advanced_error(req, (
+                    error if en else
+                    "لوگو معتبر نیست؛ PNG/JPEG/WebP حداکثر ۲۰۰ "
+                    "کیلوبایت با محتوای واقعی عکس لازم است."))
+            set_setting(conn, "master_logo_data", logo_data)
+        elif form.get("master_logo_remove"):
+            set_setting(conn, "master_logo_data", "")
+        set_setting(conn, "master_slogan", slogan)
+        conn.commit()
+        return redirect(req, back + "advanced_saved")
+    if action == "portal":
+        set_setting(conn, "sub_portal_enabled",
+                    "1" if form.get("sub_portal_enabled") else "0")
+        set_setting(conn, "sub_portal_title",
+                    (form.get("sub_portal_title") or "").strip()[:80])
+        conn.commit()
+        return redirect(req, back + "advanced_saved")
+    if action == "rules":
+        blocked, bad = parse_domain_list(
+            form.get("custom_blocked_domains", ""))
+        if blocked is None:
+            return _advanced_error(req, (
+                "Blocked domain is not valid: %s" % bad if en else
+                "دامنهٔ مسدود معتبر نیست: %s" % bad))
+        direct, bad = parse_domain_list(
+            form.get("custom_direct_domains", ""))
+        if direct is None:
+            return _advanced_error(req, (
+                "Direct domain is not valid: %s" % bad if en else
+                "دامنهٔ مستقیم معتبر نیست: %s" % bad))
+        upstreams, bad = parse_upstream_list(
+            form.get("node_upstreams", ""))
+        if upstreams is None:
+            return _advanced_error(req, (
+                "Upstream must be a public IP on port 53: %s" % bad
+                if en else
+                "آپ‌استریم باید IP عمومی با پورت ۵۳ باشد: %s" % bad))
+        try:
+            qps = int(form.get("rate_limit_qps") or 0)
+        except ValueError:
+            return _advanced_error(req, (
+                "Rate limit must be a number." if en else
+                "محدودیت نرخ باید عدد باشد."))
+        if not 0 <= qps <= 100000:
+            return _advanced_error(req, (
+                "Rate limit must be 0-100000." if en else
+                "محدودیت نرخ باید بین ۰ تا ۱۰۰۰۰۰ باشد."))
+        set_setting(conn, "custom_blocked_domains",
+                    "\n".join(blocked))
+        set_setting(conn, "custom_direct_domains", "\n".join(direct))
+        set_setting(conn, "access_allow_all",
+                    "1" if form.get("access_allow_all") else "0")
+        set_setting(conn, "rate_limit_qps", qps)
+        set_setting(conn, "node_upstreams", "\n".join(upstreams))
+        for gateway in conn.execute("SELECT id FROM gateways").fetchall():
+            bump_gateway_config(conn, gateway["id"], now)
+        conn.commit()
+        return redirect(req, back + "advanced_saved")
+    if action == "cache-clear":
+        for gateway in conn.execute("SELECT id FROM gateways").fetchall():
+            bump_gateway_config(conn, gateway["id"], now)
+            log_node_event(conn, gateway["id"], "cache_clear_requested",
+                           "applies on next heartbeat", req.ip, now)
+        conn.commit()
+        return redirect(req, back + "cache_cleared")
+    if action == "guide":
+        gateway = get_gateway(conn, gateway_id)
+        if gateway is None:
+            return _advanced_error(req, (
+                "Node not found." if en else "نود پیدا نشد."), 404)
+        values = {}
+        for field in ("guide_primary", "guide_secondary"):
+            value = (form.get(field) or "").strip()
+            if value and not valid_ip(value) \
+                    and not valid_domain(value.lower()):
+                return _advanced_error(req, (
+                    "DNS value is not a valid IP/domain: %s" % value
+                    if en else
+                    "مقدار DNS معتبر نیست: %s" % value))
+            values[field] = value
+        doh = (form.get("guide_doh_url") or "").strip()
+        if doh:
+            parsed = urllib.parse.urlparse(doh)
+            if parsed.scheme != "https" or not parsed.hostname \
+                    or not valid_domain(parsed.hostname):
+                return _advanced_error(req, (
+                    "DoH URL must be https://host/…" if en else
+                    "آدرس DoH باید https://host/… باشد."))
+        public_ip = (form.get("guide_public_ip") or "").strip()
+        if public_ip and not valid_ip(public_ip):
+            return _advanced_error(req, (
+                "Public IP is not valid." if en else
+                "IP عمومی معتبر نیست."))
+        conn.execute(
+            "UPDATE gateways SET guide_primary=?,guide_secondary=?,"
+            "guide_doh_url=?,guide_public_ip=?,updated_at=? WHERE id=?",
+            (values["guide_primary"], values["guide_secondary"], doh,
+             normalize_ip(public_ip) if public_ip else "", now,
+             gateway_id))
+        conn.commit()
+        return redirect(req, back + "advanced_saved")
+    return _advanced_error(req, (
+        "Invalid action." if en else "عملیات نامعتبر."), 404)
+
+
+def handle_backup_restore(app, req, conn):
+    """Restore an uploaded central backup (plain JSON or encrypted).
+
+    The file is read in the browser into a hidden field (same pattern
+    as logo/banner pickers); the server only ever sees its text.
+    """
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    if not req.form.get("confirm_restore"):
+        return _advanced_error(req, (
+            "Tick the confirmation to restore the backup." if en else
+            "برای بازیابی بکاپ، تیک تأیید را بزنید."))
+    raw = (req.form.get("backup_restore_data") or "").strip()
+    if not raw:
+        return _advanced_error(req, (
+            "No backup file was selected." if en else
+            "فایل بکاپ انتخاب نشده است."))
+    if len(raw) > 15 * 1024 * 1024:
+        return _advanced_error(req, (
+            "Backup file is too large." if en else
+            "حجم فایل بکاپ بیش از حد است."))
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return _advanced_error(req, (
+            "Backup file is not valid JSON." if en else
+            "فایل بکاپ JSON معتبر نیست."))
+    data = parsed
+    if isinstance(parsed, dict) and parsed.get("format") in (
+            "RMD-BACKUP-1", "RAMBOD-BACKUP-1"):
+        plain = decrypt_backup(app, raw.encode("utf-8"))
+        if plain is None:
+            return _advanced_error(req, (
+                "Encrypted backup could not be decrypted (wrong "
+                "secret file or damaged file)." if en else
+                "بکاپ رمزگذاری‌شده باز نشد (فایل اسرار اشتباه است "
+                "یا فایل خراب شده)."))
+        try:
+            data = json.loads(plain.decode("utf-8"))
+        except Exception:
+            return _advanced_error(req, (
+                "Decrypted backup is not valid JSON." if en else
+                "بکاپ بازشده JSON معتبر نیست."))
+    try:
+        counts = restore_central_backup(app, conn, data)
+    except Exception as exc:
+        conn.rollback()
+        return _advanced_error(req, (
+            "Backup restore failed: %s" % exc if en else
+            "بازیابی بکاپ انجام نشد: %s" % exc))
+    conn.commit()
+    set_setting(conn, "backup_last_status", "restored")
+    set_setting(conn, "backup_last_error", "")
+    conn.commit()
+    return redirect(
+        req, "/admin/settings?tab=backup&msg=backup_restored")
+
 
 
 def handle_system(app, req, conn):
@@ -6536,7 +7750,10 @@ def handle_system(app, req, conn):
         'value="%d"></div>'
         '<div><label>%s</label>'
         '<input type="number" name="node_usage_alert_gb" min="1" '
-        'value="%d"></div></div>'
+        'value="%d"></div>'
+        '<div><label>%s</label>'
+        '<input type="number" name="session_idle_minutes" min="0" '
+        'max="10080" value="%d"></div></div>'
         '<p class="muted small">%s</p></details></div>'
         '<div class="form-foot"><button class="btn" type="submit">%s'
         '</button></div></form>'
@@ -6545,8 +7762,8 @@ def handle_system(app, req, conn):
            "Default language" if en else "زبان پیش‌فرض",
            " selected" if master_lang(conn) == "en" else "",
            " selected" if master_lang(conn) == "fa" else "",
-           "Session lifetime (days, no idle logout)" if en else
-           "عمر نشست (روز، بدون بستن به علت بی‌استفاده‌ماندن)",
+           "Session lifetime (days)" if en else
+           "عمر نشست (روز)",
            get_int_setting(conn, "session_days", DEFAULT_SESSION_DAYS,
                            1, 3650),
            "Reseller sign-in domain" if en else
@@ -6576,6 +7793,9 @@ def handle_system(app, req, conn):
            "Node usage alert after (GB)" if en else
            "هشدار مصرف نود پس از (گیگابایت)",
            get_int_setting(conn, "node_usage_alert_gb", 500, 1, 1000000),
+           "Idle session timeout (minutes, 0 = off)" if en else
+           "مهلت بی‌کاری نشست (دقیقه، ۰ = خاموش)",
+           session_idle_minutes(conn),
            "The lockout protects panel sign-in attempts." if en else
            "قفل برای محافظت از تلاش‌های ورود به پنل است.",
            "Save settings" if en else "ذخیره تنظیمات"))
@@ -6782,19 +8002,69 @@ def handle_system(app, req, conn):
     if tab not in ("general", "backup", "appearance", "update", "advanced"):
         tab = "general"
     if tab == "advanced":
-        content = advanced_html(app, conn, lang, csrf, plan_rules_card) + exports + system
+        content = advanced_html(app, conn, lang, csrf, plan_rules_card, req=req, role=getattr(req, 'admin_role', 'admin')) + exports + system
     elif tab == "update":
         content = ('<div class="card"><h2>%s</h2>'
                    '<p>%s: <span class="mono">%s</span></p>'
-                   '<p><a class="btn" href="/admin/update">%s</a></p></div>'
+                   '<form method="post" action="/admin/update">%s'
+                   '<label class="check"><input type="checkbox" '
+                   'name="auto_update_enabled"%s> %s</label> '
+                   '<button class="btn ghost small" type="submit" '
+                   'name="action" value="auto-toggle">%s</button>'
+                   '</form>'
+                   '<p><a class="btn" href="/admin/update">%s</a></p>'
+                   '<p class="muted small">%s</p></div>'
                    % ("Panel update" if en else "آپدیت پنل",
                       "Current version" if en else "نسخه فعلی",
-                      esc(PANEL_VERSION),
-                      "Check and install update" if en else "بررسی و نصب آپدیت"))
+                      esc(PANEL_VERSION), csrf_field(csrf),
+                      " checked" if get_bool_setting(
+                          conn, "auto_update_enabled", False) else "",
+                      "Automatic panel update" if en else
+                      "آپدیت خودکار پنل",
+                      "Save" if en else "ذخیره",
+                      "Check and install update" if en else
+                      "بررسی و نصب آپدیت",
+                      "Manual rollback to the pre-update backup is "
+                      "on the update page." if en else
+                      "برگشت دستی به بکاپ قبل از آپدیت در صفحهٔ "
+                      "آپدیت است."))
     elif tab == "appearance":
         content = appearance
     elif tab == "backup":
-        content = backup_section + exports
+        restore_card = (
+            '<div class="card"><h2>%s</h2>'
+            '<form method="post" action="/admin/backup/restore">%s'
+            '<label>%s</label>'
+            '<input type="file" accept=".json,.enc,application/json" '
+            'onchange="var f=this.files[0];if(!f)return;'
+            'if(f.size&gt;15*1024*1024){alert(\'15MB\');return}'
+            'var r=new FileReader();r.onload=function(){'
+            'document.getElementById(\'backup-restore-data\').value='
+            'r.result;document.getElementById('
+            '\'backup-restore-name\').textContent=f.name};'
+            'r.readAsText(f);">'
+            '<input type="hidden" name="backup_restore_data" '
+            'id="backup-restore-data">'
+            '<p class="muted small" id="backup-restore-name"></p>'
+            '<label class="check"><input type="checkbox" '
+            'name="confirm_restore" value="1"> %s</label>'
+            '<div class="form-foot"><button class="btn" '
+            'type="submit">%s</button></div></form>'
+            '<p class="muted small">%s</p></div>'
+            % ("Restore central backup" if en else
+               "بازیابی بکاپ مرکزی",
+               csrf_field(csrf),
+               "Backup file (JSON or encrypted .enc)" if en else
+               "فایل بکاپ (JSON یا رمزگذاری‌شدهٔ ‎.enc‎)",
+               "I confirm current data is merged/replaced by the "
+               "backup" if en else
+               "تأیید می‌کنم داده‌های فعلی با بکاپ جایگزین/ادغام شود",
+               "Restore backup" if en else "بازیابی بکاپ",
+               "Encrypted backups need the same secret file/env "
+               "outside the database." if en else
+               "بکاپ رمزگذاری‌شده به همان فایل/متغیر اسرار بیرون "
+               "از دیتابیس نیاز دارد."))
+        content = backup_section + restore_card + exports
     else:
         content = (general + plan_rules_card + account
                    + '<details class="advanced"><summary>%s</summary>%s%s'
@@ -6916,6 +8186,19 @@ def handle_general_settings(app, req, conn):
         set_setting(conn, "reseller_domain", domain)
     for key, value in values.items():
         set_setting(conn, key, value)
+    if "session_idle_minutes" in form:
+        try:
+            idle = int(form.get("session_idle_minutes") or 0)
+        except ValueError:
+            return _settings_error(
+                req, "Idle timeout must be a number." if lang == "en"
+                else "مهلت بی‌کاری باید عدد باشد.")
+        if not 0 <= idle <= 10080:
+            return _settings_error(
+                req, "Idle timeout must be 0-10080 minutes."
+                if lang == "en" else
+                "مهلت بی‌کاری باید بین ۰ تا ۱۰۰۸۰ دقیقه باشد.")
+        set_setting(conn, "session_idle_minutes", idle)
     conn.commit()
     req.lang = master_language
     req.set_cookie("wpd_lang", master_language,
@@ -7566,6 +8849,13 @@ def _assigned_user_config(user, node, gateway_enabled, now,
             and status == "active"),
         "usage_bytes": user["usage_bytes"],
         "client_count": user["last_client_count"],
+        "note": user["note"] if "note" in user.keys() else "",
+        "traffic_reset_cycle": (
+            user["traffic_reset_cycle"]
+            if "traffic_reset_cycle" in user.keys() else ""),
+        "usage_reset_at": (
+            int(user["usage_reset_at"] or 0)
+            if "usage_reset_at" in user.keys() else 0),
     }
 
 
@@ -7590,6 +8880,9 @@ def gateway_config(conn, gateway, now=None):
     tenants = []
     all_users = []
     plan_definitions = get_plan_definitions(conn) if approved else {}
+    policy = access_policy(conn) if approved else {
+        "custom_blocked": [], "custom_direct": [],
+        "allow_all": False, "rate_limit_qps": 0, "upstreams": []}
     if approved:
         # Settle PAYG wallets so an exhausted panel drops out of
         # this very config instead of the next periodic run.
@@ -7677,8 +8970,13 @@ def gateway_config(conn, gateway, now=None):
                         if user["traffic_cap_bytes"] else 0),
                     "expires_at": user["expires_at"] or 0,
                     "enabled": user["effective_enabled"],
+                    "note": user.get("note", ""),
+                    "traffic_reset_cycle":
+                        user.get("traffic_reset_cycle", ""),
+                    "traffic_reset_at":
+                        int(user.get("usage_reset_at") or 0),
                 })
-            tenants.append({
+            tenant = {
                 "tenant_id": node["tenant_id"],
                 "node_id": node["id"],
                 "name": node["name"],
@@ -7687,9 +8985,19 @@ def gateway_config(conn, gateway, now=None):
                 "sni_domains": sni_domains,
                 "allowed_plans": allowed_plans,
                 "plan_definitions": plan_definitions,
-                "allow_all": False,
+                # Advanced access policy: the Go node applies these
+                # per tenant (custom lists, allow_all, rate limit,
+                # per-tenant upstream pool).
+                "allow_all": policy["allow_all"],
+                "custom_blocked": policy["custom_blocked"],
+                "custom_direct": policy["custom_direct"],
                 "clients": clients,
-            })
+            }
+            if policy["rate_limit_qps"] > 0:
+                tenant["rate_limit_qps"] = policy["rate_limit_qps"]
+            if policy["upstreams"]:
+                tenant["upstreams"] = policy["upstreams"]
+            tenants.append(tenant)
     return {
         "config_version": int(gateway["config_version"]),
         "enabled": enabled,
@@ -8158,6 +9466,12 @@ def handle_nodes(app, req, conn):
                            "download_enabled": (
                                1 if user_download_enabled(user)
                                else 0),
+                           "note": user["note"],
+                           "traffic_reset_cycle":
+                               user["traffic_reset_cycle"],
+                           "reset_usage_action":
+                               "/admin/nodes/users/%s/reset-usage"
+                               % user["id"],
                        }),
                        _reg_password_note(
                            app, conn, user, lang,
@@ -8660,7 +9974,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.31"
+PANEL_VERSION = "1.0.32"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -8847,8 +10161,8 @@ def apply_panel_update(app, conn, opener=None, install_dir=None):
             staged = os.path.join(staging, name)
             if not os.path.exists(staged):
                 raise ValueError("missing " + name)
-            compile(open(staged, encoding="utf-8").read(),
-                    name, "exec")
+            with open(staged, encoding="utf-8") as fh:
+                compile(fh.read(), name, "exec")
         for base, _dirs, files in os.walk(staging):
             for name in files:
                 src = os.path.join(base, name)
@@ -8894,6 +10208,84 @@ def apply_panel_update(app, conn, opener=None, install_dir=None):
                   % status["version"])
 
 
+def latest_update_backup(app):
+    """Newest pre-update backup zip path, or ""."""
+    data_dir = os.path.dirname(os.path.abspath(app.cfg["db_path"]))
+    backup_dir = os.path.join(data_dir, "backups")
+    try:
+        names = [n for n in os.listdir(backup_dir)
+                 if n.startswith("rmd-panel-backup-")
+                 and n.endswith(".zip")]
+    except OSError:
+        return ""
+    if not names:
+        return ""
+    return os.path.join(backup_dir, sorted(names)[-1])
+
+
+def rollback_panel_update(app, conn, install_dir=None):
+    """Manually restore the newest pre-update backup zip.
+
+    Only code files are restored (panel-data/database untouched);
+    entries are path-checked and the core modules compile-checked
+    in staging before anything is copied over. Returns (ok, msg).
+    """
+    import shutil
+    import tempfile
+    import zipfile
+    backup_path = latest_update_backup(app)
+    if not backup_path:
+        return False, ("بکاپ آپدیت قبلی پیدا نشد؛ برگشت دستی "
+                       "ممکن نیست.")
+    install_dir = install_dir or os.path.dirname(
+        os.path.abspath(__file__))
+    if not os.access(install_dir, os.W_OK):
+        return False, "پوشه پنل قابل نوشتن نیست؛ برگشت ممکن نیست."
+    skip = ("__pycache__", "panel-data", "tmp")
+    staging = tempfile.mkdtemp(prefix="rmd-rollback-")
+    try:
+        with zipfile.ZipFile(backup_path) as zf:
+            for info in zf.infolist():
+                name = info.filename.replace("\\", "/")
+                if name.startswith("/") or ".." in name.split("/"):
+                    continue
+                if not name or name.split("/")[0] in skip:
+                    continue
+                target = os.path.join(staging, name)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if not name.endswith("/"):
+                    with open(target, "wb") as fh:
+                        fh.write(zf.read(info))
+        for name in ("app.py", "dns_sales.py", "miniapp.py"):
+            staged = os.path.join(staging, name)
+            if not os.path.exists(staged):
+                return False, ("بکاپ ناقص است (%s نیست)؛ چیزی "
+                               "تغییر نکرد." % name)
+            with open(staged, encoding="utf-8") as fh:
+                compile(fh.read(), name, "exec")
+        for base, _dirs, files in os.walk(staging):
+            for name in files:
+                src = os.path.join(base, name)
+                rel = os.path.relpath(src, staging)
+                dst = os.path.join(install_dir, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+    except Exception as exc:
+        return False, "برگشت ناموفق بود: %s" % exc
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    try:
+        os.makedirs(os.path.join(install_dir, "tmp"), exist_ok=True)
+        with open(os.path.join(install_dir, "tmp", "restart.txt"),
+                  "w") as fh:
+            fh.write(str(app.now()))
+    except OSError:
+        pass
+    return True, ("✅ پنل به بکاپ قبل از آپدیت برگشت (%s). اگر صفحه "
+                  "عوض نشد، Python App را در cPanel یک بار Restart "
+                  "کنید." % os.path.basename(backup_path))
+
+
 def handle_panel_update(app, req, conn):
     lang = getattr(req, "lang", "fa")
     en = lang == "en"
@@ -8905,6 +10297,17 @@ def handle_panel_update(app, req, conn):
             message = "بررسی نسخه انجام شد."
         elif action == "apply":
             _ok, message = apply_panel_update(app, conn)
+        elif action == "auto-toggle":
+            set_setting(conn, "auto_update_enabled",
+                        "1" if req.form.get("auto_update_enabled")
+                        else "0")
+            conn.commit()
+            message = ("آپدیت خودکار فعال شد؛ در بررسی دوره‌ای "
+                       "ریلیز رسمی نصب می‌شود."
+                       if req.form.get("auto_update_enabled")
+                       else "آپدیت خودکار خاموش شد.")
+        elif action == "rollback":
+            _ok, message = rollback_panel_update(app, conn)
     status = panel_update_status(app, conn)
     csrf = req.csrf_token()
     avail = bool(status.get("available"))
@@ -8947,6 +10350,27 @@ def handle_panel_update(app, req, conn):
           'دیتابیس دست نمی‌خورند.</li>'
           '<li>اگر نصب خراب شود، خودکار به نسخه قبلی برمی‌گردد '
           '(rollback).</li></ol></div>'
+        + ('<div class="card"><h2>آپدیت خودکار و برگشت دستی</h2>'
+           '<form method="post" action="/admin/update">%s'
+           '<label class="check"><input type="checkbox" '
+           'name="auto_update_enabled"%s> آپدیت خودکار پنل</label> '
+           '<button class="btn ghost small" name="action" '
+           'value="auto-toggle">ذخیره</button></form>'
+           '<p class="muted small">دوره‌ای بررسی می‌شود و فقط '
+           'ریلیز رسمی با چک‌سام نصب می‌شود.</p>%s</div>'
+           % (csrf_field(csrf),
+              " checked" if get_bool_setting(
+                  conn, "auto_update_enabled", False) else "",
+              ('<form method="post" action="/admin/update">%s'
+               '<button class="btn danger small" name="action" '
+               'value="rollback" onclick="return confirm('
+               '\'به بکاپ قبل از آپدیت برگردیم؟\')">'
+               '↩ برگشت به بکاپ آپدیت قبلی (%s)</button></form>'
+               % (csrf_field(csrf),
+                  esc(os.path.basename(latest_update_backup(app)))))
+              if latest_update_backup(app) else
+              '<p class="muted small">بکاپ آپدیت قبلی وجود ندارد؛ '
+              'برگشت دستی ممکن نیست.</p>'))
         + '<div class="card"><h2>اگر آپدیت خودکار ممکن نبود '
           '(دستی)</h2><ol>'
           '<li>از پوشه پنل و <span class="mono">panel-data'
@@ -9481,6 +10905,23 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
     # Default (and a missing value) is open; only an explicit
     # closed value selects direct.
     download_open = user_download_enabled(v)
+    cycle = str(v.get("traffic_reset_cycle") or "")
+    cycle_options = "".join(
+        '<option value="%s"%s>%s</option>' % (
+            value, " selected" if cycle == value else "", label)
+        for value, label in (
+            ("", "No reset" if en else "بدون ریست خودکار"),
+            ("daily", "Daily" if en else "روزانه"),
+            ("weekly", "Weekly" if en else "هفتگی"),
+            ("monthly", "Monthly" if en else "ماهانه")))
+    reset_button = ""
+    if v.get("reset_usage_action"):
+        reset_button = (
+            '<div class="form-foot"><button class="btn ghost small" '
+            'type="submit" formaction="%s" formnovalidate>%s'
+            '</button></div>' % (
+                esc(v["reset_usage_action"]),
+                "Reset usage" if en else "ریست مصرف"))
     advanced_html = (
         '<details class="advanced"><summary>%s</summary>'
         '<div><label>%s</label>'
@@ -9488,6 +10929,13 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
         '<option value="1"%s>%s</option>'
         '<option value="0"%s>%s</option>'
         '</select></div>'
+        '<div class="grid2">'
+        '<div><label>%s</label>'
+        '<input type="text" name="note" maxlength="500" value="%s">'
+        '</div>'
+        '<div><label>%s</label>'
+        '<select name="traffic_reset_cycle">%s</select></div></div>'
+        '%s'
         '<p class="muted small">%s</p></details>'
         % ("Advanced settings" if en else "تنظیمات پیشرفته",
            "Game downloads and updates" if en else
@@ -9499,12 +10947,16 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
            "" if download_open else " selected",
            "Closed — game downloads/updates go direct" if en else
            "بسته — دانلود/آپدیت بازی مستقیم برود",
+           "Note" if en else "یادداشت", val("note"),
+           "Traffic reset cycle" if en else "چرخهٔ ریست حجم",
+           cycle_options, reset_button,
            "Open by default. Closed sends only the game "
            "download/update domains direct; the rest of the game "
-           "stays as before." if en else
+           "stays as before. The reset cycle syncs to the node."
+           if en else
            "پیش‌فرض باز است. بسته یعنی فقط دامنه‌های دانلود و "
            "آپدیت بازی مستقیم می‌روند و بقیهٔ بازی مثل قبل "
-           "می‌ماند."))
+           "می‌ماند. چرخهٔ ریست حجم خودکار اعمال می‌شود."))
     return (
         '<div class="grid2">'
         '<div><label>%s</label>'
@@ -9607,12 +11059,21 @@ def parse_node_user_form(req, existing_registered_ip="",
     else:
         return None, ("Download setting is not valid." if en else
                       "تنظیم دانلود معتبر نیست.")
+    note = (form.get("note") or "").strip()
+    if len(note) > 500:
+        return None, ("Note is too long." if en else
+                      "یادداشت بیش از حد بلند است.")
+    cycle = (form.get("traffic_reset_cycle") or "").strip().lower()
+    if cycle not in ("", "daily", "weekly", "monthly"):
+        return None, ("Traffic reset cycle is not valid." if en else
+                      "چرخهٔ ریست حجم معتبر نیست.")
     return {
         "customer": customer, "username": username, "plan": plan,
         "registered_ip": registered_ip,
         "traffic_cap_bytes": int(cap_gb * 1024 ** 3),
         "max_clients": max_clients, "expires_at": expires_at,
         "download_enabled": download_enabled,
+        "note": note, "traffic_reset_cycle": cycle,
     }, None
 
 
@@ -9651,13 +11112,15 @@ def handle_node_user_create(app, req, conn):
         conn.execute(
             "INSERT INTO node_users(id,node_id,customer,username,plan,"
             "registered_ip,traffic_cap_bytes,max_clients,expires_at,"
-            "download_enabled,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "download_enabled,note,traffic_reset_cycle,"
+            "created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_user_id, node["id"], values["customer"],
              values["username"], values["plan"],
              values["registered_ip"], values["traffic_cap_bytes"],
              values["max_clients"], values["expires_at"],
-             values["download_enabled"], now, now))
+             values["download_enabled"], values["note"],
+             values["traffic_reset_cycle"], now, now))
     except sqlite3.IntegrityError:
         conn.rollback()
         return fail( "This username already exists on the logical node."
@@ -9696,12 +11159,14 @@ def handle_node_user_action(app, req, conn, user_id, action):
             conn.execute(
                 "UPDATE node_users SET customer=?,username=?,plan=?,"
                 "registered_ip=?,traffic_cap_bytes=?,max_clients=?,"
-                "expires_at=?,download_enabled=?,updated_at=? "
+                "expires_at=?,download_enabled=?,note=?,"
+                "traffic_reset_cycle=?,updated_at=? "
                 "WHERE id=?",
                 (values["customer"], values["username"], values["plan"],
                  values["registered_ip"], values["traffic_cap_bytes"],
                  values["max_clients"], values["expires_at"],
-                 values["download_enabled"], now, user_id))
+                 values["download_enabled"], values["note"],
+                 values["traffic_reset_cycle"], now, user_id))
         except sqlite3.IntegrityError:
             conn.rollback()
             return _nodes_error(
@@ -9714,6 +11179,16 @@ def handle_node_user_action(app, req, conn, user_id, action):
                        node_id=user["node_id"])
         conn.commit()
         return redirect(req, "/admin/nodes?msg=user_saved")
+    if action == "reset-usage":
+        conn.execute(
+            "UPDATE node_users SET usage_bytes=0,usage_reset_at=?,"
+            "updated_at=? WHERE id=?", (now, now, user_id))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "user_usage_reset",
+                       "username=%s" % user["username"], req.ip, now,
+                       node_id=user["node_id"])
+        conn.commit()
+        return redirect(req, "/admin/users?msg=usage_reset")
     if action == "regen-reg-password":
         regenerate_user_reg_password(app, conn, user)
         log_node_event(conn, gateway_id, "reg_password_regenerated",
@@ -11302,7 +12777,11 @@ def handle_admin_users(app, req, conn):
                    "max_clients": user["max_clients"] or 0,
                    "expires_at_input": expires_value,
                    "download_enabled": (
-                       1 if user_download_enabled(user) else 0)}),
+                       1 if user_download_enabled(user) else 0),
+                   "note": user["note"],
+                   "traffic_reset_cycle": user["traffic_reset_cycle"],
+                   "reset_usage_action":
+                       "/admin/nodes/users/%s/reset-usage" % uid}),
                _reg_password_note(app, conn, user, lang,
                    "/admin/nodes/users/%s/regen-reg-password" % uid),
                "Cancel" if en else "لغو", "Save" if en else "ذخیره"),
@@ -12378,7 +13857,11 @@ def handle_reseller_users(app, req, conn, reseller):
                    "max_clients": user["max_clients"] or 0,
                    "expires_at_input": expires_value,
                    "download_enabled": (
-                       1 if user_download_enabled(user) else 0)},
+                       1 if user_download_enabled(user) else 0),
+                   "note": user["note"],
+                   "traffic_reset_cycle": user["traffic_reset_cycle"],
+                   "reset_usage_action":
+                       "/reseller/users/%s/reset-usage" % uid},
                    max_clients_cap=5),
                _reg_password_note(app, conn, user, lang,
                    "/reseller/users/%s/regen-reg-password" % uid),
@@ -12457,13 +13940,15 @@ def handle_reseller_user_create(app, req, conn, reseller):
         conn.execute(
             "INSERT INTO node_users(id,node_id,customer,username,plan,"
             "registered_ip,traffic_cap_bytes,max_clients,expires_at,"
-            "download_enabled,reseller_id,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "download_enabled,note,traffic_reset_cycle,reseller_id,"
+            "created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_user_id, node_id, values["customer"],
              values["username"], values["plan"],
              values["registered_ip"], values["traffic_cap_bytes"],
              values["max_clients"], values["expires_at"],
-             values["download_enabled"], reseller["id"], now, now))
+             values["download_enabled"], values["note"],
+             values["traffic_reset_cycle"], reseller["id"], now, now))
     except sqlite3.IntegrityError:
         conn.rollback()
         return _reseller_user_error(
@@ -12510,12 +13995,14 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
             conn.execute(
                 "UPDATE node_users SET customer=?,username=?,plan=?,"
                 "registered_ip=?,traffic_cap_bytes=?,max_clients=?,"
-                "expires_at=?,download_enabled=?,updated_at=? "
+                "expires_at=?,download_enabled=?,note=?,"
+                "traffic_reset_cycle=?,updated_at=? "
                 "WHERE id=? AND reseller_id=?",
                 (values["customer"], values["username"], values["plan"],
                  values["registered_ip"], values["traffic_cap_bytes"],
                  values["max_clients"], values["expires_at"],
-                 values["download_enabled"], now,
+                 values["download_enabled"], values["note"],
+                 values["traffic_reset_cycle"], now,
                  user_id, reseller["id"]))
         except sqlite3.IntegrityError:
             conn.rollback()
@@ -12525,6 +14012,14 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         bump_gateway_config(conn, gateway_id, now)
         conn.commit()
         return redirect(req, "/reseller/users?msg=user_saved")
+    if action == "reset-usage":
+        conn.execute(
+            "UPDATE node_users SET usage_bytes=0,usage_reset_at=?,"
+            "updated_at=? WHERE id=? AND reseller_id=?",
+            (now, now, user_id, reseller["id"]))
+        bump_gateway_config(conn, gateway_id, now)
+        conn.commit()
+        return redirect(req, "/reseller/users?msg=usage_reset")
     if action == "regen-reg-password":
         regenerate_user_reg_password(app, conn, user)
         return redirect(req, "/reseller/users?msg=user_saved&created=%s"
@@ -13672,8 +15167,10 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         for label, item in (("Primary", primary),
                             ("Secondary", secondary)))
     logo = ""
-    if reseller and reseller["sub_logo_data"]:
-        logo = '<img src="%s" alt="">' % esc(reseller["sub_logo_data"])
+    logo_data = (reseller["sub_logo_data"] if reseller else "") \
+        or master_branding(conn)["logo"]
+    if logo_data:
+        logo = '<img src="%s" alt="">' % esc(logo_data)
     active = values["status"] == "active"
     support = ""
     if reseller and reseller["bot_username"]:
@@ -14241,10 +15738,16 @@ def subscription_values(conn, user, reseller, req):
             status = "disabled"
     dns, secondary_dns = gateway_dns_pair(gateway)
     configs = [dns] if dns else []
+    portal = sub_portal_settings(conn)
+    branding = master_branding(conn)
     return {
         "brand_name": (reseller["brand_name"] if reseller else "")
-        or "RMD PANEL",
-        "slogan": reseller["sub_slogan"] if reseller else "",
+        or portal["title"] or "RMD PANEL",
+        "portal_title": portal["title"],
+        "logo": (reseller["sub_logo_data"] if reseller else "")
+        or branding["logo"],
+        "slogan": (reseller["sub_slogan"] if reseller else "")
+        or branding["slogan"],
         "username": user["username"],
         "customer": user["customer"],
         "plan": plan_label(user["plan"],
@@ -14354,6 +15857,8 @@ def subscription_page(req, conn, user, reseller, sample=False,
         reg_message, reg_ok, status, embeddable)
 
 def handle_subscription(app, req, conn, token, host_reseller=None):
+    if not sub_portal_settings(conn)["enabled"]:
+        return json_respond(req, 404, {"status": "not_found"})
     if app.recent_failures(conn, "sub_view", req.ip, API_WINDOW) \
             >= API_MAX_FAILURES:
         return json_respond(req, 429, {"status": "rate_limited"})
@@ -14376,6 +15881,8 @@ def handle_subscription(app, req, conn, token, host_reseller=None):
 
 
 def handle_register_ip(app, req, conn, token, host_reseller=None):
+    if not sub_portal_settings(conn)["enabled"]:
+        return json_respond(req, 404, {"status": "not_found"})
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     if app.recent_failures(conn, "reg_ip", req.ip, API_WINDOW) \
@@ -15267,6 +16774,28 @@ def parse_node_fields(req):
             usage = sent + recv
     fields["usage_bytes"] = usage
     fields["_agent_usage"] = agent_usage
+    # Node usage stats for the advanced dashboard; validated like
+    # every other heartbeat number, unknown keys ignored.
+    stats = {}
+    for name in ("dns_queries", "access_denied", "rate_limited",
+                 "active_relays", "total_relays", "cache_items",
+                 "cache_hits", "cache_misses", "goroutines",
+                 "bytes_sent", "bytes_recv"):
+        value = _node_int_field(agent_usage, name)
+        if value == "invalid":
+            return None
+        if value is not None:
+            stats[name] = value
+    for name in ("mem_used_mb", "mem_total_mb", "mem_percent",
+                 "cpu_percent"):
+        value = agent_usage.get(name)
+        if value is None or isinstance(value, bool):
+            continue
+        if not isinstance(value, (int, float)) \
+                or not 0 <= value <= 10 ** 9:
+            return None
+        stats[name] = float(value)
+    fields["stats"] = stats
     # Optional per-logical-node usage: [{node_id|tenant_id,
     # client_count, traffic_bytes}]. Unknown ids are ignored later.
     node_usage = []
@@ -15479,6 +17008,7 @@ def _record_gateway_report(conn, gateway, fields, now):
         "uptime_seconds=COALESCE(?,uptime_seconds),"
         "last_applied_config_version=COALESCE("
         "?,last_applied_config_version),"
+        "stats_json=CASE WHEN ?<>'' THEN ? ELSE stats_json END,"
         "updated_at=? WHERE id=?",
         (now,
          fields["domain"], fields["domain"],
@@ -15496,6 +17026,10 @@ def _record_gateway_report(conn, gateway, fields, now):
          fields.get("update_status", ""),
          fields.get("update_status", ""),
          fields["uptime_seconds"], fields["applied_config_version"],
+         json.dumps(fields.get("stats") or {})
+         if fields.get("stats") else "",
+         json.dumps(fields.get("stats") or {})
+         if fields.get("stats") else "",
          now, gateway["id"]))
     if fields["error"] is not None:
         if fields["error"]:
@@ -16127,6 +17661,413 @@ def _miniapp_route(app, req, conn):
     return miniapp_mod.handle_miniapp(app, req, conn, scope)
 
 
+def handle_landing(app, req, conn):
+    """Public Matrix landing on / for anonymous visitors.
+
+    No panel link, no operational data; master slogan/logo only.
+    Signed-in admins are redirected to the dashboard by dispatch.
+    """
+    branding = master_branding(conn)
+    slogan = branding["slogan"] or "quiet node"
+    logo = ""
+    if branding["logo"]:
+        logo = ('<img src="%s" alt="" style="width:84px;height:84px;'
+                'object-fit:contain;margin-bottom:1rem">'
+                % esc(branding["logo"]))
+    body = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex, nofollow">
+<title>RMD PANEL</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: #000; color: #00ff41;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  display: flex; align-items: center; justify-content: center;
+  min-height: 100vh; min-height: 100dvh; overflow: hidden; }
+#matrix { position: fixed; inset: 0; width: 100%; height: 100%;
+  display: block; }
+.brand { position: relative; text-align: center; padding: 0 1.5rem; }
+.brand h1 { margin: 0; font-size: clamp(2rem, 8vw, 4rem);
+  font-weight: 700; letter-spacing: .35em; text-indent: .35em;
+  text-shadow: 0 0 18px rgba(0, 255, 65, .55); }
+.brand p.sub { margin: 1rem 0 0; font-size: 1rem;
+  letter-spacing: .15em; color: #00b324; }
+.brand p.static-fallback { display: none; margin: 1.5rem auto 0;
+  max-width: 34rem; font-size: .85rem; line-height: 1.7;
+  letter-spacing: .2em; color: #00b324; word-break: break-all; }
+@media (prefers-reduced-motion: reduce) {
+  #matrix { display: none; }
+  .brand p.static-fallback { display: block; } }
+</style>
+</head>
+<body data-landing="matrix">
+<canvas id="matrix" aria-hidden="true"></canvas>
+<main class="brand">
+__LOGO__
+<h1>RMD PANEL</h1>
+<p class="sub">__SLOGAN__</p>
+<p class="static-fallback" aria-hidden="true">01001000 01111001 01110000 01100101 01110010 01000100 01001110 01010011</p>
+</main>
+<noscript><p style="position:relative;text-align:center;color:#00ff41">RMD PANEL</p></noscript>
+<script>
+(function () {
+  try {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  } catch (e) { return; }
+  var canvas = document.getElementById('matrix');
+  if (!canvas || !canvas.getContext) return;
+  var ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  var glyphs = '01';
+  var fontSize = 16;
+  var drops = [];
+  var width = 0, height = 0;
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    var cols = Math.max(1, Math.floor(width / fontSize));
+    drops = [];
+    for (var i = 0; i < cols; i++) drops[i] = Math.floor(Math.random() * -40);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, width, height);
+  }
+  resize();
+  window.addEventListener('resize', resize);
+  var last = 0;
+  var hidden = false;
+  document.addEventListener('visibilitychange', function () { hidden = document.hidden; });
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (hidden) return;
+    if (now - last < 80) return;
+    last = now;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.08)';
+    ctx.fillRect(0, 0, width, height);
+    ctx.font = fontSize + 'px monospace';
+    for (var i = 0; i < drops.length; i++) {
+      var ch = glyphs.charAt(Math.floor(Math.random() * glyphs.length));
+      ctx.fillStyle = Math.random() < 0.025 ? '#ccffd9' : '#00ff41';
+      ctx.fillText(ch, i * fontSize, drops[i] * fontSize);
+      if (drops[i] * fontSize > height && Math.random() > 0.976) drops[i] = 0;
+      drops[i]++;
+    }
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
+"""
+    body = body.replace("__LOGO__", logo).replace(
+        "__SLOGAN__", esc(slogan))
+    return respond(req, 200, body.encode("utf-8"))
+
+
+def handle_api_sub(app, req, conn, token, host_reseller=None):
+    """GET /api/sub/<token>: subscription JSON, no secrets."""
+    if not sub_portal_settings(conn)["enabled"]:
+        return json_respond(req, 404, {"status": "not_found"})
+    if app.recent_failures(conn, "sub_view", req.ip, API_WINDOW) \
+            >= API_MAX_FAILURES:
+        return json_respond(req, 429, {"status": "rate_limited"})
+    user = conn.execute(
+        "SELECT * FROM node_users WHERE sub_token_hash=? "
+        "AND sub_token_hash<>''",
+        (node_secret_hash(token),)).fetchone()
+    if user is None:
+        app.record_attempt(conn, "sub_view", req.ip, False)
+        conn.commit()
+        return json_respond(req, 404, {"status": "not_found"})
+    reseller = get_reseller(conn, user["reseller_id"]) \
+        if user["reseller_id"] else None
+    if host_reseller is not None and (
+            reseller is None or reseller["id"] != host_reseller["id"]):
+        return json_respond(req, 404, {"status": "not_found"})
+    now = app.now()
+    status = user_status_key(user, now)
+    if reseller is not None and status == "active":
+        _wallet, _active = reseller_wallet_state(conn, reseller, now)
+        if not _active:
+            status = "disabled"
+    node = get_logical_node(conn, user["node_id"])
+    gateway = get_gateway(conn, node["gateway_id"]) if node else None
+    primary, secondary = gateway_dns_pair(gateway)
+    cap = int(user["traffic_cap_bytes"] or 0)
+    used = int(user["usage_bytes"] or 0)
+    portal = sub_portal_settings(conn)
+    return json_respond(req, 200, {
+        "status": status,
+        "enabled": status == "active",
+        "username": user["username"],
+        "customer": user["customer"],
+        "plan": normalize_plan(user["plan"]) or "gaming",
+        "portal_title": portal["title"] or (
+            reseller["brand_name"] if reseller else "") or "RMD PANEL",
+        "usage_bytes": used,
+        "traffic_cap_bytes": cap,
+        "remaining_bytes": max(0, cap - used) if cap else None,
+        "expires_at": int(user["expires_at"])
+        if user["expires_at"] else None,
+        "days_left": max(0, (int(user["expires_at"]) - now + 86399)
+                         // 86400) if user["expires_at"] else None,
+        "traffic_reset_cycle": user["traffic_reset_cycle"]
+        if "traffic_reset_cycle" in user.keys() else "",
+        "dns": {"primary": primary, "secondary": secondary},
+        "dns_servers": [v for v in (primary, secondary) if v],
+        "registered_ips": parse_registered_ips(user["registered_ip"]),
+        "current_ip": req.ip,
+        "max_clients": int(user["max_clients"] or 0),
+        "server_time": now,
+    })
+
+
+def _rest_client_json(conn, user, now):
+    node = get_logical_node(conn, user["node_id"])
+    return {
+        "id": user["id"],
+        "username": user["username"],
+        "customer": user["customer"],
+        "plan": normalize_plan(user["plan"]) or "gaming",
+        "status": user_status_key(user, now),
+        "enabled": bool(user["enabled"]),
+        "node_id": user["node_id"],
+        "tenant_id": node["tenant_id"] if node else "",
+        "gateway_id": node["gateway_id"] if node else "",
+        "reseller_id": user["reseller_id"] or None,
+        "registered_ips": parse_registered_ips(user["registered_ip"]),
+        "traffic_cap_bytes": int(user["traffic_cap_bytes"] or 0),
+        "usage_bytes": int(user["usage_bytes"] or 0),
+        "max_clients": int(user["max_clients"] or 0),
+        "expires_at": int(user["expires_at"])
+        if user["expires_at"] else None,
+        "note": user["note"] if "note" in user.keys() else "",
+        "traffic_reset_cycle": user["traffic_reset_cycle"]
+        if "traffic_reset_cycle" in user.keys() else "",
+        "download_enabled": user_download_enabled(user),
+        "created_at": int(user["created_at"]),
+        "updated_at": int(user["updated_at"]),
+    }
+
+
+def handle_rest_api(app, req, conn, version, rest):
+    """Bearer-key REST API on the admin domain (/api/v1|v2/*)."""
+    if app.recent_failures(conn, "rest_api", req.ip, API_WINDOW) \
+            >= API_MAX_FAILURES:
+        return json_respond(req, 429, {"status": "rate_limited"})
+    auth = (req.authorization or "").strip()
+    parts = auth.split(None, 1)
+    supplied = parts[1].strip() if len(parts) == 2 \
+        and parts[0].lower() == "bearer" else ""
+    if not api_key_ok(conn, supplied):
+        app.record_attempt(conn, "rest_api", req.ip, False)
+        conn.commit()
+        return json_respond(req, 401, {
+            "status": "unauthorized",
+            "error": "Missing or invalid API key"})
+    now = app.now()
+    method = req.method
+    if rest == "status" and method == "GET":
+        gateways = conn.execute("SELECT * FROM gateways").fetchall()
+        users = conn.execute("SELECT * FROM node_users").fetchall()
+        return json_respond(req, 200, {
+            "status": "ok", "panel": "RMD PANEL",
+            "version": PANEL_VERSION, "api_version": version,
+            "server_time": now,
+            "gateways": len(gateways),
+            "gateways_online": sum(
+                1 for g in gateways
+                if gateway_status_key(g, now) == "online"),
+            "nodes": conn.execute(
+                "SELECT COUNT(*) AS c FROM nodes").fetchone()["c"],
+            "clients": len(users),
+            "clients_active": sum(
+                1 for u in users
+                if user_status_key(u, now) == "active"),
+            "resellers": conn.execute(
+                "SELECT COUNT(*) AS c FROM resellers").fetchone()["c"],
+        })
+    if rest == "version" and method == "GET":
+        return json_respond(req, 200, {
+            "panel": "RMD PANEL", "version": PANEL_VERSION,
+            "api_version": version})
+    if rest == "policies" and method == "GET":
+        policy = access_policy(conn)
+        return json_respond(req, 200, {
+            "plan_definitions": get_plan_definitions(conn),
+            "custom_blocked": policy["custom_blocked"],
+            "custom_direct": policy["custom_direct"],
+            "allow_all": policy["allow_all"],
+            "rate_limit_qps": policy["rate_limit_qps"],
+            "upstreams": policy["upstreams"],
+        })
+    if rest == "clients" and method == "GET":
+        users = conn.execute(
+            "SELECT * FROM node_users ORDER BY created_at").fetchall()
+        return json_respond(req, 200, {
+            "clients": [_rest_client_json(conn, u, now)
+                        for u in users]})
+    if rest == "clients" and method == "POST":
+        data = req.json_body if isinstance(req.json_body, dict) \
+            else dict(req.form)
+        username = str(data.get("username") or "").strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                        username):
+            return json_respond(req, 400, {
+                "status": "bad_request",
+                "error": "username is required (letters/digits/._-)"})
+        node = None
+        node_ref = str(data.get("node_id")
+                       or data.get("tenant_id") or "").strip()
+        gateway_ref = str(data.get("gateway_id") or "").strip()
+        if node_ref:
+            node = get_logical_node(conn, node_ref) or conn.execute(
+                "SELECT * FROM nodes WHERE tenant_id=?",
+                (node_ref,)).fetchone()
+            if node is None:
+                return json_respond(req, 404, {
+                    "status": "not_found", "error": "node not found"})
+        elif gateway_ref:
+            gateway = get_gateway(conn, gateway_ref)
+            if gateway is None:
+                return json_respond(req, 404, {
+                    "status": "not_found",
+                    "error": "gateway not found"})
+            nodes = logical_nodes_of(conn, gateway["id"])
+            node = nodes[0] if nodes else None
+            if node is None:
+                return json_respond(req, 400, {
+                    "status": "bad_request",
+                    "error": "gateway has no logical node"})
+        else:
+            default_id = get_setting(
+                conn, "dns_sales_default_node_id", "")
+            if default_id:
+                node = get_logical_node(conn, default_id)
+            if node is None:
+                node = conn.execute(
+                    "SELECT n.* FROM nodes n JOIN gateways g "
+                    "ON g.id=n.gateway_id "
+                    "WHERE g.owner_reseller_id='' "
+                    "ORDER BY g.rowid,n.rowid LIMIT 1").fetchone()
+            if node is None:
+                return json_respond(req, 400, {
+                    "status": "bad_request",
+                    "error": "no master node exists yet"})
+        gateway = get_gateway(conn, node["gateway_id"])
+        if gateway is not None and gateway["owner_reseller_id"]:
+            return json_respond(req, 403, {
+                "status": "forbidden",
+                "error": "reseller-owned node; use the reseller panel"})
+        customer = str(data.get("customer") or "").strip()[:80]
+        note = str(data.get("note") or "").strip()
+        if len(note) > 500:
+            return json_respond(req, 400, {
+                "status": "bad_request", "error": "note too long"})
+        cycle = str(data.get("traffic_reset_cycle")
+                    or "").strip().lower()
+        if cycle not in ("", "daily", "weekly", "monthly"):
+            return json_respond(req, 400, {
+                "status": "bad_request",
+                "error": "traffic_reset_cycle must be daily, weekly "
+                         "or monthly"})
+        try:
+            if data.get("traffic_cap_bytes") is not None:
+                cap_bytes = int(data["traffic_cap_bytes"])
+            elif data.get("traffic_cap_gb") is not None:
+                cap_bytes = int(float(data["traffic_cap_gb"])
+                                * 1024 ** 3)
+            else:
+                cap_bytes = 0
+            max_clients = int(data.get("max_clients") or 1)
+            expires_at = None
+            if data.get("expires_at"):
+                expires_at = int(data["expires_at"])
+            elif data.get("expires_days"):
+                expires_at = now + int(data["expires_days"]) * 86400
+        except (TypeError, ValueError):
+            return json_respond(req, 400, {
+                "status": "bad_request",
+                "error": "numeric fields must be numbers"})
+        if cap_bytes < 0 or not 1 <= max_clients <= 1000000:
+            return json_respond(req, 400, {
+                "status": "bad_request",
+                "error": "cap/max_clients out of range"})
+        raw_ips = data.get("registered_ips") or data.get(
+            "registered_ip") or ""
+        if isinstance(raw_ips, list):
+            raw_ips = ",".join(str(v) for v in raw_ips)
+        ips = parse_registered_ips(str(raw_ips))
+        if str(raw_ips).strip() and not ips:
+            return json_respond(req, 400, {
+                "status": "bad_request",
+                "error": "registered_ip is not a valid IP"})
+        if len(ips) > max_clients:
+            return json_respond(req, 400, {
+                "status": "bad_request",
+                "error": "registered_ips exceed max_clients"})
+        new_id = str(uuid.uuid4())
+        try:
+            conn.execute(
+                "INSERT INTO node_users(id,node_id,customer,username,"
+                "plan,registered_ip,traffic_cap_bytes,max_clients,"
+                "expires_at,download_enabled,note,"
+                "traffic_reset_cycle,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
+                (new_id, node["id"], customer, username, "gaming",
+                 ",".join(ips), cap_bytes, max_clients, expires_at,
+                 note, cycle, now, now))
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return json_respond(req, 409, {
+                "status": "conflict",
+                "error": "username already exists on this node"})
+        bump_gateway_config(conn, node["gateway_id"], now)
+        log_node_event(conn, node["gateway_id"], "user_assigned",
+                       "api username=%s" % username, req.ip, now,
+                       node_id=node["id"])
+        conn.commit()
+        user = get_node_user(conn, new_id)
+        return json_respond(req, 201, {
+            "client": _rest_client_json(conn, user, now)})
+    match = re.match(r"^clients/([A-Za-z0-9-]+)$", rest)
+    if match and method in ("GET", "DELETE"):
+        user = get_node_user(conn, match.group(1))
+        if user is None:
+            return json_respond(req, 404, {
+                "status": "not_found", "error": "client not found"})
+        if method == "GET":
+            return json_respond(req, 200, {
+                "client": _rest_client_json(conn, user, now)})
+        node = get_logical_node(conn, user["node_id"])
+        gateway_id = node["gateway_id"] if node else ""
+        end_reseller_user_billing(conn, user["id"], now)
+        conn.execute("DELETE FROM node_users WHERE id=?",
+                     (user["id"],))
+        if gateway_id:
+            bump_gateway_config(conn, gateway_id, now)
+            log_node_event(conn, gateway_id, "user_deleted",
+                           "api username=%s" % user["username"],
+                           req.ip, now, node_id=user["node_id"])
+        conn.commit()
+        return json_respond(req, 200, {
+            "deleted": True, "id": user["id"]})
+    if rest in ("status", "version", "policies", "clients") \
+            or match:
+        return json_respond(req, 405, {
+            "status": "method_not_allowed"})
+    return json_respond(req, 404, {"status": "not_found"})
+
+
 def dispatch(app, req):
     conn = app.db()
     try:
@@ -16200,6 +18141,10 @@ def dispatch(app, req):
                 return subscription_page(
                     req, conn, _sample_user(conn, host_reseller),
                     host_reseller, sample=True)
+            match = re.match(r"^/api/sub/([A-Za-z0-9_-]+)$", path)
+            if match and method == "GET":
+                return handle_api_sub(app, req, conn, match.group(1),
+                                      host_reseller=host_reseller)
             match = re.match(r"^/sub/([A-Za-z0-9_-]+)$", path)
             if match and method == "GET":
                 return handle_subscription(app, req, conn,
@@ -16230,6 +18175,9 @@ def dispatch(app, req):
         mini = _miniapp_route(app, req, conn)
         if mini is not None:
             return mini
+        match = re.match(r"^/api/sub/([A-Za-z0-9_-]+)$", path)
+        if match and method == "GET":
+            return handle_api_sub(app, req, conn, match.group(1))
         match = re.match(r"^/sub/([A-Za-z0-9_-]+)$", path)
         if match and method == "GET":
             return handle_subscription(app, req, conn, match.group(1))
@@ -16306,9 +18254,20 @@ def dispatch(app, req):
             if method != "POST":
                 return api_error(req, 405, "method_not_allowed", app=app)
             return handle_api_node_heartbeat(app, req, conn)
+        match = re.match(r"^/api/(v1|v2)/(.+)$", path)
+        if match:
+            if not is_admin_host:
+                return json_respond(req, 404,
+                                    {"status": "not_found"})
+            return handle_rest_api(app, req, conn, match.group(1),
+                                   match.group(2).strip("/"))
         if path == "/":
-            return redirect(req, "/admin/dashboard"
-                            if is_authed(app, req, conn) else "/login")
+            if method != "GET":
+                return json_respond(req, 404,
+                                    {"status": "not_found"})
+            if is_authed(app, req, conn):
+                return redirect(req, "/admin/dashboard")
+            return handle_landing(app, req, conn)
         if path == "/login":
             return handle_login(app, req, conn)
         if path == "/setup":
@@ -16355,7 +18314,7 @@ def dispatch(app, req):
                                                    reseller)
             match = re.match(
                 r"^/reseller/users/([A-Za-z0-9-]+)/"
-                r"(edit|enable|disable|delete|extend|regen-reg-password)$", path)
+                r"(edit|enable|disable|delete|extend|regen-reg-password|reset-usage)$", path)
             if match and method == "POST":
                 return handle_reseller_user_action(
                     app, req, conn, reseller, match.group(1),
@@ -16499,13 +18458,24 @@ def dispatch(app, req):
         if path.startswith("/admin/"):
             if not is_authed(app, req, conn):
                 return redirect(req, "/login")
+            if admin_role_forbidden(
+                    getattr(req, "admin_role", "admin"), path, method):
+                lang = getattr(req, "lang", "en")
+                return respond(req, 403, page(
+                    req, "Forbidden" if lang == "en" else "دسترسی نیست",
+                    alert_html("err",
+                               "Your role does not allow this."
+                               if lang == "en" else
+                               "نقش شما اجازهٔ این کار را نمی‌دهد."),
+                    authed=True, csrf=req.csrf_token()))
             if method == "POST" and not req.csrf_ok():
                 return respond(req, 403, page(
                     req, "خطا",
                     alert_html("err", "درخواست نامعتبر است (CSRF). "
                                       "صفحه را تازه کنید."),
                     authed=True, csrf=req.csrf_token()))
-            req.admin_name = app.admin_username(conn)
+            if not getattr(req, "admin_name", ""):
+                req.admin_name = app.admin_username(conn)
             if method == "GET":
                 # Existing saved bots connect automatically after an
                 # upgrade; periodic work also runs opportunistically.
@@ -16590,7 +18560,7 @@ def dispatch(app, req):
                 return handle_node_user_create(app, req, conn)
             match = re.match(
                 r"^/admin/nodes/users/([A-Za-z0-9-]+)/"
-                r"(edit|enable|disable|delete|extend|regen-reg-password)$", path)
+                r"(edit|enable|disable|delete|extend|regen-reg-password|reset-usage)$", path)
             if match and method == "POST":
                 return handle_node_user_action(app, req, conn,
                                                match.group(1),
@@ -16730,6 +18700,20 @@ def dispatch(app, req):
                 return handle_backup_send(app, req, conn)
             if path == "/admin/backup/verify" and method == "POST":
                 return handle_backup_verify(app, req, conn)
+            if path == "/admin/backup/restore" and method == "POST":
+                return handle_backup_restore(app, req, conn)
+            match = re.match(
+                r"^/admin/advanced/guide/([A-Za-z0-9-]+)$", path)
+            if match and method == "POST":
+                return handle_advanced_action(
+                    app, req, conn, "guide", match.group(1))
+            match = re.match(
+                r"^/admin/advanced/(admins|api-key-regen|"
+                r"unlock-lockout|security|branding|portal|rules|"
+                r"cache-clear)$", path)
+            if match and method == "POST":
+                return handle_advanced_action(
+                    app, req, conn, match.group(1))
             if path == "/admin/backup/download" and method == "GET":
                 return handle_backup_download(app, req, conn)
             if path == "/admin/reminders/process" and method == "POST":

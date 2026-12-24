@@ -91,6 +91,7 @@ type encClient struct {
 	TrafficResetAnchor    time.Time `json:"traffic_reset_anchor"`
 	TrafficResetCount     uint64    `json:"traffic_reset_count"`
 	TrafficPrevCycleBytes uint64    `json:"traffic_prev_cycle_bytes"`
+	TrafficManualResetAt  int64     `json:"traffic_manual_reset_at,omitempty"`
 }
 
 // plainToken returns the plaintext subscription token of a stored record,
@@ -214,6 +215,7 @@ func (db *DB) packClient(c Client) ([]byte, error) {
 		TrafficResetAnchor:    c.TrafficResetAnchor,
 		TrafficResetCount:     c.TrafficResetCount,
 		TrafficPrevCycleBytes: c.TrafficPrevCycleBytes,
+		TrafficManualResetAt:  c.TrafficManualResetAt,
 	}
 
 	return json.Marshal(enc)
@@ -290,6 +292,7 @@ func (db *DB) unpackClient(data []byte) (*Client, error) {
 		TrafficResetAnchor:    enc.TrafficResetAnchor,
 		TrafficResetCount:     enc.TrafficResetCount,
 		TrafficPrevCycleBytes: enc.TrafficPrevCycleBytes,
+		TrafficManualResetAt:  enc.TrafficManualResetAt,
 	}, nil
 }
 

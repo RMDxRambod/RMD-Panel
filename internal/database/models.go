@@ -69,6 +69,11 @@ type Client struct {
 	// subscriber can be shown last month beside this month without the daemon
 	// storing a usage history per account.
 	TrafficPrevCycleBytes uint64 `json:"traffic_prev_cycle_bytes"`
+
+	// TrafficManualResetAt is the panel's last manual usage reset
+	// (unix seconds) already applied locally, so a re-sent snapshot
+	// does not zero the counter twice.
+	TrafficManualResetAt int64 `json:"traffic_manual_reset_at"`
 }
 
 // Policy represents a rule toggle or custom domain list

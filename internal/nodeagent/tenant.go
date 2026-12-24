@@ -46,8 +46,12 @@ type tenantRuntime struct {
 	cache   *cache.Cache
 	stats   *service.StatsService
 
-	mu       sync.RWMutex
-	handler  *dns.Handler
+	mu      sync.RWMutex
+	handler *dns.Handler
+	// pool is this tenant's upstream pool: the shared instance pool
+	// by default, or its own pool when the panel sends upstreams.
+	pool     *upstream.UpstreamPool
+	poolKey  string
 	remote   RemoteTenant
 	enabled  bool
 	warnings []string
@@ -109,6 +113,7 @@ func newTenantRuntimeInternal(cfg *InstanceConfig, pool *upstream.UpstreamPool, 
 	t.cache = cache.NewCache(cfg.CacheSize, 60, 86400)
 	t.cache.SetStaleWindow(30 * time.Second)
 	t.stats = service.NewStatsService(db, nil, t.cache.GetStats)
+	t.pool = pool
 	t.handler = t.newHandler(pool, rateLimitFor(cfg, remote))
 	t.stats.SetGuardStatsSource(func() (uint64, int) {
 		h := t.currentHandler()
@@ -238,12 +243,30 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 			return fmt.Errorf("tenant %s: set allow_all: %w", t.id, err)
 		}
 	}
-	if want := rateLimitFor(t.cfg, remote); want != t.handler.RateLimitQPS() && !(want <= 0 && t.handler.RateLimitQPS() == 0) {
-		// The limiter is swapped by replacing the handler (the query path
-		// reads it unsynchronised by design); in-flight queries finish on
-		// the old handler, new ones land on the new limit.
-		t.handler = t.newHandler(pool, want)
+	// Per-tenant upstream pool: a panel-sent list gets its own pool
+	// (never the shared one), so one panel cannot move another
+	// panel's traffic on a shared node. Empty = instance default.
+	wantPool := pool
+	poolKey := ""
+	if len(remote.Upstreams) > 0 {
+		poolKey = strings.Join(remote.Upstreams, ",")
+		if poolKey == t.poolKey && t.pool != nil {
+			wantPool = t.pool
+		} else {
+			wantPool = upstream.NewUpstreamPool(
+				remote.Upstreams, 2*time.Second, true, "")
+		}
 	}
+	poolChanged := wantPool != t.pool
+	if want := rateLimitFor(t.cfg, remote); poolChanged || (want != t.handler.RateLimitQPS() && !(want <= 0 && t.handler.RateLimitQPS() == 0)) {
+		// The limiter/pool is swapped by replacing the handler (the
+		// query path reads it unsynchronised by design); in-flight
+		// queries finish on the old handler, new ones land on the
+		// new limit/pool. The cache was flushed above.
+		t.handler = t.newHandler(wantPool, want)
+	}
+	t.pool = wantPool
+	t.poolKey = poolKey
 
 	if err := t.syncClientsLocked(remote); err != nil {
 		t.lastErr = err.Error()
@@ -293,6 +316,7 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 			CustomPolicies:    t.matcher.FilterClientPoliciesForPlan(rc.ProfilePlan, rc.CustomPolicies),
 			ProfilePlan:       rc.ProfilePlan,
 			TrafficResetCycle: rc.TrafficResetCycle,
+			Note:              rc.Note,
 		}
 		if c.Name == "" {
 			c.Name = rc.ID
@@ -320,8 +344,16 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 			c.CreatedAt = old.CreatedAt
 			c.LastSeen = old.LastSeen
 			c.TotalQueries = old.TotalQueries
-			c.Note = old.Note
 			c.TrafficUsedBytes = old.TrafficUsedBytes
+			c.TrafficManualResetAt = old.TrafficManualResetAt
+			if int64(rc.TrafficResetAt) > old.TrafficManualResetAt {
+				// Manual reset from the panel: zero the stored
+				// counter and drop unpersisted bytes so the next
+				// flush cannot resurrect the old total.
+				c.TrafficUsedBytes = 0
+				c.TrafficManualResetAt = int64(rc.TrafficResetAt)
+				t.clients.DiscardPendingTraffic(rc.ID)
+			}
 			c.TrafficResetAnchor = old.TrafficResetAnchor
 			c.TrafficResetCount = old.TrafficResetCount
 			c.TrafficPrevCycleBytes = old.TrafficPrevCycleBytes
@@ -332,6 +364,7 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 				c.TrafficResetCount = 0
 			}
 		} else {
+			c.TrafficManualResetAt = int64(rc.TrafficResetAt)
 			c.CreatedAt = now
 			if c.Token == "" {
 				c.Token = syntheticLocalToken()

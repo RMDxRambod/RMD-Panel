@@ -88,6 +88,10 @@ type RemoteTenant struct {
 	// RateLimitQPS overrides the instance default for this tenant when
 	// present; negative disables limiting for the tenant.
 	RateLimitQPS *int `json:"rate_limit_qps,omitempty"`
+	// Upstreams replaces the instance upstream pool for this tenant
+	// only (its own pool, so panels sharing one node stay isolated).
+	// Public IPs on port 53 only; absent = instance default.
+	Upstreams []string `json:"upstreams,omitempty"`
 	// ExpiresAt is this logical node's expiry; MaxClients and
 	// TrafficLimitGB/Bytes are its caps (0 = uncapped). A snapshot whose
 	// client list exceeds MaxClients is rejected whole.
@@ -162,8 +166,14 @@ type RemoteClient struct {
 	// TrafficResetCycle: "", "daily", "weekly", "monthly" (existing core
 	// semantics). The anchor is kept locally from first sight.
 	TrafficResetCycle string `json:"traffic_reset_cycle,omitempty"`
-	Token             string `json:"token,omitempty"`
-	RegisterSecret    string `json:"register_secret,omitempty"`
+	// TrafficResetAt is the panel's last manual usage reset (unix).
+	// A value newer than the stored one zeroes the local cumulative
+	// counter once; re-applying the same snapshot is a no-op.
+	TrafficResetAt FlexUnix `json:"traffic_reset_at,omitempty"`
+	// Note is the panel's admin note for this account.
+	Note           string `json:"note,omitempty"`
+	Token          string `json:"token,omitempty"`
+	RegisterSecret string `json:"register_secret,omitempty"`
 }
 
 func (c *RemoteClient) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
@@ -282,6 +292,9 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 		if err := validateDomains(id, "custom_direct", t.CustomDirect); err != nil {
 			return nil, err
 		}
+		if err := validateUpstreams(id, t.Upstreams); err != nil {
+			return nil, err
+		}
 		if t.ExpiresAt < 0 || t.MaxClients < 0 || t.TrafficLimitGB < 0 {
 			return nil, fmt.Errorf("tenant %s: expires_at/max_clients/traffic_limit_gb must not be negative", id)
 		}
@@ -370,6 +383,9 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			if c.ExpiresAt < 0 {
 				return nil, fmt.Errorf("tenant %s client %s: expires_at must not be negative", id, c.ID)
 			}
+			if c.TrafficResetAt < 0 {
+				return nil, fmt.Errorf("tenant %s client %s: traffic_reset_at must not be negative", id, c.ID)
+			}
 			switch strings.ToLower(strings.TrimSpace(c.TrafficResetCycle)) {
 			case "", "daily", "weekly", "monthly":
 				c.TrafficResetCycle = strings.ToLower(strings.TrimSpace(c.TrafficResetCycle))
@@ -396,4 +412,51 @@ func validateDomains(tenantID, field string, domains []string) error {
 		}
 	}
 	return nil
+}
+
+// validateUpstreams accepts only public-IP DNS upstreams on port 53
+// (a bare IP means :53). A panel setting must never turn the node
+// into an internal-network probe, and the per-tenant pool keeps one
+// panel's choice from moving another panel's traffic.
+func validateUpstreams(tenantID string, upstreams []string) error {
+	if len(upstreams) > 8 {
+		return fmt.Errorf("tenant %s: upstreams has %d entries, limit is 8", tenantID, len(upstreams))
+	}
+	for i, u := range upstreams {
+		host, port, err := net.SplitHostPort(strings.TrimSpace(u))
+		if err != nil {
+			host, port = strings.TrimSpace(u), "53"
+		}
+		if port != "53" {
+			return fmt.Errorf("tenant %s: upstream %q must use port 53", tenantID, u)
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip == nil || !isPublicUpstreamIP(ip) {
+			return fmt.Errorf("tenant %s: upstream %q is not a public IP", tenantID, u)
+		}
+		upstreams[i] = net.JoinHostPort(ip.String(), "53")
+	}
+	return nil
+}
+
+// isPublicUpstreamIP rejects private, loopback, link-local,
+// multicast, CGNAT and documentation ranges: only a genuinely
+// public resolver address may be configured from the panel.
+func isPublicUpstreamIP(ip net.IP) bool {
+	if ip.IsPrivate() || ip.IsLoopback() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	for _, cidr := range []string{
+		"100.64.0.0/10", "192.0.2.0/24", "198.51.100.0/24",
+		"203.0.113.0/24", "198.18.0.0/15", "240.0.0.0/4",
+		"2001:db8::/32",
+	} {
+		_, network, err := net.ParseCIDR(cidr)
+		if err == nil && network.Contains(ip) {
+			return false
+		}
+	}
+	return ip.IsGlobalUnicast()
 }

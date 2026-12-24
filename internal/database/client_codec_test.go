@@ -56,6 +56,8 @@ func fillClient(t *testing.T, c *Client) {
 			fv.SetUint(uint64(n) * 1_000)
 		case f.Type.Kind() == reflect.Int:
 			fv.SetInt(int64(n) * 7)
+		case f.Type.Kind() == reflect.Int64:
+			fv.SetInt(int64(n)*1_000_000 + 42)
 		case f.Type.Kind() == reflect.Float64:
 			fv.SetFloat(float64(n) + 0.25)
 		case f.Type.Kind() == reflect.Bool:

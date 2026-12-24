@@ -133,6 +133,12 @@ func (s *ClientService) TrafficUsed(c *database.Client) uint64 {
 	return c.TrafficUsedBytes + s.traffic.get(c.ID)
 }
 
+// DiscardPendingTraffic drops unpersisted usage for one client, so a
+// panel-driven manual reset is not undone by the next flush.
+func (s *ClientService) DiscardPendingTraffic(clientID string) {
+	s.traffic.reset(clientID)
+}
+
 // PendingTraffic is the usage counted for a client but not yet persisted.
 func (s *ClientService) PendingTraffic(clientID string) uint64 {
 	return s.traffic.get(clientID)
