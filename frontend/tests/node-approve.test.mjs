@@ -22,8 +22,8 @@ test('pending gateways are collected outside the table', () => {
 test('big approve and reject buttons exist with clear labels', () => {
   assert.ok(src.includes('✅ تأیید این نود'))
   assert.ok(src.includes('✅ Approve this node'))
-  assert.match(src, /size="large"[\s\S]{0,120}action: 'approve'/)
-  assert.match(src, /action: 'reject'/)
+  assert.match(src, /size="large"[\s\S]{0,200}gatewayAction\(g, 'approve'\)/)
+  assert.match(src, /gatewayAction\(g, 'reject'\)/)
 })
 
 test('banner above the table and expanded row both offer approval', () => {
@@ -43,10 +43,60 @@ test('table scrolls horizontally instead of clipping actions', () => {
 test('delete node is visible for pending and non-pending gateways', () => {
   assert.ok(src.includes('🗑 حذف نود'))
   assert.ok(src.includes('🗑 Delete node'))
-  assert.match(src, /removeGateway\.mutate\(g\.id\)/)
+  assert.match(src, /removeGateway\.mutateAsync\(g\.id\)/)
   // In the pending banner actions and in every expanded row.
   assert.ok(src.split('deleteAction(g)').length - 1 >= 2)
   assert.match(src, /approval_status !== 'pending_approval'[\s\S]{0,80}deleteAction\(g\)/)
   // Internal default node never gets a delete button.
   assert.match(src, /!g\.is_internal && g\.approval_status !== 'pending_approval'/)
+})
+
+test('gateway rows carry the update directive fields', () => {
+  for (const field of ['update_version?: string', 'update_url?: string', 'update_sha256?: string', 'update_status?: string']) {
+    assert.ok(src.includes(field), `GatewayRow must carry ${field}`)
+  }
+})
+
+test('expanded row offers update / rotate / revoke controls for external nodes', () => {
+  const expanded = src.slice(src.indexOf('expandedRowRender'), src.indexOf("title: L(f, 'نام', 'Name')"))
+  assert.match(expanded, /\{!g\.is_internal && \(/)
+  assert.match(expanded, /openUpdate\(g\)/)
+  assert.match(expanded, /rotateAction\(g\)/)
+  assert.match(expanded, /gatewayAction\(g, 'revoke-join-code'\)/)
+  assert.match(expanded, /gatewayAction\(g, 'revoke-credential'\)/)
+  // Both revokes are danger confirms, and the update status is shown.
+  assert.ok(expanded.split('okButtonProps={{ danger: true }}').length - 1 >= 2)
+  assert.match(expanded, /g\.update_status/)
+})
+
+test('update-directive modal prefills, validates, and can clear', () => {
+  assert.match(src, /update_version: g\.update_version \?\? ''/)
+  assert.match(src, /update_url: g\.update_url \?\? ''/)
+  assert.match(src, /update_sha256: g\.update_sha256 \?\? ''/)
+  // HTTPS-only URL and 64-hex SHA-256, mirroring the server rule.
+  assert.ok(src.includes('pattern: /^https:\\/\\/\\S+$/'))
+  assert.ok(src.includes('pattern: /^[0-9a-fA-F]{64}$/'))
+  assert.match(src, /gatewayAction\(updateFor, 'update-directive', \{/)
+  // Clearing sends all three fields empty.
+  assert.match(src, /\{ update_version: '', update_url: '', update_sha256: '' \}/)
+  // Current status is visible inside the modal too.
+  assert.match(src, /updateFor\?\.update_status/)
+})
+
+test('reject and rotate ask first, in the table as well as the banner', () => {
+  // Banner + table both confirm reject (two call sites, both Popconfirm-wrapped).
+  assert.equal(src.split("gatewayAction(g, 'reject')").length - 1, 2)
+  assert.ok(src.split("title={L(f, 'این نود رد شود؟").length - 1 >= 2)
+  // Rotate is one shared Popconfirm used by table and expanded row.
+  assert.match(src, /const rotateAction = \(g: GatewayRow\) => \(\s*<Popconfirm/)
+  assert.match(src, /gatewayAction\(g, 'rotate-credential'\)/)
+  assert.ok(src.split('rotateAction(g)').length - 1 >= 2)
+  assert.doesNotMatch(src, /onClick=\{\(\) => void gatewayAction\(g, 'rotate-credential'\)\}/)
+})
+
+test('node actions are per-row busy-guarded against double submit', () => {
+  assert.match(src, /const busyRef = useRef<Set<string>>/)
+  assert.match(src, /if \(busyRef\.current\.has\(key\)\) return false/)
+  assert.ok(src.split('rowBusy(g.id)').length - 1 >= 10)
+  assert.match(src, /loading=\{rowBusy\(g\.id\)\} disabled=\{rowBusy\(g\.id\)\}/)
 })

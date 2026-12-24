@@ -242,7 +242,9 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/cache/flush", a.DeprecateV1(a.SecurityMiddleware(a.handleFlushCache)))
 	mux.HandleFunc("/api/v1/api-key", a.DeprecateV1(a.SecurityMiddleware(a.handleAPIKey)))
 	mux.HandleFunc("/api/v1/docs", a.DeprecateV1(a.BindGate(a.handleDocs)))
-	mux.HandleFunc("/api/server/restart", a.DeprecateV1(a.SecurityMiddleware(a.handleRestart)))
+	// /api/server/restart is a dashboard route owned by the web mux
+	// (session auth); registering it here too panicked the mux and
+	// the API-key gate rejected dashboard sessions.
 	mux.HandleFunc("/api/v1/stats", a.DeprecateV1(a.SecurityMiddleware(a.handleStats)))
 	mux.HandleFunc("/api/v1/stream/ws", a.DeprecateV1(a.SecurityMiddleware(a.handleStreamWS)))
 
@@ -606,20 +608,6 @@ func (a *API) handleFlushCache(w http.ResponseWriter, r *http.Request) {
 		a.cache.Flush()
 	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"flushed": true})
-}
-
-func (a *API) handleRestart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		httpx.WriteMethodNotAllowed(w, "POST")
-		return
-	}
-	// Restart endpoint flushes the cache. A full daemon restart with listener
-	// teardown/rebuild requires process control outside the API's scope.
-	// For now, this provides cache invalidation which is the primary operator need.
-	if a.cache != nil {
-		a.cache.Flush()
-	}
-	_ = json.NewEncoder(w).Encode(map[string]bool{"restarted": true})
 }
 
 func (a *API) handleAPIKey(w http.ResponseWriter, r *http.Request) {

@@ -375,9 +375,10 @@ function ScopedKeysCard() {
           dataSource={keys.data?.data.items ?? []}
           columns={[
             { title: L('Name', 'نام'), dataIndex: 'name' },
-            { title: L('Key', 'کلید'), render: (_, k) => <code dir="ltr">{k.prefix}</code> },
+            { title: L('Key', 'کلید'), responsive: ['md'], render: (_, k) => <code dir="ltr">{k.prefix}</code> },
             {
               title: 'Scopes',
+              responsive: ['md'],
               render: (_, k) => (
                 <Space wrap size={4}>
                   {k.scopes.map((s) => (
@@ -386,7 +387,7 @@ function ScopedKeysCard() {
                 </Space>
               ),
             },
-            { title: L('Rate/min', 'نرخ/دقیقه'), render: (_, k) => k.rate_per_min || 300 },
+            { title: L('Rate/min', 'نرخ/دقیقه'), responsive: ['md'], render: (_, k) => k.rate_per_min || 300 },
             {
               title: L('Status', 'وضعیت'),
               render: (_, k) => (k.revoked ? <Tag color="red">{L('Revoked', 'لغوشده')}</Tag> : <Tag color="green">{L('Active', 'فعال')}</Tag>),
@@ -603,10 +604,11 @@ function WebhooksCard() {
           pagination={false}
           dataSource={hooks.data?.data.items ?? []}
           columns={[
-            { title: L('Name', 'نام'), render: (_, h) => h.name || '—' },
+            { title: L('Name', 'نام'), responsive: ['md'], render: (_, h) => h.name || '—' },
             { title: 'URL', render: (_, h) => <code dir="ltr" style={{ overflowWrap: 'anywhere' }}>{h.url}</code> },
             {
               title: L('Events', 'رویدادها'),
+              responsive: ['md'],
               render: (_, h) => (
                 <Space wrap size={4}>
                   {h.events.map((e) => (
@@ -668,8 +670,8 @@ function WebhooksCard() {
               render: (_, d) =>
                 d.success ? <Tag color="green">HTTP {d.status_code}</Tag> : <Tag color="red">{d.error || `HTTP ${d.status_code ?? 0}`}</Tag>,
             },
-            { title: L('Attempts', 'تلاش'), dataIndex: 'attempts' },
-            { title: L('Time', 'زمان'), render: (_, d) => new Date(d.created_at * 1000).toLocaleString() },
+            { title: L('Attempts', 'تلاش'), dataIndex: 'attempts', responsive: ['md'] },
+            { title: L('Time', 'زمان'), responsive: ['md'], render: (_, d) => new Date(d.created_at * 1000).toLocaleString() },
           ]}
         />
       </Space>

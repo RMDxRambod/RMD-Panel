@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -68,71 +69,126 @@ func newNodeSecret(prefix string, n int) string {
 	return prefix + base64.RawURLEncoding.EncodeToString(b)
 }
 
+// errInternalOp marks a store/save failure (as opposed to a
+// validation error the caller can fix), so handlers answer 500
+// instead of 400 — and never a false success.
+var errInternalOp = errors.New("internal error")
+
+func internalOpErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %v", errInternalOp, err)
+}
+
+func isInternalOp(err error) bool { return errors.Is(err, errInternalOp) }
+
 func (ws *WebServer) bumpGatewayConfig(gatewayID string, now int64) {
+	_ = ws.bumpGatewayConfigErr(gatewayID, now)
+}
+
+// bumpGatewayConfigErr is bumpGatewayConfig with the save error
+// surfaced, for node actions whose success claim depends on the
+// node actually re-pulling its config.
+func (ws *WebServer) bumpGatewayConfigErr(gatewayID string, now int64) error {
 	if gatewayID == "" {
-		return
+		return nil
 	}
 	g, err := ws.db.GetGateway(gatewayID)
 	if err != nil {
-		return
+		return err
+	}
+	if g == nil {
+		return fmt.Errorf("gateway not found")
 	}
 	g.ConfigVersion++
 	g.UpdatedAt = now
-	_ = ws.db.SaveGateway(*g)
+	return ws.db.SaveGateway(*g)
 }
 
 func (ws *WebServer) bumpAllGatewayConfigs(now int64) {
+	_ = ws.bumpAllGatewayConfigsErr(now)
+}
+
+func (ws *WebServer) bumpAllGatewayConfigsErr(now int64) error {
 	gateways, err := ws.db.ListGateways()
 	if err != nil {
-		return
+		return err
 	}
+	var first error
 	for _, g := range gateways {
 		g.ConfigVersion++
 		g.UpdatedAt = now
-		_ = ws.db.SaveGateway(g)
+		if err := ws.db.SaveGateway(g); err != nil && first == nil {
+			first = err
+		}
 	}
+	return first
 }
 
 func (ws *WebServer) bumpGatewayForNode(nodeID string, now int64) {
 	if nodeID == "" {
 		return
 	}
-	if node, err := ws.db.GetLogicalNode(nodeID); err == nil {
+	if node, err := ws.db.GetLogicalNode(nodeID); err == nil && node != nil {
 		ws.bumpGatewayConfig(node.GatewayID, now)
 	}
 }
 
-// issueJoinCode revokes pending codes and issues a fresh one; only
-// the hash is stored, the raw code is returned exactly once.
+// issueJoinCode issues a fresh join code and revokes the pending
+// ones it replaces; only the hash is stored, the raw code is
+// returned exactly once. The new code is saved FIRST: if that save
+// fails the old codes are untouched, so the gateway never ends up
+// with no valid code at all. If revoking an old code then fails,
+// the raw code is still returned (it is valid and stored) together
+// with the error, so the caller can show the code and warn instead
+// of discarding the only copy.
 func (ws *WebServer) issueJoinCode(gatewayID string, now int64) (string, error) {
-	codes, _ := ws.db.ListJoinCodes(gatewayID)
+	codes, err := ws.db.ListJoinCodes(gatewayID)
+	if err != nil {
+		return "", err
+	}
+	raw := newNodeSecret("rmd_join_", 24)
+	if err := ws.db.SaveJoinCode(database.GatewayJoinCode{
+		ID: sbRandomHex(16), GatewayID: gatewayID, CodeHash: nodeSecretHash(raw),
+		ExpiresAt: now + nodeJoinCodeTTLSeconds, CreatedAt: now,
+	}); err != nil {
+		return "", err
+	}
+	var first error
 	for _, c := range codes {
 		if c.UsedAt == 0 && c.RevokedAt == 0 {
 			c.RevokedAt = now
-			_ = ws.db.SaveJoinCode(c)
+			if err := ws.db.SaveJoinCode(c); err != nil && first == nil {
+				first = err
+			}
 		}
 	}
-	raw := newNodeSecret("rmd_join_", 24)
-	err := ws.db.SaveJoinCode(database.GatewayJoinCode{
-		ID: sbRandomHex(16), GatewayID: gatewayID, CodeHash: nodeSecretHash(raw),
-		ExpiresAt: now + nodeJoinCodeTTLSeconds, CreatedAt: now,
-	})
-	return raw, err
+	return raw, first
 }
 
 // ensureDefaultLogicalNode: every approved gateway gets one default
 // logical node automatically; deleting it later does not resurrect.
-func (ws *WebServer) ensureDefaultLogicalNode(g *database.Gateway, now int64) {
-	nodes, _ := ws.db.ListLogicalNodes(g.ID)
+// DefaultNodeDone is only persisted after the node itself is saved,
+// so a failed save is retried on the next approve instead of the
+// gateway being marked done with no node behind it.
+func (ws *WebServer) ensureDefaultLogicalNode(g *database.Gateway, now int64) error {
+	nodes, err := ws.db.ListLogicalNodes(g.ID)
+	if err != nil {
+		return err
+	}
 	if len(nodes) > 0 {
 		if !g.DefaultNodeDone {
 			g.DefaultNodeDone = true
-			_ = ws.db.SaveGateway(*g)
+			if err := ws.db.SaveGateway(*g); err != nil {
+				g.DefaultNodeDone = false
+				return err
+			}
 		}
-		return
+		return nil
 	}
 	if g.DefaultNodeDone {
-		return
+		return nil
 	}
 	slug := regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(strings.ToLower(g.Name), "-")
 	slug = strings.Trim(slug, "-")
@@ -143,12 +199,18 @@ func (ws *WebServer) ensureDefaultLogicalNode(g *database.Gateway, now int64) {
 		slug = "node"
 	}
 	tenant := slug + "-" + sbRandomHex(3)
-	_ = ws.db.SaveLogicalNode(database.LogicalNode{
+	if err := ws.db.SaveLogicalNode(database.LogicalNode{
 		ID: sbRandomHex(16), GatewayID: g.ID, TenantID: tenant, Name: g.Name,
 		Enabled: true, Plan: "gaming", CreatedAt: now, UpdatedAt: now,
-	})
+	}); err != nil {
+		return err
+	}
 	g.DefaultNodeDone = true
-	_ = ws.db.SaveGateway(*g)
+	if err := ws.db.SaveGateway(*g); err != nil {
+		g.DefaultNodeDone = false
+		return err
+	}
+	return nil
 }
 
 // --- views ---------------------------------------------------------------------
@@ -173,6 +235,9 @@ type gatewayView struct {
 }
 
 func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
+	if g == nil {
+		return gatewayView{Nodes: []database.LogicalNode{}}
+	}
 	v := gatewayView{Gateway: *g}
 	v.CredentialHash, v.PrevCredentialHash, v.ProvisionalCredentialHash = "", "", ""
 	v.ProvisionalCredential, v.PendingCredential = "", ""
@@ -609,6 +674,17 @@ func nodeAPIError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]any{"status": code, "error": code, "code": code})
 }
 
+// reloadGateway re-reads a gateway after a write; a failed reload
+// is a clean 500, never a nil dereference in the config builder.
+func (ws *WebServer) reloadGateway(w http.ResponseWriter, id string) (*database.Gateway, bool) {
+	g, err := ws.db.GetGateway(id)
+	if err != nil || g == nil {
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return nil, false
+	}
+	return g, true
+}
+
 func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		httpx.WriteMethodNotAllowed(w, "POST")
@@ -627,7 +703,7 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gateway, err := ws.db.GetGateway(code.GatewayID)
-	if err != nil {
+	if err != nil || gateway == nil {
 		nodeAPIError(w, http.StatusForbidden, "invalid_join_code")
 		return
 	}
@@ -644,7 +720,11 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 			}
 			if credential != "" {
 				ws.recordGatewayReport(gateway, &rep, now)
-				gateway, _ = ws.db.GetGateway(gateway.ID)
+				fresh, ok := ws.reloadGateway(w, gateway.ID)
+				if !ok {
+					return
+				}
+				gateway = fresh
 				config := ws.gatewayConfig(gateway, now)
 				enabled := status == "approved" && gateway.Enabled
 				writeJSON(w, http.StatusOK, map[string]any{
@@ -678,7 +758,10 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code.UsedAt = now
-	_ = ws.db.SaveJoinCode(*code)
+	if err := ws.db.SaveJoinCode(*code); err != nil {
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
 	provisional := newNodeSecret("rmd_node_", 32)
 	gateway.ProvisionalCredentialHash = nodeSecretHash(provisional)
 	gateway.ProvisionalCredential = provisional
@@ -691,9 +774,20 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		gateway.JoinedAt = now
 	}
 	gateway.ConfigVersion++
-	_ = ws.db.SaveGateway(*gateway)
+	if err := ws.db.SaveGateway(*gateway); err != nil {
+		// The provisional credential was not stored, so it must not
+		// be handed out; un-consume the join code for a retry.
+		code.UsedAt = 0
+		_ = ws.db.SaveJoinCode(*code)
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
 	ws.recordGatewayReport(gateway, &rep, now)
-	gateway, _ = ws.db.GetGateway(gateway.ID)
+	fresh, ok := ws.reloadGateway(w, gateway.ID)
+	if !ok {
+		return
+	}
+	gateway = fresh
 	config := ws.gatewayConfig(gateway, now)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "pending_approval", "code": "pending_approval",
@@ -762,7 +856,11 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	now := time.Now().Unix()
 	approval := gateway.ApprovalStatus
 	ws.recordGatewayReport(gateway, &rep, now)
-	gateway, _ = ws.db.GetGateway(gateway.ID)
+	fresh, ok := ws.reloadGateway(w, gateway.ID)
+	if !ok {
+		return
+	}
+	gateway = fresh
 	if approval != database.GatewayApproved {
 		config := ws.gatewayConfig(gateway, now)
 		status := "pending_approval"
@@ -818,7 +916,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		_ = ws.db.SaveLogicalNode(*node)
 		for _, cu := range t.ClientUsage {
 			client, err := ws.db.GetClientRaw(cu.ID)
-			if err != nil || client.NodeID != node.ID {
+			if err != nil || client == nil || client.NodeID != node.ID {
 				continue
 			}
 			changed := false
@@ -853,7 +951,11 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		gateway.ConfigVersion = rep.ConfigVersion + 1
 		_ = ws.db.SaveGateway(*gateway)
 	}
-	gateway, _ = ws.db.GetGateway(gateway.ID)
+	fresh, ok = ws.reloadGateway(w, gateway.ID)
+	if !ok {
+		return
+	}
+	gateway = fresh
 	config := ws.gatewayConfig(gateway, now)
 	enabled := gateway.Enabled
 	body := map[string]any{
@@ -918,15 +1020,43 @@ func (ws *WebServer) createGateway(in gatewayInput, owner string, now int64) (*d
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := ws.db.SaveGateway(*g); err != nil {
-		return nil, "", err
+		return nil, "", internalOpErr(err)
 	}
 	raw, err := ws.issueJoinCode(g.ID, now)
-	return g, raw, err
+	if err != nil && raw == "" {
+		// No join code was stored: compensate so a gateway with no
+		// way to join is not left behind as an orphan.
+		if derr := ws.db.DeleteGateway(g.ID); derr != nil {
+			return nil, "", internalOpErr(fmt.Errorf("%v (compensating delete also failed: %v)", err, derr))
+		}
+		return nil, "", internalOpErr(err)
+	}
+	// raw != "" with err != nil means the code is stored and valid
+	// but revoking a replaced code failed; a fresh gateway has no
+	// replaced codes, so this is unreachable in practice — the
+	// gateway and its code both exist either way.
+	return g, raw, nil
+}
+
+// saveGatewayBump persists a gateway mutation and the config-version
+// bump that makes the node re-pull, in one save. The old
+// save-then-bump pair swallowed both errors and could report
+// success for a change the node would never see.
+func (ws *WebServer) saveGatewayBump(g *database.Gateway, now int64) error {
+	g.ConfigVersion++
+	g.UpdatedAt = now
+	return ws.db.SaveGateway(*g)
 }
 
 // gatewayAction performs approve/reject/rotate/etc. Caller has
 // already authorized ownership (admin, or the owning reseller).
+// Save failures are returned as errInternalOp (500), validation
+// failures as plain errors (400); no action reports success over a
+// failed save.
 func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[string]any, now int64) (map[string]any, error) {
+	if g == nil {
+		return nil, internalOpErr(fmt.Errorf("gateway not found"))
+	}
 	if isInternalGateway(g) {
 		switch action {
 		case "enable", "disable":
@@ -934,7 +1064,10 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 			if err := ws.setDefaultNodeEnabled(action == "enable", confirm, now); err != nil {
 				return nil, err
 			}
-			fresh, _ := ws.db.GetGateway(g.ID)
+			fresh, err := ws.db.GetGateway(g.ID)
+			if err != nil || fresh == nil {
+				return nil, internalOpErr(fmt.Errorf("gateway reload failed: %v", err))
+			}
 			return map[string]any{"gateway": ws.viewGateway(fresh, now)}, nil
 		case "cache-flush":
 			if ws.cache != nil {
@@ -945,6 +1078,8 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 			return nil, fmt.Errorf("نود پیش‌فرض داخلی کد اتصال و کلید ندارد؛ فقط فعال/غیرفعال و پاک‌کردن کش روی آن انجام می‌شود")
 		}
 	}
+	save := func() error { return internalOpErr(ws.db.SaveGateway(*g)) }
+	saveBump := func() error { return internalOpErr(ws.saveGatewayBump(g, now)) }
 	switch action {
 	case "doh-enable", "doh-disable", "dot-enable", "dot-disable":
 		enabled := strings.HasSuffix(action, "enable")
@@ -953,8 +1088,9 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		} else {
 			g.DoTEnabled = &enabled
 		}
-		_ = ws.db.SaveGateway(*g)
-		ws.bumpGatewayConfig(g.ID, now)
+		if err := saveBump(); err != nil {
+			return nil, err
+		}
 	case "acme-set":
 		domain, _ := in["acme_domain"].(string)
 		email, _ := in["acme_email"].(string)
@@ -962,21 +1098,38 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		g.ACMEEmail = strings.TrimSpace(email)
 		g.ACMESeq++
 		g.ACMEStatus = "requested"
-		_ = ws.db.SaveGateway(*g)
-		ws.bumpGatewayConfig(g.ID, now)
-	case "join-code":
-		raw, err := ws.issueJoinCode(g.ID, now)
-		if err != nil {
+		if err := saveBump(); err != nil {
 			return nil, err
 		}
-		return map[string]any{"join_code": raw, "expires_at": now + nodeJoinCodeTTLSeconds}, nil
+	case "join-code":
+		raw, err := ws.issueJoinCode(g.ID, now)
+		if raw == "" {
+			return nil, internalOpErr(err)
+		}
+		out := map[string]any{"join_code": raw, "expires_at": now + nodeJoinCodeTTLSeconds}
+		if err != nil {
+			// The new code is stored and valid; only revoking a
+			// replaced code failed. Show the code (shown once) and
+			// warn, rather than discarding it.
+			out["warning"] = "کد جدید ساخته شد ولی ابطال کد قبلی ناموفق بود: " + err.Error()
+		}
+		return out, nil
 	case "revoke-join-code":
-		codes, _ := ws.db.ListJoinCodes(g.ID)
+		codes, err := ws.db.ListJoinCodes(g.ID)
+		if err != nil {
+			return nil, internalOpErr(err)
+		}
+		var first error
 		for _, c := range codes {
 			if c.UsedAt == 0 && c.RevokedAt == 0 {
 				c.RevokedAt = now
-				_ = ws.db.SaveJoinCode(c)
+				if err := ws.db.SaveJoinCode(c); err != nil && first == nil {
+					first = err
+				}
 			}
+		}
+		if first != nil {
+			return nil, internalOpErr(first)
 		}
 	case "approve":
 		if g.ApprovalStatus != database.GatewayPendingApproval {
@@ -987,9 +1140,15 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		g.ApprovedAt, g.RejectedAt = now, 0
 		g.CredentialHash = nodeSecretHash(final)
 		g.PendingCredential = final
-		_ = ws.db.SaveGateway(*g)
-		ws.ensureDefaultLogicalNode(g, now)
-		ws.bumpGatewayConfig(g.ID, now)
+		if err := save(); err != nil {
+			return nil, err
+		}
+		if err := ws.ensureDefaultLogicalNode(g, now); err != nil {
+			return nil, internalOpErr(err)
+		}
+		if err := ws.bumpGatewayConfigErr(g.ID, now); err != nil {
+			return nil, internalOpErr(err)
+		}
 	case "reject":
 		if g.ApprovalStatus != database.GatewayPendingApproval {
 			return nil, fmt.Errorf("این سرور نود در انتظار تأیید نیست")
@@ -997,8 +1156,9 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		g.ApprovalStatus = database.GatewayRejected
 		g.RejectedAt = now
 		g.PendingCredential, g.ProvisionalCredential = "", ""
-		_ = ws.db.SaveGateway(*g)
-		ws.bumpGatewayConfig(g.ID, now)
+		if err := saveBump(); err != nil {
+			return nil, err
+		}
 	case "rotate-credential":
 		if g.ApprovalStatus != database.GatewayApproved || g.CredentialHash == "" {
 			return nil, fmt.Errorf("فقط کلید اتصال سرور نود تأییدشده قابل چرخش است")
@@ -1008,21 +1168,26 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		g.CredentialHash = nodeSecretHash(next)
 		g.PendingCredential = next
 		g.CredentialRotatedAt = now
-		_ = ws.db.SaveGateway(*g)
+		if err := save(); err != nil {
+			return nil, err
+		}
 	case "revoke-credential":
 		g.CredentialHash, g.PrevCredentialHash = "", ""
 		g.ProvisionalCredentialHash, g.ProvisionalCredential, g.PendingCredential = "", "", ""
 		g.ApprovalStatus = database.GatewayAwaitingJoin
-		_ = ws.db.SaveGateway(*g)
-		ws.bumpGatewayConfig(g.ID, now)
+		if err := saveBump(); err != nil {
+			return nil, err
+		}
 	case "enable", "disable":
 		g.Enabled = action == "enable"
-		_ = ws.db.SaveGateway(*g)
-		ws.bumpGatewayConfig(g.ID, now)
+		if err := saveBump(); err != nil {
+			return nil, err
+		}
 	case "cache-flush":
 		g.CacheFlushSeq++
-		_ = ws.db.SaveGateway(*g)
-		ws.bumpGatewayConfig(g.ID, now)
+		if err := saveBump(); err != nil {
+			return nil, err
+		}
 	case "update-directive":
 		version, _ := in["update_version"].(string)
 		url, _ := in["update_url"].(string)
@@ -1035,43 +1200,85 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 			}
 		}
 		g.UpdateVersion, g.UpdateURL, g.UpdateSHA256, g.UpdateStatus = version, url, sha, ""
-		_ = ws.db.SaveGateway(*g)
+		if err := save(); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("عملیات نامعتبر است")
 	}
-	fresh, _ := ws.db.GetGateway(g.ID)
+	fresh, err := ws.db.GetGateway(g.ID)
+	if err != nil || fresh == nil {
+		return nil, internalOpErr(fmt.Errorf("gateway reload failed: %v", err))
+	}
 	return map[string]any{"gateway": ws.viewGateway(fresh, now)}, nil
 }
 
-func (ws *WebServer) deleteGatewayCascade(g *database.Gateway, now int64) {
-	if isInternalGateway(g) {
-		return // the default node can be disabled, never deleted
+// deleteGatewayCascade removes a gateway, its logical nodes, the
+// clients on those nodes (with their billing records) and its join
+// codes. Every list is gathered before the first delete, deletions
+// are best-effort, and the first failure is returned — callers must
+// not report deleted:true unless this returns nil.
+func (ws *WebServer) deleteGatewayCascade(g *database.Gateway, now int64) error {
+	if g == nil {
+		return fmt.Errorf("gateway not found")
 	}
-	nodes, _ := ws.db.ListLogicalNodes(g.ID)
+	if isInternalGateway(g) {
+		return fmt.Errorf("%s", defaultNodeDeleteError)
+	}
+	nodes, err := ws.db.ListLogicalNodes(g.ID)
+	if err != nil {
+		return err
+	}
+	clients, err := ws.db.ListClientsRaw()
+	if err != nil {
+		return err
+	}
+	codes, err := ws.db.ListJoinCodes(g.ID)
+	if err != nil {
+		return err
+	}
 	nodeIDs := map[string]bool{}
 	for _, n := range nodes {
 		nodeIDs[n.ID] = true
-		_ = ws.db.DeleteLogicalNode(n.ID)
 	}
-	clients, _ := ws.db.ListClientsRaw()
-	for _, c := range clients {
-		if nodeIDs[c.NodeID] {
-			ws.endResellerUserBilling(c.ID, now)
-			_ = ws.db.DeleteClient(c.ID)
-			_ = ws.db.DeleteResellerUserBilling(c.ID)
+	var first error
+	note := func(err error) {
+		if err != nil && first == nil {
+			first = err
 		}
 	}
-	codes, _ := ws.db.ListJoinCodes(g.ID)
-	for _, code := range codes {
-		_ = ws.db.DeleteJoinCode(code.ID)
+	for _, c := range clients {
+		if nodeIDs[c.NodeID] {
+			note(ws.endResellerUserBillingErr(c.ID, now))
+			note(ws.db.DeleteClient(c.ID))
+			note(ws.db.DeleteResellerUserBilling(c.ID))
+		}
 	}
-	_ = ws.db.DeleteGateway(g.ID)
+	for _, n := range nodes {
+		note(ws.db.DeleteLogicalNode(n.ID))
+	}
+	for _, code := range codes {
+		note(ws.db.DeleteJoinCode(code.ID))
+	}
+	note(ws.db.DeleteGateway(g.ID))
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
+	return first
+}
+
+// writeOpError maps an operation error to 500 for store failures
+// (errInternalOp) and 400 for validation failures.
+func writeOpError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errInternalOp) {
+		httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+		return
+	}
+	httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 }
 
 // Admin routes: /api/nodes/gateways[/<id>[/action]], /api/nodes/logical[/<id>]
+// Exact arity: /gateways/<id>/garbage is a 404, never a delete.
 func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/nodes"), "/")
@@ -1106,7 +1313,7 @@ func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 				}
 				g, raw, err := ws.createGateway(in, owner, now)
 				if err != nil {
-					httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+					writeOpError(w, err)
 					return
 				}
 				writeJSON(w, http.StatusOK, map[string]any{
@@ -1118,12 +1325,16 @@ func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		if len(parts) > 3 || (len(parts) == 3 && parts[2] != "action") {
+			httpx.WriteJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
 		g, err := ws.db.GetGateway(parts[1])
-		if err != nil {
+		if err != nil || g == nil {
 			httpx.WriteJSONError(w, http.StatusNotFound, "سرور نود پیدا نشد")
 			return
 		}
-		ws.handleGatewayItem(w, r, g, now)
+		ws.handleGatewayItem(w, r, g, now, len(parts) == 3)
 		return
 	}
 	if parts[0] == "logical" {
@@ -1133,9 +1344,11 @@ func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 }
 
-func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g *database.Gateway, now int64) {
-	rest := strings.Trim(r.URL.Path, "/")
-	if strings.HasSuffix(rest, "/action") {
+// handleGatewayItem serves one gateway; isAction is the exact-arity
+// verdict from the caller (…/gateways/<id>/action), so a gateway
+// whose id happens to end in "action" is still just an item.
+func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g *database.Gateway, now int64, isAction bool) {
+	if isAction {
 		if r.Method != http.MethodPost {
 			httpx.WriteMethodNotAllowed(w, "POST")
 			return
@@ -1148,7 +1361,7 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 		action, _ := in["action"].(string)
 		out, err := ws.gatewayAction(g, action, in, now)
 		if err != nil {
-			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			writeOpError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -1174,12 +1387,23 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 					httpx.WriteJSONError(w, http.StatusConflict, err.Error())
 					return
 				}
-				g, _ = ws.db.GetGateway(g.ID)
+				fresh, err := ws.db.GetGateway(g.ID)
+				if err != nil || fresh == nil {
+					httpx.WriteJSONError(w, http.StatusInternalServerError, "gateway reload failed")
+					return
+				}
+				g = fresh
+				if in.Name != "" {
+					g.Name = in.Name
+				}
 			}
 			g.GuidePrimary, g.GuideSecondary = in.GuidePrimary, in.GuideSecondary
 			g.GuideDoHURL, g.GuidePublicIP = in.GuideDoHURL, in.GuidePublicIP
 			g.UpdatedAt = now
-			_ = ws.db.SaveGateway(*g)
+			if err := ws.db.SaveGateway(*g); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
 			writeJSON(w, http.StatusOK, ws.viewGateway(g, now))
 			return
 		}
@@ -1190,20 +1414,25 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 		g.ServerIP = strings.TrimSpace(in.ServerIP)
 		g.GuidePrimary, g.GuideSecondary = in.GuidePrimary, in.GuideSecondary
 		g.GuideDoHURL, g.GuidePublicIP = in.GuideDoHURL, in.GuidePublicIP
-		g.UpdatedAt = now
-		if err := ws.db.SaveGateway(*g); err != nil {
+		if err := ws.saveGatewayBump(g, now); err != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
-		ws.bumpGatewayConfig(g.ID, now)
-		fresh, _ := ws.db.GetGateway(g.ID)
+		fresh, err := ws.db.GetGateway(g.ID)
+		if err != nil || fresh == nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "gateway reload failed")
+			return
+		}
 		writeJSON(w, http.StatusOK, ws.viewGateway(fresh, now))
 	case http.MethodDelete:
 		if isInternalGateway(g) {
 			httpx.WriteJSONError(w, http.StatusForbidden, defaultNodeDeleteError)
 			return
 		}
-		ws.deleteGatewayCascade(g, now)
+		if err := ws.deleteGatewayCascade(g, now); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST, PUT, DELETE")
@@ -1226,9 +1455,13 @@ var tenantIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 // handleLogicalNodes: owner "" = admin (any gateway); otherwise the
 // reseller may only touch logical nodes on its own gateways.
 func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, parts []string, owner string, now int64) {
+	if len(parts) > 1 {
+		httpx.WriteJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
 	ownGateway := func(gatewayID string) (*database.Gateway, bool) {
 		g, err := ws.db.GetGateway(gatewayID)
-		if err != nil {
+		if err != nil || g == nil {
 			return nil, false
 		}
 		if owner != "" && g.OwnerResellerID != owner {
@@ -1284,7 +1517,10 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			ws.bumpGatewayConfig(in.GatewayID, now)
+			if err := ws.bumpGatewayConfigErr(in.GatewayID, now); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
 			writeJSON(w, http.StatusOK, node)
 		default:
 			httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
@@ -1292,7 +1528,7 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	node, err := ws.db.GetLogicalNode(parts[0])
-	if err != nil {
+	if err != nil || node == nil {
 		httpx.WriteJSONError(w, http.StatusNotFound, "نود پیدا نشد")
 		return
 	}
@@ -1317,7 +1553,11 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 				httpx.WriteJSONError(w, http.StatusConflict, err.Error())
 				return
 			}
-			fresh, _ := ws.db.GetLogicalNode(node.ID)
+			fresh, err := ws.db.GetLogicalNode(node.ID)
+			if err != nil || fresh == nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, "node reload failed")
+				return
+			}
 			writeJSON(w, http.StatusOK, fresh)
 			return
 		}
@@ -1335,25 +1575,44 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		ws.bumpGatewayConfig(node.GatewayID, now)
+		if err := ws.bumpGatewayConfigErr(node.GatewayID, now); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, node)
 	case http.MethodDelete:
 		if isInternalNode(node) {
 			httpx.WriteJSONError(w, http.StatusForbidden, defaultNodeDeleteError)
 			return
 		}
-		clients, _ := ws.db.ListClientsRaw()
-		for _, c := range clients {
-			if c.NodeID == node.ID {
-				ws.endResellerUserBilling(c.ID, now)
-				_ = ws.db.DeleteClient(c.ID)
-				_ = ws.db.DeleteResellerUserBilling(c.ID)
+		clients, err := ws.db.ListClientsRaw()
+		if err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
+		var first error
+		note := func(err error) {
+			if err != nil && first == nil {
+				first = err
 			}
 		}
-		_ = ws.db.DeleteLogicalNode(node.ID)
-		ws.bumpGatewayConfig(node.GatewayID, now)
+		for _, c := range clients {
+			if c.NodeID == node.ID {
+				note(ws.endResellerUserBillingErr(c.ID, now))
+				note(ws.db.DeleteClient(c.ID))
+				note(ws.db.DeleteResellerUserBilling(c.ID))
+			}
+		}
+		note(ws.db.DeleteLogicalNode(node.ID))
+		if first == nil {
+			note(ws.bumpGatewayConfigErr(node.GatewayID, now))
+		}
 		if ws.clients != nil {
 			ws.clients.Reload()
+		}
+		if first != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, first)
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	default:
@@ -1390,6 +1649,14 @@ func (ws *WebServer) handleResellerNodes(w http.ResponseWriter, r *http.Request,
 		})
 		return
 	}
+	// Exact arity before anything mutates (or leaks mode rules):
+	// gateways[/<id>[/action]] and logical[/<id>] only.
+	if (parts[0] == "gateways" && (len(parts) > 3 || (len(parts) == 3 && parts[2] != "action"))) ||
+		(parts[0] == "logical" && len(parts) > 2) ||
+		(parts[0] != "gateways" && parts[0] != "logical") {
+		httpx.WriteJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if database.NormalizeNodeMode(reseller.NodeMode) != database.NodeModeOwn {
 		httpx.WriteJSONError(w, http.StatusForbidden, "در حالت نود مستر، مدیریت نود با مدیر مستر است")
 		return
@@ -1407,7 +1674,7 @@ func (ws *WebServer) handleResellerNodes(w http.ResponseWriter, r *http.Request,
 			}
 			g, raw, err := ws.createGateway(in, reseller.ID, now)
 			if err != nil {
-				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				writeOpError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1417,11 +1684,11 @@ func (ws *WebServer) handleResellerNodes(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		g, err := ws.db.GetGateway(parts[1])
-		if err != nil || g.OwnerResellerID != reseller.ID {
+		if err != nil || g == nil || g.OwnerResellerID != reseller.ID {
 			httpx.WriteJSONError(w, http.StatusNotFound, "سرور نود پیدا نشد")
 			return
 		}
-		ws.handleGatewayItem(w, r, g, now)
+		ws.handleGatewayItem(w, r, g, now, len(parts) == 3)
 		return
 	}
 	if parts[0] == "logical" {

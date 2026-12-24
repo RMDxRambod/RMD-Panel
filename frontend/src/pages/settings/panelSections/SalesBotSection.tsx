@@ -144,14 +144,34 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
   const botName = bot.data?.bot_username || bot.data?.username
   const enabled = bot.data?.enabled ?? false
 
-  const saveConnection = (nextEnabled: boolean) =>
-    saveBot.mutate({ enabled: nextEnabled, token: botToken, channel_id: botChannel })
-
   // Card-to-card only: legacy payment keys from an older config are
   // stripped on save; there is no method/provider/instruction setting.
-  const saveConfig = () => {
+  // Returns undefined until the saved config has loaded: sending an
+  // empty cfgForm before load would wipe the stored config (including
+  // the support contact) on the server.
+  const buildConfig = () => {
+    if (!initialized.current || Object.keys(cfgForm).length === 0) return undefined
     const { payment_mode: _pm, payment_provider: _pp, payment_instructions_fa: _pif, payment_instructions_en: _pie, ...rest } = cfgForm
-    const config = { ...rest, trial_profile: 'gaming' }
+    return { ...rest, trial_profile: 'gaming' }
+  }
+
+  // The support-contact field on the connection card writes into
+  // cfgForm.renewal_contact, so the connection save must carry the
+  // built config too — otherwise that field can never be saved from
+  // the connection card (e.g. BotWebPanel part="connection").
+  const saveConnection = (nextEnabled: boolean) => {
+    const config = buildConfig()
+    saveBot.mutate({
+      enabled: nextEnabled,
+      token: botToken,
+      channel_id: botChannel,
+      ...(config ? { config } : {}),
+    })
+  }
+
+  const saveConfig = () => {
+    const config = buildConfig()
+    if (!config) return
     saveBot.mutate({
       enabled,
       token: botToken,
@@ -240,7 +260,8 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
             L('Public support contact (shown to buyers)', 'آیدی تماس عمومی پشتیبانی (به خریدار نشان داده می‌شود)'),
             <>
               <Input
-                value={String(cfgForm.renewal_contact ?? '@YourSupport')}
+                value={String(cfgForm.renewal_contact ?? '')}
+                placeholder="@YourSupport"
                 dir="ltr"
                 style={{ textAlign: 'left' }}
                 onChange={(e) => cfgSet('renewal_contact', e.target.value)}

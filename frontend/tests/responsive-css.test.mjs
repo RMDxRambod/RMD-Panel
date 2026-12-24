@@ -16,6 +16,8 @@ const css = read('src/styles.css')
 const layout = read('src/layout/AppLayout.tsx')
 const admins = read('src/pages/settings/panelSections/AdminsSection.tsx')
 const clients = read('src/pages/Clients.tsx')
+const unified = read('src/pages/Unified.tsx')
+const apiGateway = read('src/pages/ApiGateway.tsx')
 
 test('no horizontal page scroll, sticky header preserved', () => {
   assert.match(css, /overflow-x:\s*clip/)
@@ -49,6 +51,22 @@ test('tables fit instead of scrolling sideways', () => {
   // (scroll={{x:true}} forced a 314px table into a 266px card).
   assert.match(admins, /tableLayout="fixed"/)
   assert.doesNotMatch(admins, /scroll=\{\{ x: true \}\}/)
+  // Resellers + nested recent-queries (Unified) and keys/webhooks/
+  // deliveries (ApiGateway) hide secondary columns below md instead of
+  // scrolling sideways; the Actions column is never hidden, so it
+  // stays reachable at 390px. (The gateways table itself keeps its
+  // pinned horizontal scroll — see node-approve.test.mjs — with the
+  // same actions repeated in the banner and expanded row.)
+  assert.ok(unified.split("responsive: ['md']").length - 1 >= 9)
+  assert.ok(apiGateway.split("responsive: ['md']").length - 1 >= 7)
+  assert.doesNotMatch(apiGateway, /scroll=\{\{ x:/)
+  for (const src of [unified, apiGateway]) {
+    for (const line of src.split('\n')) {
+      if (/Actions|عملیات/.test(line) && /title:/.test(line)) {
+        assert.doesNotMatch(line, /responsive/)
+      }
+    }
+  }
 })
 
 test('clients filter row wraps full-width on mobile', () => {

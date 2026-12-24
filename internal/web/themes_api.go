@@ -73,10 +73,13 @@ func (ws *WebServer) loadThemes() themesState {
 	return st
 }
 
-func (ws *WebServer) saveThemes(st themesState) {
-	if ws.db != nil {
-		_ = ws.db.SetSetting(themesSettingKey, st)
+// saveThemes persists the themes record. A nil DB or a failed
+// write is an error, never a fake success.
+func (ws *WebServer) saveThemes(st themesState) error {
+	if ws.db == nil {
+		return fmt.Errorf("database unavailable")
 	}
+	return ws.db.SetSetting(themesSettingKey, st)
 }
 
 // themeCSSFor renders a built-in style into the portal's CSS
@@ -211,7 +214,7 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 			Content    string `json:"content"`
 			ResellerID string `json:"reseller_id"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxThemesBody)).Decode(&req); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
@@ -233,12 +236,19 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
 				return
 			}
+			prevCSS := ws.themeCSSByID(st.ActiveID)
 			if err := ws.applyThemeCSS(css); err != nil {
 				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
 			st.ActiveID = req.ID
-			ws.saveThemes(st)
+			if err := ws.saveThemes(st); err != nil {
+				// Roll the portal CSS back: active_id was not
+				// persisted, so the old theme must stay in force.
+				_ = ws.applyThemeCSS(prevCSS)
+				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		case "import":
 			name, css, err := extractImportedCSS(req.Name, req.Content)
 			if err != nil {
@@ -250,21 +260,72 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				Name: name, CSS: css, CreatedAt: time.Now().Unix(),
 			}
 			st.Imported = append(st.Imported, t)
-			ws.saveThemes(st)
+			if err := ws.saveThemes(st); err != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "theme": t})
 			return
 		case "delete":
-			out := st.Imported[:0]
+			// Only imported themes can be deleted; an unknown or
+			// built-in id is a 404, not a silent no-op success.
+			found := false
+			out := make([]importedTheme, 0, len(st.Imported))
 			for _, t := range st.Imported {
-				if t.ID != req.ID {
-					out = append(out, t)
+				if t.ID == req.ID {
+					found = true
+					continue
+				}
+				out = append(out, t)
+			}
+			if !found {
+				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
+				return
+			}
+			wasActive := st.ActiveID == req.ID
+			var assigned []database.Reseller
+			if ws.db != nil {
+				list, err := ws.db.ListResellers()
+				if err != nil {
+					httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				for _, r := range list {
+					if r.SubThemeID == req.ID {
+						assigned = append(assigned, r)
+					}
 				}
 			}
 			st.Imported = out
-			if st.ActiveID == req.ID {
+			if wasActive {
 				st.ActiveID = ""
 			}
-			ws.saveThemes(st)
+			if err := ws.saveThemes(st); err != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if wasActive {
+				// The portal must not keep wearing a deleted
+				// theme's CSS.
+				if err := ws.applyThemeCSS(""); err != nil {
+					httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+			}
+			// Clear reseller assignments pointing at the deleted
+			// theme so no subscription page references a ghost id.
+			var first error
+			for _, r := range assigned {
+				r.SubThemeID = ""
+				r.UpdatedAt = time.Now().Unix()
+				if err := ws.db.SaveReseller(r); err != nil && first == nil {
+					first = err
+				}
+			}
+			if first != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, first.Error())
+				return
+			}
 		case "export":
 			for _, t := range st.Imported {
 				if t.ID == req.ID {
@@ -296,7 +357,7 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			reseller, err := ws.db.GetReseller(req.ResellerID)
-			if err != nil {
+			if err != nil || reseller == nil {
 				httpx.WriteJSONError(w, http.StatusNotFound, "reseller not found")
 				return
 			}

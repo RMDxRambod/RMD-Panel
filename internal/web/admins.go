@@ -213,7 +213,7 @@ func roleAllowed(role, method, path string) bool {
 		// mutates (settings, admins, backup, update, TLS, API
 		// keys, credentials) is admin-only.
 		for _, prefix := range []string{
-			"/api/clients", "/api/policies", "/api/cache/flush",
+			"/api/clients", "/api/policies", "/api/cache/flush", "/api/server/restart",
 			"/api/auth/logout", "/api/auth/sse-ticket", "/api/access/mode",
 		} {
 			if path == prefix || strings.HasPrefix(path, prefix+"/") {

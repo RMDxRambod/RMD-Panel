@@ -1,7 +1,7 @@
 import { CopyOutlined, EyeInvisibleOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { App, Button, Collapse, Form, Input, InputNumber, Modal, Radio, Select, Space, Switch, Typography } from 'antd'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { ClientRow, PolicyEntry } from '../../api/types'
@@ -77,10 +77,21 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
     staleTime: 5 * 60_000,
   })
 
-  // Re-seed on every open so an abandoned attempt never leaks into the next one.
+  // Re-seed once per open (per client) so an abandoned attempt never
+  // leaks into the next one. The Clients page polls every 15s and hands
+  // us a fresh client object / allowedPlans array each time; neither may
+  // re-seed (and wipe) a form the admin is typing in, so allowedPlans is
+  // not a dependency and a ref guards re-seeding for the same client.
   // New users default to 30 days, unlimited volume, first allowed plan.
+  const seededFor = useRef<string | null>(null)
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      seededFor.current = null
+      return
+    }
+    const seedKey = client?.id ?? '__new__'
+    if (seededFor.current === seedKey) return
+    seededFor.current = seedKey
     setShowSecret(false)
     setSecret(client?.register_secret ?? '')
     form.resetFields()
@@ -102,7 +113,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       uuid: client?.uuid ?? '',
       node_id: client?.node_id || 'default-internal-node',
     })
-  }, [open, client, form, allowedPlans])
+  }, [open, client, form])
 
   const pickDuration = (value: string) => {
     if (value === 'unlimited') form.setFieldValue('expiry', '')
@@ -272,7 +283,10 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                       ]}
                     />
                   </Form.Item>
-                  <Form.Item name="policies" label={t('clients.fPolicies')} extra={t('clients.fPoliciesHint')}>
+                  {/* Buttons live outside the named Form.Item: with two
+                      children antd cannot bind value/onChange to the
+                      Select and the chosen policies never save. */}
+                  <Form.Item label={t('clients.fPolicies')} extra={t('clients.fPoliciesHint')}>
                     <Space style={{ marginBottom: 8 }}>
                       <Button
                         size="small"
@@ -289,13 +303,15 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                         {i18n.language === 'fa' ? 'پاک‌کردن همه' : 'Clear all'}
                       </Button>
                     </Space>
-                    <Select
-                      mode="multiple"
-                      allowClear
-                      loading={catalog.isLoading}
-                      optionFilterProp="label"
-                      options={(catalog.data?.catalog ?? []).filter((p) => !p.locked && !NON_GAMING_POLICIES.has(p.key)).map((p) => ({ value: p.key, label: p.label || p.key }))}
-                    />
+                    <Form.Item name="policies" noStyle>
+                      <Select
+                        mode="multiple"
+                        allowClear
+                        loading={catalog.isLoading}
+                        optionFilterProp="label"
+                        options={(catalog.data?.catalog ?? []).filter((p) => !p.locked && !NON_GAMING_POLICIES.has(p.key)).map((p) => ({ value: p.key, label: p.label || p.key }))}
+                      />
+                    </Form.Item>
                   </Form.Item>
                   {editing && (
                     <>

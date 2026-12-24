@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.42
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.42
+
+- **ممیزی کامل پنل سرور**: دکمهٔ ریست runtime واقعاً کار می‌کند؛ تغییرات کاربر مدیر و سیاست‌ها و قوانین، نود خارجی را تازه می‌کنند؛ بازیابی بکاپ تم‌های اشتراک و کلیدها و وبهوک‌های API را هم برمی‌گرداند و بعد از بازیابی وضعیت زنده و نودها تازه می‌شوند.
+- در پنل سرور دکمه‌های آپدیت نود، لغو کد اتصال و لغو کلید اتصال آمد؛ ویرایش نماینده رنگ نئون، انقضا و سقف ترافیک را دیگر بی‌صدا صفر نمی‌کند و قفل تم هنگام ساخت نماینده اعمال می‌شود.
+- خطای ذخیره در اکشن‌های نود، حذف‌ها، تم، کلید API و وبهوک دیگر موفقیت دروغین نمی‌دهد؛ ذخیرهٔ فروشگاه ربات و بازیابی بکاپ ربات با عکس از سقف بدنه رد نمی‌شود؛ حذف تم فعال CSS پورتال را پاک می‌کند؛ ساخت نود/نماینده/کاربر نماینده رکورد یتیم نمی‌سازد و زیرمسیر نامعتبر API رد می‌شود و حذف اشتباه انجام نمی‌دهد.
+- فرانت: پالیسی کاربر ذخیره می‌شود، فرم کاربر هر ۱۵ ثانیه ریست نمی‌شود، آیدی پشتیبانی ذخیره می‌شود، بازیابی بکاپ تأیید می‌خواهد، رمز نماینده در مودال نمی‌ماند و جدول‌ها در موبایل سرریز نمی‌شوند.
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.42: full server-panel audit fixes — working runtime reset, gateway config bumps on admin client/policy/rule changes, complete backup restore (themes + API keys/webhooks), node update/revoke UI, reseller edit no longer silently zeroes fields, theme lock on creation, save errors no longer fake success, sales-bot shop/backup body limits, active-theme deletion clears portal CSS, no orphan records, invalid API subpaths rejected, and frontend form/table fixes. The node install command is unchanged.
+
 # RMD PANEL v1.0.41
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

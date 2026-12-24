@@ -3,7 +3,7 @@ import {
   Alert, App, Button, Card, Form, Input, InputNumber, Modal, Popconfirm,
   Select, Space, Switch, Table, Tag, Typography,
 } from 'antd'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
 
@@ -33,6 +33,9 @@ interface ResellerRow {
   telegram_user_id?: string
   sub_theme_id?: string
   sub_locked?: boolean
+  neon_color?: string
+  expires_at?: number
+  traffic_cap_bytes?: number
   has_bot_token: boolean
   bot_username?: string
   wallet?: WalletView
@@ -101,6 +104,19 @@ interface GatewayRow {
   acme_email?: string
   acme_status?: string
   last_error?: string
+  update_version?: string
+  update_url?: string
+  update_sha256?: string
+  update_status?: string
+}
+
+// unix seconds -> <input type="datetime-local"> value ('' = lifetime)
+const unixToLocalInput = (unix?: number) => {
+  if (!unix) return ''
+  const d = new Date(unix * 1000)
+  if (isNaN(d.getTime())) return ''
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
 const fmtBytes = (n?: number) => {
@@ -162,19 +178,71 @@ export function Servers() {
     onError: (e: Error) => message.error(e.message),
   })
 
+  const [updateFor, setUpdateFor] = useState<GatewayRow | null>(null)
+  const [updateForm] = Form.useForm()
+  // Per-row in-flight guard: a double click (or a second action on the
+  // same node) must not submit twice. The ref closes the same-tick
+  // double-click hole; the state drives loading/disabled rendering.
+  const busyRef = useRef<Set<string>>(new Set())
+  const [busyKeys, setBusyKeys] = useState<string[]>([])
+  const rowBusy = (key: string) => busyKeys.includes(key)
+  const withBusy = async (key: string, fn: () => Promise<unknown>): Promise<boolean> => {
+    if (busyRef.current.has(key)) return false
+    busyRef.current.add(key)
+    setBusyKeys([...busyRef.current])
+    try {
+      await fn()
+      return true
+    } catch {
+      return false // already toasted by the mutation's onError
+    } finally {
+      busyRef.current.delete(key)
+      setBusyKeys([...busyRef.current])
+    }
+  }
+  const gatewayAction = (g: GatewayRow, action: string, extra?: Record<string, unknown>) =>
+    withBusy(g.id, () => act.mutateAsync({ id: g.id, action, extra }))
+  const openUpdate = (g: GatewayRow) => {
+    setUpdateFor(g)
+    updateForm.setFieldsValue({
+      update_version: g.update_version ?? '',
+      update_url: g.update_url ?? '',
+      update_sha256: g.update_sha256 ?? '',
+    })
+  }
+  // destroyOnHidden unmounts the modal form, so re-seed after it mounts.
+  useEffect(() => {
+    if (updateFor) {
+      updateForm.setFieldsValue({
+        update_version: updateFor.update_version ?? '',
+        update_url: updateFor.update_url ?? '',
+        update_sha256: updateFor.update_sha256 ?? '',
+      })
+    }
+  }, [updateFor, updateForm])
+  const rotateAction = (g: GatewayRow) => (
+    <Popconfirm
+      title={L(f, 'کلید اتصال این نود چرخش بخورد؟ نود در heartbeat بعدی کلید تازه را می‌گیرد و کلید قبلی از کار می‌افتد.', 'Rotate this node credential? The node picks up the new key on its next heartbeat and the old key stops working.')}
+      okText={L(f, 'بله، بچرخان', 'Yes, rotate')} cancelText={L(f, 'انصراف', 'Cancel')}
+      onConfirm={() => void gatewayAction(g, 'rotate-credential')}>
+      <Button size="small" loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'چرخش کلید', 'Rotate key')}</Button>
+    </Popconfirm>
+  )
+
   const pendingGateways = (gateways.data?.gateways ?? [])
     .filter((g) => !g.is_internal && g.approval_status === 'pending_approval')
   const pendingActions = (g: GatewayRow) => (
     <Space wrap>
-      <Button type="primary" size="large" loading={act.isPending}
-        onClick={() => act.mutate({ id: g.id, action: 'approve' })}>
+      <Button type="primary" size="large" loading={rowBusy(g.id)} disabled={rowBusy(g.id)}
+        onClick={() => void gatewayAction(g, 'approve')}>
         {L(f, '✅ تأیید این نود', '✅ Approve this node')}
       </Button>
       <Popconfirm
         title={L(f, 'این نود رد شود؟ کانفیگ و سرویس کاربر نهایی تحویل نمی‌شود.', 'Reject this node? No config or end-user service will be delivered.')}
         okText={L(f, 'رد کن', 'Reject')} cancelText={L(f, 'انصراف', 'Cancel')}
-        onConfirm={() => act.mutate({ id: g.id, action: 'reject' })}>
-        <Button danger size="large">{L(f, 'رد', 'Reject')}</Button>
+        okButtonProps={{ danger: true }}
+        onConfirm={() => void gatewayAction(g, 'reject')}>
+        <Button danger size="large" loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'رد', 'Reject')}</Button>
       </Popconfirm>
       {deleteAction(g)}
     </Space>
@@ -184,8 +252,8 @@ export function Servers() {
       title={L(f, `نود «${g.name}» حذف شود؟ کاربرانش هم حذف می‌شوند و کلید اتصالش از کار می‌افتد.`, `Delete node “${g.name}”? Its users are deleted too and its credential stops working.`)}
       okText={L(f, 'بله، حذف کن', 'Yes, delete')} cancelText={L(f, 'انصراف', 'Cancel')}
       okButtonProps={{ danger: true }}
-      onConfirm={() => removeGateway.mutate(g.id)}>
-      <Button danger size="large">{L(f, '🗑 حذف نود', '🗑 Delete node')}</Button>
+      onConfirm={() => void withBusy(g.id, () => removeGateway.mutateAsync(g.id))}>
+      <Button danger size="large" loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, '🗑 حذف نود', '🗑 Delete node')}</Button>
     </Popconfirm>
   )
 
@@ -240,6 +308,41 @@ export function Servers() {
                 {!g.is_internal && g.approval_status !== 'pending_approval' && (
                   <Space wrap>{deleteAction(g)}</Space>
                 )}
+                {!g.is_internal && (
+                  <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                    <Space wrap>
+                      <Button size="small" disabled={rowBusy(g.id)} onClick={() => openUpdate(g)}>
+                        {L(f, 'آپدیت نود', 'Update node')}
+                      </Button>
+                      {rotateAction(g)}
+                      <Popconfirm
+                        title={L(f, 'کدهای اتصال استفاده‌نشدهٔ این نود لغو شوند؟ با آن کدها دیگر نمی‌شود نود را وصل کرد.', 'Revoke this node’s unused join codes? They will no longer connect the node.')}
+                        okText={L(f, 'بله، لغو کن', 'Yes, revoke')} cancelText={L(f, 'انصراف', 'Cancel')}
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => void gatewayAction(g, 'revoke-join-code')}>
+                        <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>
+                          {L(f, 'لغو کد اتصال', 'Revoke join code')}
+                        </Button>
+                      </Popconfirm>
+                      <Popconfirm
+                        title={L(f, 'کلید اتصال این نود لغو شود؟ نود قطع می‌شود و تا وقتی با کد اتصال تازه دوباره وصل و تأیید نشود سرویس نمی‌دهد.', 'Revoke this node credential? The node disconnects and serves nothing until it rejoins with a new join code and is approved again.')}
+                        okText={L(f, 'بله، لغو کن', 'Yes, revoke')} cancelText={L(f, 'انصراف', 'Cancel')}
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => void gatewayAction(g, 'revoke-credential')}>
+                        <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>
+                          {L(f, 'لغو کلید اتصال', 'Revoke credential')}
+                        </Button>
+                      </Popconfirm>
+                    </Space>
+                    {(g.update_version || g.update_status) && (
+                      <Typography.Text type="secondary">
+                        {L(f, 'دستور آپدیت', 'Update directive')}:{' '}
+                        <span dir="ltr">{g.update_version || '—'}</span>
+                        {g.update_status ? <> · {L(f, 'وضعیت آپدیت', 'Update status')}: <span dir="ltr">{g.update_status}</span></> : null}
+                      </Typography.Text>
+                    )}
+                  </Space>
+                )}
                 {g.is_internal ? (
                   <>
                     <Typography.Text>
@@ -264,12 +367,12 @@ export function Servers() {
                   <>
                     <Space wrap>
                       <span>DoH:</span>
-                      <Switch size="small" checked={g.doh_enabled !== false}
-                        onChange={(v) => act.mutate({ id: g.id, action: v ? 'doh-enable' : 'doh-disable' })} />
+                      <Switch size="small" checked={g.doh_enabled !== false} disabled={rowBusy(g.id)}
+                        onChange={(v) => void gatewayAction(g, v ? 'doh-enable' : 'doh-disable')} />
                       <Tag color={g.doh_running ? 'green' : 'default'}>{g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       <span>DoT:</span>
-                      <Switch size="small" checked={g.dot_enabled !== false}
-                        onChange={(v) => act.mutate({ id: g.id, action: v ? 'dot-enable' : 'dot-disable' })} />
+                      <Switch size="small" checked={g.dot_enabled !== false} disabled={rowBusy(g.id)}
+                        onChange={(v) => void gatewayAction(g, v ? 'dot-enable' : 'dot-disable')} />
                       <Tag color={g.dot_running ? 'green' : 'default'}>{g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       {!g.transports_available && <Tag color="orange">{L(f, 'گواهی DoH/DoT ندارد', 'No DoH/DoT certificate')}</Tag>}
                       {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {new Date(g.cert_not_after * 1000).toLocaleDateString()}</Typography.Text> : null}
@@ -284,12 +387,9 @@ export function Servers() {
                         style={{ width: 220 }} />
                       <Input id={`acme-email-${g.id}`} dir="ltr" placeholder="email (optional)" defaultValue={g.acme_email}
                         style={{ width: 200 }} />
-                      <Button size="small" onClick={() => act.mutate({
-                        id: g.id, action: 'acme-set',
-                        extra: {
-                          acme_domain: (document.getElementById(`acme-domain-${g.id}`) as HTMLInputElement)?.value ?? '',
-                          acme_email: (document.getElementById(`acme-email-${g.id}`) as HTMLInputElement)?.value ?? '',
-                        },
+                      <Button size="small" loading={rowBusy(g.id)} disabled={rowBusy(g.id)} onClick={() => void gatewayAction(g, 'acme-set', {
+                        acme_domain: (document.getElementById(`acme-domain-${g.id}`) as HTMLInputElement)?.value ?? '',
+                        acme_email: (document.getElementById(`acme-email-${g.id}`) as HTMLInputElement)?.value ?? '',
                       })}>{L(f, 'صدور/تمدید گواهی روی نود', 'Issue/renew cert on node')}</Button>
                       {g.acme_status && <Tag>{g.acme_status}</Tag>}
                     </Space>
@@ -302,11 +402,11 @@ export function Servers() {
                           columns={[
                             { title: L(f, 'زمان', 'Time'), dataIndex: 'timestamp', render: (v: string) => new Date(v).toLocaleTimeString() },
                             { title: L(f, 'دامنه', 'Domain'), dataIndex: 'domain' },
-                            { title: 'IP', dataIndex: 'client_ip' },
-                            { title: L(f, 'حساب', 'Account'), dataIndex: 'account_name', render: (v?: string) => v || '—' },
-                            { title: L(f, 'پروتکل', 'Proto'), dataIndex: 'protocol', render: (v?: string) => v || '—' },
+                            { title: 'IP', dataIndex: 'client_ip', responsive: ['md'] },
+                            { title: L(f, 'حساب', 'Account'), dataIndex: 'account_name', responsive: ['md'], render: (v?: string) => v || '—' },
+                            { title: L(f, 'پروتکل', 'Proto'), dataIndex: 'protocol', responsive: ['md'], render: (v?: string) => v || '—' },
                             { title: L(f, 'عمل', 'Action'), dataIndex: 'action', render: (v?: string) => v || '—' },
-                            { title: 'ms', dataIndex: 'latency_ms', render: (v?: number) => v ?? '—' },
+                            { title: 'ms', dataIndex: 'latency_ms', responsive: ['md'], render: (v?: number) => v ?? '—' },
                           ]} />
                       </>
                     )}
@@ -322,8 +422,9 @@ export function Servers() {
                     </Typography.Text>
                     {!n.is_internal && (
                       <Popconfirm title={L(f, 'حذف این نود؟ کاربرانش هم حذف می‌شوند.', 'Delete this node? Its users are deleted too.')}
-                        onConfirm={() => removeNode.mutate(n.id)}>
-                        <Button size="small" danger>{L(f, 'حذف', 'Delete')}</Button>
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => void withBusy(`logical:${n.id}`, () => removeNode.mutateAsync(n.id))}>
+                        <Button size="small" danger loading={rowBusy(`logical:${n.id}`)} disabled={rowBusy(`logical:${n.id}`)}>{L(f, 'حذف', 'Delete')}</Button>
                       </Popconfirm>
                     )}
                   </Space>
@@ -354,16 +455,20 @@ export function Servers() {
               render: (_, g) => (
                 <Space wrap>
                   {!g.is_internal && g.approval_status === 'pending_approval' && <>
-                    <Button size="small" type="primary" onClick={() => act.mutate({ id: g.id, action: 'approve' })}>{L(f, 'تأیید', 'Approve')}</Button>
-                    <Button size="small" danger onClick={() => act.mutate({ id: g.id, action: 'reject' })}>{L(f, 'رد', 'Reject')}</Button>
+                    <Button size="small" type="primary" loading={rowBusy(g.id)} disabled={rowBusy(g.id)} onClick={() => void gatewayAction(g, 'approve')}>{L(f, 'تأیید', 'Approve')}</Button>
+                    <Popconfirm
+                      title={L(f, 'این نود رد شود؟ کانفیگ و سرویس کاربر نهایی تحویل نمی‌شود.', 'Reject this node? No config or end-user service will be delivered.')}
+                      okText={L(f, 'رد کن', 'Reject')} cancelText={L(f, 'انصراف', 'Cancel')}
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void gatewayAction(g, 'reject')}>
+                      <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'رد', 'Reject')}</Button>
+                    </Popconfirm>
                   </>}
                   {!g.is_internal && (
-                    <Button size="small" onClick={() => act.mutate({ id: g.id, action: 'join-code' })}>{L(f, 'کد اتصال', 'Join code')}</Button>
+                    <Button size="small" loading={rowBusy(g.id)} disabled={rowBusy(g.id)} onClick={() => void gatewayAction(g, 'join-code')}>{L(f, 'کد اتصال', 'Join code')}</Button>
                   )}
-                  {!g.is_internal && (
-                    <Button size="small" onClick={() => act.mutate({ id: g.id, action: 'rotate-credential' })}>{L(f, 'چرخش کلید', 'Rotate key')}</Button>
-                  )}
-                  <Button size="small" onClick={() => act.mutate({ id: g.id, action: 'cache-flush' })}>{L(f, 'پاک‌کردن کش', 'Flush cache')}</Button>
+                  {!g.is_internal && rotateAction(g)}
+                  <Button size="small" loading={rowBusy(g.id)} disabled={rowBusy(g.id)} onClick={() => void gatewayAction(g, 'cache-flush')}>{L(f, 'پاک‌کردن کش', 'Flush cache')}</Button>
                   {g.is_internal && g.enabled ? (
                     <Popconfirm
                       title={L(f,
@@ -371,19 +476,21 @@ export function Servers() {
                         `Disable the default node? ${g.active_users ?? 0} active users are on it; its DNS/relay stops, 53/80/443 are freed and the panel stays up.`)}
                       okText={L(f, 'بله، غیرفعال کن', 'Yes, disable')}
                       cancelText={L(f, 'انصراف', 'Cancel')}
-                      onConfirm={() => act.mutate({ id: g.id, action: 'disable', extra: { confirm: true } })}>
-                      <Button size="small" danger>{L(f, 'غیرفعال', 'Disable')}</Button>
+                      onConfirm={() => void gatewayAction(g, 'disable', { confirm: true })}>
+                      <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'غیرفعال', 'Disable')}</Button>
                     </Popconfirm>
                   ) : (
                     <Button size="small" type={g.is_internal ? 'primary' : 'default'}
-                      onClick={() => act.mutate({ id: g.id, action: g.enabled ? 'disable' : 'enable' })}>
+                      loading={rowBusy(g.id)} disabled={rowBusy(g.id)}
+                      onClick={() => void gatewayAction(g, g.enabled ? 'disable' : 'enable')}>
                       {g.enabled ? L(f, 'غیرفعال', 'Disable') : L(f, 'فعال', 'Enable')}
                     </Button>
                   )}
                   {!g.is_internal && (
                     <Popconfirm title={L(f, 'حذف سرور نود و کاربرانش؟', 'Delete node server and its users?')}
-                      onConfirm={() => removeGateway.mutate(g.id)}>
-                      <Button size="small" danger>{L(f, 'حذف', 'Delete')}</Button>
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void withBusy(g.id, () => removeGateway.mutateAsync(g.id))}>
+                      <Button size="small" danger loading={rowBusy(g.id)} disabled={rowBusy(g.id)}>{L(f, 'حذف', 'Delete')}</Button>
                     </Popconfirm>
                   )}
                 </Space>
@@ -417,6 +524,75 @@ export function Servers() {
         <Typography.Paragraph copyable code style={{ marginTop: 12, wordBreak: 'break-all' }}>{joinCode}</Typography.Paragraph>
         <Typography.Text type="secondary">{L(f, 'آدرس پنل برای نصاب نود (فقط همین، بدون مسیر اضافه):', 'Panel address for the node installer (exactly this, no extra path):')}</Typography.Text>
         <Typography.Paragraph copyable code style={{ wordBreak: 'break-all' }}>{window.location.origin}</Typography.Paragraph>
+      </Modal>
+      <Modal open={!!updateFor}
+        title={L(f, `آپدیت نود «${updateFor?.name ?? ''}»`, `Update node “${updateFor?.name ?? ''}”`)}
+        onCancel={() => setUpdateFor(null)} destroyOnHidden
+        footer={[
+          <Popconfirm key="clear"
+            title={L(f, 'دستور آپدیت این نود پاک شود؟ نود دیگر برای آپدیت تلاش نمی‌کند.', 'Clear this node’s update directive? The node will stop trying to update.')}
+            okText={L(f, 'بله، پاک کن', 'Yes, clear')} cancelText={L(f, 'انصراف', 'Cancel')}
+            okButtonProps={{ danger: true }}
+            disabled={!updateFor?.update_version && !updateFor?.update_url && !updateFor?.update_sha256}
+            onConfirm={async () => {
+              if (!updateFor) return
+              const ok = await gatewayAction(updateFor, 'update-directive', { update_version: '', update_url: '', update_sha256: '' })
+              if (ok) setUpdateFor(null)
+            }}>
+            <Button danger
+              disabled={(!updateFor?.update_version && !updateFor?.update_url && !updateFor?.update_sha256) || (updateFor ? rowBusy(updateFor.id) : false)}
+              loading={updateFor ? rowBusy(updateFor.id) : false}>
+              {L(f, 'پاک‌کردن دستور آپدیت', 'Clear directive')}
+            </Button>
+          </Popconfirm>,
+          <Button key="cancel" onClick={() => setUpdateFor(null)}>{L(f, 'انصراف', 'Cancel')}</Button>,
+          <Button key="save" type="primary"
+            loading={updateFor ? rowBusy(updateFor.id) : false}
+            disabled={updateFor ? rowBusy(updateFor.id) : false}
+            onClick={() => updateForm.submit()}>
+            {L(f, 'ثبت دستور آپدیت', 'Set update directive')}
+          </Button>,
+        ]}>
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Typography.Text type="secondary">
+            {L(f,
+              'نود در heartbeat بعدی فایل را از آدرس HTTPS می‌گیرد، SHA-256 آن را چک می‌کند و فقط اگر درست بود نصب می‌کند.',
+              'On its next heartbeat the node downloads the file over HTTPS, verifies its SHA-256, and installs only if it matches.')}
+          </Typography.Text>
+          {updateFor?.update_status && (
+            <Alert type="info" showIcon
+              message={<>{L(f, 'وضعیت آپدیت', 'Update status')}: <span dir="ltr">{updateFor.update_status}</span></>} />
+          )}
+          <Form form={updateForm} layout="vertical"
+            onFinish={async (v: { update_version: string; update_url: string; update_sha256: string }) => {
+              if (!updateFor) return
+              const ok = await gatewayAction(updateFor, 'update-directive', {
+                update_version: v.update_version.trim(),
+                update_url: v.update_url.trim(),
+                update_sha256: v.update_sha256.trim().toLowerCase(),
+              })
+              if (ok) setUpdateFor(null)
+            }}>
+            <Form.Item name="update_version" label={L(f, 'نسخهٔ مقصد', 'Target version')}
+              rules={[{ required: true, whitespace: true, message: L(f, 'نسخه را وارد کنید', 'Enter the version') }]}>
+              <Input dir="ltr" placeholder="1.0.42" />
+            </Form.Item>
+            <Form.Item name="update_url" label={L(f, 'آدرس فایل آپدیت (HTTPS)', 'Update file URL (HTTPS)')}
+              rules={[
+                { required: true, whitespace: true, message: L(f, 'آدرس را وارد کنید', 'Enter the URL') },
+                { pattern: /^https:\/\/\S+$/, message: L(f, 'آدرس باید با https:// شروع شود', 'URL must start with https://') },
+              ]}>
+              <Input dir="ltr" placeholder="https://example.com/rmd-node-1.0.42" />
+            </Form.Item>
+            <Form.Item name="update_sha256" label="SHA-256"
+              rules={[
+                { required: true, whitespace: true, message: L(f, 'SHA-256 را وارد کنید', 'Enter the SHA-256') },
+                { pattern: /^[0-9a-fA-F]{64}$/, message: L(f, 'SHA-256 باید ۶۴ نویسهٔ هگز باشد', 'SHA-256 must be 64 hex characters') },
+              ]}>
+              <Input dir="ltr" placeholder={'a'.repeat(64)} />
+            </Form.Item>
+          </Form>
+        </Space>
       </Modal>
     </Space>
   )
@@ -460,11 +636,23 @@ export function Resellers() {
   const invalidate = () => qc.invalidateQueries({ queryKey: ['resellers'] })
 
   const save = useMutation({
-    mutationFn: (values: Record<string, unknown>) =>
-      edit
-        ? request(`/api/resellers/${edit.id}`, { method: 'PUT', body: JSON.stringify(values) })
-        : post('/api/resellers', values),
-    onSuccess: () => { setEdit(null); setCreateOpen(false); invalidate(); message.success(L(f, 'ذخیره شد', 'Saved')) },
+    mutationFn: (values: Record<string, unknown>) => {
+      // Always send neon_color / traffic_cap_gb / expires_at so an edit
+      // can never silently drop (or keep stale) values; expires_at goes
+      // on the wire as unix seconds (0 = lifetime), not the form string.
+      const payload = {
+        ...values,
+        neon_color: typeof values.neon_color === 'string' ? values.neon_color.trim() : '',
+        traffic_cap_gb: Number(values.traffic_cap_gb ?? 0) || 0,
+        expires_at: values.expires_at
+          ? Math.floor(new Date(values.expires_at as string).getTime() / 1000) || 0
+          : 0,
+      }
+      return edit
+        ? request(`/api/resellers/${edit.id}`, { method: 'PUT', body: JSON.stringify(payload) })
+        : post('/api/resellers', payload)
+    },
+    onSuccess: () => { form.resetFields(); setEdit(null); setCreateOpen(false); invalidate(); message.success(L(f, 'ذخیره شد', 'Saved')) },
     onError: (e: Error) => message.error(e.message),
   })
   const remove = useMutation({
@@ -484,15 +672,32 @@ export function Resellers() {
     onError: (e: Error) => message.error(e.message),
   })
 
+  const resellerFormValues = (r: ResellerRow) => ({
+    username: r.username, name: r.name, brand_name: r.brand_name, enabled: r.enabled,
+    // Never carry a password typed for a previous reseller into this edit.
+    password: '',
+    max_users: r.max_users ?? 0, node_mode: r.node_mode,
+    allowed_node_ids: r.allowed_node_ids ?? [], billing_mode: r.wallet?.billing_mode ?? 'legacy',
+    telegram_user_id: r.telegram_user_id,
+    sub_theme_id: r.sub_theme_id ?? '', sub_locked: !!r.sub_locked,
+    neon_color: r.neon_color ?? '',
+    traffic_cap_gb: r.traffic_cap_bytes ? r.traffic_cap_bytes / 1024 ** 3 : 0,
+    expires_at: unixToLocalInput(r.expires_at),
+  })
   const openEdit = (r: ResellerRow) => {
     setEdit(r)
-    form.setFieldsValue({
-      username: r.username, name: r.name, brand_name: r.brand_name, enabled: r.enabled,
-      max_users: r.max_users ?? 0, node_mode: r.node_mode,
-      allowed_node_ids: r.allowed_node_ids ?? [], billing_mode: r.wallet?.billing_mode ?? 'legacy',
-      telegram_user_id: r.telegram_user_id,
-      sub_theme_id: r.sub_theme_id ?? '', sub_locked: !!r.sub_locked,
-    })
+    form.setFieldsValue(resellerFormValues(r))
+  }
+  // destroyOnHidden unmounts the modal form; re-seed once it has mounted
+  // so the prefill (and the empty password) is what the admin sees.
+  useEffect(() => {
+    if (edit) form.setFieldsValue(resellerFormValues(edit))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [edit])
+  const closeResellerForm = () => {
+    form.resetFields()
+    setEdit(null)
+    setCreateOpen(false)
   }
 
   return (
@@ -510,12 +715,13 @@ export function Resellers() {
           columns={[
             { title: L(f, 'نام کاربری', 'Username'), dataIndex: 'username' },
             { title: L(f, 'برند', 'Brand'), render: (_, r) => r.brand_name || r.name || '—' },
-            { title: L(f, 'حالت سرور', 'Server mode'), render: (_, r) => r.node_mode === 'master' ? L(f, 'نودهای مستر', 'Master nodes') : L(f, 'نود خودش', 'Own nodes') },
-            { title: L(f, 'صورتحساب', 'Billing'), render: (_, r) => r.wallet?.billing_mode ?? 'legacy' },
-            { title: L(f, 'موجودی پنل (تومان)', 'Panel balance (Toman)'), render: (_, r) => r.wallet?.balance_toman ?? '0' },
-            { title: L(f, 'کاربران', 'Users'), dataIndex: 'users' },
+            { title: L(f, 'حالت سرور', 'Server mode'), responsive: ['md'], render: (_, r) => r.node_mode === 'master' ? L(f, 'نودهای مستر', 'Master nodes') : L(f, 'نود خودش', 'Own nodes') },
+            { title: L(f, 'صورتحساب', 'Billing'), responsive: ['md'], render: (_, r) => r.wallet?.billing_mode ?? 'legacy' },
+            { title: L(f, 'موجودی پنل (تومان)', 'Panel balance (Toman)'), responsive: ['md'], render: (_, r) => r.wallet?.balance_toman ?? '0' },
+            { title: L(f, 'کاربران', 'Users'), dataIndex: 'users', responsive: ['md'] },
             {
               title: L(f, 'تم ساب', 'Sub theme'),
+              responsive: ['md'],
               render: (_, r) => themeOptions.find((t) => t.value === (r.sub_theme_id ?? ''))?.label ?? r.sub_theme_id,
             },
             {
@@ -582,7 +788,8 @@ export function Resellers() {
       </Card>
       <Modal open={createOpen || !!edit}
         title={edit ? L(f, 'ویرایش نماینده', 'Edit reseller') : L(f, 'نماینده جدید', 'New reseller')}
-        onCancel={() => { setEdit(null); setCreateOpen(false) }}
+        onCancel={closeResellerForm}
+        destroyOnHidden
         onOk={() => form.submit()} confirmLoading={save.isPending}>
         <Form form={form} layout="vertical" onFinish={(v) => save.mutate(v)}
           initialValues={{ node_mode: 'own', billing_mode: 'payg', enabled: true, max_users: 0 }}>
@@ -591,9 +798,13 @@ export function Resellers() {
           </Form.Item>
           <Form.Item name="password" label={L(f, edit ? 'رمز جدید (خالی = بدون تغییر)' : 'رمز عبور', edit ? 'New password (empty = keep)' : 'Password')}
             rules={edit ? [] : [{ required: true }]}>
-            <Input.Password dir="ltr" />
+            <Input.Password dir="ltr" autoComplete="new-password" />
           </Form.Item>
           <Form.Item name="brand_name" label={L(f, 'نام برند', 'Brand name')}><Input /></Form.Item>
+          <Form.Item name="neon_color" label={L(f, 'رنگ نئونی برند', 'Brand neon color')}
+            rules={[{ pattern: /^(#[0-9a-fA-F]{6})?$/, message: L(f, 'رنگ باید مثل #22d3ee باشد', 'Color must look like #22d3ee') }]}>
+            <Input dir="ltr" placeholder="#22d3ee" />
+          </Form.Item>
           <Form.Item name="node_mode" label={L(f, 'حالت سرور (فقط مدیر)', 'Server mode (admin only)')}>
             <Select options={[
               { value: 'own', label: L(f, 'نود خودش', 'Own nodes') },
@@ -612,6 +823,12 @@ export function Resellers() {
           </Form.Item>
           <Form.Item name="max_users" label={L(f, 'سقف کاربر (۰=نامحدود، غیر PAYG)', 'User cap (0=unlimited, non-PAYG)')}>
             <InputNumber min={0} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item name="traffic_cap_gb" label={L(f, 'سقف ترافیک (گیگ، ۰=نامحدود)', 'Traffic cap (GB, 0=unlimited)')}>
+            <InputNumber min={0} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item name="expires_at" label={L(f, 'انقضای نماینده (خالی=نامحدود)', 'Reseller expiry (empty=lifetime)')}>
+            <Input type="datetime-local" dir="ltr" />
           </Form.Item>
           <Form.Item name="sub_theme_id" label={L(f, 'تم صفحهٔ اشتراک کاربران نماینده', 'Subscription theme for this reseller')}>
             <Select options={themeOptions} />

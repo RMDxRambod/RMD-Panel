@@ -77,6 +77,15 @@ func webhookView(wh database.PublicWebhook) map[string]any {
 }
 
 func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts []string) {
+	// Exact arity: webhooks, webhooks/deliveries, webhooks/<id>,
+	// webhooks/<id>/rotate-secret|test|deliveries. Anything else is
+	// a 404 before any mutation (a garbage segment must not delete).
+	if len(parts) > 3 ||
+		(len(parts) == 3 && parts[1] == "deliveries") ||
+		(len(parts) == 3 && parts[2] != "rotate-secret" && parts[2] != "test" && parts[2] != "deliveries") {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
 	now := time.Now().Unix()
 	if len(parts) == 1 {
 		switch r.Method {
@@ -155,14 +164,14 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 		return
 	}
 	id := parts[1]
-	if len(parts) > 2 && parts[2] == "rotate-secret" {
+	if len(parts) == 3 && parts[2] == "rotate-secret" {
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
 			return
 		}
 		secret := publicapi.GenerateSecret()
 		var found *database.PublicWebhook
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 			for i := range st.Webhooks {
 				if st.Webhooks[i].ID == id {
 					st.Webhooks[i].Secret = secret
@@ -173,6 +182,11 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 			}
 			return nil
 		})
+		if err != nil {
+			// The new secret was not stored; it is not shown.
+			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		if found == nil {
 			pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
 			return
@@ -183,7 +197,7 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 			"note": "shown once; store it now"})
 		return
 	}
-	if len(parts) > 2 && parts[2] == "test" {
+	if len(parts) == 3 && parts[2] == "test" {
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
 			return
@@ -201,7 +215,7 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 		pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
 		return
 	}
-	if len(parts) > 2 && parts[2] == "deliveries" {
+	if len(parts) == 3 && parts[2] == "deliveries" {
 		st := ws.db.LoadPublicAPIState()
 		items := []database.PublicWebhookDelivery{}
 		for i := len(st.Deliveries) - 1; i >= 0; i-- {
@@ -255,7 +269,7 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 			}
 		}
 		var found *database.PublicWebhook
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 			for i := range st.Webhooks {
 				if st.Webhooks[i].ID != id {
 					continue
@@ -281,6 +295,10 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 			}
 			return nil
 		})
+		if err != nil {
+			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		if found == nil {
 			pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
 			return
@@ -288,7 +306,7 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 		pubOK(w, http.StatusOK, webhookView(*found))
 	case http.MethodDelete:
 		var found bool
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 			out := st.Webhooks[:0]
 			for _, wh := range st.Webhooks {
 				if wh.ID == id {
@@ -300,6 +318,10 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, parts [
 			st.Webhooks = out
 			return nil
 		})
+		if err != nil {
+			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		if !found {
 			pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
 			return

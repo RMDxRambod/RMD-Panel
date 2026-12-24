@@ -1,5 +1,7 @@
 package database
 
+import "errors"
+
 // Public API state (1.0.36): scoped API keys, outbound webhooks,
 // their delivery log and idempotency records for money operations.
 // One sealed settings record ("public_api") so webhook secrets sit
@@ -83,9 +85,12 @@ func (db *DB) LoadPublicAPIState() PublicAPIState {
 
 // MutatePublicAPIState runs fn against the state under the store
 // lock and persists it once. fn returning an error aborts the save.
+// A nil DB is an error, never a fake success: callers hand out
+// one-time secrets (API keys, webhook secrets) on the strength of
+// this save, so "no database" must not read as "stored".
 func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 	if db == nil {
-		return nil
+		return errors.New("database unavailable")
 	}
 	db.publicAPIMu.Lock()
 	defer db.publicAPIMu.Unlock()

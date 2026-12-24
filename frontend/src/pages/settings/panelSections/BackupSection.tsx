@@ -1,6 +1,6 @@
 import { App, Button, Card, Collapse, Input, InputNumber, Space, Switch, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, getToken, post, request } from '../../../api/client'
 import { errText } from '../../../lib/panel'
@@ -10,7 +10,7 @@ export default function BackupSection() {
   const { i18n } = useTranslation()
   const fa = i18n.language === 'fa'
   const L = (en: string, faText: string) => (fa ? faText : en)
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   const qc = useQueryClient()
 
   const backupBot = useQuery({
@@ -67,13 +67,44 @@ export default function BackupSection() {
     a.click()
     URL.revokeObjectURL(a.href)
   }
-  const restoreBackup = async (file: File) => {
-    const archive = JSON.parse(await file.text())
-    const res = await post<{ note: string }>('/api/settings/backup/restore', {
-      passphrase: restorePass,
-      archive,
+  const restoreFileInput = useRef<HTMLInputElement>(null)
+  const clearRestoreInputs = () => {
+    setRestorePass('')
+    if (restoreFileInput.current) restoreFileInput.current.value = ''
+  }
+  const restore = useMutation({
+    mutationFn: async ({ file, passphrase }: { file: File; passphrase: string }) => {
+      const archive = JSON.parse(await file.text())
+      return post<{ note: string }>('/api/settings/backup/restore', { passphrase, archive })
+    },
+    onSuccess: (res) => void message.success(res.note),
+    onError: (e) => void message.error(errText(e, 'Failed')),
+    // Whatever the outcome, the chosen file and passphrase do not linger.
+    onSettled: clearRestoreInputs,
+  })
+  // Restoring overwrites the panel's data, so picking a file only
+  // stashes it and asks first — nothing is sent until the admin
+  // confirms, naming the exact file.
+  const confirmRestore = (file: File) => {
+    const passphrase = restorePass
+    modal.confirm({
+      title: L('Restore this backup?', 'این بکاپ بازیابی شود؟'),
+      content: L(
+        `“${file.name}” will overwrite the current panel data (users, resellers, settings). This cannot be undone.`,
+        `فایل «${file.name}» روی داده‌های فعلی پنل (کاربران، نماینده‌ها، تنظیمات) نوشته می‌شود و برگشت‌پذیر نیست.`,
+      ),
+      okText: L('Yes, restore and overwrite', 'بله، بازیابی و جایگزین کن'),
+      okButtonProps: { danger: true },
+      cancelText: L('Cancel', 'انصراف'),
+      onOk: async () => {
+        try {
+          await restore.mutateAsync({ file, passphrase })
+        } catch {
+          // Error already toasted by the mutation; close the confirm.
+        }
+      },
+      onCancel: clearRestoreInputs,
     })
-    void message.success(res.note)
   }
 
   const field = (label: string, node: React.ReactNode) => (
@@ -96,17 +127,22 @@ export default function BackupSection() {
           )}
           {field(
             L('Restore passphrase', 'رمز بازیابی'),
-            <Input.Password value={restorePass} onChange={(e) => setRestorePass(e.target.value)} />,
+            <Input.Password value={restorePass} disabled={restore.isPending} onChange={(e) => setRestorePass(e.target.value)} />,
           )}
           {field(
             L('Restore from file', 'بازیابی از فایل'),
             <input
+              ref={restoreFileInput}
               type="file"
               accept=".enc,.json"
+              disabled={restore.isPending}
               style={{ maxWidth: '100%' }}
               onChange={(e) => {
                 const f = e.target.files?.[0]
-                if (f) void restoreBackup(f).catch((err) => message.error(errText(err, 'Failed')))
+                // Clear now so cancelling still lets the same file be
+                // picked again; the stashed File object is what restores.
+                e.target.value = ''
+                if (f) confirmRestore(f)
               }}
             />,
           )}

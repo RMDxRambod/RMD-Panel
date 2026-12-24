@@ -58,6 +58,10 @@ func (ws *WebServer) nodeView(n database.LogicalNode, gw *database.Gateway, now 
 }
 
 func (ws *WebServer) pubNodes(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) > 2 {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")
 		return
@@ -109,6 +113,11 @@ func (ws *WebServer) pubNodes(w http.ResponseWriter, r *http.Request, parts []st
 // --- resellers ---------------------------------------------------------------
 
 func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
+	// Exact arity: resellers, resellers/<id>, resellers/<id>/wallet.
+	if len(parts) > 3 || (len(parts) == 3 && parts[2] != "wallet") {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
 	now := time.Now().Unix()
 	if len(parts) == 1 {
 		switch r.Method {
@@ -132,7 +141,11 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 			}
 			reseller, err := ws.createReseller(in, now)
 			if err != nil {
-				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				if isInternalOp(err) {
+					pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+				} else {
+					pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				}
 				return
 			}
 			pubOK(w, http.StatusCreated, ws.viewReseller(reseller, now))
@@ -142,22 +155,18 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 		return
 	}
 	reseller, err := ws.db.GetReseller(parts[1])
-	if err != nil {
+	if err != nil || reseller == nil {
 		// Username is a friendly alias for bots that store it.
-		if byName, err2 := ws.db.GetResellerByUsername(parts[1]); err2 == nil {
+		if byName, err2 := ws.db.GetResellerByUsername(parts[1]); err2 == nil && byName != nil {
 			reseller, err = byName, nil
 		}
 	}
-	if err != nil {
+	if err != nil || reseller == nil {
 		pubErr(w, http.StatusNotFound, "not_found", "reseller not found")
 		return
 	}
-	if len(parts) > 2 && parts[2] == "wallet" {
+	if len(parts) == 3 {
 		ws.pubResellerWallet(w, r, ident, reseller, now)
-		return
-	}
-	if len(parts) > 2 {
-		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
 		return
 	}
 	switch r.Method {
@@ -180,10 +189,18 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 			present[k] = true
 		}
 		if err := ws.updateReseller(reseller, in, now, present); err != nil {
-			pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			if isInternalOp(err) {
+				pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+			} else {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			}
 			return
 		}
-		fresh, _ := ws.db.GetReseller(reseller.ID)
+		fresh, err := ws.db.GetReseller(reseller.ID)
+		if err != nil || fresh == nil {
+			pubErr(w, http.StatusInternalServerError, "internal", "reseller reload failed")
+			return
+		}
 		pubOK(w, http.StatusOK, ws.viewReseller(fresh, now))
 	default:
 		methodNotAllowed(w, "GET, HEAD, PUT, PATCH")
@@ -196,6 +213,10 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		wallet, active := ws.resellerWalletState(reseller, now, true)
+		if wallet == nil {
+			pubErr(w, http.StatusInternalServerError, "internal", "wallet unavailable")
+			return
+		}
 		txs, _ := ws.db.ListResellerWalletTx(reseller.ID)
 		pubOK(w, http.StatusOK, map[string]any{
 			"wallet":         walletView(wallet, ws.loadPaygSettings()),
@@ -229,6 +250,10 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 				pubErr(w, http.StatusBadRequest, "wallet_error", err.Error())
 				return
 			}
+			if wallet == nil {
+				pubErr(w, http.StatusInternalServerError, "internal", "wallet unavailable")
+				return
+			}
 			if done && in.Action != "debit" {
 				ws.emitPublicEvent("wallet.charged", map[string]any{
 					"kind": "reseller_panel", "reseller_id": reseller.ID,
@@ -248,7 +273,12 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 
 func (ws *WebServer) pubWallet(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
 	// /wallet/{telegram_user_id} GET, /wallet/{id}/adjust POST,
-	// /wallet/adjust POST {user_id,delta}.
+	// /wallet/adjust POST {user_id,delta}. Exact arity: any extra
+	// segment is a 404 before any wallet mutation.
+	if len(parts) > 3 || (len(parts) == 3 && parts[2] != "adjust") {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
 	if len(parts) >= 2 && parts[1] == "adjust" && r.Method == http.MethodPost {
 		ws.pubWalletAdjust(w, r, ident, 0)
 		return
@@ -262,7 +292,7 @@ func (ws *WebServer) pubWallet(w http.ResponseWriter, r *http.Request, ident *pu
 		pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id must be a number")
 		return
 	}
-	if len(parts) > 2 && parts[2] == "adjust" {
+	if len(parts) == 3 {
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
 			return
@@ -371,6 +401,10 @@ func orderView(o *salesBotOrder) map[string]any {
 }
 
 func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) > 2 {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")
 		return
@@ -405,6 +439,10 @@ func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, parts []s
 }
 
 func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) > 3 || (len(parts) == 3 && parts[2] != "reply" && parts[2] != "close") {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
 	if len(parts) == 1 {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
@@ -452,7 +490,7 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []
 		return
 	}
 	id := parts[1]
-	if len(parts) > 2 && (parts[2] == "reply" || parts[2] == "close") {
+	if len(parts) == 3 {
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
 			return
@@ -515,6 +553,10 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, parts []
 }
 
 func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) > 2 {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")
 		return
@@ -554,6 +596,11 @@ func apiKeyView(k database.PublicAPIKey) map[string]any {
 }
 
 func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []string) {
+	// Exact arity: api-keys, api-keys/<id>, api-keys/<id>/revoke|rotate.
+	if len(parts) > 3 || (len(parts) == 3 && parts[2] != "revoke" && parts[2] != "rotate") {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
 	now := time.Now().Unix()
 	if len(parts) == 1 {
 		switch r.Method {
@@ -605,13 +652,11 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 		return
 	}
 	id := parts[1]
-	if len(parts) > 2 && parts[2] == "revoke" {
-		if r.Method != http.MethodPost {
-			methodNotAllowed(w, "POST")
-			return
-		}
+	// revokeKey reports (found, saveErr) separately: a failed save
+	// is a 500, never a revoked:true the store does not back.
+	revokeKey := func() (bool, error) {
 		var found bool
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 			for i := range st.Keys {
 				if st.Keys[i].ID == id && st.Keys[i].RevokedAt == 0 {
 					st.Keys[i].RevokedAt = now
@@ -620,6 +665,18 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 			}
 			return nil
 		})
+		return found, err
+	}
+	if len(parts) == 3 && parts[2] == "revoke" {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		found, err := revokeKey()
+		if err != nil {
+			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		if !found {
 			pubErr(w, http.StatusNotFound, "not_found", "api key not found")
 			return
@@ -627,7 +684,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 		pubOK(w, http.StatusOK, map[string]any{"revoked": true, "id": id})
 		return
 	}
-	if len(parts) > 2 && parts[2] == "rotate" {
+	if len(parts) == 3 && parts[2] == "rotate" {
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
 			return
@@ -645,7 +702,12 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 			}
 			return nil
 		})
-		if err != nil || found == nil {
+		if err != nil {
+			// The new secret was not stored; it is not shown.
+			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		if found == nil {
 			pubErr(w, http.StatusNotFound, "not_found", "api key not found")
 			return
 		}
@@ -706,22 +768,21 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, parts []
 			pubErr(w, http.StatusBadRequest, "invalid_request", "invalid scopes")
 			return
 		}
-		if err != nil || found == nil {
+		if err != nil {
+			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		if found == nil {
 			pubErr(w, http.StatusNotFound, "not_found", "api key not found")
 			return
 		}
 		pubOK(w, http.StatusOK, apiKeyView(*found))
 	case http.MethodDelete:
-		var found bool
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
-			for i := range st.Keys {
-				if st.Keys[i].ID == id && st.Keys[i].RevokedAt == 0 {
-					st.Keys[i].RevokedAt = now
-					found = true
-				}
-			}
-			return nil
-		})
+		found, err := revokeKey()
+		if err != nil {
+			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		if !found {
 			pubErr(w, http.StatusNotFound, "not_found", "api key not found")
 			return

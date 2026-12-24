@@ -791,6 +791,7 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	mux.HandleFunc("/api/clients/", ws.requireAuth(ws.handleClientAction))
 	mux.HandleFunc("/api/policies", ws.requireAuth(ws.handlePolicies))
 	mux.HandleFunc("/api/cache/flush", ws.requireAuth(ws.handleFlushCache))
+	mux.HandleFunc("/api/server/restart", ws.requireAuth(ws.handleServerRestart))
 	mux.HandleFunc("/api/settings", ws.requireAuth(ws.handleSettings))
 	mux.HandleFunc("/api/settings/doh-url", ws.requireAuth(ws.handlePublicDoHURL))
 	mux.HandleFunc("/api/settings/regenerate-api-key", ws.requireAuth(ws.handleRegenerateAPIKey))
@@ -871,6 +872,18 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 // some tens of thousands of domains.
 const maxRequestBody = 1 << 20
 
+// Route-aware body caps for the two admin routes whose legitimate
+// payloads exceed 1 MiB. The middleware and the handlers share
+// these constants so the outer wrap can never silently kill a
+// payload the handler was written to accept: the sales panel
+// carries shop images/banners as data URLs (save_shop) and whole
+// bot backups (backup_restore); theme import carries a CSS/HTML
+// file. Every other route stays at maxRequestBody.
+const (
+	maxSalesPanelBody = 16 << 20
+	maxThemesBody     = 2 << 20
+)
+
 // withSecurityHeaders is the outer middleware every response passes through,
 // public and admin alike. It used to wrap the single root mux; since v2.1 it
 // wraps both layers (the public router and the admin namespace) so a response
@@ -930,10 +943,18 @@ func (ws *WebServer) withSecurityHeaders(next http.Handler) http.Handler {
 		// The backup-restore route carries its own 32 MiB cap in the
 		// handler; wrapping it in the 1 MiB default first made every
 		// archive over 1 MiB (a panel with a logo or a few hundred
-		// subscribers) unrestorable.
-		if strings.HasSuffix(cleanRequestPath(r.URL.Path), "/api/settings/backup/restore") {
+		// subscribers) unrestorable. The sales-panel and themes
+		// routes have the same shape (image-bearing shop saves, bot
+		// backup restore, theme import): exact-suffix exemptions
+		// with caps aligned to their handlers, nothing else widened.
+		switch path := cleanRequestPath(r.URL.Path); {
+		case strings.HasSuffix(path, "/api/settings/backup/restore"):
 			r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
-		} else {
+		case strings.HasSuffix(path, "/api/sales-panel"):
+			r.Body = http.MaxBytesReader(w, r.Body, maxSalesPanelBody)
+		case strings.HasSuffix(path, "/api/settings/themes"):
+			r.Body = http.MaxBytesReader(w, r.Body, maxThemesBody)
+		default:
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 		}
 
@@ -1750,6 +1771,7 @@ func (ws *WebServer) handleConfigRules(w http.ResponseWriter, r *http.Request) {
 	if ws.cache != nil {
 		ws.cache.Flush()
 	}
+	ws.bumpAllGatewayConfigs(time.Now().Unix())
 
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
@@ -2010,6 +2032,7 @@ func (ws *WebServer) handleClientsDelete(w http.ResponseWriter, r *http.Request)
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Client ID required")
 		return
 	}
+	ws.bumpClientGateway(req.ID)
 	if err := ws.clients.DeleteClient(req.ID); err != nil {
 		httpx.WriteClientError(w, err)
 		return
@@ -2035,6 +2058,7 @@ func (ws *WebServer) handleClientsAddIP(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteClientError(w, err)
 		return
 	}
+	ws.bumpClientGateway(req.ID)
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
@@ -2056,6 +2080,7 @@ func (ws *WebServer) handleClientsRemoveIP(w http.ResponseWriter, r *http.Reques
 		httpx.WriteClientError(w, err)
 		return
 	}
+	ws.bumpClientGateway(req.ID)
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
@@ -2089,6 +2114,7 @@ func (ws *WebServer) handleClientsRenew(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteClientError(w, err)
 			return
 		}
+		ws.bumpClientGateway(req.ID)
 		_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 		return
 	}
@@ -2096,6 +2122,7 @@ func (ws *WebServer) handleClientsRenew(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteClientError(w, err)
 		return
 	}
+	ws.bumpClientGateway(req.ID)
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
@@ -2117,6 +2144,7 @@ func (ws *WebServer) handleClientsToggle(w http.ResponseWriter, r *http.Request)
 		httpx.WriteClientError(w, err)
 		return
 	}
+	ws.bumpClientGateway(req.ID)
 	_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 }
 
@@ -2137,6 +2165,7 @@ func (ws *WebServer) handleAccessMode(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save access mode")
 		return
 	}
+	ws.bumpAllGatewayConfigs(time.Now().Unix())
 	_ = json.NewEncoder(w).Encode(map[string]bool{"allow_all": req.AllowAll})
 }
 
@@ -2161,6 +2190,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteClientError(w, err)
 			return
 		}
+		ws.bumpClientGateway(clientID)
 		_ = json.NewEncoder(w).Encode(map[string]string{"uuid": newUUID})
 		return
 	}
@@ -2178,6 +2208,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteClientError(w, err)
 			return
 		}
+		ws.bumpClientGateway(clientID)
 		_ = json.NewEncoder(w).Encode(map[string]string{"register_secret": newSecret})
 		return
 	}
@@ -2191,6 +2222,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			httpx.WriteClientError(w, err)
 			return
 		}
+		ws.bumpClientGateway(clientID)
 		_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
 		return
 	}
@@ -2229,6 +2261,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 		_ = json.NewEncoder(w).Encode(ws.clientViewFor(r, ws.clients.ViewClient(updated)))
 
 	case http.MethodDelete:
+		ws.bumpClientGateway(id)
 		if err := ws.clients.DeleteClient(id); err != nil {
 			httpx.WriteClientError(w, err)
 			return
@@ -2277,6 +2310,10 @@ func (ws *WebServer) handlePolicies(w http.ResponseWriter, r *http.Request) {
 		if ws.matcher != nil {
 			ws.matcher.SetRuleEnabled(p.Key, p.Enabled)
 		}
+		if ws.cache != nil {
+			ws.cache.Flush()
+		}
+		ws.bumpAllGatewayConfigs(time.Now().Unix())
 		_ = json.NewEncoder(w).Encode(p)
 
 	default:
@@ -2301,6 +2338,61 @@ func (ws *WebServer) handleFlushCache(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]bool{"flushed": true})
+}
+
+// handleServerRestart is the dashboard runtime reset: it rebuilds the
+// in-memory client/policy state from the database and flushes the DNS
+// cache, and bumps every external gateway so nodes re-pull fresh
+// config. It deliberately does not restart the process or listeners.
+func (ws *WebServer) handleServerRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httpx.WriteMethodNotAllowed(w, "POST")
+		return
+	}
+	if ws.clients != nil {
+		ws.clients.Reload()
+	}
+	ws.reloadPoliciesIntoMatcher()
+	if ws.cache != nil {
+		ws.cache.Flush()
+	}
+	ws.bumpAllGatewayConfigs(time.Now().Unix())
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]bool{"restarted": true, "success": true})
+}
+
+// reloadPoliciesIntoMatcher reapplies persisted policies/custom rules
+// to the live matcher (used after restore and runtime reset).
+func (ws *WebServer) reloadPoliciesIntoMatcher() {
+	if ws.matcher == nil || ws.db == nil {
+		return
+	}
+	if policies, err := ws.db.ListPolicies(); err == nil {
+		for _, pol := range policies {
+			if pol.Category == "preset" {
+				ws.matcher.SetRuleEnabled(pol.Name, pol.Enabled)
+			} else {
+				ws.matcher.SetRuleEnabled(pol.Key, pol.Enabled)
+			}
+		}
+	}
+	rules := ws.loadRulesConfig()
+	records := map[string]string{}
+	if m, ok := rules["custom_records"].(map[string]string); ok {
+		records = m
+	}
+	ws.matcher.SetCustomRules(toStringSlice(rules["custom_proxied"]), toStringSlice(rules["custom_blocked"]), toStringSlice(rules["custom_direct"]), records)
+}
+
+// bumpClientGateway bumps the gateway owning a client (looked up
+// before a destructive change when the row is about to disappear).
+func (ws *WebServer) bumpClientGateway(clientID string) {
+	if ws.clients == nil {
+		return
+	}
+	if c, err := ws.clients.GetClient(clientID); err == nil && c != nil {
+		ws.bumpNodeGateway(c.NodeID)
+	}
 }
 
 // handleSettings reads and updates the two server settings the dashboard is

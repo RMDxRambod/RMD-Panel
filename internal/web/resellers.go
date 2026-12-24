@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -57,7 +58,7 @@ func (ws *WebServer) resellerFromRequest(r *http.Request) (*database.Reseller, b
 	}
 	resellerID := strings.TrimPrefix(id.Username, "reseller:")
 	reseller, err := ws.db.GetReseller(resellerID)
-	if err != nil || !reseller.Enabled {
+	if err != nil || reseller == nil || !reseller.Enabled {
 		return nil, false
 	}
 	return reseller, true
@@ -96,6 +97,11 @@ type resellerView struct {
 }
 
 func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView {
+	if r == nil {
+		return resellerView{Reseller: database.Reseller{
+			AllowedPlans: []string{"gaming"}, AllowedNodeIDs: []string{},
+		}}
+	}
 	v := resellerView{Reseller: *r, HasBotToken: r.BotToken != ""}
 	v.PasswordHash, v.BotToken, v.BotWebhookSecret = "", "", ""
 	v.BotGatewaysJSON, v.BotPlansJSON = "", ""
@@ -121,6 +127,9 @@ func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView 
 }
 
 func walletView(w *database.ResellerWallet, prices paygSettings) map[string]any {
+	if w == nil {
+		w = &database.ResellerWallet{}
+	}
 	return map[string]any{
 		"reseller_id": w.ResellerID, "billing_mode": w.BillingMode,
 		"balance_micro": w.BalanceMicro, "balance_toman": fmtMicro(w.BalanceMicro),
@@ -225,7 +234,7 @@ func (ws *WebServer) handleAdminResellers(w http.ResponseWriter, r *http.Request
 		}
 		reseller, err := ws.createReseller(in, now)
 		if err != nil {
-			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			writeOpError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, ws.viewReseller(reseller, now))
@@ -251,7 +260,7 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 	}
 	hash, err := crypto.HashPassword(password)
 	if err != nil {
-		return nil, err
+		return nil, internalOpErr(err)
 	}
 	nodeMode := in.NodeMode
 	if nodeMode == "" {
@@ -259,6 +268,19 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 	}
 	if nodeMode != database.NodeModeMaster && nodeMode != database.NodeModeOwn {
 		return nil, fmt.Errorf("حالت سرور نامعتبر است")
+	}
+	// Validate the assigned theme before anything is saved, exactly
+	// like updateReseller — a create must not persist a theme id
+	// that does not exist.
+	themeID := ""
+	if in.SubThemeID != nil {
+		themeID = strings.TrimSpace(*in.SubThemeID)
+		if themeID != "" && !ws.themeExists(themeID) {
+			return nil, fmt.Errorf("تم پیدا نشد")
+		}
+	}
+	if in.MaxUsers < 0 || in.ExpiresAt < 0 || in.TrafficCapGB < 0 {
+		return nil, fmt.Errorf("سقف نماینده نامعتبر است")
 	}
 	enabled := true
 	if in.Enabled != nil {
@@ -268,30 +290,6 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 	if len(plans) == 0 {
 		plans = []string{"gaming"}
 	}
-	reseller := &database.Reseller{
-		ID: sbRandomHex(16), Username: username, PasswordHash: hash,
-		Name: strings.TrimSpace(in.Name), BrandName: strings.TrimSpace(in.BrandName),
-		NeonColor: strings.TrimSpace(in.NeonColor), Enabled: enabled,
-		MaxUsers: in.MaxUsers, ExpiresAt: in.ExpiresAt, AllowedPlans: plans,
-		NodeMode: nodeMode, AllowedNodeIDs: in.AllowedNodeIDs,
-		TelegramUserID: strings.TrimSpace(in.TelegramUserID),
-		SubThemeMode:   "dark", CreatedAt: now, UpdatedAt: now,
-		SubThemeID: func() string {
-			if in.SubThemeID != nil {
-				return strings.TrimSpace(*in.SubThemeID)
-			}
-			return ""
-		}(),
-	}
-	if in.TrafficCapGB > 0 {
-		reseller.TrafficCapBytes = int64(in.TrafficCapGB * 1024 * 1024 * 1024)
-	}
-	if reseller.MaxUsers < 0 || reseller.ExpiresAt < 0 {
-		return nil, fmt.Errorf("سقف نماینده نامعتبر است")
-	}
-	if err := ws.db.SaveReseller(*reseller); err != nil {
-		return nil, err
-	}
 	mode := in.BillingMode
 	switch mode {
 	case database.BillingPayg, database.BillingTrial, database.BillingLegacy:
@@ -299,25 +297,58 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 		mode = database.BillingLegacy
 	}
 	var trialEnds int64
+	maxUsers, expiresAt := in.MaxUsers, in.ExpiresAt
 	if mode == database.BillingTrial {
 		days := in.TrialDays
 		if days <= 0 {
 			days = 1
 		}
 		trialEnds = now + int64(days)*86400
-		if reseller.MaxUsers == 0 {
-			reseller.MaxUsers = 5
-			reseller.ExpiresAt = trialEnds
-			_ = ws.db.SaveReseller(*reseller)
+		if maxUsers == 0 {
+			maxUsers = 5
+			expiresAt = trialEnds
 		}
 	}
+	reseller := &database.Reseller{
+		ID: sbRandomHex(16), Username: username, PasswordHash: hash,
+		Name: strings.TrimSpace(in.Name), BrandName: strings.TrimSpace(in.BrandName),
+		NeonColor: strings.TrimSpace(in.NeonColor), Enabled: enabled,
+		MaxUsers: maxUsers, ExpiresAt: expiresAt, AllowedPlans: plans,
+		NodeMode: nodeMode, AllowedNodeIDs: in.AllowedNodeIDs,
+		TelegramUserID: strings.TrimSpace(in.TelegramUserID),
+		SubThemeMode:   "dark", CreatedAt: now, UpdatedAt: now,
+		SubThemeID: themeID,
+		SubLocked:  in.SubLocked != nil && *in.SubLocked,
+	}
+	if in.TrafficCapGB > 0 {
+		reseller.TrafficCapBytes = int64(in.TrafficCapGB * 1024 * 1024 * 1024)
+	}
+	if err := ws.db.SaveReseller(*reseller); err != nil {
+		return nil, internalOpErr(err)
+	}
+	// From here a failure must not leave an orphan reseller (with
+	// or without a wallet) behind a reported error.
+	compensate := func(err error) (*database.Reseller, error) {
+		_ = ws.db.DeleteResellerWallet(reseller.ID)
+		if derr := ws.db.DeleteReseller(reseller.ID); derr != nil {
+			return nil, internalOpErr(fmt.Errorf("%v (compensating delete also failed: %v)", err, derr))
+		}
+		return nil, internalOpErr(err)
+	}
 	if _, err := ws.ensureResellerWallet(reseller.ID, mode, now, trialEnds); err != nil {
-		return nil, err
+		return compensate(err)
 	}
 	if mode == database.BillingTrial {
-		if w, err := ws.db.GetResellerWallet(reseller.ID); err == nil {
-			w.BillingMode, w.TrialEndsAt, w.LastBilledAt, w.Suspended = mode, trialEnds, now, false
-			_ = ws.db.SaveResellerWallet(*w)
+		w, err := ws.db.GetResellerWallet(reseller.ID)
+		if err != nil || w == nil {
+			if err == nil {
+				err = fmt.Errorf("wallet not found")
+			}
+			return compensate(err)
+		}
+		w.BillingMode, w.TrialEndsAt, w.LastBilledAt, w.Suspended = mode, trialEnds, now, false
+		if err := ws.db.SaveResellerWallet(*w); err != nil {
+			return compensate(err)
 		}
 	}
 	ws.emitPublicEvent("reseller.created", map[string]any{
@@ -329,21 +360,26 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/resellers/"), "/")
 	parts := strings.Split(rest, "/")
+	// Exact arity before anything mutates: <id>, <id>/wallet and
+	// <id>/clients only — /wallet/extra or /clients/extra is a 404,
+	// never a wallet charge or a client create.
+	if len(parts) > 2 || (len(parts) == 2 && parts[1] != "wallet" && parts[1] != "clients") {
+		httpx.WriteJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
 	id := parts[0]
 	reseller, err := ws.db.GetReseller(id)
-	if err != nil {
+	if err != nil || reseller == nil {
 		httpx.WriteJSONError(w, http.StatusNotFound, "نماینده پیدا نشد")
 		return
 	}
 	now := time.Now().Unix()
-	if len(parts) > 1 {
+	if len(parts) == 2 {
 		switch parts[1] {
 		case "wallet":
 			ws.handleAdminResellerWallet(w, r, reseller, now)
 		case "clients":
 			ws.handleAdminResellerClients(w, r, reseller, now)
-		default:
-			httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 		}
 		return
 	}
@@ -351,53 +387,38 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 	case http.MethodGet, http.MethodHead:
 		writeJSON(w, http.StatusOK, ws.viewReseller(reseller, now))
 	case http.MethodPut, http.MethodPost:
-		var in resellerInput
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		// Parse a present-map exactly like the public API: a field
+		// the panel form omits keeps its stored value (neon_color,
+		// expires_at, traffic_cap_gb were silently zeroed by the
+		// old full-form semantics); an explicit zero/empty clears.
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
-		if err := ws.updateReseller(reseller, in, now, nil); err != nil {
-			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		var in resellerInput
+		if err := json.Unmarshal(body, &in); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		present := map[string]bool{}
+		for k := range raw {
+			present[k] = true
+		}
+		if err := ws.updateReseller(reseller, in, now, present); err != nil {
+			writeOpError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, ws.viewReseller(reseller, now))
 	case http.MethodDelete:
-		// Delete the tenant, its wallet/ledger/billing and its users;
-		// gateways it owned go too. Data of other tenants is untouched.
-		clients, _ := ws.db.ListClientsRaw()
-		for _, c := range clients {
-			if c.OwnerResellerID == reseller.ID {
-				ws.endResellerUserBilling(c.ID, now)
-				_ = ws.db.DeleteClient(c.ID)
-				_ = ws.db.DeleteResellerUserBilling(c.ID)
-			}
-		}
-		gateways, _ := ws.db.ListGateways()
-		for _, g := range gateways {
-			if g.OwnerResellerID == reseller.ID {
-				nodes, _ := ws.db.ListLogicalNodes(g.ID)
-				for _, n := range nodes {
-					_ = ws.db.DeleteLogicalNode(n.ID)
-				}
-				codes, _ := ws.db.ListJoinCodes(g.ID)
-				for _, code := range codes {
-					_ = ws.db.DeleteJoinCode(code.ID)
-				}
-				_ = ws.db.DeleteGateway(g.ID)
-			}
-		}
-		txs, _ := ws.db.ListResellerWalletTx(reseller.ID)
-		for _, tx := range txs {
-			_ = ws.db.DeleteResellerWalletTx(tx.ID)
-		}
-		_ = ws.db.DeleteResellerWallet(reseller.ID)
-		_ = ws.db.DeleteReseller(reseller.ID)
-		if ws.sessions != nil {
-			ws.sessions.DeleteForUser("reseller:" + reseller.ID)
-		}
-		ws.bumpAllGatewayConfigs(now)
-		if ws.clients != nil {
-			ws.clients.Reload()
+		if err := ws.deleteResellerCascade(reseller, now); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	default:
@@ -405,12 +426,115 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 	}
 }
 
-// updateReseller applies an admin reseller edit. present==nil is
-// the panel's full-form PUT (historical semantics); a present-set
-// (public API PATCH/PUT) applies only the fields actually sent, so
-// a bot toggling "enabled" cannot wipe name/caps by omission.
+// deleteResellerCascade deletes the tenant, its wallet/ledger/
+// billing, its users and the gateways it owned (with their nodes,
+// join codes and any clients on those nodes). Data of other
+// tenants is untouched. Lists are gathered before the first
+// delete; deletions are best-effort and the first failure is
+// returned, so deleted:true is only ever reported after the full
+// cascade succeeded.
+func (ws *WebServer) deleteResellerCascade(reseller *database.Reseller, now int64) error {
+	clients, err := ws.db.ListClientsRaw()
+	if err != nil {
+		return err
+	}
+	gateways, err := ws.db.ListGateways()
+	if err != nil {
+		return err
+	}
+	txs, err := ws.db.ListResellerWalletTx(reseller.ID)
+	if err != nil {
+		return err
+	}
+	type ownedGateway struct {
+		gateway database.Gateway
+		nodes   []database.LogicalNode
+		codes   []database.GatewayJoinCode
+	}
+	var owned []ownedGateway
+	ownedNodeIDs := map[string]bool{}
+	for _, g := range gateways {
+		if g.OwnerResellerID != reseller.ID {
+			continue
+		}
+		nodes, err := ws.db.ListLogicalNodes(g.ID)
+		if err != nil {
+			return err
+		}
+		codes, err := ws.db.ListJoinCodes(g.ID)
+		if err != nil {
+			return err
+		}
+		for _, n := range nodes {
+			ownedNodeIDs[n.ID] = true
+		}
+		owned = append(owned, ownedGateway{gateway: g, nodes: nodes, codes: codes})
+	}
+	var first error
+	note := func(err error) {
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	for _, c := range clients {
+		if c.OwnerResellerID == reseller.ID || ownedNodeIDs[c.NodeID] {
+			note(ws.endResellerUserBillingErr(c.ID, now))
+			note(ws.db.DeleteClient(c.ID))
+			note(ws.db.DeleteResellerUserBilling(c.ID))
+		}
+	}
+	for _, og := range owned {
+		for _, n := range og.nodes {
+			note(ws.db.DeleteLogicalNode(n.ID))
+		}
+		for _, code := range og.codes {
+			note(ws.db.DeleteJoinCode(code.ID))
+		}
+		note(ws.db.DeleteGateway(og.gateway.ID))
+	}
+	for _, tx := range txs {
+		note(ws.db.DeleteResellerWalletTx(tx.ID))
+	}
+	note(ws.db.DeleteResellerWallet(reseller.ID))
+	note(ws.db.DeleteReseller(reseller.ID))
+	if ws.sessions != nil {
+		ws.sessions.DeleteForUser("reseller:" + reseller.ID)
+	}
+	note(ws.bumpAllGatewayConfigsErr(now))
+	if ws.clients != nil {
+		ws.clients.Reload()
+	}
+	return first
+}
+
+// updateReseller applies an admin reseller edit. Only fields in the
+// present-set are applied, so omission never clears a stored value
+// (a bot or a partial panel form toggling "enabled" cannot wipe
+// name/caps); an explicit zero/empty in the payload does clear.
+// present==nil applies no present-gated field at all.
 func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInput, now int64, present map[string]bool) error {
-	has := func(k string) bool { return present == nil || present[k] }
+	has := func(k string) bool { return present != nil && present[k] }
+	// Validate everything rejectable before mutating anything, so a
+	// refused edit cannot kill sessions or half-apply.
+	if in.NodeMode != "" && in.NodeMode != database.NodeModeMaster && in.NodeMode != database.NodeModeOwn {
+		return fmt.Errorf("حالت سرور نامعتبر است")
+	}
+	if in.BillingMode != "" {
+		switch in.BillingMode {
+		case database.BillingLegacy, database.BillingPayg, database.BillingTrial:
+		default:
+			return fmt.Errorf("حالت صورتحساب نامعتبر است")
+		}
+	}
+	if in.SubThemeID != nil {
+		if themeID := strings.TrimSpace(*in.SubThemeID); themeID != "" && !ws.themeExists(themeID) {
+			return fmt.Errorf("تم پیدا نشد")
+		}
+	}
+	if (has("max_users") && in.MaxUsers < 0) || (has("expires_at") && in.ExpiresAt < 0) ||
+		(has("traffic_cap_gb") && in.TrafficCapGB < 0) {
+		return fmt.Errorf("سقف نماینده نامعتبر است")
+	}
 	ws.settleResellerBilling(reseller.ID, now)
 	if in.Username != "" && in.Username != reseller.Username {
 		if !resellerUsernameRe.MatchString(in.Username) {
@@ -427,7 +551,7 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		}
 		hash, err := crypto.HashPassword(in.Password)
 		if err != nil {
-			return err
+			return internalOpErr(err)
 		}
 		reseller.PasswordHash = hash
 		if ws.sessions != nil {
@@ -459,55 +583,53 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 			reseller.TrafficCapBytes = 0
 		}
 	}
-	if len(in.AllowedPlans) > 0 {
+	if has("allowed_plans") {
 		reseller.AllowedPlans = in.AllowedPlans
 	}
 	if in.NodeMode != "" {
-		if in.NodeMode != database.NodeModeMaster && in.NodeMode != database.NodeModeOwn {
-			return fmt.Errorf("حالت سرور نامعتبر است")
-		}
 		reseller.NodeMode = in.NodeMode
 	}
-	if in.AllowedNodeIDs != nil {
+	if has("allowed_node_ids") {
 		reseller.AllowedNodeIDs = in.AllowedNodeIDs
 	}
-	if in.TelegramUserID != "" {
-		reseller.TelegramUserID = in.TelegramUserID
+	if has("telegram_user_id") {
+		reseller.TelegramUserID = strings.TrimSpace(in.TelegramUserID)
 	}
 	if in.SubThemeID != nil {
-		themeID := strings.TrimSpace(*in.SubThemeID)
-		if themeID != "" && !ws.themeExists(themeID) {
-			return fmt.Errorf("تم پیدا نشد")
-		}
-		reseller.SubThemeID = themeID
+		reseller.SubThemeID = strings.TrimSpace(*in.SubThemeID)
 	}
 	if in.SubLocked != nil {
 		reseller.SubLocked = *in.SubLocked
 	}
 	reseller.UpdatedAt = now
 	if err := ws.db.SaveReseller(*reseller); err != nil {
-		return err
+		return internalOpErr(err)
 	}
 	if in.BillingMode != "" {
-		wallet, _ := ws.ensureResellerWallet(reseller.ID, in.BillingMode, now, 0)
-		switch in.BillingMode {
-		case database.BillingLegacy, database.BillingPayg, database.BillingTrial:
-			if wallet != nil {
-				wallet.BillingMode = in.BillingMode
-				wallet.LastBilledAt = now
-				if in.BillingMode == database.BillingTrial {
-					days := in.TrialDays
-					if days <= 0 {
-						days = 1
-					}
-					wallet.TrialEndsAt = now + int64(days)*86400
-					wallet.Suspended = false
-				}
-				_ = ws.db.SaveResellerWallet(*wallet)
+		wallet, err := ws.ensureResellerWallet(reseller.ID, in.BillingMode, now, 0)
+		if err != nil || wallet == nil {
+			if err == nil {
+				err = fmt.Errorf("wallet not found")
 			}
+			return internalOpErr(err)
+		}
+		wallet.BillingMode = in.BillingMode
+		wallet.LastBilledAt = now
+		if in.BillingMode == database.BillingTrial {
+			days := in.TrialDays
+			if days <= 0 {
+				days = 1
+			}
+			wallet.TrialEndsAt = now + int64(days)*86400
+			wallet.Suspended = false
+		}
+		if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+			return internalOpErr(err)
 		}
 	}
-	ws.bumpAllGatewayConfigs(now)
+	if err := ws.bumpAllGatewayConfigsErr(now); err != nil {
+		return internalOpErr(err)
+	}
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
@@ -518,6 +640,10 @@ func (ws *WebServer) handleAdminResellerWallet(w http.ResponseWriter, r *http.Re
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		wallet, active := ws.resellerWalletState(reseller, now, true)
+		if wallet == nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "wallet unavailable")
+			return
+		}
 		txs, _ := ws.db.ListResellerWalletTx(reseller.ID)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"wallet":         walletView(wallet, ws.loadPaygSettings()),
@@ -551,6 +677,10 @@ func (ws *WebServer) handleAdminResellerWallet(w http.ResponseWriter, r *http.Re
 			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if wallet == nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "wallet unavailable")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"wallet": walletView(wallet, ws.loadPaygSettings()), "applied": done,
 		})
@@ -571,7 +701,7 @@ func (ws *WebServer) handleAdminResellerClients(w http.ResponseWriter, r *http.R
 		}
 		client, err := ws.createResellerClient(reseller, in, now)
 		if err != nil {
-			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			writeOpError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, ws.clients.ViewClient(client))
@@ -690,9 +820,28 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	if err != nil {
 		return nil, err
 	}
+	if client == nil {
+		return nil, internalOpErr(fmt.Errorf("client provisioning returned no client"))
+	}
+	// Any failure after provisioning compensates by deleting the
+	// provisioned client: an error response must not leave an
+	// ownerless (or untracked-billing) user behind.
+	compensate := func(err error) (*database.Client, error) {
+		_ = ws.db.DeleteResellerUserBilling(client.ID)
+		if derr := ws.db.DeleteClient(client.ID); derr != nil {
+			return nil, internalOpErr(fmt.Errorf("%v (compensating delete also failed: %v)", err, derr))
+		}
+		if ws.clients != nil {
+			ws.clients.Reload()
+		}
+		return nil, internalOpErr(err)
+	}
 	raw, err := ws.db.GetClientRaw(client.ID)
-	if err != nil {
-		return nil, err
+	if err != nil || raw == nil {
+		if err == nil {
+			err = fmt.Errorf("client not found after provisioning")
+		}
+		return compensate(err)
 	}
 	raw.OwnerResellerID = reseller.ID
 	raw.NodeID = in.NodeID
@@ -708,14 +857,23 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 		}
 	}
 	if err := ws.db.SaveClient(*raw); err != nil {
-		return nil, err
+		return compensate(err)
 	}
-	ws.trackResellerUserBilling(raw.ID, reseller.ID, now)
+	if err := ws.trackResellerUserBillingErr(raw.ID, reseller.ID, now); err != nil {
+		return compensate(err)
+	}
 	ws.bumpGatewayForNode(in.NodeID, now)
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
-	return ws.db.GetClient(raw.ID)
+	fresh, err := ws.db.GetClient(raw.ID)
+	if err != nil || fresh == nil {
+		if err == nil {
+			err = fmt.Errorf("client not found after creation")
+		}
+		return compensate(err)
+	}
+	return fresh, nil
 }
 
 // --- reseller login + scoped routes ----------------------------------------------
@@ -792,6 +950,10 @@ func (ws *WebServer) handleResellerWallet(w http.ResponseWriter, r *http.Request
 	}
 	now := time.Now().Unix()
 	wallet, active := ws.resellerWalletState(reseller, now, true)
+	if wallet == nil {
+		httpx.WriteJSONError(w, http.StatusInternalServerError, "wallet unavailable")
+		return
+	}
 	txs, _ := ws.db.ListResellerWalletTx(reseller.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"wallet":         walletView(wallet, ws.loadPaygSettings()),
@@ -812,7 +974,7 @@ func (ws *WebServer) handleResellerClients(w http.ResponseWriter, r *http.Reques
 		}
 		client, err := ws.createResellerClient(reseller, in, now)
 		if err != nil {
-			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			writeOpError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, ws.clients.ViewClient(client))
@@ -825,7 +987,7 @@ func (ws *WebServer) handleResellerClients(w http.ResponseWriter, r *http.Reques
 // user is invisible, exactly like a missing one.
 func (ws *WebServer) ownClient(reseller *database.Reseller, id string) (*database.Client, bool) {
 	client, err := ws.db.GetClientRaw(id)
-	if err != nil || client.OwnerResellerID != reseller.ID {
+	if err != nil || client == nil || client.OwnerResellerID != reseller.ID {
 		return nil, false
 	}
 	return client, true
@@ -834,6 +996,11 @@ func (ws *WebServer) ownClient(reseller *database.Reseller, id string) (*databas
 func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Request, reseller *database.Reseller) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/reseller/clients/"), "/")
 	parts := strings.Split(rest, "/")
+	// Exact arity: <id> or <id>/toggle|renew|reset-traffic only.
+	if len(parts) > 2 || (len(parts) == 2 && parts[1] != "toggle" && parts[1] != "renew" && parts[1] != "reset-traffic") {
+		httpx.WriteJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
 	client, ok := ws.ownClient(reseller, parts[0])
 	if !ok {
 		httpx.WriteJSONError(w, http.StatusNotFound, "کاربر پیدا نشد")
@@ -885,7 +1052,10 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 				return
 			}
-			ws.trackResellerUserBilling(client.ID, reseller.ID, now)
+			if err := ws.trackResellerUserBillingErr(client.ID, reseller.ID, now); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
 		case "reset-traffic":
 			client.TrafficUsedBytes = 0
 			client.TrafficManualResetAt = now
@@ -901,13 +1071,21 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		if ws.clients != nil {
 			ws.clients.Reload()
 		}
-		fresh, _ := ws.db.GetClient(client.ID)
+		fresh, err := ws.db.GetClient(client.ID)
+		if err != nil || fresh == nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "client reload failed")
+			return
+		}
 		writeJSON(w, http.StatusOK, ws.clients.ViewClient(fresh))
 		return
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		fresh, _ := ws.db.GetClient(client.ID)
+		fresh, err := ws.db.GetClient(client.ID)
+		if err != nil || fresh == nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "client reload failed")
+			return
+		}
 		writeJSON(w, http.StatusOK, ws.clients.ViewClient(fresh))
 	case http.MethodPut, http.MethodPost:
 		var in resellerClientInput
@@ -950,15 +1128,29 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		if ws.clients != nil {
 			ws.clients.Reload()
 		}
-		fresh, _ := ws.db.GetClient(client.ID)
+		fresh, err := ws.db.GetClient(client.ID)
+		if err != nil || fresh == nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "client reload failed")
+			return
+		}
 		writeJSON(w, http.StatusOK, ws.clients.ViewClient(fresh))
 	case http.MethodDelete:
-		ws.endResellerUserBilling(client.ID, now)
-		_ = ws.db.DeleteClient(client.ID)
-		_ = ws.db.DeleteResellerUserBilling(client.ID)
+		var first error
+		note := func(err error) {
+			if err != nil && first == nil {
+				first = err
+			}
+		}
+		note(ws.endResellerUserBillingErr(client.ID, now))
+		note(ws.db.DeleteClient(client.ID))
+		note(ws.db.DeleteResellerUserBilling(client.ID))
 		ws.bumpGatewayForNode(client.NodeID, now)
 		if ws.clients != nil {
 			ws.clients.Reload()
+		}
+		if first != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, first)
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	default:
@@ -1048,7 +1240,11 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 		if tokenChanged || reseller.BotEnabled {
 			ws.reconcileResellerBot(r.Context(), reseller)
 		}
-		fresh, _ := ws.db.GetReseller(reseller.ID)
+		fresh, err := ws.db.GetReseller(reseller.ID)
+		if err != nil || fresh == nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "reseller reload failed")
+			return
+		}
 		writeJSON(w, http.StatusOK, ws.viewReseller(fresh, now))
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST, PUT")

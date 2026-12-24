@@ -141,6 +141,11 @@ func (ws *WebServer) handleBackupRestore(w http.ResponseWriter, r *http.Request)
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
+	ws.reloadPoliciesIntoMatcher()
+	if ws.cache != nil {
+		ws.cache.Flush()
+	}
+	ws.bumpAllGatewayConfigs(time.Now().Unix())
 	_ = json.NewEncoder(w).Encode(result)
 }
 

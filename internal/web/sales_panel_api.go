@@ -306,7 +306,7 @@ func (ws *WebServer) handleSalesPanel(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(view)
 	case http.MethodPost:
 		var req salesPanelAction
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSalesPanelBody)).Decode(&req); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
@@ -358,6 +358,37 @@ func decodeInto(raw json.RawMessage, v any) error {
 	return json.Unmarshal(raw, v)
 }
 
+// validateShopImages bounds the image payload of a shop save or a
+// bot-backup restore: each image stays under the historical
+// ~600 KiB, the section-banner count is capped (the panel has 15
+// sections; 32 leaves headroom), and the total image bytes stay
+// well inside the 16 MiB sales-panel body cap.
+func validateShopImages(in salesShopConfig) error {
+	const maxImageBytes = 900_000
+	const maxSectionBanners = 32
+	const maxTotalImageBytes = 14 << 20
+	if len(in.SectionBanners) > maxSectionBanners {
+		return fmt.Errorf("too many section banners (max %d)", maxSectionBanners)
+	}
+	total := 0
+	for _, img := range []string{in.LogoData, in.PanelLogoData, in.BannerData} {
+		if len(img) > maxImageBytes {
+			return fmt.Errorf("image too large (max ~600 KiB)")
+		}
+		total += len(img)
+	}
+	for _, img := range in.SectionBanners {
+		if len(img) > maxImageBytes {
+			return fmt.Errorf("banner image too large (max ~600 KiB)")
+		}
+		total += len(img)
+	}
+	if total > maxTotalImageBytes {
+		return fmt.Errorf("images too large in total (max %d MiB)", maxTotalImageBytes>>20)
+	}
+	return nil
+}
+
 // salesPanelDo runs one panel action. Caller holds salesBotMu.
 func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (any, error) {
 	bot := ws.loadSalesBot()
@@ -385,15 +416,8 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			in.CardCashbackPercent < 0 || in.CardCashbackPercent > 100 {
 			return nil, fmt.Errorf("percent out of range")
 		}
-		for _, img := range []string{in.LogoData, in.PanelLogoData, in.BannerData} {
-			if len(img) > 900_000 {
-				return nil, fmt.Errorf("image too large (max ~600 KiB)")
-			}
-		}
-		for _, img := range in.SectionBanners {
-			if len(img) > 900_000 {
-				return nil, fmt.Errorf("banner image too large (max ~600 KiB)")
-			}
+		if err := validateShopImages(in); err != nil {
+			return nil, err
 		}
 		st.Shop = in
 		save()
@@ -796,6 +820,11 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		if !in.Confirm || in.Format != "RMD-SALES-BACKUP-1" {
 			return nil, fmt.Errorf("not an RMD sales backup or not confirmed")
+		}
+		if in.Shop != nil {
+			if err := validateShopImages(*in.Shop); err != nil {
+				return nil, err
+			}
 		}
 		if in.Plans != nil {
 			allowed, _ := ws.allowedPlans()

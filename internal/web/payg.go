@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -484,26 +485,57 @@ func (ws *WebServer) resellerWalletState(reseller *database.Reseller, now int64,
 }
 
 func (ws *WebServer) trackResellerUserBilling(userID, resellerID string, now int64) {
+	_ = ws.trackResellerUserBillingErr(userID, resellerID, now)
+}
+
+// trackResellerUserBillingErr is trackResellerUserBilling with the
+// save errors surfaced, for callers that must compensate (delete a
+// just-provisioned client) instead of leaving an untracked user.
+func (ws *WebServer) trackResellerUserBillingErr(userID, resellerID string, now int64) error {
 	if resellerID == "" {
-		return
+		return nil
 	}
-	_, _ = ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0)
+	if _, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0); err != nil {
+		return err
+	}
 	if _, err := ws.db.GetResellerUserBilling(userID); err == nil {
-		return
+		return nil
+	} else if !errors.Is(err, database.ErrResellerNotFound) {
+		return err
 	}
-	_ = ws.db.SaveResellerUserBilling(database.ResellerUserBilling{
+	return ws.db.SaveResellerUserBilling(database.ResellerUserBilling{
 		UserID: userID, ResellerID: resellerID, StartedAt: now,
 	})
 }
 
 func (ws *WebServer) endResellerUserBilling(userID string, now int64) {
+	_ = ws.endResellerUserBillingErr(userID, now)
+}
+
+// endResellerUserBillingErr is endResellerUserBilling with save
+// errors surfaced, for delete cascades that must not report
+// deleted:true over a half-finished cascade. A missing billing
+// record is not an error (nothing to end).
+func (ws *WebServer) endResellerUserBillingErr(userID string, now int64) error {
 	b, err := ws.db.GetResellerUserBilling(userID)
-	if err != nil || b.EndedAt != 0 {
-		return
+	if err != nil {
+		// Distinguish "no record" from a broken store: only the
+		// former is a clean no-op. GetResellerUserBilling returns
+		// ErrResellerNotFound for a missing row.
+		if errors.Is(err, database.ErrResellerNotFound) {
+			return nil
+		}
+		return err
+	}
+	if b == nil || b.EndedAt != 0 {
+		return nil
 	}
 	b.EndedAt = now
-	_ = ws.db.SaveResellerUserBilling(*b)
-	_, _ = ws.billResellerWallet(b.ResellerID, now)
+	if err := ws.db.SaveResellerUserBilling(*b); err != nil {
+		return err
+	}
+	_, err = ws.billResellerWallet(b.ResellerID, now)
+	return err
 }
 
 // runPaygScheduler bills every non-legacy wallet each minute beside
