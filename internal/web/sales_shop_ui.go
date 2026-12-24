@@ -36,6 +36,11 @@ func (rt *salesBotRuntime) showWallet(chatID int64, lang string, u *salesBotUser
 		}
 	}
 	rows := [][]map[string]any{}
+	if rt.ws.panelSellEnabled() {
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "🖥 پنل من / خرید پنل", "🖥 My panel / Buy panel"), "menu:panel"),
+		})
+	}
 	if rt.walletEnabled() {
 		rows = append(rows, []map[string]any{
 			kbButton(shopText(lang, "➕ شارژ کیف پول", "➕ Top up wallet"), "wallet:topup"),
@@ -97,8 +102,10 @@ func (rt *salesBotRuntime) showReferral(chatID int64, lang string, u *salesBotUs
 // --- pay choice -----------------------------------------------------------------
 
 // payChoiceNeeded: the buyer picks how to pay only when there is a
-// real choice — wallet can cover it, online payment is configured,
-// or the due is zero. Card-only shops keep the original screen.
+// real choice — wallet can cover it, a split wallet+external
+// payment is possible, online payment is configured, or the due is
+// zero. Card-only shops with an empty wallet keep the original
+// screen.
 func (rt *salesBotRuntime) payChoiceNeeded(u *salesBotUser, plan service.SalesPlan) bool {
 	due := plan.Price - rt.sessionDiscount(u.Session, plan.Price)
 	if due == 0 {
@@ -107,7 +114,26 @@ func (rt *salesBotRuntime) payChoiceNeeded(u *salesBotUser, plan service.SalesPl
 	if rt.walletEnabled() && u.WalletBalance >= due {
 		return true
 	}
-	return len(rt.enabledGateways()) > 0 && rt.ws.salesPublicOrigin() != ""
+	if len(rt.enabledGateways()) > 0 && rt.ws.salesPublicOrigin() != "" {
+		return true
+	}
+	// Split wallet+card is a real choice even without a gateway.
+	return rt.walletEnabled() && u.WalletBalance > 0 && u.WalletBalance < due &&
+		sbValidCard(rt.cfg.CardNumber)
+}
+
+// splitShareLines renders the two shares of a split payment for the
+// buyer: wallet share debited at order creation, external share
+// still to pay by gateway/card.
+func splitShareLines(lang string, total, walletShare int64) []string {
+	return []string{
+		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "مبلغ کل", "Total"),
+			sbFormatPrice(total, lang)),
+		fmt.Sprintf("👛 %s: <b>%s</b>", shopText(lang, "سهم کیف پول", "Wallet share"),
+			sbFormatPrice(walletShare, lang)),
+		fmt.Sprintf("💳 %s: <b>%s</b>", shopText(lang, "باقی‌مانده برای پرداخت", "Remaining to pay"),
+			sbFormatPrice(total-walletShare, lang)),
+	}
 }
 
 func (rt *salesBotRuntime) showPayChoice(chatID int64, lang string, u *salesBotUser, plan service.SalesPlan) {
@@ -122,30 +148,51 @@ func (rt *salesBotRuntime) showPayChoice(chatID int64, lang string, u *salesBotU
 			kbButton(shopText(lang, "🎉 فعال‌سازی رایگان", "🎉 Activate for free"), "paymethod:free"),
 		})
 	} else {
-		if rt.walletEnabled() {
-			if u.WalletBalance >= due {
-				rows = append(rows, []map[string]any{
-					kbButton(fmt.Sprintf(shopText(lang, "👛 پرداخت با کیف پول (%s)", "👛 Pay with wallet (%s)"),
-						sbFormatPrice(u.WalletBalance, lang)), "paymethod:wallet"),
-				})
-			} else if u.WalletBalance > 0 {
-				lines = append(lines, fmt.Sprintf(shopText(lang,
-					"موجودی کیف پول (%s) برای این سفارش کافی نیست.",
-					"Wallet balance (%s) does not cover this order."),
-					sbFormatPrice(u.WalletBalance, lang)))
-			}
+		// Split payment: part of the due sits in the wallet, the
+		// rest is collected online/by card. The pure external
+		// options stay, so the buyer may keep the balance.
+		split := rt.walletEnabled() && u.WalletBalance > 0 && u.WalletBalance < due
+		share := splitWalletShare(u.WalletBalance, due)
+		if split {
+			lines = append(lines, "",
+				shopText(lang, "👛 <b>پرداخت ترکیبی</b> — بخشی از کیف پول، باقی‌مانده آنلاین یا کارت‌به‌کارت:",
+					"👛 <b>Split payment</b> — part from your wallet, the rest online or by card:"))
+			lines = append(lines, splitShareLines(lang, due, share)...)
+		}
+		if rt.walletEnabled() && u.WalletBalance >= due {
+			rows = append(rows, []map[string]any{
+				kbButton(fmt.Sprintf(shopText(lang, "👛 پرداخت با کیف پول (%s)", "👛 Pay with wallet (%s)"),
+					sbFormatPrice(u.WalletBalance, lang)), "paymethod:wallet"),
+			})
 		}
 		if rt.ws.salesPublicOrigin() != "" {
 			for _, def := range rt.enabledGateways() {
+				label := rt.gatewayConfig(def.ID).buyerLabel(def, lang)
+				if split {
+					rows = append(rows, []map[string]any{
+						kbButton(fmt.Sprintf(shopText(lang,
+							"👛+🌐 کیف پول + %s (باقی‌مانده %s)",
+							"👛+🌐 Wallet + %s (remaining %s)"),
+							label, sbFormatPrice(due-share, lang)),
+							"paymethod:wallet_online:"+def.ID),
+					})
+				}
 				rows = append(rows, []map[string]any{
-					kbButton("🌐 "+rt.gatewayConfig(def.ID).buyerLabel(def, lang),
-						"paymethod:online:"+def.ID),
+					kbButton("🌐 "+label, "paymethod:online:"+def.ID),
 				})
 			}
 		} else if len(rt.enabledGateways()) > 0 {
 			lines = append(lines, shopText(lang, shopNoDomainFA, shopNoDomainEN))
 		}
 		if sbValidCard(rt.cfg.CardNumber) {
+			if split {
+				rows = append(rows, []map[string]any{
+					kbButton(fmt.Sprintf(shopText(lang,
+						"👛+💳 کیف پول + کارت‌به‌کارت (باقی‌مانده %s)",
+						"👛+💳 Wallet + card-to-card (remaining %s)"),
+						sbFormatPrice(due-share, lang)), "paymethod:wallet_card"),
+				})
+			}
 			rows = append(rows, []map[string]any{
 				kbButton(shopText(lang, "💳 کارت‌به‌کارت", "💳 Card-to-card"), "paymethod:card"),
 			})
@@ -160,7 +207,7 @@ func (rt *salesBotRuntime) showPayChoice(chatID int64, lang string, u *salesBotU
 func (rt *salesBotRuntime) finishBotCheckout(chatID int64, lang string, u *salesBotUser,
 	plan service.SalesPlan, payMethod, gatewayID string) {
 	kind, clientID, coupon := u.Session.Kind, u.Session.PanelClientID, u.Session.CouponCode
-	order, payURL, err := rt.createPlanOrder(u, kind, plan, clientID, coupon, payMethod, gatewayID, "")
+	order, payURL, note, err := rt.createPlanOrder(u, kind, plan, clientID, coupon, payMethod, gatewayID, "")
 	u.clearSession()
 	if err != nil {
 		if ce, ok := err.(*checkoutError); ok {
@@ -176,15 +223,29 @@ func (rt *salesBotRuntime) finishBotCheckout(chatID int64, lang string, u *sales
 			inlineKeyboard(sbMainRow(lang)))
 		return
 	}
-	if payURL != "" {
-		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>\n%s: <b>%s</b>",
+	if payURL != "" || note != "" {
+		text := fmt.Sprintf("%s\n\n%s: <code>%s</code>\n%s: <b>%s</b>",
 			shopText(lang, "🌐 <b>پرداخت آنلاین</b>\nبا دکمهٔ زیر پرداخت کنید؛ بعد از پرداخت، اشتراک خودکار همین‌جا ارسال می‌شود.",
 				"🌐 <b>Online payment</b>\nPay with the button below; your subscription arrives here automatically after payment."),
 			sbTr(lang, "order_code"), sbOrderCode(order.ID),
-			sbTr(lang, "amount_due"), sbFormatPrice(order.Price, lang)),
-			inlineKeyboard(
-				[]map[string]any{kbURLButton(shopText(lang, "🌐 پرداخت", "🌐 Pay now"), payURL)},
-				sbMainRow(lang)))
+			sbTr(lang, "amount_due"), sbFormatPrice(orderExternalDue(order), lang))
+		if order.WalletUsed > 0 {
+			text += "\n\n" + strings.Join(splitShareLines(lang, order.Price, order.WalletUsed), "\n") +
+				"\n" + shopText(lang, "سهم کیف پول از موجودی شما کم شد.",
+				"The wallet share was deducted from your balance.")
+		}
+		if note != "" {
+			// Adapter-built note (exact payable amount, or the
+			// exact-amount card when there is no payment page).
+			text += "\n\n" + note
+		}
+		rows := [][]map[string]any{}
+		if payURL != "" {
+			rows = append(rows, []map[string]any{
+				kbURLButton(shopText(lang, "🌐 پرداخت", "🌐 Pay now"), payURL)})
+		}
+		rows = append(rows, sbMainRow(lang))
+		rt.presentHTML(chatID, text, inlineKeyboard(rows...))
 		return
 	}
 	// Wallet/free: delivery card was already sent by settlePaidOrder.
@@ -333,6 +394,9 @@ func (rt *salesBotRuntime) showTicket(chatID int64, lang string, u *salesBotUser
 
 // shopCallback handles shop buyer callbacks; false = not ours.
 func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUser, cb *tgCallback, data string) bool {
+	if rt.panelCallback(chatID, lang, u, cb, data) {
+		return true
+	}
 	answer := func() { rt.answerCallback(cb.ID, "") }
 	switch {
 	case data == "menu:wallet":
@@ -389,7 +453,7 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 			return true
 		}
 		amount := u.Session.TopupAmount
-		order, payURL, err := rt.createTopupOrder(u, amount, "online",
+		order, payURL, note, err := rt.createTopupOrder(u, amount, "online",
 			strings.TrimPrefix(data, "topup:online:"), "")
 		u.clearSession()
 		if err != nil {
@@ -400,14 +464,21 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 			rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
 			return true
 		}
-		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>\n%s: <b>%s</b>",
+		text := fmt.Sprintf("%s\n\n%s: <code>%s</code>\n%s: <b>%s</b>",
 			shopText(lang, "🌐 <b>پرداخت آنلاین</b>\nبا دکمهٔ زیر پرداخت کنید؛ کیف پول بعد از پرداخت خودکار شارژ می‌شود.",
 				"🌐 <b>Online payment</b>\nPay with the button below; your wallet is credited automatically after payment."),
 			sbTr(lang, "order_code"), sbOrderCode(order.ID),
-			shopText(lang, "مبلغ شارژ", "Top-up amount"), sbFormatPrice(order.Price, lang)),
-			inlineKeyboard(
-				[]map[string]any{kbURLButton(shopText(lang, "🌐 پرداخت", "🌐 Pay now"), payURL)},
-				sbMainRow(lang)))
+			shopText(lang, "مبلغ شارژ", "Top-up amount"), sbFormatPrice(order.Price, lang))
+		if note != "" {
+			text += "\n\n" + note
+		}
+		rows := [][]map[string]any{}
+		if payURL != "" {
+			rows = append(rows, []map[string]any{
+				kbURLButton(shopText(lang, "🌐 پرداخت", "🌐 Pay now"), payURL)})
+		}
+		rows = append(rows, sbMainRow(lang))
+		rt.presentHTML(chatID, text, inlineKeyboard(rows...))
 	case data == "coupon:enter":
 		answer()
 		if u.SessionState != "awaiting_confirm" {
@@ -436,12 +507,17 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 		}
 		method := strings.TrimPrefix(data, "paymethod:")
 		switch {
-		case method == "card":
+		case method == "card" || method == "wallet_card":
+			// The card screen quotes the split share; it is debited
+			// only when the receipt creates the order.
+			u.Session.PayMethod = method
 			rt.showPayment(chatID, lang, u, plan)
 		case method == "wallet" || method == "free":
 			rt.finishBotCheckout(chatID, lang, u, plan, method, "")
 		case strings.HasPrefix(method, "online:"):
 			rt.finishBotCheckout(chatID, lang, u, plan, "online", strings.TrimPrefix(method, "online:"))
+		case strings.HasPrefix(method, "wallet_online:"):
+			rt.finishBotCheckout(chatID, lang, u, plan, "wallet_online", strings.TrimPrefix(method, "wallet_online:"))
 		default:
 			rt.showPayChoice(chatID, lang, u, plan)
 		}
@@ -490,6 +566,9 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 
 // shopSessionMessage handles typed steps of shop flows.
 func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *salesBotUser, msg *tgMessage, text string) {
+	if rt.panelSessionMessage(chatID, lang, u, msg, text) {
+		return
+	}
 	switch u.SessionState {
 	case "awaiting_coupon":
 		plan, ok := rt.planByID(u.Session.PlanID)
@@ -558,7 +637,7 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 		if receipt == "" {
 			receipt = sbTr(lang, "receipt_photo")
 		}
-		order, _, err := rt.createTopupOrder(u, amount, "card", "", receipt)
+		order, _, _, err := rt.createTopupOrder(u, amount, "card", "", receipt)
 		u.clearSession()
 		if err != nil {
 			code := "amount_invalid"

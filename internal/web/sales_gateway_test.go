@@ -335,15 +335,15 @@ func TestGatewayTonPayBluPalUnits(t *testing.T) {
 			"order_id": "ord1", "paid": true, "status": "completed",
 			"request_amount": float64(150000), "final_amount": float64(150000)}, nil
 	})
-	payURL, ref, err := gatewayCreate(ctx, tonDef, tonCfg, 150000, "ord1", "https://panel.example.org/cb")
+	payURL, ref, _, err := gatewayCreate(ctx, tonDef, tonCfg, 150000, "ord1", "https://panel.example.org/cb")
 	if err != nil || payURL == "" || ref != "42" {
 		t.Fatalf("tonpay create = %q %q %v", payURL, ref, err)
 	}
 	order := &salesBotOrder{ID: "ord1", GatewayRef: "42", Price: 150000}
-	if ok, tx := gatewayVerify(ctx, tonDef, tonCfg, 150000, order, nil, nil, nil); !ok || tx == "" {
+	if ok, tx := gatewayVerify(ctx, tonDef, tonCfg, 150000, order, nil, nil, nil, ""); !ok || tx == "" {
 		t.Errorf("tonpay verify = %v %q", ok, tx)
 	}
-	if ok, _ := gatewayVerify(ctx, tonDef, tonCfg, 999, order, nil, nil, nil); ok {
+	if ok, _ := gatewayVerify(ctx, tonDef, tonCfg, 999, order, nil, nil, nil, ""); ok {
 		t.Error("tonpay verify accepted wrong amount")
 	}
 
@@ -363,12 +363,12 @@ func TestGatewayTonPayBluPalUnits(t *testing.T) {
 			"success": true, "invoice_id": "inv1", "status": "PAID",
 			"amount": float64(1500000), "final_amount": float64(1500000)}, nil
 	})
-	payURL, ref, err = gatewayCreate(ctx, bluDef, bluCfg, 150000, "ord1", "https://panel.example.org/cb")
+	payURL, ref, _, err = gatewayCreate(ctx, bluDef, bluCfg, 150000, "ord1", "https://panel.example.org/cb")
 	if err != nil || payURL == "" || ref != "inv1" {
 		t.Fatalf("blupal create = %q %q %v", payURL, ref, err)
 	}
 	order.GatewayRef = "inv1"
-	if ok, _ := gatewayVerify(ctx, bluDef, bluCfg, 150000, order, nil, nil, nil); !ok {
+	if ok, _ := gatewayVerify(ctx, bluDef, bluCfg, 150000, order, nil, nil, nil, ""); !ok {
 		t.Error("blupal verify failed")
 	}
 }

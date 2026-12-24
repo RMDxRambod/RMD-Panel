@@ -433,6 +433,13 @@ type salesBotSession struct {
 	TopupAmount  int64  `json:"topup_amount,omitempty"`
 	TicketID     int64  `json:"ticket_id,omitempty"`
 	PayGatewayID string `json:"pay_gateway_id,omitempty"`
+	// Split payment (sales_shop.go): the pay method chosen for a
+	// card receipt still being collected ("wallet_card") and the
+	// wallet share quoted on that card screen. The share is only
+	// debited when the order is created from the receipt, and only
+	// if the balance still yields exactly that share.
+	PayMethod   string `json:"pay_method,omitempty"`
+	WalletShare int64  `json:"wallet_share,omitempty"`
 }
 
 type salesBotUser struct {
@@ -486,20 +493,28 @@ type salesBotOrder struct {
 	// money actually received (wallet debit / verified online
 	// payment) so a later rejection refunds to the wallet instead
 	// of silently keeping it.
-	ListPrice          int64  `json:"list_price,omitempty"`
-	DiscountCode       string `json:"discount_code,omitempty"`
-	DiscountAmount     int64  `json:"discount_amount,omitempty"`
-	CouponCounted      bool   `json:"coupon_counted,omitempty"`
-	PayMethod          string `json:"pay_method,omitempty"` // card|wallet|online|free
-	GatewayID          string `json:"gateway_id,omitempty"`
-	GatewayRef         string `json:"gateway_ref,omitempty"`
-	GatewayTxID        string `json:"gateway_tx_id,omitempty"`
-	Paid               bool   `json:"paid,omitempty"`
-	PaidAt             int64  `json:"paid_at,omitempty"`
-	WalletUsed         int64  `json:"wallet_used,omitempty"`
-	CommissionAmount   int64  `json:"commission_amount,omitempty"`
-	CommissionCredited bool   `json:"commission_credited,omitempty"`
-	CallbackAttempts   int    `json:"callback_attempts,omitempty"`
+	ListPrice      int64  `json:"list_price,omitempty"`
+	DiscountCode   string `json:"discount_code,omitempty"`
+	DiscountAmount int64  `json:"discount_amount,omitempty"`
+	CouponCounted  bool   `json:"coupon_counted,omitempty"`
+	PayMethod      string `json:"pay_method,omitempty"` // card|wallet|online|free|wallet_online|wallet_card (split: wallet share + external share)
+	GatewayID      string `json:"gateway_id,omitempty"`
+	GatewayRef     string `json:"gateway_ref,omitempty"`
+	GatewayTxID    string `json:"gateway_tx_id,omitempty"`
+	Paid           bool   `json:"paid,omitempty"`
+	PaidAt         int64  `json:"paid_at,omitempty"`
+	// WalletUsed is the wallet share debited at order creation
+	// (the whole Price for a wallet payment, min(balance, Price)
+	// for a split payment, 0 otherwise); the external share the
+	// gateway/card must collect is Price-WalletUsed. The two
+	// refunded flags make each share return exactly once, however
+	// often rejection/refund runs.
+	WalletUsed         int64 `json:"wallet_used,omitempty"`
+	WalletRefunded     bool  `json:"wallet_refunded,omitempty"`
+	ExternalRefunded   bool  `json:"external_refunded,omitempty"`
+	CommissionAmount   int64 `json:"commission_amount,omitempty"`
+	CommissionCredited bool  `json:"commission_credited,omitempty"`
+	CallbackAttempts   int   `json:"callback_attempts,omitempty"`
 }
 
 type salesBotSubscription struct {
@@ -1131,16 +1146,24 @@ func (rt *salesBotRuntime) mainMenuKeyboard(lang string, userID int64) map[strin
 	if lang == "fa" {
 		other = "en"
 	}
-	rows := [][]map[string]any{
-		{kbButton(sbTr(lang, "menu_buy"), "menu:buy")},
+	rows := [][]map[string]any{}
+	// sell_mode=panel: no DNS buy/subs/trial entries; sell_mode=dns:
+	// no panel entry. Reseller bots only ever sell DNS.
+	if rt.ws.dnsSellEnabled() {
+		rows = append(rows, []map[string]any{kbButton(sbTr(lang, "menu_buy"), "menu:buy")})
+		if rt.cfg.TrialEnabled {
+			rows = append(rows, []map[string]any{
+				kbButton(sbTr(lang, "menu_subs"), "menu:subs"),
+				kbButton(sbTr(lang, "menu_trial"), "menu:trial"),
+			})
+		} else {
+			rows = append(rows, []map[string]any{kbButton(sbTr(lang, "menu_subs"), "menu:subs")})
+		}
 	}
-	if rt.cfg.TrialEnabled {
+	if rt.ws.panelSellEnabled() {
 		rows = append(rows, []map[string]any{
-			kbButton(sbTr(lang, "menu_subs"), "menu:subs"),
-			kbButton(sbTr(lang, "menu_trial"), "menu:trial"),
+			kbButton(shopText(lang, "🖥 پنل من / خرید پنل", "🖥 My panel / Buy panel"), "menu:panel"),
 		})
-	} else {
-		rows = append(rows, []map[string]any{kbButton(sbTr(lang, "menu_subs"), "menu:subs")})
 	}
 	rows = append(rows, []map[string]any{
 		kbButton(sbTr(lang, "menu_wallet"), "menu:wallet"),
@@ -1732,12 +1755,29 @@ func (rt *salesBotRuntime) showPayment(chatID int64, lang string, u *salesBotUse
 		return
 	}
 	u.SessionState = "awaiting_receipt"
-	rt.touchSession(u)
 	due := plan.Price - rt.sessionDiscount(u.Session, plan.Price)
-	lines := []string{
-		sbTr(lang, "pay_title"), "",
-		fmt.Sprintf("💰 %s: <b>%s</b>", sbTr(lang, "amount_due"), sbFormatPrice(due, lang)),
+	// Split wallet+card: quote the wallet share now, debit it only
+	// when the receipt creates the order (createOrder re-checks the
+	// balance still yields this exact share). The card amount the
+	// buyer must transfer is the external share only.
+	split := u.Session.PayMethod == "wallet_card" && rt.walletEnabled() &&
+		u.WalletBalance > 0 && u.WalletBalance < due
+	if u.Session.PayMethod == "wallet_card" && !split {
+		u.Session.PayMethod = "card"
 	}
+	u.Session.WalletShare = 0
+	lines := []string{sbTr(lang, "pay_title"), ""}
+	if split {
+		u.Session.WalletShare = splitWalletShare(u.WalletBalance, due)
+		lines = append(lines, splitShareLines(lang, due, u.Session.WalletShare)...)
+		lines = append(lines, shopText(lang,
+			"فقط باقی‌مانده را کارت‌به‌کارت کنید؛ سهم کیف پول هنگام ثبت سفارش از موجودی کم می‌شود.",
+			"Transfer only the remaining amount; the wallet share is deducted when the order is registered."))
+	} else {
+		lines = append(lines,
+			fmt.Sprintf("💰 %s: <b>%s</b>", sbTr(lang, "amount_due"), sbFormatPrice(due, lang)))
+	}
+	rt.touchSession(u)
 	if due != plan.Price {
 		lines = append(lines, fmt.Sprintf("🎟 %s: −%s",
 			shopText(lang, "تخفیف", "Discount"), sbFormatPrice(plan.Price-due, lang)))
@@ -1893,12 +1933,30 @@ func (rt *salesBotRuntime) startResendReceipt(chatID int64, lang string, u *sale
 			sbMainRow(lang)))
 		return
 	}
+	if order.ExternalRefunded {
+		// The paid external share already went back to the wallet;
+		// a fresh receipt on this order would double-count it.
+		rt.presentHTML(chatID, shopText(lang,
+			"مبلغ این سفارش به کیف پول شما برگشته است؛ برای خرید دوباره از منوی خرید سفارش تازه ثبت کنید.",
+			"This order was refunded to your wallet; place a fresh order from the buy menu."),
+			inlineKeyboard(
+				[]map[string]any{kbButton(sbTr(lang, "menu_buy"), "menu:buy")},
+				sbMainRow(lang)))
+		return
+	}
 	u.SessionState = "awaiting_new_receipt"
 	u.Session = salesBotSession{ResendOrderID: orderID}
 	rt.touchSession(u)
-	rt.presentHTML(chatID, fmt.Sprintf("%s: <code>%s</code>\n\n%s",
+	text := fmt.Sprintf("%s: <code>%s</code>\n\n%s",
 		sbTr(lang, "order_code"), sbOrderCode(orderID),
-		sbTr(lang, "resend_prompt")),
+		sbTr(lang, "resend_prompt"))
+	if order.WalletUsed > 0 && order.WalletRefunded {
+		text += "\n\n" + strings.Join(splitShareLines(lang, order.Price, order.WalletUsed), "\n") +
+			"\n" + shopText(lang,
+			"رسید باید فقط برای باقی‌مانده باشد؛ سهم کیف پول که برگشته بود هنگام ثبت رسید دوباره کم می‌شود.",
+			"The receipt must cover only the remaining amount; the refunded wallet share is deducted again when the receipt is registered.")
+	}
+	rt.presentHTML(chatID, text,
 		inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
 }
 
@@ -1906,6 +1964,13 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 	order, ok := rt.state.Orders[u.Session.ResendOrderID]
 	if !ok || order.TelegramUserID != u.ID || order.Status != "rejected" ||
 		order.ReceiptResubmits >= sbMaxReceiptResubmits {
+		u.clearSession()
+		rt.presentHTML(chatID, sbTr(lang, "resend_unavailable"), inlineKeyboard(
+			[]map[string]any{kbButton(sbTr(lang, "menu_orders"), "menu:orders")},
+			sbMainRow(lang)))
+		return
+	}
+	if order.ExternalRefunded {
 		u.clearSession()
 		rt.presentHTML(chatID, sbTr(lang, "resend_unavailable"), inlineKeyboard(
 			[]map[string]any{kbButton(sbTr(lang, "menu_orders"), "menu:orders")},
@@ -1920,6 +1985,19 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
 			return
 		}
+	}
+	if order.WalletUsed > 0 && order.WalletRefunded {
+		// Rejection returned the wallet share; registering a fresh
+		// receipt debits it again, so the order is never approved
+		// for the external share alone. Insufficient balance keeps
+		// the order rejected and debits nothing.
+		if _, ok := rt.walletMove(u.ID, -order.WalletUsed, "purchase", order.ID); !ok {
+			u.clearSession()
+			rt.presentHTML(chatID, checkoutErrText(lang, "wallet_low"),
+				inlineKeyboard(sbMainRow(lang)))
+			return
+		}
+		order.WalletRefunded = false
 	}
 	order.ReceiptText, order.ReceiptFileID, order.ReceiptKind = receipt, fileID, fileKind
 	order.ReceiptHash = hash
@@ -1971,14 +2049,21 @@ func (rt *salesBotRuntime) showOrders(chatID int64, lang string, userID int64) {
 				sbTr(lang, "status_"+o.Status)),
 			fmt.Sprintf("%s: <code>%s</code>", sbTr(lang, "order_code"),
 				sbOrderCode(o.ID)))
+		if o.WalletUsed > 0 && o.WalletUsed < o.Price {
+			lines = append(lines, splitShareLines(lang, o.Price, o.WalletUsed)[1:]...)
+		}
 		if o.Status == "rejected" {
 			if label := sbRejectReasonLabel(o.RejectReason, lang); label != "" {
 				lines = append(lines, fmt.Sprintf("%s: %s",
 					sbTr(lang, "reject_reason"), sbEsc(label)))
 			}
-			rows = append(rows, []map[string]any{kbButton(
-				sbTr(lang, "resend_receipt")+" ("+sbOrderCode(o.ID)+")",
-				"order:resend:"+o.ID)})
+			// No resend once the paid external share was refunded
+			// to the wallet: a fresh receipt would double-count it.
+			if !o.ExternalRefunded {
+				rows = append(rows, []map[string]any{kbButton(
+					sbTr(lang, "resend_receipt")+" ("+sbOrderCode(o.ID)+")",
+					"order:resend:"+o.ID)})
+			}
 		}
 		lines = append(lines, "")
 	}
@@ -2423,6 +2508,7 @@ func (rt *salesBotRuntime) payOrder(chatID int64, lang string, u *salesBotUser, 
 		rt.showPayChoice(chatID, lang, u, plan)
 		return
 	}
+	u.Session.PayMethod = "card"
 	rt.showPayment(chatID, lang, u, plan)
 }
 
@@ -2515,12 +2601,36 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 		kind = "new"
 	}
 	discount := rt.sessionDiscount(sess, plan.Price)
+	payMethod := "card"
+	if sess.PayMethod == "wallet_card" {
+		// Split wallet+card: the wallet share quoted on the card
+		// screen is debited now, at order creation — but only if
+		// the balance still yields exactly that share. If it moved
+		// (spent/topped up meanwhile), the external amount on the
+		// receipt no longer matches, so nothing is registered or
+		// debited and the buyer picks how to pay again.
+		due := plan.Price - discount
+		if !rt.walletEnabled() || sess.WalletShare <= 0 || sess.WalletShare >= due ||
+			splitWalletShare(u.WalletBalance, due) != sess.WalletShare {
+			u.SessionState = "awaiting_confirm"
+			u.Session.PayMethod, u.Session.WalletShare = "", 0
+			u.Session.ReceiptText, u.Session.ReceiptFileID, u.Session.ReceiptKind = "", "", ""
+			rt.touchSession(u)
+			_ = rt.sendHTML(chatID, shopText(lang,
+				"⚠️ موجودی کیف پول از وقتی سهم‌ها را دیدید تغییر کرده؛ سفارش ثبت و مبلغی کم نشد. روش پرداخت را دوباره انتخاب کنید. اگر مبلغی کارت‌به‌کارت کرده‌اید، به پشتیبانی پیام بدهید.",
+				"⚠️ Your wallet balance changed since the shares were quoted; no order was registered and nothing was deducted. Choose how to pay again. If you already transferred money, message support."), nil)
+			rt.editMsgID = 0
+			rt.showPayChoice(chatID, lang, u, plan)
+			return
+		}
+		payMethod = "wallet_card"
+	}
 	order := &salesBotOrder{
 		ID: sbRandomHex(12), Kind: kind, TelegramUserID: u.ID, Username: u.Username,
 		PlanID: plan.ID, Profile: plan.ProfilePlan,
 		Price: plan.Price - discount, ListPrice: plan.Price,
 		DiscountCode: sess.CouponCode, DiscountAmount: discount,
-		PayMethod: "card",
+		PayMethod: payMethod,
 		Days:      plan.Days, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
 		ReceiptText:   sess.ReceiptText,
 		ReceiptFileID: sess.ReceiptFileID, ReceiptKind: sess.ReceiptKind,
@@ -2530,6 +2640,14 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 	}
 	rt.state.Orders[order.ID] = order
 	rt.countCouponUse(order)
+	if payMethod == "wallet_card" && !rt.debitWalletShare(u, order, order.Price) {
+		rt.releaseCouponUse(order)
+		delete(rt.state.Orders, order.ID)
+		u.clearSession()
+		rt.saveState()
+		rt.presentHTML(chatID, checkoutErrText(lang, "wallet_low"), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
 	u.clearSession()
 	rt.saveState()
 	rt.notifyAdminOrder(order)
@@ -2541,6 +2659,37 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 	))
 }
 
+// orderSplitAdminLines renders a split order's shares for the
+// admin (fa): total, wallet share already debited, external share
+// the receipt/gateway must cover. Empty for non-split orders.
+func orderSplitAdminLines(order *salesBotOrder) []string {
+	if order.WalletUsed <= 0 || order.WalletUsed >= order.Price {
+		return nil
+	}
+	return []string{
+		fmt.Sprintf("👛 سهم کیف پول (کم شده): <b>%s</b>", sbFormatPrice(order.WalletUsed, "fa")),
+		fmt.Sprintf("💳 سهم بیرونی (رسید/آنلاین): <b>%s</b>", sbFormatPrice(orderExternalDue(order), "fa")),
+	}
+}
+
+func payMethodLabelFA(payMethod string) string {
+	switch payMethod {
+	case "wallet_online":
+		return "ترکیبی: کیف پول + آنلاین"
+	case "wallet_card":
+		return "ترکیبی: کیف پول + کارت‌به‌کارت"
+	case "wallet":
+		return "کیف پول"
+	case "online":
+		return "آنلاین"
+	case "card":
+		return "کارت‌به‌کارت"
+	case "free":
+		return "رایگان"
+	}
+	return payMethod
+}
+
 func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
 	buyer := sbEsc(rt.admUserLabel(order.Username, "fa"))
 	title := "🧾 <b>سفارش جدید اشتراک</b>"
@@ -2549,6 +2698,12 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
 	}
 	if order.Kind == "topup" {
 		title = "👛 <b>درخواست شارژ کیف پول</b>"
+	}
+	if order.Kind == "panel" {
+		title = "🖥 <b>سفارش خرید پنل</b>"
+	}
+	if order.Kind == "panel_wallet" {
+		title = "🖥 <b>درخواست شارژ پنل</b>"
 	}
 	lines := []string{
 		title, "",
@@ -2565,8 +2720,9 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
 			sbFormatPrice(order.ListPrice, "fa")))
 	}
 	if order.PayMethod != "" && order.PayMethod != "card" {
-		lines = append(lines, "💳 پرداخت: "+sbEsc(order.PayMethod))
+		lines = append(lines, "💳 پرداخت: "+sbEsc(payMethodLabelFA(order.PayMethod)))
 	}
+	lines = append(lines, orderSplitAdminLines(order)...)
 	rows := [][]map[string]any{}
 	if order.ReceiptFileID != "" {
 		lines = append(lines, "🧾 رسید: عکس/فایل پیوست")
@@ -2600,6 +2756,16 @@ func (rt *salesBotRuntime) sendOrderRejected(order *salesBotOrder, lang string) 
 	if label := sbRejectReasonLabel(order.RejectReason, lang); label != "" {
 		lines = append(lines, fmt.Sprintf("%s: %s",
 			sbTr(lang, "reject_reason"), sbEsc(label)))
+	}
+	if order.WalletUsed > 0 && order.WalletRefunded {
+		lines = append(lines, fmt.Sprintf("👛 %s: <b>%s</b>",
+			shopText(lang, "سهم کیف پول به موجودی شما برگشت", "Wallet share returned to your balance"),
+			sbFormatPrice(order.WalletUsed, lang)))
+	}
+	if order.ExternalRefunded && orderExternalDue(order) > 0 {
+		lines = append(lines, fmt.Sprintf("💳 %s: <b>%s</b>",
+			shopText(lang, "مبلغ پرداخت‌شده به کیف پول شما برگشت", "Paid amount returned to your wallet"),
+			sbFormatPrice(orderExternalDue(order), lang)))
 	}
 	_ = rt.sendHTML(order.TelegramUserID, strings.Join(lines, "\n"),
 		inlineKeyboard(
@@ -2735,11 +2901,25 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		}
 		return
 	}
-	if order.Status == "awaiting_payment" {
-		// Manual settlement of an online order the admin verified
-		// themselves (callback/verify could not complete).
+	// Admin approval means the external share was verified (card
+	// receipt checked, or an online payment settled manually when
+	// the callback could not complete): mark it paid so a later
+	// rejection after a provisioning failure refunds both shares.
+	if !order.Paid {
 		order.Paid = true
 		order.PaidAt = rt.now
+	}
+	if isPanelOrderKind(order.Kind) {
+		order.DecidedBy = fmt.Sprintf("telegram:%d", adminID)
+		order.DecidedAt = rt.now
+		order.UpdatedAt = rt.now
+		rt.saveState()
+		if err := rt.settlePaidOrder(order); err != nil {
+			notify("⚠️ فعال‌سازی/شارژ پنل ناموفق بود؛ سفارش همچنان در انتظار بررسی است.")
+			return
+		}
+		notify("✅ سفارش پنل تأیید و انجام شد.")
+		return
 	}
 	if order.Kind == "topup" {
 		// Wallet charge: approval credits the wallet, nothing is
@@ -3449,12 +3629,24 @@ func (rt *salesBotRuntime) admShowPending(chatID int64, lang string) {
 		if o.Kind == "topup" {
 			kind = admText(lang, " (شارژ کیف پول)", " (wallet top-up)")
 		}
+		if o.Kind == "panel" {
+			kind = admText(lang, " (خرید پنل)", " (panel purchase)")
+		}
+		if o.Kind == "panel_wallet" {
+			kind = admText(lang, " (شارژ پنل)", " (panel charge)")
+		}
 		card := fmt.Sprintf("%d) %s <b>%s</b>%s · %s\n   %s: <code>%s</code>\n   👤 %s · ⏳ %s · 📊 %s",
 			i+1, sbProfileIcon(o.Profile), sbEsc(sbProfileLabel(o.Profile, lang)),
 			kind, sbFormatPrice(o.Price, lang),
 			sbTr(lang, "order_code"), sbOrderCode(o.ID),
 			sbEsc(rt.admUserLabel(o.Username, lang)),
 			sbDaysText(o.Days, lang), sbQuotaText(o.QuotaGB, lang))
+		if o.PayMethod != "" {
+			card += "\n   💳 " + admText(lang, payMethodLabelFA(o.PayMethod), o.PayMethod)
+		}
+		for _, line := range orderSplitAdminLines(o) {
+			card += "\n   " + line
+		}
 		if o.ReceiptText != "" {
 			card += "\n   🧾 " + sbEsc(sbTruncateRunes(o.ReceiptText, 160))
 		} else if o.ReceiptFileID != "" {

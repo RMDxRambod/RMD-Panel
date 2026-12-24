@@ -1,0 +1,504 @@
+package database
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+var (
+	bucketResellers        = []byte("resellers")
+	bucketResellerWallets  = []byte("reseller_wallets")
+	bucketResellerWalletTx = []byte("reseller_wallet_tx")
+	bucketResellerUserBill = []byte("reseller_user_billing")
+	bucketGateways         = []byte("gateways")
+	bucketNodes            = []byte("nodes")
+	bucketJoinCodes        = []byte("join_codes")
+	ErrResellerNotFound    = errors.New("reseller not found")
+	ErrGatewayNotFound     = errors.New("gateway not found")
+	ErrLogicalNodeNotFound = errors.New("logical node not found")
+	ErrJoinCodeNotFound    = errors.New("join code not found")
+	ErrWalletNotFound      = errors.New("reseller wallet not found")
+	ErrDuplicateUsername   = errors.New("reseller username already exists")
+	ErrDuplicateTenant     = errors.New("tenant id already exists")
+)
+
+// Sealed-record helpers: same envelope as settings, so a copied
+// data.db exposes neither bot tokens nor node credentials.
+func (db *DB) putSealed(bucket []byte, key string, val any) error {
+	data, err := db.encodeSetting(val)
+	if err != nil {
+		return err
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(bucket)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(key), data)
+	})
+}
+
+func (db *DB) getSealed(bucket []byte, key string, target any) (bool, error) {
+	found := false
+	err := db.bolt.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucket)
+		if b == nil {
+			return nil
+		}
+		data := b.Get([]byte(key))
+		if data == nil {
+			return nil
+		}
+		found = true
+		return db.decodeSetting(data, target)
+	})
+	return found, err
+}
+
+func (db *DB) listSealed(bucket []byte, decode func(key string, data []byte) error) error {
+	return db.bolt.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucket)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error { return decode(string(k), v) })
+	})
+}
+
+func (db *DB) deleteSealed(bucket []byte, key string) error {
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucket)
+		if b == nil {
+			return nil
+		}
+		return b.Delete([]byte(key))
+	})
+}
+
+// --- resellers ---------------------------------------------------------------
+
+func (db *DB) SaveReseller(r Reseller) error {
+	if r.ID == "" || r.Username == "" {
+		return fmt.Errorf("reseller id and username are required")
+	}
+	// Username uniqueness across the bucket.
+	existing, err := db.ListResellers()
+	if err != nil {
+		return err
+	}
+	for _, other := range existing {
+		if other.ID != r.ID && other.Username == r.Username {
+			return ErrDuplicateUsername
+		}
+	}
+	return db.putSealed(bucketResellers, r.ID, r)
+}
+
+func (db *DB) GetReseller(id string) (*Reseller, error) {
+	var r Reseller
+	found, err := db.getSealed(bucketResellers, id, &r)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrResellerNotFound
+	}
+	return &r, nil
+}
+
+func (db *DB) GetResellerByUsername(username string) (*Reseller, error) {
+	all, err := db.ListResellers()
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].Username == username {
+			return &all[i], nil
+		}
+	}
+	return nil, ErrResellerNotFound
+}
+
+func (db *DB) GetResellerByTelegramID(telegramID string) (*Reseller, error) {
+	if telegramID == "" {
+		return nil, ErrResellerNotFound
+	}
+	all, err := db.ListResellers()
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].TelegramUserID == telegramID {
+			return &all[i], nil
+		}
+	}
+	return nil, ErrResellerNotFound
+}
+
+func (db *DB) ListResellers() ([]Reseller, error) {
+	list := []Reseller{}
+	err := db.listSealed(bucketResellers, func(_ string, data []byte) error {
+		var r Reseller
+		if err := db.decodeSetting(data, &r); err != nil {
+			return err
+		}
+		list = append(list, r)
+		return nil
+	})
+	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt < list[j].CreatedAt })
+	return list, err
+}
+
+func (db *DB) DeleteReseller(id string) error {
+	return db.deleteSealed(bucketResellers, id)
+}
+
+// --- wallets -----------------------------------------------------------------
+
+func (db *DB) SaveResellerWallet(w ResellerWallet) error {
+	if w.ResellerID == "" {
+		return fmt.Errorf("wallet reseller id is required")
+	}
+	return db.putSealed(bucketResellerWallets, w.ResellerID, w)
+}
+
+func (db *DB) GetResellerWallet(resellerID string) (*ResellerWallet, error) {
+	var w ResellerWallet
+	found, err := db.getSealed(bucketResellerWallets, resellerID, &w)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrWalletNotFound
+	}
+	return &w, nil
+}
+
+func (db *DB) ListResellerWallets() ([]ResellerWallet, error) {
+	list := []ResellerWallet{}
+	err := db.listSealed(bucketResellerWallets, func(_ string, data []byte) error {
+		var w ResellerWallet
+		if err := db.decodeSetting(data, &w); err != nil {
+			return err
+		}
+		list = append(list, w)
+		return nil
+	})
+	return list, err
+}
+
+func (db *DB) DeleteResellerWallet(resellerID string) error {
+	return db.deleteSealed(bucketResellerWallets, resellerID)
+}
+
+func (db *DB) SaveResellerWalletTx(tx ResellerWalletTx) error {
+	if tx.ID == "" || tx.ResellerID == "" {
+		return fmt.Errorf("wallet tx id and reseller id are required")
+	}
+	return db.putSealed(bucketResellerWalletTx, tx.ID, tx)
+}
+
+func (db *DB) ListResellerWalletTx(resellerID string) ([]ResellerWalletTx, error) {
+	list := []ResellerWalletTx{}
+	err := db.listSealed(bucketResellerWalletTx, func(_ string, data []byte) error {
+		var tx ResellerWalletTx
+		if err := db.decodeSetting(data, &tx); err != nil {
+			return err
+		}
+		if resellerID == "" || tx.ResellerID == resellerID {
+			list = append(list, tx)
+		}
+		return nil
+	})
+	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt < list[j].CreatedAt })
+	return list, err
+}
+
+func (db *DB) DeleteResellerWalletTx(id string) error {
+	return db.deleteSealed(bucketResellerWalletTx, id)
+}
+
+// WalletTxByOrder finds the idempotency record for (order, kind).
+func (db *DB) WalletTxByOrder(orderID, kind string) (*ResellerWalletTx, bool, error) {
+	if orderID == "" {
+		return nil, false, nil
+	}
+	all, err := db.ListResellerWalletTx("")
+	if err != nil {
+		return nil, false, err
+	}
+	for i := range all {
+		if all[i].OrderID == orderID && all[i].Kind == kind {
+			return &all[i], true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// --- user billing segments ---------------------------------------------------
+
+func (db *DB) SaveResellerUserBilling(b ResellerUserBilling) error {
+	if b.UserID == "" || b.ResellerID == "" {
+		return fmt.Errorf("billing user and reseller ids are required")
+	}
+	return db.putSealed(bucketResellerUserBill, b.UserID, b)
+}
+
+func (db *DB) GetResellerUserBilling(userID string) (*ResellerUserBilling, error) {
+	var b ResellerUserBilling
+	found, err := db.getSealed(bucketResellerUserBill, userID, &b)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrResellerNotFound
+	}
+	return &b, nil
+}
+
+func (db *DB) ListResellerUserBilling(resellerID string) ([]ResellerUserBilling, error) {
+	list := []ResellerUserBilling{}
+	err := db.listSealed(bucketResellerUserBill, func(_ string, data []byte) error {
+		var b ResellerUserBilling
+		if err := db.decodeSetting(data, &b); err != nil {
+			return err
+		}
+		if resellerID == "" || b.ResellerID == resellerID {
+			list = append(list, b)
+		}
+		return nil
+	})
+	return list, err
+}
+
+func (db *DB) DeleteResellerUserBilling(userID string) error {
+	return db.deleteSealed(bucketResellerUserBill, userID)
+}
+
+// --- gateways / logical nodes / join codes -----------------------------------
+
+func (db *DB) SaveGateway(g Gateway) error {
+	if g.ID == "" {
+		return fmt.Errorf("gateway id is required")
+	}
+	if g.ConfigVersion < 1 {
+		g.ConfigVersion = 1
+	}
+	if g.ApprovalStatus == "" {
+		g.ApprovalStatus = GatewayAwaitingJoin
+	}
+	return db.putSealed(bucketGateways, g.ID, g)
+}
+
+func (db *DB) GetGateway(id string) (*Gateway, error) {
+	var g Gateway
+	found, err := db.getSealed(bucketGateways, id, &g)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrGatewayNotFound
+	}
+	return &g, nil
+}
+
+func (db *DB) ListGateways() ([]Gateway, error) {
+	list := []Gateway{}
+	err := db.listSealed(bucketGateways, func(_ string, data []byte) error {
+		var g Gateway
+		if err := db.decodeSetting(data, &g); err != nil {
+			return err
+		}
+		list = append(list, g)
+		return nil
+	})
+	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt < list[j].CreatedAt })
+	return list, err
+}
+
+func (db *DB) DeleteGateway(id string) error { return db.deleteSealed(bucketGateways, id) }
+
+func (db *DB) SaveLogicalNode(n LogicalNode) error {
+	if n.ID == "" || n.GatewayID == "" || n.TenantID == "" {
+		return fmt.Errorf("logical node id, gateway id and tenant id are required")
+	}
+	existing, err := db.ListLogicalNodes("")
+	if err != nil {
+		return err
+	}
+	for _, other := range existing {
+		if other.ID != n.ID && other.TenantID == n.TenantID {
+			return ErrDuplicateTenant
+		}
+	}
+	return db.putSealed(bucketNodes, n.ID, n)
+}
+
+func (db *DB) GetLogicalNode(id string) (*LogicalNode, error) {
+	var n LogicalNode
+	found, err := db.getSealed(bucketNodes, id, &n)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrLogicalNodeNotFound
+	}
+	return &n, nil
+}
+
+func (db *DB) ListLogicalNodes(gatewayID string) ([]LogicalNode, error) {
+	list := []LogicalNode{}
+	err := db.listSealed(bucketNodes, func(_ string, data []byte) error {
+		var n LogicalNode
+		if err := db.decodeSetting(data, &n); err != nil {
+			return err
+		}
+		if gatewayID == "" || n.GatewayID == gatewayID {
+			list = append(list, n)
+		}
+		return nil
+	})
+	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt < list[j].CreatedAt })
+	return list, err
+}
+
+func (db *DB) DeleteLogicalNode(id string) error { return db.deleteSealed(bucketNodes, id) }
+
+func (db *DB) SaveJoinCode(c GatewayJoinCode) error {
+	if c.ID == "" || c.GatewayID == "" || c.CodeHash == "" {
+		return fmt.Errorf("join code id, gateway id and code hash are required")
+	}
+	return db.putSealed(bucketJoinCodes, c.ID, c)
+}
+
+func (db *DB) GetJoinCodeByHash(codeHash string) (*GatewayJoinCode, error) {
+	all, err := db.ListJoinCodes("")
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].CodeHash == codeHash {
+			return &all[i], nil
+		}
+	}
+	return nil, ErrJoinCodeNotFound
+}
+
+func (db *DB) ListJoinCodes(gatewayID string) ([]GatewayJoinCode, error) {
+	list := []GatewayJoinCode{}
+	err := db.listSealed(bucketJoinCodes, func(_ string, data []byte) error {
+		var c GatewayJoinCode
+		if err := db.decodeSetting(data, &c); err != nil {
+			return err
+		}
+		if gatewayID == "" || c.GatewayID == gatewayID {
+			list = append(list, c)
+		}
+		return nil
+	})
+	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt < list[j].CreatedAt })
+	return list, err
+}
+
+func (db *DB) DeleteJoinCode(id string) error { return db.deleteSealed(bucketJoinCodes, id) }
+
+// ValidateResellerBuckets proves every sealed master record decrypts
+// and parses with the loaded master key, before startup migration.
+// Missing buckets (pre-master databases) are fine.
+func (db *DB) ValidateResellerBuckets() error {
+	if db == nil || db.bolt == nil {
+		return errors.New("database is not open")
+	}
+	checks := []struct {
+		bucket []byte
+		decode func(data []byte) (string, error)
+	}{
+		{bucketResellers, func(d []byte) (string, error) {
+			var r Reseller
+			err := db.decodeSetting(d, &r)
+			if err == nil && (r.ID == "" || r.Username == "") {
+				err = fmt.Errorf("reseller id/username empty")
+			}
+			if err == nil && r.NodeMode != "" && r.NodeMode != NodeModeMaster && r.NodeMode != NodeModeOwn {
+				err = fmt.Errorf("reseller node_mode %q invalid", r.NodeMode)
+			}
+			return r.ID, err
+		}},
+		{bucketResellerWallets, func(d []byte) (string, error) {
+			var w ResellerWallet
+			err := db.decodeSetting(d, &w)
+			if err == nil {
+				switch w.BillingMode {
+				case BillingLegacy, BillingTrial, BillingPayg, "":
+				default:
+					err = fmt.Errorf("wallet billing_mode %q invalid", w.BillingMode)
+				}
+			}
+			if err == nil && w.BalanceMicro < 0 {
+				err = fmt.Errorf("wallet balance negative")
+			}
+			return w.ResellerID, err
+		}},
+		{bucketResellerWalletTx, func(d []byte) (string, error) {
+			var tx ResellerWalletTx
+			err := db.decodeSetting(d, &tx)
+			return tx.ID, err
+		}},
+		{bucketResellerUserBill, func(d []byte) (string, error) {
+			var b ResellerUserBilling
+			err := db.decodeSetting(d, &b)
+			return b.UserID, err
+		}},
+		{bucketGateways, func(d []byte) (string, error) {
+			var g Gateway
+			err := db.decodeSetting(d, &g)
+			if err == nil {
+				switch g.ApprovalStatus {
+				case GatewayAwaitingJoin, GatewayPendingApproval, GatewayApproved, GatewayRejected, "":
+				default:
+					err = fmt.Errorf("gateway approval_status %q invalid", g.ApprovalStatus)
+				}
+			}
+			return g.ID, err
+		}},
+		{bucketNodes, func(d []byte) (string, error) {
+			var n LogicalNode
+			err := db.decodeSetting(d, &n)
+			if err == nil && (n.GatewayID == "" || n.TenantID == "") {
+				err = fmt.Errorf("logical node gateway/tenant empty")
+			}
+			return n.ID, err
+		}},
+		{bucketJoinCodes, func(d []byte) (string, error) {
+			var c GatewayJoinCode
+			err := db.decodeSetting(d, &c)
+			if err == nil && c.CodeHash == "" {
+				err = fmt.Errorf("join code hash empty")
+			}
+			return c.ID, err
+		}},
+	}
+	for _, check := range checks {
+		err := db.listSealed(check.bucket, func(key string, data []byte) error {
+			id, err := check.decode(data)
+			if err != nil {
+				return fmt.Errorf("validate %s %q: %w", check.bucket, key, err)
+			}
+			if id != key {
+				return fmt.Errorf("validate %s: stored id %q does not match bucket key %q", check.bucket, id, key)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	// Settings-shaped sanity: every record must be a JSON object once
+	// unsealed (decodeSetting above already enforces the envelope).
+	_ = json.Valid
+	return nil
+}

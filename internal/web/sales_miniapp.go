@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"sort"
@@ -115,12 +116,17 @@ type miniAppRequest struct {
 	PlanID     string `json:"plan_id"`
 	ClientID   string `json:"client_id"`
 	CouponCode string `json:"coupon_code"`
-	PayMethod  string `json:"pay_method"` // wallet|online|card
+	PayMethod  string `json:"pay_method"` // wallet|online|card|wallet_online|wallet_card (split, buy/renew/panel_buy only)
 	GatewayID  string `json:"online_id"`
 	Amount     int64  `json:"amount"`
 	Receipt    string `json:"receipt"`
-	Text       string `json:"text"`
-	TicketID   int64  `json:"ticket_id"`
+	// ExpectedWalletShare is the split wallet share the page
+	// quoted; when present, a balance that no longer yields
+	// exactly that share refuses the order instead of silently
+	// changing the external amount on the receipt/gateway.
+	ExpectedWalletShare *int64 `json:"expected_wallet_share"`
+	Text                string `json:"text"`
+	TicketID            int64  `json:"ticket_id"`
 }
 
 // handleMiniAppAPI is the mini app's JSON API. Caller (the webhook
@@ -210,13 +216,49 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		if req.Action == "renew" {
 			kind = "renewal"
 		}
-		order, payURL, err := rt.createPlanOrder(u, kind, plan, req.ClientID,
+		if isSplitPayMethod(req.PayMethod) && req.ExpectedWalletShare != nil {
+			discount := int64(0)
+			if req.CouponCode != "" {
+				d, reason := rt.couponDiscountFor(req.CouponCode, plan.Price, u.ID)
+				if reason == "" {
+					discount = d
+				}
+			}
+			if splitWalletShare(u.WalletBalance, plan.Price-discount) != *req.ExpectedWalletShare {
+				fail("balance_changed")
+				return
+			}
+		}
+		order, payURL, note, err := rt.createPlanOrder(u, kind, plan, req.ClientID,
 			req.CouponCode, req.PayMethod, req.GatewayID, req.Receipt)
-		rt.miniAppOrderResult(writeJSON, lang, order, payURL, err)
-	case "topup":
-		order, payURL, err := rt.createTopupOrder(u, req.Amount,
+		rt.miniAppOrderResult(writeJSON, lang, order, payURL, note, err)
+	case "panel_buy", "panel_charge", "panel_trial":
+		// Master bot only: createPanelOrder refuses reseller scope
+		// and sell_mode=dns. Panel buy may split wallet+external;
+		// charging the panel wallet may not (same rule as top-up).
+		kind := map[string]string{
+			"panel_buy": "panel", "panel_charge": "panel_wallet",
+			"panel_trial": "panel_trial",
+		}[req.Action]
+		amount := req.Amount
+		if kind == "panel" {
+			if min := ws.loadPaygSettings().PanelMinBalance; amount < min {
+				amount = min
+			}
+		}
+		if kind == "panel" && isSplitPayMethod(req.PayMethod) &&
+			req.ExpectedWalletShare != nil &&
+			splitWalletShare(u.WalletBalance, amount) != *req.ExpectedWalletShare {
+			fail("balance_changed")
+			return
+		}
+		order, payURL, note, err := rt.createPanelOrder(u, kind, amount,
 			req.PayMethod, req.GatewayID, req.Receipt)
-		rt.miniAppOrderResult(writeJSON, lang, order, payURL, err)
+		rt.miniAppOrderResult(writeJSON, lang, order, payURL, note, err)
+	case "topup":
+		order, payURL, note, err := rt.createTopupOrder(u, req.Amount,
+			req.PayMethod, req.GatewayID, req.Receipt)
+		rt.miniAppOrderResult(writeJSON, lang, order, payURL, note, err)
 	case "gift":
 		amount, reason := rt.redeemGift(u, req.CouponCode)
 		if reason != "" {
@@ -265,7 +307,7 @@ func tgUserShim(u *miniAppUser) tgUser {
 
 func (rt *salesBotRuntime) miniAppOrderResult(
 	writeJSON func(int, map[string]any), lang string,
-	order *salesBotOrder, payURL string, err error) {
+	order *salesBotOrder, payURL, note string, err error) {
 	if err != nil {
 		if ce, ok := err.(*checkoutError); ok {
 			writeJSON(http.StatusOK, map[string]any{
@@ -284,10 +326,17 @@ func (rt *salesBotRuntime) miniAppOrderResult(
 	}
 	payload := map[string]any{
 		"ok": true, "order_id": order.ID, "status": order.Status,
-		"price": order.Price, "state": rt.miniAppState(rt.walletUser(order.TelegramUserID)),
+		"price": order.Price, "wallet_used": order.WalletUsed,
+		"external_due": orderExternalDue(order),
+		"state":        rt.miniAppState(rt.walletUser(order.TelegramUserID)),
 	}
 	if payURL != "" {
 		payload["pay_url"] = payURL
+	}
+	if note != "" {
+		// Plain text for the page (the bot keeps the <code> card).
+		payload["note"] = html.UnescapeString(strings.NewReplacer(
+			"<code>", "", "</code>", "").Replace(note))
 	}
 	writeJSON(http.StatusOK, payload)
 }
@@ -328,6 +377,8 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		orders = append(orders, map[string]any{
 			"id": o.ID, "code": sbOrderCode(o.ID), "kind": o.Kind,
 			"status": o.Status, "price": o.Price, "created_at": o.CreatedAt,
+			"pay_method": o.PayMethod, "wallet_used": o.WalletUsed,
+			"external_due": orderExternalDue(o),
 		})
 	}
 	txns := []map[string]any{}
@@ -361,7 +412,29 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 	}
 	invited, earned := rt.referralStats(u.ID)
 	brand := strings.TrimSpace(rt.cfg.BrandName)
+	// Panel section (master bot only; reseller scope and
+	// sell_mode=dns report enabled=false and the page hides it).
+	panel := map[string]any{"enabled": rt.ws.panelSellEnabled()}
+	if rt.ws.panelSellEnabled() {
+		settings := rt.ws.loadPaygSettings()
+		panel["min_balance"] = settings.PanelMinBalance
+		panel["min_charge"] = settings.MinCharge
+		panel["fixed_hourly"] = settings.FixedHourly
+		panel["user_hourly"] = settings.UserHourly
+		if existing := rt.ws.resellerByTelegramID(u.ID); existing != nil {
+			balance := int64(0)
+			if wallet, _ := rt.ws.db.GetResellerWallet(existing.ID); wallet != nil {
+				balance = wallet.BalanceMicro / paygMicro
+			}
+			panel["has_panel"] = true
+			panel["username"] = existing.Username
+			panel["balance"] = balance
+		} else {
+			panel["has_panel"] = false
+		}
+	}
 	return map[string]any{
+		"dns_enabled": rt.ws.dnsSellEnabled(), "panel": panel,
 		"lang": lang, "brand": brand,
 		"rules_accepted": rt.rulesAccepted(u),
 		"rules_fa":       rt.rulesFA(), "rules_en": rt.rulesEN(),

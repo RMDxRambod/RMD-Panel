@@ -74,6 +74,24 @@ type Client struct {
 	// (unix seconds) already applied locally, so a re-sent snapshot
 	// does not zero the counter twice.
 	TrafficManualResetAt int64 `json:"traffic_manual_reset_at"`
+
+	// OwnerResellerID is the tenant that owns this account; "" is a
+	// master (admin) account, which is what every record written
+	// before resellers existed decodes as.
+	OwnerResellerID string `json:"owner_reseller_id,omitempty"`
+	// NodeID is the logical node (tenant) this account is assigned
+	// to for node-master config sync; "" serves on this server's own
+	// DNS engine only.
+	NodeID string `json:"node_id,omitempty"`
+	// ServiceSuspended is computed at read time, never stored: the
+	// owning reseller panel is suspended (PAYG balance exhausted,
+	// trial over, panel disabled/expired), so Enabled reads false
+	// while StoredEnabled keeps the operator's own toggle. Saving
+	// such a record back preserves StoredEnabled (see SaveClient),
+	// so suspension never destroys the account's own state and a
+	// later charge returns the user exactly as they were.
+	ServiceSuspended bool `json:"service_suspended,omitempty"`
+	StoredEnabled    bool `json:"-"`
 }
 
 // Policy represents a rule toggle or custom domain list

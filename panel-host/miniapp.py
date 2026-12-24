@@ -505,6 +505,10 @@ class MiniApp:
             "code": dns_sales.order_code(o["id"]), "id": o["id"],
             "title": o["offer_title"] or o["kind"],
             "price": int(o["price"] or 0), "status": o["status"],
+            "payment_method": o["payment_method"],
+            "wallet_amount": dns_sales.order_wallet_amount(o),
+            "external_amount":
+                dns_sales.order_external_amount(o),
             "status_text": master.order_status_label(
                 o["status"], "fa"),
             "created_text": master.fmt_ts(o["created_at"]),
@@ -664,17 +668,47 @@ class MiniApp:
 
     def _pay(self, conn, settings, user, kind, amount, method,
              create, discount_code="", discount_off=0):
-        """Create + settle one order. create(method) -> order row."""
-        if not dns_sales.payment_method_enabled(
+        """Create + settle one order.
+
+        create(method, wallet_amount) -> order row; wallet_amount
+        is the full price for a wallet order, None for a split
+        order (create_order deducts min(balance, price) itself),
+        and 0 otherwise. Split methods are 'split:card' and
+        'split:gateway:<id>': wallet share deducted at creation,
+        card/gateway collects only the external share. Split is
+        never offered for a wallet/panel-wallet charge.
+        """
+        split = dns_sales.is_split_method(method)
+        base = dns_sales.split_base_method(method)
+        if split:
+            if kind in ("wallet", "panel_wallet") or (
+                    base != "card" and
+                    not base.startswith("gateway:")):
+                raise MiniAppError(
+                    dns_sales.method_disabled_text("fa"))
+            if not dns_sales.payment_method_enabled(
+                    settings, base, kind) or not \
+                    dns_sales.payment_method_enabled(
+                        settings, "wallet", kind):
+                raise MiniAppError(
+                    dns_sales.method_disabled_text("fa"))
+            balance = dns_sales.wallet_balance(
+                conn, self.scope, user["id"])
+            if not 0 < balance < amount:
+                raise MiniAppError(
+                    "پرداخت ترکیبی وقتی ممکن است که موجودی کیف "
+                    "پول بیشتر از صفر و کمتر از مبلغ سفارش باشد.")
+        elif not dns_sales.payment_method_enabled(
                 settings, method, kind):
             raise MiniAppError(dns_sales.method_disabled_text("fa"))
 
-        def make(m):
-            # Order creation reserves the discount use atomically;
-            # a code that filled up since the price was shown is a
-            # buyer-facing error, not a 500.
+        def make(m, wallet_amount=0):
+            # Order creation reserves the discount use and any
+            # wallet share atomically; a code that filled up
+            # since the price was shown is a buyer-facing error,
+            # not a 500.
             try:
-                return create(m)
+                return create(m, wallet_amount)
             except dns_sales.ProvisionError as exc:
                 conn.rollback()
                 raise MiniAppError(str(exc))
@@ -683,14 +717,10 @@ class MiniApp:
                 raise MiniAppError("کیف پول فعلاً غیرفعال است.")
             if kind in ("wallet", "panel_wallet"):
                 raise MiniAppError("شارژ از خود کیف پول ممکن نیست.")
-            order = make("wallet")
-            try:
-                dns_sales.wallet_move(
-                    conn, self.scope, user["id"], -amount,
-                    "purchase", order["id"], now=self.app.now())
-            except dns_sales.ProvisionError:
-                conn.rollback()
+            if dns_sales.wallet_balance(
+                    conn, self.scope, user["id"]) < amount:
                 raise MiniAppError("موجودی کیف پول کافی نیست.")
+            order = make("wallet", amount)
             try:
                 order, delivery = dns_sales.approve_order(
                     self.app, conn, order["id"], "wallet", lang="fa")
@@ -709,7 +739,7 @@ class MiniApp:
                     "order_code": dns_sales.order_code(order["id"]),
                     "message": "✅ پرداخت و تحویل انجام شد.",
                     "delivery": _plain(delivery)}
-        if method == "card":
+        if base == "card":
             cfg = settings.get("config") or {}
             if cfg.get("card_show_after_first"):
                 prior = conn.execute(
@@ -721,44 +751,56 @@ class MiniApp:
                         "شماره کارت بعد از اولین پرداخت موفق "
                         "نمایش داده می‌شود؛ از درگاه یا پشتیبانی "
                         "استفاده کنید.")
-            order = make("card")
+            order = make(method, None if split else 0)
             conn.commit()
             self.bot.notify_admin_order(
                 conn, settings, settings["token"], order)
+            shares = {
+                "wallet_amount":
+                    dns_sales.order_wallet_amount(order),
+                "external_amount":
+                    dns_sales.order_external_amount(order)}
             if (settings.get("config") or {}).get(
                     "card_review_mode") == "none":
                 dns_sales.process_auto_receipts(self.app, conn)
                 fresh = dns_sales.get_order(conn, order["id"])
                 if fresh is not None and fresh["status"] == "approved":
-                    return {"status": "approved",
-                            "order_code": dns_sales.order_code(
-                                order["id"]),
-                            "message": "✅ رسید تأیید و تحویل "
-                                       "انجام شد؛ جزئیات در ربات "
-                                       "ارسال شد."}
-            return {"status": "pending",
-                    "order_code": dns_sales.order_code(order["id"]),
-                    "message": "🧾 رسید ثبت شد و در انتظار تأیید "
-                               "مدیر است."}
-        if method.startswith("gateway:"):
-            gateway_id = method.split(":", 1)[1]
+                    return dict(
+                        {"status": "approved",
+                         "order_code": dns_sales.order_code(
+                             order["id"]),
+                         "message": "✅ رسید تأیید و تحویل "
+                                    "انجام شد؛ جزئیات در ربات "
+                                    "ارسال شد."}, **shares)
+            split_line = dns_sales.order_split_text(order)
+            return dict(
+                {"status": "pending",
+                 "order_code": dns_sales.order_code(order["id"]),
+                 "message": "🧾 رسید ثبت شد و در انتظار تأیید "
+                            "مدیر است." +
+                            (("\n" + split_line)
+                             if split_line else "")}, **shares)
+        if base.startswith("gateway:"):
+            gateway_id = base.split(":", 1)[1]
             import gateways as gw
-            order = make(method)
+            order = make(method, None if split else 0)
             conn.commit()
+            external = dns_sales.order_external_amount(order)
             callback = dns_sales.gateway_callback_url(
                 self.app, conn, self.scope, gateway_id, order["id"])
             config = (settings.get("gateways") or {}).get(
                 gateway_id) or {}
             try:
                 result = gw.create_payment(
-                    gateway_id, config, amount, order["id"], callback,
-                    http=self.app.gateway_http())
+                    gateway_id, config, external, order["id"],
+                    callback, http=self.app.gateway_http())
                 url, ref = result[0], result[1]
                 note = result[2] if len(result) > 2 else ""
             except Exception:
                 # Reject through reject_order so a reserved
-                # discount use is released (custom gateways take
-                # this same path; nothing gateway-specific changes).
+                # discount use and a split wallet share are
+                # released (custom gateways take this same path;
+                # nothing gateway-specific changes).
                 dns_sales.reject_order(
                     conn, order["id"], "gateway",
                     now=self.app.now())
@@ -769,12 +811,18 @@ class MiniApp:
                 "UPDATE sales_orders SET gateway_ref=?,updated_at=? "
                 "WHERE id=?", (ref, self.app.now(), order["id"]))
             conn.commit()
+            split_line = dns_sales.order_split_text(order)
             return {"status": "pending",
                     "order_code": dns_sales.order_code(order["id"]),
                     "payment_url": url, "note": _plain(note),
+                    "wallet_amount":
+                        dns_sales.order_wallet_amount(order),
+                    "external_amount": external,
                     "message": "برای پرداخت روی دکمه پرداخت بزنید؛ "
                                "بعد از پرداخت موفق تحویل خودکار "
-                               "انجام می‌شود."}
+                               "انجام می‌شود." +
+                               (("\n" + split_line)
+                                if split_line else "")}
         raise MiniAppError("روش پرداخت معتبر نیست.")
 
     def _amount_off(self, conn, settings, user, offer, code):
@@ -847,7 +895,8 @@ class MiniApp:
                 str(body.get("discount_code") or "").strip())
             method = str(body.get("method") or "")
             receipt = str(body.get("receipt_text") or "").strip()
-            if method == "card" and len(receipt) < 4:
+            if method in ("card", "split:card") and \
+                    len(receipt) < 4:
                 raise MiniAppError("رسید کارت‌به‌کارت را به‌صورت "
                                    "متن وارد کنید.")
             pending_limit = int((settings.get("config") or {}).get(
@@ -864,12 +913,15 @@ class MiniApp:
                         "سفارش در انتظار شما زیاد است.")
             return self._pay(
                 conn, settings, user, "dns", amount, method,
-                lambda m: dns_sales.create_order(
+                lambda m, w=0: dns_sales.create_order(
                     conn, self.scope, offer, uid, user["username"],
-                    receipt_text=receipt if m == "card" else "",
-                    receipt_kind="text" if m == "card" else "",
+                    receipt_text=receipt if m in (
+                        "card", "split:card") else "",
+                    receipt_kind="text" if m in (
+                        "card", "split:card") else "",
                     renew_user_id=renew_id, now=self.app.now(),
                     price=amount, payment_method=m,
+                    wallet_amount=w,
                     discount_code=code, discount_off=off))
         if name == "wallet/charge":
             cfg = settings.get("config") or {}
@@ -888,7 +940,7 @@ class MiniApp:
                     "انتخاب کنید.")
             return self._pay(
                 conn, settings, user, "wallet", amount, method,
-                lambda m: dns_sales.create_wallet_order(
+                lambda m, w=0: dns_sales.create_wallet_order(
                     conn, self.scope, amount, uid, user["username"],
                     receipt_file_id=receipt if m == "card" else "",
                     receipt_kind="photo" if m == "card" else "",
@@ -1204,7 +1256,7 @@ class MiniApp:
                 return self._pay(
                     conn, settings, user, "panel_wallet", amount,
                     method,
-                    lambda m: dns_sales.create_panel_wallet_order(
+                    lambda m, w=0: dns_sales.create_panel_wallet_order(
                         conn, amount, uid, reseller["id"],
                         user["username"],
                         receipt_file_id=receipt
@@ -1581,6 +1633,8 @@ function vWallet(){
  h+='<div class="card"><h2>🧾 سفارش‌های من</h2>'+
  (data.orders.length?data.orders.map(o=>'<p class="muted"><b>'+esc(o.code)+'</b> · '+
   esc(o.title)+' · '+fa(o.price)+' تومان · '+esc(o.status_text)+
+  (o.wallet_amount&&o.external_amount?'<br>👛 از کیف پول: '+fa(o.wallet_amount)+
+   ' تومان · پرداخت بیرونی: '+fa(o.external_amount)+' تومان':"")+
   (o.reject_reason?"<br>❌ "+esc(o.reject_reason):"")+
   (o.status==="rejected"?'<br><button class="ghost" onclick="resendReceipt(\\''+o.id+
    '\\')">ارسال رسید جدید</button>':"")+"</p>").join(""):
@@ -1650,14 +1704,31 @@ let payCtx=null;
 function openSheet(html){$("sheetBox").innerHTML=html;$("sheet").className="sheet open";}
 window.closeSheet=()=>{$("sheet").className="sheet";};
 $("sheet").addEventListener("click",e=>{if(e.target.id==="sheet")closeSheet();});
-function paySheet(title,amount,methods,extra){
- payCtx={method:(methods[0]||{}).id||"",extra:extra||""};
+function paySheet(title,amount,methods,extra,allowSplit){
+ // Split payment (buy only, never a wallet/panel charge): a
+ // partial balance covers part of the price, card/gateway the
+ // rest. Full wallet shows only when the balance covers it.
+ const balance=(data.wallet&&data.wallet.balance)||0;
+ const splitOk=allowSplit&&methods.some(m=>m.id==="wallet")&&
+  balance>0&&balance<amount;
+ let shown=[];
+ methods.forEach(m=>{
+  if(m.id==="wallet"){if(balance>=amount)shown.push(m);return;}
+  if(splitOk)shown.push({id:"split:"+m.id,label:
+   "کیف پول + "+(m.id==="card"?"کارت":m.label)+" ("+
+   fa(balance)+" تومان از کیف پول، "+fa(amount-balance)+
+   " تومان "+(m.id==="card"?"کارت‌به‌کارت":"آنلاین")+")"});
+  shown.push(m);});
+ payCtx={method:(shown[0]||{}).id||"",extra:extra||"",
+  amount:amount,balance:balance};
  openSheet('<h2 style="margin:0 0 8px">'+esc(title)+'</h2>'+
- '<p class="muted">مبلغ قابل پرداخت: <b class="price">'+fa(amount)+' تومان</b></p>'+
+ '<p class="muted">مبلغ قابل پرداخت: <b class="price">'+fa(amount)+' تومان</b>'+
+ (allowSplit?'<br>موجودی کیف پول: '+fa(balance)+' تومان':"")+'</p>'+
  (extra||"")+
- '<div id="methods">'+methods.map(m=>'<button class="method'+
+ '<div id="methods">'+shown.map(m=>'<button class="method'+
   (m.id===payCtx.method?" sel":"")+'" data-m="'+esc(m.id)+'" onclick="pickMethod(this)">'+
-  (m.id==="card"?"💳 ":m.id==="wallet"?"👛 ":"🌐 ")+esc(m.label)+"</button>").join("")+"</div>"+
+  (m.id==="card"?"💳 ":m.id==="wallet"?"👛 ":
+   m.id.indexOf("split:")===0?"👛 ":"🌐 ")+esc(m.label)+"</button>").join("")+"</div>"+
  '<div id="cardBox"></div>'+
  '<button class="block" id="payBtn" onclick="submitPay()">پرداخت</button>'+
  '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');
@@ -1665,8 +1736,12 @@ function paySheet(title,amount,methods,extra){
 window.pickMethod=el=>{if(!el)return;payCtx.method=el.dataset.m;
  document.querySelectorAll(".method").forEach(b=>b.classList.toggle("sel",b===el));
  const walletCharge=payCtx.path==="wallet/charge"||payCtx.path==="panel/charge";
- $("cardBox").innerHTML=payCtx.method==="card"&&data.card?
-  '<p class="muted">مبلغ را کارت‌به‌کارت به کارت زیر واریز کنید و '+
+ const splitCard=payCtx.method==="split:card";
+ $("cardBox").innerHTML=(payCtx.method==="card"||splitCard)&&data.card?
+  '<p class="muted">'+(splitCard?
+   fa(payCtx.balance)+' تومان از کیف پول شما کم می‌شود؛ فقط سهم کارت‌به‌کارت ('+
+   fa(payCtx.amount-payCtx.balance)+' تومان) را به کارت زیر واریز کنید و ':
+   'مبلغ را کارت‌به‌کارت به کارت زیر واریز کنید و ')+
   (walletCharge?'فقط عکس رسید را انتخاب کنید؛ متن قبول نمی‌شود.':'رسید را متنی وارد کنید.')+
   ' بعد از تأیید مدیر، تحویل خودکار انجام می‌شود.</p><div class="mono">'+
   esc(data.card.number)+'</div><p class="muted">به نام: '+esc(data.card.holder)+'</p>'+
@@ -1706,7 +1781,7 @@ window.checkout=(offerId,renew)=>{
  const o=data.offers.find(x=>x.id===offerId);if(!o)return;
  payCtx={path:"buy",body:{offer_id:offerId,renew_user_id:renew||""},idem:idem()};
  paySheet((renew?"تمدید: ":"خرید: ")+o.title,o.price,data.methods,
-  '<label>کد تخفیف (اختیاری)</label><input id="discount" placeholder="کد تخفیف">');
+  '<label>کد تخفیف (اختیاری)</label><input id="discount" placeholder="کد تخفیف">',true);
  payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};payCtx.idem=idem();};
 window.chargeWallet=amt=>{
  const amount=amt||Number(digits(($("chargeAmt")||{}).value));
@@ -1753,7 +1828,12 @@ window.registerIp=id=>simple("sub/register-ip",
 window.resetIp=id=>simple("sub/reset-ip",{sub_id:id});
 window.autoRenew=(id,on)=>simple("sub/auto-renew",{sub_id:id,enabled:on});
 window.resendReceipt=id=>{
+ const o=(data.orders||[]).find(x=>x.id===id);
  openSheet('<h2 style="margin:0 0 8px">ارسال رسید جدید</h2>'+
+ (o&&o.wallet_amount&&o.external_amount?
+  '<p class="muted">👛 از کیف پول: '+fa(o.wallet_amount)+
+  ' تومان (دوباره از موجودی شما کم می‌شود) · سهم کارت‌به‌کارت: '+
+  fa(o.external_amount)+' تومان</p>':"")+
  '<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'+
  '<button class="block" onclick="submitResend(\\''+id+'\\')">ارسال</button>'+
  '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');};

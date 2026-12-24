@@ -18,13 +18,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"whiteprivatedns/internal/netutil"
 )
 
 // Online payment for the sales bot, mirroring the host panel's gateway
-// contract (panel-host/gateways.py) for the gateways that verify
-// server-to-server with no extra state: Zarinpal, TonPay, BluPal and
+// contract (panel-host/gateways.py) for every gateway it offers:
+// Zarinpal, Tronado, TonPay, CubePay, BluPal, Variza, AbanGateway,
+// NOWPayments, Plisio, AtlasPay, Rialit, Tetraminator, Residesh and
 // the signed custom API / payment connector (identical canonical
 // signing, so a connector built for the host works here unchanged).
+// The ten adapters after BluPal live in sales_gateway_extra.go.
 //
 // Money rules, same as the host: a buyer return proves nothing; an
 // order is paid only after the gateway itself confirms the exact
@@ -50,18 +54,74 @@ type salesGatewayDef struct {
 	Label  string // fa buyer label
 	LabelE string
 	Fields []salesGatewayField
-	// Custom marks the operator-base-URL gateways (SSRF surface).
+	// Custom marks the signed custom API / payment connector
+	// (operator base URL + optional buyer label).
 	Custom bool
+	// BaseURL marks gateways whose operator-configured base_url is
+	// an SSRF surface (AbanGateway, Residesh): same public-HTTPS
+	// validation and pinned dialling as the custom gateways.
+	BaseURL bool
+}
+
+// salesPanelWebhookGateways mirrors the host's
+// PANEL_WEBHOOK_GATEWAYS: the seller registers the panel webhook
+// URL in the gateway's own panel (no per-order callback), so the
+// callback arrives without an order id and the order is resolved
+// by gateway reference.
+var salesPanelWebhookGateways = map[string]bool{
+	"blupal": true, "variza": true, "atlaspay": true, "rialit": true,
 }
 
 var salesGatewayDefs = []salesGatewayDef{
 	{ID: "zarinpal", Label: "زرین‌پال", LabelE: "Zarinpal", Fields: []salesGatewayField{
 		{Name: "merchant_id", Label: "مرچنت آیدی", LabelE: "Merchant ID", Secret: true},
 	}},
+	{ID: "tronado", Label: "ترونادو (ترون)", LabelE: "Tronado (TRX)", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+		{Name: "wallet_address", Label: "آدرس کیف پول TRX", LabelE: "TRX wallet"},
+		{Name: "ipn_secret", Label: "کلید امضای IPN", LabelE: "IPN signing key", Secret: true},
+		{Name: "wage_percent_optional", Label: "درصد کارمزد از فروشنده (اختیاری)", LabelE: "Fee % from seller (optional)"},
+	}},
 	{ID: "tonpay", Label: "تون‌پی", LabelE: "TonPay", Fields: []salesGatewayField{
 		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
 	}},
+	{ID: "cubepay", Label: "کیوب‌پی", LabelE: "CubePay", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+		{Name: "fee_optional", Label: "کارمزد (٪ تا ۱۰۰، بالاتر مبلغ ثابت؛ اختیاری)", LabelE: "Fee (% up to 100, else fixed Toman; optional)"},
+	}},
 	{ID: "blupal", Label: "بلوپال", LabelE: "BluPal", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+	}},
+	{ID: "variza", Label: "واریزا", LabelE: "Variza", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+		{Name: "webhook_secret", Label: "سیکرت وب‌هوک", LabelE: "Webhook secret", Secret: true},
+	}},
+	{ID: "abangateway", Label: "آبان گیت‌وی", LabelE: "AbanGateway", BaseURL: true, Fields: []salesGatewayField{
+		{Name: "base_url", Label: "آدرس پایه درگاه (https)", LabelE: "Gateway base URL"},
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+	}},
+	{ID: "nowpayments", Label: "ناوپیمنتس (کریپتو)", LabelE: "NOWPayments", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+		{Name: "ipn_secret", Label: "سیکرت IPN", LabelE: "IPN secret", Secret: true},
+		{Name: "toman_per_usd", Label: "نرخ هر دلار به تومان", LabelE: "Toman per USD"},
+	}},
+	{ID: "plisio", Label: "پلیسیو (ترون)", LabelE: "Plisio (TRX)", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+		{Name: "toman_per_trx", Label: "نرخ هر ترون به تومان", LabelE: "Toman per TRX"},
+	}},
+	{ID: "atlaspay", Label: "اطلس‌پی", LabelE: "AtlasPay", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+		{Name: "webhook_secret_optional", Label: "سیکرت وب‌هوک (اختیاری)", LabelE: "Webhook secret (optional)", Secret: true},
+	}},
+	{ID: "rialit", Label: "ریالیت", LabelE: "Rialit", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+		{Name: "trusted_ips_optional", Label: "IPهای مجاز وب‌هوک (اختیاری)", LabelE: "Trusted webhook IPs (optional)"},
+	}},
+	{ID: "tetraminator", Label: "تترامیناتور", LabelE: "Tetraminator", Fields: []salesGatewayField{
+		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
+	}},
+	{ID: "residesh", Label: "رسیدش (کارت دقیق)", LabelE: "Residesh", BaseURL: true, Fields: []salesGatewayField{
+		{Name: "base_url", Label: "آدرس پایه درگاه (https)", LabelE: "Gateway base URL"},
 		{Name: "api_key", Label: "کلید API", LabelE: "API key", Secret: true},
 	}},
 	{ID: "custom_api", Label: "پرداخت آنلاین", LabelE: "Online payment", Custom: true, Fields: []salesGatewayField{
@@ -119,7 +179,7 @@ func (c *salesGatewayConfig) configured(def salesGatewayDef) bool {
 			return false
 		}
 	}
-	if def.Custom && validatePublicHTTPSBase(c.field("base_url")) != nil {
+	if (def.Custom || def.BaseURL) && validatePublicHTTPSBase(c.field("base_url")) != nil {
 		return false
 	}
 	return true
@@ -154,9 +214,11 @@ func cleanGatewayLabel(s string) string {
 // pinnedHost, when non-empty, is the operator-configured host whose
 // DNS answers must all be global and which is dialled pinned.
 type salesGatewayRequest struct {
-	Method     string
-	URL        string
-	JSONBody   any
+	Method   string
+	URL      string // may carry a query string (Plisio create is a GET)
+	JSONBody any
+	// FormBody, when set, is sent form-encoded instead of JSON.
+	FormBody   url.Values
 	Headers    map[string]string
 	PinnedHost string
 }
@@ -169,6 +231,8 @@ var salesGatewayDo = func(ctx context.Context, req salesGatewayRequest) (int, ma
 			return 0, nil, fmt.Errorf("gateway request encode failed")
 		}
 		body = bytes.NewReader(raw)
+	} else if req.FormBody != nil {
+		body = strings.NewReader(req.FormBody.Encode())
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, req.Method, req.URL, body)
 	if err != nil {
@@ -176,7 +240,11 @@ var salesGatewayDo = func(ctx context.Context, req salesGatewayRequest) (int, ma
 	}
 	if req.JSONBody != nil {
 		httpReq.Header.Set("Content-Type", "application/json")
+	} else if req.FormBody != nil {
+		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
+	// Same identity the host panel sends (gateways.py default_http).
+	httpReq.Header.Set("User-Agent", "RMD-PANEL/1.0")
 	for k, v := range req.Headers {
 		httpReq.Header.Set(k, v)
 	}
@@ -213,7 +281,7 @@ var salesGatewayDo = func(ctx context.Context, req salesGatewayRequest) (int, ma
 func validatePublicHTTPSBase(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" ||
-		u.User != nil || u.Fragment != "" {
+		u.User != nil || u.Fragment != "" || u.RawQuery != "" {
 		return fmt.Errorf("base_url must be a public https URL")
 	}
 	if net.ParseIP(u.Hostname()) != nil || !strings.Contains(u.Hostname(), ".") {
@@ -324,12 +392,15 @@ func gwCleanRef(v any) string {
 
 // --- create / verify ----------------------------------------------------------
 
-// gatewayCreate starts a payment and returns the buyer redirect URL
-// and the gateway reference to store on the order.
+// gatewayCreate starts a payment and returns the buyer redirect URL,
+// the gateway reference to store on the order, and an optional
+// buyer-facing note (fa, Telegram HTML built by the adapter: the
+// exact payable amount, or Residesh's exact-amount card, where the
+// URL is empty). Mirrors gateways.py create_payment.
 func gatewayCreate(ctx context.Context, def salesGatewayDef, cfg *salesGatewayConfig,
-	amount int64, orderID, callbackURL string) (string, string, error) {
+	amount int64, orderID, callbackURL string) (string, string, string, error) {
 	if amount <= 0 || orderID == "" || !cfg.configured(def) {
-		return "", "", fmt.Errorf("gateway not configured")
+		return "", "", "", fmt.Errorf("gateway not configured")
 	}
 	switch def.ID {
 	case "zarinpal":
@@ -344,13 +415,13 @@ func gatewayCreate(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 			},
 		})
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		authority := gwCleanRef(gwDig(data, "data", "authority"))
 		if authority == "" {
-			return "", "", fmt.Errorf("zarinpal request failed")
+			return "", "", "", fmt.Errorf("zarinpal request failed")
 		}
-		return "https://www.zarinpal.com/pg/StartPay/" + authority, authority, nil
+		return "https://www.zarinpal.com/pg/StartPay/" + authority, authority, "", nil
 	case "tonpay":
 		_, data, err := salesGatewayDo(ctx, salesGatewayRequest{
 			Method:  http.MethodPost,
@@ -361,7 +432,7 @@ func gatewayCreate(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 			},
 		})
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		payURL := gwHTTPSURL(data["invoice_url"])
 		if payURL == "" {
@@ -369,9 +440,9 @@ func gatewayCreate(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 		}
 		ref := gwCleanRef(data["invoice_id"])
 		if payURL == "" || ref == "" {
-			return "", "", fmt.Errorf("tonpay invoice failed")
+			return "", "", "", fmt.Errorf("tonpay invoice failed")
 		}
-		return payURL, ref, nil
+		return payURL, ref, "", nil
 	case "blupal":
 		_, data, err := salesGatewayDo(ctx, salesGatewayRequest{
 			Method:   http.MethodPost,
@@ -380,36 +451,43 @@ func gatewayCreate(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 			JSONBody: map[string]any{"amount": amount * 10}, // rial
 		})
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		payURL := gwHTTPSURL(data["payment_link"])
 		ref := gwCleanRef(data["invoice_id"])
 		if data["success"] != true || payURL == "" || ref == "" {
-			return "", "", fmt.Errorf("blupal invoice failed")
+			return "", "", "", fmt.Errorf("blupal invoice failed")
 		}
-		return payURL, ref, nil
-	default: // custom_api / payment_connector
+		return payURL, ref, "", nil
+	case "custom_api", "payment_connector":
 		return customGatewayCreate(ctx, def, cfg, amount, orderID, callbackURL)
+	default:
+		return extraGatewayCreate(ctx, def, cfg, amount, orderID, callbackURL)
 	}
 }
 
 // gatewayVerify confirms a payment server-to-server. params are the
-// callback's query/form values; rawBody/headers carry a signed
-// webhook when one arrived. ok is true only when the gateway itself
-// confirms the exact amount for this order.
+// callback's merged query/form/JSON values with their original
+// types (the host's params dict); rawBody/headers carry a signed
+// webhook when one arrived, clientIP is the callback's source
+// address (Rialit's trusted-IP check). ok is true only when the
+// gateway itself confirms the exact amount for this order.
 func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayConfig,
-	amount int64, order *salesBotOrder, params url.Values,
-	rawBody []byte, headers http.Header) (bool, string) {
+	amount int64, order *salesBotOrder, params map[string]any,
+	rawBody []byte, headers http.Header, clientIP string) (bool, string) {
 	if amount <= 0 || order == nil || !cfg.configured(def) {
 		return false, ""
 	}
+	if params == nil {
+		params = map[string]any{}
+	}
 	switch def.ID {
 	case "zarinpal":
-		authority := params.Get("Authority")
+		authority := gwParamStr(params, "Authority")
 		if authority == "" {
 			authority = order.GatewayRef
 		}
-		if status := params.Get("Status"); status != "" && status != "OK" {
+		if status, present := gwParam(params, "Status"); present && status != "OK" {
 			return false, ""
 		}
 		if authority == "" || (order.GatewayRef != "" && authority != order.GatewayRef) {
@@ -437,9 +515,12 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 	case "tonpay":
 		invoiceID := order.GatewayRef
 		if invoiceID == "" {
-			invoiceID = params.Get("invoice_id")
+			invoiceID = gwParamStr(params, "invoice_id")
 		}
-		if invoiceID == "" || (params.Get("invoice_id") != "" && params.Get("invoice_id") != invoiceID) {
+		if invoiceID == "" {
+			return false, ""
+		}
+		if v, present := gwParam(params, "invoice_id"); present && pyStr(v) != invoiceID {
 			return false, ""
 		}
 		_, data, err := salesGatewayDo(ctx, salesGatewayRequest{
@@ -449,7 +530,7 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 		})
 		if err != nil || gwString(data["order_id"]) != order.ID ||
 			data["status"] != "completed" ||
-			!(data["paid"] == true || data["paid"] == "true") ||
+			!gwPaidFlag(data["paid"]) ||
 			!gwAmountOK(data["request_amount"], amount) ||
 			data["final_amount"] == nil {
 			return false, ""
@@ -458,9 +539,12 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 	case "blupal":
 		invoiceID := order.GatewayRef
 		if invoiceID == "" {
-			invoiceID = params.Get("invoice_id")
+			invoiceID = gwParamStr(params, "invoice_id")
 		}
 		if invoiceID == "" {
+			return false, ""
+		}
+		if event, present := gwParam(params, "event"); present && event != "payment.completed" {
 			return false, ""
 		}
 		_, data, err := salesGatewayDo(ctx, salesGatewayRequest{
@@ -476,8 +560,10 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 			return false, ""
 		}
 		return true, "blupal:" + invoiceID
-	default:
+	case "custom_api", "payment_connector":
 		return customGatewayVerify(ctx, def, cfg, amount, order, rawBody, headers)
+	default:
+		return extraGatewayVerify(ctx, def, cfg, amount, order, params, rawBody, headers, clientIP)
 	}
 }
 
@@ -551,13 +637,13 @@ func customBase(cfg *salesGatewayConfig) (string, string, error) {
 }
 
 func customGatewayCreate(ctx context.Context, def salesGatewayDef, cfg *salesGatewayConfig,
-	amount int64, orderID, callbackURL string) (string, string, error) {
+	amount int64, orderID, callbackURL string) (string, string, string, error) {
 	if u, err := url.Parse(callbackURL); err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-		return "", "", fmt.Errorf("callback_url must be https")
+		return "", "", "", fmt.Errorf("callback_url must be https")
 	}
 	base, host, err := customBase(cfg)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	idem := customIdempotencyKey(def.ID, orderID)
 	body := map[string]any{
@@ -576,15 +662,15 @@ func customGatewayCreate(ctx context.Context, def salesGatewayDef, cfg *salesGat
 		Headers: headers, PinnedHost: host,
 	})
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	ref := gwCleanRef(data["ref"])
 	payURL := gwHTTPSURL(data["payment_url"])
 	if status < 200 || status >= 300 || !customEchoOK(data, orderID, amount, "pending", "") ||
 		ref == "" || payURL == "" {
-		return "", "", fmt.Errorf("custom gateway order failed")
+		return "", "", "", fmt.Errorf("custom gateway order failed")
 	}
-	return payURL, ref, nil
+	return payURL, ref, "", nil
 }
 
 func customGatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayConfig,
@@ -647,8 +733,73 @@ func customGatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGat
 
 // --- payment callback ---------------------------------------------------------
 
+// resolveGatewayCallbackOrder finds the order a callback belongs
+// to. With an order id in the URL it is that order (gateway must
+// match). Panel-registered webhooks (salesPanelWebhookGateways and
+// friends) carry no order id: like the host, resolve by the
+// gateway reference the webhook echoes (invoice_id/slug/txn_id/
+// orderId/token/id/PaymentId/PaymentID, nested data.id; a stored
+// composite ref "gatewayOrder:extra" matches its first part,
+// newest order first), then by the order ref it echoes back
+// (order_id/order_number/merchantOrderRef/ref, top level or nested
+// under data). The gateway must match either way; verification
+// itself still has to confirm the payment.
+func resolveGatewayCallbackOrder(rt *salesBotRuntime, gatewayID, orderID string,
+	params map[string]any) *salesBotOrder {
+	if orderID != "" {
+		if order, exists := rt.state.Orders[orderID]; exists && order.GatewayID == gatewayID {
+			return order
+		}
+		return nil
+	}
+	data, _ := params["data"].(map[string]any)
+	candidates := []any{}
+	for _, key := range []string{"invoice_id", "slug", "txn_id", "orderId",
+		"token", "id", "PaymentId", "PaymentID"} {
+		candidates = append(candidates, params[key])
+	}
+	if data != nil {
+		candidates = append(candidates, data["id"])
+	}
+	for _, candidate := range candidates {
+		if candidate == nil || candidate == "" {
+			continue
+		}
+		ref := pyStr(candidate)
+		var best *salesBotOrder
+		for _, order := range rt.state.Orders {
+			if order.GatewayID != gatewayID || order.GatewayRef == "" {
+				continue
+			}
+			if order.GatewayRef != ref && !strings.HasPrefix(order.GatewayRef, ref+":") {
+				continue
+			}
+			if best == nil || order.CreatedAt > best.CreatedAt ||
+				(order.CreatedAt == best.CreatedAt && order.ID > best.ID) {
+				best = order
+			}
+		}
+		if best != nil {
+			return best
+		}
+	}
+	for _, key := range []string{"order_id", "order_number", "merchantOrderRef", "ref"} {
+		value := params[key]
+		if !gwTruthy(value) && data != nil {
+			value = data[key]
+		}
+		if !gwTruthy(value) {
+			continue
+		}
+		if order, exists := rt.state.Orders[pyStr(value)]; exists && order.GatewayID == gatewayID {
+			return order
+		}
+	}
+	return nil
+}
+
 // handleGatewayCallback is the public return/webhook endpoint for
-// online payments (?pay=callback&gw=<id>&order=<id> on the webhook
+// online payments (?pay=callback&gw=<id>[&order=<id>] on the webhook
 // path). It trusts nothing in the request: the order must be
 // awaiting payment, attempts are capped, and the gateway itself
 // must confirm the exact amount server-to-server before anything is
@@ -688,31 +839,51 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 	gatewayID := r.URL.Query().Get("gw")
 	orderID := r.URL.Query().Get("order")
 	def, ok := salesGatewayDefByID(gatewayID)
-	if !ok || orderID == "" {
+	if !ok {
 		fail()
 		return
 	}
-	// Callback params: query plus form body (some gateways POST).
-	// A signed webhook's raw JSON body is read separately below.
+	// Callback params, merged like the host: query, then form body,
+	// then JSON body (later wins), types preserved. The raw body
+	// and headers are kept untouched for webhook signatures.
+	params := map[string]any{}
+	for k, vs := range r.URL.Query() {
+		if len(vs) > 0 {
+			params[k] = vs[0]
+		}
+	}
 	var rawBody []byte
 	if r.Method == http.MethodPost {
 		rawBody, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	}
-	params := r.URL.Query()
-	if r.Method == http.MethodPost &&
-		strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-		if form, err := url.ParseQuery(string(rawBody)); err == nil {
-			for k, vs := range form {
-				if params.Get(k) == "" && len(vs) > 0 {
-					params.Set(k, vs[0])
+	if len(rawBody) > 0 {
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+			if form, err := url.ParseQuery(string(rawBody)); err == nil {
+				for k, vs := range form {
+					if len(vs) > 0 {
+						params[k] = vs[0]
+					}
 				}
 			}
-			rawBody = nil // form posts are not signed webhooks
+		} else {
+			dec := json.NewDecoder(bytes.NewReader(rawBody))
+			dec.UseNumber()
+			var payload map[string]any
+			if err := dec.Decode(&payload); err == nil {
+				for k, v := range payload {
+					params[k] = v
+				}
+			}
 		}
 	}
+	verifyRaw := rawBody
+	if def.Custom &&
+		strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+		verifyRaw = nil // form posts are not signed custom webhooks
+	}
 	rt := ws.newSalesBotRuntime(r.Context(), bot)
-	order, exists := rt.state.Orders[orderID]
-	if !exists || order.GatewayID != gatewayID {
+	order := resolveGatewayCallbackOrder(rt, gatewayID, orderID, params)
+	if order == nil {
 		fail()
 		return
 	}
@@ -731,7 +902,11 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	cfg := rt.gatewayConfig(gatewayID)
-	verified, txID := gatewayVerify(r.Context(), def, cfg, order.Price, order, params, rawBody, r.Header)
+	// Split payment: verify only the external share the gateway
+	// collected (Price-WalletUsed); the wallet share was debited
+	// at order creation and is not the gateway's to confirm.
+	verified, txID := gatewayVerify(r.Context(), def, cfg, orderExternalDue(order), order,
+		params, verifyRaw, r.Header, netutil.ClientIP(r))
 	if !verified {
 		fail()
 		return

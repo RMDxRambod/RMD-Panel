@@ -69,7 +69,10 @@ type WebServer struct {
 	// salesBotMu serialises the in-binary sales bot: webhook updates, the
 	// reminder scheduler and bot-settings saves all mutate the same
 	// settings/state records, so they take turns instead of racing.
-	salesBotMu   sync.Mutex
+	salesBotMu sync.Mutex
+	// salesScope is "" for the master bot or a reseller ID while a
+	// reseller bot pass runs under salesBotMu (sales_shop_panel.go).
+	salesScope   string
 	loginLimiter *service.LoginAttemptTracker
 	// portalLimiter is the failure-based rate limit on the public
 	// subscriber portal (/sub, /api/sub, /ip). Built lazily so test
@@ -360,7 +363,24 @@ func (ws *WebServer) BuildHandler() http.Handler {
 		// per-bot secret header. It is deliberately not under the admin prefix:
 		// Telegram must reach it without knowing the hidden path.
 		if p == salesBotWebhookPath {
-			ws.handleSalesBotWebhook(w, r)
+			ws.handleSalesBotWebhookEntry(w, r)
+			return
+		}
+		// 2c. Reseller sales-bot webhooks: one scope per reseller,
+		// /telegram/sales-bot/webhook/<resellerID>, secret-gated per bot.
+		if strings.HasPrefix(p, salesBotWebhookPath+"/") {
+			ws.handleResellerSalesBotWebhook(w, r)
+			return
+		}
+		// 2d. Node-master join/heartbeat: outbound-only nodes dial
+		// these without knowing the admin path; the join code /
+		// Bearer credential is the gate.
+		if p == "/api/node/join" {
+			ws.handleNodeJoin(w, r)
+			return
+		}
+		if p == "/api/node/heartbeat" {
+			ws.handleNodeHeartbeat(w, r)
 			return
 		}
 
@@ -512,7 +532,11 @@ func (ws *WebServer) subscriberSurface() http.Handler {
 		// webhook URL is built on that origin (see salesBotWebhookURL),
 		// so this listener must answer it — secret-gated as everywhere.
 		if p == salesBotWebhookPath {
-			ws.handleSalesBotWebhook(w, r)
+			ws.handleSalesBotWebhookEntry(w, r)
+			return
+		}
+		if strings.HasPrefix(p, salesBotWebhookPath+"/") {
+			ws.handleResellerSalesBotWebhook(w, r)
 			return
 		}
 		if strings.HasPrefix(p, "/sub/") ||
@@ -764,6 +788,23 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	mux.HandleFunc("/api/settings/backup-bot/send", ws.requireAuth(ws.handleBackupBotSend))
 	mux.HandleFunc("/api/update/settings", ws.requireAuth(ws.handleUpdateSettings))
 	mux.HandleFunc("/api/update/rollback", ws.requireAuth(ws.handleUpdateRollback))
+	// Multi-tenant resellers + PAYG + node master. Management is
+	// admin-role only; a reseller session is scoped to its own
+	// tenant and refused by the role gate on every admin route.
+	mux.HandleFunc("/api/resellers", ws.requireAdminOnly(ws.handleAdminResellers))
+	mux.HandleFunc("/api/resellers/", ws.requireAdminOnly(ws.handleAdminResellerItem))
+	mux.HandleFunc("/api/payg/settings", ws.requireAdminOnly(ws.handlePaygSettings))
+	mux.HandleFunc("/api/nodes", ws.requireAdminOnly(ws.handleAdminNodes))
+	mux.HandleFunc("/api/nodes/", ws.requireAdminOnly(ws.handleAdminNodes))
+	mux.HandleFunc("/api/reseller/login", ws.handleResellerLogin)
+	mux.HandleFunc("/api/reseller/me", ws.requireReseller(ws.handleResellerMe))
+	mux.HandleFunc("/api/reseller/wallet", ws.requireReseller(ws.handleResellerWallet))
+	mux.HandleFunc("/api/reseller/clients", ws.requireReseller(ws.handleResellerClients))
+	mux.HandleFunc("/api/reseller/clients/", ws.requireReseller(ws.handleResellerClientItem))
+	mux.HandleFunc("/api/reseller/nodes", ws.requireReseller(ws.handleResellerNodes))
+	mux.HandleFunc("/api/reseller/nodes/", ws.requireReseller(ws.handleResellerNodes))
+	mux.HandleFunc("/api/reseller/settings", ws.requireReseller(ws.handleResellerSettings))
+	mux.HandleFunc("/api/reseller/sales", ws.requireReseller(ws.handleResellerSales))
 	mux.HandleFunc("/api/tls/issue", ws.requireAuth(ws.handleTLSSettings))
 	mux.HandleFunc("/api/tls/acme/status", ws.requireAuth(ws.handleACMEStatus))
 
@@ -817,7 +858,9 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 			// the one the regeneration flow sends the operator to. There is no
 			// separate login document: unauthenticated, the dashboard shell shows
 			// the sign-in overlay on any tab, so /login renders that shell.
-			"/login": true,
+			"/login":     true,
+			"/resellers": true,
+			"/servers":   true,
 		}
 
 		if spaRoutes[spaLookup(r.URL.Path)] {
@@ -1013,7 +1056,9 @@ func (ws *WebServer) Start() error {
 	ws.stopServerCtx = stopServerCtx
 	go ws.runBackupScheduler(serverCtx)
 	go ws.runAutoUpdate(serverCtx)
+	ws.recoverSalesScopeSwap()
 	go ws.runSalesBotScheduler(serverCtx)
+	go ws.runPaygScheduler(serverCtx)
 	ws.httpServer = &http.Server{
 		Addr:              addr,
 		Handler:           ws.BuildHandler(),

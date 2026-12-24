@@ -45,7 +45,21 @@ code{direction:ltr;unicode-bidi:embed;word-break:break-all}
 <main id="app" class="hide">
   <section id="tab-buy">
     <div id="plans"></div>
-    <div class="card">
+    <div class="card hide" id="panelCard">
+      <div><b>🖥 پنل فروش DNS</b></div>
+      <div class="muted" id="panelInfo"></div>
+      <input id="panelAmount" inputmode="numeric" class="hide" placeholder="مبلغ شارژ پنل به تومان">
+      <div id="panelButtons"></div>
+      <div id="panelCardBox" class="hide">
+        <div id="panelCardAmount" class="muted"></div>
+        <div class="muted">شماره کارت:</div>
+        <code id="panelCardNumber"></code>
+        <textarea id="panelReceipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
+        <button id="panelCardPay">ثبت سفارش با رسید</button>
+      </div>
+      <button class="ghost hide" id="panelTrial">🧪 تست پنل (۱ روز)</button>
+    </div>
+    <div class="card" id="dnsCard">
       <input id="coupon" placeholder="🎟 کد تخفیف (اختیاری)">
       <div class="row">
         <button class="ghost" id="couponCheck">بررسی کد</button>
@@ -53,6 +67,7 @@ code{direction:ltr;unicode-bidi:embed;word-break:break-all}
       <div id="dueLine" class="muted"></div>
       <div id="payButtons"></div>
       <div id="cardBox" class="hide">
+        <div id="cardAmount" class="muted"></div>
         <div class="muted">شماره کارت:</div>
         <code id="cardNumber"></code>
         <div class="muted" id="cardHolder"></div>
@@ -119,6 +134,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
 const initData = tg ? tg.initData : "";
 let S = null, selectedPlan = null, renewClient = "";
+let currentDue = null, cardMethod = "card";
 
 const $ = id => document.getElementById(id);
 const fmt = n => (n||0).toLocaleString("fa-IR") + " تومان";
@@ -132,12 +148,89 @@ async function api(action, extra){
   return r.json();
 }
 
+function selectedDue(){
+  if (currentDue !== null) return currentDue;
+  const p = (S.plans||[]).find(p=>p.id===selectedPlan);
+  return p ? p.price : null;
+}
+
 function payButtonsHTML(prefix){
   let h = "";
-  if (S.wallet_enabled) h += '<button data-pay="'+prefix+':wallet">👛 پرداخت با کیف پول ('+fmt(S.balance)+')</button>';
-  (S.online||[]).forEach(g=>{ h += '<button data-pay="'+prefix+':online:'+g.id+'">🌐 '+g.label+'</button>'; });
-  if (S.card_number) h += '<button class="ghost" data-pay="'+prefix+':card">💳 کارت‌به‌کارت</button>';
+  if (prefix === "panel"){
+    const P = S.panel||{}, amount = panelDue();
+    const split = !P.has_panel && S.wallet_enabled && amount !== null &&
+      S.balance > 0 && S.balance < amount;
+    if (S.wallet_enabled && amount !== null && S.balance >= amount)
+      h += '<button data-pay="panel:wallet">👛 پرداخت با کیف پول ('+fmt(S.balance)+')</button>';
+    if (split)
+      h += '<div class="muted">👛 پرداخت ترکیبی: سهم کیف پول '+fmt(S.balance)+
+        ' · باقی‌مانده '+fmt(amount - S.balance)+'</div>';
+    (S.online||[]).forEach(g=>{
+      if (split) h += '<button data-pay="panel:wallet_online:'+g.id+'">👛+🌐 کیف پول + '+g.label+
+        ' (باقی‌مانده '+fmt(amount - S.balance)+')</button>';
+      h += '<button data-pay="panel:online:'+g.id+'">🌐 '+g.label+'</button>';
+    });
+    if (S.card_number){
+      if (split) h += '<button data-pay="panel:wallet_card">👛+💳 کیف پول + کارت‌به‌کارت (باقی‌مانده '+
+        fmt(amount - S.balance)+')</button>';
+      h += '<button class="ghost" data-pay="panel:card">💳 کارت‌به‌کارت</button>';
+    }
+    return h;
+  }
+  if (prefix === "topup"){
+    // A wallet top-up is never paid from the wallet, split or not.
+    (S.online||[]).forEach(g=>{ h += '<button data-pay="topup:online:'+g.id+'">🌐 '+g.label+'</button>'; });
+    if (S.card_number) h += '<button class="ghost" data-pay="topup:card">💳 کارت‌به‌کارت</button>';
+    return h;
+  }
+  const due = selectedDue();
+  const couponUnchecked = $("coupon").value.trim() && currentDue === null;
+  const split = S.wallet_enabled && due !== null && S.balance > 0 && S.balance < due && !couponUnchecked;
+  if (S.wallet_enabled && (due === null || S.balance >= due))
+    h += '<button data-pay="buy:wallet">👛 پرداخت با کیف پول ('+fmt(S.balance)+')</button>';
+  if (split)
+    h += '<div class="muted">👛 پرداخت ترکیبی: سهم کیف پول '+fmt(S.balance)+
+      ' · باقی‌مانده '+fmt(due - S.balance)+'</div>';
+  (S.online||[]).forEach(g=>{
+    if (split) h += '<button data-pay="buy:wallet_online:'+g.id+'">👛+🌐 کیف پول + '+g.label+
+      ' (باقی‌مانده '+fmt(due - S.balance)+')</button>';
+    h += '<button data-pay="buy:online:'+g.id+'">🌐 '+g.label+'</button>';
+  });
+  if (S.card_number){
+    if (split) h += '<button data-pay="buy:wallet_card">👛+💳 کیف پول + کارت‌به‌کارت (باقی‌مانده '+
+      fmt(due - S.balance)+')</button>';
+    h += '<button class="ghost" data-pay="buy:card">💳 کارت‌به‌کارت</button>';
+  }
   return h;
+}
+
+function panelDue(){
+  const P = S.panel||{};
+  if (!P.enabled) return null;
+  if (P.has_panel){
+    const v = parseInt(($("panelAmount").value||"").replace(/[^0-9]/g,""),10)||0;
+    return v > 0 ? v : null;
+  }
+  return P.min_balance || null;
+}
+
+function renderPanel(){
+  const P = S.panel||{};
+  $("panelCard").classList.toggle("hide", !P.enabled);
+  if (!P.enabled) return;
+  if (P.has_panel){
+    $("panelInfo").textContent = "نام کاربری پنل: "+(P.username||"")+
+      " · موجودی پنل: "+fmt(P.balance)+" · حداقل شارژ: "+fmt(P.min_charge);
+    $("panelAmount").classList.remove("hide");
+    $("panelTrial").classList.add("hide");
+  } else {
+    $("panelInfo").textContent = "هزینه: ثابت "+fmt(P.fixed_hourly)+"/ساعت + هر کاربر فعال "+
+      fmt(P.user_hourly)+"/ساعت · حداقل موجودی شروع: "+fmt(P.min_balance);
+    $("panelAmount").classList.add("hide");
+    $("panelTrial").classList.remove("hide");
+  }
+  $("panelButtons").innerHTML = payButtonsHTML("panel");
+  $("panelCardNumber").textContent = S.card_number||"";
 }
 
 function render(){
@@ -156,8 +249,12 @@ function render(){
     (p.traffic_gb?p.traffic_gb+" گیگ":"نامحدود")+"</div></div><b>"+fmt(p.price)+"</b></div>").join("")
     || '<div class="card muted">پلنی برای فروش فعال نیست.</div>';
   document.querySelectorAll("[data-plan]").forEach(el=>el.onclick=()=>{
-    selectedPlan = el.dataset.plan; renewClient=""; $("dueLine").textContent=""; render();
+    selectedPlan = el.dataset.plan; renewClient=""; currentDue=null; $("dueLine").textContent=""; render();
   });
+  const dnsOff = S.dns_enabled === false;
+  $("plans").classList.toggle("hide", dnsOff);
+  $("dnsCard").classList.toggle("hide", dnsOff);
+  renderPanel();
   $("payButtons").innerHTML = payButtonsHTML("buy");
   $("topupButtons").innerHTML = payButtonsHTML("topup");
   bindPay();
@@ -182,7 +279,10 @@ function render(){
     msg("پلن تمدید را انتخاب و پرداخت کنید.", true);
   });
   $("orders").innerHTML = (S.orders||[]).map(o=>
-    "<div>"+o.code+" · "+fmt(o.price)+" · "+o.status+"</div>").join("") || "سفارشی نیست.";
+    "<div>"+o.code+" · "+fmt(o.price)+" · "+o.status+
+    (o.wallet_used && o.wallet_used < o.price ?
+      " · سهم کیف پول "+fmt(o.wallet_used)+" · باقی‌مانده "+fmt(o.external_due) : "")+
+    "</div>").join("") || "سفارشی نیست.";
   $("tickets").innerHTML = (S.tickets||[]).map(t=>
     '<div class="card"><b>تیکت #'+t.id+"</b> <span class='muted'>"+t.status+"</span>"+
     t.messages.map(m=>"<div><b>"+(m.from==="admin"?"پشتیبانی":"شما")+":</b> "+m.text+"</div>").join("")+
@@ -200,7 +300,25 @@ function bindPay(){
   document.querySelectorAll("[data-pay]").forEach(el=>el.onclick=async()=>{
     const parts = el.dataset.pay.split(":");
     const scope = parts[0], method = parts[1], gw = parts[2]||"";
-    if (method==="card"){
+    if (method==="card" || method==="wallet_card"){
+      if (scope==="buy"){
+        cardMethod = method;
+        const due = selectedDue();
+        $("cardAmount").textContent = method==="wallet_card" && due !== null ?
+          "مبلغ کل "+fmt(due)+" · سهم کیف پول "+fmt(S.balance)+
+          " · فقط باقی‌مانده را کارت‌به‌کارت کنید: "+fmt(due - S.balance) :
+          (due !== null ? "مبلغ قابل پرداخت: "+fmt(due) : "");
+      }
+      if (scope==="panel"){
+        cardMethod = method;
+        const due = panelDue();
+        $("panelCardAmount").textContent = method==="wallet_card" && due !== null ?
+          "مبلغ کل "+fmt(due)+" · سهم کیف پول "+fmt(S.balance)+
+          " · فقط باقی‌مانده را کارت‌به‌کارت کنید: "+fmt(due - S.balance) :
+          (due !== null ? "مبلغ قابل پرداخت: "+fmt(due) : "");
+        $("panelCardBox").classList.remove("hide");
+        return;
+      }
       $(scope==="buy"?"cardBox":"topupCardBox").classList.remove("hide");
       return;
     }
@@ -216,12 +334,39 @@ async function doPay(scope, method, gw, receipt){
     r = await api(renewClient?"renew":"buy", {
       plan_id:selectedPlan, client_id:renewClient,
       coupon_code:$("coupon").value.trim(),
-      pay_method:method, online_id:gw, receipt:receipt});
+      pay_method:method, online_id:gw, receipt:receipt,
+      expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});
+  } else if (scope==="panel"){
+    const P = S.panel||{};
+    const amount = panelDue();
+    if (!amount){ msg(P.has_panel ? "مبلغ شارژ پنل را وارد کنید." : "مبلغ پنل مشخص نیست."); return; }
+    r = await api(P.has_panel ? "panel_charge" : "panel_buy", {
+      amount:amount, pay_method:method, online_id:gw, receipt:receipt,
+      expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});
   } else {
     const amount = parseInt(($("topupAmount").value||"").replace(/[^0-9]/g,""),10)||0;
     r = await api("topup", {amount:amount, pay_method:method, online_id:gw, receipt:receipt});
   }
   if (!r.ok){ msg(r.message||"پرداخت انجام نشد."); return; }
+  if (r.note){
+    // Exact payable amount / exact-amount card: show it first;
+    // the pay link (when there is one) waits for the buyer's tap.
+    if (r.state) S = r.state;
+    renewClient = "";
+    render();
+    const m = $("msg");
+    m.style.color = "var(--ok)";
+    m.textContent = r.note;
+    if (r.pay_url){
+      const a = document.createElement("a");
+      a.href = r.pay_url;
+      a.textContent = "\n🌐 پرداخت";
+      a.style.color = "var(--accent)";
+      a.onclick = e => { if (tg && tg.openLink){ e.preventDefault(); tg.openLink(r.pay_url); } };
+      m.appendChild(a);
+    }
+    return;
+  }
   if (r.pay_url){
     msg("در حال انتقال به صفحهٔ پرداخت…", true);
     if (tg && tg.openLink) tg.openLink(r.pay_url); else location.href = r.pay_url;
@@ -230,7 +375,10 @@ async function doPay(scope, method, gw, receipt){
   if (r.state) S = r.state;
   renewClient = "";
   render();
-  msg(r.message || "✅ انجام شد. جزئیات در ربات ارسال شد.", true);
+  let done = r.message || "✅ انجام شد. جزئیات در ربات ارسال شد.";
+  if (r.wallet_used && r.wallet_used < r.price)
+    done += "\nسهم کیف پول "+fmt(r.wallet_used)+" کم شد · باقی‌مانده "+fmt(r.external_due);
+  msg(done, true);
 }
 
 function switchTab(name){
@@ -243,10 +391,25 @@ $("acceptRules").onclick = async()=>{ const r=await api("accept_rules"); if(r.ok
 $("couponCheck").onclick = async()=>{
   if (!selectedPlan){ msg("اول یک پلن انتخاب کنید."); return; }
   const r = await api("coupon_check", {plan_id:selectedPlan, coupon_code:$("coupon").value.trim()});
-  if (r.ok){ $("dueLine").textContent="تخفیف: "+fmt(r.discount)+" · قابل پرداخت: "+fmt(r.due); msg("کد تخفیف معتبر است.", true); }
+  if (r.ok){
+    currentDue = r.due;
+    $("dueLine").textContent="تخفیف: "+fmt(r.discount)+" · قابل پرداخت: "+fmt(r.due);
+    $("payButtons").innerHTML = payButtonsHTML("buy"); bindPay();
+    msg("کد تخفیف معتبر است.", true);
+  }
   else msg(r.message||"کد معتبر نیست.");
 };
-$("cardPay").onclick = ()=>doPay("buy","card","",$("receipt").value.trim());
+$("coupon").addEventListener("input", ()=>{ currentDue = null; });
+$("cardPay").onclick = ()=>doPay("buy",cardMethod,"",$("receipt").value.trim());
+$("panelCardPay").onclick = ()=>doPay("panel",cardMethod,"",$("panelReceipt").value.trim());
+$("panelAmount").addEventListener("input", ()=>{ renderPanel(); bindPay(); });
+$("panelTrial").onclick = async()=>{
+  const r = await api("panel_trial", {});
+  if (!r.ok){ msg(r.message||"تست پنل ممکن نشد."); return; }
+  if (r.state) S = r.state;
+  render();
+  msg(r.message || "✅ تست پنل فعال شد. جزئیات در ربات ارسال شد.", true);
+};
 $("topupCardPay").onclick = ()=>doPay("topup","card","",$("topupReceipt").value.trim());
 $("giftRedeem").onclick = async()=>{
   const r = await api("gift", {coupon_code:$("giftCode").value.trim()});

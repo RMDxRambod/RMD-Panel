@@ -102,7 +102,7 @@ func (rt *salesBotRuntime) miniAppURL() string {
 	if origin == "" {
 		return ""
 	}
-	return origin + salesBotWebhookPath + "?app=miniapp"
+	return origin + salesBotWebhookPath + rt.ws.salesScopePathSuffix() + "?app=miniapp"
 }
 
 func (rt *salesBotRuntime) gatewayCallbackURL(gatewayID, orderID string) string {
@@ -110,7 +110,19 @@ func (rt *salesBotRuntime) gatewayCallbackURL(gatewayID, orderID string) string 
 	if origin == "" {
 		return ""
 	}
-	return origin + salesBotWebhookPath + "?pay=callback&gw=" + gatewayID + "&order=" + orderID
+	return origin + salesBotWebhookPath + rt.ws.salesScopePathSuffix() + "?pay=callback&gw=" + gatewayID + "&order=" + orderID
+}
+
+// gatewayWebhookURL is the panel webhook address the seller
+// registers in a salesPanelWebhookGateways gateway's own panel:
+// same callback endpoint without an order id (the order is
+// resolved by gateway reference when the webhook lands).
+func (rt *salesBotRuntime) gatewayWebhookURL(gatewayID string) string {
+	origin := rt.ws.salesPublicOrigin()
+	if origin == "" {
+		return ""
+	}
+	return origin + salesBotWebhookPath + "?pay=callback&gw=" + gatewayID
 }
 
 // --- wallet ---------------------------------------------------------------------
@@ -167,13 +179,14 @@ func (rt *salesBotRuntime) walletTxnsFor(userID int64, limit int) []salesWalletT
 
 func walletTxnLabel(kind, lang string) string {
 	labels := map[string][2]string{
-		"topup_card":   {"شارژ کیف پول", "Wallet top-up"},
-		"topup_online": {"شارژ کیف پول (آنلاین)", "Wallet top-up (online)"},
-		"purchase":     {"خرید اشتراک", "Subscription purchase"},
-		"refund":       {"برگشت مبلغ", "Refund"},
-		"commission":   {"پورسانت زیرمجموعه", "Referral commission"},
-		"gift":         {"کد هدیه", "Gift code"},
-		"admin_adjust": {"اصلاح توسط مدیریت", "Admin adjustment"},
+		"topup_card":     {"شارژ کیف پول", "Wallet top-up"},
+		"topup_online":   {"شارژ کیف پول (آنلاین)", "Wallet top-up (online)"},
+		"purchase":       {"خرید اشتراک", "Subscription purchase"},
+		"panel_purchase": {"خرید پنل", "Panel purchase"},
+		"refund":         {"برگشت مبلغ", "Refund"},
+		"commission":     {"پورسانت زیرمجموعه", "Referral commission"},
+		"gift":           {"کد هدیه", "Gift code"},
+		"admin_adjust":   {"اصلاح توسط مدیریت", "Admin adjustment"},
 	}
 	pair, ok := labels[kind]
 	if !ok {
@@ -185,15 +198,101 @@ func walletTxnLabel(kind, lang string) string {
 	return pair[1]
 }
 
-// refundPaidOrder returns a paid order's money to the buyer's wallet
-// (rejection after online/wallet payment). Idempotent via Paid.
-func (rt *salesBotRuntime) refundPaidOrder(order *salesBotOrder) int64 {
-	if !order.Paid || order.Price <= 0 || order.Kind == "topup" {
+// --- split payment (wallet share + external share) -----------------------------
+//
+// Pay methods "wallet_online" / "wallet_card": when the balance
+// covers part of the due, WalletUsed = min(balance, due) is debited
+// at order creation and the gateway/card collects only the external
+// share Price-WalletUsed. Wallet top-ups (kind "topup") and panel
+// wallet charges (kind "panel_wallet") never split: paying a charge
+// partly from the very balance being charged would be circular.
+// Buying a panel (kind "panel") splits like a plan order.
+
+func isSplitPayMethod(payMethod string) bool {
+	return payMethod == "wallet_online" || payMethod == "wallet_card"
+}
+
+// orderExternalDue is the share the gateway/card must collect (and
+// the callback must verify) for an order: the whole Price unless a
+// wallet share was debited at creation.
+func orderExternalDue(order *salesBotOrder) int64 {
+	if order.WalletUsed >= order.Price {
 		return 0
 	}
+	if order.WalletUsed < 0 {
+		return order.Price
+	}
+	return order.Price - order.WalletUsed
+}
+
+// splitWalletShare is the wallet share for a due at the buyer's
+// current balance: min(balance, due), never negative.
+func splitWalletShare(balance, due int64) int64 {
+	if balance <= 0 || due <= 0 {
+		return 0
+	}
+	if balance > due {
+		return due
+	}
+	return balance
+}
+
+// debitWalletShare debits the split wallet share for a just-created
+// order and records it on the order. Caller saves state (the debit,
+// its ledger entry and the order commit together). ok=false means
+// nothing moved and the caller must drop the order.
+func (rt *salesBotRuntime) debitWalletShare(u *salesBotUser, order *salesBotOrder, due int64) bool {
+	share := splitWalletShare(u.WalletBalance, due)
+	if share > 0 {
+		kind := "purchase"
+		if order.Kind == "panel" {
+			kind = "panel_purchase"
+		}
+		if _, ok := rt.walletMove(u.ID, -share, kind, order.ID); !ok {
+			return false
+		}
+	}
+	order.WalletUsed = share
+	order.WalletRefunded = false
+	return true
+}
+
+// releaseWalletShare returns a debited wallet share to the buyer
+// exactly once (rejection, gateway-create failure, refund). Caller
+// saves state.
+func (rt *salesBotRuntime) releaseWalletShare(order *salesBotOrder) int64 {
+	if order.WalletUsed <= 0 || order.WalletRefunded {
+		return 0
+	}
+	order.WalletRefunded = true
+	rt.walletMove(order.TelegramUserID, order.WalletUsed, "refund", order.ID)
+	return order.WalletUsed
+}
+
+// refundPaidOrder returns an order's money to the buyer's wallet:
+// the debited wallet share always (even when the external share was
+// never paid, e.g. a rejected split card receipt or an abandoned
+// split online payment the admin rejects), plus the external share
+// when it was actually paid (Paid: verified online payment, or a
+// card receipt the admin had approved before provisioning failed).
+// Each share returns exactly once, so repeat calls return 0 and a
+// full-wallet order refunds Price once, never twice. A top-up is
+// never refunded here: its Price is the credit itself.
+func (rt *salesBotRuntime) refundPaidOrder(order *salesBotOrder) int64 {
+	if order.Price <= 0 || order.Kind == "topup" {
+		return 0
+	}
+	var total int64
+	if order.Paid && !order.ExternalRefunded {
+		order.ExternalRefunded = true
+		if external := orderExternalDue(order); external > 0 {
+			rt.walletMove(order.TelegramUserID, external, "refund", order.ID)
+			total += external
+		}
+	}
 	order.Paid = false
-	rt.walletMove(order.TelegramUserID, order.Price, "refund", order.ID)
-	return order.Price
+	total += rt.releaseWalletShare(order)
+	return total
 }
 
 func (rt *salesBotRuntime) notifyWalletCredited(order *salesBotOrder) {
@@ -438,7 +537,13 @@ func (rt *salesBotRuntime) referralStats(userID int64) (invited int, earned int6
 }
 
 // applyReferralCommission credits the buyer's referrer once per
-// approved paid plan order. Caller saves state.
+// approved paid plan order. The basis is the full Price, split or
+// not: commission is on the purchase value, exactly as for a
+// full-wallet purchase, and top-ups earn none, so the wallet share
+// is never commissioned twice. (There is no card cashback on the
+// server; if one is added its basis must be the external card
+// share only, or wallet money would earn cashback in a loop.)
+// Caller saves state.
 func (rt *salesBotRuntime) applyReferralCommission(order *salesBotOrder) {
 	percent := int64(rt.shop().ReferralPercent)
 	if order.CommissionCredited || order.Kind == "topup" ||
@@ -567,6 +672,8 @@ func checkoutErrText(lang, code string) string {
 		return couponReasonText(lang, strings.TrimPrefix(code, "coupon:"))
 	case code == "wallet_low":
 		return shopText(lang, "موجودی کیف پول کافی نیست؛ اول کیف پول را شارژ کنید.", "Wallet balance is not enough; top up your wallet first.")
+	case code == "balance_changed":
+		return shopText(lang, "موجودی کیف پول از وقتی سهم‌ها را دیدید تغییر کرده؛ صفحه را تازه کنید و دوباره انتخاب کنید.", "Your wallet balance changed since the shares were quoted; refresh and choose again.")
 	case code == "online_unavailable":
 		return shopText(lang, "پرداخت آنلاین در حال حاضر فعال نیست.", "Online payment is not available right now.")
 	case code == "https_required":
@@ -623,6 +730,16 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 	if order.Status == "approved" {
 		return nil
 	}
+	if isPanelOrderKind(order.Kind) {
+		if err := rt.settlePanelOrder(order); err != nil {
+			order.Status = "pending"
+			order.UpdatedAt = rt.now
+			rt.saveState()
+			rt.notifyAdminOrder(order)
+			return err
+		}
+		return nil
+	}
 	if order.Kind == "topup" {
 		order.Status = "approved"
 		order.UpdatedAt = rt.now
@@ -676,37 +793,64 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 }
 
 // startOnlinePayment creates the gateway payment for an awaiting
-// order and stores the gateway reference.
-func (rt *salesBotRuntime) startOnlinePayment(order *salesBotOrder, gatewayID string) (string, error) {
+// order and stores the gateway reference. It returns the buyer
+// redirect URL ("" for card-note gateways like Residesh) and the
+// adapter's buyer note (exact payable amount / exact card).
+func (rt *salesBotRuntime) startOnlinePayment(order *salesBotOrder, gatewayID string) (string, string, error) {
 	def, ok := salesGatewayDefByID(gatewayID)
 	cfg := rt.gatewayConfig(gatewayID)
 	if !ok || cfg == nil || !cfg.Enabled || !cfg.configured(def) {
-		return "", &checkoutError{"online_unavailable"}
+		return "", "", &checkoutError{"online_unavailable"}
 	}
 	callback := rt.gatewayCallbackURL(gatewayID, order.ID)
 	if callback == "" {
-		return "", &checkoutError{"https_required"}
+		return "", "", &checkoutError{"https_required"}
 	}
-	payURL, ref, err := gatewayCreate(rt.ctx, def, cfg, order.Price, order.ID, callback)
+	// Split payment: the gateway collects only the external share;
+	// the wallet share was already debited at order creation.
+	external := orderExternalDue(order)
+	if external <= 0 {
+		return "", "", &checkoutError{"online_unavailable"}
+	}
+	payURL, ref, note, err := gatewayCreate(rt.ctx, def, cfg, external, order.ID, callback)
 	if err != nil {
-		return "", &checkoutError{"online_unavailable"}
+		return "", "", &checkoutError{"online_unavailable"}
 	}
 	order.GatewayID = gatewayID
 	order.GatewayRef = ref
 	order.Status = "awaiting_payment"
 	order.UpdatedAt = rt.now
 	rt.saveState()
-	return payURL, nil
+	return payURL, note, nil
 }
 
 // createPlanOrder is the shared buy/renew checkout. payMethod:
-// wallet|online|card. For card, receiptText is required and the
+// wallet|online|card, or the split wallet_online|wallet_card (the
+// wallet share min(balance, due) is debited at creation and the
+// gateway/card collects only the rest; a balance covering the whole
+// due settles as a plain wallet payment, a zero balance as a plain
+// external payment). For card, receiptText is required and the
 // order waits for admin approval exactly like the bot flow. Returns
-// the order and, for online payment, the redirect URL.
+// the order and, for online payment, the redirect URL and note.
 func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan service.SalesPlan,
-	clientID, couponCode, payMethod, gatewayID, receiptText string) (*salesBotOrder, string, error) {
+	clientID, couponCode, payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
 	if !sbValidPlan(plan) {
-		return nil, "", &checkoutError{"plan_unavailable"}
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
+	if !rt.ws.dnsSellEnabled() {
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
+	if rt.ws.salesScope != "" && kind != "renewal" {
+		// Reseller bot: caps + suspension gate before any money moves.
+		if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil {
+			in := resellerClientInput{ProfilePlan: plan.ProfilePlan, TrafficLimitGB: plan.TrafficGB, MaxClients: 1}
+			if nodes := rt.ws.allowedNodeIDsFor(reseller); len(nodes) > 0 {
+				in.NodeID = nodes[0]
+			}
+			if err := rt.ws.checkResellerClientCaps(reseller, in, nil, rt.now); err != nil {
+				return nil, "", "", &checkoutError{"plan_unavailable"}
+			}
+		}
 	}
 	if kind != "renewal" {
 		kind = "new"
@@ -714,12 +858,12 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 	} else {
 		sub, ok := rt.state.Subscriptions[clientID]
 		if !ok || sub.TelegramUserID != u.ID || rt.clientFor(sub) == nil {
-			return nil, "", &checkoutError{"no_sub"}
+			return nil, "", "", &checkoutError{"no_sub"}
 		}
 		for _, o := range rt.state.Orders {
 			if o.Kind == "renewal" && o.PanelClientID == clientID &&
 				(o.Status == "pending" || o.Status == "provisioning" || o.Status == "awaiting_payment") {
-				return nil, "", &checkoutError{"duplicate"}
+				return nil, "", "", &checkoutError{"duplicate"}
 			}
 		}
 	}
@@ -727,7 +871,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 	if couponCode != "" {
 		d, reason := rt.couponDiscountFor(couponCode, plan.Price, u.ID)
 		if reason != "" {
-			return nil, "", &checkoutError{"coupon:" + reason}
+			return nil, "", "", &checkoutError{"coupon:" + reason}
 		}
 		discount = d
 		couponCode = normalizeCouponCode(couponCode)
@@ -736,98 +880,125 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 	if due == 0 {
 		payMethod = "free"
 	}
+	if isSplitPayMethod(payMethod) {
+		if !rt.walletEnabled() {
+			return nil, "", "", &checkoutError{"wallet_low"}
+		}
+		if splitWalletShare(u.WalletBalance, due) >= due {
+			// Nothing external left to collect: plain wallet payment.
+			payMethod = "wallet"
+		}
+	}
 	switch payMethod {
 	case "free":
 		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, "free")
 		order.Paid, order.PaidAt = true, rt.now
 		rt.saveState()
 		if err := rt.settlePaidOrder(order); err != nil {
-			return order, "", err
+			return order, "", "", err
 		}
-		return order, "", nil
+		return order, "", "", nil
 	case "wallet":
 		if !rt.walletEnabled() || u.WalletBalance < due {
-			return nil, "", &checkoutError{"wallet_low"}
+			return nil, "", "", &checkoutError{"wallet_low"}
 		}
 		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, "wallet")
 		if _, ok := rt.walletMove(u.ID, -due, "purchase", order.ID); !ok {
 			delete(rt.state.Orders, order.ID)
 			rt.releaseCouponUse(order)
-			return nil, "", &checkoutError{"wallet_low"}
+			return nil, "", "", &checkoutError{"wallet_low"}
 		}
 		order.WalletUsed = due
 		order.Paid, order.PaidAt = true, rt.now
 		rt.saveState()
 		if err := rt.settlePaidOrder(order); err != nil {
-			return order, "", err
+			return order, "", "", err
 		}
-		return order, "", nil
-	case "online":
-		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, "online")
+		return order, "", "", nil
+	case "online", "wallet_online":
+		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, payMethod)
+		if payMethod == "wallet_online" && !rt.debitWalletShare(u, order, due) {
+			rt.releaseCouponUse(order)
+			delete(rt.state.Orders, order.ID)
+			return nil, "", "", &checkoutError{"wallet_low"}
+		}
 		rt.saveState()
-		payURL, err := rt.startOnlinePayment(order, gatewayID)
+		payURL, note, err := rt.startOnlinePayment(order, gatewayID)
 		if err != nil {
-			// Nothing was charged; drop the shell order and free the code.
+			// The gateway never took the external share: return the
+			// debited wallet share exactly once, drop the shell
+			// order and free the code.
+			rt.releaseWalletShare(order)
 			rt.releaseCouponUse(order)
 			delete(rt.state.Orders, order.ID)
 			rt.saveState()
-			return nil, "", err
+			return nil, "", "", err
 		}
-		return order, payURL, nil
-	case "card":
+		return order, payURL, note, nil
+	case "card", "wallet_card":
 		if !sbValidCard(rt.cfg.CardNumber) {
-			return nil, "", &checkoutError{"card_missing"}
+			return nil, "", "", &checkoutError{"card_missing"}
 		}
 		if strings.TrimSpace(receiptText) == "" {
-			return nil, "", &checkoutError{"receipt_required"}
+			return nil, "", "", &checkoutError{"receipt_required"}
 		}
-		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, "card")
+		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, payMethod)
+		if payMethod == "wallet_card" && !rt.debitWalletShare(u, order, due) {
+			rt.releaseCouponUse(order)
+			delete(rt.state.Orders, order.ID)
+			return nil, "", "", &checkoutError{"wallet_low"}
+		}
 		order.Status = "pending"
 		order.ReceiptText = sbTruncateRunes(strings.TrimSpace(receiptText), 500)
 		rt.saveState()
 		rt.notifyAdminOrder(order)
-		return order, "", nil
+		return order, "", "", nil
 	}
-	return nil, "", &checkoutError{"plan_unavailable"}
+	return nil, "", "", &checkoutError{"plan_unavailable"}
 }
 
 // createTopupOrder charges the wallet by card receipt (admin
-// approval) or online payment (verified callback).
+// approval) or online payment (verified callback). Split payment
+// is refused: a top-up cannot be paid partly from the balance it
+// is charging.
 func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
-	payMethod, gatewayID, receiptText string) (*salesBotOrder, string, error) {
+	payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
+	if isSplitPayMethod(payMethod) || payMethod == "wallet" {
+		return nil, "", "", &checkoutError{"amount_invalid"}
+	}
 	if !rt.walletEnabled() {
-		return nil, "", &checkoutError{"wallet_low"}
+		return nil, "", "", &checkoutError{"wallet_low"}
 	}
 	if amount < shopTopupMin || amount > shopTopupMax {
-		return nil, "", &checkoutError{"amount_invalid"}
+		return nil, "", "", &checkoutError{"amount_invalid"}
 	}
 	plan := service.SalesPlan{Price: amount}
 	switch payMethod {
 	case "online":
 		order := rt.newShopOrder(u, "topup", plan, "", "", 0, "online")
 		rt.saveState()
-		payURL, err := rt.startOnlinePayment(order, gatewayID)
+		payURL, note, err := rt.startOnlinePayment(order, gatewayID)
 		if err != nil {
 			delete(rt.state.Orders, order.ID)
 			rt.saveState()
-			return nil, "", err
+			return nil, "", "", err
 		}
-		return order, payURL, nil
+		return order, payURL, note, nil
 	case "card":
 		if !sbValidCard(rt.cfg.CardNumber) {
-			return nil, "", &checkoutError{"card_missing"}
+			return nil, "", "", &checkoutError{"card_missing"}
 		}
 		if strings.TrimSpace(receiptText) == "" {
-			return nil, "", &checkoutError{"receipt_required"}
+			return nil, "", "", &checkoutError{"receipt_required"}
 		}
 		order := rt.newShopOrder(u, "topup", plan, "", "", 0, "card")
 		order.Status = "pending"
 		order.ReceiptText = sbTruncateRunes(strings.TrimSpace(receiptText), 500)
 		rt.saveState()
 		rt.notifyAdminOrder(order)
-		return order, "", nil
+		return order, "", "", nil
 	}
-	return nil, "", &checkoutError{"amount_invalid"}
+	return nil, "", "", &checkoutError{"amount_invalid"}
 }
 
 // completeOnlineOrder settles a verified online payment exactly

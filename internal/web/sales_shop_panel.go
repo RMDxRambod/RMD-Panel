@@ -1,0 +1,1127 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/crypto"
+	"whiteprivatedns/internal/database"
+)
+
+// Bot scopes + panel sales.
+//
+// Master scope (""): the existing sales bot. It may sell DNS, panels
+// or both (payg sell_mode).
+// Reseller scope (<resellerID>): the reseller's own sales bot — own
+// token, own state (sales_bot_state:<resellerID>), own webhook
+// (/telegram/sales-bot/webhook/<resellerID>), own plans/card/brand
+// and own gateway configs. It sells DNS only, never panels, and its
+// provisioned clients belong to that reseller.
+//
+// The bot runtime reads/writes the master setting keys, so a scoped
+// pass swaps the scoped bot+state into those keys under salesBotMu,
+// runs the exact same runtime, then persists the scoped records and
+// restores the master snapshot. A crash mid-swap is recovered from
+// the backup setting on the next scoped pass or server start.
+
+const salesScopeSwapBackupKey = "sales_scope_swap_backup"
+
+func (ws *WebServer) salesScopePathSuffix() string {
+	if ws.salesScope == "" {
+		return ""
+	}
+	return "/" + ws.salesScope
+}
+
+func salesBotStateKey(scope string) string {
+	if scope == "" {
+		return salesBotStateSettingKey
+	}
+	return salesBotStateSettingKey + ":" + scope
+}
+
+func (ws *WebServer) loadSalesBotStateForScope(scope string) *salesBotState {
+	st := &salesBotState{}
+	if ws.db != nil {
+		_ = ws.db.GetSetting(salesBotStateKey(scope), st)
+	}
+	if st.Users == nil {
+		st.Users = map[string]*salesBotUser{}
+	}
+	if st.Orders == nil {
+		st.Orders = map[string]*salesBotOrder{}
+	}
+	if st.Subscriptions == nil {
+		st.Subscriptions = map[string]*salesBotSubscription{}
+	}
+	if st.Requests == nil {
+		st.Requests = map[string]*salesBotRequest{}
+	}
+	if st.Reminders == nil {
+		st.Reminders = map[string]int64{}
+	}
+	if st.TrialClaims == nil {
+		st.TrialClaims = map[string]*salesBotTrialClaim{}
+	}
+	if st.BlockedUsers == nil {
+		st.BlockedUsers = map[string]bool{}
+	}
+	if st.LinkAttempts == nil {
+		st.LinkAttempts = map[string][]int64{}
+	}
+	if st.Coupons == nil {
+		st.Coupons = map[string]*salesCoupon{}
+	}
+	if st.Tickets == nil {
+		st.Tickets = map[string]*salesTicket{}
+	}
+	st.Shop.ensure()
+	return st
+}
+
+func (ws *WebServer) saveSalesBotStateForScope(scope string, st *salesBotState) {
+	_ = ws.db.SetSetting(salesBotStateKey(scope), st)
+}
+
+// resellerBotSettings builds the bot record a reseller scope runs
+// with: their token/brand/card/plans, master plans (filtered to the
+// allowed set) when they have not customised their own.
+func (ws *WebServer) resellerBotSettings(r *database.Reseller) salesBotSettings {
+	master := ws.loadSalesBot()
+	brand := r.BrandName
+	if brand == "" {
+		brand = r.Name
+	}
+	if brand == "" {
+		brand = r.Username
+	}
+	bot := salesBotSettings{
+		Enabled:          r.BotEnabled && r.Enabled,
+		Token:            r.BotToken,
+		BotUsername:      r.BotUsername,
+		WebhookSecret:    r.BotWebhookSecret,
+		WebhookURL:       r.BotWebhookURL,
+		WebhookConnected: r.BotWebhookConnected,
+		AdminID:          r.BotAdminTelegramID,
+		BrandName:        brand,
+		WelcomeFA:        r.BotWelcome,
+		RulesFA:          r.BotRules,
+		SupportFA:        r.BotSupport,
+		CardNumber:       r.BotCardNumber,
+		CardHolder:       r.BotCardHolder,
+		TrialEnabled:     r.BotTrialDays > 0,
+		TrialDays:        r.BotTrialDays,
+	}
+	if r.BotAdminTelegramID != "" {
+		bot.AlertTelegramID = r.BotAdminTelegramID
+		bot.OrderTelegramID = r.BotAdminTelegramID
+	}
+	if r.BotPlansJSON != "" {
+		_ = json.Unmarshal([]byte(r.BotPlansJSON), &bot.Plans)
+	}
+	if len(bot.Plans) == 0 {
+		for _, p := range master.Plans {
+			if len(r.AllowedPlans) == 0 || containsStr(r.AllowedPlans, p.ID) {
+				bot.Plans = append(bot.Plans, p)
+			}
+		}
+	}
+	return bot
+}
+
+func containsStr(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// persistResellerBotSettings writes bot-record changes made during a
+// scoped pass (admin screens inside the bot) back to the reseller.
+func (ws *WebServer) persistResellerBotSettings(r *database.Reseller, bot salesBotSettings) {
+	r.BotEnabled = bot.Enabled
+	if bot.Token != "" {
+		r.BotToken = bot.Token
+	}
+	r.BotUsername = bot.BotUsername
+	r.BotWebhookSecret = bot.WebhookSecret
+	r.BotWebhookURL = bot.WebhookURL
+	r.BotWebhookConnected = bot.WebhookConnected
+	if bot.AdminID != "" {
+		r.BotAdminTelegramID = bot.AdminID
+	}
+	if bot.BrandName != "" {
+		r.BrandName = bot.BrandName
+	}
+	r.BotSupport = bot.SupportFA
+	r.BotWelcome = bot.WelcomeFA
+	r.BotRules = bot.RulesFA
+	r.BotCardNumber, r.BotCardHolder = bot.CardNumber, bot.CardHolder
+	if bot.TrialEnabled {
+		r.BotTrialDays = bot.TrialDays
+	} else {
+		r.BotTrialDays = 0
+	}
+	if len(bot.Plans) > 0 {
+		if raw, err := json.Marshal(bot.Plans); err == nil {
+			r.BotPlansJSON = string(raw)
+		}
+	}
+	r.UpdatedAt = time.Now().Unix()
+	_ = ws.db.SaveReseller(*r)
+}
+
+type salesScopeSwap struct {
+	MasterBot   string `json:"master_bot"`
+	MasterState string `json:"master_state"`
+	Scope       string `json:"scope"`
+}
+
+// recoverSalesScopeSwap restores master bot/state after a crash
+// mid-swap. Caller holds salesBotMu (or is starting up).
+func (ws *WebServer) recoverSalesScopeSwap() {
+	rawMsg, ok, _ := ws.db.GetSettingRaw(salesScopeSwapBackupKey)
+	raw := string(rawMsg)
+	if !ok || raw == "" || raw == `""` {
+		return
+	}
+	var swap salesScopeSwap
+	if err := json.Unmarshal([]byte(raw), &swap); err == nil {
+		if swap.MasterBot != "" {
+			_ = ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage(swap.MasterBot))
+		}
+		if swap.MasterState != "" {
+			_ = ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage(swap.MasterState))
+		}
+	}
+	_ = ws.db.SetSettingRaw(salesScopeSwapBackupKey, json.RawMessage(`""`))
+}
+
+// withResellerBotScope runs fn with the reseller's bot+state swapped
+// into the runtime's setting keys. Caller holds salesBotMu.
+func (ws *WebServer) withResellerBotScope(r *database.Reseller, fn func()) {
+	ws.recoverSalesScopeSwap()
+	masterBotMsg, _, _ := ws.db.GetSettingRaw(salesBotSettingKey)
+	masterStateMsg, _, _ := ws.db.GetSettingRaw(salesBotStateSettingKey)
+	masterBot, masterState := string(masterBotMsg), string(masterStateMsg)
+	backup, _ := json.Marshal(salesScopeSwap{MasterBot: masterBot, MasterState: masterState, Scope: r.ID})
+	_ = ws.db.SetSettingRaw(salesScopeSwapBackupKey, backup)
+
+	bot := ws.resellerBotSettings(r)
+	if raw, err := json.Marshal(bot); err == nil {
+		_ = ws.db.SetSettingRaw(salesBotSettingKey, raw)
+	}
+	state := ws.loadSalesBotStateForScope(r.ID)
+	// Gateway configs live in state.Shop; seed from the reseller
+	// record when the scoped state has none yet.
+	if len(state.Shop.Gateways) == 0 && r.BotGatewaysJSON != "" {
+		_ = json.Unmarshal([]byte(r.BotGatewaysJSON), &state.Shop.Gateways)
+	}
+	if state.Shop.ReferralPercent == 0 && r.BotReferralPercent > 0 {
+		state.Shop.ReferralPercent = r.BotReferralPercent
+	}
+	ws.saveSalesBotStateForScope("", state)
+
+	ws.salesScope = r.ID
+	defer func() { ws.salesScope = "" }()
+	fn()
+
+	// Persist scoped records, then restore the master snapshot.
+	if raw, ok, _ := ws.db.GetSettingRaw(salesBotStateSettingKey); ok && len(raw) > 0 {
+		_ = ws.db.SetSettingRaw(salesBotStateKey(r.ID), raw)
+		var st salesBotState
+		if err := json.Unmarshal([]byte(raw), &st); err == nil && len(st.Shop.Gateways) > 0 {
+			if gw, err := json.Marshal(st.Shop.Gateways); err == nil {
+				r.BotGatewaysJSON = string(gw)
+			}
+			r.BotReferralPercent = st.Shop.ReferralPercent
+		}
+	}
+	if raw, ok, _ := ws.db.GetSettingRaw(salesBotSettingKey); ok && len(raw) > 0 {
+		var after salesBotSettings
+		if err := json.Unmarshal([]byte(raw), &after); err == nil {
+			ws.persistResellerBotSettings(r, after)
+		}
+	}
+	if masterBot != "" {
+		_ = ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage(masterBot))
+	} else {
+		_ = ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage("{}"))
+	}
+	if masterState != "" {
+		_ = ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage(masterState))
+	} else {
+		_ = ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage("{}"))
+	}
+	_ = ws.db.SetSettingRaw(salesScopeSwapBackupKey, json.RawMessage(`""`))
+	ws.sweepResellerBotClients(r)
+}
+
+// sweepResellerBotClients assigns ownership for clients the scoped
+// bot provisioned (orders + trials) that do not have an owner yet.
+func (ws *WebServer) sweepResellerBotClients(r *database.Reseller) {
+	if ws.clients == nil {
+		return
+	}
+	state := ws.loadSalesBotStateForScope(r.ID)
+	markers := map[string]bool{}
+	for id, o := range state.Orders {
+		if o.PanelClientID != "" {
+			markers[o.PanelClientID] = true
+		}
+		_ = id
+	}
+	for _, claim := range state.TrialClaims {
+		if claim.PanelClientID != "" {
+			markers[claim.PanelClientID] = true
+		}
+	}
+	if len(markers) == 0 {
+		return
+	}
+	changed := false
+	for clientID := range markers {
+		c, err := ws.db.GetClientRaw(clientID)
+		if err != nil || c.OwnerResellerID != "" {
+			continue
+		}
+		c.OwnerResellerID = r.ID
+		if c.NodeID == "" {
+			if nodes := ws.allowedNodeIDsFor(r); len(nodes) > 0 {
+				c.NodeID = nodes[0]
+			}
+		}
+		if err := ws.db.SaveClient(*c); err == nil {
+			ws.trackResellerUserBilling(c.ID, r.ID, time.Now().Unix())
+			changed = true
+		}
+	}
+	if changed {
+		ws.clients.Reload()
+		ws.bumpAllGatewayConfigs(time.Now().Unix())
+	}
+}
+
+// handleResellerSalesBotWebhook serves one reseller bot scope: the
+// Telegram webhook, its mini app and its online-payment callback,
+// all under /telegram/sales-bot/webhook/<resellerID>.
+func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *http.Request) {
+	resellerID := strings.Trim(strings.TrimPrefix(r.URL.Path, salesBotWebhookPath+"/"), "/")
+	reseller, err := ws.db.GetReseller(resellerID)
+	if err != nil || reseller == nil || !reseller.Enabled || reseller.BotToken == "" {
+		http.NotFound(w, r)
+		return
+	}
+	q := r.URL.Query()
+	switch {
+	case q.Get("app") == "miniapp" && r.Method == http.MethodGet:
+		ws.serveMiniAppPage(w, r)
+		return
+	case q.Get("app") == "api" && r.Method == http.MethodPost:
+		ws.salesBotMu.Lock()
+		defer ws.salesBotMu.Unlock()
+		ws.withResellerBotScope(reseller, func() {
+			ws.handleMiniAppAPI(w, r)
+		})
+		return
+	case q.Get("pay") == "callback":
+		ws.salesBotMu.Lock()
+		defer ws.salesBotMu.Unlock()
+		ws.withResellerBotScope(reseller, func() {
+			ws.handleGatewayCallback(w, r)
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	if reseller.BotWebhookSecret != "" &&
+		r.Header.Get("X-Telegram-Bot-Api-Secret-Token") != reseller.BotWebhookSecret {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var update salesBotUpdate
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&update); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	ws.salesBotMu.Lock()
+	defer ws.salesBotMu.Unlock()
+	ws.withResellerBotScope(reseller, func() {
+		ws.processSalesBotUpdate(r.Context(), ws.loadSalesBot(), update)
+	})
+}
+
+// reconcileResellerBot (re)connects a reseller bot webhook after a
+// token change, or disconnects it when cleared/disabled.
+func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Reseller) {
+	if r.BotToken == "" || !r.BotEnabled || !r.Enabled {
+		r.BotWebhookConnected = false
+		r.UpdatedAt = time.Now().Unix()
+		_ = ws.db.SaveReseller(*r)
+		return
+	}
+	if r.BotWebhookSecret == "" {
+		r.BotWebhookSecret = sbRandomHex(16)
+	}
+	origin := ws.salesPublicOrigin()
+	if origin == "" {
+		r.BotWebhookConnected = false
+		r.BotWebhookError = "https_required"
+		_ = ws.db.SaveReseller(*r)
+		return
+	}
+	webhookURL := origin + salesBotWebhookPath + "/" + r.ID
+	var me struct {
+		Username string `json:"username"`
+	}
+	if err := ws.telegramCall(ctx, r.BotToken, "getMe", nil, &me); err != nil {
+		r.BotWebhookConnected = false
+		r.BotWebhookError = "getMe failed"
+		_ = ws.db.SaveReseller(*r)
+		return
+	}
+	if me.Username != "" {
+		r.BotUsername = me.Username
+	}
+	payload := map[string]any{
+		"url": webhookURL, "secret_token": r.BotWebhookSecret,
+		"allowed_updates": []string{"message", "callback_query"},
+	}
+	if err := ws.telegramCall(ctx, r.BotToken, "setWebhook", payload, nil); err != nil {
+		r.BotWebhookConnected = false
+		r.BotWebhookError = "setWebhook failed"
+		_ = ws.db.SaveReseller(*r)
+		return
+	}
+	r.BotWebhookURL = webhookURL
+	r.BotWebhookConnected = true
+	r.BotWebhookError = ""
+	r.UpdatedAt = time.Now().Unix()
+	_ = ws.db.SaveReseller(*r)
+}
+
+// --- panel sales (master bot only) -------------------------------------------
+
+func (ws *WebServer) panelSellEnabled() bool {
+	if ws.salesScope != "" {
+		return false // a reseller bot never sells panels
+	}
+	mode := ws.loadPaygSettings().SellMode
+	return mode == "both" || mode == "panel"
+}
+
+func (ws *WebServer) dnsSellEnabled() bool {
+	if ws.salesScope != "" {
+		return true
+	}
+	mode := ws.loadPaygSettings().SellMode
+	return mode == "both" || mode == "dns"
+}
+
+func (ws *WebServer) resellerByTelegramID(tgID int64) *database.Reseller {
+	resellers, _ := ws.db.ListResellers()
+	for i := range resellers {
+		if tgID != 0 && resellers[i].TelegramUserID == strconv.FormatInt(tgID, 10) {
+			return &resellers[i]
+		}
+	}
+	return nil
+}
+
+// provisionPanel creates (or returns) the buyer's PAYG panel.
+func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*database.Reseller, string, error) {
+	ws := rt.ws
+	if ws.salesScope != "" {
+		return nil, "", fmt.Errorf("panel sale is master-only")
+	}
+	if existing := ws.resellerByTelegramID(order.TelegramUserID); existing != nil {
+		// Repeat purchase returns the existing panel; a paid panel
+		// order tops its wallet up instead of creating a second one.
+		if order.Kind == "panel" && order.Price > 0 {
+			_, _, _ = ws.creditResellerWallet(existing.ID, order.Price, "panel_purchase", order.ID, rt.now, "شارژ پنل")
+		}
+		return existing, "", nil
+	}
+	settings := ws.loadPaygSettings()
+	if settings.PanelSalesCap > 0 {
+		resellers, _ := ws.db.ListResellers()
+		if len(resellers) >= settings.PanelSalesCap {
+			return nil, "", fmt.Errorf("panel sales cap reached")
+		}
+	}
+	username := "rs-" + sbRandomHex(4)
+	password := sbRandomHex(6)
+	hash, err := crypto.HashPassword(password)
+	if err != nil {
+		return nil, "", err
+	}
+	now := time.Now().Unix()
+	reseller := &database.Reseller{
+		ID: sbRandomHex(8), Username: username, PasswordHash: hash,
+		Name: username, Enabled: true,
+		NodeMode:       database.NormalizeNodeMode(settings.PanelDefaultNodeMode),
+		TelegramUserID: strconv.FormatInt(order.TelegramUserID, 10),
+		CreatedAt:      now, UpdatedAt: now,
+	}
+	if reseller.NodeMode == database.NodeModeMaster {
+		nodes, _ := ws.db.ListLogicalNodes("")
+		for _, n := range nodes {
+			if n.Enabled {
+				if gw, err := ws.db.GetGateway(n.GatewayID); err == nil && gw.OwnerResellerID == "" && gw.ApprovalStatus == database.GatewayApproved && gw.Enabled {
+					reseller.AllowedNodeIDs = append(reseller.AllowedNodeIDs, n.ID)
+				}
+			}
+		}
+	}
+	if err := ws.db.SaveReseller(*reseller); err != nil {
+		return nil, "", err
+	}
+	wallet := &database.ResellerWallet{ResellerID: reseller.ID, CreatedAt: now, UpdatedAt: now}
+	if trial {
+		wallet.BillingMode = database.BillingTrial
+		wallet.TrialEndsAt = now + 24*3600
+		reseller.MaxUsers = 5
+		reseller.ExpiresAt = wallet.TrialEndsAt
+		_ = ws.db.SaveReseller(*reseller)
+	} else {
+		wallet.BillingMode = database.BillingPayg
+		wallet.LastBilledAt = now
+	}
+	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+		return nil, "", err
+	}
+	if order.Kind == "panel" && order.Price > 0 {
+		if _, _, err := ws.creditResellerWallet(reseller.ID, order.Price, "panel_purchase", order.ID, rt.now, "موجودی اولیه پنل"); err != nil {
+			return nil, "", err
+		}
+	}
+	return reseller, password, nil
+}
+
+func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Reseller, password string) string {
+	ws := rt.ws
+	settings := ws.loadPaygSettings()
+	wallet, _ := ws.db.GetResellerWallet(reseller.ID)
+	balance := int64(0)
+	if wallet != nil {
+		balance = wallet.BalanceMicro / paygMicro
+	}
+	lines := []string{
+		shopText(lang, "🖥 <b>پنل شما آماده است</b>", "🖥 <b>Your panel is ready</b>"), "",
+	}
+	if origin := ws.salesPublicOrigin(); origin != "" {
+		lines = append(lines, shopText(lang, "آدرس ورود:", "Login address:"),
+			"<code>"+sbEsc(origin+ws.adminPath()+"/resellers")+"</code>")
+	}
+	lines = append(lines,
+		fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "نام کاربری", "Username"), sbEsc(reseller.Username)))
+	if password != "" {
+		lines = append(lines,
+			fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "رمز عبور", "Password"), sbEsc(password)),
+			shopText(lang, "رمز را همین حالا ذخیره کنید؛ دوباره نشان داده نمی‌شود.",
+				"Save the password now; it will not be shown again."))
+	}
+	lines = append(lines, "",
+		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی پنل", "Panel balance"), sbFormatPrice(balance, lang)),
+		fmt.Sprintf(shopText(lang,
+			"هزینه پنل ساعتی از موجودی کم می‌شود: هزینه ثابت %d تومان + هر کاربر فعال %d تومان. حداقل شارژ %s است.",
+			"Panel cost is deducted hourly from the balance: fixed %d Toman + %d Toman per active user. Minimum charge is %s."),
+			settings.FixedHourly, settings.UserHourly, sbFormatPrice(settings.MinCharge, lang)),
+		shopText(lang, "برای شارژ پنل از همین ربات «شارژ پنل» را بزنید.",
+			"Use “Charge panel” in this bot to top it up."))
+	return strings.Join(lines, "\n")
+}
+
+// settlePanelOrder finishes panel / panel_wallet / panel_trial.
+func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
+	ws := rt.ws
+	if ws.salesScope != "" {
+		return fmt.Errorf("panel sale is master-only")
+	}
+	lang := rt.langOf(order.TelegramUserID)
+	switch order.Kind {
+	case "panel_wallet":
+		reseller := ws.resellerByTelegramID(order.TelegramUserID)
+		if reseller == nil && order.PlanID != "" {
+			reseller, _ = ws.db.GetReseller(order.PlanID)
+		}
+		if reseller == nil {
+			return fmt.Errorf("panel not found")
+		}
+		if _, _, err := ws.creditResellerWallet(reseller.ID, order.Price, "panel_wallet", order.ID, rt.now, "شارژ پنل"); err != nil {
+			return err
+		}
+		order.Status = "approved"
+		order.PanelClientID = reseller.ID
+		order.UpdatedAt = rt.now
+		rt.saveState()
+		_ = rt.sendHTML(order.TelegramUserID, rt.panelDeliveryText(lang, reseller, ""),
+			inlineKeyboard(sbMainRow(lang)))
+		return nil
+	case "panel", "panel_trial":
+		reseller, password, err := rt.provisionPanel(order, order.Kind == "panel_trial")
+		if err != nil {
+			return err
+		}
+		order.Status = "approved"
+		order.PanelClientID = reseller.ID
+		order.UpdatedAt = rt.now
+		rt.saveState()
+		_ = rt.sendHTML(order.TelegramUserID, rt.panelDeliveryText(lang, reseller, password),
+			inlineKeyboard(sbMainRow(lang)))
+		return nil
+	}
+	return fmt.Errorf("unknown panel order kind")
+}
+
+func isPanelOrderKind(kind string) bool {
+	return kind == "panel" || kind == "panel_wallet" || kind == "panel_trial"
+}
+
+// createPanelOrder mirrors createTopupOrder for panel kinds.
+// Buying a panel (kind "panel") may split wallet+online/card like a
+// plan order; charging the panel wallet (kind "panel_wallet") may
+// not, for the same reason a wallet top-up may not: the charge
+// cannot be paid partly from the balance it is charging.
+func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount int64,
+	payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
+	ws := rt.ws
+	if !ws.panelSellEnabled() {
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
+	settings := ws.loadPaygSettings()
+	switch kind {
+	case "panel":
+		if amount < settings.PanelMinBalance {
+			amount = settings.PanelMinBalance
+		}
+	case "panel_wallet":
+		if ws.resellerByTelegramID(u.ID) == nil {
+			return nil, "", "", &checkoutError{"plan_unavailable"}
+		}
+		if amount < settings.MinCharge {
+			return nil, "", "", &checkoutError{"amount_invalid"}
+		}
+	case "panel_trial":
+		if ws.resellerByTelegramID(u.ID) != nil {
+			return nil, "", "", &checkoutError{"duplicate_order"}
+		}
+		amount = 0
+		payMethod = "free"
+	default:
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
+	if amount > shopTopupMax {
+		return nil, "", "", &checkoutError{"amount_invalid"}
+	}
+	if isSplitPayMethod(payMethod) {
+		if kind != "panel" {
+			return nil, "", "", &checkoutError{"amount_invalid"}
+		}
+		if !rt.walletEnabled() {
+			return nil, "", "", &checkoutError{"wallet_low"}
+		}
+		if splitWalletShare(u.WalletBalance, amount) >= amount {
+			payMethod = "wallet"
+		}
+	}
+	// Duplicate guard: one pending panel order per buyer+kind.
+	for _, o := range rt.state.Orders {
+		if o.TelegramUserID == u.ID && o.Kind == kind &&
+			(o.Status == "pending" || o.Status == "awaiting_payment") {
+			return nil, "", "", &checkoutError{"duplicate_order"}
+		}
+	}
+	order := &salesBotOrder{
+		ID: sbRandomHex(8), TelegramUserID: u.ID, Username: u.Username, Kind: kind,
+		Price: amount, ListPrice: amount, PayMethod: payMethod,
+		ReceiptText: receiptText, CreatedAt: rt.now, UpdatedAt: rt.now,
+	}
+	if existing := ws.resellerByTelegramID(u.ID); existing != nil {
+		order.PlanID = existing.ID
+	}
+	switch payMethod {
+	case "wallet":
+		if !rt.walletEnabled() || u.WalletBalance < amount {
+			return nil, "", "", &checkoutError{"wallet_low"}
+		}
+		order.Status = "pending"
+		order.Paid, order.PaidAt = true, rt.now
+		rt.state.Orders[order.ID] = order
+		if _, ok := rt.walletMove(u.ID, -amount, "panel_purchase", order.ID); !ok {
+			delete(rt.state.Orders, order.ID)
+			return nil, "", "", &checkoutError{"wallet_low"}
+		}
+		order.WalletUsed = amount
+		rt.saveState()
+		if err := rt.settlePaidOrder(order); err != nil {
+			return order, "", "", err
+		}
+		return order, "", "", nil
+	case "free":
+		order.Status = "pending"
+		order.Paid = true
+		rt.state.Orders[order.ID] = order
+		rt.saveState()
+		if err := rt.settlePaidOrder(order); err != nil {
+			return order, "", "", err
+		}
+		return order, "", "", nil
+	case "online", "wallet_online":
+		order.Status = "awaiting_payment"
+		rt.state.Orders[order.ID] = order
+		if payMethod == "wallet_online" && !rt.debitWalletShare(u, order, amount) {
+			delete(rt.state.Orders, order.ID)
+			return nil, "", "", &checkoutError{"wallet_low"}
+		}
+		rt.saveState()
+		payURL, note, err := rt.startOnlinePayment(order, gatewayID)
+		if err != nil {
+			rt.releaseWalletShare(order)
+			delete(rt.state.Orders, order.ID)
+			rt.saveState()
+			return nil, "", "", err
+		}
+		rt.saveState()
+		return order, payURL, note, nil
+	case "card", "wallet_card":
+		if !sbValidCard(rt.cfg.CardNumber) {
+			return nil, "", "", &checkoutError{"card_unavailable"}
+		}
+		order.Status = "pending"
+		rt.state.Orders[order.ID] = order
+		if payMethod == "wallet_card" && !rt.debitWalletShare(u, order, amount) {
+			delete(rt.state.Orders, order.ID)
+			return nil, "", "", &checkoutError{"wallet_low"}
+		}
+		rt.saveState()
+		rt.notifyAdminOrder(order)
+		return order, "", "", nil
+	}
+	return nil, "", "", &checkoutError{"plan_unavailable"}
+}
+
+// --- panel screens / callbacks (master bot) -----------------------------------
+
+func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser) {
+	u.clearSession()
+	ws := rt.ws
+	settings := ws.loadPaygSettings()
+	lines := []string{shopText(lang, "🖥 <b>پنل فروش DNS</b>", "🖥 <b>DNS sales panel</b>"), ""}
+	rows := [][]map[string]any{}
+	if existing := ws.resellerByTelegramID(u.ID); existing != nil {
+		wallet, _ := ws.db.GetResellerWallet(existing.ID)
+		balance := int64(0)
+		mode := database.BillingLegacy
+		if wallet != nil {
+			balance = wallet.BalanceMicro / paygMicro
+			mode = wallet.BillingMode
+		}
+		lines = append(lines,
+			fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "نام کاربری پنل", "Panel username"), sbEsc(existing.Username)),
+			fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی پنل", "Panel balance"), sbFormatPrice(balance, lang)),
+			fmt.Sprintf("%s: %s", shopText(lang, "نوع صورتحساب", "Billing"), sbEsc(mode)), "",
+			shopText(lang, "هزینه پنل ساعتی از موجودی کم می‌شود؛ موجودی صفر شود پنل موقت تعلیق می‌شود و بعد از شارژ خودکار برمی‌گردد.",
+				"Panel cost is deducted hourly; at zero balance the panel pauses and returns automatically after charging."))
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "➕ شارژ پنل", "➕ Charge panel"), "panel:charge"),
+		})
+	} else {
+		lines = append(lines,
+			shopText(lang, "با پنل خودتان می‌توانید کاربر بسازید و با ربات فروش خودتان بفروشید.",
+				"With your own panel you can create users and sell with your own bot."),
+			fmt.Sprintf(shopText(lang,
+				"هزینه: ثابت %d تومان/ساعت + هر کاربر فعال %d تومان/ساعت، از موجودی پنل کم می‌شود.",
+				"Cost: fixed %d Toman/hour + %d Toman/hour per active user, deducted from the panel balance."),
+				settings.FixedHourly, settings.UserHourly),
+			fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "حداقل موجودی شروع", "Minimum starting balance"),
+				sbFormatPrice(settings.PanelMinBalance, lang)))
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "🖥 خرید پنل", "🖥 Buy panel"), "panel:buy"),
+			kbButton(shopText(lang, "🧪 تست پنل (۱ روز)", "🧪 Panel trial (1 day)"), "panel:trial"),
+		})
+	}
+	rows = append(rows, sbMainRow(lang))
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+func (rt *salesBotRuntime) showPanelPayChoice(chatID int64, lang string, u *salesBotUser, kind string, amount int64) {
+	u.SessionState = "panel_pay_choice"
+	u.Session = salesBotSession{Kind: kind, TopupAmount: amount}
+	rt.touchSession(u)
+	lines := []string{
+		shopText(lang, "💳 <b>پرداخت</b>", "💳 <b>Payment</b>"), "",
+		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "مبلغ", "Amount"), sbFormatPrice(amount, lang)),
+		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی کیف پول", "Wallet balance"), sbFormatPrice(u.WalletBalance, lang)),
+	}
+	rows := [][]map[string]any{}
+	if rt.walletEnabled() && u.WalletBalance >= amount {
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "👛 پرداخت با کیف پول", "👛 Pay with wallet"), "panel:pay:wallet")})
+	}
+	// Split payment is offered for buying a panel only, never for
+	// charging the panel wallet.
+	split := kind == "panel" && rt.walletEnabled() &&
+		u.WalletBalance > 0 && u.WalletBalance < amount
+	share := splitWalletShare(u.WalletBalance, amount)
+	if split {
+		lines = append(lines, "",
+			shopText(lang, "👛 <b>پرداخت ترکیبی</b> — بخشی از کیف پول، باقی‌مانده آنلاین یا کارت‌به‌کارت:",
+				"👛 <b>Split payment</b> — part from your wallet, the rest online or by card:"))
+		lines = append(lines, splitShareLines(lang, amount, share)...)
+	}
+	for _, def := range rt.enabledGateways() {
+		if split {
+			rows = append(rows, []map[string]any{
+				kbButton(fmt.Sprintf(shopText(lang,
+					"👛+🌐 کیف پول + %s (باقی‌مانده %s)",
+					"👛+🌐 Wallet + %s (remaining %s)"),
+					def.Label, sbFormatPrice(amount-share, lang)),
+					"panel:pay:wallet_online:"+def.ID)})
+		}
+		rows = append(rows, []map[string]any{
+			kbButton("🌐 "+def.Label, "panel:pay:online:"+def.ID)})
+	}
+	if sbValidCard(rt.cfg.CardNumber) {
+		if split {
+			rows = append(rows, []map[string]any{
+				kbButton(fmt.Sprintf(shopText(lang,
+					"👛+💳 کیف پول + کارت‌به‌کارت (باقی‌مانده %s)",
+					"👛+💳 Wallet + card-to-card (remaining %s)"),
+					sbFormatPrice(amount-share, lang)), "panel:pay:wallet_card")})
+		}
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "💳 کارت به کارت", "💳 Card to card"), "panel:pay:card")})
+	}
+	rows = append(rows, []map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")})
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
+// panelCallback handles panel:* callbacks; false = not ours.
+// In a reseller scope every panel callback is refused.
+func (rt *salesBotRuntime) panelCallback(chatID int64, lang string, u *salesBotUser, cb *tgCallback, data string) bool {
+	if !strings.HasPrefix(data, "panel:") && data != "menu:panel" {
+		return false
+	}
+	rt.answerCallback(cb.ID, "")
+	if !rt.ws.panelSellEnabled() {
+		rt.presentHTML(chatID, shopText(lang, "فروش پنل در این ربات فعال نیست.", "Panel sales are not available in this bot."),
+			inlineKeyboard(sbMainRow(lang)))
+		return true
+	}
+	settings := rt.ws.loadPaygSettings()
+	switch {
+	case data == "menu:panel":
+		rt.showPanel(chatID, lang, u)
+	case data == "panel:buy":
+		rt.showPanelPayChoice(chatID, lang, u, "panel", settings.PanelMinBalance)
+	case data == "panel:trial":
+		order, _, _, err := rt.createPanelOrder(u, "panel_trial", 0, "free", "", "")
+		u.clearSession()
+		if err != nil {
+			rt.presentHTML(chatID, shopText(lang, "تست پنل برای شما قبلاً فعال شده یا پنل دارید.", "You already have a panel or used the trial."),
+				inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
+		_ = order
+	case data == "panel:charge":
+		u.SessionState = "awaiting_topup_amount"
+		u.Session = salesBotSession{Kind: "panel_wallet"}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
+			"مبلغ شارژ پنل را به تومان بفرستید (حداقل %s).",
+			"Send the panel charge amount in Toman (minimum %s)."),
+			sbFormatPrice(settings.MinCharge, lang)),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+	case strings.HasPrefix(data, "panel:pay:"):
+		if u.SessionState != "panel_pay_choice" {
+			rt.showPanel(chatID, lang, u)
+			return true
+		}
+		kind, amount := u.Session.Kind, u.Session.TopupAmount
+		method := strings.TrimPrefix(data, "panel:pay:")
+		switch {
+		case method == "card" || method == "wallet_card":
+			u.SessionState = "awaiting_topup_receipt"
+			u.Session.PayMethod = method
+			u.Session.WalletShare = 0
+			lines := []string{shopText(lang, "💳 <b>کارت به کارت</b>", "💳 <b>Card to card</b>"), ""}
+			if method == "wallet_card" && kind == "panel" && rt.walletEnabled() &&
+				u.WalletBalance > 0 && u.WalletBalance < amount {
+				u.Session.WalletShare = splitWalletShare(u.WalletBalance, amount)
+				lines = append(lines, splitShareLines(lang, amount, u.Session.WalletShare)...)
+				lines = append(lines, shopText(lang,
+					"فقط باقی‌مانده را کارت‌به‌کارت کنید؛ سهم کیف پول هنگام ثبت سفارش از موجودی کم می‌شود.",
+					"Transfer only the remaining amount; the wallet share is deducted when the order is registered."))
+			} else {
+				u.Session.PayMethod = "card"
+				lines = append(lines,
+					fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "مبلغ", "Amount"), sbFormatPrice(amount, lang)))
+			}
+			rt.touchSession(u)
+			if rt.cfg.CardNumber != "" {
+				lines = append(lines, "<code>"+sbEsc(rt.cfg.CardNumber)+"</code>")
+			}
+			if rt.cfg.CardHolder != "" {
+				lines = append(lines, sbEsc(rt.cfg.CardHolder))
+			}
+			lines = append(lines, "", sbTr(lang, "receipt_prompt"))
+			rt.presentHTML(chatID, strings.Join(lines, "\n"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+		case method == "wallet" || strings.HasPrefix(method, "online:") ||
+			strings.HasPrefix(method, "wallet_online:"):
+			gatewayID := strings.TrimPrefix(method, "online:")
+			payMethod := "wallet"
+			if strings.HasPrefix(method, "online:") {
+				payMethod = "online"
+			}
+			if strings.HasPrefix(method, "wallet_online:") {
+				payMethod = "wallet_online"
+				gatewayID = strings.TrimPrefix(method, "wallet_online:")
+			}
+			order, payURL, note, err := rt.createPanelOrder(u, kind, amount, payMethod, gatewayID, "")
+			u.clearSession()
+			if err != nil {
+				code := "plan_unavailable"
+				if ce, ok := err.(*checkoutError); ok {
+					code = ce.code
+				}
+				rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+				return true
+			}
+			if payMethod == "online" || payMethod == "wallet_online" {
+				text := fmt.Sprintf("%s\n\n%s: <code>%s</code>\n%s: <b>%s</b>",
+					shopText(lang, "🌐 <b>پرداخت آنلاین</b>\nبا دکمهٔ زیر پرداخت کنید؛ پنل بعد از پرداخت خودکار فعال می‌شود.",
+						"🌐 <b>Online payment</b>\nPay with the button below; the panel activates automatically."),
+					sbTr(lang, "order_code"), sbOrderCode(order.ID),
+					shopText(lang, "مبلغ", "Amount"), sbFormatPrice(orderExternalDue(order), lang))
+				if order.WalletUsed > 0 {
+					text += "\n\n" + strings.Join(splitShareLines(lang, order.Price, order.WalletUsed), "\n") +
+						"\n" + shopText(lang, "سهم کیف پول از موجودی شما کم شد.",
+						"The wallet share was deducted from your balance.")
+				}
+				if note != "" {
+					text += "\n\n" + note
+				}
+				rows := [][]map[string]any{}
+				if payURL != "" {
+					rows = append(rows, []map[string]any{
+						kbURLButton(shopText(lang, "🌐 پرداخت", "🌐 Pay now"), payURL)})
+				}
+				rows = append(rows, sbMainRow(lang))
+				rt.presentHTML(chatID, text, inlineKeyboard(rows...))
+			}
+			// wallet: delivery was already sent by settle.
+		default:
+			rt.showPanel(chatID, lang, u)
+		}
+	default:
+		rt.showPanel(chatID, lang, u)
+	}
+	return true
+}
+
+// panelSessionMessage handles typed panel steps reusing the topup
+// session states; true = handled.
+func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *salesBotUser, msg *tgMessage, text string) bool {
+	if !isPanelOrderKind(u.Session.Kind) {
+		return false
+	}
+	if !rt.ws.panelSellEnabled() {
+		u.clearSession()
+		return true
+	}
+	settings := rt.ws.loadPaygSettings()
+	switch u.SessionState {
+	case "awaiting_topup_amount":
+		amount, ok := sbParseAmount(text)
+		if !ok || amount < settings.MinCharge || amount > shopTopupMax {
+			rt.presentHTML(chatID, "⚠️ "+checkoutErrText(lang, "amount_invalid"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return true
+		}
+		rt.showPanelPayChoice(chatID, lang, u, u.Session.Kind, amount)
+		return true
+	case "awaiting_topup_receipt":
+		receipt := text
+		if receipt == "" {
+			receipt = strings.TrimSpace(msg.Caption)
+		}
+		fileID, fileKind := "", ""
+		if len(msg.Photo) > 0 {
+			fileID, fileKind = msg.Photo[len(msg.Photo)-1].FileID, "photo"
+		} else if msg.Document != nil && msg.Document.FileID != "" {
+			fileID, fileKind = msg.Document.FileID, "document"
+		}
+		if receipt == "" && fileID == "" {
+			rt.presentHTML(chatID, sbTr(lang, "receipt_prompt"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return true
+		}
+		kind, amount := u.Session.Kind, u.Session.TopupAmount
+		if receipt == "" {
+			receipt = sbTr(lang, "receipt_photo")
+		}
+		payMethod := "card"
+		if u.Session.PayMethod == "wallet_card" {
+			// Same guard as plan split card: debit the quoted share
+			// only if the balance still yields exactly it.
+			if kind != "panel" || !rt.walletEnabled() ||
+				u.Session.WalletShare <= 0 || u.Session.WalletShare >= amount ||
+				splitWalletShare(u.WalletBalance, amount) != u.Session.WalletShare {
+				u.clearSession()
+				rt.presentHTML(chatID, shopText(lang,
+					"⚠️ موجودی کیف پول از وقتی سهم‌ها را دیدید تغییر کرده؛ سفارش ثبت و مبلغی کم نشد. دوباره از بخش پنل اقدام کنید. اگر مبلغی کارت‌به‌کارت کرده‌اید، به پشتیبانی پیام بدهید.",
+					"⚠️ Your wallet balance changed since the shares were quoted; no order was registered and nothing was deducted. Start again from the panel section. If you already transferred money, message support."),
+					inlineKeyboard(sbMainRow(lang)))
+				return true
+			}
+			payMethod = "wallet_card"
+		}
+		order, _, _, err := rt.createPanelOrder(u, kind, amount, payMethod, "", receipt)
+		u.clearSession()
+		if err != nil {
+			code := "amount_invalid"
+			if ce, ok := err.(*checkoutError); ok {
+				code = ce.code
+			}
+			rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
+		if fileID != "" {
+			order.ReceiptFileID, order.ReceiptKind = fileID, fileKind
+			rt.saveState()
+		}
+		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>",
+			shopText(lang, "⏳ <b>درخواست ثبت شد</b>\nبعد از بررسی رسید، پنل فعال/شارژ می‌شود.",
+				"⏳ <b>Registered</b>\nThe panel activates/charges after the receipt is checked."),
+			sbTr(lang, "order_code"), sbOrderCode(order.ID)),
+			inlineKeyboard(sbMainRow(lang)))
+		return true
+	}
+	return false
+}
+
+// --- mini app panel actions (master only) --------------------------------------
+
+// handleSalesBotWebhookEntry is the master webhook entry: panel
+// mini-app actions are intercepted, everything else delegates to the
+// existing handler unchanged.
+func (ws *WebServer) handleSalesBotWebhookEntry(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("app") == "api" && r.Method == http.MethodPost {
+		body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		var probe struct {
+			Action string `json:"action"`
+		}
+		_ = json.Unmarshal(body, &probe)
+		if strings.HasPrefix(probe.Action, "panel_") {
+			ws.salesBotMu.Lock()
+			defer ws.salesBotMu.Unlock()
+			ws.handlePanelMiniAppAPI(w, r, body)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	ws.handleSalesBotWebhook(w, r)
+}
+
+func (ws *WebServer) handlePanelMiniAppAPI(w http.ResponseWriter, r *http.Request, body []byte) {
+	writeJSON := func(status int, payload map[string]any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(payload)
+	}
+	if !ws.panelSellEnabled() {
+		writeJSON(http.StatusOK, map[string]any{"ok": false, "error": "panel_unavailable"})
+		return
+	}
+	bot := ws.loadSalesBot()
+	if !bot.Enabled || bot.Token == "" {
+		writeJSON(http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "bot_off"})
+		return
+	}
+	var req miniAppRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(http.StatusBadRequest, map[string]any{"ok": false, "error": "bad_request"})
+		return
+	}
+	tgUser, err := verifyInitData(req.InitData, bot.Token, time.Now())
+	if err != nil {
+		writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "bad_init_data"})
+		return
+	}
+	rt := ws.newSalesBotRuntime(r.Context(), bot)
+	defer rt.saveState()
+	shim := tgUserShim(tgUser)
+	u := rt.user(&shim)
+	settings := ws.loadPaygSettings()
+	panelState := func() map[string]any {
+		out := map[string]any{
+			"sell_mode": settings.SellMode, "min_charge": settings.MinCharge,
+			"panel_min_balance": settings.PanelMinBalance,
+			"fixed_hourly":      settings.FixedHourly, "user_hourly": settings.UserHourly,
+			"has_panel": false,
+		}
+		if existing := ws.resellerByTelegramID(u.ID); existing != nil {
+			wallet, _ := ws.db.GetResellerWallet(existing.ID)
+			out["has_panel"] = true
+			out["username"] = existing.Username
+			out["node_mode"] = existing.NodeMode
+			if wallet != nil {
+				out["balance"] = wallet.BalanceMicro / paygMicro
+				out["billing_mode"] = wallet.BillingMode
+				out["suspended"] = wallet.Suspended
+			}
+		}
+		return out
+	}
+	switch req.Action {
+	case "panel_state":
+		writeJSON(http.StatusOK, map[string]any{"ok": true, "panel": panelState()})
+	case "panel_buy", "panel_charge", "panel_trial":
+		kind := map[string]string{
+			"panel_buy": "panel", "panel_charge": "panel_wallet", "panel_trial": "panel_trial",
+		}[req.Action]
+		amount := req.Amount
+		if kind == "panel" && amount < settings.PanelMinBalance {
+			amount = settings.PanelMinBalance
+		}
+		payMethod := req.PayMethod
+		if kind == "panel_trial" {
+			payMethod = "free"
+		}
+		if payMethod == "" {
+			payMethod = "wallet"
+		}
+		order, payURL, note, err := rt.createPanelOrder(u, kind, amount, payMethod, req.GatewayID, req.Receipt)
+		if err != nil {
+			code := "plan_unavailable"
+			if ce, ok := err.(*checkoutError); ok {
+				code = ce.code
+			}
+			writeJSON(http.StatusOK, map[string]any{"ok": false, "error": code,
+				"message": checkoutErrText(u.Lang, code)})
+			return
+		}
+		writeJSON(http.StatusOK, map[string]any{
+			"ok": true, "order_id": order.ID, "status": order.Status,
+			"price": order.Price, "wallet_used": order.WalletUsed,
+			"external_due": orderExternalDue(order),
+			"pay_url":      payURL, "note": note, "panel": panelState(),
+		})
+	default:
+		writeJSON(http.StatusOK, map[string]any{"ok": false, "error": "unknown_action"})
+	}
+}

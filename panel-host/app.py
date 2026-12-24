@@ -1459,6 +1459,16 @@ CREATE TABLE IF NOT EXISTS sales_orders (
     trust_posted_at INTEGER,
     delivery_error TEXT NOT NULL DEFAULT '',
     payment_method TEXT NOT NULL DEFAULT 'card',
+    -- Split payment (wallet + card/gateway): wallet_amount is
+    -- deducted from the buyer wallet at order creation and held
+    -- while wallet_reserved=1 (refunded exactly once on
+    -- reject/expiry, consumed on approve); external_amount is
+    -- what card/gateway actually collects. Plain orders carry
+    -- wallet_amount=0, external_amount=price; a full-wallet
+    -- order carries wallet_amount=price, external_amount=0.
+    wallet_amount INTEGER NOT NULL DEFAULT 0,
+    external_amount INTEGER NOT NULL DEFAULT 0,
+    wallet_reserved INTEGER NOT NULL DEFAULT 0,
     gateway_ref TEXT NOT NULL DEFAULT '',
     gateway_txn TEXT NOT NULL DEFAULT '',
     discount_code TEXT NOT NULL DEFAULT '',
@@ -1973,6 +1983,12 @@ def migrate_db(conn):
                 ("offer_snapshot", "TEXT NOT NULL DEFAULT ''"),
                 ("payment_method",
                  "TEXT NOT NULL DEFAULT 'card'"),
+                ("wallet_amount",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("external_amount",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("wallet_reserved",
+                 "INTEGER NOT NULL DEFAULT 0"),
                 ("gateway_ref", "TEXT NOT NULL DEFAULT ''"),
                 ("gateway_txn", "TEXT NOT NULL DEFAULT ''"),
                 ("discount_code", "TEXT NOT NULL DEFAULT ''"),
@@ -2023,6 +2039,14 @@ def migrate_db(conn):
             if cols and name not in cols:
                 conn.execute("ALTER TABLE %s ADD COLUMN %s %s"
                              % (table, name, definition))
+    # Split-payment backfill: legacy orders collected the whole
+    # price externally. Only rows with no wallet share and no
+    # external share recorded are touched, so a new full-wallet
+    # order (wallet_amount=price, external_amount=0) and every
+    # split order survive re-running the migration unchanged.
+    conn.execute(
+        "UPDATE sales_orders SET external_amount=price "
+        "WHERE wallet_amount=0 AND external_amount=0 AND price>0")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS "
                  "idx_resellers_sub_domain ON resellers(sub_domain)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_gateways_owner "
@@ -3725,6 +3749,8 @@ def _export_rows(app, conn, kind):
     if kind == "sales_orders":
         fields = ("id", "owner", "kind", "offer_title",
                   "telegram_user_id", "telegram_username", "price",
+                  "payment_method", "wallet_amount",
+                  "external_amount",
                   "status", "reject_reason", "receipt_resubmits",
                   "provisioned_user_id", "provisioned_reseller_id",
                   "decided_by", "decided_at", "delivered_at",
@@ -10189,7 +10215,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.33"
+PANEL_VERSION = "1.0.34"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",

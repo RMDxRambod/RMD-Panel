@@ -1,0 +1,253 @@
+package database
+
+// Multi-tenant reseller + node-master records, mirroring the host
+// panel's tables (resellers, reseller_wallets, reseller_wallet_tx,
+// reseller_user_billing, gateways, nodes, gateway_join_codes) so the
+// server panel is a master too, beside its own DNS engine.
+//
+// Every record in these buckets is sealed whole with the master key
+// (the settings-envelope pattern): reseller bot tokens, webhook
+// secrets and undelivered node credentials live inside them and must
+// never sit in cleartext in a copied data.db. Only hashes of join
+// codes and node credentials are stored as lookup values; the
+// provisional/pending credential copies needed for idempotent
+// delivery are inside the sealed record, never in the clear.
+
+const (
+	BillingLegacy = "legacy"
+	BillingTrial  = "trial"
+	BillingPayg   = "payg"
+
+	NodeModeMaster = "master"
+	NodeModeOwn    = "own"
+
+	GatewayAwaitingJoin    = "awaiting_join"
+	GatewayPendingApproval = "pending_approval"
+	GatewayApproved        = "approved"
+	GatewayRejected        = "rejected"
+)
+
+// Reseller is one tenant panel account. Caps are set by the master
+// admin only (0 = unlimited); NodeMode decides whether the reseller
+// sells on admin-assigned master nodes (AllowedNodeIDs) or on its own
+// gateways (gateways whose OwnerResellerID is this reseller). The
+// buyer never chooses NodeMode.
+type Reseller struct {
+	ID           string `json:"id"`
+	Username     string `json:"username"`
+	PasswordHash string `json:"password_hash"`
+	Name         string `json:"name,omitempty"`
+	BrandName    string `json:"brand_name,omitempty"`
+	NeonColor    string `json:"neon_color,omitempty"`
+	Enabled      bool   `json:"enabled"`
+
+	MaxUsers        int      `json:"max_users,omitempty"`
+	TrafficCapBytes int64    `json:"traffic_cap_bytes,omitempty"`
+	ExpiresAt       int64    `json:"expires_at,omitempty"` // unix; legacy cap
+	AllowedPlans    []string `json:"allowed_plans,omitempty"`
+	NodeMode        string   `json:"node_mode"`
+	// AllowedNodeIDs is the reseller_nodes assignment (master mode).
+	AllowedNodeIDs []string `json:"allowed_node_ids,omitempty"`
+
+	TelegramUserID string `json:"telegram_user_id,omitempty"`
+
+	// Own sales bot. Token/webhook secret are sealed with the record
+	// and never returned by any API view.
+	BotToken            string `json:"bot_token,omitempty"`
+	BotUsername         string `json:"bot_username,omitempty"`
+	BotEnabled          bool   `json:"bot_enabled,omitempty"`
+	BotAdminTelegramID  string `json:"bot_admin_telegram_id,omitempty"`
+	BotCardNumber       string `json:"bot_card_number,omitempty"`
+	BotCardHolder       string `json:"bot_card_holder,omitempty"`
+	BotSupport          string `json:"bot_support,omitempty"`
+	BotWelcome          string `json:"bot_welcome,omitempty"`
+	BotRules            string `json:"bot_rules,omitempty"`
+	BotFAQ              string `json:"bot_faq,omitempty"`
+	BotTrialDays        int    `json:"bot_trial_days,omitempty"`
+	BotReferralPercent  int    `json:"bot_referral_percent,omitempty"`
+	BotBanner           string `json:"bot_banner,omitempty"`
+	BotPauseDNS         bool   `json:"bot_pause_dns,omitempty"`
+	BotWebhookSecret    string `json:"bot_webhook_secret,omitempty"`
+	BotWebhookConnected bool   `json:"bot_webhook_connected,omitempty"`
+	BotWebhookURL       string `json:"bot_webhook_url,omitempty"`
+	BotWebhookStatus    string `json:"bot_webhook_status,omitempty"`
+	BotWebhookError     string `json:"bot_webhook_error,omitempty"`
+	// BotGateways is this scope's online-payment gateway config
+	// (sales_shop.go shape, opaque JSON here so the database layer
+	// does not import the web layer).
+	BotGatewaysJSON string `json:"bot_gateways_json,omitempty"`
+	BotPlansJSON    string `json:"bot_plans_json,omitempty"`
+
+	// Subscription-page brand of this reseller's own users.
+	SubSlogan    string `json:"sub_slogan,omitempty"`
+	SubDomain    string `json:"sub_domain,omitempty"`
+	SubThemeMode string `json:"sub_theme_mode,omitempty"`
+	SubBgColor   string `json:"sub_bg_color,omitempty"`
+	SubLocked    bool   `json:"sub_locked,omitempty"`
+
+	CreatedAt int64 `json:"created_at"`
+	UpdatedAt int64 `json:"updated_at"`
+}
+
+// ResellerWallet is the Pay-as-you-go panel wallet. Money is
+// micro-Toman so per-minute billing of an hourly price stays exact.
+type ResellerWallet struct {
+	ResellerID   string `json:"reseller_id"`
+	BillingMode  string `json:"billing_mode"` // legacy|trial|payg
+	BalanceMicro int64  `json:"balance_micro"`
+	TrialEndsAt  int64  `json:"trial_ends_at,omitempty"`
+	LastBilledAt int64  `json:"last_billed_at"`
+	Suspended    bool   `json:"suspended,omitempty"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+// ResellerWalletTx is one ledger row. A non-empty OrderID makes the
+// movement idempotent per (order, kind): duplicate payment callbacks
+// never double-credit.
+type ResellerWalletTx struct {
+	ID                string `json:"id"`
+	ResellerID        string `json:"reseller_id"`
+	AmountMicro       int64  `json:"amount_micro"`
+	BalanceAfterMicro int64  `json:"balance_after_micro"`
+	Kind              string `json:"kind,omitempty"`
+	OrderID           string `json:"order_id,omitempty"`
+	PeriodStart       int64  `json:"period_start,omitempty"`
+	PeriodEnd         int64  `json:"period_end,omitempty"`
+	Detail            string `json:"detail,omitempty"`
+	CreatedAt         int64  `json:"created_at"`
+}
+
+// ResellerUserBilling is one user's PAYG accrual segment.
+type ResellerUserBilling struct {
+	UserID     string `json:"user_id"`
+	ResellerID string `json:"reseller_id"`
+	StartedAt  int64  `json:"started_at"`
+	EndedAt    int64  `json:"ended_at,omitempty"`
+}
+
+// Gateway is one physical node server joined outbound-only to this
+// master (join code -> provisional credential -> approval -> final
+// credential -> heartbeat config pull).
+type Gateway struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	OwnerResellerID string `json:"owner_reseller_id,omitempty"` // "" = master
+	Enabled         bool   `json:"enabled"`
+
+	CredentialHash            string `json:"credential_hash,omitempty"`
+	PrevCredentialHash        string `json:"prev_credential_hash,omitempty"`
+	ProvisionalCredentialHash string `json:"provisional_credential_hash,omitempty"`
+	// Undelivered credential copies for idempotent delivery; sealed
+	// with the whole record at rest.
+	ProvisionalCredential string `json:"provisional_credential,omitempty"`
+	PendingCredential     string `json:"pending_credential,omitempty"`
+
+	InstanceID     string `json:"instance_id,omitempty"`
+	Domain         string `json:"domain,omitempty"`
+	ServerIP       string `json:"server_ip,omitempty"`
+	Version        string `json:"version,omitempty"`
+	Arch           string `json:"arch,omitempty"`
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	PublicKey      string `json:"public_key,omitempty"`
+
+	LastReportedDomain string  `json:"last_reported_domain,omitempty"`
+	LastReportedIP     string  `json:"last_reported_ip,omitempty"`
+	LastClientCount    int64   `json:"last_client_count,omitempty"`
+	UsageBytes         int64   `json:"usage_bytes,omitempty"`
+	LastReportedStatus string  `json:"last_reported_status,omitempty"`
+	LastHealthStatus   string  `json:"last_health_status,omitempty"`
+	LastHealthMessage  string  `json:"last_health_message,omitempty"`
+	LastError          string  `json:"last_error,omitempty"`
+	LastErrorAt        int64   `json:"last_error_at,omitempty"`
+	CPUPercent         float64 `json:"cpu_percent,omitempty"`
+	MemoryPercent      float64 `json:"memory_percent,omitempty"`
+	DiskPercent        float64 `json:"disk_percent,omitempty"`
+	DiskFreeMB         float64 `json:"disk_free_mb,omitempty"`
+	UptimeSeconds      int64   `json:"uptime_seconds,omitempty"`
+	StatsJSON          string  `json:"stats_json,omitempty"`
+
+	ConfigVersion            int64  `json:"config_version"`
+	CacheFlushSeq            int64  `json:"cache_flush_seq,omitempty"`
+	ApprovalStatus           string `json:"approval_status"`
+	JoinRequestedAt          int64  `json:"join_requested_at,omitempty"`
+	ApprovedAt               int64  `json:"approved_at,omitempty"`
+	RejectedAt               int64  `json:"rejected_at,omitempty"`
+	CredentialRotatedAt      int64  `json:"credential_rotated_at,omitempty"`
+	LastAppliedConfigVersion int64  `json:"last_applied_config_version,omitempty"`
+	JoinedAt                 int64  `json:"joined_at,omitempty"`
+	LastHeartbeatAt          int64  `json:"last_heartbeat_at,omitempty"`
+	DefaultNodeDone          bool   `json:"default_node_done,omitempty"`
+
+	UpdateVersion string `json:"update_version,omitempty"`
+	UpdateURL     string `json:"update_url,omitempty"`
+	UpdateSHA256  string `json:"update_sha256,omitempty"`
+	UpdateStatus  string `json:"update_status,omitempty"`
+
+	GuidePrimary   string `json:"guide_primary,omitempty"`
+	GuideSecondary string `json:"guide_secondary,omitempty"`
+	GuideDoHURL    string `json:"guide_doh_url,omitempty"`
+	GuidePublicIP  string `json:"guide_public_ip,omitempty"`
+
+	CreatedAt int64 `json:"created_at"`
+	UpdatedAt int64 `json:"updated_at"`
+}
+
+// LogicalNode is one tenant living on a shared physical gateway.
+type LogicalNode struct {
+	ID                string   `json:"id"`
+	GatewayID         string   `json:"gateway_id"`
+	TenantID          string   `json:"tenant_id"`
+	Name              string   `json:"name"`
+	Enabled           bool     `json:"enabled"`
+	Plan              string   `json:"plan"`
+	SNIDomains        []string `json:"sni_domains,omitempty"`
+	RegisteredUserIPs []string `json:"registered_user_ips,omitempty"`
+	LastClientCount   int64    `json:"last_client_count,omitempty"`
+	UsageBytes        int64    `json:"usage_bytes,omitempty"`
+	CreatedAt         int64    `json:"created_at"`
+	UpdatedAt         int64    `json:"updated_at"`
+}
+
+// GatewayJoinCode is a one-time join code; only its SHA-256 hash is
+// stored, the raw code is shown to the master exactly once.
+type GatewayJoinCode struct {
+	ID        string `json:"id"`
+	GatewayID string `json:"gateway_id"`
+	CodeHash  string `json:"code_hash"`
+	ExpiresAt int64  `json:"expires_at"`
+	UsedAt    int64  `json:"used_at,omitempty"`
+	RevokedAt int64  `json:"revoked_at,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// NormalizeNodeMode: anything unknown reads as the safe "own" for a
+// freshly bought panel; callers that create admin resellers pass the
+// mode explicitly.
+func NormalizeNodeMode(mode string) string {
+	if mode == NodeModeMaster {
+		return NodeModeMaster
+	}
+	return NodeModeOwn
+}
+
+// ResellerServiceActive reports whether a reseller's users may be
+// served at `now` (unix seconds), from stored state alone — billing
+// settlement lives in the web layer and updates Suspended/balance
+// before this is consulted on config generation. Legacy resellers
+// are exempt from PAYG until converted; a trial serves until its
+// end; payg serves while balance remains and not suspended. A
+// disabled panel never serves; a legacy expiry still applies, a
+// PAYG/trial panel has no expiry cap.
+func ResellerServiceActive(r *Reseller, w *ResellerWallet, now int64) bool {
+	if r == nil || !r.Enabled {
+		return false
+	}
+	if w == nil || w.BillingMode == BillingLegacy || w.BillingMode == "" {
+		return r.ExpiresAt == 0 || r.ExpiresAt > now
+	}
+	if w.BillingMode == BillingTrial && w.TrialEndsAt > now {
+		return true
+	}
+	return w.BalanceMicro > 0 && !w.Suspended
+}

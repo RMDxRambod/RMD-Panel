@@ -1,6 +1,15 @@
-# RMD PANEL v1.0.0
+# RMD PANEL v1.0.34
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.34
+
+- ۱۰ درگاه پرداخت تازه در پنل سرور (کیوب‌پی، بلوپال، واریزا، آبان گیت‌وی، ناوپیمنتس، پلیسیو، اطلس‌پی، ریالیت، تترامیناتور، رسیدش) کنار درگاه‌های قبلی و کارت‌به‌کارت.
+- پرداخت ترکیبی در هر دو پنل هاست و سرور: بخشی از کیف پول، باقی‌مانده آنلاین یا کارت‌به‌کارت، با نمایش روشن سهم‌ها.
+- پنل سرور: نماینده و صورتحساب PAYG (ثابت + کاربر فعال)، فروش پنل از ربات مستر و مینی‌اپ، و مدیریت نودهای master.
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.34: 10 new payment gateways on the server panel, split wallet+online/card payments on both host and server panels, and resellers with PAYG billing, panel sales (master bot + mini app) and master-node management on the server panel. The node install command is unchanged.
 
 ## نصب پنل روی سرور
 

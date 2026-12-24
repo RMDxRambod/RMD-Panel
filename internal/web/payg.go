@@ -1,0 +1,566 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/httpx"
+)
+
+// Pay-as-you-go panel billing, ported from the host panel
+// (panel-host/app.py bill_reseller_wallet and friends).
+//
+// Money is micro-Toman so per-minute billing of an hourly price is
+// exact. The fixed panel fee accrues even with zero users, but only
+// while the reseller panel itself is enabled; each user accrues only
+// while active (stored-enabled and not expired). Billing runs only
+// while the panel has balance (or is in its free trial): once the
+// balance is exhausted the panel is suspended, accrual pauses, no
+// debt piles up, user data is kept, and a later charge reactivates
+// the users automatically without back-billing the suspended period.
+// Legacy (pre-PAYG) resellers are exempt until converted.
+
+const paygMicro = 1000000
+
+const paygSettingsKey = "payg_settings"
+
+// paygSettings is the master-admin PAYG/sell configuration.
+type paygSettings struct {
+	DisplayDNSPrice      int64  `json:"display_dns_price"`
+	FixedHourly          int64  `json:"fixed_hourly"`
+	UserHourly           int64  `json:"user_hourly"`
+	MinCharge            int64  `json:"min_charge"`
+	PanelMinBalance      int64  `json:"panel_min_balance"`
+	PanelDefaultNodeMode string `json:"panel_default_node_mode"`
+	SellMode             string `json:"sell_mode"` // both|dns|panel (master bot)
+	PanelSalesCap        int    `json:"panel_sales_cap"`
+}
+
+func defaultPaygSettings() paygSettings {
+	return paygSettings{
+		DisplayDNSPrice: 50000, FixedHourly: 70, UserHourly: 70,
+		MinCharge: 10000, PanelMinBalance: 10000,
+		PanelDefaultNodeMode: database.NodeModeOwn, SellMode: "both",
+	}
+}
+
+func normalizeSellMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "dns", "panel":
+		return strings.ToLower(strings.TrimSpace(mode))
+	}
+	return "both"
+}
+
+// sellModeForScope: the master bot follows the admin's sell_mode; a
+// reseller bot only ever sells DNS, never panels.
+func (ws *WebServer) sellModeForScope(scope string) string {
+	if scope != "" {
+		return "dns"
+	}
+	return normalizeSellMode(ws.loadPaygSettings().SellMode)
+}
+
+func (ws *WebServer) loadPaygSettings() paygSettings {
+	s := defaultPaygSettings()
+	if ws.db != nil {
+		var stored paygSettings
+		if err := ws.db.GetSetting(paygSettingsKey, &stored); err == nil && ws.db.HasSetting(paygSettingsKey) {
+			s = stored
+		}
+	}
+	if s.MinCharge < 1 {
+		s.MinCharge = 10000
+	}
+	if s.PanelMinBalance < 0 {
+		s.PanelMinBalance = s.MinCharge
+	}
+	if s.FixedHourly < 0 {
+		s.FixedHourly = 0
+	}
+	if s.UserHourly < 0 {
+		s.UserHourly = 0
+	}
+	if s.DisplayDNSPrice < 0 {
+		s.DisplayDNSPrice = 0
+	}
+	s.PanelDefaultNodeMode = database.NormalizeNodeMode(s.PanelDefaultNodeMode)
+	s.SellMode = normalizeSellMode(s.SellMode)
+	if s.PanelSalesCap < 0 {
+		s.PanelSalesCap = 0
+	}
+	return s
+}
+
+func (ws *WebServer) savePaygSettings(s paygSettings) error {
+	s.PanelDefaultNodeMode = database.NormalizeNodeMode(s.PanelDefaultNodeMode)
+	s.SellMode = normalizeSellMode(s.SellMode)
+	return ws.db.SetSetting(paygSettingsKey, s)
+}
+
+// defaultPanelNodeMode: the buyer never chooses the node mode; the
+// master admin sets the default for new panels (safe default own).
+func (ws *WebServer) defaultPanelNodeMode() string {
+	return ws.loadPaygSettings().PanelDefaultNodeMode
+}
+
+func fmtMicro(micro int64) string {
+	sign := ""
+	if micro < 0 {
+		sign = "-"
+		micro = -micro
+	}
+	whole, frac := micro/paygMicro, micro%paygMicro
+	text := fmt.Sprintf("%d", whole)
+	// group thousands
+	var parts []string
+	for len(text) > 3 {
+		parts = append([]string{text[len(text)-3:]}, parts...)
+		text = text[:len(text)-3]
+	}
+	parts = append([]string{text}, parts...)
+	text = strings.Join(parts, ",")
+	if frac != 0 {
+		dec := strings.TrimRight(fmt.Sprintf("%06d", frac), "0")
+		if len(dec) > 2 {
+			dec = dec[:2]
+		}
+		text += "." + dec
+	}
+	return sign + text
+}
+
+func (ws *WebServer) ensureResellerWallet(resellerID, mode string, now, trialEndsAt int64) (*database.ResellerWallet, error) {
+	w, err := ws.db.GetResellerWallet(resellerID)
+	if err == nil {
+		return w, nil
+	}
+	if mode == "" {
+		mode = database.BillingLegacy
+	}
+	w = &database.ResellerWallet{
+		ResellerID: resellerID, BillingMode: mode, TrialEndsAt: trialEndsAt,
+		LastBilledAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := ws.db.SaveResellerWallet(*w); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func (ws *WebServer) walletTx(resellerID string, amountMicro, balanceAfter int64, kind, orderID string, periodStart, periodEnd, now int64, detail string) error {
+	if len(detail) > 200 {
+		detail = detail[:200]
+	}
+	return ws.db.SaveResellerWalletTx(database.ResellerWalletTx{
+		ID: sbRandomHex(16), ResellerID: resellerID, AmountMicro: amountMicro,
+		BalanceAfterMicro: balanceAfter, Kind: kind, OrderID: orderID,
+		PeriodStart: periodStart, PeriodEnd: periodEnd, Detail: detail, CreatedAt: now,
+	})
+}
+
+// setWalletSuspended flips the flag and, on a real change, bumps
+// every gateway config and rebuilds the local DNS index so suspended
+// users drop out of service (and return on charge) at once.
+func (ws *WebServer) setWalletSuspended(w *database.ResellerWallet, suspended bool, now int64) bool {
+	if w.Suspended == suspended {
+		return false
+	}
+	w.Suspended = suspended
+	w.UpdatedAt = now
+	_ = ws.db.SaveResellerWallet(*w)
+	ws.bumpAllGatewayConfigs(now)
+	if ws.clients != nil {
+		ws.clients.Reload()
+	}
+	return true
+}
+
+// billResellerWallet accrues fixed + per-user fees up to now.
+// Idempotent: LastBilledAt advances with the ledger row, so a repeat
+// call for the same instant charges nothing.
+func (ws *WebServer) billResellerWallet(resellerID string, now int64) (*database.ResellerWallet, error) {
+	wallet, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0)
+	if err != nil {
+		return nil, err
+	}
+	if wallet.BillingMode == database.BillingLegacy || wallet.BillingMode == "" {
+		return wallet, nil
+	}
+	reseller, rerr := ws.db.GetReseller(resellerID)
+	if rerr == nil && !reseller.Enabled {
+		// Disabled panel: neither fee accrues; advance the clock so
+		// re-enabling resumes from then.
+		if now > wallet.LastBilledAt {
+			wallet.LastBilledAt = now
+			wallet.UpdatedAt = now
+			_ = ws.db.SaveResellerWallet(*wallet)
+		}
+		if wallet.BillingMode == database.BillingPayg && wallet.BalanceMicro <= 0 {
+			ws.setWalletSuspended(wallet, true, now)
+		}
+		return ws.db.GetResellerWallet(resellerID)
+	}
+	start := wallet.LastBilledAt
+	if start == 0 {
+		start = now
+	}
+	if wallet.BillingMode == database.BillingTrial {
+		if wallet.TrialEndsAt > now {
+			return wallet, nil
+		}
+		// Trial over: billing starts at trial end, never before.
+		if wallet.TrialEndsAt > start {
+			start = wallet.TrialEndsAt
+		}
+		wallet.BillingMode = database.BillingPayg
+		wallet.LastBilledAt = start
+		wallet.UpdatedAt = now
+		_ = ws.db.SaveResellerWallet(*wallet)
+	}
+	if now <= start {
+		if wallet.BalanceMicro <= 0 {
+			ws.setWalletSuspended(wallet, true, now)
+		}
+		return ws.db.GetResellerWallet(resellerID)
+	}
+	if wallet.BalanceMicro <= 0 {
+		// Suspended: accrual pauses, no debt piles up.
+		wallet.LastBilledAt = now
+		wallet.UpdatedAt = now
+		_ = ws.db.SaveResellerWallet(*wallet)
+		ws.setWalletSuspended(wallet, true, now)
+		return ws.db.GetResellerWallet(resellerID)
+	}
+	prices := ws.loadPaygSettings()
+	segments, err := ws.activeUserSegments(resellerID, start, now)
+	if err != nil {
+		return nil, err
+	}
+	points := map[int64]bool{start: true, now: true}
+	for _, seg := range segments {
+		for _, p := range []int64{seg[0], seg[1]} {
+			if p > start && p < now {
+				points[p] = true
+			}
+		}
+	}
+	sorted := make([]int64, 0, len(points))
+	for p := range points {
+		sorted = append(sorted, p)
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	var totalMicro, userSeconds int64
+	for i := 0; i+1 < len(sorted); i++ {
+		a, b := sorted[i], sorted[i+1]
+		if b <= a {
+			continue
+		}
+		users := int64(0)
+		for _, seg := range segments {
+			if seg[0] <= a && (seg[1] == 0 || seg[1] > a) {
+				users++
+			}
+		}
+		userSeconds += users * (b - a)
+		hourly := prices.FixedHourly + users*prices.UserHourly
+		// Exact integer micro-Toman, rounded half-up per segment.
+		totalMicro += (hourly*paygMicro*(b-a) + 1800) / 3600
+	}
+	charge := totalMicro
+	if charge > wallet.BalanceMicro {
+		charge = wallet.BalanceMicro
+	}
+	newBalance := wallet.BalanceMicro - charge
+	wallet.BalanceMicro = newBalance
+	wallet.LastBilledAt = now
+	wallet.UpdatedAt = now
+	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+		return nil, err
+	}
+	if charge > 0 {
+		_ = ws.walletTx(resellerID, -charge, newBalance, "usage", "", start, now, now,
+			fmt.Sprintf("fixed+users user_seconds=%d", userSeconds))
+	}
+	ws.setWalletSuspended(wallet, newBalance <= 0, now)
+	return ws.db.GetResellerWallet(resellerID)
+}
+
+// activeUserSegments returns [start,end) accrual segments (end 0 =
+// open) for the reseller's users overlapping [from,to): a disabled
+// user accrues nothing, an expired user stops at expiry, a deleted
+// user stops at segment end, an orphaned open segment accrues
+// nothing instead of forever.
+func (ws *WebServer) activeUserSegments(resellerID string, from, to int64) ([][2]int64, error) {
+	billing, err := ws.db.ListResellerUserBilling(resellerID)
+	if err != nil {
+		return nil, err
+	}
+	clients, err := ws.db.ListClientsRaw()
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]*database.Client{}
+	for i := range clients {
+		byID[clients[i].ID] = &clients[i]
+	}
+	// Users created before billing tracking (or by paths that did not
+	// track) still accrue from creation: synthesize a segment.
+	seen := map[string]bool{}
+	var segments [][2]int64
+	add := func(segStart, segEnd int64, client *database.Client) {
+		if client == nil {
+			if segEnd == 0 {
+				return // orphaned open segment
+			}
+		} else {
+			if !client.Enabled {
+				return
+			}
+			if !client.ExpiresAt.IsZero() {
+				expiry := client.ExpiresAt.Unix()
+				if segEnd == 0 || expiry < segEnd {
+					segEnd = expiry
+				}
+			}
+		}
+		if segEnd != 0 && segEnd <= segStart {
+			return
+		}
+		if segStart >= to || (segEnd != 0 && segEnd <= from) {
+			return
+		}
+		segments = append(segments, [2]int64{segStart, segEnd})
+	}
+	for _, b := range billing {
+		seen[b.UserID] = true
+		add(b.StartedAt, b.EndedAt, byID[b.UserID])
+	}
+	for i := range clients {
+		c := &clients[i]
+		if c.OwnerResellerID != resellerID || seen[c.ID] {
+			continue
+		}
+		add(c.CreatedAt.Unix(), 0, c)
+	}
+	return segments, nil
+}
+
+func (ws *WebServer) billAllResellerWallets(now int64) int {
+	wallets, err := ws.db.ListResellerWallets()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, w := range wallets {
+		if w.BillingMode == database.BillingLegacy || w.BillingMode == "" {
+			continue
+		}
+		if _, err := ws.billResellerWallet(w.ResellerID, now); err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// settleResellerBilling bills up to now before a state change so the
+// inactive period after it is never back-billed.
+func (ws *WebServer) settleResellerBilling(resellerID string, now int64) {
+	if resellerID != "" {
+		_, _ = ws.billResellerWallet(resellerID, now)
+	}
+}
+
+// creditResellerWallet credits a panel wallet; with an orderID the
+// credit is idempotent. Returns (wallet, credited).
+func (ws *WebServer) creditResellerWallet(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, error) {
+	if kind == "" {
+		kind = "charge"
+	}
+	amount := amountToman * paygMicro
+	if amount <= 0 {
+		w, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0)
+		return w, false, err
+	}
+	if _, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0); err != nil {
+		return nil, false, err
+	}
+	// Settle usage first so a charge after suspension is not eaten
+	// by the suspended period, then credit.
+	wallet, err := ws.billResellerWallet(resellerID, now)
+	if err != nil {
+		return nil, false, err
+	}
+	if orderID != "" {
+		if _, seen, err := ws.db.WalletTxByOrder(orderID, kind); err != nil {
+			return nil, false, err
+		} else if seen {
+			return wallet, false, nil
+		}
+	}
+	balance := wallet.BalanceMicro + amount
+	mode := wallet.BillingMode
+	if mode == database.BillingLegacy || mode == "" {
+		mode = database.BillingPayg
+	}
+	wallet.BalanceMicro = balance
+	wallet.BillingMode = mode
+	wallet.LastBilledAt = now
+	wallet.UpdatedAt = now
+	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+		return nil, false, err
+	}
+	if err := ws.walletTx(resellerID, amount, balance, kind, orderID, 0, 0, now, detail); err != nil {
+		return nil, false, err
+	}
+	if !(mode == database.BillingTrial && wallet.TrialEndsAt > now) {
+		ws.setWalletSuspended(wallet, false, now)
+	}
+	w, err := ws.db.GetResellerWallet(resellerID)
+	return w, true, err
+}
+
+// debitResellerWallet debits a panel wallet; never goes negative.
+func (ws *WebServer) debitResellerWallet(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, error) {
+	if kind == "" {
+		kind = "manual"
+	}
+	amount := amountToman * paygMicro
+	if amount <= 0 {
+		w, err := ws.db.GetResellerWallet(resellerID)
+		return w, false, err
+	}
+	wallet, err := ws.billResellerWallet(resellerID, now)
+	if err != nil {
+		return nil, false, err
+	}
+	if orderID != "" {
+		if _, seen, err := ws.db.WalletTxByOrder(orderID, kind); err != nil {
+			return nil, false, err
+		} else if seen {
+			return wallet, false, nil
+		}
+	}
+	balance := wallet.BalanceMicro - amount
+	if balance < 0 {
+		return wallet, false, fmt.Errorf("موجودی کیف پول پنل برای کسر کافی نیست")
+	}
+	wallet.BalanceMicro = balance
+	wallet.UpdatedAt = now
+	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+		return nil, false, err
+	}
+	if err := ws.walletTx(resellerID, -amount, balance, kind, orderID, 0, 0, now, detail); err != nil {
+		return nil, false, err
+	}
+	if balance == 0 && wallet.BillingMode == database.BillingPayg {
+		ws.setWalletSuspended(wallet, true, now)
+	}
+	w, err := ws.db.GetResellerWallet(resellerID)
+	return w, true, err
+}
+
+// resellerWalletState bills (optionally) and reports service state.
+func (ws *WebServer) resellerWalletState(reseller *database.Reseller, now int64, bill bool) (*database.ResellerWallet, bool) {
+	if reseller == nil {
+		return nil, false
+	}
+	wallet, err := ws.ensureResellerWallet(reseller.ID, database.BillingLegacy, now, 0)
+	if err != nil {
+		return nil, false
+	}
+	if bill {
+		if w, err := ws.billResellerWallet(reseller.ID, now); err == nil {
+			wallet = w
+		}
+	}
+	return wallet, database.ResellerServiceActive(reseller, wallet, now)
+}
+
+func (ws *WebServer) trackResellerUserBilling(userID, resellerID string, now int64) {
+	if resellerID == "" {
+		return
+	}
+	_, _ = ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0)
+	if _, err := ws.db.GetResellerUserBilling(userID); err == nil {
+		return
+	}
+	_ = ws.db.SaveResellerUserBilling(database.ResellerUserBilling{
+		UserID: userID, ResellerID: resellerID, StartedAt: now,
+	})
+}
+
+func (ws *WebServer) endResellerUserBilling(userID string, now int64) {
+	b, err := ws.db.GetResellerUserBilling(userID)
+	if err != nil || b.EndedAt != 0 {
+		return
+	}
+	b.EndedAt = now
+	_ = ws.db.SaveResellerUserBilling(*b)
+	_, _ = ws.billResellerWallet(b.ResellerID, now)
+}
+
+// runPaygScheduler bills every non-legacy wallet each minute beside
+// the sales-bot scheduler, so an exhausted panel suspends (and its
+// users drop from DNS/node configs) without waiting for a request.
+func (ws *WebServer) runPaygScheduler(ctx context.Context) {
+	tick := func() {
+		if ws.db != nil {
+			ws.billAllResellerWallets(time.Now().Unix())
+		}
+	}
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			tick()
+			timer.Reset(time.Minute)
+		}
+	}
+}
+
+// --- admin PAYG settings route ------------------------------------------------
+
+func (ws *WebServer) handlePaygSettings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		_ = json.NewEncoder(w).Encode(ws.loadPaygSettings())
+	case http.MethodPost, http.MethodPut:
+		var in paygSettings
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		for _, v := range []int64{in.DisplayDNSPrice, in.FixedHourly, in.UserHourly, in.MinCharge, in.PanelMinBalance} {
+			if v < 0 || v > 1000000000000 {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "مبلغ نامعتبر است")
+				return
+			}
+		}
+		if in.PanelDefaultNodeMode != "" && in.PanelDefaultNodeMode != database.NodeModeMaster && in.PanelDefaultNodeMode != database.NodeModeOwn {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "حالت سرور نامعتبر است")
+			return
+		}
+		if in.SellMode != "" && normalizeSellMode(in.SellMode) != strings.ToLower(strings.TrimSpace(in.SellMode)) {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "حالت فروش نامعتبر است")
+			return
+		}
+		if err := ws.savePaygSettings(in); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ws.loadPaygSettings())
+	default:
+		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST, PUT")
+	}
+}

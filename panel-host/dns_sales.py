@@ -1005,17 +1005,77 @@ def filtered_buyers(conn, scope, kind="all", limit=15):
     return conn.execute(base, args).fetchall()
 
 
+def _order_field(order, name, default=0):
+    try:
+        keys = order.keys()
+    except Exception:
+        keys = ()
+    if name in keys and order[name] is not None:
+        return order[name]
+    return default
+
+
+def order_wallet_amount(order):
+    """Wallet share of an order (0 for legacy/plain orders)."""
+    return max(0, int(_order_field(order, "wallet_amount") or 0))
+
+
+def order_external_amount(order):
+    """What card/gateway collects for an order.
+
+    Split and full-wallet orders record both shares; a legacy
+    order recorded neither, and its whole price was external.
+    """
+    wallet = order_wallet_amount(order)
+    external = max(0, int(
+        _order_field(order, "external_amount") or 0))
+    if wallet or external:
+        return external
+    return max(0, int(order["price"] or 0))
+
+
+def is_split_method(method):
+    return str(method or "").startswith("split:")
+
+
+def split_base_method(method):
+    """'split:card' -> 'card'; 'split:gateway:<id>' -> gateway."""
+    method = str(method or "")
+    return method[len("split:"):] if is_split_method(method) \
+        else method
+
+
+def order_split_text(order, lang="fa"):
+    """Buyer/admin line naming both shares, '' when not split."""
+    wallet = order_wallet_amount(order)
+    external = order_external_amount(order)
+    if not wallet or not external:
+        return ""
+    if lang == "fa":
+        return ("👛 از کیف پول: %s · پرداخت بیرونی: %s"
+                % (fmt_price(wallet, lang),
+                   fmt_price(external, lang)))
+    return ("👛 Wallet: %s · External: %s"
+            % (fmt_price(wallet, lang),
+               fmt_price(external, lang)))
+
+
 def apply_cashback(app, conn, order):
-    """Card-to-card cashback into the buyer wallet (idempotent)."""
+    """Card-to-card cashback into the buyer wallet (idempotent).
+
+    Basis is the card share actually transferred: the whole
+    price for a plain card order, only external_amount for a
+    split wallet+card order (the wallet share earns no cashback).
+    """
     if order["kind"] in ("wallet", "panel_wallet"):
         return 0
     settings = settings_for(app, conn, order["owner"]) or {}
     cfg = settings.get("config") or {}
     percent = 0
-    if order["payment_method"] == "card":
+    if order["payment_method"] in ("card", "split:card"):
         percent += int(cfg.get("card_cashback_percent") or 0)
     percent = min(100, percent)
-    amount = int(order["price"] or 0) * percent // 100
+    amount = order_external_amount(order) * percent // 100
     if amount <= 0:
         return 0
     exists = conn.execute(
@@ -1054,7 +1114,8 @@ def process_auto_receipts(app, conn, transport=None):
             app.now() - int(cfg.get("card_auto_minutes") or 30) * 60
         rows = conn.execute(
             "SELECT * FROM sales_orders WHERE owner=? AND "
-            "status='pending' AND payment_method='card' AND "
+            "status='pending' AND payment_method IN "
+            "('card','split:card') AND "
             "COALESCE(receipt_submitted_at,created_at)<=? AND "
             "(receipt_file_id<>'' OR receipt_text<>'') "
             "ORDER BY COALESCE(receipt_submitted_at,created_at) "
@@ -1117,7 +1178,8 @@ def orders_csv(conn, scope):
     writer = csv.writer(buf)
     writer.writerow(["order_code", "created_at", "kind", "plan",
                      "buyer_id", "buyer_username", "price_toman",
-                     "status", "payment_method", "discount_code",
+                     "status", "payment_method", "wallet_amount",
+                     "external_amount", "discount_code",
                      "discount_amount", "decided_by"])
     for order in conn.execute(
             "SELECT * FROM sales_orders WHERE owner=? "
@@ -1130,7 +1192,8 @@ def orders_csv(conn, scope):
             order["offer_title"] or order["kind"],
             order["telegram_user_id"], order["telegram_username"],
             order["price"], order["status"],
-            order["payment_method"], order["discount_code"],
+            order["payment_method"], order_wallet_amount(order),
+            order_external_amount(order), order["discount_code"],
             order["discount_amount"], order["decided_by"]]])
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
@@ -2200,32 +2263,60 @@ def _release_discount(conn, owner, code):
         (owner, (code or "").strip().upper()))
 
 
-def release_expired_discount_reservations(conn, now=None):
-    """Expire stale unpaid gateway orders, freeing their discount.
+def _refund_wallet_share(conn, order, now):
+    """Return a held wallet share to the buyer. Caller commits.
 
-    Only gateway checkouts expire: a card receipt pending admin
-    review keeps its reservation until approved or rejected.
-    Caller commits. Returns how many orders expired.
+    Only called by whoever won the pending->rejected claim (or
+    the expiry claim) for an order whose wallet_reserved flag
+    that same claim cleared, so the share comes back exactly
+    once per reservation cycle.
+    """
+    amount = order_wallet_amount(order)
+    if amount <= 0 or not int(
+            _order_field(order, "wallet_reserved") or 0):
+        return 0
+    wallet_move(conn, order["owner"], order["telegram_user_id"],
+                amount, "wallet_refund", order["id"], now=now)
+    return amount
+
+
+def release_expired_discount_reservations(conn, now=None):
+    """Expire stale unpaid gateway orders, freeing reservations.
+
+    Only gateway checkouts expire (plain or split wallet+gateway):
+    a card receipt pending admin review keeps its discount and
+    wallet reservations until approved or rejected. An order
+    expires when it holds either reservation past the TTL; the
+    conditional UPDATE is the claim, so the discount use and the
+    wallet share are each released exactly once. Caller commits.
+    Returns how many orders expired.
     """
     now = int(now or time.time())
     rows = conn.execute(
-        "SELECT id,owner,discount_code FROM sales_orders WHERE "
-        "status='pending' AND discount_reserved=1 AND "
-        "discount_code<>'' AND payment_method LIKE 'gateway:%' "
-        "AND created_at<=?",
+        "SELECT * FROM sales_orders WHERE "
+        "status='pending' AND "
+        "(payment_method LIKE 'gateway:%' OR "
+        "payment_method LIKE 'split:gateway:%') AND "
+        "((discount_reserved=1 AND discount_code<>'') OR "
+        "wallet_reserved=1) AND created_at<=?",
         (now - DISCOUNT_RESERVATION_TTL,)).fetchall()
     done = 0
     for row in rows:
         cur = conn.execute(
             "UPDATE sales_orders SET status='rejected',"
             "reject_reason='other',decided_by='expired',"
-            "decided_at=?,updated_at=?,discount_reserved=0 "
-            "WHERE id=? AND status='pending' "
-            "AND discount_reserved=1",
+            "decided_at=?,updated_at=?,discount_reserved=0,"
+            "wallet_reserved=0 "
+            "WHERE id=? AND status='pending' AND "
+            "((discount_reserved=1 AND discount_code<>'') OR "
+            "wallet_reserved=1)",
             (now, now, row["id"]))
         if cur.rowcount:
-            _release_discount(conn, row["owner"],
-                              row["discount_code"])
+            if row["discount_code"] and int(
+                    _order_field(row, "discount_reserved") or 0):
+                _release_discount(conn, row["owner"],
+                                  row["discount_code"])
+            _refund_wallet_share(conn, row, now)
             done += 1
     return done
 
@@ -2311,7 +2402,21 @@ def create_order(conn, owner, offer, telegram_user_id,
                  renew_user_id="", renew_reseller_id="", now=None,
                  price=None, payment_method="card",
                  discount_code="", discount_off=0, node_mode="",
-                 invite_code=""):
+                 invite_code="", wallet_amount=None,
+                 wallet_tx_kind="purchase"):
+    """Create a pending order; caller commits/rolls back.
+
+    Split payment (payment_method 'split:card' or
+    'split:gateway:<id>'): the wallet share is
+    min(balance, price) unless an explicit wallet_amount was
+    quoted to the buyer (bot card flow, where the transfer
+    happens before the order exists). The share is deducted
+    here, at creation, and held (wallet_reserved=1) until
+    approve consumes it or reject/expiry refunds it exactly
+    once. A full-wallet order passes wallet_amount=price and
+    is deducted the same way. Wallet/panel-wallet charges
+    never take a wallet share.
+    """
     if not kind_allowed(conn, owner, offer["kind"]):
         raise ProvisionError("this product is not on sale")
     # Stock/cap reservation is atomic with the order insert: take
@@ -2359,16 +2464,47 @@ def create_order(conn, owner, offer, telegram_user_id,
             if began:
                 conn.rollback()
             raise
+    total = int(offer["price"] or 0) if price is None \
+        else int(price)
+    split = is_split_method(payment_method)
+    if offer["kind"] in ("wallet", "panel_wallet") and \
+            (split or wallet_amount):
+        raise ProvisionError(
+            "شارژ کیف پول با پرداخت ترکیبی ممکن نیست.")
+    if split:
+        base = split_base_method(payment_method)
+        if base != "card" and not base.startswith("gateway:"):
+            raise ProvisionError("روش پرداخت ترکیبی معتبر نیست.")
+        if wallet_amount is None:
+            # Read the balance under the write lock so the share
+            # and its deduction below are one atomic step.
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            wallet_amount = min(
+                wallet_balance(conn, owner, telegram_user_id),
+                total)
+        wallet_amount = int(wallet_amount)
+        if not 0 < wallet_amount < total:
+            raise ProvisionError(
+                "پرداخت ترکیبی وقتی ممکن است که موجودی کیف پول "
+                "بیشتر از صفر و کمتر از مبلغ سفارش باشد.")
+    else:
+        wallet_amount = int(wallet_amount or 0)
+        if wallet_amount < 0 or wallet_amount > total or \
+                (wallet_amount and payment_method != "wallet"):
+            raise ProvisionError("سهم کیف پول معتبر نیست.")
+    external_amount = total - wallet_amount
     has_receipt = bool(receipt_file_id or
                        (receipt_text or "").strip())
     conn.execute(
         "INSERT INTO sales_orders(id,owner,kind,offer_id,offer_title,"
         "offer_snapshot,telegram_user_id,telegram_username,price,status,"
         "receipt_file_id,receipt_kind,receipt_text,renew_user_id,"
-        "renew_reseller_id,payment_method,discount_code,"
+        "renew_reseller_id,payment_method,wallet_amount,"
+        "external_amount,wallet_reserved,discount_code,"
         "discount_amount,discount_reserved,receipt_submitted_at,"
         "created_at,updated_at) VALUES(?,?,?,?,?,"
-        "?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?)",
+        "?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (order_id, owner, offer["kind"], offer["id"],
          offer_title(offer, "fa"),
          json.dumps(dict(dict(offer), plan="gaming",
@@ -2381,11 +2517,19 @@ def create_order(conn, owner, offer, telegram_user_id,
                                  fallback="gaming")))),
          str(telegram_user_id),
          telegram_username or "",
-         int(offer["price"] or 0) if price is None else int(price),
+         total,
          receipt_file_id, receipt_kind, (receipt_text or "")[:2000],
          renew_user_id, renew_reseller_id, payment_method,
+         wallet_amount, external_amount,
+         1 if wallet_amount else 0,
          discount_code, int(discount_off or 0), reserved,
          now if has_receipt else None, now, now))
+    if wallet_amount:
+        # Deduct the held share now, not at approval. Raises on
+        # insufficient balance; the caller rolls the order (and
+        # any discount reservation) back with it.
+        wallet_move(conn, owner, telegram_user_id, -wallet_amount,
+                    wallet_tx_kind, order_id, now=now)
     return get_order(conn, order_id)
 
 
@@ -2450,17 +2594,23 @@ def claim_gateway_txn(conn, order, txn, only_if_empty=False):
     is in. Re-claiming the same txn for the same order is a no-op
     success (callback retry). With only_if_empty, an order that
     already recorded a different txn keeps it. Caller commits on
-    success. Returns True when this order holds the txn."""
+    success. Returns True when this order holds the txn.
+
+    A plain 'gateway:<id>' order and a split 'split:gateway:<id>'
+    order draw on the same gateway transaction space, so the
+    claim checks both spellings: one payment can never approve
+    one of each."""
     txn = str(txn or "")
     if not txn:
         return False
+    base = split_base_method(order["payment_method"])
     sql = (
         "UPDATE sales_orders SET gateway_txn=? WHERE id=? AND "
         "NOT EXISTS (SELECT 1 FROM sales_orders other "
         "WHERE other.id<>sales_orders.id AND other.owner=? AND "
-        "other.payment_method=? AND other.gateway_txn=?)")
+        "other.payment_method IN (?,?) AND other.gateway_txn=?)")
     params = [txn, order["id"], order["owner"],
-              order["payment_method"], txn]
+              base, "split:" + base, txn]
     if only_if_empty:
         sql += " AND (gateway_txn='' OR gateway_txn=?)"
         params.append(txn)
@@ -2560,6 +2710,7 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
     if order["kind"] == "wallet":
         conn.execute(
             "UPDATE sales_orders SET status='approved',"
+            "wallet_reserved=0,"
             "decided_by=?,decided_at=?,updated_at=? WHERE id=? "
             "AND status='pending'",
             (decided_by, now, now, order_id))
@@ -2582,6 +2733,7 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
             raise ProvisionError("panel not found")
         conn.execute(
             "UPDATE sales_orders SET status='approved',"
+            "wallet_reserved=0,"
             "provisioned_reseller_id=?,decided_by=?,decided_at=?,"
             "updated_at=? WHERE id=? AND status='pending'",
             (reseller["id"], decided_by, now, now, order_id))
@@ -2608,6 +2760,7 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
             renew_reseller_id=order["renew_reseller_id"], now=now)
         conn.execute(
             "UPDATE sales_orders SET status='approved',"
+            "wallet_reserved=0,"
             "provisioned_reseller_id=?,decided_by=?,decided_at=?,"
             "updated_at=? WHERE id=? AND status='pending'",
             (reseller["id"], decided_by, now, now, order_id))
@@ -2626,6 +2779,7 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
             renew_user_id=order["renew_user_id"], now=now)
         conn.execute(
             "UPDATE sales_orders SET status='approved',"
+            "wallet_reserved=0,"
             "provisioned_user_id=?,decided_by=?,decided_at=?,"
             "updated_at=? WHERE id=? AND status='pending'",
             (user["id"], decided_by, now, now, order_id))
@@ -2685,11 +2839,13 @@ def _redelivery_text(app, conn, order, lang):
 
 def reject_order(conn, order_id, decided_by, reason="other",
                  now=None):
-    """Reject a pending order, releasing its discount reservation.
+    """Reject a pending order, releasing its reservations.
 
     The conditional UPDATE is the claim: only the caller that moves
-    pending -> rejected releases the reserved use, exactly once.
-    Caller commits.
+    pending -> rejected releases the reserved discount use and
+    refunds the held wallet share, each exactly once (a second
+    reject finds no pending order and refunds nothing). Caller
+    commits.
     """
     now = int(now or time.time())
     if reason not in REJECT_REASONS:
@@ -2697,15 +2853,17 @@ def reject_order(conn, order_id, decided_by, reason="other",
     order = get_order(conn, order_id)
     cur = conn.execute(
         "UPDATE sales_orders SET status='rejected',reject_reason=?,"
-        "decided_by=?,decided_at=?,updated_at=?,discount_reserved=0 "
+        "decided_by=?,decided_at=?,updated_at=?,discount_reserved=0,"
+        "wallet_reserved=0 "
         "WHERE id=? AND status='pending'",
         (reason, decided_by, now, now, order_id))
-    if cur.rowcount and order is not None and \
-            order["discount_code"] and \
-            "discount_reserved" in order.keys() and \
-            order["discount_reserved"]:
-        _release_discount(conn, order["owner"],
-                          order["discount_code"])
+    if cur.rowcount and order is not None:
+        if order["discount_code"] and \
+                "discount_reserved" in order.keys() and \
+                order["discount_reserved"]:
+            _release_discount(conn, order["owner"],
+                              order["discount_code"])
+        _refund_wallet_share(conn, order, now)
     return cur.rowcount > 0
 
 
@@ -2718,7 +2876,10 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
     (receipt_submitted_at=now), and the discount use released on
     reject is reserved again atomically; if the code has since
     filled up or expired, the resubmit fails and the order stays
-    rejected. Caller commits.
+    rejected. A split order's wallet share (refunded on reject)
+    is deducted and held again the same way; if the balance no
+    longer covers it, the resubmit fails and nothing is held.
+    Caller commits.
     """
     now = int(now or time.time())
     order = get_order(conn, order_id)
@@ -2738,28 +2899,49 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
          now, now, order_id, str(telegram_user_id)))
     if not cur.rowcount:
         return False
+
+    def undo():
+        # Undo the claim above; the order stays rejected and
+        # no reservation is held.
+        conn.execute(
+            "UPDATE sales_orders SET status='rejected',"
+            "receipt_file_id=?,receipt_kind=?,receipt_text=?,"
+            "reject_reason=?,decided_by=?,decided_at=?,"
+            "receipt_submitted_at=?,"
+            "receipt_resubmits=receipt_resubmits-1,"
+            "discount_reserved=0,wallet_reserved=0,updated_at=? "
+            "WHERE id=? AND status='pending'",
+            (order["receipt_file_id"], order["receipt_kind"],
+             order["receipt_text"], order["reject_reason"],
+             order["decided_by"], order["decided_at"],
+             order["receipt_submitted_at"]
+             if "receipt_submitted_at" in order.keys()
+             else None,
+             now, order_id))
+
+    wallet_share = order_wallet_amount(order)
+    if wallet_share:
+        try:
+            wallet_move(conn, order["owner"],
+                        order["telegram_user_id"], -wallet_share,
+                        "purchase", order_id, now=now)
+        except ProvisionError:
+            undo()
+            return False
+        conn.execute(
+            "UPDATE sales_orders SET wallet_reserved=1 "
+            "WHERE id=?", (order_id,))
     if order["discount_code"]:
         try:
             _reserve_discount(conn, order["owner"],
                               order["discount_code"], now)
         except ProvisionError:
-            # Undo the claim above; the order stays rejected and
-            # no reservation is held.
-            conn.execute(
-                "UPDATE sales_orders SET status='rejected',"
-                "receipt_file_id=?,receipt_kind=?,receipt_text=?,"
-                "reject_reason=?,decided_by=?,decided_at=?,"
-                "receipt_submitted_at=?,"
-                "receipt_resubmits=receipt_resubmits-1,"
-                "discount_reserved=0,updated_at=? WHERE id=? AND "
-                "status='pending'",
-                (order["receipt_file_id"], order["receipt_kind"],
-                 order["receipt_text"], order["reject_reason"],
-                 order["decided_by"], order["decided_at"],
-                 order["receipt_submitted_at"]
-                 if "receipt_submitted_at" in order.keys()
-                 else None,
-                 now, order_id))
+            if wallet_share:
+                wallet_move(conn, order["owner"],
+                            order["telegram_user_id"],
+                            wallet_share, "wallet_refund",
+                            order_id, now=now)
+            undo()
             return False
         conn.execute(
             "UPDATE sales_orders SET discount_reserved=1 "
@@ -3574,8 +3756,10 @@ class DnsSalesBot:
         # method and no discount/campaign choice is needed.
         amount = offer_price(conn, offer)
         methods = payment_methods(settings, offer["kind"])
+        # A partial balance makes split wallet+card usable too,
+        # so the one-step card shortcut must not hide that choice.
         usable = [m for m, _l in methods if m != "wallet" or
-                  wallet_balance(conn, self.scope, uid) >= amount]
+                  wallet_balance(conn, self.scope, uid) > 0]
         has_discount = conn.execute(
             "SELECT 1 FROM sales_discounts WHERE owner=? AND "
             "enabled=1 LIMIT 1", (self.scope,)).fetchone()
@@ -3668,9 +3852,28 @@ class DnsSalesBot:
         # Only enabled methods are shown; each one is switched
         # separately (card / every gateway / wallet).
         methods = payment_methods(settings, data.get("kind"))
+        # Split payment: a partial balance (never for a wallet /
+        # panel-wallet charge, where wallet is not offered) can
+        # cover part of the price, card/gateway the rest. The
+        # plain full-external buttons stay as a choice too.
+        split_ok = data.get("kind") not in (
+            "wallet", "panel_wallet") and \
+            any(m == "wallet" for m, _l in methods) and \
+            0 < balance < amount
         rows = []
         for method, label in methods:
             if method == "card":
+                if split_ok:
+                    rows.append([btn(
+                        ("👛 کیف پول + کارت (%s از کیف پول، "
+                         "%s کارت‌به‌کارت)" % (
+                             fmt_price(balance, lang),
+                             fmt_price(amount - balance, lang))
+                         if lang == "fa" else
+                         "👛 Wallet + card (%s wallet, %s card)"
+                         % (fmt_price(balance, lang),
+                            fmt_price(amount - balance, lang))),
+                        "ds:pay:splitcard")])
                 rows.append([btn(tr(lang, "pay_card"),
                                  "ds:pay:card")])
             elif method == "wallet":
@@ -3678,6 +3881,19 @@ class DnsSalesBot:
                     rows.append([btn(tr(lang, "pay_wallet"),
                                      "ds:pay:wallet")])
             else:
+                if split_ok:
+                    rows.append([btn(
+                        ("👛 کیف پول + آنلاین (%s از کیف پول، "
+                         "%s آنلاین)" % (
+                             fmt_price(balance, lang),
+                             fmt_price(amount - balance, lang))
+                         if lang == "fa" else
+                         "👛 Wallet + online (%s wallet, "
+                         "%s online)" % (
+                             fmt_price(balance, lang),
+                             fmt_price(amount - balance, lang))),
+                        "ds:pay:splitgw:" +
+                        method.split(":", 1)[1])])
                 rows.append([btn("🌐 " + label,
                                  "ds:pay:gw:" +
                                  method.split(":", 1)[1])])
@@ -3696,8 +3912,23 @@ class DnsSalesBot:
                      message_id)
 
     def show_card_payment(self, conn, settings, token, chat_id,
-                          lang, user_id, message_id=None):
+                          lang, user_id, message_id=None,
+                          split=False):
         data = self._pay_session(conn, user_id)
+        if split and (data is None or data.get("kind") in (
+                "wallet", "panel_wallet") or not
+                payment_method_enabled(
+                    settings, "wallet", data.get("kind", "dns"))):
+            # Split is never offered for a wallet/panel charge;
+            # a stale/forged split button lands back on the
+            # enabled methods.
+            self.present(token, chat_id, esc(
+                method_disabled_text(lang)),
+                kb([btn("💳 روش‌های پرداخت" if lang == "fa"
+                        else "💳 Payment methods", "ds:paymethods")],
+                   [btn(tr(lang, "menu"), "ds:menu")]),
+                message_id)
+            return
         if not payment_method_enabled(
                 settings, "card",
                 (data or {}).get("kind", "dns")):
@@ -3734,26 +3965,52 @@ class DnsSalesBot:
                     message_id)
                 return
         off, code = self._effective_off(conn, data, settings, user_id)
+        # Split: quote both shares now and pin the wallet share
+        # in the session. The buyer transfers only the external
+        # share; the pinned wallet share is deducted when the
+        # receipt creates the order, so the two always add up
+        # to the price even if the balance moves in between.
+        wallet_share = 0
+        if split:
+            wallet_share = min(
+                wallet_balance(conn, self.scope, user_id), amount)
+            if not 0 < wallet_share < amount:
+                self.show_payment_methods(
+                    conn, settings, token, chat_id, lang, user_id,
+                    message_id)
+                return
+        card_amount = amount - wallet_share
         data = dict(data, price=amount, discount_off=off,
-                    discount_code=code)
+                    discount_code=code, split=bool(split),
+                    wallet_amount=wallet_share)
         self.set_session(conn, user_id, "awaiting_receipt", data)
         conn.commit()
+        split_line = ""
+        if split:
+            split_line = (
+                "\n👛 %s از کیف پول شما کم می‌شود؛ فقط سهم "
+                "کارت‌به‌کارت را واریز کنید."
+                % esc(fmt_price(wallet_share, lang))
+                if lang == "fa" else
+                "\n👛 %s comes from your wallet; transfer only "
+                "the card share."
+                % esc(fmt_price(wallet_share, lang)))
         if lang == "fa":
             text = (
                 "مبلغ <b>%s</b> را کارت‌به‌کارت به کارت زیر واریز "
                 "کنید و رسید (عکس یا متن) را همین‌جا بفرستید. بعد "
-                "از تأیید مدیر، تحویل خودکار انجام می‌شود.\n\n"
+                "از تأیید مدیر، تحویل خودکار انجام می‌شود.%s\n\n"
                 "شماره کارت:\n<code>%s</code>\nبه نام: %s"
-                % (esc(fmt_price(amount, lang)),
+                % (esc(fmt_price(card_amount, lang)), split_line,
                    esc(grouped_card(settings["card_number"])),
                    esc(settings.get("card_holder") or "—")))
         else:
             text = (
                 "Transfer <b>%s</b> card-to-card to the card below "
                 "and send the receipt (photo or text) here. "
-                "Delivery is automatic after admin approval.\n\n"
+                "Delivery is automatic after admin approval.%s\n\n"
                 "Card:\n<code>%s</code>\nHolder: %s"
-                % (esc(fmt_price(amount, lang)),
+                % (esc(fmt_price(card_amount, lang)), split_line,
                    esc(grouped_card(settings["card_number"])),
                    esc(settings.get("card_holder") or "—")))
         self.present(token, chat_id, text,
@@ -4214,6 +4471,9 @@ class DnsSalesBot:
                 esc(order_code(order["id"])),
                 esc(order["offer_title"] or order["kind"]),
                 esc(fmt_price(order["price"], lang)), esc(status)))
+            if order_split_text(order, lang):
+                lines.append("   " + esc(
+                    order_split_text(order, lang)))
             if order["status"] == "rejected":
                 reason = REJECT_REASONS.get(
                     order["reject_reason"], REJECT_REASONS["other"])
@@ -4265,12 +4525,14 @@ class DnsSalesBot:
         if not targets:
             return
         lang = "fa"
+        split_line = order_split_text(order, lang)
         text = (
-            "🧾 سفارش جدید <code>%s</code>\n%s\nمبلغ: %s\n"
+            "🧾 سفارش جدید <code>%s</code>\n%s\nمبلغ: %s%s\n"
             "خریدار: %s (<code>%s</code>)%s" % (
                 esc(order_code(order["id"])),
                 esc(order["offer_title"] or order["kind"]),
                 esc(fmt_price(order["price"], lang)),
+                ("\n" + esc(split_line)) if split_line else "",
                 esc("@" + order["telegram_username"]
                     if order["telegram_username"] else "—"),
                 esc(order["telegram_user_id"]),
@@ -5466,7 +5728,10 @@ class DnsSalesBot:
             return
         lines = ["🧾 سفارش %s" % order_code(order["id"]),
                  "%s · %s" % (order["offer_title"] or order["kind"],
-                              fmt_price(order["price"])),
+                              fmt_price(order["price"]))]
+        if order_split_text(order):
+            lines.append(order_split_text(order))
+        lines += [
                  "خریدار: %s (%s)" % (
                      "@" + order["telegram_username"]
                      if order["telegram_username"] else "—",
@@ -7102,6 +7367,9 @@ class DnsSalesBot:
                 esc(order_code(order["id"])),
                 esc(order["offer_title"] or order["kind"]),
                 esc(fmt_price(order["price"], lang))))
+            if order_split_text(order, lang):
+                lines.append("   " + esc(
+                    order_split_text(order, lang)))
             rows.append([
                 btn("✅ " + order_code(order["id"]),
                     "ds:adm:ok:" + order["id"]),
@@ -7626,10 +7894,30 @@ class DnsSalesBot:
                 (self.scope, str(user_id), offer["id"],
                  data.get("renew_user_id", ""),
                  data.get("renew_reseller_id", ""))).fetchone()
+            desired_method = "split:card" if data.get("split") \
+                else "card"
+            if dup is not None and \
+                    dup["payment_method"] != desired_method:
+                # A pending order paid another way (e.g. plain
+                # card) must not silently absorb this receipt:
+                # its shares would not match what was transferred.
+                self.clear_session(conn, user_id)
+                conn.commit()
+                self.send(token, chat_id, esc(
+                    "یک سفارش در انتظار با روش پرداخت دیگری "
+                    "دارید؛ اول تکلیف آن مشخص شود."
+                    if lang == "fa" else
+                    "You already have a pending order with a "
+                    "different payment method."),
+                    kb([btn(tr(lang, "orders"), "ds:orders")],
+                       [btn(tr(lang, "menu"), "ds:menu")]))
+                return True
             if dup is not None:
                 # A corrected receipt replaces the pending one and
                 # restarts the auto-approve timer; re-sending the
-                # identical receipt changes nothing.
+                # identical receipt changes nothing. For a split
+                # order the wallet share was already deducted at
+                # creation, so a re-sent receipt deducts nothing.
                 if (dup["receipt_file_id"], dup["receipt_kind"],
                         dup["receipt_text"]) != (
                         file_id, kind, text[:2000]):
@@ -7651,6 +7939,10 @@ class DnsSalesBot:
                             "renew_reseller_id", ""),
                         now=self.app.now(),
                         price=data.get("price"),
+                        payment_method=desired_method,
+                        wallet_amount=(
+                            int(data.get("wallet_amount") or 0)
+                            if data.get("split") else 0),
                         discount_code=data.get("discount_code", ""),
                         discount_off=data.get("discount_off", 0),
                         node_mode=data.get("node_mode", ""),
@@ -7659,19 +7951,33 @@ class DnsSalesBot:
                     conn.rollback()
                     self.clear_session(conn, user_id)
                     conn.commit()
-                    self.send(token, chat_id, esc(str(exc)),
+                    message = str(exc)
+                    if data.get("split") and \
+                            "insufficient" in message:
+                        message = (
+                            "موجودی کیف پول از سهم اعلام‌شده کمتر "
+                            "شده است؛ دوباره روش پرداخت را "
+                            "انتخاب کنید." if lang == "fa" else
+                            "Wallet balance dropped below the "
+                            "quoted share; choose a payment "
+                            "method again.")
+                    self.send(token, chat_id, esc(message),
                               kb([btn(tr(lang, "menu"),
                                       "ds:menu")]))
                     return True
         self.clear_session(conn, user_id)
         conn.commit()
+        split_line = order_split_text(order, lang)
         self.send(token, chat_id, esc(
             "🧾 رسید سفارش %s ثبت شد و در انتظار تأیید مدیر است. "
-            "نتیجه همین‌جا اعلام می‌شود." % order_code(order["id"])
+            "نتیجه همین‌جا اعلام می‌شود.%s" % (
+                order_code(order["id"]),
+                ("\n" + split_line) if split_line else "")
             if lang == "fa" else
             "🧾 Receipt for order %s received; awaiting admin "
-            "approval. The result will be announced here."
-            % order_code(order["id"])),
+            "approval. The result will be announced here.%s" % (
+                order_code(order["id"]),
+                ("\n" + split_line) if split_line else "")),
             kb([btn(tr(lang, "orders"), "ds:orders")],
                [btn(tr(lang, "menu"), "ds:menu")]))
         self.notify_admin_order(conn, settings, token, order)
@@ -7902,14 +8208,22 @@ class DnsSalesBot:
                 kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
         amount, _o = self._pay_amount(conn, data, settings, user_id)
+        if wallet_balance(conn, self.scope, user_id) < amount:
+            self.present(token, chat_id, esc(
+                "موجودی کیف پول کافی نیست." if lang == "fa"
+                else "Insufficient wallet balance."),
+                kb([btn(tr(lang, "charge"), "ds:wallet")],
+                   [btn(tr(lang, "menu"), "ds:menu")]), message_id)
+            return
         try:
+            # create_order deducts the full wallet share itself.
             order = create_order(
                 conn, self.scope, offer, user_id,
                 user.get("username", ""),
                 renew_user_id=data.get("renew_user_id", ""),
                 renew_reseller_id=data.get("renew_reseller_id", ""),
                 now=self.app.now(), price=amount,
-                payment_method="wallet",
+                payment_method="wallet", wallet_amount=amount,
                 discount_code=self._effective_off(
                     conn, data, settings, user_id)[1],
                 discount_off=self._effective_off(
@@ -7918,20 +8232,14 @@ class DnsSalesBot:
                 invite_code=data.get("invite_code", ""))
         except ProvisionError as exc:
             conn.rollback()
-            self.present(token, chat_id, esc(str(exc)),
+            message = str(exc)
+            if "insufficient" in message:
+                message = ("موجودی کیف پول کافی نیست."
+                           if lang == "fa" else
+                           "Insufficient wallet balance.")
+            self.present(token, chat_id, esc(message),
                          kb([btn(tr(lang, "menu"), "ds:menu")]),
                          message_id)
-            return
-        try:
-            wallet_move(conn, self.scope, user_id, -amount,
-                        "purchase", order["id"], now=self.app.now())
-        except ProvisionError:
-            conn.rollback()
-            self.present(token, chat_id, esc(
-                "موجودی کیف پول کافی نیست." if lang == "fa"
-                else "Insufficient wallet balance."),
-                kb([btn(tr(lang, "charge"), "ds:wallet")],
-                   [btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
         self.clear_session(conn, user_id)
         try:
@@ -7958,10 +8266,23 @@ class DnsSalesBot:
         self.notify_admin_order(conn, settings, token, order)
 
     def pay_via_gateway(self, conn, settings, token, chat_id, lang,
-                        user, gateway_id, message_id=None):
+                        user, gateway_id, message_id=None,
+                        split=False):
         import gateways as gw
         user_id = user.get("id")
         data = self._pay_session(conn, user_id)
+        if split and (data is None or data.get("kind") in (
+                "wallet", "panel_wallet") or not
+                payment_method_enabled(
+                    settings, "wallet", data.get("kind", "dns"))):
+            # Split never applies to a wallet/panel charge.
+            self.present(token, chat_id, esc(
+                method_disabled_text(lang)),
+                kb([btn("💳 روش‌های پرداخت" if lang == "fa"
+                        else "💳 Payment methods", "ds:paymethods")],
+                   [btn(tr(lang, "menu"), "ds:menu")]),
+                message_id)
+            return
         config = (settings.get("gateways") or {}).get(gateway_id)
         if not payment_method_enabled(
                 settings, "gateway:" + gateway_id,
@@ -8019,7 +8340,9 @@ class DnsSalesBot:
                     renew_reseller_id=data.get(
                         "renew_reseller_id", ""),
                     now=self.app.now(), price=amount,
-                    payment_method="gateway:" + gateway_id,
+                    payment_method=("split:gateway:" + gateway_id
+                                    if split else
+                                    "gateway:" + gateway_id),
                     discount_code=self._effective_off(
                         conn, data, settings, user_id)[1],
                     discount_off=self._effective_off(
@@ -8033,17 +8356,21 @@ class DnsSalesBot:
                                      "ds:menu")]), message_id)
                 return
         conn.commit()
+        # The gateway collects only the external share; a split
+        # order's wallet share was already deducted at creation.
+        external = order_external_amount(order)
         callback = gateway_callback_url(
             self.app, conn, self.scope, gateway_id, order["id"])
         try:
             result = gw.create_payment(
-                gateway_id, config, amount, order["id"], callback,
+                gateway_id, config, external, order["id"], callback,
                 http=self.app.gateway_http())
             url, ref = result[0], result[1]
             note = result[2] if len(result) > 2 else ""
         except Exception:
             # Reject through reject_order so a reserved discount
-            # use is released, not held by the dead checkout.
+            # use and a split order's wallet share are released,
+            # not held by the dead checkout.
             reject_order(conn, order["id"], "gateway",
                          now=self.app.now())
             conn.commit()
@@ -8060,15 +8387,20 @@ class DnsSalesBot:
         self.clear_session(conn, user_id)
         conn.commit()
         label = gw.gateway_label(gateway_id, lang, config)
+        split_line = order_split_text(order, lang)
         text = esc(
-            "🧾 سفارش %s\nمبلغ: %s\nبرای پرداخت روی دکمه زیر "
-            "بزنید؛ بعد از پرداخت موفق، تحویل خودکار انجام "
-            "می‌شود." % (order_code(order["id"]),
-                         fmt_price(amount, lang))
+            "🧾 سفارش %s\nمبلغ پرداخت آنلاین: %s%s\nبرای پرداخت "
+            "روی دکمه زیر بزنید؛ بعد از پرداخت موفق، تحویل "
+            "خودکار انجام می‌شود." % (
+                order_code(order["id"]),
+                fmt_price(external, lang),
+                ("\n" + split_line) if split_line else "")
             if lang == "fa" else
-            "🧾 Order %s\nAmount: %s\nTap below to pay; delivery "
-            "is automatic after successful payment."
-            % (order_code(order["id"]), fmt_price(amount, lang)))
+            "🧾 Order %s\nOnline amount: %s%s\nTap below to pay; "
+            "delivery is automatic after successful payment."
+            % (order_code(order["id"]),
+               fmt_price(external, lang),
+               ("\n" + split_line) if split_line else ""))
         if note:
             # Note is built by our adapter (exact amount / card);
             # card digits stay copyable, the rest is plain text.
@@ -8276,11 +8608,18 @@ class DnsSalesBot:
                 self.set_session(conn, user_id, "awaiting_resend",
                                  {"order_id": order["id"]})
                 conn.commit()
+                split_line = order_split_text(order, lang)
                 self.present(token, chat_id, esc(
-                    "رسید جدید سفارش %s را بفرستید."
-                    % order_code(order["id"]) if lang == "fa" else
-                    "Send the new receipt for order %s."
-                    % order_code(order["id"])),
+                    ("رسید جدید سفارش %s را بفرستید.%s" % (
+                        order_code(order["id"]),
+                        ("\n" + split_line +
+                         "\nسهم کیف پول دوباره از موجودی شما کم "
+                         "می‌شود.") if split_line else "")
+                     if lang == "fa" else
+                     "Send the new receipt for order %s.%s" % (
+                         order_code(order["id"]),
+                         ("\n" + split_line) if split_line
+                         else ""))),
                     kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                     message_id)
         elif action == "sub" and len(parts) > 2:
@@ -8396,6 +8735,10 @@ class DnsSalesBot:
                 self.show_card_payment(
                     conn, settings, token, chat_id, lang, user_id,
                     message_id)
+            elif parts[2] == "splitcard":
+                self.show_card_payment(
+                    conn, settings, token, chat_id, lang, user_id,
+                    message_id, split=True)
             elif parts[2] == "wallet":
                 self.pay_from_wallet(
                     conn, settings, token, chat_id, lang, user,
@@ -8404,6 +8747,10 @@ class DnsSalesBot:
                 self.pay_via_gateway(
                     conn, settings, token, chat_id, lang, user,
                     parts[3], message_id)
+            elif parts[2] == "splitgw" and len(parts) > 3:
+                self.pay_via_gateway(
+                    conn, settings, token, chat_id, lang, user,
+                    parts[3], message_id, split=True)
             else:
                 self.show_payment_methods(
                     conn, settings, token, chat_id, lang, user_id,
@@ -9297,13 +9644,12 @@ def process_auto_renew(app, conn, transport=None):
         if price <= 0 or wallet_balance(
                 conn, owner, user["telegram_user_id"]) < price:
             continue
-        order = create_order(
-            conn, owner, offer, user["telegram_user_id"], "",
-            renew_user_id=user["id"], now=now, price=price,
-            payment_method="wallet")
         try:
-            wallet_move(conn, owner, user["telegram_user_id"],
-                        -price, "auto_renew", order["id"], now=now)
+            order = create_order(
+                conn, owner, offer, user["telegram_user_id"], "",
+                renew_user_id=user["id"], now=now, price=price,
+                payment_method="wallet", wallet_amount=price,
+                wallet_tx_kind="auto_renew")
             approve_order(app, conn, order["id"], "auto_renew",
                           now=now)
         except ProvisionError:
@@ -9674,7 +10020,7 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
             '<span class="sub">%s</span></td>'
             '<td data-label="%s">%s<span class="sub">%s</span></td>'
             '<td data-label="%s">%s</td>'
-            '<td data-label="%s">%s</td>'
+            '<td data-label="%s">%s%s</td>'
             '<td data-label="%s"><span class="badge %s">%s</span>'
             '%s</td>'
             '<td class="actions-cell">%s</td></tr>'
@@ -9689,6 +10035,9 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
                esc(order["offer_title"] or order["kind"]),
                "Price" if en else "قیمت",
                esc(fmt_price(order["price"], lang)),
+               ('<span class="sub">%s</span>' % esc(
+                   order_split_text(order, lang)))
+               if order_split_text(order, lang) else "",
                "Status" if en else "وضعیت", badge,
                esc(master.order_status_label(order["status"], lang)),
                ('<span class="sub">%s: %s</span>' % (
@@ -10196,9 +10545,10 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                 continue
             row = conn.execute(
                 "SELECT * FROM sales_orders WHERE "
-                "payment_method=? AND (gateway_ref=? OR "
+                "payment_method IN (?,?) AND (gateway_ref=? OR "
                 "gateway_ref LIKE ?) ORDER BY created_at DESC",
-                ("gateway:" + gateway_id, str(candidate),
+                ("gateway:" + gateway_id,
+                 "split:gateway:" + gateway_id, str(candidate),
                  str(candidate) + ":%")).fetchone()
             if row is not None:
                 order = row
@@ -10210,8 +10560,9 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                 value = params.get(key) or data.get(key)
                 if value:
                     row = get_order(conn, str(value))
-                    if row is not None and row["payment_method"] == \
-                            "gateway:" + gateway_id:
+                    if row is not None and row["payment_method"] in (
+                            "gateway:" + gateway_id,
+                            "split:gateway:" + gateway_id):
                         order = row
                         order_id = row["id"]
                         break
@@ -10227,8 +10578,9 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                 '<p>می‌توانید این صفحه را ببندید و به ربات '
                 'برگردید.</p></body></html>' % esc(text))
         return master.respond(req, status, body)
-    if order is None or \
-            order["payment_method"] != "gateway:" + gateway_id:
+    if order is None or order["payment_method"] not in (
+            "gateway:" + gateway_id,
+            "split:gateway:" + gateway_id):
         return respond_page(page_fail, 404)
     if order["status"] == "approved":
         return respond_page(page_ok)
@@ -10236,8 +10588,11 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
     config = ((settings or {}).get("gateways") or {}).get(
         gateway_id) or {}
     try:
+        # Verify only the external share: a split order's wallet
+        # share was already deducted at creation and never went
+        # through the gateway.
         ok, txn = gw.verify_payment(
-            gateway_id, config, int(order["price"] or 0),
+            gateway_id, config, order_external_amount(order),
             dict(order), params, http=app.gateway_http())
     except Exception:
         ok, txn = False, ""
@@ -10263,10 +10618,14 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                     conn, settings, token,
                     "⚠️ پرداخت درگاه برای سفارش ردشده/منقضی ثبت شد؛ "
                     "تحویل دستی یا بازپرداخت لازم است.\n"
-                    "سفارش: <code>%s</code>\nمبلغ: %s تومان\n"
+                    "سفارش: <code>%s</code>\nمبلغ درگاه: %s تومان%s\n"
                     "تراکنش: <code>%s</code>" % (
                         esc(order_code(order["id"])),
-                        "{:,}".format(int(order["price"] or 0)),
+                        "{:,}".format(
+                            order_external_amount(order)),
+                        ("\n" + esc(order_split_text(order)) +
+                         " (سهم کیف پول هنگام رد/انقضا برگشته است)")
+                        if order_split_text(order) else "",
                         esc(txn or "-")))
         except Exception:
             pass

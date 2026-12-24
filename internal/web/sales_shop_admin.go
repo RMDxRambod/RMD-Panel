@@ -115,6 +115,15 @@ func (rt *salesBotRuntime) admShowGateway(chatID int64, lang, gatewayID string) 
 	lines = append(lines, "", state)
 	if rt.ws.salesPublicOrigin() == "" {
 		lines = append(lines, "", "⚠️ "+shopText(lang, shopNoDomainFA, shopNoDomainEN))
+	} else if salesPanelWebhookGateways[gatewayID] {
+		// Panel-registered webhook gateways (host's
+		// PANEL_WEBHOOK_GATEWAYS): no per-order callback, the
+		// seller points the gateway panel's webhook at this URL.
+		lines = append(lines, "", admText(lang,
+			"🔔 آدرس وب‌هوک زیر را در پنل همین درگاه ثبت کنید:\n<code>"+
+				sbEsc(rt.gatewayWebhookURL(gatewayID))+"</code>",
+			"🔔 Register this webhook URL in the gateway's own panel:\n<code>"+
+				sbEsc(rt.gatewayWebhookURL(gatewayID))+"</code>"))
 	} else {
 		lines = append(lines, "", admText(lang,
 			"آدرس برگشت پرداخت خودکار روی دامنهٔ پنل ساخته می‌شود.",

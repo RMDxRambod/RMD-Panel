@@ -92,6 +92,12 @@ type encClient struct {
 	TrafficResetCount     uint64    `json:"traffic_reset_count"`
 	TrafficPrevCycleBytes uint64    `json:"traffic_prev_cycle_bytes"`
 	TrafficManualResetAt  int64     `json:"traffic_manual_reset_at,omitempty"`
+	OwnerResellerID       string    `json:"owner_reseller_id,omitempty"`
+	NodeID                string    `json:"node_id,omitempty"`
+	// ServiceSuspended is carried by the codec but recomputed from
+	// the owner wallet on every effective read; the stored copy is
+	// never authoritative.
+	ServiceSuspended bool `json:"service_suspended,omitempty"`
 }
 
 // plainToken returns the plaintext subscription token of a stored record,
@@ -216,6 +222,9 @@ func (db *DB) packClient(c Client) ([]byte, error) {
 		TrafficResetCount:     c.TrafficResetCount,
 		TrafficPrevCycleBytes: c.TrafficPrevCycleBytes,
 		TrafficManualResetAt:  c.TrafficManualResetAt,
+		OwnerResellerID:       c.OwnerResellerID,
+		ServiceSuspended:      c.ServiceSuspended,
+		NodeID:                c.NodeID,
 	}
 
 	return json.Marshal(enc)
@@ -293,6 +302,10 @@ func (db *DB) unpackClient(data []byte) (*Client, error) {
 		TrafficResetCount:     enc.TrafficResetCount,
 		TrafficPrevCycleBytes: enc.TrafficPrevCycleBytes,
 		TrafficManualResetAt:  enc.TrafficManualResetAt,
+		OwnerResellerID:       enc.OwnerResellerID,
+		ServiceSuspended:      enc.ServiceSuspended,
+		NodeID:                enc.NodeID,
+		StoredEnabled:         enc.Enabled,
 	}, nil
 }
 
@@ -392,6 +405,18 @@ func (db *DB) validateClient(bucketKey, data []byte) error {
 
 // SaveClient stores or updates a client with transparent AES-256-GCM encryption.
 func (db *DB) SaveClient(c Client) error {
+	// A suspended reseller's user reads Enabled=false (effective)
+	// with the operator toggle in StoredEnabled. Saving that copy
+	// back unchanged must not persist the suspension as a disable:
+	// data is kept and the user returns on charge. An explicit
+	// Enabled=true on such a copy is a deliberate enable/renew and
+	// is stored as-is.
+	if c.ServiceSuspended && !c.Enabled {
+		c.Enabled = c.StoredEnabled
+	}
+	// ServiceSuspended is carried through storage but recomputed
+	// from the owner wallet on every effective read.
+	c.StoredEnabled = c.Enabled
 	if c.UUID == "" {
 		if c.ID != "" && c.Token != "" {
 			c.UUID = db.generateDeterministicUUID(c.ID, c.Token)
@@ -411,8 +436,22 @@ func (db *DB) SaveClient(c Client) error {
 	})
 }
 
-// GetClient retrieves and decrypts a client by ID.
+// GetClient retrieves and decrypts a client by ID, with the owning
+// reseller's suspension applied to Enabled (see Client.ServiceSuspended).
 func (db *DB) GetClient(id string) (*Client, error) {
+	client, err := db.GetClientRaw(id)
+	if err != nil {
+		return nil, err
+	}
+	db.applyServiceSuspension([]*Client{client}, time.Now().Unix())
+	return client, nil
+}
+
+// GetClientRaw is GetClient without suspension applied: Enabled is
+// the stored operator toggle. Billing, gateway config generation and
+// the reseller's own user management read raw and apply their own
+// effective-enabled rule.
+func (db *DB) GetClientRaw(id string) (*Client, error) {
 	var client *Client
 	err := db.bolt.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketClients)
@@ -432,6 +471,20 @@ func (db *DB) GetClient(id string) (*Client, error) {
 // Initialised, not nil, for the same reason as ListPolicies: an empty subscriber
 // list must encode as [] so that a caller can iterate the field unconditionally.
 func (db *DB) ListClients() ([]Client, error) {
+	list, err := db.ListClientsRaw()
+	if err != nil {
+		return list, err
+	}
+	ptrs := make([]*Client, len(list))
+	for i := range list {
+		ptrs[i] = &list[i]
+	}
+	db.applyServiceSuspension(ptrs, time.Now().Unix())
+	return list, nil
+}
+
+// ListClientsRaw is ListClients without suspension applied.
+func (db *DB) ListClientsRaw() ([]Client, error) {
 	list := []Client{}
 	err := db.bolt.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketClients)
@@ -508,6 +561,7 @@ func (db *DB) FindClientByToken(token string) (*Client, error) {
 	if found == nil {
 		return nil, ErrClientNotFound
 	}
+	db.applyServiceSuspension([]*Client{found}, time.Now().Unix())
 	return found, nil
 }
 
@@ -556,6 +610,8 @@ func (db *DB) registerIP(client *Client, newIP string) (*Client, bool, error) {
 	now := time.Now()
 	if !client.ExpiresAt.IsZero() && now.After(client.ExpiresAt) {
 		client.Enabled = false
+		client.StoredEnabled = false
+		client.ServiceSuspended = false
 		_ = db.SaveClient(*client)
 		// This used to return os.ErrDeadlineExceeded, which forced callers to
 		// import os to recognise an expired account and is indistinguishable
@@ -647,6 +703,9 @@ func (db *DB) findOwnerOfIP(ip string, excludeID string) (bool, string) {
 			// address (routine under CGNAT reassignment) must not
 			// block a paying subscriber from registering it.
 			if !c.Enabled || (!c.ExpiresAt.IsZero() && time.Now().After(c.ExpiresAt)) {
+				return nil
+			}
+			if c.OwnerResellerID != "" && !db.ownerServiceActive(c.OwnerResellerID, time.Now().Unix()) {
 				return nil
 			}
 			for _, bound := range c.AllowedIPs {
@@ -832,4 +891,63 @@ func (db *DB) encryptLegacyClientTokens() (int, error) {
 		return nil
 	})
 	return converted, err
+}
+
+// ownerServiceActive loads one reseller+wallet and applies the
+// stored-state service rule. A missing reseller (deleted tenant)
+// means its users serve nobody.
+func (db *DB) ownerServiceActive(resellerID string, now int64) bool {
+	r, err := db.GetReseller(resellerID)
+	if err != nil {
+		return false
+	}
+	w, _ := db.GetResellerWallet(resellerID)
+	return ResellerServiceActive(r, w, now)
+}
+
+// applyServiceSuspension folds each owner's panel state into the
+// clients' effective Enabled. Resellers/wallets load once per call,
+// not once per client.
+func (db *DB) applyServiceSuspension(clients []*Client, now int64) {
+	needs := false
+	for _, c := range clients {
+		if c != nil && c.OwnerResellerID != "" {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return
+	}
+	resellers, err := db.ListResellers()
+	if err != nil {
+		return
+	}
+	wallets, _ := db.ListResellerWallets()
+	byID := map[string]*Reseller{}
+	for i := range resellers {
+		byID[resellers[i].ID] = &resellers[i]
+	}
+	walletByID := map[string]*ResellerWallet{}
+	for i := range wallets {
+		walletByID[wallets[i].ResellerID] = &wallets[i]
+	}
+	for _, c := range clients {
+		if c == nil || c.OwnerResellerID == "" {
+			continue
+		}
+		c.StoredEnabled = c.Enabled
+		owner := byID[c.OwnerResellerID]
+		if owner == nil {
+			// Orphan owner id (reseller record gone): deletion cascades
+			// to clients, so this is legacy/corrupt data — serve it as
+			// a master client rather than silently cutting service.
+			continue
+		}
+		c.ServiceSuspended = false
+		if !ResellerServiceActive(owner, walletByID[c.OwnerResellerID], now) {
+			c.ServiceSuspended = true
+			c.Enabled = false
+		}
+	}
 }

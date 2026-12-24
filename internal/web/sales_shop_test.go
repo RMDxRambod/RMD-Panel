@@ -130,14 +130,20 @@ func TestShopWalletTopupAndPurchase(t *testing.T) {
 	}
 	sbAssertBuyerClean(t, h.fake.allTextsTo(222))
 
-	// Balance no longer covers a second plan: wallet choice is gone.
+	// Balance no longer covers a second plan: the pure wallet
+	// choice is gone, split wallet+card is offered instead.
 	h.fake.reset()
 	h.cb(222, "buyer", "menu:buy")
 	h.cb(222, "buyer", "profile:gaming")
 	h.cb(222, "buyer", "plan:gaming-30")
 	h.cb(222, "buyer", h.fake.lastCallbackDataIn(222, "pay:"))
-	if h.fake.lastCallbackDataIn(222, "paymethod:wallet") != "" {
-		t.Error("wallet choice offered with insufficient balance")
+	for _, b := range h.fake.buttonsIn(222) {
+		if b["callback_data"] == "paymethod:wallet" {
+			t.Error("wallet choice offered with insufficient balance")
+		}
+	}
+	if h.fake.lastCallbackDataIn(222, "paymethod:wallet_card") == "" {
+		t.Error("split wallet+card choice missing with partial balance")
 	}
 }
 
