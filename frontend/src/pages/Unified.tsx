@@ -575,14 +575,14 @@ export function Servers() {
             }}>
             <Form.Item name="update_version" label={L(f, 'نسخهٔ مقصد', 'Target version')}
               rules={[{ required: true, whitespace: true, message: L(f, 'نسخه را وارد کنید', 'Enter the version') }]}>
-              <Input dir="ltr" placeholder="1.0.42" />
+              <Input dir="ltr" placeholder="1.0.43" />
             </Form.Item>
             <Form.Item name="update_url" label={L(f, 'آدرس فایل آپدیت (HTTPS)', 'Update file URL (HTTPS)')}
               rules={[
                 { required: true, whitespace: true, message: L(f, 'آدرس را وارد کنید', 'Enter the URL') },
                 { pattern: /^https:\/\/\S+$/, message: L(f, 'آدرس باید با https:// شروع شود', 'URL must start with https://') },
               ]}>
-              <Input dir="ltr" placeholder="https://example.com/rmd-node-1.0.42" />
+              <Input dir="ltr" placeholder="https://example.com/rmd-node-1.0.43" />
             </Form.Item>
             <Form.Item name="update_sha256" label="SHA-256"
               rules={[

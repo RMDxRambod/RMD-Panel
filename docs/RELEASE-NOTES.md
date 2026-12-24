@@ -1,3 +1,15 @@
+# RMD PANEL v1.0.43
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.43
+
+- **مصرف کاربر دیگر 0 B نمی‌ماند**: ثبت IP در پورتال اشتراک حالا نود خارجی را در heartbeat بعدی تازه می‌کند تا IP ثبت‌شده به نود برسد؛ قبلاً نود لیست IP قدیمی (اغلب خالی) را نگه می‌داشت، کاربر را رد می‌کرد یا ترافیک مستقیم می‌رفت و مصرف در پنل صفر دیده می‌شد.
+- اعمال کانفیگ تازه روی نود دیگر مصرف انباشتهٔ محلی کاربر را به مقدار قدیمی پنل برنمی‌گرداند؛ بایت‌های رله‌شده از آخرین heartbeat گم نمی‌شوند و ریست دستی حجم همچنان صفر می‌کند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل و نود آپدیت شوند، نصب دوباره لازم نیست.
+
+v1.0.43: per-client usage no longer stays at 0 B. Portal IP registration now bumps the owning gateway so the external node learns the registered IP on its next heartbeat (previously the node kept the stale/empty allowed-IP list and refused or bypassed the subscriber). Applying a fresh config on the node no longer rewinds local cumulative client usage to the panel's stale snapshot, so bytes relayed since the last heartbeat are not discarded; manual traffic reset still zeroes. The node install command is unchanged; update panel and node, no reinstall needed.
+
 # RMD PANEL v1.0.42
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

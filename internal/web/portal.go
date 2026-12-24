@@ -348,6 +348,15 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	}
 
 	ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
+	if !alreadyPresent {
+		// 1.0.43: a portal IP registration must reach the external
+		// node on its next heartbeat. Without this bump the node
+		// snapshot kept the old (often empty) allowed-IP list, so
+		// the subscriber's DNS/relay was refused at the node (or
+		// fell back direct) and per-client usage stayed 0 B in the
+		// panel even though the account looked registered.
+		ws.bumpNodeGateway(client.NodeID)
+	}
 	view := ws.clients.ViewClient(client)
 	// Same redaction as the read API: the operator's private note
 	// (and the write secret) never ride back to the subscriber.

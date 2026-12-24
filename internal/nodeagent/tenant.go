@@ -376,7 +376,14 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 				c.TrafficResetAnchor = now
 			}
 		}
-		if rc.TrafficUsedBytes != nil {
+		if rc.TrafficUsedBytes != nil && *rc.TrafficUsedBytes > c.TrafficUsedBytes {
+			// 1.0.43: never rewind local usage to the panel's
+			// snapshot value. The panel only knows the cumulative
+			// total from the last heartbeat; bytes relayed since
+			// then live only here. Overwriting with the stale
+			// snapshot on every config apply discarded them, so
+			// usage could stall (or stay 0 B) while traffic flowed.
+			// A manual reset still zeroes via TrafficResetAt above.
 			c.TrafficUsedBytes = *rc.TrafficUsedBytes
 		}
 		if err := t.db.SaveClient(c); err != nil {
