@@ -3281,19 +3281,29 @@ class PanelApp:
         window = cfg["window_minutes"] * 60
         retry = 0
         for kind, ip, subject in subjects:
+            # The newest max_failures failures decide: they lock
+            # when they span at most the counting window, and the
+            # lock then lasts lockout_minutes after the newest
+            # one -- even when that outlasts the window itself
+            # (counting only failures inside the window would
+            # silently shorten a longer configured lock).
             if subject:
-                row = conn.execute(
-                    "SELECT COUNT(*) AS c, MAX(ts) AS last FROM attempts "
-                    "WHERE kind=? AND subject=? AND success=0 AND ts>=?",
-                    (kind, subject, self.now() - window)).fetchone()
+                rows = conn.execute(
+                    "SELECT ts FROM attempts WHERE kind=? AND "
+                    "subject=? AND success=0 ORDER BY ts DESC "
+                    "LIMIT ?", (kind, subject,
+                                cfg["max_failures"])).fetchall()
             else:
-                row = conn.execute(
-                    "SELECT COUNT(*) AS c, MAX(ts) AS last FROM attempts "
-                    "WHERE kind=? AND ip=? AND success=0 AND ts>=?",
-                    (kind, ip, self.now() - window)).fetchone()
-            if row["c"] >= cfg["max_failures"] and row["last"]:
-                unlock_at = int(row["last"]) + cfg["lockout_minutes"] * 60
-                retry = max(retry, unlock_at - self.now())
+                rows = conn.execute(
+                    "SELECT ts FROM attempts WHERE kind=? AND "
+                    "ip=? AND success=0 ORDER BY ts DESC LIMIT ?",
+                    (kind, ip, cfg["max_failures"])).fetchall()
+            if len(rows) >= cfg["max_failures"]:
+                newest = int(rows[0]["ts"])
+                oldest = int(rows[-1]["ts"])
+                if newest - oldest <= window:
+                    unlock_at = newest + cfg["lockout_minutes"] * 60
+                    retry = max(retry, unlock_at - self.now())
         return max(0, retry)
 
     def clear_attempts(self, conn, subjects):
@@ -5115,10 +5125,12 @@ def handle_login(app, req, conn):
     login_subject = hashlib.sha256(
         ("login:" + (req.form.get("username", "") or "").strip().lower())
         .encode()).hexdigest()
-    if app.recent_failures(conn, "login", req.ip, LOGIN_WINDOW) \
-            >= LOGIN_MAX_FAILURES or app.recent_failures(
-                conn, "login", req.ip, LOGIN_WINDOW,
-                subject=login_subject) >= LOGIN_MAX_FAILURES:
+    # The lockout limits the admin configured in Settings govern
+    # sign-in (max failures / counting window / lock duration),
+    # per IP and per username alike.
+    if app.lockout_retry_after(conn, [("login", req.ip, ""),
+                                      ("login", req.ip,
+                                       login_subject)]):
         return login_page(req, "Too many failed attempts; try again later."
                           if lang == "en" else
                           "تلاش‌های ناموفق زیاد است؛ کمی بعد دوباره "
@@ -5153,6 +5165,10 @@ def handle_login(app, req, conn):
                               totp_required=True)
         set_setting(conn, "totp_last_counter", counter)
     app.record_attempt(conn, "login", req.ip, True)
+    # A successful sign-in clears the failure streak, so earlier
+    # typos cannot combine with one later mistake into a lockout.
+    app.clear_attempts(conn, [("login", req.ip, ""),
+                              ("login", req.ip, login_subject)])
     token = secrets.token_urlsafe(32)
     ttl = session_ttl_seconds(conn)
     conn.execute(
@@ -5192,8 +5208,7 @@ def handle_setup(app, req, conn):
     if not req.csrf_ok():
         return setup_page(req, "Invalid request (CSRF)." if lang == "en"
                           else "درخواست نامعتبر است (CSRF).", 403)
-    if app.recent_failures(conn, "login", req.ip, LOGIN_WINDOW) \
-            >= LOGIN_MAX_FAILURES:
+    if app.lockout_retry_after(conn, [("login", req.ip, "")]):
         return setup_page(req, "Too many failed attempts."
                           if lang == "en" else
                           "تلاش‌های ناموفق زیاد است.", 429)
@@ -8531,7 +8546,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.28"
+PANEL_VERSION = "1.0.29"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -11313,26 +11328,34 @@ def handle_reseller_login(app, req, conn):
         return reseller_login_page(
             req, "Invalid request (CSRF)." if en else
             "درخواست نامعتبر است (CSRF).", status=403)
-    if app.recent_failures(conn, "reseller_login", req.ip,
-                           LOGIN_WINDOW) >= LOGIN_MAX_FAILURES:
+    username = (req.form.get("username") or "").strip().lower()
+    # Same configured lockout as the master sign-in, per IP and
+    # per username: rotating IPs cannot guess one reseller's
+    # password without limit.
+    login_subject = hashlib.sha256(
+        ("reseller_login:" + username).encode()).hexdigest()
+    if app.lockout_retry_after(
+            conn, [("reseller_login", req.ip, ""),
+                   ("reseller_login", req.ip, login_subject)]):
         return reseller_login_page(
             req, "Too many failed attempts; try again later." if en
             else "تلاش‌های ناموفق زیاد است؛ کمی بعد دوباره تلاش کنید.",
             status=429)
-    username = (req.form.get("username") or "").strip().lower()
     password = req.form.get("password") or ""
     reseller = conn.execute(
         "SELECT * FROM resellers WHERE username=?",
         (username,)).fetchone()
     if reseller is None or not check_password(
             password, reseller["password_hash"]):
-        app.record_attempt(conn, "reseller_login", req.ip, False)
+        app.record_attempt(conn, "reseller_login", req.ip, False,
+                           subject=login_subject)
         conn.commit()
         return reseller_login_page(
             req, "Wrong username or password." if en else
             "نام کاربری یا رمز عبور اشتباه است.", status=401)
     if not reseller_active(reseller, app.now()):
-        app.record_attempt(conn, "reseller_login", req.ip, False)
+        app.record_attempt(conn, "reseller_login", req.ip, False,
+                           subject=login_subject)
         conn.commit()
         return reseller_login_page(
             req, "This reseller account is disabled or expired."
@@ -11345,7 +11368,9 @@ def handle_reseller_login(app, req, conn):
         "created_at,expires_at) VALUES(?,?,?,?)",
         (hashlib.sha256(token.encode()).hexdigest(), reseller["id"],
          app.now(), app.now() + ttl))
-    app.clear_attempts(conn, [("reseller_login", req.ip, "")])
+    app.clear_attempts(conn, [("reseller_login", req.ip, ""),
+                              ("reseller_login", req.ip,
+                               login_subject)])
     conn.commit()
     req.set_cookie("wpd_reseller_session", token, max_age=ttl)
     return redirect(req, "/reseller")

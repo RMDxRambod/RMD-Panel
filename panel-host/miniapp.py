@@ -1215,9 +1215,24 @@ class MiniApp:
 
 
 def _amount(value):
-    digits = "".join(ch for ch in str(value or "").translate(
-        str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")) if ch.isdigit())
-    return int(digits or 0)
+    """Whole-Toman amount from the mini app, or 0 when invalid.
+
+    Never mangle: 50000.5, -5000, "50.5" and 1e9 must not turn
+    into a different charge by stripping non-digits. Grouped
+    strings (50,000 / ۵۰٬۰۰۰) are accepted as typed.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value > 0 else 0
+    if isinstance(value, float):
+        return int(value) if value > 0 and value.is_integer() else 0
+    if isinstance(value, str):
+        text = value.strip().translate(str.maketrans(
+            "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+        text = re.sub(r"[\s,٬_]", "", text)
+        return int(text) if text.isdigit() else 0
+    return 0
 
 
 def _plain(text):

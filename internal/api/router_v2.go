@@ -89,9 +89,9 @@ type v2ClientDTO struct {
 	ProfilePlan      string   `json:"profile_plan"`
 	Note             string   `json:"note,omitempty"`
 	Enabled          bool     `json:"enabled"`
-	// Admin-only credential surfaces, exactly as /api/clients v1 exposes them
-	// (never on any public route; the portal's public view is a different,
-	// smaller struct).
+	// Credential surface, exactly as /api/clients v1 exposes it to
+	// admin/operator/master-key callers; emptied for viewer sessions by
+	// redactViewForRole, and never on any public route.
 	RegisterSecret string `json:"register_secret,omitempty"`
 }
 
@@ -191,7 +191,7 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 		page := clients[start:end]
 		items := make([]v2ClientDTO, 0, len(page))
 		for _, c := range page {
-			items = append(items, v2ViewToDTO(c))
+			items = append(items, v2ViewToDTO(r, c))
 		}
 		var next string
 		if end < len(clients) {
@@ -239,7 +239,7 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Location", "/api/v2/clients/"+client.ID)
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(v2ViewToDTO(a.clients.ViewClient(client)))
+		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(client)))
 
 	default:
 		writeProblem(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET, HEAD or POST")
@@ -268,7 +268,7 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusNotFound, "not_found", "no client with that id")
 			return
 		}
-		_ = json.NewEncoder(w).Encode(v2ViewToDTO(a.clients.ViewClient(client)))
+		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(client)))
 
 	case http.MethodPatch:
 		var req v2PatchRequest
@@ -280,7 +280,7 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(v2ViewToDTO(a.clients.ViewClient(updated)))
+		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(updated)))
 
 	case http.MethodDelete:
 		if err := a.clients.DeleteClient(id); err != nil {
@@ -383,8 +383,11 @@ func (a *API) handleV2FlushCache(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]bool{"flushed": true})
 }
 
-// v2ViewToDTO converts the service view into the v2 wire shape.
-func v2ViewToDTO(c service.ClientView) v2ClientDTO {
+// v2ViewToDTO converts the service view into the v2 wire shape. A
+// viewer session gets the redacted view first, so token, note and
+// register_secret arrive empty (the DTO carries no UUID at all).
+func v2ViewToDTO(r *http.Request, c service.ClientView) v2ClientDTO {
+	c = redactViewForRole(r, c)
 	dto := v2ClientDTO{
 		ID:               c.ID,
 		DisplayName:      c.Name,

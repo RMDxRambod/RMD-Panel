@@ -26,6 +26,26 @@ import (
 	"whiteprivatedns/internal/version"
 )
 
+// portalRetryAfterSeconds is the Retry-After value for a rate-limited
+// portal caller: the failure window, after which the oldest failures
+// have certainly aged out.
+func portalRetryAfterSeconds() string {
+	return fmt.Sprintf("%d", int(service.PortalFailureWindow/time.Second))
+}
+
+// writePortalRateLimited answers a blocked portal JSON caller. It says
+// nothing about whether the token or secret was right.
+func writePortalRateLimited(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", portalRetryAfterSeconds())
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success": false,
+		"error":   "Too many failed attempts. Try again later.",
+		"reason":  "rate_limited",
+	})
+}
+
 // handleSubDataAPI serves the subscriber portal's read-only JSON, keyed by the
 // token in the path (v2.1.0 Phase B / Mantis C-03: this endpoint no longer
 // registers anything — the write moved to the secret-gated POST /ip/<token>).
@@ -41,18 +61,28 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	token = strings.TrimSpace(strings.TrimSuffix(token, "/"))
 	token = strings.TrimSuffix(token, "/sync")
 
+	// Failure-based rate limit: unknown-token guesses spend budget,
+	// successful reads never do (see service.PortalAttemptTracker).
+	clientIP := netutil.ClientIP(r)
+	if ws.portalAttempts().Blocked(clientIP, token, service.PortalScopeRead) {
+		writePortalRateLimited(w)
+		return
+	}
 	client, err := ws.clients.LookupByToken(token)
 	if err != nil {
+		if !errors.Is(err, database.ErrClientExpired) {
+			ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRead)
+		}
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"success":false,"error":"Invalid or expired subscription token"}`))
 		return
 	}
+	ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRead)
 
 	// The portal page stays read-only even for an expired, suspended or
 	// quota-drained account; the registration API is where the gates bite.
 	// ViewClient folds the pending traffic ledger in, so the quota figures the
 	// page renders are the ones the resolver actually enforces.
-	clientIP := netutil.ClientIP(r)
 
 	serverDNS := ws.settings.GetPublicIP()
 	if serverDNS == "" || serverDNS == "127.0.0.1" || serverDNS == "0.0.0.0" {
@@ -152,15 +182,23 @@ func (ws *WebServer) handleSubscriptionPage(w http.ResponseWriter, r *http.Reque
 	token = strings.TrimSpace(strings.TrimSuffix(token, "/"))
 
 	clientIP := netutil.ClientIP(r)
+	if ws.portalAttempts().Blocked(clientIP, token, service.PortalScopeRead) {
+		w.Header().Set("Retry-After", portalRetryAfterSeconds())
+		http.Error(w, "Too many attempts. Try again later. / تلاش‌های ناموفق زیاد است؛ کمی بعد دوباره تلاش کنید.", http.StatusTooManyRequests)
+		return
+	}
 	client, err := ws.clients.LookupByToken(token)
 	if err != nil {
 		status := portalStatusInvalid
 		if errors.Is(err, database.ErrClientExpired) {
 			status = portalStatusExpired
+		} else {
+			ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRead)
 		}
 		ws.renderIPResultPage(w, r, status, clientIP, nil, "")
 		return
 	}
+	ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRead)
 
 	serverDNS := ws.serverDNSForDisplay(r)
 	// The page is an overview: the status line says so, and the register card
@@ -219,6 +257,15 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	token := strings.TrimPrefix(r.URL.Path, "/ip/")
 	token = strings.TrimSpace(strings.TrimSuffix(token, "/"))
 
+	// Forwarding headers are only believed from a trusted local/private hop:
+	// this endpoint binds whatever address it sees to a subscription, so an
+	// arbitrary caller must not be able to nominate one via X-Forwarded-For.
+	clientIP := netutil.ClientIP(r)
+	if ws.portalAttempts().Blocked(clientIP, token, service.PortalScopeRegister) {
+		writePortalRateLimited(w)
+		return
+	}
+
 	var req struct {
 		Secret string `json:"secret"`
 		IP     string `json:"ip"`
@@ -228,11 +275,6 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Forwarding headers are only believed from a trusted local/private hop:
-	// this endpoint binds whatever address it sees to a subscription, so an
-	// arbitrary caller must not be able to nominate one via X-Forwarded-For.
-	clientIP := netutil.ClientIP(r)
-
 	bindIP := req.IP
 	if strings.TrimSpace(bindIP) == "" {
 		bindIP = clientIP
@@ -240,6 +282,14 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 
 	client, alreadyPresent, err := ws.clients.RegisterIP(token, req.Secret, bindIP)
 	if err != nil {
+		if errors.Is(err, database.ErrClientNotFound) {
+			// Unknown token or wrong secret: the one auth failure.
+			ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRegister)
+		} else {
+			// Every other refusal happens after the secret checked
+			// out, so it proves the credential and clears the bucket.
+			ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
+		}
 		// Each failure carries a machine-readable `reason` beside the human text.
 		// The portal is bilingual and cannot ask the server which language the
 		// reader chose, so it renders its own translated line from the reason
@@ -278,6 +328,7 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
 	view := ws.clients.ViewClient(client)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":            true,

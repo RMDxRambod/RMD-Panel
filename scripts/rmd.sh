@@ -5,6 +5,8 @@ PANEL_DIR="${RMD_PANEL_DIR:-/opt/rmd-panel}"
 CONFIG="$PANEL_DIR/config.json"
 REL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download"
 CTRL_SOCK="${RMD_CTRL_SOCK:-/run/whiteprivatedns/control.sock}"
+OPT_DIR="${RMD_OPT_DIR:-/opt}"
+BIN_DIR="${RMD_BIN_DIR:-/usr/local/bin}"
 
 # Talk to the running daemon over its root-local control socket.
 # The database wins over config.json after first boot, so editing
@@ -50,6 +52,36 @@ print("پنل رد کرد (%d): %s" % (status, msg[:300]), file=sys.stderr)
 raise SystemExit(1)
 PYEOF
 }
+# GET /v1/settings from the running daemon (real, database-backed values:
+# web_port, admin_username, admin_path, public_ip). Prints JSON or fails
+# quietly when the daemon is down so callers can fall back to config.json.
+control_settings() {
+  [ -S "$CTRL_SOCK" ] || return 1
+  RMD_CTRL_SOCK="$CTRL_SOCK" python3 - <<'PYEOF' 2>/dev/null
+import os, socket, sys
+req = (b"GET /v1/settings HTTP/1.1\r\nHost: localhost\r\n"
+       b"X-WhitePrivateDns-Control-Version: v1\r\n"
+       b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(5)
+try:
+    sock.connect(os.environ["RMD_CTRL_SOCK"])
+    sock.sendall(req)
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    raise SystemExit(1)
+head, _, payload = data.partition(b"\r\n\r\n")
+status = int(head.split(b" ")[1]) if b" " in head else 0
+if not 200 <= status < 300:
+    raise SystemExit(1)
+sys.stdout.write(payload.decode("utf-8", "replace"))
+PYEOF
+}
 reset_password() {
   [ -n "$1" ] || { echo "رمز نمی‌تواند خالی باشد." >&2; return 1; }
   user=$(python3 - "$CONFIG" <<'PYEOF'
@@ -77,64 +109,374 @@ set_port() {
 }
 
 svc() { systemctl "$1" "$2" 2>/dev/null || echo "سرویس $2 پیدا نشد یا خطا داد"; }
+
+# وضعیت واقعی هر اتصال panels[] هر نمونهٔ نود: از node.json همان نمونه و
+# status.json سطح نمونه (panels[] داخلش) خوانده می‌شود؛ credential فقط
+# بودنش بررسی می‌شود و هیچ رازی چاپ نمی‌شود.
+node_status_lines() {
+  RMD_OPT_DIR="$OPT_DIR" python3 - <<'PYEOF'
+import glob, json, os, time
+
+opt = os.environ.get("RMD_OPT_DIR", "/opt")
+found = False
+for inst in sorted(glob.glob(os.path.join(opt, "rmd-node-*"))):
+    cfg_path = os.path.join(inst, "node.json")
+    if not os.path.isfile(cfg_path):
+        continue
+    found = True
+    name = os.path.basename(inst)[len("rmd-node-"):]
+    try:
+        cfg = json.load(open(cfg_path, encoding="utf-8"))
+    except Exception:
+        print("نود %s: کانفیگ %s خوانده نشد (خراب است)؛ وضعیت اتصال‌ها نامشخص است."
+              % (name, cfg_path))
+        continue
+    panels = cfg.get("panels") or []
+    if not panels and cfg.get("panel_url"):
+        panels = [{"name": name, "panel_url": cfg["panel_url"],
+                   "data_dir": cfg.get("data_dir") or os.path.join(inst, "data")}]
+    data_dir = cfg.get("data_dir") or os.path.join(inst, "data")
+    if not os.path.isabs(data_dir):
+        data_dir = os.path.join(inst, data_dir)
+    status = {}
+    try:
+        status = json.load(open(os.path.join(data_dir, "status.json"),
+                                encoding="utf-8"))
+    except Exception:
+        status = {}
+    by_name = {}
+    for entry in status.get("panels") or []:
+        if isinstance(entry, dict) and entry.get("name"):
+            by_name[entry["name"]] = entry
+    interval = cfg.get("heartbeat_interval_sec") or 30
+    updated = status.get("updated_at") or 0
+    fresh = (not updated) or (time.time() - updated <= 3 * interval + 30)
+    print("نمونهٔ نود %s: %d اتصال" % (name, len(panels)))
+    if not panels:
+        print("  └ هیچ اتصالی ثبت نشده است.")
+    for panel in panels:
+        pname = panel.get("name") or "?"
+        purl = panel.get("panel_url") or "?"
+        pdata = panel.get("data_dir") or os.path.join(data_dir, "panels", pname)
+        if not os.path.isabs(pdata):
+            pdata = os.path.join(inst, pdata)
+        join_file = panel.get("join_code_file") or os.path.join(pdata, "join-code")
+        if not os.path.isabs(join_file):
+            join_file = os.path.join(inst, join_file)
+        joined = (os.path.isfile(os.path.join(pdata, "node-credential.json"))
+                  or os.path.isfile(os.path.join(pdata, "credential.json"))
+                  or (pname == name and os.path.isfile(
+                      os.path.join(data_dir, "node-credential.json"))))
+        has_code = False
+        try:
+            has_code = bool(open(join_file, encoding="utf-8").read().strip())
+        except Exception:
+            has_code = False
+        entry = by_name.get(pname)
+        if entry and fresh and entry.get("serving"):
+            state = "فعال (تأییدشده و در حال سرویس)"
+        elif entry and fresh and entry.get("state"):
+            state = {"serving": "فعال (تأییدشده و در حال سرویس)",
+                      "pending_approval": "منتظر تأیید مدیر در پنل خودش",
+                      "joining": "در حال اتصال به پنل خودش",
+                      "unjoined": "هنوز وصل نشده"}.get(
+                          entry["state"], entry["state"])
+        elif joined:
+            state = "وصل شده؛ تأیید/سرویس از status تازه معلوم نیست"
+        elif has_code:
+            state = "در حال اتصال به پنل خودش"
+        else:
+            state = "هنوز وصل نشده"
+        print("  └ نود «%s» | پنل خودش: %s | وضعیت: %s" % (pname, purl, state))
+if not found:
+    print("نود: نمونه‌ای روی این سرور ثبت نشده است.")
+PYEOF
+}
 status_all() {
   echo "== وضعیت RMD =="
-  systemctl is-active rmd-panel 2>/dev/null | sed 's/^/پنل: /' || echo "پنل: نصب نیست"
-  for u in $(systemctl list-units 'rmd-node*' --no-legend 2>/dev/null | awk '{print $1}'); do
-    echo "$u: $(systemctl is-active "$u" 2>/dev/null)"
-  done
+  if command -v systemctl >/dev/null 2>&1; then
+    local panel_state
+    panel_state=$(systemctl is-active rmd-panel 2>/dev/null || true)
+    echo "پنل: ${panel_state:-نصب نیست}"
+    local u
+    for u in $(systemctl list-units 'rmd-node*' --no-legend 2>/dev/null | awk '{print $1}'); do
+      echo "$u: $(systemctl is-active "$u" 2>/dev/null || echo نامشخص)"
+    done
+  else
+    echo "پنل: systemctl نیست؛ وضعیت سرویس نامشخص است."
+  fi
+  node_status_lines
 }
+admin_path_from_journal() {
+  journalctl -u rmd-panel --no-pager -n 300 2>/dev/null \
+    | grep -oE '/[0-9a-f]{16}/dash/' | tail -n 1 | cut -d/ -f2 || true
+}
+# اطلاعات ورود واقعی: اول از دیمون در حال اجرا (دیتابیس)، وگرنه از
+# config.json. مقدار ساختگی/جای‌نگهدار چاپ نمی‌شود؛ هرچه پیدا نشود
+# خطای روشن است.
 show_info() {
-  if [ -f "$PANEL_DIR/install-rmd-panel.sh" ]; then bash "$PANEL_DIR/install-rmd-panel.sh" --show-info; return; fi
-  python3 - "$CONFIG" <<'PY'
-import json,sys
-try: c=json.load(open(sys.argv[1]))
-except Exception: print("پنل نصب نیست یا کانفیگ خوانده نشد"); raise SystemExit
-s=c.get("server",{}); t=c.get("tls",{})
-host=t.get("domain") or s.get("public_ip") or "<IP-سرور>"
-scheme="https" if t.get("domain") else "http"
-print(f"آدرس پنل: {scheme}://{host}:{s.get('web_port','')}")
-print(f"نام کاربری: {s.get('admin_username','admin')}")
-print(f"رمز ثبت‌شده در کانفیگ: {s.get('admin_password','')}")
-PY
+  local settings=""
+  settings=$(control_settings || true)
+  RMD_CTRL_SETTINGS="$settings" RMD_ADMIN_PATH_JOURNAL="$(admin_path_from_journal)" \
+  RMD_PUBLIC_IP="${RMD_PUBLIC_IP:-}" python3 - "$CONFIG" <<'PYEOF'
+import json, os, re, subprocess, sys
+
+config_path = sys.argv[1]
+cfg = {}
+have_cfg = os.path.isfile(config_path)
+if have_cfg:
+    try:
+        cfg = json.load(open(config_path, encoding="utf-8"))
+    except Exception:
+        print("کانفیگ پنل (%s) خوانده نشد؛ خراب است. چیزی نشان داده نمی‌شود."
+              % config_path, file=sys.stderr)
+        raise SystemExit(1)
+settings = {}
+raw = os.environ.get("RMD_CTRL_SETTINGS", "")
+if raw:
+    try:
+        settings = json.loads(raw)
+    except Exception:
+        settings = {}
+if not have_cfg and not settings:
+    print("پنل نصب‌شده‌ای پیدا نشد (%s نیست و پنل هم در حال اجرا نیست). اول نصب کنید."
+          % config_path, file=sys.stderr)
+    raise SystemExit(1)
+server = cfg.get("server", {}) if isinstance(cfg, dict) else {}
+tls = cfg.get("tls", {}) if isinstance(cfg, dict) else {}
+domain = str(tls.get("domain") or "").strip().lower()
+ip_mode = bool(tls.get("ip_mode"))
+example = (not domain or domain in ("localhost",)
+           or any(bad in domain for bad in
+                  ("example.com", "example.net", "example.org",
+                   "yourdomain", "your-domain", "mydomain", "placeholder"))
+           or domain.endswith((".example", ".test", ".invalid", ".local")))
+port = settings.get("web_port") or server.get("web_port")
+try:
+    port = int(port)
+    if not 1 <= port <= 65535:
+        raise ValueError
+except Exception:
+    print("پورت پنل از کانفیگ/دیمون خوانده نشد؛ پنل را ری‌استارت کنید و دوباره بزنید: rmd show-info",
+          file=sys.stderr)
+    raise SystemExit(1)
+username = settings.get("admin_username") or server.get("admin_username") or "admin"
+admin_path = (settings.get("admin_path")
+              or os.environ.get("RMD_ADMIN_PATH_JOURNAL", "")).strip("/")
+
+def valid_ipv4(value):
+    parts = str(value or "").split(".")
+    return len(parts) == 4 and all(
+        p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+
+if domain and not ip_mode and not example:
+    scheme, host = "https", domain
+else:
+    scheme = "http"
+    host = ""
+    for cand in (settings.get("public_ip"), server.get("public_ip"),
+                 os.environ.get("RMD_PUBLIC_IP")):
+        if valid_ipv4(cand):
+            host = cand
+            break
+    if not host:
+        for cmd in (["ip", "-4", "route", "get", "1.1.1.1"],
+                    ["hostname", "-I"]):
+            try:
+                out = subprocess.run(cmd, capture_output=True, text=True,
+                                     timeout=3).stdout
+            except Exception:
+                continue
+            for token in re.split(r"\s+", out):
+                if valid_ipv4(token) and not token.startswith("127."):
+                    host = token
+                    break
+            if host:
+                break
+    if not host:
+        print("IP واقعی سرور پیدا نشد؛ اتصال شبکه را بررسی کنید و دوباره بزنید: rmd show-info",
+              file=sys.stderr)
+        raise SystemExit(1)
+url = "%s://%s:%d" % (scheme, host, port)
+if admin_path:
+    url += "/%s/dash/" % admin_path
+print("آدرس پنل: %s" % url)
+if not admin_path:
+    print("مسیر مخفی پنل پیدا نشد؛ سرویس را ری‌استارت کنید (rmd restart) و دوباره بزنید: rmd show-info",
+          file=sys.stderr)
+print("نام کاربری: %s" % username)
+password = str(server.get("admin_password") or "")
+if password and not password.startswith("pbkdf2-sha256$") \
+        and not password.startswith("change-me") \
+        and "placeholder" not in password:
+    print("رمز ثبت‌شده در کانفیگ: %s" % password)
+    print("اگر رمز را از داخل پنل عوض کرده‌اید، همان رمز تازه معتبر است.")
+else:
+    print("رمز عبور: رمز فعلی خودتان (از روی هش قابل بازیابی نیست؛ بازنشانی: rmd reset-password)")
+PYEOF
 }
-edit_config() { # key value
-  case "$1" in
-    port) case "$2" in ''|*[!0-9]*) echo "پورت نامعتبر است." >&2; return 1;; esac; [ "$2" -ge 1 ] && [ "$2" -le 65535 ] || { echo "پورت نامعتبر است." >&2; return 1; } ;;
-    password) [ -n "$2" ] || { echo "رمز نمی‌تواند خالی باشد." >&2; return 1; } ;;
-    domain) case "$2" in ''|*/*|*' '*|*example.com*) echo "دامنه نامعتبر است." >&2; return 1;; esac ;;
+valid_domain() {
+  local d="$1" label
+  case "$d" in
+    ""|.*|*.|*..*|*[!a-z0-9.-]*) return 1 ;;
+    *.*) : ;;
+    *) return 1 ;;
   esac
-  python3 - "$CONFIG" "$1" "$2" <<'PY'
-import json,sys
-p,k,v=sys.argv[1],sys.argv[2],sys.argv[3]
-c=json.load(open(p))
-if k=="port": c.setdefault("server",{})["web_port"]=int(v)
-elif k=="domain":
-    c.setdefault("tls",{})["domain"]=v; c["tls"]["ip_mode"]=False; c["tls"]["auto_cert"]=True
-elif k=="ip":
-    c.setdefault("tls",{})["domain"]=""; c["tls"]["ip_mode"]=True; c["tls"]["auto_cert"]=False
-elif k=="password": c.setdefault("server",{})["admin_password"]=v
-json.dump(c,open(p,"w"),ensure_ascii=False,indent=2)
-PY
-  [ $? -eq 0 ] || { echo "تغییر کانفیگ ناموفق بود." >&2; return 1; }
-  systemctl restart rmd-panel 2>/dev/null || true
-  echo "انجام شد و پنل ری‌استارت شد."
+  case "$d" in
+    example.*|*.example.*|*.example|*example.com*|*example.net*|*example.org*|\
+    yourdomain*|*.yourdomain*|your-domain*|*.your-domain*|mydomain*|*.mydomain*|\
+    placeholder*|*.placeholder*|localhost|*.localhost|*.local|*.test|*.invalid)
+      return 1 ;;
+  esac
+  # IP به‌جای دامنه نیست؛ برای آن rmd ip هست.
+  case "$d" in *[!0-9.]*) : ;; *) return 1 ;; esac
+  local IFS=.
+  for label in $d; do
+    case "$label" in ""|-*|*-) return 1 ;; esac
+    [ "${#label}" -le 63 ] || return 1
+  done
+  [ "${#d}" -le 253 ]
+}
+# دامنه/حالت IP: کانفیگ اتمیک عوض می‌شود (بقیهٔ کلیدهای کاستوم می‌مانند)،
+# پنل ری‌استارت و فعال‌بودنش بررسی می‌شود؛ اگر بالا نیامد کانفیگ قبلی
+# برمی‌گردد و خطای روشن داده می‌شود. موفقیت الکی چاپ نمی‌شود.
+set_domain_mode() { # set_domain_mode <domain|ip> [domain]
+  local mode="$1" domain="${2:-}"
+  if [ "$mode" = "domain" ]; then
+    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    domain="${domain%.}"
+    valid_domain "$domain" || {
+      echo "دامنهٔ «$domain» معتبر نیست؛ فقط نام دامنهٔ واقعی بدهید، بدون https:// و بدون پورت، یا برای حالت IP بزنید: rmd ip" >&2
+      return 1
+    }
+  fi
+  [ -f "$CONFIG" ] || { echo "پنل نصب‌شده‌ای پیدا نشد ($CONFIG نیست)؛ چیزی تغییر نکرد." >&2; return 1; }
+  command -v systemctl >/dev/null 2>&1 || {
+    echo "systemctl نیست؛ دامنه/حالت IP بدون ری‌استارت پنل اعمال نمی‌شود و چیزی تغییر نکرد." >&2
+    return 1
+  }
+  local backup
+  backup=$(mktemp "${TMPDIR:-/tmp}/rmd-config-backup.XXXXXX") || return 1
+  chmod 0600 "$backup"
+  cp -f "$CONFIG" "$backup" || { rm -f "$backup"; echo "بکاپ کانفیگ گرفته نشد؛ چیزی تغییر نکرد." >&2; return 1; }
+  if ! python3 - "$CONFIG" "$mode" "$domain" <<'PYEOF'
+import json, os, stat, sys, tempfile
+path, mode, domain = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+except Exception as exc:
+    print("کانفیگ پنل خوانده نشد (%s)؛ چیزی تغییر نکرد." % exc, file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(cfg, dict):
+    print("کانفیگ پنل قالب درستی ندارد؛ چیزی تغییر نکرد.", file=sys.stderr)
+    raise SystemExit(1)
+tls = cfg.get("tls")
+if not isinstance(tls, dict):
+    tls = {}
+    cfg["tls"] = tls
+if mode == "domain":
+    tls["domain"] = domain
+    tls["ip_mode"] = False
+    tls["auto_cert"] = True
+else:
+    tls["domain"] = ""
+    tls["ip_mode"] = True
+    tls["auto_cert"] = False
+st = os.stat(path)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".config-")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    os.replace(tmp, path)
+except Exception as exc:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    print("نوشتن کانفیگ ناموفق بود (%s)؛ چیزی تغییر نکرد." % exc, file=sys.stderr)
+    raise SystemExit(1)
+PYEOF
+  then
+    rm -f "$backup"
+    return 1
+  fi
+  local attempt=0 active=""
+  if systemctl restart rmd-panel 2>/dev/null; then
+    while [ "$attempt" -lt 10 ]; do
+      active=$(systemctl is-active rmd-panel 2>/dev/null || true)
+      [ "$active" = "active" ] && break
+      attempt=$((attempt + 1))
+      sleep 1
+    done
+  fi
+  if [ "$active" != "active" ]; then
+    # برگشت به کانفیگ قبلی؛ پنل نباید با تنظیم تازه خاموش بماند.
+    local restore_tmp
+    restore_tmp=$(mktemp "$PANEL_DIR/.config-restore.XXXXXX" 2>/dev/null || true)
+    if [ -n "$restore_tmp" ] && cp -f "$backup" "$restore_tmp"; then
+      chmod 0600 "$restore_tmp"
+      mv -f "$restore_tmp" "$CONFIG"
+    else
+      cp -f "$backup" "$CONFIG"
+    fi
+    systemctl restart rmd-panel 2>/dev/null || true
+    rm -f "$backup"
+    echo "پنل با تنظیم تازه بالا نیامد؛ کانفیگ قبلی برگشت. لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    return 1
+  fi
+  rm -f "$backup"
+  if [ "$mode" = "domain" ]; then
+    echo "دامنهٔ پنل «$domain» شد و پنل ری‌استارت و فعال است."
+    echo "رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد تا گواهی HTTPS صادر شود."
+  else
+    echo "پنل روی حالت IP رفت (HTTP، بدون دامنه) و ری‌استارت و فعال است؛ آدرس را با rmd show-info ببینید."
+  fi
+  echo "اگر قبلاً دامنه را از داخل خود پنل عوض کرده‌اید، تنظیم داخل پنل اولویت دارد و باید همان‌جا عوض شود."
 }
 backup() {
-  d="$PANEL_DIR/backups"; mkdir -p "$d"; f="$d/rmd-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+  local d="$PANEL_DIR/backups" f
+  mkdir -p "$d"; f="$d/rmd-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
   tar -czf "$f" -C "$PANEL_DIR" config.json data.db master.key 2>/dev/null || tar -czf "$f" -C "$(dirname "$PANEL_DIR")" "$(basename "$PANEL_DIR")"
   echo "بکاپ ساخته شد: $f"
 }
 update_all() {
-  tmp=$(mktemp -d)
-  curl -fsSL "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" && bash "$tmp/p.sh" || echo "آپدیت پنل ناموفق بود"
-  if curl -fsSL "$REL/rmd.sh" -o "$tmp/rmd.new" && bash -n "$tmp/rmd.new"; then
-    chmod +x "$tmp/rmd.new"
-    cp "$tmp/rmd.new" /usr/local/bin/.rmd.tmp && mv -f /usr/local/bin/.rmd.tmp /usr/local/bin/rmd
+  local tmp rc=0
+  tmp=$(mktemp -d) || return 1
+  if curl -fsSL "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" && bash "$tmp/p.sh"; then
+    :
   else
-    echo "آپدیت دستور rmd ناموفق بود؛ نسخه فعلی دست نخورد."
+    echo "آپدیت پنل ناموفق بود" >&2
+    rc=1
+  fi
+  # نصب اتمیک CLI: دانلود و بررسی در فایل موقت همان پوشه، بعد rename؛
+  # دانلود ناقص هرگز دستور rmd فعلی را خراب نمی‌کند.
+  local cli_tmp=""
+  cli_tmp=$(mktemp "$BIN_DIR/.rmd.XXXXXX" 2>/dev/null || true)
+  if [ -n "$cli_tmp" ] \
+      && curl -fsSL "$REL/rmd.sh" -o "$cli_tmp" \
+      && [ -s "$cli_tmp" ] && bash -n "$cli_tmp"; then
+    chmod 0755 "$cli_tmp"
+    if mv -f "$cli_tmp" "$BIN_DIR/rmd"; then
+      echo "دستور rmd به‌روز شد."
+    else
+      rm -f "$cli_tmp"
+      echo "آپدیت دستور rmd ناموفق بود؛ نسخه فعلی دست نخورد." >&2
+      rc=1
+    fi
+  else
+    [ -n "$cli_tmp" ] && rm -f "$cli_tmp"
+    echo "آپدیت دستور rmd ناموفق بود؛ نسخه فعلی دست نخورد." >&2
+    rc=1
   fi
   rm -rf "$tmp"
+  return "$rc"
 }
 uninstall() {
   read -r -p "برای حذف کامل پنل و نودها DELETE را تایپ کنید: " a
@@ -159,8 +501,8 @@ case "${1:-menu}" in
   backup) backup ;;
   reset-password) read -r -s -p "رمز تازه: " p; echo; reset_password "$p" ;;
   port) set_port "${2:?پورت را بدهید}" ;;
-  domain) edit_config domain "${2:?دامنه را بدهید}" ;;
-  ip) edit_config ip "" ;;
+  domain) set_domain_mode domain "${2:?دامنه را بدهید}" ;;
+  ip) set_domain_mode ip ;;
   uninstall) uninstall ;;
   help|-h|--help) echo "rmd [status|start|stop|restart|logs|info|update|backup|reset-password|port N|domain D|ip|uninstall]" ;;
   menu)
@@ -175,8 +517,8 @@ case "${1:-menu}" in
         4) svc restart rmd-panel;; 5) logs;; 6) show_info;; 7) update_all;;
         8) backup;; 9) read -r -s -p "رمز تازه: " p; echo; reset_password "$p";;
         10) read -r -p "پورت تازه: " p; set_port "$p";;
-        11) read -r -p "دامنه واقعی: " p; edit_config domain "$p";;
-        12) edit_config ip "";; 13) uninstall;; 0) exit 0;;
+        11) read -r -p "دامنه واقعی: " p; set_domain_mode domain "$p";;
+        12) set_domain_mode ip;; 13) uninstall;; 0) exit 0;;
         *) echo "انتخاب نامعتبر";;
       esac
     done ;;

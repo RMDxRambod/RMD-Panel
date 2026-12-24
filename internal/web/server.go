@@ -71,8 +71,13 @@ type WebServer struct {
 	// settings/state records, so they take turns instead of racing.
 	salesBotMu   sync.Mutex
 	loginLimiter *service.LoginAttemptTracker
-	benchmark    *service.BenchmarkRunner
-	sseTickets   *sseTicketStore
+	// portalLimiter is the failure-based rate limit on the public
+	// subscriber portal (/sub, /api/sub, /ip). Built lazily so test
+	// harnesses that construct WebServer by hand still get one.
+	portalLimiter     *service.PortalAttemptTracker
+	portalLimiterOnce sync.Once
+	benchmark         *service.BenchmarkRunner
+	sseTickets        *sseTicketStore
 
 	// ldapAuth is the directory client used when the auth record points at
 	// LDAP. It is an interface so tests can inject a fake without a network.
@@ -189,6 +194,7 @@ func NewWebServer(
 		totpReplay:  newTOTPReplayGuard(),
 	}
 	ws.loginLimiter = service.NewLoginAttemptTracker()
+	ws.portalLimiter = service.NewPortalAttemptTracker()
 	ws.benchmark = service.NewBenchmarkRunner(func() {
 		if ws.upstreams != nil {
 			ws.upstreams.BenchmarkAll()
@@ -1752,6 +1758,41 @@ func (ws *WebServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// portalAttempts returns the portal failure tracker, building it on
+// first use for harnesses that construct WebServer without NewWebServer.
+func (ws *WebServer) portalAttempts() *service.PortalAttemptTracker {
+	ws.portalLimiterOnce.Do(func() {
+		if ws.portalLimiter == nil {
+			ws.portalLimiter = service.NewPortalAttemptTracker()
+		}
+	})
+	return ws.portalLimiter
+}
+
+// clientViewFor is the client view this caller may see: a viewer session
+// gets the redacted shape (no token, register secret, UUID or note — see
+// ClientView.RedactedForViewer), admin/operator the full record they need
+// to run subscribers. Applied on every dashboard response that carries a
+// client, reads and writes alike, so a future role-matrix change cannot
+// reopen the leak through a write response.
+func (ws *WebServer) clientViewFor(r *http.Request, view service.ClientView) service.ClientView {
+	if ws.sessionIdentity(r).Role == roleViewer {
+		return view.RedactedForViewer()
+	}
+	return view
+}
+
+func (ws *WebServer) clientViewsFor(r *http.Request, views []service.ClientView) []service.ClientView {
+	if ws.sessionIdentity(r).Role != roleViewer {
+		return views
+	}
+	out := make([]service.ClientView, len(views))
+	for i, v := range views {
+		out[i] = v.RedactedForViewer()
+	}
+	return out
+}
+
 func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
@@ -1780,7 +1821,7 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 
 		allowedPlans, _ := ws.allowedPlans()
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"clients":       list,
+			"clients":       ws.clientViewsFor(r, list),
 			"allow_all":     ws.clients.IsAllowAll(),
 			"public_ip":     pubIP,
 			"allowed_plans": allowedPlans,
@@ -1846,7 +1887,7 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteClientError(w, err)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(ws.clients.ViewClient(client))
+		_ = json.NewEncoder(w).Encode(ws.clientViewFor(r, ws.clients.ViewClient(client)))
 
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, POST")
@@ -2076,7 +2117,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 		// A view, so the edit modal reads the same usage figure the resolver enforces
 		// against — GetClient returns what is on disk, which lags by up to a flush
 		// interval.
-		_ = json.NewEncoder(w).Encode(ws.clients.ViewClient(client))
+		_ = json.NewEncoder(w).Encode(ws.clientViewFor(r, ws.clients.ViewClient(client)))
 
 	case http.MethodPut:
 		var req service.UpdateClientRequest
@@ -2092,7 +2133,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 		// Decorated for the same reason, and because changing the cycle moves the next
 		// reset: the panel should not have to guess the new boundary from the cycle
 		// name it just sent.
-		_ = json.NewEncoder(w).Encode(ws.clients.ViewClient(updated))
+		_ = json.NewEncoder(w).Encode(ws.clientViewFor(r, ws.clients.ViewClient(updated)))
 
 	case http.MethodDelete:
 		if err := ws.clients.DeleteClient(id); err != nil {

@@ -790,6 +790,11 @@ def _cubepay_verify(config, amount, order, params, http):
         if params.get("status") != "paid" or \
                 str(params.get("order_id")) != str(order.get("id")):
             return False, ""
+        # The signed amount must cover the order, exactly like
+        # the server-to-server branch below: a signed callback
+        # for a smaller/partial payment never approves the order.
+        if (_num(params.get("amount")) or 0) < amount:
+            return False, ""
         return True, str(params.get("payment_id") or
                          "cubepay:" + authority)
     _status, data = http(

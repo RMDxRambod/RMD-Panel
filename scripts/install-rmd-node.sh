@@ -398,51 +398,59 @@ panel_join_fs_file() { # panel_join_fs_file <name>
     fi
 }
 
-# خواندن panels[] از node.json همین نمونه. قالب کانفیگ را خود نصاب
-# می‌نویسد (name/panel_url/data_dir/join_code_file) و مقادیر اعتبارسنجی
-# می‌شوند؛ ورودی ناقص یا تکراری یعنی کانفیگ خراب و هیچ تغییری داده
-# نمی‌شود. کانفیگ قدیمیِ بدون panels ولی با panel_url سطح بالا، به یک
-# اتصال با اسم خود نمونه مهاجرت می‌کند (در حافظه؛ با نوشتن بعدی کانفیگ
-# panels[] می‌شود).
+# خواندن panels[] از node.json همین نمونه. ترتیب فیلدهای هر ورودی مهم
+# نیست و data_dir/join_code_file اختیاری‌اند (پیش‌فرضشان همان مسیر
+# canonical باینری است)؛ ورودی ناقص یا تکراری یعنی کانفیگ خراب و هیچ
+# تغییری داده نمی‌شود. کانفیگ قدیمیِ بدون panels ولی با panel_url سطح
+# بالا، به یک اتصال با اسم خود نمونه مهاجرت می‌کند (در حافظه؛ با نوشتن
+# بعدی کانفیگ panels[] می‌شود).
 load_panels() {
     reset_panels
     [ -f "${INST_CONFIG}" ] || return 0
-    local line key value pname="" purl="" pdata="" pjoin="" in_panels=0
+    local line key value pname="" purl="" pdata="" pjoin="" in_panels=0 seen=0
     while IFS= read -r line || [ -n "${line}" ]; do
-        case "${line}" in
-            *'"panels"'*) in_panels=1; continue ;;
-        esac
-        if [ "${in_panels}" = "1" ]; then
-            case "${line}" in
-                *']'*) in_panels=0; continue ;;
-            esac
-        fi
         key="$(printf '%s' "${line}" | sed -n 's/^[[:space:]]*"\([a-z_]*\)"[[:space:]]*:.*/\1/p')"
         value="$(printf '%s' "${line}" | sed -n 's/^[[:space:]]*"[a-z_]*"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-        [ -n "${key}" ] || continue
-        if [ "${in_panels}" = "1" ]; then
-            case "${key}" in
-                name) pname="${value}" ;;
-                panel_url) purl="${value}" ;;
-                data_dir) pdata="${value}" ;;
-                join_code_file)
-                    pjoin="${value}"
-                    valid_name "${pname}" \
-                        || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: نام اتصال در panels معتبر نیست. چیزی تغییر نکرد."
-                    case "${purl}" in
-                        https://*) : ;;
-                        *) die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: panel_url اتصال «${pname}» معتبر نیست. چیزی تغییر نکرد." ;;
-                    esac
-                    [ -n "${pdata}" ] && [ -n "${pjoin}" ] \
-                        || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: data_dir/join_code_file اتصال «${pname}» نیست. چیزی تغییر نکرد."
-                    if panel_index "${pname}" >/dev/null; then
-                        die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: اتصال «${pname}» دوبار در panels آمده است. چیزی تغییر نکرد."
-                    fi
-                    add_panel_entry "${pname}" "${purl}" "${pdata}" "${pjoin}"
-                    pname=""; purl=""; pdata=""; pjoin=""
-                    ;;
-            esac
+        if [ "${in_panels}" != "1" ]; then
+            [ "${key}" = "panels" ] && in_panels=1
+            continue
         fi
+        case "$(printf '%s' "${line}" | tr -d '[:space:]')" in
+            ']') in_panels=0; continue ;;
+            '{') pname=""; purl=""; pdata=""; pjoin=""; seen=0; continue ;;
+            '}')
+                [ "${seen}" = "1" ] || continue
+                valid_name "${pname}" \
+                    || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: نام اتصال در panels معتبر نیست. چیزی تغییر نکرد."
+                case "${purl}" in
+                    https://*) : ;;
+                    *) die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: panel_url اتصال «${pname}» معتبر نیست. چیزی تغییر نکرد." ;;
+                esac
+                [ -n "${pdata}" ] || pdata="$(panel_canonical_data_dir "${pname}")"
+                [ -n "${pjoin}" ] || pjoin="${pdata}/join-code"
+                if panel_index "${pname}" >/dev/null; then
+                    die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: اتصال «${pname}» دوبار در panels آمده است. چیزی تغییر نکرد."
+                fi
+                local existing_i
+                for existing_i in "${!PANEL_NAMES[@]}"; do
+                    if [ "${PANEL_DATA_DIRS[$existing_i]}" = "${pdata}" ] \
+                        || [ "${PANEL_JOIN_FILES[$existing_i]}" = "${pjoin}" ]; then
+                        die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: اتصال «${pname}» data_dir یا join_code_file مشترک با اتصال دیگری دارد. چیزی تغییر نکرد."
+                    fi
+                done
+                add_panel_entry "${pname}" "${purl}" "${pdata}" "${pjoin}"
+                pname=""; purl=""; pdata=""; pjoin=""; seen=0
+                continue
+                ;;
+        esac
+        [ -n "${key}" ] || continue
+        seen=1
+        case "${key}" in
+            name) pname="${value}" ;;
+            panel_url) purl="${value}" ;;
+            data_dir) pdata="${value}" ;;
+            join_code_file) pjoin="${value}" ;;
+        esac
     done <<EOF_PANELS
 $(sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' -e 's/{/{\n/g' -e 's/}/\n}/g' "${INST_CONFIG}")
 EOF_PANELS
@@ -529,10 +537,91 @@ status_file_bool() { # status_file_bool <file> <key>
     grep -Eq "\"$2\"[[:space:]]*:[[:space:]]*true" "$1"
 }
 
-# خروجی: active | pending-approval | joining | not-joined (فقط همان اتصال)
+# ورودی همین اتصال در panels[] داخل status.json سطح نمونه (دیمون فقط
+# همان یک فایل را می‌نویسد؛ status جدا برای هر پنل وجود ندارد).
+# خروجی: state<TAB>serving<TAB>approved<TAB>updated_at یا خالی.
+panel_status_entry() { # panel_status_entry <name>
+    [ -f "${INST_STATUS_FILE}" ] || return 0
+    sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' \
+        -e 's/{/{\n/g' -e 's/}/\n}/g' "${INST_STATUS_FILE}" | awk -v want="$1" '
+        function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
+        {
+            line = trim($0)
+            if (line == "[") { if (section != "") depth++; next }
+            if (line == "]") {
+                if (section != "") { depth--; if (depth <= 0) section = "" }
+                next
+            }
+            if (line == "{") {
+                if (section == "panels") {
+                    pname = ""; pstate = ""; pserving = 0; papproved = 0
+                }
+                next
+            }
+            if (line == "}") {
+                if (section == "panels" && pname == want) {
+                    printf "%s\t%d\t%d\t%.0f\n", pstate, pserving, papproved, updated
+                    found = 1
+                }
+                next
+            }
+            if (!match(line, /^"[^"]+"[ \t]*:/)) next
+            key = substr(line, 2, RLENGTH - 3)
+            gsub(/[ \t]/, "", key)
+            value = trim(substr(line, RLENGTH + 1))
+            gsub(/^"|"$/, "", value)
+            if (section == "" && key == "panels") { section = "panels"; depth = 0; next }
+            if (section == "tenants") next
+            if (section == "" && key == "tenants") { section = "tenants"; depth = 0; next }
+            if (section == "panels") {
+                if (key == "name") pname = value
+                else if (key == "state") pstate = value
+                else if (key == "serving") pserving = (value == "true")
+                else if (key == "approved") papproved = (value == "true")
+            } else if (section == "" && key == "updated_at") {
+                updated = value + 0
+            }
+        }'
+}
+
+# خروجی: active | pending-approval | joining | not-joined | حالت خام
+# دیمون (disabled/rejected/…) — فقط همان اتصال، از panels[] در
+# status.json سطح نمونه؛ status قدیمی (دیمون خاموش) فعال حساب نمی‌شود.
 panel_state() { # panel_state <name>
-    local dir
+    local dir entry estate eserving eapproved eupdated interval now
     dir="$(panel_data_fs_dir "$1")"
+    entry="$(panel_status_entry "$1")"
+    if [ -n "${entry}" ]; then
+        estate="$(printf '%s' "${entry}" | cut -f1)"
+        eserving="$(printf '%s' "${entry}" | cut -f2)"
+        eapproved="$(printf '%s' "${entry}" | cut -f3)"
+        eupdated="$(printf '%s' "${entry}" | cut -f4)"
+        interval="$(sed -n 's/.*"heartbeat_interval_sec"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "${INST_CONFIG}" 2>/dev/null | head -n 1)"
+        case "${interval}" in ""|*[!0-9]*|0) interval=30 ;; esac
+        now="$(date +%s)"
+        case "${eupdated}" in ""|*[!0-9]*) eupdated=0 ;; esac
+        if [ "${eupdated}" -eq 0 ] || [ $((now - eupdated)) -le $((3 * interval + 30)) ]; then
+            if [ "${eserving}" = "1" ] || [ "${estate}" = "serving" ]; then
+                printf 'active'; return 0
+            fi
+            case "${estate}" in
+                pending_approval) printf 'pending-approval'; return 0 ;;
+                joining) printf 'joining'; return 0 ;;
+                unjoined)
+                    if panel_join_code_stored "$1"; then
+                        printf 'joining'
+                    else
+                        printf 'not-joined'
+                    fi
+                    return 0 ;;
+                disabled|rejected|expired|credential_invalid|duplicate_credential|degraded|offline|error|stopped)
+                    printf '%s' "${estate}"; return 0 ;;
+            esac
+            if [ "${eapproved}" = "1" ]; then
+                printf 'pending-approval'; return 0
+            fi
+        fi
+    fi
     if panel_joined "$1"; then
         if status_file_bool "${dir}/status.json" serving; then
             printf 'active'; return 0
@@ -759,18 +848,21 @@ derive_join_state() { # derive_join_state [node-name]
     if [ -n "${1:-}" ]; then
         panel_state "$1"; return 0
     fi
-    local i st any_pending=0 any_joining=0 any_active=0
+    local i st any_pending=0 any_joining=0 any_active=0 other_state=""
     for i in "${!PANEL_NAMES[@]}"; do
         st="$(panel_state "${PANEL_NAMES[$i]}")"
         case "${st}" in
             active) any_active=1 ;;
             pending-approval) any_pending=1 ;;
             joining) any_joining=1 ;;
+            not-joined) : ;;
+            *) [ -n "${other_state}" ] || other_state="${st}" ;;
         esac
     done
     if [ "${any_pending}" = "1" ]; then printf 'pending-approval'; return 0; fi
     if [ "${any_active}" = "1" ]; then printf 'active'; return 0; fi
     if [ "${any_joining}" = "1" ]; then printf 'joining'; return 0; fi
+    if [ -n "${other_state}" ]; then printf '%s' "${other_state}"; return 0; fi
     if [ "${#PANEL_NAMES[@]}" -eq 0 ] && [ -f "${INST_CREDENTIAL_FILE}" ]; then
         if status_json_bool serving; then printf 'active'; else printf 'pending-approval'; fi
         return 0
@@ -793,9 +885,12 @@ print_join_state() { # print_join_state <state> [node-name]
             ok "درخواست اتصال outbound نود «${node_label}» به پنل خودش در حال ارسال است؛ منتظر تأیید مدیر در پنل همان مشتری بمانید."
             info "تا تأیید مدیر، سرویس کاربر نهایی این نود فعال نیست. وضعیت را با status ببینید؛ اگر کد منقضی شده بود، از پنل همان مشتری کد تازه بگیرید و join را دوباره اجرا کنید."
             ;;
-        *)
+        not-joined)
             warn "نود «${node_label}» هنوز به پنل خودش وصل نشده است؛ از پنل همان مشتری کد یک‌بارمصرف تازه بگیرید و اجرا کنید: sudo bash install-rmd-node.sh join --name ${node_label}"
             info "تا اتصال و تأیید مدیر در پنل همان مشتری، سرویس کاربر نهایی این نود فعال نیست."
+            ;;
+        *)
+            warn "وضعیت نود «${node_label}» در پنل خودش: $1 — سرویس کاربر نهایی این نود فعال نیست؛ در پنل همان مشتری بررسی کنید و وضعیت را با status ببینید."
             ;;
     esac
 }
@@ -1185,18 +1280,158 @@ fetch_binary() {
 # credential یا کد خامی در کانفیگ نیست؛ کد فقط در join_code_file همان
 # اتصال (0600) است و بعد از اتصال پاک می‌شود. panel_url سطح بالا وجود
 # ندارد تا نود دوم به پنل مشتری اول نرود.
+# مقادیر کاستوم شناخته‌شدهٔ node.json موجود (پورت‌ها، upstreams،
+# heartbeat، cache، tls و…) تا بازنویسی کانفیگ هنگام install/update/
+# join/uninstall آن‌ها را پاک نکند. خروجی key=value؛ اعتبارسنجی با
+# مصرف‌کننده است.
+preserved_config_values() { # preserved_config_values <path>
+    [ -f "$1" ] || return 0
+    sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' \
+        -e 's/{/{\n/g' -e 's/}/\n}/g' "$1" | awk '
+        function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
+        {
+            line = trim($0)
+            if (line == "[" || line == "{") { if (section != "") depth++; next }
+            if (line == "]" || line == "}") {
+                if (section != "") { depth--; if (depth <= 0) section = "" }
+                next
+            }
+            if (section == "upstreams") {
+                value = line
+                gsub(/^"|"$/, "", value)
+                if (value != "") print "upstream=" value
+                next
+            }
+            if (!match(line, /^"[^"]+"[ \t]*:/)) next
+            key = substr(line, 2, RLENGTH - 3)
+            gsub(/[ \t]/, "", key)
+            value = trim(substr(line, RLENGTH + 1))
+            if (section == "" && (key == "panels" || key == "upstreams" || key == "tls")) {
+                section = key; depth = 0; next
+            }
+            if (section == "panels") next
+            gsub(/^"|"$/, "", value)
+            if (section == "tls") {
+                if (key == "cert_file" || key == "key_file" \
+                    || key == "dot_port" || key == "doh_port") {
+                    print "tls_" key "=" value
+                }
+                next
+            }
+            if (section != "") next
+            if (key == "name" || key == "data_dir" || key == "log_file" \
+                || key == "credential_file" || key == "dns_port" \
+                || key == "http_port" || key == "https_port" \
+                || key == "game_chat_tls_port" || key == "game_chat_xmpp_port" \
+                || key == "riot_rtm_port" || key == "riot_patcher_port" \
+                || key == "allow_nonstandard_ports" \
+                || key == "heartbeat_interval_sec" || key == "cache_size" \
+                || key == "rate_limit_qps") {
+                print key "=" value
+            }
+        }'
+}
+
 write_node_config() { # write_node_config <path>
     local path="$1"
     local mode="dedicated"
     if [ "${MODE}" = "gateway" ] || [ "${#PANEL_NAMES[@]}" -gt 1 ]; then
         mode="gateway"
     fi
+    # پیش‌فرض‌ها؛ مقادیر کاستوم کانفیگ موجود رویشان می‌نشیند و حذف نمی‌شود.
+    local cfg_name="${INST_NAME}" cfg_data_dir="${INST_DIR_REAL}/data"
+    local cfg_log_file="${INST_DIR_REAL}/logs/node.log" cfg_credential=""
+    local dns_port=53 http_port=80 https_port=443 heartbeat=30
     local game_tls=5223 game_xmpp=5222 riot_rtm=2099 riot_patch=8393
+    local allow_nonstandard="" cache_size="" rate_limit=""
+    local tls_cert="" tls_key="" tls_dot=853 tls_doh=8443
+    local -a upstreams=()
+    local kv k v
+    while IFS= read -r kv; do
+        k="${kv%%=*}"; v="${kv#*=}"
+        case "${v}" in *'"'*|*'\'*) continue ;; esac
+        case "${k}" in
+            name) [ -n "${v}" ] && cfg_name="${v}" ;;
+            data_dir) [ -n "${v}" ] && cfg_data_dir="${v}" ;;
+            log_file) [ -n "${v}" ] && cfg_log_file="${v}" ;;
+            credential_file) cfg_credential="${v}" ;;
+            dns_port|http_port|https_port)
+                case "${v}" in ''|*[!0-9]*) : ;;
+                    *) if [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ]; then
+                           case "${k}" in
+                               dns_port) dns_port="${v}" ;;
+                               http_port) http_port="${v}" ;;
+                               https_port) https_port="${v}" ;;
+                           esac
+                       fi ;;
+                esac ;;
+            game_chat_tls_port|game_chat_xmpp_port|riot_rtm_port|riot_patcher_port)
+                case "${v}" in ''|*[!0-9-]*|-|*--*) : ;;
+                    *) if [ "${v}" -ge -1 ] && [ "${v}" -le 65535 ]; then
+                           case "${k}" in
+                               game_chat_tls_port) game_tls="${v}" ;;
+                               game_chat_xmpp_port) game_xmpp="${v}" ;;
+                               riot_rtm_port) riot_rtm="${v}" ;;
+                               riot_patcher_port) riot_patch="${v}" ;;
+                           esac
+                       fi ;;
+                esac ;;
+            heartbeat_interval_sec)
+                case "${v}" in ''|*[!0-9]*|0) : ;; *) heartbeat="${v}" ;; esac ;;
+            cache_size)
+                case "${v}" in ''|*[!0-9]*) : ;; *) cache_size="${v}" ;; esac ;;
+            rate_limit_qps)
+                case "${v}" in ''|*[!0-9-]*|-|*--*) : ;; *) rate_limit="${v}" ;; esac ;;
+            allow_nonstandard_ports)
+                case "${v}" in true|false) allow_nonstandard="${v}" ;; esac ;;
+            upstream)
+                case "${v}" in
+                    *[!A-Za-z0-9._:\[\]-]*) : ;;
+                    *:*) upstreams+=("${v}") ;;
+                esac ;;
+            tls_cert_file) tls_cert="${v}" ;;
+            tls_key_file) tls_key="${v}" ;;
+            tls_dot_port)
+                case "${v}" in ''|*[!0-9]*) : ;;
+                    *) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && tls_dot="${v}" ;; esac ;;
+            tls_doh_port)
+                case "${v}" in ''|*[!0-9]*) : ;;
+                    *) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && tls_doh="${v}" ;; esac ;;
+        esac
+    done <<EOF_PRESERVED
+$(preserved_config_values "${path}")
+EOF_PRESERVED
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         game_tls=-1; game_xmpp=-1; riot_rtm=-1; riot_patch=-1
     fi
+    local extra_block="" u
+    [ -n "${cfg_credential}" ] && extra_block="${extra_block},
+  \"credential_file\": \"${cfg_credential}\""
+    [ -n "${allow_nonstandard}" ] && extra_block="${extra_block},
+  \"allow_nonstandard_ports\": ${allow_nonstandard}"
+    if [ "${#upstreams[@]}" -gt 0 ]; then
+        extra_block="${extra_block},
+  \"upstreams\": ["
+        for u in "${upstreams[@]}"; do
+            extra_block="${extra_block}\"${u}\", "
+        done
+        extra_block="${extra_block%, }]"
+    fi
+    [ -n "${cache_size}" ] && extra_block="${extra_block},
+  \"cache_size\": ${cache_size}"
+    [ -n "${rate_limit}" ] && extra_block="${extra_block},
+  \"rate_limit_qps\": ${rate_limit}"
     local tls_block=""
-    if [ "${DISABLE_EXTRA}" != "1" ] && [ "${CERT_READY}" = "1" ]; then
+    if [ "${DISABLE_EXTRA}" != "1" ] && [ -n "${tls_cert}" ] && [ -n "${tls_key}" ]; then
+        # tls کاستوم اپراتور عیناً می‌ماند.
+        tls_block=",
+  \"tls\": {
+    \"cert_file\": \"${tls_cert}\",
+    \"key_file\": \"${tls_key}\",
+    \"dot_port\": ${tls_dot},
+    \"doh_port\": ${tls_doh}
+  }"
+    elif [ "${DISABLE_EXTRA}" != "1" ] && [ "${CERT_READY}" = "1" ]; then
         tls_block=",
   \"tls\": {
     \"cert_file\": \"${INST_DIR_REAL}/certs/node.crt\",
@@ -1232,20 +1467,20 @@ write_node_config() { # write_node_config <path>
 {
   "instance_id": "${INSTANCE_ID}",
   "mode": "${mode}",
-  "name": "${INST_NAME}",
+  "name": "${cfg_name}",
   ${panels_block}
   "bind_ip": "${BIND_IP}",
   "public_ip": "${PUBLIC_IP:-${BIND_IP}}",${domain_block}
-  "data_dir": "${INST_DIR_REAL}/data",
-  "log_file": "${INST_DIR_REAL}/logs/node.log",
-  "dns_port": 53,
-  "http_port": 80,
-  "https_port": 443,
+  "data_dir": "${cfg_data_dir}",
+  "log_file": "${cfg_log_file}",
+  "dns_port": ${dns_port},
+  "http_port": ${http_port},
+  "https_port": ${https_port},
   "game_chat_tls_port": ${game_tls},
   "game_chat_xmpp_port": ${game_xmpp},
   "riot_rtm_port": ${riot_rtm},
   "riot_patcher_port": ${riot_patch},
-  "heartbeat_interval_sec": 30${tls_block}
+  "heartbeat_interval_sec": ${heartbeat}${extra_block}${tls_block}
 }
 EOF
     chmod 0600 "${path}.new"
@@ -2422,8 +2657,11 @@ print_connection_status() { # print_connection_status <gateway> <node>
         joining)
             info "  وضعیت: کد خودش ثبت شده و اتصال outbound به پنل خودش در حال انجام است؛ منتظر تأیید مدیر در پنل همان مشتری بمانید و تا تأیید سرویس کاربر نهایی این نود فعال نیست."
             ;;
-        *)
+        not-joined)
             info "  وضعیت: هنوز به پنل خودش وصل نشده است؛ با join و کد تازهٔ همان مشتری وصل کنید. تا تأیید مدیر سرویس کاربر نهایی این نود فعال نیست."
+            ;;
+        *)
+            info "  وضعیت: ${state} — سرویس کاربر نهایی این نود فعال نیست؛ در پنل خودش بررسی کنید."
             ;;
     esac
 }
@@ -2493,8 +2731,11 @@ cmd_status() {
         joining)
             info "  اتصال/تأیید: کد یک‌بارمصرف ثبت شده و اتصال outbound در حال انجام است؛ منتظر تأیید مدیر در پنل همان مشتری بمانید و تا تأیید سرویس کاربر نهایی آن نود فعال نیست."
             ;;
-        *)
+        not-joined)
             info "  اتصال/تأیید: هنوز وصل نشده است؛ با join و کد یک‌بارمصرف تازهٔ همان مشتری وصل کنید. تا تأیید مدیر سرویس کاربر نهایی فعال نیست."
+            ;;
+        *)
+            info "  اتصال/تأیید: ${state}${node_state:+ (state=${node_state})} — جزئیات هر اتصال پایین آمده است."
             ;;
     esac
     if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
@@ -3052,5 +3293,30 @@ main() {
 }
 
 main "$@"
-# دستور مدیریت rmd (منوی فارسی)
-curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o /usr/local/bin/rmd 2>/dev/null && chmod +x /usr/local/bin/rmd && echo 'دستور مدیریت: rmd' || true
+# دستور مدیریت rmd (منوی فارسی): فقط بعد از install/join/update موفق و
+# به‌صورت اتمیک — دانلود در فایل موقت همان پوشه، بررسی syntax، بعد
+# rename؛ دانلود ناقص دستور فعلی را خراب نمی‌کند و دستورهای فقط‌خواندنی
+# (status/list/usage/logs/preflight/dry-run) هیچ چیزی را عوض نمی‌کنند.
+install_rmd_cli() {
+    local dest_dir="${ROOT}/usr/local/bin" tmp=""
+    mkdir -p "${dest_dir}" 2>/dev/null || return 1
+    tmp="$(mktemp "${dest_dir}/.rmd.XXXXXX" 2>/dev/null || true)"
+    [ -n "${tmp}" ] || return 1
+    if curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
+        && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null; then
+        chmod 0755 "${tmp}"
+        if mv -f "${tmp}" "${dest_dir}/rmd"; then
+            echo 'دستور مدیریت: rmd'
+            return 0
+        fi
+    fi
+    rm -f "${tmp}"
+    return 1
+}
+case "${COMMAND}" in
+    install|join|update)
+        if [ "${DRY_RUN}" != "1" ] && ! install_rmd_cli; then
+            warn "دستور مدیریت rmd نصب/به‌روز نشد (دانلود ناموفق)؛ نسخهٔ قبلی اگر بود دست نخورد. نود نصب شده است و بعداً با اجرای دوبارهٔ update دستور rmd هم می‌آید."
+        fi
+        ;;
+esac

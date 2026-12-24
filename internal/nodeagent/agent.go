@@ -25,6 +25,7 @@ import (
 	"whiteprivatedns/internal/core/proxy"
 	"whiteprivatedns/internal/core/upstream"
 	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/service"
 	"whiteprivatedns/internal/sysmetrics"
 	"whiteprivatedns/internal/version"
 )
@@ -51,6 +52,11 @@ type Agent struct {
 
 	table      atomic.Pointer[routingTable]
 	refusedDNS atomic.Uint64
+
+	// portalLimiter is the failure-based rate limit on the node's
+	// subscription portal, shared by every listener/handler instance.
+	portalLimiter     *service.PortalAttemptTracker
+	portalLimiterOnce sync.Once
 
 	mu      sync.Mutex
 	tenants map[string]*tenantRuntime // every runtime ever created (active + retired), internal keys
@@ -101,6 +107,17 @@ func newAgent(cfg *InstanceConfig, client *centralClient) *Agent {
 	a.connections = buildConnections(a, cfg, client)
 	a.client = a.primary().client
 	return a
+}
+
+// portalAttempts returns the portal failure tracker, building it on
+// first use so Agents constructed by hand in tests still have one.
+func (a *Agent) portalAttempts() *service.PortalAttemptTracker {
+	a.portalLimiterOnce.Do(func() {
+		if a.portalLimiter == nil {
+			a.portalLimiter = service.NewPortalAttemptTracker()
+		}
+	})
+	return a.portalLimiter
 }
 
 // primary is the first (or only) panel connection.
@@ -1039,6 +1056,16 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 	req := a.buildHeartbeatRequestFor(conn, cred)
 	resp, err := conn.client.Heartbeat(ctx, cred, req)
 	if err != nil {
+		// Fail-closed answers (unknown status, 401/403/404 without a
+		// known decision) close this connection's tenants; heartbeat
+		// keeps polling so a fixed panel/credential recovers without a
+		// restart. Transport failures (network, 5xx, 429) fall through
+		// to the offline path and keep serving the cached config.
+		var failClosed *heartbeatFailClosedError
+		if errors.As(err, &failClosed) {
+			a.blockConnection(conn, failClosed.blockedState(), failClosed.Error())
+			return nil
+		}
 		a.mu.Lock()
 		conn.lastErr = err.Error()
 		if a.serving && a.connAnyTenantServableLocked(conn) {
@@ -1060,6 +1087,14 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 	a.syncLegacyLocked()
 	a.mu.Unlock()
 
+	// Defence in depth: the client already refuses unknown statuses,
+	// but nothing an unrecognised answer carries (address, certificate,
+	// credential, config) may be applied before this check.
+	if !resp.isKnownStatus() {
+		a.blockConnection(conn, "unknown_status",
+			"central answered heartbeat with unknown status "+normalizedStatus(resp.Status))
+		return nil
+	}
 	// This panel's decision states. Pending/rejected/expired/invalid/
 	// duplicate all fail this connection closed (its tenants stop, no
 	// config applied); only an approved heartbeat may deliver the

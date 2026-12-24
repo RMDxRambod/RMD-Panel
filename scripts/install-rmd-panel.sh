@@ -283,11 +283,42 @@ show_installed_info() {
     [ "$(id -u)" -eq 0 ] || die "برای دیدن اطلاعات ورود با sudo اجرا کنید: sudo bash install-rmd-panel.sh --show-info"
     [ -f "${INSTALL_DIR}/config.json" ] || die "پنل نصب‌شده‌ای پیدا نشد (${INSTALL_DIR}/config.json نیست). اول نصب کنید."
     local domain ip_mode port username password scheme host admin_path
-    domain="$(config_string domain)"
-    ip_mode="$(sed -n 's/.*"ip_mode":[[:space:]]*\(true\|false\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
-    port="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
-    [ -n "${port}" ] || port="8080"
-    username="$(config_string admin_username)"
+    # خواندن دقیق از بخش‌های tls/server کانفیگ (نه اولین کلید هم‌نام در
+    # هر جای فایل)؛ بدون python3 همان خواندن قدیمی می‌ماند.
+    if command -v python3 >/dev/null 2>&1; then
+        local parsed
+        parsed="$(python3 - "${INSTALL_DIR}/config.json" <<'PYEOF'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+server = cfg.get("server", {}) if isinstance(cfg, dict) else {}
+tls = cfg.get("tls", {}) if isinstance(cfg, dict) else {}
+def clean(v):
+    return str(v or "").replace("\x1f", "").replace("\n", "")
+print("\x1f".join([
+    clean(tls.get("domain")),
+    "true" if tls.get("ip_mode") else "false",
+    clean(server.get("web_port")),
+    clean(server.get("admin_username")),
+]))
+PYEOF
+)" || die "کانفیگ پنل (${INSTALL_DIR}/config.json) خوانده نشد؛ خراب است و اطلاعاتی نشان داده نمی‌شود."
+        IFS="$(printf '\037')" read -r domain ip_mode port username <<EOF_INFO
+${parsed}
+EOF_INFO
+    else
+        domain="$(config_string domain)"
+        ip_mode="$(sed -n 's/.*"ip_mode":[[:space:]]*\(true\|false\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
+        port="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
+        username="$(config_string admin_username)"
+    fi
+    case "${port}" in
+        ''|*[!0-9]*) die "پورت پنل از کانفیگ خوانده نشد؛ پنل را ری‌استارت کنید و دوباره بزنید: sudo bash install-rmd-panel.sh --show-info" ;;
+    esac
+    [ "${port}" -ge 1 ] && [ "${port}" -le 65535 ] \
+        || die "پورت پنل در کانفیگ معتبر نیست (${port})؛ چیزی نشان داده نمی‌شود."
     [ -n "${username}" ] || username="admin"
     password="$(config_string admin_password)"
     case "${password}" in
@@ -560,24 +591,32 @@ EOF
     fi
 else
     # مهاجرت امن کانفیگ قدیمی: بلاک تنظیمات قدیمیِ مدل قبلی
-    # از config.json حذف می‌شود؛ باینری جدید آن را نمی‌خواند. اگر
-    # python3 نباشد یا JSON خراب باشد، فایل دست‌نخورده می‌ماند و نصب
-    # نمی‌شکند (مقادیر قدیمی در هر حال نادیده گرفته می‌شوند).
+    # از config.json حذف می‌شود؛ باینری جدید آن را نمی‌خواند و بقیهٔ
+    # کلیدهای کاستوم می‌مانند. اگر تغییر دامنه/حالت IP/with-node
+    # خواسته شده ولی اعمالش ممکن نباشد (python3 نیست یا JSON خراب
+    # است)، نصب با خطای روشن متوقف می‌شود و موفقیت الکی چاپ نمی‌شود.
+    CONFIG_CHANGE_REQUESTED=0
+    if [ -n "${EXPLICIT_DOMAIN}" ] || [ "${IP_MODE}" = "1" ] \
+        || [ "${WITH_NODE_GIVEN}" = "1" ]; then
+        CONFIG_CHANGE_REQUESTED=1
+    fi
     if command -v python3 >/dev/null 2>&1; then
-        if python3 - "${INSTALL_DIR}/config.json" "${DOMAIN}" "${IP_MODE}" "${WITH_NODE}" "${WITH_NODE_GIVEN}" <<'PYEOF'
+        if python3 - "${INSTALL_DIR}/config.json" "${DOMAIN}" "${IP_MODE}" "${WITH_NODE}" "${WITH_NODE_GIVEN}" "${CONFIG_CHANGE_REQUESTED}" <<'PYEOF'
 import json, os, stat, sys, tempfile
 path = sys.argv[1]
 want_domain = sys.argv[2] if len(sys.argv) > 2 else None
 ip_mode = len(sys.argv) > 3 and sys.argv[3] == "1"
 with_node = len(sys.argv) > 4 and sys.argv[4] == "1"
 with_node_given = len(sys.argv) > 5 and sys.argv[5] == "1"
+change_requested = len(sys.argv) > 6 and sys.argv[6] == "1"
 try:
     with open(path, encoding="utf-8") as fh:
         cfg = json.load(fh)
 except Exception:
-    sys.exit(0)  # unreadable/legacy JSON: leave untouched, binary ignores it
+    # unreadable/legacy JSON: leave untouched unless a change was asked
+    sys.exit(3 if change_requested else 0)
 if not isinstance(cfg, dict):
-    sys.exit(0)
+    sys.exit(3 if change_requested else 0)
 retired = [k for k, v in cfg.items() if isinstance(v, dict)
            and "public_key" in v and "server_url" in v]
 for k in retired:
@@ -629,11 +668,17 @@ except Exception:
         os.unlink(tmp)
     except OSError:
         pass
-    sys.exit(0)
+    sys.exit(3 if change_requested else 0)
 PYEOF
         then
             ok "کانفیگ قدیمی مهاجرت شد (تنظیمات مدل قبلی حذف شد)."
+        else
+            die "تغییر خواسته‌شده روی کانفیگ پنل اعمال نشد (config.json خوانده/نوشته نشد)؛ نصب متوقف شد و دامنه/حالت قبلی عوض نشد. سلامت ${INSTALL_DIR}/config.json را بررسی کنید و دوباره اجرا کنید."
         fi
+    elif [ "${CONFIG_CHANGE_REQUESTED}" = "1" ] \
+        && { [ "${EXPLICIT_DOMAIN}" != "${EXISTING_DOMAIN:-}" ] \
+             || { [ "${IP_MODE}" = "1" ] && [ -n "${EXISTING_DOMAIN:-}" ]; }; }; then
+        die "برای عوض‌کردن دامنه/حالت IP روی نصب موجود python3 لازم است و روی این سرور نیست؛ چیزی تغییر نکرد. اول python3 را نصب کنید (apt-get install python3) و دوباره اجرا کنید."
     fi
     PANEL_PORT="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
     [ -n "${PANEL_PORT}" ] || PANEL_PORT="8080"
@@ -745,7 +790,10 @@ if [ -f "${INSTALL_DIR}/rmd-panel" ]; then
 fi
 install -o root -g root -m 0755 "${TMP_BIN}" "${INSTALL_DIR}/rmd-panel.new"
 mv -f "${INSTALL_DIR}/rmd-panel.new" "${INSTALL_DIR}/rmd-panel"
-ln -sf "${INSTALL_DIR}/rmd-panel" /usr/local/bin/rmd-panel
+# symlink اتمیک: ساخت لینک موقت و rename روی مقصد.
+ln -sfn "${INSTALL_DIR}/rmd-panel" /usr/local/bin/.rmd-panel.tmp \
+    && mv -Tf /usr/local/bin/.rmd-panel.tmp /usr/local/bin/rmd-panel \
+    || ln -sf "${INSTALL_DIR}/rmd-panel" /usr/local/bin/rmd-panel
 ok "باینری پنل نصب شد: ${INSTALL_DIR}/rmd-panel"
 
 # ۱۱) سرویس systemd --------------------------------------------------------------
@@ -895,4 +943,21 @@ echo "  لاگ سرویس:    journalctl -u ${SERVICE_NAME} -f"
 echo "  آپدیت:        اجرای دوبارهٔ همین دستور (با بکاپ و برگشت خودکار اگر خراب بود)"
 echo "  انتقال سرور:  بکاپ رمزگذاری‌شده + نصب روی سرور جدید و برگرداندن بکاپ؛ رمز سرور نفرستید"
 info "════════════════════════════════════════════════════════════"
-curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o /usr/local/bin/rmd 2>/dev/null && chmod +x /usr/local/bin/rmd && echo 'دستور مدیریت: rmd' || true
+# دستور مدیریت rmd به‌صورت اتمیک: دانلود در فایل موقت همان پوشه،
+# بررسی syntax، بعد rename؛ دانلود ناقص دستور فعلی را خراب نمی‌کند.
+install_rmd_cli() {
+    local tmp=""
+    tmp="$(mktemp /usr/local/bin/.rmd.XXXXXX 2>/dev/null || true)"
+    [ -n "${tmp}" ] || return 1
+    if curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
+        && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null; then
+        chmod 0755 "${tmp}"
+        if mv -f "${tmp}" /usr/local/bin/rmd; then
+            echo 'دستور مدیریت: rmd'
+            return 0
+        fi
+    fi
+    rm -f "${tmp}"
+    return 1
+}
+install_rmd_cli || warn "دستور مدیریت rmd نصب/به‌روز نشد (دانلود ناموفق)؛ نسخهٔ قبلی اگر بود دست نخورد. پنل نصب شده است و بعداً با اجرای دوبارهٔ نصب‌کننده دستور rmd هم می‌آید."

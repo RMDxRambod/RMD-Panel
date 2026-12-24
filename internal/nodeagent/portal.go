@@ -8,11 +8,11 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"whiteprivatedns/internal/core/matcher"
 	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/service"
 )
 
 // The subscription portal on the node itself, as far as the current
@@ -32,13 +32,32 @@ import (
 
 type portalHandler struct {
 	agent *Agent
-
-	mu       sync.Mutex
-	attempts map[string]time.Time // per-IP POST /ip cooldown
 }
 
+// portal returns the subscription-portal handler. The failure tracker
+// lives on the Agent, not the handler: the DoH listener builds a fresh
+// handler per request, and a per-handler limiter there would reset on
+// every attempt and limit nothing.
 func (a *Agent) portal() http.Handler {
-	return &portalHandler{agent: a, attempts: map[string]time.Time{}}
+	return &portalHandler{agent: a}
+}
+
+// portalClientIP is the immediate peer. Forwarding headers are never
+// trusted on the node: there is no declared-proxy concept here, and the
+// address is both the rate-limit key and the default bind target.
+func portalClientIP(r *http.Request) string {
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if ip == "" {
+		ip = r.RemoteAddr
+	}
+	return ip
+}
+
+func writeNodePortalRateLimited(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", fmt.Sprintf("%d", int(service.PortalFailureWindow/time.Second)))
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many attempts", "reason": "rate_limited"})
 }
 
 // tenantForToken finds the tenant owning a subscription token. The
@@ -119,12 +138,21 @@ func (p *portalHandler) serveSubscriptionJSON(w http.ResponseWriter, r *http.Req
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	clientIP := portalClientIP(r)
+	if p.agent.portalAttempts().Blocked(clientIP, token, service.PortalScopeRead) {
+		writeNodePortalRateLimited(w)
+		return
+	}
 	tenant, client, err := p.agent.tenantForToken(token)
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil && !errors.Is(err, database.ErrClientExpired) {
+		p.agent.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRead)
 		w.WriteHeader(http.StatusNotFound)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid subscription link"})
 		return
+	}
+	if err == nil {
+		p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRead)
 	}
 	view := p.subscriptionView(tenant, client)
 	if errors.Is(err, database.ErrClientExpired) {
@@ -142,12 +170,22 @@ func (p *portalHandler) serveSubscription(w http.ResponseWriter, r *http.Request
 		p.serveSubscriptionJSON(w, r, token)
 		return
 	}
+	clientIP := portalClientIP(r)
+	if p.agent.portalAttempts().Blocked(clientIP, token, service.PortalScopeRead) {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(service.PortalFailureWindow/time.Second)))
+		http.Error(w, "too many attempts", http.StatusTooManyRequests)
+		return
+	}
 	tenant, client, err := p.agent.tenantForToken(token)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err != nil && !errors.Is(err, database.ErrClientExpired) {
+		p.agent.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRead)
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, "<!doctype html><html lang=\"fa\" dir=\"rtl\"><meta charset=\"utf-8\"><title>اشتراک</title><body style=\"font-family:sans-serif;background:#0b0b10;color:#eee;padding:2rem\"><h1>لینک اشتراک معتبر نیست</h1></body></html>")
 		return
+	}
+	if err == nil {
+		p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRead)
 	}
 	view := p.subscriptionView(tenant, client)
 	expires := "—"
@@ -180,13 +218,9 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "POST with your registration secret", "reason": "method"})
 		return
 	}
-	clientIP, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if clientIP == "" {
-		clientIP = r.RemoteAddr
-	}
-	if !p.allowAttempt(clientIP) {
-		w.WriteHeader(http.StatusTooManyRequests)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many attempts", "reason": "rate_limited"})
+	clientIP := portalClientIP(r)
+	if p.agent.portalAttempts().Blocked(clientIP, token, service.PortalScopeRegister) {
+		writeNodePortalRateLimited(w)
 		return
 	}
 	var req struct {
@@ -200,6 +234,7 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 	}
 	tenant, _, lookupErr := p.agent.tenantForToken(token)
 	if lookupErr != nil && !errors.Is(lookupErr, database.ErrClientExpired) {
+		p.agent.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRegister)
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Invalid subscription token or registration secret", "reason": "secret"})
 		return
@@ -215,6 +250,12 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 	}
 	client, already, err := tenant.clients.RegisterIP(token, req.Secret, bindIP)
 	if err != nil {
+		if errors.Is(err, database.ErrClientNotFound) {
+			p.agent.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRegister)
+		} else {
+			// Refused after the secret checked out: credential proven.
+			p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
+		}
 		status, reason, msg := http.StatusBadRequest, "invalid", err.Error()
 		switch {
 		case errors.Is(err, database.ErrClientNotFound):
@@ -232,6 +273,7 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "reason": reason})
 		return
 	}
+	p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":            true,
 		"already_bound":      already,
@@ -241,23 +283,4 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		"traffic_used_bytes": tenant.clients.TrafficUsed(client),
 		"traffic_limit_gb":   client.TrafficLimitGB,
 	})
-}
-
-// allowAttempt is a small per-IP cooldown on registration attempts.
-func (p *portalHandler) allowAttempt(ip string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := time.Now()
-	if last, ok := p.attempts[ip]; ok && now.Sub(last) < time.Second {
-		return false
-	}
-	if len(p.attempts) > 10000 {
-		for k, v := range p.attempts {
-			if now.Sub(v) > time.Minute {
-				delete(p.attempts, k)
-			}
-		}
-	}
-	p.attempts[ip] = now
-	return true
 }

@@ -173,7 +173,11 @@ func (ws *WebServer) sessionIdentity(r *http.Request) service.SessionIdentity {
 // regenerate route), DoH tokens in /api/config/access, and the bot/backup
 // records carry masked tokens plus order receipts. A non-admin who could
 // read the master key would simply call the REST API as admin, so these
-// stay admin-only even for GET.
+// stay admin-only even for GET. The backup-bot record is its own prefix:
+// "/api/settings/backup" does not cover "/api/settings/backup-bot" (the
+// match below requires a "/" boundary), and that record carries the
+// backup bot's masked token, recipient and schedule — admin-only like
+// the rest of the backup surface.
 func secretReadPath(path string) bool {
 	switch path {
 	case "/api/config", "/api/config/access", "/api/settings",
@@ -181,7 +185,8 @@ func secretReadPath(path string) bool {
 		return true
 	}
 	for _, prefix := range []string{
-		"/api/settings/bot", "/api/settings/backup", "/api/admins",
+		"/api/settings/bot", "/api/settings/backup",
+		"/api/settings/backup-bot", "/api/admins",
 	} {
 		if path == prefix || strings.HasPrefix(path, prefix+"/") {
 			return true

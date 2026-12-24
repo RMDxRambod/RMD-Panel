@@ -27,6 +27,7 @@ import html
 import json
 import re
 import secrets
+import sqlite3
 import time
 import uuid
 
@@ -1120,14 +1121,16 @@ def orders_csv(conn, scope):
     for order in conn.execute(
             "SELECT * FROM sales_orders WHERE owner=? "
             "ORDER BY created_at", (scope,)).fetchall():
-        writer.writerow([
+        # Same formula-injection guard as the master export:
+        # buyer/offer text must not become a spreadsheet formula.
+        writer.writerow([master.csv_safe(value) for value in [
             order_code(order["id"]),
             master.fmt_ts(order["created_at"]), order["kind"],
             order["offer_title"] or order["kind"],
             order["telegram_user_id"], order["telegram_username"],
             order["price"], order["status"],
             order["payment_method"], order["discount_code"],
-            order["discount_amount"], order["decided_by"]])
+            order["discount_amount"], order["decided_by"]]])
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
@@ -2247,8 +2250,18 @@ def apply_referral_commission(app, conn, order):
     settings = settings_for(app, conn, order["owner"])
     if not feature_on(settings, "referral"):
         return 0
-    percent = int((settings or {}).get("referral_percent") or 0)
+    # Cap at 100 even if a legacy/imported reseller row carries
+    # more: commission can never exceed the order price.
+    percent = max(0, min(100, int(
+        (settings or {}).get("referral_percent") or 0)))
     if percent <= 0:
+        return 0
+    # Idempotent per order (like cashback): a retried approval
+    # path must never credit the referrer twice for one order.
+    if conn.execute(
+            "SELECT 1 FROM sales_wallet_tx WHERE scope=? AND "
+            "order_id=? AND kind='referral'",
+            (order["owner"], order["id"])).fetchone():
         return 0
     buyer = conn.execute(
         "SELECT referrer_id FROM sales_bot_users WHERE scope=? "
@@ -4090,6 +4103,10 @@ class DnsSalesBot:
                 conn, self.scope, text, user.get("id"),
                 now=self.app.now())
         except ProvisionError as exc:
+            # Undo any partial write: the webhook handler commits
+            # at the end, so a failed redemption must not leave
+            # a burned code/redemption behind.
+            conn.rollback()
             self.send(token, chat_id, esc(str(exc)))
             return True
         self.clear_session(conn, user.get("id"))
@@ -8357,6 +8374,9 @@ class DnsSalesBot:
                            [btn(tr(lang, "menu"), "ds:menu")]),
                         message_id)
                 except ProvisionError as exc:
+                    # A debit whose credit failed must not be
+                    # committed by the webhook's final commit.
+                    conn.rollback()
                     self.present(token, chat_id, esc(str(exc)),
                                  kb([btn(tr(lang, "wallet"),
                                          "ds:wallet")]),
@@ -9123,15 +9143,45 @@ def redeem_gift_code(conn, owner, code, telegram_user_id, now=None):
         (row["id"], str(telegram_user_id))).fetchone()
     if seen:
         raise ProvisionError("این کد هدیه قبلاً استفاده شده است.")
-    conn.execute(
-        "INSERT INTO sales_gift_redemptions(code_id,"
-        "telegram_user_id,created_at) VALUES(?,?,?)",
-        (row["id"], str(telegram_user_id), now))
-    conn.execute(
+    # Claim one use atomically: the conditional UPDATE is the
+    # claim, so concurrent redeemers cannot all pass the
+    # used_count check above and overshoot max_uses.
+    claim = conn.execute(
         "UPDATE sales_gift_codes SET used_count=used_count+1 "
-        "WHERE id=?", (row["id"],))
-    wallet_move(conn, owner, telegram_user_id,
-                int(row["amount"]), "gift", row["id"], now=now)
+        "WHERE id=? AND enabled=1 "
+        "AND (expires_at IS NULL OR expires_at>=?) "
+        "AND (max_uses=0 OR used_count<max_uses)",
+        (row["id"], now))
+    if claim.rowcount == 0:
+        raise ProvisionError("کد هدیه معتبر نیست.")
+
+    def _release():
+        conn.execute(
+            "UPDATE sales_gift_codes SET used_count="
+            "CASE WHEN used_count>0 THEN used_count-1 ELSE 0 END "
+            "WHERE id=?", (row["id"],))
+
+    try:
+        conn.execute(
+            "INSERT INTO sales_gift_redemptions(code_id,"
+            "telegram_user_id,created_at) VALUES(?,?,?)",
+            (row["id"], str(telegram_user_id), now))
+    except sqlite3.IntegrityError:
+        # Same buyer raced themselves; give the use back.
+        _release()
+        raise ProvisionError("این کد هدیه قبلاً استفاده شده است.")
+    try:
+        wallet_move(conn, owner, telegram_user_id,
+                    int(row["amount"]), "gift", row["id"], now=now)
+    except ProvisionError:
+        # No wallet row to credit: do not burn the code or the
+        # buyer's one redemption on a failed credit.
+        conn.execute(
+            "DELETE FROM sales_gift_redemptions WHERE code_id=? "
+            "AND telegram_user_id=?",
+            (row["id"], str(telegram_user_id)))
+        _release()
+        raise
     return int(row["amount"])
 
 
@@ -10387,7 +10437,8 @@ def _wallet_html(conn, lang, owner, base, csrf):
         '<input type="text" name="wallet_user_id" dir="ltr" '
         'inputmode="numeric"></div>'
         '<div><label>%s</label>'
-        '<input type="number" name="wallet_amount" dir="ltr">'
+        '<input type="text" name="wallet_amount" dir="ltr" '
+        'inputmode="numeric" placeholder="+50000 / -50000">'
         '</div></div>'
         '<div class="form-foot"><button class="btn" type="submit">'
         '%s</button></div></form></div>'
@@ -10476,11 +10527,16 @@ def _tickets_html(conn, lang, owner, base="", csrf="", status=""):
 def handle_wallet_adjust(app, conn, owner, form):
     """Manual wallet credit/debit from the panel. Returns bool."""
     user_id = re.sub(r"\D", "", form.get("wallet_user_id") or "")
-    raw = (form.get("wallet_amount") or "").strip()
-    try:
-        amount = int(raw)
-    except ValueError:
+    # Accept what an admin actually types/pastes: grouped digits
+    # (50,000 / ۵۰٬۰۰۰) and an explicit +/- sign. Anything else
+    # (decimals, text) is rejected instead of silently mangled.
+    raw = (form.get("wallet_amount") or "").strip().translate(
+        str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
+                       "01234567890123456789"))
+    raw = re.sub(r"[\s,٬_]", "", raw)
+    if not re.fullmatch(r"[+-]?\d+", raw or ""):
         return False
+    amount = int(raw)
     if not user_id or amount == 0 or abs(amount) > 100000000:
         return False
     now = app.now()
@@ -10691,7 +10747,15 @@ def _handle_sales_section_post(app, req, conn, scope, base,
 
     # Legacy single-purpose forms keep working.
     if form.get("wallet_form"):
-        handle_wallet_adjust(app, conn, scope, form)
+        if not handle_wallet_adjust(app, conn, scope, form):
+            # Never report success (or log an adjustment) when
+            # nothing moved: bad amount, or a debit beyond the
+            # buyer's balance.
+            return back("wallet", err=(
+                "Wallet adjustment failed: check the amount and "
+                "the buyer's balance." if en else
+                "تنظیم کیف پول انجام نشد؛ مبلغ و موجودی خریدار "
+                "را بررسی کنید."))
         log_admin(conn, scope, actor, "wallet_adjust",
                   form.get("wallet_user_id", ""), now=app.now())
         conn.commit()

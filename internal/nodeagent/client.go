@@ -317,10 +317,12 @@ func (r *HeartbeatResponse) desiredEnabled() *bool {
 	}
 	switch strings.ToLower(strings.TrimSpace(r.Status)) {
 	case "disabled", "suspended", "unavailable", "inactive", "paused", "pause", "revoked",
-		"pending_approval", "pending", "awaiting_approval", "rejected", "denied",
+		"pending_approval", "pending", "awaiting_approval", "rejected", "denied", "refused",
 		"expired", "credential_expired", "invalid_credential",
 		"invalid_gateway_credential", "gateway_mismatch", "unauthorized",
-		"duplicate_credential", "credential_conflict", "instance_mismatch":
+		"invalid_token", "unknown_node",
+		"duplicate_credential", "duplicate", "credential_conflict", "already_joined",
+		"instance_mismatch":
 		f := false
 		return &f
 	case "ok", "active", "enabled", "joined", "approved":
@@ -332,6 +334,74 @@ func (r *HeartbeatResponse) desiredEnabled() *bool {
 
 func (r *HeartbeatResponse) revoked() bool {
 	return strings.EqualFold(strings.TrimSpace(r.Status), "revoked")
+}
+
+// isKnownStatus reports whether the status is one this build understands.
+// Anything else — a typo'd panel, a newer panel speaking a state this
+// node predates, an empty status — is unknown and must fail closed:
+// the previous behaviour treated it as a plain ok, cleared any blocked
+// state, and applied whatever credential/config rode along.
+func (r *HeartbeatResponse) isKnownStatus() bool {
+	if r.isPending() || r.isApproved() || r.isRejected() || r.isExpired() ||
+		r.isAuthInvalid() || r.isDuplicate() || r.revoked() {
+		return true
+	}
+	switch normalizedStatus(r.Status) {
+	case "disabled", "suspended", "unavailable", "inactive", "paused", "pause":
+		return true
+	}
+	return false
+}
+
+// isDecisionStatus is a known status that is not an approval: pending,
+// rejected, disabled, expired, revoked, wrong/duplicate credential.
+// The agent acts on it (closes or disables) instead of treating the
+// heartbeat as a transport failure.
+func (r *HeartbeatResponse) isDecisionStatus() bool {
+	return r.isKnownStatus() && !r.isApproved()
+}
+
+// heartbeatFailClosedError is a heartbeat answer the node must close
+// on, as opposed to a transport failure (network down, 5xx, 429) where
+// it keeps serving the cached config: an unknown status, or an
+// auth-shaped HTTP refusal (401/403/404) that does not carry a known
+// decision status. A deleted node, a revoked credential and a panel
+// URL that no longer names this node all arrive in that shape, and
+// treating them as "panel unreachable" kept a dead node serving
+// forever.
+type heartbeatFailClosedError struct {
+	code   int
+	status string
+	msg    string
+}
+
+func (e *heartbeatFailClosedError) Error() string {
+	return centralRefusal("heartbeat", e.code, e.status, e.msg).Error()
+}
+
+// blockedState is the connection state the agent records for this
+// refusal; any non-empty blocked state closes the tenants while
+// heartbeat keeps polling for a reversed decision.
+func (e *heartbeatFailClosedError) blockedState() string {
+	switch e.code {
+	case http.StatusNotFound:
+		return "unknown_node"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "credential_invalid"
+	default:
+		return "unknown_status"
+	}
+}
+
+func failClosedHeartbeat(code int, resp *HeartbeatResponse) error {
+	status, msg := "", ""
+	if resp != nil {
+		status, msg = normalizedStatus(resp.Status), resp.Error
+	}
+	if len(status) > 64 {
+		status = status[:64]
+	}
+	return &heartbeatFailClosedError{code: code, status: status, msg: msg}
 }
 
 // centralClient is the outbound HTTPS client. baseURL is the embedded
@@ -494,21 +564,52 @@ func (c *centralClient) Heartbeat(ctx context.Context, cred *Credential, req Hea
 	var resp HeartbeatResponse
 	code, err := c.post(ctx, "/api/node/heartbeat", cred.Credential, req, &resp)
 	if err != nil {
+		// An auth-shaped refusal fails closed even when its body was
+		// empty or non-JSON (a deleted node behind a plain web server
+		// answers exactly like that). Everything else here — network
+		// unreachable, timeout, a 5xx/429 with an unreadable body — is
+		// transport: keep serving the cached config.
+		if code == http.StatusUnauthorized || code == http.StatusForbidden ||
+			code == http.StatusNotFound {
+			return nil, failClosedHeartbeat(code, nil)
+		}
 		return nil, err
 	}
-	// Decision/auth states arrive as a refusal status with a JSON body
-	// the agent must still act on (pending, rejected, disabled, expired,
-	// wrong/duplicate credential), so they are not transport errors.
 	if resp.HeartbeatIntervalSec == 0 {
 		resp.HeartbeatIntervalSec = resp.HeartbeatIntervalSeconds
 	}
-	if resp.isPending() || resp.isRejected() || resp.isExpired() ||
-		resp.isAuthInvalid() || resp.isDuplicate() || resp.revoked() ||
-		(resp.desiredEnabled() != nil && !*resp.desiredEnabled()) {
+	// 429 and 5xx are transport whatever the body claims: an overloaded
+	// or half-broken panel (or an intermediary in front of it) must not
+	// be able to close the node with a stray decision-shaped body, and
+	// the cached config keeps serving until the panel answers properly.
+	if code == http.StatusTooManyRequests || code >= 500 {
+		return nil, centralRefusal("heartbeat", code, resp.Status, resp.Error)
+	}
+	// Decision states arrive as a refusal status with a JSON body the
+	// agent must still act on (pending, rejected, disabled, expired,
+	// wrong/duplicate credential), so they are not transport errors.
+	if resp.isDecisionStatus() {
 		return &resp, nil
 	}
+	// 401/403/404 without a known decision status — including an
+	// "approved" body riding an auth refusal — is the panel saying
+	// this credential/node is not accepted. Fail closed.
+	if code == http.StatusUnauthorized || code == http.StatusForbidden ||
+		code == http.StatusNotFound {
+		return nil, failClosedHeartbeat(code, &resp)
+	}
 	if code != http.StatusOK {
-		return nil, centralRefusal("heartbeat", code, resp.Status, resp.Error)
+		if resp.isApproved() {
+			// Approved in words on a non-200: not a decision this
+			// build acts on, and not proof the credential died.
+			// Transport-shaped refusal; keep serving cached.
+			return nil, centralRefusal("heartbeat", code, resp.Status, resp.Error)
+		}
+		return nil, failClosedHeartbeat(code, &resp)
+	}
+	// 200 with an unknown (or empty) status is not an approval.
+	if !resp.isKnownStatus() {
+		return nil, failClosedHeartbeat(code, &resp)
 	}
 	return &resp, nil
 }

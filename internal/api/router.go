@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -139,6 +140,10 @@ func (a *API) SecurityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 						"Your panel role ("+id.Role+") cannot perform this action")
 					return
 				}
+				// Carry the role to the handlers: a viewer session may
+				// read the client list, but only redacted (no token,
+				// register secret, UUID or note).
+				r = r.WithContext(context.WithValue(r.Context(), apiRoleContextKey{}, id.Role))
 				authorized = true
 			}
 		}
@@ -246,7 +251,7 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"clients": clients})
+		_ = json.NewEncoder(w).Encode(map[string]any{"clients": redactViewsForRole(r, clients)})
 
 	case http.MethodPost:
 		var req struct {
@@ -294,7 +299,7 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(a.clients.ViewClient(client))
+		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(client)))
 
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
@@ -346,7 +351,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		}
 		// Decorated with the live usage total, so a billing integration polling this
 		// route sees what the resolver sees rather than what the last flush wrote.
-		_ = json.NewEncoder(w).Encode(a.clients.ViewClient(client))
+		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(client)))
 
 	case http.MethodPut:
 		var req service.UpdateClientRequest
@@ -362,7 +367,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		}
 		// Changing the cycle moves the next reset, so the response carries the new
 		// boundary rather than leaving the caller to derive it from the name it sent.
-		_ = json.NewEncoder(w).Encode(a.clients.ViewClient(updated))
+		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(updated)))
 
 	case http.MethodDelete:
 		if err := a.clients.DeleteClient(id); err != nil {
@@ -804,6 +809,42 @@ func (a *API) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// apiRoleContextKey carries the dashboard-session role (when the caller
+// authenticated with a session rather than the master key) from
+// SecurityMiddleware to the handlers.
+type apiRoleContextKey struct{}
+
+// requestRole is the session role behind this request, or "" for the
+// master API key (full access, as integrations expect).
+func requestRole(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	role, _ := r.Context().Value(apiRoleContextKey{}).(string)
+	return role
+}
+
+// redactViewForRole empties the credential/identity/note fields for a
+// viewer session; every other caller (admin, operator, master key)
+// keeps the full record.
+func redactViewForRole(r *http.Request, view service.ClientView) service.ClientView {
+	if requestRole(r) == "viewer" {
+		return view.RedactedForViewer()
+	}
+	return view
+}
+
+func redactViewsForRole(r *http.Request, views []service.ClientView) []service.ClientView {
+	if requestRole(r) != "viewer" {
+		return views
+	}
+	out := make([]service.ClientView, len(views))
+	for i, v := range views {
+		out[i] = v.RedactedForViewer()
+	}
+	return out
 }
 
 // apiRoleAllowed is the REST mirror of the dashboard role matrix.

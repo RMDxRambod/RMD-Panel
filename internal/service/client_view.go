@@ -78,3 +78,19 @@ func (s *ClientService) ListClientViews() ([]ClientView, error) {
 	}
 	return views, nil
 }
+
+// RedactedForViewer returns the view a read-only viewer session may see.
+// The subscriber's portal token and register secret are credentials, the
+// UUID is the account's resolver identity, and the note is the operator's
+// private comment — none of them is display data for a viewer, and handing
+// them out would let a read-only account impersonate every subscriber
+// (portal link + registration secret) despite being unable to write.
+// Fields are emptied rather than removed so the wire shape stays the one
+// every dashboard/REST consumer already parses.
+func (v ClientView) RedactedForViewer() ClientView {
+	v.Token = ""
+	v.RegisterSecret = ""
+	v.UUID = ""
+	v.Note = ""
+	return v
+}
