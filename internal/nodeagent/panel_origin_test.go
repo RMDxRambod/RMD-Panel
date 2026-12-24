@@ -74,6 +74,14 @@ func TestJoinPostsToPanelRootFromBrowserURL(t *testing.T) {
 	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
+		// The real panel's UI handler answers POSTs under the hidden
+		// admin path with 405 Method Not Allowed — the exact error in
+		// the customer's node log. Only the root endpoint accepts join.
+		if r.URL.Path != "/api/node/join" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = w.Write([]byte("Method not allowed"))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"pending_approval","node_id":"n1","credential":"c1"}`))
 	}))
