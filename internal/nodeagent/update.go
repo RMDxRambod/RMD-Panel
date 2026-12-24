@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,6 +44,68 @@ func (c *InstanceConfig) stagedUpdateBinary() string {
 
 func (c *InstanceConfig) stagedUpdateMeta() string {
 	return filepath.Join(c.DataDir, "update-staged.json")
+}
+
+func (c *InstanceConfig) appliedUpdateMeta() string {
+	return filepath.Join(c.DataDir, "update-applied.json")
+}
+
+// officialUpdatePrefix is the ONLY download source a panel-pushed
+// update may use. The node usually belongs to a node seller while
+// the panel belongs to their customer: a SHA-256 supplied by that
+// same panel proves download integrity, never authorship, so an
+// arbitrary HTTPS URL would be remote code execution on the
+// seller's server. Pinning to the official release assets means a
+// directive can only ever install a published RMD binary.
+// (A var so tests can point it at a local TLS server.)
+var officialUpdatePrefix = "https://github.com/RMDxRambod/RMD-Panel/releases/download/"
+
+func validateUpdateURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("update URL must be an official RMD release asset")
+	}
+	if !strings.HasPrefix(raw, officialUpdatePrefix) {
+		return fmt.Errorf("update URL must be an official RMD release asset")
+	}
+	base := path.Base(parsed.Path)
+	if base != "rmd-panel-linux-amd64" && base != "rmd-panel-linux-arm64" {
+		return fmt.Errorf("update URL must be an official RMD release asset")
+	}
+	return nil
+}
+
+// parseUpdateVersion parses v1.2.3 / 1.2.3 into comparable parts.
+func parseUpdateVersion(v string) ([3]int, bool) {
+	var out [3]int
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func updateVersionNewer(candidate, applied string) bool {
+	c, okC := parseUpdateVersion(candidate)
+	a, okA := parseUpdateVersion(applied)
+	if !okC || !okA {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if c[i] != a[i] {
+			return c[i] > a[i]
+		}
+	}
+	return false
 }
 
 // maybeStageUpdate downloads+verifies a directive once per
@@ -82,9 +146,25 @@ func (a *Agent) maybeStageUpdate(d *UpdateDirective) {
 
 func (a *Agent) stageUpdate(ctx context.Context,
 	d *UpdateDirective) (string, error) {
-	parsed, err := url.Parse(d.URL)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-		return "", fmt.Errorf("update URL must be HTTPS")
+	// One staging at a time: two directives racing would interleave
+	// the staged binary and its metadata.
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
+	if err := validateUpdateURL(d.URL); err != nil {
+		return "", err
+	}
+	if _, ok := parseUpdateVersion(d.Version); !ok {
+		return "", fmt.Errorf("update version %q is not a release version", d.Version)
+	}
+	// Anti-downgrade: once an update has been applied, a panel may
+	// only push a strictly newer release.
+	if raw, err := os.ReadFile(a.cfg.appliedUpdateMeta()); err == nil {
+		var applied stagedUpdate
+		if json.Unmarshal(raw, &applied) == nil && applied.Version != "" &&
+			!updateVersionNewer(d.Version, applied.Version) {
+			return "", fmt.Errorf("update %s is not newer than applied %s; downgrade refused",
+				d.Version, applied.Version)
+		}
 	}
 	want := strings.ToLower(strings.TrimSpace(d.SHA256))
 	if len(want) != 64 {
@@ -112,7 +192,25 @@ func (a *Agent) stageUpdate(ctx context.Context,
 		return "", err
 	}
 	req.Header.Set("User-Agent", "RMD-Node-Update")
-	client := &http.Client{Timeout: 10 * time.Minute}
+	client := &http.Client{Timeout: 10 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many update redirects")
+			}
+			// GitHub release downloads redirect to its asset CDN;
+			// nowhere else may a redirect lead.
+			switch req.URL.Host {
+			case "github.com", "release-assets.githubusercontent.com",
+				"objects.githubusercontent.com":
+				return nil
+			}
+			// Test servers (officialUpdatePrefix overridden) are
+			// same-host by construction.
+			if strings.HasPrefix(officialUpdatePrefix, "https://"+req.URL.Host+"/") {
+				return nil
+			}
+			return fmt.Errorf("update redirect to untrusted host %s", req.URL.Host)
+		}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("download: %w", err)

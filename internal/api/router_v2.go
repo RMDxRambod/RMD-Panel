@@ -220,6 +220,16 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusBadRequest, "invalid_request", "display_name is required")
 			return
 		}
+		nonEmptyIPs := 0
+		for _, ip := range req.AllowedIPs {
+			if strings.TrimSpace(ip) != "" {
+				nonEmptyIPs++
+			}
+		}
+		if nonEmptyIPs > 1 {
+			writeProblem(w, http.StatusBadRequest, "invalid_request", "allowed_ips accepts at most one address per client")
+			return
+		}
 		client, err := a.clients.ProvisionClient(service.CreateClientRequest{
 			Name: req.DisplayName,
 			Days: req.ValidityDays,
@@ -275,6 +285,10 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 		if !decodeStrict(w, r, &req) {
 			return
 		}
+		if req.AllowedIPs != nil && len(*req.AllowedIPs) > 1 {
+			writeProblem(w, http.StatusBadRequest, "invalid_request", "allowed_ips accepts at most one address per client")
+			return
+		}
 		updated, err := a.clients.UpdateClient(id, req.toService())
 		if err != nil {
 			httpx.WriteClientError(w, err)
@@ -303,6 +317,7 @@ type v2PatchRequest struct {
 	QuotaLimitGB    *float64  `json:"quota_limit_gb"`
 	QuotaResetCycle *string   `json:"quota_reset_cycle"`
 	Note            *string   `json:"note"`
+	PolicyIDs       *[]string `json:"policy_ids"`
 	ProfilePlan     *string   `json:"profile_plan"`
 	Enabled         *bool     `json:"enabled"`
 	ValidityDaysAdd *int      `json:"validity_days_add"`
@@ -313,8 +328,17 @@ func (p v2PatchRequest) toService() service.UpdateClientRequest {
 	if p.DisplayName != nil {
 		req.Name = p.DisplayName
 	}
-	if p.AllowedIPs != nil && len(*p.AllowedIPs) > 0 {
-		req.AllowedIP = &(*p.AllowedIPs)[0:1][0]
+	if p.AllowedIPs != nil {
+		// Sent-empty clears the binding; the pointer is what makes
+		// "clear" distinguishable from "not sent".
+		ip := ""
+		if len(*p.AllowedIPs) > 0 {
+			ip = (*p.AllowedIPs)[0]
+		}
+		req.AllowedIP = &ip
+	}
+	if p.PolicyIDs != nil {
+		req.CustomPolicies = p.PolicyIDs
 	}
 	if p.QuotaLimitGB != nil {
 		req.TrafficLimitGB = p.QuotaLimitGB

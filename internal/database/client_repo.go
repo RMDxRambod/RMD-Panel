@@ -639,6 +639,13 @@ func (db *DB) findOwnerOfIP(ip string, excludeID string) (bool, string) {
 			if err != nil || c.ID == excludeID {
 				return nil
 			}
+			// Only a LIVE subscription conflicts: a disabled or
+			// expired record no longer receives service, so its old
+			// address (routine under CGNAT reassignment) must not
+			// block a paying subscriber from registering it.
+			if !c.Enabled || (!c.ExpiresAt.IsZero() && time.Now().After(c.ExpiresAt)) {
+				return nil
+			}
 			for _, bound := range c.AllowedIPs {
 				if bound == ip {
 					found = true

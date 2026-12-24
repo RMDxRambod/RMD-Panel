@@ -52,8 +52,8 @@ umask 077
 # هم‌زمان با نصب‌کنندهٔ پنل به‌روز شوند.
 # ------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
-RELEASE_SHA256_AMD64="b984eb1b6dfb0c25e67f287a78695b72c36b2ab7238f2faf0a0b4d42dc51a2a3"
-RELEASE_SHA256_ARM64="b6c3c9372112aae22da868f38ffef060658f9d9010cc33fcb7db52461a22338a"
+RELEASE_SHA256_AMD64="4dde596793a32a4632ad1892633283cf1291c50e9a623b4ee1f24a1f99052d1f"
+RELEASE_SHA256_ARM64="86a7fa7e50532d575cf03a50c537461f4a0c451780a4e8009f9f6e84289a9679"
 INSTALLER_VERSION="1.2.1"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار
@@ -2049,6 +2049,27 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     info "  مصرف نودها: bash install-rmd-node.sh usage (لیست شماره‌دار می‌آید و شماره را انتخاب می‌کنید)"
 }
 
+validate_resource_limits() {
+    case "${MEMORY_MAX}" in
+        *[!0-9KMG]*|"") die "سقف حافظه معتبر نیست؛ مثل 768M یا 1G بدهید." ;;
+    esac
+    case "${MEMORY_MAX}" in
+        [0-9]*[KMG]) ;;
+        *) die "سقف حافظه معتبر نیست؛ مثل 768M یا 1G بدهید." ;;
+    esac
+    [ "$((10#${MEMORY_MAX%[KMG]}))" -gt 0 ] 2>/dev/null \
+        || die "سقف حافظه باید بزرگ‌تر از صفر باشد؛ مثل 768M یا 1G بدهید."
+    case "${CPU_QUOTA}" in
+        *[!0-9%]*|"") die "سقف CPU معتبر نیست؛ مثل 100% بدهید." ;;
+    esac
+    case "${CPU_QUOTA}" in
+        [0-9]*%) ;;
+        *) die "سقف CPU معتبر نیست؛ مثل 100% بدهید." ;;
+    esac
+    [ "$((10#${CPU_QUOTA%\%}))" -gt 0 ] 2>/dev/null \
+        || die "سقف CPU باید بزرگ‌تر از صفر باشد؛ مثل 100% بدهید."
+}
+
 cmd_install() {
     require_root
     valid_name "${NAME}" || die "نام نمونه معتبر نیست: فقط حروف کوچک انگلیسی، عدد و خط تیره، شروع با حرف، حداکثر ۲۰ نویسه (مثل node1)."
@@ -2062,8 +2083,7 @@ cmd_install() {
         warn "گزینهٔ --web-port قدیمی است و نادیده گرفته می‌شود؛ نود پنل محلی و پورت مدیریتی ورودی ندارد."
         WEB_PORT=""
     fi
-    case "${MEMORY_MAX}" in *[!0-9KMG]*|"") die "سقف حافظه معتبر نیست؛ مثل 768M یا 1G بدهید." ;; esac
-    case "${CPU_QUOTA}" in *[!0-9%]*|"") die "سقف CPU معتبر نیست؛ مثل 100% بدهید." ;; esac
+    validate_resource_limits
 
     # نصب نود تازه روی سروری که از قبل gateway/نمونه روی همان IP دارد:
     # اتصال جدا به همان درگاه مشترک اضافه می‌شود و اسم، آدرس پنل و کد
@@ -2143,6 +2163,13 @@ cmd_install() {
         fi
         if [ "${CPU_GIVEN}" != "1" ] && [ -n "$(manifest_get "${INST_MANIFEST}" cpu_quota)" ]; then
             CPU_QUOTA="$(manifest_get "${INST_MANIFEST}" cpu_quota)"
+        fi
+        validate_resource_limits
+        # Bind IP changed without an explicit public IP: the old
+        # public_ip is stale and must follow the new address.
+        if [ -n "${old_ip}" ] && [ -n "${BIND_IP}" ] && [ "${BIND_IP}" != "${old_ip}" ] \
+            && [ "${PUBLIC_IP}" = "${old_ip}" ]; then
+            PUBLIC_IP="${BIND_IP}"
         fi
         if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then
             MODE="gateway"
@@ -2615,6 +2642,7 @@ redact_stream() { # redact_stream <secret-file...>
                 }
             }
             gsub(/Authorization[=: ]+Bearer[ ]+[^ ]+/, "[حذف‌شده]", line)
+            gsub(/"(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY|join_code|node_credential|credential|api_key|admin_password)"[ ]*:[ ]*"[^"]*"/, "\"secret\":\"[حذف‌شده]\"", line)
             gsub(/(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY|join_code|node_credential|credential|api_key|admin_password|Authorization)[=: ]+[^ ]+/, "[حذف‌شده]", line)
             print line
         }' "${secrets_file}" -
@@ -2892,8 +2920,8 @@ EOF_USAGE_SCAN
     if [ "${choice}" -lt 1 ] || [ "${choice}" -gt "${#usage_nodes[@]}" ]; then
         die "شمارهٔ ${choice} در لیست نیست؛ دوباره usage را اجرا کن و شمارهٔ یکی از نودهای لیست را وارد کن."
     fi
-    local node_name="${usage_nodes[$((choice - 1))]}"
-    local gateway_name="${usage_gateways[$((choice - 1))]}"
+    local node_name="${usage_nodes[$((10#${choice} - 1))]}"
+    local gateway_name="${usage_gateways[$((10#${choice} - 1))]}"
     instance_paths "${gateway_name}"
     [ -f "${INST_MANIFEST}" ] || die "gateway نود انتخاب‌شده پیدا نشد."
     load_panels

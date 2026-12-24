@@ -508,6 +508,16 @@ func (ws *WebServer) handleConfigServer(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		newUser = req.AdminUsername
+		// Username is the login identity: renaming the primary onto
+		// an additional account's name would create two different
+		// accounts answering to one name (and the additional admin
+		// would bypass the primary's TOTP). Refuse the collision.
+		for _, a := range ws.loadPanelAdmins() {
+			if a.Username == newUser {
+				httpx.WriteJSONError(w, http.StatusConflict, "Username is already used by another panel account")
+				return
+			}
+		}
 	}
 
 	var hashed string

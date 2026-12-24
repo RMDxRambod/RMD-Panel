@@ -2,6 +2,8 @@ package nodeagent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -96,6 +98,7 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		return fmt.Errorf("read current binary: %w", err)
 	}
 	if current == want {
+		a.recordApplied(meta)
 		_ = os.Remove(staged)
 		_ = os.Remove(a.cfg.stagedUpdateMeta())
 		return nil
@@ -104,11 +107,12 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	if err := copyFileAtomic(a.binaryPath, prev, 0o755); err != nil {
 		return fmt.Errorf("back up current binary: %w", err)
 	}
-	if err := copyFileAtomic(staged, a.binaryPath, 0o755); err != nil {
+	if err := copyFileAtomicVerified(staged, a.binaryPath, 0o755, want); err != nil {
 		return fmt.Errorf("install staged binary: %w", err)
 	}
 	started := a.now()
 	if err := a.restartAndCheck(ctx, started); err == nil {
+		a.recordApplied(meta)
 		_ = os.Remove(staged)
 		_ = os.Remove(a.cfg.stagedUpdateMeta())
 		return nil
@@ -175,6 +179,55 @@ func (a *stagedUpdateApplier) statusFresh(since time.Time) bool {
 		return false
 	}
 	return st.UpdatedAt >= since.Unix()-2 && st.StartedAt >= since.Unix()-2
+}
+
+// recordApplied remembers the newest applied release so a later
+// directive cannot downgrade the node (see stageUpdate).
+func (a *stagedUpdateApplier) recordApplied(meta stagedUpdate) {
+	raw, err := json.Marshal(stagedUpdate{
+		Version: meta.Version, SHA256: meta.SHA256,
+		StagedAt: a.now().Unix()})
+	if err == nil {
+		_ = writeFileAtomic(a.cfg.appliedUpdateMeta(), raw, 0o644)
+	}
+}
+
+// copyFileAtomicVerified copies and hashes in one pass, refusing to
+// install bytes that do not match want (closes the check-then-copy
+// TOCTOU on the staged file).
+func copyFileAtomicVerified(src, dst string, perm os.FileMode, want string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".rmd-update-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	hash := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, hash), in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if got := hex.EncodeToString(hash.Sum(nil)); got != want {
+		tmp.Close()
+		return fmt.Errorf("staged binary changed during install (checksum mismatch); current binary untouched")
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
 }
 
 func copyFileAtomic(src, dst string, perm os.FileMode) error {

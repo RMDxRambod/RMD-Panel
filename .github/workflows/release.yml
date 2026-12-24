@@ -50,6 +50,9 @@ jobs:
           python3 tests/scripts/test_restore.py
           python3 tests/scripts/test_network_probe.py
           python3 tests/scripts/test_update.py
+          python3 tests/scripts/test_rmd_installer.py
+          python3 tests/scripts/test_rmd_node_installer.py
+          python3 -m unittest discover -s panel-host/tests -q
 
       - name: Online installer smoke test
         run: |
@@ -79,6 +82,14 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
+
+      - name: Tag must match panel version
+        run: |
+          PANEL_VERSION="$(sed -n 's/^PANEL_VERSION = "\([^"]*\)"/\1/p' panel-host/app.py | head -1)"
+          [ -n "$PANEL_VERSION" ] || { echo "PANEL_VERSION empty"; exit 1; }
+          TAG="${GITHUB_REF_NAME#v}"
+          BASE="${TAG%%-*}"
+          [ "$BASE" = "$PANEL_VERSION" ] || { echo "tag $GITHUB_REF_NAME != panel $PANEL_VERSION"; exit 1; }
 
       - name: Build minimal release assets
         run: |
@@ -115,4 +126,4 @@ jobs:
             dist/RMD-PANEL-Host-cPanel.zip
             dist/SHA256SUMS.txt
           body_path: docs/RELEASE-NOTES.md
-          prerelease: ${{ contains(github.ref_name, '-beta') }}
+          prerelease: ${{ contains(github.ref_name, '-') }}

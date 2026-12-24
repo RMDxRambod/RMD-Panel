@@ -152,9 +152,11 @@ class LegacyConfigMigrationTest(unittest.TestCase):
 
     def migration_snippet(self):
         text = SCRIPT.read_text(encoding="utf-8")
-        match = re.search(r"<<'PYEOF'\n(.*?)\nPYEOF", text, re.S)
-        self.assertIsNotNone(match, "migration heredoc not found")
-        return match.group(1)
+        blocks = re.findall(r"<<'PYEOF'\n(.*?)\nPYEOF", text, re.S)
+        for block in blocks:
+            if "retired" in block and "want_domain" in block:
+                return block
+        self.fail("migration heredoc not found")
 
     def test_retired_block_removed_rest_preserved(self):
         with tempfile.TemporaryDirectory() as tmp:

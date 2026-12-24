@@ -66,6 +66,7 @@ type Agent struct {
 	// pushed the directive.
 	updateKey    string
 	updateStatus string
+	updateMu     sync.Mutex // serializes staging so two directives cannot interleave binary/meta
 	// legacyJoinCodeFile is the -join-code-file of the single-panel
 	// CLI shape; deleted after a successful join like a panel's.
 	legacyJoinCodeFile string

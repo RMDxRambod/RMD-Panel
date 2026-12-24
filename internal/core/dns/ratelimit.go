@@ -3,6 +3,7 @@ package dns
 import (
 	"hash/maphash"
 	"net"
+	"strings"
 	"sync"
 	"time"
 )
@@ -117,6 +118,13 @@ func (l *rateLimiter) allow(ip string, peer ...string) bool {
 // value is not loopback: it arrives from a header on the DoH path and must not be
 // able to buy an exemption.
 func isLoopback(ip string) bool {
+	// Transport peers arrive as host:port (UDP/TCP/DoT); DoH gives a
+	// bare IP. Accept both, or the loopback exemption never fires on
+	// the plain-DNS path it was written for.
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	ip = strings.Trim(ip, "[]")
 	parsed := net.ParseIP(ip)
 	return parsed != nil && parsed.IsLoopback()
 }

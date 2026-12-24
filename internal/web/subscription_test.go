@@ -400,7 +400,7 @@ func TestSubscriptionDefaultsSeedOnce(t *testing.T) {
 func TestPortalTitleComesFromSubscriptionSettings(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
-	ws.subSettings = &database.SubscriptionSettings{Title: "ResellerDNS"}
+	ws.subSettings = &database.SubscriptionSettings{Enabled: true, Title: "ResellerDNS"}
 
 	client, err := ws.clients.CreateClient("Title Probe", 30, "10.0.0.1")
 	if err != nil {
@@ -424,7 +424,8 @@ func TestPortalThemeCSSRendering(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
 	ws.subSettings = &database.SubscriptionSettings{
-		Title: "ResellerDNS",
+		Enabled: true,
+		Title:   "ResellerDNS",
 		// One safe rule plus the three things the sanitiser must neutralise:
 		// an external @import, an exfiltration url(), and a script tag.
 		ThemeCSS: ".card{border-color:#ff0;} @import url(https://evil.example/x.css); " +
@@ -467,7 +468,7 @@ func TestPortalThemeCSSRendering(t *testing.T) {
 func TestPortalThemeCSSEmptyRendersNothing(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
-	ws.subSettings = &database.SubscriptionSettings{ThemeCSS: "   "}
+	ws.subSettings = &database.SubscriptionSettings{Enabled: true, ThemeCSS: "   "}
 
 	client, err := ws.clients.CreateClient("CSS Empty Probe", 30, "10.0.0.1")
 	if err != nil {

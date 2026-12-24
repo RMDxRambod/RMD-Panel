@@ -293,6 +293,8 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			return nil, fmt.Errorf("remote config has more than %d clients", maxClientsPerNode)
 		}
 		seenClients := map[string]bool{}
+		seenTokens := map[string]string{}
+		seenActiveIPs := map[string]string{}
 		for j := range t.Clients {
 			c := &t.Clients[j]
 			c.ID = strings.TrimSpace(c.ID)
@@ -331,6 +333,23 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 				}
 			}
 			c.AllowedIPs = ips
+			// Duplicate token/IP would shadow one account in the
+			// resolver/portal indexes; reject the snapshot whole
+			// instead of serving the wrong subscriber.
+			if tok := strings.TrimSpace(c.Token); tok != "" {
+				if other, dup := seenTokens[tok]; dup {
+					return nil, fmt.Errorf("tenant %s: clients %s and %s share one token", id, other, c.ID)
+				}
+				seenTokens[tok] = c.ID
+			}
+			if c.IsEnabled() {
+				for _, ip := range ips {
+					if other, dup := seenActiveIPs[ip]; dup {
+						return nil, fmt.Errorf("tenant %s: clients %s and %s share allowed_ip %s", id, other, c.ID, ip)
+					}
+					seenActiveIPs[ip] = c.ID
+				}
+			}
 			if c.MaxClients < 0 {
 				return nil, fmt.Errorf("tenant %s client %s: max_clients must not be negative", id, c.ID)
 			}

@@ -71,6 +71,9 @@ jobs:
           python3 tests/scripts/test_restore.py
           python3 tests/scripts/test_network_probe.py
           python3 tests/scripts/test_update.py
+          python3 tests/scripts/test_rmd_installer.py
+          python3 tests/scripts/test_rmd_node_installer.py
+          python3 -m unittest discover -s panel-host/tests -q
 
       # The suite above only covers --data-dir (offline/disposable) mode. The one
       # below covers production mode, which stops the whiteprivatedns service and replaces

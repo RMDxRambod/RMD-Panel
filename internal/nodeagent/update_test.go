@@ -43,22 +43,30 @@ func TestStageUpdateChecksumAndReject(t *testing.T) {
 			_, _ = w.Write(payload)
 		}))
 	defer srv.Close()
+	// Point the official-asset pin at the test server for this test.
+	oldPrefix := officialUpdatePrefix
+	officialUpdatePrefix = srv.URL + "/releases/download/"
+	defer func() { officialUpdatePrefix = oldPrefix }()
+	official := srv.URL + "/releases/download/v1.0.30/rmd-panel-linux-amd64"
 	cfg := labConfig(t, nil)
 	agent := newAgent(cfg, newCentralClient(""))
-	// The staging client is the default transport; point it at the
-	// test server's CA by using its client via a transport swap is
-	// not exposed, so exercise validation failures directly and the
-	// happy path through a plain-HTTP rejection.
+	// A panel-supplied arbitrary URL is remote code execution on the
+	// node seller's server: only official release assets may stage.
 	if _, err := agent.stageUpdate(context.Background(),
-		&UpdateDirective{Version: "2", URL: "http://x/y",
+		&UpdateDirective{Version: "v1.0.30", URL: "https://evil.example/rmd-panel-linux-amd64",
 			SHA256: good}); err == nil ||
-		!strings.Contains(err.Error(), "HTTPS") {
-		t.Fatalf("http update must be rejected: %v", err)
+		!strings.Contains(err.Error(), "official") {
+		t.Fatalf("foreign update URL must be rejected: %v", err)
 	}
 	if _, err := agent.stageUpdate(context.Background(),
-		&UpdateDirective{Version: "2", URL: srv.URL,
+		&UpdateDirective{Version: "v1.0.30", URL: official,
 			SHA256: "zz"}); err == nil {
 		t.Fatal("malformed sha must be rejected")
+	}
+	if _, err := agent.stageUpdate(context.Background(),
+		&UpdateDirective{Version: "banana", URL: official,
+			SHA256: good}); err == nil {
+		t.Fatal("non-release version must be rejected")
 	}
 	// Pre-stage a verified binary: stageUpdate must accept the
 	// intact staged copy without downloading.
@@ -69,30 +77,32 @@ func TestStageUpdateChecksumAndReject(t *testing.T) {
 		0o755); err != nil {
 		t.Fatal(err)
 	}
-	meta := []byte(`{"version":"2","sha256":"` + good +
+	meta := []byte(`{"version":"v1.0.30","sha256":"` + good +
 		`","staged_at":1}`)
 	if err := os.WriteFile(cfg.stagedUpdateMeta(), meta,
 		0o644); err != nil {
 		t.Fatal(err)
 	}
 	status, err := agent.stageUpdate(context.Background(),
-		&UpdateDirective{Version: "2", URL: srv.URL, SHA256: good})
-	if err != nil || !strings.Contains(status, "staged 2") {
+		&UpdateDirective{Version: "v1.0.30", URL: official, SHA256: good})
+	if err != nil || !strings.Contains(status, "staged v1.0.30") {
 		t.Fatalf("staged accept: %q %v", status, err)
 	}
-	// Corrupt the staged binary: checksum of the meta no longer
-	// matches, so it must not be reported staged without download
-	// (download to the TLS test server fails cert verify here,
-	// which is fine — the point is it does not accept corruption).
-	if err := os.WriteFile(cfg.stagedUpdateBinary(),
-		[]byte("corrupt"), 0o755); err != nil {
+	// Anti-downgrade: once v1.0.30 is applied, v1.0.29 (and a
+	// re-push of v1.0.30) must be refused.
+	applied := []byte(`{"version":"v1.0.30","sha256":"` + good +
+		`","staged_at":2}`)
+	if err := os.WriteFile(cfg.appliedUpdateMeta(), applied,
+		0o644); err != nil {
 		t.Fatal(err)
 	}
-	if status, err := agent.stageUpdate(context.Background(),
-		&UpdateDirective{Version: "2", URL: srv.URL,
-			SHA256: good}); err == nil &&
-		strings.Contains(status, "staged") {
-		t.Fatalf("corrupt staged binary accepted: %q", status)
+	for _, v := range []string{"v1.0.29", "v1.0.30"} {
+		if _, err := agent.stageUpdate(context.Background(),
+			&UpdateDirective{Version: v, URL: official,
+				SHA256: good}); err == nil ||
+			!strings.Contains(err.Error(), "downgrade") {
+			t.Fatalf("downgrade to %s must be refused: %v", v, err)
+		}
 	}
 }
 

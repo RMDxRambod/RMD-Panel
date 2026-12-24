@@ -51,7 +51,18 @@ func writePortalRateLimited(w http.ResponseWriter) {
 // registers anything — the write moved to the secret-gated POST /ip/<token>).
 // Unauthenticated by design: the token is the portal's read credential, and
 // everything it returns is display data.
+// portalEnabled reports whether the subscription portal surface is
+// on. Disabling it must close the routes on EVERY listener (panel,
+// DoH, dedicated), not just retire the dedicated socket.
+func (ws *WebServer) portalEnabled() bool {
+	return ws.subSettings == nil || ws.subSettings.IsEnabled()
+}
+
 func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
+	if !ws.portalEnabled() {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
@@ -174,6 +185,10 @@ func (ws *WebServer) portalBrandTitle() string {
 }
 
 func (ws *WebServer) handleSubscriptionPage(w http.ResponseWriter, r *http.Request) {
+	if !ws.portalEnabled() {
+		http.NotFound(w, r)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
 		return
@@ -241,6 +256,10 @@ func (ws *WebServer) serverDNSForDisplay(r *http.Request) string {
 // ordinary on Iranian mobile networks, and auto-disabling a paying account over
 // one would be the cure killing the patient.
 func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request) {
+	if !ws.portalEnabled() {
+		http.NotFound(w, r)
+		return
+	}
 	// GET/HEAD answers with the explainer page instead of a bare 405: the old
 	// GET on this address auto-registered the caller, so old bookmarks and
 	// chat unfurls land here and deserve to be told what changed and where
@@ -330,6 +349,10 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 
 	ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
 	view := ws.clients.ViewClient(client)
+	// Same redaction as the read API: the operator's private note
+	// (and the write secret) never ride back to the subscriber.
+	view.RegisterSecret = ""
+	view.Note = ""
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":            true,
 		"already_bound":      alreadyPresent,

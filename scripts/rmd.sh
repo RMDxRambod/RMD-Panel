@@ -103,9 +103,13 @@ sys.stdout.write(json.dumps({"username": os.environ["RMD_ADMIN_USER"],
 set_port() {
   case "$1" in ''|*[!0-9]*) echo "پورت نامعتبر است." >&2; return 1;; esac
   [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || { echo "پورت نامعتبر است." >&2; return 1; }
-  printf '{"port":%s}' "$1" | control_call PUT /v1/settings/panel-port || return 1
-  systemctl restart rmd-panel 2>/dev/null || true
-  echo "پورت پنل $1 شد و پنل ری‌استارت شد."
+  local port=$((10#$1))
+  printf '{"port":%s}' "$port" | control_call PUT /v1/settings/panel-port || return 1
+  if ! systemctl restart rmd-panel 2>/dev/null; then
+    echo "پورت ثبت شد ولی ری‌استارت پنل ناموفق بود؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    return 1
+  fi
+  echo "پورت پنل $port شد و پنل ری‌استارت شد."
 }
 
 svc() { systemctl "$1" "$2" 2>/dev/null || echo "سرویس $2 پیدا نشد یا خطا داد"; }
@@ -441,9 +445,22 @@ PYEOF
   echo "اگر قبلاً دامنه را از داخل خود پنل عوض کرده‌اید، تنظیم داخل پنل اولویت دارد و باید همان‌جا عوض شود."
 }
 backup() {
-  local d="$PANEL_DIR/backups" f
-  mkdir -p "$d"; f="$d/rmd-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
-  tar -czf "$f" -C "$PANEL_DIR" config.json data.db master.key 2>/dev/null || tar -czf "$f" -C "$(dirname "$PANEL_DIR")" "$(basename "$PANEL_DIR")"
+  local d="$PANEL_DIR/backups" f part
+  local parts=()
+  for part in config.json data.db master.key; do
+    [ -f "$PANEL_DIR/$part" ] && parts+=("$part")
+  done
+  if [ "${#parts[@]}" -eq 0 ]; then
+    echo "بکاپ ساخته نشد: هیچ فایل پنلی در $PANEL_DIR پیدا نشد." >&2
+    return 1
+  fi
+  mkdir -p "$d" || { echo "بکاپ ساخته نشد: پوشهٔ بکاپ ساخته نشد." >&2; return 1; }
+  f="$d/rmd-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+  if ! tar -czf "$f" -C "$PANEL_DIR" "${parts[@]}" 2>/dev/null; then
+    rm -f "$f"
+    echo "بکاپ ساخته نشد؛ آرشیو ناقص حذف شد." >&2
+    return 1
+  fi
   echo "بکاپ ساخته شد: $f"
 }
 update_all() {
@@ -481,10 +498,14 @@ update_all() {
 uninstall() {
   read -r -p "برای حذف کامل پنل و نودها DELETE را تایپ کنید: " a
   [ "$a" = "DELETE" ] || { echo "لغو شد."; return; }
-  backup || true
+  if ! backup; then
+    echo "حذف متوقف شد چون بکاپ ساخته نشد." >&2
+    return 1
+  fi
   systemctl stop rmd-panel 'rmd-node*' 2>/dev/null || true
   systemctl disable rmd-panel 'rmd-node*' 2>/dev/null || true
-  rm -f /etc/systemd/system/rmd-panel.service /etc/systemd/system/rmd-node*.service
+  rm -f /etc/systemd/system/rmd-panel.service /etc/systemd/system/rmd-node*.service \
+    /etc/systemd/system/rmd-node-*-update.path /etc/systemd/system/rmd-node-*-update.service
   systemctl daemon-reload 2>/dev/null || true
   echo "سرویس‌ها حذف شدند؛ داده در $PANEL_DIR ماند تا خودتان پاک کنید."
 }

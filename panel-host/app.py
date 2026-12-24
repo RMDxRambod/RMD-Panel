@@ -3906,9 +3906,31 @@ def process_periodic(app, conn, transport=None):
 
 
 def maybe_process_periodic(app, conn, interval=300):
-    """Run due sales reminders/backup without a manually set cron."""
-    last = get_setting(conn, "last_periodic_check", "")
-    if last.isdigit() and app.now() - int(last) < interval:
+    """Run due sales reminders/backup without a manually set cron.
+
+    The due check is claimed atomically (BEGIN IMMEDIATE + stamp +
+    commit) before any work runs, so two concurrent requests cannot
+    both enter periodic and double-charge auto-renewals.
+    """
+    now = app.now()
+    try:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            last = get_setting(conn, "last_periodic_check", "")
+            if last.isdigit() and now - int(last) < interval:
+                conn.rollback()
+                return None
+            set_setting(conn, "last_periodic_check", now)
+            conn.commit()
+        else:
+            last = get_setting(conn, "last_periodic_check", "")
+            if last.isdigit() and now - int(last) < interval:
+                return None
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         return None
     try:
         result = process_periodic(app, conn)
@@ -8546,7 +8568,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.29"
+PANEL_VERSION = "1.0.30"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",

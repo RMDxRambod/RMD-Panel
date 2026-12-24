@@ -1308,12 +1308,23 @@ def create_panel_with_min_balance(app, conn, telegram_user_id,
     Caller commits. A repeat call for a buyer who already has a
     panel returns that panel and moves nothing (idempotent).
     """
+    # Serialize concurrent creates for the same buyer: without the
+    # write lock two requests could both see "no panel", both pass
+    # the sales cap and both move the minimum balance.
+    began = False
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        began = True
     existing = conn.execute(
         "SELECT * FROM resellers WHERE telegram_user_id=? AND "
         "telegram_user_id<>'' ORDER BY created_at LIMIT 1",
         (str(telegram_user_id),)).fetchone()
     if existing is not None:
         return existing, existing["username"], None, 0
+    if panel_sales_cap_reached(conn):
+        if began:
+            conn.rollback()
+        raise ProvisionError("ظرفیت فروش پنل تمام شده است.")
     amount = panel_min_balance(conn)
     balance = wallet_balance(conn, MAIN, telegram_user_id)
     if balance < amount:
@@ -2296,6 +2307,29 @@ def create_order(conn, owner, offer, telegram_user_id,
                  invite_code=""):
     if not kind_allowed(conn, owner, offer["kind"]):
         raise ProvisionError("this product is not on sale")
+    # Stock/cap reservation is atomic with the order insert: take
+    # the write lock first, then recount, so two concurrent buyers
+    # cannot both claim the last unit. Caller commits as before.
+    stock = 0
+    try:
+        stock = int(offer["stock_limit"] or 0) \
+            if "stock_limit" in offer.keys() else 0
+    except Exception:
+        stock = 0
+    if stock or offer["kind"] == "reseller":
+        began = False
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            began = True
+        if stock and offer_sold_count(conn, offer["id"]) >= stock:
+            if began:
+                conn.rollback()
+            raise ProvisionError("ظرفیت این پلن تمام شده است.")
+        if offer["kind"] == "reseller" and \
+                panel_sales_cap_reached(conn):
+            if began:
+                conn.rollback()
+            raise ProvisionError("ظرفیت فروش پنل تمام شده است.")
     now = int(now or time.time())
     order_id = uuid.uuid4().hex
     discount_code = (discount_code or "").strip().upper()
@@ -10150,8 +10184,6 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
         return respond_page(page_fail, 404)
     if order["status"] == "approved":
         return respond_page(page_ok)
-    if order["status"] != "pending":
-        return respond_page(page_fail)
     settings = settings_for(app, conn, order["owner"])
     config = ((settings or {}).get("gateways") or {}).get(
         gateway_id) or {}
@@ -10163,6 +10195,36 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
         ok, txn = False, ""
     if not ok:
         return respond_page(page_fail)
+    if order["status"] != "pending":
+        # Paid after the order was rejected/expired: never lose the
+        # money silently and never auto-deliver over an admin's
+        # rejection. Record the transaction and alert the admins
+        # for manual delivery/refund.
+        if txn:
+            conn.execute(
+                "UPDATE sales_orders SET gateway_txn=? WHERE id=? "
+                "AND (gateway_txn IS NULL OR gateway_txn='')",
+                (txn, order_id))
+            conn.commit()
+        try:
+            bot = DnsSalesBot(app, order["owner"],
+                              transport=app.telegram_transport())
+            token = (settings or {}).get("token") or ""
+            if token:
+                bot.notify_admins(
+                    conn, settings, token,
+                    "⚠️ پرداخت درگاه برای سفارش ردشده/منقضی ثبت شد؛ "
+                    "تحویل دستی یا بازپرداخت لازم است.\n"
+                    "سفارش: <code>%s</code>\nمبلغ: %s تومان\n"
+                    "تراکنش: <code>%s</code>" % (
+                        esc(order_code(order["id"])),
+                        "{:,}".format(int(order["price"] or 0)),
+                        esc(txn or "-")))
+        except Exception:
+            pass
+        return respond_page(
+            "✅ پرداخت شما ثبت شد؛ سفارش نیازمند پیگیری پشتیبانی "
+            "است و به‌زودی بررسی می‌شود.")
     if txn:
         dup = conn.execute(
             "SELECT id FROM sales_orders WHERE gateway_txn=? AND "
