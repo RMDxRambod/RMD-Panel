@@ -1,6 +1,53 @@
       <!-- ============================================== -->
       <!-- TAB 5: CLIENT SETUP & CONNECT GUIDE -->
       <!-- ============================================== -->
+      <section id="tab-servers" class="tab-content space-y-6 hidden">
+        <div class="glass-panel p-5 sm:p-6">
+          <h3 class="text-sm sm:text-base font-bold text-white font-heading">نودها</h3>
+          <p class="text-xs text-slate-300 mt-1">سرور نود با کد اتصال یک‌بارمصرف وصل می‌شود؛ بعد از تأیید، کانفیگ tenantها را می‌گیرد. وضعیت برای خریدار فقط آنلاین/آفلاین است.</p>
+          <form id="gateway-create-form" class="flex flex-wrap gap-2 mt-4">
+            <input id="gateway-name" aria-label="نام سرور نود" required placeholder="نام سرور نود" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white">
+            <input id="gateway-domain" aria-label="دامنه سرور نود" placeholder="دامنه (اختیاری)" dir="ltr" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white">
+            <button type="submit" class="px-4 py-2 bg-cyan-500 text-slate-950 font-bold rounded-lg text-xs">افزودن سرور نود</button>
+          </form>
+          <div id="gateway-join-code" class="hidden mt-3 text-xs text-amber-300 break-all"></div>
+          <div id="gateways-list" class="mt-4 space-y-3 text-xs text-slate-300">در حال بارگذاری…</div>
+        </div>
+      </section>
+      <section id="tab-resellers" class="tab-content space-y-6 hidden">
+        <div class="glass-panel p-5 sm:p-6">
+          <h3 class="text-sm sm:text-base font-bold text-white font-heading">نماینده‌ها</h3>
+          <p class="text-xs text-slate-300 mt-1">پنل نماینده Pay as you go: هزینه ثابت + هر کاربر فعال، ساعتی از کیف پول پنل کم می‌شود؛ موجودی صفر یعنی تعلیق و بعد از شارژ خودکار برمی‌گردد. حالت سرور فقط دست مدیر است.</p>
+          <form id="reseller-create-form" class="flex flex-wrap gap-2 mt-4">
+            <input id="reseller-username" aria-label="نام کاربری نماینده" required placeholder="نام کاربری" dir="ltr" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white">
+            <input id="reseller-password" aria-label="رمز نماینده" required type="password" placeholder="رمز عبور" dir="ltr" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white">
+            <input id="reseller-brand" aria-label="نام برند نماینده" placeholder="نام برند" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white">
+            <select id="reseller-node-mode" aria-label="حالت سرور نماینده" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white">
+              <option value="own">نود خودش</option>
+              <option value="master">نودهای مستر</option>
+            </select>
+            <select id="reseller-billing-mode" aria-label="صورتحساب نماینده" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white">
+              <option value="payg">Pay as you go</option>
+              <option value="trial">تست</option>
+              <option value="legacy">قدیمی</option>
+            </select>
+            <button type="submit" class="px-4 py-2 bg-cyan-500 text-slate-950 font-bold rounded-lg text-xs">نماینده جدید</button>
+          </form>
+          <div id="resellers-list" class="mt-4 space-y-3 text-xs text-slate-300">در حال بارگذاری…</div>
+        </div>
+        <div class="glass-panel p-5 sm:p-6">
+          <h3 class="text-sm sm:text-base font-bold text-white font-heading">فروش پنل Pay as you go</h3>
+          <form id="payg-settings-form" class="flex flex-wrap gap-2 mt-4 items-end">
+            <label class="text-xs text-slate-300">هزینه ثابت (تومان/ساعت)<input id="payg-fixed" type="number" min="0" class="block mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"></label>
+            <label class="text-xs text-slate-300">هر کاربر فعال (تومان/ساعت)<input id="payg-user" type="number" min="0" class="block mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"></label>
+            <label class="text-xs text-slate-300">حداقل شارژ<input id="payg-min-charge" type="number" min="0" class="block mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"></label>
+            <label class="text-xs text-slate-300">حداقل موجودی شروع پنل<input id="payg-min-balance" type="number" min="0" class="block mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"></label>
+            <label class="text-xs text-slate-300">حالت سرور پیش‌فرض<select id="payg-node-mode" class="block mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"><option value="own">نود خودش</option><option value="master">نودهای مستر</option></select></label>
+            <label class="text-xs text-slate-300">ربات مستر<select id="payg-sell-mode" class="block mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"><option value="both">DNS و پنل</option><option value="dns">فقط DNS</option><option value="panel">فقط پنل</option></select></label>
+            <button type="submit" class="px-4 py-2 bg-cyan-500 text-slate-950 font-bold rounded-lg text-xs">ذخیره</button>
+          </form>
+        </div>
+      </section>
       <section id="tab-connect" class="tab-content space-y-6 hidden">
         <div class="glass-panel p-5 sm:p-6">
           <div class="max-w-3xl mb-6">
@@ -116,6 +163,14 @@
       <button class="mobile-nav-item flex flex-col items-center gap-1 text-[10px] font-semibold text-slate-400 hover:text-white transition" data-tab="rules" data-route="/settings">
         <i data-feather="sliders" class="w-4 h-4"></i>
         <span>SSL</span>
+      </button>
+      <button class="mobile-nav-item flex flex-col items-center gap-1 text-[10px] font-semibold text-slate-400 hover:text-white transition" data-tab="servers" data-route="/servers">
+        <i data-feather="server" class="w-4 h-4"></i>
+        <span>نودها</span>
+      </button>
+      <button class="mobile-nav-item flex flex-col items-center gap-1 text-[10px] font-semibold text-slate-400 hover:text-white transition" data-tab="resellers" data-route="/resellers">
+        <i data-feather="award" class="w-4 h-4"></i>
+        <span>نماینده‌ها</span>
       </button>
       <button class="mobile-nav-item flex flex-col items-center gap-1 text-[10px] font-semibold text-slate-400 hover:text-white transition" data-tab="connect" data-route="/guide">
         <i data-feather="wifi" class="w-4 h-4"></i>

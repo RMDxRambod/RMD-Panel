@@ -515,3 +515,168 @@ document.addEventListener('DOMContentLoaded', () => {
   loadPanelBrand();
   loadPanelSettings();
 });
+
+// =======================================================
+// MASTER: NODES + RESELLERS (classic equivalent of React pages)
+// =======================================================
+async function masterJSON(path, options = {}) {
+  const res = await fetch(api(path), {
+    ...options,
+    headers: { 'Authorization': `Bearer ${authToken}`, 'Content-Type': 'application/json', ...(options.headers || {}) }
+  });
+  if (res.status === 401) { showLoginModal(); throw new Error('unauthorized'); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'request failed');
+  return data;
+}
+
+async function loadGateways() {
+  const box = document.getElementById('gateways-list');
+  if (!box || !authToken) return;
+  try {
+    const data = await masterJSON('/api/nodes/gateways');
+    const rows = (data.gateways || []).map(g => {
+      const status = g.approval_status === 'pending_approval' ? 'در انتظار تأیید'
+        : !g.enabled ? 'غیرفعال' : g.online ? 'آنلاین' : 'آفلاین';
+      const nodes = (g.nodes || []).map(n => `<span class="badge">${escapeHTML(n.name)}</span>`).join(' ');
+      const approve = g.approval_status === 'pending_approval'
+        ? `<button data-gw-action="approve" data-gw="${escapeHTML(g.id)}" class="px-2 py-1 bg-emerald-500 text-slate-950 rounded font-bold">تأیید</button>
+           <button data-gw-action="reject" data-gw="${escapeHTML(g.id)}" class="px-2 py-1 bg-rose-500 text-white rounded font-bold">رد</button>` : '';
+      return `<div class="flex flex-wrap items-center gap-2 border border-slate-800 rounded-lg p-3">
+        <strong class="text-white">${escapeHTML(g.name)}</strong><span>${status}</span>
+        <span dir="ltr">${escapeHTML(g.domain || g.server_ip || '')}</span>${nodes}
+        <span class="ms-auto flex gap-1">${approve}
+        <button data-gw-action="join-code" data-gw="${escapeHTML(g.id)}" class="px-2 py-1 bg-slate-700 text-white rounded">کد اتصال</button>
+        <button data-gw-action="rotate-credential" data-gw="${escapeHTML(g.id)}" class="px-2 py-1 bg-slate-700 text-white rounded">چرخش کلید</button>
+        <button data-gw-action="cache-flush" data-gw="${escapeHTML(g.id)}" class="px-2 py-1 bg-slate-700 text-white rounded">پاک‌کردن کش</button>
+        <button data-gw-action="${escapeHTML(g.enabled ? 'disable' : 'enable')}" data-gw="${escapeHTML(g.id)}" class="px-2 py-1 bg-slate-700 text-white rounded">${g.enabled ? 'غیرفعال' : 'فعال'}</button>
+        <button data-gw-delete="${escapeHTML(g.id)}" class="px-2 py-1 bg-rose-600 text-white rounded">حذف</button></span></div>`;
+    });
+    box.innerHTML = rows.length ? rows.join('') : 'هنوز سرور نودی نیست.';
+    box.querySelectorAll('[data-gw-action]').forEach(btn => btn.addEventListener('click', async () => {
+      try {
+        const out = await masterJSON(`/api/nodes/gateways/${btn.dataset.gw}/action`, {
+          method: 'POST', body: JSON.stringify({ action: btn.dataset.gwAction })
+        });
+        if (out.join_code) showJoinCode(out.join_code);
+        loadGateways();
+      } catch (e) { alert(e.message); }
+    }));
+    box.querySelectorAll('[data-gw-delete]').forEach(btn => btn.addEventListener('click', async () => {
+      if (!confirm('حذف سرور نود و کاربرانش؟')) return;
+      try { await masterJSON(`/api/nodes/gateways/${btn.dataset.gwDelete}`, { method: 'DELETE' }); loadGateways(); }
+      catch (e) { alert(e.message); }
+    }));
+  } catch (e) {
+    box.textContent = e.message;
+  }
+}
+
+function showJoinCode(code) {
+  const box = document.getElementById('gateway-join-code');
+  if (!box) return;
+  box.classList.remove('hidden');
+  box.textContent = 'کد اتصال (فقط همین یک بار، ۳۰ دقیقه): ' + code;
+}
+
+async function loadResellers() {
+  const box = document.getElementById('resellers-list');
+  if (!box || !authToken) return;
+  try {
+    const data = await masterJSON('/api/resellers');
+    const payg = data.payg || {};
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = v; };
+    setVal('payg-fixed', payg.fixed_hourly); setVal('payg-user', payg.user_hourly);
+    setVal('payg-min-charge', payg.min_charge); setVal('payg-min-balance', payg.panel_min_balance);
+    setVal('payg-node-mode', payg.panel_default_node_mode || 'own');
+    setVal('payg-sell-mode', payg.sell_mode || 'both');
+    const rows = (data.resellers || []).map(r => {
+      const w = r.wallet || {};
+      const status = !r.enabled ? 'غیرفعال' : r.service_active ? 'فعال' : 'تعلیق';
+      return `<div class="flex flex-wrap items-center gap-2 border border-slate-800 rounded-lg p-3">
+        <strong class="text-white" dir="ltr">${escapeHTML(r.username)}</strong>
+        <span>${escapeHTML(r.brand_name || r.name || '')}</span>
+        <span>${r.node_mode === 'master' ? 'نودهای مستر' : 'نود خودش'}</span>
+        <span>${escapeHTML(w.billing_mode || 'legacy')}</span>
+        <span>موجودی پنل: ${escapeHTML(w.balance_toman || '0')} تومان</span>
+        <span>کاربران: ${r.users || 0}</span><span>${status}</span>
+        <span class="ms-auto flex gap-1">
+        <button data-rs-credit="${escapeHTML(r.id)}" class="px-2 py-1 bg-emerald-500 text-slate-950 rounded font-bold">شارژ پنل</button>
+        <button data-rs-delete="${escapeHTML(r.id)}" class="px-2 py-1 bg-rose-600 text-white rounded">حذف</button></span></div>`;
+    });
+    box.innerHTML = rows.length ? rows.join('') : 'هنوز نماینده‌ای نیست.';
+    box.querySelectorAll('[data-rs-credit]').forEach(btn => btn.addEventListener('click', async () => {
+      const amount = Number(prompt('مبلغ شارژ پنل (تومان):', '10000'));
+      if (!amount || amount <= 0) return;
+      try {
+        await masterJSON(`/api/resellers/${btn.dataset.rsCredit}/wallet`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'credit', kind: 'admin', amount, order_id: 'classic-' + Date.now() })
+        });
+        loadResellers();
+      } catch (e) { alert(e.message); }
+    }));
+    box.querySelectorAll('[data-rs-delete]').forEach(btn => btn.addEventListener('click', async () => {
+      if (!confirm('حذف نماینده و کاربرانش؟')) return;
+      try { await masterJSON(`/api/resellers/${btn.dataset.rsDelete}`, { method: 'DELETE' }); loadResellers(); }
+      catch (e) { alert(e.message); }
+    }));
+  } catch (e) {
+    box.textContent = e.message;
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const gwForm = document.getElementById('gateway-create-form');
+  if (gwForm) gwForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      const out = await masterJSON('/api/nodes/gateways', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('gateway-name').value,
+          domain: document.getElementById('gateway-domain').value
+        })
+      });
+      if (out.join_code) showJoinCode(out.join_code);
+      gwForm.reset();
+      loadGateways();
+    } catch (e) { alert(e.message); }
+  });
+  const rsForm = document.getElementById('reseller-create-form');
+  if (rsForm) rsForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      await masterJSON('/api/resellers', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: document.getElementById('reseller-username').value,
+          password: document.getElementById('reseller-password').value,
+          brand_name: document.getElementById('reseller-brand').value,
+          node_mode: document.getElementById('reseller-node-mode').value,
+          billing_mode: document.getElementById('reseller-billing-mode').value,
+          enabled: true
+        })
+      });
+      rsForm.reset();
+      loadResellers();
+    } catch (e) { alert(e.message); }
+  });
+  const paygForm = document.getElementById('payg-settings-form');
+  if (paygForm) paygForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const num = (id) => Number(document.getElementById(id).value || 0);
+    try {
+      await masterJSON('/api/payg/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          fixed_hourly: num('payg-fixed'), user_hourly: num('payg-user'),
+          min_charge: num('payg-min-charge'), panel_min_balance: num('payg-min-balance'),
+          panel_default_node_mode: document.getElementById('payg-node-mode').value,
+          sell_mode: document.getElementById('payg-sell-mode').value
+        })
+      });
+      loadResellers();
+    } catch (e) { alert(e.message); }
+  });
+});

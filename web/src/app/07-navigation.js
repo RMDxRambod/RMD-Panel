@@ -8,6 +8,8 @@ const tabRoutes = {
   'stream': '/logs',
   'api': '/api',
   'rules': '/settings',
+  'servers': '/servers',
+  'resellers': '/resellers',
   'connect': '/guide'
 };
 
@@ -23,6 +25,8 @@ const routeTabs = {
   '/stream': 'stream',
   '/api': 'api',
   '/settings': 'rules',
+  '/servers': 'servers',
+  '/resellers': 'resellers',
   '/guide': 'connect',
   '/connect': 'connect'
 };
@@ -62,6 +66,12 @@ function switchTab(target, updateUrl = true) {
     }
     if (target === 'dashboard') {
       renderOverviewQueries();
+    }
+    if (target === 'servers') {
+      loadGateways();
+    }
+    if (target === 'resellers') {
+      loadResellers();
     }
   }
 
