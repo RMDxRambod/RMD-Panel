@@ -245,11 +245,7 @@ func (ws *WebServer) salesPublicOrigin() string {
 		return strings.TrimSuffix(u, salesBotWebhookPath)
 	}
 	if ip, ok := ws.ipCertHTTPSReady(); ok {
-		origin := "https://" + ip
-		if port := ws.settings.WebPort; port > 0 && port != 443 {
-			origin += ":" + strconv.Itoa(port)
-		}
-		return origin
+		return ipOrigin(ip, ws.settings.WebPort)
 	}
 	return ""
 }

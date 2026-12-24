@@ -352,6 +352,27 @@ func (ws *WebServer) BuildHandler() http.Handler {
 		// simply miss every match and are answered 404 like any other stranger.
 		p := cleanRequestPath(r.URL.Path)
 
+		// 0. ACME HTTP-01 challenge. Public by necessity and gated by
+		// the manager: it answers only a (Host, token) pair an
+		// in-flight issuance is proving. This route is what lets
+		// renewal work when the panel itself owns port 80 (IP mode,
+		// default node disabled): the temporary challenge listener
+		// cannot bind a port the panel already holds, so the panel
+		// must answer the validator itself or the shortlived IP
+		// certificate could never renew.
+		if strings.HasPrefix(p, "/.well-known/acme-challenge/") && ws.acmeManager != nil {
+			token := strings.TrimPrefix(p, "/.well-known/acme-challenge/")
+			if r.Method == http.MethodGet && token != "" && !strings.Contains(token, "/") {
+				if body, ok := ws.acmeManager.ChallengeResponse(r.Host, token); ok {
+					w.Header().Set("Content-Type", "application/octet-stream")
+					_, _ = w.Write([]byte(body))
+					return
+				}
+			}
+			http.NotFound(w, r)
+			return
+		}
+
 		// 1. Public root: the Matrix landing page (landing.go). Nothing about the
 		//    panel is linked from here.
 		if p == "/" {

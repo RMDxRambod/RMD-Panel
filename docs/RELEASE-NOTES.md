@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.40
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.40
+
+- **ممیزی و سخت‌سازی گواهی IP**: اگر پورت پنل خودش ۸۰ باشد و نود پیش‌فرض غیرفعال، تمدید گواهی IP دیگر گیر نمی‌کند؛ خود پنل چالش HTTP-01 را روی همان پورت جواب می‌دهد.
+- شکست تمدید وقتی گواهی فعلی هنوز معتبر است دیگر پشت وضعیت «معتبر» پنهان نمی‌شود: وضعیت «ناموفق» با علت فارسی، زمان تلاش بعدی و فعال‌ماندن HTTPS با گواهی فعلی در تنظیمات ← گواهی‌ها و `rmd status` دیده می‌شود و فاصلهٔ تلاش‌ها پلکانی است.
+- لینک وبهوک و مینی‌اپ روی IPv6 با براکت درست ساخته می‌شود.
+- سوییچ زندهٔ HTTP به HTTPS اگر در بستن دوبارهٔ پورت گیر کند، پنل را خواب نمی‌گذارد: تلاش دوباره و در بدترین حالت برگشت به HTTP تا ری‌استارت بعدی.
+- دستور نصب نود همان قبلی است و عوض نشده.
+
+v1.0.40: IP-certificate audit hardening. Renewal works when the panel itself owns port 80 with the default node disabled (the panel answers the HTTP-01 challenge on its own listener); a failed renewal while the current certificate is still valid is no longer masked as plain "valid" — status shows the failure, Persian cause, next retry and HTTPS still on, with backoff; IPv6 webhook/miniapp origins are bracketed correctly; the live HTTP->HTTPS swap retries the rebind and falls back to plain HTTP instead of leaving the panel down. The node install command is unchanged.
+
 # RMD PANEL v1.0.39
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

@@ -189,11 +189,7 @@ func (ws *WebServer) salesBotWebhookURL() (string, error) {
 	if ip, ok := ws.ipCertHTTPSReady(); ok {
 		switch ws.settings.WebPort {
 		case 443, 80, 88, 8443:
-			origin := "https://" + ip
-			if ws.settings.WebPort != 443 {
-				origin += ":" + strconv.Itoa(ws.settings.WebPort)
-			}
-			return origin + salesBotWebhookPath, nil
+			return ipOrigin(ip, ws.settings.WebPort) + salesBotWebhookPath, nil
 		}
 		return "", fmt.Errorf("telegram webhook port not allowed for IP panel")
 	}

@@ -150,6 +150,18 @@ func parseLeafCert(certPEM []byte) *x509.Certificate {
 	return leaf
 }
 
+// ipOrigin builds https://<IP>[:port] with IPv6 brackets where
+// they belong; a bare "https://" + ip is an invalid URL for IPv6.
+func ipOrigin(ip string, port int) string {
+	if port <= 0 || port == 443 {
+		if strings.Contains(ip, ":") {
+			return "https://[" + ip + "]"
+		}
+		return "https://" + ip
+	}
+	return "https://" + net.JoinHostPort(ip, fmt.Sprintf("%d", port))
+}
+
 // ipCertTelegramNote is the honest Telegram limitation for an
 // IP-addressed panel, shown in the UI and the installer.
 func (ws *WebServer) ipCertTelegramNote() string {
@@ -222,7 +234,15 @@ func (ws *WebServer) ipCertStatusView() ipCertStatus {
 	if ip, _ := ws.ipCertAddress(); ip != "" {
 		st.IP = ip
 		if _, _, notAfter, ok := ws.ipCertValidPair(ip); ok {
-			st.State = "valid"
+			// A still-valid pair does not erase a failed or
+			// in-flight renewal: the operator must see "renewal
+			// failed, current certificate still valid until X",
+			// not a green valid that hides the failure until
+			// expiry. Only a recorded success (or no record yet)
+			// reads as plain valid.
+			if st.State != "failed" && st.State != "pending" {
+				st.State = "valid"
+			}
 			st.HTTPS = ws.panelHTTPS()
 			st.NotAfter = notAfter.UTC().Format(time.RFC3339)
 		} else {
@@ -327,36 +347,55 @@ func (ws *WebServer) attemptIPCertIssuance(timeout time.Duration) bool {
 	if !ws.acmeRunning.CompareAndSwap(false, true) {
 		return false // another issuance is in flight; the loop retries
 	}
+	// The pair already on disk, if any: a renewal that fails must
+	// not read as success just because the old certificate is
+	// still valid. Success means a NEW pair landed (later expiry
+	// than the one we started with) or apply recorded it.
+	_, _, preNotAfter, preValid := ws.ipCertValidPair(ip)
 	st.State = "pending"
 	st.LastErrorFA = ""
+	if preValid {
+		st.HTTPS = ws.panelHTTPS()
+		st.NotAfter = preNotAfter.UTC().Format(time.RFC3339)
+	}
 	ws.saveIPCertStatus(st)
 	_, email := ws.tlsSettings.ACMEContact()
 	ws.runEmbeddedACMEWithTimeout(ip, email, ipCertPurpose, timeout)
 	// runEmbeddedACME applied the pair on success (applyIssuedPurpose).
 	if certPath, keyPath, notAfter, ok := ws.ipCertValidPair(ip); ok {
-		_ = certPath
-		_ = keyPath
 		st = ws.loadIPCertStatus()
 		if st.State == "valid" && st.NotAfter == notAfter.UTC().Format(time.RFC3339) {
 			return true
 		}
-		// Pair landed but apply did not record it (should not
-		// happen); record it now rather than claim failure.
-		ws.applyIPCertPair(ip, certPath, keyPath, notAfter)
-		return true
+		if !preValid || notAfter.After(preNotAfter) {
+			// Pair landed but apply did not record it (should not
+			// happen); record it now rather than claim failure.
+			ws.applyIPCertPair(ip, certPath, keyPath, notAfter)
+			return true
+		}
+		// Same pair as before the attempt: the renewal failed and
+		// the old certificate is merely still in date. Fall
+		// through to the failure record (HTTPS stays on with the
+		// old pair, backoff applies, the reason is shown).
 	}
 	st = ws.loadIPCertStatus()
 	st.Enabled = true
 	st.IP = ip
 	st.State = "failed"
-	st.HTTPS = ws.panelHTTPS()
+	if _, _, notAfter, ok := ws.ipCertValidPair(ip); ok {
+		st.HTTPS = ws.panelHTTPS()
+		st.NotAfter = notAfter.UTC().Format(time.RFC3339)
+	} else {
+		st.HTTPS = false
+		st.NotAfter = ""
+	}
 	st.Failures++
 	st.NextRetryAt = time.Now().Add(ipCertRetryBackoff(st.Failures)).UTC().Format(time.RFC3339)
 	if st.LastErrorFA == "" {
 		st.LastErrorFA = ipCertFailureFA(ws.acmeManager)
 	}
 	ws.saveIPCertStatus(st)
-	log.Printf("[TLS] IP certificate issuance for %s failed; panel stays on HTTP and will retry at %s", ip, st.NextRetryAt)
+	log.Printf("[TLS] IP certificate issuance for %s failed (https=%v); will retry at %s", ip, st.HTTPS, st.NextRetryAt)
 	return false
 }
 
@@ -534,9 +573,46 @@ func (ws *WebServer) swapPanelToHTTPS(certPath, keyPath string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	_ = old.Shutdown(ctx)
 	cancel()
-	ln, err := net.Listen("tcp", ws.panelAddr)
+	// Rebind with retries, and if HTTPS cannot bind, bring the
+	// panel back on plain HTTP: a valid certificate must never
+	// cost the operator the panel itself until a restart.
+	var ln net.Listener
+	for attempt := 0; attempt < 10; attempt++ {
+		ln, err = net.Listen("tcp", ws.panelAddr)
+		if err == nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 	if err != nil {
-		log.Printf("[TLS] IP certificate is valid but the panel listener could not rebind %s for HTTPS: %v — it will serve HTTPS after a restart", ws.panelAddr, err)
+		log.Printf("[TLS] IP certificate is valid but the panel listener could not rebind %s for HTTPS: %v — restoring plain HTTP; HTTPS applies after a restart", ws.panelAddr, err)
+		for attempt := 0; attempt < 10 && ln == nil; attempt++ {
+			ln, err = net.Listen("tcp", ws.panelAddr)
+			if err != nil {
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+		if ln == nil {
+			log.Printf("[Web] panel listener could not rebind %s at all: %v", ws.panelAddr, err)
+			return
+		}
+		srv := &http.Server{
+			Addr:              ws.panelAddr,
+			Handler:           ws.panelHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		if ws.panelCtx != nil {
+			baseCtx := ws.panelCtx
+			srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
+		}
+		ws.httpServer = srv
+		ws.panelScheme = "http"
+		go func() {
+			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+				log.Printf("[Web] Server error: %v", err)
+			}
+		}()
 		return
 	}
 	srv := &http.Server{

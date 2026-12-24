@@ -249,3 +249,62 @@ func TestIPCertFailurePersianReasons(t *testing.T) {
 		t.Errorf("generic failure reason lacks the port-80 fix: %q", got)
 	}
 }
+
+// 1.0.40 audit regressions.
+
+func TestIPCertRenewalFailureNotMaskedByValidPair(t *testing.T) {
+	ws, _, acmeDir, cleanup := ipCertPanel(t, "203.0.113.9")
+	defer cleanup()
+	writeIPCertPair(t, acmeDir, "203.0.113.9")
+	ws.tlsSettings.PanelHTTPS = true
+	ws.panelMu.Lock()
+	ws.panelScheme = "https"
+	ws.panelMu.Unlock()
+	// Dead ACME directory: the renewal attempt fails while the old
+	// pair is still in date. It must record failure + backoff, not
+	// claim success off the old certificate.
+	if ws.attemptIPCertIssuance(10 * time.Second) {
+		t.Fatal("attempt reported success although issuance failed")
+	}
+	st := ws.ipCertStatusView()
+	if st.State != "failed" || !st.HTTPS || st.NotAfter == "" || st.LastErrorFA == "" || st.NextRetryAt == "" {
+		t.Errorf("status = %+v, want failed renewal with https still on, expiry, Persian reason, next retry", st)
+	}
+	if st.Failures != 1 {
+		t.Errorf("failures = %d, want 1 (backoff must engage)", st.Failures)
+	}
+}
+
+func TestIPOriginIPv6Brackets(t *testing.T) {
+	cases := map[string]string{
+		ipOrigin("203.0.113.9", 443):  "https://203.0.113.9",
+		ipOrigin("203.0.113.9", 8443): "https://203.0.113.9:8443",
+		ipOrigin("2001:db8::1", 443):  "https://[2001:db8::1]",
+		ipOrigin("2001:db8::1", 8443): "https://[2001:db8::1]:8443",
+	}
+	for got, want := range cases {
+		if got != want {
+			t.Errorf("ipOrigin = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestPanelHandlerAnswersACMEChallengeRoute(t *testing.T) {
+	ws, port, _, cleanup := ipCertPanel(t, "203.0.113.9")
+	defer cleanup()
+	if err := ws.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	// Unknown token: plain 404 from the challenge route, never the
+	// landing page or a redirect — the validator path exists on
+	// the panel listener itself (panel port 80 renewal topology).
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/.well-known/acme-challenge/nope", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("challenge route returned %d, want 404 for unknown token", resp.StatusCode)
+	}
+}
