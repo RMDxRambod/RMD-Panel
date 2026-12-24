@@ -246,6 +246,19 @@ func (ws *WebServer) registerPublicAPI(mux *http.ServeMux) {
 		}
 		mux.HandleFunc(prefix+"/openapi.json", ws.handlePublicOpenAPI)
 	}
+	// Unknown /api/v1|v2 routes: plain 404 by default (historical),
+	// standard error envelope on opt-in (1.0.37), so the envelope
+	// really covers every API path. Registered here, not in the
+	// legacy router, whose route table the docs spec mirrors.
+	for _, prefix := range []string{"/api/v1/", "/api/v2/"} {
+		mux.HandleFunc(prefix, func(w http.ResponseWriter, r *http.Request) {
+			if publicapi.EnvelopeWanted(r) {
+				pubErr(w, http.StatusNotFound, "not_found", "unknown API route")
+				return
+			}
+			http.NotFound(w, r)
+		})
+	}
 	mux.HandleFunc("/api/v2/docs", ws.handlePublicDocs)
 	// Dashboard twins for the React API page (admin session).
 	for _, res := range []string{"api-keys", "webhooks"} {

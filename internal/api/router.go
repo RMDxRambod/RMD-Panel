@@ -244,7 +244,6 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/docs", a.DeprecateV1(a.BindGate(a.handleDocs)))
 	mux.HandleFunc("/api/server/restart", a.DeprecateV1(a.SecurityMiddleware(a.handleRestart)))
 	mux.HandleFunc("/api/v1/stats", a.DeprecateV1(a.SecurityMiddleware(a.handleStats)))
-	mux.HandleFunc("/api/v1/", a.handleUnknownAPI)
 	mux.HandleFunc("/api/v1/stream/ws", a.DeprecateV1(a.SecurityMiddleware(a.handleStreamWS)))
 
 	// v2: the successor contract (RFC 9457 errors, cursor pagination,
@@ -1067,18 +1066,6 @@ func apiRoleAllowed(role, method, path string) bool {
 		return false
 	}
 	return false
-}
-
-// handleUnknownAPI answers unknown /api/v1|v2 routes: plain 404 by
-// default (historical), standard error envelope on opt-in (1.0.37),
-// so the envelope really covers every API path.
-func (a *API) handleUnknownAPI(w http.ResponseWriter, r *http.Request) {
-	if publicapi.EnvelopeWanted(r) {
-		writeAPIError(w, r, http.StatusNotFound, "not_found",
-			"unknown API route")
-		return
-	}
-	http.NotFound(w, r)
 }
 
 // --- scoped keys, rate limit, opt-in envelope (1.0.36) ---------------------
