@@ -190,7 +190,13 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	// design rests on (Mantis C-03) — a leaked link alone would again be enough
 	// to move the binding. The note is the operator's private comment about the
 	// customer, never shown on the portal either.
-	view.RegisterSecret = ""
+	// The ONE exception is the authenticated owner session fetching
+	// delivery links for its own client (the panel copy-card): that
+	// card must carry the secret next to the link, and the session
+	// already proves the seller. A public caller never sees it.
+	if !ownerFetch {
+		view.RegisterSecret = ""
+	}
 	view.Note = ""
 
 	// Per-client delivery links on the OWNER's domain: a
@@ -231,8 +237,11 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		"quota_exceeded":     view.QuotaExceeded,
 
 		"subscription_link": subscriptionLink,
-		"register_link":     registerLink,
-		"doh_url":           dohURL,
+		// Empty for public callers; the owner session's copy-card
+		// reads the secret from here (same value as client.register_secret).
+		"register_secret": view.RegisterSecret,
+		"register_link":   registerLink,
+		"doh_url":         dohURL,
 	})
 }
 
@@ -367,6 +376,21 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// An empty secret is the caller's own input, answered before any
+	// token lookup so it reveals nothing about the token — and with
+	// the exact instruction, never the ambiguous generic failure
+	// ("check the secret and address") that dead-ended buyers who
+	// were never handed a secret.
+	if strings.TrimSpace(req.Secret) == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":  "رمز ثبت را وارد کنید؛ رمز روی کارت تحویل اشتراک کنار لینک است و اگر آن را ندارید از فروشنده بگیرید. / Enter your registration secret; it is on the delivery card next to the link. If you do not have it, ask your seller for it.",
+			"reason": "secret_empty",
+		})
+		return
+	}
+
 	bindIP := req.IP
 	if strings.TrimSpace(bindIP) == "" {
 		bindIP = clientIP
@@ -377,6 +401,10 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		if errors.Is(err, database.ErrClientNotFound) {
 			// Unknown token or wrong secret: the one auth failure.
 			ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRegister)
+		} else if errors.Is(err, service.ErrRegisterSecretNotIssued) {
+			// Not a guess and not a success: the secret has just been
+			// issued for the seller to hand over. Neither spend nor
+			// clear the failure budget.
 		} else {
 			// Every other refusal happens after the secret checked
 			// out, so it proves the credential and clears the bucket.
@@ -396,6 +424,9 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 			// Token unknown OR secret wrong — one answer for both (C-03).
 			status, reason = http.StatusUnauthorized, "secret"
 			msg = "Invalid subscription token or registration secret"
+		case errors.Is(err, service.ErrRegisterSecretNotIssued):
+			status, reason = http.StatusConflict, "secret_not_issued"
+			msg = "برای اشتراک شما رمز ثبت صادر نشده بود و همین حالا صادر شد؛ آن را از فروشنده بگیرید و دوباره تلاش کنید. آی‌پی هنوز ثبت نشده است. / No registration secret had been issued for your subscription; one has just been issued. Ask your seller for it and try again. Your IP is not registered yet."
 		case errors.Is(err, database.ErrClientSuspended):
 			status, reason = http.StatusForbidden, "suspended"
 			msg = "This subscription has been suspended. Contact your provider."
@@ -604,10 +635,11 @@ type portalData struct {
 	DoHPort int
 	DoTPort int
 	// ThemeCSS is the operator's custom stylesheet, already sanitised and
-	// wrapped in its own <style> element (or empty). template.CSS marks it as
-	// raw text for html/template — the sanitiser above it is the primary
-	// defence; this just stops double-escaping.
-	ThemeCSS template.CSS
+	// wrapped in its own <style> element (or empty). template.HTML, not
+	// template.CSS: a CSS value outside a <style> element renders as
+	// visible escaped text ("style> :root{...} </style>" printed at the
+	// top of the subscription page). The sanitiser is the defence.
+	ThemeCSS template.HTML
 	// ServerHost is what DoT and DoH have to be addressed by: the configured
 	// domain when there is one, falling back to ServerDNS when there is not.
 	//
@@ -717,11 +749,11 @@ func renderPortal(w http.ResponseWriter, code int, tpl *template.Template, data 
 // built-in stylesheet. An empty stylesheet produces an empty string, so a
 // deployment with no branding emits no element at all. Callers pass CSS that
 // has already been through SanitizeThemeCSS; the wrapper adds no trust.
-func wrapThemeCSS(css string) template.CSS {
+func wrapThemeCSS(css string) template.HTML {
 	if strings.TrimSpace(css) == "" {
 		return ""
 	}
-	return template.CSS("<style>\n" + css + "\n</style>")
+	return template.HTML("<style>\n" + css + "\n</style>")
 }
 
 // portalClientActive / portalIPBound drive the two status pills
@@ -1593,7 +1625,10 @@ const portalPageHTML = `<!DOCTYPE html>
          data-msg-reason-suspended="{{.T.MsgRegisterSuspended}}"
          data-msg-reason-expired="{{.T.MsgRegisterExpired}}"
          data-msg-reason-quota="{{.T.MsgRegisterQuota}}"
-         data-msg-reason-conflict="{{.T.MsgRegisterConflict}}"></div>
+         data-msg-reason-conflict="{{.T.MsgRegisterConflict}}"
+         data-msg-secret-empty="{{.T.MsgSecretEmpty}}"
+         data-msg-reason-secret-empty="{{.T.MsgSecretEmpty}}"
+         data-msg-reason-secret-not-issued="{{.T.MsgSecretNotIssued}}"></div>
 
     <div class="footer">
       {{.Title}}

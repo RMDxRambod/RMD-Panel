@@ -251,7 +251,9 @@ class Round3Test(unittest.TestCase):
             (card_order["id"],))[0]["status"], "pending")
         self.assertTrue(any("روش پرداخت" in t and "رسید" in t
                             for t in self.sent_texts()))
-        # Wallet notify carries no approve button.
+        # Wallet card notify carries approve+reject like every
+        # pending card receipt (customer bug: admin could see
+        # the receipt but not approve the charge).
         conn = self.conn()
         wallet = dns_sales.create_wallet_order(
             conn, "main", 50000, 333, "buyer",
@@ -265,7 +267,7 @@ class Round3Test(unittest.TestCase):
             conn, settings, "123:main-token", wallet)
         markups = [json.dumps(p.get("reply_markup") or {})
                    for _m, p in self.transport.calls]
-        self.assertFalse(any("ds:adm:ok" in m for m in markups))
+        self.assertTrue(any("ds:adm:ok" in m for m in markups))
         conn.close()
 
     # 7) bootstrap blocked/rules + duplicate initData -----------------

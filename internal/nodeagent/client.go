@@ -21,6 +21,8 @@ import (
 //
 //	POST /api/node/join       one-time join code -> node_id + credential
 //	POST /api/node/heartbeat  Bearer credential -> desired state + config
+//	POST /api/node/rotate-credential[/commit|/abort]
+//	                           reinstall --new-token (see below)
 //
 // Both go to the panel address from the instance config (panel_url, or
 // the RMD_PANEL_URL environment variable) — the open-source binary
@@ -686,4 +688,116 @@ func (c *centralClient) Heartbeat(ctx context.Context, cred *Credential, req Hea
 		return nil, failClosedHeartbeat(code, &resp)
 	}
 	return &resp, nil
+}
+
+// --- reinstall --new-token: credential rotation ---------------------------
+//
+// Prepare mints a fresh credential for the SAME gateway (the old one
+// stays valid as "previous" until commit), commit presents the new
+// credential and kills the old one, abort before commit restores the
+// old one as final. Identity, users, usage, quota and remaining time
+// are panel-side state keyed by the gateway, so none of them move.
+// The raw credential travels only in these HTTPS responses and the
+// 0600 credential file; it is never logged or printed.
+
+type RotateCredentialRequest struct {
+	InstanceID string `json:"instance_id"`
+	NodeID     string `json:"node_id,omitempty"`
+	GatewayID  string `json:"gateway_id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Version    string `json:"version,omitempty"`
+}
+
+type RotateCredentialResponse struct {
+	Status         string `json:"status"`
+	Error          string `json:"error,omitempty"`
+	Code           string `json:"code,omitempty"`
+	NodeID         string `json:"node_id,omitempty"`
+	GatewayID      string `json:"gateway_id,omitempty"`
+	Name           string `json:"name,omitempty"`
+	ApprovalStatus string `json:"approval_status,omitempty"`
+	Credential     string `json:"credential,omitempty"`
+	PublicIP       string `json:"public_ip,omitempty"`
+	Domain         string `json:"domain,omitempty"`
+	ServerTime     int64  `json:"server_time,omitempty"`
+}
+
+// RotateRefusal is a panel answer the caller must branch on (for
+// example abort-after-commit), distinct from a transport failure
+// where the panel state is simply unknown.
+type RotateRefusal struct {
+	HTTPCode int
+	Code     string
+}
+
+func (e *RotateRefusal) Error() string {
+	return fmt.Sprintf("panel refused credential rotation (HTTP %d, %s)", e.HTTPCode, e.Code)
+}
+
+func (c *centralClient) rotateCredential(ctx context.Context, path, bearer string, req RotateCredentialRequest) (*RotateCredentialResponse, error) {
+	var resp RotateCredentialResponse
+	code, err := c.post(ctx, path, bearer, req, &resp)
+	if err != nil {
+		if code != 0 {
+			// An HTTP answer with an unreadable body (an older
+			// panel without this endpoint answers 404 HTML):
+			// a refusal, not a transport failure — retrying
+			// the same call cannot succeed.
+			return nil, &RotateRefusal{HTTPCode: code, Code: "unreadable_response"}
+		}
+		return nil, err
+	}
+	if code != http.StatusOK {
+		refusalCode := resp.Code
+		if refusalCode == "" {
+			refusalCode = resp.Error
+		}
+		if refusalCode == "" {
+			refusalCode = resp.Status
+		}
+		return nil, &RotateRefusal{HTTPCode: code, Code: refusalCode}
+	}
+	if resp.NodeID == "" {
+		resp.NodeID = resp.GatewayID
+	}
+	return &resp, nil
+}
+
+// RotateCredentialPrepare asks the panel for a fresh credential.
+// Idempotent panel-side: a retry returns the same pending credential.
+func (c *centralClient) RotateCredentialPrepare(ctx context.Context, cred *Credential, req RotateCredentialRequest) (*RotateCredentialResponse, error) {
+	resp, err := c.rotateCredential(ctx, "/api/node/rotate-credential", cred.Credential, req)
+	if err != nil {
+		return nil, err
+	}
+	if normalizedStatus(resp.Status) != "rotation_pending" || strings.TrimSpace(resp.Credential) == "" {
+		return nil, &RotateRefusal{HTTPCode: http.StatusOK, Code: "unexpected_response"}
+	}
+	return resp, nil
+}
+
+// RotateCredentialCommit presents the NEW credential; afterwards the
+// old credential is invalid panel-side.
+func (c *centralClient) RotateCredentialCommit(ctx context.Context, newCredential string, req RotateCredentialRequest) (*RotateCredentialResponse, error) {
+	resp, err := c.rotateCredential(ctx, "/api/node/rotate-credential/commit", newCredential, req)
+	if err != nil {
+		return nil, err
+	}
+	if normalizedStatus(resp.Status) != "rotated" {
+		return nil, &RotateRefusal{HTTPCode: http.StatusOK, Code: "unexpected_response"}
+	}
+	return resp, nil
+}
+
+// RotateCredentialAbort rolls a prepared (uncommitted) rotation back
+// panel-side so the old credential is final again.
+func (c *centralClient) RotateCredentialAbort(ctx context.Context, bearer string, req RotateCredentialRequest) (*RotateCredentialResponse, error) {
+	resp, err := c.rotateCredential(ctx, "/api/node/rotate-credential/abort", bearer, req)
+	if err != nil {
+		return nil, err
+	}
+	if normalizedStatus(resp.Status) != "rotation_aborted" {
+		return nil, &RotateRefusal{HTTPCode: http.StatusOK, Code: "unexpected_response"}
+	}
+	return resp, nil
 }

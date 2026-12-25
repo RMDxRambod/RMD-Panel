@@ -28,6 +28,15 @@ var ErrInvalidIP = errors.New("invalid IP address")
 // portal API answers it with 409 and never deactivates either account (C-04).
 var ErrDuplicateIPConflict = database.ErrDuplicateIPConflict
 
+// ErrRegisterSecretNotIssued: the account had NO registration secret
+// stored (legacy record, old backup restore, import) when its owner
+// tried to register an IP. RegisterIP issues one on the spot before
+// returning this, so the seller can read it from the panel / bot
+// card and hand it over; the portal answers with that exact
+// instruction instead of the generic "wrong secret" dead end the
+// buyer could never escape (they were never given a secret).
+var ErrRegisterSecretNotIssued = errors.New("registration secret was not issued for this subscription")
+
 // ClientEventHook, when set by the web layer, receives client
 // lifecycle events ("client.created" / "client.renewed" /
 // "client.deleted") for outbound webhooks. It must be fast and
@@ -238,32 +247,61 @@ func NewClientService(db *database.DB, allowAll bool) *ClientService {
 // secret, persisting the backfill. A record that already carries a secret is left
 // exactly as it is, the same way ensureAdminPath never regenerates a chosen path.
 // A failed write is skipped, not fatal: the record stays secretless and the next
-// start retries, rather than the daemon refusing to boot over one bad record.
+// start (or Reload, or the owner's first portal attempt) retries, rather than the
+// daemon refusing to boot over one bad record. Idempotent: a second pass issues
+// nothing and never rotates a secret a buyer may already hold.
 func (s *ClientService) ensureRegisterSecrets() {
+	if s == nil || s.db == nil {
+		return
+	}
 	clients, err := s.db.ListClients()
 	if err != nil {
 		return
 	}
 	backfilled := 0
 	for i := range clients {
-		c := &clients[i]
-		if c.RegisterSecret != "" {
+		if clients[i].RegisterSecret != "" {
 			continue
 		}
-		c.RegisterSecret = GenerateRegisterSecret()
-		if err := s.db.SaveClient(*c); err != nil {
-			continue
+		if _, err := s.EnsureRegisterSecret(clients[i].ID); err == nil {
+			backfilled++
 		}
-		s.mu.Lock()
-		if cur, ok := s.idMap[c.ID]; ok {
-			cur.RegisterSecret = c.RegisterSecret
-		}
-		s.mu.Unlock()
-		backfilled++
 	}
 	if backfilled > 0 {
 		log.Printf("[Main] Issued register secrets for %d existing subscriber account(s)", backfilled)
 	}
+}
+
+// EnsureRegisterSecret returns the account's registration secret,
+// issuing and persisting one first when the stored record has none
+// (legacy account, backup restore, import). The issue runs inside
+// MutateClient's transaction against the fresh record, so a
+// concurrent regeneration is never overwritten and two callers
+// racing to issue converge on the one stored value. An account
+// that already has a secret keeps it byte-for-byte.
+func (s *ClientService) EnsureRegisterSecret(id string) (string, error) {
+	if s == nil || s.db == nil || id == "" {
+		return "", database.ErrClientNotFound
+	}
+	issued := false
+	client, err := s.db.MutateClient(id, func(c *database.Client) error {
+		if c.RegisterSecret == "" {
+			c.RegisterSecret = GenerateRegisterSecret()
+			issued = true
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if issued {
+		s.mu.Lock()
+		if cur, ok := s.idMap[id]; ok {
+			cur.RegisterSecret = client.RegisterSecret
+		}
+		s.mu.Unlock()
+	}
+	return client.RegisterSecret, nil
 }
 
 // GenerateRegisterSecret returns the out-of-band half of the IP-registration
@@ -863,8 +901,15 @@ func (s *ClientService) EnsureProfilePlans(allowed []string) int {
 	return fixed
 }
 
-// Reload rebuilds the in-memory indexes from the database (transfer import).
-func (s *ClientService) Reload() { s.reloadCache() }
+// Reload rebuilds the in-memory indexes from the database (transfer import,
+// backup restore). It also backfills registration secrets: a restore of an
+// old archive used to bring secretless accounts back into a RUNNING panel
+// whose startup backfill had already passed, so those buyers hit the portal
+// secret prompt with no secret ever issued until the next restart.
+func (s *ClientService) Reload() {
+	s.reloadCache()
+	s.ensureRegisterSecrets()
+}
 
 // ProvisionClient creates a subscriber account from a full plan in a single write.
 // validateNodeID checks an explicit node assignment exists. Empty
@@ -1372,10 +1417,26 @@ func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Clien
 		return nil, false, database.ErrClientNotFound
 	}
 
+	// No secret was ever issued for this account (legacy record, old
+	// backup, import): issue one NOW so the seller can read it from
+	// the panel/bot card, and say exactly that. The old behaviour
+	// answered the generic wrong-secret failure forever — the buyer
+	// was asked for a secret nobody had given them and no retry
+	// could ever pass. No address is bound here (no false success);
+	// the retry with the handed-over secret binds normally. This
+	// reveals nothing to a prober: it needs the valid portal token,
+	// whose page already renders for its holder.
+	if cached.RegisterSecret == "" {
+		if _, err := s.EnsureRegisterSecret(cached.ID); err != nil {
+			return nil, false, err
+		}
+		return nil, false, ErrRegisterSecretNotIssued
+	}
+
 	// Constant-time secret check, deliberately ahead of the IP normalization:
 	// an attacker probing secrets must not get normalization feedback (a 400
 	// vs 404 distinction) that tells them their token is live.
-	if subtle.ConstantTimeCompare([]byte(cached.RegisterSecret), []byte(strings.TrimSpace(secret))) != 1 || cached.RegisterSecret == "" {
+	if subtle.ConstantTimeCompare([]byte(cached.RegisterSecret), []byte(strings.TrimSpace(secret))) != 1 {
 		return nil, false, database.ErrClientNotFound
 	}
 
@@ -1446,14 +1507,11 @@ func (s *ClientService) RegenerateRegisterSecret(id string) (string, error) {
 }
 
 // RegisterSecretFor returns the current registration secret of one account,
-// for the two places that may show it: the operator's panel and the
-// subscriber's own portal page.
+// for the places that may show it: the operator's/reseller's panel and the
+// buyer's own delivery card. A secretless legacy record gets one issued
+// here, so a card rendered from it never shows an empty secret.
 func (s *ClientService) RegisterSecretFor(id string) (string, error) {
-	client, err := s.db.GetClient(id)
-	if err != nil {
-		return "", err
-	}
-	return client.RegisterSecret, nil
+	return s.EnsureRegisterSecret(id)
 }
 
 // LookupByToken resolves a subscription token without writing anything.

@@ -1000,8 +1000,9 @@ func (rt *salesBotRuntime) miniAppServers() map[string]any {
 	return map[string]any{"any_online": anyOnline}
 }
 
-// miniAppState is everything the page renders. No secrets, no other
-// buyers' data, subscription links only for the owner's own subs.
+// miniAppState is everything the page renders. No other buyers'
+// data; subscription link + registration secret only for the
+// owner's own subs.
 func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 	topupLo, topupHi := rt.topupLimits()
 	lang := u.Lang
@@ -1057,6 +1058,13 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		}
 		if link := rt.ws.subscriptionLinkForClient(client); link != "" {
 			entry["link"] = link
+		}
+		// The owner's own registration secret, next to their link:
+		// the portal asks for it and the mini app is where a buyer
+		// who lost the delivery card looks. Own subs only (this loop
+		// is ownSubscriptions), never another buyer's.
+		if secret := rt.deliveryRegisterSecret(client); secret != "" {
+			entry["register_secret"] = secret
 		}
 		subs = append(subs, entry)
 	}

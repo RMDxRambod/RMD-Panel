@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -392,6 +393,78 @@ func (ws *WebServer) handleSalesPanelExport(w http.ResponseWriter, r *http.Reque
 	cw.Flush()
 }
 
+// handleSalesPanelReceipt streams one order's receipt photo/document
+// to the authenticated web panel. The order must belong to this
+// panel's sales scope (the state loaded here is scope-keyed), the
+// bot token never leaves the server, and Telegram/file errors come
+// back as a clear Persian message instead of a broken image.
+func (ws *WebServer) handleSalesPanelReceipt(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	orderID := strings.TrimSpace(r.URL.Query().Get("order"))
+	ws.salesBotMu.Lock()
+	st := ws.loadSalesBotState()
+	bot := ws.loadSalesBot()
+	ws.salesBotMu.Unlock()
+	order, ok := st.Orders[orderID]
+	if !ok || order == nil || order.ReceiptFileID == "" {
+		httpx.WriteJSONError(w, http.StatusNotFound,
+			"برای این سفارش عکس رسیدی ثبت نشده است.")
+		return
+	}
+	if strings.TrimSpace(bot.Token) == "" {
+		httpx.WriteJSONError(w, http.StatusBadGateway,
+			"توکن ربات تنظیم نشده است؛ عکس رسید قابل دریافت نیست.")
+		return
+	}
+	var file struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := ws.telegramCall(r.Context(), bot.Token, "getFile",
+		map[string]any{"file_id": order.ReceiptFileID}, &file); err != nil || file.FilePath == "" {
+		httpx.WriteJSONError(w, http.StatusBadGateway,
+			"عکس رسید از تلگرام دریافت نشد؛ چند لحظه صبر کنید و دوباره تلاش کنید. رسید در صف سفارش‌ها هست و از دکمه «مشاهده رسید» در ربات هم دیده می‌شود.")
+		return
+	}
+	base := ws.telegramAPIBase
+	if base == "" {
+		base = "https://api.telegram.org"
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		strings.TrimRight(base, "/")+"/file/bot"+bot.Token+"/"+file.FilePath, nil)
+	if err != nil {
+		httpx.WriteJSONError(w, http.StatusBadGateway, "عکس رسید قابل دریافت نیست.")
+		return
+	}
+	client := ws.telegramHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		httpx.WriteJSONError(w, http.StatusBadGateway,
+			"عکس رسید از تلگرام دریافت نشد؛ چند لحظه صبر کنید و دوباره تلاش کنید.")
+		return
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	if err != nil || len(raw) == 0 {
+		httpx.WriteJSONError(w, http.StatusBadGateway, "عکس رسید قابل خواندن نیست.")
+		return
+	}
+	w.Header().Set("Content-Type", http.DetectContentType(raw))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(raw)
+}
+
 // csvSafe neutralises spreadsheet formula injection.
 func csvSafe(v string) string {
 	if v == "" {
@@ -482,6 +555,31 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		if err := validateShopImages(in); err != nil {
 			return nil, err
+		}
+		// Join channels are validated and canonicalised at save
+		// time, not discovered by a locked-out buyer: a new or
+		// changed channel must resolve and the bot must be its
+		// admin, otherwise the save is refused with the reason.
+		// Unchanged channels are not re-tested, so an unrelated
+		// shop edit is never blocked by a Telegram outage.
+		existingJoin := map[string]bool{}
+		for _, ch := range shop.JoinChannels {
+			if canonical, err := normalizeJoinChat(ch.Chat); err == nil {
+				existingJoin[strings.ToLower(canonical)] = true
+			}
+		}
+		for i := range in.JoinChannels {
+			canonical, err := normalizeJoinChat(in.JoinChannels[i].Chat)
+			if err != nil {
+				return nil, fmt.Errorf("کانال اجباری «%s» معتبر نیست: %s — شناسه عددی کانال (مثل -1001234567890) یا یوزرنیم (@name) وارد کنید و ربات را ادمین کانال کنید.", in.JoinChannels[i].Chat, err.Error())
+			}
+			in.JoinChannels[i].Chat = canonical
+			if existingJoin[strings.ToLower(canonical)] {
+				continue
+			}
+			if ok, detail := rt.testJoinChannel(in.JoinChannels[i]); !ok {
+				return nil, fmt.Errorf("کانال اجباری «%s» ذخیره نشد: %s", canonical, detail)
+			}
 		}
 		st.Shop = in
 		if err := save(); err != nil {

@@ -32,7 +32,17 @@
 # IPهای ثبت‌شده. کد اتصال تازه لازم نیست، join یا ثبت تازه‌ای ساخته
 # نمی‌شود و تأیید دوباره در پنل لازم نیست؛ پس زمان باقی‌مانده و حجم و
 # مصرف خریدار (که سمت پنل‌اند) دست نمی‌خورد و دورهٔ تازه‌ای شروع
-# نمی‌شود. بدون --name نمونهٔ نصب‌شده خودکار پیدا می‌شود و اگر چند
+# نمی‌شود. دو حالت توکن دارد: پیش‌فرض
+# همان توکن/credential قبلی نگه داشته می‌شود (بدون کد و تأیید تازه) و
+# با --new-token صریح، برای هر اتصال تأییدشدهٔ نمونه از پنل خودش توکن
+# تازه صادر می‌شود، توکن قبلی باطل می‌شود و نود با همان هویت
+# (instance_id و اسم و اتصال‌ها) و همان کاربران/IPها/مصرف/حجم/انقضا و
+# زمان باقی‌مانده به همان پنل وصل می‌شود؛ تأیید دوباره لازم نیست و
+# دورهٔ تازه‌ای شروع نمی‌شود. صدور توکن جدید فقط بعد از سالم بالا
+# آمدن نصب مجدد و با سرویس متوقف انجام می‌شود؛ اگر صدور وسط کار شکست
+# بخورد، توکن قبلی و نود قبلی کامل برمی‌گردند (rollback) و کاربر قفل
+# نمی‌شود. توکن خام هیچ‌جا چاپ نمی‌شود. بدون --name نمونهٔ نصب‌شده
+# خودکار پیدا می‌شود و اگر چند
 # نمونه هست انتخاب روشن داده می‌شود. قبل از تغییر از باینری/یونیت/
 # کانفیگ/داده بکاپ گرفته می‌شود و اگر نود تازه بالا نیامد یا سلامت
 # هویتی/هویت حفظ‌شده تأیید نشد، وضعیت قبلی خودکار برمی‌گردد.
@@ -160,6 +170,16 @@ REINSTALL=0
 REINSTALL_EXPECTED_INSTANCE_ID=""
 REINSTALL_EXPECTED_PANELS=""
 REINSTALL_DATA_SNAPSHOT_DIR=""
+# --new-token فقط در reinstall: پیش‌فرض همان توکن قبلی می‌ماند؛ با این
+# فلگ صریح برای هر اتصال تأییدشدهٔ نمونه از پنل خودش توکن تازه صادر و
+# توکن قبلی باطل می‌شود (همان هویت و زمان باقی‌مانده). ROTATION_DONE
+# یعنی توکن جدید سمت پنل نهایی شده و برگرداندن اسنپ‌شات داده (توکن
+# قبلی) دیگر مجاز نیست، وگرنه نود قفل می‌شود.
+NEW_TOKEN=0
+ROTATION_DONE=0
+ROTATION_UNVERIFIED=0
+REINSTALL_ROTATION_STARTED=0
+REINSTALL_KEEP_DATA_ON_ROLLBACK=0
 HEALTH_STABLE="${RMD_NODE_HEALTH_STABLE:-5}"
 case "${HEALTH_STABLE}" in *[!0-9]*|"") HEALTH_STABLE=5 ;; esac
 
@@ -183,7 +203,9 @@ die_conflict() {
             printf '%s\n' "پنل روی همین سرور است: اگر کاربرها داخل همان پنل‌اند نود جدا لازم نیست و DNS کاربر همین IP سرور است. اگر نود برای پنل هاست می‌خواهید، اول بزنید: sudo bash install-rmd-panel.sh --with-node و بعد دوباره نصب نود را روی همین IP بزنید." >&2 ;;
     esac
     if [ "${REINSTALL:-0}" = "1" ]; then
-        printf '%s\n' "نصب مجدد انجام نشد و هویت و اتصال و زمان باقی‌ماندهٔ نود دست نخورد. سرویس اشغال‌کننده را خودتان جابه‌جا یا متوقف کنید و دوباره بزنید: sudo bash install-rmd-node.sh reinstall — اگر فقط پورت‌های اضافه (853/8443/5222/5223/2099/8393) اشغال‌اند، با --disable-extra-ports نصب مجدد کنید تا فقط 53/80/443 گرفته شود." >&2
+        local _token_flag=""
+        [ "${NEW_TOKEN:-0}" = "1" ] && _token_flag=" --new-token"
+        printf '%s\n' "نصب مجدد انجام نشد و هویت و اتصال و زمان باقی‌ماندهٔ نود دست نخورد و هیچ توکنی صادر یا باطل نشد. سرویس اشغال‌کننده را خودتان جابه‌جا یا متوقف کنید و دوباره بزنید: sudo bash install-rmd-node.sh reinstall --yes${_token_flag} — اگر فقط پورت‌های اضافه (853/8443/5222/5223/2099/8393) اشغال‌اند، با --disable-extra-ports نصب مجدد کنید تا فقط 53/80/443 گرفته شود." >&2
     else
         printf '%s\n' "کد یک‌بارمصرف مصرف نشد. راه‌حل: برای نود مستقل یک IP آزاد دیگر با --ip بدهید، یا روی همین IP نود تازه را با install و اسم و آدرس پنل و کد همان مشتری به‌عنوان اتصال جدا به gateway موجود اضافه کنید، یا سرویس اشغال‌کننده را خودتان جابه‌جا کنید." >&2
     fi
@@ -272,13 +294,19 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
 جایش است): باینری و سرویس و فایل‌ها از نو و سالم نصب می‌شوند، ولی
 هویت نود، اتصال به همان پنل(ها)، کاربران، مصرف و زمان باقی‌مانده دست
 نمی‌خورد؛ کد اتصال تازه لازم نیست، ثبت یا تأیید تازه‌ای در پنل ساخته
-نمی‌شود و دورهٔ تازه‌ای شروع نمی‌شود. دستور آماده برای خریدار:
-  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall
+نمی‌شود و دورهٔ تازه‌ای شروع نمی‌شود. دو حالت توکن:
+  پیش‌فرض (همان توکن قبلی، بدون کد و تأیید تازه):
+  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes
+  با توکن جدید (توکن قبلی باطل می‌شود، همان هویت و زمان باقی‌مانده،
+  تأیید دوباره لازم نیست):
+  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes --new-token
   sudo bash install-rmd-node.sh reinstall
 بدون --name نمونهٔ نصب‌شده خودکار پیدا می‌شود؛ اگر چند نمونه روی سرور
 هست، لیست و انتخاب روشن داده می‌شود و همهٔ اتصال‌های نمونهٔ انتخاب‌شده
-حفظ می‌شوند. قبل از تغییر بکاپ گرفته می‌شود و اگر نود تازه بالا نیامد،
-وضعیت قبلی خودکار برمی‌گردد.
+حفظ می‌شوند (در حالت توکن جدید، توکن همهٔ اتصال‌های تأییدشدهٔ نمونه
+عوض می‌شود؛ اتصال وصل‌نشده/منتظر تأیید دست نمی‌خورد). قبل از تغییر
+بکاپ گرفته می‌شود و اگر نود تازه بالا نیامد یا صدور توکن جدید شکست
+خورد، توکن قبلی و وضعیت قبلی خودکار برمی‌گردد و کاربر قفل نمی‌شود.
 
 استفادهٔ کامل:
   sudo bash install-rmd-node.sh preflight [--name <نام>] [--mode standalone|gateway] [--ip <IP>]
@@ -291,15 +319,19 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         اتصالِ ساخته‌شدهٔ بدون کد را با کد خودش وصل می‌کند؛
                         اگر پنلش ثبت نشده باشد آدرس پنل همان مشتری هم
                         پرسیده می‌شود.
-  sudo bash install-rmd-node.sh reinstall [--name <نام>] [--yes] [--dry-run]
+  sudo bash install-rmd-node.sh reinstall [--name <نام>] [--yes] [--new-token] [--dry-run]
                         نصب مجدد همان نود نصب‌شده با حفظ هویت و اتصال‌ها
                         و مصرف و زمان باقی‌مانده؛ کد تازه و تأیید دوباره
-                        لازم نیست. --name می‌تواند اسم نود/اتصال باشد؛
+                        لازم نیست. پیش‌فرض همان توکن قبلی می‌ماند؛ با
+                        --new-token توکن تازه صادر و توکن قبلی باطل
+                        می‌شود. --name می‌تواند اسم نود/اتصال باشد؛
                         بدون آن نمونه خودکار پیدا می‌شود.
                         فرم آماده پشت دکمهٔ ربات فروشنده (خریدار فقط
                         دکمه می‌زند؛ ربات روی سرور نود اجرا می‌کند،
-                        کاملاً غیرتعاملی و بدون stdin/tty):
+                        کاملاً غیرتعاملی و بدون stdin/tty) — همان توکن قبلی:
   curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes
+                        و با توکن جدید:
+  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes --new-token
   sudo bash install-rmd-node.sh update [--name <نام>]  (آپدیت پنل خودکار اعمال می‌شود؛ این برای دستی است)
   sudo bash install-rmd-node.sh restart [--name <نام>]
   sudo bash install-rmd-node.sh status --name <نام> [--gateway <نام-gateway>]
@@ -350,6 +382,13 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         دوباره با همان نام ممکن باشد (کد/credential
                         اتصال حذف‌شده پاک می‌شود)
   --purge               در uninstall نمونه، کاربر سیستمی نمونه هم حذف شود
+  --new-token           فقط در reinstall: برای هر اتصال تأییدشدهٔ
+                        نمونه از پنل خودش توکن تازه صادر و توکن قبلی
+                        باطل شود (همان هویت، کاربران، مصرف و زمان
+                        باقی‌مانده؛ تأیید دوباره لازم نیست). بدون آن
+                        همان توکن قبلی نگه داشته می‌شود. اگر صدور
+                        توکن جدید شکست بخورد، توکن قبلی و نود قبلی
+                        کامل برمی‌گردند و کد خروج غیرصفر است.
   --yes                 کاملاً غیرتعاملی: هیچ پرسش/تأییدی خوانده
                         نمی‌شود (برای اجرای ربات روی سرور نود)؛ اگر
                         ورودی لازم باشد خطای روشن با کد خروج غیرصفر
@@ -558,19 +597,26 @@ verify_instance_binary() {
 # tag reads never need root); fall back to a verified
 # root-owned binary only when runuser is unavailable.
 run_instance_binary() {
+    run_instance_binary_timeout 10 "$@"
+}
+# run_instance_binary_timeout <seconds> <args...>: same, with a
+# longer budget for network work (credential rotation talks to
+# every panel of the instance).
+run_instance_binary_timeout() {
+    local limit="$1"; shift
     local bin="${INST_DIR}/bin/rmd-node"
     [ -x "${bin}" ] && [ ! -L "${bin}" ] || return 1
     if [ "${FAKE_ROOT}" = "1" ]; then
-        timeout 10 "${bin}" "$@"
+        timeout "${limit}" "${bin}" "$@"
         return $?
     fi
     if command -v runuser >/dev/null 2>&1 \
         && id "${INST_USER}" >/dev/null 2>&1; then
-        runuser -u "${INST_USER}" -- timeout 10 "${bin}" "$@"
+        runuser -u "${INST_USER}" -- timeout "${limit}" "${bin}" "$@"
         return $?
     fi
     verify_instance_binary || return 1
-    timeout 10 "${bin}" "$@"
+    timeout "${limit}" "${bin}" "$@"
 }
 
 # مسیرهای یک نمونه (با پیشوند fake root برای تست؛ محتوای unit همیشه مسیر
@@ -3728,8 +3774,17 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
     # reinstall: داده هم از اسنپ‌شات همان عملیات برمی‌گردد تا باینری
     # تازه‌ای که قبل از ردشدن سلامت، داده/credential را تغییر داده
     # باشد چیزی از خودش جا نگذارد. در عملیات‌های دیگر اسنپ‌شاتی نیست
-    # و این قدم no-op است.
-    reinstall_restore_data || true
+    # و این قدم no-op است. استثنا: چرخش توکن شروع/نهایی شده باشد —
+    # فایل credential فعلی همان توکن معتبر پنل است (جدید نهایی، یا
+    # قبلیِ هنوز معتبر که توکن در انتظار را تحویل می‌گیرد) و
+    # برگرداندن اسنپ‌شات می‌تواند توکن باطل‌شده را برگرداند و نود را
+    # قفل کند؛ پس دادهٔ فعلی می‌ماند و فقط باینری/یونیت/کانفیگ برمی‌گردد.
+    if [ "${REINSTALL_KEEP_DATA_ON_ROLLBACK:-0}" = "1" ]; then
+        warn "داده و توکن فعلی نود نگه داشته شد (چرخش توکن شروع شده بود و برگرداندن توکن قبلی نود را قفل می‌کرد)؛ اسنپ‌شات داده دور انداخته شد."
+        reinstall_discard_data_snapshot
+    else
+        reinstall_restore_data || true
+    fi
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
@@ -3738,6 +3793,11 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
 # are not visible here.
 txn_rollback_install() {
     if [ "${EXISTING:-0}" = "1" ]; then
+        # Interrupt during credential rotation: the current
+        # credential file is whichever token the panel accepts;
+        # restoring the snapshot could resurrect a revoked one.
+        [ "${REINSTALL_ROTATION_STARTED:-0}" = "1" ] \
+            && REINSTALL_KEEP_DATA_ON_ROLLBACK=1
         restore_existing_backup "${TXN_BACKUP_DIR}"
         scrub_backups_join_codes
         if [ "${KEPT_DATA:-0}" != "1" ] && [ "${TXN_WAS_ACTIVE}" = "1" ]; then
@@ -4279,7 +4339,13 @@ cmd_install() {
         if [ "${REINSTALL}" = "1" ]; then
             ok "dry-run تمام شد: نمونهٔ «${NAME}» (${MODE}) روی ${BIND_IP} قابل نصب مجدد است."
             info "هیچ فایل یا سرویسی تغییر نکرد؛ هویت و اتصال‌ها و زمان باقی‌مانده دست نخورد و کد تازه‌ای لازم نیست."
-            info "برای نصب مجدد واقعی: sudo bash install-rmd-node.sh reinstall --name ${NAME}"
+            if [ "${NEW_TOKEN}" = "1" ]; then
+                info "حالت توکن جدید: در اجرای واقعی برای هر اتصال تأییدشدهٔ نمونه از پنل خودش توکن تازه صادر و توکن قبلی باطل می‌شود؛ در dry-run هیچ توکنی صادر یا باطل نشد."
+                info "برای نصب مجدد واقعی با توکن جدید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes --new-token"
+            else
+                info "حالت پیش‌فرض: همان توکن قبلی نگه داشته می‌شود."
+                info "برای نصب مجدد واقعی: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes"
+            fi
             return 0
         fi
         ok "dry-run تمام شد: نمونهٔ «${NAME}» (${MODE}) روی ${BIND_IP} قابل نصب است."
@@ -4659,6 +4725,92 @@ EOF_REINSTALL_DISK
         fi
         die "نصب مجدد ناموفق بود و هویت نود تأیید نشد؛ نمونه به وضعیت قبلی خودش برگشت و زمان باقی‌مانده دست نخورد."
     fi
+    if [ "${REINSTALL}" = "1" ] && [ "${NEW_TOKEN}" = "1" ]; then
+        # صدور توکن جدید فقط حالا که نصب مجدد با همان هویت سالم بالا
+        # آمده است: سرویس متوقف می‌شود تا agent با credential در حال
+        # تعویض heartbeat نزند، باینری تازه با credential فعلی و کلید
+        # هویت هر اتصال از پنل خودش توکن تازه می‌گیرد (همهٔ اتصال‌های
+        # تأییدشدهٔ نمونه؛ وصل‌نشده/منتظر تأیید دست نمی‌خورد)، فایل‌ها
+        # اتمیک عوض و چرخش سمت پنل نهایی می‌شود تا توکن قبلی باطل شود.
+        # هویت و کاربران و مصرف و زمان باقی‌مانده سمت پنل دست نمی‌خورد.
+        info "صدور توکن جدید برای اتصال‌های تأییدشدهٔ نمونهٔ «${NAME}» از پنل خودشان؛ توکن قبلی بعد از نهایی‌شدن چرخش باطل می‌شود و هویت و زمان باقی‌مانده حفظ می‌شود…"
+        if [ "${should_start}" = "1" ] && ! stop_verified "${INST_UNIT}"; then
+            warn "سرویس نود برای صدور توکن جدید متوقف نشد؛ برگشت خودکار به وضعیت قبلی همین نمونه…"
+            restore_existing_backup "${backup_dir}"
+            scrub_backups_join_codes
+            if [ "${KEPT_DATA}" = "1" ]; then
+                die "صدور توکن جدید انجام نشد و نصب مجدد برگشت؛ دادهٔ نگه‌داشته‌شده و توکن قبلی سر جایشان ماندند و سرویس حذف‌شده برنگشت. دوباره با همان دستور تلاش کنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes --new-token"
+            fi
+            if [ "${was_active}" = "1" ] || [ "${should_start}" = "1" ]; then
+                enable_or_warn "${INST_UNIT}"
+                systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
+                service_stays_up || true
+            fi
+            die "صدور توکن جدید انجام نشد؛ نصب مجدد برگشت و توکن قبلی و نود قبلی سالم ماندند و چیزی قفل نشد. دوباره با همان دستور تلاش کنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes --new-token"
+        fi
+        REINSTALL_ROTATION_STARTED=1
+        local rotate_rc=0
+        run_instance_binary_timeout 300 node rotate-credential \
+            -config "${INST_CONFIG}" || rotate_rc=$?
+        case "${rotate_rc}" in
+            0)
+                ROTATION_DONE=1
+                ok "توکن جدید صادر و نصب شد و توکن قبلی باطل شد؛ تأیید دوباره در پنل لازم نیست."
+                ;;
+            3)
+                # چرخش سمت پنل نهایی شده ولی تأیید کامل گرفته نشد:
+                # فایل فعلی همان توکن معتبر پنل است؛ برگرداندن
+                # اسنپ‌شات (توکن قبلی) نود را قفل می‌کند، پس داده
+                # می‌ماند و فقط سلامت سرویس با توکن جدید بررسی می‌شود.
+                ROTATION_DONE=1
+                ROTATION_UNVERIFIED=1
+                REINSTALL_KEEP_DATA_ON_ROLLBACK=1
+                warn "توکن جدید صادر و نصب شد ولی تأیید نهایی چرخش از پنل گرفته نشد؛ نود با همان توکن جدید وصل می‌شود و قفل نمی‌شود."
+                ;;
+            *)
+                # شکست صدور: باینری تازه چرخش را خودش برگردانده و
+                # توکن قبلی معتبر مانده است؛ حالا کل نصب مجدد هم
+                # کامل برمی‌گردد تا نود قبلی با توکن قبلی سالم بماند.
+                warn "صدور توکن جدید ناموفق بود؛ برگشت کامل به نود قبلی با همان توکن قبلی…"
+                restore_existing_backup "${backup_dir}"
+                scrub_backups_join_codes
+                if [ "${KEPT_DATA}" = "1" ]; then
+                    die "صدور توکن جدید ناموفق بود و نصب مجدد کامل برگشت؛ دادهٔ نگه‌داشته‌شده و توکن قبلی سر جایشان ماندند، سرویس حذف‌شده برنگشت و چیزی قفل نشد. علت در پیام بالا است؛ بعد از رفع آن دوباره بزنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes --new-token — یا با همان توکن قبلی: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes"
+                fi
+                if [ "${was_active}" = "1" ] || [ "${should_start}" = "1" ]; then
+                    enable_or_warn "${INST_UNIT}"
+                    if systemctl restart "${INST_UNIT}" && service_stays_up; then
+                        die "صدور توکن جدید ناموفق بود و نصب مجدد کامل برگشت؛ نود قبلی با همان توکن قبلی سالم و فعال است، زمان باقی‌مانده دست نخورد و چیزی قفل نشد. علت در پیام بالا است؛ بعد از رفع آن دوباره بزنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes --new-token — یا با همان توکن قبلی: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes"
+                    fi
+                    die "صدور توکن جدید ناموفق بود و نصب مجدد برگشت، ولی سرویس قبلی فعال نشد؛ توکن قبلی معتبر مانده و بکاپ در ${INST_DIR_REAL}/backups/ هست و چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                fi
+                die "صدور توکن جدید ناموفق بود و نصب مجدد کامل برگشت؛ توکن قبلی و نود قبلی سالم ماندند و زمان باقی‌مانده دست نخورد."
+                ;;
+        esac
+        # سرویس با توکن جدید بالا می‌آید و سلامت هویتی دوباره بررسی
+        # می‌شود؛ موفقیت فقط بعد از این اعلام می‌شود.
+        if [ "${should_start}" = "1" ]; then
+            enable_or_warn "${INST_UNIT}"
+            if ! systemctl restart "${INST_UNIT}" \
+                || ! service_stays_up \
+                || ! reinstall_identity_preserved; then
+                warn "سرویس با توکن جدید سالم بالا نیامد؛ برگشت باینری/یونیت/کانفیگ قبلی با همان توکن جدید…"
+                REINSTALL_KEEP_DATA_ON_ROLLBACK=1
+                restore_existing_backup "${backup_dir}"
+                scrub_backups_join_codes
+                if [ "${KEPT_DATA}" = "1" ]; then
+                    die "نصب مجدد با توکن جدید سالم بالا نیامد و به وضعیت قبلی برگشت؛ توکن جدید صادر شده و معتبر است و در دادهٔ نگه‌داشته‌شده مانده و توکن قبلی باطل شده است. برای برگرداندن سرویس با همان توکن جدید بزنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes — چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                fi
+                enable_or_warn "${INST_UNIT}"
+                if systemctl restart "${INST_UNIT}" && service_stays_up; then
+                    die "نصب مجدد با توکن جدید سالم بالا نیامد و نسخهٔ قبلی با همان توکن جدید برگشت و الان فعال است؛ توکن جدید معتبر و توکن قبلی باطل است و زمان باقی‌مانده دست نخورد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                fi
+                die "نصب مجدد با توکن جدید سالم بالا نیامد و نسخهٔ قبلی هم فعال نشد؛ توکن جدید معتبر و توکن قبلی باطل است و بکاپ در ${INST_DIR_REAL}/backups/ هست و چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+            fi
+            wait_for_join "${NAME}"
+            write_manifest
+        fi
+    fi
     if [ "${REINSTALL}" = "1" ]; then
         # موفقیت تأیید شد: اسنپ‌شات داده پاک می‌شود تا کپی credential
         # در بکاپ‌ها نماند؛ بکاپ معمول قبل از آپدیت سر جایش است.
@@ -4688,7 +4840,11 @@ EOF_REINSTALL_DISK
     echo
     if [ "${REINSTALL}" = "1" ]; then
         ok "نصب مجدد نمونهٔ «${NAME}» تمام شد (حالت: ${MODE}): باینری و سرویس و فایل‌ها از نو نصب شدند و هویت نود حفظ شد."
-        info "  اتصال به همان پنل(ها)، کاربران و IPهای ثبت‌شده، مصرف و زمان باقی‌مانده دست نخورد؛ کد اتصال تازه لازم نبود و ثبت یا تأیید تازه‌ای در پنل ساخته نشد."
+        if [ "${ROTATION_DONE}" = "1" ]; then
+            info "  اتصال به همان پنل(ها)، کاربران و IPهای ثبت‌شده، مصرف و زمان باقی‌مانده دست نخورد؛ توکن جدید صادر شد و توکن قبلی باطل شد و ثبت یا تأیید تازه‌ای در پنل ساخته نشد."
+        else
+            info "  اتصال به همان پنل(ها)، کاربران و IPهای ثبت‌شده، مصرف و زمان باقی‌مانده دست نخورد؛ همان توکن قبلی نگه داشته شد، کد اتصال تازه لازم نبود و ثبت یا تأیید تازه‌ای در پنل ساخته نشد."
+        fi
     else
         ok "نصب نمونهٔ «${NAME}» تمام شد (حالت: ${MODE})."
     fi
@@ -4707,7 +4863,9 @@ EOF_REINSTALL_DISK
         info "  اتصال «${PANEL_NAMES[$pi]}» | پنل خودش: ${PANEL_URLS[$pi]} | وضعیت: $(panel_state "${PANEL_NAMES[$pi]}")"
     done
     if [ "${REINSTALL}" = "1" ]; then
-        if [ "${should_start}" = "1" ] \
+        if [ "${ROTATION_DONE}" = "1" ] && [ "${should_start}" = "1" ]; then
+            ok "سرویس نود با همان هویت قبلی و توکن جدید بالا آمد و سلامت هویتی آن تأیید شد؛ تأیید دوباره در پنل لازم نیست."
+        elif [ "${should_start}" = "1" ] \
             && printf '%s' "${REINSTALL_EXPECTED_PANELS}" \
                 | awk -F '\t' '$3 == 1 { found = 1 } END { exit !found }'; then
             ok "سرویس نود با همان هویت قبلی بالا آمد و سلامت هویتی آن تأیید شد؛ تأیید دوباره در پنل لازم نیست."
@@ -5242,10 +5400,11 @@ EOF_REINSTALL_CANDIDATES
         # بگیرد. انتخاب شماره‌ای فقط برای انسان در ترمینال است.
         if [ "${ASSUME_YES}" = "1" ] \
             || ! { [ -t 0 ] || (exec 3<>/dev/tty) 2>/dev/null; }; then
-            local list_cmds="" c
+            local list_cmds="" c token_flag=""
+            [ "${NEW_TOKEN}" = "1" ] && token_flag=" --new-token"
             for c in "${candidates[@]}"; do
                 list_cmds="${list_cmds}
-  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name ${c} --yes"
+  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name ${c} --yes${token_flag}"
             done
             die "روی این سرور چند نمونهٔ نود هست و اسم نمونه داده نشده است؛ در اجرای غیرتعاملی نمونه‌ای انتخاب نشد و چیزی تغییر نکرد. دستور دقیق پشت دکمه برای هر نود:${list_cmds}"
         fi
@@ -5332,8 +5491,24 @@ EOF_REINSTALL_CANDIDATES
     fi
     reinstall_capture_identity
     REINSTALL=1
+    if [ "${NEW_TOKEN}" = "1" ]; then
+        # توکن جدید فقط برای اتصال تأییدشده صادر می‌شود؛ اگر هیچ
+        # اتصالی credential ندارد، قبل از هر تغییری متوقف می‌شویم تا
+        # نصب مجدد بی‌دلیل انجام و برگردانده نشود.
+        local _joined_any=0 _pi
+        for _pi in "${!PANEL_NAMES[@]}"; do
+            panel_joined "${PANEL_NAMES[$_pi]}" && _joined_any=1
+        done
+        if [ "${_joined_any}" != "1" ]; then
+            die "توکن جدید فقط برای نودی صادر می‌شود که به پنل خودش وصل و در آن تأیید شده باشد؛ این نمونه هنوز اتصال تأییدشده‌ای ندارد و چیزی تغییر نکرد. اول نود را با کد پنل خودش وصل و در پنل تأیید کنید، یا نصب مجدد با همان وضعیت فعلی را بدون --new-token بزنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes"
+        fi
+    fi
     info "نصب مجدد نمونهٔ «${NAME}»: باینری و سرویس و فایل‌ها از نو و سالم نصب می‌شوند؛ هویت نود و اتصال به همان پنل(ها) و کاربران و مصرف و زمان باقی‌مانده حفظ می‌شود."
-    info "کد اتصال تازه لازم نیست، ثبت یا تأیید تازه‌ای در پنل ساخته نمی‌شود و دورهٔ تازه‌ای شروع نمی‌شود."
+    if [ "${NEW_TOKEN}" = "1" ]; then
+        info "حالت توکن جدید: برای هر اتصال تأییدشدهٔ نمونه از پنل خودش توکن تازه صادر و توکن قبلی باطل می‌شود؛ کد اتصال و تأیید دوباره لازم نیست و دورهٔ تازه‌ای شروع نمی‌شود. اگر صدور توکن جدید شکست بخورد، توکن قبلی و نود قبلی کامل برمی‌گردند."
+    else
+        info "حالت پیش‌فرض: همان توکن قبلی نگه داشته می‌شود؛ کد اتصال تازه لازم نیست، ثبت یا تأیید تازه‌ای در پنل ساخته نمی‌شود و دورهٔ تازه‌ای شروع نمی‌شود."
+    fi
     if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
         warn "این نمونه هنوز به هیچ پنلی وصل نشده است؛ نصب مجدد فایل‌ها را تازه می‌کند ولی اتصال یا کد تازه نمی‌سازد."
     fi
@@ -6378,11 +6553,16 @@ main() {
             --disable-extra-ports) DISABLE_EXTRA=1; DISABLE_EXTRA_GIVEN=1; shift ;;
             --keep-data) KEEP_DATA=1; shift ;;
             --purge)   PURGE=1; shift ;;
+            --new-token) NEW_TOKEN=1; shift ;;
             --yes)     ASSUME_YES=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "گزینهٔ ناشناخته: $1 (راهنما: --help)" ;;
         esac
     done
+
+    if [ "${NEW_TOKEN}" = "1" ] && [ "${COMMAND}" != "reinstall" ]; then
+        die "--new-token فقط در نصب مجدد (reinstall) است و چیزی تغییر نکرد؛ برای توکن جدید بزنید: sudo bash install-rmd-node.sh reinstall --name <نام-نود> --yes --new-token — بدون آن همان توکن قبلی نگه داشته می‌شود."
+    fi
 
     # Mutating commands take the per-instance lock inside,
     # after the instance is resolved (a connection name resolves

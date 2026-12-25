@@ -238,7 +238,8 @@ class IpCapAndPasswordTest(UserFormRegisteredIpTest):
         conn = self.conn()
         conn.execute(
             "UPDATE resellers SET sub_domain='sub.example.com',"
-            "sub_domain_status='verified' WHERE id='res1'")
+            "sub_domain_status='verified',sub_tls_status='active' "
+            "WHERE id='res1'")
         conn.commit()
         user = conn.execute(
             "SELECT * FROM node_users WHERE username='reselleruser'"

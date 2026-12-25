@@ -1,6 +1,8 @@
 package database
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -223,6 +225,16 @@ func (db *DB) RestoreBackup(data *BackupData, settingKeys []string, opts BackupR
 			} else {
 				c.UUID = GenerateUUID()
 			}
+		}
+		// An archive from before registration secrets existed (or an
+		// import that never carried one) must not resurrect a buyer
+		// the portal asks for a secret nobody issued: issue one as
+		// part of the restore itself, inside the same transaction.
+		// A secret the archive does carry is kept byte-for-byte.
+		if c.RegisterSecret == "" {
+			var buf [12]byte
+			_, _ = rand.Read(buf[:])
+			c.RegisterSecret = hex.EncodeToString(buf[:])
 		}
 		packed, err := db.packClient(c)
 		if err != nil {

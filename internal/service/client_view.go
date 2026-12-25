@@ -45,6 +45,17 @@ func (s *ClientService) ViewClient(c *database.Client) ClientView {
 		return ClientView{}
 	}
 	view := ClientView{Client: *c}
+	// A secretless legacy record gets its registration secret issued
+	// the first time any surface renders it (panel list, delivery
+	// card, API read), so the secret the portal asks the buyer for
+	// always exists and is visible to the seller. Once issued this
+	// is a no-op; a failed issue leaves the field empty rather than
+	// failing the read.
+	if view.RegisterSecret == "" && view.ID != "" {
+		if secret, err := s.EnsureRegisterSecret(view.ID); err == nil {
+			view.RegisterSecret = secret
+		}
+	}
 	// Legacy social/combined records display as gaming (migrated).
 	s.migrateStoredProfile(&view.Client)
 	view.TrafficUsedBytes = s.TrafficUsed(c)
@@ -69,6 +80,11 @@ func (s *ClientService) ListClientViews() ([]ClientView, error) {
 	views := make([]ClientView, 0, len(clients))
 	for i := range clients {
 		view := ClientView{Client: clients[i]}
+		if view.RegisterSecret == "" && view.ID != "" {
+			if secret, err := s.EnsureRegisterSecret(view.ID); err == nil {
+				view.RegisterSecret = secret
+			}
+		}
 		s.migrateStoredProfile(&view.Client)
 		view.QuotaExceeded = quotaExceededFor(view.TrafficUsedBytes, view.TrafficLimitGB)
 		if next, ok := NextTrafficReset(&clients[i]); ok {

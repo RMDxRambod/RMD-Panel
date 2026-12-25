@@ -10,7 +10,8 @@ import { LoadError } from '../components/ui'
 import CapInput from '../components/CapInput'
 import { panelModelLabel, type PanelBillingMode } from '../lib/panelModels'
 import { copyText, useRole, useSeedOnStoredChange } from '../lib/panel'
-import { fmtDate, fmtNum } from '../lib/locale'
+import { nodeReinstallCommand, nodeTokenState } from '../lib/nodeReinstall'
+import { fmtDate, fmtNum, fmtUnixDateTime } from '../lib/locale'
 
 // Master pages: resellers (multi-tenant panels + PAYG wallet) and
 // nodes (gateways joined outbound-only + logical nodes), mirroring
@@ -134,6 +135,11 @@ interface GatewayRow {
   update_url?: string
   update_sha256?: string
   update_status?: string
+  // Non-secret token-rotation state (the credential itself is
+  // blanked server-side): when a rotation was last recorded, and
+  // until when the previous token stays valid while one is pending.
+  credential_rotated_at?: number
+  prev_expires_at?: number
 }
 
 // unix seconds -> <input type="datetime-local"> value ('' = lifetime)
@@ -298,12 +304,119 @@ export function Servers() {
   }, [updateFor, updateForm])
   const rotateAction = (g: GatewayRow) => (
     <Popconfirm
-      title={L(f, 'کلید اتصال این نود چرخش بخورد؟ نود در heartbeat بعدی کلید تازه را می‌گیرد و کلید قبلی از کار می‌افتد.', 'Rotate this node credential? The node picks up the new key on its next heartbeat and the old key stops working.')}
+      title={L(f, 'کلید اتصال این نود چرخش بخورد؟ نود در heartbeat بعدی کلید تازه را می‌گیرد و کلید قبلی از کار می‌افتد. این چرخش از خود پنل است؛ برای نصب مجدد روی سرور نود، از دستورهای «نصب مجدد» با گزینهٔ توکن قبلی/جدید استفاده کنید.', 'Rotate this node credential? The node picks up the new key on its next heartbeat and the old key stops working. This rotation is panel-initiated; to reinstall on the node server, use the reinstall commands with the keep-token / new-token choice.')}
       okText={L(f, 'بله، بچرخان', 'Yes, rotate')} cancelText={L(f, 'انصراف', 'Cancel')}
       onConfirm={() => void gatewayAction(g, 'rotate-credential')}>
       <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)}>{L(f, 'چرخش کلید', 'Rotate key')}</Button>
     </Popconfirm>
   )
+
+  const copyCommand = async (cmd: string) => {
+    if (await copyText(cmd)) message.success(L(f, 'دستور کپی شد', 'Command copied'))
+    else message.error(L(f, 'کپی نشد؛ دستی انتخاب و کپی کنید', 'Copy failed; select and copy manually'))
+  }
+  // Reinstall/update commands for an external node, with the token
+  // choice explicit: keep the current token (default) or rotate to a
+  // new one (--new-token). Shown in the expanded row and in the
+  // update modal; the raw token is never rendered — the installer
+  // fetches it from this panel itself.
+  const reinstallBlock = (g: GatewayRow) => {
+    // Token state as of the last gateways fetch (refetched every 15s).
+    const nowSec = Math.floor(gateways.dataUpdatedAt / 1000)
+    const tokenState = nodeTokenState(g, nowSec)
+    const commandRow = (newToken: boolean, title: string, desc: string) => {
+      const cmd = nodeReinstallCommand(g.name, newToken)
+      return (
+        <Space direction="vertical" size={4} style={{ width: '100%' }}>
+          <Typography.Text strong>{title}</Typography.Text>
+          <Typography.Text type="secondary">{desc}</Typography.Text>
+          <Space wrap align="start" style={{ width: '100%' }}>
+            <Typography.Text code dir="ltr" style={{ wordBreak: 'break-all' }}>{cmd}</Typography.Text>
+            <Button size="small" aria-label={`${L(f, 'کپی دستور', 'Copy command')}: ${title}`}
+              onClick={() => void copyCommand(cmd)}>
+              {L(f, 'کپی دستور', 'Copy command')}
+            </Button>
+          </Space>
+        </Space>
+      )
+    }
+    return (
+      <Space direction="vertical" size={10} style={{ width: '100%' }}>
+        <Typography.Text strong>
+          {L(f, 'نصب مجدد / آپدیت روی سرور نود', 'Reinstall / update on the node server')}
+        </Typography.Text>
+        <Space wrap>
+          <span>{L(f, 'وضعیت اتصال:', 'Connection:')}</span>
+          {statusTag(g)}
+          {g.last_heartbeat_at
+            ? <Typography.Text type="secondary">{L(f, 'آخرین heartbeat:', 'Last heartbeat:')} {fmtUnixDateTime(f, g.last_heartbeat_at)}</Typography.Text>
+            : <Typography.Text type="secondary">{L(f, 'هنوز به پنل وصل نشده است', 'Has not connected to the panel yet')}</Typography.Text>}
+        </Space>
+        <Space wrap>
+          <span>{L(f, 'وضعیت توکن:', 'Token state:')}</span>
+          {tokenState === 'rotation-pending' && <>
+            <Tag color="orange">{L(f, 'چرخش توکن در جریان', 'Token rotation pending')}</Tag>
+            <Typography.Text type="secondary">
+              {L(f,
+                `توکن جدید صادر شده ولی هنوز نهایی نشده است؛ توکن قبلی تا اولین اتصال نود با توکن جدید (حداکثر تا ${fmtUnixDateTime(f, g.prev_expires_at ?? 0)}) معتبر می‌ماند و بعد باطل می‌شود.`,
+                `A new token was issued but is not committed yet; the old token stays valid until the node first connects with the new one (at most until ${fmtUnixDateTime(f, g.prev_expires_at ?? 0)}), then it is revoked.`)}
+            </Typography.Text>
+          </>}
+          {tokenState === 'rotated' && <>
+            <Tag color="blue">{L(f, 'توکن چرخیده', 'Token rotated')}</Tag>
+            <Typography.Text type="secondary">
+              {L(f, `آخرین چرخش توکن: ${fmtUnixDateTime(f, g.credential_rotated_at ?? 0)}؛ چرخشی در جریان نیست.`,
+                `Last token rotation: ${fmtUnixDateTime(f, g.credential_rotated_at ?? 0)}; no rotation is in flight.`)}
+            </Typography.Text>
+          </>}
+          {tokenState === 'never-rotated' && <>
+            <Tag color="green">{L(f, 'توکن فعلی', 'Current token')}</Tag>
+            <Typography.Text type="secondary">
+              {L(f, 'تا حالا چرخش توکنی برای این نود ثبت نشده و همان توکن فعلی معتبر است.',
+                'No token rotation has been recorded for this node; its current token is the valid one.')}
+            </Typography.Text>
+          </>}
+          {tokenState === 'not-approved' && <>
+            <Tag color="gold">{L(f, 'توکن نهایی ندارد', 'No final token yet')}</Tag>
+            <Typography.Text type="secondary">
+              {g.approval_status === 'pending_approval'
+                ? L(f, 'این نود هنوز تأیید نشده است؛ توکن نهایی و گزینهٔ توکن جدید فقط بعد از تأیید فعال می‌شود.',
+                    'This node is not approved yet; its final token and the new-token option only become available after approval.')
+                : g.approval_status === 'rejected'
+                  ? L(f, 'این نود رد شده و توکنش معتبر نیست؛ نصب مجدد آن را وصل نمی‌کند — برای اتصال دوباره، نود را حذف و با کد اتصال تازه نصب کنید.',
+                      'This node was rejected and its token is not valid; reinstalling will not reconnect it — delete it and install again with a fresh join code.')
+                  : L(f, 'این نود هنوز وصل نشده است؛ اول با کد اتصال نصب اولیه را انجام دهید، بعد از تأیید دستورهای نصب مجدد اینجا می‌آیند.',
+                      'This node has not joined yet; run the initial install with a join code first — after approval the reinstall commands appear here.')}
+            </Typography.Text>
+          </>}
+        </Space>
+        {g.approval_status === 'approved' && g.name.trim() !== '' && <>
+          <Typography.Text type="secondary">
+            {L(f, 'هر دو دستور روی سرور خود نود اجرا می‌شوند (نه روی سرور پنل) و توکن خام در پنل نشان داده نمی‌شود؛ نصاب خودش آن را از پنل می‌گیرد.',
+              'Both commands run on the node server itself (not the panel server), and the raw token is never shown in the panel — the installer fetches it from the panel.')}
+          </Typography.Text>
+          {commandRow(false,
+            L(f, '۱) همان توکن قبلی (پیش‌فرض)', '1) Keep the current token (default)'),
+            L(f, 'نصب مجدد/آپدیت با همان توکن فعلی؛ کد اتصال و تأیید تازه لازم نیست و هویت، کاربران، مصرف و زمان باقی‌مانده حفظ می‌شود.',
+              'Reinstall/update keeping the current token; no join code or fresh approval, and identity, users, usage and remaining time are preserved.'))}
+          {commandRow(true,
+            L(f, '۲) توکن جدید (--new-token)', '2) New token (--new-token)'),
+            L(f, 'نصب مجدد/آپدیت با صدور توکن تازه: توکن قبلی بعد از نهایی‌شدن چرخش باطل می‌شود، ولی همان هویت، کاربران، مصرف و زمان باقی‌مانده می‌ماند و تأیید دوباره لازم نیست. اگر صدور توکن جدید وسط کار شکست بخورد، توکن قبلی و نود قبلی برمی‌گردند و نود قفل نمی‌شود.',
+              'Reinstall/update issuing a fresh token: the old token is revoked once the rotation commits, while identity, users, usage and remaining time stay the same and no fresh approval is needed. If issuing the new token fails midway, the old token and node are restored — the node is not locked out.'))}
+        </>}
+        {g.approval_status === 'pending_approval' && g.name.trim() !== '' && <>
+          <Typography.Text type="secondary">
+            {L(f, 'تا وقتی تأیید نشده، فقط نصب مجدد با همان توکن فعلی ممکن است و گزینهٔ توکن جدید (--new-token) این اتصالِ منتظر تأیید را عوض نمی‌کند؛ بعد از تأیید، هر دو دستور اینجا می‌آیند. دستور زیر روی سرور خود نود اجرا می‌شود.',
+              'Until it is approved, only reinstalling with the current token is possible and --new-token does not change this pending connection; after approval both commands appear here. Run this on the node server itself.')}
+          </Typography.Text>
+          {commandRow(false,
+            L(f, 'همان توکن فعلی', 'Keep the current token'),
+            L(f, 'نصب مجدد/آپدیت با همان توکن فعلی، بدون کد اتصال تازه؛ تأیید نود همچنان در همین پنل انجام می‌شود.',
+              'Reinstall/update keeping the current token, with no new join code; approval still happens in this panel.'))}
+        </>}
+      </Space>
+    )
+  }
 
   const pendingGateways = (gateways.data?.gateways ?? [])
     .filter((g) => !g.is_internal && g.approval_status === 'pending_approval')
@@ -418,6 +531,7 @@ export function Servers() {
                         {g.update_status ? <> · {L(f, 'وضعیت آپدیت', 'Update status')}: <span dir="ltr">{g.update_status}</span></> : null}
                       </Typography.Text>
                     )}
+                    {reinstallBlock(g)}
                   </Space>
                 )}
                 {g.is_internal ? (
@@ -649,7 +763,7 @@ export function Servers() {
           </Button>
         </Space>
       </Modal>
-      <Modal open={!!updateFor}
+      <Modal open={!!updateFor} width="min(760px, calc(100vw - 32px))"
         title={L(f, `آپدیت نود «${updateFor?.name ?? ''}»`, `Update node “${updateFor?.name ?? ''}”`)}
         closable={!(updateFor && rowBusy(updateFor.id))} maskClosable={!(updateFor && rowBusy(updateFor.id))} keyboard={!(updateFor && rowBusy(updateFor.id))}
         onCancel={() => { if (!(updateFor && rowBusy(updateFor.id))) setUpdateFor(null) }} destroyOnHidden
@@ -688,6 +802,7 @@ export function Servers() {
             <Alert type="info" showIcon
               message={<>{L(f, 'وضعیت آپدیت', 'Update status')}: <span dir="ltr">{updateFor.update_status}</span></>} />
           )}
+          {updateFor && reinstallBlock(updateFor)}
           <Form form={updateForm} layout="vertical"
             onFinish={async (v: { update_version: string; update_url: string; update_sha256: string }) => {
               if (!updateFor) return

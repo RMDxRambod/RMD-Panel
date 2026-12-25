@@ -1276,8 +1276,9 @@ func (ws *WebServer) ownClient(reseller *database.Reseller, id string) (*databas
 func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Request, reseller *database.Reseller) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/reseller/clients/"), "/")
 	parts := strings.Split(rest, "/")
-	// Exact arity: <id> or <id>/toggle|renew|reset-traffic only.
-	if len(parts) > 2 || (len(parts) == 2 && parts[1] != "toggle" && parts[1] != "renew" && parts[1] != "reset-traffic") {
+	// Exact arity: <id> or <id>/toggle|renew|reset-traffic|
+	// regenerate-register-secret only.
+	if len(parts) > 2 || (len(parts) == 2 && parts[1] != "toggle" && parts[1] != "renew" && parts[1] != "reset-traffic" && parts[1] != "regenerate-register-secret") {
 		httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -1365,6 +1366,26 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 				return
 			}
+		case "regenerate-register-secret":
+			// The reseller re-issues their own buyer's registration
+			// secret (lost/leaked) without master involvement; the
+			// ownClient gate above already proved ownership. The old
+			// secret dies immediately, like the admin action.
+			if ws.clients == nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, "client service unavailable")
+				return
+			}
+			secret, err := ws.clients.RegenerateRegisterSecret(client.ID)
+			if err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
+			if bumpFailed(w, ws.bumpGatewayForNodeErr(client.NodeID, now)) {
+				return
+			}
+			ws.clients.Reload()
+			writeJSON(w, http.StatusOK, map[string]string{"register_secret": secret})
+			return
 		default:
 			httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 			return

@@ -745,7 +745,7 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 		if receipt == "" {
 			receipt = sbTr(lang, "receipt_photo")
 		}
-		order, _, _, err := rt.createTopupOrder(u, amount, "card", "", receipt)
+		order, _, note, err := rt.createTopupOrder(u, amount, "card", "", receipt, fileID, fileKind)
 		u.clearSession()
 		if err != nil {
 			code := "amount_invalid"
@@ -755,15 +755,14 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 			rt.presentHTML(chatID, rt.checkoutErrTextRT(lang, code), inlineKeyboard(sbMainRow(lang)))
 			return
 		}
-		if fileID != "" {
-			order.ReceiptFileID, order.ReceiptKind = fileID, fileKind
-			rt.saveState()
-		}
-		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>",
+		text := fmt.Sprintf("%s\n\n%s: <code>%s</code>",
 			shopText(lang, "⏳ <b>درخواست شارژ ثبت شد</b>\nبعد از بررسی رسید، کیف پول شما شارژ می‌شود.",
 				"⏳ <b>Top-up registered</b>\nYour wallet is credited after the receipt is checked."),
-			sbTr(lang, "order_code"), sbOrderCode(order.ID)),
-			inlineKeyboard(sbMainRow(lang)))
+			sbTr(lang, "order_code"), sbOrderCode(order.ID))
+		if note != "" {
+			text += "\n\n" + receiptNotifyWarning(lang)
+		}
+		rt.presentHTML(chatID, text, inlineKeyboard(sbMainRow(lang)))
 	case "awaiting_ticket":
 		body := text
 		if body == "" {

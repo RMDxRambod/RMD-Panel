@@ -43,7 +43,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	sub := "run"
 	if len(args) > 0 {
 		switch strings.ToLower(args[0]) {
-		case "run", "check", "status", "usage", "apply-staged-update", "help", "-h", "--help":
+		case "run", "check", "status", "usage", "apply-staged-update", "rotate-credential", "help", "-h", "--help":
 			sub = strings.ToLower(args[0])
 			args = args[1:]
 		}
@@ -55,6 +55,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  whiteprivatedns node status -config <node.json>                     print the node's status file")
 		fmt.Fprintln(stdout, "  whiteprivatedns node usage  -config <node.json> [-tenant <name>]    per-node usage (today/month/total), no subscriber data")
 		fmt.Fprintln(stdout, "  whiteprivatedns node apply-staged-update -config <node.json> -unit <rmd-node-x.service>   apply a staged update (systemd oneshot)")
+		fmt.Fprintln(stdout, "  whiteprivatedns node rotate-credential -config <node.json>   reinstall --new-token: fresh credential per approved panel connection, same identity (service must be stopped; restart it after)")
 		fmt.Fprintln(stdout, "Management is outbound only (join + heartbeat); inbound is DNS 53, HTTP 80, HTTPS/SNI 443 on bind_ip.")
 		return 0
 	}
@@ -103,6 +104,8 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, "staged update applied or none staged")
 		return 0
+	case "rotate-credential":
+		return RotateCredentialsCLI(cfg, stdout, stderr)
 	case "status":
 		st, err := LoadStatus(cfg)
 		if err != nil {

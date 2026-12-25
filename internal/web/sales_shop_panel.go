@@ -1182,7 +1182,7 @@ func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Res
 		// Never hand out the master admin path: resellers sign in
 		// on the neutral reseller surface.
 		lines = append(lines, shopText(lang, "آدرس ورود:", "Login address:"),
-			"<code>"+sbEsc(origin+"/resellers")+"</code>")
+			"<code>"+sbEsc(origin+"/reseller/login")+"</code>")
 	}
 	lines = append(lines,
 		fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "نام کاربری", "Username"), sbEsc(reseller.Username)))
@@ -1409,7 +1409,7 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 // and caps snapshot onto the order. An empty product id is
 // accepted only when a single product is on sale.
 func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, productID string, amount int64,
-	payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
+	payMethod, gatewayID, receiptText string, receiptFile ...string) (*salesBotOrder, string, string, error) {
 	ws := rt.ws
 	if !ws.panelSellEnabled() {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
@@ -1504,6 +1504,14 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 		Price: amount, ListPrice: amount, PayMethod: payMethod,
 		ReceiptText: receiptText, CreatedAt: rt.now, UpdatedAt: rt.now,
 	}
+	// Receipt photo/document rides the order from creation, before
+	// save + admin notify (see createTopupOrder).
+	if len(receiptFile) > 0 {
+		order.ReceiptFileID = receiptFile[0]
+	}
+	if len(receiptFile) > 1 {
+		order.ReceiptKind = receiptFile[1]
+	}
 	if kind == "panel" {
 		// Snapshot the product the buyer saw (model + caps);
 		// approval later applies exactly these, whatever the
@@ -1572,9 +1580,17 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 			delete(rt.state.Orders, order.ID)
 			return nil, "", "", &checkoutError{"wallet_low"}
 		}
-		rt.saveState()
-		rt.notifyAdminOrder(order)
-		return order, "", "", nil
+		if err := rt.saveState(); err != nil {
+			rt.releaseWalletShare(order)
+			delete(rt.state.Orders, order.ID)
+			rt.noteError("panel receipt save failed: %v", err)
+			return nil, "", "", &checkoutError{"receipt_save_failed"}
+		}
+		note := ""
+		if !rt.notifyAdminOrder(order) {
+			note = receiptNotifyWarning("fa")
+		}
+		return order, "", note, nil
 	}
 	return nil, "", "", &checkoutError{"plan_unavailable"}
 }
@@ -1587,7 +1603,7 @@ func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser)
 		rt.showPaused(chatID, lang)
 		return
 	}
-	if !rt.joinGateOK(chatID, lang, u.ID) {
+	if !rt.joinGateOK(chatID, lang, u.ID, "menu:panel") {
 		return
 	}
 	ws := rt.ws
@@ -1960,7 +1976,7 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 			}
 			payMethod = "wallet_card"
 		}
-		order, _, _, err := rt.createPanelOrderProduct(u, kind, u.Session.PanelProductID, amount, payMethod, "", receipt)
+		order, _, note, err := rt.createPanelOrderProduct(u, kind, u.Session.PanelProductID, amount, payMethod, "", receipt, fileID, fileKind)
 		u.clearSession()
 		if err != nil {
 			code := "amount_invalid"
@@ -1970,15 +1986,14 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 			rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
 			return true
 		}
-		if fileID != "" {
-			order.ReceiptFileID, order.ReceiptKind = fileID, fileKind
-			rt.saveState()
-		}
-		rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>",
+		text := fmt.Sprintf("%s\n\n%s: <code>%s</code>",
 			shopText(lang, "⏳ <b>درخواست ثبت شد</b>\nبعد از بررسی رسید، پنل فعال/شارژ می‌شود.",
 				"⏳ <b>Registered</b>\nThe panel activates/charges after the receipt is checked."),
-			sbTr(lang, "order_code"), sbOrderCode(order.ID)),
-			inlineKeyboard(sbMainRow(lang)))
+			sbTr(lang, "order_code"), sbOrderCode(order.ID))
+		if note != "" {
+			text += "\n\n" + receiptNotifyWarning(lang)
+		}
+		rt.presentHTML(chatID, text, inlineKeyboard(sbMainRow(lang)))
 		return true
 	}
 	return false

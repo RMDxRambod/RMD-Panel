@@ -496,6 +496,31 @@ function Stats({ ctx }: { ctx: Ctx }) {
 
 function OrdersTable({ ctx }: { ctx: Ctx }) {
   const { d, L } = ctx
+  const [receipt, setReceipt] = useState<{ url: string; text: string } | null>(null)
+  const [receiptBusy, setReceiptBusy] = useState('')
+  const openReceipt = async (o: any) => {
+    if (!o.receipt_file_id) {
+      setReceipt({ url: '', text: o.receipt_text || '' })
+      return
+    }
+    setReceiptBusy(o.id)
+    try {
+      const res = await fetch(api(`/api/sales-panel/receipt?order=${encodeURIComponent(o.id)}`), {
+        headers: { Authorization: `Bearer ${getToken()}` },
+      })
+      if (!res.ok) {
+        let msg = ''
+        try { msg = (await res.json())?.error ?? '' } catch { /* keep empty */ }
+        throw new Error(msg || friendlyApiError('', res.status))
+      }
+      const blob = await res.blob()
+      setReceipt({ url: URL.createObjectURL(blob), text: o.receipt_text || '' })
+    } catch (e: any) {
+      setReceipt({ url: '', text: e?.message || L('Receipt could not be loaded.', 'رسید بارگذاری نشد.') })
+    } finally {
+      setReceiptBusy('')
+    }
+  }
   return (
     <Card title={L('Orders', 'سفارش‌ها')}>
       <Table
@@ -516,6 +541,17 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
             render: (v: string) => <Tag color={v === 'approved' ? 'green' : v === 'rejected' ? 'red' : 'orange'}>{statusLabel(ctx.fa, v)}</Tag>,
           },
           { title: L('Date', 'تاریخ'), dataIndex: 'created_at', render: (v: number) => date(ctx.fa, v) },
+          {
+            title: L('Receipt', 'رسید'),
+            render: (_: any, o: any) =>
+              o.receipt_file_id || o.receipt_text ? (
+                <Button size="small" loading={receiptBusy === o.id} onClick={() => openReceipt(o)}>
+                  {o.receipt_file_id ? L('🧾 View receipt photo', '🧾 مشاهده عکس رسید') : L('🧾 View receipt', '🧾 مشاهده رسید')}
+                </Button>
+              ) : (
+                <Typography.Text type="secondary">{L('No receipt', 'بدون رسید')}</Typography.Text>
+              ),
+          },
           {
             title: '',
             render: (_: any, o: any) =>
@@ -549,6 +585,19 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
           },
         ]}
       />
+      {receipt ? (
+        <div style={{ marginTop: 12 }}>
+          <Space orientation="vertical" size={8}>
+            {receipt.url ? (
+              <img src={receipt.url} alt={L('Payment receipt', 'رسید پرداخت')} style={{ maxWidth: '100%', maxHeight: 520, borderRadius: 8 }} />
+            ) : null}
+            {receipt.text ? <Typography.Text style={{ whiteSpace: 'pre-wrap' }}>{receipt.text}</Typography.Text> : null}
+            <Button size="small" onClick={() => { if (receipt.url) URL.revokeObjectURL(receipt.url); setReceipt(null) }}>
+              {L('Close receipt', 'بستن رسید')}
+            </Button>
+          </Space>
+        </div>
+      ) : null}
     </Card>
   )
 }

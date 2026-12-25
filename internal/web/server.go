@@ -536,6 +536,16 @@ func (ws *WebServer) BuildHandler() http.Handler {
 			ws.handleNodeHeartbeat(w, r)
 			return
 		}
+		// Reinstall --new-token: the node itself (current
+		// credential + pinned identity key) asks for a fresh
+		// credential for the SAME gateway; commit/abort make
+		// the rotation all-or-nothing (see node_master.go).
+		if p == "/api/node/rotate-credential" ||
+			p == "/api/node/rotate-credential/commit" ||
+			p == "/api/node/rotate-credential/abort" {
+			ws.handleNodeRotateCredential(w, r)
+			return
+		}
 
 		// 3. DNS-over-HTTPS, a service endpoint rather than a web page.
 		if (p == "/dns-query" || strings.HasPrefix(p, "/dns-query/")) && ws.dohHandler != nil {
@@ -551,6 +561,14 @@ func (ws *WebServer) BuildHandler() http.Handler {
 		//    reachable only below the admin prefix.
 		if p == "/css/portal.css" || p == "/js/portal.js" || strings.HasPrefix(p, "/fonts/") {
 			ws.staticHandler().ServeHTTP(w, r)
+			return
+		}
+
+		// 4b. Neutral reseller sign-in surface: the address panel
+		// delivery cards hand buyers. Exact allowlist onto the
+		// reseller-scoped handlers; no admin route and no hidden
+		// admin path is reachable or revealed through it.
+		if ws.serveResellerPortal(w, r, inner, p) {
 			return
 		}
 
@@ -693,6 +711,13 @@ func (ws *WebServer) subscriberSurface() http.Handler {
 		}
 		if strings.HasPrefix(p, salesBotWebhookPath+"/") {
 			ws.handleResellerSalesBotWebhook(w, r)
+			return
+		}
+		// Panel delivery cards name the sales public origin, which
+		// may be this subscription listener: the neutral reseller
+		// sign-in surface must answer here too, or the delivered
+		// login address 404s on exactly the origin buyers got.
+		if ws.serveResellerPortal(w, r, inner, p) {
 			return
 		}
 		if strings.HasPrefix(p, "/sub/") ||
@@ -960,6 +985,7 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	mux.HandleFunc("/api/payg/settings", ws.requireAdminOnly(ws.handlePaygSettings))
 	mux.HandleFunc("/api/sales-panel", ws.requireAdminOnly(ws.handleSalesPanel))
 	mux.HandleFunc("/api/sales-panel/export.csv", ws.requireAdminOnly(ws.handleSalesPanelExport))
+	mux.HandleFunc("/api/sales-panel/receipt", ws.requireAdminOnly(ws.handleSalesPanelReceipt))
 	mux.HandleFunc("/api/settings/themes", ws.requireAdminOnly(ws.handleThemes))
 	mux.HandleFunc("/api/nodes", ws.requireAuth(ws.handleAdminNodes))
 	mux.HandleFunc("/api/nodes/", ws.requireAuth(ws.handleAdminNodes))

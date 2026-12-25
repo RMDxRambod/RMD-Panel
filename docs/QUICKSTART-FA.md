@@ -31,17 +31,21 @@ curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/inst
 ## نصب مجدد نود (تعمیر بدون کد تازه)
 
 اگر فایل یا سرویس نود نصب‌شده خراب شد ولی خرید و اتصالش سر جایش است،
-دستور آمادهٔ نصب مجدد را روی همان سرور بزنید:
+دستور آمادهٔ نصب مجدد را روی همان سرور بزنید. دو حالت توکن دارد:
 
 ```bash
-curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall
+# پیش‌فرض: همان توکن قبلی می‌ماند (بدون کد و تأیید تازه)
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes
+# با توکن جدید: توکن قبلی باطل می‌شود، همان هویت و زمان باقی‌مانده
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes --new-token
 ```
 
 باینری و سرویس و فایل‌ها از نو نصب می‌شوند، ولی هویت نود، اتصال به
 همان پنل، کاربران، مصرف و زمان باقی‌مانده دست نمی‌خورد؛ کد اتصال
 تازه لازم نیست، تأیید دوباره در پنل لازم نیست و دورهٔ تازه‌ای شروع
-نمی‌شود. نمونهٔ نصب‌شده خودکار پیدا می‌شود و اگر نود تازه بالا نیاید،
-وضعیت قبلی خودکار برمی‌گردد.
+نمی‌شود. نمونهٔ نصب‌شده خودکار پیدا می‌شود و اگر نود تازه بالا نیاید
+یا صدور توکن جدید شکست بخورد، توکن قبلی و وضعیت قبلی خودکار
+برمی‌گردد و کاربر قفل نمی‌شود.
 
 برای دیدن مصرف، فقط همین دستور را بزنید؛ اسم نود داخل دستور نوشته نمی‌شود:
 

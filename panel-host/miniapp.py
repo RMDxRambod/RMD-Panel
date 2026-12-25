@@ -356,8 +356,7 @@ def miniapp_url(app, conn, scope):
     reseller id. Returns '' when no usable https domain exists.
     """
     if scope == MAIN:
-        base = (app.cfg.get("central_url") or master.CENTRAL_URL)
-        base = str(base).rstrip("/")
+        base = master.public_base_url(app)
         if not base.startswith("https://"):
             return ""
         return base + "/miniapp?v=" + master.PANEL_VERSION
@@ -837,7 +836,17 @@ class MiniApp:
         url = dns_sales.subscription_url(self.app, conn, user,
                                          self.scope)
         password = ""
-        if user["reg_password_enc"]:
+        if not user["reg_password_hash"] and \
+                not user["reg_password_enc"]:
+            # Authenticated owner of a legacy subscription: mint
+            # the missing password here so they can see and use
+            # it instead of dead-ending at IP registration.
+            try:
+                password = master.ensure_user_reg_password(
+                    self.app, conn, user)
+            except Exception:
+                password = ""
+        elif user["reg_password_enc"]:
             password = master.decrypt_secret(
                 self.app, user["reg_password_enc"]) or ""
         ips = master.parse_registered_ips(user["registered_ip"]) \
@@ -1259,13 +1268,18 @@ class MiniApp:
     def _join_gate(self, conn, settings, user):
         if self.bot.is_admin(settings, user["id"], conn):
             return
-        missing = self.bot.join_missing(
+        missing, unverifiable = self.bot.join_check(
             settings, settings["token"], user["id"])
         if missing:
             raise MiniAppError(
                 "برای خرید اول در کانال‌های ربات عضو شوید: " +
                 "، ".join(c.get("title") or c.get("chat")
-                          for c in missing), 403)
+                          for c in missing) +
+                "؛ بعد از عضویت دوباره تلاش کنید.", 403)
+        # Unverifiable (bot not admin / wrong id / API error) is
+        # the shop's misconfiguration: never lock the buyer out
+        # of the mini-app for it. The bot gate explains the
+        # reason; the panel validation fixes the setting.
 
     def _pay(self, conn, settings, user, kind, amount, method,
              create, discount_code="", discount_off=0):
@@ -1376,7 +1390,7 @@ class MiniApp:
                 "external_amount":
                     dns_sales.order_external_amount(order)})
             conn.commit()
-            self.bot.notify_admin_order(
+            notified = self.bot.notify_admin_order(
                 conn, settings, settings["token"], order)
             shares = {
                 "wallet_amount":
@@ -1399,10 +1413,14 @@ class MiniApp:
             return dict(
                 {"status": "pending",
                  "order_code": dns_sales.order_code(order["id"]),
-                 "message": "🧾 رسید ثبت شد و در انتظار تأیید "
-                            "مدیر است." +
-                            (("\n" + split_line)
-                             if split_line else "")}, **shares)
+                 "message": (
+                     "🧾 رسید ثبت شد و در انتظار تأیید مدیر است."
+                     if notified else
+                     "🧾 رسید در پنل مدیر ثبت شد، ولی اعلان "
+                     "تلگرام مدیر ارسال نشد؛ اگر تأیید طول کشید "
+                     "به پشتیبانی پیام دهید و کد سفارش را بگویید.")
+                 + (("\n" + split_line)
+                    if split_line else "")}, **shares)
         if base.startswith("gateway:"):
             gateway_id = base.split(":", 1)[1]
             import gateways as gw
@@ -2079,7 +2097,16 @@ class MiniApp:
                 return result
             password = str(body.get("password") or "")
             expected = sub["reg_password_hash"] or ""
-            if not expected or not hmac.compare_digest(
+            if not expected:
+                raise MiniAppError(
+                    "برای این اشتراک هنوز رمز ثبت IP ساخته نشده "
+                    "است؛ رمز را از فروشنده بگیرید. نیازی به ساخت "
+                    "دوبارهٔ اشتراک نیست.", 403)
+            if not password:
+                raise MiniAppError(
+                    "رمز ثبت IP را که از فروشنده گرفته‌اید وارد "
+                    "کنید.", 403)
+            if not hmac.compare_digest(
                     master.node_secret_hash(password), expected):
                 raise MiniAppError("رمز ثبت IP اشتباه است.", 403)
             if master.user_status_key(sub, self.app.now()) != "active":

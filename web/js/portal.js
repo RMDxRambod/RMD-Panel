@@ -292,8 +292,10 @@
     var secretEl = document.getElementById('register-secret');
     var secret = secretEl ? secretEl.value.trim() : '';
     if (!secret) {
-      registerError(msg('register-fail'));
-      showToast(msg('register-fail'), 'is-bad');
+      // Empty field: say where the secret comes from (delivery card /
+      // seller), never the ambiguous generic failure.
+      registerError(msg('secret-empty'));
+      showToast(msg('secret-empty'), 'is-bad');
       if (secretEl) secretEl.focus();
       return;
     }
@@ -345,6 +347,10 @@
             registerError(msg('reason-quota')); showToast(msg('reason-quota'), 'is-bad');
           } else if (reason === 'conflict') {
             registerError(msg('reason-conflict')); showToast(msg('reason-conflict'), 'is-bad');
+          } else if (reason === 'secret_empty') {
+            registerError(msg('reason-secret-empty')); showToast(msg('reason-secret-empty'), 'is-bad');
+          } else if (reason === 'secret_not_issued') {
+            registerError(msg('reason-secret-not-issued')); showToast(msg('reason-secret-not-issued'), 'is-bad');
           } else if (reason === 'invalid') {
             registerError(msg('reason-invalid')); showToast(msg('reason-invalid'), 'is-bad');
           } else {

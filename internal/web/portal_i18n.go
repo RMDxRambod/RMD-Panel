@@ -212,10 +212,16 @@ type portalText struct {
 	// the subscriber actually reads when a bind is refused: telling someone with
 	// a lapsed plan that their secret was wrong sends them to the wrong problem.
 	MsgRegisterSuspended string
-	MsgRegisterExpired   string
-	MsgRegisterQuota     string
-	MsgRegisterConflict  string
-	StatusOverview       string
+	// Empty secret field / secret never issued: the two states that
+	// used to collapse into the ambiguous generic failure. Both say
+	// exactly where the secret comes from (the seller / delivery
+	// card), never "check the secret and address".
+	MsgSecretEmpty      string
+	MsgSecretNotIssued  string
+	MsgRegisterExpired  string
+	MsgRegisterQuota    string
+	MsgRegisterConflict string
+	StatusOverview      string
 }
 
 // portalFa is the default bundle. Where a term is one an operator will also read in
@@ -377,9 +383,11 @@ var portalFa = portalText{
 	LabelSecret:          "رمز ثبت (Registration Secret):",
 	PlaceholderSecret:    "رمز ثبت خود را اینجا وارد کنید",
 	BtnRegister:          "ثبت آی‌پی من",
-	HintSecret:           "رمز ثبت را اپراتور شما هنگام فروش اشتراک تحویل داده است. با هر بار ری‌استارت مودم، همین صفحه را باز کنید، رمز را وارد کنید و دکمه را بزنید.",
+	HintSecret:           "رمز ثبت روی کارت تحویل اشتراک (کنار لینک) نوشته شده است؛ اگر آن را ندارید از فروشنده بگیرید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید، رمز را وارد کنید و دکمه را بزنید.",
 	MsgRegisterOK:        "آی‌پی جدید با موفقیت ثبت شد!",
-	MsgRegisterFail:      "ثبت آی‌پی ناموفق بود — رمز و آدرس را بررسی کنید.",
+	MsgRegisterFail:      "ثبت آی‌پی انجام نشد؛ اینترنت‌تان را بررسی و دوباره تلاش کنید. اگر باز هم نشد به فروشنده پیام بدهید.",
+	MsgSecretEmpty:       "رمز ثبت را وارد کنید؛ رمز روی کارت تحویل اشتراک کنار لینک است و اگر آن را ندارید از فروشنده بگیرید.",
+	MsgSecretNotIssued:   "برای اشتراک شما رمز ثبت صادر نشده بود و همین حالا صادر شد؛ آن را از فروشنده بگیرید و دوباره تلاش کنید. آی‌پی هنوز ثبت نشده است.",
 	MsgRegisterDenied:    "رمز ثبت اشتباه است یا لینک نامعتبر است.",
 	MsgRegisterSuspended: "این اشتراک توسط اپراتور غیرفعال شده است. با پشتیبانی تماس بگیرید.",
 	MsgRegisterExpired:   "این اشتراک منقضی شده است. برای تمدید با پشتیبانی تماس بگیرید.",
@@ -541,9 +549,11 @@ var portalEn = portalText{
 	LabelSecret:          "Registration secret:",
 	PlaceholderSecret:    "Paste your registration secret here",
 	BtnRegister:          "Register my IP",
-	HintSecret:           "Your provider handed you the registration secret when you bought the plan. After a modem reset, open this page, paste the secret, and press the button.",
+	HintSecret:           "The registration secret is on your delivery card, next to the link; if you do not have it, ask your seller. After a modem reset, open this page, paste the secret, and press the button.",
 	MsgRegisterOK:        "Your new IP address was registered!",
-	MsgRegisterFail:      "Registration failed — check the secret and try again.",
+	MsgRegisterFail:      "Registration did not go through; check your connection and try again. If it still fails, message your seller.",
+	MsgSecretEmpty:       "Enter your registration secret; it is on the delivery card next to the link. If you do not have it, ask your seller for it.",
+	MsgSecretNotIssued:   "No registration secret had been issued for your subscription; one has just been issued. Ask your seller for it and try again. Your IP is not registered yet.",
 	MsgRegisterDenied:    "Wrong registration secret, or an invalid link.",
 	MsgRegisterSuspended: "This subscription has been suspended by the operator. Please contact support.",
 	MsgRegisterExpired:   "This subscription has expired. Please contact support to renew it.",

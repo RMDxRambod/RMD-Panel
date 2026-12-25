@@ -3166,6 +3166,18 @@ def reseller_domain(app, conn):
     return sibling or RESELLER_DOMAIN
 
 
+def public_base_url(app):
+    """Scheme+host of the central panel URL, never its path.
+
+    Buyer-facing links (subscription, mini-app, payment callback)
+    are built from this: a central_url carrying a path (a hidden
+    admin path, a sub-directory install) must neither leak that
+    path to buyers nor produce dead links like
+    ``https://host/secret/sub/<token>``."""
+    host = normalize_host_domain(app.cfg.get("central_url"))
+    return "https://" + host if host else CENTRAL_URL
+
+
 def reseller_login_url(app, conn):
     return "https://" + reseller_domain(app, conn) + "/reseller/login"
 
@@ -3191,8 +3203,7 @@ def subscription_url(app, conn, user, token=None, reseller_id=None):
                 reseller["sub_tls_status"] == "active":
             return "https://" + reseller["sub_domain"] + "/sub/" + token
         return "https://" + reseller_domain(app, conn) + "/sub/" + token
-    base = (app.cfg.get("central_url") or CENTRAL_URL).rstrip("/")
-    return base + "/sub/" + token
+    return public_base_url(app) + "/sub/" + token
 
 
 def admin_login_url(app):
@@ -4316,8 +4327,7 @@ def telegram_send_document(token, chat_id, filename, content, caption="",
 
 
 def bot_webhook_url(app):
-    return (app.cfg.get("central_url") or CENTRAL_URL).rstrip("/") \
-        + "/telegram/webhook"
+    return public_base_url(app) + "/telegram/webhook"
 
 
 def _sanitize_bot_error(error, *tokens):
@@ -4539,6 +4549,19 @@ class PanelApp:
                     startup=True)
             except Exception:
                 logger.exception("update journal recovery failed")
+            # Legacy/restored users without an IP-registration
+            # password (or subscription token) get one now, so
+            # the portal never dead-ends and the admin can see /
+            # copy it in the delivery card. Best-effort: a secret
+            # storage failure must not block boot.
+            try:
+                backfill_user_reg_passwords(self, conn)
+            except Exception:
+                logger.exception("reg-password backfill failed")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
         finally:
             conn.close()
 
@@ -5938,6 +5961,14 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
         counts["settings"] = restored_settings
         _migrate_gaming_only(conn)
         _repair_duplicate_domains_and_wallet_tx(conn)
+        # A plain (secret-less) backup restores users with no
+        # subscription token / IP password; mint fresh ones in
+        # the same transaction so no restored buyer dead-ends at
+        # the portal. Existing secrets are never rotated here.
+        try:
+            backfill_user_reg_passwords(app, conn, commit=False)
+        except Exception:
+            logger.exception("restore reg-password backfill failed")
     except sqlite3.IntegrityError as exc:
         conn.execute("ROLLBACK TO rmd_restore")
         conn.execute("RELEASE rmd_restore")
@@ -6200,6 +6231,9 @@ def _sales_periodic(app, conn, transport=None):
                 pass  # step committed; savepoint already gone
             if name == "sales_reminders":
                 sent = value or 0
+            # Release the write lock between network-sending
+            # steps (see process_periodic).
+            conn.commit()
         except Exception:
             try:
                 conn.execute("ROLLBACK TO rmd_sales_periodic")
@@ -6293,16 +6327,35 @@ def prune_retention(conn, now, batch=5000):
             continue
         cutoff = now - age
         params = tuple(cutoff for _ in range(where.count("?")))
+        sql = ("DELETE FROM %s WHERE rowid IN "
+               "(SELECT rowid FROM %s WHERE %s LIMIT ?)"
+               % (table, table, where))
         try:
-            cursor = conn.execute(
-                "DELETE FROM %s WHERE rowid IN "
-                "(SELECT rowid FROM %s WHERE %s LIMIT ?)"
-                % (table, table, where), params + (batch,))
+            cursor = conn.execute(sql, params + (batch,))
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                logger.exception(
+                    "retention prune failed for %s", table)
+                continue
+            # Stale snapshot: refresh the transaction and retry
+            # this table once instead of logging a failure.
+            conn.rollback()
+            time.sleep(0.2)
+            try:
+                cursor = conn.execute(sql, params + (batch,))
+            except sqlite3.Error:
+                logger.exception(
+                    "retention prune failed for %s", table)
+                continue
         except sqlite3.Error:
             logger.exception("retention prune failed for %s", table)
             continue
         if cursor.rowcount:
             deleted[table] = deleted.get(table, 0) + cursor.rowcount
+            # Commit per table: a long multi-table delete
+            # transaction is exactly what made concurrent user
+            # creation fail with "database is locked".
+            conn.commit()
     return deleted
 
 
@@ -6318,7 +6371,7 @@ def process_periodic(app, conn, transport=None):
     """
     result = {"reminders": 0, "errors": {}}
 
-    def run(name, fn, default=None):
+    def run(name, fn, default=None, _retried=False):
         conn.execute("SAVEPOINT rmd_periodic")
         try:
             value = fn()
@@ -6326,6 +6379,10 @@ def process_periodic(app, conn, transport=None):
                 conn.execute("RELEASE rmd_periodic")
             except sqlite3.Error:
                 pass  # step committed; savepoint already gone
+            # Commit between steps: steps do network sends, and a
+            # write transaction held across them starves every
+            # other worker ("database is locked" on user create).
+            conn.commit()
             return value
         except Exception as exc:
             try:
@@ -6333,6 +6390,15 @@ def process_periodic(app, conn, transport=None):
                 conn.execute("RELEASE rmd_periodic")
             except Exception:
                 conn.rollback()
+            if not _retried and isinstance(
+                    exc, sqlite3.OperationalError) and \
+                    "locked" in str(exc).lower():
+                # Stale read snapshot (SQLITE_BUSY_SNAPSHOT):
+                # busy_timeout cannot retry it, a fresh
+                # transaction can. One retry only.
+                conn.rollback()
+                time.sleep(0.2)
+                return run(name, fn, default, _retried=True)
             logger.exception("periodic step %s failed", name)
             result["errors"][name] = str(exc)[:300]
             return default
@@ -12356,7 +12422,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         '<p>%s</p><p class="mono">curl -fsSL '
         'https://github.com/RMDxRambod/RMD-Panel/releases/latest/'
         'download/install-rmd-node.sh | sudo bash -s -- install</p>'
-        '<p class="muted small">%s</p></div>'
+        '<p class="muted small">%s</p>%s</div>'
         % ("Node connection guide: create a node in Servers, copy its "
            "one-time join code, run the installer on the node server, "
            "enter this panel address and the code, then approve it here."
@@ -12367,7 +12433,8 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
            "The DNS engine, live queries and DoH run on the node/server "
            "itself, not on shared hosting." if en else
            "موتور DNS، کوئری زنده و DoH روی خود نود/سرور اجرا می‌شوند، "
-           "نه روی هاست اشتراکی."))
+           "نه روی هاست اشتراکی.",
+           _node_reinstall_html(lang)))
     return (nodes_card + stats_card + diagnostics_card + games_card
             + plan_rules_card + rules_card + rest_card
             + api_keys_card + webhooks_card + admins_card
@@ -15822,6 +15889,156 @@ def _approval_badge(gateway, lang):
     return '<span class="badge %s">%s</span>' % (css, label)
 
 
+NODE_INSTALLER_URL = (
+    "https://github.com/RMDxRambod/RMD-Panel/releases/latest/"
+    "download/install-rmd-node.sh")
+
+
+def _node_reinstall_commands(name):
+    """(same-token command, new-token command, placeholder_used).
+
+    Only a name the installer itself accepts (lowercase letter,
+    then lowercase/digits/dash, max 20) is embedded; any other
+    panel-side gateway name gets the <نام-نود> placeholder so a
+    copied command can never carry shell syntax or a wrong name.
+    No credential/token value is ever part of these commands.
+    """
+    safe = name if name and re.fullmatch(
+        r"[a-z][a-z0-9-]{0,19}", str(name)) else None
+    shown = safe or "<نام-نود>"
+    base = ("curl -fsSL %s | sudo bash -s -- reinstall "
+            "--name %s --yes" % (NODE_INSTALLER_URL, shown))
+    return base, base + " --new-token", safe is None
+
+
+def _node_token_status_text(gateway, now, lang):
+    """Clear token/rotation + connection status from stored data.
+
+    Reads only state fields (approval, whether a credential /
+    pending delivery exists, rotation time, last heartbeat) —
+    never a raw token, hash or encrypted copy.
+    """
+    if gateway is None:
+        return ""
+    en = lang == "en"
+    approval = _row_value(gateway, "approval_status") or ""
+    has_final = bool(_row_value(gateway, "credential_hash"))
+    pending_delivery = bool(
+        _row_value(gateway, "pending_credential_enc"))
+    rotated_at = _row_value(gateway, "credential_rotated_at")
+    if approval == "approved" and has_final and pending_delivery:
+        token = (
+            "a new token is issued and waiting for the node to "
+            "confirm it; the old token keeps working until the "
+            "first connection with the new one, then it dies"
+            if en else
+            "توکن جدید صادر شده و منتظر تأیید نود است؛ توکن قبلی تا "
+            "اولین اتصال با توکن جدید کار می‌کند و بعد باطل می‌شود")
+    elif approval == "approved" and has_final:
+        token = (
+            "the current token is final and confirmed; no "
+            "rotation is pending" if en else
+            "توکن فعلی نهایی و تأییدشده است؛ چرخشی در انتظار نیست")
+    elif approval == "pending_approval" or _row_value(
+            gateway, "provisional_credential_hash"):
+        token = (
+            "awaiting approval; no final token yet, so "
+            "--new-token applies only after approval" if en else
+            "در انتظار تأیید است و توکن نهایی هنوز صادر نشده؛ "
+            "--new-token فقط بعد از تأیید کاربرد دارد")
+    else:
+        token = (
+            "no token is issued (or it was revoked); reinstall "
+            "alone will not reconnect this node — issue a new "
+            "join code and install with it" if en else
+            "توکنی صادر نشده یا باطل شده است؛ نصب مجدد به‌تنهایی "
+            "این نود را وصل نمی‌کند، کد اتصال جدید بسازید و با "
+            "همان نصب کنید")
+    if rotated_at:
+        token += ("; last rotation %s" % fmt_ts(rotated_at, lang)
+                  if en else
+                  "؛ آخرین چرخش %s" % fmt_ts(rotated_at, lang))
+    status_key = gateway_status_key(gateway, now)
+    conn_labels = {
+        "online": "online" if en else "آنلاین",
+        "degraded": "online (degraded)" if en else "آنلاین (ناسالم)",
+        "offline": "offline" if en else "آفلاین",
+        "disabled": "disabled" if en else "غیرفعال",
+        "pending_join": "not connected yet" if en else
+        "هنوز وصل نشده",
+        "awaiting_join": "not connected yet" if en else
+        "هنوز وصل نشده",
+        "pending_approval": "connected, awaiting approval" if en
+        else "وصل شده، در انتظار تأیید",
+        "rejected": "rejected" if en else "ردشده",
+    }
+    return "%s: %s · %s: %s (%s: %s)" % (
+        "Token status" if en else "وضعیت توکن", token,
+        "Connection" if en else "اتصال",
+        conn_labels.get(status_key, status_key),
+        "last heartbeat" if en else "آخرین اتصال خودکار",
+        ago_text(_row_value(gateway, "last_heartbeat_at"), now, lang))
+
+
+def _node_reinstall_html(lang, gateway=None, now=None):
+    """Both reinstall token modes, shown wherever node install /
+    reinstall commands appear (admin + reseller). Copyable text
+    only — no button starts anything from the panel."""
+    en = lang == "en"
+    same_cmd, new_cmd, placeholder = _node_reinstall_commands(
+        _row_value(gateway, "name") if gateway is not None else None)
+    status_html = ""
+    if gateway is not None and now is not None:
+        status_html = '<p class="muted small">%s</p>' % esc(
+            _node_token_status_text(gateway, now, lang))
+
+    def block(title, explain, command):
+        return (
+            '<p><b>%s</b><br><span class="muted small">%s</span></p>'
+            '<div class="keybox" dir="ltr">%s</div>'
+            '<p><button class="btn ghost small" type="button" '
+            'data-copy="%s" data-copied="%s">%s</button></p>'
+            % (esc(title), esc(explain), esc(command), esc(command),
+               "Copied ✓" if en else "کپی شد ✓",
+               "Copy command" if en else "کپی دستور"))
+
+    return (
+        '<h3>%s</h3><p class="muted small">%s</p>%s%s%s%s'
+        % ("Reinstall / update node & token rotation" if en else
+           "نصب مجدد / آپدیت نود و چرخش توکن",
+           "For a node already installed on its server and "
+           "connected to this panel; run the command on the node "
+           "server. Either way the node identity, users, usage "
+           "and remaining time are preserved." if en else
+           "برای نودی که از قبل روی سرورش نصب و به همین پنل وصل "
+           "است؛ دستور را روی سرور نود اجرا کنید. در هر دو حالت "
+           "هویت نود، کاربران، مصرف و زمان باقی‌مانده حفظ می‌شود.",
+           status_html,
+           block(
+               "1) Same token as before (default)" if en else
+               "۱) همان توکن قبلی (پیش‌فرض)",
+               "The current token is kept; no new join code and "
+               "no re-approval are needed." if en else
+               "توکن فعلی نگه داشته می‌شود؛ کد اتصال تازه و تأیید "
+               "دوباره لازم نیست.",
+               same_cmd),
+           block(
+               "2) New token (token rotation)" if en else
+               "۲) توکن جدید (چرخش توکن)",
+               "A fresh token is issued and the old token is "
+               "revoked; the same identity, remaining time and "
+               "data are preserved and no re-approval is needed."
+               if en else
+               "توکن تازه صادر و توکن قبلی باطل می‌شود؛ همان هویت "
+               "و تایم و داده حفظ می‌شود و تأیید دوباره لازم نیست.",
+               new_cmd),
+           ('<p class="muted small">%s</p>' % esc(
+               "Replace <نام-نود> with the installed node's name "
+               "on its server." if en else
+               "به‌جای <نام-نود> نام نصب‌شدهٔ نود روی سرورش را "
+               "بگذارید.")) if placeholder else ""))
+
+
 def _node_form_fields(lang, values=None):
     """Logical-node form fields (add + edit modals share this)."""
     en = lang == "en"
@@ -16691,6 +16908,7 @@ def handle_nodes(app, req, conn):
             '<dt>%s</dt><dd>%s</dd>'
             '<dt>%s</dt><dd>%s (%s: %s)</dd>'
             '</dl>'
+            '%s'
             '<h3>%s (%d)</h3>%s%s%s%s'
             '</div>'
             % (esc(gw["name"]), _gateway_badge(gw, now, lang),
@@ -16727,6 +16945,8 @@ def handle_nodes(app, req, conn):
                "Config version" if en else "نسخهٔ تنظیمات",
                int(gw["config_version"]),
                "applied" if en else "اعمال‌شده", esc(applied_text),
+               _node_reinstall_html(lang, gw, now)
+               if _is_admin_role(req) else "",
                "Logical nodes" if en else "نودها", len(nodes),
                ('<div class="table-wrap">'
                 '<table class="responsive node-table">'
@@ -16820,7 +17040,7 @@ def join_code_shown_page(req, gateway, raw_code, rotated=False):
         '<div class="keybox">%s</div>'
         '<p class="muted small">%s<br><span class="mono">POST %s'
         '/api/node/join</span></p>'
-        '<p class="muted small">%s</p>'
+        '<p class="muted small">%s</p>%s'
         '<div class="form-foot">'
         '<a class="btn ghost" href="/admin/nodes">%s</a>'
         '<button class="btn" type="button" data-copy="%s" '
@@ -16849,6 +17069,7 @@ def join_code_shown_page(req, gateway, raw_code, rotated=False):
             "خروجی وصل می‌شود، بعد در انتظار تأیید می‌ماند. در بخش "
             "نودها تأییدش کنید تا کلید اتصالٔ نهایی و تنظیمات تحویل "
             "شود."),
+           _node_reinstall_html(lang, gateway, int(time.time())),
            "Back to nodes" if en else "بازگشت به نودها",
            esc(raw_code),
            "Copied ✓" if en else "کپی شد ✓",
@@ -19190,6 +19411,7 @@ def parse_node_user_form(req, existing_registered_ip="",
     plan = normalize_plan(form.get("plan") or "gaming")
     if plan is None:
         return None, "Invalid plan." if en else "پلن معتبر نیست."
+    billing_mode = (form.get("billing_mode") or "").strip().lower()
     # Registered IPs are owned by the subscription self-service flow.
     # Ignore any submitted value so create starts empty and edit keeps
     # the IPs already registered by the user.
@@ -19358,6 +19580,17 @@ def handle_node_user_create(app, req, conn):
         return fail( "This username already exists on the logical node."
             if en else
             "این نام کاربری روی این نود قبلاً هست.")
+    try:
+        # Token + IP password exist from creation, in the same
+        # transaction: the delivery card only displays them.
+        mint_user_delivery_secrets(app, conn, new_user_id)
+    except Exception:
+        conn.rollback()
+        return fail(
+            "Secure secret storage is unavailable; the user was "
+            "not created." if en else
+            "ذخیره‌سازی امن رمز در دسترس نیست؛ کاربر ساخته نشد.",
+            status=503)
     bump_gateway_config(conn, node["gateway_id"], now)
     log_node_event(conn, node["gateway_id"], "user_assigned",
                    "tenant=%s username=%s plan=%s" % (
@@ -22412,7 +22645,7 @@ def _reseller_join_code_page(req, reseller, gateway, raw_code):
         '<p>%s</p><div class="keybox">%s</div>'
         '<p class="muted small">%s</p>'
         '<h3>%s</h3><div class="keybox">%s</div>'
-        '<ol><li>%s</li><li>%s</li><li>%s</li></ol>'
+        '<ol><li>%s</li><li>%s</li><li>%s</li></ol>%s'
         '<p><a class="btn" href="/reseller/nodes">%s</a></p></div>'
         % ("Connect my node" if en else "اتصال نود من",
            esc(gateway["name"]),
@@ -22440,6 +22673,7 @@ def _reseller_join_code_page(req, reseller, gateway, raw_code):
            if en else
            "برگردید همین‌جا و سرور در انتظار تأیید را تأیید کنید. "
            "تا قبل از تأیید، سرویس و تنظیمات کاربر فعال نیست.",
+           _node_reinstall_html(lang, gateway, int(time.time())),
            "Back to my node" if en else "بازگشت به نود من"))
     return respond(req, 200, reseller_page(
         req, reseller, "Connect my node" if en else "اتصال نود من",
@@ -22564,6 +22798,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
             '<dl><dt>%s</dt><dd>%s</dd><dt>%s</dt><dd>%s</dd>'
             '<dt>%s</dt><dd class="mono">%s</dd>'
             '<dt>%s</dt><dd>%s</dd></dl>'
+            '%s'
             '<div class="card-foot">%s</div>'
             '<div class="table-wrap"><table class="responsive">'
             '<tbody>%s</tbody></table></div>'
@@ -22592,6 +22827,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
                esc(gateway["instance_id"] or "—"),
                "Usage" if en else "مصرف",
                esc(human_bytes(gateway["usage_bytes"])),
+               _node_reinstall_html(lang, gateway, now),
                "".join(actions), "".join(node_rows),
                csrf_field(csrf), gid,
                "New logical node name" if en else
@@ -23391,6 +23627,14 @@ def handle_reseller_user_create(app, req, conn, reseller):
         return _reseller_user_error(
             req, reseller,
             "This username already exists on the logical node.")
+    try:
+        mint_user_delivery_secrets(app, conn, new_user_id)
+    except Exception:
+        conn.rollback()
+        return _reseller_user_error(
+            req, reseller,
+            "Secure secret storage is unavailable; the user was "
+            "not created.", status=503)
     track_reseller_user_billing(
         conn, new_user_id, reseller["id"], now)
     bump_gateway_config(conn, node["gateway_id"], now)
@@ -25311,6 +25555,70 @@ def _gallery_html(lang, base, csrf, active_id, resellers=None,
                "".join(cards), assign))
 
 
+def _unescape_theme_html(text):
+    """Undo HTML-escaping of a whole theme or of its <style> block.
+
+    A theme copied from a rendered/escaped source (or carried over
+    from another panel's export) arrives as ``&lt;style&gt;:root{...``
+    and used to be stored and served verbatim, so buyers saw raw CSS
+    text at the top of the subscription page instead of a styled
+    page. A fully escaped document is unescaped (repeatedly, for
+    double-escaping); in a real document only escaped <style>
+    blocks are restored, so legitimate ``&lt;`` text stays text.
+    The result always goes through sanitize_theme_html afterwards,
+    so unescaping can never resurrect a script."""
+    text = text or ""
+    if "&lt;" not in text:
+        return text
+    real_tag = re.search(
+        r"<(html|head|body|style|div|section|main)\b", text,
+        re.IGNORECASE)
+    if not real_tag and re.search(
+            r"&lt;(html|head|body|style|div|section|main)\b", text,
+            re.IGNORECASE):
+        for _ in range(3):
+            unescaped = html.unescape(text)
+            if unescaped == text or "&lt;" not in unescaped or \
+                    re.search(r"<(html|head|body|style|div)\b",
+                              unescaped, re.IGNORECASE):
+                return unescaped
+            text = unescaped
+        return text
+
+    def restore_style(match):
+        return "<style>%s</style>" % html.unescape(match.group(1))
+
+    return re.sub(
+        r"&lt;style\b[^&]*?&gt;(.*?)&lt;/style\s*&gt;",
+        restore_style, text, flags=re.IGNORECASE | re.DOTALL)
+
+
+def _relocate_theme_styles(html_text):
+    """Move every <style> block into <head> (order preserved).
+
+    ZIP imports append the bundled CSS after the document, and
+    fragment themes carry their style in <body>; both must end up
+    as real head styles, never as stray markup after </html>."""
+    head = re.search(r"<head\b[^>]*>(.*?)</head\s*>", html_text,
+                     re.IGNORECASE | re.DOTALL)
+    if not head:
+        return html_text
+    styles = []
+
+    def collect(match):
+        if head.start(1) <= match.start() < head.end(1):
+            return match.group(0)
+        styles.append(match.group(0))
+        return ""
+
+    cleaned = re.sub(r"<style\b[^>]*>.*?</style\s*>", collect,
+                     html_text, flags=re.IGNORECASE | re.DOTALL)
+    if not styles:
+        return html_text
+    idx = cleaned.lower().rfind("</head>")
+    return cleaned[:idx] + "".join(styles) + cleaned[idx:]
+
+
 def sanitize_theme_html(raw):
     """Strip scripts/embeds/forms/handlers/external resources.
 
@@ -25318,7 +25626,7 @@ def sanitize_theme_html(raw):
     removing imports and external url() references.
     """
     removed = []
-    html_text = raw or ""
+    html_text = _unescape_theme_html(raw or "")
     for tag in ("script", "iframe", "object", "embed", "form",
                 "noscript", "template", "svg", "math", "base",
                 "link", "meta", "title"):
@@ -25378,7 +25686,8 @@ def sanitize_theme_html(raw):
         r"\sstyle\s*=\s*(?:\"[^\"]*(?:expression|javascript:)[^\"]*\"|"
         r"'[^']*(?:expression|javascript:)[^']*')",
         "", html_text, flags=re.IGNORECASE)
-    return html_text.strip(), sorted(set(removed))
+    return _relocate_theme_styles(html_text.strip()), \
+        sorted(set(removed))
 
 
 def convert_imported_subscription_theme(raw):
@@ -25411,7 +25720,7 @@ def convert_imported_subscription_theme(raw):
                      "\"utf-8\"><meta name=\"viewport\" content="
                      "\"width=device-width,initial-scale=1\"></head>"
                      "<body>%s</body></html>" % converted)
-    return converted, {"removed": removed,
+    return _relocate_theme_styles(converted), {"removed": removed,
                        "mapped": sorted(set(mapped)),
                        "unknown_variables": sorted(set(unknown))}
 
@@ -25422,43 +25731,94 @@ def render_theme_tokens(html_text, values):
     return re.sub(r"\{\{\s*([a-z_]+)\s*\}\}", replace, html_text)
 
 
-def ensure_user_sub_token(app, conn, user):
-    """Raw subscription token for display; hash+encrypted at rest."""
+def _ensure_user_secret(app, conn, user, hash_col, enc_col,
+                        make_raw, commit=True):
     fresh = conn.execute(
         "SELECT * FROM node_users WHERE id=?", (user["id"],)).fetchone()
     if fresh is not None:
         user = fresh
-    if user["sub_token_enc"]:
-        raw = decrypt_secret(app, user["sub_token_enc"])
+    if user[enc_col]:
+        raw = decrypt_secret(app, user[enc_col])
         if raw:
+            if user[hash_col] != node_secret_hash(raw):
+                # Encrypted copy exists but the hash the portal
+                # checks is missing/stale: the buyer typed the
+                # right password and was still rejected. Repair
+                # the hash from the encrypted copy.
+                conn.execute(
+                    "UPDATE node_users SET %s=? WHERE id=?"
+                    % hash_col,
+                    (node_secret_hash(raw), user["id"]))
+                if commit:
+                    conn.commit()
             return raw
-    raw = "rmd_sub_" + secrets.token_urlsafe(24)
+    raw = make_raw()
     conn.execute(
-        "UPDATE node_users SET sub_token_hash=?,sub_token_enc=? "
-        "WHERE id=?",
+        "UPDATE node_users SET %s=?,%s=? WHERE id=?"
+        % (hash_col, enc_col),
         (node_secret_hash(raw), encrypt_secret(app, raw), user["id"]))
-    conn.commit()
+    if commit:
+        conn.commit()
     return raw
 
 
-def ensure_user_reg_password(app, conn, user):
+def ensure_user_sub_token(app, conn, user, commit=True):
+    """Raw subscription token for display; hash+encrypted at rest."""
+    return _ensure_user_secret(
+        app, conn, user, "sub_token_hash", "sub_token_enc",
+        lambda: "rmd_sub_" + secrets.token_urlsafe(24),
+        commit=commit)
+
+
+def ensure_user_reg_password(app, conn, user, commit=True):
     """IP-registration password; hash + encrypted at rest, shown
     only to the owning admin/reseller."""
-    fresh = conn.execute(
-        "SELECT * FROM node_users WHERE id=?", (user["id"],)).fetchone()
-    if fresh is not None:
-        user = fresh
-    if user["reg_password_enc"]:
-        raw = decrypt_secret(app, user["reg_password_enc"])
-        if raw:
-            return raw
-    raw = secrets.token_urlsafe(9)
-    conn.execute(
-        "UPDATE node_users SET reg_password_hash=?,"
-        "reg_password_enc=? WHERE id=?",
-        (node_secret_hash(raw), encrypt_secret(app, raw), user["id"]))
-    conn.commit()
-    return raw
+    return _ensure_user_secret(
+        app, conn, user, "reg_password_hash", "reg_password_enc",
+        lambda: secrets.token_urlsafe(9), commit=commit)
+
+
+def mint_user_delivery_secrets(app, conn, user_id):
+    """Mint subscription token + IP password inside the caller's
+    transaction (creation paths). Every user must have both from
+    the moment the row exists; the caller commits."""
+    user = conn.execute(
+        "SELECT * FROM node_users WHERE id=?", (user_id,)).fetchone()
+    if user is None:
+        raise ValueError("user not found for secret mint")
+    ensure_user_sub_token(app, conn, user, commit=False)
+    ensure_user_reg_password(app, conn, user, commit=False)
+
+
+def backfill_user_reg_passwords(app, conn, commit=True):
+    """Give every legacy/restored user missing delivery secrets a
+    fresh subscription token / IP password.
+
+    Only rows where BOTH the hash and the encrypted copy are empty
+    are minted: a hash-only row may be a password the buyer already
+    knows, and silently rotating it would lock them out (the admin
+    can still regenerate explicitly). Best-effort per row so one
+    bad row never blocks boot or a restore. Returns rows fixed."""
+    rows = conn.execute(
+        "SELECT id,sub_token_hash,sub_token_enc,reg_password_hash,"
+        "reg_password_enc FROM node_users WHERE "
+        "(reg_password_hash='' AND reg_password_enc='') OR "
+        "(sub_token_hash='' AND sub_token_enc='')").fetchall()
+    fixed = 0
+    for row in rows:
+        try:
+            if not row["sub_token_hash"] and not row["sub_token_enc"]:
+                ensure_user_sub_token(app, conn, row, commit=False)
+            if not row["reg_password_hash"] and \
+                    not row["reg_password_enc"]:
+                ensure_user_reg_password(app, conn, row, commit=False)
+            fixed += 1
+        except Exception:
+            logger.exception(
+                "reg-password backfill failed for a user")
+    if fixed and commit:
+        conn.commit()
+    return fixed
 
 
 def regenerate_user_reg_password(app, conn, user):
@@ -25598,6 +25958,17 @@ def register_ip_form_html(req, token, current_ip, message="",
         note = ('<p role="%s" style="color:%s;margin:8px 0">%s</p>'
                 % ("status" if ok else "alert",
                    "#22c55e" if ok else "#ef4444", esc(message)))
+    if user is not None and "reg_password_hash" in user.keys() \
+            and not user["reg_password_hash"]:
+        note += ('<p role="alert" style="color:#f59e0b;margin:8px 0">'
+                 '%s</p>' % esc(
+                     "No registration password exists for this "
+                     "subscription yet — ask the seller for it; "
+                     "your subscription does not need to be "
+                     "recreated." if en else
+                     "برای این اشتراک هنوز رمز ثبت IP ساخته نشده "
+                     "است؛ رمز را از فروشنده بگیرید. نیازی به ساخت "
+                     "دوبارهٔ اشتراک نیست."))
     ips = parse_registered_ips(user["registered_ip"]) if user else []
     cap = max(1, int(user["max_clients"] or 1)) if user else 1
     count_text = ("%d of %d IPs registered" % (len(ips), cap)
@@ -25860,7 +26231,12 @@ def subscription_page(req, conn, user, reseller, sample=False,
     theme_html = "" if force_theme_id else \
         active_theme_html(conn, reseller)
     if theme_html:
-        body = render_theme_tokens(theme_html, values)
+        # Re-sanitize at render: a legacy row stored HTML-escaped
+        # (raw CSS text on the page) or with styles after </html>
+        # is repaired here, and unescaping can never resurrect a
+        # script because sanitize strips it again.
+        body = render_theme_tokens(
+            sanitize_theme_html(theme_html)[0], values)
         # Every theme (built-in/custom/converted) gets the standard
         # IP-registration form with password + clear button.
         form_html = register_ip_form_html(
@@ -26015,7 +26391,31 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         return json_respond(req, 404, {"status": "not_found"})
     password = req.form.get("reg_password") or ""
     expected = user["reg_password_hash"] or ""
-    if not expected or not hmac.compare_digest(
+    if not expected:
+        # No password was ever minted for this subscription (a
+        # legacy/restored row the backfill could not fix). Never
+        # call the buyer's input "wrong": tell them exactly where
+        # the password comes from, and do not count this against
+        # the rate limit.
+        return subscription_page(
+            req, conn, user, reseller, sub_token=token, status=403,
+            reg_message=(
+                "No IP registration password exists for this "
+                "subscription yet. Ask the seller for your "
+                "registration password, then register here — "
+                "your subscription does not need to be recreated."
+                if en else
+                "برای این اشتراک هنوز رمز ثبت IP ساخته نشده است؛ "
+                "رمز ثبت IP را از فروشنده بگیرید و همین‌جا ثبت "
+                "کنید. نیازی به ساخت دوبارهٔ اشتراک نیست."))
+    if not password:
+        return subscription_page(
+            req, conn, user, reseller, sub_token=token, status=403,
+            reg_message=(
+                "Enter the IP registration password you received "
+                "from the seller." if en else
+                "رمز ثبت IP را که از فروشنده گرفته‌اید وارد کنید."))
+    if not hmac.compare_digest(
             node_secret_hash(password), expected):
         app.record_attempt(conn, "reg_ip", req.ip, False,
                            subject=token_subject)
@@ -26737,7 +27137,7 @@ def handle_admin_theme_action(app, req, conn, theme_id, action):
                   "node_name": "Tenant A"}
         return respond(
             req, 200,
-            render_theme_tokens(theme["html"], values).encode("utf-8"),
+            render_theme_tokens(sanitize_theme_html(theme["html"])[0], values).encode("utf-8"),
             extra_headers=[("Content-Security-Policy",
                             themed_portal_csp(req))])
     if action == "activate":
@@ -26843,7 +27243,7 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
         values = subscription_values(conn, user, reseller, req)
         return respond(
             req, 200,
-            render_theme_tokens(theme["html"], values).encode("utf-8"),
+            render_theme_tokens(sanitize_theme_html(theme["html"])[0], values).encode("utf-8"),
             extra_headers=[("Content-Security-Policy",
                             themed_portal_csp(req))])
     if reseller["sub_locked"] and action in ("activate", "delete"):
@@ -28667,6 +29067,22 @@ def _rest_delivery_fields(app, conn, user, identity=None):
     if identity is not None and not api_scope_ok(
             identity, "clients:write"):
         return fields
+    # A legacy user whose secrets were never minted (both columns
+    # empty) gets them now instead of an empty delivery; a
+    # hash-only secret is never silently rotated here.
+    try:
+        if "sub_token_hash" in user.keys() \
+                and not user["sub_token_hash"] \
+                and not user["sub_token_enc"]:
+            ensure_user_sub_token(app, conn, user)
+            user = get_node_user(conn, user["id"]) or user
+        if "reg_password_hash" in user.keys() \
+                and not user["reg_password_hash"] \
+                and not user["reg_password_enc"]:
+            ensure_user_reg_password(app, conn, user)
+            user = get_node_user(conn, user["id"]) or user
+    except Exception:
+        logger.exception("REST delivery secret mint failed")
     try:
         token = decrypt_secret(app, user["sub_token_enc"]) \
             if "sub_token_enc" in user.keys() else None
@@ -31434,8 +31850,7 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
         # contract); without this the link only existed after an
         # admin opened the delivery card.
         try:
-            ensure_user_sub_token(app, conn, user)
-            ensure_user_reg_password(app, conn, user)
+            mint_user_delivery_secrets(app, conn, new_id)
         except Exception:
             conn.rollback()
             return _rest_error(
@@ -31960,11 +32375,13 @@ def _dispatch_inner(app, req):
                     or path.startswith("/pay/callback/")
                     or path == "/miniapp"
                     or path.startswith("/miniapp/")
+                    or path in ("/resellers", "/resellers/login")
                     or re.match(r"^/lang/(en|fa)$", path)):
                 return json_respond(req, 404,
                                     {"status": "not_found"})
         elif is_admin_host:
-            if path == "/reseller" or path.startswith("/reseller/"):
+            if path == "/reseller" or path.startswith("/reseller/") \
+                    or path in ("/resellers", "/resellers/login"):
                 return wrong_host_page(app, req, conn,
                                        for_reseller=True)
         # Reseller custom subscription domain: only that reseller's
@@ -32148,6 +32565,13 @@ def _dispatch_inner(app, req):
             conn.commit()
             req.set_cookie("wpd_session", "", max_age=0)
             return redirect(req, "/login?msg=logged_out")
+        if path in ("/resellers", "/resellers/login"):
+            # Legacy/typo'd delivery address a customer reported:
+            # land on the real reseller sign-in, never a 404.
+            if method != "GET":
+                return json_respond(req, 404,
+                                    {"status": "not_found"})
+            return redirect(req, "/reseller/login")
         if path == "/reseller/login":
             return handle_reseller_login(app, req, conn)
         if path == "/reseller/logout" and method == "POST":
@@ -32275,6 +32699,13 @@ def _dispatch_inner(app, req):
                     app, req, conn, reseller["id"],
                     "/reseller/sales", match.group(1),
                     match.group(2))
+            match = re.match(
+                r"^/reseller/sales/orders/([A-Za-z0-9-]+)/receipt$",
+                path)
+            if match and method == "GET":
+                import dns_sales
+                return dns_sales.handle_order_receipt_image(
+                    app, req, conn, reseller["id"], match.group(1))
             match = re.match(
                 r"^/reseller/sales/orders/([A-Za-z0-9-]+)/"
                 r"(approve|reject|redeliver)$", path)
@@ -32434,6 +32865,13 @@ def _dispatch_inner(app, req):
                     app, req, conn, "main", "/admin/sales",
                     match.group(1), match.group(2))
             match = re.match(
+                r"^/admin/sales/orders/([A-Za-z0-9-]+)/receipt$",
+                path)
+            if match and method == "GET":
+                import dns_sales
+                return dns_sales.handle_order_receipt_image(
+                    app, req, conn, "main", match.group(1))
+            match = re.match(
                 r"^/admin/sales/orders/([A-Za-z0-9-]+)/"
                 r"(approve|reject|redeliver)$", path)
             if match and method == "POST":
@@ -32582,7 +33020,8 @@ def _dispatch_inner(app, req):
                         conn, _sample_user(conn, owner), owner, req)
                     return respond(
                         req, 200, render_theme_tokens(
-                            theme["html"], values).encode("utf-8"),
+                            sanitize_theme_html(theme["html"])[0],
+                            values).encode("utf-8"),
                         extra_headers=[(
                             "Content-Security-Policy",
                             themed_portal_csp(req))])

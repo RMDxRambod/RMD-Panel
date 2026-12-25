@@ -269,15 +269,28 @@ stdin/tty و بدون هیچ پرسش)، دقیقاً همان نود مشخص �
 می‌گیرد و کد خروج و خروجی روشن برای ربات دارد:
 
 ```bash
+# پیش‌فرض: همان توکن قبلی می‌ماند (بدون کد و تأیید تازه)
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes
+# با توکن جدید: توکن قبلی باطل می‌شود، همان هویت و زمان باقی‌مانده
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes --new-token
 # اجرای دستی انسان روی سرور (همان کار، بدون --yes هم ممکن است):
 sudo bash install-rmd-node.sh reinstall --name <نام-نود>
 ```
 
 - باینری و سرویس systemd و فایل‌های نمونه از نو و سالم نصب می‌شوند
   (نسخهٔ فعلی ریلیز با بررسی checksum)، ولی **هویت کامل حفظ می‌شود**:
-  `instance_id`، کلید و credential، اتصال به همان پنل(ها)، اسم نود،
-  داده و مصرف، کاربران و IPهای ثبت‌شده.
+  `instance_id`، کلید، اتصال به همان پنل(ها)، اسم نود، داده و مصرف،
+  کاربران و IPهای ثبت‌شده. **دو حالت توکن:** پیش‌فرض همان
+  توکن/credential قبلی نگه داشته می‌شود؛ با `--new-token` صریح، برای
+  هر اتصال تأییدشدهٔ نمونه از پنل خودش توکن تازه صادر می‌شود و توکن
+  قبلی بعد از نهایی‌شدن چرخش باطل می‌شود — همان هویت و همان
+  کاربران/IPها/مصرف/حجم/انقضا و زمان باقی‌مانده، بدون تأیید دوباره
+  و بدون شروع دورهٔ تازه. روی gateway توکن همهٔ اتصال‌های تأییدشدهٔ
+  نمونهٔ هدف عوض می‌شود؛ اتصال وصل‌نشده یا منتظر تأیید توکن نهایی
+  ندارد و دست نمی‌خورد (تأیید مدیر مثل قبل توکن نهایی‌اش را می‌سازد).
+  توکن خام هیچ‌جا چاپ نمی‌شود. اگر صدور توکن جدید وسط کار شکست
+  بخورد، توکن قبلی و نود قبلی کامل برمی‌گردند (rollback)، کد خروج
+  غیرصفر و پیام فارسی روشن برای ربات داده می‌شود و کاربر قفل نمی‌شود.
 - **کد اتصال تازه لازم نیست، ثبت یا join تازه‌ای ساخته نمی‌شود و
   تأیید دوباره در پنل لازم نیست؛ پس زمان باقی‌مانده و حجم و مصرف
   خریدار تغییر نمی‌کند و دورهٔ تازه‌ای شروع نمی‌شود.** اگر کد یا
@@ -358,9 +371,12 @@ sudo bash install-rmd-node.sh join --name <نام>
 # نصب مجدد نود نصب‌شده با حفظ هویت و اتصال‌ها و مصرف و زمان
 # باقی‌مانده (کد تازه و تأیید دوباره لازم نیست). فرم پشت دکمهٔ
 # ربات فروشنده — خریدار فقط دکمه می‌زند، ربات روی سرور نود
-# کاملاً غیرتعاملی اجرا می‌کند:
+# کاملاً غیرتعاملی اجرا می‌کند. پیش‌فرض همان توکن قبلی:
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes
 sudo bash install-rmd-node.sh reinstall --name <نام> --yes
+# و با توکن جدید (توکن قبلی باطل می‌شود):
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes --new-token
+sudo bash install-rmd-node.sh reinstall --name <نام> --yes --new-token
 
 # آپدیت فقط همان نمونه (با بکاپ و rollback؛ کد تازه لازم نیست)
 sudo bash install-rmd-node.sh update --name <نام>

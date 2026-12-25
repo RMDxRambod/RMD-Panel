@@ -493,6 +493,57 @@ func TestPortalThemeCSSEmptyRendersNothing(t *testing.T) {
 	}
 }
 
+// Customer screenshot 2026-12-25: the subscription page printed the
+// theme stylesheet as visible text ("style> :root{--bg:...} </style>")
+// because ThemeCSS was template.CSS carrying its own <style> element.
+// Every builtin theme and a custom light theme must render the CSS
+// inside a real <style> element in <head>, never as page text.
+func TestPortalThemeCSSNeverVisibleText(t *testing.T) {
+	ws, _, cleanup := setupTestWebServer(t)
+	defer cleanup()
+	client, err := ws.clients.CreateClient("Theme Probe", 30, "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateClient: %v", err)
+	}
+	h := ws.BuildHandler()
+	cases := map[string]string{}
+	for _, th := range builtinThemes {
+		cases["builtin:"+th.ID] = themeCSSFor(th.Style)
+	}
+	cases["custom-light"] = ":root{--bg:#f4f6f8;--panel:#ffffff;" +
+		"--line:color-mix(in srgb,#3366ff 32%,transparent)}" +
+		".card,.panel,.portal{color:#111}.btn{background:#3366ff}"
+	for name, css := range cases {
+		ws.subSettings = &database.SubscriptionSettings{
+			Enabled: true, Title: "Theme", ThemeCSS: css}
+		req := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: GET /sub = %d", name, w.Code)
+		}
+		body := w.Body.String()
+		head := body
+		if i := strings.Index(body, "</head>"); i >= 0 {
+			head = body[:i]
+		}
+		if !strings.Contains(head, "<style>") ||
+			!strings.Contains(head, "--bg:") {
+			t.Errorf("%s: theme CSS is not inside a <style> in <head>", name)
+		}
+		for _, visible := range []string{
+			"&lt;style", "style&gt;", "&lt;/style"} {
+			if strings.Contains(body, visible) {
+				t.Errorf("%s: page shows escaped style text %q", name, visible)
+			}
+		}
+		if i := strings.Index(body, "<body"); i >= 0 &&
+			strings.Contains(body[i:], "--bg:") {
+			t.Errorf("%s: theme CSS leaked into the visible body", name)
+		}
+	}
+}
+
 // The Swagger viewer is vendored (rework Phase 4): the docs page must link it
 // same-origin and the assets must be served inside the admin namespace — no
 // CDN, no off-origin request, no CSP exception.

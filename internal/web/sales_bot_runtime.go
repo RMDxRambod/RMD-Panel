@@ -103,13 +103,14 @@ var salesBotText = map[string]map[string]string{
 		"expiry": "Expiry", "days_left": "%d day(s) left", "used": "Used", "link": "Subscription link",
 		"status_pending": "awaiting payment review", "status_approved": "confirmed", "status_awaiting_payment": "awaiting online payment",
 		"status_rejected": "rejected", "status_provisioning": "being prepared",
-		"sub_ready":      "🎉 <b>Your subscription is ready!</b>",
-		"sub_renewed":    "🎉 <b>Your subscription was renewed!</b>",
-		"trial_ready":    "🎉 <b>Your free trial is ready!</b>",
-		"open_link_hint": "Open the link and register your device IP from inside it.",
-		"link_title":     "🔗 <b>Link subscription</b>",
-		"link_ask":       "Send your subscription id and token separated by a space (id token). The message will be deleted.",
-		"link_ok":        "✅ Subscription linked to your account.", "link_bad": "That id/token pair was not found.",
+		"sub_ready":       "🎉 <b>Your subscription is ready!</b>",
+		"sub_renewed":     "🎉 <b>Your subscription was renewed!</b>",
+		"trial_ready":     "🎉 <b>Your free trial is ready!</b>",
+		"open_link_hint":  "Open the link, enter the registration secret above inside it, and register your device IP.",
+		"register_secret": "🔑 IP registration secret (enter it inside the link)",
+		"link_title":      "🔗 <b>Link subscription</b>",
+		"link_ask":        "Send your subscription id and token separated by a space (id token). The message will be deleted.",
+		"link_ok":         "✅ Subscription linked to your account.", "link_bad": "That id/token pair was not found.",
 		"trial_title": "🧪 <b>Free trial</b>",
 		"trial_info":  "%s · %d day(s) · %s", "trial_start": "🧪 Start free trial",
 		"reminder":   "⏰ <b>Expiry reminder</b>\nYour %s subscription expires in %d day(s) (%s). Renew now to avoid interruption.",
@@ -125,9 +126,9 @@ var salesBotText = map[string]map[string]string{
 		"resend_unavailable": "This order cannot take a new receipt right now.",
 		"reject_reason":      "Reason",
 		"faq_title":          "❓ <b>Frequently asked questions</b>",
-		"faq_body":           "<b>When does validity start?</b>\nWhen the subscription is created or renewed.\n\n<b>What happens after payment?</b>\nThe receipt is checked and, once confirmed, the subscription link is sent here. Status and order code are under My orders (inside My subscriptions).\n\n<b>My order was rejected. Now what?</b>\nThe reason is in the bot message; use Send a new receipt to have it checked again.\n\n<b>I lost my link.</b>\nGet the same link again from My subscriptions.\n\n<b>How does renewal work?</b>\nUse the Renew button on your subscription; a reminder with a renew button also arrives before expiry.",
+		"faq_body":           "<b>When does validity start?</b>\nWhen the subscription is created or renewed.\n\n<b>What happens after payment?</b>\nThe receipt is checked and, once confirmed, the subscription link is sent here. Status and order code are under My orders (inside My subscriptions).\n\n<b>My order was rejected. Now what?</b>\nThe reason is in the bot message; use Send a new receipt to have it checked again.\n\n<b>I lost my link.</b>\nGet the same link and registration secret again from My subscriptions.\n\n<b>How does renewal work?</b>\nUse the Renew button on your subscription; a reminder with a renew button also arrives before expiry.",
 		"guide_title":        "📖 <b>Guide & register IP</b>",
-		"guide_steps":        "1) Open your subscription link.\n2) Tap the register-IP button inside it, on the device/connection you want to use.\n3) Set the DNS addresses shown there (or below your link) on that device.\nIf anything fails, message support.",
+		"guide_steps":        "1) Open your subscription link.\n2) Inside it, enter your registration secret (on the delivery card, next to the link — also under My subscriptions) and tap the register-IP button, on the device/connection you want to use.\n3) Set the DNS addresses shown there (or below your link) on that device.\nIf anything fails, message support.",
 		"dns":                "DNS",
 	},
 	"fa": {
@@ -176,13 +177,14 @@ var salesBotText = map[string]map[string]string{
 		"expiry": "انقضا", "days_left": "%d روز مانده", "used": "مصرف", "link": "لینک اشتراک",
 		"status_pending": "در انتظار بررسی پرداخت", "status_approved": "تأییدشده", "status_awaiting_payment": "در انتظار پرداخت آنلاین",
 		"status_rejected": "ردشده", "status_provisioning": "در حال آماده‌سازی",
-		"sub_ready":      "🎉 <b>اشتراک شما آماده است!</b>",
-		"sub_renewed":    "🎉 <b>اشتراک شما تمدید شد!</b>",
-		"trial_ready":    "🎉 <b>تست رایگان شما آماده است!</b>",
-		"open_link_hint": "لینک را باز کنید و آی‌پی دستگاه‌تان را از داخل آن ثبت کنید.",
-		"link_title":     "🔗 <b>اتصال اشتراک</b>",
-		"link_ask":       "آیدی و توکن اشتراک را با فاصله بفرستید (id token). پیام حذف می‌شود.",
-		"link_ok":        "✅ اشتراک به حساب شما وصل شد.", "link_bad": "این آیدی/توکن پیدا نشد.",
+		"sub_ready":       "🎉 <b>اشتراک شما آماده است!</b>",
+		"sub_renewed":     "🎉 <b>اشتراک شما تمدید شد!</b>",
+		"trial_ready":     "🎉 <b>تست رایگان شما آماده است!</b>",
+		"open_link_hint":  "لینک را باز کنید، رمز ثبت بالا را داخل آن وارد کنید و آی‌پی دستگاه‌تان را ثبت کنید.",
+		"register_secret": "🔑 رمز ثبت آی‌پی (داخل لینک واردش کنید)",
+		"link_title":      "🔗 <b>اتصال اشتراک</b>",
+		"link_ask":        "آیدی و توکن اشتراک را با فاصله بفرستید (id token). پیام حذف می‌شود.",
+		"link_ok":         "✅ اشتراک به حساب شما وصل شد.", "link_bad": "این آیدی/توکن پیدا نشد.",
 		"trial_title": "🧪 <b>تست رایگان</b>",
 		"trial_info":  "%s · %d روز · %s", "trial_start": "🧪 شروع تست رایگان",
 		"reminder":   "⏰ <b>یادآوری انقضا</b>\nاشتراک %s شما تا %d روز دیگر منقضی می‌شود (%s). برای جلوگیری از قطعی، همین حالا تمدید کنید.",
@@ -198,9 +200,9 @@ var salesBotText = map[string]map[string]string{
 		"resend_unavailable": "این سفارش در وضعیت ارسال رسید جدید نیست.",
 		"reject_reason":      "دلیل رد",
 		"faq_title":          "❓ <b>سؤالات متداول</b>",
-		"faq_body":           "<b>اعتبار اشتراک از کی شروع می‌شود؟</b>\nاز زمان ساخت یا تمدید اشتراک.\n\n<b>بعد از پرداخت چه می‌شود؟</b>\nرسید بررسی می‌شود و پس از تأیید، لینک اشتراک همین‌جا ارسال می‌شود. وضعیت و کد سفارش در «سفارش‌های من» (داخل اشتراک‌های من) دیده می‌شود.\n\n<b>سفارشم رد شد؛ چه کنم؟</b>\nدلیل رد در پیام ربات نوشته می‌شود؛ با دکمهٔ «ارسال رسید جدید» رسید درست را بفرستید تا دوباره بررسی شود.\n\n<b>لینکم را گم کرده‌ام.</b>\nاز «اشتراک‌های من» دوباره همان لینک را بگیرید.\n\n<b>تمدید چطور است؟</b>\nاز دکمهٔ «تمدید» روی اشتراک‌تان؛ قبل از انقضا هم یادآوری با دکمهٔ تمدید می‌آید.",
+		"faq_body":           "<b>اعتبار اشتراک از کی شروع می‌شود؟</b>\nاز زمان ساخت یا تمدید اشتراک.\n\n<b>بعد از پرداخت چه می‌شود؟</b>\nرسید بررسی می‌شود و پس از تأیید، لینک اشتراک همین‌جا ارسال می‌شود. وضعیت و کد سفارش در «سفارش‌های من» (داخل اشتراک‌های من) دیده می‌شود.\n\n<b>سفارشم رد شد؛ چه کنم؟</b>\nدلیل رد در پیام ربات نوشته می‌شود؛ با دکمهٔ «ارسال رسید جدید» رسید درست را بفرستید تا دوباره بررسی شود.\n\n<b>لینکم را گم کرده‌ام.</b>\nاز «اشتراک‌های من» دوباره همان لینک و رمز ثبت را بگیرید.\n\n<b>تمدید چطور است؟</b>\nاز دکمهٔ «تمدید» روی اشتراک‌تان؛ قبل از انقضا هم یادآوری با دکمهٔ تمدید می‌آید.",
 		"guide_title":        "📖 <b>آموزش و ثبت IP</b>",
-		"guide_steps":        "۱) لینک اشتراک‌تان را باز کنید.\n۲) روی همان دستگاه/اتصالی که می‌خواهید استفاده کنید، دکمهٔ ثبت IP داخل لینک را بزنید.\n۳) آدرس‌های DNS نمایش‌داده‌شده در لینک را روی دستگاه تنظیم کنید.\nاگر مشکلی بود، به پشتیبانی پیام بدهید.",
+		"guide_steps":        "۱) لینک اشتراک‌تان را باز کنید.\n۲) داخل لینک، رمز ثبت را وارد کنید (روی کارت تحویل کنار لینک است و در «اشتراک‌های من» هم هست) و روی همان دستگاه/اتصالی که می‌خواهید استفاده کنید، دکمهٔ ثبت IP را بزنید.\n۳) آدرس‌های DNS نمایش‌داده‌شده در لینک را روی دستگاه تنظیم کنید.\nاگر مشکلی بود، به پشتیبانی پیام بدهید.",
 		"dns":                "DNS",
 	},
 }
@@ -1838,7 +1840,7 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 		rt.showPaused(chatID, lang)
 		return
 	}
-	if mode == "buy" && !rt.joinGateOK(chatID, lang, chatID) {
+	if mode == "buy" && !rt.joinGateOK(chatID, lang, chatID, "menu:buy") {
 		return
 	}
 	profiles := rt.planProfiles()
@@ -2566,7 +2568,7 @@ func (rt *salesBotRuntime) showTrial(chatID int64, lang string, u *salesBotUser)
 		rt.showPaused(chatID, lang)
 		return
 	}
-	if !rt.joinGateOK(chatID, lang, u.ID) {
+	if !rt.joinGateOK(chatID, lang, u.ID, "menu:trial") {
 		return
 	}
 	if !rt.cfg.TrialEnabled || !rt.featureOn("trial") {
@@ -2758,11 +2760,19 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 	order.ReceiptResubmits++
 	order.UpdatedAt = rt.now
 	u.clearSession()
-	rt.saveState()
-	rt.notifyAdminOrder(order)
-	rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>",
+	if err := rt.saveState(); err != nil {
+		rt.noteError("resent receipt save failed: %v", err)
+		rt.presentHTML(chatID, checkoutErrText(lang, "receipt_save_failed"),
+			inlineKeyboard(sbMainRow(lang)))
+		return
+	}
+	text := fmt.Sprintf("%s\n\n%s: <code>%s</code>",
 		sbTr(lang, "receipt_resent"), sbTr(lang, "order_code"),
-		sbOrderCode(order.ID)), inlineKeyboard(
+		sbOrderCode(order.ID))
+	if !rt.notifyAdminOrder(order) {
+		text += "\n\n" + receiptNotifyWarning(lang)
+	}
+	rt.presentHTML(chatID, text, inlineKeyboard(
 		[]map[string]any{kbButton(sbTr(lang, "menu_orders"), "menu:orders")},
 		sbMainRow(lang)))
 }
@@ -2897,6 +2907,9 @@ func (rt *salesBotRuntime) subscriptionCard(lang string, sub *salesBotSubscripti
 		if link := rt.ws.subscriptionLinkForClient(client); link != "" {
 			lines = append(lines, "🔗 "+sbTr(lang, "link")+":", "<code>"+sbEsc(link)+"</code>")
 		}
+		if secret := rt.deliveryRegisterSecret(client); secret != "" {
+			lines = append(lines, sbTr(lang, "register_secret")+":", "<code>"+sbEsc(secret)+"</code>")
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -3030,6 +3043,35 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		rt.answerCallback(cb.ID, "")
 		rt.sendBanner(chatID, "rules")
 		rt.showRules(chatID, lang)
+	case strings.HasPrefix(data, "join:continue:"):
+		// Continue past a join gate whose membership check itself
+		// failed. Only honoured with the server-side grant issued
+		// at that moment; a forged callback re-runs the gate.
+		dest := strings.TrimPrefix(data, "join:continue:")
+		rt.answerCallback(cb.ID, "")
+		if !consumeJoinBypass(rt.bot.Token, userID, dest) {
+			switch dest {
+			case "menu:trial":
+				rt.showTrial(chatID, lang, u)
+			case "menu:panel":
+				rt.showPanel(chatID, lang, u)
+			default:
+				rt.showProfiles(chatID, lang, "buy")
+			}
+			return
+		}
+		// One-shot pass: temporarily treat the gate as satisfied by
+		// going straight to the destination screen with the gate
+		// skipped via a short-lived re-grant consumed there.
+		grantJoinBypass(rt.bot.Token, userID, "pass:"+dest)
+		switch dest {
+		case "menu:trial":
+			rt.showTrial(chatID, lang, u)
+		case "menu:panel":
+			rt.showPanel(chatID, lang, u)
+		default:
+			rt.showProfiles(chatID, lang, "buy")
+		}
 	case data == "menu:buy":
 		rt.answerCallback(cb.ID, "")
 		rt.sendBanner(chatID, "buy")
@@ -3429,11 +3471,22 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 		return
 	}
 	u.clearSession()
-	rt.saveState()
-	rt.notifyAdminOrder(order)
-	rt.presentHTML(chatID, fmt.Sprintf("%s\n\n%s: <code>%s</code>",
+	if err := rt.saveState(); err != nil {
+		rt.releaseWalletShare(order)
+		rt.releaseCouponUse(order)
+		delete(rt.state.Orders, order.ID)
+		rt.noteError("subscription receipt save failed: %v", err)
+		rt.presentHTML(chatID, checkoutErrText(lang, "receipt_save_failed"),
+			inlineKeyboard(sbMainRow(lang)))
+		return
+	}
+	text := fmt.Sprintf("%s\n\n%s: <code>%s</code>",
 		sbTr(lang, "order_placed"), sbTr(lang, "order_code"),
-		sbOrderCode(order.ID)), inlineKeyboard(
+		sbOrderCode(order.ID))
+	if !rt.notifyAdminOrder(order) {
+		text += "\n\n" + receiptNotifyWarning(lang)
+	}
+	rt.presentHTML(chatID, text, inlineKeyboard(
 		[]map[string]any{kbButton(sbTr(lang, "menu_orders"), "menu:orders")},
 		sbMainRow(lang),
 	))
@@ -3470,7 +3523,23 @@ func payMethodLabelFA(payMethod string) string {
 	return payMethod
 }
 
-func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
+// receiptNotifyWarning is appended to the buyer's confirmation
+// when the order+receipt are safely stored (visible in the web
+// panel queue) but no Telegram alert could be delivered to an
+// admin — never claim the admin saw it.
+func receiptNotifyWarning(lang string) string {
+	return shopText(lang,
+		"⚠️ رسید و سفارش شما ثبت شد و در صف بررسی فروشنده هست، ولی اعلان تلگرام به مدیر ارسال نشد. برای پیگیری سریع‌تر، کد سفارش را به پشتیبانی همین ربات بفرستید.",
+		"⚠️ Your receipt and order are registered in the seller's review queue, but the Telegram alert to the admin could not be sent. For a faster follow-up, send the order code to this bot's support.")
+}
+
+// notifyAdminOrder alerts every admin target about a pending order.
+// It returns false when no target exists or every send failed
+// immediately (queued sends count as handed off; a flush failure
+// is logged). The receipt photo/document itself is sent right
+// after the card so the admin sees the fish in the bot at once,
+// not only behind the «مشاهده رسید» button.
+func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) bool {
 	buyer := sbEsc(rt.admUserLabel(order.Username, "fa"))
 	title := "🧾 <b>سفارش جدید اشتراک</b>"
 	if order.Kind == "renewal" {
@@ -3518,12 +3587,25 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
 		kbButton("🧾 سفارش‌های در انتظار", "adm:pending"),
 		kbButton("👑 مدیریت", "adm:home"),
 	})
-	for _, target := range rt.alertTargets() {
+	targets := rt.alertTargets()
+	notified := false
+	for _, target := range targets {
 		var kb any
 		if rt.isAdmin(target) {
 			kb = inlineKeyboard(rows...)
 		}
-		_ = rt.sendHTML(target, strings.Join(lines, "\n"), kb)
+		if err := rt.sendHTML(target, strings.Join(lines, "\n"), kb); err == nil {
+			notified = true
+		}
+		if order.ReceiptFileID != "" {
+			if err := rt.sendMedia(target, order.ReceiptKind, order.ReceiptFileID,
+				"🧾 رسید سفارش "+sbOrderCode(order.ID)); err == nil {
+				notified = true
+			}
+		}
+	}
+	if !notified {
+		rt.noteError("order %s receipt alert not delivered (targets=%d)", sbOrderCode(order.ID), len(targets))
 	}
 	// Card review mode "none": no human check — approve right away
 	// through the same decision path as the admin button.
@@ -3537,6 +3619,7 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) {
 		rt.panelAdmin = wasPanel
 		rt.autoApproving = false
 	}
+	return notified
 }
 
 // sendOrderRejected tells the buyer the ready-made reason + order
@@ -4024,6 +4107,28 @@ func (rt *salesBotRuntime) dnsLines(lang string, dnsClient *database.Client) []s
 	return out
 }
 
+// deliveryRegisterSecret is the secret a delivery/My-subscriptions
+// card shows for this client, issuing one first for a secretless
+// legacy record. "" only when there is no client or the issue
+// failed (the card then omits the line rather than showing blank).
+func (rt *salesBotRuntime) deliveryRegisterSecret(client *database.Client) string {
+	if client == nil {
+		return ""
+	}
+	if client.RegisterSecret != "" {
+		return client.RegisterSecret
+	}
+	if rt.ws.clients == nil {
+		return ""
+	}
+	secret, err := rt.ws.clients.EnsureRegisterSecret(client.ID)
+	if err != nil {
+		return ""
+	}
+	client.RegisterSecret = secret
+	return secret
+}
+
 // deliveryText is the modern subscription hand-over card: congrats,
 // plan/duration/volume, expiry, copyable link and DNS, one short
 // register-IP line. Nothing else.
@@ -4055,6 +4160,14 @@ func (rt *salesBotRuntime) deliveryText(lang, titleKey, profile string, days int
 	}
 	if link != "" {
 		lines = append(lines, "", "🔗 "+sbTr(lang, "link")+":", "<code>"+sbEsc(link)+"</code>")
+	}
+	// The registration secret rides the delivery card NEXT TO the
+	// link: the portal asks for it before it will bind an IP, and a
+	// card without it dead-ended every buyer at that prompt. A
+	// secretless legacy record gets one issued here so the card
+	// never shows an empty secret.
+	if secret := rt.deliveryRegisterSecret(client); secret != "" {
+		lines = append(lines, "", sbTr(lang, "register_secret")+":", "<code>"+sbEsc(secret)+"</code>")
 	}
 	if dns := rt.dnsLines(lang, client); len(dns) > 0 {
 		lines = append(lines, "", "🌐 DNS")

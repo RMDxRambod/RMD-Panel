@@ -127,6 +127,38 @@ class FakeServer:
         # re-pin the root checksum record. Paths derive from the
         # -config location so the fake root is never escaped.
         write(self.fake_binary, """#!/bin/sh
+if [ "$1" = "node" ] && [ "$2" = "rotate-credential" ]; then
+  # Simulate `node rotate-credential` (reinstall --new-token):
+  # every panel connection credential is replaced in place; the
+  # raw token is never printed. State files force failure modes:
+  # rotate-fail = clean refusal (old token valid, exit 1),
+  # rotate-unverified = new token installed, exit 3.
+  shift 2
+  config=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -config) config="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  inst=$(dirname "$config")
+  base=$(dirname "$(dirname "$(dirname "$inst")")")
+  if [ -f "$base/state/rotate-fail" ]; then
+    echo "چرخش توکن نود: پنل این نود در دسترس نیست؛ توکن قبلی سالم ماند" >&2
+    exit 1
+  fi
+  for cred_file in "$inst"/data/panels/*/node-credential.json; do
+    [ -f "$cred_file" ] || continue
+    panel_name=$(basename "$(dirname "$cred_file")")
+    sed -i 's/"credential":"[^"]*"/"credential":"fake-new-credential-'$panel_name'"/' "$cred_file"
+    echo "توکن جدید اتصال «$panel_name» صادر و نصب شد؛ توکن قبلی آن باطل شد."
+  done
+  if [ -f "$base/state/rotate-unverified" ]; then
+    echo "چرخش توکن نود: تأیید نهایی چرخش از پنل گرفته نشد" >&2
+    exit 3
+  fi
+  exit 0
+fi
 if [ "$1" = "node" ] && [ "$2" = "apply-staged-update" ]; then
   shift 2
   config=""; unit=""
@@ -1900,6 +1932,201 @@ class ReinstallTest(InstallerTestCase):
         self.assertIn(self.REINSTALL_CMD, resp.stdout)
         self.assertIn("زمان باقی‌مانده دست", resp.stdout)
         self.assertIn("کد اتصال تازه لازم نیست", resp.stdout)
+
+
+class ReinstallNewTokenTest(InstallerTestCase):
+    """reinstall token modes: default keeps the old token; the
+    explicit --new-token rotates every approved connection of the
+    instance (same identity/time), and a failed issuance rolls the
+    whole reinstall back to the old node with the old token."""
+
+    def credential(self, instance, panel):
+        return (self.srv.root / f"opt/rmd-node-{instance}"
+                f"/data/panels/{panel}/node-credential.json").read_bytes()
+
+    def test_default_reinstall_keeps_old_token(self):
+        self.assertEqual(self.install("alpha", IP1).returncode, 0)
+        before = self.credential("alpha", "alpha")
+        resp = self.srv.run(["reinstall", "--name", "alpha", "--yes"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("همان توکن قبلی نگه داشته شد", out)
+        self.assertEqual(self.credential("alpha", "alpha"), before)
+
+    def test_new_token_rotates_preserves_identity_and_data(self):
+        self.assertEqual(self.install("alpha", IP1).returncode, 0)
+        inst = self.srv.root / "opt/rmd-node-alpha"
+        cfg_before = self.config("alpha")
+        write(inst / "data/panels/alpha/usage-marker.txt",
+              "usage-kept\n", 0o600)
+        foreign_before = self.srv.foreign_snapshot()
+        self.srv.clear_systemctl_log()
+        # Exact bot form: non-interactive, no stdin.
+        resp = self.srv.run(
+            ["reinstall", "--name", "alpha", "--yes", "--new-token"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("توکن جدید صادر", out)
+        self.assertIn("توکن قبلی باطل شد", out)
+        self.assertIn("زمان باقی‌مانده دست نخورد", out)
+        self.assertIn("تأیید دوباره در پنل لازم نیست", out)
+        self.assertNotIn(FAKE_CREDENTIAL, out)
+        self.assertNotIn("fake-new-credential", out)
+        cred = json.loads(self.credential("alpha", "alpha"))
+        self.assertEqual(cred["credential"], "fake-new-credential-alpha")
+        self.assertEqual(cred["node_id"], "alpha")
+        cfg_after = self.config("alpha")
+        self.assertEqual(cfg_after["instance_id"], cfg_before["instance_id"])
+        self.assertEqual(cfg_after["panels"], cfg_before["panels"])
+        self.assertEqual(
+            (inst / "data/panels/alpha/usage-marker.txt").read_text(),
+            "usage-kept\n")
+        self.assertTrue(self.srv.unit_active("rmd-node-alpha.service"))
+        self.assertEqual(
+            list((inst / "backups").glob(".reinstall-data*")), [])
+        for path in (inst / "backups").rglob("*"):
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn(FAKE_CREDENTIAL, text, str(path))
+                self.assertNotIn("fake-new-credential", text, str(path))
+        self.assertEqual(foreign_before, self.srv.foreign_snapshot())
+        self.srv.assert_only_own_service_calls(
+            self, ["rmd-node-alpha.service",
+                   "rmd-node-alpha-update.service",
+                   "rmd-node-alpha-update.path"])
+
+    def test_new_token_failure_rolls_back_to_old_node_and_token(self):
+        self.assertEqual(self.install("node1", IP1).returncode, 0)
+        inst = self.srv.root / "opt/rmd-node-node1"
+        cfg_before = self.config("node1")
+        old_binary = (inst / "bin/rmd-node").read_bytes()
+        credential_before = self.credential("node1", "node1")
+        write(inst / "data/panels/node1/usage-marker.txt",
+              "usage-kept\n", 0o600)
+        foreign_before = self.srv.foreign_snapshot()
+        # A newer release binary exists, but token issuance fails:
+        # binary/config/data/token must all come back, service up.
+        write(self.srv.fake_binary,
+              self.srv.fake_binary.read_text(encoding="utf-8")
+              + "# newer release\n")
+        write(self.srv.state / "rotate-fail", "1\n", 0o644)
+        resp = self.srv.run(
+            ["reinstall", "--name", "node1", "--yes", "--new-token"])
+        self.assertNotEqual(resp.returncode, 0)
+        out = resp.stdout + resp.stderr
+        self.assertIn("صدور توکن جدید ناموفق بود", out)
+        self.assertIn("توکن قبلی", out)
+        self.assertIn("قفل نشد", out)
+        self.assertNotIn("نصب مجدد نمونهٔ «node1» تمام شد", out)
+        self.assertNotIn(FAKE_CREDENTIAL, out)
+        self.assertEqual((inst / "bin/rmd-node").read_bytes(), old_binary)
+        self.assertEqual(self.config("node1"), cfg_before)
+        self.assertEqual(self.credential("node1", "node1"),
+                         credential_before)
+        self.assertEqual(
+            (inst / "data/panels/node1/usage-marker.txt").read_text(),
+            "usage-kept\n")
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+        self.assertEqual(
+            list((inst / "backups").glob(".reinstall-data*")), [])
+        self.assertEqual(foreign_before, self.srv.foreign_snapshot())
+        # Not locked out: the same command succeeds once issuance works.
+        (self.srv.state / "rotate-fail").unlink()
+        resp = self.srv.run(
+            ["reinstall", "--name", "node1", "--yes", "--new-token"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertEqual(
+            json.loads(self.credential("node1", "node1"))["credential"],
+            "fake-new-credential-node1")
+
+    def test_new_token_gateway_rotates_all_connections(self):
+        self.assertEqual(
+            self.install("gw1", IP1, mode="gateway").returncode, 0)
+        for name, panel, code in (("alpha", PANEL_B, CODE2),
+                                  ("beta", PANEL_C, CODE3)):
+            resp = self.install(name, IP1, mode=None, panel=panel,
+                                code=code)
+            self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        panels_before = self.config("gw1")["panels"]
+        instance_id = self.config("gw1")["instance_id"]
+        resp = self.srv.run(
+            ["reinstall", "--name", "alpha", "--yes", "--new-token"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("نصب مجدد نمونهٔ «gw1» تمام شد", out)
+        self.assertNotIn(FAKE_CREDENTIAL, out)
+        self.assertNotIn("fake-new-credential", out)
+        self.assertEqual(self.config("gw1")["panels"], panels_before)
+        self.assertEqual(self.config("gw1")["instance_id"], instance_id)
+        for name in ("gw1", "alpha", "beta"):
+            self.assertEqual(
+                json.loads(self.credential("gw1", name))["credential"],
+                f"fake-new-credential-{name}", name)
+        self.assertTrue(self.srv.unit_active("rmd-node-gw1.service"))
+
+    def test_new_token_unverified_keeps_new_token_and_service(self):
+        self.assertEqual(self.install("node1", IP1).returncode, 0)
+        write(self.srv.state / "rotate-unverified", "1\n", 0o644)
+        resp = self.srv.run(
+            ["reinstall", "--name", "node1", "--yes", "--new-token"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("تأیید نهایی چرخش", out)
+        self.assertEqual(
+            json.loads(self.credential("node1", "node1"))["credential"],
+            "fake-new-credential-node1")
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+
+    def test_new_token_guards_dry_run_wrong_command_not_joined(self):
+        self.assertEqual(self.install("node1", IP1).returncode, 0)
+        before = self.srv.snapshot()
+        resp = self.srv.run(
+            ["reinstall", "--name", "node1", "--yes", "--new-token",
+             "--dry-run"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertIn("هیچ توکنی صادر یا باطل نشد", resp.stdout)
+        self.assertEqual(before, self.srv.snapshot())
+        resp = self.srv.run(["install", "--name", "node1", "--new-token"])
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("--new-token فقط در نصب مجدد", resp.stderr)
+        self.assertEqual(before, self.srv.snapshot())
+
+    def test_new_token_not_joined_refused_untouched(self):
+        resp = self.install("node1", IP1, code="")
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        cfg_before = self.config("node1")
+        resp = self.srv.run(
+            ["reinstall", "--name", "node1", "--yes", "--new-token"])
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("اتصال تأییدشده‌ای ندارد", resp.stderr)
+        self.assertEqual(self.config("node1"), cfg_before)
+        self.assertFalse(
+            (self.srv.root / "opt/rmd-node-node1/data/panels/node1"
+             "/node-credential.json").exists())
+
+    def test_new_token_foreign_port_conflict_stops_untouched(self):
+        self.assertEqual(self.install("node1", IP1).returncode, 0)
+        credential_before = self.credential("node1", "node1")
+        self.srv.set_listeners([
+            f'tcp LISTEN 0 4096 {IP1}:443 0.0.0.0:* users:(("xray",pid=111,fd=7))',
+            f'tcp LISTEN 0 4096 {IP1}:80 0.0.0.0:* users:(("xray",pid=111,fd=8))',
+            f'udp UNCONN 0 0 {IP1}:53 0.0.0.0:* users:(("xray",pid=111,fd=9))',
+        ])
+        before = self.srv.snapshot()
+        self.srv.clear_systemctl_log()
+        resp = self.srv.run(
+            ["reinstall", "--name", "node1", "--yes", "--new-token"])
+        self.assertEqual(resp.returncode, 2, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("تعارض پورت", out)
+        self.assertIn("هیچ توکنی صادر یا باطل نشد", out)
+        self.assertIn("--new-token", out)
+        self.assertEqual(before, self.srv.snapshot())
+        self.assertEqual(self.credential("node1", "node1"),
+                         credential_before)
+        log = self.srv.systemctl_log()
+        for verb in ("stop", "restart", "start", "disable", "enable"):
+            self.assertNotIn(f"systemctl {verb}", log)
 
 
 class JoinCodeAutoDetectTest(InstallerTestCase):

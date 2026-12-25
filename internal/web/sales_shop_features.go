@@ -113,15 +113,81 @@ func (rt *salesBotRuntime) showPaused(chatID int64, lang string) {
 
 // --- join gate --------------------------------------------------------------
 
+// normalizeJoinChat canonicalises an operator-entered channel
+// reference. Accepts @name, name, t.me/name, https://t.me/name,
+// telegram.me/name, a negative chat id, and a bare positive channel
+// id (converted to the -100… supergroup/channel form Telegram
+// expects). Private invite links (t.me/+hash, joinchat) cannot be
+// used for getChatMember, so they are rejected with a clear reason
+// instead of silently locking every buyer out.
+func normalizeJoinChat(chat string) (string, error) {
+	raw := strings.TrimSpace(chat)
+	if raw == "" {
+		return "", fmt.Errorf("channel is empty")
+	}
+	low := strings.ToLower(raw)
+	for _, prefix := range []string{
+		"https://t.me/", "http://t.me/", "https://telegram.me/",
+		"http://telegram.me/", "t.me/", "telegram.me/",
+	} {
+		if strings.HasPrefix(low, prefix) {
+			raw = strings.TrimSpace(raw[len(prefix):])
+			low = strings.ToLower(raw)
+			break
+		}
+	}
+	// Strip any trailing path/query/fragment from a pasted link.
+	if i := strings.IndexAny(raw, "/?#"); i >= 0 {
+		raw = raw[:i]
+		low = strings.ToLower(raw)
+	}
+	if strings.HasPrefix(raw, "+") || low == "joinchat" {
+		return "", fmt.Errorf("private invite link cannot verify membership; enter the numeric channel id (for example -1001234567890) and make the bot an admin of the channel")
+	}
+	if id, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if id == 0 {
+			return "", fmt.Errorf("channel id is zero")
+		}
+		if id > 0 {
+			// Bare channel id pasted without the -100 prefix.
+			if id >= 100000000 {
+				return "-100" + raw, nil
+			}
+			return "", fmt.Errorf("numeric channel id looks too short; enter the full id (for example -1001234567890) or the @username")
+		}
+		return raw, nil
+	}
+	name := strings.TrimPrefix(raw, "@")
+	if len(name) < 5 || len(name) > 32 {
+		return "", fmt.Errorf("channel username %q is not valid; enter @username or the numeric channel id", raw)
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '_') {
+			return "", fmt.Errorf("channel username %q is not valid; enter @username or the numeric channel id", raw)
+		}
+	}
+	return "@" + name, nil
+}
+
 func joinChatRef(chat string) any {
-	chat = strings.TrimSpace(chat)
-	if id, err := strconv.ParseInt(chat, 10, 64); err == nil {
+	canonical, err := normalizeJoinChat(chat)
+	if err != nil {
+		// Legacy stored value: best effort so trust/report chats
+		// keep working; the join gate itself reports the error.
+		chat = strings.TrimSpace(chat)
+		if id, err := strconv.ParseInt(chat, 10, 64); err == nil {
+			return id
+		}
+		if !strings.HasPrefix(chat, "@") {
+			chat = "@" + chat
+		}
+		return chat
+	}
+	if id, err := strconv.ParseInt(canonical, 10, 64); err == nil {
 		return id
 	}
-	if !strings.HasPrefix(chat, "@") {
-		chat = "@" + chat
-	}
-	return chat
+	return canonical
 }
 
 // channelMemberCache short-caches positive membership answers so
@@ -133,86 +199,253 @@ var channelMemberCache = struct {
 	entries map[string]time.Time
 }{entries: map[string]time.Time{}}
 
-func (rt *salesBotRuntime) isChannelMember(chat string, userID int64) (bool, string) {
-	key := rt.bot.Token + "|" + strings.TrimSpace(chat) + "|" + strconv.FormatInt(userID, 10)
+// joinCheck is the tri-state membership verdict. checkFailed means
+// Telegram could not answer (bad channel reference, bot not admin,
+// network/API error) — that must never be treated as "not a
+// member", which was the reported dead-end: the buyer had joined,
+// the bot was admin, yet «عضو شدم» never confirmed.
+type joinCheck struct {
+	member      bool
+	checkFailed bool
+	status      string // telegram member status when known
+	reason      string // machine reason when checkFailed
+	detail      string // raw detail for logs/panel
+}
+
+func joinFailureReason(err error) string {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "chat not found"),
+		strings.Contains(msg, "peer_id_invalid"),
+		strings.Contains(msg, "username not occupied"),
+		strings.Contains(msg, "username invalid"):
+		return "channel_not_found"
+	case strings.Contains(msg, "member list is inaccessible"),
+		strings.Contains(msg, "bot is not a member"),
+		strings.Contains(msg, "not enough rights"),
+		strings.Contains(msg, "chat_admin_required"),
+		strings.Contains(msg, "user not found"):
+		return "bot_not_admin"
+	case strings.Contains(msg, "private invite"),
+		strings.Contains(msg, "not valid"),
+		strings.Contains(msg, "too short"),
+		strings.Contains(msg, "is empty"),
+		strings.Contains(msg, "is zero"):
+		return "bad_channel_ref"
+	default:
+		return "telegram_unreachable"
+	}
+}
+
+func joinFailureText(lang, reason string) string {
+	switch reason {
+	case "channel_not_found":
+		return shopText(lang,
+			"⚠️ کانال اجباری پیدا نشد؛ احتمالاً شناسه یا یوزرنیم کانال در تنظیمات ربات اشتباه است. این مشکل از سمت فروشنده است، نه شما. می‌توانید ادامه دهید و موضوع را به پشتیبانی همین ربات اطلاع دهید.",
+			"⚠️ The required channel was not found; its id/username in the bot settings is probably wrong. This is on the seller's side, not yours. You may continue and tell this bot's support.")
+	case "bot_not_admin":
+		return shopText(lang,
+			"⚠️ ربات در کانال اجباری ادمین نیست یا به فهرست اعضا دسترسی ندارد، پس عضویت شما قابل بررسی نیست. این مشکل از سمت فروشنده است، نه شما. می‌توانید ادامه دهید و موضوع را به پشتیبانی همین ربات اطلاع دهید.",
+			"⚠️ The bot is not an admin of the required channel (or cannot see its members), so your membership cannot be checked. This is on the seller's side, not yours. You may continue and tell this bot's support.")
+	case "bad_channel_ref":
+		return shopText(lang,
+			"⚠️ شناسه کانال اجباری در تنظیمات ربات درست وارد نشده است (مثلاً لینک دعوت خصوصی به‌جای شناسه کانال). این مشکل از سمت فروشنده است، نه شما. می‌توانید ادامه دهید و موضوع را به پشتیبانی همین ربات اطلاع دهید.",
+			"⚠️ The required channel reference in the bot settings is invalid (for example a private invite link instead of the channel id). This is on the seller's side, not yours. You may continue and tell this bot's support.")
+	default:
+		return shopText(lang,
+			"⚠️ ارتباط با تلگرام برای بررسی عضویت برقرار نشد و عضویت شما قابل بررسی نیست. می‌توانید دوباره بررسی کنید یا ادامه دهید؛ اگر ادامه دادید موضوع را به پشتیبانی همین ربات اطلاع دهید.",
+			"⚠️ Telegram could not be reached to check your membership. You can retry the check or continue; if you continue, tell this bot's support.")
+	}
+}
+
+func (rt *salesBotRuntime) checkChannelMember(chat string, userID int64) joinCheck {
+	canonical, err := normalizeJoinChat(chat)
+	if err != nil {
+		return joinCheck{checkFailed: true, reason: "bad_channel_ref", detail: err.Error()}
+	}
+	key := rt.bot.Token + "|" + strings.ToLower(canonical) + "|" + strconv.FormatInt(userID, 10)
 	channelMemberCache.Lock()
 	if until, ok := channelMemberCache.entries[key]; ok && time.Now().Before(until) {
 		channelMemberCache.Unlock()
-		return true, "member"
+		return joinCheck{member: true, status: "member"}
 	}
 	channelMemberCache.Unlock()
 	var res struct {
-		Status string `json:"status"`
+		Status   string `json:"status"`
+		IsMember *bool  `json:"is_member"`
 	}
-	err := rt.ws.telegramCall(rt.ctx, rt.bot.Token, "getChatMember",
-		map[string]any{"chat_id": joinChatRef(chat), "user_id": userID}, &res)
+	err = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "getChatMember",
+		map[string]any{"chat_id": joinChatRef(canonical), "user_id": userID}, &res)
 	if err != nil {
-		return false, err.Error()
+		return joinCheck{checkFailed: true, reason: joinFailureReason(err), detail: err.Error()}
 	}
+	member := false
 	switch res.Status {
-	case "creator", "administrator", "member", "restricted":
+	case "creator", "administrator", "member":
+		member = true
+	case "restricted":
+		// Restricted only counts when Telegram says they are
+		// still a member of the chat.
+		member = res.IsMember != nil && *res.IsMember
+	}
+	if member {
 		channelMemberCache.Lock()
 		if len(channelMemberCache.entries) > 4096 {
 			channelMemberCache.entries = map[string]time.Time{}
 		}
 		channelMemberCache.entries[key] = time.Now().Add(60 * time.Second)
 		channelMemberCache.Unlock()
-		return true, res.Status
 	}
-	return false, res.Status
+	return joinCheck{member: member, status: res.Status}
+}
+
+func (rt *salesBotRuntime) isChannelMember(chat string, userID int64) (bool, string) {
+	res := rt.checkChannelMember(chat, userID)
+	if res.checkFailed {
+		return false, res.detail
+	}
+	return res.member, res.status
 }
 
 // testJoinChannel verifies the bot itself can see the channel (it
-// must be an admin there for membership checks to work).
+// must be an admin there for membership checks to work). The detail
+// is bilingual and actionable for the web panel.
 func (rt *salesBotRuntime) testJoinChannel(ch salesJoinChannel) (bool, string) {
+	if strings.TrimSpace(rt.bot.Token) == "" {
+		return false, "توکن ربات تنظیم نشده است؛ اول ربات را وصل کنید. / Bot token is not set; connect the bot first."
+	}
+	if _, err := normalizeJoinChat(ch.Chat); err != nil {
+		return false, "شناسه کانال معتبر نیست: " + err.Error() +
+			" / Invalid channel reference: " + err.Error()
+	}
 	var me struct {
 		ID int64 `json:"id"`
 	}
 	if err := rt.ws.telegramCall(rt.ctx, rt.bot.Token, "getMe", map[string]any{}, &me); err != nil {
-		return false, err.Error()
+		return false, "ارتباط با تلگرام برقرار نشد: " + err.Error() +
+			" / Telegram unreachable: " + err.Error()
 	}
-	ok, detail := rt.isChannelMember(ch.Chat, me.ID)
-	if !ok {
-		return false, "bot is not a member/admin: " + detail
+	res := rt.checkChannelMember(ch.Chat, me.ID)
+	if res.checkFailed {
+		return false, joinFailureText("fa", res.reason) + " (" + res.detail + ")"
 	}
-	return true, detail
+	if !res.member {
+		return false, "ربات عضو/ادمین این کانال نیست؛ ربات را در کانال ادمین کنید و دوباره تست بگیرید. / The bot is not a member/admin of this channel; make it an admin and test again. (status: " + res.status + ")"
+	}
+	if res.status != "administrator" && res.status != "creator" {
+		return false, "ربات در کانال عضو است ولی ادمین نیست؛ برای بررسی عضویت خریداران باید ادمین کانال باشد. / The bot is in the channel but not an admin; it must be an admin to check buyers' membership. (status: " + res.status + ")"
+	}
+	return true, "ربات ادمین کانال است و بررسی عضویت کار می‌کند. / Bot is a channel admin; membership checks work. (" + res.status + ")"
+}
+
+// joinBypassGrants remembers, server-side, that a buyer's membership
+// check genuinely failed (Telegram/config error) so the «ادامه»
+// button cannot be forged by a buyer who simply has not joined.
+// Short TTL; keyed by bot token + user + destination.
+var joinBypassGrants = struct {
+	sync.Mutex
+	entries map[string]time.Time
+}{entries: map[string]time.Time{}}
+
+func joinBypassKey(token string, userID int64, dest string) string {
+	return token + "|" + strconv.FormatInt(userID, 10) + "|" + dest
+}
+
+func grantJoinBypass(token string, userID int64, dest string) {
+	joinBypassGrants.Lock()
+	defer joinBypassGrants.Unlock()
+	if len(joinBypassGrants.entries) > 4096 {
+		joinBypassGrants.entries = map[string]time.Time{}
+	}
+	joinBypassGrants.entries[joinBypassKey(token, userID, dest)] = time.Now().Add(10 * time.Minute)
+}
+
+func consumeJoinBypass(token string, userID int64, dest string) bool {
+	joinBypassGrants.Lock()
+	defer joinBypassGrants.Unlock()
+	key := joinBypassKey(token, userID, dest)
+	until, ok := joinBypassGrants.entries[key]
+	if !ok || time.Now().After(until) {
+		delete(joinBypassGrants.entries, key)
+		return false
+	}
+	delete(joinBypassGrants.entries, key)
+	return true
 }
 
 // joinGateOK returns false (and shows the join screen) when the buyer
-// still has to join a required channel.
-func (rt *salesBotRuntime) joinGateOK(chatID int64, lang string, userID int64) bool {
+// still has to join a required channel. dest is the callback the
+// «عضو شدم» button returns to (menu:buy / menu:trial / menu:panel),
+// so confirming membership lands on the screen the buyer came from.
+// When membership cannot be checked at all, the buyer gets a clear
+// Persian reason plus retry/continue instead of an endless loop.
+func (rt *salesBotRuntime) joinGateOK(chatID int64, lang string, userID int64, dest ...string) bool {
+	retry := "menu:buy"
+	if len(dest) > 0 && dest[0] != "" {
+		retry = dest[0]
+	}
 	channels := rt.shop().JoinChannels
 	if len(channels) == 0 || rt.isAdmin(userID) {
 		return true
 	}
+	if consumeJoinBypass(rt.bot.Token, userID, "pass:"+retry) {
+		return true
+	}
 	var missing []salesJoinChannel
+	var failed *joinCheck
 	for _, ch := range channels {
-		if ok, _ := rt.isChannelMember(ch.Chat, userID); !ok {
+		res := rt.checkChannelMember(ch.Chat, userID)
+		switch {
+		case res.member:
+		case res.checkFailed:
+			if failed == nil {
+				r := res
+				failed = &r
+			}
+		default:
 			missing = append(missing, ch)
 		}
 	}
-	if len(missing) == 0 {
+	if len(missing) == 0 && failed == nil {
 		return true
 	}
 	rows := [][]map[string]any{}
 	for _, ch := range missing {
 		link := strings.TrimSpace(ch.Link)
 		if link == "" {
-			link = "https://t.me/" + strings.TrimPrefix(strings.TrimSpace(ch.Chat), "@")
+			if canonical, err := normalizeJoinChat(ch.Chat); err == nil &&
+				strings.HasPrefix(canonical, "@") {
+				link = "https://t.me/" + strings.TrimPrefix(canonical, "@")
+			}
 		}
 		title := ch.Title
 		if title == "" {
 			title = ch.Chat
 		}
-		rows = append(rows, []map[string]any{kbURLButton("📣 "+title, link)})
+		if link != "" {
+			rows = append(rows, []map[string]any{kbURLButton("📣 "+title, link)})
+		}
+	}
+	if failed != nil && len(missing) == 0 {
+		grantJoinBypass(rt.bot.Token, userID, retry)
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "🔄 دوباره بررسی کن", "🔄 Check again"), retry),
+			kbButton(shopText(lang, "ادامه ←", "Continue →"), "join:continue:"+retry),
+		}, sbMainRow(lang))
+		rt.presentHTML(chatID, joinFailureText(lang, failed.reason),
+			inlineKeyboard(rows...))
+		return false
 	}
 	rows = append(rows, []map[string]any{
-		kbButton(shopText(lang, "✅ عضو شدم", "✅ I joined"), "menu:buy"),
+		kbButton(shopText(lang, "✅ عضو شدم", "✅ I joined"), retry),
 	}, sbMainRow(lang))
-	rt.presentHTML(chatID, shopText(lang,
-		"📣 برای خرید، اول عضو کانال‌های زیر شوید و بعد «عضو شدم» را بزنید:",
-		"📣 To buy, first join the channels below, then tap “I joined”:"),
-		inlineKeyboard(rows...))
+	text := shopText(lang,
+		"📣 برای ادامه، اول عضو کانال‌های زیر شوید و بعد «عضو شدم» را بزنید:",
+		"📣 To continue, first join the channels below, then tap “I joined”:")
+	if failed != nil {
+		text += "\n\n" + joinFailureText(lang, failed.reason)
+	}
+	rt.presentHTML(chatID, text, inlineKeyboard(rows...))
 	return false
 }
 

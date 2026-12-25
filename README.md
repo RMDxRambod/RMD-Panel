@@ -411,16 +411,28 @@ server, fully non-interactively (no stdin/tty, no prompts, clear
 exit code for the bot), targeting exactly that buyer's node:
 
 ```bash
+# Default: keep the same token/credential (no code, no re-approval):
 curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <node-name> --yes
+# Or issue a new token (the old one is revoked; same identity and
+# remaining time, still no re-approval):
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <node-name> --yes --new-token
 ```
 
 The binary, systemd service and instance files are installed fresh and
-healthy, but the node's identity is preserved: `instance_id`, key and
-credential, the connection to the same panel(s), the node name, data,
-usage, users and registered IPs. **No new join code is needed, no new
-registration is created and no re-approval in the panel is required —
-so the buyer's remaining time, quota and usage do not change and no
-new period starts.** `--name` targets exactly one node/instance
+healthy, but the node's identity is preserved: `instance_id`, key,
+the connection to the same panel(s), the node name, data, usage,
+users and registered IPs. By default the same credential is kept.
+With `--new-token`, every approved connection of the instance gets a
+fresh credential from its own panel for the same gateway and the old
+credential is revoked once the rotation commits (connections that
+never joined or are still pending approval are left untouched);
+**no new join code is needed, no new registration is created and no
+re-approval in the panel is required — so the buyer's remaining
+time, quota and usage do not change and no new period starts.** If
+issuing the new token fails midway, the whole reinstall rolls back
+to the previous node with the previous token still valid, the exit
+code is non-zero with a clear Persian message for the bot, and the
+buyer is never locked out. The raw token is never printed. `--name` targets exactly one node/instance
 (it may be a connection name inside a gateway; the whole gateway
 instance is reinstalled and every connection preserved). Without
 `--name` a single installed instance is found automatically; with

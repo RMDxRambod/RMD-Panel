@@ -27,6 +27,11 @@ class JoinTransport(FakeTelegramTransport):
         method = url.rsplit("/", 1)[-1]
         if method == "getChatMember":
             self.calls.append((method, dict(payload or {})))
+            # The bot itself (getMe id=1) is a channel admin, as
+            # the panel validation now requires.
+            if str(payload.get("user_id")) == "1":
+                return {"ok": True,
+                        "result": {"status": "administrator"}}
             status = "member" if str(payload.get("user_id")) \
                 in self.members else "left"
             return {"ok": True, "result": {"status": status}}
@@ -42,6 +47,8 @@ class Stage2Test(DnsSalesTest):
         self.transport = JoinTransport()
         self.panel_app.cfg["telegram_transport"] = self.transport
         self.client.telegram_transport = self.transport
+        self.client.app.panel_app.cfg["telegram_transport"] = \
+            self.transport
 
     def main_bot(self):
         self.enable_main_sales()

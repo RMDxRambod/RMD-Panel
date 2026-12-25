@@ -29,6 +29,9 @@ import (
 //
 //	POST /api/node/join       one-time join code -> provisional credential
 //	POST /api/node/heartbeat  Bearer credential -> desired state + config
+//	POST /api/node/rotate-credential[/commit|/abort]
+//	                           reinstall --new-token: fresh credential,
+//	                           same gateway/identity, old one dies
 //
 // outside the admin path, credential-gated. Join lands in
 // pending_approval with no routing/user config; approval mints the
@@ -1730,6 +1733,239 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		body["status"], body["code"] = "approved", "approved"
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// --- reinstall --new-token: node-initiated credential rotation ----------
+//
+// Reinstall has two token modes. Default: the node keeps its exact
+// credential (no panel call at all). With --new-token the node asks
+// THIS panel for a fresh credential for the same gateway — same
+// gateway id, instance_id, name, logical nodes, users, IPs, usage,
+// quota and expiry; no join code, no new registration and no
+// re-approval, so no new period can start. The old credential is
+// invalid once the rotation commits.
+//
+// Three calls, all authenticated exactly like heartbeat (Bearer
+// credential + Ed25519 signature pinned to the key registered at
+// join + matching instance_id), so a leaked token alone — without
+// the node identity key — can neither rotate nor abort:
+//
+//	POST /api/node/rotate-credential         prepare: mint the new
+//	                                         credential; the old one
+//	                                         becomes "previous" and
+//	                                         stays valid until commit
+//	POST /api/node/rotate-credential/commit  present the NEW
+//	                                         credential: previous is
+//	                                         cleared, old is dead
+//	POST /api/node/rotate-credential/abort   present old or new
+//	                                         before commit: the old
+//	                                         credential is restored
+//	                                         as final, new is dead
+//
+// Prepare is idempotent: presenting the previous credential (or the
+// already-minted new one) returns the same pending credential
+// instead of minting another, so a lost response never strands the
+// node. A first final heartbeat with the new credential also
+// commits (the existing stale-credential cleanup), so even a lost
+// commit response cannot leave the old credential valid forever.
+// Only an approved gateway rotates; a provisional (pending
+// approval) credential is refused and nothing changes.
+func (ws *WebServer) handleNodeRotateCredential(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httpx.WriteMethodNotAllowed(w, "POST")
+		return
+	}
+	action := "prepare"
+	switch r.URL.Path {
+	case "/api/node/rotate-credential/commit":
+		action = "commit"
+	case "/api/node/rotate-credential/abort":
+		action = "abort"
+	}
+	credential := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if credential == r.Header.Get("Authorization") {
+		credential = ""
+	}
+	rawBody, bodyOK := readNodeBody(w, r, nodeJoinMaxBody)
+	if !bodyOK {
+		return
+	}
+	if credential == "" {
+		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
+		return
+	}
+	digest := nodeSecretHash(credential)
+	gateway, kind, err := ws.lookupGatewayByCredential(digest)
+	if err != nil {
+		log.Printf("[Node] rotate-credential gateway lookup failed: %v", err)
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if gateway == nil {
+		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
+		return
+	}
+	now := time.Now().Unix()
+	if kind == "previous" && gateway.PrevExpiresAt > 0 && now > gateway.PrevExpiresAt {
+		gatewayMu.Lock()
+		if cur, err := ws.db.GetGateway(gateway.ID); err == nil && cur != nil &&
+			cur.PrevCredentialHash == digest {
+			cur.PrevCredentialHash, cur.PrevExpiresAt = "", 0
+			cur.PendingCredential = ""
+			_ = ws.db.SaveGateway(*cur)
+		}
+		gatewayMu.Unlock()
+		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
+		return
+	}
+	if gateway.PublicKey != "" {
+		if _, sigOK := verifyNodeSignature(r, rawBody, gateway.PublicKey); !sigOK {
+			nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
+			return
+		}
+	} else if _, sigOK := verifyNodeSignature(r, rawBody, ""); !sigOK {
+		nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
+		return
+	}
+	var rep nodeReport
+	if err := json.Unmarshal(rawBody, &rep); err != nil {
+		nodeAPIError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	reportedID := rep.GatewayID
+	if reportedID == "" {
+		reportedID = rep.NodeID
+	}
+	if reportedID != "" && reportedID != gateway.ID {
+		nodeAPIError(w, http.StatusForbidden, "gateway_mismatch")
+		return
+	}
+	if strings.TrimSpace(rep.InstanceID) == "" ||
+		(gateway.InstanceID != "" && rep.InstanceID != gateway.InstanceID) {
+		nodeAPIError(w, http.StatusForbidden, "instance_mismatch")
+		return
+	}
+	if kind == "provisional" || gateway.ApprovalStatus != database.GatewayApproved {
+		// Pending/rejected nodes have no final token to rotate;
+		// approval mints the final credential as before.
+		nodeAPIError(w, http.StatusConflict, "credential_rotation_not_approved")
+		return
+	}
+
+	// Decide on the freshest row under gatewayMu: a rotation,
+	// revoke or approval that landed after the auth lookup must
+	// not be undone or double-minted by this call.
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	cur, err := ws.db.GetGateway(gateway.ID)
+	if err != nil || cur == nil {
+		if err != nil {
+			log.Printf("[Node] rotate-credential reload failed: %v", err)
+		}
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if cur.ApprovalStatus != database.GatewayApproved {
+		nodeAPIError(w, http.StatusConflict, "credential_rotation_not_approved")
+		return
+	}
+	freshKind := gatewayCredentialKind(cur, digest)
+	if freshKind != "final" && freshKind != "previous" {
+		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
+		return
+	}
+	respond := func(status, delivered string) {
+		body := map[string]any{
+			"status": status, "code": status,
+			"gateway_id": cur.ID, "node_id": cur.ID, "name": cur.Name,
+			"approval_status": cur.ApprovalStatus,
+			"enabled":         cur.Enabled, "service_active": cur.Enabled,
+			"public_ip": cur.ServerIP, "domain": cur.Domain,
+			"server_time": now,
+		}
+		if delivered != "" {
+			body["credential"] = delivered
+			body["credential_type"] = "bearer"
+			body["credential_state"] = "final"
+		}
+		writeJSON(w, http.StatusOK, body)
+	}
+	switch action {
+	case "prepare":
+		if cur.PendingCredential != "" {
+			// Rotation already in flight (this call retried, or
+			// an admin rotation the node is now collecting):
+			// hand back the same pending credential, never mint
+			// a second one that would strand the first.
+			if freshKind == "final" && nodeSecretHash(cur.PendingCredential) != digest {
+				nodeAPIError(w, http.StatusConflict, "credential_rotation_unavailable")
+				return
+			}
+			respond("rotation_pending", cur.PendingCredential)
+			return
+		}
+		if freshKind != "final" {
+			nodeAPIError(w, http.StatusConflict, "credential_rotation_unavailable")
+			return
+		}
+		next := newNodeSecret("rmd_node_", 32)
+		cur.PrevCredentialHash = cur.CredentialHash
+		cur.PrevExpiresAt = now + nodeStaleCredentialTTLSeconds
+		cur.CredentialHash = nodeSecretHash(next)
+		cur.PendingCredential = next
+		cur.CredentialRotatedAt = now
+		cur.UpdatedAt = now
+		if err := ws.db.SaveGateway(*cur); err != nil {
+			// Nothing was handed out and the stored row is
+			// unchanged: the old credential stays final.
+			log.Printf("[Node] rotate-credential save failed for gateway %s: %v", cur.ID, err)
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		respond("rotation_pending", next)
+	case "commit":
+		if freshKind != "final" {
+			nodeAPIError(w, http.StatusConflict, "credential_rotation_not_committed")
+			return
+		}
+		if cur.PendingCredential == "" && cur.PrevCredentialHash == "" {
+			respond("rotated", "") // already committed: idempotent
+			return
+		}
+		if cur.PendingCredential != "" && nodeSecretHash(cur.PendingCredential) != digest {
+			nodeAPIError(w, http.StatusConflict, "credential_rotation_unavailable")
+			return
+		}
+		cur.PrevCredentialHash, cur.PendingCredential = "", ""
+		cur.PrevExpiresAt = 0
+		cur.ProvisionalCredentialHash, cur.ProvisionalCredential = "", ""
+		cur.ProvisionalExpiresAt = 0
+		cur.UpdatedAt = now
+		if err := ws.db.SaveGateway(*cur); err != nil {
+			log.Printf("[Node] rotate-credential commit save failed for gateway %s: %v", cur.ID, err)
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		respond("rotated", "")
+	case "abort":
+		if cur.PendingCredential == "" || cur.PrevCredentialHash == "" {
+			// Already committed (or never prepared): the old
+			// credential cannot come back; the caller must
+			// keep the new one.
+			nodeAPIError(w, http.StatusConflict, "credential_rotation_already_committed")
+			return
+		}
+		cur.CredentialHash = cur.PrevCredentialHash
+		cur.PrevCredentialHash, cur.PendingCredential = "", ""
+		cur.PrevExpiresAt = 0
+		cur.UpdatedAt = now
+		if err := ws.db.SaveGateway(*cur); err != nil {
+			log.Printf("[Node] rotate-credential abort save failed for gateway %s: %v", cur.ID, err)
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		respond("rotation_aborted", "")
+	}
 }
 
 // --- gateway / logical-node management -------------------------------------------

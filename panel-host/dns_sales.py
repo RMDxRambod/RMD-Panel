@@ -573,8 +573,7 @@ def main_settings(app, conn):
                   or master.get_setting(
                       conn, "sub_portal_title", "")
                   or "RMD PANEL"),
-        "public_base": (app.cfg.get("central_url") or
-                        master.CENTRAL_URL).rstrip("/"),
+        "public_base": master.public_base_url(app),
         "referral_percent": master.get_int_setting(
             conn, "dns_sales_referral_percent", 0, 0, 100),
         "gateways": load_gateway_config(
@@ -960,15 +959,32 @@ def _clean_join_channel(raw, budget=None):
     if not isinstance(raw, dict):
         return None
     chat = str(raw.get("chat") or "").strip()
-    if chat.startswith("https://t.me/"):
-        chat = "@" + chat.rsplit("/", 1)[-1].strip("/")
-    if chat and not chat.startswith("@") and \
-            not re.fullmatch(r"-?\d+", chat):
+    link = str(raw.get("link") or "").strip()
+    # A private invite link is a LINK, never a chat id: keep it as
+    # the join link and demand the numeric -100... id separately
+    # (the add flows explain this in Persian).
+    if re.fullmatch(r"https://t\.me/\+[A-Za-z0-9_-]+/?", chat) or \
+            re.fullmatch(r"https://t\.me/joinchat/[A-Za-z0-9_-]+/?",
+                         chat):
+        if not link:
+            link = chat.rstrip("/")
+        chat = ""
+    match = re.fullmatch(
+        r"(?:https?://)?t\.me/c/(\d{5,})(?:/\d+)?/?", chat)
+    if match:
+        chat = "-100" + match.group(1)
+    elif re.fullmatch(r"(?:https?://)?t\.me/[A-Za-z0-9_]{3,64}/?",
+                      chat):
+        chat = "@" + chat.rstrip("/").rsplit("/", 1)[-1]
+    elif re.fullmatch(r"\d{5,}", chat):
+        # Tools often show the channel id without the -100 prefix.
+        chat = "-100" + chat
+    elif chat and not chat.startswith("@") and \
+            not re.fullmatch(r"-\d+", chat):
         chat = "@" + chat.lstrip("@")
     if not (re.fullmatch(r"@[A-Za-z0-9_]{3,64}", chat) or
             re.fullmatch(r"-100\d{5,}", chat)):
         return None
-    link = str(raw.get("link") or "").strip()
     if not link.startswith("https://t.me/"):
         link = "https://t.me/" + chat.lstrip("@") \
             if chat.startswith("@") else ""
@@ -979,6 +995,69 @@ def _clean_join_channel(raw, budget=None):
         _merge_unknown_config(
             out, raw, ("chat", "title", "link"), budget)
     return out
+
+
+def _join_error_reason(exc):
+    """(fa, en) plain reason for a getChatMember failure."""
+    text = str(exc or "").lower()
+    if "chat not found" in text or "username" in text and \
+            "invalid" in text or "peer_id_invalid" in text:
+        return ("کانال پیدا نمی‌شود؛ شناسهٔ کانال اشتباه است.",
+                "channel not found; the channel id is wrong.")
+    if "member list is inaccessible" in text or \
+            "not enough rights" in text or \
+            "bot is not a member" in text or \
+            "chat_admin_required" in text or \
+            "administrator" in text:
+        return ("ربات ادمین کانال نیست یا دسترسی بررسی عضویت "
+                "ندارد؛ مدیر باید ربات را در کانال ادمین کند.",
+                "the bot is not a channel admin or cannot check "
+                "membership.")
+    if "user not found" in text or "participant" in text and \
+            "invalid" in text:
+        return ("تلگرام کاربر را در این کانال نمی‌شناسد؛ یک بار "
+                "از کانال خارج و دوباره عضو شوید یا به پشتیبانی "
+                "پیام دهید.",
+                "Telegram does not recognise this user in the "
+                "channel.")
+    return ("بررسی عضویت موقتاً ممکن نیست (خطای تلگرام).",
+            "membership check is temporarily unavailable "
+            "(Telegram error).")
+
+
+def validate_join_channel(bot, token, channel):
+    """Prove a forced-join channel is actually checkable.
+
+    getChat alone succeeds for any public channel even when the
+    bot is not an admin — exactly the misconfiguration that
+    dead-ended buyers. This also proves the bot itself is
+    administrator/creator via getChatMember. Returns
+    (ok, message_fa, title)."""
+    if not token:
+        return False, ("توکن ربات تنظیم نشده است؛ اول ربات را "
+                       "فعال کنید تا کانال بررسی شود."), ""
+    try:
+        chat = bot.api(token, "getChat",
+                       {"chat_id": channel["chat"]}) or {}
+    except Exception as exc:
+        return False, ("کانال پیدا نشد یا ربات به آن دسترسی "
+                       "ندارد: %s" % _join_error_reason(exc)[0]), ""
+    title = str(chat.get("title") or channel.get("title") or "")
+    try:
+        me = bot.api(token, "getMe", {}) or {}
+        member = bot.api(token, "getChatMember", {
+            "chat_id": channel["chat"],
+            "user_id": int(me.get("id") or 0)}) or {}
+    except Exception as exc:
+        return False, ("بررسی ادمین‌بودن ربات ممکن نشد: %s"
+                       % _join_error_reason(exc)[0]), title
+    if str(member.get("status") or "").lower() not in (
+            "administrator", "creator"):
+        return False, ("ربات ادمین این کانال نیست؛ اول ربات را "
+                       "در کانال ادمین کنید، بعد کانال را اضافه "
+                       "کنید. بدون ادمین‌بودن، عضویت خریدار قابل "
+                       "بررسی نیست."), title
+    return True, "کانال پیدا شد و ربات ادمین آن است.", title
 
 
 def validate_image_data(value, max_bytes=600 * 1024):
@@ -3330,6 +3409,15 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
         node = master.get_logical_node(conn, user["node_id"])
         if node:
             master.bump_gateway_config(conn, node["gateway_id"], now)
+        # A legacy user renewing without delivery secrets gets
+        # them now (both-empty only; never rotate a known one).
+        if not user["sub_token_hash"] and not user["sub_token_enc"]:
+            master.ensure_user_sub_token(
+                app, conn, user, commit=False)
+        if not user["reg_password_hash"] and \
+                not user["reg_password_enc"]:
+            master.ensure_user_reg_password(
+                app, conn, user, commit=False)
         fresh = master.get_node_user(conn, user["id"])
         master.emit_webhook_event(conn, "client.renewed", {
             "client": master._rest_client_json(conn, fresh, now)},
@@ -3376,6 +3464,11 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
         if owner != MAIN:
             master.track_reseller_user_billing(
                 conn, user_id, owner, now)
+        # Subscription token + IP password from creation, in the
+        # caller's transaction (no inner commit): delivery only
+        # displays them, and a buyer who gets the link from
+        # anywhere else still has a password on file.
+        master.mint_user_delivery_secrets(app, conn, user_id)
         master.bump_gateway_config(conn, node["gateway_id"], now)
         fresh = master.get_node_user(conn, user_id)
         master.emit_webhook_event(conn, "client.created", {
@@ -5124,53 +5217,90 @@ class DnsSalesBot:
             "دسترسی شما به ربات محدود شده است." if lang == "fa"
             else "Your access to this bot is restricted."))
 
-    def join_missing(self, settings, token, user_id):
-        """Forced-join channels the buyer has not joined yet.
+    def join_check(self, settings, token, user_id):
+        """Live forced-join check: (missing, unverifiable).
 
-        Checked live via getChatMember before any purchase. A
-        channel the bot cannot verify (not admin / wrong id) is
-        treated as missing so the gate never silently opens; the
-        admin test button surfaces that misconfiguration.
+        ``missing`` = Telegram positively says the buyer is not a
+        member (left/kicked, or restricted with is_member=false).
+        ``unverifiable`` = [(channel, reason_fa, reason_en)] when
+        the check itself failed (channel not found, bot not admin,
+        API error): that is the shop's misconfiguration, never the
+        buyer's fault, so it must not dead-end them.
         """
         channels = (settings.get("config") or {}).get(
             "join_channels") or []
         missing = []
+        unverifiable = []
         for channel in channels:
             try:
                 member = self.api(token, "getChatMember", {
                     "chat_id": channel["chat"],
                     "user_id": int(user_id)})
-                status = (member or {}).get("status", "")
-            except Exception:
-                status = ""
-            if status not in ("creator", "administrator",
-                              "member", "restricted"):
+            except Exception as exc:
+                unverifiable.append(
+                    (channel,) + _join_error_reason(exc))
+                continue
+            status = str((member or {}).get("status") or "") \
+                .strip().lower()
+            joined = status in ("creator", "administrator",
+                                "member") or (
+                status == "restricted"
+                and (member or {}).get("is_member") is not False)
+            if not joined:
                 missing.append(channel)
-        return missing
+        return missing, unverifiable
+
+    def join_missing(self, settings, token, user_id):
+        """Channels the buyer positively has not joined yet."""
+        return self.join_check(settings, token, user_id)[0]
 
     def join_gate(self, conn, settings, token, chat_id, lang,
                   user_id, message_id=None):
-        """True when the buyer may purchase (joined or no gate)."""
+        """True when the buyer may purchase (joined or no gate).
+
+        An unverifiable channel (bot not admin, wrong id, API
+        down) never locks the buyer out: they get the plain
+        reason and may continue; the panel validation is where
+        the misconfiguration gets fixed."""
         if self.is_admin(settings, user_id, conn):
             return True
-        missing = self.join_missing(settings, token, user_id)
-        if not missing:
-            return True
-        rows = []
-        for channel in missing:
-            if channel.get("link"):
-                rows.append([{"text": "📢 " + channel["title"],
-                              "url": channel["link"]}])
-        rows.append([btn("✅ عضو شدم" if lang == "fa"
-                         else "✅ I joined", "ds:buy")])
-        rows.append([btn(tr(lang, "menu"), "ds:menu")])
-        self.present(token, chat_id, esc(
-            "برای خرید، اول در کانال‌های زیر عضو شوید و بعد "
-            "«عضو شدم» را بزنید:" if lang == "fa" else
-            "To buy, first join the channels below, then tap "
-            "“I joined”:"),
-            {"inline_keyboard": rows}, message_id)
-        return False
+        missing, unverifiable = self.join_check(
+            settings, token, user_id)
+        if missing:
+            rows = []
+            for channel in missing:
+                if channel.get("link"):
+                    rows.append([{"text": "📢 " + channel["title"],
+                                  "url": channel["link"]}])
+            rows.append([btn("✅ عضو شدم" if lang == "fa"
+                             else "✅ I joined", "ds:joincheck")])
+            rows.append([btn(tr(lang, "menu"), "ds:menu")])
+            self.present(token, chat_id, esc(
+                "برای خرید، اول در کانال‌های زیر عضو شوید و بعد "
+                "«عضو شدم» را بزنید:" if lang == "fa" else
+                "To buy, first join the channels below, then tap "
+                "“I joined”:"),
+                {"inline_keyboard": rows}, message_id)
+            return False
+        if unverifiable:
+            reasons = []
+            for channel, reason_fa, reason_en in unverifiable:
+                reasons.append("«%s»: %s" % (
+                    channel.get("title") or channel.get("chat"),
+                    reason_fa if lang == "fa" else reason_en))
+            # Separate notice, then let the caller's screen
+            # proceed: no dead-end, no button loop back into the
+            # same gate.
+            self.send(token, chat_id, esc(
+                ("بررسی عضویت کانال فعلاً ممکن نیست و این تقصیر "
+                 "شما نیست؛ خرید شما قفل نمی‌شود.\n" + "\n".join(
+                     reasons) + "\n"
+                 "اگر مشکلی بود به پشتیبانی پیام دهید.")
+                if lang == "fa" else
+                ("Channel membership cannot be verified right now "
+                 "and that is not your fault; your purchase is "
+                 "not blocked.\n" + "\n".join(reasons))))
+        return True
 
     # -- screens ---------------------------------------------------------
     def show_rules(self, conn, settings, token, chat_id, lang,
@@ -6734,9 +6864,14 @@ class DnsSalesBot:
         return sent
 
     def notify_admin_order(self, conn, settings, token, order):
+        """Notify admins; returns how many notifications landed.
+
+        A pending card order — wallet and panel-wallet charges
+        included — always carries approve+reject buttons. A failed
+        photo send falls back to a text message with the same
+        buttons, so the receipt is never silently invisible; the
+        caller tells the buyer when no admin could be reached."""
         targets = admin_ids(conn, settings)
-        if not targets:
-            return
         lang = "fa"
         split_line = order_split_text(order, lang)
         text = (
@@ -6754,12 +6889,11 @@ class DnsSalesBot:
         text += "\nروش پرداخت: %s" % esc(payment_method_label(
             order["payment_method"], lang, settings))
         if order["status"] == "pending" and \
-                order["kind"] not in ("wallet", "panel_wallet") \
-                and split_base_method(
+                split_base_method(
                     order["payment_method"]) == "card":
-            # Only a card receipt is manually approvable; a
-            # wallet/gateway order has no receipt to check and
-            # must not offer approve.
+            # Every pending card receipt is manually approvable,
+            # wallet/panel-wallet charges included; a wallet or
+            # gateway order has no receipt to check.
             markup = kb(
                 [btn("✅ بررسی و تأیید",
                      "ds:adm:ok:" + order["id"]),
@@ -6770,6 +6904,7 @@ class DnsSalesBot:
                              "ds:adm:no:" + order["id"])])
         else:
             markup = None
+        sent = 0
         for admin_id in targets:
             try:
                 if order["receipt_file_id"] and str(
@@ -6792,24 +6927,48 @@ class DnsSalesBot:
                         "sendDocument"
                     field = "photo" if method == "sendPhoto" \
                         else "document"
+                    # Short caption only: slicing the full HTML
+                    # text could cut a tag in half and Telegram
+                    # would reject the whole notification.
                     self.api(token, method, {
                         "chat_id": admin_id, field:
                         order["receipt_file_id"],
-                        "caption": text[:1000],
-                        "parse_mode": "HTML",
-                        "reply_markup": markup})
+                        "caption": "🧾 عکس رسید سفارش %s" %
+                        order_code(order["id"])})
+                    self.send(token, admin_id, text, markup)
                 else:
                     body = text
                     if order["receipt_text"]:
                         body += "\n\nرسید:\n%s" % esc(
                             order["receipt_text"][:1500])
                     self.send(token, admin_id, body, markup)
-            except RuntimeError:
-                continue
+                sent += 1
+            except Exception:
+                # Photo/document failed: the admin must still see
+                # the order and be able to approve it; the receipt
+                # image itself is viewable in the web panel.
+                try:
+                    self.send(token, admin_id, text + esc(
+                        "\n⚠️ ارسال عکس رسید ناموفق بود؛ عکس رسید "
+                        "در پنل تحت وب ربات ← سفارش‌ها قابل مشاهده "
+                        "است."), markup)
+                    sent += 1
+                except Exception:
+                    continue
         cfg = settings.get("config") or {}
         if (cfg.get("misc") or {}).get("receipt_to_topic"):
             self.report_event(conn, settings, token, "purchase",
                               text)
+        if order["status"] == "pending" and not sent:
+            try:
+                log_admin(conn, self.scope, "system",
+                          "receipt_notify_failed",
+                          order_code(order["id"]),
+                          now=self.app.now())
+                conn.commit()
+            except Exception:
+                conn.rollback()
+        return sent
 
     # -- full in-bot admin panel ---------------------------------------
     # Every seller setting that is safe in chat is manageable here
@@ -8499,17 +8658,12 @@ class DnsSalesBot:
         if sub == "jointest":
             lines = ["🧪 تست کانال‌های جوین اجباری"]
             for channel in cfg.get("join_channels") or []:
-                try:
-                    chat = self.api(token, "getChat", {
-                        "chat_id": channel["chat"]})
-                    title = (chat or {}).get("title", "")
-                    lines.append("✅ %s (%s)" % (
-                        title or channel["title"],
-                        channel["chat"]))
-                except Exception:
-                    lines.append("❌ %s: ربات به کانال دسترسی "
-                                 "ندارد؛ ادمینش کنید." %
-                                 channel["chat"])
+                ok, message, title = validate_join_channel(
+                    self, token, channel)
+                lines.append("%s %s (%s): %s" % (
+                    "✅" if ok else "❌",
+                    title or channel["title"], channel["chat"],
+                    message))
             if len(lines) == 1:
                 lines.append("کانالی ثبت نشده است.")
             self._log(conn, user_id, "join_test")
@@ -9680,8 +9834,24 @@ class DnsSalesBot:
         if field == "join_add":
             channel = _clean_join_channel({"chat": text})
             if channel is None:
-                return fail("آیدی کانال درست نیست؛ مثل "
-                            "@mychannel بفرستید:")
+                return fail(
+                    "آیدی کانال درست نیست؛ برای کانال عمومی مثل "
+                    "@mychannel و برای کانال خصوصی شناسهٔ عددی "
+                    "-100... را بفرستید (لینک دعوت را در پنل تحت "
+                    "وب، فیلد لینک بگذارید):")
+            if channel["chat"].startswith("-") and \
+                    not channel.get("link"):
+                return fail(
+                    "برای کانال خصوصی/عددی لینک دعوت هم لازم "
+                    "است؛ کانال را از پنل تحت وب ربات ← جوین "
+                    "اجباری با شناسهٔ -100... و لینک دعوت "
+                    "t.me/+... اضافه کنید:")
+            ok, message, title = validate_join_channel(
+                self, token, channel)
+            if not ok:
+                return fail(message + " دوباره بفرستید:")
+            if title:
+                channel["title"] = title[:80]
             channels = list(cfg.get("join_channels") or [])
             if channel["chat"] not in [c["chat"]
                                        for c in channels]:
@@ -10239,6 +10409,23 @@ class DnsSalesBot:
                         "WHERE scope=? AND telegram_user_id=?",
                         (referrer, self.scope, str(user_id)))
                     conn.commit()
+            _state, _data = self.get_session(conn, user_id)
+            if _state in ("awaiting_receipt", "awaiting_resend"):
+                # /start must not silently drop a receipt flow:
+                # the buyer then sends the photo into the void.
+                if not self._gate(conn, settings, token, chat_id,
+                                  user):
+                    return True
+                self.send(token, chat_id, esc(
+                    "🧾 شما وسط ارسال رسید هستید؛ عکس رسید را "
+                    "همین‌جا بفرستید تا ثبت شود. برای لغو، دکمهٔ "
+                    "لغو را بزنید." if lang == "fa" else
+                    "🧾 You are in the middle of sending a "
+                    "receipt; send the receipt photo here. Tap "
+                    "cancel to abort."),
+                    kb([btn(tr(lang, "cancel"), "ds:cancel")]))
+                conn.commit()
+                return True
             self.clear_session(conn, user_id)
             if not self._gate(conn, settings, token, chat_id, user):
                 return True
@@ -10323,6 +10510,24 @@ class DnsSalesBot:
             return self._admin_reply_message(
                 conn, settings, token, chat_id, lang, user, message,
                 data)
+        if message.get("photo") or message.get("document"):
+            # A photo outside any receipt/support flow used to be
+            # silently ignored (just the menu): the buyer believed
+            # the receipt was sent and no order ever existed.
+            self.send(token, chat_id, esc(
+                "⚠️ این عکس به‌عنوان رسید ثبت نشد، چون جریان "
+                "پرداختی فعالی ندارید. اول شارژ کیف پول یا خرید "
+                "را انتخاب کنید و روش کارت‌به‌کارت را بزنید، بعد "
+                "عکس رسید را بفرستید." if lang == "fa" else
+                "⚠️ This photo was not registered as a receipt "
+                "because you have no active payment flow. Choose "
+                "wallet charge or a purchase and the card-to-card "
+                "method first, then send the receipt photo."),
+                kb([btn("💳 شارژ کیف پول" if lang == "fa"
+                        else "💳 Charge wallet", "ds:wallet")],
+                   [btn(tr(lang, "menu"), "ds:menu")]))
+            conn.commit()
+            return True
         self.show_menu(conn, settings, token, chat_id, lang, user_id)
         conn.commit()
         return True
@@ -10561,19 +10766,34 @@ class DnsSalesBot:
         self.clear_session(conn, user_id)
         conn.commit()
         split_line = order_split_text(order, lang)
-        self.send(token, chat_id, esc(
-            "🧾 رسید سفارش %s ثبت شد و در انتظار تأیید مدیر است. "
-            "نتیجه همین‌جا اعلام می‌شود.%s" % (
-                order_code(order["id"]),
-                ("\n" + split_line) if split_line else "")
-            if lang == "fa" else
-            "🧾 Receipt for order %s received; awaiting admin "
-            "approval. The result will be announced here.%s" % (
-                order_code(order["id"]),
-                ("\n" + split_line) if split_line else "")),
-            kb([btn(tr(lang, "orders"), "ds:orders")],
-               [btn(tr(lang, "menu"), "ds:menu")]))
-        self.notify_admin_order(conn, settings, token, order)
+        notified = self.notify_admin_order(
+            conn, settings, token, order)
+        if notified:
+            buyer_note = (
+                "🧾 رسید سفارش %s ثبت شد و در انتظار تأیید مدیر "
+                "است. نتیجه همین‌جا اعلام می‌شود.%s" % (
+                    order_code(order["id"]),
+                    ("\n" + split_line) if split_line else "")
+                if lang == "fa" else
+                "🧾 Receipt for order %s received; awaiting admin "
+                "approval. The result will be announced here.%s" % (
+                    order_code(order["id"]),
+                    ("\n" + split_line) if split_line else ""))
+        else:
+            buyer_note = (
+                "🧾 رسید سفارش %s در پنل مدیر ثبت شد و در انتظار "
+                "تأیید است، ولی اعلان تلگرام مدیر ارسال نشد؛ "
+                "اگر تأیید طول کشید به پشتیبانی پیام دهید و کد "
+                "سفارش را بگویید." % order_code(order["id"])
+                if lang == "fa" else
+                "🧾 Receipt for order %s is registered in the "
+                "admin panel, but the admin Telegram notification "
+                "could not be sent; contact support with the "
+                "order code if approval takes long."
+                % order_code(order["id"]))
+        self.send(token, chat_id, esc(buyer_note),
+                  kb([btn(tr(lang, "orders"), "ds:orders")],
+                     [btn(tr(lang, "menu"), "ds:menu")]))
         self.report_event(
             conn, settings, token, "purchase",
             "🧾 سفارش تازه %s · %s · %s" % (
@@ -11167,6 +11387,33 @@ class DnsSalesBot:
             conn.commit()
             self.show_menu(conn, settings, token, chat_id, lang,
                            user_id, message_id)
+        elif action == "joincheck":
+            missing, unverifiable = self.join_check(
+                settings, token, user_id)
+            if missing:
+                self.join_gate(conn, settings, token, chat_id,
+                               lang, user_id, message_id)
+            else:
+                if unverifiable:
+                    reasons = "\n".join(
+                        "«%s»: %s" % (
+                            ch.get("title") or ch.get("chat"),
+                            fa if lang == "fa" else en)
+                        for ch, fa, en in unverifiable)
+                    self.send(token, chat_id, esc(
+                        ("بررسی عضویت کانال فعلاً ممکن نیست و "
+                         "این تقصیر شما نیست؛ خرید شما قفل "
+                         "نمی‌شود.\n" + reasons)
+                        if lang == "fa" else
+                        ("Channel membership cannot be verified "
+                         "right now; your purchase is not "
+                         "blocked.\n" + reasons)))
+                else:
+                    self.send(token, chat_id, esc(
+                        "✅ عضویت شما تأیید شد." if lang == "fa"
+                        else "✅ Your membership is confirmed."))
+                self.show_menu(conn, settings, token, chat_id,
+                               lang, user_id, message_id)
         elif action == "buy":
             self.show_buy(conn, settings, token, chat_id, lang,
                           user_id, message_id)
@@ -12615,8 +12862,7 @@ def _broadcast_chunk(app, conn, scope, audience, text,
 
 def gateway_callback_url(app, conn, scope, gateway_id, order_id):
     if scope == MAIN:
-        base = (app.cfg.get("central_url") or
-                master.CENTRAL_URL).rstrip("/")
+        base = master.public_base_url(app)
     else:
         base = master.reseller_login_url(app, conn).rsplit(
             "/reseller/login", 1)[0]
@@ -12624,8 +12870,7 @@ def gateway_callback_url(app, conn, scope, gateway_id, order_id):
 
 
 def reseller_webhook_url(app, reseller_id):
-    base = (app.cfg.get("central_url") or
-            master.CENTRAL_URL).rstrip("/")
+    base = master.public_base_url(app)
     return base + "/telegram/webhook/reseller/" + reseller_id
 
 
@@ -13552,6 +13797,12 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
                 "Resend delivery" if en else "ارسال دوبارهٔ تحویل"))
         receipt = order["receipt_kind"] or (
             "text" if order["receipt_text"] else "—")
+        if order["receipt_file_id"]:
+            actions.insert(0,
+                '<a class="menu-item" target="_blank" '
+                'rel="noopener" href="%s/orders/%s/receipt">%s</a>'
+                % (base, oid,
+                   "View receipt" if en else "مشاهدهٔ رسید"))
         rows.append(
             '<tr><td><input type="checkbox" name="order_ids" '
             'value="%s" form="bulkOrders"></td>'
@@ -13757,6 +14008,84 @@ def handle_offer_action(app, req, conn, owner, base, offer_id,
               now=app.now())
     conn.commit()
     return master.redirect(req, base + "?tab=plans&msg=sales_saved")
+
+
+def handle_order_receipt_image(app, req, conn, owner, order_id):
+    """Serve the receipt photo in the web panel (scope-bound).
+
+    Telegram file_ids are fetched with the owning scope's bot
+    token; data:image receipts (mini-app / web panel) are decoded
+    directly. Failures say so in Persian instead of a bare 404."""
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    order = get_order(conn, order_id)
+    if order is None or order["owner"] != owner:
+        return master.respond(
+            req, 404, "سفارش پیدا نشد." if not en
+            else "Order not found.",
+            content_type="text/plain; charset=utf-8")
+    file_id = str(order["receipt_file_id"] or "")
+    if not file_id:
+        return master.respond(
+            req, 404,
+            ("برای این سفارش عکس رسیدی ثبت نشده است؛ رسید متنی: "
+             + (order["receipt_text"] or "—")) if not en else
+            "No receipt photo for this order.",
+            content_type="text/plain; charset=utf-8")
+    raw = b""
+    if file_id.startswith("data:image/"):
+        import base64 as _b64
+        try:
+            raw = _b64.b64decode(file_id.split(",", 1)[1],
+                                 validate=True)
+        except Exception:
+            raw = b""
+    else:
+        settings = settings_for(app, conn, owner)
+        bot = DnsSalesBot(app, owner,
+                          transport=app.telegram_transport())
+        try:
+            info = bot.api(settings.get("token") or "", "getFile",
+                           {"file_id": file_id}) or {}
+            path = str(info.get("file_path") or "")
+            if path:
+                downloader = app.cfg.get(
+                    "telegram_file_downloader")
+                url = ("https://api.telegram.org/file/bot%s/%s"
+                       % (settings.get("token") or "", path))
+                if downloader is not None:
+                    content = downloader(url)
+                else:
+                    import urllib.request
+                    with urllib.request.urlopen(
+                            url, timeout=20) as resp:
+                        content = resp.read(8 * 1024 * 1024)
+                raw = content if isinstance(content, bytes) \
+                    else str(content or "").encode("utf-8", "replace")
+        except Exception:
+            raw = b""
+    if not raw:
+        return master.respond(
+            req, 502,
+            ("دانلود عکس رسید از تلگرام ناموفق بود؛ سفارش در "
+             "پنل ثبت است و از اعلان ربات هم قابل بررسی است."
+             if not en else
+             "Downloading the receipt photo from Telegram failed."),
+            content_type="text/plain; charset=utf-8")
+    if raw.startswith(b"\x89PNG"):
+        ctype = "image/png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        ctype = "image/jpeg"
+    elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        ctype = "image/webp"
+    else:
+        ctype = "application/octet-stream"
+    return master.respond(
+        req, 200, raw, content_type=ctype,
+        extra_headers=[("X-Content-Type-Options", "nosniff"),
+                       ("Cache-Control", "private, no-store"),
+                       ("Content-Disposition",
+                        "inline; filename=receipt")])
 
 
 def handle_order_action(app, req, conn, owner, base, order_id,
@@ -14582,17 +14911,24 @@ def handle_reseller_wallet(app, req, conn, reseller):
                         order = None
                     if order is not None:
                         conn.commit()
-                        notice = (
-                            "🧾 رسید شارژ سفارش %s ثبت شد و در "
-                            "انتظار تأیید مدیر است."
-                            % order_code(order["id"]))
                         bot = DnsSalesBot(
                             app, MAIN,
                             transport=app.telegram_transport())
+                        notified = 0
                         if settings.get("token"):
-                            bot.notify_admin_order(
+                            notified = bot.notify_admin_order(
                                 conn, settings,
                                 settings["token"], order)
+                        notice = (
+                            "🧾 رسید شارژ سفارش %s ثبت شد و در "
+                            "انتظار تأیید مدیر است."
+                            % order_code(order["id"])
+                            if notified else
+                            "🧾 رسید شارژ سفارش %s در پنل مدیر "
+                            "ثبت شد، ولی اعلان تلگرام مدیر ارسال "
+                            "نشد؛ اگر تأیید طول کشید به پشتیبانی "
+                            "پیام دهید و کد سفارش را بگویید."
+                            % order_code(order["id"]))
             else:
                 gateway_id = method.split(":", 1)[1]
                 import gateways as gw
@@ -15610,7 +15946,23 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                  "title": form.get("join_title") or "",
                  "link": form.get("join_link") or ""})
             if channel is None:
-                return back("join", err="آیدی کانال نامعتبر است.")
+                return back("join", err=(
+                    "آیدی کانال نامعتبر است. برای کانال عمومی "
+                    "@username یا لینک t.me/username و برای کانال "
+                    "خصوصی شناسهٔ عددی -100... را در فیلد کانال و "
+                    "لینک دعوت t.me/+... را در فیلد لینک بگذارید."))
+            if channel["chat"].startswith("-") and \
+                    not channel.get("link"):
+                return back("join", err=(
+                    "برای کانال خصوصی/عددی، لینک دعوت "
+                    "(t.me/+...) هم لازم است تا خریدار بتواند "
+                    "عضو شود."))
+            ok, message, title = validate_join_channel(
+                bot, settings.get("token") or "", channel)
+            if not ok:
+                return back("join", err=message)
+            if title:
+                channel["title"] = title[:80]
             channels = list(cfg.get("join_channels") or [])
             if channel["chat"] not in [c["chat"]
                                        for c in channels]:
@@ -15637,17 +15989,12 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             return back("join")
         if action == "test":
             lines = []
-            token = settings.get("token") or ""
             for channel in cfg.get("join_channels") or []:
-                try:
-                    chat = bot.api(token, "getChat", {
-                        "chat_id": channel["chat"]})
-                    lines.append("✅ %s" % (
-                        (chat or {}).get("title")
-                        or channel["chat"]))
-                except Exception:
-                    lines.append("❌ %s: ربات ادمین کانال نیست"
-                                 % channel["chat"])
+                ok, message, title = validate_join_channel(
+                    bot, settings.get("token") or "", channel)
+                lines.append("%s %s: %s" % (
+                    "✅" if ok else "❌",
+                    title or channel["chat"], message))
             log_admin(conn, scope, actor, "join_test",
                       now=app.now())
             conn.commit()

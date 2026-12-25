@@ -198,7 +198,7 @@ renewConfirm:"تمدید اشتراک «{name}» انجام شود؟",renewOff:"
 noPlan:"پلنی برای فروش فعال نیست.",days:"روز",lifetime:"مادام‌العمر",gb:"گیگ",unlimited:"نامحدود",
 coupon:"کد تخفیف (اختیاری)",receipt:"رسید پرداخت",panelAmount:"مبلغ شارژ پنل به تومان",topupAmount:"مبلغ شارژ به تومان",
 gift:"کد هدیه",ticketText:"متن تیکت",copyCard:"📋 کپی شماره کارت",cardCopied:"شماره کارت کپی شد.",holder:"به نام: ",
-active:"فعال",inactive:"غیرفعال",expired:"منقضی شده",quotaDone:"حجم تمام شده",expiry:"انقضا: ",used:"مصرف: ",renew:"♻️ تمدید",copyLink:"📋 کپی لینک اشتراک",
+active:"فعال",inactive:"غیرفعال",expired:"منقضی شده",quotaDone:"حجم تمام شده",expiry:"انقضا: ",used:"مصرف: ",renew:"♻️ تمدید",copyLink:"📋 کپی لینک اشتراک",copySecret:"📋 کپی رمز ثبت",secretLabel:"🔑 رمز ثبت آی‌پی (داخل لینک واردش کنید):",secretCopied:"رمز ثبت کپی شد.",
 linkCopied:"لینک اشتراک کپی شد.",noSubs:"اشتراکی ندارید.",sub:"اشتراک",
 steps:["یک پلن انتخاب کنید.","اگر کد تخفیف دارید وارد و بررسی کنید.","روش پرداخت را انتخاب کنید.","در کارت‌به‌کارت، رسید را بنویسید و ثبت کنید."],
 topupRange:"مبلغ شارژ بین {min} و {max} است.",topupBad:"مبلغ باید بین {min} و {max} باشد.",
@@ -236,7 +236,7 @@ renewConfirm:"Renew subscription “{name}”?",renewOff:"DNS subscription sales
 noPlan:"No plan is available for sale.",days:"days",lifetime:"Lifetime",gb:"GB",unlimited:"Unlimited",
 coupon:"Discount code (optional)",receipt:"Payment receipt",panelAmount:"Panel top-up amount (Toman)",topupAmount:"Top-up amount (Toman)",
 gift:"Gift code",ticketText:"Ticket text",copyCard:"📋 Copy card number",cardCopied:"Card number copied.",holder:"Account holder: ",
-active:"Active",inactive:"Inactive",expired:"Expired",quotaDone:"Quota used up",expiry:"Expires: ",used:"Used: ",renew:"♻️ Renew",copyLink:"📋 Copy subscription link",
+active:"Active",inactive:"Inactive",expired:"Expired",quotaDone:"Quota used up",expiry:"Expires: ",used:"Used: ",renew:"♻️ Renew",copyLink:"📋 Copy subscription link",copySecret:"📋 Copy registration secret",secretLabel:"🔑 IP registration secret (enter it inside the link):",secretCopied:"Registration secret copied.",
 linkCopied:"Subscription link copied.",noSubs:"You have no subscriptions.",sub:"Subscription",
 steps:["Select a plan.","Enter and check a discount code if you have one.","Choose a payment method.","For card-to-card, write the receipt and submit."],
 topupRange:"Top-up amount must be between {min} and {max}.",topupBad:"Amount must be between {min} and {max}.",
@@ -711,6 +711,8 @@ function render(){
       sb.used_gb.toFixed(2)+" / "+esc(sb.limit_gb||"∞")+" "+t("gb")+"</div>"+
       (sb.link? "<code>"+esc(sb.link)+"</code>"+
         '<button class="ghost" data-copy-link="'+esc(sb.link)+'">'+esc(t("copyLink"))+'</button>':"")+
+      (sb.register_secret? '<div class="muted">'+esc(t("secretLabel"))+'</div><code>'+esc(sb.register_secret)+"</code>"+
+        '<button class="ghost" data-copy-secret="'+esc(sb.register_secret)+'">'+esc(t("copySecret"))+'</button>':"")+
       // Lifetime: renewal would cap it — disabled, labelled lifetime.
       ((sb.lifetime || !sb.expires_at)
         ? '<button class="ghost" disabled aria-disabled="true">'+esc(t("lifetime"))+'</button>'
@@ -721,6 +723,9 @@ function render(){
   }).join("") || '<div class="card muted">'+esc(t("noSubs"))+'</div>';
   document.querySelectorAll("[data-copy-link]").forEach(el=>el.onclick=()=>{
     copyText(el.dataset.copyLink, t("linkCopied"));
+  });
+  document.querySelectorAll("[data-copy-secret]").forEach(el=>el.onclick=()=>{
+    copyText(el.dataset.copySecret, t("secretCopied"));
   });
   document.querySelectorAll("[data-renew]").forEach(el=>el.onclick=()=>{
     if (S.dns_enabled === false){ msg(t("renewOff")); return; }

@@ -1246,6 +1246,8 @@ func checkoutErrText(lang, code string) string {
 			sbFormatPrice(shopTopupMin, lang), sbFormatPrice(shopTopupMax, lang)),
 			fmt.Sprintf("Top-up amount must be between %s and %s.",
 				sbFormatPrice(shopTopupMin, lang), sbFormatPrice(shopTopupMax, lang)))
+	case code == "receipt_save_failed":
+		return shopText(lang, "⚠️ رسید شما ذخیره نشد و سفارشی ثبت نشده است؛ مبلغی از کیف پول کم نشده. چند لحظه صبر کنید و رسید را دوباره بفرستید. اگر پول را کارت‌به‌کارت کرده‌اید و باز هم خطا دیدید، به پشتیبانی همین ربات پیام بدهید.", "⚠️ Your receipt could not be saved and no order was registered; nothing was deducted from your wallet. Wait a moment and send the receipt again. If you already transferred the money and it still fails, message this bot's support.")
 	case code == "receipt_required":
 		return shopText(lang, "رسید پرداخت را وارد کنید.", "Enter the payment receipt.")
 	case code == "card_missing":
@@ -1641,9 +1643,18 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		}
 		order.Status = "pending"
 		order.ReceiptText = sbTruncateRunes(strings.TrimSpace(receiptText), 500)
-		rt.saveState()
-		rt.notifyAdminOrder(order)
-		return order, "", "", nil
+		if err := rt.saveState(); err != nil {
+			rt.releaseWalletShare(order)
+			rt.releaseCouponUse(order)
+			delete(rt.state.Orders, order.ID)
+			rt.noteError("plan receipt save failed: %v", err)
+			return nil, "", "", &checkoutError{"receipt_save_failed"}
+		}
+		note := ""
+		if !rt.notifyAdminOrder(order) {
+			note = receiptNotifyWarning("fa")
+		}
+		return order, "", note, nil
 	}
 	return nil, "", "", &checkoutError{"plan_unavailable"}
 }
@@ -1652,8 +1663,13 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 // approval) or online payment (verified callback). Split payment
 // is refused: a top-up cannot be paid partly from the balance it
 // is charging.
+// receiptFile optionally carries (fileID, kind) of a photo/document
+// receipt. It is attached to the order BEFORE the order is saved
+// and the admin is notified — attaching it afterwards (the old bot
+// flow) sent the admin a card with no receipt and, in review mode
+// "none", auto-approved before the fish was on the order.
 func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
-	payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
+	payMethod, gatewayID, receiptText string, receiptFile ...string) (*salesBotOrder, string, string, error) {
 	if rt.state.loadErr != nil {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
@@ -1696,9 +1712,22 @@ func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 		order := rt.newShopOrder(u, "topup", plan, "", "", planQuote{ListPrice: amount, Due: amount}, "card")
 		order.Status = "pending"
 		order.ReceiptText = sbTruncateRunes(strings.TrimSpace(receiptText), 500)
-		rt.saveState()
-		rt.notifyAdminOrder(order)
-		return order, "", "", nil
+		if len(receiptFile) > 0 {
+			order.ReceiptFileID = receiptFile[0]
+		}
+		if len(receiptFile) > 1 {
+			order.ReceiptKind = receiptFile[1]
+		}
+		if err := rt.saveState(); err != nil {
+			delete(rt.state.Orders, order.ID)
+			rt.noteError("topup receipt save failed: %v", err)
+			return nil, "", "", &checkoutError{"receipt_save_failed"}
+		}
+		note := ""
+		if !rt.notifyAdminOrder(order) {
+			note = receiptNotifyWarning("fa")
+		}
+		return order, "", note, nil
 	}
 	return nil, "", "", &checkoutError{"amount_invalid"}
 }

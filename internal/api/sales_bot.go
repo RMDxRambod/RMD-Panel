@@ -244,5 +244,9 @@ func (a *API) handleV1SalesBotClients(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(a.clients.ViewClient(client))
+	// Delivery fields (subscription_url + ip_password) ride along,
+	// exactly like the v1/v2 client creates: an integration selling
+	// through this endpoint must hand the buyer the secret next to
+	// the link, or the portal dead-ends them at the secret prompt.
+	_ = json.NewEncoder(w).Encode(a.wireClient(r, a.clients.ViewClient(client)))
 }
