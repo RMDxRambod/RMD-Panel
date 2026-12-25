@@ -517,7 +517,7 @@ class StaticSafetyTest(unittest.TestCase):
             "--new-token-panel",
             "RMD_NODE_INSTALLER_LOCK_HELD",
             "RMD_NODE_SKIP_UPDATE_WATCHER_START",
-            "TimeoutStartSec=1800s",
+            "TimeoutStartSec=2400s",
             "curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install",
         ):
             self.assertIn(needle, self.text, needle)
@@ -664,7 +664,7 @@ class InstallTest(InstallerTestCase):
         # watcher sees the agent's request file, the helper runs
         # the verified binary's apply-reinstall-request, and the
         # oneshot budget covers a full installer run.
-        self.assertIn("TimeoutStartSec=1800s", update_unit)
+        self.assertIn("TimeoutStartSec=2400s", update_unit)
         path_unit = (self.srv.root /
                      "etc/systemd/system/rmd-node-node1-update.path"
                      ).read_text(encoding="utf-8")
