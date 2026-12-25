@@ -1309,6 +1309,79 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 	return nil
 }
 
+// provisioningStuckAfterSecs is how long a paid order may sit in
+// "provisioning" before the recovery sweep retries it. Every
+// provisioning path runs under salesBotMu, so a provisioning order
+// observed under that lock is not actively provisioning in this
+// process; the age floor is belt-and-braces against any path that
+// ever provisions without the lock.
+const provisioningStuckAfterSecs = 120
+
+// provisioningRecoveryBatch bounds one sweep per scope so a backlog
+// cannot hold salesBotMu for an unbounded provisioning run.
+const provisioningRecoveryBatch = 5
+
+// stuckProvisioningOrder reports whether o is a paid plan order
+// stranded in provisioning (crash/restart between the durable
+// claim and the approved save, or a failed final save).
+func stuckProvisioningOrder(o *salesBotOrder, now int64) bool {
+	if o == nil || o.Status != "provisioning" || !o.Paid {
+		return false
+	}
+	switch o.Kind {
+	case "new", "renewal", "":
+	default:
+		return false
+	}
+	since := o.UpdatedAt
+	if since == 0 {
+		since = o.CreatedAt
+	}
+	return since > 0 && now-since >= provisioningStuckAfterSecs
+}
+
+// recoverStuckProvisioning retries stranded provisioning orders
+// (round 10): before this sweep only an admin re-approving by hand
+// could finish one, so a crash mid-provisioning left a paid buyer
+// with nothing until someone noticed. Safe to retry:
+// provisionOrder is idempotent (note marker for a new client,
+// PreExpiry for a renewal), settlePaidOrder delivers and runs the
+// post-approval hooks once, and a provisioning failure falls back
+// to pending + admin notice (Paid stays set, so rejection
+// refunds) instead of staying stuck. Caller holds salesBotMu.
+// Returns how many orders reached approved.
+func (rt *salesBotRuntime) recoverStuckProvisioning() int {
+	if rt.state.loadErr != nil {
+		return 0
+	}
+	var stuck []*salesBotOrder
+	for _, o := range rt.state.Orders {
+		if stuckProvisioningOrder(o, rt.now) {
+			stuck = append(stuck, o)
+		}
+	}
+	sort.Slice(stuck, func(i, j int) bool {
+		if stuck[i].UpdatedAt != stuck[j].UpdatedAt {
+			return stuck[i].UpdatedAt < stuck[j].UpdatedAt
+		}
+		return stuck[i].ID < stuck[j].ID
+	})
+	if len(stuck) > provisioningRecoveryBatch {
+		stuck = stuck[:provisioningRecoveryBatch]
+	}
+	recovered := 0
+	for _, o := range stuck {
+		if err := rt.settlePaidOrder(o); err != nil {
+			rt.noteError("provisioning recovery %s: %v", o.ID, err)
+			continue
+		}
+		if o.Status == "approved" {
+			recovered++
+		}
+	}
+	return recovered
+}
+
 // startOnlinePayment creates the gateway payment for an awaiting
 // order and stores the gateway reference. It returns the buyer
 // redirect URL ("" for card-note gateways like Residesh) and the
@@ -1540,15 +1613,49 @@ func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 	return nil, "", "", &checkoutError{"amount_invalid"}
 }
 
+// gatewayTxConflict enforces transaction uniqueness (round 10):
+// one gateway transaction settles exactly one order. A tx already
+// recorded on a different order — or a different tx arriving for
+// an order that already recorded one — is refused instead of
+// settling a second time. An empty tx id cannot be checked, so
+// it settles nothing.
+func (rt *salesBotRuntime) gatewayTxConflict(order *salesBotOrder, txID string) error {
+	if txID == "" {
+		return fmt.Errorf("gateway tx id missing")
+	}
+	if order.GatewayTxID != "" && order.GatewayTxID != txID {
+		return fmt.Errorf("gateway tx mismatch for order")
+	}
+	for _, other := range rt.state.Orders {
+		if other != nil && other.ID != order.ID && other.GatewayTxID == txID {
+			return fmt.Errorf("gateway tx already settled another order")
+		}
+	}
+	return nil
+}
+
 // completeOnlineOrder settles a verified online payment exactly
 // once; a repeat callback on an approved order is a no-op success.
 func (rt *salesBotRuntime) completeOnlineOrder(order *salesBotOrder, txID string) error {
-	if order.Status == "approved" {
+	if order.Status == "approved" && (txID == "" || order.GatewayTxID == "" || order.GatewayTxID == txID) {
 		return nil
+	}
+	if err := rt.gatewayTxConflict(order, txID); err != nil {
+		return err
 	}
 	if order.Status == "rejected" && order.RejectReason == "payment_expired" {
 		// Verified money arrived after expiry: refund to wallet.
 		return rt.settleLateExpiredPayment(order, txID)
+	}
+	if order.Status == "provisioning" {
+		// A repeat callback for an order stranded mid-provisioning
+		// finishes it (round 10) instead of failing forever;
+		// provisioning itself is retry-safe.
+		if order.GatewayTxID == "" {
+			order.GatewayTxID = txID
+			rt.saveState()
+		}
+		return rt.settlePaidOrder(order)
 	}
 	if order.Status != "awaiting_payment" && order.Status != "pending" {
 		return fmt.Errorf("order not awaiting payment")

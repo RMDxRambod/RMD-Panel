@@ -271,12 +271,29 @@ func (ws *WebServer) setWalletBillingMode(resellerID, mode string, now, trialEnd
 // every gateway config and rebuilds the local DNS index so suspended
 // users drop out of service (and return on charge) at once.
 func (ws *WebServer) setWalletSuspended(w *database.ResellerWallet, suspended bool, now int64) error {
+	return ws.setWalletSuspendedPre(w, suspended, now, nil)
+}
+
+// setWalletSuspendedPre is setWalletSuspended inside a deferred
+// billAll batch (round 10): the flip rides the batch transaction
+// instead of saving immediately. The old immediate save persisted
+// the already-deducted balance and the advanced LastBilledAt while
+// the usage ledger was still only in pre.pending — if the batch
+// flush then failed, the charge stood with no ledger row and the
+// period was never re-billed. The gateway bump/reload likewise
+// waits for the successful flush (billAllResellerWallets).
+func (ws *WebServer) setWalletSuspendedPre(w *database.ResellerWallet, suspended bool, now int64, pre *paygPreload) error {
 	if w.Suspended == suspended {
 		return nil
 	}
 	prev := w.Suspended
 	w.Suspended = suspended
 	w.UpdatedAt = now
+	if pre != nil && pre.deferWrites {
+		pre.flipPending = true
+		pre.queueWallet(w, nil)
+		return nil
+	}
 	if err := ws.db.SaveResellerWallet(*w); err != nil {
 		w.Suspended = prev
 		return err
@@ -286,6 +303,45 @@ func (ws *WebServer) setWalletSuspended(w *database.ResellerWallet, suspended bo
 		ws.clients.Reload()
 	}
 	return nil
+}
+
+// queueWallet upserts one wallet (and optionally its ledger row)
+// into the deferred batch: one pending entry per reseller, so a
+// later flip/clock-advance in the same sweep updates the queued
+// wallet instead of appending a second, staler copy. A nil ledger
+// keeps any ledger already queued for that wallet.
+func (pre *paygPreload) queueWallet(w *database.ResellerWallet, ledger *database.ResellerWalletTx) {
+	for i := range pre.pending {
+		if pre.pending[i].Wallet.ResellerID == w.ResellerID {
+			pre.pending[i].Wallet = *w
+			if ledger != nil {
+				pre.pending[i].Ledger = ledger
+			}
+			return
+		}
+	}
+	pre.pending = append(pre.pending, database.WalletTxPair{Wallet: *w, Ledger: ledger})
+}
+
+// saveWalletPre persists a wallet-only change now, or queues it
+// into the deferred batch when the sweep is deferring writes
+// (round 10: every write of the batch is all-or-nothing).
+func (ws *WebServer) saveWalletPre(w *database.ResellerWallet, pre *paygPreload) error {
+	if pre != nil && pre.deferWrites {
+		pre.queueWallet(w, nil)
+		return nil
+	}
+	return ws.db.SaveResellerWallet(*w)
+}
+
+// walletResultPre returns the stored wallet, or the in-memory one
+// when its write is still queued in the deferred batch (the
+// stored row is pre-charge until the flush).
+func (ws *WebServer) walletResultPre(w *database.ResellerWallet, pre *paygPreload) (*database.ResellerWallet, error) {
+	if pre != nil && pre.deferWrites {
+		return w, nil
+	}
+	return ws.db.GetResellerWallet(w.ResellerID)
 }
 
 // billResellerWallet accrues fixed + per-user fees up to now.
@@ -316,16 +372,16 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		if now > wallet.LastBilledAt {
 			wallet.LastBilledAt = now
 			wallet.UpdatedAt = now
-			if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+			if err := ws.saveWalletPre(wallet, pre); err != nil {
 				return nil, err
 			}
 		}
 		if wallet.BillingMode == database.BillingPayg && wallet.BalanceMicro <= 0 {
-			if err := ws.setWalletSuspended(wallet, true, now); err != nil {
+			if err := ws.setWalletSuspendedPre(wallet, true, now, pre); err != nil {
 				return nil, err
 			}
 		}
-		return ws.db.GetResellerWallet(resellerID)
+		return ws.walletResultPre(wallet, pre)
 	}
 	start := wallet.LastBilledAt
 	if start == 0 {
@@ -342,29 +398,32 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		wallet.BillingMode = database.BillingPayg
 		wallet.LastBilledAt = start
 		wallet.UpdatedAt = now
-		if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+		// Deferred in a batch sweep: the mode flip rides the same
+		// transaction as the charge it enables (a later path in
+		// this call queues the final wallet row).
+		if err := ws.saveWalletPre(wallet, pre); err != nil {
 			return nil, err
 		}
 	}
 	if now <= start {
 		if wallet.BalanceMicro <= 0 {
-			if err := ws.setWalletSuspended(wallet, true, now); err != nil {
+			if err := ws.setWalletSuspendedPre(wallet, true, now, pre); err != nil {
 				return nil, err
 			}
 		}
-		return ws.db.GetResellerWallet(resellerID)
+		return ws.walletResultPre(wallet, pre)
 	}
 	if wallet.BalanceMicro <= 0 {
 		// Suspended: accrual pauses, no debt piles up.
 		wallet.LastBilledAt = now
 		wallet.UpdatedAt = now
-		if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+		if err := ws.saveWalletPre(wallet, pre); err != nil {
 			return nil, err
 		}
-		if err := ws.setWalletSuspended(wallet, true, now); err != nil {
+		if err := ws.setWalletSuspendedPre(wallet, true, now, pre); err != nil {
 			return nil, err
 		}
-		return ws.db.GetResellerWallet(resellerID)
+		return ws.walletResultPre(wallet, pre)
 	}
 	prices := ws.loadPaygSettings()
 	segments, err := ws.activeUserSegmentsPre(resellerID, start, now, pre)
@@ -455,30 +514,20 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		}
 		if pre != nil && pre.deferWrites {
 			row := walletLedgerRow(wallet.ResellerID, amount, wallet.BalanceMicro, "usage", orderID, periodStart, now, now, detail)
-			pre.pending = append(pre.pending, database.WalletTxPair{Wallet: *wallet, Ledger: &row})
+			pre.queueWallet(wallet, &row)
 		} else if err := ws.saveWalletWithTx(nil, wallet, amount, "usage", orderID, periodStart, now, now, detail); err != nil {
 			return nil, err
 		}
-	} else if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+	} else if err := ws.saveWalletPre(wallet, pre); err != nil {
 		return nil, err
 	}
-	if err := ws.setWalletSuspended(wallet, newBalance <= 0, now); err != nil {
+	// Round 10: in a batch sweep the flip is queued with the
+	// charge (setWalletSuspendedPre), never saved ahead of the
+	// ledger; the bump runs after the flush succeeds.
+	if err := ws.setWalletSuspendedPre(wallet, newBalance <= 0, now, pre); err != nil {
 		return nil, err
 	}
-	if pre != nil && pre.deferWrites {
-		// The suspension flip may have saved immediately; keep
-		// the deferred copy in sync so the batch flush cannot
-		// resurrect the pre-flip flag. The stored row still
-		// holds the pre-charge balance until the flush, so
-		// return the in-memory wallet.
-		for i := range pre.pending {
-			if pre.pending[i].Wallet.ResellerID == wallet.ResellerID {
-				pre.pending[i].Wallet = *wallet
-			}
-		}
-		return wallet, nil
-	}
-	return ws.db.GetResellerWallet(resellerID)
+	return ws.walletResultPre(wallet, pre)
 }
 
 // activeUserSegments returns [start,end) accrual segments (end 0 =
@@ -499,6 +548,10 @@ type paygPreload struct {
 	// per wallet).
 	deferWrites bool
 	pending     []database.WalletTxPair
+	// flipPending: a suspension flip is queued in pending; the
+	// gateway bump + DNS reload run only after the batch flush
+	// succeeds (round 10).
+	flipPending bool
 }
 
 func (ws *WebServer) loadPaygPreload() (*paygPreload, error) {
@@ -637,10 +690,18 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 	}
 	if pre != nil && len(pre.pending) > 0 {
 		if err := ws.db.SaveWalletsWithTx(pre.pending); err != nil {
-			// Nothing was billed durably; LastBilledAt did not
-			// advance, so the next sweep re-bills this period.
+			// All-or-nothing (round 10): no wallet in the batch
+			// was saved ahead of its ledger — balance, clock and
+			// suspension flag all stay at their pre-sweep values,
+			// so the next sweep re-bills this period exactly once.
 			log.Printf("[PAYG] batch wallet save failed: %v", err)
 			return 0
+		}
+		if pre.flipPending {
+			ws.bumpAllGatewayConfigs(now)
+			if ws.clients != nil {
+				ws.clients.Reload()
+			}
 		}
 	}
 	ws.prunePaygLedgerLocked(now)

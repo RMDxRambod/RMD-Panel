@@ -331,7 +331,7 @@ class MiniAppIdempotencyBoundsTest(Round9Base):
                     "telegram_user_id,idem_key,response_json,"
                     "created_at,state,action,body_hash,"
                     "claim_token) VALUES('main','111',?,'{}',?,"
-                    "'done','buy','fp','')",
+                    "'done','ticket','fp','')",
                     ("k%d" % i, now - 100 + i))
             # One row past retention, another user untouched by
             # the per-user cap but pruned by retention.
@@ -343,8 +343,10 @@ class MiniAppIdempotencyBoundsTest(Round9Base):
                 "'buy','fp','')",
                 (now - miniapp.IDEM_RETENTION_SECONDS - 10,))
             conn.commit()
+            # Non-financial rows: financial rows are cap-exempt
+            # since round 10 (only retention removes them).
             _cached, claim = self.mini._idem_reserve(
-                conn, "111", "fresh", "buy", "fp")
+                conn, "111", "fresh", "ticket", "fp")
             self.assertTrue(claim)
             keys = [r["idem_key"] for r in self.rows()]
             self.assertLessEqual(len(keys), 5)

@@ -103,30 +103,37 @@ echo "[SSL] Issuing certificate for $DOMAIN via standalone HTTP-01 (port 80)..."
 # The post-hook is not enough on its own. acme.sh only runs it after a successful
 # issuance, so a wrong domain, a closed port 80 or a rate limit leaves the service
 # stopped — every subscriber loses DNS because a certificate request failed. With
-# `set -e` the script would exit right there and never restart anything. The trap makes
-# the restart unconditional, whichever way this script ends.
-WAS_ACTIVE=0
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet whiteprivatedns 2>/dev/null; then
-    WAS_ACTIVE=1
-fi
+# `set -e` the script would exit right there and never restart anything. The trap
+# restarts whatever the pre-hook stopped, whichever way this script ends.
+# Round 10: acme.sh PERSISTS these hooks and replays them at
+# every cron renewal, so they must decide from the service state
+# AT RUN TIME, not from a WAS_ACTIVE sampled once at issuance.
+# Baked-in hooks started a deliberately stopped service at
+# renewal (or never stopped a running one, so standalone renewal
+# died on the occupied port 80). The pre-hook records "we stopped
+# it" in a marker inside the root-only dest dir; the post-hook
+# restarts only when that marker is present and fresh. A second
+# pre-hook in the same run (standalone fails, ALPN retries) sees
+# the service already stopped BY US and must keep the marker; a
+# stale marker from a crashed run is dropped instead of
+# resurrecting a service the operator stopped since.
+HOOK_MARKER="$DEST_DIR/.ssl-hook-stopped-service"
+case "$HOOK_MARKER" in
+    *[!A-Za-z0-9/._-]*)
+        echo "Error: dest_dir contains characters unsafe for stored ACME hooks." >&2; exit 1 ;;
+esac
+PRE_HOOK="if systemctl is-active --quiet whiteprivatedns 2>/dev/null; then rm -f $HOOK_MARKER; date +%s > $HOOK_MARKER; systemctl stop whiteprivatedns || true; elif [ -f $HOOK_MARKER ]; then _m=\$(cat $HOOK_MARKER 2>/dev/null); case \$_m in ''|*[!0-9]*) rm -f $HOOK_MARKER ;; *) [ \$(( \$(date +%s) - _m )) -gt 3600 ] && rm -f $HOOK_MARKER ;; esac; fi; true"
+POST_HOOK="if [ -f $HOOK_MARKER ]; then _m=\$(cat $HOOK_MARKER 2>/dev/null); rm -f $HOOK_MARKER; case \$_m in ''|*[!0-9]*) : ;; *) [ \$(( \$(date +%s) - _m )) -le 3600 ] && systemctl start whiteprivatedns || true ;; esac; fi; true"
+RELOAD_CMD="if systemctl is-active --quiet whiteprivatedns 2>/dev/null; then systemctl restart whiteprivatedns || true; fi; true"
 restore_service() {
-    if [ "${WAS_ACTIVE}" = "1" ] && command -v systemctl >/dev/null 2>&1; then
+    # Same marker contract for THIS run's exit trap: restart
+    # only a service the pre-hook actually stopped.
+    if [ -f "$HOOK_MARKER" ] && command -v systemctl >/dev/null 2>&1; then
+        rm -f "$HOOK_MARKER"
         systemctl start whiteprivatedns >/dev/null 2>&1 || true
     fi
 }
 trap restore_service EXIT
-# Round 9: hooks follow WAS_ACTIVE. A deliberately stopped
-# service used to be started by the unconditional post-hook /
-# reloadcmd; now it stays stopped.
-if [ "${WAS_ACTIVE}" = "1" ]; then
-    PRE_HOOK="systemctl stop whiteprivatedns || true"
-    POST_HOOK="systemctl start whiteprivatedns || true"
-    RELOAD_CMD="systemctl restart whiteprivatedns || true"
-else
-    PRE_HOOK="true"
-    POST_HOOK="true"
-    RELOAD_CMD="true"
-fi
 
 # No --force on purpose. A valid, not-near-expiry certificate makes --issue a
 # no-op ("Skip. So next time use --force"), which is exactly what a re-run of

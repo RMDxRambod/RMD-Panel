@@ -50,6 +50,13 @@ type panelConnection struct {
 	// Different connections run in parallel; one slow panel never
 	// delays another customer's heartbeat.
 	opMu sync.Mutex
+	// applyMu serialises snapshot applies for THIS connection
+	// only (round 10): the agent-wide mu used to be held across
+	// the whole apply (tenant DB decrypt/replace/fsync), so one
+	// panel's large snapshot blocked every other panel's
+	// heartbeat handling. agent.mu now covers only short
+	// shared-state sections inside the apply.
+	applyMu sync.Mutex
 
 	// State below is guarded by agent.mu.
 	cred              *Credential

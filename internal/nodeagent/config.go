@@ -229,27 +229,11 @@ func LoadInstanceConfig(path string) (*InstanceConfig, error) {
 // containment is not enough: an existing symlink component that
 // resolves outside the instance is rejected too, and the final
 // component itself may not be a symlink.
-func (c *InstanceConfig) containedInInstance(field, path string) error {
-	if c.configDir == "" {
-		return nil // hand-built config (tests); Load sets configDir
-	}
-	base := filepath.Clean(c.configDir)
-	if resolved, err := filepath.EvalSymlinks(base); err == nil {
-		base = resolved
-	}
+// canonicalPath resolves the longest existing prefix of path
+// (following symlinks) and reattaches the not-yet-existing
+// tail lexically.
+func canonicalPath(path string) string {
 	clean := filepath.Clean(path)
-	rel, err := filepath.Rel(base, clean)
-	if err != nil || rel == "." || rel == ".." ||
-		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("node config: %s %s must stay inside the instance directory %s", field, path, c.configDir)
-	}
-	if info, err := os.Lstat(clean); err == nil &&
-		info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("node config: %s %s is a symlink; refusing to follow it", field, path)
-	}
-	// Resolve the longest existing prefix: a planted symlink
-	// directory inside the instance must not redirect the
-	// remaining components outside it.
 	prefix := clean
 	var rest []string
 	for {
@@ -263,16 +247,40 @@ func (c *InstanceConfig) containedInInstance(field, path string) error {
 		rest = append([]string{filepath.Base(prefix)}, rest...)
 		prefix = parent
 	}
-	if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
-		real := resolved
-		for _, part := range rest {
-			real = filepath.Join(real, part)
-		}
-		rel, err := filepath.Rel(base, real)
-		if err != nil || rel == ".." ||
-			strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("node config: %s %s resolves outside the instance directory %s", field, path, c.configDir)
-		}
+	resolved, err := filepath.EvalSymlinks(prefix)
+	if err != nil {
+		return clean
+	}
+	real := resolved
+	for _, part := range rest {
+		real = filepath.Join(real, part)
+	}
+	return real
+}
+
+func (c *InstanceConfig) containedInInstance(field, path string) error {
+	if c.configDir == "" {
+		return nil // hand-built config (tests); Load sets configDir
+	}
+	// Canonicalize BOTH sides (round 10): resolving only the
+	// base broke every install whose /opt (or any ancestor) is
+	// a symlink -- base became /data/opt/rmd-node-x while the
+	// config's own data_dir stayed /opt/rmd-node-x/data, and
+	// the lexical Rel read as an escape. A planted symlink
+	// component inside the instance still resolves outside
+	// the canonical base and is rejected; the final component
+	// itself may not be a symlink either.
+	base := canonicalPath(c.configDir)
+	clean := filepath.Clean(path)
+	if info, err := os.Lstat(clean); err == nil &&
+		info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("node config: %s %s is a symlink; refusing to follow it", field, path)
+	}
+	real := canonicalPath(clean)
+	rel, err := filepath.Rel(base, real)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("node config: %s %s must stay inside the instance directory %s", field, path, c.configDir)
 	}
 	return nil
 }
@@ -502,6 +510,11 @@ func (c *InstanceConfig) validatePanels() error {
 	names := map[string]bool{}
 	dataDirs := map[string]string{}
 	joinFiles := map[string]string{}
+	// Pass 1: names, URLs and ALL data dirs first (round 10).
+	// The join-code checks below used to run inside this loop
+	// against only the panels seen SO FAR, so a join_code_file
+	// inside a LATER panel's data_dir passed validation and
+	// one customer's code file lived in another's directory.
 	for i := range c.Panels {
 		p := &c.Panels[i]
 		p.Name = strings.TrimSpace(p.Name)
@@ -538,31 +551,67 @@ func (c *InstanceConfig) validatePanels() error {
 				return fmt.Errorf("node config: panels %q and %q share data_dir (overlapping %s and %s) — each panel connection needs its own identity, credential and tenants", other, p.Name, otherDir, p.DataDir)
 			}
 		}
-		if other, dup := dataDirs[p.DataDir]; dup {
-			return fmt.Errorf("node config: panels %q and %q share data_dir %s — each panel connection needs its own identity, credential and tenants", other, p.Name, p.DataDir)
-		}
 		dataDirs[p.DataDir] = p.Name
-		if strings.TrimSpace(p.JoinCodeFile) != "" {
-			p.JoinCodeFile = filepath.Clean(c.resolve(strings.TrimSpace(p.JoinCodeFile)))
-			if err := c.containedInInstance(
-				fmt.Sprintf("panels[%d].join_code_file", i),
-				p.JoinCodeFile); err != nil {
-				return err
-			}
-			if c.configPath != "" &&
-				p.JoinCodeFile == filepath.Clean(c.configPath) {
-				return fmt.Errorf("node config: panel %q join_code_file must not be the config file itself", p.Name)
-			}
-			for otherDir, other := range dataDirs {
-				if other != p.Name && pathWithin(otherDir, p.JoinCodeFile) {
-					return fmt.Errorf("node config: panel %q join_code_file %s is inside panel %q data_dir", p.Name, p.JoinCodeFile, other)
-				}
-			}
-			if other, dup := joinFiles[p.JoinCodeFile]; dup {
-				return fmt.Errorf("node config: panels %q and %q share join_code_file %s — a one-time join code belongs to exactly one panel", other, p.Name, p.JoinCodeFile)
-			}
-			joinFiles[p.JoinCodeFile] = p.Name
+	}
+	// Pass 2: join-code files against every panel's data dir
+	// and against the instance's own sensitive files. The file
+	// is read once and then DELETED/scrubbed by the agent and
+	// the root installer, so pointing it at the config, the
+	// binary, a credential/identity/key/database or a staged
+	// update destroys that file (round 10).
+	sensitiveNames := map[string]bool{
+		"node.json": true, "node-credential.json": true,
+		"credential.json": true, "identity.json": true,
+		"master.key": true, "data.db": true,
+		"data.db-wal": true, "data.db-shm": true,
+		"status.json": true, "applied-config.json": true,
+		"update-staged.json": true, "update-applied.json": true,
+		"update-failed.json": true, "rmd-node.update": true,
+		"acme-account.key": true, "node-key.pem": true,
+		"key.pem": true, ".rmd-node-instance": true,
+		".rmd-node-keep-data": true, "usage.json": true,
+	}
+	for i := range c.Panels {
+		p := &c.Panels[i]
+		if strings.TrimSpace(p.JoinCodeFile) == "" {
+			continue
 		}
+		p.JoinCodeFile = filepath.Clean(c.resolve(strings.TrimSpace(p.JoinCodeFile)))
+		if err := c.containedInInstance(
+			fmt.Sprintf("panels[%d].join_code_file", i),
+			p.JoinCodeFile); err != nil {
+			return err
+		}
+		if sensitiveNames[filepath.Base(p.JoinCodeFile)] {
+			return fmt.Errorf("node config: panel %q join_code_file %s names a sensitive instance file; the join file is deleted after use, so it must be a dedicated file", p.Name, p.JoinCodeFile)
+		}
+		for _, sensitive := range []string{
+			c.configPath, c.LogFile, c.CredentialFile,
+		} {
+			if sensitive != "" &&
+				p.JoinCodeFile == filepath.Clean(sensitive) {
+				return fmt.Errorf("node config: panel %q join_code_file must not be %s", p.Name, sensitive)
+			}
+		}
+		if c.configDir != "" {
+			binDir := filepath.Join(c.configDir, "bin")
+			if pathWithin(binDir, p.JoinCodeFile) {
+				return fmt.Errorf("node config: panel %q join_code_file %s is inside the instance binary directory", p.Name, p.JoinCodeFile)
+			}
+			if p.JoinCodeFile == filepath.Clean(c.configDir) ||
+				p.JoinCodeFile == c.DataDir {
+				return fmt.Errorf("node config: panel %q join_code_file must be a file, not a directory", p.Name)
+			}
+		}
+		for otherDir, other := range dataDirs {
+			if other != p.Name && pathWithin(otherDir, p.JoinCodeFile) {
+				return fmt.Errorf("node config: panel %q join_code_file %s is inside panel %q data_dir", p.Name, p.JoinCodeFile, other)
+			}
+		}
+		if other, dup := joinFiles[p.JoinCodeFile]; dup {
+			return fmt.Errorf("node config: panels %q and %q share join_code_file %s — a one-time join code belongs to exactly one panel", other, p.Name, p.JoinCodeFile)
+		}
+		joinFiles[p.JoinCodeFile] = p.Name
 	}
 	return nil
 }

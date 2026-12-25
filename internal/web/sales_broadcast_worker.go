@@ -8,6 +8,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/database"
@@ -30,10 +31,20 @@ import (
 // heartbeat ages or ping.
 
 const (
-	broadcastQueueCap    = 5000
-	broadcastBatchSize   = 25
-	broadcastLeaseSecs   = 180
-	broadcastMaxAttempts = 5
+	broadcastQueueCap = 5000
+	// Round 10: the batch was 25 sends from ONE scope at a time,
+	// each with telegramCall's 15s timeout — one slow scope (or
+	// one slow Telegram route for its bot) head-of-line blocked
+	// every other scope's broadcast for up to ~6 minutes. Now a
+	// batch is 5 per scope and up to broadcastParallelScopes
+	// scopes drain concurrently (different bots, so the
+	// per-bot rate limit below still holds per scope), with a
+	// shorter per-send deadline.
+	broadcastBatchSize      = 5
+	broadcastParallelScopes = 4
+	broadcastSendTimeout    = 10 * time.Second
+	broadcastLeaseSecs      = 180
+	broadcastMaxAttempts    = 5
 	// ~20 messages/second: under Telegram's ~30/s bulk ceiling.
 	broadcastSendInterval = 50 * time.Millisecond
 )
@@ -111,7 +122,7 @@ func (ws *WebServer) broadcastWorkerLoop() {
 			// queue from before the restart register themselves.
 			ws.discoverBroadcastScopes()
 		}
-		for ws.drainOneBroadcastBatch() {
+		for ws.drainBroadcastRound() {
 		}
 	}
 }
@@ -164,7 +175,13 @@ func rotateScopes(scopes []string, cursor int) []string {
 	return out
 }
 
-func (ws *WebServer) drainOneBroadcastBatch() bool {
+// drainBroadcastRound drains one small batch from each of up to
+// broadcastParallelScopes scopes concurrently (round 10), so a
+// slow scope delays only its own batch. Scopes are taken in
+// round-robin order (rotateScopes + cursor) so no scope starves
+// when more scopes than the parallel cap have queued work.
+// Returns true when any batch was claimed.
+func (ws *WebServer) drainBroadcastRound() bool {
 	ws.broadcastMu.Lock()
 	scopes := make([]string, 0, len(ws.broadcastScopes))
 	for scope := range ws.broadcastScopes {
@@ -172,19 +189,41 @@ func (ws *WebServer) drainOneBroadcastBatch() bool {
 	}
 	cursor := ws.broadcastCursor
 	ws.broadcastMu.Unlock()
-	sort.Strings(scopes)
-	for i, scope := range rotateScopes(scopes, cursor) {
-		if ws.drainBroadcastScopeBatch(scope) {
-			// Next drain starts after the scope that just
-			// drained: no scope can starve the others by
-			// always sorting first.
-			ws.broadcastMu.Lock()
-			ws.broadcastCursor = (cursor + i + 1) % len(scopes)
-			ws.broadcastMu.Unlock()
-			return true
-		}
+	if len(scopes) == 0 {
+		return false
 	}
-	return false
+	sort.Strings(scopes)
+	ordered := rotateScopes(scopes, cursor)
+	if len(ordered) > broadcastParallelScopes {
+		ordered = ordered[:broadcastParallelScopes]
+	}
+	// Advance the cursor past this round's window regardless of
+	// which scopes actually had due work.
+	ws.broadcastMu.Lock()
+	ws.broadcastCursor = (cursor + len(ordered)) % len(scopes)
+	ws.broadcastMu.Unlock()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	claimed := false
+	for _, scope := range ordered {
+		wg.Add(1)
+		go func(scope string) {
+			defer wg.Done()
+			if ws.drainBroadcastScopeBatch(scope) {
+				mu.Lock()
+				claimed = true
+				mu.Unlock()
+			}
+		}(scope)
+	}
+	wg.Wait()
+	return claimed
+}
+
+// drainOneBroadcastBatch is kept for callers/tests that drain a
+// single batch; it now drains one parallel round.
+func (ws *WebServer) drainOneBroadcastBatch() bool {
+	return ws.drainBroadcastRound()
 }
 
 func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
@@ -240,7 +279,9 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 				"chat_id": q.ChatID,
 				"text":    sbTruncateRunes(sbScrubBuyerText(q.Text), 4096),
 			}
-			ok = ws.telegramCall(context.Background(), bot.Token, "sendMessage", payload, nil) == nil
+			sendCtx, cancel := context.WithTimeout(context.Background(), broadcastSendTimeout)
+			ok = ws.telegramCall(sendCtx, bot.Token, "sendMessage", payload, nil) == nil
+			cancel()
 		}
 		results[q.ID] = ok
 		time.Sleep(broadcastSendInterval)

@@ -324,7 +324,8 @@ class Round3Test(unittest.TestCase):
         dns_sales.wallet_move(conn, "main", 111, 500000, "manual",
                               now=self.clock[0])
         conn.execute(
-            "UPDATE node_users SET auto_renew=1,expires_at=? "
+            "UPDATE node_users SET auto_renew=1,"
+            "auto_renew_max_amount=100000,expires_at=? "
             "WHERE id=?", (self.clock[0] - 30 * 86400, user["id"]))
         conn.commit()
         # Long-expired: never charged.

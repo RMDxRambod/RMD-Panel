@@ -331,12 +331,6 @@ func (a *Agent) stageUpdate(ctx context.Context,
 			}
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		d.URL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "RMD-Node-Update")
 	client := &http.Client{Timeout: 10 * time.Minute,
 		Transport: updateTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -357,58 +351,7 @@ func (a *Agent) stageUpdate(ctx context.Context,
 			}
 			return fmt.Errorf("update redirect to untrusted host %s", req.URL.Host)
 		}}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("download: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download HTTP %d", resp.StatusCode)
-	}
-	tmp, err := os.CreateTemp(a.cfg.DataDir, "rmd-node-update-*")
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	hash := sha256.New()
-	// 256MB hard cap: a node binary is ~20MB; anything bigger is
-	// not our update and must not fill the disk.
-	written, err := io.Copy(io.MultiWriter(tmp, hash),
-		io.LimitReader(resp.Body, 256<<20+1))
-	if err != nil {
-		tmp.Close()
-		return "", fmt.Errorf("download: %w", err)
-	}
-	if written > 256<<20 {
-		tmp.Close()
-		return "", fmt.Errorf("update binary too large")
-	}
-	if err := tmp.Chmod(0o755); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	got := hex.EncodeToString(hash.Sum(nil))
-	if got != want {
-		return "", fmt.Errorf(
-			"checksum mismatch (got %s, want %s); staged update discarded",
-			got[:12], want[:12])
-	}
-	if err := checkELFArch(tmpName); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpName,
-		a.cfg.stagedUpdateBinary()); err != nil {
-		return "", err
-	}
-	if err := syncDir(a.cfg.DataDir); err != nil {
+	if err := a.downloadUpdateBinary(ctx, client, d.URL, want); err != nil {
 		return "", err
 	}
 	meta, _ := json.Marshal(stagedUpdate{
@@ -420,6 +363,214 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	}
 	return "staged " + d.Version +
 		" (auto-apply watcher will install it)", nil
+}
+
+// updateRetryBase is the first download retry delay (doubled
+// per attempt, jittered). A var so tests do not sleep.
+var updateRetryBase = 2 * time.Second
+
+// freeDiskBytesFn is a test seam over freeDiskBytes.
+var freeDiskBytesFn = freeDiskBytes
+
+const (
+	maxUpdateBinaryBytes = 256 << 20
+	updateDiskMargin     = 16 << 20
+	updateDownloadTries  = 4
+)
+
+// downloadUpdateBinary fetches the staged binary with retry,
+// resume and a disk pre-check (round 10). The old single-shot
+// download restarted from byte zero on the next heartbeat with
+// no backoff or jitter (a fleet on a flaky link re-downloaded
+// 20MB in lockstep), never resumed a partial body, and
+// discovered a full disk only mid-write. Partial bytes live in
+// a checksum-keyed .part file: a retry (this call or a later
+// heartbeat) sends Range and appends; a checksum mismatch or
+// oversize body deletes the partial, a network failure keeps it.
+func (a *Agent) downloadUpdateBinary(ctx context.Context,
+	client *http.Client, url, want string) error {
+	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
+		return err
+	}
+	// Disk pre-check before any byte moves: staging needs the
+	// binary plus margin, or the node fills its disk mid-write.
+	if free := freeDiskBytesFn(a.cfg.DataDir); free >= 0 &&
+		free < updateDiskMargin {
+		return fmt.Errorf(
+			"download: not enough free disk space to stage update (%d bytes free)", free)
+	}
+	partial := filepath.Join(a.cfg.DataDir,
+		"rmd-node.update.part-"+want[:16])
+	// Drop partials of superseded directives.
+	if entries, err := os.ReadDir(a.cfg.DataDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, "rmd-node.update.part-") &&
+				filepath.Join(a.cfg.DataDir, name) != partial {
+				_ = os.Remove(filepath.Join(a.cfg.DataDir, name))
+			}
+		}
+	}
+	var lastErr error
+	for attempt := 0; attempt < updateDownloadTries; attempt++ {
+		if attempt > 0 {
+			backoff := updateRetryBase << (attempt - 1)
+			backoff = time.Duration(float64(backoff) *
+				(0.8 + 0.4*randFloat()))
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		done, retryable, err := a.downloadUpdateOnce(
+			ctx, client, url, want, partial)
+		if done {
+			return nil
+		}
+		lastErr = err
+		if !retryable {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return lastErr
+}
+
+// downloadUpdateOnce is one attempt. done=true means the staged
+// binary is in place and verified.
+func (a *Agent) downloadUpdateOnce(ctx context.Context,
+	client *http.Client, url, want, partial string) (bool, bool, error) {
+	var have int64
+	if info, err := os.Lstat(partial); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 ||
+			info.Size() > maxUpdateBinaryBytes {
+			_ = os.Remove(partial)
+		} else {
+			have = info.Size()
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false, false, err
+	}
+	req.Header.Set("User-Agent", "RMD-Node-Update")
+	if have > 0 {
+		req.Header.Set("Range",
+			fmt.Sprintf("bytes=%d-", have))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, true, fmt.Errorf("download: %w", err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		have = 0 // server ignored Range: restart from zero
+	case resp.StatusCode == http.StatusPartialContent && have > 0:
+		// Verify the range actually starts where we asked.
+		var start int64 = -1
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			_, _ = fmt.Sscanf(cr, "bytes %d-", &start)
+		}
+		if start != have {
+			_ = os.Remove(partial)
+			return false, true, fmt.Errorf(
+				"download: resume range mismatch (have %d, server sent %d)", have, start)
+		}
+	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && have > 0:
+		// Partial may already be the whole binary.
+		if sum, err := fileSHA256(partial); err == nil && sum == want {
+			return a.finishStagedDownload(partial, want)
+		}
+		_ = os.Remove(partial)
+		return false, true, fmt.Errorf(
+			"download: partial update discarded (range not satisfiable)")
+	case resp.StatusCode == http.StatusTooManyRequests ||
+		resp.StatusCode >= 500:
+		return false, true, fmt.Errorf("download HTTP %d", resp.StatusCode)
+	default:
+		return false, false, fmt.Errorf("download HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxUpdateBinaryBytes {
+		_ = os.Remove(partial)
+		return false, false, fmt.Errorf("update binary too large")
+	}
+	// Disk pre-check with the real remaining size when known.
+	if resp.ContentLength >= 0 {
+		if free := freeDiskBytesFn(a.cfg.DataDir); free >= 0 &&
+			free < resp.ContentLength+updateDiskMargin {
+			return false, false, fmt.Errorf(
+				"download: not enough free disk space to stage update (need about %d bytes, have %d)",
+				resp.ContentLength+updateDiskMargin, free)
+		}
+	}
+	flags := os.O_CREATE | os.O_WRONLY
+	if have > 0 {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(partial, flags, 0o600)
+	if err != nil {
+		return false, false, err
+	}
+	// 256MB hard cap: a node binary is ~20MB; anything bigger is
+	// not our update and must not fill the disk.
+	written, copyErr := io.Copy(f,
+		io.LimitReader(resp.Body, maxUpdateBinaryBytes-have+1))
+	if copyErr == nil && resp.ContentLength >= 0 &&
+		written != resp.ContentLength {
+		copyErr = io.ErrUnexpectedEOF
+	}
+	if copyErr != nil {
+		_ = f.Close()
+		return false, true, fmt.Errorf("download: %w", copyErr)
+	}
+	if have+written > maxUpdateBinaryBytes {
+		_ = f.Close()
+		_ = os.Remove(partial)
+		return false, false, fmt.Errorf("update binary too large")
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return false, true, err
+	}
+	if err := f.Close(); err != nil {
+		return false, true, err
+	}
+	return a.finishStagedDownload(partial, want)
+}
+
+// finishStagedDownload verifies checksum+ELF and renames the
+// partial into the staged binary path.
+func (a *Agent) finishStagedDownload(partial, want string) (bool, bool, error) {
+	got, err := fileSHA256(partial)
+	if err != nil {
+		return false, true, err
+	}
+	if got != want {
+		_ = os.Remove(partial)
+		return false, false, fmt.Errorf(
+			"checksum mismatch (got %s, want %s); staged update discarded",
+			got[:12], want[:12])
+	}
+	if err := checkELFArch(partial); err != nil {
+		_ = os.Remove(partial)
+		return false, false, err
+	}
+	if err := os.Chmod(partial, 0o755); err != nil {
+		return false, false, err
+	}
+	if err := os.Rename(partial, a.cfg.stagedUpdateBinary()); err != nil {
+		return false, false, err
+	}
+	if err := syncDir(a.cfg.DataDir); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
 }
 
 func fileSHA256(path string) (string, error) {
@@ -515,8 +666,28 @@ type rotatingWriter struct {
 func (w *rotatingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed || w.file == nil {
+	if w.closed {
 		return len(p), nil // discard after close; never resurrect
+	}
+	if w.file == nil {
+		// Round 10: rename succeeded but opening the fresh log
+		// failed, leaving file==nil -- and every later write
+		// was discarded forever, a dead log until restart.
+		// Retry the open once the backoff passes.
+		if time.Now().Before(w.retryAt) {
+			return len(p), nil
+		}
+		f, err := os.OpenFile(w.path,
+			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			w.retryAt = time.Now().Add(time.Minute)
+			return len(p), nil
+		}
+		w.file = f
+		w.written = 0
+		if info, err := f.Stat(); err == nil {
+			w.written = info.Size()
+		}
 	}
 	if w.written == 0 {
 		if info, err := w.file.Stat(); err == nil {
@@ -565,7 +736,21 @@ func (w *rotatingWriter) rotateLocked() bool {
 	f, err := os.OpenFile(w.path,
 		os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
+		// Rename worked, fresh open failed (round 10): put the
+		// rotated file back and reopen it so logging continues
+		// (discarded until retryAt, then rotation retries)
+		// instead of a nil handle swallowing writes forever.
 		w.retryAt = time.Now().Add(time.Minute)
+		if rerr := os.Rename(w.path+".1", w.path); rerr == nil {
+			if bf, berr := os.OpenFile(w.path,
+				os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); berr == nil {
+				w.file = bf
+				w.written = 0
+				if info, serr := bf.Stat(); serr == nil {
+					w.written = info.Size()
+				}
+			}
+		}
 		return false
 	}
 	w.file = f

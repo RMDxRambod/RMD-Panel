@@ -658,26 +658,36 @@ func (a *Agent) applyRemoteConfig(rc *RemoteConfig, persist bool) error {
 // (already on disk). Version tracking is per connection: two panels
 // both at config v1 apply independently.
 func (a *Agent) applyRemoteConfigFor(conn *panelConnection, rc *RemoteConfig, persist bool) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.adoptLegacyLocked()
-	return a.applyRemoteConfigLockedFor(conn, rc, persist)
+	// Per-connection serialisation (round 10): this panel's
+	// applies stay ordered, other panels' heartbeats proceed
+	// while this snapshot stages. agent.mu is taken only for
+	// the short shared-state sections below.
+	conn.applyMu.Lock()
+	defer conn.applyMu.Unlock()
+	return a.applyRemoteConfigStagedFor(conn, rc, persist)
 }
 
-func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConfig, persist bool) error {
-	if !conn.cred.IsApproved() {
-		// Pending approval must not receive or apply user/plan config,
-		// even if a buggy/misrouted panel sends it.
-		return fmt.Errorf("panel %s: refusing config before approval (state=%s)", conn.label(), conn.state)
-	}
+func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConfig, persist bool) error {
+	a.mu.Lock()
+	a.adoptLegacyLocked()
+	approved := conn.cred.IsApproved()
+	connState := conn.state
 	fallbackID := ""
 	if conn.cred != nil {
 		fallbackID = conn.cred.NodeID
 	}
+	a.mu.Unlock()
+	if !approved {
+		// Pending approval must not receive or apply user/plan config,
+		// even if a buggy/misrouted panel sends it.
+		return fmt.Errorf("panel %s: refusing config before approval (state=%s)", conn.label(), connState)
+	}
 	norm, err := rc.normalize(fallbackID, a.cfg.Mode)
 	if err != nil {
+		a.mu.Lock()
 		conn.lastErr = err.Error()
 		a.syncLegacyLocked()
+		a.mu.Unlock()
 		return err
 	}
 	for _, warning := range norm.warnings {
@@ -714,8 +724,10 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		sum := sha256.Sum256(raw)
 		contentHash = hex.EncodeToString(sum[:])
 	}
+	a.mu.Lock()
 	if conn.hasApplied && norm.version < conn.configVersion {
 		log.Printf("[Node] panel %s: ignoring stale config v%d (applied v%d)", conn.label(), norm.version, conn.configVersion)
+		a.mu.Unlock()
 		return nil
 	}
 	if conn.hasApplied && norm.version == conn.configVersion && contentHash == conn.appliedHash {
@@ -735,8 +747,10 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		if a.gcDeletedTenantsLocked(time.Now()).DeletedDirs > 0 {
 			a.writeStatusLocked()
 		}
+		a.mu.Unlock()
 		return nil
 	}
+	a.mu.Unlock()
 
 	// Stage the whole snapshot first. Existing tenants are mutated
 	// in place by applyRemote, so keep their previous remote
@@ -757,6 +771,7 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	// Resource-based tenant ceiling across ALL panels (the
 	// per-panel normalize cap cannot see other panels' tenants).
 	{
+		a.mu.Lock()
 		live := map[string]bool{}
 		for key, tenant := range a.tenants {
 			if tenant.conn != conn {
@@ -772,15 +787,23 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 			conn.state = "degraded"
 			log.Printf("[Node] panel %s: %v", conn.label(), err)
 			a.writeStatusLocked()
+			a.mu.Unlock()
 			return err
 		}
+		a.mu.Unlock()
 	}
 	var staged []stagedTenant
 	var keys []string
 	var applyErrs []error
 	for _, remote := range norm.tenants {
 		key := conn.tenantKey(remote.ID())
+		// Map lookup/registration is the only shared-state part;
+		// tenant creation (DB open) and applyRemote (decrypt,
+		// replace, fsync) run WITHOUT agent.mu so other panels'
+		// heartbeats are not blocked behind this snapshot.
+		a.mu.Lock()
 		tenant, ok := a.tenants[key]
+		a.mu.Unlock()
 		created := false
 		prevValid := false
 		var prev RemoteTenant
@@ -794,7 +817,18 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 				applyErrs = append(applyErrs, err)
 				continue
 			}
+			a.mu.Lock()
+			if existing, raced := a.tenants[key]; raced {
+				// Another panel registered this key meanwhile
+				// (namespaced keys make this near-impossible);
+				// never overwrite its runtime.
+				a.mu.Unlock()
+				tenant.close()
+				applyErrs = append(applyErrs, fmt.Errorf("tenant %s already owned by panel %s", key, existing.panelName))
+				continue
+			}
 			a.tenants[key] = tenant
+			a.mu.Unlock()
 			created = true
 		} else {
 			prev = tenant.remoteSnapshot()
@@ -809,8 +843,10 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	if len(applyErrs) > 0 {
 		for _, st := range staged {
 			if st.created {
-				st.tenant.close()
+				a.mu.Lock()
 				delete(a.tenants, st.tenant.id)
+				a.mu.Unlock()
+				st.tenant.close()
 			} else if !st.prevValid {
 				// No valid previous snapshot: disable the tenant
 				// and keep its stored data untouched.
@@ -821,10 +857,12 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 			}
 		}
 		err := errors.Join(applyErrs...)
+		a.mu.Lock()
 		conn.lastErr = err.Error()
 		conn.state = "degraded"
 		a.reconcileLocked()
 		a.writeStatusLocked()
+		a.mu.Unlock()
 		// Version deliberately not advanced and snapshot not cached:
 		// the next heartbeat re-sends it and application retries.
 		return err
@@ -838,7 +876,15 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	// reopens over its previous database/ledger. Other panels'
 	// tenants are not part of this snapshot and stay as they were.
 	sort.Strings(keys)
+	// Commit under agent.mu (short): connection fields, tenant
+	// map, routing table. Removed runtimes are closed AFTER
+	// the new table is published and the lock released --
+	// closing under the lock stalled other panels on DB flush,
+	// and closing before the rebuild left the old table
+	// pointing at a closed tenant.
+	a.mu.Lock()
 	conn.tenantKeys = keys
+	var removed []*tenantRuntime
 	{
 		live := map[string]bool{}
 		for _, key := range keys {
@@ -846,7 +892,7 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		}
 		for key, tenant := range a.tenants {
 			if tenant.conn == conn && !live[key] {
-				tenant.close()
+				removed = append(removed, tenant)
 				delete(a.tenants, key)
 			}
 		}
@@ -873,6 +919,13 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	// post-publish rebalance ran.
 	a.rebalanceBudgetsLocked()
 	a.rebuildRoutingTableLocked()
+	a.applyTransportsLocked(norm.transports)
+	a.reconcileLocked()
+	a.writeStatusLocked()
+	a.mu.Unlock()
+	for _, tenant := range removed {
+		tenant.close()
+	}
 	if persist {
 		if err := storeAppliedConfig(conn.cfg, &appliedConfig{
 			ConfigVersion: norm.version,
@@ -884,9 +937,6 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		}
 	}
 	log.Printf("[Node] panel %s: applied config v%d: %d tenant(s), enabled=%v", conn.label(), norm.version, len(keys), norm.enabled)
-	a.applyTransportsLocked(norm.transports)
-	a.reconcileLocked()
-	a.writeStatusLocked()
 	return nil
 }
 

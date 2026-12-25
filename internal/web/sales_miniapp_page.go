@@ -73,7 +73,8 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
         <label for="panelReceipt" data-i18n="receipt"></label><textarea id="panelReceipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
         <button id="panelCardPay" data-i18n="submitReceipt">ثبت سفارش با رسید</button>
       </div>
-      <button class="ghost hide" id="panelTrial" data-i18n="panelTrial">🧪 تست پنل (۱ روز)</button>
+      <!-- Label set in renderPanel from backend trial_days (no data-i18n: the string is a {days} template). -->
+      <button class="ghost hide" id="panelTrial">🧪 تست پنل</button>
     </div>
     <div class="card" id="dnsCard">
       <label for="coupon" data-i18n="coupon"></label><input id="coupon" placeholder="🎟 کد تخفیف (اختیاری)">
@@ -190,7 +191,7 @@ steps:["یک پلن انتخاب کنید.","اگر کد تخفیف دارید �
 topupRange:"مبلغ شارژ بین {min} و {max} است.",topupBad:"مبلغ باید بین {min} و {max} باشد.",
 walletPay:"👛 پرداخت با کیف پول",cardPay:"💳 کارت‌به‌کارت",split:"👛 پرداخت ترکیبی: سهم کیف پول {a} · باقی‌مانده {b}",
 acceptRules:"✅ قوانین را می‌پذیرم",panelSale:"🖥 پنل فروش DNS",cardNumber:"شماره کارت:",submitReceipt:"ثبت سفارش با رسید",
-panelTrial:"🧪 تست پنل (۱ روز)",checkCoupon:"بررسی کد",walletBalance:"موجودی کیف پول",topupTitle:"➕ شارژ کیف پول",
+panelTrial:"🧪 تست پنل ({days} روز)",checkCoupon:"بررسی کد",walletBalance:"موجودی کیف پول",topupTitle:"➕ شارژ کیف پول",
 submitTopup:"ثبت شارژ با رسید",giftTitle:"🎁 کد هدیه",redeemGift:"اعمال کد هدیه",referral:"👥 زیرمجموعه‌گیری",
 copyReferral:"📋 کپی لینک دعوت",txns:"تراکنش‌ها",orders:"سفارش‌ها",newTicket:"🎫 تیکت جدید",sendTicket:"ارسال تیکت",buy:"🛒 خرید",wallet:"👛 کیف پول",subs:"📦 اشتراک‌ها",tickets:"🎫 تیکت",
 panelUser:"نام کاربری پنل: {name} · موجودی پنل: {balance} · حداقل شارژ: {min}",
@@ -208,7 +209,7 @@ rulesAccepted:"قوانین پذیرفته شد.",rulesAcceptFailed:"پذیرش 
 discountLine:"تخفیف: {discount} · قابل پرداخت: {due}",couponValid:"کد تخفیف معتبر است.",couponInvalid:"کد معتبر نیست.",
 panelTrialFailed:"تست پنل ممکن نشد.",panelTrialDone:"✅ تست پنل فعال شد. جزئیات در ربات ارسال شد.",
 giftAdded:"🎁 {amount} به کیف پول اضافه شد.",noReferralLink:"لینک دعوتی وجود ندارد.",referralCopied:"لینک دعوت کپی شد.",
-enterTicket:"متن تیکت را بنویسید.",ticketCreated:"🎫 تیکت #{id} ثبت شد.",
+enterTicket:"متن تیکت را بنویسید.",enterReply:"متن پاسخ را بنویسید.",enterCoupon:"اول کد تخفیف را وارد کنید.",ticketCreated:"🎫 تیکت #{id} ثبت شد.",
 openInBot:"این صفحه را از داخل ربات تلگرام باز کنید.",loginFailed:"ورود ممکن نشد؛ صفحه را از داخل ربات باز کنید.",
 copyManual:"کپی خودکار ممکن نشد؛ متن را دستی انتخاب و کپی کنید.",
 busyWait:"در حال انجام درخواست قبلی…",badResponse:"پاسخ سرور خوانا نبود؛ دوباره تلاش کنید.",
@@ -225,7 +226,7 @@ steps:["Select a plan.","Enter and check a discount code if you have one.","Choo
 topupRange:"Top-up amount must be between {min} and {max}.",topupBad:"Amount must be between {min} and {max}.",
 walletPay:"👛 Pay with wallet",cardPay:"💳 Card to card",split:"👛 Split payment: wallet share {a} · remaining {b}",
 acceptRules:"✅ I accept the rules",panelSale:"🖥 DNS panel sale",cardNumber:"Card number:",submitReceipt:"Submit order with receipt",
-panelTrial:"🧪 Panel trial (1 day)",checkCoupon:"Check code",walletBalance:"Wallet balance",topupTitle:"➕ Top up wallet",
+panelTrial:"🧪 Panel trial ({days} day(s))",checkCoupon:"Check code",walletBalance:"Wallet balance",topupTitle:"➕ Top up wallet",
 submitTopup:"Submit top-up with receipt",giftTitle:"🎁 Gift code",redeemGift:"Redeem gift code",referral:"👥 Referrals",
 copyReferral:"📋 Copy invite link",txns:"Transactions",orders:"Orders",newTicket:"🎫 New ticket",sendTicket:"Send ticket",buy:"🛒 Buy",wallet:"👛 Wallet",subs:"📦 Subscriptions",tickets:"🎫 Tickets",
 panelUser:"Panel username: {name} · Panel balance: {balance} · Minimum charge: {min}",
@@ -243,7 +244,7 @@ rulesAccepted:"Rules accepted.",rulesAcceptFailed:"Accepting the rules was not r
 discountLine:"Discount: {discount} · Payable: {due}",couponValid:"Discount code is valid.",couponInvalid:"Code is not valid.",
 panelTrialFailed:"Panel trial is not possible.",panelTrialDone:"✅ Panel trial activated. Details were sent in the bot.",
 giftAdded:"🎁 {amount} added to your wallet.",noReferralLink:"There is no invite link.",referralCopied:"Invite link copied.",
-enterTicket:"Write the ticket text.",ticketCreated:"🎫 Ticket #{id} created.",
+enterTicket:"Write the ticket text.",enterReply:"Write the reply text.",enterCoupon:"Enter a discount code first.",ticketCreated:"🎫 Ticket #{id} created.",
 openInBot:"Open this page from inside the Telegram bot.",loginFailed:"Login failed; open the page from inside the bot.",
 copyManual:"Automatic copy failed; select and copy the text manually.",
 busyWait:"Previous request still in progress…",badResponse:"Server response was unreadable; please try again.",
@@ -266,9 +267,11 @@ function applyLang(){
 function msg(t, ok){ const m=$("msg"); m.textContent=t||""; m.style.color=ok?"var(--ok)":"var(--bad)";
   if (t && !(document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName))) m.scrollIntoView({behavior:"smooth", block:"center"}); }
 const orderStatus = {fa:{pending:"در انتظار بررسی", approved:"تأیید شده", rejected:"رد شده",
-  cancelled:"لغو شده", canceled:"لغو شده", paid:"پرداخت شده", expired:"منقضی شده"},
+  cancelled:"لغو شده", canceled:"لغو شده", paid:"پرداخت شده", expired:"منقضی شده",
+  awaiting_payment:"در انتظار پرداخت آنلاین", provisioning:"در حال آماده‌سازی"},
   en:{pending:"Pending review", approved:"Approved", rejected:"Rejected",
-  cancelled:"Cancelled", canceled:"Cancelled", paid:"Paid", expired:"Expired"}};
+  cancelled:"Cancelled", canceled:"Cancelled", paid:"Paid", expired:"Expired",
+  awaiting_payment:"Awaiting online payment", provisioning:"Being prepared"}};
 const ticketStatus = {fa:{open:"باز", answered:"پاسخ داده شده", closed:"بسته شده", pending:"در انتظار"},
   en:{open:"Open", answered:"Answered", closed:"Closed", pending:"Pending"}};
 const statusLabel = (map, st) => (map[LANG] && map[LANG][st]) || map.fa[st] || st;
@@ -449,6 +452,10 @@ function renderPanel(){
     $("panelInfo").textContent = t("panelCost",{fixed:fmt(P.fixed_hourly),user:fmt(P.user_hourly),min:fmt(P.min_balance)});
     $("panelAmount").classList.add("hide");
     $("panelTrial").classList.remove("hide");
+    // Trial length is the shop setting from the backend state,
+    // never a hardcoded day count on the button.
+    const trialDays = P.trial_days > 0 ? P.trial_days : 1;
+    $("panelTrial").textContent = t("panelTrial",{days:trialDays.toLocaleString(LANG==="en"?"en-US":"fa-IR")});
   }
   $("panelButtons").innerHTML = payButtonsHTML("panel");
   $("panelCardNumber").textContent = S.card_number||"";
@@ -473,7 +480,11 @@ function render(){
   } else {
     $("trustBox").classList.add("hide");
   }
-  $("balanceLine").textContent = t("balance") + fmt(S.balance);
+  // The muted top balance must not show when the wallet is off
+  // (its tab is hidden then) or before the rules are accepted.
+  const showBalance = S.wallet_enabled !== false && S.rules_accepted;
+  $("balanceLine").classList.toggle("hide", !showBalance);
+  $("balanceLine").textContent = showBalance ? t("balance") + fmt(S.balance) : "";
   $("balance").textContent = fmt(S.balance);
   const rules = !S.rules_accepted;
   $("rulesBox").classList.toggle("hide", !rules);
@@ -579,7 +590,7 @@ function render(){
     "</div>").join("");
   document.querySelectorAll("[data-reply]").forEach(el=>el.onclick=async()=>{
     const id = el.dataset.reply, text = $("reply-"+id).value.trim();
-    if (!text) return;
+    if (!text){ msg(t("enterReply")); $("reply-"+id).focus(); return; }
     const r = await api("ticket_reply", {ticket_id:+id, text:text});
     if (r.ok){ clearDrafts["reply-"+id]=true; S=r.state; render(); msg(t("replySent"), true);} else msg(serverMsg(r)||t("error"));
   });
@@ -750,6 +761,7 @@ $("acceptRules").onclick = async()=>{
 };
 $("couponCheck").onclick = async()=>{
   if (!selectedPlan){ msg(t("selectPlan")); return; }
+  if (!$("coupon").value.trim()){ msg(t("enterCoupon")); $("coupon").focus(); return; }
   const r = await api("coupon_check", {plan_id:selectedPlan, coupon_code:$("coupon").value.trim()});
   if (r.ok){
     currentDue = r.due;

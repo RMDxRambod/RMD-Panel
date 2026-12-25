@@ -363,15 +363,19 @@ func tronadoVerify(cfg *salesGatewayConfig, amount int64, order *salesBotOrder,
 	if paymentID != order.ID {
 		return false, ""
 	}
+	// Host parity (round 10): BOTH the paid status and the paid
+	// flag are required — either alone used to settle here.
 	statusID, _ := gwInt(params["OrderStatusID"])
-	if statusID != 30 && !gwPaidFlag(params["IsPaid"]) {
+	if statusID != 30 || !gwPaidFlag(params["IsPaid"]) {
 		return false, ""
 	}
-	// Both Toman fields are mandatory in v5; credited amount must
-	// cover the order (fee may be taken from either side).
+	// Both Toman fields are mandatory in v5; the amount the user
+	// paid must cover the order and the credited amount must be
+	// positive (the host's rule; max() of the two let a short
+	// user payment settle on the wage-side figure alone).
 	userPaid, ok1 := gwNum(params["UserPaidTomanAmount"])
 	withoutWage, ok2 := gwNum(params["TomanAmountWithoutWage"])
-	if !ok1 || !ok2 || math.Max(userPaid, withoutWage) < float64(amount) {
+	if !ok1 || !ok2 || userPaid < float64(amount) || withoutWage <= 0 {
 		return false, ""
 	}
 	return true, "tronado:" + paymentID
@@ -946,11 +950,23 @@ func atlaspayVerify(ctx context.Context, cfg *salesGatewayConfig,
 			return false, ""
 		}
 	}
-	gatewayOrder, expectedTotal, _ := strings.Cut(order.GatewayRef, ":")
-	if gatewayOrder == "" {
-		gatewayOrder = gwParamStr(params, "orderId")
+	// Host parity (round 10): every field the host requires is
+	// required here. The stored ref must carry both the gateway
+	// order and the expected total (no callback-supplied order
+	// id), paid must be exactly true, the merchant ref and both
+	// amounts must be present and exact, and the received amount
+	// must be present and cover the total. Each of these used to
+	// be optional-if-present, so a thin inquiry answer settled.
+	gatewayOrder, expectedTotal, found := strings.Cut(order.GatewayRef, ":")
+	if !found || gatewayOrder == "" || expectedTotal == "" {
+		return false, ""
 	}
-	if gatewayOrder == "" {
+	expected, expectedOK := gwNum(expectedTotal)
+	if !expectedOK || expected <= 0 {
+		return false, ""
+	}
+	if v, present := gwParam(params, "orderId"); present &&
+		pyStr(v) != gatewayOrder {
 		return false, ""
 	}
 	if v, present := gwParam(params, "merchantOrderRef"); present &&
@@ -968,26 +984,28 @@ func atlaspayVerify(ctx context.Context, cfg *salesGatewayConfig,
 	if data["status"] != "confirmed" && data["status"] != "settled" {
 		return false, ""
 	}
-	if data["paid"] == false {
+	if data["paid"] != true {
 		return false, ""
 	}
-	if ref := gwString(data["merchantOrderRef"]); ref != "" && ref != order.ID {
+	if gwString(data["merchantOrderRef"]) != order.ID {
 		return false, ""
 	}
-	if base, ok := gwNum(data["baseAmountToman"]); ok && base != float64(amount) {
+	if v, present := gwParam(data, "orderId"); present &&
+		pyStr(v) != gatewayOrder {
+		return false, ""
+	}
+	if base, ok := gwNum(data["baseAmountToman"]); !ok || base != float64(amount) {
 		return false, ""
 	}
 	total, totalOK := gwNum(data["totalAmountToman"])
-	if totalOK && expectedTotal != "" {
-		if expected, ok := gwNum(expectedTotal); !ok || total != expected {
-			return false, ""
-		}
+	if !totalOK || total != expected {
+		return false, ""
 	}
 	if gwTruthy(data["requiresManualDelivery"]) {
 		return false, ""
 	}
-	if received, ok := gwNum(data["actualReceivedAmountToman"]); ok &&
-		totalOK && received < total {
+	if received, ok := gwNum(data["actualReceivedAmountToman"]); !ok ||
+		received < total {
 		return false, ""
 	}
 	return true, "atlaspay:" + gatewayOrder
@@ -1185,19 +1203,25 @@ func gwNoteField(v any) string {
 func resideshVerify(ctx context.Context, cfg *salesGatewayConfig,
 	amount int64, order *salesBotOrder, params map[string]any,
 	rawBody []byte, headers http.Header) (bool, string) {
-	if sig := headers.Get("x-residesh-signature"); sig != "" {
-		if !gwHMACOK(sha256.New, cfg.field("api_key"), rawBody, sig) {
-			return false, ""
-		}
+	// Host parity (round 10): a webhook body must carry a valid
+	// signature (an unsigned body used to pass when the header
+	// was simply omitted), the gateway order comes only from
+	// the stored ref, the inquiry must echo this order's ref,
+	// and the amount must be exact, not merely covering.
+	if len(rawBody) > 0 &&
+		!gwHMACOK(sha256.New, cfg.field("api_key"), rawBody,
+			headers.Get("x-residesh-signature")) {
+		return false, ""
 	}
 	if v, present := gwParam(params, "event"); present && v != "order.paid" {
 		return false, ""
 	}
 	gatewayOrder := order.GatewayRef
 	if gatewayOrder == "" {
-		gatewayOrder = gwParamStr(params, "order_id")
+		return false, ""
 	}
-	if gatewayOrder == "" {
+	if v, present := gwParam(params, "order_id"); present &&
+		pyStr(v) != gatewayOrder {
 		return false, ""
 	}
 	if v, present := gwParam(params, "ref"); present && pyStr(v) != order.ID {
@@ -1216,11 +1240,14 @@ func resideshVerify(ctx context.Context, cfg *salesGatewayConfig,
 	if err != nil || data["status"] != "paid" {
 		return false, ""
 	}
-	if ref := gwString(data["ref"]); ref != "" && ref != order.ID {
+	if gwString(data["ref"]) != order.ID {
 		return false, ""
 	}
-	paid, _ := gwNum(data["amount_toman"])
-	if paid < float64(amount) {
+	if v, present := gwParam(data, "order_id"); present &&
+		pyStr(v) != gatewayOrder {
+		return false, ""
+	}
+	if paid, ok := gwNum(data["amount_toman"]); !ok || paid != float64(amount) {
 		return false, ""
 	}
 	return true, "residesh:" + gatewayOrder

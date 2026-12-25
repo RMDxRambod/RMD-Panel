@@ -551,6 +551,60 @@ func (ws *WebServer) handleSalesBotWebhook(w http.ResponseWriter, r *http.Reques
 // configured after the bot was enabled, or a webhook Telegram dropped,
 // reconnects without operator action). Started by Start beside the backup
 // and auto-update loops; the timed backup schedule is untouched.
+// recoverStuckProvisioningAllScopes runs the provisioning
+// recovery sweep (round 10) for the master bot and every reseller
+// bot scope with a stranded paid order. Reseller scopes are
+// probed without the lock first (only the orders field is read;
+// a stale probe merely runs a sweep that finds nothing), then
+// all recovery runs as one deferred-send pass under salesBotMu,
+// so delivery messages flush after the lock is released.
+func (ws *WebServer) recoverStuckProvisioningAllScopes(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[SalesBot] provisioning recovery panic recovered: %v", rec)
+		}
+	}()
+	if ws.db == nil {
+		return
+	}
+	now := time.Now().Unix()
+	var scopes []string
+	if resellers, err := ws.db.ListResellers(); err == nil {
+		for i := range resellers {
+			var probe struct {
+				Orders map[string]*salesBotOrder `json:"orders,omitempty"`
+			}
+			if err := ws.db.GetSetting(salesBotStateKey(resellers[i].ID), &probe); err != nil {
+				continue
+			}
+			for _, o := range probe.Orders {
+				if stuckProvisioningOrder(o, now) {
+					scopes = append(scopes, resellers[i].ID)
+					break
+				}
+			}
+		}
+	}
+	ws.runSalesPass(ctx, func() {
+		rt := ws.newSalesBotRuntime(ctx, ws.loadSalesBot())
+		if n := rt.recoverStuckProvisioning(); n > 0 {
+			log.Printf("[SalesBot] recovered %d stuck provisioning order(s)", n)
+		}
+		for _, scope := range scopes {
+			r, err := ws.db.GetReseller(scope)
+			if err != nil || r == nil {
+				continue
+			}
+			_ = ws.withResellerBotScope(r, func() {
+				rt := ws.newSalesBotRuntime(ctx, ws.loadSalesBot())
+				if n := rt.recoverStuckProvisioning(); n > 0 {
+					log.Printf("[SalesBot] recovered %d stuck provisioning order(s) in reseller scope", n)
+				}
+			})
+		}
+	})
+}
+
 func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 	tick := func() {
 		defer func() {
@@ -558,6 +612,10 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 				log.Printf("[SalesBot] scheduler panic recovered: %v", rec)
 			}
 		}()
+		// Paid orders stranded mid-provisioning recover even
+		// when the bot is currently disabled: the money was
+		// taken, the subscription is owed.
+		ws.recoverStuckProvisioningAllScopes(ctx)
 		var bot salesBotSettings
 		ws.runSalesPass(ctx, func() {
 			ws.replaySalesInbox(ctx)
@@ -584,6 +642,11 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 	// the stored state makes every extra pass harmless.
 	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
+	// Provisioning recovery runs on its own faster rhythm
+	// (round 10): a stranded paid order must not wait for the
+	// half-hour reminder pass.
+	recovery := time.NewTicker(5 * time.Minute)
+	defer recovery.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -591,6 +654,8 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 		case <-timer.C:
 			tick()
 			timer.Reset(30 * time.Minute)
+		case <-recovery.C:
+			ws.recoverStuckProvisioningAllScopes(ctx)
 		}
 	}
 }

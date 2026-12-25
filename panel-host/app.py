@@ -60,6 +60,10 @@ HEARTBEAT_INTERVAL_SECONDS = 30
 # 30s and count as online for 2 minutes after the last heartbeat.
 NODE_JOIN_CODE_TTL_SECONDS = 30 * 60
 NODE_HEARTBEAT_INTERVAL_SECONDS = 30
+# Provisional/previous node credentials live at most this long
+# after join/approve/rotate (same bound as the server panel);
+# after it they are refused and cleared.
+NODE_STALE_CREDENTIAL_TTL_SECONDS = 7 * 24 * 3600
 NODE_ONLINE_WINDOW_SECONDS = 120
 # Standard end-user service ports on a gateway. A random port is never
 # presented as the standard DNS service: consoles/routers only accept
@@ -1380,6 +1384,14 @@ CREATE TABLE IF NOT EXISTS gateways (
     -- the rotated credential is first used, then cleared.
     prev_credential_hash TEXT NOT NULL DEFAULT '',
     credential_rotated_at INTEGER,
+    -- Ed25519 identity public key (hex) pinned at join; every
+    -- join/heartbeat must carry a valid header signature from
+    -- this key (same contract as the server panel).
+    identity_public_key TEXT NOT NULL DEFAULT '',
+    -- Provisional/previous credentials expire at these times
+    -- (NULL/0 = legacy row, bounded on next approve/rotate).
+    provisional_expires_at INTEGER,
+    prev_expires_at INTEGER,
     -- Panel-pushed node update directive (checksum-verified agent
     -- staging; applied by the installer/update command + restart).
     update_version TEXT NOT NULL DEFAULT '',
@@ -1449,6 +1461,9 @@ CREATE TABLE IF NOT EXISTS node_users (
     -- keys = explicit per-user selection ('[]' = none).
     custom_policies TEXT NOT NULL DEFAULT '',
     auto_renew INTEGER NOT NULL DEFAULT 0,
+    -- Buyer-confirmed auto-renew price ceiling (Toman); a
+    -- price above it stops auto-renew instead of charging.
+    auto_renew_max_amount INTEGER NOT NULL DEFAULT 0,
     -- Owning reseller; NULL/'' = created directly by the admin.
     reseller_id TEXT NOT NULL DEFAULT '',
     sub_token_hash TEXT NOT NULL DEFAULT '',
@@ -2516,6 +2531,9 @@ def _migrate_db_inner(conn):
             ("disk_free_mb", "REAL"),
             ("prev_credential_hash", "TEXT NOT NULL DEFAULT ''"),
             ("credential_rotated_at", "INTEGER"),
+            ("identity_public_key", "TEXT NOT NULL DEFAULT ''"),
+            ("provisional_expires_at", "INTEGER"),
+            ("prev_expires_at", "INTEGER"),
             ("update_version", "TEXT NOT NULL DEFAULT ''"),
             ("update_url", "TEXT NOT NULL DEFAULT ''"),
             ("update_sha256", "TEXT NOT NULL DEFAULT ''"),
@@ -2660,6 +2678,8 @@ def _migrate_db_inner(conn):
                 ("download_enabled",
                  "INTEGER NOT NULL DEFAULT 1"),
                 ("auto_renew",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_renew_max_amount",
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("note", "TEXT NOT NULL DEFAULT ''"),
                 ("traffic_reset_cycle",
@@ -3223,7 +3243,7 @@ def _secret_material(app, create=False):
             # Still invalid: no valid secret can depend on a
             # <32-byte file, so atomically replace it and then
             # return whatever actually landed on disk.
-            os.replace(tmp_path, path)
+            _atomic_replace(tmp_path, path)
             tmp_path = ""
             with open(path, "rb") as fh:
                 content = fh.read().strip()
@@ -6637,7 +6657,7 @@ details:not([open])>.menu{display:none}
 .sidebar{width:264px;flex-basis:264px;padding:14px 12px;background:#090b0e}
 .side-brand{border:1px solid var(--line);border-radius:13px;padding:8px 12px;margin-bottom:6px;background:rgba(255,255,255,.015)}
 .side-brand img{width:44px;height:44px;border-radius:9px;object-fit:cover;object-position:left center}
-.side-brand>span:nth-child(2){flex:1;text-align:start}.side-brand .name,.side-brand .sub{display:block;text-align:start}.side-brand .chev{margin-inline-start:auto;color:var(--faint);font-size:15px;line-height:1}
+.side-brand>span:nth-child(2){flex:1;min-width:0;text-align:start}.side-brand .name,.side-brand .sub{display:block;text-align:start;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.side-brand img,.side-brand .chev{flex:0 0 auto}.side-brand .chev{margin-inline-start:auto;color:var(--faint);font-size:15px;line-height:1}
 .side-section{color:var(--faint);font-size:12px;font-weight:700;margin:18px 12px 7px}
 .side-nav{gap:2px}
 .side-nav a,.side-collapse>summary{position:relative;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:11px;color:#c3d0ca;font-weight:650;font-size:14px;cursor:pointer;list-style:none}
@@ -6982,10 +7002,13 @@ document.addEventListener('click',function(e){
   }
   var confirmOk=e.target.closest('[data-confirm-ok]');
   if(confirmOk){
+    /* Capture the form BEFORE closeModal: closeModal clears
+       pendingConfirmForm (cancel semantics), so reading it
+       afterwards made every confirm button dead. */
+    var form=pendingConfirmForm;pendingConfirmForm=null;
     var okModal=confirmOk.closest('.modal');
     if(okModal)closeModal(okModal);
-    if(pendingConfirmForm){
-      var form=pendingConfirmForm;pendingConfirmForm=null;form.submit();}
+    if(form)form.submit();
     return;
   }
   document.querySelectorAll('details.menu-wrap[open],details.profile[open]')
@@ -7527,6 +7550,57 @@ STATUS_LINES = {
 }
 
 
+class _BodyReadGate:
+    """Process-wide bound on body-reader threads + buffered bytes.
+
+    A timed-out (slow-drip) reader thread is abandoned by its
+    worker but keeps living until the socket closes; without a
+    global cap an attacker could accumulate unbounded abandoned
+    threads, each holding up to its route cap in RAM. The gate
+    slot is held by the READER thread (released in its finally),
+    so abandoned readers count against the cap and new reads
+    fail closed instead of spawning more threads. One oversized
+    legitimate body (backup restore) may exceed the byte cap
+    only when no other reader is active."""
+
+    MAX_THREADS = 16
+    MAX_BYTES = 64 * 1024 * 1024
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._threads = 0
+        self._bytes = 0
+
+    def acquire(self, length, timeout):
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while True:
+                if self._threads == 0 or (
+                        self._threads < self.MAX_THREADS
+                        and self._bytes + length
+                        <= self.MAX_BYTES):
+                    self._threads += 1
+                    self._bytes += length
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+
+    def release(self, length):
+        with self._cond:
+            self._threads = max(0, self._threads - 1)
+            self._bytes = max(0, self._bytes - length)
+            self._cond.notify_all()
+
+    def snapshot(self):
+        with self._cond:
+            return self._threads, self._bytes
+
+
+_BODY_READ_GATE = _BodyReadGate()
+
+
 class Request:
     def __init__(self, app, environ):
         self.app = app
@@ -7560,6 +7634,11 @@ class Request:
             if proto in ("http", "https"):
                 self.scheme = proto
         self.authorization = environ.get("HTTP_AUTHORIZATION", "") or ""
+        # Lower-cased request headers (node signature headers).
+        self.headers = {
+            key[5:].lower().replace("_", "-"): value
+            for key, value in environ.items()
+            if key.startswith("HTTP_") and isinstance(value, str)}
         self.neon = DEFAULT_NEON
         self.lang = "en"
         self.referer = environ.get("HTTP_REFERER", "")
@@ -7620,6 +7699,7 @@ class Request:
             self.body_cap = 16 * 1024 * 1024
             pre_auth_cap = 4 * 1024 * 1024
             deferrable = False
+        self.body_read_timed_out = False
         self.body_deferred = bool(
             deferrable
             and self.content_length > pre_auth_cap
@@ -7674,17 +7754,50 @@ class Request:
                     remaining -= len(chunk)
             except BaseException as exc:  # surfaced below
                 state["error"] = exc
+            finally:
+                # The gate slot belongs to the reader thread:
+                # an abandoned slow-drip reader keeps counting
+                # against the global thread/byte cap until it
+                # actually exits.
+                _BODY_READ_GATE.release(length)
 
         if length > 0:
-            worker = threading.Thread(target=_reader, daemon=True)
-            worker.start()
-            worker.join(budget)
-            if worker.is_alive():
-                state["cancelled"] = True
-                chunks = []
+            if not _BODY_READ_GATE.acquire(length, budget):
+                # Too many live/abandoned readers already:
+                # fail closed instead of spawning another
+                # unbounded thread+buffer.
                 self.body_too_large = True
-            elif state["error"] is not None:
-                raise state["error"]
+                self.body_read_timed_out = True
+                chunks = []
+            else:
+                worker = threading.Thread(
+                    target=_reader, daemon=True)
+                try:
+                    worker.start()
+                except BaseException:
+                    _BODY_READ_GATE.release(length)
+                    raise
+                worker.join(budget)
+                if worker.is_alive():
+                    state["cancelled"] = True
+                    chunks = []
+                    self.body_too_large = True
+                    self.body_read_timed_out = True
+                    # Close the connection: closing the input
+                    # unblocks the abandoned reader on real
+                    # servers instead of leaving it parked on
+                    # a slow-drip socket, and Connection: close
+                    # (see respond) stops keep-alive reuse of a
+                    # half-read request.
+                    self.environ["wsgi.input_terminated"] = True
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
+                elif state["error"] is not None:
+                    raise state["error"]
         raw = b"".join(chunks)
         self.raw_body = raw
         self.body_deferred = False
@@ -7810,6 +7923,10 @@ def respond(req, status, body, content_type="text/html; charset=utf-8",
         headers.append(("Cache-Control", "no-store"))
     if extra_headers:
         headers.extend(extra_headers)
+    if getattr(req, "body_read_timed_out", False) and not any(
+            name.lower() == "connection"
+            for name, _ in headers):
+        headers.append(("Connection", "close"))
     for cookie in req.new_cookies:
         headers.append(("Set-Cookie", cookie))
     return STATUS_LINES[status], headers, body
@@ -11971,6 +12088,31 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
         "Invalid action." if en else "عملیات نامعتبر."), 404)
 
 
+
+def _fsync_directory(dirpath):
+    """fsync a directory so a rename/unlink inside it is durable.
+
+    fsyncing the file alone does not persist the directory
+    entry: after a power loss an atomically-renamed snapshot/
+    journal/module could vanish or revert. Best-effort (some
+    filesystems/platforms refuse directory fsync)."""
+    try:
+        fd = os.open(dirpath or ".", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_replace(src, dst):
+    """os.replace + parent-directory fsync (durable rename)."""
+    os.replace(src, dst)
+    _fsync_directory(os.path.dirname(os.path.abspath(dst)))
+
 def _snapshot_dir(app):
     data_dir = os.path.dirname(os.path.abspath(app.cfg["db_path"]))
     return os.path.join(data_dir, "backups")
@@ -12139,7 +12281,7 @@ def _snapshot_before_restore(app, conn):
         fh.write(encrypted)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp_path, path)
+    _atomic_replace(tmp_path, path)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -12150,7 +12292,7 @@ def _snapshot_before_restore(app, conn):
                    "confirmed": False}, fh)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(meta_tmp, path + ".meta.json")
+    _atomic_replace(meta_tmp, path + ".meta.json")
     _prune_confirmed_snapshots(app)
     _prune_unconfirmed_snapshots(app)
     return path
@@ -12731,13 +12873,13 @@ def handle_system(app, req, conn):
            "قوانین پلن‌ها (همگام به نودها)",
            csrf_field(csrf), plan_sections,
            "Categories per plan are synced to every node on its next "
-           "heartbeat. AI, dev403, GeForce NOW, adblock and "
-           "family-safe stay locked in every plan. Game downloads "
+           "heartbeat. Locked categories stay locked in every "
+           "plan. Game downloads "
            "and updates are a per-user advanced setting (open by "
            "default), not a plan category." if en else
            "دسته‌های هر پلن در اتصال خودکار بعدی به همه نودها همگام "
-           "می‌شود. AI، dev403، GeForce NOW، ادبلاک و "
-           "FamilySafe در همه پلن‌ها قفل می‌مانند. دانلود و آپدیت "
+           "می‌شود. دسته‌های قفل‌شده در همه پلن‌ها قفل "
+           "می‌مانند. دانلود و آپدیت "
            "بازی تنظیم پیشرفتهٔ هر کاربر است (پیش‌فرض باز)، نه "
            "دستهٔ پلن.",
            "Save plan rules" if en else "ذخیره قوانین پلن‌ها"))
@@ -14142,6 +14284,106 @@ def _config_content_hash(config):
     return hashlib.sha256(canonical).hexdigest()
 
 
+# Per-gateway built-config hash cache (same contract as the
+# server panel): a heartbeat echoing the hash it applied is
+# answered "unchanged" from cache -- no full config rebuild,
+# no re-hash, and no per-reseller PAYG bill+commit -- while
+# the entry is valid. Validity is keyed on config_version
+# (every config-relevant mutation bumps it) and bounded by
+# the next time-driven flip inside the snapshot (client /
+# reseller / trial expiry), at most 24h. PAYG exhaustion is
+# settled by the periodic biller, whose suspension bumps
+# every gateway version and so invalidates the cache.
+_GATEWAY_CONFIG_CACHE = {}
+_GATEWAY_CONFIG_CACHE_LOCK = threading.Lock()
+_GATEWAY_CONFIG_CACHE_CAP = 4096
+
+
+def _gateway_config_cache_key(conn, gateway_id):
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                return (row[2], gateway_id)
+    except Exception:
+        pass
+    return (id(conn), gateway_id)
+
+
+def _gateway_config_fingerprint(conn, gateway):
+    """Cheap fingerprint of every row that can change the
+    built config, so the hash cache stays correct even if a
+    mutation path forgot to bump config_version (a disabled
+    buyer must not keep serving from a stale "unchanged").
+    Selecting the relevant columns is far cheaper than
+    building + hashing the full config and billing every
+    reseller. Volatile usage counters are excluded."""
+    try:
+        parts = []
+        queries = (
+            ("SELECT enabled,approval_status,domain,server_ip,"
+             "config_version,cache_flush_seq FROM gateways "
+             "WHERE id=?", (gateway["id"],)),
+            ("SELECT id,tenant_id,plan,enabled,sni_domains,"
+             "registered_user_ips,default_node_done FROM nodes "
+             "WHERE gateway_id=? ORDER BY id", (gateway["id"],)),
+            ("SELECT u.id,u.node_id,u.username,u.plan,u.enabled,"
+             "u.expires_at,u.traffic_cap_bytes,u.max_clients,"
+             "u.registered_ip,u.reseller_id,u.sub_token_hash,"
+             "u.telegram_user_id FROM node_users u JOIN nodes n "
+             "ON n.id=u.node_id WHERE n.gateway_id=? "
+             "ORDER BY u.id", (gateway["id"],)),
+            ("SELECT reseller_id,node_id FROM reseller_nodes "
+             "ORDER BY reseller_id,node_id", ()),
+            ("SELECT id,enabled,expires_at,node_mode,"
+             "allowed_plans FROM resellers ORDER BY id", ()),
+            ("SELECT reseller_id,billing_mode,suspended,"
+             "trial_ends_at FROM reseller_wallets "
+             "ORDER BY reseller_id", ()),
+            ("SELECT key,value FROM settings ORDER BY key", ()),
+        )
+        for sql, params in queries:
+            rows = conn.execute(sql, params).fetchall()
+            parts.append(repr([tuple(row) for row in rows]))
+        return hashlib.sha256(
+            "\n".join(parts).encode("utf-8")).hexdigest()
+    except Exception:
+        return ""
+
+
+def _gateway_config_cache_get(conn, gateway, known_hash, now):
+    if not known_hash:
+        return None
+    key = _gateway_config_cache_key(conn, gateway["id"])
+    with _GATEWAY_CONFIG_CACHE_LOCK:
+        entry = _GATEWAY_CONFIG_CACHE.get(key)
+    if entry is None:
+        return None
+    version, hash_value, valid_until, stub, fingerprint = entry
+    if version != int(gateway["config_version"]) or \
+            hash_value != known_hash or now >= valid_until:
+        return None
+    if not fingerprint or fingerprint != \
+            _gateway_config_fingerprint(conn, gateway):
+        return None
+    return dict(stub)
+
+
+def _gateway_config_cache_put(conn, gateway, hash_value,
+                              valid_until, stub):
+    if not hash_value:
+        return
+    fingerprint = _gateway_config_fingerprint(conn, gateway)
+    if not fingerprint:
+        return
+    key = _gateway_config_cache_key(conn, gateway["id"])
+    with _GATEWAY_CONFIG_CACHE_LOCK:
+        if len(_GATEWAY_CONFIG_CACHE) > \
+                _GATEWAY_CONFIG_CACHE_CAP:
+            _GATEWAY_CONFIG_CACHE.clear()
+        _GATEWAY_CONFIG_CACHE[key] = (
+            int(gateway["config_version"]), hash_value,
+            int(valid_until), dict(stub), fingerprint)
+
 def gateway_config(conn, gateway, now=None, app=None,
                    known_hash=""):
     """The gateway's assigned, versioned config (heartbeat answer).
@@ -14160,6 +14402,13 @@ def gateway_config(conn, gateway, now=None, app=None,
     approval = gateway["approval_status"] or "awaiting_join"
     approved = approval == "approved"
     enabled = bool(gateway["enabled"]) and approved
+    if approved and known_hash:
+        cached = _gateway_config_cache_get(
+            conn, gateway, known_hash, now)
+        if cached is not None:
+            return cached
+    resellers = {}
+    wallets = {}
     nodes = []
     tenants = []
     all_users = []
@@ -14197,8 +14446,6 @@ def gateway_config(conn, gateway, now=None, app=None,
                 "ON n.id=u.node_id WHERE n.gateway_id=? "
                 "ORDER BY u.rowid", (gateway["id"],)).fetchall():
             users_by_node.setdefault(user["node_id"], []).append(user)
-        resellers = {}
-        wallets = {}
         if referenced:
             marks = ",".join("?" for _ in referenced)
             resellers = {r["id"]: r for r in conn.execute(
@@ -14443,12 +14690,28 @@ def gateway_config(conn, gateway, now=None, app=None,
         not raw["sub_token_enc"] or not raw["reg_password_enc"]
         for _c, raw, _t, _r in pending)
     content_hash = _config_content_hash(config)
-    if known_hash and known_hash == content_hash \
-            and not needs_mint:
+    # Cache validity boundary: next time-driven flip inside
+    # the snapshot (client/reseller/trial expiry), <= 24h.
+    valid_until = now + 24 * 3600
+    for _user in all_users:
+        _exp = _user.get("expires_at")
+        if _exp and now < int(_exp) < valid_until:
+            valid_until = int(_exp)
+    for _reseller in resellers.values():
+        _exp = _reseller["expires_at"]
+        if _exp and now < int(_exp) < valid_until:
+            valid_until = int(_exp)
+    for _wallet in wallets.values():
+        _exp = _wallet["trial_ends_at"] \
+            if "trial_ends_at" in _wallet.keys() else None
+        if _exp and now < int(_exp) < valid_until:
+            valid_until = int(_exp)
+
+    def _unchanged_stub(hash_value):
         return {
             "config_version": config["config_version"],
             "cache_flush_seq": config["cache_flush_seq"],
-            "config_hash": content_hash,
+            "config_hash": hash_value,
             "config_unchanged": True,
             "enabled": enabled,
             "service_active": enabled,
@@ -14461,6 +14724,14 @@ def gateway_config(conn, gateway, now=None, app=None,
             "plan_definitions": {}, "users": [],
             "transports": config["transports"],
         }
+
+    if known_hash and known_hash == content_hash \
+            and not needs_mint:
+        stub = _unchanged_stub(content_hash)
+        if approved:
+            _gateway_config_cache_put(
+                conn, gateway, content_hash, valid_until, stub)
+        return stub
     if app is not None and pending:
         # Full config is being sent: now (and only now) decrypt
         # the portal/register secrets, minting+persisting any
@@ -14516,6 +14787,10 @@ def gateway_config(conn, gateway, now=None, app=None,
             client["register_secret"] = ""
     config["config_hash"] = content_hash
     config["config_unchanged"] = False
+    if approved and not needs_mint:
+        _gateway_config_cache_put(
+            conn, gateway, content_hash, valid_until,
+            _unchanged_stub(content_hash))
     return config
 
 
@@ -15701,7 +15976,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.51"
+PANEL_VERSION = "1.0.52"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -15853,7 +16128,7 @@ def _write_sync_journal(journal_path, payload):
         json.dump(payload, fh)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp_path, journal_path)
+    _atomic_replace(tmp_path, journal_path)
 
 
 def _sync_staged_panel(staging, install_dir, protect=(),
@@ -15911,7 +16186,7 @@ def _sync_staged_panel(staging, install_dir, protect=(),
                 fh_out.flush()
                 os.fsync(fh_out.fileno())
             shutil.copystat(src, tmp_dst)
-            os.replace(tmp_dst, dst)
+            _atomic_replace(tmp_dst, dst)
         finally:
             try:
                 os.remove(tmp_dst)
@@ -15949,8 +16224,13 @@ def _sync_staged_panel(staging, install_dir, protect=(),
                 rel_base, protected):
             try:
                 os.rmdir(base)
+                _fsync_directory(os.path.dirname(
+                    os.path.abspath(base)))
             except OSError:
                 pass
+        # Deletions in this directory are durable only once
+        # the directory itself is fsynced.
+        _fsync_directory(base)
     if journal_path:
         if journal_final:
             # Sync done but health unproven until the new code
@@ -15959,6 +16239,8 @@ def _sync_staged_panel(staging, install_dir, protect=(),
         else:
             try:
                 os.remove(journal_path)
+                _fsync_directory(os.path.dirname(
+                    os.path.abspath(journal_path)))
             except OSError:
                 pass
 
@@ -15984,7 +16266,7 @@ def _read_update_journal(app):
     except (OSError, ValueError):
         corrupt = "%s.corrupt-%d" % (journal_path, app.now())
         try:
-            os.replace(journal_path, corrupt)
+            _atomic_replace(journal_path, corrupt)
         except OSError:
             corrupt = journal_path
         return None, corrupt
@@ -16084,7 +16366,10 @@ def _recover_update_journal(app, install_dir, conn=None,
                             "تأیید شد." % target)
                 conn.commit()
             try:
-                os.remove(_update_journal_path(app))
+                _journal = _update_journal_path(app)
+                os.remove(_journal)
+                _fsync_directory(os.path.dirname(
+                    os.path.abspath(_journal)))
             except OSError:
                 pass
             return ""
@@ -17078,24 +17363,20 @@ def public_server_status_page(app, req, conn, owner_reseller_id="",
             "ORDER BY created_at").fetchall()
     now = app.now()
     en = getattr(req, "lang", "fa") == "en"
-    word = ("Servers" if len(rows) != 1 else "Server") if en else \
-        ("سرورها" if len(rows) != 1 else "سرور")
-    items = []
-    for index, gw in enumerate(rows, 1):
-        online = gateway_serving(conn, gw, now,
-                                 owner_reseller_id)
-        label = word if len(rows) == 1 else "%s %d" % (word, index)
-        state = ("online" if online else "offline") if en else \
-            ("آنلاین" if online else "آفلاین")
-        items.append(
-            '<div class="status-row"><span class="dot %s"></span>'
-            '<span>%s</span><strong>%s</strong></div>'
-            % ("on" if online else "off", esc(label), esc(state)))
-    if not items:
-        items.append(
-            '<div class="status-row"><span class="dot off"></span>'
-            '<span>%s</span><strong>%s</strong></div>'
-            % (esc(word), "offline" if en else "آفلاین"))
+    # Aggregate only: one online/offline for the whole service.
+    # Per-server rows (and even the server count, via singular/
+    # plural or numbering) leak fleet size and which server is
+    # down; buyers only need "سرورها: آنلاین/آفلاین".
+    online = any(gateway_serving(conn, gw, now,
+                                  owner_reseller_id)
+                 for gw in rows)
+    word = "Servers" if en else "سرورها"
+    state = ("online" if online else "offline") if en else \
+        ("آنلاین" if online else "آفلاین")
+    items = [
+        '<div class="status-row"><span class="dot %s"></span>'
+        '<span>%s</span><strong>%s</strong></div>'
+        % ("on" if online else "off", esc(word), esc(state))]
     title = "Server status" if en else "وضعیت سرورها"
     brand = ""
     if owner_reseller_id:
@@ -17150,8 +17431,11 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         conn.execute(
             "UPDATE gateways SET approval_status='approved',"
             "approved_at=?,rejected_at=NULL,credential_hash=?,"
+            "prev_credential_hash='',prev_expires_at=NULL,"
+            "provisional_expires_at=?,"
             "pending_credential_enc=? WHERE id=?",
             (now, node_secret_hash(final_credential),
+             now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
              encrypt_secret(app, final_credential), gateway_id))
         ensure_gateway_logical_node(conn, gateway, now)
         bump_gateway_config(conn, gateway_id, now)
@@ -17170,9 +17454,13 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                 "این سرور نود در انتظار تأیید نیست.")
         conn.execute(
             "UPDATE gateways SET approval_status='rejected',"
-            "rejected_at=?,pending_credential_enc='',"
-            "provisional_credential_enc='' WHERE id=?",
-            (now, gateway_id))
+            "rejected_at=?,credential_hash='',"
+            "prev_credential_hash='',prev_expires_at=NULL,"
+            "pending_credential_enc='',"
+            "provisional_credential_enc='',"
+            "provisional_expires_at=? WHERE id=?",
+            (now, now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
+             gateway_id))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "rejected",
                        "instance=%s ip=%s domain=%s" % (
@@ -17198,13 +17486,25 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                 req, "Only an approved gateway credential can be "
                 "rotated." if en else
                 "فقط کلید اتصالٔ سرور نود تأییدشده قابل چرخش است.")
+        if gateway["pending_credential_enc"]:
+            # A rotation/approval delivery is already in
+            # flight: rotating again would replace
+            # prev_credential_hash and strand the node on a
+            # credential the panel no longer accepts.
+            return _nodes_error(
+                req, "The previous credential rotation has not "
+                "been delivered to the node yet; wait for the "
+                "node to connect first." if en else
+                "چرخش قبلی کلید هنوز به نود تحویل نشده است؛ "
+                "اول صبر کنید نود وصل شود.")
         new_credential = new_gateway_credential()
         conn.execute(
             "UPDATE gateways SET prev_credential_hash="
-            "credential_hash,credential_hash=?,"
+            "credential_hash,prev_expires_at=?,credential_hash=?,"
             "pending_credential_enc=?,credential_rotated_at=? "
             "WHERE id=?",
-            (node_secret_hash(new_credential),
+            (now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
+             node_secret_hash(new_credential),
              encrypt_secret(app, new_credential), now, gateway_id))
         log_node_event(conn, gateway_id, "credential_rotation_started",
                        "", req.ip, now)
@@ -17260,9 +17560,10 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
     if action == "revoke-credential":
         conn.execute(
             "UPDATE gateways SET credential_hash='',"
-            "prev_credential_hash='',"
+            "prev_credential_hash='',prev_expires_at=NULL,"
             "provisional_credential_hash='',"
-            "provisional_credential_enc='',pending_credential_enc='',"
+            "provisional_credential_enc='',"
+            "provisional_expires_at=NULL,pending_credential_enc='',"
             "approval_status='awaiting_join' WHERE id=?",
             (gateway_id,))
         bump_gateway_config(conn, gateway_id, now)
@@ -18255,6 +18556,20 @@ def _set_wallet_suspended(conn, wallet, suspended, now):
     return True
 
 
+def _wallet_write_lock(conn):
+    """Take the SQLite write lock BEFORE reading a wallet.
+
+    The old flow read balance/last_billed_at, computed, then
+    wrote an absolute balance: a charge landing between the
+    read and the write (another Passenger worker) was silently
+    overwritten -- a lost top-up. BEGIN IMMEDIATE serialises
+    bill/credit/debit; when the caller already holds a
+    transaction the relative UPDATEs below still cannot
+    clobber a concurrent balance change. Caller commits."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def settle_reseller_billing(conn, reseller_id, now):
     """Bill up to ``now`` before a state change (user/reseller
     enable, disable, expiry edit or renewal) so the period before
@@ -18274,6 +18589,21 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
     inactive period is skipped, never back-billed after a renewal
     or re-enable. Caller commits. Returns the wallet row (or None)."""
     now = int(now if now is not None else time.time())
+    # Fast path without the write lock when nothing can be
+    # charged (read-only pages call this on every render):
+    # legacy, trial still running, or already billed up to now
+    # with a positive balance. Anything else takes the lock
+    # and re-reads under it.
+    peek = get_reseller_wallet(conn, reseller_id)
+    if peek is not None and (
+            peek["billing_mode"] == "legacy"
+            or (peek["billing_mode"] == "trial"
+                and peek["trial_ends_at"]
+                and now < int(peek["trial_ends_at"]))
+            or (now <= int(peek["last_billed_at"] or now)
+                and int(peek["balance_micro"] or 0) > 0)):
+        return peek
+    _wallet_write_lock(conn)
     wallet = ensure_reseller_wallet(conn, reseller_id, now=now)
     if wallet is None or wallet["billing_mode"] == "legacy":
         return wallet
@@ -18285,8 +18615,9 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
         if now > int(wallet["last_billed_at"] or 0):
             conn.execute(
                 "UPDATE reseller_wallets SET last_billed_at=?,"
-                "updated_at=? WHERE reseller_id=?",
-                (now, now, reseller_id))
+                "updated_at=? WHERE reseller_id=? "
+                "AND last_billed_at<?",
+                (now, now, reseller_id, now))
         if wallet["billing_mode"] == "payg" and \
                 int(wallet["balance_micro"] or 0) <= 0:
             _set_wallet_suspended(conn, wallet, True, now)
@@ -18320,8 +18651,9 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
         # Suspended: accrual pauses, no debt piles up.
         conn.execute(
             "UPDATE reseller_wallets SET last_billed_at=?,"
-            "updated_at=? WHERE reseller_id=?",
-            (now, now, reseller_id))
+            "updated_at=? WHERE reseller_id=? "
+            "AND last_billed_at<?",
+            (now, now, reseller_id, now))
         _set_wallet_suspended(conn, wallet, True, now)
         return get_reseller_wallet(conn, reseller_id)
     if prices is None:
@@ -18411,12 +18743,23 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
     charge = min(balance, total_micro)
     if charge < total_micro:
         remainder = 0  # suspended: the shortfall is not debt
-    new_balance = balance - charge
-    conn.execute(
-        "UPDATE reseller_wallets SET balance_micro=?,"
+    # Relative debit guarded by the billing clock: a top-up
+    # that landed after our read is preserved (balance-charge,
+    # never an absolute overwrite), and a billing run that
+    # already advanced last_billed_at past our start makes
+    # this a no-op instead of a double charge.
+    cursor = conn.execute(
+        "UPDATE reseller_wallets "
+        "SET balance_micro=balance_micro-?,"
         "billing_remainder=?,last_billed_at=?,updated_at=? "
-        "WHERE reseller_id=?",
-        (new_balance, remainder, now, now, reseller_id))
+        "WHERE reseller_id=? AND last_billed_at<=? "
+        "AND balance_micro>=?",
+        (charge, remainder, now, now, reseller_id, start,
+         charge))
+    if cursor.rowcount == 0:
+        return get_reseller_wallet(conn, reseller_id)
+    new_balance = int(get_reseller_wallet(
+        conn, reseller_id)["balance_micro"] or 0)
     if charge:
         _wallet_tx(
             conn, reseller_id, -charge, new_balance, "usage", now,
@@ -18488,6 +18831,7 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
     if not _valid_wallet_amount(amount_toman):
         raise ValueError("amount_toman is out of range")
     amount = amount_toman * MICRO
+    _wallet_write_lock(conn)
     wallet = ensure_reseller_wallet(conn, reseller_id, now=now)
     # Settle usage first so a charge after suspension is not eaten
     # by the suspended period, then credit.
@@ -18510,11 +18854,23 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
     # back with it instead of double-crediting.
     conn.execute("SAVEPOINT rmd_wallet_credit")
     try:
-        conn.execute(
-            "UPDATE reseller_wallets SET balance_micro=?,"
-            "billing_mode=?,last_billed_at=?,updated_at=? "
-            "WHERE reseller_id=?",
-            (balance, mode, now, now, reseller_id))
+        # Relative credit with the cap in the WHERE clause: a
+        # concurrent billing debit/top-up is never overwritten
+        # by a stale absolute balance.
+        cursor = conn.execute(
+            "UPDATE reseller_wallets "
+            "SET balance_micro=balance_micro+?,"
+            "billing_mode=?,"
+            "last_billed_at=MAX(last_billed_at,?),updated_at=? "
+            "WHERE reseller_id=? AND balance_micro+?<=?",
+            (amount, mode, now, now, reseller_id, amount,
+             MAX_WALLET_AMOUNT_TOMAN * MICRO))
+        if cursor.rowcount == 0:
+            conn.execute("ROLLBACK TO rmd_wallet_credit")
+            conn.execute("RELEASE rmd_wallet_credit")
+            raise ValueError("wallet balance would exceed the cap")
+        balance = int(get_reseller_wallet(
+            conn, reseller_id)["balance_micro"] or 0)
         _wallet_tx(conn, reseller_id, amount, balance, kind, now,
                    order_id=order_id, detail=detail)
     except sqlite3.IntegrityError:
@@ -18549,6 +18905,7 @@ def debit_reseller_wallet(conn, reseller_id, amount_toman,
     if not _valid_wallet_amount(amount_toman):
         raise ValueError("amount_toman is out of range")
     amount = amount_toman * MICRO
+    _wallet_write_lock(conn)
     wallet = bill_reseller_wallet(conn, reseller_id, now)
     if order_id:
         seen = conn.execute(
@@ -18562,10 +18919,19 @@ def debit_reseller_wallet(conn, reseller_id, amount_toman,
         raise ValueError("موجودی کیف پول پنل برای کسر کافی نیست.")
     conn.execute("SAVEPOINT rmd_wallet_debit")
     try:
-        conn.execute(
-            "UPDATE reseller_wallets SET balance_micro=?,"
-            "updated_at=? WHERE reseller_id=?",
-            (balance, now, reseller_id))
+        cursor = conn.execute(
+            "UPDATE reseller_wallets "
+            "SET balance_micro=balance_micro-?,"
+            "updated_at=? WHERE reseller_id=? "
+            "AND balance_micro>=?",
+            (amount, now, reseller_id, amount))
+        if cursor.rowcount == 0:
+            conn.execute("ROLLBACK TO rmd_wallet_debit")
+            conn.execute("RELEASE rmd_wallet_debit")
+            raise ValueError(
+                "موجودی کیف پول پنل برای کسر کافی نیست.")
+        balance = int(get_reseller_wallet(
+            conn, reseller_id)["balance_micro"] or 0)
         _wallet_tx(conn, reseller_id, -amount, balance, kind, now,
                    order_id=order_id, detail=detail)
     except sqlite3.IntegrityError:
@@ -20186,7 +20552,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<label class="scrim" for="nav-toggle" aria-hidden="true"></label>'
         '<aside class="sidebar">'
         '<a class="side-brand" href="/reseller">%s'
-        '<span><span class="name">%s</span><br>'
+        '<span><span class="name" title="%s">%s</span><br>'
         '<span class="sub">%s</span></span>'
         '<span class="chev">⌄</span></a>'
         '<nav class="side-nav">%s</nav>'
@@ -20210,7 +20576,8 @@ def reseller_page(req, reseller, title, body, csrf=""):
            ('<link rel="icon" href="%s">' % esc(reseller_logo))
            if reseller_logo else "",
            neon, CSS, logo_img,
-           esc(brand), "Reseller panel" if en else "پنل نمایندگی",
+           esc(brand), esc(brand),
+           "Reseller panel" if en else "پنل نمایندگی",
            links, logo_img,
            "Version" if en else "نسخه", esc(PANEL_VERSION),
            esc(fa_digits(PANEL_VERSION, lang)), lang_switch,
@@ -20713,10 +21080,13 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         cur = conn.execute(
             "UPDATE gateways SET approval_status='approved',"
             "approved_at=?,rejected_at=NULL,credential_hash=?,"
+            "prev_credential_hash='',prev_expires_at=NULL,"
+            "provisional_expires_at=?,"
             "pending_credential_enc=? WHERE id=? "
             "AND owner_reseller_id=? "
             "AND approval_status='pending_approval'",
             (now, node_secret_hash(final_credential),
+             now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
              encrypt_secret(app, final_credential), gateway_id,
              reseller["id"]))
         if cur.rowcount == 0:
@@ -20739,11 +21109,15 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
                 "این سرور در انتظار تأیید نیست.")
         cur = conn.execute(
             "UPDATE gateways SET approval_status='rejected',"
-            "rejected_at=?,pending_credential_enc='',"
-            "provisional_credential_enc='' WHERE id=? "
+            "rejected_at=?,credential_hash='',"
+            "prev_credential_hash='',prev_expires_at=NULL,"
+            "pending_credential_enc='',"
+            "provisional_credential_enc='',"
+            "provisional_expires_at=? WHERE id=? "
             "AND owner_reseller_id=? "
             "AND approval_status='pending_approval'",
-            (now, gateway_id, reseller["id"]))
+            (now, now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
+             gateway_id, reseller["id"]))
         if cur.rowcount == 0:
             return _lost()
         bump_gateway_config(conn, gateway_id, now)
@@ -20781,8 +21155,10 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
     if action == "revoke-credential":
         cur = conn.execute(
             "UPDATE gateways SET credential_hash='',"
-            "prev_credential_hash='',provisional_credential_hash='',"
-            "provisional_credential_enc='',pending_credential_enc='',"
+            "prev_credential_hash='',prev_expires_at=NULL,"
+            "provisional_credential_hash='',"
+            "provisional_credential_enc='',"
+            "provisional_expires_at=NULL,pending_credential_enc='',"
             "approval_status='awaiting_join',updated_at=? WHERE id=? "
             "AND owner_reseller_id=?",
             (now, gateway_id, reseller["id"]))
@@ -22347,6 +22723,8 @@ border-bottom:1px solid __ACCENT__22}
 color:__ACCENT__;border-radius:10px;padding:6px 14px;cursor:pointer;
 font:inherit;font-size:13px}
 .copy:active{transform:scale(.96)}
+a:focus-visible,button:focus-visible,summary:focus-visible{
+outline:3px solid __ACCENT__;outline-offset:2px}
 details{padding:10px 0;border-bottom:1px solid __ACCENT__22}
 summary{cursor:pointer;font-weight:700}
 details p,details li{color:__MUTED__;margin:6px 0}
@@ -22401,6 +22779,12 @@ font-weight:700}
 #tab-dns:checked~.tabs label[for=tab-dns],
 #tab-guide:checked~.tabs label[for=tab-guide]{
 background:__ACCENT__;color:#fff}
+/* The radios are invisible; keyboard focus must still show
+   on the matching tab label. */
+#tab-status:focus-visible~.tabs label[for=tab-status],
+#tab-dns:focus-visible~.tabs label[for=tab-dns],
+#tab-guide:focus-visible~.tabs label[for=tab-guide]{
+outline:3px solid __ACCENT__;outline-offset:2px}
 .layout{display:block}
 .side{display:none}
 .bottom-nav{display:none}
@@ -22685,6 +23069,19 @@ def _sub_device_guide_html(en, primary="", secondary=""):
 def _sub_guide_html(en, primary="", secondary=""):
     """Simple step-by-step setup guide for buyers. No ports, no
     technical terms: register IP, copy DNS, enter it, restart, test."""
+    if not (primary or "").strip() or primary.strip() == "—":
+        # No DNS to enter: a guide telling the buyer to copy
+        # the address "above" (a placeholder) only misleads.
+        return ('<div class="card" id="guide"><h2>%s</h2>'
+                '<p class="muted">%s</p></div>'
+                % ("Setup guide, step by step" if en else
+                   "راهنمای تنظیم، قدم‌به‌قدم",
+                   "DNS is not set for this subscription yet; "
+                   "message support and do not change your "
+                   "device DNS." if en else
+                   "DNS این اشتراک هنوز تنظیم نشده است؛ به "
+                   "پشتیبانی پیام بدهید و فعلاً DNS دستگاه را "
+                   "عوض نکنید."))
     icons = {
         "ip": '<path d="M12 21s-7-5.5-7-11a7 7 0 1 1 14 0c0 5.5-7 11-7 11z"/><circle cx="12" cy="10" r="2.6"/>',
         "copy": '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
@@ -22794,14 +23191,21 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         if user["node_id"] else None
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
     primary, secondary = gateway_dns_pair(gateway)
-    primary = primary or "—"
+    # Only real DNS values get a row + copy button: copying a
+    # placeholder ("—" / "") and showing ✓ misleads the buyer.
     dns_rows = "".join(
         '<div class="dns-row"><span>%s</span><code dir="ltr">%s</code>'
         '<button class="copy" type="button" data-copy="%s">%s</button>'
         '</div>' % (label, esc(item), esc(item),
                     "Copy" if en else "کپی")
         for label, item in (("Primary", primary),
-                            ("Secondary", secondary)))
+                            ("Secondary", secondary))
+        if item and item != "—") or (
+        '<p class="muted">%s</p>' % (
+            "DNS is not set for this subscription yet; "
+            "message support." if en else
+            "DNS این اشتراک هنوز تنظیم نشده است؛ به پشتیبانی "
+            "پیام بدهید."))
     logo = ""
     # Reseller pages show only the reseller's own logo; the master
     # logo is a fallback for master users only.
@@ -22967,6 +23371,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         'b.addEventListener("click",function(){'
         'var t=b.getAttribute("data-copy");'
         'var label=b.textContent;'
+        'if(!t||t==="—"){b.textContent="✗";'
+        'setTimeout(function(){b.textContent=label;},1400);return;}'
         'function fb(){var prev=document.activeElement;'
         'var st=null,en=null;'
         'try{st=prev.selectionStart;en=prev.selectionEnd;}catch(e){}'
@@ -24698,7 +25104,11 @@ def parse_node_fields(req):
             ("arch", ("arch",)),
             ("reported_status",
              ("reported_status", "status", "state")),
-            ("identity_public_key", ("identity_public_key",)),
+            # The Go agent reports public_key (hex); the old
+            # host-only identity_public_key name never matched
+            # it, so identity proof was dead on arrival.
+            ("identity_public_key",
+             ("public_key", "identity_public_key")),
             ("identity_signature", ("identity_signature",)),
             ("identity_ts", ("identity_ts",)),
             ("config_hash",
@@ -25148,12 +25558,18 @@ def _b64url_decode(value):
 
 
 def _ed25519_verify(public_key, signature, message):
-    """Pure-Python Ed25519 verification (RFC 8032)."""
+    """Pure-Python Ed25519 verification (RFC 8032).
+
+    Extended twisted-Edwards coordinates: the affine version
+    paid a modular inverse per point addition (~0.3s), which
+    matters now that every heartbeat signature is verified."""
     if len(public_key) != 32 or len(signature) != 64:
         return False
     q = 2 ** 255 - 19
     ell = 2 ** 252 + 27742317777372353535851937790883648493
     d = (-121665 * pow(121666, q - 2, q)) % q
+    d2 = (2 * d) % q
+    sqrt_m1 = pow(2, (q - 1) // 4, q)
 
     def decode_point(data):
         y = int.from_bytes(data, "little") & ((1 << 255) - 1)
@@ -25164,22 +25580,33 @@ def _ed25519_verify(public_key, signature, message):
         v = (d * y * y + 1) % q
         x = pow(u * pow(v, q - 2, q) % q, (q + 3) // 8, q)
         if (v * x * x - u) % q:
-            x = x * pow(2, (q - 1) // 4, q) % q
+            x = x * sqrt_m1 % q
         if (v * x * x - u) % q:
+            return None
+        if x == 0 and sign:
             return None
         if x & 1 != sign:
             x = q - x
-        return x, y
+        # Identity / small-order points never authenticate.
+        if x == 0 and y == 1:
+            return None
+        return (x, y, 1, x * y % q)
 
     def add(p1, p2):
-        x1, y1 = p1
-        x2, y2 = p2
-        t = d * x1 * x2 * y1 * y2 % q
-        return ((x1 * y2 + x2 * y1) * pow(1 + t, q - 2, q) % q,
-                (y1 * y2 + x1 * x2) * pow(1 - t, q - 2, q) % q)
+        x1, y1, z1, t1 = p1
+        x2, y2, z2, t2 = p2
+        a = (y1 - x1) * (y2 - x2) % q
+        b = (y1 + x1) * (y2 + x2) % q
+        c = d2 * t1 * t2 % q
+        dd = 2 * z1 * z2 % q
+        e = (b - a) % q
+        f = (dd - c) % q
+        g = (dd + c) % q
+        h = (b + a) % q
+        return (e * f % q, g * h % q, f * g % q, e * h % q)
 
     def mul(point, scalar):
-        result = (0, 1)
+        result = (0, 1, 1, 0)
         addend = point
         while scalar:
             if scalar & 1:
@@ -25195,41 +25622,73 @@ def _ed25519_verify(public_key, signature, message):
         return False
     base_y = 4 * pow(5, q - 2, q) % q
     base = decode_point(base_y.to_bytes(32, "little"))
-    # Base point x is even in the canonical encoding used here;
-    # decode_point with sign 0 gives that point.
     digest = hashlib.sha512(
         signature[:32] + public_key + message).digest()
     k = int.from_bytes(digest, "little") % ell
-    return mul(base, scalar_s) == add(point_r, mul(point_a, k))
+    left = mul(base, scalar_s)
+    right = add(point_r, mul(point_a, k))
+    return (left[0] * right[2] - right[0] * left[2]) % q == 0 \
+        and (left[1] * right[2] - right[1] * left[2]) % q == 0
 
 
-def _join_identity_proven(app, row, fields):
-    """True when the retry proves possession of the identity
-    key bound at first join (fresh signed timestamp)."""
-    stored = ""
+def _normalize_node_public_key(value):
+    """Node identity key as lower-case hex, or '' when invalid.
+
+    The Go agent reports hex (public_key + X-Node-Public-Key
+    header); legacy host rows stored base64url in the join-code
+    table, so accept that shape too and normalise to hex."""
+    text = str(value or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", text):
+        return text
     try:
-        stored = row["identity_public_key"] or ""
-    except (KeyError, IndexError):
-        stored = ""
-    if not stored:
-        return False
-    try:
-        ts = int(fields.get("identity_ts") or 0)
-    except (TypeError, ValueError):
-        return False
-    if abs(app.now() - ts) > 300:
-        return False
-    message = ("rmd-join-retry:%s:%s:%s:%d" % (
-        row["gateway_id"], fields["instance_id"],
-        row["code_hash"], ts)).encode("utf-8")
-    try:
-        return _ed25519_verify(
-            _b64url_decode(stored),
-            _b64url_decode(fields.get("identity_signature")),
-            message)
+        raw = _b64url_decode(str(value or "").strip())
     except Exception:
-        return False
+        return ""
+    return raw.hex() if len(raw) == 32 else ""
 
+
+def _verify_node_signature(app, req, expected_key_hex=""):
+    """Verify the agent's Ed25519 header signature.
+
+    Same contract as the server panel: the agent signs
+    "<ts>.<path>.<hex(sha256(body))>" and sends
+    X-Node-Public-Key / X-Node-Timestamp / X-Node-Signature
+    on every join and heartbeat, with a 5-minute freshness
+    window. ``expected_key_hex`` pins the key registered at
+    join (a different header key is refused); without it the
+    header key is verified and returned for pinning. Returns
+    the signed key hex, or '' when invalid/missing."""
+    headers = getattr(req, "headers", None) or {}
+    key_hex = _normalize_node_public_key(
+        headers.get("x-node-public-key", ""))
+    expected = _normalize_node_public_key(expected_key_hex)
+    if expected:
+        if key_hex and key_hex != expected:
+            return ""
+        key_hex = expected
+    if not key_hex:
+        return ""
+    try:
+        ts = int(str(headers.get(
+            "x-node-timestamp", "")).strip())
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0 or abs(app.now() - ts) > 300:
+        return ""
+    sig_hex = str(headers.get(
+        "x-node-signature", "")).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{128}", sig_hex):
+        return ""
+    body = getattr(req, "raw_body", b"") or b""
+    message = "%d.%s.%s" % (
+        ts, req.path, hashlib.sha256(body).hexdigest())
+    try:
+        ok = _ed25519_verify(
+            bytes.fromhex(key_hex), bytes.fromhex(sig_hex),
+            message.encode("utf-8"))
+    except Exception:
+        return ""
+    return key_hex if ok else ""
 
 def handle_api_node_join(app, req, conn):
     fields = parse_node_fields(req)
@@ -25242,6 +25701,18 @@ def handle_api_node_join(app, req, conn):
         return binding_error
     if _node_rate_limited(app, req, conn, "node_join"):
         return api_error(req, 429, "rate_limited", app=app)
+    # The join must be signed by the identity key it registers
+    # (public_key in the body, signature in the headers, like
+    # the server panel): otherwise anyone holding a leaked
+    # join code could pin their key -- or none -- and the
+    # approved fingerprint would be fiction.
+    signed_key = _verify_node_signature(app, req)
+    if not signed_key or signed_key != _normalize_node_public_key(
+            fields.get("identity_public_key")):
+        app.record_attempt(conn, "node_join", req.ip, False)
+        conn.commit()
+        return api_error(req, 403, "invalid_node_signature",
+                         app=app)
     now = app.now()
     row = conn.execute(
         "SELECT c.*, g.enabled AS gateway_enabled FROM gateway_join_codes c "
@@ -25265,24 +25736,36 @@ def handle_api_node_join(app, req, conn):
             delivered = bool(row["credential_delivered_at"])
         except (KeyError, IndexError):
             delivered = False
+        # Pinned key: gateway row (current), falling back to
+        # the join-code row for gateways joined before pinning
+        # moved onto the gateway. No stored key = no proof =
+        # no credential, ever, from a bare code+instance replay.
         stored_key = ""
-        try:
-            stored_key = row["identity_public_key"] or ""
-        except (KeyError, IndexError):
-            stored_key = ""
+        if gateway is not None and \
+                "identity_public_key" in gateway.keys():
+            stored_key = _normalize_node_public_key(
+                gateway["identity_public_key"])
+        if not stored_key:
+            try:
+                stored_key = _normalize_node_public_key(
+                    row["identity_public_key"])
+            except (KeyError, IndexError):
+                stored_key = ""
         if gateway is not None and not delivered \
                 and gateway["instance_id"] == fields["instance_id"]:
             approval = gateway["approval_status"] or "awaiting_join"
             credential = None
             status = None
-            proven = _join_identity_proven(app, row, fields)
-            if approval == "pending_approval" \
-                    and (proven or not stored_key):
+            proven = bool(stored_key) and \
+                signed_key == stored_key
+            if approval == "pending_approval" and proven and \
+                    gateway["provisional_credential_enc"]:
                 credential = decrypt_secret(
                     app, gateway["provisional_credential_enc"])
                 status = "pending_approval"
             elif approval == "approved" and proven \
-                    and gateway["pending_credential_enc"]:
+                    and gateway["pending_credential_enc"] \
+                    and gateway["provisional_credential_enc"]:
                 credential = decrypt_secret(
                     app, gateway["pending_credential_enc"])
                 status = "approved"
@@ -25335,13 +25818,7 @@ def handle_api_node_join(app, req, conn):
         return api_error(req, 403, "gateway_disabled", app=app,
                          extra={"gateway_id": row["gateway_id"],
                                 "enabled": False})
-    identity_key = fields.get("identity_public_key") or ""
-    if identity_key:
-        try:
-            if len(_b64url_decode(identity_key)) != 32:
-                raise ValueError("bad key length")
-        except Exception:
-            return api_error(req, 400, "bad_request", app=app)
+    identity_key = signed_key
     cursor = conn.execute(
         "UPDATE gateway_join_codes SET used_at=?,"
         "identity_public_key=? WHERE id=? "
@@ -25356,13 +25833,17 @@ def handle_api_node_join(app, req, conn):
     provisional = new_gateway_credential()
     conn.execute(
         "UPDATE gateways SET provisional_credential_hash=?,"
-        "provisional_credential_enc=?,"
-        "pending_credential_enc='',approval_status='pending_approval',"
+        "provisional_credential_enc=?,provisional_expires_at=?,"
+        "pending_credential_enc='',prev_credential_hash='',"
+        "prev_expires_at=NULL,identity_public_key=?,"
+        "approval_status='pending_approval',"
         "join_requested_at=?,approved_at=NULL,rejected_at=NULL,"
         "instance_id=?,joined_at=COALESCE(joined_at,?),"
         "config_version=config_version+1,updated_at=? WHERE id=?",
         (node_secret_hash(provisional),
-         encrypt_secret(app, provisional), now, fields["instance_id"],
+         encrypt_secret(app, provisional),
+         now + NODE_STALE_CREDENTIAL_TTL_SECONDS, identity_key,
+         now, fields["instance_id"],
          now, now, row["gateway_id"]))
     gateway = get_gateway(conn, row["gateway_id"])
     _record_gateway_report(conn, gateway, fields, now)
@@ -25436,11 +25917,59 @@ def handle_api_node_heartbeat(app, req, conn):
         app.record_attempt(conn, "node_heartbeat", req.ip, False)
         conn.commit()
         return api_error(req, 401, "invalid_gateway_credential", app=app)
+    now = app.now()
+    # Stale provisional/previous credentials expire: after the
+    # bound they authenticate nobody and are cleared (the
+    # undelivered final credential dies with the previous
+    # one; the admin rotates again to recover).
+    _expires = None
+    if credential_kind == "provisional" and \
+            "provisional_expires_at" in gateway.keys():
+        _expires = gateway["provisional_expires_at"]
+    elif credential_kind == "previous" and \
+            "prev_expires_at" in gateway.keys():
+        _expires = gateway["prev_expires_at"]
+    if _expires and now > int(_expires):
+        if credential_kind == "provisional":
+            conn.execute(
+                "UPDATE gateways SET "
+                "provisional_credential_hash='',"
+                "provisional_credential_enc='',"
+                "provisional_expires_at=NULL WHERE id=?",
+                (gateway["id"],))
+        else:
+            conn.execute(
+                "UPDATE gateways SET prev_credential_hash='',"
+                "prev_expires_at=NULL,pending_credential_enc='' "
+                "WHERE id=?", (gateway["id"],))
+        app.record_attempt(conn, "node_heartbeat", req.ip, False)
+        conn.commit()
+        return api_error(req, 401, "invalid_gateway_credential",
+                         app=app)
     # Credential proven: a deferred large heartbeat body may
     # only be read now.
     req.load_body()
     if getattr(req, "body_too_large", False):
         return api_error(req, 413, "payload_too_large", app=app)
+    # Bearer alone is not enough: the heartbeat must carry a
+    # valid Ed25519 header signature from the key pinned at
+    # join (same contract as the server panel). Gateways
+    # joined before pinning present a valid signature with
+    # their reported key, which then pins.
+    pinned_key = _normalize_node_public_key(
+        gateway["identity_public_key"]
+        if "identity_public_key" in gateway.keys() else "")
+    signed_key = _verify_node_signature(app, req, pinned_key)
+    if not signed_key:
+        app.record_attempt(conn, "node_heartbeat", req.ip, False)
+        conn.commit()
+        return api_error(req, 403, "invalid_node_signature",
+                         app=app)
+    if not pinned_key:
+        conn.execute(
+            "UPDATE gateways SET identity_public_key=? "
+            "WHERE id=? AND identity_public_key=''",
+            (signed_key, gateway["id"]))
     fields = parse_node_fields(req)
     if fields is None:
         return api_error(req, 400, "bad_request", app=app)
@@ -25451,17 +25980,49 @@ def handle_api_node_heartbeat(app, req, conn):
     if fields["gateway_id"] and fields["gateway_id"] != gateway["id"]:
         return api_error(req, 403, "gateway_mismatch", app=app,
                          extra={"gateway_id": gateway["id"]})
-    if fields["instance_id"] and gateway["instance_id"] \
-            and fields["instance_id"] != gateway["instance_id"]:
+    # instance_id is mandatory and must be the joined
+    # instance: a copied credential on a second machine must
+    # not heartbeat as this node by omitting the field.
+    if not fields["instance_id"] or (
+            gateway["instance_id"]
+            and fields["instance_id"] != gateway["instance_id"]):
         return api_error(req, 403, "instance_mismatch", app=app,
                          extra={"gateway_id": gateway["id"]})
-    now = app.now()
+    if not gateway["instance_id"]:
+        conn.execute(
+            "UPDATE gateways SET instance_id=? WHERE id=? "
+            "AND instance_id=''",
+            (fields["instance_id"], gateway["id"]))
     approval = gateway["approval_status"] or "awaiting_join"
     _record_gateway_report(conn, gateway, fields, now)
+    if credential_kind == "provisional" and \
+            gateway["provisional_credential_enc"]:
+        # The provisional credential has been collected and
+        # used: drop its encrypted copy so the one-time join
+        # code can never re-deliver it. The hash stays --
+        # heartbeat auth is unaffected.
+        conn.execute(
+            "UPDATE gateways SET provisional_credential_enc='' "
+            "WHERE id=? AND provisional_credential_hash=?",
+            (gateway["id"], digest))
     if approval != "approved":
         # Pending/rejected/awaiting: heartbeat is recorded so the
         # master sees the reported instance, but no user/plan/routing
         # config is delivered and the service stays inactive.
+        if approval == "rejected":
+            # One-shot decision delivery: the provisional
+            # credential carried the rejection to the node and
+            # dies with this response; leaving any credential
+            # hash alive let a rejected node keep
+            # authenticating indefinitely.
+            conn.execute(
+                "UPDATE gateways SET credential_hash='',"
+                "prev_credential_hash='',prev_expires_at=NULL,"
+                "provisional_credential_hash='',"
+                "provisional_credential_enc='',"
+                "provisional_expires_at=NULL,"
+                "pending_credential_enc='' WHERE id=?",
+                (gateway["id"],))
         app.clear_attempts(conn, [("node_heartbeat", req.ip, "")])
         conn.commit()
         gateway = get_gateway(conn, gateway["id"])
@@ -25489,6 +26050,24 @@ def handle_api_node_heartbeat(app, req, conn):
             "server_time": now,
         })
     delivered_credential = None
+    # Re-read: a rotation/revoke that landed after the auth
+    # lookup must not hand its pending secret to the holder
+    # of an older credential, and a rotated final credential
+    # must not trigger cleanup of the new pending copy.
+    fresh_gateway = get_gateway(conn, gateway["id"])
+    if fresh_gateway is not None:
+        gateway = fresh_gateway
+    still_valid = (
+        (credential_kind == "final"
+         and gateway["credential_hash"] == digest)
+        or (credential_kind == "previous"
+            and gateway["prev_credential_hash"] == digest)
+        or (credential_kind == "provisional"
+            and gateway["provisional_credential_hash"] == digest))
+    if not still_valid:
+        conn.rollback()
+        return api_error(req, 401, "invalid_gateway_credential",
+                         app=app)
     if credential_kind == "previous":
         # Rotation in flight: the old credential may only fetch the
         # new one; it dies when the new one is first used.
@@ -25522,8 +26101,11 @@ def handle_api_node_heartbeat(app, req, conn):
         # credential + the encrypted delivery copy.
         conn.execute(
             "UPDATE gateways SET provisional_credential_hash='',"
-            "provisional_credential_enc='',prev_credential_hash='',"
-            "pending_credential_enc='' WHERE id=?", (gateway["id"],))
+            "provisional_credential_enc='',"
+            "provisional_expires_at=NULL,prev_credential_hash='',"
+            "prev_expires_at=NULL,"
+            "pending_credential_enc='' WHERE id=? "
+            "AND credential_hash=?", (gateway["id"], digest))
         conn.execute(
             "UPDATE gateway_join_codes SET "
             "credential_delivered_at=? WHERE gateway_id=? "
@@ -25596,6 +26178,10 @@ def handle_api_node_heartbeat(app, req, conn):
             conn.executemany(
                 "UPDATE node_users SET registered_ip=?,"
                 "updated_at=? WHERE id=?", ip_updates)
+            # Registered IPs are part of the config snapshot:
+            # bump the version so the hash cache cannot answer
+            # "unchanged" and strand the new IP list.
+            bump_gateway_config(conn, gateway["id"], now)
     # Stale-panel guard: if the agent applied a config version from
     # the future (panel restored from an older backup), move the
     # panel version past it or the agent would ignore every snapshot
@@ -27559,23 +28145,53 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
         gateway_id = node["gateway_id"] if node else ""
         action, sub = match.group(2), match.group(3)
         if action == "renew":
-            try:
-                days = int(data.get("days")
-                           or data.get("expires_days") or 30)
-                months = int(data.get("months") or 0)
-            except (TypeError, ValueError):
+            def _renew_int(value):
+                if isinstance(value, bool):
+                    return None
+                if isinstance(value, int):
+                    return value
+                if isinstance(value, str) and \
+                        re.fullmatch(r"-?[0-9]{1,9}",
+                                     value.strip()):
+                    return int(value.strip())
+                return None
+            raw_days = data.get("days") \
+                if data.get("days") is not None \
+                else data.get("expires_days")
+            raw_months = data.get("months")
+            days = _renew_int(raw_days)
+            months = _renew_int(raw_months)
+            if (raw_days is not None and days is None) or \
+                    (raw_months is not None and months is None):
                 return _rest_fail(req, 400, "bad_request",
                                   "days/months must be numbers")
-            if days < 0 or months < 0 or (not days and not months):
-                return _rest_fail(req, 400, "bad_request",
-                                  "days or months must be positive")
+            if days is None and months is None:
+                days, months = 30, 0
+            elif days is None:
+                days = 0
+            elif months is None:
+                months = 0
+            # Same duration ceiling as every other validity
+            # form (3650 days total): an unbounded renew could
+            # mint a century-long account in one call.
+            if days < 0 or months < 0 or \
+                    (not days and not months) or \
+                    months > 120 or days > 3650 or \
+                    months * 31 + days > 3650:
+                return _rest_fail(
+                    req, 400, "bad_request",
+                    "days/months must be positive and total at "
+                    "most 3650 days")
             settle_reseller_billing(conn, user["reseller_id"], now)
             expires = None
             if user["expires_at"]:
                 expires = add_duration(
                     max(now, int(user["expires_at"])), months, days)
+            # Renew extends expiry only: it must not lift an
+            # operator suspension (enabled=0) as a side effect.
+            # Re-enabling is the explicit toggle action.
             conn.execute(
-                "UPDATE node_users SET expires_at=?,enabled=1,"
+                "UPDATE node_users SET expires_at=?,"
                 "updated_at=? WHERE id=?", (expires, now, user["id"]))
             if gateway_id:
                 bump_gateway_config(conn, gateway_id, now)

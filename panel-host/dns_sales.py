@@ -1534,6 +1534,15 @@ def cleanup_orphan_reseller_scopes(conn, scope=None):
                 "DELETE FROM settings WHERE key=?",
                 ("dns_sales_daily_report_day:" + orphan,))
         cleaned.append(orphan)
+    if cleaned:
+        # Users/gateways changed ownership/enabled state above;
+        # bump every config version so heartbeat hash caches
+        # cannot answer "unchanged" for the old snapshot.
+        try:
+            master._bump_all_gateway_configs(
+                conn, int(time.time()))
+        except Exception:
+            pass
     return cleaned
 
 
@@ -6189,6 +6198,28 @@ class DnsSalesBot:
             ]
         auto = bool(user["auto_renew"]) if \
             "auto_renew" in user.keys() else False
+        _ar_price = auto_renew_price(conn, user)
+        _ar_cap = _auto_renew_cap(user)
+        if lang == "fa":
+            lines.append(
+                "تمدید خودکار: %s" % (
+                    ("روشن · حداکثر %s از کیف پول"
+                     % fmt_price(_ar_cap, lang))
+                    if auto and _ar_cap > 0 else
+                    "روشن" if auto else
+                    ("خاموش · مبلغ فعلی %s"
+                     % fmt_price(_ar_price, lang))
+                    if _ar_price else "خاموش"))
+        else:
+            lines.append(
+                "Auto-renew: %s" % (
+                    ("on · up to %s from wallet"
+                     % fmt_price(_ar_cap, lang))
+                    if auto and _ar_cap > 0 else
+                    "on" if auto else
+                    ("off · current price %s"
+                     % fmt_price(_ar_price, lang))
+                    if _ar_price else "off"))
         rows = []
         if ((settings.get("config") or {}).get("misc") or {}).get(
                 "get_link_button", True) and url:
@@ -10865,10 +10896,24 @@ class DnsSalesBot:
                     kb([btn(tr(lang, "menu"), "ds:menu")]),
                     message_id)
             else:
-                conn.execute(
-                    "UPDATE node_users SET auto_renew="
-                    "1-auto_renew,updated_at=? WHERE id=?",
-                    (self.app.now(), _u["id"]))
+                # Enabling records today's price as the
+                # buyer-confirmed ceiling; a later price rise
+                # stops auto-renew instead of charging more
+                # than agreed.
+                try:
+                    set_auto_renew(
+                        conn, _u,
+                        not bool(_u["auto_renew"])
+                        if "auto_renew" in _u.keys() else True,
+                        self.app.now())
+                except ProvisionError as exc:
+                    conn.rollback()
+                    self.present(token, chat_id, esc(
+                        buyer_error_text(exc, lang)),
+                        kb([btn(tr(lang, "back"),
+                                "ds:sub:" + _u["id"])]),
+                        message_id)
+                    return True
                 conn.commit()
                 self.show_sub_details(
                     conn, settings, token, chat_id, lang, user_id,
@@ -11850,18 +11895,17 @@ def import_bot_settings(app, conn, scope, payload):
              _backup_int(d.get("expires_at")) or None,
              1 if d.get("enabled", 1) else 0, app.now()))
         discount_count += 1
-    # Gift codes ride along in new backups (used_count kept, so
-    # a restore cannot resurrect spent codes); an old backup
-    # without them leaves current codes untouched. Redemptions
-    # of replaced codes are dropped with them.
+    # Gift codes ride along in new backups; an old backup
+    # without them leaves current codes untouched. Import
+    # MERGES instead of replace: deleting codes dropped
+    # their redemption history, so a spent code came back
+    # to life for the same buyer, and a backup max_uses=0
+    # minted an unlimited code. Existing codes keep their
+    # id/redemptions, used_count never goes backwards, and
+    # max_uses is at least 1. Codes absent from the backup
+    # are disabled, not deleted, so history survives.
     if isinstance(payload.get("gift_codes"), list):
-        conn.execute(
-            "DELETE FROM sales_gift_redemptions WHERE code_id IN "
-            "(SELECT id FROM sales_gift_codes WHERE owner=?)",
-            (scope,))
-        conn.execute(
-            "DELETE FROM sales_gift_codes WHERE owner=?",
-            (scope,))
+        seen_codes = set()
         for g in payload["gift_codes"]:
             if not isinstance(g, dict) or not g.get("code"):
                 continue
@@ -11869,17 +11913,48 @@ def import_bot_settings(app, conn, scope, payload):
                           str(g["code"])).upper()
             if not code or _backup_int(g.get("amount")) <= 0:
                 continue
-            conn.execute(
-                "INSERT OR IGNORE INTO sales_gift_codes(id,"
-                "owner,code,amount,max_uses,used_count,"
-                "expires_at,enabled,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (uuid.uuid4().hex, scope, code,
-                 _backup_int(g.get("amount")),
-                 _backup_int(g.get("max_uses")),
-                 _backup_int(g.get("used_count")),
-                 _backup_int(g.get("expires_at")) or None,
-                 1 if g.get("enabled", 1) else 0, app.now()))
+            seen_codes.add(code)
+            max_uses = max(1, _backup_int(g.get("max_uses")))
+            existing = conn.execute(
+                "SELECT * FROM sales_gift_codes WHERE owner=? "
+                "AND code=?", (scope, code)).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO sales_gift_codes(id,"
+                    "owner,code,amount,max_uses,used_count,"
+                    "expires_at,enabled,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, scope, code,
+                     _backup_int(g.get("amount")), max_uses,
+                     _backup_int(g.get("used_count")),
+                     _backup_int(g.get("expires_at")) or None,
+                     1 if g.get("enabled", 1) else 0,
+                     app.now()))
+            else:
+                redeemed = conn.execute(
+                    "SELECT COUNT(*) AS c FROM "
+                    "sales_gift_redemptions WHERE code_id=?",
+                    (existing["id"],)).fetchone()["c"]
+                used = max(
+                    int(existing["used_count"] or 0),
+                    _backup_int(g.get("used_count")),
+                    int(redeemed or 0))
+                conn.execute(
+                    "UPDATE sales_gift_codes SET amount=?,"
+                    "max_uses=?,used_count=?,expires_at=?,"
+                    "enabled=? WHERE id=?",
+                    (_backup_int(g.get("amount")), max_uses,
+                     used,
+                     _backup_int(g.get("expires_at")) or None,
+                     1 if g.get("enabled", 1) else 0,
+                     existing["id"]))
+        for row in conn.execute(
+                "SELECT id,code FROM sales_gift_codes "
+                "WHERE owner=?", (scope,)).fetchall():
+            if row["code"] not in seen_codes:
+                conn.execute(
+                    "UPDATE sales_gift_codes SET enabled=0 "
+                    "WHERE id=?", (row["id"],))
     conn.execute("DELETE FROM sales_bot_admins WHERE scope=?",
                  (scope,))
     for admin_id in payload.get("admins") or []:
@@ -12204,10 +12279,12 @@ def redeem_gift_code(conn, owner, code, telegram_user_id, now=None):
         "SELECT * FROM sales_gift_codes WHERE owner=? AND code=? "
         "AND enabled=1", (owner, (code or "").strip().upper())
     ).fetchone()
+    # A legacy/imported max_uses=0 is one use, never
+    # unlimited.
     if row is None or (row["expires_at"] and
                        int(row["expires_at"]) < now) or \
-            (row["max_uses"] and
-             int(row["used_count"]) >= int(row["max_uses"])):
+            int(row["used_count"]) >= max(
+                1, int(row["max_uses"] or 0)):
         record_code_failure(conn, owner, telegram_user_id,
                             "gift", now=now)
         raise ProvisionError("کد هدیه معتبر نیست.")
@@ -12224,7 +12301,7 @@ def redeem_gift_code(conn, owner, code, telegram_user_id, now=None):
         "UPDATE sales_gift_codes SET used_count=used_count+1 "
         "WHERE id=? AND enabled=1 "
         "AND (expires_at IS NULL OR expires_at>=?) "
-        "AND (max_uses=0 OR used_count<max_uses)",
+        "AND used_count<MAX(1,max_uses)",
         (row["id"], now))
     if claim.rowcount == 0:
         raise ProvisionError("کد هدیه معتبر نیست.")
@@ -12257,6 +12334,65 @@ def redeem_gift_code(conn, owner, code, telegram_user_id, now=None):
         _release()
         raise
     return int(row["amount"])
+
+
+def auto_renew_price(conn, user):
+    """Price auto-renew would charge today (the original
+    offer's current price), or None when it cannot be known
+    in advance -- then auto-renew must not be enabled,
+    because the buyer cannot consent to an amount."""
+    try:
+        owner = user["reseller_id"] or MAIN
+        original = conn.execute(
+            "SELECT offer_id FROM sales_orders WHERE owner=? "
+            "AND telegram_user_id=? AND kind='dns' AND "
+            "status='approved' AND (provisioned_user_id=? OR "
+            "renew_user_id=?) ORDER BY decided_at DESC, "
+            "created_at DESC LIMIT 1",
+            (owner, str(user["telegram_user_id"]),
+             user["id"], user["id"])).fetchone()
+        if original is None:
+            return None
+        offer = get_offer(conn, original["offer_id"])
+        if offer is None:
+            return None
+        price = offer_price(conn, offer)
+        return int(price) if price and price > 0 else None
+    except Exception:
+        return None
+
+
+def set_auto_renew(conn, user, enabled, now):
+    """Toggle auto-renew with the buyer-confirmed ceiling.
+
+    Enabling stores today's price as auto_renew_max_amount:
+    process_auto_renew may charge at most that, and a later
+    price rise stops auto-renew with a notice instead of
+    charging an amount the buyer never agreed to. Returns
+    the stored ceiling (0 when disabling)."""
+    if not enabled:
+        conn.execute(
+            "UPDATE node_users SET auto_renew=0,"
+            "auto_renew_max_amount=0,updated_at=? WHERE id=?",
+            (now, user["id"]))
+        return 0
+    price = auto_renew_price(conn, user)
+    if not price:
+        raise ProvisionError(
+            "مبلغ تمدید خودکار مشخص نیست و فعلاً نمی‌شود "
+            "روشنش کرد.")
+    conn.execute(
+        "UPDATE node_users SET auto_renew=1,"
+        "auto_renew_max_amount=?,updated_at=? WHERE id=?",
+        (price, now, user["id"]))
+    return price
+
+
+def _auto_renew_cap(user):
+    try:
+        return int(user["auto_renew_max_amount"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 0
 
 
 def process_auto_renew(app, conn, transport=None):
@@ -12310,7 +12446,41 @@ def process_auto_renew(app, conn, transport=None):
                 master.normalize_plan(user["plan"]):
             continue
         price = offer_price(conn, offer)
-        if price <= 0 or wallet_balance(
+        if price <= 0:
+            continue
+        cap = _auto_renew_cap(user)
+        if cap <= 0 or price > cap:
+            # No confirmed ceiling (legacy opt-in) or the
+            # price rose above what the buyer agreed to:
+            # never charge; stop auto-renew and tell the
+            # buyer to re-confirm at the new amount.
+            conn.execute(
+                "UPDATE node_users SET auto_renew=0,"
+                "auto_renew_max_amount=0,updated_at=? "
+                "WHERE id=? AND auto_renew=1",
+                (now, user["id"]))
+            conn.commit()
+            settings = settings_for(app, conn, owner)
+            if settings and settings.get("token") and \
+                    settings.get("enabled"):
+                bot = DnsSalesBot(app, owner,
+                                  transport=transport)
+                try:
+                    bot.send(settings["token"],
+                             user["telegram_user_id"], esc(
+                                 "⚠️ تمدید خودکار انجام نشد و "
+                                 "خاموش شد: مبلغ فعلی پلن %s "
+                                 "است و از سقف تأییدشدهٔ شما%s "
+                                 "بیشتر شده. برای ادامه، تمدید "
+                                 "خودکار را با مبلغ تازه دوباره "
+                                 "روشن کنید." % (
+                                     fmt_price(price),
+                                     (" (%s)" % fmt_price(cap))
+                                     if cap > 0 else "")))
+                except RuntimeError:
+                    pass
+            continue
+        if wallet_balance(
                 conn, owner, user["telegram_user_id"]) < price:
             continue
         # Claim this expiry exactly once: two overlapping cron
@@ -12353,8 +12523,10 @@ def process_auto_renew(app, conn, transport=None):
             conn.rollback()
             continue
         price = offer_price(conn, offer)
-        if price <= 0 or wallet_balance(
-                conn, owner, user["telegram_user_id"]) < price:
+        if price <= 0 or price > _auto_renew_cap(fresh) or \
+                wallet_balance(
+                    conn, owner,
+                    user["telegram_user_id"]) < price:
             conn.rollback()
             continue
         try:

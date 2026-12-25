@@ -59,9 +59,18 @@ type tenantRuntime struct {
 	// query-path lock and the finished state swaps in one
 	// atomic store; in-flight queries finish on the old state.
 	state atomic.Pointer[tenantState]
-	// applyMu serialises snapshot applies (and only applies):
-	// the query path never takes it.
+	// applyMu serialises snapshot applies (and only applies).
 	applyMu sync.Mutex
+	// publishMu makes a snapshot publish atomic against the
+	// query path (round 10): queries hold the read side across
+	// route+serve, apply holds the write side only for the
+	// brief publish (client index refresh, allow_all flip,
+	// matcher mutation, state swap). Heavy staging -- DB
+	// decrypt/replace/fsync, matcher build -- stays outside,
+	// so queries keep serving the previous snapshot whole,
+	// never a half-applied mix of new clients with the old
+	// matcher (or the reverse).
+	publishMu sync.RWMutex
 	// upstreamSem is the agent's shared exchange budget, installed
 	// on every pool this tenant creates (round 6).
 	upstreamSem chan struct{}
@@ -299,6 +308,31 @@ func (t *tenantRuntime) close() {
 	})
 }
 
+// configureMatcher applies a snapshot's plans/rules/lists to m.
+// Used offline on a throwaway matcher for validation and again
+// on the live matcher inside the publish lock.
+func configureMatcher(m *matcher.Matcher, remote RemoteTenant) ([]string, error) {
+	m.SetProxyEnabled(true)
+	if err := m.SetPlanDefinitions(remote.PlanDefinitions); err != nil {
+		return nil, err
+	}
+	m.SetAllowedPlans(remote.AllowedPlans)
+	var warnings []string
+	for _, entry := range matcher.PolicyCatalog() {
+		want, present := remote.Rules[entry.Key]
+		if !present {
+			want = m.DefaultRuleEnabled(entry.Key)
+		}
+		if !m.SetRuleEnabled(entry.Key, want) && want {
+			warnings = append(warnings, fmt.Sprintf("rule %s refused: outside allowed_plans %v", entry.Key, remote.AllowedPlans))
+		}
+	}
+	// Custom proxied domains / pinned records stay locked empty, exactly
+	// as in the customer panel: they would walk around the plan lock.
+	m.SetCustomRules(nil, remote.CustomBlocked, remote.CustomDirect, nil)
+	return warnings, nil
+}
+
 // applyRemote folds one tenant snapshot into the runtime: plans, rule
 // toggles, custom lists, allow_all, rate limit and the full client set.
 // It is idempotent; partial failure returns an error and the caller keeps
@@ -321,47 +355,16 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 	if len(remote.AllowedPlans) == 0 {
 		warnings = append(warnings, "no allowed_plans: nothing proxies for this tenant")
 	}
-	// Build the next matcher OFFLINE: a snapshot that fails
-	// halfway must leave the previous config serving exactly
-	// as it was (no half-applied tenant), and matcher mutation
-	// must not stall queries matching on the live one.
+	// Build the next matcher OFFLINE first: a snapshot that
+	// fails validation must leave the previous config serving
+	// exactly as it was.
 	nextMatcher := matcher.NewMatcher()
-	nextMatcher.SetProxyEnabled(true)
-	if err := nextMatcher.SetPlanDefinitions(remote.PlanDefinitions); err != nil {
+	ruleWarnings, err := configureMatcher(nextMatcher, remote)
+	if err != nil {
 		return fail(fmt.Errorf("tenant %s: plan definitions: %w", t.id, err))
 	}
-	nextMatcher.SetAllowedPlans(remote.AllowedPlans)
-	for _, entry := range matcher.PolicyCatalog() {
-		want, present := remote.Rules[entry.Key]
-		if !present {
-			want = nextMatcher.DefaultRuleEnabled(entry.Key)
-		}
-		if !nextMatcher.SetRuleEnabled(entry.Key, want) && want {
-			warnings = append(warnings, fmt.Sprintf("rule %s refused: outside allowed_plans %v", entry.Key, remote.AllowedPlans))
-		}
-	}
-	// Custom proxied domains / pinned records stay locked empty, exactly
-	// as in the customer panel: they would walk around the plan lock.
-	nextMatcher.SetCustomRules(nil, remote.CustomBlocked, remote.CustomDirect, nil)
+	warnings = append(warnings, ruleWarnings...)
 
-	// Client set next, in one DB transaction (heavy: flush +
-	// decrypt-all + replace/fsync — all outside the query
-	// lock). Only after it lands does the state swap, so any
-	// failure above keeps the old snapshot fully in force.
-	if err := t.syncClients(remote, nextMatcher); err != nil {
-		return fail(err)
-	}
-	// Flush only when routing-relevant fields actually changed:
-	// flushing on every apply (usage-only snapshots, re-applies)
-	// threw away the whole DNS cache every heartbeat.
-	if routingChanged(prev.remote, remote) {
-		t.cache.Flush()
-	}
-	if t.clients.IsAllowAll() != remote.AllowAll {
-		if err := t.clients.SetAllowAll(remote.AllowAll); err != nil {
-			return fail(fmt.Errorf("tenant %s: set allow_all: %w", t.id, err))
-		}
-	}
 	// Per-tenant upstream pool: a panel-sent list gets its own pool
 	// (never the shared one), so one panel cannot move another
 	// panel's traffic on a shared node. Empty = instance default.
@@ -379,16 +382,68 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 			}
 		}
 	}
-	// Always a fresh handler for the new matcher: in-flight
-	// queries finish on the old handler/matcher, new ones land
-	// on the new snapshot. The cache was flushed above when
-	// routing changed.
-	handler := t.newHandler(nextMatcher, wantPool,
-		rateLimitFor(t.cfg, remote), prev.handler)
-	// The one brief, atomic switch.
+
+	// Stage the client set: DB commit only. The live index,
+	// pending-traffic discards, allow_all and cache flush are
+	// publish steps (round 10) -- doing them here served a
+	// half-applied snapshot (new clients/allow_all under the
+	// old matcher) for the whole staging duration, and a
+	// failure after them left that mix in force.
+	staged, err := t.syncClients(remote, nextMatcher)
+	if err != nil {
+		return fail(err)
+	}
+
+	// The brief atomic publish. Queries hold publishMu.RLock
+	// across route+serve, so nothing below is visible until
+	// the state swap at the end, and in-flight queries finish
+	// on the previous snapshot whole.
+	t.publishMu.Lock()
+	defer t.publishMu.Unlock()
+	if t.clients.IsAllowAll() != remote.AllowAll {
+		if err := t.clients.SetAllowAll(remote.AllowAll); err != nil {
+			return fail(fmt.Errorf("tenant %s: set allow_all: %w", t.id, err))
+		}
+	}
+	staged.publish(t)
+	// Flush only when routing-relevant fields actually changed:
+	// flushing on every apply (usage-only snapshots, re-applies)
+	// threw away the whole DNS cache every heartbeat.
+	if routingChanged(prev.remote, remote) {
+		t.cache.Flush()
+	}
+	// Handler reuse (round 10): a fresh handler per apply reset
+	// the per-source rate limiter, the per-tenant in-flight
+	// count, miss coalescing and the SERVFAIL negative cache --
+	// every config push briefly lifted every pressure cap.
+	// When the pool is unchanged the SAME handler (and matcher,
+	// mutated here under the publish lock where no query can
+	// observe a half-configured matcher) keeps serving; the
+	// rate limit is re-set only when it actually changes. A
+	// pool change still needs a fresh handler (the pool is a
+	// constructor field), inheriting the in-flight budget.
+	handler := prev.handler
+	liveMatcher := prev.matcher
+	if handler == nil || liveMatcher == nil ||
+		prev.remote.ID() == "" || wantPool != prev.pool {
+		handler = t.newHandler(nextMatcher, wantPool,
+			rateLimitFor(t.cfg, remote), prev.handler)
+		liveMatcher = nextMatcher
+	} else {
+		if _, err := configureMatcher(liveMatcher, remote); err != nil {
+			// Already validated offline above; unreachable in
+			// practice. Restore the previous matcher config so
+			// serving stays on the old snapshot.
+			_, _ = configureMatcher(liveMatcher, prev.remote)
+			return fail(fmt.Errorf("tenant %s: plan definitions: %w", t.id, err))
+		}
+		if want := rateLimitFor(t.cfg, remote); handler.RateLimitQPS() != want {
+			handler.SetRateLimit(want)
+		}
+	}
 	t.state.Store(&tenantState{
 		handler:  handler,
-		matcher:  nextMatcher,
+		matcher:  liveMatcher,
 		pool:     wantPool,
 		poolKey:  poolKey,
 		remote:   remote,
@@ -406,7 +461,30 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 // authoritative only when the snapshot carries it; otherwise the local
 // cumulative counter (stored + pending) stands, so a config push can
 // never rewind usage the central side has not seen yet.
-func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Matcher) error {
+// stagedClientSync is a DB-committed client set whose live
+// publish (index refresh, pending-traffic discards, baseline)
+// has not happened yet.
+type stagedClientSync struct {
+	all       []database.Client // full remote set, for index refresh
+	deleteIDs []string
+	resetIDs  []string // manual traffic resets to discard pending for
+	baseline  uint64
+}
+
+// publish makes the staged set live. Caller holds publishMu.
+// The FULL set is refreshed (not only changed rows) so a retry
+// after a publish failure -- DB already committed, index still
+// old -- converges instead of seeing an empty changed-batch.
+func (st *stagedClientSync) publish(t *tenantRuntime) {
+	t.clients.RefreshClients(st.all, st.deleteIDs)
+	for _, id := range st.resetIDs {
+		t.clients.DiscardPendingTraffic(id)
+	}
+	t.baselineUsed.Store(st.baseline)
+	t.baselineRelay.Store(t.relayBytes.Load())
+}
+
+func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Matcher) (*stagedClientSync, error) {
 	// Flush pending metered bytes first so the stored totals we merge
 	// against are current.
 	if err := t.clients.FlushTraffic(); err != nil {
@@ -414,7 +492,7 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 	}
 	existing, err := t.db.ListClients()
 	if err != nil {
-		return fmt.Errorf("tenant %s: list clients: %w", t.id, err)
+		return nil, fmt.Errorf("tenant %s: list clients: %w", t.id, err)
 	}
 	byID := make(map[string]*database.Client, len(existing))
 	for i := range existing {
@@ -423,6 +501,8 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 	now := time.Now()
 	keep := make(map[string]bool, len(remote.Clients))
 	var batch []database.Client
+	var all []database.Client
+	var resetIDs []string
 	for _, rc := range remote.Clients {
 		keep[rc.ID] = true
 		old := byID[rc.ID]
@@ -476,7 +556,10 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 				c.TrafficUsedBytes = 0
 				c.TrafficManualResetAt = int64(rc.TrafficResetAt)
 				resetApplied = true
-				t.clients.DiscardPendingTraffic(rc.ID)
+				// Discard only at publish, after the DB commit
+				// (round 10): discarding here lost pending
+				// bytes when ReplaceClients then failed.
+				resetIDs = append(resetIDs, rc.ID)
 			}
 			c.TrafficResetAnchor = old.TrafficResetAnchor
 			c.TrafficResetCount = old.TrafficResetCount
@@ -525,6 +608,7 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 		if old == nil || !syncClientEqual(old, &c) {
 			batch = append(batch, c)
 		}
+		all = append(all, c)
 	}
 	var deleteIDs []string
 	for id := range byID {
@@ -537,9 +621,9 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 		// or a write failure leaves the previous subscribers
 		// untouched.
 		if err := t.db.ReplaceClients(batch, deleteIDs); err != nil {
-			return fmt.Errorf("tenant %s: sync clients: %w", t.id, err)
+			return nil, fmt.Errorf("tenant %s: sync clients: %w", t.id, err)
 		}
-		t.clients.RefreshClients(batch, deleteIDs)
+		// Index refresh is a publish step, not staging.
 	}
 	// Baseline from the list already in hand, adjusted for the
 	// changed/deleted rows — no second full decrypt.
@@ -561,9 +645,10 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 	if prev := t.trafficUsedApprox(); prev > sum {
 		sum = prev
 	}
-	t.baselineUsed.Store(sum)
-	t.baselineRelay.Store(t.relayBytes.Load())
-	return nil
+	return &stagedClientSync{
+		all: all, deleteIDs: deleteIDs,
+		resetIDs: resetIDs, baseline: sum,
+	}, nil
 }
 
 // syncClientEqual compares the fields a snapshot sync can move.

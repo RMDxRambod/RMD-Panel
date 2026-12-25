@@ -5,6 +5,7 @@ Run from panel-host/:  python3 -m unittest discover -s tests -v
 """
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -22,6 +23,96 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 from app import b64_decode_loose, create_app, hash_password  # noqa: E402
 
 ADMIN_PASSWORD = "test-admin-password"
+
+
+# Deterministic Ed25519 node identity for tests: the panel now
+# requires the agent's header signature on join/heartbeat, so
+# the harness signs like the Go agent (public_key in the join
+# body, X-Node-* headers over "<ts>.<path>.<sha256(body)>").
+_NODE_SEED = bytes(range(1, 33))
+
+
+def _ed25519_sign(seed, message):
+    q = 2 ** 255 - 19
+    ell = 2 ** 252 + 27742317777372353535851937790883648493
+    d = (-121665 * pow(121666, q - 2, q)) % q
+    d2 = (2 * d) % q
+    sqrt_m1 = pow(2, (q - 1) // 4, q)
+
+    def decode(data):
+        y = int.from_bytes(data, "little") & ((1 << 255) - 1)
+        sign = data[31] >> 7
+        u = (y * y - 1) % q
+        v = (d * y * y + 1) % q
+        x = pow(u * pow(v, q - 2, q) % q, (q + 3) // 8, q)
+        if (v * x * x - u) % q:
+            x = x * sqrt_m1 % q
+        if x & 1 != sign:
+            x = q - x
+        return (x, y, 1, x * y % q)
+
+    def encode(point):
+        x, y, z, _t = point
+        inv = pow(z, q - 2, q)
+        ax, ay = x * inv % q, y * inv % q
+        return (ay | ((ax & 1) << 255)).to_bytes(32, "little")
+
+    def add(p1, p2):
+        x1, y1, z1, t1 = p1
+        x2, y2, z2, t2 = p2
+        a = (y1 - x1) * (y2 - x2) % q
+        b = (y1 + x1) * (y2 + x2) % q
+        c = d2 * t1 * t2 % q
+        dd = 2 * z1 * z2 % q
+        e, f, g, h = (b - a) % q, (dd - c) % q, \
+            (dd + c) % q, (b + a) % q
+        return (e * f % q, g * h % q, f * g % q, e * h % q)
+
+    def mul(point, scalar):
+        result = (0, 1, 1, 0)
+        addend = point
+        while scalar:
+            if scalar & 1:
+                result = add(result, addend)
+            addend = add(addend, addend)
+            scalar >>= 1
+        return result
+
+    base_y = 4 * pow(5, q - 2, q) % q
+    base = decode(base_y.to_bytes(32, "little"))
+    digest = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(digest[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 63
+    a_bytes[31] |= 64
+    scalar_a = int.from_bytes(a_bytes, "little")
+    public_key = encode(mul(base, scalar_a))
+    r = int.from_bytes(hashlib.sha512(
+        digest[32:] + message).digest(), "little") % ell
+    point_r = encode(mul(base, r))
+    k = int.from_bytes(hashlib.sha512(
+        point_r + public_key + message).digest(),
+        "little") % ell
+    scalar_s = (r + k * scalar_a) % ell
+    return public_key, point_r + scalar_s.to_bytes(32, "little")
+
+
+def node_public_key_hex(seed=_NODE_SEED):
+    return _ed25519_sign(seed, b"")[0].hex()
+
+
+def sign_node_headers(path, body, ts, seed=_NODE_SEED):
+    message = "%d.%s.%s" % (
+        ts, path, hashlib.sha256(body).hexdigest())
+    public_key, signature = _ed25519_sign(
+        seed, message.encode("utf-8"))
+    return {
+        "X-Node-Public-Key": public_key.hex(),
+        "X-Node-Timestamp": str(ts),
+        "X-Node-Signature": signature.hex(),
+        "X-Node-Key-Fingerprint":
+            hashlib.sha256(public_key).hexdigest(),
+    }
 
 
 class FakeTelegramTransport:
@@ -58,6 +149,10 @@ class FakeTelegramTransport:
 class Client:
     """Minimal WSGI test client with a cookie jar."""
 
+    # credential -> instance_id, shared across clients: tests
+    # hand credentials between harness clients.
+    _node_instances = {}
+
     def __init__(self, wsgi_app):
         self.app = wsgi_app
         self.cookies = {}
@@ -68,6 +163,25 @@ class Client:
             path_info, query = path.split("?", 1)
         else:
             path_info, query = path, ""
+        headers = dict(headers or {})
+        node_instance = ""
+        if path_info in ("/api/node/join", "/api/node/heartbeat") \
+                and isinstance(json_body, dict) and not any(
+                    name.lower() == "x-node-signature"
+                    for name in headers):
+            json_body = dict(json_body)
+            if path_info == "/api/node/join":
+                json_body.setdefault(
+                    "public_key", node_public_key_hex())
+            else:
+                auth = str(headers.get("Authorization") or "")
+                credential = auth[7:].strip() \
+                    if auth.lower().startswith("bearer ") else ""
+                json_body.setdefault(
+                    "instance_id",
+                    self._node_instances.get(
+                        credential, "instance-1"))
+            node_instance = str(json_body.get("instance_id") or "")
         body = b""
         content_type = ""
         if form is not None:
@@ -102,7 +216,16 @@ class Client:
             "HTTP_COOKIE": "; ".join(
                 "%s=%s" % kv for kv in self.cookies.items()),
         }
-        for name, value in (headers or {}).items():
+        if path_info in ("/api/node/join", "/api/node/heartbeat") \
+                and not any(name.lower() == "x-node-signature"
+                            for name in headers):
+            panel_app = getattr(self.app, "panel_app", None)
+            ts = panel_app.now() if panel_app is not None \
+                else 1700000000
+            for name, value in sign_node_headers(
+                    path_info, body, ts).items():
+                headers.setdefault(name, value)
+        for name, value in headers.items():
             environ["HTTP_" + name.upper().replace("-", "_")] = value
         captured = {}
 
@@ -122,6 +245,15 @@ class Client:
                     else:
                         self.cookies.pop(k.strip(), None)
         captured["body"] = raw.decode("utf-8", "replace")
+        if node_instance:
+            try:
+                payload = json.loads(captured["body"])
+            except Exception:
+                payload = {}
+            for key in ("credential", "delivered_credential"):
+                value = payload.get(key)
+                if isinstance(value, str) and value:
+                    self._node_instances[value] = node_instance
         captured["set_cookies"] = [v for n, v in captured["headers"]
                                    if n.lower() == "set-cookie"]
         return captured

@@ -497,6 +497,35 @@ require_contained_config_path() { # <field> <path>
         || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: $1 ($2) بیرون پوشهٔ همین نمونه است یا از symlink می‌گذرد؛ چیزی تغییر نکرد. مسیر را داخل ${INST_DIR_REAL} برگردانید."
 }
 
+# The instance data_dir the agent actually stages updates in
+# (round 10): a custom data_dir in node.json used to kill
+# staged updates -- the watcher path unit and the root helper
+# both hardcoded <instance>/data/update-staged.json, so the
+# meta file the agent wrote in the custom dir was never seen.
+# Resolve it from the config (top-level data_dir only, panels[]
+# entries are per-connection), contained and normalized, with
+# the historical default when absent/invalid.
+INST_CFG_DATA_DIR_REAL=""
+instance_data_dir_real() {
+    if [ -n "${INST_CFG_DATA_DIR_REAL:-}" ]; then
+        printf '%s' "${INST_CFG_DATA_DIR_REAL}"
+        return 0
+    fi
+    local _data=""
+    if [ -f "${INST_CONFIG:-}" ]; then
+        _data="$(preserved_config_values "${INST_CONFIG}" 2>/dev/null \
+            | sed -n 's/^data_dir=//p' | head -n 1)"
+    fi
+    if [ -n "${_data}" ] && config_path_contained "${_data}"; then
+        normalize_config_path "${_data}"
+    else
+        printf '%s/data' "${INST_DIR_REAL}"
+    fi
+}
+instance_data_fs_dir() {
+    config_fs_path "$(instance_data_dir_real)"
+}
+
 panel_data_fs_dir() { # panel_data_fs_dir <name>
     local idx
     if idx="$(panel_index "$1")"; then
@@ -1626,6 +1655,7 @@ $(preserved_config_values "${path}")
 EOF_PRESERVED
     require_contained_config_path "data_dir" "${cfg_data_dir}"
     cfg_data_dir="$(normalize_config_path "${cfg_data_dir}")"
+    INST_CFG_DATA_DIR_REAL="${cfg_data_dir}"
     HEALTH_STATUS_FILE="$(config_fs_path "${cfg_data_dir}")/status.json"
     HEALTH_EXPECTED_NAME="${cfg_name}"
     if [ "${DISABLE_EXTRA}" = "1" ]; then
@@ -1848,6 +1878,9 @@ EOF
 # دسترسی root اجرا نشود؛ helper فقط همین نمونه را با health check و
 # rollback آپدیت می‌کند. نصاب لازم نیست.
 write_update_units() {
+    local data_dir_real meta_real
+    data_dir_real="$(instance_data_dir_real)"
+    meta_real="${data_dir_real}/update-staged.json"
     mkdir -p "${INST_ETC}"
     chmod 0750 "${INST_ETC}"
     # Pin the installed binary's checksum in the root-only etc
@@ -1875,7 +1908,7 @@ set -u
 DIR="__DIR__"
 ETC="__ETC__"
 UNIT="__UNIT__"
-META="${DIR}/data/update-staged.json"
+META="__META__"
 BIN="${DIR}/bin/rmd-node"
 RECORD="${ETC}/binary.sha256"
 mkdir -p /run/lock 2>/dev/null || true
@@ -1906,6 +1939,17 @@ exec env RMD_NODE_LOCK_HELD=1 \
     "${ETC}/.apply-bin" node apply-staged-update \
     -config "${DIR}/node.json" -unit "${UNIT}"
 HELPER
+    # __META__ first via python: a custom data_dir may contain
+    # sed metacharacters (&, |) that would corrupt the helper.
+    RMD_META_REAL="${meta_real}" python3 - "${INST_UPDATE_HELPER}.new" <<'PYEOF'
+import os, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+text = text.replace("__META__", os.environ["RMD_META_REAL"])
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PYEOF
     sed -i "s|__DIR__|${INST_DIR_REAL}|g; s|__ETC__|${INST_ETC_REAL}|g; s|__UNIT__|${INST_UNIT}|g; s|__NAME__|${INST_NAME}|g" "${INST_UPDATE_HELPER}.new"
     chmod 0755 "${INST_UPDATE_HELPER}.new"
     chown root:root "${INST_UPDATE_HELPER}.new" 2>/dev/null || true
@@ -1941,8 +1985,8 @@ EOF
 Description=RMD NODE ${INST_NAME} staged update watcher
 
 [Path]
-PathExists=${INST_DIR_REAL}/data/update-staged.json
-PathChanged=${INST_DIR_REAL}/data/update-staged.json
+PathExists=${meta_real}
+PathChanged=${meta_real}
 Unit=${INST_UPDATE_UNIT}
 
 [Install]
@@ -3279,9 +3323,9 @@ cmd_install() {
         die "daemon-reload ناموفق بود و نصب تازه به‌طور کامل برگشت (فقط فایل‌های همین نمونه پاک شد؛ سرویس‌های دیگر دست‌نخورده ماندند). علت را از لاگ systemd بررسی کنید و دوباره اجرا کنید."
     fi
     if [ "${KEPT_DATA}" = "1" ]; then
-        rm -f "${INST_DATA_DIR}/rmd-node.update" \
-              "${INST_DATA_DIR}/update-staged.json" \
-              "${INST_DATA_DIR}/update-staged.json.failed"
+        rm -f "$(instance_data_fs_dir)/rmd-node.update" \
+              "$(instance_data_fs_dir)/update-staged.json" \
+              "$(instance_data_fs_dir)/update-staged.json.failed"
     fi
     enable_or_warn "${INST_UPDATE_PATH_UNIT}"
     enable_or_warn "${INST_UPDATE_UNIT}"
@@ -3363,8 +3407,10 @@ cmd_install() {
 # نمونه آماده می‌کند؛ اعمال فقط اینجاست: بکاپ باینری فعلی، تعویض،
 # restart فقط همین نمونه، بررسی سلامت و rollback خودکار در خطا.
 staged_update_ready() {
-    [ -f "${INST_DATA_DIR}/rmd-node.update" ] && \
-        [ -f "${INST_DATA_DIR}/update-staged.json" ]
+    local data_fs
+    data_fs="$(instance_data_fs_dir)"
+    [ -f "${data_fs}/rmd-node.update" ] && \
+        [ -f "${data_fs}/update-staged.json" ]
 }
 
 # Manual apply delegates to the same Go applier the root helper
@@ -4252,9 +4298,9 @@ cmd_uninstall() {
         # A staged update left in kept data would fire the moment the
         # path watcher is recreated on reinstall — possibly an old or
         # already-failed binary. It is not data worth keeping.
-        rm -f "${INST_DATA_DIR}/rmd-node.update" \
-              "${INST_DATA_DIR}/update-staged.json" \
-              "${INST_DATA_DIR}/update-staged.json.failed"
+        rm -f "$(instance_data_fs_dir)/rmd-node.update" \
+              "$(instance_data_fs_dir)/update-staged.json" \
+              "$(instance_data_fs_dir)/update-staged.json.failed"
         for i in "${!PANEL_NAMES[@]}"; do
             scrub_panel_join_code "${PANEL_NAMES[$i]}"
         done

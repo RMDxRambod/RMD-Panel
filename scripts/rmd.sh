@@ -7,6 +7,10 @@ REL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download"
 CTRL_SOCK="${RMD_CTRL_SOCK:-/run/whiteprivatedns/control.sock}"
 OPT_DIR="${RMD_OPT_DIR:-/opt}"
 BIN_DIR="${RMD_BIN_DIR:-/usr/local/bin}"
+SYSTEMD_DIR="${RMD_SYSTEMD_DIR:-/etc/systemd/system}"
+RESOLV_CONF="${RMD_RESOLV_CONF:-/etc/resolv.conf}"
+RESOLVED_DROPIN="${RMD_RESOLVED_DROPIN:-/etc/systemd/resolved.conf.d/rmd-panel.conf}"
+ETC_DIR="${RMD_ETC_DIR:-/etc}"
 # وضعیت گواهی IP را خود باینری اینجا می‌نویسد (قرارداد ثابت با باینری):
 # ip, state (valid|pending|failed|disabled), https, not_after,
 # last_attempt_at, last_error_fa, next_retry_at.
@@ -277,47 +281,25 @@ probe_tls_mode() { # probe_tls_mode <port> [servername]
   fi
   printf 'unknown'
 }
-# Ports the daemon/installer themselves bind or open: moving
-# the panel onto one is a fatal collision at next start.
-RMD_RESERVED_PORTS="53 80 443 853 8080 8443 5222 5223 2099 8393"
-port_occupied() { # port_occupied <port>: a foreign listener?
-  local port="$1"
-  if command -v ss >/dev/null 2>&1; then
-    ss -tln 2>/dev/null | grep -Eq "[:.]${port}[[:space:]]" && return 0
-    return 1
-  fi
-  RMD_PROBE_PORT="$port" python3 -c '
-import os, socket, sys
-sock = socket.socket()
-try:
-    sock.bind(("0.0.0.0", int(os.environ["RMD_PROBE_PORT"])))
-except OSError:
-    raise SystemExit(0)
-sock.close()
-raise SystemExit(1)' 2>/dev/null
-}
 set_port() {
   acquire_cli_lock
   case "$1" in ''|*[!0-9]*) echo "پورت نامعتبر است." >&2; return 1;; esac
   [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || { echo "پورت نامعتبر است." >&2; return 1; }
   local port=$((10#$1)) old_port
   old_port=$(panel_real_port)
-  # Pre-checks BEFORE the PUT persists anything (round 9): a
-  # reserved/occupied port used to be stored first and only
-  # fail at restart, leaving the panel down on a bad port.
   if [ -n "$old_port" ] && [ "$port" = "$old_port" ]; then
     echo "پورت پنل همین حالا $port است؛ چیزی تغییر نکرد."
     return 0
   fi
-  case " $RMD_RESERVED_PORTS " in
-    *" $port "*)
-      echo "پورت $port رزرو سرویس‌های خود پنل/نود است (DNS/DoT/DoH/SNI/بازی) و پنل روی آن گذاشته نمی‌شود؛ چیزی تغییر نکرد." >&2
-      return 1 ;;
-  esac
-  if port_occupied "$port"; then
-    echo "پورت $port همین حالا اشغال است و پنل روی آن بالا نمی‌آید؛ چیزی تغییر نکرد. پورت آزاد دیگری بدهید." >&2
-    return 1
-  fi
+  # Round 10: no hardcoded reserved list here. The old list
+  # rejected 8080 (the panel's own default, bound by nothing
+  # else) and rejected every service port unconditionally,
+  # even when that service was disabled -- while the daemon's
+  # ValidatePort allows a disabled service's port with a
+  # warning and refuses only LIVE listeners, then ProbeBinds
+  # for foreign holders, all BEFORE persisting. The CLI now
+  # behaves exactly like the daemon: the PUT is the check, and
+  # its refusal (printed by control_call) changes nothing.
   printf '{"port":%s}' "$port" | control_call PUT /v1/settings/panel-port || return 1
   if systemctl restart rmd-panel 2>/dev/null; then
     echo "پورت پنل $port ثبت و پنل ری‌استارت شد؛ منتظر جواب پنل روی پورت تازه… (صدور گواهی ممکن است چند دقیقه طول بکشد)"
@@ -884,7 +866,21 @@ backup() {
       parts+=("$part")
     fi
   done
+  # Round 10: a symlinked backups/ redirected the whole
+  # backup (master.key included) into an attacker-chosen
+  # directory, chmod'ed that directory 0700, and the prune
+  # below deleted rmd-backup-*.tar.gz names inside it. Refuse
+  # a link before mkdir/chmod/mktemp ever follow it, and
+  # re-check after mkdir in case it was planted meanwhile.
+  if [ -L "$d" ]; then
+    echo "بکاپ ساخته نشد: $d symlink است و دنبال نمی‌شود؛ آن را حذف کنید و دوباره اجرا کنید. چیزی تغییر نکرد." >&2
+    return 1
+  fi
   mkdir -p "$d" || { echo "بکاپ ساخته نشد: پوشهٔ بکاپ ساخته نشد." >&2; return 1; }
+  if [ -L "$d" ] || [ ! -d "$d" ]; then
+    echo "بکاپ ساخته نشد: $d پوشهٔ واقعی نیست؛ چیزی تغییر نکرد." >&2
+    return 1
+  fi
   chmod 0700 "$d" 2>/dev/null || true
   # Required space BEFORE stopping the panel: parts size +
   # margin must fit in the backup dir, or nothing changes.
@@ -940,9 +936,11 @@ for path in sys.argv[1:]:
   echo "SHA-256: $(sha256sum "$f" | awk '{print $1}')"
   # Keep the 5 newest rmd backups; never recurse through symlinks.
   # shellcheck disable=SC2012
+  [ -L "$d" ] && return 0
   ls -1dt "$d"/rmd-backup-*.tar.gz 2>/dev/null | grep -vxF "$f" | tail -n +5 \
     | while IFS= read -r old_backup; do
         case "$old_backup" in
+          *"/../"*|*"/..") : ;;
           "$d"/rmd-backup-*.tar.gz) rm -f "$old_backup" ;;
         esac
       done || true
@@ -1022,40 +1020,135 @@ uninstall() {
     echo "حذف متوقف شد چون بکاپ ساخته نشد." >&2
     return 1
   fi
-  # Stop watcher/updater/service units and prove the panel stopped
-  # before removing unit files; a still-running process must not be
-  # left holding ports with its unit deleted.
-  local u
-  for u in $(systemctl list-units 'rmd-node*-update.path' 'rmd-node*-update.service' --no-legend 2>/dev/null | awk '{print $1}'); do
-    systemctl stop "$u" 2>/dev/null || true
+  # Round 10: enumerate node units from unit FILES, not only
+  # loaded units. list-units misses inactive/disabled units, so
+  # their files and *.wants enable-symlinks dangled after
+  # uninstall (and a wants link to a deleted unit breaks boot
+  # transactions). Root helper scripts in /etc/rmd-node-* were
+  # left armed the same way.
+  local u f units=""
+  for f in "$SYSTEMD_DIR"/rmd-node*.service "$SYSTEMD_DIR"/rmd-node*.path \
+           "$SYSTEMD_DIR"/rmd-panel.service \
+           "$SYSTEMD_DIR"/rmd-panel-update.service \
+           "$SYSTEMD_DIR"/rmd-panel-update.path; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    u=$(basename "$f")
+    case "$u" in
+      rmd-node*.service|rmd-node*.path|rmd-panel.service|\
+      rmd-panel-update.service|rmd-panel-update.path)
+        case " $units " in *" $u "*) : ;; *) units="$units $u" ;; esac ;;
+    esac
   done
-  for u in $(systemctl list-units 'rmd-node*.service' --no-legend 2>/dev/null | awk '{print $1}'); do
-    systemctl stop "$u" 2>/dev/null || true
+  for u in $(systemctl list-unit-files 'rmd-node*' 'rmd-panel*' \
+               --no-legend 2>/dev/null | awk '{print $1}'); do
+    case "$u" in
+      rmd-node*.service|rmd-node*.path|rmd-panel.service|\
+      rmd-panel-update.service|rmd-panel-update.path)
+        case " $units " in *" $u "*) : ;; *) units="$units $u" ;; esac ;;
+    esac
+  done
+  # Stop watchers/updaters first, then node services, then the
+  # panel; prove every service stopped before deleting any unit
+  # file (a running process must not hold ports with its unit
+  # gone).
+  for u in $units; do
+    case "$u" in *.path|*-update.service)
+      systemctl stop "$u" 2>/dev/null || true ;;
+    esac
+  done
+  for u in $units; do
+    case "$u" in *.path|*-update.service) : ;;
+      *) systemctl stop "$u" 2>/dev/null || true ;;
+    esac
+  done
+  systemctl stop rmd-panel 2>/dev/null || true
+  for u in $units rmd-panel.service; do
+    if systemctl is-active --quiet "$u" 2>/dev/null; then
+      echo "حذف متوقف شد: سرویس $u متوقف نشد؛ یونیت‌ها حذف نشدند. وضعیت: systemctl status $u" >&2
+      return 1
+    fi
+  done
+  for u in $units; do
     systemctl disable "$u" 2>/dev/null || true
   done
-  # Root update helper: stop/disable its watcher+oneshot too.
-  # Leaving rmd-panel-update.path enabled meant a root helper
-  # stayed armed after uninstall, ready to run the installer
-  # again on any request file dropped in the panel dir.
-  systemctl stop rmd-panel-update.path rmd-panel-update.service 2>/dev/null || true
-  systemctl disable rmd-panel-update.path rmd-panel-update.service 2>/dev/null || true
-  systemctl stop rmd-panel 2>/dev/null || true
-  if systemctl is-active --quiet rmd-panel 2>/dev/null; then
-    echo "حذف متوقف شد: سرویس پنل متوقف نشد؛ یونیت‌ها حذف نشدند. وضعیت: systemctl status rmd-panel" >&2
-    return 1
-  fi
   systemctl disable rmd-panel 2>/dev/null || true
-  rm -f /etc/systemd/system/rmd-panel.service /etc/systemd/system/rmd-node*.service \
-    /etc/systemd/system/rmd-node-*-update.path /etc/systemd/system/rmd-node-*-update.service \
-    /etc/systemd/system/rmd-panel-update.path \
-    /etc/systemd/system/rmd-panel-update.service \
-    /etc/rmd-panel/apply-update.sh \
-    /etc/rmd-panel/.update-request.processing \
-    /etc/rmd-panel/.update-request.failed \
+  for u in $units; do
+    rm -f "$SYSTEMD_DIR/$u"
+    # Enable symlinks disable may have missed (unit file was
+    # already gone, or wants dir is nonstandard).
+    for f in "$SYSTEMD_DIR"/*.wants/"$u"; do
+      [ -L "$f" ] && rm -f "$f"
+    done
+  done
+  rm -f "$SYSTEMD_DIR/rmd-panel.service" \
+    "$ETC_DIR/rmd-panel/apply-update.sh" \
+    "$ETC_DIR/rmd-panel/.update-request.processing" \
+    "$ETC_DIR/rmd-panel/.update-request.failed" \
     "$PANEL_DIR/.update-request.json" \
-    "$PANEL_DIR/.update-operation.json" \
-    /etc/systemd/resolved.conf.d/rmd-panel.conf
+    "$PANEL_DIR/.update-operation.json"
+  # Node root helpers: the staged-update applier and its pinned
+  # binary copy must not outlive the units that ran them.
+  for f in "$ETC_DIR"/rmd-node-*; do
+    [ -d "$f" ] && [ ! -L "$f" ] || continue
+    case "$(basename "$f")" in
+      rmd-node-*[!A-Za-z0-9_.-]*) continue ;;
+    esac
+    rm -f "$f/apply-staged-update.sh" "$f/.apply-bin" \
+          "$f/binary.sha256"
+  done
+  # Resolver: removing the drop-in alone left /etc/resolv.conf
+  # pointing at the installer's public nameservers forever
+  # (round 10). Restore exactly what the installer recorded in
+  # .resolv-backup (symlink/file/absent), then restart resolved
+  # so its stub listener comes back.
+  local marker="$PANEL_DIR/.resolv-backup" kind="" target=""
+  if [ -f "$RESOLVED_DROPIN" ] || [ -f "$marker" ]; then
+    if [ -f "$marker" ] && [ ! -L "$marker" ]; then
+      kind=$(head -n 1 "$marker" 2>/dev/null || true)
+      case "$kind" in
+        symlink)
+          target=$(sed -n '2p' "$marker" 2>/dev/null || true)
+          case "$target" in
+            /*)
+              case "$target" in
+                *[[:space:]]*) target="" ;;
+              esac ;;
+            *) target="" ;;
+          esac
+          if [ -n "$target" ]; then
+            rm -f "$RESOLV_CONF"
+            ln -s "$target" "$RESOLV_CONF"
+            echo "/etc/resolv.conf به symlink قبلی برگشت: $target"
+          else
+            echo "هشدار: مقصد قبلی resolv.conf خوانا نیست؛ فایل فعلی دست نخورد." >&2
+          fi ;;
+        file)
+          local resolv_tmp
+          resolv_tmp=$(mktemp "$(dirname "$RESOLV_CONF")/.resolv.XXXXXX" 2>/dev/null || true)
+          if [ -n "$resolv_tmp" ] && tail -n +2 "$marker" > "$resolv_tmp"; then
+            chmod 0644 "$resolv_tmp"
+            mv -f "$resolv_tmp" "$RESOLV_CONF"
+            echo "/etc/resolv.conf از بکاپ نصاب برگشت."
+          else
+            [ -n "$resolv_tmp" ] && rm -f "$resolv_tmp"
+            echo "هشدار: برگرداندن resolv.conf ناموفق بود؛ فایل فعلی دست نخورد." >&2
+          fi ;;
+        absent)
+          rm -f "$RESOLV_CONF"
+          echo "/etc/resolv.conf حذف شد (پیش از نصب نبود)." ;;
+        *)
+          echo "هشدار: نشان resolver خوانا نیست؛ resolv.conf دست نخورد." >&2 ;;
+      esac
+    else
+      echo "هشدار: بکاپ resolver پیدا نشد؛ resolv.conf دست نخورد. اگر DNS کار نکرد: systemctl restart systemd-resolved" >&2
+    fi
+    rm -f "$RESOLVED_DROPIN"
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+      systemctl restart systemd-resolved 2>/dev/null || true
+    fi
+  fi
   systemctl daemon-reload 2>/dev/null || true
+  systemctl reset-failed rmd-panel 2>/dev/null || true
   echo "سرویس‌ها حذف شدند؛ داده در $PANEL_DIR ماند تا خودتان پاک کنید."
   echo "بکاپ داخل $PANEL_DIR/backups است؛ قبل از پاک‌کردن داده آن را جای امن کپی کنید."
 }

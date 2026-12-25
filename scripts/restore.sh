@@ -66,7 +66,63 @@ def plain_tree(path):
         fail('Only regular files and directories may be backed up.')
 
 
+def _lexical_join(base_parts, link):
+    """Resolve link against base_parts (both archive-relative
+    component lists) without touching the filesystem. Returns the
+    normalized component list, or None when it escapes the root."""
+    parts = list(base_parts)
+    for part in link.split('/'):
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            if not parts:
+                return None
+            parts.pop()
+            continue
+        parts.append(part)
+    return parts
+
+
+def cert_tree(path, root=None):
+    """Destination certs/ may hold the daemon's real ACME layout:
+    <domain>.current -> <domain>.gen-<id> (directory link) and
+    <domain>.crt/.key -> <domain>.current/cert.pem|key.pem.
+    Round 10: plain_tree rejected every such link, so a normal
+    backup of an install with a certificate could never restore
+    over an install that also had one. Links are accepted only
+    inside certs/, only relative, and only when their lexical
+    resolution stays inside certs/ (a dangling contained link is
+    fine: it is being replaced). The walk never follows a
+    directory link, so a planted link cannot pull outside files
+    into the pre-restore backup."""
+    if root is None:
+        if path.is_symlink():
+            fail('certs must be a real directory, not a link.')
+        root = path
+    if path.is_symlink():
+        link = os.readlink(path)
+        if not link or link.startswith('/') or '\\' in link:
+            fail('Certificate link in destination is unsafe: '
+                 + str(path))
+        parent = path.parent.relative_to(root).parts
+        resolved = _lexical_join(parent, link)
+        if not resolved:
+            fail('Certificate link in destination escapes certs/: '
+                 + str(path))
+        return
+    mode = path.stat().st_mode
+    if stat.S_ISDIR(mode):
+        for child in path.iterdir():
+            cert_tree(child, root)
+    elif not stat.S_ISREG(mode):
+        fail('Only regular files and directories may be backed up.')
+
+
 def private_tree(path):
+    if path.is_symlink():
+        # Never chmod through a cert link: its target is inside
+        # the tree and is tightened when the walk reaches it.
+        return
     if path.is_dir():
         path.chmod(0o700)
         for child in path.iterdir():
@@ -128,14 +184,24 @@ def stage_archive(archive, stage):
                 fail('Archive contains duplicate members.')
             if member.issym() and parts[0] == 'certs' and len(parts) > 1:
                 # Versioned cert pairs store canonical paths as
-                # symlinks through a .current generation link.
-                # Accept only relative links that stay inside
-                # certs/; they are materialized as regular files
-                # below, never recreated as links.
+                # symlinks through a .current generation link:
+                # <domain>.current -> <domain>.gen-<id> and
+                # <domain>.crt -> <domain>.current/cert.pem.
+                # Round 10: that real structure is restored as
+                # links (materializing .current as a copied
+                # directory broke the daemon's atomic pair swap
+                # and the size accounting rejected the directory
+                # link outright). Accept only relative links
+                # whose lexical resolution stays inside certs/;
+                # full chain resolution happens below, before
+                # anything is extracted.
                 link = member.linkname
-                if (not link or link.startswith('/') or '\\' in link
-                        or any(part == '..' for part in link.split('/'))):
+                if not link or link.startswith('/') or '\\' in link:
                     fail('Archive contains an unsafe certificate link.')
+                resolved = _lexical_join(parts[1:-1], link)
+                if not resolved:
+                    fail('Archive contains a certificate link '
+                         'escaping certs/.')
             elif not (member.isfile() or member.isdir()) or (parts[0] != 'certs' and not member.isfile()):
                 fail('Archive links, special files and invalid directories are not supported.')
             if name == 'certs' and not member.isdir():
@@ -147,43 +213,69 @@ def stage_archive(archive, stage):
                 fail('Archive exceeds the 2 GiB restore limit.')
         if not {'data.db', 'master.key'}.issubset(seen):
             fail('Backup must contain both data.db and master.key; never restore them separately.')
-        # Round 9: cert symlinks materialize as full copies, so
-        # the cap must cover the materialized size, not just
-        # member.size (a link is ~0 bytes): thousands of links
-        # to one large cert used to bypass the 2 GiB limit and
-        # fill the staging disk. Resolve every link chain
-        # against the entry table BEFORE extracting anything.
+        # Resolve every cert link chain against the entry table
+        # BEFORE extracting anything (round 9 cap, round 10
+        # structure): a link is ~0 bytes in the archive, so the
+        # 2 GiB cap must also cover what each file link points
+        # at -- thousands of links to one large cert must not
+        # bypass it. Directory links (.current -> .gen-<id>)
+        # resolve to a directory entry; file links through them
+        # (.crt -> .current/cert.pem) resolve through the
+        # directory link to the generation file. Resolution is
+        # component-wise, exactly like the filesystem: a link
+        # prefix is substituted and walking continues, loops and
+        # escapes fail, and no entry may live UNDER a link
+        # (extraction would write through it).
+        entry_kinds = {}
+        for member, name in entries:
+            entry_kinds[name] = ('link' if member.issym() else
+                                 'dir' if member.isdir() else 'file')
         regular_sizes = {name: member.size for member, name in entries
                          if member.isfile()}
         link_targets = {name: member.linkname for member, name in entries
                         if member.issym()}
+        for name in entry_kinds:
+            parts = name.split('/')
+            for i in range(1, len(parts)):
+                if entry_kinds.get('/'.join(parts[:i])) == 'link':
+                    fail('Archive entry lives under a certificate '
+                         'link: ' + name)
+
+        def resolve_entry(name):
+            parts = name.split('/')
+            for _ in range(40):
+                hit = None
+                for i in range(1, len(parts) + 1):
+                    prefix = '/'.join(parts[:i])
+                    if prefix in link_targets:
+                        hit = (i, prefix)
+                        break
+                if hit is None:
+                    return '/'.join(parts)
+                i, prefix = hit
+                parent = prefix.split('/')[:-1]
+                target = _lexical_join(parent, link_targets[prefix])
+                if not target or target[0] != 'certs':
+                    fail('Certificate link escapes certs/: ' + prefix)
+                parts = target + parts[i:]
+            fail('Certificate link loop in archive: ' + name)
+
         materialized = total
         for name in link_targets:
-            current = name
-            for _ in range(8):
-                parent = current.rsplit('/', 1)[0] if '/' in current else ''
-                link = link_targets.get(current)
-                if link is None:
-                    break
-                parts = []
-                for part in ((parent + '/' + link) if parent else link).split('/'):
-                    if part in ('', '.'):
-                        continue
-                    if part == '..':
-                        if parts:
-                            parts.pop()
-                        continue
-                    parts.append(part)
-                current = '/'.join(parts)
-                if current in regular_sizes:
-                    break
-            if current not in regular_sizes:
-                fail('Certificate link target is missing from the archive.')
-            materialized += regular_sizes[current]
-            if materialized > MAX_BYTES:
-                fail('Archive exceeds the 2 GiB restore limit '
-                     'once certificate links are materialized.')
-        # Copy bytes, not archive metadata: owners, links and modes are not trusted.
+            final = resolve_entry(name)
+            kind = entry_kinds.get(final)
+            if kind is None:
+                fail('Certificate link target is missing from '
+                     'the archive: ' + name)
+            if kind == 'file':
+                materialized += regular_sizes[final]
+                if materialized > MAX_BYTES:
+                    fail('Archive exceeds the 2 GiB restore limit '
+                         'once certificate links are followed.')
+        # Copy bytes, not archive metadata: owners and modes are
+        # not trusted. Validated cert links are recreated as
+        # links so the restored pair keeps its atomic-swap
+        # structure.
         links = []
         for member, name in entries:
             output = stage / name
@@ -208,30 +300,12 @@ def stage_archive(archive, stage):
                     os.fsync(dst.fileno())
                 if output.stat().st_size != member.size:
                     fail('Archive file is truncated.')
-        # Materialize cert symlinks as copies of their in-archive
-        # target (following .current generation links), so the
-        # restored tree is plain files only.
         for member, name in links:
-            target = (stage / name).parent / member.linkname
-            for _ in range(8):
-                if target.is_file() and not target.is_symlink():
-                    break
-                # Chain through another archived link entry.
-                rel = target.relative_to(stage).as_posix() \
-                    if target.is_relative_to(stage) else None
-                nxt = next((m for m, n in links if n == rel), None)
-                if nxt is None:
-                    break
-                target = target.parent / nxt.linkname
-            if not target.is_file() or target.is_symlink() \
-                    or not target.resolve().is_relative_to(stage.resolve()):
-                fail('Certificate link target is missing from the archive.')
             output = stage / name
             output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with open(target, 'rb') as src, output.open('xb') as dst:
-                shutil.copyfileobj(src, dst)
-                dst.flush()
-                os.fsync(dst.fileno())
+            if output.exists() or output.is_symlink():
+                fail('Archive contains duplicate members.')
+            os.symlink(member.linkname, output)
         for name in ('data.db', 'master.key'):
             if not (stage / name).stat().st_size:
                 fail('Database and key must not be empty.')
@@ -386,8 +460,14 @@ def run():
         for name in ALL_NAMES:
             path = target / name
             if path.exists() or path.is_symlink():
-                plain_tree(path)
-                if (name == 'certs') != path.is_dir():
+                # certs/ carries the daemon's .current/.crt/.key
+                # links (round 10); everything else stays plain.
+                if name == 'certs':
+                    cert_tree(path)
+                else:
+                    plain_tree(path)
+                if (name == 'certs') != (path.is_dir()
+                                         and not path.is_symlink()):
                     fail('Destination has an unexpected file type.')
         if not data_only:
             # A .prev for the other layout is not this install's
@@ -423,10 +503,20 @@ def run():
         # service stays up and nothing changes. A full disk
         # discovered after the stop used to leave the panel down.
         def tree_bytes(root):
+            # Walk without following links: a .current directory
+            # link must not double-count (or pull in) its
+            # generation, and rglob on older Pythons follows it.
             total = 0
-            for path in [root, *root.rglob('*')]:
-                if path.is_file() and not path.is_symlink():
-                    total += path.stat().st_size
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames
+                               if not os.path.islink(
+                                   os.path.join(dirpath, d))]
+                for filename in filenames:
+                    path = Path(dirpath) / filename
+                    if not path.is_symlink():
+                        total += path.stat().st_size
+            if root.is_file() and not root.is_symlink():
+                total += root.stat().st_size
             return total
         backup_dest = target.parent if data_only else Path('/root')
         current_bytes = sum(tree_bytes(target / name)
@@ -456,7 +546,9 @@ def run():
         with tempfile.TemporaryDirectory(prefix='.whiteprivatedns-restore-', dir=target.parent) as work:
             work = Path(work)
             incoming = work / 'incoming'
-            shutil.copytree(staged, incoming)
+            # symlinks=True: the cert .current/.crt/.key links
+            # are part of the restored structure, not copies.
+            shutil.copytree(staged, incoming, symlinks=True)
             private_tree(incoming)
             if os.geteuid() == 0:
                 # Restored files must belong to the service user
@@ -464,8 +556,13 @@ def run():
                 # runs unprivileged and 0600 root-owned data.db /
                 # master.key would be unreadable after restore.
                 owner = target.stat()
-                for path in [incoming, *incoming.rglob('*')]:
-                    os.chown(path, owner.st_uid, owner.st_gid)
+                for dirpath, dirnames, filenames in os.walk(incoming):
+                    os.chown(dirpath, owner.st_uid, owner.st_gid)
+                    for entry in dirnames + filenames:
+                        path = Path(dirpath) / entry
+                        # lchown: never chown through a cert link
+                        # (its in-tree target is visited itself).
+                        os.lchown(path, owner.st_uid, owner.st_gid)
             original = work / 'original'
             original.mkdir(mode=0o700)
             for name in PREV_NAMES:

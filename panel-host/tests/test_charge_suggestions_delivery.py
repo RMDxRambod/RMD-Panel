@@ -32,6 +32,11 @@ class ChargeSuggestions(unittest.TestCase):
             src = open(os.path.join(here,"..",name),
                        encoding="utf-8").read()
             self.assertIn("پنل شما آماده است", src, name)
-            self.assertIn("کپی اطلاعات ورود", src, name)
+            # Miniapp copy label is honest about the missing
+            # password (round 10); delivery texts keep theirs.
+            self.assertIn(
+                "کپی آدرس و نام کاربری (بدون رمز)"
+                if name == "miniapp.py" else "کپی اطلاعات ورود",
+                src, name)
 if __name__ == "__main__":
     unittest.main()

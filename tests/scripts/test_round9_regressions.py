@@ -161,7 +161,7 @@ class RestoreTests(unittest.TestCase):
     def test_materialize_cap_and_disk_sum_contract(self):
         text = read("scripts/restore.sh")
         self.assertIn("materialized", text)
-        self.assertIn("once certificate links are materialized", text)
+        self.assertIn("once certificate links are followed", text)
         self.assertLess(text.index("materialized > MAX_BYTES"),
                         text.index("output.open('xb')"))
         self.assertIn("os.stat(dest).st_dev", text)
@@ -191,7 +191,7 @@ class RestoreTests(unittest.TestCase):
                  "--check", str(archive)],
                 capture_output=True, text=True, timeout=120)
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("materialized", proc.stdout + proc.stderr)
+            self.assertIn("2 GiB", proc.stdout + proc.stderr)
 
 
 class LegacyInstallerTests(unittest.TestCase):
@@ -247,13 +247,15 @@ class UpdateWasActiveTests(unittest.TestCase):
 
 
 class RmdPortTests(unittest.TestCase):
-    def test_reserved_and_occupied_rejected_before_put(self):
+    def test_daemon_decides_port_not_hardcoded_list(self):
+        # Round 10: no hardcoded reserved/occupied pre-check in
+        # the CLI (it rejected 8080 and stopped-service ports the
+        # daemon allows); ValidatePort+ProbeBind in the daemon
+        # decide via the PUT, before persist.
         text = read("scripts/rmd.sh")
         set_port = extract_function(text, "set_port")
-        self.assertLess(set_port.index("RMD_RESERVED_PORTS"),
-                        set_port.index("control_call PUT"))
-        self.assertLess(set_port.index("port_occupied"),
-                        set_port.index("control_call PUT"))
+        self.assertNotIn("RMD_RESERVED_PORTS", text)
+        self.assertNotIn("port_occupied", text)
         # Rollback restores the old port.
         self.assertIn("rollback", set_port)
         self.assertGreaterEqual(set_port.count("control_call PUT"), 2)
@@ -282,16 +284,18 @@ class RmdPortTests(unittest.TestCase):
                 capture_output=True, text=True, env={**os.environ, **env},
                 timeout=30)
 
-    def test_reserved_port_refused(self):
+    def test_reserved_port_not_refused_by_cli(self):
+        # 443 reaches the daemon decision (here: missing control
+        # socket), it is not refused by a CLI reserved list.
         proc = self.run_rmd_port(443)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("رزرو", proc.stdout + proc.stderr)
+        self.assertNotIn("رزرو", proc.stdout + proc.stderr)
 
-    def test_occupied_port_refused(self):
+    def test_occupied_port_not_refused_by_cli_ss(self):
         proc = self.run_rmd_port(
             28444, "LISTEN 0 4096 0.0.0.0:28444 0.0.0.0:*")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("اشغال", proc.stdout + proc.stderr)
+        self.assertNotIn("اشغال", proc.stdout + proc.stderr)
 
 
 class SslIssueTests(unittest.TestCase):
@@ -344,9 +348,13 @@ exit 0
             self.assertEqual(proc.returncode, 0, proc.stderr)
             calls = log.read_text()
             self.assertIn("--register-account -m admin@example.com", calls)
-            self.assertNotIn("systemctl start", calls)
-            self.assertNotIn("systemctl restart", calls)
-            self.assertNotIn("systemctl stop", calls)
+            # Round 10: hooks check service state at RUN time;
+            # the hook text mentions start/stop, but with the
+            # service inactive nothing was executed against it.
+            executed = [ln for ln in calls.splitlines()
+                        if ln.startswith("systemctl ")]
+            self.assertEqual(executed, [])
+            self.assertIn("is-active --quiet", calls)
             self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
 
 

@@ -759,12 +759,20 @@ echo -e "${YELLOW}└───────────────────�
 if [ "${PREFLIGHT_DONE:-0}" != "1" ]; then
     preflight_domain_email_port
 fi
-if [ -f "${INSTALL_DIR}/config.json" ]; then
-    if command -v python3 >/dev/null 2>&1; then
-        WPDNS_CFG="${INSTALL_DIR}/config.json" \
-        WPDNS_DOMAIN="${USER_DOMAIN}" WPDNS_EMAIL="${USER_EMAIL}" \
-        python3 - <<'PYEOF' || true
-import json, os, tempfile
+# Round 10: a failed domain/email write used to be swallowed
+# (|| true on every path, missing config.json skipped) and the
+# installer still announced HTTPS success -- the daemon then
+# booted with no domain and fail-closed to loopback. The write
+# must land and be verified, or the install stops here.
+if [ ! -f "${INSTALL_DIR}/config.json" ]; then
+    echo -e "${RED}[Error] ${INSTALL_DIR}/config.json is missing; domain/email cannot be configured. Install aborted.${NC}" >&2
+    exit 1
+fi
+if command -v python3 >/dev/null 2>&1; then
+    if ! WPDNS_CFG="${INSTALL_DIR}/config.json" \
+    WPDNS_DOMAIN="${USER_DOMAIN}" WPDNS_EMAIL="${USER_EMAIL}" \
+    python3 - <<'PYEOF'; then
+import json, os, sys, tempfile
 path = os.environ["WPDNS_CFG"]
 with open(path, encoding="utf-8") as fh:
     cfg = json.load(fh)
@@ -774,9 +782,14 @@ def set_nested(cfg, key, value):
             section[key] = value
             return True
     return False
-set_nested(cfg, "domain", os.environ["WPDNS_DOMAIN"])
-set_nested(cfg, "email", os.environ["WPDNS_EMAIL"])
-set_nested(cfg, "auto_cert", True)
+missing = [key for key, value in (
+    ("domain", os.environ["WPDNS_DOMAIN"]),
+    ("email", os.environ["WPDNS_EMAIL"]),
+    ("auto_cert", True)) if not set_nested(cfg, key, value)]
+if missing:
+    print("config.json has no %s setting to write" % ", ".join(missing),
+          file=sys.stderr)
+    raise SystemExit(1)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.")
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -790,12 +803,32 @@ except BaseException:
     except OSError:
         pass
     raise
+with open(path, encoding="utf-8") as fh:
+    landed = json.load(fh)
+def get_nested(cfg, key):
+    for section in cfg.values():
+        if isinstance(section, dict) and key in section:
+            return section[key]
+    return None
+if (get_nested(landed, "domain") != os.environ["WPDNS_DOMAIN"]
+        or get_nested(landed, "email") != os.environ["WPDNS_EMAIL"]
+        or get_nested(landed, "auto_cert") is not True):
+    print("domain/email write did not land in config.json", file=sys.stderr)
+    raise SystemExit(1)
 PYEOF
-    else
-        sed -i "s/\"domain\": .*/\"domain\": \"${USER_DOMAIN}\",/" "${INSTALL_DIR}/config.json" || true
-        sed -i "s/\"email\": .*/\"email\": \"${USER_EMAIL}\",/" "${INSTALL_DIR}/config.json" || true
-        sed -i "s/\"auto_cert\": .*/\"auto_cert\": true,/" "${INSTALL_DIR}/config.json" || true
+        echo -e "${RED}[Error] Writing domain/email into ${INSTALL_DIR}/config.json failed; install aborted instead of announcing HTTPS success.${NC}" >&2
+        exit 1
     fi
+else
+    sed -i "s/\"domain\": .*/\"domain\": \"${USER_DOMAIN}\",/" "${INSTALL_DIR}/config.json" \
+        && sed -i "s/\"email\": .*/\"email\": \"${USER_EMAIL}\",/" "${INSTALL_DIR}/config.json" \
+        && sed -i "s/\"auto_cert\": .*/\"auto_cert\": true,/" "${INSTALL_DIR}/config.json" \
+        && grep -q "\"domain\": \"${USER_DOMAIN}\"" "${INSTALL_DIR}/config.json" \
+        && grep -q "\"email\": \"${USER_EMAIL}\"" "${INSTALL_DIR}/config.json" \
+        && grep -q '"auto_cert": true' "${INSTALL_DIR}/config.json" || {
+        echo -e "${RED}[Error] Writing domain/email into ${INSTALL_DIR}/config.json failed; install aborted instead of announcing HTTPS success.${NC}" >&2
+        exit 1
+    }
 fi
 IS_HTTPS=true
 echo -e "  ${GREEN}? Custom domain '${USER_DOMAIN}' configured with HTTPS (mandatory).${NC}"

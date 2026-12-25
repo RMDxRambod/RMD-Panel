@@ -134,9 +134,12 @@ class NodeBackupTest(unittest.TestCase):
 
     def test_path_unit_has_pathexists_for_power_cut(self):
         text = SCRIPT.read_text(encoding="utf-8")
-        self.assertIn("PathExists=${INST_DIR_REAL}/data/update-staged.json",
-                      text)
-        self.assertIn("PathChanged=${INST_DIR_REAL}/data/update-staged.json",
+        # Round 10: watcher paths follow the REAL data_dir
+        # (custom data_dir included), not a hardcoded
+        # <instance>/data.
+        self.assertIn("PathExists=${meta_real}", text)
+        self.assertIn("PathChanged=${meta_real}", text)
+        self.assertIn('meta_real="${data_dir_real}/update-staged.json"',
                       text)
 
 

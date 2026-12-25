@@ -2,7 +2,6 @@ package update
 
 import (
 	"bytes"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -80,6 +79,28 @@ func (c *Checker) operationPath() string {
 	return filepath.Join(c.installDir(), operationStateName)
 }
 
+// operationLockName is the never-deleted flock file serialising
+// guard check/create/compare-delete across processes (round 10).
+const operationLockName = ".update-operation.lock"
+
+// withOperationLock runs fn under the cross-process guard lock.
+// Round 9's rename-aside compare-and-delete opened a window in
+// which the guard path was ABSENT: a second process could
+// acquire a fresh guard there, and the clearer then either
+// deleted the fresh guard or linked its stale record back over
+// the live operation. Holding one flock across
+// read-compare-remove (clear) and check-create (acquire) makes
+// both atomic with no absent-guard window at all.
+func (c *Checker) withOperationLock(fn func() error) error {
+	f, err := lockOperationFile(
+		filepath.Join(c.installDir(), operationLockName))
+	if err != nil {
+		return err
+	}
+	defer unlockOperationFile(f)
+	return fn()
+}
+
 // operationActive reports the recorded operation when it still
 // blocks a new one. A record older than operationWindow is dead
 // (helper timeout is 1800s) and a request that sat unclaimed
@@ -99,6 +120,20 @@ func (c *Checker) operationActive(now time.Time) (operationState, bool) {
 // unconditional remove then deleted A's live guard).
 func (c *Checker) operationActiveRaw(now time.Time) (operationState, []byte, bool) {
 	var op operationState
+	var raw []byte
+	var active bool
+	_ = c.withOperationLock(func() error {
+		op, raw, active = c.operationActiveRawLocked(now)
+		return nil
+	})
+	return op, raw, active
+}
+
+// operationActiveRawLocked is operationActiveRaw under the guard
+// lock: expiring/clearing a stale record and a concurrent
+// acquire cannot interleave.
+func (c *Checker) operationActiveRawLocked(now time.Time) (operationState, []byte, bool) {
+	var op operationState
 	raw, err := os.ReadFile(c.operationPath())
 	if err != nil {
 		return op, nil, false
@@ -111,7 +146,9 @@ func (c *Checker) operationActiveRaw(now time.Time) (operationState, []byte, boo
 			now.Sub(info.ModTime()) < operationWindow {
 			return op, raw, true
 		}
-		c.clearOperationIf(raw)
+		c.clearOperationMatchingLocked(func(got []byte) bool {
+			return bytes.Equal(got, raw)
+		})
 		return op, nil, false
 	}
 	age := now.Unix() - op.StartedAt
@@ -119,7 +156,9 @@ func (c *Checker) operationActiveRaw(now time.Time) (operationState, []byte, boo
 		age = 0 // clock skew: treat as just started
 	}
 	if time.Duration(age)*time.Second >= operationWindow {
-		if c.clearOperationIf(raw) {
+		if c.clearOperationMatchingLocked(func(got []byte) bool {
+			return bytes.Equal(got, raw)
+		}) {
 			_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
 		}
 		return op, nil, false
@@ -133,7 +172,9 @@ func (c *Checker) operationActiveRaw(now time.Time) (operationState, []byte, boo
 		if info, serr := os.Stat(reqPath); serr == nil &&
 			now.Sub(info.ModTime()) >= claimWindow &&
 			!c.helperServiceRunning() {
-			if c.clearOperationIf(raw) {
+			if c.clearOperationMatchingLocked(func(got []byte) bool {
+				return bytes.Equal(got, raw)
+			}) {
 				_ = os.Remove(reqPath)
 			}
 			_ = syncDir(c.installDir())
@@ -147,10 +188,10 @@ func (c *Checker) operationActiveRaw(now time.Time) (operationState, []byte, boo
 // ErrInProgress. The returned release removes the guard; callers
 // that hand the operation to the helper/installer keep it until
 // that side finishes (it clears the file) or MarkHealthy runs.
+// Check-and-create runs under the guard flock (round 10), so a
+// concurrent clear cannot slip a fresh guard into a rename
+// window and two operations can never both believe they hold it.
 func (c *Checker) acquireOperation(action, tag string) (func(), error) {
-	if _, active := c.operationActive(time.Now()); active {
-		return nil, ErrInProgress
-	}
 	raw, err := json.Marshal(operationState{
 		Action: action, Tag: tag,
 		StartedAt: time.Now().Unix(), PID: os.Getpid(),
@@ -158,32 +199,65 @@ func (c *Checker) acquireOperation(action, tag string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(c.operationPath(),
-		os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		if os.IsExist(err) {
-			return nil, ErrInProgress
-		}
-		return nil, fmt.Errorf("update: could not record operation state: %w", err)
-	}
 	record := append(raw, '\n')
-	if _, err := f.Write(record); err != nil {
-		_ = f.Close()
-		c.clearOperationOwned(record)
-		return nil, err
+	var acquireErr error
+	lockErr := c.withOperationLock(func() error {
+		if _, active := func() (operationState, bool) {
+			op, _, active := c.operationActiveRawLocked(time.Now())
+			return op, active
+		}(); active {
+			acquireErr = ErrInProgress
+			return nil
+		}
+		f, err := os.OpenFile(c.operationPath(),
+			os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				acquireErr = ErrInProgress
+			} else {
+				acquireErr = fmt.Errorf(
+					"update: could not record operation state: %w", err)
+			}
+			return nil
+		}
+		if _, err := f.Write(record); err != nil {
+			_ = f.Close()
+			c.clearOperationMatchingLocked(func(got []byte) bool {
+				return bytes.HasPrefix(record, got)
+			})
+			acquireErr = err
+			return nil
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			c.clearOperationMatchingLocked(func(got []byte) bool {
+				return bytes.HasPrefix(record, got)
+			})
+			acquireErr = err
+			return nil
+		}
+		if err := f.Close(); err != nil {
+			c.clearOperationMatchingLocked(func(got []byte) bool {
+				return bytes.HasPrefix(record, got)
+			})
+			acquireErr = err
+			return nil
+		}
+		if err := syncDir(c.installDir()); err != nil {
+			c.clearOperationMatchingLocked(func(got []byte) bool {
+				return bytes.HasPrefix(record, got)
+			})
+			acquireErr = err
+			return nil
+		}
+		return nil
+	})
+	if lockErr != nil {
+		return nil, fmt.Errorf(
+			"update: could not lock operation guard: %w", lockErr)
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		c.clearOperationOwned(record)
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		c.clearOperationOwned(record)
-		return nil, err
-	}
-	if err := syncDir(c.installDir()); err != nil {
-		c.clearOperationOwned(record)
-		return nil, err
+	if acquireErr != nil {
+		return nil, acquireErr
 	}
 	// Release removes only THIS operation's record: if it
 	// expired and another operation took the guard meanwhile,
@@ -192,63 +266,40 @@ func (c *Checker) acquireOperation(action, tag string) (func(), error) {
 }
 
 // clearOperation removes the guard record currently on disk
-// (operation finished). It snapshots first and deletes only
-// that exact record, never a successor's.
+// (operation finished), under the guard lock.
 func (c *Checker) clearOperation() {
-	if raw, err := os.ReadFile(c.operationPath()); err == nil {
-		c.clearOperationIf(raw)
-	}
+	_ = c.withOperationLock(func() error {
+		c.clearOperationMatchingLocked(func([]byte) bool { return true })
+		return nil
+	})
 }
 
-// clearOperationIf atomically compare-and-deletes the guard:
-// rename it aside (one winner), verify the renamed bytes are
-// exactly the record the caller decided to clear, and only
-// then delete. A different (fresh) record grabbed by mistake
-// is linked back untouched. Plain read-compare-remove left a
-// window where a new guard could be created and then removed
-// by the stale clearer.
+// clearOperationIf compare-and-deletes the guard under the
+// guard flock: read, compare and remove are one atomic step
+// against every acquirer/clearer, with no rename-aside window
+// in which the guard is absent (round 10).
 func (c *Checker) clearOperationIf(expected []byte) bool {
-	return c.clearOperationMatching(func(got []byte) bool {
-		return bytes.Equal(got, expected)
+	cleared := false
+	_ = c.withOperationLock(func() error {
+		cleared = c.clearOperationMatchingLocked(
+			func(got []byte) bool { return bytes.Equal(got, expected) })
+		return nil
 	})
+	return cleared
 }
 
-// clearOperationOwned is clearOperationIf for a record this
-// process just created and may have only partially written.
-func (c *Checker) clearOperationOwned(record []byte) {
-	c.clearOperationMatching(func(got []byte) bool {
-		return bytes.HasPrefix(record, got)
-	})
-}
-
-func (c *Checker) clearOperationMatching(match func([]byte) bool) bool {
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
+// clearOperationMatchingLocked deletes the guard iff its exact
+// current bytes match. Caller holds the guard lock.
+func (c *Checker) clearOperationMatchingLocked(match func([]byte) bool) bool {
+	got, err := os.ReadFile(c.operationPath())
+	if err != nil || !match(got) {
 		return false
 	}
-	trash := c.operationPath() + ".clearing-" +
-		hex.EncodeToString(rnd[:])
-	if err := os.Rename(c.operationPath(), trash); err != nil {
-		return false // already gone or replaced-and-removed
-	}
-	got, err := os.ReadFile(trash)
-	if err == nil && match(got) {
-		_ = os.Remove(trash)
-		_ = syncDir(c.installDir())
-		return true
-	}
-	// Not the record we meant to clear: put it back without
-	// clobbering anything created in the meantime. Link fails
-	// if a third guard already appeared; that newer guard is
-	// the live one either way, so the grabbed copy goes.
-	if err := os.Link(trash, c.operationPath()); err != nil &&
-		!os.IsExist(err) {
-		_ = os.Rename(trash, c.operationPath())
-	} else {
-		_ = os.Remove(trash)
+	if err := os.Remove(c.operationPath()); err != nil {
+		return false
 	}
 	_ = syncDir(c.installDir())
-	return false
+	return true
 }
 
 // AutoUpdateBlocked reports whether the AUTOMATIC updater must skip
@@ -337,10 +388,31 @@ func (c *Checker) saveState(st UpdateState) error {
 		return err
 	}
 	tmp := c.statePath() + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	// Fsync the temp file BEFORE the rename (round 10): the
+	// directory fsync after it only made the rename durable,
+	// so a power cut could resurrect a zero-length/torn state
+	// file -- exactly the corrupt state loadStateStrict then
+	// refuses to overwrite, wedging rollback/auto-update.
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, c.statePath()); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return syncDir(c.installDir())

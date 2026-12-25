@@ -654,22 +654,55 @@ func pruneSalesBotState(st *salesBotState, now int64) {
 			delete(st.MiniAppIdem, k)
 		}
 	}
-	// Idempotency count cap (round 9): the 24h expiry alone let a
-	// burst of distinct keys grow the blob without bound inside a
-	// day. Keep the newest records; older keys replay as new
-	// actions, which is the documented trade past the cap.
+	// Idempotency count cap (round 9, hardened round 10): the
+	// 24h expiry alone let a burst of distinct keys grow the
+	// blob without bound inside a day. But plain oldest-first
+	// eviction past the global cap could delete a FINANCIAL
+	// record still inside its window — its key then replays as
+	// a second charge. Eviction order is therefore: cheap
+	// (non-financial) records oldest-first, then financial
+	// records that are no longer fresh, and fresh financial
+	// records are never evicted by the cap (the map may sit
+	// briefly over cap until they age or expire; the store-side
+	// per-user caps in miniAppIdemStore bound new growth).
 	if len(st.MiniAppIdem) > miniAppIdemCap {
+		const idemFreshSecs = 3600
 		type idemAge struct {
-			key string
-			at  int64
+			key       string
+			at        int64
+			financial bool
 		}
 		ages := make([]idemAge, 0, len(st.MiniAppIdem))
 		for k, rec := range st.MiniAppIdem {
-			ages = append(ages, idemAge{k, rec.At})
+			ages = append(ages, idemAge{k, rec.At, rec.financial()})
 		}
-		sort.Slice(ages, func(i, j int) bool { return ages[i].at < ages[j].at })
-		for _, a := range ages[:len(ages)-miniAppIdemCap] {
+		// Tier 0: cheap. Tier 1: financial, not fresh. Tier 2:
+		// fresh financial (protected). Oldest first in a tier.
+		tier := func(a idemAge) int {
+			if !a.financial {
+				return 0
+			}
+			if a.at > 0 && now-a.at < idemFreshSecs {
+				return 2
+			}
+			return 1
+		}
+		sort.Slice(ages, func(i, j int) bool {
+			if tier(ages[i]) != tier(ages[j]) {
+				return tier(ages[i]) < tier(ages[j])
+			}
+			if ages[i].at != ages[j].at {
+				return ages[i].at < ages[j].at
+			}
+			return ages[i].key < ages[j].key
+		})
+		excess := len(st.MiniAppIdem) - miniAppIdemCap
+		for _, a := range ages {
+			if excess <= 0 || tier(a) == 2 {
+				break
+			}
 			delete(st.MiniAppIdem, a.key)
+			excess--
 		}
 	}
 	for k, attempts := range st.CodeAttempts {

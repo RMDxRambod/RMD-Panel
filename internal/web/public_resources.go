@@ -517,6 +517,17 @@ func ticketForIdent(t *salesTicket, ident *pubIdentity) *salesTicket {
 	return &cp
 }
 
+// Public-API ticket caps (round 10): the API had no text or
+// count ceiling at all, so one key could grow the state blob
+// without bound (every save rewrites it whole). Text matches
+// the bot/mini-app 2000-rune cap; counts bound open tickets per
+// buyer and messages per ticket.
+const (
+	pubTicketTextMaxRunes   = 2000
+	pubTicketOpenPerUserMax = 20
+	pubTicketMessagesMax    = 200
+)
+
 func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
 	if len(parts) > 3 || (len(parts) == 3 && parts[2] != "reply" && parts[2] != "close") {
 		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
@@ -549,19 +560,46 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *p
 			if !pubDecode(w, r, &in) {
 				return
 			}
-			if in.TelegramUserID == 0 || strings.TrimSpace(in.Text) == "" {
+			text := strings.TrimSpace(in.Text)
+			if in.TelegramUserID == 0 || text == "" {
 				pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id and text are required")
 				return
 			}
+			if len([]rune(text)) > pubTicketTextMaxRunes ||
+				len([]rune(in.Username)) > 128 ||
+				len([]rune(in.Department)) > 64 {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "ticket text is too long")
+				return
+			}
+			// Admin notification sends queue and flush after the
+			// lock (round 10): createTicketDeptErr announces via
+			// Telegram, which used to run under salesBotMu.
+			queue := &[]telegramSendJob{}
 			ws.salesBotMu.Lock()
+			ws.salesSendQueue = queue
 			bot := ws.loadSalesBot()
 			rt := ws.newSalesBotRuntime(r.Context(), bot)
+			open := 0
+			for _, existing := range rt.state.Tickets {
+				if existing != nil && existing.TelegramUserID == in.TelegramUserID &&
+					existing.Status != "closed" {
+					open++
+				}
+			}
+			if open >= pubTicketOpenPerUserMax {
+				ws.salesSendQueue = nil
+				ws.salesBotMu.Unlock()
+				pubErr(w, http.StatusTooManyRequests, "rate_limited", "too many open tickets for this user")
+				return
+			}
 			u := rt.walletUser(in.TelegramUserID)
 			if in.Username != "" {
 				u.Username = in.Username
 			}
-			t, err := rt.createTicketDeptErr(u, strings.TrimSpace(in.Text), in.Department)
+			t, err := rt.createTicketDeptErr(u, text, strings.TrimSpace(in.Department))
+			ws.salesSendQueue = nil
 			ws.salesBotMu.Unlock()
+			ws.flushTelegramSends(r.Context(), queue)
 			if err != nil {
 				pubErr(w, http.StatusInternalServerError, "internal", "ticket could not be saved")
 				return
@@ -584,6 +622,17 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *p
 		if parts[2] == "reply" && !pubDecode(w, r, &in) {
 			return
 		}
+		text := strings.TrimSpace(in.Text)
+		if parts[2] == "reply" {
+			if text == "" {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "text is required")
+				return
+			}
+			if len([]rune(text)) > pubTicketTextMaxRunes {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "ticket text is too long")
+				return
+			}
+		}
 		ws.salesBotMu.Lock()
 		st := ws.loadSalesBotState()
 		t := st.Tickets[id]
@@ -593,12 +642,12 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *p
 			return
 		}
 		if parts[2] == "reply" {
-			if strings.TrimSpace(in.Text) == "" {
+			if len(t.Messages) >= pubTicketMessagesMax {
 				ws.salesBotMu.Unlock()
-				pubErr(w, http.StatusBadRequest, "invalid_request", "text is required")
+				pubErr(w, http.StatusTooManyRequests, "rate_limited", "ticket message limit reached")
 				return
 			}
-			t.Messages = append(t.Messages, salesTicketMsg{From: "admin", Text: strings.TrimSpace(in.Text), At: time.Now().Unix()})
+			t.Messages = append(t.Messages, salesTicketMsg{From: "admin", Text: text, At: time.Now().Unix()})
 			t.Status = "answered"
 		} else {
 			t.Status = "closed"
@@ -609,15 +658,22 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *p
 			pubErr(w, http.StatusInternalServerError, "internal", "ticket could not be saved")
 			return
 		}
+		// Buyer notification queues and flushes after the lock
+		// (round 10): the Telegram send used to run under
+		// salesBotMu, stalling every bot update behind it.
+		queue := &[]telegramSendJob{}
+		ws.salesSendQueue = queue
 		bot := ws.loadSalesBot()
 		rt := ws.newSalesBotRuntime(r.Context(), bot)
 		lang := rt.langOf(t.TelegramUserID)
 		if parts[2] == "reply" {
-			_ = rt.sendHTML(t.TelegramUserID, "🎫 <b>"+shopText(lang, "پاسخ پشتیبانی", "Support reply")+" #"+id+"</b>\n\n"+sbEsc(strings.TrimSpace(in.Text)), inlineKeyboard(sbMainRow(lang)))
+			_ = rt.sendHTML(t.TelegramUserID, "🎫 <b>"+shopText(lang, "پاسخ پشتیبانی", "Support reply")+" #"+id+"</b>\n\n"+sbEsc(text), inlineKeyboard(sbMainRow(lang)))
 		} else {
 			_ = rt.sendHTML(t.TelegramUserID, shopText(lang, "🎫 تیکت #"+id+" بسته شد.", "🎫 Ticket #"+id+" was closed."), inlineKeyboard(sbMainRow(lang)))
 		}
+		ws.salesSendQueue = nil
 		ws.salesBotMu.Unlock()
+		ws.flushTelegramSends(r.Context(), queue)
 		if parts[2] == "reply" {
 			ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
 		}

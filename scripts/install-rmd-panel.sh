@@ -1359,13 +1359,40 @@ rollback)
     # the old binary on the new config/env/unit (and probed only
     # the config port, not the DB port).
     backup_dir="$(sed -n 's/.*"backup_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
+    # Canonical containment (round 10): the prefix case alone
+    # accepted ".../backups/pre-update-../../evil" -- the glob
+    # tail crosses slashes -- so this root helper restored
+    # config/env from an attacker-chosen directory. The name
+    # must be ONE component under backups/, and its realpath
+    # must sit directly inside the realpath of backups/ (no
+    # symlink component anywhere on the way).
     case "${backup_dir}" in
-        "${INSTALL_DIR}/backups/pre-update-"*) : ;;
+        "${INSTALL_DIR}/backups/pre-update-"*)
+            backup_name="${backup_dir#"${INSTALL_DIR}/backups/"}"
+            case "${backup_name}" in
+                */*|*..*|"") backup_dir="" ;;
+            esac ;;
         *) backup_dir="" ;;
     esac
-    [ -n "${backup_dir}" ] && [ -d "${backup_dir}" ] && [ ! -L "${backup_dir}" ] \
-        && [ ! -L "${INSTALL_DIR}/backups" ] \
-        || backup_dir=""
+    if [ -n "${backup_dir}" ]; then
+        if [ ! -d "${backup_dir}" ] || [ -L "${backup_dir}" ] \
+            || [ -L "${INSTALL_DIR}/backups" ] \
+            || [ ! -d "${INSTALL_DIR}/backups" ]; then
+            backup_dir=""
+        else
+            backups_real="$(readlink -f "${INSTALL_DIR}/backups" 2>/dev/null || true)"
+            backup_real="$(readlink -f "${backup_dir}" 2>/dev/null || true)"
+            case "${backup_real}" in
+                "${backups_real}/pre-update-"*)
+                    backup_tail="${backup_real#"${backups_real}/"}"
+                    case "${backup_tail}" in
+                        */*) backup_dir="" ;;
+                        *) backup_dir="${backup_real}" ;;
+                    esac ;;
+                *) backup_dir="" ;;
+            esac
+        fi
+    fi
     keep_dir="$(mktemp -d "${ENV_DIR}/.pre-rollback.XXXXXX")" \
         || fail "mktemp failed"
     chmod 0700 "${keep_dir}"
@@ -1397,6 +1424,15 @@ rollback)
         && [ "${stop_attempt}" -lt 15 ]; do
         stop_attempt=$((stop_attempt + 1)); sleep 1
     done
+    # Prove the stop (round 10): replacing the binary under a
+    # process that ignored stop left the OLD process serving
+    # while health probed it as the rolled-back version (and
+    # config/env were swapped under it). Nothing has been
+    # replaced yet, so abort with the running set untouched.
+    if systemctl is-active --quiet rmd-panel 2>/dev/null; then
+        rm -f "${staged}"; rm -rf "${keep_dir}"
+        fail "panel service did not stop; rollback aborted, running version untouched"
+    fi
     atomic_replace "${staged}" "${bin}" \
         || { rm -rf "${keep_dir}"; fail "could not install previous binary"; }
     if [ -n "${backup_dir}" ]; then
@@ -1448,6 +1484,18 @@ rollback)
     fi
     echo "rmd-panel update helper: rollback unhealthy; restoring the set that was running" >&2
     systemctl stop rmd-panel >/dev/null 2>&1 || true
+    stop_attempt=0
+    while systemctl is-active --quiet rmd-panel 2>/dev/null \
+        && [ "${stop_attempt}" -lt 15 ]; do
+        stop_attempt=$((stop_attempt + 1)); sleep 1
+    done
+    if systemctl is-active --quiet rmd-panel 2>/dev/null; then
+        # Still running the unhealthy rollback binary: swapping
+        # files under it proves nothing. Keep keep_dir for
+        # manual recovery and say so.
+        echo "rmd-panel update helper: service did not stop; previous set kept at ${keep_dir}" >&2
+        fail "rollback unhealthy and service did not stop; manual recovery set at ${keep_dir}"
+    fi
     restore_file "${keep_dir}/rmd-panel" "${bin}" 0755 || true
     restore_file "${keep_dir}/config.json" "${INSTALL_DIR}/config.json" 0600 || true
     chown rmd-panel:rmd-panel "${INSTALL_DIR}/config.json" 2>/dev/null || true
@@ -2468,6 +2516,7 @@ if [ -n "${BACKUP_DIR}" ] && [ -d "${INSTALL_DIR}/backups" ] \
         | grep -vxF "${BACKUP_DIR}" | tail -n +3 \
         | while IFS= read -r old_backup; do
             case "${old_backup}" in
+                *"/../"*|*"/..") : ;; # newline-in-name injection
                 "${INSTALL_DIR}/backups/pre-update-"*)
                     if [ -L "${old_backup}" ]; then
                         rm -f "${old_backup}"

@@ -382,7 +382,21 @@ func (c *Checker) fetchVerified(ctx context.Context, tag, dest string) error {
 	if hex.EncodeToString(sum[:]) != want {
 		return errors.New("update: updater checksum mismatch")
 	}
-	return os.WriteFile(dest, body, 0o700)
+	// Fsync before returning: this script is executed next, and
+	// a power cut must not leave a torn updater behind.
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o700)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error) {

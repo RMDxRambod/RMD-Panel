@@ -556,10 +556,11 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 		}
 		return false, ""
 	case "tonpay":
+		// Host parity (round 10): the invoice id comes only from
+		// the stored gateway ref — a callback-supplied id proves
+		// nothing — and final_amount must be a positive number,
+		// not merely present.
 		invoiceID := order.GatewayRef
-		if invoiceID == "" {
-			invoiceID = gwParamStr(params, "invoice_id")
-		}
 		if invoiceID == "" {
 			return false, ""
 		}
@@ -571,20 +572,27 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 			URL:     "https://tonpays.online/api/v1/invoices/check/" + url.PathEscape(invoiceID),
 			Headers: map[string]string{"X-API-Key": cfg.field("api_key")},
 		})
+		final, finalOK := gwNum(data["final_amount"])
 		if err != nil || gwString(data["order_id"]) != order.ID ||
 			data["status"] != "completed" ||
 			!gwPaidFlag(data["paid"]) ||
 			!gwAmountOK(data["request_amount"], amount) ||
-			data["final_amount"] == nil {
+			!finalOK || final <= 0 {
+			return false, ""
+		}
+		if v, present := gwParam(data, "invoice_id"); present && pyStr(v) != invoiceID {
 			return false, ""
 		}
 		return true, "tonpay:" + invoiceID
 	case "blupal":
+		// Host parity (round 10): stored ref only, a callback
+		// invoice_id that disagrees rejects, and final_amount
+		// must be a positive number, not merely present.
 		invoiceID := order.GatewayRef
 		if invoiceID == "" {
-			invoiceID = gwParamStr(params, "invoice_id")
+			return false, ""
 		}
-		if invoiceID == "" {
+		if v, present := gwParam(params, "invoice_id"); present && pyStr(v) != invoiceID {
 			return false, ""
 		}
 		if event, present := gwParam(params, "event"); present && event != "payment.completed" {
@@ -595,11 +603,12 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 			URL:     "https://blupal.net/api/v1/invoices/" + url.PathEscape(invoiceID),
 			Headers: map[string]string{"X-API-Key": cfg.field("api_key")},
 		})
+		final, finalOK := gwNum(data["final_amount"])
 		if err != nil || data["success"] != true ||
 			gwString(data["invoice_id"]) != invoiceID ||
 			data["status"] != "PAID" ||
 			!gwAmountOK(data["amount"], amount*10) ||
-			data["final_amount"] == nil {
+			!finalOK || final <= 0 {
 			return false, ""
 		}
 		return true, "blupal:" + invoiceID
@@ -972,7 +981,10 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 		}
 		lateExpired := order.Status == "rejected" && order.RejectReason == "payment_expired" &&
 			!order.ExternalRefunded
-		if order.Status != "awaiting_payment" && !lateExpired {
+		// A provisioning order is a paid order stranded
+		// mid-provisioning: a repeat callback may finish it
+		// (round 10 recovery), it is not a dead end.
+		if order.Status != "awaiting_payment" && order.Status != "provisioning" && !lateExpired {
 			fail()
 			return true
 		}
@@ -1049,7 +1061,7 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 		}
 		lateExpired := order.Status == "rejected" && order.RejectReason == "payment_expired" &&
 			!order.ExternalRefunded
-		if order.Status != "awaiting_payment" && !lateExpired {
+		if order.Status != "awaiting_payment" && order.Status != "provisioning" && !lateExpired {
 			fail()
 			return
 		}

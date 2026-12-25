@@ -57,7 +57,7 @@ class InstallerTxnTests(unittest.TestCase):
         arm = text.index("\narm_txn\n")
         stop = text.index('stop_verified "${SERVICE_NAME}"', arm)
         self.assertLess(arm, stop)
-        self.assertIn('atomic_replace "${INSTALL_DIR}/rmd-panel.new" "${INSTALL_DIR}/rmd-panel"', text)
+        self.assertIn('safe_copy "${TMP_BIN}" "${INSTALL_DIR}/rmd-panel" 0755', text)
         self.assertIn('atomic_replace "${UNIT_FILE}.new" "${UNIT_FILE}"', text)
         self.assertIn("TXN_BINARY_REPLACED=1", text)
 

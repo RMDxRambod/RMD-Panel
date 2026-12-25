@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"log"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/database"
@@ -71,25 +73,77 @@ func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func(
 	return stop
 }
 
+// acmeKeyMu serialises account-key seeding/ensuring in this
+// package (round 10). The manager's own mutex is not reachable
+// from here, and writing AccountKeyPEM bare raced a concurrent
+// issuance reading it under that mutex.
+var acmeKeyMu sync.Mutex
+
+func generateACMEAccountKey() ([]byte, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(
+		&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+// seedACMEAccountKey returns the account key the manager must
+// be CONSTRUCTED with: the persisted one, or a fresh one
+// generated and persisted before any issuance can exist
+// (round 10). Boot issuance used to start first and the
+// renewal loop's synchronous ensure ran only later: with no
+// stored key the boot issuance generated key A and registered
+// it while ensure generated key B, overwrote the manager field
+// and persisted B -- account A orphaned, and every retry
+// re-registered until the CA rate-limited. Seeding before
+// NewManager makes that interleaving impossible.
+func seedACMEAccountKey(existing []byte,
+	persist func([]byte) error) ([]byte, error) {
+	acmeKeyMu.Lock()
+	defer acmeKeyMu.Unlock()
+	if len(existing) > 0 {
+		return existing, nil
+	}
+	key, err := generateACMEAccountKey()
+	if err != nil {
+		return nil, err
+	}
+	if err := persist(key); err != nil {
+		// Return the key anyway so this process registers ONE
+		// account; the caller logs that it is not durable yet
+		// and the renewal loop re-persists it before any pass.
+		return key, err
+	}
+	return key, nil
+}
+
 // ensureACMEAccountKey makes the manager's account key durable
 // before it can be registered: an existing key is (re)stored, a
 // missing one is generated, installed on the manager and stored
 // — in that order, so the stored bytes are exactly the key the
-// next registration will present.
+// next registration will present. It never generates a second
+// key while an issuance is in flight (round 10): that issuance
+// already owns whatever key it is registering, and overwriting
+// the field would orphan its account.
 func ensureACMEAccountKey(m *acme.Manager, persist func([]byte) error) error {
+	acmeKeyMu.Lock()
+	defer acmeKeyMu.Unlock()
 	if key := m.AccountKey(); len(key) > 0 {
 		return persist(key)
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if m.Running() {
+		return errors.New(
+			"ACME issuance already running without a persisted account key; refusing to generate a second key")
+	}
+	pemBytes, err := generateACMEAccountKey()
 	if err != nil {
 		return err
 	}
-	der, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		return err
-	}
-	pemBytes := pem.EncodeToMemory(
-		&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	m.AccountKeyPEM = pemBytes
 	return persist(pemBytes)
 }

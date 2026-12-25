@@ -40,10 +40,156 @@ type miniAppSession struct {
 }
 
 type miniAppIdemRecord struct {
-	UserID   int64          `json:"user_id"`
-	BodyHash string         `json:"body_hash"`
-	Response map[string]any `json:"response"`
-	At       int64          `json:"at"`
+	UserID   int64  `json:"user_id"`
+	BodyHash string `json:"body_hash"`
+	Action   string `json:"action,omitempty"`
+	// Financial marks money-moving actions. Their records are
+	// evicted last: a flood of cheap actions (accept_rules,
+	// ticket replies) must never push a purchase record out of
+	// the cap and let its key replay as a second charge.
+	Financial bool           `json:"financial,omitempty"`
+	Response  map[string]any `json:"response"`
+	At        int64          `json:"at"`
+}
+
+// Money-moving mini-app actions; everything else mutating
+// (accept_rules, ticket_create, ticket_reply) is "cheap".
+var miniAppFinancialActions = map[string]bool{
+	"buy": true, "renew": true, "panel_buy": true,
+	"panel_charge": true, "panel_trial": true, "topup": true,
+	"gift": true,
+}
+
+const (
+	// Per-user record caps inside the 24h window: one buyer
+	// flooding distinct keys evicts only their own oldest
+	// records of the same class.
+	miniAppIdemPerUserFinancial = 100
+	miniAppIdemPerUserCheap     = 30
+	// Cheap records may occupy at most a fifth of the global
+	// cap, so financial records always keep the rest.
+	miniAppIdemCheapCap = miniAppIdemCap / 5
+)
+
+func (rec miniAppIdemRecord) financial() bool {
+	if rec.Financial || miniAppFinancialActions[rec.Action] {
+		return true
+	}
+	// Legacy records (before round 10) carry no action; an order
+	// id in the response still marks them financial.
+	_, hasOrder := rec.Response["order_id"]
+	return hasOrder
+}
+
+// miniAppIdemSanitized copies a response for storage without the
+// sensitive/heavy parts: the full buyer state (subscription
+// links, card number, balances — replay attaches fresh state
+// instead), the gateway pay_url and the card-payment note. A
+// detail_omitted marker lets the replay explain itself.
+func miniAppIdemSanitized(resp map[string]any) map[string]any {
+	stored := make(map[string]any, len(resp))
+	for k, v := range resp {
+		switch k {
+		case "session_token", "state":
+			// never stored
+		case "pay_url", "note":
+			stored["detail_omitted"] = true
+		default:
+			stored[k] = v
+		}
+	}
+	return stored
+}
+
+// miniAppIdemStore inserts rec under the caps. It runs before
+// saveState's prune (sales_bot_runtime.go), keeping the total at
+// or under miniAppIdemCap with this eviction order, so the
+// prune's plain oldest-first cap never has to fire on records
+// stored through here: cheap records go first, a cheap record is
+// refused rather than evicting a financial one, and per-user
+// floods evict only that user's oldest same-class records.
+func miniAppIdemStore(records map[string]miniAppIdemRecord, key string, rec miniAppIdemRecord, now int64) bool {
+	rec.Response = miniAppIdemSanitized(rec.Response)
+	for k, r := range records {
+		if r.At > 0 && r.At < now-86400 {
+			delete(records, k)
+			continue
+		}
+		// Scrub legacy records that still hold state/pay_url
+		// (only those; clean records cost no allocation).
+		for _, sensitive := range []string{"state", "pay_url", "note", "session_token"} {
+			if _, held := r.Response[sensitive]; held {
+				r.Response = miniAppIdemSanitized(r.Response)
+				records[k] = r
+				break
+			}
+		}
+	}
+	if _, exists := records[key]; exists {
+		records[key] = rec
+		return true
+	}
+	cheap := !rec.financial()
+	evictOldest := func(match func(string, miniAppIdemRecord) bool) bool {
+		oldestKey, found := "", false
+		var oldestAt int64
+		for k, r := range records {
+			if !match(k, r) {
+				continue
+			}
+			if !found || r.At < oldestAt || (r.At == oldestAt && k < oldestKey) {
+				oldestKey, oldestAt, found = k, r.At, true
+			}
+		}
+		if found {
+			delete(records, oldestKey)
+		}
+		return found
+	}
+	count := func(match func(string, miniAppIdemRecord) bool) int {
+		n := 0
+		for k, r := range records {
+			if match(k, r) {
+				n++
+			}
+		}
+		return n
+	}
+	sameUserClass := func(_ string, r miniAppIdemRecord) bool {
+		return r.UserID == rec.UserID && r.financial() != cheap
+	}
+	perUserCap := miniAppIdemPerUserFinancial
+	if cheap {
+		perUserCap = miniAppIdemPerUserCheap
+	}
+	for count(sameUserClass) >= perUserCap {
+		if !evictOldest(sameUserClass) {
+			break
+		}
+	}
+	isCheap := func(_ string, r miniAppIdemRecord) bool { return !r.financial() }
+	if cheap {
+		for count(isCheap) >= miniAppIdemCheapCap {
+			if !evictOldest(isCheap) {
+				break
+			}
+		}
+	}
+	for len(records) >= miniAppIdemCap {
+		if evictOldest(isCheap) {
+			continue
+		}
+		if cheap {
+			// Only financial records remain: refuse to store
+			// this cheap one instead of evicting a purchase.
+			return false
+		}
+		if !evictOldest(func(string, miniAppIdemRecord) bool { return true }) {
+			break
+		}
+	}
+	records[key] = rec
+	return true
 }
 
 var miniAppMutatingActions = map[string]bool{
@@ -292,13 +438,23 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 					"message": shopText(lang, "این درخواست قبلاً با مشخصات دیگری ثبت شده است.", "This request was already recorded with different details.")})
 				return
 			}
+			// Stored responses carry no state/pay_url/note (and
+			// legacy ones are scrubbed here, persisted by the
+			// deferred save): replay always attaches FRESH state.
+			rec.Response = miniAppIdemSanitized(rec.Response)
+			rt.state.MiniAppIdem[storeKey] = rec
 			payload := map[string]any{}
 			for k, v := range rec.Response {
 				payload[k] = v
 			}
+			omitted := payload["detail_omitted"] == true
+			delete(payload, "detail_omitted")
 			payload["replayed"] = true
-			if _, hasState := payload["state"]; hasState {
-				payload["state"] = rt.miniAppState(u)
+			payload["state"] = rt.miniAppState(u)
+			if omitted && payload["message"] == nil {
+				payload["message"] = shopText(lang,
+					"این سفارش قبلاً ثبت شده است؛ وضعیتش را در بخش سفارش‌ها ببینید و اگر پرداخت آنلاین نیمه‌مانده، از پشتیبانی کمک بگیرید.",
+					"This order was already recorded; check its status under Orders, and contact support if an online payment was left unfinished.")
 			}
 			if issuedSession != "" {
 				payload["session_token"] = issuedSession
@@ -310,24 +466,20 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			if captured == nil || capturedStatus != http.StatusOK {
 				return
 			}
+			// The rules gate refusal is not an executed action:
+			// storing it would replay "rules_required" for this
+			// key even after the buyer accepts the rules.
+			if captured["error"] == "rules_required" {
+				return
+			}
 			if rt.state.MiniAppIdem == nil {
 				rt.state.MiniAppIdem = map[string]miniAppIdemRecord{}
 			}
-			// Prune day-old records; cap the map.
-			for k, rec := range rt.state.MiniAppIdem {
-				if rec.At < now.Unix()-86400 {
-					delete(rt.state.MiniAppIdem, k)
-				}
-			}
-			stored := map[string]any{}
-			for k, v := range captured {
-				if k != "session_token" {
-					stored[k] = v
-				}
-			}
-			rt.state.MiniAppIdem[storeKey] = miniAppIdemRecord{
-				UserID: u.ID, BodyHash: bodyHash, Response: stored, At: now.Unix(),
-			}
+			miniAppIdemStore(rt.state.MiniAppIdem, storeKey, miniAppIdemRecord{
+				UserID: u.ID, BodyHash: bodyHash, Action: req.Action,
+				Financial: miniAppFinancialActions[req.Action],
+				Response:  miniAppIdemSanitized(captured), At: now.Unix(),
+			}, now.Unix())
 			rt.saveState()
 		}()
 	}
@@ -359,6 +511,13 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 	case "me":
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
 	case "coupon_check":
+		if strings.TrimSpace(req.CouponCode) == "" {
+			// An empty code used to quote the campaign price and
+			// read as "code valid" on the page.
+			writeJSON(http.StatusOK, map[string]any{"ok": false, "error": "coupon_empty",
+				"message": shopText(lang, "اول کد تخفیف را وارد کنید.", "Enter a discount code first.")})
+			return
+		}
 		plan, ok := rt.planByID(req.PlanID)
 		if !ok {
 			fail("plan_unavailable")
@@ -554,8 +713,9 @@ func (rt *salesBotRuntime) miniAppOrderResult(
 	writeJSON(http.StatusOK, payload)
 }
 
-// miniAppServers is the buyer-facing server status: only
-// online/offline counts, never names, addresses or node jargon.
+// miniAppServers is the buyer-facing server status: a single
+// any_online boolean (سرورها: آنلاین/آفلاین), never counts, names,
+// addresses or node jargon.
 //
 // The count is over ENABLED logical nodes in the seller's scope
 // (reseller: its allowed nodes; master: master-owned gateways'
@@ -566,7 +726,7 @@ func (rt *salesBotRuntime) miniAppOrderResult(
 // logical nodes are all disabled must not read "online" to buyers
 // (the old gateway-level count did all four).
 func (rt *salesBotRuntime) miniAppServers() map[string]any {
-	online, total := 0, 0
+	anyOnline := false
 	if rt.ws.db != nil {
 		allowed := map[string]bool{}
 		scoped := rt.ws.salesScope != ""
@@ -600,24 +760,23 @@ func (rt *salesBotRuntime) miniAppServers() map[string]any {
 			if !scoped && g.OwnerResellerID != "" {
 				continue // a reseller's node never serves master buyers
 			}
-			total++
 			if !g.Enabled {
 				continue
 			}
 			if isInternalGateway(g) {
 				if rt.ws.defaultEngine == nil || rt.ws.defaultNodeRunning() {
-					online++
+					anyOnline = true
 				}
 				continue
 			}
 			if g.ApprovalStatus == "approved" &&
 				g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
 				g.LastReportedStatus == "serving" {
-				online++
+				anyOnline = true
 			}
 		}
 	}
-	return map[string]any{"online": online, "total": total, "any_online": online > 0}
+	return map[string]any{"any_online": anyOnline}
 }
 
 // miniAppState is everything the page renders. No secrets, no other
@@ -731,6 +890,13 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		panel["min_charge"] = settings.MinCharge
 		panel["fixed_hourly"] = settings.FixedHourly
 		panel["user_hourly"] = settings.UserHourly
+		// The trial button label reads this; resolve exactly like
+		// provisionPanel does (shop setting, floor of 1 day).
+		trialDays := rt.shop().PanelTrialDays
+		if trialDays < 1 {
+			trialDays = 1
+		}
+		panel["trial_days"] = trialDays
 		if existing := rt.ws.resellerByTelegramID(u.ID); existing != nil {
 			balance := int64(0)
 			if wallet, _ := rt.ws.db.GetResellerWallet(existing.ID); wallet != nil {

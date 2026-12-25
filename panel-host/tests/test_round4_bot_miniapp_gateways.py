@@ -148,7 +148,8 @@ class Round4Test(unittest.TestCase):
         self.fund(conn, 111, 500000)
         expires = self.clock[0] + 3600
         conn.execute(
-            "UPDATE node_users SET auto_renew=1,expires_at=? "
+            "UPDATE node_users SET auto_renew=1,"
+            "auto_renew_max_amount=100000,expires_at=? "
             "WHERE id=?", (expires, user["id"]))
         conn.commit()
         self.assertEqual(dns_sales.process_auto_renew(

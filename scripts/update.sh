@@ -228,6 +228,24 @@ if (( WAS_ACTIVE )); then
 fi
 tar -C "$(dirname "$INSTALL_DIR")" -czf "$BACKUP_ARCHIVE" -- "$(basename "$INSTALL_DIR")" || die 'Backup failed; no files were replaced.'
 tar -tzf "$BACKUP_ARCHIVE" >/dev/null || die 'Backup verification failed; no files were replaced.'
+# Round 10: a manual start DURING the backup (service was
+# inactive, so we never stopped it) made the archive an
+# inconsistent live copy, and the still-running old process
+# then made the final `systemctl start` a no-op -- identity
+# health probed the OLD binary, declared the healthy update
+# failed and rolled it back. Detect it, stop it, and retake
+# the backup from the stopped install.
+if (( SERVICE_TOUCHED == 0 )) && systemctl is-active --quiet "$SERVICE"; then
+    info 'Service was started manually during the update; stopping it and retaking a consistent backup.'
+    WAS_ACTIVE=1
+    SERVICE_TOUCHED=1
+    systemctl stop "$SERVICE" || die 'Could not stop the manually started service; no files were replaced.'
+    if systemctl is-active --quiet "$SERVICE"; then
+        die 'Service remained active after stop; no files were replaced.'
+    fi
+    tar -C "$(dirname "$INSTALL_DIR")" -czf "$BACKUP_ARCHIVE" -- "$(basename "$INSTALL_DIR")" || die 'Backup failed; no files were replaced.'
+    tar -tzf "$BACKUP_ARCHIVE" >/dev/null || die 'Backup verification failed; no files were replaced.'
+fi
 BACKUP_READY=1
 info "Backup: $BACKUP_ARCHIVE"
 info "Backup SHA-256: $(sha256sum "$BACKUP_ARCHIVE" | awk '{ print $1 }')"
@@ -255,7 +273,12 @@ if (( SERVICE_TOUCHED == 0 )); then
     if (( WAS_ACTIVE )); then UNEXPECTED_ACTIVE=1; fi
 fi
 if (( WAS_ACTIVE )); then
-    if (( UNEXPECTED_ACTIVE )); then
+    # A manual start after our stop (round 10) leaves the OLD
+    # binary's process serving from the replaced inode:
+    # `systemctl start` would no-op and identity health would
+    # roll back a healthy update. Restart whenever anything is
+    # already active so the process provably runs the new file.
+    if (( UNEXPECTED_ACTIVE )) || systemctl is-active --quiet "$SERVICE"; then
         systemctl restart "$SERVICE" || die 'New service failed to start.'
     else
         systemctl start "$SERVICE" || die 'New service failed to start.'
@@ -416,6 +439,7 @@ ls -1dt "$BACKUP_DIR"/whiteprivatedns-update-*.tar.gz 2>/dev/null \
     | grep -vxF "$BACKUP_ARCHIVE" | tail -n +3 \
     | while IFS= read -r old_backup; do
         case "$old_backup" in
+            *"/../"*|*"/..") : ;;
             "$BACKUP_DIR"/whiteprivatedns-update-*.tar.gz)
                 rm -f -- "$old_backup" ;;
         esac

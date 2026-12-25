@@ -670,6 +670,21 @@ func main() {
 	if err := db.GetSetting("acme", &acmeState); err == nil && len(acmeState.AccountKeyPEM) > 0 {
 		acmeAccountKey = acmeState.AccountKeyPEM
 	}
+	// Seed+persist a fresh account key BEFORE the manager (and
+	// therefore any boot/dashboard/renewal issuance) exists
+	// (round 10): two generators racing produced two keys, one
+	// registered account orphaned and the other persisted.
+	if seeded, err := seedACMEAccountKey(acmeAccountKey,
+		func(key []byte) error {
+			return db.SetSetting("acme", struct {
+				AccountKeyPEM []byte `json:"account_key"`
+			}{AccountKeyPEM: key})
+		}); err != nil {
+		log.Printf("[ACME] account key could not be persisted before first registration: %v", err)
+		acmeAccountKey = seeded
+	} else {
+		acmeAccountKey = seeded
+	}
 	acmeDir := "/opt/whiteprivatedns/certs/acme"
 	if _, err := os.Stat("/opt/whiteprivatedns"); err != nil {
 		acmeDir = "certs/acme" // a non-installed (dev) run keeps its tree local
@@ -746,6 +761,15 @@ func main() {
 	// the panel-only topology too. If a separate node holds
 	// port 80 the attempt fails, is recorded in Persian, and
 	// retries — the panel itself never crash-loops over it.
+	// Renewal loop BEFORE boot issuance (round 10): its
+	// synchronous account-key ensure must precede any
+	// registration, not race the boot issuance goroutine.
+	stopRenewal := startACMERenewalLoop(acmeManager, db,
+		webServer.RenewIfDue,
+		webServer.RenewSubscriptionIfDue,
+		webServer.RenewDOTIfDue,
+	)
+	defer func() { close(stopRenewal) }()
 	webServer.StartACMEIfNeeded()
 
 	tlsConfig, err := service.LoadOrGenerateTLSConfig(tlsSettings)
@@ -850,21 +874,6 @@ func main() {
 	// flush interval.
 	stopFlusher := clientService.StartTrafficFlusher(0)
 	defer stopFlusher()
-
-	// Certificate renewal (v2.2.0): one check a day, covering every surface
-	// that carries its own certificate — the panel domain, the subscription
-	// portal's own pair, and the DoH/DoT transports' pair. NeedsRenewal reads
-	// each pair's leaf; when fewer than 30 days remain (or the pair is
-	// missing, e.g. a boot issuance that failed), one single-flighted issuance
-	// runs through the same path as the dashboard's Save — including the live
-	// hot-swap, so a renewal lands without a restart and never at a moment
-	// the operator has to be watching.
-	stopRenewal := startACMERenewalLoop(acmeManager, db,
-		webServer.RenewIfDue,
-		webServer.RenewSubscriptionIfDue,
-		webServer.RenewDOTIfDue,
-	)
-	defer func() { close(stopRenewal) }()
 
 	// Graceful-stop path shared by signals and service shutdown. Stop the private
 	// control endpoint first so no new mutation races with public listener drain.

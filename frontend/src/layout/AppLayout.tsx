@@ -386,7 +386,7 @@ export default function AppLayout() {
         key: 'who',
         disabled: true,
         label: (
-          <span>
+          <span title={username} style={{ display: 'inline-block', maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', verticalAlign: 'bottom' }}>
             <b>{username}</b>
             <Typography.Text type="secondary"> · {t('nav.masterPanel')}</Typography.Text>
           </span>
@@ -532,14 +532,16 @@ export default function AppLayout() {
               </Button>
             </Dropdown>
             <Dropdown trigger={['click']} menu={{ ...profileMenu, selectedKeys: [`theme:${mode}`] }} placement="bottomRight">
-              <Button type="text" aria-label={username} style={{ display: 'flex', alignItems: 'center', gap: 8, height: 40, paddingInline: 6 }}>
-                <Avatar size={28} style={{ background: 'rgba(34,211,238,0.16)', color: 'var(--neon, #22d3ee)', fontWeight: 700, fontSize: 13 }}>
+              <Button type="text" aria-label={username} title={username} style={{ display: 'flex', alignItems: 'center', gap: 8, height: 40, paddingInline: 6, maxWidth: mobile ? undefined : 240, minWidth: 0 }}>
+                <Avatar size={28} style={{ background: 'rgba(34,211,238,0.16)', color: 'var(--neon, #22d3ee)', fontWeight: 700, fontSize: 13, flex: 'none' }}>
                   {username.slice(0, 1).toUpperCase()}
                 </Avatar>
                 {!mobile && (
-                  <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: 1.15 }}>
-                    <span style={{ fontSize: 13.5 }}>{username}</span>
-                    <span style={{ fontSize: 11, opacity: 0.6 }}>{t('nav.masterPanel')}</span>
+                  <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: 1.15, minWidth: 0 }}>
+                    {/* A long username must truncate, not push the
+                        header (search/language) off the desktop bar. */}
+                    <span style={{ fontSize: 13.5, maxWidth: 170, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{username}</span>
+                    <span style={{ fontSize: 11, opacity: 0.6, whiteSpace: 'nowrap' }}>{t('nav.masterPanel')}</span>
                   </span>
                 )}
               </Button>
@@ -598,11 +600,14 @@ function WeakPasswordModal({ username, totp, onDone }: { username: string; totp:
         form={form}
         layout="vertical"
         initialValues={{ admin_username: username }}
-        onFinish={async (v: { admin_username?: string; current_password: string; admin_password: string; code?: string }) => {
+        onFinish={async (v: { admin_username?: string; current_password: string; admin_password: string; admin_password_confirm: string; code?: string }) => {
           if (busy) return
           setBusy(true)
           try {
-            const r = await post<{ token?: string }>('/api/config/server', v)
+            // The confirmation is a client-side typo guard only;
+            // it never rides to the backend.
+            const { admin_password_confirm: _confirm, ...payload } = v
+            const r = await post<{ token?: string }>('/api/config/server', payload)
             if (r.token) setToken(r.token)
             message.success(fa ? 'رمز عوض شد' : 'Password changed')
             onDone()
@@ -620,6 +625,25 @@ function WeakPasswordModal({ username, totp, onDone }: { username: string; totp:
           <Input.Password autoComplete="current-password" disabled={busy} />
         </Form.Item>
         <Form.Item name="admin_password" label={fa ? 'رمز جدید' : 'New password'} rules={[{ required: true, min: 10, message: fa ? 'رمز جدید حداقل ۱۰ نویسه باشد' : 'New password must be at least 10 characters' }]}>
+          <Input.Password autoComplete="new-password" disabled={busy} />
+        </Form.Item>
+        {/* Forced change with no way back in if mistyped: the
+            repeat field (same wording as Settings > Security)
+            must match before anything is sent. */}
+        <Form.Item
+          name="admin_password_confirm"
+          label={fa ? 'تکرار رمز جدید' : 'Confirm new password'}
+          dependencies={['admin_password']}
+          rules={[
+            { required: true, message: fa ? 'تکرار رمز جدید را وارد کنید' : 'Repeat the new password' },
+            ({ getFieldValue }) => ({
+              validator: (_, value) =>
+                !value || getFieldValue('admin_password') === value
+                  ? Promise.resolve()
+                  : Promise.reject(new Error(fa ? 'رمزها یکسان نیستند' : 'Passwords do not match')),
+            }),
+          ]}
+        >
           <Input.Password autoComplete="new-password" disabled={busy} />
         </Form.Item>
         {totp && (

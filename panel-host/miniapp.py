@@ -64,6 +64,16 @@ IDEM_WAIT_SECONDS = 30
 # count; they expire via IDEM_PENDING_TTL takeover).
 IDEM_MAX_ROWS_PER_USER = 200
 IDEM_MAX_ROWS_TOTAL = 20000
+# Money-moving actions: their completed rows are never
+# cap-pruned. The global cap used to delete OTHER buyers'
+# financial records (and a buyer minting fresh keys could
+# evict their own), so a lost-response replay re-executed
+# the charge. Financial rows leave only via retention age;
+# the caps bound the non-financial rows.
+IDEM_FINANCIAL_ACTIONS = frozenset((
+    "buy", "wallet/charge", "panel/charge", "panel/create",
+    "panel/trial", "trial", "wallet/transfer", "gift",
+    "sub/auto-renew"))
 # Completed responses replay for this long, then the row is
 # pruned: long enough for lost-response retries, short enough
 # that stored results do not linger for a week.
@@ -389,28 +399,42 @@ class MiniApp:
             "(scope=? AND telegram_user_id=? AND idem_key=?)",
             (now - 86400, self.scope, str(user_id),
              keep_key or ""))
+        financial = tuple(sorted(IDEM_FINANCIAL_ACTIONS))
+        placeholders = ",".join("?" * len(financial))
+        # Caps count only prunable (non-financial) rows: a
+        # financial record is never evicted to make room, by
+        # its owner minting keys or by anyone else filling
+        # the global table.
         user_cap = max(0, IDEM_MAX_ROWS_PER_USER - reserve_room)
         count = conn.execute(
             "SELECT COUNT(*) AS c FROM miniapp_idempotency "
-            "WHERE scope=? AND telegram_user_id=?",
-            (self.scope, str(user_id))).fetchone()["c"]
+            "WHERE scope=? AND telegram_user_id=? "
+            "AND action NOT IN (%s)" % placeholders,
+            (self.scope, str(user_id)) + financial
+        ).fetchone()["c"]
         if count > user_cap:
             conn.execute(
                 "DELETE FROM miniapp_idempotency WHERE rowid IN ("
                 "SELECT rowid FROM miniapp_idempotency WHERE "
                 "scope=? AND telegram_user_id=? AND state='done' "
-                "ORDER BY created_at ASC, rowid ASC LIMIT ?)",
-                (self.scope, str(user_id), count - user_cap))
+                "AND action NOT IN (%s) "
+                "ORDER BY created_at ASC, rowid ASC LIMIT ?)"
+                % placeholders,
+                (self.scope, str(user_id)) + financial
+                + (count - user_cap,))
         total_cap = max(0, IDEM_MAX_ROWS_TOTAL - reserve_room)
         total = conn.execute(
-            "SELECT COUNT(*) AS c FROM miniapp_idempotency"
-        ).fetchone()["c"]
+            "SELECT COUNT(*) AS c FROM miniapp_idempotency "
+            "WHERE action NOT IN (%s)" % placeholders,
+            financial).fetchone()["c"]
         if total > total_cap:
             conn.execute(
                 "DELETE FROM miniapp_idempotency WHERE rowid IN ("
                 "SELECT rowid FROM miniapp_idempotency WHERE "
-                "state='done' ORDER BY created_at ASC, rowid ASC "
-                "LIMIT ?)", (total - total_cap,))
+                "state='done' AND action NOT IN (%s) "
+                "ORDER BY created_at ASC, rowid ASC "
+                "LIMIT ?)" % placeholders,
+                financial + (total - total_cap,))
 
     def _idem_reserve(self, conn, user_id, key, action="",
                       fingerprint=""):
@@ -653,30 +677,15 @@ class MiniApp:
             "auto_renew": bool(user["auto_renew"])
             if "auto_renew" in user.keys() else False,
             "auto_renew_price": self._auto_renew_price(conn, user),
+            "auto_renew_max_amount": int(
+                user["auto_renew_max_amount"] or 0)
+            if "auto_renew_max_amount" in user.keys() else 0,
         }
 
     def _auto_renew_price(self, conn, user):
         """Price auto-renew will charge (the original offer),
         or None when it cannot be known in advance."""
-        try:
-            owner = user["reseller_id"] or MAIN
-            original = conn.execute(
-                "SELECT offer_id FROM sales_orders WHERE owner=? "
-                "AND telegram_user_id=? AND kind='dns' AND "
-                "status='approved' AND (provisioned_user_id=? OR "
-                "renew_user_id=?) ORDER BY decided_at DESC, "
-                "created_at DESC LIMIT 1",
-                (owner, str(user["telegram_user_id"]),
-                 user["id"], user["id"])).fetchone()
-            if original is None:
-                return None
-            offer = dns_sales.get_offer(conn, original["offer_id"])
-            if offer is None:
-                return None
-            price = dns_sales.offer_price(conn, offer)
-            return int(price) if price and price > 0 else None
-        except Exception:
-            return None
+        return dns_sales.auto_renew_price(conn, user)
 
     def _trial_claimed(self, conn, scope, user_id):
         try:
@@ -1549,20 +1558,24 @@ class MiniApp:
                 raise MiniAppError("اشتراک پیدا نشد.", 404)
             if name == "sub/auto-renew":
                 if body.get("enabled"):
+                    # Consent is to a specific amount: it is
+                    # stored as the ceiling, and a later price
+                    # rise stops auto-renew instead of charging
+                    # more. Unknown price = cannot enable.
                     price = self._auto_renew_price(conn, sub)
-                    if price is not None and _amount(
-                            body.get("confirm_amount")) != price:
+                    if price is None:
+                        raise MiniAppError(
+                            "مبلغ تمدید خودکار مشخص نیست و "
+                            "فعلاً نمی‌شود روشنش کرد.")
+                    if _amount(body.get(
+                            "confirm_amount")) != price:
                         raise MiniAppError(
                             "مبلغ تمدید خودکار را تأیید کنید.")
-                    if price is None and \
-                            body.get("confirm") is not True:
-                        raise MiniAppError(
-                            "تمدید خودکار را تأیید کنید.")
-                conn.execute(
-                    "UPDATE node_users SET auto_renew=?,updated_at=? "
-                    "WHERE id=?",
-                    (1 if body.get("enabled") else 0,
-                     self.app.now(), sub["id"]))
+                    dns_sales.set_auto_renew(
+                        conn, sub, True, self.app.now())
+                else:
+                    dns_sales.set_auto_renew(
+                        conn, sub, False, self.app.now())
                 result = {"message": "✅ تمدید خودکار %s شد." % (
                     "روشن" if body.get("enabled") else "خاموش")}
                 self._idem_checkpoint(conn, result)
@@ -2271,7 +2284,7 @@ function vPanel(){
   'style="flex:1;min-width:150px"><button onclick="chargePanel()">➕ شارژ کیف پول پنل</button></div>'+
   '<p class="muted">حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
   '<a class="btn-link" href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">ورود به پنل</a>'+
-  '<button class="ghost block" onclick="copyPanelInfo()">📋 کپی اطلاعات ورود</button>'+
+  '<button class="ghost block" onclick="copyPanelInfo()">📋 کپی آدرس و نام کاربری (بدون رمز)</button>'+
   '<p class="muted"><b>قدم بعدی:</b><br>۱. وارد پنل شوید و رمز را عوض کنید.<br>'+
   '۲. کیف پول پنل را شارژ نگه دارید تا کاربران فعال بمانند.<br>'+
   '۳. ربات فروش و پلن‌ها را از داخل پنل تنظیم کنید.</p>'+
@@ -2318,8 +2331,14 @@ function openSheet(html){
  if(!alreadyOpen)sheetReturnFocus=captureFocus();
  $("sheetBox").innerHTML=html;$("sheet").className="sheet open";
  if(innerFocus&&restoreFocus(innerFocus))return;
- const first=$("sheetBox").querySelector(
-  "input,textarea,select,button:not([disabled])");
+ /* Initial focus goes to an explicit target or the first
+    button, never a text field: the buy sheet used to open
+    focused on the discount-code input with the keyboard up,
+    covering the payment methods. */
+ const box=$("sheetBox");
+ const first=box.querySelector("[data-autofocus]")||
+  box.querySelector("button:not([disabled])")||
+  box.querySelector("input,textarea,select");
  if(first)first.focus();}
 window.closeSheet=()=>{$("sheet").className="sheet";
  restoreFocus(sheetReturnFocus);sheetReturnFocus=null;};
@@ -2524,7 +2543,7 @@ async function simple(path,body,after){
  busy=false;}
 window.chargePanelAmt=amt=>{const i=$("panelAmt");if(i)i.value=amt;chargePanel();};
 window.copyPanelInfo=()=>{const p=data.panel&&data.panel.panel;if(!p)return;
- copyText("نام پنل: "+p.username+"\\nآدرس ورود: "+p.login_url+"\\nنام کاربری: "+p.username);};
+ copyText("نام پنل: "+p.username+"\\nآدرس ورود: "+p.login_url+"\\nنام کاربری: "+p.username+"\\nرمز عبور در این کپی نیست؛ هنگام تحویل یا بازنشانی رمز نشان داده می‌شود.");};
 window.claimTrial=()=>simple("trial",{});
 window.panelTrial=()=>simple("panel/trial",{});
 window.createPanel=()=>{
@@ -2596,15 +2615,16 @@ window.autoRenew=(id,on)=>{
  const price=s&&s.auto_renew_price;
  openSheet('<h2 style="margin:0 0 8px">تمدید خودکار</h2>'+
  '<p class="muted">'+(price?
-  'نزدیک انقضا، مبلغ <b class="price">'+fa(price)+
+  'نزدیک انقضا، حداکثر مبلغ <b class="price">'+fa(price)+
   ' تومان</b> از کیف پول شما کم و اشتراک با همان پلن '+
-  'تمدید می‌شود.':
-  'نزدیک انقضا، مبلغ پلن فعلی از کیف پول شما کم و '+
-  'اشتراک تمدید می‌شود.')+'</p>'+
- '<button class="block" data-sub="'+esc(id)+'" '+
- 'onclick="confirmAutoRenew(this.dataset.sub,'+(price||0)+')">✅ تأیید تمدید خودکار</button><br>'+
+  'تمدید می‌شود. اگر قیمت پلن بیشتر شود، تمدید خودکار '+
+  'انجام نمی‌شود و به شما اطلاع داده می‌شود.':
+  'مبلغ تمدید خودکار این اشتراک مشخص نیست و فعلاً '+
+  'نمی‌شود روشنش کرد.')+'</p>'+
+ (price?'<button class="block" data-sub="'+esc(id)+'" '+
+ 'onclick="confirmAutoRenew(this.dataset.sub,'+price+')">✅ تأیید تمدید خودکار</button><br>':'')+
  '<button class="ghost block" onclick="closeSheet()">'+
- 'انصراف</button>');};
+ (price?'انصراف':'بستن')+'</button>');};
 window.confirmAutoRenew=async(id,price)=>{closeSheet();
  await simple("sub/auto-renew",{sub_id:id,enabled:true,
   confirm:true,confirm_amount:price||undefined});};

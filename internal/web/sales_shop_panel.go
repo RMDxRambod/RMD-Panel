@@ -587,6 +587,33 @@ func (ws *WebServer) resellerByTelegramID(tgID int64) *database.Reseller {
 	return nil
 }
 
+// panelTrialDays is the one resolution of the panel-trial
+// duration (round 10): the shop setting with a floor of 1 day.
+// Provisioning, the bot button label and the mini-app state
+// (trial_days) all read the duration through here / this rule,
+// so the label can never promise a different length than the
+// trial actually granted.
+func (rt *salesBotRuntime) panelTrialDays() int {
+	days := rt.shop().PanelTrialDays
+	if days < 1 {
+		days = 1
+	}
+	return days
+}
+
+// panelTrialLabel is the buyer-facing trial button label with
+// the real configured duration (was hardcoded to 1 day).
+func (rt *salesBotRuntime) panelTrialLabel(lang string) string {
+	days := rt.panelTrialDays()
+	if lang == "fa" {
+		return fmt.Sprintf("🧪 تست پنل (%d روز)", days)
+	}
+	if days == 1 {
+		return "🧪 Panel trial (1 day)"
+	}
+	return fmt.Sprintf("🧪 Panel trial (%d days)", days)
+}
+
 // provisionPanel creates (or returns) the buyer's PAYG panel.
 func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*database.Reseller, string, error) {
 	ws := rt.ws
@@ -638,10 +665,7 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 	}
 	wallet := &database.ResellerWallet{ResellerID: reseller.ID, CreatedAt: now, UpdatedAt: now}
 	if trial {
-		days := rt.shop().PanelTrialDays
-		if days < 1 {
-			days = 1
-		}
+		days := rt.panelTrialDays()
 		maxUsers := rt.shop().PanelTrialCap
 		if maxUsers < 1 {
 			maxUsers = 5
@@ -955,7 +979,7 @@ func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser)
 				sbFormatPrice(settings.PanelMinBalance, lang)))
 		rows = append(rows, []map[string]any{
 			kbButton(shopText(lang, "🖥 خرید پنل", "🖥 Buy panel"), "panel:buy"),
-			kbButton(shopText(lang, "🧪 تست پنل (۱ روز)", "🧪 Panel trial (1 day)"), "panel:trial"),
+			kbButton(rt.panelTrialLabel(lang), "panel:trial"),
 		})
 	}
 	rows = append(rows, sbMainRow(lang))

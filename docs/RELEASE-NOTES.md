@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.52
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.52
+
+- **دور دهم ممیزی**: دکمه تأیید مودال‌های پنل هاست که از دور ششم مرده بود درست شد؛ restore بکاپ دارای گواهی ACME کار می‌کند؛ احراز نود هاست امضای Ed25519 و instance را الزامی می‌کند و چرخه credential سفت شد؛ race PAYG هاست و بچ PAYG سرور همه‌یا‌هیچ شد؛ سفارش provisioning گیرکرده خودکار بازیابی می‌شود؛ verify درگاه‌ها هم‌سطح و سخت‌گیرانه و tx یکتا شد؛ idempotency مینی‌اپ هر دو پنل رکورد مالی را از تخلیه محافظت و پاسخ حساس را ذخیره نمی‌کند؛ auto-renew سقف مبلغ تأییدشده دارد؛ کد هدیه ایمپورت‌شده نامحدود نمی‌شود.
+- **نصب و نود**: race کلید ACME، هوک ssl_issue وابسته به وضعیت لحظه اجرا، گارد آپدیت بدون پنجره، symlink backups در rmd backup، traversal backup_dir helper، اثبات stop rollback، containment با ancestor symlink، data_dir سفارشی و staged update، چرخش لاگ، rmd port هم‌رفتار daemon، join_code_file، update.sh شروع دستی، موفقیت دروغین installer، uninstall کامل، snapshot تننت اتمیک بدون ریست سقف فشار، قفل agent per-connection، retry دانلود نود با backoff و resume و پیش‌چک دیسک، fsync state.
+- **خریدار**: تکرار رمز مودال اجباری، وضعیت سفارش فارسی، کد خالی بدون موفقیت دروغین، برچسب تست پنل داینامیک، شمارش سرور از API خریدار حذف، پاسخ خالی تیکت با بازخورد، موجودی کیف پول خاموش پنهان، thread body هاست سقف‌دار، کش heartbeat هاست، تب تم کیبوردپذیر، کپی DNS ناموجود صادقانه، وضعیت عمومی فقط تجمیعی، شیت خرید بدون کیبورد خودکار، برچسب کپی صادقانه، برند بلند و نام کاربری بلند بدون سرریز، نام سرویس قفل از UI حذف.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.52: tenth audit round. Host confirm modals fixed, ACME-cert backup restore, signed node auth on host with tightened credential lifecycle, host PAYG race and all-or-nothing server PAYG batch, stuck provisioning recovery, strict gateway verification with unique tx, financial-record-safe mini-app idempotency without sensitive replay, auto-renew price cap, bounded imported gift codes, ACME key race, runtime-state ssl hooks, windowless update guard, rmd backup symlink guard, helper traversal, verified rollback stop, symlinked-ancestor containment, custom data_dir staged updates, log rotation recovery, daemon-consistent rmd port, atomic tenant snapshot without pressure-cap reset, per-connection agent apply, node update backoff/resume/disk preflight, state fsync, buyer UX fixes. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.51
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

@@ -74,12 +74,16 @@ func TestRound8MiniAppEffectiveSubStatus(t *testing.T) {
 // Round 8 (mini app servers): degraded / empty-status / stale
 // gateways and gateways whose logical nodes are disabled read
 // "online". Only an enabled logical node in scope on a serving
-// (or internal-running) gateway counts.
+// (or internal-running) gateway counts. Round 10: the buyer API
+// exposes only any_online, never the counts.
 func TestRound8MiniAppServersServingEnabledNodeScope(t *testing.T) {
 	h := newShopHarness(t)
 	rt := &salesBotRuntime{ws: h.ws}
 	base := rt.miniAppServers()
-	baseOnline, baseTotal := base["online"].(int), base["total"].(int)
+	if len(base) != 1 {
+		t.Fatalf("servers = %v, want only any_online", base)
+	}
+	baseAny, _ := base["any_online"].(bool)
 	now := time.Now().Unix()
 	gw := func(id, owner, status string, heartbeat int64) {
 		t.Helper()
@@ -106,21 +110,23 @@ func TestRound8MiniAppServersServingEnabledNodeScope(t *testing.T) {
 	node("r8-n-empty", "r8-gw-empty", true)
 	gw("r8-gw-stale", "", "serving", now-3600)
 	node("r8-n-stale", "r8-gw-stale", true)
-	gw("r8-gw-serving", "", "serving", now)
-	node("r8-n-serving", "r8-gw-serving", true)
-	node("r8-n-serving-off", "r8-gw-serving", false)
 	gw("r8-gw-alloff", "", "serving", now)
 	node("r8-n-alloff", "r8-gw-alloff", false)
 	// A reseller's serving node never serves master buyers.
 	gw("r8-gw-reseller", "r8-reseller", "serving", now)
 	node("r8-n-reseller", "r8-gw-reseller", true)
 
+	// Degraded/empty/stale/all-disabled/reseller-owned add no
+	// online server for master buyers.
 	got := rt.miniAppServers()
-	// Enabled in-scope nodes: degraded, empty, stale, serving = +4
-	// total; only serving is online = +1.
-	if got["total"].(int) != baseTotal+4 || got["online"].(int) != baseOnline+1 {
-		t.Errorf("master servers = %v, want total %d online %d (base %v)",
-			got, baseTotal+4, baseOnline+1, base)
+	if got["any_online"] != baseAny {
+		t.Errorf("master servers = %v, want any_online unchanged from base %v", got, base)
+	}
+	gw("r8-gw-serving", "", "serving", now)
+	node("r8-n-serving", "r8-gw-serving", true)
+	node("r8-n-serving-off", "r8-gw-serving", false)
+	if got = rt.miniAppServers(); got["any_online"] != true {
+		t.Errorf("master servers = %v, want any_online true with a serving node", got)
 	}
 
 	// Reseller scope: only its allowed enabled nodes; a disabled
@@ -134,8 +140,21 @@ func TestRound8MiniAppServersServingEnabledNodeScope(t *testing.T) {
 	}
 	h.ws.salesScope = "r8-reseller"
 	got = rt.miniAppServers()
-	if got["total"].(int) != 2 || got["online"].(int) != 1 {
-		t.Errorf("reseller servers = %v, want total 2 online 1", got)
+	if got["any_online"] != true {
+		t.Errorf("reseller servers = %v, want any_online true (serving allowed)", got)
+	}
+	// Without the serving node allowed, degraded + disabled
+	// allowed nodes read offline.
+	reseller, err := h.ws.db.GetReseller("r8-reseller")
+	if err != nil || reseller == nil {
+		t.Fatalf("GetReseller: %v %v", reseller, err)
+	}
+	reseller.AllowedNodeIDs = []string{"r8-n-alloff", "r8-n-degraded"}
+	if err := h.ws.db.SaveReseller(*reseller); err != nil {
+		t.Fatal(err)
+	}
+	if got = rt.miniAppServers(); got["any_online"] != false {
+		t.Errorf("reseller servers = %v, want any_online false without a serving allowed node", got)
 	}
 	h.ws.salesScope = ""
 }

@@ -148,6 +148,33 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, routeOutcome) 
 	return nil, routeUnknown
 }
 
+// routeAndLock routes under every tenant's publish read lock
+// (round 10) and keeps the chosen tenant's lock held for the
+// caller to serve under: routing reads clients/matcher/
+// allow_all, and a snapshot publish must not interleave with
+// either the decision or the serve. Non-chosen tenants are
+// unlocked before returning; on a non-OK outcome everything is
+// unlocked and the returned func is a no-op.
+func (rt *routingTable) routeAndLock(ip, domain string) (*tenantRuntime, routeOutcome, func()) {
+	noop := func() {}
+	if rt == nil {
+		return nil, routeUnknown, noop
+	}
+	for _, id := range rt.order {
+		rt.tenants[id].publishMu.RLock()
+	}
+	tenant, outcome := rt.route(ip, domain)
+	for _, id := range rt.order {
+		if outcome != routeOK || rt.tenants[id] != tenant {
+			rt.tenants[id].publishMu.RUnlock()
+		}
+	}
+	if outcome != routeOK || tenant == nil {
+		return tenant, outcome, noop
+	}
+	return tenant, outcome, tenant.publishMu.RUnlock
+}
+
 // gatewayDNSHandler is the single DNS entry point (53 UDP/TCP, plus DoT
 // when configured) dispatching to tenant handlers.
 type gatewayDNSHandler struct {
@@ -173,7 +200,8 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 	if r != nil && len(r.Question) == 1 {
 		domain = strings.TrimSuffix(strings.ToLower(r.Question[0].Name), ".")
 	}
-	tenant, outcome := g.agent.table.Load().route(clientIP, domain)
+	tenant, outcome, unlock := g.agent.table.Load().routeAndLock(clientIP, domain)
+	defer unlock()
 	if outcome != routeOK || tenant == nil {
 		g.agent.refusedDNS.Add(1)
 		resp := new(dns.Msg)
@@ -195,7 +223,8 @@ func (g *gatewayDNSHandler) processQuery(r *dns.Msg, clientIP string) *dns.Msg {
 	if r != nil && len(r.Question) == 1 {
 		domain = strings.TrimSuffix(strings.ToLower(r.Question[0].Name), ".")
 	}
-	tenant, outcome := g.agent.table.Load().route(clientIP, domain)
+	tenant, outcome, unlock := g.agent.table.Load().routeAndLock(clientIP, domain)
+	defer unlock()
 	if outcome != routeOK || tenant == nil {
 		g.agent.refusedDNS.Add(1)
 		resp := new(dns.Msg)
@@ -285,19 +314,24 @@ func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*p
 	if !isTLS && hostname != "" && a.isPortalHostname(hostname) {
 		return &proxy.Route{TenantID: "portal", LocalHTTP: a.portal()}, true
 	}
-	tenant, outcome := a.table.Load().route(clientIP, hostname)
+	tenant, outcome, unlock := a.table.Load().routeAndLock(clientIP, hostname)
 	if outcome != routeOK || tenant == nil {
+		unlock()
 		return nil, false
 	}
+	// Read the matcher under the publish lock so the route
+	// decision and the relay closures start from one snapshot.
+	routeMatcher := tenant.currentMatcher()
+	unlock()
 	return &proxy.Route{
 		TenantID: tenant.id,
 		Access:   tenant.clients,
 		ClientDomainAllowed: func(c *database.Client, host string) bool {
-			action, _ := tenant.currentMatcher().MatchForClientProfile(host, c.ProfilePlan, c.CustomPolicies)
+			action, _ := routeMatcher.MatchForClientProfile(host, c.ProfilePlan, c.CustomPolicies)
 			return action == matcher.ActionProxy
 		},
 		PublicDomainAllowed: func(host string) bool {
-			action, _ := tenant.currentMatcher().Match(host)
+			action, _ := routeMatcher.Match(host)
 			return action == matcher.ActionProxy
 		},
 		OnTraffic:    func(delta uint64) { tenant.addTraffic(delta) },
