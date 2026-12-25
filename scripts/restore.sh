@@ -22,7 +22,8 @@ parser.add_argument('archive', type=Path, help='whiteprivatedns-backup-*.tar.gz 
 parser.add_argument('--yes', '-y', action='store_true', help='confirm replacement without a prompt; current data is still backed up')
 parser.add_argument('--check', action='store_true', help='validate archive layout without changing files or stopping the service')
 parser.add_argument('--data-dir', type=Path, help='data-only restore to an existing disposable/offline directory; no service control')
-parser.add_argument('--rmd-panel', action='store_true', help='restore into the RMD PANEL install (/opt/rmd-panel, service rmd-panel) instead of the legacy /opt/whiteprivatedns layout; auto-detected when only that install exists')
+parser.add_argument('--rmd-panel', action='store_true', help='restore into the RMD PANEL install (/opt/rmd-panel, service rmd-panel)')
+parser.add_argument('--legacy', action='store_true', help='restore into the legacy /opt/whiteprivatedns layout (service whiteprivatedns)')
 args = parser.parse_args()
 NAMES = ('config.json', 'data.db', 'master.key', 'certs')
 MAX_BYTES = 2 * 1024**3
@@ -104,7 +105,17 @@ def stage_archive(archive, stage):
                 fail('Not an uninstall backup: unexpected archive member.')
             if name in seen:
                 fail('Archive contains duplicate members.')
-            if not (member.isfile() or member.isdir()) or (parts[0] != 'certs' and not member.isfile()):
+            if member.issym() and parts[0] == 'certs' and len(parts) > 1:
+                # Versioned cert pairs store canonical paths as
+                # symlinks through a .current generation link.
+                # Accept only relative links that stay inside
+                # certs/; they are materialized as regular files
+                # below, never recreated as links.
+                link = member.linkname
+                if (not link or link.startswith('/') or '\\' in link
+                        or any(part == '..' for part in link.split('/'))):
+                    fail('Archive contains an unsafe certificate link.')
+            elif not (member.isfile() or member.isdir()) or (parts[0] != 'certs' and not member.isfile()):
                 fail('Archive links, special files and invalid directories are not supported.')
             if name == 'certs' and not member.isdir():
                 fail('certs must be a directory.')
@@ -116,8 +127,12 @@ def stage_archive(archive, stage):
         if not {'data.db', 'master.key'}.issubset(seen):
             fail('Backup must contain both data.db and master.key; never restore them separately.')
         # Copy bytes, not archive metadata: owners, links and modes are not trusted.
+        links = []
         for member, name in entries:
             output = stage / name
+            if member.issym():
+                links.append((member, name))
+                continue
             if member.isdir():
                 output.mkdir(parents=True, exist_ok=True, mode=0o700)
             else:
@@ -128,6 +143,30 @@ def stage_archive(archive, stage):
                     os.fsync(dst.fileno())
                 if output.stat().st_size != member.size:
                     fail('Archive file is truncated.')
+        # Materialize cert symlinks as copies of their in-archive
+        # target (following .current generation links), so the
+        # restored tree is plain files only.
+        for member, name in links:
+            target = (stage / name).parent / member.linkname
+            for _ in range(8):
+                if target.is_file() and not target.is_symlink():
+                    break
+                # Chain through another archived link entry.
+                rel = target.relative_to(stage).as_posix() \
+                    if target.is_relative_to(stage) else None
+                nxt = next((m for m, n in links if n == rel), None)
+                if nxt is None:
+                    break
+                target = target.parent / nxt.linkname
+            if not target.is_file() or target.is_symlink() \
+                    or not target.resolve().is_relative_to(stage.resolve()):
+                fail('Certificate link target is missing from the archive.')
+            output = stage / name
+            output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with open(target, 'rb') as src, output.open('xb') as dst:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
         for name in ('data.db', 'master.key'):
             if not (stage / name).stat().st_size:
                 fail('Database and key must not be empty.')
@@ -155,10 +194,20 @@ def run():
         # the service user can read.
         rmd_target = Path('/opt/rmd-panel')
         legacy_target = Path('/opt/whiteprivatedns')
+        if args.rmd_panel and args.legacy:
+            fail('Pass only one of --rmd-panel and --legacy.')
+        rmd_exists = (rmd_target / 'rmd-panel').is_file()
+        legacy_exists = (legacy_target / 'whiteprivatedns').is_file()
+        if not data_only and rmd_exists and legacy_exists \
+                and not (args.rmd_panel or args.legacy):
+            # Both layouts installed: auto-detection picked the
+            # legacy one and restored panel data into the wrong
+            # install. The destination must be explicit.
+            fail('Both /opt/rmd-panel and /opt/whiteprivatedns exist; '
+                 'pass --rmd-panel or --legacy to choose the restore '
+                 'destination explicitly. Nothing was changed.')
         use_rmd = args.rmd_panel or (
-            not data_only
-            and (rmd_target / 'rmd-panel').is_file()
-            and not (legacy_target / 'whiteprivatedns').is_file())
+            not data_only and rmd_exists and not legacy_exists)
         service = 'rmd-panel' if use_rmd else 'whiteprivatedns'
         binary = 'rmd-panel' if use_rmd else 'whiteprivatedns'
         target = Path(os.path.abspath(
@@ -179,12 +228,26 @@ def run():
                  + "; a restore may have been interrupted mid-swap. "
                  "Inspect the journal and the pre-restore backup it names, "
                  "finish or undo that restore by hand, then remove the journal.")
-        lock_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+        # Shared per-install lock with installer/helper/CLI/
+        # update/uninstall for this layout, so a restore cannot
+        # interleave with an update on the same install. Data-only
+        # restores lock beside the target directory.
+        if data_only:
+            lock_path = target.parent / ('.' + target.name + '-install.lock')
+        elif use_rmd:
+            lock_path = Path('/run/lock/rmd-panel-install.lock')
+        else:
+            lock_path = Path('/run/lock/whiteprivatedns-install.lock')
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if lock_path.is_symlink():
+            fail('Install lock path is a symlink; refusing to use it.')
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(lock_fd)
-            fail('Another restore is already using this directory.')
+            fail('Another install/update/restore operation is already '
+                 'running for this install; nothing was changed.')
         for name in NAMES:
             path = target / name
             if path.exists() or path.is_symlink():

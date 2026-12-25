@@ -69,6 +69,16 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# Shared per-install lock with installer/update/restore/migrate.
+if command -v flock >/dev/null 2>&1; then
+    mkdir -p /run/lock 2>/dev/null || true
+    exec 9>/run/lock/whiteprivatedns-install.lock
+    if ! flock -n 9; then
+        echo -e "${RED}Error: Another install/update/uninstall operation is already running; nothing was changed.${NC}"
+        exit 1
+    fi
+fi
+
 echo -e "${RED}${BOLD}=========================================================================${NC}"
 echo -e "${RED}${BOLD} WhitePrivateDns Clean & Complete Uninstaller${NC}"
 echo -e "${RED}${BOLD}=========================================================================${NC}"

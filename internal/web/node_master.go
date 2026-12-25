@@ -1090,14 +1090,27 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code.UsedAt != 0 {
-		// Idempotent retry: same code + same instance returns the
-		// same provisional (or undelivered final) credential.
-		if gateway.InstanceID == rep.InstanceID {
+		// Idempotent retry: same code + same instance + the EXACT
+		// identity key registered at join returns the same
+		// provisional (or undelivered final) credential (round 7:
+		// instance alone was enough, so anyone holding a leaked
+		// code + instance id could sign with their own key and
+		// collect the credential). Once the credential has been
+		// used (a heartbeat cleared the plaintext copy) the join
+		// code is dead: credential stays "" and this is a conflict.
+		if gateway.InstanceID == rep.InstanceID && gateway.PublicKey != "" &&
+			strings.EqualFold(signedKey, strings.TrimSpace(gateway.PublicKey)) {
 			approval := gateway.ApprovalStatus
 			credential, status := "", ""
 			if approval == database.GatewayPendingApproval && gateway.ProvisionalCredential != "" {
 				credential, status = gateway.ProvisionalCredential, "pending_approval"
-			} else if approval == database.GatewayApproved && gateway.PendingCredential != "" {
+			} else if approval == database.GatewayApproved && gateway.PendingCredential != "" &&
+				gateway.ProvisionalCredential != "" {
+				// Final undelivered AND provisional never used: if
+				// the node already heartbeated with the provisional,
+				// the final credential is delivered by heartbeat,
+				// never again by the join code (a rotation's pending
+				// credential likewise stays unreachable here).
 				credential, status = gateway.PendingCredential, "approved"
 			}
 			if credential != "" {
@@ -1304,6 +1317,23 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	gateway = fresh
+	if kind == "provisional" && gateway.ProvisionalCredential != "" {
+		// The provisional credential has been collected and used:
+		// drop its plaintext copy so the one-time join code can
+		// never re-deliver it (round 7). The hash stays — heartbeat
+		// auth is unaffected.
+		gatewayMu.Lock()
+		if cur, err := ws.db.GetGateway(gateway.ID); err == nil && cur != nil &&
+			cur.ProvisionalCredentialHash == digest && cur.ProvisionalCredential != "" {
+			cur.ProvisionalCredential = ""
+			if err := ws.db.SaveGateway(*cur); err == nil {
+				gateway.ProvisionalCredential = ""
+			} else {
+				log.Printf("[Node] provisional plaintext cleanup for gateway %s failed: %v", gateway.ID, err)
+			}
+		}
+		gatewayMu.Unlock()
+	}
 	approval := gateway.ApprovalStatus
 	if approval != database.GatewayApproved {
 		config, configErr := ws.gatewayConfigErr(gateway, now)

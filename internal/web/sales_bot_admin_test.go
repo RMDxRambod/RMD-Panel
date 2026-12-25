@@ -186,11 +186,20 @@ func TestSalesBotAdminDashboardFlow(t *testing.T) {
 		Passphrase: "test-passphrase-123", IntervalHours: 24,
 	})
 	cb(111, "admin", "adm:backup:go")
-	if text := fake.lastTextTo(111); !strings.Contains(text, "بکاپ رمزگذاری‌شده") {
-		t.Errorf("backup result missing: %q", text)
-	}
-	if len(fake.find("sendDocument", sbTestToken2)) == 0 {
-		t.Error("backup document not sent via the backup bot")
+	// Round 7: the backup runs outside salesBotMu; poll for the
+	// result message + document.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if strings.Contains(fake.lastTextTo(111), "بکاپ رمزگذاری‌شده") &&
+			len(fake.find("sendDocument", sbTestToken2)) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("backup result missing: %q docs=%d", fake.lastTextTo(111),
+				len(fake.find("sendDocument", sbTestToken2)))
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Settings: card/prices/contact/alert/status with edit buttons,

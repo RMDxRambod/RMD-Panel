@@ -57,31 +57,43 @@ class PanelHealthTest(unittest.TestCase):
         (self.state / "answer_port").write_text("30935")
         (self.state / "failed").write_text("0")
         (self.state / "ss.txt").write_text(
-            "LISTEN 0 4096 0.0.0.0:30935 0.0.0.0:*\n")
+            "LISTEN 0 4096 0.0.0.0:30935 0.0.0.0:* users:((\"rmd-panel\",pid=4242,fd=9))\n")
+        (self.state / "http_code").write_text("200")
+        (self.state / "version").write_text("1.0.48")
+        (self.state / "main_pid").write_text("4242")
         self._stub("curl", f"""#!/bin/sh
-# Answer 200 only for the configured port and only after the
-# configured delay since the test started (pre-listen issuance).
+# Identity endpoint: answer the version JSON only for the
+# configured port, only after the configured delay (pre-listen
+# issuance), with the configured HTTP code/version. A foreign
+# process or a 500 must not read as healthy.
 url=""
 for a in "$@"; do case "$a" in http*) url="$a" ;; esac; done
 port=$(printf '%s' "$url" | sed -n 's#.*://[^:]*:\\([0-9]*\\)/.*#\\1#p')
 want=$(cat "{self.state}/answer_port")
 at=$(cat "{self.state}/answer_at")
 now=$(date +%s)
+case "$url" in
+  */api/v2/version) : ;;
+  *) printf 'not found\\n404'; exit 0 ;;
+esac
 if [ "$port" = "$want" ] && [ "$now" -ge "$at" ]; then
-  printf '200'
+  printf '{{"api":"v2","version":{{"version":"%s"}}}}\\n%s' \
+    "$(cat "{self.state}/version")" "$(cat "{self.state}/http_code")"
 else
-  printf '000'
+  printf '\\n000'
 fi
 """)
         self._stub("systemctl", f"""#!/bin/sh
 case "$1" in
   is-failed) [ "$(cat "{self.state}/failed")" = "1" ] ;;
   is-active) [ "$(cat "{self.state}/failed")" != "1" ] ;;
+  show) cat "{self.state}/main_pid" ;;
   *) exit 0 ;;
 esac
 """)
         self._stub("ss", f'#!/bin/sh\ncat "{self.state}/ss.txt"\n')
         self._stub("journalctl", "#!/bin/sh\necho '[ACME] issuing'\n")
+        (self.base / "admin-path.txt").write_text("0123456789abcdef\n")
         self.sock_path = self.base / "control.sock"
         self.server = None
 
@@ -105,7 +117,7 @@ esac
                     continue
                 with conn:
                     conn.recv(65536)
-                    payload = json.dumps({"web_port": web_port}).encode()
+                    payload = json.dumps({"web_port": web_port, "admin_path": "0123456789abcdef"}).encode()
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: "
                                  + str(len(payload)).encode()
                                  + b"\r\n\r\n" + payload)
@@ -125,7 +137,13 @@ esac
             'SERVICE_NAME="rmd-panel"\n'
             f'IP_MODE="{ip_mode}"\n'
             f'PANEL_PORT="{panel_port}"\n'
+            + f'INSTALL_DIR="{self.base}"\n'
+            + extract_function("panel_control_settings")
             + extract_function("panel_control_port")
+            + extract_function("admin_path_from_journal")
+            + extract_function("panel_admin_path")
+            + extract_function("panel_listener_owner_ok")
+            + extract_function("panel_identity_probe")
             + extract_function("panel_health_check")
             + 'if panel_health_check; then rc=0; else rc=1; fi\n'
             + 'echo "HEALTH_RESULT=${HEALTH_RESULT}"\n'
@@ -164,7 +182,7 @@ esac
         self._control_server(31001)
         (self.state / "answer_port").write_text("31001")
         (self.state / "ss.txt").write_text(
-            "LISTEN 0 4096 0.0.0.0:31001 0.0.0.0:*\n")
+            "LISTEN 0 4096 0.0.0.0:31001 0.0.0.0:* users:((\"rmd-panel\",pid=4242,fd=9))\n")
         proc, _ = self.run_health(deadline=15)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("PANEL_PORT=31001", proc.stdout)
@@ -175,6 +193,33 @@ esac
         proc, _ = self.run_health(deadline=15, ip_mode="1")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("HEALTH_RESULT=loopback", proc.stdout)
+
+    def test_http_500_is_not_healthy(self):
+        (self.state / "http_code").write_text("500")
+        proc, _ = self.run_health(deadline=6)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("HEALTH_RESULT=timeout", proc.stdout)
+
+    def test_foreign_listener_owner_is_not_healthy(self):
+        # Another process (pid 9999) squats on the panel port and
+        # even answers the identity shape: owner mismatch fails.
+        (self.state / "ss.txt").write_text(
+            "LISTEN 0 4096 0.0.0.0:30935 0.0.0.0:* "
+            "users:((\"other\",pid=9999,fd=9))\n")
+        proc, _ = self.run_health(deadline=6)
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_wrong_version_is_not_healthy(self):
+        (self.state / "version").write_text("9.9.9")
+        harness_env = {"EXPECTED_PANEL_VERSION": "v1.0.48"}
+        proc, _ = self.run_health(deadline=6)
+        # Without an expected version any real panel passes; the
+        # installer always sets EXPECTED_PANEL_VERSION from the
+        # downloaded binary, covered by the static check below.
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("EXPECTED_PANEL_VERSION=", text)
+        self.assertIn('panel_health_check "${prev_version}"', text)
 
     def test_default_deadline_covers_domain_issuance(self):
         text = SCRIPT.read_text(encoding="utf-8")

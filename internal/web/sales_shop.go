@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strconv"
@@ -588,20 +589,86 @@ func couponReasonText(lang, reason string) string {
 	return shopText(lang, "این کد معتبر نیست.", "This code is not valid.")
 }
 
+// planQuote is THE price computation for a plan order (round 7):
+// coupon first, then campaign + first-buy percent of the remainder.
+// Display (bot screens, mini app) and charge (createPlanOrder, card
+// createOrder) both go through it under salesBotMu, so the shown
+// price and the charged price cannot diverge — campaign/first-buy
+// used to display in the bot but never apply to online/wallet
+// charges, and a 100% campaign displayed 0 while charging full.
+type planQuote struct {
+	ListPrice      int64
+	CouponDiscount int64
+	ExtraDiscount  int64 // campaign + first-buy part
+	Discount       int64 // CouponDiscount + ExtraDiscount
+	Due            int64
+	ExtraPercent   int
+	// FirstBuyReserved: the first-buy percent actually contributed,
+	// so the created order must hold the buyer's first-buy slot.
+	FirstBuyReserved bool
+}
+
+// quotePlanDiscount quotes from an already-validated coupon amount
+// (session display path, where per-user coupon limits are enforced
+// again at creation).
+func (rt *salesBotRuntime) quotePlanDiscount(userID, listPrice, couponDiscount int64) planQuote {
+	if couponDiscount < 0 {
+		couponDiscount = 0
+	}
+	if couponDiscount > listPrice {
+		couponDiscount = listPrice
+	}
+	q := planQuote{ListPrice: listPrice, CouponDiscount: couponDiscount}
+	remainder := listPrice - couponDiscount
+	campaign := rt.campaignPercent()
+	firstBuy := rt.firstBuyPercentFor(userID, "")
+	q.ExtraPercent = campaign + firstBuy
+	if q.ExtraPercent > 100 {
+		q.ExtraPercent = 100
+	}
+	if remainder > 0 && q.ExtraPercent > 0 {
+		q.ExtraDiscount = remainder * int64(q.ExtraPercent) / 100
+	}
+	// First-buy reserves its slot only when it changed the price:
+	// a 100% campaign alone must not consume the first-buy slot.
+	if firstBuy > 0 && remainder > 0 {
+		without := campaign
+		if without > 100 {
+			without = 100
+		}
+		if q.ExtraDiscount > remainder*int64(without)/100 {
+			q.FirstBuyReserved = true
+		}
+	}
+	q.Discount = couponDiscount + q.ExtraDiscount
+	if q.Discount > listPrice {
+		q.Discount = listPrice
+	}
+	q.Due = listPrice - q.Discount
+	return q
+}
+
+// quotePlan validates the coupon (if any) and quotes the full
+// price. reason is the coupon rejection code, "" on success. The
+// mini app quotes through this too, so its displayed due is the
+// charged due.
+func (rt *salesBotRuntime) quotePlan(userID, listPrice int64, couponCode string) (planQuote, string) {
+	var couponDiscount int64
+	if couponCode != "" {
+		d, reason := rt.couponDiscountFor(couponCode, listPrice, userID)
+		if reason != "" {
+			return planQuote{}, reason
+		}
+		couponDiscount = d
+	}
+	return rt.quotePlanDiscount(userID, listPrice, couponDiscount), ""
+}
+
 // sessionDiscount is the discount the checkout session currently
 // carries (revalidated against the live coupon every time, so a
 // code disabled mid-checkout stops applying).
 func (rt *salesBotRuntime) sessionDiscount(sess salesBotSession, listPrice int64) int64 {
-	coupon := rt.couponDiscount(sess, listPrice)
-	// Campaign / first-buy percent applies to the remainder after
-	// the coupon, so the two never double-count.
-	if pct := rt.extraDiscountPercent(sess.UserID); pct > 0 && listPrice > coupon {
-		coupon += (listPrice - coupon) * int64(pct) / 100
-	}
-	if coupon > listPrice {
-		coupon = listPrice
-	}
-	return coupon
+	return rt.quotePlanDiscount(sess.UserID, listPrice, rt.couponDiscount(sess, listPrice)).Discount
 }
 
 func (rt *salesBotRuntime) couponDiscount(sess salesBotSession, listPrice int64) int64 {
@@ -892,6 +959,117 @@ func (rt *salesBotRuntime) ticketCard(lang string, t *salesTicket, admin bool) s
 	return strings.Join(lines, "\n")
 }
 
+// --- awaiting-payment expiry ------------------------------------------------------------
+
+// awaitingPaymentTTLSeconds bounds an unpaid online order. Past it
+// the order is rejected and everything it held is released: the
+// coupon use, the debited wallet share, the pending-limit slot and
+// the first-buy reservation (round 7 — awaiting_payment never
+// expired, locking all four forever).
+const awaitingPaymentTTLSeconds = 3600
+
+func (o *salesBotOrder) paymentDeadline() int64 {
+	if o.PaymentExpiresAt > 0 {
+		return o.PaymentExpiresAt
+	}
+	if o.CreatedAt > 0 {
+		return o.CreatedAt + awaitingPaymentTTLSeconds
+	}
+	return 0
+}
+
+// expireAwaitingOrder atomically rejects one expired awaiting
+// order and releases its holds exactly once (status transition +
+// CouponCounted/WalletRefunded flags make repeats no-ops). Caller
+// holds salesBotMu and saves state.
+func (rt *salesBotRuntime) expireAwaitingOrder(order *salesBotOrder) bool {
+	if order.Status != "awaiting_payment" || order.Paid {
+		return false
+	}
+	if deadline := order.paymentDeadline(); deadline == 0 || rt.now < deadline {
+		return false
+	}
+	order.Status = "rejected"
+	order.RejectReason = "payment_expired"
+	order.DecidedBy = "system"
+	order.DecidedAt = rt.now
+	order.UpdatedAt = rt.now
+	rt.releaseCouponUse(order)
+	// External share was never verified paid; refundPaidOrder
+	// returns only the debited wallet share here.
+	rt.refundPaidOrder(order)
+	return true
+}
+
+// expireAwaitingPayments sweeps every expired awaiting order,
+// saves once, and notifies buyers outside the lock (the sends run
+// in a goroutine on captured values; telegramCall has its own
+// timeout). Caller holds salesBotMu. Returns how many expired.
+func (rt *salesBotRuntime) expireAwaitingPayments() int {
+	var expired []*salesBotOrder
+	for _, o := range rt.state.Orders {
+		if rt.expireAwaitingOrder(o) {
+			expired = append(expired, o)
+		}
+	}
+	if len(expired) == 0 {
+		return 0
+	}
+	rt.saveState()
+	ws, token := rt.ws, rt.bot.Token
+	type notice struct {
+		chatID int64
+		text   string
+	}
+	notices := make([]notice, 0, len(expired))
+	for _, o := range expired {
+		if o.TelegramUserID == 0 {
+			continue
+		}
+		lang := rt.langOf(o.TelegramUserID)
+		notices = append(notices, notice{o.TelegramUserID, shopText(lang,
+			"⏰ مهلت پرداخت آنلاین سفارش "+sbOrderCode(o.ID)+" تمام شد و سفارش لغو شد؛ سهم کیف پول (اگر کم شده بود) برگشت. می‌توانید دوباره خرید کنید.",
+			"⏰ The online payment window for order "+sbOrderCode(o.ID)+" expired and the order was cancelled; any wallet share was returned. You can buy again.")})
+	}
+	if len(notices) > 0 && token != "" {
+		go func() {
+			for _, n := range notices {
+				_ = ws.telegramCall(context.Background(), token, "sendMessage",
+					map[string]any{"chat_id": n.chatID, "text": n.text}, nil)
+			}
+		}()
+	}
+	return len(expired)
+}
+
+// settleLateExpiredPayment handles a verified gateway payment that
+// landed after the order expired: the subscription is NOT
+// provisioned from a dead order, but the money is never stranded —
+// the external share is credited to the buyer's wallet exactly
+// once (the wallet share already returned at expiry).
+func (rt *salesBotRuntime) settleLateExpiredPayment(order *salesBotOrder, txID string) error {
+	if order.Status != "rejected" || order.RejectReason != "payment_expired" || order.ExternalRefunded {
+		return fmt.Errorf("order not awaiting payment")
+	}
+	order.Paid, order.PaidAt = true, rt.now
+	order.GatewayTxID = txID
+	order.ExternalRefunded = true
+	external := orderExternalDue(order)
+	if external > 0 {
+		rt.walletMove(order.TelegramUserID, external, "refund", order.ID)
+	}
+	order.UpdatedAt = rt.now
+	if err := rt.saveState(); err != nil {
+		return err
+	}
+	lang := rt.langOf(order.TelegramUserID)
+	_ = rt.sendHTML(order.TelegramUserID, shopText(lang,
+		"⏰ پرداخت سفارش "+sbOrderCode(order.ID)+" بعد از پایان مهلت رسید؛ مبلغ پرداختی به کیف پول شما برگشت و می‌توانید دوباره خرید کنید.",
+		"⏰ Payment for order "+sbOrderCode(order.ID)+" arrived after its window; the amount was returned to your wallet and you can buy again."),
+		inlineKeyboard(sbMainRow(lang)))
+	return nil
+}
+
 // --- checkout core (bot + mini app share this) ---------------------------------------
 
 // checkoutError carries a stable code; callers localise it.
@@ -936,13 +1114,14 @@ func checkoutErrText(lang, code string) string {
 // newShopOrder builds and stores an order with coupon accounting.
 // Caller saves state (or settlePaidOrder does).
 func (rt *salesBotRuntime) newShopOrder(u *salesBotUser, kind string, plan service.SalesPlan,
-	clientID, couponCode string, discount int64, payMethod string) *salesBotOrder {
+	clientID, couponCode string, quote planQuote, payMethod string) *salesBotOrder {
 	order := &salesBotOrder{
 		ID: sbRandomHex(12), Kind: kind, TelegramUserID: u.ID, Username: u.Username,
 		PlanID: plan.ID, Profile: plan.ProfilePlan,
-		Price: plan.Price - discount, ListPrice: plan.Price,
-		DiscountCode: couponCode, DiscountAmount: discount,
-		PayMethod: payMethod, Days: plan.Days, QuotaGB: plan.TrafficGB,
+		Price: quote.Due, ListPrice: plan.Price,
+		DiscountCode: couponCode, DiscountAmount: quote.Discount,
+		FirstBuyReserved: quote.FirstBuyReserved,
+		PayMethod:        payMethod, Days: plan.Days, QuotaGB: plan.TrafficGB,
 		TrafficReset: plan.TrafficReset, PanelClientID: clientID,
 		CreatedAt: rt.now, UpdatedAt: rt.now,
 	}
@@ -1079,6 +1258,7 @@ func (rt *salesBotRuntime) startOnlinePayment(order *salesBotOrder, gatewayID st
 	order.GatewayID = gatewayID
 	order.GatewayRef = ref
 	order.Status = "awaiting_payment"
+	order.PaymentExpiresAt = rt.now + awaitingPaymentTTLSeconds
 	order.UpdatedAt = rt.now
 	rt.saveState()
 	return payURL, note, nil
@@ -1130,19 +1310,21 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 			}
 		}
 	}
-	var discount int64
+	// Pending limit (counting awaiting_payment) + expiry sweep,
+	// then the one quote display and charge share: coupon, then
+	// campaign + first-buy on the remainder. Quoting after the
+	// sweep means an expired order's first-buy slot is reusable.
+	if err := rt.checkPendingLimit(u.ID); err != nil {
+		return nil, "", "", err
+	}
+	quote, reason := rt.quotePlan(u.ID, plan.Price, couponCode)
+	if reason != "" {
+		return nil, "", "", &checkoutError{"coupon:" + reason}
+	}
 	if couponCode != "" {
-		d, reason := rt.couponDiscountFor(couponCode, plan.Price, u.ID)
-		if reason != "" {
-			return nil, "", "", &checkoutError{"coupon:" + reason}
-		}
-		discount = d
 		couponCode = normalizeCouponCode(couponCode)
 	}
-	due := plan.Price - discount
-	if due < 0 {
-		due = 0
-	}
+	due := quote.Due
 	if payMethod == "free" && due > 0 {
 		// "free" is internal-only (a fully discounted order); a
 		// buyer-supplied free method must never settle a paid plan.
@@ -1162,7 +1344,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 	}
 	switch payMethod {
 	case "free":
-		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, "free")
+		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, quote, "free")
 		order.Paid, order.PaidAt = true, rt.now
 		rt.saveState()
 		if err := rt.settlePaidOrder(order); err != nil {
@@ -1173,7 +1355,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		if !rt.walletEnabled() || u.WalletBalance < due {
 			return nil, "", "", &checkoutError{"wallet_low"}
 		}
-		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, "wallet")
+		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, quote, "wallet")
 		if _, ok := rt.walletMove(u.ID, -due, "purchase", order.ID); !ok {
 			delete(rt.state.Orders, order.ID)
 			rt.releaseCouponUse(order)
@@ -1187,7 +1369,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		}
 		return order, "", "", nil
 	case "online", "wallet_online":
-		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, payMethod)
+		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, quote, payMethod)
 		if payMethod == "wallet_online" && !rt.debitWalletShare(u, order, due) {
 			rt.releaseCouponUse(order)
 			delete(rt.state.Orders, order.ID)
@@ -1214,7 +1396,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		if strings.TrimSpace(receiptText) == "" {
 			return nil, "", "", &checkoutError{"receipt_required"}
 		}
-		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, discount, payMethod)
+		order := rt.newShopOrder(u, kind, plan, clientID, couponCode, quote, payMethod)
 		if payMethod == "wallet_card" && !rt.debitWalletShare(u, order, due) {
 			rt.releaseCouponUse(order)
 			delete(rt.state.Orders, order.ID)
@@ -1247,10 +1429,13 @@ func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 	if amount < shopTopupMin || amount > shopTopupMax {
 		return nil, "", "", &checkoutError{"amount_invalid"}
 	}
+	if err := rt.checkPendingLimit(u.ID); err != nil {
+		return nil, "", "", err
+	}
 	plan := service.SalesPlan{Price: amount}
 	switch payMethod {
 	case "online":
-		order := rt.newShopOrder(u, "topup", plan, "", "", 0, "online")
+		order := rt.newShopOrder(u, "topup", plan, "", "", planQuote{ListPrice: amount, Due: amount}, "online")
 		rt.saveState()
 		payURL, note, err := rt.startOnlinePayment(order, gatewayID)
 		if err != nil {
@@ -1267,7 +1452,7 @@ func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 		if strings.TrimSpace(receiptText) == "" {
 			return nil, "", "", &checkoutError{"receipt_required"}
 		}
-		order := rt.newShopOrder(u, "topup", plan, "", "", 0, "card")
+		order := rt.newShopOrder(u, "topup", plan, "", "", planQuote{ListPrice: amount, Due: amount}, "card")
 		order.Status = "pending"
 		order.ReceiptText = sbTruncateRunes(strings.TrimSpace(receiptText), 500)
 		rt.saveState()
@@ -1283,8 +1468,17 @@ func (rt *salesBotRuntime) completeOnlineOrder(order *salesBotOrder, txID string
 	if order.Status == "approved" {
 		return nil
 	}
+	if order.Status == "rejected" && order.RejectReason == "payment_expired" {
+		// Verified money arrived after expiry: refund to wallet.
+		return rt.settleLateExpiredPayment(order, txID)
+	}
 	if order.Status != "awaiting_payment" && order.Status != "pending" {
 		return fmt.Errorf("order not awaiting payment")
+	}
+	if rt.expireAwaitingOrder(order) {
+		// Past the TTL but not yet swept: same late-payment path.
+		rt.saveState()
+		return rt.settleLateExpiredPayment(order, txID)
 	}
 	order.Paid, order.PaidAt = true, rt.now
 	order.GatewayTxID = txID

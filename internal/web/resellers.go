@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/crypto"
@@ -735,6 +736,23 @@ type resellerClientInput struct {
 	Note           string   `json:"note"`
 }
 
+// resellerCapLocks serialises cap-check + mutation per reseller
+// (round 7): concurrent creates each passed the user/traffic cap
+// check against the same pre-create snapshot and together exceeded
+// it; a traffic edit raced creates the same way. Lock order:
+// resellerCapMu -> paygMu -> gatewayMu (caps settle billing, the
+// create path bumps gateways); nothing takes a cap lock while
+// holding paygMu/gatewayMu. Entries are never removed — bounded by
+// the reseller count.
+var resellerCapLocks sync.Map // resellerID -> *sync.Mutex
+
+func lockResellerCaps(resellerID string) func() {
+	mu, _ := resellerCapLocks.LoadOrStore(resellerID, &sync.Mutex{})
+	m := mu.(*sync.Mutex)
+	m.Lock()
+	return m.Unlock
+}
+
 // checkResellerClientCaps enforces the host rules: allowed node,
 // allowed plan, service active for new users, user cap (non-PAYG),
 // allocated-traffic cap and expiry cap (legacy).
@@ -807,6 +825,13 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resellerClientInput, now int64) (*database.Client, error) {
 	if strings.TrimSpace(in.Name) == "" {
 		return nil, fmt.Errorf("نام کاربر لازم است")
+	}
+	// Cap check and the create it guards are one critical section
+	// per reseller; the check re-reads the client set inside it.
+	unlock := lockResellerCaps(reseller.ID)
+	defer unlock()
+	if fresh, err := ws.db.GetReseller(reseller.ID); err == nil && fresh != nil {
+		reseller = fresh
 	}
 	if err := ws.checkResellerClientCaps(reseller, in, nil, now); err != nil {
 		return nil, err
@@ -1127,6 +1152,20 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			return
 		}
 		present := func(k string) bool { _, ok := raw[k]; return ok }
+		// Traffic-cap edit under the same per-reseller lock as
+		// creates (round 7), re-reading client + reseller inside
+		// it so the cap check and the save see one snapshot.
+		unlock := lockResellerCaps(reseller.ID)
+		defer unlock()
+		if fresh, ok := ws.ownClient(reseller, parts[0]); ok {
+			client = fresh
+		} else {
+			httpx.WriteJSONError(w, http.StatusNotFound, "کاربر پیدا نشد")
+			return
+		}
+		if fresh, err := ws.db.GetReseller(reseller.ID); err == nil && fresh != nil {
+			reseller = fresh
+		}
 		oldNodeID := client.NodeID
 		if !present("node_id") || in.NodeID == "" {
 			in.NodeID = client.NodeID

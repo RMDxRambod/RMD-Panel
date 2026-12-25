@@ -62,7 +62,9 @@ type Handler struct {
 	// shared by every tenant handler (round 6): per-tenant caps
 	// alone multiply by the tenant count, so N tenants could pin
 	// N x cap goroutines/sockets with no global bound.
-	budget *InFlightBudget
+	// Atomic (round 7): rebalance swaps it while queries run; a
+	// plain pointer raced and release could hit the new budget.
+	budget atomic.Pointer[InFlightBudget]
 	// Hot-path log samplers (round 6): first occurrence, then
 	// 1-in-128 with a suppressed count.
 	upstreamErrLog *logsample.Sampler
@@ -109,7 +111,7 @@ func (b *InFlightBudget) release() {
 // slice of it (the agent rebalances the slice as tenants come and
 // go). cap<=0 keeps the default per-handler ceiling.
 func (h *Handler) SetInFlightBudget(b *InFlightBudget, cap int64) {
-	h.budget = b
+	h.budget.Store(b)
 	if cap > 0 {
 		h.inFlightCap.Store(cap)
 	}
@@ -118,7 +120,7 @@ func (h *Handler) SetInFlightBudget(b *InFlightBudget, cap int64) {
 // InFlightBudgetOf returns the shared budget (handler replacement
 // inherits it so a pool/rate-limit swap cannot drop the ceiling).
 func (h *Handler) InFlightBudgetOf() (*InFlightBudget, int64) {
-	return h.budget, h.inFlightCap.Load()
+	return h.budget.Load(), h.inFlightCap.Load()
 }
 
 func NewHandler(
@@ -430,9 +432,13 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	if cap <= 0 {
 		cap = maxInFlightQueries
 	}
-	// Left-to-right: a per-tenant refusal never takes a budget
-	// slot; a budget refusal releases its own slot inside acquire.
-	if h.inFlight.Add(1) > cap || !h.budget.acquire() {
+	// Capture the budget locally: acquire and the deferred
+	// release must hit the SAME budget even if rebalance swaps
+	// it mid-query. Left-to-right: a per-tenant refusal never
+	// takes a budget slot; a budget refusal releases its own
+	// slot inside acquire.
+	budget := h.budget.Load()
+	if h.inFlight.Add(1) > cap || !budget.acquire() {
 		h.inFlight.Add(-1)
 		proto := "UDP"
 		if len(protocol) > 0 && protocol[0] != "" {
@@ -447,7 +453,7 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	}
 	defer func() {
 		h.inFlight.Add(-1)
-		h.budget.release()
+		budget.release()
 	}()
 	start := time.Now()
 	h.totalQueries.Add(1)

@@ -62,6 +62,9 @@ type portalText struct {
 	Subtitle     string
 	PillActive   string
 	PillInactive string
+	// PillExpired replaces the active pill in an open tab the moment
+	// the countdown reaches zero (portal.js reads it from a data- attr).
+	PillExpired  string
 	ThemeToLight string // label of the link that switches TO light
 	ThemeToDark  string // label of the link that switches TO dark
 	ThemeHint    string // title/aria-label on the theme link
@@ -120,6 +123,10 @@ type portalText struct {
 	// Policies card.
 	CardPolicies string
 	PolicyAll    string
+	// PolicyNone: no game is actually enabled for this subscription
+	// (explicit selection with only locked/unknown/disabled entries,
+	// or inheritance over a server with every game off).
+	PolicyNone string
 
 	// Endpoints card.
 	CardEndpoints   string
@@ -217,6 +224,7 @@ var portalFa = portalText{
 	Subtitle:     "WhitePrivateDns %s • سرویس دامنه‌شکن کم‌تأخیر",
 	PillActive:   "فعال",
 	PillInactive: "غیرفعال",
+	PillExpired:  "منقضی",
 	ThemeToLight: "حالت روشن",
 	ThemeToDark:  "حالت تیره",
 	ThemeHint:    "تغییر پوستهٔ روشن/تیره",
@@ -268,6 +276,7 @@ var portalFa = portalText{
 
 	CardPolicies: "بازی‌های فعال روی این اشتراک:",
 	PolicyAll:    "همهٔ بازی‌های فعال سرور",
+	PolicyNone:   "هیچ بازی‌ای فعال نیست",
 
 	CardEndpoints:   "آدرس‌های اختصاصی سرور DNS شما",
 	HintTapCopy:     "روی هر آدرس بزنید تا کپی شود",
@@ -382,6 +391,7 @@ var portalEn = portalText{
 	Subtitle:     "WhitePrivateDns %s • Low-Latency Gaming DNS Engine",
 	PillActive:   "ACTIVE",
 	PillInactive: "INACTIVE",
+	PillExpired:  "EXPIRED",
 	ThemeToLight: "Light mode",
 	ThemeToDark:  "Dark mode",
 	ThemeHint:    "Switch between light and dark",
@@ -433,6 +443,7 @@ var portalEn = portalText{
 
 	CardPolicies: "Games enabled on this subscription:",
 	PolicyAll:    "All games enabled on the server",
+	PolicyNone:   "No game is enabled",
 
 	CardEndpoints:   "Your dedicated DNS endpoints",
 	HintTapCopy:     "tap any address to copy it",

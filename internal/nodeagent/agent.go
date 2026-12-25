@@ -853,6 +853,11 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
 	conn.lastErr = ""
 	conn.refreshGateLocked()
+	// Rebalance BEFORE publishing the routing table (round 7):
+	// a freshly added tenant used to serve with the default
+	// per-handler cap and its own pool semaphore until the
+	// post-publish rebalance ran.
+	a.rebalanceBudgetsLocked()
 	a.rebuildRoutingTableLocked()
 	if persist {
 		if err := storeAppliedConfig(conn.cfg, &appliedConfig{
@@ -865,7 +870,6 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		}
 	}
 	log.Printf("[Node] panel %s: applied config v%d: %d tenant(s), enabled=%v", conn.label(), norm.version, len(keys), norm.enabled)
-	a.rebalanceBudgetsLocked()
 	a.applyTransportsLocked(norm.transports)
 	a.reconcileLocked()
 	a.writeStatusLocked()

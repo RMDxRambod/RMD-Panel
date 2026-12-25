@@ -954,7 +954,13 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 		page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
 		return
 	}
-	if order.Status != "awaiting_payment" {
+	// An expired order whose payment still lands goes through the
+	// same server-to-server verification, then the amount returns
+	// to the buyer's wallet (settleLateExpiredPayment) instead of
+	// being stranded.
+	lateExpired := order.Status == "rejected" && order.RejectReason == "payment_expired" &&
+		!order.ExternalRefunded
+	if order.Status != "awaiting_payment" && !lateExpired {
 		fail()
 		return
 	}

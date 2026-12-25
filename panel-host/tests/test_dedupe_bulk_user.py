@@ -413,7 +413,10 @@ class DedupeBulkUserTest(PanelUxTest):
             install_dir=install)
         conn.close()
         self.assertFalse(ok)
-        self.assertIn("SHA256", message)
+        # Round 7: the first install is pending health proof
+        # after restart, so a second apply is blocked before
+        # anything (even a tampered zip) can replace it.
+        self.assertIn("اثبات نشده", message)
         # Dashboard banner (master) + update page.
         conn = self.conn()
         master.set_setting(conn, "panel_update_checked_at",

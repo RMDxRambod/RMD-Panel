@@ -396,7 +396,7 @@ func (ws *WebServer) dispatchPublic(w http.ResponseWriter, r *http.Request, iden
 	case "wallet":
 		ws.pubWallet(w, r, ident, parts)
 	case "orders":
-		ws.pubOrders(w, r, parts)
+		ws.pubOrders(w, r, ident, parts)
 	case "tickets":
 		ws.pubTickets(w, r, ident, parts)
 	case "plans":

@@ -30,6 +30,19 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/whiteprivatedns"
 
+# Shared per-install lock with update.sh/uninstall/restore/migrate:
+# fragmented locks let two operations interleave stop/replace/
+# rollback on this install. migrate-from-v1 holds it and passes
+# RMD_LEGACY_LOCK_HELD=1 when exec'ing this installer.
+if [ "${RMD_LEGACY_LOCK_HELD:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
+    mkdir -p /run/lock 2>/dev/null || true
+    exec 9>/run/lock/whiteprivatedns-install.lock
+    if ! flock -n 9; then
+        echo -e "${RED}[Error] Another install/update/uninstall operation is already running; nothing was changed.${NC}" >&2
+        exit 1
+    fi
+fi
+
 # Progress spinner. The HTTPS certificate is issued by the daemon itself at
 # first start (embedded Let's Encrypt client, ~7s observed, up to 5m advertised),
 # and the panel listener only binds AFTER that issuance completes. The whole
@@ -786,25 +799,28 @@ fi
 BOOT_TIME=$(date +%s)
 BOOT_CURSOR="$(journalctl -u whiteprivatedns -n 0 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p')"
 export BOOT_CURSOR BOOT_TIME
+# ONE shared health deadline for everything after the restart:
+# unit-active wait, journal admin-path wait and every probe.
+# The old shape had a separate 40s journal wait and then a fresh
+# 390s probe budget (deadline bypass), and when the admin path
+# never appeared the probes were skipped with HEALTH_OK still
+# true — a broken install reported success.
+HEALTH_DEADLINE=$(( BOOT_TIME + 390 ))
 
 systemctl restart whiteprivatedns
-
-sleep 2
 
 # ==============================================================================
 # STEP 6: VERIFICATION & COMPLETION BANNER
 # ==============================================================================
 echo -e "${CYAN}${BOLD}[6/6] Verifying Service Health...${NC}"
 
-# The service may need a few seconds to bind every listener. is-active is
-# polled rather than asked once — a single check two seconds after start
-# reported "ACTIVE" while the panel was still coming up, and on a fail-closed
-# start (no certificate) it reported success for a process systemd was about
-# to restart.
 SERVICE_UP=false
-for _hc in $(seq 1 20); do
+while [ "$(date +%s)" -lt "${HEALTH_DEADLINE}" ]; do
     if systemctl is-active --quiet whiteprivatedns; then
         SERVICE_UP=true
+        break
+    fi
+    if systemctl is-failed --quiet whiteprivatedns 2>/dev/null; then
         break
     fi
     sleep 1
@@ -819,77 +835,206 @@ else
     exit 1
 fi
 
-# Pull the hidden admin path AND the actual panel port out of the journal so
-# the banner and the health probes address the real listener. v2.2.0 draws a
-# random management port per install — probing a hardcoded 8443 reported a
-# healthy daemon as failed (curl 000, connection refused) on the first v2.2.0
-# field install.
-#
-# The dashboard line only prints AFTER the ACME issuance completes and the
-# listener binds — observed ~7s on a cold install, and the daemon advertises up
-# to 5m. A 5-second window therefore expired before the line existed, and the
-# port fell through to the config.json web_port below — which is the port the
-# install intended, not necessarily the one a restarted daemon actually bound
-# (a restart can re-draw it). Waiting for the real line is what keeps the
-# probes aimed at the live listener.
+# Pull the hidden admin path AND the actual panel port out of the
+# journal (fallbacks: admin-path.txt, control socket, config).
+# The dashboard line only prints AFTER ACME issuance completes
+# and the listener binds — up to 5m — so this wait shares the
+# health deadline instead of its own 40s budget.
 ADMIN_PATH=""
 PANEL_PORT_LIVE=""
-# The wait below is exactly the ACME issuance window: the daemon requests a
-# Let's Encrypt certificate for the domain, completes the HTTP-01 challenge on
-# port 80, writes the pair, and only then binds the panel listener and prints
-# its "Dashboard :" line. That is the whole ~7s (up to 5m) the user stares at a
-# frozen prompt, so animate it and narrate the stage.
-spinner_start "Starting the daemon and issuing the ${USER_DOMAIN} certificate (Let's Encrypt)..."
-for _ in $(seq 1 40); do
+spinner_start "Starting the daemon and issuing the ${USER_DOMAIN:-panel} certificate (Let's Encrypt)..."
+_journal_wait=0
+while [ "$(date +%s)" -lt "${HEALTH_DEADLINE}" ]; do
     _JOURNAL=""
     if [ -n "${BOOT_CURSOR}" ]; then
         _JOURNAL=$(journalctl -u whiteprivatedns --no-pager --after-cursor="${BOOT_CURSOR}" 2>/dev/null)
     fi
-    # Fall back to a time bound — never back to -n 120, which would re-read a
-    # previous install's port from this same boot.
     if [ -z "${_JOURNAL}" ]; then
         _JOURNAL=$(journalctl -u whiteprivatedns --no-pager --since "@${BOOT_TIME}" 2>/dev/null)
     fi
     ADMIN_PATH=$(printf '%s' "${_JOURNAL}" | grep -oE "/[0-9a-f]{16}/(dash/)?login" | tail -1 | cut -d'/' -f2)
+    if [ -z "${ADMIN_PATH}" ]; then
+        ADMIN_PATH=$(printf '%s' "${_JOURNAL}" | grep -oE "/[0-9a-f]{16}/(dash|ui)/" | tail -1 | cut -d'/' -f2)
+    fi
     PANEL_PORT_LIVE=$(printf '%s' "${_JOURNAL}" | grep -oE "Dashboard : https://0\.0\.0\.0:[0-9]+/" | grep -oE "[0-9]+" | tail -1)
+    if [ -z "${ADMIN_PATH}" ] && [ -f "${INSTALL_DIR}/admin-path.txt" ]; then
+        ADMIN_PATH=$(head -n 1 "${INSTALL_DIR}/admin-path.txt" 2>/dev/null | tr -d '[:space:]')
+        case "${ADMIN_PATH}" in *[!0-9a-f]*|"") ADMIN_PATH="" ;; esac
+        [ "${#ADMIN_PATH}" -eq 16 ] || ADMIN_PATH=""
+    fi
+    if { [ -z "${ADMIN_PATH}" ] || [ -z "${PANEL_PORT_LIVE}" ]; } \
+        && [ -S /run/whiteprivatedns/control.sock ] \
+        && command -v python3 >/dev/null 2>&1; then
+        _settings=$(python3 - <<'PYEOF' 2>/dev/null
+import json, socket
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+try:
+    sock.connect("/run/whiteprivatedns/control.sock")
+    sock.sendall(b"GET /v1/settings HTTP/1.1\r\nHost: localhost\r\n"
+                 b"X-WhitePrivateDns-Control-Version: v1\r\n"
+                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    raise SystemExit(0)
+head, _, payload = data.partition(b"\r\n\r\n")
+if b" 200" not in head.split(b"\r\n", 1)[0]:
+    raise SystemExit(0)
+try:
+    settings = json.loads(payload)
+    port = int(settings.get("web_port") or 0)
+    admin = str(settings.get("admin_path") or "")
+except Exception:
+    raise SystemExit(0)
+if not (1 <= port <= 65535):
+    port = ""
+if len(admin) != 16 or any(c not in "0123456789abcdef" for c in admin):
+    admin = ""
+print("%s %s" % (port, admin))
+PYEOF
+)
+        _ctrl_port="${_settings%% *}"
+        _ctrl_admin="${_settings#* }"
+        [ -z "${PANEL_PORT_LIVE}" ] && [ -n "${_ctrl_port}" ] && PANEL_PORT_LIVE="${_ctrl_port}"
+        if [ -z "${ADMIN_PATH}" ] && [ "${_ctrl_admin}" != "${_settings}" ]; then
+            ADMIN_PATH="${_ctrl_admin}"
+        fi
+    fi
     [ -n "$ADMIN_PATH" ] && [ -n "$PANEL_PORT_LIVE" ] && break
-    # Narrate the issuance stage once the daemon has logged which one it is in,
-    # so the wait reads as progress rather than a hang.
-    case "$_" in
-        3)  spinner_msg "Requesting a certificate for ${USER_DOMAIN} (Let's Encrypt)...";;
-        10) spinner_msg "Completing the HTTP-01 challenge and validating the domain...";;
-        25) spinner_msg "Still issuing the certificate — Let's Encrypt can take up to 5 minutes...";;
+    if systemctl is-failed --quiet whiteprivatedns 2>/dev/null; then
+        break
+    fi
+    _journal_wait=$((_journal_wait + 1))
+    case "${_journal_wait}" in
+        3)  spinner_msg "Requesting a certificate for ${USER_DOMAIN:-the panel} (Let's Encrypt)..." ;;
+        10) spinner_msg "Completing the HTTP-01 challenge and validating the domain..." ;;
+        25) spinner_msg "Still issuing the certificate — Let's Encrypt can take up to 5 minutes..." ;;
     esac
+    # Once the port is known from config and the admin path from
+    # admin-path.txt, the identity probe below is the real gate;
+    # do not burn the whole deadline waiting for a journal line
+    # that may be rotated away.
+    if [ -n "${ADMIN_PATH}" ] && [ "${_journal_wait}" -ge 10 ]; then
+        break
+    fi
     sleep 1
 done
 spinner_stop
 if [ -z "$PANEL_PORT_LIVE" ]; then
-    # Fall back to the stored config's web_port; the journal line only prints
-    # once per boot and an upgrade may have missed it in the window above.
     PANEL_PORT_LIVE=$(python3 -c "import json;print(json.load(open('${INSTALL_DIR}/config.json'))['server'].get('web_port',''))" 2>/dev/null || true)
 fi
 [ -n "$PANEL_PORT_LIVE" ] && [ -n "${PANEL_PORT:-}" ] && PANEL_PORT="${PANEL_PORT_LIVE}"
 
-# End-to-end HTTPS health gate. Everything below is verified against the real
-# listener with the system trust store — no -k, no shortcuts. A 000 from curl
-# means the connection itself failed; a non-200 on the assets is the hidden-
-# namespace asset regression this gate exists to catch.
+# End-to-end health gate: unit active + identity endpoint
+# (/<admin>/api/v2/version) answering 200 with this binary's
+# version + listener owned by the unit, several consecutive
+# probes — plus, in HTTPS mode, the trusted-cert asset probes.
+# Missing admin path or port is a FAILURE, never a skip.
 HEALTH_OK=true
 HEALTH_DETAIL=""
-# One shared deadline for every probe below. The HTTPS listener is not up the
-# moment systemd reports the process active: on a cold install the daemon first
-# issues its Let's Encrypt certificate through the built-in ACME client
-# (observed ~7s, advertised up to 5m) and only then binds the panel port. A
-# single probe fired inside that window gets 000 — connection refused — and
-# reports an install that actually succeeded as a failure. That false negative
-# is what made the v2.2.0 install look broken while the daemon ran fine for
-# fifteen minutes behind it. Retrying until the listener answers fixes it: a
-# refused port returns in ~0ms, so a ready install pays no penalty, and a
-# genuinely broken one is held to this single budget instead of N x it.
-# Covers the daemon's synchronous domain issuance (up to 5m)
-# before the panel port binds, plus slow low-RAM startup.
-HEALTH_DEADLINE=$(( $(date +%s) + 390 ))
-if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ] && [ -n "$ADMIN_PATH" ] && [ -n "$PANEL_PORT_LIVE" ]; then
+EXPECTED_VERSION="$("${INSTALL_DIR}/whiteprivatedns" -version 2>/dev/null \
+    | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+identity_probe() {
+    # $1 = base URL (no trailing slash), extra curl args in "$@"
+    local base="$1"; shift
+    local out code body version
+    out=$(curl -gs "$@" --connect-timeout 4 --max-time 8 \
+        -w '\n%{http_code}' \
+        "${base}/${ADMIN_PATH}/api/v2/version" 2>/dev/null || true)
+    code=$(printf '%s' "${out}" | tail -n 1)
+    [ "${code}" = "200" ] || return 1
+    body=$(printf '%s' "${out}" | sed '$d')
+    case "${body}" in
+        *'"api":"v2"'*|*'"api": "v2"'*) : ;;
+        *) return 1 ;;
+    esac
+    version=$(printf '%s' "${body}" \
+        | grep -oE '"version":\{"version":"[^"]+"' | head -n 1 \
+        | sed -n 's/.*:"\([^"]*\)"$/\1/p')
+    if [ -z "${version}" ]; then
+        version=$(printf '%s' "${body}" \
+            | grep -oE '"version":"[0-9]+\.[0-9]+\.[0-9]+[^"]*"' \
+            | head -n 1 | sed -n 's/.*:"\([^"]*\)"$/\1/p')
+    fi
+    case "${version}" in [0-9]*.[0-9]*.[0-9]*) : ;; *) return 1 ;; esac
+    if [ -n "${EXPECTED_VERSION}" ]; then
+        local want="${EXPECTED_VERSION#v}" got="${version#v}"
+        want="${want%%-*}"; got="${got%%-*}"
+        [ "${got}" = "${want}" ] || return 1
+    fi
+    return 0
+}
+listener_owner_ok() {
+    command -v ss >/dev/null 2>&1 || return 0
+    local main_pid line pid
+    main_pid=$(systemctl show whiteprivatedns --property=MainPID --value 2>/dev/null || true)
+    case "${main_pid}" in ''|*[!0-9]*|0) return 0 ;; esac
+    line=$(ss -tlnp 2>/dev/null | grep -E "[:.]${PANEL_PORT_LIVE}[[:space:]]" | head -n 1 || true)
+    [ -n "${line}" ] || return 0
+    pid=$(printf '%s' "${line}" | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2 || true)
+    [ -n "${pid}" ] || return 0
+    [ "${pid}" = "${main_pid}" ]
+}
+if [ -z "${ADMIN_PATH}" ] || [ -z "${PANEL_PORT_LIVE}" ]; then
+    HEALTH_OK=false
+    HEALTH_DETAIL="admin path or panel port could not be determined (admin_path='${ADMIN_PATH:-missing}' port='${PANEL_PORT_LIVE:-missing}')"
+else
+    # Identity: 3 consecutive probes, same MainPID, shared deadline.
+    _consecutive=0
+    _last_pid=""
+    spinner_start "Verifying the panel identity endpoint on port ${PANEL_PORT_LIVE}..."
+    while [ "$(date +%s)" -lt "${HEALTH_DEADLINE}" ]; do
+        if systemctl is-active --quiet whiteprivatedns 2>/dev/null; then
+            _main_pid=$(systemctl show whiteprivatedns --property=MainPID --value 2>/dev/null || true)
+            _probe_ok=0
+            if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ]; then
+                if identity_probe "https://${USER_DOMAIN}:${PANEL_PORT_LIVE}" \
+                        --resolve "${USER_DOMAIN}:${PANEL_PORT_LIVE}:127.0.0.1" \
+                    && listener_owner_ok; then
+                    _probe_ok=1
+                fi
+            else
+                if { identity_probe "https://127.0.0.1:${PANEL_PORT_LIVE}" -k \
+                        || identity_probe "http://127.0.0.1:${PANEL_PORT_LIVE}"; } \
+                    && listener_owner_ok; then
+                    _probe_ok=1
+                fi
+            fi
+            if [ "${_probe_ok}" = "1" ]; then
+                if [ -n "${_main_pid}" ] && [ "${_main_pid}" != "0" ] \
+                    && [ -n "${_last_pid}" ] && [ "${_main_pid}" != "${_last_pid}" ]; then
+                    _consecutive=0
+                fi
+                _last_pid="${_main_pid}"
+                _consecutive=$((_consecutive + 1))
+                [ "${_consecutive}" -ge 3 ] && break
+                sleep 1
+                continue
+            fi
+            _consecutive=0; _last_pid=""
+        else
+            _consecutive=0; _last_pid=""
+        fi
+        if systemctl is-failed --quiet whiteprivatedns 2>/dev/null; then
+            break
+        fi
+        sleep 2
+    done
+    spinner_stop
+    if [ "${_consecutive}" -ge 3 ]; then
+        echo -e "  ${GREEN}✓ Panel identity endpoint verified on port ${PANEL_PORT_LIVE} (version ${EXPECTED_VERSION:-unknown}).${NC}"
+    else
+        echo -e "  ${RED}✕ Panel identity endpoint did not answer correctly on port ${PANEL_PORT_LIVE}.${NC}"
+        HEALTH_OK=false
+        HEALTH_DETAIL="identity endpoint /${ADMIN_PATH}/api/v2/version on port ${PANEL_PORT_LIVE}"
+    fi
+fi
+if [ "${HEALTH_OK}" = true ] && [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ]; then
     _resolve="--resolve ${USER_DOMAIN}:${PANEL_PORT_LIVE}:127.0.0.1"
     for _probe in "ui:${ADMIN_PATH}/ui/" "login:${ADMIN_PATH}/login" "css:css/portal.css"; do
         _name="${_probe%%:*}"
@@ -897,21 +1042,12 @@ if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ] && [ -n "$ADMIN_PATH" ] && [ 
         _code=000
         spinner_start "Verifying the HTTPS endpoint: ${_name} (https://${USER_DOMAIN}:${PANEL_PORT_LIVE}/${_path})"
         while [ "$(date +%s)" -lt "${HEALTH_DEADLINE}" ]; do
-            # curl's -w already prints 000 on a connection failure, so a
-            # trailing `|| echo 000` only concatenates a second one and the
-            # failure line read "returned 000000". `|| true` keeps set -e
-            # quiet; the guard covers curl being absent entirely. A real
-            # 404/503 is left intact — that is the asset regression this gate
-            # exists to catch, and collapsing it to 000 would hide it.
             _code=$(curl -sS ${_resolve} --connect-timeout 4 --max-time 8 -o /dev/null -w '%{http_code}' "https://${USER_DOMAIN}:${PANEL_PORT_LIVE}/${_path}" 2>/dev/null || true)
             [ -n "${_code}" ] || _code=000
             [ "${_code}" = "200" ] && break
-            # Narrate the wait: a 000 here is the normal pre-listener window,
-            # not a failure, and this is exactly where the user decides the
-            # install hung. Name the reason so it reads as progress.
             case "${_code}" in
-                000) spinner_msg "Waiting for the HTTPS listener (the certificate is being issued for ${USER_DOMAIN})...";;
-                *)   spinner_msg "Endpoint returned ${_code}, expected 200 — re-checking...";;
+                000) spinner_msg "Waiting for the HTTPS listener (the certificate is being issued for ${USER_DOMAIN})..." ;;
+                *)   spinner_msg "Endpoint returned ${_code}, expected 200 — re-checking..." ;;
             esac
             sleep 3
         done
@@ -924,10 +1060,6 @@ if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ] && [ -n "$ADMIN_PATH" ] && [ 
             HEALTH_DETAIL="https://${USER_DOMAIN}:${PANEL_PORT_LIVE}/${_path}"
         fi
     done
-elif [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ] && [ -z "$PANEL_PORT_LIVE" ]; then
-    echo -e "  ${YELLOW}⚠ Could not read the panel port from the journal — skipping the URL probes.${NC}"
-elif [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ]; then
-    echo -e "  ${YELLOW}⚠ Could not read the admin path from the journal — skipping the URL probes.${NC}"
 fi
 
 if [ "${HEALTH_OK}" != true ]; then

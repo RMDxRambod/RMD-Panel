@@ -28,6 +28,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"log"
@@ -549,22 +550,161 @@ func certRequest(key crypto.Signer, domain string) ([]byte, error) {
 	return x509.CreateCertificateRequest(rand.Reader, tpl, key)
 }
 
-// Persist writes a certificate pair atomically (temp file + rename) so a
-// crash mid-write can never leave a half-truncated cert where the daemon will
-// load it on the next boot.
+// Persist writes a certificate pair crash-atomically.
+//
+// Two files cannot be renamed as one, so the pair lives in a
+// versioned generation directory (<domain>.gen-<id>/cert.pem +
+// key.pem, each fsynced, then the directory fsynced) and the
+// canonical <domain>.crt/.key paths are symlinks through a
+// single <domain>.current symlink. Swapping that one symlink
+// (temp symlink + rename + directory fsync) switches BOTH paths
+// to the new generation at once: a crash or power cut at any
+// point leaves either the whole old pair or the whole new pair
+// loadable, never a new cert with the old key. The previous
+// generation is kept; older ones are pruned.
+var persistMu sync.Mutex
+
 func Persist(certDir, domain string, certPEM, keyPEM []byte) (string, string, error) {
+	if domain == "" || strings.ContainsAny(domain, "/\\") ||
+		domain == "." || domain == ".." {
+		return "", "", fmt.Errorf("acme: unsafe certificate name %q", domain)
+	}
+	persistMu.Lock()
+	defer persistMu.Unlock()
 	if err := os.MkdirAll(certDir, 0o700); err != nil {
 		return "", "", err
 	}
 	certPath := filepath.Join(certDir, domain+".crt")
 	keyPath := filepath.Join(certDir, domain+".key")
-	if err := atomicWrite(certPath, certPEM, 0o644); err != nil {
+	currentPath := filepath.Join(certDir, domain+".current")
+
+	genName, err := writeCertGeneration(certDir, domain, certPEM, keyPEM)
+	if err != nil {
 		return "", "", err
 	}
-	if err := atomicWrite(keyPath, keyPEM, 0o600); err != nil {
-		return "", "", err
+	prevGen := ""
+	if target, err := os.Readlink(currentPath); err == nil {
+		prevGen = filepath.Base(target)
+	} else {
+		// First versioned persist: migrate a legacy regular-file
+		// pair into its own generation and point current at it
+		// BEFORE replacing the canonical paths with symlinks, so
+		// a crash mid-migration still resolves to the old pair.
+		if oldCert, cerr := os.ReadFile(certPath); cerr == nil {
+			if oldKey, kerr := os.ReadFile(keyPath); kerr == nil {
+				if oldGen, gerr := writeCertGeneration(
+					certDir, domain, oldCert, oldKey); gerr == nil {
+					prevGen = oldGen
+					if err := swapSymlink(certDir, currentPath, oldGen); err != nil {
+						return "", "", err
+					}
+				}
+			}
+		}
+		if prevGen == "" {
+			if err := swapSymlink(certDir, currentPath, genName); err != nil {
+				return "", "", err
+			}
+			prevGen = genName
+		}
 	}
+	// Canonical paths resolve through current; (re)install the
+	// symlinks whenever they are not already exactly that.
+	for _, link := range []struct{ path, target string }{
+		{certPath, domain + ".current/cert.pem"},
+		{keyPath, domain + ".current/key.pem"},
+	} {
+		if target, err := os.Readlink(link.path); err != nil ||
+			target != link.target {
+			if err := swapSymlink(certDir, link.path, link.target); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	// The one atomic switch: both canonical paths move together.
+	if prevGen != genName {
+		if err := swapSymlink(certDir, currentPath, genName); err != nil {
+			return "", "", err
+		}
+	}
+	pruneCertGenerations(certDir, domain, genName, prevGen)
 	return certPath, keyPath, nil
+}
+
+// writeCertGeneration stores one pair in a fresh generation
+// directory, fsyncing files and directory before returning.
+func writeCertGeneration(certDir, domain string, certPEM, keyPEM []byte) (string, error) {
+	var rnd [6]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	genName := domain + ".gen-" + hex.EncodeToString(rnd[:])
+	genDir := filepath.Join(certDir, genName)
+	if err := os.Mkdir(genDir, 0o700); err != nil {
+		return "", err
+	}
+	if err := atomicWrite(filepath.Join(genDir, "cert.pem"), certPEM, 0o644); err != nil {
+		_ = os.RemoveAll(genDir)
+		return "", err
+	}
+	if err := atomicWrite(filepath.Join(genDir, "key.pem"), keyPEM, 0o600); err != nil {
+		_ = os.RemoveAll(genDir)
+		return "", err
+	}
+	if err := syncDirPath(genDir); err != nil {
+		_ = os.RemoveAll(genDir)
+		return "", err
+	}
+	if err := syncDirPath(certDir); err != nil {
+		return "", err
+	}
+	return genName, nil
+}
+
+// swapSymlink atomically replaces path with a symlink to target
+// (temp symlink + rename + directory fsync).
+func swapSymlink(dir, path, target string) error {
+	tmp, err := os.CreateTemp(dir, ".acme-link-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(tmpName)
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := os.Symlink(target, tmpName); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	return syncDirPath(dir)
+}
+
+// pruneCertGenerations removes generations other than the new
+// current and the previous one (kept for rollback/inspection).
+func pruneCertGenerations(certDir, domain, keep, prev string) {
+	entries, err := os.ReadDir(certDir)
+	if err != nil {
+		return
+	}
+	prefix := domain + ".gen-"
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), prefix) &&
+			e.Name() != keep && e.Name() != prev {
+			_ = os.RemoveAll(filepath.Join(certDir, e.Name()))
+		}
+	}
+	_ = syncDirPath(certDir)
+}
+
+func syncDirPath(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
@@ -574,17 +714,28 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	}
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	// fsync BEFORE the rename and the directory after it: without
+	// both, a power cut can resurrect a truncated or missing
+	// file under the canonical name.
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpName, mode); err != nil {
+	if err := os.Rename(tmpName, path); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	return syncDirPath(filepath.Dir(path))
 }
 
 // stage records progress while the run is alive. It also keeps lastResult in

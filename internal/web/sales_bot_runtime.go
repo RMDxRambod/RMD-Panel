@@ -518,6 +518,15 @@ type salesBotOrder struct {
 	CallbackAttempts   int   `json:"callback_attempts,omitempty"`
 	CallbackWindowAt   int64 `json:"callback_window_at,omitempty"`
 	ApprovedHooksDone  bool  `json:"approved_hooks_done,omitempty"`
+	// FirstBuyReserved marks the one pending order holding the
+	// buyer's first-buy discount slot (round 7): while it is
+	// pending/awaiting/provisioning no second order may quote or
+	// charge the first-buy percent; rejection/expiry frees it.
+	FirstBuyReserved bool `json:"first_buy_reserved,omitempty"`
+	// PaymentExpiresAt bounds awaiting_payment (round 7): past it
+	// the sweep rejects the order and releases coupon + wallet
+	// share exactly once. Zero on legacy orders = CreatedAt+TTL.
+	PaymentExpiresAt int64 `json:"payment_expires_at,omitempty"`
 }
 
 type salesBotSubscription struct {
@@ -2403,6 +2412,33 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 			sbMainRow(lang)))
 		return
 	}
+	// Resubmitting re-enters pending: the pending limit, the
+	// first-buy slot and the coupon use are all re-acquired here
+	// (rejection released them), never silently double-held.
+	rt.expireAwaitingPayments()
+	if limit := rt.pendingLimit(); limit > 0 && rt.pendingOrderCount(u.ID) >= limit {
+		u.clearSession()
+		rt.presentHTML(chatID, sbTr(lang, "duplicate_order"), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
+	if order.FirstBuyReserved && rt.firstBuyPercentFor(u.ID, order.ID) == 0 &&
+		rt.shop().FirstBuyPercent > 0 {
+		// Another order took (or consumed) the first-buy slot
+		// while this one was rejected; its price no longer holds.
+		u.clearSession()
+		rt.presentHTML(chatID, shopText(lang,
+			"تخفیف خرید اول این سفارش دیگر در دسترس نیست؛ برای خرید با قیمت روز از منوی خرید سفارش تازه ثبت کنید.",
+			"This order's first-buy discount is no longer available; place a fresh order from the buy menu at the current price."),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "menu_buy"), "menu:buy")}, sbMainRow(lang)))
+		return
+	}
+	if order.DiscountCode != "" && !order.CouponCounted {
+		if _, reason := rt.couponDiscountFor(order.DiscountCode, order.ListPrice, u.ID); reason != "" {
+			u.clearSession()
+			rt.presentHTML(chatID, couponReasonText(lang, reason), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
+	}
 	sum := sha256.Sum256([]byte(fileKind + "|" + fileID + "|" + strings.TrimSpace(receipt)))
 	hash := hex.EncodeToString(sum[:])
 	for _, o := range rt.state.Orders {
@@ -2427,6 +2463,7 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 	}
 	order.ReceiptText, order.ReceiptFileID, order.ReceiptKind = receipt, fileID, fileKind
 	order.ReceiptHash = hash
+	rt.countCouponUse(order)
 	order.Status = "pending"
 	order.RejectReason = ""
 	order.DecidedBy, order.DecidedAt = "", 0
@@ -3017,20 +3054,15 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 			return
 		}
 		for _, o := range rt.state.Orders {
-			if o.Kind == "renewal" && o.PanelClientID == sess.PanelClientID && (o.Status == "pending" || o.Status == "provisioning") {
+			if o.Kind == "renewal" && o.PanelClientID == sess.PanelClientID && (o.Status == "pending" || o.Status == "provisioning" || o.Status == "awaiting_payment") {
 				u.clearSession()
 				rt.presentHTML(chatID, sbTr(lang, "duplicate_order"), inlineKeyboard(sbMainRow(lang)))
 				return
 			}
 		}
 	}
-	pending := 0
-	for _, o := range rt.state.Orders {
-		if o.TelegramUserID == u.ID && (o.Status == "pending" || o.Status == "provisioning") {
-			pending++
-		}
-	}
-	if limit := rt.pendingLimit(); limit > 0 && pending >= limit {
+	rt.expireAwaitingPayments()
+	if limit := rt.pendingLimit(); limit > 0 && rt.pendingOrderCount(u.ID) >= limit {
 		u.clearSession()
 		rt.presentHTML(chatID, sbTr(lang, "duplicate_order"), inlineKeyboard(sbMainRow(lang)))
 		return
@@ -3058,7 +3090,8 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 	if kind != "renewal" {
 		kind = "new"
 	}
-	discount := rt.sessionDiscount(sess, plan.Price)
+	quote := rt.quotePlanDiscount(u.ID, plan.Price, rt.couponDiscount(sess, plan.Price))
+	discount := quote.Discount
 	payMethod := "card"
 	if sess.PayMethod == "wallet_card" {
 		// Split wallet+card: the wallet share quoted on the card
@@ -3088,8 +3121,9 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 		PlanID: plan.ID, Profile: plan.ProfilePlan,
 		Price: plan.Price - discount, ListPrice: plan.Price,
 		DiscountCode: sess.CouponCode, DiscountAmount: discount,
-		PayMethod: payMethod,
-		Days:      plan.Days, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
+		FirstBuyReserved: quote.FirstBuyReserved,
+		PayMethod:        payMethod,
+		Days:             plan.Days, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
 		ReceiptText:   sess.ReceiptText,
 		ReceiptFileID: sess.ReceiptFileID, ReceiptKind: sess.ReceiptKind,
 		Status: "pending", PanelClientID: sess.PanelClientID,
@@ -3539,6 +3573,51 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 				return &clients[i], nil
 			}
 		}
+	}
+	// Reseller bot: re-check caps at provision time under the
+	// per-reseller lock (round 7). The order-time check ran under
+	// salesBotMu only, so a panel-side create in between could
+	// take the last slot and this provision would exceed the cap.
+	// Ownership is assigned inside the same section (the sweep
+	// then finds it already owned) so the new client counts
+	// against the cap immediately.
+	if rt.ws.salesScope != "" && rt.ws.db != nil {
+		unlock := lockResellerCaps(rt.ws.salesScope)
+		defer unlock()
+		reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope)
+		if err != nil || reseller == nil {
+			return nil, fmt.Errorf("reseller unavailable")
+		}
+		in := resellerClientInput{ProfilePlan: order.Profile, TrafficLimitGB: order.QuotaGB, MaxClients: 1}
+		if nodes := rt.ws.allowedNodeIDsFor(reseller); len(nodes) > 0 {
+			in.NodeID = nodes[0]
+		}
+		if err := rt.ws.checkResellerClientCaps(reseller, in, nil, rt.now); err != nil {
+			return nil, err
+		}
+		client, err := rt.ws.clients.ProvisionClient(service.CreateClientRequest{
+			Name:              fmt.Sprintf("tg-%d", order.TelegramUserID),
+			Days:              order.Days,
+			TrafficLimitGB:    order.QuotaGB,
+			TrafficResetCycle: order.TrafficReset,
+			Note:              fmt.Sprintf("%s tg:%d profile:%s plan:%s", marker, order.TelegramUserID, order.Profile, order.PlanID),
+			CustomPolicies:    matcher.PlanPolicyKeys(order.Profile),
+			ProfilePlan:       order.Profile,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if raw, err := rt.ws.db.GetClientRaw(client.ID); err == nil && raw != nil {
+			raw.OwnerResellerID = reseller.ID
+			if raw.NodeID == "" {
+				raw.NodeID = in.NodeID
+			}
+			if err := rt.ws.db.SaveClient(*raw); err == nil {
+				client = raw
+				rt.ws.trackResellerUserBilling(client.ID, reseller.ID, rt.now)
+			}
+		}
+		return client, nil
 	}
 	return rt.ws.clients.ProvisionClient(service.CreateClientRequest{
 		Name:              fmt.Sprintf("tg-%d", order.TelegramUserID),
@@ -4569,21 +4648,41 @@ func (rt *salesBotRuntime) adminAction(chatID int64, lang string, userID int64, 
 	case data == "adm:backup":
 		rt.admShowBackup(chatID, lang)
 	case data == "adm:backup:go":
-		err := rt.ws.sendBackupDocument(rt.ctx)
-		rt.ws.recordBackupResult(err)
-		if err == nil {
-			rt.admResult(chatID, lang, admText(lang,
-				"✅ <b>بکاپ رمزگذاری‌شده با ربات بکاپ ارسال شد.</b>",
-				"✅ <b>Encrypted backup sent via the backup bot.</b>"), "adm:home")
-		} else if strings.Contains(err.Error(), "not configured") {
+		// Outside salesBotMu (round 7): building + uploading the
+		// archive used to run inline under the lock. The configured
+		// check stays synchronous; the work runs in a goroutine on
+		// captured values and reports back by message.
+		if !rt.ws.backupConfigured() {
 			rt.admResult(chatID, lang, admText(lang,
 				"⚠️ بکاپ هنوز تنظیم نشده است؛ اول ربات بکاپ و گیرنده‌اش را در تنظیمات پنل (بخش بکاپ) تنظیم کنید، بعد دوباره همین‌جا بزنید.",
 				"⚠️ Backup is not set up yet; configure the backup bot and its recipient in the panel backup settings, then tap here again."), "adm:home")
-		} else {
-			rt.admResult(chatID, lang, admText(lang,
-				"⚠️ ارسال بکاپ ناموفق بود؛ کمی بعد دوباره تلاش کنید.",
-				"⚠️ Backup failed; please try again shortly."), "adm:home")
+			break
 		}
+		if !backupSendInFlight.CompareAndSwap(false, true) {
+			rt.admResult(chatID, lang, admText(lang,
+				"⏳ یک بکاپ در حال ساخت و ارسال است؛ کمی صبر کنید.",
+				"⏳ A backup is already being built and sent; please wait."), "adm:home")
+			break
+		}
+		rt.admResult(chatID, lang, admText(lang,
+			"⏳ <b>بکاپ در حال ساخت و ارسال است…</b> نتیجه همین‌جا اعلام می‌شود.",
+			"⏳ <b>Building and sending the backup…</b> The result will be announced here."), "adm:home")
+		ws, token := rt.ws, rt.bot.Token
+		go func() {
+			defer backupSendInFlight.Store(false)
+			err := ws.sendBackupDocument(context.Background())
+			ws.recordBackupResult(err)
+			text := admText(lang,
+				"✅ <b>بکاپ رمزگذاری‌شده با ربات بکاپ ارسال شد.</b>",
+				"✅ <b>Encrypted backup sent via the backup bot.</b>")
+			if err != nil {
+				text = admText(lang,
+					"⚠️ ارسال بکاپ ناموفق بود؛ کمی بعد دوباره تلاش کنید.",
+					"⚠️ Backup failed; please try again shortly.")
+			}
+			_ = ws.telegramCall(context.Background(), token, "sendMessage",
+				map[string]any{"chat_id": chatID, "text": text, "parse_mode": "HTML"}, nil)
+		}()
 	case data == "adm:settings":
 		rt.admShowSettings(chatID, lang, "")
 	case strings.HasPrefix(data, "adm:reply:"):

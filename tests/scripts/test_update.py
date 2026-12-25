@@ -61,7 +61,9 @@ class UpdateTests(unittest.TestCase):
         self.state.mkdir()
         (self.install / "certs").mkdir()
         (self.install / "certs" / "panel.crt").write_bytes(b"original certificate")
-        (self.install / "config.json").write_bytes(b'{"admin_password":"private"}\n')
+        (self.install / "config.json").write_bytes(
+            b'{"admin_password":"private","web_port":30935}\n')
+        (self.install / "admin-path.txt").write_text("0123456789abcdef\n")
         (self.install / "data.db").write_bytes(b"original client database")
         (self.install / "master.key").write_bytes(b"original encryption key")
         (self.install / "version.json").write_text(json.dumps({"version": "2.2.0", "channel": "beta.3"}))
@@ -105,6 +107,12 @@ case "$url" in
     */rmd-panel-linux-amd64) cp "$FAKE_RELEASE_DIR/binary" "$out" ;;
     */SHA256SUMS.txt) cp "$FAKE_RELEASE_DIR/SHA256SUMS.txt" "$out" ;;
     */version.json) cp "$FAKE_RELEASE_DIR/version.json" "$out" ;;
+    */api/v2/version)
+        if [[ -f "$FAKE_STATE_DIR/identity-fail" ]]; then
+            printf 'boom\\n500'
+        else
+            printf '{"api":"v2","version":{"version":"2.2.0"}}\\n200'
+        fi ;;
     *) exit 22 ;;
 esac
 """)
@@ -114,6 +122,8 @@ set -e
 printf '%s\\n' "$*" >> "$FAKE_STATE_DIR/calls"
 case "$*" in
     'show whiteprivatedns-test --property=LoadState --value') echo loaded ;;
+    'show whiteprivatedns-test --property=MainPID --value') echo 4242 ;;
+    'is-failed --quiet whiteprivatedns-test') exit 1 ;;
     'is-active --quiet whiteprivatedns-test')
         if [[ -f "$FAKE_STATE_DIR/health-fail" && -f "$FAKE_STATE_DIR/started-new" && ! -f "$FAKE_STATE_DIR/health-failed" ]]; then
             touch "$FAKE_STATE_DIR/health-failed"
@@ -149,7 +159,7 @@ esac
                    WHITEPRIVATEDNS_RELEASE_BASE="https://fixture.invalid/releases/v2.2.0-beta.4",
                    WHITEPRIVATEDNS_RAW_BASE="https://fixture.invalid/source/v2.2.0-beta.4",
                    WHITEPRIVATEDNS_HEALTH_WAIT_SECONDS="0",
-                   WHITEPRIVATEDNS_HEALTH_DEADLINE_SECONDS="3",
+                   WHITEPRIVATEDNS_HEALTH_DEADLINE_SECONDS="10",
                    FAKE_STUBS=posix_path(self.stubs),
                    FAKE_RELEASE_DIR=posix_path(self.release),
                    FAKE_STATE_DIR=posix_path(self.state),
@@ -161,7 +171,8 @@ esac
         )
 
     def assert_user_data_unchanged(self):
-        self.assertEqual((self.install / "config.json").read_bytes(), b'{"admin_password":"private"}\n')
+        self.assertEqual((self.install / "config.json").read_bytes(),
+                         b'{"admin_password":"private","web_port":30935}\n')
         self.assertEqual((self.install / "data.db").read_bytes(), b"original client database")
         self.assertEqual((self.install / "master.key").read_bytes(), b"original encryption key")
         self.assertEqual((self.install / "certs" / "panel.crt").read_bytes(), b"original certificate")
@@ -217,7 +228,7 @@ esac
         (self.state / "health-fail").touch()
         result = self.run_update()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("did not answer on the panel port", result.stderr)
+        self.assertIn("identity health", result.stderr)
         self.assertEqual((self.install / "whiteprivatedns").read_bytes(), self.old_binary)
         self.assertEqual(json.loads((self.install / "version.json").read_text())["channel"], "beta.3")
         self.assert_user_data_unchanged()

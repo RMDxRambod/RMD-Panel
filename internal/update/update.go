@@ -53,14 +53,32 @@ const (
 	// installer for the requested tag and runs it as root. The
 	// daemon itself never runs as root.
 	updateRequestName = ".update-request.json"
-	// helperPathUnit is how the daemon detects that helper: the
-	// unit file is world-readable, unlike the helper script in
-	// the root-only /etc/rmd-panel.
-	helperPathUnit = "/etc/systemd/system/rmd-panel-update.path"
+	// helperPathUnit/helperServiceUnit are the root helper's
+	// systemd units; helperScript is the root-owned script the
+	// service runs. All three must exist AND the path unit must
+	// be enabled+active before the daemon trusts the helper: a
+	// leftover unit file with a disabled watcher or a deleted
+	// script would swallow update requests forever.
+	helperPathUnit    = "/etc/systemd/system/rmd-panel-update.path"
+	helperServiceUnit = "/etc/systemd/system/rmd-panel-update.service"
+	helperScript      = "/etc/rmd-panel/apply-update.sh"
 
-	// applyWindow is how long after starting the updater another start is refused.
-	// A failed update leaves the old process running, so the guard must expire.
+	// applyWindow is the in-process anti-repeat window. The real
+	// cross-process guard is the operation state file (see
+	// operation.go logic in rollback.go): an update/rollback may
+	// run up to the helper unit's 1800s timeout, far past any
+	// in-memory window, and the daemon restarts during it.
 	applyWindow = 10 * time.Minute
+	// operationWindow bounds how long a recorded operation blocks
+	// a new one: helper TimeoutStartSec (1800s) plus margin for
+	// the health/rollback tail. Past it the operation is dead
+	// (killed/power cut) and the guard recovers instead of
+	// wedging updates forever.
+	operationWindow = 35 * time.Minute
+	// claimWindow bounds how long a request file may sit
+	// unclaimed while the helper service is not running before
+	// it is treated as lost (watcher dead) and recovered.
+	claimWindow = 3 * time.Minute
 )
 
 // Same shapes update.sh enforces, so a value accepted here is never rejected there.
@@ -94,8 +112,14 @@ type Checker struct {
 	downloadBase string
 	client       *http.Client
 	run          func(name string, args ...string) error
+	// systemctlOut runs a read-only systemctl query (is-enabled /
+	// is-active) for helper detection; separate from run so tests
+	// can forbid systemd-run while still answering queries.
+	systemctlOut func(args ...string) (string, error)
 	canApply     func() string
 	helperUnit   string
+	helperSvc    string
+	helperExec   string
 	euid         func() int
 	executable   func() (string, error)
 
@@ -124,8 +148,14 @@ func New(repo, current string) (*Checker, error) {
 				return nil
 			},
 		},
-		run:        func(name string, args ...string) error { return exec.Command(name, args...).Run() },
+		run: func(name string, args ...string) error { return exec.Command(name, args...).Run() },
+		systemctlOut: func(args ...string) (string, error) {
+			out, err := exec.Command("systemctl", args...).Output()
+			return strings.TrimSpace(string(out)), err
+		},
 		helperUnit: helperPathUnit,
+		helperSvc:  helperServiceUnit,
+		helperExec: helperScript,
 		euid:       os.Geteuid,
 		executable: os.Executable,
 	}
@@ -255,9 +285,24 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	}
 	c.applyingSince = time.Now()
 	c.mu.Unlock()
+	// Cross-process guard: the operation state file blocks a
+	// second Apply/Rollback/snapshot from any process (including
+	// this daemon after its restart) until the operation really
+	// ends — helper/installer completion, MarkHealthy, or the
+	// operationWindow expiry. The old 10-minute in-memory window
+	// expired mid-operation (helper timeout is 1800s) and a
+	// second update could interleave with the first.
+	release, err := c.acquireOperation("update", tag)
+	if err != nil {
+		c.mu.Lock()
+		c.applyingSince = time.Time{}
+		c.mu.Unlock()
+		return err
+	}
 	started := false
 	defer func() {
 		if !started {
+			release()
 			c.mu.Lock()
 			c.applyingSince = time.Time{}
 			c.mu.Unlock()
@@ -268,7 +313,7 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	// failure must abort BEFORE anything changes: proceeding
 	// without a rollback copy while claiming one exists is how
 	// a bad update becomes unrecoverable.
-	if err := c.SnapshotPrevious(tag); err != nil {
+	if err := c.snapshotPrevious(tag); err != nil {
 		return fmt.Errorf("update: could not snapshot current binary for rollback: %w", err)
 	}
 	if c.helperAvailable() {
@@ -364,14 +409,49 @@ func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error
 	return b, nil
 }
 
-// helperAvailable reports whether the root update helper units
-// installed by install-rmd-panel.sh are present.
+// helperAvailable reports whether the root update helper is
+// really usable: both unit files and the helper script exist,
+// and the path watcher is enabled AND active. A unit file alone
+// proved nothing — a disabled watcher or deleted script left
+// requests unclaimed forever while the daemon reported the
+// update as started.
 func (c *Checker) helperAvailable() bool {
-	if c.helperUnit == "" {
+	for _, path := range []string{c.helperUnit, c.helperSvc, c.helperExec} {
+		if path == "" {
+			return false
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	if c.helperExec != "" {
+		if info, err := os.Stat(c.helperExec); err != nil ||
+			info.Mode()&0o111 == 0 {
+			return false
+		}
+	}
+	query := c.systemctlOut
+	if query == nil {
 		return false
 	}
-	info, err := os.Stat(c.helperUnit)
-	return err == nil && info.Mode().IsRegular()
+	enabled, err := query("is-enabled", "rmd-panel-update.path")
+	if err != nil || enabled != "enabled" {
+		return false
+	}
+	active, err := query("is-active", "rmd-panel-update.path")
+	return err == nil && active == "active"
+}
+
+// helperServiceRunning reports whether the helper oneshot is
+// executing right now (a queued request behind it is claimed
+// late legitimately, not lost).
+func (c *Checker) helperServiceRunning() bool {
+	if c.systemctlOut == nil {
+		return false
+	}
+	active, err := c.systemctlOut("is-active", "rmd-panel-update.service")
+	return err == nil && active == "active"
 }
 
 // writeUpdateRequest atomically drops the one-shot request the
@@ -385,8 +465,12 @@ func (c *Checker) writeUpdateRequest(action, tag string) error {
 		return fmt.Errorf("update: invalid tag %q", tag)
 	}
 	path := filepath.Join(c.installDir(), updateRequestName)
-	if info, err := os.Stat(path); err == nil &&
-		time.Since(info.ModTime()) < applyWindow {
+	// The operation state file (acquired by the caller) is the
+	// in-progress guard. A leftover request here means the
+	// previous operation's request was never claimed and its
+	// guard already recovered/expired, or the helper is about
+	// to claim it — refuse rather than overwrite a live request.
+	if _, err := os.Stat(path); err == nil {
 		return ErrInProgress
 	}
 	raw, err := json.Marshal(map[string]any{
@@ -397,7 +481,22 @@ func (c *Checker) writeUpdateRequest(action, tag string) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("update: could not write update request: %w", err)
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("update: could not write update request: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("update: could not write update request: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("update: could not write update request: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -513,9 +612,18 @@ func Newer(a, b string) bool {
 	return len(ap) > len(bp)
 }
 
-// InProgress reports whether an update was started in the last applyWindow.
+// InProgress reports whether an update/rollback/snapshot
+// operation is running in ANY process: the persisted operation
+// state is authoritative (it survives the daemon restart the
+// update itself causes); the in-memory window only covers the
+// moments before the state file lands.
 func (c *Checker) InProgress() bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return time.Since(c.applyingSince) < applyWindow
+	recent := time.Since(c.applyingSince) < applyWindow
+	c.mu.Unlock()
+	if recent {
+		return true
+	}
+	_, active := c.operationActive(time.Now())
+	return active
 }

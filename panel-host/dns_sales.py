@@ -3810,7 +3810,7 @@ def create_order(conn, owner, offer, telegram_user_id,
                 pending = conn.execute(
                     "SELECT COUNT(*) AS c FROM sales_orders "
                     "WHERE owner=? AND telegram_user_id=? AND "
-                    "status='pending'",
+                    "status IN ('pending','awaiting_payment')",
                     (owner, str(telegram_user_id))
                 ).fetchone()["c"]
                 if pending >= limit:
@@ -4059,7 +4059,8 @@ def _emit_order_paid(conn, order_id, now):
     order = get_order(conn, order_id)
     if order is not None:
         master.emit_webhook_event(conn, "order.paid", {
-            "order": master._rest_order_json(order)}, now=now)
+            "order": master._rest_order_json(
+                order, {"master": True})}, now=now)
 
 
 def approve_order(app, conn, order_id, decided_by, lang="fa",
@@ -5193,7 +5194,7 @@ class DnsSalesBot:
 
     def show_offers(self, conn, settings, token, chat_id, lang,
                     kind, message_id=None, renew_user_id="",
-                    renew_reseller_id="", user_id=None):
+                    renew_reseller_id="", user_id=None, page=0):
         if kind == "reseller" and self.scope == MAIN:
             # Panel sale is Pay as you go now; legacy reseller
             # offers are no longer listed or sold.
@@ -5259,7 +5260,22 @@ class DnsSalesBot:
             rows.append([btn(
                 "🎁 تست رایگان پنل" if lang == "fa"
                 else "🎁 Free panel trial", "ds:paneltrial")])
-        for offer in offers[:20]:
+        # Paginate instead of silently dropping plans past the
+        # first page (Telegram button lists stay usable).
+        page_size = 20
+        pages = max(1, (len(offers) + page_size - 1) // page_size)
+        try:
+            page = int(page or 0)
+        except (TypeError, ValueError):
+            page = 0
+        page = min(max(page, 0), pages - 1)
+        if pages > 1:
+            title += ("\nصفحه %d از %d (%d پلن)" % (
+                page + 1, pages, len(offers)) if lang == "fa"
+                else "\nPage %d of %d (%d plans)" % (
+                    page + 1, pages, len(offers)))
+        for offer in offers[page * page_size:
+                            (page + 1) * page_size]:
             cat = offer_category(offer, lang)
             label = offer_summary(offer, lang,
                                   price=offer_price(conn, offer))
@@ -5267,6 +5283,18 @@ class DnsSalesBot:
                 label = cat + " · " + label
             rows.append([btn(label[:64],
                              "ds:offer:%s" % offer["id"])])
+        if pages > 1:
+            nav = []
+            if page > 0:
+                nav.append(btn(
+                    "⬅️ قبلی" if lang == "fa" else "⬅️ Prev",
+                    "ds:offers:%s:%d" % (kind, page - 1)))
+            if page < pages - 1:
+                nav.append(btn(
+                    "بعدی ➡️" if lang == "fa" else "Next ➡️",
+                    "ds:offers:%s:%d" % (kind, page + 1)))
+            if nav:
+                rows.append(nav)
         if kind == "dns" and not renew_user_id:
             if feature_on(settings, "trial") and \
                     int(settings.get("trial_days") or 0) > 0:
@@ -5295,7 +5323,8 @@ class DnsSalesBot:
             pending = conn.execute(
                 "SELECT COUNT(*) AS c FROM sales_orders WHERE "
                 "owner=? AND telegram_user_id=? AND "
-                "status='pending'", (self.scope, str(uid))
+                "status IN ('pending','awaiting_payment')",
+                (self.scope, str(uid))
             ).fetchone()["c"]
             if pending >= pending_limit:
                 self.present(token, chat_id, esc(
@@ -8625,7 +8654,14 @@ class DnsSalesBot:
             save_offer(conn, values, now=self.app.now())
             self._log(conn, user_id, "offer_create",
                       data.get("title", ""))
-            return finish("plans", "✅ پلن ساخته شد.")
+            enabled = conn.execute(
+                "SELECT COUNT(*) AS c FROM sales_offers WHERE "
+                "owner=? AND kind=? AND enabled=1",
+                (self.scope, kind)).fetchone()["c"]
+            warn = ("\n⚠️ %d پلن فعال دارید؛ در ربات صفحه‌بندی "
+                    "می‌شوند و مینی‌اپ همه را نشان می‌دهد."
+                    % enabled) if enabled > 20 else ""
+            return finish("plans", "✅ پلن ساخته شد." + warn)
         if field == "sched_text":
             if not text:
                 return fail("متن پیام را بفرستید:")
@@ -10595,9 +10631,20 @@ class DnsSalesBot:
                 self.show_buy(conn, settings, token, chat_id, lang,
                               user_id, message_id)
             else:
+                page = int(parts[3]) if len(parts) > 3 and \
+                    parts[3].isdigit() else 0
+                renew_user = renew_reseller = ""
+                if len(parts) > 3:
+                    _state, _data = self.get_session(conn, user_id)
+                    if _state == "choosing_renew_offer":
+                        renew_user = _data.get("renew_user_id", "")
+                        renew_reseller = _data.get(
+                            "renew_reseller_id", "")
                 self.show_offers(conn, settings, token, chat_id,
                                  lang, kind, message_id,
-                                 user_id=user_id)
+                                 renew_user_id=renew_user,
+                                 renew_reseller_id=renew_reseller,
+                                 user_id=user_id, page=page)
         elif action == "offer" and len(parts) > 2:
             offer = get_offer(conn, parts[2])
             renew_user = renew_reseller = ""
@@ -11236,13 +11283,19 @@ def _ensure_broadcast_claims(conn):
         "id TEXT PRIMARY KEY,claimed_at INTEGER NOT NULL DEFAULT 0,"
         "attempts INTEGER NOT NULL DEFAULT 0,"
         "last_error TEXT NOT NULL DEFAULT '',"
-        "lease_until INTEGER NOT NULL DEFAULT 0)")
+        "lease_until INTEGER NOT NULL DEFAULT 0,"
+        "cursor_id TEXT NOT NULL DEFAULT '',"
+        "partial_sent INTEGER NOT NULL DEFAULT 0)")
     cols = {row[1] for row in conn.execute(
         "PRAGMA table_info(sales_broadcast_claims)").fetchall()}
-    if cols and "lease_until" not in cols:
-        conn.execute(
-            "ALTER TABLE sales_broadcast_claims ADD COLUMN "
-            "lease_until INTEGER NOT NULL DEFAULT 0")
+    for name, definition in (
+            ("lease_until", "INTEGER NOT NULL DEFAULT 0"),
+            ("cursor_id", "TEXT NOT NULL DEFAULT ''"),
+            ("partial_sent", "INTEGER NOT NULL DEFAULT 0")):
+        if cols and name not in cols:
+            conn.execute(
+                "ALTER TABLE sales_broadcast_claims ADD COLUMN "
+                "%s %s" % (name, definition))
 
 
 def _broadcast_recipient_estimate(conn, scope, audience):
@@ -11273,6 +11326,14 @@ def _broadcast_lease_seconds(recipients):
     longer than the old fixed 900s, after which a second
     worker reclaimed and re-sent to everyone."""
     return max(900, min(6 * 3600, 300 + int(recipients) // 5))
+
+
+def _broadcast_budget_seconds(app):
+    try:
+        return max(0.0, float(app.cfg.get(
+            "broadcast_budget_seconds", 20)))
+    except (TypeError, ValueError):
+        return 20.0
 
 
 def cancel_scheduled_broadcast(conn, scope, broadcast_id, now=None):
@@ -11311,6 +11372,10 @@ def process_scheduled_broadcasts(app, conn, transport=None):
         "(SELECT id FROM sales_scheduled_broadcasts)")
     conn.commit()
     sent_total = 0
+    # One periodic run gets a bounded time budget for ALL due
+    # broadcasts; unfinished ones persist their cursor and are
+    # re-queued for the next run instead of holding periodic.
+    deadline = time.monotonic() + _broadcast_budget_seconds(app)
     rows = conn.execute(
         "SELECT b.* FROM sales_scheduled_broadcasts b LEFT JOIN "
         "sales_broadcast_claims c ON c.id=b.id WHERE "
@@ -11320,6 +11385,8 @@ def process_scheduled_broadcasts(app, conn, transport=None):
         "ORDER BY b.send_at,b.id "
         "LIMIT 20", (now, now)).fetchall()
     for row in rows:
+        if time.monotonic() >= deadline:
+            break
         lease_until = now + _broadcast_lease_seconds(
             _broadcast_recipient_estimate(
                 conn, row["scope"], row["audience"]))
@@ -11341,9 +11408,12 @@ def process_scheduled_broadcasts(app, conn, transport=None):
             "SELECT * FROM sales_scheduled_broadcasts WHERE id=? "
             "AND sent_at IS NULL", (row["id"],)).fetchone()
         claim = conn.execute(
-            "SELECT attempts FROM sales_broadcast_claims WHERE id=?",
+            "SELECT attempts,cursor_id,partial_sent FROM "
+            "sales_broadcast_claims WHERE id=?",
             (row["id"],)).fetchone()
         attempts = int(claim[0] or 1) if claim else 1
+        cursor = str(claim[1] or "") if claim else ""
+        partial_sent = int(claim[2] or 0) if claim else 0
         if fresh is None:
             conn.execute(
                 "DELETE FROM sales_broadcast_claims WHERE id=?",
@@ -11351,14 +11421,33 @@ def process_scheduled_broadcasts(app, conn, transport=None):
             conn.commit()
             continue
         error = ""
+        done = True
         try:
-            sent = broadcast(
+            sent, cursor, done = broadcast(
                 app, conn, fresh["scope"], fresh["audience"],
-                fresh["text"], transport=transport)
+                fresh["text"], transport=transport,
+                deadline=deadline, cursor=cursor)
         except Exception as exc:
             sent = 0
             error = _auto_receipt_error(exc)
-        if sent > 0:
+        total_sent = partial_sent + sent
+        if not done and not error:
+            # Budget spent: persist progress, release the claim
+            # and re-queue for the next periodic run.
+            conn.execute(
+                "UPDATE sales_broadcast_claims SET claimed_at=0,"
+                "lease_until=0,cursor_id=?,partial_sent=?,"
+                "last_error='' WHERE id=?",
+                (cursor, total_sent, fresh["id"]))
+            conn.execute(
+                "UPDATE sales_scheduled_broadcasts SET "
+                "send_at=?,sent_count=? WHERE id=? AND "
+                "sent_at IS NULL", (now, total_sent, fresh["id"]))
+            sent_total += sent
+            conn.commit()
+            break
+        if total_sent > 0:
+            sent = total_sent
             conn.execute(
                 "UPDATE sales_scheduled_broadcasts SET sent_at=?,"
                 "sent_count=? WHERE id=? AND sent_at IS NULL",
@@ -11368,7 +11457,7 @@ def process_scheduled_broadcasts(app, conn, transport=None):
                 (fresh["id"],))
             log_admin(conn, fresh["scope"], fresh["created_by"],
                       "broadcast_scheduled_sent", str(sent), now=now)
-            sent_total += sent
+            sent_total += total_sent - partial_sent
         else:
             retry_at = now + 3600
             conn.execute(
@@ -11377,7 +11466,8 @@ def process_scheduled_broadcasts(app, conn, transport=None):
                 (retry_at, fresh["id"]))
             conn.execute(
                 "UPDATE sales_broadcast_claims SET claimed_at=0,"
-                "lease_until=0,last_error=? WHERE id=?",
+                "lease_until=0,cursor_id='',partial_sent=0,"
+                "last_error=? WHERE id=?",
                 (error or "zero deliveries", fresh["id"]))
             log_admin(
                 conn, fresh["scope"], fresh["created_by"],
@@ -11753,15 +11843,35 @@ def handle_sales_download(app, req, conn, scope, kind):
                         'attachment; filename="%s"' % filename)])
 
 
-def broadcast(app, conn, scope, audience, text, transport=None):
+def broadcast(app, conn, scope, audience, text, transport=None,
+              deadline=None, cursor=""):
     """Message subscription buyers ('dns') or resellers ('panel',
-    main bot only). Returns recipients reached."""
+    main bot only). Returns recipients reached; with a deadline
+    returns (sent, cursor, done) for scheduled resumption."""
+    result = _broadcast_chunk(
+        app, conn, scope, audience, text, transport=transport,
+        deadline=deadline, cursor=cursor)
+    return result if deadline is not None else result[0]
+
+
+def _broadcast_chunk(app, conn, scope, audience, text,
+                     transport=None, deadline=None, cursor=""):
+    """One time-bounded slice of a broadcast.
+
+    Returns (sent, cursor, done): recipients are visited in a
+    stable order and ``cursor`` is the last processed recipient
+    id, so a scheduled broadcast can stop at its deadline,
+    persist the cursor and resume in the next periodic run
+    instead of holding the whole run hostage. A recipient is
+    only passed (cursor advanced) once its send attempts are
+    finished; stopping mid-retry re-queues that recipient.
+    """
     settings = settings_for(app, conn, scope)
     if not settings or not settings["token"] or not text.strip():
-        return 0
+        return 0, cursor or "", True
     if audience == "panel":
         if scope != MAIN:
-            return 0
+            return 0, cursor or "", True
         blocked = {r[0] for r in conn.execute(
             "SELECT telegram_user_id FROM sales_bot_users WHERE "
             "scope=? AND blocked=1", (scope,)).fetchall()}
@@ -11783,6 +11893,9 @@ def broadcast(app, conn, scope, audience, text, transport=None):
             "SELECT DISTINCT telegram_user_id FROM sales_orders "
             "WHERE owner=? AND kind='dns' AND status='approved'",
             (scope,)).fetchall() if r[0] not in blocked]
+    ids = sorted({str(i) for i in ids if str(i)})
+    if cursor:
+        ids = [i for i in ids if i > str(cursor)]
     bot = DnsSalesBot(app, scope, transport=transport)
     sent = 0
     # Paced sends (Telegram flood limits) with per-recipient
@@ -11797,12 +11910,21 @@ def broadcast(app, conn, scope, audience, text, transport=None):
         rate = 25.0
     interval = 1.0 / rate if rate > 0 else 0.0
     next_at = time.monotonic()
+    last = str(cursor or "")
     for telegram_id in ids:
+        if deadline is not None and \
+                time.monotonic() >= deadline:
+            return sent, last, False
         delivered = False
+        stopped = False
         for attempt in range(3):
             if interval:
                 wait = next_at - time.monotonic()
                 if wait > 0:
+                    if deadline is not None and \
+                            time.monotonic() + wait > deadline:
+                        stopped = True
+                        break
                     time.sleep(wait)
                 next_at = max(next_at, time.monotonic()) + interval
             try:
@@ -11817,11 +11939,18 @@ def broadcast(app, conn, scope, audience, text, transport=None):
                     str(exc), re.IGNORECASE)
                 delay = min(30.0, float(match.group(1))) \
                     if match else 0.5 * (attempt + 1)
+                if deadline is not None and \
+                        time.monotonic() + delay > deadline:
+                    stopped = True
+                    break
                 time.sleep(delay)
                 next_at = time.monotonic()
+        if stopped:
+            return sent, last, False
+        last = telegram_id
         if delivered:
             sent += 1
-    return sent
+    return sent, last, True
 
 
 # ---------------------------------------------------------------------------
@@ -12472,12 +12601,20 @@ def _offers_html(conn, lang, owner, base, csrf):
                "Cancel" if en else "لغو",
                "Add" if en else "افزودن"),
             lang=lang)
+        enabled_count = sum(1 for o in offers if o["enabled"])
+        warn = ('<p class="muted small">⚠️ %s</p>' % (
+            "Over 20 active plans: the bot paginates them "
+            "(20 per page) and the mini-app shows all." if en
+            else "بیش از ۲۰ پلن فعال دارید؛ ربات آن‌ها را "
+                 "صفحه‌بندی می‌کند (هر صفحه ۲۰ پلن) و مینی‌اپ "
+                 "همه را نشان می‌دهد.")) \
+            if enabled_count > 20 else ""
         blocks.append(
             '<div class="card"><div class="page-head"><h2>%s</h2>'
             '<button class="btn" type="button" '
-            'data-open="add-offer-%s">+ %s</button></div>%s</div>%s%s'
-            % (esc(title), kind, "Add" if en else "افزودن", table,
-               add_modal, "".join(modals)))
+            'data-open="add-offer-%s">+ %s</button></div>%s%s</div>%s%s'
+            % (esc(title), kind, "Add" if en else "افزودن", warn,
+               table, add_modal, "".join(modals)))
     return "".join(blocks)
 
 
@@ -12670,8 +12807,14 @@ def handle_offer_action(app, req, conn, owner, base, offer_id,
         save_offer(conn, values, now=app.now())
         log_admin(conn, owner, "panel", "offer_create", kind,
                   now=app.now())
+        enabled = conn.execute(
+            "SELECT COUNT(*) AS c FROM sales_offers WHERE "
+            "owner=? AND kind=? AND enabled=1",
+            (owner, kind)).fetchone()["c"]
         conn.commit()
-        return master.redirect(req, base + "?tab=plans&msg=sales_saved")
+        return master.redirect(
+            req, base + "?tab=plans&msg=" + (
+                "plans_over_20" if enabled > 20 else "sales_saved"))
     if offer is None or offer["owner"] != owner:
         return _sales_error(req, owner, base,
                             "Plan not found." if en else
@@ -12941,6 +13084,11 @@ def _sales_flash(req, lang):
                            if en else "سفارش تأیید و تحویل شد."),
         "sales_rejected": ("Receipt rejected." if en
                            else "رسید رد شد."),
+        "plans_over_20": (
+            "Saved. Over 20 active plans: the bot paginates "
+            "them and the mini-app shows all." if en else
+            "ذخیره شد. بیش از ۲۰ پلن فعال دارید؛ در ربات "
+            "صفحه‌بندی می‌شوند و مینی‌اپ همه را نشان می‌دهد."),
     }
     out = ""
     if msg in texts:
@@ -14666,7 +14814,8 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             log_admin(conn, scope, actor, "ticket_reply",
                       row["telegram_user_id"], now=app.now())
             master.emit_webhook_event(conn, "ticket.replied", {
-                "ticket": master._rest_ticket_json(row)},
+                "ticket": master._rest_ticket_json(
+                    row, {"master": True})},
                 now=app.now())
             conn.commit()
             master.kick_webhook_delivery(app)

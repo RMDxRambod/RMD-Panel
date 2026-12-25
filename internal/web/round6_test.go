@@ -73,7 +73,7 @@ func TestRound6MiniAppPagePins(t *testing.T) {
 		`role="status"`, `role="tablist"`, `role="radio"`, "aria-checked", "renewBanner",
 		"confirmRenew", "validateTopup", "topup_min", "data-copy-card", "tg.openLink(S.trust.link)",
 		"applyLang", "serversStatus", "sb.enabled", "noPay", "selectPlan", "guideSteps",
-		"clearDrafts", "focusKey",
+		"clearDrafts", "focusIdentity",
 	} {
 		if !strings.Contains(miniAppHTML, want) {
 			t.Errorf("miniapp missing %q", want)

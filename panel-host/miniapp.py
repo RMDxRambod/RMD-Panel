@@ -1203,7 +1203,8 @@ class MiniApp:
                 pending = conn.execute(
                     "SELECT COUNT(*) AS c FROM sales_orders WHERE "
                     "owner=? AND telegram_user_id=? AND "
-                    "status='pending'", (self.scope, str(uid))
+                    "status IN ('pending','awaiting_payment')",
+                    (self.scope, str(uid))
                 ).fetchone()["c"]
                 if pending >= pending_limit:
                     raise MiniAppError(
@@ -1776,7 +1777,7 @@ a{color:var(--accent,#00e5ff)}a.btn-link{display:block;text-align:center;text-de
 <div class="wrap">
 <header><div class="logo" id="logo">__LOGO__</div><div><h1 id="brand">DNS گیمینگ</h1>
 <div class="sub">مینی‌اپ فروش اشتراک</div></div>
-<div class="pill"><span class="dot" id="srvDot"></span><span id="srvText">سرورها: …</span></div></header>
+<div class="pill" id="srvPill" style="display:none"><span class="dot" id="srvDot"></span><span id="srvText"></span></div></header>
 <main id="view"><div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div></main>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -1793,6 +1794,8 @@ const store={get(k){try{return sessionStorage.getItem(k)||"";}catch(e){return ""
 let session=store.get("rmd_mini_session_"+SCOPE);
 let csrf=store.get("rmd_mini_csrf_"+SCOPE);
 let data=null,tab="home",busy=false,subView="hub";
+let lastServerOnline=null;
+function setServerOnline(v){lastServerOnline=!!v;$("srvPill").style.display="";$("srvDot").className="dot"+(v?" on":"");$("srvText").textContent=v?"سرورها: آنلاین":"سرورها: آفلاین";}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fa=n=>Number(n||0).toLocaleString("fa-IR");
@@ -1840,10 +1843,10 @@ window.retryAuth=()=>{session="";csrf="";
 async function loadStatus(){
  try{const j=await fetchJson("/miniapp/api/status?scope="+
    encodeURIComponent(SCOPE),{method:"GET"});
-  $("srvDot").className="dot"+(j.server_online?" on":"");
-  $("srvText").textContent="سرورها: "+(j.server_online?"آنلاین":"آفلاین");
- }catch(e){$("srvDot").className="dot";
-  $("srvText").textContent="سرورها: آفلاین";}}
+  setServerOnline(j.server_online);
+ }catch(e){/* Network error is not "offline": keep the last
+   known status, or keep the pill hidden if never known. */
+  if(lastServerOnline===null)$("srvPill").style.display="none";}}
 async function auth(){
  loadStatus();
  if(session){try{await load();return;}
@@ -1938,8 +1941,7 @@ function render(){
   "--accent",ap.accent_color);
  const logo=ap.panel_logo_url||ap.logo_url;
  if(logo)$("logo").innerHTML='<img alt="" src="'+esc(logo)+'">';
- $("srvDot").className="dot"+(data.server_online?" on":"");
- $("srvText").textContent="سرورها: "+(data.server_online?"آنلاین":"آفلاین");
+ setServerOnline(data.server_online);
  nav();
  if(!data.rules_accepted){$("view").innerHTML=
   '<div class="card"><h2>📜 قوانین خرید</h2><pre>'+esc(data.rules)+
@@ -2020,7 +2022,10 @@ function vSubs(){
  ).join("");}
 window.renewSub=id=>{$("view").innerHTML=
  '<h2 style="font-size:15px;margin:4px 2px 10px">تمدید اشتراک</h2>'+
- groupedOffers(id);window.scrollTo(0,0);};
+ (data.offers.length?groupedOffers(id):
+  '<div class="card"><div class="empty">فعلاً پلنی برای تمدید فعال نیست.<br><br>'+
+  '<button class="ghost" onclick="go(\\'subs\\')">بازگشت به اشتراک من</button></div></div>');
+ window.scrollTo(0,0);};
 function vWallet(){
  const w=data.wallet;
  const pr=data.profile||{};

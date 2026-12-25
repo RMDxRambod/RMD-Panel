@@ -201,6 +201,7 @@ type RestoreResult struct {
 	// passphrase) before anything was replaced.
 	PreRestoreSnapshot   bool     `json:"pre_restore_snapshot"`
 	PreRestoreSnapshotAt int64    `json:"pre_restore_snapshot_at,omitempty"`
+	PreRestoreSnapshotID string   `json:"pre_restore_snapshot_id,omitempty"`
 	Clients              int      `json:"clients"`
 	Policies             int      `json:"policies"`
 	Settings             []string `json:"settings"`
@@ -214,6 +215,10 @@ type RestoreResult struct {
 func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (RestoreResult, error) {
 	backupMu.Lock()
 	defer backupMu.Unlock()
+	return restoreBackupArchiveLocked(db, archive, passphrase)
+}
+
+func restoreBackupArchiveLocked(db *database.DB, archive []byte, passphrase string) (RestoreResult, error) {
 	if len(archive) > MaxBackupArchiveBytes {
 		return RestoreResult{}, fmt.Errorf("backup archive too large")
 	}
@@ -432,9 +437,11 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("pre-restore snapshot failed, restore not applied: %w", err)
 	}
-	if err := db.SetSetting("pre_restore_backup", map[string]any{
-		"created_at": snapshotAt, "archive": string(snapshot),
-	}); err != nil {
+	// Append, never overwrite (round 7): each snapshot keeps its
+	// own id/time and stays until the operator confirms/dismisses
+	// it, so a second restore cannot destroy the first snapshot.
+	snapshotID, err := appendPreRestoreSnapshotLocked(db, snapshotAt, snapshot)
+	if err != nil {
 		return RestoreResult{}, fmt.Errorf("pre-restore snapshot could not be stored, restore not applied: %w", err)
 	}
 	if err := db.RestoreBackup(&database.BackupData{
@@ -457,10 +464,164 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 	}
 	return RestoreResult{
 		PreRestoreSnapshot: true, PreRestoreSnapshotAt: snapshotAt,
-		Clients: len(payload.Clients), Policies: len(payload.Policies),
+		PreRestoreSnapshotID: snapshotID,
+		Clients:              len(payload.Clients), Policies: len(payload.Policies),
 		Settings: applied, RestartRequired: true,
 		Note: "Backup restored. Restart the panel so every restored setting takes effect, then sign in and check the panel.",
 	}, nil
+}
+
+// --- pre-restore snapshots -----------------------------------------------------
+//
+// Round 7: snapshots used to land in one setting with no id and no
+// way to use them — no download, no restore, and the next restore
+// overwrote the previous snapshot. Now each has an id + time, is
+// listed/downloadable/restorable via the API, and is kept until
+// the operator confirms (dismisses) it.
+
+const preRestoreSnapshotsKey = "pre_restore_backups"
+const preRestoreLegacyKey = "pre_restore_backup"
+
+type preRestoreSnapshotRecord struct {
+	ID        string `json:"id"`
+	CreatedAt int64  `json:"created_at"`
+	Archive   string `json:"archive"`
+}
+
+// PreRestoreSnapshotInfo is the archive-less listing view.
+type PreRestoreSnapshotInfo struct {
+	ID        string `json:"id"`
+	CreatedAt int64  `json:"created_at"`
+	SizeBytes int    `json:"size_bytes"`
+}
+
+func loadPreRestoreSnapshots(db *database.DB) []preRestoreSnapshotRecord {
+	var list []preRestoreSnapshotRecord
+	_ = db.GetSetting(preRestoreSnapshotsKey, &list)
+	// Legacy single snapshot (pre-round-7) joins the list under a
+	// derived id unless it is already there.
+	var legacy struct {
+		CreatedAt int64  `json:"created_at"`
+		Archive   string `json:"archive"`
+	}
+	if err := db.GetSetting(preRestoreLegacyKey, &legacy); err == nil && legacy.Archive != "" {
+		found := false
+		for _, rec := range list {
+			if rec.Archive == legacy.Archive && rec.CreatedAt == legacy.CreatedAt {
+				found = true
+				break
+			}
+		}
+		if !found {
+			list = append(list, preRestoreSnapshotRecord{
+				ID:        fmt.Sprintf("legacy-%d", legacy.CreatedAt),
+				CreatedAt: legacy.CreatedAt, Archive: legacy.Archive,
+			})
+		}
+	}
+	return list
+}
+
+func savePreRestoreSnapshots(db *database.DB, list []preRestoreSnapshotRecord) error {
+	if list == nil {
+		list = []preRestoreSnapshotRecord{}
+	}
+	if err := db.SetSetting(preRestoreSnapshotsKey, list); err != nil {
+		return err
+	}
+	// The legacy copy is folded into the list now; clear it so it
+	// cannot resurrect a dismissed snapshot.
+	_ = db.SetSetting(preRestoreLegacyKey, map[string]any{})
+	return nil
+}
+
+func appendPreRestoreSnapshotLocked(db *database.DB, createdAt int64, archive []byte) (string, error) {
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	id := fmt.Sprintf("%d-%s", createdAt, hex.EncodeToString(raw))
+	list := loadPreRestoreSnapshots(db)
+	list = append(list, preRestoreSnapshotRecord{
+		ID: id, CreatedAt: createdAt, Archive: string(archive),
+	})
+	if err := savePreRestoreSnapshots(db, list); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// ListPreRestoreSnapshots returns snapshot metadata, newest first.
+func ListPreRestoreSnapshots(db *database.DB) []PreRestoreSnapshotInfo {
+	backupMu.Lock()
+	defer backupMu.Unlock()
+	list := loadPreRestoreSnapshots(db)
+	out := make([]PreRestoreSnapshotInfo, 0, len(list))
+	for i := len(list) - 1; i >= 0; i-- {
+		out = append(out, PreRestoreSnapshotInfo{
+			ID: list[i].ID, CreatedAt: list[i].CreatedAt,
+			SizeBytes: len(list[i].Archive),
+		})
+	}
+	return out
+}
+
+func findPreRestoreSnapshot(db *database.DB, id string) (preRestoreSnapshotRecord, bool) {
+	for _, rec := range loadPreRestoreSnapshots(db) {
+		if rec.ID == id {
+			return rec, true
+		}
+	}
+	return preRestoreSnapshotRecord{}, false
+}
+
+// PreRestoreSnapshotArchive returns one snapshot's archive bytes
+// for download.
+func PreRestoreSnapshotArchive(db *database.DB, id string) ([]byte, PreRestoreSnapshotInfo, error) {
+	backupMu.Lock()
+	defer backupMu.Unlock()
+	rec, ok := findPreRestoreSnapshot(db, id)
+	if !ok {
+		return nil, PreRestoreSnapshotInfo{}, fmt.Errorf("pre-restore snapshot not found")
+	}
+	return []byte(rec.Archive), PreRestoreSnapshotInfo{
+		ID: rec.ID, CreatedAt: rec.CreatedAt, SizeBytes: len(rec.Archive),
+	}, nil
+}
+
+// RestorePreRestoreSnapshot restores one stored snapshot. The
+// restore itself snapshots the current state first (appended, so
+// this snapshot survives until confirmed).
+func RestorePreRestoreSnapshot(db *database.DB, id, passphrase string) (RestoreResult, error) {
+	backupMu.Lock()
+	defer backupMu.Unlock()
+	rec, ok := findPreRestoreSnapshot(db, id)
+	if !ok {
+		return RestoreResult{}, fmt.Errorf("pre-restore snapshot not found")
+	}
+	return restoreBackupArchiveLocked(db, []byte(rec.Archive), passphrase)
+}
+
+// ConfirmPreRestoreSnapshot dismisses a snapshot: the operator
+// confirmed the restore it guarded, so it may be deleted. Until
+// then snapshots are kept.
+func ConfirmPreRestoreSnapshot(db *database.DB, id string) error {
+	backupMu.Lock()
+	defer backupMu.Unlock()
+	list := loadPreRestoreSnapshots(db)
+	kept := list[:0]
+	found := false
+	for _, rec := range list {
+		if rec.ID == id {
+			found = true
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	if !found {
+		return fmt.Errorf("pre-restore snapshot not found")
+	}
+	return savePreRestoreSnapshots(db, kept)
 }
 
 // migrateBackupSettingProfiles rewrites profile_plan / trial_profile /

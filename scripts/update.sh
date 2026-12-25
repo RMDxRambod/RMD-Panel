@@ -6,6 +6,20 @@ set -Eeuo pipefail
 umask 077
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+fsync_path() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
+fd=os.open(sys.argv[1], os.O_RDONLY)
+try: os.fsync(fd)
+finally: os.close(fd)' "$1" 2>/dev/null && return 0
+    fi
+    sync "$1" 2>/dev/null || true
+}
+atomic_replace() { # atomic_replace <tmp> <dest>
+    fsync_path "$1"
+    mv -f -- "$1" "$2" || return 1
+    fsync_path "$(dirname "$2")"
+}
 info() { printf '%s\n' "$*"; }
 
 TEST_MODE="${WHITEPRIVATEDNS_TEST_MODE:-0}"
@@ -58,10 +72,12 @@ done
 # stop/backup/replace/rollback on the same install.
 if command -v flock >/dev/null 2>&1; then
     if [[ "$TEST_MODE" == '1' ]]; then
-        exec 9>"$TEST_ROOT/update.lock"
+        exec 9>"$TEST_ROOT/install.lock"
     else
+        # Shared per-install lock with install.sh/uninstall/
+        # restore/migrate on this legacy layout.
         mkdir -p /run/lock 2>/dev/null || true
-        exec 9>/run/lock/whiteprivatedns-update.lock
+        exec 9>/run/lock/whiteprivatedns-install.lock
     fi
     flock -n 9 || die 'Another update is already running; nothing was changed.'
 else
@@ -186,8 +202,10 @@ if (( HAD_VERSION )); then cp -p -- "$INSTALL_DIR/version.json" "$STAGE_DIR/old-
 install -m 0755 "$DOWNLOAD_DIR/binary" "$STAGE_DIR/next-binary"
 install -m 0644 "$DOWNLOAD_DIR/version.json" "$STAGE_DIR/next-version.json"
 CHANGED=1
-mv -f -- "$STAGE_DIR/next-binary" "$INSTALL_DIR/whiteprivatedns"
-mv -f -- "$STAGE_DIR/next-version.json" "$INSTALL_DIR/version.json"
+atomic_replace "$STAGE_DIR/next-binary" "$INSTALL_DIR/whiteprivatedns" \
+    || die 'Installing the new binary failed; rolling back.'
+atomic_replace "$STAGE_DIR/next-version.json" "$INSTALL_DIR/version.json" \
+    || die 'Installing version metadata failed; rolling back.' 
 
 if (( WAS_ACTIVE )); then
     systemctl start "$SERVICE" || die 'New service failed to start.'
@@ -206,36 +224,139 @@ if (( WAS_ACTIVE )); then
     HEALTH_DEADLINE=$(( $(date +%s) + HEALTH_DEADLINE_SEC ))
     answered=0
     inactive_since=0
+    consecutive=0
+    last_pid=""
+    # Identity health, same as the panel installer: unit active
+    # + version endpoint under the hidden admin path answering
+    # 200 with THIS release's version + listener owned by the
+    # unit, several consecutive probes. Any HTTP answer (foreign
+    # process on the port, panel 500) used to count as healthy.
+    admin_path=""
+    if [[ -f "$INSTALL_DIR/admin-path.txt" ]]; then
+        admin_path="$(head -n 1 "$INSTALL_DIR/admin-path.txt" | tr -d '[:space:]')"
+    fi
     while :; do
-        if [[ "$PANEL_PORT" =~ ^[0-9]+$ ]] && command -v curl >/dev/null 2>&1; then
-            code="$(curl -gsk -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || true)"
-            if [[ -z "$code" || "$code" == '000' ]]; then
-                code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "http://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || true)"
-            fi
-            if [[ -n "$code" && "$code" != '000' ]]; then
-                answered=1
-                break
-            fi
-        elif systemctl is-active --quiet "$SERVICE"; then
-            answered=1
-            break
-        fi
-        if systemctl is-failed --quiet "$SERVICE" 2>/dev/null; then
-            break
-        fi
         if systemctl is-active --quiet "$SERVICE"; then
             inactive_since=0
+            main_pid="$(systemctl show "$SERVICE" --property=MainPID --value 2>/dev/null || true)"
+            # Admin path + DB port from the control socket when up.
+            db_port=""
+            if [[ -S /run/whiteprivatedns/control.sock ]] \
+                && command -v python3 >/dev/null 2>&1; then
+                settings="$(python3 - <<'PYEOF' 2>/dev/null
+import json, socket
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+try:
+    sock.connect("/run/whiteprivatedns/control.sock")
+    sock.sendall(b"GET /v1/settings HTTP/1.1\r\nHost: localhost\r\n"
+                 b"X-WhitePrivateDns-Control-Version: v1\r\n"
+                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    raise SystemExit(0)
+head, _, payload = data.partition(b"\r\n\r\n")
+if b" 200" not in head.split(b"\r\n", 1)[0]:
+    raise SystemExit(0)
+try:
+    settings = json.loads(payload)
+    port = int(settings.get("web_port") or 0)
+    admin = str(settings.get("admin_path") or "")
+except Exception:
+    raise SystemExit(0)
+if not (1 <= port <= 65535):
+    port = ""
+if len(admin) != 16 or any(c not in "0123456789abcdef" for c in admin):
+    admin = ""
+print("%s %s" % (port, admin))
+PYEOF
+)"
+                db_port="${settings%% *}"
+                ctrl_admin="${settings#* }"
+                [[ "$ctrl_admin" != "$settings" && -n "$ctrl_admin" ]] \
+                    && admin_path="$ctrl_admin"
+            fi
+            if [[ ! "$admin_path" =~ ^[0-9a-f]{16}$ ]]; then
+                admin_path="$(journalctl -u "$SERVICE" --no-pager -n 300 2>/dev/null \
+                    | grep -oE '/[0-9a-f]{16}/(dash|ui)/' | tail -n 1 | cut -d/ -f2 || true)"
+            fi
+            probe_ok=0
+            for port in "$PANEL_PORT" "$db_port"; do
+                [[ "$port" =~ ^[0-9]+$ ]] || continue
+                [[ "$admin_path" =~ ^[0-9a-f]{16}$ ]] || continue
+                for scheme in https http; do
+                    out="$(curl -gsk --connect-timeout 2 --max-time 3 \
+                        -w '\n%{http_code}' \
+                        "${scheme}://127.0.0.1:${port}/${admin_path}/api/v2/version" \
+                        2>/dev/null || true)"
+                    code="$(printf '%s' "$out" | tail -n 1)"
+                    [[ "$code" == '200' ]] || continue
+                    body="$(printf '%s' "$out" | sed '$d')"
+                    case "$body" in
+                        *'"api":"v2"'*|*'"api": "v2"'*) : ;;
+                        *) continue ;;
+                    esac
+                    version="$(printf '%s' "$body" \
+                        | grep -oE '"version":\{"version":"[^"]+"' | head -n 1 \
+                        | sed -n 's/.*:"\([^"]*\)"$/\1/p' || true)"
+                    if [[ -z "$version" ]]; then
+                        version="$(printf '%s' "$body" \
+                            | grep -oE '"version":"[0-9]+\.[0-9]+\.[0-9]+[^"]*"' \
+                            | head -n 1 | sed -n 's/.*:"\([^"]*\)"$/\1/p' || true)"
+                    fi
+                    want="${REF#v}"; want="${want%%-*}"
+                    got="${version#v}"; got="${got%%-*}"
+                    [[ -n "$got" && "$got" == "$want" ]] || continue
+                    # Listener owner must be the unit's MainPID.
+                    if command -v ss >/dev/null 2>&1 \
+                        && [[ "$main_pid" =~ ^[0-9]+$ && "$main_pid" != '0' ]]; then
+                        line="$(ss -tlnp 2>/dev/null \
+                            | grep -E "[:.]${port}[[:space:]]" | head -n 1 || true)"
+                        pid="$(printf '%s' "$line" \
+                            | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2 || true)"
+                        if [[ -n "$pid" && "$pid" != "$main_pid" ]]; then
+                            continue
+                        fi
+                    fi
+                    probe_ok=1
+                    break 2
+                done
+            done
+            if (( probe_ok == 1 )); then
+                if [[ -n "$main_pid" && "$main_pid" != '0' \
+                    && -n "$last_pid" && "$main_pid" != "$last_pid" ]]; then
+                    consecutive=0
+                fi
+                last_pid="$main_pid"
+                consecutive=$((consecutive + 1))
+                if (( consecutive >= 3 )); then
+                    answered=1
+                    break
+                fi
+                sleep 1
+                continue
+            fi
+            consecutive=0; last_pid=""
         else
+            consecutive=0; last_pid=""
             if (( inactive_since == 0 )); then
                 inactive_since="$(date +%s)"
             elif (( $(date +%s) - inactive_since >= 30 )); then
                 break
             fi
         fi
+        if systemctl is-failed --quiet "$SERVICE" 2>/dev/null; then
+            break
+        fi
         (( $(date +%s) >= HEALTH_DEADLINE )) && break
         sleep 2
     done
-    (( answered == 1 )) || die 'New service did not answer on the panel port within the health deadline.'
+    (( answered == 1 )) || die 'New service did not pass identity health (unit active + version endpoint + listener owner) within the health deadline.'
 fi
 CHANGED=0
 # Prune old update backups, keep current + 2 newest; never follow

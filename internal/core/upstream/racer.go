@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -28,9 +29,16 @@ type UpstreamPool struct {
 	// exchangeSem bounds concurrent upstream exchanges (round 6).
 	// Per-tenant pools each had no ceiling at all, so tenant count
 	// multiplied upstream sockets/goroutines; the agent installs
-	// ONE shared semaphore on every pool.
-	exchangeSem chan struct{}
+	// ONE shared semaphore on every pool. Atomic (round 7): the
+	// budget can be swapped while exchanges run, and a plain field
+	// raced — worse, acquire read one channel and the deferred
+	// release read the field again, releasing into the NEW
+	// semaphore (slot theft, or a deadlock when it was empty).
+	exchangeSem atomic.Pointer[exchangeSemaphore]
 }
+
+// exchangeSemaphore wraps the channel so atomic.Pointer can hold it.
+type exchangeSemaphore struct{ ch chan struct{} }
 
 // DefaultExchangeConcurrency is one pool's exchange ceiling when
 // no shared budget is installed.
@@ -40,7 +48,7 @@ const DefaultExchangeConcurrency = 512
 // node agent passes the same channel to every tenant pool).
 func (p *UpstreamPool) SetExchangeBudget(sem chan struct{}) {
 	if sem != nil {
-		p.exchangeSem = sem
+		p.exchangeSem.Store(&exchangeSemaphore{ch: sem})
 	}
 }
 
@@ -182,7 +190,6 @@ func NewUpstreamPool(upstreams []string, timeout time.Duration, racing bool, ecs
 		racing:      racing,
 		ecsClientIP: parseECSClientIP(ecsIP),
 		stats:       make(map[string]*upstreamStatInternal),
-		exchangeSem: make(chan struct{}, DefaultExchangeConcurrency),
 		udpClient: &dns.Client{
 			Net:     "udp",
 			Timeout: timeout,
@@ -193,6 +200,8 @@ func NewUpstreamPool(upstreams []string, timeout time.Duration, racing bool, ecs
 		},
 	}
 
+	pool.exchangeSem.Store(&exchangeSemaphore{
+		ch: make(chan struct{}, DefaultExchangeConcurrency)})
 	for _, u := range normalized {
 		pool.stats[u] = &upstreamStatInternal{
 			avgLatency:  12 * time.Millisecond,
@@ -280,14 +289,16 @@ func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, 
 		return nil, 0, "", errors.New("no upstream resolvers configured")
 	}
 
-	if p.exchangeSem != nil {
-		// Brief queue, then refuse: an unbounded wait would just
-		// move the pile-up into handler goroutines.
+	if sem := p.exchangeSem.Load(); sem != nil {
+		// Capture the semaphore locally: acquire and release must
+		// hit the SAME channel even if the budget is swapped
+		// mid-exchange. Brief queue, then refuse: an unbounded
+		// wait would just move the pile-up into handler goroutines.
 		timer := time.NewTimer(200 * time.Millisecond)
 		select {
-		case p.exchangeSem <- struct{}{}:
+		case sem.ch <- struct{}{}:
 			timer.Stop()
-			defer func() { <-p.exchangeSem }()
+			defer func() { <-sem.ch }()
 		case <-timer.C:
 			return nil, 0, "", errors.New("upstream concurrency budget exhausted")
 		}

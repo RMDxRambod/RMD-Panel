@@ -3,9 +3,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, downloadBlob, friendlyApiError, getToken, post, request, throwIf401 } from '../../../api/client'
+import { fmtNum, fmtUnixDateTime } from '../../../lib/locale'
 import { useSeedOnStoredChange } from '../../../lib/panel'
 import ReauthModal, { type Reauth } from '../../../components/ReauthModal'
 import { LoadError } from '../../../components/ui'
+
+type Snapshot = { id: string; created_at: number; size_bytes: number }
 
 // Encrypted backup + Telegram backup bot (Settings > Backup).
 export default function BackupSection() {
@@ -31,6 +34,15 @@ export default function BackupSection() {
         last_error?: string
       }>('/api/settings/backup-bot'),
   })
+  // Pre-restore snapshots: every restore first stores the state it
+  // is about to overwrite; each snapshot stays listed here (id +
+  // time) until the operator confirms/dismisses it.
+  const snapshots = useQuery({
+    queryKey: ['backup-snapshots'],
+    queryFn: () => request<{ snapshots: Snapshot[] }>('/api/settings/backup/snapshots'),
+  })
+  const [snapshotPass, setSnapshotPass] = useState('')
+  const [snapshotBusy, setSnapshotBusy] = useState('')
   const [backupPass, setBackupPass] = useState('')
   const [restorePass, setRestorePass] = useState('')
   const [bbToken, setBbToken] = useState('')
@@ -70,37 +82,125 @@ export default function BackupSection() {
     },
   })
 
+  // POST that answers with an encrypted archive file (backup export
+  // and snapshot download share the error handling).
+  const postDownload = async (path: string, body: unknown, filename: string) => {
+    const res = await fetch(api(path), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
+      body: JSON.stringify(body),
+    })
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => null)
+      const raw = typeof errBody?.error === 'string' ? errBody.error : ''
+      // Wrong reauth password is a 401 too, but the session is
+      // alive — only a plain 401 announces an expired session.
+      if (res.status === 401 && !/reauth/i.test(raw)) throwIf401(res)
+      throw new Error(friendlyApiError(raw, res.status))
+    }
+    // A 200 with a JSON/HTML body is an error page, not a backup:
+    // never save it as .enc and call it a download.
+    const type = res.headers.get('content-type') ?? ''
+    if (type.includes('application/json') || type.includes('text/html')) {
+      const errBody = await res.json().catch(() => null)
+      throw new Error(friendlyApiError(errBody?.error ?? '', res.status))
+    }
+    const blob = await res.blob()
+    if (blob.size === 0) throw new Error(L('Backup download failed', 'دانلود بکاپ انجام نشد'))
+    downloadBlob(blob, filename)
+  }
   const exportBackup = async (r: Reauth) => {
     if (exportBusy) return
     setExportBusy(true)
     try {
-      const res = await fetch(api('/api/settings/backup/export'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
-        body: JSON.stringify({ passphrase: backupPass, ...r }),
-      })
-      if (!res.ok) {
-        const body = await res.json().catch(() => null)
-        const raw = typeof body?.error === 'string' ? body.error : ''
-        // Wrong reauth password is a 401 too, but the session is
-        // alive — only a plain 401 announces an expired session.
-        if (res.status === 401 && !/reauth/i.test(raw)) throwIf401(res)
-        throw new Error(friendlyApiError(raw, res.status))
-      }
-      // A 200 with a JSON/HTML body is an error page, not a backup:
-      // never save it as .enc and call it a download.
-      const type = res.headers.get('content-type') ?? ''
-      if (type.includes('application/json') || type.includes('text/html')) {
-        const body = await res.json().catch(() => null)
-        throw new Error(friendlyApiError(body?.error ?? '', res.status))
-      }
-      const blob = await res.blob()
-      if (blob.size === 0) throw new Error(L('Backup download failed', 'دانلود بکاپ انجام نشد'))
-      downloadBlob(blob, 'rmd-panel-backup.enc')
+      await postDownload('/api/settings/backup/export', { passphrase: backupPass, ...r }, 'rmd-panel-backup.enc')
       setBackupPass('')
     } finally {
       setExportBusy(false)
     }
+  }
+
+  // Snapshot actions are sensitive server-side too (reauth on every
+  // POST); restore/confirm additionally ask a dangerous confirm
+  // first, naming the exact snapshot.
+  const snapshotLabel = (s: Snapshot) => `${fmtUnixDateTime(fa, s.created_at)} · ${s.id}`
+  const downloadSnapshot = (s: Snapshot) => {
+    if (snapshotBusy) return
+    askReauth(L('Download snapshot', 'دانلود اسنپ‌شات'), async (r) => {
+      setSnapshotBusy(`${s.id}:download`)
+      try {
+        await postDownload('/api/settings/backup/snapshots/download', { id: s.id, ...r }, `rmd-pre-restore-${s.id}.enc`)
+      } finally {
+        setSnapshotBusy('')
+      }
+    })
+  }
+  const restoreSnapshot = (s: Snapshot) => {
+    if (snapshotBusy) return
+    if (snapshotPass.length < 10) {
+      void message.error(L('Snapshot passphrase must be at least 10 characters', 'رمز اسنپ‌شات باید حداقل ۱۰ نویسه باشد'))
+      return
+    }
+    const passphrase = snapshotPass
+    modal.confirm({
+      title: L('Restore this snapshot?', 'این اسنپ‌شات بازیابی شود؟'),
+      content: L(
+        `Snapshot ${snapshotLabel(s)} will overwrite the current panel data (users, resellers, settings). The current state is snapshotted first, so this stays reversible until that new snapshot is confirmed.`,
+        `اسنپ‌شات ${snapshotLabel(s)} روی داده‌های فعلی پنل (کاربران، نماینده‌ها، تنظیمات) نوشته می‌شود. از وضعیت فعلی اول اسنپ‌شات گرفته می‌شود تا تا وقتی آن اسنپ‌شات تازه تأیید نشده، برگشت‌پذیر بماند.`,
+      ),
+      okText: L('Yes, restore and overwrite', 'بله، بازیابی و جایگزین کن'),
+      okButtonProps: { danger: true },
+      cancelText: L('Cancel', 'انصراف'),
+      onOk: () => {
+        askReauth(
+          L('Restore this snapshot?', 'این اسنپ‌شات بازیابی شود؟'),
+          async (r) => {
+            setSnapshotBusy(`${s.id}:restore`)
+            try {
+              await post('/api/settings/backup/snapshots/restore', { id: s.id, passphrase, ...r })
+              setSnapshotPass('')
+              // Restored data replaces everything wholesale, and the
+              // restore appended a fresh snapshot of the old state.
+              await qc.invalidateQueries()
+              void message.success(L('Snapshot restored. Panel data was replaced; sign in again if asked.', 'اسنپ‌شات بازیابی شد و داده‌های پنل جایگزین شدند؛ اگر خواسته شد دوباره وارد شوید.'))
+            } finally {
+              setSnapshotBusy('')
+            }
+          },
+          true,
+        )
+      },
+    })
+  }
+  const confirmSnapshot = (s: Snapshot) => {
+    if (snapshotBusy) return
+    modal.confirm({
+      title: L('Confirm and delete this snapshot?', 'این اسنپ‌شات تأیید و حذف شود؟'),
+      content: L(
+        `Snapshot ${snapshotLabel(s)} will be deleted for good. After this, the restore it guarded can no longer be rolled back with it.`,
+        `اسنپ‌شات ${snapshotLabel(s)} برای همیشه حذف می‌شود و دیگر نمی‌شود با آن، بازیابی‌ای را که نگهش داشته بود برگرداند.`,
+      ),
+      okText: L('Yes, confirm and delete', 'بله، تأیید و حذف کن'),
+      okButtonProps: { danger: true },
+      cancelText: L('Cancel', 'انصراف'),
+      onOk: () => {
+        askReauth(
+          L('Confirm and delete this snapshot?', 'این اسنپ‌شات تأیید و حذف شود؟'),
+          async (r) => {
+            setSnapshotBusy(`${s.id}:confirm`)
+            try {
+              const out = await post<{ confirmed: boolean; snapshots: Snapshot[] }>(
+                '/api/settings/backup/snapshots/confirm', { id: s.id, ...r })
+              qc.setQueryData(['backup-snapshots'], { snapshots: out.snapshots ?? [] })
+              void message.success(L('Snapshot confirmed and deleted', 'اسنپ‌شات تأیید و حذف شد'))
+            } finally {
+              setSnapshotBusy('')
+            }
+          },
+          true,
+        )
+      },
+    })
   }
   const restoreFileInput = useRef<HTMLInputElement>(null)
   const clearRestoreInputs = () => {
@@ -205,6 +305,109 @@ export default function BackupSection() {
               }}
             />,
           )}
+        </div>
+      </Card>
+
+      <Card
+        title={L('Pre-restore snapshots', 'اسنپ‌شات‌های قبل از بازیابی')}
+        loading={snapshots.isLoading}
+        extra={
+          <Button
+            size="small"
+            style={{ minHeight: 44 }}
+            loading={snapshots.isFetching}
+            disabled={snapshots.isFetching}
+            aria-label={L('Refresh snapshot list', 'تازه‌کردن فهرست اسنپ‌شات‌ها')}
+            onClick={() => void snapshots.refetch()}
+          >
+            {L('Refresh', 'تازه‌کردن')}
+          </Button>
+        }
+      >
+        <div style={{ maxWidth: 640, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+            {L(
+              'Every restore first stores a snapshot of the state it overwrites. Snapshots stay here until you confirm (delete) them, so a bad restore can be rolled back.',
+              'هر بازیابی اول از وضعیتی که روی آن نوشته می‌شود اسنپ‌شات می‌گیرد. اسنپ‌شات‌ها تا وقتی تأییدشان (حذفشان) نکنید اینجا می‌مانند تا بازیابی بد برگشت‌پذیر باشد.',
+            )}
+          </Typography.Text>
+          {snapshots.error && !snapshots.data && (
+            <LoadError error={snapshots.error} onRetry={() => void snapshots.refetch()} />
+          )}
+          {field(
+            L('Snapshot passphrase (the passphrase of the restore that created it)', 'رمز اسنپ‌شات (همان رمز بازیابی‌ای که آن را ساخته)'),
+            <Input.Password
+              value={snapshotPass}
+              disabled={!!snapshotBusy}
+              autoComplete="off"
+              aria-label={L('Snapshot passphrase', 'رمز اسنپ‌شات')}
+              onChange={(e) => setSnapshotPass(e.target.value)}
+            />,
+          )}
+          <div aria-live="polite" aria-busy={snapshots.isFetching || !!snapshotBusy}>
+            {(snapshots.data?.snapshots ?? []).length === 0 && !snapshots.error ? (
+              <Typography.Text type="secondary">
+                {L('No pre-restore snapshots yet.', 'هنوز اسنپ‌شات قبل از بازیابی‌ای نیست.')}
+              </Typography.Text>
+            ) : (
+              <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {(snapshots.data?.snapshots ?? []).map((s) => (
+                  <li
+                    key={s.id}
+                    style={{
+                      border: '1px solid var(--ant-color-border, rgba(128,128,128,0.35))',
+                      borderRadius: 8,
+                      padding: 12,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                      minWidth: 0,
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '2px 10px', alignItems: 'baseline', minWidth: 0 }}>
+                      <time dateTime={new Date(s.created_at * 1000).toISOString()} style={{ fontWeight: 600 }}>
+                        {fmtUnixDateTime(fa, s.created_at)}
+                      </time>
+                      <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                        {fmtNum(fa, s.size_bytes)} {L('bytes', 'بایت')}
+                      </Typography.Text>
+                    </div>
+                    <code dir="ltr" style={{ fontSize: 12, overflowWrap: 'anywhere', textAlign: 'left' }}>{s.id}</code>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                      <Button
+                        style={{ flex: '1 1 120px', minHeight: 44 }}
+                        loading={snapshotBusy === `${s.id}:download`}
+                        disabled={!!snapshotBusy}
+                        aria-label={L(`Download snapshot ${snapshotLabel(s)}`, `دانلود اسنپ‌شات ${snapshotLabel(s)}`)}
+                        onClick={() => downloadSnapshot(s)}
+                      >
+                        {L('Download', 'دانلود')}
+                      </Button>
+                      <Button
+                        danger
+                        style={{ flex: '1 1 120px', minHeight: 44 }}
+                        loading={snapshotBusy === `${s.id}:restore`}
+                        disabled={!!snapshotBusy}
+                        aria-label={L(`Restore snapshot ${snapshotLabel(s)}`, `بازیابی اسنپ‌شات ${snapshotLabel(s)}`)}
+                        onClick={() => restoreSnapshot(s)}
+                      >
+                        {L('Restore', 'بازیابی')}
+                      </Button>
+                      <Button
+                        style={{ flex: '1 1 120px', minHeight: 44 }}
+                        loading={snapshotBusy === `${s.id}:confirm`}
+                        disabled={!!snapshotBusy}
+                        aria-label={L(`Confirm and delete snapshot ${snapshotLabel(s)}`, `تأیید و حذف اسنپ‌شات ${snapshotLabel(s)}`)}
+                        onClick={() => confirmSnapshot(s)}
+                      >
+                        {L('Confirm / delete', 'تأیید / حذف')}
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </div>
       </Card>
 

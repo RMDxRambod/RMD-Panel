@@ -762,14 +762,20 @@ require_root() {
     fi
 }
 
-# One mutating installer run at a time (install/join/update/
-# restart/uninstall): two concurrent runs must not interleave
-# snapshot/replace/rollback on the same instance. Read-only
-# commands (preflight/status/usage/logs/list) never lock.
+# One mutating operation per INSTANCE at a time (install/join/
+# update/restart/uninstall + the root staged-update helper +
+# the Go applier): all of them take the same
+# /run/lock/rmd-node-<instance>.lock, so operations on one
+# instance cannot interleave snapshot/replace/rollback, while
+# different instances stay independent. Read-only commands
+# (preflight/status/usage/logs/list) never lock.
 INSTALLER_LOCK_HELD=0
 acquire_installer_lock() {
     [ "${INSTALLER_LOCK_HELD}" = "1" ] && return 0
     [ "${DRY_RUN}" = "1" ] && return 0
+    local lock_name="${INST_NAME:-${NAME:-}}"
+    valid_name "${lock_name}" \
+        || die "نام نمونه برای قفل عملیات مشخص نیست؛ چیزی تغییر نکرد."
     if ! command -v flock >/dev/null 2>&1; then
         warn "flock روی این سرور نیست؛ هم‌زمانی دو عملیات نصب/آپدیت نود قفل نمی‌شود. مطمئن شوید عملیات دیگری هم‌زمان اجرا نمی‌شود."
         INSTALLER_LOCK_HELD=1
@@ -777,11 +783,11 @@ acquire_installer_lock() {
     fi
     local lock_dir="${ROOT}/run/lock"
     mkdir -p "${lock_dir}" 2>/dev/null || true
-    if ! exec 9>"${lock_dir}/rmd-node-installer.lock"; then
+    if ! exec 9>"${lock_dir}/rmd-node-${lock_name}.lock"; then
         die "قفل نصب‌کننده ساخته نشد؛ دستور را با sudo اجرا کنید."
     fi
     if ! flock -n 9; then
-        die "یک عملیات نصب/آپدیت نود دیگر همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد و کد مصرف نشد."
+        die "یک عملیات نصب/آپدیت دیگر روی همین نمونهٔ نود همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد و کد مصرف نشد."
     fi
     INSTALLER_LOCK_HELD=1
 }
@@ -1802,7 +1808,7 @@ META="${DIR}/data/update-staged.json"
 BIN="${DIR}/bin/rmd-node"
 RECORD="${ETC}/binary.sha256"
 mkdir -p /run/lock 2>/dev/null || true
-exec 9>"/run/lock/__UNIT__.update.lock"
+exec 9>"/run/lock/rmd-node-__NAME__.lock"
 flock -w 240 9 || exit 1
 [ -f "${META}" ] || exit 0
 want="$(cat "${RECORD}" 2>/dev/null | tr -d '[:space:]')"
@@ -1823,12 +1829,13 @@ if [ "${got}" != "${want}" ]; then
 fi
 mv -f "${tmp}" "${ETC}/.apply-bin"
 trap - EXIT
-exec env RMD_NODE_BINARY_PATH="${BIN}" \
+exec env RMD_NODE_LOCK_HELD=1 \
+    RMD_NODE_BINARY_PATH="${BIN}" \
     RMD_NODE_BINARY_SHA_RECORD="${RECORD}" \
     "${ETC}/.apply-bin" node apply-staged-update \
     -config "${DIR}/node.json" -unit "${UNIT}"
 HELPER
-    sed -i "s|__DIR__|${INST_DIR_REAL}|g; s|__ETC__|${INST_ETC_REAL}|g; s|__UNIT__|${INST_UNIT}|g" "${INST_UPDATE_HELPER}.new"
+    sed -i "s|__DIR__|${INST_DIR_REAL}|g; s|__ETC__|${INST_ETC_REAL}|g; s|__UNIT__|${INST_UNIT}|g; s|__NAME__|${INST_NAME}|g" "${INST_UPDATE_HELPER}.new"
     chmod 0755 "${INST_UPDATE_HELPER}.new"
     chown root:root "${INST_UPDATE_HELPER}.new" 2>/dev/null || true
     mv -f "${INST_UPDATE_HELPER}.new" "${INST_UPDATE_HELPER}"
@@ -3138,6 +3145,7 @@ apply_staged_update() {
     mv -f "${copy}.tmp-$$" "${copy}"
     info "اعمال آپدیت آمادهٔ نمونهٔ «${NAME}» با همان منطق helper خودکار (بررسی انقضا/عدم دانگرید/checksum/سلامت و rollback)…"
     local rc=0
+    RMD_NODE_LOCK_HELD=1 \
     RMD_NODE_BINARY_PATH="${INST_DIR_REAL}/bin/rmd-node" \
     RMD_NODE_BINARY_SHA_RECORD="${INST_ETC_REAL}/binary.sha256" \
         "${copy}" node apply-staged-update \
@@ -3178,6 +3186,7 @@ cmd_restart() {
     resolve_process_instance
     instance_paths "${NAME}"
     [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد."
+    acquire_installer_lock
     if staged_update_ready; then
         apply_staged_update
         return 0
@@ -3194,6 +3203,7 @@ cmd_update() {
     resolve_process_instance
     instance_paths "${NAME}"
     [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد؛ اول install کنید."
+    acquire_installer_lock
     MODE="$(manifest_get "${INST_MANIFEST}" mode)"
     [ "${MODE}" = "gateway" ] || MODE="standalone"
     BIND_IP="$(manifest_get "${INST_MANIFEST}" ip)"
@@ -3755,6 +3765,7 @@ delete_connection() { # delete_connection <gateway> <node>
     local gateway_name="$1" node_name="$2"
     instance_paths "${gateway_name}"
     [ -f "${INST_MANIFEST}" ] || die "gateway با نام «${gateway_name}» پیدا نشد؛ چیزی حذف نشد."
+    acquire_installer_lock
     load_panels
     if ! panel_index "${node_name}" >/dev/null; then
         if legacy_record_exists "${node_name}"; then
@@ -3958,6 +3969,7 @@ cmd_uninstall() {
         done
         warn "برای حذف فقط یک نود: uninstall --gateway ${NAME} --name <نام-نود>"
     fi
+    acquire_installer_lock
     confirm "نمونهٔ «${NAME}» (${mode}) حذف شود؟ فقط سرویس و فایل‌های همین نمونه پاک می‌شود." \
         || die "حذف لغو شد؛ چیزی تغییر نکرد."
 
@@ -4063,13 +4075,11 @@ main() {
         esac
     done
 
-    # install/join take the lock inside, after the read-only
-    # preflight: a port conflict must stop before ANY file is
-    # created, including the lock file itself.
-    case "${COMMAND}" in
-        update|restart|uninstall)
-            acquire_installer_lock ;;
-    esac
+    # Mutating commands take the per-instance lock inside,
+    # after the instance is resolved (a connection name resolves
+    # to its gateway) and after read-only preflight: a port
+    # conflict must stop before ANY file is created, including
+    # the lock file itself.
     case "${COMMAND}" in
         preflight)
             [ -n "${NAME}" ] || NAME="node1"

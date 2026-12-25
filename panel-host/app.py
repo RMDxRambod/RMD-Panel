@@ -1627,7 +1627,11 @@ CREATE TABLE IF NOT EXISTS gateway_join_codes (
     expires_at INTEGER NOT NULL,
     used_at INTEGER,
     revoked_at INTEGER,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    -- Node identity public key (Ed25519, base64url) bound at
+    -- first join; retry after approval must prove possession.
+    identity_public_key TEXT NOT NULL DEFAULT '',
+    credential_delivered_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS sales_offers (
     id TEXT PRIMARY KEY,
@@ -2468,7 +2472,11 @@ def _migrate_db_inner(conn):
                  "INTEGER NOT NULL DEFAULT 0"))),
             ("reseller_wallets", (
                 ("billing_remainder",
-                 "INTEGER NOT NULL DEFAULT 0"),))):
+                 "INTEGER NOT NULL DEFAULT 0"),)),
+            ("gateway_join_codes", (
+                ("identity_public_key",
+                 "TEXT NOT NULL DEFAULT ''"),
+                ("credential_delivered_at", "INTEGER")))):
         cols = {row[1] for row in conn.execute(
             "PRAGMA table_info(%s)" % table).fetchall()}
         for name, definition in columns:
@@ -3227,6 +3235,31 @@ def _secret_material(app, create=False):
                 pass
 
 
+def _hmac_xor(data, enc_key, nonce):
+    """HMAC counter-mode keystream XOR, chunked.
+
+    The old per-byte generator + ``stream +=`` loop was O(n^2)
+    in copies on a big backup. Keystream blocks are joined
+    once per 64 KiB chunk and XORed as big integers."""
+    out = []
+    counter = 0
+    for start in range(0, len(data), 65536):
+        chunk = data[start:start + 65536]
+        blocks = []
+        have = 0
+        while have < len(chunk):
+            blocks.append(hmac.new(
+                enc_key, nonce + counter.to_bytes(4, "big"),
+                hashlib.sha256).digest())
+            have += 32
+            counter += 1
+        stream = b"".join(blocks)[:len(chunk)]
+        out.append((int.from_bytes(chunk, "big") ^
+                    int.from_bytes(stream, "big")).to_bytes(
+                        len(chunk), "big"))
+    return b"".join(out)
+
+
 def encrypt_secret(app, plaintext):
     """Authenticated encryption with stdlib primitives only.
 
@@ -3238,13 +3271,7 @@ def encrypt_secret(app, plaintext):
     mac_key = hmac.new(master, b"mac", hashlib.sha256).digest()
     nonce = secrets.token_bytes(16)
     data = plaintext.encode("utf-8")
-    stream = b""
-    counter = 0
-    while len(stream) < len(data):
-        stream += hmac.new(enc_key, nonce + counter.to_bytes(4, "big"),
-                           hashlib.sha256).digest()
-        counter += 1
-    ciphertext = bytes(a ^ b for a, b in zip(data, stream))
+    ciphertext = _hmac_xor(data, enc_key, nonce)
     tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
     return "v1.%s.%s.%s" % (
         b64url_nopad(nonce), b64url_nopad(ciphertext), b64url_nopad(tag))
@@ -3268,14 +3295,7 @@ def decrypt_secret(app, stored):
                             hashlib.sha256).digest()
         if not hmac.compare_digest(tag, expected):
             return None
-        stream = b""
-        counter = 0
-        while len(stream) < len(ciphertext):
-            stream += hmac.new(enc_key,
-                               nonce + counter.to_bytes(4, "big"),
-                               hashlib.sha256).digest()
-            counter += 1
-        return bytes(a ^ b for a, b in zip(ciphertext, stream)) \
+        return _hmac_xor(ciphertext, enc_key, nonce) \
             .decode("utf-8")
     except Exception:
         return None
@@ -4293,7 +4313,31 @@ class PanelApp:
             os.makedirs(db_dir, exist_ok=True)
         conn = self.db()
         try:
-            migrate_db(conn)
+            try:
+                migrate_db(conn)
+            except Exception:
+                # New version cannot even migrate: roll the code
+                # tree back from the journal backup, blacklist
+                # it and request a restart, then surface the
+                # original failure (never boot half-migrated
+                # silently).
+                try:
+                    _rollback_failed_update_boot(self, conn)
+                except Exception:
+                    logger.exception(
+                        "update boot rollback failed")
+                raise
+            # Boot recovery: confirm a pending-health update
+            # now that this (new) version imported+migrated, or
+            # roll back a sync that died mid-flight / a pending
+            # update whose restart never proved health.
+            try:
+                _recover_update_journal(
+                    self, os.path.dirname(
+                        os.path.abspath(__file__)), conn=conn,
+                    startup=True)
+            except Exception:
+                logger.exception("update journal recovery failed")
         finally:
             conn.close()
 
@@ -4532,7 +4576,11 @@ def retry_admin_notifications(app, conn, transport=None, limit=20):
     poison notification cannot head-of-line block newer ones;
     after NOTIFICATION_MAX_ATTEMPTS a row is left failed (kept
     for the dashboard) instead of retrying forever.
-    """
+
+    Each row is claimed (lease in next_retry_at) and COMMITTED
+    before its send, so a slow Telegram call never runs inside
+    a write transaction, and the whole pass has a time budget
+    (cfg notification_retry_budget_seconds, default 15s)."""
     now = app.now()
     rows = conn.execute(
         "SELECT * FROM admin_notifications WHERE status IN "
@@ -4545,17 +4593,37 @@ def retry_admin_notifications(app, conn, transport=None, limit=20):
     sent = 0
     if not settings["token"] or not settings["notify_admin"]:
         return 0
+    try:
+        budget = max(0.0, float(app.cfg.get(
+            "notification_retry_budget_seconds", 15)))
+    except (TypeError, ValueError):
+        budget = 15.0
+    deadline = time.monotonic() + budget
     for row in rows:
+        if time.monotonic() >= deadline:
+            break
         recipient = destination_chat_id(
             settings,
             "renewal" if row["event"] == "expiry_reminder" else "alert")
         attempts = int(row["attempts"] or 0) + 1
+        # Claim + commit before any network send.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE admin_notifications SET next_retry_at=? "
+            "WHERE id=? AND status IN ('queued','failed','no_bot') "
+            "AND next_retry_at<=? AND attempts<?",
+            (now + 300, row["id"], now, NOTIFICATION_MAX_ATTEMPTS))
+        conn.commit()
+        if not cur.rowcount:
+            continue  # another worker claimed it
         if not re.match(r"^-?\d{3,20}$", str(recipient or "")):
             conn.execute(
                 "UPDATE admin_notifications SET status='no_bot',"
                 "attempts=?,next_retry_at=? WHERE id=?",
                 (attempts, _notification_backoff(attempts, now),
                  row["id"]))
+            conn.commit()
             continue
         try:
             send_telegram_text(
@@ -4569,6 +4637,7 @@ def retry_admin_notifications(app, conn, transport=None, limit=20):
                 "error=?,attempts=?,next_retry_at=? WHERE id=?",
                 (str(exc)[:300], attempts,
                  _notification_backoff(attempts, now), row["id"]))
+            conn.commit()
             logger.warning(
                 "admin notification retry %s failed (attempt %d): %s",
                 row["event"], attempts, str(exc)[:200])
@@ -4577,10 +4646,9 @@ def retry_admin_notifications(app, conn, transport=None, limit=20):
             "UPDATE admin_notifications SET status='sent',sent_at=?,"
             "error='',attempts=? WHERE id=?",
             (now, attempts, row["id"]))
+        conn.commit()
         sent += 1
     return sent
-
-
 
 
 def process_node_monitoring(app, conn, transport=None):
@@ -5522,12 +5590,19 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
     return counts
 
 
-def verify_backup_restore(app, conn):
-    """Encrypt, decrypt and restore into a throwaway database."""
-    payload = json.dumps(
-        build_central_backup(app, conn, include_secrets=True),
-        ensure_ascii=False).encode("utf-8")
-    plain = decrypt_backup(app, encrypt_backup(app, payload))
+def verify_backup_restore(app, conn, payload=None, encrypted=None):
+    """Encrypt, decrypt and restore into a throwaway database.
+
+    With payload/encrypted given, verifies exactly those bytes
+    (the ones about to be sent) instead of rebuilding and
+    re-encrypting a second, different backup."""
+    if payload is None:
+        payload = json.dumps(
+            build_central_backup(app, conn, include_secrets=True),
+            ensure_ascii=False).encode("utf-8")
+    if encrypted is None:
+        encrypted = encrypt_backup(app, payload)
+    plain = decrypt_backup(app, encrypted)
     if plain is None:
         raise ValueError("backup decrypt verification failed")
     data = json.loads(plain.decode("utf-8"))
@@ -5571,13 +5646,7 @@ def encrypt_backup(app, plaintext_bytes):
     master = _backup_key(app, salt, iterations)
     enc_key = hmac.new(master, b"backup-enc", hashlib.sha256).digest()
     mac_key = hmac.new(master, b"backup-mac", hashlib.sha256).digest()
-    stream = b""
-    counter = 0
-    while len(stream) < len(plaintext_bytes):
-        stream += hmac.new(enc_key, nonce + counter.to_bytes(4, "big"),
-                           hashlib.sha256).digest()
-        counter += 1
-    ciphertext = bytes(a ^ b for a, b in zip(plaintext_bytes, stream))
+    ciphertext = _hmac_xor(plaintext_bytes, enc_key, nonce)
     tag = hmac.new(mac_key, salt + nonce + ciphertext,
                    hashlib.sha256).digest()
     envelope = {
@@ -5617,14 +5686,7 @@ def decrypt_backup(app, envelope_bytes):
                             hashlib.sha256).digest()
         if not hmac.compare_digest(tag, expected):
             return None
-        stream = b""
-        counter = 0
-        while len(stream) < len(ciphertext):
-            stream += hmac.new(enc_key,
-                               nonce + counter.to_bytes(4, "big"),
-                               hashlib.sha256).digest()
-            counter += 1
-        return bytes(a ^ b for a, b in zip(ciphertext, stream))
+        return _hmac_xor(ciphertext, enc_key, nonce)
     except Exception:
         return None
 
@@ -5653,17 +5715,19 @@ def send_backup_to_telegram(app, conn, transport=None):
         set_setting(conn, "backup_last_status", "error")
         set_setting(conn, "backup_last_error", error)
         return False, error
+    encrypted = encrypt_backup(app, payload)
     try:
         # Verify-restore into a throwaway DB BEFORE sending, so
         # a backup that would fail on the worst day is caught
-        # (and reported) on an ordinary day instead.
-        verify_backup_restore(app, conn)
+        # (and reported) on an ordinary day instead. Verifies
+        # the exact envelope that will be sent.
+        verify_backup_restore(app, conn, payload=payload,
+                              encrypted=encrypted)
     except Exception as exc:
         error = "backup verification failed: %s" % exc
         set_setting(conn, "backup_last_status", "error")
         set_setting(conn, "backup_last_error", error[:300])
         return False, error
-    encrypted = encrypt_backup(app, payload)
     filename = "rmd-panel-backup-%s.json.enc" % datetime.fromtimestamp(
         app.now(), TEHRAN).strftime("%Y%m%d-%H%M")
     try:
@@ -5696,6 +5760,9 @@ def process_scheduled_backup(app, conn, transport=None):
     if attempt.isdigit() and app.now() - int(attempt) < 3600:
         return False
     set_setting(conn, "backup_last_attempt_at", app.now())
+    # Commit the attempt stamp BEFORE the heavy build/verify/
+    # encrypt/send so the write lock is not held for minutes.
+    conn.commit()
     ok, _error = send_backup_to_telegram(app, conn, transport=transport)
     return ok
 
@@ -5765,7 +5832,8 @@ def process_auto_update(app, conn, opener=None):
         return False
     ok, message = apply_panel_update(app, conn, opener=opener)
     set_setting(conn, "auto_update_last_result",
-                ("ok: " if ok else "failed: ") + message[:300])
+                ("pending: " if ok else "failed: ")
+                + message[:300])
     conn.commit()
     return ok
 
@@ -5863,6 +5931,8 @@ def process_periodic(app, conn, transport=None):
 
     run("billing", lambda: bill_all_reseller_wallets(
         conn, app.now()))
+    run("update_health",
+        lambda: _check_pending_update_health(app, conn))
     run("auto_update", lambda: process_auto_update(app, conn),
         default=False)
     result["sales_reminders"] = run(
@@ -6676,6 +6746,17 @@ function syncDrawer(){
   if(hamburger)hamburger.setAttribute('aria-expanded',
     navToggle&&navToggle.checked?'true':'false');}
 if(navToggle)navToggle.addEventListener('change',syncDrawer);
+/* Crossing the drawer breakpoint (860px, same as the CSS)
+   closes the drawer so the focus trap / scrim state can
+   never linger in the desktop layout (or vice versa). */
+var drawerMq=window.matchMedia('(max-width:860px)');
+function onDrawerBreakpoint(){
+  if(navToggle&&navToggle.checked){
+    navToggle.checked=false;syncDrawer();}}
+if(drawerMq.addEventListener)
+  drawerMq.addEventListener('change',onDrawerBreakpoint);
+else if(drawerMq.addListener)
+  drawerMq.addListener(onDrawerBreakpoint);
 if(hamburger)hamburger.addEventListener('keydown',function(e){
   if(e.key==='Enter'||e.key===' '){e.preventDefault();
     if(navToggle){navToggle.checked=!navToggle.checked;
@@ -6802,7 +6883,7 @@ document.addEventListener('keydown',function(e){
   /* Focus trap: open modal first, else the mobile drawer. */
   var scope=document.querySelector('.modal.open');
   if(!scope&&navToggle&&navToggle.checked&&
-     window.matchMedia('(max-width:900px)').matches)
+     window.matchMedia('(max-width:860px)').matches)
     scope=sidebar;
   if(!scope)return;
   var items=[].slice.call(scope.querySelectorAll(
@@ -7235,6 +7316,7 @@ STATUS_LINES = {
     200: "200 OK", 201: "201 Created", 202: "202 Accepted", 302: "302 Found", 400: "400 Bad Request",
     401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found",
     405: "405 Method Not Allowed", 409: "409 Conflict",
+    413: "413 Payload Too Large",
     410: "410 Gone", 429: "429 Too Many Requests",
     502: "502 Bad Gateway",
     503: "503 Service Unavailable",
@@ -7288,23 +7370,56 @@ class Request:
         self.form = {}
         self.form_multi = {}
         self.json_body = None
+        self.raw_body = b""
         try:
             length = int(environ.get("CONTENT_LENGTH") or 0)
         except (TypeError, ValueError):
             length = 0
-        # The backup-restore upload carries the whole backup in a
-        # form field; every other route keeps the tight cap.
-        body_cap = (128 * 1024 * 1024
-                    if self.path == "/admin/settings/backup"
-                    else 16 * 1024 * 1024)
-        length = max(0, min(length, body_cap))
-        raw = environ["wsgi.input"].read(length) if length > 0 else b""
+        self.content_length = max(0, length)
+        # The backup-restore upload carries the whole backup in
+        # a form field (128 MiB cap); other session routes keep
+        # 16 MiB. A large body is NOT read into RAM before the
+        # admin/reseller session is proven: over the pre-auth
+        # cap it is deferred (load_body after auth) and an
+        # unauthenticated large body gets 413 unread.
+        self.body_cap = (128 * 1024 * 1024
+                         if self.path == "/admin/backup/restore"
+                         else 16 * 1024 * 1024)
+        pre_auth_cap = 4 * 1024 * 1024
+        session_route = self.path.startswith(
+            ("/admin/", "/reseller/")) or self.path in (
+                "/admin", "/reseller")
+        self.body_deferred = bool(
+            self.content_length > pre_auth_cap and session_route
+            and self.content_length <= self.body_cap)
+        self.body_too_large = bool(
+            self.content_length > self.body_cap
+            or (self.content_length > pre_auth_cap
+                and not session_route
+                and not self.path.startswith(
+                    ("/api/node/", "/telegram/webhook"))))
+        if not self.body_deferred and not self.body_too_large:
+            self.load_body()
+
+    def load_body(self):
+        """Read+parse the request body (idempotent).
+
+        Deferred large bodies call this only after the session
+        is proven; the absolute cap still applies."""
+        if getattr(self, "_body_loaded", False):
+            return
+        self._body_loaded = True
+        length = min(self.content_length, self.body_cap)
+        raw = self.environ["wsgi.input"].read(length) \
+            if length > 0 else b""
         self.raw_body = raw
-        ctype = environ.get("CONTENT_TYPE", "")
+        self.body_deferred = False
+        ctype = self.environ.get("CONTENT_TYPE", "")
         if self.method in ("POST", "PUT", "PATCH") \
                 and "application/json" in ctype:
             try:
-                self.json_body = json.loads(raw.decode("utf-8") or "{}")
+                self.json_body = json.loads(
+                    raw.decode("utf-8") or "{}")
             except Exception:
                 self.json_body = None
         elif self.method in ("POST", "PUT", "PATCH"):
@@ -7581,7 +7696,8 @@ def api_key_ok(conn, supplied):
 # --------------------------------------------------------------------------
 
 API_SCOPES = ("read", "clients:write", "resellers:write",
-              "wallet:write", "orders:write", "tickets:write",
+              "wallet:write", "orders:write", "orders:read",
+              "tickets:write", "tickets:read",
               "nodes:write", "webhooks:write", "cache:write",
               "policies:write", "admin")
 API_DEFAULT_RATE_LIMIT = 120
@@ -11537,19 +11653,78 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
         "Invalid action." if en else "عملیات نامعتبر."), 404)
 
 
+def _snapshot_dir(app):
+    data_dir = os.path.dirname(os.path.abspath(app.cfg["db_path"]))
+    return os.path.join(data_dir, "backups")
+
+
+def _list_pre_restore_snapshots(app):
+    """Pre-restore snapshots newest-first with id/time/state.
+
+    A sidecar .meta.json carries {id, created_at, confirmed};
+    legacy snapshots without one are listed as unconfirmed
+    with their mtime. Unconfirmed snapshots are never pruned:
+    they survive later restores until the admin confirms the
+    restore was good (or deletes/restores the snapshot)."""
+    snap_dir = _snapshot_dir(app)
+    out = []
+    try:
+        names = os.listdir(snap_dir)
+    except OSError:
+        return out
+    for name in names:
+        if not (name.startswith("pre-restore-")
+                and name.endswith(".json.enc")):
+            continue
+        path = os.path.join(snap_dir, name)
+        meta = {}
+        try:
+            with open(path + ".meta.json", encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except Exception:
+            meta = {}
+        try:
+            size = os.path.getsize(path)
+            mtime = int(os.path.getmtime(path))
+        except OSError:
+            continue
+        out.append({
+            "name": name, "path": path, "size": size,
+            "id": str(meta.get("id") or name[len("pre-restore-"):-len(".json.enc")]),
+            "created_at": int(meta.get("created_at") or mtime),
+            "confirmed": bool(meta.get("confirmed")),
+        })
+    out.sort(key=lambda item: (item["created_at"], item["name"]),
+             reverse=True)
+    return out
+
+
+def _prune_confirmed_snapshots(app, keep=3):
+    confirmed = [item for item in _list_pre_restore_snapshots(app)
+                 if item["confirmed"]]
+    for old in confirmed[keep:]:
+        for path in (old["path"], old["path"] + ".meta.json"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 def _snapshot_before_restore(app, conn):
     """Encrypted central-backup snapshot of the CURRENT state,
     written atomically beside the DB before a restore replaces
-    it. Keeps the newest 3 snapshots. Returns the path."""
+    it. Returns the path. The snapshot is unconfirmed and is
+    preserved across later restores until the admin confirms
+    it from the backup tab; only confirmed snapshots prune
+    (newest 3 kept)."""
     payload = json.dumps(
         build_central_backup(app, conn, include_secrets=True),
         ensure_ascii=False).encode("utf-8")
     encrypted = encrypt_backup(app, payload)
-    data_dir = os.path.dirname(os.path.abspath(app.cfg["db_path"]))
-    snap_dir = os.path.join(data_dir, "backups")
+    snap_dir = _snapshot_dir(app)
     os.makedirs(snap_dir, exist_ok=True)
-    name = "pre-restore-%d-%s.json.enc" % (
-        app.now(), secrets.token_hex(3))
+    snap_id = "%d-%s" % (app.now(), secrets.token_hex(3))
+    name = "pre-restore-%s.json.enc" % snap_id
     path = os.path.join(snap_dir, name)
     tmp_path = path + ".tmp"
     with open(tmp_path, "wb") as fh:
@@ -11561,18 +11736,97 @@ def _snapshot_before_restore(app, conn):
         os.chmod(path, 0o600)
     except OSError:
         pass
-    snaps = sorted(
-        (os.path.join(snap_dir, n) for n in os.listdir(snap_dir)
-         if n.startswith("pre-restore-")
-         and n.endswith(".json.enc")),
-        key=lambda p: (os.path.getmtime(p), p), reverse=True)
-    for old in snaps[3:]:
-        try:
-            os.remove(old)
-        except OSError:
-            pass
+    meta_tmp = path + ".meta.json.tmp"
+    with open(meta_tmp, "w", encoding="utf-8") as fh:
+        json.dump({"id": snap_id, "created_at": app.now(),
+                   "confirmed": False}, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(meta_tmp, path + ".meta.json")
+    _prune_confirmed_snapshots(app)
     return path
 
+
+def handle_backup_snapshot_action(app, req, conn, name, action):
+    """Download / restore / confirm / delete one snapshot."""
+    lang = getattr(req, "lang", "fa")
+    en = lang == "en"
+    item = next((snap for snap in _list_pre_restore_snapshots(app)
+                 if snap["name"] == name), None)
+    if item is None:
+        return _advanced_error(req, (
+            "Snapshot not found." if en else "اسنپ‌شات پیدا نشد."),
+            404)
+    if action == "download":
+        with open(item["path"], "rb") as fh:
+            body = fh.read()
+        return respond(
+            req, 200, body, "application/octet-stream",
+            extra_headers=[("Content-Disposition",
+                            'attachment; filename="%s"' % name)])
+    if action == "confirm":
+        meta = {"id": item["id"],
+                "created_at": item["created_at"],
+                "confirmed": True, "confirmed_at": app.now()}
+        with open(item["path"] + ".meta.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(meta, fh)
+        _prune_confirmed_snapshots(app)
+        return redirect(
+            req, "/admin/settings?tab=backup&msg=backup_restored"
+                 "&snapshot=" + name)
+    if action == "delete":
+        for path in (item["path"], item["path"] + ".meta.json"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return redirect(req, "/admin/settings?tab=backup")
+    if action == "restore":
+        if not req.form.get("confirm_restore"):
+            return _advanced_error(req, (
+                "Tick the confirmation to restore the snapshot."
+                if en else
+                "برای بازیابی اسنپ‌شات، تیک تأیید را بزنید."))
+        with open(item["path"], "rb") as fh:
+            raw = fh.read()
+        plain = decrypt_backup(app, raw)
+        if plain is None:
+            return _advanced_error(req, (
+                "Snapshot could not be decrypted." if en else
+                "اسنپ‌شات باز نشد (فایل اسرار اشتباه یا خراب)."))
+        try:
+            data = json.loads(plain.decode("utf-8"))
+        except Exception:
+            return _advanced_error(req, (
+                "Snapshot is not valid JSON." if en else
+                "اسنپ‌شات JSON معتبر نیست."))
+        # Snapshot the current state first, like any restore.
+        try:
+            new_snapshot = _snapshot_before_restore(app, conn)
+        except Exception:
+            conn.rollback()
+            return _advanced_error(req, (
+                "Pre-restore snapshot failed; restore aborted."
+                if en else
+                "اسنپ‌شات قبل از بازیابی ساخته نشد؛ بازیابی "
+                "انجام نشد."))
+        try:
+            restore_central_backup(app, conn, data,
+                                   trusted_secrets=True)
+        except Exception as exc:
+            conn.rollback()
+            return _advanced_error(req, (
+                "Snapshot restore failed: %s" % exc if en else
+                "بازیابی اسنپ‌شات انجام نشد: %s" % exc))
+        conn.commit()
+        set_setting(conn, "backup_last_status", "restored")
+        set_setting(conn, "backup_last_error", "")
+        conn.commit()
+        return redirect(
+            req, "/admin/settings?tab=backup&msg=backup_restored"
+                 "&snapshot=" + os.path.basename(new_snapshot))
+    return _advanced_error(req, "Invalid action.", 404)
 
 def handle_backup_restore(app, req, conn):
     """Restore an uploaded central backup (plain JSON or encrypted).
@@ -11622,7 +11876,7 @@ def handle_backup_restore(app, req, conn):
     # Snapshot the current state first (encrypted, next to the
     # DB, newest 3 kept) so a wrong-file restore is undoable.
     try:
-        _snapshot_before_restore(app, conn)
+        snapshot_path = _snapshot_before_restore(app, conn)
     except Exception:
         conn.rollback()
         return _advanced_error(req, (
@@ -12174,7 +12428,71 @@ def handle_system(app, req, conn):
                "outside the database." if en else
                "بکاپ رمزگذاری‌شده به همان فایل/متغیر اسرار بیرون "
                "از دیتابیس نیاز دارد."))
-        content = backup_section + restore_card + exports
+        # Pre-restore snapshots: usable (download/restore),
+        # identified by id+time, kept until confirmed.
+        _snaps = _list_pre_restore_snapshots(app)
+        _highlight = req.query.get("snapshot", "")
+        _snap_rows = ""
+        for _snap in _snaps:
+            _name = esc(_snap["name"])
+            _snap_rows += (
+                '<div class="row" style="flex-wrap:wrap;gap:8px">'
+                '<span><b class="mono">%s</b><br>'
+                '<span class="muted small">%s · %s · %s</span></span>'
+                '<span class="spacer"></span>'
+                '<a class="btn ghost small" href="/admin/backup/'
+                'snapshot/%s/download">%s</a>'
+                '<form method="post" action="/admin/backup/'
+                'snapshot/%s/restore">%s'
+                '<label class="check"><input type="checkbox" '
+                'name="confirm_restore" value="1"> %s</label> '
+                '<button class="btn ghost small" type="submit">'
+                '%s</button></form>'
+                '%s'
+                '<form method="post" action="/admin/backup/'
+                'snapshot/%s/delete">%s'
+                '<button class="btn ghost small" type="submit">'
+                '%s</button></form></div>'
+                % (esc(_snap["id"]),
+                   esc(fmt_ts(_snap["created_at"], lang)),
+                   esc(human_bytes(_snap["size"])),
+                   ("confirmed" if _snap["confirmed"] else
+                    "awaiting confirmation") if en else
+                   ("تأییدشده" if _snap["confirmed"] else
+                    "در انتظار تأیید"),
+                   _name, "Download" if en else "دانلود",
+                   _name, csrf_field(csrf),
+                   "Confirm" if en else "تأیید",
+                   "Restore this snapshot" if en else
+                   "بازیابی این اسنپ‌شات",
+                   ("" if _snap["confirmed"] else
+                    '<form method="post" action="/admin/backup/'
+                    'snapshot/%s/confirm">%s'
+                    '<button class="btn small" type="submit">%s'
+                    '</button></form>' % (
+                        _name, csrf_field(csrf),
+                        "Restore was good — confirm" if en else
+                        "بازیابی درست بود — تأیید")),
+                   _name, csrf_field(csrf),
+                   "Delete" if en else "حذف"))
+        snapshot_card = (
+            '<div class="card"><h2>%s</h2>%s%s</div>' % (
+                "Pre-restore snapshots" if en else
+                "اسنپ‌شات‌های قبل از بازیابی",
+                ('<p class="muted small">%s: <span class="mono">'
+                 '%s</span></p>' % (
+                     "Snapshot taken before the last restore "
+                     "(kept until you confirm)" if en else
+                     "اسنپ‌شات قبل از آخرین بازیابی (تا تأیید "
+                     "شما نگه داشته می‌شود)",
+                     esc(os.path.join(_snapshot_dir(app),
+                                      _highlight))))
+                if _highlight else "",
+                _snap_rows or ('<div class="empty">%s</div>' % (
+                    "No snapshot yet." if en else
+                    "هنوز اسنپ‌شاتی نیست."))))
+        content = backup_section + restore_card + snapshot_card \
+            + exports
     else:
         content = (general + plan_rules_card + account
                    + '<details class="advanced"><summary>%s</summary>%s%s'
@@ -14772,7 +15090,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.48"
+PANEL_VERSION = "1.0.49"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -14928,7 +15246,8 @@ def _write_sync_journal(journal_path, payload):
 
 
 def _sync_staged_panel(staging, install_dir, protect=(),
-                       journal_path="", backup_path=""):
+                       journal_path="", backup_path="",
+                       journal_final=None):
     """Make install_dir match staging exactly (code tree only).
 
     Files the new tree no longer carries are removed, so an
@@ -15022,10 +15341,15 @@ def _sync_staged_panel(staging, install_dir, protect=(),
             except OSError:
                 pass
     if journal_path:
-        try:
-            os.remove(journal_path)
-        except OSError:
-            pass
+        if journal_final:
+            # Sync done but health unproven until the new code
+            # boots: keep the journal in pending_health state.
+            _write_sync_journal(journal_path, journal_final)
+        else:
+            try:
+                os.remove(journal_path)
+            except OSError:
+                pass
 
 
 def _update_journal_path(app):
@@ -15033,35 +15357,157 @@ def _update_journal_path(app):
                         ".rmd-update-journal.json")
 
 
-def _recover_update_journal(app, install_dir):
-    """Roll back a sync that died mid-flight (journal present).
-
-    Returns "" when there was nothing to recover or recovery
-    succeeded, else an error message. Must run under the
-    update lock, before any new update/rollback sync."""
+def _read_update_journal(app):
+    """(journal_or_None, corrupt_path). Missing -> (None, "");
+    corrupt -> (None, renamed_path) and the corrupt file is
+    preserved for inspection, never silently deleted."""
     journal_path = _update_journal_path(app)
+    if not os.path.exists(journal_path):
+        return None, ""
     try:
         with open(journal_path, encoding="utf-8") as fh:
             journal = json.load(fh)
+        if not isinstance(journal, dict):
+            raise ValueError("journal is not an object")
+        return journal, ""
     except (OSError, ValueError):
-        return ""
+        corrupt = "%s.corrupt-%d" % (journal_path, app.now())
+        try:
+            os.replace(journal_path, corrupt)
+        except OSError:
+            corrupt = journal_path
+        return None, corrupt
+
+
+def _journal_matches_install(journal, install_dir):
+    recorded = str(journal.get("install_dir") or "")
+    return bool(recorded) and os.path.abspath(recorded) == \
+        os.path.abspath(install_dir)
+
+
+def _rollback_from_journal(app, conn, journal, install_dir,
+                           blacklist=True):
+    """Restore the journal backup + restart. Returns "" or an
+    explicit error (journal kept when rollback is impossible)."""
     backup_path = str(journal.get("backup_path") or "")
     if not backup_path or not _valid_update_backup(
             backup_path, require_core=False):
-        try:
-            os.remove(journal_path)
-        except OSError:
-            pass
         return ("آپدیت قبلی نیمه‌کاره مانده و بکاپ برگشت آن پیدا "
-                "نشد؛ پنل را دستی بررسی و Restart کنید.")
+                "نشد؛ پنل را دستی بررسی و Restart کنید. "
+                "(journal نگه داشته شد)")
     try:
         _restore_backup_zip(app, backup_path, install_dir)
     except Exception as exc:
         return ("برگشت آپدیت نیمه‌کاره ناموفق بود (%s)؛ بکاپ %s "
                 "را دستی برگردانید و Restart کنید."
                 % (exc, os.path.basename(backup_path)))
+    if conn is not None and blacklist and journal.get("version"):
+        _blacklist_version(conn, journal["version"])
+    _touch_restart(app, install_dir)
     return ""
 
+
+def _rollback_failed_update_boot(app, conn):
+    journal, _corrupt = _read_update_journal(app)
+    if not journal:
+        return
+    install_dir = os.path.dirname(os.path.abspath(__file__))
+    if not _journal_matches_install(journal, install_dir):
+        return
+    _rollback_from_journal(app, conn, journal, install_dir)
+
+
+def _recover_update_journal(app, install_dir, conn=None,
+                            startup=False):
+    """Boot/apply-time journal recovery.
+
+    - corrupt journal: preserved as .corrupt-<ts>, explicit
+      error (never silently ignored/deleted).
+    - syncing (died mid-sync): roll back from the backup.
+    - pending_health + running version == target: this boot
+      imported and migrated the new code, so health is proven;
+      journal cleared, applied version recorded.
+    - pending_health + old version still running past the
+      deadline (restart never happened / new code never
+      booted): automatic rollback + blacklist.
+    - pending_health within deadline: blocks a new update.
+    Returns "" when clear/recovered, else an error message.
+    Only acts on a journal recorded for this install_dir."""
+    journal, corrupt = _read_update_journal(app)
+    if corrupt:
+        message = ("فایل journal آپدیت خراب بود و برای بررسی نگه "
+                   "داشته شد (%s)؛ آپدیت/برگشت تا بررسی دستی "
+                   "متوقف است." % os.path.basename(corrupt))
+        if conn is not None:
+            try:
+                set_setting(conn, "panel_update_journal_error",
+                            message)
+                conn.commit()
+            except Exception:
+                pass
+        return message
+    if not journal:
+        return ""
+    if not _journal_matches_install(journal, install_dir):
+        return ""
+    state = str(journal.get("state") or "syncing")
+    if state == "pending_health":
+        target = str(journal.get("version") or "")
+        if target and _version_tuple(PANEL_VERSION) == \
+                _version_tuple(target):
+            # Health proven by this boot (import + migrate ran
+            # before this call at startup; at apply time the
+            # running code is the target only after a restart).
+            if conn is not None:
+                row = conn.execute(
+                    "PRAGMA integrity_check").fetchone()
+                if not row or row[0] != "ok":
+                    return _rollback_from_journal(
+                        app, conn, journal, install_dir)
+                set_setting(conn, "panel_update_applied_version",
+                            target)
+                set_setting(conn, "panel_update_latest", "")
+                set_setting(conn, "panel_update_checked_at", 0)
+                set_setting(conn, "auto_update_last_result",
+                            "ok: نسخه %s بعد از Restart سالم "
+                            "تأیید شد." % target)
+                conn.commit()
+            try:
+                os.remove(_update_journal_path(app))
+            except OSError:
+                pass
+            return ""
+        deadline = int(journal.get("deadline") or 0)
+        if deadline and app.now() > deadline:
+            error = _rollback_from_journal(
+                app, conn, journal, install_dir)
+            if error:
+                return error
+            return ("سلامت نسخه %s بعد از Restart اثبات نشد؛ "
+                    "خودکار به نسخه قبلی برگشت و آن نسخه در "
+                    "لیست سیاه رفت." % (target or "?"))
+        if startup:
+            # Old code booted again within the window; the
+            # restart to the new code may still come. Periodic
+            # checks enforce the deadline.
+            return ""
+        return ("آپدیت نسخه %s نصب شده ولی سلامت آن بعد از "
+                "Restart هنوز اثبات نشده است؛ اول Python App را "
+                "Restart کنید." % (target or "?"))
+    # syncing (or unknown state): died mid-sync -> roll back.
+    return _rollback_from_journal(app, conn, journal, install_dir)
+
+
+def _check_pending_update_health(app, conn):
+    """Periodic deadline enforcement for pending_health."""
+    journal, corrupt = _read_update_journal(app)
+    if corrupt or not journal:
+        return ""
+    install_dir = os.path.dirname(os.path.abspath(__file__))
+    if not _journal_matches_install(journal, install_dir):
+        return ""
+    return _recover_update_journal(
+        app, install_dir, conn=conn, startup=True)
 
 def _rel_inside(full, install_dir):
     """Install-relative path for ``full``, or None when outside.
@@ -15550,7 +15996,8 @@ def _apply_panel_update_locked(app, conn, opener=None,
     import tempfile
     install_dir0 = install_dir or os.path.dirname(
         os.path.abspath(__file__))
-    recover_error = _recover_update_journal(app, install_dir0)
+    recover_error = _recover_update_journal(
+        app, install_dir0, conn=conn)
     if recover_error:
         return False, recover_error
     status = panel_update_status(app, conn, force=True,
@@ -15598,12 +16045,28 @@ def _apply_panel_update_locked(app, conn, opener=None,
             staging, install_dir,
             _update_protected_paths(app, install_dir),
             journal_path=_update_journal_path(app),
-            backup_path=backup_path)
+            backup_path=backup_path,
+            journal_final={
+                "state": "pending_health",
+                "version": status["version"],
+                "backup_path": backup_path,
+                "install_dir": os.path.abspath(install_dir),
+                "started_at": app.now(),
+                "deadline": app.now() + 15 * 60})
     except Exception as exc:
         # Rollback from the pre-update backup, removing any file
         # the failed update added. A rollback failure is reported
         # plainly -- never swallowed behind a success message.
-        _blacklist_version(conn, status.get("version"))
+        # Transient host errors (disk full, permission, IO,
+        # verify timeout, locked DB) do NOT blacklist a healthy
+        # release: it stays retryable. Deterministic failures
+        # (version mismatch, compile, migration, bad zip) do.
+        import subprocess as _subprocess
+        transient = isinstance(exc, (
+            OSError, MemoryError, sqlite3.OperationalError,
+            _subprocess.TimeoutExpired))
+        if not transient:
+            _blacklist_version(conn, status.get("version"))
         try:
             _restore_backup_zip(app, backup_path, install_dir)
         except Exception as rollback_exc:
@@ -15618,6 +16081,13 @@ def _apply_panel_update_locked(app, conn, opener=None,
         # backups up on the host forever.
         _prune_update_backups(app, keep_path=backup_path)
         _touch_restart(app, install_dir)
+        if transient:
+            return False, ("آپدیت به‌خاطر خطای گذرای هاست "
+                           "ناموفق بود (%s) و به نسخه قبلی برگشت "
+                           "(rollback). نسخه %s در لیست سیاه "
+                           "نرفت و قابل تلاش دوباره است. بکاپ: %s"
+                           % (exc, status.get("version"),
+                              os.path.basename(backup_path)))
         return False, ("آپدیت خراب شد (%s) و به نسخه قبلی برگشت "
                        "(rollback). نسخه %s در لیست سیاه رفت تا "
                        "دوباره خودکار نصب نشود. بکاپ: %s"
@@ -15625,20 +16095,22 @@ def _apply_panel_update_locked(app, conn, opener=None,
                           os.path.basename(backup_path)))
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    # Record the applied version BEFORE pruning backups, so a
-    # crash between the two never loses track of what is live.
-    set_setting(conn, "panel_update_applied_version",
-                status["version"])
+    # Health is NOT proven yet: the journal stays in
+    # pending_health until the new code boots, imports and
+    # migrates; only then is the applied version recorded.
+    # Past the deadline without that boot, recovery rolls
+    # back automatically and blacklists the version.
     set_setting(conn, "panel_update_latest", "")
     set_setting(conn, "panel_update_checked_at", 0)
     conn.commit()
     # Keep only the newest (validated) backup.
     _prune_update_backups(app, keep_path=backup_path)
     _touch_restart(app, install_dir)
-    return True, ("✅ پنل به نسخه %s آپدیت شد. اگر صفحه عوض نشد، "
-                  "Python App را در cPanel یک بار Restart کنید. "
-                  "بکاپ نسخه قبلی نگه داشته شد."
-                  % status["version"])
+    return True, ("⏳ نسخه %s نصب شد و Restart درخواست شد؛ "
+                  "موفقیت آپدیت پس از اثبات سلامت نسخه جدید در "
+                  "بوت بعدی تأیید می‌شود. اگر سلامت اثبات نشود، "
+                  "خودکار به نسخه قبلی برمی‌گردد. بکاپ نسخه قبلی "
+                  "نگه داشته شد." % status["version"])
 
 
 def rollback_panel_update(app, conn, install_dir=None):
@@ -15662,7 +16134,8 @@ def rollback_panel_update(app, conn, install_dir=None):
 def _rollback_panel_update_locked(app, conn, install_dir=None):
     install_dir0 = install_dir or os.path.dirname(
         os.path.abspath(__file__))
-    recover_error = _recover_update_journal(app, install_dir0)
+    recover_error = _recover_update_journal(
+        app, install_dir0, conn=conn)
     if recover_error:
         return False, recover_error
     backup_path = latest_update_backup(app)
@@ -16512,7 +16985,10 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
         if policy_selection is not None else set(PLAN_POLICY_KEYS)
     policy_checks = "".join(
         '<label class="check"><input type="checkbox" '
-        'name="custom_policy" value="%s"%s> %s</label>'
+        'name="custom_policy" value="%s"%s '
+        'onchange="var s=this.form&&this.form.querySelector('
+        "'[name=custom_policies_mode]');if(s)s.value='custom'"
+        '"> %s</label>'
         % (key, " checked" if key in policy_checked else "",
            esc(label_en if en else label_fa))
         for key, label_en, label_fa in PLAN_POLICY_CATALOG)
@@ -16692,7 +17168,23 @@ def parse_node_user_form(req, existing_registered_ip="",
     if raw_mode is None or str(raw_mode).strip() == "":
         custom_policies = existing_custom_policies or ""
     elif str(raw_mode).strip() == "inherit":
-        custom_policies = ""
+        # Inherit renders every category ticked; a submitted
+        # subset means the admin unticked something (JS off or
+        # stale page) -- honour it as an explicit selection
+        # instead of silently ignoring the change.
+        submitted = (getattr(req, "form_multi", {}) or {}).get(
+            "custom_policy")
+        if submitted is not None and \
+                set(submitted) != set(PLAN_POLICY_KEYS):
+            try:
+                custom_policies = normalize_custom_policies_input(
+                    submitted)
+            except ValueError:
+                return None, ("Gaming category is not valid."
+                              if en else
+                              "دستهٔ گیمینگ معتبر نیست.")
+        else:
+            custom_policies = ""
     elif str(raw_mode).strip() == "custom":
         try:
             custom_policies = normalize_custom_policies_input(
@@ -19206,10 +19698,13 @@ def handle_reseller_login(app, req, conn):
 def _reseller_guard(app, req, conn):
     """(reseller, error_response). Expired/disabled loses access."""
     reseller = current_reseller(app, req, conn)
-    if reseller is None:
+    if reseller is None or not reseller_active(reseller, app.now()):
+        if getattr(req, "body_deferred", False):
+            return None, json_respond(req, 413, {
+                "ok": False, "status": "payload_too_large",
+                "error": "request body too large"})
         return None, redirect(req, "/reseller/login")
-    if not reseller_active(reseller, app.now()):
-        return None, redirect(req, "/reseller/login")
+    req.load_body()
     if req.method == "POST" and not req.csrf_ok():
         return None, respond(req, 403, reseller_page(
             req, reseller, "Error",
@@ -19846,7 +20341,20 @@ def _reseller_user_error(req, reseller, message, status=400):
 
 def _reseller_check_user_values(app, conn, reseller, node_id, values,
                                 existing_user_id=None):
-    """Caps/isolation for a reseller-created/edited user."""
+    """Caps/isolation for a reseller-created/edited user.
+
+    Takes the write lock (BEGIN IMMEDIATE) before reading the
+    caps/stats, so the check and the caller's INSERT/UPDATE
+    are one atomic step: two concurrent creates/edits cannot
+    both pass a user/traffic cap. Caller commits/rolls back
+    (request teardown rolls back an abandoned transaction).
+    The reseller row is re-read under the lock so a cap change
+    racing the create is honoured."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    fresh = get_reseller(conn, reseller["id"])
+    if fresh is not None:
+        reseller = fresh
     lang = "en"
     if node_id not in reseller_allowed_node_ids(conn, reseller["id"]):
         # Mode changes grandfather existing users on their old node;
@@ -22486,12 +22994,43 @@ def subscription_page(req, conn, user, reseller, sample=False,
         req, conn, user, reseller, values, style, sample, sub_token,
         reg_message, reg_ok, status, embeddable)
 
+def _sub_error_response(req, status):
+    """Neutral Persian HTML error for browsers; JSON for API
+    clients. Never leaks a brand or whether a token existed."""
+    accept = (req.environ.get("HTTP_ACCEPT") or "").lower()
+    if "text/html" in accept:
+        messages = {
+            404: "این لینک اشتراک معتبر نیست یا منقضی شده است. "
+                 "لینک درست را از فروشنده بگیرید.",
+            429: "درخواست‌های زیادی ارسال شده است؛ چند دقیقه "
+                 "دیگر دوباره تلاش کنید.",
+        }
+        body = (
+            '<!DOCTYPE html><html lang="fa" dir="rtl"><head>'
+            '<meta charset="utf-8"><meta name="viewport" '
+            'content="width=device-width,initial-scale=1">'
+            '<title>لینک اشتراک</title><style>'
+            'body{font-family:Tahoma,sans-serif;background:#0a0f10;'
+            'color:#e8f0ec;display:grid;place-items:center;'
+            'min-height:100vh;margin:0;padding:20px}'
+            '.card{max-width:420px;background:#10181a;'
+            'border:1px solid #22343a;border-radius:16px;'
+            'padding:28px;text-align:center;line-height:2}'
+            '</style></head><body><div class="card">'
+            '<h1 style="font-size:19px">لینک اشتراک</h1><p>%s</p>'
+            '</div></body></html>'
+            % messages.get(status, messages[404])).encode("utf-8")
+        return respond(req, status, body)
+    return json_respond(req, status, {
+        "status": "not_found" if status == 404 else "rate_limited"})
+
+
 def handle_subscription(app, req, conn, token, host_reseller=None):
     if not sub_portal_settings(conn)["enabled"]:
-        return json_respond(req, 404, {"status": "not_found"})
+        return _sub_error_response(req, 404)
     if app.recent_failures(conn, "sub_view", req.ip, API_WINDOW) \
             >= API_MAX_FAILURES:
-        return json_respond(req, 429, {"status": "rate_limited"})
+        return _sub_error_response(req, 429)
     user = conn.execute(
         "SELECT * FROM node_users WHERE sub_token_hash=? "
         "AND sub_token_hash<>''",
@@ -22499,13 +23038,13 @@ def handle_subscription(app, req, conn, token, host_reseller=None):
     if user is None:
         app.record_attempt(conn, "sub_view", req.ip, False)
         conn.commit()
-        return json_respond(req, 404, {"status": "not_found"})
+        return _sub_error_response(req, 404)
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
     if host_reseller is not None and (
             reseller is None or reseller["id"] != host_reseller["id"]):
         # A custom domain only ever serves its own reseller's users.
-        return json_respond(req, 404, {"status": "not_found"})
+        return _sub_error_response(req, 404)
     return subscription_page(req, conn, user, reseller,
                              sub_token=token)
 
@@ -23456,7 +23995,10 @@ def parse_node_fields(req):
             ("version", ("version", "node_version")),
             ("arch", ("arch",)),
             ("reported_status",
-             ("reported_status", "status", "state"))):
+             ("reported_status", "status", "state")),
+            ("identity_public_key", ("identity_public_key",)),
+            ("identity_signature", ("identity_signature",)),
+            ("identity_ts", ("identity_ts",))):
         value = ""
         for alias in aliases:
             raw = data.get(alias)
@@ -23891,6 +24433,97 @@ def req_ip_of(fields):
     return fields.get("_ip", "")
 
 
+def _b64url_decode(value):
+    import base64
+    text = str(value or "").strip()
+    text += "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text.encode("ascii"))
+
+
+def _ed25519_verify(public_key, signature, message):
+    """Pure-Python Ed25519 verification (RFC 8032)."""
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    q = 2 ** 255 - 19
+    ell = 2 ** 252 + 27742317777372353535851937790883648493
+    d = (-121665 * pow(121666, q - 2, q)) % q
+
+    def decode_point(data):
+        y = int.from_bytes(data, "little") & ((1 << 255) - 1)
+        sign = data[31] >> 7
+        if y >= q:
+            return None
+        u = (y * y - 1) % q
+        v = (d * y * y + 1) % q
+        x = pow(u * pow(v, q - 2, q) % q, (q + 3) // 8, q)
+        if (v * x * x - u) % q:
+            x = x * pow(2, (q - 1) // 4, q) % q
+        if (v * x * x - u) % q:
+            return None
+        if x & 1 != sign:
+            x = q - x
+        return x, y
+
+    def add(p1, p2):
+        x1, y1 = p1
+        x2, y2 = p2
+        t = d * x1 * x2 * y1 * y2 % q
+        return ((x1 * y2 + x2 * y1) * pow(1 + t, q - 2, q) % q,
+                (y1 * y2 + x1 * x2) * pow(1 - t, q - 2, q) % q)
+
+    def mul(point, scalar):
+        result = (0, 1)
+        addend = point
+        while scalar:
+            if scalar & 1:
+                result = add(result, addend)
+            addend = add(addend, addend)
+            scalar >>= 1
+        return result
+
+    point_a = decode_point(public_key)
+    point_r = decode_point(signature[:32])
+    scalar_s = int.from_bytes(signature[32:], "little")
+    if point_a is None or point_r is None or scalar_s >= ell:
+        return False
+    base_y = 4 * pow(5, q - 2, q) % q
+    base = decode_point(base_y.to_bytes(32, "little"))
+    # Base point x is even in the canonical encoding used here;
+    # decode_point with sign 0 gives that point.
+    digest = hashlib.sha512(
+        signature[:32] + public_key + message).digest()
+    k = int.from_bytes(digest, "little") % ell
+    return mul(base, scalar_s) == add(point_r, mul(point_a, k))
+
+
+def _join_identity_proven(app, row, fields):
+    """True when the retry proves possession of the identity
+    key bound at first join (fresh signed timestamp)."""
+    stored = ""
+    try:
+        stored = row["identity_public_key"] or ""
+    except (KeyError, IndexError):
+        stored = ""
+    if not stored:
+        return False
+    try:
+        ts = int(fields.get("identity_ts") or 0)
+    except (TypeError, ValueError):
+        return False
+    if abs(app.now() - ts) > 300:
+        return False
+    message = ("rmd-join-retry:%s:%s:%s:%d" % (
+        row["gateway_id"], fields["instance_id"],
+        row["code_hash"], ts)).encode("utf-8")
+    try:
+        return _ed25519_verify(
+            _b64url_decode(stored),
+            _b64url_decode(fields.get("identity_signature")),
+            message)
+    except Exception:
+        return False
+
+
 def handle_api_node_join(app, req, conn):
     fields = parse_node_fields(req)
     if fields is None or not fields["join_code"] \
@@ -23912,26 +24545,46 @@ def handle_api_node_join(app, req, conn):
         conn.commit()
         return api_error(req, 403, "invalid_join_code", app=app)
     if row["used_at"]:
-        # Idempotent retry: the same code + same instance after a
-        # lost join response returns the same provisional credential
-        # (or the undelivered final one once approved). A different
-        # instance replaying the code is a duplicate.
+        # Idempotent retry after a lost join response, bound to
+        # the node identity key stored at first join: with a
+        # stored key, a fresh signature is required; after
+        # approval the final credential is NEVER handed to a
+        # bare join-code+instance replay (the normal path is
+        # the provisional heartbeat). Once the final credential
+        # was delivered, the join code is dead for good.
         gateway = get_gateway(conn, row["gateway_id"])
-        if gateway is not None \
+        delivered = False
+        try:
+            delivered = bool(row["credential_delivered_at"])
+        except (KeyError, IndexError):
+            delivered = False
+        stored_key = ""
+        try:
+            stored_key = row["identity_public_key"] or ""
+        except (KeyError, IndexError):
+            stored_key = ""
+        if gateway is not None and not delivered \
                 and gateway["instance_id"] == fields["instance_id"]:
             approval = gateway["approval_status"] or "awaiting_join"
             credential = None
             status = None
-            if approval == "pending_approval":
+            proven = _join_identity_proven(app, row, fields)
+            if approval == "pending_approval" \
+                    and (proven or not stored_key):
                 credential = decrypt_secret(
                     app, gateway["provisional_credential_enc"])
                 status = "pending_approval"
-            elif approval == "approved" \
+            elif approval == "approved" and proven \
                     and gateway["pending_credential_enc"]:
                 credential = decrypt_secret(
                     app, gateway["pending_credential_enc"])
                 status = "approved"
             if credential and status:
+                if status == "approved":
+                    conn.execute(
+                        "UPDATE gateway_join_codes SET "
+                        "credential_delivered_at=? WHERE id=?",
+                        (now, row["id"]))
                 _record_gateway_report(conn, gateway, fields, now)
                 app.clear_attempts(conn, [("node_join", req.ip, "")])
                 conn.commit()
@@ -23975,10 +24628,18 @@ def handle_api_node_join(app, req, conn):
         return api_error(req, 403, "gateway_disabled", app=app,
                          extra={"gateway_id": row["gateway_id"],
                                 "enabled": False})
+    identity_key = fields.get("identity_public_key") or ""
+    if identity_key:
+        try:
+            if len(_b64url_decode(identity_key)) != 32:
+                raise ValueError("bad key length")
+        except Exception:
+            return api_error(req, 400, "bad_request", app=app)
     cursor = conn.execute(
-        "UPDATE gateway_join_codes SET used_at=? WHERE id=? "
+        "UPDATE gateway_join_codes SET used_at=?,"
+        "identity_public_key=? WHERE id=? "
         "AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?",
-        (now, row["id"], now))
+        (now, identity_key, row["id"], now))
     if cursor.rowcount == 0:
         conn.rollback()
         return api_error(req, 409, "join_code_used", app=app)
@@ -24127,6 +24788,12 @@ def handle_api_node_heartbeat(app, req, conn):
                              app=app,
                              extra={"gateway_id": gateway["id"]})
     elif credential_kind == "provisional":
+        conn.execute(
+            "UPDATE gateway_join_codes SET "
+            "credential_delivered_at=? WHERE gateway_id=? "
+            "AND used_at IS NOT NULL "
+            "AND credential_delivered_at IS NULL",
+            (now, gateway["id"]))
         # Approved: deliver the final credential (secure rotation).
         # The provisional stays valid only until the final credential
         # is first used, so a lost response cannot strand the node.
@@ -24145,6 +24812,12 @@ def handle_api_node_heartbeat(app, req, conn):
             "UPDATE gateways SET provisional_credential_hash='',"
             "provisional_credential_enc='',prev_credential_hash='',"
             "pending_credential_enc='' WHERE id=?", (gateway["id"],))
+        conn.execute(
+            "UPDATE gateway_join_codes SET "
+            "credential_delivered_at=? WHERE gateway_id=? "
+            "AND used_at IS NOT NULL "
+            "AND credential_delivered_at IS NULL",
+            (now, gateway["id"]))
         log_node_event(conn, gateway["id"], "credential_confirmed",
                        "", req.ip, now)
     # Batch usage bookkeeping: one prefetch of this gateway's
@@ -24323,6 +24996,26 @@ def handle_font(app, req):
                                       body).hexdigest()[:32])])
 
 
+# In-memory sampling for invalid-webhook error writes: an
+# unauthenticated flood must not turn into a DB write (and
+# commit) per request. One sampled write per scope per minute
+# per process is enough for the dashboard error field.
+_WEBHOOK_ERROR_SAMPLED = {}
+_WEBHOOK_ERROR_SAMPLE_SECONDS = 60
+
+
+def _webhook_error_write_due(scope, now=None):
+    now = int(now if now is not None else time.time())
+    last = _WEBHOOK_ERROR_SAMPLED.get(scope, 0)
+    if now - last < _WEBHOOK_ERROR_SAMPLE_SECONDS:
+        return False
+    _WEBHOOK_ERROR_SAMPLED[scope] = now
+    if len(_WEBHOOK_ERROR_SAMPLED) > 10000:
+        _WEBHOOK_ERROR_SAMPLED.clear()
+        _WEBHOOK_ERROR_SAMPLED[scope] = now
+    return True
+
+
 def handle_telegram_webhook(app, req, conn):
     """Telegram webhook endpoint; no cron/polling process required."""
     if req.method != "POST":
@@ -24344,9 +25037,10 @@ def handle_telegram_webhook(app, req, conn):
                 supplied_hash, expected_hash))
             or (previous_hash and hmac.compare_digest(
                 supplied_hash, previous_hash))):
-        set_setting(conn, "bot_webhook_error",
-                    "Unauthorized webhook attempt rejected.")
-        conn.commit()
+        if _webhook_error_write_due("main", app.now()):
+            set_setting(conn, "bot_webhook_error",
+                        "Unauthorized webhook attempt rejected.")
+            conn.commit()
         return json_respond(req, 403, {"ok": False,
                                        "error": "unauthorized"})
     update = req.json_body
@@ -24411,10 +25105,13 @@ def handle_reseller_webhook(app, req, conn, reseller_id):
                                               expected))
             or (previous and hmac.compare_digest(supplied_hash,
                                                  previous))):
-        conn.execute(
-            "UPDATE resellers SET bot_webhook_error=? WHERE id=?",
-            ("Unauthorized webhook attempt rejected.", reseller_id))
-        conn.commit()
+        if _webhook_error_write_due(reseller_id, app.now()):
+            conn.execute(
+                "UPDATE resellers SET bot_webhook_error=? "
+                "WHERE id=?",
+                ("Unauthorized webhook attempt rejected.",
+                 reseller_id))
+            conn.commit()
         return json_respond(req, 403, {"ok": False,
                                        "error": "unauthorized"})
     update = req.json_body
@@ -24915,16 +25612,20 @@ REST_ENDPOINTS = (
      "Adjust buyer wallet {amount_toman signed} + "
      "Idempotency-Key [wallet:write]"),
     ("GET", "orders", "List orders (?owner,status,kind,"
-     "telegram_user_id,limit,offset) [read]"),
-    ("GET", "orders/{id}", "One order [read]"),
+     "telegram_user_id,limit,offset) [read; discount_code "
+     "masked unless orders:read/orders:write/admin]"),
+    ("GET", "orders/{id}", "One order [read; discount_code "
+     "masked unless orders:read/orders:write/admin]"),
     ("POST", "orders/{id}/approve",
      "Approve + provision an order; returns delivery_text "
      "[orders:write]"),
     ("POST", "orders/{id}/reject",
      "Reject a pending order {reason} [orders:write]"),
     ("GET", "tickets", "List support tickets (?scope,status,"
-     "telegram_user_id,department) [read]"),
-    ("GET", "tickets/{id}", "One ticket [read]"),
+     "telegram_user_id,department) [read; text/reply_text "
+     "redacted unless tickets:read/tickets:write/admin]"),
+    ("GET", "tickets/{id}", "One ticket [read; text redacted "
+     "unless tickets:read/tickets:write/admin]"),
     ("POST", "tickets/{id}/reply",
      "Reply to the buyer on Telegram {text} [tickets:write]"),
     ("POST", "tickets/{id}/close", "Close a ticket [tickets:write]"),
@@ -25562,7 +26263,19 @@ def _rest_reseller_json(conn, reseller, now, with_wallet=False,
     return data
 
 
-def _rest_order_json(order):
+def _api_can_see(identity, *scopes):
+    """Full-fidelity field access: master key, admin scope, or
+    one of the named scopes. A bare "read" key gets redacted
+    ticket text and masked discount codes."""
+    if identity is None:
+        return False
+    if identity.get("master"):
+        return True
+    have = identity.get("scopes") or []
+    return "admin" in have or any(scope in have for scope in scopes)
+
+
+def _rest_order_json(order, identity=None):
     keys = order.keys()
     return {
         "id": order["id"], "code": order_code(order["id"]),
@@ -25579,7 +26292,10 @@ def _rest_order_json(order):
         if "wallet_amount" in keys else 0,
         "external_amount": int(order["external_amount"] or 0)
         if "external_amount" in keys else int(order["price"] or 0),
-        "discount_code": order["discount_code"]
+        "discount_code": (
+            order["discount_code"] if _api_can_see(
+                identity, "orders:read", "orders:write")
+            else ("••••••" if order["discount_code"] else ""))
         if "discount_code" in keys else "",
         "discount_amount": int(order["discount_amount"] or 0)
         if "discount_amount" in keys else 0,
@@ -25598,11 +26314,14 @@ def _rest_order_json(order):
     }
 
 
-def _rest_ticket_json(ticket):
+def _rest_ticket_json(ticket, identity=None):
+    full = _api_can_see(identity, "tickets:read", "tickets:write")
     return {
         "id": ticket["id"], "scope": ticket["scope"],
         "telegram_user_id": ticket["telegram_user_id"],
-        "username": ticket["username"], "text": ticket["text"],
+        "username": ticket["username"],
+        "text": ticket["text"] if full else "",
+        "text_redacted": not full,
         "has_photo": bool(ticket["has_photo"]),
         "status": ticket["status"],
         "department": ticket["department"]
@@ -25610,7 +26329,7 @@ def _rest_ticket_json(ticket):
         "answered_at": ticket["answered_at"],
         "answered_by": ticket["answered_by"]
         if "answered_by" in ticket.keys() else "",
-        "reply_text": ticket["reply_text"]
+        "reply_text": (ticket["reply_text"] if full else "")
         if "reply_text" in ticket.keys() else "",
         "created_at": int(ticket["created_at"]),
     }
@@ -26496,7 +27215,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             conn, "sales_orders",
             "WHERE" + sql.split("WHERE", 1)[1], args,
             "created_at DESC,rowid DESC", limit, offset)
-        items = [_rest_order_json(o) for o in rows]
+        items = [_rest_order_json(o, identity) for o in rows]
         return _rest_ok(req, 200, _rest_page(req, items, total))
     match = re.match(
         r"^orders/([A-Za-z0-9-]+)(?:/(approve|reject))?$", rest)
@@ -26509,7 +27228,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                               "order not found")
         if method == "GET" and not match.group(2):
             return _rest_ok(req, 200,
-                            {"order": _rest_order_json(order)})
+                            {"order": _rest_order_json(order, identity)})
         if method == "POST" and match.group(2):
             import dns_sales
             if match.group(2) == "approve":
@@ -26524,7 +27243,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 conn.commit()
                 kick_webhook_delivery(app)
                 return _rest_ok(req, 200, {
-                    "order": _rest_order_json(approved),
+                    "order": _rest_order_json(approved, identity),
                     "delivery_text": delivery})
             reason = str(data.get("reason") or "other")
             rejected = dns_sales.reject_order(
@@ -26535,7 +27254,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 "SELECT * FROM sales_orders WHERE id=?",
                 (order["id"],)).fetchone()
             return _rest_ok(req, 200, {
-                "order": _rest_order_json(fresh),
+                "order": _rest_order_json(fresh, identity),
                 "rejected": bool(rejected)})
         return _rest_fail(req, 405, "method_not_allowed",
                           "GET, POST approve or reject")
@@ -26554,7 +27273,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             conn, "sales_tickets",
             "WHERE" + sql.split("WHERE", 1)[1], args,
             "created_at DESC,rowid DESC", limit, offset)
-        items = [_rest_ticket_json(t) for t in rows]
+        items = [_rest_ticket_json(t, identity) for t in rows]
         return _rest_ok(req, 200, _rest_page(req, items, total))
     match = re.match(
         r"^tickets/([A-Za-z0-9]+)(?:/(reply|close))?$", rest)
@@ -26567,7 +27286,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                               "ticket not found")
         if method == "GET" and not match.group(2):
             return _rest_ok(req, 200,
-                            {"ticket": _rest_ticket_json(ticket)})
+                            {"ticket": _rest_ticket_json(ticket, identity)})
         if method == "POST" and match.group(2) == "close":
             conn.execute(
                 "UPDATE sales_tickets SET status='answered',"
@@ -26578,7 +27297,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 "SELECT * FROM sales_tickets WHERE id=?",
                 (ticket["id"],)).fetchone()
             return _rest_ok(req, 200,
-                            {"ticket": _rest_ticket_json(fresh)})
+                            {"ticket": _rest_ticket_json(fresh, identity)})
         if method == "POST" and match.group(2) == "reply":
             text = str(data.get("text") or "").strip()[:3000]
             if not text:
@@ -26613,11 +27332,11 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 "SELECT * FROM sales_tickets WHERE id=?",
                 (ticket["id"],)).fetchone()
             emit_webhook_event(conn, "ticket.replied", {
-                "ticket": _rest_ticket_json(fresh)}, now=now)
+                "ticket": _rest_ticket_json(fresh, identity)}, now=now)
             conn.commit()
             kick_webhook_delivery(app)
             return _rest_ok(req, 200,
-                            {"ticket": _rest_ticket_json(fresh)})
+                            {"ticket": _rest_ticket_json(fresh, identity)})
         return _rest_fail(req, 405, "method_not_allowed",
                           "GET, POST reply or close")
 
@@ -27516,6 +28235,32 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
         if not updates:
             return _rest_error(req, 400, "bad_request",
                                "no updatable field sent")
+        if user["reseller_id"] and (
+                "traffic_cap_bytes" in updates
+                or "max_clients" in updates
+                or "expires_at" in updates):
+            # Reseller caps apply to API edits too, checked
+            # under the write lock through the UPDATE below.
+            _reseller = get_reseller(conn, user["reseller_id"])
+            if _reseller is not None:
+                _check = {
+                    "plan": user["plan"],
+                    "max_clients": updates.get(
+                        "max_clients", user["max_clients"]),
+                    "traffic_cap_bytes": updates.get(
+                        "traffic_cap_bytes",
+                        user["traffic_cap_bytes"]),
+                    "expires_at": updates.get(
+                        "expires_at", user["expires_at"])}
+                _error = _reseller_check_user_values(
+                    app, conn, _reseller, user["node_id"], _check,
+                    existing_user_id=user["id"])
+                if _error:
+                    conn.rollback()
+                    return _rest_error(req, 400, "bad_request",
+                                       _error)
+                if "expires_at" in updates:
+                    updates["expires_at"] = _check["expires_at"]
         settle_reseller_billing(conn, user["reseller_id"], now)
         assignments = ",".join("%s=?" % key for key in updates)
         try:
@@ -27726,6 +28471,10 @@ def _dispatch_inner(app, req):
         req.master_logo = master_branding(conn)["logo"]
         req.lang = master_lang(conn, req.cookies.get("wpd_lang", ""))
         path, method = req.path, req.method
+        if getattr(req, "body_too_large", False):
+            return json_respond(req, 413, {
+                "ok": False, "status": "payload_too_large",
+                "error": "request body too large"})
         # Host split (allowlist — an unknown Host gets nothing):
         #   connect host  -> node join/heartbeat API only
         #   reseller host -> reseller sign-in/panel only
@@ -28148,6 +28897,11 @@ def _dispatch_inner(app, req):
                 csrf=req.csrf_token()))
         if path == "/admin" or path.startswith("/admin/"):
             if not is_authed(app, req, conn):
+                if getattr(req, "body_deferred", False):
+                    return json_respond(req, 413, {
+                        "ok": False,
+                        "status": "payload_too_large",
+                        "error": "request body too large"})
                 return redirect(req, "/login")
             if admin_role_forbidden(
                     getattr(req, "admin_role", "admin"), path, method):
@@ -28159,6 +28913,9 @@ def _dispatch_inner(app, req):
                                if lang == "en" else
                                "نقش شما اجازهٔ این کار را نمی‌دهد."),
                     authed=True, csrf=req.csrf_token()))
+            # Session proven: now the deferred large body may
+            # be read (CSRF field lives inside it).
+            req.load_body()
             if method == "POST" and not req.csrf_ok():
                 return respond(req, 403, page(
                     req, "خطا",
@@ -28418,6 +29175,14 @@ def _dispatch_inner(app, req):
                 return handle_backup_verify(app, req, conn)
             if path == "/admin/backup/restore" and method == "POST":
                 return handle_backup_restore(app, req, conn)
+            match = re.match(
+                r"^/admin/backup/snapshot/([A-Za-z0-9._-]+)/"
+                r"(download|restore|confirm|delete)$", path)
+            if match and ((method == "GET"
+                           and match.group(2) == "download")
+                          or method == "POST"):
+                return handle_backup_snapshot_action(
+                    app, req, conn, match.group(1), match.group(2))
             match = re.match(
                 r"^/admin/advanced/guide/([A-Za-z0-9-]+)$", path)
             if match and method == "POST":

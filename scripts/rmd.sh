@@ -18,7 +18,10 @@ CLI_LOCK_HELD=0
 acquire_cli_lock() {
   [ "$CLI_LOCK_HELD" = "1" ] && return 0
   CLI_LOCK_HELD=1
-  local lock_file="${RMD_LOCK_FILE:-/run/lock/rmd-cli.lock}"
+  # Shared per-install lock with installer/helper/restore —
+  # a CLI-only lock let `rmd update`/backup/uninstall interleave
+  # with a helper or manual installer run on the same panel.
+  local lock_file="${RMD_LOCK_FILE:-/run/lock/rmd-panel-install.lock}"
   if [ -L "$lock_file" ]; then
     echo "هشدار: فایل قفل $lock_file symlink است و استفاده نشد؛ هم‌زمانی عملیات قفل نمی‌شود." >&2
     return 0
@@ -150,34 +153,94 @@ except Exception:
   case "$port" in ''|*[!0-9]*) return 0 ;; esac
   [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && printf '%s' "$port"
 }
-# Wait until the panel port answers on loopback. The daemon may
-# spend up to 90s (IP certificate) or 5 minutes (domain
-# certificate) in synchronous issuance BEFORE binding, while
-# systemd already reports it active; a short probe would call a
-# healthy panel dead. Deadline-based, fail-fast on a dead unit.
+# Identity probe: the panel's version endpoint under the hidden
+# admin path must answer 200 with the v2 identity. Any HTTP
+# answer (foreign process, panel 500) used to count as healthy.
+panel_identity_probe() { # panel_identity_probe <port>
+  local port="$1" admin="" settings out code body
+  settings=$(control_settings 2>/dev/null || true)
+  if [ -n "$settings" ]; then
+    admin=$(printf '%s' "$settings" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("admin_path") or "")
+except Exception:
+    print("")' 2>/dev/null)
+  fi
+  if [ -z "$admin" ] && [ -f "$PANEL_DIR/admin-path.txt" ]; then
+    admin=$(head -n 1 "$PANEL_DIR/admin-path.txt" 2>/dev/null | tr -d '[:space:]')
+  fi
+  case "$admin" in *[!0-9a-f]*|"") return 1 ;; esac
+  [ "${#admin}" -eq 16 ] || return 1
+  local scheme
+  for scheme in https http; do
+    out=$(curl -gsk --connect-timeout 2 --max-time 3 \
+      -w '\n%{http_code}' \
+      "${scheme}://127.0.0.1:${port}/${admin}/api/v2/version" \
+      2>/dev/null || true)
+    code=$(printf '%s' "$out" | tail -n 1)
+    [ "$code" = "200" ] || continue
+    body=$(printf '%s' "$out" | sed '$d')
+    case "$body" in
+      *'"api":"v2"'*|*'"api": "v2"'*) return 0 ;;
+    esac
+  done
+  return 1
+}
+# Listener owner: when ss reports the pid, it must be the unit's
+# MainPID — another process on the port is not panel health.
+panel_listener_owner_ok() { # panel_listener_owner_ok <port>
+  local port="$1" main_pid line pid
+  command -v ss >/dev/null 2>&1 || return 0
+  main_pid=$(systemctl show rmd-panel --property=MainPID --value 2>/dev/null || true)
+  case "$main_pid" in ''|*[!0-9]*|0) return 0 ;; esac
+  line=$(ss -tlnp 2>/dev/null | grep -E "[:.]${port}[[:space:]]" | head -n 1 || true)
+  [ -n "$line" ] || return 0
+  pid=$(printf '%s' "$line" | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2)
+  [ -n "$pid" ] || return 0
+  [ "$pid" = "$main_pid" ]
+}
+# Wait until the panel answers its identity endpoint on loopback,
+# unit active, listener owned by the unit, several consecutive
+# probes with the same MainPID. The daemon may spend up to 90s
+# (IP certificate) or 5 minutes (domain certificate) in
+# synchronous issuance BEFORE binding, while systemd already
+# reports it active; a short probe would call a healthy panel
+# dead. Deadline-based, fail-fast on a dead unit.
 wait_panel_answer() { # wait_panel_answer <port>
-  local port="$1" code deadline inactive=0
+  local port="$1" deadline inactive=0 consecutive=0 last_pid=""
   [ -n "$port" ] || return 1
   command -v curl >/dev/null 2>&1 || return 1
   local deadline_sec="${RMD_PANEL_HEALTH_DEADLINE_SEC:-390}"
   case "$deadline_sec" in ''|*[!0-9]*) deadline_sec=390 ;; esac
   deadline=$(( $(date +%s) + deadline_sec ))
   while :; do
-    code=$(curl -gsk -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://127.0.0.1:${port}/" 2>/dev/null || true)
-    if [ -z "$code" ] || [ "$code" = "000" ]; then
-      code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port}/" 2>/dev/null || true)
+    if command -v systemctl >/dev/null 2>&1 \
+        && systemctl is-active --quiet rmd-panel 2>/dev/null; then
+      inactive=0
+      local main_pid
+      main_pid=$(systemctl show rmd-panel --property=MainPID --value 2>/dev/null || true)
+      if panel_identity_probe "$port" \
+          && panel_listener_owner_ok "$port"; then
+        if [ -n "$main_pid" ] && [ "$main_pid" != "0" ] \
+            && [ -n "$last_pid" ] && [ "$main_pid" != "$last_pid" ]; then
+          consecutive=0
+        fi
+        last_pid="$main_pid"
+        consecutive=$((consecutive + 1))
+        [ "$consecutive" -ge 3 ] && return 0
+        sleep 1
+        continue
+      fi
+      consecutive=0; last_pid=""
+    else
+      inactive=$((inactive + 1))
+      consecutive=0; last_pid=""
+      [ "$inactive" -ge 15 ] && return 1
     fi
-    [ -n "$code" ] && [ "$code" != "000" ] && return 0
-    if command -v systemctl >/dev/null 2>&1; then
-      if systemctl is-failed --quiet rmd-panel 2>/dev/null; then
-        return 1
-      fi
-      if systemctl is-active --quiet rmd-panel 2>/dev/null; then
-        inactive=0
-      else
-        inactive=$((inactive + 1))
-        [ "$inactive" -ge 15 ] && return 1
-      fi
+    if command -v systemctl >/dev/null 2>&1 \
+        && systemctl is-failed --quiet rmd-panel 2>/dev/null; then
+      return 1
     fi
     [ "$(date +%s)" -ge "$deadline" ] && return 1
     sleep 2
@@ -806,7 +869,7 @@ update_all() {
   # SHA256SUMS.txt first, exactly like the binary it installs.
   if curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" \
       && verify_release_file install-rmd-panel.sh "$tmp/p.sh" \
-      && bash -n "$tmp/p.sh" && bash "$tmp/p.sh"; then
+      && bash -n "$tmp/p.sh" && RMD_PANEL_LOCK_HELD=1 bash "$tmp/p.sh"; then
     :
   else
     echo "آپدیت پنل ناموفق بود (دانلود یا checksum یا نصب)" >&2
@@ -855,6 +918,12 @@ uninstall() {
     systemctl stop "$u" 2>/dev/null || true
     systemctl disable "$u" 2>/dev/null || true
   done
+  # Root update helper: stop/disable its watcher+oneshot too.
+  # Leaving rmd-panel-update.path enabled meant a root helper
+  # stayed armed after uninstall, ready to run the installer
+  # again on any request file dropped in the panel dir.
+  systemctl stop rmd-panel-update.path rmd-panel-update.service 2>/dev/null || true
+  systemctl disable rmd-panel-update.path rmd-panel-update.service 2>/dev/null || true
   systemctl stop rmd-panel 2>/dev/null || true
   if systemctl is-active --quiet rmd-panel 2>/dev/null; then
     echo "حذف متوقف شد: سرویس پنل متوقف نشد؛ یونیت‌ها حذف نشدند. وضعیت: systemctl status rmd-panel" >&2
@@ -863,6 +932,13 @@ uninstall() {
   systemctl disable rmd-panel 2>/dev/null || true
   rm -f /etc/systemd/system/rmd-panel.service /etc/systemd/system/rmd-node*.service \
     /etc/systemd/system/rmd-node-*-update.path /etc/systemd/system/rmd-node-*-update.service \
+    /etc/systemd/system/rmd-panel-update.path \
+    /etc/systemd/system/rmd-panel-update.service \
+    /etc/rmd-panel/apply-update.sh \
+    /etc/rmd-panel/.update-request.processing \
+    /etc/rmd-panel/.update-request.failed \
+    "$PANEL_DIR/.update-request.json" \
+    "$PANEL_DIR/.update-operation.json" \
     /etc/systemd/resolved.conf.d/rmd-panel.conf
   systemctl daemon-reload 2>/dev/null || true
   echo "سرویس‌ها حذف شدند؛ داده در $PANEL_DIR ماند تا خودتان پاک کنید."

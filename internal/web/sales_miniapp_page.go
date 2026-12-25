@@ -177,7 +177,7 @@ let LANG = "fa";
 const STR = {
 fa:{shop:"فروشگاه",balance:"موجودی کیف پول: ",guideTitle:"ترتیب خرید",servers:"سرورها:",online:"آنلاین",offline:"آفلاین",
 cancelRenew:"لغو تمدید",renewing:"در حال تمدید اشتراک «{name}» — پلن و روش پرداخت را انتخاب کنید؛ این خرید جدید نیست.",
-renewConfirm:"تمدید اشتراک «{name}» انجام شود؟",selectPlan:"اول یک پلن انتخاب کنید.",noPay:"روش پرداختی فعال نیست؛ برای خرید با پشتیبانی تماس بگیرید.",
+renewConfirm:"تمدید اشتراک «{name}» انجام شود؟",renewOff:"فروش و تمدید اشتراک DNS فعلاً غیرفعال است؛ برای تمدید با پشتیبانی تماس بگیرید.",selectPlan:"اول یک پلن انتخاب کنید.",noPay:"روش پرداختی فعال نیست؛ برای خرید با پشتیبانی تماس بگیرید.",
 noPlan:"پلنی برای فروش فعال نیست.",days:"روز",lifetime:"مادام‌العمر",gb:"گیگ",unlimited:"نامحدود",
 coupon:"کد تخفیف (اختیاری)",receipt:"رسید پرداخت",panelAmount:"مبلغ شارژ پنل به تومان",topupAmount:"مبلغ شارژ به تومان",
 gift:"کد هدیه",ticketText:"متن تیکت",copyCard:"📋 کپی شماره کارت",cardCopied:"شماره کارت کپی شد.",holder:"به نام: ",
@@ -192,7 +192,7 @@ submitTopup:"ثبت شارژ با رسید",giftTitle:"🎁 کد هدیه",redee
 copyReferral:"📋 کپی لینک دعوت",txns:"تراکنش‌ها",orders:"سفارش‌ها",newTicket:"🎫 تیکت جدید",sendTicket:"ارسال تیکت",buy:"🛒 خرید",wallet:"👛 کیف پول",subs:"📦 اشتراک‌ها",tickets:"🎫 تیکت"},
 en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"How to buy",servers:"Servers:",online:"Online",offline:"Offline",
 cancelRenew:"Cancel renewal",renewing:"Renewing subscription “{name}” — pick a plan and payment method; this is not a new purchase.",
-renewConfirm:"Renew subscription “{name}”?",selectPlan:"Select a plan first.",noPay:"No payment method is available; please contact support to buy.",
+renewConfirm:"Renew subscription “{name}”?",renewOff:"DNS subscription sales and renewal are currently unavailable; please contact support to renew.",selectPlan:"Select a plan first.",noPay:"No payment method is available; please contact support to buy.",
 noPlan:"No plan is available for sale.",days:"days",lifetime:"Lifetime",gb:"GB",unlimited:"Unlimited",
 coupon:"Discount code (optional)",receipt:"Payment receipt",panelAmount:"Panel top-up amount (Toman)",topupAmount:"Top-up amount (Toman)",
 gift:"Gift code",ticketText:"Ticket text",copyCard:"📋 Copy card number",cardCopied:"Card number copied.",holder:"Account holder: ",
@@ -243,6 +243,25 @@ async function copyText(text, okMsg){
   }
 }
 
+// render() rebuilds plans/pay/subs/tickets innerHTML, destroying the
+// focused node (plan selection, payment, reply): capture a stable
+// identity before and restore focus to its replacement after.
+function focusIdentity(el){
+  if (!el || el === document.body || !el.dataset) return null;
+  if (el.id) return "#" + CSS.escape(el.id);
+  const attrs = [["plan","data-plan"],["pay","data-pay"],["renew","data-renew"],
+    ["copyLink","data-copy-link"],["copyCard","data-copy-card"],["reply","data-reply"],["tab","data-tab"]];
+  for (const [key, attr] of attrs)
+    if (el.dataset[key]) return "[" + attr + "=\"" + CSS.escape(el.dataset[key]) + "\"]";
+  return null;
+}
+function restoreFocus(sel){
+  if (!sel) return false;
+  const el = document.querySelector(sel);
+  if (!el || el.disabled || el.closest(".hide")) return false;
+  if (document.activeElement !== el) el.focus({preventScroll:true});
+  return document.activeElement === el;
+}
 let apiBusy = false, sessionToken = "";
 const pendingKeys = {};
 const mutating = {buy:1,renew:1,panel_buy:1,panel_charge:1,panel_trial:1,topup:1,gift:1,ticket_create:1,ticket_reply:1,accept_rules:1};
@@ -253,9 +272,12 @@ function newIdemKey(){
 async function api(action, extra){
   if (apiBusy) return {ok:false, message:"در حال انجام درخواست قبلی…"};
   apiBusy = true;
-  const focusEl = document.activeElement;
-  const focusKey = focusEl && (focusEl.id || focusEl.dataset.pay || focusEl.dataset.plan || focusEl.dataset.tab || "");
-  const btns = document.querySelectorAll("button");
+  const focusSel = focusIdentity(document.activeElement);
+  const btns = [...document.querySelectorAll("button")];
+  // Snapshot, don't blanket-enable afterwards: a top-up button
+  // disabled for an invalid amount (or a renew button while DNS
+  // sales are off) must stay disabled after any request.
+  const wasDisabled = new Map(btns.map(b=>[b, b.disabled]));
   btns.forEach(b=>{ b.disabled = true; });
   const payload = Object.assign({action:action}, extra||{});
   if (sessionToken) payload.session_token = sessionToken;
@@ -281,12 +303,9 @@ async function api(action, extra){
     return {ok:false, message:"اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید."};
   } finally {
     apiBusy = false;
-    document.querySelectorAll("button").forEach(b=>{ b.disabled = false; });
-    if (focusKey) {
-      const again = document.getElementById(focusKey) ||
-        document.querySelector('[data-pay="'+CSS.escape(focusKey)+'"],[data-plan="'+CSS.escape(focusKey)+'"],[data-tab="'+CSS.escape(focusKey)+'"]');
-      if (again && document.activeElement !== again) again.focus({preventScroll:true});
-    }
+    wasDisabled.forEach((d,b)=>{ b.disabled = d; });
+    validateTopup();
+    restoreFocus(focusSel);
   }
 }
 
@@ -376,6 +395,7 @@ function renderPanel(){
 let clearDrafts = {};
 function render(){
   if (!S) return;
+  const focusSel = focusIdentity(document.activeElement);
   // Preserve every draft (ticket, replies, coupon, receipts):
   // re-rendering state must not erase what the buyer typed.
   const drafts = {};
@@ -396,7 +416,7 @@ function render(){
   const rules = !S.rules_accepted;
   $("rulesBox").classList.toggle("hide", !rules);
   $("app").classList.toggle("hide", rules);
-  if (rules){ $("rulesText").textContent = ((LANG==="en"?(S.rules_en||S.rules_fa):S.rules_fa)||"").replace(/<[^>]+>/g,""); return; }
+  if (rules){ $("rulesText").textContent = ((LANG==="en"?(S.rules_en||S.rules_fa):S.rules_fa)||"").replace(/<[^>]+>/g,""); restoreFocus(focusSel); return; }
 
   $("plans").innerHTML = (S.plans||[]).map(p =>
     '<button type="button" role="radio" aria-checked="'+(selectedPlan===p.id)+'" class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+esc(p.id)+'">' +
@@ -414,13 +434,16 @@ function render(){
       if(next){ next.focus(); next.click(); }
     };
   });
+  const dnsOff = S.dns_enabled === false;
+  // DNS sales off: a stale renewal must not ride into the buy tab,
+  // where only the panel card would be left to pay by mistake.
+  if (dnsOff && renewClient){ renewClient = ""; renewName = ""; }
   // Renewal banner stays until cancelled or paid.
   $("renewBanner").classList.toggle("hide", !renewClient);
   if (renewClient) $("renewText").textContent = t("renewing",{name:renewName||t("sub")});
   const srv = S.servers||{};
   $("serversStatus").textContent = srv.any_online ? t("online") : t("offline");
   $("serversStatus").className = "tag " + (srv.any_online ? "on" : "off");
-  const dnsOff = S.dns_enabled === false;
   $("plans").classList.toggle("hide", dnsOff);
   $("dnsCard").classList.toggle("hide", dnsOff);
   $("guideCard").classList.toggle("hide", dnsOff && !(S.panel&&S.panel.enabled));
@@ -454,14 +477,21 @@ function render(){
       sb.used_gb.toFixed(2)+" / "+esc(sb.limit_gb||"∞")+" "+t("gb")+"</div>"+
       (sb.link? "<code>"+esc(sb.link)+"</code>"+
         '<button class="ghost" data-copy-link="'+esc(sb.link)+'">'+esc(t("copyLink"))+'</button>':"")+
-      '<button class="ghost" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button></div>';
+      (dnsOff
+        ? '<button class="ghost" disabled aria-disabled="true" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>'+
+          '<div class="muted" role="note">'+esc(t("renewOff"))+'</div>'
+        : '<button class="ghost" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>')+'</div>';
   }).join("") || '<div class="card muted">'+esc(t("noSubs"))+'</div>';
   document.querySelectorAll("[data-copy-link]").forEach(el=>el.onclick=()=>{
     copyText(el.dataset.copyLink, t("linkCopied"));
   });
   document.querySelectorAll("[data-renew]").forEach(el=>el.onclick=()=>{
+    if (S.dns_enabled === false){ msg(t("renewOff")); return; }
     renewClient = el.dataset.renew; renewName = el.dataset.renewName||"";
     switchTab("buy"); render();
+    // The renew button is now in a hidden tab: land on the first plan.
+    const target = document.querySelector("[data-plan]") || $("renewCancel");
+    if (target && !target.disabled && !target.closest(".hide")) target.focus({preventScroll:true});
   });
   $("orders").innerHTML = (S.orders||[]).map(o=>
     "<div>"+esc(o.code)+" · "+fmt(o.price)+" · "+esc(orderStatusFa[o.status]||o.status)+
@@ -484,6 +514,7 @@ function render(){
     if (el && !clearDrafts[id]) el.value=drafts[id];
   });
   clearDrafts={};
+  restoreFocus(focusSel);
 }
 
 function bindPay(){
@@ -535,6 +566,7 @@ async function doPay(scope, method, gw, receipt){
   msg("");
   let r;
   if (scope==="buy"){
+    if (S.dns_enabled === false){ msg(t("renewOff")); return; }
     if (!selectedPlan){ msg(t("selectPlan")); return; }
     if (!(await confirmRenew())) return;
     r = await api(renewClient?"renew":"buy", {
@@ -600,7 +632,11 @@ function switchTab(name){
     b.setAttribute("aria-selected", b.dataset.tab===name ? "true" : "false");
   });
 }
-$("renewCancel").onclick = ()=>{ renewClient=""; renewName=""; render(); };
+$("renewCancel").onclick = ()=>{ renewClient=""; renewName=""; render();
+  const target = document.querySelector('[data-plan="'+CSS.escape(selectedPlan||"")+'"]') ||
+    document.querySelector("[data-plan]") || $("tabbtn-buy");
+  if (target && !target.disabled && !target.closest(".hide")) target.focus({preventScroll:true});
+};
 document.querySelectorAll("[data-copy-card]").forEach(b=>b.onclick=()=>{
   if (S && S.card_number) copyText(S.card_number, t("cardCopied"));
 });
@@ -608,7 +644,10 @@ document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>switchTab(b.d
 
 $("acceptRules").onclick = async()=>{
   const r = await api("accept_rules");
-  if (r.ok){ S=r.state; render(); msg("قوانین پذیرفته شد.", true); }
+  if (r.ok){ S=r.state; render(); msg("قوانین پذیرفته شد.", true);
+    const target = $("tabbtn-buy");
+    if (target && !target.classList.contains("hide")) target.focus({preventScroll:true});
+  }
   else msg(r.message || r.message_fa || "پذیرش قوانین ثبت نشد؛ دوباره تلاش کنید.");
 };
 $("couponCheck").onclick = async()=>{

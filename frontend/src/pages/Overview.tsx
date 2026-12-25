@@ -175,7 +175,7 @@ function RecentQueriesCard({ fa }: { fa: boolean }) {
 export default function Overview() {
   const { t, i18n } = useTranslation()
   const nav = useNavigate()
-  const { isAdmin, readOnly } = useRole()
+  const { isAdmin, readOnly, roleLoaded } = useRole()
   const bot = useSalesBot(isAdmin)
   const clients = useQuery({
     queryKey: ['clients'],
@@ -193,6 +193,11 @@ export default function Overview() {
     .slice(0, 5)
 
   const botName = bot.data?.bot_username || bot.data?.username
+  // The bot status endpoint is admin-only and the query stays disabled
+  // for everyone else, so a non-admin card could only ever show '—'.
+  // Hide it once the role is known; while it loads, keep the slot.
+  const showBotCard = isAdmin || !roleLoaded
+  const statCol = showBotCard ? 6 : 8
 
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
@@ -201,7 +206,7 @@ export default function Overview() {
       {isAdmin && bot.error && !bot.data && <LoadError error={bot.error} onRetry={() => void bot.refetch()} />}
 
       <Row gutter={[16, 16]}>
-        <Col xs={12} xl={6}>
+        <Col xs={12} xl={statCol}>
           <StatCard
             title={t('overview.users')}
             value={clients.data ? String(userCount) : '—'}
@@ -209,7 +214,7 @@ export default function Overview() {
             sub={clients.data ? t('overview.activeUsers', { n: activeCount }) : '—'}
           />
         </Col>
-        <Col xs={12} xl={6}>
+        <Col xs={12} xl={statCol}>
           <StatCard
             title={t('overview.activeUsersTitle')}
             value={clients.data ? String(activeCount) : '—'}
@@ -217,9 +222,10 @@ export default function Overview() {
             sub={!clients.data ? '—' : t('overview.expiredUsers', { n: expiredCount })}
           />
         </Col>
-        <Col xs={12} xl={6}>
+        <Col xs={12} xl={statCol}>
           <StatCard title={t('overview.totalUsage')} value={clients.data ? formatBytes(totalUsed) : '—'} loading={clients.isLoading} sub={clients.data && userCount ? `${formatBytes(totalUsed / userCount)} / ${t('overview.users')}` : '—'} />
         </Col>
+        {showBotCard && (
         <Col xs={12} xl={6}>
           <StatCard
             title={t('overview.bot')}
@@ -236,6 +242,7 @@ export default function Overview() {
             }
           />
         </Col>
+        )}
       </Row>
 
       <Row gutter={[16, 16]}>
@@ -275,7 +282,20 @@ export default function Overview() {
             pagination={false}
             dataSource={recent}
             scroll={{ x: 'max-content' }}
-            onRow={(c) => ({ onClick: () => nav(`/clients?q=${encodeURIComponent(c.name)}`), style: { cursor: 'pointer' } })}
+            onRow={(c) => ({
+              onClick: () => nav(`/clients?q=${encodeURIComponent(c.name)}`),
+              // The row is a navigation control, so it must be one for
+              // the keyboard too, not only for the mouse.
+              tabIndex: 0,
+              'aria-label': c.name,
+              onKeyDown: (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  nav(`/clients?q=${encodeURIComponent(c.name)}`)
+                }
+              },
+              style: { cursor: 'pointer' },
+            })}
             columns={[
               {
                 title: t('clients.colName'),

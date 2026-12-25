@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -104,8 +105,16 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	if !updateUnitPattern.MatchString(a.unit) {
 		return fmt.Errorf("update unit %q is not an rmd-node instance service", a.unit)
 	}
-	// One applier at a time: the path watcher, the boot check and a
-	// manual installer run must not swap the binary concurrently.
+	// One operation per instance at a time, shared with the
+	// installer and the root helper: the same
+	// /run/lock/rmd-node-<instance>.lock flock. The helper and
+	// the installer hold it while exec'ing this applier and say
+	// so via RMD_NODE_LOCK_HELD=1; a direct run takes it here.
+	releaseInstance, err := acquireInstanceLock(a.unit)
+	if err != nil {
+		return err
+	}
+	defer releaseInstance()
 	release, err := acquireApplyLock(a.cfg.DataDir, a.now())
 	if err != nil {
 		return err
@@ -471,4 +480,43 @@ func (a *stagedUpdateApplier) recordBinarySHA(sum string) error {
 		return fmt.Errorf("refusing to record malformed binary checksum")
 	}
 	return writeFileAtomic(a.shaRecord, []byte(sum+"\n"), 0o600)
+}
+
+// acquireInstanceLock takes the shared per-instance flock
+// (/run/lock/rmd-node-<instance>.lock) the node installer and
+// the root update helper also hold, so installer update /
+// restart / uninstall and staged-update application can never
+// interleave on one instance. RMD_NODE_LOCK_HELD=1 means the
+// parent (helper/installer) already holds it.
+func acquireInstanceLock(unit string) (func(), error) {
+	if os.Getenv("RMD_NODE_LOCK_HELD") == "1" {
+		return func() {}, nil
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(unit, "rmd-node-"), ".service")
+	if name == "" || name == unit ||
+		strings.ContainsAny(name, "/\\") {
+		return nil, fmt.Errorf("cannot derive instance lock from unit %q", unit)
+	}
+	dir := os.Getenv("RMD_NODE_LOCK_DIR")
+	if dir == "" {
+		dir = "/run/lock"
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("instance lock dir: %w", err)
+	}
+	path := filepath.Join(dir, "rmd-node-"+name+".lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("instance lock %s: %w", path, err)
+	}
+	if err := syscall.Flock(int(f.Fd()),
+		syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf(
+			"another installer/update operation is running for instance %s", name)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }

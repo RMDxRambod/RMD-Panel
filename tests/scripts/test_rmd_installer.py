@@ -187,7 +187,12 @@ class RollbackTest(unittest.TestCase):
             'SERVICE_NAME="rmd-panel"\n'
             f'UNIT_FILE="{unit_file}"\n'
             f'PREV_UNIT_FILE="{prev_unit_file}"\n'
-            + self._extract("service_stays_up") + "\n"
+            + self._extract("fsync_path") + "\n"
+            + self._extract("atomic_replace") + "\n"
+            # Identity health itself is covered by
+            # test_panel_health; here it mirrors the stub unit.
+            + f'panel_health_check() {{ [ -f "{state}/active" ]; }}\n'
+            + 'binary_version_of() { echo "v1.0.47"; }\n'
             + self._extract("rollback_previous_panel") + "\n"
             "rollback_previous_panel\n")
         env = dict(os.environ)
@@ -276,6 +281,8 @@ class RollbackTest(unittest.TestCase):
             f'INSTALL_DIR="{install_dir}"\n'
             f'UNIT_FILE="{unit_file}"\n'
             f'PREV_UNIT_FILE="{prev_unit_file}"\n'
+            + self._extract("fsync_path") + "\n"
+            + self._extract("atomic_replace") + "\n"
             + self._extract("save_prev_unit") + "\n"
             "save_prev_unit\n")
         resp = subprocess.run(["bash", "-c", script], capture_output=True,

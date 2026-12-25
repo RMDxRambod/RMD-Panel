@@ -59,7 +59,7 @@ fi
 # archive/delete/install.
 if command -v flock >/dev/null 2>&1; then
     mkdir -p /run/lock 2>/dev/null || true
-    exec 9>/run/lock/rmd-migrate-v1.lock
+    exec 9>/run/lock/whiteprivatedns-install.lock
     if ! flock -n 9; then
         say "${RED}Error: another migration/install is already running; nothing was touched.${NC}"
         exit 1
@@ -158,6 +158,26 @@ if [ "$ASSUME_YES" -ne 1 ]; then
     [ "$CONFIRM" = "MIGRATE" ] || { say "${YELLOW}Cancelled. Nothing was modified.${NC}"; exit 0; }
 fi
 
+WAS_ACTIVE=0
+systemctl is-active --quiet hyperdns 2>/dev/null && WAS_ACTIVE=1
+# On archive failure the old service must come back: it was
+# stopped for a consistent archive, and leaving it stopped (with
+# a partial archive in /root) turned a failed migration into an
+# outage. The partial archive is removed too — it must never be
+# mistaken for a complete copy.
+archive_failed() {
+    rm -f "$ARCHIVE"
+    say "${RED}ARCHIVE FAILED — the partial archive was removed (is /root full?).${NC}"
+    say "${RED}The old install was NOT deleted.${NC}"
+    if [ "$WAS_ACTIVE" -eq 1 ]; then
+        if systemctl start hyperdns 2>/dev/null; then
+            say "${YELLOW}The hyperdns service was restarted; the old install is running again.${NC}"
+        else
+            say "${RED}The hyperdns service could not be restarted; check: systemctl status hyperdns${NC}"
+        fi
+    fi
+    exit 1
+}
 if [ "$NO_BACKUP" -ne 1 ]; then
     step "2/8" "Archiving the old install to /root"
     # Stop the daemon first: data.db is a BoltDB file the running service
@@ -165,32 +185,50 @@ if [ "$NO_BACKUP" -ne 1 ]; then
     systemctl stop hyperdns 2>/dev/null && ok "hyperdns service stopped for a consistent archive"
     pkill -x hyperdns 2>/dev/null && warn "leftover hyperdns processes killed" || true
     sleep 1
-    # Archive EVERYTHING this script is about to delete — not just /opt: a
-    # hand-maintained /etc/hyperdns or stray logs are irreversible losses too,
-    # and the archive-then-delete contract has to cover the full deletion set.
+    # Archive EVERYTHING this script is about to delete — the
+    # full deletion set: install tree, /etc + logs, BOTH unit
+    # locations, the resolved drop-in, every CLI link and every
+    # cron file it rewrites. The old list missed the /usr/lib
+    # unit, the CLI links and cron, so those deletions were
+    # irreversible despite the archive contract.
     ARCHIVE="$(mktemp --suffix=.tar.gz "/root/hyperdns-v1-remnant-$(date +%Y%m%d_%H%M%S).XXXXXX")"
     chmod 600 "$ARCHIVE"
     ARCHIVE_MEMBERS=""
     for member in opt/hyperdns etc/hyperdns var/log/hyperdns \
                   etc/systemd/system/hyperdns.service \
-                  etc/systemd/resolved.conf.d/hyperdns.conf; do
-        [ -e "/${member}" ] && ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
+                  usr/lib/systemd/system/hyperdns.service \
+                  etc/systemd/resolved.conf.d/hyperdns.conf \
+                  usr/local/bin/hdns usr/bin/hdns \
+                  usr/local/bin/hyperdns usr/bin/hyperdns \
+                  etc/cron.d/hyperdns \
+                  var/spool/cron/root var/spool/cron/crontabs/root; do
+        [ -e "/${member}" ] || [ -L "/${member}" ] \
+            && ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
+    done
+    # Cron files elsewhere that mention hyperdns are rewritten
+    # below only in the fixed list; archive any other file the
+    # footprint scan found mentioning it, too.
+    for f in $(grep -rls hyperdns /etc/cron.d /var/spool/cron/crontabs /var/spool/cron/root 2>/dev/null); do
+        case " ${ARCHIVE_MEMBERS} " in
+            *" ${f#/} "*) : ;;
+            *) ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${f#/}" ;;
+        esac
     done
     if [ -z "${ARCHIVE_MEMBERS}" ]; then
         # No v1 footprint at all: nothing to archive or delete,
         # so an empty archive must not abort the install.
         rm -f "$ARCHIVE"
         ok "no legacy files to archive"
+        if [ "$WAS_ACTIVE" -eq 1 ]; then
+            systemctl start hyperdns 2>/dev/null || true
+        fi
     # shellcheck disable=SC2086
     elif tar czf "$ARCHIVE" -C / ${ARCHIVE_MEMBERS} 2>/dev/null \
         && [ -s "$ARCHIVE" ] && tar tzf "$ARCHIVE" >/dev/null 2>&1; then
         ok "archive sha256: $(sha256sum "$ARCHIVE" | awk '{print $1}')"
         ok "archived to ${ARCHIVE} (keep it until the new install is verified)"
     else
-        # The wipe below is irreversible; with no archive it must not run.
-        say "${RED}ARCHIVE FAILED — ${ARCHIVE} is empty or missing (is /root full?).${NC}"
-        say "${RED}The old install was NOT touched and will NOT be deleted. Re-run after freeing space.${NC}"
-        exit 1
+        archive_failed
     fi
 else
     systemctl stop hyperdns 2>/dev/null || true
@@ -262,12 +300,24 @@ step "7/8" "Verifying the sweep"
 LEFT=0
 systemctl is-active --quiet hyperdns 2>/dev/null && { warn "hyperdns service STILL ACTIVE"; LEFT=1; }
 [ -d /opt/hyperdns ] && { warn "/opt/hyperdns still present"; LEFT=1; }
+[ -d /etc/hyperdns ] && { warn "/etc/hyperdns still present"; LEFT=1; }
+[ -d /var/log/hyperdns ] && { warn "/var/log/hyperdns still present"; LEFT=1; }
+[ -e /etc/systemd/system/hyperdns.service ] && { warn "hyperdns unit still present"; LEFT=1; }
+[ -e /usr/lib/systemd/system/hyperdns.service ] && { warn "hyperdns /usr/lib unit still present"; LEFT=1; }
+[ -e /etc/systemd/resolved.conf.d/hyperdns.conf ] && { warn "resolved drop-in still present"; LEFT=1; }
 for cli in /usr/local/bin/hdns /usr/bin/hdns /usr/local/bin/hyperdns /usr/bin/hyperdns; do
     [ -e "$cli" ] && { warn "$cli still present"; LEFT=1; }
 done
 pgrep -x hyperdns >/dev/null 2>&1 && { warn "a hyperdns process is still alive"; LEFT=1; }
 if [ "$LEFT" -eq 0 ]; then
     ok "no hyperdns trace left on the system"
+else
+    # A surviving trace (above all a still-active service holding
+    # 53/80/443) must stop the migration: installing over it
+    # fails deep in the installer or, worse, half-works beside
+    # the old daemon. The archive in /root is the way back.
+    say "${RED}Error: legacy traces remain (see above); migration stopped before installing. Remove them by hand and re-run.${NC}"
+    exit 1
 fi
 
 # Firewall rules are printed, not deleted — the operator decides.
@@ -283,4 +333,4 @@ chmod +x install.sh "${MIGRATE_BIN}" 2>/dev/null || true
 say "Handing over to the v2.2.0 installer (it asks for the panel domain —"
 say "HTTPS is mandatory and the daemon issues its own certificate)."
 say ""
-exec env WHITEPRIVATEDNS_BINARY="${MIGRATE_BIN}" bash ./install.sh
+exec env WHITEPRIVATEDNS_BINARY="${MIGRATE_BIN}" RMD_LEGACY_LOCK_HELD=1 bash ./install.sh

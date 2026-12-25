@@ -435,13 +435,28 @@ func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ide
 
 // --- orders / tickets / plans -------------------------------------------------
 
+// orderView is the identity-less view (webhook events): the
+// discount code is masked. orderViewFor unmasks it only for
+// orders:write / admin / session identities (round 7: a read-only
+// key could harvest live coupon codes from order history).
 func orderView(o *salesBotOrder) map[string]any {
+	return orderViewFor(o, nil)
+}
+
+func orderViewFor(o *salesBotOrder, ident *pubIdentity) map[string]any {
+	discountCode := ""
+	if o.DiscountCode != "" {
+		discountCode = "•••"
+		if ident != nil && !ident.readOnlyFor(publicapi.ScopeOrdersWrite) {
+			discountCode = o.DiscountCode
+		}
+	}
 	// Receipt material and gateway references never leave via API.
 	return map[string]any{
 		"id": o.ID, "kind": o.Kind, "status": o.Status,
 		"telegram_user_id": o.TelegramUserID, "username": o.Username,
 		"plan_id": o.PlanID, "profile": o.Profile, "price_toman": o.Price,
-		"list_price_toman": o.ListPrice, "discount_code": o.DiscountCode,
+		"list_price_toman": o.ListPrice, "discount_code": discountCode,
 		"discount_toman": o.DiscountAmount, "days": o.Days, "quota_gb": o.QuotaGB,
 		"pay_method": o.PayMethod, "gateway_id": o.GatewayID,
 		"paid": o.Paid, "paid_at": o.PaidAt, "wallet_used_toman": o.WalletUsed,
@@ -449,7 +464,7 @@ func orderView(o *salesBotOrder) map[string]any {
 	}
 }
 
-func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, parts []string) {
+func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
 	if len(parts) > 2 {
 		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
 		return
@@ -463,7 +478,7 @@ func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, parts []s
 	ws.salesBotMu.Unlock()
 	if len(parts) > 1 && parts[1] != "" {
 		if o := st.Orders[parts[1]]; o != nil {
-			pubOK(w, http.StatusOK, orderView(o))
+			pubOK(w, http.StatusOK, orderViewFor(o, ident))
 			return
 		}
 		pubErr(w, http.StatusNotFound, "not_found", "order not found")
@@ -479,7 +494,7 @@ func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, parts []s
 		if userID != "" && strconv.FormatInt(o.TelegramUserID, 10) != userID {
 			continue
 		}
-		items = append(items, orderView(o))
+		items = append(items, orderViewFor(o, ident))
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i]["created_at"].(int64) > items[j]["created_at"].(int64) })
 	limit, offset := pubPagination(r)

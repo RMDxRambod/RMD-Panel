@@ -449,10 +449,7 @@ func cubepayVerify(ctx context.Context, cfg *salesGatewayConfig,
 		if paid < float64(amount) {
 			return false, ""
 		}
-		if tx := gwParamStr(params, "payment_id"); tx != "" {
-			return true, tx
-		}
-		return true, "cubepay:" + authority
+		return true, cubepayTxID(params["payment_id"], authority)
 	}
 	_, data, err := salesGatewayDo(ctx, salesGatewayRequest{
 		Method:   http.MethodPost,
@@ -468,7 +465,27 @@ func cubepayVerify(ctx context.Context, cfg *salesGatewayConfig,
 	if paid < float64(amount) {
 		return false, ""
 	}
-	return true, "cubepay:" + authority
+	// The verify response's payment_id wins, then the callback's:
+	// the same payment verified through either branch records the
+	// same tx id.
+	tx := cubepayTxID(data["payment_id"], authority)
+	if data["payment_id"] == nil {
+		tx = cubepayTxID(params["payment_id"], authority)
+	}
+	return true, tx
+}
+
+// cubepayTxID is the deterministic CubePay transaction id (round
+// 7): "cubepay:<payment_id>" when the gateway named the payment,
+// else "cubepay:<authority>". The crypto-callback branch used to
+// return the raw unsigned payment_id while the server-verify
+// branch returned the authority, so one payment recorded two
+// different tx ids depending on which path verified it.
+func cubepayTxID(paymentID any, authority string) string {
+	if tx := gwCleanRef(paymentID); tx != "" {
+		return "cubepay:" + tx
+	}
+	return "cubepay:" + authority
 }
 
 // --- Variza ----------------------------------------------------------------

@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/version"
@@ -86,6 +87,9 @@ var runningVersion = func() string { return version.Get().Version }
 // seller's server. Pinning to the official release assets means a
 // directive can only ever install a published RMD binary.
 // (A var so tests can point it at a local TLS server.)
+// updateTransport is a test seam for the staged-download client.
+var updateTransport http.RoundTripper
+
 var officialUpdatePrefix = "https://github.com/RMDxRambod/RMD-Panel/releases/download/"
 
 func validateUpdateURL(raw, wantVersion string) error {
@@ -151,6 +155,31 @@ func updateVersionNewer(candidate, applied string) bool {
 	return false
 }
 
+// updateGate is the per-agent update-staging single-flight:
+// exactly one download runs and at most one directive waits —
+// the LATEST. Two panels alternating directives used to queue
+// an unbounded line of goroutines behind updateMu, each
+// downloading a full binary in turn; now a newer directive
+// cancels the in-flight download and replaces any pending one.
+type updateGate struct {
+	mu      sync.Mutex
+	running bool
+	pending *UpdateDirective
+	cancel  context.CancelFunc
+}
+
+var updateGates sync.Map // *Agent -> *updateGate
+
+func updateGateFor(a *Agent) *updateGate {
+	gate, _ := updateGates.LoadOrStore(a, &updateGate{})
+	return gate.(*updateGate)
+}
+
+func updateDirectiveKey(d *UpdateDirective) string {
+	return d.Version + "|" + strings.ToLower(d.SHA256) + "|" +
+		strconv.FormatInt(d.IssuedAt, 10)
+}
+
 // maybeStageUpdate downloads+verifies a directive once per
 // version+checksum. It runs in the background so a slow download
 // never delays heartbeat/config application.
@@ -158,33 +187,78 @@ func (a *Agent) maybeStageUpdate(d *UpdateDirective) {
 	if d == nil || d.Version == "" || d.URL == "" || d.SHA256 == "" {
 		return
 	}
-	key := d.Version + "|" + strings.ToLower(d.SHA256) + "|" + strconv.FormatInt(d.IssuedAt, 10)
+	key := updateDirectiveKey(d)
+	gate := updateGateFor(a)
+	gate.mu.Lock()
 	a.mu.Lock()
 	if a.updateKey == key {
 		a.mu.Unlock()
+		gate.mu.Unlock()
 		return
 	}
 	a.updateKey = key
 	a.updateStatus = "downloading " + d.Version
 	a.mu.Unlock()
-	go func() {
+	// Latest wins: replace any pending directive and cancel the
+	// in-flight download of a superseded one.
+	cp := *d
+	gate.pending = &cp
+	cancel := gate.cancel
+	running := gate.running
+	if !running {
+		gate.running = true
+	}
+	gate.mu.Unlock()
+	if running {
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	go a.updateWorker(gate)
+}
+
+// updateWorker drains the gate: one staging at a time, always
+// the latest pending directive, until none is left.
+func (a *Agent) updateWorker(gate *updateGate) {
+	for {
+		gate.mu.Lock()
+		d := gate.pending
+		gate.pending = nil
+		if d == nil {
+			gate.running = false
+			gate.cancel = nil
+			gate.mu.Unlock()
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(),
 			10*time.Minute)
-		defer cancel()
+		gate.cancel = cancel
+		gate.mu.Unlock()
+
 		status, err := a.stageUpdate(ctx, d)
+		cancel()
+
+		gate.mu.Lock()
+		superseded := gate.pending != nil
+		gate.mu.Unlock()
 		a.mu.Lock()
-		if err != nil {
+		switch {
+		case superseded:
+			// A newer directive already replaced this one; its
+			// status/key own the report, not this outcome.
+		case err != nil:
 			a.updateStatus = "failed: " + err.Error()
 			// Allow a later heartbeat to retry the same directive.
 			a.updateKey = ""
 			log.Printf("[Node] update staging failed: %v", err)
-		} else {
+		default:
 			a.updateStatus = status
 			log.Printf("[Node] update %s", status)
 		}
 		a.mu.Unlock()
 		a.writeStatus()
-	}()
+	}
 }
 
 func (a *Agent) stageUpdate(ctx context.Context,
@@ -264,6 +338,7 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	}
 	req.Header.Set("User-Agent", "RMD-Node-Update")
 	client := &http.Client{Timeout: 10 * time.Minute,
+		Transport: updateTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return fmt.Errorf("too many update redirects")

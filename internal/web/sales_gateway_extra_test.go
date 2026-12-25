@@ -269,7 +269,7 @@ func TestGatewayCubepay(t *testing.T) {
 	sig := gwHMACHex(sha256.New, "key1", []byte("ord1|paid|150000"))
 	params := map[string]any{"authority": "crypto1", "order_id": "ord1",
 		"status": "paid", "amount": "150000", "sig": sig, "payment_id": "pay9"}
-	if ok, tx := gwTestVerify(def, cfg, ref, params, nil, nil, ""); !ok || tx != "pay9" {
+	if ok, tx := gwTestVerify(def, cfg, ref, params, nil, nil, ""); !ok || tx != "cubepay:pay9" {
 		t.Errorf("cubepay crypto verify = %v %q", ok, tx)
 	}
 	params["sig"] = gwHMACHex(sha256.New, "wrong", []byte("ord1|paid|150000"))

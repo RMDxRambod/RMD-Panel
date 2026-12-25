@@ -97,29 +97,20 @@ func TestPortalEscapesCustomPolicies(t *testing.T) {
 	req.RemoteAddr = "198.51.100.61:12345"
 	w := httptest.NewRecorder()
 	ws.buildAdminHandler().ServeHTTP(w, req)
-
-	// The label is upper-cased before it reaches the page, so asserting on the
-	// lowercase payload would pass on an unescaped page too.
 	body := w.Body.String()
-	if strings.Contains(body, "<IMG SRC=X") {
-		t.Error("a policy key was written to the page as live markup")
+
+	// Round 7: an unknown policy key earns no chip at all (a stored
+	// "none" used to render a literal NONE chip), so the payload must
+	// be absent in every spelling and the card must say no game is
+	// enabled — an explicit selection never claims inheritance.
+	if strings.Contains(body, "&lt;IMG SRC") || strings.Contains(body, "onerror") {
+		t.Error("an unknown policy key reached the page")
 	}
-	// The chip is a text node, so html/template runs its text escaper here: "<" and ">"
-	// become entities and "=" is left alone, because "=" only needs escaping in an
-	// unquoted attribute (that is the context htmlNospaceReplacementTable serves, and
-	// where &#61; comes from). Matching on the "&lt;IMG SRC" prefix therefore proves both
-	// halves of what this test is for — the label reached the page, and the one character
-	// that could open a tag did not survive — without pinning a detail of the escaper
-	// that this context does not exercise.
-	if !strings.Contains(body, "&lt;IMG SRC") {
-		// Distinguishing the two ways this can break is worth a line: an empty Policies
-		// slice renders the inherit-everything chip instead, which is a storage or
-		// lookup failure rather than an escaping one.
-		if strings.Contains(body, "Full Inherit") {
-			t.Error("the portal rendered the inherit-everything chip: the custom policy never reached the page")
-		} else {
-			t.Error("the escaped policy label is missing; the page did not render it at all")
-		}
+	if !strings.Contains(body, "هیچ بازی‌ای فعال نیست") {
+		t.Error("unknown-only selection did not render the no-game chip")
+	}
+	if strings.Contains(body, "همهٔ بازی‌های فعال سرور") {
+		t.Error("unknown-only selection claimed all games")
 	}
 }
 

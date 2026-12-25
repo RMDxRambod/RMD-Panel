@@ -362,13 +362,21 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			fail("plan_unavailable")
 			return
 		}
-		discount, reason := rt.couponDiscountFor(req.CouponCode, plan.Price, u.ID)
+		// The one quote createPlanOrder charges from: coupon, then
+		// campaign + first-buy on the remainder. Quoting only the
+		// coupon here made the page send an expected_price the
+		// charge never matched (price_changed loop) whenever a
+		// campaign/first-buy discount was active.
+		quote, reason := rt.quotePlan(u.ID, plan.Price, req.CouponCode)
 		if reason != "" {
 			fail("coupon:" + reason)
 			return
 		}
 		writeJSON(http.StatusOK, map[string]any{
-			"ok": true, "discount": discount, "due": plan.Price - discount,
+			"ok": true, "discount": quote.Discount, "due": quote.Due,
+			"coupon_discount": quote.CouponDiscount,
+			"extra_discount":  quote.ExtraDiscount,
+			"extra_percent":   quote.ExtraPercent,
 		})
 	case "buy", "renew":
 		plan, ok := rt.planByID(req.PlanID)
@@ -376,38 +384,32 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			fail("plan_unavailable")
 			return
 		}
-		if req.ExpectedPrice != nil {
-			discount := int64(0)
-			if req.CouponCode != "" {
-				if d, reason := rt.couponDiscountFor(req.CouponCode, plan.Price, u.ID); reason == "" {
-					discount = d
-				}
-			}
-			if plan.Price-discount != *req.ExpectedPrice {
-				writeJSON(http.StatusOK, map[string]any{
-					"ok": false, "error": "price_changed",
-					"message": checkoutErrText(lang, "price_changed"),
-					"due":     plan.Price - discount, "state": rt.miniAppState(u),
-				})
-				return
-			}
+		// Same quote as coupon_check and as the charge inside
+		// createPlanOrder (salesBotMu serialises all three), so
+		// expected_price / expected_wallet_share compare against
+		// the amount actually charged — campaign and first-buy
+		// included, not the coupon alone.
+		quote, reason := rt.quotePlan(u.ID, plan.Price, req.CouponCode)
+		if reason != "" {
+			fail("coupon:" + reason)
+			return
+		}
+		if req.ExpectedPrice != nil && quote.Due != *req.ExpectedPrice {
+			writeJSON(http.StatusOK, map[string]any{
+				"ok": false, "error": "price_changed",
+				"message": checkoutErrText(lang, "price_changed"),
+				"due":     quote.Due, "state": rt.miniAppState(u),
+			})
+			return
 		}
 		kind := "new"
 		if req.Action == "renew" {
 			kind = "renewal"
 		}
-		if isSplitPayMethod(req.PayMethod) && req.ExpectedWalletShare != nil {
-			discount := int64(0)
-			if req.CouponCode != "" {
-				d, reason := rt.couponDiscountFor(req.CouponCode, plan.Price, u.ID)
-				if reason == "" {
-					discount = d
-				}
-			}
-			if splitWalletShare(u.WalletBalance, plan.Price-discount) != *req.ExpectedWalletShare {
-				fail("balance_changed")
-				return
-			}
+		if isSplitPayMethod(req.PayMethod) && req.ExpectedWalletShare != nil &&
+			splitWalletShare(u.WalletBalance, quote.Due) != *req.ExpectedWalletShare {
+			fail("balance_changed")
+			return
 		}
 		order, payURL, note, err := rt.createPlanOrder(u, kind, plan, req.ClientID,
 			req.CouponCode, req.PayMethod, req.GatewayID, req.Receipt)
@@ -588,9 +590,18 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 	lang := u.Lang
 	plans := []map[string]any{}
 	for _, p := range rt.enabledPlans() {
+		// price is this buyer's quoted due without a coupon
+		// (campaign + first-buy included): the page displays it
+		// and sends it back as expected_price when no coupon was
+		// checked, so it must be the amount createPlanOrder
+		// charges, not the list price — otherwise a campaign
+		// buy loops on price_changed forever.
+		quote, _ := rt.quotePlan(u.ID, p.Price, "")
 		plans = append(plans, map[string]any{
 			"id": p.ID, "label": sbPlanLabel(p, lang), "days": p.Days,
-			"traffic_gb": p.TrafficGB, "price": p.Price,
+			"traffic_gb": p.TrafficGB, "price": quote.Due,
+			"list_price": p.Price, "discount": quote.Discount,
+			"extra_percent": quote.ExtraPercent,
 		})
 	}
 	subs := []map[string]any{}

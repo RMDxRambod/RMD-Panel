@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"whiteprivatedns/internal/httpx"
@@ -160,6 +161,100 @@ func (ws *WebServer) handleBackupRestore(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(result)
 }
 
+// --- pre-restore snapshots (round 7) ---------------------------------------
+//
+// Every restore first stores a snapshot of the pre-restore state.
+// They are listed here with id/time, downloadable, restorable, and
+// kept until the operator confirms (dismisses) each one.
+
+func (ws *WebServer) handleBackupSnapshots(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"snapshots": service.ListPreRestoreSnapshots(ws.db),
+	})
+}
+
+type backupSnapshotRequest struct {
+	ID              string `json:"id"`
+	Passphrase      string `json:"passphrase"`
+	CurrentPassword string `json:"current_password"`
+	Code            string `json:"code"`
+}
+
+func (ws *WebServer) decodeSnapshotRequest(w http.ResponseWriter, r *http.Request) (backupSnapshotRequest, bool) {
+	var req backupSnapshotRequest
+	if r.Method != http.MethodPost {
+		httpx.WriteMethodNotAllowed(w, "POST")
+		return req, false
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.ID == "" {
+		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+		return req, false
+	}
+	if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
+		return req, false
+	}
+	return req, true
+}
+
+func (ws *WebServer) handleBackupSnapshotDownload(w http.ResponseWriter, r *http.Request) {
+	req, ok := ws.decodeSnapshotRequest(w, r)
+	if !ok {
+		return
+	}
+	archive, info, err := service.PreRestoreSnapshotArchive(ws.db, req.ID)
+	if err != nil {
+		httpx.WriteJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	name := "rmd-pre-restore-" + info.ID + ".enc"
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	_, _ = w.Write(archive)
+}
+
+func (ws *WebServer) handleBackupSnapshotRestore(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	req, ok := ws.decodeSnapshotRequest(w, r)
+	if !ok {
+		return
+	}
+	result, err := service.RestorePreRestoreSnapshot(ws.db, req.ID, req.Passphrase)
+	if err != nil {
+		httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if ws.clients != nil {
+		ws.clients.Reload()
+	}
+	ws.reloadPoliciesIntoMatcher()
+	if ws.cache != nil {
+		ws.cache.Flush()
+	}
+	_ = ws.flushAllGatewayCachesErr(time.Now().Unix())
+	_ = json.NewEncoder(w).Encode(result)
+}
+
+func (ws *WebServer) handleBackupSnapshotConfirm(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	req, ok := ws.decodeSnapshotRequest(w, r)
+	if !ok {
+		return
+	}
+	if err := service.ConfirmPreRestoreSnapshot(ws.db, req.ID); err != nil {
+		httpx.WriteJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"confirmed": true,
+		"snapshots": service.ListPreRestoreSnapshots(ws.db),
+	})
+}
+
 // handleBackupBotSettings: GET masked view, POST saves (empty token /
 // passphrase keep the stored ones; clear_* removes them).
 func (ws *WebServer) handleBackupBotSettings(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +336,12 @@ func (ws *WebServer) handleBackupBotSettings(w http.ResponseWriter, r *http.Requ
 // sendBackupDocument builds the encrypted archive and sends it via the
 // backup bot. Errors are sanitised: the token never appears in them.
 func (ws *WebServer) sendBackupDocument(ctx context.Context) error {
+	// Hard bound inside the function (round 7): callers passed
+	// unbounded contexts and DefaultClient had no timeout, so a
+	// hung Telegram connection hung the backup (and, from the bot,
+	// salesBotMu) forever.
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	b := ws.loadBackupBot()
 	recipient := ws.backupRecipient(b)
 	if b.Token == "" || recipient == "" || b.Passphrase == "" {
@@ -275,7 +376,11 @@ func (ws *WebServer) sendBackupDocument(ctx context.Context) error {
 		return fmt.Errorf("could not build the Telegram request")
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := http.DefaultClient.Do(req)
+	client := ws.telegramHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 90 * time.Second}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("Telegram request failed")
 	}
@@ -294,6 +399,16 @@ func (ws *WebServer) sendBackupDocument(ctx context.Context) error {
 		return fmt.Errorf("Telegram sendDocument failed: %s", desc)
 	}
 	return nil
+}
+
+// backupSendInFlight dedupes bot-triggered backups.
+var backupSendInFlight atomic.Bool
+
+// backupConfigured reports whether a backup can run at all (the
+// synchronous check the bot does before going async).
+func (ws *WebServer) backupConfigured() bool {
+	b := ws.loadBackupBot()
+	return b.Token != "" && ws.backupRecipient(b) != "" && b.Passphrase != ""
 }
 
 func (ws *WebServer) recordBackupResult(err error) {

@@ -34,6 +34,28 @@ func helperChecker(t *testing.T) *Checker {
 		t.Fatal(err)
 	}
 	c.helperUnit = unit
+	svc := filepath.Join(t.TempDir(), "rmd-panel-update.service")
+	if err := os.WriteFile(svc, []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.helperSvc = svc
+	script := filepath.Join(t.TempDir(), "apply-update.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/bash\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.helperExec = script
+	c.systemctlOut = func(args ...string) (string, error) {
+		switch args[0] {
+		case "is-enabled":
+			return "enabled", nil
+		case "is-active":
+			if args[1] == "rmd-panel-update.path" {
+				return "active", nil
+			}
+			return "inactive", nil
+		}
+		return "", nil
+	}
 	c.run = func(string, ...string) error {
 		t.Fatal("non-root daemon must not run systemd-run itself")
 		return nil

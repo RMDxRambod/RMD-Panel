@@ -2,14 +2,17 @@ package nodeagent
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/service/acme"
@@ -33,7 +36,14 @@ func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 	crt, key := a.acmeCertPaths()
 	cert, err := tls.LoadX509KeyPair(crt, key)
 	if err != nil {
-		return nil, 0
+		// Torn legacy migration fallback: the generation the
+		// current symlink names is a whole pair by construction.
+		genCrt := filepath.Join(a.cfg.DataDir, "acme.current", "cert.pem")
+		genKey := filepath.Join(a.cfg.DataDir, "acme.current", "key.pem")
+		cert, err = tls.LoadX509KeyPair(genCrt, genKey)
+		if err != nil {
+			return nil, 0
+		}
 	}
 	var notAfter int64
 	if len(cert.Certificate) > 0 {
@@ -72,21 +82,113 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 	}
 	// ACME: a new seq is an explicit issuance request; a known
 	// domain with a certificate expiring inside 30 days renews
-	// automatically (once per apply, single-flighted by acmeMu).
+	// automatically. Single-flight with backoff: renewDue stays
+	// true on every heartbeat until a renewal succeeds, so the
+	// old code queued one issuance goroutine per heartbeat
+	// behind acmeMu — an unbounded queue hammering the CA (and
+	// burning its rate limit) whenever issuance kept failing.
 	domain := strings.ToLower(strings.TrimSpace(t.ACMEDomain))
 	if domain == "" {
 		return
 	}
 	renewDue := a.certNotAfter > 0 && a.certNotAfter-time.Now().Unix() < 30*24*3600
-	if t.ACMESeq > a.acmeSeqApplied || renewDue {
+	explicit := t.ACMESeq > a.acmeSeqApplied
+	if !explicit && !renewDue {
+		return
+	}
+	gate := acmeGateFor(a)
+	gate.mu.Lock()
+	if gate.running {
+		// One issuance at a time; the latest explicit request
+		// is remembered, renewals need no queue (still due).
+		if explicit {
+			gate.pendingDomain = domain
+			gate.pendingEmail = strings.TrimSpace(t.ACMEEmail)
+			gate.pendingSeq = t.ACMESeq
+		}
+		gate.mu.Unlock()
+		return
+	}
+	if !explicit && time.Now().Before(gate.nextRetry) {
+		gate.mu.Unlock()
+		return // backing off after a failed renewal
+	}
+	gate.running = true
+	gate.mu.Unlock()
+	if explicit {
 		a.acmeSeqApplied = t.ACMESeq
-		go a.issueACME(domain, strings.TrimSpace(t.ACMEEmail))
+	}
+	go a.issueACME(domain, strings.TrimSpace(t.ACMEEmail))
+}
+
+// acmeGate is the per-agent ACME single-flight/backoff state.
+// It lives outside Agent (whose layout is shared with the
+// heartbeat code) keyed by agent pointer.
+type acmeGate struct {
+	mu            sync.Mutex
+	running       bool
+	failures      int
+	nextRetry     time.Time
+	pendingDomain string
+	pendingEmail  string
+	pendingSeq    int64
+}
+
+var acmeGates sync.Map // *Agent -> *acmeGate
+
+func acmeGateFor(a *Agent) *acmeGate {
+	gate, _ := acmeGates.LoadOrStore(a, &acmeGate{})
+	return gate.(*acmeGate)
+}
+
+// acmeBackoff is the renewal retry delay after n consecutive
+// failures: 5m doubling to a 6h cap. Explicit panel requests
+// (new seq) always run immediately.
+func acmeBackoff(failures int) time.Duration {
+	delay := 5 * time.Minute
+	for i := 1; i < failures && delay < 6*time.Hour; i++ {
+		delay *= 2
+	}
+	if delay > 6*time.Hour {
+		delay = 6 * time.Hour
+	}
+	return delay
+}
+
+// finishACME records the issuance outcome in the gate and
+// launches a remembered explicit request, if any.
+func (a *Agent) finishACME(success bool) {
+	gate := acmeGateFor(a)
+	gate.mu.Lock()
+	gate.running = false
+	if success {
+		gate.failures = 0
+		gate.nextRetry = time.Time{}
+	} else {
+		gate.failures++
+		gate.nextRetry = time.Now().Add(acmeBackoff(gate.failures))
+	}
+	domain, email, seq := gate.pendingDomain, gate.pendingEmail, gate.pendingSeq
+	gate.pendingDomain, gate.pendingEmail, gate.pendingSeq = "", "", 0
+	if domain != "" {
+		gate.running = true
+	}
+	gate.mu.Unlock()
+	if domain != "" {
+		a.mu.Lock()
+		if seq > a.acmeSeqApplied {
+			a.acmeSeqApplied = seq
+		}
+		a.mu.Unlock()
+		go a.issueACME(domain, email)
 	}
 }
 
 func (a *Agent) issueACME(domain, email string) {
 	a.acmeMu.Lock()
 	defer a.acmeMu.Unlock()
+	success := false
+	defer func() { a.finishACME(success) }()
 	a.mu.Lock()
 	a.acmeStatus = "issuing:" + domain
 	a.mu.Unlock()
@@ -102,12 +204,10 @@ func (a *Agent) issueACME(domain, email string) {
 		log.Printf("[Node] ACME issuance for %s failed: %v", domain, err)
 		return
 	}
-	crt, key := a.acmeCertPaths()
-	if err := os.WriteFile(crt, certPEM, 0o644); err != nil {
-		a.setACMEError(err)
-		return
-	}
-	if err := os.WriteFile(key, keyPEM, 0o600); err != nil {
+	// Atomic pair: generation directory + one symlink switch,
+	// so a crash never leaves a new cert beside the old key
+	// (the old two WriteFiles could tear exactly there).
+	if err := a.writeACMEpair(certPEM, keyPEM); err != nil {
 		a.setACMEError(err)
 		return
 	}
@@ -126,7 +226,116 @@ func (a *Agent) issueACME(domain, email string) {
 			log.Printf("[Node] ACME pair installed but TLS rebind failed: %v", err)
 		}
 	}
+	success = true
 	log.Printf("[Node] ACME certificate issued for %s (DoH/DoT)", domain)
+}
+
+// writeACMEpair stores the pair in a versioned generation
+// directory (acme.gen-<id>/cert.pem+key.pem, fsynced) and
+// switches both canonical paths at once via the acme.current
+// symlink. The previous generation is kept, older pruned.
+func (a *Agent) writeACMEpair(certPEM, keyPEM []byte) error {
+	dir := a.cfg.DataDir
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	crt, key := a.acmeCertPaths()
+	currentPath := filepath.Join(dir, "acme.current")
+	writeGen := func(cert, key []byte) (string, error) {
+		var rnd [6]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", err
+		}
+		genName := "acme.gen-" + hex.EncodeToString(rnd[:])
+		genDir := filepath.Join(dir, genName)
+		if err := os.Mkdir(genDir, 0o700); err != nil {
+			return "", err
+		}
+		if err := writeFileAtomic(filepath.Join(genDir, "cert.pem"), cert, 0o644); err != nil {
+			_ = os.RemoveAll(genDir)
+			return "", err
+		}
+		if err := writeFileAtomic(filepath.Join(genDir, "key.pem"), key, 0o600); err != nil {
+			_ = os.RemoveAll(genDir)
+			return "", err
+		}
+		if err := syncDir(genDir); err != nil {
+			_ = os.RemoveAll(genDir)
+			return "", err
+		}
+		return genName, syncDir(dir)
+	}
+	swapLink := func(path, target string) error {
+		tmp, err := os.CreateTemp(dir, ".acme-link-*")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		defer func() { _ = os.Remove(tmpName) }()
+		if err := os.Symlink(target, tmpName); err != nil {
+			return err
+		}
+		if err := os.Rename(tmpName, path); err != nil {
+			return err
+		}
+		return syncDir(dir)
+	}
+	genName, err := writeGen(certPEM, keyPEM)
+	if err != nil {
+		return err
+	}
+	prevGen := ""
+	if target, err := os.Readlink(currentPath); err == nil {
+		prevGen = filepath.Base(target)
+	} else {
+		// Migrate a legacy regular-file pair into a generation
+		// first so canonical symlink installation never resolves
+		// to a torn pair.
+		if oldCert, cerr := os.ReadFile(crt); cerr == nil {
+			if oldKey, kerr := os.ReadFile(key); kerr == nil {
+				if oldGen, gerr := writeGen(oldCert, oldKey); gerr == nil {
+					prevGen = oldGen
+					if err := swapLink(currentPath, oldGen); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if prevGen == "" {
+			if err := swapLink(currentPath, genName); err != nil {
+				return err
+			}
+			prevGen = genName
+		}
+	}
+	for _, link := range []struct{ path, target string }{
+		{crt, "acme.current/cert.pem"},
+		{key, "acme.current/key.pem"},
+	} {
+		if target, err := os.Readlink(link.path); err != nil ||
+			target != link.target {
+			if err := swapLink(link.path, link.target); err != nil {
+				return err
+			}
+		}
+	}
+	if prevGen != genName {
+		if err := swapLink(currentPath, genName); err != nil {
+			return err
+		}
+	}
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "acme.gen-") &&
+				e.Name() != genName && e.Name() != prevGen {
+				_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+			}
+		}
+		_ = syncDir(dir)
+	}
+	return nil
 }
 
 func (a *Agent) setACMEError(err error) {
@@ -150,7 +359,7 @@ func (a *Agent) issueACMEReal(domain, email string) ([]byte, []byte, error) {
 		return nil, nil, err
 	}
 	if len(mgr.AccountKeyPEM) > 0 {
-		_ = os.WriteFile(accountPath, mgr.AccountKeyPEM, 0o600)
+		_ = writeFileAtomic(accountPath, mgr.AccountKeyPEM, 0o600)
 	}
 	return res.CertPEM, res.KeyPEM, nil
 }

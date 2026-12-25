@@ -583,9 +583,16 @@ type portalData struct {
 	// as "9999 روز", which reads as a bug to the person paying for the plan.
 	Lifetime bool
 
-	// Policies holds display labels. Empty means the subscriber inherits every
-	// rule the server has enabled, which the page says in words instead.
+	// Policies holds display labels of the games actually enabled for
+	// this subscription (known gaming categories only, and only while
+	// the server has them on).
 	Policies []string
+	// PoliciesInherit is true only for a real inheritance: the client
+	// carries no explicit selection AND the server has at least one
+	// game enabled to inherit. An explicit selection that resolves to
+	// nothing (only locked/unknown/disabled entries — a stored "none"
+	// included) is NOT inheritance and must not claim every game.
+	PoliciesInherit bool
 
 	// The recurring-quota figures, taken from the daemon's own view of the record
 	// rather than worked out here. A subscriber whose plan renews on the 31st needs
@@ -820,6 +827,25 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	}
 
 	if !status.ok() || client == nil {
+		if client == nil {
+			// Unknown/expired token: the owner is unknowable, and this
+			// link is routinely a reseller's buyer's. Default to the
+			// neutral brand — never the master title/logo/slogan/neon/
+			// theme, which leaked here because the reseller block above
+			// only runs for a resolved client.
+			data.NeutralBrand = true
+			data.HasLogo = false
+			data.Title = "اشتراک"
+			if lang != portalLangFa {
+				data.Title = "Subscription"
+				data.T.Subtitle = "Low-Latency Gaming DNS Engine"
+			} else {
+				data.T.Subtitle = "سرویس دامنه‌شکن کم‌تأخیر"
+			}
+			data.Slogan = ""
+			data.NeonCSS = ""
+			data.ThemeCSS = ""
+		}
 		data.ErrTitle, data.ErrNote = status.errText(t)
 		renderPortal(w, status.httpStatus(), portalErrorTpl, data)
 		return
@@ -889,16 +915,56 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	// Display labels only: "enable_riot" reads as "RIOT" on the page. These used
-	// to be escaped by hand here because they were pasted into markup; the
-	// template does it now, and does it for the right context.
-	for _, p := range client.CustomPolicies {
-		if matcher.IsLockedPolicy(p) {
-			// Social/locked categories never display as enabled.
+	// Display labels only: "enable_riot" reads as "RIOT" on the page.
+	// Only a known gaming category the server currently has enabled
+	// earns a chip: locked/social entries, unknown identifiers (a
+	// stored "none" rendered a literal NONE chip) and games the
+	// operator switched off globally are not enabled for anyone.
+	gameEnabled := func(key string) bool {
+		if ws.matcher != nil {
+			return ws.matcher.IsRuleEnabled(key)
+		}
+		return matcher.DefaultRuleEnabled(key)
+	}
+	// Read the stored selection raw: LookupByToken's gaming migration
+	// strips locked entries from its copy, which would turn an
+	// explicit locked-only selection into a false "inherit all".
+	storedPolicies := client.CustomPolicies
+	if ws.db != nil && client.ID != "" {
+		if stored, err := ws.db.GetClientRaw(client.ID); err == nil && stored != nil {
+			storedPolicies = stored.CustomPolicies
+		}
+	}
+	explicit := false
+	seen := map[string]bool{}
+	for _, p := range storedPolicies {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		// Any real entry is an explicit selection, even one that
+		// resolves to nothing: it blocks inheritance in the matcher
+		// (hasPolicy), so the page must not claim "all games" for it.
+		explicit = true
+		if !matcher.IsGamePolicy(p) || !gameEnabled(p) {
 			continue
 		}
 		label := strings.ToUpper(strings.ReplaceAll(strings.TrimPrefix(p, "enable_"), "_", " "))
+		if seen[label] {
+			continue
+		}
+		seen[label] = true
 		data.Policies = append(data.Policies, label)
+	}
+	if !explicit {
+		// Real inheritance only when there is something to inherit:
+		// every game off on the server means no game is enabled.
+		for _, key := range matcher.GamePolicyKeys() {
+			if gameEnabled(key) {
+				data.PoliciesInherit = true
+				break
+			}
+		}
 	}
 
 	renderPortal(w, status.httpStatus(), portalPageTpl, data)
@@ -1009,7 +1075,7 @@ const portalPageHTML = `<!DOCTYPE html>
                  that did now sees it on the page a subscriber actually opens,
                  not only in the browser tab. -->
             <h1 class="title">{{.Title}}</h1>
-            {{- if .ClientActive}}<span class="pill pill-ok"><i class="ico ico-activity" aria-hidden="true"></i>{{.T.PillActive}}</span>{{else}}<span class="pill pill-bad"><i class="ico ico-ban" aria-hidden="true"></i>{{.T.PillInactive}}</span>{{end}}
+            {{- if .ClientActive}}<span class="pill pill-ok" id="active-pill" data-active="{{.T.PillActive}}" data-expired="{{.T.PillExpired}}"><i class="ico ico-activity" aria-hidden="true"></i>{{.T.PillActive}}</span>{{else}}<span class="pill pill-bad" id="active-pill" data-active="{{.T.PillActive}}" data-expired="{{.T.PillExpired}}"><i class="ico ico-ban" aria-hidden="true"></i>{{.T.PillInactive}}</span>{{end}}
           </div>
           <p class="subtitle mono">{{.T.Subtitle}}</p>
           {{- if .Slogan}}<p class="subtitle">{{.Slogan}}</p>{{- end}}
@@ -1200,8 +1266,10 @@ const portalPageHTML = `<!DOCTYPE html>
         {{- range .Policies}}
         <span class="chip"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.}}</span>
         {{- end}}
-        {{- else}}
+        {{- else if .PoliciesInherit}}
         <span class="chip chip-all"><i class="ico ico-star" aria-hidden="true"></i>{{.T.PolicyAll}}</span>
+        {{- else}}
+        <span class="chip"><i class="ico ico-ban" aria-hidden="true"></i>{{.T.PolicyNone}}</span>
         {{- end}}
       </div>
     </div>

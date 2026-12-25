@@ -144,6 +144,36 @@
   // 4 ساعت" stay at four hours past midnight. data-expires is a unix second, 0 for
   // a lifetime plan (in which case the markup renders a single ∞ cell instead and
   // there is nothing here to update).
+  var expiryTimer = null;
+
+  // An open tab must stop looking active the moment the plan ends:
+  // the pill flips to expired and IP registration is disabled, not
+  // left clickable until the server refuses it. Restoring (a renewal
+  // landing through registration) only undoes what this applied, so
+  // a suspended account's inactive pill is never repainted active.
+  function applyExpiryState(expired) {
+    var pill = document.getElementById('active-pill');
+    var btn = document.getElementById('register-btn');
+    var secret = document.getElementById('register-secret');
+    if (expired) {
+      if (pill) {
+        pill.className = 'pill pill-bad';
+        pill.textContent = pill.getAttribute('data-expired') || pill.textContent;
+        pill.setAttribute('data-expired-applied', '1');
+      }
+      if (btn) btn.disabled = true;
+      if (secret) secret.disabled = true;
+      registerError(msg('reason-expired'));
+    } else if (pill && pill.getAttribute('data-expired-applied') === '1') {
+      pill.className = 'pill pill-ok';
+      pill.textContent = pill.getAttribute('data-active') || pill.textContent;
+      pill.removeAttribute('data-expired-applied');
+      if (btn) btn.disabled = false;
+      if (secret) secret.disabled = false;
+      registerError('');
+    }
+  }
+
   function tickCountdown() {
     var host = document.querySelector('[data-expires]');
     if (!host) return;
@@ -151,6 +181,14 @@
     if (!at) return;
 
     var left = at - Math.floor(Date.now() / 1000);
+    applyExpiryState(left <= 0);
+    if (left > 0 && left <= 35 && !expiryTimer) {
+      // Land on the expiry second itself, not up to 30s after it.
+      expiryTimer = setTimeout(function () {
+        expiryTimer = null;
+        tickCountdown();
+      }, left * 1000 + 250);
+    }
     if (left < 0) left = 0;
     var parts = {
       'cd-days': Math.floor(left / 86400),
@@ -334,6 +372,8 @@
         btn.removeAttribute('aria-busy');
         btn.disabled = false;
         if (secretEl) secretEl.disabled = false;
+        // Expired while the request was in flight: stay disabled.
+        tickCountdown();
       });
   }
 

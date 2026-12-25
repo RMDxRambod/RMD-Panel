@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -68,6 +69,34 @@ func (rt *salesBotRuntime) pendingLimit() int {
 		return 3
 	}
 	return *rt.shop().PendingLimit
+}
+
+// pendingOrderCount counts every not-yet-decided order of the buyer
+// — card receipts awaiting review, provisioning, AND online orders
+// awaiting payment (round 7: awaiting_payment used to be invisible
+// to the limit, so online orders could pile up without bound while
+// holding coupon uses and wallet shares).
+func (rt *salesBotRuntime) pendingOrderCount(userID int64) int {
+	n := 0
+	for _, o := range rt.state.Orders {
+		if o.TelegramUserID == userID &&
+			(o.Status == "pending" || o.Status == "provisioning" || o.Status == "awaiting_payment") {
+			n++
+		}
+	}
+	return n
+}
+
+// checkPendingLimit is the one gate every order-creation path runs
+// (bot card, wallet/online/split, top-up, panel, mini app via the
+// shared create functions). Expired awaiting payments are swept
+// first so a dead order never blocks a fresh purchase.
+func (rt *salesBotRuntime) checkPendingLimit(userID int64) error {
+	rt.expireAwaitingPayments()
+	if limit := rt.pendingLimit(); limit > 0 && rt.pendingOrderCount(userID) >= limit {
+		return &checkoutError{"duplicate"}
+	}
+	return nil
 }
 
 func (rt *salesBotRuntime) salesPaused(panel bool) bool {
@@ -167,28 +196,48 @@ func (rt *salesBotRuntime) joinGateOK(chatID int64, lang string, userID int64) b
 
 // --- campaign / first-buy discount ------------------------------------------
 
+// campaignPercent is the live campaign percentage (0 when off or
+// past its end).
+func (rt *salesBotRuntime) campaignPercent() int {
+	shop := rt.shop()
+	if shop.CampaignEnabled && shop.CampaignPercent > 0 &&
+		(shop.CampaignEndsAt == 0 || rt.now < shop.CampaignEndsAt) {
+		return shop.CampaignPercent
+	}
+	return 0
+}
+
+// firstBuyPercentFor is the first-buy percentage still available to
+// the buyer: 0 once any order was approved, and 0 while another
+// pending/awaiting/provisioning order already holds the reserved
+// first-buy slot (round 7 — several card-to-card pendings each used
+// to carry the first-buy discount and all could be approved).
+// excludeOrderID lets the slot holder itself re-quote.
+func (rt *salesBotRuntime) firstBuyPercentFor(userID int64, excludeOrderID string) int {
+	shop := rt.shop()
+	if shop.FirstBuyPercent <= 0 || userID == 0 {
+		return 0
+	}
+	for _, o := range rt.state.Orders {
+		if o.TelegramUserID != userID || o.ID == excludeOrderID {
+			continue
+		}
+		if o.Status == "approved" {
+			return 0
+		}
+		if o.FirstBuyReserved &&
+			(o.Status == "pending" || o.Status == "awaiting_payment" || o.Status == "provisioning") {
+			return 0
+		}
+	}
+	return shop.FirstBuyPercent
+}
+
 // extraDiscountPercent is the campaign + first-buy percentage that
 // applies on top of any coupon (coupon first, then this percent of
 // the remainder — never double-counted past the list price).
 func (rt *salesBotRuntime) extraDiscountPercent(userID int64) int {
-	shop := rt.shop()
-	pct := 0
-	if shop.CampaignEnabled && shop.CampaignPercent > 0 &&
-		(shop.CampaignEndsAt == 0 || rt.now < shop.CampaignEndsAt) {
-		pct += shop.CampaignPercent
-	}
-	if shop.FirstBuyPercent > 0 && userID != 0 {
-		bought := false
-		for _, o := range rt.state.Orders {
-			if o.TelegramUserID == userID && o.Status == "approved" {
-				bought = true
-				break
-			}
-		}
-		if !bought {
-			pct += shop.FirstBuyPercent
-		}
-	}
+	pct := rt.campaignPercent() + rt.firstBuyPercentFor(userID, "")
 	if pct > 100 {
 		pct = 100
 	}
@@ -406,6 +455,10 @@ func (rt *salesBotRuntime) sendDailyReport(force bool) int {
 // runDueShopJobs: scheduled broadcasts, daily report, card
 // auto-approve. Called from the sales scheduler pass.
 func (rt *salesBotRuntime) runDueShopJobs() {
+	// Expired online payments first: their coupon uses, wallet
+	// shares and first-buy slots are released before anything
+	// else reads order state.
+	rt.expireAwaitingPayments()
 	shop := rt.shop()
 	changed := false
 	for i := range shop.Scheduled {
@@ -504,8 +557,23 @@ func (rt *salesBotRuntime) sendBanner(chatID int64, section string) {
 	if err != nil {
 		return
 	}
-	_ = rt.sendPhotoBytes(chatID, raw)
+	// Outside salesBotMu (round 7): the upload used to run inline
+	// under the lock with http.DefaultClient (no timeout), so one
+	// hung Telegram connection stalled every bot update behind a
+	// decorative banner. Captured values only; bounded in flight.
+	ws, token := rt.ws, rt.bot.Token
+	select {
+	case bannerSendSem <- struct{}{}:
+		go func() {
+			defer func() { <-bannerSendSem }()
+			_ = ws.sendPhotoBytes(context.Background(), token, chatID, raw)
+		}()
+	default:
+	}
 }
+
+// bannerSendSem bounds concurrent banner uploads.
+var bannerSendSem = make(chan struct{}, 8)
 
 func decodeDataURLImage(data string) ([]byte, error) {
 	i := strings.Index(data, ",")
@@ -522,7 +590,9 @@ func decodeDataURLImage(data string) ([]byte, error) {
 	return raw, nil
 }
 
-func (rt *salesBotRuntime) sendPhotoBytes(chatID int64, raw []byte) error {
+// sendPhotoBytes uploads one photo with a hard client+context
+// timeout (round 7: DefaultClient had none).
+func (ws *WebServer) sendPhotoBytes(ctx context.Context, token string, chatID int64, raw []byte) error {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
@@ -534,16 +604,22 @@ func (rt *salesBotRuntime) sendPhotoBytes(chatID int64, raw []byte) error {
 		return err
 	}
 	_ = mw.Close()
-	url := "https://api.telegram.org/bot" + rt.bot.Token + "/sendPhoto"
-	if rt.ws.telegramAPIBase != "" {
-		url = strings.TrimSuffix(rt.ws.telegramAPIBase, "/") + "/bot" + rt.bot.Token + "/sendPhoto"
+	url := "https://api.telegram.org/bot" + token + "/sendPhoto"
+	if ws.telegramAPIBase != "" {
+		url = strings.TrimSuffix(ws.telegramAPIBase, "/") + "/bot" + token + "/sendPhoto"
 	}
-	req, err := http.NewRequestWithContext(rt.ctx, http.MethodPost, url, &buf)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &buf)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := http.DefaultClient.Do(req)
+	client := ws.telegramHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

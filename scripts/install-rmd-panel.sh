@@ -131,8 +131,34 @@ trap cleanup EXIT
 # or half-updated. Explicit failure branches roll back and disarm.
 TXN_ARMED=0
 TXN_WAS_ACTIVE=0
+TXN_BINARY_REPLACED=0
+EXPECTED_PANEL_VERSION=""
+# fsync a file or directory (python3 when present, else GNU
+# sync on the path): rename durability needs file fsync BEFORE
+# the rename and directory fsync after it, or a power cut can
+# resurrect a truncated binary/unit under the canonical name.
+fsync_path() { # fsync_path <path>
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
+fd=os.open(sys.argv[1], os.O_RDONLY)
+try: os.fsync(fd)
+finally: os.close(fd)' "$1" 2>/dev/null && return 0
+    fi
+    sync "$1" 2>/dev/null || true
+}
+# atomic_replace <tmp> <dest>: fsync tmp, rename, fsync dest dir.
+atomic_replace() {
+    fsync_path "$1"
+    mv -f "$1" "$2" || return 1
+    fsync_path "$(dirname "$2")"
+}
 arm_txn() { TXN_ARMED=1; }
-disarm_txn() { TXN_ARMED=0; }
+disarm_txn() {
+    TXN_ARMED=0
+    # Operation really ended (healthy new version or completed
+    # rollback): lift the daemon's cross-process update guard.
+    rm -f "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true
+}
 # Remove exactly what a failed FRESH install created (data.db,
 # master.key, certs, config, binary, unit, update units when they
 # did not pre-exist) so a rerun starts clean instead of hitting
@@ -145,7 +171,8 @@ cleanup_fresh_install() {
     rm -f "${UNIT_FILE}" "${INSTALL_DIR}/rmd-panel" \
           "${INSTALL_DIR}/rmd-panel.prev" \
           "${INSTALL_DIR}/default-node.desired" \
-          "${UPDATE_REQUEST_FILE}"
+          "${UPDATE_REQUEST_FILE}" \
+          "${INSTALL_DIR}/.update-operation.json"
     if [ "${HAD_UPDATE_UNITS:-0}" != "1" ]; then
         systemctl disable rmd-panel-update.path \
             rmd-panel-update.service >/dev/null 2>&1 || true
@@ -171,14 +198,21 @@ run_txn_rollback() {
     TXN_ARMED=0
     [ "${BASHPID:-$$}" = "$$" ] || return 0
     warn "عملیات قطع شد؛ برگشت خودکار به نسخهٔ قبلی پنل…"
-    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
+    if [ "${TXN_BINARY_REPLACED:-0}" = "1" ] \
+        && [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
         && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ]; then
+        # New binary already replaced the old: full rollback.
         rollback_previous_panel || true
-    elif [ "${FRESH_INSTALL:-0}" = "1" ]; then
+    elif [ "${FRESH_INSTALL:-0}" = "1" ] && [ -f "${FRESH_MARKER}" ]; then
         cleanup_fresh_install
     elif [ "${TXN_WAS_ACTIVE}" = "1" ]; then
+        # Interrupted before replacement (e.g. right after the
+        # stop): the current binary is still the old one —
+        # restart it. Rolling back to a stale .prev from an
+        # earlier update would downgrade a healthy panel.
         systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
     fi
+    rm -f "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true
 }
 on_txn_signal() {
     local rc="$1"
@@ -536,12 +570,13 @@ service_stays_up() {
     return 1
 }
 
-# Real panel port from the running daemon's control socket
-# (database-backed). config.json can be stale: a port changed
-# in the panel or via `rmd port` lives in the DB and wins over
-# the file, so probing only the config port can fail a healthy
-# update and roll it back. Prints nothing when unavailable.
-panel_control_port() {
+# Real panel port + admin path from the running daemon's control
+# socket (database-backed). config.json can be stale: a port
+# changed in the panel or via `rmd port` lives in the DB and wins
+# over the file, so probing only the config port can fail a
+# healthy update and roll it back. Prints "<port> <admin_path>"
+# (either may be empty when unavailable).
+panel_control_settings() {
     local sock_path="${RMD_CTRL_SOCK:-/run/whiteprivatedns/control.sock}"
     [ -S "${sock_path}" ] || return 0
     command -v python3 >/dev/null 2>&1 || return 0
@@ -566,100 +601,220 @@ head, _, payload = data.partition(b"\r\n\r\n")
 if b" 200" not in head.split(b"\r\n", 1)[0]:
     raise SystemExit(0)
 try:
-    port = int(json.loads(payload).get("web_port") or 0)
+    settings = json.loads(payload)
+    port = int(settings.get("web_port") or 0)
+    admin = str(settings.get("admin_path") or "")
 except Exception:
     raise SystemExit(0)
-if 1 <= port <= 65535:
-    print(port)
+if not (1 <= port <= 65535):
+    port = ""
+if len(admin) != 16 or any(c not in "0123456789abcdef" for c in admin):
+    admin = ""
+print("%s %s" % (port, admin))
 PYEOF
 }
 
-# Health = process stable AND panel port answering on loopback.
-# The window must cover the daemon's synchronous pre-listen
-# work: on a domain install with no usable certificate, boot
-# issuance blocks up to 5 minutes before the panel binds; in IP
-# mode with no valid IP certificate the boot attempt blocks up
-# to 90s. The old 20-attempt (~20s) probe rolled back healthy
-# updates on slow/low-RAM servers whenever issuance or a slow
-# migration took longer than that. Deadline-based probing with
-# fail-fast on a dead unit and periodic progress instead.
+panel_control_port() {
+    local settings
+    settings="$(panel_control_settings)"
+    printf '%s' "${settings%% *}"
+}
+
+# Admin path for the identity probe: control socket first, then
+# the first-boot admin-path.txt, then the journal dashboard line.
+panel_admin_path() {
+    local settings admin=""
+    settings="$(panel_control_settings)"
+    admin="${settings#* }"
+    [ "${admin}" != "${settings}" ] || admin=""
+    if [ -z "${admin}" ] \
+        && [ -f "${INSTALL_DIR:-/opt/rmd-panel}/admin-path.txt" ]; then
+        admin="$(head -n 1 "${INSTALL_DIR:-/opt/rmd-panel}/admin-path.txt" \
+            2>/dev/null | tr -d '[:space:]')"
+    fi
+    if [ -z "${admin}" ] && type admin_path_from_journal >/dev/null 2>&1; then
+        admin="$(admin_path_from_journal)"
+    fi
+    case "${admin}" in
+        *[!0-9a-f]*|"") return 0 ;;
+    esac
+    [ "${#admin}" -eq 16 ] && printf '%s' "${admin}"
+}
+
+# Listener owner check: when ss reports the owning pid, it must
+# be the unit's MainPID — another process squatting on the panel
+# port (or a stale daemon) is not panel health. No pid info
+# (ss without -p support/permissions) skips the check.
+panel_listener_owner_ok() { # panel_listener_owner_ok <port>
+    local port="$1" main_pid="" line pid=""
+    command -v ss >/dev/null 2>&1 || return 0
+    main_pid="$(systemctl show "${SERVICE_NAME}" \
+        --property=MainPID --value 2>/dev/null || true)"
+    case "${main_pid}" in ''|*[!0-9]*|0) return 0 ;; esac
+    line="$(ss -tlnp 2>/dev/null \
+        | grep -E "[:.]${port}[[:space:]]" | head -n 1 || true)"
+    [ -n "${line}" ] || return 0
+    pid="$(printf '%s' "${line}" \
+        | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2 || true)"
+    [ -n "${pid}" ] || return 0
+    [ "${pid}" = "${main_pid}" ]
+}
+
+# Identity probe: the panel's own version endpoint under the
+# hidden admin path must answer 200 with the v2 API identity and
+# (when known) the exact expected version. Any HTTP answer used
+# to count — a foreign process on the port, or the panel itself
+# returning 500, read as "healthy" and a broken update shipped.
+panel_identity_probe() { # panel_identity_probe <port> <admin_path> [expected_version]
+    local port="$1" admin_path="$2" expected="${3:-}"
+    [ -n "${port}" ] && [ -n "${admin_path}" ] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+    local host scheme out code body version
+    for host in 127.0.0.1 "[::1]"; do
+        for scheme in https http; do
+            out="$(curl -gsk --connect-timeout 2 --max-time 3 \
+                -w '\n%{http_code}' \
+                "${scheme}://${host}:${port}/${admin_path}/api/v2/version" \
+                2>/dev/null || true)"
+            code="$(printf '%s' "${out}" | tail -n 1)"
+            [ "${code}" = "200" ] || continue
+            body="$(printf '%s' "${out}" | sed '$d')"
+            case "${body}" in
+                *'"api":"v2"'*|*'"api": "v2"'*) : ;;
+                *) continue ;;
+            esac
+            version="$(printf '%s' "${body}" \
+                | grep -oE '"version":\{"version":"[^"]+"' | head -n 1 \
+                | sed -n 's/.*:"\([^"]*\)"$/\1/p' || true)"
+            if [ -z "${version}" ]; then
+                version="$(printf '%s' "${body}" \
+                    | grep -oE '"version":"[0-9]+\.[0-9]+\.[0-9]+[^"]*"' \
+                    | head -n 1 | sed -n 's/.*:"\([^"]*\)"$/\1/p' || true)"
+            fi
+            case "${version}" in
+                [0-9]*.[0-9]*.[0-9]*) : ;;
+                *) continue ;;
+            esac
+            if [ -n "${expected}" ]; then
+                local want="${expected#v}" got="${version#v}"
+                want="${want%%-*}"; got="${got%%-*}"
+                [ "${got}" = "${want}" ] || continue
+            fi
+            return 0
+        done
+    done
+    return 1
+}
+
+# Health = unit active AND identity endpoint answering the
+# expected version AND listener owned by the unit, for several
+# consecutive probes with the same MainPID (a crash-looping or
+# restarting daemon must not pass on one lucky answer). The
+# window must cover the daemon's synchronous pre-listen work:
+# on a domain install with no usable certificate, boot issuance
+# blocks up to 5 minutes before the panel binds; in IP mode with
+# no valid IP certificate the boot attempt blocks up to 90s.
 # Sets HEALTH_RESULT=ok|timeout|failed|loopback and, when the
 # daemon answers on its real (DB) port, updates PANEL_PORT.
-panel_health_check() {
+panel_health_check() { # panel_health_check [expected_version]
     HEALTH_RESULT="timeout"
+    local expected="${1:-${EXPECTED_PANEL_VERSION:-}}"
     local deadline_sec="${RMD_PANEL_HEALTH_DEADLINE_SEC:-390}"
     case "${deadline_sec}" in *[!0-9]*|"") deadline_sec=390 ;; esac
+    local need="${RMD_PANEL_HEALTH_PROBES:-3}"
+    case "${need}" in *[!0-9]*|"") need=3 ;; esac
+    [ "${need}" -ge 1 ] || need=3
     local start now elapsed last_progress=0 inactive_streak=0
+    local consecutive=0 last_pid=""
     start="$(date +%s)"
-    local candidates port code scheme host listen_lines
+    local candidates port admin_path settings control_port listen_lines
     while :; do
         now="$(date +%s)"
         elapsed=$((now - start))
-        # Candidate ports: config port + the daemon's real port.
-        candidates="${PANEL_PORT:-}"
-        local control_port
-        control_port="$(panel_control_port)"
-        if [ -n "${control_port}" ] && [ "${control_port}" != "${PANEL_PORT:-}" ]; then
-            candidates="${candidates} ${control_port}"
+        local unit_active=0 main_pid=""
+        if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+            unit_active=1
+            inactive_streak=0
+            main_pid="$(systemctl show "${SERVICE_NAME}" \
+                --property=MainPID --value 2>/dev/null || true)"
+        else
+            inactive_streak=$((inactive_streak + 1))
+            consecutive=0; last_pid=""
         fi
-        for port in ${candidates}; do
-            [ -n "${port}" ] || continue
-            for host in 127.0.0.1 "[::1]"; do
-                for scheme in https http; do
-                    code="$(curl -gsk -o /dev/null -w '%{http_code}' \
-                        --connect-timeout 2 --max-time 3 \
-                        "${scheme}://${host}:${port}/" 2>/dev/null || true)"
-                    if [ -n "${code}" ] && [ "${code}" != "000" ]; then
-                        if [ "${port}" != "${PANEL_PORT:-}" ]; then
-                            warn "پورت واقعی پنل در دیتابیس ${port} است، نه پورت کانفیگ (${PANEL_PORT:-نامشخص})؛ سلامت روی همان پورت واقعی بررسی شد."
-                            PANEL_PORT="${port}"
-                        fi
-                        # IP mode must answer beyond loopback: a
-                        # loopback-only bind means the DB tls
-                        # record has neither domain nor ip_mode.
-                        if [ "${IP_MODE:-0}" = "1" ] \
-                            && command -v ss >/dev/null 2>&1; then
-                            listen_lines="$(ss -tln 2>/dev/null \
-                                | grep -E "[:.]${port}[[:space:]]" || true)"
-                            case "${listen_lines}" in
-                                *"0.0.0.0:${port}"*|*"[::]:${port}"*|*"*:${port}"*)
-                                    : ;;
-                                *":${port}"*)
-                                    # Specific non-loopback bind
-                                    # (bind_host = server IP) is
-                                    # reachable too; only a purely
-                                    # loopback bind is the failure.
-                                    if printf '%s\n' "${listen_lines}" \
-                                        | grep -Ev '127\.0\.0\.1:|\[::1\]:' \
-                                        | grep -q ":${port}"; then
-                                        :
-                                    else
-                                        HEALTH_RESULT="loopback"
-                                        return 1
-                                    fi
-                                    ;;
-                                *)
-                                    : ;; # ss raced the bind; answering wins
-                            esac
-                        fi
-                        HEALTH_RESULT="ok"
-                        return 0
-                    fi
-                done
+        if [ "${unit_active}" = "1" ]; then
+            settings="$(panel_control_settings)"
+            control_port="${settings%% *}"
+            admin_path="${settings#* }"
+            [ "${admin_path}" != "${settings}" ] || admin_path=""
+            if [ -z "${admin_path}" ]; then
+                admin_path="$(panel_admin_path)"
+            fi
+            candidates="${PANEL_PORT:-}"
+            if [ -n "${control_port}" ] \
+                && [ "${control_port}" != "${PANEL_PORT:-}" ]; then
+                candidates="${candidates} ${control_port}"
+            fi
+            local probe_ok=0 probe_port=""
+            for port in ${candidates}; do
+                [ -n "${port}" ] || continue
+                if panel_identity_probe "${port}" "${admin_path}" \
+                        "${expected}" \
+                    && panel_listener_owner_ok "${port}"; then
+                    probe_ok=1; probe_port="${port}"
+                    break
+                fi
             done
-        done
+            if [ "${probe_ok}" = "1" ]; then
+                # IP mode must answer beyond loopback: a
+                # loopback-only bind means the DB tls record has
+                # neither domain nor ip_mode.
+                if [ "${IP_MODE:-0}" = "1" ] \
+                    && command -v ss >/dev/null 2>&1; then
+                    listen_lines="$(ss -tln 2>/dev/null \
+                        | grep -E "[:.]${probe_port}[[:space:]]" || true)"
+                    case "${listen_lines}" in
+                        *"0.0.0.0:${probe_port}"*|*"[::]:${probe_port}"*|*"*:${probe_port}"*)
+                            : ;;
+                        *":${probe_port}"*)
+                            if printf '%s\n' "${listen_lines}" \
+                                | grep -Ev '127\.0\.0\.1:|\[::1\]:' \
+                                | grep -q ":${probe_port}"; then
+                                :
+                            else
+                                HEALTH_RESULT="loopback"
+                                return 1
+                            fi
+                            ;;
+                        *) : ;; # ss raced the bind; identity wins
+                    esac
+                fi
+                if [ "${probe_port}" != "${PANEL_PORT:-}" ]; then
+                    warn "پورت واقعی پنل در دیتابیس ${probe_port} است، نه پورت کانفیگ (${PANEL_PORT:-نامشخص})؛ سلامت روی همان پورت واقعی بررسی شد."
+                    PANEL_PORT="${probe_port}"
+                fi
+                if [ -n "${main_pid}" ] && [ "${main_pid}" != "0" ] \
+                    && [ -n "${last_pid}" ] \
+                    && [ "${main_pid}" != "${last_pid}" ]; then
+                    consecutive=0 # restarted mid-probe: start over
+                fi
+                last_pid="${main_pid}"
+                consecutive=$((consecutive + 1))
+                if [ "${consecutive}" -ge "${need}" ]; then
+                    HEALTH_RESULT="ok"
+                    return 0
+                fi
+                sleep 1
+                continue
+            fi
+            consecutive=0; last_pid=""
+        fi
         if systemctl is-failed --quiet "${SERVICE_NAME}" 2>/dev/null; then
             HEALTH_RESULT="failed"
             return 1
         fi
-        if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
-            inactive_streak=0
-        else
-            inactive_streak=$((inactive_streak + 1))
-            if [ "${inactive_streak}" -ge 15 ]; then
-                HEALTH_RESULT="failed"
-                return 1
-            fi
+        if [ "${inactive_streak}" -ge 15 ]; then
+            HEALTH_RESULT="failed"
+            return 1
         fi
         if [ "${elapsed}" -ge "${deadline_sec}" ]; then
             HEALTH_RESULT="timeout"
@@ -680,16 +835,6 @@ panel_health_check() {
 # کپی یک فایل داخل بکاپ pre-update بدون دنبال‌کردن symlink: منبع
 # symlink (کاشته‌شده در پوشهٔ قابل‌نوشتن سرویس) کپی نمی‌شود و مقصد هم
 # اول پاک می‌شود تا cp از روی symlink مقصد روی فایل دیگری ننویسد.
-# fsync a file or directory when python3 is available (bash has no
-# fsync builtin); best-effort durability for renames/backups.
-fsync_path() { # fsync_path <path>
-    command -v python3 >/dev/null 2>&1 || return 0
-    python3 -c 'import os,sys
-fd=os.open(sys.argv[1], os.O_RDONLY)
-try: os.fsync(fd)
-finally: os.close(fd)' "$1" 2>/dev/null || true
-}
-
 copy_into_backup() { # copy_into_backup <src> <dest-name>
     [ -f "$1" ] && [ ! -L "$1" ] || return 0
     # Temp + byte-compare + fsync + rename + dir fsync: a copy
@@ -754,12 +899,54 @@ save_prev_unit() {
     rm -f "${INSTALL_DIR}/.rmd-panel.unit.prev" 2>/dev/null || true
     if [ -f "${UNIT_FILE}" ] && [ ! -L "${UNIT_FILE}" ]; then
         mkdir -p "$(dirname "${PREV_UNIT_FILE}")"
-        rm -f "${PREV_UNIT_FILE}"
-        cp -f "${UNIT_FILE}" "${PREV_UNIT_FILE}"
-        chmod 0644 "${PREV_UNIT_FILE}"
+        cp -f "${UNIT_FILE}" "${PREV_UNIT_FILE}.new" || return 1
+        chmod 0644 "${PREV_UNIT_FILE}.new"
+        atomic_replace "${PREV_UNIT_FILE}.new" "${PREV_UNIT_FILE}" \
+            || return 1
     else
         rm -f "${PREV_UNIT_FILE}"
     fi
+}
+
+# Sync .update-state.json with the .prev this installer just
+# snapshotted. A manual installer update used to replace .prev
+# while the state file kept the OLD snapshot's checksum/versions,
+# so panel/helper rollback then refused the (correct) .prev as
+# unverified — or verified against the wrong binary. Written
+# atomically (temp + fsync + rename + dir fsync) with the backup
+# dir the helper rollback restores config/env from.
+sync_update_state() {
+    [ "${HAD_PREV_BINARY:-0}" = "1" ] || return 0
+    [ -f "${INSTALL_DIR}/rmd-panel.prev" ] || return 0
+    local prev_sha prev_version failed_version state_tmp
+    prev_sha="$(sha256sum "${INSTALL_DIR}/rmd-panel.prev" | awk '{print $1}')"
+    [ "${#prev_sha}" -eq 64 ] || return 1
+    prev_version=""
+    if command -v timeout >/dev/null 2>&1; then
+        prev_version="$(timeout 5 "${INSTALL_DIR}/rmd-panel.prev" -version 2>/dev/null \
+            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    fi
+    failed_version="$(sed -n 's/.*"failed_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
+    # A deliberate manual update to the failed version clears the
+    # auto-update block for it; any other failed version stays.
+    if [ -n "${failed_version}" ] \
+        && [ "${failed_version}" = "${EXPECTED_PANEL_VERSION:-}" ]; then
+        failed_version=""
+    fi
+    state_tmp="${INSTALL_DIR}/.update-state.json.tmp-$$"
+    {
+        printf '{"previous_version":"%s","target_version":"%s","started_at":%s,"previous_sha256":"%s","backup_dir":"%s"' \
+            "${prev_version}" "${EXPECTED_PANEL_VERSION:-}" \
+            "$(date +%s)" "${prev_sha}" "${BACKUP_DIR:-}"
+        if [ -n "${failed_version}" ]; then
+            printf ',"failed_version":"%s"' "${failed_version}"
+        fi
+        printf '}\n'
+    } > "${state_tmp}" || { rm -f "${state_tmp}"; return 1; }
+    chmod 0600 "${state_tmp}"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${state_tmp}" 2>/dev/null || true
+    atomic_replace "${state_tmp}" "${INSTALL_DIR}/.update-state.json"
 }
 
 # برگشت کامل به نسخهٔ قبلی: باینری و یونیت قبلی برمی‌گردند و سرویس قبلی
@@ -775,15 +962,20 @@ rollback_previous_panel() {
     # cp از روی آن روی فایل دیگری ننویسد.
     [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
         && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ] || return 1
+    local prev_version=""
+    if command -v timeout >/dev/null 2>&1; then
+        prev_version="$(timeout 5 "${INSTALL_DIR}/rmd-panel.prev" -version 2>/dev/null \
+            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    fi
     systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
     local stop_attempt=0
     while systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null \
         && [ "${stop_attempt}" -lt 15 ]; do
         stop_attempt=$((stop_attempt + 1)); sleep 1
     done
-    mv -f "${INSTALL_DIR}/rmd-panel.prev" "${INSTALL_DIR}/rmd-panel" \
-        || return 1
-    chmod 0755 "${INSTALL_DIR}/rmd-panel"
+    chmod 0755 "${INSTALL_DIR}/rmd-panel.prev"
+    atomic_replace "${INSTALL_DIR}/rmd-panel.prev" \
+        "${INSTALL_DIR}/rmd-panel" || return 1
     # Config/env/marker the update migrated or rewrote go back too;
     # the old binary must not boot on the new config.
     if [ -n "${BACKUP_DIR:-}" ] && [ -d "${BACKUP_DIR}" ]; then
@@ -799,7 +991,7 @@ rollback_previous_panel() {
                 cmp -s "${src}" "${_tmp}" \
                     || { rm -f "${_tmp}"; return 1; }
                 chmod 0600 "${_tmp}"
-                mv -f "${_tmp}" "${dst}" || return 1
+                atomic_replace "${_tmp}" "${dst}" || return 1
             elif [ "${pair%%:*}" = "default-node.desired" ]; then
                 rm -f "${dst}"
             fi
@@ -808,22 +1000,17 @@ rollback_previous_panel() {
             "${INSTALL_DIR}/config.json" 2>/dev/null || true
     fi
     if [ -f "${PREV_UNIT_FILE}" ] && [ ! -L "${PREV_UNIT_FILE}" ]; then
-        rm -f "${UNIT_FILE}"
-        cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}" || return 1
-        chmod 0644 "${UNIT_FILE}"
+        cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}.new" || return 1
+        chmod 0644 "${UNIT_FILE}.new"
+        atomic_replace "${UNIT_FILE}.new" "${UNIT_FILE}" || return 1
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true
     enable_or_warn "${SERVICE_NAME}"
     systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || return 1
-    # The previous binary has the same synchronous pre-listen
-    # issuance as the new one: "active" alone does not prove the
-    # panel answers. Wait for the port when we can probe it.
-    if [ -n "${PANEL_PORT:-}" ] && command -v curl >/dev/null 2>&1 \
-        && type panel_health_check >/dev/null 2>&1; then
-        panel_health_check
-    else
-        service_stays_up
-    fi
+    # Same identity health as the update itself, expecting the
+    # PREVIOUS version: "active" or any HTTP answer does not
+    # prove the rolled-back panel serves.
+    panel_health_check "${prev_version}"
 }
 
 # Root update helper for in-panel update/rollback. The daemon
@@ -836,7 +1023,7 @@ rollback_previous_panel() {
 # Rollback swaps in the checksum-verified .prev binary. Nothing
 # in the request file is ever evaluated or used as a path/URL.
 write_update_helper() {
-    install -d -o root -g root -m 0750 "${ENV_DIR}"
+    install -d -o root -g "${SERVICE_USER}" -m 0750 "${ENV_DIR}"
     cat > "${UPDATE_HELPER_FILE}.new" <<'HELPER'
 #!/bin/bash
 # RMD PANEL root update helper — see install-rmd-panel.sh.
@@ -846,8 +1033,10 @@ INSTALL_DIR=/opt/rmd-panel
 ENV_DIR=/etc/rmd-panel
 REQUEST="${INSTALL_DIR}/.update-request.json"
 PROCESSING="${ENV_DIR}/.update-request.processing"
+OPERATION="${INSTALL_DIR}/.update-operation.json"
 mkdir -p /run/lock 2>/dev/null || true
-exec 9>/run/lock/rmd-panel-update.lock
+# Shared per-install lock with installer/CLI/restore.
+exec 9>/run/lock/rmd-panel-install.lock
 flock -w 900 9 || exit 1
 [ -f "${REQUEST}" ] && [ ! -L "${REQUEST}" ] || exit 0
 # Claim atomically into the root-only dir: after this the
@@ -859,39 +1048,196 @@ tag="$(sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9.-]*\)".*/\1/p' "$
 fail() {
     echo "rmd-panel update helper: $*" >&2
     mv -f "${PROCESSING}" "${ENV_DIR}/.update-request.failed" 2>/dev/null || true
+    # Operation ended (failed): lift the daemon's guard so a
+    # retry is not blocked for the whole operation window.
+    rm -f "${OPERATION}"
     exit 1
 }
-health() {
-    # Same deadline logic as the installer's panel_health_check:
-    # the daemon may spend up to 90s (IP certificate) or 5 minutes
-    # (domain certificate) in synchronous issuance BEFORE the
-    # panel port binds, while systemd already reports it active.
-    # A short fixed probe would declare a healthy rollback dead
-    # and restore the broken binary over it.
-    local port code deadline=$(( $(date +%s) + 390 )) inactive=0
-    port="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" 2>/dev/null | head -n 1)"
-    while :; do
-        if [ -n "${port}" ]; then
-            code="$(curl -gsk -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://127.0.0.1:${port}/" 2>/dev/null || true)"
-            if [ -z "${code}" ] || [ "${code}" = "000" ]; then
-                code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port}/" 2>/dev/null || true)"
+fsync_path() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
+fd=os.open(sys.argv[1], os.O_RDONLY)
+try: os.fsync(fd)
+finally: os.close(fd)' "$1" 2>/dev/null && return 0
+    fi
+    sync "$1" 2>/dev/null || true
+}
+atomic_replace() { # atomic_replace <tmp> <dest>
+    fsync_path "$1"
+    mv -f "$1" "$2" || return 1
+    fsync_path "$(dirname "$2")"
+}
+# Control-socket settings: "<db_port> <admin_path>".
+control_settings() {
+    local sock="/run/whiteprivatedns/control.sock"
+    [ -S "${sock}" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - <<'PYEOF' 2>/dev/null
+import json, socket
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+try:
+    sock.connect("/run/whiteprivatedns/control.sock")
+    sock.sendall(b"GET /v1/settings HTTP/1.1\r\nHost: localhost\r\n"
+                 b"X-WhitePrivateDns-Control-Version: v1\r\n"
+                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    raise SystemExit(0)
+head, _, payload = data.partition(b"\r\n\r\n")
+if b" 200" not in head.split(b"\r\n", 1)[0]:
+    raise SystemExit(0)
+try:
+    settings = json.loads(payload)
+    port = int(settings.get("web_port") or 0)
+    admin = str(settings.get("admin_path") or "")
+except Exception:
+    raise SystemExit(0)
+if not (1 <= port <= 65535):
+    port = ""
+if len(admin) != 16 or any(c not in "0123456789abcdef" for c in admin):
+    admin = ""
+print("%s %s" % (port, admin))
+PYEOF
+}
+admin_path() {
+    local settings admin=""
+    settings="$(control_settings)"
+    admin="${settings#* }"
+    [ "${admin}" != "${settings}" ] || admin=""
+    if [ -z "${admin}" ] && [ -f "${INSTALL_DIR}/admin-path.txt" ]; then
+        admin="$(head -n 1 "${INSTALL_DIR}/admin-path.txt" 2>/dev/null | tr -d '[:space:]')"
+    fi
+    if [ -z "${admin}" ]; then
+        admin="$(journalctl -u rmd-panel --no-pager -n 300 2>/dev/null \
+            | grep -oE '/[0-9a-f]{16}/(dash|ui)/' | tail -n 1 | cut -d/ -f2 || true)"
+    fi
+    case "${admin}" in *[!0-9a-f]*|"") return 0 ;; esac
+    [ "${#admin}" -eq 16 ] && printf '%s' "${admin}"
+}
+listener_owner_ok() { # listener_owner_ok <port>
+    local port="$1" main_pid="" line pid=""
+    command -v ss >/dev/null 2>&1 || return 0
+    main_pid="$(systemctl show rmd-panel --property=MainPID --value 2>/dev/null || true)"
+    case "${main_pid}" in ''|*[!0-9]*|0) return 0 ;; esac
+    line="$(ss -tlnp 2>/dev/null | grep -E "[:.]${port}[[:space:]]" | head -n 1 || true)"
+    [ -n "${line}" ] || return 0
+    pid="$(printf '%s' "${line}" | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2 || true)"
+    [ -n "${pid}" ] || return 0
+    [ "${pid}" = "${main_pid}" ]
+}
+identity_probe() { # identity_probe <port> <admin_path> <expected_version>
+    local port="$1" admin="$2" expected="${3:-}"
+    [ -n "${port}" ] && [ -n "${admin}" ] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+    local host scheme out code body version
+    for host in 127.0.0.1 "[::1]"; do
+        for scheme in https http; do
+            out="$(curl -gsk --connect-timeout 2 --max-time 3 \
+                -w '\n%{http_code}' \
+                "${scheme}://${host}:${port}/${admin}/api/v2/version" \
+                2>/dev/null || true)"
+            code="$(printf '%s' "${out}" | tail -n 1)"
+            [ "${code}" = "200" ] || continue
+            body="$(printf '%s' "${out}" | sed '$d')"
+            case "${body}" in
+                *'"api":"v2"'*|*'"api": "v2"'*) : ;;
+                *) continue ;;
+            esac
+            version="$(printf '%s' "${body}" \
+                | grep -oE '"version":\{"version":"[^"]+"' | head -n 1 \
+                | sed -n 's/.*:"\([^"]*\)"$/\1/p' || true)"
+            if [ -z "${version}" ]; then
+                version="$(printf '%s' "${body}" \
+                    | grep -oE '"version":"[0-9]+\.[0-9]+\.[0-9]+[^"]*"' \
+                    | head -n 1 | sed -n 's/.*:"\([^"]*\)"$/\1/p' || true)"
             fi
-            [ -n "${code}" ] && [ "${code}" != "000" ] && return 0
-        elif systemctl is-active --quiet rmd-panel; then
+            case "${version}" in [0-9]*.[0-9]*.[0-9]*) : ;; *) continue ;; esac
+            if [ -n "${expected}" ]; then
+                local want="${expected#v}" got="${version#v}"
+                want="${want%%-*}"; got="${got%%-*}"
+                [ "${got}" = "${want}" ] || continue
+            fi
             return 0
+        done
+    done
+    return 1
+}
+health() { # health [expected_version]
+    # Same identity health as the installer: unit active +
+    # version endpoint answering the expected version + listener
+    # owned by the unit, several consecutive probes, same
+    # MainPID. Candidates: config port AND the DB port from the
+    # control socket (a port changed in the panel lives in the
+    # DB; probing only config declared healthy rollbacks dead —
+    # and any foreign/500 answer used to count as healthy).
+    local expected="${1:-}"
+    local deadline=$(( $(date +%s) + 390 )) inactive=0
+    local consecutive=0 last_pid="" config_port settings db_port admin
+    config_port="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" 2>/dev/null | head -n 1)"
+    while :; do
+        if systemctl is-active --quiet rmd-panel 2>/dev/null; then
+            inactive=0
+            local main_pid candidates port probe_ok=0
+            main_pid="$(systemctl show rmd-panel --property=MainPID --value 2>/dev/null || true)"
+            settings="$(control_settings)"
+            db_port="${settings%% *}"
+            admin="${settings#* }"
+            [ "${admin}" != "${settings}" ] || admin=""
+            [ -n "${admin}" ] || admin="$(admin_path)"
+            candidates="${config_port}"
+            if [ -n "${db_port}" ] && [ "${db_port}" != "${config_port}" ]; then
+                candidates="${candidates} ${db_port}"
+            fi
+            for port in ${candidates}; do
+                [ -n "${port}" ] || continue
+                if identity_probe "${port}" "${admin}" "${expected}" \
+                    && listener_owner_ok "${port}"; then
+                    probe_ok=1
+                    break
+                fi
+            done
+            if [ "${probe_ok}" = "1" ]; then
+                if [ -n "${main_pid}" ] && [ "${main_pid}" != "0" ] \
+                    && [ -n "${last_pid}" ] && [ "${main_pid}" != "${last_pid}" ]; then
+                    consecutive=0
+                fi
+                last_pid="${main_pid}"
+                consecutive=$((consecutive + 1))
+                [ "${consecutive}" -ge 3 ] && return 0
+                sleep 1
+                continue
+            fi
+            consecutive=0; last_pid=""
+        else
+            inactive=$((inactive + 1))
+            consecutive=0; last_pid=""
+            [ "${inactive}" -ge 15 ] && return 1
         fi
         if systemctl is-failed --quiet rmd-panel 2>/dev/null; then
             return 1
         fi
-        if systemctl is-active --quiet rmd-panel 2>/dev/null; then
-            inactive=0
-        else
-            inactive=$((inactive + 1))
-            [ "${inactive}" -ge 8 ] && return 1
-        fi
         [ "$(date +%s)" -ge "${deadline}" ] && return 1
         sleep 2
     done
+}
+binary_version() { # binary_version <path>
+    timeout 5 "$1" -version 2>/dev/null \
+        | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true
+}
+restore_file() { # restore_file <src> <dest> <mode>
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    local tmp="$2.tmp-$$"
+    rm -f "${tmp}"
+    cp -f "$1" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    cmp -s "$1" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    chmod "$3" "${tmp}"
+    atomic_replace "${tmp}" "$2"
 }
 case "${action}" in
 update)
@@ -918,9 +1264,10 @@ update)
         || fail "installer for ${tag} is not valid bash; nothing ran"
     # The installer preserves config/data, backs up, health-
     # checks and rolls back itself. No arguments: domain/IP mode
-    # of the existing install is kept.
-    if bash "${work}/install-rmd-panel.sh"; then
-        rm -f "${PROCESSING}"
+    # of the existing install is kept. This helper already holds
+    # the shared install lock, so the installer must not retake it.
+    if RMD_PANEL_LOCK_HELD=1 bash "${work}/install-rmd-panel.sh"; then
+        rm -f "${PROCESSING}" "${OPERATION}"
         exit 0
     fi
     fail "installer for ${tag} failed (see journal); previous version handling is the installer's"
@@ -938,27 +1285,100 @@ rollback)
         [ "${got}" = "${want}" ] \
             || fail "previous binary does not match the snapshot checksum; refusing rollback"
     fi
-    staged="$(mktemp "${INSTALL_DIR}/.rollback.XXXXXX")" || fail "mktemp failed"
-    keep="$(mktemp "${INSTALL_DIR}/.pre-rollback.XXXXXX")" || fail "mktemp failed"
-    cp -f "${bin}" "${keep}" && chmod 0755 "${keep}" \
-        || { rm -f "${staged}" "${keep}"; fail "could not snapshot current binary"; }
+    prev_version="$(binary_version "${prev}")"
+    current_version="$(binary_version "${bin}")"
+    # Full rollback set: binary + config/env/default-node marker
+    # from the pre-update backup the installer recorded in the
+    # state file + the previous unit. Binary-only rollback booted
+    # the old binary on the new config/env/unit (and probed only
+    # the config port, not the DB port).
+    backup_dir="$(sed -n 's/.*"backup_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
+    case "${backup_dir}" in
+        "${INSTALL_DIR}/backups/pre-update-"*) : ;;
+        *) backup_dir="" ;;
+    esac
+    [ -n "${backup_dir}" ] && [ -d "${backup_dir}" ] && [ ! -L "${backup_dir}" ] \
+        || backup_dir=""
+    keep_dir="$(mktemp -d "${ENV_DIR}/.pre-rollback.XXXXXX")" \
+        || fail "mktemp failed"
+    chmod 0700 "${keep_dir}"
+    # Snapshot the CURRENT set first so an unhealthy rollback can
+    # restore exactly what was running.
+    cp -f "${bin}" "${keep_dir}/rmd-panel" && chmod 0755 "${keep_dir}/rmd-panel" \
+        || { rm -rf "${keep_dir}"; fail "could not snapshot current binary"; }
+    for pair in "config.json:${INSTALL_DIR}/config.json" \
+                "rmd-panel.env:${ENV_DIR}/rmd-panel.env" \
+                "default-node.desired:${INSTALL_DIR}/default-node.desired" \
+                "rmd-panel.service:/etc/systemd/system/rmd-panel.service"; do
+        src="${pair#*:}"
+        if [ -f "${src}" ] && [ ! -L "${src}" ]; then
+            cp -f "${src}" "${keep_dir}/${pair%%:*}" \
+                || { rm -rf "${keep_dir}"; fail "could not snapshot current ${pair%%:*}"; }
+        fi
+    done
+    staged="$(mktemp "${INSTALL_DIR}/.rollback.XXXXXX")" || { rm -rf "${keep_dir}"; fail "mktemp failed"; }
     cp -f "${prev}" "${staged}" && chmod 0755 "${staged}" \
-        || { rm -f "${staged}" "${keep}"; fail "could not stage previous binary"; }
+        || { rm -f "${staged}"; rm -rf "${keep_dir}"; fail "could not stage previous binary"; }
     if [ "${#want}" -eq 64 ]; then
         got="$(sha256sum "${staged}" | awk '{print $1}')"
         [ "${got}" = "${want}" ] \
-            || { rm -f "${staged}" "${keep}"; fail "staged rollback binary checksum mismatch"; }
+            || { rm -f "${staged}"; rm -rf "${keep_dir}"; fail "staged rollback binary checksum mismatch"; }
     fi
-    mv -f "${staged}" "${bin}"
+    systemctl stop rmd-panel >/dev/null 2>&1 || true
+    stop_attempt=0
+    while systemctl is-active --quiet rmd-panel 2>/dev/null \
+        && [ "${stop_attempt}" -lt 15 ]; do
+        stop_attempt=$((stop_attempt + 1)); sleep 1
+    done
+    atomic_replace "${staged}" "${bin}" \
+        || { rm -rf "${keep_dir}"; fail "could not install previous binary"; }
+    if [ -n "${backup_dir}" ]; then
+        restore_file "${backup_dir}/config.json" "${INSTALL_DIR}/config.json" 0600 \
+            || { rm -rf "${keep_dir}"; fail "could not restore pre-update config.json"; }
+        chown rmd-panel:rmd-panel "${INSTALL_DIR}/config.json" 2>/dev/null || true
+        restore_file "${backup_dir}/rmd-panel.env" "${ENV_DIR}/rmd-panel.env" 0600 \
+            || { rm -rf "${keep_dir}"; fail "could not restore pre-update env"; }
+        if [ -f "${backup_dir}/default-node.desired" ]; then
+            restore_file "${backup_dir}/default-node.desired" \
+                "${INSTALL_DIR}/default-node.desired" 0600 \
+                || { rm -rf "${keep_dir}"; fail "could not restore default-node marker"; }
+            chown rmd-panel:rmd-panel "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
+        else
+            rm -f "${INSTALL_DIR}/default-node.desired"
+        fi
+    fi
+    if [ -f "${ENV_DIR}/rmd-panel.unit.prev" ] \
+        && [ ! -L "${ENV_DIR}/rmd-panel.unit.prev" ]; then
+        restore_file "${ENV_DIR}/rmd-panel.unit.prev" \
+            /etc/systemd/system/rmd-panel.service 0644 \
+            || { rm -rf "${keep_dir}"; fail "could not restore previous unit"; }
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
     systemctl restart rmd-panel >/dev/null 2>&1 || true
-    if health; then
-        rm -f "${keep}" "${PROCESSING}"
+    if health "${prev_version}"; then
+        rm -rf "${keep_dir}"
+        rm -f "${PROCESSING}" "${OPERATION}"
         exit 0
     fi
-    echo "rmd-panel update helper: rollback unhealthy; restoring the binary that was running" >&2
-    mv -f "${keep}" "${bin}"
+    echo "rmd-panel update helper: rollback unhealthy; restoring the set that was running" >&2
+    systemctl stop rmd-panel >/dev/null 2>&1 || true
+    restore_file "${keep_dir}/rmd-panel" "${bin}" 0755 || true
+    restore_file "${keep_dir}/config.json" "${INSTALL_DIR}/config.json" 0600 || true
+    chown rmd-panel:rmd-panel "${INSTALL_DIR}/config.json" 2>/dev/null || true
+    restore_file "${keep_dir}/rmd-panel.env" "${ENV_DIR}/rmd-panel.env" 0600 || true
+    if [ -f "${keep_dir}/default-node.desired" ]; then
+        restore_file "${keep_dir}/default-node.desired" \
+            "${INSTALL_DIR}/default-node.desired" 0600 || true
+    else
+        rm -f "${INSTALL_DIR}/default-node.desired"
+    fi
+    restore_file "${keep_dir}/rmd-panel.service" \
+        /etc/systemd/system/rmd-panel.service 0644 || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    rm -rf "${keep_dir}"
     systemctl restart rmd-panel >/dev/null 2>&1 || true
-    fail "rollback did not become healthy; restored previous running binary"
+    health "${current_version}" || true
+    fail "rollback did not become healthy; restored previous running set"
     ;;
 *)
     fail "unknown update action in request"
@@ -967,7 +1387,7 @@ esac
 HELPER
     chmod 0755 "${UPDATE_HELPER_FILE}.new"
     chown root:root "${UPDATE_HELPER_FILE}.new" 2>/dev/null || true
-    mv -f "${UPDATE_HELPER_FILE}.new" "${UPDATE_HELPER_FILE}"
+    atomic_replace "${UPDATE_HELPER_FILE}.new" "${UPDATE_HELPER_FILE}"
     cat > "${UPDATE_SERVICE_UNIT_FILE}.new" <<EOF
 [Unit]
 Description=RMD PANEL in-panel update/rollback (root helper)
@@ -984,7 +1404,7 @@ SyslogIdentifier=rmd-panel-update
 WantedBy=multi-user.target
 EOF
     chmod 0644 "${UPDATE_SERVICE_UNIT_FILE}.new"
-    mv -f "${UPDATE_SERVICE_UNIT_FILE}.new" "${UPDATE_SERVICE_UNIT_FILE}"
+    atomic_replace "${UPDATE_SERVICE_UNIT_FILE}.new" "${UPDATE_SERVICE_UNIT_FILE}"
     cat > "${UPDATE_PATH_UNIT_FILE}.new" <<EOF
 [Unit]
 Description=RMD PANEL update request watcher
@@ -998,7 +1418,7 @@ Unit=rmd-panel-update.service
 WantedBy=multi-user.target
 EOF
     chmod 0644 "${UPDATE_PATH_UNIT_FILE}.new"
-    mv -f "${UPDATE_PATH_UNIT_FILE}.new" "${UPDATE_PATH_UNIT_FILE}"
+    atomic_replace "${UPDATE_PATH_UNIT_FILE}.new" "${UPDATE_PATH_UNIT_FILE}"
 }
 
 # Probe the TLS mode the running daemon ACTUALLY serves (the DB
@@ -1169,15 +1589,30 @@ fi
 # One installer at a time: two concurrent runs (operator + the
 # root update helper, or two terminals) must not interleave
 # stop/backup/replace/rollback on the same install.
-if [ "${DRY_RUN}" != "1" ]; then
+if [ "${DRY_RUN}" != "1" ] && [ "${RMD_PANEL_LOCK_HELD:-0}" != "1" ]; then
+    # ONE shared per-install lock for installer, root update
+    # helper, rmd CLI and restore: fragmented locks let a manual
+    # update interleave with a helper/CLI/restore operation on
+    # the same install. The helper/CLI hold this lock while
+    # launching the installer and pass RMD_PANEL_LOCK_HELD=1.
     if command -v flock >/dev/null 2>&1; then
         mkdir -p /run/lock 2>/dev/null || true
-        exec 9>/run/lock/rmd-panel-installer.lock
+        exec 9>/run/lock/rmd-panel-install.lock
         if ! flock -n 9; then
             die "یک نصب/آپدیت دیگر پنل همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد."
         fi
     else
         warn "flock روی این سرور نیست؛ هم‌زمانی دو نصب/آپدیت پنل قفل نمی‌شود. مطمئن شوید نصب‌کننده یا آپدیت دیگری هم‌زمان اجرا نمی‌شود."
+    fi
+    # A manual run supersedes an unclaimed in-panel update
+    # request (a claimed one means the helper holds the lock
+    # above and this run would already have died): drop the
+    # request + operation guard so the helper does not re-run
+    # the installer for the same tag right after this update.
+    if [ -f "${UPDATE_REQUEST_FILE}" ]; then
+        warn "درخواست آپدیت داخل پنل هنوز توسط helper برداشته نشده بود؛ این اجرای دستی جای آن را می‌گیرد و درخواست قبلی حذف شد."
+        rm -f "${UPDATE_REQUEST_FILE}" \
+            "${INSTALL_DIR}/.update-operation.json"
     fi
 fi
 
@@ -1274,20 +1709,17 @@ if [ -f "${FRESH_MARKER}" ]; then
     else
         _marker_port="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' \
             "${INSTALL_DIR}/config.json" 2>/dev/null | head -n 1)"
-        _marker_code=""
+        # Identity, not any HTTP answer: a foreign process on
+        # the port must not preserve an incomplete install.
+        _marker_ok=0
         if [ -n "${_marker_port}" ] \
             && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null \
-            && command -v curl >/dev/null 2>&1; then
-            _marker_code="$(curl -sk -o /dev/null -w '%{http_code}' \
-                --connect-timeout 2 --max-time 4 \
-                "https://127.0.0.1:${_marker_port}/" 2>/dev/null || true)"
-            if [ -z "${_marker_code}" ] || [ "${_marker_code}" = "000" ]; then
-                _marker_code="$(curl -s -o /dev/null -w '%{http_code}' \
-                    --connect-timeout 2 --max-time 4 \
-                    "http://127.0.0.1:${_marker_port}/" 2>/dev/null || true)"
-            fi
+            && panel_identity_probe "${_marker_port}" \
+                "$(panel_admin_path)" "" \
+            && panel_listener_owner_ok "${_marker_port}"; then
+            _marker_ok=1
         fi
-        if [ -n "${_marker_code}" ] && [ "${_marker_code}" != "000" ]; then
+        if [ "${_marker_ok}" = "1" ]; then
             warn "نصب تازهٔ قبلی کامل شده و پنل پاسخ می‌دهد؛ مارکر ناتمام پاک شد و نصب موجود حفظ می‌شود."
             rm -f "${FRESH_MARKER}"
         else
@@ -1415,8 +1847,10 @@ ELF_MAGIC="$(od -An -N4 -tx1 "${TMP_BIN}" | tr -d ' \n')"
 [ "${ELF_MAGIC}" = "7f454c46" ] || die "فایل دانلودشده باینری لینوکسی نیست؛ نصب متوقف شد."
 chmod 0755 "${TMP_BIN}"
 if command -v timeout >/dev/null 2>&1; then
-    timeout 5 "${TMP_BIN}" -version >/dev/null 2>&1 \
+    _bin_version="$(timeout 5 "${TMP_BIN}" -version 2>/dev/null)" \
         || die "باینری روی این سرور اجرا نشد (معماری یا فایل اشتباه). نصب متوقف شد."
+    EXPECTED_PANEL_VERSION="$(printf '%s' "${_bin_version}" \
+        | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
 fi
 
 # ۵) کاربر و دایرکتوری‌ها -------------------------------------------------------
@@ -1429,7 +1863,7 @@ fi
 
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0750 "${INSTALL_DIR}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 "${INSTALL_DIR}/certs"
-install -d -o root -g root -m 0750 "${ENV_DIR}"
+install -d -o root -g "${SERVICE_USER}" -m 0750 "${ENV_DIR}"
 
 # بکاپ کانفیگ/env نصب موجود همین حالا و قبل از مهاجرت کانفیگ (بخش ۶) و
 # بازنویسی env (بخش ۷) گرفته می‌شود تا بکاپ pre-update وضعیت واقعی
@@ -1443,22 +1877,34 @@ fi
 # from memory and a live bbolt copy can tear. Prove it stopped.
 TXN_WAS_ACTIVE=0
 systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null && TXN_WAS_ACTIVE=1
+# Arm the rollback trap BEFORE stopping the service: the old
+# order stopped first and armed after the .prev copy, so an
+# interrupt in between left the panel stopped with no recovery.
+arm_txn
 if ! stop_verified "${SERVICE_NAME}"; then
     die "سرویس قبلی پنل متوقف نشد؛ آپدیت انجام نشد و چیزی جایگزین نشد. وضعیت را ببینید: systemctl status ${SERVICE_NAME}"
 fi
 HAD_PREV_BINARY=0
 if [ -f "${INSTALL_DIR}/rmd-panel" ] && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; then
-    rm -f "${INSTALL_DIR}/rmd-panel.prev"
-    cp -f "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/rmd-panel.prev"
-    chmod 0755 "${INSTALL_DIR}/rmd-panel.prev"
+    # Temp + fsync + rename + dir fsync: a torn .prev is not a
+    # rollback target.
+    cp -f "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/.rmd-panel.prev.new" \
+        || die "کپی نسخهٔ قبلی برای rollback ساخته نشد؛ چیزی جایگزین نشد."
+    chmod 0755 "${INSTALL_DIR}/.rmd-panel.prev.new"
+    cmp -s "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/.rmd-panel.prev.new" \
+        || die "کپی نسخهٔ قبلی برای rollback کامل نشد؛ چیزی جایگزین نشد."
+    atomic_replace "${INSTALL_DIR}/.rmd-panel.prev.new" \
+        "${INSTALL_DIR}/rmd-panel.prev" \
+        || die "کپی نسخهٔ قبلی برای rollback ثبت نشد؛ چیزی جایگزین نشد."
     HAD_PREV_BINARY=1
 else
     rm -f "${INSTALL_DIR}/rmd-panel.prev"
 fi
 save_prev_unit
-arm_txn
 if [ "${FRESH_INSTALL}" = "0" ]; then
     backup_pre_update data
+    sync_update_state \
+        || die "وضعیت rollback (.update-state.json) با نسخهٔ قبلی همگام نشد؛ چیزی جایگزین نشد."
 else
     # Record what pre-exists, then mark the fresh attempt
     # incomplete BEFORE creating config/data: a kill/power cut
@@ -1480,7 +1926,7 @@ else
         done
     } > "${FRESH_MARKER}.tmp"
     chmod 0600 "${FRESH_MARKER}.tmp"
-    mv -f "${FRESH_MARKER}.tmp" "${FRESH_MARKER}"
+    atomic_replace "${FRESH_MARKER}.tmp" "${FRESH_MARKER}"
 fi
 
 # ۶) کانفیگ اولیه (فقط نصب تازه؛ آپدیت کانفیگ و داده را دست نمی‌زند) ----------
@@ -1694,7 +2140,7 @@ fi
 [ -s "${ENV_FILE}.new" ] \
     || printf '# RMD PANEL: no environment variables are required.\n' > "${ENV_FILE}.new"
 chmod 0600 "${ENV_FILE}.new"
-mv -f "${ENV_FILE}.new" "${ENV_FILE}"
+atomic_replace "${ENV_FILE}.new" "${ENV_FILE}"
 
 # ۸) پورت ۵۳: آزادکردن از systemd-resolved (فقط اگر stub فعال است) ------------
 if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
@@ -1769,7 +2215,9 @@ if [ -n "${BACKUP_DIR}" ]; then
     ok "بکاپ قبل از آپدیت گرفته شد: ${BACKUP_DIR} (محلی و رمزنشده؛ ارسالش نکنید)"
 fi
 install -o root -g root -m 0755 "${TMP_BIN}" "${INSTALL_DIR}/rmd-panel.new"
-mv -f "${INSTALL_DIR}/rmd-panel.new" "${INSTALL_DIR}/rmd-panel"
+atomic_replace "${INSTALL_DIR}/rmd-panel.new" "${INSTALL_DIR}/rmd-panel" \
+    || die "نصب باینری پنل ثبت نشد؛ برگشت به نسخهٔ قبلی انجام می‌شود."
+TXN_BINARY_REPLACED=1
 # symlink اتمیک: ساخت لینک موقت و rename روی مقصد.
 ln -sfn "${INSTALL_DIR}/rmd-panel" /usr/local/bin/.rmd-panel.tmp \
     && mv -Tf /usr/local/bin/.rmd-panel.tmp /usr/local/bin/rmd-panel \
@@ -1785,8 +2233,7 @@ ok "باینری پنل نصب شد: ${INSTALL_DIR}/rmd-panel"
 save_prev_unit
 # یونیت symlink هم با فایل معمولی جایگزین می‌شود تا نوشتن روت از روی
 # لینک روی فایل دیگری ننویسد.
-[ -L "${UNIT_FILE}" ] && rm -f "${UNIT_FILE}"
-cat > "${UNIT_FILE}" <<EOF
+cat > "${UNIT_FILE}.new" <<EOF
 [Unit]
 Description=RMD PANEL — single open-source panel
 After=network.target network-online.target
@@ -1817,7 +2264,9 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF
-chmod 0644 "${UNIT_FILE}"
+chmod 0644 "${UNIT_FILE}.new"
+atomic_replace "${UNIT_FILE}.new" "${UNIT_FILE}" \
+    || die "یونیت systemd پنل ثبت نشد؛ برگشت به نسخهٔ قبلی انجام می‌شود."
 write_update_helper
 
 # شکست daemon-reload یا restart هم مثل بالا نیامدن نسخهٔ جدید است:
@@ -1866,18 +2315,11 @@ fi
 # also probes the daemon's real DB port (a port changed in the
 # panel wins over config.json) and fails fast on a dead unit.
 PANEL_ANSWERED=0
-if [ -n "${PANEL_PORT:-}" ] && command -v curl >/dev/null 2>&1; then
-    if panel_health_check; then
-        PANEL_ANSWERED=1
-        if [ "${IP_MODE}" = "1" ]; then
-            ok "پنل روی پورت ${PANEL_PORT} جواب می‌دهد و روی همهٔ اینترفیس‌ها گوش می‌دهد؛ با IP سرور باز می‌شود."
-        fi
-    fi
-elif service_stays_up; then
-    # No curl/port to probe with: process stability is the only
-    # signal available, and it is reported as such below.
+if panel_health_check; then
     PANEL_ANSWERED=1
-    warn "curl یا پورت پنل در دسترس نیست؛ سلامت فقط با فعال‌ماندن سرویس بررسی شد."
+    if [ "${IP_MODE}" = "1" ]; then
+        ok "پنل روی پورت ${PANEL_PORT} جواب می‌دهد و روی همهٔ اینترفیس‌ها گوش می‌دهد؛ با IP سرور باز می‌شود."
+    fi
 fi
 if [ "${PANEL_ANSWERED}" != "1" ]; then
     case "${HEALTH_RESULT:-}" in
@@ -1998,7 +2440,7 @@ echo "  پورت پنل:          ${PANEL_PORT}"
 echo
 # باکس اطلاعات ورود: آدرس کامل با مسیر مخفی واقعی از لاگ همین اجرا،
 # نام کاربری و رمز؛ کاربر نباید برای ورود دنبال لاگ بگردد.
-ADMIN_PATH="$(wait_admin_path)"
+ADMIN_PATH="$(panel_admin_path)"; [ -n "${ADMIN_PATH}" ] || ADMIN_PATH="$(wait_admin_path)"
 ACCESS_USERNAME="$(config_string admin_username)"
 [ -n "${ACCESS_USERNAME}" ] || ACCESS_USERNAME="admin"
 if [ "${FRESH_INSTALL}" = "1" ]; then

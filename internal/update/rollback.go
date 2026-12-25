@@ -26,6 +26,13 @@ import (
 const (
 	previousBinaryName = "rmd-panel.prev"
 	updateStateName    = ".update-state.json"
+	// operationStateName is the cross-process operation guard:
+	// created O_EXCL before snapshot/apply/rollback and removed
+	// only when the operation really ends (helper/installer
+	// completion or MarkHealthy), so a second operation is
+	// refused for the whole 1800s helper window, across the
+	// daemon restart the update itself causes.
+	operationStateName = ".update-operation.json"
 	// HealthWindow is how long a started update may stay unconfirmed
 	// before automatic rollback is decided.
 	HealthWindow = 10 * time.Minute
@@ -52,6 +59,123 @@ type UpdateState struct {
 	// the .prev file is exactly the binary that was snapshotted
 	// (not truncated, swapped, or built for another arch).
 	PreviousSHA256 string `json:"previous_sha256,omitempty"`
+	// BackupDir is the installer's pre-update backup directory
+	// (config/env/default-node.desired) for this update, synced
+	// by the installer when it refreshes .prev; the root helper
+	// rollback restores config/env from it, not just the binary.
+	BackupDir string `json:"backup_dir,omitempty"`
+}
+
+// operationState is the persisted cross-process guard record.
+type operationState struct {
+	Action    string `json:"action"`
+	Tag       string `json:"tag,omitempty"`
+	StartedAt int64  `json:"started_at"`
+	PID       int    `json:"pid,omitempty"`
+}
+
+func (c *Checker) operationPath() string {
+	return filepath.Join(c.installDir(), operationStateName)
+}
+
+// operationActive reports the recorded operation when it still
+// blocks a new one. A record older than operationWindow is dead
+// (helper timeout is 1800s) and a request that sat unclaimed
+// past claimWindow with the helper service not running is lost
+// (watcher dead): both recover by clearing the guard (and the
+// stale request) instead of wedging updates forever.
+func (c *Checker) operationActive(now time.Time) (operationState, bool) {
+	var op operationState
+	raw, err := os.ReadFile(c.operationPath())
+	if err != nil {
+		return op, false
+	}
+	if json.Unmarshal(raw, &op) != nil || op.StartedAt <= 0 {
+		// Corrupt guard: age it by mtime; a fresh corrupt file
+		// still blocks (something is mid-operation), an old one
+		// recovers.
+		if info, serr := os.Stat(c.operationPath()); serr == nil &&
+			now.Sub(info.ModTime()) < operationWindow {
+			return op, true
+		}
+		c.clearOperation()
+		return op, false
+	}
+	age := now.Unix() - op.StartedAt
+	if age < 0 {
+		age = 0 // clock skew: treat as just started
+	}
+	if time.Duration(age)*time.Second >= operationWindow {
+		c.clearOperation()
+		_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
+		return op, false
+	}
+	// Unclaimed-request recovery: the helper claims by moving
+	// the request file away, so a request still present past
+	// claimWindow while the helper service is not running was
+	// never picked up (path watcher disabled/dead).
+	if op.Action == "update" || op.Action == "rollback" {
+		reqPath := filepath.Join(c.installDir(), updateRequestName)
+		if info, serr := os.Stat(reqPath); serr == nil &&
+			now.Sub(info.ModTime()) >= claimWindow &&
+			!c.helperServiceRunning() {
+			_ = os.Remove(reqPath)
+			c.clearOperation()
+			_ = syncDir(c.installDir())
+			return op, false
+		}
+	}
+	return op, true
+}
+
+// acquireOperation takes the cross-process guard or returns
+// ErrInProgress. The returned release removes the guard; callers
+// that hand the operation to the helper/installer keep it until
+// that side finishes (it clears the file) or MarkHealthy runs.
+func (c *Checker) acquireOperation(action, tag string) (func(), error) {
+	if _, active := c.operationActive(time.Now()); active {
+		return nil, ErrInProgress
+	}
+	raw, err := json.Marshal(operationState{
+		Action: action, Tag: tag,
+		StartedAt: time.Now().Unix(), PID: os.Getpid(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(c.operationPath(),
+		os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return nil, ErrInProgress
+		}
+		return nil, fmt.Errorf("update: could not record operation state: %w", err)
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		_ = f.Close()
+		_ = os.Remove(c.operationPath())
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(c.operationPath())
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(c.operationPath())
+		return nil, err
+	}
+	if err := syncDir(c.installDir()); err != nil {
+		_ = os.Remove(c.operationPath())
+		return nil, err
+	}
+	return c.clearOperation, nil
+}
+
+// clearOperation removes the guard record (operation finished).
+func (c *Checker) clearOperation() {
+	_ = os.Remove(c.operationPath())
+	_ = syncDir(c.installDir())
 }
 
 // AutoUpdateBlocked reports whether the AUTOMATIC updater must skip
@@ -149,10 +273,20 @@ func (c *Checker) saveState(st UpdateState) error {
 	return syncDir(c.installDir())
 }
 
-// SnapshotPrevious copies the running binary aside before an update.
-// Best-effort in Apply: a snapshot failure must not block update.sh,
-// which has its own backup.
+// SnapshotPrevious copies the running binary aside before an
+// update. It takes the cross-process operation guard for its
+// duration: a snapshot racing an apply/rollback would swap .prev
+// and the checksum state under the running operation.
 func (c *Checker) SnapshotPrevious(target string) error {
+	release, err := c.acquireOperation("snapshot", target)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.snapshotPrevious(target)
+}
+
+func (c *Checker) snapshotPrevious(target string) error {
 	src := filepath.Join(c.installDir(), binaryName)
 	in, err := os.Open(src)
 	if err != nil {
@@ -272,6 +406,7 @@ func (c *Checker) MarkHealthy() {
 		st.Healthy = false
 		st.FailedVersion = st.TargetVersion
 		_ = c.saveState(st)
+		c.clearOperation()
 		return
 	}
 	if c.current != st.TargetVersion {
@@ -280,6 +415,9 @@ func (c *Checker) MarkHealthy() {
 	st.Healthy = true
 	st.FailedVersion = ""
 	_ = c.saveState(st)
+	// The target version is up healthy: the update operation
+	// has really ended, so the cross-process guard lifts.
+	c.clearOperation()
 }
 
 // CurrentVersion is the running build's tag.
@@ -303,9 +441,30 @@ func DecideRollback(st UpdateState, now time.Time) bool {
 // transient systemd unit, so the restore completes even though this
 // process is stopped by it.
 func (c *Checker) Rollback() error {
-	if c.InProgress() {
-		return ErrInProgress
+	// An update operation whose target never became healthy
+	// inside the health window is exactly what rollback exists
+	// for: it must supersede that stale guard, not queue behind
+	// it for the full operation window.
+	if op, active := c.operationActive(time.Now()); active &&
+		op.Action == "update" {
+		if st, err := c.loadStateStrict(); err == nil &&
+			DecideRollback(st, time.Now()) {
+			c.clearOperation()
+			_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
+		}
 	}
+	// Cross-process guard for the whole rollback (helper window
+	// up to 1800s), not the old 10-minute in-memory window.
+	release, err := c.acquireOperation("rollback", "")
+	if err != nil {
+		return err
+	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 	if reason := c.canApply(); reason != "" {
 		return fmt.Errorf("%s", reason)
 	}
@@ -328,6 +487,7 @@ func (c *Checker) Rollback() error {
 		if err := c.saveState(st); err != nil {
 			return fmt.Errorf("update: rollback requested but state could not be recorded: %w", err)
 		}
+		started = true
 		return nil
 	}
 	target := filepath.Join(c.installDir(), binaryName)
@@ -339,10 +499,13 @@ func (c *Checker) Rollback() error {
 	// AFTER that health check passes, never on mere launch.
 	script := fmt.Sprintf(
 		"set -e; staged=$(mktemp %q); cp -f %q \"$staged\"; chmod 755 \"$staged\"; "+
-			"mv -f \"$staged\" %q; systemctl restart %s; sleep 5; "+
-			"systemctl is-active --quiet %s",
+			"sync \"$staged\" 2>/dev/null || true; "+
+			"mv -f \"$staged\" %q; sync %q 2>/dev/null || true; "+
+			"systemctl restart %s; sleep 5; "+
+			"systemctl is-active --quiet %s; rm -f %q",
 		filepath.Join(c.installDir(), ".rollback.XXXXXX"),
-		c.previousBinaryPath(), target, serviceName, serviceName)
+		c.previousBinaryPath(), target, c.installDir(),
+		serviceName, serviceName, c.operationPath())
 	if err := c.run("systemd-run", "--unit=rmd-panel-rollback",
 		"--collect", "--quiet", "bash", "-c", script); err != nil {
 		return fmt.Errorf("update: could not start rollback: %w", err)
@@ -355,5 +518,6 @@ func (c *Checker) Rollback() error {
 	if err := c.saveState(st); err != nil {
 		return fmt.Errorf("update: rollback started but state could not be recorded: %w", err)
 	}
+	started = true
 	return nil
 }

@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.49
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.49
+
+- **دور هفتم ممیزی**: health پنل هویتی شد (unit فعال + endpoint نسخه + مالک listener + سه پروب پیاپی) و پاسخ پروسهٔ دیگر یا 500 سالم حساب نمی‌شود؛ وضعیت cross-process آپدیت و قفل مشترک installer/helper/CLI/restore/نود؛ همگام‌سازی state آپدیت دستی و rollback کامل helper با پورت DB؛ آپدیت هاست با اثبات سلامت بعد restart و بازیابی journal در بوت و blacklist فقط خطای قطعی؛ snapshot پیش-restore در هر دو پنل قابل دانلود/بازیابی/تأیید شد.
+- **پول و امنیت**: قیمت نمایشی و شارژ یکی شد (کمپین/خرید اول در آنلاین/کیف‌پول/مینی‌اپ)؛ سفارش awaiting_payment منقضی و کوپن/سهم کیف‌پول آزاد می‌شود؛ رزرو اتمیک خرید اول؛ retry join نود به کلید هویت ثبت‌شده گره خورد؛ race سقف نماینده بسته شد؛ کلید read کد تخفیف و متن تیکت را نمی‌بیند؛ CubePay شناسهٔ قطعی گرفت.
+- **بار و خرابی**: semaphore آپ‌استریم دیگر اسلات نمی‌دزدد؛ sendPhoto و بکاپ بات timeout و بیرون قفل؛ رمزنگاری بکاپ هاست سریع و بدون قفل نوشتن طولانی؛ ACME نود و سرور single-flight/backoff و جفت cert اتمیک؛ بادی بزرگ پیش احراز خوانده نمی‌شود؛ broadcast و اعلان هاست بودجهٔ زمانی گرفتند.
+- **خریدار**: نشت برند صفحهٔ خطای پورتال بسته شد؛ چیپ NONE و «همه بازی‌ها»ی دروغین اصلاح شد؛ فوکوس کیبورد مینی‌اپ حفظ می‌شود؛ تمدید با فروش خاموش بن‌بست نیست؛ پورتال بعد انقضا در تب باز منقضی نشان می‌دهد؛ پلن بالای ۲۰ ربات صفحه‌بندی دارد؛ خطای شبکه وضعیت دروغین نمی‌سازد؛ لینک اشتراک نامعتبر صفحهٔ راهنمای فارسی دارد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.49: seventh audit round. Identity-checked panel health, cross-process update guard and shared install locks, host update health proof with boot journal recovery, usable pre-restore snapshots on both panels, quote equals charge including campaign/first-buy, awaiting-payment expiry, first-buy reservation, node join retry bound to the registered identity key, reseller cap races, read-key redaction, upstream semaphore fix, Telegram timeouts outside the bot lock, fast host backup encryption, ACME single-flight/backoff and atomic cert pairs, portal brand leak and false game chips fixed. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.48
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

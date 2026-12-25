@@ -833,6 +833,9 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 			payMethod = "wallet"
 		}
 	}
+	if err := rt.checkPendingLimit(u.ID); err != nil {
+		return nil, "", "", err
+	}
 	// Duplicate guard: one pending panel order per buyer+kind.
 	for _, o := range rt.state.Orders {
 		if o.TelegramUserID == u.ID && o.Kind == kind &&

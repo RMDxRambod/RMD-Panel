@@ -924,9 +924,13 @@ def _cubepay_verify(config, amount, order, params, http):
         # for a smaller/partial payment never approves the order.
         if (_num(params.get("amount")) or 0) < amount:
             return False, ""
-        if not params.get("payment_id"):
-            return False, ""
-        return True, str(params["payment_id"])
+        # payment_id is NOT covered by the signature: never use
+        # the caller-supplied value as the transaction id (it
+        # could collide with / impersonate another payment).
+        # The deterministic internal id binds to this order's
+        # stored authority, exactly like the server-to-server
+        # branch below.
+        return True, "cubepay:" + authority
     _status, data = http(
         "POST", "https://cubevps.ir/smspay/api/verify-payment.php",
         json_body={"authority": authority},
