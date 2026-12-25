@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 	"whiteprivatedns/internal/core/matcher"
@@ -26,6 +28,106 @@ type routingTable struct {
 	tenants          map[string]*tenantRuntime
 	order            []string
 	defaultTenantIDs []string
+	// byIP indexes registered source addresses to the tenant
+	// keys that may own them (round 12), built at table
+	// rebuild from each tenant's clientsByIP snapshot.
+	// route() verifies every candidate against the tenant's
+	// CURRENT state, so a stale entry can only cost a lookup,
+	// never misroute; a missing entry is the dangerous
+	// direction, so every path that registers an address
+	// outside a config apply (portal IP binding) rebuilds
+	// the table. nil = index not built (hand-built tables in
+	// tests): route falls back to scanning order.
+	byIP map[string][]string
+	// allowAllIDs precomputes the allow_all tenants so the
+	// unknown-address path does not scan every tenant either.
+	// nil = not built (scan fallback); empty = built, none.
+	allowAllIDs []string
+}
+
+// globalRateLimiter is a token bucket bounding aggregate
+// query rate before routing (round 12). Per-tenant per-source
+// limits live inside tenant handlers, i.e. AFTER route(): an
+// unknown-source UDP flood paid the full routing scan (every
+// tenant, twice) plus a REFUSED write per packet with no cap
+// at all. The pre-route ceiling is generous -- far above the
+// 4096 global in-flight budget's sustainable rate for cached
+// answers on a node this size -- so legitimate aggregate
+// traffic does not feel it; it exists to bound flood CPU and
+// response amplification. Excess is dropped silently (no
+// REFUSED write to a possibly spoofed source).
+type globalRateLimiter struct {
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
+	rate   float64 // tokens per second
+	burst  float64
+}
+
+func newGlobalRateLimiter(rate, burst float64) *globalRateLimiter {
+	return &globalRateLimiter{tokens: burst, last: time.Now(),
+		rate: rate, burst: burst}
+}
+
+func (l *globalRateLimiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
+		l.tokens += elapsed * l.rate
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+		l.last = now
+	}
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+// Pre-route and refused-response ceilings (vars for tests).
+var (
+	preRouteQPS   = 16384.0
+	preRouteBurst = 8192.0
+	refusedQPS    = 1024.0
+	refusedBurst  = 512.0
+)
+
+// allowPreRoute reports whether one more query/connection may
+// enter routing. The limiter is created lazily so hand-built
+// agents in tests work too.
+func (a *Agent) allowPreRoute() bool {
+	l := a.preRouteLimiter.Load()
+	if l == nil {
+		fresh := newGlobalRateLimiter(preRouteQPS, preRouteBurst)
+		if a.preRouteLimiter.CompareAndSwap(nil, fresh) {
+			l = fresh
+		} else {
+			l = a.preRouteLimiter.Load()
+		}
+	}
+	if l.allow(time.Now()) {
+		return true
+	}
+	a.droppedPreRoute.Add(1)
+	return false
+}
+
+// allowRefused bounds REFUSED answers to unknown/disabled/
+// ambiguous sources: even with the IP index, answering every
+// spoofed packet is amplification and CPU for nobody.
+func (a *Agent) allowRefused() bool {
+	l := a.refusedLimiter.Load()
+	if l == nil {
+		fresh := newGlobalRateLimiter(refusedQPS, refusedBurst)
+		if a.refusedLimiter.CompareAndSwap(nil, fresh) {
+			l = fresh
+		} else {
+			l = a.refusedLimiter.Load()
+		}
+	}
+	return l.allow(time.Now())
 }
 
 func (rt *routingTable) anyEnabled() bool {
@@ -83,8 +185,18 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, 
 		client *database.Client
 	}
 	var enabled, disabled []candidate
-	for _, id := range rt.order {
+	// IP index first (round 12): only tenants that may own
+	// this address are examined, each verified against its
+	// current snapshot. Unknown addresses touch no tenant.
+	candidateIDs := rt.order
+	if rt.byIP != nil {
+		candidateIDs = rt.byIP[ip]
+	}
+	for _, id := range candidateIDs {
 		t := rt.tenants[id]
+		if t == nil {
+			continue
+		}
 		st := t.loadState()
 		c := registeredClientInState(st, ip)
 		if c == nil {
@@ -144,8 +256,15 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, 
 		return nil, nil, routeUnknown
 	}
 	var allowAll []candidate
-	for _, id := range rt.order {
+	allowAllIDs := rt.order
+	if rt.allowAllIDs != nil {
+		allowAllIDs = rt.allowAllIDs
+	}
+	for _, id := range allowAllIDs {
 		t := rt.tenants[id]
+		if t == nil {
+			continue
+		}
 		st := t.loadState()
 		if t.servableState(st) && st.remote.AllowAll {
 			allowAll = append(allowAll, candidate{tenant: t, state: st})
@@ -177,6 +296,13 @@ func (g *gatewayDNSHandler) ServeWithProto(proto string) dns.Handler {
 }
 
 func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string) {
+	// Global ceiling BEFORE routing (round 12): excess flood
+	// packets are dropped silently, no route scan and no
+	// REFUSED write to a possibly spoofed source.
+	if !g.agent.allowPreRoute() {
+		g.agent.refusedDNS.Add(1)
+		return
+	}
 	clientIP, _, _ := net.SplitHostPort(w.RemoteAddr().String())
 	if clientIP == "" {
 		clientIP = w.RemoteAddr().String()
@@ -188,6 +314,9 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 	tenant, state, outcome := g.agent.table.Load().route(clientIP, domain)
 	if outcome != routeOK || tenant == nil {
 		g.agent.refusedDNS.Add(1)
+		if !g.agent.allowRefused() {
+			return
+		}
 		resp := new(dns.Msg)
 		resp.SetRcode(r, dns.RcodeRefused)
 		_ = w.WriteMsg(resp)
@@ -203,6 +332,12 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 
 // processQuery is the DoH path: same routing, tenant handler directly.
 func (g *gatewayDNSHandler) processQuery(r *dns.Msg, clientIP string) *dns.Msg {
+	if !g.agent.allowPreRoute() {
+		g.agent.refusedDNS.Add(1)
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeRefused)
+		return resp
+	}
 	domain := ""
 	if r != nil && len(r.Question) == 1 {
 		domain = strings.TrimSuffix(strings.ToLower(r.Question[0].Name), ".")
@@ -290,6 +425,9 @@ func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Route implements proxy.Router for the shared SNI/HTTP entry point.
 func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*proxy.Route, bool) {
+	if !a.allowPreRoute() {
+		return nil, false
+	}
 	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
 	// The node's own name on plain HTTP is the subscription portal, not
 	// a relay destination. (TLS 443 for the tenant domain would need a

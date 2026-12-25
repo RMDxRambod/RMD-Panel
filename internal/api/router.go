@@ -56,6 +56,11 @@ type API struct {
 	// external gateway exists there.
 	gatewayBump    func(nodeID string) error
 	gatewayBumpAll func() error
+	// clientBillingSettler is injected by the web server (round
+	// 12) so a public-API toggle/edit/renew settles the owning
+	// reseller's PAYG billing before the state change, exactly
+	// like the dashboard. nil in harnesses: no PAYG there.
+	clientBillingSettler func(clientID string) error
 	// gatewayFlushAll advances every external gateway's
 	// cache-flush sequence (panel-local flush alone never reached
 	// the nodes' own caches).
@@ -64,6 +69,35 @@ type API struct {
 
 // SetCacheFlushHook attaches the external-gateway cache flusher.
 func (a *API) SetCacheFlushHook(fn func() error) { a.gatewayFlushAll = fn }
+
+// SetClientBillingSettler attaches the PAYG settler run before a
+// client toggle/edit/renew; its error blocks the mutation.
+func (a *API) SetClientBillingSettler(fn func(clientID string) error) {
+	a.clientBillingSettler = fn
+}
+
+func (a *API) settleClientBilling(clientID string) error {
+	if a.clientBillingSettler == nil {
+		return nil
+	}
+	return a.clientBillingSettler(clientID)
+}
+
+// deleteClientAtomic deletes a client and ends its PAYG segment
+// in one transaction (round 12), then refreshes the service index
+// and fires the lifecycle hook the service delete used to fire.
+func (a *API) deleteClientAtomic(id string, before *database.Client) error {
+	if err := a.db.DeleteClientsAndEndBilling([]string{id}, time.Now().Unix(), true); err != nil {
+		return err
+	}
+	if a.clients != nil {
+		a.clients.Reload()
+	}
+	if service.ClientEventHook != nil && before != nil {
+		service.ClientEventHook("client.deleted", before, 0)
+	}
+	return nil
+}
 
 func (a *API) flushGatewayCaches() error {
 	if a.gatewayFlushAll == nil {
@@ -534,6 +568,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "days must be a positive integer")
 			return
 		}
+		if err := a.settleClientBilling(clientID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		if err := a.clients.RenewClient(clientID, req.Days); err != nil {
 			httpx.WriteClientError(w, err)
 			return
@@ -568,6 +606,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		enabled := !current.Enabled
 		if req.Enabled != nil {
 			enabled = *req.Enabled
+		}
+		if err := a.settleClientBilling(clientID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
 		}
 		updated, err := a.clients.ToggleClient(clientID, enabled)
 		if err != nil {
@@ -670,6 +712,13 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		before, _ := a.clients.GetClient(id)
+		if req.Enabled != nil || req.ExpiresAt != nil ||
+			req.DaysToAdd != nil || req.NodeID != nil {
+			if err := a.settleClientBilling(id); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
+		}
 		updated, err := a.clients.UpdateClient(id, req)
 		if err != nil {
 			httpx.WriteClientError(w, err)
@@ -694,13 +743,9 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		// the bump itself lands after the delete so the re-pull
 		// already sees the client gone.
 		before, _ := a.clients.GetClient(id)
-		// Round 11: end (keep) the PAYG segment before the row goes,
-		// or the unbilled period is never charged.
-		if err := a.db.EndResellerUserBilling(id, time.Now().Unix()); err != nil {
-			httpx.WriteClientError(w, err)
-			return
-		}
-		if err := a.clients.DeleteClient(id); err != nil {
+		// Round 12: delete + segment end in ONE transaction, so a
+		// crash between them cannot erase the unbilled debt.
+		if err := a.deleteClientAtomic(id, before); err != nil {
 			httpx.WriteClientError(w, err)
 			return
 		}

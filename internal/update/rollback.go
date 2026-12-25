@@ -629,11 +629,19 @@ func (c *Checker) Rollback() error {
 		if err := c.writeUpdateRequest("rollback", ""); err != nil {
 			return err
 		}
+		// The request has landed: the helper may claim it at
+		// any moment, so the rollback is live from here. A
+		// saveState failure must NOT release the operation
+		// guard (round 12) -- the deferred release used to
+		// lift it while the helper rollback was running,
+		// letting a second update interleave with it. The
+		// helper/MarkHealthy/expiry lifts the guard when the
+		// operation really ends.
+		started = true
 		st.RollbackStartedAt = time.Now().Unix()
 		if err := c.saveState(st); err != nil {
 			return fmt.Errorf("update: rollback requested but state could not be recorded: %w", err)
 		}
-		started = true
 		return nil
 	}
 	target := filepath.Join(c.installDir(), binaryName)
@@ -656,6 +664,10 @@ func (c *Checker) Rollback() error {
 		"--collect", "--quiet", "bash", "-c", script); err != nil {
 		return fmt.Errorf("update: could not start rollback: %w", err)
 	}
+	// The unit is launched: the rollback is live, so a
+	// saveState failure must not release the guard either
+	// (round 12, same as the helper branch above).
+	started = true
 	// Record intent, not success: RolledBack/FailedVersion are
 	// set when the previous version is observed running healthy
 	// (MarkRolledBackHealthy at boot), so a rollback unit that
@@ -664,6 +676,5 @@ func (c *Checker) Rollback() error {
 	if err := c.saveState(st); err != nil {
 		return fmt.Errorf("update: rollback started but state could not be recorded: %w", err)
 	}
-	started = true
 	return nil
 }

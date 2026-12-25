@@ -54,6 +54,11 @@ type Agent struct {
 
 	table      atomic.Pointer[routingTable]
 	refusedDNS atomic.Uint64
+	// Pre-route / refused-response global ceilings (round 12),
+	// lazily built by allowPreRoute/allowRefused.
+	preRouteLimiter atomic.Pointer[globalRateLimiter]
+	refusedLimiter  atomic.Pointer[globalRateLimiter]
+	droppedPreRoute atomic.Uint64
 
 	// portalLimiter is the failure-based rate limit on the node's
 	// subscription portal, shared by every listener/handler instance.
@@ -763,6 +768,14 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 		a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
 		a.applyTransportsLocked(norm.transports)
 		a.mu.Unlock()
+		// A previous cache write may still be pending: this
+		// re-send is a retry point (round 12).
+		if persist {
+			if err := a.retryPendingPersist(conn); err != nil {
+				a.writeStatus()
+				return err
+			}
+		}
 		// Same snapshot again is still a GC tick (throttled,
 		// outside agent.mu): a tenant deleted 30 days ago
 		// must be collected even when the panel config never
@@ -963,17 +976,22 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 	// orphans from before this feature are discovered too,
 	// without walking/RemoveAll under the lock.
 	a.gcDeletedTenants(time.Now())
-	a.writeStatus()
 	if persist {
-		if err := storeAppliedConfig(conn.cfg, &appliedConfig{
+		if err := a.persistAppliedConfig(conn, &appliedConfig{
 			ConfigVersion: norm.version,
 			Enabled:       norm.enabled,
 			Config:        rc,
 			AppliedAt:     time.Now().Unix(),
 		}); err != nil {
-			log.Printf("[Node] panel %s: warning: %v", conn.label(), err)
+			// Live config applied and serving, but the restart
+			// cache is stale: report the failure (not a mere
+			// warning) and keep the snapshot pending for retry
+			// on the next heartbeat.
+			a.writeStatus()
+			return fmt.Errorf("panel %s: config v%d applied but could not be cached for restart: %w", conn.label(), norm.version, err)
 		}
 	}
+	a.writeStatus()
 	log.Printf("[Node] panel %s: applied config v%d: %d tenant(s), enabled=%v", conn.label(), norm.version, len(keys), norm.enabled)
 	return nil
 }
@@ -1013,7 +1031,30 @@ func (a *Agent) rebuildRoutingTableLocked() {
 		}
 	}
 	sort.Strings(table.order)
+	// IP + allow_all indexes (round 12) from the snapshots
+	// just published; route verifies candidates live.
+	table.byIP = map[string][]string{}
+	table.allowAllIDs = []string{}
+	for _, key := range table.order {
+		st := table.tenants[key].loadState()
+		for ip := range st.clientsByIP {
+			table.byIP[ip] = append(table.byIP[ip], key)
+		}
+		if st.remote.AllowAll {
+			table.allowAllIDs = append(table.allowAllIDs, key)
+		}
+	}
 	a.table.Store(table)
+}
+
+// refreshRoutingTable rebuilds the routing table (and its IP
+// index) after an address registration outside a config
+// apply, e.g. a portal IP binding.
+func (a *Agent) refreshRoutingTable() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.adoptLegacyLocked()
+	a.rebuildRoutingTableLocked()
 }
 
 // setEnabled applies a desired-state change for the primary
@@ -1041,10 +1082,91 @@ func (a *Agent) setEnabledFor(conn *panelConnection, enabled bool) {
 	a.writeStatusSnapshot(snap)
 }
 
+// persistAppliedConfig caches one applied snapshot, keeping it
+// as pendingPersist on failure (round 12). The old warning-only
+// path left applied-config.json stale with no retry: the panel
+// was told the new version applied, sent only light
+// ConfigUnchanged responses afterwards, and a restart
+// resurrected the old config. Now the failure is surfaced
+// (degraded + lastErr + returned error) and the exact snapshot
+// is retried on every heartbeat/apply until it lands.
+func (a *Agent) persistAppliedConfig(conn *panelConnection,
+	ac *appliedConfig) error {
+	conn.persistMu.Lock()
+	err := storeAppliedConfig(conn.cfg, ac)
+	if err != nil {
+		conn.pendingPersist = ac
+	} else if conn.pendingPersist == nil ||
+		conn.pendingPersist.ConfigVersion <= ac.ConfigVersion {
+		conn.pendingPersist = nil
+	}
+	conn.persistMu.Unlock()
+	a.notePersistResult(conn, err)
+	return err
+}
+
+// retryPendingPersist re-attempts a failed cache write. Called
+// on heartbeat responses that carry no fresh snapshot (the
+// panel believes the node already applied it) and on
+// same-snapshot re-applies.
+func (a *Agent) retryPendingPersist(conn *panelConnection) error {
+	conn.persistMu.Lock()
+	pending := conn.pendingPersist
+	if pending == nil {
+		conn.persistMu.Unlock()
+		return nil
+	}
+	err := storeAppliedConfig(conn.cfg, pending)
+	if err == nil {
+		conn.pendingPersist = nil
+	}
+	conn.persistMu.Unlock()
+	a.notePersistResult(conn, err)
+	if err != nil {
+		log.Printf("[Node] panel %s: cached-config write still failing: %v", conn.label(), err)
+	}
+	return err
+}
+
+func (a *Agent) notePersistResult(conn *panelConnection, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err != nil {
+		conn.persistErr = err.Error()
+		conn.lastErr = "applied config could not be cached for restart: " + err.Error()
+		conn.state = "degraded"
+	} else if conn.persistErr != "" {
+		conn.persistErr = ""
+		if conn.state == "degraded" {
+			conn.state = "serving"
+		}
+		conn.lastErr = ""
+	}
+	a.syncLegacyLocked()
+}
+
 // persistDesiredEnabledLockedFor records the enable flag beside the
 // connection's cached snapshot so a restart does not resurrect a
-// node its panel disabled.
+// node its panel disabled. Caller holds agent.mu.
 func (a *Agent) persistDesiredEnabledLockedFor(conn *panelConnection) {
+	conn.persistMu.Lock()
+	defer conn.persistMu.Unlock()
+	if conn.pendingPersist != nil {
+		// The pending snapshot is newer than the file: fold the
+		// flag into it and retry that write, never overwrite the
+		// file with the stale cached config + new flag.
+		conn.pendingPersist.Enabled = conn.enabled
+		if err := storeAppliedConfig(conn.cfg, conn.pendingPersist); err != nil {
+			conn.persistErr = err.Error()
+			conn.lastErr = "applied config could not be cached for restart: " + err.Error()
+			conn.state = "degraded"
+			log.Printf("[Node] panel %s: could not persist desired state: %v", conn.label(), err)
+			return
+		}
+		conn.pendingPersist = nil
+		conn.persistErr = ""
+		return
+	}
 	cached, err := loadAppliedConfig(conn.cfg)
 	if err != nil {
 		return
@@ -1054,7 +1176,11 @@ func (a *Agent) persistDesiredEnabledLockedFor(conn *panelConnection) {
 	}
 	cached.Enabled = conn.enabled
 	if err := storeAppliedConfig(conn.cfg, cached); err != nil {
-		log.Printf("[Node] panel %s: warning: could not persist desired state: %v", conn.label(), err)
+		conn.pendingPersist = cached
+		conn.persistErr = err.Error()
+		conn.lastErr = "applied config could not be cached for restart: " + err.Error()
+		conn.state = "degraded"
+		log.Printf("[Node] panel %s: could not persist desired state: %v", conn.label(), err)
 	}
 }
 
@@ -1503,6 +1629,15 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 	desired := resp.desiredEnabled()
 	if desired != nil {
 		a.setEnabledFor(conn, *desired)
+	}
+	if resp.Config == nil {
+		// No fresh snapshot (light ConfigUnchanged or verdict
+		// only): retry a pending cache write here, or it would
+		// never land and a restart would resurrect stale config.
+		if err := a.retryPendingPersist(conn); err != nil {
+			a.writeStatus()
+			return err
+		}
 	}
 	if resp.Config != nil {
 		if desired != nil && !*desired {

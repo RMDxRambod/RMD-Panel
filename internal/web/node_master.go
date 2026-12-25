@@ -1522,26 +1522,44 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			ipOwner = owners
 		}
 	}
-	var changedClients []database.Client
-	changedSeen := map[string]bool{}
+	// Round 12: usage lands on the FRESHEST stored rows inside the
+	// write transaction (MutateLogicalNode/MutateClients), touching
+	// only usage columns. Saving the whole rows read at heartbeat
+	// start resurrected a node/client deleted or disabled while the
+	// heartbeat was in flight.
+	type hbClientReport struct {
+		id, nodeID string
+		usedBytes  uint64
+		resetAt    int64
+		ips        []string
+		hasIPs     bool
+	}
+	var reports []hbClientReport
+	reportSeen := map[string]bool{}
 	var usageErr error
 	for _, t := range rep.Tenants {
 		node := byTenant[t.TenantID]
 		if node == nil {
 			continue
 		}
-		nodeChanged := false
-		if t.Clients >= 0 && node.LastClientCount != int64(t.Clients) {
-			node.LastClientCount = int64(t.Clients)
-			nodeChanged = true
-		}
-		if !stale && t.TrafficUsed <= 1<<62 && node.UsageBytes != int64(t.TrafficUsed) {
-			node.UsageBytes = int64(t.TrafficUsed)
-			nodeChanged = true
-		}
-		if nodeChanged {
-			node.UpdatedAt = now
-			if err := ws.db.SaveLogicalNode(*node); err != nil {
+		{
+			clients, traffic := t.Clients, t.TrafficUsed
+			_, err := ws.db.MutateLogicalNode(node.ID, func(fresh *database.LogicalNode) bool {
+				changed := false
+				if clients >= 0 && fresh.LastClientCount != int64(clients) {
+					fresh.LastClientCount = int64(clients)
+					changed = true
+				}
+				if !stale && traffic <= 1<<62 && fresh.UsageBytes != int64(traffic) {
+					fresh.UsageBytes = int64(traffic)
+					changed = true
+				}
+				if changed {
+					fresh.UpdatedAt = now
+				}
+				return changed
+			})
+			if err != nil {
 				log.Printf("[Node] heartbeat usage for node %s was not saved: %v", node.ID, err)
 				if usageErr == nil {
 					usageErr = err
@@ -1550,21 +1568,12 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		}
 		for _, cu := range t.ClientUsage {
 			client := clientByID[cu.ID]
-			if client == nil || client.NodeID != node.ID {
+			if client == nil || client.NodeID != node.ID || reportSeen[cu.ID] {
 				continue
 			}
-			changed := false
-			if !(stale && client.TrafficManualResetAt > 0) &&
-				cu.TrafficUsedBytes > client.TrafficUsedBytes {
-				client.TrafficUsedBytes = cu.TrafficUsedBytes
-				changed = true
-			}
-			// Stamp hygiene (round 8): only a stamp inside
-			// (0, now+skew] is believed; a poisoned stored stamp
-			// is repaired instead of blocking resets forever.
-			if applyReportedTrafficReset(client, cu.TrafficResetAt, cu.TrafficUsedBytes, now) {
-				changed = true
-			}
+			reportSeen[cu.ID] = true
+			rep := hbClientReport{id: cu.ID, nodeID: node.ID,
+				usedBytes: cu.TrafficUsedBytes, resetAt: cu.TrafficResetAt}
 			if ips, ok := reportedIPs[cu.ID]; ok && !stale {
 				dup := false
 				for _, ip := range ips {
@@ -1575,22 +1584,49 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				}
 				if dup {
 					log.Printf("[Node] heartbeat IP report for client %s rejected: address bound to another account", client.ID)
-				} else if strings.Join(ips, ",") != strings.Join(client.AllowedIPs, ",") {
-					client.AllowedIPs = append([]string(nil), ips...)
-					changed = true
+				} else {
+					rep.ips = append([]string(nil), ips...)
+					rep.hasIPs = true
 					for _, ip := range ips {
 						ipOwner[ip] = client.ID
 					}
 				}
 			}
-			if changed && !changedSeen[client.ID] {
-				changedSeen[client.ID] = true
-				changedClients = append(changedClients, *client)
-			}
+			reports = append(reports, rep)
 		}
 	}
-	if len(changedClients) > 0 {
-		if err := ws.db.ReplaceClients(changedClients, nil); err != nil {
+	if len(reports) > 0 {
+		byID := make(map[string]hbClientReport, len(reports))
+		ids := make([]string, 0, len(reports))
+		for _, rep := range reports {
+			byID[rep.id] = rep
+			ids = append(ids, rep.id)
+		}
+		err := ws.db.MutateClients(ids, func(fresh *database.Client) bool {
+			rep, ok := byID[fresh.ID]
+			if !ok || fresh.NodeID != rep.nodeID {
+				return false // moved/deleted meanwhile: usage has no home
+			}
+			changed := false
+			if !(stale && fresh.TrafficManualResetAt > 0) &&
+				rep.usedBytes > fresh.TrafficUsedBytes {
+				fresh.TrafficUsedBytes = rep.usedBytes
+				changed = true
+			}
+			// Stamp hygiene (round 8): only a stamp inside
+			// (0, now+skew] is believed; a poisoned stored stamp
+			// is repaired instead of blocking resets forever.
+			if applyReportedTrafficReset(fresh, rep.resetAt, rep.usedBytes, now) {
+				changed = true
+			}
+			if rep.hasIPs &&
+				strings.Join(rep.ips, ",") != strings.Join(fresh.AllowedIPs, ",") {
+				fresh.AllowedIPs = append([]string(nil), rep.ips...)
+				changed = true
+			}
+			return changed
+		})
+		if err != nil {
 			log.Printf("[Node] heartbeat client usage batch was not saved: %v", err)
 			if usageErr == nil {
 				usageErr = err
@@ -1762,7 +1798,11 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 	// disabled/unapproved period instead of accruing through it.
 	switch action {
 	case "enable", "disable", "approve", "reject", "revoke-credential":
-		ws.settleBillingForGateway(g.ID, now)
+		// Round 12: a failed settle blocks the toggle — flipping
+		// first would erase the unbilled period.
+		if err := ws.settleBillingForGateway(g.ID, now); err != nil {
+			return nil, internalOpErr(err)
+		}
 	}
 	// Serialise against heartbeat/join/bump and re-read: the
 	// caller's copy may predate a rotation or approval, and acting
@@ -1998,12 +2038,21 @@ func (ws *WebServer) deleteGatewayCascade(g *database.Gateway, now int64) error 
 			first = err
 		}
 	}
+	// Round 12: clients + ended billing segments in ONE
+	// transaction, first. A crash/disk error mid-cascade can no
+	// longer erase the unbilled debt, and a failure here aborts
+	// before the nodes/gateway go, so the cascade stays retryable.
+	var clientIDs []string
 	for _, c := range clients {
 		if nodeIDs[c.NodeID] {
-			// Round 11: keep the ended segment (unbilled debt).
-			note(ws.endResellerUserBillingErr(c.ID, now))
-			note(ws.db.DeleteClient(c.ID))
+			clientIDs = append(clientIDs, c.ID)
 		}
+	}
+	if err := ws.db.DeleteClientsAndEndBilling(clientIDs, now, false); err != nil {
+		if ws.clients != nil {
+			ws.clients.Reload()
+		}
+		return err
 	}
 	for _, n := range nodes {
 		note(ws.db.DeleteLogicalNode(n.ID))
@@ -2112,7 +2161,11 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 	if !isAction && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		// Round 11: settle PAYG before a possible enable toggle /
 		// delete, before gatewayMu (lock order paygMu -> gatewayMu).
-		ws.settleBillingForGateway(g.ID, now)
+		// Round 12: a failed settle blocks the mutation.
+		if err := ws.settleBillingForGateway(g.ID, now); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		// Mutations serialise with heartbeat/join/actions and act
 		// on the stored row, not the caller's possibly stale copy
 		// (a PUT must not resurrect a rotated credential, a DELETE
@@ -2419,13 +2472,14 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 			}
 			in.RegisteredUserIPs = registeredIPs
 		}
-		if in.Name != "" {
-			node.Name = in.Name
-		}
 		// Round 11: settle PAYG before the node enable toggle so
 		// the disabled period accrues no per-user fee (host parity).
+		// Round 12: a failed settle blocks the toggle.
 		if in.Enabled != nil && *in.Enabled != node.Enabled {
-			ws.settleBillingForNodeIDs(map[string]bool{node.ID: true}, isInternalNode(node), now)
+			if err := ws.settleBillingForNodeIDs(map[string]bool{node.ID: true}, isInternalNode(node), now); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
 		}
 		if isInternalNode(node) && in.Enabled != nil && *in.Enabled != node.Enabled {
 			if err := ws.setDefaultNodeEnabled(*in.Enabled, in.Confirm, now); err != nil {
@@ -2440,32 +2494,57 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 			writeJSON(w, http.StatusOK, fresh)
 			return
 		}
-		if in.Enabled != nil {
-			node.Enabled = *in.Enabled
-		}
-		if in.SNIDomains != nil {
-			node.SNIDomains = in.SNIDomains
-		}
-		if in.RegisteredUserIPs != nil {
-			node.RegisteredUserIPs = in.RegisteredUserIPs
-		}
-		node.UpdatedAt = now
-		if err := ws.db.SaveLogicalNode(*node); err != nil {
+		// Round 12: apply only the edited fields to the freshest
+		// stored row — saving the whole copy read above resurrected
+		// a node deleted meanwhile and clobbered heartbeat usage.
+		var updated *database.LogicalNode
+		moved := false
+		found, err := ws.db.MutateLogicalNode(node.ID, func(fresh *database.LogicalNode) bool {
+			if fresh.GatewayID != node.GatewayID {
+				moved = true
+				return false
+			}
+			if in.Name != "" {
+				fresh.Name = in.Name
+			}
+			if in.Enabled != nil {
+				fresh.Enabled = *in.Enabled
+			}
+			if in.SNIDomains != nil {
+				fresh.SNIDomains = in.SNIDomains
+			}
+			if in.RegisteredUserIPs != nil {
+				fresh.RegisteredUserIPs = in.RegisteredUserIPs
+			}
+			fresh.UpdatedAt = now
+			cp := *fresh
+			updated = &cp
+			return true
+		})
+		if err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := ws.bumpGatewayConfigErr(node.GatewayID, now); err != nil {
+		if !found || moved || updated == nil {
+			httpx.WriteJSONError(w, http.StatusNotFound, "نود پیدا نشد")
+			return
+		}
+		if err := ws.bumpGatewayConfigErr(updated.GatewayID, now); err != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, node)
+		writeJSON(w, http.StatusOK, updated)
 	case http.MethodDelete:
 		if isInternalNode(node) {
 			httpx.WriteJSONError(w, http.StatusForbidden, defaultNodeDeleteError)
 			return
 		}
 		// Round 11: settle before the cascade ends the segments.
-		ws.settleBillingForNodeIDs(map[string]bool{node.ID: true}, false, now)
+		// Round 12: a failed settle blocks the delete.
+		if err := ws.settleBillingForNodeIDs(map[string]bool{node.ID: true}, false, now); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		clients, err := ws.db.ListClientsRaw()
 		if err != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
@@ -2477,12 +2556,20 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 				first = err
 			}
 		}
+		// Round 12: clients + ended segments atomically, first;
+		// failure aborts before the node itself is deleted.
+		var clientIDs []string
 		for _, c := range clients {
 			if c.NodeID == node.ID {
-				// Round 11: keep the ended segment (unbilled debt).
-				note(ws.endResellerUserBillingErr(c.ID, now))
-				note(ws.db.DeleteClient(c.ID))
+				clientIDs = append(clientIDs, c.ID)
 			}
+		}
+		if err := ws.db.DeleteClientsAndEndBilling(clientIDs, now, false); err != nil {
+			if ws.clients != nil {
+				ws.clients.Reload()
+			}
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
 		}
 		note(ws.db.DeleteLogicalNode(node.ID))
 		note(ws.pruneResellerAllowedNodeIDs(map[string]bool{node.ID: true}))

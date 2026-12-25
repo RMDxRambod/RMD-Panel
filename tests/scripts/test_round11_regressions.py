@@ -70,7 +70,9 @@ echo
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertFalse(pwn.exists(), "command injection executed")
             self.assertIn("$(touch", proc.stdout)
-            self.assertIn('"/opt/a b/%%i/update-staged.json"', proc.stdout)
+            # Round 12: \x20 escape, not quoting (quoted
+            # PathExists is refused by systemd).
+            self.assertIn(r"/opt/a\x20b/%%i/update-staged.json", proc.stdout)
             self.assertIn("sub dir", proc.stdout)
 
 

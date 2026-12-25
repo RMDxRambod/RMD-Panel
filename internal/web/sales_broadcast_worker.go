@@ -89,6 +89,15 @@ func (ws *WebServer) registerBroadcastScope(scope string) {
 	}
 	ws.broadcastNextDue[scope] = 0
 	delete(ws.broadcastEmpty, scope)
+	// Round 12: every registration is a new generation. A drain
+	// that started before it carries the old generation, so its
+	// unregister/next-due/empty-probe bookkeeping cannot delete
+	// or postpone this fresh registration (the race that stranded
+	// a just-enqueued broadcast until discovery).
+	if ws.broadcastGen == nil {
+		ws.broadcastGen = map[string]uint64{}
+	}
+	ws.broadcastGen[scope]++
 	if ws.broadcastWake == nil {
 		ws.broadcastWake = make(chan struct{}, 1)
 	}
@@ -118,21 +127,37 @@ func (ws *WebServer) registerBroadcastScope(scope string) {
 // scopes used to stay registered forever, so the worker loaded
 // every historical scope's whole state blob every 10 seconds.
 func (ws *WebServer) unregisterBroadcastScope(scope string) {
+	ws.unregisterBroadcastScopeGen(scope, ws.broadcastScopeGen(scope))
+}
+
+func (ws *WebServer) broadcastScopeGen(scope string) uint64 {
 	ws.broadcastMu.Lock()
-	delete(ws.broadcastScopes, scope)
-	delete(ws.broadcastNextDue, scope)
-	delete(ws.broadcastEmpty, scope)
+	defer ws.broadcastMu.Unlock()
+	return ws.broadcastGen[scope]
+}
+
+func (ws *WebServer) unregisterBroadcastScopeGen(scope string, gen uint64) {
+	ws.broadcastMu.Lock()
+	if ws.broadcastGen[scope] == gen {
+		delete(ws.broadcastScopes, scope)
+		delete(ws.broadcastNextDue, scope)
+		delete(ws.broadcastEmpty, scope)
+	}
 	ws.broadcastMu.Unlock()
 }
 
 // broadcastScopeDueAt records when a scope next has due work;
 // the worker skips it (no blob load) until then.
 func (ws *WebServer) broadcastScopeDueAt(scope string, nextAt int64) {
+	ws.broadcastScopeDueAtGen(scope, nextAt, ws.broadcastScopeGen(scope))
+}
+
+func (ws *WebServer) broadcastScopeDueAtGen(scope string, nextAt int64, gen uint64) {
 	ws.broadcastMu.Lock()
 	if ws.broadcastNextDue == nil {
 		ws.broadcastNextDue = map[string]int64{}
 	}
-	if ws.broadcastScopes[scope] {
+	if ws.broadcastScopes[scope] && ws.broadcastGen[scope] == gen {
 		ws.broadcastNextDue[scope] = nextAt
 	}
 	ws.broadcastMu.Unlock()
@@ -143,7 +168,15 @@ func (ws *WebServer) broadcastScopeDueAt(scope string, nextAt int64) {
 // only unregistered after several empty probes spanning the
 // re-wake window; discovery re-registers it if work appears.
 func (ws *WebServer) broadcastScopeEmptyProbe(scope string, now int64) {
+	ws.broadcastScopeEmptyProbeGen(scope, now, ws.broadcastScopeGen(scope))
+}
+
+func (ws *WebServer) broadcastScopeEmptyProbeGen(scope string, now int64, gen uint64) {
 	ws.broadcastMu.Lock()
+	if ws.broadcastGen[scope] != gen {
+		ws.broadcastMu.Unlock()
+		return // a fresh registration superseded this probe
+	}
 	if ws.broadcastEmpty == nil {
 		ws.broadcastEmpty = map[string]int{}
 	}
@@ -151,10 +184,10 @@ func (ws *WebServer) broadcastScopeEmptyProbe(scope string, now int64) {
 	misses := ws.broadcastEmpty[scope]
 	ws.broadcastMu.Unlock()
 	if misses >= 5 {
-		ws.unregisterBroadcastScope(scope)
+		ws.unregisterBroadcastScopeGen(scope, gen)
 		return
 	}
-	ws.broadcastScopeDueAt(scope, now+2)
+	ws.broadcastScopeDueAtGen(scope, now+2, gen)
 }
 
 func (ws *WebServer) broadcastWorkerLoop() {
@@ -291,6 +324,10 @@ func (ws *WebServer) drainOneBroadcastBatch() bool {
 
 func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 	now := time.Now().Unix()
+	// Round 12: bookkeeping below is generation-scoped, so a
+	// registration landing mid-drain is never unregistered or
+	// postponed by this drain's stale verdict.
+	gen := ws.broadcastScopeGen(scope)
 	// Round 11 in-flight guard replaces the persisted lease as
 	// the double-claim protection inside this process: the claim
 	// no longer rewrites the whole state blob just to stamp
@@ -327,7 +364,7 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 		return false
 	}
 	if len(probe.BroadcastQueue) == 0 {
-		ws.broadcastScopeEmptyProbe(scope, now)
+		ws.broadcastScopeEmptyProbeGen(scope, now, gen)
 		return false
 	}
 	var batch []salesBroadcastRetry
@@ -359,7 +396,7 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 			_ = ws.saveSalesBotStateForScope(scope, st)
 		}
 		ws.salesBotMu.Unlock()
-		ws.unregisterBroadcastScope(scope)
+		ws.unregisterBroadcastScopeGen(scope, gen)
 		return false
 	}
 	if legacyIDs {
@@ -391,7 +428,7 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 	if len(batch) == 0 {
 		// Work exists but none due: sleep until the earliest.
 		if nextDue > now {
-			ws.broadcastScopeDueAt(scope, nextDue)
+			ws.broadcastScopeDueAtGen(scope, nextDue, gen)
 		}
 		return false
 	}
@@ -469,9 +506,9 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 	// Round 11 scope bookkeeping: drained scopes unregister;
 	// others sleep until their next due entry.
 	if remaining == 0 || nextDue == 0 {
-		ws.unregisterBroadcastScope(scope)
+		ws.unregisterBroadcastScopeGen(scope, gen)
 	} else {
-		ws.broadcastScopeDueAt(scope, nextDue)
+		ws.broadcastScopeDueAtGen(scope, nextDue, gen)
 	}
 	return true
 }

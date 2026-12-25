@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/netutil"
 	"whiteprivatedns/internal/service/acme"
 )
 
@@ -547,8 +548,13 @@ func (ws *WebServer) ensureChallengeListener() (stop func()) {
 			_, _ = w.Write([]byte(body))
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
+		// Round 12: same header/connection caps as every other
+		// listener — this temporary public port-80 server had
+		// neither, so a header flood held unbounded goroutines.
+		MaxHeaderBytes: 16 << 10,
+		IdleTimeout:    30 * time.Second,
 	}
-	go func() { _ = srv.Serve(ln) }()
+	go func() { _ = srv.Serve(netutil.LimitListener(ln, 128)) }()
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -613,6 +619,7 @@ func (ws *WebServer) swapPanelToHTTPS(certPath, keyPath string) {
 			Addr:              ws.panelAddr,
 			Handler:           ws.panelHandler,
 			ReadHeaderTimeout: 10 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 			IdleTimeout:       60 * time.Second,
 		}
 		if ws.panelCtx != nil {
@@ -622,7 +629,7 @@ func (ws *WebServer) swapPanelToHTTPS(certPath, keyPath string) {
 		ws.httpServer = srv
 		ws.panelScheme = "http"
 		go func() {
-			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			if err := srv.Serve(netutil.LimitListener(ln, 512)); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Web] Server error: %v", err)
 			}
 		}()
@@ -632,6 +639,7 @@ func (ws *WebServer) swapPanelToHTTPS(certPath, keyPath string) {
 		Addr:              ws.panelAddr,
 		Handler:           ws.panelHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		WriteTimeout:      0,
 		IdleTimeout:       60 * time.Second,
 		TLSConfig: &tls.Config{
@@ -646,7 +654,7 @@ func (ws *WebServer) swapPanelToHTTPS(certPath, keyPath string) {
 	ws.httpServer = srv
 	ws.panelScheme = "https"
 	go func() {
-		if err := srv.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
+		if err := srv.ServeTLS(netutil.LimitListener(ln, 512), "", ""); err != nil && err != http.ErrServerClosed {
 			log.Printf("[Web] Server error: %v", err)
 		}
 	}()

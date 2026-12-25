@@ -944,6 +944,95 @@ func (db *DB) DeleteClient(id string) error {
 	})
 }
 
+// MutateClients applies fn to the STORED row of each named client
+// inside ONE write transaction (round 12); fn returns true when it
+// changed the row. A client deleted since the caller read it is
+// skipped, never resurrected, and fields fn does not touch (a
+// concurrent disable, expiry or node move) survive — the heartbeat
+// usage batch used to save whole stale rows back over them.
+func (db *DB) MutateClients(ids []string, fn func(*Client) bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketClients)
+		if b == nil {
+			return errors.New("clients bucket is missing")
+		}
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			raw := b.Get([]byte(id))
+			if raw == nil {
+				continue // deleted since the caller read it
+			}
+			client, err := db.unpackClient(raw)
+			if err != nil || client == nil {
+				return fmt.Errorf("existing client %q unreadable: %w", id, err)
+			}
+			client.StoredEnabled = client.Enabled
+			if !fn(client) {
+				continue
+			}
+			if client.ID != id {
+				return fmt.Errorf("client id mismatch in mutate")
+			}
+			if client.ServiceSuspended && !client.Enabled {
+				client.Enabled = client.StoredEnabled
+			}
+			client.StoredEnabled = client.Enabled
+			client.ServiceSuspended = false
+			packed, err := db.packClient(*client)
+			if err != nil {
+				return err
+			}
+			if err := b.Put([]byte(id), mergeUnknownClientFields(packed, raw)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// DeleteClientsAndEndBilling deletes the named clients and ends
+// their PAYG billing segments in ONE transaction (round 12): a
+// crash or disk error can no longer land between the two writes
+// and erase the unbilled debt (segment left open with no client)
+// or strand a live client on an ended segment (no future accrual).
+// The ended segment is kept for the next bill. With requireAll a
+// missing client fails the whole transaction (single delete); a
+// cascade passes false and a concurrently deleted client still
+// gets its segment ended.
+func (db *DB) DeleteClientsAndEndBilling(ids []string, now int64, requireAll bool) error {
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketClients)
+		if b == nil {
+			return errors.New("clients bucket is missing")
+		}
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			if b.Get([]byte(id)) == nil {
+				if requireAll {
+					return ErrClientNotFound
+				}
+			} else if err := b.Delete([]byte(id)); err != nil {
+				return err
+			}
+			if err := db.endResellerUserBillingTx(tx, id, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // encryptLegacyClientTokens seals any subscription token still stored in the
 // clear, in one transaction.
 //

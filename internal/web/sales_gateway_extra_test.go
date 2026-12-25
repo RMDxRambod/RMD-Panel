@@ -361,15 +361,16 @@ func TestGatewayNowpayments(t *testing.T) {
 		t.Errorf("nowpayments body = %v", body)
 	}
 	// Canonical signed body, exactly as Python json.dumps(sort_keys).
-	canonical := `{"invoice_id":"4242","order_id":"ord1","payment_id":777,` +
-		`"payment_status":"finished","price_amount":3}`
+	canonical := `{"actually_paid":0.5,"invoice_id":"4242","order_id":"ord1",` +
+		`"pay_amount":0.5,"payment_id":777,"payment_status":"finished","price_amount":3}`
 	params := map[string]any{
 		"invoice_id": "4242", "order_id": "ord1",
 		"payment_id": json.Number("777"), "payment_status": "finished",
-		"price_amount": json.Number("3"),
+		"price_amount":  json.Number("3"),
+		"actually_paid": json.Number("0.5"), "pay_amount": json.Number("0.5"),
 	}
 	headers := http.Header{"X-Nowpayments-Sig": {gwHMACHex(sha512.New, "ipn", []byte(canonical))}}
-	if ok, tx := gwTestVerify(def, cfg, ref, params, nil, headers, ""); !ok || tx != "777" {
+	if ok, tx := gwTestVerify(def, cfg, ref, params, nil, headers, ""); !ok || tx != "nowpayments:777" {
 		t.Errorf("nowpayments verify = %v %q", ok, tx)
 	}
 	bad := http.Header{"X-Nowpayments-Sig": {gwHMACHex(sha512.New, "wrong", []byte(canonical))}}
@@ -489,7 +490,7 @@ func TestGatewayRialit(t *testing.T) {
 		t.Fatalf("rialit create = %q %q", payURL, ref)
 	}
 	params := paramsFromJSON(t, `{"type":"payment.paid","data":{"id":"tok1","order_id":"ord1"}}`)
-	if ok, tx := gwTestVerify(def, cfg, ref, params, nil, nil, ""); !ok || tx != "ref9" {
+	if ok, tx := gwTestVerify(def, cfg, ref, params, nil, nil, ""); !ok || tx != "rialit:ref9" {
 		t.Errorf("rialit verify = %v %q", ok, tx)
 	}
 	statusAmount = "1000"

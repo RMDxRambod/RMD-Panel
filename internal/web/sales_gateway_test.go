@@ -125,7 +125,7 @@ func TestGatewayZarinpalOnlinePurchase(t *testing.T) {
 	}
 	st = h.ws.loadSalesBotState()
 	if st.Orders[order.ID].Status != "approved" || !st.Orders[order.ID].Paid ||
-		st.Orders[order.ID].GatewayTxID != "98765" {
+		st.Orders[order.ID].GatewayTxID != "zarinpal:98765" {
 		t.Errorf("settled order = %+v", st.Orders[order.ID])
 	}
 	expiry := clients[0].ExpiresAt

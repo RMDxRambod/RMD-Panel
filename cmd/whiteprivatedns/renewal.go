@@ -35,9 +35,60 @@ import (
 // If the key cannot be stored, the pass is skipped rather than
 // registering an account whose key would not survive a restart.
 //
-// Returns a stop channel (closed by the caller's defer) rather than a
-// function, matching StartExpirationWatcher's convention.
-func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func()) (stop chan struct{}) {
+// Returns the loop handle: beginStop() gates new passes/checks
+// and join() waits for an in-flight pass (round 12). The old
+// bare stop channel was closed by a defer and never joined, so
+// a renewal pass in flight at shutdown -- the IP-certificate
+// RenewIfDue runs synchronously in this goroutine and is not
+// registered with the web server's trackACME wait group --
+// kept writing certificate/status/account-key records after
+// webServer.Stop() returned and raced db.Close().
+type acmeRenewalLoop struct {
+	stop     chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
+	mu       sync.Mutex
+	stopping bool
+}
+
+// beginStop prevents any new pass or renewal check from
+// starting. A check already in flight is not interrupted here:
+// its context is the web server's, cancelled by Stop, and
+// join() then waits for it to unwind.
+func (l *acmeRenewalLoop) beginStop() {
+	l.mu.Lock()
+	l.stopping = true
+	l.mu.Unlock()
+	l.stopOnce.Do(func() { close(l.stop) })
+}
+
+func (l *acmeRenewalLoop) isStopping() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stopping
+}
+
+// join waits up to timeout for the loop goroutine (and any
+// in-flight pass) to finish. False means it is still running:
+// the caller logs it rather than hanging shutdown forever.
+func (l *acmeRenewalLoop) join(timeout time.Duration) bool {
+	select {
+	case <-l.done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+func (l *acmeRenewalLoop) stopAndJoin(timeout time.Duration) bool {
+	l.beginStop()
+	return l.join(timeout)
+}
+
+// acmeRenewalInterval is the pass cadence (var for tests).
+var acmeRenewalInterval = 6 * time.Hour
+
+func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func()) *acmeRenewalLoop {
 	persist := func(key []byte) error {
 		state := struct {
 			AccountKeyPEM []byte `json:"account_key"`
@@ -50,13 +101,17 @@ func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func(
 	if err := ensureACMEAccountKey(m, persist); err != nil {
 		log.Printf("[ACME] account key could not be persisted before registration: %v", err)
 	}
-	stop = make(chan struct{})
+	loop := &acmeRenewalLoop{
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
 	go func() {
-		ticker := time.NewTicker(6 * time.Hour)
+		defer close(loop.done)
+		ticker := time.NewTicker(acmeRenewalInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-stop:
+			case <-loop.stop:
 				return
 			case <-ticker.C:
 				func() {
@@ -65,12 +120,13 @@ func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func(
 							log.Printf("[ACME] renewal panic recovered: %v", rec)
 						}
 					}()
-					runACMERenewalPass(m, persist, renewChecks)
+					runACMERenewalPassGated(m, persist, renewChecks,
+						loop.isStopping)
 				}()
 			}
 		}
 	}()
-	return stop
+	return loop
 }
 
 // acmeKeyMu serialises account-key seeding/ensuring in this
@@ -154,6 +210,19 @@ func ensureACMEAccountKey(m *acme.Manager, persist func([]byte) error) error {
 // before the checks skips the pass — registering an account
 // whose key cannot be stored is worse than a late renewal.
 func runACMERenewalPass(m *acme.Manager, persist func([]byte) error, renewChecks []func()) {
+	runACMERenewalPassGated(m, persist, renewChecks, nil)
+}
+
+// runACMERenewalPassGated additionally honours the shutdown
+// gate (round 12): no new check starts once stopping, so a
+// tick racing webServer.Stop() cannot begin an IP issuance
+// after Stop. Persist-after still runs for a check that was
+// already in flight -- join() keeps the DB open for it.
+func runACMERenewalPassGated(m *acme.Manager, persist func([]byte) error,
+	renewChecks []func(), stopping func() bool) {
+	if stopping != nil && stopping() {
+		return
+	}
 	if err := ensureACMEAccountKey(m, persist); err != nil {
 		log.Printf("[ACME] renewal pass skipped: account key could not be persisted before registration: %v", err)
 		return
@@ -161,6 +230,9 @@ func runACMERenewalPass(m *acme.Manager, persist func([]byte) error, renewChecks
 	for _, check := range renewChecks {
 		if check == nil {
 			continue
+		}
+		if stopping != nil && stopping() {
+			return
 		}
 		check()
 		if key := m.AccountKey(); len(key) > 0 {

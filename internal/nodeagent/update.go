@@ -325,9 +325,29 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	// metadata write failed after a successful download, the
 	// old meta-matching check re-downloaded the whole binary
 	// on every heartbeat. A verified staged binary just gets
-	// its metadata rewritten.
+	// its metadata rewritten -- but ONLY when the metadata on
+	// disk does not already describe this exact issuance
+	// (round 12). Rewriting it on every heartbeat reset
+	// StagedAt, so the applier's 7-day expiry never fired for
+	// a directive the helper kept failing to apply, and every
+	// rewrite woke the root helper through the .path watcher.
+	// An unchanged meta file is left byte- and mtime-identical;
+	// a missing/corrupt/mismatched one (or a fresh issuance,
+	// new IssuedAt) is written once with a fresh StagedAt.
 	if sum, err := fileSHA256(a.cfg.stagedUpdateBinary()); err == nil &&
 		sum == want {
+		if raw, rerr := os.ReadFile(a.cfg.stagedUpdateMeta()); rerr == nil {
+			var existing stagedUpdate
+			if json.Unmarshal(raw, &existing) == nil &&
+				existing.Version == d.Version &&
+				strings.EqualFold(existing.SHA256, want) &&
+				existing.IssuedAt == d.IssuedAt &&
+				existing.StagedAt > 0 &&
+				existing.StagedAt <= time.Now().Unix()+3600 {
+				return "staged " + d.Version +
+					" (auto-apply watcher will install it)", nil
+			}
+		}
 		meta, _ := json.Marshal(stagedUpdate{
 			Version: d.Version, SHA256: want,
 			StagedAt: time.Now().Unix(), IssuedAt: d.IssuedAt})

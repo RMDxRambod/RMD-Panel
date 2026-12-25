@@ -159,6 +159,26 @@ export default function BotWebPanel() {
         } else {
           void message.warning(L('No recipients were queued; nothing was sent.', 'هیچ گیرنده‌ای در صف قرار نگرفت؛ چیزی ارسال نشد.'))
         }
+      } else if (vars.action === 'order_decide') {
+        // The backend answers ok:true even when the decision did
+        // not land (a provisioning order cannot be rejected; a
+        // failed provision/settle leaves the order pending). The
+        // returned status is the truth — never toast "Saved".
+        const want = (vars.data as { action?: string } | undefined)?.action === 'reject' ? 'rejected' : 'approved'
+        const status = String(r.result?.status ?? '')
+        if (status === want) {
+          void message.success(want === 'rejected' ? L('Order rejected', 'سفارش رد شد') : L('Order approved', 'سفارش تأیید شد'))
+        } else if (status === 'provisioning') {
+          void message.warning(
+            L('Not done — the order is being provisioned and cannot be rejected; approve again to finish it.',
+              'انجام نشد — سفارش در حال ساخت است و رد آن ممکن نیست؛ برای تکمیل، دوباره «تأیید» را بزنید.'),
+          )
+        } else {
+          void message.warning(
+            L(`Not done — the order is still “${statusLabel(false, status)}”; nothing was ${want === 'rejected' ? 'rejected' : 'approved'}. Check it and try again.`,
+              `انجام نشد — وضعیت سفارش همچنان «${statusLabel(true, status)}» است و ${want === 'rejected' ? 'رد' : 'تأیید'} نشد. بررسی کنید و دوباره تلاش کنید.`),
+          )
+        }
       } else if (vars.action === 'gateway_test') {
         if (r.result?.pay_url) void message.success(L('Test payment link created', 'لینک پرداخت تست ساخته شد'))
         else if (r.result?.note) void message.info(friendlyApiError(String(r.result.note)))
@@ -488,10 +508,18 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
             title: '',
             render: (_: any, o: any) =>
               ['pending', 'awaiting_payment', 'provisioning'].includes(o.status) ? (
-                <Space>
+                <Space wrap>
                   <Button size="small" type="primary" loading={ctx.busy} disabled={ctx.busy} aria-label={`${L('Approve order', 'تأیید سفارش')} ${String(o.id).slice(0, 8)}`} onClick={() => ctx.doAct('order_decide', { id: o.id, action: 'approve' })}>
                     {L('Approve', 'تأیید')}
                   </Button>
+                  {/* A provisioning order may already have created/
+                      extended the subscription; the backend refuses
+                      to reject it, so no dead Reject button. */}
+                  {o.status === 'provisioning' ? (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {L('Being provisioned — cannot be rejected; approve to finish', 'در حال ساخت — رد ممکن نیست؛ برای تکمیل تأیید کنید')}
+                    </Typography.Text>
+                  ) : (
                   <Popconfirm
                     title={L('Reject this order?', 'این سفارش رد شود؟')}
                     okText={L('Reject', 'رد')}
@@ -503,6 +531,7 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
                       {L('Reject', 'رد')}
                     </Button>
                   </Popconfirm>
+                  )}
                 </Space>
               ) : null,
           },

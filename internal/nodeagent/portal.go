@@ -314,6 +314,9 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 	}
 	p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
 	tenant.noteRegisteredIP(client)
+	// The routing IP index must learn the new binding now,
+	// not at the next config apply (round 12).
+	p.agent.refreshRoutingTable()
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":            true,
 		"already_bound":      already,

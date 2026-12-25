@@ -58,7 +58,7 @@ func (ws *WebServer) loadSalesBotStateForScope(scope string) *salesBotState {
 func (ws *WebServer) loadSalesBotStateForScopeErr(scope string) (*salesBotState, error) {
 	st := &salesBotState{}
 	if ws.db != nil {
-		if err := ws.db.GetSetting(salesBotStateKey(scope), st); err != nil {
+		if err := ws.readSalesBotState(salesBotStateKey(scope), st); err != nil {
 			st.loadErr = err
 			st.Users = map[string]*salesBotUser{}
 			st.Orders = map[string]*salesBotOrder{}
@@ -105,7 +105,6 @@ func (ws *WebServer) loadSalesBotStateForScopeErr(scope string) (*salesBotState,
 		st.Tickets = map[string]*salesTicket{}
 	}
 	st.Shop.ensure()
-	ws.markSalesBotStateLoaded(st, salesBotStateKey(scope))
 	return st, nil
 }
 

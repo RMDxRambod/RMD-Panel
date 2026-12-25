@@ -665,11 +665,18 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 			// approved. Toggles settle billing first (see
 			// settleBillingForNodeIDs), so the enabled period before
 			// the toggle is billed and the disabled period is never
-			// back-billed. NodeID "" serves on this panel's own
-			// engine and accrues; a dangling NodeID accrues nothing.
-			if client.NodeID != "" {
-				node := nodesByID[client.NodeID]
-				if node == nil || !node.Enabled {
+			// back-billed. A dangling NodeID accrues nothing.
+			// Round 12: NodeID "" is served by the default internal
+			// node, so it follows THAT node's switch — it used to
+			// accrue through a disabled default node. Only when no
+			// default node record exists yet (legacy, ensure not
+			// run) does the own engine accrue unconditionally.
+			nodeID := client.NodeID
+			if nodeID == "" {
+				nodeID = database.DefaultInternalNodeID
+			}
+			if node := nodesByID[nodeID]; node != nil {
+				if !node.Enabled {
 					return
 				}
 				gw := gatewaysByID[node.GatewayID]
@@ -677,6 +684,8 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 					gw.ApprovalStatus != database.GatewayApproved {
 					return
 				}
+			} else if client.NodeID != "" {
+				return
 			}
 			if !client.ExpiresAt.IsZero() {
 				expiry := client.ExpiresAt.Unix()
@@ -800,11 +809,30 @@ func (ws *WebServer) prunePaygLedgerLocked(now int64) {
 }
 
 // settleResellerBilling bills up to now before a state change so the
-// inactive period after it is never back-billed.
-func (ws *WebServer) settleResellerBilling(resellerID string, now int64) {
-	if resellerID != "" {
-		_, _ = ws.billResellerWallet(resellerID, now)
+// inactive period after it is never back-billed. Round 12: the
+// error is returned and callers MUST abort the toggle/edit/delete
+// on it — settling silently failing and then disabling erased the
+// unbilled period (the segment reads the post-toggle state).
+func (ws *WebServer) settleResellerBilling(resellerID string, now int64) error {
+	if resellerID == "" || ws.db == nil {
+		return nil
 	}
+	_, err := ws.billResellerWallet(resellerID, now)
+	return err
+}
+
+// settleClientBilling settles the owning reseller of one client
+// before an admin/API toggle or edit of that client (round 12).
+// A master-owned or missing client settles nothing.
+func (ws *WebServer) settleClientBilling(clientID string, now int64) error {
+	if ws.db == nil || clientID == "" {
+		return nil
+	}
+	c, err := ws.db.GetClientRaw(clientID)
+	if err != nil || c == nil {
+		return nil // the mutation itself reports not-found
+	}
+	return ws.settleResellerBilling(c.OwnerResellerID, now)
 }
 
 // settleBillingForNodeIDs bills every reseller owning a client on
@@ -816,13 +844,13 @@ func (ws *WebServer) settleResellerBilling(resellerID string, now int64) {
 // period after it accrues no per-user fee. includeOwnEngine also
 // settles owners of NodeID "" clients (the internal default
 // engine's users).
-func (ws *WebServer) settleBillingForNodeIDs(nodeIDs map[string]bool, includeOwnEngine bool, now int64) {
+func (ws *WebServer) settleBillingForNodeIDs(nodeIDs map[string]bool, includeOwnEngine bool, now int64) error {
 	if ws.db == nil || (len(nodeIDs) == 0 && !includeOwnEngine) {
-		return
+		return nil
 	}
 	clients, err := ws.db.ListClientBillingHeads()
 	if err != nil {
-		return
+		return err
 	}
 	owners := map[string]bool{}
 	for i := range clients {
@@ -834,21 +862,25 @@ func (ws *WebServer) settleBillingForNodeIDs(nodeIDs map[string]bool, includeOwn
 			owners[c.OwnerResellerID] = true
 		}
 	}
+	var first error
 	for resellerID := range owners {
-		ws.settleResellerBilling(resellerID, now)
+		if err := ws.settleResellerBilling(resellerID, now); err != nil && first == nil {
+			first = err
+		}
 	}
+	return first
 }
 
 // settleBillingForGateway settles the owners on every logical node
 // of one gateway (the internal gateway also covers own-engine
 // clients). Call before gatewayMu is taken.
-func (ws *WebServer) settleBillingForGateway(gatewayID string, now int64) {
+func (ws *WebServer) settleBillingForGateway(gatewayID string, now int64) error {
 	if ws.db == nil || gatewayID == "" {
-		return
+		return nil
 	}
 	nodes, err := ws.db.ListLogicalNodes(gatewayID)
 	if err != nil {
-		return
+		return err
 	}
 	nodeIDs := map[string]bool{}
 	for _, n := range nodes {
@@ -858,7 +890,7 @@ func (ws *WebServer) settleBillingForGateway(gatewayID string, now int64) {
 	if g, err := ws.db.GetGateway(gatewayID); err == nil && g != nil && isInternalGateway(g) {
 		includeOwn = true
 	}
-	ws.settleBillingForNodeIDs(nodeIDs, includeOwn, now)
+	return ws.settleBillingForNodeIDs(nodeIDs, includeOwn, now)
 }
 
 // creditResellerWallet credits a panel wallet; with an orderID the

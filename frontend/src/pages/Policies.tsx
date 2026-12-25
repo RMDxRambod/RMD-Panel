@@ -154,9 +154,10 @@ interface PresetView {
   desc: string
   tags: string
   blocking: boolean
+  locked: boolean
 }
 
-function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; busy: boolean; onToggle: (next: boolean) => void }) {
+function PresetCard({ p, on, busy, catalogReady, onToggle }: { p: PresetView; on: boolean; busy: boolean; catalogReady: boolean; onToggle: (next: boolean) => void }) {
   const { readOnly } = useRole()
   const { t } = useTranslation()
   return (
@@ -165,15 +166,21 @@ function PresetCard({ p, on, busy, onToggle }: { p: PresetView; on: boolean; bus
         <div style={{ minWidth: 0 }}>
           <Typography.Text strong>{p.name}</Typography.Text>
           {p.blocking && <Tag color="red" style={{ marginInlineStart: 8 }}>{t('policies.blocking')}</Tag>}
+          {p.locked && <Tag style={{ marginInlineStart: 8 }}>{t('policies.locked')}</Tag>}
           {p.tags && (
             <div>
               <Typography.Text type="secondary" style={{ fontSize: 12 }} dir="ltr">{p.tags}</Typography.Text>
             </div>
           )}
         </div>
-        <Switch checked={on} loading={busy} disabled={readOnly || busy} onChange={onToggle} aria-label={p.name} />
+        {/* A server-locked category (or one whose lock state is not
+            known yet because the catalog has not loaded) never gets
+            a live switch: the backend refuses to enable it, so an
+            enabled-looking toggle would be a false promise. */}
+        <Switch checked={on && !p.locked} loading={busy} disabled={readOnly || busy || p.locked || !catalogReady} onChange={onToggle} aria-label={p.locked ? `${p.name} (${t('policies.locked')})` : p.name} />
       </Flex>
       <Typography.Text type="secondary" style={{ fontSize: 13 }}>{p.desc}</Typography.Text>
+      {p.locked && <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{t('policies.lockedHint')}</Typography.Text>}
     </Card>
   )
 }
@@ -198,6 +205,9 @@ export default function Policies() {
       return {
         key, name: t(`policies.preset.${id}.name`), desc: t(`policies.preset.${id}.desc`), tags,
         blocking: catalog.get(key)?.blocking === true,
+        // The synced server definition decides the lock, also for
+        // presets this panel has copy for — not only for extras.
+        locked: catalog.get(key)?.locked === true,
       }
     }
     const out: { id: GroupId | 'other'; items: PresetView[] }[] = GROUPS.map((g) => ({ id: g.id, items: g.presets.map((p) => view(p.id, p.tags)) }))
@@ -206,7 +216,7 @@ export default function Policies() {
     // which are never shown at all.
     const extra = Object.keys(rules ?? {})
       .filter((k) => k.startsWith('enable_') && !KNOWN.has(k) && !NON_GAMING_KEYS.has(k) && catalog.get(k)?.locked !== true)
-      .map((k) => ({ key: k, name: catalog.get(k)?.label ?? k, desc: '', tags: '', blocking: catalog.get(k)?.blocking === true }))
+      .map((k) => ({ key: k, name: catalog.get(k)?.label ?? k, desc: '', tags: '', blocking: catalog.get(k)?.blocking === true, locked: false }))
     if (extra.length) out.push({ id: 'other', items: extra })
     return out
     // i18n.language re-translates the memoised strings on language switch.
@@ -219,15 +229,25 @@ export default function Policies() {
 
   const needle = q.trim().toLowerCase()
   const match = (p: PresetView) => !needle || `${p.name} ${p.tags} ${p.desc} ${p.key}`.toLowerCase().includes(needle)
-  const isOn = (k: string) => !NON_GAMING_KEYS.has(k) && rules[k] === true
-  const totalOn = groups.flatMap((g) => g.items).filter((p) => isOn(p.key)).length
+  // Until the server catalog is in hand the lock state is unknown;
+  // switches and profiles stay disabled rather than guess.
+  const catalogReady = Array.isArray(cat.data?.catalog)
+  const allItems = groups.flatMap((g) => g.items)
+  const lockedKeys = new Set(allItems.filter((p) => p.locked).map((p) => p.key))
+  const isOn = (k: string) => !NON_GAMING_KEYS.has(k) && !lockedKeys.has(k) && rules[k] === true
+  const totalOn = allItems.filter((p) => isOn(p.key)).length
+  const totalUnlocked = allItems.filter((p) => !p.locked).length
 
-  const setKeys = (rawKeys: string[], value: boolean, done?: () => void) => {
-    const keys = rawKeys.filter((k) => !NON_GAMING_KEYS.has(k))
-    if (!keys.length) return
+  const setKeys = (rawKeys: string[], value: boolean, done?: (applied: number, skipped: number) => void) => {
+    const keys = rawKeys.filter((k) => !NON_GAMING_KEYS.has(k) && !lockedKeys.has(k))
+    const skipped = rawKeys.length - keys.length
+    if (!catalogReady || !keys.length) {
+      done?.(0, rawKeys.length)
+      return
+    }
     setPending((s) => new Set([...s, ...keys]))
     save.mutate(Object.fromEntries(keys.map((k) => [k, value])), {
-      onSuccess: done,
+      onSuccess: () => done?.(keys.length, skipped),
       onSettled: () => setPending((s) => new Set([...s].filter((k) => !keys.includes(k)))),
     })
   }
@@ -245,14 +265,36 @@ export default function Policies() {
         <Input type="search" allowClear prefix={<SearchOutlined />} placeholder={t('policies.search')} aria-label={t('policies.search')} value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 320, width: '100%' }} />
       </Flex>
 
-      <Card size="small" title={<Space><ThunderboltOutlined />{t('policies.profiles')}</Space>} extra={<Tag>{t('policies.enabledOf', { on: totalOn, total: groups.flatMap((g) => g.items).length })}</Tag>}>
+      {!catalogReady && (
+        <Alert
+          type="warning"
+          showIcon
+          title={t('policies.catalogUnknown')}
+          action={cat.isError ? <Button size="small" onClick={() => void cat.refetch()}>{t('common.retry')}</Button> : undefined}
+        />
+      )}
+
+      <Card size="small" title={<Space><ThunderboltOutlined />{t('policies.profiles')}</Space>} extra={<Tag>{t('policies.enabledOf', { on: totalOn, total: totalUnlocked })}</Tag>}>
         <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>{t('policies.profilesHint')}</Typography.Paragraph>
         <Row gutter={[12, 12]}>
           {PROFILES.map((pr) => {
             const name = t(`policies.profile.${pr.id}.name`)
+            const allLocked = pr.keys.every((k) => lockedKeys.has(k) || NON_GAMING_KEYS.has(k))
             return (
               <Col key={pr.id} xs={12} md={6}>
-                <Button block disabled={readOnly || pr.keys.some((k) => pending.has(k))} style={{ height: 'auto', padding: '8px 12px', textAlign: 'start' }} loading={pr.keys.some((k) => pending.has(k))} onClick={() => setKeys(pr.keys, true, () => void message.success(t('policies.profileApplied', { name })))}>
+                <Button
+                  block
+                  disabled={readOnly || !catalogReady || allLocked || pr.keys.some((k) => pending.has(k))}
+                  style={{ height: 'auto', padding: '8px 12px', textAlign: 'start' }}
+                  loading={pr.keys.some((k) => pending.has(k))}
+                  onClick={() =>
+                    setKeys(pr.keys, true, (applied, skipped) => {
+                      if (!applied) void message.warning(t('policies.profileNoneApplied', { name }))
+                      else if (skipped) void message.warning(t('policies.profileAppliedSkipped', { name, skipped }))
+                      else void message.success(t('policies.profileApplied', { name }))
+                    })
+                  }
+                >
                   <div style={{ fontWeight: 600 }}>{name}</div>
                   <div style={{ fontSize: 12, opacity: 0.65, whiteSpace: 'normal' }}>{t(`policies.profile.${pr.id}.desc`)}</div>
                 </Button>
@@ -274,14 +316,14 @@ export default function Policies() {
         items={[
           ...visible.map((g) => ({
             key: g.id,
-            label: `${t(`policies.group.${g.id}.title`)} (${g.shown.filter((p) => isOn(p.key)).length}/${needle ? g.shown.length : g.items.length})`,
+            label: `${t(`policies.group.${g.id}.title`)} (${g.shown.filter((p) => isOn(p.key)).length}/${(needle ? g.shown : g.items).filter((p) => !p.locked).length})`,
             children: (
               <>
                 <Typography.Paragraph type="secondary">{t(`policies.group.${g.id}.desc`)}</Typography.Paragraph>
                 <Row gutter={[12, 12]}>
                   {g.shown.map((p) => (
                     <Col key={p.key} xs={24} md={12} xl={8} xxl={6}>
-                      <PresetCard p={p} on={isOn(p.key)} busy={pending.has(p.key)} onToggle={(n) => toggle(p.key, n)} />
+                      <PresetCard p={p} on={isOn(p.key)} busy={pending.has(p.key)} catalogReady={catalogReady} onToggle={(n) => toggle(p.key, n)} />
                     </Col>
                   ))}
                 </Row>

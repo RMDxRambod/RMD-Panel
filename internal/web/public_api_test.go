@@ -148,7 +148,11 @@ func TestPublicAPIResourcesAndIdempotentMoney(t *testing.T) {
 	}
 	w = pubReq(t, h, "GET", "/api/v2/resellers/"+resellerID+"/wallet", "", pubMasterKey, nil)
 	wallet, _ := pubData(t, w)["wallet"].(map[string]any)
-	if wallet["balance_toman"] != "500,000" && wallet["balance_micro"] != float64(500000*paygMicro) {
+	// One charge only: the balance is 500,000 minus at most a few
+	// seconds of prorated fixed PAYG accrued since creation (the
+	// wallet read settles billing; under load that crosses a
+	// second boundary). A double charge would read ~1,000,000.
+	if micro, _ := wallet["balance_micro"].(float64); micro > float64(500000*paygMicro) || micro < float64(499990*paygMicro) {
 		t.Fatalf("balance after one charge = %v", wallet)
 	}
 	// Partial PATCH does not wipe other fields.

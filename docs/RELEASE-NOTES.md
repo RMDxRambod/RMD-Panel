@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.54
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.54
+
+- **دور دوازدهم ممیزی — نصب و نود**: گارد operation نصب دستی بعد از شکست زودهنگام دیگر ۳۵ دقیقه نمی‌ماند؛ مسیر فاصله‌دار data_dir در systemd با escape درست معتبر شد و watcher آپدیت نود نمی‌میرد؛ بازنویسی meta در هر heartbeat انقضای ۷روزه staged update را بی‌اثر نمی‌کند و helper روت بی‌جهت بیدار نمی‌شود؛ جایگزینی placeholder تک‌عبوره شد؛ کاما/آکولاد در data_dir بی‌صدا بریده نمی‌شود؛ حذف اتصال tenants/acme را جا نمی‌گذارد؛ مارکر rollback مالکیت درست می‌گیرد؛ تمدید ACME بعد از Stop نمی‌نویسد و join می‌شود؛ سیل UDP ناشناس پیش از route سقف سراسری دارد؛ append اسنپ‌شات pre-restore اتمیک و commit-first شد؛ سقف حجم بکاپ پیش از کپی‌های RAM اعمال می‌شود؛ شکست saveState گارد rollback زنده را آزاد نمی‌کند؛ claim یتیم helper resume می‌شود؛ شکست storeAppliedConfig نود degraded و retryدار شد.
+- **پول و امنیت**: NOWPayments وضعیت sending/partially_paid بدون مبلغ را قبول نمی‌کند؛ Rialit و زرین‌پال فقط از ref ذخیره‌شده verify می‌کنند؛ heartbeat نود کاربر حذف/غیرفعال را زنده نمی‌کند؛ PAYG با نود پیش‌فرض غیرفعال هزینه نمی‌سازد؛ isGlobalIP بازه‌های CGNAT و رزروشده را رد می‌کند؛ شناسه tx هر درگاه پیشوند و یکتایی per-method گرفت؛ settle پیش از toggle/edit/renew انجام می‌شود و خطایش عملیات را متوقف می‌کند؛ حذف کلاینت و پایان PAYG اتمیک شد؛ race broadcast و unregister اصلاح شد؛ شنونده HTTPS جایگزین و ACME سقف اتصال گرفت؛ rate-limit عمومی در برابر collision مقاوم شد.
+- **خریدار و هاست**: موفقیت دروغین رد/تأیید سفارش پنل وب اصلاح شد؛ دسته قفل‌شده تعریف همگام سوییچ زنده ندارد؛ overflow پورتال IPv6 و نام طولانی اصلاح شد؛ تب مرده و فوکوس قوانین مینی‌اپ هر دو پنل اصلاح شد؛ لندینگ نماینده رکورد تکراری/مستر/نامعتبر را فیلتر می‌کند؛ بازیابی ژورنال آپدیت هاست زیر قفل آپدیت رفت؛ نشت برند پیش‌نمایش نماینده بسته شد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.54: twelfth audit round. Early-failure operation guard release, systemd space escaping for data_dir, heartbeat meta rewrite no longer defeats staged-update expiry or wakes the root helper, single-pass placeholder substitution, JSON-aware data_dir splitting, connection removal cleans tenants/acme, rollback marker ownership, ACME renewal join on stop, global pre-route UDP flood cap, atomic commit-first pre-restore snapshot append, backup size cap before RAM copies, saveState failure keeps live rollback guard, orphan helper claim resume, degraded retrying node config store, NOWPayments/Rialit/Zarinpal strict verification from stored refs, heartbeat cannot resurrect deleted/disabled clients, no PAYG on disabled default node, CGNAT/reserved IP rejection, per-method tx uniqueness, settle-before-mutate, atomic client deletion with PAYG close, broadcast/unregister races, capped fallback HTTPS/ACME listeners, collision-resistant rate limiter, honest order approve/reject, locked synced category switch removed, portal overflow, mini-app rules focus on both panels, reseller landing filtering, host update journal recovery under lock, reseller preview brand leak. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.53
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

@@ -1910,11 +1910,11 @@ a{color:var(--accent,#00e5ff)}a.btn-link{display:block;text-align:center;text-de
 <header><div class="logo" id="logo">__LOGO__</div><div><h1 id="brand">DNS گیمینگ</h1>
 <div class="sub">مینی‌اپ فروش اشتراک</div></div>
 <div class="pill" id="srvPill" style="display:none"><span class="dot" id="srvDot"></span><span id="srvText"></span></div></header>
-<main id="view"><div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div></main>
+<main id="view" tabindex="-1"><div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div></main>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="sheet" id="sheet"><div class="box" id="sheetBox" role="dialog" aria-modal="true" aria-label="پنجره"></div></div>
-<nav><div class="inner" id="nav"></div></nav>
+<nav id="mainNav" style="display:none"><div class="inner" id="nav"></div></nav>
 <script>
 "use strict";
 const SCOPE=__SCOPE__;
@@ -2033,6 +2033,15 @@ async function exchangeAuth(){
  store.set("rmd_mini_csrf_"+SCOPE,csrf);}
 async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE));render();}
 function nav(){
+ /* No navigation before the rules are accepted: tabs that
+    render the rules screen again are dead controls, and a
+    tab picked there must not decide where acceptance lands.
+    The bar also starts hidden in the markup, so it never
+    shows during loading either. */
+ if(!data||!data.rules_accepted){
+  $("nav").innerHTML="";$("mainNav").style.display="none";
+  return;}
+ $("mainNav").style.display="";
  /* Short visible labels so six items fit a narrow phone
     without truncation; the full name stays in aria-label. */
  const items=[["home","🏠 خانه","خانه"],["buy","🛒 خرید","خرید"],
@@ -2057,9 +2066,11 @@ function restoreDraft(){document.querySelectorAll(
   if(el.id&&el.id in formDraft&&el.type!=="file"&&
      el.type!=="password")
    el.value=formDraft[el.id];});}
-window.go=t=>{saveDraft();tab=t;if(t==="subs")subView="hub";
+window.go=t=>{if(!data||!data.rules_accepted)return;
+ saveDraft();tab=t;if(t==="subs")subView="hub";
  render();window.scrollTo(0,0);};
-window.subGo=v=>{saveDraft();subView=v;render();
+window.subGo=v=>{if(!data||!data.rules_accepted)return;
+ saveDraft();subView=v;render();
  window.scrollTo(0,0);};
 async function copyText(t){
  t=String(t==null?"":t);
@@ -2125,11 +2136,18 @@ function render(){
  nav();
  if(!data.rules_accepted){$("view").innerHTML=
   '<div class="card"><h2>📜 قوانین خرید</h2><pre>'+esc(data.rules)+
-  '</pre><br><button class="block" onclick="acceptRules()">قوانین را قبول دارم</button></div>';
+  '</pre><br><button class="block" id="acceptRulesBtn" onclick="acceptRules()">قوانین را قبول دارم</button></div>';
   restoreFocus(savedFocus);return;}
  ({home:vHome,buy:vBuy,subs:vSubs,wallet:vWallet,panel:vPanel,more:vMore}[tab]||vHome)();
  restoreDraft();restoreFocus(savedFocus);}
-window.acceptRules=async()=>{try{await api("rules/accept?scope="+encodeURIComponent(SCOPE),{});await load();}
+window.acceptRules=async()=>{try{await api("rules/accept?scope="+encodeURIComponent(SCOPE),{});
+ /* Land on home deterministically, and move focus with the
+    screen change: the accept button is gone after load(),
+    so without this focus falls to <body> and keyboard /
+    screen-reader users lose their place. */
+ tab="home";subView="hub";await load();window.scrollTo(0,0);
+ const el=document.querySelector('[data-nav="home"]')||$("view");
+ if(el)el.focus({preventScroll:true});}
 catch(e){toast(e.message,1);}};
 function offerCard(o,renew){
  return '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(o.title)+

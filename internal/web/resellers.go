@@ -511,15 +511,21 @@ func (ws *WebServer) deleteResellerCascade(reseller *database.Reseller, now int6
 			first = err
 		}
 	}
+	// Round 12: clients + ended segments in ONE transaction,
+	// first; a failure aborts the cascade before anything else
+	// is deleted, so it stays retryable and no debt is erased
+	// by a crash between the two writes.
+	var clientIDs []string
 	for _, c := range clients {
 		if c.OwnerResellerID == reseller.ID || ownedNodeIDs[c.NodeID] {
-			// Round 11: end, never delete, the billing segment — the
-			// unbilled period up to now is still owed and the ended
-			// segment is what the next bill charges (prune drops it
-			// only once fully billed and old).
-			note(ws.endResellerUserBillingErr(c.ID, now))
-			note(ws.db.DeleteClient(c.ID))
+			clientIDs = append(clientIDs, c.ID)
 		}
+	}
+	if err := ws.db.DeleteClientsAndEndBilling(clientIDs, now, false); err != nil {
+		if ws.clients != nil {
+			ws.clients.Reload()
+		}
+		return err
 	}
 	for _, og := range owned {
 		for _, n := range og.nodes {
@@ -583,7 +589,9 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		(has("traffic_cap_gb") && !validTrafficGB(in.TrafficCapGB)) {
 		return fmt.Errorf("سقف نماینده نامعتبر است")
 	}
-	ws.settleResellerBilling(reseller.ID, now)
+	if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
+		return internalOpErr(err)
+	}
 	if in.Username != "" && in.Username != reseller.Username {
 		if !resellerUsernameRe.MatchString(in.Username) {
 			return fmt.Errorf("نام کاربری نماینده نامعتبر است")
@@ -1093,7 +1101,10 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				httpx.WriteJSONError(w, http.StatusBadRequest, "enabled is required")
 				return
 			}
-			ws.settleResellerBilling(reseller.ID, now)
+			if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
 			client.Enabled = *in.Enabled
 			client.ServiceSuspended = false
 			client.StoredEnabled = *in.Enabled
@@ -1112,7 +1123,10 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			if in.ExtendDays <= 0 {
 				in.ExtendDays = 30
 			}
-			ws.settleResellerBilling(reseller.ID, now)
+			if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
 			base := now
 			if !client.ExpiresAt.IsZero() && client.ExpiresAt.Unix() > base {
 				base = client.ExpiresAt.Unix()
@@ -1228,7 +1242,10 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		ws.settleResellerBilling(reseller.ID, now)
+		if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
 		if present("name") && in.Name != "" {
 			client.Name = in.Name
 		}
@@ -1285,9 +1302,8 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				first = err
 			}
 		}
-		// Round 11: keep the ended segment (see deleteResellerCascade).
-		note(ws.endResellerUserBillingErr(client.ID, now))
-		deleteErr := ws.db.DeleteClient(client.ID)
+		// Round 12: delete + ended segment in ONE transaction.
+		deleteErr := ws.db.DeleteClientsAndEndBilling([]string{client.ID}, now, true)
 		note(deleteErr)
 		if deleteErr == nil {
 			note(ws.bumpGatewayForNodeErr(client.NodeID, now))

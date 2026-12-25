@@ -126,8 +126,20 @@ enable_or_warn() {
 cleanup() {
     local rc=$?
     trap - EXIT INT TERM ERR
-    if [ "${rc}" -ne 0 ]; then
+    if [ "${rc}" -ne 0 ] && declare -F run_txn_rollback >/dev/null; then
         run_txn_rollback
+    fi
+    # The operation guard is acquired BEFORE the early validation
+    # (OS/arch/dependencies/domain/download), long before arm_txn:
+    # an early failure used to leave it behind for the whole
+    # 35-minute operation window, blocking every in-panel update
+    # even though nothing was changed. The operation is over on
+    # every exit path, so lift exactly the guard record this run
+    # snapshotted (compare-delete: a newer operation's guard has
+    # different bytes and survives). No-op when disarm/rollback
+    # already lifted it or this run never acquired one.
+    if declare -F clear_operation_guard_if_unchanged >/dev/null; then
+        clear_operation_guard_if_unchanged
     fi
     if [ -n "${TMP_BIN}" ] && [ -f "${TMP_BIN}" ]; then
         rm -f "${TMP_BIN}"
@@ -1175,8 +1187,13 @@ rollback_previous_panel() {
                 rm -f "${pair2#*:}"
             fi
         done
+        # config AND the default-node marker belong to the
+        # service user (round 12): safe_copy wrote the marker
+        # root:root 0600, so the daemon could not read/delete
+        # its one-shot desired-state marker after a rollback.
         chown "${SERVICE_USER}:${SERVICE_USER}" \
-            "${INSTALL_DIR}/config.json" 2>/dev/null || true
+            "${INSTALL_DIR}/config.json" \
+            "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
         if [ -f "${keep_dir}/rmd-panel.service" ]; then
             cp -f "${keep_dir}/rmd-panel.service" "${UNIT_FILE}.new" \
                 && chmod 0644 "${UNIT_FILE}.new" \
@@ -1225,7 +1242,8 @@ rollback_previous_panel() {
             fi
         done
         chown "${SERVICE_USER}:${SERVICE_USER}" \
-            "${INSTALL_DIR}/config.json" 2>/dev/null || true
+            "${INSTALL_DIR}/config.json" \
+            "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
     fi
     if [ -f "${PREV_UNIT_FILE}" ] && [ ! -L "${PREV_UNIT_FILE}" ]; then
         cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}.new" \
@@ -1266,12 +1284,56 @@ INSTALL_DIR=/opt/rmd-panel
 ENV_DIR=/etc/rmd-panel
 REQUEST="${INSTALL_DIR}/.update-request.json"
 PROCESSING="${ENV_DIR}/.update-request.processing"
+QUEUED="${ENV_DIR}/.update-request.queued"
 OPERATION="${INSTALL_DIR}/.update-operation.json"
 mkdir -p /run/lock 2>/dev/null || true
 # Shared per-install lock with installer/CLI/restore.
 exec 9>/run/lock/rmd-panel-install.lock
 flock -w 900 9 || exit 1
-[ -f "${REQUEST}" ] && [ ! -L "${REQUEST}" ] || exit 0
+# Resume an orphaned claim (round 12): this helper holds the
+# install lock, so a .processing file here can only belong to a
+# helper that was killed after claiming (SIGKILL, power cut,
+# systemd stop) -- no live helper owns it. It used to be
+# abandoned forever: the watcher only sees REQUEST, so the
+# claimed update/rollback silently never ran and the operation
+# guard blocked retries for its whole window. Put the claimed
+# request back and run it now (the path unit also watches
+# PROCESSING, and the service runs at boot, so a killed helper
+# is re-triggered without a new request). A newer REQUEST that
+# arrived meanwhile queues behind it in the root-only dir and
+# is restored when this run ends; a queued request older than
+# a fresh REQUEST runs first (swap).
+restore_queued() {
+    if [ -f "${QUEUED}" ] && [ ! -L "${QUEUED}" ] && [ ! -e "${REQUEST}" ]; then
+        mv -f "${QUEUED}" "${REQUEST}" 2>/dev/null || true
+    fi
+}
+if [ -f "${PROCESSING}" ] && [ ! -L "${PROCESSING}" ]; then
+    if [ -f "${REQUEST}" ] && [ ! -L "${REQUEST}" ] && [ ! -e "${QUEUED}" ]; then
+        mv -f "${REQUEST}" "${QUEUED}" 2>/dev/null || true
+    fi
+    if [ ! -e "${REQUEST}" ]; then
+        echo "rmd-panel update helper: resuming claimed request left by an interrupted helper" >&2
+        mv -f "${PROCESSING}" "${REQUEST}" || exit 1
+    fi
+elif [ -f "${QUEUED}" ] && [ ! -L "${QUEUED}" ]; then
+    if [ -f "${REQUEST}" ] && [ ! -L "${REQUEST}" ]; then
+        mv -f "${REQUEST}" "${QUEUED}.swap" 2>/dev/null \
+            && mv -f "${QUEUED}" "${REQUEST}" 2>/dev/null \
+            && mv -f "${QUEUED}.swap" "${QUEUED}" 2>/dev/null || true
+    elif [ ! -e "${REQUEST}" ]; then
+        mv -f "${QUEUED}" "${REQUEST}" || exit 1
+    fi
+fi
+# A symlinked/non-regular claim or request can never be run,
+# and the path unit would re-trigger this helper forever on
+# its mere existence: drop the link itself (never its target).
+[ -L "${PROCESSING}" ] && rm -f "${PROCESSING}"
+[ -L "${REQUEST}" ] && rm -f "${REQUEST}"
+if [ ! -f "${REQUEST}" ]; then
+    restore_queued
+    exit 0
+fi
 # Claim atomically into the root-only dir: after this the
 # unprivileged daemon cannot change what will be executed.
 mv -f "${REQUEST}" "${PROCESSING}" || exit 0
@@ -1302,6 +1364,7 @@ fail() {
     # Operation ended (failed): lift exactly this
     # operation's guard so a retry is not blocked.
     clear_operation
+    restore_queued
     exit 1
 }
 fsync_path() {
@@ -1529,6 +1592,7 @@ update)
     if RMD_PANEL_LOCK_HELD=1 bash "${work}/install-rmd-panel.sh"; then
         rm -f "${PROCESSING}"
         clear_operation
+        restore_queued
         exit 0
     fi
     fail "installer for ${tag} failed (see journal); previous version handling is the installer's"
@@ -1733,6 +1797,7 @@ rollback)
         rm -rf "${keep_dir}"
         rm -f "${PROCESSING}"
         clear_operation
+        restore_queued
         exit 0
     fi
     rescue_keep "rollback did not become healthy"
@@ -1750,6 +1815,8 @@ HELPER
 Description=RMD PANEL in-panel update/rollback (root helper)
 After=network.target network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
@@ -1769,6 +1836,7 @@ Description=RMD PANEL update request watcher
 [Path]
 PathExists=${UPDATE_REQUEST_FILE}
 PathChanged=${UPDATE_REQUEST_FILE}
+PathExists=${ENV_DIR}/.update-request.processing
 Unit=rmd-panel-update.service
 
 [Install]

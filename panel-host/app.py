@@ -4392,7 +4392,9 @@ class PanelApp:
             # Boot recovery: confirm a pending-health update
             # now that this (new) version imported+migrated, or
             # roll back a sync that died mid-flight / a pending
-            # update whose restart never proved health.
+            # update whose restart never proved health. Under
+            # _update_lock: if another worker is still syncing,
+            # recovery defers instead of interfering.
             try:
                 _recover_update_journal(
                     self, os.path.dirname(
@@ -16111,7 +16113,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.53"
+PANEL_VERSION = "1.0.54"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -16439,18 +16441,60 @@ def _rollback_from_journal(app, conn, journal, install_dir,
 
 
 def _rollback_failed_update_boot(app, conn):
-    journal, _corrupt = _read_update_journal(app)
-    if not journal:
+    # Same _update_lock as apply/rollback: a worker whose
+    # migrate failed because another worker is mid-sync must
+    # not roll the tree back under that live sync. Busy means
+    # the updater owns the journal; recovery defers to the
+    # next boot/periodic run after it finishes (or dies and
+    # the OS releases its flock).
+    if not os.path.exists(_update_journal_path(app)):
         return
-    install_dir = os.path.dirname(os.path.abspath(__file__))
-    if not _journal_matches_install(journal, install_dir):
-        return
-    _rollback_from_journal(app, conn, journal, install_dir)
+    try:
+        with _update_lock(app):
+            journal, _corrupt = _read_update_journal(app)
+            if not journal:
+                return
+            install_dir = os.path.dirname(
+                os.path.abspath(__file__))
+            if not _journal_matches_install(journal,
+                                            install_dir):
+                return
+            _rollback_from_journal(app, conn, journal,
+                                   install_dir)
+    except _UpdateBusy:
+        logger.info("update in progress; failed-boot rollback "
+                    "deferred")
 
 
 def _recover_update_journal(app, install_dir, conn=None,
                             startup=False):
-    """Boot/apply-time journal recovery.
+    """Journal recovery under _update_lock (boot/periodic).
+
+    The lock is the live-update detector: while another
+    worker holds it, its sync owns the journal and the code
+    tree, so recovery must not roll back, confirm health,
+    clear or rename the journal under it -- it defers to the
+    next boot/periodic run. Callers that already hold the
+    lock (apply/rollback) use _recover_update_journal_locked.
+    Returns a deferral message while an update is live."""
+    if not os.path.exists(_update_journal_path(app)):
+        return ""
+    try:
+        with _update_lock(app):
+            return _recover_update_journal_locked(
+                app, install_dir, conn=conn, startup=startup)
+    except _UpdateBusy:
+        logger.info("update in progress; journal recovery "
+                    "deferred")
+        return ("آپدیت یا برگشت دیگری همین حالا در حال انجام "
+                "است؛ بازیابی journal به بعد از پایان آن موکول "
+                "شد.")
+
+
+def _recover_update_journal_locked(app, install_dir, conn=None,
+                                   startup=False):
+    """Boot/apply-time journal recovery. Caller holds
+    _update_lock (or is the locked apply/rollback path).
 
     - corrupt journal: preserved as .corrupt-<ts>, explicit
       error (never silently ignored/deleted).
@@ -16533,13 +16577,14 @@ def _recover_update_journal(app, install_dir, conn=None,
 
 
 def _check_pending_update_health(app, conn):
-    """Periodic deadline enforcement for pending_health."""
-    journal, corrupt = _read_update_journal(app)
-    if corrupt or not journal:
-        return ""
+    """Periodic deadline enforcement for pending_health.
+
+    No journal pre-read here: _read_update_journal renames a
+    corrupt journal, and that (like rollback/confirmation)
+    must happen under _update_lock, never while another
+    worker's sync is live. The wrapper defers while busy and
+    the next periodic run enforces the deadline."""
     install_dir = os.path.dirname(os.path.abspath(__file__))
-    if not _journal_matches_install(journal, install_dir):
-        return ""
     return _recover_update_journal(
         app, install_dir, conn=conn, startup=True)
 
@@ -17119,7 +17164,9 @@ def _apply_panel_update_locked(app, conn, opener=None,
     import tempfile
     install_dir0 = install_dir or os.path.dirname(
         os.path.abspath(__file__))
-    recover_error = _recover_update_journal(
+    # Already under _update_lock: recovery must run here, not
+    # busy-defer past a pending journal into a second update.
+    recover_error = _recover_update_journal_locked(
         app, install_dir0, conn=conn)
     if recover_error:
         return False, recover_error
@@ -17289,7 +17336,9 @@ def rollback_panel_update(app, conn, install_dir=None):
 def _rollback_panel_update_locked(app, conn, install_dir=None):
     install_dir0 = install_dir or os.path.dirname(
         os.path.abspath(__file__))
-    recover_error = _recover_update_journal(
+    # Already under _update_lock: recovery must run here, not
+    # busy-defer past a pending journal into a second update.
+    recover_error = _recover_update_journal_locked(
         app, install_dir0, conn=conn)
     if recover_error:
         return False, recover_error
@@ -20731,16 +20780,25 @@ def current_reseller(app, req, conn):
     return row
 
 
+def reseller_brand_name(reseller):
+    """A reseller's displayed brand, neutral by construction:
+    their own brand_name, else their name/username -- never
+    the master brand. The subscription page, its theme
+    preview and the reseller panel all read this one chain,
+    so a preview cannot promise a brand the real page does
+    not show (or leak the master brand to a brandless
+    reseller)."""
+    return (reseller["brand_name"] or reseller["name"]
+            or reseller["username"])
+
+
 def reseller_page(req, reseller, title, body, csrf=""):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     direction = "rtl" if lang == "fa" else "ltr"
     neon = normalize_neon_color(reseller["neon_color"]) or \
         normalize_neon_color(getattr(req, "neon", "")) or DEFAULT_NEON
-    # The reseller's own brand; with none set, their name/username
-    # -- never the master brand leaking into a reseller panel.
-    brand = (reseller["brand_name"] or reseller["name"]
-             or reseller["username"])
+    brand = reseller_brand_name(reseller)
     try:
         reseller_logo = reseller["sub_logo_data"] or ""
     except (KeyError, IndexError, TypeError):
@@ -22637,7 +22695,7 @@ def handle_reseller_settings(app, req, conn, reseller):
                else "", "Light" if en else "روشن",
                esc(reseller["sub_logo_data"]),
                "" if reseller["sub_logo_data"] else "display:none",
-               esc(reseller["brand_name"] or "RMD PANEL"),
+               esc(reseller_brand_name(reseller)),
                esc(reseller["sub_slogan"]),
                "Live preview" if en else "پیش‌نمایش زنده",
                "Theme gallery & template import" if en else
@@ -24193,8 +24251,7 @@ def subscription_values(conn, user, reseller, req):
         # brand: no master name, logo or slogan as fallback.
         # No master portal title here either: it is the master
         # brand leaking onto a reseller's subscription page.
-        brand_name = reseller["brand_name"] or reseller["name"] \
-            or reseller["username"]
+        brand_name = reseller_brand_name(reseller)
         logo = reseller["sub_logo_data"] or ""
         slogan = reseller["sub_slogan"] or ""
     else:

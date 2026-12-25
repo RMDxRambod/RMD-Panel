@@ -634,12 +634,16 @@ func markSalesBotStateSaved(st *salesBotState, key string) {
 	st.savedHash = salesBotStateHash(st)
 }
 
-// markSalesBotStateLoaded records the dirty baseline at load:
-// clean only when the stored record already equals the loaded
-// struct canonically. A legacy record carrying dropped fields
-// (customer/phone/payment_mode) or pre-migration profiles
-// differs, so the next saveState persists the migration instead
-// of the dirty check skipping it forever.
+// markSalesBotStateLoaded records the dirty baseline at load as
+// the hash of the RAW stored bytes (round 12). The old version
+// re-read the blob and ran it through generic unmarshal/marshal
+// round-trips (plus two struct marshals) on every load, several
+// times per bot update. Our own saves store exactly
+// json.Marshal(state), so an unchanged state hashes equal to the
+// raw bytes; a legacy record (dropped fields, pre-migration
+// profiles, foreign key order) hashes different, so the next
+// saveState persists the migration instead of the dirty check
+// skipping it forever — at the cost of at most one rewrite.
 func (ws *WebServer) markSalesBotStateLoaded(st *salesBotState, key string) {
 	if st == nil {
 		return
@@ -653,29 +657,33 @@ func (ws *WebServer) markSalesBotStateLoaded(st *salesBotState, key string) {
 	if err != nil || !ok || len(raw) == 0 {
 		return // absent: first save creates the record
 	}
-	var generic any
-	if err := json.Unmarshal(raw, &generic); err != nil {
-		return
+	sum := sha256.Sum256(raw)
+	st.savedHash = hex.EncodeToString(sum[:])
+}
+
+// readSalesBotState loads the state blob ONCE (round 12): the raw
+// bytes are unmarshalled into st and hashed for the dirty
+// baseline in the same pass, instead of GetSetting decrypting the
+// blob and markSalesBotStateLoaded decrypting it again.
+func (ws *WebServer) readSalesBotState(key string, st *salesBotState) error {
+	st.savedKey = key
+	st.savedHash = ""
+	if ws.db == nil {
+		return nil
 	}
-	canonicalRaw, err := json.Marshal(generic)
+	raw, ok, err := ws.db.GetSettingRaw(key)
 	if err != nil {
-		return
+		return err
 	}
-	structRaw, err := json.Marshal(st)
-	if err != nil {
-		return
+	if !ok || len(raw) == 0 {
+		return nil
 	}
-	var structGeneric any
-	if err := json.Unmarshal(structRaw, &structGeneric); err != nil {
-		return
+	if err := json.Unmarshal(raw, st); err != nil {
+		return err
 	}
-	canonicalStruct, err := json.Marshal(structGeneric)
-	if err != nil {
-		return
-	}
-	if string(canonicalRaw) == string(canonicalStruct) {
-		st.savedHash = salesBotStateHash(st)
-	}
+	sum := sha256.Sum256(raw)
+	st.savedHash = hex.EncodeToString(sum[:])
+	return nil
 }
 
 // salesBotStateDirty reports whether st differs from its
@@ -856,7 +864,7 @@ func (ws *WebServer) loadSalesBotState() *salesBotState {
 func (ws *WebServer) loadSalesBotStateErr() (*salesBotState, error) {
 	st := &salesBotState{}
 	if ws.db != nil {
-		if err := ws.db.GetSetting(salesBotStateKey(ws.salesScope), st); err != nil {
+		if err := ws.readSalesBotState(salesBotStateKey(ws.salesScope), st); err != nil {
 			st.loadErr = err
 			st.Users = map[string]*salesBotUser{}
 			st.Orders = map[string]*salesBotOrder{}
@@ -930,7 +938,6 @@ func (ws *WebServer) loadSalesBotStateErr() (*salesBotState, error) {
 			sub.Profile = sbGamingProfile(sub.Profile)
 		}
 	}
-	ws.markSalesBotStateLoaded(st, salesBotStateKey(ws.salesScope))
 	return st, nil
 }
 
@@ -3755,6 +3762,13 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		} else if !already && currentExpiry > 0 {
 			days := order.Days
 			req.DaysToAdd = &days
+		}
+		// Round 12: settle PAYG before the expiry moves, or the
+		// expired/disabled gap before this renewal gets back-billed
+		// under the new expiry. A failed settle blocks the renewal
+		// (provisioning is retry-safe).
+		if err := rt.ws.settleClientBilling(order.PanelClientID, rt.now); err != nil {
+			return nil, err
 		}
 		client, err := rt.ws.clients.UpdateClient(order.PanelClientID, req)
 		if err != nil {

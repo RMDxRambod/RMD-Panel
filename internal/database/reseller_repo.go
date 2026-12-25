@@ -401,18 +401,34 @@ func (db *DB) ListAllResellerUserBilling() ([]ResellerUserBilling, error) {
 // A missing or already-ended segment is a clean no-op. The prune
 // pass drops ended segments once fully billed and old.
 func (db *DB) EndResellerUserBilling(userID string, now int64) error {
-	b, err := db.GetResellerUserBilling(userID)
-	if err != nil {
-		if errors.Is(err, ErrResellerNotFound) {
-			return nil
-		}
-		return err
-	}
-	if b == nil || b.EndedAt != 0 {
+	// Round 12: read-modify-write inside ONE transaction. The old
+	// get-then-save pair could resurrect a segment a concurrent
+	// delete cascade had just ended (or lose the end entirely).
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		return db.endResellerUserBillingTx(tx, userID, now)
+	})
+}
+
+// endResellerUserBillingTx ends the open segment inside tx; a
+// missing or already-ended segment is a clean no-op.
+func (db *DB) endResellerUserBillingTx(tx *bolt.Tx, userID string, now int64) error {
+	b := tx.Bucket(bucketResellerUserBill)
+	if b == nil {
 		return nil
 	}
-	b.EndedAt = now
-	return db.SaveResellerUserBilling(*b)
+	data := b.Get([]byte(userID))
+	if data == nil {
+		return nil
+	}
+	var seg ResellerUserBilling
+	if err := db.decodeSetting(data, &seg); err != nil {
+		return err
+	}
+	if seg.EndedAt != 0 {
+		return nil
+	}
+	seg.EndedAt = now
+	return db.putSealedTx(tx, bucketResellerUserBill, userID, seg)
 }
 
 func (db *DB) DeleteResellerUserBilling(userID string) error {
@@ -521,6 +537,55 @@ func (db *DB) ListLogicalNodes(gatewayID string) ([]LogicalNode, error) {
 }
 
 func (db *DB) DeleteLogicalNode(id string) error { return db.deleteSealed(bucketNodes, id) }
+
+// MutateLogicalNode applies fn to the STORED node row inside one
+// write transaction (round 12) and reports whether the row still
+// exists. fn returns true when it changed the row. A heartbeat or
+// an edit form holding a stale whole-row copy used to save it back
+// over a concurrent delete/disable, resurrecting the node; here
+// only the fields fn touches move, on the freshest row, and a
+// deleted node stays deleted (found=false, nothing written).
+func (db *DB) MutateLogicalNode(id string, fn func(*LogicalNode) bool) (bool, error) {
+	found := false
+	err := db.bolt.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketNodes)
+		if b == nil {
+			return nil
+		}
+		data := b.Get([]byte(id))
+		if data == nil {
+			return nil
+		}
+		var n LogicalNode
+		if err := db.decodeSetting(data, &n); err != nil {
+			return err
+		}
+		found = true
+		if !fn(&n) {
+			return nil
+		}
+		if n.ID != id || n.GatewayID == "" || n.TenantID == "" {
+			return fmt.Errorf("logical node id, gateway id and tenant id are required")
+		}
+		if err := b.ForEach(func(k, v []byte) error {
+			if string(k) == id {
+				return nil
+			}
+			var other LogicalNode
+			if err := db.decodeSetting(v, &other); err != nil {
+				return fmt.Errorf("existing logical node %q unreadable: %w", k, err)
+			}
+			if other.TenantID == n.TenantID {
+				return ErrDuplicateTenant
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return db.putSealedTx(tx, bucketNodes, id, n)
+	})
+	return found, err
+}
 
 func (db *DB) SaveJoinCode(c GatewayJoinCode) error {
 	if c.ID == "" || c.GatewayID == "" || c.CodeHash == "" {

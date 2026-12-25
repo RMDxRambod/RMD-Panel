@@ -637,24 +637,37 @@ func nowpaymentsVerify(cfg *salesGatewayConfig, amount int64, order *salesBotOrd
 		[]byte(pyCanonicalJSON(body)), headers.Get("x-nowpayments-sig")) {
 		return false, ""
 	}
+	// Host parity (round 12): "sending" is not settled, and every
+	// accepted status must carry actually_paid covering a positive
+	// pay_amount plus a price_amount that covers the order at the
+	// configured rate. The old optional-if-present checks settled
+	// a signed-but-thin IPN with no amounts at all.
+	if order.GatewayRef == "" {
+		return false, ""
+	}
 	switch gwParamStr(params, "payment_status") {
-	case "finished", "confirmed", "sending":
-	case "partially_paid":
-		actually, _ := gwNum(params["actually_paid"])
-		expected, _ := gwNum(params["pay_amount"])
-		if actually < expected-0.000001 {
-			return false, ""
-		}
+	case "finished", "confirmed", "partially_paid":
 	default:
 		return false, ""
 	}
-	rate, _ := cfgNum(cfg, "toman_per_usd")
-	if priceUSD, ok := gwNum(params["price_amount"]); ok && rate != 0 &&
+	actually, actuallyOK := gwNum(params["actually_paid"])
+	expected, expectedOK := gwNum(params["pay_amount"])
+	if !actuallyOK || !expectedOK || expected <= 0 ||
+		actually < expected-0.000001 {
+		return false, ""
+	}
+	rate, rateOK := cfgNum(cfg, "toman_per_usd")
+	priceUSD, priceOK := gwNum(params["price_amount"])
+	if !rateOK || rate == 0 || !priceOK ||
 		priceUSD*rate < float64(amount)*0.98 {
 		return false, ""
 	}
+	if v, present := gwParam(params, "price_currency"); present &&
+		!strings.EqualFold(pyStr(v), "usd") {
+		return false, ""
+	}
 	if tx := gwParamStr(params, "payment_id"); tx != "" {
-		return true, tx
+		return true, "nowpayments:" + tx
 	}
 	return true, "nowpayments:" + gwParamStr(params, "invoice_id")
 }
@@ -1044,10 +1057,10 @@ func rialitVerify(ctx context.Context, cfg *salesGatewayConfig,
 		return false, ""
 	}
 	data, _ := params["data"].(map[string]any)
+	// Host parity (round 12): the token comes only from the stored
+	// gateway ref — a callback-supplied id proves nothing and must
+	// never choose which payment gets inquired/settled.
 	token := order.GatewayRef
-	if token == "" && data != nil {
-		token = gwParamStr(data, "id")
-	}
 	if token == "" {
 		return false, ""
 	}
@@ -1067,17 +1080,17 @@ func rialitVerify(ctx context.Context, cfg *salesGatewayConfig,
 	if err != nil || check["status"] != "paid" {
 		return false, ""
 	}
-	if tok := gwString(check["token"]); tok != "" && tok != token {
-		return false, ""
-	}
-	if oid := gwString(check["order_id"]); oid != "" && oid != order.ID {
+	// The inquiry must echo this token and this order id exactly;
+	// optional-if-present let a thin answer settle (round 12).
+	if gwString(check["token"]) != token ||
+		gwString(check["order_id"]) != order.ID {
 		return false, ""
 	}
 	if !gwAmountOK(check["amount"], amount) {
 		return false, ""
 	}
 	if tx := gwCleanRef(check["reference"]); tx != "" {
-		return true, tx
+		return true, "rialit:" + tx
 	}
 	return true, "rialit:" + token
 }

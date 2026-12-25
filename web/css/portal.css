@@ -273,6 +273,11 @@
   font-weight: 800;
   color: var(--ink);
   margin-top: 0.15rem;
+  /* A full IPv6 address or a long unbroken account/profile name
+     must wrap inside its card, not push the grid (and the page)
+     into horizontal overflow on a phone. */
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .value-ip {
@@ -304,6 +309,12 @@
   display: grid;
   grid-template-columns: 1fr;
   gap: 1rem;
+}
+
+/* Grid items default to min-width:auto, so one long IPv6/name
+   inside a card could widen the whole track past the viewport. */
+.grid2 > .card {
+  min-width: 0;
 }
 
 .topbar {

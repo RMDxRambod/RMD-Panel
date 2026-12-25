@@ -3,8 +3,11 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -41,8 +44,15 @@ const salesBotWebhookPath = "/telegram/sales-bot/webhook"
 // behind lock + decrypt + unmarshal. Fixed-window per-IP budgets
 // by route kind bound that before any lock or state load. The
 // table is a fixed-size hashed array (bounded memory under IP
-// rotation; collisions merely share a budget).
+// rotation). Round 12: the hash is keyed with a per-process
+// random seed and each slot is 4-way set-associative. The old
+// predictable FNV slot SHARED its counter on collision, so an
+// attacker who precomputed an IP colliding with a victim (e.g.
+// Telegram's webhook IPs or a payment gateway) could flood that
+// slot and block the victim; now a colliding key gets its own
+// way and can never spend another key's budget.
 const salesPublicRateBuckets = 8192
+const salesPublicRateWays = 4
 
 type salesPublicRateBucket struct {
 	key    string
@@ -52,7 +62,24 @@ type salesPublicRateBucket struct {
 
 var salesPublicRate struct {
 	mu      sync.Mutex
-	buckets [salesPublicRateBuckets]salesPublicRateBucket
+	buckets [salesPublicRateBuckets][salesPublicRateWays]salesPublicRateBucket
+}
+
+// salesPublicRateSeed keys the bucket hash; generated once per
+// process so collision sets cannot be precomputed offline.
+var salesPublicRateSeed = func() []byte {
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+		copy(seed, sum[:])
+	}
+	return seed
+}()
+
+func salesPublicRateHash(key string) uint32 {
+	mac := hmac.New(sha256.New, salesPublicRateSeed)
+	mac.Write([]byte(key))
+	return binary.LittleEndian.Uint32(mac.Sum(nil)[:4])
 }
 
 // salesPublicRateLimit is the per-IP, per-minute budget by kind.
@@ -79,33 +106,43 @@ func salesPublicRateAllow(kind, ip string, now int64) bool {
 	limit := salesPublicRateLimit(kind)
 	window := now / 60
 	key := kind + "|" + ip
-	h := fnv32(key)
+	h := salesPublicRateHash(key)
 	salesPublicRate.mu.Lock()
 	defer salesPublicRate.mu.Unlock()
-	b := &salesPublicRate.buckets[h&(salesPublicRateBuckets-1)]
-	if b.key != key || b.window != window {
-		// A different key in this slot: if it is still in its
-		// current window and over half its budget, share the
-		// slot (count against it) instead of evicting — eviction
-		// on every collision would let two alternating IPs reset
-		// each other's budget forever.
-		if b.key != "" && b.window == window && b.key != key {
-			b.count++
-			return b.count <= limit
+	ways := &salesPublicRate.buckets[h&(salesPublicRateBuckets-1)]
+	// Own way first; then a free/stale way; only when every way
+	// holds a different current-window key evict the smallest
+	// counter (a flooding key keeps its high counter and stays
+	// limited; the newcomer gets a budget of its own instead of
+	// sharing — and being blocked by — a stranger's).
+	var slot *salesPublicRateBucket
+	for i := range ways {
+		if ways[i].key == key && ways[i].window == window {
+			slot = &ways[i]
+			break
 		}
-		*b = salesPublicRateBucket{key: key, window: window}
 	}
-	b.count++
-	return b.count <= limit
-}
-
-func fnv32(s string) uint32 {
-	h := uint32(2166136261)
-	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= 16777619
+	if slot == nil {
+		for i := range ways {
+			if ways[i].key == "" || ways[i].window != window {
+				slot = &ways[i]
+				break
+			}
+		}
 	}
-	return h
+	if slot == nil {
+		slot = &ways[0]
+		for i := range ways {
+			if ways[i].count < slot.count {
+				slot = &ways[i]
+			}
+		}
+	}
+	if slot.key != key || slot.window != window {
+		*slot = salesPublicRateBucket{key: key, window: window}
+	}
+	slot.count++
+	return slot.count <= limit
 }
 
 // salesPublicRateGate classifies a public sales request and

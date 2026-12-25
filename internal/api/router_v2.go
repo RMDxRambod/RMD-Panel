@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"whiteprivatedns/internal/httpx"
 	"whiteprivatedns/internal/service"
@@ -325,6 +324,12 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		before, _ := a.clients.GetClient(id)
+		if req.Enabled != nil || req.ValidityDaysAdd != nil {
+			if err := a.settleClientBilling(id); err != nil {
+				writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+				return
+			}
+		}
 		updated, err := a.clients.UpdateClient(id, req.toService())
 		if err != nil {
 			httpx.WriteClientError(w, err)
@@ -346,12 +351,8 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 		// NodeID is read before the delete; the bump lands after
 		// it so the gateway re-pull sees the client gone.
 		before, _ := a.clients.GetClient(id)
-		// Round 11: end (keep) the PAYG segment before the row goes.
-		if err := a.db.EndResellerUserBilling(id, time.Now().Unix()); err != nil {
-			httpx.WriteClientError(w, err)
-			return
-		}
-		if err := a.clients.DeleteClient(id); err != nil {
+		// Round 12: delete + segment end in ONE transaction.
+		if err := a.deleteClientAtomic(id, before); err != nil {
 			httpx.WriteClientError(w, err)
 			return
 		}
@@ -478,6 +479,10 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			writeProblem(w, http.StatusBadRequest, "invalid_request", "days must be a positive integer")
 			return
 		}
+		if err := a.settleClientBilling(clientID); err != nil {
+			writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		if err := a.clients.RenewClient(clientID, req.Days); err != nil {
 			httpx.WriteClientError(w, err)
 			return
@@ -504,6 +509,10 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 		enabled := !current.Enabled
 		if req.Enabled != nil {
 			enabled = *req.Enabled
+		}
+		if err := a.settleClientBilling(clientID); err != nil {
+			writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+			return
 		}
 		if _, err := a.clients.ToggleClient(clientID, enabled); err != nil {
 			httpx.WriteClientError(w, err)

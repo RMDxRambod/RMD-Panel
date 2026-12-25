@@ -1613,21 +1613,49 @@ func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 	return nil, "", "", &checkoutError{"amount_invalid"}
 }
 
-// gatewayTxConflict enforces transaction uniqueness (round 10):
-// one gateway transaction settles exactly one order. A tx already
-// recorded on a different order — or a different tx arriving for
-// an order that already recorded one — is refused instead of
-// settling a second time. An empty tx id cannot be checked, so
-// it settles nothing.
+// gatewayTxSame reports whether two recorded tx ids name the same
+// transaction on gatewayID. Round 12 prefixes every tx with its
+// gateway; a legacy unprefixed record ("123") and its prefixed
+// repeat ("zarinpal:123") are the same transaction, while the same
+// raw id on a DIFFERENT gateway is not.
+func gatewayTxSame(gatewayID, a, b string) bool {
+	if a == b {
+		return true
+	}
+	if gatewayID == "" {
+		return false
+	}
+	return a == gatewayID+":"+b || b == gatewayID+":"+a
+}
+
+// gatewayTxConflict enforces transaction uniqueness (round 10,
+// per-method round 12): one gateway transaction settles exactly
+// one order ON THAT GATEWAY. A tx already recorded on a different
+// order of the same gateway — or a different tx arriving for an
+// order that already recorded one — is refused instead of settling
+// a second time; the same raw tx id on another gateway is a
+// different transaction and must not block. An empty tx id cannot
+// be checked, so it settles nothing.
 func (rt *salesBotRuntime) gatewayTxConflict(order *salesBotOrder, txID string) error {
 	if txID == "" {
 		return fmt.Errorf("gateway tx id missing")
 	}
-	if order.GatewayTxID != "" && order.GatewayTxID != txID {
+	if order.GatewayTxID != "" &&
+		!gatewayTxSame(order.GatewayID, order.GatewayTxID, txID) {
 		return fmt.Errorf("gateway tx mismatch for order")
 	}
 	for _, other := range rt.state.Orders {
-		if other != nil && other.ID != order.ID && other.GatewayTxID == txID {
+		if other == nil || other.ID == order.ID || other.GatewayTxID == "" {
+			continue
+		}
+		// Per-method: only orders paid through the same gateway
+		// share a tx namespace. (A legacy order with no recorded
+		// gateway still compares, conservatively.)
+		if other.GatewayID != "" && order.GatewayID != "" &&
+			other.GatewayID != order.GatewayID {
+			continue
+		}
+		if gatewayTxSame(order.GatewayID, other.GatewayTxID, txID) {
 			return fmt.Errorf("gateway tx already settled another order")
 		}
 	}
@@ -1637,7 +1665,8 @@ func (rt *salesBotRuntime) gatewayTxConflict(order *salesBotOrder, txID string) 
 // completeOnlineOrder settles a verified online payment exactly
 // once; a repeat callback on an approved order is a no-op success.
 func (rt *salesBotRuntime) completeOnlineOrder(order *salesBotOrder, txID string) error {
-	if order.Status == "approved" && (txID == "" || order.GatewayTxID == "" || order.GatewayTxID == txID) {
+	if order.Status == "approved" && (txID == "" || order.GatewayTxID == "" ||
+		gatewayTxSame(order.GatewayID, order.GatewayTxID, txID)) {
 		return nil
 	}
 	if err := rt.gatewayTxConflict(order, txID); err != nil {

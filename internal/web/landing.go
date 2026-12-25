@@ -217,11 +217,29 @@ func (ws *WebServer) landingResellerBrands() map[string]string {
 	brands := map[string]string{}
 	if ws.db != nil {
 		if resellers, err := ws.db.ListResellers(); err == nil {
+			// Same read-path rules as resellerSubDomain, plus the
+			// enabled flag: a legacy row must not brand the root
+			// when its domain is invalid, is a master domain, is
+			// claimed by another reseller too (ambiguous — last
+			// row used to win silently), or belongs to a disabled
+			// reseller. Duplicate claims are counted across every
+			// record, mirroring validateResellerSubDomain.
+			master := ws.masterDomains()
+			claims := map[string]int{}
 			for _, r := range resellers {
-				if key := landingHostKey(r.SubDomain); key != "" &&
-					strings.Contains(key, ".") && !isIPLiteral(key) {
-					brands[key] = strings.TrimSpace(r.BrandName)
+				if host, err := normalizeResellerSubDomain(r.SubDomain); err == nil && host != "" {
+					claims[host]++
 				}
+			}
+			for _, r := range resellers {
+				if !r.Enabled {
+					continue
+				}
+				host, err := normalizeResellerSubDomain(r.SubDomain)
+				if err != nil || host == "" || master[host] || claims[host] != 1 {
+					continue
+				}
+				brands[host] = strings.TrimSpace(r.BrandName)
 			}
 		}
 	}

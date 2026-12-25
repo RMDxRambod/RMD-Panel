@@ -1,12 +1,14 @@
 package service
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -39,6 +41,36 @@ const BackupFormat = "rmd-panel-backup-v1"
 // archive restore then refused (>64MiB), discovered only when the
 // operator needed it.
 const MaxBackupArchiveBytes = 64 << 20
+
+// maxBackupPlainBytes is the plaintext budget that still fits
+// the archive cap after GCM tag + base64 (+33%) + envelope
+// overhead, with margin.
+const maxBackupPlainBytes = (MaxBackupArchiveBytes-1024)/4*3 - 16
+
+var errBackupTooLarge = errors.New("backup archive would exceed the restore size limit; reduce stored data (logos, bot state) before backing up")
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (w *limitedBuffer) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.limit {
+		return 0, errBackupTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+// marshalBackupPayloadLimited encodes the payload aborting at
+// the plaintext budget instead of materialising an unbounded
+// plaintext copy first.
+func marshalBackupPayloadLimited(payload backupPayload) ([]byte, error) {
+	w := &limitedBuffer{limit: maxBackupPlainBytes + 1}
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(w.buf.Bytes(), []byte("\n")), nil
+}
 
 // backupSettingKeys is the settings allowlist inside a backup. The
 // record is deliberately absent.
@@ -150,7 +182,23 @@ func buildBackupArchiveLocked(db *database.DB, passphrase string) ([]byte, error
 	if joinCodes == nil {
 		joinCodes = []database.GatewayJoinCode{}
 	}
-	plain, err := json.Marshal(backupPayload{
+	// Size ceiling BEFORE the RAM copies (round 11/12): the
+	// archive cap used to be checked only after the snapshot
+	// structs, the plaintext marshal, the Seal copy, the
+	// base64 string and the envelope marshal all existed --
+	// a database far over the cap OOMed the panel instead of
+	// returning the clear error. Settings raw bytes alone
+	// over the plaintext budget fail immediately, and the
+	// payload encodes through a hard-limited buffer that
+	// aborts at the budget instead of growing without bound.
+	settingsBytes := 0
+	for _, raw := range settings {
+		settingsBytes += len(raw)
+	}
+	if settingsBytes > maxBackupPlainBytes {
+		return nil, errBackupTooLarge
+	}
+	plain, err := marshalBackupPayloadLimited(backupPayload{
 		Schema:  backupSchemaVersion,
 		Version: version.Get().Version, Clients: clients, Policies: policies, Settings: settings,
 		Resellers: resellers, ResellerWallets: wallets, ResellerWalletTx: walletTx,
@@ -180,8 +228,10 @@ func buildBackupArchiveLocked(db *database.DB, passphrase string) ([]byte, error
 		Format: BackupFormat, KDF: "argon2id",
 		Salt:  base64.StdEncoding.EncodeToString(salt),
 		Nonce: base64.StdEncoding.EncodeToString(nonce),
+		// Seal in place over the plaintext buffer (exact
+		// overlap is supported): one less whole-payload copy.
 		Ciphertext: base64.StdEncoding.EncodeToString(
-			gcm.Seal(nil, nonce, plain, []byte(BackupFormat))),
+			gcm.Seal(plain[:0], nonce, plain, []byte(BackupFormat))),
 		CreatedAt: time.Now().Unix(), Version: version.Get().Version,
 	}
 	archive, err := json.Marshal(env)
@@ -495,6 +545,22 @@ const preRestoreSnapshotsKey = "pre_restore_backups"
 const preRestoreLegacyKey = "pre_restore_backup"
 const preRestoreRecordPrefix = "pre_restore_snapshot:"
 
+// Crash-recovery bookkeeping (round 12): there is no
+// multi-key transaction in the settings store, so append is
+// made atomic-in-effect with an intent record written BEFORE
+// the snapshot record and a GC list written BEFORE pruned
+// records are deleted. loadPreRestoreIndex sweeps both: an
+// intent/GC id absent from the index is an orphan from a
+// crash between the steps and its record is deleted; an id
+// present in the index committed and only the bookkeeping
+// is cleared. The index write is the single commit point,
+// and pruning happens only after it -- the old order deleted
+// pruned records before saving the index, so a failed index
+// write lost old snapshots, left the index pointing at
+// deleted records, and orphaned the new record uncounted.
+const preRestoreIntentKey = "pre_restore_pending"
+const preRestoreGCKey = "pre_restore_gc"
+
 // Snapshot store caps: at most 5 snapshots and 192MiB of archives
 // (three max-size archives) — enough rollback history without
 // letting restores eat the disk.
@@ -532,6 +598,7 @@ func loadPreRestoreIndex(db *database.DB) []PreRestoreSnapshotInfo {
 	_ = db.GetSetting(preRestoreSnapshotsKey, &raw)
 	index := make([]PreRestoreSnapshotInfo, 0, len(raw))
 	migrated := false
+	legacyPending := false
 	for _, rec := range raw {
 		if rec.ID == "" {
 			continue
@@ -569,13 +636,61 @@ func loadPreRestoreIndex(db *database.DB) []PreRestoreSnapshotInfo {
 				ID: id, CreatedAt: legacy.CreatedAt, SizeBytes: len(legacy.Archive),
 			})
 		}
-		_ = db.SetSetting(preRestoreLegacyKey, map[string]any{})
+		// Legacy blob cleared only AFTER the index commit
+		// below: clearing it first orphaned the migrated
+		// record if the process died before the index save.
+		legacyPending = true
 		migrated = true
 	}
 	if migrated {
-		_ = savePreRestoreIndex(db, index)
+		if err := savePreRestoreIndex(db, index); err == nil && legacyPending {
+			_ = db.SetSetting(preRestoreLegacyKey, map[string]any{})
+		}
 	}
+	sweepPreRestoreOrphans(db, index)
 	return index
+}
+
+// sweepPreRestoreOrphans deletes snapshot records a crash
+// left outside the index (intent/GC bookkeeping, round 12)
+// and clears the bookkeeping. Caller holds backupMu.
+func sweepPreRestoreOrphans(db *database.DB, index []PreRestoreSnapshotInfo) {
+	live := map[string]bool{}
+	for _, info := range index {
+		live[info.ID] = true
+	}
+	var intent string
+	_ = db.GetSetting(preRestoreIntentKey, &intent)
+	if intent != "" {
+		if !live[intent] {
+			deletePreRestoreRecord(db, intent)
+		}
+		_ = db.SetSetting(preRestoreIntentKey, "")
+	}
+	var gc []string
+	_ = db.GetSetting(preRestoreGCKey, &gc)
+	if len(gc) > 0 {
+		for _, id := range gc {
+			if id != "" && !live[id] {
+				deletePreRestoreRecord(db, id)
+			}
+		}
+		_ = db.SetSetting(preRestoreGCKey, []string{})
+	}
+}
+
+// gcPreRestoreRecords records ids for deletion, deletes them,
+// then clears the record: a crash in between is swept by the
+// next load instead of orphaning the archives.
+func gcPreRestoreRecords(db *database.DB, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	_ = db.SetSetting(preRestoreGCKey, ids)
+	for _, id := range ids {
+		deletePreRestoreRecord(db, id)
+	}
+	_ = db.SetSetting(preRestoreGCKey, []string{})
 }
 
 func savePreRestoreIndex(db *database.DB, index []PreRestoreSnapshotInfo) error {
@@ -593,17 +708,20 @@ func deletePreRestoreRecord(db *database.DB, id string) {
 // record, then enforces the count/size caps by pruning the oldest
 // (never the one just written). Returns id, remaining count, total
 // bytes and how many were pruned.
+//
+// Commit order (round 12): load index (sweeping old orphans),
+// compute the kept/pruned sets in memory, write the intent,
+// write the record, save the index -- THE commit point --
+// clear the intent, and only then delete pruned records via
+// the GC list. A failure before the commit deletes the new
+// record and leaves every old snapshot and the index exactly
+// as they were; a crash after it is swept on next load.
 func appendPreRestoreSnapshotLocked(db *database.DB, createdAt int64, archive []byte) (string, int, int64, int, error) {
 	raw := make([]byte, 8)
 	if _, err := rand.Read(raw); err != nil {
 		return "", 0, 0, 0, err
 	}
 	id := fmt.Sprintf("%d-%s", createdAt, hex.EncodeToString(raw))
-	if err := db.SetSetting(preRestoreRecordKey(id), preRestoreSnapshotRecord{
-		ID: id, CreatedAt: createdAt, Archive: string(archive),
-	}); err != nil {
-		return "", 0, 0, 0, err
-	}
 	index := loadPreRestoreIndex(db)
 	index = append(index, PreRestoreSnapshotInfo{
 		ID: id, CreatedAt: createdAt, SizeBytes: len(archive),
@@ -612,18 +730,32 @@ func appendPreRestoreSnapshotLocked(db *database.DB, createdAt int64, archive []
 	for _, info := range index {
 		total += int64(info.SizeBytes)
 	}
-	pruned := 0
+	var prunedIDs []string
 	for len(index) > 1 && (len(index) > MaxPreRestoreSnapshots || total > MaxPreRestoreSnapshotBytes) {
 		oldest := index[0]
 		index = index[1:]
 		total -= int64(oldest.SizeBytes)
-		deletePreRestoreRecord(db, oldest.ID)
-		pruned++
+		prunedIDs = append(prunedIDs, oldest.ID)
 	}
-	if err := savePreRestoreIndex(db, index); err != nil {
+	if err := db.SetSetting(preRestoreIntentKey, id); err != nil {
 		return "", 0, 0, 0, err
 	}
-	return id, len(index), total, pruned, nil
+	if err := db.SetSetting(preRestoreRecordKey(id), preRestoreSnapshotRecord{
+		ID: id, CreatedAt: createdAt, Archive: string(archive),
+	}); err != nil {
+		_ = db.SetSetting(preRestoreIntentKey, "")
+		return "", 0, 0, 0, err
+	}
+	if err := savePreRestoreIndex(db, index); err != nil {
+		// Not committed: remove the new record, keep every
+		// old snapshot (pruning has not happened yet).
+		deletePreRestoreRecord(db, id)
+		_ = db.SetSetting(preRestoreIntentKey, "")
+		return "", 0, 0, 0, err
+	}
+	_ = db.SetSetting(preRestoreIntentKey, "")
+	gcPreRestoreRecords(db, prunedIDs)
+	return id, len(index), total, len(prunedIDs), nil
 }
 
 // ListPreRestoreSnapshots returns snapshot metadata, newest first.
@@ -710,8 +842,14 @@ func ConfirmPreRestoreSnapshot(db *database.DB, id string) error {
 	if !found {
 		return fmt.Errorf("pre-restore snapshot not found")
 	}
-	deletePreRestoreRecord(db, id)
-	return savePreRestoreIndex(db, kept)
+	// Index commit first (round 12): deleting the record
+	// first left the index pointing at a gone snapshot when
+	// the index write failed.
+	if err := savePreRestoreIndex(db, kept); err != nil {
+		return err
+	}
+	gcPreRestoreRecords(db, []string{id})
+	return nil
 }
 
 // migrateBackupSettingProfiles rewrites profile_plan / trial_profile /

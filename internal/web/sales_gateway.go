@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -336,11 +337,53 @@ func validatePublicHTTPSBase(raw string) error {
 	return nil
 }
 
+// nonGlobalPrefixes are the IANA special-purpose ranges Go's
+// IsGlobalUnicast still calls global (round 12): CGNAT shared
+// address space, benchmarking, documentation, AS112/AMT anycast,
+// reserved, and the IPv6 translation/tunnelling ranges that embed
+// an IPv4 address (NAT64/Teredo/6to4 can embed a private one).
+// A gateway base_url resolving into any of these is an SSRF
+// target, not a public gateway.
+var nonGlobalPrefixes = func() []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range []string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+		"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+		"192.0.2.0/24", "192.31.196.0/24", "192.52.193.0/24",
+		"192.88.99.0/24", "192.168.0.0/16", "192.175.48.0/24",
+		"198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+		"224.0.0.0/4", "240.0.0.0/4",
+		"::/128", "::1/128", "64:ff9b::/96", "64:ff9b:1::/48",
+		"100::/64", "2001::/32", "2001:2::/48", "2001:db8::/32",
+		"2001:20::/28", "2002::/16", "2620:4f:8000::/48",
+		"5f00::/16", "fc00::/7", "fe80::/10", "ff00::/8",
+	} {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}()
+
 func isGlobalIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	return ip.IsGlobalUnicast() && !ip.IsPrivate()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() ||
+		addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast() {
+		return false
+	}
+	for _, p := range nonGlobalPrefixes {
+		if p.Addr().Is4() == addr.Is4() && p.Contains(addr) {
+			return false
+		}
+	}
+	return ip.IsGlobalUnicast()
 }
 
 // pinnedTransport resolves host, refuses unless every answer is a
@@ -425,6 +468,19 @@ func gwHTTPSURL(v any) string {
 	return ""
 }
 
+// zarinpalCodeOK is the host's code rule: data.code, when the
+// gateway sends one, must be 100 (success) or 101 (already
+// verified); an error code beside a "Verified" message (or an
+// authority) must not settle/create.
+func zarinpalCodeOK(data map[string]any) bool {
+	code := gwDig(data, "data", "code")
+	if code == nil {
+		return true
+	}
+	n, ok := gwNum(code)
+	return ok && (n == 100 || n == 101)
+}
+
 func gwCleanRef(v any) string {
 	ref := gwString(v)
 	if ref == "" || len(ref) > 128 || strings.ContainsAny(ref, " \t\r\n") {
@@ -461,7 +517,7 @@ func gatewayCreate(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 			return "", "", "", err
 		}
 		authority := gwCleanRef(gwDig(data, "data", "authority"))
-		if authority == "" {
+		if authority == "" || !zarinpalCodeOK(data) {
 			return "", "", "", fmt.Errorf("zarinpal request failed")
 		}
 		return "https://www.zarinpal.com/pg/StartPay/" + authority, authority, "", nil
@@ -526,14 +582,16 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 	}
 	switch def.ID {
 	case "zarinpal":
-		authority := gwParamStr(params, "Authority")
-		if authority == "" {
-			authority = order.GatewayRef
-		}
-		if status, present := gwParam(params, "Status"); present && status != "OK" {
+		// Host parity (round 12): the authority comes only from
+		// the stored ref, a callback Authority that disagrees
+		// rejects, and Status must be present and "OK" — a
+		// callback without it settled before.
+		authority := order.GatewayRef
+		if authority == "" || gwParamStr(params, "Status") != "OK" {
 			return false, ""
 		}
-		if authority == "" || (order.GatewayRef != "" && authority != order.GatewayRef) {
+		if v, present := gwParam(params, "Authority"); present &&
+			pyStr(v) != authority {
 			return false, ""
 		}
 		_, data, err := salesGatewayDo(ctx, salesGatewayRequest{
@@ -547,12 +605,12 @@ func gatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGatewayCo
 		if err != nil {
 			return false, ""
 		}
-		if msg := gwString(gwDig(data, "data", "message")); msg == "Verified" || msg == "Paid" {
+		if msg := gwString(gwDig(data, "data", "message")); (msg == "Verified" || msg == "Paid") && zarinpalCodeOK(data) {
 			tx := gwCleanRef(gwDig(data, "data", "ref_id"))
 			if tx == "" {
 				tx = authority
 			}
-			return true, tx
+			return true, "zarinpal:" + tx
 		}
 		return false, ""
 	case "tonpay":
@@ -778,9 +836,11 @@ func customGatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGat
 	}
 	tx := gwCleanRef(data["transaction_id"])
 	if tx == "" {
-		tx = def.ID + ":" + ref
+		tx = ref
 	}
-	return true, tx
+	// Round 12: always gateway-prefixed, so the same raw tx id on
+	// two gateways can never collide in the uniqueness check.
+	return true, def.ID + ":" + tx
 }
 
 // --- payment callback ---------------------------------------------------------

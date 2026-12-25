@@ -24,6 +24,7 @@ button:disabled{opacity:.45}
 input,textarea,select{width:100%;background:#0f0f16;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:11px;margin:6px 0;font-size:16px}
 .row{display:flex;gap:8px}.row>*{flex:1}
 .tabs{position:fixed;bottom:0;right:0;left:0;background:#101018;border-top:1px solid var(--line);display:flex;padding:8px calc(8px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left))}
+.tabs.hide{display:none}
 .tabs button{background:transparent;color:var(--muted);margin:0;border-radius:8px}
 .tabs button.on{color:#fff;background:#1e1e2a}
 #msg{white-space:pre-wrap;font-size:14px;margin:10px 0}
@@ -143,7 +144,10 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
   </section>
 </main>
 
-<nav class="tabs" id="tabs" role="tablist">
+<!-- Hidden until state loads and the rules are accepted: tabs
+     over a hidden app are dead controls (clickable, focusable,
+     switching panels nobody can see). render() unhides it. -->
+<nav class="tabs hide" id="tabs" role="tablist">
   <button role="tab" id="tabbtn-buy" aria-controls="tab-buy" aria-selected="true" data-tab="buy" class="on">🛒 خرید</button>
   <button role="tab" id="tabbtn-wallet" aria-controls="tab-wallet" aria-selected="false" tabindex="-1" data-tab="wallet">👛 کیف پول</button>
   <button role="tab" id="tabbtn-subs" aria-controls="tab-subs" aria-selected="false" tabindex="-1" data-tab="subs">📦 اشتراک‌ها</button>
@@ -500,6 +504,9 @@ function render(){
   const rules = !S.rules_accepted;
   $("rulesBox").classList.toggle("hide", !rules);
   $("app").classList.toggle("hide", rules);
+  // No live tab bar over the rules gate (or before acceptance):
+  // it would switch panels inside the hidden app.
+  $("tabs").classList.toggle("hide", rules);
   if (rules){ $("rulesText").textContent = ((LANG==="en"?(S.rules_en||S.rules_fa):S.rules_fa)||"").replace(/<[^>]+>/g,""); restoreFocus(focusSel); return; }
 
   $("plans").innerHTML = (S.plans||[]).map(p =>
@@ -538,8 +545,10 @@ function render(){
   const buyOff = dnsOff && !(S.panel&&S.panel.enabled);
   $("tabbtn-buy").classList.toggle("hide", buyOff);
   $("tabbtn-wallet").classList.toggle("hide", S.wallet_enabled === false);
-  if (buyOff && !$("tab-buy").classList.contains("hide")) switchTab("subs");
-  if (S.wallet_enabled === false && !$("tab-wallet").classList.contains("hide")) switchTab("subs");
+  // A selected-but-hidden tab is dead: selection, roving tabindex
+  // and focus would sit on a button nobody can see or reach.
+  const selTab = document.querySelector('#tabs button[aria-selected="true"]');
+  if (!selTab || selTab.classList.contains("hide")) switchTab("subs");
   renderPanel();
   $("payButtons").innerHTML = payButtonsHTML("buy");
   $("topupButtons").innerHTML = payButtonsHTML("topup");
@@ -726,6 +735,10 @@ async function doPay(scope, method, gw, receipt){
 }
 
 function switchTab(name){
+  // Dead-tab guard: while the rules gate (or the pre-load state)
+  // hides the app, tab switches must not move selection/focus
+  // into panels nobody can see.
+  if ($("tabs").classList.contains("hide")) return;
   ["buy","wallet","subs","tickets"].forEach(x=>$("tab-"+x).classList.toggle("hide", x!==name));
   document.querySelectorAll("#tabs button").forEach(b=>{
     b.classList.toggle("on", b.dataset.tab===name);
@@ -769,8 +782,13 @@ document.querySelectorAll("#tabs button").forEach(b=>{
 $("acceptRules").onclick = async()=>{
   const r = await api("accept_rules");
   if (r.ok){ S=r.state; render(); msg(t("rulesAccepted"), true);
-    const target = $("tabbtn-buy");
-    if (target && !target.classList.contains("hide")) target.focus({preventScroll:true});
+    // Land on the tab that is actually selected and visible now:
+    // when buy is switched off render() already moved selection
+    // to subs, and focusing the hidden buy tab would drop focus
+    // to <body> and leave keyboard users nowhere.
+    const target = document.querySelector('#tabs button[aria-selected="true"]:not(.hide)') ||
+      document.querySelector("#tabs button:not(.hide)");
+    if (target) target.focus({preventScroll:true});
   }
   else msg(serverMsg(r) || t("rulesAcceptFailed"));
 };

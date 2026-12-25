@@ -764,12 +764,12 @@ func main() {
 	// Renewal loop BEFORE boot issuance (round 10): its
 	// synchronous account-key ensure must precede any
 	// registration, not race the boot issuance goroutine.
-	stopRenewal := startACMERenewalLoop(acmeManager, db,
+	renewalLoop := startACMERenewalLoop(acmeManager, db,
 		webServer.RenewIfDue,
 		webServer.RenewSubscriptionIfDue,
 		webServer.RenewDOTIfDue,
 	)
-	defer func() { close(stopRenewal) }()
+	defer func() { renewalLoop.stopAndJoin(5 * time.Second) }()
 	webServer.StartACMEIfNeeded()
 
 	tlsConfig, err := service.LoadOrGenerateTLSConfig(tlsSettings)
@@ -880,7 +880,18 @@ func main() {
 	shutdownDone := make(chan struct{})
 	gracefulStop := func() {
 		log.Println("[Main] Shutting down WhitePrivateDns gracefully...")
+		// Gate the ACME renewal loop first so no new check
+		// starts during shutdown, stop the web server (which
+		// cancels an in-flight IP issuance context), then JOIN
+		// the loop (round 12): RenewIfDue's IP branch is not
+		// tracked by the web server's ACME wait group, so
+		// without the join it wrote certificate/status/key
+		// records after Stop and raced db.Close().
+		renewalLoop.beginStop()
 		shutdownDaemonRuntime(controlServer, dnsServer.Stop, sniServer.Stop, webServer.Stop)
+		if !renewalLoop.join(5 * time.Second) {
+			log.Println("[Main] Warning: ACME renewal pass still running after 5s; shutdown continues")
+		}
 		log.Println("[Main] WhitePrivateDns stopped successfully.")
 	}
 	sigChan := make(chan os.Signal, 1)

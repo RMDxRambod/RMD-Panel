@@ -232,6 +232,10 @@ type WebServer struct {
 	broadcastNextDue  map[string]int64
 	broadcastEmpty    map[string]int
 	broadcastInFlight map[string]bool
+	// broadcastGen is the per-scope registration generation (round
+	// 12): a drain that started before a fresh registration must
+	// not unregister it or push its next-due into the future.
+	broadcastGen map[string]uint64
 	// broadcastCursor is the round-robin start offset into the
 	// sorted scope list (round 9): master ("") sorts first and
 	// used to drain every batch before reseller scopes got one.
@@ -314,6 +318,11 @@ func NewWebServer(
 	})
 	apiInst.SetCacheFlushHook(func() error {
 		return ws.flushAllGatewayCachesErr(time.Now().Unix())
+	})
+	// Round 12: public-API client toggle/edit/renew settles PAYG
+	// first, exactly like the dashboard paths.
+	apiInst.SetClientBillingSettler(func(clientID string) error {
+		return ws.settleClientBilling(clientID, time.Now().Unix())
 	})
 	// Traffic resets originate in the client service (manual reset,
 	// quota-cycle rollover, sales-bot renewal): wire the same bumper
@@ -2317,6 +2326,11 @@ func (ws *WebServer) handleClientsRenew(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	days := req.ExtendDays
+	// Round 12: settle before the expiry moves (see toggle).
+	if err := ws.settleClientBilling(req.ID, time.Now().Unix()); err != nil {
+		httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+		return
+	}
 	if req.ProfilePlan != nil {
 		if _, err := ws.clients.UpdateClient(req.ID,
 			service.UpdateClientRequest{ProfilePlan: req.ProfilePlan, DaysToAdd: &days}); err != nil {
@@ -2351,6 +2365,14 @@ func (ws *WebServer) handleClientsToggle(w http.ResponseWriter, r *http.Request)
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Client ID required")
+		return
+	}
+	// Round 12: settle PAYG before the toggle (either direction)
+	// so the period before it is billed under the old state and
+	// the period after is never back-billed/erased. A failed
+	// settle blocks the toggle.
+	if err := ws.settleClientBilling(req.ID, time.Now().Unix()); err != nil {
+		httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 		return
 	}
 	if _, err := ws.clients.ToggleClient(req.ID, req.Enabled); err != nil {
@@ -2469,6 +2491,16 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		before, _ := ws.clients.GetClient(id)
+		// Round 12: an edit touching enabled/expiry/node settles
+		// PAYG first, exactly like the toggle; a failed settle
+		// blocks the edit.
+		if req.Enabled != nil || req.ExpiresAt != nil ||
+			req.DaysToAdd != nil || req.NodeID != nil {
+			if err := ws.settleClientBilling(id, time.Now().Unix()); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
+		}
 		updated, err := ws.clients.UpdateClient(id, req)
 		if err != nil {
 			httpx.WriteClientError(w, err)
@@ -2654,29 +2686,28 @@ func bumpFailed(w http.ResponseWriter, err error) bool {
 }
 
 // deleteAdminClient is the shared dashboard client delete: the
-// owning node is read before the row disappears, the delete lands
-// first, then the gateway bump and the reseller-billing cleanup
-// (a reseller-owned user deleted by the admin must not keep
-// accruing PAYG billing). The first failure is returned.
+// owning node is read before the row disappears, then the client
+// delete and the PAYG segment end land in ONE transaction (round
+// 12 — the old delete-then-end order lost the unbilled debt to a
+// crash/disk error between the writes), then the gateway bump.
+// The ended segment is kept so the unbilled period is still
+// charged. The first failure is returned.
 func (ws *WebServer) deleteAdminClient(id string) error {
 	before, _ := ws.clients.GetClient(id)
-	if err := ws.clients.DeleteClient(id); err != nil {
+	now := time.Now().Unix()
+	if err := ws.db.DeleteClientsAndEndBilling([]string{id}, now, true); err != nil {
 		return err
 	}
-	now := time.Now().Unix()
-	var first error
-	note := func(err error) {
-		if err != nil && first == nil {
-			first = err
-		}
+	if ws.clients != nil {
+		ws.clients.Reload()
+	}
+	if service.ClientEventHook != nil && before != nil {
+		service.ClientEventHook("client.deleted", before, 0)
 	}
 	if before != nil {
-		note(ws.bumpNodeGatewayErr(before.NodeID))
+		return ws.bumpNodeGatewayErr(before.NodeID)
 	}
-	// Round 11: keep the ended segment so the unbilled period is
-	// still charged; deleting it erased the debt.
-	note(ws.endResellerUserBillingErr(id, now))
-	return first
+	return nil
 }
 
 // handleSettings reads and updates the two server settings the dashboard is

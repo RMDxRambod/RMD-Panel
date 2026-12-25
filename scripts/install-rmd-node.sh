@@ -476,18 +476,25 @@ normalize_config_path() { # <path> -> lexical absolute path
     printf '%s' "${out:-/}"
 }
 # systemd_escape_path <path>: one systemd unit value. % is
-# the specifier introducer (%% = literal), and a value with
-# whitespace/quotes is double-quoted with C-style escapes.
+# the specifier introducer (%% = literal). Whitespace must be
+# C-escaped (\x20), NOT double-quoted (round 12): quoting is
+# only honoured in command lines (ExecStart); in PathExists=/
+# PathChanged=/ReadWritePaths=/WorkingDirectory= systemd took
+# the quotes literally, reported "path is not absolute,
+# ignoring" and the staged-update watcher died on any custom
+# data_dir containing a space (verified with systemd-analyze
+# verify: quoted PathExists is refused, \x20 is accepted and
+# decodes to the space). Backslash/quote/control characters
+# are rejected earlier for config paths; escape them anyway
+# so this helper is safe for any value.
 systemd_escape_path() {
     local v="$1"
+    v="${v//\\/\\\\}"
     v="${v//%/%%}"
-    case "${v}" in
-        *[[:space:]\"]*)
-            v="${v//\/\\}"
-            v="${v//\"/\\\"}"
-            printf '"%s"' "${v}" ;;
-        *) printf '%s' "${v}" ;;
-    esac
+    v="${v// /\\x20}"
+    v="${v//$'\t'/\\x09}"
+    v="${v//\"/\\x22}"
+    printf '%s' "${v}"
 }
 # replace_placeholder <file> <placeholder> <value>: literal
 # replacement via awk index/substr -- no sed (replacement
@@ -504,6 +511,82 @@ replace_placeholder() {
             }
             print out line
         }' "$1" > "$1.repl" && mv -f "$1.repl" "$1"
+}
+# replace_placeholders <file> <ph1> <val1> [<ph2> <val2> ...]:
+# ONE left-to-right pass over the original text (round 12).
+# Sequential replace_placeholder calls rescanned text an
+# earlier substitution had just inserted: a custom data_dir
+# containing __DIR__/__NAME__/... had its META path rewritten
+# by the later substitutions and the helper watched/applied
+# a path that does not exist. Here a replacement is emitted
+# verbatim and never rescanned, whatever it contains.
+replace_placeholders() {
+    local file="$1"; shift
+    local -a envs=()
+    local n=0
+    while [ "$#" -ge 2 ]; do
+        n=$((n + 1))
+        envs+=("RMD_PH_${n}=$1" "RMD_REP_${n}=$2")
+        shift 2
+    done
+    env "RMD_PH_COUNT=${n}" "${envs[@]}" awk '
+        BEGIN {
+            count = ENVIRON["RMD_PH_COUNT"] + 0
+            for (k = 1; k <= count; k++) {
+                ph[k] = ENVIRON["RMD_PH_" k]
+                rep[k] = ENVIRON["RMD_REP_" k]
+            }
+        }
+        {
+            line = $0; out = ""; i = 1; len = length(line)
+            while (i <= len) {
+                matched = 0
+                for (k = 1; k <= count; k++) {
+                    if (substr(line, i, length(ph[k])) == ph[k]) {
+                        out = out rep[k]
+                        i += length(ph[k])
+                        matched = 1
+                        break
+                    }
+                }
+                if (!matched) {
+                    out = out substr(line, i, 1)
+                    i++
+                }
+            }
+            print out
+        }' "${file}" > "${file}.repl" && mv -f "${file}.repl" "${file}"
+}
+# json_split <file>: split JSON into one structural token per
+# line (the shape the config/status readers below consume),
+# splitting ONLY on , [ ] { } outside strings (round 12).
+# The old sed split on those bytes everywhere, so a custom
+# data_dir/join_code_file/panel_url containing a comma or
+# brace was silently truncated at that byte and the installer
+# then created/watched/deleted the truncated path. String
+# contents (including \" escapes) pass through verbatim.
+json_split() {
+    awk '
+        BEGIN { in_str = 0; esc = 0 }
+        {
+            line = $0; out = ""
+            for (i = 1; i <= length(line); i++) {
+                c = substr(line, i, 1)
+                if (in_str) {
+                    out = out c
+                    if (esc) esc = 0
+                    else if (c == "\\") esc = 1
+                    else if (c == "\"") in_str = 0
+                    continue
+                }
+                if (c == "\"") { in_str = 1; out = out c; continue }
+                if (c == ",") { out = out "\n"; continue }
+                if (c == "[" || c == "{") { out = out c "\n"; continue }
+                if (c == "]" || c == "}") { out = out "\n" c "\n"; continue }
+                out = out c
+            }
+            print out
+        }' "$1"
 }
 config_path_contained() { # <path>
     local normalized
@@ -648,7 +731,7 @@ load_panels() {
             join_code_file) pjoin="${value}" ;;
         esac
     done <<EOF_PANELS
-$(sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' -e 's/{/{\n/g' -e 's/}/\n}/g' "${INST_CONFIG}")
+$(json_split "${INST_CONFIG}")
 EOF_PANELS
     if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
         # مهاجرت کانفیگ قدیمی: panel_url سطح بالا = اتصال خود نمونه.
@@ -744,8 +827,7 @@ status_file_bool() { # status_file_bool <file> <key>
 # خروجی: state<TAB>serving<TAB>approved<TAB>updated_at یا خالی.
 panel_status_entry() { # panel_status_entry <name>
     [ -f "${INST_STATUS_FILE}" ] || return 0
-    sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' \
-        -e 's/{/{\n/g' -e 's/}/\n}/g' "${INST_STATUS_FILE}" | awk -v want="$1" '
+    json_split "${INST_STATUS_FILE}" | awk -v want="$1" '
         function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
         {
             line = trim($0)
@@ -1521,8 +1603,7 @@ fetch_binary() {
 # مصرف‌کننده است.
 preserved_config_values() { # preserved_config_values <path>
     [ -f "$1" ] || return 0
-    sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' \
-        -e 's/{/{\n/g' -e 's/}/\n}/g' "$1" | awk '
+    json_split "$1" | awk '
         function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
         {
             line = trim($0)
@@ -1612,8 +1693,7 @@ PYEOF
     fi
     # No python3: at least refuse unknown top-level keys (depth-1 scan).
     local unknown
-    unknown="$(sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' \
-        -e 's/{/{\n/g' -e 's/}/\n}/g' "$1" | awk '
+    unknown="$(json_split "$1" | awk '
         function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
         {
             line = trim($0)
@@ -1991,21 +2071,16 @@ HELPER
     # double quotes in this ROOT helper and execute on the
     # next staged update. %q makes it inert data; the awk
     # replacement needs no python3 and treats the value as
-    # opaque bytes.
-    local _q
-    _q="$(printf '%q' "${meta_real}")"
-    replace_placeholder "${INST_UPDATE_HELPER}.new" "__META__" "${_q}" \
-        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
-    _q="$(printf '%q' "${INST_DIR_REAL}")"
-    replace_placeholder "${INST_UPDATE_HELPER}.new" "__DIR__" "${_q}" \
-        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
-    _q="$(printf '%q' "${INST_ETC_REAL}")"
-    replace_placeholder "${INST_UPDATE_HELPER}.new" "__ETC__" "${_q}" \
-        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
-    _q="$(printf '%q' "${INST_UNIT}")"
-    replace_placeholder "${INST_UPDATE_HELPER}.new" "__UNIT__" "${_q}" \
-        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
-    replace_placeholder "${INST_UPDATE_HELPER}.new" "__NAME__" "${INST_NAME}" \
+    # opaque bytes. ONE pass for all placeholders (round 12):
+    # sequential passes rescanned inserted values, so a
+    # data_dir containing __DIR__/__NAME__ had its META path
+    # rewritten by the later substitutions.
+    replace_placeholders "${INST_UPDATE_HELPER}.new" \
+        "__META__" "$(printf '%q' "${meta_real}")" \
+        "__DIR__" "$(printf '%q' "${INST_DIR_REAL}")" \
+        "__ETC__" "$(printf '%q' "${INST_ETC_REAL}")" \
+        "__UNIT__" "$(printf '%q' "${INST_UNIT}")" \
+        "__NAME__" "${INST_NAME}" \
         || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
     chmod 0755 "${INST_UPDATE_HELPER}.new"
     chown root:root "${INST_UPDATE_HELPER}.new" 2>/dev/null || true
@@ -3896,8 +3971,7 @@ usage_from_status() { # usage_from_status <node-name>
     local node_name="$1"
     [ -f "${INST_STATUS_FILE}" ] || return 1
     local parsed
-    parsed="$(sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' \
-        -e 's/{/{\n/g' -e 's/}/\n}/g' "${INST_STATUS_FILE}" | awk -v want="${node_name}" '
+    parsed="$(json_split "${INST_STATUS_FILE}" | awk -v want="${node_name}" '
         function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
         {
             line = trim($0)
@@ -4115,6 +4189,61 @@ EOF_LIST
 # uninstall: فقط همان اتصال یا همان نمونه. سرویس و فایل دیگران و
 # اتصال‌های دیگر لمس نمی‌شود.
 # ------------------------------------------------------------------------------
+# connection_data_dir_removable <fs-data-dir>: the deleted
+# connection's whole data dir may move to the backup trash
+# (round 12: a custom contained data_dir such as
+# <instance>/tenants/acme used to fall into the secret-files-
+# only branch and the directory -- usage, applied config,
+# tenant data -- was left behind). Only when it is a real
+# directory inside this instance and is not instance
+# infrastructure (bin/certs/logs/backups/nodes, the shared
+# data/ or data/panels/ parents), not an ancestor of any of
+# those, and not an ancestor of a surviving connection's
+# data_dir/join file or the instance top-level data dir.
+# PANEL_* must already hold only the surviving connections.
+connection_data_dir_removable() {
+    local dir="$1" protected i other
+    [ -d "${dir}" ] && [ ! -L "${dir}" ] || return 1
+    case "${dir}" in
+        "${INST_DIR}/"*) : ;;
+        *) return 1 ;;
+    esac
+    for protected in "${INST_DIR}/data" "${INST_DIR}/data/panels" \
+                     "${INST_DIR}/bin" "${INST_DIR}/certs" \
+                     "${INST_DIR}/logs" "${INST_DIR}/backups" \
+                     "${INST_DIR}/nodes"; do
+        # dir is the protected dir or an ancestor of it.
+        case "${protected}" in
+            "${dir}"|"${dir}/"*) return 1 ;;
+        esac
+        # dir lives inside infrastructure (data/panels/<name>
+        # and other data/<...> subdirs are the connection's
+        # own and stay removable).
+        case "${protected}" in
+            "${INST_DIR}/data"|"${INST_DIR}/data/panels") : ;;
+            *)
+                case "${dir}" in
+                    "${protected}/"*) return 1 ;;
+                esac
+                ;;
+        esac
+    done
+    other="$(instance_data_fs_dir)"
+    case "${other}" in
+        "${dir}"|"${dir}/"*) return 1 ;;
+    esac
+    for i in "${!PANEL_NAMES[@]}"; do
+        other="$(config_fs_path "${PANEL_DATA_DIRS[$i]}")"
+        case "${other}" in
+            "${dir}"|"${dir}/"*) return 1 ;;
+        esac
+        other="$(config_fs_path "${PANEL_JOIN_FILES[$i]}")"
+        case "${other}" in
+            "${dir}/"*) return 1 ;;
+        esac
+    done
+    return 0
+}
 delete_connection() { # delete_connection <gateway> <node>
     VALIDATE_CONFIG=1
     local gateway_name="$1" node_name="$2"
@@ -4196,32 +4325,31 @@ delete_connection() { # delete_connection <gateway> <node>
 
     local secret_dir=""
     if [ "${KEEP_DATA}" != "1" ]; then
-        case "${data_dir}" in
-            "${INST_DIR}/data/panels/"*)
-                if [ -d "${data_dir}" ] && [ ! -L "${data_dir}" ]; then
-                    trash_dir="${backup_dir}/panel-data"
-                    TXN_TRASH_DIR="${trash_dir}"
-                    mv -f "${data_dir}" "${trash_dir}"
+        if connection_data_dir_removable "${data_dir}"; then
+            # Canonical or custom contained data_dir: the whole
+            # directory moves to the backup trash (deleted on
+            # success, restored on rollback).
+            trash_dir="${backup_dir}/panel-data"
+            TXN_TRASH_DIR="${trash_dir}"
+            mv -f "${data_dir}" "${trash_dir}"
+        else
+            # Outside the instance tree (or shared/infrastructure
+            # inside it) the directory itself is not ours to
+            # delete, but the deleted connection's
+            # credential/key/applied-config must not survive:
+            # move exactly those known files to the backup
+            # (deleted on success, restored on rollback).
+            warn "data_dir این اتصال بیرون پوشهٔ نمونه یا مشترک است؛ فقط credential و کلید و وضعیت همان اتصال از آن برداشته می‌شود: ${data_dir}"
+            secret_dir="${backup_dir}/panel-secrets"
+            TXN_SECRET_DIR="${secret_dir}"
+            mkdir -p "${secret_dir}"; chmod 0700 "${secret_dir}"
+            local sf
+            for sf in ${CONNECTION_SECRET_FILES}; do
+                if [ -f "${data_dir}/${sf}" ] && [ ! -L "${data_dir}/${sf}" ]; then
+                    mv -f "${data_dir}/${sf}" "${secret_dir}/${sf}"
                 fi
-                ;;
-            *)
-                # Outside the instance tree the directory itself is
-                # not ours to delete, but the deleted connection's
-                # credential/key/applied-config must not survive:
-                # move exactly those known files to the backup
-                # (deleted on success, restored on rollback).
-                warn "data_dir این اتصال بیرون پوشهٔ نمونه است؛ فقط credential و کلید و وضعیت همان اتصال از آن برداشته می‌شود: ${data_dir}"
-                secret_dir="${backup_dir}/panel-secrets"
-                TXN_SECRET_DIR="${secret_dir}"
-                mkdir -p "${secret_dir}"; chmod 0700 "${secret_dir}"
-                local sf
-                for sf in ${CONNECTION_SECRET_FILES}; do
-                    if [ -f "${data_dir}/${sf}" ] && [ ! -L "${data_dir}/${sf}" ]; then
-                        mv -f "${data_dir}/${sf}" "${secret_dir}/${sf}"
-                    fi
-                done
-                ;;
-        esac
+            done
+        fi
     else
         # داده می‌ماند تا نصب دوباره با همان نام ممکن باشد، ولی کد
         # یک‌بارمصرف و credential/کلید/وضعیت اتصال حذف‌شده نمی‌ماند؛

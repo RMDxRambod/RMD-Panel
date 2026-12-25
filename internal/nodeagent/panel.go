@@ -87,6 +87,16 @@ type panelConnection struct {
 	// defaultTenantKey is this panel's default tenant (internal key)
 	// for unknown source addresses, or "".
 	defaultTenantKey string
+	// pendingPersist is the applied snapshot whose cache write
+	// failed (round 12): the live config is newer than
+	// applied-config.json, so a restart would resurrect the
+	// stale cached config. Kept in memory and retried on every
+	// heartbeat/apply until it lands; persistErr mirrors the
+	// failure into status. Guarded by persistMu, not agent.mu
+	// (the file write + fsync must not stall other panels).
+	persistMu      sync.Mutex
+	pendingPersist *appliedConfig
+	persistErr     string
 
 	// Gate atomics mirror the state routing needs, so the query path
 	// can test servability without taking agent.mu. Refreshed under
