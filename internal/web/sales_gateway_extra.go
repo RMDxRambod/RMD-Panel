@@ -426,10 +426,14 @@ func cubepayCreate(ctx context.Context, cfg *salesGatewayConfig,
 
 func cubepayVerify(ctx context.Context, cfg *salesGatewayConfig,
 	amount int64, order *salesBotOrder, params map[string]any) (bool, string) {
+	// Round 11 (host parity): the authority must be the STORED one
+	// from order creation. The old fallback to the callback's
+	// authority let a caller name the payment, and payment_id —
+	// not covered by the crypto signature — was used as the tx id,
+	// so a signed callback could poison/collide with another
+	// payment's transaction id. The tx id binds to the stored
+	// authority in both branches.
 	authority := order.GatewayRef
-	if authority == "" {
-		authority = gwParamStr(params, "authority")
-	}
 	if authority == "" {
 		return false, ""
 	}
@@ -453,7 +457,7 @@ func cubepayVerify(ctx context.Context, cfg *salesGatewayConfig,
 		if paid < float64(amount) {
 			return false, ""
 		}
-		return true, cubepayTxID(params["payment_id"], authority)
+		return true, "cubepay:" + authority
 	}
 	_, data, err := salesGatewayDo(ctx, salesGatewayRequest{
 		Method:   http.MethodPost,
@@ -465,31 +469,18 @@ func cubepayVerify(ctx context.Context, cfg *salesGatewayConfig,
 		gwString(data["order_id"]) != order.ID {
 		return false, ""
 	}
+	if data["status"] != nil {
+		switch strings.ToLower(gwString(data["status"])) {
+		case "paid", "completed", "success":
+		default:
+			return false, ""
+		}
+	}
 	paid, _ := gwNum(data["amount"])
 	if paid < float64(amount) {
 		return false, ""
 	}
-	// The verify response's payment_id wins, then the callback's:
-	// the same payment verified through either branch records the
-	// same tx id.
-	tx := cubepayTxID(data["payment_id"], authority)
-	if data["payment_id"] == nil {
-		tx = cubepayTxID(params["payment_id"], authority)
-	}
-	return true, tx
-}
-
-// cubepayTxID is the deterministic CubePay transaction id (round
-// 7): "cubepay:<payment_id>" when the gateway named the payment,
-// else "cubepay:<authority>". The crypto-callback branch used to
-// return the raw unsigned payment_id while the server-verify
-// branch returned the authority, so one payment recorded two
-// different tx ids depending on which path verified it.
-func cubepayTxID(paymentID any, authority string) string {
-	if tx := gwCleanRef(paymentID); tx != "" {
-		return "cubepay:" + tx
-	}
-	return "cubepay:" + authority
+	return true, "cubepay:" + authority
 }
 
 // --- Variza ----------------------------------------------------------------

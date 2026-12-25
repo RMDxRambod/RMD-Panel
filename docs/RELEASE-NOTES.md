@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.53
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.53
+
+- **دور یازدهم ممیزی**: تزریق فرمان root از data_dir نود و اجرای .prev با root و checksum جعلی بسته شد (pin ریشه‌مالک)؛ شکست وسط rollback مجموعه قبلی را برمی‌گرداند؛ race چندپنلی نود و alias symlink و قفل publish تننت و GC زیر قفل اصلاح شد؛ نصب نود بدون python3 کار می‌کند؛ marker resolv ریشه‌مالک شد؛ گارد operation سمت shell compare-and-delete گرفت؛ دانلود آپدیت نود روی دیسک پر و دانلود اسکریپت‌ها سقف حجم گرفت؛ systemctl timeout گرفت؛ تست ACME deterministic شد.
+- **پول و امنیت**: بدهی PAYG حذف کاربر دیگر پاک نمی‌شود و روی نود غیرفعال هزینه per-user نیست؛ tx CubePay از authority ذخیره‌شده ساخته می‌شود؛ SubDomain نماینده یکتا و دامنه مستر رد می‌شود؛ flood کال‌بک/مینی‌اپ rate-limit و save فقط dirty گرفت؛ anti-replay initData canonical شد؛ broadcast scope تخلیه‌شده حذف می‌شود؛ کلید Public API revokeشده فوری از کار می‌افتد.
+- **خریدار و هاست**: آپدیت امن و برگشت بکاپ هاست واقعاً اجرا می‌شود؛ دکمه مرده viewer، زمان‌بندی خالی، بستن تیکت، برند بلند، رسید گمشده و تمدید lifetime اصلاح شد؛ کش heartbeat رمز کهنه ندارد و fingerprint ارزان شد؛ آپدیت هاست پیش‌چک دیسک دارد؛ وبهوک DNS timeout و پاسخ‌های شبکه سقف حجم گرفتند؛ مبلغ کارت‌به‌کارت مینی‌اپ کهنه نمی‌ماند؛ لندینگ دامنه نماینده خنثی شد؛ broadcast موفقیت دروغین نمی‌دهد؛ برچسب‌های خام فارسی شدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست. توجه: rollback نصب‌های خیلی قدیمی بدون pin روت عمداً بسته است؛ یک بار آپدیت با نصب‌کننده pin را می‌سازد.
+
+v1.0.53: eleventh audit round. Node data_dir root command injection and root execution of .prev with forgeable checksum closed (root-owned pin), mid-rollback rescue, multi-panel node races, symlink alias isolation, tenant publish lock, GC off the agent lock, python3-free node install, root-owned resolv marker, shell operation guard compare-and-delete, disk-full node update and script download size caps, systemctl timeouts, deterministic ACME test, PAYG deletion debt and disabled-node billing, CubePay tx authority, unique reseller subdomain, callback/mini-app flood limits with dirty-only saves, canonical initData anti-replay, broadcast scope cleanup, instant API key revocation, host safe-update/rollback execution, viewer dead buttons, ticket close state, heartbeat cache freshness, host update disk preflight, webhook DNS timeout, capped network reads, stale card amount, neutral reseller landing, honest broadcast result. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.52
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

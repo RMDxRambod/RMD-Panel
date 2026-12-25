@@ -602,6 +602,90 @@ type salesBotState struct {
 	// loadErr marks a state that could not be read: saving it would
 	// overwrite the real record with an empty one, so save refuses.
 	loadErr error `json:"-"`
+	// savedHash/savedKey are the dirty check (round 11): the hash
+	// of the state as last loaded/saved under savedKey. saveState
+	// used to rewrite (encrypt + fsync) the whole blob on every
+	// call, changed or not — several times per bot update and per
+	// payment callback.
+	savedHash string `json:"-"`
+	savedKey  string `json:"-"`
+}
+
+// salesBotStateHash is the canonical dirty-check hash. Go marshals
+// maps with sorted keys, so equal states hash equal.
+func salesBotStateHash(st *salesBotState) string {
+	if st == nil {
+		return ""
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// markSalesBotStateSaved records the as-stored hash for key.
+func markSalesBotStateSaved(st *salesBotState, key string) {
+	if st == nil {
+		return
+	}
+	st.savedKey = key
+	st.savedHash = salesBotStateHash(st)
+}
+
+// markSalesBotStateLoaded records the dirty baseline at load:
+// clean only when the stored record already equals the loaded
+// struct canonically. A legacy record carrying dropped fields
+// (customer/phone/payment_mode) or pre-migration profiles
+// differs, so the next saveState persists the migration instead
+// of the dirty check skipping it forever.
+func (ws *WebServer) markSalesBotStateLoaded(st *salesBotState, key string) {
+	if st == nil {
+		return
+	}
+	st.savedKey = key
+	st.savedHash = ""
+	if ws.db == nil {
+		return
+	}
+	raw, ok, err := ws.db.GetSettingRaw(key)
+	if err != nil || !ok || len(raw) == 0 {
+		return // absent: first save creates the record
+	}
+	var generic any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		return
+	}
+	canonicalRaw, err := json.Marshal(generic)
+	if err != nil {
+		return
+	}
+	structRaw, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	var structGeneric any
+	if err := json.Unmarshal(structRaw, &structGeneric); err != nil {
+		return
+	}
+	canonicalStruct, err := json.Marshal(structGeneric)
+	if err != nil {
+		return
+	}
+	if string(canonicalRaw) == string(canonicalStruct) {
+		st.savedHash = salesBotStateHash(st)
+	}
+}
+
+// salesBotStateDirty reports whether st differs from its
+// loaded/last-saved snapshot under key. A state with no snapshot
+// (hand-built, or first save) is always dirty.
+func salesBotStateDirty(st *salesBotState, key string) bool {
+	if st == nil || st.savedHash == "" || st.savedKey != key {
+		return true
+	}
+	return salesBotStateHash(st) != st.savedHash
 }
 
 type salesBroadcastRetry struct {
@@ -846,6 +930,7 @@ func (ws *WebServer) loadSalesBotStateErr() (*salesBotState, error) {
 			sub.Profile = sbGamingProfile(sub.Profile)
 		}
 	}
+	ws.markSalesBotStateLoaded(st, salesBotStateKey(ws.salesScope))
 	return st, nil
 }
 
@@ -855,7 +940,14 @@ func (ws *WebServer) saveSalesBotState(st *salesBotState) error {
 	}
 	pruneSalesBotState(st, time.Now().Unix())
 	if ws.db != nil {
-		return ws.db.SetSetting(salesBotStateKey(ws.salesScope), st)
+		key := salesBotStateKey(ws.salesScope)
+		if !salesBotStateDirty(st, key) {
+			return nil // round 11: unchanged — skip the blob rewrite
+		}
+		if err := ws.db.SetSetting(key, st); err != nil {
+			return err
+		}
+		markSalesBotStateSaved(st, key)
 	}
 	return nil
 }

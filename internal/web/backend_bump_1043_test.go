@@ -129,8 +129,11 @@ func TestDashboardDeleteBumpsAfterDeleteAndClosesBilling(t *testing.T) {
 	if _, err := ws.db.GetClientRaw(client.ID); err == nil {
 		t.Error("client still stored after delete")
 	}
-	if _, err := ws.db.GetResellerUserBilling(client.ID); err == nil {
-		t.Error("reseller billing still stored after admin delete")
+	// Round 11: the segment is ended and KEPT (unbilled debt),
+	// not deleted with the client.
+	seg, err := ws.db.GetResellerUserBilling(client.ID)
+	if err != nil || seg == nil || seg.EndedAt == 0 {
+		t.Errorf("reseller billing after admin delete = %+v, %v; want ended segment kept", seg, err)
 	}
 	if got := gatewayVersion(t, ws, "gw-del"); got != before+1 {
 		t.Errorf("gateway version = %d, want %d (bump after delete)", got, before+1)

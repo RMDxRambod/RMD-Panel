@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"whiteprivatedns/internal/httpx"
 	"whiteprivatedns/internal/service"
@@ -345,6 +346,11 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 		// NodeID is read before the delete; the bump lands after
 		// it so the gateway re-pull sees the client gone.
 		before, _ := a.clients.GetClient(id)
+		// Round 11: end (keep) the PAYG segment before the row goes.
+		if err := a.db.EndResellerUserBilling(id, time.Now().Unix()); err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
 		if err := a.clients.DeleteClient(id); err != nil {
 			httpx.WriteClientError(w, err)
 			return

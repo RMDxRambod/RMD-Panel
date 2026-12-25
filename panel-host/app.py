@@ -4104,6 +4104,20 @@ def record_bot_status(conn, status, error="", username=None, now=None,
 # Telegram Bot API (stdlib urllib; token never logged or echoed)
 # --------------------------------------------------------------------------
 
+def _read_limited(resp, limit):
+    """Read at most ``limit`` bytes from a network response.
+
+    resp.read() with no cap let a hostile/broken Telegram or
+    GitHub endpoint (or a MITM on a misconfigured host) stream
+    unbounded data into memory. Raises ValueError past the
+    cap; callers already treat that as a failed call."""
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(
+            "response larger than %d bytes" % limit)
+    return data
+
+
 def telegram_api_call(token, method, payload=None, timeout=15,
                       transport=None):
     """Call the Bot API. Returns the `result`; raises RuntimeError with a
@@ -4122,7 +4136,8 @@ def telegram_api_call(token, method, payload=None, timeout=15,
                 data=json.dumps(payload or {}).encode("utf-8"),
                 headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(request, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(_read_limited(
+                    resp, 1024 * 1024).decode("utf-8"))
     except RuntimeError:
         raise
     except Exception as exc:
@@ -4181,7 +4196,8 @@ def telegram_send_document(token, chat_id, filename, content, caption="",
                     "Content-Type": "multipart/form-data; boundary=%s"
                     % boundary})
             with urllib.request.urlopen(request, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(_read_limited(
+                    resp, 1024 * 1024).decode("utf-8"))
     except RuntimeError:
         raise
     except Exception as exc:
@@ -6913,6 +6929,7 @@ PAGE_JS = """
    data-confirm-body/-title/-ok; confirming submits its own form
    (CSRF field included), cancelling submits nothing. */
 var pendingConfirmForm=null;
+var pendingConfirmSubmitter=null;
 var modalReturnFocus=null;
 function openModal(m){
   modalReturnFocus=document.activeElement;
@@ -6922,6 +6939,7 @@ function openModal(m){
   if(f)setTimeout(function(){f.focus()},60);}
 function closeModal(m){
   m.classList.remove('open');pendingConfirmForm=null;
+  pendingConfirmSubmitter=null;
   if(modalReturnFocus&&modalReturnFocus.focus)
     modalReturnFocus.focus();
   modalReturnFocus=null;}
@@ -6983,7 +7001,14 @@ document.addEventListener('click',function(e){
     e.preventDefault();
     var cm=document.getElementById('confirm-modal');
     pendingConfirmForm=confirmBtn.closest('form');
-    if(!cm||!pendingConfirmForm){pendingConfirmForm=null;return;}
+    /* The trigger is usually the submit button carrying the
+       action (name="action" value="apply"/"rollback"/...);
+       remember it so confirming submits WITH that name/value.
+       form.submit() alone drops the submitter, so the server
+       saw no action and the button looked dead. */
+    pendingConfirmSubmitter=confirmBtn;
+    if(!cm||!pendingConfirmForm){pendingConfirmForm=null;
+      pendingConfirmSubmitter=null;return;}
     cm.querySelector('[data-confirm-title]').textContent=
       confirmBtn.getAttribute('data-confirm-title')||'';
     cm.querySelector('[data-confirm-text]').textContent=
@@ -7006,9 +7031,38 @@ document.addEventListener('click',function(e){
        pendingConfirmForm (cancel semantics), so reading it
        afterwards made every confirm button dead. */
     var form=pendingConfirmForm;pendingConfirmForm=null;
+    var submitter=pendingConfirmSubmitter;
+    pendingConfirmSubmitter=null;
     var okModal=confirmOk.closest('.modal');
     if(okModal)closeModal(okModal);
-    if(form)form.submit();
+    if(form){
+      /* requestSubmit(submitter) runs native validation and
+         includes the submitter's name/value (and formaction /
+         formnovalidate overrides). form.submit() does neither.
+         Fallback for engines without it: validate explicitly,
+         then carry the submitter in a hidden field. */
+      if(form.requestSubmit){
+        try{form.requestSubmit(submitter||undefined);}
+        catch(e){
+          /* Trigger was not a submit button: carry its
+             name/value hidden, still through requestSubmit
+             so validation runs. */
+          if(submitter&&submitter.name){
+            var h2=document.createElement('input');
+            h2.type='hidden';h2.name=submitter.name;
+            h2.value=submitter.value||'';
+            form.appendChild(h2);}
+          form.requestSubmit();}
+      }else{
+        if(form.reportValidity&&!form.reportValidity())return;
+        if(submitter&&submitter.name){
+          var hidden=document.createElement('input');
+          hidden.type='hidden';hidden.name=submitter.name;
+          hidden.value=submitter.value||'';
+          form.appendChild(hidden);}
+        form.submit();
+      }
+    }
     return;
   }
   document.querySelectorAll('details.menu-wrap[open],details.profile[open]')
@@ -8326,16 +8380,52 @@ def _webhook_is_loopback_host(host):
         return False
 
 
-def _webhook_resolve(host, port):
-    """All IPs a webhook host resolves to (tests monkeypatch)."""
+_WEBHOOK_RESOLVE_SLOTS = threading.BoundedSemaphore(8)
+
+
+def _webhook_resolve(host, port, timeout=None):
+    """All IPs a webhook host resolves to (tests monkeypatch).
+
+    getaddrinfo has no timeout of its own: a hung resolver
+    used to block the delivery past its lease, so another
+    worker re-claimed and sent the same event again while
+    the first send was still in flight (duplicate delivery).
+    Resolve on a daemon thread bounded by ``timeout``; the
+    semaphore caps how many hung resolvers can pile up."""
     import socket
-    infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
-    ips = []
-    for info in infos:
-        ip = info[4][0]
-        if ip not in ips:
-            ips.append(ip)
-    return ips
+
+    def _lookup():
+        infos = socket.getaddrinfo(
+            host, port, proto=socket.IPPROTO_TCP)
+        ips = []
+        for info in infos:
+            ip = info[4][0]
+            if ip not in ips:
+                ips.append(ip)
+        return ips
+
+    if not timeout or timeout <= 0:
+        return _lookup()
+    if not _WEBHOOK_RESOLVE_SLOTS.acquire(blocking=False):
+        raise TimeoutError("webhook DNS resolution busy")
+    result = {}
+
+    def _run():
+        try:
+            result["ips"] = _lookup()
+        except BaseException as exc:  # noqa: BLE001 - re-raised
+            result["error"] = exc
+        finally:
+            _WEBHOOK_RESOLVE_SLOTS.release()
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError("webhook DNS resolution timed out")
+    if "error" in result:
+        raise result["error"]
+    return result.get("ips") or []
 
 
 def valid_webhook_url(url, allow_loopback=False):
@@ -8489,12 +8579,17 @@ def _webhook_http_post(app, url, body_bytes, headers, timeout=10):
     if parsed.scheme == "http" and not loopback:
         raise ValueError("webhook url must be https")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    # One deadline for DNS + connect + TLS + response: DNS
+    # used to sit outside it with no timeout at all.
+    deadline = time.monotonic() + max(1.0, float(timeout))
     try:
         literal = ipaddress.ip_address(host)
         ips = [host]
     except ValueError:
         literal = None
-        ips = _webhook_resolve(host, port)
+        ips = _webhook_resolve(
+            host, port,
+            timeout=max(0.1, deadline - time.monotonic()))
     # Cap the fan-out: a host resolving to hundreds of IPs
     # must not turn one delivery into hundreds of connects.
     ips = ips[:4]
@@ -8513,7 +8608,6 @@ def _webhook_http_post(app, url, body_bytes, headers, timeout=10):
     if parsed.query:
         path += "?" + parsed.query
     last_exc = None
-    deadline = time.monotonic() + max(1.0, float(timeout))
     for value in ips:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -8527,6 +8621,8 @@ def _webhook_http_post(app, url, body_bytes, headers, timeout=10):
                 context = ssl.create_default_context()
                 sock = context.wrap_socket(
                     sock, server_hostname=host)
+                sock.settimeout(max(
+                    0.1, deadline - time.monotonic()))
             conn = http.client.HTTPConnection(
                 host, port,
                 timeout=max(0.1, deadline - time.monotonic()))
@@ -8577,11 +8673,21 @@ def process_webhook_deliveries(app, conn, now=None, limit=20):
     for row in rows:
         if time.monotonic() >= deadline:
             break
+        # Refresh the clock per row: `now` was captured before
+        # the batch, so a slow batch claimed later rows with a
+        # lease already in the past -- another worker could
+        # re-claim and send the same event concurrently.
+        try:
+            now = max(now, int(app.now()))
+        except Exception:
+            pass
         # Atomic claim: exactly one worker moves the delivery to
         # 'sending' with a lease in next_attempt_at; a crash mid-
         # send is recovered when the lease expires. Money events
         # (order.paid / wallet.charged) can no longer be sent
-        # twice by concurrent workers.
+        # twice by concurrent workers. The send itself is
+        # bounded (DNS+connect+TLS+response <= 10s), far inside
+        # the 120s lease, so expiry mid-send cannot duplicate.
         lease_until = now + 120
         lease_token = secrets.token_hex(8)
         try:
@@ -14314,38 +14420,67 @@ def _gateway_config_fingerprint(conn, gateway):
     built config, so the hash cache stays correct even if a
     mutation path forgot to bump config_version (a disabled
     buyer must not keep serving from a stale "unchanged").
-    Selecting the relevant columns is far cheaper than
-    building + hashing the full config and billing every
-    reseller. Volatile usage counters are excluded."""
+
+    Scoped to THIS gateway and to the resellers its users (or
+    its owner) actually reference, and to the settings keys
+    the config builder reads -- the old version hashed every
+    reseller, every reseller_node and every setting (logo
+    data-URLs included) on every heartbeat, yet still missed
+    reg_password_enc, so a regenerated registration password
+    could serve stale from cache for up to 24h. Volatile
+    usage counters are excluded; wallet balance enters only
+    as its sign (the config only cares balance > 0)."""
     try:
-        parts = []
+        gid = gateway["id"]
+        referenced = (
+            "(SELECT DISTINCT u.reseller_id FROM node_users u "
+            "JOIN nodes n ON n.id=u.node_id "
+            "WHERE n.gateway_id=? AND u.reseller_id<>'')")
+        owner = ("(SELECT owner_reseller_id FROM gateways "
+                 "WHERE id=?)")
         queries = (
-            ("SELECT enabled,approval_status,domain,server_ip,"
-             "config_version,cache_flush_seq FROM gateways "
-             "WHERE id=?", (gateway["id"],)),
-            ("SELECT id,tenant_id,plan,enabled,sni_domains,"
-             "registered_user_ips,default_node_done FROM nodes "
-             "WHERE gateway_id=? ORDER BY id", (gateway["id"],)),
-            ("SELECT u.id,u.node_id,u.username,u.plan,u.enabled,"
-             "u.expires_at,u.traffic_cap_bytes,u.max_clients,"
-             "u.registered_ip,u.reseller_id,u.sub_token_hash,"
-             "u.telegram_user_id FROM node_users u JOIN nodes n "
+            ("SELECT name,enabled,approval_status,"
+             "owner_reseller_id,config_version,cache_flush_seq,"
+             "doh_enabled,dot_enabled,acme_domain,acme_email,"
+             "acme_seq FROM gateways WHERE id=?", (gid,)),
+            ("SELECT rowid,id,tenant_id,name,plan,enabled,"
+             "sni_domains,registered_user_ips FROM nodes "
+             "WHERE gateway_id=? ORDER BY rowid", (gid,)),
+            ("SELECT u.rowid,u.id,u.node_id,u.customer,"
+             "u.username,u.plan,u.enabled,u.expires_at,"
+             "u.traffic_cap_bytes,u.max_clients,"
+             "u.registered_ip,u.reseller_id,u.sub_token_enc,"
+             "u.reg_password_enc,u.download_enabled,"
+             "u.custom_policies,u.note,u.traffic_reset_cycle,"
+             "u.usage_reset_at FROM node_users u JOIN nodes n "
              "ON n.id=u.node_id WHERE n.gateway_id=? "
-             "ORDER BY u.id", (gateway["id"],)),
-            ("SELECT reseller_id,node_id FROM reseller_nodes "
-             "ORDER BY reseller_id,node_id", ()),
-            ("SELECT id,enabled,expires_at,node_mode,"
-             "allowed_plans FROM resellers ORDER BY id", ()),
+             "ORDER BY u.rowid", (gid,)),
+            ("SELECT id,enabled,expires_at FROM resellers "
+             "WHERE id IN " + referenced + " OR id=" + owner +
+             " ORDER BY id", (gid, gid)),
             ("SELECT reseller_id,billing_mode,suspended,"
-             "trial_ends_at FROM reseller_wallets "
-             "ORDER BY reseller_id", ()),
-            ("SELECT key,value FROM settings ORDER BY key", ()),
+             "trial_ends_at,CASE WHEN balance_micro>0 THEN 1 "
+             "ELSE 0 END FROM reseller_wallets "
+             "WHERE reseller_id IN " + referenced +
+             " OR reseller_id=" + owner +
+             " ORDER BY reseller_id", (gid, gid)),
+            ("SELECT key,value FROM settings WHERE key IN "
+             "('plan_rules_json','access_allow_all',"
+             "'custom_blocked_domains','custom_direct_domains',"
+             "'node_upstreams','rate_limit_qps',"
+             "'dns_sales_payg_display_dns_price',"
+             "'dns_sales_payg_fixed_hourly',"
+             "'dns_sales_payg_user_hourly',"
+             "'dns_sales_payg_min_charge') ORDER BY key", ()),
         )
+        digest = hashlib.sha256()
         for sql, params in queries:
-            rows = conn.execute(sql, params).fetchall()
-            parts.append(repr([tuple(row) for row in rows]))
-        return hashlib.sha256(
-            "\n".join(parts).encode("utf-8")).hexdigest()
+            digest.update(b"\x00")
+            for row in conn.execute(sql, params):
+                digest.update(
+                    repr(tuple(row)).encode("utf-8"))
+                digest.update(b"\x01")
+        return digest.hexdigest()
     except Exception:
         return ""
 
@@ -15976,7 +16111,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.52"
+PANEL_VERSION = "1.0.53"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -16013,7 +16148,8 @@ def fetch_panel_update(opener=None):
     try:
         with open_url("https://api.github.com/repos/%s/"
                       "releases/latest" % UPDATE_REPO) as resp:
-            release = json.loads(resp.read().decode("utf-8"))
+            release = json.loads(_read_limited(
+                    resp, 2 * 1024 * 1024).decode("utf-8"))
         assets = {a.get("name"): a.get("browser_download_url")
                   for a in release.get("assets") or []
                   if isinstance(a, dict)}
@@ -16021,14 +16157,16 @@ def fetch_panel_update(opener=None):
         version_url = assets.get("panel-version.json") or ""
         if _safe_update_url(version_url):
             with open_url(version_url) as resp:
-                info = json.loads(resp.read().decode("utf-8"))
+                info = json.loads(_read_limited(
+                    resp, 64 * 1024).decode("utf-8"))
             version = str(info.get("version") or version)
         zip_url = assets.get(PANEL_ZIP_ASSET) or ""
         sums_url = assets.get("SHA256SUMS.txt") or ""
         sha = ""
         if _safe_update_url(sums_url):
             with open_url(sums_url) as resp:
-                sums = resp.read().decode("utf-8", "replace")
+                sums = _read_limited(
+                    resp, 256 * 1024).decode("utf-8", "replace")
             for line in sums.splitlines():
                 bits = line.split()
                 if len(bits) >= 2 and \
@@ -16862,6 +17000,95 @@ def _touch_restart(app, install_dir):
         pass
 
 
+def _tree_size_bytes(root, app=None, install_dir=None):
+    """Total size of the code tree a backup would snapshot."""
+    protected = (_update_protected_paths(app, install_dir)
+                 if app is not None and install_dir else [])
+    total = 0
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs
+                   if d not in _UPDATE_SKIP_DIRS
+                   and not os.path.islink(os.path.join(base, d))
+                   and not _is_protected_rel(
+                       os.path.relpath(os.path.join(base, d),
+                                       root), protected)]
+        for name in files:
+            full = os.path.join(base, name)
+            if os.path.islink(full) or _is_protected_rel(
+                    os.path.relpath(full, root), protected):
+                continue
+            try:
+                total += os.path.getsize(full)
+            except OSError:
+                pass
+    return total
+
+
+def _update_disk_shortfall(app, install_dir, payload):
+    """'' when the disk can hold the whole update, else a
+    Persian explanation. Peak usage is the SUM of everything
+    alive at once: the pre-update backup zip, the extracted
+    new tree, the DB copy the migration check runs on, and
+    (on failure) the extracted rollback tree beside the new
+    staging tree, plus the sync's in-place copy. Locations on
+    the same filesystem are summed together; different
+    filesystems are checked against their own free space.
+    Without this, a nearly-full disk failed mid-sync and the
+    rollback itself ran out of space half-restored."""
+    import shutil
+    import tempfile
+    import zipfile
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            expanded = sum(
+                info.file_size for info in zf.infolist()
+                if info.filename.replace("\\", "/").startswith(
+                    "panel-host/"))
+    except Exception:
+        # Not a readable zip: extraction will fail cleanly
+        # before sync; reserve the payload size as a floor.
+        expanded = len(payload or b"")
+    current = _tree_size_bytes(install_dir, app, install_dir)
+    try:
+        db_size = os.path.getsize(app.cfg.get("db_path") or "")
+    except OSError:
+        db_size = 0
+    margin = 8 * 1024 * 1024
+    needs = [
+        # (directory, bytes that must be free there at peak)
+        (_update_backup_dir(app), current + margin),
+        (tempfile.gettempdir(),
+         expanded + current + db_size + margin),
+        (install_dir, expanded + margin),
+    ]
+    by_device = {}
+    for path, needed in needs:
+        probe = path
+        while probe and not os.path.exists(probe):
+            probe = os.path.dirname(probe)
+        if not probe:
+            continue
+        try:
+            device = os.stat(probe).st_dev
+            free = shutil.disk_usage(probe).free
+        except OSError:
+            continue
+        entry = by_device.setdefault(
+            device, {"needed": 0, "free": free, "path": probe})
+        entry["needed"] += needed
+        entry["free"] = min(entry["free"], free)
+    for entry in by_device.values():
+        if entry["free"] < entry["needed"]:
+            return ("فضای دیسک کافی نیست: برای آپدیت امن حدود "
+                    "%s فضای خالی لازم است (بکاپ + استخراج نسخه "
+                    "جدید + کپی دیتابیس + برگشت احتمالی) ولی فقط "
+                    "%s خالی است. اول فضا آزاد کنید؛ چیزی تغییر "
+                    "نکرد و نسخه در لیست سیاه نرفت."
+                    % (human_bytes(entry["needed"]),
+                       human_bytes(entry["free"])))
+    return ""
+
+
 def apply_panel_update(app, conn, opener=None, install_dir=None):
     """Download, verify, back up, install, rollback on failure.
 
@@ -16926,17 +17153,22 @@ def _apply_panel_update_locked(app, conn, opener=None,
     if hashlib.sha256(payload).hexdigest() != status["sha256"]:
         return False, ("SHA256 زیپ با چک‌سام رسمی یکی نیست؛ "
                        "آپدیت متوقف شد و چیزی تغییر نکرد.")
+    shortfall = _update_disk_shortfall(app, install_dir, payload)
+    if shortfall:
+        return False, shortfall
     try:
         backup_path = _create_update_backup(app, install_dir)
     except Exception:
         return False, "بکاپ قبل از آپدیت ساخته نشد؛ آپدیت متوقف شد."
     staging = tempfile.mkdtemp(prefix="rmd-update-")
+    sync_started = False
     try:
         _extract_update_zip(payload, staging,
                             strip_prefix="panel-host/",
                             max_total=100 * 1024 * 1024)
         _compile_staged_panel(staging)
         _verify_staged_panel(app, conn, staging, status["version"])
+        sync_started = True
         _sync_staged_panel(
             staging, install_dir,
             _update_protected_paths(app, install_dir),
@@ -16963,6 +17195,33 @@ def _apply_panel_update_locked(app, conn, opener=None,
             _subprocess.TimeoutExpired))
         if not transient:
             _blacklist_version(conn, status.get("version"))
+        if not sync_started:
+            # Extract/compile/verify failed before the install
+            # tree was touched: there is nothing to roll back.
+            # Restoring anyway rewrote the whole tree (and on a
+            # full disk could itself fail half-way, turning a
+            # clean no-op failure into a half-restored panel).
+            # Drop the redundant snapshot so the previous
+            # rollback backup stays the kept one.
+            try:
+                if os.path.dirname(os.path.abspath(
+                        backup_path)) == os.path.abspath(
+                        _update_backup_dir(app)):
+                    os.remove(backup_path)
+            except OSError:
+                pass
+            if transient:
+                return False, (
+                    "آپدیت به‌خاطر خطای گذرای هاست ناموفق بود "
+                    "(%s)؛ نصب شروع نشده بود و چیزی تغییر نکرد. "
+                    "نسخه %s در لیست سیاه نرفت و قابل تلاش "
+                    "دوباره است."
+                    % (exc, status.get("version")))
+            return False, (
+                "آپدیت خراب شد (%s)؛ نصب شروع نشده بود و چیزی "
+                "تغییر نکرد. نسخه %s در لیست سیاه رفت تا دوباره "
+                "خودکار نصب نشود."
+                % (exc, status.get("version")))
         try:
             _restore_backup_zip(app, backup_path, install_dir)
         except Exception as rollback_exc:
@@ -17310,7 +17569,8 @@ def fetch_latest_release_update(arch, opener=None):
         with open_url(
                 "https://api.github.com/repos/%s/releases/latest"
                 % UPDATE_REPO) as resp:
-            release = json.loads(resp.read().decode("utf-8"))
+            release = json.loads(_read_limited(
+                    resp, 2 * 1024 * 1024).decode("utf-8"))
         version = str(release.get("tag_name") or "")[:64]
         assets = {a.get("name"): a.get("browser_download_url")
                   for a in release.get("assets") or []
@@ -17321,7 +17581,8 @@ def fetch_latest_release_update(arch, opener=None):
                 or not sums_url.startswith("https://"):
             return None
         with open_url(sums_url) as resp:
-            sums = resp.read().decode("utf-8", "replace")
+            sums = _read_limited(
+                    resp, 256 * 1024).decode("utf-8", "replace")
     except Exception:
         return None
     for line in sums.splitlines():
@@ -20217,18 +20478,24 @@ def handle_admin_users(app, req, conn):
                                "b-disabled"),
                   "expired": ("Expired" if en else "منقضی", "b-expired")}
         slabel, scss = labels[status]
-        menu = ['<button class="menu-item" type="button" '
-                'data-open="edit-user-%s">%s</button>'
-                % (uid, "Edit / renew" if en else "ویرایش / تمدید")]
-        if not _is_viewer(req):
-            menu.append(menu_link("/sub/%s" % esc(
+        # Viewer is read-only: the edit/add modals are not
+        # rendered for it below, so rendering their opener
+        # buttons (or any mutating menu action) left dead
+        # controls on the page. Hide the whole action menu.
+        viewer = _is_viewer(req)
+        menu = [] if viewer else [
+            '<button class="menu-item" type="button" '
+            'data-open="edit-user-%s">%s</button>'
+            % (uid, "Edit / renew" if en else "ویرایش / تمدید"),
+            menu_link("/sub/%s" % esc(
                 ensure_user_sub_token(app, conn, user)),
-                "Subscription page" if en else "صفحهٔ اشتراک"))
-        menu += [
-                menu_action(
-                    csrf, "/admin/nodes/users/%s/extend" % uid,
-                    "Extend 30 days" if en else "تمدید ۳۰ روزه")]
-        if user["enabled"]:
+                "Subscription page" if en else "صفحهٔ اشتراک"),
+            menu_action(
+                csrf, "/admin/nodes/users/%s/extend" % uid,
+                "Extend 30 days" if en else "تمدید ۳۰ روزه")]
+        if viewer:
+            pass
+        elif user["enabled"]:
             menu.append(menu_action(
                 csrf, "/admin/nodes/users/%s/disable" % uid,
                 "Disable" if en else "غیرفعال‌کردن",
@@ -20241,13 +20508,14 @@ def handle_admin_users(app, req, conn):
             menu.append(menu_action(
                 csrf, "/admin/nodes/users/%s/enable" % uid,
                 "Enable" if en else "فعال‌کردن"))
-        menu.append("")
-        menu.append(menu_action(
-            csrf, "/admin/nodes/users/%s/delete" % uid,
-            "Delete" if en else "حذف", danger=True,
-            confirm=("Delete this user?" if en else
-                     "این کاربر حذف شود؟"),
-            confirm_ok="Delete" if en else "حذف"))
+        if not viewer:
+            menu.append("")
+            menu.append(menu_action(
+                csrf, "/admin/nodes/users/%s/delete" % uid,
+                "Delete" if en else "حذف", danger=True,
+                confirm=("Delete this user?" if en else
+                         "این کاربر حذف شود؟"),
+                confirm_ok="Delete" if en else "حذف"))
         # Creator label beside the user: reseller-created users
         # say so in plain words; admin-created users carry no
         # reseller label at all.
@@ -20301,7 +20569,7 @@ def handle_admin_users(app, req, conn):
                esc(fmt_ts(user["expires_at"], lang))
                if user["expires_at"] else "—",
                "Status" if en else "وضعیت", scss, slabel,
-               dots_menu(menu)))
+               dots_menu(menu) if menu else ""))
         cap_gb = (user["traffic_cap_bytes"] or 0) / float(1024 ** 3)
         expires_value = ""
         if user["expires_at"]:
@@ -20365,14 +20633,15 @@ def handle_admin_users(app, req, conn):
         + _created_user_delivery(
             app, conn, req, lang, rows_data, "/admin/nodes/users")
         + '<div class="page-head"><div><h1>%s</h1>'
-        '<div class="sub">%s</div></div>'
-        '<button class="btn" type="button" '
-        'data-open="add-user-modal">+ %s</button></div>'
+        '<div class="sub">%s</div></div>%s</div>'
         % (t(lang, "users"),
            ("Assigned users across all gateways and resellers."
             if en else
             "کاربران اختصاص‌یافته روی همهٔ سرورهای نود و نماینده‌ها."),
-           "Add user" if en else "افزودن کاربر")
+           "" if _is_viewer(req) else
+           '<button class="btn" type="button" '
+           'data-open="add-user-modal">+ %s</button>'
+           % ("Add user" if en else "افزودن کاربر"))
         + '<div class="stats">%s%s%s%s</div>'
         % (stat("Total" if en else "کل", len(rows_data)),
            stat("Active" if en else "فعال", counts["active"]),
@@ -22678,10 +22947,12 @@ padding:24px;margin-top:16px;animation:rise .5s ease both}
 to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;
 transition:none!important}}
-.brand{text-align:center;position:relative;z-index:1}
+.brand{text-align:center;position:relative;z-index:1;max-width:100%}
 .brand img{width:76px;height:76px;object-fit:cover;object-position:left center;border-radius:20px}
-.brand h1{margin:8px 0 0;font-size:27px;font-weight:900}
-.slogan{color:__MUTED__;margin:2px 0 0}
+.brand h1{margin:8px 0 0;font-size:27px;font-weight:900;
+max-width:100%;overflow-wrap:anywhere;word-break:break-word}
+.slogan{color:__MUTED__;margin:2px 0 0;max-width:100%;
+overflow-wrap:anywhere;word-break:break-word}
 .lang{position:relative;z-index:1;text-align:end;font-size:13px}
 .pill{display:inline-block;padding:3px 14px;border-radius:999px;
 background:__ACCENT__22;color:__ACCENT__;font-weight:700;font-size:13px}
@@ -23667,13 +23938,23 @@ def ensure_user_reg_password(app, conn, user):
 
 
 def regenerate_user_reg_password(app, conn, user):
-    """Replace the IP-registration password; the old one stops working."""
+    """Replace the IP-registration password; the old one stops working.
+
+    Bumps the owning gateway's config_version in the same
+    commit: without it the heartbeat hash cache could keep
+    answering "unchanged" with the old register_secret until
+    its 24h validity expired."""
     raw = secrets.token_urlsafe(9)
     conn.execute(
         "UPDATE node_users SET reg_password_hash=?,"
         "reg_password_enc=?,updated_at=? WHERE id=?",
         (node_secret_hash(raw), encrypt_secret(app, raw),
          app.now(), user["id"]))
+    conn.execute(
+        "UPDATE gateways SET config_version=config_version+1,"
+        "updated_at=? WHERE id=(SELECT gateway_id FROM nodes "
+        "WHERE id=(SELECT node_id FROM node_users WHERE id=?))",
+        (app.now(), user["id"]))
     conn.commit()
     return raw
 
@@ -28641,9 +28922,13 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             return _rest_ok(req, 200,
                             {"ticket": _rest_ticket_json(ticket, identity)})
         if method == "POST" and match.group(2) == "close":
+            # Closed without a reply is 'closed', never
+            # 'answered'; an already-answered ticket keeps its
+            # answered status/reply.
             conn.execute(
-                "UPDATE sales_tickets SET status='answered',"
-                "answered_at=?,answered_by=? WHERE id=?",
+                "UPDATE sales_tickets SET status='closed',"
+                "answered_at=?,answered_by=? WHERE id=? AND "
+                "status='open'",
                 (now, "api:%s" % identity["id"], ticket["id"]))
             conn.commit()
             fresh = conn.execute(

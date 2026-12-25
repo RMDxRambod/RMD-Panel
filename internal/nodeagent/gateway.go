@@ -66,113 +66,98 @@ const (
 //   - Registered nowhere: the configured default tenant, else a single
 //     enabled allow_all tenant, else refused. Several allow_all tenants
 //     with no default is ambiguous by construction and refuses.
-func (rt *routingTable) route(ip, domain string) (*tenantRuntime, routeOutcome) {
+//
+// route decides from each tenant's atomic state snapshot
+// (round 11): no publish lock is taken for any tenant, so a
+// publish in progress -- or a writer queued on one tenant --
+// never stalls routing for the others. The returned state
+// is the exact snapshot the decision was made from; callers
+// serve through its handler/matcher.
+func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, routeOutcome) {
 	if rt == nil {
-		return nil, routeUnknown
+		return nil, nil, routeUnknown
 	}
 	type candidate struct {
 		tenant *tenantRuntime
+		state  *tenantState
 		client *database.Client
 	}
 	var enabled, disabled []candidate
 	for _, id := range rt.order {
 		t := rt.tenants[id]
-		c := t.registeredClient(ip)
+		st := t.loadState()
+		c := registeredClientInState(st, ip)
 		if c == nil {
 			continue
 		}
-		if t.servable() {
-			enabled = append(enabled, candidate{t, c})
+		if t.servableState(st) {
+			enabled = append(enabled, candidate{t, st, c})
 		} else {
-			disabled = append(disabled, candidate{t, c})
+			disabled = append(disabled, candidate{t, st, c})
 		}
 	}
 	switch {
 	case len(enabled) == 1:
-		return enabled[0].tenant, routeOK
+		return enabled[0].tenant, enabled[0].state, routeOK
 	case len(enabled) > 1:
-		var strong []*tenantRuntime
+		var strong []candidate
 		for _, cand := range enabled {
-			action, _ := cand.tenant.currentMatcher().MatchForClientProfile(domain, cand.client.ProfilePlan, cand.client.CustomPolicies)
+			action, _ := cand.state.matcher.MatchForClientProfile(domain, cand.client.ProfilePlan, cand.client.CustomPolicies)
 			if action == matcher.ActionProxy || action == matcher.ActionBlock {
-				strong = append(strong, cand.tenant)
+				strong = append(strong, cand)
 			}
 		}
 		if len(strong) == 1 {
-			return strong[0], routeOK
+			return strong[0].tenant, strong[0].state, routeOK
 		}
 		if len(strong) > 1 {
-			return nil, routeAmbiguous
+			return nil, nil, routeAmbiguous
 		}
 		for _, cand := range enabled {
 			if !cand.tenant.clients.QuotaExceeded(cand.client) {
-				return cand.tenant, routeOK
+				return cand.tenant, cand.state, routeOK
 			}
 		}
-		return enabled[0].tenant, routeOK // handler/proxy will refuse on quota
+		return enabled[0].tenant, enabled[0].state, routeOK // handler/proxy will refuse on quota
 	case len(disabled) > 0:
-		return nil, routeDisabled
+		return nil, nil, routeDisabled
 	}
 	// Unknown address. Each panel may name a default tenant; with
 	// several panels' defaults servable at once there is no safe
 	// guess about which customer an unknown address belongs to, so
 	// it refuses as ambiguous instead of leaking into one of them.
 	if len(rt.defaultTenantIDs) > 0 {
-		var defaults []*tenantRuntime
+		var defaults []candidate
 		for _, id := range rt.defaultTenantIDs {
-			if t, ok := rt.tenants[id]; ok && t.servable() {
-				defaults = append(defaults, t)
+			if t, ok := rt.tenants[id]; ok {
+				if st := t.loadState(); t.servableState(st) {
+					defaults = append(defaults, candidate{tenant: t, state: st})
+				}
 			}
 		}
 		if len(defaults) == 1 {
-			return defaults[0], routeOK
+			return defaults[0].tenant, defaults[0].state, routeOK
 		}
 		if len(defaults) > 1 {
-			return nil, routeAmbiguous
+			return nil, nil, routeAmbiguous
 		}
-		return nil, routeUnknown
+		return nil, nil, routeUnknown
 	}
-	var allowAll []*tenantRuntime
+	var allowAll []candidate
 	for _, id := range rt.order {
 		t := rt.tenants[id]
-		if t.servable() && t.clients.IsAllowAll() {
-			allowAll = append(allowAll, t)
+		st := t.loadState()
+		if t.servableState(st) && st.remote.AllowAll {
+			allowAll = append(allowAll, candidate{tenant: t, state: st})
 		}
 	}
 	if len(allowAll) == 1 {
-		return allowAll[0], routeOK
+		return allowAll[0].tenant, allowAll[0].state, routeOK
 	}
 	if len(allowAll) > 1 {
-		return nil, routeAmbiguous
+		return nil, nil, routeAmbiguous
 	}
-	return nil, routeUnknown
-}
-
-// routeAndLock routes under every tenant's publish read lock
-// (round 10) and keeps the chosen tenant's lock held for the
-// caller to serve under: routing reads clients/matcher/
-// allow_all, and a snapshot publish must not interleave with
-// either the decision or the serve. Non-chosen tenants are
-// unlocked before returning; on a non-OK outcome everything is
-// unlocked and the returned func is a no-op.
-func (rt *routingTable) routeAndLock(ip, domain string) (*tenantRuntime, routeOutcome, func()) {
-	noop := func() {}
-	if rt == nil {
-		return nil, routeUnknown, noop
-	}
-	for _, id := range rt.order {
-		rt.tenants[id].publishMu.RLock()
-	}
-	tenant, outcome := rt.route(ip, domain)
-	for _, id := range rt.order {
-		if outcome != routeOK || rt.tenants[id] != tenant {
-			rt.tenants[id].publishMu.RUnlock()
-		}
-	}
-	if outcome != routeOK || tenant == nil {
-		return tenant, outcome, noop
-	}
-	return tenant, outcome, tenant.publishMu.RUnlock
+	return nil, nil, routeUnknown
 }
 
 // gatewayDNSHandler is the single DNS entry point (53 UDP/TCP, plus DoT
@@ -200,8 +185,7 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 	if r != nil && len(r.Question) == 1 {
 		domain = strings.TrimSuffix(strings.ToLower(r.Question[0].Name), ".")
 	}
-	tenant, outcome, unlock := g.agent.table.Load().routeAndLock(clientIP, domain)
-	defer unlock()
+	tenant, state, outcome := g.agent.table.Load().route(clientIP, domain)
 	if outcome != routeOK || tenant == nil {
 		g.agent.refusedDNS.Add(1)
 		resp := new(dns.Msg)
@@ -209,7 +193,7 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 		_ = w.WriteMsg(resp)
 		return
 	}
-	h := tenant.currentHandler()
+	h := state.handler
 	if proto != "" {
 		h.ServeWithProto(proto).ServeDNS(w, r)
 		return
@@ -223,15 +207,14 @@ func (g *gatewayDNSHandler) processQuery(r *dns.Msg, clientIP string) *dns.Msg {
 	if r != nil && len(r.Question) == 1 {
 		domain = strings.TrimSuffix(strings.ToLower(r.Question[0].Name), ".")
 	}
-	tenant, outcome, unlock := g.agent.table.Load().routeAndLock(clientIP, domain)
-	defer unlock()
+	tenant, state, outcome := g.agent.table.Load().route(clientIP, domain)
 	if outcome != routeOK || tenant == nil {
 		g.agent.refusedDNS.Add(1)
 		resp := new(dns.Msg)
 		resp.SetRcode(r, dns.RcodeRefused)
 		return resp
 	}
-	return tenant.currentHandler().ProcessQuery(r, clientIP, "DoH")
+	return state.handler.ProcessQuery(r, clientIP, "DoH")
 }
 
 // dohHandler serves RFC 8484 wire-format DoH on the optional TLS
@@ -314,15 +297,13 @@ func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*p
 	if !isTLS && hostname != "" && a.isPortalHostname(hostname) {
 		return &proxy.Route{TenantID: "portal", LocalHTTP: a.portal()}, true
 	}
-	tenant, outcome, unlock := a.table.Load().routeAndLock(clientIP, hostname)
+	tenant, state, outcome := a.table.Load().route(clientIP, hostname)
 	if outcome != routeOK || tenant == nil {
-		unlock()
 		return nil, false
 	}
-	// Read the matcher under the publish lock so the route
-	// decision and the relay closures start from one snapshot.
-	routeMatcher := tenant.currentMatcher()
-	unlock()
+	// The relay closures start from the same snapshot the
+	// route decision was made from.
+	routeMatcher := state.matcher
 	return &proxy.Route{
 		TenantID: tenant.id,
 		Access:   tenant.clients,

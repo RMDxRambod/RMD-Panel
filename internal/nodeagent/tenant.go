@@ -61,19 +61,22 @@ type tenantRuntime struct {
 	state atomic.Pointer[tenantState]
 	// applyMu serialises snapshot applies (and only applies).
 	applyMu sync.Mutex
-	// publishMu makes a snapshot publish atomic against the
-	// query path (round 10): queries hold the read side across
-	// route+serve, apply holds the write side only for the
-	// brief publish (client index refresh, allow_all flip,
-	// matcher mutation, state swap). Heavy staging -- DB
-	// decrypt/replace/fsync, matcher build -- stays outside,
-	// so queries keep serving the previous snapshot whole,
-	// never a half-applied mix of new clients with the old
-	// matcher (or the reverse).
+	// publishMu serialises the brief publish step of applies
+	// (round 10). Round 11: the query path no longer takes it
+	// at all -- routing reads the atomic tenantState snapshot
+	// (clientsByIP, matcher, handler, allow_all), so one
+	// tenant's publish (or a writer queued on it) cannot stall
+	// DNS for every tenant, which routeAndLock's
+	// lock-every-tenant routing did. No fsync runs under it:
+	// allow_all is persisted before it is taken and flipped
+	// in memory after it is released.
 	publishMu sync.RWMutex
 	// upstreamSem is the agent's shared exchange budget, installed
-	// on every pool this tenant creates (round 6).
-	upstreamSem chan struct{}
+	// on every pool this tenant creates (round 6). Atomic
+	// (round 11): rebalanceBudgetsLocked rewrites it under
+	// agent.mu while another panel's applyRemote reads it
+	// during staging -- a plain field was a data race.
+	upstreamSem atomic.Pointer[upstreamSemBox]
 
 	relayBytes atomic.Uint64
 	// usageLedger persists this logical node's relayed bytes by local
@@ -104,6 +107,63 @@ type tenantState struct {
 	enabled  bool
 	warnings []string
 	lastErr  string
+	// clientsByIP is the routing snapshot of registered
+	// source addresses (round 11): built at publish from the
+	// staged client set so route() needs no publish lock and
+	// never sees a half-refreshed client index. Values are
+	// copies; the live index in t.clients stays authoritative
+	// for the handler's own checks.
+	clientsByIP map[string]*database.Client
+}
+
+// upstreamSemBox wraps the shared semaphore channel for
+// atomic.Pointer storage.
+type upstreamSemBox struct{ ch chan struct{} }
+
+func (t *tenantRuntime) setUpstreamSem(sem chan struct{}) {
+	if sem != nil {
+		t.upstreamSem.Store(&upstreamSemBox{ch: sem})
+	}
+}
+
+func (t *tenantRuntime) getUpstreamSem() chan struct{} {
+	if box := t.upstreamSem.Load(); box != nil {
+		return box.ch
+	}
+	return nil
+}
+
+// buildClientsByIP snapshots the staged client set by source
+// address, mirroring the live index's ambiguous-IP fence: an
+// address held by two live accounts is refused, not guessed.
+func buildClientsByIP(all []database.Client) map[string]*database.Client {
+	now := time.Now()
+	byIP := map[string]*database.Client{}
+	ambiguous := map[string]bool{}
+	for i := range all {
+		c := all[i]
+		c.AllowedIPs = slices.Clone(all[i].AllowedIPs)
+		c.CustomPolicies = slices.Clone(all[i].CustomPolicies)
+		live := c.Enabled && (c.ExpiresAt.IsZero() || !now.After(c.ExpiresAt))
+		for _, ip := range c.AllowedIPs {
+			if ip == "" {
+				continue
+			}
+			if prev, seen := byIP[ip]; seen && prev.ID != c.ID {
+				if live || (prev.Enabled &&
+					(prev.ExpiresAt.IsZero() || !now.After(prev.ExpiresAt))) {
+					ambiguous[ip] = true
+				}
+				continue
+			}
+			cp := c
+			byIP[ip] = &cp
+		}
+	}
+	for ip := range ambiguous {
+		delete(byIP, ip)
+	}
+	return byIP
 }
 
 func (t *tenantRuntime) loadState() *tenantState {
@@ -265,10 +325,22 @@ func (t *tenantRuntime) isEnabled() bool {
 // gate makes only its tenants unservable; the shared listeners and
 // the other panels' tenants are unaffected.
 func (t *tenantRuntime) servable() bool {
+	return t.servableState(t.loadState())
+}
+
+// servableState is servable() against one already-loaded
+// snapshot, so routing decides from a single consistent state.
+func (t *tenantRuntime) servableState(st *tenantState) bool {
 	if t.conn != nil && !t.conn.gateOpen() {
 		return false
 	}
-	return t.isEnabled() && !t.expired(time.Now()) && !t.capExceeded()
+	if !st.enabled {
+		return false
+	}
+	if st.remote.ExpiresAt > 0 && time.Now().Unix() >= int64(st.remote.ExpiresAt) {
+		return false
+	}
+	return !t.capExceeded()
 }
 
 // accepting reports whether the tenant may take portal actions
@@ -377,8 +449,8 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 		} else {
 			wantPool = upstream.NewUpstreamPool(
 				remote.Upstreams, 2*time.Second, true, "")
-			if t.upstreamSem != nil {
-				wantPool.SetExchangeBudget(t.upstreamSem)
+			if sem := t.getUpstreamSem(); sem != nil {
+				wantPool.SetExchangeBudget(sem)
 			}
 		}
 	}
@@ -394,17 +466,26 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 		return fail(err)
 	}
 
-	// The brief atomic publish. Queries hold publishMu.RLock
-	// across route+serve, so nothing below is visible until
-	// the state swap at the end, and in-flight queries finish
-	// on the previous snapshot whole.
-	t.publishMu.Lock()
-	defer t.publishMu.Unlock()
-	if t.clients.IsAllowAll() != remote.AllowAll {
-		if err := t.clients.SetAllowAll(remote.AllowAll); err != nil {
+	// Persist allow_all BEFORE the publish lock (round 11):
+	// SetAllowAll fsyncs the tenant DB, and that fsync used
+	// to run inside publishMu while every DNS query queued
+	// behind the writer. The in-memory flip happens after
+	// the state swap below; routing reads allow_all from the
+	// atomic snapshot (remote.AllowAll), so the persisted
+	// value alone changes nothing live. (The tenant DB's
+	// allow_all record is not read back for node tenants --
+	// the cached remote snapshot is -- so persisting it
+	// ahead of a publish that then fails is harmless.)
+	allowAllFlip := t.clients.IsAllowAll() != remote.AllowAll
+	if allowAllFlip {
+		if err := t.db.SetSetting("allow_all", remote.AllowAll); err != nil {
 			return fail(fmt.Errorf("tenant %s: set allow_all: %w", t.id, err))
 		}
 	}
+	// The brief publish. Queries route from the atomic state
+	// snapshot and take no lock, so nothing here stalls DNS;
+	// publishMu only serialises publishes against each other.
+	t.publishMu.Lock()
 	staged.publish(t)
 	// Flush only when routing-relevant fields actually changed:
 	// flushing on every apply (usage-only snapshots, re-applies)
@@ -435,6 +516,7 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 			// practice. Restore the previous matcher config so
 			// serving stays on the old snapshot.
 			_, _ = configureMatcher(liveMatcher, prev.remote)
+			t.publishMu.Unlock()
 			return fail(fmt.Errorf("tenant %s: plan definitions: %w", t.id, err))
 		}
 		if want := rateLimitFor(t.cfg, remote); handler.RateLimitQPS() != want {
@@ -442,14 +524,26 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 		}
 	}
 	t.state.Store(&tenantState{
-		handler:  handler,
-		matcher:  liveMatcher,
-		pool:     wantPool,
-		poolKey:  poolKey,
-		remote:   remote,
-		enabled:  remote.IsEnabled(),
-		warnings: warnings,
+		handler:     handler,
+		matcher:     liveMatcher,
+		pool:        wantPool,
+		poolKey:     poolKey,
+		remote:      remote,
+		enabled:     remote.IsEnabled(),
+		warnings:    warnings,
+		clientsByIP: buildClientsByIP(staged.all),
 	})
+	t.publishMu.Unlock()
+	if allowAllFlip {
+		// In-memory flip (and its redundant persist) outside
+		// publishMu. Until it lands the handler fails closed
+		// for a newly-allowed unknown address, and routing
+		// already stopped selecting this tenant for unknown
+		// addresses when allow_all turned off.
+		if err := t.clients.SetAllowAll(remote.AllowAll); err != nil {
+			return fail(fmt.Errorf("tenant %s: set allow_all: %w", t.id, err))
+		}
+	}
 	return nil
 }
 
@@ -837,7 +931,53 @@ func (t *tenantRuntime) usageFromStatus(st TenantStatus, clients []database.Clie
 // unknown address "registered" — that distinction is what routing keys
 // on).
 func (t *tenantRuntime) registeredClient(ip string) *database.Client {
-	c, _ := t.clients.IsIPAllowed(ip)
+	return registeredClientInState(t.loadState(), ip)
+}
+
+// noteRegisteredIP folds a portal IP registration into the
+// routing snapshot (round 11): routing no longer reads the
+// live client index, so a just-bound address must appear in
+// the snapshot or DNS from it would refuse until the next
+// panel snapshot. The ambiguous-IP fence still applies.
+func (t *tenantRuntime) noteRegisteredIP(client *database.Client) {
+	if client == nil {
+		return
+	}
+	t.updateState(func(st *tenantState) {
+		next := make(map[string]*database.Client, len(st.clientsByIP)+len(client.AllowedIPs))
+		for ip, c := range st.clientsByIP {
+			next[ip] = c
+		}
+		cp := *client
+		cp.AllowedIPs = slices.Clone(client.AllowedIPs)
+		cp.CustomPolicies = slices.Clone(client.CustomPolicies)
+		for _, ip := range cp.AllowedIPs {
+			if ip == "" {
+				continue
+			}
+			if prev, seen := next[ip]; seen && prev.ID != cp.ID {
+				delete(next, ip) // ambiguous: refuse, never guess
+				continue
+			}
+			c := cp
+			next[ip] = &c
+		}
+		st.clientsByIP = next
+	})
+}
+
+// registeredClientInState looks ip up in one snapshot's
+// routing map, applying the same enabled/expiry rules as the
+// live index (an account that expired since publish stops
+// resolving now, not at the next snapshot).
+func registeredClientInState(st *tenantState, ip string) *database.Client {
+	c := st.clientsByIP[ip]
+	if c == nil || !c.Enabled {
+		return nil
+	}
+	if !c.ExpiresAt.IsZero() && time.Now().After(c.ExpiresAt) {
+		return nil
+	}
 	return c
 }
 
@@ -883,16 +1023,39 @@ func tenantDirSize(dir string) int64 {
 	return total
 }
 
-// gcDeletedTenantsLocked sweeps every connection that has an
-// applied snapshot (before that, the live set is unknown and
-// nothing may be marked or deleted). Caller holds agent.mu.
-func (a *Agent) gcDeletedTenantsLocked(now time.Time) TenantGCStatus {
-	report := TenantGCStatus{
-		CapBytes:  tenantGCCapBytes,
-		GraceDays: int(tenantGCGrace / (24 * time.Hour)),
-		LastRunAt: now.Unix(),
+// tenantGCInterval throttles sweeps (round 11): the sweep
+// used to run under agent.mu on EVERY heartbeat (same-
+// snapshot applies included), walking every orphan directory
+// and RemoveAll-ing under the lock that heartbeat/status
+// handling needs. Orphans have a 30-day grace; an hourly
+// sweep is plenty. Var for tests.
+var tenantGCInterval = time.Hour
+
+type gcConnPlan struct {
+	conn *panelConnection
+	base string
+	live map[string]bool
+}
+
+// gcDeletedTenants runs one sweep WITHOUT holding agent.mu
+// across filesystem work (round 11): plan (live sets) under
+// mu, walk/stamp/remove outside it, report recorded under
+// mu. Mutations of an orphan directory (marker stamp,
+// RemoveAll) hold a per-directory claim checked against
+// live/staging tenants under mu, so a tenant another panel
+// is concurrently creating or re-adding is never stamped or
+// deleted under its apply (round 11 apply/GC race).
+func (a *Agent) gcDeletedTenants(now time.Time) TenantGCStatus {
+	a.gcMu.Lock()
+	defer a.gcMu.Unlock()
+	a.mu.Lock()
+	if !a.gcLastRun.IsZero() && now.Sub(a.gcLastRun) < tenantGCInterval {
+		report := a.tenantGC
+		a.mu.Unlock()
+		return report
 	}
-	var orphans []orphanTenantDir
+	a.gcLastRun = now
+	var plans []gcConnPlan
 	for _, conn := range a.connections {
 		if conn == nil || conn.cfg == nil || !conn.hasApplied {
 			continue
@@ -903,8 +1066,27 @@ func (a *Agent) gcDeletedTenantsLocked(now time.Time) TenantGCStatus {
 				live[tenant.tenantID] = true
 			}
 		}
-		base := filepath.Join(conn.cfg.DataDir, "tenants")
-		entries, err := os.ReadDir(base)
+		plans = append(plans, gcConnPlan{
+			conn: conn,
+			base: filepath.Join(conn.cfg.DataDir, "tenants"),
+			live: live,
+		})
+	}
+	a.mu.Unlock()
+
+	report := TenantGCStatus{
+		CapBytes:  tenantGCCapBytes,
+		GraceDays: int(tenantGCGrace / (24 * time.Hour)),
+		LastRunAt: now.Unix(),
+	}
+	type orphanRef struct {
+		orphanTenantDir
+		conn *panelConnection
+		name string
+	}
+	var orphans []orphanRef
+	for _, plan := range plans {
+		entries, err := os.ReadDir(plan.base)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				report.LastError = err.Error()
@@ -918,8 +1100,8 @@ func (a *Agent) gcDeletedTenantsLocked(now time.Time) TenantGCStatus {
 				name == "." || name == ".." {
 				continue
 			}
-			dir := filepath.Join(base, name)
-			if live[name] {
+			dir := filepath.Join(plan.base, name)
+			if plan.live[name] {
 				_ = os.Remove(filepath.Join(dir, tenantDeletedMarker))
 				continue
 			}
@@ -932,16 +1114,25 @@ func (a *Agent) gcDeletedTenantsLocked(now time.Time) TenantGCStatus {
 				}
 			}
 			if deletedAt.IsZero() || deletedAt.After(now) {
+				// Stamp only under claim: the tenant may
+				// have been re-added (live or staging)
+				// since the plan was made.
+				if !a.claimOrphanDir(plan.conn, name, dir) {
+					continue
+				}
 				deletedAt = now
 				if err := writeFileAtomic(marker,
 					[]byte(strconv.FormatInt(now.Unix(), 10)+"\n"),
 					0o600); err != nil {
 					report.LastError = err.Error()
 				}
+				a.releaseOrphanDir(dir)
 			}
-			orphans = append(orphans, orphanTenantDir{
-				path: dir, deletedAt: deletedAt,
-				size: tenantDirSize(dir)})
+			orphans = append(orphans, orphanRef{
+				orphanTenantDir: orphanTenantDir{
+					path: dir, deletedAt: deletedAt,
+					size: tenantDirSize(dir)},
+				conn: plan.conn, name: name})
 		}
 	}
 	sort.Slice(orphans, func(i, j int) bool {
@@ -959,7 +1150,15 @@ func (a *Agent) gcDeletedTenantsLocked(now time.Time) TenantGCStatus {
 			report.OrphanedBytes += orphan.size
 			continue
 		}
-		if err := os.RemoveAll(orphan.path); err != nil {
+		if !a.claimOrphanDir(orphan.conn, orphan.name, orphan.path) {
+			// Became live/staging since the plan: not an
+			// orphan anymore, never delete under an apply.
+			total -= orphan.size
+			continue
+		}
+		err := os.RemoveAll(orphan.path)
+		a.releaseOrphanDir(orphan.path)
+		if err != nil {
 			report.LastError = err.Error()
 			report.OrphanedDirs++
 			report.OrphanedBytes += orphan.size
@@ -972,6 +1171,66 @@ func (a *Agent) gcDeletedTenantsLocked(now time.Time) TenantGCStatus {
 			orphan.path, orphan.size,
 			orphan.deletedAt.Format(time.RFC3339))
 	}
+	a.mu.Lock()
 	a.tenantGC = report
+	a.mu.Unlock()
 	return report
+}
+
+// claimOrphanDir reserves dir for a GC mutation if the tenant
+// is still neither live nor being staged by an apply.
+func (a *Agent) claimOrphanDir(conn *panelConnection, tenantID, dir string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stagingTenants[dir] > 0 || a.gcClaimed[dir] {
+		return false
+	}
+	for _, tenant := range a.tenants {
+		if tenant.conn == conn && tenant.tenantID == tenantID {
+			return false
+		}
+	}
+	if a.gcClaimed == nil {
+		a.gcClaimed = map[string]bool{}
+	}
+	a.gcClaimed[dir] = true
+	return true
+}
+
+func (a *Agent) releaseOrphanDir(dir string) {
+	a.mu.Lock()
+	delete(a.gcClaimed, dir)
+	if a.gcCond != nil {
+		a.gcCond.Broadcast()
+	}
+	a.mu.Unlock()
+}
+
+// markStagingTenant records that an apply is about to create
+// (or reopen) this tenant directory, waiting out any GC
+// claim on it first. The caller unmarks after the tenant is
+// registered in a.tenants (or creation failed).
+func (a *Agent) markStagingTenant(dir string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.gcCond == nil {
+		a.gcCond = sync.NewCond(&a.mu)
+	}
+	for a.gcClaimed[dir] {
+		a.gcCond.Wait()
+	}
+	if a.stagingTenants == nil {
+		a.stagingTenants = map[string]int{}
+	}
+	a.stagingTenants[dir]++
+}
+
+func (a *Agent) unmarkStagingTenant(dir string) {
+	a.mu.Lock()
+	if a.stagingTenants[dir] <= 1 {
+		delete(a.stagingTenants, dir)
+	} else {
+		a.stagingTenants[dir]--
+	}
+	a.mu.Unlock()
 }

@@ -79,6 +79,16 @@ func (ws *WebServer) registerBroadcastScope(scope string) {
 		ws.broadcastScopes = map[string]bool{}
 	}
 	ws.broadcastScopes[scope] = true
+	// Round 11: a fresh registration is due now and resets the
+	// empty-probe miss counter.
+	if ws.broadcastNextDue == nil {
+		ws.broadcastNextDue = map[string]int64{}
+	}
+	if ws.broadcastEmpty == nil {
+		ws.broadcastEmpty = map[string]int{}
+	}
+	ws.broadcastNextDue[scope] = 0
+	delete(ws.broadcastEmpty, scope)
 	if ws.broadcastWake == nil {
 		ws.broadcastWake = make(chan struct{}, 1)
 	}
@@ -102,6 +112,49 @@ func (ws *WebServer) registerBroadcastScope(scope string) {
 			}
 		}
 	}()
+}
+
+// unregisterBroadcastScope drops a drained scope (round 11):
+// scopes used to stay registered forever, so the worker loaded
+// every historical scope's whole state blob every 10 seconds.
+func (ws *WebServer) unregisterBroadcastScope(scope string) {
+	ws.broadcastMu.Lock()
+	delete(ws.broadcastScopes, scope)
+	delete(ws.broadcastNextDue, scope)
+	delete(ws.broadcastEmpty, scope)
+	ws.broadcastMu.Unlock()
+}
+
+// broadcastScopeDueAt records when a scope next has due work;
+// the worker skips it (no blob load) until then.
+func (ws *WebServer) broadcastScopeDueAt(scope string, nextAt int64) {
+	ws.broadcastMu.Lock()
+	if ws.broadcastNextDue == nil {
+		ws.broadcastNextDue = map[string]int64{}
+	}
+	if ws.broadcastScopes[scope] {
+		ws.broadcastNextDue[scope] = nextAt
+	}
+	ws.broadcastMu.Unlock()
+}
+
+// broadcastScopeEmptyProbe counts an empty-queue probe. The
+// enqueue often lands in memory before its save, so a scope is
+// only unregistered after several empty probes spanning the
+// re-wake window; discovery re-registers it if work appears.
+func (ws *WebServer) broadcastScopeEmptyProbe(scope string, now int64) {
+	ws.broadcastMu.Lock()
+	if ws.broadcastEmpty == nil {
+		ws.broadcastEmpty = map[string]int{}
+	}
+	ws.broadcastEmpty[scope]++
+	misses := ws.broadcastEmpty[scope]
+	ws.broadcastMu.Unlock()
+	if misses >= 5 {
+		ws.unregisterBroadcastScope(scope)
+		return
+	}
+	ws.broadcastScopeDueAt(scope, now+2)
 }
 
 func (ws *WebServer) broadcastWorkerLoop() {
@@ -182,9 +235,19 @@ func rotateScopes(scopes []string, cursor int) []string {
 // when more scopes than the parallel cap have queued work.
 // Returns true when any batch was claimed.
 func (ws *WebServer) drainBroadcastRound() bool {
+	now := time.Now().Unix()
 	ws.broadcastMu.Lock()
 	scopes := make([]string, 0, len(ws.broadcastScopes))
 	for scope := range ws.broadcastScopes {
+		// Round 11: skip scopes with no due work and scopes a
+		// concurrent round is already draining — no blob load
+		// for either.
+		if ws.broadcastInFlight[scope] {
+			continue
+		}
+		if due := ws.broadcastNextDue[scope]; due > now {
+			continue
+		}
 		scopes = append(scopes, scope)
 	}
 	cursor := ws.broadcastCursor
@@ -228,37 +291,108 @@ func (ws *WebServer) drainOneBroadcastBatch() bool {
 
 func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 	now := time.Now().Unix()
-	// Claim under the lock: lease due entries so a second pass (or
-	// a crash) cannot double-claim them until the lease expires.
-	ws.salesBotMu.Lock()
-	st := ws.loadSalesBotStateForScope(scope)
-	if st == nil || st.loadErr != nil || len(st.BroadcastQueue) == 0 {
-		ws.salesBotMu.Unlock()
+	// Round 11 in-flight guard replaces the persisted lease as
+	// the double-claim protection inside this process: the claim
+	// no longer rewrites the whole state blob just to stamp
+	// NextAt (delivery was already at-least-once across a crash).
+	ws.broadcastMu.Lock()
+	if ws.broadcastInFlight == nil {
+		ws.broadcastInFlight = map[string]bool{}
+	}
+	if ws.broadcastInFlight[scope] {
+		ws.broadcastMu.Unlock()
+		return false
+	}
+	ws.broadcastInFlight[scope] = true
+	ws.broadcastMu.Unlock()
+	defer func() {
+		ws.broadcastMu.Lock()
+		delete(ws.broadcastInFlight, scope)
+		ws.broadcastMu.Unlock()
+	}()
+
+	// Claim from a queue-only probe (round 11): the old claim
+	// loaded the whole state (users/orders/...) under salesBotMu
+	// and saved it back, per batch of five. The probe still
+	// decrypts the blob but allocates none of the big maps, and
+	// no claim save happens at all unless legacy entries need
+	// ids persisted for the settle match.
+	var probe struct {
+		BroadcastQueue []salesBroadcastRetry `json:"broadcast_queue,omitempty"`
+	}
+	if ws.db == nil {
+		return false
+	}
+	if err := ws.db.GetSetting(salesBotStateKey(scope), &probe); err != nil {
+		return false
+	}
+	if len(probe.BroadcastQueue) == 0 {
+		ws.broadcastScopeEmptyProbe(scope, now)
 		return false
 	}
 	var batch []salesBroadcastRetry
-	changed := false
-	for i := range st.BroadcastQueue {
-		q := &st.BroadcastQueue[i]
+	legacyIDs := false
+	nextDue := int64(0)
+	live := 0
+	for i := range probe.BroadcastQueue {
+		q := &probe.BroadcastQueue[i]
+		if q.Attempts >= broadcastMaxAttempts {
+			continue
+		}
+		live++
 		if q.ID == "" {
 			q.ID = newBroadcastID() // legacy retry entry
-			changed = true
+			legacyIDs = true
 		}
-		if len(batch) < broadcastBatchSize && q.NextAt <= now && q.Attempts < broadcastMaxAttempts {
-			q.NextAt = now + broadcastLeaseSecs
+		if len(batch) < broadcastBatchSize && q.NextAt <= now {
 			batch = append(batch, *q)
-			changed = true
+		} else if nextDue == 0 || q.NextAt < nextDue {
+			nextDue = q.NextAt
 		}
 	}
-	if changed {
-		if err := ws.saveSalesBotStateForScope(scope, st); err != nil {
-			log.Printf("[Broadcast] claim save for scope %q failed: %v", scope, err)
+	if live == 0 {
+		// Only exhausted entries: one full load+save prunes them,
+		// then the scope is done.
+		ws.salesBotMu.Lock()
+		st := ws.loadSalesBotStateForScope(scope)
+		if st != nil && st.loadErr == nil {
+			_ = ws.saveSalesBotStateForScope(scope, st)
+		}
+		ws.salesBotMu.Unlock()
+		ws.unregisterBroadcastScope(scope)
+		return false
+	}
+	if legacyIDs {
+		// Persist the generated ids so settle can match results.
+		ws.salesBotMu.Lock()
+		st := ws.loadSalesBotStateForScope(scope)
+		if st == nil || st.loadErr != nil {
 			ws.salesBotMu.Unlock()
 			return false
 		}
+		byChat := map[int64]string{}
+		for _, q := range probe.BroadcastQueue {
+			if q.ID != "" {
+				byChat[q.ChatID] = q.ID
+			}
+		}
+		for i := range st.BroadcastQueue {
+			if st.BroadcastQueue[i].ID == "" {
+				st.BroadcastQueue[i].ID = byChat[st.BroadcastQueue[i].ChatID]
+			}
+		}
+		if err := ws.saveSalesBotStateForScope(scope, st); err != nil {
+			log.Printf("[Broadcast] legacy-id save for scope %q failed: %v", scope, err)
+			ws.salesBotMu.Unlock()
+			return false
+		}
+		ws.salesBotMu.Unlock()
 	}
-	ws.salesBotMu.Unlock()
 	if len(batch) == 0 {
+		// Work exists but none due: sleep until the earliest.
+		if nextDue > now {
+			ws.broadcastScopeDueAt(scope, nextDue)
+		}
 		return false
 	}
 
@@ -291,9 +425,9 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 	// failures back off per recipient (60s doubling, 1h cap, 5
 	// attempts then dropped — the prune pass also enforces this).
 	ws.salesBotMu.Lock()
-	defer ws.salesBotMu.Unlock()
-	st = ws.loadSalesBotStateForScope(scope)
+	st := ws.loadSalesBotStateForScope(scope)
 	if st == nil || st.loadErr != nil {
+		ws.salesBotMu.Unlock()
 		return true
 	}
 	kept := st.BroadcastQueue[:0]
@@ -320,6 +454,24 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 	st.BroadcastQueue = kept
 	if err := ws.saveSalesBotStateForScope(scope, st); err != nil {
 		log.Printf("[Broadcast] settle save for scope %q failed: %v", scope, err)
+	}
+	remaining := len(st.BroadcastQueue)
+	nextDue = 0
+	for _, q := range st.BroadcastQueue {
+		if q.Attempts >= broadcastMaxAttempts {
+			continue
+		}
+		if nextDue == 0 || q.NextAt < nextDue {
+			nextDue = q.NextAt
+		}
+	}
+	ws.salesBotMu.Unlock()
+	// Round 11 scope bookkeeping: drained scopes unregister;
+	// others sleep until their next due entry.
+	if remaining == 0 || nextDue == 0 {
+		ws.unregisterBroadcastScope(scope)
+	} else {
+		ws.broadcastScopeDueAt(scope, nextDue)
 	}
 	return true
 }

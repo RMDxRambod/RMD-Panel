@@ -1,9 +1,14 @@
 package web
 
 import (
+	"html"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
 
 // The public root page (v2.1, Phase 2).
@@ -82,6 +87,7 @@ body {
   font-weight: 700;
   letter-spacing: .35em;
   text-indent: .35em;
+  overflow-wrap: anywhere;
   text-shadow: 0 0 18px rgba(0, 255, 65, .55);
 }
 .brand p.sub {
@@ -168,6 +174,97 @@ body {
 </html>
 `
 
+// Reseller-domain root (round 11): a reseller's dedicated
+// subscription domain points at this same listener, so its bare
+// root used to serve the master-branded page and leak the upstream
+// brand to the reseller's buyers. When the request Host matches a
+// reseller's SubDomain, the page carries that reseller's brand
+// (or the host itself when no brand is set) and no master mark —
+// including the favicon, whose R glyph is replaced by a plain dot.
+//
+// The host->brand map is cached briefly: ListResellers decodes
+// every reseller record, and the public root must not pay that per
+// hit (a Host-spoofing flood would otherwise force it). A newly
+// configured domain turns neutral within the TTL.
+const landingResellerCacheTTL = 15 * time.Second
+
+var landingResellerCache struct {
+	mu     sync.Mutex
+	ws     *WebServer
+	at     time.Time
+	brands map[string]string
+}
+
+// landingHostKey normalises a Host header / stored SubDomain for
+// comparison: lower-case, no port, no trailing dot, no brackets.
+func landingHostKey(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if bare, _, err := net.SplitHostPort(h); err == nil {
+		h = bare
+	}
+	h = strings.Trim(h, "[]")
+	h = strings.TrimSuffix(h, ".")
+	return h
+}
+
+func (ws *WebServer) landingResellerBrands() map[string]string {
+	landingResellerCache.mu.Lock()
+	defer landingResellerCache.mu.Unlock()
+	if landingResellerCache.ws == ws &&
+		time.Since(landingResellerCache.at) < landingResellerCacheTTL {
+		return landingResellerCache.brands
+	}
+	brands := map[string]string{}
+	if ws.db != nil {
+		if resellers, err := ws.db.ListResellers(); err == nil {
+			for _, r := range resellers {
+				if key := landingHostKey(r.SubDomain); key != "" &&
+					strings.Contains(key, ".") && !isIPLiteral(key) {
+					brands[key] = strings.TrimSpace(r.BrandName)
+				}
+			}
+		}
+	}
+	landingResellerCache.ws = ws
+	landingResellerCache.at = time.Now()
+	landingResellerCache.brands = brands
+	return brands
+}
+
+// landingPageForHost returns the master page, or the neutral
+// reseller variant when host is a reseller's dedicated domain.
+func (ws *WebServer) landingPageForHost(host string) string {
+	key := landingHostKey(host)
+	if key == "" {
+		return landingPageHTML
+	}
+	brand, isReseller := ws.landingResellerBrands()[key]
+	if !isReseller {
+		return landingPageHTML
+	}
+	if brand == "" {
+		brand = key
+	}
+	if runes := []rune(brand); len(runes) > 80 {
+		brand = string(runes[:80])
+	}
+	esc := html.EscapeString(brand)
+	page := strings.NewReplacer(
+		"<title>RMD PANEL</title>", "<title>"+esc+"</title>",
+		"<h1>RMD PANEL</h1>", "<h1>"+esc+"</h1>",
+		">RMD PANEL</p>", ">"+esc+"</p>",
+	).Replace(landingPageHTML)
+	// Drop the master-mark favicon for a plain neutral dot.
+	if start := strings.Index(page, `<link rel="icon"`); start >= 0 {
+		if end := strings.Index(page[start:], ">"); end >= 0 {
+			page = page[:start] +
+				`<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect x='4' y='4' width='120' height='120' rx='28' fill='%23050810'/%3E%3Ccircle cx='64' cy='64' r='18' fill='%2300ff41'/%3E%3C/svg%3E">` +
+				page[start+end+1:]
+		}
+	}
+	return page
+}
+
 // serveLandingPage answers GET/HEAD on the public root with the Matrix
 // landing page. Every other verb is refused with an explicit Allow, in the
 // same shape as the SPA and asset handlers, so the method-guard walk in
@@ -179,12 +276,13 @@ func (ws *WebServer) serveLandingPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	page := ws.landingPageForHost(r.Host)
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Length", strconv.Itoa(len(landingPageHTML)))
+	h.Set("Content-Length", strconv.Itoa(len(page)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = io.WriteString(w, landingPageHTML)
+	_, _ = io.WriteString(w, page)
 }

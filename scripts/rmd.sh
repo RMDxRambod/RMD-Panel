@@ -957,7 +957,7 @@ update_all() {
   # release flip mid-operation paired files from two releases
   # -- and the CLI updated even when the panel update failed.
   local version="" tag="" base=""
-  if curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' \
+  if curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' \
       "$REL/panel-version.json" -o "$tmp/panel-version.json" 2>/dev/null; then
     version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
       "$tmp/panel-version.json" | head -n 1)
@@ -970,7 +970,7 @@ update_all() {
       return 1 ;;
   esac
   base="https://github.com/RMDxRambod/RMD-Panel/releases/download/$tag"
-  if ! curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' \
+  if ! curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' \
       "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" 2>/dev/null; then
     echo "آپدیت ناموفق بود: SHA256SUMS.txt ریلیز $tag دانلود نشد؛ چیزی تغییر نکرد." >&2
     rm -rf "$tmp"
@@ -978,7 +978,7 @@ update_all() {
   fi
   # Installer is executed as root: verify it against the pinned
   # release SHA256SUMS.txt first, exactly like the binary.
-  if curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' "$base/install-rmd-panel.sh" -o "$tmp/p.sh" \
+  if curl -fsSL --connect-timeout 15 --max-time 300 --max-filesize 1048576 --proto '=https' "$base/install-rmd-panel.sh" -o "$tmp/p.sh" \
       && verify_release_file install-rmd-panel.sh "$tmp/p.sh" "$tmp/SHA256SUMS.txt" \
       && bash -n "$tmp/p.sh" && RMD_PANEL_LOCK_HELD=1 bash "$tmp/p.sh"; then
     :
@@ -993,7 +993,7 @@ update_all() {
   local cli_tmp=""
   cli_tmp=$(mktemp "$BIN_DIR/.rmd.XXXXXX" 2>/dev/null || true)
   if [ -n "$cli_tmp" ] \
-      && curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' "$base/rmd.sh" -o "$cli_tmp" \
+      && curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' "$base/rmd.sh" -o "$cli_tmp" \
       && [ -s "$cli_tmp" ] && bash -n "$cli_tmp" \
       && verify_release_file rmd.sh "$cli_tmp" "$tmp/SHA256SUMS.txt"; then
     chmod 0755 "$cli_tmp"
@@ -1082,6 +1082,7 @@ uninstall() {
   done
   rm -f "$SYSTEMD_DIR/rmd-panel.service" \
     "$ETC_DIR/rmd-panel/apply-update.sh" \
+    "$ETC_DIR/rmd-panel/rmd-panel.prev.pin" \
     "$ETC_DIR/rmd-panel/.update-request.processing" \
     "$ETC_DIR/rmd-panel/.update-request.failed" \
     "$PANEL_DIR/.update-request.json" \
@@ -1101,9 +1102,17 @@ uninstall() {
   # (round 10). Restore exactly what the installer recorded in
   # .resolv-backup (symlink/file/absent), then restart resolved
   # so its stub listener comes back.
-  local marker="$PANEL_DIR/.resolv-backup" kind="" target=""
-  if [ -f "$RESOLVED_DROPIN" ] || [ -f "$marker" ]; then
-    if [ -f "$marker" ] && [ ! -L "$marker" ]; then
+  # Root-owned marker only (round 11): the legacy marker in
+  # the service-writable panel dir could be forged by the
+  # daemon to make uninstall restore an attacker resolv.conf.
+  local marker="$ETC_DIR/rmd-panel/.resolv-backup" kind="" target=""
+  if [ "$ETC_DIR" = "/etc" ] && [ -f "$marker" ] \
+      && [ "$(stat -c %u "$marker" 2>/dev/null || echo -1)" != "0" ]; then
+    echo "هشدار: نشان resolver مالک root نیست و استفاده نشد؛ resolv.conf دست نخورد." >&2
+    marker=""
+  fi
+  if [ -f "$RESOLVED_DROPIN" ] || { [ -n "$marker" ] && [ -f "$marker" ]; }; then
+    if [ -n "$marker" ] && [ -f "$marker" ] && [ ! -L "$marker" ]; then
       kind=$(head -n 1 "$marker" 2>/dev/null || true)
       case "$kind" in
         symlink)
@@ -1143,6 +1152,7 @@ uninstall() {
       echo "هشدار: بکاپ resolver پیدا نشد؛ resolv.conf دست نخورد. اگر DNS کار نکرد: systemctl restart systemd-resolved" >&2
     fi
     rm -f "$RESOLVED_DROPIN"
+    [ -n "$marker" ] && rm -f "$marker"
     if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
       systemctl restart systemd-resolved 2>/dev/null || true
     fi

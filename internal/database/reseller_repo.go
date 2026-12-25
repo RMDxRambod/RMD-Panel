@@ -395,6 +395,26 @@ func (db *DB) ListAllResellerUserBilling() ([]ResellerUserBilling, error) {
 	return db.ListResellerUserBilling("")
 }
 
+// EndResellerUserBilling closes a user's PAYG accrual segment at
+// now and KEEPS the row (round 11): the period up to now may not
+// have been billed yet, and deleting the segment erased that debt.
+// A missing or already-ended segment is a clean no-op. The prune
+// pass drops ended segments once fully billed and old.
+func (db *DB) EndResellerUserBilling(userID string, now int64) error {
+	b, err := db.GetResellerUserBilling(userID)
+	if err != nil {
+		if errors.Is(err, ErrResellerNotFound) {
+			return nil
+		}
+		return err
+	}
+	if b == nil || b.EndedAt != 0 {
+		return nil
+	}
+	b.EndedAt = now
+	return db.SaveResellerUserBilling(*b)
+}
+
 func (db *DB) DeleteResellerUserBilling(userID string) error {
 	return db.deleteSealed(bucketResellerUserBill, userID)
 }

@@ -204,6 +204,22 @@ func (db *DB) NotePublicAPIKeyUsed(id string) {
 			stored[k] = v
 		}
 	}
+	// Round 11: stamps older than ~180 days are dropped so the
+	// record cannot grow without bound across key churn (deleted
+	// keys are pruned exactly on mutation; this bounds the rest).
+	cutoff := now - 180*24*3600
+	for k, v := range stored {
+		if v < cutoff {
+			delete(stored, k)
+		}
+	}
+	db.publicAPICacheMu.Lock()
+	for k, v := range db.publicAPILastUsed {
+		if v < cutoff {
+			delete(db.publicAPILastUsed, k)
+		}
+	}
+	db.publicAPICacheMu.Unlock()
 	_ = db.SetSetting(publicAPILastUsedKey, stored)
 }
 
@@ -255,8 +271,41 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 	}
 	db.publicAPICacheMu.Lock()
 	db.publicAPIKeyCache = nil
+	db.publicAPICacheGen++
+	// Round 11: prune last-used stamps for keys that no longer
+	// exist — the map/record grew forever across key churn.
+	live := map[string]bool{}
+	for i := range st.Keys {
+		live[st.Keys[i].ID] = true
+	}
+	for id := range db.publicAPILastUsed {
+		if !live[id] {
+			delete(db.publicAPILastUsed, id)
+		}
+	}
 	db.publicAPICacheMu.Unlock()
+	db.prunePublicAPILastUsedRecord(live)
 	return nil
+}
+
+// prunePublicAPILastUsedRecord drops stored last-used stamps for
+// deleted keys (round 11). Best-effort: a failed prune only leaves
+// the old record for the next mutation to retry.
+func (db *DB) prunePublicAPILastUsedRecord(live map[string]bool) {
+	stored := map[string]int64{}
+	if err := db.GetSetting(publicAPILastUsedKey, &stored); err != nil || len(stored) == 0 {
+		return
+	}
+	changed := false
+	for id := range stored {
+		if !live[id] {
+			delete(stored, id)
+			changed = true
+		}
+	}
+	if changed {
+		_ = db.SetSetting(publicAPILastUsedKey, stored)
+	}
 }
 
 // MutatePublicWebhookQueue runs fn against only the outbox +
@@ -311,36 +360,60 @@ func (db *DB) FindPublicAPIKeyByHash(hash string) *PublicAPIKey {
 	if db == nil || hash == "" {
 		return nil
 	}
-	now := time.Now().Unix()
-	db.publicAPICacheMu.Lock()
-	if db.publicAPIKeyCache != nil && now-db.publicAPIKeyCacheAt < 30 {
-		k, ok := db.publicAPIKeyCache[hash]
-		lastUsed := db.publicAPILastUsed[k.ID]
+	for {
+		now := time.Now().Unix()
+		db.publicAPICacheMu.Lock()
+		if db.publicAPIKeyCache != nil && now-db.publicAPIKeyCacheAt < 30 {
+			k, ok := db.publicAPIKeyCache[hash]
+			lastUsed := db.publicAPILastUsed[k.ID]
+			db.publicAPICacheMu.Unlock()
+			if !ok {
+				return nil
+			}
+			if lastUsed > k.LastUsedAt {
+				k.LastUsedAt = lastUsed
+			}
+			return &k
+		}
 		db.publicAPICacheMu.Unlock()
-		if !ok {
-			return nil
+		// Round 11 singleflight: one goroutine rebuilds the index;
+		// the rest wait and then hit the fresh cache instead of
+		// each decrypting the whole state blob (stampede).
+		db.publicAPIKeyLoadMu.Lock()
+		now = time.Now().Unix()
+		db.publicAPICacheMu.Lock()
+		if db.publicAPIKeyCache != nil && now-db.publicAPIKeyCacheAt < 30 {
+			db.publicAPICacheMu.Unlock()
+			db.publicAPIKeyLoadMu.Unlock()
+			continue
 		}
-		if lastUsed > k.LastUsedAt {
-			k.LastUsedAt = lastUsed
-		}
-		return &k
-	}
-	db.publicAPICacheMu.Unlock()
-	st := db.LoadPublicAPIState()
-	cache := map[string]PublicAPIKey{}
-	var found *PublicAPIKey
-	for i := range st.Keys {
-		if st.Keys[i].RevokedAt == 0 && st.Keys[i].Hash != "" {
-			cache[st.Keys[i].Hash] = st.Keys[i]
-			if st.Keys[i].Hash == hash {
-				k := st.Keys[i]
-				found = &k
+		gen := db.publicAPICacheGen
+		db.publicAPICacheMu.Unlock()
+		st := db.LoadPublicAPIState()
+		cache := map[string]PublicAPIKey{}
+		var found *PublicAPIKey
+		for i := range st.Keys {
+			if st.Keys[i].RevokedAt == 0 && st.Keys[i].Hash != "" {
+				cache[st.Keys[i].Hash] = st.Keys[i]
+				if st.Keys[i].Hash == hash {
+					k := st.Keys[i]
+					found = &k
+				}
 			}
 		}
+		db.publicAPICacheMu.Lock()
+		if db.publicAPICacheGen != gen {
+			// Round 11: a mutation (e.g. revoke) landed while this
+			// snapshot was loading. Installing it would resurrect
+			// the revoked key for up to 30s; discard and reload.
+			db.publicAPICacheMu.Unlock()
+			db.publicAPIKeyLoadMu.Unlock()
+			continue
+		}
+		db.publicAPIKeyCache = cache
+		db.publicAPIKeyCacheAt = now
+		db.publicAPICacheMu.Unlock()
+		db.publicAPIKeyLoadMu.Unlock()
+		return found
 	}
-	db.publicAPICacheMu.Lock()
-	db.publicAPIKeyCache = cache
-	db.publicAPIKeyCacheAt = now
-	db.publicAPICacheMu.Unlock()
-	return found
 }

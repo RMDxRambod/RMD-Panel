@@ -13,7 +13,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"whiteprivatedns/internal/netutil"
+	"whiteprivatedns/internal/service"
 )
 
 // Telegram mini app for the sales bot: plans, buy/renew, wallet
@@ -258,6 +262,68 @@ func verifyInitData(initData, botToken string, now time.Time) (*miniAppUser, err
 	return &user, nil
 }
 
+// miniAppInitDataKey is the canonical one-time-use key for an
+// initData string: Telegram's own hash, which is computed over
+// the sorted parameter list, so reordering parameters (or changing
+// the hash's case, or appending duplicate parameters that
+// verification ignores) cannot mint a fresh key for the same
+// signed payload. The old key hashed the raw string, so any of
+// those replays exchanged for a second session. The "tg:" prefix
+// keeps it apart from legacy raw-string hashes, which are still
+// honoured on lookup for payloads consumed before this change.
+func miniAppInitDataKey(initData string) string {
+	values, err := url.ParseQuery(initData)
+	if err == nil {
+		if hash := strings.ToLower(strings.TrimSpace(values.Get("hash"))); hash != "" {
+			return "tg:" + hash
+		}
+	}
+	return miniAppHash(initData)
+}
+
+// miniAppSessionTokenShape reports whether a presented session
+// token could be one this server issued (sbRandomHex(24): 48
+// lower-case hex chars). Anything else is refused before the
+// state load it would otherwise force.
+func miniAppSessionTokenShape(token string) bool {
+	if len(token) != 48 {
+		return false
+	}
+	for _, c := range token {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// Auth-failure rate limiting for the mini app API, one tracker per
+// WebServer (master and reseller bots share the source budget).
+// It is the portal tracker type with its own scope/instance, so
+// mini-app failures never spend the portal's budget or vice versa.
+// Kept package-level keyed by server because WebServer has no
+// field for it; entries are one small tracker per server.
+const miniAppRateScope = "miniapp"
+
+var miniAppAttemptTrackers struct {
+	sync.Mutex
+	byServer map[*WebServer]*service.PortalAttemptTracker
+}
+
+func miniAppAttempts(ws *WebServer) *service.PortalAttemptTracker {
+	miniAppAttemptTrackers.Lock()
+	defer miniAppAttemptTrackers.Unlock()
+	if miniAppAttemptTrackers.byServer == nil {
+		miniAppAttemptTrackers.byServer = map[*WebServer]*service.PortalAttemptTracker{}
+	}
+	tracker, ok := miniAppAttemptTrackers.byServer[ws]
+	if !ok {
+		tracker = service.NewPortalAttemptTracker()
+		miniAppAttemptTrackers.byServer[ws] = tracker
+	}
+	return tracker
+}
+
 // serveMiniAppPage serves the single-file shop page. The panel-wide
 // frame denial is lifted for this response only, and only for
 // Telegram's own web client; the page itself carries no data —
@@ -326,11 +392,6 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	bot := ws.loadSalesBot()
-	if !bot.Enabled || bot.Token == "" {
-		writeJSON(http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "bot_off"})
-		return
-	}
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil {
 		writeJSON(http.StatusBadRequest, map[string]any{"ok": false, "error": "bad_request"})
@@ -341,36 +402,90 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(http.StatusBadRequest, map[string]any{"ok": false, "error": "bad_request"})
 		return
 	}
+	// Flood guard (round 11): authentication is decided before
+	// the runtime/state load wherever the credential allows it,
+	// failures are rate-limited per source+credential, and state
+	// is saved only when something actually changed — the old
+	// shape loaded the whole bot state and deferred a full save
+	// for every request, valid or not, so unauthenticated floods
+	// forced a state read+write per hit under salesBotMu.
+	now := time.Now()
+	clientIP := netutil.ClientIP(r)
+	credKey := req.SessionToken
+	if credKey == "" {
+		credKey = miniAppInitDataKey(req.InitData)
+	}
+	attempts := miniAppAttempts(ws)
+	if attempts.Blocked(clientIP, credKey, miniAppRateScope) {
+		w.Header().Set("Retry-After", portalRetryAfterSeconds())
+		writeJSON(http.StatusTooManyRequests, map[string]any{
+			"ok": false, "error": "rate_limited",
+			"message_fa": "تلاش‌های ناموفق زیاد شده؛ کمی بعد دوباره از داخل ربات باز کنید.",
+			"message_en": "Too many failed attempts; reopen from inside the bot shortly.",
+		})
+		return
+	}
+	bot := ws.loadSalesBot()
+	if !bot.Enabled || bot.Token == "" {
+		writeJSON(http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "bot_off"})
+		return
+	}
+	authFail := func(code string) {
+		attempts.RecordFailure(clientIP, credKey, miniAppRateScope)
+		writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": code,
+			"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید.",
+			"message_en": "Session expired; close the mini app and reopen it from inside the bot."})
+	}
+	// Without a plausible session token the initData HMAC is
+	// verified first: an invalid payload never touches state.
+	// A plausible session token still needs the state lookup;
+	// its failures are capped by the rate limit above.
+	sessionShape := miniAppSessionTokenShape(req.SessionToken)
+	var preUser *miniAppUser
+	if !sessionShape {
+		user, err := verifyInitData(req.InitData, bot.Token, now)
+		if err != nil {
+			authFail("bad_init_data")
+			return
+		}
+		preUser = user
+	}
 	rt := ws.newSalesBotRuntime(r.Context(), bot)
 	if rt.state.loadErr != nil {
 		writeJSON(http.StatusInternalServerError, map[string]any{"ok": false, "error": "state_unavailable"})
 		return
 	}
-	defer rt.saveState()
-	now := time.Now()
+	// No deferred save: the exchange below, mutating actions
+	// (through the idempotency record) and explicit saves in the
+	// action handlers persist what changed; reads (me,
+	// coupon_check) and refusals write nothing.
 	// Auth: a session token from a previous exchange, or fresh
 	// one-time initData (<=1h old, never seen before) exchanged
 	// for a session token returned in the response.
 	var tgUser *miniAppUser
 	issuedSession := ""
-	if req.SessionToken != "" {
+	if sessionShape {
 		if sess, ok := rt.state.MiniAppSessions[miniAppHash(req.SessionToken)]; ok && sess.ExpiresAt > now.Unix() {
 			tgUser = &miniAppUser{ID: sess.UserID}
 		}
 	}
 	if tgUser == nil {
-		user, err := verifyInitData(req.InitData, bot.Token, now)
-		if err != nil {
-			writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "bad_init_data",
-				"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید.",
-				"message_en": "Session expired; close the mini app and reopen it from inside the bot."})
-			return
+		user := preUser
+		if user == nil {
+			// Session token was plausible but unknown/expired:
+			// fall back to initData if the page sent one.
+			verified, err := verifyInitData(req.InitData, bot.Token, now)
+			if err != nil {
+				authFail("bad_init_data")
+				return
+			}
+			user = verified
 		}
-		initHash := miniAppHash(req.InitData)
-		if _, seen := rt.state.MiniAppInitSeen[initHash]; seen {
-			writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "init_data_replayed",
-				"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید.",
-				"message_en": "Session expired; close the mini app and reopen it from inside the bot."})
+		initKey := miniAppInitDataKey(req.InitData)
+		_, seenCanonical := rt.state.MiniAppInitSeen[initKey]
+		_, seenLegacy := rt.state.MiniAppInitSeen[miniAppHash(req.InitData)]
+		if seenCanonical || seenLegacy {
+			authFail("init_data_replayed")
 			return
 		}
 		if rt.state.MiniAppInitSeen == nil {
@@ -390,16 +505,22 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 				delete(rt.state.MiniAppSessions, k)
 			}
 		}
-		rt.state.MiniAppInitSeen[initHash] = now.Unix() + int64(miniAppInitDataMaxAge/time.Second)
+		rt.state.MiniAppInitSeen[initKey] = now.Unix() + int64(miniAppInitDataMaxAge/time.Second)
 		issuedSession = sbRandomHex(24)
 		rt.state.MiniAppSessions[miniAppHash(issuedSession)] = miniAppSession{
 			UserID: user.ID, ExpiresAt: now.Unix() + int64(miniAppSessionTTL/time.Second),
 		}
 		tgUser = user
-		rt.saveState()
 	}
+	attempts.RecordSuccess(clientIP, credKey, miniAppRateScope)
 	shim := tgUserShim(tgUser)
 	u := rt.user(&shim)
+	if issuedSession != "" {
+		// Persist the exchange (seen-key, session) together with
+		// the buyer record rt.user just created/updated, so a
+		// read-only first request still leaves both behind.
+		rt.saveState()
+	}
 	lang := u.Lang
 	if rt.isBlocked(u.ID) && !rt.isAdmin(u.ID) {
 		writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "blocked"})
@@ -438,11 +559,22 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 					"message": shopText(lang, "این درخواست قبلاً با مشخصات دیگری ثبت شده است.", "This request was already recorded with different details.")})
 				return
 			}
-			// Stored responses carry no state/pay_url/note (and
-			// legacy ones are scrubbed here, persisted by the
-			// deferred save): replay always attaches FRESH state.
-			rec.Response = miniAppIdemSanitized(rec.Response)
+			// Stored responses carry no state/pay_url/note;
+			// legacy ones are scrubbed here and that scrub is
+			// persisted (a clean replay writes nothing).
+			// Replay always attaches FRESH state.
+			scrubbed := miniAppIdemSanitized(rec.Response)
+			heldSensitive := false
+			for _, sensitive := range []string{"state", "pay_url", "note", "session_token"} {
+				if _, held := rec.Response[sensitive]; held {
+					heldSensitive = true
+				}
+			}
+			rec.Response = scrubbed
 			rt.state.MiniAppIdem[storeKey] = rec
+			if heldSensitive {
+				rt.saveState()
+			}
 			payload := map[string]any{}
 			for k, v := range rec.Response {
 				payload[k] = v

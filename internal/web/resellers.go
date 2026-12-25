@@ -223,6 +223,11 @@ func (ws *WebServer) resellerAllowedPlans(reseller *database.Reseller) []string 
 
 // --- admin: reseller CRUD ------------------------------------------------------
 
+// subDomainMu serialises SubDomain uniqueness check + save
+// (round 11): two resellers claiming the same domain concurrently
+// must not both pass the check.
+var subDomainMu sync.Mutex
+
 type resellerInput struct {
 	Username       string   `json:"username"`
 	Password       string   `json:"password"`
@@ -508,9 +513,12 @@ func (ws *WebServer) deleteResellerCascade(reseller *database.Reseller, now int6
 	}
 	for _, c := range clients {
 		if c.OwnerResellerID == reseller.ID || ownedNodeIDs[c.NodeID] {
+			// Round 11: end, never delete, the billing segment — the
+			// unbilled period up to now is still owed and the ended
+			// segment is what the next bill charges (prune drops it
+			// only once fully billed and old).
 			note(ws.endResellerUserBillingErr(c.ID, now))
 			note(ws.db.DeleteClient(c.ID))
-			note(ws.db.DeleteResellerUserBilling(c.ID))
 		}
 	}
 	for _, og := range owned {
@@ -1277,10 +1285,10 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				first = err
 			}
 		}
+		// Round 11: keep the ended segment (see deleteResellerCascade).
 		note(ws.endResellerUserBillingErr(client.ID, now))
 		deleteErr := ws.db.DeleteClient(client.ID)
 		note(deleteErr)
-		note(ws.db.DeleteResellerUserBilling(client.ID))
 		if deleteErr == nil {
 			note(ws.bumpGatewayForNodeErr(client.NodeID, now))
 		}
@@ -1376,6 +1384,22 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 			httpx.WriteJSONError(w, http.StatusBadRequest, "توکن ربات نامعتبر است")
 			return
 		}
+		// Round 11: SubDomain format + master-domain rejection +
+		// uniqueness, checked before any mutation and held under
+		// subDomainMu until the save lands.
+		normalizedSubDomain := ""
+		subDomainLocked := false
+		if present("sub_domain") && !reseller.SubLocked {
+			subDomainMu.Lock()
+			subDomainLocked = true
+			host, err := ws.validateResellerSubDomain(reseller.ID, in.SubDomain)
+			if err != nil {
+				subDomainMu.Unlock()
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			normalizedSubDomain = host
+		}
 		if !reseller.SubLocked {
 			if present("brand_name") {
 				reseller.BrandName = in.BrandName
@@ -1387,7 +1411,7 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 				reseller.SubSlogan = in.SubSlogan
 			}
 			if present("sub_domain") {
-				reseller.SubDomain = strings.ToLower(strings.TrimSpace(in.SubDomain))
+				reseller.SubDomain = normalizedSubDomain
 			}
 			if present("sub_theme_mode") {
 				reseller.SubThemeMode = in.SubThemeMode
@@ -1445,8 +1469,12 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 			reseller.BotPauseDNS = *in.BotPauseDNS
 		}
 		reseller.UpdatedAt = now
-		if err := ws.db.SaveReseller(*reseller); err != nil {
-			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+		saveErr := ws.db.SaveReseller(*reseller)
+		if subDomainLocked {
+			subDomainMu.Unlock()
+		}
+		if saveErr != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, saveErr)
 			return
 		}
 		if tokenChanged || reseller.BotEnabled {

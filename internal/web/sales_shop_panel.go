@@ -105,6 +105,7 @@ func (ws *WebServer) loadSalesBotStateForScopeErr(scope string) (*salesBotState,
 		st.Tickets = map[string]*salesTicket{}
 	}
 	st.Shop.ensure()
+	ws.markSalesBotStateLoaded(st, salesBotStateKey(scope))
 	return st, nil
 }
 
@@ -115,7 +116,16 @@ func (ws *WebServer) saveSalesBotStateForScope(scope string, st *salesBotState) 
 	if ws.db == nil {
 		return fmt.Errorf("database unavailable")
 	}
-	return ws.db.SetSetting(salesBotStateKey(scope), st)
+	pruneSalesBotState(st, time.Now().Unix())
+	key := salesBotStateKey(scope)
+	if !salesBotStateDirty(st, key) {
+		return nil // round 11: unchanged — skip the blob rewrite
+	}
+	if err := ws.db.SetSetting(key, st); err != nil {
+		return err
+	}
+	markSalesBotStateSaved(st, key)
+	return nil
 }
 
 // resellerBotSettings builds the bot record a reseller scope runs
@@ -436,6 +446,9 @@ func (ws *WebServer) sweepResellerBotClients(r *database.Reseller) {
 // Telegram webhook, its mini app and its online-payment callback,
 // all under /telegram/sales-bot/webhook/<resellerID>.
 func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *http.Request) {
+	if !salesPublicRateGate(w, r) {
+		return
+	}
 	resellerID := strings.Trim(strings.TrimPrefix(r.URL.Path, salesBotWebhookPath+"/"), "/")
 	reseller, err := ws.db.GetReseller(resellerID)
 	if err != nil || reseller == nil || !reseller.Enabled || reseller.BotToken == "" {
@@ -1249,6 +1262,9 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 // mini-app actions are intercepted, everything else delegates to the
 // existing handler unchanged.
 func (ws *WebServer) handleSalesBotWebhookEntry(w http.ResponseWriter, r *http.Request) {
+	if !salesPublicRateGate(w, r) {
+		return
+	}
 	if r.URL.Query().Get("app") == "api" && r.Method == http.MethodPost {
 		body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 		var probe struct {

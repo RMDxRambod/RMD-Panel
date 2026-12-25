@@ -65,10 +65,15 @@ class ConfirmModalTest(Round10Base):
     def test_confirm_captures_form_before_close(self):
         src = source("app.py")
         idx = src.index("closest('[data-confirm-ok]')")
-        block = src[idx:idx + 700]
+        block = src[idx:idx + 2200]
         self.assertLess(block.index("pendingConfirmForm"),
                         block.index("closeModal(okModal)"))
-        self.assertIn("form.submit()", block)
+        # Round 11: submit WITH the trigger as submitter so
+        # name="action" value="apply"/"rollback" reaches the
+        # server and native validation runs; bare
+        # form.submit() dropped both.
+        self.assertIn("pendingConfirmSubmitter", block)
+        self.assertIn("form.requestSubmit(submitter", block)
 
 
 class NodeAuthTest(Round10Base):

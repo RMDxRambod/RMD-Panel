@@ -308,3 +308,45 @@ func TestPanelHandlerAnswersACMEChallengeRoute(t *testing.T) {
 		t.Errorf("challenge route returned %d, want 404 for unknown token", resp.StatusCode)
 	}
 }
+
+// Round 11: Stop must cancel and join the IP-cert issuance
+// goroutine; after Stop returns nothing may write into the
+// ACME dir (the TempDir RemoveAll "directory not empty"
+// cleanup failure in CI).
+func TestIPCertStopJoinsIssuanceGoroutine(t *testing.T) {
+	ws, _, acmeDir, cleanup := ipCertPanel(t, "203.0.113.9")
+	defer cleanup()
+	if err := ws.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ws.Stop()
+	snapshot := map[string]time.Time{}
+	entries, err := os.ReadDir(acmeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot[e.Name()] = info.ModTime()
+	}
+	time.Sleep(300 * time.Millisecond)
+	entries, err = os.ReadDir(acmeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(snapshot) {
+		t.Fatalf("ACME dir changed after Stop: %v vs %v", entries, snapshot)
+	}
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.ModTime().Equal(snapshot[e.Name()]) {
+			t.Fatalf("%s rewritten after Stop", e.Name())
+		}
+	}
+}

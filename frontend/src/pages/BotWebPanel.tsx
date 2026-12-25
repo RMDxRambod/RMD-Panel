@@ -141,6 +141,24 @@ export default function BotWebPanel() {
             : L(`Bulk done — charged ${charged} users, extended ${extended} subscriptions.`,
                 `عملیات همگانی انجام شد — ${fmt(true, charged)} کاربر شارژ و ${fmt(true, extended)} اشتراک تمدید شد.`),
         )
+      } else if (vars.action === 'broadcast_send') {
+        // Queued is not delivered, and a full queue drops
+        // recipients: report both counts, never a fake "Saved".
+        const queued = Number(r.result?.queued ?? r.result?.sent ?? 0)
+        const dropped = Number(r.result?.dropped ?? 0)
+        if (dropped > 0) {
+          void message.warning(
+            L(`Queued for ${queued} recipients; ${dropped} were dropped (queue full) and did not get it. The text is kept — sending again also re-sends to the queued recipients.`,
+              `برای ${fmt(fa, queued)} گیرنده در صف قرار گرفت؛ ${fmt(fa, dropped)} نفر جا ماندند (صف پر بود) و پیام را نگرفتند. متن نگه داشته شد — ارسال دوباره به گیرندگان در صف هم دوباره می‌رسد.`),
+          )
+        } else if (queued > 0) {
+          void message.success(
+            L(`Queued for ${queued} recipients; delivery is in progress.`,
+              `برای ${fmt(fa, queued)} گیرنده در صف ارسال قرار گرفت؛ تحویل در حال انجام است.`),
+          )
+        } else {
+          void message.warning(L('No recipients were queued; nothing was sent.', 'هیچ گیرنده‌ای در صف قرار نگرفت؛ چیزی ارسال نشد.'))
+        }
       } else if (vars.action === 'gateway_test') {
         if (r.result?.pay_url) void message.success(L('Test payment link created', 'لینک پرداخت تست ساخته شد'))
         else if (r.result?.note) void message.info(friendlyApiError(String(r.result.note)))
@@ -155,7 +173,7 @@ export default function BotWebPanel() {
       if (!data?.current_password) void message.error(errText(e, L('Failed', 'انجام نشد')))
     },
   })
-  const doAct = (action: string, data?: unknown, onOk?: () => void) => {
+  const doAct = (action: string, data?: unknown, onOk?: (r: { ok: boolean; result: any; panel: Panel }) => void) => {
     // One action at a time across the whole page: a double click on
     // approve/charge/broadcast must not submit twice.
     if (act.isPending) return
@@ -193,7 +211,7 @@ interface Ctx {
   shop: Shop
   set: (patch: Shop) => void
   saveShop: () => void
-  doAct: (action: string, data?: unknown, onOk?: () => void) => void
+  doAct: (action: string, data?: unknown, onOk?: (r: { ok: boolean; result: any; panel: Panel }) => void) => void
   actAsync: (action: string, data?: unknown) => Promise<{ result: any; panel: Panel }>
   busy: boolean
   fa: boolean
@@ -778,7 +796,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
               title={L('Send now?', 'همین حالا ارسال شود؟')}
               okText={L('Send', 'ارسال')}
               cancelText={L('Cancel', 'انصراف')}
-              onConfirm={() => { if (!ctx.busy) ctx.doAct('broadcast_send', { audience, text }, () => setText('')) }}
+              onConfirm={() => { if (!ctx.busy) ctx.doAct('broadcast_send', { audience, text }, (r) => { if (Number(r.result?.queued ?? r.result?.sent ?? 0) > 0 && Number(r.result?.dropped ?? 0) === 0) setText('') }) }}
             >
               <Button type="primary" disabled={!text.trim()} loading={ctx.busy}>
                 {L('Send now', 'ارسال الان')}

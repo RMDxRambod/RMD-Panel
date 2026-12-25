@@ -195,9 +195,101 @@ func (ws *WebServer) subscriptionLink(token string) string {
 	return origin + "/sub/" + token
 }
 
+// normalizeResellerSubDomain canonicalises a reseller subscription
+// domain (round 11): bare hostname only — no scheme, port, path or
+// userinfo — lowercased, trailing dot stripped. "" stays "" (unset).
+func normalizeResellerSubDomain(raw string) (string, error) {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if host == "" {
+		return "", nil
+	}
+	if len(host) > 253 || isIPLiteral(host) || realHost(host) != host ||
+		!strings.Contains(host, ".") {
+		return "", fmt.Errorf("دامنهٔ اشتراک معتبر نیست")
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if label == "" || len(label) > 63 ||
+			label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("دامنهٔ اشتراک معتبر نیست")
+		}
+		for _, ch := range label {
+			if (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '-' {
+				return "", fmt.Errorf("دامنهٔ اشتراک معتبر نیست")
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	if len(tld) < 2 {
+		return "", fmt.Errorf("دامنهٔ اشتراک معتبر نیست")
+	}
+	for _, ch := range tld {
+		if ch < 'a' || ch > 'z' {
+			return "", fmt.Errorf("دامنهٔ اشتراک معتبر نیست")
+		}
+	}
+	return host, nil
+}
+
+// masterDomains is the set of hostnames that belong to the master
+// panel itself; a reseller may never claim one as its subscription
+// domain (round 11).
+func (ws *WebServer) masterDomains() map[string]bool {
+	out := map[string]bool{}
+	add := func(raw string) {
+		if host, err := normalizeResellerSubDomain(raw); err == nil && host != "" {
+			out[host] = true
+		}
+	}
+	add(ws.effectivePanelDomain())
+	if ws.subSettings != nil {
+		add(ws.subSettings.GetDomain())
+	}
+	if ws.tlsSettings != nil {
+		add(ws.tlsSettings.GetDomain())
+		add(ws.tlsSettings.GetDoTDomain())
+	}
+	return out
+}
+
+// validateResellerSubDomain checks a proposed SubDomain for one
+// reseller (round 11): format, not a master domain, and not held
+// by another reseller. There is no DNS-ownership verification
+// infrastructure in the panel (no TXT challenge), so uniqueness +
+// master-domain rejection is the enforceable bar; the read path
+// (resellerSubDomain) re-checks both for legacy rows.
+func (ws *WebServer) validateResellerSubDomain(resellerID, raw string) (string, error) {
+	host, err := normalizeResellerSubDomain(raw)
+	if err != nil || host == "" {
+		return host, err
+	}
+	if ws.masterDomains()[host] {
+		return "", fmt.Errorf("این دامنه متعلق به پنل اصلی است و قابل استفاده نیست")
+	}
+	if ws.db != nil {
+		resellers, err := ws.db.ListResellers()
+		if err != nil {
+			return "", err
+		}
+		for i := range resellers {
+			if resellers[i].ID == resellerID {
+				continue
+			}
+			other, _ := normalizeResellerSubDomain(resellers[i].SubDomain)
+			if other == host {
+				return "", fmt.Errorf("این دامنه قبلاً برای نمایندهٔ دیگری ثبت شده است")
+			}
+		}
+	}
+	return host, nil
+}
+
 // resellerSubDomain returns the reseller's own subscription domain
 // for a client, or "" when unset/invalid. Links for a reseller's
-// buyer must carry this domain, never the master's.
+// buyer must carry this domain, never the master's. Round 11: a
+// stored domain that is a master domain or is also claimed by
+// another reseller (legacy rows written before uniqueness) reads
+// as unset rather than impersonating either.
 func (ws *WebServer) resellerSubDomain(client *database.Client) string {
 	if client == nil || client.OwnerResellerID == "" || ws.db == nil {
 		return ""
@@ -206,8 +298,8 @@ func (ws *WebServer) resellerSubDomain(client *database.Client) string {
 	if err != nil || reseller == nil {
 		return ""
 	}
-	host := realHost(strings.ToLower(strings.TrimSpace(reseller.SubDomain)))
-	if host == "" || isIPLiteral(host) || !strings.Contains(host, ".") {
+	host, err := ws.validateResellerSubDomain(reseller.ID, reseller.SubDomain)
+	if err != nil {
 		return ""
 	}
 	return host

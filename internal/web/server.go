@@ -71,7 +71,21 @@ type WebServer struct {
 	// port without a lock races the socket against itself.
 	subListenMu   sync.Mutex
 	stopServerCtx context.CancelFunc
-	api           *api.API
+	// serverCtx is the Start context (cancelled by Stop);
+	// ACME issuance derives from it so Stop aborts an
+	// in-flight order instead of leaving a goroutine writing
+	// certificate/status files after shutdown (round 11:
+	// that writer raced TempDir cleanup in CI and, in
+	// production, wrote into a stopping daemon's tree).
+	serverCtx context.Context
+	// acmeWG tracks the IP-cert loop and async issuance
+	// goroutines; Stop waits for them after cancelling.
+	// acmeTrackMu/acmeStopping keep a late issuance from
+	// Add-ing to the WaitGroup while Stop waits on it.
+	acmeWG       sync.WaitGroup
+	acmeTrackMu  sync.Mutex
+	acmeStopping bool
+	api          *api.API
 	// telegramAPIBase / telegramHTTPClient are the sales-bot getMe seams
 	// (tests point them at a fake Telegram).
 	telegramAPIBase    string
@@ -212,6 +226,12 @@ type WebServer struct {
 	// salesBotMu.
 	broadcastMu     sync.Mutex
 	broadcastScopes map[string]bool
+	// Round 11: per-scope next-due time, empty-probe misses and
+	// in-flight marks, so drained scopes are removed instead of
+	// being re-probed (full blob load) every 10s forever.
+	broadcastNextDue  map[string]int64
+	broadcastEmpty    map[string]int
+	broadcastInFlight map[string]bool
 	// broadcastCursor is the round-robin start offset into the
 	// sorted scope list (round 9): master ("") sorts first and
 	// used to drain every batch before reseller scopes got one.
@@ -1178,6 +1198,7 @@ func (ws *WebServer) Start() error {
 	// returns on it immediately.
 	serverCtx, stopServerCtx := context.WithCancel(context.Background())
 	ws.stopServerCtx = stopServerCtx
+	ws.serverCtx = serverCtx
 	go ws.runBackupScheduler(serverCtx)
 	go ws.runAutoUpdate(serverCtx)
 	ws.recoverSalesScopeSwap()
@@ -1201,7 +1222,11 @@ func (ws *WebServer) Start() error {
 	ws.panelCtx = serverCtx
 	ws.panelMu.Unlock()
 	if ipMode && ws.acmeManager != nil {
-		go ws.runIPCertLoop(serverCtx)
+		ws.acmeWG.Add(1)
+		go func() {
+			defer ws.acmeWG.Done()
+			ws.runIPCertLoop(serverCtx)
+		}()
 	}
 
 	scheme := "http"
@@ -1466,14 +1491,34 @@ func (ws *WebServer) panelHTTPS() bool {
 	return ws.tlsSettings.PanelHTTPS
 }
 
+// trackACME registers an async issuance goroutine unless
+// Stop has begun; the caller must Done when it returns.
+func (ws *WebServer) trackACME() bool {
+	ws.acmeTrackMu.Lock()
+	defer ws.acmeTrackMu.Unlock()
+	if ws.acmeStopping {
+		return false
+	}
+	ws.acmeWG.Add(1)
+	return true
+}
+
 func (ws *WebServer) Stop() {
 	// Cancel the server base context FIRST (v2.1.0 B-22 remediation): SSE
 	// handlers watch r.Context() and return the moment it is cancelled, so
 	// Shutdown's drain no longer waits on streams that would otherwise only
-	// end at client disconnect.
+	// end at client disconnect. The same cancellation aborts an
+	// in-flight ACME issuance (its context derives from
+	// serverCtx); waiting for acmeWG below then guarantees no
+	// ACME goroutine writes certificate/status files after
+	// Stop returns (round 11).
 	if ws.stopServerCtx != nil {
 		ws.stopServerCtx()
 	}
+	ws.acmeTrackMu.Lock()
+	ws.acmeStopping = true
+	ws.acmeTrackMu.Unlock()
+	ws.acmeWG.Wait()
 	if ws.httpServer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -2628,8 +2673,9 @@ func (ws *WebServer) deleteAdminClient(id string) error {
 	if before != nil {
 		note(ws.bumpNodeGatewayErr(before.NodeID))
 	}
+	// Round 11: keep the ended segment so the unbilled period is
+	// still charged; deleting it erased the debt.
 	note(ws.endResellerUserBillingErr(id, now))
-	note(ws.db.DeleteResellerUserBilling(id))
 	return first
 }
 

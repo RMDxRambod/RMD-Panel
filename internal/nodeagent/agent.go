@@ -74,9 +74,30 @@ type Agent struct {
 	serving bool
 	// tenantGC is the last deleted-tenant GC sweep report,
 	// surfaced in status.json (see tenant.go).
-	tenantGC  TenantGCStatus
-	logFile   *os.File
-	logWriter *rotatingWriter
+	tenantGC TenantGCStatus
+	// Round 11 apply/GC coordination: stagingTenants counts
+	// tenant directories an in-flight apply is creating (by
+	// directory path) so a concurrent panel's GC sweep never
+	// treats a half-created tenant as an orphan; gcClaimed
+	// is the mirror claim a sweep holds while it stamps or
+	// removes an orphan directory, and staging waits for it
+	// (gcCond, on mu) instead of recreating files under a
+	// RemoveAll. gcMu serialises sweeps; gcLastRun throttles
+	// them off the heartbeat path.
+	stagingTenants map[string]int
+	gcClaimed      map[string]bool
+	gcCond         *sync.Cond
+	gcMu           sync.Mutex
+	gcLastRun      time.Time
+	// Status file writes (round 11): snapshot under mu,
+	// tenant status + file write outside it, serialised by
+	// statusMu with a sequence so a slow older snapshot can
+	// never overwrite a newer one.
+	statusMu         sync.Mutex
+	statusSeq        uint64
+	statusWrittenSeq uint64
+	logFile          *os.File
+	logWriter        *rotatingWriter
 	// Update staging is process-wide (one binary), whichever panel
 	// pushed the directive.
 	updateKey    string
@@ -170,7 +191,7 @@ func (a *Agent) rebalanceBudgetsLocked() {
 		perCache = minTenantCacheEntries
 	}
 	for _, tenant := range a.tenants {
-		tenant.upstreamSem = a.upstreamSem
+		tenant.setUpstreamSem(a.upstreamSem)
 		if pool := tenant.currentPool(); pool != nil {
 			pool.SetExchangeBudget(a.upstreamSem)
 		}
@@ -741,13 +762,14 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 		}
 		a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
 		a.applyTransportsLocked(norm.transports)
-		// Same snapshot again is still a GC tick: a tenant
-		// deleted 30 days ago must be collected even when the
-		// panel config never changes again.
-		if a.gcDeletedTenantsLocked(time.Now()).DeletedDirs > 0 {
-			a.writeStatusLocked()
-		}
 		a.mu.Unlock()
+		// Same snapshot again is still a GC tick (throttled,
+		// outside agent.mu): a tenant deleted 30 days ago
+		// must be collected even when the panel config never
+		// changes again.
+		if a.gcDeletedTenants(time.Now()).DeletedDirs > 0 {
+			a.writeStatus()
+		}
 		return nil
 	}
 	a.mu.Unlock()
@@ -786,8 +808,9 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 			conn.lastErr = err.Error()
 			conn.state = "degraded"
 			log.Printf("[Node] panel %s: %v", conn.label(), err)
-			a.writeStatusLocked()
+			snap := a.snapshotStatusLocked()
 			a.mu.Unlock()
+			a.writeStatusSnapshot(snap)
 			return err
 		}
 		a.mu.Unlock()
@@ -812,23 +835,36 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 			continue
 		}
 		if !ok {
+			// Mark the directory as staging BEFORE creating
+			// it (round 11): a concurrent panel's GC sweep
+			// must not stamp/delete a half-created tenant,
+			// and creation waits out a GC claim on the dir.
+			tenantDir := filepath.Join(conn.cfg.DataDir, "tenants", remote.ID())
+			a.markStagingTenant(tenantDir)
 			tenant, err = newTenantRuntimeForPanel(conn, a.pool, remote, key)
 			if err != nil {
+				a.unmarkStagingTenant(tenantDir)
 				applyErrs = append(applyErrs, err)
 				continue
 			}
+			// Install the shared exchange budget before the
+			// tenant is visible to rebalance/apply races.
 			a.mu.Lock()
+			a.ensureBudgetsLocked()
+			tenant.setUpstreamSem(a.upstreamSem)
 			if existing, raced := a.tenants[key]; raced {
 				// Another panel registered this key meanwhile
 				// (namespaced keys make this near-impossible);
 				// never overwrite its runtime.
 				a.mu.Unlock()
+				a.unmarkStagingTenant(tenantDir)
 				tenant.close()
 				applyErrs = append(applyErrs, fmt.Errorf("tenant %s already owned by panel %s", key, existing.panelName))
 				continue
 			}
 			a.tenants[key] = tenant
 			a.mu.Unlock()
+			a.unmarkStagingTenant(tenantDir)
 			created = true
 		} else {
 			prev = tenant.remoteSnapshot()
@@ -861,8 +897,9 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 		conn.lastErr = err.Error()
 		conn.state = "degraded"
 		a.reconcileLocked()
-		a.writeStatusLocked()
+		snap := a.snapshotStatusLocked()
 		a.mu.Unlock()
+		a.writeStatusSnapshot(snap)
 		// Version deliberately not advanced and snapshot not cached:
 		// the next heartbeat re-sends it and application retries.
 		return err
@@ -897,10 +934,6 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 			}
 		}
 	}
-	// Mark/collect deleted-tenant directories (30-day grace,
-	// size cap, status report). Runs on every applied snapshot
-	// so orphans from before this feature are discovered too.
-	a.gcDeletedTenantsLocked(time.Now())
 	conn.defaultTenantKey = ""
 	if norm.defaultTenantID != "" {
 		conn.defaultTenantKey = conn.tenantKey(norm.defaultTenantID)
@@ -921,11 +954,16 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 	a.rebuildRoutingTableLocked()
 	a.applyTransportsLocked(norm.transports)
 	a.reconcileLocked()
-	a.writeStatusLocked()
 	a.mu.Unlock()
 	for _, tenant := range removed {
 		tenant.close()
 	}
+	// Mark/collect deleted-tenant directories (30-day grace,
+	// size cap, status report) outside agent.mu, throttled:
+	// orphans from before this feature are discovered too,
+	// without walking/RemoveAll under the lock.
+	a.gcDeletedTenants(time.Now())
+	a.writeStatus()
 	if persist {
 		if err := storeAppliedConfig(conn.cfg, &appliedConfig{
 			ConfigVersion: norm.version,
@@ -988,17 +1026,19 @@ func (a *Agent) setEnabled(enabled bool) {
 // without a new config snapshot. Only that panel's gate moves.
 func (a *Agent) setEnabledFor(conn *panelConnection, enabled bool) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.adoptLegacyLocked()
 	if conn.enabled == enabled && conn.hasApplied {
 		a.reconcileLocked()
+		a.mu.Unlock()
 		return
 	}
 	conn.enabled = enabled
 	conn.refreshGateLocked()
 	a.reconcileLocked()
 	a.persistDesiredEnabledLockedFor(conn)
-	a.writeStatusLocked()
+	snap := a.snapshotStatusLocked()
+	a.mu.Unlock()
+	a.writeStatusSnapshot(snap)
 }
 
 // persistDesiredEnabledLockedFor records the enable flag beside the
@@ -1726,19 +1766,39 @@ func (a *Agent) nodeUsageFor(conn *panelConnection, tenants []TenantUsage) NodeU
 
 func (a *Agent) writeStatus() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.writeStatusLocked()
+	snap := a.snapshotStatusLocked()
+	a.mu.Unlock()
+	a.writeStatusSnapshot(snap)
 }
 
-// writeStatusLocked writes the aggregated seller/operator status:
-// every panel connection's state and every tenant's name, online
-// flag and usage — and nothing else about subscribers (no client
-// IPs, names, tokens or subscription links ever enter this file).
-// Caller holds agent.mu.
-func (a *Agent) writeStatusLocked() {
+// statusSnapshot is one status file's worth of state captured
+// under agent.mu; the expensive parts (per-tenant status,
+// which flushes usage ledgers, and the atomic file write)
+// happen in writeStatusSnapshot WITHOUT agent.mu (round 11:
+// writeStatusLocked did all of it under the lock every
+// heartbeat, stalling other panels' apply/heartbeat).
+type statusSnapshot struct {
+	seq     uint64
+	st      Status
+	tenants []statusTenantRef
+	path    string
+}
+
+type statusTenantRef struct {
+	tenant *tenantRuntime
+	panel  string // "" in single-panel shape
+}
+
+// snapshotStatusLocked captures the aggregated seller/operator
+// status: every panel connection's state and every tenant's
+// name, online flag and usage — and nothing else about
+// subscribers (no client IPs, names, tokens or subscription
+// links ever enter this file). Caller holds agent.mu.
+func (a *Agent) snapshotStatusLocked() *statusSnapshot {
 	if a.cfg == nil {
-		return
+		return nil
 	}
+	a.statusSeq++
 	a.adoptLegacyLocked()
 	a.syncLegacyLocked()
 	primary := a.primary()
@@ -1772,6 +1832,7 @@ func (a *Agent) writeStatusLocked() {
 		st.LastHeartbeat = a.lastHeartbeat.Unix()
 	}
 	st.OfflineGraceExpiresAt = primary.graceDeadline()
+	snap := &statusSnapshot{seq: a.statusSeq, path: a.cfg.statusPath()}
 	for _, conn := range a.connections {
 		if conn.cred != nil {
 			st.Joined = true
@@ -1784,11 +1845,11 @@ func (a *Agent) writeStatusLocked() {
 			if !ok {
 				continue
 			}
-			ts := tenant.status()
+			ref := statusTenantRef{tenant: tenant}
 			if a.cfg.MultiPanel() {
-				ts.Panel = conn.name
+				ref.panel = conn.name
 			}
-			st.Tenants = append(st.Tenants, ts)
+			snap.tenants = append(snap.tenants, ref)
 		}
 		if a.cfg.MultiPanel() {
 			ps := PanelStatus{
@@ -1819,15 +1880,39 @@ func (a *Agent) writeStatusLocked() {
 		gc := a.tenantGC
 		st.TenantGC = &gc
 	}
+	snap.st = st
+	return snap
+}
+
+// writeStatusSnapshot fills tenant statuses and writes the
+// file, serialised so snapshots land in capture order: a
+// slow older snapshot never overwrites a newer one.
+func (a *Agent) writeStatusSnapshot(snap *statusSnapshot) {
+	if snap == nil {
+		return
+	}
+	a.statusMu.Lock()
+	defer a.statusMu.Unlock()
+	if snap.seq <= a.statusWrittenSeq {
+		return
+	}
+	st := snap.st
+	for _, ref := range snap.tenants {
+		ts := ref.tenant.status()
+		ts.Panel = ref.panel
+		st.Tenants = append(st.Tenants, ts)
+	}
 	data, err := marshalJSONIndent(st)
 	if err != nil {
 		return
 	}
 	// Status carries no secrets; 0644 so operator tooling can read it
 	// without being the service user.
-	if err := writeFileAtomic(a.cfg.statusPath(), data, 0o644); err != nil {
+	if err := writeFileAtomic(snap.path, data, 0o644); err != nil {
 		log.Printf("[Node] warning: write status: %v", err)
+		return
 	}
+	a.statusWrittenSeq = snap.seq
 }
 
 func marshalJSONIndent(v any) ([]byte, error) {

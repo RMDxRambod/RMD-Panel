@@ -60,11 +60,28 @@ const LABELS: Record<string, [string, string]> = {
   wallet_charge: ['Wallet charge', 'شارژ کیف پول'],
   panel: ['Panel', 'پنل'],
   dns: ['DNS', 'اشتراک DNS'],
+  new: ['New subscription', 'اشتراک جدید'],
+  topup: ['Wallet top-up', 'شارژ کیف پول'],
+  panel_wallet: ['Panel wallet charge', 'شارژ کیف پول پنل'],
+  panel_trial: ['Panel trial', 'تست پنل'],
+  gift: ['Gift code', 'کد هدیه'],
+  // wallet transaction kinds
+  topup_card: ['Wallet top-up', 'شارژ کیف پول'],
+  topup_online: ['Wallet top-up (online)', 'شارژ کیف پول (آنلاین)'],
+  panel_purchase: ['Panel purchase', 'خرید پنل'],
+  refund: ['Refund', 'برگشت مبلغ'],
+  commission: ['Referral commission', 'پورسانت زیرمجموعه'],
+  admin_adjust: ['Admin adjustment', 'اصلاح توسط مدیریت'],
+  // coupon kinds
+  percent: ['Percent', 'درصدی'],
+  fixed: ['Fixed amount', 'مبلغ ثابت'],
   // pay method
   card: ['Card-to-card', 'کارت‌به‌کارت'],
   card_to_card: ['Card-to-card', 'کارت‌به‌کارت'],
   gateway: ['Online gateway', 'درگاه آنلاین'],
   online: ['Online', 'آنلاین'],
+  wallet_card: ['Wallet + card-to-card', 'کیف پول + کارت‌به‌کارت'],
+  wallet_online: ['Wallet + online', 'کیف پول + آنلاین'],
   // generic
   active: ['Active', 'فعال'],
   disabled: ['Disabled', 'غیرفعال'],

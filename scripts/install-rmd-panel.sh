@@ -50,6 +50,16 @@ UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 # آنجا symlink بکارد تا cp روت روی data.db/config بنویسد، یا محتوای
 # جعلی بگذارد تا rollback آن را به‌عنوان یونیت روت نصب کند.
 PREV_UNIT_FILE="${ENV_DIR}/rmd-panel.unit.prev"
+# Root-owned pin of the .prev snapshot (round 11): sha256 +
+# version recorded by root when the snapshot is taken. The
+# .update-state.json checksum lives in the service-writable
+# install dir, so a compromised daemon could forge both .prev
+# and its checksum and get root to execute/install it.
+PREV_PIN_FILE="${ENV_DIR}/rmd-panel.prev.pin"
+# Root-owned resolver marker (round 11): the legacy marker in
+# INSTALL_DIR was service-writable, so uninstall restored a
+# service-forged resolv.conf/symlink/absent.
+RESOLV_MARKER_FILE="${ENV_DIR}/.resolv-backup"
 # Root update helper (in-panel update/rollback for the non-root
 # daemon): root-owned script + systemd path/service units. The
 # daemon only drops a validated-tag request file in INSTALL_DIR;
@@ -196,12 +206,62 @@ require_real_backups_dir() {
         die "پوشهٔ بکاپ پنل (${INSTALL_DIR}/backups) symlink یا فایل است و استفاده نمی‌شود؛ چیزی تغییر نکرد. آن را دستی بررسی و حذف کنید و دوباره اجرا کنید."
     fi
 }
-arm_txn() { TXN_ARMED=1; }
+# Operation guard ownership (round 11): the shell side used
+# to rm .update-operation.json unconditionally, deleting a
+# NEW operation's guard if the daemon started one during the
+# install, and manual installs never created a guard at all,
+# so the daemon could start an update mid-install. Now the
+# installer snapshots the guard it found (helper-launched:
+# that operation's guard; manual with a pending request: the
+# superseded one) or creates its own, and only ever removes
+# the exact bytes it snapshotted -- a guard created/replaced
+# meanwhile has different bytes and survives.
+OPERATION_GUARD_SNAPSHOT=""
+OPERATION_GUARD_ACQUIRED=0
+clear_operation_guard_if_unchanged() {
+    [ -n "${OPERATION_GUARD_SNAPSHOT}" ] || return 0
+    local current=""
+    if [ -f "${INSTALL_DIR}/.update-operation.json" ] \
+        && [ ! -L "${INSTALL_DIR}/.update-operation.json" ]; then
+        current="$(cat "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true)"
+    fi
+    if [ "${current}" = "${OPERATION_GUARD_SNAPSHOT}" ]; then
+        rm -f "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true
+    fi
+    OPERATION_GUARD_SNAPSHOT=""
+}
+acquire_shell_operation_guard() {
+    [ "${OPERATION_GUARD_ACQUIRED}" = "1" ] && return 0
+    [ -d "${INSTALL_DIR}" ] || return 0
+    OPERATION_GUARD_ACQUIRED=1
+    local guard="${INSTALL_DIR}/.update-operation.json"
+    if [ -L "${guard}" ]; then
+        rm -f "${guard}" 2>/dev/null || true
+    fi
+    if [ -f "${guard}" ]; then
+        OPERATION_GUARD_SNAPSHOT="$(cat "${guard}" 2>/dev/null || true)"
+        return 0
+    fi
+    local content
+    content="$(printf '{"action":"installer","tag":"","started_at":%s,"pid":%s}' \
+        "$(date +%s)" "$$")"
+    # O_EXCL via noclobber: never write through a planted link.
+    if ( set -C; printf '%s\n' "${content}" > "${guard}" ) 2>/dev/null; then
+        chmod 0644 "${guard}" 2>/dev/null || true
+        OPERATION_GUARD_SNAPSHOT="$(cat "${guard}" 2>/dev/null || true)"
+    elif [ -f "${guard}" ] && [ ! -L "${guard}" ]; then
+        OPERATION_GUARD_SNAPSHOT="$(cat "${guard}" 2>/dev/null || true)"
+    fi
+}
+arm_txn() {
+    TXN_ARMED=1
+    acquire_shell_operation_guard
+}
 disarm_txn() {
     TXN_ARMED=0
     # Operation really ended (healthy new version or completed
-    # rollback): lift the daemon's cross-process update guard.
-    rm -f "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true
+    # rollback): lift exactly the guard this operation owned.
+    clear_operation_guard_if_unchanged
 }
 # Remove exactly what a failed FRESH install created (data.db,
 # master.key, certs, config, binary, unit, update units when they
@@ -215,8 +275,8 @@ cleanup_fresh_install() {
     rm -f "${UNIT_FILE}" "${INSTALL_DIR}/rmd-panel" \
           "${INSTALL_DIR}/rmd-panel.prev" \
           "${INSTALL_DIR}/default-node.desired" \
-          "${UPDATE_REQUEST_FILE}" \
-          "${INSTALL_DIR}/.update-operation.json"
+          "${UPDATE_REQUEST_FILE}"
+    clear_operation_guard_if_unchanged
     if [ "${HAD_UPDATE_UNITS:-0}" != "1" ]; then
         systemctl disable rmd-panel-update.path \
             rmd-panel-update.service >/dev/null 2>&1 || true
@@ -256,7 +316,7 @@ run_txn_rollback() {
         # earlier update would downgrade a healthy panel.
         systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
     fi
-    rm -f "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true
+    clear_operation_guard_if_unchanged
 }
 on_txn_signal() {
     local rc="$1"
@@ -958,6 +1018,55 @@ save_prev_unit() {
     fi
 }
 
+
+# --- .prev root pin (round 11) ---------------------------------------------
+# The pin lives in root-only ENV_DIR: "<sha256> <version>".
+# .prev itself stays in the service-writable install dir, so
+# root must never execute it (the old -version probes ran a
+# service-forgeable binary as root) and must never trust the
+# service-writable .update-state.json checksum for it.
+binary_version_as_service() { # <path> -> vX.Y.Z or empty; never root
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    command -v timeout >/dev/null 2>&1 || return 0
+    if command -v runuser >/dev/null 2>&1 && id "${SERVICE_USER}" >/dev/null 2>&1; then
+        runuser -u "${SERVICE_USER}" -- timeout 5 "$1" -version 2>/dev/null \
+            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true
+    fi
+}
+write_prev_pin() { # pin the .prev snapshot just taken
+    [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
+        && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ] || return 1
+    local sha version
+    sha="$(sha256sum "${INSTALL_DIR}/rmd-panel.prev" | awk '{print $1}')"
+    [ "${#sha}" -eq 64 ] || return 1
+    version="$(binary_version_as_service "${INSTALL_DIR}/rmd-panel.prev")"
+    install -d -o root -g "${SERVICE_USER}" -m 0750 "${ENV_DIR}" 2>/dev/null \
+        || mkdir -p "${ENV_DIR}"
+    printf '%s %s\n' "${sha}" "${version}" > "${PREV_PIN_FILE}.new" || return 1
+    chmod 0600 "${PREV_PIN_FILE}.new"
+    chown root:root "${PREV_PIN_FILE}.new" 2>/dev/null || true
+    atomic_replace "${PREV_PIN_FILE}.new" "${PREV_PIN_FILE}"
+}
+# prev_pin_field <1|2>: sha / version from the root pin.
+prev_pin_field() {
+    [ -f "${PREV_PIN_FILE}" ] && [ ! -L "${PREV_PIN_FILE}" ] || return 0
+    awk -v n="$1" '{print $n}' "${PREV_PIN_FILE}" 2>/dev/null | head -n 1
+}
+# verify_prev_pin: .prev exists, is a regular file, and
+# matches the root pin exactly. No pin = no rollback: a
+# legacy .prev recorded only in service-writable state is
+# not trusted; one installer update re-pins it.
+verify_prev_pin() {
+    [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
+        && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ] || return 1
+    local want got
+    want="$(prev_pin_field 1)"
+    case "${want}" in *[!0-9a-f]*|"") return 1 ;; esac
+    [ "${#want}" -eq 64 ] || return 1
+    got="$(sha256sum "${INSTALL_DIR}/rmd-panel.prev" | awk '{print $1}')"
+    [ "${got}" = "${want}" ]
+}
+
 # Sync .update-state.json with the .prev this installer just
 # snapshotted. A manual installer update used to replace .prev
 # while the state file kept the OLD snapshot's checksum/versions,
@@ -969,13 +1078,11 @@ sync_update_state() {
     [ "${HAD_PREV_BINARY:-0}" = "1" ] || return 0
     [ -f "${INSTALL_DIR}/rmd-panel.prev" ] || return 0
     local prev_sha prev_version failed_version
-    prev_sha="$(sha256sum "${INSTALL_DIR}/rmd-panel.prev" | awk '{print $1}')"
-    [ "${#prev_sha}" -eq 64 ] || return 1
-    prev_version=""
-    if command -v timeout >/dev/null 2>&1; then
-        prev_version="$(timeout 5 "${INSTALL_DIR}/rmd-panel.prev" -version 2>/dev/null \
-            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-    fi
+    # Version/checksum come from the root pin, never from
+    # executing .prev as root (round 11).
+    verify_prev_pin || return 1
+    prev_sha="$(prev_pin_field 1)"
+    prev_version="$(prev_pin_field 2)"
     failed_version="$(sed -n 's/.*"failed_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
     # Rollback sync overrides: target is the version rolled back
@@ -1009,67 +1116,130 @@ sync_update_state() {
 # موفق شود هم یونیت برگشته روی دیسک همان قبلی است. نبود باینری قبلی
 # (نصب تازه) یعنی برگشتی در کار نیست و ۱ برمی‌گردد.
 rollback_previous_panel() {
-    # باینری/یونیت قبلی فقط وقتی فایل معمولی‌اند برگردانده می‌شوند؛
-    # symlink در پوشهٔ قابل‌نوشتن سرویس نباید محتوای جعلی را به‌جای
-    # باینری یا یونیت روت بنشاند و مقصد symlink هم اول پاک می‌شود تا
-    # cp از روی آن روی فایل دیگری ننویسد.
-    [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
-        && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ] || return 1
-    local prev_version="" from_version=""
-    if command -v timeout >/dev/null 2>&1; then
-        prev_version="$(timeout 5 "${INSTALL_DIR}/rmd-panel.prev" -version 2>/dev/null \
-            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-        if [ -f "${INSTALL_DIR}/rmd-panel" ] && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; then
-            from_version="$(timeout 5 "${INSTALL_DIR}/rmd-panel" -version 2>/dev/null \
-                | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-        fi
+    # .prev is trusted only against the root pin (round 11):
+    # never executed as root, never verified against the
+    # service-writable state file.
+    verify_prev_pin || return 1
+    local prev_version from_version
+    prev_version="$(prev_pin_field 2)"
+    from_version="$(binary_version_as_service "${INSTALL_DIR}/rmd-panel")"
+    # Rescue snapshot of the CURRENT set in root-only ENV_DIR
+    # BEFORE stopping (round 11): a failure mid-rollback used
+    # to return with the service stopped and a half-swapped
+    # set, and nothing to restore. Now any failure after the
+    # stop restores this set and restarts it; the snapshot is
+    # deleted only after a healthy rollback or rescue, and
+    # kept (path reported) when even the rescue fails.
+    local keep_dir
+    keep_dir="$(mktemp -d "${ENV_DIR}/.pre-rollback.XXXXXX" 2>/dev/null || true)"
+    [ -n "${keep_dir}" ] || return 1
+    chmod 0700 "${keep_dir}"
+    local pair src
+    if [ -f "${INSTALL_DIR}/rmd-panel" ] && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; then
+        cp -f "${INSTALL_DIR}/rmd-panel" "${keep_dir}/rmd-panel" \
+            && chmod 0755 "${keep_dir}/rmd-panel" \
+            || { rm -rf "${keep_dir}"; return 1; }
     fi
+    for pair in "config.json:${INSTALL_DIR}/config.json" \
+                "rmd-panel.env:${ENV_FILE}" \
+                "default-node.desired:${INSTALL_DIR}/default-node.desired" \
+                "rmd-panel.service:${UNIT_FILE}"; do
+        src="${pair#*:}"
+        if [ -f "${src}" ] && [ ! -L "${src}" ]; then
+            cp -f "${src}" "${keep_dir}/${pair%%:*}" \
+                || { rm -rf "${keep_dir}"; return 1; }
+        fi
+    done
+    # restore_rescue: put the pre-rollback set back and restart.
+    restore_rescue() {
+        systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
+        local attempt=0
+        while systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null \
+            && [ "${attempt}" -lt 15 ]; do
+            attempt=$((attempt + 1)); sleep 1
+        done
+        if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+            return 1
+        fi
+        local ok=1 pair2
+        if [ -f "${keep_dir}/rmd-panel" ]; then
+            safe_copy "${keep_dir}/rmd-panel" \
+                "${INSTALL_DIR}/rmd-panel" 0755 || ok=0
+        fi
+        for pair2 in "config.json:${INSTALL_DIR}/config.json" \
+                     "rmd-panel.env:${ENV_FILE}" \
+                     "default-node.desired:${INSTALL_DIR}/default-node.desired"; do
+            if [ -f "${keep_dir}/${pair2%%:*}" ]; then
+                safe_copy "${keep_dir}/${pair2%%:*}" "${pair2#*:}" 0600 || ok=0
+            elif [ "${pair2%%:*}" = "default-node.desired" ]; then
+                rm -f "${pair2#*:}"
+            fi
+        done
+        chown "${SERVICE_USER}:${SERVICE_USER}" \
+            "${INSTALL_DIR}/config.json" 2>/dev/null || true
+        if [ -f "${keep_dir}/rmd-panel.service" ]; then
+            cp -f "${keep_dir}/rmd-panel.service" "${UNIT_FILE}.new" \
+                && chmod 0644 "${UNIT_FILE}.new" \
+                && atomic_replace "${UNIT_FILE}.new" "${UNIT_FILE}" || ok=0
+        fi
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || ok=0
+        [ "${ok}" = "1" ] && panel_health_check "${from_version}"
+    }
+    rollback_failed() {
+        warn "برگشت به نسخهٔ قبلی وسط راه ناموفق بود؛ مجموعهٔ قبلیِ در حال اجرا برگردانده می‌شود…"
+        if restore_rescue; then
+            rm -rf "${keep_dir}"
+            warn "پنل با همان نسخهٔ قبلیِ در حال اجرا برگشت و سالم است."
+        else
+            warn "برگرداندن مجموعهٔ قبلی هم کامل نشد؛ snapshot نجات در ${keep_dir} نگه داشته شد و پاک نشد. وضعیت: systemctl status ${SERVICE_NAME}"
+        fi
+        return 1
+    }
     systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
     local stop_attempt=0
     while systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null \
         && [ "${stop_attempt}" -lt 15 ]; do
         stop_attempt=$((stop_attempt + 1)); sleep 1
     done
-    # Validated COPY, never a move (round 8): atomic_replace of
-    # .prev itself consumed the only rollback binary, so a
-    # second rollback (or the helper's) had nothing to roll
-    # back to and .update-state.json pinned a missing file.
+    if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+        # Nothing replaced yet; the running set is untouched.
+        rm -rf "${keep_dir}"
+        return 1
+    fi
+    # Validated COPY, never a move (round 8).
     safe_copy "${INSTALL_DIR}/rmd-panel.prev" \
-        "${INSTALL_DIR}/rmd-panel" 0755 || return 1
-    # Config/env/marker the update migrated or rewrote go back too;
-    # the old binary must not boot on the new config.
+        "${INSTALL_DIR}/rmd-panel" 0755 || { rollback_failed; return 1; }
     if [ -n "${BACKUP_DIR:-}" ] && [ -d "${BACKUP_DIR}" ] \
         && [ ! -L "${BACKUP_DIR}" ] \
         && [ ! -L "${INSTALL_DIR}/backups" ]; then
-        local pair src dst
         for pair in "config.json:${INSTALL_DIR}/config.json" \
                     "rmd-panel.env:${ENV_FILE}" \
                     "default-node.desired:${INSTALL_DIR}/default-node.desired"; do
-            src="${BACKUP_DIR}/${pair%%:*}"; dst="${pair#*:}"
+            src="${BACKUP_DIR}/${pair%%:*}"
             if [ -f "${src}" ] && [ ! -L "${src}" ]; then
-                safe_copy "${src}" "${dst}" 0600 || return 1
+                safe_copy "${src}" "${pair#*:}" 0600 \
+                    || { rollback_failed; return 1; }
             elif [ "${pair%%:*}" = "default-node.desired" ]; then
-                rm -f "${dst}"
+                rm -f "${pair#*:}"
             fi
         done
         chown "${SERVICE_USER}:${SERVICE_USER}" \
             "${INSTALL_DIR}/config.json" 2>/dev/null || true
     fi
     if [ -f "${PREV_UNIT_FILE}" ] && [ ! -L "${PREV_UNIT_FILE}" ]; then
-        cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}.new" || return 1
-        chmod 0644 "${UNIT_FILE}.new"
-        atomic_replace "${UNIT_FILE}.new" "${UNIT_FILE}" || return 1
+        cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}.new" \
+            && chmod 0644 "${UNIT_FILE}.new" \
+            && atomic_replace "${UNIT_FILE}.new" "${UNIT_FILE}" \
+            || { rollback_failed; return 1; }
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true
     enable_or_warn "${SERVICE_NAME}"
-    systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || return 1
-    # Same identity health as the update itself, expecting the
-    # PREVIOUS version: "active" or any HTTP answer does not
-    # prove the rolled-back panel serves.
-    panel_health_check "${prev_version}" || return 1
-    # Keep .update-state.json in sync with the preserved .prev
-    # and the binary now running; a stale state made the next
-    # helper rollback refuse the (correct) .prev.
+    systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 \
+        || { rollback_failed; return 1; }
+    panel_health_check "${prev_version}" \
+        || { rollback_failed; return 1; }
+    rm -rf "${keep_dir}"
     HAD_PREV_BINARY=1 SYNC_TARGET_VERSION="${prev_version}" \
         SYNC_FAILED_VERSION="${from_version}" sync_update_state \
         || warn "پنل به نسخهٔ قبلی برگشت و سالم است، ولی همگام‌سازی .update-state.json ناموفق بود؛ برگشت بعدی از داخل پنل ممکن است رد شود."
@@ -1106,14 +1276,32 @@ flock -w 900 9 || exit 1
 # unprivileged daemon cannot change what will be executed.
 mv -f "${REQUEST}" "${PROCESSING}" || exit 0
 chmod 0600 "${PROCESSING}"
+# Guard ownership (round 11): only the exact guard record
+# present at claim time is lifted at the end; a guard a new
+# operation created meanwhile is never deleted here.
+OPERATION_SNAPSHOT=""
+if [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ]; then
+    OPERATION_SNAPSHOT="$(cat "${OPERATION}" 2>/dev/null || true)"
+fi
+clear_operation() {
+    [ -n "${OPERATION_SNAPSHOT}" ] || return 0
+    local current=""
+    if [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ]; then
+        current="$(cat "${OPERATION}" 2>/dev/null || true)"
+    fi
+    if [ "${current}" = "${OPERATION_SNAPSHOT}" ]; then
+        rm -f "${OPERATION}"
+    fi
+    OPERATION_SNAPSHOT=""
+}
 action="$(sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "${PROCESSING}" | head -n 1)"
 tag="$(sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9.-]*\)".*/\1/p' "${PROCESSING}" | head -n 1)"
 fail() {
     echo "rmd-panel update helper: $*" >&2
     mv -f "${PROCESSING}" "${ENV_DIR}/.update-request.failed" 2>/dev/null || true
-    # Operation ended (failed): lift the daemon's guard so a
-    # retry is not blocked for the whole operation window.
-    rm -f "${OPERATION}"
+    # Operation ended (failed): lift exactly this
+    # operation's guard so a retry is not blocked.
+    clear_operation
     exit 1
 }
 fsync_path() {
@@ -1289,9 +1477,14 @@ health() { # health [expected_version]
         sleep 2
     done
 }
-binary_version() { # binary_version <path>
-    timeout 5 "$1" -version 2>/dev/null \
-        | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true
+binary_version_as_service() { # <path>: never execute a
+    # service-writable binary as root (round 11).
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    command -v timeout >/dev/null 2>&1 || return 0
+    if command -v runuser >/dev/null 2>&1 && id rmd-panel >/dev/null 2>&1; then
+        runuser -u rmd-panel -- timeout 5 "$1" -version 2>/dev/null \
+            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true
+    fi
 }
 restore_file() { # restore_file <src> <dest> <mode>
     # mktemp + rename: a symlink planted at the destination or
@@ -1316,6 +1509,7 @@ update)
     trap 'rm -rf "${work}"' EXIT
     base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
     curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' \
+        --max-filesize 1048576 \
         -o "${work}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt" \
         || fail "could not download SHA256SUMS.txt for ${tag}"
     curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' \
@@ -1333,7 +1527,8 @@ update)
     # of the existing install is kept. This helper already holds
     # the shared install lock, so the installer must not retake it.
     if RMD_PANEL_LOCK_HELD=1 bash "${work}/install-rmd-panel.sh"; then
-        rm -f "${PROCESSING}" "${OPERATION}"
+        rm -f "${PROCESSING}"
+        clear_operation
         exit 0
     fi
     fail "installer for ${tag} failed (see journal); previous version handling is the installer's"
@@ -1345,14 +1540,32 @@ rollback)
         || fail "no previous binary stored for rollback"
     magic="$(od -An -N4 -tx1 "${prev}" | tr -d ' \n')"
     [ "${magic}" = "7f454c46" ] || fail "previous binary is not an ELF binary"
-    want="$(sed -n 's/.*"previous_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
-    if [ "${#want}" -eq 64 ]; then
-        got="$(sha256sum "${prev}" | awk '{print $1}')"
-        [ "${got}" = "${want}" ] \
-            || fail "previous binary does not match the snapshot checksum; refusing rollback"
+    # Root pin only (round 11): the state-file checksum is
+    # service-writable and forgeable together with .prev.
+    # No pin (legacy snapshot) = no rollback until one
+    # installer update re-pins it.
+    pin_file="${ENV_DIR}/rmd-panel.prev.pin"
+    want=""
+    prev_version=""
+    if [ -f "${pin_file}" ] && [ ! -L "${pin_file}" ]; then
+        want="$(awk '{print $1}' "${pin_file}" 2>/dev/null | head -n 1)"
+        prev_version="$(awk '{print $2}' "${pin_file}" 2>/dev/null | head -n 1)"
     fi
-    prev_version="$(binary_version "${prev}")"
-    current_version="$(binary_version "${bin}")"
+    case "${want}" in *[!0-9a-f]*|"")
+        fail "previous binary has no root checksum pin; run the panel installer update once to pin it, then retry rollback" ;;
+    esac
+    [ "${#want}" -eq 64 ] \
+        || fail "previous binary root checksum pin is invalid; refusing rollback"
+    got="$(sha256sum "${prev}" | awk '{print $1}')"
+    [ "${got}" = "${want}" ] \
+        || fail "previous binary does not match the root checksum pin; refusing rollback"
+    case "${prev_version}" in
+        v[0-9]*.[0-9]*.[0-9]*) : ;;
+        *) prev_version="" ;;
+    esac
+    current_version="$(sed -n 's/.*"target_version"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9.]*\)".*/\1/p' "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
+    [ -n "${current_version}" ] \
+        || current_version="$(binary_version_as_service "${bin}")"
     # Full rollback set: binary + config/env/default-node marker
     # from the pre-update backup the installer recorded in the
     # state file + the previous unit. Binary-only rollback booted
@@ -1410,14 +1623,53 @@ rollback)
                 || { rm -rf "${keep_dir}"; fail "could not snapshot current ${pair%%:*}"; }
         fi
     done
+    # Rescue (round 11): any failure after the stop restores
+    # the set that was running and restarts it. keep_dir is
+    # deleted only after a healthy rescue; if the rescue
+    # itself fails the snapshot stays and its path is
+    # reported -- the old code deleted it on the way out,
+    # leaving a stopped panel, a half-swapped set and no
+    # recovery copy.
+    rescue_keep() {
+        echo "rmd-panel update helper: $1; restoring the set that was running" >&2
+        systemctl stop rmd-panel >/dev/null 2>&1 || true
+        local attempt=0 ok=1
+        while systemctl is-active --quiet rmd-panel 2>/dev/null \
+            && [ "${attempt}" -lt 15 ]; do
+            attempt=$((attempt + 1)); sleep 1
+        done
+        if systemctl is-active --quiet rmd-panel 2>/dev/null; then
+            fail "$1; service did not stop; manual recovery set kept at ${keep_dir}"
+        fi
+        restore_file "${keep_dir}/rmd-panel" "${bin}" 0755 || ok=0
+        restore_file "${keep_dir}/config.json" "${INSTALL_DIR}/config.json" 0600 || ok=0
+        chown rmd-panel:rmd-panel "${INSTALL_DIR}/config.json" 2>/dev/null || true
+        restore_file "${keep_dir}/rmd-panel.env" "${ENV_DIR}/rmd-panel.env" 0600 || ok=0
+        if [ -f "${keep_dir}/default-node.desired" ]; then
+            restore_file "${keep_dir}/default-node.desired" \
+                "${INSTALL_DIR}/default-node.desired" 0600 || ok=0
+            chown rmd-panel:rmd-panel "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
+        else
+            rm -f "${INSTALL_DIR}/default-node.desired"
+        fi
+        if [ -f "${keep_dir}/rmd-panel.service" ]; then
+            restore_file "${keep_dir}/rmd-panel.service" \
+                /etc/systemd/system/rmd-panel.service 0644 || ok=0
+        fi
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl restart rmd-panel >/dev/null 2>&1 || ok=0
+        if [ "${ok}" = "1" ] && health "${current_version}"; then
+            rm -rf "${keep_dir}"
+            fail "$1; restored the previous running set"
+        fi
+        fail "$1; rescue incomplete; manual recovery set kept at ${keep_dir}"
+    }
     staged="$(mktemp "${INSTALL_DIR}/.rollback.XXXXXX")" || { rm -rf "${keep_dir}"; fail "mktemp failed"; }
     cp -f "${prev}" "${staged}" && chmod 0755 "${staged}" \
         || { rm -f "${staged}"; rm -rf "${keep_dir}"; fail "could not stage previous binary"; }
-    if [ "${#want}" -eq 64 ]; then
-        got="$(sha256sum "${staged}" | awk '{print $1}')"
-        [ "${got}" = "${want}" ] \
-            || { rm -f "${staged}"; rm -rf "${keep_dir}"; fail "staged rollback binary checksum mismatch"; }
-    fi
+    got="$(sha256sum "${staged}" | awk '{print $1}')"
+    [ "${got}" = "${want}" ] \
+        || { rm -f "${staged}"; rm -rf "${keep_dir}"; fail "staged rollback binary checksum mismatch"; }
     systemctl stop rmd-panel >/dev/null 2>&1 || true
     stop_attempt=0
     while systemctl is-active --quiet rmd-panel 2>/dev/null \
@@ -1434,17 +1686,17 @@ rollback)
         fail "panel service did not stop; rollback aborted, running version untouched"
     fi
     atomic_replace "${staged}" "${bin}" \
-        || { rm -rf "${keep_dir}"; fail "could not install previous binary"; }
+        || rescue_keep "could not install previous binary"
     if [ -n "${backup_dir}" ]; then
         restore_file "${backup_dir}/config.json" "${INSTALL_DIR}/config.json" 0600 \
-            || { rm -rf "${keep_dir}"; fail "could not restore pre-update config.json"; }
+            || rescue_keep "could not restore pre-update config.json"
         chown rmd-panel:rmd-panel "${INSTALL_DIR}/config.json" 2>/dev/null || true
         restore_file "${backup_dir}/rmd-panel.env" "${ENV_DIR}/rmd-panel.env" 0600 \
-            || { rm -rf "${keep_dir}"; fail "could not restore pre-update env"; }
+            || rescue_keep "could not restore pre-update env"
         if [ -f "${backup_dir}/default-node.desired" ]; then
             restore_file "${backup_dir}/default-node.desired" \
                 "${INSTALL_DIR}/default-node.desired" 0600 \
-                || { rm -rf "${keep_dir}"; fail "could not restore default-node marker"; }
+                || rescue_keep "could not restore default-node marker"
             chown rmd-panel:rmd-panel "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
         else
             rm -f "${INSTALL_DIR}/default-node.desired"
@@ -1454,7 +1706,7 @@ rollback)
         && [ ! -L "${ENV_DIR}/rmd-panel.unit.prev" ]; then
         restore_file "${ENV_DIR}/rmd-panel.unit.prev" \
             /etc/systemd/system/rmd-panel.service 0644 \
-            || { rm -rf "${keep_dir}"; fail "could not restore previous unit"; }
+            || rescue_keep "could not restore previous unit"
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     systemctl restart rmd-panel >/dev/null 2>&1 || true
@@ -1479,40 +1731,11 @@ rollback)
             fi
         fi
         rm -rf "${keep_dir}"
-        rm -f "${PROCESSING}" "${OPERATION}"
+        rm -f "${PROCESSING}"
+        clear_operation
         exit 0
     fi
-    echo "rmd-panel update helper: rollback unhealthy; restoring the set that was running" >&2
-    systemctl stop rmd-panel >/dev/null 2>&1 || true
-    stop_attempt=0
-    while systemctl is-active --quiet rmd-panel 2>/dev/null \
-        && [ "${stop_attempt}" -lt 15 ]; do
-        stop_attempt=$((stop_attempt + 1)); sleep 1
-    done
-    if systemctl is-active --quiet rmd-panel 2>/dev/null; then
-        # Still running the unhealthy rollback binary: swapping
-        # files under it proves nothing. Keep keep_dir for
-        # manual recovery and say so.
-        echo "rmd-panel update helper: service did not stop; previous set kept at ${keep_dir}" >&2
-        fail "rollback unhealthy and service did not stop; manual recovery set at ${keep_dir}"
-    fi
-    restore_file "${keep_dir}/rmd-panel" "${bin}" 0755 || true
-    restore_file "${keep_dir}/config.json" "${INSTALL_DIR}/config.json" 0600 || true
-    chown rmd-panel:rmd-panel "${INSTALL_DIR}/config.json" 2>/dev/null || true
-    restore_file "${keep_dir}/rmd-panel.env" "${ENV_DIR}/rmd-panel.env" 0600 || true
-    if [ -f "${keep_dir}/default-node.desired" ]; then
-        restore_file "${keep_dir}/default-node.desired" \
-            "${INSTALL_DIR}/default-node.desired" 0600 || true
-    else
-        rm -f "${INSTALL_DIR}/default-node.desired"
-    fi
-    restore_file "${keep_dir}/rmd-panel.service" \
-        /etc/systemd/system/rmd-panel.service 0644 || true
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    rm -rf "${keep_dir}"
-    systemctl restart rmd-panel >/dev/null 2>&1 || true
-    health "${current_version}" || true
-    fail "rollback did not become healthy; restored previous running set"
+    rescue_keep "rollback did not become healthy"
     ;;
 *)
     fail "unknown update action in request"
@@ -1745,9 +1968,12 @@ if [ "${DRY_RUN}" != "1" ] && [ "${RMD_PANEL_LOCK_HELD:-0}" != "1" ]; then
     # the installer for the same tag right after this update.
     if [ -f "${UPDATE_REQUEST_FILE}" ]; then
         warn "درخواست آپدیت داخل پنل هنوز توسط helper برداشته نشده بود؛ این اجرای دستی جای آن را می‌گیرد و درخواست قبلی حذف شد."
-        rm -f "${UPDATE_REQUEST_FILE}" \
-            "${INSTALL_DIR}/.update-operation.json"
+        rm -f "${UPDATE_REQUEST_FILE}"
     fi
+    # Cover this install with the operation guard too (round
+    # 11), snapshotting any guard already present so only
+    # that exact record is lifted at the end.
+    acquire_shell_operation_guard
 fi
 
 if [ ! -r /etc/os-release ]; then
@@ -1954,6 +2180,7 @@ esac
 DOWNLOAD_URL="${RELEASE_URL//\{arch\}/${ARCH}}"
 info "در حال دانلود پنل (${ARCH})…"
 curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
+    --max-filesize 268435456 \
     --speed-limit 1024 --speed-time 60 \
     --proto '=https' --tlsv1.2 \
     -o "${TMP_BIN}" "${DOWNLOAD_URL}" \
@@ -2057,9 +2284,13 @@ if [ -f "${INSTALL_DIR}/rmd-panel" ] && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; the
     safe_copy "${INSTALL_DIR}/rmd-panel" \
         "${INSTALL_DIR}/rmd-panel.prev" 0755 \
         || die "کپی نسخهٔ قبلی برای rollback ساخته نشد؛ چیزی جایگزین نشد."
+    # Pin the snapshot in root-only ENV_DIR (round 11) before
+    # anything replaces the binary.
+    write_prev_pin \
+        || die "ثبت checksum نسخهٔ قبلی در ${PREV_PIN_FILE} ناموفق بود؛ چیزی جایگزین نشد."
     HAD_PREV_BINARY=1
 else
-    rm -f "${INSTALL_DIR}/rmd-panel.prev"
+    rm -f "${INSTALL_DIR}/rmd-panel.prev" "${PREV_PIN_FILE}"
 fi
 save_prev_unit
 if [ "${FRESH_INSTALL}" = "0" ]; then
@@ -2305,27 +2536,45 @@ atomic_replace "${ENV_FILE}.new" "${ENV_FILE}"
 
 # ۸) پورت ۵۳: آزادکردن از systemd-resolved (فقط اگر stub فعال است) ------------
 if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-    if [ ! -f /etc/systemd/resolved.conf.d/rmd-panel.conf ]; then
-        info "آزادکردن پورت ۵۳ از systemd-resolved…"
-        install -d -m 0755 /etc/systemd/resolved.conf.d
-        printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/rmd-panel.conf
-        chmod 0644 /etc/systemd/resolved.conf.d/rmd-panel.conf
-        # resolv.conf فعلی را برای برگشت نگه می‌داریم، بعد به DNS عمومی اشاره می‌دهیم.
-        if [ ! -f "${INSTALL_DIR}/.resolv-backup" ] \
-            || [ -L "${INSTALL_DIR}/.resolv-backup" ]; then
-            # A planted symlink marker is replaced as a link
-            # (safe_write renames over it); its target is never
-            # written through.
+    # Root-owned resolver marker (round 11): uninstall must
+    # never restore a service-forged resolv.conf from the
+    # service-writable install dir.
+    install -d -o root -g "${SERVICE_USER}" -m 0750 "${ENV_DIR}" 2>/dev/null \
+        || mkdir -p "${ENV_DIR}"
+    if [ ! -f "${RESOLV_MARKER_FILE}" ] || [ -L "${RESOLV_MARKER_FILE}" ]; then
+        if [ ! -f /etc/systemd/resolved.conf.d/rmd-panel.conf ]; then
+            # First takeover: record the current resolv.conf.
             if [ -L /etc/resolv.conf ]; then
                 printf 'symlink\n%s\n' "$(readlink /etc/resolv.conf)"
             elif [ -f /etc/resolv.conf ]; then
                 printf 'file\n'; cat /etc/resolv.conf
             else
                 printf 'absent\n'
-            fi | safe_write "${INSTALL_DIR}/.resolv-backup" 0600 \
-                    "${SERVICE_USER}:${SERVICE_USER}" \
+            fi | safe_write "${RESOLV_MARKER_FILE}" 0600 "root:root" \
                 || die "وضعیت قبلی resolver ذخیره نشد؛ نصب متوقف شد تا برگشت آن ممکن بماند."
+        elif [ -f "${INSTALL_DIR}/.resolv-backup" ] \
+            && [ ! -L "${INSTALL_DIR}/.resolv-backup" ] \
+            && [ "$(head -n 1 "${INSTALL_DIR}/.resolv-backup" 2>/dev/null)" = "symlink" ] \
+            && { [ "$(sed -n '2p' "${INSTALL_DIR}/.resolv-backup" 2>/dev/null)" = "/run/systemd/resolve/stub-resolv.conf" ] \
+                 || [ "$(sed -n '2p' "${INSTALL_DIR}/.resolv-backup" 2>/dev/null)" = "/run/systemd/resolve/resolv.conf" ]; }; then
+            # Legacy migration, narrowly: only the known
+            # systemd-resolved symlink targets are carried
+            # into the root marker. Any other legacy content
+            # is service-forgeable and is not trusted.
+            printf 'symlink\n%s\n' \
+                "$(sed -n '2p' "${INSTALL_DIR}/.resolv-backup")" \
+                | safe_write "${RESOLV_MARKER_FILE}" 0600 "root:root" || true
+        else
+            warn "نشان قدیمی resolver در پوشهٔ سرویس قابل اعتماد نیست و به نشان ریشه‌مالک منتقل نشد؛ هنگام حذف، resolv.conf دست نمی‌خورد."
         fi
+    fi
+    # The legacy service-writable marker is never read again.
+    rm -f "${INSTALL_DIR}/.resolv-backup"
+    if [ ! -f /etc/systemd/resolved.conf.d/rmd-panel.conf ]; then
+        info "آزادکردن پورت ۵۳ از systemd-resolved…"
+        install -d -m 0755 /etc/systemd/resolved.conf.d
+        printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/rmd-panel.conf
+        chmod 0644 /etc/systemd/resolved.conf.d/rmd-panel.conf
         rm -f /etc/resolv.conf
         printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > /etc/resolv.conf
         chmod 0644 /etc/resolv.conf
@@ -2672,8 +2921,7 @@ install_rmd_cli() {
     # fetches). One tag, one sums fetch, both files from it.
     local tag="${EXPECTED_PANEL_VERSION:-}"
     if [ -z "${tag}" ] && [ -f "${INSTALL_DIR}/rmd-panel" ]; then
-        tag="$(timeout 5 "${INSTALL_DIR}/rmd-panel" -version 2>/dev/null \
-            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+        tag="$(binary_version_as_service "${INSTALL_DIR}/rmd-panel")"
     fi
     case "${tag}" in
         v[0-9]*.[0-9]*.[0-9]*) : ;;
@@ -2685,11 +2933,11 @@ install_rmd_cli() {
     [ -n "${tmp}" ] || return 1
     sums="$(mktemp /tmp/.rmd-sums.XXXXXX 2>/dev/null || true)"
     if [ -n "${sums}" ] \
-        && curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
+        && curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
         want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "rmd.sh") print $1 }' "${sums}")"
     fi
     [ -n "${sums}" ] && rm -f "${sums}"
-    if curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
+    if curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
         && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null \
         && [ "${#want}" -eq 64 ] \
         && got="$(sha256sum "${tmp}" | awk '{print $1}')" \

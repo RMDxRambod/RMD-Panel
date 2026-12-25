@@ -14,7 +14,7 @@ const miniAppHTML = `<!DOCTYPE html>
 <style>
 :root{--bg:#0b0b0f;--card:#16161e;--line:#262633;--text:#f2f2f5;--muted:#9a9aad;--accent:#7c5cff;--ok:#2ecc71;--bad:#ff5c5c}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Tahoma,system-ui,sans-serif;padding:calc(14px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(84px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left))}
-h1{font-size:19px;margin:4px 0 2px}.muted{color:var(--muted);font-size:13px}
+h1{font-size:19px;margin:4px 0 2px;overflow-wrap:anywhere}.muted{color:var(--muted);font-size:13px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
 .plan{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer}
 .plan.sel{border-color:var(--accent)}
@@ -105,6 +105,7 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
       <label for="topupAmount" data-i18n="topupAmount"></label><input id="topupAmount" inputmode="numeric" placeholder="مبلغ به تومان">
       <div class="muted" id="topupHint"></div><div id="topupError" role="alert"></div><div id="topupButtons"></div>
       <div id="topupCardBox" class="hide">
+        <div id="topupCardAmount" class="muted"></div>
         <div class="muted" data-i18n="cardNumber"></div>
         <code id="topupCardNumber"></code>
         <div class="muted" id="topupCardHolder"></div>
@@ -209,7 +210,7 @@ rulesAccepted:"قوانین پذیرفته شد.",rulesAcceptFailed:"پذیرش 
 discountLine:"تخفیف: {discount} · قابل پرداخت: {due}",couponValid:"کد تخفیف معتبر است.",couponInvalid:"کد معتبر نیست.",
 panelTrialFailed:"تست پنل ممکن نشد.",panelTrialDone:"✅ تست پنل فعال شد. جزئیات در ربات ارسال شد.",
 giftAdded:"🎁 {amount} به کیف پول اضافه شد.",noReferralLink:"لینک دعوتی وجود ندارد.",referralCopied:"لینک دعوت کپی شد.",
-enterTicket:"متن تیکت را بنویسید.",enterReply:"متن پاسخ را بنویسید.",enterCoupon:"اول کد تخفیف را وارد کنید.",ticketCreated:"🎫 تیکت #{id} ثبت شد.",
+enterGift:"کد هدیه را وارد کنید.",enterTicket:"متن تیکت را بنویسید.",enterReply:"متن پاسخ را بنویسید.",enterCoupon:"اول کد تخفیف را وارد کنید.",ticketCreated:"🎫 تیکت #{id} ثبت شد.",
 openInBot:"این صفحه را از داخل ربات تلگرام باز کنید.",loginFailed:"ورود ممکن نشد؛ صفحه را از داخل ربات باز کنید.",
 copyManual:"کپی خودکار ممکن نشد؛ متن را دستی انتخاب و کپی کنید.",
 busyWait:"در حال انجام درخواست قبلی…",badResponse:"پاسخ سرور خوانا نبود؛ دوباره تلاش کنید.",
@@ -244,7 +245,7 @@ rulesAccepted:"Rules accepted.",rulesAcceptFailed:"Accepting the rules was not r
 discountLine:"Discount: {discount} · Payable: {due}",couponValid:"Discount code is valid.",couponInvalid:"Code is not valid.",
 panelTrialFailed:"Panel trial is not possible.",panelTrialDone:"✅ Panel trial activated. Details were sent in the bot.",
 giftAdded:"🎁 {amount} added to your wallet.",noReferralLink:"There is no invite link.",referralCopied:"Invite link copied.",
-enterTicket:"Write the ticket text.",enterReply:"Write the reply text.",enterCoupon:"Enter a discount code first.",ticketCreated:"🎫 Ticket #{id} created.",
+enterGift:"Enter the gift code.",enterTicket:"Write the ticket text.",enterReply:"Write the reply text.",enterCoupon:"Enter a discount code first.",ticketCreated:"🎫 Ticket #{id} created.",
 openInBot:"Open this page from inside the Telegram bot.",loginFailed:"Login failed; open the page from inside the bot.",
 copyManual:"Automatic copy failed; select and copy the text manually.",
 busyWait:"Previous request still in progress…",badResponse:"Server response was unreadable; please try again.",
@@ -462,6 +463,15 @@ function renderPanel(){
 }
 
 let clearDrafts = {};
+// A card box quotes an amount for one plan/coupon/balance/amount
+// combination. Any state re-render (plan change, fresh state after
+// an action, renewal start) can invalidate that quote, so the box
+// closes and its amount is cleared instead of letting the buyer
+// card-to-card a stale sum; reopening it re-quotes from bindPay.
+function hideCardBoxes(){
+  ["cardBox","panelCardBox","topupCardBox"].forEach(id=>$(id).classList.add("hide"));
+  ["cardAmount","panelCardAmount","topupCardAmount"].forEach(id=>{ $(id).textContent=""; });
+}
 function render(){
   if (!S) return;
   const focusSel = focusIdentity(document.activeElement);
@@ -470,6 +480,7 @@ function render(){
   const drafts = {};
   document.querySelectorAll("input[id],textarea[id]").forEach(el=>{ drafts[el.id]=el.value; });
   applyLang();
+  hideCardBoxes();
   $("brand").textContent = S.brand || t("shop");
   if (S.accent) document.documentElement.style.setProperty("--accent", S.accent);
   if (S.logo) { const lg = $("logo"); lg.src = S.logo; lg.style.display = "block"; }
@@ -625,6 +636,10 @@ function bindPay(){
         $("panelCardBox").classList.remove("hide");
         return;
       }
+      if (scope==="topup"){
+        const amount = parseAmountFa($("topupAmount").value);
+        $("topupCardAmount").textContent = amount > 0 ? t("payableAmount",{amount:fmt(amount)}) : "";
+      }
       $(scope==="buy"?"cardBox":"topupCardBox").classList.remove("hide");
       return;
     }
@@ -763,6 +778,7 @@ $("couponCheck").onclick = async()=>{
   if (!selectedPlan){ msg(t("selectPlan")); return; }
   if (!$("coupon").value.trim()){ msg(t("enterCoupon")); $("coupon").focus(); return; }
   const r = await api("coupon_check", {plan_id:selectedPlan, coupon_code:$("coupon").value.trim()});
+  $("cardBox").classList.add("hide"); $("cardAmount").textContent = "";
   if (r.ok){
     currentDue = r.due;
     $("dueLine").textContent=t("discountLine",{discount:fmt(r.discount),due:fmt(r.due)});
@@ -790,7 +806,10 @@ $("panelTrial").onclick = async()=>{
   msg(serverMsg(r) || t("panelTrialDone"), true);
 };
 $("topupCardPay").onclick = ()=>doPay("topup","card","",$("topupReceipt").value.trim());
+$("giftCode").addEventListener("input", ()=>$("giftCode").removeAttribute("aria-invalid"));
 $("giftRedeem").onclick = async()=>{
+  if (!$("giftCode").value.trim()){ msg(t("enterGift")); $("giftCode").setAttribute("aria-invalid","true"); $("giftCode").focus(); return; }
+  $("giftCode").removeAttribute("aria-invalid");
   const r = await api("gift", {coupon_code:$("giftCode").value.trim()});
   if (r.ok){ S=r.state; render(); msg(t("giftAdded",{amount:fmt(r.amount)}), true); }
   else msg(serverMsg(r)||t("couponInvalid"));
@@ -800,9 +819,11 @@ $("copyReferral").onclick = ()=>{
   if (!link){ msg(t("noReferralLink")); return; }
   copyText(link, t("referralCopied"));
 };
+$("ticketText").addEventListener("input", ()=>$("ticketText").removeAttribute("aria-invalid"));
 $("ticketCreate").onclick = async()=>{
   const text = $("ticketText").value.trim();
-  if (!text){ msg(t("enterTicket")); return; }
+  if (!text){ msg(t("enterTicket")); $("ticketText").setAttribute("aria-invalid","true"); $("ticketText").focus(); return; }
+  $("ticketText").removeAttribute("aria-invalid");
   const r = await api("ticket_create", {text:text});
   if (r.ok){ clearDrafts={ticketText:true}; S=r.state; render(); msg(t("ticketCreated",{id:r.ticket_id}), true); }
   else msg(serverMsg(r)||t("error"));

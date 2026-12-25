@@ -280,14 +280,16 @@ class UninstallTests(unittest.TestCase):
         dropin = td / "resolved.conf.d" / "rmd-panel.conf"
         dropin.parent.mkdir()
         dropin.write_text("[Resolve]\n")
+        marker_dir = etc / "rmd-panel"
+        marker_dir.mkdir(parents=True, exist_ok=True)
         if resolv_kind == "symlink":
-            (panel / ".resolv-backup").write_text(
+            (marker_dir / ".resolv-backup").write_text(
                 "symlink\n/run/systemd/resolve/stub-resolv.conf\n")
         elif resolv_kind == "file":
-            (panel / ".resolv-backup").write_text(
+            (marker_dir / ".resolv-backup").write_text(
                 "file\nnameserver 192.168.1.1\n")
         elif resolv_kind == "absent":
-            (panel / ".resolv-backup").write_text("absent\n")
+            (marker_dir / ".resolv-backup").write_text("absent\n")
         stubs = td / "stubs"
         stubs.mkdir()
         (stubs / "systemctl").write_text("""#!/bin/sh

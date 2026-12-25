@@ -167,11 +167,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 info "Downloading $REF for Linux $ARCH..."
-curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 900 --speed-limit 1024 --speed-time 60 \
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 900 --max-filesize 268435456 --speed-limit 1024 --speed-time 60 \
     "${RELEASE_BASE}/${ASSET}" -o "$DOWNLOAD_DIR/binary" || die 'Binary download failed. Existing installation was not touched.'
-curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 \
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 1048576 \
     "${RELEASE_BASE}/SHA256SUMS.txt" -o "$DOWNLOAD_DIR/SHA256SUMS.txt" || die 'Checksum download failed. Existing installation was not touched.'
-curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 \
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 1048576 \
     "${RAW_BASE}/version.json" -o "$DOWNLOAD_DIR/version.json" || die 'Version metadata download failed. Existing installation was not touched.'
 
 EXPECTED_SHA="$(awk -v name="$ASSET" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == name) print $1 }' "$DOWNLOAD_DIR/SHA256SUMS.txt")"

@@ -32,6 +32,12 @@ import (
 // from the environment or config.
 const DefaultRepository = "RMDxRambod/RMD-Panel"
 
+// Exec timeouts (vars for tests).
+var (
+	systemctlTimeout = 5 * time.Second
+	runTimeout       = 30 * time.Second
+)
+
 const (
 	maxAPIBody    = 2 << 20
 	maxScriptSize = 256 << 10
@@ -148,9 +154,27 @@ func New(repo, current string) (*Checker, error) {
 				return nil
 			},
 		},
-		run: func(name string, args ...string) error { return exec.Command(name, args...).Run() },
+		// Bounded exec (round 11): helperServiceRunning is
+		// called under the operation flock, and a hung
+		// systemctl (D-Bus wedged) held that flock forever,
+		// wedging every later update/rollback. Read-only
+		// queries get seconds; systemd-run only launches a
+		// unit and must also return promptly.
+		run: func(name string, args ...string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, name, args...)
+			// A killed wrapper whose child keeps the pipes
+			// open must not stretch the wait past the timeout.
+			cmd.WaitDelay = time.Second
+			return cmd.Run()
+		},
 		systemctlOut: func(args ...string) (string, error) {
-			out, err := exec.Command("systemctl", args...).Output()
+			ctx, cancel := context.WithTimeout(context.Background(), systemctlTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "systemctl", args...)
+			cmd.WaitDelay = time.Second
+			out, err := cmd.Output()
 			return strings.TrimSpace(string(out)), err
 		},
 		helperUnit: helperPathUnit,

@@ -453,16 +453,20 @@ config_fs_path() { # config_fs_path <real-path>
 # whatever path a copied/tampered config named, and the agent
 # put one customer's identity/credential/tenants there.
 normalize_config_path() { # <path> -> lexical absolute path
+    # Split on / by parameter expansion only (round 11): the
+    # old unquoted ${path} word-split on spaces and glob-
+    # expanded, so a custom data_dir with a space or * was
+    # mangled before it ever reached the helper/unit writers.
     local path="$1" part out=""
     case "${path}" in
         /*) : ;;
         *) path="${INST_DIR_REAL}/${path}" ;;
     esac
-    local IFS='/'
-    # shellcheck disable=SC2086
-    set -- ${path}
-    unset IFS
-    for part in "$@"; do
+    while [ -n "${path}" ]; do
+        case "${path}" in
+            */*) part="${path%%/*}"; path="${path#*/}" ;;
+            *) part="${path}"; path="" ;;
+        esac
         case "${part}" in
             ""|.) : ;;
             ..) out="${out%/*}" ;;
@@ -470,6 +474,36 @@ normalize_config_path() { # <path> -> lexical absolute path
         esac
     done
     printf '%s' "${out:-/}"
+}
+# systemd_escape_path <path>: one systemd unit value. % is
+# the specifier introducer (%% = literal), and a value with
+# whitespace/quotes is double-quoted with C-style escapes.
+systemd_escape_path() {
+    local v="$1"
+    v="${v//%/%%}"
+    case "${v}" in
+        *[[:space:]\"]*)
+            v="${v//\/\\}"
+            v="${v//\"/\\\"}"
+            printf '"%s"' "${v}" ;;
+        *) printf '%s' "${v}" ;;
+    esac
+}
+# replace_placeholder <file> <placeholder> <value>: literal
+# replacement via awk index/substr -- no sed (replacement
+# metacharacters & | \) and no python3 (round 11: a node
+# install on a host without python3 died in write_update_units).
+replace_placeholder() {
+    RMD_PLACEHOLDER="$2" RMD_REPLACEMENT="$3" awk '
+        BEGIN { ph = ENVIRON["RMD_PLACEHOLDER"]; rep = ENVIRON["RMD_REPLACEMENT"] }
+        {
+            line = $0; out = ""
+            while ((i = index(line, ph)) > 0) {
+                out = out substr(line, 1, i - 1) rep
+                line = substr(line, i + length(ph))
+            }
+            print out line
+        }' "$1" > "$1.repl" && mv -f "$1.repl" "$1"
 }
 config_path_contained() { # <path>
     local normalized
@@ -481,11 +515,11 @@ config_path_contained() { # <path>
     # No existing symlink component inside the instance may
     # redirect the rest outside it.
     local rel="${normalized#"${INST_DIR_REAL}"/}" prefix="${INST_DIR}" part
-    local IFS='/'
-    # shellcheck disable=SC2086
-    set -- ${rel}
-    unset IFS
-    for part in "$@"; do
+    while [ -n "${rel}" ]; do
+        case "${rel}" in
+            */*) part="${rel%%/*}"; rel="${rel#*/}" ;;
+            *) part="${rel}"; rel="" ;;
+        esac
         prefix="${prefix}/${part}"
         [ -L "${prefix}" ] && return 1
         [ -e "${prefix}" ] || break
@@ -493,6 +527,17 @@ config_path_contained() { # <path>
     return 0
 }
 require_contained_config_path() { # <field> <path>
+    # Quote/backslash/control characters cannot be represented
+    # safely in node.json + the systemd units + the root
+    # helper at once; everything else ($(), spaces, &, |, %)
+    # is escaped at each writer (round 11).
+    case "$2" in
+        *'"'*|*'\'*)
+            die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: $1 ($2) نویسهٔ غیرمجاز دارد؛ چیزی تغییر نکرد." ;;
+    esac
+    if [[ "$2" =~ [[:cntrl:]] ]]; then
+        die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: $1 نویسهٔ کنترلی دارد؛ چیزی تغییر نکرد."
+    fi
     config_path_contained "$2" \
         || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: $1 ($2) بیرون پوشهٔ همین نمونه است یا از symlink می‌گذرد؛ چیزی تغییر نکرد. مسیر را داخل ${INST_DIR_REAL} برگردانید."
 }
@@ -1440,6 +1485,7 @@ fetch_binary() {
     local url="${RELEASE_URL//\{arch\}/${ARCH}}"
     info "در حال دانلود باینری نود (${ARCH})…"
     curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
+        --max-filesize 268435456 \
         --speed-limit 1024 --speed-time 60 \
         --proto '=https' --tlsv1.2 \
         -o "${TMP_BIN}" "${url}" \
@@ -1840,10 +1886,10 @@ StartLimitBurst=5
 Type=simple
 User=${INST_USER}
 Group=${INST_USER}
-WorkingDirectory=${INST_DIR_REAL}
-EnvironmentFile=${INST_ETC_REAL}/node.env
+WorkingDirectory=$(systemd_escape_path "${INST_DIR_REAL}")
+EnvironmentFile=$(systemd_escape_path "${INST_ETC_REAL}/node.env")
 Environment=WHITEPRIVATEDNS_UPDATE_CHECK=0
-ExecStart=${INST_DIR_REAL}/bin/rmd-node node -config ${INST_DIR_REAL}/node.json
+ExecStart=$(systemd_escape_path "${INST_DIR_REAL}/bin/rmd-node") node -config $(systemd_escape_path "${INST_DIR_REAL}/node.json")
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=15s
@@ -1861,7 +1907,7 @@ OOMPolicy=continue
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
-ReadWritePaths=${INST_DIR_REAL}
+ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}")
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
@@ -1905,10 +1951,10 @@ write_update_units() {
 # executes the copy as root. The staged binary itself only ever
 # runs as the instance service user after the swap+restart.
 set -u
-DIR="__DIR__"
-ETC="__ETC__"
-UNIT="__UNIT__"
-META="__META__"
+DIR=__DIR__
+ETC=__ETC__
+UNIT=__UNIT__
+META=__META__
 BIN="${DIR}/bin/rmd-node"
 RECORD="${ETC}/binary.sha256"
 mkdir -p /run/lock 2>/dev/null || true
@@ -1939,18 +1985,28 @@ exec env RMD_NODE_LOCK_HELD=1 \
     "${ETC}/.apply-bin" node apply-staged-update \
     -config "${DIR}/node.json" -unit "${UNIT}"
 HELPER
-    # __META__ first via python: a custom data_dir may contain
-    # sed metacharacters (&, |) that would corrupt the helper.
-    RMD_META_REAL="${meta_real}" python3 - "${INST_UPDATE_HELPER}.new" <<'PYEOF'
-import os, sys
-path = sys.argv[1]
-with open(path, encoding="utf-8") as fh:
-    text = fh.read()
-text = text.replace("__META__", os.environ["RMD_META_REAL"])
-with open(path, "w", encoding="utf-8") as fh:
-    fh.write(text)
-PYEOF
-    sed -i "s|__DIR__|${INST_DIR_REAL}|g; s|__ETC__|${INST_ETC_REAL}|g; s|__UNIT__|${INST_UNIT}|g; s|__NAME__|${INST_NAME}|g" "${INST_UPDATE_HELPER}.new"
+    # Substitute shell-quoted (%q) values literally (round
+    # 11): a custom data_dir containing $(...), backticks,
+    # quotes or sed metacharacters (&, |) used to land inside
+    # double quotes in this ROOT helper and execute on the
+    # next staged update. %q makes it inert data; the awk
+    # replacement needs no python3 and treats the value as
+    # opaque bytes.
+    local _q
+    _q="$(printf '%q' "${meta_real}")"
+    replace_placeholder "${INST_UPDATE_HELPER}.new" "__META__" "${_q}" \
+        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
+    _q="$(printf '%q' "${INST_DIR_REAL}")"
+    replace_placeholder "${INST_UPDATE_HELPER}.new" "__DIR__" "${_q}" \
+        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
+    _q="$(printf '%q' "${INST_ETC_REAL}")"
+    replace_placeholder "${INST_UPDATE_HELPER}.new" "__ETC__" "${_q}" \
+        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
+    _q="$(printf '%q' "${INST_UNIT}")"
+    replace_placeholder "${INST_UPDATE_HELPER}.new" "__UNIT__" "${_q}" \
+        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
+    replace_placeholder "${INST_UPDATE_HELPER}.new" "__NAME__" "${INST_NAME}" \
+        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
     chmod 0755 "${INST_UPDATE_HELPER}.new"
     chown root:root "${INST_UPDATE_HELPER}.new" 2>/dev/null || true
     mv -f "${INST_UPDATE_HELPER}.new" "${INST_UPDATE_HELPER}"
@@ -1961,11 +2017,11 @@ After=network.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash ${INST_UPDATE_HELPER_REAL}
+ExecStart=/bin/bash $(systemd_escape_path "${INST_UPDATE_HELPER_REAL}")
 TimeoutStartSec=300s
 SyslogIdentifier=rmd-node-${INST_NAME}-update
 ProtectSystem=strict
-ReadWritePaths=${INST_DIR_REAL} ${INST_ETC_REAL}
+ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}")
 ProtectHome=true
 PrivateTmp=true
 
@@ -1985,8 +2041,8 @@ EOF
 Description=RMD NODE ${INST_NAME} staged update watcher
 
 [Path]
-PathExists=${meta_real}
-PathChanged=${meta_real}
+PathExists=$(systemd_escape_path "${meta_real}")
+PathChanged=$(systemd_escape_path "${meta_real}")
 Unit=${INST_UPDATE_UNIT}
 
 [Install]
@@ -4470,11 +4526,11 @@ install_rmd_cli() {
     [ -n "${tmp}" ] || return 1
     sums="$(mktemp "${dest_dir}/.rmd-sums.XXXXXX" 2>/dev/null || true)"
     if [ -n "${sums}" ] \
-        && curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
+        && curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
         want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "rmd.sh") print $1 }' "${sums}")"
     fi
     [ -n "${sums}" ] && rm -f "${sums}"
-    if curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
+    if curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
         && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null \
         && [ "${#want}" -eq 64 ] \
         && got="$(sha256sum "${tmp}" | awk '{print $1}')" \

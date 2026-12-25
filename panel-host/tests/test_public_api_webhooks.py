@@ -246,9 +246,11 @@ class ResourcesTest(ApiBase):
         resp = self.client.request(
             "POST", "/api/v1/tickets/ticket1/close", headers=auth)
         self.assertEqual(resp["status"], 200, resp["body"])
+        # Round 11: closed without a reply is "closed",
+        # never "answered".
         self.assertEqual(
             json.loads(resp["body"])["data"]["ticket"]["status"],
-            "answered")
+            "closed")
         # reply without a bot token: honest 503, ticket untouched
         resp = self.client.post_json(
             "/api/v1/tickets/ticket1/reply", {"text": "hi"},

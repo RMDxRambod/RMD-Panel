@@ -851,9 +851,8 @@ class MiniApp:
             (self.scope, str(user["id"]))).fetchall()]
         tickets = [{
             "text": (t["text"] or "")[:300], "status": t["status"],
-            "status_text": ("پاسخ داده شد"
-                            if t["status"] == "answered"
-                            else "باز"),
+            "status_text": dns_sales.ticket_status_text(
+                t["status"], "fa"),
             "reply": ((t["reply_text"] or "")[:3000]
                       if "reply_text" in t.keys() else ""),
             "department": (t["department"] if
@@ -2310,7 +2309,8 @@ function vMore(){
  '<label for="ticketText">متن تیکت</label><textarea id="ticketText" placeholder="پیام شما برای پشتیبانی…"></textarea>'+
  '<button class="block" onclick="sendTicket()">ارسال تیکت</button>'+
  data.tickets.map(t=>'<p class="muted">🎫 '+esc(t.text)+' · '+
-  esc(t.status_text||(t.status==="answered"?"پاسخ داده شد":"باز"))+
+  esc(t.status_text||(t.status==="answered"?"پاسخ داده شد":
+   t.status==="closed"?"بسته شد":"باز"))+
   (t.department?" · "+esc(t.department):"")+
   (t.reply?'<br>💬 پاسخ پشتیبانی: '+esc(t.reply):"")+
   "</p>").join("")+"</div>";}
@@ -2475,7 +2475,20 @@ window.pickMethod=el=>{if(!el||!payCtx)return;
   r.readAsDataURL(f);});};
 const digits=v=>String(v||"").replace(/[۰-۹]/g,d=>"۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g,d=>"٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[^0-9]/g,"");
 async function submitPay(){
- if(busy||!payCtx||!payCtx.method)return;busy=true;
+ if(busy||!payCtx||!payCtx.method)return;
+ /* Card (or split card) needs a receipt: warn while the sheet
+    and the typed receipt are still on screen, not after a
+    server rejection. Wallet-charge card takes an image only. */
+ if(payCtx.method==="card"||payCtx.method==="split:card"){
+  const walletCharge=payCtx.path==="wallet/charge"||
+   payCtx.path==="panel/charge";
+  const receiptText=(($("receipt")||{}).value||"").trim();
+  if(walletCharge&&!payCtx.receiptImage){
+   toast("عکس رسید را انتخاب کنید.",1);return;}
+  if(!walletCharge&&receiptText.length<4&&!payCtx.receiptImage){
+   toast("رسید واریزی را وارد کنید (متن/شماره پیگیری).",1);
+   const el=$("receipt");if(el)el.focus();return;}}
+ busy=true;
  const btn=$("payBtn");btn.disabled=true;btn.textContent="در حال انجام…";
  try{
   const body=Object.assign({},payCtx.body,{method:payCtx.method,
@@ -2532,15 +2545,16 @@ window.chargePanel=()=>{
  paySheet("شارژ کیف پول پنل",amount,data.panel_methods);
  payCtx.path="panel/charge";payCtx.body={amount:amount};};
 async function simple(path,body,after){
- if(busy)return;busy=true;
+ if(busy)return false;busy=true;
  const st=stableIdem(path,body||{});
+ let ok=false;
  try{const r=await api(path+"?scope="+encodeURIComponent(SCOPE),
   Object.assign({idempotency_key:st.key},body||{}));
   store.del(st.storeKey);
   showResult(r);
-  await load();if(after)after();}
+  await load();if(after)after();ok=true;}
  catch(e){toast(e.message,1);}
- busy=false;}
+ busy=false;return ok;}
 window.chargePanelAmt=amt=>{const i=$("panelAmt");if(i)i.value=amt;chargePanel();};
 window.copyPanelInfo=()=>{const p=data.panel&&data.panel.panel;if(!p)return;
  copyText("نام پنل: "+p.username+"\\nآدرس ورود: "+p.login_url+"\\nنام کاربری: "+p.username+"\\nرمز عبور در این کپی نیست؛ هنگام تحویل یا بازنشانی رمز نشان داده می‌شود.");};
@@ -2638,9 +2652,18 @@ window.resendReceipt=id=>{
  '<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'+
  '<button class="block" onclick="submitResend(\\''+id+'\\')">ارسال</button>'+
  '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');};
-window.submitResend=async id=>{closeSheet();
- await simple("orders/resend",{order_id:id,
-  receipt_text:($("receipt")||{}).value||""});};
+window.submitResend=async id=>{
+ /* Capture + validate BEFORE closing: closing first meant an
+    error toast left the sheet gone and reopening rendered an
+    empty textarea -- the typed receipt was lost. Empty/short
+    receipts warn here instead of a silent server rejection. */
+ const receipt=(($("receipt")||{}).value||"").trim();
+ if(receipt.length<4){
+  toast("رسید واریزی را وارد کنید (متن/شماره پیگیری).",1);
+  const el=$("receipt");if(el)el.focus();return;}
+ const ok=await simple("orders/resend",{order_id:id,
+  receipt_text:receipt});
+ if(ok)closeSheet();};
 window.addEventListener("error",e=>{if(!data)showError("خطای بارگذاری مینی‌اپ؛ دوباره تلاش کنید.");});
 setTimeout(()=>{if(!data)showError("ورود طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید.");},25000);
 auth().catch(e=>showError(e.message));

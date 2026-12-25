@@ -258,9 +258,16 @@ func canonicalPath(path string) string {
 	return real
 }
 
-func (c *InstanceConfig) containedInInstance(field, path string) error {
+// containedInInstance returns the canonical (symlink-resolved)
+// form of path, which callers STORE and compare (round 11): an
+// alias symlink inside the instance (data/alias -> panels/a)
+// made panel B's data_dir lexically disjoint from panel A's
+// while resolving inside it, defeating the multi-panel
+// isolation overlap checks. Canonical storage makes every
+// later comparison and use see the real directory.
+func (c *InstanceConfig) containedInInstance(field, path string) (string, error) {
 	if c.configDir == "" {
-		return nil // hand-built config (tests); Load sets configDir
+		return filepath.Clean(path), nil // hand-built config (tests)
 	}
 	// Canonicalize BOTH sides (round 10): resolving only the
 	// base broke every install whose /opt (or any ancestor) is
@@ -274,15 +281,15 @@ func (c *InstanceConfig) containedInInstance(field, path string) error {
 	clean := filepath.Clean(path)
 	if info, err := os.Lstat(clean); err == nil &&
 		info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("node config: %s %s is a symlink; refusing to follow it", field, path)
+		return "", fmt.Errorf("node config: %s %s is a symlink; refusing to follow it", field, path)
 	}
 	real := canonicalPath(clean)
 	rel, err := filepath.Rel(base, real)
 	if err != nil || rel == "." || rel == ".." ||
 		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("node config: %s %s must stay inside the instance directory %s", field, path, c.configDir)
+		return "", fmt.Errorf("node config: %s %s must stay inside the instance directory %s", field, path, c.configDir)
 	}
-	return nil
+	return real, nil
 }
 
 // pathWithin reports whether child is parent or inside it
@@ -478,18 +485,20 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 	} else {
 		c.DataDir = filepath.Clean(c.resolve(strings.TrimSpace(c.DataDir)))
 	}
-	if err := c.containedInInstance("data_dir", c.DataDir); err != nil {
+	canonicalDataDir, err := c.containedInInstance("data_dir", c.DataDir)
+	if err != nil {
 		return err
 	}
+	c.DataDir = canonicalDataDir
 	if c.LogFile == "" {
 		c.LogFile = filepath.Join(c.DataDir, "node.log")
 	} else {
-		c.LogFile = c.resolve(c.LogFile)
+		c.LogFile = canonicalPath(c.resolve(c.LogFile))
 	}
 	if c.CredentialFile == "" {
 		c.CredentialFile = filepath.Join(c.DataDir, "node-credential.json")
 	} else {
-		c.CredentialFile = c.resolve(c.CredentialFile)
+		c.CredentialFile = canonicalPath(c.resolve(c.CredentialFile))
 	}
 	return c.validatePanels()
 }
@@ -538,10 +547,12 @@ func (c *InstanceConfig) validatePanels() error {
 			p.DataDir = c.resolve(strings.TrimSpace(p.DataDir))
 		}
 		p.DataDir = filepath.Clean(p.DataDir)
-		if err := c.containedInInstance(
-			fmt.Sprintf("panels[%d].data_dir", i), p.DataDir); err != nil {
+		canonicalDir, err := c.containedInInstance(
+			fmt.Sprintf("panels[%d].data_dir", i), p.DataDir)
+		if err != nil {
 			return err
 		}
+		p.DataDir = canonicalDir
 		if p.DataDir == c.DataDir || pathWithin(p.DataDir, c.DataDir) {
 			return fmt.Errorf("node config: panel %q data_dir %s collides with the instance data_dir %s", p.Name, p.DataDir, c.DataDir)
 		}
@@ -577,11 +588,13 @@ func (c *InstanceConfig) validatePanels() error {
 			continue
 		}
 		p.JoinCodeFile = filepath.Clean(c.resolve(strings.TrimSpace(p.JoinCodeFile)))
-		if err := c.containedInInstance(
+		canonicalJoin, err := c.containedInInstance(
 			fmt.Sprintf("panels[%d].join_code_file", i),
-			p.JoinCodeFile); err != nil {
+			p.JoinCodeFile)
+		if err != nil {
 			return err
 		}
+		p.JoinCodeFile = canonicalJoin
 		if sensitiveNames[filepath.Base(p.JoinCodeFile)] {
 			return fmt.Errorf("node config: panel %q join_code_file %s names a sensitive instance file; the join file is deleted after use, so it must be a dedicated file", p.Name, p.JoinCodeFile)
 		}
@@ -589,16 +602,16 @@ func (c *InstanceConfig) validatePanels() error {
 			c.configPath, c.LogFile, c.CredentialFile,
 		} {
 			if sensitive != "" &&
-				p.JoinCodeFile == filepath.Clean(sensitive) {
+				p.JoinCodeFile == canonicalPath(sensitive) {
 				return fmt.Errorf("node config: panel %q join_code_file must not be %s", p.Name, sensitive)
 			}
 		}
 		if c.configDir != "" {
-			binDir := filepath.Join(c.configDir, "bin")
+			binDir := canonicalPath(filepath.Join(c.configDir, "bin"))
 			if pathWithin(binDir, p.JoinCodeFile) {
 				return fmt.Errorf("node config: panel %q join_code_file %s is inside the instance binary directory", p.Name, p.JoinCodeFile)
 			}
-			if p.JoinCodeFile == filepath.Clean(c.configDir) ||
+			if p.JoinCodeFile == canonicalPath(c.configDir) ||
 				p.JoinCodeFile == c.DataDir {
 				return fmt.Errorf("node config: panel %q join_code_file must be a file, not a directory", p.Name)
 			}

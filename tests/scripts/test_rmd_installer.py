@@ -155,7 +155,8 @@ class RollbackTest(unittest.TestCase):
         return "\n".join(self._extract(name) for name in (
             "warn", "die", "fsync_path", "atomic_replace",
             "safe_write", "safe_copy", "require_real_backups_dir",
-            "enable_or_warn", "sync_update_state")) + "\n"
+            "enable_or_warn", "prev_pin_field", "verify_prev_pin",
+            "sync_update_state")) + "\n"
 
     def _run_rollback(self, tmp, fail_reload=False, with_prev=True,
                       prev_is_symlink=False, unit_is_symlink=False):
@@ -170,8 +171,14 @@ class RollbackTest(unittest.TestCase):
             d.mkdir(parents=True, exist_ok=True)
         (install_dir / "rmd-panel").write_text("new-binary\n")
         (install_dir / "data.db").write_text("victim-db\n")
+        (install_dir / "config.json").write_text("{}\n")
+        (env_dir / "rmd-panel.env").write_text("X=1\n")
         if with_prev:
             (install_dir / "rmd-panel.prev").write_text("old-binary\n")
+            import hashlib as _h
+            _sha = _h.sha256(b"old-binary\n").hexdigest()
+            (env_dir / "rmd-panel.prev.pin").write_text(
+                f"{_sha} v1.0.46\n")
             if prev_is_symlink:
                 fake = base / "fake-unit"
                 fake.write_text("[Service]\nExecStart=/bin/evil\n")
@@ -207,6 +214,8 @@ class RollbackTest(unittest.TestCase):
             f'UNIT_FILE="{unit_file}"\n'
             f'PREV_UNIT_FILE="{prev_unit_file}"\n'
             f'ENV_FILE="{env_dir}/rmd-panel.env"\n'
+            f'ENV_DIR="{env_dir}"\n'
+            f'PREV_PIN_FILE="{env_dir}/rmd-panel.prev.pin"\n'
             'BACKUP_DIR=""\n'
             + self._helpers()
             # Identity health itself is covered by

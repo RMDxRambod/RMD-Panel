@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"whiteprivatedns/internal/version"
@@ -319,17 +321,22 @@ func (a *Agent) stageUpdate(ctx context.Context,
 		return "", fmt.Errorf("update sha256 malformed")
 	}
 	// Already staged and intact: nothing to download again.
-	if meta, err := os.ReadFile(a.cfg.stagedUpdateMeta()); err == nil {
-		var staged stagedUpdate
-		if json.Unmarshal(meta, &staged) == nil &&
-			staged.Version == d.Version && staged.SHA256 == want {
-			if sum, err := fileSHA256(
-				a.cfg.stagedUpdateBinary()); err == nil &&
-				sum == want {
-				return "staged " + d.Version +
-					" (auto-apply watcher will install it)", nil
-			}
+	// The binary checksum alone decides (round 11): when the
+	// metadata write failed after a successful download, the
+	// old meta-matching check re-downloaded the whole binary
+	// on every heartbeat. A verified staged binary just gets
+	// its metadata rewritten.
+	if sum, err := fileSHA256(a.cfg.stagedUpdateBinary()); err == nil &&
+		sum == want {
+		meta, _ := json.Marshal(stagedUpdate{
+			Version: d.Version, SHA256: want,
+			StagedAt: time.Now().Unix(), IssuedAt: d.IssuedAt})
+		if err := writeFileAtomic(a.cfg.stagedUpdateMeta(), meta,
+			0o644); err != nil {
+			return "", err
 		}
+		return "staged " + d.Version +
+			" (auto-apply watcher will install it)", nil
 	}
 	client := &http.Client{Timeout: 10 * time.Minute,
 		Transport: updateTransport,
@@ -439,6 +446,13 @@ func (a *Agent) downloadUpdateBinary(ctx context.Context,
 	return lastErr
 }
 
+// isDiskFull reports ENOSPC anywhere in the error chain:
+// retrying it only re-fills the disk, and keeping the partial
+// keeps the disk full (round 11).
+func isDiskFull(err error) bool {
+	return errors.Is(err, syscall.ENOSPC)
+}
+
 // downloadUpdateOnce is one attempt. done=true means the staged
 // binary is in place and verified.
 func (a *Agent) downloadUpdateOnce(ctx context.Context,
@@ -515,18 +529,31 @@ func (a *Agent) downloadUpdateOnce(ctx context.Context,
 	}
 	f, err := os.OpenFile(partial, flags, 0o600)
 	if err != nil {
+		if isDiskFull(err) {
+			_ = os.Remove(partial)
+		}
 		return false, false, err
 	}
 	// 256MB hard cap: a node binary is ~20MB; anything bigger is
-	// not our update and must not fill the disk.
-	written, copyErr := io.Copy(f,
-		io.LimitReader(resp.Body, maxUpdateBinaryBytes-have+1))
+	// not our update and must not fill the disk. Chunked
+	// bodies (no Content-Length) get a streaming disk guard
+	// (round 11): the old pre-check only demanded 16MB free,
+	// then a chunked body could write up to the 256MB cap
+	// and fill the disk. Copy in chunks and abort -- deleting
+	// the partial, non-retryable -- before free space drops
+	// under the margin.
+	written, copyErr := a.copyUpdateBody(f, resp.Body, have)
 	if copyErr == nil && resp.ContentLength >= 0 &&
 		written != resp.ContentLength {
 		copyErr = io.ErrUnexpectedEOF
 	}
 	if copyErr != nil {
 		_ = f.Close()
+		if isDiskFull(copyErr) {
+			_ = os.Remove(partial)
+			return false, false, fmt.Errorf(
+				"download: not enough free disk space to stage update: %w", copyErr)
+		}
 		return false, true, fmt.Errorf("download: %w", copyErr)
 	}
 	if have+written > maxUpdateBinaryBytes {
@@ -536,12 +563,48 @@ func (a *Agent) downloadUpdateOnce(ctx context.Context,
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		if isDiskFull(err) {
+			_ = os.Remove(partial)
+			return false, false, err
+		}
 		return false, true, err
 	}
 	if err := f.Close(); err != nil {
+		if isDiskFull(err) {
+			_ = os.Remove(partial)
+			return false, false, err
+		}
 		return false, true, err
 	}
 	return a.finishStagedDownload(partial, want)
+}
+
+// copyUpdateBody streams the body to the partial file with
+// the size cap and the free-disk guard checked per chunk.
+func (a *Agent) copyUpdateBody(f *os.File, body io.Reader, have int64) (int64, error) {
+	limited := io.LimitReader(body, maxUpdateBinaryBytes-have+1)
+	buf := make([]byte, 1<<20)
+	var written int64
+	for {
+		n, readErr := limited.Read(buf)
+		if n > 0 {
+			if free := freeDiskBytesFn(a.cfg.DataDir); free >= 0 &&
+				free < int64(n)+updateDiskMargin {
+				return written, fmt.Errorf(
+					"only %d bytes free: %w", free, syscall.ENOSPC)
+			}
+			if _, err := f.Write(buf[:n]); err != nil {
+				return written, err
+			}
+			written += int64(n)
+		}
+		if readErr == io.EOF {
+			return written, nil
+		}
+		if readErr != nil {
+			return written, readErr
+		}
+	}
 }
 
 // finishStagedDownload verifies checksum+ELF and renames the

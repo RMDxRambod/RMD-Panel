@@ -313,6 +313,7 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
+	tenant.noteRegisteredIP(client)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":            true,
 		"already_bound":      already,

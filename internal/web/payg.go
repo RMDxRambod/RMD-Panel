@@ -542,6 +542,9 @@ type paygPreload struct {
 	clientsByID       map[string]*database.Client
 	clientsByReseller map[string][]*database.Client
 	billingByReseller map[string][]database.ResellerUserBilling
+	// Round 11: node/gateway state for the per-user fee gate.
+	nodesByID    map[string]*database.LogicalNode
+	gatewaysByID map[string]*database.Gateway
 	// Round 9 batching: during a billAll sweep, usage-charge
 	// wallet+ledger writes are deferred into pending and flushed
 	// in one bolt transaction (one fsync for the sweep, not one
@@ -564,10 +567,26 @@ func (ws *WebServer) loadPaygPreload() (*paygPreload, error) {
 	if err != nil {
 		return nil, err
 	}
+	nodes, err := ws.db.ListLogicalNodes("")
+	if err != nil {
+		return nil, err
+	}
+	gateways, err := ws.db.ListGateways()
+	if err != nil {
+		return nil, err
+	}
 	pre := &paygPreload{
 		clientsByID:       map[string]*database.Client{},
 		clientsByReseller: map[string][]*database.Client{},
 		billingByReseller: map[string][]database.ResellerUserBilling{},
+		nodesByID:         map[string]*database.LogicalNode{},
+		gatewaysByID:      map[string]*database.Gateway{},
+	}
+	for i := range nodes {
+		pre.nodesByID[nodes[i].ID] = &nodes[i]
+	}
+	for i := range gateways {
+		pre.gatewaysByID[gateways[i].ID] = &gateways[i]
 	}
 	for i := range clients {
 		pre.clientsByID[clients[i].ID] = &clients[i]
@@ -589,10 +608,14 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 	var billing []database.ResellerUserBilling
 	var clients []*database.Client
 	byID := map[string]*database.Client{}
+	nodesByID := map[string]*database.LogicalNode{}
+	gatewaysByID := map[string]*database.Gateway{}
 	if pre != nil {
 		billing = pre.billingByReseller[resellerID]
 		clients = pre.clientsByReseller[resellerID]
 		byID = pre.clientsByID
+		nodesByID = pre.nodesByID
+		gatewaysByID = pre.gatewaysByID
 	} else {
 		var err error
 		billing, err = ws.db.ListResellerUserBilling(resellerID)
@@ -609,6 +632,20 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 				clients = append(clients, &all[i])
 			}
 		}
+		nodes, err := ws.db.ListLogicalNodes("")
+		if err != nil {
+			return nil, err
+		}
+		for i := range nodes {
+			nodesByID[nodes[i].ID] = &nodes[i]
+		}
+		gateways, err := ws.db.ListGateways()
+		if err != nil {
+			return nil, err
+		}
+		for i := range gateways {
+			gatewaysByID[gateways[i].ID] = &gateways[i]
+		}
 	}
 	// Users created before billing tracking (or by paths that did not
 	// track) still accrue from creation: synthesize a segment.
@@ -622,6 +659,24 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 		} else {
 			if !client.Enabled {
 				return
+			}
+			// Round 11 (host parity): no per-user fee while the
+			// user's node/gateway is disabled or the gateway is not
+			// approved. Toggles settle billing first (see
+			// settleBillingForNodeIDs), so the enabled period before
+			// the toggle is billed and the disabled period is never
+			// back-billed. NodeID "" serves on this panel's own
+			// engine and accrues; a dangling NodeID accrues nothing.
+			if client.NodeID != "" {
+				node := nodesByID[client.NodeID]
+				if node == nil || !node.Enabled {
+					return
+				}
+				gw := gatewaysByID[node.GatewayID]
+				if gw == nil || !gw.Enabled ||
+					gw.ApprovalStatus != database.GatewayApproved {
+					return
+				}
 			}
 			if !client.ExpiresAt.IsZero() {
 				expiry := client.ExpiresAt.Unix()
@@ -750,6 +805,60 @@ func (ws *WebServer) settleResellerBilling(resellerID string, now int64) {
 	if resellerID != "" {
 		_, _ = ws.billResellerWallet(resellerID, now)
 	}
+}
+
+// settleBillingForNodeIDs bills every reseller owning a client on
+// one of the given logical nodes, up to now (round 11). Node/
+// gateway enable-disable and approval toggles call this BEFORE the
+// state change (and before gatewayMu: lock order paygMu ->
+// gatewayMu), exactly like the host panel, so the enabled period
+// is charged under the old state and the disabled/unapproved
+// period after it accrues no per-user fee. includeOwnEngine also
+// settles owners of NodeID "" clients (the internal default
+// engine's users).
+func (ws *WebServer) settleBillingForNodeIDs(nodeIDs map[string]bool, includeOwnEngine bool, now int64) {
+	if ws.db == nil || (len(nodeIDs) == 0 && !includeOwnEngine) {
+		return
+	}
+	clients, err := ws.db.ListClientBillingHeads()
+	if err != nil {
+		return
+	}
+	owners := map[string]bool{}
+	for i := range clients {
+		c := &clients[i]
+		if c.OwnerResellerID == "" {
+			continue
+		}
+		if nodeIDs[c.NodeID] || (includeOwnEngine && c.NodeID == "") {
+			owners[c.OwnerResellerID] = true
+		}
+	}
+	for resellerID := range owners {
+		ws.settleResellerBilling(resellerID, now)
+	}
+}
+
+// settleBillingForGateway settles the owners on every logical node
+// of one gateway (the internal gateway also covers own-engine
+// clients). Call before gatewayMu is taken.
+func (ws *WebServer) settleBillingForGateway(gatewayID string, now int64) {
+	if ws.db == nil || gatewayID == "" {
+		return
+	}
+	nodes, err := ws.db.ListLogicalNodes(gatewayID)
+	if err != nil {
+		return
+	}
+	nodeIDs := map[string]bool{}
+	for _, n := range nodes {
+		nodeIDs[n.ID] = true
+	}
+	includeOwn := false
+	if g, err := ws.db.GetGateway(gatewayID); err == nil && g != nil && isInternalGateway(g) {
+		includeOwn = true
+	}
+	ws.settleBillingForNodeIDs(nodeIDs, includeOwn, now)
 }
 
 // creditResellerWallet credits a panel wallet; with an orderID the
@@ -928,25 +1037,12 @@ func (ws *WebServer) endResellerUserBilling(userID string, now int64) {
 // deleted:true over a half-finished cascade. A missing billing
 // record is not an error (nothing to end).
 func (ws *WebServer) endResellerUserBillingErr(userID string, now int64) error {
-	b, err := ws.db.GetResellerUserBilling(userID)
-	if err != nil {
-		// Distinguish "no record" from a broken store: only the
-		// former is a clean no-op. GetResellerUserBilling returns
-		// ErrResellerNotFound for a missing row.
-		if errors.Is(err, database.ErrResellerNotFound) {
-			return nil
-		}
-		return err
-	}
-	if b == nil || b.EndedAt != 0 {
-		return nil
-	}
-	b.EndedAt = now
 	// No inline bill: this runs inside gatewayMu-held cascades and
 	// billing takes paygMu (lock order paygMu -> gatewayMu). The
 	// segment end caps accrual at now; the minute scheduler (and
 	// the next heartbeat/join settlement) bills the final period.
-	return ws.db.SaveResellerUserBilling(*b)
+	// Round 11: the ended segment is kept, never deleted here.
+	return ws.db.EndResellerUserBilling(userID, now)
 }
 
 // runPaygScheduler bills every non-legacy wallet each minute beside

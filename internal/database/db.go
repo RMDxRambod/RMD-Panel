@@ -50,8 +50,16 @@ type DB struct {
 	publicAPICacheMu    sync.Mutex
 	publicAPIKeyCache   map[string]PublicAPIKey
 	publicAPIKeyCacheAt int64
-	publicAPILastUsed   map[string]int64
-	publicAPILastFlush  int64
+	// publicAPICacheGen bumps on every invalidation (round 11): a
+	// cache rebuild that started before a revoke must not install
+	// its stale snapshot afterwards.
+	publicAPICacheGen int64
+	// publicAPIKeyLoadMu singleflights cache rebuilds (round 11):
+	// a cold/expired cache under a burst used to decrypt the whole
+	// state blob once per concurrent request.
+	publicAPIKeyLoadMu sync.Mutex
+	publicAPILastUsed  map[string]int64
+	publicAPILastFlush int64
 }
 
 // afterExistingStoreValidation is a test seam for proving that validation and

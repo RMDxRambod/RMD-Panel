@@ -65,7 +65,7 @@ class InstallerTxnTests(unittest.TestCase):
         text = read("scripts/install-rmd-panel.sh")
         self.assertIn("sync_update_state()", text)
         self.assertIn('"backup_dir":"%s"', text)
-        self.assertIn("sha256sum", text.split("sync_update_state()")[1][:2000])
+        self.assertIn("verify_prev_pin", text.split("sync_update_state()")[1][:2000])
 
     def test_helper_rollback_complete(self):
         text = read("scripts/install-rmd-panel.sh")

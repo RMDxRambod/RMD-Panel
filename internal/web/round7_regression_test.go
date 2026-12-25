@@ -312,23 +312,16 @@ func TestRound7OrderDiscountCodeMasked(t *testing.T) {
 }
 
 // Bug 7: CubePay tx id is deterministic across verify branches.
+// Round 11 supersedes the payment_id form: payment_id is not
+// covered by the crypto signature, so the tx id binds to the
+// stored authority in both branches (host parity).
 func TestRound7CubepayDeterministicTxID(t *testing.T) {
-	if got := cubepayTxID("pay9", "auth1"); got != "cubepay:pay9" {
-		t.Fatalf("cubepayTxID = %q", got)
-	}
-	if got := cubepayTxID(nil, "auth1"); got != "cubepay:auth1" {
-		t.Fatalf("cubepayTxID fallback = %q", got)
-	}
-	if got := cubepayTxID("bad id with spaces", "auth1"); got != "cubepay:auth1" {
-		t.Fatalf("cubepayTxID unclean = %q", got)
-	}
-	// Server-verify branch surfaces the response payment_id.
 	newFakeGatewayServer(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
 		jsonReply(w, `{"success":true,"order_id":"ord1","amount":150000,"payment_id":"pay9"}`)
 	})
 	def, cfg := gwTestCfg("cubepay", map[string]string{"api_key": "key1"})
 	ok, tx := gwTestVerify(def, cfg, "auth1", nil, nil, nil, "")
-	if !ok || tx != "cubepay:pay9" {
-		t.Fatalf("cubepay server verify = %v %q, want cubepay:pay9", ok, tx)
+	if !ok || tx != "cubepay:auth1" {
+		t.Fatalf("cubepay server verify = %v %q, want cubepay:auth1", ok, tx)
 	}
 }

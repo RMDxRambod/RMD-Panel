@@ -161,7 +161,7 @@ func TestTenantGCGraceCapAndReport(t *testing.T) {
 	tenantGCCapBytes = 1024
 	defer func() { tenantGCCapBytes = oldCap }()
 
-	report := agent.gcDeletedTenantsLocked(now)
+	report := agent.gcDeletedTenants(now)
 	// old: grace expired. big: over cap (oldest-first until the
 	// remaining orphan total fits). fresh+small kept.
 	for _, gone := range []string{oldDir, bigDir} {
@@ -186,7 +186,7 @@ func TestTenantGCGraceCapAndReport(t *testing.T) {
 		t.Fatalf("report = %+v", report)
 	}
 	// Status file carries the report.
-	agent.writeStatusLocked()
+	agent.writeStatus()
 	st, err := LoadStatus(cfg)
 	if err != nil {
 		t.Fatal(err)

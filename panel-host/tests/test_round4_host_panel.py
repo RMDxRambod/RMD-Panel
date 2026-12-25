@@ -275,15 +275,22 @@ class Round4Test(unittest.TestCase):
         conn.close()
 
     def test_apply_rollback_failure_not_swallowed(self):
+        # Round 11: rollback runs only once sync has started,
+        # so fail the sync itself (a pre-sync compile failure
+        # now correctly touches nothing and never restores).
         install = self.install_tree()
-        opener = self.fake_release(
-            app_text="def broken(:\n")
+        opener = self.fake_release()
         orig = master._restore_backup_zip
+        orig_sync = master._sync_staged_panel
 
         def boom(*a, **kw):
             raise OSError("restore exploded")
 
+        def sync_boom(*a, **kw):
+            raise OSError("sync exploded")
+
         master._restore_backup_zip = boom
+        master._sync_staged_panel = sync_boom
         try:
             conn = self.conn()
             ok, msg = master.apply_panel_update(
@@ -292,6 +299,7 @@ class Round4Test(unittest.TestCase):
             conn.close()
         finally:
             master._restore_backup_zip = orig
+            master._sync_staged_panel = orig_sync
         self.assertFalse(ok)
         self.assertIn("برگشت خودکار هم ناموفق", msg)
         self.assertIn("restore exploded", msg)

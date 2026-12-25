@@ -1756,6 +1756,14 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 	if g == nil {
 		return nil, internalOpErr(fmt.Errorf("gateway not found"))
 	}
+	// Round 11: settle PAYG before an enable/disable/approval
+	// change (host parity) — before gatewayMu, lock order
+	// paygMu -> gatewayMu. The per-user fee then stops for the
+	// disabled/unapproved period instead of accruing through it.
+	switch action {
+	case "enable", "disable", "approve", "reject", "revoke-credential":
+		ws.settleBillingForGateway(g.ID, now)
+	}
 	// Serialise against heartbeat/join/bump and re-read: the
 	// caller's copy may predate a rotation or approval, and acting
 	// on it (double approve, double rotate) must be decided on the
@@ -1992,9 +2000,9 @@ func (ws *WebServer) deleteGatewayCascade(g *database.Gateway, now int64) error 
 	}
 	for _, c := range clients {
 		if nodeIDs[c.NodeID] {
+			// Round 11: keep the ended segment (unbilled debt).
 			note(ws.endResellerUserBillingErr(c.ID, now))
 			note(ws.db.DeleteClient(c.ID))
-			note(ws.db.DeleteResellerUserBilling(c.ID))
 		}
 	}
 	for _, n := range nodes {
@@ -2102,6 +2110,9 @@ func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 // whose id happens to end in "action" is still just an item.
 func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g *database.Gateway, now int64, isAction bool) {
 	if !isAction && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// Round 11: settle PAYG before a possible enable toggle /
+		// delete, before gatewayMu (lock order paygMu -> gatewayMu).
+		ws.settleBillingForGateway(g.ID, now)
 		// Mutations serialise with heartbeat/join/actions and act
 		// on the stored row, not the caller's possibly stale copy
 		// (a PUT must not resurrect a rotated credential, a DELETE
@@ -2411,6 +2422,11 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 		if in.Name != "" {
 			node.Name = in.Name
 		}
+		// Round 11: settle PAYG before the node enable toggle so
+		// the disabled period accrues no per-user fee (host parity).
+		if in.Enabled != nil && *in.Enabled != node.Enabled {
+			ws.settleBillingForNodeIDs(map[string]bool{node.ID: true}, isInternalNode(node), now)
+		}
 		if isInternalNode(node) && in.Enabled != nil && *in.Enabled != node.Enabled {
 			if err := ws.setDefaultNodeEnabled(*in.Enabled, in.Confirm, now); err != nil {
 				httpx.WriteJSONError(w, http.StatusConflict, err.Error())
@@ -2448,6 +2464,8 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 			httpx.WriteJSONError(w, http.StatusForbidden, defaultNodeDeleteError)
 			return
 		}
+		// Round 11: settle before the cascade ends the segments.
+		ws.settleBillingForNodeIDs(map[string]bool{node.ID: true}, false, now)
 		clients, err := ws.db.ListClientsRaw()
 		if err != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
@@ -2461,9 +2479,9 @@ func (ws *WebServer) handleLogicalNodes(w http.ResponseWriter, r *http.Request, 
 		}
 		for _, c := range clients {
 			if c.NodeID == node.ID {
+				// Round 11: keep the ended segment (unbilled debt).
 				note(ws.endResellerUserBillingErr(c.ID, now))
 				note(ws.db.DeleteClient(c.ID))
-				note(ws.db.DeleteResellerUserBilling(c.ID))
 			}
 		}
 		note(ws.db.DeleteLogicalNode(node.ID))

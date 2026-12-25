@@ -322,6 +322,14 @@ func (ws *WebServer) prepareIPCertAtBoot() {
 // the shared single-flight gate and records the outcome. It returns
 // true when a valid certificate is now applied.
 func (ws *WebServer) attemptIPCertIssuance(timeout time.Duration) bool {
+	parent := ws.serverCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	return ws.attemptIPCertIssuanceCtx(parent, timeout)
+}
+
+func (ws *WebServer) attemptIPCertIssuanceCtx(ctx context.Context, timeout time.Duration) bool {
 	ip, problem := ws.ipCertAddress()
 	st := ws.loadIPCertStatus()
 	st.Enabled = true
@@ -360,7 +368,12 @@ func (ws *WebServer) attemptIPCertIssuance(timeout time.Duration) bool {
 	}
 	ws.saveIPCertStatus(st)
 	_, email := ws.tlsSettings.ACMEContact()
-	ws.runEmbeddedACMEWithTimeout(ip, email, ipCertPurpose, timeout)
+	ws.runEmbeddedACMEWithContext(ctx, ip, email, ipCertPurpose, timeout)
+	if ctx.Err() != nil {
+		// Shutdown cancelled the attempt: not an issuance
+		// failure, and no status write after Stop.
+		return false
+	}
 	// runEmbeddedACME applied the pair on success (applyIssuedPurpose).
 	if certPath, keyPath, notAfter, ok := ws.ipCertValidPair(ip); ok {
 		st = ws.loadIPCertStatus()
@@ -461,7 +474,7 @@ func (ws *WebServer) runIPCertLoop(ctx context.Context) {
 	for {
 		wait := time.Hour
 		if ws.ipCertDue() {
-			if ws.attemptIPCertIssuance(acmeIssueTimeout) {
+			if ws.attemptIPCertIssuanceCtx(ctx, acmeIssueTimeout) {
 				wait = time.Hour
 			} else {
 				st := ws.loadIPCertStatus()

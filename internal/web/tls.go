@@ -374,7 +374,14 @@ func (ws *WebServer) startACMEIssuance(domain, email, purpose string) (bool, str
 		}
 		return false, "an issuance is already running; its result will be in the daemon log."
 	}
-	go ws.runEmbeddedACME(domain, email, purpose)
+	if !ws.trackACME() {
+		ws.acmeRunning.Store(false)
+		return false, "the panel is stopping; issuance was not started."
+	}
+	go func() {
+		defer ws.acmeWG.Done()
+		ws.runEmbeddedACME(domain, email, purpose)
+	}()
 	return true, fmt.Sprintf("requesting a certificate for %s over the built-in ACME client — this usually takes under a minute; watch the progress bar.", domain)
 }
 
@@ -383,13 +390,28 @@ func (ws *WebServer) startACMEIssuance(domain, email, purpose string) (bool, str
 // manager reports progress (0-90); applyIssuedPurpose + Complete close the
 // run at 100 when the certificate is on disk, validated, and live.
 func (ws *WebServer) runEmbeddedACME(domain, email, purpose string) {
-	ws.runEmbeddedACMEWithTimeout(domain, email, purpose, acmeIssueTimeout)
+	parent := ws.serverCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ws.runEmbeddedACMEWithContext(parent, domain, email, purpose, acmeIssueTimeout)
 }
 
 func (ws *WebServer) runEmbeddedACMEWithTimeout(domain, email, purpose string, timeout time.Duration) {
+	ws.runEmbeddedACMEWithContext(context.Background(), domain, email, purpose, timeout)
+}
+
+// runEmbeddedACMEWithContext derives the issuance context
+// from parent (the server context for loop/async runs) so
+// Stop cancels the ACME order promptly instead of leaving
+// it writing after shutdown.
+func (ws *WebServer) runEmbeddedACMEWithContext(parent context.Context, domain, email, purpose string, timeout time.Duration) {
 	defer ws.acmeRunning.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	// When the SNI relay is not serving port 80 (default node
@@ -672,7 +694,14 @@ func (ws *WebServer) renewPurposeIfDue(purpose, domain, email string) {
 	if !ws.acmeRunning.CompareAndSwap(false, true) {
 		return // a dashboard Save is already in flight
 	}
-	go ws.runEmbeddedACME(domain, email, purpose)
+	if !ws.trackACME() {
+		ws.acmeRunning.Store(false)
+		return
+	}
+	go func() {
+		defer ws.acmeWG.Done()
+		ws.runEmbeddedACME(domain, email, purpose)
+	}()
 }
 
 // StartACMEIfNeeded runs ONE embedded issuance at daemon startup when the

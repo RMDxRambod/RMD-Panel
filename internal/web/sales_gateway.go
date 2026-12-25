@@ -796,6 +796,42 @@ func customGatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGat
 // (order_id/order_number/merchantOrderRef/ref, top level or nested
 // under data). The gateway must match either way; verification
 // itself still has to confirm the payment.
+// gatewayCallbackCandidates lists the gateway-reference values a
+// callback may echo, in host precedence order.
+func gatewayCallbackCandidates(params map[string]any) []string {
+	data, _ := params["data"].(map[string]any)
+	var out []string
+	for _, key := range []string{"invoice_id", "slug", "txn_id", "orderId",
+		"token", "id", "PaymentId", "PaymentID"} {
+		if v := params[key]; v != nil && v != "" {
+			out = append(out, pyStr(v))
+		}
+	}
+	if data != nil {
+		if v := data["id"]; v != nil && v != "" {
+			out = append(out, pyStr(v))
+		}
+	}
+	return out
+}
+
+// gatewayCallbackHasOrderRef reports whether the callback carries
+// anything an order could be resolved by (round 11 early reject:
+// a callback with no order id and no reference must not load the
+// whole state under salesBotMu just to find nothing).
+func gatewayCallbackHasOrderRef(orderID string, params map[string]any) bool {
+	if orderID != "" || len(gatewayCallbackCandidates(params)) > 0 {
+		return true
+	}
+	data, _ := params["data"].(map[string]any)
+	for _, key := range []string{"order_id", "order_number", "merchantOrderRef", "ref"} {
+		if gwTruthy(params[key]) || (data != nil && gwTruthy(data[key])) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveGatewayCallbackOrder(rt *salesBotRuntime, gatewayID, orderID string,
 	params map[string]any) *salesBotOrder {
 	if orderID != "" {
@@ -804,37 +840,39 @@ func resolveGatewayCallbackOrder(rt *salesBotRuntime, gatewayID, orderID string,
 		}
 		return nil
 	}
-	data, _ := params["data"].(map[string]any)
-	candidates := []any{}
-	for _, key := range []string{"invoice_id", "slug", "txn_id", "orderId",
-		"token", "id", "PaymentId", "PaymentID"} {
-		candidates = append(candidates, params[key])
-	}
-	if data != nil {
-		candidates = append(candidates, data["id"])
-	}
-	for _, candidate := range candidates {
-		if candidate == nil || candidate == "" {
-			continue
-		}
-		ref := pyStr(candidate)
-		var best *salesBotOrder
+	// Round 11: one pass builds a ref index instead of scanning
+	// every order per candidate (9 x N under salesBotMu). A stored
+	// composite ref "gatewayOrder:extra" is indexed under every
+	// colon-boundary prefix, matching the old HasPrefix(ref+":")
+	// rule; newest order wins per ref, as before.
+	candidates := gatewayCallbackCandidates(params)
+	if len(candidates) > 0 {
+		byRef := map[string]*salesBotOrder{}
 		for _, order := range rt.state.Orders {
 			if order.GatewayID != gatewayID || order.GatewayRef == "" {
 				continue
 			}
-			if order.GatewayRef != ref && !strings.HasPrefix(order.GatewayRef, ref+":") {
-				continue
+			refs := []string{order.GatewayRef}
+			for i := 0; i < len(order.GatewayRef); i++ {
+				if order.GatewayRef[i] == ':' && i > 0 {
+					refs = append(refs, order.GatewayRef[:i])
+				}
 			}
-			if best == nil || order.CreatedAt > best.CreatedAt ||
-				(order.CreatedAt == best.CreatedAt && order.ID > best.ID) {
-				best = order
+			for _, ref := range refs {
+				best := byRef[ref]
+				if best == nil || order.CreatedAt > best.CreatedAt ||
+					(order.CreatedAt == best.CreatedAt && order.ID > best.ID) {
+					byRef[ref] = order
+				}
 			}
 		}
-		if best != nil {
-			return best
+		for _, ref := range candidates {
+			if best := byRef[ref]; best != nil {
+				return best
+			}
 		}
 	}
+	data, _ := params["data"].(map[string]any)
 	for _, key := range []string{"order_id", "order_number", "merchantOrderRef", "ref"} {
 		value := params[key]
 		if !gwTruthy(value) && data != nil {
@@ -937,6 +975,18 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 				bodyParams[k] = v
 			}
 		}
+	}
+
+	// Round 11 early reject, before any lock or state load: an
+	// unknown gateway or a callback carrying nothing to resolve
+	// an order by can never settle.
+	if _, ok := salesGatewayDefByID(gatewayID); !ok {
+		fail()
+		return
+	}
+	if !gatewayCallbackHasOrderRef(orderID, params) {
+		fail()
+		return
 	}
 
 	// Phase 1 under the lock, in scope: resolve + check + snapshot.

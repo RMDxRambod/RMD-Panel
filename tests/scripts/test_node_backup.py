@@ -137,8 +137,8 @@ class NodeBackupTest(unittest.TestCase):
         # Round 10: watcher paths follow the REAL data_dir
         # (custom data_dir included), not a hardcoded
         # <instance>/data.
-        self.assertIn("PathExists=${meta_real}", text)
-        self.assertIn("PathChanged=${meta_real}", text)
+        self.assertIn("PathExists=$(systemd_escape_path \"${meta_real}\")", text)
+        self.assertIn("PathChanged=$(systemd_escape_path \"${meta_real}\")", text)
         self.assertIn('meta_real="${data_dir_real}/update-staged.json"',
                       text)
 

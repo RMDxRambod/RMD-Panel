@@ -694,6 +694,12 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		// the bump itself lands after the delete so the re-pull
 		// already sees the client gone.
 		before, _ := a.clients.GetClient(id)
+		// Round 11: end (keep) the PAYG segment before the row goes,
+		// or the unbilled period is never charged.
+		if err := a.db.EndResellerUserBilling(id, time.Now().Unix()); err != nil {
+			httpx.WriteClientError(w, err)
+			return
+		}
 		if err := a.clients.DeleteClient(id); err != nil {
 			httpx.WriteClientError(w, err)
 			return

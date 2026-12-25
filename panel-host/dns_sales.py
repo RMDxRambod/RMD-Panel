@@ -1965,14 +1965,21 @@ def bulk_extend_dns(conn, scope, days, now=None):
         "JOIN nodes n ON n.id=u.node_id WHERE "
         "COALESCE(u.reseller_id,'')=?", (owner,)).fetchall()
     master.settle_reseller_billing(conn, owner, now)
+    extended = []
     for row in rows:
-        base = max(now, int(row["expires_at"] or 0))
+        # Lifetime (expires_at NULL/0) stays lifetime: basing
+        # the extension on max(now, 0) silently capped a
+        # never-expiring subscription at now + days.
+        if not row["expires_at"]:
+            continue
+        base = max(now, int(row["expires_at"]))
         conn.execute(
             "UPDATE node_users SET expires_at=?,updated_at=? "
             "WHERE id=?", (base + days * 86400, now, row["id"]))
-    for gateway_id in {row["gateway_id"] for row in rows}:
+        extended.append(row)
+    for gateway_id in {row["gateway_id"] for row in extended}:
         master.bump_gateway_config(conn, gateway_id, now)
-    return len(rows)
+    return len(extended)
 
 
 def filtered_buyers(conn, scope, kind="all", limit=15):
@@ -2688,6 +2695,21 @@ _DEPARTMENT_LABELS_EN = {
     "فروش": "Sales", "فنی DNS": "Technical DNS",
     "مالی": "Finance", "پشتیبانی": "Support",
 }
+
+
+def ticket_status_text(status, lang="fa"):
+    """Buyer/admin label for a ticket status.
+
+    'closed' (closed without a reply) is distinct from
+    'answered': closing used to store 'answered', so buyers
+    were told "پاسخ داده شد" when nobody had replied."""
+    labels = {
+        "open": ("باز", "Open"),
+        "answered": ("پاسخ داده شد", "Answered"),
+        "closed": ("بسته شد", "Closed"),
+    }
+    fa, en = labels.get(str(status or ""), (str(status or ""),) * 2)
+    return fa if lang == "fa" else en
 
 
 def department_label(department, lang="fa"):
@@ -7311,7 +7333,12 @@ class DnsSalesBot:
                 "SELECT COUNT(*) AS c FROM sales_tickets WHERE "
                 "scope=? AND status='answered'",
                 (self.scope,)).fetchone()["c"]
-            lines.append("پاسخ‌داده‌شده: %d" % answered)
+            closed = conn.execute(
+                "SELECT COUNT(*) AS c FROM sales_tickets WHERE "
+                "scope=? AND status='closed'",
+                (self.scope,)).fetchone()["c"]
+            lines.append("پاسخ‌داده‌شده: %d · بسته‌شده: %d"
+                         % (answered, closed))
         elif section == "users":
             lines.append("👤 کاربران و جست‌وجو")
             rows.append([btn("🔎 جست‌وجوی کاربر",
@@ -8241,11 +8268,17 @@ class DnsSalesBot:
             return
         if sub == "ticket" and len(parts) > 4 and \
                 parts[4] == "close":
-            conn.execute(
-                "UPDATE sales_tickets SET status='answered',"
+            cur = conn.execute(
+                "UPDATE sales_tickets SET status='closed',"
                 "answered_at=?,answered_by=? WHERE id=? AND "
-                "scope=?", (self.app.now(), str(user_id),
-                            parts[3], self.scope))
+                "scope=? AND status='open'",
+                (self.app.now(), str(user_id),
+                 parts[3], self.scope))
+            if cur.rowcount == 0:
+                conn.rollback()
+                done("tickets",
+                     "این تیکت قبلاً پاسخ داده یا بسته شده است.")
+                return
             self._log(conn, user_id, "ticket_close", parts[3])
             done("tickets", "✔️ تیکت بسته شد.")
             return
@@ -8764,6 +8797,10 @@ class DnsSalesBot:
             hours = num()
             if hours is None or hours < 0 or hours > 24 * 60:
                 return fail("ساعت درست بفرستید:")
+            if not str(data.get("text") or "").strip():
+                return finish("bcast",
+                              "❌ متن پیام خالی است؛ چیزی "
+                              "زمان‌بندی نشد.")
             conn.execute(
                 "INSERT INTO sales_scheduled_broadcasts(id,scope,"
                 "audience,text,send_at,created_by,created_at) "
@@ -11088,11 +11125,8 @@ class DnsSalesBot:
                 "LIMIT 10", (self.scope, str(user_id))).fetchall()
             lines = ["🎫 تیکت‌های من" if lang == "fa" else "🎫 My tickets"]
             for t in rows_data:
-                status_text = (
-                    ("باز" if t["status"] == "open"
-                     else "پاسخ داده شد") if lang == "fa" else
-                    ("Open" if t["status"] == "open"
-                     else "Answered"))
+                status_text = ticket_status_text(
+                    t["status"], lang)
                 reply = (t["reply_text"] or "")[:500] \
                     if "reply_text" in t.keys() else ""
                 lines.append("%s [%s] %s · %s%s" % (
@@ -14202,7 +14236,7 @@ def _tickets_html(conn, lang, owner, base="", csrf="", status=""):
     try:
         sql = "SELECT * FROM sales_tickets WHERE scope=?"
         params = [owner]
-        if status in ("open", "answered"):
+        if status in ("open", "answered", "closed"):
             sql += " AND status=?"
             params.append(status)
         sql += (" ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 "
@@ -14236,8 +14270,7 @@ def _tickets_html(conn, lang, owner, base="", csrf="", status=""):
                 esc("@" + r["username"] if r["username"] else "—"),
                 esc((r["text"] or "")[:300] +
                     (" 📷" if r["has_photo"] else "")),
-                esc("پاسخ داده شد" if r["status"] == "answered"
-                    else "باز") if not en else esc(r["status"]),
+                esc(ticket_status_text(r["status"], lang)),
                 actions))
     if not items:
         items = '<tr><td colspan="5" class="muted">%s</td></tr>' % (
@@ -14258,7 +14291,9 @@ def _tickets_html(conn, lang, owner, base="", csrf="", status=""):
                ' <a href="%s?tab=tickets">همه</a> · '
                '<a href="%s?tab=tickets&tstatus=open">باز</a> · '
                '<a href="%s?tab=tickets&tstatus=answered">'
-               'پاسخ‌داده‌شده</a>' % (base, base, base)
+               'پاسخ‌داده‌شده</a> · '
+               '<a href="%s?tab=tickets&tstatus=closed">'
+               'بسته‌شده</a>' % (base, base, base, base)
                if base and not en else ""),
            "Username" if en else "یوزرنیم",
            "Message" if en else "پیام",
@@ -15098,17 +15133,22 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         text = (form.get("broadcast_text") or "")[:3000]
         if action == "schedule":
             hours = _fint(form, "delay_hours", 0, 0, 24 * 60)
-            if text.strip():
-                conn.execute(
-                    "INSERT INTO sales_scheduled_broadcasts(id,"
-                    "scope,audience,text,send_at,created_by,"
-                    "created_at) VALUES(?,?,?,?,?,?,?)",
-                    (uuid.uuid4().hex, scope, audience, text,
-                     app.now() + hours * 3600, actor, app.now()))
-                log_admin(conn, scope, actor,
-                          "broadcast_schedule", audience,
-                          now=app.now())
-                conn.commit()
+            if not text.strip():
+                # Empty text used to insert nothing yet report
+                # "scheduled" -- a false success.
+                return back("bcast",
+                            err="متن پیام همگانی خالی است؛ "
+                                "چیزی زمان‌بندی نشد.")
+            conn.execute(
+                "INSERT INTO sales_scheduled_broadcasts(id,"
+                "scope,audience,text,send_at,created_by,"
+                "created_at) VALUES(?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, scope, audience, text,
+                 app.now() + hours * 3600, actor, app.now()))
+            log_admin(conn, scope, actor,
+                      "broadcast_schedule", audience,
+                      now=app.now())
+            conn.commit()
             return back("bcast", note="پیام زمان‌بندی شد.")
         if action.startswith("cancel:"):
             cancel_scheduled_broadcast(
@@ -15151,7 +15191,7 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             return back("tickets", err="تیکت پیدا نشد.")
         if action == "close":
             cur = conn.execute(
-                "UPDATE sales_tickets SET status='answered',"
+                "UPDATE sales_tickets SET status='closed',"
                 "answered_at=?,answered_by=? WHERE id=? AND scope=? AND "
                 "status='open'",
                 (app.now(), actor, ticket_id, scope))

@@ -15,9 +15,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/httpx"
+	"whiteprivatedns/internal/netutil"
 )
 
 // The customer sales bot runs inside this binary. Telegram delivers updates
@@ -30,6 +32,103 @@ import (
 // never returned by an API, printed, or logged.
 
 const salesBotWebhookPath = "/telegram/sales-bot/webhook"
+
+// --- public-route rate limit (round 11) -------------------------------------
+//
+// The webhook / mini-app / payment-callback surface is public and
+// every request used to run straight into salesBotMu and a whole
+// state-blob load, so one flooding IP serialised the whole bot
+// behind lock + decrypt + unmarshal. Fixed-window per-IP budgets
+// by route kind bound that before any lock or state load. The
+// table is a fixed-size hashed array (bounded memory under IP
+// rotation; collisions merely share a budget).
+const salesPublicRateBuckets = 8192
+
+type salesPublicRateBucket struct {
+	key    string
+	window int64
+	count  int
+}
+
+var salesPublicRate struct {
+	mu      sync.Mutex
+	buckets [salesPublicRateBuckets]salesPublicRateBucket
+}
+
+// salesPublicRateLimit is the per-IP, per-minute budget by kind.
+// Telegram delivers updates from a small set of IPs at high
+// aggregate rate, hence the generous update budget; mini-app and
+// callback traffic is per-buyer/per-gateway.
+func salesPublicRateLimit(kind string) int {
+	switch kind {
+	case "update":
+		return 900
+	case "miniapp-page":
+		return 300
+	case "miniapp-api":
+		return 180
+	case "callback":
+		return 300
+	}
+	return 300
+}
+
+// salesPublicRateAllow records one request and reports whether it
+// is inside the budget. now is unix seconds (testable).
+func salesPublicRateAllow(kind, ip string, now int64) bool {
+	limit := salesPublicRateLimit(kind)
+	window := now / 60
+	key := kind + "|" + ip
+	h := fnv32(key)
+	salesPublicRate.mu.Lock()
+	defer salesPublicRate.mu.Unlock()
+	b := &salesPublicRate.buckets[h&(salesPublicRateBuckets-1)]
+	if b.key != key || b.window != window {
+		// A different key in this slot: if it is still in its
+		// current window and over half its budget, share the
+		// slot (count against it) instead of evicting — eviction
+		// on every collision would let two alternating IPs reset
+		// each other's budget forever.
+		if b.key != "" && b.window == window && b.key != key {
+			b.count++
+			return b.count <= limit
+		}
+		*b = salesPublicRateBucket{key: key, window: window}
+	}
+	b.count++
+	return b.count <= limit
+}
+
+func fnv32(s string) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return h
+}
+
+// salesPublicRateGate classifies a public sales request and
+// enforces its budget. Returns false when the caller must stop
+// (429 already written).
+func salesPublicRateGate(w http.ResponseWriter, r *http.Request) bool {
+	q := r.URL.Query()
+	kind := "update"
+	switch {
+	case q.Get("pay") == "callback":
+		kind = "callback"
+	case q.Get("app") == "api":
+		kind = "miniapp-api"
+	case q.Get("app") == "miniapp":
+		kind = "miniapp-page"
+	}
+	if salesPublicRateAllow(kind, netutil.ClientIP(r), time.Now().Unix()) {
+		return true
+	}
+	w.Header().Set("Retry-After", "60")
+	httpx.WriteJSONError(w, http.StatusTooManyRequests, "too many requests")
+	return false
+}
 
 // salesBotStateSettingKey holds the bot's runtime state (users, orders,
 // linked subscriptions, support requests, reminders) in the same encrypted

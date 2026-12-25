@@ -352,6 +352,7 @@
 }
 .brand-text {
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .brand-row {
@@ -367,12 +368,16 @@
   font-weight: 800;
   line-height: 1.4;
   color: var(--ink);
+  /* A long unbroken brand name must wrap inside the header, not
+     push the topbar into horizontal overflow on a phone. */
+  overflow-wrap: anywhere;
 }
 
 .subtitle {
   margin: 0.2rem 0 0;
   font-size: 11.5px;
   color: var(--ink-dim);
+  overflow-wrap: anywhere;
 }
 
 /* The three preference controls in the topbar: language, theme, and sync. It wraps
