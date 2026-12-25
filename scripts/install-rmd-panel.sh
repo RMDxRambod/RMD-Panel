@@ -152,6 +152,50 @@ atomic_replace() {
     mv -f "$1" "$2" || return 1
     fsync_path "$(dirname "$2")"
 }
+# Safe writes into the service-writable INSTALL_DIR (round 9):
+# the daemon user can plant symlinks at predictable names
+# (.rmd-panel.prev.new, default-node.desired, .resolv-backup,
+# .update-state.json.tmp-<pid>) and a root redirect/cp/chmod
+# through one writes/chowns whatever it points at (config,
+# data.db, master.key, ...). Every such write therefore goes
+# to an mktemp file (O_EXCL, unpredictable name, same dir) and
+# is renamed over the destination: rename replaces the link
+# itself, never its target. chmod/chown happen on the temp
+# file before the rename, never on the destination path.
+safe_write() { # safe_write <dest> <mode> [owner] ; content on stdin
+    local dest="$1" mode="$2" owner="${3:-}" tmp
+    tmp="$(mktemp "$(dirname "${dest}")/.safe-write.XXXXXX")" || return 1
+    if ! cat > "${tmp}"; then rm -f "${tmp}"; return 1; fi
+    chmod "${mode}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    if [ -n "${owner}" ]; then
+        chown "${owner}" "${tmp}" 2>/dev/null || true
+    fi
+    atomic_replace "${tmp}" "${dest}"
+}
+safe_copy() { # safe_copy <src> <dest> <mode> [owner]
+    local src="$1" dest="$2" mode="$3" owner="${4:-}" tmp
+    [ -f "${src}" ] && [ ! -L "${src}" ] || return 1
+    tmp="$(mktemp "$(dirname "${dest}")/.safe-copy.XXXXXX")" || return 1
+    if ! cp -f "${src}" "${tmp}" || ! cmp -s "${src}" "${tmp}"; then
+        rm -f "${tmp}"; return 1
+    fi
+    chmod "${mode}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    if [ -n "${owner}" ]; then
+        chown "${owner}" "${tmp}" 2>/dev/null || true
+    fi
+    atomic_replace "${tmp}" "${dest}"
+}
+# The backups directory itself must be a real directory inside
+# the install (round 9): a planted backups symlink redirected
+# the pre-update backup (config/db/key) outside the install
+# and the prune rm -rf then recursed outside it.
+require_real_backups_dir() {
+    if [ -L "${INSTALL_DIR}/backups" ] \
+        || { [ -e "${INSTALL_DIR}/backups" ] \
+             && [ ! -d "${INSTALL_DIR}/backups" ]; }; then
+        die "پوشهٔ بکاپ پنل (${INSTALL_DIR}/backups) symlink یا فایل است و استفاده نمی‌شود؛ چیزی تغییر نکرد. آن را دستی بررسی و حذف کنید و دوباره اجرا کنید."
+    fi
+}
 arm_txn() { TXN_ARMED=1; }
 disarm_txn() {
     TXN_ARMED=0
@@ -840,8 +884,8 @@ copy_into_backup() { # copy_into_backup <src> <dest-name>
     # Temp + byte-compare + fsync + rename + dir fsync: a copy
     # truncated by a full disk (or lost to a power cut) must
     # never become the backup a rollback restores.
-    local tmp="${BACKUP_DIR}/.$2.tmp-$$"
-    rm -f "${tmp}"
+    local tmp
+    tmp="$(mktemp "${BACKUP_DIR}/.copy.XXXXXX")" || return 1
     cp -a "$1" "${tmp}" || { rm -f "${tmp}"; return 1; }
     cmp -s "$1" "${tmp}" || { rm -f "${tmp}"; return 1; }
     chmod 0600 "${tmp}"
@@ -857,10 +901,16 @@ copy_into_backup() { # copy_into_backup <src> <dest-name>
 # ولی کانفیگ نبوده) همان‌ها را هم می‌گیرد.
 backup_pre_update() { # backup_pre_update <config|data>
     local phase="$1"
+    require_real_backups_dir
     if [ -z "${BACKUP_DIR}" ]; then
         BACKUP_DIR="${INSTALL_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)-$$"
         install -d -o root -g root -m 0700 \
             "${INSTALL_DIR}/backups" "${BACKUP_DIR}"
+        # install -d follows a symlink swapped in after the
+        # check; prove the result is still a real directory.
+        require_real_backups_dir
+        [ -d "${BACKUP_DIR}" ] && [ ! -L "${BACKUP_DIR}" ] \
+            || die "پوشهٔ بکاپ قبل از آپدیت ساخته نشد؛ چیزی جایگزین نشد."
     fi
     if [ "${phase}" = "config" ]; then
         copy_into_backup "${INSTALL_DIR}/config.json" config.json \
@@ -918,7 +968,7 @@ save_prev_unit() {
 sync_update_state() {
     [ "${HAD_PREV_BINARY:-0}" = "1" ] || return 0
     [ -f "${INSTALL_DIR}/rmd-panel.prev" ] || return 0
-    local prev_sha prev_version failed_version state_tmp
+    local prev_sha prev_version failed_version
     prev_sha="$(sha256sum "${INSTALL_DIR}/rmd-panel.prev" | awk '{print $1}')"
     [ "${#prev_sha}" -eq 64 ] || return 1
     prev_version=""
@@ -940,7 +990,6 @@ sync_update_state() {
         # the auto-update block for it; any other stays.
         failed_version=""
     fi
-    state_tmp="${INSTALL_DIR}/.update-state.json.tmp-$$"
     {
         printf '{"previous_version":"%s","target_version":"%s","started_at":%s,"previous_sha256":"%s","backup_dir":"%s"' \
             "${prev_version}" "${target_version}" \
@@ -949,10 +998,8 @@ sync_update_state() {
             printf ',"failed_version":"%s"' "${failed_version}"
         fi
         printf '}\n'
-    } > "${state_tmp}" || { rm -f "${state_tmp}"; return 1; }
-    chmod 0600 "${state_tmp}"
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${state_tmp}" 2>/dev/null || true
-    atomic_replace "${state_tmp}" "${INSTALL_DIR}/.update-state.json"
+    } | safe_write "${INSTALL_DIR}/.update-state.json" 0600 \
+            "${SERVICE_USER}:${SERVICE_USER}"
 }
 
 # برگشت کامل به نسخهٔ قبلی: باینری و یونیت قبلی برمی‌گردند و سرویس قبلی
@@ -987,31 +1034,20 @@ rollback_previous_panel() {
     # .prev itself consumed the only rollback binary, so a
     # second rollback (or the helper's) had nothing to roll
     # back to and .update-state.json pinned a missing file.
-    local rollback_tmp="${INSTALL_DIR}/.rmd-panel.rollback.new"
-    rm -f "${rollback_tmp}"
-    cp -f "${INSTALL_DIR}/rmd-panel.prev" "${rollback_tmp}" \
-        || { rm -f "${rollback_tmp}"; return 1; }
-    cmp -s "${INSTALL_DIR}/rmd-panel.prev" "${rollback_tmp}" \
-        || { rm -f "${rollback_tmp}"; return 1; }
-    chmod 0755 "${rollback_tmp}"
-    atomic_replace "${rollback_tmp}" \
-        "${INSTALL_DIR}/rmd-panel" || return 1
+    safe_copy "${INSTALL_DIR}/rmd-panel.prev" \
+        "${INSTALL_DIR}/rmd-panel" 0755 || return 1
     # Config/env/marker the update migrated or rewrote go back too;
     # the old binary must not boot on the new config.
-    if [ -n "${BACKUP_DIR:-}" ] && [ -d "${BACKUP_DIR}" ]; then
+    if [ -n "${BACKUP_DIR:-}" ] && [ -d "${BACKUP_DIR}" ] \
+        && [ ! -L "${BACKUP_DIR}" ] \
+        && [ ! -L "${INSTALL_DIR}/backups" ]; then
         local pair src dst
         for pair in "config.json:${INSTALL_DIR}/config.json" \
                     "rmd-panel.env:${ENV_FILE}" \
                     "default-node.desired:${INSTALL_DIR}/default-node.desired"; do
             src="${BACKUP_DIR}/${pair%%:*}"; dst="${pair#*:}"
             if [ -f "${src}" ] && [ ! -L "${src}" ]; then
-                local _tmp="${dst}.tmp-$$"
-                rm -f "${_tmp}"
-                cp -f "${src}" "${_tmp}" || { rm -f "${_tmp}"; return 1; }
-                cmp -s "${src}" "${_tmp}" \
-                    || { rm -f "${_tmp}"; return 1; }
-                chmod 0600 "${_tmp}"
-                atomic_replace "${_tmp}" "${dst}" || return 1
+                safe_copy "${src}" "${dst}" 0600 || return 1
             elif [ "${pair%%:*}" = "default-node.desired" ]; then
                 rm -f "${dst}"
             fi
@@ -1258,9 +1294,12 @@ binary_version() { # binary_version <path>
         | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true
 }
 restore_file() { # restore_file <src> <dest> <mode>
+    # mktemp + rename: a symlink planted at the destination or
+    # at a predictable temp name in the service-writable
+    # install dir must not redirect this root copy.
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
-    local tmp="$2.tmp-$$"
-    rm -f "${tmp}"
+    local tmp
+    tmp="$(mktemp "$(dirname "$2")/.restore.XXXXXX")" || return 1
     cp -f "$1" "${tmp}" || { rm -f "${tmp}"; return 1; }
     cmp -s "$1" "${tmp}" || { rm -f "${tmp}"; return 1; }
     chmod "$3" "${tmp}"
@@ -1325,6 +1364,7 @@ rollback)
         *) backup_dir="" ;;
     esac
     [ -n "${backup_dir}" ] && [ -d "${backup_dir}" ] && [ ! -L "${backup_dir}" ] \
+        && [ ! -L "${INSTALL_DIR}/backups" ] \
         || backup_dir=""
     keep_dir="$(mktemp -d "${ENV_DIR}/.pre-rollback.XXXXXX")" \
         || fail "mktemp failed"
@@ -1388,17 +1428,19 @@ rollback)
         # now running; failed_version is the one rolled back
         # from, so auto-update does not retry it silently.
         prev_sha="$(sha256sum "${prev}" | awk '{print $1}')"
-        state_tmp="${INSTALL_DIR}/.update-state.json.tmp-$$"
-        if [ "${#prev_sha}" -eq 64 ] && {
-            printf '{"previous_version":"%s","target_version":"%s","started_at":%s,"previous_sha256":"%s","backup_dir":"%s","failed_version":"%s"}\n' \
-                "${prev_version}" "${prev_version}" "$(date +%s)" \
-                "${prev_sha}" "${backup_dir}" "${current_version}"
-        } > "${state_tmp}"; then
-            chmod 0600 "${state_tmp}"
-            chown rmd-panel:rmd-panel "${state_tmp}" 2>/dev/null || true
-            atomic_replace "${state_tmp}" "${INSTALL_DIR}/.update-state.json" || true
-        else
-            rm -f "${state_tmp}"
+        if [ "${#prev_sha}" -eq 64 ]; then
+            state_tmp="$(mktemp "${INSTALL_DIR}/.update-state.XXXXXX" 2>/dev/null || true)"
+            if [ -n "${state_tmp}" ] && {
+                printf '{"previous_version":"%s","target_version":"%s","started_at":%s,"previous_sha256":"%s","backup_dir":"%s","failed_version":"%s"}\n' \
+                    "${prev_version}" "${prev_version}" "$(date +%s)" \
+                    "${prev_sha}" "${backup_dir}" "${current_version}"
+            } > "${state_tmp}"; then
+                chmod 0600 "${state_tmp}"
+                chown rmd-panel:rmd-panel "${state_tmp}" 2>/dev/null || true
+                atomic_replace "${state_tmp}" "${INSTALL_DIR}/.update-state.json" || true
+            else
+                rm -f "${state_tmp}"
+            fi
         fi
         rm -rf "${keep_dir}"
         rm -f "${PROCESSING}" "${OPERATION}"
@@ -1964,14 +2006,9 @@ HAD_PREV_BINARY=0
 if [ -f "${INSTALL_DIR}/rmd-panel" ] && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; then
     # Temp + fsync + rename + dir fsync: a torn .prev is not a
     # rollback target.
-    cp -f "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/.rmd-panel.prev.new" \
+    safe_copy "${INSTALL_DIR}/rmd-panel" \
+        "${INSTALL_DIR}/rmd-panel.prev" 0755 \
         || die "کپی نسخهٔ قبلی برای rollback ساخته نشد؛ چیزی جایگزین نشد."
-    chmod 0755 "${INSTALL_DIR}/.rmd-panel.prev.new"
-    cmp -s "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/.rmd-panel.prev.new" \
-        || die "کپی نسخهٔ قبلی برای rollback کامل نشد؛ چیزی جایگزین نشد."
-    atomic_replace "${INSTALL_DIR}/.rmd-panel.prev.new" \
-        "${INSTALL_DIR}/rmd-panel.prev" \
-        || die "کپی نسخهٔ قبلی برای rollback ثبت نشد؛ چیزی جایگزین نشد."
     HAD_PREV_BINARY=1
 else
     rm -f "${INSTALL_DIR}/rmd-panel.prev"
@@ -2049,7 +2086,8 @@ except OSError:
     AUTO_CERT=true
     if [ "${IP_MODE}" = "1" ]; then IP_MODE_JSON=true; else IP_MODE_JSON=false; fi
     if [ "${WITH_NODE}" = "1" ]; then DNS_ENABLED=false; else DNS_ENABLED=true; fi
-    cat > "${INSTALL_DIR}/config.json" <<EOF
+    safe_write "${INSTALL_DIR}/config.json" 0600 \
+        "${SERVICE_USER}:${SERVICE_USER}" <<EOF
 {
   "server": {
     "bind_host": "0.0.0.0",
@@ -2071,8 +2109,6 @@ except OSError:
   }
 }
 EOF
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/config.json"
-    chmod 0600 "${INSTALL_DIR}/config.json"
     if [ "${IP_MODE}" = "1" ]; then
         ok "کانفیگ اولیه ساخته شد (حالت IP، پورت پنل: ${PANEL_PORT})."
     else
@@ -2192,9 +2228,10 @@ fi
 # و فعال/غیرفعال‌بودن نود پیش‌فرض دقیقاً مثل قبل می‌ماند.
 if [ "${WITH_NODE_GIVEN}" = "1" ]; then
     if [ "${WITH_NODE}" = "1" ]; then DEFAULT_NODE_DESIRED=off; else DEFAULT_NODE_DESIRED=on; fi
-    printf '%s\n' "${DEFAULT_NODE_DESIRED}" > "${INSTALL_DIR}/default-node.desired"
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/default-node.desired"
-    chmod 0600 "${INSTALL_DIR}/default-node.desired"
+    printf '%s\n' "${DEFAULT_NODE_DESIRED}" \
+        | safe_write "${INSTALL_DIR}/default-node.desired" 0600 \
+            "${SERVICE_USER}:${SERVICE_USER}" \
+        || die "مارکر نود پیش‌فرض نوشته نشد؛ نصب متوقف شد."
     if [ "${DEFAULT_NODE_DESIRED}" = "off" ]; then
         ok "نود پیش‌فرض داخلی غیرفعال می‌شود؛ پورت‌های 53/80/443 برای نود جدا آزاد می‌مانند و خود پنل بالا می‌ماند."
     else
@@ -2226,16 +2263,20 @@ if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
         printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/rmd-panel.conf
         chmod 0644 /etc/systemd/resolved.conf.d/rmd-panel.conf
         # resolv.conf فعلی را برای برگشت نگه می‌داریم، بعد به DNS عمومی اشاره می‌دهیم.
-        if [ ! -f "${INSTALL_DIR}/.resolv-backup" ]; then
+        if [ ! -f "${INSTALL_DIR}/.resolv-backup" ] \
+            || [ -L "${INSTALL_DIR}/.resolv-backup" ]; then
+            # A planted symlink marker is replaced as a link
+            # (safe_write renames over it); its target is never
+            # written through.
             if [ -L /etc/resolv.conf ]; then
-                printf 'symlink\n%s\n' "$(readlink /etc/resolv.conf)" > "${INSTALL_DIR}/.resolv-backup"
+                printf 'symlink\n%s\n' "$(readlink /etc/resolv.conf)"
             elif [ -f /etc/resolv.conf ]; then
-                { printf 'file\n'; cat /etc/resolv.conf; } > "${INSTALL_DIR}/.resolv-backup"
+                printf 'file\n'; cat /etc/resolv.conf
             else
-                printf 'absent\n' > "${INSTALL_DIR}/.resolv-backup"
-            fi
-            chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/.resolv-backup"
-            chmod 0600 "${INSTALL_DIR}/.resolv-backup"
+                printf 'absent\n'
+            fi | safe_write "${INSTALL_DIR}/.resolv-backup" 0600 \
+                    "${SERVICE_USER}:${SERVICE_USER}" \
+                || die "وضعیت قبلی resolver ذخیره نشد؛ نصب متوقف شد تا برگشت آن ممکن بماند."
         fi
         rm -f /etc/resolv.conf
         printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > /etc/resolv.conf
@@ -2290,8 +2331,7 @@ stop_verified "${SERVICE_NAME}" \
 if [ -n "${BACKUP_DIR}" ]; then
     ok "بکاپ قبل از آپدیت گرفته شد: ${BACKUP_DIR} (محلی و رمزنشده؛ ارسالش نکنید)"
 fi
-install -o root -g root -m 0755 "${TMP_BIN}" "${INSTALL_DIR}/rmd-panel.new"
-atomic_replace "${INSTALL_DIR}/rmd-panel.new" "${INSTALL_DIR}/rmd-panel" \
+safe_copy "${TMP_BIN}" "${INSTALL_DIR}/rmd-panel" 0755 \
     || die "نصب باینری پنل ثبت نشد؛ برگشت به نسخهٔ قبلی انجام می‌شود."
 TXN_BINARY_REPLACED=1
 # symlink اتمیک: ساخت لینک موقت و rename روی مقصد.
@@ -2421,7 +2461,8 @@ fi
 ok "سرویس RMD PANEL فعال است و پنل روی پورت ${PANEL_PORT} جواب می‌دهد."
 # Prune only after the new version proved healthy, keep current + 2,
 # and never recurse through a planted symlink.
-if [ -n "${BACKUP_DIR}" ] && [ -d "${INSTALL_DIR}/backups" ]; then
+if [ -n "${BACKUP_DIR}" ] && [ -d "${INSTALL_DIR}/backups" ] \
+    && [ ! -L "${INSTALL_DIR}/backups" ]; then
     # shellcheck disable=SC2012
     ls -1dt "${INSTALL_DIR}/backups"/pre-update-* 2>/dev/null \
         | grep -vxF "${BACKUP_DIR}" | tail -n +3 \
@@ -2455,11 +2496,9 @@ if [ "${FRESH_INSTALL}" = "0" ] \
     fi
     if [ "${_tls_ok}" != "1" ] && [ "${_tls_real}" != "unknown" ]; then
         if [ -n "${BACKUP_DIR}" ] && [ -f "${BACKUP_DIR}/config.json" ]; then
-            cp -f "${BACKUP_DIR}/config.json" "${INSTALL_DIR}/config.json" \
-                2>/dev/null || true
-            chown "${SERVICE_USER}:${SERVICE_USER}" \
-                "${INSTALL_DIR}/config.json" 2>/dev/null || true
-            chmod 0600 "${INSTALL_DIR}/config.json" 2>/dev/null || true
+            safe_copy "${BACKUP_DIR}/config.json" \
+                "${INSTALL_DIR}/config.json" 0600 \
+                "${SERVICE_USER}:${SERVICE_USER}" 2>/dev/null || true
         fi
         disarm_txn
         case "${_tls_real}" in

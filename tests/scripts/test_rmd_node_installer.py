@@ -247,6 +247,19 @@ case "$cmd" in
       echo "Job for $unit failed" >&2; exit 1
     fi
     touch "{state}/units/$unit.active"
+    date +%s > "{state}/units/$unit.entered"
+    # Identity status the real daemon writes on startup
+    # (round 9 health checks name/version/bind/started_at).
+    case "$unit" in
+      rmd-node-*.service)
+        inst=$(printf '%s' "$unit" | sed 's/^rmd-node-//; s/\\.service$//')
+        if [ ! -f "{state}/no-identity-status" ] && [ -d "{self.root}/opt/rmd-node-$inst/data" ]; then
+          bind=$(sed -n 's/.*"bind_ip"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "{self.root}/opt/rmd-node-$inst/node.json" 2>/dev/null | head -n 1)
+          now=$(date +%s)
+          printf '{{"name":"%s","version":"v1.0.0","bind_ip":"%s","started_at":%s,"updated_at":%s}}\\n' "$inst" "$bind" "$now" "$now" > "{self.root}/opt/rmd-node-$inst/data/status.json"
+        fi
+        ;;
+    esac
     # Simulate the node agent spending each panel connection's own
     # one-time code outbound and landing in pending approval: separate
     # credential/status in that panel's data dir, code file scrubbed.
@@ -267,7 +280,18 @@ case "$cmd" in
         done
         ;;
     esac ;;
-  stop) rm -f "{state}/units/$1.active" ;;
+  stop)
+    if [ -f "{state}/fail-stop-$1" ]; then exit 1; fi
+    rm -f "{state}/units/$1.active" ;;
+  show)
+    unit="$1"; shift
+    case "$*" in
+      *MainPID*) echo 4242 ;;
+      *ActiveEnterTimestamp*)
+        if [ -f "{state}/units/$unit.entered" ]; then
+          date -d "@$(cat "{state}/units/$unit.entered")" '+%Y-%m-%d %H:%M:%S'
+        fi ;;
+    esac ;;
   daemon-reload)
     if [ -f "{state}/fail-daemon-reload" ]; then
       echo "daemon-reload failed" >&2; exit 1
@@ -364,7 +388,7 @@ rm -f "{state}/users/$1"
             verb = parts[1] if len(parts) > 1 else ""
             if verb in ("list-units", "daemon-reload"):
                 continue
-            if verb in ("is-active", "is-failed", "is-enabled"):
+            if verb in ("is-active", "is-failed", "is-enabled", "show"):
                 continue
             test.assertIn(verb, ("start", "restart", "stop", "enable",
                                  "disable"), line)

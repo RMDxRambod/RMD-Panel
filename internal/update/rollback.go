@@ -1,6 +1,8 @@
 package update
 
 import (
+	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -85,10 +87,21 @@ func (c *Checker) operationPath() string {
 // (watcher dead): both recover by clearing the guard (and the
 // stale request) instead of wedging updates forever.
 func (c *Checker) operationActive(now time.Time) (operationState, bool) {
+	op, _, active := c.operationActiveRaw(now)
+	return op, active
+}
+
+// operationActiveRaw also returns the exact guard bytes it read,
+// so a caller clearing an expired/stale guard can prove it is
+// removing THAT record and not a fresh operation another
+// process acquired in between (round 9 race: both processes saw
+// the expired guard, A cleared it and took a new one, B's
+// unconditional remove then deleted A's live guard).
+func (c *Checker) operationActiveRaw(now time.Time) (operationState, []byte, bool) {
 	var op operationState
 	raw, err := os.ReadFile(c.operationPath())
 	if err != nil {
-		return op, false
+		return op, nil, false
 	}
 	if json.Unmarshal(raw, &op) != nil || op.StartedAt <= 0 {
 		// Corrupt guard: age it by mtime; a fresh corrupt file
@@ -96,19 +109,20 @@ func (c *Checker) operationActive(now time.Time) (operationState, bool) {
 		// recovers.
 		if info, serr := os.Stat(c.operationPath()); serr == nil &&
 			now.Sub(info.ModTime()) < operationWindow {
-			return op, true
+			return op, raw, true
 		}
-		c.clearOperation()
-		return op, false
+		c.clearOperationIf(raw)
+		return op, nil, false
 	}
 	age := now.Unix() - op.StartedAt
 	if age < 0 {
 		age = 0 // clock skew: treat as just started
 	}
 	if time.Duration(age)*time.Second >= operationWindow {
-		c.clearOperation()
-		_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
-		return op, false
+		if c.clearOperationIf(raw) {
+			_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
+		}
+		return op, nil, false
 	}
 	// Unclaimed-request recovery: the helper claims by moving
 	// the request file away, so a request still present past
@@ -119,13 +133,14 @@ func (c *Checker) operationActive(now time.Time) (operationState, bool) {
 		if info, serr := os.Stat(reqPath); serr == nil &&
 			now.Sub(info.ModTime()) >= claimWindow &&
 			!c.helperServiceRunning() {
-			_ = os.Remove(reqPath)
-			c.clearOperation()
+			if c.clearOperationIf(raw) {
+				_ = os.Remove(reqPath)
+			}
 			_ = syncDir(c.installDir())
-			return op, false
+			return op, nil, false
 		}
 	}
-	return op, true
+	return op, raw, true
 }
 
 // acquireOperation takes the cross-process guard or returns
@@ -151,31 +166,89 @@ func (c *Checker) acquireOperation(action, tag string) (func(), error) {
 		}
 		return nil, fmt.Errorf("update: could not record operation state: %w", err)
 	}
-	if _, err := f.Write(append(raw, '\n')); err != nil {
+	record := append(raw, '\n')
+	if _, err := f.Write(record); err != nil {
 		_ = f.Close()
-		_ = os.Remove(c.operationPath())
+		c.clearOperationOwned(record)
 		return nil, err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(c.operationPath())
+		c.clearOperationOwned(record)
 		return nil, err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(c.operationPath())
+		c.clearOperationOwned(record)
 		return nil, err
 	}
 	if err := syncDir(c.installDir()); err != nil {
-		_ = os.Remove(c.operationPath())
+		c.clearOperationOwned(record)
 		return nil, err
 	}
-	return c.clearOperation, nil
+	// Release removes only THIS operation's record: if it
+	// expired and another operation took the guard meanwhile,
+	// the old owner's release must not lift the new guard.
+	return func() { c.clearOperationIf(record) }, nil
 }
 
-// clearOperation removes the guard record (operation finished).
+// clearOperation removes the guard record currently on disk
+// (operation finished). It snapshots first and deletes only
+// that exact record, never a successor's.
 func (c *Checker) clearOperation() {
-	_ = os.Remove(c.operationPath())
+	if raw, err := os.ReadFile(c.operationPath()); err == nil {
+		c.clearOperationIf(raw)
+	}
+}
+
+// clearOperationIf atomically compare-and-deletes the guard:
+// rename it aside (one winner), verify the renamed bytes are
+// exactly the record the caller decided to clear, and only
+// then delete. A different (fresh) record grabbed by mistake
+// is linked back untouched. Plain read-compare-remove left a
+// window where a new guard could be created and then removed
+// by the stale clearer.
+func (c *Checker) clearOperationIf(expected []byte) bool {
+	return c.clearOperationMatching(func(got []byte) bool {
+		return bytes.Equal(got, expected)
+	})
+}
+
+// clearOperationOwned is clearOperationIf for a record this
+// process just created and may have only partially written.
+func (c *Checker) clearOperationOwned(record []byte) {
+	c.clearOperationMatching(func(got []byte) bool {
+		return bytes.HasPrefix(record, got)
+	})
+}
+
+func (c *Checker) clearOperationMatching(match func([]byte) bool) bool {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return false
+	}
+	trash := c.operationPath() + ".clearing-" +
+		hex.EncodeToString(rnd[:])
+	if err := os.Rename(c.operationPath(), trash); err != nil {
+		return false // already gone or replaced-and-removed
+	}
+	got, err := os.ReadFile(trash)
+	if err == nil && match(got) {
+		_ = os.Remove(trash)
+		_ = syncDir(c.installDir())
+		return true
+	}
+	// Not the record we meant to clear: put it back without
+	// clobbering anything created in the meantime. Link fails
+	// if a third guard already appeared; that newer guard is
+	// the live one either way, so the grabbed copy goes.
+	if err := os.Link(trash, c.operationPath()); err != nil &&
+		!os.IsExist(err) {
+		_ = os.Rename(trash, c.operationPath())
+	} else {
+		_ = os.Remove(trash)
+	}
 	_ = syncDir(c.installDir())
+	return false
 }
 
 // AutoUpdateBlocked reports whether the AUTOMATIC updater must skip
@@ -445,12 +518,13 @@ func (c *Checker) Rollback() error {
 	// inside the health window is exactly what rollback exists
 	// for: it must supersede that stale guard, not queue behind
 	// it for the full operation window.
-	if op, active := c.operationActive(time.Now()); active &&
+	if op, raw, active := c.operationActiveRaw(time.Now()); active &&
 		op.Action == "update" {
 		if st, err := c.loadStateStrict(); err == nil &&
 			DecideRollback(st, time.Now()) {
-			c.clearOperation()
-			_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
+			if c.clearOperationIf(raw) {
+				_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
+			}
 		}
 	}
 	// Cross-process guard for the whole rollback (helper window

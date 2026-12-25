@@ -219,6 +219,72 @@ func LoadInstanceConfig(path string) (*InstanceConfig, error) {
 	return &cfg, nil
 }
 
+// containedInInstance proves a config-supplied path stays inside
+// this instance's own directory (the config file's directory,
+// /opt/rmd-node-<name> in production). data_dir/join_code_file
+// used to accept any absolute or ../ path: a tampered or copied
+// config could point one customer's identity/credential/tenants
+// (and the root installer's mkdir/write/scrub/rm of the join
+// file) at another instance or anywhere on the host. Lexical
+// containment is not enough: an existing symlink component that
+// resolves outside the instance is rejected too, and the final
+// component itself may not be a symlink.
+func (c *InstanceConfig) containedInInstance(field, path string) error {
+	if c.configDir == "" {
+		return nil // hand-built config (tests); Load sets configDir
+	}
+	base := filepath.Clean(c.configDir)
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+	clean := filepath.Clean(path)
+	rel, err := filepath.Rel(base, clean)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("node config: %s %s must stay inside the instance directory %s", field, path, c.configDir)
+	}
+	if info, err := os.Lstat(clean); err == nil &&
+		info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("node config: %s %s is a symlink; refusing to follow it", field, path)
+	}
+	// Resolve the longest existing prefix: a planted symlink
+	// directory inside the instance must not redirect the
+	// remaining components outside it.
+	prefix := clean
+	var rest []string
+	for {
+		if _, err := os.Lstat(prefix); err == nil {
+			break
+		}
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			break
+		}
+		rest = append([]string{filepath.Base(prefix)}, rest...)
+		prefix = parent
+	}
+	if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+		real := resolved
+		for _, part := range rest {
+			real = filepath.Join(real, part)
+		}
+		rel, err := filepath.Rel(base, real)
+		if err != nil || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("node config: %s %s resolves outside the instance directory %s", field, path, c.configDir)
+		}
+	}
+	return nil
+}
+
+// pathWithin reports whether child is parent or inside it
+// (both already cleaned absolute paths).
+func pathWithin(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	return err == nil && rel != ".." &&
+		!strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func (c *InstanceConfig) resolve(p string) string {
 	if p == "" || filepath.IsAbs(p) {
 		return p
@@ -402,7 +468,10 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 	if c.DataDir == "" {
 		c.DataDir = filepath.Join(c.configDir, "data")
 	} else {
-		c.DataDir = c.resolve(c.DataDir)
+		c.DataDir = filepath.Clean(c.resolve(strings.TrimSpace(c.DataDir)))
+	}
+	if err := c.containedInInstance("data_dir", c.DataDir); err != nil {
+		return err
 	}
 	if c.LogFile == "" {
 		c.LogFile = filepath.Join(c.DataDir, "node.log")
@@ -456,12 +525,39 @@ func (c *InstanceConfig) validatePanels() error {
 			p.DataDir = c.resolve(strings.TrimSpace(p.DataDir))
 		}
 		p.DataDir = filepath.Clean(p.DataDir)
+		if err := c.containedInInstance(
+			fmt.Sprintf("panels[%d].data_dir", i), p.DataDir); err != nil {
+			return err
+		}
+		if p.DataDir == c.DataDir || pathWithin(p.DataDir, c.DataDir) {
+			return fmt.Errorf("node config: panel %q data_dir %s collides with the instance data_dir %s", p.Name, p.DataDir, c.DataDir)
+		}
+		for otherDir, other := range dataDirs {
+			if pathWithin(otherDir, p.DataDir) ||
+				pathWithin(p.DataDir, otherDir) {
+				return fmt.Errorf("node config: panels %q and %q share data_dir (overlapping %s and %s) — each panel connection needs its own identity, credential and tenants", other, p.Name, otherDir, p.DataDir)
+			}
+		}
 		if other, dup := dataDirs[p.DataDir]; dup {
 			return fmt.Errorf("node config: panels %q and %q share data_dir %s — each panel connection needs its own identity, credential and tenants", other, p.Name, p.DataDir)
 		}
 		dataDirs[p.DataDir] = p.Name
 		if strings.TrimSpace(p.JoinCodeFile) != "" {
 			p.JoinCodeFile = filepath.Clean(c.resolve(strings.TrimSpace(p.JoinCodeFile)))
+			if err := c.containedInInstance(
+				fmt.Sprintf("panels[%d].join_code_file", i),
+				p.JoinCodeFile); err != nil {
+				return err
+			}
+			if c.configPath != "" &&
+				p.JoinCodeFile == filepath.Clean(c.configPath) {
+				return fmt.Errorf("node config: panel %q join_code_file must not be the config file itself", p.Name)
+			}
+			for otherDir, other := range dataDirs {
+				if other != p.Name && pathWithin(otherDir, p.JoinCodeFile) {
+					return fmt.Errorf("node config: panel %q join_code_file %s is inside panel %q data_dir", p.Name, p.JoinCodeFile, other)
+				}
+			}
 			if other, dup := joinFiles[p.JoinCodeFile]; dup {
 				return fmt.Errorf("node config: panels %q and %q share join_code_file %s — a one-time join code belongs to exactly one panel", other, p.Name, p.JoinCodeFile)
 			}

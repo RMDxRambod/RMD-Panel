@@ -3573,6 +3573,14 @@ def wallet_move(conn, scope, telegram_user_id, amount, kind,
 # gateway callback, never silently lost.
 DISCOUNT_RESERVATION_TTL = 86400
 GATEWAY_ORDER_TTL = DISCOUNT_RESERVATION_TTL
+# Per-order gateway-callback budget: at most this many callback
+# attempts (each claimed atomically BEFORE any verify call or
+# admin alert) per window for one order. Generous for real
+# gateway retries + buyer refreshes, bounded against verify-API
+# hammering and callback probing; the window resets so a flood
+# cannot permanently block the genuine late callback.
+GATEWAY_CALLBACK_MAX_ATTEMPTS = 20
+GATEWAY_CALLBACK_WINDOW_SECONDS = 3600
 
 
 def _reserve_discount(conn, owner, code, now):
@@ -3991,6 +3999,42 @@ def create_panel_wallet_order(conn, amount, telegram_user_id,
 def get_order(conn, order_id):
     return conn.execute("SELECT * FROM sales_orders WHERE id=?",
                         (order_id,)).fetchone()
+
+
+def claim_gateway_callback_attempt(conn, order, now):
+    """Atomically claim one callback attempt for this order.
+
+    A single conditional UPDATE (window rollover + increment +
+    cap in the WHERE) committed before any verify call, so
+    concurrent callbacks cannot all slip past the cap and a
+    crash mid-verify does not refund the attempt. Returns
+    False when the per-order budget for this window is spent.
+    """
+    if "gateway_callback_attempts" not in order.keys():
+        # Pre-migration row shape; PanelApp migrates on boot,
+        # so this only covers hand-built test rows.
+        return True
+    window_start = int(now) - GATEWAY_CALLBACK_WINDOW_SECONDS
+    cur = conn.execute(
+        "UPDATE sales_orders SET "
+        "gateway_callback_attempts=CASE WHEN "
+        "gateway_callback_window_at IS NULL OR "
+        "gateway_callback_window_at<=? THEN 1 "
+        "ELSE gateway_callback_attempts+1 END, "
+        "gateway_callback_window_at=CASE WHEN "
+        "gateway_callback_window_at IS NULL OR "
+        "gateway_callback_window_at<=? THEN ? "
+        "ELSE gateway_callback_window_at END "
+        "WHERE id=? AND (gateway_callback_window_at IS NULL OR "
+        "gateway_callback_window_at<=? OR "
+        "gateway_callback_attempts<?)",
+        (window_start, window_start, int(now), order["id"],
+         window_start, GATEWAY_CALLBACK_MAX_ATTEMPTS))
+    if cur.rowcount == 0:
+        conn.rollback()
+        return False
+    conn.commit()
+    return True
 
 
 def claim_gateway_txn(conn, order, txn, only_if_empty=False):
@@ -13513,6 +13557,13 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
             "gateway:" + gateway_id,
             "split:gateway:" + gateway_id):
         return respond_page(page_fail, 404)
+    # Claim one attempt from the per-order budget before any
+    # verify call or admin alert: an unauthenticated caller who
+    # knows/guesses an order id must not be able to hammer the
+    # gateway verify API (or spam admin notifications on the
+    # unverifiable path) without bound.
+    if not claim_gateway_callback_attempt(conn, order, app.now()):
+        return respond_page(page_fail, 429)
     settings = settings_for(app, conn, order["owner"])
     config = ((settings or {}).get("gateways") or {}).get(
         gateway_id) or {}

@@ -480,43 +480,112 @@ func randFloat() float64 {
 
 // rotateLogFile moves an oversized log to <path>.1 (one generation;
 // the installer/systemd journal keeps the rest of the history).
+// Round 9: a failed rename (path.1 is a directory, permission,
+// cross-device) used to be ignored and the log then grew
+// unbounded; fall back to truncating in place so the cap holds.
 func rotateLogFile(path string, maxBytes int64) {
 	info, err := os.Stat(path)
 	if err != nil || info.Size() < maxBytes {
 		return
 	}
-	_ = os.Rename(path, path+".1")
+	if err := os.Rename(path, path+".1"); err == nil {
+		return
+	}
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0o600); err == nil {
+		_ = f.Truncate(0)
+		_ = f.Close()
+	}
 }
 
 // rotatingWriter caps the node log file: at maxBytes it rotates to
 // <path>.1 and starts fresh, so a chatty node cannot fill the disk.
 type rotatingWriter struct {
+	mu       sync.Mutex
 	path     string
 	file     *os.File
 	maxBytes int64
 	written  int64
+	closed   bool
+	// retryAt bounds rotation retries after a failure that even
+	// truncation could not fix: writes are discarded (never
+	// appended unbounded) until then.
+	retryAt time.Time
 }
 
 func (w *rotatingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.file == nil {
+		return len(p), nil // discard after close; never resurrect
+	}
 	if w.written == 0 {
 		if info, err := w.file.Stat(); err == nil {
 			w.written = info.Size()
 		}
 	}
 	if w.written+int64(len(p)) > w.maxBytes {
-		_ = w.file.Close()
-		_ = os.Rename(w.path, w.path+".1")
-		f, err := os.OpenFile(w.path,
-			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return 0, err
+		if !w.rotateLocked() {
+			// Rotation and truncation both failed: discard
+			// rather than grow past the cap, retry later.
+			return len(p), nil
 		}
-		w.file = f
-		w.written = 0
 	}
 	n, err := w.file.Write(p)
 	w.written += int64(n)
 	return n, err
+}
+
+// rotateLocked moves the current log to <path>.1 and opens a
+// fresh one. On rename failure it truncates the current file
+// in place (round 9: ignoring the rename error reopened the
+// same oversized file with written=0 and it grew unbounded,
+// close/reopen on every write). False only when neither worked.
+func (w *rotatingWriter) rotateLocked() bool {
+	if time.Now().Before(w.retryAt) {
+		return false
+	}
+	_ = w.file.Close()
+	w.file = nil
+	if err := os.Rename(w.path, w.path+".1"); err != nil {
+		// Truncate fallback keeps the cap.
+		f, oerr := os.OpenFile(w.path,
+			os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if oerr != nil {
+			w.retryAt = time.Now().Add(time.Minute)
+			// Reopen append so a later retry can truncate;
+			// writes are discarded until retryAt.
+			w.file, _ = os.OpenFile(w.path,
+				os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			return false
+		}
+		w.file = f
+		w.written = 0
+		return true
+	}
+	f, err := os.OpenFile(w.path,
+		os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		w.retryAt = time.Now().Add(time.Minute)
+		return false
+	}
+	w.file = f
+	w.written = 0
+	return true
+}
+
+// Close closes the CURRENT log handle (after any rotations —
+// round 9: closeLog used to close the original handle while
+// the writer's post-rotation handle leaked and kept writing).
+func (w *rotatingWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
 }
 
 // checkELFArch verifies staged bytes are an ELF for this arch, so

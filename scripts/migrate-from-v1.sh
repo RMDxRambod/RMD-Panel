@@ -124,19 +124,8 @@ esac
 META_REF="v${META_VERSION}"
 [ -n "${META_CHANNEL}" ] && META_REF="${META_REF}-${META_CHANNEL}"
 META_HASH="$(printf '{"channel":"%s","codename":"%s","version":"%s"}' "${META_CHANNEL}" "${META_CODENAME}" "${META_VERSION}" | sha256sum | cut -c 1-8)"
-chmod +x "${MIGRATE_BIN}" 2>/dev/null || true
-if command -v timeout >/dev/null 2>&1; then
-    BIN_VERSION_OUT="$(timeout 5 "${MIGRATE_BIN}" -version 2>/dev/null | head -n 1 || true)"
-else
-    BIN_VERSION_OUT="$("${MIGRATE_BIN}" -version 2>/dev/null | head -n 1 || true)"
-fi
-case "${BIN_VERSION_OUT}" in
-    "WhitePrivateDns ${META_REF} (hash:${META_HASH})"*) : ;;
-    *)
-        say "${RED}Error: binary reports '${BIN_VERSION_OUT}', expected WhitePrivateDns ${META_REF} (hash:${META_HASH}); nothing was touched.${NC}"
-        exit 1 ;;
-esac
-ok "binary version verified (${BIN_VERSION_OUT})"
+# Round 9: checksum BEFORE chmod/executing the bundle
+# binary; an unverified binary must never run as root.
 # Checksum is mandatory and pinned by the bundle's sums file:
 # no sums file, no entry, or a mismatch all abort before the
 # old install is stopped or deleted.
@@ -165,6 +154,19 @@ if [ "${#EXPECTED_SHA}" -ne 64 ] \
     exit 1
 fi
 ok "binary checksum verified (${SUMS_FILE})"
+chmod +x "${MIGRATE_BIN}" 2>/dev/null || true
+if command -v timeout >/dev/null 2>&1; then
+    BIN_VERSION_OUT="$(timeout 5 "${MIGRATE_BIN}" -version 2>/dev/null | head -n 1 || true)"
+else
+    BIN_VERSION_OUT="$("${MIGRATE_BIN}" -version 2>/dev/null | head -n 1 || true)"
+fi
+case "${BIN_VERSION_OUT}" in
+    "WhitePrivateDns ${META_REF} (hash:${META_HASH})"*) : ;;
+    *)
+        say "${RED}Error: binary reports '${BIN_VERSION_OUT}', expected WhitePrivateDns ${META_REF} (hash:${META_HASH}); nothing was touched.${NC}"
+        exit 1 ;;
+esac
+ok "binary version verified (${BIN_VERSION_OUT})"
 # Never migrate over a current RMD panel install.
 if [ -f /opt/rmd-panel/config.json ] || systemctl is-active --quiet rmd-panel 2>/dev/null; then
     say "${RED}Error: a current RMD PANEL install exists on this server; migration refused and nothing was touched.${NC}"

@@ -989,6 +989,19 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 			fail()
 			return true
 		}
+		// Round 9: reserve the attempt NOW, under the lock, before
+		// the lock-free verification. Counting only failed
+		// verifications in phase 2 let N parallel callbacks all
+		// pass the cap check and verify at once. A verified
+		// payment resets the counter in phase 2.
+		order.CallbackAttempts++
+		if order.CallbackWindowAt == 0 {
+			order.CallbackWindowAt = rt.now
+		}
+		if err := rt.saveState(); err != nil {
+			fail()
+			return true
+		}
 		// Split payment: verify only the external share.
 		verifyParams = params
 		if gatewayID == "nowpayments" || gatewayID == "plisio" {
@@ -1040,12 +1053,22 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 			fail()
 			return
 		}
+		// Round 9: re-check enablement on fresh state — the bot or
+		// the gateway may have been switched off while verification
+		// ran outside the lock, and a disabled gateway settles
+		// nothing (gatewayCallbackAllowed still honours orders
+		// created before the disable).
+		if !bot.Enabled || bot.Token == "" {
+			fail()
+			return
+		}
+		if cfg2 := rt.gatewayConfig(gatewayID); cfg2 == nil || !cfg2.configured(def) ||
+			!gatewayCallbackAllowed(cfg2, order) {
+			fail()
+			return
+		}
 		if !verified {
-			order.CallbackAttempts++
-			if order.CallbackWindowAt == 0 {
-				order.CallbackWindowAt = rt.now
-			}
-			rt.saveState()
+			// Attempt already reserved in phase 1; do not count twice.
 			fail()
 			return
 		}

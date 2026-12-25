@@ -143,9 +143,9 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
 
 <nav class="tabs" id="tabs" role="tablist">
   <button role="tab" id="tabbtn-buy" aria-controls="tab-buy" aria-selected="true" data-tab="buy" class="on">🛒 خرید</button>
-  <button role="tab" id="tabbtn-wallet" aria-controls="tab-wallet" aria-selected="false" data-tab="wallet">👛 کیف پول</button>
-  <button role="tab" id="tabbtn-subs" aria-controls="tab-subs" aria-selected="false" data-tab="subs">📦 اشتراک‌ها</button>
-  <button role="tab" id="tabbtn-tickets" aria-controls="tab-tickets" aria-selected="false" data-tab="tickets">🎫 تیکت</button>
+  <button role="tab" id="tabbtn-wallet" aria-controls="tab-wallet" aria-selected="false" tabindex="-1" data-tab="wallet">👛 کیف پول</button>
+  <button role="tab" id="tabbtn-subs" aria-controls="tab-subs" aria-selected="false" tabindex="-1" data-tab="subs">📦 اشتراک‌ها</button>
+  <button role="tab" id="tabbtn-tickets" aria-controls="tab-tickets" aria-selected="false" tabindex="-1" data-tab="tickets">🎫 تیکت</button>
 </nav>
 
 <script>
@@ -172,8 +172,11 @@ const parseAmountFa = v => {
 };
 
 // Buyer language comes from the server state (S.lang); English
-// buyers get English + LTR, not a Persian page.
-let LANG = "fa";
+// buyers get English + LTR, not a Persian page. Before the state
+// loads (and for the open-in-bot / login-failed messages, which
+// have no state) Telegram's own language_code seeds it.
+let LANG = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user &&
+  /^en/i.test(tg.initDataUnsafe.user.language_code || "")) ? "en" : "fa";
 const STR = {
 fa:{shop:"فروشگاه",balance:"موجودی کیف پول: ",guideTitle:"ترتیب خرید",servers:"سرورها:",online:"آنلاین",offline:"آفلاین",
 cancelRenew:"لغو تمدید",renewing:"در حال تمدید اشتراک «{name}» — پلن و روش پرداخت را انتخاب کنید؛ این خرید جدید نیست.",
@@ -189,7 +192,27 @@ walletPay:"👛 پرداخت با کیف پول",cardPay:"💳 کارت‌به�
 acceptRules:"✅ قوانین را می‌پذیرم",panelSale:"🖥 پنل فروش DNS",cardNumber:"شماره کارت:",submitReceipt:"ثبت سفارش با رسید",
 panelTrial:"🧪 تست پنل (۱ روز)",checkCoupon:"بررسی کد",walletBalance:"موجودی کیف پول",topupTitle:"➕ شارژ کیف پول",
 submitTopup:"ثبت شارژ با رسید",giftTitle:"🎁 کد هدیه",redeemGift:"اعمال کد هدیه",referral:"👥 زیرمجموعه‌گیری",
-copyReferral:"📋 کپی لینک دعوت",txns:"تراکنش‌ها",orders:"سفارش‌ها",newTicket:"🎫 تیکت جدید",sendTicket:"ارسال تیکت",buy:"🛒 خرید",wallet:"👛 کیف پول",subs:"📦 اشتراک‌ها",tickets:"🎫 تیکت"},
+copyReferral:"📋 کپی لینک دعوت",txns:"تراکنش‌ها",orders:"سفارش‌ها",newTicket:"🎫 تیکت جدید",sendTicket:"ارسال تیکت",buy:"🛒 خرید",wallet:"👛 کیف پول",subs:"📦 اشتراک‌ها",tickets:"🎫 تیکت",
+panelUser:"نام کاربری پنل: {name} · موجودی پنل: {balance} · حداقل شارژ: {min}",
+panelCost:"هزینه: ثابت {fixed}/ساعت + هر کاربر فعال {user}/ساعت · حداقل موجودی شروع: {min}",
+trustChannel:"✅ کانال اعتماد",
+referralPercent:"پورسانت هر خرید زیرمجموعه: {percent}٪ · ",referralInvited:"زیرمجموعه: {n}",referralEarned:"پورسانت گرفته‌شده: {amount}",
+noTxns:"تراکنشی نیست.",noOrders:"سفارشی نیست.",
+walletShare:"سهم کیف پول {amount}",remaining:"باقی‌مانده {amount}",
+ticket:"تیکت",support:"پشتیبانی",you:"شما",reply:"پاسخ",send:"ارسال",replySent:"پاسخ ارسال شد.",error:"خطا",
+totalAmount:"مبلغ کل {amount}",cardRemainingOnly:"فقط باقی‌مانده را کارت‌به‌کارت کنید: {amount}",payableAmount:"مبلغ قابل پرداخت: {amount}",
+enterPanelAmount:"مبلغ شارژ پنل را وارد کنید.",panelAmountUnknown:"مبلغ پنل مشخص نیست.",
+payFailed:"پرداخت انجام نشد.",payLink:"\n🌐 پرداخت",redirecting:"در حال انتقال به صفحهٔ پرداخت…",
+doneDefault:"✅ انجام شد. جزئیات در ربات ارسال شد.",walletDeducted:"سهم کیف پول {amount} کم شد",
+rulesAccepted:"قوانین پذیرفته شد.",rulesAcceptFailed:"پذیرش قوانین ثبت نشد؛ دوباره تلاش کنید.",
+discountLine:"تخفیف: {discount} · قابل پرداخت: {due}",couponValid:"کد تخفیف معتبر است.",couponInvalid:"کد معتبر نیست.",
+panelTrialFailed:"تست پنل ممکن نشد.",panelTrialDone:"✅ تست پنل فعال شد. جزئیات در ربات ارسال شد.",
+giftAdded:"🎁 {amount} به کیف پول اضافه شد.",noReferralLink:"لینک دعوتی وجود ندارد.",referralCopied:"لینک دعوت کپی شد.",
+enterTicket:"متن تیکت را بنویسید.",ticketCreated:"🎫 تیکت #{id} ثبت شد.",
+openInBot:"این صفحه را از داخل ربات تلگرام باز کنید.",loginFailed:"ورود ممکن نشد؛ صفحه را از داخل ربات باز کنید.",
+copyManual:"کپی خودکار ممکن نشد؛ متن را دستی انتخاب و کپی کنید.",
+busyWait:"در حال انجام درخواست قبلی…",badResponse:"پاسخ سرور خوانا نبود؛ دوباره تلاش کنید.",
+connFailed:"اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید."},
 en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"How to buy",servers:"Servers:",online:"Online",offline:"Offline",
 cancelRenew:"Cancel renewal",renewing:"Renewing subscription “{name}” — pick a plan and payment method; this is not a new purchase.",
 renewConfirm:"Renew subscription “{name}”?",renewOff:"DNS subscription sales and renewal are currently unavailable; please contact support to renew.",selectPlan:"Select a plan first.",noPay:"No payment method is available; please contact support to buy.",
@@ -204,11 +227,31 @@ walletPay:"👛 Pay with wallet",cardPay:"💳 Card to card",split:"👛 Split p
 acceptRules:"✅ I accept the rules",panelSale:"🖥 DNS panel sale",cardNumber:"Card number:",submitReceipt:"Submit order with receipt",
 panelTrial:"🧪 Panel trial (1 day)",checkCoupon:"Check code",walletBalance:"Wallet balance",topupTitle:"➕ Top up wallet",
 submitTopup:"Submit top-up with receipt",giftTitle:"🎁 Gift code",redeemGift:"Redeem gift code",referral:"👥 Referrals",
-copyReferral:"📋 Copy invite link",txns:"Transactions",orders:"Orders",newTicket:"🎫 New ticket",sendTicket:"Send ticket",buy:"🛒 Buy",wallet:"👛 Wallet",subs:"📦 Subscriptions",tickets:"🎫 Tickets"}};
+copyReferral:"📋 Copy invite link",txns:"Transactions",orders:"Orders",newTicket:"🎫 New ticket",sendTicket:"Send ticket",buy:"🛒 Buy",wallet:"👛 Wallet",subs:"📦 Subscriptions",tickets:"🎫 Tickets",
+panelUser:"Panel username: {name} · Panel balance: {balance} · Minimum charge: {min}",
+panelCost:"Cost: fixed {fixed}/hour + {user}/hour per active user · Minimum starting balance: {min}",
+trustChannel:"✅ Trust channel",
+referralPercent:"Referral commission per purchase: {percent}% · ",referralInvited:"Invited: {n}",referralEarned:"Commission earned: {amount}",
+noTxns:"No transactions.",noOrders:"No orders.",
+walletShare:"Wallet share {amount}",remaining:"Remaining {amount}",
+ticket:"Ticket",support:"Support",you:"You",reply:"Reply",send:"Send",replySent:"Reply sent.",error:"Error",
+totalAmount:"Total {amount}",cardRemainingOnly:"Card-to-card only the remainder: {amount}",payableAmount:"Amount payable: {amount}",
+enterPanelAmount:"Enter the panel top-up amount.",panelAmountUnknown:"Panel amount is not set.",
+payFailed:"Payment did not go through.",payLink:"\n🌐 Pay",redirecting:"Redirecting to the payment page…",
+doneDefault:"✅ Done. Details were sent in the bot.",walletDeducted:"Wallet share {amount} deducted",
+rulesAccepted:"Rules accepted.",rulesAcceptFailed:"Accepting the rules was not recorded; please try again.",
+discountLine:"Discount: {discount} · Payable: {due}",couponValid:"Discount code is valid.",couponInvalid:"Code is not valid.",
+panelTrialFailed:"Panel trial is not possible.",panelTrialDone:"✅ Panel trial activated. Details were sent in the bot.",
+giftAdded:"🎁 {amount} added to your wallet.",noReferralLink:"There is no invite link.",referralCopied:"Invite link copied.",
+enterTicket:"Write the ticket text.",ticketCreated:"🎫 Ticket #{id} created.",
+openInBot:"Open this page from inside the Telegram bot.",loginFailed:"Login failed; open the page from inside the bot.",
+copyManual:"Automatic copy failed; select and copy the text manually.",
+busyWait:"Previous request still in progress…",badResponse:"Server response was unreadable; please try again.",
+connFailed:"Connection failed; check your internet and try again."}};
 function t(k, vars){ let v=(STR[LANG]&&STR[LANG][k])||STR.fa[k]||k;
   if(vars) Object.keys(vars).forEach(x=>{ v=String(v).replace("{"+x+"}", vars[x]); }); return v; }
 function applyLang(){
-  LANG = (S && S.lang === "en") ? "en" : "fa";
+  if (S) LANG = S.lang === "en" ? "en" : "fa";
   document.documentElement.lang = LANG;
   document.documentElement.dir = LANG === "en" ? "ltr" : "rtl";
   document.querySelectorAll("[data-i18n]").forEach(el=>{ el.textContent = t(el.dataset.i18n); });
@@ -222,9 +265,17 @@ function applyLang(){
 
 function msg(t, ok){ const m=$("msg"); m.textContent=t||""; m.style.color=ok?"var(--ok)":"var(--bad)";
   if (t && !(document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName))) m.scrollIntoView({behavior:"smooth", block:"center"}); }
-const orderStatusFa = {pending:"در انتظار بررسی", approved:"تأیید شده", rejected:"رد شده",
-  cancelled:"لغو شده", canceled:"لغو شده", paid:"پرداخت شده", expired:"منقضی شده"};
-const ticketStatusFa = {open:"باز", answered:"پاسخ داده شده", closed:"بسته شده", pending:"در انتظار"};
+const orderStatus = {fa:{pending:"در انتظار بررسی", approved:"تأیید شده", rejected:"رد شده",
+  cancelled:"لغو شده", canceled:"لغو شده", paid:"پرداخت شده", expired:"منقضی شده"},
+  en:{pending:"Pending review", approved:"Approved", rejected:"Rejected",
+  cancelled:"Cancelled", canceled:"Cancelled", paid:"Paid", expired:"Expired"}};
+const ticketStatus = {fa:{open:"باز", answered:"پاسخ داده شده", closed:"بسته شده", pending:"در انتظار"},
+  en:{open:"Open", answered:"Answered", closed:"Closed", pending:"Pending"}};
+const statusLabel = (map, st) => (map[LANG] && map[LANG][st]) || map.fa[st] || st;
+// Server message in the buyer's language: message is already
+// localized by the backend; message_fa/message_en pairs (session
+// expiry) pick by LANG instead of always showing Persian.
+const serverMsg = r => (r && (r.message || (LANG==="en" ? r.message_en : r.message_fa))) || "";
 async function copyText(text, okMsg){
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -252,7 +303,7 @@ async function copyText(text, okMsg){
       }
     }
     if (done) msg(okMsg, true);
-    else msg("کپی خودکار ممکن نشد؛ متن را دستی انتخاب و کپی کنید.");
+    else msg(t("copyManual"));
   }
 }
 
@@ -283,7 +334,7 @@ function newIdemKey(){
   return "k" + Date.now() + Math.random().toString(16).slice(2);
 }
 async function api(action, extra){
-  if (apiBusy) return {ok:false, message:"در حال انجام درخواست قبلی…"};
+  if (apiBusy) return {ok:false, message:t("busyWait")};
   apiBusy = true;
   const focusSel = focusIdentity(document.activeElement);
   const btns = [...document.querySelectorAll("button")];
@@ -308,12 +359,12 @@ async function api(action, extra){
     });
     let data;
     try { data = await r.json(); }
-    catch(e){ return {ok:false, message:"پاسخ سرور خوانا نبود؛ دوباره تلاش کنید."}; }
+    catch(e){ return {ok:false, message:t("badResponse")}; }
     if (data.session_token) sessionToken = data.session_token;
     if (data.ok && intentKey) delete pendingKeys[intentKey];
     return data;
   } catch(e) {
-    return {ok:false, message:"اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید."};
+    return {ok:false, message:t("connFailed")};
   } finally {
     apiBusy = false;
     wasDisabled.forEach((d,b)=>{ b.disabled = d; });
@@ -391,13 +442,11 @@ function renderPanel(){
   $("panelCard").classList.toggle("hide", !P.enabled);
   if (!P.enabled) return;
   if (P.has_panel){
-    $("panelInfo").textContent = "نام کاربری پنل: "+(P.username||"")+
-      " · موجودی پنل: "+fmt(P.balance)+" · حداقل شارژ: "+fmt(P.min_charge);
+    $("panelInfo").textContent = t("panelUser",{name:P.username||"",balance:fmt(P.balance),min:fmt(P.min_charge)});
     $("panelAmount").classList.remove("hide");
     $("panelTrial").classList.add("hide");
   } else {
-    $("panelInfo").textContent = "هزینه: ثابت "+fmt(P.fixed_hourly)+"/ساعت + هر کاربر فعال "+
-      fmt(P.user_hourly)+"/ساعت · حداقل موجودی شروع: "+fmt(P.min_balance);
+    $("panelInfo").textContent = t("panelCost",{fixed:fmt(P.fixed_hourly),user:fmt(P.user_hourly),min:fmt(P.min_balance)});
     $("panelAmount").classList.add("hide");
     $("panelTrial").classList.remove("hide");
   }
@@ -419,7 +468,7 @@ function render(){
   if (S.logo) { const lg = $("logo"); lg.src = S.logo; lg.style.display = "block"; }
   if (S.trust && S.trust.enabled && S.trust.link && /^https:\/\//.test(S.trust.link)) {
     $("trustBox").classList.remove("hide");
-    $("trustBtn").textContent = S.trust.title || "✅ کانال اعتماد";
+    $("trustBtn").textContent = S.trust.title || t("trustChannel");
     $("trustBtn").onclick = () => { if (tg && tg.openLink) tg.openLink(S.trust.link); else location.href = S.trust.link; };
   } else {
     $("trustBox").classList.add("hide");
@@ -482,11 +531,11 @@ function render(){
   $("topupHint").textContent = t("topupRange",{min:fmt(S.topup_min),max:fmt(S.topup_max)});
   validateTopup();
   const ref = S.referral||{};
-  $("referralInfo").textContent = (ref.percent? "پورسانت هر خرید زیرمجموعه: "+ref.percent+"٪ · ":"") +
-    "زیرمجموعه: "+(ref.invited||0)+" · پورسانت گرفته‌شده: "+fmt(ref.earned);
+  $("referralInfo").textContent = (ref.percent? t("referralPercent",{percent:ref.percent}):"") +
+    t("referralInvited",{n:ref.invited||0})+" · "+t("referralEarned",{amount:fmt(ref.earned)});
   $("referralLink").textContent = ref.link||"";
   $("txns").innerHTML = (S.txns||[]).map(tx=>
-    "<div>"+esc(tx.label)+": "+(tx.delta>=0?"+":"−")+fmt(Math.abs(tx.delta))+"</div>").join("") || "تراکنشی نیست.";
+    "<div>"+esc(tx.label)+": "+(tx.delta>=0?"+":"−")+fmt(Math.abs(tx.delta))+"</div>").join("") || esc(t("noTxns"));
   $("subs").innerHTML = (S.subs||[]).map(sb=>{
     const exp = sb.expires_at ? new Date(sb.expires_at*1000).toLocaleDateString(LANG==="en"?"en-US":"fa-IR",{timeZone:"Asia/Tehran"}) : t("lifetime");
     // Effective status from the backend (active/expired/
@@ -519,20 +568,20 @@ function render(){
     if (target && !target.disabled && !target.closest(".hide")) target.focus({preventScroll:true});
   });
   $("orders").innerHTML = (S.orders||[]).map(o=>
-    "<div>"+esc(o.code)+" · "+fmt(o.price)+" · "+esc(orderStatusFa[o.status]||o.status)+
+    "<div>"+esc(o.code)+" · "+fmt(o.price)+" · "+esc(statusLabel(orderStatus,o.status))+
     (o.wallet_used && o.wallet_used < o.price ?
-      " · سهم کیف پول "+fmt(o.wallet_used)+" · باقی‌مانده "+fmt(o.external_due) : "")+
-    "</div>").join("") || "سفارشی نیست.";
+      " · "+esc(t("walletShare",{amount:fmt(o.wallet_used)}))+" · "+esc(t("remaining",{amount:fmt(o.external_due)})) : "")+
+    "</div>").join("") || esc(t("noOrders"));
   $("tickets").innerHTML = (S.tickets||[]).map(tk=>
-    '<div class="card"><b>تیکت #'+esc(t.id)+"</b> <span class='muted'>"+esc(ticketStatusFa[t.status]||t.status)+"</span>"+
-    t.messages.map(m=>"<div><b>"+(m.from==="admin"?"پشتیبانی":"شما")+":</b> "+esc(m.text)+"</div>").join("")+
-    (t.status!=="closed" ? '<div class="row"><input id="reply-'+esc(t.id)+'" placeholder="پاسخ"><button data-reply="'+esc(t.id)+'">ارسال</button></div>' : "")+
+    '<div class="card"><b>'+esc(t("ticket"))+" #"+esc(tk.id)+"</b> <span class='muted'>"+esc(statusLabel(ticketStatus,tk.status))+"</span>"+
+    (tk.messages||[]).map(m=>"<div><b>"+esc(m.from==="admin"?t("support"):t("you"))+":</b> "+esc(m.text)+"</div>").join("")+
+    (tk.status!=="closed" ? '<div class="row"><input id="reply-'+esc(tk.id)+'" placeholder="'+esc(t("reply"))+'"><button data-reply="'+esc(tk.id)+'">'+esc(t("send"))+'</button></div>' : "")+
     "</div>").join("");
   document.querySelectorAll("[data-reply]").forEach(el=>el.onclick=async()=>{
     const id = el.dataset.reply, text = $("reply-"+id).value.trim();
     if (!text) return;
     const r = await api("ticket_reply", {ticket_id:+id, text:text});
-    if (r.ok){ clearDrafts["reply-"+id]=true; S=r.state; render(); msg("پاسخ ارسال شد.", true);} else msg(r.message||"خطا");
+    if (r.ok){ clearDrafts["reply-"+id]=true; S=r.state; render(); msg(t("replySent"), true);} else msg(serverMsg(r)||t("error"));
   });
   Object.keys(drafts).forEach(id=>{
     const el=$(id);
@@ -551,17 +600,17 @@ function bindPay(){
         cardMethod = method;
         const due = selectedDue();
         $("cardAmount").textContent = method==="wallet_card" && due !== null ?
-          "مبلغ کل "+fmt(due)+" · سهم کیف پول "+fmt(S.balance)+
-          " · فقط باقی‌مانده را کارت‌به‌کارت کنید: "+fmt(due - S.balance) :
-          (due !== null ? "مبلغ قابل پرداخت: "+fmt(due) : "");
+          t("totalAmount",{amount:fmt(due)})+" · "+t("walletShare",{amount:fmt(S.balance)})+
+          " · "+t("cardRemainingOnly",{amount:fmt(due - S.balance)}) :
+          (due !== null ? t("payableAmount",{amount:fmt(due)}) : "");
       }
       if (scope==="panel"){
         cardMethod = method;
         const due = panelDue();
         $("panelCardAmount").textContent = method==="wallet_card" && due !== null ?
-          "مبلغ کل "+fmt(due)+" · سهم کیف پول "+fmt(S.balance)+
-          " · فقط باقی‌مانده را کارت‌به‌کارت کنید: "+fmt(due - S.balance) :
-          (due !== null ? "مبلغ قابل پرداخت: "+fmt(due) : "");
+          t("totalAmount",{amount:fmt(due)})+" · "+t("walletShare",{amount:fmt(S.balance)})+
+          " · "+t("cardRemainingOnly",{amount:fmt(due - S.balance)}) :
+          (due !== null ? t("payableAmount",{amount:fmt(due)}) : "");
         $("panelCardBox").classList.remove("hide");
         return;
       }
@@ -603,7 +652,7 @@ async function doPay(scope, method, gw, receipt){
   } else if (scope==="panel"){
     const P = S.panel||{};
     const amount = panelDue();
-    if (!amount){ msg(P.has_panel ? "مبلغ شارژ پنل را وارد کنید." : "مبلغ پنل مشخص نیست."); return; }
+    if (!amount){ msg(P.has_panel ? t("enterPanelAmount") : t("panelAmountUnknown")); return; }
     r = await api(P.has_panel ? "panel_charge" : "panel_buy", {
       amount:amount, pay_method:method, online_id:gw, receipt:receipt,
       expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});
@@ -614,7 +663,7 @@ async function doPay(scope, method, gw, receipt){
   }
   if (!r.ok){
     if (r.state){ S = r.state; currentDue = null; render(); }
-    msg(r.message||"پرداخت انجام نشد.");
+    msg(serverMsg(r)||t("payFailed"));
     return;
   }
   if (r.note){
@@ -629,7 +678,7 @@ async function doPay(scope, method, gw, receipt){
     if (r.pay_url){
       const a = document.createElement("a");
       a.href = r.pay_url;
-      a.textContent = "\n🌐 پرداخت";
+      a.textContent = t("payLink");
       a.style.color = "var(--accent)";
       a.onclick = e => { if (tg && tg.openLink){ e.preventDefault(); tg.openLink(r.pay_url); } };
       m.appendChild(a);
@@ -637,16 +686,16 @@ async function doPay(scope, method, gw, receipt){
     return;
   }
   if (r.pay_url && /^https:\/\//.test(r.pay_url)){
-    msg("در حال انتقال به صفحهٔ پرداخت…", true);
+    msg(t("redirecting"), true);
     if (tg && tg.openLink) tg.openLink(r.pay_url); else location.href = r.pay_url;
     return;
   }
   if (r.state) S = r.state;
   renewClient = ""; renewName = "";
   render();
-  let done = r.message || "✅ انجام شد. جزئیات در ربات ارسال شد.";
+  let done = serverMsg(r) || t("doneDefault");
   if (r.wallet_used && r.wallet_used < r.price)
-    done += "\nسهم کیف پول "+fmt(r.wallet_used)+" کم شد · باقی‌مانده "+fmt(r.external_due);
+    done += "\n"+t("walletDeducted",{amount:fmt(r.wallet_used)})+" · "+t("remaining",{amount:fmt(r.external_due)});
   msg(done, true);
 }
 
@@ -655,6 +704,9 @@ function switchTab(name){
   document.querySelectorAll("#tabs button").forEach(b=>{
     b.classList.toggle("on", b.dataset.tab===name);
     b.setAttribute("aria-selected", b.dataset.tab===name ? "true" : "false");
+    // Roving tabindex (ARIA tabs pattern): only the selected tab
+    // is in the tab order; arrows move between the rest.
+    b.tabIndex = b.dataset.tab===name ? 0 : -1;
   });
 }
 $("renewCancel").onclick = ()=>{ renewClient=""; renewName=""; render();
@@ -665,26 +717,47 @@ $("renewCancel").onclick = ()=>{ renewClient=""; renewName=""; render();
 document.querySelectorAll("[data-copy-card]").forEach(b=>b.onclick=()=>{
   if (S && S.card_number) copyText(S.card_number, t("cardCopied"));
 });
-document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+document.querySelectorAll("#tabs button").forEach(b=>{
+  b.onclick=()=>switchTab(b.dataset.tab);
+  // Arrow keys move between tabs (round 9): direction follows the
+  // page direction, hidden tabs (buy/wallet switched off) are
+  // skipped, Home/End jump to the ends, activation is automatic.
+  b.onkeydown=e=>{
+    if (!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
+    const tabs=[...document.querySelectorAll("#tabs button")].filter(x=>!x.classList.contains("hide"));
+    const i=tabs.indexOf(b);
+    if (i<0) return;
+    e.preventDefault();
+    const rtl=document.documentElement.dir==="rtl";
+    let next;
+    if (e.key==="Home") next=tabs[0];
+    else if (e.key==="End") next=tabs[tabs.length-1];
+    else {
+      const d=(e.key==="ArrowRight") !== rtl ? 1 : -1;
+      next=tabs[(i+d+tabs.length)%tabs.length];
+    }
+    if (next){ switchTab(next.dataset.tab); next.focus({preventScroll:true}); }
+  };
+});
 
 $("acceptRules").onclick = async()=>{
   const r = await api("accept_rules");
-  if (r.ok){ S=r.state; render(); msg("قوانین پذیرفته شد.", true);
+  if (r.ok){ S=r.state; render(); msg(t("rulesAccepted"), true);
     const target = $("tabbtn-buy");
     if (target && !target.classList.contains("hide")) target.focus({preventScroll:true});
   }
-  else msg(r.message || r.message_fa || "پذیرش قوانین ثبت نشد؛ دوباره تلاش کنید.");
+  else msg(serverMsg(r) || t("rulesAcceptFailed"));
 };
 $("couponCheck").onclick = async()=>{
-  if (!selectedPlan){ msg("اول یک پلن انتخاب کنید."); return; }
+  if (!selectedPlan){ msg(t("selectPlan")); return; }
   const r = await api("coupon_check", {plan_id:selectedPlan, coupon_code:$("coupon").value.trim()});
   if (r.ok){
     currentDue = r.due;
-    $("dueLine").textContent="تخفیف: "+fmt(r.discount)+" · قابل پرداخت: "+fmt(r.due);
+    $("dueLine").textContent=t("discountLine",{discount:fmt(r.discount),due:fmt(r.due)});
     $("payButtons").innerHTML = payButtonsHTML("buy"); bindPay();
-    msg("کد تخفیف معتبر است.", true);
+    msg(t("couponValid"), true);
   }
-  else msg(r.message||"کد معتبر نیست.");
+  else msg(serverMsg(r)||t("couponInvalid"));
 };
 $("coupon").addEventListener("input", ()=>{
   currentDue = null; $("dueLine").textContent = "";
@@ -699,35 +772,36 @@ $("panelAmount").addEventListener("input", ()=>{
 $("topupAmount").addEventListener("input", ()=>{ $("topupCardBox").classList.add("hide"); validateTopup(); });
 $("panelTrial").onclick = async()=>{
   const r = await api("panel_trial", {});
-  if (!r.ok){ msg(r.message||"تست پنل ممکن نشد."); return; }
+  if (!r.ok){ msg(serverMsg(r)||t("panelTrialFailed")); return; }
   if (r.state) S = r.state;
   render();
-  msg(r.message || "✅ تست پنل فعال شد. جزئیات در ربات ارسال شد.", true);
+  msg(serverMsg(r) || t("panelTrialDone"), true);
 };
 $("topupCardPay").onclick = ()=>doPay("topup","card","",$("topupReceipt").value.trim());
 $("giftRedeem").onclick = async()=>{
   const r = await api("gift", {coupon_code:$("giftCode").value.trim()});
-  if (r.ok){ S=r.state; render(); msg("🎁 "+fmt(r.amount)+" به کیف پول اضافه شد.", true); }
-  else msg(r.message||"کد معتبر نیست.");
+  if (r.ok){ S=r.state; render(); msg(t("giftAdded",{amount:fmt(r.amount)}), true); }
+  else msg(serverMsg(r)||t("couponInvalid"));
 };
 $("copyReferral").onclick = ()=>{
   const link = (S.referral||{}).link||"";
-  if (!link){ msg("لینک دعوتی وجود ندارد."); return; }
-  copyText(link, "لینک دعوت کپی شد.");
+  if (!link){ msg(t("noReferralLink")); return; }
+  copyText(link, t("referralCopied"));
 };
 $("ticketCreate").onclick = async()=>{
   const text = $("ticketText").value.trim();
-  if (!text){ msg("متن تیکت را بنویسید."); return; }
+  if (!text){ msg(t("enterTicket")); return; }
   const r = await api("ticket_create", {text:text});
-  if (r.ok){ clearDrafts={ticketText:true}; S=r.state; render(); msg("🎫 تیکت #"+r.ticket_id+" ثبت شد.", true); }
-  else msg(r.message||"خطا");
+  if (r.ok){ clearDrafts={ticketText:true}; S=r.state; render(); msg(t("ticketCreated",{id:r.ticket_id}), true); }
+  else msg(serverMsg(r)||t("error"));
 };
 
 (async()=>{
-  if (!initData){ msg("این صفحه را از داخل ربات تلگرام باز کنید."); return; }
+  applyLang();
+  if (!initData){ msg(t("openInBot")); return; }
   const r = await api("me");
   if (r.ok){ S=r.state; render(); }
-  else msg(r.message_fa || "ورود ممکن نشد؛ صفحه را از داخل ربات باز کنید.");
+  else msg(serverMsg(r) || t("loginFailed"));
 })();
 </script>
 </body>

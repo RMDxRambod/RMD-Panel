@@ -147,6 +147,42 @@ def stage_archive(archive, stage):
                 fail('Archive exceeds the 2 GiB restore limit.')
         if not {'data.db', 'master.key'}.issubset(seen):
             fail('Backup must contain both data.db and master.key; never restore them separately.')
+        # Round 9: cert symlinks materialize as full copies, so
+        # the cap must cover the materialized size, not just
+        # member.size (a link is ~0 bytes): thousands of links
+        # to one large cert used to bypass the 2 GiB limit and
+        # fill the staging disk. Resolve every link chain
+        # against the entry table BEFORE extracting anything.
+        regular_sizes = {name: member.size for member, name in entries
+                         if member.isfile()}
+        link_targets = {name: member.linkname for member, name in entries
+                        if member.issym()}
+        materialized = total
+        for name in link_targets:
+            current = name
+            for _ in range(8):
+                parent = current.rsplit('/', 1)[0] if '/' in current else ''
+                link = link_targets.get(current)
+                if link is None:
+                    break
+                parts = []
+                for part in ((parent + '/' + link) if parent else link).split('/'):
+                    if part in ('', '.'):
+                        continue
+                    if part == '..':
+                        if parts:
+                            parts.pop()
+                        continue
+                    parts.append(part)
+                current = '/'.join(parts)
+                if current in regular_sizes:
+                    break
+            if current not in regular_sizes:
+                fail('Certificate link target is missing from the archive.')
+            materialized += regular_sizes[current]
+            if materialized > MAX_BYTES:
+                fail('Archive exceeds the 2 GiB restore limit '
+                     'once certificate links are materialized.')
         # Copy bytes, not archive metadata: owners, links and modes are not trusted.
         links = []
         for member, name in entries:
@@ -159,7 +195,15 @@ def stage_archive(archive, stage):
             else:
                 output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with source.extractfile(member) as src, output.open('xb') as dst:
-                    shutil.copyfileobj(src, dst)
+                    remaining = member.size
+                    while remaining > 0:
+                        chunk = src.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        remaining -= len(chunk)
+                    if src.read(1):
+                        fail('Archive file is larger than declared.')
                     dst.flush()
                     os.fsync(dst.fileno())
                 if output.stat().st_size != member.size:
@@ -390,8 +434,18 @@ def run():
                             if (target / name).exists())
         incoming_bytes = tree_bytes(staged)
         margin = 16 * 1024 * 1024
-        for dest, needed in ((target.parent, incoming_bytes + margin),
-                             (backup_dest, current_bytes + margin)):
+        # Round 9: when both destinations share one filesystem
+        # (the usual /opt + /root case, and always in data-only
+        # mode) the needs SUM; checking each against the same
+        # free space separately passed with half the room.
+        needs = {}
+        for dest, needed in ((target.parent, incoming_bytes),
+                             (backup_dest, current_bytes)):
+            dev = os.stat(dest).st_dev
+            entry = needs.setdefault(dev, [dest, 0])
+            entry[1] += needed
+        for dest, needed in needs.values():
+            needed += margin
             free = shutil.disk_usage(dest).free
             if free < needed:
                 fail('Not enough free disk space on ' + str(dest)

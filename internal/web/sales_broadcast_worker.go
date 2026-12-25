@@ -117,8 +117,12 @@ func (ws *WebServer) broadcastWorkerLoop() {
 }
 
 // discoverBroadcastScopes registers reseller scopes whose stored
-// queue is non-empty. Runs every ~5 minutes from the worker; the
-// state loads happen under salesBotMu like every bot-state read.
+// queue is non-empty. Runs every ~5 minutes from the worker.
+// Round 9: it used to load (decrypt + unmarshal) every reseller's
+// whole state blob under salesBotMu, stalling every bot update
+// behind the sweep. The probe below reads only the queue field
+// and runs without the lock — a stale read merely registers a
+// scope whose drain then finds an empty queue.
 func (ws *WebServer) discoverBroadcastScopes() {
 	if ws.db == nil {
 		return
@@ -127,15 +131,18 @@ func (ws *WebServer) discoverBroadcastScopes() {
 	if err != nil {
 		return
 	}
-	ws.salesBotMu.Lock()
 	var found []string
 	for i := range resellers {
-		st := ws.loadSalesBotStateForScope(resellers[i].ID)
-		if st != nil && st.loadErr == nil && len(st.BroadcastQueue) > 0 {
+		var probe struct {
+			BroadcastQueue []salesBroadcastRetry `json:"broadcast_queue,omitempty"`
+		}
+		if err := ws.db.GetSetting(salesBotStateKey(resellers[i].ID), &probe); err != nil {
+			continue
+		}
+		if len(probe.BroadcastQueue) > 0 {
 			found = append(found, resellers[i].ID)
 		}
 	}
-	ws.salesBotMu.Unlock()
 	for _, scope := range found {
 		ws.registerBroadcastScope(scope)
 	}
@@ -144,16 +151,36 @@ func (ws *WebServer) discoverBroadcastScopes() {
 // drainOneBroadcastBatch claims and sends one batch from any
 // registered scope; returns true when a batch was claimed (the
 // loop immediately looks for more).
+// rotateScopes returns scopes starting at cursor (wrapping), so
+// consecutive drains start at different scopes (round 9).
+func rotateScopes(scopes []string, cursor int) []string {
+	if len(scopes) == 0 {
+		return scopes
+	}
+	start := ((cursor % len(scopes)) + len(scopes)) % len(scopes)
+	out := make([]string, 0, len(scopes))
+	out = append(out, scopes[start:]...)
+	out = append(out, scopes[:start]...)
+	return out
+}
+
 func (ws *WebServer) drainOneBroadcastBatch() bool {
 	ws.broadcastMu.Lock()
 	scopes := make([]string, 0, len(ws.broadcastScopes))
 	for scope := range ws.broadcastScopes {
 		scopes = append(scopes, scope)
 	}
+	cursor := ws.broadcastCursor
 	ws.broadcastMu.Unlock()
 	sort.Strings(scopes)
-	for _, scope := range scopes {
+	for i, scope := range rotateScopes(scopes, cursor) {
 		if ws.drainBroadcastScopeBatch(scope) {
+			// Next drain starts after the scope that just
+			// drained: no scope can starve the others by
+			// always sorting first.
+			ws.broadcastMu.Lock()
+			ws.broadcastCursor = (cursor + i + 1) % len(scopes)
+			ws.broadcastMu.Unlock()
 			return true
 		}
 	}
@@ -328,16 +355,21 @@ func (rt *salesBotRuntime) showServerStatus(chatID int64, lang string) {
 	lines := rt.ws.serverStatusLines(rt.ws.salesScope)
 	var b strings.Builder
 	b.WriteString(shopText(lang, "🖥 <b>وضعیت سرورها</b>", "🖥 <b>Server status</b>"))
-	if len(lines) == 0 {
-		b.WriteString("\n\n" + shopText(lang, "سروری ثبت نشده است.", "No servers yet."))
-	}
+	// Buyer-facing status is aggregate only (round 9): individual
+	// node names/topology are operations data, never shown to
+	// buyers. One line: servers online when at least one is.
+	online := false
 	for _, line := range lines {
-		state := shopText(lang, "🔴 آفلاین", "🔴 Offline")
 		if line.Online {
-			state = shopText(lang, "🟢 آنلاین", "🟢 Online")
+			online = true
+			break
 		}
-		b.WriteString(fmt.Sprintf("\n\n<b>%s</b>\n%s", sbEsc(line.Name), state))
 	}
+	state := shopText(lang, "🔴 سرورها: آفلاین", "🔴 Servers: Offline")
+	if online {
+		state = shopText(lang, "🟢 سرورها: آنلاین", "🟢 Servers: Online")
+	}
+	b.WriteString("\n\n" + state)
 	rt.presentHTML(chatID, b.String(), inlineKeyboard(sbMainRow(lang)))
 }
 

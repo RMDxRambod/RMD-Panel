@@ -544,27 +544,82 @@ var couponCodeOK = func(code string) bool {
 	return true
 }
 
+// Code-guessing rate limit (round 9): at most 10 failed coupon or
+// gift attempts per user per kind per hour, mirroring the host
+// panel. The guard lives here, in the shared validation both the
+// bot UI and the mini app call, so neither surface can be used to
+// brute-force codes around the other. Failures are persisted in
+// the state blob (CodeAttempts) because a runtime is rebuilt per
+// update; successes never refund the budget, so interleaving a
+// known-good code cannot reset it.
+const (
+	codeAttemptLimit  = 10
+	codeAttemptWindow = 3600
+	// miniAppIdemCap bounds stored mini-app idempotency records
+	// (enforced in pruneSalesBotState on every save).
+	miniAppIdemCap = 5000
+)
+
+func (rt *salesBotRuntime) codeAttemptsBlocked(kind string, userID int64) bool {
+	attempts := rt.state.CodeAttempts[kind+":"+strconv.FormatInt(userID, 10)]
+	fresh := 0
+	for _, at := range attempts {
+		if at > rt.now-codeAttemptWindow {
+			fresh++
+		}
+	}
+	return fresh >= codeAttemptLimit
+}
+
+func (rt *salesBotRuntime) recordCodeFailure(kind string, userID int64) {
+	if rt.state.CodeAttempts == nil {
+		rt.state.CodeAttempts = map[string][]int64{}
+	}
+	key := kind + ":" + strconv.FormatInt(userID, 10)
+	kept := rt.state.CodeAttempts[key][:0]
+	for _, at := range rt.state.CodeAttempts[key] {
+		if at > rt.now-codeAttemptWindow {
+			kept = append(kept, at)
+		}
+	}
+	rt.state.CodeAttempts[key] = append(kept, rt.now)
+	if rt.ws != nil {
+		_ = rt.saveState()
+	}
+}
+
 // couponDiscountFor validates a discount code against a list price
 // and returns the discount. reason is a short code for localisation.
 func (rt *salesBotRuntime) couponDiscountFor(code string, listPrice, userID int64) (int64, string) {
+	if rt.codeAttemptsBlocked("coupon", userID) {
+		return 0, "rate_limited"
+	}
+	fail := func(reason string) (int64, string) {
+		// min_amount proves the code exists but is not a guess;
+		// every other rejection spends guessing budget.
+		if reason != "min_amount" {
+			rt.recordCodeFailure("coupon", userID)
+		}
+		return 0, reason
+	}
 	c, ok := rt.state.Coupons[normalizeCouponCode(code)]
 	if !ok || !c.Enabled {
-		return 0, "not_found"
+		return fail("not_found")
 	}
 	if c.Kind == "gift" {
-		return 0, "is_gift"
+		return fail("is_gift")
 	}
 	if c.ExpiresAt > 0 && rt.now > c.ExpiresAt {
-		return 0, "expired"
+		return fail("expired")
 	}
 	if c.MaxUses > 0 && c.UsedCount >= c.MaxUses {
-		return 0, "exhausted"
+		return fail("exhausted")
 	}
 	if c.PerUserLimit > 0 && c.UsedBy[strconv.FormatInt(userID, 10)] >= c.PerUserLimit {
-		return 0, "per_user"
+		return fail("per_user")
 	}
 	if c.MinAmount > 0 && listPrice < c.MinAmount {
-		return 0, "min_amount"
+		return fail("min_amount")
 	}
 	var discount int64
 	if c.Kind == "percent" {
@@ -576,7 +631,7 @@ func (rt *salesBotRuntime) couponDiscountFor(code string, listPrice, userID int6
 		discount = listPrice
 	}
 	if discount <= 0 {
-		return 0, "not_found"
+		return fail("not_found")
 	}
 	return discount, ""
 }
@@ -589,6 +644,8 @@ func couponReasonText(lang, reason string) string {
 		return shopText(lang, "این کد منقضی شده است.", "This code has expired.")
 	case "exhausted", "per_user":
 		return shopText(lang, "سقف استفاده از این کد پر شده است.", "This code has reached its use limit.")
+	case "rate_limited":
+		return shopText(lang, "تلاش‌های ناموفق زیاد شده؛ یک ساعت دیگر دوباره امتحان کنید.", "Too many failed attempts; try again in an hour.")
 	case "min_amount":
 		return shopText(lang, "مبلغ سفارش برای این کد کم است.", "The order amount is too low for this code.")
 	}
@@ -739,21 +796,36 @@ func (rt *salesBotRuntime) releaseCouponUse(order *salesBotOrder) {
 
 // redeemGift credits a gift code to the wallet, once per use slot.
 func (rt *salesBotRuntime) redeemGift(u *salesBotUser, code string) (int64, string) {
+	if rt.codeAttemptsBlocked("gift", u.ID) {
+		return 0, "rate_limited"
+	}
+	fail := func(reason string) (int64, string) {
+		rt.recordCodeFailure("gift", u.ID)
+		return 0, reason
+	}
 	c, ok := rt.state.Coupons[normalizeCouponCode(code)]
 	if !ok || !c.Enabled {
-		return 0, "not_found"
+		return fail("not_found")
 	}
 	if c.Kind != "gift" {
-		return 0, "is_discount"
+		return fail("is_discount")
 	}
 	if c.ExpiresAt > 0 && rt.now > c.ExpiresAt {
-		return 0, "expired"
+		return fail("expired")
 	}
-	if c.MaxUses > 0 && c.UsedCount >= c.MaxUses {
-		return 0, "exhausted"
+	// Legacy gift codes minted without caps (web panel before
+	// round 9) are still bounded at redemption: one total use
+	// when MaxUses is unset, one per user always. A gift code is
+	// money; "unlimited" is never honoured for it.
+	maxUses := c.MaxUses
+	if maxUses < 1 {
+		maxUses = 1
 	}
-	if c.PerUserLimit > 0 && c.UsedBy[strconv.FormatInt(u.ID, 10)] >= c.PerUserLimit {
-		return 0, "per_user"
+	if c.UsedCount >= maxUses {
+		return fail("exhausted")
+	}
+	if c.UsedBy[strconv.FormatInt(u.ID, 10)] >= 1 {
+		return fail("per_user")
 	}
 	if c.UsedBy == nil {
 		c.UsedBy = map[string]int{}

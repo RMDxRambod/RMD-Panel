@@ -277,23 +277,84 @@ probe_tls_mode() { # probe_tls_mode <port> [servername]
   fi
   printf 'unknown'
 }
+# Ports the daemon/installer themselves bind or open: moving
+# the panel onto one is a fatal collision at next start.
+RMD_RESERVED_PORTS="53 80 443 853 8080 8443 5222 5223 2099 8393"
+port_occupied() { # port_occupied <port>: a foreign listener?
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -tln 2>/dev/null | grep -Eq "[:.]${port}[[:space:]]" && return 0
+    return 1
+  fi
+  RMD_PROBE_PORT="$port" python3 -c '
+import os, socket, sys
+sock = socket.socket()
+try:
+    sock.bind(("0.0.0.0", int(os.environ["RMD_PROBE_PORT"])))
+except OSError:
+    raise SystemExit(0)
+sock.close()
+raise SystemExit(1)' 2>/dev/null
+}
 set_port() {
   acquire_cli_lock
   case "$1" in ''|*[!0-9]*) echo "پورت نامعتبر است." >&2; return 1;; esac
   [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || { echo "پورت نامعتبر است." >&2; return 1; }
-  local port=$((10#$1))
+  local port=$((10#$1)) old_port
+  old_port=$(panel_real_port)
+  # Pre-checks BEFORE the PUT persists anything (round 9): a
+  # reserved/occupied port used to be stored first and only
+  # fail at restart, leaving the panel down on a bad port.
+  if [ -n "$old_port" ] && [ "$port" = "$old_port" ]; then
+    echo "پورت پنل همین حالا $port است؛ چیزی تغییر نکرد."
+    return 0
+  fi
+  case " $RMD_RESERVED_PORTS " in
+    *" $port "*)
+      echo "پورت $port رزرو سرویس‌های خود پنل/نود است (DNS/DoT/DoH/SNI/بازی) و پنل روی آن گذاشته نمی‌شود؛ چیزی تغییر نکرد." >&2
+      return 1 ;;
+  esac
+  if port_occupied "$port"; then
+    echo "پورت $port همین حالا اشغال است و پنل روی آن بالا نمی‌آید؛ چیزی تغییر نکرد. پورت آزاد دیگری بدهید." >&2
+    return 1
+  fi
   printf '{"port":%s}' "$port" | control_call PUT /v1/settings/panel-port || return 1
-  if ! systemctl restart rmd-panel 2>/dev/null; then
-    echo "پورت ثبت شد ولی ری‌استارت پنل ناموفق بود؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
-    return 1
-  fi
-  echo "پورت پنل $port ثبت و پنل ری‌استارت شد؛ منتظر جواب پنل روی پورت تازه… (صدور گواهی ممکن است چند دقیقه طول بکشد)"
-  if wait_panel_answer "$port"; then
-    echo "پنل روی پورت $port جواب می‌دهد."
+  if systemctl restart rmd-panel 2>/dev/null; then
+    echo "پورت پنل $port ثبت و پنل ری‌استارت شد؛ منتظر جواب پنل روی پورت تازه… (صدور گواهی ممکن است چند دقیقه طول بکشد)"
+    if wait_panel_answer "$port"; then
+      echo "پنل روی پورت $port جواب می‌دهد."
+      return 0
+    fi
+    echo "پنل روی پورت تازهٔ $port جواب نداد؛ برگشت به پورت قبلی…" >&2
   else
-    echo "پورت $port ثبت شد ولی پنل در مهلت بررسی روی آن جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    echo "ری‌استارت پنل روی پورت تازه ناموفق بود؛ برگشت به پورت قبلی…" >&2
+  fi
+  # Rollback (round 9): restore the previous port in the DB
+  # and restart onto it, instead of leaving the bad port
+  # persisted with the panel down.
+  if [ -z "$old_port" ]; then
+    echo "پورت قبلی معلوم نیست و rollback خودکار ممکن نشد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
     return 1
   fi
+  # The control socket may be down with the failed restart:
+  # bring the daemon up once, then PUT the old port back.
+  if ! printf '{"port":%s}' "$old_port" \
+      | control_call PUT /v1/settings/panel-port 2>/dev/null; then
+    systemctl restart rmd-panel 2>/dev/null || true
+    sleep 2
+    printf '{"port":%s}' "$old_port" \
+      | control_call PUT /v1/settings/panel-port || {
+        echo "rollback پورت ناموفق بود؛ پورت $port در دیتابیس مانده است. لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+        return 1
+      }
+  fi
+  if systemctl restart rmd-panel 2>/dev/null \
+      && wait_panel_answer "$old_port"; then
+    echo "به پورت قبلی $old_port برگشت و پنل روی آن جواب می‌دهد؛ تغییر پورت انجام نشد." >&2
+  else
+    echo "پورت قبلی $old_port ثبت شد ولی پنل روی آن هم جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+  fi
+  return 1
 }
 
 svc() {

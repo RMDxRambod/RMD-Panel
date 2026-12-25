@@ -681,10 +681,13 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 		// locked off (veto active for everyone by default), but a
 		// client whose own policy selection carries enable_downloads
 		// AND whose game category actually proxies this name gets the
-		// download relayed. The switch alone proxies nothing: with
-		// the game category off/unselected the proxied lookup below
-		// finds nothing and the name stays direct.
-		if f.perClient && policyAllows(policies, RuleDownloads) {
+		// download relayed. The switch alone proxies nothing new:
+		// it only lifts the veto where the proxied lookup below —
+		// inherited categories for a downloads-only selection
+		// (round 9), the explicit selection otherwise — already
+		// proxies the name. With the game category off/unselected
+		// that lookup finds nothing and the name stays direct.
+		if policyAllows(policies, RuleDownloads) {
 			if _, proxied := m.proxied.lookup(d, f); proxied {
 				// Fall through to the proxy verdict below.
 				goto proxiedVerdict
@@ -725,16 +728,29 @@ func (m *Matcher) RuleCounts() (direct, blocked, proxied int) {
 	return m.direct.size() + m.realtime.size(), m.blocked.size(), m.proxied.size()
 }
 
-// hasPolicy reports whether a client's selection carries at least one real entry.
-// A list holding only blanks is treated as no selection at all, so it inherits the
-// global rules: len(policies) > 0 alone meant a single stray empty string — a UI or
-// migration artifact — silently stripped every category from a subscriber's plan
-// and left them resolving everything DIRECT.
+// hasPolicy reports whether a client's selection carries at least one real
+// category entry, i.e. whether it is an explicit selection at all. A list
+// holding only blanks is treated as no selection, so it inherits the global
+// rules: len(policies) > 0 alone meant a single stray empty string — a UI or
+// migration artifact — silently stripped every category from a subscriber's
+// plan and left them resolving everything DIRECT.
+//
+// enable_downloads is not a category: it is the per-client download switch
+// (downloads.go), surfaced in the panel as its own toggle on top of whatever
+// categories the client has. A fresh client created with only that switch on
+// stored custom_policies=["enable_downloads"], which read as an explicit
+// selection of no game at all and cut every game off (round 9). A
+// downloads-only list therefore inherits the global categories exactly like
+// an empty list, with the veto lifted by the exception in matchProfile; the
+// moment any real category is present the selection is explicit again and
+// only those categories proxy.
 func hasPolicy(policies []string) bool {
 	for _, p := range policies {
-		if strings.TrimSpace(p) != "" {
-			return true
+		p = strings.TrimSpace(p)
+		if p == "" || p == "enable_downloads" || p == RuleDownloads {
+			continue
 		}
+		return true
 	}
 	return false
 }

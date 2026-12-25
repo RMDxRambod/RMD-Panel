@@ -171,11 +171,16 @@ class MiniAppTest(unittest.TestCase):
         resp = self.api(headers, "trial",
                         {"idempotency_key": "trial-1"})
         self.assertEqual(resp["status"], 200, resp["body"])
-        # Idempotent replay: same response, no second trial user.
+        # Idempotent replay: same result, no second trial user.
+        # The sensitive delivery text is not stored/replayed
+        # (round 9); the live first response still carries it.
+        self.assertIn("delivery", json.loads(resp["body"]))
         resp2 = self.api(headers, "trial",
                          {"idempotency_key": "trial-1"})
-        self.assertEqual(json.loads(resp2["body"]),
-                         json.loads(resp["body"]))
+        replay = json.loads(resp2["body"])
+        self.assertEqual(replay["message"],
+                         json.loads(resp["body"])["message"])
+        self.assertNotIn("delivery", replay)
         self.assertEqual(len(self.db("SELECT * FROM node_users")), 1)
         # Wallet charge by card -> pending; admin approves.
         resp = self.api(headers, "wallet/charge", {

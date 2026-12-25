@@ -690,6 +690,39 @@ func (db *DB) ListClientsRaw() ([]Client, error) {
 	return list, err
 }
 
+// ListClientBillingHeads returns only the plaintext billing
+// fields of every client (id, owner, stored toggle, expiry,
+// creation) without decrypting names/tokens/IPs (round 9). PAYG
+// billing runs every minute and needs nothing else; decrypting
+// every subscriber record for it was the sweep's main cost.
+// Secret fields are empty in the result — never serve these
+// records to a buyer or save them back.
+func (db *DB) ListClientBillingHeads() ([]Client, error) {
+	list := []Client{}
+	err := db.bolt.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketClients)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error {
+			var enc encClient
+			if err := json.Unmarshal(v, &enc); err != nil {
+				log.Printf("[DB] Could not read the stored client %q: %v", k, err)
+				return nil
+			}
+			list = append(list, Client{
+				ID: enc.ID, OwnerResellerID: enc.OwnerResellerID,
+				NodeID: enc.NodeID, Enabled: enc.Enabled,
+				StoredEnabled: enc.Enabled,
+				ExpiresAt:     enc.ExpiresAt, CreatedAt: enc.CreatedAt,
+				TrafficLimitGB: enc.TrafficLimitGB,
+			})
+			return nil
+		})
+	})
+	return list, err
+}
+
 // FindClientByToken finds a client by subscription token.
 //
 // The scan never decrypts: it compares the stored lookup fingerprint against the

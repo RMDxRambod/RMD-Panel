@@ -446,6 +446,57 @@ config_fs_path() { # config_fs_path <real-path>
     esac
 }
 
+# Containment (round 9): data_dir/join_code_file from node.json
+# must stay inside this instance (/opt/rmd-node-<name>). They
+# used to be arbitrary: the root installer mkdir/chmod/chown/
+# wrote the join code and scrubbed/rm -rf'd backups under
+# whatever path a copied/tampered config named, and the agent
+# put one customer's identity/credential/tenants there.
+normalize_config_path() { # <path> -> lexical absolute path
+    local path="$1" part out=""
+    case "${path}" in
+        /*) : ;;
+        *) path="${INST_DIR_REAL}/${path}" ;;
+    esac
+    local IFS='/'
+    # shellcheck disable=SC2086
+    set -- ${path}
+    unset IFS
+    for part in "$@"; do
+        case "${part}" in
+            ""|.) : ;;
+            ..) out="${out%/*}" ;;
+            *) out="${out}/${part}" ;;
+        esac
+    done
+    printf '%s' "${out:-/}"
+}
+config_path_contained() { # <path>
+    local normalized
+    normalized="$(normalize_config_path "$1")"
+    case "${normalized}" in
+        "${INST_DIR_REAL}/"*) : ;;
+        *) return 1 ;;
+    esac
+    # No existing symlink component inside the instance may
+    # redirect the rest outside it.
+    local rel="${normalized#"${INST_DIR_REAL}"/}" prefix="${INST_DIR}" part
+    local IFS='/'
+    # shellcheck disable=SC2086
+    set -- ${rel}
+    unset IFS
+    for part in "$@"; do
+        prefix="${prefix}/${part}"
+        [ -L "${prefix}" ] && return 1
+        [ -e "${prefix}" ] || break
+    done
+    return 0
+}
+require_contained_config_path() { # <field> <path>
+    config_path_contained "$2" \
+        || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: $1 ($2) بیرون پوشهٔ همین نمونه است یا از symlink می‌گذرد؛ چیزی تغییر نکرد. مسیر را داخل ${INST_DIR_REAL} برگردانید."
+}
+
 panel_data_fs_dir() { # panel_data_fs_dir <name>
     local idx
     if idx="$(panel_index "$1")"; then
@@ -495,6 +546,10 @@ load_panels() {
                 esac
                 [ -n "${pdata}" ] || pdata="$(panel_canonical_data_dir "${pname}")"
                 [ -n "${pjoin}" ] || pjoin="${pdata}/join-code"
+                require_contained_config_path "data_dir اتصال «${pname}»" "${pdata}"
+                require_contained_config_path "join_code_file اتصال «${pname}»" "${pjoin}"
+                pdata="$(normalize_config_path "${pdata}")"
+                pjoin="$(normalize_config_path "${pjoin}")"
                 if panel_index "${pname}" >/dev/null; then
                     die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: اتصال «${pname}» دوبار در panels آمده است. چیزی تغییر نکرد."
                 fi
@@ -560,23 +615,29 @@ ensure_panel_dirs() {
 }
 
 write_panel_join_code() { # write_panel_join_code <name> <code>
-    local file dir
+    local file dir tmp
     file="$(panel_join_fs_file "$1")"
     dir="$(dirname "${file}")"
+    [ -L "${dir}" ] && die "پوشهٔ کد اتصال symlink است و استفاده نمی‌شود؛ چیزی تغییر نکرد."
     mkdir -p "${dir}"
+    [ -L "${dir}" ] && die "پوشهٔ کد اتصال symlink است و استفاده نمی‌شود؛ چیزی تغییر نکرد."
     chmod 0700 "${dir}"
     chown "${INST_USER}:${INST_USER}" "${dir}" 2>/dev/null || true
-    printf '%s\n' "$2" > "${file}.new"
-    chmod 0600 "${file}.new"
-    chown "${INST_USER}:${INST_USER}" "${file}.new" 2>/dev/null || true
-    mv -f "${file}.new" "${file}"
-    chmod 0600 "${file}"
+    # mktemp + rename: a symlink planted at the join file or a
+    # predictable .new name must not redirect this root write.
+    tmp="$(mktemp "${dir}/.join-code.XXXXXX")" || die "فایل کد اتصال ساخته نشد؛ چیزی تغییر نکرد."
+    printf '%s\n' "$2" > "${tmp}"
+    chmod 0600 "${tmp}"
+    chown "${INST_USER}:${INST_USER}" "${tmp}" 2>/dev/null || true
+    mv -f "${tmp}" "${file}"
 }
 
 scrub_panel_join_code() { # scrub_panel_join_code <name>
     local file
     file="$(panel_join_fs_file "$1")"
-    [ -e "${file}" ] || return 0
+    [ -e "${file}" ] || [ -L "${file}" ] || return 0
+    # Never truncate through a planted symlink: remove the link.
+    if [ -L "${file}" ]; then rm -f "${file}"; return 0; fi
     : > "${file}" 2>/dev/null || rm -f "${file}"
     chmod 0600 "${file}" 2>/dev/null || true
 }
@@ -1406,7 +1467,13 @@ preserved_config_values() { # preserved_config_values <path>
             gsub(/[ \t]/, "", key)
             value = trim(substr(line, RLENGTH + 1))
             if (section == "" && (key == "panels" || key == "upstreams" || key == "tls")) {
-                section = key; depth = 0; next
+                # The opening bracket is on this same line
+                # ("panels": [), so depth starts at 1: with 0
+                # the first panel object } cleared the
+                # section and the second panel name/data_dir
+                # leaked into the top-level preserved values
+                # (round 9 identity health caught the drift).
+                section = key; depth = 1; next
             }
             if (section == "panels") next
             gsub(/^"|"$/, "", value)
@@ -1557,6 +1624,10 @@ write_node_config() { # write_node_config <path>
     done <<EOF_PRESERVED
 $(preserved_config_values "${path}")
 EOF_PRESERVED
+    require_contained_config_path "data_dir" "${cfg_data_dir}"
+    cfg_data_dir="$(normalize_config_path "${cfg_data_dir}")"
+    HEALTH_STATUS_FILE="$(config_fs_path "${cfg_data_dir}")/status.json"
+    HEALTH_EXPECTED_NAME="${cfg_name}"
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         game_tls=-1; game_xmpp=-1; riot_rtm=-1; riot_patch=-1
     fi
@@ -1960,6 +2031,27 @@ try: os.fsync(fd)
 finally: os.close(fd)' "$1" 2>/dev/null || true
 }
 
+# The backups directory itself must be a real directory inside
+# the instance (round 9): a planted backups symlink sent the
+# snapshot (config/env/join code/key) outside the instance and
+# scrub/prune then truncated/rm -rf'd files out there.
+ensure_backups_dir() {
+    if [ -L "${INST_DIR}/backups" ] \
+        || { [ -e "${INST_DIR}/backups" ] \
+             && [ ! -d "${INST_DIR}/backups" ]; }; then
+        die "پوشهٔ بکاپ نمونه (${INST_DIR_REAL}/backups) symlink یا فایل است و استفاده نمی‌شود؛ چیزی تغییر نکرد. آن را دستی بررسی و حذف کنید و دوباره اجرا کنید."
+    fi
+    mkdir -p "${INST_DIR}/backups"
+    if [ -L "${INST_DIR}/backups" ] || [ ! -d "${INST_DIR}/backups" ]; then
+        die "پوشهٔ بکاپ نمونه ساخته نشد؛ چیزی تغییر نکرد."
+    fi
+    chmod 0700 "${INST_DIR}/backups"
+    chown root:root "${INST_DIR}/backups" 2>/dev/null || true
+}
+backups_dir_safe() {
+    [ -d "${INST_DIR}/backups" ] && [ ! -L "${INST_DIR}/backups" ]
+}
+
 backup_copy_validated() { # backup_copy_validated <src> <dst> <mode>
     # Separate local statements: expansions in one `local a=.. b=$a`
     # line happen before any assignment, so ${dst} was unbound
@@ -1967,8 +2059,8 @@ backup_copy_validated() { # backup_copy_validated <src> <dst> <mode>
     local src="$1"
     local dst="$2"
     local mode="$3"
-    local tmp="${dst}.tmp-$$"
-    rm -f "${tmp}"
+    local tmp
+    tmp="$(mktemp "$(dirname "${dst}")/.backup-copy.XXXXXX")" || return 1
     cp -f "${src}" "${tmp}" || { rm -f "${tmp}"; return 1; }
     cmp -s "${src}" "${tmp}" || { rm -f "${tmp}"; return 1; }
     chmod "${mode}" "${tmp}" || { rm -f "${tmp}"; return 1; }
@@ -1984,9 +2076,9 @@ backup_copy_validated() { # backup_copy_validated <src> <dst> <mode>
 # backup only after backup_finish — an interrupt or full disk
 # mid-snapshot can no longer restore a partial backup.
 backup_begin() { # backup_begin <final-dir> -> BACKUP_TMP_DIR
-    BACKUP_TMP_DIR="${1}.tmp-$$"
-    rm -rf "${BACKUP_TMP_DIR}"
-    mkdir -p "${BACKUP_TMP_DIR}"
+    ensure_backups_dir
+    BACKUP_TMP_DIR="$(mktemp -d "${INST_DIR}/backups/.snapshot.XXXXXX")" \
+        || die "پوشهٔ موقت بکاپ ساخته نشد؛ چیزی تغییر نکرد."
     chmod 0700 "${BACKUP_TMP_DIR}"
 }
 backup_finish() { # backup_finish <final-dir>
@@ -1994,50 +2086,56 @@ backup_finish() { # backup_finish <final-dir>
     chmod 0600 "${BACKUP_TMP_DIR}/COMPLETE"
     fsync_path "${BACKUP_TMP_DIR}/COMPLETE"
     fsync_path "${BACKUP_TMP_DIR}"
-    rm -rf "$1"
+    if [ -L "$1" ]; then rm -f "$1"; else rm -rf "$1"; fi
     mv -f "${BACKUP_TMP_DIR}" "$1" || return 1
     fsync_path "$(dirname "$1")"
 }
 
 scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
     local except_dir="${1:-}" d f tmp
-    [ -d "${INST_DIR}/backups" ] || return 0
-    for d in "${INST_DIR}/backups"/*; do
+    if [ -L "${INST_DIR}/backups" ]; then
+        warn "پوشهٔ بکاپ نمونه symlink است؛ scrub روی هدف آن انجام نشد. آن را دستی بررسی کنید: ${INST_DIR_REAL}/backups"
+        return 0
+    fi
+    backups_dir_safe || return 0
+    for d in "${INST_DIR}/backups"/* "${INST_DIR}/backups"/.snapshot.*; do
+        [ -e "${d}" ] || [ -L "${d}" ] || continue
+        # Never recurse/truncate through a planted symlink.
+        if [ -L "${d}" ]; then rm -f "${d}"; continue; fi
         [ -d "${d}" ] || continue
         # Stale snapshot temp dirs (killed mid-backup) hold join
         # codes/keys and are never restorable: remove them.
         case "${d}" in
-            *.tmp-*) rm -rf "${d}"; continue ;;
+            *.tmp-*|*/.snapshot.*) rm -rf "${d}"; continue ;;
         esac
         [ -n "${except_dir}" ] && [ "${d}" = "${except_dir}" ] && continue
         # The node key pair snapshot is only for the running
         # operation's rollback; it must not accumulate in backups.
         rm -f "${d}/node-key.prev" "${d}/node-crt.prev"
-        if [ -f "${d}/panel-join-code" ]; then
+        if [ -f "${d}/panel-join-code" ] && [ ! -L "${d}/panel-join-code" ]; then
             : > "${d}/panel-join-code" 2>/dev/null || rm -f "${d}/panel-join-code"
             chmod 0600 "${d}/panel-join-code" 2>/dev/null || true
         fi
         # فایل موقت بیرون پوشهٔ بکاپ است تا mtime پوشه عوض نشود و
         # هرس بر اساس تازگی، بکاپ جاری را اشتباهی حذف نکند.
-        tmp="${INST_DIR}/backups/.scrub-$$"
-        if [ -f "${d}/node.env" ]; then
+        tmp="$(mktemp "${INST_DIR}/backups/.scrub.XXXXXX" 2>/dev/null || true)"
+        [ -n "${tmp}" ] || continue
+        if [ -f "${d}/node.env" ] && [ ! -L "${d}/node.env" ]; then
             grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY)=' \
                 "${d}/node.env" > "${tmp}" || true
             cat "${tmp}" > "${d}/node.env" 2>/dev/null || true
-            rm -f "${tmp}"
             chmod 0600 "${d}/node.env" 2>/dev/null || true
         fi
         for f in "${d}/node.json" "${d}/config.json"; do
-            [ -f "${f}" ] || continue
+            [ -f "${f}" ] && [ ! -L "${f}" ] || continue
             if sed -E 's/("(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|join_code)"[[:space:]]*:[[:space:]]*")[^"]*"/\1"/g' \
                 "${f}" > "${tmp}" 2>/dev/null; then
                 cat "${tmp}" > "${f}" 2>/dev/null || true
             fi
-            rm -f "${tmp}"
             chmod 0600 "${f}" 2>/dev/null || true
         done
+        rm -f "${tmp}"
     done
-    rm -f "${INST_DIR}/backups/.scrub-$$"
     return 0
 }
 
@@ -2048,7 +2146,11 @@ prune_backups() { # prune_backups <pre-connection|pre-uninstall|pre-update> [exc
         pre-connection|pre-uninstall|pre-update) : ;;
         *) return 0 ;;
     esac
-    [ -d "${INST_DIR}/backups" ] || return 0
+    if [ -L "${INST_DIR}/backups" ]; then
+        warn "پوشهٔ بکاپ نمونه symlink است؛ هرس روی هدف آن انجام نشد. آن را دستی بررسی کنید: ${INST_DIR_REAL}/backups"
+        return 0
+    fi
+    backups_dir_safe || return 0
     # بکاپ جاری عملیات (آرگومان دوم) هرگز هرس نمی‌شود؛ با آن ۲ تای دیگر
     # و بدون آن ۳ تای آخر می‌ماند.
     local except_dir="${2:-}" keep_from=4
@@ -2102,12 +2204,92 @@ wait_for_join() { # wait_for_join [node-name]
     return 0
 }
 
+# Identity health (round 9): "unit active" alone proved
+# nothing — an old process that never restarted, a foreign
+# binary in the unit, or a stale status file all read active.
+# The running process must be this instance's binary
+# (MainPID exe), and its status.json must be fresh for this
+# activation (started_at >= unit ActiveEnterTimestamp), name
+# this instance, bind the configured IP and report the
+# installed binary's version.
+HEALTH_STATUS_FILE=""
+HEALTH_EXPECTED_NAME=""
+node_identity_ok() {
+    # Fallbacks for paths that did not just write the config
+    # (restart): expected name/data_dir come from node.json.
+    if { [ -z "${HEALTH_EXPECTED_NAME:-}" ] \
+        || [ -z "${HEALTH_STATUS_FILE:-}" ]; } \
+        && [ -f "${INST_CONFIG:-}" ]; then
+        # Top-level values only (preserved_config_values skips
+        # panels[]): the first data_dir in the file is a
+        # panel's, not the instance's status directory.
+        local _preserved _cfg_data
+        _preserved="$(preserved_config_values "${INST_CONFIG}")"
+        if [ -z "${HEALTH_EXPECTED_NAME:-}" ]; then
+            HEALTH_EXPECTED_NAME="$(printf '%s\n' "${_preserved}" \
+                | sed -n 's/^name=//p' | head -n 1)"
+        fi
+        if [ -z "${HEALTH_STATUS_FILE:-}" ]; then
+            _cfg_data="$(printf '%s\n' "${_preserved}" \
+                | sed -n 's/^data_dir=//p' | head -n 1)"
+            if [ -n "${_cfg_data}" ]; then
+                HEALTH_STATUS_FILE="$(config_fs_path "${_cfg_data}")/status.json"
+            fi
+        fi
+    fi
+    local status_file="${HEALTH_STATUS_FILE:-${INST_DATA_DIR}/status.json}"
+    [ -f "${status_file}" ] && [ ! -L "${status_file}" ] || return 1
+    local st_name st_version st_started st_bind
+    st_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${status_file}" | head -n 1)"
+    st_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${status_file}" | head -n 1)"
+    st_started="$(sed -n 's/.*"started_at"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "${status_file}" | head -n 1)"
+    st_bind="$(sed -n 's/.*"bind_ip"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${status_file}" | head -n 1)"
+    [ -n "${st_name}" ] && [ -n "${st_version}" ] \
+        && [ -n "${st_started}" ] || return 1
+    [ "${st_name}" = "${HEALTH_EXPECTED_NAME:-${INST_NAME}}" ] || return 1
+    if [ -n "${BIND_IP:-}" ] && [ -n "${st_bind}" ]; then
+        [ "${st_bind}" = "${BIND_IP}" ] || return 1
+    fi
+    # Version must match the binary on disk (the one this
+    # operation installed or rolled back to).
+    if [ -x "${INST_DIR}/bin/rmd-node" ]; then
+        local bin_version
+        bin_version="$(timeout 5 "${INST_DIR}/bin/rmd-node" -version 2>/dev/null \
+            | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+        if [ -n "${bin_version}" ]; then
+            [ "${st_version#v}" = "${bin_version#v}" ] || return 1
+        fi
+    fi
+    # Freshness vs this activation, when systemd reports it.
+    local enter enter_epoch
+    enter="$(systemctl show "${INST_UNIT}" \
+        --property=ActiveEnterTimestamp --value 2>/dev/null || true)"
+    if [ -n "${enter}" ]; then
+        enter_epoch="$(date -d "${enter}" +%s 2>/dev/null || true)"
+        case "${enter_epoch}" in
+            ''|*[!0-9]*) : ;;
+            *) [ "${st_started}" -ge $((enter_epoch - 2)) ] || return 1 ;;
+        esac
+    fi
+    # The unit's main process must be this instance's binary.
+    if [ "${FAKE_ROOT}" != "1" ]; then
+        local main_pid exe
+        main_pid="$(systemctl show "${INST_UNIT}" \
+            --property=MainPID --value 2>/dev/null || true)"
+        case "${main_pid}" in ''|*[!0-9]*|0) return 1 ;; esac
+        exe="$(readlink "/proc/${main_pid}/exe" 2>/dev/null || true)"
+        [ "${exe}" = "${INST_DIR_REAL}/bin/rmd-node" ] || return 1
+    fi
+    return 0
+}
+
 service_stays_up() {
     local stable=0 attempt=0 limit=$((HEALTH_STABLE + 40))
     [ "${HEALTH_STABLE}" -eq 0 ] && HEALTH_STABLE=1
     while [ "${attempt}" -lt "${limit}" ]; do
         attempt=$((attempt + 1))
-        if systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
+        if systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null \
+            && node_identity_ok; then
             stable=$((stable + 1))
             [ "${stable}" -ge "${HEALTH_STABLE}" ] && return 0
         else
@@ -2232,7 +2414,17 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         warn "بکاپ rollback کامل نیست و چیزی از آن برگردانده نشد؛ کانفیگ سالم فعلی دست‌نخورده ماند."
         return 1
     fi
-    systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+    if [ -L "${INST_DIR}/backups" ] \
+        || { [ -n "${backup_dir}" ] && [ -L "${backup_dir}" ]; }; then
+        warn "پوشهٔ بکاپ نمونه symlink است و rollback از روی آن انجام نشد؛ کانفیگ فعلی دست‌نخورده ماند."
+        return 1
+    fi
+    # Prove the old process stopped before restoring config/
+    # join code/binary under it (round 9).
+    if ! stop_verified "${INST_UNIT}"; then
+        warn "سرویس نمونه متوقف نشد و rollback انجام نشد؛ کانفیگ فعلی دست‌نخورده ماند."
+        return 1
+    fi
     # یونیت‌هایی که قبل از این تلاش نبودند و تازه ساخته/فعال شده‌اند
     # اول خاموش و غیرفعال می‌شوند تا بعد از پاک‌شدن فایلشان سرویس یا
     # watcher شبحی نماند (نصب دوباره بعد از uninstall --keep-data و
@@ -2528,9 +2720,7 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
 
     acquire_installer_lock
     # بکاپ فقط کانفیگ/manifest/env همین نمونه و join-code همین اتصال.
-    mkdir -p "${INST_DIR}/backups"
-    chmod 0700 "${INST_DIR}/backups"
-    chown root:root "${INST_DIR}/backups" 2>/dev/null || true
+    ensure_backups_dir
     local backup_dir="${INST_DIR}/backups/pre-connection-${node_name}-$(date +%Y%m%d-%H%M%S)-$$"
     backup_begin "${backup_dir}"
     local snap="${BACKUP_TMP_DIR}"
@@ -2575,6 +2765,15 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     TXN_ENTRY_EXISTS="${entry_exists}"; TXN_DATA_EXISTED="${data_existed}"
     TXN_CRED_EXISTED="${cred_existed}"
     arm_txn txn_rollback_connection
+    # Prove the old gateway process stopped BEFORE the config
+    # or join code changes (round 9): a still-running process
+    # could spend the new code under the old config or rewrite
+    # state over the new connection. On failure nothing has
+    # changed yet and the old service keeps running.
+    if [ "${was_active}" = "1" ] && ! stop_verified "${INST_UNIT}"; then
+        disarm_txn
+        die "سرویس gateway متوقف نشد؛ کانفیگ و کد اتصال تغییر نکرد و کد مصرف نشد. وضعیت را ببینید: bash install-rmd-node.sh status --gateway ${gateway_name}"
+    fi
     ensure_panel_dirs
     migrate_legacy_env_code
     write_panel_join_code "${node_name}" "${JOIN_CODE}"
@@ -2851,8 +3050,12 @@ cmd_install() {
         ok "کاربر سیستمی ${INST_USER} ساخته شد."
     fi
 
+    if [ -L "${INST_DIR}/backups" ]; then
+        die "پوشهٔ بکاپ نمونه (${INST_DIR_REAL}/backups) symlink است و استفاده نمی‌شود؛ چیزی تغییر نکرد. آن را دستی بررسی و حذف کنید و دوباره اجرا کنید."
+    fi
     mkdir -p "${INST_DIR}/bin" "${INST_DIR}/data" "${INST_DIR}/certs" \
-        "${INST_DIR}/logs" "${INST_DIR}/run" "${INST_DIR}/backups"
+        "${INST_DIR}/logs" "${INST_DIR}/run"
+    ensure_backups_dir
     # bin مالک root می‌ماند تا کاربر سرویس نتواند باینری را عوض کند، ولی
     # باید برای همان کاربر قابل عبور (x) باشد؛ با 0750 root:root سرویس با
     # Permission denied اصلاً اجرا نمی‌شد و نصب rollback می‌شد. باینری
@@ -2994,6 +3197,15 @@ cmd_install() {
         prune_backups pre-uninstall
     fi
 
+    # Prove the old service stopped BEFORE config/join-code/
+    # certificate/binary changes (round 9). The backup above is
+    # read-only; from here the running process must not spend a
+    # new join code under the old config or rewrite state.
+    if [ "${EXISTING}" = "1" ] && [ "${was_active}" = "1" ] \
+        && ! stop_verified "${INST_UNIT}"; then
+        disarm_txn
+        die "سرویس قبلی نمونه متوقف نشد؛ کانفیگ و کد اتصال و باینری تغییر نکرد و کد مصرف نشد. وضعیت را ببینید: bash install-rmd-node.sh status --name ${NAME}"
+    fi
     if ! ensure_node_certificate; then
         if [ "${EXISTING}" = "1" ]; then
             restore_existing_backup "${backup_dir}"
@@ -3021,11 +3233,15 @@ cmd_install() {
     write_manifest
 
     # جایگزینی اتمیک باینری همین نمونه؛ سرویس‌های دیگر لمس نمی‌شوند.
-    systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
-    cp -f "${TMP_BIN}" "${INST_DIR}/bin/rmd-node.new"
-    chmod 0755 "${INST_DIR}/bin/rmd-node.new"
-    chown root:root "${INST_DIR}/bin/rmd-node.new" 2>/dev/null || true
-    mv -f "${INST_DIR}/bin/rmd-node.new" "${INST_DIR}/bin/rmd-node"
+    # service already stop_verified above (round 9)
+    local _bin_tmp
+    _bin_tmp="$(mktemp "${INST_DIR}/bin/.rmd-node.XXXXXX")" \
+        || die "binary temp failed; nothing replaced."
+    cp -f "${TMP_BIN}" "${_bin_tmp}" \
+        || { rm -f "${_bin_tmp}"; die "binary copy failed; nothing replaced."; }
+    chmod 0755 "${_bin_tmp}"
+    chown root:root "${_bin_tmp}" 2>/dev/null || true
+    mv -f "${_bin_tmp}" "${INST_DIR}/bin/rmd-node"
 
     mkdir -p "${ROOT}/etc/systemd/system"
     write_unit "${INST_UNIT_FILE}.new"
@@ -3819,8 +4035,7 @@ delete_connection() { # delete_connection <gateway> <node>
     confirm "نود «${node_name}» (پنل خودش: $(panel_url_of "${node_name}")) از gateway «${gateway_name}» حذف شود؟ gateway و نودهای دیگر دست‌نخورده می‌مانند." \
         || die "حذف لغو شد؛ چیزی تغییر نکرد."
 
-    mkdir -p "${INST_DIR}/backups"
-    chmod 0700 "${INST_DIR}/backups"
+    ensure_backups_dir
     local backup_dir="${INST_DIR}/backups/pre-uninstall-${node_name}-$(date +%Y%m%d-%H%M%S)-$$"
     backup_begin "${backup_dir}"
     local snap="${BACKUP_TMP_DIR}"
@@ -3854,6 +4069,12 @@ delete_connection() { # delete_connection <gateway> <node>
     TXN_NODE_NAME="${node_name}"; TXN_DATA_DIR="${data_dir}"
     TXN_TRASH_DIR=""; TXN_SECRET_DIR=""
     arm_txn txn_rollback_delete
+    # Prove the gateway stopped before config/data of the
+    # deleted connection moves (round 9).
+    if [ "${was_active}" = "1" ] && ! stop_verified "${INST_UNIT}"; then
+        disarm_txn
+        die "سرویس gateway متوقف نشد؛ هیچ اتصالی حذف نشد. وضعیت را ببینید: bash install-rmd-node.sh status --gateway ${gateway_name}"
+    fi
 
     # ورودی همین اتصال از panels[] برداشته می‌شود؛ بقیه عیناً می‌مانند.
     local -a keep_names=() keep_urls=() keep_data=() keep_join=()
@@ -3906,7 +4127,9 @@ delete_connection() { # delete_connection <gateway> <node>
         # می‌شود و کد تازه‌اش مصرف نمی‌شود. تا موفقیت حذف، این
         # فایل‌ها در بکاپ جاری نگه داشته می‌شوند تا rollback
         # آن‌ها را برگرداند. data_dir بیرون نمونه هم همین حکم را دارد.
-        if [ -e "${join_file}" ]; then
+        if [ -L "${join_file}" ]; then
+            rm -f "${join_file}"
+        elif [ -e "${join_file}" ]; then
             : > "${join_file}" 2>/dev/null || rm -f "${join_file}"
             chmod 0600 "${join_file}" 2>/dev/null || true
         fi

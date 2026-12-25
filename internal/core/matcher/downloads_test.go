@@ -135,10 +135,24 @@ func TestDownloadVetoPerClientMatrix(t *testing.T) {
 		mustMatchClient(t, m, "store.steampowered.com", []string{"enable_steam"}, ActionProxy)
 	})
 
-	t.Run("switch without the game category proxies nothing", func(t *testing.T) {
+	// Round 9: the downloads switch alone is NOT an explicit
+	// no-game selection. A fresh client with only the switch on
+	// inherits every game category (and gets downloads open);
+	// before this it stored ["enable_downloads"] and lost all
+	// games. An explicit category list still restricts, and a
+	// globally-off category still proxies nothing.
+	t.Run("switch alone inherits games, explicit list still restricts", func(t *testing.T) {
 		m := NewMatcher()
-		mustMatchClient(t, m, depot, []string{"enable_downloads"}, ActionDirect)
+		mustMatchClient(t, m, depot, []string{"enable_downloads"}, ActionProxy)
+		mustMatchClient(t, m, "store.steampowered.com", []string{"enable_downloads"}, ActionProxy)
+		mustMatchClient(t, m, "auth.eu.riotgames.com", []string{"enable_downloads"}, ActionProxy)
+		// Explicit selection without Steam: depot stays direct
+		// even with downloads open.
+		mustMatchClient(t, m, depot, []string{"enable_riot", "enable_downloads"}, ActionDirect)
+		mustMatchClient(t, m, "auth.eu.riotgames.com", []string{"enable_riot", "enable_downloads"}, ActionProxy)
+		// Global category off: inheritance has nothing to inherit.
 		m.SetRuleEnabled("enable_steam", false)
+		mustMatchClient(t, m, depot, []string{"enable_downloads"}, ActionDirect)
 		mustMatchClient(t, m, depot, []string{"enable_steam", "enable_downloads"}, ActionDirect)
 	})
 

@@ -288,6 +288,20 @@ export default function AppLayout() {
       </div>
     )
 
+  // Closing the mobile drawer by picking an item: a route change
+  // moves focus to main (effect above), but picking the CURRENT
+  // route (or only changing its query) changes no pathname, and
+  // the focused menu item unmounts with the drawer — focus fell
+  // to <body>. Land it back on the header menu button, exactly
+  // like Drawer onClose does.
+  const closeDrawerForNav = (target: string) => {
+    if (!mobile) return
+    setDrawer(false)
+    if (target.split('?')[0] === pathname) {
+      requestAnimationFrame(() => document.getElementById('header-menu-btn')?.focus())
+    }
+  }
+
   const menu = (
     <nav aria-label={fa ? 'منوی اصلی' : 'Main menu'} style={{ display: 'flex', flex: '1 1 auto', minHeight: 0 }}>
     <Menu
@@ -299,7 +313,7 @@ export default function AppLayout() {
       onClick={({ key }) => {
         if (key.startsWith('/')) {
           nav(key)
-          setDrawer(false)
+          closeDrawerForNav(key)
         }
       }}
       style={{ borderInline: 0, background: 'transparent', flex: '1 1 auto', overflowY: 'auto' }}
@@ -318,7 +332,7 @@ export default function AppLayout() {
       className="rmd-side-brand"
       onClick={() => {
         nav('/overview')
-        setDrawer(false)
+        closeDrawerForNav('/overview')
       }}
       style={{
         ...(compact ? { justifyContent: 'center', paddingInline: 6 } : {}),
@@ -467,7 +481,16 @@ export default function AppLayout() {
             aria-label={`${t('clients.search')} — ${fa ? 'Enter برای جست‌وجوی کاربر' : 'press Enter to search users'}`}
             title={fa ? 'جست‌وجوی کاربر؛ Enter بزنید' : 'Search users; press Enter'}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value)
+              // The clear (×) button only emptied this box; the
+              // /clients?q= filter it had set stayed applied.
+              // Clearing on the clients page clears that filter
+              // too (Clients consumes q= and drops the param).
+              if (e.target.value === '' && query !== '' && pathname.startsWith('/clients')) {
+                nav('/clients?q=', { replace: true })
+              }
+            }}
             onPressEnter={() => {
               const q = query.trim()
               nav(q ? `/clients?q=${encodeURIComponent(q)}` : '/clients')

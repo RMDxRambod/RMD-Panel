@@ -51,30 +51,30 @@ func TestRemoteUpstreamsValidationAndPerTenantPool(t *testing.T) {
 	alpha := mkTenant("alpha", []string{"1.1.1.1:53"})
 	beta := mkTenant("beta", []string{"8.8.8.8:53"})
 	gamma := mkTenant("gamma", nil)
-	if alpha.pool == shared || beta.pool == shared {
+	if alpha.currentPool() == shared || beta.currentPool() == shared {
 		t.Fatal("panel upstreams must not reuse the shared pool")
 	}
-	if alpha.pool == beta.pool {
+	if alpha.currentPool() == beta.currentPool() {
 		t.Fatal("tenants with different upstreams share a pool")
 	}
-	if gamma.pool != shared {
+	if gamma.currentPool() != shared {
 		t.Fatal("tenant without upstreams must keep the shared pool")
 	}
 	// Re-applying the same list keeps the same pool; clearing the
 	// list returns to the shared pool.
-	poolBefore := alpha.pool
+	poolBefore := alpha.currentPool()
 	remote := alpha.remoteSnapshot()
 	if err := alpha.applyRemote(shared, remote); err != nil {
 		t.Fatal(err)
 	}
-	if alpha.pool != poolBefore {
+	if alpha.currentPool() != poolBefore {
 		t.Fatal("same upstream list recreated the pool")
 	}
 	remote.Upstreams = nil
 	if err := alpha.applyRemote(shared, remote); err != nil {
 		t.Fatal(err)
 	}
-	if alpha.pool != shared {
+	if alpha.currentPool() != shared {
 		t.Fatal("cleared upstreams must return to the shared pool")
 	}
 }

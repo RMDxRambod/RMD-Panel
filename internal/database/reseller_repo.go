@@ -255,6 +255,44 @@ func (db *DB) SaveWalletWithTx(w ResellerWallet, ledger *ResellerWalletTx) error
 	})
 }
 
+// WalletTxPair is one wallet balance + its ledger row.
+type WalletTxPair struct {
+	Wallet ResellerWallet
+	Ledger *ResellerWalletTx
+}
+
+// SaveWalletsWithTx persists many wallet+ledger pairs in ONE
+// bolt transaction (round 9): the per-minute PAYG sweep used to
+// fsync once per wallet. All-or-nothing — a failed batch leaves
+// every LastBilledAt un-advanced, so the next sweep re-bills the
+// same period instead of double-charging.
+func (db *DB) SaveWalletsWithTx(pairs []WalletTxPair) error {
+	for _, p := range pairs {
+		if p.Wallet.ResellerID == "" {
+			return fmt.Errorf("wallet reseller id is required")
+		}
+		if p.Ledger != nil && (p.Ledger.ID == "" || p.Ledger.ResellerID != p.Wallet.ResellerID) {
+			return fmt.Errorf("wallet tx id and matching reseller id are required")
+		}
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		for _, p := range pairs {
+			if err := db.putSealedTx(tx, bucketResellerWallets, p.Wallet.ResellerID, p.Wallet); err != nil {
+				return err
+			}
+			if p.Ledger != nil {
+				if err := db.putSealedTx(tx, bucketResellerWalletTx, p.Ledger.ID, *p.Ledger); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
 func (db *DB) SaveResellerWalletTx(tx ResellerWalletTx) error {
 	if tx.ID == "" || tx.ResellerID == "" {
 		return fmt.Errorf("wallet tx id and reseller id are required")

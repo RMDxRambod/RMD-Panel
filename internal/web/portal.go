@@ -59,11 +59,46 @@ func (ws *WebServer) portalEnabled() bool {
 	return ws.subSettings == nil || ws.subSettings.IsEnabled()
 }
 
-func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
-	if !ws.portalEnabled() {
-		http.NotFound(w, r)
-		return
+// deliveryLinkIdentity resolves a dashboard session presented on the
+// portal data route. The master panel's copy-card action sends its
+// session so the per-client delivery links stay fetchable for an
+// expired client or with the public portal switched off (round 9):
+// the public route alone dead-ended exactly the reseller-owned
+// cards that must never fall back to the master domain. No session
+// (or a viewer session, which never gets copy actions) keeps the
+// public behaviour untouched.
+func (ws *WebServer) deliveryLinkIdentity(r *http.Request) (service.SessionIdentity, bool) {
+	if ws.sessions == nil {
+		return service.SessionIdentity{}, false
 	}
+	tok := presentedSessionToken(r)
+	if tok == "" {
+		return service.SessionIdentity{}, false
+	}
+	id, ok := ws.sessions.Identity(tok)
+	if !ok || id.Role == roleViewer {
+		return service.SessionIdentity{}, false
+	}
+	return id, true
+}
+
+// canFetchDeliveryLinks: admin/operator sessions may fetch any
+// client's links; a reseller session only its own clients'.
+func canFetchDeliveryLinks(id service.SessionIdentity, client *database.Client) bool {
+	if client == nil {
+		return false
+	}
+	switch id.Role {
+	case roleAdmin, roleOperator, "":
+		return true
+	case roleReseller:
+		return client.OwnerResellerID != "" &&
+			strings.TrimPrefix(id.Username, "reseller:") == client.OwnerResellerID
+	}
+	return false
+}
+
+func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
@@ -75,21 +110,36 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 
 	// Failure-based rate limit: unknown-token guesses spend budget,
 	// successful reads never do (see service.PortalAttemptTracker).
+	// A dashboard session fetching delivery links is authenticated
+	// already and skips the public budget entirely.
+	identity, linkCaller := ws.deliveryLinkIdentity(r)
 	clientIP := netutil.ClientIP(r)
-	if ws.portalAttempts().Blocked(clientIP, token, service.PortalScopeRead) {
+	if !linkCaller && ws.portalAttempts().Blocked(clientIP, token, service.PortalScopeRead) {
 		writePortalRateLimited(w)
 		return
 	}
 	client, err := ws.clients.LookupByToken(token)
-	if err != nil {
-		if !errors.Is(err, database.ErrClientExpired) {
+	ownerFetch := linkCaller && canFetchDeliveryLinks(identity, client)
+	// The public portal switch closes this route for everyone
+	// except an owner session fetching delivery links; likewise an
+	// expired client stays a public 404 but its owner can still
+	// copy the card (to renew/deliver) without any master-domain
+	// fallback in the frontend.
+	if !ws.portalEnabled() && !ownerFetch {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil && !(ownerFetch && errors.Is(err, database.ErrClientExpired)) {
+		if !linkCaller && !errors.Is(err, database.ErrClientExpired) {
 			ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRead)
 		}
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"success":false,"error":"Invalid or expired subscription token"}`))
 		return
 	}
-	ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRead)
+	if !linkCaller {
+		ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRead)
+	}
 
 	// The portal page stays read-only even for an expired, suspended or
 	// quota-drained account; the registration API is where the gates bite.
@@ -143,6 +193,24 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	view.RegisterSecret = ""
 	view.Note = ""
 
+	// Per-client delivery links on the OWNER's domain: a
+	// reseller-owned client's card copied from the master panel
+	// used to carry the master subscription/DoH domain because
+	// the dashboard rebuilt links from /api/config. These are
+	// the same owner-domain links the bot delivers; they carry
+	// only the token the caller already presented. A reseller
+	// with no subscription domain of their own gets EMPTY links,
+	// never the master fallback subscriptionLinkForClient would
+	// otherwise produce: copying nothing beats leaking the
+	// master domain, and the panel says why.
+	subscriptionLink := ws.subscriptionLinkForClient(client)
+	registerLink := ws.registerLinkForClient(client)
+	dohURL := ws.dohURLForClient(client)
+	if client.OwnerResellerID != "" && ws.resellerSubDomain(client) == "" {
+		subscriptionLink, registerLink, dohURL = "", "", ""
+		serverHost = serverDNS
+	}
+
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":     true,
 		"client":      &view,
@@ -162,15 +230,9 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		"next_traffic_reset": view.NextTrafficReset,
 		"quota_exceeded":     view.QuotaExceeded,
 
-		// Per-client delivery links on the OWNER's domain: a
-		// reseller-owned client's card copied from the master panel
-		// used to carry the master subscription/DoH domain because
-		// the dashboard rebuilt links from /api/config. These are
-		// the same owner-domain links the bot delivers; they carry
-		// only the token the caller already presented.
-		"subscription_link": ws.subscriptionLinkForClient(client),
-		"register_link":     ws.registerLinkForClient(client),
-		"doh_url":           ws.dohURLForClient(client),
+		"subscription_link": subscriptionLink,
+		"register_link":     registerLink,
+		"doh_url":           dohURL,
 	})
 }
 
@@ -949,9 +1011,17 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		if p == "" {
 			continue
 		}
-		// Any real entry is an explicit selection, even one that
-		// resolves to nothing: it blocks inheritance in the matcher
-		// (hasPolicy), so the page must not claim "all games" for it.
+		// enable_downloads is the download switch, not a category:
+		// a downloads-only selection inherits every game in the
+		// matcher (hasPolicy, round 9), so it must not read as an
+		// explicit no-game selection here either.
+		if p == "enable_downloads" {
+			continue
+		}
+		// Any other real entry is an explicit selection, even one
+		// that resolves to nothing: it blocks inheritance in the
+		// matcher (hasPolicy), so the page must not claim
+		// "all games" for it.
 		explicit = true
 		if !matcher.IsGamePolicy(p) || !gameEnabled(p) {
 			continue

@@ -19,7 +19,7 @@ func TestRound5CorruptUsageLedgerPreserved(t *testing.T) {
 		t.Fatalf("corrupt ledger: l=%+v err=%v", l, err)
 	}
 	l.add(1000)
-	_ = l.flushLocked(time.Now())
+	l.flush()
 	got, _ := os.ReadFile(path)
 	if string(got) != string(corrupt) {
 		t.Fatalf("corrupt ledger overwritten: %s", got)

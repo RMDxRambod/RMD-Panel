@@ -516,7 +516,7 @@ func (ws *WebServer) emitPublicEvent(event string, data map[string]any) {
 	if len(entries) == 0 {
 		return
 	}
-	if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+	if err := ws.db.MutatePublicWebhookQueue(func(st *database.PublicAPIState) error {
 		st.Outbox = append(st.Outbox, entries...)
 		return nil
 	}); err != nil {
@@ -614,7 +614,7 @@ func (ws *WebServer) drainWebhookOutbox(sem chan struct{}) bool {
 		// must not launch the same entry again while this attempt
 		// is still in flight.
 		claimed := false
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		_ = ws.db.MutatePublicWebhookQueue(func(st *database.PublicAPIState) error {
 			for i := range st.Outbox {
 				if st.Outbox[i].ID == entry.ID && st.Outbox[i].NextAt <= now {
 					st.Outbox[i].NextAt = now + 60
@@ -655,7 +655,7 @@ func (ws *WebServer) attemptOutboxEntry(entry database.PublicWebhookOutbox, wh d
 		return
 	}
 	delay := webhookRetryDelays[delivery.Attempts]
-	_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+	_ = ws.db.MutatePublicWebhookQueue(func(st *database.PublicAPIState) error {
 		for i := range st.Outbox {
 			if st.Outbox[i].ID == entry.ID {
 				st.Outbox[i].Attempts = delivery.Attempts
@@ -667,7 +667,7 @@ func (ws *WebServer) attemptOutboxEntry(entry database.PublicWebhookOutbox, wh d
 }
 
 func (ws *WebServer) finishOutboxEntry(entry database.PublicWebhookOutbox, delivery database.PublicWebhookDelivery, record bool) {
-	_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+	_ = ws.db.MutatePublicWebhookQueue(func(st *database.PublicAPIState) error {
 		out := st.Outbox[:0]
 		for _, e := range st.Outbox {
 			if e.ID != entry.ID {
@@ -763,7 +763,7 @@ func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, dat
 	}
 	delivery.DurationMS = time.Since(start).Milliseconds()
 	if ws.db != nil {
-		if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		if err := ws.db.MutatePublicWebhookQueue(func(st *database.PublicAPIState) error {
 			st.Deliveries = append(st.Deliveries, delivery)
 			return nil
 		}); err != nil {

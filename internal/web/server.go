@@ -210,8 +210,12 @@ type WebServer struct {
 	// Broadcast worker (round 6, sales_broadcast_worker.go): one
 	// goroutine draining the durable per-scope queues outside
 	// salesBotMu.
-	broadcastMu         sync.Mutex
-	broadcastScopes     map[string]bool
+	broadcastMu     sync.Mutex
+	broadcastScopes map[string]bool
+	// broadcastCursor is the round-robin start offset into the
+	// sorted scope list (round 9): master ("") sorts first and
+	// used to drain every batch before reseller scopes got one.
+	broadcastCursor     int
 	broadcastWake       chan struct{}
 	broadcastWorkerOnce sync.Once
 }

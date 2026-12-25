@@ -173,6 +173,130 @@ validate_domain() {
     esac
 }
 
+# --- Round 9 preflight: domain/email/panel-port are collected
+# and validated BEFORE the reinstall wipe and before resolver/
+# firewall changes. They used to be asked in step 4, after the
+# old install was deleted: an invalid domain/email or an
+# occupied random port was discovered with the old install
+# already gone. Email was not validated at all and went
+# straight into a sed replacement (a &, / or " corrupted the
+# expression/JSON).
+ask_user() {
+    local prompt_msg="$1"
+    local default_val="$2"
+    local user_var=""
+    printf "%b" "${prompt_msg}" >&2
+    if [ -t 0 ]; then
+        read -r user_var || user_var=""
+    elif (exec </dev/tty) 2>/dev/null; then
+        read -r user_var </dev/tty 2>/dev/null || user_var=""
+    else
+        read -r user_var || user_var=""
+    fi
+    if [ -z "${user_var}" ]; then
+        echo "${default_val}"
+    else
+        echo "${user_var}"
+    fi
+}
+validate_email() {
+    # Empty is allowed (optional). Whitelist only: no sed/JSON
+    # metacharacters (& / " \ whitespace) can reach config.
+    [ -z "$1" ] && return 0
+    case "$1" in
+        *[!A-Za-z0-9@._%+-]*|*@*@*|@*|*@|*..*) return 1 ;;
+        *@*.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+port_is_free() {
+    case " 53 80 443 853 8080 8443 2099 5222 5223 8393 27017 3306 5432 6379 9000 10000 " in
+        *" $1 "*) return 1 ;;
+    esac
+    if command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | grep -Eq "[:.]$1[[:space:]]" && return 1
+        ss -uln 2>/dev/null | grep -Eq "[:.]$1[[:space:]]" && return 1
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        WPDNS_PROBE_PORT="$1" python3 -c '
+import os, socket, sys
+sock = socket.socket()
+try:
+    sock.bind(("0.0.0.0", int(os.environ["WPDNS_PROBE_PORT"])))
+except OSError:
+    raise SystemExit(1)
+sock.close()' 2>/dev/null
+        return $?
+    fi
+    return 0
+}
+USER_DOMAIN=""
+USER_EMAIL=""
+PANEL_PORT=""
+PREFLIGHT_DONE=0
+preflight_domain_email_port() {
+    EXISTING_DOMAIN=""
+    if [ -f "${INSTALL_DIR}/config.json" ]; then
+        EXISTING_DOMAIN=$(sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/config.json" | head -1)
+    fi
+    echo ""
+    echo -e "${BOLD}${YELLOW}Panel domain + HTTPS is REQUIRED.${NC}"
+    echo -e "${YELLOW}The dashboard will NOT be reachable as a bare IP over plain HTTP.${NC}"
+    echo -e "${YELLOW}Point an A record at ${PUBLIC_IP} first, then enter the domain.${NC}"
+    echo ""
+    if [ -n "${WHITEPRIVATEDNS_DOMAIN:-}" ]; then
+        if validate_domain "${WHITEPRIVATEDNS_DOMAIN}"; then
+            USER_DOMAIN="${WHITEPRIVATEDNS_DOMAIN}"
+            echo -e "  ${GREEN}✓ Using domain from WHITEPRIVATEDNS_DOMAIN: ${USER_DOMAIN}${NC}"
+        else
+            echo -e "${RED}[Error] WHITEPRIVATEDNS_DOMAIN='${WHITEPRIVATEDNS_DOMAIN}' is not a valid hostname. Nothing was changed.${NC}" >&2
+            exit 1
+        fi
+    else
+        _askTries=0
+        while [ -z "$USER_DOMAIN" ]; do
+            _askTries=$((_askTries + 1))
+            if [ "$_askTries" -gt 5 ]; then
+                echo -e "${RED}[Error] No panel domain provided after 5 attempts. Nothing was changed.${NC}" >&2
+                exit 1
+            fi
+            _default=""
+            [ -n "${EXISTING_DOMAIN}" ] && _default="${EXISTING_DOMAIN}"
+            USER_DOMAIN=$(ask_user " ${BOLD}${CYAN}? Panel domain (A record -> ${PUBLIC_IP}) e.g. dns.example.com${_default:+ [$_default]}: ${NC}" "${_default}")
+            if [ -z "$USER_DOMAIN" ]; then
+                echo -e "${RED}  A domain is required to continue. The panel cannot run on HTTP/IP.${NC}"
+            elif ! validate_domain "$USER_DOMAIN"; then
+                echo -e "${RED}  '${USER_DOMAIN}' is not a valid hostname.${NC}"
+                USER_DOMAIN=""
+            fi
+        done
+    fi
+    USER_EMAIL="${WHITEPRIVATEDNS_EMAIL:-}"
+    if [ -z "${USER_EMAIL}" ]; then
+        USER_EMAIL=$(ask_user " ${BOLD}${CYAN}? Admin email for Let's Encrypt (optional, press Enter to skip): ${NC}" "")
+    fi
+    if ! validate_email "${USER_EMAIL}"; then
+        echo -e "${RED}[Error] '${USER_EMAIL}' is not a valid email address. Nothing was changed.${NC}" >&2
+        exit 1
+    fi
+    # Panel port drawn and proven free NOW, before any wipe.
+    _port_tries=0
+    while [ "${_port_tries}" -lt 20 ]; do
+        _port_tries=$((_port_tries + 1))
+        PANEL_PORT="$(shuf -i 20000-60000 -n 1 2>/dev/null || awk 'BEGIN{srand();print int(20000+rand()*40000)}')"
+        if port_is_free "${PANEL_PORT}"; then
+            break
+        fi
+        PANEL_PORT=""
+    done
+    if [ -z "${PANEL_PORT}" ]; then
+        echo -e "${RED}[Error] Could not find a free panel port. Nothing was changed.${NC}" >&2
+        exit 1
+    fi
+    PREFLIGHT_DONE=1
+}
+
 # ==============================================================================
 # STEP 1: LOCATE OFFLINE BINARY
 # ==============================================================================
@@ -208,6 +332,30 @@ if [ "${ELF_MAGIC}" != "7f454c46" ]; then
     echo -e "${RED}[Error] Offline binary is not a Linux ELF binary; nothing was installed.${NC}"
     exit 1
 fi
+# Round 9: checksum is MANDATORY and verified BEFORE chmod or
+# executing the bundle binary. It used to be optional ("if the
+# package carries one") and checked only after -version had
+# already run the unverified binary as root.
+SUMS_FILE=""
+for sums in "${SCRIPT_DIR}/SHA256SUMS.txt" "./SHA256SUMS.txt" \
+            "${SCRIPT_DIR}/checksums.txt" "./checksums.txt"; do
+    if [ -f "${sums}" ] && [ ! -L "${sums}" ]; then
+        SUMS_FILE="${sums}"
+        break
+    fi
+done
+if [ -z "${SUMS_FILE}" ]; then
+    echo -e "${RED}[Error] SHA256SUMS.txt missing from the offline package; refusing to run an unverified binary. Nothing was installed.${NC}"
+    exit 1
+fi
+EXPECTED_SHA="$(awk -v a="rmd-panel-linux-${BIN_ARCH}" -v b="$(basename "${SRC_BIN}")" \
+    '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == a || f == b) print $1 }' "${SUMS_FILE}" | head -n 1)"
+ACTUAL_SHA="$(sha256sum "${SRC_BIN}" | awk '{print $1}')"
+if [[ ! "${EXPECTED_SHA}" =~ ^[a-fA-F0-9]{64}$ ]] || [ "${EXPECTED_SHA,,}" != "${ACTUAL_SHA,,}" ]; then
+    echo -e "${RED}[Error] Offline binary checksum does not match ${SUMS_FILE}; nothing was installed.${NC}"
+    exit 1
+fi
+echo -e "  ${GREEN}✓ Offline binary checksum verified (${SUMS_FILE})${NC}"
 chmod +x "${SRC_BIN}" 2>/dev/null || true
 VERSION_JSON=""
 for candidate in "${SCRIPT_DIR}/version.json" "./version.json"; do
@@ -235,21 +383,6 @@ case "${BIN_VERSION_OUT}" in
         exit 1
         ;;
 esac
-# If the package carries a checksum file, it MUST verify.
-for sums in "${SCRIPT_DIR}/SHA256SUMS.txt" "./SHA256SUMS.txt" \
-            "${SCRIPT_DIR}/checksums.txt" "./checksums.txt"; do
-    if [ -f "${sums}" ]; then
-        EXPECTED_SHA="$(awk -v a="rmd-panel-linux-${BIN_ARCH}" -v b="$(basename "${SRC_BIN}")" \
-            '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == a || f == b) print $1 }' "${sums}" | head -n 1)"
-        ACTUAL_SHA="$(sha256sum "${SRC_BIN}" | awk '{print $1}')"
-        if [[ ! "${EXPECTED_SHA}" =~ ^[a-fA-F0-9]{64}$ ]] || [ "${EXPECTED_SHA,,}" != "${ACTUAL_SHA,,}" ]; then
-            echo -e "${RED}[Error] Offline binary checksum does not match ${sums}; nothing was installed.${NC}"
-            exit 1
-        fi
-        echo -e "  ${GREEN}✓ Offline binary checksum verified (${sums})${NC}"
-        break
-    fi
-done
 # Required package files, checked before any wipe.
 for required in config.example.json scripts/restore.sh scripts/uninstall.sh; do
     if [ ! -f "${SCRIPT_DIR}/${required}" ] && [ ! -f "./${required}" ]; then
@@ -267,6 +400,9 @@ echo -e "  ${GREEN}✓ Found offline binary: ${SRC_BIN} (${BIN_VERSION_OUT})${NC
 # This installer does not perform an in-place upgrade.
 # ==============================================================================
 PREV_VERSION=""
+# Round 9: collect/validate domain, email and a free panel
+# port before anything is stopped, archived or wiped.
+preflight_domain_email_port
 
 if [ -f "${INSTALL_DIR}/whiteprivatedns" ] || [ -f "${INSTALL_DIR}/config.json" ] || [ -f "${INSTALL_DIR}/data.db" ] || [ -f "${INSTALL_DIR}/master.key" ] || systemctl is-active --quiet whiteprivatedns 2>/dev/null || systemctl is-enabled --quiet whiteprivatedns 2>/dev/null; then
     if [ -x "${INSTALL_DIR}/whiteprivatedns" ]; then
@@ -344,6 +480,23 @@ if [ -f "${INSTALL_DIR}/whiteprivatedns" ] || [ -f "${INSTALL_DIR}/config.json" 
         exit 1
     fi
 
+    # Round 9: preserve resolver/firewall markers across the
+    # wipe. Deleting them made the reinstall record the
+    # already-modified resolver as "original" and forget the
+    # firewall rules it opened, so uninstall could restore
+    # neither. Only regular non-symlink markers are carried.
+    PRESERVED_RESOLV_MARKER=""
+    PRESERVED_FIREWALL_MARKER=""
+    if [ -f "${INSTALL_DIR}/.resolv-backup" ] && [ ! -L "${INSTALL_DIR}/.resolv-backup" ]; then
+        PRESERVED_RESOLV_MARKER="$(mktemp /tmp/whiteprivatedns-resolv-marker.XXXXXX)"
+        cp -f "${INSTALL_DIR}/.resolv-backup" "${PRESERVED_RESOLV_MARKER}"
+        chmod 600 "${PRESERVED_RESOLV_MARKER}"
+    fi
+    if [ -f "${INSTALL_DIR}/.firewall-backup" ] && [ ! -L "${INSTALL_DIR}/.firewall-backup" ]; then
+        PRESERVED_FIREWALL_MARKER="$(mktemp /tmp/whiteprivatedns-firewall-marker.XXXXXX)"
+        cp -f "${INSTALL_DIR}/.firewall-backup" "${PRESERVED_FIREWALL_MARKER}"
+        chmod 600 "${PRESERVED_FIREWALL_MARKER}"
+    fi
     rm -rf "${INSTALL_DIR}"
     echo -e "  ${GREEN}\u2713 Previous install fully removed — installing from scratch${NC}"
 fi
@@ -352,6 +505,17 @@ fi
 # rest of this script writes into must exist either way.
 install -d -o root -g root -m 0755 "${INSTALL_DIR}"
 install -d -o root -g root -m 0700 "${INSTALL_DIR}/certs"
+# Restore preserved markers into the fresh tree (round 9).
+if [ -n "${PRESERVED_RESOLV_MARKER:-}" ] && [ -f "${PRESERVED_RESOLV_MARKER}" ]; then
+    install -o root -g root -m 0600 "${PRESERVED_RESOLV_MARKER}" \
+        "${INSTALL_DIR}/.resolv-backup"
+    rm -f "${PRESERVED_RESOLV_MARKER}"
+fi
+if [ -n "${PRESERVED_FIREWALL_MARKER:-}" ] && [ -f "${PRESERVED_FIREWALL_MARKER}" ]; then
+    install -o root -g root -m 0600 "${PRESERVED_FIREWALL_MARKER}" \
+        "${INSTALL_DIR}/.firewall-backup"
+    rm -f "${PRESERVED_FIREWALL_MARKER}"
+fi
 
 # Copy binary atomically
 cp -f "${SRC_BIN}" "${INSTALL_DIR}/whiteprivatedns.new"
@@ -415,12 +579,20 @@ if [ -n "${FRESH_CONFIG_SOURCE}" ]; then
     # ports (53/80/443/853) stay exactly where the protocols say they are.
     # Every install takes this branch now: a safe install always generates
     # a fresh config, so every install also draws a fresh panel port.
-    PANEL_PORT="$(shuf -i 20000-60000 -n 1 2>/dev/null || awk 'BEGIN{srand();print int(20000+rand()*40000)}')"
-    # Avoid the handful of high ports with common occupants: nothing exotic,
-    # just the ones a default VPS image tends to run.
-    for _busy in 27017 3306 5432 6379 8080 8443 9000 10000; do
-        if [ "${PANEL_PORT}" = "${_busy}" ]; then PANEL_PORT=28443; break; fi
-    done
+    # Port was drawn and proven free in preflight (round 9),
+    # before the wipe; do not redraw here.
+    if [ -z "${PANEL_PORT:-}" ] || ! port_is_free "${PANEL_PORT}"; then
+        _port_tries=0
+        PANEL_PORT=""
+        while [ "${_port_tries}" -lt 20 ]; do
+            _port_tries=$((_port_tries + 1))
+            _candidate="$(shuf -i 20000-60000 -n 1 2>/dev/null || awk 'BEGIN{srand();print int(20000+rand()*40000)}')"
+            if port_is_free "${_candidate}"; then
+                PANEL_PORT="${_candidate}"; break
+            fi
+        done
+        [ -n "${PANEL_PORT}" ] || { echo -e "${RED}[Error] Could not find a free panel port.${NC}"; exit 1; }
+    fi
     sed -i "s|\"web_port\": [0-9]*|\"web_port\": ${PANEL_PORT}|" "${INSTALL_DIR}/config.json"
     echo -e "  ${CYAN}Panel management port for this install: ${BOLD}${PANEL_PORT}${NC}"
 
@@ -477,6 +649,7 @@ EOF
     # The marker records what was there beforehand; scripts/uninstall.sh reads it to put
     # the original resolver back.
     RESOLV_MARKER="${INSTALL_DIR}/.resolv-backup"
+    if [ -L "${RESOLV_MARKER}" ]; then rm -f "${RESOLV_MARKER}"; fi
     if [ ! -f "${RESOLV_MARKER}" ]; then
         if [ -L /etc/resolv.conf ]; then
             printf 'symlink\n%s\n' "$(readlink /etc/resolv.conf)" > "${RESOLV_MARKER}"
@@ -578,95 +751,51 @@ echo -e "${YELLOW}│ A panel domain with HTTPS is REQUIRED (Let's Encrypt).    
 echo -e "${YELLOW}│ The dashboard is NOT reachable as a bare IP over plain HTTP.           │${NC}"
 echo -e "${YELLOW}└────────────────────────────────────────────────────────────────────────┘${NC}"
 
-# Helper for reading user input cleanly in piped or interactive bash.
-# Order: real terminal → /dev/tty → plain stdin. The plain-stdin fallback is
-# what keeps `curl | bash` and other non-tty runs from looping forever on a
-# mandatory question: without it, every read returns "" and a required-input
-# while-loop spins eternally (the exact failure seen in the field).
-ask_user() {
-    local prompt_msg="$1"
-    local default_val="$2"
-    local user_var=""
-
-    printf "%b" "${prompt_msg}" >&2
-    if [ -t 0 ]; then
-        read -r user_var || user_var=""
-    elif (exec </dev/tty) 2>/dev/null; then
-        read -r user_var </dev/tty 2>/dev/null || user_var=""
-    else
-        read -r user_var || user_var=""
-    fi
-
-    if [ -z "${user_var}" ]; then
-        echo "${default_val}"
-    else
-        echo "${user_var}"
-    fi
-}
-
-USER_DOMAIN=""
-USER_EMAIL=""
-IS_HTTPS=false
-
-# Panel exposure policy (mandatory): the dashboard is an admin surface and is
-# never served as a bare IP over plain HTTP. A domain + Let's Encrypt is
-# REQUIRED; the installer loops until a domain is provided. Skipping is not
-# offered (v2.2.0 installer contract).
-#
-# The existing config's domain is offered as the default so an upgrade only
-# needs Enter, and WHITEPRIVATEDNS_DOMAIN covers every shell with no terminal — an
-# offline bundle is often run from a provisioning script.
-EXISTING_DOMAIN=""
+# Domain/email were collected and validated in preflight,
+# before the wipe (round 9); step 4 only writes them. The
+# write goes through python3 json when available so no value
+# can break out of its JSON string; the sed fallback only
+# ever sees whitelist-validated domain/email values.
+if [ "${PREFLIGHT_DONE:-0}" != "1" ]; then
+    preflight_domain_email_port
+fi
 if [ -f "${INSTALL_DIR}/config.json" ]; then
-    EXISTING_DOMAIN=$(sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/config.json" | head -1)
-fi
-
-echo ""
-echo -e "${BOLD}${YELLOW}Panel domain + HTTPS is REQUIRED.${NC}"
-echo -e "${YELLOW}The dashboard will NOT be reachable as a bare IP over plain HTTP.${NC}"
-echo -e "${YELLOW}Point an A record at ${PUBLIC_IP} first, then enter the domain.${NC}"
-echo ""
-
-if [ -n "${WHITEPRIVATEDNS_DOMAIN:-}" ]; then
-    if validate_domain "${WHITEPRIVATEDNS_DOMAIN}"; then
-        USER_DOMAIN="${WHITEPRIVATEDNS_DOMAIN}"
-        echo -e "  ${GREEN}✓ Using domain from WHITEPRIVATEDNS_DOMAIN: ${USER_DOMAIN}${NC}"
+    if command -v python3 >/dev/null 2>&1; then
+        WPDNS_CFG="${INSTALL_DIR}/config.json" \
+        WPDNS_DOMAIN="${USER_DOMAIN}" WPDNS_EMAIL="${USER_EMAIL}" \
+        python3 - <<'PYEOF' || true
+import json, os, tempfile
+path = os.environ["WPDNS_CFG"]
+with open(path, encoding="utf-8") as fh:
+    cfg = json.load(fh)
+def set_nested(cfg, key, value):
+    for section in cfg.values():
+        if isinstance(section, dict) and key in section:
+            section[key] = value
+            return True
+    return False
+set_nested(cfg, "domain", os.environ["WPDNS_DOMAIN"])
+set_nested(cfg, "email", os.environ["WPDNS_EMAIL"])
+set_nested(cfg, "auto_cert", True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PYEOF
     else
-        echo -e "${RED}[Error] WHITEPRIVATEDNS_DOMAIN='${WHITEPRIVATEDNS_DOMAIN}' is not a valid hostname.${NC}" >&2
-        echo -e "${YELLOW}Expected a bare name such as dns.example.com -- no scheme, port or path.${NC}" >&2
-        exit 1
+        sed -i "s/\"domain\": .*/\"domain\": \"${USER_DOMAIN}\",/" "${INSTALL_DIR}/config.json" || true
+        sed -i "s/\"email\": .*/\"email\": \"${USER_EMAIL}\",/" "${INSTALL_DIR}/config.json" || true
+        sed -i "s/\"auto_cert\": .*/\"auto_cert\": true,/" "${INSTALL_DIR}/config.json" || true
     fi
-else
-    _askTries=0
-    while [ -z "$USER_DOMAIN" ]; do
-        _askTries=$((_askTries + 1))
-        if [ "$_askTries" -gt 5 ]; then
-            echo -e "${RED}[Error] No panel domain provided after 5 attempts.${NC}" >&2
-            echo -e "${YELLOW}The panel cannot run without a domain (HTTPS is mandatory).${NC}" >&2
-            echo -e "${YELLOW}Point an A record at this server, then re-run: sudo ./install.sh${NC}" >&2
-            exit 1
-        fi
-        _default=""
-        [ -n "${EXISTING_DOMAIN}" ] && _default="${EXISTING_DOMAIN}"
-        USER_DOMAIN=$(ask_user " ${BOLD}${CYAN}? Panel domain (A record -> ${PUBLIC_IP}) e.g. dns.example.com${_default:+ [$_default]}: ${NC}" "${_default}")
-        if [ -z "$USER_DOMAIN" ]; then
-            echo -e "${RED}  A domain is required to continue. The panel cannot run on HTTP/IP.${NC}"
-        elif ! validate_domain "$USER_DOMAIN"; then
-            echo -e "${RED}  '${USER_DOMAIN}' is not a valid hostname.${NC}"
-            echo -e "${YELLOW}  Enter a bare name such as dns.example.com -- no https://, no port, no path.${NC}"
-            USER_DOMAIN=""
-        fi
-    done
-fi
-USER_EMAIL="${WHITEPRIVATEDNS_EMAIL:-}"
-if [ -z "${USER_EMAIL}" ]; then
-    USER_EMAIL=$(ask_user " ${BOLD}${CYAN}? Admin email for Let's Encrypt (optional, press Enter to skip): ${NC}" "")
-fi
-
-if [ -f "${INSTALL_DIR}/config.json" ]; then
-    sed -i "s/\"domain\": .*/\"domain\": \"${USER_DOMAIN}\",/" "${INSTALL_DIR}/config.json" || true
-    sed -i "s/\"email\": .*/\"email\": \"${USER_EMAIL}\",/" "${INSTALL_DIR}/config.json" || true
-    sed -i "s/\"auto_cert\": .*/\"auto_cert\": true,/" "${INSTALL_DIR}/config.json" || true
 fi
 IS_HTTPS=true
 echo -e "  ${GREEN}? Custom domain '${USER_DOMAIN}' configured with HTTPS (mandatory).${NC}"

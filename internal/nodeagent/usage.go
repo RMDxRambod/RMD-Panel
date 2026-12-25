@@ -33,7 +33,15 @@ type usageLedgerFile struct {
 // customer can never be counted under another logical node sharing the
 // same gateway process.
 type tenantUsageLedger struct {
-	mu        sync.Mutex
+	mu sync.Mutex
+	// flushMu serialises the actual file write, which happens
+	// OUTSIDE mu (round 9): add() is on the relay path and
+	// snapshot() on the DNS route/cap path, so a write+fsync
+	// under mu stalled both on a slow disk.
+	flushMu sync.Mutex
+	// writeFile is writeFileAtomic0600; a test seam to block
+	// the flush and prove add/snapshot stay responsive.
+	writeFile func(string, []byte) error
 	path      string
 	now       func() time.Time
 	total     uint64
@@ -59,6 +67,7 @@ func loadTenantUsageLedger(path string) (*tenantUsageLedger, error) {
 	l := &tenantUsageLedger{
 		path:      path,
 		now:       time.Now,
+		writeFile: writeFileAtomic0600,
 		days:      map[string]uint64{},
 		months:    map[string]uint64{},
 		lastFlush: time.Now(),
@@ -121,7 +130,6 @@ func (l *tenantUsageLedger) add(delta uint64) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	now := l.now()
 	addCapped := func(v uint64) uint64 {
 		if math.MaxUint64-v < delta {
@@ -135,10 +143,14 @@ func (l *tenantUsageLedger) add(delta uint64) {
 	l.pending = addCapped(l.pending)
 	// Flush at most every few seconds (or per megabyte) so a busy relay
 	// does not rewrite the file per packet, while a crash loses only a
-	// few seconds of accounting.
-	if (l.pending >= 1<<20 || now.Sub(l.lastFlush) >= 5*time.Second) &&
-		l.flushDueLocked(now) {
-		_ = l.flushLocked(now)
+	// few seconds of accounting. The write itself runs after mu
+	// is released (round 9); if a flush is already in flight this
+	// add simply leaves its bytes pending for the next one.
+	due := (l.pending >= 1<<20 || now.Sub(l.lastFlush) >= 5*time.Second) &&
+		l.flushDueLocked(now)
+	l.mu.Unlock()
+	if due {
+		l.flushOutsideMu(now, false)
 	}
 }
 
@@ -163,17 +175,14 @@ func (l *tenantUsageLedger) snapshotAndFlush() usageSnapshot {
 	if l == nil {
 		return usageSnapshot{}
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	now := l.now()
-	if l.pending > 0 && l.flushDueLocked(now) {
-		_ = l.flushLocked(now)
+	l.mu.Lock()
+	due := l.pending > 0 && l.flushDueLocked(now)
+	l.mu.Unlock()
+	if due {
+		l.flushOutsideMu(now, false)
 	}
-	return usageSnapshot{
-		Today: l.days[usageDayKey(now)],
-		Month: l.months[usageMonthKey(now)],
-		Total: l.total,
-	}
+	return l.snapshot()
 }
 
 // flush is the close/shutdown path: one final attempt is made even
@@ -182,11 +191,7 @@ func (l *tenantUsageLedger) flush() {
 	if l == nil {
 		return
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.pending > 0 {
-		_ = l.flushLocked(l.now())
-	}
+	l.flushOutsideMu(l.now(), true)
 }
 
 // flushDueLocked reports whether a (non-final) flush may be attempted
@@ -208,15 +213,33 @@ func (l *tenantUsageLedger) flushDueLocked(now time.Time) bool {
 	return !now.Before(l.lastAttempt.Add(backoff))
 }
 
-func (l *tenantUsageLedger) flushLocked(now time.Time) error {
+// flushOutsideMu performs one ledger write without holding mu:
+// the file image is prepared under mu (prune + copy + marshal),
+// written+fsynced under flushMu only, and the outcome folded
+// back under mu. Bytes added during the write stay pending.
+// Non-final flushes never queue behind an in-flight one.
+func (l *tenantUsageLedger) flushOutsideMu(now time.Time, final bool) {
+	if final {
+		l.flushMu.Lock()
+	} else if !l.flushMu.TryLock() {
+		return
+	}
+	defer l.flushMu.Unlock()
+
+	l.mu.Lock()
+	if l.pending == 0 && !final {
+		l.mu.Unlock()
+		return
+	}
 	l.lastAttempt = now
 	if l.broken {
-		l.flushFailures++
 		// Never overwrite the preserved corrupt ledger with this
 		// run's partial totals. Back off so add() does not retry
 		// the write per packet.
+		l.flushFailures++
 		l.lastFlush = now
-		return fmt.Errorf("usage ledger %s is corrupt and preserved; not overwriting", l.path)
+		l.mu.Unlock()
+		return
 	}
 	// Bound the file: keep roughly thirteen months of days and three
 	// years of months. The all-time total is stored separately and is
@@ -233,26 +256,47 @@ func (l *tenantUsageLedger) flushLocked(now time.Time) error {
 			delete(l.months, k)
 		}
 	}
+	days := make(map[string]uint64, len(l.days))
+	for k, v := range l.days {
+		days[k] = v
+	}
+	months := make(map[string]uint64, len(l.months))
+	for k, v := range l.months {
+		months[k] = v
+	}
+	total := l.total
+	pendingAtSnapshot := l.pending
+	writeFile := l.writeFile
+	if writeFile == nil {
+		writeFile = writeFileAtomic0600
+	}
+	l.mu.Unlock()
+
 	data, err := json.MarshalIndent(usageLedgerFile{
-		TotalBytes: l.total,
-		Days:       l.days,
-		Months:     l.months,
+		TotalBytes: total,
+		Days:       days,
+		Months:     months,
 		UpdatedAt:  now.Unix(),
 	}, "", "  ")
-	if err != nil {
-		l.flushFailures++
-		return err
+	if err == nil {
+		err = writeFile(l.path, append(data, '\n'))
 	}
-	if err := writeFileAtomic0600(l.path, append(data, '\n')); err != nil {
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err != nil {
 		// Back off (flushDueLocked, from lastAttempt): without
 		// this, a failing flush (full disk) retries a full file
 		// write+fsync on every relayed packet and report.
 		l.flushFailures++
 		l.lastFlush = now
-		return err
+		return
 	}
-	l.pending = 0
+	if l.pending >= pendingAtSnapshot {
+		l.pending -= pendingAtSnapshot
+	} else {
+		l.pending = 0
+	}
 	l.lastFlush = now
 	l.flushFailures = 0
-	return nil
 }

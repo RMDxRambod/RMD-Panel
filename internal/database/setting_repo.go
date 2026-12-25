@@ -146,6 +146,7 @@ var objectSettingKeys = map[string]bool{
 	"update_settings": true, "subscription_logo": true,
 	"sales_bot_state": true, "payg_settings": true,
 	"sub_themes": true, "public_api": true, "ip_cert": true,
+	"public_api_outbox": true,
 }
 
 func validateSettingSchema(key string, raw json.RawMessage) error {

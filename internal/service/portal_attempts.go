@@ -57,7 +57,17 @@ type PortalAttemptTracker struct {
 	maxPerToken  int
 	maxPerSource int
 	maxTracked   int
+	// Round 9, same rule as the login tracker: amortised sweep,
+	// no eviction of live buckets, and an overflow counter for
+	// failures from sources that could not be tracked because
+	// the map is full — sustained overflow blocks untracked
+	// sources instead of letting a distributed flood rotate
+	// fresh keys past every cap.
+	lastSweep time.Time
+	overflow  []time.Time
 }
+
+const portalOverflowLimit = 300
 
 func NewPortalAttemptTracker() *PortalAttemptTracker {
 	return &PortalAttemptTracker{
@@ -93,8 +103,26 @@ func (t *PortalAttemptTracker) Blocked(ip, token, scope string) bool {
 	tok := portalTokenKey(ip, token, scope)
 	t.pruneLocked(src, now)
 	t.pruneLocked(tok, now)
-	return len(t.failures[src]) >= t.maxPerSource ||
-		len(t.failures[tok]) >= t.maxPerToken
+	if len(t.failures[src]) >= t.maxPerSource ||
+		len(t.failures[tok]) >= t.maxPerToken {
+		return true
+	}
+	if _, tracked := t.failures[src]; !tracked {
+		return t.overflowFreshLocked(now) >= portalOverflowLimit
+	}
+	return false
+}
+
+func (t *PortalAttemptTracker) overflowFreshLocked(now time.Time) int {
+	cutoff := now.Add(-t.window)
+	kept := t.overflow[:0]
+	for _, ts := range t.overflow {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	t.overflow = kept
+	return len(kept)
 }
 
 // RecordFailure counts one authentication failure in both buckets.
@@ -105,27 +133,43 @@ func (t *PortalAttemptTracker) RecordFailure(ip, token, scope string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
-	for _, key := range []string{portalSourceKey(ip), portalTokenKey(ip, token, scope)} {
+	src, tok := portalSourceKey(ip), portalTokenKey(ip, token, scope)
+	_, srcTracked := t.failures[src]
+	_, tokTracked := t.failures[tok]
+	need := 0
+	if !srcTracked {
+		need++
+	}
+	if !tokTracked {
+		need++
+	}
+	if need > 0 && len(t.failures)+need > t.maxTracked {
+		if now.Sub(t.lastSweep) >= t.window/20 {
+			t.lastSweep = now
+			t.sweepLocked(now)
+		}
+		if len(t.failures)+need > t.maxTracked {
+			// Full of live buckets: count the failure in the
+			// overflow bucket; already-tracked buckets still
+			// record normally.
+			t.overflowFreshLocked(now)
+			if len(t.overflow) <= portalOverflowLimit {
+				t.overflow = append(t.overflow, now)
+			}
+			if srcTracked {
+				t.failures[src] = append(t.failures[src], now)
+				t.pruneLocked(src, now)
+			}
+			if tokTracked {
+				t.failures[tok] = append(t.failures[tok], now)
+				t.pruneLocked(tok, now)
+			}
+			return
+		}
+	}
+	for _, key := range []string{src, tok} {
 		t.failures[key] = append(t.failures[key], now)
 		t.pruneLocked(key, now)
-	}
-	if len(t.failures) > t.maxTracked {
-		t.sweepLocked(now)
-	}
-	// Hard cap, same rule as the login tracker: evict buckets that are
-	// not yet blocking, never a blocked one, so a flood of fresh keys
-	// cannot unlock anyone or grow the map without bound.
-	for k, v := range t.failures {
-		if len(t.failures) <= t.maxTracked {
-			break
-		}
-		limit := t.maxPerToken
-		if len(k) > 4 && k[:4] == "src:" {
-			limit = t.maxPerSource
-		}
-		if len(v) < limit {
-			delete(t.failures, k)
-		}
 	}
 }
 

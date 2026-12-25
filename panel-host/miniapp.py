@@ -57,6 +57,44 @@ IDEM_PENDING_TTL = 180
 # How long a concurrent duplicate waits for the owner to finish
 # before answering 409 instead of executing a second time.
 IDEM_WAIT_SECONDS = 30
+# Stored idempotency rows are bounded, not just aged out: a
+# buyer minting fresh keys must not grow the table without
+# limit inside the retention window. Oldest completed rows are
+# pruned past these caps (pending claims are never pruned by
+# count; they expire via IDEM_PENDING_TTL takeover).
+IDEM_MAX_ROWS_PER_USER = 200
+IDEM_MAX_ROWS_TOTAL = 20000
+# Completed responses replay for this long, then the row is
+# pruned: long enough for lost-response retries, short enough
+# that stored results do not linger for a week.
+IDEM_RETENTION_SECONDS = 2 * 86400
+# Keys whose values are credentials / one-time links. They are
+# returned to the buyer in the live response but never stored
+# in (or replayed from) the idempotency table: a replay gets
+# the status/order code/message and the buyer re-reads the
+# subscription/panel from bootstrap instead of a week-old
+# plaintext copy sitting in the DB.
+IDEM_SENSITIVE_KEYS = frozenset((
+    "delivery", "payment_url", "reg_password",
+    "subscription_url", "password", "token", "login_url"))
+IDEM_STORED_TEXT_MAX = 500
+
+
+def _idem_stored_response(response):
+    """The copy of a result that may be persisted/replayed."""
+    if isinstance(response, dict):
+        out = {}
+        for key, value in response.items():
+            if key in IDEM_SENSITIVE_KEYS:
+                continue
+            out[key] = _idem_stored_response(value)
+        return out
+    if isinstance(response, (list, tuple)):
+        return [_idem_stored_response(v) for v in response]
+    if isinstance(response, str) and \
+            len(response) > IDEM_STORED_TEXT_MAX:
+        return response[:IDEM_STORED_TEXT_MAX]
+    return response
 
 
 def esc(value):
@@ -101,6 +139,15 @@ def ensure_tables(conn):
                 ).fetchall()}
                 if column not in cols:
                     raise
+    # Retention/cap pruning deletes oldest-first by created_at;
+    # without these it is a full scan on the claim path.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_miniapp_idem_created "
+        "ON miniapp_idempotency(created_at)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_miniapp_idem_user_created "
+        "ON miniapp_idempotency(scope, telegram_user_id, "
+        "created_at)")
 
 
 def miniapp_enabled(settings):
@@ -320,6 +367,51 @@ class MiniApp:
                 "کلید تکرار درخواست با درخواست دیگری استفاده "
                 "شده است؛ دوباره تلاش کنید.", 409)
 
+    def _idem_prune(self, conn, user_id, now, reserve_room=0,
+                    keep_key=None):
+        """Bound stored rows: retention + per-user/global caps.
+
+        Oldest completed rows go first. ``reserve_room`` leaves
+        space for the row about to be claimed so the table
+        lands at the cap, not one past it. Abandoned pending
+        claims (no heartbeat for a day) are dropped too; live
+        claims keep created_at fresh via the heartbeat.
+        Caller owns the transaction/commit.
+        """
+        conn.execute(
+            "DELETE FROM miniapp_idempotency WHERE state='done' "
+            "AND created_at<?",
+            (now - IDEM_RETENTION_SECONDS,))
+        # Never prune the claim this caller is taking over.
+        conn.execute(
+            "DELETE FROM miniapp_idempotency WHERE "
+            "state='pending' AND created_at<? AND NOT "
+            "(scope=? AND telegram_user_id=? AND idem_key=?)",
+            (now - 86400, self.scope, str(user_id),
+             keep_key or ""))
+        user_cap = max(0, IDEM_MAX_ROWS_PER_USER - reserve_room)
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM miniapp_idempotency "
+            "WHERE scope=? AND telegram_user_id=?",
+            (self.scope, str(user_id))).fetchone()["c"]
+        if count > user_cap:
+            conn.execute(
+                "DELETE FROM miniapp_idempotency WHERE rowid IN ("
+                "SELECT rowid FROM miniapp_idempotency WHERE "
+                "scope=? AND telegram_user_id=? AND state='done' "
+                "ORDER BY created_at ASC, rowid ASC LIMIT ?)",
+                (self.scope, str(user_id), count - user_cap))
+        total_cap = max(0, IDEM_MAX_ROWS_TOTAL - reserve_room)
+        total = conn.execute(
+            "SELECT COUNT(*) AS c FROM miniapp_idempotency"
+        ).fetchone()["c"]
+        if total > total_cap:
+            conn.execute(
+                "DELETE FROM miniapp_idempotency WHERE rowid IN ("
+                "SELECT rowid FROM miniapp_idempotency WHERE "
+                "state='done' ORDER BY created_at ASC, rowid ASC "
+                "LIMIT ?)", (total - total_cap,))
+
     def _idem_reserve(self, conn, user_id, key, action="",
                       fingerprint=""):
         """Claim an idempotency key atomically before executing.
@@ -347,7 +439,10 @@ class MiniApp:
             now = self.app.now()
             if row is not None and row["state"] == "done":
                 try:
-                    return json.loads(row["response_json"]), None
+                    # Legacy rows may still hold a sensitive
+                    # response; never replay it back out.
+                    return _idem_stored_response(
+                        json.loads(row["response_json"])), None
                 except ValueError:
                     raise MiniAppError(
                         "این درخواست قبلاً انجام شده است؛ نتیجه "
@@ -369,7 +464,8 @@ class MiniApp:
                 now = self.app.now()
                 if row is not None and row["state"] == "done":
                     try:
-                        cached = json.loads(row["response_json"])
+                        cached = _idem_stored_response(
+                            json.loads(row["response_json"]))
                     except ValueError:
                         conn.rollback()
                         raise MiniAppError(
@@ -383,6 +479,9 @@ class MiniApp:
                         IDEM_PENDING_TTL:
                     conn.rollback()
                     continue
+                self._idem_prune(conn, user_id, now,
+                                 reserve_room=1 if row is None
+                                 else 0, keep_key=key)
                 if row is None:
                     conn.execute(
                         "INSERT INTO miniapp_idempotency(scope,"
@@ -450,7 +549,8 @@ class MiniApp:
             "response_json=? WHERE scope=? AND "
             "telegram_user_id=? AND idem_key=? AND "
             "claim_token=?",
-            (json.dumps(response, ensure_ascii=False), self.scope,
+            (json.dumps(_idem_stored_response(response),
+                        ensure_ascii=False), self.scope,
              str(user_id), key, claim_token))
 
     def _idem_uncheckpoint(self, conn):
@@ -475,12 +575,10 @@ class MiniApp:
             "response_json=? WHERE scope=? AND "
             "telegram_user_id=? AND idem_key=? AND "
             "claim_token=?",
-            (json.dumps(response, ensure_ascii=False), self.scope,
+            (json.dumps(_idem_stored_response(response),
+                        ensure_ascii=False), self.scope,
              str(user_id), key, claim_token))
-        conn.execute(
-            "DELETE FROM miniapp_idempotency WHERE created_at<? "
-            "AND state='done'",
-            (self.app.now() - 7 * 86400,))
+        self._idem_prune(conn, user_id, self.app.now())
         conn.commit()
         return cur.rowcount > 0
 
@@ -580,6 +678,15 @@ class MiniApp:
         except Exception:
             return None
 
+    def _trial_claimed(self, conn, scope, user_id):
+        try:
+            return conn.execute(
+                "SELECT 1 FROM dns_trial_claims WHERE scope=? "
+                "AND telegram_user_id=?",
+                (scope, str(user_id))).fetchone() is not None
+        except Exception:
+            return False
+
     def _panel_json(self, conn, user_id):
         if self.scope != MAIN:
             return None
@@ -617,9 +724,15 @@ class MiniApp:
             "sellable": sellable, "card": card, "panel": panel,
             "cap_reached": dns_sales.panel_sales_cap_reached(conn),
             "min_balance": dns_sales.panel_min_balance(conn),
+            # The trial button must disappear once used (or
+            # when a panel already exists / panel sales are
+            # off): the action would only reject it.
             "trial_days": int(self.settings_cache.get(
-                "panel_trial_days") or 0) if hasattr(
-                    self, "settings_cache") else 0,
+                "panel_trial_days") or 0) if (
+                    hasattr(self, "settings_cache")
+                    and sellable and existing is None
+                    and not self._trial_claimed(
+                        conn, "main-panel", user_id)) else 0,
         }
 
     def bootstrap(self, conn, user):
@@ -827,7 +940,9 @@ class MiniApp:
             "card_blocked_after_first": card_blocked,
             "trial_days": int(settings.get("trial_days") or 0)
             if dns_sales.kind_allowed(conn, self.scope, "dns")
-            and dns_sales.feature_on(settings, "trial") else 0,
+            and dns_sales.feature_on(settings, "trial")
+            and not self._trial_claimed(
+                conn, self.scope, user["id"]) else 0,
             "referral": {
                 "percent": int(settings.get("referral_percent") or 0)
                 if dns_sales.feature_on(settings, "referral") else 0,
@@ -1762,6 +1877,7 @@ nav .inner{max-width:560px;margin:0 auto;display:flex;gap:4px}
 nav button{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:transparent;color:#8fb3bd;padding:9px 1px;font-size:11px;border-radius:12px}
 @media(max-width:380px){nav button{font-size:10px;padding:9px 0}}
 nav button.active{background:#0d2129;color:var(--accent,#00e5ff)}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent,#00e5ff);outline-offset:2px}
 .toast{position:fixed;inset-inline:14px;bottom:86px;max-width:532px;margin:0 auto;z-index:9;
 background:#0b1c24;border:1px solid rgba(0,229,255,.5);color:#dff8ff;border-radius:14px;
 padding:13px 15px;font-size:13px;line-height:1.9;display:none;white-space:pre-wrap}
@@ -1916,8 +2032,9 @@ function nav(){
   items.splice(3,0,["panel","👑 پنل","پنل نمایندگی"]);
  $("nav").innerHTML=items.map(i=>'<button class="'+
   (tab===i[0]?"active":"")+'" data-nav="'+i[0]+
-  '" aria-label="'+esc(i[2])+'" title="'+esc(i[2])+
-  '" onclick="go(\\''+i[0]+'\\')">'+i[1]+"</button>").join("");}
+  '" aria-label="'+esc(i[2])+'" title="'+esc(i[2])+'"'+
+  (tab===i[0]?' aria-current="page"':"")+
+  ' onclick="go(\\''+i[0]+'\\')">'+i[1]+"</button>").join("");}
 const formDraft={};
 function saveDraft(){document.querySelectorAll(
  "#view input,#view textarea,#view select").forEach(el=>{
@@ -1934,6 +2051,7 @@ window.subGo=v=>{saveDraft();subView=v;render();
  window.scrollTo(0,0);};
 async function copyText(t){
  t=String(t==null?"":t);
+ if(!t){toast("متنی برای کپی نیست.",1);return;}
  try{if(navigator.clipboard&&window.isSecureContext!==false){
    await navigator.clipboard.writeText(t);
    toast("کپی شد ✅");return;}}catch(e){}

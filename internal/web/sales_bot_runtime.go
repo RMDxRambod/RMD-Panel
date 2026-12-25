@@ -577,7 +577,11 @@ type salesBotState struct {
 	// Shop layer (sales_shop.go). Everything money-shaped lives in
 	// this same state blob, so one saveState() is the atomic commit
 	// for a wallet debit + order + coupon redemption together.
-	Coupons      map[string]*salesCoupon `json:"coupons,omitempty"`
+	Coupons map[string]*salesCoupon `json:"coupons,omitempty"`
+	// CodeAttempts holds failed coupon/gift redemption timestamps
+	// per user+kind ("coupon:<uid>" / "gift:<uid>") for the
+	// guessing rate limit in sales_shop.go (round 9).
+	CodeAttempts map[string][]int64      `json:"code_attempts,omitempty"`
 	WalletTxns   []salesWalletTxn        `json:"wallet_txns,omitempty"`
 	Tickets      map[string]*salesTicket `json:"tickets,omitempty"`
 	NextTicketID int64                   `json:"next_ticket_id,omitempty"`
@@ -648,6 +652,37 @@ func pruneSalesBotState(st *salesBotState, now int64) {
 	for k, rec := range st.MiniAppIdem {
 		if rec.At > 0 && rec.At < now-86400 {
 			delete(st.MiniAppIdem, k)
+		}
+	}
+	// Idempotency count cap (round 9): the 24h expiry alone let a
+	// burst of distinct keys grow the blob without bound inside a
+	// day. Keep the newest records; older keys replay as new
+	// actions, which is the documented trade past the cap.
+	if len(st.MiniAppIdem) > miniAppIdemCap {
+		type idemAge struct {
+			key string
+			at  int64
+		}
+		ages := make([]idemAge, 0, len(st.MiniAppIdem))
+		for k, rec := range st.MiniAppIdem {
+			ages = append(ages, idemAge{k, rec.At})
+		}
+		sort.Slice(ages, func(i, j int) bool { return ages[i].at < ages[j].at })
+		for _, a := range ages[:len(ages)-miniAppIdemCap] {
+			delete(st.MiniAppIdem, a.key)
+		}
+	}
+	for k, attempts := range st.CodeAttempts {
+		kept := attempts[:0]
+		for _, at := range attempts {
+			if at > now-3600 {
+				kept = append(kept, at)
+			}
+		}
+		if len(kept) == 0 {
+			delete(st.CodeAttempts, k)
+		} else {
+			st.CodeAttempts[k] = kept
 		}
 	}
 	if len(st.Processed) > 500 {
@@ -3535,6 +3570,40 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		if err != nil {
 			return nil, err
 		}
+		// Round 9 rechecks on the freshest record before anything
+		// is extended or re-enabled: ownership must still match
+		// this bot's scope (a client transferred to another
+		// reseller, or to a reseller from master, is not this
+		// bot's to renew), a suspended/disabled reseller panel
+		// renews nothing, and the reseller caps (node, plan,
+		// allocated traffic) must still admit the renewed quota.
+		raw := before
+		if rt.ws.db != nil {
+			if r, err := rt.ws.db.GetClientRaw(order.PanelClientID); err == nil && r != nil {
+				raw = r
+			}
+		}
+		if raw.OwnerResellerID != rt.ws.salesScope {
+			return nil, fmt.Errorf("subscription ownership changed")
+		}
+		if rt.ws.salesScope != "" && rt.ws.db != nil {
+			unlock := lockResellerCaps(rt.ws.salesScope)
+			defer unlock()
+			reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope)
+			if err != nil || reseller == nil || !reseller.Enabled {
+				return nil, fmt.Errorf("reseller unavailable")
+			}
+			if _, active := rt.ws.resellerWalletState(reseller, rt.now, true); !active {
+				return nil, fmt.Errorf("reseller panel suspended")
+			}
+			in := resellerClientInput{
+				NodeID: raw.NodeID, ProfilePlan: order.Profile,
+				TrafficLimitGB: order.QuotaGB, MaxClients: raw.MaxClients,
+			}
+			if err := rt.ws.checkResellerClientCaps(reseller, in, raw, rt.now); err != nil {
+				return nil, err
+			}
+		}
 		var currentExpiry int64
 		if !before.ExpiresAt.IsZero() {
 			currentExpiry = before.ExpiresAt.Unix()
@@ -3547,7 +3616,9 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 			}
 			rt.saveState()
 		}
-		quota, cycle, enabled, profile := order.QuotaGB, order.TrafficReset, true, order.Profile
+		// Preserve the operator's stored toggle: a renewal extends
+		// time/quota, it does not lift a suspension (round 9).
+		quota, cycle, enabled, profile := order.QuotaGB, order.TrafficReset, raw.Enabled, order.Profile
 		policies := matcher.PlanPolicyKeys(profile)
 		req := service.UpdateClientRequest{
 			TrafficLimitGB: &quota, TrafficResetCycle: &cycle,
@@ -3631,15 +3702,38 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		if err != nil {
 			return nil, err
 		}
-		if raw, err := rt.ws.db.GetClientRaw(client.ID); err == nil && raw != nil {
-			raw.OwnerResellerID = reseller.ID
-			if raw.NodeID == "" {
-				raw.NodeID = in.NodeID
+		// Round 9: any failure after provisioning compensates by
+		// deleting the new client, exactly like the panel path.
+		// The old silent fall-through delivered an ownerless
+		// master client to a reseller buyer: uncapped, unbilled,
+		// and invisible to the reseller.
+		compensate := func(err error) (*database.Client, error) {
+			_ = rt.ws.db.DeleteResellerUserBilling(client.ID)
+			if derr := rt.ws.db.DeleteClient(client.ID); derr != nil {
+				return nil, fmt.Errorf("%v (compensating delete also failed: %v)", err, derr)
 			}
-			if err := rt.ws.db.SaveClient(*raw); err == nil {
-				client = raw
-				rt.ws.trackResellerUserBilling(client.ID, reseller.ID, rt.now)
+			if rt.ws.clients != nil {
+				rt.ws.clients.Reload()
 			}
+			return nil, err
+		}
+		raw, err := rt.ws.db.GetClientRaw(client.ID)
+		if err != nil || raw == nil {
+			if err == nil {
+				err = fmt.Errorf("client not found after provisioning")
+			}
+			return compensate(err)
+		}
+		raw.OwnerResellerID = reseller.ID
+		if raw.NodeID == "" {
+			raw.NodeID = in.NodeID
+		}
+		if err := rt.ws.db.SaveClient(*raw); err != nil {
+			return compensate(err)
+		}
+		client = raw
+		if err := rt.ws.trackResellerUserBillingErr(client.ID, reseller.ID, rt.now); err != nil {
+			return compensate(err)
 		}
 		return client, nil
 	}

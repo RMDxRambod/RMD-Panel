@@ -211,8 +211,9 @@ class RollbackPrevTests(unittest.TestCase):
         text = read("scripts/install-rmd-panel.sh")
         rollback = text.split("rollback_previous_panel() {")[1] \
             .split("\n}\n")[0]
-        self.assertIn('cp -f "${INSTALL_DIR}/rmd-panel.prev"', rollback)
-        self.assertIn("cmp -s", rollback)
+        # Round 9: validated copy via mktemp+rename (safe_copy),
+        # never a predictable staging name in the service dir.
+        self.assertIn('safe_copy "${INSTALL_DIR}/rmd-panel.prev"', rollback)
         self.assertNotIn('atomic_replace "${INSTALL_DIR}/rmd-panel.prev"',
                          rollback)
         self.assertIn("SYNC_TARGET_VERSION", rollback)

@@ -74,8 +74,9 @@ type Agent struct {
 	serving bool
 	// tenantGC is the last deleted-tenant GC sweep report,
 	// surfaced in status.json (see tenant.go).
-	tenantGC TenantGCStatus
-	logFile  *os.File
+	tenantGC  TenantGCStatus
+	logFile   *os.File
+	logWriter *rotatingWriter
 	// Update staging is process-wide (one binary), whichever panel
 	// pushed the directive.
 	updateKey    string
@@ -170,8 +171,8 @@ func (a *Agent) rebalanceBudgetsLocked() {
 	}
 	for _, tenant := range a.tenants {
 		tenant.upstreamSem = a.upstreamSem
-		if tenant.pool != nil {
-			tenant.pool.SetExchangeBudget(a.upstreamSem)
+		if pool := tenant.currentPool(); pool != nil {
+			pool.SetExchangeBudget(a.upstreamSem)
 		}
 		if h := tenant.currentHandler(); h != nil {
 			h.SetInFlightBudget(a.inFlightBudget, perInFlight)
@@ -1952,14 +1953,24 @@ func (a *Agent) setupLog() error {
 		return fmt.Errorf("open log file %s: %w", a.cfg.LogFile, err)
 	}
 	a.logFile = f
-	log.SetOutput(io.MultiWriter(os.Stderr,
-		&rotatingWriter{path: a.cfg.LogFile, file: f,
-			maxBytes: 10 << 20}))
+	a.logWriter = &rotatingWriter{path: a.cfg.LogFile, file: f,
+		maxBytes: 10 << 20}
+	log.SetOutput(io.MultiWriter(os.Stderr, a.logWriter))
 	log.SetFlags(log.LstdFlags)
 	return nil
 }
 
 func (a *Agent) closeLog() {
+	// Close the writer's CURRENT handle: after a rotation it is
+	// not a.logFile, and closing only the original leaked the
+	// live handle (round 9).
+	if a.logWriter != nil {
+		_ = a.logWriter.Close()
+		a.logWriter = nil
+		a.logFile = nil
+		log.SetOutput(os.Stderr)
+		return
+	}
 	if a.logFile != nil {
 		_ = a.logFile.Close()
 		a.logFile = nil

@@ -2,10 +2,13 @@ package nodeagent
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"log"
 	"os"
@@ -344,9 +347,47 @@ func (a *Agent) setACMEError(err error) {
 	a.mu.Unlock()
 }
 
+// ensureACMEAccountKey returns the persisted account key,
+// generating AND durably storing a fresh one before any ACME
+// registration when none exists (round 9). The old flow let the
+// manager generate the key inside Issue and wrote it only after
+// issuance succeeded: a crash/power cut after the CA registered
+// the account (or a failed order) lost the key, so every retry
+// registered a brand-new account until Let's Encrypt rate-
+// limited the node. A store failure aborts issuance instead of
+// registering an account whose key cannot survive a restart.
+func ensureACMEAccountKey(accountPath string) ([]byte, error) {
+	if info, err := os.Lstat(accountPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("ACME account key %s is a symlink; refusing to follow it", accountPath)
+		}
+		if raw, err := os.ReadFile(accountPath); err == nil &&
+			len(strings.TrimSpace(string(raw))) > 0 {
+			return raw, nil
+		}
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	pemBytes := pem.EncodeToMemory(
+		&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	if err := writeFileAtomic(accountPath, pemBytes, 0o600); err != nil {
+		return nil, fmt.Errorf("persist ACME account key before registration: %w", err)
+	}
+	return pemBytes, nil
+}
+
 func (a *Agent) issueACMEReal(domain, email string) ([]byte, []byte, error) {
 	accountPath := filepath.Join(a.cfg.DataDir, "acme-account.key")
-	accountKey, _ := os.ReadFile(accountPath)
+	accountKey, err := ensureACMEAccountKey(accountPath)
+	if err != nil {
+		return nil, nil, err
+	}
 	mgr := acme.NewManager("", email, filepath.Join(a.cfg.DataDir, "acme"), accountKey)
 	if a.proxyServer != nil {
 		// HTTP-01 is answered from this node's own port 80.
@@ -355,11 +396,18 @@ func (a *Agent) issueACMEReal(domain, email string) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	res, err := mgr.Issue(ctx, domain, "node-doh-dot")
+	// The key was persisted before registration; keep the file
+	// in sync if the manager surfaced a different one, on the
+	// failure path too — a registered account must never be
+	// orphaned by a failed order.
+	if len(mgr.AccountKeyPEM) > 0 &&
+		string(mgr.AccountKeyPEM) != string(accountKey) {
+		if werr := writeFileAtomic(accountPath, mgr.AccountKeyPEM, 0o600); werr != nil {
+			log.Printf("[Node] ACME account key could not be persisted: %v", werr)
+		}
+	}
 	if err != nil {
 		return nil, nil, err
-	}
-	if len(mgr.AccountKeyPEM) > 0 {
-		_ = writeFileAtomic(accountPath, mgr.AccountKeyPEM, 0o600)
 	}
 	return res.CertPEM, res.KeyPEM, nil
 }

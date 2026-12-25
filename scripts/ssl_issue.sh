@@ -4,6 +4,9 @@
 # ==============================================================================
 
 set -e
+# Round 9: key material must never be created world-readable
+# under a permissive umask and only chmod'ed at the end.
+umask 077
 
 DOMAIN="$1"
 EMAIL="${2:-admin@$DOMAIN}"
@@ -34,6 +37,17 @@ echo " Requesting Let's Encrypt SSL Certificate for: $DOMAIN"
 echo "======================================================"
 
 mkdir -p "$DEST_DIR"
+chmod 700 "$DEST_DIR" 2>/dev/null || true
+# Pre-tighten an existing key BEFORE acme.sh overwrites it
+# (round 9): --install-cert into a 0644 key.pem left the new
+# private key world-readable until the final chmod. A planted
+# symlink key/cert is refused outright.
+for _f in "$DEST_DIR/key.pem" "$DEST_DIR/cert.pem"; do
+    if [ -L "$_f" ]; then
+        echo "Error: $_f is a symlink; refusing." >&2; exit 1
+    fi
+done
+[ -f "$DEST_DIR/key.pem" ] && chmod 600 "$DEST_DIR/key.pem"
 
 # Install dependencies if needed
 if ! command -v socat &> /dev/null; then
@@ -74,6 +88,12 @@ fi
 
 # Set default CA to Let's Encrypt
 $ACME --set-default-ca --server letsencrypt || true
+# Round 9: EMAIL was validated but never used. Register/update
+# the ACME account with it so expiry notices reach the operator;
+# failure is reported, not silently swallowed.
+if ! $ACME --register-account -m "$EMAIL" --server letsencrypt; then
+    echo "[SSL] Warning: could not register/update the ACME account email ($EMAIL); issuance continues." >&2
+fi
 
 echo "[SSL] Issuing certificate for $DOMAIN via standalone HTTP-01 (port 80)..."
 # NOTE: Let's Encrypt always validates HTTP-01 on port 80. Ports 80/443 are
@@ -95,6 +115,18 @@ restore_service() {
     fi
 }
 trap restore_service EXIT
+# Round 9: hooks follow WAS_ACTIVE. A deliberately stopped
+# service used to be started by the unconditional post-hook /
+# reloadcmd; now it stays stopped.
+if [ "${WAS_ACTIVE}" = "1" ]; then
+    PRE_HOOK="systemctl stop whiteprivatedns || true"
+    POST_HOOK="systemctl start whiteprivatedns || true"
+    RELOAD_CMD="systemctl restart whiteprivatedns || true"
+else
+    PRE_HOOK="true"
+    POST_HOOK="true"
+    RELOAD_CMD="true"
+fi
 
 # No --force on purpose. A valid, not-near-expiry certificate makes --issue a
 # no-op ("Skip. So next time use --force"), which is exactly what a re-run of
@@ -102,11 +134,11 @@ trap restore_service EXIT
 # Let's Encrypt's five duplicate-certificate slots per name per week every
 # single time.
 $ACME --issue -d "$DOMAIN" --standalone \
-    --pre-hook "systemctl stop whiteprivatedns || true" \
-    --post-hook "systemctl start whiteprivatedns || true" || \
+    --pre-hook "$PRE_HOOK" \
+    --post-hook "$POST_HOOK" || \
 $ACME --issue -d "$DOMAIN" --alpn \
-    --pre-hook "systemctl stop whiteprivatedns || true" \
-    --post-hook "systemctl start whiteprivatedns || true"
+    --pre-hook "$PRE_HOOK" \
+    --post-hook "$POST_HOOK"
 
 echo "[SSL] Installing certificate to $DEST_DIR..."
 # cert.pem holds the full chain, and --cert-file is deliberately absent. Both used to be
@@ -118,7 +150,7 @@ echo "[SSL] Installing certificate to $DEST_DIR..."
 $ACME --install-cert -d "$DOMAIN" \
     --key-file "$DEST_DIR/key.pem" \
     --fullchain-file "$DEST_DIR/cert.pem" \
-    --reloadcmd "systemctl restart whiteprivatedns || true"
+    --reloadcmd "$RELOAD_CMD"
 
 chmod 600 "$DEST_DIR/key.pem"
 chmod 644 "$DEST_DIR/cert.pem"

@@ -17,7 +17,7 @@ import { Alert, App, Button, Card, Descriptions, Dropdown, Empty, Form, Grid, In
 import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
-import { post, request } from '../api/client'
+import { getToken, post, request } from '../api/client'
 import type { ClientRow, ClientsResponse, PanelConfig } from '../api/types'
 import { PageHeader, StatusPill } from '../components/ui'
 import { profileLabel, useRole } from '../lib/panel'
@@ -417,7 +417,13 @@ export default function Clients() {
     copyClient: async (c, kind) => {
       let backend: { portal?: string; reg?: string; doh?: string } | undefined
       try {
-        const res = await fetch(`/api/sub/${encodeURIComponent(c.token)}`)
+        // The dashboard session rides along: the backend serves the
+        // per-client owner links to an owner session even when the
+        // client is expired or the public portal is switched off,
+        // which used to dead-end reseller-owned cards (round 9).
+        const res = await fetch(`/api/sub/${encodeURIComponent(c.token)}`, {
+          headers: { Authorization: `Bearer ${getToken()}` },
+        })
         if (res.ok) {
           const data = (await res.json()) as { subscription_link?: string; register_link?: string; doh_url?: string }
           backend = { portal: data.subscription_link, reg: data.register_link, doh: data.doh_url }
@@ -426,7 +432,18 @@ export default function Clients() {
         backend = undefined
       }
       if (c.owner_reseller_id && !backend?.portal) {
-        void message.error(i18n.language === 'fa' ? 'لینک اختصاصی این کاربر از سرور گرفته نشد؛ برای جلوگیری از نشت دامنهٔ اصلی، چیزی کپی نشد.' : 'Could not fetch this client’s own link from the server; nothing was copied, to avoid leaking the main domain.')
+        // Backend answered but with no link: the reseller has no
+        // subscription domain of their own, and the master domain
+        // must not leak onto their card.
+        void message.error(
+          backend
+            ? i18n.language === 'fa'
+              ? 'برای نمایندهٔ این کاربر دامنهٔ اشتراک تنظیم نشده است؛ برای جلوگیری از نشت دامنهٔ اصلی، چیزی کپی نشد.'
+              : 'This client’s reseller has no subscription domain set; nothing was copied, to avoid leaking the main domain.'
+            : i18n.language === 'fa'
+              ? 'لینک اختصاصی این کاربر از سرور گرفته نشد؛ برای جلوگیری از نشت دامنهٔ اصلی، چیزی کپی نشد.'
+              : 'Could not fetch this client’s own link from the server; nothing was copied, to avoid leaking the main domain.',
+        )
         return
       }
       const l = linksFor(c, origin, dohUrl, publicIp, backend)

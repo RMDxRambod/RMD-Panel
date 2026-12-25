@@ -46,7 +46,7 @@ var backupSettingKeys = []string{
 	"server", "dns", "sniproxy", "tls", "subscription", "auth", "access",
 	"allow_all", "migration", "panel_brand", "panel_admins", "sales_bot", "backup_bot",
 	"update_settings", "subscription_logo", "sales_bot_state", "payg_settings",
-	"sub_themes", "public_api",
+	"sub_themes", "public_api", "public_api_outbox",
 }
 
 // backupSchemaVersion is the completeness marker: schema >= 2

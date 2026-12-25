@@ -754,6 +754,49 @@ func (s *ClientService) filterPoliciesForProfile(profile string, in []string) []
 	return matcher.FilterClientPoliciesForPlan(profile, in)
 }
 
+// gameDownloadsPolicy is the per-client download switch (matcher
+// downloads.go): present in CustomPolicies, game download/update
+// domains are relayed under their game category; absent, they go
+// direct. The host panel defaults it OPEN for every user
+// (download_enabled, default open); the server sales bot provisioned
+// buyers with the bare plan keys, so server-bot buyers silently got
+// downloads closed (round 9).
+const gameDownloadsPolicy = "enable_downloads"
+
+// botProvisionedNote reports whether a client note carries the sales
+// bot's own provisioning marker ("tg-order:<id>" / "tg-trial:<uid>",
+// written by provisionOrder and the trial path in the web layer).
+// It is the one signal available here that separates a bot buyer —
+// who never saw a downloads switch and gets the host default — from
+// an admin-created client, whose form switch choice (including off)
+// must be stored exactly as sent.
+func botProvisionedNote(note string) bool {
+	for _, field := range strings.Fields(note) {
+		if strings.HasPrefix(field, "tg-order:") || strings.HasPrefix(field, "tg-trial:") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasGameDownloads(policies []string) bool {
+	for _, p := range policies {
+		if strings.TrimSpace(p) == gameDownloadsPolicy {
+			return true
+		}
+	}
+	return false
+}
+
+// withBotGameDownloadsDefault appends the downloads switch to a bot
+// buyer's policy list when it is not already there.
+func withBotGameDownloadsDefault(note string, policies []string) []string {
+	if !botProvisionedNote(note) || hasGameDownloads(policies) {
+		return policies
+	}
+	return append(slices.Clone(policies), gameDownloadsPolicy)
+}
+
 // EnsureProfilePlans migrates stored accounts to gaming-only: empty
 // and legacy social/combined profile_plan values become gaming and
 // social custom policies are stripped, persisted in place. The allowed
@@ -911,6 +954,9 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 		return nil, err
 	}
 	policies := s.filterPoliciesForProfile(profile, req.CustomPolicies)
+	// Sales-bot buyers get game downloads open by default, like the
+	// host panel; admin-created clients keep their switch choice.
+	policies = withBotGameDownloadsDefault(req.Note, policies)
 	if policies == nil {
 		policies = []string{}
 	}
@@ -1045,7 +1091,19 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 		}
 	}
 	if req.CustomPolicies != nil {
+		hadDownloads := hasGameDownloads(client.CustomPolicies)
 		client.CustomPolicies = s.filterPoliciesForProfile(client.ProfilePlan, *req.CustomPolicies)
+		// A bot renewal rewrites the policy list to the bare plan
+		// keys; that reset must not silently close the downloads
+		// switch the buyer had open. An admin edit carries
+		// name/uuid/note and is stored exactly as sent, so closing
+		// the switch in the form still closes it — and a renewal
+		// after that close does not reopen it.
+		if hadDownloads && !hasGameDownloads(client.CustomPolicies) &&
+			req.Name == nil && req.UUID == nil && req.Note == nil &&
+			botProvisionedNote(client.Note) {
+			client.CustomPolicies = append(client.CustomPolicies, gameDownloadsPolicy)
+		}
 		if client.CustomPolicies == nil {
 			client.CustomPolicies = []string{}
 		}

@@ -216,13 +216,15 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		user, err := verifyInitData(req.InitData, bot.Token, now)
 		if err != nil {
 			writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "bad_init_data",
-				"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید."})
+				"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید.",
+				"message_en": "Session expired; close the mini app and reopen it from inside the bot."})
 			return
 		}
 		initHash := miniAppHash(req.InitData)
 		if _, seen := rt.state.MiniAppInitSeen[initHash]; seen {
 			writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "init_data_replayed",
-				"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید."})
+				"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید.",
+				"message_en": "Session expired; close the mini app and reopen it from inside the bot."})
 			return
 		}
 		if rt.state.MiniAppInitSeen == nil {

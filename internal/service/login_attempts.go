@@ -21,7 +21,23 @@ type LoginAttemptTracker struct {
 	window      time.Duration
 	maxFailures int
 	maxTracked  int
+	// Round 9: lastSweep amortises the expiry sweep (it ran
+	// O(N) on every failure once the cap was hit — quadratic
+	// under a flood), and overflow counts failures from keys
+	// that could not be tracked because the map is full of
+	// unexpired entries. Live entries are never evicted to make
+	// room: evicting non-locked entries let a distributed flood
+	// erase partial lockouts and rotate fresh keys forever.
+	lastSweep time.Time
+	overflow  []time.Time
 }
+
+// loginOverflowLimit is how many untracked-key failures inside
+// the window block further untracked addresses: the map being
+// full of fresh failures plus continued guessing is an attack,
+// so new addresses fail closed until entries expire. Tracked
+// addresses keep their own per-address verdict.
+const loginOverflowLimit = 30
 
 // NewLoginAttemptTrackerWithLimit is for reauth/TOTP guessing,
 // where a few missing-code prompts must not lock the operator out
@@ -66,8 +82,27 @@ func (t *LoginAttemptTracker) IsBlocked(ip string) bool {
 	ip = lockoutKey(ip)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.pruneLocked(ip, time.Now())
-	return len(t.attempts[ip]) >= t.maxFailures
+	now := time.Now()
+	t.pruneLocked(ip, now)
+	if len(t.attempts[ip]) >= t.maxFailures {
+		return true
+	}
+	if _, tracked := t.attempts[ip]; !tracked {
+		return t.overflowFreshLocked(now) >= loginOverflowLimit
+	}
+	return false
+}
+
+func (t *LoginAttemptTracker) overflowFreshLocked(now time.Time) int {
+	cutoff := now.Add(-t.window)
+	kept := t.overflow[:0]
+	for _, ts := range t.overflow {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	t.overflow = kept
+	return len(kept)
 }
 
 func (t *LoginAttemptTracker) RecordFailure(ip string) {
@@ -78,22 +113,23 @@ func (t *LoginAttemptTracker) RecordFailure(ip string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
+	if _, tracked := t.attempts[ip]; !tracked && len(t.attempts) >= t.maxTracked {
+		// Full: reclaim expired entries at most once per
+		// sweep interval, never evict a live entry.
+		if now.Sub(t.lastSweep) >= t.window/20 {
+			t.lastSweep = now
+			t.sweepLocked(now)
+		}
+		if len(t.attempts) >= t.maxTracked {
+			t.overflowFreshLocked(now)
+			if len(t.overflow) <= loginOverflowLimit {
+				t.overflow = append(t.overflow, now)
+			}
+			return
+		}
+	}
 	t.attempts[ip] = append(t.attempts[ip], now)
 	t.pruneLocked(ip, now)
-	if len(t.attempts) > t.maxTracked {
-		t.sweepLocked(now)
-	}
-	// Hard cap: still over after expiring old entries, so evict entries that are
-	// not yet locked out. Locked addresses stay, so a flood of fresh keys cannot
-	// unlock anyone.
-	for k, v := range t.attempts {
-		if len(t.attempts) <= t.maxTracked {
-			break
-		}
-		if k != ip && len(v) < t.maxFailures {
-			delete(t.attempts, k)
-		}
-	}
 }
 
 func (t *LoginAttemptTracker) RecordSuccess(ip string) {
@@ -127,6 +163,7 @@ func (t *LoginAttemptTracker) ResetAll() int {
 	defer t.mu.Unlock()
 	n := len(t.attempts)
 	t.attempts = make(map[string][]time.Time)
+	t.overflow = nil
 	return n
 }
 
@@ -136,7 +173,9 @@ func (t *LoginAttemptTracker) Count() int {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.sweepLocked(time.Now())
+	now := time.Now()
+	t.lastSweep = now
+	t.sweepLocked(now)
 	return len(t.attempts)
 }
 

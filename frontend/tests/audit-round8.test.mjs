@@ -18,7 +18,7 @@ test('clients: lifetime renew disabled with lifetime label; copy uses backend ow
   // Copy portal/reg/card fetch the per-client backend links; an
   // owned client with no backend link copies nothing (no master
   // domain fallback).
-  assert.match(src, /fetch\(`\/api\/sub\/\$\{encodeURIComponent\(c\.token\)\}`\)/)
+  assert.match(src, /fetch\(`\/api\/sub\/\$\{encodeURIComponent\(c\.token\)\}`, \{/)
   assert.match(src, /subscription_link/)
   assert.match(src, /if \(c\.owner_reseller_id && !backend\?\.portal\)/)
   assert.doesNotMatch(src, /a\.copy\(l\.(portal|reg)\)/)

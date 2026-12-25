@@ -19,6 +19,19 @@ const publicAPISettingKey = "public_api"
 // the global lock once a minute per active key.
 const publicAPILastUsedKey = "public_api_key_last_used"
 
+// publicAPIQueueKey is the separate record for the webhook outbox
+// + delivery log (round 9). Claim/finish/retry used to rewrite
+// the whole state blob (keys+webhooks+idempotency+outbox) on
+// every delivery attempt; now they touch only this small record.
+// Legacy blobs carrying outbox/deliveries inline are migrated on
+// first write and overlaid on read until then.
+const publicAPIQueueKey = "public_api_outbox"
+
+type publicWebhookQueue struct {
+	Outbox     []PublicWebhookOutbox   `json:"outbox,omitempty"`
+	Deliveries []PublicWebhookDelivery `json:"deliveries,omitempty"`
+}
+
 // PublicAPIKey is one scoped key. Hash is hex SHA-256 of the raw key;
 // Prefix is the visible head (rmd_live_ + 6 chars) for identification.
 type PublicAPIKey struct {
@@ -129,6 +142,13 @@ func (db *DB) LoadPublicAPIStateErr() (PublicAPIState, error) {
 	if err := db.GetSetting(publicAPISettingKey, &st); err != nil {
 		return PublicAPIState{}, err
 	}
+	if db.HasSetting(publicAPIQueueKey) {
+		var q publicWebhookQueue
+		if err := db.GetSetting(publicAPIQueueKey, &q); err != nil {
+			return PublicAPIState{}, err
+		}
+		st.Outbox, st.Deliveries = q.Outbox, q.Deliveries
+	}
 	db.overlayPublicAPILastUsed(&st)
 	return st, nil
 }
@@ -221,6 +241,15 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 		}
 		st.Idempotency = kept
 	}
+	// Queue record first, then the stripped main blob: a crash
+	// between them leaves the queue authoritative (overlay wins)
+	// and the legacy inline copy stale-but-ignored.
+	if err := db.SetSetting(publicAPIQueueKey, publicWebhookQueue{
+		Outbox: st.Outbox, Deliveries: st.Deliveries,
+	}); err != nil {
+		return err
+	}
+	st.Outbox, st.Deliveries = nil, nil
 	if err := db.SetSetting(publicAPISettingKey, st); err != nil {
 		return err
 	}
@@ -228,6 +257,48 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 	db.publicAPIKeyCache = nil
 	db.publicAPICacheMu.Unlock()
 	return nil
+}
+
+// MutatePublicWebhookQueue runs fn against only the outbox +
+// delivery log and persists only that small record (round 9).
+// fn receives a PublicAPIState with just Outbox/Deliveries set;
+// the claim/finish/retry/emit paths use it so a delivery attempt
+// never rewrites keys/webhooks/idempotency.
+func (db *DB) MutatePublicWebhookQueue(fn func(*PublicAPIState) error) error {
+	if db == nil {
+		return errors.New("database unavailable")
+	}
+	db.publicAPIMu.Lock()
+	defer db.publicAPIMu.Unlock()
+	var st PublicAPIState
+	if db.HasSetting(publicAPIQueueKey) {
+		var q publicWebhookQueue
+		if err := db.GetSetting(publicAPIQueueKey, &q); err != nil {
+			return err
+		}
+		st.Outbox, st.Deliveries = q.Outbox, q.Deliveries
+	} else {
+		// Legacy inline queue: adopt it (the write below creates
+		// the separate record; the next full mutation strips the
+		// inline copy from the main blob).
+		var full PublicAPIState
+		if err := db.GetSetting(publicAPISettingKey, &full); err != nil {
+			return err
+		}
+		st.Outbox, st.Deliveries = full.Outbox, full.Deliveries
+	}
+	if err := fn(&st); err != nil {
+		return err
+	}
+	if len(st.Outbox) > 1000 {
+		st.Outbox = st.Outbox[len(st.Outbox)-1000:]
+	}
+	if len(st.Deliveries) > maxPublicDeliveries {
+		st.Deliveries = st.Deliveries[len(st.Deliveries)-maxPublicDeliveries:]
+	}
+	return db.SetSetting(publicAPIQueueKey, publicWebhookQueue{
+		Outbox: st.Outbox, Deliveries: st.Deliveries,
+	})
 }
 
 // FindPublicAPIKeyByHash resolves a presented key hash to its record

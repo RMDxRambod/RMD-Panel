@@ -115,6 +115,18 @@ CHANGED=0
 HAD_VERSION=0
 if [[ -e "$INSTALL_DIR/version.json" ]]; then HAD_VERSION=1; fi
 if systemctl is-active --quiet "$SERVICE"; then WAS_ACTIVE=1; fi
+# Round 9: the download can take minutes; WAS_ACTIVE read at
+# the start goes stale. A service started meanwhile was never
+# stopped (inconsistent backup, old process kept serving the
+# old binary after replace, no health check), and one stopped
+# meanwhile got resurrected. Re-read right before stop/start.
+refresh_was_active() {
+    if systemctl is-active --quiet "$SERVICE"; then
+        WAS_ACTIVE=1
+    else
+        WAS_ACTIVE=0
+    fi
+}
 
 cleanup() {
     local code=$? rollback_ok=1
@@ -204,7 +216,9 @@ BACKUP_ARCHIVE="$(mktemp "$BACKUP_DIR/whiteprivatedns-update-XXXXXXXX.tar.gz")" 
 chmod 600 "$BACKUP_ARCHIVE"
 # Stop before filling the archive so SQLite state and related
 # files are a consistent snapshot. An initially inactive
-# service remains inactive.
+# service remains inactive. State is re-read NOW, after the
+# download (round 9).
+refresh_was_active
 if (( WAS_ACTIVE )); then
     SERVICE_TOUCHED=1
     systemctl stop "$SERVICE" || die 'Could not stop the service; no files were replaced.'
@@ -230,8 +244,22 @@ atomic_replace "$STAGE_DIR/next-binary" "$INSTALL_DIR/whiteprivatedns" \
 atomic_replace "$STAGE_DIR/next-version.json" "$INSTALL_DIR/version.json" \
     || die 'Installing version metadata failed; rolling back.' 
 
+# Re-read before start too (round 9): if the service was
+# started during backup/replace, the old process is still
+# serving from the replaced binary; restart it onto the new
+# binary and health-check it. If we stopped it ourselves
+# (SERVICE_TOUCHED), inactive here is expected.
+UNEXPECTED_ACTIVE=0
+if (( SERVICE_TOUCHED == 0 )); then
+    refresh_was_active
+    if (( WAS_ACTIVE )); then UNEXPECTED_ACTIVE=1; fi
+fi
 if (( WAS_ACTIVE )); then
-    systemctl start "$SERVICE" || die 'New service failed to start.'
+    if (( UNEXPECTED_ACTIVE )); then
+        systemctl restart "$SERVICE" || die 'New service failed to start.'
+    else
+        systemctl start "$SERVICE" || die 'New service failed to start.'
+    fi
     # Health = panel port answering, not merely "active": the
     # daemon may spend up to 90s (IP certificate) or 5 minutes
     # (domain certificate) in synchronous issuance BEFORE the
@@ -393,5 +421,5 @@ ls -1dt "$BACKUP_DIR"/whiteprivatedns-update-*.tar.gz 2>/dev/null \
         esac
       done || true
 info "Updated WhitePrivateDns to $REF. Configuration, database, key, and certificates were kept in place."
-if (( WAS_ACTIVE == 0 )); then info 'Service was inactive before the update and remains inactive.'; fi
+if (( WAS_ACTIVE == 0 )); then info 'Service was inactive at update time and remains inactive.'; fi
 info "Retain this backup until you have verified the dashboard: $BACKUP_ARCHIVE"

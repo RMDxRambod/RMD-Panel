@@ -15,9 +15,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "install-rmd-node.sh"
-FUNCTIONS = ["fsync_path", "backup_copy_validated", "backup_begin",
+FUNCTIONS = ["fsync_path", "ensure_backups_dir",
+             "backup_copy_validated", "backup_begin",
              "backup_finish", "snapshot_backup_file",
-             "restore_backup_file", "restore_existing_backup"]
+             "restore_backup_file", "stop_verified",
+             "restore_existing_backup"]
 
 
 def extract(name):
@@ -49,9 +51,11 @@ class NodeBackupTest(unittest.TestCase):
         harness.write_text(
             "#!/bin/bash\nset -u\n"
             'warn() { echo "warn: $*" >&2; }\n'
+            'die() { echo "die: $*" >&2; exit 1; }\n'
             "systemctl() { return 0; }\n"
             "load_panels() { return 0; }\n"
             f'INST_DIR="{self.inst}"\n'
+            f'INST_DIR_REAL="{self.inst}"\n'
             f'INST_CONFIG="{self.inst}/node.json"\n'
             f'INST_MANIFEST="{self.inst}/.rmd-node-instance"\n'
             f'INST_KEEP_DATA_FILE="{self.inst}/.rmd-node-keep-data"\n'

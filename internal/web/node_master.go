@@ -1762,7 +1762,15 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 	// stored state, not the stale one.
 	gatewayMu.Lock()
 	defer gatewayMu.Unlock()
+	// Ownership the caller authorised against (round 9): if the
+	// gateway changed hands since that read, the action — above
+	// all minting a join code — must not run for the old owner.
+	// Fail closed for admin callers too; a retry re-reads.
+	authorisedOwner := g.OwnerResellerID
 	if fresh, err := ws.db.GetGateway(g.ID); err == nil && fresh != nil {
+		if fresh.OwnerResellerID != authorisedOwner {
+			return nil, fmt.Errorf("سرور نود پیدا نشد")
+		}
 		*g = *fresh
 	} else if !isInternalGateway(g) {
 		return nil, internalOpErr(fmt.Errorf("gateway reload failed: %v", err))

@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.51
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.51
+
+- **دور نهم ممیزی — نصب و نود**: نوشتن root از symlink کاشته‌شده در پوشه سرویس بسته شد؛ symlink پوشه backups پنل و نود رد می‌شود؛ مسیرهای data_dir/join_code_file کانفیگ نود داخل نمونه محدود شدند؛ دورزدن سقف حجم restore با symlink گواهی بسته شد؛ stop اثبات‌شده پیش از تغییر کانفیگ/کد نود و health هویتی نود آمد؛ markerهای resolver/firewall در reinstall legacy حفظ می‌شوند؛ preflight دامنه/ایمیل/پورت پیش از wipe؛ وضعیت سرویس update.sh تازه خوانده می‌شود؛ checksum bundle پیش از اجرای باینری اجباری شد؛ فضای دیسک restore روی filesystem مشترک جمع می‌شود؛ rmd port پورت رزرو/اشغال را رد و در شکست rollback می‌کند؛ ssl_issue سرویس خاموش را زنده نمی‌کند؛ کلید حساب ACME زود ذخیره می‌شود؛ race گارد آپدیت بسته شد.
+- **پول و امنیت**: کد هدیه پنل وب دیگر نامحدود نیست و legacy نامحدود هم هنگام استفاده محدود می‌شود؛ reconcile ربات تنظیمات تازه را بازنویسی نمی‌کند؛ race انتقال مالکیت گیت‌وی هر دو پنل بسته شد؛ حدس کد کوپن/هدیه rate-limit گرفت؛ پروویژن و تمدید ربات نماینده مالکیت/تعلیق/سقف را بازبینی می‌کند؛ سقف callback درگاه هر دو پنل در برابر موازی‌سازی مقاوم شد؛ idempotency مینی‌اپ سقف و حذف پاسخ حساس گرفت.
+- **خریدار**: سوییچ دانلود بازی به‌تنهایی دیگر بازی‌ها را قطع نمی‌کند و خریدار ربات سرور دانلود پیش‌فرض دارد؛ فرم ثبت IP پورتال تم‌دار هاست کار می‌کند؛ کپی کارت نماینده برای کاربر منقضی/پورتال خاموش بن‌بست نیست و دامنه مستر نشت نمی‌کند؛ وضعیت سرور ربات فقط «سرورها: آنلاین/آفلاین» است؛ دکمه تست مصرف‌شده و کپی خالی دروغین حذف شد؛ مینی‌اپ سرور انگلیسی کامل و تب‌هایش کیبوردپذیر شد؛ فوکوس و جست‌وجوی هدر و تب موبایل هاست اصلاح شد.
+- **بار**: اعمال snapshot تننت دیگر کوئری DNS را قفل نمی‌کند؛ flush مصرف و چرخش لاگ نود اصلاح شد؛ نمای پنل فروش خطی و بدون لود تکراری زیر قفل شد؛ trackerهای login/portal در برابر flood مقاوم شدند؛ سقف relay پیش از dial رزرو می‌شود؛ outbox وبهوک رکورد جدا گرفت؛ billing PAYG بدون decrypt همه کلاینت‌ها و با یک fsync؛ eviction کش، round-robin broadcast، نشت اتصال dial و attempts هاست اصلاح شدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.51: ninth audit round. Root symlink-write guards, backups symlink rejection, node config containment, restore materialized-size cap, verified node stop and identity health, legacy marker preservation and preflight, fresh update service state, mandatory bundle checksum before execution, shared-filesystem restore disk accounting, rmd port guard with rollback, ssl_issue service-state respect, early ACME account-key persistence, update-guard race, bounded gift codes, reconcile merge, gateway ownership races on both panels, code-guessing rate limits, reseller provision/renew rechecks, parallel-proof gateway callback caps, capped mini-app idempotency without sensitive replay, game-download switch inheritance, themed portal IP form, reseller delivery copy for expired clients, aggregate buyer server status, full English mini-app, lock-free tenant snapshot apply, linear sales panel view, flood-proof login trackers, pre-dial relay caps, separate webhook outbox, lean PAYG billing. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.50
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

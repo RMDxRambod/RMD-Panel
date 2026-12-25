@@ -453,7 +453,10 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		} else if err != nil && !errors.Is(err, database.ErrWalletNotFound) {
 			return nil, err
 		}
-		if err := ws.saveWalletWithTx(nil, wallet, amount, "usage", orderID, periodStart, now, now, detail); err != nil {
+		if pre != nil && pre.deferWrites {
+			row := walletLedgerRow(wallet.ResellerID, amount, wallet.BalanceMicro, "usage", orderID, periodStart, now, now, detail)
+			pre.pending = append(pre.pending, database.WalletTxPair{Wallet: *wallet, Ledger: &row})
+		} else if err := ws.saveWalletWithTx(nil, wallet, amount, "usage", orderID, periodStart, now, now, detail); err != nil {
 			return nil, err
 		}
 	} else if err := ws.db.SaveResellerWallet(*wallet); err != nil {
@@ -461,6 +464,19 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 	}
 	if err := ws.setWalletSuspended(wallet, newBalance <= 0, now); err != nil {
 		return nil, err
+	}
+	if pre != nil && pre.deferWrites {
+		// The suspension flip may have saved immediately; keep
+		// the deferred copy in sync so the batch flush cannot
+		// resurrect the pre-flip flag. The stored row still
+		// holds the pre-charge balance until the flush, so
+		// return the in-memory wallet.
+		for i := range pre.pending {
+			if pre.pending[i].Wallet.ResellerID == wallet.ResellerID {
+				pre.pending[i].Wallet = *wallet
+			}
+		}
+		return wallet, nil
 	}
 	return ws.db.GetResellerWallet(resellerID)
 }
@@ -477,10 +493,17 @@ type paygPreload struct {
 	clientsByID       map[string]*database.Client
 	clientsByReseller map[string][]*database.Client
 	billingByReseller map[string][]database.ResellerUserBilling
+	// Round 9 batching: during a billAll sweep, usage-charge
+	// wallet+ledger writes are deferred into pending and flushed
+	// in one bolt transaction (one fsync for the sweep, not one
+	// per wallet).
+	deferWrites bool
+	pending     []database.WalletTxPair
 }
 
 func (ws *WebServer) loadPaygPreload() (*paygPreload, error) {
-	clients, err := ws.db.ListClientsRaw()
+	// Billing heads only: no per-client secret decryption.
+	clients, err := ws.db.ListClientBillingHeads()
 	if err != nil {
 		return nil, err
 	}
@@ -523,7 +546,7 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 		if err != nil {
 			return nil, err
 		}
-		all, err := ws.db.ListClientsRaw()
+		all, err := ws.db.ListClientBillingHeads()
 		if err != nil {
 			return nil, err
 		}
@@ -600,6 +623,9 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 		}
 		pre = loaded
 	}
+	if pre != nil {
+		pre.deferWrites = true
+	}
 	n := 0
 	for _, w := range wallets {
 		if w.BillingMode == database.BillingLegacy || w.BillingMode == "" {
@@ -607,6 +633,14 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 		}
 		if _, err := ws.billResellerWalletPre(w.ResellerID, now, pre); err == nil {
 			n++
+		}
+	}
+	if pre != nil && len(pre.pending) > 0 {
+		if err := ws.db.SaveWalletsWithTx(pre.pending); err != nil {
+			// Nothing was billed durably; LastBilledAt did not
+			// advance, so the next sweep re-bills this period.
+			log.Printf("[PAYG] batch wallet save failed: %v", err)
+			return 0
 		}
 	}
 	ws.prunePaygLedgerLocked(now)

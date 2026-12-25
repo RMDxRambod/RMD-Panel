@@ -46,6 +46,10 @@ const (
 	// slot and starve the rest of the gateway.
 	maxRelaysPerTenant  = 512
 	maxPendingPerSource = 64
+	// maxRelaysPerSource caps established relays from one source
+	// address (round 9): the pending cap alone let one address
+	// convert handshakes into the whole tenant/global pool.
+	maxRelaysPerSource = 256
 
 	// relayRevalidateInterval is how often established relays are
 	// re-checked against access/quota/policy: a revoke, disable,
@@ -210,6 +214,7 @@ type Server struct {
 	relaysMu      sync.Mutex
 	relays        map[*relayEntry]struct{}
 	tenantRelays  map[string]int
+	sourceRelays  map[string]int
 	sourcePending map[string]int
 }
 
@@ -226,13 +231,26 @@ type relayEntry struct {
 	clientDomainAllowed func(*database.Client, string) bool
 	publicDomainAllowed func(string) bool
 	clientConn          net.Conn
-	targetConn          net.Conn
+	// targetMu guards targetConn: the entry is registered (for
+	// the cap reservation) before the dial fills it in, while
+	// the sever sweep may read it concurrently.
+	targetMu   sync.Mutex
+	targetConn net.Conn
+}
+
+func (e *relayEntry) setTarget(c net.Conn) {
+	e.targetMu.Lock()
+	e.targetConn = c
+	e.targetMu.Unlock()
 }
 
 func (e *relayEntry) sever() {
 	_ = e.clientConn.Close()
-	if e.targetConn != nil {
-		_ = e.targetConn.Close()
+	e.targetMu.Lock()
+	target := e.targetConn
+	e.targetMu.Unlock()
+	if target != nil {
+		_ = target.Close()
 	}
 }
 
@@ -305,18 +323,29 @@ func (s *Server) severSweep() {
 	}
 }
 
+// registerRelay reserves the tenant+source relay slots. It runs
+// BEFORE resolve/dial (round 9): checking the tenant cap only
+// after a successful dial wasted an outbound connection on every
+// over-cap attempt and let parallel dials overshoot the work the
+// cap exists to bound. The entry's targetConn is filled in after
+// the dial; sever() already tolerates a nil target.
 func (s *Server) registerRelay(e *relayEntry) bool {
 	s.relaysMu.Lock()
 	defer s.relaysMu.Unlock()
 	if s.tenantRelays[e.tenantKey] >= maxRelaysPerTenant {
 		return false
 	}
+	if s.sourceRelays[e.clientIP] >= maxRelaysPerSource {
+		return false
+	}
 	if s.relays == nil {
 		s.relays = map[*relayEntry]struct{}{}
 		s.tenantRelays = map[string]int{}
+		s.sourceRelays = map[string]int{}
 	}
 	s.relays[e] = struct{}{}
 	s.tenantRelays[e.tenantKey]++
+	s.sourceRelays[e.clientIP]++
 	return true
 }
 
@@ -326,6 +355,13 @@ func (s *Server) unregisterRelay(e *relayEntry) {
 	if _, ok := s.relays[e]; ok {
 		delete(s.relays, e)
 		s.tenantRelays[e.tenantKey]--
+		if s.tenantRelays[e.tenantKey] <= 0 {
+			delete(s.tenantRelays, e.tenantKey)
+		}
+		s.sourceRelays[e.clientIP]--
+		if s.sourceRelays[e.clientIP] <= 0 {
+			delete(s.sourceRelays, e.clientIP)
+		}
 	}
 }
 
@@ -797,6 +833,23 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	// The destination is known: leave the handshake pool and take a relay slot
 	// before paying for a DNS lookup and a dial.
 	endHandshake()
+
+	// Reserve tenant+source relay capacity before resolve/dial
+	// (round 9), not after a successful dial.
+	entry := &relayEntry{
+		tenantKey: tenantKey, clientIP: clientIP, hostname: hostname,
+		isTLS: isTLS, listenPort: listenPort, access: access, meter: meter,
+		clientDomainAllowed: clientDomainAllowed, publicDomainAllowed: publicDomainAllowed,
+		clientConn: clientConn,
+	}
+	if client != nil {
+		entry.clientID = client.ID
+	}
+	if !s.registerRelay(entry) {
+		s.refused.Add(1)
+		return
+	}
+	defer s.unregisterRelay(entry)
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
@@ -826,21 +879,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	}
 	defer targetConn.Close()
 	tuneTCP(targetConn)
-
-	entry := &relayEntry{
-		tenantKey: tenantKey, clientIP: clientIP, hostname: hostname,
-		isTLS: isTLS, listenPort: listenPort, access: access, meter: meter,
-		clientDomainAllowed: clientDomainAllowed, publicDomainAllowed: publicDomainAllowed,
-		clientConn: clientConn, targetConn: targetConn,
-	}
-	if client != nil {
-		entry.clientID = client.ID
-	}
-	if !s.registerRelay(entry) {
-		s.refused.Add(1)
-		return
-	}
-	defer s.unregisterRelay(entry)
+	entry.setTarget(targetConn)
 
 	s.activeRelays.Add(1)
 	s.totalRelays.Add(1)
@@ -980,6 +1019,22 @@ func raceOrder(addrs []netip.Addr) []netip.Addr {
 	return out
 }
 
+type dialResult struct {
+	conn net.Conn
+	err  error
+}
+
+// drainDialResults closes connections from dial attempts that
+// finished after the race was already decided (winner chosen or
+// context cancelled), so no established socket is leaked.
+func drainDialResults(results <-chan dialResult, n int) {
+	for ; n > 0; n-- {
+		if x := <-results; x.conn != nil {
+			_ = x.conn.Close()
+		}
+	}
+}
+
 // dialVetted connects to the first vetted address to answer, racing addresses
 // with a short stagger so one dead address cannot hold a connection hostage.
 // Passing addresses rather than a hostname closes the window in which a second
@@ -994,15 +1049,11 @@ func (s *Server) dialVetted(ctx context.Context, addrs []netip.Addr, port int) (
 	defer cancel()
 
 	dialer := &net.Dialer{Timeout: handshakeTimeout, KeepAlive: 30 * time.Second}
-	type result struct {
-		conn net.Conn
-		err  error
-	}
-	results := make(chan result, len(ordered))
+	results := make(chan dialResult, len(ordered))
 	launch := func(a netip.Addr) {
 		go func() {
 			c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(a.String(), strconv.Itoa(port)))
-			results <- result{c, err}
+			results <- dialResult{c, err}
 		}()
 	}
 
@@ -1017,13 +1068,7 @@ func (s *Server) dialVetted(ctx context.Context, addrs []netip.Addr, port int) (
 			inflight--
 			if r.err == nil {
 				// Close any attempt that also succeeded after the winner.
-				go func(n int) {
-					for ; n > 0; n-- {
-						if x := <-results; x.conn != nil {
-							_ = x.conn.Close()
-						}
-					}
-				}(inflight)
+				go drainDialResults(results, inflight)
 				return r.conn, nil
 			}
 			lastErr = r.err
@@ -1041,6 +1086,12 @@ func (s *Server) dialVetted(ctx context.Context, addrs []netip.Addr, port int) (
 				timer.Reset(dialStagger)
 			}
 		case <-ctx.Done():
+			// Round 9: an attempt that connected just as the
+			// context died would otherwise leak its socket —
+			// the buffered result channel has no reader left.
+			// Drain the in-flight attempts and close any
+			// connection they produced.
+			go drainDialResults(results, inflight)
 			return nil, ctx.Err()
 		}
 	}

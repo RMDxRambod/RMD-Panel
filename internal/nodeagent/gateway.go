@@ -93,7 +93,7 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, routeOutcome) 
 	case len(enabled) > 1:
 		var strong []*tenantRuntime
 		for _, cand := range enabled {
-			action, _ := cand.tenant.matcher.MatchForClientProfile(domain, cand.client.ProfilePlan, cand.client.CustomPolicies)
+			action, _ := cand.tenant.currentMatcher().MatchForClientProfile(domain, cand.client.ProfilePlan, cand.client.CustomPolicies)
 			if action == matcher.ActionProxy || action == matcher.ActionBlock {
 				strong = append(strong, cand.tenant)
 			}
@@ -293,11 +293,11 @@ func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*p
 		TenantID: tenant.id,
 		Access:   tenant.clients,
 		ClientDomainAllowed: func(c *database.Client, host string) bool {
-			action, _ := tenant.matcher.MatchForClientProfile(host, c.ProfilePlan, c.CustomPolicies)
+			action, _ := tenant.currentMatcher().MatchForClientProfile(host, c.ProfilePlan, c.CustomPolicies)
 			return action == matcher.ActionProxy
 		},
 		PublicDomainAllowed: func(host string) bool {
-			action, _ := tenant.matcher.Match(host)
+			action, _ := tenant.currentMatcher().Match(host)
 			return action == matcher.ActionProxy
 		},
 		OnTraffic:    func(delta uint64) { tenant.addTraffic(delta) },

@@ -45,23 +45,26 @@ type tenantRuntime struct {
 
 	db      *database.DB
 	clients *service.ClientService
-	matcher *matcher.Matcher
 	cache   *cache.Cache
 	stats   *service.StatsService
 
-	mu      sync.RWMutex
-	handler *dns.Handler
-	// pool is this tenant's upstream pool: the shared instance pool
-	// by default, or its own pool when the panel sends upstreams.
-	pool    *upstream.UpstreamPool
-	poolKey string
+	// state is the query-path snapshot (handler, matcher, pool,
+	// remote, enabled): loaded atomically by route()/servable()/
+	// currentHandler() with NO lock. Round 9: applyRemote used
+	// to hold a write lock across FlushTraffic + ListClients
+	// (decrypt all) + ReplaceClients (bbolt fsync), so a large
+	// tenant or slow disk stalled every DNS query for seconds
+	// on the read lock, piling goroutines ahead of the
+	// in-flight budget. Now the heavy work happens outside any
+	// query-path lock and the finished state swaps in one
+	// atomic store; in-flight queries finish on the old state.
+	state atomic.Pointer[tenantState]
+	// applyMu serialises snapshot applies (and only applies):
+	// the query path never takes it.
+	applyMu sync.Mutex
 	// upstreamSem is the agent's shared exchange budget, installed
 	// on every pool this tenant creates (round 6).
 	upstreamSem chan struct{}
-	remote      RemoteTenant
-	enabled     bool
-	warnings    []string
-	lastErr     string
 
 	relayBytes atomic.Uint64
 	// usageLedger persists this logical node's relayed bytes by local
@@ -78,6 +81,43 @@ type tenantRuntime struct {
 	stopFlusher func()
 	stopWatcher chan struct{}
 	closeOnce   sync.Once
+}
+
+// tenantState is one immutable applied snapshot of a tenant.
+// A new one is built per apply and stored atomically; readers
+// never lock and never see a half-applied tenant.
+type tenantState struct {
+	handler  *dns.Handler
+	matcher  *matcher.Matcher
+	pool     *upstream.UpstreamPool
+	poolKey  string
+	remote   RemoteTenant
+	enabled  bool
+	warnings []string
+	lastErr  string
+}
+
+func (t *tenantRuntime) loadState() *tenantState {
+	if st := t.state.Load(); st != nil {
+		return st
+	}
+	return &tenantState{}
+}
+
+// updateState CAS-swaps a mutated copy of the current state
+// (brief, lock-free; used for enabled/lastErr flips).
+func (t *tenantRuntime) updateState(mut func(*tenantState)) {
+	for {
+		old := t.state.Load()
+		next := tenantState{}
+		if old != nil {
+			next = *old
+		}
+		mut(&next)
+		if t.state.CompareAndSwap(old, &next) {
+			return
+		}
+	}
 }
 
 func newTenantRuntime(cfg *InstanceConfig, pool *upstream.UpstreamPool, remote RemoteTenant) (*tenantRuntime, error) {
@@ -114,16 +154,20 @@ func newTenantRuntimeInternal(cfg *InstanceConfig, pool *upstream.UpstreamPool, 
 	}
 	t := &tenantRuntime{id: internalID, tenantID: remote.ID(), panelName: panelName, conn: conn, cfg: cfg, db: db, usageLedger: ledger}
 	t.clients = service.NewClientService(db, remote.AllowAll)
-	t.matcher = matcher.NewMatcher()
+	initialMatcher := matcher.NewMatcher()
 	// Fail closed until the first snapshot applies plans: a bare matcher
 	// would proxy the legacy game set for whoever asks.
-	t.matcher.SetAllowedPlans(nil)
-	t.matcher.SetProxyEnabled(true)
+	initialMatcher.SetAllowedPlans(nil)
+	initialMatcher.SetProxyEnabled(true)
 	t.cache = cache.NewCache(cfg.CacheSize, 60, 86400)
 	t.cache.SetStaleWindow(30 * time.Second)
 	t.stats = service.NewStatsService(db, nil, t.cache.GetStats)
-	t.pool = pool
-	t.handler = t.newHandler(pool, rateLimitFor(cfg, remote))
+	t.state.Store(&tenantState{
+		matcher: initialMatcher,
+		pool:    pool,
+		handler: t.newHandler(initialMatcher, pool,
+			rateLimitFor(cfg, remote), nil),
+	})
 	t.stats.SetGuardStatsSource(func() (uint64, int) {
 		h := t.currentHandler()
 		return h.RateLimited(), h.RateLimitQPS()
@@ -165,44 +209,45 @@ func rateLimitFor(cfg *InstanceConfig, remote RemoteTenant) int {
 	return cfg.RateLimitQPS
 }
 
-func (t *tenantRuntime) newHandler(pool *upstream.UpstreamPool, rateLimitQPS int) *dns.Handler {
-	h := dns.NewHandler(t.clients, t.cache, t.matcher, pool, t.stats, t.cfg.PublicIP)
+func (t *tenantRuntime) newHandler(m *matcher.Matcher, pool *upstream.UpstreamPool, rateLimitQPS int, prev *dns.Handler) *dns.Handler {
+	h := dns.NewHandler(t.clients, t.cache, m, pool, t.stats, t.cfg.PublicIP)
 	h.SetRateLimit(rateLimitQPS)
-	// Handler replacement (pool/rate-limit swap) inherits the
-	// global in-flight budget and this tenant's slice of it.
-	if t.handler != nil {
-		if budget, cap := t.handler.InFlightBudgetOf(); budget != nil {
+	// Handler replacement (pool/rate-limit/matcher swap) inherits
+	// the global in-flight budget and this tenant's slice of it.
+	if prev != nil {
+		if budget, cap := prev.InFlightBudgetOf(); budget != nil {
 			h.SetInFlightBudget(budget, cap)
 		}
 	}
 	return h
 }
 
+// Query-path accessors: atomic load, no lock (round 9).
 func (t *tenantRuntime) currentHandler() *dns.Handler {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.handler
+	return t.loadState().handler
+}
+
+func (t *tenantRuntime) currentMatcher() *matcher.Matcher {
+	return t.loadState().matcher
+}
+
+func (t *tenantRuntime) currentPool() *upstream.UpstreamPool {
+	return t.loadState().pool
 }
 
 // remoteSnapshot returns the last applied tenant snapshot.
 func (t *tenantRuntime) remoteSnapshot() RemoteTenant {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.remote
+	return t.loadState().remote
 }
 
 // setEnabled flips the tenant switch without touching stored
 // clients (failed-first-apply rollback path).
 func (t *tenantRuntime) setEnabled(enabled bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.enabled = enabled
+	t.updateState(func(st *tenantState) { st.enabled = enabled })
 }
 
 func (t *tenantRuntime) isEnabled() bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.enabled
+	return t.loadState().enabled
 }
 
 // servable is enabled, unexpired and under the tenant traffic cap,
@@ -259,57 +304,62 @@ func (t *tenantRuntime) close() {
 // It is idempotent; partial failure returns an error and the caller keeps
 // the config version un-advanced so the snapshot is re-sent.
 func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTenant) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	// Serialise applies only; the query path never takes
+	// applyMu, and the state it reads swaps atomically at the
+	// end (round 9). All heavy work below — traffic flush,
+	// client decrypt/list, bbolt replace+fsync, matcher build —
+	// runs while queries keep serving the previous state.
+	t.applyMu.Lock()
+	defer t.applyMu.Unlock()
+	prev := t.loadState()
+	fail := func(err error) error {
+		t.updateState(func(st *tenantState) { st.lastErr = err.Error() })
+		return err
+	}
 
 	var warnings []string
 	if len(remote.AllowedPlans) == 0 {
 		warnings = append(warnings, "no allowed_plans: nothing proxies for this tenant")
 	}
-	// Validate plan definitions WITHOUT mutating the live matcher:
-	// a snapshot that fails halfway must leave the previous config
-	// serving exactly as it was (no half-applied tenant).
-	if remote.PlanDefinitions != nil {
-		if _, err := matcher.NormalizePlanDefinitions(remote.PlanDefinitions); err != nil {
-			t.lastErr = err.Error()
-			return fmt.Errorf("tenant %s: plan definitions: %w", t.id, err)
-		}
+	// Build the next matcher OFFLINE: a snapshot that fails
+	// halfway must leave the previous config serving exactly
+	// as it was (no half-applied tenant), and matcher mutation
+	// must not stall queries matching on the live one.
+	nextMatcher := matcher.NewMatcher()
+	nextMatcher.SetProxyEnabled(true)
+	if err := nextMatcher.SetPlanDefinitions(remote.PlanDefinitions); err != nil {
+		return fail(fmt.Errorf("tenant %s: plan definitions: %w", t.id, err))
 	}
-	// Client set first, in one DB transaction. Only after it lands
-	// do matcher/cache/allow_all/pool move, so any failure above
-	// the swap keeps the old snapshot fully in force.
-	if err := t.syncClientsLocked(remote); err != nil {
-		t.lastErr = err.Error()
-		return err
-	}
-	if err := t.matcher.SetPlanDefinitions(remote.PlanDefinitions); err != nil {
-		t.lastErr = err.Error()
-		return fmt.Errorf("tenant %s: plan definitions: %w", t.id, err)
-	}
-	t.matcher.SetAllowedPlans(remote.AllowedPlans)
+	nextMatcher.SetAllowedPlans(remote.AllowedPlans)
 	for _, entry := range matcher.PolicyCatalog() {
 		want, present := remote.Rules[entry.Key]
 		if !present {
-			want = t.matcher.DefaultRuleEnabled(entry.Key)
+			want = nextMatcher.DefaultRuleEnabled(entry.Key)
 		}
-		if !t.matcher.SetRuleEnabled(entry.Key, want) && want {
+		if !nextMatcher.SetRuleEnabled(entry.Key, want) && want {
 			warnings = append(warnings, fmt.Sprintf("rule %s refused: outside allowed_plans %v", entry.Key, remote.AllowedPlans))
 		}
 	}
 	// Custom proxied domains / pinned records stay locked empty, exactly
 	// as in the customer panel: they would walk around the plan lock.
-	t.matcher.SetCustomRules(nil, remote.CustomBlocked, remote.CustomDirect, nil)
+	nextMatcher.SetCustomRules(nil, remote.CustomBlocked, remote.CustomDirect, nil)
+
+	// Client set next, in one DB transaction (heavy: flush +
+	// decrypt-all + replace/fsync — all outside the query
+	// lock). Only after it lands does the state swap, so any
+	// failure above keeps the old snapshot fully in force.
+	if err := t.syncClients(remote, nextMatcher); err != nil {
+		return fail(err)
+	}
 	// Flush only when routing-relevant fields actually changed:
 	// flushing on every apply (usage-only snapshots, re-applies)
 	// threw away the whole DNS cache every heartbeat.
-	if routingChanged(t.remote, remote) {
+	if routingChanged(prev.remote, remote) {
 		t.cache.Flush()
 	}
-
 	if t.clients.IsAllowAll() != remote.AllowAll {
 		if err := t.clients.SetAllowAll(remote.AllowAll); err != nil {
-			t.lastErr = err.Error()
-			return fmt.Errorf("tenant %s: set allow_all: %w", t.id, err)
+			return fail(fmt.Errorf("tenant %s: set allow_all: %w", t.id, err))
 		}
 	}
 	// Per-tenant upstream pool: a panel-sent list gets its own pool
@@ -319,8 +369,8 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 	poolKey := ""
 	if len(remote.Upstreams) > 0 {
 		poolKey = strings.Join(remote.Upstreams, ",")
-		if poolKey == t.poolKey && t.pool != nil {
-			wantPool = t.pool
+		if poolKey == prev.poolKey && prev.pool != nil {
+			wantPool = prev.pool
 		} else {
 			wantPool = upstream.NewUpstreamPool(
 				remote.Upstreams, 2*time.Second, true, "")
@@ -329,25 +379,26 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 			}
 		}
 	}
-	poolChanged := wantPool != t.pool
-	if want := rateLimitFor(t.cfg, remote); poolChanged || (want != t.handler.RateLimitQPS() && !(want <= 0 && t.handler.RateLimitQPS() == 0)) {
-		// The limiter/pool is swapped by replacing the handler (the
-		// query path reads it unsynchronised by design); in-flight
-		// queries finish on the old handler, new ones land on the
-		// new limit/pool. The cache was flushed above.
-		t.handler = t.newHandler(wantPool, want)
-	}
-	t.pool = wantPool
-	t.poolKey = poolKey
-
-	t.remote = remote
-	t.enabled = remote.IsEnabled()
-	t.warnings = warnings
-	t.lastErr = ""
+	// Always a fresh handler for the new matcher: in-flight
+	// queries finish on the old handler/matcher, new ones land
+	// on the new snapshot. The cache was flushed above when
+	// routing changed.
+	handler := t.newHandler(nextMatcher, wantPool,
+		rateLimitFor(t.cfg, remote), prev.handler)
+	// The one brief, atomic switch.
+	t.state.Store(&tenantState{
+		handler:  handler,
+		matcher:  nextMatcher,
+		pool:     wantPool,
+		poolKey:  poolKey,
+		remote:   remote,
+		enabled:  remote.IsEnabled(),
+		warnings: warnings,
+	})
 	return nil
 }
 
-// syncClientsLocked replaces the tenant's subscriber set with the
+// syncClients replaces the tenant's subscriber set with the
 // snapshot's. Local-only fields are preserved across updates: the
 // synthetic token/register secret (never sent by central, never usable
 // anywhere — the node has no portal), UUID, creation time, last seen,
@@ -355,7 +406,7 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 // authoritative only when the snapshot carries it; otherwise the local
 // cumulative counter (stored + pending) stands, so a config push can
 // never rewind usage the central side has not seen yet.
-func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
+func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Matcher) error {
 	// Flush pending metered bytes first so the stored totals we merge
 	// against are current.
 	if err := t.clients.FlushTraffic(); err != nil {
@@ -382,7 +433,7 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 			TrafficLimitGB:    rc.TrafficLimitGB,
 			MaxClients:        rc.MaxClients,
 			Enabled:           rc.IsEnabled(),
-			CustomPolicies:    withDownloads(t.matcher.FilterClientPoliciesForPlan(rc.ProfilePlan, rc.CustomPolicies), rc.downloadsOpen()),
+			CustomPolicies:    withDownloads(nextMatcher.FilterClientPoliciesForPlan(rc.ProfilePlan, rc.CustomPolicies), rc.downloadsOpen()),
 			ProfilePlan:       rc.ProfilePlan,
 			TrafficResetCycle: rc.TrafficResetCycle,
 			Note:              rc.Note,
@@ -538,13 +589,12 @@ func syncClientEqual(a, b *database.Client) bool {
 
 // capBytes is the tenant traffic cap in bytes (0 = uncapped).
 func (t *tenantRuntime) capBytes() uint64 {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	if t.remote.TrafficLimitBytes > 0 {
-		return t.remote.TrafficLimitBytes
+	remote := t.loadState().remote
+	if remote.TrafficLimitBytes > 0 {
+		return remote.TrafficLimitBytes
 	}
-	if t.remote.TrafficLimitGB > 0 {
-		return uint64(t.remote.TrafficLimitGB * (1 << 30))
+	if remote.TrafficLimitGB > 0 {
+		return uint64(remote.TrafficLimitGB * (1 << 30))
 	}
 	return 0
 }
@@ -574,9 +624,8 @@ func (t *tenantRuntime) capExceeded() bool {
 }
 
 func (t *tenantRuntime) expired(now time.Time) bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.remote.ExpiresAt > 0 && now.Unix() >= int64(t.remote.ExpiresAt)
+	remote := t.loadState().remote
+	return remote.ExpiresAt > 0 && now.Unix() >= int64(remote.ExpiresAt)
 }
 
 // syntheticLocalToken mints the placeholder credential a stored client
@@ -598,43 +647,42 @@ func (t *tenantRuntime) addTraffic(delta uint64) {
 
 func (t *tenantRuntime) status() TenantStatus {
 	usage := t.usageLedger.snapshotAndFlush()
-	t.mu.RLock()
-	defer t.mu.RUnlock()
+	st := t.loadState()
 	var capB uint64
-	if t.remote.TrafficLimitBytes > 0 {
-		capB = t.remote.TrafficLimitBytes
-	} else if t.remote.TrafficLimitGB > 0 {
-		capB = uint64(t.remote.TrafficLimitGB * (1 << 30))
+	if st.remote.TrafficLimitBytes > 0 {
+		capB = st.remote.TrafficLimitBytes
+	} else if st.remote.TrafficLimitGB > 0 {
+		capB = uint64(st.remote.TrafficLimitGB * (1 << 30))
 	}
-	name := t.remote.Name
+	name := st.remote.Name
 	if name == "" {
 		name = t.originalID()
 	}
 	// Online includes the owning panel's gate: a node whose panel
 	// disabled/rejected/expired it reports offline in the seller
 	// report even while another panel keeps the listeners open.
-	online := t.enabled &&
+	online := st.enabled &&
 		(t.conn == nil || t.conn.gateOpen()) &&
-		!(t.remote.ExpiresAt > 0 && time.Now().Unix() >= int64(t.remote.ExpiresAt)) &&
+		!(st.remote.ExpiresAt > 0 && time.Now().Unix() >= int64(st.remote.ExpiresAt)) &&
 		!(capB > 0 && t.trafficUsedApprox() >= capB)
 	return TenantStatus{
 		TenantID:        t.originalID(),
 		Name:            name,
-		Enabled:         t.enabled,
+		Enabled:         st.enabled,
 		Online:          online,
 		UsageTodayBytes: usage.Today,
 		UsageMonthBytes: usage.Month,
 		UsageTotalBytes: usage.Total,
-		Domain:          t.remote.Domain,
-		AllowedPlans:    append([]string(nil), t.remote.AllowedPlans...),
+		Domain:          st.remote.Domain,
+		AllowedPlans:    append([]string(nil), st.remote.AllowedPlans...),
 		Clients:         t.clients.Count(),
-		MaxClients:      t.remote.MaxClients,
-		ExpiresAt:       int64(t.remote.ExpiresAt),
+		MaxClients:      st.remote.MaxClients,
+		ExpiresAt:       int64(st.remote.ExpiresAt),
 		TrafficUsed:     t.trafficUsedApprox(),
 		TrafficCap:      capB,
-		AllowAll:        t.remote.AllowAll,
-		LastError:       t.lastErr,
-		Warnings:        append([]string(nil), t.warnings...),
+		AllowAll:        st.remote.AllowAll,
+		LastError:       st.lastErr,
+		Warnings:        append([]string(nil), st.warnings...),
 	}
 }
 

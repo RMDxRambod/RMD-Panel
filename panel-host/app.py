@@ -1695,6 +1695,11 @@ CREATE TABLE IF NOT EXISTS sales_orders (
     wallet_reserved INTEGER NOT NULL DEFAULT 0,
     gateway_ref TEXT NOT NULL DEFAULT '',
     gateway_txn TEXT NOT NULL DEFAULT '',
+    -- Per-order gateway-callback attempt budget (claimed
+    -- atomically before any verify call): bounds verify-API
+    -- hammering / callback probing for one order.
+    gateway_callback_attempts INTEGER NOT NULL DEFAULT 0,
+    gateway_callback_window_at INTEGER,
     discount_code TEXT NOT NULL DEFAULT '',
     discount_amount INTEGER NOT NULL DEFAULT 0,
     -- 1 while this order holds one reserved use of discount_code
@@ -1862,6 +1867,7 @@ CREATE INDEX IF NOT EXISTS idx_sales_orders_owner
 CREATE INDEX IF NOT EXISTS idx_sales_orders_user
     ON sales_orders(owner, telegram_user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_attempts ON attempts(kind, ip, ts);
+CREATE INDEX IF NOT EXISTS idx_attempts_ts ON attempts(ts);
 CREATE INDEX IF NOT EXISTS idx_notifications_status ON admin_notifications(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_gateways_credential ON gateways(credential_hash);
 CREATE INDEX IF NOT EXISTS idx_nodes_gateway ON nodes(gateway_id, created_at);
@@ -2618,6 +2624,9 @@ def _migrate_db_inner(conn):
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("gateway_ref", "TEXT NOT NULL DEFAULT ''"),
                 ("gateway_txn", "TEXT NOT NULL DEFAULT ''"),
+                ("gateway_callback_attempts",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("gateway_callback_window_at", "INTEGER"),
                 ("discount_code", "TEXT NOT NULL DEFAULT ''"),
                 ("discount_amount",
                  "INTEGER NOT NULL DEFAULT 0"),
@@ -2818,6 +2827,10 @@ def _migrate_db_inner(conn):
                      "TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_subject "
                  "ON attempts(kind, subject, ts)")
+    # Retention deletes by ts alone; without a ts-leading index
+    # every prune was a full table scan under the write lock.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_ts "
+                 "ON attempts(ts)")
     # PAYG migration is deliberately conservative: every reseller
     # that already exists becomes legacy/exempt with a zero wallet,
     # so an upgrade never suddenly suspends or charges them. Only
@@ -4308,6 +4321,16 @@ def maybe_sync_bot_webhook(app, conn, force=False):
 # application object + shared panel operations
 # --------------------------------------------------------------------------
 
+# Attempts retention is pruned at most once per interval per DB
+# per process, in bounded batches over the ts index: the old
+# delete-on-every-attempt took the SQLite write lock and scanned
+# the whole table on the hot login/callback path.
+_ATTEMPTS_PRUNE_LAST = {}
+_ATTEMPTS_PRUNE_LOCK = threading.Lock()
+_ATTEMPTS_PRUNE_INTERVAL = 300
+_ATTEMPTS_PRUNE_BATCH = 1000
+
+
 class PanelApp:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -4375,12 +4398,28 @@ class PanelApp:
         return self.cfg.get("gateway_http")
 
     def record_attempt(self, conn, kind, ip, success, subject=""):
+        now = self.now()
         conn.execute(
             "INSERT INTO attempts(kind,ip,ts,success,subject) "
             "VALUES(?,?,?,?,?)",
-            (kind, ip, self.now(), 1 if success else 0, subject or ""))
-        conn.execute("DELETE FROM attempts WHERE ts < ?",
-                     (self.now() - 7 * 86400,))
+            (kind, ip, now, 1 if success else 0, subject or ""))
+        self._prune_attempts(conn, now)
+
+    def _prune_attempts(self, conn, now):
+        key = str(self.cfg.get("db_path") or "")
+        with _ATTEMPTS_PRUNE_LOCK:
+            last = _ATTEMPTS_PRUNE_LAST.get(key, 0)
+            if now - last < _ATTEMPTS_PRUNE_INTERVAL:
+                return
+            _ATTEMPTS_PRUNE_LAST[key] = now
+        # One bounded batch per interval; a backlog drains over
+        # later attempts instead of holding the writer for an
+        # unbounded delete.
+        conn.execute(
+            "DELETE FROM attempts WHERE rowid IN ("
+            "SELECT rowid FROM attempts WHERE ts < ? "
+            "ORDER BY ts LIMIT ?)",
+            (now - 7 * 86400, _ATTEMPTS_PRUNE_BATCH))
 
     def recent_failures(self, conn, kind, ip, window, subject=None):
         if subject is None:
@@ -6510,7 +6549,7 @@ h1{overflow-wrap:anywhere}
 .stat .value{font-size:24px}
 .toolbar .search{flex:1 1 100%}
 .toolbar select{flex:1 1 40%;min-width:0}
-.tabs a{flex:1 1 40%;text-align:center;padding:7px 6px;white-space:nowrap}
+.tabs a{flex:1 1 40%;min-width:0;text-align:center;padding:7px 6px;white-space:normal;overflow-wrap:anywhere;line-height:1.5}
 .check{align-items:flex-start}
 .switch span{padding:6px 12px}
 .text-lang-toggle{flex-wrap:wrap}
@@ -7609,20 +7648,43 @@ class Request:
                 "body_read_deadline_seconds", 10)))
         except (TypeError, ValueError):
             budget = 10.0
-        deadline = time.monotonic() + budget
         chunks = []
-        remaining = length
         stream = self.environ["wsgi.input"]
-        while remaining > 0:
-            if time.monotonic() > deadline:
+        # A blocking stream.read() cannot be interrupted from
+        # this thread (no portable socket timeout on a WSGI
+        # input), so the read runs on a daemon thread and the
+        # deadline is enforced by joining it: a slow-drip or
+        # stalled body frees the worker at the deadline and the
+        # partial body is dropped (fail closed). The abandoned
+        # reader stops appending once cancelled and exits when
+        # the server eventually closes the socket; its buffer
+        # stays bounded by the route cap.
+        state = {"cancelled": False, "error": None}
+
+        def _reader():
+            remaining = length
+            try:
+                while remaining > 0 and not state["cancelled"]:
+                    chunk = stream.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    if state["cancelled"]:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+            except BaseException as exc:  # surfaced below
+                state["error"] = exc
+
+        if length > 0:
+            worker = threading.Thread(target=_reader, daemon=True)
+            worker.start()
+            worker.join(budget)
+            if worker.is_alive():
+                state["cancelled"] = True
                 chunks = []
                 self.body_too_large = True
-                break
-            chunk = stream.read(min(65536, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
+            elif state["error"] is not None:
+                raise state["error"]
         raw = b"".join(chunks)
         self.raw_body = raw
         self.body_deferred = False
@@ -7679,26 +7741,70 @@ class Request:
             sent, expected)
 
 
+def themed_portal_csp(req, interactive=False):
+    """CSP for a page whose markup comes from a custom theme.
+
+    The theme stays fully sandboxed -- no scripts, no
+    same-origin, no top navigation -- so theme HTML can never
+    run code or read panel state. Two sandbox tokens are the
+    minimum for the panel's own injected blocks to work at
+    all: allow-forms for the IP-registration form and
+    allow-popups for target=_blank links (popups inherit the
+    sandbox; they do not escape it). Because a sandboxed
+    document has an opaque origin, 'self' matches neither the
+    font nor the form target, so both are pinned to this
+    request's host explicitly (both schemes: behind a
+    TLS-terminating proxy wsgi.url_scheme may say http while
+    the browser is on https). Theme forms were stripped at
+    import and form-action still allows only this host, so
+    allow-forms cannot be turned into a credential post to a
+    third party.
+    """
+    host = (getattr(req, "host", "") or "").strip().lower()
+    if re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", host or ""):
+        origins = "https://%s http://%s" % (host, host)
+    else:
+        origins = "'self'"
+    sandbox = "sandbox allow-popups" + (
+        " allow-forms" if interactive else "")
+    return ("%s; default-src 'none'; script-src 'none'; "
+            "style-src 'unsafe-inline'; img-src data:; "
+            "font-src data: %s; connect-src 'none'; "
+            "frame-ancestors 'none'; base-uri 'none'; "
+            "form-action %s"
+            % (sandbox, origins,
+               origins if interactive else "'none'"))
+
+
 def respond(req, status, body, content_type="text/html; charset=utf-8",
             extra_headers=None, embeddable=False, telegram=False):
     # embeddable=True only for same-origin theme preview iframes.
+    # A caller-supplied CSP replaces the default instead of
+    # stacking a second header: browsers enforce the
+    # intersection of both, which silently re-blocked what the
+    # caller's policy deliberately allowed.
+    caller_csp = bool(extra_headers) and any(
+        name.lower() == "content-security-policy"
+        for name, _ in extra_headers)
     headers = [("Content-Type", content_type),
                ("Content-Length", str(len(body))),
                ("X-Content-Type-Options", "nosniff"),
                ("Referrer-Policy", "no-referrer"),
                ("X-Frame-Options",
-                "SAMEORIGIN" if embeddable else "DENY"),
-               ("Content-Security-Policy",
-                "default-src 'self'; script-src 'self' 'unsafe-inline'%s; "
-                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                "font-src 'self'; connect-src 'self'; "
-                "frame-ancestors %s; base-uri 'none'; "
-                "form-action 'self'"
-                % (" https://telegram.org" if telegram else "",
-                   "'self' https://web.telegram.org" if telegram
-                   else "'self'" if embeddable else "'none'")),
-               ("Permissions-Policy",
-                "camera=(), microphone=(), geolocation=()")]
+                "SAMEORIGIN" if embeddable else "DENY")]
+    if not caller_csp:
+        headers.append(
+            ("Content-Security-Policy",
+             "default-src 'self'; script-src 'self' 'unsafe-inline'%s; "
+             "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+             "font-src 'self'; connect-src 'self'; "
+             "frame-ancestors %s; base-uri 'none'; "
+             "form-action 'self'"
+             % (" https://telegram.org" if telegram else "",
+                "'self' https://web.telegram.org" if telegram
+                else "'self'" if embeddable else "'none'")))
+    headers.append(("Permissions-Policy",
+                    "camera=(), microphone=(), geolocation=()"))
     if not extra_headers or not any(
             name.lower() == "cache-control" for name, _ in extra_headers):
         headers.append(("Cache-Control", "no-store"))
@@ -15595,7 +15701,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.50"
+PANEL_VERSION = "1.0.51"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -20257,8 +20363,9 @@ def _ensure_own_logical_node(conn, reseller, gateway, now):
     existing = logical_nodes_of(conn, gateway["id"])
     if existing:
         conn.execute(
-            "UPDATE gateways SET default_node_done=1 WHERE id=?",
-            (gateway["id"],))
+            "UPDATE gateways SET default_node_done=1 WHERE id=? "
+            "AND owner_reseller_id=?",
+            (gateway["id"], reseller["id"]))
         return existing[0]
     if gateway["default_node_done"]:
         return None
@@ -20272,8 +20379,9 @@ def _ensure_own_logical_node(conn, reseller, gateway, now):
         (node_id, gateway["id"], tenant,
          gateway["name"], "gaming", now, now))
     conn.execute(
-        "UPDATE gateways SET default_node_done=1 WHERE id=?",
-        (gateway["id"],))
+        "UPDATE gateways SET default_node_done=1 WHERE id=? "
+        "AND owner_reseller_id=?",
+        (gateway["id"], reseller["id"]))
     return get_logical_node(conn, node_id)
 
 
@@ -20564,7 +20672,30 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
             "حساب شما از نود پنل مستر استفاده می‌کند.", status=403)
 
     now = app.now()
+    # Ownership is re-checked atomically in every UPDATE's
+    # WHERE (and rowcount verified): the gateway may have been
+    # transferred away / unassigned after the read above, and
+    # a stale owner must not approve, disable, re-credential
+    # or mint join codes for a gateway that is no longer
+    # theirs. The conditional UPDATE also takes the write
+    # lock, serializing the rest of the action against a
+    # concurrent transfer.
+    def _lost():
+        conn.rollback()
+        return _reseller_nodes_error(
+            req, reseller, "Node not found." if en else
+            "نود پیدا نشد.", status=404)
+
+    def _claim_owner():
+        cur = conn.execute(
+            "UPDATE gateways SET updated_at=? WHERE id=? "
+            "AND owner_reseller_id=?",
+            (now, gateway_id, reseller["id"]))
+        return cur.rowcount > 0
+
     if action == "join-code":
+        if not _claim_owner():
+            return _lost()
         raw_code = issue_gateway_join_code(app, conn, gateway_id)
         log_node_event(conn, gateway_id, "join_code_issued",
                        "reseller=%s" % reseller["username"],
@@ -20579,12 +20710,17 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
                 "This server is not pending approval." if en else
                 "این سرور در انتظار تأیید نیست.")
         final_credential = new_gateway_credential()
-        conn.execute(
+        cur = conn.execute(
             "UPDATE gateways SET approval_status='approved',"
             "approved_at=?,rejected_at=NULL,credential_hash=?,"
-            "pending_credential_enc=? WHERE id=?",
+            "pending_credential_enc=? WHERE id=? "
+            "AND owner_reseller_id=? "
+            "AND approval_status='pending_approval'",
             (now, node_secret_hash(final_credential),
-             encrypt_secret(app, final_credential), gateway_id))
+             encrypt_secret(app, final_credential), gateway_id,
+             reseller["id"]))
+        if cur.rowcount == 0:
+            return _lost()
         _ensure_own_logical_node(conn, reseller, gateway, now)
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "approved",
@@ -20601,11 +20737,15 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
                 req, reseller,
                 "This server is not pending approval." if en else
                 "این سرور در انتظار تأیید نیست.")
-        conn.execute(
+        cur = conn.execute(
             "UPDATE gateways SET approval_status='rejected',"
             "rejected_at=?,pending_credential_enc='',"
-            "provisional_credential_enc='' WHERE id=?",
-            (now, gateway_id))
+            "provisional_credential_enc='' WHERE id=? "
+            "AND owner_reseller_id=? "
+            "AND approval_status='pending_approval'",
+            (now, gateway_id, reseller["id"]))
+        if cur.rowcount == 0:
+            return _lost()
         bump_gateway_config(conn, gateway_id, now)
         conn.commit()
         return redirect(req, "/reseller/nodes?msg=gateway_rejected")
@@ -20614,9 +20754,13 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
             "SELECT DISTINCT u.reseller_id FROM node_users u "
             "JOIN nodes n ON n.id=u.node_id WHERE n.gateway_id=? "
             "AND u.reseller_id<>''", (gateway_id,)).fetchall(), now)
-        conn.execute(
-            "UPDATE gateways SET enabled=?,updated_at=? WHERE id=?",
-            (1 if action == "enable" else 0, now, gateway_id))
+        cur = conn.execute(
+            "UPDATE gateways SET enabled=?,updated_at=? WHERE id=? "
+            "AND owner_reseller_id=?",
+            (1 if action == "enable" else 0, now, gateway_id,
+             reseller["id"]))
+        if cur.rowcount == 0:
+            return _lost()
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "gateway_" + action + "d",
                        "reseller=%s" % reseller["username"],
@@ -20625,6 +20769,8 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         return redirect(req, "/reseller/nodes?msg=gateway_%sd"
                         % action)
     if action == "revoke-join-code":
+        if not _claim_owner():
+            return _lost()
         conn.execute(
             "UPDATE gateway_join_codes SET revoked_at=? "
             "WHERE gateway_id=? AND used_at IS NULL AND "
@@ -20633,12 +20779,15 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         return redirect(
             req, "/reseller/nodes?msg=gateway_join_code_revoked")
     if action == "revoke-credential":
-        conn.execute(
+        cur = conn.execute(
             "UPDATE gateways SET credential_hash='',"
             "prev_credential_hash='',provisional_credential_hash='',"
             "provisional_credential_enc='',pending_credential_enc='',"
-            "approval_status='awaiting_join',updated_at=? WHERE id=?",
-            (now, gateway_id))
+            "approval_status='awaiting_join',updated_at=? WHERE id=? "
+            "AND owner_reseller_id=?",
+            (now, gateway_id, reseller["id"]))
+        if cur.rowcount == 0:
+            return _lost()
         bump_gateway_config(conn, gateway_id, now)
         conn.commit()
         return redirect(
@@ -20673,14 +20822,23 @@ def handle_reseller_logical_create(app, req, conn, reseller):
     tenant = "rs-%s-%s" % (
         re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40]
         or "node", secrets.token_hex(3))
+    # Atomic ownership claim first (see gateway actions): a
+    # gateway transferred away after the read gets no new
+    # logical node from its stale owner.
+    cur = conn.execute(
+        "UPDATE gateways SET default_node_done=1 WHERE id=? "
+        "AND owner_reseller_id=?",
+        (gateway["id"], reseller["id"]))
+    if cur.rowcount == 0:
+        conn.rollback()
+        return _reseller_nodes_error(
+            req, reseller, "Node not found." if en else
+            "نود پیدا نشد.", status=404)
     conn.execute(
         "INSERT INTO nodes(id,gateway_id,tenant_id,name,plan,"
         "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
         (str(uuid.uuid4()), gateway["id"], tenant, name, plan,
          now, now))
-    conn.execute(
-        "UPDATE gateways SET default_node_done=1 WHERE id=?",
-        (gateway["id"],))
     bump_gateway_config(conn, gateway["id"], now)
     conn.commit()
     return redirect(req, "/reseller/nodes?msg=node_saved")
@@ -20712,8 +20870,18 @@ def handle_reseller_logical_action(app, req, conn, reseller,
             "SELECT DISTINCT reseller_id FROM node_users "
             "WHERE node_id=? AND reseller_id<>''",
             (node_id,)).fetchall(), now)
-    conn.execute("UPDATE nodes SET enabled=?,updated_at=? WHERE id=?",
-                 (1 if action == "enable" else 0, now, node_id))
+    cur = conn.execute(
+        "UPDATE nodes SET enabled=?,updated_at=? WHERE id=? "
+        "AND EXISTS (SELECT 1 FROM gateways g "
+        "WHERE g.id=nodes.gateway_id "
+        "AND g.owner_reseller_id=?)",
+        (1 if action == "enable" else 0, now, node_id,
+         reseller["id"]))
+    if cur.rowcount == 0:
+        conn.rollback()
+        return _reseller_nodes_error(
+            req, reseller, "Node not found." if en else
+            "نود پیدا نشد.", status=404)
     bump_gateway_config(conn, gateway["id"], now)
     conn.commit()
     return redirect(req, "/reseller/nodes?msg=node_%sd" % action)
@@ -23510,10 +23678,8 @@ def subscription_page(req, conn, user, reseller, sample=False,
         return respond(
             req, status, body.encode("utf-8"),
             extra_headers=[("Content-Security-Policy",
-                            "sandbox; default-src 'none'; "
-                            "style-src 'unsafe-inline'; "
-                            "img-src data:; font-src 'self' data:; "
-                            "form-action 'self'")])
+                            themed_portal_csp(req,
+                                              interactive=True))])
     # Built-in gallery family (or the default liquid-glass family),
     # personalized with the reseller brand/logo/slogan/neon.
     theme_key = force_theme_id or active_theme_id(conn, reseller)
@@ -24346,10 +24512,7 @@ def handle_admin_theme_action(app, req, conn, theme_id, action):
             req, 200,
             render_theme_tokens(theme["html"], values).encode("utf-8"),
             extra_headers=[("Content-Security-Policy",
-                            "sandbox; default-src 'none'; "
-                            "style-src 'unsafe-inline'; "
-                            "img-src data:; font-src 'self' data:; "
-                            "form-action 'self'")])
+                            themed_portal_csp(req))])
     if action == "activate":
         set_setting(conn, "active_sub_theme_id", theme_id)
         conn.commit()
@@ -24455,10 +24618,7 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
             req, 200,
             render_theme_tokens(theme["html"], values).encode("utf-8"),
             extra_headers=[("Content-Security-Policy",
-                            "sandbox; default-src 'none'; "
-                            "style-src 'unsafe-inline'; "
-                            "img-src data:; font-src 'self' data:; "
-                            "form-action 'self'")])
+                            themed_portal_csp(req))])
     if reseller["sub_locked"] and action in ("activate", "delete"):
         return _reseller_user_error(
             req, reseller,
@@ -25549,10 +25709,16 @@ def handle_font(app, req):
             body = fh.read()
     except OSError:
         return respond(req, 404, b"font not found", "text/plain")
+    # Access-Control-Allow-Origin: the themed subscription
+    # portal is a sandboxed (opaque-origin) document, and font
+    # loads are CORS-checked even same-host; without this the
+    # Vazirmatn face never loads there. The font is public.
     return respond(req, 200, body, "font/woff2",
                    extra_headers=[("Cache-Control",
                                    "public, max-age=86400, "
                                    "must-revalidate"),
+                                  ("Access-Control-Allow-Origin",
+                                   "*"),
                                   ("ETag", '"%s"' % hashlib.sha256(
                                       body).hexdigest()[:32])])
 
@@ -29686,10 +29852,7 @@ def _dispatch_inner(app, req):
                             theme["html"], values).encode("utf-8"),
                         extra_headers=[(
                             "Content-Security-Policy",
-                            "sandbox; default-src 'none'; "
-                            "style-src 'unsafe-inline'; "
-                            "img-src data:; font-src 'self' data:; "
-                            "form-action 'self'")])
+                            themed_portal_csp(req))])
                 if method == "POST" and match.group(2) == "disable":
                     conn.execute(
                         "UPDATE resellers SET active_theme_id='' "

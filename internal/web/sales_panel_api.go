@@ -86,30 +86,49 @@ func (ws *WebServer) salesPanelView() map[string]any {
 	shopView := shop
 	shopView.Gateways = nil
 
+	// Per-user aggregates in one pass each (round 9): the old
+	// nested loops were O(U x (S+O+U)) under salesBotMu, so the
+	// panel view stalled every bot update quadratically as the
+	// buyer base grew.
+	subsByUser := map[int64]int{}
+	for _, sub := range st.Subscriptions {
+		if sub != nil {
+			subsByUser[sub.TelegramUserID]++
+		}
+	}
+	type orderAgg struct {
+		count int
+		spent int64
+	}
+	ordersByUser := map[int64]*orderAgg{}
+	for _, o := range st.Orders {
+		if o != nil && o.Status == "approved" {
+			agg := ordersByUser[o.TelegramUserID]
+			if agg == nil {
+				agg = &orderAgg{}
+				ordersByUser[o.TelegramUserID] = agg
+			}
+			agg.count++
+			agg.spent += o.Price
+		}
+	}
+	invitedByUser := map[int64]int{}
+	for _, other := range st.Users {
+		if other != nil && other.ReferrerID != 0 {
+			invitedByUser[other.ReferrerID]++
+		}
+	}
 	users := make([]map[string]any, 0, len(st.Users))
 	for _, u := range st.Users {
 		if u == nil {
 			continue
 		}
-		subs, orders := 0, 0
-		var spent int64
-		for _, sub := range st.Subscriptions {
-			if sub.TelegramUserID == u.ID {
-				subs++
-			}
+		subs := subsByUser[u.ID]
+		orders, spent := 0, int64(0)
+		if agg := ordersByUser[u.ID]; agg != nil {
+			orders, spent = agg.count, agg.spent
 		}
-		for _, o := range st.Orders {
-			if o.TelegramUserID == u.ID && o.Status == "approved" {
-				orders++
-				spent += o.Price
-			}
-		}
-		invited := 0
-		for _, other := range st.Users {
-			if other != nil && other.ReferrerID == u.ID {
-				invited++
-			}
-		}
+		invited := invitedByUser[u.ID]
 		users = append(users, map[string]any{
 			"id": u.ID, "username": u.Username, "lang": u.Lang,
 			"wallet_balance": u.WalletBalance, "referrer_id": u.ReferrerID,
@@ -234,6 +253,10 @@ func (ws *WebServer) salesPanelView() map[string]any {
 		}
 	}
 
+	// One runtime over the already-loaded state (round 9):
+	// newSalesBotRuntime here reloaded (decrypted) the whole
+	// state blob twice more per panel view.
+	rt := &salesBotRuntime{ws: ws, ctx: context.Background(), bot: bot, state: st, now: now}
 	return map[string]any{
 		"bot":           ws.botView(bot),
 		"shop":          shopView,
@@ -246,18 +269,12 @@ func (ws *WebServer) salesPanelView() map[string]any {
 		"payg":          payg,
 		"resellers":     resellers,
 		"public_origin": ws.salesPublicOrigin(),
-		"miniapp_url": func() string {
-			rt := ws.newSalesBotRuntime(context.Background(), bot)
-			return rt.miniAppURL()
-		}(),
+		"miniapp_url":   rt.miniAppURL(),
 		"summary": map[string]any{
 			"pending": pending, "approved": approved, "revenue": revenue,
 			"users": len(st.Users), "open_tickets": openTickets,
 			"wallet_total": walletTotal, "coupons": len(st.Coupons),
-			"broadcast_recipients": func() int {
-				rt := ws.newSalesBotRuntime(context.Background(), bot)
-				return len(rt.admBroadcastRecipients())
-			}(),
+			"broadcast_recipients": len(rt.admBroadcastRecipients()),
 		},
 		"stats": map[string]any{
 			"all":   statsFor(0),
@@ -561,6 +578,15 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		if in.Value <= 0 || (in.Kind == "percent" && in.Value > 100) {
 			return nil, fmt.Errorf("invalid coupon value")
+		}
+		if in.Kind == "gift" {
+			// A gift code is money (round 9): the web panel must not
+			// mint an unlimited one. Same rule as the bot admin flow:
+			// at least one total use cap and one redemption per user.
+			if in.MaxUses < 1 {
+				in.MaxUses = 1
+			}
+			in.PerUserLimit = 1
 		}
 		if old, ok := st.Coupons[in.Code]; ok {
 			in.UsedCount, in.UsedBy, in.CreatedAt = old.UsedCount, old.UsedBy, old.CreatedAt

@@ -246,10 +246,41 @@ func (ws *WebServer) reconcileSalesBot(ctx context.Context, oldToken string, bot
 func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken string, bot *salesBotSettings, mode salesBotReconcileMode) string {
 	saveBot := func() {
 		ws.salesBotMu.Lock()
-		if ws.salesScope == "" {
-			ws.saveSalesBot(*bot)
+		defer ws.salesBotMu.Unlock()
+		if ws.salesScope != "" {
+			return
 		}
-		ws.salesBotMu.Unlock()
+		// Round 9: bot is a snapshot from before the Telegram
+		// network calls. Saving it whole overwrote any settings
+		// saved meanwhile (plans, texts, card, token rotation).
+		// Merge only the reconcile-owned fields onto the freshest
+		// record; if the token/enabled switch moved on, this
+		// reconcile's verdict describes a configuration that no
+		// longer exists, so drop it — the newer save reconciles
+		// itself.
+		fresh, err := ws.loadMasterSalesBotErr()
+		if err != nil {
+			return
+		}
+		if fresh.Token != bot.Token || fresh.Enabled != bot.Enabled {
+			return
+		}
+		fresh.BotStatus = bot.BotStatus
+		fresh.WebhookConnected = bot.WebhookConnected
+		fresh.WebhookURL = bot.WebhookURL
+		fresh.LastTestOK = bot.LastTestOK
+		fresh.LastTestAt = bot.LastTestAt
+		fresh.BotID = bot.BotID
+		fresh.BotUsername = bot.BotUsername
+		fresh.LastError = bot.LastError
+		if fresh.WebhookSecret == "" {
+			fresh.WebhookSecret = bot.WebhookSecret
+		} else {
+			// Register the stored secret with Telegram, not the
+			// snapshot's, or callbacks would fail authentication.
+			bot.WebhookSecret = fresh.WebhookSecret
+		}
+		_ = ws.saveSalesBot(fresh)
 	}
 	// A replaced or cleared token must not keep receiving updates.
 	if oldToken != "" && oldToken != bot.Token {

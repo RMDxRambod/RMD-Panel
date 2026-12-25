@@ -3,6 +3,7 @@ package cache
 import (
 	"encoding/binary"
 	"hash/maphash"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -586,25 +587,38 @@ func (c *Cache) evictLocked(shard *cacheShard, now time.Time, incoming int) {
 	if len(shard.entries) < limit && shard.bytes+incoming <= byteLimit {
 		return
 	}
-
-	for k, e := range shard.entries {
-		if now.After(e.expireAt) {
-			shard.deleteLocked(k)
-		}
+	// Round 9: one sorted pass instead of rescanning the whole
+	// shard for every victim (O(N^2) under the shard lock when
+	// many entries had to go), and evict down to a headroom
+	// target so the next Puts do not immediately rescan.
+	// Earliest-expiry first: expired entries naturally lead.
+	type candidate struct {
+		key      string
+		expireAt time.Time
 	}
-
-	for len(shard.entries) >= limit || shard.bytes+incoming > byteLimit {
-		var victim string
-		var victimAt time.Time
-		for k, e := range shard.entries {
-			if victim == "" || e.expireAt.Before(victimAt) {
-				victim, victimAt = k, e.expireAt
-			}
+	candidates := make([]candidate, 0, len(shard.entries))
+	for k, e := range shard.entries {
+		candidates = append(candidates, candidate{k, e.expireAt})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].expireAt.Before(candidates[j].expireAt)
+	})
+	countTarget := limit - max(1, limit/8)
+	if countTarget < 0 {
+		countTarget = 0
+	}
+	byteTarget := byteLimit - incoming
+	if headroom := byteLimit * 7 / 8; byteTarget > headroom {
+		byteTarget = headroom
+	}
+	if byteTarget < 0 {
+		byteTarget = 0
+	}
+	for _, cand := range candidates {
+		if len(shard.entries) <= countTarget && shard.bytes <= byteTarget {
+			break
 		}
-		if victim == "" {
-			return
-		}
-		shard.deleteLocked(victim)
+		shard.deleteLocked(cand.key)
 	}
 }
 
