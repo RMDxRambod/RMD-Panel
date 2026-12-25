@@ -85,6 +85,7 @@
   --ink-faint: #8b9bb4; /* #64748b measured ~3.9:1 on the dark panel */
   --ink-body: #cbd5e1;
   --cyan: #38bdf8;
+  --cyan-text: #38bdf8;
   --cyan-deep: #0891b2;
   --green: #34d399;
   --red: #fb7185;
@@ -122,6 +123,7 @@
   --ink-faint: #5b6b82;
   --ink-body: #24313f;
   --cyan: #0e7490;
+  --cyan-text: #0e7490;
   --cyan-deep: #155e75;
   --green: #047857;
   --red: #be123c;
@@ -255,7 +257,7 @@
   margin: 0;
   font-size: 13px;
   font-weight: 700;
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
 }
 
 .hd-note {
@@ -534,7 +536,7 @@
 }
 
 .pill-info {
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
   border-color: rgba(56, 189, 248, 0.35);
   background: rgba(56, 189, 248, 0.12);
 }
@@ -625,7 +627,7 @@
   direction: ltr;
   unicode-bidi: isolate;
   font-size: 12px;
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -679,10 +681,10 @@
 }
 
 .reg-input:focus {
-  border-color: var(--cyan);
+  border-color: var(--cyan-text, var(--cyan));
 }
 .reg-input:focus-visible {
-  outline: 2px solid var(--cyan);
+  outline: 2px solid var(--cyan-text, var(--cyan));
   outline-offset: 2px;
 }
 .form-error {
@@ -741,7 +743,7 @@
 }
 
 .copy-card-tag {
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
   white-space: nowrap;
 }
 
@@ -794,7 +796,7 @@
   font-family: var(--font-mono);
   font-size: 19px;
   font-weight: 800;
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
 }
 
 .count-unit {
@@ -826,7 +828,7 @@
   border-radius: var(--radius-xs);
   font-size: 12px;
   font-weight: 600;
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
   border: 1px solid rgba(56, 189, 248, 0.3);
   background: rgba(56, 189, 248, 0.1);
 }
@@ -882,7 +884,7 @@
 }
 
 .guide-item[open] > .guide-summary {
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
   background: var(--panel-solid);
 }
 
@@ -891,12 +893,12 @@
 }
 
 .guide-summary:hover {
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
 }
 
 .panel-title {
   font-weight: 700;
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
 }
 
 .panel {
@@ -938,7 +940,7 @@
   border: 1px solid var(--line-soft);
   border-radius: var(--radius-xs);
   background: var(--panel-strong);
-  color: var(--cyan);
+  color: var(--cyan-text, var(--cyan));
   overflow-wrap: anywhere;
 }
 
@@ -1080,7 +1082,7 @@
 .copy-btn:focus-visible,
 .copy-card:focus-visible,
 .guide-summary:focus-visible {
-  outline: 2px solid var(--cyan);
+  outline: 2px solid var(--cyan-text, var(--cyan));
   outline-offset: 2px;
 }
 

@@ -765,6 +765,7 @@ func portalNeonCSS(neon string) template.HTML {
 		deep = "color-mix(in srgb," + neon + " 78%,white)"
 	}
 	return template.HTML("<style>:root:not([data-theme='light']){--accent:" + neon + ";--neon:" + neon + ";--cyan:" + neon +
+		";--cyan-text:" + readableAccentText(neon) +
 		";--cyan-deep:" + deep +
 		";--line:color-mix(in srgb," + neon + " 32%,transparent)" +
 		";--wash-top:color-mix(in srgb," + neon + " 22%,transparent)" +
@@ -794,6 +795,48 @@ func onAccentFor(hex string) string {
 	// Contrast with white vs near-black (#041016, L≈0.004).
 	if (l+0.05)/0.054 >= 1.05/(l+0.05) {
 		return "#041016"
+	}
+	return "#ffffff"
+}
+
+// readableAccentText clamps a custom neon used AS TEXT on the dark
+// portal panel: a very dark neon (near-black, deep navy) is
+// lightened toward white in small steps until it reaches 4.5:1
+// against the dark panel (#0d1426). The neon itself still fills
+// buttons/gradients (with --on-accent text); only the text/link
+// variant moves, so a dark brand colour stays recognisable
+// without becoming unreadable.
+func readableAccentText(hex string) string {
+	hex = normalizeNeon(hex)
+	if hex == "" {
+		return "#38bdf8"
+	}
+	parse := func(h string, i int) int {
+		n := 0
+		fmt.Sscanf(h[i:i+2], "%02x", &n)
+		return n
+	}
+	lum := func(r, g, b int) float64 {
+		lin := func(v int) float64 {
+			c := float64(v) / 255
+			if c <= 0.03928 {
+				return c / 12.92
+			}
+			return math.Pow((c+0.055)/1.055, 2.4)
+		}
+		return 0.2126*lin(r) + 0.7152*lin(g) + 0.0722*lin(b)
+	}
+	r, g, b := parse(hex, 1), parse(hex, 3), parse(hex, 5)
+	panelLum := lum(0x0d, 0x14, 0x26)
+	for step := 0; step <= 25; step++ {
+		f := float64(step) * 0.04
+		mix := func(v int) int {
+			return int(float64(v)*(1-f) + 255*f + 0.5)
+		}
+		mr, mg, mb := mix(r), mix(g), mix(b)
+		if (lum(mr, mg, mb)+0.05)/(panelLum+0.05) >= 4.5 {
+			return fmt.Sprintf("#%02x%02x%02x", mr, mg, mb)
+		}
 	}
 	return "#ffffff"
 }

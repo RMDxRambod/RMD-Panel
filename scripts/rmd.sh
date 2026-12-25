@@ -797,13 +797,26 @@ PYEOF
   esac
 }
 restore_config_backup() { # restore_config_backup <backup-path>
-  local restore_tmp
+  # Round 14: preserve the service user's ownership (and
+  # mode) of the live config. The mktemp+rename as root
+  # used to leave config.json root:root 0600, so the daemon
+  # could no longer read/rewrite it -- and the tls marker
+  # written next inherited root ownership from the config,
+  # so it could not be consumed either.
+  local restore_tmp owner="" mode=""
+  if [ -f "$CONFIG" ]; then
+    owner=$(stat -c '%u:%g' "$CONFIG" 2>/dev/null || true)
+    mode=$(stat -c '%a' "$CONFIG" 2>/dev/null || true)
+  fi
   restore_tmp=$(mktemp "$PANEL_DIR/.config-restore.XXXXXX" 2>/dev/null || true)
   if [ -n "$restore_tmp" ] && cp -f "$1" "$restore_tmp"; then
-    chmod 0600 "$restore_tmp"
+    [ -n "$owner" ] && chown "$owner" "$restore_tmp" 2>/dev/null || true
+    chmod "${mode:-0600}" "$restore_tmp" 2>/dev/null || chmod 0600 "$restore_tmp"
     mv -f "$restore_tmp" "$CONFIG"
   else
     cp -f "$1" "$CONFIG"
+    [ -n "$owner" ] && chown "$owner" "$CONFIG" 2>/dev/null || true
+    [ -n "$mode" ] && chmod "$mode" "$CONFIG" 2>/dev/null || true
   fi
 }
 # دامنه/حالت IP از CLI: کانفیگ اتمیک عوض و مارکر یک‌بارمصرف نوشته
@@ -1001,7 +1014,8 @@ backup() {
   # backup restores as one consistent set (restore.sh swaps
   # them atomically and removes stale ones absent here).
   for part in data.db-wal data.db-shm version.json admin-path.txt \
-              .update-state.json default-node.desired rmd-panel.prev; do
+              .update-state.json default-node.desired tls-mode.desired \
+              rmd-panel.prev; do
     if [ -f "$PANEL_DIR/$part" ] && [ ! -L "$PANEL_DIR/$part" ]; then
       parts+=("$part")
     fi

@@ -384,6 +384,16 @@ func (a *Agent) prepareConnection(conn *panelConnection) error {
 		cred.KeyFingerprint != identity.fingerprint {
 		return fmt.Errorf("node credential was approved for a different node key (fingerprint mismatch); re-join with a fresh code")
 	}
+	if cred != nil && cred.PanelURL == "" {
+		// Backfill the panel origin into pre-round-14
+		// credential files so a later lost node.json can
+		// still rebuild panels[] from the credential dirs.
+		// Best-effort: a failed rewrite never blocks serving.
+		if origin := NormalizePanelOrigin(conn.cfg.PanelURL); origin != "" {
+			cred.PanelURL = origin
+			_ = storeCredential(conn.cfg.CredentialFile, cred)
+		}
+	}
 	a.mu.Lock()
 	conn.instanceID = id
 	conn.identity = identity
@@ -606,6 +616,7 @@ func (a *Agent) joinConnectionLocked(ctx context.Context, conn *panelConnection,
 		Approved:   !pending,
 		PublicIP:   resp.PublicIP,
 		Domain:     resp.Domain,
+		PanelURL:   NormalizePanelOrigin(conn.cfg.PanelURL),
 	}
 	if conn.identity != nil {
 		newCred.KeyFingerprint = conn.identity.fingerprint
@@ -1405,6 +1416,10 @@ func (a *Agent) storeFinalCredentialFor(conn *panelConnection, final string, res
 		Approved:   true,
 		PublicIP:   resp.PublicIP,
 		Domain:     resp.Domain,
+		PanelURL:   NormalizePanelOrigin(conn.cfg.PanelURL),
+	}
+	if next.PanelURL == "" {
+		next.PanelURL = conn.cred.PanelURL
 	}
 	if next.PublicIP == "" {
 		next.PublicIP = conn.cred.PublicIP

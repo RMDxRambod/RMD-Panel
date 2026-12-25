@@ -388,9 +388,16 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 			// theme so no subscription page references a ghost id.
 			var first error
 			for _, r := range assigned {
-				r.SubThemeID = ""
-				r.UpdatedAt = time.Now().Unix()
-				if err := ws.db.SaveReseller(r); err != nil && first == nil {
+				// Fresh-row mutate (round 14): never resurrect a
+				// tenant deleted since the assignment list was read.
+				err := ws.db.MutateReseller(r.ID, func(fresh *database.Reseller) error {
+					if fresh.SubThemeID == req.ID {
+						fresh.SubThemeID = ""
+						fresh.UpdatedAt = time.Now().Unix()
+					}
+					return nil
+				})
+				if err != nil && err != database.ErrResellerNotFound && first == nil {
 					first = err
 				}
 			}
@@ -435,7 +442,11 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 			}
 			reseller.SubThemeID = req.ID
 			reseller.UpdatedAt = time.Now().Unix()
-			if err := ws.db.SaveReseller(*reseller); err != nil {
+			if err := ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
+				fresh.SubThemeID = req.ID
+				fresh.UpdatedAt = reseller.UpdatedAt
+				return nil
+			}); err != nil {
 				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 				return
 			}

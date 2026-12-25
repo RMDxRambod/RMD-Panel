@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/auth"
@@ -35,6 +36,14 @@ import (
 // deleting or re-passwording an account revokes its sessions at once.
 
 const panelAdminsSettingKey = "panel_admins"
+
+// panelAdminsMu serialises every additional-admin mutation
+// (round 14): create/update/delete/TOTP each load-modify-save the
+// whole list, and unlocked they resurrected a deleted/disabled
+// account from a stale snapshot and lost a concurrent create.
+// Reauth (password KDF) runs BEFORE the lock; the list is then
+// reloaded inside it.
+var panelAdminsMu sync.Mutex
 
 const (
 	roleAdmin    = "admin"
@@ -291,13 +300,6 @@ func (ws *WebServer) handlePanelAdmins(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, http.StatusConflict, "that username is the primary admin account")
 			return
 		}
-		admins := ws.loadPanelAdmins()
-		for _, a := range admins {
-			if a.Username == username {
-				httpx.WriteJSONError(w, http.StatusConflict, "an account with that username already exists")
-				return
-			}
-		}
 		if err := crypto.ValidatePasswordStrength(username, req.Password); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -312,11 +314,25 @@ func (ws *WebServer) handlePanelAdmins(w http.ResponseWriter, r *http.Request) {
 			enabled = *req.Enabled
 		}
 		now := time.Now().Unix()
+		// Round 14: reload + duplicate check + append + save are
+		// one critical section after reauth — two concurrent
+		// creates no longer lose one another.
+		panelAdminsMu.Lock()
+		admins := ws.loadPanelAdmins()
+		for _, a := range admins {
+			if a.Username == username {
+				panelAdminsMu.Unlock()
+				httpx.WriteJSONError(w, http.StatusConflict, "an account with that username already exists")
+				return
+			}
+		}
 		admins = append(admins, panelAdmin{
 			Username: username, PasswordHash: hash, Role: role,
 			Enabled: enabled, CreatedAt: now, UpdatedAt: now,
 		})
-		if err := ws.savePanelAdmins(admins); err != nil {
+		saveErr := ws.savePanelAdmins(admins)
+		panelAdminsMu.Unlock()
+		if saveErr != nil {
 			httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save the account")
 			return
 		}
@@ -346,17 +362,16 @@ func (ws *WebServer) handlePanelAdminItem(w http.ResponseWriter, r *http.Request
 			"the primary admin account cannot be deleted, disabled or demoted here")
 		return
 	}
-	admins := ws.loadPanelAdmins()
-	idx := -1
-	for i, a := range admins {
-		if a.Username == username {
-			idx = i
-			break
+	// Round 14: no pre-reauth snapshot. Each mutation reauths
+	// first, then reloads the list inside panelAdminsMu — an
+	// account deleted/disabled while reauth ran stays gone.
+	findAdmin := func(admins []panelAdmin) int {
+		for i, a := range admins {
+			if a.Username == username {
+				return i
+			}
 		}
-	}
-	if idx < 0 {
-		httpx.WriteJSONError(w, http.StatusNotFound, "Account not found")
-		return
+		return -1
 	}
 
 	switch r.Method {
@@ -371,17 +386,28 @@ func (ws *WebServer) handlePanelAdminItem(w http.ResponseWriter, r *http.Request
 		if !ws.requireSensitiveReauth(w, r, delReq.CurrentPassword, delReq.Code) {
 			return
 		}
+		panelAdminsMu.Lock()
+		admins := ws.loadPanelAdmins()
+		idx := findAdmin(admins)
+		if idx < 0 {
+			panelAdminsMu.Unlock()
+			httpx.WriteJSONError(w, http.StatusNotFound, "Account not found")
+			return
+		}
 		after := append(append([]panelAdmin{}, admins[:idx]...), admins[idx+1:]...)
 		if err := guardLastAdmin(admins, after, true); err != nil {
+			panelAdminsMu.Unlock()
 			httpx.WriteJSONError(w, http.StatusForbidden, err.Error())
 			return
 		}
-		if err := ws.savePanelAdmins(after); err != nil {
+		saveErr := ws.savePanelAdmins(after)
+		if saveErr == nil && ws.sessions != nil {
+			ws.sessions.DeleteForUser(username)
+		}
+		panelAdminsMu.Unlock()
+		if saveErr != nil {
 			httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not delete the account")
 			return
-		}
-		if ws.sessions != nil {
-			ws.sessions.DeleteForUser(username)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"admins": ws.panelAdminViews()})
 	case http.MethodPut, http.MethodPatch:
@@ -399,19 +425,16 @@ func (ws *WebServer) handlePanelAdminItem(w http.ResponseWriter, r *http.Request
 		if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
 			return
 		}
-		after := append([]panelAdmin{}, admins...)
+		role := ""
 		if req.Role != nil {
-			role := normalizeRole(*req.Role)
+			role = normalizeRole(*req.Role)
 			if role == "" {
 				httpx.WriteJSONError(w, http.StatusBadRequest, "role must be admin, operator or viewer")
 				return
 			}
-			after[idx].Role = role
-		}
-		if req.Enabled != nil {
-			after[idx].Enabled = *req.Enabled
 		}
 		passwordChanged := false
+		var passwordHash string
 		if req.Password != nil && *req.Password != "" {
 			if err := crypto.ValidatePasswordStrength(username, *req.Password); err != nil {
 				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
@@ -422,20 +445,42 @@ func (ws *WebServer) handlePanelAdminItem(w http.ResponseWriter, r *http.Request
 				httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not hash the password")
 				return
 			}
-			after[idx].PasswordHash = hash
+			passwordHash = hash
 			passwordChanged = true
 		}
+		panelAdminsMu.Lock()
+		admins := ws.loadPanelAdmins()
+		idx := findAdmin(admins)
+		if idx < 0 {
+			panelAdminsMu.Unlock()
+			httpx.WriteJSONError(w, http.StatusNotFound, "Account not found")
+			return
+		}
+		after := append([]panelAdmin{}, admins...)
+		if req.Role != nil {
+			after[idx].Role = role
+		}
+		if req.Enabled != nil {
+			after[idx].Enabled = *req.Enabled
+		}
+		if passwordChanged {
+			after[idx].PasswordHash = passwordHash
+		}
 		if err := guardLastAdmin(admins, after, true); err != nil {
+			panelAdminsMu.Unlock()
 			httpx.WriteJSONError(w, http.StatusForbidden, err.Error())
 			return
 		}
 		after[idx].UpdatedAt = time.Now().Unix()
-		if err := ws.savePanelAdmins(after); err != nil {
+		saveErr := ws.savePanelAdmins(after)
+		if saveErr == nil && ws.sessions != nil &&
+			(passwordChanged || !after[idx].Enabled || after[idx].Role != admins[idx].Role) {
+			ws.sessions.DeleteForUser(username)
+		}
+		panelAdminsMu.Unlock()
+		if saveErr != nil {
 			httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save the account")
 			return
-		}
-		if ws.sessions != nil && (passwordChanged || !after[idx].Enabled || after[idx].Role != admins[idx].Role) {
-			ws.sessions.DeleteForUser(username)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"admins": ws.panelAdminViews()})
 	default:
@@ -494,6 +539,11 @@ func (ws *WebServer) handlePanelAdminTOTP(w http.ResponseWriter, r *http.Request
 		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
+	// Round 14: reload inside the admins lock after reauth, so a
+	// delete/disable landing during the password check is not
+	// overwritten by the TOTP save.
+	panelAdminsMu.Lock()
+	defer panelAdminsMu.Unlock()
 	admins := ws.loadPanelAdmins()
 	idx := -1
 	for i, a := range admins {
@@ -501,7 +551,7 @@ func (ws *WebServer) handlePanelAdminTOTP(w http.ResponseWriter, r *http.Request
 			idx = i
 		}
 	}
-	if idx < 0 {
+	if idx < 0 || !admins[idx].Enabled {
 		httpx.WriteJSONError(w, http.StatusNotFound, "Account not found")
 		return
 	}

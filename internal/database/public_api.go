@@ -119,6 +119,51 @@ type PublicWebhookOutbox struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
+// maxPublicOutbox bounds queued non-money webhook deliveries.
+// Money events (wallet.charged / order.paid) are NEVER trimmed
+// (round 14): the old flat 1000-entry cut silently deleted the
+// oldest unsent entries, money events included, whenever a
+// receiver outage let the queue grow past the cap.
+const maxPublicOutbox = 1000
+
+func isMoneyWebhookEvent(event string) bool {
+	return event == "wallet.charged" || event == "order.paid"
+}
+
+// trimPublicOutbox drops the oldest NON-money entries until the
+// queue fits maxPublicOutbox; money entries are kept however many
+// there are (they leave only by delivery or final failure, both
+// recorded in the delivery log).
+func trimPublicOutbox(outbox []PublicWebhookOutbox) []PublicWebhookOutbox {
+	if len(outbox) <= maxPublicOutbox {
+		return outbox
+	}
+	money := 0
+	for _, e := range outbox {
+		if isMoneyWebhookEvent(e.Event) {
+			money++
+		}
+	}
+	keepNonMoney := maxPublicOutbox - money
+	if keepNonMoney < 0 {
+		keepNonMoney = 0
+	}
+	nonMoney := len(outbox) - money
+	drop := nonMoney - keepNonMoney
+	if drop <= 0 {
+		return outbox
+	}
+	kept := outbox[:0]
+	for _, e := range outbox {
+		if drop > 0 && !isMoneyWebhookEvent(e.Event) {
+			drop--
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
 const (
 	maxPublicDeliveries = 200
 	// Idempotency records are money-safety state, not a cache:
@@ -245,9 +290,7 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 	if err := fn(&st); err != nil {
 		return err
 	}
-	if len(st.Outbox) > 1000 {
-		st.Outbox = st.Outbox[len(st.Outbox)-1000:]
-	}
+	st.Outbox = trimPublicOutbox(st.Outbox)
 	if len(st.Deliveries) > maxPublicDeliveries {
 		st.Deliveries = st.Deliveries[len(st.Deliveries)-maxPublicDeliveries:]
 	}
@@ -343,9 +386,7 @@ func (db *DB) MutatePublicWebhookQueue(fn func(*PublicAPIState) error) error {
 	if err := fn(&st); err != nil {
 		return err
 	}
-	if len(st.Outbox) > 1000 {
-		st.Outbox = st.Outbox[len(st.Outbox)-1000:]
-	}
+	st.Outbox = trimPublicOutbox(st.Outbox)
 	if len(st.Deliveries) > maxPublicDeliveries {
 		st.Deliveries = st.Deliveries[len(st.Deliveries)-maxPublicDeliveries:]
 	}

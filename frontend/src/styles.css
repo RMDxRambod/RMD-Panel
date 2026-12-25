@@ -461,8 +461,8 @@ video {
   font-size: 11.5px;
   line-height: 1.4;
   opacity: 0.55;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .ant-menu .ant-menu-item-group-title {
   padding: 14px 12px 5px;

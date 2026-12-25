@@ -429,6 +429,10 @@ func TestRegressionWalletChargedEvent(t *testing.T) {
 	}
 	rt := h.ws.newSalesBotRuntime(context.Background(), h.ws.loadSalesBot())
 	rt.walletMove(222, 5000, "topup_card", "ord-ev")
+	// Round 14: the event fires after the state commits.
+	if err := rt.saveState(); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if v := gotEvent.Load(); v == "wallet.charged" {

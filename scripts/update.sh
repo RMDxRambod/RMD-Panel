@@ -108,6 +108,22 @@ ASSET="rmd-panel-linux-${ARCH}"
 DOWNLOAD_DIR="$(mktemp -d /tmp/whiteprivatedns-update.XXXXXXXX)"
 STAGE_DIR=''
 BACKUP_ARCHIVE=''
+# Round 14: rollback journal. Extracting the backup tar over
+# the install restored changed files but never removed files
+# the NEW version created (data.db-wal/-shm beside a restored
+# data.db, a tls-mode.desired marker, admin-path, update
+# state, new certs) -- the old binary then booted on a mixed
+# set. The journal (beside the backup, written + fsynced
+# before anything changes) records the exact pre-update set
+# of state files; rollback removes anything in that set the
+# journal does not list, like restore.sh's journaled swap.
+# A journal left behind means a rollback was interrupted:
+# refuse to start another update over it.
+ROLLBACK_JOURNAL=''
+STATE_NAMES=(data.db-wal data.db-shm version.json admin-path.txt \
+    .update-state.json .update-operation.json .update-request.json \
+    default-node.desired tls-mode.desired \
+    rmd-panel.prev whiteprivatedns.prev)
 BACKUP_READY=0
 WAS_ACTIVE=0
 SERVICE_TOUCHED=0
@@ -132,11 +148,51 @@ cleanup() {
     local code=$? rollback_ok=1
     trap - EXIT INT TERM
     set +e
+    if (( code != 0 && CHANGED == 0 && ${#ROLLBACK_JOURNAL} > 0 )); then
+        # Nothing was replaced yet: the journal is obsolete,
+        # not an interrupted rollback.
+        rm -f -- "$ROLLBACK_JOURNAL"
+    fi
     if (( code != 0 && CHANGED && BACKUP_READY )); then
         info 'Update failed; restoring the pre-update installation from the verified backup.' >&2
         systemctl stop "$SERVICE" >/dev/null 2>&1 || true
         if (( HAD_VERSION == 0 )); then rm -f -- "$INSTALL_DIR/version.json"; fi
-        if ! tar -xzf "$BACKUP_ARCHIVE" -C "$(dirname "$INSTALL_DIR")"; then
+        if tar -xzf "$BACKUP_ARCHIVE" -C "$(dirname "$INSTALL_DIR")"; then
+            # Clean rollback: drop state files the new version
+            # created that the pre-update set did not have.
+            if [[ -n "$ROLLBACK_JOURNAL" && -f "$ROLLBACK_JOURNAL" ]]; then
+                while IFS= read -r _name; do
+                    case "$_name" in
+                        present:*) : ;;
+                        absent:*)
+                            _f="${_name#absent:}"
+                            case "$_f" in
+                                */*|..|.|'') : ;;
+                                *) rm -f -- "$INSTALL_DIR/$_f" ;;
+                            esac ;;
+                        cert-absent:*)
+                            _f="${_name#cert-absent:}"
+                            case "$_f" in
+                                *..*|/*|'') : ;;
+                                *) rm -f -- "$INSTALL_DIR/certs/$_f" ;;
+                            esac ;;
+                    esac
+                done < "$ROLLBACK_JOURNAL"
+                # Cert files the new version created that the
+                # journal's cert list does not name.
+                if [[ -d "$INSTALL_DIR/certs" && ! -L "$INSTALL_DIR/certs" ]]; then
+                    while IFS= read -r _f; do
+                        _rel="${_f#"$INSTALL_DIR"/certs/}"
+                        grep -qxF "cert-present:$_rel" "$ROLLBACK_JOURNAL" 2>/dev/null \
+                            || rm -f -- "$_f"
+                    done <<EOF_CERTS
+$(find "$INSTALL_DIR/certs" \( -type f -o -type l \) 2>/dev/null)
+EOF_CERTS
+                    find "$INSTALL_DIR/certs" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+                fi
+                rm -f -- "$ROLLBACK_JOURNAL"
+            fi
+        else
             rollback_ok=0
             # The archive remains on disk. Recover the executable and version
             # from the staged copies when extraction itself is unavailable.
@@ -165,6 +221,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+for _journal in "$BACKUP_DIR"/whiteprivatedns-update-*.journal; do
+    [[ -e "$_journal" ]] || continue
+    die "A previous update rollback journal exists at $_journal; that rollback may have been interrupted mid-restore. Inspect it and the backup it names, finish or undo that rollback by hand, then remove the journal. Nothing was changed."
+done
 
 info "Downloading $REF for Linux $ARCH..."
 curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 900 --max-filesize 268435456 --speed-limit 1024 --speed-time 60 \
@@ -271,6 +332,29 @@ info "Backup: $BACKUP_ARCHIVE"
 info "Backup SHA-256: $(sha256sum "$BACKUP_ARCHIVE" | awk '{ print $1 }')"
 
 # Stage on the installation filesystem. mv is atomic for each file there.
+# Write the rollback journal now that the backup is verified
+# and before the first replacement: present/absent for every
+# state name plus the exact cert file list.
+ROLLBACK_JOURNAL="${BACKUP_ARCHIVE%.tar.gz}.journal"
+{
+    printf 'backup:%s\n' "$BACKUP_ARCHIVE"
+    for _name in "${STATE_NAMES[@]}"; do
+        if [[ -e "$INSTALL_DIR/$_name" || -L "$INSTALL_DIR/$_name" ]]; then
+            printf 'present:%s\n' "$_name"
+        else
+            printf 'absent:%s\n' "$_name"
+        fi
+    done
+    if [[ -d "$INSTALL_DIR/certs" && ! -L "$INSTALL_DIR/certs" ]]; then
+        find "$INSTALL_DIR/certs" \( -type f -o -type l \) 2>/dev/null \
+            | while IFS= read -r _f; do
+                printf 'cert-present:%s\n' "${_f#"$INSTALL_DIR"/certs/}"
+              done
+    fi
+} > "$ROLLBACK_JOURNAL" || die 'Could not write the rollback journal; no files were replaced.'
+chmod 600 "$ROLLBACK_JOURNAL"
+fsync_path "$ROLLBACK_JOURNAL"
+fsync_path "$BACKUP_DIR"
 STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.update.XXXXXXXX")"
 cp -p -- "$INSTALL_DIR/whiteprivatedns" "$STAGE_DIR/old-binary"
 if (( HAD_VERSION )); then cp -p -- "$INSTALL_DIR/version.json" "$STAGE_DIR/old-version.json"; fi
@@ -453,6 +537,7 @@ PYEOF
     (( answered == 1 )) || die 'New service did not pass identity health (unit active + version endpoint + listener owner) within the health deadline.'
 fi
 CHANGED=0
+rm -f -- "$ROLLBACK_JOURNAL"
 # Prune old update backups, keep current + 2 newest; never follow
 # a planted symlink out of the backup directory.
 ls -1dt "$BACKUP_DIR"/whiteprivatedns-update-*.tar.gz 2>/dev/null \

@@ -179,6 +179,12 @@ func setGatewayEnabled(cfg *salesGatewayConfig, enabled bool, now int64) {
 	cfg.Enabled = enabled
 }
 
+// callbackInFlightWindowSecs bounds how long a reserved callback
+// attempt blocks a reseller delete (round 14): verification is a
+// single gateway round-trip (seconds), so ten minutes only ever
+// covers a crashed callback, never a live one.
+const callbackInFlightWindowSecs = 600
+
 // gatewayCallbackAllowed: a disabled gateway settles nothing,
 // except orders created before it was switched off.
 func gatewayCallbackAllowed(cfg *salesGatewayConfig, order *salesBotOrder) bool {
@@ -948,6 +954,44 @@ func resolveGatewayCallbackOrder(rt *salesBotRuntime, gatewayID, orderID string,
 	return nil
 }
 
+// refundToMasterWallet returns a verified reseller-scope payment
+// to the buyer's MASTER bot wallet (round 14): the reseller was
+// disabled or deleted mid-payment, so its own wallet/service can
+// no longer honour the money. Idempotent per order via a
+// tombstone ledger row; caller holds salesBotMu. Returns false
+// when the refund could not be persisted (caller must not claim
+// success).
+func (ws *WebServer) refundToMasterWallet(order *salesBotOrder) bool {
+	if order == nil || order.TelegramUserID == 0 {
+		return false
+	}
+	total := orderExternalDue(order)
+	if order.WalletUsed > 0 && !order.WalletRefunded {
+		total += order.WalletUsed
+	}
+	if total <= 0 {
+		return false
+	}
+	prevScope := ws.salesScope
+	ws.salesScope = ""
+	defer func() { ws.salesScope = prevScope }()
+	rt := ws.newSalesBotRuntime(context.Background(), ws.loadMasterSalesBot())
+	if rt.state.loadErr != nil {
+		return false
+	}
+	tombstone := order.ID + ":scope-refund"
+	for _, txn := range rt.state.WalletTxns {
+		if txn.TelegramUser == order.TelegramUserID && txn.Kind == "refund" &&
+			txn.OrderID == tombstone {
+			return true // already returned
+		}
+	}
+	if _, ok := rt.walletMove(order.TelegramUserID, total, "refund", tombstone); !ok {
+		return false
+	}
+	return rt.saveState() == nil
+}
+
 // handleGatewayCallbackScoped is the public return/webhook
 // endpoint for online payments (?pay=callback&gw=<id>[&order=<id>]
 // on the webhook path). It trusts nothing in the request: the order
@@ -1060,7 +1104,11 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 	phase1 := func() bool {
 		bot := ws.loadSalesBot()
 		botUsername = bot.BotUsername
-		if !bot.Enabled || bot.Token == "" {
+		// Round 14: a reseller callback is never refused for the
+		// reseller/bot being disabled (or its token cleared) — the
+		// money already moved; phase 2 settles or refunds it. The
+		// master bot keeps its historical gate.
+		if reseller == nil && (!bot.Enabled || bot.Token == "") {
 			fail()
 			return true
 		}
@@ -1122,6 +1170,10 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 		if order.CallbackWindowAt == 0 {
 			order.CallbackWindowAt = rt.now
 		}
+		// Round 14: mark the verification in flight so a reseller
+		// delete during the lock-free verify is refused (retryable)
+		// instead of clearing the order under the verified money.
+		order.CallbackInFlightAt = rt.now
 		if err := rt.saveState(); err != nil {
 			fail()
 			return true
@@ -1139,7 +1191,12 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 	}
 	ws.salesBotMu.Lock()
 	if reseller != nil {
-		_ = ws.withResellerBotScope(reseller, func() { handled = phase1() })
+		if err := ws.withResellerBotScope(reseller, func() { handled = phase1() }); err != nil {
+			// Tenant deleted before verification could start:
+			// nothing was verified, nothing to refund here.
+			handled = true
+			fail()
+		}
 	} else {
 		handled = phase1()
 	}
@@ -1164,15 +1221,26 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 		}
 		order := rt.state.Orders[orderSnap.ID]
 		if order == nil {
+			// State cleared under a verified payment (tenant
+			// deleted mid-verify): the money still returns.
+			if verified && reseller != nil && ws.refundToMasterWallet(&orderSnap) {
+				page(true,
+					"پرداخت تأیید شد؛ مبلغ به کیف پول شما برگشت.",
+					"Payment confirmed; the amount was returned to your wallet.")
+				return
+			}
 			fail()
 			return
 		}
+		order.CallbackInFlightAt = 0
 		if order.Status == "approved" {
+			rt.saveState()
 			page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
 			return
 		}
 		lateExpired := orderLatePaymentRefundable(order)
 		if order.Status != "awaiting_payment" && order.Status != "provisioning" && !lateExpired {
+			rt.saveState()
 			fail()
 			return
 		}
@@ -1180,22 +1248,52 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 		// the gateway may have been switched off while verification
 		// ran outside the lock, and a disabled gateway settles
 		// nothing (gatewayCallbackAllowed still honours orders
-		// created before the disable).
-		if !bot.Enabled || bot.Token == "" {
+		// created before the disable). Round 14: that gate is
+		// master-only; a disabled reseller/bot settles or refunds
+		// below instead of stranding verified money.
+		if reseller == nil && (!bot.Enabled || bot.Token == "") {
+			rt.saveState()
 			fail()
 			return
 		}
 		if cfg2 := rt.gatewayConfig(gatewayID); cfg2 == nil || !cfg2.configured(def) ||
 			!gatewayCallbackAllowed(cfg2, order) {
+			rt.saveState()
 			fail()
 			return
 		}
 		if !verified {
 			// Attempt already reserved in phase 1; do not count twice.
+			rt.saveState()
 			fail()
 			return
 		}
 		order.CallbackAttempts = 0
+		// Round 14: the reseller was disabled mid-payment. Its
+		// service/wallet cannot honour the order, so the verified
+		// money returns to the buyer's master wallet instead of
+		// provisioning into a dead panel or sitting pending.
+		if reseller != nil && !lateExpired {
+			if fresh, err := ws.db.GetReseller(reseller.ID); err != nil || fresh == nil || !fresh.Enabled {
+				if ws.refundToMasterWallet(order) {
+					order.Paid, order.PaidAt = true, rt.now
+					order.GatewayTxID = txID
+					order.ExternalRefunded = true
+					order.WalletRefunded = true
+					order.Status = "rejected"
+					order.RejectReason = "reseller_disabled"
+					order.UpdatedAt = rt.now
+					rt.saveState()
+					page(true,
+						"پرداخت تأیید شد؛ مبلغ به کیف پول شما برگشت.",
+						"Payment confirmed; the amount was returned to your wallet.")
+					return
+				}
+				rt.saveState()
+				fail()
+				return
+			}
+		}
 		rt.saveState()
 		if err := rt.completeOnlineOrder(order, txID); err != nil {
 			page(true,
@@ -1222,7 +1320,19 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 	ws.salesBotMu.Lock()
 	ws.salesSendQueue = queue
 	if reseller != nil {
-		_ = ws.withResellerBotScope(reseller, phase2)
+		if err := ws.withResellerBotScope(reseller, phase2); err != nil {
+			// Deleted mid-verification (the delete guard normally
+			// refuses this; a direct/legacy delete can still land
+			// here): verified money returns to the master wallet,
+			// never stranded at the gateway.
+			if verified && ws.refundToMasterWallet(&orderSnap) {
+				page(true,
+					"پرداخت تأیید شد؛ مبلغ به کیف پول شما برگشت.",
+					"Payment confirmed; the amount was returned to your wallet.")
+			} else {
+				fail()
+			}
+		}
 	} else {
 		phase2()
 	}

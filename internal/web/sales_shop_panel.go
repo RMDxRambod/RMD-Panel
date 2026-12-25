@@ -244,7 +244,36 @@ func (ws *WebServer) persistResellerBotSettings(r *database.Reseller, bot salesB
 		r.BotWebhookURL = ""
 	}
 	r.UpdatedAt = time.Now().Unix()
-	return ws.db.SaveReseller(*r)
+	// Round 14: write only the bot-owned fields onto the FRESHEST
+	// row. Saving the pass snapshot whole overwrote a concurrent
+	// admin edit (caps/enabled/password) and, before the
+	// conditional save, resurrected a deleted tenant.
+	snapshot := *r
+	var saved *database.Reseller
+	err := ws.db.MutateReseller(r.ID, func(fresh *database.Reseller) error {
+		fresh.BotEnabled = snapshot.BotEnabled
+		fresh.BotToken = snapshot.BotToken
+		fresh.BotUsername = snapshot.BotUsername
+		fresh.BotWebhookSecret = snapshot.BotWebhookSecret
+		fresh.BotWebhookURL = snapshot.BotWebhookURL
+		fresh.BotWebhookConnected = snapshot.BotWebhookConnected
+		fresh.BotAdminTelegramID = snapshot.BotAdminTelegramID
+		fresh.BrandName = snapshot.BrandName
+		fresh.BotSupport = snapshot.BotSupport
+		fresh.BotWelcome = snapshot.BotWelcome
+		fresh.BotRules = snapshot.BotRules
+		fresh.BotCardNumber, fresh.BotCardHolder = snapshot.BotCardNumber, snapshot.BotCardHolder
+		fresh.BotTrialDays = snapshot.BotTrialDays
+		fresh.BotPlansJSON = snapshot.BotPlansJSON
+		fresh.UpdatedAt = snapshot.UpdatedAt
+		cp := *fresh
+		saved = &cp
+		return nil
+	})
+	if err == nil && saved != nil {
+		*r = *saved
+	}
+	return err
 }
 
 type salesScopeSwap struct {
@@ -324,6 +353,15 @@ func (ws *WebServer) withResellerBotScope(r *database.Reseller, fn func()) (err 
 	if ws.db == nil {
 		return fmt.Errorf("database unavailable")
 	}
+	// Round 14: a deleted tenant's scope never runs again. The
+	// stale snapshot used to re-seed gateway configs into the
+	// cleared state blob, resurrecting the scope (secrets and
+	// all) after the cascade.
+	if fresh, err := ws.db.GetReseller(r.ID); err != nil || fresh == nil {
+		return fmt.Errorf("reseller unavailable")
+	} else {
+		*r = *fresh
+	}
 	if err := ws.recoverSalesScopeSwap(); err != nil {
 		return err
 	}
@@ -372,19 +410,28 @@ func (ws *WebServer) syncResellerShopConfig(r *database.Reseller) {
 	if len(st.Shop.Gateways) == 0 && st.Shop.ReferralPercent == 0 {
 		return
 	}
-	fresh, err := ws.db.GetReseller(r.ID)
-	if err != nil || fresh == nil {
-		return
-	}
+	gatewaysJSON := ""
 	if len(st.Shop.Gateways) > 0 {
 		if gw, err := json.Marshal(st.Shop.Gateways); err == nil {
-			fresh.BotGatewaysJSON = string(gw)
+			gatewaysJSON = string(gw)
 		}
 	}
-	fresh.BotReferralPercent = st.Shop.ReferralPercent
-	fresh.UpdatedAt = time.Now().Unix()
-	_ = ws.db.SaveReseller(*fresh)
-	*r = *fresh
+	// Fresh-row mutate (round 14): a deleted tenant stays deleted
+	// and concurrent admin fields are not overwritten.
+	var saved *database.Reseller
+	_ = ws.db.MutateReseller(r.ID, func(fresh *database.Reseller) error {
+		if gatewaysJSON != "" {
+			fresh.BotGatewaysJSON = gatewaysJSON
+		}
+		fresh.BotReferralPercent = st.Shop.ReferralPercent
+		fresh.UpdatedAt = time.Now().Unix()
+		cp := *fresh
+		saved = &cp
+		return nil
+	})
+	if saved != nil {
+		*r = *saved
+	}
 }
 
 // sweepResellerBotClients assigns ownership for clients the scoped
@@ -392,6 +439,13 @@ func (ws *WebServer) syncResellerShopConfig(r *database.Reseller) {
 func (ws *WebServer) sweepResellerBotClients(r *database.Reseller) {
 	if ws.clients == nil {
 		return
+	}
+	// Round 14: never assign ownership to a deleted tenant from a
+	// stale scoped pass.
+	if fresh, err := ws.db.GetReseller(r.ID); err != nil || fresh == nil {
+		return
+	} else {
+		r = fresh
 	}
 	state := ws.loadSalesBotStateForScope(r.ID)
 	markers := map[string]bool{}
@@ -401,8 +455,14 @@ func (ws *WebServer) sweepResellerBotClients(r *database.Reseller) {
 		}
 		_ = id
 	}
+	// Round 14: trial claims only sweep clients carrying THIS
+	// scope's trial marker. A claim pointing at a master trial
+	// (legacy unscoped marker) must never transfer its ownership
+	// to the reseller.
+	trialMarkers := map[string]bool{}
 	for _, claim := range state.TrialClaims {
 		if claim.PanelClientID != "" {
+			trialMarkers[claim.PanelClientID] = true
 			markers[claim.PanelClientID] = true
 		}
 	}
@@ -424,6 +484,17 @@ func (ws *WebServer) sweepResellerBotClients(r *database.Reseller) {
 		}
 		if c.OwnerResellerID != "" {
 			continue
+		}
+		if trialMarkers[clientID] {
+			scoped := false
+			for _, field := range strings.Fields(c.Note) {
+				if strings.HasPrefix(field, "tg-trial:"+r.ID+":") {
+					scoped = true
+				}
+			}
+			if !scoped {
+				continue // master/other-scope trial: not ours to take
+			}
 		}
 		c.OwnerResellerID = r.ID
 		if c.NodeID == "" {
@@ -451,15 +522,21 @@ func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *htt
 	}
 	resellerID := strings.Trim(strings.TrimPrefix(r.URL.Path, salesBotWebhookPath+"/"), "/")
 	reseller, err := ws.db.GetReseller(resellerID)
-	if err != nil || reseller == nil || !reseller.Enabled || reseller.BotToken == "" {
+	if err != nil || reseller == nil {
 		http.NotFound(w, r)
 		return
 	}
 	q := r.URL.Query()
-	// A disabled reseller bot serves no mini app and no updates.
-	// The payment callback stays open so an already-paid order can
-	// still settle (money already moved).
-	if !reseller.BotEnabled && q.Get("pay") != "callback" {
+	// Round 14: the payment callback stays open for a disabled
+	// reseller / disabled bot / cleared token so an already-paid
+	// order can still settle or refund — money already moved, and
+	// 404ing the callback stranded it at the gateway. Everything
+	// else (updates, mini app) stays closed while disabled.
+	if q.Get("pay") == "callback" {
+		ws.handleGatewayCallbackScoped(w, r, reseller)
+		return
+	}
+	if !reseller.Enabled || reseller.BotToken == "" || !reseller.BotEnabled {
 		http.NotFound(w, r)
 		return
 	}
@@ -511,6 +588,30 @@ func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *htt
 	w.WriteHeader(http.StatusOK)
 }
 
+// saveResellerBotWebhookFields persists only the webhook fields
+// reconcileResellerBot owns, onto the freshest row (round 14):
+// the Telegram calls between load and save must not let a stale
+// snapshot overwrite a concurrent edit, nor resurrect a delete.
+func (ws *WebServer) saveResellerBotWebhookFields(r *database.Reseller) {
+	var saved *database.Reseller
+	err := ws.db.MutateReseller(r.ID, func(fresh *database.Reseller) error {
+		fresh.BotWebhookSecret = r.BotWebhookSecret
+		fresh.BotWebhookConnected = r.BotWebhookConnected
+		fresh.BotWebhookURL = r.BotWebhookURL
+		fresh.BotWebhookError = r.BotWebhookError
+		if r.BotUsername != "" {
+			fresh.BotUsername = r.BotUsername
+		}
+		fresh.UpdatedAt = time.Now().Unix()
+		cp := *fresh
+		saved = &cp
+		return nil
+	})
+	if err == nil && saved != nil {
+		*r = *saved
+	}
+}
+
 // reconcileResellerBot (re)connects a reseller bot webhook after a
 // token change, or disconnects it when cleared/disabled.
 func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Reseller) {
@@ -526,14 +627,14 @@ func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Resel
 		r.BotWebhookConnected = false
 		r.BotWebhookURL = ""
 		r.UpdatedAt = time.Now().Unix()
-		_ = ws.db.SaveReseller(*r)
+		ws.saveResellerBotWebhookFields(r)
 		return
 	}
 	origin := ws.salesPublicOrigin()
 	if origin == "" {
 		r.BotWebhookConnected = false
 		r.BotWebhookError = "https_required"
-		_ = ws.db.SaveReseller(*r)
+		ws.saveResellerBotWebhookFields(r)
 		return
 	}
 	webhookURL := origin + salesBotWebhookPath + "/" + r.ID
@@ -543,7 +644,7 @@ func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Resel
 	if err := ws.telegramCall(ctx, r.BotToken, "getMe", nil, &me); err != nil {
 		r.BotWebhookConnected = false
 		r.BotWebhookError = "getMe failed"
-		_ = ws.db.SaveReseller(*r)
+		ws.saveResellerBotWebhookFields(r)
 		return
 	}
 	if me.Username != "" {
@@ -561,7 +662,7 @@ func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Resel
 	if err := ws.telegramCall(ctx, r.BotToken, "setWebhook", payload, nil); err != nil {
 		r.BotWebhookConnected = false
 		r.BotWebhookError = "setWebhook failed"
-		_ = ws.db.SaveReseller(*r)
+		ws.saveResellerBotWebhookFields(r)
 		return
 	}
 	r.BotWebhookSecret = secret
@@ -569,7 +670,7 @@ func (ws *WebServer) reconcileResellerBot(ctx context.Context, r *database.Resel
 	r.BotWebhookConnected = true
 	r.BotWebhookError = ""
 	r.UpdatedAt = time.Now().Unix()
-	_ = ws.db.SaveReseller(*r)
+	ws.saveResellerBotWebhookFields(r)
 }
 
 // --- panel sales (master bot only) -------------------------------------------
@@ -708,7 +809,7 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 	if err := ws.db.SaveReseller(*reseller); err != nil {
 		return nil, "", err
 	}
-	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+	if err := ws.db.SaveResellerWalletIfResellerExists(*wallet); err != nil {
 		// The reseller row (and its password hash) already exists.
 		// Reset the password to a fresh known value and hand that
 		// back with the error path's retry: the next provision
@@ -716,7 +817,7 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 		// buyer would own a panel whose password nobody knows.
 		if hash2, herr := crypto.HashPassword(password); herr == nil {
 			reseller.PasswordHash = hash2
-			_ = ws.db.SaveReseller(*reseller)
+			_ = ws.db.UpdateResellerIfExists(*reseller)
 		}
 		return nil, "", err
 	}
@@ -729,7 +830,7 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 			// for an existing panel explains password reset.
 			if hash2, herr := crypto.HashPassword(password); herr == nil {
 				reseller.PasswordHash = hash2
-				_ = ws.db.SaveReseller(*reseller)
+				_ = ws.db.UpdateResellerIfExists(*reseller)
 			}
 			return nil, "", err
 		}
@@ -825,11 +926,19 @@ func (ws *WebServer) convertTrialPanelToPayg(reseller *database.Reseller, now in
 	// trial end (an admin-set expiry is left alone). MaxUsers is
 	// ignored for PAYG panels, so it needs no clearing.
 	if trialEnds > 0 && reseller.ExpiresAt == trialEnds {
-		reseller.ExpiresAt = 0
-		reseller.UpdatedAt = now
-		if err := ws.db.SaveReseller(*reseller); err != nil {
+		// Mutate the fresh row (round 14): only the expiry moves,
+		// a concurrent edit/delete is never overwritten/resurrected.
+		if err := ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
+			if fresh.ExpiresAt == trialEnds {
+				fresh.ExpiresAt = 0
+				fresh.UpdatedAt = now
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
+		reseller.ExpiresAt = 0
+		reseller.UpdatedAt = now
 	}
 	return nil
 }

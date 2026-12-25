@@ -358,7 +358,7 @@ export default function AppLayout() {
         <>
           <span style={{ minWidth: 0, flex: 1 }}>
             <span className="rmd-side-brand-name">RMD PANEL</span>
-            <span className="rmd-side-brand-sub">{slogan || t('nav.masterPanel')}</span>
+            <span className="rmd-side-brand-sub" title={slogan || t('nav.masterPanel')}>{slogan || t('nav.masterPanel')}</span>
           </span>
         </>
       )}

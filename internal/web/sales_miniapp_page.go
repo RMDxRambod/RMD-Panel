@@ -219,7 +219,7 @@ rulesAccepted:"قوانین پذیرفته شد.",rulesAcceptFailed:"پذیرش 
 discountLine:"تخفیف: {discount} · قابل پرداخت: {due}",couponValid:"کد تخفیف معتبر است.",couponInvalid:"کد معتبر نیست.",
 panelTrialFailed:"تست پنل ممکن نشد.",panelTrialDone:"✅ تست پنل فعال شد. جزئیات در ربات ارسال شد.",
 giftAdded:"🎁 {amount} به کیف پول اضافه شد.",noReferralLink:"لینک دعوتی وجود ندارد.",referralCopied:"لینک دعوت کپی شد.",
-enterGift:"کد هدیه را وارد کنید.",enterTicket:"متن تیکت را بنویسید.",enterReply:"متن پاسخ را بنویسید.",enterCoupon:"اول کد تخفیف را وارد کنید.",ticketCreated:"🎫 تیکت #{id} ثبت شد.",
+enterGift:"کد هدیه را وارد کنید.",enterReceipt:"رسید پرداخت را بنویسید.",enterTicket:"متن تیکت را بنویسید.",enterReply:"متن پاسخ را بنویسید.",enterCoupon:"اول کد تخفیف را وارد کنید.",ticketCreated:"🎫 تیکت #{id} ثبت شد.",
 openInBot:"این صفحه را از داخل ربات تلگرام باز کنید.",loginFailed:"ورود ممکن نشد؛ صفحه را از داخل ربات باز کنید.",
 copyManual:"کپی خودکار ممکن نشد؛ متن را دستی انتخاب و کپی کنید.",
 busyWait:"در حال انجام درخواست قبلی…",badResponse:"پاسخ سرور خوانا نبود؛ دوباره تلاش کنید.",
@@ -254,7 +254,7 @@ rulesAccepted:"Rules accepted.",rulesAcceptFailed:"Accepting the rules was not r
 discountLine:"Discount: {discount} · Payable: {due}",couponValid:"Discount code is valid.",couponInvalid:"Code is not valid.",
 panelTrialFailed:"Panel trial is not possible.",panelTrialDone:"✅ Panel trial activated. Details were sent in the bot.",
 giftAdded:"🎁 {amount} added to your wallet.",noReferralLink:"There is no invite link.",referralCopied:"Invite link copied.",
-enterGift:"Enter the gift code.",enterTicket:"Write the ticket text.",enterReply:"Write the reply text.",enterCoupon:"Enter a discount code first.",ticketCreated:"🎫 Ticket #{id} created.",
+enterGift:"Enter the gift code.",enterReceipt:"Write the payment receipt.",enterTicket:"Write the ticket text.",enterReply:"Write the reply text.",enterCoupon:"Enter a discount code first.",ticketCreated:"🎫 Ticket #{id} created.",
 openInBot:"Open this page from inside the Telegram bot.",loginFailed:"Login failed; open the page from inside the bot.",
 copyManual:"Automatic copy failed; select and copy the text manually.",
 busyWait:"Previous request still in progress…",badResponse:"Server response was unreadable; please try again.",
@@ -530,19 +530,26 @@ function render(){
   $("tabs").classList.toggle("hide", rules);
   if (rules){ $("rulesText").textContent = ((LANG==="en"?(S.rules_en||S.rules_fa):S.rules_fa)||"").replace(/<[^>]+>/g,""); restoreFocus(focusSel); return; }
 
+  const planTabId = (S.plans||[]).some(p=>p.id===selectedPlan) ? selectedPlan : ((S.plans||[])[0]||{}).id;
   $("plans").innerHTML = (S.plans||[]).map(p =>
-    '<button type="button" role="radio" aria-checked="'+(selectedPlan===p.id)+'" class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+esc(p.id)+'">' +
+    '<button type="button" role="radio" tabindex="'+(p.id===planTabId?"0":"-1")+'" aria-checked="'+(selectedPlan===p.id)+'" class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+esc(p.id)+'">' +
     "<span><b>"+esc(p.label)+"</b><span class='muted' style='display:block'>"+(p.days?esc(p.days)+" "+t("days"):t("lifetime"))+" · "+
     (p.traffic_gb?esc(p.traffic_gb)+" "+t("gb"):t("unlimited"))+"</span></span><b>"+fmt(p.price)+"</b></button>").join("")
     || '<div class="card muted">'+esc(t("noPlan"))+'</div>';
   document.querySelectorAll("[data-plan]").forEach(el=>{
     el.onclick=()=>{ selectedPlan = el.dataset.plan; currentDue=null; $("dueLine").textContent=""; render(); };
     el.onkeydown=e=>{
-      if (!["ArrowDown","ArrowUp","ArrowLeft","ArrowRight"].includes(e.key)) return;
+      if (!["ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
       e.preventDefault();
       const items=[...document.querySelectorAll("[data-plan]")];
-      const i=items.indexOf(el), d=(e.key==="ArrowDown"||e.key==="ArrowRight")?1:-1;
-      const next=items[(i+d+items.length)%items.length];
+      const i=items.indexOf(el);
+      // Horizontal arrows follow the page direction: in RTL
+      // ArrowLeft moves to the next plan, ArrowRight back.
+      const rtl=document.documentElement.dir==="rtl";
+      const d=e.key==="ArrowDown"?1:e.key==="ArrowUp"?-1:
+        (e.key==="ArrowRight")!==rtl?1:-1;
+      const next=e.key==="Home"?items[0]:e.key==="End"?items[items.length-1]:
+        items[(i+d+items.length)%items.length];
       if(next){ next.focus(); next.click(); }
     };
   });
@@ -634,7 +641,8 @@ function render(){
     "</div>").join("");
   document.querySelectorAll("[data-reply]").forEach(el=>el.onclick=async()=>{
     const id = el.dataset.reply, text = $("reply-"+id).value.trim();
-    if (!text){ msg(t("enterReply")); $("reply-"+id).focus(); return; }
+    if (!text){ msg(t("enterReply")); $("reply-"+id).setAttribute("aria-invalid","true"); $("reply-"+id).focus(); return; }
+    $("reply-"+id).removeAttribute("aria-invalid");
     const r = await api("ticket_reply", {ticket_id:+id, text:text});
     if (r.ok){ clearDrafts["reply-"+id]=true; S=r.state; render(); msg(t("replySent"), true);} else msg(serverMsg(r)||t("error"));
   });
@@ -660,7 +668,7 @@ function bindPay(){
           (due !== null ? t("payableAmount",{amount:fmt(due)}) : "");
       }
       if (scope==="panel"){
-        if (!validatePanel()){ msg(t("panelBad",{min:fmt((S.panel||{}).min_charge||0)})); $("panelAmount").focus(); return; }
+        if (!validatePanel()){ msg(t("panelBad",{min:fmt((S.panel||{}).min_charge||0)})); $("panelAmount").setAttribute("aria-invalid","true"); $("panelAmount").focus(); return; }
         cardMethod = method;
         const due = panelDue();
         $("panelCardAmount").textContent = method==="wallet_card" && due !== null ?
@@ -733,7 +741,7 @@ async function doPay(scope, method, gw, receipt){
     const amount = panelDue();
     if (!amount){ msg(P.has_panel ? t("enterPanelAmount") : t("panelAmountUnknown")); return; }
     if (P.has_panel && P.min_charge && amount < P.min_charge){
-      msg(t("panelBad",{min:fmt(P.min_charge)})); $("panelAmount").focus(); return;
+      msg(t("panelBad",{min:fmt(P.min_charge)})); $("panelAmount").setAttribute("aria-invalid","true"); $("panelAmount").focus(); return;
     }
     r = await api(P.has_panel ? "panel_charge" : "panel_buy", {
       amount:amount, pay_method:method, online_id:gw, receipt:receipt,
@@ -841,7 +849,8 @@ $("acceptRules").onclick = async()=>{
 };
 $("couponCheck").onclick = async()=>{
   if (!selectedPlan){ msg(t("selectPlan")); return; }
-  if (!$("coupon").value.trim()){ msg(t("enterCoupon")); $("coupon").focus(); return; }
+  if (!$("coupon").value.trim()){ msg(t("enterCoupon")); $("coupon").setAttribute("aria-invalid","true"); $("coupon").focus(); return; }
+  $("coupon").removeAttribute("aria-invalid");
   const r = await api("coupon_check", {plan_id:selectedPlan, coupon_code:$("coupon").value.trim()});
   $("cardBox").classList.add("hide"); $("cardAmount").textContent = "";
   if (r.ok){
@@ -853,12 +862,20 @@ $("couponCheck").onclick = async()=>{
   else msg(serverMsg(r)||t("couponInvalid"));
 };
 $("coupon").addEventListener("input", ()=>{
+  $("coupon").removeAttribute("aria-invalid");
   currentDue = null; $("dueLine").textContent = "";
   $("cardBox").classList.add("hide");
   if (S){ $("payButtons").innerHTML = payButtonsHTML("buy"); bindPay(); }
 });
-$("cardPay").onclick = ()=>doPay("buy",cardMethod,"",$("receipt").value.trim());
-$("panelCardPay").onclick = ()=>doPay("panel",cardMethod,"",$("panelReceipt").value.trim());
+function receiptOrWarn(id){
+  const el=$(id), v=el.value.trim();
+  if (!v){ msg(t("enterReceipt")); el.setAttribute("aria-invalid","true"); el.focus(); return null; }
+  el.removeAttribute("aria-invalid"); return v;
+}
+["receipt","panelReceipt","topupReceipt"].forEach(id=>
+  $(id).addEventListener("input", ()=>$(id).removeAttribute("aria-invalid")));
+$("cardPay").onclick = ()=>{ const r=receiptOrWarn("receipt"); if (r!==null) doPay("buy",cardMethod,"",r); };
+$("panelCardPay").onclick = ()=>{ const r=receiptOrWarn("panelReceipt"); if (r!==null) doPay("panel",cardMethod,"",r); };
 $("panelAmount").addEventListener("input", ()=>{
   $("panelCardBox").classList.add("hide"); renderPanel(); bindPay();
 });
@@ -870,7 +887,7 @@ $("panelTrial").onclick = async()=>{
   render();
   msg(serverMsg(r) || t("panelTrialDone"), true);
 };
-$("topupCardPay").onclick = ()=>doPay("topup","card","",$("topupReceipt").value.trim());
+$("topupCardPay").onclick = ()=>{ const r=receiptOrWarn("topupReceipt"); if (r!==null) doPay("topup","card","",r); };
 $("giftCode").addEventListener("input", ()=>$("giftCode").removeAttribute("aria-invalid"));
 $("giftRedeem").onclick = async()=>{
   if (!$("giftCode").value.trim()){ msg(t("enterGift")); $("giftCode").setAttribute("aria-invalid","true"); $("giftCode").focus(); return; }

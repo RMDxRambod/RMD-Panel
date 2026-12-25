@@ -70,6 +70,12 @@ type salesScheduledBroadcast struct {
 	SendAt    int64  `json:"send_at"`
 	SentAt    int64  `json:"sent_at,omitempty"`
 	SentCount int    `json:"sent_count,omitempty"`
+	// Round 14: recipients not yet queued because the broadcast
+	// queue cap was hit. They are retried on later passes instead
+	// of being silently dropped while SentAt claimed completion;
+	// DroppedCount mirrors len(PendingIDs) for honest reporting.
+	PendingIDs   []int64 `json:"pending_ids,omitempty"`
+	DroppedCount int     `json:"dropped_count,omitempty"`
 }
 
 // salesShopConfig is the operator's shop configuration. The extended
@@ -233,7 +239,29 @@ func (rt *salesBotRuntime) topupLimits() (int64, int64) {
 	if rt.shop().MaxCharge > 0 {
 		hi = rt.shop().MaxCharge
 	}
+	if hi < lo {
+		hi = lo // contradictory custom limits: the minimum wins
+	}
 	return lo, hi
+}
+
+// topupAmountText is the amount_invalid message with THIS shop's
+// custom limits (round 14), not the built-in defaults.
+func (rt *salesBotRuntime) topupAmountText(lang string) string {
+	lo, hi := rt.topupLimits()
+	return shopText(lang, fmt.Sprintf("مبلغ شارژ باید بین %s تا %s باشد.",
+		sbFormatPrice(lo, lang), sbFormatPrice(hi, lang)),
+		fmt.Sprintf("Top-up amount must be between %s and %s.",
+			sbFormatPrice(lo, lang), sbFormatPrice(hi, lang)))
+}
+
+// checkoutErrTextRT localises a checkout error with shop-specific
+// values where the plain text would quote wrong numbers.
+func (rt *salesBotRuntime) checkoutErrTextRT(lang, code string) string {
+	if code == "amount_invalid" {
+		return rt.topupAmountText(lang)
+	}
+	return checkoutErrText(lang, code)
 }
 
 // enabledGateways lists configured+enabled gateways in registry order.
@@ -295,13 +323,19 @@ func (rt *salesBotRuntime) gatewayCallbackURL(gatewayID, orderID string) string 
 // gatewayWebhookURL is the panel webhook address the seller
 // registers in a salesPanelWebhookGateways gateway's own panel:
 // same callback endpoint without an order id (the order is
-// resolved by gateway reference when the webhook lands).
+// resolved by gateway reference when the webhook lands). Round
+// 14: it carries the reseller scope suffix exactly like
+// gatewayCallbackURL — without it a reseller's BluPal/Variza/
+// AtlasPay/Rialit/Residesh webhook landed on the MASTER bot,
+// where its order/gateway config do not exist, and the payment
+// never settled. The admin screen shows this same URL, so the
+// displayed address is the scoped one the seller must register.
 func (rt *salesBotRuntime) gatewayWebhookURL(gatewayID string) string {
 	origin := rt.ws.salesPublicOrigin()
 	if origin == "" {
 		return ""
 	}
-	return origin + salesBotWebhookPath + "?pay=callback&gw=" + gatewayID
+	return origin + salesBotWebhookPath + rt.ws.salesScopePathSuffix() + "?pay=callback&gw=" + gatewayID
 }
 
 // --- wallet ---------------------------------------------------------------------
@@ -362,7 +396,8 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 	if delta > 0 && !rt.suppressWalletEvent {
 		switch kind {
 		case "topup_card", "topup_online", "gift", "commission", "cashback", "admin_adjust", "refund", "api_adjust":
-			rt.ws.emitPublicEvent("wallet.charged", map[string]any{
+			// Round 14: queued, flushed by saveState after commit.
+			rt.queuePublicEvent("wallet.charged", map[string]any{
 				"telegram_user_id": userID, "amount": delta,
 				"balance": u.WalletBalance, "kind": kind, "order_id": orderID,
 				"scope": rt.ws.salesScope,
@@ -1465,15 +1500,19 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
 	if rt.ws.salesScope != "" && kind != "renewal" {
-		// Reseller bot: caps + suspension gate before any money moves.
-		if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil {
-			in := resellerClientInput{ProfilePlan: plan.ProfilePlan, TrafficLimitGB: plan.TrafficGB, MaxClients: 1}
-			if nodes := rt.ws.allowedNodeIDsFor(reseller); len(nodes) > 0 {
-				in.NodeID = nodes[0]
-			}
-			if err := rt.ws.checkResellerClientCaps(reseller, in, nil, rt.now); err != nil {
-				return nil, "", "", &checkoutError{"plan_unavailable"}
-			}
+		// Reseller bot: caps + suspension gate before any money
+		// moves. A missing/unreadable tenant fails closed (round
+		// 14) — it used to skip the gate entirely.
+		reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope)
+		if err != nil || reseller == nil {
+			return nil, "", "", &checkoutError{"plan_unavailable"}
+		}
+		in := resellerClientInput{ProfilePlan: plan.ProfilePlan, TrafficLimitGB: plan.TrafficGB, MaxClients: 1}
+		if nodes := rt.ws.allowedNodeIDsFor(reseller); len(nodes) > 0 {
+			in.NodeID = nodes[0]
+		}
+		if err := rt.ws.checkResellerClientCaps(reseller, in, nil, rt.now); err != nil {
+			return nil, "", "", &checkoutError{"plan_unavailable"}
 		}
 	}
 	if kind != "renewal" {
@@ -1607,7 +1646,11 @@ func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 	if !rt.walletEnabled() {
 		return nil, "", "", &checkoutError{"wallet_low"}
 	}
-	if amount < shopTopupMin || amount > shopTopupMax {
+	// Round 14: the custom shop limits bind EVERY entry point
+	// (mini-app, preset buttons, card, online) through here —
+	// the fixed defaults let all of them bypass MinCharge/
+	// MaxCharge.
+	if lo, hi := rt.topupLimits(); amount < lo || amount > hi {
 		return nil, "", "", &checkoutError{"amount_invalid"}
 	}
 	if err := rt.checkPendingLimit(u.ID); err != nil {

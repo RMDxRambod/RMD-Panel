@@ -166,7 +166,7 @@ elif [ -d "${INSTALL_DIR}" ]; then
     ARCHIVE_MEMBERS=""
     for member in config.json data.db data.db-wal data.db-shm \
                   master.key version.json admin-path.txt \
-                  .update-state.json default-node.desired \
+                  .update-state.json default-node.desired tls-mode.desired \
                   rmd-panel.prev whiteprivatedns.prev certs; do
         if [ -L "${INSTALL_DIR}/${member}" ]; then
             echo -e "  ${RED}✗ ${INSTALL_DIR}/${member} is a symlink; refusing to archive through it. Nothing was changed; replace it with the real file and re-run, or use --purge.${NC}"

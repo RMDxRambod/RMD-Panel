@@ -115,6 +115,161 @@ def _sha(text):
     return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
 
 
+# Buyer-facing messages raised/returned by this module are written
+# in Persian; an English buyer reads them through this map (exact
+# strings, then the templated ones). Unknown Persian falls back to
+# dns_sales.buyer_error_text, which never leaks Persian into an
+# English chat. Delivery text is never passed through here.
+_EN_MESSAGES = {
+    "دسترسی شما محدود شده است.": "Your access is restricted.",
+    "اول قوانین را قبول کنید.": "Accept the rules first.",
+    "✅ قوانین قبول شد.": "✅ Rules accepted.",
+    "مینی‌اپ فعلاً فعال نیست.": "The mini app is not available right now.",
+    "مینی‌اپ فعلاً غیرفعال است.": "The mini app is currently disabled.",
+    "ورود تلگرام معتبر نیست یا منقضی شده است؛ مینی‌اپ را دوباره باز کنید.":
+        "Telegram sign-in is invalid or expired; reopen the mini app.",
+    "این ورود قبلاً استفاده شده است؛ مینی‌اپ را دوباره باز کنید.":
+        "This sign-in was already used; reopen the mini app.",
+    "نشست معتبر نیست.": "Session is not valid.",
+    "نشست منقضی شده است؛ مینی‌اپ را دوباره باز کنید.":
+        "Session expired; reopen the mini app.",
+    "درخواست شناخته‌شده نیست.": "Unknown request.",
+    "درخواست نامعتبر است.": "Invalid request.",
+    "کلید تکرار درخواست لازم است؛ مینی‌اپ را دوباره باز کنید.":
+        "A request key is required; reopen the mini app.",
+    "کلید تکرار درخواست با درخواست دیگری استفاده شده است؛ دوباره تلاش کنید.":
+        "That request key was used for a different request; try again.",
+    "درخواست قبلی هنوز در حال انجام است؛ کمی بعد دوباره تلاش کنید.":
+        "The previous request is still running; try again shortly.",
+    "این درخواست قبلاً انجام شده است؛ نتیجه را در سفارش‌ها ببینید.":
+        "This request was already completed; see the result in your orders.",
+    "پرداخت ترکیبی وقتی ممکن است که موجودی کیف پول بیشتر از صفر و کمتر از مبلغ سفارش باشد.":
+        "Split payment needs a wallet balance above zero and below the order amount.",
+    "کیف پول فعلاً غیرفعال است.": "The wallet is currently disabled.",
+    "شارژ از خود کیف پول ممکن نیست.":
+        "You cannot top up the wallet from the wallet itself.",
+    "موجودی کیف پول کافی نیست.": "Wallet balance is not enough.",
+    "✅ پرداخت و تحویل انجام شد.": "✅ Payment and delivery completed.",
+    "🧾 رسید ثبت شد و در انتظار تأیید مدیر است.":
+        "🧾 Receipt submitted; waiting for admin approval.",
+    "✅ رسید تأیید و تحویل انجام شد؛ جزئیات در ربات ارسال شد.":
+        "✅ Receipt approved and delivered; details were sent in the bot.",
+    "سفارش ساخته شد؛ وضعیت پرداخت را در سفارش‌ها ببینید.":
+        "Order created; check its payment status in your orders.",
+    "ساخت لینک پرداخت ناموفق بود؛ روش دیگری را انتخاب کنید.":
+        "Creating the payment link failed; choose another method.",
+    "برای پرداخت روی دکمه پرداخت بزنید؛ بعد از پرداخت موفق تحویل خودکار انجام می‌شود.":
+        "Press the pay button; delivery is automatic after a successful payment.",
+    "روش پرداخت معتبر نیست.": "Payment method is not valid.",
+    "تلاش برای کد تخفیف زیاد شده؛ کمی بعد دوباره تلاش کنید.":
+        "Too many discount-code attempts; try again shortly.",
+    "کد تخفیف معتبر نیست.": "Discount code is not valid.",
+    "این پلن فعال نیست.": "This plan is not active.",
+    "اشتراک پیدا نشد.": "Subscription not found.",
+    "رسید کارت‌به‌کارت را به‌صورت متن وارد کنید.":
+        "Enter the card-to-card receipt as text.",
+    "📷 فقط عکس رسید قبول می‌شود؛ عکس رسید را انتخاب کنید.":
+        "📷 Only a receipt photo is accepted; choose the receipt photo.",
+    "📷 فقط عکس رسید قبول می‌شود؛ از ربات عکس رسید را بفرستید.":
+        "📷 Only a receipt photo is accepted; send it from the bot.",
+    "مبلغ شارژ در بازه مجاز نیست.": "Top-up amount is outside the allowed range.",
+    "برای انتقال، تأیید لازم است.": "Transfer confirmation is required.",
+    "تست رایگان فعال نیست.": "The free trial is not active.",
+    "تست رایگان قبلاً استفاده شده است.": "The free trial was already used.",
+    "✅ تست رایگان فعال شد.": "✅ Free trial activated.",
+    "پشتیبانی فعلاً غیرفعال است.": "Support is currently disabled.",
+    "پشتیبانی فعلاً فعال نیست.": "Support is not active right now.",
+    "متن تیکت را بنویسید.": "Write your ticket message.",
+    "🎫 تیکت شما ثبت شد؛ پاسخ در ربات می‌آید.":
+        "🎫 Ticket submitted; the reply will arrive in the bot.",
+    "🎫 تیکت شما قبلاً ثبت شده است؛ پاسخ در ربات می‌آید.":
+        "🎫 Your ticket was already submitted; the reply will arrive in the bot.",
+    "سفارش پیدا نشد.": "Order not found.",
+    "این سفارش قابل ارسال مجدد نیست.":
+        "A new receipt cannot be sent for this order.",
+    "این سفارش کارت‌به‌کارت نیست و رسید جدید نمی‌گیرد.":
+        "This order is not card-to-card and does not take a new receipt.",
+    "🧾 رسید جدید ثبت شد.": "🧾 New receipt submitted.",
+    "این سفارش قابل ادامه پرداخت نیست.":
+        "Payment for this order cannot be continued.",
+    "مبلغ پرداخت آنلاین این سفارش صفر است.":
+        "The online amount for this order is zero.",
+    "لینک پرداخت تازه ساخته شد؛ لینک قبلی دیگر معتبر نیست.":
+        "A fresh payment link was created; the old link is no longer valid.",
+    "ساخت لینک پرداخت ناموفق بود؛ سفارش شما سر جایش است، کمی بعد دوباره «ادامه پرداخت» را بزنید.":
+        "Creating the payment link failed; your order is intact, press continue payment again shortly.",
+    "سفارش در انتظار شما زیاد است.": "You have too many pending orders.",
+    "وضعیت سفارش عوض شده است؛ صفحه را تازه کنید.":
+        "The order status changed; refresh the page.",
+    "مبلغ تمدید خودکار را تأیید کنید.": "Confirm the auto-renew amount.",
+    "مبلغ تمدید خودکار مشخص نیست و فعلاً نمی‌شود روشنش کرد.":
+        "The auto-renew amount is unknown and it cannot be enabled right now.",
+    "🧹 IP ثبت‌شده پاک شد.": "🧹 Registered IPs cleared.",
+    "رمز ثبت IP اشتباه است.": "IP registration password is wrong.",
+    "این اشتراک فعال نیست.": "This subscription is not active.",
+    "IP شما خوانده نشد.": "Your IP could not be read.",
+    "این IP قبلاً برای اشتراک دیگری روی همین سرور ثبت شده است؛ اگر IP شماست با پشتیبانی در تماس باشید.":
+        "This IP is already registered to another subscription on this server; contact support if it is yours.",
+    "این IP ثبت نشده است.": "This IP is not registered.",
+    "IP حذف شد.": "IP deleted.",
+    "IP شما از قبل ثبت شده است.": "Your IP is already registered.",
+    "✅ IP شما ثبت شد.": "✅ Your IP is registered.",
+    "✅ IP شما ثبت شد؛ قدیمی‌ترین IP حذف شد.":
+        "✅ Your IP is registered; the oldest IP was removed.",
+    "سقف IP پر است؛ یک IP را حذف کنید یا قدیمی‌ترین را جایگزین کنید.":
+        "The IP limit is full; delete an IP or replace the oldest one.",
+    "خرید پنل در این ربات نیست.": "Panel purchase is not available in this bot.",
+    "مبلغ ساخت پنل را تأیید کنید.": "Confirm the panel creation amount.",
+    "شما پنل دارید؛ کیف پول پنل را شارژ کنید.":
+        "You already have a panel; top up the panel wallet.",
+    "سقف فروش پنل تکمیل شده است.": "Panel sales cap reached.",
+    "تست رایگان پنل فعال نیست.": "The panel free trial is not active.",
+    "تست رایگان پنل قبلاً استفاده شده است.":
+        "The panel free trial was already used.",
+    "🎁 تست رایگان پنل فعال شد.": "🎁 Panel free trial activated.",
+    "اول پنل بسازید.": "Create a panel first.",
+}
+_EN_PATTERNS = (
+    (r"برای خرید اول در کانال‌های ربات عضو شوید: (.+)",
+     r"Join the bot channels before buying: \1"),
+    (r"تحویل انجام نشد و مبلغ برگشت: (.+)",
+     r"Delivery failed and the amount was refunded."),
+    (r"تست فعلاً ممکن نیست: (.+)", r"The trial is not possible right now."),
+    (r"حداقل شارژ کیف پول پنل (.+) تومان است\.",
+     r"Minimum panel wallet charge is \1 Toman."),
+    (r"✅ انتقال انجام شد؛ (.+) از کیف پول شما کم شد\.",
+     r"✅ Transfer done; \1 was deducted from your wallet."),
+    (r"🎁 کد هدیه اعمال شد؛ (.+) به کیف پول شما اضافه شد\.",
+     r"🎁 Gift code applied; \1 was added to your wallet."),
+    (r"✅ تمدید خودکار (روشن|خاموش) شد\.",
+     None),  # handled below (on/off word)
+    (r"👑 پنل شما ساخته شد؛ (.+) تومان از کیف پول ربات به کیف پول پنل منتقل شد\.",
+     r"👑 Your panel was created; \1 Toman moved from the bot wallet to the panel wallet."),
+)
+
+
+def localize_buyer_text(text, lang):
+    text = str(text or "")
+    if lang != "en" or not text:
+        return text
+    if text in _EN_MESSAGES:
+        return _EN_MESSAGES[text]
+    # A receipt message may carry the split-shares line after \n;
+    # localize the head and keep the (already localized) tail.
+    if "\n" in text:
+        head, tail = text.split("\n", 1)
+        if head in _EN_MESSAGES:
+            return _EN_MESSAGES[head] + "\n" + tail
+    match = re.fullmatch(r"✅ تمدید خودکار (روشن|خاموش) شد\.", text)
+    if match:
+        return ("✅ Auto-renew turned %s."
+                % ("on" if match.group(1) == "روشن" else "off"))
+    for pattern, repl in _EN_PATTERNS:
+        if repl and re.fullmatch(pattern, text, re.S):
+            return re.sub(pattern, repl, text, flags=re.S)
+    return dns_sales.buyer_error_text(text, "en")
+
+
 def ensure_tables(conn):
     conn.execute(
         "CREATE TABLE IF NOT EXISTS miniapp_sessions ("
@@ -234,6 +389,8 @@ def validate_init_data(init_data, bot_token, now=None):
     return {"id": str(user["id"]),
             "username": str(user.get("username") or "")[:64],
             "first_name": str(user.get("first_name") or "")[:64],
+            "language_code": str(
+                user.get("language_code") or "")[:16],
             "hash": received.lower()}
 
 
@@ -304,6 +461,14 @@ class MiniApp:
                  user["username"], _sha(csrf), user["hash"], now,
                  now + SESSION_TTL))
             self.bot.get_user(conn, user["id"], user["username"])
+            # Buyer language: a stored English choice wins, and an
+            # English Telegram client seeds it (like the server
+            # mini app) so the whole page + rules render in
+            # English. Persian is never forced over a stored
+            # English choice.
+            if str(user.get("language_code") or "").lower(
+            ).startswith("en"):
+                self.bot.set_lang(conn, user["id"], "en")
             conn.commit()
         except MiniAppError:
             raise
@@ -312,7 +477,9 @@ class MiniApp:
             raise MiniAppError("این ورود قبلاً استفاده شده است؛ "
                                "مینی‌اپ را دوباره باز کنید.", 401)
         return {"session": token, "csrf": csrf,
-                "expires_in": SESSION_TTL}
+                "expires_in": SESSION_TTL,
+                "lang": dns_sales.buyer_lang(
+                    conn, self.scope, user["id"])}
 
     def session_user(self, conn, req):
         ensure_tables(conn)
@@ -644,7 +811,7 @@ class MiniApp:
             "" if self.scope == MAIN else self.scope)
             for g in rows)
 
-    def _sub_json(self, conn, user):
+    def _sub_json(self, conn, user, lang="fa"):
         now = self.app.now()
         cap = int(user["traffic_cap_bytes"] or 0)
         url = dns_sales.subscription_url(self.app, conn, user,
@@ -661,14 +828,17 @@ class MiniApp:
             "status": master.effective_user_status_key(
                 conn, user, now),
             "expires_at": user["expires_at"],
-            "expires_text": dns_sales.fmt_jalali_ts(user["expires_at"])
-            if user["expires_at"] else "نامحدود",
+            "expires_text": dns_sales.fmt_jalali_ts(
+                user["expires_at"], lang)
+            if user["expires_at"] else (
+                "Unlimited" if lang == "en" else "نامحدود"),
             "days_left": max(0, (int(user["expires_at"]) - now +
                                  86399) // 86400)
             if user["expires_at"] else None,
             "usage_text": master.human_bytes(
                 int(user["usage_bytes"] or 0)),
-            "cap_text": master.human_bytes(cap) if cap else "نامحدود",
+            "cap_text": master.human_bytes(cap) if cap else (
+                "Unlimited" if lang == "en" else "نامحدود"),
             "max_clients": max(1, min(5, int(
                 user["max_clients"] or 1))),
             "registered_ips": ips,
@@ -747,6 +917,8 @@ class MiniApp:
     def bootstrap(self, conn, user):
         settings = self.settings(conn)
         self.settings_cache = settings
+        lang = dns_sales.buyer_lang(conn, self.scope, user["id"])
+        self.lang = lang
         if self.bot.is_blocked(conn, user["id"],
                                user["username"]):
             raise MiniAppError("دسترسی شما محدود شده است.", 403)
@@ -758,8 +930,10 @@ class MiniApp:
             # panel data, only what the rules screen renders.
             cfg0 = settings.get("config") or {}
             return {
-                "brand": settings.get("brand") or
-                "فروشگاه اشتراک",
+                "lang": lang,
+                "brand": settings.get("brand") or (
+                    "Subscription shop" if lang == "en"
+                    else "فروشگاه اشتراک"),
                 "features": {name: dns_sales.feature_on(
                     settings, name) for name in (
                         "rules", "trial", "referral", "wallet",
@@ -773,7 +947,7 @@ class MiniApp:
                             "balance": 0},
                 "server_online": self._server_online(conn),
                 "rules_accepted": False,
-                "rules": dns_sales.rules_text(settings, "fa"),
+                "rules": dns_sales.rules_text(settings, lang),
                 "faq": "", "welcome": "", "support": "",
                 "offers": [], "subs": [], "orders": [],
                 "wallet": {"balance": 0, "enabled": False,
@@ -802,40 +976,57 @@ class MiniApp:
                     continue
                 offers.append({
                     "id": offer["id"],
-                    "title": dns_sales.offer_title(offer, "fa"),
+                    "title": dns_sales.offer_title(offer, lang),
                     "summary": dns_sales.offer_summary(
-                        offer, "fa",
+                        offer, lang,
                         price=dns_sales.offer_price(conn, offer)),
                     "price": dns_sales.offer_price(conn, offer),
                     "months": int(offer["duration_months"] or 0),
                     "days": int(offer["duration_days"] or 0),
                     "duration_text": master.duration_text(
                         offer["duration_months"],
-                        offer["duration_days"], "fa").translate(
+                        offer["duration_days"], lang).translate(
                             str.maketrans(
-                                "0123456789", "۰۱۲۳۴۵۶۷۸۹")),
+                                "0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+                    if lang == "fa" else master.duration_text(
+                        offer["duration_months"],
+                        offer["duration_days"], lang),
                     "cap_text": dns_sales.format_traffic_cap(
-                        offer["traffic_cap_bytes"], "fa"),
+                        offer["traffic_cap_bytes"], lang),
                     "max_clients": max(1, min(5, int(
                         offer["max_clients"] or 1))),
-                    "category": dns_sales.offer_category(offer)
-                    or "گیمینگ",
+                    "category": dns_sales.offer_category(offer, lang)
+                    or ("Gaming" if lang == "en" else "گیمینگ"),
                 })
-        subs = [self._sub_json(conn, u)
+        subs = [self._sub_json(conn, u, lang)
                 for u in self.bot.my_subs(conn, user["id"])]
+        _offer_titles = {
+            row["id"]: dns_sales.offer_title(row, lang)
+            for row in conn.execute(
+                "SELECT * FROM sales_offers WHERE owner=?",
+                (self.scope,)).fetchall()}
         orders = [{
             "code": dns_sales.order_code(o["id"]), "id": o["id"],
-            "title": o["offer_title"] or o["kind"],
+            "title": _offer_titles.get(o["offer_id"]) or (
+                o["offer_title"] if lang == "fa" else "Order")
+            or o["kind"],
             "price": int(o["price"] or 0), "status": o["status"],
             "payment_method": o["payment_method"],
             "wallet_amount": dns_sales.order_wallet_amount(o),
             "external_amount":
                 dns_sales.order_external_amount(o),
             "status_text": master.order_status_label(
-                o["status"], "fa"),
-            "created_text": dns_sales.fmt_jalali_ts(o["created_at"]),
+                o["status"], lang),
+            "created_text": dns_sales.fmt_jalali_ts(
+                o["created_at"], lang),
+            "can_continue_payment": bool(
+                o["status"] in ("pending", "awaiting_payment")
+                and dns_sales.split_base_method(
+                    o["payment_method"]).startswith("gateway:")
+                and dns_sales.order_external_amount(o) > 0),
             "reject_reason": (dns_sales.REJECT_REASONS.get(
-                o["reject_reason"], ("", ""))[0]
+                o["reject_reason"], ("", ""))[
+                    1 if lang == "en" else 0]
                 if o["status"] == "rejected" else ""),
         } for o in conn.execute(
             "SELECT * FROM sales_orders WHERE owner=? AND "
@@ -843,8 +1034,9 @@ class MiniApp:
             (self.scope, str(user["id"]))).fetchall()]
         wallet_txs = [{
             "amount": int(t["amount"] or 0), "kind": t["kind"],
-            "kind_label": dns_sales.wallet_tx_label(t["kind"]),
-            "created_text": dns_sales.fmt_jalali_ts(t["created_at"]),
+            "kind_label": dns_sales.wallet_tx_label(t["kind"], lang),
+            "created_text": dns_sales.fmt_jalali_ts(
+                t["created_at"], lang),
         } for t in conn.execute(
             "SELECT * FROM sales_wallet_tx WHERE scope=? AND "
             "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
@@ -852,14 +1044,17 @@ class MiniApp:
         tickets = [{
             "text": (t["text"] or "")[:300], "status": t["status"],
             "status_text": dns_sales.ticket_status_text(
-                t["status"], "fa"),
+                t["status"], lang),
             "reply": ((t["reply_text"] or "")[:3000]
                       if "reply_text" in t.keys() else ""),
-            "department": (t["department"] if
-                           "department" in t.keys() else "") or "",
-            "created_text": dns_sales.fmt_jalali_ts(t["created_at"]),
+            "department": dns_sales.department_label(
+                (t["department"] if "department" in t.keys()
+                 else "") or "", lang),
+            "created_text": dns_sales.fmt_jalali_ts(
+                t["created_at"], lang),
             "answered_text": dns_sales.fmt_jalali_ts(
-                t["answered_at"]) if t["answered_at"] else "",
+                t["answered_at"], lang)
+            if t["answered_at"] else "",
         } for t in conn.execute(
             "SELECT * FROM sales_tickets WHERE scope=? AND "
             "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
@@ -875,12 +1070,13 @@ class MiniApp:
             (self.scope, str(user["id"]))).fetchone()["s"]
         bot_username = (settings.get("bot_username") or "").lstrip("@")
         methods = [{"id": m, "label": label} for m, label in
-                   dns_sales.payment_methods(settings, "dns")]
+                   dns_sales.payment_methods(settings, "dns", lang)]
         charge_methods = [{"id": m, "label": label} for m, label in
-                          dns_sales.payment_methods(settings, "wallet")]
+                          dns_sales.payment_methods(
+                              settings, "wallet", lang)]
         panel_methods = [{"id": m, "label": label} for m, label in
                          dns_sales.payment_methods(
-                             settings, "panel_wallet")] \
+                             settings, "panel_wallet", lang)] \
             if self.scope == MAIN else []
         prior_paid = conn.execute(
             "SELECT 1 FROM sales_orders WHERE owner=? AND "
@@ -894,14 +1090,16 @@ class MiniApp:
             "SELECT * FROM sales_bot_users WHERE scope=? AND "
             "telegram_user_id=?", (self.scope, str(user["id"]))).fetchone()
         data = {
+            "lang": lang,
             "brand": settings.get("brand") or
             ("RMD PANEL" if self.scope == MAIN
-             else "فروشگاه اشتراک"),
+             else ("Subscription shop" if lang == "en"
+                   else "فروشگاه اشتراک")),
             "features": {name: dns_sales.feature_on(settings, name)
                          for name in ("rules", "trial", "referral",
                                       "wallet", "tickets", "miniapp",
                                       "support")},
-            "education": self.bot.education_items(settings),
+            "education": self.bot.education_items(settings, lang),
             "ticket_departments": list(
                 cfg.get("ticket_departments") or ["فروش"]),
             "cashback": {
@@ -920,9 +1118,9 @@ class MiniApp:
             "rules_accepted": (not dns_sales.feature_on(
                 settings, "rules")) or self.bot.rules_ok(
                 conn, settings, user["id"], user["username"]),
-            "rules": dns_sales.rules_text(settings, "fa"),
-            "faq": dns_sales.faq_text(settings, "fa"),
-            "welcome": dns_sales.welcome_text(settings, "fa"),
+            "rules": dns_sales.rules_text(settings, lang),
+            "faq": dns_sales.faq_text(settings, lang),
+            "welcome": dns_sales.welcome_text(settings, lang),
             "support": settings.get("support") or "",
             "offers": offers, "subs": subs, "orders": orders,
             "wallet": {
@@ -968,7 +1166,7 @@ class MiniApp:
                 if key in ("start", "buy", "wallet", "trust")},
             "start_banner": dns_sales.section_banner(
                 settings, "start"),
-            "texts": {key: dns_sales.custom_text(settings, key)
+            "texts": {key: dns_sales.custom_text(settings, key, lang)
                       for key in dns_sales.TEXT_CATALOG},
             "profile_layout": cfg.get("profile_layout") or {},
             "menu_layout": cfg.get("menu_layout") or {},
@@ -1006,6 +1204,7 @@ class MiniApp:
 
     def _pay(self, conn, settings, user, kind, amount, method,
              create, discount_code="", discount_off=0):
+        lang = getattr(self, "lang", "fa")
         """Create + settle one order.
 
         create(method, wallet_amount) -> order row; wallet_amount
@@ -1023,13 +1222,13 @@ class MiniApp:
                     base != "card" and
                     not base.startswith("gateway:")):
                 raise MiniAppError(
-                    dns_sales.method_disabled_text("fa"))
+                    dns_sales.method_disabled_text(lang))
             if not dns_sales.payment_method_enabled(
                     settings, base, kind) or not \
                     dns_sales.payment_method_enabled(
                         settings, "wallet", kind):
                 raise MiniAppError(
-                    dns_sales.method_disabled_text("fa"))
+                    dns_sales.method_disabled_text(lang))
             balance = dns_sales.wallet_balance(
                 conn, self.scope, user["id"])
             if not 0 < balance < amount:
@@ -1038,7 +1237,7 @@ class MiniApp:
                     "پول بیشتر از صفر و کمتر از مبلغ سفارش باشد.")
         elif not dns_sales.payment_method_enabled(
                 settings, method, kind):
-            raise MiniAppError(dns_sales.method_disabled_text("fa"))
+            raise MiniAppError(dns_sales.method_disabled_text(lang))
 
         def make(m, wallet_amount=0):
             # Order creation reserves the discount use and any
@@ -1061,7 +1260,7 @@ class MiniApp:
             order = make("wallet", amount)
             try:
                 order, delivery = dns_sales.approve_order(
-                    self.app, conn, order["id"], "wallet", lang="fa")
+                    self.app, conn, order["id"], "wallet", lang=lang)
             except dns_sales.ProvisionError as exc:
                 conn.rollback()
                 raise MiniAppError(
@@ -1100,7 +1299,7 @@ class MiniApp:
                                       user["id"]) >= amount > 0)]
                     raise MiniAppError(
                         dns_sales.card_after_first_text(
-                            "fa", has_other=bool(others)))
+                            lang, has_other=bool(others)))
             order = make(method, None if split else 0)
             self._idem_checkpoint(conn, {
                 "status": "pending",
@@ -1131,7 +1330,7 @@ class MiniApp:
                          "message": "✅ رسید تأیید و تحویل "
                                     "انجام شد؛ جزئیات در ربات "
                                     "ارسال شد."}, **shares)
-            split_line = dns_sales.order_split_text(order)
+            split_line = dns_sales.order_split_text(order, lang)
             return dict(
                 {"status": "pending",
                  "order_code": dns_sales.order_code(order["id"]),
@@ -1180,7 +1379,7 @@ class MiniApp:
                 "UPDATE sales_orders SET gateway_ref=?,updated_at=? "
                 "WHERE id=?", (ref, self.app.now(), order["id"]))
             conn.commit()
-            split_line = dns_sales.order_split_text(order)
+            split_line = dns_sales.order_split_text(order, lang)
             return {"status": "pending",
                     "order_code": dns_sales.order_code(order["id"]),
                     "payment_url": url, "note": _plain(note),
@@ -1229,6 +1428,8 @@ class MiniApp:
     def action(self, conn, req, user, name, body):
         settings = self.settings(conn)
         self.settings_cache = settings
+        self.lang = dns_sales.buyer_lang(
+            conn, self.scope, user["id"])
         body = body if isinstance(body, dict) else {}
         if self.bot.is_blocked(conn, user["id"],
                                user["username"]):
@@ -1382,7 +1583,7 @@ class MiniApp:
                 raise MiniAppError(str(exc))
             result = {"message": "🎁 کد هدیه اعمال شد؛ %s به کیف پول "
                                "شما اضافه شد." %
-                    dns_sales.fmt_price(amount)}
+                    dns_sales.fmt_price(amount, getattr(self, "lang", "fa"))}
             self._idem_checkpoint(conn, result)
             conn.commit()
             return result
@@ -1402,7 +1603,7 @@ class MiniApp:
                 raise MiniAppError(str(exc))
             result = {"message": "✅ انتقال انجام شد؛ %s از کیف پول "
                                "شما کم شد." %
-                    dns_sales.fmt_price(amount)}
+                    dns_sales.fmt_price(amount, getattr(self, "lang", "fa"))}
             self._idem_checkpoint(conn, result)
             conn.commit()
             return result
@@ -1430,7 +1631,8 @@ class MiniApp:
                 "user_id,created_at) VALUES(?,?,?,?)",
                 (self.scope, str(uid), sub["id"], self.app.now()))
             delivery = dns_sales.dns_delivery_text(
-                self.app, conn, sub, self.scope, "fa")
+                self.app, conn, sub, self.scope,
+                getattr(self, "lang", "fa"))
             result = {"message": "✅ تست رایگان فعال شد.",
                       "delivery": _plain(delivery)}
             self._idem_checkpoint(conn, result)
@@ -1501,6 +1703,71 @@ class MiniApp:
             except Exception:
                 pass
             return result
+        if name == "orders/continue-payment":
+            # The payment link is never stored (it is a one-time
+            # credential), so a lost response used to strand a
+            # pending gateway order with no way to pay it. Mint a
+            # FRESH link for the same order instead: same amount,
+            # same split wallet share (already deducted), new
+            # gateway_ref. The old link is superseded.
+            order = dns_sales.get_order(conn, body.get("order_id", ""))
+            if order is None or order["owner"] != self.scope or \
+                    str(order["telegram_user_id"]) != str(uid):
+                raise MiniAppError("سفارش پیدا نشد.", 404)
+            base = dns_sales.split_base_method(
+                order["payment_method"])
+            if order["status"] not in ("pending",
+                                       "awaiting_payment") or \
+                    not base.startswith("gateway:"):
+                raise MiniAppError(
+                    "این سفارش قابل ادامه پرداخت نیست.")
+            gateway_id = base.split(":", 1)[1]
+            kind = order["kind"] if order["kind"] in (
+                "dns", "wallet", "panel_wallet") else "dns"
+            if not dns_sales.payment_method_enabled(
+                    settings, base, kind):
+                raise MiniAppError(
+                    dns_sales.method_disabled_text(lang))
+            external = dns_sales.order_external_amount(order)
+            if external <= 0:
+                raise MiniAppError(
+                    "مبلغ پرداخت آنلاین این سفارش صفر است.")
+            import gateways as gw
+            callback = dns_sales.gateway_callback_url(
+                self.app, conn, self.scope, gateway_id, order["id"])
+            config = (settings.get("gateways") or {}).get(
+                gateway_id) or {}
+            try:
+                result = gw.create_payment(
+                    gateway_id, config, external, order["id"],
+                    callback, http=self.app.gateway_http())
+                url, ref = result[0], result[1]
+                note = result[2] if len(result) > 2 else ""
+            except Exception:
+                # Order stays pending and payable later; nothing
+                # is rejected or re-charged on a link failure.
+                raise MiniAppError(
+                    "ساخت لینک پرداخت ناموفق بود؛ سفارش شما "
+                    "سر جایش است، کمی بعد دوباره «ادامه پرداخت» "
+                    "را بزنید.")
+            # Only replace the ref if the order is still pending
+            # (a callback may have approved it meanwhile).
+            cur = conn.execute(
+                "UPDATE sales_orders SET gateway_ref=?,"
+                "updated_at=? WHERE id=? AND status IN "
+                "('pending','awaiting_payment')",
+                (ref, self.app.now(), order["id"]))
+            if cur.rowcount != 1:
+                conn.rollback()
+                raise MiniAppError(
+                    "وضعیت سفارش عوض شده است؛ صفحه را تازه کنید.")
+            conn.commit()
+            return {"status": "pending",
+                    "order_code": dns_sales.order_code(order["id"]),
+                    "payment_url": url, "note": _plain(note),
+                    "external_amount": external,
+                    "message": "لینک پرداخت تازه ساخته شد؛ لینک "
+                               "قبلی دیگر معتبر نیست."}
         if name == "orders/resend":
             order = dns_sales.get_order(conn, body.get("order_id", ""))
             receipt = str(body.get("receipt_text") or "").strip()
@@ -1686,7 +1953,8 @@ class MiniApp:
                 except dns_sales.ProvisionError as exc:
                     raise MiniAppError(str(exc))
                 delivery = dns_sales.reseller_delivery_text(
-                    self.app, conn, reseller, username, password, "fa")
+                    self.app, conn, reseller, username, password,
+                    getattr(self, "lang", "fa"))
                 result = {"message": "👑 پنل شما ساخته شد؛ %s تومان "
                                      "از کیف پول ربات به کیف پول "
                                      "پنل منتقل شد." % format(
@@ -1725,7 +1993,8 @@ class MiniApp:
                     ("main-panel", str(uid), reseller["id"],
                      self.app.now()))
                 delivery = dns_sales.reseller_delivery_text(
-                    self.app, conn, reseller, username, password, "fa")
+                    self.app, conn, reseller, username, password,
+                    getattr(self, "lang", "fa"))
                 result = {"message": "🎁 تست رایگان پنل فعال شد.",
                           "delivery": _plain(delivery)}
                 self._idem_checkpoint(conn, result)
@@ -1792,6 +2061,7 @@ def _plain(text):
 def handle_miniapp(app, req, conn, scope, action=None):
     """WSGI entry: page (GET) + JSON API (POST/GET)."""
     mini = MiniApp(app, scope, transport=app.telegram_transport())
+    _lang_box = {"lang": "fa"}
     if action is None:
         if req.method != "GET":
             return master.json_respond(req, 405,
@@ -1811,6 +2081,8 @@ def handle_miniapp(app, req, conn, scope, action=None):
             return master.json_respond(req, 200, {
                 "server_online": mini._server_online(conn)})
         user = mini.session_user(conn, req)
+        _lang_box["lang"] = dns_sales.buyer_lang(
+            conn, scope, user["id"])
         if action == "bootstrap":
             if req.method != "GET":
                 raise MiniAppError("درخواست نامعتبر است.", 405)
@@ -1820,14 +2092,35 @@ def handle_miniapp(app, req, conn, scope, action=None):
                                                   dict):
             raise MiniAppError("درخواست نامعتبر است.")
         result = mini.action(conn, req, user, action, req.json_body)
+        if isinstance(result, dict) and result.get("message"):
+            result = dict(result)
+            result["message"] = localize_buyer_text(
+                result["message"], _lang_box["lang"])
         return master.json_respond(req, 200, result)
     except MiniAppError as exc:
         conn.rollback()
-        return master.json_respond(req, exc.status,
-                                   {"error": str(exc)})
+        lang = _lang_box["lang"]
+        if lang != "en" and action == "auth" and isinstance(
+                req.json_body, dict):
+            # Sign-in failed before a session existed: pick the
+            # error language from Telegram's language_code in the
+            # (unverified) payload — it only chooses wording.
+            try:
+                pairs = dict(parse_qsl(
+                    str(req.json_body.get("init_data") or "")))
+                tg_user = json.loads(pairs.get("user") or "{}")
+                if str(tg_user.get("language_code") or "").lower(
+                ).startswith("en"):
+                    lang = "en"
+            except Exception:
+                pass
+        return master.json_respond(req, exc.status, {
+            "error": localize_buyer_text(str(exc), lang)})
     except dns_sales.ProvisionError as exc:
         conn.rollback()
-        return master.json_respond(req, 400, {"error": str(exc)})
+        return master.json_respond(req, 400, {
+            "error": localize_buyer_text(
+                str(exc), _lang_box["lang"])})
 
 
 def page_html(scope):
@@ -1851,7 +2144,7 @@ background-image:radial-gradient(600px 300px at 85% -80px,rgba(0,229,255,.16),tr
 radial-gradient(500px 260px at 0% 110%,rgba(0,255,170,.08),transparent 60%);
 min-height:100vh;padding:14px 14px 92px}
 .wrap{max-width:560px;margin:0 auto}
-header{display:flex;align-items:center;gap:10px;padding:6px 2px 14px;min-width:0}header>div{min-width:0}h1{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+header{display:flex;align-items:center;gap:10px;padding:6px 2px 14px;min-width:0}header>div{min-width:0}h1{overflow-wrap:anywhere;word-break:break-word}
 .logo{width:42px;height:42px;border-radius:13px;background:#0a1118;border:1px solid rgba(0,229,255,.45);
 display:grid;place-items:center;font-size:21px;box-shadow:0 0 18px rgba(0,229,255,.25)}
 h1{font-size:18px;margin:0}.sub{color:#8fb3bd;font-size:12px;margin-top:2px}
@@ -1907,10 +2200,10 @@ pre{white-space:pre-wrap;font-family:inherit;font-size:13px;line-height:2;margin
 a{color:var(--accent,#00e5ff)}a.btn-link{display:block;text-align:center;text-decoration:none;font-family:inherit;cursor:pointer;border-radius:13px;padding:12px 16px;font-size:14px;font-weight:700;background:linear-gradient(135deg,#00c2ff,#00e5a0);color:#02141a}a.btn-link.ghost{background:#0d1821;color:#cfeef5;border:1px solid #213845}.banner{width:100%;max-height:220px;object-fit:cover;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:contain;border-radius:13px}
 </style></head><body>
 <div class="wrap">
-<header><div class="logo" id="logo">__LOGO__</div><div><h1 id="brand">DNS گیمینگ</h1>
-<div class="sub">مینی‌اپ فروش اشتراک</div></div>
+<header><div class="logo" id="logo">__LOGO__</div><div><h1 id="brand" title="DNS گیمینگ">DNS گیمینگ</h1>
+<div class="sub" id="brandSub">مینی‌اپ فروش اشتراک</div></div>
 <div class="pill" id="srvPill" style="display:none"><span class="dot" id="srvDot"></span><span id="srvText"></span></div></header>
-<main id="view" tabindex="-1"><div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div></main>
+<main id="view" tabindex="-1"><div class="card"><div class="empty" id="loadingText">در حال ورود امن از تلگرام…</div></div></main>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="sheet" id="sheet"><div class="box" id="sheetBox" role="dialog" aria-modal="true" aria-label="پنجره"></div></div>
@@ -1927,10 +2220,307 @@ let session=store.get("rmd_mini_session_"+SCOPE);
 let csrf=store.get("rmd_mini_csrf_"+SCOPE);
 let data=null,tab="home",busy=false,subView="hub";
 let lastServerOnline=null;
-function setServerOnline(v){lastServerOnline=!!v;$("srvPill").style.display="";$("srvDot").className="dot"+(v?" on":"");$("srvText").textContent=v?"سرورها: آنلاین":"سرورها: آفلاین";}
+/* Buyer language: seeded from Telegram, then the server state
+   (data.lang, the stored buyer/bot language) wins — an English
+   buyer gets the full English page including the rules, exactly
+   like the server mini app. */
+let LANG=(tg&&tg.initDataUnsafe&&tg.initDataUnsafe.user&&
+ /^en/i.test(tg.initDataUnsafe.user.language_code||""))?"en":"fa";
+const STR={
+fa:{title:"مینی‌اپ DNS گیمینگ",brand:"DNS گیمینگ",sub:"مینی‌اپ فروش اشتراک",
+loading:"در حال ورود امن از تلگرام…",dialog:"پنجره",serversOn:"سرورها: آنلاین",
+serversOff:"سرورها: آفلاین",toman:"تومان",percent:"٪",gaming:"گیمینگ",
+error:"خطا رخ داد.",connSlow:"اتصال طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید.",
+connFail:"اتصال به سرور برقرار نشد؛ دوباره تلاش کنید.",
+reopen:"نشست شما منقضی شده است و ورود قبلی دیگر قابل استفاده نیست.<br>مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید تا ورود تازه ساخته شود.",
+closeMiniapp:"بستن مینی‌اپ",closeReopen:"مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید.",
+retry:"تلاش دوباره",openInBot:"این مینی‌اپ را از داخل ربات تلگرام باز کنید.",
+sessionExpired:"نشست منقضی شده است؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید.",
+navHome:"🏠 خانه",navHomeFull:"خانه",navBuy:"🛒 خرید",navBuyFull:"خرید",
+navSubs:"🎮 اشتراک",navSubsFull:"اشتراک من",navWallet:"👛 کیف پول",
+navWalletFull:"کیف پول",navMore:"📚 آموزش",navMoreFull:"آموزش",
+navPanel:"👑 پنل",navPanelFull:"پنل نمایندگی",
+copyNone:"متنی برای کپی نیست.",copied:"کپی شد ✅",
+copyManual:"کپی خودکار نشد؛ متن را نگه دارید و دستی کپی کنید.",
+deliveryKeep:"این اطلاعات را همین حالا کپی و نگه دارید؛ رمز پنل بعداً نشان داده نمی‌شود.",
+copyDelivery:"📋 کپی اطلاعات تحویل",close:"بستن",done:"انجام شد.",
+trustTitle:"کانال اعتماد خرید",trustView:"مشاهده کانال اعتماد",
+rulesTitle:"📜 قوانین خرید",rulesAccept:"قوانین را قبول دارم",
+rulesRefreshFail:"قوانین قبول شد، اما تازه‌سازی صفحه نشد؛ مینی‌اپ را دوباره باز کنید.",
+month:"ماه",day:"روز",duration:"مدت: ",volume:"حجم: ",devices:"دستگاه: ",
+renewPlan:"🔁 تمدید با این پلن",buy:"🛒 خرید",
+walletBalance:"موجودی کیف پول",topup:"شارژ",yourSub:"🎮 اشتراک شما",
+active:"✅ فعال",inactive:"⛔ غیرفعال/منقضی",expiry:"انقضا: ",
+viewSub:"مشاهده اشتراک",freeTrial:"🎁 تست رایگان",
+trialText:"{days} روز تست DNS گیمینگ، بدون پرداخت.",activateTrial:"فعال‌کردن تست",
+gamingPlans:"پلن‌های گیمینگ",noPlan:"فعلاً پلنی برای فروش فعال نیست.",
+buyIntro:"خرید اشتراک DNS گیمینگ",subsPanels:"🎮 اشتراک‌ها و پنل‌های من",
+whichView:"کدام را می‌خواهید ببینید؟",myPanels:"👑 پنل‌های من",
+mySubs:"🎮 اشتراک‌های من",
+noSubs:"هنوز اشتراکی ندارید.<br>قدم بعدی: یک پلن گیمینگ بخرید.",
+buySub:"خرید اشتراک",activeShort:"فعال",inactiveShort:"غیرفعال/منقضی",
+daysLeft:" روز مانده",usage:"مصرف: ",of:" از ",registeredIps:"IP ثبت‌شده",
+delete:"حذف",subLink:"لینک اشتراک",copyLink:"📋 کپی لینک",open:"بازکردن",
+ipPassword:"رمز ثبت IP",registerIp:"ثبت IP من",replaceOldest:"جایگزینی قدیمی‌ترین",
+renew:"🔁 تمدید",autoRenewOff:"🔕 خاموش‌کردن تمدید خودکار",
+autoRenewOn:"🔔 تمدید خودکار از کیف پول",resetIp:"🧹 بازنشانی IP",
+renewSubTitle:"تمدید اشتراک",noRenewPlan:"فعلاً پلنی برای تمدید فعال نیست.",
+backToSub:"بازگشت به اشتراک من",idLabel:"شناسه: ",refCode:"کد معرف: ",
+username:"یوزرنیم: ",dnsSubs:"اشتراک DNS: ",ordersCount:"سفارش: ",
+invited:"زیرمجموعه: ",walletBalanceColon:"موجودی کیف پول: ",
+recentTx:"تراکنش‌های اخیر: ",profile:"👤 پروفایل",
+cashback:"کش‌بک کارت‌به‌کارت: ",topupWallet:"➕ شارژ کیف پول",
+customAmount:"مبلغ دلخواه (تومان)",minimum:"حداقل ",giftCode:"🎁 کد هدیه",
+giftCodeShort:"کد هدیه",apply:"اعمال",transfer:"🔁 انتقال موجودی",
+transferHint:"فقط به خریدار همین ربات؛ گیرنده باید قبلاً ربات را استارت کرده باشد.",
+recipientId:"شناسه تلگرام گیرنده",transferAmount:"مبلغ انتقال (تومان)",
+amountToman:"مبلغ (تومان)",checkTransfer:"بررسی و تأیید انتقال",
+referral:"👥 زیرمجموعه‌گیری",
+referralText:"با لینک شما خرید کنند، {percent} مبلغ خرید به کیف پول شما اضافه می‌شود.<br>دعوت‌شده‌ها: {invited} · درآمد: {earned}",
+copyInvite:"📋 کپی لینک دعوت",myOrders:"🧾 سفارش‌های من",
+fromWallet:"👛 از کیف پول: ",externalPay:"پرداخت بیرونی: ",
+continuePay:"ادامه پرداخت",resendReceipt:"ارسال رسید جدید",
+noOrders:"سفارشی ندارید.",lastTx:"آخرین تراکنش‌ها",
+detailsPrices:"جزئیات و قیمت‌ها",
+panelDetails:"🎮 گیمینگ · دی‌ان‌اس کاربری {dns}<br>🌐 ترافیک نامحدود · 👤 کاربر نامحدود · 📱 دستگاه هر کاربر ۱ تا ۵<br>⏱ هزینهٔ ثابت پنل: {fixed} در ساعت<br>💵 هر کاربر فعال: {user} در ساعت ({monthly} در ماه)<br>🔋 فقط به اندازهٔ دقیقه‌های فعال از موجودی پنل کم می‌شود؛ پیش‌پرداخت ندارد.",
+panelReady:"👑 پنل شما آماده است",panelLoginInfo:"اطلاعات ورود پنل نمایندگی شما",
+panelName:"نام پنل: ",loginAddress:"آدرس ورود: ",usernameColon:"نام کاربری: ",
+passwordColon:"رمز عبور: ",panelBalance:"موجودی کیف پول پنل: ",
+statusColon:"وضعیت: ",stopped:"⛔ متوقف",minCharge:"حداقل شارژ: ",
+chargeAmount:"مبلغ شارژ (تومان)",chargePanelWallet:"➕ شارژ کیف پول پنل",
+enterPanel:"ورود به پنل",copyPanelInfo:"📋 کپی آدرس و نام کاربری (بدون رمز)",
+nextSteps:"<b>قدم بعدی:</b><br>۱. وارد پنل شوید و رمز را عوض کنید.<br>۲. کیف پول پنل را شارژ نگه دارید تا کاربران فعال بمانند.<br>۳. ربات فروش و پلن‌ها را از داخل پنل تنظیم کنید.",
+passwordNote:"رمز عبور فقط هنگام تحویل یا بازنشانی نشان داده می‌شود؛ آن را برای کسی نفرستید.",
+panelCap:"سقف فروش پنل تکمیل شده است.",noPanel:"هنوز پنلی ندارید.",
+createPanelTitle:"ساخت پنل",
+createPanelText:"حداقل {amount} موجودی کیف پول ربات لازم است؛ همان مبلغ به کیف پول پنل شما منتقل می‌شود.",
+createPanel:"ساخت پنل",panelTrial:"🎁 تست رایگان پنل ({days} روز)",
+education:"📚 آموزش راه‌اندازی DNS",support:"🎫 پشتیبانی",supportColon:"پشتیبانی: ",
+department:"دپارتمان",ticketText:"متن تیکت",
+ticketPlaceholder:"پیام شما برای پشتیبانی…",sendTicket:"ارسال تیکت",
+answered:"پاسخ داده شد",closed:"بسته شد",openStatus:"باز",
+supportReply:"💬 پاسخ پشتیبانی: ",faq:"❓ سؤالات متداول",rules:"📜 قوانین",
+deptSales:"فروش",deptTech:"فنی DNS",deptFinance:"مالی",deptSupport:"پشتیبانی",
+splitLabel:"کیف پول + {method} ({wallet} از کیف پول، {rest} {kind})",
+cardShort:"کارت",cardToCard:"کارت‌به‌کارت",online:"آنلاین",
+cardAfterFirstDead:"شماره کارت بعد از اولین پرداخت موفق نمایش داده می‌شود؛ فعلاً روش پرداخت دیگری فعال نیست؛ با پشتیبانی در تماس باشید تا راه پرداخت اول را بگوید.",
+cardAfterFirst:"شماره کارت بعد از اولین پرداخت موفق نمایش داده می‌شود؛ برای پرداخت اول از روش‌های دیگر استفاده کنید.",
+walletShortNoPay:"موجودی کیف پول برای این مبلغ کافی نیست و روش پرداخت دیگری فعال نیست؛ با پشتیبانی در تماس باشید.",
+noPayMethod:"هیچ روش پرداختی فعال نیست؛ خرید فعلاً ممکن نیست. با پشتیبانی در تماس باشید.",
+payable:"مبلغ قابل پرداخت: ",discountApplied:"<br>🏷 تخفیف اعمال‌شده: ",
+walletBalanceBr:"<br>موجودی کیف پول: ",
+quoteStale:"کد تخفیف تغییر کرد؛ مبلغ قبلی باطل شد. برای ادامه «اعمال تخفیف» را دوباره بزنید.",
+payMethod:"روش پرداخت",payImpossible:"پرداخت ممکن نیست",
+reapplyDiscount:"اول تخفیف را دوباره اعمال کنید",pay:"پرداخت",cancel:"انصراف",
+discountAppliedToast:"🏷 تخفیف اعمال شد: ",noDiscount:"تخفیفی روی این مبلغ نیست.",
+splitCardText:"{wallet} از کیف پول شما کم می‌شود؛ فقط سهم کارت‌به‌کارت ({rest}) را به کارت زیر واریز کنید و ",
+cardText:"مبلغ {amount} را کارت‌به‌کارت به کارت زیر واریز کنید و ",
+receiptPhotoOnly:"فقط عکس رسید را انتخاب کنید؛ متن قبول نمی‌شود.",
+receiptTextOnly:"رسید را متنی وارد کنید.",
+afterApproval:" بعد از تأیید مدیر، تحویل خودکار انجام می‌شود.",
+holder:"به نام: ",copyCard:"📋 کپی شماره کارت",receiptPhoto:"📷 عکس رسید",
+receiptPhotoAccepted:"فقط عکس رسید قبول می‌شود.",
+receiptLabel:"رسید واریزی",receiptPlaceholder:"رسید واریزی (متن/شماره پیگیری)…",
+receiptTooBig:"عکس رسید حداکثر ۶۰۰ کیلوبایت باشد.",
+receiptChosen:"عکس انتخاب شد: ",discountChanged:"کد تخفیف تغییر کرده است؛ اول «اعمال تخفیف» را دوباره بزنید.",
+chooseReceiptPhoto:"عکس رسید را انتخاب کنید.",
+enterReceipt:"رسید واریزی را وارد کنید (متن/شماره پیگیری).",
+working:"در حال انجام…",
+refreshFail:"عملیات انجام شد، اما تازه‌سازی اطلاعات نشد؛ مینی‌اپ را دوباره باز کنید تا وضعیت تازه را ببینید.",
+renewColon:"تمدید: ",buyColon:"خرید: ",discountOptional:"کد تخفیف (اختیاری)",
+discountCode:"کد تخفیف",applyDiscount:"اعمال تخفیف",
+minTopup:"حداقل مبلغ شارژ {amount} است.",maxTopup:"حداکثر مبلغ شارژ {amount} است.",
+chargeWalletTitle:"شارژ کیف پول",minPanelCharge:"حداقل مبلغ شارژ کیف پول پنل {amount} است.",
+chargePanelTitle:"شارژ کیف پول پنل",
+copyPanelText:"نام پنل: {name}\\nآدرس ورود: {url}\\nنام کاربری: {name}\\nرمز عبور در این کپی نیست؛ هنگام تحویل یا بازنشانی رمز نشان داده می‌شود.",
+confirmCreatePanel:"تأیید ساخت پنل",
+confirmCreateText:"مبلغ <b class=\\\"price\\\">{amount}</b> از کیف پول ربات به کیف پول پنل شما منتقل می‌شود و پنل ساخته می‌شود. ادامه می‌دهید؟",
+confirmCreateBtn:"✅ تأیید و ساخت پنل",enterGift:"کد هدیه را وارد کنید.",
+enterTicket:"متن تیکت را بنویسید.",
+enterTransfer:"شناسه گیرنده و مبلغ را وارد کنید.",
+confirmTransferTitle:"تأیید انتقال موجودی",
+confirmTransferText:"مبلغ <b class=\\\"price\\\">{amount}</b> به شناسه <span dir=\\\"ltr\\\">{target}</span> منتقل شود؟ این کار برگشت‌پذیر نیست.",
+confirmTransferBtn:"✅ تأیید انتقال",
+enterIpPassword:"اول رمز ثبت IP را وارد کنید.",
+deleteIpTitle:"حذف IP ثبت‌شده",
+deleteIpText:"IP <span dir=\\\"ltr\\\">{ip}</span> حذف شود؟ دستگاه آن IP دیگر وصل نمی‌شود.",
+yesDelete:"✅ بله، حذف کن",replaceIpTitle:"جایگزینی IP",
+replaceIpText:"سقف IP پر است. قدیمی‌ترین IP{oldest} حذف و IP فعلی شما ثبت شود؟",
+yesReplace:"✅ بله، جایگزین کن",resetIpTitle:"بازنشانی IP",
+resetIpText:"همهٔ IPهای ثبت‌شدهٔ این اشتراک{ips} پاک شود؟",
+yesClear:"✅ بله، پاک کن",autoRenewTitle:"تمدید خودکار",
+autoRenewText:"نزدیک انقضا، حداکثر مبلغ <b class=\\\"price\\\">{amount}</b> از کیف پول شما کم و اشتراک با همان پلن تمدید می‌شود. اگر قیمت پلن بیشتر شود، تمدید خودکار انجام نمی‌شود و به شما اطلاع داده می‌شود.",
+autoRenewUnknown:"مبلغ تمدید خودکار این اشتراک مشخص نیست و فعلاً نمی‌شود روشنش کرد.",
+confirmAutoRenew:"✅ تأیید تمدید خودکار",send:"ارسال",
+resendSplit:"👛 از کیف پول: {wallet} (دوباره از موجودی شما کم می‌شود) · سهم کارت‌به‌کارت: {rest}",
+loadError:"خطای بارگذاری مینی‌اپ؛ دوباره تلاش کنید.",
+loadSlow:"ورود طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید."},
+en:{title:"Gaming DNS Mini App",brand:"Gaming DNS",sub:"Subscription shop mini app",
+loading:"Signing in securely from Telegram…",dialog:"Dialog",
+serversOn:"Servers: Online",serversOff:"Servers: Offline",toman:"Toman",
+percent:"%",gaming:"Gaming",error:"An error occurred.",
+connSlow:"Connection took too long; check your internet and try again.",
+connFail:"Could not connect to the server; try again.",
+reopen:"Your session expired and the previous sign-in can no longer be used.<br>Close the mini app and reopen it from the bot to create a fresh sign-in.",
+closeMiniapp:"Close mini app",
+closeReopen:"Close the mini app and reopen it from the bot.",
+retry:"Try again",openInBot:"Open this mini app from inside the Telegram bot.",
+sessionExpired:"Session expired; close the mini app and reopen it from the bot.",
+navHome:"🏠 Home",navHomeFull:"Home",navBuy:"🛒 Buy",navBuyFull:"Buy",
+navSubs:"🎮 Sub",navSubsFull:"My subscription",navWallet:"👛 Wallet",
+navWalletFull:"Wallet",navMore:"📚 Guide",navMoreFull:"Guides",
+navPanel:"👑 Panel",navPanelFull:"Reseller panel",
+copyNone:"There is no text to copy.",copied:"Copied ✅",
+copyManual:"Automatic copy failed; long-press the text and copy it manually.",
+deliveryKeep:"Copy and keep this information now; the panel password is not shown again later.",
+copyDelivery:"📋 Copy delivery details",close:"Close",done:"Done.",
+trustTitle:"Trust channel",trustView:"View trust channel",
+rulesTitle:"📜 Purchase rules",rulesAccept:"I accept the rules",
+rulesRefreshFail:"Rules accepted, but the page could not refresh; reopen the mini app.",
+month:"months",day:"days",duration:"Duration: ",volume:"Traffic: ",
+devices:"Devices: ",renewPlan:"🔁 Renew with this plan",buy:"🛒 Buy",
+walletBalance:"Wallet balance",topup:"Top up",yourSub:"🎮 Your subscription",
+active:"✅ Active",inactive:"⛔ Inactive/expired",expiry:"Expires: ",
+viewSub:"View subscription",freeTrial:"🎁 Free trial",
+trialText:"{days} days of gaming DNS trial, no payment.",
+activateTrial:"Activate trial",gamingPlans:"Gaming plans",
+noPlan:"No plan is available for sale right now.",
+buyIntro:"Buy a gaming DNS subscription",
+subsPanels:"🎮 My subscriptions and panels",
+whichView:"Which one do you want to see?",myPanels:"👑 My panels",
+mySubs:"🎮 My subscriptions",
+noSubs:"You have no subscription yet.<br>Next step: buy a gaming plan.",
+buySub:"Buy subscription",activeShort:"Active",
+inactiveShort:"Inactive/expired",daysLeft:" days left",usage:"Used: ",
+of:" of ",registeredIps:"Registered IPs",delete:"Delete",
+subLink:"Subscription link",copyLink:"📋 Copy link",open:"Open",
+ipPassword:"IP registration password",registerIp:"Register my IP",
+replaceOldest:"Replace oldest",renew:"🔁 Renew",
+autoRenewOff:"🔕 Turn off auto-renew",
+autoRenewOn:"🔔 Auto-renew from wallet",resetIp:"🧹 Reset IPs",
+renewSubTitle:"Renew subscription",
+noRenewPlan:"No plan is available for renewal right now.",
+backToSub:"Back to my subscription",idLabel:"ID: ",refCode:"Referral code: ",
+username:"Username: ",dnsSubs:"DNS subscriptions: ",ordersCount:"Orders: ",
+invited:"Invited: ",walletBalanceColon:"Wallet balance: ",
+recentTx:"Recent transactions: ",profile:"👤 Profile",
+cashback:"Card-to-card cashback: ",topupWallet:"➕ Top up wallet",
+customAmount:"Custom amount (Toman)",minimum:"Minimum ",
+giftCode:"🎁 Gift code",giftCodeShort:"Gift code",apply:"Apply",
+transfer:"🔁 Transfer balance",
+transferHint:"Only to a buyer of this bot; the recipient must have started the bot first.",
+recipientId:"Recipient Telegram ID",transferAmount:"Transfer amount (Toman)",
+amountToman:"Amount (Toman)",checkTransfer:"Review and confirm transfer",
+referral:"👥 Referrals",
+referralText:"When they buy with your link, {percent} of the purchase is added to your wallet.<br>Invited: {invited} · Earned: {earned}",
+copyInvite:"📋 Copy invite link",myOrders:"🧾 My orders",
+fromWallet:"👛 From wallet: ",externalPay:"External payment: ",
+continuePay:"Continue payment",resendReceipt:"Send a new receipt",
+noOrders:"You have no orders.",lastTx:"Latest transactions",
+detailsPrices:"Details and prices",
+panelDetails:"🎮 Gaming · User DNS {dns}<br>🌐 Unlimited traffic · 👤 Unlimited users · 📱 1 to 5 devices per user<br>⏱ Fixed panel cost: {fixed} per hour<br>💵 Per active user: {user} per hour ({monthly} per month)<br>🔋 Only active minutes are deducted from the panel balance; no prepayment.",
+panelReady:"👑 Your panel is ready",
+panelLoginInfo:"Your reseller panel sign-in details",
+panelName:"Panel name: ",loginAddress:"Sign-in address: ",
+usernameColon:"Username: ",passwordColon:"Password: ",
+panelBalance:"Panel wallet balance: ",statusColon:"Status: ",
+stopped:"⛔ Stopped",minCharge:"Minimum charge: ",
+chargeAmount:"Charge amount (Toman)",
+chargePanelWallet:"➕ Top up panel wallet",enterPanel:"Open panel",
+copyPanelInfo:"📋 Copy address and username (no password)",
+nextSteps:"<b>Next steps:</b><br>1. Sign in to the panel and change the password.<br>2. Keep the panel wallet topped up so users stay active.<br>3. Set up the sales bot and plans inside the panel.",
+passwordNote:"The password is only shown at delivery or reset; do not send it to anyone.",
+panelCap:"Panel sales cap reached.",noPanel:"You do not have a panel yet.",
+createPanelTitle:"Create panel",
+createPanelText:"At least {amount} bot-wallet balance is required; the same amount moves to your panel wallet.",
+createPanel:"Create panel",panelTrial:"🎁 Free panel trial ({days} days)",
+education:"📚 DNS setup guides",support:"🎫 Support",supportColon:"Support: ",
+department:"Department",ticketText:"Ticket text",
+ticketPlaceholder:"Your message for support…",sendTicket:"Send ticket",
+answered:"Answered",closed:"Closed",openStatus:"Open",
+supportReply:"💬 Support reply: ",faq:"❓ Frequently asked questions",
+rules:"📜 Rules",deptSales:"Sales",deptTech:"Technical DNS",
+deptFinance:"Finance",deptSupport:"Support",
+splitLabel:"Wallet + {method} ({wallet} from wallet, {rest} {kind})",
+cardShort:"card",cardToCard:"card-to-card",online:"online",
+cardAfterFirstDead:"The card number is shown after your first successful payment; no other payment method is active right now — contact support for the first payment route.",
+cardAfterFirst:"The card number is shown after your first successful payment; use another method for the first payment.",
+walletShortNoPay:"Wallet balance is not enough for this amount and no other payment method is active; contact support.",
+noPayMethod:"No payment method is active; purchase is not possible right now. Contact support.",
+payable:"Amount payable: ",discountApplied:"<br>🏷 Discount applied: ",
+walletBalanceBr:"<br>Wallet balance: ",
+quoteStale:"The discount code changed; the previous amount is void. Press apply discount again to continue.",
+payMethod:"Payment method",payImpossible:"Payment is not possible",
+reapplyDiscount:"Apply the discount again first",pay:"Pay",cancel:"Cancel",
+discountAppliedToast:"🏷 Discount applied: ",
+noDiscount:"There is no discount on this amount.",
+splitCardText:"{wallet} will be deducted from your wallet; card-to-card only the card share ({rest}) to the card below and ",
+cardText:"Card-to-card {amount} to the card below and ",
+receiptPhotoOnly:"choose only the receipt photo; text is not accepted.",
+receiptTextOnly:"enter the receipt as text.",
+afterApproval:" After admin approval, delivery is automatic.",
+holder:"Account holder: ",copyCard:"📋 Copy card number",
+receiptPhoto:"📷 Receipt photo",
+receiptPhotoAccepted:"Only a receipt photo is accepted.",
+receiptLabel:"Payment receipt",
+receiptPlaceholder:"Payment receipt (text/tracking number)…",
+receiptTooBig:"Receipt photo must be at most 600 KB.",
+receiptChosen:"Photo chosen: ",
+discountChanged:"The discount code changed; press apply discount again first.",
+chooseReceiptPhoto:"Choose the receipt photo.",
+enterReceipt:"Enter the payment receipt (text/tracking number).",
+working:"Working…",
+refreshFail:"The operation completed, but refreshing failed; reopen the mini app to see the fresh status.",
+renewColon:"Renew: ",buyColon:"Buy: ",
+discountOptional:"Discount code (optional)",discountCode:"Discount code",
+applyDiscount:"Apply discount",
+minTopup:"Minimum top-up amount is {amount}.",
+maxTopup:"Maximum top-up amount is {amount}.",
+chargeWalletTitle:"Top up wallet",
+minPanelCharge:"Minimum panel wallet charge is {amount}.",
+chargePanelTitle:"Top up panel wallet",
+copyPanelText:"Panel name: {name}\\nSign-in address: {url}\\nUsername: {name}\\nThe password is not in this copy; it is shown at delivery or password reset.",
+confirmCreatePanel:"Confirm panel creation",
+confirmCreateText:"<b class=\\\"price\\\">{amount}</b> will move from the bot wallet to your panel wallet and the panel will be created. Continue?",
+confirmCreateBtn:"✅ Confirm and create panel",
+enterGift:"Enter the gift code.",enterTicket:"Write your ticket message.",
+enterTransfer:"Enter the recipient ID and amount.",
+confirmTransferTitle:"Confirm balance transfer",
+confirmTransferText:"Transfer <b class=\\\"price\\\">{amount}</b> to ID <span dir=\\\"ltr\\\">{target}</span>? This cannot be undone.",
+confirmTransferBtn:"✅ Confirm transfer",
+enterIpPassword:"Enter the IP registration password first.",
+deleteIpTitle:"Delete registered IP",
+deleteIpText:"Delete IP <span dir=\\\"ltr\\\">{ip}</span>? The device on that IP will no longer connect.",
+yesDelete:"✅ Yes, delete it",replaceIpTitle:"Replace IP",
+replaceIpText:"The IP limit is full. Delete the oldest IP{oldest} and register your current IP?",
+yesReplace:"✅ Yes, replace it",resetIpTitle:"Reset IPs",
+resetIpText:"Clear all registered IPs of this subscription{ips}?",
+yesClear:"✅ Yes, clear them",autoRenewTitle:"Auto-renew",
+autoRenewText:"Near expiry, at most <b class=\\\"price\\\">{amount}</b> will be deducted from your wallet and the subscription renewed with the same plan. If the plan price rises, auto-renew will not run and you will be notified.",
+autoRenewUnknown:"The auto-renew amount for this subscription is unknown and it cannot be enabled right now.",
+confirmAutoRenew:"✅ Confirm auto-renew",send:"Send",
+resendSplit:"👛 From wallet: {wallet} (deducted from your balance again) · Card-to-card share: {rest}",
+loadError:"Mini app failed to load; try again.",
+loadSlow:"Sign-in took too long; check your internet and try again."}};
+function t(k,vars){let v=(STR[LANG]&&STR[LANG][k])||STR.fa[k]||k;
+ if(vars)Object.keys(vars).forEach(x=>{v=String(v).split("{"+x+"}").join(vars[x]);});
+ return v;}
+function money(n){return fa(n)+" "+t("toman");}
+function applyLang(){
+ document.documentElement.lang=LANG;
+ document.documentElement.dir=LANG==="en"?"ltr":"rtl";
+ document.title=t("title");
+ const sub=$("brandSub");if(sub)sub.textContent=t("sub");
+ const lt=$("loadingText");if(lt)lt.textContent=t("loading");
+ const box=$("sheetBox");
+ if(box&&!$("sheet").classList.contains("open"))
+  box.setAttribute("aria-label",t("dialog"));
+ if(lastServerOnline!==null)setServerOnline(lastServerOnline);}
+
+function setServerOnline(v){lastServerOnline=!!v;$("srvPill").style.display="";$("srvDot").className="dot"+(v?" on":"");$("srvText").textContent=v?t("serversOn"):t("serversOff");}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fa=n=>Number(n||0).toLocaleString("fa-IR");
+const fa=n=>Number(n||0).toLocaleString(LANG==="en"?"en-US":"fa-IR");
 /* Focus identity across re-renders: innerHTML replacement
    destroys the focused element and focus falls to <body>.
    Capture a stable identity (id / data-nav / data-m / onclick)
@@ -1984,22 +2574,43 @@ async function fetchJson(url,opt){
  try{
   const r=await fetch(url,Object.assign({cache:"no-store"},opt,ctl?{signal:ctl.signal}:{}));
   const j=await r.json().catch(()=>({}));
-  if(!r.ok){const e=new Error(j.error||"خطا رخ داد.");e.status=r.status;throw e;}
+  if(!r.ok){const e=new Error(j.error||t("error"));e.status=r.status;throw e;}
   return j;
  }catch(e){
-  if(e&&e.name==="AbortError")throw new Error("اتصال طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید.");
-  if(e instanceof TypeError)throw new Error("اتصال به سرور برقرار نشد؛ دوباره تلاش کنید.");
+  if(e&&e.name==="AbortError")throw new Error(t("connSlow"));
+  if(e instanceof TypeError)throw new Error(t("connFail"));
   throw e;
  }finally{if(timer)clearTimeout(timer);}}
+function initFingerprint(){
+ const init=tg?tg.initData:"";let h=0;
+ for(let i=0;i<init.length;i++)h=(Math.imul(h,31)+
+  init.charCodeAt(i))|0;
+ return init?String(h)+"_"+init.length:"";}
+function initAlreadyUsed(){
+ const fp=initFingerprint();
+ return !!fp&&store.get("rmd_mini_init_used_"+SCOPE)===fp;}
+let reopenNeeded=false;
+function showReopen(){
+ reopenNeeded=true;
+ $("view").innerHTML='<div class="card"><div class="empty">⚠️ '+
+  t("reopen")+'<br><br>'+
+  '<button onclick="closeMiniapp()">'+t("closeMiniapp")+'</button>'+
+  '</div></div>';}
+window.closeMiniapp=()=>{if(tg&&tg.close)tg.close();
+ else toast(t("closeReopen"),1);};
 async function api(path,body,retried){
  const opt={method:body===undefined?"GET":"POST",
   headers:{"Authorization":"Bearer "+session,"X-CSRF-Token":csrf}};
  if(body!==undefined){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body);}
  try{return await fetchJson("/miniapp/api/"+path,opt);}
  catch(e){
-  // Session expired mid-use: silently re-auth with the signed
-  // initData and retry once instead of failing the action.
+  // Session expired mid-use. initData is single-use on the
+  // server: re-exchanging the SAME payload always fails, so
+  // only retry when this initData was never exchanged; when it
+  // was, say so honestly and offer close/reopen instead of a
+  // dead silent retry loop.
   if(!retried&&e.status===401&&tg&&tg.initData){
+   if(initAlreadyUsed()){showReopen();throw e;}
    session="";csrf="";
    store.del("rmd_mini_session_"+SCOPE);
    store.del("rmd_mini_csrf_"+SCOPE);
@@ -2007,12 +2618,15 @@ async function api(path,body,retried){
    return api(path,body,true);}
   throw e;}}
 function showError(msg){
+ if(reopenNeeded){showReopen();return;}
  $("view").innerHTML='<div class="card"><div class="empty">⚠️ '+esc(msg)+
- '<br><br><button onclick="retryAuth()">تلاش دوباره</button></div></div>';}
-window.retryAuth=()=>{session="";csrf="";
+ '<br><br><button onclick="retryAuth()">'+t("retry")+'</button></div></div>';}
+window.retryAuth=()=>{
+ if(initAlreadyUsed()){showReopen();return;}
+ session="";csrf="";
  store.del("rmd_mini_session_"+SCOPE);store.del("rmd_mini_csrf_"+SCOPE);
- $("view").innerHTML='<div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div>';
- auth().catch(e=>showError(e.message));};
+ $("view").innerHTML='<div class="card"><div class="empty">'+t("loading")+'</div></div>';
+ applyLang();auth().catch(e=>showError(e.message));};
 async function loadStatus(){
  try{const j=await fetchJson("/miniapp/api/status?scope="+
    encodeURIComponent(SCOPE),{method:"GET"});
@@ -2030,14 +2644,17 @@ async function auth(){
  await load();}
 async function exchangeAuth(){
  const init=tg?tg.initData:"";
- if(!init)throw new Error("این مینی‌اپ را از داخل ربات تلگرام باز کنید.");
+ if(!init)throw new Error(t("openInBot"));
+ if(initAlreadyUsed()){showReopen();
+  throw new Error(t("sessionExpired"));}
  const j=await fetchJson("/miniapp/api/auth",{method:"POST",
   headers:{"Content-Type":"application/json"},
   body:JSON.stringify({scope:SCOPE,init_data:init})});
  session=j.session;csrf=j.csrf;
  store.set("rmd_mini_session_"+SCOPE,session);
- store.set("rmd_mini_csrf_"+SCOPE,csrf);}
-async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE));render();}
+ store.set("rmd_mini_csrf_"+SCOPE,csrf);
+ store.set("rmd_mini_init_used_"+SCOPE,initFingerprint());}
+async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE));if(data&&data.lang)LANG=data.lang==="en"?"en":"fa";applyLang();render();}
 function nav(){
  /* No navigation before the rules are accepted: tabs that
     render the rules screen again are dead controls, and a
@@ -2050,13 +2667,14 @@ function nav(){
  $("mainNav").style.display="";
  /* Short visible labels so six items fit a narrow phone
     without truncation; the full name stays in aria-label. */
- const items=[["home","🏠 خانه","خانه"],["buy","🛒 خرید","خرید"],
-  ["subs","🎮 اشتراک","اشتراک من"]];
+ const items=[["home",t("navHome"),t("navHomeFull")],
+  ["buy",t("navBuy"),t("navBuyFull")],
+  ["subs",t("navSubs"),t("navSubsFull")]];
  if(!data||!data.features||data.features.wallet)
-  items.push(["wallet","👛 کیف پول","کیف پول"]);
- items.push(["more","📚 آموزش","آموزش"]);
+  items.push(["wallet",t("navWallet"),t("navWalletFull")]);
+ items.push(["more",t("navMore"),t("navMoreFull")]);
  if(data&&data.panel&&(data.panel.sellable||data.panel.panel))
-  items.splice(3,0,["panel","👑 پنل","پنل نمایندگی"]);
+  items.splice(3,0,["panel",t("navPanel"),t("navPanelFull")]);
  $("nav").innerHTML=items.map(i=>'<button class="'+
   (tab===i[0]?"active":"")+'" data-nav="'+i[0]+
   '" aria-label="'+esc(i[2])+'" title="'+esc(i[2])+'"'+
@@ -2078,25 +2696,25 @@ window.go=t=>{if(!data||!data.rules_accepted)return;
 window.subGo=v=>{if(!data||!data.rules_accepted)return;
  saveDraft();subView=v;render();
  window.scrollTo(0,0);};
-async function copyText(t){
- t=String(t==null?"":t);
- if(!t){toast("متنی برای کپی نیست.",1);return;}
+async function copyText(text){
+ text=String(text==null?"":text);
+ if(!text){toast(t("copyNone"),1);return;}
  try{if(navigator.clipboard&&window.isSecureContext!==false){
-   await navigator.clipboard.writeText(t);
-   toast("کپی شد ✅");return;}}catch(e){}
+   await navigator.clipboard.writeText(text);
+   toast(t("copied"));return;}}catch(e){}
  // Fallback for Telegram webviews without clipboard API.
  const savedFocus=captureFocus();
  try{const ta=document.createElement("textarea");
-  ta.value=t;ta.setAttribute("readonly","");
+  ta.value=text;ta.setAttribute("readonly","");
   ta.style.position="fixed";ta.style.opacity="0";
   document.body.appendChild(ta);ta.select();
-  ta.setSelectionRange(0,t.length);
+  ta.setSelectionRange(0,text.length);
   const ok=document.execCommand("copy");
   document.body.removeChild(ta);
   restoreFocus(savedFocus);
-  if(ok){toast("کپی شد ✅");return;}}catch(e){
+  if(ok){toast(t("copied"));return;}}catch(e){
   restoreFocus(savedFocus);}
- toast("کپی خودکار نشد؛ متن را نگه دارید و دستی کپی کنید.",1);}
+ toast(t("copyManual"),1);}
 window.copyText=copyText;
 window.copySub=(id,field)=>{const s=(data.subs||[]).find(
  x=>x.id===id);if(s)copyText(s[field]||"");};
@@ -2112,27 +2730,27 @@ function showDelivery(message,delivery){
  openSheet('<h2 style="margin:0 0 8px">'+esc(message)+'</h2>'+
   '<div class="mono" style="white-space:pre-wrap">'+
   esc(window.deliveryText)+'</div>'+
-  '<p class="muted">این اطلاعات را همین حالا کپی و نگه دارید؛ '+
-  'رمز پنل بعداً نشان داده نمی‌شود.</p>'+
+  '<p class="muted">'+t("deliveryKeep")+'</p>'+
   '<button class="block" onclick="copyText(window.deliveryText)">'+
-  '📋 کپی اطلاعات تحویل</button><br>'+
-  '<button class="ghost block" onclick="closeSheet()">بستن</button>');}
+  t("copyDelivery")+'</button><br>'+
+  '<button class="ghost block" onclick="closeSheet()">'+t("close")+'</button>');}
 function showResult(r){
- if(r&&r.delivery)showDelivery(r.message||"انجام شد.",r.delivery);
- else toast((r&&r.message)||"انجام شد.");}
+ if(r&&r.delivery)showDelivery(r.message||t("done"),r.delivery);
+ else toast((r&&r.message)||t("done"));}
 function banner(sec){const b=(data.section_banners||{})[sec]||
  (sec==="start"?data.start_banner:"");
  return b?'<img class="banner" alt="" src="'+esc(b)+'">':"";}
-function trustCard(){const t=data.trust_channel||{};
- return t.link?'<div class="card"><h2>✅ '+esc(t.title||
- "کانال اعتماد خرید")+'</h2><p class="muted">'+
+function trustCard(){
+ const tc=data.trust_channel||{};
+ return tc.link?'<div class="card"><h2>✅ '+esc(tc.title||
+ t("trustTitle"))+'</h2><p class="muted">'+
  esc((data.texts||{}).trust_intro||"")+
- '</p><a class="btn-link ghost" href="'+esc(t.link)+'" target="_blank" rel="noopener">'+
- 'مشاهده کانال اعتماد</a></div>':"";}
+ '</p><a class="btn-link ghost" href="'+esc(tc.link)+'" target="_blank" rel="noopener">'+
+ t("trustView")+'</a></div>':"";}
 function render(){
  if(!data)return;
  const savedFocus=captureFocus();
- $("brand").textContent=data.brand;
+ $("brand").textContent=data.brand;$("brand").title=data.brand||"";
  const ap=data.appearance||{};
  if(ap.accent_color)document.documentElement.style.setProperty(
   "--accent",ap.accent_color);
@@ -2141,8 +2759,8 @@ function render(){
  setServerOnline(data.server_online);
  nav();
  if(!data.rules_accepted){$("view").innerHTML=
-  '<div class="card"><h2>📜 قوانین خرید</h2><pre>'+esc(data.rules)+
-  '</pre><br><button class="block" id="acceptRulesBtn" onclick="acceptRules()">قوانین را قبول دارم</button></div>';
+  '<div class="card"><h2>'+t("rulesTitle")+'</h2><pre>'+esc(data.rules)+
+  '</pre><br><button class="block" id="acceptRulesBtn" onclick="acceptRules()">'+t("rulesAccept")+'</button></div>';
   restoreFocus(savedFocus);return;}
  ({home:vHome,buy:vBuy,subs:vSubs,wallet:vWallet,panel:vPanel,more:vMore}[tab]||vHome)();
  restoreDraft();restoreFocus(savedFocus);}
@@ -2158,192 +2776,192 @@ window.acceptRules=async()=>{try{await api("rules/accept?scope="+encodeURICompon
  if(el)el.focus({preventScroll:true});}
 catch(e){/* Acceptance already succeeded server-side; a failed
    refresh must not read as a failed acceptance. */
- toast("قوانین قبول شد، اما تازه‌سازی صفحه نشد؛ مینی‌اپ را دوباره باز کنید.",1);}};
+ toast(t("rulesRefreshFail"),1);}};
 function offerCard(o,renew){
  return '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(o.title)+
- '</h2><span class="spacer"></span><span class="price">'+fa(o.price)+' تومان</span></div>'+
- '<p class="muted"><span class="chip">'+esc(o.category||"گیمینگ")+'</span> مدت: '+esc(o.duration_text||((o.months?fa(o.months)+" ماه":"")+(o.months&&o.days?" + ":"")+(o.days?fa(o.days)+" روز":"")))+
- ' · حجم: '+esc(o.cap_text)+' · دستگاه: '+fa(o.max_clients)+'</p>'+
+ '</h2><span class="spacer"></span><span class="price">'+money(o.price)+'</span></div>'+
+ '<p class="muted"><span class="chip">'+esc(o.category||t("gaming"))+'</span> '+t("duration")+esc(o.duration_text||((o.months?fa(o.months)+" "+t("month"):"")+(o.months&&o.days?" + ":"")+(o.days?fa(o.days)+" "+t("day"):"")))+
+ ' · '+t("volume")+esc(o.cap_text)+' · '+t("devices")+fa(o.max_clients)+'</p>'+
  '<button class="block" onclick="checkout(\\''+o.id+"','"+(renew||"")+'\\')">'+
- (renew?"🔁 تمدید با این پلن":"🛒 خرید")+"</button></div>";}
+ (renew?t("renewPlan"):t("buy"))+"</button></div>";}
 function groupedOffers(renew){
- const cats=[];data.offers.forEach(o=>{const c=o.category||"گیمینگ";if(!cats.includes(c))cats.push(c);});
+ const cats=[];data.offers.forEach(o=>{const c=o.category||t("gaming");if(!cats.includes(c))cats.push(c);});
  return cats.map(c=>'<h2 style="font-size:14px;margin:14px 2px 8px">— '+esc(c)+'</h2>'+
-  data.offers.filter(o=>(o.category||"گیمینگ")===c).map(o=>offerCard(o,renew)).join("")).join("");}
+  data.offers.filter(o=>(o.category||t("gaming"))===c).map(o=>offerCard(o,renew)).join("")).join("");}
 function vHome(){
  let h=banner('start');
- if(data.wallet&&data.wallet.enabled)h+='<div class="card"><div class="row"><div><div class="muted">موجودی کیف پول</div>'+
- '<div class="big">'+fa(data.wallet.balance)+' تومان</div></div><span class="spacer"></span>'+
- '<button class="ghost" onclick="go(\\'wallet\\')">شارژ</button></div></div>';
+ if(data.wallet&&data.wallet.enabled)h+='<div class="card"><div class="row"><div><div class="muted">'+t("walletBalance")+'</div>'+
+ '<div class="big">'+money(data.wallet.balance)+'</div></div><span class="spacer"></span>'+
+ '<button class="ghost" onclick="go(\\'wallet\\')">'+t("topup")+'</button></div></div>';
  if(data.subs.length){const s=data.subs[0];
-  h+='<div class="card"><h2>🎮 اشتراک شما</h2><p class="muted">'+esc(s.username)+
-  ' · '+(s.status==="active"?"✅ فعال":"⛔ غیرفعال/منقضی")+' · انقضا: '+esc(s.expires_text)+
-  '</p><button class="block ghost" onclick="go(\\'subs\\')">مشاهده اشتراک</button></div>';}
- if(data.trial_days)h+='<div class="card"><h2>🎁 تست رایگان</h2><p class="muted">'+
-  fa(data.trial_days)+' روز تست DNS گیمینگ، بدون پرداخت.</p>'+
-  '<button class="block" onclick="claimTrial()">فعال‌کردن تست</button></div>';
- h+='<h2 style="font-size:15px;margin:16px 2px 10px">پلن‌های گیمینگ</h2>';
+  h+='<div class="card"><h2>'+t("yourSub")+'</h2><p class="muted">'+esc(s.username)+
+  ' · '+(s.status==="active"?t("active"):t("inactive"))+' · '+t("expiry")+esc(s.expires_text)+
+  '</p><button class="block ghost" onclick="go(\\'subs\\')">'+t("viewSub")+'</button></div>';}
+ if(data.trial_days)h+='<div class="card"><h2>'+t("freeTrial")+'</h2><p class="muted">'+
+  t("trialText",{days:fa(data.trial_days)})+'</p>'+
+  '<button class="block" onclick="claimTrial()">'+t("activateTrial")+'</button></div>';
+ h+='<h2 style="font-size:15px;margin:16px 2px 10px">'+t("gamingPlans")+'</h2>';
  h+=data.offers.length?groupedOffers(""):
-  '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>';
+  '<div class="card"><div class="empty">'+t("noPlan")+'</div></div>';
  h+=trustCard();$("view").innerHTML=h;}
 function vBuy(){
- $("view").innerHTML=banner('buy')+'<h2 style="font-size:15px;margin:4px 2px 10px">'+esc((data.texts||{}).buy_intro||'خرید اشتراک DNS گیمینگ')+'</h2>'+
+ $("view").innerHTML=banner('buy')+'<h2 style="font-size:15px;margin:4px 2px 10px">'+esc((data.texts||{}).buy_intro||t("buyIntro"))+'</h2>'+
  (data.offers.length?groupedOffers(""):
- '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>');}
+ '<div class="card"><div class="empty">'+t("noPlan")+'</div></div>');}
 function vSubs(){
  if(subView==="hub"){const showPanels=data.panel&&
    (data.panel.sellable||data.panel.panel);
   $("view").innerHTML=
-  '<div class="card"><h2>🎮 اشتراک‌ها و پنل‌های من</h2>'+
-  '<p class="muted">کدام را می‌خواهید ببینید؟</p>'+
-  (showPanels?'<button class="block" onclick="subGo(\\'panels\\')">👑 پنل‌های من</button><br>':"")+
-  '<button class="block ghost" onclick="subGo(\\'subs\\')">🎮 اشتراک‌های من</button></div>';return;}
+  '<div class="card"><h2>'+t("subsPanels")+'</h2>'+
+  '<p class="muted">'+t("whichView")+'</p>'+
+  (showPanels?'<button class="block" onclick="subGo(\\'panels\\')">'+t("myPanels")+'</button><br>':"")+
+  '<button class="block ghost" onclick="subGo(\\'subs\\')">'+t("mySubs")+'</button></div>';return;}
  if(subView==="panels"){vPanel();return;}
  if(!data.subs.length){$("view").innerHTML=
-  '<div class="card"><h2>🎮 اشتراک‌های من</h2><div class="empty">هنوز اشتراکی ندارید.<br>قدم بعدی: یک پلن گیمینگ بخرید.<br><br>'+
-  '<button onclick="go(\\'buy\\')">خرید اشتراک</button></div></div>';return;}
+  '<div class="card"><h2>'+t("mySubs")+'</h2><div class="empty">'+t("noSubs")+'<br><br>'+
+  '<button onclick="go(\\'buy\\')">'+t("buySub")+'</button></div></div>';return;}
  $("view").innerHTML=data.subs.map(s=>
  '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(s.username)+'</h2>'+
  '<span class="spacer"></span><span class="chip'+(s.status==="active"?"":" off")+'">'+
- (s.status==="active"?"فعال":"غیرفعال/منقضی")+'</span></div>'+
- '<p class="muted">انقضا: '+esc(s.expires_text)+(s.days_left!=null?" · "+fa(s.days_left)+" روز مانده":"")+
- '<br>مصرف: '+esc(s.usage_text)+' از '+esc(s.cap_text)+' · دستگاه: '+fa(s.max_clients)+
- '<br>IP ثبت‌شده ('+fa(s.registered_ips.length)+' از '+fa(s.max_clients)+'):</p>'+
+ (s.status==="active"?t("activeShort"):t("inactiveShort"))+'</span></div>'+
+ '<p class="muted">'+t("expiry")+esc(s.expires_text)+(s.days_left!=null?" · "+fa(s.days_left)+t("daysLeft"):"")+
+ '<br>'+t("usage")+esc(s.usage_text)+t("of")+esc(s.cap_text)+' · '+t("devices")+fa(s.max_clients)+
+ '<br>'+t("registeredIps")+' ('+fa(s.registered_ips.length)+t("of")+fa(s.max_clients)+'):</p>'+
  (s.registered_ips.length?s.registered_ips.map(ip=>
   '<div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(ip)+'</span>'+
-  '<button class="danger" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">حذف</button></div>').join("")
+  '<button class="danger" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">'+t("delete")+'</button></div>').join("")
   :'<p class="muted">—</p>')+
- '<span class="muted">لینک اشتراک</span><div class="mono">'+esc(s.subscription_url)+'</div>'+
- '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">📋 کپی لینک</button>'+
- '<a class="btn-link ghost" href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener">بازکردن</a></div>'+
- '<label for="pw-'+s.id+'">رمز ثبت IP</label>'+
+ '<span class="muted">'+t("subLink")+'</span><div class="mono">'+esc(s.subscription_url)+'</div>'+
+ '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">'+t("copyLink")+'</button>'+
+ '<a class="btn-link ghost" href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener">'+t("open")+'</a></div>'+
+ '<label for="pw-'+s.id+'">'+t("ipPassword")+'</label>'+
  '<div class="row"><input id="pw-'+s.id+'" type="password" '+
  'autocomplete="off" value="'+esc(s.reg_password||"")+'" '+
- 'placeholder="رمز ثبت IP" style="flex:1;min-width:140px">'+
- '<button onclick="registerIp(\\''+s.id+'\\')">ثبت IP من</button>'+
+ 'placeholder="'+t("ipPassword")+'" style="flex:1;min-width:140px">'+
+ '<button onclick="registerIp(\\''+s.id+'\\')">'+t("registerIp")+'</button>'+
  (s.registered_ips.length>=s.max_clients?
-  '<button class="ghost" onclick="confirmReplaceIp(\\''+s.id+'\\')">جایگزینی قدیمی‌ترین</button>':"")+
+  '<button class="ghost" onclick="confirmReplaceIp(\\''+s.id+'\\')">'+t("replaceOldest")+'</button>':"")+
  '</div>'+
- '<div class="row" style="margin-top:8px"><button class="ghost" onclick="renewSub(\\''+s.id+'\\')">🔁 تمدید</button>'+
+ '<div class="row" style="margin-top:8px"><button class="ghost" onclick="renewSub(\\''+s.id+'\\')">'+t("renew")+'</button>'+
  '<button class="ghost" onclick="autoRenew(\\''+s.id+"',"+(!s.auto_renew)+')">'+
- (s.auto_renew?"🔕 خاموش‌کردن تمدید خودکار":"🔔 تمدید خودکار از کیف پول")+'</button>'+
- '<button class="danger" onclick="confirmResetIp(\\''+s.id+'\\')">🧹 بازنشانی IP</button></div></div>'
+ (s.auto_renew?t("autoRenewOff"):t("autoRenewOn"))+'</button>'+
+ '<button class="danger" onclick="confirmResetIp(\\''+s.id+'\\')">'+t("resetIp")+'</button></div></div>'
  ).join("");}
 window.renewSub=id=>{$("view").innerHTML=
- '<h2 style="font-size:15px;margin:4px 2px 10px">تمدید اشتراک</h2>'+
+ '<h2 style="font-size:15px;margin:4px 2px 10px">'+t("renewSubTitle")+'</h2>'+
  (data.offers.length?groupedOffers(id):
-  '<div class="card"><div class="empty">فعلاً پلنی برای تمدید فعال نیست.<br><br>'+
-  '<button class="ghost" onclick="go(\\'subs\\')">بازگشت به اشتراک من</button></div></div>');
+  '<div class="card"><div class="empty">'+t("noRenewPlan")+'<br><br>'+
+  '<button class="ghost" onclick="go(\\'subs\\')">'+t("backToSub")+'</button></div></div>');
  window.scrollTo(0,0);};
 function vWallet(){
  const w=data.wallet;
  const pr=data.profile||{};
- const vals={id:'شناسه: <span dir="ltr">'+esc(pr.telegram_user_id||"")+'</span>',
- referral_code:'کد معرف: '+esc(pr.referral_code||""),
- username:'یوزرنیم: '+(pr.username?'@'+esc(pr.username):'—'),
- subs:'اشتراک DNS: '+fa(pr.subs),orders:'سفارش: '+fa(pr.orders),
- invited:'زیرمجموعه: '+fa(pr.invited),
- balance:'موجودی کیف پول: '+fa(pr.balance)+' تومان',
- transactions:'تراکنش‌های اخیر: '+fa((w.txs||[]).length)};
+ const vals={id:t("idLabel")+'<span dir="ltr">'+esc(pr.telegram_user_id||"")+'</span>',
+ referral_code:t("refCode")+esc(pr.referral_code||""),
+ username:t("username")+(pr.username?'@'+esc(pr.username):'—'),
+ subs:t("dnsSubs")+fa(pr.subs),orders:t("ordersCount")+fa(pr.orders),
+ invited:t("invited")+fa(pr.invited),
+ balance:t("walletBalanceColon")+money(pr.balance),
+ transactions:t("recentTx")+fa((w.txs||[]).length)};
  const lay=data.profile_layout||{};const hidden=lay.hidden||[];
  const fields=(lay.order||Object.keys(vals)).filter(k=>!hidden.includes(k)&&vals[k]);
- let h=banner('wallet')+'<div class="card"><h2>'+esc((data.texts||{}).wallet_intro||'👤 پروفایل')+
+ let h=banner('wallet')+'<div class="card"><h2>'+esc((data.texts||{}).wallet_intro||t("profile"))+
  '</h2><p class="muted">'+fields.map(k=>vals[k]).join('<br>')+'</p></div>';
- h+='<div class="card"><div class="muted">موجودی کیف پول</div><div class="big">'+
- fa(w.balance)+' تومان</div>'+
+ h+='<div class="card"><div class="muted">'+t("walletBalance")+'</div><div class="big">'+
+ money(w.balance)+'</div>'+
  ((data.cashback&&data.cashback.card_percent)?
- '<p class="muted">کش‌بک کارت‌به‌کارت: '+fa(data.cashback.card_percent)+'٪</p>':"")+'</div>';
- if(w.enabled){h+='<div class="card"><h2>➕ شارژ کیف پول</h2><div class="grid">'+
+ '<p class="muted">'+t("cashback")+fa(data.cashback.card_percent)+t("percent")+'</p>':"")+'</div>';
+ if(w.enabled){h+='<div class="card"><h2>'+t("topupWallet")+'</h2><div class="grid">'+
   w.charge_amounts.map(a=>'<button class="ghost" onclick="chargeWallet('+a+')">'+
-  fa(a)+' تومان</button>').join("")+'</div>'+
-  '<label for="chargeAmt">مبلغ دلخواه (تومان)</label><div class="row" style="margin-top:10px"><input id="chargeAmt" inputmode="numeric" '+
-  'placeholder="مبلغ دلخواه (تومان)" style="flex:1;min-width:150px">'+
-  '<button onclick="chargeWallet(0)">شارژ</button></div>'+
-  '<p class="muted">حداقل '+fa(w.min_charge)+' تومان</p></div>';
-  h+='<div class="card"><h2>🎁 کد هدیه</h2><div class="row">'+
-  '<label for="giftCode">کد هدیه</label><input id="giftCode" placeholder="کد هدیه" style="flex:1;min-width:150px">'+
-  '<button onclick="redeemGift()">اعمال</button></div></div>';}
- if(w.enabled)h+='<div class="card"><h2>🔁 انتقال موجودی</h2>'+
-  '<p class="muted">فقط به خریدار همین ربات؛ گیرنده باید قبلاً ربات را استارت کرده باشد.</p>'+
-  '<label for="transferTarget">شناسه تلگرام گیرنده</label><input id="transferTarget" inputmode="numeric" placeholder="شناسه تلگرام گیرنده">'+
-  '<label for="transferAmt">مبلغ انتقال (تومان)</label><input id="transferAmt" inputmode="numeric" placeholder="مبلغ (تومان)">'+
-  '<button class="block ghost" onclick="transferWallet()">بررسی و تأیید انتقال</button></div>';
+  money(a)+'</button>').join("")+'</div>'+
+  '<label for="chargeAmt">'+t("customAmount")+'</label><div class="row" style="margin-top:10px"><input id="chargeAmt" inputmode="numeric" '+
+  'placeholder="'+t("customAmount")+'" style="flex:1;min-width:150px">'+
+  '<button onclick="chargeWallet(0)">'+t("topup")+'</button></div>'+
+  '<p class="muted">'+t("minimum")+money(w.min_charge)+'</p></div>';
+  h+='<div class="card"><h2>'+t("giftCode")+'</h2><div class="row">'+
+  '<label for="giftCode">'+t("giftCodeShort")+'</label><input id="giftCode" placeholder="'+t("giftCodeShort")+'" style="flex:1;min-width:150px">'+
+  '<button onclick="redeemGift()">'+t("apply")+'</button></div></div>';}
+ if(w.enabled)h+='<div class="card"><h2>'+t("transfer")+'</h2>'+
+  '<p class="muted">'+t("transferHint")+'</p>'+
+  '<label for="transferTarget">'+t("recipientId")+'</label><input id="transferTarget" inputmode="numeric" placeholder="'+t("recipientId")+'">'+
+  '<label for="transferAmt">'+t("transferAmount")+'</label><input id="transferAmt" inputmode="numeric" placeholder="'+t("amountToman")+'">'+
+  '<button class="block ghost" onclick="transferWallet()">'+t("checkTransfer")+'</button></div>';
  const r=data.referral;const f=data.features||{};
- if(f.referral!==false)h+='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
- fa(r.percent)+'٪ مبلغ خرید به کیف پول شما اضافه می‌شود.<br>دعوت‌شده‌ها: '+fa(r.invited)+
- ' · درآمد: '+fa(r.earned)+' تومان</p>'+
- (r.link?'<div class="mono">'+esc(r.link)+'</div><button class="ghost" onclick="copyReferral()">📋 کپی لینک دعوت</button>':"")+"</div>";
- h+='<div class="card"><h2>🧾 سفارش‌های من</h2>'+
+ if(f.referral!==false)h+='<div class="card"><h2>'+t("referral")+'</h2><p class="muted">'+
+ t("referralText",{percent:fa(r.percent)+t("percent"),invited:fa(r.invited),earned:money(r.earned)})+'</p>'+
+ (r.link?'<div class="mono">'+esc(r.link)+'</div><button class="ghost" onclick="copyReferral()">'+t("copyInvite")+'</button>':"")+"</div>";
+ h+='<div class="card"><h2>'+t("myOrders")+'</h2>'+
  (data.orders.length?data.orders.map(o=>'<p class="muted"><b>'+esc(o.code)+'</b> · '+
-  esc(o.title)+' · '+fa(o.price)+' تومان · '+esc(o.status_text)+
-  (o.wallet_amount&&o.external_amount?'<br>👛 از کیف پول: '+fa(o.wallet_amount)+
-   ' تومان · پرداخت بیرونی: '+fa(o.external_amount)+' تومان':"")+
+  esc(o.title)+' · '+money(o.price)+' · '+esc(o.status_text)+
+  (o.wallet_amount&&o.external_amount?'<br>'+t("fromWallet")+money(o.wallet_amount)+
+   ' · '+t("externalPay")+money(o.external_amount):"")+
   (o.reject_reason?"<br>❌ "+esc(o.reject_reason):"")+
+  (o.can_continue_payment?'<br><button class="ghost" onclick="continuePayment(\\''+o.id+
+   '\\')">'+t("continuePay")+'</button>':"")+
   (o.status==="rejected"&&(o.payment_method==="card"||o.payment_method==="split:card")?'<br><button class="ghost" onclick="resendReceipt(\\''+o.id+
-   '\\')">ارسال رسید جدید</button>':"")+"</p>").join(""):
-  '<div class="empty">سفارشی ندارید.</div>')+"</div>";
- if(w.txs.length)h+='<div class="card"><h2>آخرین تراکنش‌ها</h2>'+
-  w.txs.map(t=>'<p class="muted">'+(t.amount>0?"➕ ":"➖ ")+fa(Math.abs(t.amount))+
-  ' تومان · '+esc(t.kind_label||t.kind)+' · '+esc(t.created_text)+"</p>").join("")+"</div>";
+   '\\')">'+t("resendReceipt")+'</button>':"")+"</p>").join(""):
+  '<div class="empty">'+t("noOrders")+'</div>')+"</div>";
+ if(w.txs.length)h+='<div class="card"><h2>'+t("lastTx")+'</h2>'+
+  w.txs.map(tx=>'<p class="muted">'+(tx.amount>0?"➕ ":"➖ ")+money(Math.abs(tx.amount))+
+  ' · '+esc(tx.kind_label||tx.kind)+' · '+esc(tx.created_text)+"</p>").join("")+"</div>";
  $("view").innerHTML=h;}
 function vPanel(){
  const p=data.panel;if(!p||(!p.sellable&&!p.panel)){go("home");return;}
  const c=p.card;
- const details='<details><summary>جزئیات و قیمت‌ها</summary>'+
- '<p class="muted">🎮 گیمینگ · دی‌ان‌اس کاربری '+fa(c.display_dns_price)+' تومان'+
- '<br>🌐 ترافیک نامحدود · 👤 کاربر نامحدود · 📱 دستگاه هر کاربر ۱ تا ۵'+
- '<br>⏱ هزینهٔ ثابت پنل: '+fa(c.fixed_hourly)+' تومان در ساعت'+
- '<br>💵 هر کاربر فعال: '+fa(c.user_hourly)+' تومان در ساعت ('+
- fa(c.monthly_per_user)+' تومان در ماه)'+
- '<br>🔋 فقط به اندازهٔ دقیقه‌های فعال از موجودی پنل کم می‌شود؛ پیش‌پرداخت ندارد.</p></details>';
+ const details='<details><summary>'+t("detailsPrices")+'</summary>'+
+ '<p class="muted">'+t("panelDetails",{dns:money(c.display_dns_price),
+  fixed:money(c.fixed_hourly),user:money(c.user_hourly),
+  monthly:money(c.monthly_per_user)})+'</p></details>';
  let h="";
- if(p.panel){h+='<div class="card"><h2>👑 پنل شما آماده است</h2>'+
-  '<p class="muted">اطلاعات ورود پنل نمایندگی شما</p>'+
-  '<p>نام پنل: <b dir="ltr">'+esc(p.panel.username)+'</b>'+
-  '<br>آدرس ورود: <span dir="ltr">'+esc(p.panel.login_url)+'</span>'+
-  '<br>نام کاربری: <b dir="ltr">'+esc(p.panel.username)+'</b>'+
-  '<br>رمز عبور: ••••••••••'+
-  '<br>موجودی کیف پول پنل: <b>'+esc(p.panel.balance_text)+' تومان</b>'+
-  '<br>وضعیت: '+(p.panel.active?"✅ فعال":"⛔ متوقف")+
-  '<br>حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
-  '<div class="grid">'+(c.charge_amounts||[]).map(a=>'<button class="ghost" onclick="chargePanelAmt('+a+')">'+fa(a)+' تومان</button>').join("")+'</div>'+
-  '<label for="panelAmt">مبلغ شارژ (تومان)</label><div class="row"><input id="panelAmt" inputmode="numeric" placeholder="مبلغ شارژ (تومان)" '+
-  'style="flex:1;min-width:150px"><button onclick="chargePanel()">➕ شارژ کیف پول پنل</button></div>'+
-  '<p class="muted">حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
-  '<a class="btn-link" href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">ورود به پنل</a>'+
-  '<button class="ghost block" onclick="copyPanelInfo()">📋 کپی آدرس و نام کاربری (بدون رمز)</button>'+
-  '<p class="muted"><b>قدم بعدی:</b><br>۱. وارد پنل شوید و رمز را عوض کنید.<br>'+
-  '۲. کیف پول پنل را شارژ نگه دارید تا کاربران فعال بمانند.<br>'+
-  '۳. ربات فروش و پلن‌ها را از داخل پنل تنظیم کنید.</p>'+
-  '<p class="muted">رمز عبور فقط هنگام تحویل یا بازنشانی نشان داده می‌شود؛ آن را برای کسی نفرستید.</p>'+
+ if(p.panel){h+='<div class="card"><h2>'+t("panelReady")+'</h2>'+
+  '<p class="muted">'+t("panelLoginInfo")+'</p>'+
+  '<p>'+t("panelName")+'<b dir="ltr">'+esc(p.panel.username)+'</b>'+
+  '<br>'+t("loginAddress")+'<span dir="ltr">'+esc(p.panel.login_url)+'</span>'+
+  '<br>'+t("usernameColon")+'<b dir="ltr">'+esc(p.panel.username)+'</b>'+
+  '<br>'+t("passwordColon")+'••••••••••'+
+  '<br>'+t("panelBalance")+'<b>'+esc(p.panel.balance_text)+' '+t("toman")+'</b>'+
+  '<br>'+t("statusColon")+(p.panel.active?t("active"):t("stopped"))+
+  '<br>'+t("minCharge")+money(c.min_charge)+'</p>'+
+  '<div class="grid">'+(c.charge_amounts||[]).map(a=>'<button class="ghost" onclick="chargePanelAmt('+a+')">'+money(a)+'</button>').join("")+'</div>'+
+  '<label for="panelAmt">'+t("chargeAmount")+'</label><div class="row"><input id="panelAmt" inputmode="numeric" placeholder="'+t("chargeAmount")+'" '+
+  'style="flex:1;min-width:150px"><button onclick="chargePanel()">'+t("chargePanelWallet")+'</button></div>'+
+  '<p class="muted">'+t("minCharge")+money(c.min_charge)+'</p>'+
+  '<a class="btn-link" href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">'+t("enterPanel")+'</a>'+
+  '<button class="ghost block" onclick="copyPanelInfo()">'+t("copyPanelInfo")+'</button>'+
+  '<p class="muted">'+t("nextSteps")+'</p>'+
+  '<p class="muted">'+t("passwordNote")+'</p>'+
   details+'</div>';}
- else if(p.cap_reached)h+='<div class="card"><div class="empty">سقف فروش پنل تکمیل شده است.</div></div>';
- else{h+='<div class="card"><h2>👑 پنل‌های من</h2><p class="muted">هنوز پنلی ندارید.</p><h2>ساخت پنل</h2>'+
-  '<p class="muted">حداقل '+fa(p.min_balance)+' تومان موجودی کیف پول ربات لازم است؛ همان مبلغ به کیف پول پنل شما منتقل می‌شود.</p>'+
-  '<button class="block" onclick="createPanel()">ساخت پنل</button>'+
-  (p.trial_days?'<br><button class="ghost block" onclick="panelTrial()">🎁 تست رایگان پنل ('+
-   fa(p.trial_days)+' روز)</button>':"")+details+"</div>";}
+ else if(p.cap_reached)h+='<div class="card"><div class="empty">'+t("panelCap")+'</div></div>';
+ else{h+='<div class="card"><h2>'+t("myPanels")+'</h2><p class="muted">'+t("noPanel")+'</p><h2>'+t("createPanelTitle")+'</h2>'+
+  '<p class="muted">'+t("createPanelText",{amount:money(p.min_balance)})+'</p>'+
+  '<button class="block" onclick="createPanel()">'+t("createPanel")+'</button>'+
+  (p.trial_days?'<br><button class="ghost block" onclick="panelTrial()">'+
+   t("panelTrial",{days:fa(p.trial_days)})+'</button>':"")+details+"</div>";}
  $("view").innerHTML=h;}
+function deptLabel(d){
+ const known={"فروش":"deptSales","فنی DNS":"deptTech",
+  "مالی":"deptFinance","پشتیبانی":"deptSupport"};
+ return known[d]?t(known[d]):d;}
 function vMore(){
  const f=data.features||{};
  let h=banner('trust')+trustCard();
 
- h+='<div class="card"><h2>📚 آموزش راه‌اندازی DNS</h2>'+
+ h+='<div class="card"><h2>'+t("education")+'</h2>'+
  (data.education||[]).map(e=>'<p class="muted"><b>'+esc(e.title)+'</b><br>'+esc(e.body)+'</p>').join("")+'</div>';
- if(f.support!==false&&f.tickets!==false){h+='<div class="card"><h2>🎫 پشتیبانی</h2>'+
- (data.support?'<p class="muted">پشتیبانی: '+esc(data.support)+"</p>":"")+
- '<label for="ticketDept">دپارتمان</label><select id="ticketDept">'+
- (data.ticket_departments||["فروش"]).map(d=>'<option value="'+esc(d)+'">'+esc(d)+'</option>').join("")+'</select>'+
- '<label for="ticketText">متن تیکت</label><textarea id="ticketText" placeholder="پیام شما برای پشتیبانی…"></textarea>'+
- '<button class="block" onclick="sendTicket()">ارسال تیکت</button>'+
- data.tickets.map(t=>'<p class="muted">🎫 '+esc(t.text)+' · '+
-  esc(t.status_text||(t.status==="answered"?"پاسخ داده شد":
-   t.status==="closed"?"بسته شد":"باز"))+
-  (t.department?" · "+esc(t.department):"")+
-  (t.reply?'<br>💬 پاسخ پشتیبانی: '+esc(t.reply):"")+
+ if(f.support!==false&&f.tickets!==false){h+='<div class="card"><h2>'+t("support")+'</h2>'+
+ (data.support?'<p class="muted">'+t("supportColon")+esc(data.support)+"</p>":"")+
+ '<label for="ticketDept">'+t("department")+'</label><select id="ticketDept">'+
+ (data.ticket_departments||["فروش"]).map(d=>'<option value="'+esc(d)+'">'+esc(deptLabel(d))+'</option>').join("")+'</select>'+
+ '<label for="ticketText">'+t("ticketText")+'</label><textarea id="ticketText" placeholder="'+t("ticketPlaceholder")+'"></textarea>'+
+ '<button class="block" onclick="sendTicket()">'+t("sendTicket")+'</button>'+
+ data.tickets.map(tk=>'<p class="muted">🎫 '+esc(tk.text)+' · '+
+  esc(tk.status_text||(tk.status==="answered"?t("answered"):
+   tk.status==="closed"?t("closed"):t("openStatus")))+
+  (tk.department?" · "+esc(tk.department):"")+
+  (tk.reply?'<br>'+t("supportReply")+esc(tk.reply):"")+
   "</p>").join("")+"</div>";}
- h+='<div class="card"><h2>❓ سؤالات متداول</h2><pre>'+esc(data.faq)+"</pre></div>";
- if(f.rules!==false)h+='<div class="card"><h2>📜 قوانین</h2><pre>'+esc(data.rules)+"</pre></div>";
+ h+='<div class="card"><h2>'+t("faq")+'</h2><pre>'+esc(data.faq)+"</pre></div>";
+ if(f.rules!==false)h+='<div class="card"><h2>'+t("rules")+'</h2><pre>'+esc(data.rules)+"</pre></div>";
  $("view").innerHTML=h;}
 // ---- payment sheet ----
 let payCtx=null;
@@ -2358,6 +2976,9 @@ function openSheet(html){
  const innerFocus=alreadyOpen?captureFocus():null;
  if(!alreadyOpen)sheetReturnFocus=captureFocus();
  $("sheetBox").innerHTML=html;$("sheet").className="sheet open";
+ const heading=$("sheetBox").querySelector("h2");
+ $("sheetBox").setAttribute("aria-label",
+  heading&&heading.textContent.trim()?heading.textContent.trim():t("dialog"));
  if(innerFocus&&restoreFocus(innerFocus))return;
  /* Initial focus goes to an explicit target or the first
     button, never a text field: the buy sheet used to open
@@ -2410,40 +3031,34 @@ function renderPaySheet(){
  usable.forEach(m=>{
   if(m.id==="wallet"){if(balance>=amount&&amount>0)shown.push(m);return;}
   if(splitOk)shown.push({id:"split:"+m.id,label:
-   "کیف پول + "+(m.id==="card"?"کارت":m.label)+" ("+
-   fa(balance)+" تومان از کیف پول، "+fa(amount-balance)+
-   " تومان "+(m.id==="card"?"کارت‌به‌کارت":"آنلاین")+")"});
+   t("splitLabel",{method:m.id==="card"?t("cardShort"):m.label,
+    wallet:money(balance),rest:money(amount-balance),
+    kind:m.id==="card"?t("cardToCard"):t("online")})});
   shown.push(m);});
  if(!shown.some(m=>m.id===payCtx.method))
   payCtx.method=(shown[0]||{}).id||"";
  const dead=!shown.length;
  let notice="";
- if(cardBlocked)notice='<p class="muted">شماره کارت بعد از '+
-  'اولین پرداخت موفق نمایش داده می‌شود؛ '+(dead?
-  'فعلاً روش پرداخت دیگری فعال نیست؛ با پشتیبانی در تماس '+
-  'باشید تا راه پرداخت اول را بگوید.':
-  'برای پرداخت اول از روش‌های دیگر استفاده کنید.')+'</p>';
+ if(cardBlocked)notice='<p class="muted">'+
+  (dead?t("cardAfterFirstDead"):t("cardAfterFirst"))+'</p>';
  else if(dead)notice='<p class="muted">'+
   (payCtx.methods.some(m=>m.id==="wallet")?
-   'موجودی کیف پول برای این مبلغ کافی نیست و روش پرداخت '+
-   'دیگری فعال نیست؛ با پشتیبانی در تماس باشید.':
-   'هیچ روش پرداختی فعال نیست؛ خرید فعلاً ممکن نیست. با '+
-   'پشتیبانی در تماس باشید.')+'</p>';
+   t("walletShortNoPay"):t("noPayMethod"))+'</p>';
  const discountVal=($("discount")||{}).value||payCtx.discount||"";
  openSheet('<h2 style="margin:0 0 8px">'+esc(payCtx.title)+'</h2>'+
- '<p class="muted">مبلغ قابل پرداخت: <b class="price">'+
- fa(amount)+' تومان</b>'+
- (payCtx.off?'<br>🏷 تخفیف اعمال‌شده: '+fa(payCtx.off)+' تومان':"")+
- (payCtx.allowSplit?'<br>موجودی کیف پول: '+fa(balance)+' تومان':"")+
+ '<p class="muted">'+t("payable")+'<b class="price">'+
+ money(amount)+'</b>'+
+ (payCtx.off?t("discountApplied")+money(payCtx.off):"")+
+ (payCtx.allowSplit?t("walletBalanceBr")+money(balance):"")+
  '</p>'+notice+(payCtx.extra||"")+
- (payCtx.quoteStale?'<p class="muted" role="status">کد تخفیف '+
-  'تغییر کرد؛ مبلغ قبلی باطل شد. برای ادامه «اعمال تخفیف» را '+
-  'دوباره بزنید.</p>':"")+
+ (payCtx.quoteStale?'<p class="muted" role="status">'+
+  t("quoteStale")+'</p>':"")+
  '<div id="methods" role="radiogroup" '+
- 'aria-label="روش پرداخت">'+shown.map(m=>'<button type="button" '+
+ 'aria-label="'+t("payMethod")+'">'+shown.map(m=>'<button type="button" '+
   'class="method'+
   (m.id===payCtx.method?" sel":"")+'" data-m="'+esc(m.id)+
-  '" role="radio" aria-checked="'+
+  '" role="radio" tabindex="'+(m.id===payCtx.method?"0":"-1")+
+  '" aria-checked="'+
   (m.id===payCtx.method?"true":"false")+'"'+
   (m.id===payCtx.method?' data-autofocus="1"':"")+
   ' onclick="pickMethod(this)">'+
@@ -2453,10 +3068,10 @@ function renderPaySheet(){
  '<div id="cardBox"></div>'+
  '<button class="block" id="payBtn" onclick="submitPay()"'+
  (dead||payCtx.quoteStale?" disabled":"")+'>'+
- (dead?"پرداخت ممکن نیست":payCtx.quoteStale?
-  "اول تخفیف را دوباره اعمال کنید":"پرداخت")+
+ (dead?t("payImpossible"):payCtx.quoteStale?
+  t("reapplyDiscount"):t("pay"))+
  '</button><br><button class="ghost block" '+
- 'onclick="closeSheet()">انصراف</button>');
+ 'onclick="closeSheet()">'+t("cancel")+'</button>');
  const d=$("discount");
  if(d){d.value=discountVal;
   d.addEventListener("input",()=>{
@@ -2471,6 +3086,21 @@ function renderPaySheet(){
    const receipt=($("receipt")||{}).value;
    if(receipt!=null)payCtx.receiptText=receipt;
    renderPaySheet();});}
+ const methodsEl=$("methods");
+ if(methodsEl)methodsEl.addEventListener("keydown",e=>{
+  if(!["ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Home","End"]
+   .includes(e.key))return;
+  const items=Array.from(methodsEl.querySelectorAll(".method"));
+  const i=items.indexOf(document.activeElement);
+  if(i<0)return;
+  e.preventDefault();
+  const rtl=document.documentElement.dir==="rtl";
+  const d=e.key==="ArrowDown"?1:e.key==="ArrowUp"?-1:
+   (e.key==="ArrowRight")!==rtl?1:-1;
+  const next=e.key==="Home"?items[0]:
+   e.key==="End"?items[items.length-1]:
+   items[(i+d+items.length)%items.length];
+  if(next){pickMethod(next);next.focus();}});
  const sel=document.querySelector(".method.sel")||
   document.querySelector(".method");
  if(sel)pickMethod(sel);}
@@ -2489,8 +3119,8 @@ async function quoteDiscount(manual){
   const receipt=($("receipt")||{}).value;
   if(receipt!=null)payCtx.receiptText=receipt;
   renderPaySheet();
-  if(manual)toast(q.off?"🏷 تخفیف اعمال شد: "+fa(q.off)+
-   " تومان":"تخفیفی روی این مبلغ نیست.");
+  if(manual)toast(q.off?t("discountAppliedToast")+money(q.off)
+   :t("noDiscount"));
  }catch(e){if(manual){
    /* A failed re-quote also voids the displayed amount: it may
       belong to a code that no longer applies. */
@@ -2506,39 +3136,41 @@ window.pickMethod=el=>{if(!el||!payCtx)return;
  payCtx.method=el.dataset.m;
  document.querySelectorAll(".method").forEach(b=>{
   b.classList.toggle("sel",b===el);
+  b.tabIndex=b===el?0:-1;
   b.setAttribute("aria-checked",b===el?"true":"false");});
  const walletCharge=payCtx.path==="wallet/charge"||
   payCtx.path==="panel/charge";
  const splitCard=payCtx.method==="split:card";
  $("cardBox").innerHTML=(payCtx.method==="card"||splitCard)&&data.card?
   '<p class="muted">'+(splitCard?
-   fa(payCtx.balance)+' تومان از کیف پول شما کم می‌شود؛ فقط سهم کارت‌به‌کارت ('+
-   fa(payCtx.amount-payCtx.balance)+' تومان) را به کارت زیر واریز کنید و ':
-   'مبلغ '+fa(payCtx.amount)+' تومان را کارت‌به‌کارت به کارت زیر واریز کنید و ')+
-  (walletCharge?'فقط عکس رسید را انتخاب کنید؛ متن قبول نمی‌شود.':'رسید را متنی وارد کنید.')+
-  ' بعد از تأیید مدیر، تحویل خودکار انجام می‌شود.</p><div class="mono">'+
-  esc(data.card.number)+'</div><p class="muted">به نام: '+
+   t("splitCardText",{wallet:money(payCtx.balance),
+    rest:money(payCtx.amount-payCtx.balance)}):
+   t("cardText",{amount:money(payCtx.amount)}))+
+  (walletCharge?t("receiptPhotoOnly"):t("receiptTextOnly"))+
+  t("afterApproval")+'</p><div class="mono">'+
+  esc(data.card.number)+'</div><p class="muted">'+t("holder")+
   esc(data.card.holder)+'</p>'+
-  '<button class="ghost" onclick="copyCard()">📋 کپی شماره کارت</button>'+
+  '<button class="ghost" onclick="copyCard()">'+t("copyCard")+'</button>'+
   (walletCharge?
-   '<label for="receiptFile">📷 عکس رسید</label><input type="file" id="receiptFile" accept="image/png,image/jpeg,image/webp">'+
+   '<label for="receiptFile">'+t("receiptPhoto")+'</label><input type="file" id="receiptFile" accept="image/png,image/jpeg,image/webp">'+
    '<p class="muted" id="receiptName">'+
-   esc(payCtx.receiptName||"فقط عکس رسید قبول می‌شود.")+'</p>'
-   :'<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'):"";
+   esc(payCtx.receiptName||t("receiptPhotoAccepted"))+'</p>'
+   :'<label for="receipt">'+t("receiptLabel")+'</label>'+
+    '<textarea id="receipt" placeholder="'+t("receiptPlaceholder")+'"></textarea>'):"";
  const receipt=$("receipt");
  if(receipt)receipt.value=payCtx.receiptText||"";
  const rf=$("receiptFile");
  if(rf)rf.addEventListener("change",()=>{const f=rf.files[0];if(!f)return;
-  if(f.size>600*1024){toast("عکس رسید حداکثر ۶۰۰ کیلوبایت باشد.",1);rf.value="";return;}
+  if(f.size>600*1024){toast(t("receiptTooBig"),1);rf.value="";return;}
   const r=new FileReader();r.onload=()=>{payCtx.receiptImage=r.result;
-   payCtx.receiptName="عکس انتخاب شد: "+f.name;
+   payCtx.receiptName=t("receiptChosen")+f.name;
    $("receiptName").textContent=payCtx.receiptName;};
   r.readAsDataURL(f);});};
 const digits=v=>String(v||"").replace(/[۰-۹]/g,d=>"۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g,d=>"٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[^0-9]/g,"");
 async function submitPay(){
  if(busy||!payCtx||!payCtx.method)return;
  if(payCtx.quoteStale){
-  toast("کد تخفیف تغییر کرده است؛ اول «اعمال تخفیف» را دوباره بزنید.",1);
+  toast(t("discountChanged"),1);
   const d=$("discount");if(d)d.focus();return;}
  /* Card (or split card) needs a receipt: warn while the sheet
     and the typed receipt are still on screen, not after a
@@ -2548,12 +3180,12 @@ async function submitPay(){
    payCtx.path==="panel/charge";
   const receiptText=(($("receipt")||{}).value||"").trim();
   if(walletCharge&&!payCtx.receiptImage){
-   invalidField("receiptFile","عکس رسید را انتخاب کنید.");return;}
+   invalidField("receiptFile",t("chooseReceiptPhoto"));return;}
   if(!walletCharge&&receiptText.length<4&&!payCtx.receiptImage){
    invalidField("receipt",
-    "رسید واریزی را وارد کنید (متن/شماره پیگیری).");return;}}
+    t("enterReceipt"));return;}}
  busy=true;
- const btn=$("payBtn");btn.disabled=true;btn.textContent="در حال انجام…";
+ const btn=$("payBtn");btn.disabled=true;btn.textContent=t("working");
  const body=Object.assign({},payCtx.body,{method:payCtx.method,
   receipt_text:($("receipt")||{}).value||"",
   receipt_image:payCtx.receiptImage||"",
@@ -2564,7 +3196,7 @@ async function submitPay(){
  try{
   r=await api(payCtx.path+"?scope="+encodeURIComponent(SCOPE),body);
  }catch(e){toast(e.message,1);btn.disabled=false;
-  btn.textContent="پرداخت";busy=false;return;}
+  btn.textContent=t("pay");busy=false;return;}
  /* The operation succeeded: from here a refresh failure is NOT
     an operation failure, and the pay button is never re-armed
     for a second charge. */
@@ -2574,8 +3206,7 @@ async function submitPay(){
  if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
   else window.open(r.payment_url,"_blank");}
  try{await load();}
- catch(e){toast("عملیات انجام شد، اما تازه‌سازی اطلاعات نشد؛ "+
-  "مینی‌اپ را دوباره باز کنید تا وضعیت تازه را ببینید.",1);}
+ catch(e){toast(t("refreshFail"),1);}
  busy=false;}
 window.submitPay=submitPay;
 const idem=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,10);
@@ -2598,10 +3229,10 @@ function stableIdem(path,body){
 window.checkout=(offerId,renew)=>{
  const o=data.offers.find(x=>x.id===offerId);if(!o)return;
  payCtx={path:"buy",body:{offer_id:offerId,renew_user_id:renew||""}};
- paySheet((renew?"تمدید: ":"خرید: ")+o.title,o.price,data.methods,
-  '<label for="discount">کد تخفیف (اختیاری)</label><div class="row">'+
-  '<input id="discount" placeholder="کد تخفیف" style="flex:1">'+
-  '<button class="ghost" onclick="quoteDiscount(true)">اعمال تخفیف</button></div>',true);
+ paySheet((renew?t("renewColon"):t("buyColon"))+o.title,o.price,data.methods,
+  '<label for="discount">'+t("discountOptional")+'</label><div class="row">'+
+  '<input id="discount" placeholder="'+t("discountCode")+'" style="flex:1">'+
+  '<button class="ghost" onclick="quoteDiscount(true)">'+t("applyDiscount")+'</button></div>',true);
  payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};};
 window.chargeWallet=amt=>{
  const amount=amt||Number(digits(($("chargeAmt")||{}).value));
@@ -2609,12 +3240,12 @@ window.chargeWallet=amt=>{
   const w=data.wallet||{};
   if(!amount||amount<(w.min_charge||0))
    return invalidField("chargeAmt",
-    "حداقل مبلغ شارژ "+fa(w.min_charge)+" تومان است.");
+    t("minTopup",{amount:money(w.min_charge)}));
   if(w.max_charge&&amount>w.max_charge)
    return invalidField("chargeAmt",
-    "حداکثر مبلغ شارژ "+fa(w.max_charge)+" تومان است.");}
+    t("maxTopup",{amount:money(w.max_charge)}));}
  payCtx={path:"wallet/charge",body:{amount:amount}};
- paySheet("شارژ کیف پول",amount,data.charge_methods);
+ paySheet(t("chargeWalletTitle"),amount,data.charge_methods);
  payCtx.path="wallet/charge";payCtx.body={amount:amount};};
 window.chargePanel=()=>{
  const amount=Number(digits(($("panelAmt")||{}).value));
@@ -2622,9 +3253,9 @@ window.chargePanel=()=>{
   data.panel.card.min_charge)||0;
  if(!amount||amount<min)
   return invalidField("panelAmt",
-   "حداقل مبلغ شارژ کیف پول پنل "+fa(min)+" تومان است.");
+   t("minPanelCharge",{amount:money(min)}));
  payCtx={path:"panel/charge",body:{amount:amount}};
- paySheet("شارژ کیف پول پنل",amount,data.panel_methods);
+ paySheet(t("chargePanelTitle"),amount,data.panel_methods);
  payCtx.path="panel/charge";payCtx.body={amount:amount};};
 async function simple(path,body,after){
  if(busy)return false;busy=true;
@@ -2639,86 +3270,82 @@ async function simple(path,body,after){
  store.del(st.storeKey);
  showResult(r);
  try{await load();}
- catch(e){toast("عملیات انجام شد، اما تازه‌سازی اطلاعات نشد؛ "+
-  "مینی‌اپ را دوباره باز کنید تا وضعیت تازه را ببینید.",1);}
+ catch(e){toast(t("refreshFail"),1);}
  if(after)after();
  busy=false;return true;}
 window.chargePanelAmt=amt=>{const i=$("panelAmt");if(i)i.value=amt;chargePanel();};
 window.copyPanelInfo=()=>{const p=data.panel&&data.panel.panel;if(!p)return;
- copyText("نام پنل: "+p.username+"\\nآدرس ورود: "+p.login_url+"\\nنام کاربری: "+p.username+"\\nرمز عبور در این کپی نیست؛ هنگام تحویل یا بازنشانی رمز نشان داده می‌شود.");};
+ copyText(t("copyPanelText",{name:p.username,url:p.login_url}));};
 window.claimTrial=()=>simple("trial",{});
 window.panelTrial=()=>simple("panel/trial",{});
 window.createPanel=()=>{
  const amount=(data.panel&&data.panel.min_balance)||0;
- openSheet('<h2 style="margin:0 0 8px">تأیید ساخت پنل</h2>'+
- '<p class="muted">مبلغ <b class="price">'+fa(amount)+
- ' تومان</b> از کیف پول ربات به کیف پول پنل شما منتقل '+
- 'می‌شود و پنل ساخته می‌شود. ادامه می‌دهید؟</p>'+
+ openSheet('<h2 style="margin:0 0 8px">'+t("confirmCreatePanel")+'</h2>'+
+ '<p class="muted">'+t("confirmCreateText",{amount:money(amount)})+'</p>'+
  '<button class="block" onclick="confirmCreatePanel('+
- amount+')">✅ تأیید و ساخت پنل</button><br>'+
+ amount+')">'+t("confirmCreateBtn")+'</button><br>'+
  '<button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">انصراف</button>');};
+ 'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.confirmCreatePanel=async amount=>{closeSheet();
  await simple("panel/create",{confirm_amount:amount});};
 window.redeemGift=()=>{
  const code=(($("giftCode")||{}).value||"").trim();
- if(!code)return invalidField("giftCode","کد هدیه را وارد کنید.");
+ if(!code)return invalidField("giftCode",t("enterGift"));
  return simple("gift",{code:code});};
 window.sendTicket=()=>{
  const text=(($("ticketText")||{}).value||"").trim();
  if(text.length<3)
-  return invalidField("ticketText","متن تیکت را بنویسید.");
+  return invalidField("ticketText",t("enterTicket"));
  return simple("ticket",{text:text,
   department:($("ticketDept")||{}).value||""});};
 window.transferWallet=()=>{
  const target=digits(($("transferTarget")||{}).value);
  const amount=Number(digits(($("transferAmt")||{}).value));
- if(!target||!amount){toast("شناسه گیرنده و مبلغ را وارد کنید.",1);return;}
- openSheet('<h2 style="margin:0 0 8px">تأیید انتقال موجودی</h2>'+
- '<p class="muted">مبلغ <b class="price">'+fa(amount)+' تومان</b> به شناسه <span dir="ltr">'+
- esc(target)+'</span> منتقل شود؟ این کار برگشت‌پذیر نیست.</p>'+
- '<button class="block" onclick="confirmTransfer(\\''+target+'\\','+amount+')">✅ تأیید انتقال</button>'+
+ if(!target)return invalidField("transferTarget",t("enterTransfer"));
+ if(!amount)return invalidField("transferAmt",t("enterTransfer"));
+ openSheet('<h2 style="margin:0 0 8px">'+t("confirmTransferTitle")+'</h2>'+
+ '<p class="muted">'+t("confirmTransferText",{amount:money(amount),target:esc(target)})+'</p>'+
+ '<button class="block" onclick="confirmTransfer(\\''+target+'\\','+amount+')">'+t("confirmTransferBtn")+'</button>'+
  '<br><button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">انصراف</button>');};
+ 'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.confirmTransfer=async(target,amount)=>{closeSheet();
  await simple("wallet/transfer",{target_id:target,amount:amount,confirm:true});};
-window.registerIp=id=>simple("sub/register-ip",
- {sub_id:id,password:($("pw-"+id)||{}).value||""});
+window.registerIp=id=>{
+ if(!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
+ return simple("sub/register-ip",
+  {sub_id:id,password:ipPassword(id)});};
 function ipPassword(id){return ($("pw-"+id)||{}).value||"";}
 window.confirmDeleteIp=(id,ip)=>{
- if(!ipPassword(id)){toast("اول رمز ثبت IP را وارد کنید.",1);return;}
- openSheet('<h2 style="margin:0 0 8px">حذف IP ثبت‌شده</h2>'+
- '<p class="muted">IP <span dir="ltr">'+esc(ip)+'</span> حذف شود؟ '+
- 'دستگاه آن IP دیگر وصل نمی‌شود.</p>'+
- '<button class="block" onclick="deleteIp(\\''+id+'\\',\\''+esc(ip)+'\\')">✅ بله، حذف کن</button><br>'+
+ if(!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
+ openSheet('<h2 style="margin:0 0 8px">'+t("deleteIpTitle")+'</h2>'+
+ '<p class="muted">'+t("deleteIpText",{ip:esc(ip)})+'</p>'+
+ '<button class="block" onclick="deleteIp(\\''+id+'\\',\\''+esc(ip)+'\\')">'+t("yesDelete")+'</button><br>'+
  '<button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">انصراف</button>');};
+ 'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.deleteIp=async(id,ip)=>{closeSheet();
  await simple("sub/register-ip",{sub_id:id,
   password:ipPassword(id),ip_action:"delete:"+ip});};
 window.confirmReplaceIp=id=>{
- if(!ipPassword(id)){toast("اول رمز ثبت IP را وارد کنید.",1);return;}
+ if(!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
  const s=(data.subs||[]).find(x=>x.id===id);
  const oldest=s&&s.registered_ips[0];
- openSheet('<h2 style="margin:0 0 8px">جایگزینی IP</h2>'+
- '<p class="muted">سقف IP پر است. قدیمی‌ترین IP'+
- (oldest?' (<span dir="ltr">'+esc(oldest)+'</span>)':"")+
- ' حذف و IP فعلی شما ثبت شود؟</p>'+
- '<button class="block" onclick="replaceIp(\\''+id+'\\')">✅ بله، جایگزین کن</button><br>'+
+ openSheet('<h2 style="margin:0 0 8px">'+t("replaceIpTitle")+'</h2>'+
+ '<p class="muted">'+t("replaceIpText",{oldest:oldest?
+  ' (<span dir="ltr">'+esc(oldest)+'</span>)':""})+'</p>'+
+ '<button class="block" onclick="replaceIp(\\''+id+'\\')">'+t("yesReplace")+'</button><br>'+
  '<button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">انصراف</button>');};
+ 'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.replaceIp=async id=>{closeSheet();
  await simple("sub/register-ip",{sub_id:id,
   password:ipPassword(id),ip_action:"replace"});};
 window.confirmResetIp=id=>{
  const s=(data.subs||[]).find(x=>x.id===id);
- openSheet('<h2 style="margin:0 0 8px">بازنشانی IP</h2>'+
- '<p class="muted">همهٔ IPهای ثبت‌شدهٔ این اشتراک'+
- (s&&s.registered_ips.length?' ('+esc(s.registered_ips.join("، "))+')':"")+
- ' پاک شود؟</p>'+
- '<button class="block" onclick="resetIp(\\''+id+'\\')">✅ بله، پاک کن</button><br>'+
+ openSheet('<h2 style="margin:0 0 8px">'+t("resetIpTitle")+'</h2>'+
+ '<p class="muted">'+t("resetIpText",{ips:s&&s.registered_ips.length?
+  ' ('+esc(s.registered_ips.join(", "))+')':""})+'</p>'+
+ '<button class="block" onclick="resetIp(\\''+id+'\\')">'+t("yesClear")+'</button><br>'+
  '<button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">انصراف</button>');};
+ 'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.resetIp=async id=>{closeSheet();
  await simple("sub/reset-ip",{sub_id:id});};
 window.autoRenew=(id,on)=>{
@@ -2726,33 +3353,38 @@ window.autoRenew=(id,on)=>{
   return;}
  const s=(data.subs||[]).find(x=>x.id===id);
  const price=s&&s.auto_renew_price;
- openSheet('<h2 style="margin:0 0 8px">تمدید خودکار</h2>'+
+ openSheet('<h2 style="margin:0 0 8px">'+t("autoRenewTitle")+'</h2>'+
  '<p class="muted">'+(price?
-  'نزدیک انقضا، حداکثر مبلغ <b class="price">'+fa(price)+
-  ' تومان</b> از کیف پول شما کم و اشتراک با همان پلن '+
-  'تمدید می‌شود. اگر قیمت پلن بیشتر شود، تمدید خودکار '+
-  'انجام نمی‌شود و به شما اطلاع داده می‌شود.':
-  'مبلغ تمدید خودکار این اشتراک مشخص نیست و فعلاً '+
-  'نمی‌شود روشنش کرد.')+'</p>'+
+  t("autoRenewText",{amount:money(price)}):
+  t("autoRenewUnknown"))+'</p>'+
  (price?'<button class="block" data-sub="'+esc(id)+'" '+
- 'onclick="confirmAutoRenew(this.dataset.sub,'+price+')">✅ تأیید تمدید خودکار</button><br>':'')+
+ 'onclick="confirmAutoRenew(this.dataset.sub,'+price+')">'+t("confirmAutoRenew")+'</button><br>':'')+
  '<button class="ghost block" data-autofocus="1" '+
  'onclick="closeSheet()">'+
- (price?'انصراف':'بستن')+'</button>');};
+ (price?t("cancel"):t("close"))+'</button>');};
 window.confirmAutoRenew=async(id,price)=>{closeSheet();
  await simple("sub/auto-renew",{sub_id:id,enabled:true,
   confirm:true,confirm_amount:price||undefined});};
+window.continuePayment=async id=>{
+ if(busy)return;busy=true;
+ try{const r=await api("orders/continue-payment?scope="+
+   encodeURIComponent(SCOPE),{order_id:id});
+  showResult(r);
+  if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
+   else window.open(r.payment_url,"_blank");}}
+ catch(e){toast(e.message,1);}
+ busy=false;};
 window.resendReceipt=id=>{
  const o=(data.orders||[]).find(x=>x.id===id);
- openSheet('<h2 style="margin:0 0 8px">ارسال رسید جدید</h2>'+
+ openSheet('<h2 style="margin:0 0 8px">'+t("resendReceipt")+'</h2>'+
  (o&&o.wallet_amount&&o.external_amount?
-  '<p class="muted">👛 از کیف پول: '+fa(o.wallet_amount)+
-  ' تومان (دوباره از موجودی شما کم می‌شود) · سهم کارت‌به‌کارت: '+
-  fa(o.external_amount)+' تومان</p>':"")+
- '<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'+
- '<button class="block" onclick="submitResend(\\''+id+'\\')">ارسال</button>'+
+  '<p class="muted">'+t("resendSplit",{wallet:money(o.wallet_amount),
+   rest:money(o.external_amount)})+'</p>':"")+
+ '<label for="receipt">'+t("receiptLabel")+'</label>'+
+ '<textarea id="receipt" placeholder="'+t("receiptPlaceholder")+'"></textarea>'+
+ '<button class="block" onclick="submitResend(\\''+id+'\\')">'+t("send")+'</button>'+
  '<br><button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">انصراف</button>');};
+ 'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.submitResend=async id=>{
  /* Capture + validate BEFORE closing: closing first meant an
     error toast left the sheet gone and reopening rendered an
@@ -2761,11 +3393,11 @@ window.submitResend=async id=>{
  const receipt=(($("receipt")||{}).value||"").trim();
  if(receipt.length<4){
   invalidField("receipt",
-   "رسید واریزی را وارد کنید (متن/شماره پیگیری).");return;}
+   t("enterReceipt"));return;}
  const ok=await simple("orders/resend",{order_id:id,
   receipt_text:receipt});
  if(ok)closeSheet();};
-window.addEventListener("error",e=>{if(!data)showError("خطای بارگذاری مینی‌اپ؛ دوباره تلاش کنید.");});
-setTimeout(()=>{if(!data)showError("ورود طول کشید؛ اینترنت را بررسی کنید و دوباره تلاش کنید.");},25000);
+window.addEventListener("error",e=>{if(!data)showError(t("loadError"));});
+setTimeout(()=>{if(!data)showError(t("loadSlow"));},25000);
 auth().catch(e=>showError(e.message));
 </script></body></html>""".replace("__SCOPE__", scope_json).replace("__LOGO__", default_logo)

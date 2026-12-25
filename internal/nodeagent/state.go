@@ -35,6 +35,15 @@ type Credential struct {
 	Domain   string `json:"domain,omitempty"`
 	// KeyFingerprint is the node public key the admin approved.
 	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	// PanelURL is the origin this credential belongs to
+	// (round 14). It lived only in node.json, so a lost
+	// node.json orphaned every gateway credential: the
+	// installer could see the identities but not which
+	// panel each one joins, and reinstall dead-ended.
+	// The origin is not a secret; persisting it beside the
+	// credential lets reinstall rebuild panels[] from the
+	// credential dirs alone. Older files lack it.
+	PanelURL string `json:"panel_url,omitempty"`
 }
 
 // IsApproved reports whether this is the final, post-approval credential.

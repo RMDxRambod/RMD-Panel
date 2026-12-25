@@ -406,36 +406,54 @@ func (rt *salesBotRuntime) broadcastAudience(audience string) []*salesBotUser {
 	}
 }
 
-// doBroadcastAudience enqueues for the chosen audience and
-// returns (queued, dropped); the worker delivers (round 6).
-func (rt *salesBotRuntime) doBroadcastAudience(audience, body string) (int, int) {
+// broadcastAudienceIDs snapshots the deduplicated, unblocked
+// recipient ids for an audience (round 14: scheduled broadcasts
+// keep the un-queued tail as pending ids instead of dropping it).
+func (rt *salesBotRuntime) broadcastAudienceIDs(audience string) []int64 {
+	var users []*salesBotUser
 	if audience == "" || audience == "all" {
-		return rt.doBroadcast(body)
+		users = rt.admBroadcastRecipients()
+	} else {
+		users = rt.broadcastAudience(audience)
 	}
-	queued, dropped := 0, 0
 	seen := map[int64]bool{}
-	for _, u := range rt.broadcastAudience(audience) {
+	var out []int64
+	for _, u := range users {
 		if u == nil || u.ID == 0 || seen[u.ID] || rt.isBlocked(u.ID) {
 			continue
 		}
 		seen[u.ID] = true
+		out = append(out, u.ID)
+	}
+	return out
+}
+
+// enqueueBroadcastIDs queues as many ids as the queue cap allows
+// and returns the ids that did NOT fit, in order.
+func (rt *salesBotRuntime) enqueueBroadcastIDs(ids []int64, body string, forceFA bool) (queued int, pending []int64) {
+	for _, id := range ids {
 		template := rt.cfg.BroadcastEN
-		if rt.langOf(u.ID) == "fa" || u.Lang == "fa" {
+		if forceFA || rt.langOf(id) == "fa" {
 			template = rt.cfg.BroadcastFA
 		}
 		text := sbTruncateRunes(sbApplyTemplate(template, body), 4096)
-		if rt.enqueueBroadcast(u.ID, text) {
+		if rt.enqueueBroadcast(id, text) {
 			queued++
 		} else {
-			dropped++
+			pending = append(pending, id)
 		}
 	}
-	if queued > 0 {
-		if rt.ws != nil {
-			rt.ws.registerBroadcastScope(rt.ws.salesScope)
-		}
+	if queued > 0 && rt.ws != nil {
+		rt.ws.registerBroadcastScope(rt.ws.salesScope)
 	}
-	return queued, dropped
+	return queued, pending
+}
+
+// doBroadcastAudience enqueues for the chosen audience and
+// returns (queued, dropped); the worker delivers (round 6).
+func (rt *salesBotRuntime) doBroadcastAudience(audience, body string) (int, int) {
+	queued, pending := rt.enqueueBroadcastIDs(rt.broadcastAudienceIDs(audience), body, audience == "resellers")
+	return queued, len(pending)
 }
 
 // --- daily report / scheduled broadcasts / card auto-approve ----------------
@@ -501,14 +519,28 @@ func (rt *salesBotRuntime) runDueShopJobs() {
 	for i := range shop.Scheduled {
 		item := &shop.Scheduled[i]
 		if item.SentAt == 0 && item.SendAt <= rt.now {
-			queued, _ := rt.doBroadcastAudience(item.Audience, item.Text)
-			item.SentCount = queued
-			if queued > 0 {
-				// Queued for the worker; delivery is per
-				// recipient with retry from here.
+			// Round 14: snapshot the audience once, queue what
+			// fits, keep the tail pending. The old code discarded
+			// the dropped count and stamped SentAt after a partial
+			// queue, losing the rest forever.
+			ids := item.PendingIDs
+			if ids == nil {
+				ids = rt.broadcastAudienceIDs(item.Audience)
+			}
+			queued, pending := rt.enqueueBroadcastIDs(ids, item.Text, item.Audience == "resellers")
+			item.SentCount += queued
+			item.PendingIDs = pending
+			item.DroppedCount = len(pending)
+			if len(pending) == 0 && len(ids) > 0 {
 				item.SentAt = rt.now
+			} else if len(ids) == 0 {
+				// Nobody to send to yet: retry later, never
+				// stamp a zero-delivery broadcast as sent.
+				item.SendAt = rt.now + 3600
 			} else {
-				item.SendAt = rt.now + 3600 // retry later, not sent
+				// Queue cap hit: retry the tail shortly, after
+				// the worker drains some of the queue.
+				item.SendAt = rt.now + 300
 			}
 			changed = true
 		}
@@ -713,7 +745,8 @@ func (rt *salesBotRuntime) afterOrderApproved(order *salesBotOrder) {
 		return // cashback/trust/report exactly once per order
 	}
 	order.ApprovedHooksDone = true
-	rt.ws.emitPublicEvent("order.paid", orderView(order))
+	// Round 14: queued until the approval state commits.
+	rt.queuePublicEvent("order.paid", orderView(order))
 	shop := rt.shop()
 	// Cashback is on the external (card-paid) share only, never on
 	// the wallet share, and never on a wallet/panel charge itself.

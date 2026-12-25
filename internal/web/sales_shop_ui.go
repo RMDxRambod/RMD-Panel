@@ -321,7 +321,11 @@ func (rt *salesBotRuntime) showTopupAmounts(chatID int64, lang string, u *salesB
 	if len(amounts) == 0 {
 		amounts = []int64{50000, 100000, 200000, 500000}
 	}
+	lo, hi := rt.topupLimits()
 	for _, amount := range amounts {
+		if amount < lo || amount > hi {
+			continue // preset outside the custom limits: not offered
+		}
 		rows = append(rows, []map[string]any{
 			kbButton(sbFormatPrice(amount, lang), "topup:amount:"+strconv.FormatInt(amount, 10)),
 		})
@@ -369,7 +373,7 @@ func (rt *salesBotRuntime) showTopupPayChoice(chatID int64, lang string, u *sale
 
 func (rt *salesBotRuntime) showTopupCard(chatID int64, lang string, u *salesBotUser) {
 	amount := u.Session.TopupAmount
-	if amount < shopTopupMin || !sbValidCard(rt.cfg.CardNumber) {
+	if lo, hi := rt.topupLimits(); amount < lo || amount > hi || !sbValidCard(rt.cfg.CardNumber) {
 		rt.presentHTML(chatID, sbTr(lang, "card_missing"), inlineKeyboard(sbMainRow(lang)))
 		return
 	}
@@ -497,7 +501,7 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 	case strings.HasPrefix(data, "topup:amount:"):
 		answer()
 		amount, _ := strconv.ParseInt(strings.TrimPrefix(data, "topup:amount:"), 10, 64)
-		if amount < shopTopupMin || amount > shopTopupMax {
+		if lo, hi := rt.topupLimits(); amount < lo || amount > hi {
 			rt.showTopupAmounts(chatID, lang, u)
 			return true
 		}
@@ -507,11 +511,12 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 		u.SessionState = "awaiting_topup_amount"
 		u.Session = salesBotSession{}
 		rt.touchSession(u)
+		lo, hi := rt.topupLimits()
 		rt.presentHTML(chatID, shopText(lang,
 			fmt.Sprintf("مبلغ شارژ را به تومان بفرستید (بین %s تا %s).",
-				sbFormatPrice(shopTopupMin, lang), sbFormatPrice(shopTopupMax, lang)),
+				sbFormatPrice(lo, lang), sbFormatPrice(hi, lang)),
 			fmt.Sprintf("Send the top-up amount in Toman (between %s and %s).",
-				sbFormatPrice(shopTopupMin, lang), sbFormatPrice(shopTopupMax, lang))),
+				sbFormatPrice(lo, lang), sbFormatPrice(hi, lang))),
 			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
 	case data == "topup:card":
 		answer()
@@ -535,7 +540,7 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 			if ce, ok := err.(*checkoutError); ok {
 				code = ce.code
 			}
-			rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+			rt.presentHTML(chatID, rt.checkoutErrTextRT(lang, code), inlineKeyboard(sbMainRow(lang)))
 			return true
 		}
 		text := fmt.Sprintf("%s\n\n%s: <code>%s</code>\n%s: <b>%s</b>",
@@ -715,7 +720,7 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 		amount, ok := sbParseAmount(text)
 		lo, hi := rt.topupLimits()
 		if !ok || amount < lo || amount > hi {
-			rt.presentHTML(chatID, "⚠️ "+checkoutErrText(lang, "amount_invalid"),
+			rt.presentHTML(chatID, "⚠️ "+rt.topupAmountText(lang),
 				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
 			return
 		}
@@ -747,7 +752,7 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 			if ce, ok := err.(*checkoutError); ok {
 				code = ce.code
 			}
-			rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+			rt.presentHTML(chatID, rt.checkoutErrTextRT(lang, code), inlineKeyboard(sbMainRow(lang)))
 			return
 		}
 		if fileID != "" {

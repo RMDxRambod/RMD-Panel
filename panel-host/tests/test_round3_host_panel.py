@@ -233,6 +233,7 @@ class Round3Test(unittest.TestCase):
             "POST", "/reseller/settings",
             form={"section": "security",
                   "password": "New-Reseller-Pass-1",
+                  "current_password": "Reseller-Pass-1",
                   "csrf": client.cookies["wpd_csrf"]},
             headers=RESELLER)
         self.assertEqual(resp["status"], 302, resp["body"][:300])

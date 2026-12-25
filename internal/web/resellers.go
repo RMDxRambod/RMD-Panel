@@ -488,11 +488,36 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 // retryable; deleted:true is only reported after the full
 // cascade committed.
 func (ws *WebServer) deleteResellerCascade(reseller *database.Reseller, now int64) error {
-	// The sales lock is held across the transaction so a scoped
-	// bot pass cannot save the tenant's state back afterwards.
+	// Round 14: the delete shares its locks with every operation
+	// that could resurrect the tenant — salesBotMu (bot passes),
+	// the tenant's cap lock (panel client create/edit, reseller
+	// update/settings) and paygMu (bill/credit/debit/sweep) — in
+	// the global order salesBotMu -> cap -> paygMu. The old
+	// sales-only lock let a concurrent PAYG credit or panel edit
+	// save its stale snapshot back over the cascade.
 	ws.salesBotMu.Lock()
+	unlockCaps := lockResellerCaps(reseller.ID)
+	paygMu.Lock()
+	// A gateway callback mid-verification (phase 1 reserved the
+	// attempt, the network verify runs lock-free) must settle or
+	// refund first: deleting now would clear the order/state the
+	// verified money needs to land in. Refuse with a clear,
+	// retryable error instead of stranding the payment.
+	if st, err := ws.loadSalesBotStateForScopeErr(reseller.ID); err == nil && st != nil {
+		for _, o := range st.Orders {
+			if o != nil && o.CallbackInFlightAt > 0 &&
+				now-o.CallbackInFlightAt < callbackInFlightWindowSecs {
+				paygMu.Unlock()
+				unlockCaps()
+				ws.salesBotMu.Unlock()
+				return fmt.Errorf("پرداخت آنلاین این نماینده در حال تأیید است؛ چند لحظه بعد دوباره حذف را امتحان کنید تا پول خریدار گم نشود")
+			}
+		}
+	}
 	err := ws.db.DeleteResellerCascadeAtomic(reseller.ID,
 		salesBotStateKey(reseller.ID), &salesBotState{})
+	paygMu.Unlock()
+	unlockCaps()
 	ws.salesBotMu.Unlock()
 	if err != nil {
 		return err
@@ -544,6 +569,18 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if err := checkDaysCap(in.TrialDays); err != nil {
 		return err
 	}
+	// Round 14: the edit runs under the tenant's cap lock (the
+	// delete cascade takes it too) on a freshly reloaded row. The
+	// old path mutated the caller's snapshot unlocked and upserted
+	// it: an edit racing a delete resurrected the tenant, and two
+	// concurrent edits silently lost each other's fields.
+	unlock := lockResellerCaps(reseller.ID)
+	defer unlock()
+	fresh, err := ws.db.GetReseller(reseller.ID)
+	if err != nil || fresh == nil {
+		return fmt.Errorf("نماینده پیدا نشد؛ ممکن است حذف شده باشد")
+	}
+	*reseller = *fresh
 	if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
 		return internalOpErr(err)
 	}
@@ -565,9 +602,6 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 			return internalOpErr(err)
 		}
 		reseller.PasswordHash = hash
-		if ws.sessions != nil {
-			ws.sessions.DeleteForUser("reseller:" + reseller.ID)
-		}
 	}
 	if has("name") {
 		reseller.Name = in.Name
@@ -613,8 +647,11 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		reseller.SubLocked = *in.SubLocked
 	}
 	reseller.UpdatedAt = now
-	if err := ws.db.SaveReseller(*reseller); err != nil {
+	if err := ws.db.UpdateResellerIfExists(*reseller); err != nil {
 		return internalOpErr(err)
+	}
+	if in.Password != "" && ws.sessions != nil {
+		ws.sessions.DeleteForUser("reseller:" + reseller.ID)
 	}
 	if in.BillingMode != "" {
 		// Under paygMu on the freshest row: the old unlocked
@@ -838,9 +875,14 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	// per reseller; the check re-reads the client set inside it.
 	unlock := lockResellerCaps(reseller.ID)
 	defer unlock()
-	if fresh, err := ws.db.GetReseller(reseller.ID); err == nil && fresh != nil {
-		reseller = fresh
+	// Round 14: a failed reload is a hard stop, never "continue
+	// with the stale object" — that created users (and a wallet)
+	// for a tenant deleted while the request was in flight.
+	fresh, err := ws.db.GetReseller(reseller.ID)
+	if err != nil || fresh == nil {
+		return nil, fmt.Errorf("نماینده پیدا نشد؛ ممکن است حذف شده باشد")
 	}
+	reseller = fresh
 	if err := ws.checkResellerClientCaps(reseller, in, nil, now); err != nil {
 		return nil, err
 	}
@@ -904,14 +946,14 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
-	fresh, err := ws.db.GetClient(raw.ID)
-	if err != nil || fresh == nil {
+	freshClient, err := ws.db.GetClient(raw.ID)
+	if err != nil || freshClient == nil {
 		if err == nil {
 			err = fmt.Errorf("client not found after creation")
 		}
 		return compensate(err)
 	}
-	return fresh, nil
+	return freshClient, nil
 }
 
 // --- reseller login + scoped routes ----------------------------------------------
@@ -1183,6 +1225,10 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		}
 		if fresh, err := ws.db.GetReseller(reseller.ID); err == nil && fresh != nil {
 			reseller = fresh
+		} else {
+			// Deleted mid-edit: never continue on the stale row.
+			httpx.WriteJSONError(w, http.StatusNotFound, "نماینده پیدا نشد؛ ممکن است حذف شده باشد")
+			return
 		}
 		oldNodeID := client.NodeID
 		if !present("node_id") || in.NodeID == "" {
@@ -1334,6 +1380,24 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		present := func(k string) bool { _, ok := raw[k]; return ok }
+		// Round 14: settings edit under the tenant's cap lock (the
+		// delete cascade takes it too) on a freshly reloaded row —
+		// the session snapshot mutated unlocked and upserted, so a
+		// save racing a delete resurrected the tenant and a save
+		// racing an admin edit lost fields. The lock is released
+		// before the Telegram reconcile network calls.
+		unlockCaps := lockResellerCaps(reseller.ID)
+		defer func() {
+			if unlockCaps != nil {
+				unlockCaps()
+			}
+		}()
+		freshRow, err := ws.db.GetReseller(reseller.ID)
+		if err != nil || freshRow == nil || !freshRow.Enabled {
+			httpx.WriteJSONError(w, http.StatusUnauthorized, "Unauthorized: session expired, please login again")
+			return
+		}
+		*reseller = *freshRow
 		// Validate everything rejectable before mutating: an
 		// unknown theme id and a brand change under SubLocked are
 		// explicit errors, never a silent success that kept the
@@ -1453,10 +1517,12 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 			reseller.BotPauseDNS = *in.BotPauseDNS
 		}
 		reseller.UpdatedAt = now
-		saveErr := ws.db.SaveReseller(*reseller)
+		saveErr := ws.db.UpdateResellerIfExists(*reseller)
 		if subDomainLocked {
 			subDomainMu.Unlock()
 		}
+		unlockCaps()
+		unlockCaps = nil
 		if saveErr != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, saveErr)
 			return

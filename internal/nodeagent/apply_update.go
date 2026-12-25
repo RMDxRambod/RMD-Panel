@@ -172,11 +172,23 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 			}
 		}
 	}
+	// Round 14: a power cut after the binary swap but before
+	// the health verdict leaves the NEW binary installed, the
+	// staged meta live and a "pending" line in the root
+	// checksum record (written BEFORE the swap, see below).
+	// That state is not a fresh staging: expiry/anti-downgrade
+	// must not park it as applied/expired without health
+	// proof -- it falls through to the current==want health
+	// check, which records it applied only when healthy and
+	// rolls back to .prev when not.
+	_, pendingSHA := a.readBinarySHARecord()
+	pendingSwap := current == want && pendingSHA == want
 	// Stale staged update (e.g. keep-data reinstall months later)
 	// must not apply: it may predate security fixes in the binary
 	// installed since. 7-day window from staging; a missing
 	// staged_at (0) is not a fresh staging either.
-	if meta.StagedAt == 0 || a.now().Unix()-meta.StagedAt > 7*24*3600 {
+	if !pendingSwap &&
+		(meta.StagedAt == 0 || a.now().Unix()-meta.StagedAt > 7*24*3600) {
 		expireStaged()
 		return fmt.Errorf("staged update %s expired (staged %d); refusing to apply", meta.Version, meta.StagedAt)
 	}
@@ -187,7 +199,7 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	// running is refused and expired; same version (identical
 	// bytes = already applied below, different bytes = a repair
 	// re-issue of the same release) still applies.
-	if rv := runningVersion(); rv != "" {
+	if rv := runningVersion(); rv != "" && !pendingSwap {
 		if _, ok := parseUpdateVersion(rv); ok &&
 			updateVersionNewer(rv, meta.Version) {
 			expireStaged()
@@ -198,7 +210,7 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	// update may have moved the binary past a staged directive
 	// whose version still looks newer than a stale running
 	// version string.
-	if raw, err := os.ReadFile(a.cfg.appliedUpdateMeta()); err == nil {
+	if raw, err := os.ReadFile(a.cfg.appliedUpdateMeta()); err == nil && !pendingSwap {
 		var applied stagedUpdate
 		if err := json.Unmarshal(raw, &applied); err == nil &&
 			applied.Version != "" &&
@@ -220,6 +232,27 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 			_ = a.cfg.recordFailedUpdate(meta)
 			_ = os.Rename(a.cfg.stagedUpdateMeta(),
 				a.cfg.stagedUpdateMeta()+".failed")
+			if pendingSwap {
+				// The swap landed but its health verdict
+				// never did (power cut mid-update): the
+				// new binary is installed and unhealthy,
+				// so finish the interrupted operation --
+				// roll back to the verified .prev the
+				// applier snapshotted before the swap,
+				// re-pin the record to it and prove the
+				// old service healthy. Without this the
+				// node stayed on the broken binary and
+				// every later helper run wedged on the
+				// checksum record.
+				if rbErr := a.rollbackPendingSwap(ctx); rbErr != nil {
+					return fmt.Errorf(
+						"staged update %s was installed by an interrupted update and is not healthy; rollback to the previous binary did not complete: %w",
+						meta.Version, rbErr)
+				}
+				return fmt.Errorf(
+					"staged update %s was installed by an interrupted update, failed the health check and was rolled back to the previous binary",
+					meta.Version)
+			}
 			return fmt.Errorf(
 				"staged update %s is installed but the service is not healthy; not recording it as applied",
 				meta.Version)
@@ -246,6 +279,20 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	}
 	if prevSum, err := fileSHA256(prev); err != nil || prevSum != current {
 		return fmt.Errorf("previous binary backup does not match the running binary, update not started")
+	}
+	// Round 14: pin BOTH checksums in the root record BEFORE
+	// the swap -- line 1 the current binary, line 2
+	// "pending:<new>". The old shape re-pinned only after a
+	// healthy restart, so a power cut between swap and
+	// verdict left the new binary beside the old record and
+	// the root helper refused to execute anything as root:
+	// health/rollback never ran and every later update
+	// wedged the same way. With the pending line the helper
+	// accepts either binary, this applier reaches the
+	// health/rollback decision above, and the record is
+	// collapsed back to one line by whichever verdict lands.
+	if err := a.recordBinarySHAPending(current, want); err != nil {
+		return fmt.Errorf("record pending binary checksum before swap: %w", err)
 	}
 	if err := copyFileAtomicVerified(staged, a.binaryPath, 0o755, want); err != nil {
 		return fmt.Errorf("install staged binary: %w", err)
@@ -566,6 +613,95 @@ func bootTime() time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+// readBinarySHARecord parses the root checksum record:
+// line 1 is the pinned current binary, an optional line 2
+// "pending:<sha>" is the staged binary an interrupted swap
+// may already have installed (round 14). Malformed lines
+// read as empty; the helper applies the same grammar.
+func (a *stagedUpdateApplier) readBinarySHARecord() (string, string) {
+	if a.shaRecord == "" {
+		return "", ""
+	}
+	raw, err := os.ReadFile(a.shaRecord)
+	if err != nil {
+		return "", ""
+	}
+	valid := func(s string) string {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if len(s) != 64 {
+			return ""
+		}
+		if _, err := hex.DecodeString(s); err != nil {
+			return ""
+		}
+		return s
+	}
+	lines := strings.Split(string(raw), "\n")
+	current := ""
+	if len(lines) > 0 {
+		current = valid(lines[0])
+	}
+	pending := ""
+	if len(lines) > 1 {
+		pending = valid(strings.TrimPrefix(
+			strings.TrimSpace(lines[1]), "pending:"))
+		if !strings.HasPrefix(strings.TrimSpace(lines[1]), "pending:") {
+			pending = ""
+		}
+	}
+	return current, pending
+}
+
+// recordBinarySHAPending writes the two-line record (current
+// + pending) atomically before the swap. No-op without a
+// record path (manual runs have no helper to wedge).
+func (a *stagedUpdateApplier) recordBinarySHAPending(current, pending string) error {
+	if a.shaRecord == "" {
+		return nil
+	}
+	for _, sum := range []string{current, pending} {
+		if len(sum) != 64 {
+			return fmt.Errorf("refusing to record malformed binary checksum")
+		}
+		if _, err := hex.DecodeString(sum); err != nil {
+			return fmt.Errorf("refusing to record malformed binary checksum")
+		}
+	}
+	return writeFileAtomic(a.shaRecord,
+		[]byte(current+"\npending:"+pending+"\n"), 0o600)
+}
+
+// rollbackPendingSwap finishes an interrupted swap whose new
+// binary proved unhealthy: restore the .prev snapshot taken
+// before the swap (verified against the record's pinned
+// current line when present), re-pin the record to it and
+// prove the old service healthy.
+func (a *stagedUpdateApplier) rollbackPendingSwap(ctx context.Context) error {
+	prev := a.binaryPath + ".prev"
+	if err := checkELFArch(prev); err != nil {
+		return fmt.Errorf("previous binary backup is not usable: %w", err)
+	}
+	prevSum, err := fileSHA256(prev)
+	if err != nil {
+		return fmt.Errorf("read previous binary backup: %w", err)
+	}
+	if pinned, _ := a.readBinarySHARecord(); pinned != "" &&
+		pinned != prevSum {
+		return fmt.Errorf(
+			"previous binary backup does not match the pinned checksum record; refusing to install it")
+	}
+	if err := copyFileAtomicVerified(prev, a.binaryPath, 0o755, prevSum); err != nil {
+		return fmt.Errorf("restore previous binary: %w", err)
+	}
+	if err := a.recordBinarySHA(prevSum); err != nil {
+		return fmt.Errorf("rolled back but recording binary checksum failed: %w", err)
+	}
+	if err := a.restartAndCheck(ctx, a.now(), ""); err != nil {
+		return fmt.Errorf("rolled back but service still unhealthy: %w", err)
+	}
+	return nil
 }
 
 // recordBinarySHA pins the checksum of the binary now installed

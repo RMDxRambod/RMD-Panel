@@ -811,6 +811,13 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			req.PayMethod, req.GatewayID, req.Receipt)
 		rt.miniAppOrderResult(writeJSON, lang, order, payURL, note, err)
 	case "topup":
+		if lo, hi := rt.topupLimits(); req.Amount < lo || req.Amount > hi {
+			writeJSON(http.StatusOK, map[string]any{
+				"ok": false, "error": "amount_invalid",
+				"message": rt.topupAmountText(lang), "state": rt.miniAppState(u),
+			})
+			return
+		}
 		order, payURL, note, err := rt.createTopupOrder(u, req.Amount,
 			req.PayMethod, req.GatewayID, req.Receipt)
 		rt.miniAppOrderResult(writeJSON, lang, order, payURL, note, err)
@@ -977,6 +984,7 @@ func (rt *salesBotRuntime) miniAppServers() map[string]any {
 // miniAppState is everything the page renders. No secrets, no other
 // buyers' data, subscription links only for the owner's own subs.
 func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
+	topupLo, topupHi := rt.topupLimits()
 	lang := u.Lang
 	plans := []map[string]any{}
 	for _, p := range rt.enabledPlans() {
@@ -1123,6 +1131,6 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			"link": rt.referralLink(u), "percent": rt.shop().ReferralPercent,
 			"invited": invited, "earned": earned,
 		},
-		"topup_min": shopTopupMin, "topup_max": shopTopupMax,
+		"topup_min": topupLo, "topup_max": topupHi,
 	}
 }

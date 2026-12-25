@@ -27,7 +27,7 @@ import (
 // /api/public-api/*).
 
 type pubIdentity struct {
-	KeyID  string // "master", scoped key id, or "session"
+	KeyID  string // "master", scoped key id, or "session:<username>"
 	Scopes []string
 	// Session marks a dashboard-session caller (vs a key). Minting
 	// an admin-scope key from a bare session requires reauth; a
@@ -108,7 +108,12 @@ func (ws *WebServer) pubAuth(w http.ResponseWriter, r *http.Request, panel bool)
 				pubErr(w, http.StatusTooManyRequests, "rate_limited", "Rate limit exceeded")
 				return nil, false
 			}
-			return &pubIdentity{KeyID: "session", Scopes: []string{publicapi.ScopeAdmin},
+			// Round 14: the idempotency namespace is per-admin
+			// (session:<username>, like the rate-limit key and the
+			// REST router) — a bare "session" let two admins with
+			// the same Idempotency-Key replay each other's money
+			// response instead of running their own operation.
+			return &pubIdentity{KeyID: "session:" + id.Username, Scopes: []string{publicapi.ScopeAdmin},
 				Session: true, Username: id.Username}, true
 		}
 	}

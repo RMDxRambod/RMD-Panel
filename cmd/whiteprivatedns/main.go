@@ -260,6 +260,11 @@ func main() {
 	if *configPath != "" {
 		fileAccess = applyConfigFile(*configPath, serverSettings, dnsSettings, sniSettings, tlsSettings)
 	}
+	// config.json's own IP-mode decision, captured before the
+	// DB record overrides it: healLegacyTLSMode below uses it
+	// to rescue a loopback-only stored record a plain update
+	// already migrated the file away from (round 14).
+	fileTLSIPMode := tlsSettings.IPMode && tlsSettings.Domain == ""
 
 	// Persisted database settings (if any) override file defaults. Load every
 	// authoritative record before any bootstrap write or service construction.
@@ -308,6 +313,13 @@ func main() {
 	); err != nil {
 		log.Printf("[Main] TLS mode marker not applied (applied=%v): %v; panel keeps the stored TLS mode", applied, err)
 	}
+	// Legacy rescue (round 14): an example-domain or
+	// loopback-only stored record (with config.json already
+	// migrated to ip_mode by a plain update) heals to IP
+	// mode and persists, instead of binding loopback
+	// forever while every update rolls back into it.
+	healLegacyTLSMode(tlsSettings, fileTLSIPMode,
+		func(s *database.TLSSettings) error { return db.SetSetting("tls", s) })
 
 	// Default internal node (1.0.38): the panel's own engine appears
 	// in the Nodes list from the first install / by migration, can be
@@ -367,10 +379,6 @@ func main() {
 		log.Printf("[Main] Default internal node: enabled=%v (disable it in Nodes to free 53/80/443 for a separate node)", g.Enabled)
 	}
 
-	if isExampleDomain(tlsSettings.Domain) {
-		tlsSettings.Domain = ""
-		tlsSettings.PanelHTTPS = false
-	}
 	if isExampleDomain(subscriptionSettings.Domain) {
 		subscriptionSettings.Domain = ""
 	}

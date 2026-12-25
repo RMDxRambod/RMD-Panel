@@ -859,7 +859,8 @@ class NodeModeTest(unittest.TestCase):
         resp = rc.post_form("/reseller/settings", {
             "brand_name": "MyBrand", "neon_color": "#00ff88",
             "bot_username": "@MyBrandBot",
-            "bot_token": "654321:another-fake-token", "password": ""})
+            "bot_token": "654321:another-fake-token", "password": "",
+            "current_password": "password123"})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         page = rc.get("/reseller/settings")["body"]
         self.assertIn("MyBrand", page)
@@ -1035,7 +1036,10 @@ class SubscriptionThemeDomainTest(unittest.TestCase):
         self.txt_records = {}
         self.client = make_client(
             self, now_fn=lambda: self.clock[0],
-            dns_txt_resolver=lambda name: self.txt_records.get(name, []),
+            dns_record_resolver=lambda name, rtype: (
+                self.txt_records.get(name, []) if rtype == "TXT"
+                else ["panel.real.example"] if rtype == "CNAME"
+                else []),
             tls_checker=lambda domain: True,
             theme_fetcher=lambda url: (
                 "<html><body><h1>{{ user.username }}</h1>"
@@ -1125,8 +1129,20 @@ class SubscriptionThemeDomainTest(unittest.TestCase):
                       (self.reseller["id"],))[0]
         self.assertEqual(row["sub_domain_status"], "failed")
         self.txt_records["_rmd-verify.sub.brandone.example"] = [token]
-        self.assertEqual(self.rc.post_form(
-            "/reseller/settings/check-domain", {})["status"], 302)
+        # Round 14: verified also needs CNAME+TLS; point the
+        # panel domain at the CNAME target the resolver returns.
+        self.client.app.panel_app.cfg["central_url"] = (
+            "https://panel.real.example")
+        import app as master
+        conn = sqlite3.connect(self.client.db_path)
+        conn.row_factory = sqlite3.Row
+        master.run_domain_check(
+            self.client.app.panel_app, conn,
+            master.get_reseller(conn, self.reseller["id"]))
+        conn.commit()
+        conn.close()
+        self.client.app.panel_app.cfg["central_url"] = (
+            "https://panel.example.com")
         row = self.db("SELECT * FROM resellers WHERE id=?",
                       (self.reseller["id"],))[0]
         self.assertEqual(row["sub_domain_status"], "verified")

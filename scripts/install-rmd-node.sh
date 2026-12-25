@@ -290,11 +290,15 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         اتصالِ ساخته‌شدهٔ بدون کد را با کد خودش وصل می‌کند؛
                         اگر پنلش ثبت نشده باشد آدرس پنل همان مشتری هم
                         پرسیده می‌شود.
-  sudo bash install-rmd-node.sh reinstall [--name <نام>] [--dry-run]
+  sudo bash install-rmd-node.sh reinstall [--name <نام>] [--yes] [--dry-run]
                         نصب مجدد همان نود نصب‌شده با حفظ هویت و اتصال‌ها
                         و مصرف و زمان باقی‌مانده؛ کد تازه و تأیید دوباره
                         لازم نیست. --name می‌تواند اسم نود/اتصال باشد؛
                         بدون آن نمونه خودکار پیدا می‌شود.
+                        فرم آماده پشت دکمهٔ ربات فروشنده (خریدار فقط
+                        دکمه می‌زند؛ ربات روی سرور نود اجرا می‌کند،
+                        کاملاً غیرتعاملی و بدون stdin/tty):
+  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes
   sudo bash install-rmd-node.sh update [--name <نام>]  (آپدیت پنل خودکار اعمال می‌شود؛ این برای دستی است)
   sudo bash install-rmd-node.sh restart [--name <نام>]
   sudo bash install-rmd-node.sh status --name <نام> [--gateway <نام-gateway>]
@@ -340,7 +344,10 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         دوباره با همان نام ممکن باشد (کد/credential
                         اتصال حذف‌شده پاک می‌شود)
   --purge               در uninstall نمونه، کاربر سیستمی نمونه هم حذف شود
-  --yes                 بدون پرسش تأیید ادامه بده
+  --yes                 کاملاً غیرتعاملی: هیچ پرسش/تأییدی خوانده
+                        نمی‌شود (برای اجرای ربات روی سرور نود)؛ اگر
+                        ورودی لازم باشد خطای روشن با کد خروج غیرصفر
+                        داده می‌شود، نه انتظار ورودی
   --lines <عدد>         تعداد خط لاگ (پیش‌فرض 80)
   -h, --help            همین راهنما
 
@@ -517,12 +524,25 @@ verify_instance_binary() {
     fi
     if [ -f "${INST_ETC}/binary.sha256" ] \
         && [ ! -L "${INST_ETC}/binary.sha256" ]; then
-        local want got
-        want="$(tr -d '[:space:]' < "${INST_ETC}/binary.sha256")"
+        local want pending got
+        want="$(sed -n '1p' "${INST_ETC}/binary.sha256" | tr -d '[:space:]')"
+        # Round 14: line 2 "pending:<sha>" is the staged
+        # binary an interrupted swap may have installed;
+        # either checksum is the proven root-owned binary.
+        pending="$(sed -n '2p' "${INST_ETC}/binary.sha256" | tr -d '[:space:]')"
+        case "${pending}" in
+            pending:*) pending="${pending#pending:}" ;;
+            "") : ;;
+            *) return 1 ;;
+        esac
         case "${want}" in *[!0-9a-f]*|"") return 1 ;; esac
         [ "${#want}" -eq 64 ] || return 1
+        if [ -n "${pending}" ]; then
+            case "${pending}" in *[!0-9a-f]*) return 1 ;; esac
+            [ "${#pending}" -eq 64 ] || return 1
+        fi
         got="$(sha256sum "${bin}" | awk '{print $1}')"
-        [ "${got}" = "${want}" ] || return 1
+        [ "${got}" = "${want}" ] || [ "${got}" = "${pending}" ] || return 1
     fi
     return 0
 }
@@ -1178,6 +1198,12 @@ random_hex() {
 ask() { # ask <پیام> <مخفی:0/1> -> ASK_VALUE
     local prompt="$1" secret="${2:-0}"
     ASK_VALUE=""
+    # --yes is the robot form (the seller's bot runs the
+    # command on the node server; the buyer only taps a
+    # button): never read stdin or /dev/tty, never wait.
+    # Callers that need a value fail with a clear message
+    # and a non-zero exit instead of hanging on a prompt.
+    [ "${ASSUME_YES:-0}" = "1" ] && return 0
     # فقط در اجرای تعاملی پرسیده می‌شود تا اجرای غیرتعاملی/تست گیر نکند.
     # وقتی اسکریپت با curl پایپ شده، stdin پایپ است ولی ترمینال واقعی
     # همان /dev/tty است؛ آدرس پنل و کد هم باید از همان‌جا پرسیده شوند.
@@ -1584,6 +1610,62 @@ check_port() { # check_port <proto> <port> <label>
     fi
 }
 
+# Round 14: manifest lost/corrupt but node.json + credential
+# healthy is a recoverable instance, not a foreign collision
+# and not "not found". Identity proof: node.json is a real
+# file naming this instance (or carrying panels[]) AND a
+# credential (or stored join code) exists in its data dirs.
+instance_credential_present() { # instance_credential_present <dir>
+    local f
+    for f in "$1/data/node-credential.json" "$1/data/credential.json" \
+             "$1"/data/panels/*/node-credential.json \
+             "$1"/data/panels/*/credential.json; do
+        [ -f "${f}" ] && [ ! -L "${f}" ] && [ -s "${f}" ] && return 0
+    done
+    for f in "$1"/data/panels/*/join-code; do
+        [ -f "${f}" ] && [ ! -L "${f}" ] && [ -s "${f}" ] && return 0
+    done
+    return 1
+}
+
+# config_string_field <node.json> <key>: first string value.
+config_string_field() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+        "$1" 2>/dev/null | head -n 1
+}
+
+instance_recoverable() { # instance_recoverable <dir> <name>
+    local dir="$1" name="$2" cfg="$1/node.json"
+    [ -d "${dir}" ] && [ ! -L "${dir}" ] || return 1
+    [ -f "${cfg}" ] && [ ! -L "${cfg}" ] && [ -s "${cfg}" ] || return 1
+    instance_credential_present "${dir}" || return 1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "${cfg}" "${name}" <<'PYEOF' 2>/dev/null
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+if not isinstance(cfg, dict):
+    raise SystemExit(1)
+name = sys.argv[2]
+panels = cfg.get("panels")
+if cfg.get("name") == name:
+    raise SystemExit(0)
+if isinstance(panels, list) and panels and all(
+        isinstance(e, dict) and e.get("name") and
+        str(e.get("panel_url") or "").startswith("https://")
+        for e in panels):
+    raise SystemExit(0)
+raise SystemExit(1)
+PYEOF
+        return $?
+    fi
+    [ "$(config_string_field "${cfg}" name)" = "${name}" ] \
+        || grep -q '"panels"' "${cfg}" 2>/dev/null
+}
+
 # نمونه‌های RMD موجود روی همین سرور (از روی manifestها؛ فقط خواندن).
 scan_instances() {
     local dir manifest iname imode iip
@@ -1632,8 +1714,12 @@ CONN_GATEWAY=""
 CONN_COUNT=0
 find_panel_connection() { # find_panel_connection <node-name>
     CONN_GATEWAY=""; CONN_COUNT=0
-    local iname imode iip
-    while IFS="$(printf '\t')" read -r iname imode iip; do
+    local iname ikind
+    # Round 14: keep-data and manifest-lost (recovered)
+    # gateways too -- `reinstall --name <connection>` on a
+    # keep-data gateway used to report the connection as
+    # not found because only manifest instances were scanned.
+    while IFS="$(printf '\t')" read -r iname ikind; do
         [ -n "${iname}" ] || continue
         instance_paths "${iname}"
         load_panels
@@ -1642,7 +1728,7 @@ find_panel_connection() { # find_panel_connection <node-name>
             [ -n "${CONN_GATEWAY}" ] || CONN_GATEWAY="${iname}"
         fi
     done <<EOF_FIND_CONN
-$(scan_instances)
+$(scan_reinstall_candidates)
 EOF_FIND_CONN
     [ "${CONN_COUNT}" -ge 1 ]
 }
@@ -1668,26 +1754,40 @@ EOF_FIND_LEGACY
 # فیلدهای manifest نمونهٔ جاری در متغیرهای سراسری (برای بازنویسی manifest
 # بدون از دست دادن IP/دامنه/سقف‌ها وقتی فقط یک اتصال عوض شده است).
 load_manifest_fields() {
-    MODE="$(manifest_get "${INST_MANIFEST}" mode)"
+    # Round 14: keep-data / manifest-lost instances read
+    # their fields from the keep-data marker or node.json
+    # instead of dying on an empty manifest.
+    local manifest_src="${INST_MANIFEST}"
+    if [ ! -f "${manifest_src}" ] && [ -f "${INST_KEEP_DATA_FILE}" ]; then
+        manifest_src="${INST_KEEP_DATA_FILE}"
+    fi
+    MODE="$(manifest_get "${manifest_src}" mode)"
+    if [ -z "${MODE}" ]; then
+        MODE="$(config_string_field "${INST_CONFIG}" mode)"
+    fi
     [ "${MODE}" = "gateway" ] || MODE="standalone"
     if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then MODE="gateway"; fi
-    BIND_IP="$(manifest_get "${INST_MANIFEST}" ip)"
-    IP_SOURCE="$(manifest_get "${INST_MANIFEST}" ip_source)"
+    BIND_IP="$(manifest_get "${manifest_src}" ip)"
+    [ -n "${BIND_IP}" ] || BIND_IP="$(config_string_field "${INST_CONFIG}" bind_ip)"
+    IP_SOURCE="$(manifest_get "${manifest_src}" ip_source)"
     [ -n "${IP_SOURCE}" ] || IP_SOURCE="existing"
-    PUBLIC_IP="$(manifest_get "${INST_MANIFEST}" public_ip)"
+    PUBLIC_IP="$(manifest_get "${manifest_src}" public_ip)"
+    [ -n "${PUBLIC_IP}" ] || PUBLIC_IP="$(config_string_field "${INST_CONFIG}" public_ip)"
     [ -n "${PUBLIC_IP}" ] || PUBLIC_IP="${BIND_IP}"
-    DOMAIN="$(manifest_get "${INST_MANIFEST}" domain)"
-    DOMAIN_SOURCE="$(manifest_get "${INST_MANIFEST}" domain_source)"
+    DOMAIN="$(manifest_get "${manifest_src}" domain)"
+    [ -n "${DOMAIN}" ] || DOMAIN="$(config_string_field "${INST_CONFIG}" domain)"
+    DOMAIN_SOURCE="$(manifest_get "${manifest_src}" domain_source)"
     [ -n "${DOMAIN_SOURCE}" ] || DOMAIN_SOURCE="existing"
-    INSTANCE_ID="$(manifest_get "${INST_MANIFEST}" instance_id)"
-    CERT_READY="$(manifest_get "${INST_MANIFEST}" cert_ready)"
+    INSTANCE_ID="$(manifest_get "${manifest_src}" instance_id)"
+    [ -n "${INSTANCE_ID}" ] || INSTANCE_ID="$(config_string_field "${INST_CONFIG}" instance_id)"
+    CERT_READY="$(manifest_get "${manifest_src}" cert_ready)"
     case "${CERT_READY}" in 0|1) : ;; *) CERT_READY=0 ;; esac
-    if [ "$(manifest_get "${INST_MANIFEST}" extra_ports)" = "disabled" ]; then
+    if [ "$(manifest_get "${manifest_src}" extra_ports)" = "disabled" ]; then
         DISABLE_EXTRA=1
     fi
-    MEMORY_MAX="$(manifest_get "${INST_MANIFEST}" memory_max)"
+    MEMORY_MAX="$(manifest_get "${manifest_src}" memory_max)"
     [ -n "${MEMORY_MAX}" ] || MEMORY_MAX="768M"
-    CPU_QUOTA="$(manifest_get "${INST_MANIFEST}" cpu_quota)"
+    CPU_QUOTA="$(manifest_get "${manifest_src}" cpu_quota)"
     [ -n "${CPU_QUOTA}" ] || CPU_QUOTA="100%"
     # Round 13: manifest fields are validated where they are
     # loaded, before any consumer writes them into node.json,
@@ -1770,6 +1870,43 @@ disk_report() {
     fi
 }
 
+# پورت‌های واقعی همین نمونه از node.json موجود (round 14):
+# preflight پورت‌های ثابت 53/80/443/853/8443 را چک می‌کرد، پس
+# نمونهٔ کاستوم (allow_nonstandard_ports) یا روی پورت آزاد خودش
+# تعارض الکی می‌گرفت یا تعارض پورت واقعی‌اش دیده نمی‌شد.
+# خروجی: dns http https dot doh game_tls game_xmpp riot_rtm riot_patch
+effective_ports() {
+    local dns=53 http=80 https=443 dot=853 doh=8443
+    local game_tls=5223 game_xmpp=5222 riot_rtm=2099 riot_patch=8393
+    local cfg=""
+    if [ -n "${NAME:-}" ]; then
+        cfg="${ROOT}/opt/rmd-node-${NAME}/node.json"
+    fi
+    if [ -n "${cfg}" ] && [ -f "${cfg}" ] && [ ! -L "${cfg}" ]; then
+        local kv k v
+        while IFS= read -r kv; do
+            k="${kv%%=*}"; v="${kv#*=}"
+            case "${v}" in ''|*[!0-9-]*) continue ;; esac
+            case "${k}" in
+                dns_port) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && dns="${v}" ;;
+                http_port) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && http="${v}" ;;
+                https_port) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && https="${v}" ;;
+                tls_dot_port) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && dot="${v}" ;;
+                tls_doh_port) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && doh="${v}" ;;
+                game_chat_tls_port) game_tls="${v}" ;;
+                game_chat_xmpp_port) game_xmpp="${v}" ;;
+                riot_rtm_port) riot_rtm="${v}" ;;
+                riot_patcher_port) riot_patch="${v}" ;;
+            esac
+        done <<EOF_PORTS
+$(preserved_config_values "${cfg}" 2>/dev/null)
+EOF_PORTS
+    fi
+    printf '%s %s %s %s %s %s %s %s %s' \
+        "${dns}" "${http}" "${https}" "${dot}" "${doh}" \
+        "${game_tls}" "${game_xmpp}" "${riot_rtm}" "${riot_patch}"
+}
+
 # Preflight کامل. اگر تعارض باشد با کد ۲ و گزارش فارسی تمام می‌شود؛ در این
 # مرحله هیچ تغییری روی سرور داده نشده است.
 run_preflight() {
@@ -1810,24 +1947,30 @@ ${BIND_IP}
 
     CONFLICTS=0
     CONFLICT_REPORT=""
+    local pf_dns pf_http pf_https pf_dot pf_doh pf_gtls pf_gxmpp pf_rtm pf_patch
+    read -r pf_dns pf_http pf_https pf_dot pf_doh pf_gtls pf_gxmpp pf_rtm pf_patch \
+        <<EOF_PF_PORTS
+$(effective_ports)
+EOF_PF_PORTS
     info "وضعیت پورت‌های لازم روی ${BIND_IP}:"
-    check_port udp 53 "DNS"
-    check_port tcp 53 "DNS"
-    check_port tcp 80 "HTTP"
-    check_port tcp 443 "HTTPS/SNI"
+    check_port udp "${pf_dns}" "DNS"
+    check_port tcp "${pf_dns}" "DNS"
+    check_port tcp "${pf_http}" "HTTP"
+    check_port tcp "${pf_https}" "HTTPS/SNI"
     if [ "${DISABLE_EXTRA}" = "1" ]; then
-        info "  پورت‌های اضافه (853/8443/5222/5223/2099/8393) خاموش‌اند و گرفته نمی‌شوند."
+        info "  پورت‌های اضافه (${pf_dot}/${pf_doh}/${pf_gxmpp}/${pf_gtls}/${pf_rtm}/${pf_patch}) خاموش‌اند و گرفته نمی‌شوند."
     else
         if command -v openssl >/dev/null 2>&1 || { [ -n "${NAME}" ] && [ -f "${ROOT}/opt/rmd-node-${NAME}/certs/node.crt" ]; }; then
-            check_port tcp 853 "DNS-over-TLS"
-            check_port tcp 8443 "DNS-over-HTTPS"
+            check_port tcp "${pf_dot}" "DNS-over-TLS"
+            check_port tcp "${pf_doh}" "DNS-over-HTTPS"
         else
-            info "  openssl نیست؛ کلید/سرتیفیکیت ساخته نمی‌شود و DoT/DoH (853/8443) خاموش می‌ماند، ولی اتصال و 53/80/443 کار می‌کند."
+            info "  openssl نیست؛ کلید/سرتیفیکیت ساخته نمی‌شود و DoT/DoH (${pf_dot}/${pf_doh}) خاموش می‌ماند، ولی اتصال و ${pf_dns}/${pf_http}/${pf_https} کار می‌کند."
         fi
-        check_port tcp 5222 "چت بازی"
-        check_port tcp 5223 "چت بازی TLS"
-        check_port tcp 2099 "بازی"
-        check_port tcp 8393 "بازی"
+        # -1 یعنی آن شنونده در کانفیگ کاستوم خاموش است.
+        [ "${pf_gxmpp}" -ge 1 ] 2>/dev/null && check_port tcp "${pf_gxmpp}" "چت بازی"
+        [ "${pf_gtls}" -ge 1 ] 2>/dev/null && check_port tcp "${pf_gtls}" "چت بازی TLS"
+        [ "${pf_rtm}" -ge 1 ] 2>/dev/null && check_port tcp "${pf_rtm}" "بازی"
+        [ "${pf_patch}" -ge 1 ] 2>/dev/null && check_port tcp "${pf_patch}" "بازی"
     fi
 
     # نمونهٔ RMD دیگری روی همین IP (حتی اگر الان متوقف باشد) یعنی هنگام
@@ -2173,12 +2316,15 @@ EOF_PRESERVED
     \"doh_port\": ${tls_doh}
   }"
     elif [ "${DISABLE_EXTRA}" != "1" ] && [ "${CERT_READY}" = "1" ]; then
+        # Round 14: custom dot/doh ports survive even when
+        # the cert pair falls back to the instance default
+        # (the old shape rewrote them to 853/8443).
         tls_block=",
   \"tls\": {
     \"cert_file\": \"${INST_DIR_REAL}/certs/node.crt\",
     \"key_file\": \"${INST_DIR_REAL}/certs/node.key\",
-    \"dot_port\": 853,
-    \"doh_port\": 8443
+    \"dot_port\": ${tls_dot},
+    \"doh_port\": ${tls_doh}
   }"
     fi
     local domain_block=""
@@ -2444,19 +2590,34 @@ for _p in "${DIR}" "${DIR}/bin" "${BIN}" "${ETC}" "${RECORD}"; do
         exit 1
     fi
 done
-want="$(cat "${RECORD}" 2>/dev/null | tr -d '[:space:]')"
+want="$(sed -n '1p' "${RECORD}" 2>/dev/null | tr -d '[:space:]')"
+# Round 14: the applier pins "pending:<new sha>" on line 2
+# BEFORE swapping the binary. A power cut after the swap
+# but before the health verdict therefore still lets this
+# helper run the Go health/rollback decision instead of
+# refusing the new binary against the old record forever.
+pending="$(sed -n '2p' "${RECORD}" 2>/dev/null | tr -d '[:space:]')"
+case "${pending}" in
+    pending:*) pending="${pending#pending:}" ;;
+    "") : ;;
+    *) echo "staged update: binary checksum record invalid; nothing changed." >&2; exit 1 ;;
+esac
 case "${want}" in
     *[!0-9a-f]*|"")
         echo "staged update: binary checksum record missing/invalid; re-run the node installer update once to re-pin it. Nothing changed." >&2
         exit 1 ;;
 esac
 [ "${#want}" -eq 64 ] || { echo "staged update: binary checksum record invalid; nothing changed." >&2; exit 1; }
+if [ -n "${pending}" ]; then
+    case "${pending}" in *[!0-9a-f]*) echo "staged update: binary checksum record invalid; nothing changed." >&2; exit 1 ;; esac
+    [ "${#pending}" -eq 64 ] || { echo "staged update: binary checksum record invalid; nothing changed." >&2; exit 1; }
+fi
 tmp="$(mktemp "${ETC}/.apply-bin.XXXXXX")" || exit 1
 trap 'rm -f "${tmp}"' EXIT
 cp -f "${BIN}" "${tmp}" || exit 1
 chmod 0755 "${tmp}"
 got="$(sha256sum "${tmp}" | awk '{print $1}')"
-if [ "${got}" != "${want}" ]; then
+if [ "${got}" != "${want}" ] && [ "${got}" != "${pending}" ]; then
     echo "staged update: installed binary does not match the root checksum record; refusing to execute it as root. Re-run the node installer update to reinstall and re-pin." >&2
     exit 1
 fi
@@ -2696,6 +2857,51 @@ backup_finish() { # backup_finish <final-dir>
     fsync_path "$(dirname "$1")"
 }
 
+# Round 14: a COMPLETE reinstall data snapshot left by a
+# power cut is a recovery set, not scrub trash. The old
+# scrub deleted it on the next run -- exactly when the
+# operator came back to recover. Preserve it under the
+# recovery name (never pruned) and say where it is.
+preserve_reinstall_snapshot() { # preserve_reinstall_snapshot <dir>
+    local recovery="${INST_DIR}/backups/pre-reinstall-recovery-$(date +%Y%m%d-%H%M%S)-$$"
+    if mv -f "$1" "${recovery}" 2>/dev/null; then
+        warn "اسنپ‌شات کامل دادهٔ نصب مجددِ ناتمام (قطع برق/کشتن پروسه) برای بازیابی نگه داشته شد: ${INST_DIR_REAL}/backups/$(basename "${recovery}") — آن را جایی ارسال نکنید؛ دادهٔ فعلی دست نخورد."
+    else
+        warn "اسنپ‌شات کامل دادهٔ نصب مجددِ ناتمام سر جایش ماند: ${INST_DIR_REAL}/backups/$(basename "$1") — آن را جایی ارسال نکنید."
+    fi
+}
+
+# Round 14: data dirs moved aside by an interrupted
+# reinstall rollback (<target>.reinstall-rollback-<pid>).
+# If the target itself is missing, the aside IS the data:
+# put it back. If both exist, preserve the aside under a
+# recovery name instead of leaving/deleting it silently.
+recover_reinstall_asides() {
+    [ -d "${INST_DIR}" ] && [ ! -L "${INST_DIR}" ] || return 0
+    local aside target
+    while IFS= read -r aside; do
+        [ -n "${aside}" ] && [ -d "${aside}" ] && [ ! -L "${aside}" ] || continue
+        case "${aside}" in *.recovery-*) continue ;; esac
+        target="${aside%%.reinstall-rollback-*}"
+        case "${target}" in "${INST_DIR}/"*) : ;; *) continue ;; esac
+        if [ ! -e "${target}" ] && [ ! -L "${target}" ]; then
+            if mv -f "${aside}" "${target}" 2>/dev/null; then
+                warn "پوشهٔ دادهٔ کنارگذاشته‌شدهٔ نصب مجددِ ناتمام به جایش برگشت: ${target#${ROOT}}"
+            else
+                warn "پوشهٔ دادهٔ کنارگذاشته‌شدهٔ نصب مجدد برگردانده نشد و سر جایش ماند: ${aside#${ROOT}} — دستی بررسی کنید."
+            fi
+        else
+            local kept="${aside}.recovery-$(date +%Y%m%d-%H%M%S)-$$"
+            if mv -f "${aside}" "${kept}" 2>/dev/null; then
+                warn "پوشهٔ دادهٔ کنارگذاشته‌شدهٔ نصب مجددِ ناتمام برای بررسی دستی نگه داشته شد: ${kept#${ROOT}} — آن را جایی ارسال نکنید."
+            fi
+        fi
+    done <<EOF_ASIDES
+$(find "${INST_DIR}" -maxdepth 4 -type d -name '*.reinstall-rollback-*' 2>/dev/null)
+EOF_ASIDES
+    return 0
+}
+
 scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
     local except_dir="${1:-}" d f tmp
     if [ -L "${INST_DIR}/backups" ]; then
@@ -2703,8 +2909,9 @@ scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
         return 0
     fi
     backups_dir_safe || return 0
+    recover_reinstall_asides
     for d in "${INST_DIR}/backups"/* "${INST_DIR}/backups"/.snapshot.* \
-             "${INST_DIR}/backups"/.reinstall-data.*; do
+             "${INST_DIR}/backups"/.reinstall-data*; do
         [ -e "${d}" ] || [ -L "${d}" ] || continue
         # Never recurse/truncate through a planted symlink.
         if [ -L "${d}" ]; then rm -f "${d}"; continue; fi
@@ -2716,11 +2923,20 @@ scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
         # rollback source and is removed by the operation itself
         # on success or after a successful rollback restore.
         case "${d}" in
-            */.reinstall-data.*)
+            */.reinstall-data.tmp.*)
+                # Incomplete snapshot (killed mid-copy): never
+                # restorable, holds credential copies: remove.
+                rm -rf "${d}"; continue ;;
+            */.reinstall-data*)
                 [ -n "${REINSTALL_DATA_SNAPSHOT_DIR:-}" ] \
                     && [ "${d}" = "${REINSTALL_DATA_SNAPSHOT_DIR}" ] \
                     && continue
-                rm -rf "${d}"; continue ;;
+                if [ -f "${d}/COMPLETE" ] && [ -f "${d}/entries.tsv" ]; then
+                    preserve_reinstall_snapshot "${d}"
+                else
+                    rm -rf "${d}"
+                fi
+                continue ;;
             *.tmp-*|*/.snapshot.*) rm -rf "${d}"; continue ;;
         esac
         [ -n "${except_dir}" ] && [ "${d}" = "${except_dir}" ] && continue
@@ -3135,12 +3351,23 @@ kept_data_marker_valid() {
 check_foreign_collision() {
     EXISTING=0
     KEPT_DATA=0
+    RECOVERED_MANIFEST=0
     if [ -f "${INST_MANIFEST}" ]; then
         local mname
         mname="$(manifest_get "${INST_MANIFEST}" name)"
-        [ "${mname}" = "${INST_NAME}" ] || die "manifest موجود در ${INST_DIR_REAL} متعلق به نمونهٔ دیگری است؛ چیزی دست نخورد."
-        EXISTING=1
-        return 0
+        if [ "${mname}" = "${INST_NAME}" ]; then
+            EXISTING=1
+            return 0
+        fi
+        # Corrupt manifest, healthy node.json + credential:
+        # recover this instance instead of dead-ending.
+        if instance_recoverable "${INST_DIR}" "${INST_NAME}"; then
+            EXISTING=1
+            RECOVERED_MANIFEST=1
+            warn "manifest نمونهٔ «${INST_NAME}» خراب است ولی node.json و credential سالم‌اند؛ نمونه از روی همان‌ها بازیابی و manifest از نو نوشته می‌شود."
+            return 0
+        fi
+        die "manifest موجود در ${INST_DIR_REAL} متعلق به نمونهٔ دیگری است؛ چیزی دست نخورد."
     fi
     if kept_data_marker_valid; then
         # نصب دوبارهٔ همان نام بعد از uninstall --keep-data: پوشه، کانفیگ
@@ -3149,6 +3376,12 @@ check_foreign_collision() {
         # می‌دهد. یونیت/etc در uninstall پاک شده‌اند و از نو ساخته می‌شوند.
         EXISTING=1
         KEPT_DATA=1
+        return 0
+    fi
+    if instance_recoverable "${INST_DIR}" "${INST_NAME}"; then
+        EXISTING=1
+        RECOVERED_MANIFEST=1
+        warn "manifest نمونهٔ «${INST_NAME}» پیدا نشد ولی node.json و credential سالم‌اند؛ نمونه از روی همان‌ها بازیابی و manifest از نو نوشته می‌شود."
         return 0
     fi
     if [ -e "${INST_DIR}" ] || [ -e "${INST_UNIT_FILE}" ] || [ -e "${INST_UPDATE_UNIT_FILE}" ] || [ -e "${INST_UPDATE_PATH_FILE}" ] || [ -e "${INST_ETC}" ]; then
@@ -3703,7 +3936,10 @@ cmd_install() {
         if [ -e "${INST_DIR}" ] || [ -e "${INST_UNIT_FILE}" ] || [ -e "${INST_ETC}" ]; then
             check_foreign_collision
         fi
-        if find_panel_connection "${NAME}"; then
+        # Round 14: a recoverable own instance (manifest lost,
+        # node.json+credential healthy) is an existing install,
+        # not a connection to add to some gateway.
+        if [ "${EXISTING:-0}" != "1" ] && find_panel_connection "${NAME}"; then
             if [ "${CONN_COUNT}" -gt 1 ]; then
                 die "نود «${NAME}» روی چند gateway هست؛ gateway را مشخص کنید: install --gateway <نام-gateway> --name ${NAME}. چیزی تغییر نکرد و کد مصرف نشد."
             fi
@@ -3721,7 +3957,7 @@ cmd_install() {
             resolve_bind_ip
             probe_ip="${BIND_IP}"
         fi
-        if find_instance_on_ip "${probe_ip}" "${NAME}"; then
+        if [ "${EXISTING:-0}" != "1" ] && find_instance_on_ip "${probe_ip}" "${NAME}"; then
             if [ "${FOUND_INSTANCE_COUNT}" -gt 1 ]; then
                 die "روی IP ${probe_ip} چند نمونهٔ RMD ثبت شده است؛ gateway را مشخص کنید: install --gateway <نام-gateway> --name ${NAME}. چیزی تغییر نکرد و کد مصرف نشد."
             fi
@@ -3735,6 +3971,9 @@ cmd_install() {
         reset_panels
     fi
     check_foreign_collision
+    if [ "${EXISTING}" = "1" ] && [ ! -f "${INST_CONFIG}" ]; then
+        recover_missing_node_config || true
+    fi
     local cfg_snapshot
     cfg_snapshot="$(config_snapshot_hash)"
     load_panels
@@ -3753,7 +3992,12 @@ cmd_install() {
     [ "${KEPT_DATA}" = "1" ] && manifest_src="${INST_KEEP_DATA_FILE}"
     if [ "${EXISTING}" = "1" ]; then
         old_mode="$(manifest_get "${manifest_src}" mode)"
+        [ -n "${old_mode}" ] || old_mode="$(config_string_field "${INST_CONFIG}" mode)"
+        # node.json calls a standalone instance "dedicated";
+        # the installer/manifest vocabulary is "standalone".
+        [ "${old_mode}" = "dedicated" ] && old_mode="standalone"
         old_ip="$(manifest_get "${manifest_src}" ip)"
+        [ -n "${old_ip}" ] || old_ip="$(config_string_field "${INST_CONFIG}" bind_ip)"
         if [ "${MODE_GIVEN}" != "1" ] && [ -n "${old_mode}" ]; then
             MODE="${old_mode}"
         fi
@@ -3762,13 +4006,21 @@ cmd_install() {
         fi
         if [ "${DOMAIN_GIVEN}" != "1" ] && [ "${NO_DOMAIN}" != "1" ] && [ -z "${DOMAIN}" ]; then
             DOMAIN="$(manifest_get "${manifest_src}" domain)"
+            [ -n "${DOMAIN}" ] || DOMAIN="$(config_string_field "${INST_CONFIG}" domain)"
         fi
         if [ -z "${PUBLIC_IP}" ]; then
             PUBLIC_IP="$(manifest_get "${manifest_src}" public_ip)"
+            [ -n "${PUBLIC_IP}" ] || PUBLIC_IP="$(config_string_field "${INST_CONFIG}" public_ip)"
         fi
         INSTANCE_ID="$(manifest_get "${manifest_src}" instance_id)"
         if [ "${DISABLE_EXTRA_GIVEN}" != "1" ] \
             && [ "$(manifest_get "${manifest_src}" extra_ports)" = "disabled" ]; then
+            DISABLE_EXTRA=1
+        fi
+        if [ "${RECOVERED_MANIFEST:-0}" = "1" ] \
+            && [ "${DISABLE_EXTRA_GIVEN}" != "1" ] \
+            && grep -Eq '"game_chat_tls_port"[[:space:]]*:[[:space:]]*-1' "${INST_CONFIG}" 2>/dev/null \
+            && ! grep -q '"tls"' "${INST_CONFIG}" 2>/dev/null; then
             DISABLE_EXTRA=1
         fi
         if [ "${MEMORY_GIVEN}" != "1" ] && [ -n "$(manifest_get "${manifest_src}" memory_max)" ]; then
@@ -4310,14 +4562,25 @@ apply_staged_update() {
     local bin="${INST_DIR}/bin/rmd-node"
     local record="${INST_ETC}/binary.sha256"
     [ -f "${bin}" ] || die "باینری فعلی نمونه پیدا نشد؛ آپدیت اعمال نشد."
-    local want got
-    want="$(cat "${record}" 2>/dev/null | tr -d '[:space:]')"
+    local want pending got
+    want="$(sed -n '1p' "${record}" 2>/dev/null | tr -d '[:space:]')"
+    pending="$(sed -n '2p' "${record}" 2>/dev/null | tr -d '[:space:]')"
+    case "${pending}" in
+        pending:*) pending="${pending#pending:}" ;;
+        "") : ;;
+        *) die "رکورد checksum باینری نمونه معتبر نیست؛ آپدیت اعمال نشد." ;;
+    esac
     case "${want}" in
         *[!0-9a-f]*|"")
             die "رکورد checksum باینری نمونه نیست یا معتبر نیست؛ برای نصب دوبارهٔ helper و ثبت checksum اول update نصب‌کننده را بزنید: sudo bash install-rmd-node.sh update --name ${NAME} — آپدیت آماده دست‌نخورده ماند." ;;
     esac
     [ "${#want}" -eq 64 ] \
         || die "رکورد checksum باینری نمونه معتبر نیست؛ آپدیت اعمال نشد."
+    if [ -n "${pending}" ]; then
+        case "${pending}" in *[!0-9a-f]*) die "رکورد checksum باینری نمونه معتبر نیست؛ آپدیت اعمال نشد." ;; esac
+        [ "${#pending}" -eq 64 ] \
+            || die "رکورد checksum باینری نمونه معتبر نیست؛ آپدیت اعمال نشد."
+    fi
     if [ -L "${INST_ETC}" ] || [ -L "${bin}" ] \
         || [ -L "${INST_DIR}" ] || [ -L "${INST_DIR}/bin" ]; then
         die "مسیر باینری نمونه symlink است و به‌عنوان root اجرا نشد؛ چیزی تغییر نکرد."
@@ -4330,7 +4593,7 @@ apply_staged_update() {
         || { rm -f "${copy_tmp}"; die "کپی باینری فعلی برای اعمال آپدیت ساخته نشد؛ چیزی تغییر نکرد."; }
     chmod 0755 "${copy_tmp}"
     got="$(sha256sum "${copy_tmp}" | awk '{print $1}')"
-    if [ "${got}" != "${want}" ]; then
+    if [ "${got}" != "${want}" ] && [ "${got}" != "${pending}" ]; then
         rm -f "${copy_tmp}"
         die "باینری نصب‌شده با رکورد checksum روت نمی‌خواند و به‌عنوان root اجرا نشد؛ با update نصب‌کننده باینری را دوباره نصب و ثبت کنید: sudo bash install-rmd-node.sh update --name ${NAME}"
     fi
@@ -4436,12 +4699,28 @@ scan_reinstall_candidates() {
             if valid_name "${iname}" \
                 && [ "${dir}" = "${ROOT}/opt/rmd-node-${iname}" ]; then
                 printf '%s\tmanifest\n' "${iname}"
+            else
+                iname="$(basename "${dir}")"
+                iname="${iname#rmd-node-}"
+                if valid_name "${iname}" \
+                    && instance_recoverable "${dir}" "${iname}"; then
+                    printf '%s\trecovered\n' "${iname}"
+                fi
             fi
         elif [ -f "${dir}/.rmd-node-keep-data" ]; then
             iname="$(manifest_get "${dir}/.rmd-node-keep-data" name)"
             if valid_name "${iname}" \
                 && [ "${dir}" = "${ROOT}/opt/rmd-node-${iname}" ]; then
                 printf '%s\tkeep-data\n' "${iname}"
+            fi
+        else
+            # Round 14: manifest deleted/corrupt but
+            # node.json + credential healthy.
+            iname="$(basename "${dir}")"
+            iname="${iname#rmd-node-}"
+            if valid_name "${iname}" \
+                && instance_recoverable "${dir}" "${iname}"; then
+                printf '%s\trecovered\n' "${iname}"
             fi
         fi
     done
@@ -4513,6 +4792,115 @@ EOF_REINSTALL_EXPECTED
     return 0
 }
 
+# Round 14: node.json deleted but gateway credentials remain.
+# Rebuild panels[] from the credential dirs: each credential
+# now carries its panel_url (round 14; older files may not).
+# Fallback: the newest backup node.json whose panels cover
+# every credential connection. Only panel_url/instance_id
+# are read from credential files -- never printed, never the
+# credential value. RECOVER_CONN_NAMES lists what was found
+# for the precise failure message.
+RECOVER_CONN_NAMES=""
+recover_missing_node_config() {
+    [ -f "${INST_CONFIG}" ] && return 0
+    RECOVER_CONN_NAMES=""
+    local -a names=() urls=()
+    local cred dir_name url
+    for cred in "${INST_DIR}"/data/panels/*/node-credential.json \
+                "${INST_DIR}"/data/panels/*/credential.json; do
+        [ -f "${cred}" ] && [ ! -L "${cred}" ] || continue
+        dir_name="$(basename "$(dirname "${cred}")")"
+        valid_name "${dir_name}" || continue
+        case " ${names[*]:-} " in *" ${dir_name} "*) continue ;; esac
+        names+=("${dir_name}")
+        url="$(config_string_field "${cred}" panel_url)"
+        urls+=("${url}")
+    done
+    if [ "${#names[@]}" -eq 0 ] \
+        && { [ -f "${INST_CREDENTIAL_FILE}" ] \
+             || [ -f "${INST_DIR}/data/credential.json" ]; }; then
+        local inst_cred="${INST_CREDENTIAL_FILE}"
+        [ -f "${inst_cred}" ] || inst_cred="${INST_DIR}/data/credential.json"
+        names+=("${INST_NAME}")
+        urls+=("$(config_string_field "${inst_cred}" panel_url)")
+    fi
+    RECOVER_CONN_NAMES="${names[*]:-}"
+    [ "${#names[@]}" -gt 0 ] || return 1
+    local i all_urls=1
+    for i in "${!names[@]}"; do
+        case "${urls[$i]}" in
+            https://*) : ;;
+            *) all_urls=0 ;;
+        esac
+    done
+    if [ "${all_urls}" = "1" ]; then
+        local manifest_src="${INST_MANIFEST}"
+        [ -f "${manifest_src}" ] || manifest_src="${INST_KEEP_DATA_FILE}"
+        local bind_ip public_ip domain instance_id mode="standalone"
+        bind_ip="$(manifest_get "${manifest_src}" ip)"
+        [ -n "${bind_ip}" ] || bind_ip="$(config_string_field "${INST_STATUS_FILE}" bind_ip)"
+        public_ip="$(manifest_get "${manifest_src}" public_ip)"
+        [ -n "${public_ip}" ] || public_ip="${bind_ip}"
+        domain="$(manifest_get "${manifest_src}" domain)"
+        instance_id="$(manifest_get "${manifest_src}" instance_id)"
+        [ "${#names[@]}" -gt 1 ] && mode="gateway"
+        valid_ipv4 "${bind_ip}" || return 1
+        local tmp panels_json=""
+        for i in "${!names[@]}"; do
+            [ -n "${panels_json}" ] && panels_json="${panels_json},"
+            panels_json="${panels_json}
+    {\"name\": \"$(json_escape "${names[$i]}")\", \"panel_url\": \"$(json_escape "$(normalize_panel_url "${urls[$i]}")")\", \"data_dir\": \"$(panel_canonical_data_dir "${names[$i]}")\", \"join_code_file\": \"$(panel_canonical_data_dir "${names[$i]}")/join-code\"}"
+        done
+        tmp="$(mktemp "${INST_DIR}/.node.json.XXXXXX")" || return 1
+        cat > "${tmp}" <<EOF_RECOVER_CFG
+{
+  "instance_id": "$(json_escape "${instance_id}")",
+  "mode": "${mode}",
+  "name": "$(json_escape "${INST_NAME}")",
+  "panels": [${panels_json}
+  ],
+  "bind_ip": "$(json_escape "${bind_ip}")",
+  "public_ip": "$(json_escape "${public_ip}")"$([ -n "${domain}" ] && printf ',\n  "domain": "%s"' "$(json_escape "${domain}")"),
+  "data_dir": "${INST_DIR_REAL}/data"
+}
+EOF_RECOVER_CFG
+        chmod 0600 "${tmp}"
+        chown "${INST_USER}:${INST_USER}" "${tmp}" 2>/dev/null || true
+        fsync_path "${tmp}"
+        mv -f "${tmp}" "${INST_CONFIG}" || { rm -f "${tmp}"; return 1; }
+        fsync_path "${INST_DIR}"
+        warn "node.json نمونهٔ «${INST_NAME}» پیدا نشد؛ اتصال‌ها (${RECOVER_CONN_NAMES}) از credentialهای خودشان بازسازی شدند و هویت و زمان باقی‌مانده دست نخورد."
+        return 0
+    fi
+    # Older credentials without panel_url: newest backup
+    # node.json covering every credential connection.
+    local backup_cfg
+    # shellcheck disable=SC2012
+    for backup_cfg in $(ls -1dt "${INST_DIR}/backups"/*/node.json 2>/dev/null); do
+        [ -f "${backup_cfg}" ] && [ ! -L "${backup_cfg}" ] || continue
+        local covers=1
+        for i in "${!names[@]}"; do
+            grep -q "\"name\"[[:space:]]*:[[:space:]]*\"${names[$i]}\"" \
+                "${backup_cfg}" 2>/dev/null || covers=0
+        done
+        [ "${covers}" = "1" ] || continue
+        grep -q '"panel_url"' "${backup_cfg}" 2>/dev/null || continue
+        local tmp2
+        tmp2="$(mktemp "${INST_DIR}/.node.json.XXXXXX")" || return 1
+        if cp -f "${backup_cfg}" "${tmp2}" && cmp -s "${backup_cfg}" "${tmp2}"; then
+            chmod 0600 "${tmp2}"
+            chown "${INST_USER}:${INST_USER}" "${tmp2}" 2>/dev/null || true
+            fsync_path "${tmp2}"
+            mv -f "${tmp2}" "${INST_CONFIG}" || { rm -f "${tmp2}"; return 1; }
+            fsync_path "${INST_DIR}"
+            warn "node.json نمونهٔ «${INST_NAME}» پیدا نشد؛ از بکاپ ${backup_cfg#${ROOT}} برگردانده شد تا اتصال‌ها (${RECOVER_CONN_NAMES}) با همان credential خودشان ادامه دهند."
+            return 0
+        fi
+        rm -f "${tmp2}"
+    done
+    return 1
+}
+
 cmd_reinstall() {
     require_root
     # نصب مجدد تنظیمات نمونه را عوض نمی‌کند؛ گزینه‌ای که هویت/IP/حالت/
@@ -4571,8 +4959,20 @@ EOF_REINSTALL_CANDIDATES
     elif [ "${#candidates[@]}" -eq 1 ]; then
         target="${candidates[0]}"
     else
-        # چند نمونه: انتخاب روشن. در ترمینال شماره پرسیده می‌شود؛
-        # غیرتعاملی لیست و دستور دقیق هر نمونه داده و متوقف می‌شود.
+        # چند نمونه بدون --name: اجرای غیرتعاملی (ربات فروشنده
+        # با --yes، یا بدون ترمینال) هرگز لیست انتخابی و انتظار
+        # ورودی ندارد؛ خطای روشن با کد خروج غیرصفر و دستور دقیق
+        # هر نمونه داده می‌شود تا ربات همان نود خریدار را هدف
+        # بگیرد. انتخاب شماره‌ای فقط برای انسان در ترمینال است.
+        if [ "${ASSUME_YES}" = "1" ] \
+            || ! { [ -t 0 ] || (exec 3<>/dev/tty) 2>/dev/null; }; then
+            local list_cmds="" c
+            for c in "${candidates[@]}"; do
+                list_cmds="${list_cmds}
+  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name ${c} --yes"
+            done
+            die "روی این سرور چند نمونهٔ نود هست و اسم نمونه داده نشده است؛ در اجرای غیرتعاملی نمونه‌ای انتخاب نشد و چیزی تغییر نکرد. دستور دقیق پشت دکمه برای هر نود:${list_cmds}"
+        fi
         info "روی این سرور چند نمونهٔ نود نصب شده است:"
         local i
         for i in "${!candidates[@]}"; do
@@ -4620,10 +5020,16 @@ EOF_REINSTALL_CANDIDATES
     instance_paths "${NAME}"
     check_foreign_collision
     [ "${EXISTING}" = "1" ] || reinstall_not_found "${NAME}"
+    if [ ! -f "${INST_CONFIG}" ]; then
+        recover_missing_node_config || true
+    fi
     VALIDATE_CONFIG=1
     load_panels
     if [ ! -f "${INST_CONFIG}" ]; then
-        die "کانفیگ نود «${NAME}» (${INST_DIR_REAL}/node.json) پیدا نشد؛ هویت و اتصال این نود قابل بازیابی نیست و چیزی تغییر نکرد. اگر دادهٔ نود پاک شده است، نصب اولیه با کد تازه لازم است:
+        if [ -n "${RECOVER_CONN_NAMES:-}" ]; then
+            die "کانفیگ نود «${NAME}» (${INST_DIR_REAL}/node.json) پیدا نشد ولی credential اتصال‌ها سالم مانده است: ${RECOVER_CONN_NAMES}. آدرس پنل این اتصال‌ها نه در credential قدیمی هست نه در بکاپ‌های ${INST_DIR_REAL}/backups، پس اتصال‌ها خودکار بازسازی نشدند و چیزی تغییر نکرد و credentialها دست نخوردند. راه خروج: node.json را از بکاپ برگردانید، یا آدرس پنل هر اتصال را از فروشنده بگیرید و node.json را با همان panels[] بسازید و دوباره بزنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} — کد تازه نزنید؛ ثبت تازه زمان باقی‌مانده را از نو شروع می‌کند."
+        fi
+        die "کانفیگ نود «${NAME}» (${INST_DIR_REAL}/node.json) پیدا نشد و credential سالمی هم برای بازسازی اتصال نیست؛ چیزی تغییر نکرد. اگر دادهٔ نود پاک شده است، نصب اولیه با کد تازه لازم است:
   ${REINSTALL_INSTALL_COMMAND}"
     fi
     if [ "${#PANEL_NAMES[@]}" -eq 0 ] && [ -f "${INST_CREDENTIAL_FILE}" ]; then
@@ -5466,6 +5872,8 @@ cmd_uninstall() {
     confirm "نمونهٔ «${NAME}» (${mode}) حذف شود؟ فقط سرویس و فایل‌های همین نمونه پاک می‌شود." \
         || die "حذف لغو شد؛ چیزی تغییر نکرد."
 
+    local was_active=0
+    systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
     # Stop watcher, updater and service and PROVE they stopped before
     # deleting anything: a running updater could reinstall the binary
     # mid-uninstall, and a service that ignored stop would keep
@@ -5482,6 +5890,51 @@ cmd_uninstall() {
     # resurrect the daemon over half-deleted files.
     if systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
         die "سرویس نمونه دوباره دستی فعال شده است؛ حذف متوقف شد و چیزی پاک نشد. اول سرویس را متوقف کنید و دوباره اجرا کنید."
+    fi
+    # Round 14: full delete archives BEFORE the unit files
+    # and etc dir are removed. The old order deleted them
+    # first and then, when the archive failed, claimed
+    # "nothing was deleted" over a half-uninstalled node.
+    # On archive failure the units are re-enabled and the
+    # service restarted if it was running, and the message
+    # says exactly that.
+    local archive_file=""
+    if [ "${KEEP_DATA}" != "1" ]; then
+        local archive_dir="${ROOT}/root/rmd-node-backups"
+        mkdir -p "${archive_dir}" 2>/dev/null || true
+        chmod 0700 "${archive_dir}" 2>/dev/null || true
+        archive_file="$(mktemp "${archive_dir}/rmd-node-${NAME}-$(date +%Y%m%d%H%M%S)-XXXXXX.tar.gz" 2>/dev/null || true)"
+        local archive_ok=0
+        if [ -n "${archive_file}" ]; then
+            chmod 0600 "${archive_file}"
+            local -a archive_members=("opt/rmd-node-${NAME}")
+            [ -e "${INST_ETC}" ] && archive_members+=("etc/rmd-node-${NAME}")
+            local _unit_file
+            for _unit_file in "${INST_UNIT}" "${INST_UPDATE_UNIT}" "${INST_UPDATE_PATH_UNIT}"; do
+                [ -e "${ROOT}/etc/systemd/system/${_unit_file}" ] \
+                    && archive_members+=("etc/systemd/system/${_unit_file}")
+            done
+            if tar -czf "${archive_file}" \
+                    --exclude='*/join-code' --exclude='join-code' \
+                    --exclude='*/panel-join-code' --exclude='panel-join-code' \
+                    -C "${ROOT:-/}" "${archive_members[@]}" 2>/dev/null \
+                && tar -tzf "${archive_file}" >/dev/null 2>&1; then
+                archive_ok=1
+                fsync_path "${archive_file}"
+            fi
+        fi
+        if [ "${archive_ok}" != "1" ]; then
+            [ -n "${archive_file}" ] && rm -f "${archive_file}"
+            systemctl enable "${INST_UNIT}" "${INST_UPDATE_UNIT}" \
+                "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+            if [ "${was_active}" = "1" ]; then
+                systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
+            fi
+            die "آرشیو پیش از حذف کامل نشد؛ حذف انجام نشد، یونیت‌ها و etc و دادهٔ نمونه سر جایشان ماندند و سرویس دوباره فعال شد. فضای دیسک /root را بررسی کنید و دوباره اجرا کنید."
+        fi
+        if systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
+            die "سرویس نمونه دوباره دستی فعال شده است؛ حذف متوقف شد و یونیت‌ها و داده پاک نشدند. آرشیو پیش از حذف در ${archive_file#${ROOT}} ماند."
+        fi
     fi
     rm -f "${INST_UNIT_FILE}" "${INST_UPDATE_UNIT_FILE}" "${INST_UPDATE_PATH_FILE}"
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -5508,29 +5961,8 @@ cmd_uninstall() {
         chmod 0600 "${INST_KEEP_DATA_FILE}"
         ok "سرویس نمونهٔ «${NAME}» حذف شد؛ کانفیگ و داده در ${INST_DIR_REAL} ماند (کدهای یک‌بارمصرف پاک شدند) و نصب دوباره با همان نام ممکن است: sudo bash install-rmd-node.sh install --name ${NAME}"
     else
-        # Round 13: full delete archives first (root-only,
-        # outside the instance, join codes excluded) -- a
-        # mistaken uninstall must not be unrecoverable.
-        local archive_dir="${ROOT}/root/rmd-node-backups" archive_file
-        mkdir -p "${archive_dir}"
-        chmod 0700 "${archive_dir}" 2>/dev/null || true
-        archive_file="$(mktemp "${archive_dir}/rmd-node-${NAME}-$(date +%Y%m%d%H%M%S)-XXXXXX.tar.gz")" \
-            || die "آرشیو پیش از حذف ساخته نشد؛ نمونه حذف نشد."
-        chmod 0600 "${archive_file}"
-        if ! tar -czf "${archive_file}" \
-                --exclude='*/join-code' --exclude='join-code' \
-                --exclude='*/panel-join-code' --exclude='panel-join-code' \
-                -C "$(dirname "${INST_DIR}")" "$(basename "${INST_DIR}")" 2>/dev/null \
-            || ! tar -tzf "${archive_file}" >/dev/null 2>&1; then
-            rm -f "${archive_file}"
-            die "آرشیو پیش از حذف کامل نشد؛ نمونه حذف نشد. فضای دیسک را بررسی کنید."
-        fi
-        fsync_path "${archive_file}"
-        if systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
-            die "سرویس نمونه دوباره دستی فعال شده است؛ حذف متوقف شد. آرشیو پیش از حذف در ${archive_file#${ROOT}} ماند."
-        fi
         rm -rf "${INST_DIR}"
-        ok "نمونهٔ «${NAME}» به‌طور کامل حذف شد. آرشیو پیش از حذف (بدون کد اتصال): ${archive_file#${ROOT}}"
+        ok "نمونهٔ «${NAME}» به‌طور کامل حذف شد. آرشیو پیش از حذف (بدون کد اتصال، با یونیت‌ها و etc): ${archive_file#${ROOT}}"
     fi
     if [ "${PURGE}" = "1" ]; then
         if id "${INST_USER}" >/dev/null 2>&1; then

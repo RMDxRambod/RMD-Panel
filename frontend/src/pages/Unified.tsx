@@ -732,7 +732,7 @@ export function Resellers() {
   ]
   const nodeOptions = (gateways.data?.gateways ?? [])
     .filter((g) => !g.owner_reseller_id)
-    .flatMap((g) => (g.nodes ?? []).map((n) => ({ value: n.id, label: `${g.name} / ${n.name}${n.is_internal ? ' (پیش‌فرض/داخلی)' : ''}` })))
+    .flatMap((g) => (g.nodes ?? []).map((n) => ({ value: n.id, label: `${g.name} / ${n.name}${n.is_internal ? ` (${L(f, 'پیش‌فرض/داخلی', 'Default/internal')})` : ''}` })))
   const invalidate = () => qc.invalidateQueries({ queryKey: ['resellers'] })
 
   const save = useMutation({

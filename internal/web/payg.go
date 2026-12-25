@@ -39,7 +39,12 @@ const paygMicro = 1000000
 // scheduler tick and a payment callback cannot interleave a
 // read-modify-write of the same balance.
 //
-// LOCK ORDER (round 4): paygMu is OUTER, gatewayMu is INNER.
+// LOCK ORDER (round 4, extended round 14): salesBotMu ->
+// resellerCapMu(id) -> paygMu -> gatewayMu. The reseller delete
+// cascade takes salesBotMu + the tenant's cap lock + paygMu, so it
+// is serialised against bot passes, panel client/cap operations
+// and every wallet mutation; nothing takes an earlier lock while
+// holding a later one. paygMu is OUTER, gatewayMu is INNER.
 // setWalletSuspended runs under paygMu and bumps gateway configs
 // (gatewayMu); nothing may take paygMu while holding gatewayMu —
 // the join handler used to (gatewayMu -> gatewayConfig -> bill ->
@@ -193,6 +198,13 @@ func fmtMicro(micro int64) string {
 }
 
 func (ws *WebServer) ensureResellerWallet(resellerID, mode string, now, trialEndsAt int64) (*database.ResellerWallet, error) {
+	// Round 14: never create (or hand back) a wallet for a tenant
+	// that no longer exists. A stale snapshot / a sweep list taken
+	// before a delete used to resurrect the deleted reseller's
+	// wallet here, and every later bill/credit kept it alive.
+	if _, err := ws.db.GetReseller(resellerID); err != nil {
+		return nil, err
+	}
 	w, err := ws.db.GetResellerWallet(resellerID)
 	if err == nil {
 		return w, nil
@@ -210,7 +222,7 @@ func (ws *WebServer) ensureResellerWallet(resellerID, mode string, now, trialEnd
 		ResellerID: resellerID, BillingMode: mode, TrialEndsAt: trialEndsAt,
 		LastBilledAt: now, CreatedAt: now, UpdatedAt: now,
 	}
-	if err := ws.db.SaveResellerWallet(*w); err != nil {
+	if err := ws.db.SaveResellerWalletIfResellerExists(*w); err != nil {
 		return nil, err
 	}
 	return w, nil
@@ -261,7 +273,7 @@ func (ws *WebServer) walletTx(resellerID string, amountMicro, balanceAfter int64
 func (ws *WebServer) saveWalletWithTx(prev, next *database.ResellerWallet, amountMicro int64, kind, orderID string, periodStart, periodEnd, now int64, detail string) error {
 	_ = prev
 	row := walletLedgerRow(next.ResellerID, amountMicro, next.BalanceMicro, kind, orderID, periodStart, periodEnd, now, detail)
-	return ws.db.SaveWalletWithTx(*next, &row)
+	return ws.db.SaveWalletWithTxIfResellerExists(*next, &row)
 }
 
 // setWalletBillingMode changes billing mode/trial under paygMu on
@@ -286,7 +298,7 @@ func (ws *WebServer) setWalletBillingMode(resellerID, mode string, now, trialEnd
 	if mutate != nil {
 		mutate(w)
 	}
-	return ws.db.SaveResellerWallet(*w)
+	return ws.db.SaveResellerWalletIfResellerExists(*w)
 }
 
 // setWalletSuspended flips the flag and, on a real change, bumps
@@ -316,7 +328,7 @@ func (ws *WebServer) setWalletSuspendedPre(w *database.ResellerWallet, suspended
 		pre.queueWallet(w, nil)
 		return nil
 	}
-	if err := ws.db.SaveResellerWallet(*w); err != nil {
+	if err := ws.db.SaveResellerWalletIfResellerExists(*w); err != nil {
 		w.Suspended = prev
 		return err
 	}
@@ -353,7 +365,7 @@ func (ws *WebServer) saveWalletPre(w *database.ResellerWallet, pre *paygPreload)
 		pre.queueWallet(w, nil)
 		return nil
 	}
-	return ws.db.SaveResellerWallet(*w)
+	return ws.db.SaveResellerWalletIfResellerExists(*w)
 }
 
 // walletResultPre returns the stored wallet, or the in-memory one
@@ -747,16 +759,37 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 // settle did not land before it saves a new price over the
 // unbilled period. The scheduler keeps the count-only wrapper.
 func (ws *WebServer) billAllResellerWalletsErr(now int64) (int, error) {
+	// Round 14: the wallet list is taken INSIDE paygMu (the delete
+	// cascade holds paygMu too). Listing before the lock let a
+	// delete land between list and lock, after which the sweep
+	// billed — and via ensure, recreated — the deleted tenant's
+	// wallet. Orphan wallets (tenant already gone) are skipped,
+	// never billed back to life and never poisoning the sweep.
+	paygMu.Lock()
+	defer paygMu.Unlock()
 	wallets, err := ws.db.ListResellerWallets()
 	if err != nil {
 		return 0, err
 	}
+	resellers, err := ws.db.ListResellers()
+	if err != nil {
+		return 0, err
+	}
+	live := map[string]bool{}
+	for i := range resellers {
+		live[resellers[i].ID] = true
+	}
+	kept := wallets[:0]
+	for _, w := range wallets {
+		if live[w.ResellerID] {
+			kept = append(kept, w)
+		}
+	}
+	wallets = kept
 	// One grouped preload for the whole sweep (was O(R x C): every
 	// wallet re-listed every client). paygMu is held across the
 	// sweep so the preload cannot go stale mid-billing; individual
 	// bill calls from requests queue behind it as before.
-	paygMu.Lock()
-	defer paygMu.Unlock()
 	var pre *paygPreload
 	needPre := false
 	for _, w := range wallets {
@@ -794,7 +827,7 @@ func (ws *WebServer) billAllResellerWalletsErr(now int64) (int, error) {
 		return n, firstErr
 	}
 	if pre != nil && len(pre.pending) > 0 {
-		if err := ws.db.SaveWalletsWithTx(pre.pending); err != nil {
+		if err := ws.db.SaveWalletsWithTxIfResellersExist(pre.pending); err != nil {
 			// All-or-nothing (round 10): no wallet in the batch
 			// was saved ahead of its ledger — balance, clock and
 			// suspension flag all stay at their pre-sweep values,

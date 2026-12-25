@@ -66,7 +66,11 @@ func (ws *WebServer) salesPanelView() map[string]any {
 		// receive it per-order as the return/callback URL.
 		gv.PanelWebhook = salesPanelWebhookGateways[def.ID]
 		if origin := ws.salesPublicOrigin(); origin != "" {
-			gv.WebhookURL = origin + salesBotWebhookPath + "?pay=callback&gw=" + def.ID
+			// Round 14: scoped address — a reseller registering
+			// the unscoped URL in a panel-webhook gateway sent
+			// its payments to the master bot, where they never
+			// settled.
+			gv.WebhookURL = origin + salesBotWebhookPath + ws.salesScopePathSuffix() + "?pay=callback&gw=" + def.ID
 		}
 		for _, f := range def.Fields {
 			fv := salesGatewayFieldView{Name: f.Name, LabelFA: f.Label, LabelEN: f.LabelE, Secret: f.Secret}
@@ -975,6 +979,7 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		found, alreadySent := false, false
+		queuedAlready, pendingDropped := 0, 0
 		out := make([]salesScheduledBroadcast, 0, len(shop.Scheduled))
 		for _, item := range shop.Scheduled {
 			if item.ID == in.ID {
@@ -982,6 +987,13 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				if item.SentAt != 0 {
 					alreadySent = true
 					out = append(out, item)
+				} else {
+					// Partially queued (round 14): the queued
+					// part still delivers; only the pending
+					// tail is cancelled, and the response
+					// says so.
+					queuedAlready = item.SentCount
+					pendingDropped = len(item.PendingIDs)
 				}
 				continue
 			}
@@ -997,7 +1009,8 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if err := save(); err != nil {
 			return nil, err
 		}
-		return map[string]any{"cancelled": true}, nil
+		return map[string]any{"cancelled": true, "queued": queuedAlready,
+			"pending_dropped": pendingDropped}, nil
 
 	case "gateway_test":
 		var in struct {

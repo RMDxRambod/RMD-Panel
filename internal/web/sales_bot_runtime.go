@@ -517,6 +517,12 @@ type salesBotOrder struct {
 	CommissionCredited bool  `json:"commission_credited,omitempty"`
 	CallbackAttempts   int   `json:"callback_attempts,omitempty"`
 	CallbackWindowAt   int64 `json:"callback_window_at,omitempty"`
+	// CallbackInFlightAt stamps a gateway callback between phase 1
+	// (attempt reserved) and phase 2 (settle), while verification
+	// runs lock-free (round 14). A reseller delete refuses while
+	// it is fresh so verified money always has its order to land
+	// in; a crash leaves it to age out of the window.
+	CallbackInFlightAt int64 `json:"callback_in_flight_at,omitempty"`
 	ApprovedHooksDone  bool  `json:"approved_hooks_done,omitempty"`
 	// FirstBuyReserved marks the one pending order holding the
 	// buyer's first-buy discount slot (round 7): while it is
@@ -1024,6 +1030,11 @@ type salesBotUpdate struct {
 // salesBotRuntime carries one update's (or one scheduler pass's) working
 // set. Callers hold salesBotMu for the whole pass, so state and settings
 // mutations are serialised against settings saves and other updates.
+type pendingPublicEvent struct {
+	event string
+	data  map[string]any
+}
+
 type salesBotRuntime struct {
 	ws    *WebServer
 	ctx   context.Context
@@ -1046,6 +1057,13 @@ type salesBotRuntime struct {
 	// suppressWalletEvent lets the public API emit wallet.charged
 	// itself, once, after the state save succeeds.
 	suppressWalletEvent bool
+	// pendingPublicEvents queues money webhook events
+	// (wallet.charged / order.paid) until saveState commits
+	// (round 14): walletMove used to emit before the caller saved,
+	// so a failed save still announced money that never landed,
+	// and a crash between emit and save lost the movement the
+	// event described.
+	pendingPublicEvents []pendingPublicEvent
 	// sendQueue collects Telegram sends to flush outside
 	// salesBotMu (round 9); nil means send inline.
 	sendQueue *[]telegramSendJob
@@ -1096,7 +1114,25 @@ func (ws *WebServer) newSalesBotRuntime(ctx context.Context, bot salesBotSetting
 	}
 }
 
-func (rt *salesBotRuntime) saveState() error { return rt.ws.saveSalesBotState(rt.state) }
+func (rt *salesBotRuntime) saveState() error {
+	if err := rt.ws.saveSalesBotState(rt.state); err != nil {
+		// Keep queued money events: the next successful save in
+		// this pass flushes them; a discarded runtime emits none.
+		return err
+	}
+	pending := rt.pendingPublicEvents
+	rt.pendingPublicEvents = nil
+	for _, ev := range pending {
+		rt.ws.emitPublicEvent(ev.event, ev.data)
+	}
+	return nil
+}
+
+// queuePublicEvent defers a money webhook event until the state
+// carrying the movement commits (see pendingPublicEvents).
+func (rt *salesBotRuntime) queuePublicEvent(event string, data map[string]any) {
+	rt.pendingPublicEvents = append(rt.pendingPublicEvents, pendingPublicEvent{event, data})
+}
 
 // saveBot persists bot settings mutated by a bot command (/setprice etc.)
 // so the panel and the bot stay in sync through the one record.
@@ -2460,6 +2496,15 @@ func (rt *salesBotRuntime) showSupport(chatID int64, lang string, u *salesBotUse
 func (rt *salesBotRuntime) trialTerms() (string, int, float64) {
 	profile := matcher.NormalizePlan(rt.cfg.TrialProfile)
 	allowed, _ := rt.ws.allowedPlans()
+	// Round 14: a reseller bot's trial profile is bounded by the
+	// reseller's allowed plans, exactly like a paid provision.
+	if rt.ws.salesScope != "" && rt.ws.db != nil {
+		if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil && reseller != nil {
+			allowed = rt.ws.resellerAllowedPlans(reseller)
+		} else {
+			allowed = nil
+		}
+	}
 	if len(allowed) > 0 {
 		ok := false
 		for _, a := range allowed {
@@ -2502,6 +2547,19 @@ func (rt *salesBotRuntime) showTrial(chatID int64, lang string, u *salesBotUser)
 	if !rt.cfg.TrialEnabled || !rt.featureOn("trial") {
 		rt.presentHTML(chatID, sbTr(lang, "trial_disabled"), inlineKeyboard(sbMainRow(lang)))
 		return
+	}
+	// Round 14: a disabled/suspended reseller offers no trial
+	// (finishTrial re-checks caps under the lock regardless).
+	if rt.ws.salesScope != "" && rt.ws.db != nil {
+		reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope)
+		if err != nil || reseller == nil || !reseller.Enabled {
+			rt.presentHTML(chatID, sbTr(lang, "trial_disabled"), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
+		if _, active := rt.ws.resellerWalletState(reseller, rt.now, true); !active {
+			rt.presentHTML(chatID, sbTr(lang, "trial_disabled"), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
 	}
 	u.SessionState = "trial_offer"
 	u.Session = salesBotSession{TrialNonce: sbRandomHex(12)}
@@ -4017,17 +4075,32 @@ func (rt *salesBotRuntime) finishTrial(chatID int64, lang string, tg *tgUser) {
 		_ = rt.send(chatID, salesBotUnavailable, nil)
 		return
 	}
+	// Round 14: the trial marker is scope-bound. The old shared
+	// tg-trial:<id> marker let a reseller bot re-link (and the
+	// sweep then transfer ownership of) a MASTER trial, and vice
+	// versa. Master keeps its historical marker; a reseller scope
+	// stamps tg-trial:<scope>:<id> and only ever matches clients
+	// it already owns.
+	scope := rt.ws.salesScope
+	marker := fmt.Sprintf("tg-trial:%d", tg.ID)
+	if scope != "" {
+		marker = fmt.Sprintf("tg-trial:%s:%d", scope, tg.ID)
+	}
+	legacyMarker := fmt.Sprintf("tg-trial:%d", tg.ID)
 	// Retry-safe: a trial already provisioned for this account (crash
 	// before the claim was saved) is re-linked, never duplicated.
-	marker := fmt.Sprintf("tg-trial:%d", tg.ID)
 	var client *database.Client
 	if clients, err := rt.ws.clients.ListClients(); err == nil {
 		for i := range clients {
+			if clients[i].OwnerResellerID != scope {
+				continue
+			}
 			// Exact field match: a substring search for tg-trial:123
 			// also matches tg-trial:1234 and would hand that user's
-			// trial link to a different account.
+			// trial link to a different account. A legacy unscoped
+			// marker counts only on a client this scope already owns.
 			for _, field := range strings.Fields(clients[i].Note) {
-				if field == marker {
+				if field == marker || (scope != "" && field == legacyMarker) {
 					client = &clients[i]
 					break
 				}
@@ -4035,6 +4108,94 @@ func (rt *salesBotRuntime) finishTrial(chatID int64, lang string, tg *tgUser) {
 			if client != nil {
 				break
 			}
+		}
+	}
+	if client == nil && scope != "" {
+		// Reseller trial = paid provision rules (round 14): under
+		// the cap lock, fresh tenant, enabled + service-active
+		// (suspension), allowed plan, allowed node, user/traffic
+		// caps — all checked before anything is created, ownership
+		// assigned inside the same section. The old path created
+		// an ownerless master client and let the sweep adopt it,
+		// bypassing every one of those gates. Buyer messages are
+		// sent after the lock is released.
+		failKind := ""
+		func() {
+			unlock := lockResellerCaps(scope)
+			defer unlock()
+			reseller, err := rt.ws.db.GetReseller(scope)
+			if err != nil || reseller == nil || !reseller.Enabled {
+				failKind = "disabled"
+				return
+			}
+			in := resellerClientInput{ProfilePlan: profile, TrafficLimitGB: quota, MaxClients: 1}
+			if nodes := rt.ws.allowedNodeIDsFor(reseller); len(nodes) > 0 {
+				in.NodeID = nodes[0]
+			}
+			if err := rt.ws.checkResellerClientCaps(reseller, in, nil, rt.now); err != nil {
+				failKind = "cap"
+				return
+			}
+			created, err := rt.ws.clients.ProvisionClient(service.CreateClientRequest{
+				Name:           fmt.Sprintf("trial tg-%d", tg.ID),
+				Days:           days,
+				TrafficLimitGB: quota,
+				Note:           fmt.Sprintf("%s profile:%s", marker, profile),
+				CustomPolicies: matcher.PlanPolicyKeys(profile),
+				ProfilePlan:    profile,
+			})
+			if err != nil {
+				failKind = "unavailable"
+				return
+			}
+			compensate := func() {
+				_ = rt.ws.db.DeleteResellerUserBilling(created.ID)
+				_ = rt.ws.db.DeleteClient(created.ID)
+				if rt.ws.clients != nil {
+					rt.ws.clients.Reload()
+				}
+				failKind = "unavailable"
+			}
+			raw, err := rt.ws.db.GetClientRaw(created.ID)
+			if err != nil || raw == nil {
+				compensate()
+				return
+			}
+			raw.OwnerResellerID = reseller.ID
+			if raw.NodeID == "" {
+				raw.NodeID = in.NodeID
+			}
+			// Legacy expiry cap, exactly like createResellerClient.
+			wallet, _ := rt.ws.resellerWalletState(reseller, rt.now, false)
+			if reseller.ExpiresAt > 0 && (wallet == nil || wallet.BillingMode == database.BillingLegacy) {
+				capTime := time.Unix(reseller.ExpiresAt, 0)
+				if raw.ExpiresAt.IsZero() || raw.ExpiresAt.After(capTime) {
+					raw.ExpiresAt = capTime
+				}
+			}
+			if err := rt.ws.db.SaveClient(*raw); err != nil {
+				compensate()
+				return
+			}
+			if err := rt.ws.trackResellerUserBillingErr(raw.ID, reseller.ID, rt.now); err != nil {
+				compensate()
+				return
+			}
+			client = raw
+		}()
+		switch failKind {
+		case "disabled":
+			rt.presentHTML(chatID, sbTr(lang, "trial_disabled"), inlineKeyboard(sbMainRow(lang)))
+			return
+		case "cap":
+			rt.presentHTML(chatID, shopText(lang,
+				"در حال حاضر امکان صدور تست رایگان نیست؛ بعداً دوباره تلاش کنید.",
+				"A free trial cannot be issued right now; please try again later."),
+				inlineKeyboard(sbMainRow(lang)))
+			return
+		case "unavailable":
+			_ = rt.send(chatID, salesBotUnavailable, nil)
+			return
 		}
 	}
 	if client == nil {

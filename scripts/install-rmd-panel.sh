@@ -116,6 +116,8 @@ RELEASE_SHA256=""
 TMP_BIN=""
 BACKUP_DIR=""
 EXPLICIT_IP=0
+LEGACY_TLS_RESCUE=0
+EXISTING_IP_MODE=""
 [ "${IP_MODE}" = "1" ] && EXPLICIT_IP=1
 GENERATED_ADMIN_PASSWORD=""
 PANEL_PORT=""
@@ -1046,6 +1048,12 @@ backup_pre_update() { # backup_pre_update <config|data>
         copy_into_backup "${ENV_FILE}" rmd-panel.env \
             || die "بکاپ قبل از آپدیت کامل نشد (rmd-panel.env کپی نشد)؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."
         copy_into_backup "${INSTALL_DIR}/default-node.desired" default-node.desired
+        # Round 14: the pending tls-mode marker is part of
+        # the same consistent set -- without it a rollback
+        # restored config/db but left (or dropped) the
+        # operator's pending domain/IP instruction, so the
+        # domain changed (or failed to change) by surprise.
+        copy_into_backup "${INSTALL_DIR}/tls-mode.desired" tls-mode.desired
         copy_into_backup "${INSTALL_DIR}/version.json" version.json
     else
         copy_into_backup "${INSTALL_DIR}/data.db" data.db
@@ -1221,6 +1229,7 @@ rollback_previous_panel() {
     for pair in "config.json:${INSTALL_DIR}/config.json" \
                 "rmd-panel.env:${ENV_FILE}" \
                 "default-node.desired:${INSTALL_DIR}/default-node.desired" \
+                "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired" \
                 "rmd-panel.service:${UNIT_FILE}"; do
         src="${pair#*:}"
         if [ -f "${src}" ] && [ ! -L "${src}" ]; then
@@ -1246,10 +1255,12 @@ rollback_previous_panel() {
         fi
         for pair2 in "config.json:${INSTALL_DIR}/config.json" \
                      "rmd-panel.env:${ENV_FILE}" \
-                     "default-node.desired:${INSTALL_DIR}/default-node.desired"; do
+                     "default-node.desired:${INSTALL_DIR}/default-node.desired" \
+                     "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired"; do
             if [ -f "${keep_dir}/${pair2%%:*}" ]; then
                 safe_copy "${keep_dir}/${pair2%%:*}" "${pair2#*:}" 0600 || ok=0
-            elif [ "${pair2%%:*}" = "default-node.desired" ]; then
+            elif [ "${pair2%%:*}" = "default-node.desired" ] \
+                || [ "${pair2%%:*}" = "tls-mode.desired" ]; then
                 rm -f "${pair2#*:}"
             fi
         done
@@ -1259,7 +1270,8 @@ rollback_previous_panel() {
         # its one-shot desired-state marker after a rollback.
         chown "${SERVICE_USER}:${SERVICE_USER}" \
             "${INSTALL_DIR}/config.json" \
-            "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
+            "${INSTALL_DIR}/default-node.desired" \
+            "${INSTALL_DIR}/tls-mode.desired" 2>/dev/null || true
         if [ -f "${keep_dir}/rmd-panel.service" ]; then
             cp -f "${keep_dir}/rmd-panel.service" "${UNIT_FILE}.new" \
                 && chmod 0644 "${UNIT_FILE}.new" \
@@ -1298,18 +1310,21 @@ rollback_previous_panel() {
         && [ ! -L "${INSTALL_DIR}/backups" ]; then
         for pair in "config.json:${INSTALL_DIR}/config.json" \
                     "rmd-panel.env:${ENV_FILE}" \
-                    "default-node.desired:${INSTALL_DIR}/default-node.desired"; do
+                    "default-node.desired:${INSTALL_DIR}/default-node.desired" \
+                    "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired"; do
             src="${BACKUP_DIR}/${pair%%:*}"
             if [ -f "${src}" ] && [ ! -L "${src}" ]; then
                 safe_copy "${src}" "${pair#*:}" 0600 \
                     || { rollback_failed; return 1; }
-            elif [ "${pair%%:*}" = "default-node.desired" ]; then
+            elif [ "${pair%%:*}" = "default-node.desired" ] \
+                || [ "${pair%%:*}" = "tls-mode.desired" ]; then
                 rm -f "${pair#*:}"
             fi
         done
         chown "${SERVICE_USER}:${SERVICE_USER}" \
             "${INSTALL_DIR}/config.json" \
-            "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
+            "${INSTALL_DIR}/default-node.desired" \
+            "${INSTALL_DIR}/tls-mode.desired" 2>/dev/null || true
     fi
     if [ -f "${PREV_UNIT_FILE}" ] && [ ! -L "${PREV_UNIT_FILE}" ]; then
         cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}.new" \
@@ -1822,6 +1837,7 @@ rollback)
     for pair in "config.json:${INSTALL_DIR}/config.json" \
                 "rmd-panel.env:${ENV_DIR}/rmd-panel.env" \
                 "default-node.desired:${INSTALL_DIR}/default-node.desired" \
+                "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired" \
                 "rmd-panel.service:/etc/systemd/system/rmd-panel.service"; do
         src="${pair#*:}"
         if [ -f "${src}" ] && [ ! -L "${src}" ]; then
@@ -1857,6 +1873,13 @@ rollback)
             chown rmd-panel:rmd-panel "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
         else
             rm -f "${INSTALL_DIR}/default-node.desired"
+        fi
+        if [ -f "${keep_dir}/tls-mode.desired" ]; then
+            restore_file "${keep_dir}/tls-mode.desired" \
+                "${INSTALL_DIR}/tls-mode.desired" 0600 || ok=0
+            chown rmd-panel:rmd-panel "${INSTALL_DIR}/tls-mode.desired" 2>/dev/null || true
+        else
+            rm -f "${INSTALL_DIR}/tls-mode.desired"
         fi
         if [ -f "${keep_dir}/rmd-panel.service" ]; then
             restore_file "${keep_dir}/rmd-panel.service" \
@@ -1906,6 +1929,14 @@ rollback)
             chown rmd-panel:rmd-panel "${INSTALL_DIR}/default-node.desired" 2>/dev/null || true
         else
             rm -f "${INSTALL_DIR}/default-node.desired"
+        fi
+        if [ -f "${backup_dir}/tls-mode.desired" ]; then
+            restore_file "${backup_dir}/tls-mode.desired" \
+                "${INSTALL_DIR}/tls-mode.desired" 0600 \
+                || rescue_keep "could not restore tls-mode marker"
+            chown rmd-panel:rmd-panel "${INSTALL_DIR}/tls-mode.desired" 2>/dev/null || true
+        else
+            rm -f "${INSTALL_DIR}/tls-mode.desired"
         fi
     fi
     if [ -f "${ENV_DIR}/rmd-panel.unit.prev" ] \
@@ -2310,6 +2341,7 @@ fi
 if [ -f "${INSTALL_DIR}/config.json" ]; then
     FRESH_INSTALL=0
     EXISTING_DOMAIN="$(sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1 | tr '[:upper:]' '[:lower:]')"
+    EXISTING_IP_MODE="$(sed -n 's/.*"ip_mode":[[:space:]]*\(true\|false\).*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1)"
     # آپدیت بدون دامنهٔ تازه: دامنهٔ واقعی قبلی حفظ می‌شود؛ دامنهٔ مثالی
     # قبلی یا حالت IP قبلی (دامنهٔ خالی) به حالت IP می‌رود.
     if [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ] && [ -n "${EXISTING_DOMAIN}" ] \
@@ -2326,12 +2358,26 @@ if [ "${FRESH_INSTALL}" = "0" ] && [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ]
     warn "دامنهٔ نصب قبلی «${EXISTING_DOMAIN}» مثالی است و واقعی نیست؛ این اجرا پنل را روی IP سرور بالا می‌آورد."
     IP_MODE=1
     DOMAIN=""
+    # Round 14: plain update rescue must also reach the DB
+    # record (marker below), or the stored example/loopback
+    # record kept winning and every update rolled back.
+    LEGACY_TLS_RESCUE=1
 fi
 if [ "${IP_MODE}" = "1" ] && [ -n "${EXPLICIT_DOMAIN}" ]; then
     die "هم --ip و هم --domain داده‌اید؛ فقط یکی را انتخاب کنید."
 fi
 if [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ] && [ "${FRESH_INSTALL}" = "0" ]; then
     IP_MODE=1
+    # Legacy loopback install (no domain, ip_mode not set):
+    # same rescue as the example-domain case. An install
+    # already in IP mode (ip_mode=true) needs no marker --
+    # writing one on every plain update would override a
+    # domain later set inside the panel.
+    if [ -z "${EXISTING_DOMAIN:-}" ] \
+        && [ "${EXISTING_IP_MODE:-}" != "true" ]; then
+        LEGACY_TLS_RESCUE=1
+        warn "نصب قبلی نه دامنه دارد نه حالت IP (فقط loopback)؛ این اجرا پنل را روی IP سرور بالا می‌آورد و رکورد دیتابیس را هم همان می‌کند."
+    fi
 fi
 if [ -z "${DOMAIN}" ] && [ "${IP_MODE}" != "1" ]; then
     info "قبل از نصب با دامنه: رکورد A دامنهٔ واقعی‌تان را به IP همین سرور وصل کنید و پورت ۸۰ را باز بگذارید."
@@ -2665,7 +2711,8 @@ else
     # خواسته شده ولی اعمالش ممکن نباشد (python3 نیست یا JSON خراب
     # است)، نصب با خطای روشن متوقف می‌شود و موفقیت الکی چاپ نمی‌شود.
     CONFIG_CHANGE_REQUESTED=0
-    if [ -n "${EXPLICIT_DOMAIN}" ] || [ "${IP_MODE}" = "1" ] \
+    if [ -n "${EXPLICIT_DOMAIN}" ] || [ "${LEGACY_TLS_RESCUE}" = "1" ] \
+        || { [ "${IP_MODE}" = "1" ] && [ "${EXPLICIT_IP}" = "1" ]; } \
         || [ "${WITH_NODE_GIVEN}" = "1" ]; then
         CONFIG_CHANGE_REQUESTED=1
     fi
@@ -2797,7 +2844,8 @@ fi
 # نمی‌نویسد تا دامنه‌ای که داخل پنل عوض شده دست نخورد؛ نصب تازه هم
 # مارکر نمی‌خواهد چون کانفیگ اولیه رکورد دیتابیس را seed می‌کند.
 if [ "${FRESH_INSTALL}" = "0" ] \
-    && { [ -n "${EXPLICIT_DOMAIN}" ] || [ "${EXPLICIT_IP}" = "1" ]; }; then
+    && { [ -n "${EXPLICIT_DOMAIN}" ] || [ "${EXPLICIT_IP}" = "1" ] \
+         || [ "${LEGACY_TLS_RESCUE}" = "1" ]; }; then
     if [ "${IP_MODE}" = "1" ]; then
         TLS_MODE_DESIRED="ip"
     else
@@ -3117,7 +3165,8 @@ fi
 # the pre-update config, drop the marker so it cannot apply later
 # out of nowhere, and fail with the clear cause.
 if [ "${FRESH_INSTALL}" = "0" ] \
-    && { [ -n "${EXPLICIT_DOMAIN}" ] || [ "${EXPLICIT_IP}" = "1" ]; }; then
+    && { [ -n "${EXPLICIT_DOMAIN}" ] || [ "${EXPLICIT_IP}" = "1" ] \
+         || [ "${LEGACY_TLS_RESCUE}" = "1" ]; }; then
     if [ -e "${INSTALL_DIR}/tls-mode.desired" ] \
         || [ -L "${INSTALL_DIR}/tls-mode.desired" ]; then
         if [ -n "${BACKUP_DIR}" ] && [ -f "${BACKUP_DIR}/config.json" ]; then

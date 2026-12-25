@@ -285,6 +285,12 @@ func (ws *WebServer) landingPageForHost(host string) string {
 		"<title>RMD PANEL</title>", "<title>"+esc+"</title>",
 		"<h1>RMD PANEL</h1>", "<h1>"+esc+"</h1>",
 		">RMD PANEL</p>", ">"+esc+"</p>",
+		// Neutral reseller page: the master slogan and the
+		// binary master mark in the reduced-motion fallback
+		// must not leak to a reseller's buyers either.
+		`<p class="sub">quiet node</p>`, "",
+		`<p class="static-fallback" aria-hidden="true">01001000 01111001 01110000 01100101 01110010 01000100 01001110 01010011</p>`,
+		`<p class="static-fallback" aria-hidden="true">`+esc+`</p>`,
 	).Replace(page)
 	// Drop the master-mark favicon for a plain neutral dot.
 	if start := strings.Index(page, `<link rel="icon"`); start >= 0 {

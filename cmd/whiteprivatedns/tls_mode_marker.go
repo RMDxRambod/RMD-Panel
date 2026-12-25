@@ -110,6 +110,48 @@ func consumeTLSModeMarker(markerPath string, tls *database.TLSSettings, persist 
 	return true, removeTLSModeMarker(markerPath)
 }
 
+// healLegacyTLSMode rescues a stored tls record that can
+// never serve the panel publicly (round 14): an example
+// domain, or loopback-only (no domain, IPMode off) while
+// config.json already says ip_mode=true. A plain installer
+// update of such a legacy install rewrote config.json to
+// IP mode but wrote no marker (only an explicit --domain/
+// --ip did), the DB record kept winning, the panel stayed
+// loopback/example-bound, health failed and every update
+// rolled back into the same state. An example domain can
+// never be an operator's real panel domain, and a config
+// that says ip_mode=true is the installer's own rescue
+// decision -- a deliberate loopback install's config does
+// not say that. The healed record is persisted so file and
+// DB agree from this boot on. Returns whether it healed.
+func healLegacyTLSMode(tls *database.TLSSettings, fileIPMode bool, persist func(*database.TLSSettings) error) bool {
+	if tls == nil {
+		return false
+	}
+	example := isExampleDomain(tls.Domain)
+	loopback := tls.Domain == "" && !tls.IPMode && fileIPMode
+	if !example && !loopback {
+		return false
+	}
+	beforeDomain, beforeIPMode := tls.Domain, tls.IPMode
+	beforeHTTPS, beforeAutoRenew := tls.PanelHTTPS, tls.AutoRenewACME
+	tls.Domain = ""
+	tls.IPMode = true
+	tls.PanelHTTPS = false
+	tls.AutoRenewACME = true
+	if persist != nil {
+		if err := persist(tls); err != nil {
+			tls.Domain, tls.IPMode = beforeDomain, beforeIPMode
+			tls.PanelHTTPS, tls.AutoRenewACME = beforeHTTPS, beforeAutoRenew
+			log.Printf("[Main] Legacy TLS mode rescue could not persist: %v; panel keeps the stored mode this boot", err)
+			return false
+		}
+	}
+	log.Printf("[Main] Legacy TLS mode rescued to IP mode (stored record was %s); panel binds the server IP and the IP certificate is issued automatically",
+		map[bool]string{true: "an example domain", false: "loopback-only"}[example])
+	return true
+}
+
 func removeTLSModeMarker(markerPath string) error {
 	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing TLS mode marker %s: %w", markerPath, err)

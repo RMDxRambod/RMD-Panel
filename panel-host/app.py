@@ -382,6 +382,53 @@ def normalize_neon_color(value):
     return value if valid_neon_color(value) else None
 
 
+def _hex_rgb(value):
+    value = normalize_neon_color(value) or "#22d3ee"
+    return tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def _rel_luminance(rgb):
+    def lin(v):
+        c = v / 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = rgb
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def _contrast(rgb_a, rgb_b):
+    la, lb = _rel_luminance(rgb_a), _rel_luminance(rgb_b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def readable_accent_color(accent, bg="#0c0f12"):
+    """Accent clamped for use AS TEXT on ``bg`` (>= 4.5:1).
+
+    A custom dark neon stays the fill colour, but text/links in
+    that raw colour on a dark panel (or a pale neon on a light
+    subscription page) are unreadable: mix toward white on dark
+    backgrounds / toward black on light ones, in small steps,
+    only as far as contrast requires."""
+    rgb = _hex_rgb(accent)
+    bg_rgb = _hex_rgb(bg) if valid_neon_color(bg or "") else (12, 15, 18)
+    target = (255, 255, 255) if _rel_luminance(bg_rgb) < 0.18 else (0, 0, 0)
+    for step in range(26):
+        f = step * 0.04
+        mixed = tuple(round(v * (1 - f) + t * f)
+                      for v, t in zip(rgb, target))
+        if _contrast(mixed, bg_rgb) >= 4.6:
+            return "#%02x%02x%02x" % mixed
+    return "#ffffff" if target == (255, 255, 255) else "#000000"
+
+
+def on_accent_color(accent):
+    """Text colour ON an accent fill, by luminance (never assumed
+    white: white on a light accent measures ~1.86:1)."""
+    rgb = _hex_rgb(accent)
+    return ("#02141a" if _contrast(rgb, (2, 20, 26)) >=
+            _contrast(rgb, (255, 255, 255)) else "#ffffff")
+
+
 def gregorian_to_jalali(year, month, day):
     """(jy, jm, jd) for a Gregorian date (jalaali algorithm)."""
     def div(a, b):
@@ -1099,6 +1146,14 @@ FA_TO_EN = [
     ("(تهران)", "(Tehran)"),
     ("سفارش رد شود؟", "Reject this order?"),
     ("مدت", "Duration"),
+    ("اقدام‌های", "Actions for"),
+    ("اقدام‌ها", "Actions"),
+    ("توقف به‌روزرسانی خودکار", "Pause auto-refresh"),
+    ("ادامه به‌روزرسانی خودکار", "Resume auto-refresh"),
+    ("✓ کپی شد", "✓ Copied"),
+    ("✗ کپی نشد", "✗ Copy failed"),
+    ("کپی شد", "Copied"),
+    ("کپی نشد", "Copy failed"),
 ]
 FA_TO_EN.sort(key=lambda pair: -len(pair[0]))
 
@@ -3084,7 +3139,8 @@ def subscription_url(app, conn, user, token=None, reseller_id=None):
     if reseller_id:
         reseller = get_reseller(conn, reseller_id)
         if reseller is not None and reseller["sub_domain"] and \
-                reseller["sub_domain_status"] == "verified":
+                reseller["sub_domain_status"] == "verified" and \
+                reseller["sub_tls_status"] == "active":
             return "https://" + reseller["sub_domain"] + "/sub/" + token
         return "https://" + reseller_domain(app, conn) + "/sub/" + token
     base = (app.cfg.get("central_url") or CENTRAL_URL).rstrip("/")
@@ -5638,6 +5694,13 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
     try:
         if full_replace:
             for table in reversed(BACKUP_TABLES):
+                if not includes_secrets and \
+                        table in secret_pk_tables:
+                    # Plain backup carries no session tokens (its
+                    # rows are skipped on restore); deleting the
+                    # live sessions here logged everyone out.
+                    # Existing sessions survive a plain restore.
+                    continue
                 pk_columns = table_pk[table]
                 if not pk_columns:
                     conn.execute("DELETE FROM %s" % table)
@@ -6334,7 +6397,7 @@ CSS = """
 html{scrollbar-color:#2a353d transparent}
 html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 body{margin:0;font-family:'Vazirmatn',Tahoma,'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14.5px;line-height:1.85;font-weight:500;font-variant-numeric:tabular-nums;font-synthesis:none;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;background-image:radial-gradient(820px 360px at 88% -12%,color-mix(in srgb,var(--neon) 9%,transparent),transparent 62%)}
-a{color:var(--neon);text-decoration:none}a:hover{text-decoration:underline}
+a{color:var(--neon-text,var(--neon));text-decoration:none}a:hover{text-decoration:underline}
 [dir=rtl] *{letter-spacing:0!important}
 b,strong{font-weight:700}
 h1{font-size:21px;margin:0;font-weight:800;line-height:1.55}
@@ -6353,7 +6416,7 @@ p{margin:6px 0}.muted{color:var(--muted)}.small{font-size:13px;line-height:1.85}
 .side-nav a{display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:10px;color:#b9c8c2;font-weight:600}
 .side-nav a svg{width:19px;height:19px;flex:0 0 19px;opacity:.85}
 .side-nav a:hover{background:#12181d;text-decoration:none;color:#fff}
-.side-nav a.active{background:color-mix(in srgb,var(--neon) 13%,#0a0f10);color:var(--neon)}
+.side-nav a.active{background:color-mix(in srgb,var(--neon) 13%,#0a0f10);color:var(--neon-text,var(--neon))}
 .side-foot{margin-top:auto;padding:12px 10px 2px;border-top:1px solid var(--line);color:var(--faint);font-size:12px;display:flex;align-items:center;gap:8px}
 .main-wrap{flex:1;min-width:0;display:flex;flex-direction:column}
 .topbar{position:sticky;top:0;z-index:25;display:flex;align-items:center;gap:14px;padding:11px 26px;border-bottom:1px solid var(--line);background:rgba(7,9,11,.88);backdrop-filter:blur(10px)}
@@ -6363,12 +6426,12 @@ p{margin:6px 0}.muted{color:var(--muted)}.small{font-size:13px;line-height:1.85}
 .top-search input::placeholder{color:var(--faint)}
 .top-actions{margin-inline-start:auto;display:flex;align-items:center;gap:14px}
 .lang-switch{color:var(--faint);font-size:13px;font-weight:650;white-space:nowrap}
-.lang-switch a{color:var(--muted);padding:3px 2px}.lang-switch a.on{color:var(--neon)}
+.lang-switch a{color:var(--muted);padding:3px 2px}.lang-switch a.on{color:var(--neon-text,var(--neon))}
 .profile{position:relative}
 .profile>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:9px;padding:4px 6px;border-radius:10px}
 .profile>summary::-webkit-details-marker{display:none}
 .profile>summary:hover{background:#12181d}
-.avatar{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:color-mix(in srgb,var(--neon) 18%,#0a0f10);color:var(--neon);font-weight:850;font-size:13px;border:1px solid color-mix(in srgb,var(--neon) 40%,transparent)}
+.avatar{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:color-mix(in srgb,var(--neon) 18%,#0a0f10);color:var(--neon-text,var(--neon));font-weight:850;font-size:13px;border:1px solid color-mix(in srgb,var(--neon) 40%,transparent)}
 .profile .who{line-height:1.35}.profile .who b{display:block;font-size:13px}.profile .who span{color:var(--faint);font-size:11.5px}
 main{width:100%;max-width:1080px;margin:0 auto;padding:26px 26px 64px}
 main.narrow{max-width:460px;padding-top:9vh}
@@ -6386,7 +6449,7 @@ main.narrow{max-width:460px;padding-top:9vh}
 .status-dot.ok{background:var(--neon);box-shadow:0 0 10px var(--neon)}
 .status-dot.err{background:var(--danger);box-shadow:0 0 10px var(--danger)}
 /* ---- buttons: one primary, quiet ghosts ---- */
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:var(--neon);color:#02141a;border:1px solid transparent;padding:8px 18px;border-radius:10px;cursor:pointer;font:inherit;font-weight:750;line-height:1.6;white-space:nowrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:var(--neon);color:var(--on-neon,#02141a);border:1px solid transparent;padding:8px 18px;border-radius:10px;cursor:pointer;font:inherit;font-weight:750;line-height:1.6;white-space:nowrap}
 .btn:hover{filter:brightness(1.1);text-decoration:none}
 .btn.ghost{background:transparent;color:#cfddd8;border-color:var(--line2);font-weight:650}
 .btn.ghost:hover{background:#141b20;filter:none}
@@ -6406,8 +6469,8 @@ main.narrow{max-width:460px;padding-top:9vh}
 /* ---- forms ---- */
 label{display:block;margin:14px 0 6px;color:#c3d0ca;font-size:13.5px;font-weight:650;line-height:1.7;text-align:start}
 input,select,textarea{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line2);background:#090c0e;color:var(--text);font-family:'Vazirmatn',Tahoma,'Segoe UI',system-ui,sans-serif;font-size:14.5px;font-weight:550;line-height:1.65;font-variant-numeric:tabular-nums}
-input:focus,select:focus,textarea:focus{outline:none;border-color:var(--neon);box-shadow:0 0 0 2px color-mix(in srgb,var(--neon) 25%,transparent)}
-input[type=checkbox],input[type=radio]{width:auto;accent-color:var(--neon)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--neon-text,var(--neon));box-shadow:0 0 0 2px color-mix(in srgb,var(--neon) 25%,transparent)}
+input[type=checkbox],input[type=radio]{width:auto;accent-color:var(--neon-text,var(--neon))}
 input[type=color]{height:42px;padding:4px;cursor:pointer}
 select{cursor:pointer}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:0 16px}
@@ -6418,7 +6481,7 @@ select{cursor:pointer}
 .switch{position:relative;margin:0!important}
 .switch input{position:absolute;opacity:0;pointer-events:none}
 .switch span{display:inline-block;padding:6px 15px;border:1px solid var(--line2);border-radius:999px;background:#0a0d10;color:#aebbb6;cursor:pointer;font-size:13px;font-weight:650}
-.switch input:checked+span{border-color:var(--neon);color:#02141a;background:var(--neon);font-weight:800}
+.switch input:checked+span{border-color:var(--neon-text,var(--neon));color:#02141a;background:var(--neon);font-weight:800}
 .switch input:focus-visible+span{outline:2px solid #fff;outline-offset:2px}
 details.advanced{border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:16px 0 4px;background:rgba(255,255,255,.012)}
 details.advanced>summary{cursor:pointer;font-weight:700;color:#c9d6d1;font-size:13.5px;list-style:none;display:flex;align-items:center;gap:8px}
@@ -6427,7 +6490,7 @@ details.advanced>summary::after{content:'▾';color:var(--faint);margin-inline-s
 details.advanced[open]>summary{margin-bottom:8px}
 details.advanced[open]>summary::after{content:'▴'}
 .text-lang-toggle{display:flex;gap:8px;margin:8px 0 12px}
-.text-lang-toggle .btn.active{border-color:var(--neon);color:var(--neon)}
+.text-lang-toggle .btn.active{border-color:var(--neon-text,var(--neon));color:var(--neon-text,var(--neon))}
 .bot-text textarea{width:100%}
 .text-tools{display:flex;gap:8px;margin-top:6px;flex-wrap:wrap}
 .text-preview{white-space:pre-wrap;border:1px dashed var(--line2);border-radius:10px;padding:10px 12px;margin-top:8px;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
@@ -6446,12 +6509,12 @@ tbody tr:last-child td{border-bottom:0}
 td .sub{display:block;color:var(--faint);font-size:12px;line-height:1.6}
 [dir=rtl] td .sub{text-align:right}[dir=ltr] td .sub{text-align:left}
 tbody td a{color:var(--text);font-weight:700}
-tbody td a:hover{color:var(--neon);text-decoration:none}
+tbody td a:hover{color:var(--neon-text,var(--neon));text-decoration:none}
 td details>summary{white-space:nowrap}
 td.actions-cell{width:46px;text-align:end}
 .badge{display:inline-flex;align-items:center;gap:6px;padding:2px 11px;border-radius:999px;font-size:12px;font-weight:700;white-space:nowrap}
 .badge::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
-.b-active,.b-approved{background:color-mix(in srgb,var(--neon) 14%,#0a0f10);color:var(--neon)}
+.b-active,.b-approved{background:color-mix(in srgb,var(--neon) 14%,#0a0f10);color:var(--neon-text,var(--neon))}
 .b-pending_activation,.b-pending{background:#2a2210;color:#f0c75e}
 .b-disabled{background:#2e2410;color:#d9a441}
 .b-paused{background:#241a38;color:#c4a6ff}
@@ -6471,7 +6534,7 @@ td.actions-cell{width:46px;text-align:end}
 .tabs{display:inline-flex;gap:4px;flex-wrap:wrap;margin:0 0 18px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:4px}
 .tabs a{padding:7px 17px;border-radius:9px;color:var(--muted);font-weight:650}
 .tabs a:hover{color:#fff;text-decoration:none}
-.tabs a.active{background:color-mix(in srgb,var(--neon) 14%,#0a0f10);color:var(--neon)}
+.tabs a.active{background:color-mix(in srgb,var(--neon) 14%,#0a0f10);color:var(--neon-text,var(--neon))}
 /* ---- modal / drawer ---- */
 .modal{position:fixed;inset:0;z-index:60;display:none;align-items:flex-start;justify-content:center;padding:5vh 16px 16px;background:rgba(3,5,6,.72);backdrop-filter:blur(3px);overflow-y:auto}
 .modal.open{display:flex}
@@ -6481,7 +6544,7 @@ td.actions-cell{width:46px;text-align:end}
 /* ---- misc ---- */
 .alert{padding:11px 15px;border-radius:11px;margin-bottom:14px;font-size:13.5px}
 .alert.err{background:#331417;color:#ffb4ae}
-.alert.ok{background:color-mix(in srgb,var(--neon) 12%,#0a0f10);color:var(--neon)}
+.alert.ok{background:color-mix(in srgb,var(--neon) 12%,#0a0f10);color:var(--neon-text,var(--neon))}
 .alert.warn{background:#2e2410;color:#f0c75e}
 .keybox{direction:ltr;text-align:left;background:#07090b;border:1px dashed color-mix(in srgb,var(--neon) 60%,transparent);border-radius:11px;padding:14px;font-family:ui-monospace,'Cascadia Mono',Consolas,'Vazirmatn',monospace;word-break:break-all;font-size:13.5px;margin:12px 0}
 dl{display:grid;grid-template-columns:200px 1fr;gap:7px 16px;margin:10px 0}
@@ -6503,7 +6566,7 @@ dt{color:var(--muted)}dd{margin:0}
 .offer-enabled input{position:absolute;opacity:0;pointer-events:none}
 .offer-switch{position:relative;width:46px;height:26px;border-radius:999px;background:#1c252c;border:1px solid var(--line2);flex:0 0 46px;transition:.15s}
 .offer-switch::after{content:'';position:absolute;top:2px;inset-inline-start:2px;width:20px;height:20px;border-radius:50%;background:#8d9d97;transition:.15s}
-.offer-enabled input:checked+.offer-switch{background:color-mix(in srgb,var(--neon) 55%,#0a0f10);border-color:var(--neon)}
+.offer-enabled input:checked+.offer-switch{background:color-mix(in srgb,var(--neon) 55%,#0a0f10);border-color:var(--neon-text,var(--neon))}
 .offer-enabled input:checked+.offer-switch::after{transform:translateX(-20px);background:var(--neon)}
 [dir=ltr] .offer-enabled input:checked+.offer-switch::after{transform:translateX(20px)}
 .offer-field{margin-top:12px;min-width:0}
@@ -6644,18 +6707,18 @@ details:not([open])>.menu{display:none}
 .sales-groups{display:flex;gap:4px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:4px}
 .sales-groups a{padding:8px 16px;border-radius:9px;color:var(--muted);font-weight:700}
 .sales-groups a:hover{color:#fff;text-decoration:none}
-.sales-groups a.active{background:color-mix(in srgb,var(--neon) 14%,#0a0f10);color:var(--neon)}
+.sales-groups a.active{background:color-mix(in srgb,var(--neon) 14%,#0a0f10);color:var(--neon-text,var(--neon))}
 .sales-sub{display:flex;gap:4px;flex-wrap:wrap;margin-top:8px}
 .sales-sub a{padding:6px 13px;border-radius:999px;color:var(--muted);font-size:13px;font-weight:650;border:1px solid var(--line)}
 .sales-sub a:hover{color:#fff;text-decoration:none}
-.sales-sub a.active{color:var(--neon);border-color:color-mix(in srgb,var(--neon) 45%,transparent)}
+.sales-sub a.active{color:var(--neon-text,var(--neon));border-color:color-mix(in srgb,var(--neon) 45%,transparent)}
 .sales-tree{display:flex;flex-direction:column;gap:2px;margin:14px 0 6px;padding-top:12px;border-top:1px solid var(--line)}
 .sidebar .sales-tree a{font-size:13.5px;padding:8px 12px}
 .sidebar .sales-tree summary{font-size:13.5px}
 .sales-tree .tree-group{color:var(--faint);font-size:11.5px;font-weight:700;margin:10px 10px 4px}
 .sales-tree a{display:block;padding:9px 12px;border-radius:10px;color:var(--muted);font-weight:650}
 .sales-tree a:hover{color:#fff;text-decoration:none;background:rgba(255,255,255,.04)}
-.sales-tree a.active{color:var(--neon);background:color-mix(in srgb,var(--neon) 13%,#0a0f10)}
+.sales-tree a.active{color:var(--neon-text,var(--neon));background:color-mix(in srgb,var(--neon) 13%,#0a0f10)}
 .sales-tree details.tree-settings{margin-top:6px}
 .sales-tree details.tree-settings>summary{cursor:pointer;list-style:none;padding:10px 12px;border-radius:10px;font-weight:800;color:var(--text)}
 .sales-tree details.tree-settings>summary::-webkit-details-marker{display:none}
@@ -6692,7 +6755,7 @@ details:not([open])>.menu{display:none}
 .side-nav a,.side-collapse>summary{position:relative;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:11px;color:#c3d0ca;font-weight:650;font-size:14px;cursor:pointer;list-style:none}
 .side-nav a svg,.side-collapse>summary svg{width:20px;height:20px;flex:0 0 20px;opacity:.9}
 .side-nav a:hover,.side-collapse>summary:hover{background:#12181d;text-decoration:none;color:#fff}
-.side-nav a.active,.side-collapse>summary.active{background:color-mix(in srgb,var(--neon) 15%,#0a0f10);color:var(--neon)}
+.side-nav a.active,.side-collapse>summary.active{background:color-mix(in srgb,var(--neon) 15%,#0a0f10);color:var(--neon-text,var(--neon))}
 .side-nav a.active::before,.side-collapse>summary.active::before{content:'';position:absolute;inset-inline-start:-12px;top:20%;height:60%;width:3.5px;border-radius:99px;background:var(--neon)}
 .side-collapse>summary::-webkit-details-marker{display:none}
 .side-collapse>summary::after{content:'⌄';margin-inline-start:auto;color:var(--faint);font-size:16px;line-height:1;transition:transform .18s}
@@ -6701,7 +6764,7 @@ details:not([open])>.menu{display:none}
 .side-sub a{display:flex;align-items:center;gap:9px;padding:8px 11px;border-radius:9px;color:var(--muted);font-weight:600;font-size:13.5px}
 .side-sub a svg{width:17px;height:17px;flex:0 0 17px}
 .side-sub a:hover{background:#12181d;color:#fff;text-decoration:none}
-.side-sub a.active{background:color-mix(in srgb,var(--neon) 15%,#0a0f10);color:var(--neon)}
+.side-sub a.active{background:color-mix(in srgb,var(--neon) 15%,#0a0f10);color:var(--neon-text,var(--neon))}
 .side-badge{margin-inline-start:auto;background:#1a222a;color:#c3d0ca;border-radius:7px;padding:0 8px;font-size:12px;font-weight:700;line-height:1.7}
 .side-foot{justify-content:flex-start;gap:9px;padding:13px 10px 2px;font-size:12.5px}
 .side-foot img{width:30px;height:30px;border-radius:7px;object-fit:cover;object-position:left center}
@@ -6764,6 +6827,7 @@ MSG_FA = {
     "reseller_saved": "نماینده ذخیره شد.",
     "domain_verified": "دامنه تأیید شد.",
     "domain_failed": "تأیید دامنه ناموفق بود؛ رکورد TXT را بررسی کنید.",
+    "domain_pending": "مالکیت دامنه تأیید شد ولی هنوز کامل وصل نیست؛ لینک اشتراک فعلاً روی دامنه اصلی کار می‌کند.",
     "reseller_enabled": "نماینده فعال شد.",
     "reseller_disabled": "نماینده غیرفعال شد؛ کاربرانش در تنظیمات بعدی "
                          "غیرفعال می‌شوند.",
@@ -6825,6 +6889,7 @@ MSG_EN = {
     "reseller_saved": "Reseller saved.",
     "domain_verified": "Domain verified.",
     "domain_failed": "Domain verification failed; check the TXT record.",
+    "domain_pending": "Domain ownership verified but not fully connected yet; subscription links stay on the main domain for now.",
     "reseller_enabled": "Reseller enabled.",
     "reseller_disabled": "Reseller disabled; its users are disabled "
                          "in the next config.",
@@ -7012,12 +7077,14 @@ document.querySelectorAll('label:not([for])').forEach(
 /* Three-dot buttons announce the row they belong to. */
 document.querySelectorAll('details.menu-wrap > summary')
   .forEach(function(sum){
-    if(sum.getAttribute('aria-label')!=='اقدام‌ها')return;
+    var cur=sum.getAttribute('aria-label');
+    if(cur!=='اقدام‌ها'&&cur!=='Actions')return;
     var row=sum.closest('tr');
     var first=row&&row.querySelector('td,th');
     var name=first?first.textContent.trim().split(String.fromCharCode(10))[0]
       .slice(0,60):'';
-    if(name)sum.setAttribute('aria-label','اقدام‌های '+name);});
+    if(name)sum.setAttribute('aria-label',
+      (document.documentElement.lang==='en'?'Actions for ':'اقدام‌های ')+name);});
 /* Mobile drawer: keyboard open/close, Escape, Tab stays inside
    while open, focus returns to the hamburger. */
 var navToggle=document.getElementById('nav-toggle');
@@ -7159,8 +7226,9 @@ function copyWithFeedback(btn){
     btn.setAttribute('data-copy-label',btn.textContent);
   var label=btn.getAttribute('data-copy-label');
   function done(ok){
-    btn.textContent=ok?(btn.getAttribute('data-copied')||'✓ کپی شد')
-      :(btn.getAttribute('data-copy-failed')||'✗ کپی نشد');
+    var en=document.documentElement.lang==='en';
+    btn.textContent=ok?(btn.getAttribute('data-copied')||(en?'✓ Copied':'✓ کپی شد'))
+      :(btn.getAttribute('data-copy-failed')||(en?'✗ Copy failed':'✗ کپی نشد'));
     btn.setAttribute('aria-live','polite');
     setTimeout(function(){btn.textContent=label;},1800);
   }
@@ -7254,13 +7322,16 @@ if(new URLSearchParams(location.search).get('edit')==='1'){
 """
 
 
-def live_refresh_html(seconds=15):
+def live_refresh_html(seconds=15, lang="fa"):
     """Auto-refresh that never reloads over the user.
 
     Replaces the old <meta http-equiv="refresh">, which fired
     mid-typing and with a modal open, losing form input. This
     defers while a modal is open, a field is focused, a form is
     dirty, or the tab is hidden, retrying every 5 seconds."""
+    en = lang == "en"
+    pause = "⏸ Pause auto-refresh" if en else "⏸ توقف به‌روزرسانی خودکار"
+    resume = "▶ Resume auto-refresh" if en else "▶ ادامه به‌روزرسانی خودکار"
     return ('<button type="button" id="live-refresh-toggle" '
             'aria-pressed="false" style="position:fixed;'
             'inset-inline-end:14px;bottom:14px;z-index:60;'
@@ -7268,16 +7339,17 @@ def live_refresh_html(seconds=15):
             'border:1px solid var(--line,#1d242a);'
             'border-radius:999px;padding:7px 13px;'
             'font:inherit;font-size:12px;cursor:pointer">'
-            '⏸ توقف به‌روزرسانی خودکار</button>'
-            '<script>(function(){var delay=%d;var paused=false;'
+            + pause + '</button>'
+            '<script>(function(){var delay=' + str(int(seconds) * 1000) +
+            ';var paused=false;'
             'var btn=document.getElementById('
             '"live-refresh-toggle");'
             'if(btn)btn.addEventListener("click",function(){'
             'paused=!paused;'
             'btn.setAttribute("aria-pressed",paused?"true":"false");'
             'btn.textContent=paused?'
-            '"▶ ادامه به‌روزرسانی خودکار":'
-            '"⏸ توقف به‌روزرسانی خودکار";});'
+            + json.dumps(resume) + ':'
+            + json.dumps(pause) + ';});'
             'function busy(){'
             'if(paused)return true;'
             'if(document.hidden)return true;'
@@ -7291,8 +7363,7 @@ def live_refresh_html(seconds=15):
             'return false;}'
             'function tick(){if(busy()){setTimeout(tick,5000);}'
             'else{location.reload();}}'
-            'setTimeout(tick,delay);})();</script>'
-            % (int(seconds) * 1000))
+            'setTimeout(tick,delay);})();</script>')
 
 
 def modal(mid, title, inner, lang="fa"):
@@ -7385,19 +7456,22 @@ def page(req, title, body, authed=False, csrf="", brand=None):
     body = translate_ui(body, lang)
     if authed and _is_viewer(req):
         body = _viewer_readonly_body(body, lang)
+    elif authed and _is_operator(req):
+        body = _operator_body(body, lang)
     head = ('<!DOCTYPE html><html lang="%s" dir="%s"><head>'
             '<meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<meta name="color-scheme" content="dark">'
             '<link rel="preload" href="/assets/vazirmatn-var.woff2" as="font" type="font/woff2" crossorigin>'
             '<title>%s</title>%s'
-            '<style>:root{--neon:%s}%s</style></head>'
+            '<style>:root{--neon:%s;--neon-text:%s;--on-neon:%s}%s</style></head>'
             % (lang, direction,
                esc(title_text if brand == "" else
                    "%s — %s" % (title_text, brand or "RMD PANEL")),
                ('<link rel="icon" href="%s">'
                 % esc(master_logo_url(req))) if brand is None else "",
-               neon, CSS))
+               neon, readable_accent_color(neon),
+               on_accent_color(neon), CSS))
     lang_switch = ('<span class="lang-switch">'
                    '<a href="/lang/en"%s>EN</a> · '
                    '<a href="/lang/fa"%s>FA</a></span>'
@@ -7482,8 +7556,8 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         '<a class="side-brand" href="/admin/dashboard">'
         '<img src="%s" alt="RMD PANEL" '
         'onerror="this.style.display=\'none\'">'
-        '<span><span class="name">RMD PANEL</span><br>'
-        '<span class="sub">%s</span></span>'
+        '<span><span class="name" title="RMD PANEL">RMD PANEL</span><br>'
+        '<span class="sub" title="%s">%s</span></span>'
         '<span class="chev">⌄</span></a>'
         '<nav class="side-nav">%s</nav>'
         '<div class="side-foot">'
@@ -7495,7 +7569,7 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         '<div class="topbar">'
         '<label class="hamburger" for="nav-toggle" tabindex="0" '
         'role="button" aria-expanded="false" '
-        'aria-controls="app-sidebar" aria-label="Menu">☰</label>'
+        'aria-controls="app-sidebar" aria-label="%s">☰</label>'
         '<form class="top-search" method="get" action="/admin/users">%s'
         '<input type="text" name="q" placeholder="%s" aria-label="%s">'
         '</form>'
@@ -7508,10 +7582,12 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         '<button class="menu-item" type="submit">%s</button></form>'
         '</div></details></div></div>'
         '<main>%s</main></div></div>%s%s</body></html>'
-        % (esc(master_logo_url(req)), t(lang, "master_panel"),
+        % (esc(master_logo_url(req)), esc(t(lang, "master_panel")),
+           t(lang, "master_panel"),
            links, esc(master_logo_url(req)),
            "Version" if en else "نسخه", esc(PANEL_VERSION),
            esc(fa_digits(PANEL_VERSION, lang)),
+           "Menu" if en else "منو",
            icon("search"), search_ph, search_ph, lang_switch,
            esc(username[:1].upper()), esc(username),
            t(lang, "master_panel"),
@@ -7611,6 +7687,77 @@ def _viewer_readonly_body(body, lang):
         if stack.pop():
             out.append("</fieldset>")
     return note + _viewer_mask_sensitive("".join(out))
+
+
+_OPERATOR_MONEY_LABEL = re.compile(
+    r"(<(?:dt|div class=\"label\")>(?:Revenue|Balance|درآمد|موجودی)"
+    r"[^<]*</(?:dt|div)>\s*<(?:dd|div class=\"value\")>)"
+    r"[^<]*(</(?:dd|div)>)", re.I)
+
+
+def _operator_mask_sensitive(body):
+    """Operator runs subscribers only: reseller card numbers,
+    revenue and wallet balance are admin data, masked like the
+    viewer's financial details (amounts in labelled revenue /
+    balance cells included)."""
+    body = _viewer_mask_sensitive(body)
+    return _OPERATOR_MONEY_LABEL.sub(r"\1••••\2", body)
+
+
+def _operator_body(body, lang):
+    """Operator: POST forms the role matrix forbids render
+    disabled with the reason (they were dead controls that only
+    403'd on submit); allowed subscriber forms stay usable."""
+    en = lang == "en"
+    note = ('<div class="alert warn" id="operator-readonly-note" '
+            'role="note">%s</div>' % (
+                "Operator role: only subscriber actions are "
+                "available; other forms are disabled and sensitive "
+                "reseller financial details are masked."
+                if en else
+                "نقش operator: فقط عملیات کاربران مجاز است؛ "
+                "فرم‌های دیگر غیرفعال‌اند و جزئیات حساس مالی "
+                "نماینده‌ها ماسک شده‌اند."))
+    out = []
+    stack = []
+    pos = 0
+    disabled_any = False
+    for match in re.finditer(r"<form\b[^>]*>|</form\s*>", body,
+                             re.I):
+        out.append(body[pos:match.start()])
+        tag = match.group(0)
+        if tag.lower().startswith("</form"):
+            if stack and stack.pop():
+                out.append("</fieldset>")
+            out.append(tag)
+        else:
+            method = re.search(
+                r'method\s*=\s*["\']?(\w+)', tag, re.I)
+            action = re.search(
+                r'action\s*=\s*["\']([^"\']*)', tag, re.I)
+            action_path = (action.group(1).split("?")[0]
+                           if action else "")
+            mutating = bool(method) and \
+                method.group(1).lower() == "post" and \
+                action_path != "/logout" and \
+                admin_role_forbidden("operator", action_path,
+                                     "POST")
+            stack.append(mutating)
+            out.append(tag)
+            if mutating:
+                disabled_any = True
+                out.append(
+                    '<fieldset disabled '
+                    'aria-describedby="operator-readonly-note" '
+                    'style="border:0;margin:0;padding:0;'
+                    'min-width:0">')
+        pos = match.end()
+    out.append(body[pos:])
+    while stack:
+        if stack.pop():
+            out.append("</fieldset>")
+    body = _operator_mask_sensitive("".join(out))
+    return (note + body) if disabled_any else body
 
 
 _FORM_SECRET_HINTS = ("csrf", "password", "passwd", "token", "secret",
@@ -7806,7 +7953,8 @@ class Request:
                     or environ.get("SERVER_NAME") or "")
         self.host = raw_host.strip().lower().split(":")[0].rstrip(".")
         self.query = {k: v[0] for k, v in parse_qs(
-            environ.get("QUERY_STRING", "")).items()}
+            environ.get("QUERY_STRING", ""),
+            keep_blank_values=True).items()}
         self.ip = environ.get("REMOTE_ADDR", "") or ""
         self.peer_ip = self.ip
         # X-Forwarded-For is honoured ONLY when the operator
@@ -8005,7 +8153,12 @@ class Request:
             except Exception:
                 self.json_body = None
         elif self.method in ("POST", "PUT", "PATCH"):
-            parsed = parse_qs(raw.decode("utf-8", "replace"))
+            # keep_blank_values: a field the user cleared must
+            # reach the handler as "" (present-but-empty), or
+            # "field in form" checks silently keep the old value
+            # while reporting success (domain, bot texts, card).
+            parsed = parse_qs(raw.decode("utf-8", "replace"),
+                              keep_blank_values=True)
             self.form = {k: v[0] for k, v in parsed.items()}
             self.form_multi = parsed
 
@@ -8370,8 +8523,13 @@ def api_key_scopes(row):
 
 def create_api_key(conn, name, scopes, rate_limit=None,
                    expires_at=None, now=None):
-    """Create a scoped key; returns (row_dict, raw_key_once)."""
+    """Create a scoped key; returns (row_dict, raw_key_once).
+
+    A past expiry is rejected: it minted a dead key that still
+    rendered as enabled."""
     now = int(now if now is not None else time.time())
+    if expires_at is not None and int(expires_at) <= now:
+        raise ValueError("expires_at must be in the future")
     raw = "rmd_api_" + secrets.token_urlsafe(32)
     key_id = str(uuid.uuid4())
     limit = API_DEFAULT_RATE_LIMIT if rate_limit is None \
@@ -8396,16 +8554,27 @@ def rotate_api_key(conn, key_id, now=None):
     if row is None:
         return None, ""
     raw = "rmd_api_" + secrets.token_urlsafe(32)
+    # Rotating an expired key must not hand back a dead key:
+    # it gets a fresh expiry (the original lifetime, or 30 days
+    # when that was not positive).
+    expires_at = row["expires_at"]
+    if expires_at and int(expires_at) <= now:
+        lifetime = int(expires_at) - int(row["created_at"] or now)
+        expires_at = now + (lifetime if lifetime > 0
+                            else 30 * 86400)
     conn.execute(
         "UPDATE api_keys SET key_hash=?,prefix=?,enabled=1,"
-        "revoked_at=NULL,updated_at=? WHERE id=?",
+        "revoked_at=NULL,expires_at=?,updated_at=? WHERE id=?",
         (hashlib.sha256(raw.encode()).hexdigest(), raw[:16],
-         now, key_id))
+         expires_at, now, key_id))
     return conn.execute("SELECT * FROM api_keys WHERE id=?",
                         (key_id,)).fetchone(), raw
 
 
-def api_key_json(row):
+def api_key_json(row, now=None):
+    now = int(now if now is not None else time.time())
+    expired = bool(row["expires_at"]
+                   and int(row["expires_at"]) <= now)
     return {
         "id": row["id"], "name": row["name"],
         "prefix": row["prefix"],
@@ -8415,7 +8584,12 @@ def api_key_json(row):
         # Server-panel name for the same value.
         "rate_per_min": int(row["rate_limit_per_minute"] or 0),
         "revoked": bool(row["revoked_at"]),
-        "enabled": bool(row["enabled"]) and not row["revoked_at"],
+        "expired": expired,
+        "status": ("revoked" if row["revoked_at"] else
+                   "expired" if expired else
+                   "enabled" if row["enabled"] else "disabled"),
+        "enabled": bool(row["enabled"]) and not row["revoked_at"]
+        and not expired,
         "expires_at": int(row["expires_at"])
         if row["expires_at"] else None,
         "last_used_at": int(row["last_used_at"])
@@ -8854,6 +9028,12 @@ def process_webhook_deliveries(app, conn, now=None, limit=20):
         error = ""
         if not row["hook_enabled"]:
             error = "webhook disabled"
+        elif not decrypt_secret(app, row["hook_secret"]):
+            # Unreadable secret (key material lost/rotated):
+            # signing with an empty secret and reporting success
+            # is a lie the receiver cannot verify. Fail honestly.
+            error = ("webhook secret is not readable; "
+                     "rotate the webhook secret")
         else:
             secret = decrypt_secret(app, row["hook_secret"]) or ""
             timestamp = now
@@ -8891,7 +9071,8 @@ def process_webhook_deliveries(app, conn, now=None, limit=20):
             if finalized.rowcount == 1:
                 result["sent"] += 1
         elif attempts >= WEBHOOK_MAX_ATTEMPTS or \
-                not row["hook_enabled"]:
+                not row["hook_enabled"] or \
+                error.startswith("webhook secret"):
             finalized = conn.execute(
                 "UPDATE webhook_deliveries SET status='failed',"
                 "attempts=?,last_status_code=?,last_error=?,"
@@ -11175,6 +11356,8 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 "SELECT * FROM api_keys ORDER BY created_at"
         ).fetchall():
             state = ("revoked" if key["revoked_at"] else
+                     "expired" if key["expires_at"] and
+                     int(key["expires_at"]) <= app.now() else
                      "enabled" if key["enabled"] else "disabled")
             key_scopes = api_key_scopes(key)
             edit_scope_boxes = "".join(
@@ -11992,6 +12175,10 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     return _advanced_error(req, (
                         "Expires at must be unix seconds." if en
                         else "انقضا باید ثانیهٔ یونیکس باشد."))
+                if expires_at is not None and expires_at <= now:
+                    return _advanced_error(req, (
+                        "Expires at must be in the future." if en
+                        else "انقضا باید در آینده باشد."))
                 _row, raw = create_api_key(
                     conn, form.get("name") or "", scopes,
                     rate_limit=rate, expires_at=expires_at,
@@ -12043,6 +12230,12 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                         "Expires at must be unix seconds." if en
                         else "انقضا باید ثانیهٔ یونیکس باشد."))
                 enabled = 1 if form.get("enabled") else 0
+                if enabled and expires_at is not None and \
+                        expires_at <= now:
+                    return _advanced_error(req, (
+                        "Expires at must be in the future for an "
+                        "enabled key." if en else
+                        "برای کلید فعال، انقضا باید در آینده باشد."))
                 conn.execute(
                     "UPDATE api_keys SET name=?,scopes=?,"
                     "rate_limit_per_minute=?,expires_at=?,"
@@ -12150,6 +12343,12 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
             conn.commit()
             return redirect(req, back + "advanced_saved")
         if sub_action == "test":
+            if not hook["enabled"]:
+                return _advanced_error(req, (
+                    "Webhook is disabled; enable it before "
+                    "testing." if en else
+                    "وبهوک خاموش است؛ اول فعالش کنید بعد تست "
+                    "بگیرید."))
             payload = {"id": str(uuid.uuid4()), "event": "ping",
                        "created_at": now,
                        "data": {"message": "ping from RMD PANEL",
@@ -12729,10 +12928,20 @@ def handle_system(app, req, conn):
     }
     neon = get_neon_color(conn)
     customer_neon = get_customer_neon_color(conn)
+    _swatch_en = {"فیروزه‌ای نئونی": "Turquoise neon",
+                  "سبز نئونی": "Green neon",
+                  "بنفش نئونی": "Purple neon",
+                  "صورتی نئونی": "Pink neon",
+                  "نارنجی نئونی": "Orange neon",
+                  "آبی نئونی": "Blue neon",
+                  "قرمز نئونی": "Red neon",
+                  "لیمویی نئونی": "Lime neon"}
     swatches = "".join(
         '<button class="swatch" type="submit" name="preset" value="%s" '
         'style="background:%s" title="%s %s" aria-label="%s"></button>'
-        % (color, color, esc(label), color, esc(label))
+        % (color, color,
+           esc(_swatch_en.get(label, label) if en else label), color,
+           esc(_swatch_en.get(label, label) if en else label))
         for color, label in NEON_PRESETS)
     lockout = lockout_settings(conn)
     backup = load_backup_settings(app, conn)
@@ -12744,38 +12953,65 @@ def handle_system(app, req, conn):
         for kind in ("sales_orders",)
         for fmt in ("csv", "json"))
     appearance = (
-        '<div class="card"><h2>رنگ نئون</h2>'
+        '<div class="card"><h2>%s</h2>'
         '<form method="post" action="/admin/settings/neon">%s'
         '<div class="grid">'
-        '<div><label>انتخاب رنگ</label>'
+        '<div><label>%s</label>'
         '<input type="color" id="neon-picker" value="%s"></div>'
-        '<div><label>کد رنگ (‎#RRGGBB)</label>'
+        '<div><label>%s (#RRGGBB)</label>'
         '<input type="text" id="neon-text" name="neon_color" dir="ltr" '
         'value="%s" pattern="#[0-9a-fA-F]{6}"></div>'
         '<div><label>%s</label>'
         '<input type="color" name="customer_neon_color" value="%s"></div>'
         '</div>'
-        '<label>رنگ‌های آماده</label><div class="swatches">%s</div>'
+        '<label>%s</label><div class="swatches">%s</div>'
         '<div class="form-foot"><button class="btn" type="submit">'
-        'ذخیره و اعمال رنگ نئون</button></div>'
+        '%s</button></div>'
         '</form>'
         '<script>(function(){var p=document.getElementById("neon-picker"),'
         't=document.getElementById("neon-text");'
-        'function apply(v){document.documentElement.style.'
-        'setProperty("--neon",v);}'
+        'function lum(r,g,b){function f(c){c/=255;'
+        'return c<=0.03928?c/12.92:Math.pow((c+0.055)/1.055,2.4);}'
+        'return 0.2126*f(r)+0.7152*f(g)+0.0722*f(b);}'
+        'function apply(v){var st=document.documentElement.style;'
+        'st.setProperty("--neon",v);'
+        'var n=parseInt(v.slice(1),16),r=n>>16&255,g=n>>8&255,b=n&255;'
+        'var bg=lum(12,15,18),txt=v;'
+        'for(var i=0;i<=25;i++){var f=i*0.04;'
+        'var mr=Math.round(r*(1-f)+255*f),mg=Math.round(g*(1-f)+255*f),'
+        'mb=Math.round(b*(1-f)+255*f);'
+        'if((lum(mr,mg,mb)+0.05)/(bg+0.05)>=4.6){'
+        'txt="#"+[mr,mg,mb].map(function(x){'
+        'return x.toString(16).padStart(2,"0");}).join("");break;}}'
+        'st.setProperty("--neon-text",txt);'
+        'st.setProperty("--on-neon",'
+        '(lum(r,g,b)+0.05)/0.054>=1.05/(lum(r,g,b)+0.05)'
+        '?"#02141a":"#ffffff");}'
         'p.addEventListener("input",function(){t.value=p.value;'
         'apply(p.value);});'
         't.addEventListener("input",function(){'
         'if(/^#[0-9a-fA-F]{6}$/.test(t.value)){p.value=t.value;'
         'apply(t.value);}});})();</script>'
-        '<p class="muted">رنگ نئون در تنظیمات پنل مستر ذخیره می‌شود و '
-        'بلافاصله روی همین پنل اعمال می‌شود. %s</p></div>'
-        % (csrf_field(csrf), neon, neon,
+        '<p class="muted">%s</p></div>'
+        % ("Neon colour" if en else "رنگ نئون",
+           csrf_field(csrf),
+           "Pick a colour" if en else "انتخاب رنگ", neon,
+           "Colour code" if en else "کد رنگ", neon,
            "Default subscription-page neon" if en else
            "رنگ نئون پیش‌فرض صفحه اشتراک",
-           customer_neon, swatches,
-           "The default is used on subscription pages." if en else
-           "این رنگ پیش‌فرض در صفحه‌های اشتراک استفاده می‌شود."))
+           customer_neon,
+           "Preset colours" if en else "رنگ‌های آماده", swatches,
+           "Save & apply neon colour" if en else
+           "ذخیره و اعمال رنگ نئون",
+           ("The neon colour is stored in the master settings and "
+            "applies to this panel immediately. The default is used "
+            "on subscription pages. A very dark colour is lightened "
+            "automatically where it is used as text or a link, so "
+            "it stays readable." if en else
+            "رنگ نئون در تنظیمات پنل مستر ذخیره می‌شود و بلافاصله "
+            "روی همین پنل اعمال می‌شود. این رنگ پیش‌فرض در "
+            "صفحه‌های اشتراک استفاده می‌شود. رنگ خیلی تیره هرجا "
+            "متن یا لینک باشد خودکار روشن‌تر می‌شود تا خوانا بماند.")))
     general = (
         '<form method="post" action="/admin/settings/general">%s'
         '<div class="card"><h2>%s</h2>'
@@ -13352,11 +13588,18 @@ def handle_neon_save(app, req, conn):
                  or "").strip()
     color = normalize_neon_color(candidate)
     if color is None:
-        body = ('<div class="card"><h1>رنگ نئون</h1>%s'
-                '<p><a href="/admin/settings?tab=appearance">بازگشت به تنظیمات</a></p></div>'
-                % alert_html("err", "رنگ نئون معتبر نیست؛ قالب درست "
-                                    "‎#RRGGBB است، مثل ‎#22d3ee."))
-        return respond(req, 400, page(req, "رنگ نئون", body, authed=True,
+        en = getattr(req, "lang", "en") == "en"
+        title = "Neon colour" if en else "رنگ نئون"
+        body = ('<div class="card"><h1>%s</h1>%s'
+                '<p><a href="/admin/settings?tab=appearance">%s</a></p></div>'
+                % (title, alert_html(
+                    "err",
+                    "Invalid neon colour; the correct format is "
+                    "#RRGGBB, e.g. #22d3ee." if en else
+                    "رنگ نئون معتبر نیست؛ قالب درست #RRGGBB است، "
+                    "مثل #22d3ee."),
+                   "Back to settings" if en else "بازگشت به تنظیمات"))
+        return respond(req, 400, page(req, title, body, authed=True,
                                       csrf=req.csrf_token()))
     set_setting(conn, "neon_color", color)
     customer_color = normalize_neon_color(
@@ -16188,7 +16431,7 @@ def handle_nodes(app, req, conn):
            "Add gateway" if en else "افزودن سرور نود"),
         lang=lang)
     msg = req.query.get("msg", "")
-    live_refresh = (live_refresh_html(15)
+    live_refresh = (live_refresh_html(15, lang)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -16310,7 +16553,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.55"
+PANEL_VERSION = "1.0.56"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -19127,6 +19370,22 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
                 "updated_at=? WHERE reseller_id=? "
                 "AND last_billed_at<?",
                 (now, now, reseller_id, now))
+        if wallet["billing_mode"] == "trial" and \
+                wallet["trial_ends_at"] and \
+                now >= int(wallet["trial_ends_at"]):
+            # Trial expired while the panel was disabled: convert
+            # to PAYG now and clear the mirrored expiry, or
+            # re-enabling leaves expires_at in the past and the
+            # reseller login stays locked forever.
+            conn.execute(
+                "UPDATE reseller_wallets SET billing_mode='payg',"
+                "last_billed_at=?,updated_at=? WHERE reseller_id=?",
+                (now, now, reseller_id))
+            conn.execute(
+                "UPDATE resellers SET expires_at=NULL,updated_at=? "
+                "WHERE id=? AND expires_at=?",
+                (now, reseller_id, int(wallet["trial_ends_at"])))
+            wallet = get_reseller_wallet(conn, reseller_id)
         if wallet["billing_mode"] == "payg" and \
                 int(wallet["balance_micro"] or 0) <= 0:
             _set_wallet_suspended(conn, wallet, True, now)
@@ -19943,7 +20202,7 @@ def handle_resellers(app, req, conn):
            "Add reseller" if en else "افزودن نماینده"),
         lang=lang)
     msg = req.query.get("msg", "")
-    live_refresh = (live_refresh_html(15)
+    live_refresh = (live_refresh_html(15, lang)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -20264,7 +20523,7 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
              "Charge panel wallet" if en else
              "شارژ کیف پول پنل"))
     msg = req.query.get("msg", "")
-    live_refresh = (live_refresh_html(15)
+    live_refresh = (live_refresh_html(15, lang)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -20873,7 +21132,7 @@ def handle_admin_users(app, req, conn):
            "Add user" if en else "افزودن کاربر"),
         lang=lang)
     msg = req.query.get("msg", "")
-    live_refresh = (live_refresh_html(15)
+    live_refresh = (live_refresh_html(15, lang)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -21071,7 +21330,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link rel="preload" href="/assets/vazirmatn-var.woff2" as="font" type="font/woff2" crossorigin>'
         '<title>%s — %s</title>%s'
-        '<style>:root{--neon:%s}%s</style></head>'
+        '<style>:root{--neon:%s;--neon-text:%s;--on-neon:%s}%s</style></head>'
         '<body><div class="shell">'
         '<input class="nav-toggle" type="checkbox" id="nav-toggle" '
         'tabindex="-1" aria-hidden="true">'
@@ -21079,7 +21338,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<aside class="sidebar">'
         '<a class="side-brand" href="/reseller">%s'
         '<span><span class="name" title="%s">%s</span><br>'
-        '<span class="sub">%s</span></span>'
+        '<span class="sub" title="%s">%s</span></span>'
         '<span class="chev">⌄</span></a>'
         '<nav class="side-nav">%s</nav>'
         '<div class="side-foot">%s'
@@ -21088,7 +21347,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<div class="main-wrap"><div class="topbar">'
         '<label class="hamburger" for="nav-toggle" tabindex="0" '
         'role="button" aria-expanded="false" '
-        'aria-controls="app-sidebar" aria-label="Menu">☰</label>'
+        'aria-controls="app-sidebar" aria-label="%s">☰</label>'
         '<span class="top-actions">%s'
         '<details class="profile"><summary>'
         '<span class="avatar">%s</span>'
@@ -21101,12 +21360,15 @@ def reseller_page(req, reseller, title, body, csrf=""):
         % (lang, direction, esc(title), esc(brand),
            ('<link rel="icon" href="%s">' % esc(reseller_logo))
            if reseller_logo else "",
-           neon, CSS, logo_img,
+           neon, readable_accent_color(neon), on_accent_color(neon),
+           CSS, logo_img,
            esc(brand), esc(brand),
+           "Reseller panel" if en else "پنل نمایندگی",
            "Reseller panel" if en else "پنل نمایندگی",
            links, logo_img,
            "Version" if en else "نسخه", esc(PANEL_VERSION),
-           esc(fa_digits(PANEL_VERSION, lang)), lang_switch,
+           esc(fa_digits(PANEL_VERSION, lang)),
+           "Menu" if en else "منو", lang_switch,
            esc((reseller["username"] or "R")[:1].upper()),
            esc(reseller["username"]),
            "Reseller" if en else "نماینده",
@@ -21480,7 +21742,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
                        for plan in reseller_allowed_plans(reseller)),
                "Add logical node" if en else "افزودن نود"))
     msg = req.query.get("msg", "")
-    live_refresh = (live_refresh_html(15)
+    live_refresh = (live_refresh_html(15, lang)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -22155,7 +22417,7 @@ def handle_reseller_users(app, req, conn, reseller):
            "Add user" if en else "افزودن کاربر"),
         lang=lang)
     msg = req.query.get("msg", "")
-    live_refresh = (live_refresh_html(15)
+    live_refresh = (live_refresh_html(15, lang)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -22430,9 +22692,9 @@ def domain_status_label(reseller, lang):
     if status == "verified" and tls == "active":
         return "Connected (HTTPS active)" if en else \
             "متصل است (HTTPS فعال)"
-    if status == "verified":
-        return "Ownership verified, no SSL yet" if en else \
-            "مالکیت تأیید شده، SSL ندارد"
+    if status == "verified" or _domain_detail(reseller).get("txt"):
+        return "Ownership verified, not connected yet (links stay on the main domain)" if en else \
+            "مالکیت تأیید شده، هنوز وصل نیست (لینک‌ها روی دامنه اصلی‌اند)"
     if status == "failed":
         return "Check failed — records not found yet" if en else \
             "بررسی ناموفق — رکوردها هنوز دیده نمی‌شوند"
@@ -22611,10 +22873,17 @@ def run_domain_check(app, conn, reseller):
     detail = {"txt": bool(txt_ok), "dns": bool(dns_ok),
               "tls": bool(tls_ok), "hint_fa": hint_fa,
               "hint_en": hint_en, "dns_hint": dns_hint}
+    # "verified" means usable end to end: ownership TXT *and*
+    # CNAME/resolution to this panel *and* TLS answering. TXT
+    # alone used to mark verified and subscription links moved
+    # to a dead domain. Until all three pass the status stays
+    # pending/failed and links stay on the main domain.
+    connected = bool(txt_ok and dns_ok and tls_ok)
     conn.execute(
         "UPDATE resellers SET sub_domain_status=?,sub_tls_status=?,"
         "sub_domain_checked_at=?,sub_domain_detail=? WHERE id=?",
-        ("verified" if txt_ok else "failed",
+        ("verified" if connected else
+         "pending" if txt_ok else "failed",
          "active" if tls_ok else "manual", app.now(),
          json.dumps(detail, ensure_ascii=False), reseller["id"]))
     return detail
@@ -22638,7 +22907,9 @@ def handle_reseller_domain_check(app, req, conn, reseller):
         app.record_attempt(conn, "domain_check", req.ip, False)
     conn.commit()
     return redirect(req, "/reseller/settings?tab=domain&msg=domain_%s"
-                    % ("verified" if detail["txt"] else "failed"))
+                    % ("verified" if detail["txt"] and detail["dns"]
+                       and detail["tls"] else
+                       "pending" if detail["txt"] else "failed"))
 
 
 RESELLER_SETTING_TABS = (
@@ -22718,6 +22989,17 @@ def handle_reseller_settings(app, req, conn, reseller):
                 req, reseller,
                 "Password must be at least 8 characters." if en else
                 "رمز باید حداقل ۸ نویسه باشد.")
+        if (password or bot_token) and not check_password(
+                req.form.get("current_password", ""),
+                reseller["password_hash"]):
+            # A stolen session must not lock the owner out or
+            # swap the sales bot: credential changes re-auth.
+            return _reseller_user_error(
+                req, reseller,
+                "Current password is required to change the "
+                "password or bot token." if en else
+                "برای تغییر رمز یا توکن ربات، رمز فعلی لازم است.",
+                status=401)
         theme_changed = (
             (neon is not None
              and neon != (normalize_neon_color(
@@ -22870,6 +23152,7 @@ def handle_reseller_settings(app, req, conn, reseller):
             '<div style="font-size:20px;font-weight:700">%s</div>'
             '<div class="muted">%s</div>'
             '<div class="muted small">%s</div></div>'
+            '<p class="muted small">%s</p>'
             '<p><a class="btn ghost small" href="/reseller/themes">'
             '%s</a></p>'
             '<script>(function(){'
@@ -22897,6 +23180,11 @@ def handle_reseller_settings(app, req, conn, reseller):
                esc(reseller_brand_name(reseller)),
                esc(reseller["sub_slogan"]),
                "Live preview" if en else "پیش‌نمایش زنده",
+               ("A very dark neon is lightened automatically where "
+                "it is used as text or a link on the subscription "
+                "page, so it stays readable." if en else
+                "نئون خیلی تیره هرجا در صفحهٔ اشتراک متن یا لینک "
+                "باشد خودکار روشن‌تر می‌شود تا خوانا بماند."),
                "Theme gallery & template import" if en else
                "گالری تم و وارد کردن تم صفحه اشتراک"), lang)
     elif tab == "domain":
@@ -22931,6 +23219,10 @@ def handle_reseller_settings(app, req, conn, reseller):
             '<label>%s</label>'
             '<input type="password" name="bot_token" dir="ltr" '
             'autocomplete="off" placeholder="%s">'
+            '<label>%s</label>'
+            '<input type="password" name="current_password" '
+            'dir="ltr" autocomplete="current-password" '
+            'placeholder="%s">'
             '<p class="muted small">%s: <b>%s</b>%s</p>'
             '<p><a class="btn ghost small" href="/reseller/sales">'
             '%s</a></p>'
@@ -22939,6 +23231,11 @@ def handle_reseller_settings(app, req, conn, reseller):
                "Sales bot token" if en else "توکن ربات فروش",
                "stored encrypted, never shown" if en else
                "رمزنگاری‌شده ذخیره می‌شود و نمایش داده نمی‌شود",
+               "Current password (only when changing the token)"
+               if en else
+               "رمز فعلی (فقط هنگام تغییر توکن)",
+               "required to change the token" if en else
+               "برای تغییر توکن لازم است",
                "Connection" if en else "اتصال",
                esc(reseller["bot_webhook_status"] or "—"),
                (" · " + esc(reseller["bot_webhook_error"]))
@@ -23024,6 +23321,10 @@ def handle_reseller_settings(app, req, conn, reseller):
             '<br>%s: <span class="mono" dir="ltr">%s</span><br>'
             '%s: %s</p>'
             '<label>%s</label>'
+            '<input type="password" name="current_password" '
+            'dir="ltr" autocomplete="current-password" '
+            'placeholder="%s">'
+            '<label>%s</label>'
             '<input type="password" name="password" dir="ltr" '
             'autocomplete="new-password" placeholder="%s">'
             % ("Username" if en else "نام کاربری",
@@ -23034,6 +23335,9 @@ def handle_reseller_settings(app, req, conn, reseller):
                esc(fmt_ts(reseller["expires_at"], lang)
                    if reseller["expires_at"] else
                    ("unlimited" if en else "نامحدود")),
+               "Current password" if en else "رمز فعلی",
+               "required to change the password" if en else
+               "برای تغییر رمز لازم است",
                "New password" if en else "رمز عبور جدید",
                "empty = unchanged" if en else "خالی = بدون تغییر"),
             lang, save_label="Save password" if en else "ذخیره رمز")
@@ -23184,7 +23488,7 @@ body{margin:0;font-family:'Vazirmatn',Tahoma,system-ui,sans-serif;
 background:__BG__;color:__FG__;line-height:1.8;
 font-variant-numeric:tabular-nums;min-height:100vh}
 [dir=rtl] *{letter-spacing:0!important}
-a{color:__ACCENT__}
+a{color:__ACCENT_TEXT__}
 .wrap{max-width:560px;margin:0 auto;padding:26px 16px 56px;position:relative}
 .blob{position:fixed;border-radius:50%;filter:blur(70px);opacity:.5;
 pointer-events:none;z-index:0}
@@ -23212,7 +23516,7 @@ max-width:100%;overflow-wrap:anywhere;word-break:break-word}
 overflow-wrap:anywhere;word-break:break-word}
 .lang{position:relative;z-index:1;text-align:end;font-size:13px}
 .pill{display:inline-block;padding:3px 14px;border-radius:999px;
-background:__ACCENT__22;color:__ACCENT__;font-weight:700;font-size:13px}
+background:__ACCENT__22;color:__ACCENT_TEXT__;font-weight:700;font-size:13px}
 .pill.off{background:#ef444422;color:#ef4444}
 .hero-top{display:flex;justify-content:space-between;align-items:center;
 gap:14px;flex-wrap:wrap}
@@ -23248,11 +23552,11 @@ unicode-bidi:plaintext}
 border-bottom:1px solid __ACCENT__22}
 .dns-row code{flex:1;overflow-wrap:anywhere;font-size:15px}
 .copy{border:1px solid __ACCENT__55;background:transparent;
-color:__ACCENT__;border-radius:10px;padding:6px 14px;cursor:pointer;
+color:__ACCENT_TEXT__;border-radius:10px;padding:6px 14px;cursor:pointer;
 font:inherit;font-size:13px}
 .copy:active{transform:scale(.96)}
 a:focus-visible,button:focus-visible,summary:focus-visible{
-outline:3px solid __ACCENT__;outline-offset:2px}
+outline:3px solid __ACCENT_TEXT__;outline-offset:2px}
 details{padding:10px 0;border-bottom:1px solid __ACCENT__22}
 summary{cursor:pointer;font-weight:700}
 details p,details li{color:__MUTED__;margin:6px 0}
@@ -23260,7 +23564,7 @@ details ol{margin:6px 0;padding-inline-start:22px}
 .guide-steps{list-style:none;margin:0;padding:0;display:grid;gap:12px}
 .guide-steps li{display:flex;gap:12px;align-items:flex-start}
 .guide-ico{flex:0 0 38px;width:38px;height:38px;border-radius:12px;
-display:grid;place-items:center;background:__ACCENT__1f;color:__ACCENT__}
+display:grid;place-items:center;background:__ACCENT__1f;color:__ACCENT_TEXT__}
 .guide-ico svg{width:20px;height:20px}
 .guide-steps b{display:block}
 .guide-steps span{color:__MUTED__;font-size:13.5px}
@@ -23306,13 +23610,13 @@ font-weight:700}
 #tab-status:checked~.tabs label[for=tab-status],
 #tab-dns:checked~.tabs label[for=tab-dns],
 #tab-guide:checked~.tabs label[for=tab-guide]{
-background:__ACCENT__;color:#fff}
+background:__ACCENT__;color:__ON_ACCENT__}
 /* The radios are invisible; keyboard focus must still show
    on the matching tab label. */
 #tab-status:focus-visible~.tabs label[for=tab-status],
 #tab-dns:focus-visible~.tabs label[for=tab-dns],
 #tab-guide:focus-visible~.tabs label[for=tab-guide]{
-outline:3px solid __ACCENT__;outline-offset:2px}
+outline:3px solid __ACCENT_TEXT__;outline-offset:2px}
 .layout{display:block}
 .side{display:none}
 .bottom-nav{display:none}
@@ -23344,7 +23648,10 @@ overflow:hidden;text-overflow:ellipsis}
     if embeddable:
         css += ("html{scrollbar-width:none}"
                 "::-webkit-scrollbar{display:none}")
-    return (css.replace("__BG__", style["bg"])
+    return (css.replace("__ACCENT_TEXT__",
+                        readable_accent_color(accent, style["bg"]))
+            .replace("__ON_ACCENT__", on_accent_color(accent))
+            .replace("__BG__", style["bg"])
             .replace("__FG__", style["fg"])
             .replace("__CARD__", style["card"])
             .replace("__MUTED__", style["muted"])
@@ -27416,6 +27723,59 @@ def _rest_error(req, status, code, message):
         "status": code, "error": message})
 
 
+REST_MAX_DAYS = 3650
+REST_MAX_CAP_BYTES = 10 ** 6 * 1024 ** 3
+REST_MAX_EXPIRES_AT = 4102444800  # 2100-01-01
+
+
+def _rest_bounded_int(value, low, high):
+    """Strict bounded integer from a JSON value, or None.
+
+    inf/NaN (JSON Infinity), booleans, fractional floats and
+    magnitudes outside [low, high] are rejected instead of
+    exploding as OverflowError deep in sqlite/datetime math
+    (an uncontrolled 500) or minting century-long accounts."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float):
+        if value != value or abs(value) == float("inf") or \
+                not value.is_integer():
+            return None
+        number = int(value)
+    elif isinstance(value, str) and re.fullmatch(
+            r"-?[0-9]{1,18}", value.strip()):
+        number = int(value.strip())
+    else:
+        return None
+    return number if low <= number <= high else None
+
+
+def _rest_cap_bytes(data):
+    """(cap_bytes or None, error) from traffic_cap_* aliases."""
+    if data.get("traffic_cap_bytes") is not None:
+        cap = _rest_bounded_int(
+            data["traffic_cap_bytes"], 0, REST_MAX_CAP_BYTES)
+        return cap, "" if cap is not None else \
+            "traffic_cap_bytes out of range"
+    for key in ("traffic_cap_gb", "traffic_limit_gb",
+                "quota_limit_gb"):
+        if data.get(key) is not None:
+            raw = data[key]
+            if isinstance(raw, bool):
+                return None, "traffic cap out of range"
+            try:
+                gb = float(raw)
+            except (TypeError, ValueError):
+                return None, "traffic cap must be a number"
+            if gb != gb or abs(gb) == float("inf") or \
+                    not 0 <= gb <= 10 ** 6:
+                return None, "traffic cap out of range"
+            return int(gb * 1024 ** 3), ""
+    return None, ""
+
+
 def _rest_body(req):
     if isinstance(req.json_body, dict):
         return req.json_body
@@ -28590,7 +28950,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             rows, total = _rest_sql_page(
                 conn, "api_keys", "", [],
                 "created_at,rowid", limit, offset)
-            items = [api_key_json(r) for r in rows]
+            items = [api_key_json(r, now) for r in rows]
             return _rest_ok(req, 200, {
                 "api_keys": items, "items": items,
                 "total": total, "limit": limit,
@@ -28619,6 +28979,10 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 return _rest_fail(req, 400, "bad_request",
                                   "rate_limit_per_minute out of "
                                   "range")
+            if expires is not None and expires <= now:
+                return _rest_fail(req, 400, "bad_request",
+                                  "expires_at must be in the "
+                                  "future")
             row, raw = create_api_key(
                 conn, data.get("name") or "", scopes,
                 rate_limit=rate, expires_at=expires, now=now)
@@ -28626,7 +28990,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             # Server-panel contract: key = the record object,
             # api_key = the raw secret shown once. raw_key /
             # api_key_record are the unambiguous aliases.
-            record = api_key_json(row)
+            record = api_key_json(row, now)
             return _rest_ok(req, 201, {
                 "key": record, "api_key": raw, "raw_key": raw,
                 "api_key_record": record,
@@ -28645,7 +29009,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
         if action == "rotate" and method == "POST":
             row, raw = rotate_api_key(conn, key_id, now=now)
             conn.commit()
-            record = api_key_json(row)
+            record = api_key_json(row, now)
             return _rest_ok(req, 200, {
                 "key": record, "api_key": raw, "raw_key": raw,
                 "api_key_record": record,
@@ -28659,7 +29023,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             row = conn.execute(
                 "SELECT * FROM api_keys WHERE id=?",
                 (key_id,)).fetchone()
-            record = api_key_json(row)
+            record = api_key_json(row, now)
             return _rest_ok(req, 200, {
                 "revoked": True, "id": key_id,
                 "key": record, "api_key": record,
@@ -28708,6 +29072,12 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 except (TypeError, ValueError):
                     return _rest_fail(req, 400, "bad_request",
                                       "expires_at must be a number")
+            if updates.get("expires_at") is not None and \
+                    updates["expires_at"] <= now and \
+                    updates.get("enabled", row["enabled"]):
+                return _rest_fail(req, 400, "bad_request",
+                                  "expires_at must be in the "
+                                  "future for an enabled key")
             if not updates:
                 return _rest_fail(req, 400, "bad_request",
                                   "no updatable field sent")
@@ -28720,12 +29090,12 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             row = conn.execute(
                 "SELECT * FROM api_keys WHERE id=?",
                 (key_id,)).fetchone()
-            record = api_key_json(row)
+            record = api_key_json(row, now)
             return _rest_ok(req, 200, dict(
                 record, key=record, api_key=record,
                 api_key_record=record))
         if not action and method == "GET":
-            record = api_key_json(row)
+            record = api_key_json(row, now)
             return _rest_ok(req, 200, dict(
                 record, key=record, api_key=record,
                 api_key_record=record))
@@ -28933,15 +29303,12 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 for k, v in data.items()
                 if not isinstance(v, (list, dict))}
         form["allowed_plans"] = data.get("allowed_plans") or ""
-        if data.get("traffic_cap_bytes") is not None and \
-                data.get("traffic_cap_gb") is None:
-            try:
-                form["traffic_cap_gb"] = str(
-                    int(data["traffic_cap_bytes"]) / 1024 ** 3)
-            except (TypeError, ValueError):
-                return _rest_fail(req, 400, "bad_request",
-                                  "traffic_cap_bytes must be a "
-                                  "number")
+        _cap, _cap_error = _rest_cap_bytes(data)
+        if _cap_error:
+            return _rest_fail(req, 400, "bad_request",
+                              _cap_error)
+        if _cap is not None:
+            form["traffic_cap_gb"] = str(_cap / 1024 ** 3)
         if "enabled" not in data:
             form["enabled"] = "1"
         values, error = dns_sales.parse_offer_form(
@@ -28977,14 +29344,12 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 for k, v in merged.items()
                 if not isinstance(v, (list, dict))}
         form["allowed_plans"] = merged.get("allowed_plans") or ""
-        if data.get("traffic_cap_bytes") is not None:
-            try:
-                form["traffic_cap_gb"] = str(
-                    int(data["traffic_cap_bytes"]) / 1024 ** 3)
-            except (TypeError, ValueError):
-                return _rest_fail(req, 400, "bad_request",
-                                  "traffic_cap_bytes must be a "
-                                  "number")
+        _cap, _cap_error = _rest_cap_bytes(data)
+        if _cap_error:
+            return _rest_fail(req, 400, "bad_request",
+                              _cap_error)
+        if _cap is not None:
+            form["traffic_cap_gb"] = str(_cap / 1024 ** 3)
         elif merged.get("traffic_cap_bytes"):
             form["traffic_cap_gb"] = str(
                 int(merged["traffic_cap_bytes"]) / 1024 ** 3)
@@ -29014,14 +29379,21 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 app, conn, data, existing=None, now=now)
             if error:
                 return _rest_fail(req, 400, "bad_request", error)
+            _updates, error = _validate_reseller_theme_fields(
+                conn, None, data)
+            if error:
+                return _rest_fail(req, 400, "bad_request", error)
             try:
                 reseller_id = _save_reseller(app, conn, values)
             except sqlite3.IntegrityError:
                 conn.rollback()
                 return _rest_fail(req, 409, "conflict",
                                   "username already exists")
-            _apply_reseller_theme_fields(
+            error = _apply_reseller_theme_fields(
                 conn, reseller_id, data, now)
+            if error:
+                conn.rollback()
+                return _rest_fail(req, 400, "bad_request", error)
             fresh = get_reseller(conn, reseller_id)
             conn.commit()
             kick_webhook_delivery(app)
@@ -29059,6 +29431,17 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 app, conn, data, existing=reseller, now=now)
             if error:
                 return _rest_fail(req, 400, "bad_request", error)
+            # Validate everything that can fail BEFORE saving:
+            # _save_reseller syncs a new bot token to Telegram,
+            # which a DB rollback cannot take back.
+            _updates, error = _validate_reseller_theme_fields(
+                conn, reseller, data)
+            if error:
+                return _rest_fail(req, 400, "bad_request", error)
+            if "enabled" in data and \
+                    _rest_bool(data.get("enabled")) is None:
+                return _rest_fail(req, 400, "bad_request",
+                                  "enabled must be a boolean")
             try:
                 _save_reseller(app, conn, values, existing=reseller)
             except sqlite3.IntegrityError:
@@ -29375,6 +29758,11 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             return _rest_ok(req, 200, _rest_page(
                 req, items, total))
         if method == "POST" and action == "test":
+            if not hook["enabled"]:
+                return _rest_fail(
+                    req, 409, "conflict",
+                    "webhook is disabled; enable it before "
+                    "testing")
             _hook_host = (urllib.parse.urlparse(
                 hook["url"] or "").hostname or "")
             if _webhook_is_loopback_host(_hook_host) and not (
@@ -29495,29 +29883,35 @@ def _rest_reseller_values(app, conn, data, existing, now):
         return None, "password must be at least 8 characters"
     if password and len(password) < 8:
         return None, "password must be at least 8 characters"
-    try:
-        max_users = int(pick(
-            "max_users",
-            existing["max_users"] if existing else 0) or 0)
-        if data.get("traffic_cap_bytes") is not None:
-            cap_bytes = int(data["traffic_cap_bytes"])
-        elif data.get("traffic_cap_gb") is not None:
-            cap_bytes = int(float(data["traffic_cap_gb"])
-                            * 1024 ** 3)
+    max_users = _rest_bounded_int(pick(
+        "max_users",
+        existing["max_users"] if existing else 0) or 0,
+        0, 1000000)
+    if max_users is None:
+        return None, "max_users out of range"
+    cap_bytes, _cap_error = _rest_cap_bytes(data)
+    if _cap_error:
+        return None, _cap_error
+    if cap_bytes is None:
+        cap_bytes = int(existing["traffic_cap_bytes"] or 0) \
+            if existing else 0
+    if "expires_at" in data:
+        if data.get("expires_at"):
+            expires_at = _rest_bounded_int(
+                data["expires_at"], 0, REST_MAX_EXPIRES_AT)
+            if expires_at is None:
+                return None, "expires_at out of range"
         else:
-            cap_bytes = int(existing["traffic_cap_bytes"] or 0) \
-                if existing else 0
-        if "expires_at" in data:
-            expires_at = int(data["expires_at"]) \
-                if data.get("expires_at") else None
-        elif data.get("expires_days") is not None:
-            expires_at = now + int(data["expires_days"]) * 86400
-        else:
-            expires_at = existing["expires_at"] if existing else None
-    except (TypeError, ValueError):
-        return None, "numeric fields must be numbers"
-    if max_users < 0 or max_users > 1000000 or cap_bytes < 0:
-        return None, "caps out of range"
+            expires_at = None
+    elif data.get("expires_days") is not None:
+        _days = _rest_bounded_int(
+            data["expires_days"], 0, REST_MAX_DAYS)
+        if _days is None:
+            return None, "expires_days must be between 0 and %d" \
+                % REST_MAX_DAYS
+        expires_at = now + _days * 86400 if _days else None
+    else:
+        expires_at = existing["expires_at"] if existing else None
     if "allowed_plans" in data:
         allowed = normalize_allowed_plans(
             data.get("allowed_plans"), allow_empty=True)
@@ -29573,6 +29967,33 @@ def _rest_reseller_values(app, conn, data, existing, now):
     }, ""
 
 
+def _validate_reseller_theme_fields(conn, reseller, data):
+    """(updates, error) for theme fields, without writing.
+
+    Validated BEFORE _save_reseller: saving syncs the bot token
+    to Telegram, a side effect a later DB rollback cannot undo,
+    so a bad theme must fail before any sync happens."""
+    updates = {}
+    if "assigned_theme_id" in data:
+        theme_id = str(data.get("assigned_theme_id") or "").strip()
+        if not theme_id_valid_for_reseller(conn, reseller, theme_id):
+            return None, "assigned_theme_id is not a valid theme " \
+                         "for this reseller"
+        updates["assigned_theme_id"] = theme_id
+    if "allowed_theme_ids" in data:
+        raw = data.get("allowed_theme_ids") or []
+        if not isinstance(raw, list):
+            return None, "allowed_theme_ids must be a list"
+        allowed = [str(v).strip() for v in raw if str(v).strip()]
+        for theme_id in allowed:
+            if not theme_id_valid_for_reseller(
+                    conn, reseller, theme_id):
+                return None, "allowed_theme_ids contains an " \
+                             "invalid theme for this reseller"
+        updates["allowed_theme_ids"] = json.dumps(allowed)
+    return updates, ""
+
+
 def _apply_reseller_theme_fields(conn, reseller_id, data, now):
     """assigned_theme_id / allowed_theme_ids from an API payload.
     Returns error string or ''. Caller commits/rolls back."""
@@ -29580,24 +30001,10 @@ def _apply_reseller_theme_fields(conn, reseller_id, data, now):
             and "allowed_theme_ids" not in data:
         return ""
     reseller = get_reseller(conn, reseller_id)
-    updates = {}
-    if "assigned_theme_id" in data:
-        theme_id = str(data.get("assigned_theme_id") or "").strip()
-        if not theme_id_valid_for_reseller(conn, reseller, theme_id):
-            return "assigned_theme_id is not a valid theme for " \
-                   "this reseller"
-        updates["assigned_theme_id"] = theme_id
-    if "allowed_theme_ids" in data:
-        raw = data.get("allowed_theme_ids") or []
-        if not isinstance(raw, list):
-            return "allowed_theme_ids must be a list"
-        allowed = [str(v).strip() for v in raw if str(v).strip()]
-        for theme_id in allowed:
-            if not theme_id_valid_for_reseller(
-                    conn, reseller, theme_id):
-                return "allowed_theme_ids contains an invalid " \
-                       "theme for this reseller"
-        updates["allowed_theme_ids"] = json.dumps(allowed)
+    updates, error = _validate_reseller_theme_fields(
+        conn, reseller, data)
+    if error:
+        return error
     assignments = ",".join("%s=?" % k for k in updates)
     conn.execute(
         "UPDATE resellers SET %s,updated_at=? WHERE id=?"
@@ -29859,43 +30266,42 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                 "status": "bad_request",
                 "error": "traffic_reset_cycle must be daily, weekly "
                          "or monthly"})
-        try:
-            if data.get("traffic_cap_bytes") is not None:
-                cap_bytes = int(data["traffic_cap_bytes"])
-            elif data.get("traffic_cap_gb") is not None:
-                cap_bytes = int(float(data["traffic_cap_gb"])
-                                * 1024 ** 3)
-            elif data.get("traffic_limit_gb") is not None:
-                cap_bytes = int(float(data["traffic_limit_gb"])
-                                * 1024 ** 3)
-            elif data.get("quota_limit_gb") is not None:
-                cap_bytes = int(float(data["quota_limit_gb"])
-                                * 1024 ** 3)
-            else:
-                cap_bytes = 0
-            # client_limit is the cross-panel name (examples/docs);
-            # max_clients is the historical host name.
-            _limit = data.get("client_limit")
-            if _limit is None:
-                _limit = data.get("max_clients")
-            max_clients = int(_limit) if _limit is not None else 1
-            expires_at = None
-            _days = data.get("days")
-            if _days is None:
-                _days = data.get("validity_days")
-            if _days is None:
-                _days = data.get("expires_days")
-            if data.get("expires_at"):
-                expires_at = int(data["expires_at"])
-            elif _days is not None and int(_days) != 0:
-                if int(_days) < 0:
-                    raise ValueError("days must not be negative")
-                expires_at = now + int(_days) * 86400
-        except (TypeError, ValueError):
+        cap_bytes, _cap_error = _rest_cap_bytes(data)
+        if _cap_error:
             return json_respond(req, 400, {
-                "status": "bad_request",
-                "error": "numeric fields must be numbers"})
-        if cap_bytes < 0 or not 0 <= max_clients <= 1000000:
+                "status": "bad_request", "error": _cap_error})
+        if cap_bytes is None:
+            cap_bytes = 0
+        # client_limit is the cross-panel name (examples/docs);
+        # max_clients is the historical host name.
+        _limit = data.get("client_limit")
+        if _limit is None:
+            _limit = data.get("max_clients")
+        max_clients = _rest_bounded_int(_limit, 0, 1000000) \
+            if _limit is not None else 1
+        expires_at = None
+        _days = data.get("days")
+        if _days is None:
+            _days = data.get("validity_days")
+        if _days is None:
+            _days = data.get("expires_days")
+        if data.get("expires_at"):
+            expires_at = _rest_bounded_int(
+                data["expires_at"], 0, REST_MAX_EXPIRES_AT)
+            if expires_at is None:
+                return json_respond(req, 400, {
+                    "status": "bad_request",
+                    "error": "expires_at out of range"})
+        elif _days is not None:
+            days = _rest_bounded_int(_days, 0, REST_MAX_DAYS)
+            if days is None:
+                return json_respond(req, 400, {
+                    "status": "bad_request",
+                    "error": "days/expires_days must be between "
+                             "0 and %d" % REST_MAX_DAYS})
+            if days:
+                expires_at = now + days * 86400
+        if max_clients is None:
             return json_respond(req, 400, {
                 "status": "bad_request",
                 "error": "cap/max_clients out of range"})
@@ -30100,51 +30506,56 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                     "traffic_reset_cycle must be daily, weekly "
                     "or monthly")
             updates["traffic_reset_cycle"] = cycle
-        try:
-            if data.get("traffic_cap_bytes") is not None:
-                updates["traffic_cap_bytes"] = int(
-                    data["traffic_cap_bytes"])
-            elif data.get("traffic_cap_gb") is not None:
-                updates["traffic_cap_bytes"] = int(
-                    float(data["traffic_cap_gb"]) * 1024 ** 3)
-            elif data.get("traffic_limit_gb") is not None:
-                updates["traffic_cap_bytes"] = int(
-                    float(data["traffic_limit_gb"]) * 1024 ** 3)
-            elif data.get("quota_limit_gb") is not None:
-                updates["traffic_cap_bytes"] = int(
-                    float(data["quota_limit_gb"]) * 1024 ** 3)
-            _limit = data.get("client_limit")
+        _cap, _cap_error = _rest_cap_bytes(data)
+        if _cap_error:
+            return _rest_error(req, 400, "bad_request",
+                               _cap_error)
+        if _cap is not None:
+            updates["traffic_cap_bytes"] = _cap
+        _limit = data.get("client_limit")
+        if _limit is None:
+            _limit = data.get("max_clients")
+        if _limit is not None:
+            _limit = _rest_bounded_int(_limit, 0, 1000000)
             if _limit is None:
-                _limit = data.get("max_clients")
-            if _limit is not None:
-                updates["max_clients"] = int(_limit)
-            _days = data.get("days")
-            if _days is None:
-                _days = data.get("validity_days")
-            if _days is None:
-                _days = data.get("expires_days")
-            if "expires_at" in data:
-                updates["expires_at"] = int(data["expires_at"]) \
-                    if data.get("expires_at") else None
-            elif _days is not None:
-                if int(_days) < 0:
-                    raise ValueError("days must not be negative")
-                updates["expires_at"] = (
-                    now + int(_days) * 86400
-                    if int(_days) else None)
-            if data.get("days_to_add") is not None:
-                base = max(now, int(user["expires_at"] or now))
-                updates["expires_at"] = base + int(
-                    data["days_to_add"]) * 86400
-        except (TypeError, ValueError):
-            return _rest_error(req, 400, "bad_request",
-                               "numeric fields must be numbers")
-        if updates.get("traffic_cap_bytes", 0) < 0 or not \
-                0 <= updates.get("max_clients",
-                                 int(user["max_clients"] or 0)) \
-                <= 1000000:
-            return _rest_error(req, 400, "bad_request",
-                               "cap/max_clients out of range")
+                return _rest_error(req, 400, "bad_request",
+                                   "max_clients out of range")
+            updates["max_clients"] = _limit
+        _days = data.get("days")
+        if _days is None:
+            _days = data.get("validity_days")
+        if _days is None:
+            _days = data.get("expires_days")
+        if "expires_at" in data:
+            if data.get("expires_at"):
+                _expires = _rest_bounded_int(
+                    data["expires_at"], 0, REST_MAX_EXPIRES_AT)
+                if _expires is None:
+                    return _rest_error(
+                        req, 400, "bad_request",
+                        "expires_at out of range")
+                updates["expires_at"] = _expires
+            else:
+                updates["expires_at"] = None
+        elif _days is not None:
+            days = _rest_bounded_int(_days, 0, REST_MAX_DAYS)
+            if days is None:
+                return _rest_error(
+                    req, 400, "bad_request",
+                    "days/expires_days must be between 0 and %d"
+                    % REST_MAX_DAYS)
+            updates["expires_at"] = (
+                now + days * 86400 if days else None)
+        if data.get("days_to_add") is not None:
+            add = _rest_bounded_int(
+                data["days_to_add"], 0, REST_MAX_DAYS)
+            if add is None:
+                return _rest_error(
+                    req, 400, "bad_request",
+                    "days_to_add must be between 0 and %d"
+                    % REST_MAX_DAYS)
+            base = max(now, int(user["expires_at"] or now))
+            updates["expires_at"] = base + add * 86400
         if "enabled" in data:
             enabled_flag = _rest_bool(data.get("enabled"))
             if enabled_flag is None:
@@ -30741,8 +31152,42 @@ def _dispatch_inner(app, req):
                     match.group(2))
             if path == "/reseller/sales":
                 import dns_sales
-                return dns_sales.handle_reseller_sales(
+                if method == "POST" and \
+                        (req.form.get("bot_token") or "").strip() \
+                        and not check_password(
+                            req.form.get("current_password", ""),
+                            reseller["password_hash"]):
+                    return _reseller_user_error(
+                        req, reseller,
+                        "Current password is required to change "
+                        "the bot token." if
+                        getattr(req, "lang", "en") == "en" else
+                        "برای تغییر توکن ربات، رمز فعلی لازم است.",
+                        status=401)
+                response = dns_sales.handle_reseller_sales(
                     app, req, conn, reseller)
+                if method == "GET":
+                    # The sales form (dns_sales) has no re-auth
+                    # field; add one next to the token input so
+                    # the guard above is actually satisfiable.
+                    _status, _headers, _body = response
+                    _text = _body.decode("utf-8", "replace")
+                    _field = (
+                        '<label>رمز فعلی (فقط هنگام تغییر توکن)'
+                        '</label><input type="password" '
+                        'name="current_password" dir="ltr" '
+                        'autocomplete="current-password">')
+                    _text, _n = re.subn(
+                        r'(<input type="password" name="bot_token"'
+                        r'[^>]*>)', r"\1" + _field, _text, count=1)
+                    if _n:
+                        _body = _text.encode("utf-8")
+                        _headers = [
+                            (k, str(len(_body))
+                             if k.lower() == "content-length"
+                             else v) for k, v in _headers]
+                        response = (_status, _headers, _body)
+                return response
             if path in ("/reseller/sales/export.csv",
                         "/reseller/sales/backup.json") \
                     and method == "GET":

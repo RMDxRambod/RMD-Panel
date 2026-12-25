@@ -40,11 +40,12 @@ NAMES = ('config.json', 'data.db', 'master.key', 'certs')
 # binary's own file.
 EXTRA_NAMES = ('data.db-wal', 'data.db-shm', 'version.json',
                'admin-path.txt', '.update-state.json',
-               'default-node.desired', 'rmd-panel.prev',
-               'whiteprivatedns.prev')
+               'default-node.desired', 'tls-mode.desired',
+               'rmd-panel.prev', 'whiteprivatedns.prev')
 ALL_NAMES = NAMES + EXTRA_NAMES
 REMOVE_IF_ABSENT = ('data.db-wal', 'data.db-shm', 'admin-path.txt',
                     '.update-state.json', 'default-node.desired',
+                    'tls-mode.desired',
                     'rmd-panel.prev', 'whiteprivatedns.prev')
 PREV_NAMES = ('rmd-panel.prev', 'whiteprivatedns.prev')
 # Round 13: 2 GiB was below a legitimate uninstall backup
@@ -339,6 +340,24 @@ def stage_archive(archive, stage):
                 encoding='utf-8', errors='strict').strip()
             if not re.fullmatch(r'[0-9a-f]{16}', admin):
                 fail('admin-path.txt must contain one 16-hex admin path.')
+        if (stage / 'tls-mode.desired').exists():
+            # Round 14: the pending domain/IP instruction is
+            # part of the restored set. A malformed marker
+            # fails --check; a valid one is installed with
+            # the set, and its ABSENCE removes a stale marker
+            # from the current install (REMOVE_IF_ABSENT) so
+            # it cannot change the restored panel's domain
+            # out of nowhere on first boot.
+            marker = (stage / 'tls-mode.desired').read_text(
+                encoding='utf-8', errors='strict').strip()
+            if marker != 'ip' and not re.fullmatch(
+                    r'domain:[a-z0-9]([a-z0-9.-]*[a-z0-9])?',
+                    marker):
+                fail('tls-mode.desired must contain ip or '
+                     'domain:<domain>.')
+            if marker.startswith('domain:') and \
+                    '.' not in marker[len('domain:'):]:
+                fail('tls-mode.desired domain must contain a dot.')
         if (stage / 'default-node.desired').exists():
             desired = (stage / 'default-node.desired').read_text(
                 encoding='utf-8', errors='strict').strip()
@@ -464,6 +483,11 @@ def run():
         for name in ALL_NAMES:
             path = target / name
             if path.exists() or path.is_symlink():
+                if name == 'tls-mode.desired' and path.is_symlink():
+                    # A planted marker link is journaled away
+                    # as a link by the swap below, never
+                    # followed or backed up through.
+                    continue
                 # certs/ carries the daemon's .current/.crt/.key
                 # links (round 10); everything else stays plain.
                 if name == 'certs':
@@ -603,7 +627,11 @@ def run():
                 os.close(fd)
                 with tarfile.open(backup, 'w:gz', dereference=False) as out:
                     for name in ALL_NAMES:
-                        if (target / name).exists():
+                        # A symlinked marker is not real state
+                        # and is never archived (restore would
+                        # refuse the link member later).
+                        if (target / name).exists() and \
+                                not (target / name).is_symlink():
                             out.add(target / name, arcname=name)
                 os.chmod(backup, 0o600)
                 with open(backup, 'rb') as fh:
@@ -629,7 +657,8 @@ def run():
                     for name in ALL_NAMES:
                         if not (incoming / name).exists():
                             if name in REMOVE_IF_ABSENT and \
-                                    (target / name).exists():
+                                    ((target / name).exists()
+                                     or (target / name).is_symlink()):
                                 # Stale WAL/sidecar of the fresh
                                 # install: journaled removal in
                                 # the same swap (pre-restore
@@ -643,7 +672,8 @@ def run():
                                 write_journal(journal, state)
                                 fsync_dir(target)
                             continue
-                        if (target / name).exists():
+                        if (target / name).exists() \
+                                or (target / name).is_symlink():
                             os.replace(target / name, original / name)
                             moved.append(name)
                             state["moved"] = list(moved)

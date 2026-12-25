@@ -260,7 +260,7 @@ var portalFa = portalText{
 	PillUnbound:     "ثبت‌نشده",
 	LabelDetectedIP: "آی‌پی شناسایی‌شده (Detected IP):",
 	HintModem: "هر بار که مودم یا اینترنت شما قطع و وصل شود، آی‌پی عوض می‌شود. " +
-		"در آن صورت کافی است همین صفحه را باز کنید و دکمهٔ «ثبت آی‌پی من» را بزنید.",
+		"در آن صورت کافی است همین صفحه را باز کنید، رمز ثبت را وارد کنید و دکمهٔ «ثبت آی‌پی من» را بزنید.",
 
 	CardTraffic:    "مصرف ترافیک (Traffic Usage)",
 	LabelRemaining: "حجم باقی‌مانده:",
@@ -290,7 +290,7 @@ var portalFa = portalText{
 
 	CardGuide: "راهنمای تنظیم، قدم‌به‌قدم",
 	GuideSteps: []string{
-		"۱. اول IP خودت را در همین صفحه ثبت کن؛ هر وقت اینترنتت عوض شد دوباره ثبتش کن.",
+		"۱. اول رمز ثبت (Registration Secret) را در همین صفحه وارد کن و دکمهٔ «ثبت آی‌پی من» را بزن؛ هر وقت اینترنتت عوض شد دوباره با همان رمز ثبتش کن.",
 		"۲. آدرس DNS بالای صفحه را کپی کن.",
 		"۳. در تنظیمات اینترنت دستگاهت، DNS را دستی کن و آدرس کپی‌شده را وارد کن (راهنمای هر دستگاه پایین است).",
 		"۴. ذخیره کن و یک بار اینترنت یا دستگاه را ری‌استارت کن.",
@@ -312,7 +312,7 @@ var portalFa = portalText{
 	TabRouter:      "مودم و روتر",
 	TabHelp:        "وصل نمی‌شود؟ این‌ها را چک کن",
 	HelpSteps: []string{
-		"همین صفحه را دوباره باز کن و IP را ثبت کن؛ اگر اینترنت یا مودمت عوض شده باشد، IP قبلی دیگر کار نمی‌کند.",
+		"همین صفحه را دوباره باز کن، رمز ثبت را وارد کن و IP را ثبت کن؛ اگر اینترنت یا مودمت عوض شده باشد، IP قبلی دیگر کار نمی‌کند.",
 		"در تنظیمات دستگاه چک کن DNS روی «دستی» باشد و آدرس بالای همین صفحه دقیق وارد شده باشد.",
 		"تاریخ پایان و حجم باقی‌ماندهٔ اشتراک را بالای همین صفحه چک کن.",
 		"یک بار دستگاه یا مودم را ری‌استارت کن و دوباره تست کن.",
@@ -428,7 +428,7 @@ var portalEn = portalText{
 	PillUnbound:     "Not registered",
 	LabelDetectedIP: "Detected IP:",
 	HintModem: "Your IP changes every time your modem or connection restarts. " +
-		"When that happens, open this page again and press “Register my IP”.",
+		"When that happens, open this page again, enter your registration secret and press “Register my IP”.",
 
 	CardTraffic:    "Traffic usage",
 	LabelRemaining: "Remaining:",
@@ -458,7 +458,7 @@ var portalEn = portalText{
 
 	CardGuide: "Setup guide, step by step",
 	GuideSteps: []string{
-		"1. Register your IP on this page first; repeat whenever your internet changes.",
+		"1. Enter your registration secret on this page and press “Register my IP” first; repeat with the same secret whenever your internet changes.",
 		"2. Copy the DNS address shown above.",
 		"3. In your device's internet settings, set DNS to manual and paste the copied address (per-device steps below).",
 		"4. Save, then restart your internet or the device once.",
@@ -480,7 +480,7 @@ var portalEn = portalText{
 	TabRouter:      "Modem / router",
 	TabHelp:        "Not connecting? Check these",
 	HelpSteps: []string{
-		"Open this page again and register your IP; if your internet or modem changed, the old IP no longer works.",
+		"Open this page again, enter your registration secret and register your IP; if your internet or modem changed, the old IP no longer works.",
 		"In the device settings, check DNS is set to manual and the address at the top of this page is entered exactly.",
 		"Check the expiry date and remaining volume at the top of this page.",
 		"Restart the device or modem once and test again.",

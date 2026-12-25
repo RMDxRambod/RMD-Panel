@@ -77,6 +77,18 @@ func (db *DB) deleteSealed(bucket []byte, key string) error {
 // --- resellers ---------------------------------------------------------------
 
 func (db *DB) SaveReseller(r Reseller) error {
+	return db.saveReseller(r, false)
+}
+
+// UpdateResellerIfExists is SaveReseller for mutations of an
+// existing tenant (round 14): a stale snapshot held across a
+// delete must never resurrect the deleted record. Creation paths
+// keep SaveReseller; every edit path uses this (or MutateReseller).
+func (db *DB) UpdateResellerIfExists(r Reseller) error {
+	return db.saveReseller(r, true)
+}
+
+func (db *DB) saveReseller(r Reseller, requireExists bool) error {
 	if r.ID == "" || r.Username == "" {
 		return fmt.Errorf("reseller id and username are required")
 	}
@@ -88,22 +100,64 @@ func (db *DB) SaveReseller(r Reseller) error {
 		if err != nil {
 			return err
 		}
-		if err := b.ForEach(func(k, v []byte) error {
-			if string(k) == r.ID {
-				return nil
-			}
-			var other Reseller
-			if err := db.decodeSetting(v, &other); err != nil {
-				return fmt.Errorf("existing reseller %q unreadable: %w", k, err)
-			}
-			if other.Username == r.Username {
-				return ErrDuplicateUsername
-			}
-			return nil
-		}); err != nil {
+		if requireExists && b.Get([]byte(r.ID)) == nil {
+			return ErrResellerNotFound
+		}
+		if err := db.checkResellerUsernameTx(b, r.ID, r.Username); err != nil {
 			return err
 		}
 		return db.putSealedTx(tx, bucketResellers, r.ID, r)
+	})
+}
+
+func (db *DB) checkResellerUsernameTx(b *bolt.Bucket, id, username string) error {
+	return b.ForEach(func(k, v []byte) error {
+		if string(k) == id {
+			return nil
+		}
+		var other Reseller
+		if err := db.decodeSetting(v, &other); err != nil {
+			return fmt.Errorf("existing reseller %q unreadable: %w", k, err)
+		}
+		if other.Username == username {
+			return ErrDuplicateUsername
+		}
+		return nil
+	})
+}
+
+// MutateReseller applies fn to the STORED reseller row inside one
+// write transaction (round 14): only the fields fn touches move,
+// on the freshest row, and a deleted tenant stays deleted
+// (ErrResellerNotFound, nothing written). This is the reseller
+// twin of MutateLogicalNode.
+func (db *DB) MutateReseller(id string, fn func(*Reseller) error) error {
+	if id == "" {
+		return ErrResellerNotFound
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketResellers)
+		if b == nil {
+			return ErrResellerNotFound
+		}
+		data := b.Get([]byte(id))
+		if data == nil {
+			return ErrResellerNotFound
+		}
+		var r Reseller
+		if err := db.decodeSetting(data, &r); err != nil {
+			return err
+		}
+		if err := fn(&r); err != nil {
+			return err
+		}
+		if r.ID != id || r.Username == "" {
+			return fmt.Errorf("reseller id and username are required")
+		}
+		if err := db.checkResellerUsernameTx(b, id, r.Username); err != nil {
+			return err
+		}
+		return db.putSealedTx(tx, bucketResellers, id, r)
 	})
 }
 
@@ -175,6 +229,28 @@ func (db *DB) SaveResellerWallet(w ResellerWallet) error {
 	return db.putSealed(bucketResellerWallets, w.ResellerID, w)
 }
 
+// resellerExistsTx reports whether the tenant row is present in tx.
+func resellerExistsTx(tx *bolt.Tx, id string) bool {
+	b := tx.Bucket(bucketResellers)
+	return b != nil && b.Get([]byte(id)) != nil
+}
+
+// SaveResellerWalletIfResellerExists is the wallet save every
+// mutation path uses (round 14): the existence check and the put
+// share one transaction, so a wallet can never be (re)created for
+// a tenant deleted mid-operation.
+func (db *DB) SaveResellerWalletIfResellerExists(w ResellerWallet) error {
+	if w.ResellerID == "" {
+		return fmt.Errorf("wallet reseller id is required")
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		if !resellerExistsTx(tx, w.ResellerID) {
+			return ErrResellerNotFound
+		}
+		return db.putSealedTx(tx, bucketResellerWallets, w.ResellerID, w)
+	})
+}
+
 func (db *DB) GetResellerWallet(resellerID string) (*ResellerWallet, error) {
 	var w ResellerWallet
 	found, err := db.getSealed(bucketResellerWallets, resellerID, &w)
@@ -238,6 +314,16 @@ func (db *DB) putSealedTx(tx *bolt.Tx, bucket []byte, key string, val any) error
 // the balance moved with no ledger/idempotency record, so a retry
 // applied the same movement a second time. ledger may be nil.
 func (db *DB) SaveWalletWithTx(w ResellerWallet, ledger *ResellerWalletTx) error {
+	return db.saveWalletWithTx(w, ledger, false)
+}
+
+// SaveWalletWithTxIfResellerExists is SaveWalletWithTx with the
+// tenant-existence check inside the same transaction (round 14).
+func (db *DB) SaveWalletWithTxIfResellerExists(w ResellerWallet, ledger *ResellerWalletTx) error {
+	return db.saveWalletWithTx(w, ledger, true)
+}
+
+func (db *DB) saveWalletWithTx(w ResellerWallet, ledger *ResellerWalletTx, requireReseller bool) error {
 	if w.ResellerID == "" {
 		return fmt.Errorf("wallet reseller id is required")
 	}
@@ -245,6 +331,9 @@ func (db *DB) SaveWalletWithTx(w ResellerWallet, ledger *ResellerWalletTx) error
 		return fmt.Errorf("wallet tx id and matching reseller id are required")
 	}
 	return db.bolt.Update(func(tx *bolt.Tx) error {
+		if requireReseller && !resellerExistsTx(tx, w.ResellerID) {
+			return ErrResellerNotFound
+		}
 		if err := db.putSealedTx(tx, bucketResellerWallets, w.ResellerID, w); err != nil {
 			return err
 		}
@@ -267,6 +356,18 @@ type WalletTxPair struct {
 // every LastBilledAt un-advanced, so the next sweep re-bills the
 // same period instead of double-charging.
 func (db *DB) SaveWalletsWithTx(pairs []WalletTxPair) error {
+	return db.saveWalletsWithTx(pairs, false)
+}
+
+// SaveWalletsWithTxIfResellersExist is the batch save with every
+// tenant-existence check inside the same transaction (round 14):
+// a deleted tenant's pair is skipped instead of its wallet being
+// resurrected by the sweep flush, and the live tenants still save.
+func (db *DB) SaveWalletsWithTxIfResellersExist(pairs []WalletTxPair) error {
+	return db.saveWalletsWithTx(pairs, true)
+}
+
+func (db *DB) saveWalletsWithTx(pairs []WalletTxPair, requireResellers bool) error {
 	for _, p := range pairs {
 		if p.Wallet.ResellerID == "" {
 			return fmt.Errorf("wallet reseller id is required")
@@ -280,6 +381,9 @@ func (db *DB) SaveWalletsWithTx(pairs []WalletTxPair) error {
 	}
 	return db.bolt.Update(func(tx *bolt.Tx) error {
 		for _, p := range pairs {
+			if requireResellers && !resellerExistsTx(tx, p.Wallet.ResellerID) {
+				continue // deleted tenant: never resurrect its wallet
+			}
 			if err := db.putSealedTx(tx, bucketResellerWallets, p.Wallet.ResellerID, p.Wallet); err != nil {
 				return err
 			}

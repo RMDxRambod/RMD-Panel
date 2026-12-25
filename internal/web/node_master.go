@@ -289,20 +289,31 @@ func (ws *WebServer) pruneResellerAllowedNodeIDs(deleted map[string]bool) error 
 	}
 	var first error
 	for i := range resellers {
-		kept := resellers[i].AllowedNodeIDs[:0:0]
 		changed := false
 		for _, id := range resellers[i].AllowedNodeIDs {
 			if deleted[id] {
 				changed = true
-				continue
+				break
 			}
-			kept = append(kept, id)
 		}
 		if !changed {
 			continue
 		}
-		resellers[i].AllowedNodeIDs = kept
-		if err := ws.db.SaveReseller(resellers[i]); err != nil && first == nil {
+		// Mutate the fresh row (round 14): the list snapshot saved
+		// whole resurrected a tenant deleted since the list and
+		// overwrote concurrent edits. A tenant deleted meanwhile
+		// needs no prune.
+		err := ws.db.MutateReseller(resellers[i].ID, func(fresh *database.Reseller) error {
+			kept := fresh.AllowedNodeIDs[:0:0]
+			for _, id := range fresh.AllowedNodeIDs {
+				if !deleted[id] {
+					kept = append(kept, id)
+				}
+			}
+			fresh.AllowedNodeIDs = kept
+			return nil
+		})
+		if err != nil && !errors.Is(err, database.ErrResellerNotFound) && first == nil {
 			first = err
 		}
 	}

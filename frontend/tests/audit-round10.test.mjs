@@ -36,8 +36,8 @@ test('miniapp page: order statuses, empty coupon/reply, trial days, top balance'
     'awaiting_payment:"Awaiting online payment"',
     'provisioning:"Being prepared"',
     // Empty coupon check / empty ticket reply say so, not silence.
-    'if (!$("coupon").value.trim()){ msg(t("enterCoupon")); $("coupon").focus(); return; }',
-    'if (!text){ msg(t("enterReply")); $("reply-"+id).focus(); return; }',
+    'if (!$("coupon").value.trim()){ msg(t("enterCoupon")); $("coupon").setAttribute("aria-invalid","true"); $("coupon").focus(); return; }',
+    'if (!text){ msg(t("enterReply")); $("reply-"+id).setAttribute("aria-invalid","true"); $("reply-"+id).focus(); return; }',
     // Trial label comes from the backend trial_days setting.
     'panelTrial:"🧪 تست پنل ({days} روز)"',
     'panelTrial:"🧪 Panel trial ({days} day(s))"',

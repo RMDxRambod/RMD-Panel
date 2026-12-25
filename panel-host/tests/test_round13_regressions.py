@@ -445,7 +445,7 @@ class MiniappJsTest(unittest.TestCase):
 
     def test_success_separated_from_refresh(self):
         js = self.js
-        refresh = "عملیات انجام شد، اما تازه‌سازی اطلاعات نشد"
+        refresh = 't("refreshFail")'  # round 14: bilingual string table
         # submitPay + simple both separate the two failures.
         self.assertGreaterEqual(js.count(refresh), 2)
         segment = js[js.index("async function submitPay()"):]

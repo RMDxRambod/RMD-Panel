@@ -322,6 +322,25 @@ func (ws *WebServer) drainOneBroadcastBatch() bool {
 	return ws.drainBroadcastRound()
 }
 
+// broadcastScopeBot loads the scope's CURRENT bot settings and
+// whether broadcasts may send right now (round 14): master needs
+// an enabled bot with a token; a reseller scope needs the tenant
+// to exist and be enabled with its bot on. Disabling the bot or
+// the reseller stops the drain instead of the queue sending on
+// regardless (the old worker only checked for a token).
+func (ws *WebServer) broadcastScopeBot(scope string) (salesBotSettings, bool, bool) {
+	if scope == "" {
+		bot := ws.loadMasterSalesBot()
+		return bot, bot.Enabled && strings.TrimSpace(bot.Token) != "", true
+	}
+	r, err := ws.db.GetReseller(scope)
+	if err != nil || r == nil {
+		return salesBotSettings{}, false, false
+	}
+	bot := ws.resellerBotSettings(r)
+	return bot, bot.Enabled && strings.TrimSpace(bot.Token) != "", true
+}
+
 func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 	now := time.Now().Unix()
 	// Round 12: bookkeeping below is generation-scoped, so a
@@ -347,6 +366,19 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 		delete(ws.broadcastInFlight, scope)
 		ws.broadcastMu.Unlock()
 	}()
+
+	// Round 14: a disabled bot/reseller claims nothing. The queue
+	// stays put (postponed, still registered) so re-enabling
+	// resumes it; a deleted tenant unregisters.
+	if ws.db != nil {
+		if _, active, exists := ws.broadcastScopeBot(scope); !exists {
+			ws.unregisterBroadcastScopeGen(scope, gen)
+			return false
+		} else if !active {
+			ws.broadcastScopeDueAtGen(scope, now+60, gen)
+			return false
+		}
+	}
 
 	// Claim from a queue-only probe (round 11): the old claim
 	// loaded the whole state (users/orders/...) under salesBotMu
@@ -433,17 +465,17 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 		return false
 	}
 
-	// Bot settings for this scope (token only matters here).
-	var bot salesBotSettings
-	if scope == "" {
-		bot = ws.loadMasterSalesBot()
-	} else if r, err := ws.db.GetReseller(scope); err == nil && r != nil {
-		bot = ws.resellerBotSettings(r)
-	}
-
-	// Send OUTSIDE salesBotMu, rate-limited.
+	// Send OUTSIDE salesBotMu, rate-limited. Round 14: bot
+	// enablement is re-checked before EVERY send on fresh state —
+	// disabling mid-batch stops the rest, and unattempted entries
+	// stay queued (no result recorded, no attempt burned).
 	results := map[string]bool{}
 	for _, q := range batch {
+		bot, active, _ := ws.broadcastScopeBot(scope)
+		if !active {
+			ws.broadcastScopeDueAtGen(scope, time.Now().Unix()+60, gen)
+			break
+		}
 		ok := false
 		if strings.TrimSpace(bot.Token) != "" {
 			payload := map[string]any{
@@ -507,6 +539,10 @@ func (ws *WebServer) drainBroadcastScopeBatch(scope string) bool {
 	// others sleep until their next due entry.
 	if remaining == 0 || nextDue == 0 {
 		ws.unregisterBroadcastScopeGen(scope, gen)
+	} else if len(results) < len(batch) {
+		// Stopped mid-batch (disabled): retry in a minute, not in
+		// a hot loop against the still-due entries.
+		ws.broadcastScopeDueAtGen(scope, time.Now().Unix()+60, gen)
 	} else {
 		ws.broadcastScopeDueAtGen(scope, nextDue, gen)
 	}

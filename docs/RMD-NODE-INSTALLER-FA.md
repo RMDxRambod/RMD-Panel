@@ -263,13 +263,15 @@ sudo bash install-rmd-node.sh list
 
 اگر فایل‌ها یا سرویس نودی که قبلاً نصب و به پنل وصل شده خراب شده ولی
 خرید و اتصالش سر جایش است، نصب مجدد همان نود را درجا تعمیر می‌کند.
-این دستور آماده‌ای است که فروشندهٔ نود به خریدار می‌دهد تا روی سرور
-خودش بزند:
+خریدار فقط دکمه می‌زند و دستور دستی نمی‌زند: ربات فروشنده دقیقاً
+همین دستور را روی سرور نود اجرا می‌کند؛ کاملاً غیرتعاملی (بدون
+stdin/tty و بدون هیچ پرسش)، دقیقاً همان نود مشخص خریدار را هدف
+می‌گیرد و کد خروج و خروجی روشن برای ربات دارد:
 
 ```bash
-curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall
-# یا اگر فایل نصاب روی سرور هست:
-sudo bash install-rmd-node.sh reinstall
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes
+# اجرای دستی انسان روی سرور (همان کار، بدون --yes هم ممکن است):
+sudo bash install-rmd-node.sh reinstall --name <نام-نود>
 ```
 
 - باینری و سرویس systemd و فایل‌های نمونه از نو و سالم نصب می‌شوند
@@ -280,10 +282,13 @@ sudo bash install-rmd-node.sh reinstall
   تأیید دوباره در پنل لازم نیست؛ پس زمان باقی‌مانده و حجم و مصرف
   خریدار تغییر نمی‌کند و دورهٔ تازه‌ای شروع نمی‌شود.** اگر کد یا
   آدرس پنلی در محیط/دستور آمده باشد نادیده گرفته می‌شود.
-- بدون `--name` نمونهٔ نصب‌شده خودکار پیدا می‌شود. اگر چند نمونه روی
-  سرور هست، لیست شماره‌دار و انتخاب روشن داده می‌شود (در اجرای
-  غیرتعاملی دستور دقیق هر نمونه چاپ می‌شود) و همهٔ اتصال‌های نمونهٔ
-  انتخاب‌شده حفظ می‌شوند. `--name` می‌تواند اسم یک اتصال داخل
+- `--name` دقیقاً همان نود/نمونهٔ خریدار را هدف می‌گیرد. بدون
+  `--name` فقط وقتی یک نمونه هست خودکار پیدا می‌شود؛ اگر چند نمونه
+  روی سرور هست، اجرای غیرتعاملی (`--yes` یا بدون ترمینال) فوراً با
+  خطای روشن و کد خروج غیرصفر و دستور دقیق هر نود متوقف می‌شود و
+  هرگز لیست انتخابی یا انتظار ورودی ندارد (انتخاب شماره‌ای فقط
+  برای انسان در ترمینال است). همهٔ اتصال‌های نمونهٔ هدف حفظ
+  می‌شوند. `--name` می‌تواند اسم یک اتصال داخل
   gateway باشد؛ کل نمونهٔ درگاه نصب مجدد می‌شود. نمونه‌ای که با
   `uninstall --keep-data` حذف شده هم با همین دستور و همان هویت
   برمی‌گردد.
@@ -351,11 +356,11 @@ sudo bash install-rmd-node.sh install --ip <IP-آزاد-دیگر>
 sudo bash install-rmd-node.sh join --name <نام>
 
 # نصب مجدد نود نصب‌شده با حفظ هویت و اتصال‌ها و مصرف و زمان
-# باقی‌مانده (کد تازه و تأیید دوباره لازم نیست؛ بدون --name نمونه
-# خودکار پیدا می‌شود و اگر چند نمونه هست انتخاب روشن داده می‌شود)
-sudo bash install-rmd-node.sh reinstall
-sudo bash install-rmd-node.sh reinstall --name <نام>
-curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall
+# باقی‌مانده (کد تازه و تأیید دوباره لازم نیست). فرم پشت دکمهٔ
+# ربات فروشنده — خریدار فقط دکمه می‌زند، ربات روی سرور نود
+# کاملاً غیرتعاملی اجرا می‌کند:
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes
+sudo bash install-rmd-node.sh reinstall --name <نام> --yes
 
 # آپدیت فقط همان نمونه (با بکاپ و rollback؛ کد تازه لازم نیست)
 sudo bash install-rmd-node.sh update --name <نام>
