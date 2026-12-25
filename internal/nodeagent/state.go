@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -209,9 +210,15 @@ func loadOrCreateIdentity(cfg *InstanceConfig) (string, error) {
 	}
 	path := filepath.Join(cfg.DataDir, "identity.json")
 	var id identity
-	if err := readJSONFile(path, &id); err == nil && id.InstanceID != "" {
+	if err := readJSONFile(path, &id); err == nil {
+		// An existing identity file with no/invalid id is corrupt,
+		// not absent: minting a fresh id here would change the
+		// instance the panel approved and break join idempotency.
+		if !validInstanceID(id.InstanceID) {
+			return "", fmt.Errorf("node identity file %s is corrupt (missing/invalid instance_id); repair or remove it and re-join", path)
+		}
 		return id.InstanceID, nil
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("read node identity: %w", err)
 	}
 	b := make([]byte, 8)
@@ -225,6 +232,8 @@ func loadOrCreateIdentity(cfg *InstanceConfig) (string, error) {
 	return id.InstanceID, nil
 }
 
+func validInstanceID(id string) bool { return instanceIDPattern.MatchString(id) }
+
 func loadCredential(path string) (*Credential, error) {
 	var cred Credential
 	if err := readJSONFile(path, &cred); err != nil {
@@ -235,6 +244,25 @@ func loadCredential(path string) (*Credential, error) {
 	}
 	if cred.NodeID == "" || cred.Credential == "" {
 		return nil, fmt.Errorf("node credential file %s is incomplete (missing node_id or credential); remove it and join again with a fresh code", path)
+	}
+	if cred.Pending && cred.Approved {
+		// Ambiguous stage: treating it as approved would serve
+		// config on a credential the panel may not have approved.
+		return nil, fmt.Errorf("node credential file %s is corrupt (both pending and approved); remove it and join again with a fresh code", path)
+	}
+	if cred.InstanceID != "" && !validInstanceID(cred.InstanceID) {
+		return nil, fmt.Errorf("node credential file %s has an invalid instance_id", path)
+	}
+	if cred.JoinedAt < 0 {
+		return nil, fmt.Errorf("node credential file %s has a negative joined_at", path)
+	}
+	if cred.PublicIP != "" && net.ParseIP(cred.PublicIP) == nil {
+		return nil, fmt.Errorf("node credential file %s has an invalid public_ip", path)
+	}
+	if cred.KeyFingerprint != "" {
+		if raw, err := hex.DecodeString(cred.KeyFingerprint); err != nil || len(raw) != 32 {
+			return nil, fmt.Errorf("node credential file %s has an invalid key_fingerprint", path)
+		}
 	}
 	return &cred, nil
 }
@@ -262,7 +290,31 @@ func loadAppliedConfig(cfg *InstanceConfig) (*appliedConfig, error) {
 		}
 		return nil, fmt.Errorf("read cached node config: %w", err)
 	}
+	if err := validateAppliedConfig(&ac, time.Now()); err != nil {
+		return nil, fmt.Errorf("cached node config %s is invalid: %w", cfg.appliedConfigPath(), err)
+	}
 	return &ac, nil
+}
+
+// validateAppliedConfig rejects a cached snapshot whose wrapper and
+// payload disagree, or whose apply time is in the future (which
+// would stretch the 72h offline grace indefinitely).
+func validateAppliedConfig(ac *appliedConfig, now time.Time) error {
+	if ac.ConfigVersion < 0 {
+		return fmt.Errorf("config_version %d is negative", ac.ConfigVersion)
+	}
+	if ac.AppliedAt < 0 || ac.AppliedAt > now.Unix()+300 {
+		return fmt.Errorf("applied_at %d is out of range", ac.AppliedAt)
+	}
+	if ac.Config != nil && ac.Config.ConfigVersion != 0 &&
+		ac.Config.ConfigVersion != ac.ConfigVersion {
+		return fmt.Errorf("wrapper config_version %d does not match snapshot %d",
+			ac.ConfigVersion, ac.Config.ConfigVersion)
+	}
+	if ac.Config == nil && ac.Enabled {
+		return fmt.Errorf("enabled cached state carries no config snapshot")
+	}
+	return nil
 }
 
 func storeAppliedConfig(cfg *InstanceConfig, ac *appliedConfig) error {

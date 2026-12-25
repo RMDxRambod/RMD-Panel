@@ -142,6 +142,17 @@ const $ = id => document.getElementById(id);
 const esc = v => String(v == null ? "" : v).replace(/[&<>"']/g, c =>
   ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt = n => (n||0).toLocaleString("fa-IR") + " تومان";
+// Persian/Arabic digits + thousand separators + decimal (٫/.):
+// "۳۰۰٬۰۰۰" and "۵۰٫۵" must parse, not strip to nothing/15.
+const parseAmountFa = v => {
+  const norm = String(v||"")
+    .replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d))
+    .replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d))
+    .replace(/[٬,\s]/g, "")
+    .replace("٫", ".");
+  const n = parseFloat(norm);
+  return isFinite(n) && n > 0 ? Math.round(n) : 0;
+};
 function msg(t, ok){ const m=$("msg"); m.textContent=t||""; m.style.color=ok?"var(--ok)":"var(--bad)";
   if (t) m.scrollIntoView({behavior:"smooth", block:"center"}); }
 const orderStatusFa = {pending:"در انتظار بررسی", approved:"تأیید شده", rejected:"رد شده",
@@ -265,7 +276,7 @@ function panelDue(){
   const P = S.panel||{};
   if (!P.enabled) return null;
   if (P.has_panel){
-    const v = parseInt(($("panelAmount").value||"").replace(/[^0-9]/g,""),10)||0;
+    const v = parseAmountFa($("panelAmount").value);
     return v > 0 ? v : null;
   }
   return P.min_balance || null;
@@ -334,7 +345,7 @@ function render(){
   $("txns").innerHTML = (S.txns||[]).map(t=>
     "<div>"+esc(t.label)+": "+(t.delta>=0?"+":"−")+fmt(Math.abs(t.delta))+"</div>").join("") || "تراکنشی نیست.";
   $("subs").innerHTML = (S.subs||[]).map(s=>{
-    const exp = s.expires_at ? new Date(s.expires_at*1000).toLocaleDateString("fa-IR") : "—";
+    const exp = s.expires_at ? new Date(s.expires_at*1000).toLocaleDateString("fa-IR",{timeZone:"Asia/Tehran"}) : "—";
     return '<div class="card"><b>'+esc(s.name||"اشتراک")+'</b><div class="muted">انقضا: '+esc(exp)+" · مصرف: "+
       s.used_gb.toFixed(2)+" / "+esc(s.limit_gb||"∞")+" گیگ</div>"+
       (s.link? "<code>"+esc(s.link)+"</code>"+
@@ -415,7 +426,7 @@ async function doPay(scope, method, gw, receipt){
       amount:amount, pay_method:method, online_id:gw, receipt:receipt,
       expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});
   } else {
-    const amount = parseInt(($("topupAmount").value||"").replace(/[^0-9]/g,""),10)||0;
+    const amount = parseAmountFa($("topupAmount").value);
     r = await api("topup", {amount:amount, pay_method:method, online_id:gw, receipt:receipt});
   }
   if (!r.ok){

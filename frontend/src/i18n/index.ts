@@ -6,7 +6,7 @@ import { enPages, faPages } from './panelPages'
 
 const en = {
   nav: { dashboard: 'Dashboard', users: 'Users', orders: 'Sales', servers: 'Nodes', resellers: 'Resellers', mainMenu: 'Main menu', management: 'Management', configuration: 'Configuration', botWebPanel: 'Bot web panel', themes: 'Subscription themes', themeTemplates: 'Exclusive templates', themeImport: 'Import theme', masterPanel: 'Master panel', overview: 'Overview', clients: 'Clients', policies: 'Policies', logs: 'Live queries', api: 'API gateway', settings: 'Settings', guide: 'Connect guide' },
-  common: { signOut: 'Sign out', theme: 'Theme', light: 'Light', dark: 'Dark', ultra: 'Ultra dark', language: 'Language', loading: 'Loading…', retry: 'Retry', cancel: 'Cancel' },
+  common: { signOut: 'Sign out', theme: 'Theme', light: 'Light', dark: 'Dark', ultra: 'Ultra dark', language: 'Language', loading: 'Loading…', retry: 'Retry', cancel: 'Cancel', ok: 'OK' },
   overview: {
     title: 'Overview', subtitle: 'DNS traffic, resolver health and system load in one place.',
     queryRate: 'Query rate', totalQueries: 'Total queries', cache: 'Cache', hitRatio: 'hit ratio', items: 'items',
@@ -22,7 +22,7 @@ const en = {
     advancedStats: 'Advanced technical stats',
   },
   clients: {
-    title: 'Users', subtitle: 'Users, their plans, expiry and usage.',
+    title: 'Users', slug: 'Slug', subtitle: 'Users, their plans, expiry and usage.',
     save: 'Save', add: 'Create user', edit: 'Edit user', search: 'Search name, ID, IP…', allStatuses: 'All statuses',
     colName: 'User', colStatus: 'Status', colProfile: 'Profile', fProfile: 'Profile', fProfileHint: 'Only profiles allowed for this account can be selected', colIp: 'Registered IP', colExpiry: 'Plan expiry', colTraffic: 'Traffic', colQueries: 'Queries', colSeen: 'Last seen', colActions: 'Actions',
     active: 'Active', disabled: 'Disabled', expired: 'Expired', noQuota: 'No quota',
@@ -53,7 +53,7 @@ const en = {
 
 const fa: typeof en = {
   nav: { dashboard: 'داشبورد', users: 'کاربران', orders: 'فروش', servers: 'نودها', resellers: 'نماینده‌ها', mainMenu: 'منوی اصلی', management: 'مدیریت', configuration: 'پیکربندی', botWebPanel: 'پنل تحت وب ربات', themes: 'تم‌های اشتراک', themeTemplates: 'تمپلیت‌های اختصاصی', themeImport: 'وارد کردن تم', masterPanel: 'پنل مستر', overview: 'نمای کلی', clients: 'مشترکین', policies: 'سیاست‌ها', logs: 'کوئری‌های زنده', api: 'درگاه API', settings: 'تنظیمات', guide: 'راهنمای اتصال' },
-  common: { signOut: 'خروج', theme: 'پوسته', light: 'روشن', dark: 'تیره', ultra: 'تیرهٔ مطلق', language: 'زبان', loading: 'در حال بارگذاری…', retry: 'تلاش مجدد', cancel: 'انصراف' },
+  common: { signOut: 'خروج', theme: 'پوسته', light: 'روشن', dark: 'تیره', ultra: 'تیرهٔ مطلق', language: 'زبان', loading: 'در حال بارگذاری…', retry: 'تلاش مجدد', cancel: 'انصراف', ok: 'باشه' },
   overview: {
     title: 'نمای کلی', subtitle: 'ترافیک DNS، سلامت ریزالور و بار سیستم در یک نگاه.',
     queryRate: 'نرخ کوئری', totalQueries: 'مجموع کوئری‌ها', cache: 'کش', hitRatio: 'نسبت برخورد', items: 'مورد',
@@ -69,7 +69,7 @@ const fa: typeof en = {
     advancedStats: 'آمار فنی پیشرفته',
   },
   clients: {
-    title: 'کاربران', subtitle: 'کاربران، پلن، انقضا و مصرفشان.',
+    title: 'کاربران', slug: 'شناسهٔ لینک (Slug)', subtitle: 'کاربران، پلن، انقضا و مصرفشان.',
     save: 'ذخیره', add: 'ساخت کاربر', edit: 'ویرایش کاربر', search: 'جست‌وجوی نام، شناسه، آی‌پی…', allStatuses: 'همهٔ وضعیت‌ها',
     colName: 'کاربر', colStatus: 'وضعیت', colProfile: 'پروفایل', fProfile: 'پروفایل', fProfileHint: 'فقط پروفایل‌های مجاز این حساب قابل انتخاب‌اند', colIp: 'آی‌پی ثبت‌شده', colExpiry: 'انقضای پلن', colTraffic: 'ترافیک', colQueries: 'کوئری‌ها', colSeen: 'آخرین بازدید', colActions: 'عملیات',
     active: 'فعال', disabled: 'غیرفعال', expired: 'منقضی', noQuota: 'بدون حجم',
@@ -78,7 +78,7 @@ const fa: typeof en = {
     removeIp: 'حذف آی‌پی', removeIpTitle: 'این آدرس حذف شود؟', removeIpBody: '{{ip}} حذف می‌شود. تا ثبت دوبارهٔ آدرس، کوئری‌های آن رد می‌شوند.',
     renew: 'تمدید ۳۰ روزه', enable: 'فعال‌سازی', disable: 'غیرفعال‌سازی', delete: 'حذف', deleteTitle: 'این مشترک حذف شود؟', deleteBody: '{{name}} ({{id}}): لینک اشتراک از کار می‌افتد و آی‌پی دیگر پاسخ نمی‌گیرد. بازگشتی ندارد.', deleteOk: 'حذف',
     copy: 'کپی', copyPortal: 'کپی لینک پنل اشتراک', copyReg: 'کپی لینک ثبت آی‌پی', copyCard: 'کپی کارت فارسی ربات', copyUuid: 'کپی UUID', copied: 'کپی شد', cardCopied: 'کارت فارسی مشترک کپی شد',
-    fName: 'نام', fExpiry: 'انقضای پلن', fExpiryHint: 'برای پلن مادام‌العمر خالی بگذارید.', fIp: 'آی‌پی اولیه', fTraffic: 'سقف ترافیک (گیگابایت)', fTrafficHint: '۰ = نامحدود', fCycle: 'چرخهٔ بازنشانی', cycleNone: 'هرگز', cycleDaily: 'روزانه', cycleWeekly: 'هفتگی', cycleMonthly: 'ماهانه',
+    fName: 'نام', fExpiry: 'انقضای پلن', fExpiryHint: 'برای پلن مادام‌العمر خالی بگذارید. تقویم انتخابگر میلادی است؛ معادل شمسی بالای همین بخش نشان داده می‌شود.', fIp: 'آی‌پی اولیه', fTraffic: 'سقف ترافیک (گیگابایت)', fTrafficHint: '۰ = نامحدود', fCycle: 'چرخهٔ بازنشانی', cycleNone: 'هرگز', cycleDaily: 'روزانه', cycleWeekly: 'هفتگی', cycleMonthly: 'ماهانه',
     fPolicies: 'سیاست‌های اختصاصی', fPoliciesHint: 'خالی = ارث‌بری از سیاست‌های سراسری', fNote: 'یادداشت', fEnabled: 'فعال', fUuid: 'UUID', fSecret: 'رمز ثبت آی‌پی', required: 'الزامی',
     regenUuid: 'ساخت UUID جدید', regenUuidConfirm: 'UUID جدید ساخته شود؟ UUID قبلی بلافاصله از کار می‌افتد و هرجا استفاده شده باید UUID جدید داده شود.', resetTrafficConfirm: 'شمارندهٔ ترافیک صفر شود؟ مصرف ثبت‌شده پاک می‌شود و قابل برگشت نیست.', regenSecret: 'ساخت رمز جدید', regenSecretConfirm: 'رمز ثبت آی‌پی دوباره ساخته شود؟ رمز قبلی بلافاصله از کار می‌افتد؛ رمز جدید را به مشترک بدهید.', show: 'نمایش', hide: 'پنهان', resetTraffic: 'صفر کردن شمارندهٔ ترافیک',
     created: 'مشترک ساخته شد', createdBody: 'این اطلاعات را برای مشترک بفرستید.', saved: 'مشترک ذخیره شد', deleted: 'مشترک حذف شد', renewed: 'پلن ۳۰ روز تمدید شد', toggledOn: 'مشترک فعال شد', toggledOff: 'مشترک غیرفعال شد', ipSet: 'آی‌پی ذخیره شد', ipRemoved: 'آی‌پی حذف شد', secretRegen: 'رمز جدید ساخته شد', uuidRegen: 'UUID جدید ساخته شد', trafficReset: 'شمارندهٔ ترافیک صفر شد',

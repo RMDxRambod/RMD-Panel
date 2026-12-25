@@ -29,13 +29,15 @@ const (
 	ScopeTicketsWrite   = "tickets:write"
 	ScopeNodesWrite     = "nodes:write"
 	ScopeWebhooksWrite  = "webhooks:write"
+	ScopeCacheWrite     = "cache:write"
+	ScopePoliciesWrite  = "policies:write"
 	ScopeAdmin          = "admin"
 )
 
 var AllScopes = []string{
 	ScopeRead, ScopeClientsWrite, ScopeResellersWrite, ScopeWalletWrite,
 	ScopeOrdersWrite, ScopeTicketsWrite, ScopeNodesWrite,
-	ScopeWebhooksWrite, ScopeAdmin,
+	ScopeWebhooksWrite, ScopeCacheWrite, ScopePoliciesWrite, ScopeAdmin,
 }
 
 func ValidScope(s string) bool {
@@ -105,6 +107,8 @@ func RequiredScope(method, path string) string {
 		"tickets":   ScopeTicketsWrite,
 		"nodes":     ScopeNodesWrite,
 		"webhooks":  ScopeWebhooksWrite,
+		"cache":     ScopeCacheWrite,
+		"policies":  ScopePoliciesWrite,
 	}[resource]
 	if read {
 		// Key/webhook management reads stay admin/webhooks-scoped:

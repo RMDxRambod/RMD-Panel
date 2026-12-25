@@ -335,8 +335,11 @@ func (rt *salesBotRuntime) doBroadcastAudience(audience, body string) int {
 		if rt.langOf(u.ID) == "fa" || u.Lang == "fa" {
 			template = rt.cfg.BroadcastFA
 		}
-		if rt.send(u.ID, sbTruncateRunes(sbApplyTemplate(template, body), 4096), nil) == nil {
+		text := sbTruncateRunes(sbApplyTemplate(template, body), 4096)
+		if rt.send(u.ID, text, nil) == nil {
 			sent++
+		} else {
+			rt.enqueueBroadcastRetry(u.ID, text)
 		}
 	}
 	return sent

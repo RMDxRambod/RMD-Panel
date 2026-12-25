@@ -63,15 +63,40 @@ func (db *DB) decodeSetting(data []byte, target any) error {
 
 // SetSetting saves any structured value as JSON in bucketSettings, encrypted with
 // the master key.
+//
+// Two protections ride along: an existing record that cannot be
+// decoded (corrupt, or sealed under another key) is never silently
+// overwritten by a load-empty-then-save path — the save fails and
+// the unreadable bytes survive for repair/restore; and unknown
+// fields of the existing object (written by a newer same-schema
+// build) are preserved instead of dropped.
 func (db *DB) SetSetting(key string, val any) error {
-	data, err := db.encodeSetting(val)
-	if err != nil {
-		return err
-	}
 	return db.bolt.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketSettings)
 		if b == nil {
 			return fmt.Errorf("settings bucket is missing")
+		}
+		var merged json.RawMessage
+		if existing := b.Get([]byte(key)); existing != nil {
+			var raw json.RawMessage
+			if err := db.decodeSetting(existing, &raw); err != nil {
+				return fmt.Errorf("refusing to overwrite unreadable setting %q: %w", key, err)
+			}
+			var err error
+			merged, err = mergeUnknownFields(raw, val)
+			if err != nil {
+				return err
+			}
+		} else {
+			encoded, err := json.Marshal(val)
+			if err != nil {
+				return err
+			}
+			merged = encoded
+		}
+		data, err := db.encodeSetting(merged)
+		if err != nil {
+			return err
 		}
 		return b.Put([]byte(key), data)
 	})
@@ -111,14 +136,63 @@ var authoritativeSettingTargets = map[string]func() any{
 	},
 }
 
+// objectSettingKeys are settings whose stored shape is a JSON
+// object. A backup (or a hand-edited DB) carrying e.g.
+// "sales_bot_state": "garbage" used to restore cleanly and then
+// read back as an empty state — wiping bot users/orders on the
+// next save. Shape is validated at startup and on backup restore.
+var objectSettingKeys = map[string]bool{
+	"panel_brand": true, "sales_bot": true, "backup_bot": true,
+	"update_settings": true, "subscription_logo": true,
+	"sales_bot_state": true, "payg_settings": true,
+	"sub_themes": true, "public_api": true, "ip_cert": true,
+}
+
 func validateSettingSchema(key string, raw json.RawMessage) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return fmt.Errorf("empty JSON value")
 	}
-	if key == "allow_all" {
+	if !json.Valid(trimmed) {
+		return fmt.Errorf("invalid JSON value")
+	}
+	switch {
+	case key == "allow_all":
 		if !bytes.Equal(trimmed, []byte("true")) && !bytes.Equal(trimmed, []byte("false")) {
 			return fmt.Errorf("expected a JSON boolean")
+		}
+		return nil
+	case key == schemaVersionSettingKey:
+		var v int
+		if err := json.Unmarshal(trimmed, &v); err != nil || v < 0 {
+			return fmt.Errorf("expected a non-negative integer schema version")
+		}
+		return nil
+	case key == "migration":
+		var markers map[string]bool
+		if err := json.Unmarshal(trimmed, &markers); err != nil || markers == nil {
+			return fmt.Errorf("expected a JSON object of migration markers")
+		}
+		return nil
+	case key == "panel_admins":
+		var admins []map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &admins); err != nil {
+			return fmt.Errorf("expected a JSON array of admin records")
+		}
+		return nil
+	case objectSettingKeys[key] || hasSalesBotStatePrefix(key):
+		if trimmed[0] != '{' {
+			return fmt.Errorf("expected a JSON object")
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &object); err != nil || object == nil {
+			return fmt.Errorf("expected a non-null JSON object")
+		}
+		if key == "public_api" {
+			var st PublicAPIState
+			if err := json.Unmarshal(trimmed, &st); err != nil {
+				return fmt.Errorf("invalid public_api fields: %w", err)
+			}
 		}
 		return nil
 	}
@@ -135,6 +209,103 @@ func validateSettingSchema(key string, raw json.RawMessage) error {
 		}
 		if err := json.Unmarshal(trimmed, target()); err != nil {
 			return fmt.Errorf("invalid authoritative setting fields: %w", err)
+		}
+	}
+	return nil
+}
+
+func hasSalesBotStatePrefix(key string) bool {
+	return len(key) > len("sales_bot_state:") && key[:len("sales_bot_state:")] == "sales_bot_state:"
+}
+
+// ValidateBackupSetting is the stricter restore-time schema check:
+// shape (validateSettingSchema) plus the semantic rules a crafted
+// archive must not smuggle past the panel's own save paths
+// (negative PAYG prices, duplicate/role-less admins, ...).
+func ValidateBackupSetting(key string, raw json.RawMessage) error {
+	if err := validateSettingSchema(key, raw); err != nil {
+		return err
+	}
+	switch key {
+	case "payg_settings":
+		var s struct {
+			DisplayDNSPrice      int64  `json:"display_dns_price"`
+			FixedHourly          int64  `json:"fixed_hourly"`
+			UserHourly           int64  `json:"user_hourly"`
+			MinCharge            int64  `json:"min_charge"`
+			PanelMinBalance      int64  `json:"panel_min_balance"`
+			PanelDefaultNodeMode string `json:"panel_default_node_mode"`
+			SellMode             string `json:"sell_mode"`
+			PanelSalesCap        int    `json:"panel_sales_cap"`
+		}
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return fmt.Errorf("invalid payg_settings fields: %w", err)
+		}
+		if s.DisplayDNSPrice < 0 || s.FixedHourly < 0 || s.UserHourly < 0 ||
+			s.MinCharge < 0 || s.PanelMinBalance < 0 || s.PanelSalesCap < 0 {
+			return fmt.Errorf("payg_settings contains negative amounts")
+		}
+		switch s.PanelDefaultNodeMode {
+		case "", NodeModeMaster, NodeModeOwn:
+		default:
+			return fmt.Errorf("payg_settings panel_default_node_mode %q invalid", s.PanelDefaultNodeMode)
+		}
+		switch s.SellMode {
+		case "", "both", "dns", "panel":
+		default:
+			return fmt.Errorf("payg_settings sell_mode %q invalid", s.SellMode)
+		}
+	case "panel_admins":
+		var admins []struct {
+			Username     string `json:"username"`
+			PasswordHash string `json:"password_hash"`
+			Role         string `json:"role"`
+		}
+		if err := json.Unmarshal(raw, &admins); err != nil {
+			return fmt.Errorf("invalid panel_admins fields: %w", err)
+		}
+		seen := map[string]bool{}
+		for _, a := range admins {
+			if a.Username == "" || a.PasswordHash == "" || seen[a.Username] {
+				return fmt.Errorf("panel_admins contains an incomplete or duplicate admin")
+			}
+			seen[a.Username] = true
+			switch a.Role {
+			case "admin", "operator", "viewer":
+			default:
+				return fmt.Errorf("panel_admins role %q invalid", a.Role)
+			}
+		}
+	case "backup_bot":
+		var s struct {
+			IntervalHours int   `json:"interval_hours"`
+			LastAt        int64 `json:"last_at"`
+			NextRunAt     int64 `json:"next_run_at"`
+		}
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return fmt.Errorf("invalid backup_bot fields: %w", err)
+		}
+		if s.IntervalHours < 0 || s.LastAt < 0 || s.NextRunAt < 0 {
+			return fmt.Errorf("backup_bot contains negative values")
+		}
+	case "public_api":
+		var st PublicAPIState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return fmt.Errorf("invalid public_api fields: %w", err)
+		}
+		keyIDs, keyHashes := map[string]bool{}, map[string]bool{}
+		for _, k := range st.Keys {
+			if k.ID == "" || k.Hash == "" || keyIDs[k.ID] || keyHashes[k.Hash] {
+				return fmt.Errorf("public_api contains an incomplete or duplicate API key")
+			}
+			keyIDs[k.ID], keyHashes[k.Hash] = true, true
+		}
+		hookIDs := map[string]bool{}
+		for _, h := range st.Webhooks {
+			if h.ID == "" || hookIDs[h.ID] {
+				return fmt.Errorf("public_api contains an incomplete or duplicate webhook")
+			}
+			hookIDs[h.ID] = true
 		}
 	}
 	return nil

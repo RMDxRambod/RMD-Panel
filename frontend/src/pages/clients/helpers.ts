@@ -71,7 +71,7 @@ export async function copyText(text: string): Promise<boolean> {
 
 export const expiryText = (c: ClientRow, lifetime: string): string => {
   const d = expiryDate(c)
-  return d ? `${d.toLocaleDateString()} ${d.toLocaleTimeString()}` : lifetime
+  return d ? d.toLocaleString('fa-IR', { timeZone: 'Asia/Tehran' }) + ' (تهران)' : lifetime
 }
 
 // Same text as generateClientTelegramMessage in web/src/app/10-clients.js; Persian on purpose,
@@ -84,8 +84,8 @@ export function telegramMessage(clientId: string, profileFa: string, expStr: str
 این آدرس DoH اختصاصی را در تنظیمات «DNS امن» مرورگر یا سیستم‌عامل وارد کنید تا ثبت آیپی خودکار انجام شود و دیگر لازم نباشد دوباره ثبت کنید. این لینک محرمانه است؛ آن را برای کسی نفرستید:
 ${dohLink}`
     : ''
-  const serverLine = dnsIP || '(server address not configured)'
-  const secretLine = secret ? secret : '(no secret on file — regenerate it in the panel)'
+  const serverLine = dnsIP || '(آدرس سرور تنظیم نشده است)'
+  const secretLine = secret ? secret : '(رمز ثبت ندارد — در پنل دوباره بسازید)'
   return `🎮 اشتراک DNS گیمینگ شما آماده است
 
 🔹 پروفایل : ${profileFa}

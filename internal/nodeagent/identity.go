@@ -73,8 +73,13 @@ func loadOrCreateNodeIdentity(cfg *InstanceConfig, instanceID string) (*nodeIden
 		if !ok {
 			return nil, fmt.Errorf("node key %s is not Ed25519", keyPath)
 		}
+		if len(priv) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("node key %s has an invalid length", keyPath)
+		}
 		// Tighten permissions on a key an older/manual step left loose.
-		_ = os.Chmod(keyPath, 0o600)
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			return nil, fmt.Errorf("tighten node key permissions: %w", err)
+		}
 	} else if os.IsNotExist(err) {
 		_, generated, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -114,7 +119,7 @@ func loadOrCreateNodeIdentity(cfg *InstanceConfig, instanceID string) (*nodeIden
 	id.certPEM = certPEM
 
 	csrPEM, err := os.ReadFile(csrPath)
-	if err != nil {
+	if err != nil || !csrMatchesIdentity(csrPEM, pub) {
 		csrPEM, err = csrFor(priv, cfg, instanceID)
 		if err != nil {
 			return nil, err
@@ -148,7 +153,25 @@ func certMatchesIdentity(certPEM []byte, pub ed25519.PublicKey) bool {
 		return false
 	}
 	certPub, ok := cert.PublicKey.(ed25519.PublicKey)
-	return ok && certPub.Equal(pub) && time.Now().Before(cert.NotAfter)
+	now := time.Now()
+	return ok && certPub.Equal(pub) &&
+		now.After(cert.NotBefore.Add(-5*time.Minute)) && now.Before(cert.NotAfter)
+}
+
+// csrMatchesIdentity: a CSR left from a previous key must never be
+// presented at join — the panel would approve a fingerprint that
+// does not match the signing key.
+func csrMatchesIdentity(csrPEM []byte, pub ed25519.PublicKey) bool {
+	block, _ := pem.Decode(csrPEM)
+	if block == nil {
+		return false
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return false
+	}
+	csrPub, ok := csr.PublicKey.(ed25519.PublicKey)
+	return ok && csrPub.Equal(pub) && csr.CheckSignature() == nil
 }
 
 func certNames(cfg *InstanceConfig) (dnsNames []string, ips []net.IP) {

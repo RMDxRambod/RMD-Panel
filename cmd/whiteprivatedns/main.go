@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -251,23 +252,45 @@ func main() {
 			dnsSettings.Enabled, sniSettings.Enabled = true, true
 		case "off":
 			dnsSettings.Enabled, sniSettings.Enabled = false, false
+		default:
+			log.Printf("[Main] Ignoring unrecognised default-node desired-state marker %q", strings.TrimSpace(string(raw)))
 		}
-		_ = os.Remove(defaultNodeMarker)
 		if g, err := db.GetGateway(database.DefaultInternalGatewayID); err == nil {
 			g.Enabled = dnsSettings.Enabled
-			_ = db.SaveGateway(*g)
+			if err := db.SaveGateway(*g); err != nil {
+				log.Printf("[Main] Could not persist default node desired state: %v", err)
+			}
+		} else if !errors.Is(err, database.ErrGatewayNotFound) {
+			// Corrupt record: EnsureDefault below fails closed;
+			// the marker is still consumed so it cannot flip a
+			// repaired node on some later boot.
+			log.Printf("[Main] Default internal gateway unreadable while applying installer marker: %v", err)
 		}
+		_ = os.Remove(defaultNodeMarker)
 		log.Printf("[Main] Default node desired state from installer: enabled=%v", dnsSettings.Enabled)
 	}
 	if g, err := db.EnsureDefaultInternalNode(time.Now().Unix(), dnsSettings.Enabled, serverSettings.PublicIP, tlsSettings.Domain, version.Display()); err != nil {
-		log.Printf("[Main] Warning: default internal node migration failed: %v", err)
+		if g == nil {
+			// Fail closed: an unreadable internal gateway must not
+			// leave the engines running on the settings mirror
+			// (the operator may have disabled the node).
+			dnsSettings.Enabled, sniSettings.Enabled = false, false
+			log.Printf("[Main] Default internal node unreadable (%v); internal DNS/SNI engines stay OFF until the record is repaired", err)
+		} else {
+			log.Printf("[Main] Warning: default internal node migration incomplete: %v", err)
+			dnsSettings.Enabled, sniSettings.Enabled = g.Enabled, g.Enabled
+		}
 	} else {
 		// One switch owns both engines from now on.
 		if dnsSettings.Enabled != g.Enabled || sniSettings.Enabled != g.Enabled {
 			dnsSettings.Enabled = g.Enabled
 			sniSettings.Enabled = g.Enabled
-			_ = db.SetSetting("dns", dnsSettings)
-			_ = db.SetSetting("sniproxy", sniSettings)
+			if err := db.SetSetting("dns", dnsSettings); err != nil {
+				log.Printf("[Main] Could not persist dns settings mirror: %v", err)
+			}
+			if err := db.SetSetting("sniproxy", sniSettings); err != nil {
+				log.Printf("[Main] Could not persist sniproxy settings mirror: %v", err)
+			}
 		}
 		log.Printf("[Main] Default internal node: enabled=%v (disable it in Nodes to free 53/80/443 for a separate node)", g.Enabled)
 	}
@@ -399,15 +422,17 @@ func main() {
 	// Generate the hidden admin path on the very first run, or when a database
 	// migrated from a pre-v2.1 release has none. The path is a 16-character
 	// lowercase hex string chosen by the CSPRNG; it is stored immediately so it
-	// stays constant across restarts. It is a locator rather than a credential,
-	// so the log is an acceptable place for it — and the operator needs it in
-	// the same place the credentials were announced, which is the console.
+	// stays constant across restarts. The path is a secret locator:
+	// it is never printed to the log (logs get shipped/shared). On
+	// first generation it is written once to a 0600 file beside the
+	// database for the operator to read and delete.
 	if ensureAdminPath(serverSettings) {
-		log.Printf("[Main] ──────────────────────────────────────────────────────────")
-		log.Printf("[Main] Generated admin panel path for this install:")
-		log.Printf("[Main]     https://<domain>/%s/login", serverSettings.AdminPath)
-		log.Printf("[Main] Save it now — it is not printed again. Regenerate it in Settings.")
-		log.Printf("[Main] ──────────────────────────────────────────────────────────")
+		pathFile := filepath.Join(filepath.Dir(dPath), "admin-path.txt")
+		if err := os.WriteFile(pathFile, []byte(serverSettings.AdminPath+"\n"), 0o600); err != nil {
+			log.Printf("[Main] Generated admin panel path; writing %s failed: %v", pathFile, err)
+		} else {
+			log.Printf("[Main] Generated admin panel path; read it from %s (mode 0600), then delete that file. It is not printed to the log.", pathFile)
+		}
 		settingsDirty = true
 	}
 
@@ -875,7 +900,7 @@ func main() {
 	// The dashboard URL carries the hidden admin namespace: the panel has not
 	// lived at /dashboard since v2.1, and a banner that printed the retired
 	// route would send the operator to a 404.
-	log.Printf(" WhitePrivateDns Dashboard : %s://%s/%s/ui/", dashboardScheme, net.JoinHostPort(listenHost, strconv.Itoa(serverSettings.WebPort)), serverSettings.AdminPath)
+	log.Printf(" WhitePrivateDns Dashboard : %s://%s/<admin-path>/ui/ (hidden path not logged)", dashboardScheme, net.JoinHostPort(listenHost, strconv.Itoa(serverSettings.WebPort)))
 	log.Printf(" Standard DNS       : %s (UDP/TCP)", net.JoinHostPort(listenHost, strconv.Itoa(dnsSettings.Port)))
 	log.Printf(" DNS-over-TLS (DoT) : %s (TCP/TLS)", net.JoinHostPort(listenHost, strconv.Itoa(dnsSettings.DoTPort)))
 	log.Printf(" DNS-over-HTTPS     : https://%s/dns-query", net.JoinHostPort(listenHost, strconv.Itoa(dnsSettings.DoHPort)))

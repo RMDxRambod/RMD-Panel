@@ -27,7 +27,7 @@ func TestBackupNodesWithoutResellersRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := src.SaveJoinCode(database.GatewayJoinCode{
-		ID: "j1", GatewayID: "g1", CodeHash: "hash", ExpiresAt: now + 3600,
+		ID: "j1", GatewayID: "g1", CodeHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ExpiresAt: now + 3600,
 		CreatedAt: now,
 	}); err != nil {
 		t.Fatal(err)

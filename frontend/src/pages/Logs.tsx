@@ -24,9 +24,10 @@ function decisionOf(action: string | undefined): Decision | null {
 }
 
 const latencyOf = (q: QueryItem) => (typeof q.latency_ms === 'number' ? q.latency_ms : null)
-const timeOf = (q: QueryItem) => {
+const timeOf = (q: QueryItem, fa: boolean) => {
   const d = q.timestamp ? new Date(q.timestamp) : null
-  return d && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString() : '—'
+  if (!d || Number.isNaN(d.getTime())) return '—'
+  return fa ? d.toLocaleTimeString('fa-IR', { timeZone: 'Asia/Tehran' }) : d.toLocaleTimeString('en-US')
 }
 
 function matches(q: QueryItem, f: DecisionFilter, needle: string): boolean {
@@ -64,7 +65,7 @@ export default function Logs() {
 
   const columns = useMemo<ColumnsType<QueryItem>>(() => {
     const cols: ColumnsType<QueryItem> = [
-      { title: t('logs.col.time'), key: 'time', width: wide ? 100 : 72, render: (_: unknown, q) => <Typography.Text type="secondary" style={{ fontSize: 12 }}>{timeOf(q)}</Typography.Text> },
+      { title: t('logs.col.time'), key: 'time', width: wide ? 100 : 72, render: (_: unknown, q) => <Typography.Text type="secondary" style={{ fontSize: 12 }}>{timeOf(q, i18n.language === 'fa')}</Typography.Text> },
       { title: t('logs.col.domain'), key: 'domain', width: wide ? 220 : 132, ellipsis: true, render: (_: unknown, q) => <Typography.Text dir="ltr" style={{ fontFamily: 'monospace' }}>{q.domain || '—'}</Typography.Text> },
     ]
     if (wide) {

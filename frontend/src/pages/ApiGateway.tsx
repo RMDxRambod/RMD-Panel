@@ -9,6 +9,7 @@ import CopyButton from '../components/CopyButton'
 import { LoadError } from '../components/ui'
 import ReauthModal, { type Reauth } from '../components/ReauthModal'
 import { errText, useConfig } from '../lib/panel'
+import { fmtUnixDateTime } from '../lib/locale'
 
 const mask = (k: string) => (k.length > 14 ? `${k.slice(0, 10)}${'•'.repeat(24)}` : '•'.repeat(24))
 
@@ -374,7 +375,7 @@ function ScopedKeysCard() {
             onChange={setScopes}
             style={{ minWidth: 260 }}
             options={API_SCOPES.map((s) => ({ value: s, label: s }))}
-            placeholder="scopes"
+            placeholder={L('scopes', 'دسترسی‌ها')}
           />
           <InputNumber value={rate} min={1} max={100000} onChange={(v) => setRate(v ?? 300)} addonAfter={L('/min', 'در دقیقه')} />
           <Button type="primary" loading={create.isPending} disabled={scopes.length === 0 || create.isPending} onClick={() => { if (create.isPending) return; if (sensitiveScopes(scopes)) setReauthFor({ kind: 'create' }); else create.mutate(undefined) }}>
@@ -481,14 +482,14 @@ function ScopedKeysCard() {
             <Input value={editName} maxLength={80} onChange={(e) => setEditName(e.target.value)} />
           </div>
           <div>
-            <Typography.Text>Scopes</Typography.Text>
+            <Typography.Text>{L('Scopes', 'دسترسی‌ها (scope)')}</Typography.Text>
             <Select
               mode="multiple"
               value={editScopes}
               onChange={setEditScopes}
               style={{ width: '100%' }}
               options={API_SCOPES.map((s) => ({ value: s, label: s }))}
-              placeholder="scopes"
+              placeholder={L('scopes', 'دسترسی‌ها')}
             />
           </div>
           <div>
@@ -531,7 +532,7 @@ function ScopedKeysCard() {
 }
 
 function WebhooksCard() {
-  const { L } = useFa()
+  const { fa, L } = useFa()
   const { message, modal } = App.useApp()
   const qc = useQueryClient()
   const [name, setName] = useState('')
@@ -757,7 +758,7 @@ function WebhooksCard() {
                 d.success ? <Tag color="green">HTTP {d.status_code}</Tag> : <Tag color="red">{d.error || `HTTP ${d.status_code ?? 0}`}</Tag>,
             },
             { title: L('Attempts', 'تلاش'), dataIndex: 'attempts', responsive: ['md'] },
-            { title: L('Time', 'زمان'), responsive: ['md'], render: (_, d) => new Date(d.created_at * 1000).toLocaleString() },
+            { title: L('Time', 'زمان'), responsive: ['md'], render: (_, d) => fmtUnixDateTime(fa, d.created_at) },
           ]}
         />
       </Space>
@@ -781,7 +782,7 @@ function WebhooksCard() {
             <Input value={editName} maxLength={80} onChange={(e) => setEditName(e.target.value)} />
           </div>
           <div>
-            <Typography.Text>URL</Typography.Text>
+            <Typography.Text>{L('URL', 'آدرس (URL)')}</Typography.Text>
             <Input value={editUrl} dir="ltr" onChange={(e) => setEditUrl(e.target.value)} placeholder="https://example.com/hook" />
           </div>
           <div>

@@ -65,6 +65,9 @@ func (v Variant) flags() byte {
 }
 
 type cacheEntry struct {
+	// size is the estimated stored size (wire length + key +
+	// overhead) for the byte budget.
+	size int
 	// msg is stored stripped of its OPT record and with AD/CD cleared: those
 	// describe the exchange that fetched it, not the answer, and replaying
 	// them handed one client's EDNS0 options (an ECS echo above all) and
@@ -83,15 +86,19 @@ type cacheEntry struct {
 type cacheShard struct {
 	mu      sync.RWMutex
 	entries map[string]*cacheEntry
+	bytes   int
 }
 
 type Cache struct {
 	shards  [numShards]*cacheShard
 	maxSize int
-	minTTL  uint32
-	maxTTL  uint32
-	hits    atomic.Uint64
-	misses  atomic.Uint64
+	// maxBytes bounds total stored bytes: an entry-count cap alone
+	// let 20,000 huge TXT/DNSSEC answers pin gigabytes.
+	maxBytes int
+	minTTL   uint32
+	maxTTL   uint32
+	hits     atomic.Uint64
+	misses   atomic.Uint64
 
 	// staleFor is how long past its expiry an entry may still be served while a
 	// replacement is fetched behind it. Written by SetStaleWindow during startup,
@@ -143,6 +150,7 @@ func NewCache(maxSize int, minTTL, maxTTL uint32) *Cache {
 
 	c := &Cache{
 		maxSize:    maxSize,
+		maxBytes:   maxSize * 2048,
 		minTTL:     minTTL,
 		maxTTL:     maxTTL,
 		staleFor:   defaultStaleWindow,
@@ -322,13 +330,22 @@ func (c *Cache) PutVariant(q dns.Question, v Variant, msg *dns.Msg) {
 		expireAt:      now.Add(time.Duration(minTTL) * time.Second),
 		origTTL:       minTTL,
 		authenticated: authenticated,
+		size:          stored.Len() + len(key) + 128,
+	}
+	// One answer may not take more than a quarter of a shard's
+	// byte budget; oversized answers are served, just not stored.
+	if entry.size > c.shardByteCap()/4 {
+		return
 	}
 
 	shard.mu.Lock()
-	if _, exists := shard.entries[key]; !exists {
-		c.evictLocked(shard, now)
+	if old, exists := shard.entries[key]; exists {
+		shard.bytes -= old.size
+		delete(shard.entries, key)
 	}
+	c.evictLocked(shard, now, entry.size)
 	shard.entries[key] = entry
+	shard.bytes += entry.size
 	shard.mu.Unlock()
 }
 
@@ -445,24 +462,39 @@ func (c *Cache) shardCap() int {
 	return max(c.maxSize/numShards, 1)
 }
 
+func (c *Cache) shardByteCap() int {
+	return max(c.maxBytes/numShards, 4096)
+}
+
+func (shard *cacheShard) deleteLocked(key string) {
+	if e, ok := shard.entries[key]; ok {
+		shard.bytes -= e.size
+		if shard.bytes < 0 {
+			shard.bytes = 0
+		}
+		delete(shard.entries, key)
+	}
+}
+
 // evictLocked frees room for one new entry. Expired entries are dropped first;
 // if the shard is still at capacity the entries closest to expiry are removed.
 // Without this the previous code deleted at most one *expired* entry and
 // inserted regardless, so a stream of unique names grew the cache past maxSize
 // without bound. Caller must hold shard.mu for writing.
-func (c *Cache) evictLocked(shard *cacheShard, now time.Time) {
+func (c *Cache) evictLocked(shard *cacheShard, now time.Time, incoming int) {
 	limit := c.shardCap()
-	if len(shard.entries) < limit {
+	byteLimit := c.shardByteCap()
+	if len(shard.entries) < limit && shard.bytes+incoming <= byteLimit {
 		return
 	}
 
 	for k, e := range shard.entries {
 		if now.After(e.expireAt) {
-			delete(shard.entries, k)
+			shard.deleteLocked(k)
 		}
 	}
 
-	for len(shard.entries) >= limit {
+	for len(shard.entries) >= limit || shard.bytes+incoming > byteLimit {
 		var victim string
 		var victimAt time.Time
 		for k, e := range shard.entries {
@@ -473,7 +505,7 @@ func (c *Cache) evictLocked(shard *cacheShard, now time.Time) {
 		if victim == "" {
 			return
 		}
-		delete(shard.entries, victim)
+		shard.deleteLocked(victim)
 	}
 }
 
@@ -543,6 +575,7 @@ func (c *Cache) Flush() {
 	for i := range c.shards {
 		c.shards[i].mu.Lock()
 		c.shards[i].entries = make(map[string]*cacheEntry)
+		c.shards[i].bytes = 0
 		c.shards[i].mu.Unlock()
 	}
 }
@@ -579,7 +612,7 @@ func (c *Cache) cleanupLoop() {
 			shard.mu.Lock()
 			for k, e := range shard.entries {
 				if cutoff.After(e.expireAt) {
-					delete(shard.entries, k)
+					shard.deleteLocked(k)
 				}
 			}
 			shard.mu.Unlock()

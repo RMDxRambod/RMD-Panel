@@ -39,6 +39,11 @@ var (
 	// deliberately maps this onto the same answer as an unknown token, so a
 	// prober cannot tell a valid token with a wrong secret from a dead one.
 	ErrSecretMismatch = errors.New("registration secret does not match")
+	// ErrDuplicateClientToken / ErrDuplicateClientUUID refuse a
+	// second account carrying an identity another account owns:
+	// token lookup and UUID routing would be ambiguous.
+	ErrDuplicateClientToken = errors.New("client token already exists")
+	ErrDuplicateClientUUID  = errors.New("client UUID already exists")
 )
 
 // lastSeenWriteInterval bounds how often a repeat visit from an address that is
@@ -403,19 +408,11 @@ func (db *DB) validateClient(bucketKey, data []byte) error {
 	return nil
 }
 
-// SaveClient stores or updates a client with transparent AES-256-GCM encryption.
-func (db *DB) SaveClient(c Client) error {
-	// A suspended reseller's user reads Enabled=false (effective)
-	// with the operator toggle in StoredEnabled. Saving that copy
-	// back unchanged must not persist the suspension as a disable:
-	// data is kept and the user returns on charge. An explicit
-	// Enabled=true on such a copy is a deliberate enable/renew and
-	// is stored as-is.
+// prepareClient applies the stored-toggle rule and packs a client.
+func (db *DB) prepareClient(c Client) (Client, []byte, error) {
 	if c.ServiceSuspended && !c.Enabled {
 		c.Enabled = c.StoredEnabled
 	}
-	// ServiceSuspended is carried through storage but recomputed
-	// from the owner wallet on every effective read.
 	c.StoredEnabled = c.Enabled
 	if c.UUID == "" {
 		if c.ID != "" && c.Token != "" {
@@ -424,15 +421,197 @@ func (db *DB) SaveClient(c Client) error {
 			c.UUID = GenerateUUID()
 		}
 	}
-
 	data, err := db.packClient(c)
+	return c, data, err
+}
+
+// mergeUnknownClientFields preserves unknown keys of a stored
+// client record in its replacement encoding.
+func mergeUnknownClientFields(data, existingRaw []byte) []byte {
+	if existingRaw == nil {
+		return data
+	}
+	var packedObj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &packedObj); err != nil {
+		return data
+	}
+	known := knownJSONKeys(encClient{})
+	var oldObj map[string]json.RawMessage
+	if err := json.Unmarshal(existingRaw, &oldObj); err != nil {
+		return data
+	}
+	changed := false
+	for k, v := range oldObj {
+		if known[k] {
+			continue
+		}
+		if _, present := packedObj[k]; !present {
+			packedObj[k] = v
+			changed = true
+		}
+	}
+	if !changed {
+		return data
+	}
+	merged, err := json.Marshal(packedObj)
+	if err != nil {
+		return data
+	}
+	return merged
+}
+
+type clientHeader struct {
+	UUID     string `json:"uuid"`
+	Token    string `json:"token"`
+	TokenMAC string `json:"token_mac"`
+}
+
+// SaveClient stores or updates a client with transparent AES-256-GCM encryption.
+func (db *DB) SaveClient(c Client) error {
+	// A suspended reseller's user reads Enabled=false (effective)
+	// with the operator toggle in StoredEnabled. Saving that copy
+	// back unchanged must not persist the suspension as a disable:
+	// data is kept and the user returns on charge. An explicit
+	// Enabled=true on such a copy is a deliberate enable/renew and
+	// is stored as-is.
+	c, data, err := db.prepareClient(c)
 	if err != nil {
 		return err
 	}
-
+	// Token/UUID uniqueness and unknown-field preservation inside
+	// the write transaction: concurrent creates cannot both land
+	// one identity, a newer record's extra fields survive, and an
+	// unreadable existing record is never silently overwritten.
 	return db.bolt.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketClients)
-		return b.Put([]byte(c.ID), data)
+		if b == nil {
+			return errors.New("clients bucket is missing")
+		}
+		wantMAC := ""
+		if db.cipher != nil && c.Token != "" {
+			wantMAC = db.cipher.BlindIndex(c.Token)
+		}
+		var existingRaw []byte
+		if err := b.ForEach(func(k, v []byte) error {
+			var enc clientHeader
+			if err := json.Unmarshal(v, &enc); err != nil {
+				if string(k) == c.ID {
+					return fmt.Errorf("refusing to overwrite unreadable client %q: %w", c.ID, err)
+				}
+				return fmt.Errorf("existing client %q unreadable: %w", k, err)
+			}
+			if string(k) == c.ID {
+				existingRaw = append([]byte(nil), v...)
+				return nil
+			}
+			if c.Token != "" && (enc.Token == c.Token || (wantMAC != "" && enc.TokenMAC == wantMAC)) {
+				return ErrDuplicateClientToken
+			}
+			if c.UUID != "" && enc.UUID == c.UUID {
+				return ErrDuplicateClientUUID
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return b.Put([]byte(c.ID), mergeUnknownClientFields(data, existingRaw))
+	})
+}
+
+// ReplaceClients saves a whole client set and deletes removed ids
+// in ONE transaction (node config sync): a failure anywhere leaves
+// the previous set exactly as it was, instead of a half-applied
+// snapshot serving a mix of old and new subscribers.
+func (db *DB) ReplaceClients(save []Client, deleteIDs []string) error {
+	type prepared struct {
+		client Client
+		data   []byte
+	}
+	batch := make([]prepared, 0, len(save))
+	seenIDs := map[string]bool{}
+	seenTokens := map[string]bool{}
+	seenUUIDs := map[string]bool{}
+	for _, c := range save {
+		if c.ID == "" || seenIDs[c.ID] {
+			return fmt.Errorf("duplicate or empty client id %q in batch", c.ID)
+		}
+		seenIDs[c.ID] = true
+		pc, data, err := db.prepareClient(c)
+		if err != nil {
+			return err
+		}
+		if pc.Token != "" {
+			if seenTokens[pc.Token] {
+				return ErrDuplicateClientToken
+			}
+			seenTokens[pc.Token] = true
+		}
+		if pc.UUID != "" {
+			if seenUUIDs[pc.UUID] {
+				return ErrDuplicateClientUUID
+			}
+			seenUUIDs[pc.UUID] = true
+		}
+		batch = append(batch, prepared{pc, data})
+	}
+	deleting := map[string]bool{}
+	for _, id := range deleteIDs {
+		if !seenIDs[id] {
+			deleting[id] = true
+		}
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketClients)
+		if b == nil {
+			return errors.New("clients bucket is missing")
+		}
+		wantMACs := map[string]bool{}
+		if db.cipher != nil {
+			for _, item := range batch {
+				if item.client.Token != "" {
+					wantMACs[db.cipher.BlindIndex(item.client.Token)] = true
+				}
+			}
+		}
+		existingRaw := map[string][]byte{}
+		if err := b.ForEach(func(k, v []byte) error {
+			id := string(k)
+			if deleting[id] {
+				return nil
+			}
+			var enc clientHeader
+			if err := json.Unmarshal(v, &enc); err != nil {
+				return fmt.Errorf("existing client %q unreadable: %w", k, err)
+			}
+			if seenIDs[id] {
+				existingRaw[id] = append([]byte(nil), v...)
+				return nil
+			}
+			if enc.Token != "" && seenTokens[enc.Token] {
+				return ErrDuplicateClientToken
+			}
+			if enc.TokenMAC != "" && wantMACs[enc.TokenMAC] {
+				return ErrDuplicateClientToken
+			}
+			if enc.UUID != "" && seenUUIDs[enc.UUID] {
+				return ErrDuplicateClientUUID
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, item := range batch {
+			data := mergeUnknownClientFields(item.data, existingRaw[item.client.ID])
+			if err := b.Put([]byte(item.client.ID), data); err != nil {
+				return err
+			}
+		}
+		for id := range deleting {
+			if err := b.Delete([]byte(id)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -488,6 +667,9 @@ func (db *DB) ListClientsRaw() ([]Client, error) {
 	list := []Client{}
 	err := db.bolt.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketClients)
+		if b == nil {
+			return nil
+		}
 		return b.ForEach(func(k, v []byte) error {
 			c, err := db.unpackClient(v)
 			if err != nil {

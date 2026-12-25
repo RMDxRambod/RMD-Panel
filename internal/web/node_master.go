@@ -439,12 +439,23 @@ func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
 		v.ActiveUsers = ws.defaultNodeActiveUsers(now)
 		v.Stats = ws.defaultNodeStats()
 	} else {
-		v.Online = g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+		// Online means really serving: approved, enabled, fresh
+		// heartbeat, and the node itself reporting serving (a
+		// pending/rejected/degraded node heartbeating is not
+		// online for buyers).
+		v.Online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
+			g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
+			(g.LastReportedStatus == "serving" || g.LastReportedStatus == "")
+		if g.LastReportedStatus == "degraded" || g.LastReportedStatus == "error" {
+			v.Status = "degraded"
+		}
 		if g.RecentQueriesJSON != "" {
 			_ = json.Unmarshal([]byte(g.RecentQueriesJSON), &v.RecentQueries)
 		}
 	}
 	switch {
+	case v.Status == "degraded" && g.Enabled:
+		// keep degraded
 	case !g.Enabled:
 		v.Status = "disabled"
 	case v.Online:
@@ -488,8 +499,9 @@ func (ws *WebServer) nodeViewsForReseller(reseller *database.Reseller) []map[str
 		if g != nil && isInternalGateway(g) {
 			online = g.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
 		} else if g != nil {
-			online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
-				g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+			online = n.Enabled && g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
+				g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
+				g.LastReportedStatus == "serving"
 		}
 		entry := map[string]any{
 			"id": n.ID, "tenant_id": n.TenantID, "name": n.Name,
@@ -525,6 +537,18 @@ func (ws *WebServer) planDefinitions() map[string][]string {
 // Suspended resellers' users are delivered disabled (data kept), so
 // they drop out of service and return automatically on charge.
 func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]any {
+	config, err := ws.gatewayConfigErr(g, now)
+	if err != nil {
+		log.Printf("[Node] gateway config build failed: %v", err)
+		return map[string]any{"config_version": g.ConfigVersion, "enabled": false, "tenants": []map[string]any{}}
+	}
+	return config
+}
+
+// gatewayConfigErr is gatewayConfig with store failures surfaced:
+// a DB read error must never become an empty snapshot, which the
+// node would apply as "every tenant/client deleted".
+func (ws *WebServer) gatewayConfigErr(g *database.Gateway, now int64) (map[string]any, error) {
 	approval := g.ApprovalStatus
 	if approval == "" {
 		approval = database.GatewayAwaitingJoin
@@ -558,8 +582,14 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 		// taken (lock order paygMu -> gatewayMu). Billing here
 		// deadlocked the join handler, which holds gatewayMu.
 		planDefs = ws.planDefinitions()
-		resellers, _ := ws.db.ListResellers()
-		wallets, _ := ws.db.ListResellerWallets()
+		resellers, err := ws.db.ListResellers()
+		if err != nil {
+			return nil, fmt.Errorf("list resellers for gateway config: %w", err)
+		}
+		wallets, err := ws.db.ListResellerWallets()
+		if err != nil {
+			return nil, fmt.Errorf("list wallets for gateway config: %w", err)
+		}
 		resellerByID := map[string]*database.Reseller{}
 		for i := range resellers {
 			resellerByID[resellers[i].ID] = &resellers[i]
@@ -568,16 +598,24 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 		for i := range wallets {
 			walletByID[wallets[i].ResellerID] = &wallets[i]
 		}
-		clients, _ := ws.db.ListClientsRaw()
-		logical, _ := ws.db.ListLogicalNodes(g.ID)
+		clients, err := ws.db.ListClientsRaw()
+		if err != nil {
+			return nil, fmt.Errorf("list clients for gateway config: %w", err)
+		}
+		logical, err := ws.db.ListLogicalNodes(g.ID)
+		if err != nil {
+			return nil, fmt.Errorf("list logical nodes for gateway config: %w", err)
+		}
+		// Group once: scanning every client per logical node was
+		// O(nodes x clients) on every heartbeat.
+		clientsByNode := map[string][]*database.Client{}
+		for i := range clients {
+			clientsByNode[clients[i].NodeID] = append(clientsByNode[clients[i].NodeID], &clients[i])
+		}
 		for _, node := range logical {
 			var users []map[string]any
 			var tenantClients []map[string]any
-			for i := range clients {
-				c := &clients[i]
-				if c.NodeID != node.ID {
-					continue
-				}
+			for _, c := range clientsByNode[node.ID] {
 				// Tenant isolation: a reseller gateway only ever
 				// receives that reseller's own users; a master
 				// gateway receives master users plus users of
@@ -714,7 +752,7 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 			"acme_domain": g.ACMEDomain, "acme_email": g.ACMEEmail,
 			"acme_seq": g.ACMESeq,
 		},
-	}
+	}, nil
 }
 
 // downloadEnabledFor derives the tenant download policy from the
@@ -801,18 +839,21 @@ type nodeReport struct {
 // rotation, approval or flush that landed in between — and to
 // resurrect a gateway deleted in that window. A row that is gone
 // stays gone.
-func (ws *WebServer) recordGatewayReport(g *database.Gateway, rep *nodeReport, now int64) {
+func (ws *WebServer) recordGatewayReport(g *database.Gateway, rep *nodeReport, now int64) error {
 	gatewayMu.Lock()
 	defer gatewayMu.Unlock()
-	ws.recordGatewayReportLocked(g, rep, now)
+	return ws.recordGatewayReportLocked(g, rep, now)
 }
 
-func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeReport, now int64) {
+func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeReport, now int64) error {
 	if fresh, err := ws.db.GetGateway(g.ID); err == nil && fresh != nil {
 		*g = *fresh
 	} else {
 		log.Printf("[Node] heartbeat report for gateway %s dropped: reload failed: %v", g.ID, err)
-		return
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("gateway %s not found", g.ID)
 	}
 	// A finished node update clears its own directive: the node now
 	// runs the target version, or it reports the rolled-back
@@ -831,13 +872,9 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 			}
 		}
 	}
-	wasOnline := g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+	wasOnline := g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
+		g.LastReportedStatus == "serving"
 	defer func() {
-		if !wasOnline && g.Enabled && g.ApprovalStatus == database.GatewayApproved {
-			ws.emitPublicEvent("node.online", map[string]any{
-				"gateway_id": g.ID, "name": g.Name, "owner_reseller_id": g.OwnerResellerID,
-			})
-		}
 		ws.startNodeOfflineWatcher()
 		ws.sweepNodeOffline(now)
 	}()
@@ -908,16 +945,49 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 		"bytes_recv": rep.Usage.BytesRecv, "state": rep.State, "serving": rep.Serving,
 	})
 	g.StatsJSON = string(stats)
-	g.UsageBytes = int64(rep.Usage.BytesSent + rep.Usage.BytesRecv)
+	usageTotal := rep.Usage.BytesSent + rep.Usage.BytesRecv
+	if usageTotal < rep.Usage.BytesSent || usageTotal > 1<<62 {
+		usageTotal = 1 << 62
+	}
+	g.UsageBytes = int64(usageTotal)
 	var clientCount int64
 	for _, t := range rep.Tenants {
-		clientCount += int64(t.Clients)
+		if t.Clients > 0 {
+			clientCount += int64(t.Clients)
+		}
 	}
 	g.LastClientCount = clientCount
+	// Clamp reported percents into sane ranges.
+	clampPct := func(v float64, max float64) float64 {
+		if v < 0 || v != v {
+			return 0
+		}
+		if v > max {
+			return max
+		}
+		return v
+	}
+	g.CPUPercent = clampPct(g.CPUPercent, 1000)
+	g.MemoryPercent = clampPct(g.MemoryPercent, 100)
+	g.DiskPercent = clampPct(g.DiskPercent, 100)
+	if g.DiskFreeMB < 0 {
+		g.DiskFreeMB = 0
+	}
 	g.UpdatedAt = now
 	if err := ws.db.SaveGateway(*g); err != nil {
 		log.Printf("[Node] heartbeat report for gateway %s was not saved: %v", g.ID, err)
+		return err
 	}
+	// The online event fires only after the report is durably
+	// saved AND the node reports itself serving: a failed save or
+	// a degraded node must not announce a false online.
+	if !wasOnline && g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
+		rep.Serving && rep.State == "serving" {
+		ws.emitPublicEvent("node.online", map[string]any{
+			"gateway_id": g.ID, "name": g.Name, "owner_reseller_id": g.OwnerResellerID,
+		})
+	}
+	return nil
 }
 
 func nodeAPIError(w http.ResponseWriter, status int, code string) {
@@ -1006,13 +1076,18 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 				credential, status = gateway.PendingCredential, "approved"
 			}
 			if credential != "" {
-				ws.recordGatewayReportLocked(gateway, &rep, now)
+				_ = ws.recordGatewayReportLocked(gateway, &rep, now)
 				fresh, ok := ws.reloadGateway(w, gateway.ID)
 				if !ok {
 					return
 				}
 				gateway = fresh
-				config := ws.gatewayConfig(gateway, now)
+				config, configErr := ws.gatewayConfigErr(gateway, now)
+				if configErr != nil {
+					log.Printf("[Node] gateway config build failed: %v", configErr)
+					nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+					return
+				}
 				enabled := status == "approved" && gateway.Enabled
 				writeJSON(w, http.StatusOK, map[string]any{
 					"status": status, "code": status, "gateway_id": gateway.ID,
@@ -1076,13 +1151,18 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
-	ws.recordGatewayReportLocked(gateway, &rep, now)
+	_ = ws.recordGatewayReportLocked(gateway, &rep, now)
 	fresh, ok := ws.reloadGateway(w, gateway.ID)
 	if !ok {
 		return
 	}
 	gateway = fresh
-	config := ws.gatewayConfig(gateway, now)
+	config, configErr := ws.gatewayConfigErr(gateway, now)
+	if configErr != nil {
+		log.Printf("[Node] gateway config build failed: %v", configErr)
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "pending_approval", "code": "pending_approval",
 		"gateway_id": gateway.ID, "node_id": gateway.ID, "name": gateway.Name,
@@ -1198,7 +1278,13 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	now := time.Now().Unix()
-	ws.recordGatewayReport(gateway, &rep, now)
+	if err := ws.recordGatewayReport(gateway, &rep, now); err != nil {
+		// A heartbeat whose report was not saved must not answer
+		// ok: the node would believe its state/usage landed.
+		log.Printf("[Node] heartbeat report save failed for gateway %s: %v", gateway.ID, err)
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
 	fresh, ok := ws.reloadGateway(w, gateway.ID)
 	if !ok {
 		return
@@ -1206,7 +1292,12 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	gateway = fresh
 	approval := gateway.ApprovalStatus
 	if approval != database.GatewayApproved {
-		config := ws.gatewayConfig(gateway, now)
+		config, configErr := ws.gatewayConfigErr(gateway, now)
+		if configErr != nil {
+			log.Printf("[Node] gateway config build failed: %v", configErr)
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
 		status := "pending_approval"
 		if approval == database.GatewayRejected {
 			status = "rejected"
@@ -1292,9 +1383,15 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	// Usage bookkeeping: unknown/foreign tenant ids are ignored,
 	// never created from a heartbeat. Reported IPs persist only
 	// from a node that applied the current config version.
+	//
+	// Diff + one batch transaction: the old path re-read and
+	// re-saved every reported client (a decrypt + fsync each) and
+	// scanned every account per reported IP, on every heartbeat.
 	logical, err := ws.db.ListLogicalNodes(gateway.ID)
 	if err != nil {
 		log.Printf("[Node] heartbeat logical-node lookup for gateway %s failed: %v", gateway.ID, err)
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
 	}
 	byTenant := map[string]*database.LogicalNode{}
 	for i := range logical {
@@ -1302,39 +1399,69 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		byTenant[logical[i].ID] = &logical[i]
 	}
 	stale := rep.ConfigVersion > 0 && rep.ConfigVersion < gateway.ConfigVersion
+	// Load the client set once (only when usage was reported).
+	var clientByID map[string]*database.Client
+	ipOwner := map[string]string{}
+	needClients := false
+	for _, t := range rep.Tenants {
+		if len(t.ClientUsage) > 0 && byTenant[t.TenantID] != nil {
+			needClients = true
+		}
+	}
+	if needClients {
+		allClients, err := ws.db.ListClientsRaw()
+		if err != nil {
+			log.Printf("[Node] heartbeat client lookup failed: %v", err)
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		clientByID = make(map[string]*database.Client, len(allClients))
+		for i := range allClients {
+			clientByID[allClients[i].ID] = &allClients[i]
+			for _, ip := range allClients[i].AllowedIPs {
+				if _, taken := ipOwner[ip]; !taken {
+					ipOwner[ip] = allClients[i].ID
+				}
+			}
+		}
+	}
+	var changedClients []database.Client
+	changedSeen := map[string]bool{}
+	var usageErr error
 	for _, t := range rep.Tenants {
 		node := byTenant[t.TenantID]
 		if node == nil {
 			continue
 		}
-		node.LastClientCount = int64(t.Clients)
-		if !stale {
-			node.UsageBytes = int64(t.TrafficUsed)
+		nodeChanged := false
+		if t.Clients >= 0 && node.LastClientCount != int64(t.Clients) {
+			node.LastClientCount = int64(t.Clients)
+			nodeChanged = true
 		}
-		node.UpdatedAt = now
-		if err := ws.db.SaveLogicalNode(*node); err != nil {
-			log.Printf("[Node] heartbeat usage for node %s was not saved: %v", node.ID, err)
+		if !stale && t.TrafficUsed <= 1<<62 && node.UsageBytes != int64(t.TrafficUsed) {
+			node.UsageBytes = int64(t.TrafficUsed)
+			nodeChanged = true
+		}
+		if nodeChanged {
+			node.UpdatedAt = now
+			if err := ws.db.SaveLogicalNode(*node); err != nil {
+				log.Printf("[Node] heartbeat usage for node %s was not saved: %v", node.ID, err)
+				if usageErr == nil {
+					usageErr = err
+				}
+			}
 		}
 		for _, cu := range t.ClientUsage {
-			client, err := ws.db.GetClientRaw(cu.ID)
-			if err != nil || client == nil || client.NodeID != node.ID {
+			client := clientByID[cu.ID]
+			if client == nil || client.NodeID != node.ID {
 				continue
 			}
 			changed := false
-			// A node that has not applied the current config may
-			// be reporting pre-reset cumulative usage: accepting
-			// it resurrects exactly what a manual/cycle reset
-			// (which bumps the version) just zeroed. With no reset
-			// on record the cumulative figure is legitimate even
-			// from a stale node (unrelated config change pending).
 			if !(stale && client.TrafficManualResetAt > 0) &&
 				cu.TrafficUsedBytes > client.TrafficUsedBytes {
 				client.TrafficUsedBytes = cu.TrafficUsedBytes
 				changed = true
 			}
-			// A node-side cycle reset reports its stamp: accept
-			// the lower post-reset figure instead of resurrecting
-			// the pre-reset total from the panel copy.
 			if cu.TrafficResetAt > client.TrafficManualResetAt {
 				client.TrafficManualResetAt = cu.TrafficResetAt
 				client.TrafficUsedBytes = cu.TrafficUsedBytes
@@ -1350,13 +1477,10 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				} else if len(ips) > 1 {
 					ips = ips[:1]
 				}
-				// Cross-tenant duplicate fence: a node report may
-				// not claim an address registered to a different
-				// account (ambiguous attribution / DoS).
 				dup := false
 				for _, ip := range ips {
 					if ip != "" {
-						if found, _ := ws.db.IPOwner(ip, client.ID); found {
+						if owner, taken := ipOwner[ip]; taken && owner != client.ID {
 							dup = true
 							break
 						}
@@ -1365,29 +1489,33 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				if dup {
 					log.Printf("[Node] heartbeat IP report for client %s rejected: address bound to another account", client.ID)
 				} else if strings.Join(ips, ",") != strings.Join(client.AllowedIPs, ",") {
-					client.AllowedIPs = ips
+					client.AllowedIPs = append([]string(nil), ips...)
 					changed = true
+					for _, ip := range ips {
+						ipOwner[ip] = client.ID
+					}
 				}
 			}
-			if changed {
-				// Merge onto the freshest row: a panel edit or
-				// reset that landed since the read above must
-				// not be overwritten by this stale copy. A newer
-				// reset stamp also voids the usage figure.
-				if freshClient, err := ws.db.GetClientRaw(cu.ID); err == nil && freshClient != nil {
-					if freshClient.TrafficManualResetAt > client.TrafficManualResetAt {
-						freshClient.AllowedIPs = client.AllowedIPs
-					} else {
-						freshClient.TrafficUsedBytes = client.TrafficUsedBytes
-						freshClient.AllowedIPs = client.AllowedIPs
-					}
-					client = freshClient
-				}
-				if err := ws.db.SaveClient(*client); err != nil {
-					log.Printf("[Node] heartbeat client %s update was not saved: %v", client.ID, err)
-				}
+			if changed && !changedSeen[client.ID] {
+				changedSeen[client.ID] = true
+				changedClients = append(changedClients, *client)
 			}
 		}
+	}
+	if len(changedClients) > 0 {
+		if err := ws.db.ReplaceClients(changedClients, nil); err != nil {
+			log.Printf("[Node] heartbeat client usage batch was not saved: %v", err)
+			if usageErr == nil {
+				usageErr = err
+			}
+		} else if ws.clients != nil {
+			ws.clients.Reload()
+		}
+	}
+	if usageErr != nil {
+		// Usage that did not land must not answer ok.
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
 	}
 	// Stale-panel guard: an applied version from the future (panel
 	// restored from an older backup) rebases the panel version past
@@ -1412,7 +1540,12 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	if fresh2, ok2 := ws.reloadGateway(w, gateway.ID); ok2 {
 		gateway = fresh2
 	}
-	config := ws.gatewayConfig(gateway, now)
+	config, configErr := ws.gatewayConfigErr(gateway, now)
+	if configErr != nil {
+		log.Printf("[Node] gateway config build failed: %v", configErr)
+		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
 	enabled := gateway.Enabled
 	body := map[string]any{
 		"status": "ok", "code": "ok", "gateway_id": gateway.ID,

@@ -276,17 +276,28 @@ func (s *Server) severLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.relaysMu.Lock()
-			entries := make([]*relayEntry, 0, len(s.relays))
-			for e := range s.relays {
-				entries = append(entries, e)
-			}
-			s.relaysMu.Unlock()
-			for _, e := range entries {
-				if !s.stillAllowed(e) {
-					e.sever()
-				}
-			}
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("[SNI] sever sweep panic recovered: %v", rec)
+					}
+				}()
+				s.severSweep()
+			}()
+		}
+	}
+}
+
+func (s *Server) severSweep() {
+	s.relaysMu.Lock()
+	entries := make([]*relayEntry, 0, len(s.relays))
+	for e := range s.relays {
+		entries = append(entries, e)
+	}
+	s.relaysMu.Unlock()
+	for _, e := range entries {
+		if !s.stillAllowed(e) {
+			e.sever()
 		}
 	}
 }

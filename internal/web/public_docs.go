@@ -41,7 +41,7 @@ var pubRoutes = []pubRoute{
 	{"POST", "/clients/{id}/ips", "clients:write", "Bind client IP", `{"ip":"203.0.113.9"}`},
 	{"DELETE", "/clients/{id}/ips", "clients:write", "Unbind client IP", `{"ip":"203.0.113.9"}`},
 	{"GET", "/policies", "read", "Policy catalogue + overrides", ""},
-	{"POST", "/policies", "admin", "Toggle a policy", `{"key":"enable_riot","enabled":true}`},
+	{"POST", "/policies", "policies:write", "Toggle a policy", `{"key":"enable_riot","enabled":true}`},
 	{"GET", "/plans", "read", "Sales plans", ""},
 	{"GET", "/plans/{id}", "read", "One sales plan", ""},
 	{"GET", "/nodes", "read", "List nodes (online/offline)", ""},
@@ -77,8 +77,31 @@ var pubRoutes = []pubRoute{
 	{"POST", "/webhooks/{id}/rotate-secret", "webhooks:write", "Rotate webhook secret (shown once)", ""},
 	{"GET", "/webhooks/{id}/deliveries", "webhooks:write", "Delivery log of one webhook", ""},
 	{"GET", "/webhooks/deliveries", "webhooks:write", "Delivery log", ""},
+	{"POST", "/cache/flush", "cache:write", "Flush DNS cache (panel + nodes)", ""},
+	{"GET", "/api-key", "admin", "Master key status (masked; v1 legacy)", ""},
+	{"POST", "/api-key", "admin", "Rotate master key (shown once; v1 legacy)", ""},
+	{"GET", "/sales-bot/status", "read", "Sales-bot availability + plans (v1)", ""},
+	{"GET", "/sales-bot/plans", "read", "Sales plan catalogue (v1)", ""},
+	{"PUT", "/sales-bot/plans", "admin", "Replace sales plan catalogue (v1)", `{"plans":[]}`},
+	{"POST", "/sales-bot/clients", "clients:write", "Create subscriber from a sales plan (v1)", `{"plan_id":"m1","name":"gamer-01"}`},
+	{"GET", "/sales-bot/config", "read", "Sales-bot texts/payment/plans (v2)", ""},
+	{"POST", "/backup", "admin", "Encrypted panel backup archive (v2)", `{"passphrase":"change-me-long"}`},
+	{"GET", "/stream/ws", "read", "WebSocket query stream (v1)", ""},
+	{"POST", "/clients/{id}/actions/{action}", "clients:write", "Client action: renew|toggle|reset-traffic|regenerate-uuid|regenerate-secret|add-ip|remove-ip (v2)", `{"days":30}`},
+	{"PATCH", "/clients/{id}", "clients:write", "Update client (v2)", `{"enabled":true}`},
 	{"GET", "/openapi.json", "public", "OpenAPI 3 spec (bind-gated)", ""},
-	{"GET", "/docs", "public", "This documentation (bind-gated)", ""},
+	{"GET", "/docs", "public", "This documentation (bind-gated; v2, ?lang=fa)", ""},
+}
+
+// v1OnlyPaths / v2OnlyPaths keep the spec honest: a path listed for
+// a version where no handler is mounted is a dead endpoint.
+var v1OnlyPaths = map[string]bool{
+	"/api-key": true, "/sales-bot/status": true, "/sales-bot/plans": true,
+	"/sales-bot/clients": true, "/stream/ws": true,
+}
+var v2OnlyPaths = map[string]bool{
+	"/sales-bot/config": true, "/backup": true, "/docs": true,
+	"/clients/{id}/actions/{action}": true,
 }
 
 func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request) {
@@ -96,6 +119,18 @@ func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request)
 	paths := map[string]any{}
 	for _, rt := range pubRoutes {
 		for _, prefix := range []string{"/api/v1", "/api/v2"} {
+			if prefix == "/api/v1" && v2OnlyPaths[rt.Path] {
+				continue
+			}
+			if prefix == "/api/v2" && v1OnlyPaths[rt.Path] {
+				continue
+			}
+			if rt.Path == "/clients/{id}" && rt.Method == "PATCH" && prefix == "/api/v1" {
+				continue
+			}
+			if rt.Path == "/clients/{id}" && rt.Method == "PUT" && prefix == "/api/v2" {
+				continue
+			}
 			full := prefix + rt.Path
 			entry, _ := paths[full].(map[string]any)
 			if entry == nil {
@@ -120,11 +155,18 @@ func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request)
 					"200": map[string]any{"description": "OK (envelope with X-RMD-Envelope: 1)", "content": map[string]any{
 						"application/json": map[string]any{
 							"schema": map[string]any{"$ref": "#/components/schemas/EnvelopeOk"}}}},
+					"201": map[string]any{"description": "Created (create endpoints)", "content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"$ref": "#/components/schemas/EnvelopeOk"}}}},
 					"400": errResp("Invalid request"),
 					"401": errResp("Invalid or missing API key"),
 					"403": errResp("Insufficient scope / localhost bind"),
 					"404": errResp("Not found"),
-					"429": errResp("Rate limited (X-RateLimit-* headers)"),
+					"405": errResp("Method not allowed"),
+					"409": errResp("Conflict (duplicate / idempotency payload mismatch or pending)"),
+					"429": errResp("Rate limited (X-RateLimit-* headers, Retry-After)"),
+					"500": errResp("Internal error"),
+					"503": errResp("Idempotency store full / temporarily unavailable"),
 				},
 			}
 			if rt.Body != "" {
@@ -135,12 +177,49 @@ func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request)
 					}},
 				}
 			}
-			if strings.Contains(rt.Path, "{") {
-				name := rt.Path[strings.Index(rt.Path, "{")+1 : strings.Index(rt.Path, "}")]
+			// Every {placeholder} in the path is a required param.
+			rest := rt.Path
+			for strings.Contains(rest, "{") {
+				start := strings.Index(rest, "{")
+				end := strings.Index(rest, "}")
+				if end < 0 {
+					break
+				}
 				op["parameters"] = append(op["parameters"].([]map[string]any), map[string]any{
-					"name": name, "in": "path", "required": true,
+					"name": rest[start+1 : end], "in": "path", "required": true,
 					"schema": map[string]any{"type": "string"},
 				})
+				rest = rest[end+1:]
+			}
+			params := op["parameters"].([]map[string]any)
+			if rt.Method == "GET" {
+				// List pagination/filter query params.
+				for _, q := range []struct{ name, desc string }{
+					{"limit", "Page size (default 100, max 500; v2 clients: default 50, max 200)"},
+					{"offset", "Page offset (list endpoints)"},
+					{"cursor", "v2 clients cursor (next_cursor from previous page)"},
+					{"status", "Filter by status (orders/tickets)"},
+					{"telegram_user_id", "Filter by Telegram user id (orders)"},
+					{"envelope", "1 = standard envelope"},
+				} {
+					params = append(params, map[string]any{
+						"name": q.name, "in": "query", "required": false,
+						"description": q.desc,
+						"schema":      map[string]any{"type": "string"},
+					})
+				}
+			}
+			if strings.Contains(rt.Path, "/wallet") || strings.Contains(rt.Path, "/adjust") ||
+				rt.Path == "/clients" && rt.Method == "POST" {
+				params = append(params, map[string]any{
+					"name": "Idempotency-Key", "in": "header", "required": false,
+					"description": "Retry-safe key: same key+payload replays the first response; same key+different payload = 409 idempotency_conflict; records retained 30 days.",
+					"schema":      map[string]any{"type": "string"},
+				})
+			}
+			op["parameters"] = params
+			if rt.Scope == "public" {
+				op["security"] = []map[string]any{}
 			}
 			entry[strings.ToLower(rt.Method)] = op
 		}
@@ -154,9 +233,53 @@ func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request)
 				strings.Join(publicapi.AllScopes, ", ") +
 				". Standard envelope: X-RMD-Envelope: 1 (or ?envelope=1) makes EVERY endpoint answer {ok:true,data} / {ok:false,error:{code,message}}; without it historical shapes stay. Money operations honour Idempotency-Key. Webhooks are HMAC-SHA256 signed (X-RMD-Signature: t=…,v1=…).",
 		},
-		"servers": []map[string]any{{"url": "/" + ws.settings.GetAdminPath(), "description": "This panel (hidden admin path)"}},
+		"servers": []map[string]any{{
+			"url":         "/{admin_path}",
+			"description": "This panel: every API path lives under the hidden admin path, e.g. https://panel.example.com/ADMIN_PATH/api/v2/clients. Replace ADMIN_PATH with the path from your panel URL. The host panel serves the same /api/v1|v2 contract at the domain root (no admin path).",
+			"variables": map[string]any{
+				"admin_path": map[string]any{"default": "ADMIN_PATH", "description": "Hidden admin path segment of this install"},
+			},
+		}},
 		"components": map[string]any{
 			"schemas": map[string]any{
+				"Client": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"id":                 map[string]any{"type": "string"},
+						"name":               map[string]any{"type": "string"},
+						"username":           map[string]any{"type": "string", "description": "Alias of name (host-panel name)"},
+						"token":              map[string]any{"type": "string"},
+						"subscription_url":   map[string]any{"type": "string", "description": "Subscriber portal link /sub/{token}"},
+						"dns_primary":        map[string]any{"type": "string"},
+						"dns_secondary":      map[string]any{"type": "string"},
+						"ip_password":        map[string]any{"type": "string", "description": "IP registration secret (redacted for read-only keys)"},
+						"client_limit":       map[string]any{"type": "integer", "description": "IP-binding cap (0/1 = single IP)"},
+						"enabled":            map[string]any{"type": "boolean"},
+						"expires_at":         map[string]any{"type": "string", "format": "date-time"},
+						"traffic_used_bytes": map[string]any{"type": "integer", "format": "int64"},
+						"quota_exceeded":     map[string]any{"type": "boolean"},
+					}},
+				"Status": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"status":    map[string]any{"type": "string", "example": "healthy"},
+						"healthy":   map[string]any{"type": "boolean"},
+						"version":   map[string]any{"type": "string"},
+						"clients":   map[string]any{"type": "integer"},
+						"public_ip": map[string]any{"type": "string"},
+						"api_bind":  map[string]any{"type": "string"},
+						"telemetry": map[string]any{"type": "object"},
+					}},
+				"List": map[string]any{
+					"type":        "object",
+					"description": "List shape: new resources {items,total,limit,offset} inside the envelope; v2 clients {items,next_cursor}; v1 clients {clients,total[,limit,offset]}.",
+					"properties": map[string]any{
+						"items":       map[string]any{"type": "array", "items": map[string]any{}},
+						"total":       map[string]any{"type": "integer"},
+						"limit":       map[string]any{"type": "integer"},
+						"offset":      map[string]any{"type": "integer"},
+						"next_cursor": map[string]any{"type": "string"},
+					}},
 				"EnvelopeOk": map[string]any{
 					"type": "object", "required": []string{"ok", "data"},
 					"properties": map[string]any{

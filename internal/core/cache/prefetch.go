@@ -231,7 +231,7 @@ func setTTLs(msg *dns.Msg, ttl uint32) {
 func (c *Cache) reclaimExpired(shard *cacheShard, key string, now time.Time) {
 	shard.mu.Lock()
 	if cur, still := shard.entries[key]; still && now.After(cur.expireAt) {
-		delete(shard.entries, key)
+		shard.deleteLocked(key)
 	}
 	shard.mu.Unlock()
 }

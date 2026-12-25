@@ -15,7 +15,7 @@ func TestBackupMasterRecordsRoundTrip(t *testing.T) {
 	src := testDB(t)
 	now := time.Now().Unix()
 	reseller := database.Reseller{
-		ID: "r1", Username: "rs-one", PasswordHash: "hash", Enabled: true,
+		ID: "r1", Username: "rs-one", PasswordHash: "pbkdf2-sha256$1000$c2FsdA$aGFzaA", Enabled: true,
 		NodeMode: database.NodeModeMaster, AllowedNodeIDs: []string{"n1"},
 		BotToken: "999:reseller-bot-secret", CreatedAt: now, UpdatedAt: now,
 	}

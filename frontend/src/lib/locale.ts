@@ -1,0 +1,81 @@
+// One locale for every number/date the panel prints. Persian means
+// Persian digits and the Jalali calendar (fa-IR), never the browser
+// default: a fa operator on an en-US browser used to read Gregorian
+// dates and Latin digits in the bot web panel while the rest of the
+// panel showed Jalali.
+export const localeOf = (fa: boolean) => (fa ? 'fa-IR' : 'en-US')
+
+export const fmtNum = (fa: boolean, n: number) =>
+  Number(n || 0).toLocaleString(localeOf(fa))
+
+// Unix seconds -> Jalali (fa) / Gregorian (en) date-time, Tehran for
+// fa so the day named matches the bot/mini-app/portal surfaces.
+export const fmtUnixDateTime = (fa: boolean, ts: number) => {
+  if (!ts) return '—'
+  const d = new Date(ts * 1000)
+  if (isNaN(d.getTime())) return '—'
+  return fa
+    ? d.toLocaleString('fa-IR', { timeZone: 'Asia/Tehran' })
+    : d.toLocaleString('en-US')
+}
+
+export const fmtDateTime = (fa: boolean, d: Date) =>
+  fa
+    ? d.toLocaleString('fa-IR', { timeZone: 'Asia/Tehran' })
+    : d.toLocaleString('en-US')
+
+export const fmtDate = (fa: boolean, d: Date) =>
+  fa
+    ? d.toLocaleDateString('fa-IR', { timeZone: 'Asia/Tehran' })
+    : d.toLocaleDateString('en-US')
+
+// Order/ticket/wallet status + kind + pay-method labels. The raw
+// machine value stays the fallback for a value this build predates,
+// but a known value never renders as bare English in the fa UI.
+const LABELS: Record<string, [string, string]> = {
+  // order status
+  pending: ['Pending', 'در انتظار'],
+  awaiting_payment: ['Awaiting payment', 'در انتظار پرداخت'],
+  provisioning: ['Provisioning', 'در حال ساخت'],
+  approved: ['Approved', 'تأییدشده'],
+  rejected: ['Rejected', 'ردشده'],
+  paid: ['Paid', 'پرداخت‌شده'],
+  delivered: ['Delivered', 'تحویل‌شده'],
+  cancelled: ['Cancelled', 'لغوشده'],
+  canceled: ['Cancelled', 'لغوشده'],
+  expired: ['Expired', 'منقضی'],
+  failed: ['Failed', 'ناموفق'],
+  refunded: ['Refunded', 'برگشت‌خورده'],
+  // ticket status
+  open: ['Open', 'باز'],
+  answered: ['Answered', 'پاسخ‌داده‌شده'],
+  closed: ['Closed', 'بسته'],
+  // order kind
+  buy: ['Buy', 'خرید'],
+  purchase: ['Purchase', 'خرید'],
+  renew: ['Renewal', 'تمدید'],
+  renewal: ['Renewal', 'تمدید'],
+  trial: ['Trial', 'تست'],
+  wallet: ['Wallet', 'کیف پول'],
+  wallet_charge: ['Wallet charge', 'شارژ کیف پول'],
+  panel: ['Panel', 'پنل'],
+  dns: ['DNS', 'اشتراک DNS'],
+  // pay method
+  card: ['Card-to-card', 'کارت‌به‌کارت'],
+  card_to_card: ['Card-to-card', 'کارت‌به‌کارت'],
+  gateway: ['Online gateway', 'درگاه آنلاین'],
+  online: ['Online', 'آنلاین'],
+  // generic
+  active: ['Active', 'فعال'],
+  disabled: ['Disabled', 'غیرفعال'],
+  enabled: ['Enabled', 'فعال'],
+  online_status: ['Online', 'آنلاین'],
+  offline: ['Offline', 'آفلاین'],
+}
+
+export const statusLabel = (fa: boolean, value: unknown) => {
+  const key = String(value ?? '').trim()
+  if (!key) return '—'
+  const hit = LABELS[key.toLowerCase()]
+  return hit ? (fa ? hit[1] : hit[0]) : key
+}

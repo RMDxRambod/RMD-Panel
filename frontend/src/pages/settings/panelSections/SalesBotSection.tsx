@@ -7,6 +7,7 @@ import { friendlyApiError, post } from '../../../api/client'
 import type { SalesPlan } from '../../../api/types'
 import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../lib/panel'
 import { LoadError } from '../../../components/ui'
+import { fmtNum, fmtUnixDateTime, statusLabel } from '../../../lib/locale'
 
 // Sales bot (Settings > Sales bot, also the "Orders / Sales bot" nav entry):
 // connection, plans & prices, card-to-card payment, then bot texts folded
@@ -80,8 +81,8 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
     const value = String(cfgForm[key] ?? textDefaults[key] ?? '')
     const sample = value
       .split('{plan}').join(fa ? 'گیمینگ' : 'Gaming')
-      .split('{days}').join('3')
-      .split('{expiry}').join('2027-01-01')
+      .split('{days}').join(fa ? '۳' : '3')
+      .split('{expiry}').join(fa ? '۱۴۰۵/۱۰/۱۱' : '2027-01-01')
       .split('{message}').join(fa ? 'متن نمونه' : 'Sample message')
     return (
       <div key={key}>
@@ -123,7 +124,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
       await qc.invalidateQueries({ queryKey: ['sales-bot'] })
       void message.success(L('Saved', 'ذخیره شد'))
     },
-    onError: (e) => void message.error(errText(e, 'Failed')),
+    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
   })
   const testBot = useMutation({
     mutationFn: () => post<Record<string, unknown>>('/api/settings/bot/test', {}),
@@ -136,13 +137,13 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
           : L('Connection OK', 'اتصال برقرار است'),
       )
     },
-    onError: (e) => void message.error(errText(e, 'Failed')),
+    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
   })
 
   const connectManager = useMutation({
     mutationFn: () => post<{ command: string; bot_username?: string }>('/api/settings/bot/connect-code', {}),
     onSuccess: (res) => setConnectInfo(res),
-    onError: (e) => void message.error(errText(e, 'Failed')),
+    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
   })
 
   const allowed = gamingOnlyPlans(bot.data?.allowed_plans)
@@ -335,7 +336,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                 ? `${months} ${L(months === 1 ? 'month' : 'months', 'ماه')}`
                 : `${p.days} ${L('days', 'روز')}`
             const volumeTitle = p.traffic_gb > 0 ? `${p.traffic_gb} GB` : L('unlimited volume', 'حجم نامحدود')
-            const priceTitle = p.price > 0 ? `${p.price.toLocaleString('en-US')} ${L('Toman', 'تومان')}` : L('no price', 'بدون قیمت')
+            const priceTitle = p.price > 0 ? `${fmtNum(fa, p.price)} ${L('Toman', 'تومان')}` : L('no price', 'بدون قیمت')
             const title = `${profileLabel(p.profile_plan, fa)} • ${durationTitle} • ${volumeTitle} • ${priceTitle}`
             // Exact buyer wording from the bot (sbPlanButton/sbPlanLine).
             const botDays = p.days <= 0 ? L('lifetime', 'مادام‌العمر') : `${p.days} ${L('days', 'روز')}`
@@ -468,8 +469,8 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                     <InputNumber
                       value={p.price || null}
                       min={0}
-                      placeholder="150,000"
-                      formatter={(v) => (v === undefined || v === null ? '' : Number(v).toLocaleString('en-US'))}
+                      placeholder={fa ? '۱۵۰٬۰۰۰' : '150,000'}
+                      formatter={(v) => (v === undefined || v === null ? '' : fmtNum(fa, Number(v)))}
                       parser={(v) => Number(String(v ?? '').replace(/[۰-۹]/g, (c) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c))).replace(/[^0-9]/g, '')) as 0}
                       style={{ width: '100%' }}
                       onChange={(v) => upd({ price: v ?? 0 })}
@@ -586,8 +587,8 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
         <Space orientation="vertical" size={8} style={{ width: '100%' }}>
           {(bot.data?.orders ?? []).length === 0 ? <Typography.Text type="secondary">{L('No orders yet.', 'هنوز سفارشی نیست.')}</Typography.Text> : (bot.data?.orders ?? []).map((o) => (
             <div key={o.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', borderBottom: '1px solid rgba(148,163,184,0.12)', paddingBottom: 8 }}>
-              <span>{o.kind === 'renewal' ? L('Renewal', 'تمدید') : L('New', 'خرید')} · {profileLabel(o.profile, fa)} · {o.days} {L('days', 'روز')} · {o.quota_gb || '∞'} GB</span>
-              <span>{o.price.toLocaleString()} {L('Toman', 'تومان')} · {o.status}{o.has_receipt_file ? ' · 🧾' : ''}</span>
+              <span>{o.kind === 'renewal' ? L('Renewal', 'تمدید') : L('New', 'خرید')} · {profileLabel(o.profile, fa)} · {fmtNum(fa, o.days)} {L('days', 'روز')} · {o.quota_gb || '∞'} GB</span>
+              <span>{fmtNum(fa, o.price)} {L('Toman', 'تومان')} · {statusLabel(fa, o.status)}{o.created_at ? ` · ${fmtUnixDateTime(fa, o.created_at)}` : ''}{o.has_receipt_file ? ' · 🧾' : ''}</span>
             </div>
           ))}
         </Space>

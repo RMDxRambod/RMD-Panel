@@ -348,7 +348,9 @@ func (a *API) handleStatus(w http.ResponseWriter, r *http.Request) {
 	publicIP, apiBind := a.settings.Endpoint()
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":    "healthy",
+		"healthy":   true,
 		"version":   version.Get(),
+		"clients":   a.clients.Count(),
 		"timestamp": time.Now(),
 		"telemetry": stats,
 		"public_ip": publicIP,
@@ -371,12 +373,50 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"clients": redactViewsForRole(r, clients)})
+		// Optional limit/offset pagination (absent = full list,
+		// the historical shape); total always reported.
+		total := len(clients)
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			limit, err := strconv.Atoi(raw)
+			if err != nil || limit < 1 {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "limit must be a positive integer")
+				return
+			}
+			if limit > 500 {
+				limit = 500
+			}
+			offset := 0
+			if rawOff := r.URL.Query().Get("offset"); rawOff != "" {
+				n, err := strconv.Atoi(rawOff)
+				if err != nil || n < 0 {
+					httpx.WriteJSONError(w, http.StatusBadRequest, "offset must be a non-negative integer")
+					return
+				}
+				offset = n
+			}
+			if offset > total {
+				offset = total
+			}
+			end := min(offset+limit, total)
+			clients = clients[offset:end]
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"clients": a.wireClients(r, clients),
+				"total":   total, "limit": limit, "offset": offset,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"clients": a.wireClients(r, clients), "total": total,
+		})
 
 	case http.MethodPost:
 		var req struct {
 			Name           string   `json:"name"`
+			Username       string   `json:"username"` // host-panel alias of name
 			Days           int      `json:"days"`
+			ValidityDays   int      `json:"validity_days"` // host-panel alias of days
+			ClientLimit    int      `json:"client_limit"`  // host-panel IP cap
+			MaxClients     int      `json:"max_clients"`
 			IP             string   `json:"ip"`
 			TrafficLimitGB float64  `json:"traffic_limit_gb"`
 			CustomPolicies []string `json:"custom_policies"`
@@ -392,8 +432,21 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 		// unbounded decode lets one request name a client whose length is whatever the
 		// sender feels like sending, and the daemon holds all of it.
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1MB limit
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		if req.Name == "" {
+			req.Name = req.Username
+		}
+		if req.Days == 0 {
+			req.Days = req.ValidityDays
+		}
+		if req.ClientLimit == 0 {
+			req.ClientLimit = req.MaxClients
+		}
+		if req.Name == "" {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload: name (or username) is required")
 			return
 		}
 		// One write, so nothing can half-succeed. This used to create the account and
@@ -413,6 +466,7 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 			Note:           req.Note,
 			CustomPolicies: req.CustomPolicies,
 			ProfilePlan:    req.ProfilePlan,
+			MaxClients:     req.ClientLimit,
 		})
 		if err != nil {
 			httpx.WriteClientError(w, err)
@@ -423,7 +477,7 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(client)))
+		_ = json.NewEncoder(w).Encode(a.wireClient(r, a.clients.ViewClient(client)))
 
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
@@ -869,7 +923,6 @@ func (a *API) handleDocs(w http.ResponseWriter, r *http.Request) {
       <li>POST&nbsp;&nbsp;/api/v1/cache/flush &mdash; empty the DNS cache</li>
       <li>GET&nbsp;&nbsp;&nbsp;/api/v1/api-key &mdash; read the master key and its bind address</li>
       <li>POST&nbsp;&nbsp;/api/v1/api-key &mdash; rotate it; every integration must be reconfigured</li>
-      <li>POST&nbsp;&nbsp;/api/server/restart &mdash; reset runtime state (flushes the cache; not a process restart)</li>
       <li>GET&nbsp;&nbsp;&nbsp;/api/v1/sales-bot/status &mdash; sales-bot availability, allowed_plans and enabled plans</li>
       <li>GET&nbsp;&nbsp;&nbsp;/api/v1/sales-bot/plans &mdash; plan catalogue with updated_at; PUT replaces it (bot-side price edits)</li>
       <li>POST&nbsp;&nbsp;/api/v1/sales-bot/clients &mdash; create a subscriber from {plan_id,name,ip,note}</li>
@@ -928,127 +981,13 @@ func (a *API) handleDocs(w http.ResponseWriter, r *http.Request) {
     if (viewerLoaded) document.getElementById('offline-notice').style.display = 'none';
     if (viewerLoaded) SwaggerUIBundle({
       dom_id: '#swagger-ui',
-      spec: {
-        openapi: "3.0.0",
-        info: {
-          title: "RMD PANEL Core REST API",
-          version: "%s",
-          description: "REST API for the RMD PANEL Gaming DNS Controller: AES-256-GCM encrypted subscribers, gaming presets and real-time DNS telemetry.\n\n**Authentication.** Press Authorize and paste the master API key from Settings. It travels as the X-API-Key header, or as Authorization: Bearer <key> — both are accepted, and a live dashboard session token works in either.\n\n**If Try it out answers 403 rather than 401**, the key is not the problem: the REST API is bound to localhost and this browser is not on the server. Turn on Public API in Settings, or call the API from the machine itself."
-        },
-        servers: [{ url: "%s", description: "This RMD PANEL instance. Since v2.1 the API lives below the install's hidden 16-hex admin path, so the base is that path and not the host root — Try it out resolves against this value." }],
-        security: [{ ApiKeyAuth: [] }, { BearerAuth: [] }],
-        components: {
-          securitySchemes: {
-            ApiKeyAuth: { type: "apiKey", in: "header", name: "X-API-Key" },
-            BearerAuth: { type: "http", scheme: "bearer", description: "The same master key, or a dashboard session token." }
-          }
-        },
-        paths: {
-          "/api/v1/version": {
-            get: { summary: "Build version and sync hash", description: "No API key required.", security: [], responses: { 200: { description: "OK" }, 405: { description: "GET and HEAD only" } } }
-          },
-          "/api/v1/docs": {
-            get: { summary: "This documentation page", description: "No API key required.", security: [], responses: { 200: { description: "HTML" }, 405: { description: "GET and HEAD only" } } }
-          },
-          "/api/v1/status": {
-            get: { summary: "Live service status and DNS telemetry", responses: { 200: { description: "OK" }, 401: { description: "Missing or invalid API key" }, 405: { description: "GET and HEAD only" } } }
-          },
-          "/api/v1/stats": {
-            get: { summary: "Full live dashboard telemetry snapshot", responses: { 200: { description: "OK" }, 401: { description: "Missing or invalid API key" }, 405: { description: "GET and HEAD only" } } }
-          },
-          "/api/v1/stream/ws": {
-            get: { summary: "Authenticated WebSocket query stream", description: "Send Authorization: Bearer <key> in the WebSocket handshake. First message is {type: history, data: [...]}; later messages are {type: query, data: {...}}. Browser WebSocket clients cannot set this header directly.", responses: { 101: { description: "Switching Protocols" }, 400: { description: "Missing upgrade headers" }, 401: { description: "Missing or invalid API key" }, 503: { description: "Subscriber cap reached" } } }
-          },
-          "/api/v1/clients": {
-            get: { summary: "List subscriber accounts", description: "The array is wrapped: this route answers {\"clients\": [...]} while GET /api/v1/clients/{id} answers the bare account object, so the two cannot share one unwrapping step. Every entry carries the live traffic_used_bytes, quota_exceeded and next_traffic_reset, computed per request rather than read from the last flush, so pricing a whole list needs no follow-up calls.", responses: { 200: { description: "OK" }, 401: { description: "Missing or invalid API key" } } },
-            post: {
-              summary: "Create subscriber account",
-              requestBody: { required: true, content: { "application/json": { schema: {
-                type: "object", required: ["name"],
-                properties: {
-                  name: { type: "string", example: "gamer-01" },
-                  days: { type: "integer", description: "Subscription length in days. Omitting it, or sending 0, creates an account that NEVER expires — there is no server-side default length, so a billing integration must always send this.", example: 30 },
-                  ip: { type: "string", description: "Optional fixed IP for this subscriber. Leave it empty to let them bind their own address by opening /sub/{token}.", example: "" },
-                  traffic_limit_gb: { type: "number", description: "0 or omitted means unmetered.", example: 100 },
-                  traffic_reset_cycle: { type: "string", enum: ["", "daily", "weekly", "monthly"], description: "Period after which the quota returns on its own. Omitted means it never does, which is the pre-1.5.0 behaviour. The cycle is anchored at the moment of this request, so the first reset is a whole period away.", example: "monthly" },
-                  custom_policies: { type: "array", items: { type: "string" }, description: "Preset keys from GET /api/v1/policies (the catalog array), e.g. enable_riot. A non-empty list narrows this account to those presets; an empty list gives it every preset that is globally enabled. Unknown keys are accepted and match nothing.", example: ["enable_riot", "enable_steam"] },
-                  note: { type: "string", example: "" }
-                }
-              } } } },
-              responses: { 201: { description: "Created" }, 400: { description: "Invalid request payload, or a traffic_reset_cycle this build does not implement" }, 401: { description: "Missing or invalid API key" } }
-            }
-          },
-          "/api/v1/clients/{id}": {
-            parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" }, description: "Subscriber id" }],
-            get: { summary: "Get subscriber by id", responses: { 200: { description: "OK" }, 404: { description: "Client not found" } } },
-            put: {
-              summary: "Update subscriber",
-              description: "Every field is optional; only what is sent is changed. Unknown fields are ignored silently, so a misspelled key answers 200 and changes nothing — the field names below are the whole list.",
-              requestBody: { required: true, content: { "application/json": { schema: {
-                type: "object",
-                properties: {
-                  name: { type: "string", description: "An empty string is ignored: an account cannot be left nameless." },
-                  enabled: { type: "boolean", description: "false suspends the account and keeps its plan and remaining volume. This is the revocation switch — but it only works while access.allow_all is false, since an open resolver serves the address anonymously instead." },
-                  uuid: { type: "string", description: "Sets the account's UUID. An empty string is ignored; use POST /clients/{id}/regenerate-uuid for a fresh random one." },
-                  allowed_ip: { type: "string", description: "Rebinds the account to one address. An empty string UNBINDS it: the plan and the remaining volume survive, but the account resolves for nobody until the subscriber opens /sub/{token} again. Note the name: this is allowed_ip here, while POST /clients calls the same thing ip." },
-                  traffic_limit_gb: { type: "number", description: "0 means unlimited, not zero allowance." },
-                  traffic_reset_cycle: { type: "string", enum: ["", "daily", "weekly", "monthly"], description: "Sending a different cycle re-anchors the period at now and restarts the counter; sending the one already stored changes nothing, so an unrelated edit cannot postpone a subscriber's reset. An empty value stops the quota resetting without touching the usage already recorded." },
-                  days_to_add: { type: "integer", description: "The renewal field. Extends from the current expires_at, or from now if that date has already passed, so renewing a lapsed customer sells them a full period rather than a retroactive one. Negative values shorten the plan; 0 is ignored. It does not return spent volume — a plan with no traffic_reset_cycle also needs POST /clients/{id}/reset-traffic.", example: 30 },
-                  expires_at: { type: "string", format: "date-time", description: "Sets the expiry absolutely, ignoring what was stored. Use days_to_add to renew and this only to correct a date. If both are sent this one lands first and days_to_add counts from it." },
-                  custom_policies: { type: "array", items: { type: "string" }, description: "Replaces the account's selection wholesale; send [] to give it every globally enabled preset again." },
-                  note: { type: "string" }
-                }
-              } } } },
-              responses: { 200: { description: "Updated; the body is the full account, same shape as GET" }, 400: { description: "Invalid JSON payload, an unusable allowed_ip, or a traffic_reset_cycle this build does not implement" }, 404: { description: "Client not found" } }
-            },
-            delete: { summary: "Delete subscriber", responses: { 200: { description: "Deleted" }, 404: { description: "Client not found" } } }
-          },
-          "/api/v1/clients/{id}/regenerate-uuid": {
-            parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-            post: { summary: "Regenerate client UUID", description: "The old UUID stops resolving at once; the subscriber needs the new link.", responses: { 200: { description: "New UUID" }, 404: { description: "Client not found" }, 405: { description: "POST only" } } }
-          },
-          "/api/v1/clients/{id}/reset-traffic": {
-            parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-            post: { summary: "Reset consumed traffic to 0 bytes", responses: { 200: { description: "Reset" }, 404: { description: "Client not found" }, 405: { description: "POST only" } } }
-          },
-          "/api/v1/policies": {
-            get: { summary: "List game and policy rules", description: "Two arrays. catalog is every preset this build knows, each with its key, label and whether it blocks rather than routes — that is the list to populate a UI from. policies holds only the presets whose state was changed from the default, so a fresh install answers with an empty array there and that is not an error.", responses: { 200: { description: "OK" } } },
-            post: {
-              summary: "Enable or disable a game / policy rule",
-              description: "The key must be one of the keys in the catalog array of GET /api/v1/policies — they all look like enable_riot. Unknown keys are stored and answered 200 but match no domain, so a typo here is silent. A toggle reaches the resolver at once, but answers already in the cache keep their old routing until their TTL runs out; follow it with POST /api/v1/cache/flush to make the change visible immediately. Disabling a preset here also overrides every per-account custom_policies selection: an account cannot be given a preset that is globally off.",
-              requestBody: { required: true, content: { "application/json": { schema: {
-                type: "object", required: ["key"],
-                properties: { key: { type: "string", example: "enable_riot" }, enabled: { type: "boolean", example: true } }
-              } } } },
-              responses: { 200: { description: "Saved; the body echoes the stored record" }, 400: { description: "Invalid request payload, or an empty key" } }
-            }
-          },
-          "/api/v1/cache/flush": {
-            post: { summary: "Flush the in-memory DNS cache", description: "POST only: a GET would let a link preview or an address-bar prefetch empty the cache.", responses: { 200: { description: "Flushed" }, 405: { description: "POST only" } } }
-          },
-          "/api/v1/api-key": {
-            get: { summary: "Read the master API key and its bind address", description: "api_bind is the operational half of this answer: 127.0.0.1 means the REST API replies only to the server itself and every remote call gets a 403 however valid its key is, while 0.0.0.0 means Public API is on and the key is the only thing in front of an admin surface. The nested data object duplicates both fields for an older dashboard build; read the top-level names in new code.", responses: { 200: { description: "OK" } } },
-            post: { summary: "Regenerate the master API key", description: "The previous key stops working the moment this returns, there is no grace period, and it is the only copy — every bot, billing hook and monitoring probe holding it starts getting 401 immediately, including whatever made this call. If the write to disk fails the answer is a 500 and the OLD key stays in force, so a failed rotation never locks the daemon out.", responses: { 200: { description: "New key" }, 500: { description: "Could not save the new API key; the previous key still works" } } }
-          },
-          "/api/v1/sales-bot/status": {
-            get: { summary: "Sales-bot availability and enabled plans", responses: { 200: { description: "OK" } } }
-          },
-          "/api/v1/sales-bot/plans": {
-            get: { summary: "Sales plan catalogue", responses: { 200: { description: "OK" } } },
-            put: { summary: "Replace the sales plan catalogue (price sync from the bot)", responses: { 200: { description: "Saved" }, 400: { description: "Invalid plan" }, 403: { description: "Profile not allowed" } } }
-          },
-          "/api/v1/sales-bot/clients": {
-            post: { summary: "Create a subscriber from a sales plan", responses: { 201: { description: "Created" }, 404: { description: "Plan not found or disabled" } } }
-          },
-          "/api/server/restart": {
-            post: { summary: "Restart the resolver's runtime state", description: "POST only. Flushes the in-memory DNS cache so the next query for every name is resolved fresh from upstream. This does not tear down and rebuild the UDP/TCP/DoT/DoH listeners — a full process restart is systemd's job (systemctl restart whiteprivatedns) and is deliberately outside the API's reach, because an endpoint that can kill the process that serves it can lock an operator out of the panel. Use this after changing upstreams or policies, when stale answers are the problem.", responses: { 200: { description: "Runtime state reset" }, 405: { description: "POST only" } } }
-          }
-        }
-      }
+      // The live generated spec (same handlers, both versions):
+      // the old embedded copy drifted and documented dead routes.
+      url: "openapi.json"
     });
   </script>
 </body>
-</html>`, adminServerURL(a.settings.GetAdminPath()), adminServerURL(a.settings.GetAdminPath()), version.Get().Version, adminServerURL(a.settings.GetAdminPath()))
+</html>`, adminServerURL(a.settings.GetAdminPath()), adminServerURL(a.settings.GetAdminPath()))
 	_, _ = w.Write([]byte(html))
 }
 
@@ -1155,6 +1094,78 @@ func redactViewsForRole(r *http.Request, views []service.ClientView) []service.C
 	out := make([]service.ClientView, len(views))
 	for i, v := range views {
 		out[i] = v.RedactedForViewer()
+	}
+	return out
+}
+
+// clientWire is the v1 client shape plus the delivery fields both
+// panels return on create/read: subscription_url, dns_primary,
+// dns_secondary, ip_password (the host panel's contract, now
+// identical here so one integration works against either panel).
+type clientWire struct {
+	service.ClientView
+	SubscriptionURL string `json:"subscription_url"`
+	DNSPrimary      string `json:"dns_primary"`
+	DNSSecondary    string `json:"dns_secondary"`
+	IPPassword      string `json:"ip_password"`
+	Username        string `json:"username"`
+	ClientLimit     int    `json:"client_limit"`
+}
+
+func (a *API) deliveryFields(r *http.Request, c *database.Client) (subURL, primary, secondary, ipPassword string) {
+	if c == nil {
+		return "", "", "", ""
+	}
+	if base := a.subscriptionBaseURL(r); base != "" && c.Token != "" {
+		subURL = base + "/sub/" + c.Token
+	}
+	if a.db != nil && c.NodeID != "" {
+		if node, err := a.db.GetLogicalNode(c.NodeID); err == nil && node != nil {
+			if gw, err := a.db.GetGateway(node.GatewayID); err == nil && gw != nil {
+				primary = gw.ServerIP
+				if primary == "" {
+					primary = gw.Domain
+				}
+			}
+		}
+	}
+	if primary == "" && a.settings != nil {
+		primary, _ = a.settings.Endpoint()
+	}
+	secondary = primary
+	if a.db != nil {
+		if gateways, err := a.db.ListGateways(); err == nil {
+			for _, gw := range gateways {
+				if gw.Enabled && gw.ApprovalStatus == database.GatewayApproved &&
+					gw.ServerIP != "" && gw.ServerIP != primary {
+					secondary = gw.ServerIP
+					break
+				}
+			}
+		}
+	}
+	ipPassword = c.RegisterSecret
+	if requestRole(r) == "viewer" || scopedReadOnly(r, publicapi.ScopeClientsWrite) {
+		subURL, ipPassword = "", ""
+	}
+	return subURL, primary, secondary, ipPassword
+}
+
+func (a *API) wireClient(r *http.Request, view service.ClientView) clientWire {
+	view = redactViewForRole(r, view)
+	subURL, primary, secondary, ipPassword := a.deliveryFields(r, &view.Client)
+	return clientWire{
+		ClientView: view, SubscriptionURL: subURL,
+		DNSPrimary: primary, DNSSecondary: secondary,
+		IPPassword: ipPassword, Username: view.Name,
+		ClientLimit: view.MaxClients,
+	}
+}
+
+func (a *API) wireClients(r *http.Request, views []service.ClientView) []clientWire {
+	out := make([]clientWire, 0, len(views))
+	for _, v := range views {
+		out = append(out, a.wireClient(r, v))
 	}
 	return out
 }

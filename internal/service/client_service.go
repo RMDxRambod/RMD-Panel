@@ -117,7 +117,7 @@ type ClientService struct {
 	// interleaving left the resolver index and the DB pointing at different
 	// bindings until the next full reload.
 	bindMu sync.Mutex
-	bindWG map[string]*sync.Mutex
+	bindWG map[string]*bindLockEntry
 	mu     sync.RWMutex
 	modeMu sync.Mutex // serializes durable access-mode changes without holding the query lock across disk I/O
 
@@ -247,6 +247,10 @@ func GenerateRegisterSecret() string {
 // serving its own snapshot clients exactly as before.
 type internalEligibility struct {
 	panelMode bool
+	// broken: tenancy state could not be read, so no reseller
+	// account may be served (a missing wallet must not read as
+	// "legacy, exempt").
+	broken    bool
 	resellers map[string]*database.Reseller
 	wallets   map[string]*database.ResellerWallet
 	now       int64
@@ -258,7 +262,14 @@ func (s *ClientService) loadEligibility(now time.Time) internalEligibility {
 		return e
 	}
 	if _, err := s.db.GetGateway(database.DefaultInternalGatewayID); err != nil {
-		return e // node-local tenant DB: no panel tenancy here
+		if errors.Is(err, database.ErrGatewayNotFound) {
+			return e // node-local tenant DB: no panel tenancy here
+		}
+		// A corrupt/unreadable internal gateway must fail CLOSED:
+		// treating it as "node-local" served every account in the
+		// DB (external-node and suspended-reseller users included).
+		log.Printf("[Clients] default internal gateway unreadable (%v); serving master internal accounts only", err)
+		e.broken = true
 	}
 	e.panelMode = true
 	e.resellers = map[string]*database.Reseller{}
@@ -266,12 +277,18 @@ func (s *ClientService) loadEligibility(now time.Time) internalEligibility {
 		for i := range list {
 			e.resellers[list[i].ID] = &list[i]
 		}
+	} else {
+		log.Printf("[Clients] reseller list unreadable (%v); reseller accounts are not served by the internal engine", err)
+		e.broken = true
 	}
 	e.wallets = map[string]*database.ResellerWallet{}
 	if list, err := s.db.ListResellerWallets(); err == nil {
 		for i := range list {
 			e.wallets[list[i].ResellerID] = &list[i]
 		}
+	} else {
+		log.Printf("[Clients] wallet list unreadable (%v); reseller accounts are not served by the internal engine", err)
+		e.broken = true
 	}
 	return e
 }
@@ -285,6 +302,9 @@ func (e internalEligibility) eligible(c *database.Client) bool {
 	}
 	if c.OwnerResellerID == "" {
 		return true
+	}
+	if e.broken {
+		return false
 	}
 	r := e.resellers[c.OwnerResellerID]
 	if r == nil || !database.ResellerServiceActive(r, e.wallets[c.OwnerResellerID], e.now) {
@@ -310,13 +330,13 @@ func (s *ClientService) reloadCache() {
 	now := time.Now()
 	elig := s.loadEligibility(now)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.idMap = make(map[string]*database.Client, len(clients))
-	s.ipMap = make(map[string]*database.Client, len(clients))
-	s.tokenMap = make(map[string]*database.Client, len(clients))
-	s.uuidMap = make(map[string]*database.Client, len(clients))
+	// Build the new index outside the write lock and swap it in:
+	// indexing under the lock stalled every DNS query for the
+	// whole rebuild.
+	idMap := make(map[string]*database.Client, len(clients))
+	ipMap := make(map[string]*database.Client, len(clients))
+	tokenMap := make(map[string]*database.Client, len(clients))
+	uuidMap := make(map[string]*database.Client, len(clients))
 
 	// Ambiguous IPs (same address on two eligible accounts) serve
 	// NOBODY: last-writer-wins silently billed/served the wrong
@@ -344,8 +364,11 @@ func (s *ClientService) reloadCache() {
 		log.Printf("[ClientService] IP %s is registered to multiple eligible accounts; refusing it until the duplicate is removed", ip)
 	}
 	for i := range clients {
-		s.indexLockedElig(&clients[i], now, elig, ambiguous)
+		indexInto(idMap, ipMap, tokenMap, uuidMap, &clients[i], now, elig, ambiguous)
 	}
+	s.mu.Lock()
+	s.idMap, s.ipMap, s.tokenMap, s.uuidMap = idMap, ipMap, tokenMap, uuidMap
+	s.mu.Unlock()
 }
 
 // indexLocked files one account into every lookup table. Callers hold s.mu.
@@ -359,15 +382,19 @@ func (s *ClientService) indexLocked(c *database.Client, now time.Time) {
 }
 
 func (s *ClientService) indexLockedElig(c *database.Client, now time.Time, elig internalEligibility, ambiguous map[string]bool) {
+	indexInto(s.idMap, s.ipMap, s.tokenMap, s.uuidMap, c, now, elig, ambiguous)
+}
+
+func indexInto(idMap, ipMap, tokenMap, uuidMap map[string]*database.Client, c *database.Client, now time.Time, elig internalEligibility, ambiguous map[string]bool) {
 	if c == nil || c.ID == "" {
 		return
 	}
-	s.idMap[c.ID] = c
+	idMap[c.ID] = c
 	if c.Token != "" {
-		s.tokenMap[c.Token] = c
+		tokenMap[c.Token] = c
 	}
 	if c.UUID != "" {
-		s.uuidMap[c.UUID] = c
+		uuidMap[c.UUID] = c
 	}
 	if !c.Enabled {
 		return
@@ -380,7 +407,7 @@ func (s *ClientService) indexLockedElig(c *database.Client, now time.Time, elig 
 	}
 	for _, ip := range c.AllowedIPs {
 		if ip != "" && !ambiguous[ip] {
-			s.ipMap[ip] = c
+			ipMap[ip] = c
 		}
 	}
 }
@@ -429,10 +456,14 @@ func (s *ClientService) refreshClientIndex(c *database.Client) {
 	stored.AllowedIPs = slices.Clone(c.AllowedIPs)
 	stored.CustomPolicies = slices.Clone(c.CustomPolicies)
 
+	// Eligibility reads the store; doing it under the write lock
+	// (indexLocked did) stalled every query behind disk I/O.
+	now := time.Now()
+	elig := s.loadEligibility(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.deindexLocked(s.idMap[stored.ID])
-	s.indexLocked(&stored, time.Now())
+	s.indexLockedElig(&stored, now, elig, nil)
 }
 
 // IsIPAllowed resolves a source address to its subscriber account.
@@ -527,6 +558,9 @@ type CreateClientRequest struct {
 	// unassigned state, which the internal engine serves; the
 	// dashboard always sends an explicit node.
 	NodeID string
+	// MaxClients is the IP-binding cap (host panel client_limit).
+	// 0 keeps the default single-IP behaviour.
+	MaxClients int
 	// ProfilePlan is the sold profile: gaming only. Empty defaults to
 	// gaming; legacy social/combined values are rejected for fresh
 	// creation (stored records migrate to gaming instead).
@@ -673,6 +707,9 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	if req.TrafficLimitGB < 0 {
 		return nil, fmt.Errorf("traffic limit cannot be negative (0 means unlimited)")
 	}
+	if req.MaxClients < 0 || req.MaxClients > 100 {
+		return nil, fmt.Errorf("client_limit must be between 0 and 100")
+	}
 	cycle, ok := NormalizeTrafficCycle(req.TrafficResetCycle)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q (use daily, weekly, monthly, or an empty value for none)",
@@ -772,6 +809,7 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 		NodeID:         req.NodeID,
 
 		RegisterSecret: registerSecret,
+		MaxClients:     req.MaxClients,
 
 		TrafficResetCycle:  cycle,
 		TrafficResetAnchor: anchor,
@@ -1062,9 +1100,12 @@ func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Clien
 	// of two concurrent binds used to leave the index and the DB disagreeing
 	// until the next full reload. Only binds for the SAME subscription wait;
 	// different tokens never contend.
-	lock := s.tokenBindLock(token)
+	lock, release := s.tokenBindLock(token)
 	lock.Lock()
-	defer lock.Unlock()
+	defer func() {
+		lock.Unlock()
+		release()
+	}()
 
 	client, alreadyPresent, err := s.db.RegisterIPForClient(cached.ID, newIP)
 	// An expired account is disabled on disk by that call, so the index has to be
@@ -1185,7 +1226,14 @@ func (s *ClientService) StartExpirationWatcher(interval time.Duration) chan stru
 		for {
 			select {
 			case <-ticker.C:
-				s.sweepClients(time.Now())
+				func() {
+					defer func() {
+						if rec := recover(); rec != nil {
+							log.Printf("[ClientService] expiration sweep panic recovered: %v", rec)
+						}
+					}()
+					s.sweepClients(time.Now())
+				}()
 			case <-stopChan:
 				return
 			}
@@ -1212,7 +1260,11 @@ func (s *ClientService) sweepClients(now time.Time) {
 	changed := s.deactivateExpired(clients, now)
 	changed += s.applyTrafficCycles(clients, now)
 	if changed > 0 {
-		s.reloadCache()
+		// Targeted refresh of the changed rows is done inside the
+		// two passes; a full reload here re-decrypted every record
+		// and rebuilt the index under the query lock each tick
+		// that changed anything.
+		_ = changed
 	}
 }
 
@@ -1225,7 +1277,10 @@ func (s *ClientService) sweepClients(now time.Time) {
 // other field's stale value — including the expiry that made the account look
 // expired in the first place.
 func (s *ClientService) deactivateExpired(clients []database.Client, now time.Time) int {
-	changed := 0
+	// Collect candidates, re-read only those (renewal race), then
+	// write the whole batch in one transaction instead of a
+	// SaveClient fsync per expired account.
+	var batch []database.Client
 	for i := range clients {
 		if c := &clients[i]; !c.Enabled || c.ExpiresAt.IsZero() || !now.After(c.ExpiresAt) {
 			continue
@@ -1239,14 +1294,20 @@ func (s *ClientService) deactivateExpired(clients []database.Client, now time.Ti
 			continue // renewed or already disabled since the list was taken
 		}
 		stored.Enabled = false
-		if err := s.db.SaveClient(*stored); err != nil {
-			log.Printf("[ClientService] Could not deactivate the expired account %s: %v", id, err)
-			continue
-		}
-		changed++
-		log.Printf("[ClientService] Deactivated expired account: %s (%s)", stored.Name, id)
+		batch = append(batch, *stored)
 	}
-	return changed
+	if len(batch) == 0 {
+		return 0
+	}
+	if err := s.db.ReplaceClients(batch, nil); err != nil {
+		log.Printf("[ClientService] Could not deactivate %d expired accounts: %v", len(batch), err)
+		return 0
+	}
+	for i := range batch {
+		s.refreshClientIndex(&batch[i])
+		log.Printf("[ClientService] Deactivated expired account: %s (%s)", batch[i].Name, batch[i].ID)
+	}
+	return len(batch)
 }
 
 func (s *ClientService) ResetClientTraffic(id string) error {
@@ -1275,19 +1336,34 @@ func (s *ClientService) ResetClientTraffic(id string) error {
 	return s.bumpNodeForReset(client.NodeID)
 }
 
-// tokenBindLock returns the per-token mutex that serializes IP registrations
-// for one subscription, creating it on first use. The map itself grows by one
-// entry per subscription — bounded by the subscriber count, not by traffic.
-func (s *ClientService) tokenBindLock(token string) *sync.Mutex {
+type bindLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// tokenBindLock returns the per-token mutex that serializes IP
+// registrations for one subscription, plus a release func. Entries
+// are reference-counted and removed when idle: the map used to keep
+// one entry per token forever, including deleted/rotated accounts.
+func (s *ClientService) tokenBindLock(token string) (*sync.Mutex, func()) {
 	s.bindMu.Lock()
-	defer s.bindMu.Unlock()
 	if s.bindWG == nil {
-		s.bindWG = make(map[string]*sync.Mutex)
+		s.bindWG = make(map[string]*bindLockEntry)
 	}
-	m, ok := s.bindWG[token]
+	entry, ok := s.bindWG[token]
 	if !ok {
-		m = &sync.Mutex{}
-		s.bindWG[token] = m
+		entry = &bindLockEntry{}
+		s.bindWG[token] = entry
 	}
-	return m
+	entry.refs++
+	s.bindMu.Unlock()
+	release := func() {
+		s.bindMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 && s.bindWG[token] == entry {
+			delete(s.bindWG, token)
+		}
+		s.bindMu.Unlock()
+	}
+	return &entry.mu, release
 }

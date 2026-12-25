@@ -308,6 +308,10 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 
 	seenTenants := map[string]bool{}
 	seenGlobalIPs := map[string]string{} // ip -> tenant/client, across tenants
+	// Tokens are portal credentials routed across tenants: the same
+	// token in two tenants would shadow one account, so the later
+	// copy is quarantined exactly like an in-tenant duplicate.
+	seenGlobalTokens := map[string]string{}
 	totalClients := 0
 	for i := range tenants {
 		t := &tenants[i]
@@ -427,6 +431,11 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			// resolver/portal indexes; reject the snapshot whole
 			// instead of serving the wrong subscriber.
 			if tok := strings.TrimSpace(c.Token); tok != "" {
+				if other, dup := seenGlobalTokens[tok]; dup && !strings.HasPrefix(other, id+"/") {
+					out.warnings = append(out.warnings, fmt.Sprintf("tenant %s client %s shares one token with %s; quarantined", id, c.ID, other))
+					c.ID = ""
+					continue
+				}
 				if other, dup := seenTokens[tok]; dup {
 					// One bad client must not freeze the gateway:
 					// quarantine the later copy, apply the rest.
@@ -435,6 +444,7 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 					continue
 				}
 				seenTokens[tok] = c.ID
+				seenGlobalTokens[tok] = id + "/" + c.ID
 			}
 			if c.IsEnabled() {
 				kept := ips[:0]

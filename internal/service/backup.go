@@ -5,9 +5,14 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -33,12 +38,21 @@ const BackupFormat = "rmd-panel-backup-v1"
 // record is deliberately absent.
 var backupSettingKeys = []string{
 	"server", "dns", "sniproxy", "tls", "subscription", "auth", "access",
-	"allow_all", "panel_brand", "panel_admins", "sales_bot", "backup_bot",
+	"allow_all", "migration", "panel_brand", "panel_admins", "sales_bot", "backup_bot",
 	"update_settings", "subscription_logo", "sales_bot_state", "payg_settings",
 	"sub_themes", "public_api",
 }
 
+// backupSchemaVersion is the completeness marker: schema >= 2
+// archives always carry every master section (even empty) and the
+// full settings allowlist, so an absent section/setting means
+// "cleared". Legacy archives (no marker, omitempty sections) mean
+// the opposite: absent = "did not exist yet" and restore must not
+// delete the target's current records for it.
+const backupSchemaVersion = 2
+
 type backupPayload struct {
+	Schema   int                        `json:"schema,omitempty"`
 	Version  string                     `json:"version"`
 	Clients  []database.Client          `json:"clients"`
 	Policies []database.Policy          `json:"policies"`
@@ -77,8 +91,15 @@ func ValidateBackupPassphrase(passphrase string) error {
 	return nil
 }
 
+// backupMu serialises build/restore: Argon2id uses 64 MiB per
+// operation and the payload is held whole in memory, so concurrent
+// backups/restores were a memory-exhaustion lever.
+var backupMu sync.Mutex
+
 // BuildBackupArchive creates the encrypted archive bytes.
 func BuildBackupArchive(db *database.DB, passphrase string) ([]byte, error) {
+	backupMu.Lock()
+	defer backupMu.Unlock()
 	if err := ValidateBackupPassphrase(passphrase); err != nil {
 		return nil, err
 	}
@@ -120,6 +141,7 @@ func BuildBackupArchive(db *database.DB, passphrase string) ([]byte, error) {
 		joinCodes = []database.GatewayJoinCode{}
 	}
 	plain, err := json.Marshal(backupPayload{
+		Schema:  backupSchemaVersion,
 		Version: version.Get().Version, Clients: clients, Policies: policies, Settings: settings,
 		Resellers: resellers, ResellerWallets: wallets, ResellerWalletTx: walletTx,
 		ResellerUserBilling: userBilling, Gateways: gateways,
@@ -152,7 +174,7 @@ func BuildBackupArchive(db *database.DB, passphrase string) ([]byte, error) {
 			gcm.Seal(nil, nonce, plain, []byte(BackupFormat))),
 		CreatedAt: time.Now().Unix(), Version: version.Get().Version,
 	}
-	return json.MarshalIndent(env, "", "  ")
+	return json.Marshal(env)
 }
 
 // RestoreResult summarises a restore for the operator.
@@ -168,6 +190,11 @@ type RestoreResult struct {
 // validated before the first write, so a wrong passphrase or corrupt
 // file leaves the panel untouched.
 func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (RestoreResult, error) {
+	backupMu.Lock()
+	defer backupMu.Unlock()
+	if len(archive) > 64<<20 {
+		return RestoreResult{}, fmt.Errorf("backup archive too large")
+	}
 	if err := ValidateBackupPassphrase(passphrase); err != nil {
 		return RestoreResult{}, err
 	}
@@ -205,27 +232,60 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 	if err := json.Unmarshal(plain, &payload); err != nil {
 		return RestoreResult{}, fmt.Errorf("corrupt backup payload")
 	}
+	if payload.Schema > backupSchemaVersion {
+		return RestoreResult{}, fmt.Errorf(
+			"backup schema %d is newer than this panel supports (%d); upgrade the panel first",
+			payload.Schema, backupSchemaVersion)
+	}
+	if payload.Settings == nil {
+		payload.Settings = map[string]json.RawMessage{}
+	}
 	allowed := map[string]bool{}
 	for _, key := range backupSettingKeys {
 		allowed[key] = true
 	}
 	for key, raw := range payload.Settings {
 		scopedState := strings.HasPrefix(key, "sales_bot_state:") && len(key) > len("sales_bot_state:")
-		if (!allowed[key] && !scopedState) || !json.Valid(raw) {
+		if !allowed[key] && !scopedState {
 			return RestoreResult{}, fmt.Errorf("backup contains an unsupported setting %q", key)
+		}
+		if err := database.ValidateBackupSetting(key, raw); err != nil {
+			return RestoreResult{}, fmt.Errorf("backup setting %q is invalid: %w", key, err)
 		}
 	}
 	seenClients := map[string]bool{}
 	seenTokens := map[string]bool{}
+	seenUUIDs := map[string]bool{}
 	for _, c := range payload.Clients {
-		if c.ID == "" || c.Token == "" {
+		if c.ID == "" || c.Token == "" || strings.TrimSpace(c.Name) == "" {
 			return RestoreResult{}, fmt.Errorf("backup contains an incomplete subscriber record")
 		}
-		if seenClients[c.ID] || seenTokens[c.Token] {
+		if seenClients[c.ID] || seenTokens[c.Token] || (c.UUID != "" && seenUUIDs[c.UUID]) {
 			return RestoreResult{}, fmt.Errorf("backup contains a duplicate subscriber record")
 		}
 		seenClients[c.ID] = true
 		seenTokens[c.Token] = true
+		if c.UUID != "" {
+			seenUUIDs[c.UUID] = true
+		}
+		if c.TrafficLimitGB < 0 || math.IsNaN(c.TrafficLimitGB) || math.IsInf(c.TrafficLimitGB, 0) || c.MaxClients < 0 {
+			return RestoreResult{}, fmt.Errorf("backup subscriber %q has negative quota fields", c.ID)
+		}
+		switch c.ProfilePlan {
+		case "", matcher.PlanGaming, "social", "combined":
+		default:
+			return RestoreResult{}, fmt.Errorf("backup subscriber %q has invalid profile_plan %q", c.ID, c.ProfilePlan)
+		}
+		switch c.TrafficResetCycle {
+		case "", "daily", "weekly", "monthly":
+		default:
+			return RestoreResult{}, fmt.Errorf("backup subscriber %q has invalid traffic_reset_cycle %q", c.ID, c.TrafficResetCycle)
+		}
+		for _, ip := range c.AllowedIPs {
+			if net.ParseIP(strings.TrimSpace(ip)) == nil {
+				return RestoreResult{}, fmt.Errorf("backup subscriber %q has invalid allowed IP %q", c.ID, ip)
+			}
+		}
 	}
 	seenPolicies := map[string]bool{}
 	for _, pol := range payload.Policies {
@@ -233,6 +293,11 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 			return RestoreResult{}, fmt.Errorf("backup contains an incomplete or duplicate policy record")
 		}
 		seenPolicies[pol.Key] = true
+		switch pol.Category {
+		case "", "gaming", "streaming", "dev", "custom", "preset", "social", "combined":
+		default:
+			return RestoreResult{}, fmt.Errorf("backup policy %q has invalid category %q", pol.Key, pol.Category)
+		}
 	}
 
 	// Payload version: an archive from a NEWER panel may carry
@@ -242,34 +307,52 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 			"backup was created by a newer panel version (%s > %s); upgrade the panel first",
 			payload.Version, version.Get().Version)
 	}
-	// Master sections are all-or-none. A partial set (some nil,
-	// some present) used to wipe the nil sections to empty.
-	masterSections := []bool{
-		payload.Resellers != nil, payload.ResellerWallets != nil,
-		payload.ResellerWalletTx != nil, payload.ResellerUserBilling != nil,
-		payload.Gateways != nil, payload.LogicalNodes != nil, payload.JoinCodes != nil,
+	// Master section presence. Complete (schema >= 2) archives
+	// carry every section: a partial set is crafted/corrupt and
+	// refused. Legacy archives replace only the sections they
+	// carry; absent sections keep the target's current records
+	// (they must never be wiped to empty).
+	present := masterPresence{
+		resellers: payload.Resellers != nil,
+		wallets:   payload.ResellerWallets != nil,
+		walletTx:  payload.ResellerWalletTx != nil,
+		billing:   payload.ResellerUserBilling != nil,
+		gateways:  payload.Gateways != nil,
+		nodes:     payload.LogicalNodes != nil,
+		joinCodes: payload.JoinCodes != nil,
 	}
-	masterPresent := false
-	partial := false
-	for _, present := range masterSections {
-		if present {
-			masterPresent = true
-		} else {
-			partial = true
-		}
-	}
-	// Archives from this build always carry every section (no
-	// omitempty); a partial set at the current version is crafted
-	// or corrupt and must not wipe the absent sections. Older
-	// archives used omitempty, where absent meant empty.
-	if masterPresent && partial && payload.Version == version.Get().Version {
+	complete := payload.Schema >= backupSchemaVersion
+	if complete && !present.all() {
 		return RestoreResult{}, fmt.Errorf("backup contains a partial master section set; refusing to restore")
 	}
-	if masterPresent {
-		if err := validateMasterRefs(&payload); err != nil {
-			return RestoreResult{}, err
+	// Reference sets for sections the archive does not carry come
+	// from the target panel, whose records survive the restore.
+	fallback := masterFallback{}
+	if !present.resellers {
+		if list, err := db.ListResellers(); err == nil {
+			for _, r := range list {
+				fallback.resellers = append(fallback.resellers, r.ID)
+			}
 		}
 	}
+	if !present.gateways {
+		if list, err := db.ListGateways(); err == nil {
+			for _, g := range list {
+				fallback.gateways = append(fallback.gateways, g.ID)
+			}
+		}
+	}
+	if !present.nodes {
+		if list, err := db.ListLogicalNodes(""); err == nil {
+			for _, n := range list {
+				fallback.nodes = append(fallback.nodes, n.ID)
+			}
+		}
+	}
+	if err := validateMasterRefs(&payload, present, fallback); err != nil {
+		return RestoreResult{}, err
+	}
+	normalizeMasterPayload(&payload, present)
 
 	// Gaming-only migration of a legacy archive: social/combined
 	// subscribers become gaming with social policies stripped, social
@@ -292,9 +375,16 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 		}
 	}
 
+	// A restored deliberate allow_all must survive the boot
+	// migration: archives predating the migration marker carry no
+	// marker, so synthesise it when the archive names allow_all.
+	if _, hasAllowAll := payload.Settings["allow_all"]; hasAllowAll {
+		if _, hasMarker := payload.Settings["migration"]; !hasMarker {
+			payload.Settings["migration"] = json.RawMessage(`{"whitelist_v2_2":true}`)
+		}
+	}
 	// One transaction for the whole restore: a failure anywhere
-	// leaves the panel exactly as it was. Absent allowlisted
-	// settings are deleted (archive is truth).
+	// leaves the panel exactly as it was.
 	for key, raw := range payload.Settings {
 		if strings.HasPrefix(key, "sales_bot_state:") {
 			payload.Settings[key] = migrateBackupSettingProfiles(raw)
@@ -317,7 +407,16 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 		ResellerWallets: payload.ResellerWallets, ResellerWalletTx: payload.ResellerWalletTx,
 		ResellerUserBilling: payload.ResellerUserBilling, Gateways: payload.Gateways,
 		LogicalNodes: payload.LogicalNodes, JoinCodes: payload.JoinCodes,
-	}, backupSettingKeys, masterPresent); err != nil {
+	}, backupSettingKeys, database.BackupRestoreOptions{
+		ReplaceResellers:     present.resellers,
+		ReplaceWallets:       present.wallets,
+		ReplaceWalletTx:      present.walletTx,
+		ReplaceUserBilling:   present.billing,
+		ReplaceGateways:      present.gateways,
+		ReplaceLogicalNodes:  present.nodes,
+		ReplaceJoinCodes:     present.joinCodes,
+		DeleteAbsentSettings: complete,
+	}); err != nil {
 		return RestoreResult{}, err
 	}
 	return RestoreResult{
@@ -395,17 +494,98 @@ func versionNewer(a, b string) bool {
 	return false
 }
 
-// validateMasterRefs checks uniqueness and referential integrity
-// of the master sections before any write.
-func validateMasterRefs(payload *backupPayload) error {
+type masterPresence struct {
+	resellers, wallets, walletTx, billing, gateways, nodes, joinCodes bool
+}
+
+func (m masterPresence) all() bool {
+	return m.resellers && m.wallets && m.walletTx && m.billing &&
+		m.gateways && m.nodes && m.joinCodes
+}
+
+type masterFallback struct {
+	resellers, gateways, nodes []string
+}
+
+// validHexHash reports a hex SHA-256 digest (credential/join/update
+// hashes are stored in exactly that form).
+func validHexHash(v string) bool {
+	if len(v) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(v)
+	return err == nil
+}
+
+// validPasswordHash reports the pbkdf2-sha256 verifier form every
+// reseller/admin password is stored in.
+func validPasswordHash(v string) bool {
+	parts := strings.Split(v, "$")
+	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" {
+		return false
+	}
+	iters, err := strconv.Atoi(parts[1])
+	if err != nil || iters <= 0 {
+		return false
+	}
+	for _, part := range parts[2:] {
+		if part == "" {
+			return false
+		}
+		if _, err := base64.RawStdEncoding.DecodeString(part); err != nil {
+			if _, err := base64.StdEncoding.DecodeString(part); err != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// validateMasterRefs checks uniqueness, enums, hashes, negative
+// amounts and referential integrity of the master sections the
+// archive carries, before any write. References into a section the
+// archive does not carry resolve against the target panel's
+// surviving records (fallback).
+func validateMasterRefs(payload *backupPayload, present masterPresence, fallback masterFallback) error {
 	resellers := map[string]bool{}
+	for _, id := range fallback.resellers {
+		resellers[id] = true
+	}
 	names := map[string]bool{}
 	for _, r := range payload.Resellers {
-		if r.ID == "" || r.Username == "" || resellers[r.ID] || names[r.Username] {
+		if r.ID == "" || r.Username == "" || names[r.Username] {
 			return fmt.Errorf("backup contains an incomplete or duplicate reseller record")
+		}
+		if present.resellers && resellers[r.ID] && !containsString(fallback.resellers, r.ID) {
+			return fmt.Errorf("backup contains a duplicate reseller record")
 		}
 		resellers[r.ID] = true
 		names[r.Username] = true
+		if !validPasswordHash(r.PasswordHash) {
+			return fmt.Errorf("backup reseller %q has an invalid password hash", r.ID)
+		}
+		switch r.NodeMode {
+		case "", database.NodeModeMaster, database.NodeModeOwn:
+		default:
+			return fmt.Errorf("backup reseller %q has invalid node_mode %q", r.ID, r.NodeMode)
+		}
+		if r.MaxUsers < 0 || r.TrafficCapBytes < 0 || r.ExpiresAt < 0 ||
+			r.BotTrialDays < 0 || r.BotReferralPercent < 0 || r.BotReferralPercent > 100 {
+			return fmt.Errorf("backup reseller %q has negative or out-of-range caps", r.ID)
+		}
+		for _, plan := range r.AllowedPlans {
+			if plan != matcher.PlanGaming && !matcher.IsLegacyPlan(plan) {
+				return fmt.Errorf("backup reseller %q has invalid allowed plan %q", r.ID, plan)
+			}
+		}
+	}
+	// Duplicate reseller IDs inside the archive itself.
+	seenResellerIDs := map[string]bool{}
+	for _, r := range payload.Resellers {
+		if seenResellerIDs[r.ID] {
+			return fmt.Errorf("backup contains a duplicate reseller record")
+		}
+		seenResellerIDs[r.ID] = true
 	}
 	wallets := map[string]bool{}
 	for _, w := range payload.ResellerWallets {
@@ -417,59 +597,131 @@ func validateMasterRefs(payload *backupPayload) error {
 		}
 		wallets[w.ResellerID] = true
 		switch w.BillingMode {
-		case database.BillingLegacy, database.BillingTrial, database.BillingPayg:
+		case database.BillingLegacy, database.BillingTrial, database.BillingPayg, "":
 		default:
 			return fmt.Errorf("backup contains an invalid billing mode")
 		}
+		if w.TrialEndsAt < 0 || w.LastBilledAt < 0 {
+			return fmt.Errorf("backup wallet for %q has negative timestamps", w.ResellerID)
+		}
 	}
 	txIDs := map[string]bool{}
+	txOrders := map[string]bool{}
 	for _, tx := range payload.ResellerWalletTx {
 		if tx.ID == "" || txIDs[tx.ID] {
 			return fmt.Errorf("backup contains an incomplete or duplicate wallet transaction")
 		}
 		txIDs[tx.ID] = true
-		if tx.ResellerID != "" && !resellers[tx.ResellerID] {
+		if tx.ResellerID == "" {
+			return fmt.Errorf("backup wallet transaction %q has no reseller", tx.ID)
+		}
+		// Ledger rows are history: a row for a since-deleted
+		// reseller may ride along in a legacy archive, but in a
+		// complete archive the reseller set is authoritative.
+		if present.resellers && !resellers[tx.ResellerID] {
 			return fmt.Errorf("backup wallet transaction references unknown reseller %q", tx.ResellerID)
+		}
+		if tx.BalanceAfterMicro < 0 || tx.PeriodStart < 0 || tx.PeriodEnd < 0 ||
+			(tx.PeriodEnd > 0 && tx.PeriodStart > 0 && tx.PeriodEnd < tx.PeriodStart) {
+			return fmt.Errorf("backup wallet transaction %q has invalid amounts or period", tx.ID)
+		}
+		if tx.OrderID != "" {
+			key := tx.OrderID + "|" + tx.Kind
+			if txOrders[key] {
+				return fmt.Errorf("backup contains duplicate wallet transactions for one order")
+			}
+			txOrders[key] = true
 		}
 	}
 	billing := map[string]bool{}
 	for _, b := range payload.ResellerUserBilling {
-		if b.UserID == "" || billing[b.UserID] {
+		if b.UserID == "" || b.ResellerID == "" || billing[b.UserID] {
 			return fmt.Errorf("backup contains an incomplete or duplicate billing record")
 		}
 		billing[b.UserID] = true
-		if b.ResellerID != "" && !resellers[b.ResellerID] {
+		if present.resellers && !resellers[b.ResellerID] {
 			return fmt.Errorf("backup billing references unknown reseller %q", b.ResellerID)
+		}
+		if b.StartedAt < 0 || b.EndedAt < 0 || (b.EndedAt > 0 && b.EndedAt < b.StartedAt) {
+			return fmt.Errorf("backup billing record for %q has an invalid period", b.UserID)
 		}
 	}
 	gateways := map[string]bool{}
+	for _, id := range fallback.gateways {
+		gateways[id] = true
+	}
+	seenGatewayIDs := map[string]bool{}
 	for _, g := range payload.Gateways {
-		if g.ID == "" || gateways[g.ID] {
+		if g.ID == "" || seenGatewayIDs[g.ID] {
 			return fmt.Errorf("backup contains an incomplete or duplicate gateway record")
 		}
+		seenGatewayIDs[g.ID] = true
 		gateways[g.ID] = true
 		if g.OwnerResellerID != "" && !resellers[g.OwnerResellerID] {
 			return fmt.Errorf("backup gateway references unknown reseller %q", g.OwnerResellerID)
 		}
+		switch g.ApprovalStatus {
+		case database.GatewayAwaitingJoin, database.GatewayPendingApproval,
+			database.GatewayApproved, database.GatewayRejected, "":
+		default:
+			return fmt.Errorf("backup gateway %q has invalid approval_status %q", g.ID, g.ApprovalStatus)
+		}
+		for _, hash := range []string{g.CredentialHash, g.PrevCredentialHash, g.ProvisionalCredentialHash, g.UpdateSHA256} {
+			if hash != "" && !validHexHash(hash) {
+				return fmt.Errorf("backup gateway %q has an invalid credential/update hash", g.ID)
+			}
+		}
+		if g.UsageBytes < 0 || g.LastClientCount < 0 || g.ConfigVersion < 0 ||
+			g.CacheFlushSeq < 0 || g.LastAppliedConfigVersion < 0 ||
+			g.CPUPercent < 0 || g.CPUPercent > 1000 || g.MemoryPercent < 0 || g.MemoryPercent > 100 ||
+			g.DiskPercent < 0 || g.DiskPercent > 100 || g.DiskFreeMB < 0 || g.UptimeSeconds < 0 {
+			return fmt.Errorf("backup gateway %q has negative or out-of-range counters", g.ID)
+		}
 	}
 	nodes := map[string]bool{}
+	for _, id := range fallback.nodes {
+		nodes[id] = true
+	}
+	seenNodeIDs := map[string]bool{}
+	tenants := map[string]bool{}
 	for _, n := range payload.LogicalNodes {
-		if n.ID == "" || n.GatewayID == "" || nodes[n.ID] {
+		if n.ID == "" || n.GatewayID == "" || n.TenantID == "" || seenNodeIDs[n.ID] || tenants[n.TenantID] {
 			return fmt.Errorf("backup contains an incomplete or duplicate node record")
 		}
+		seenNodeIDs[n.ID] = true
+		tenants[n.TenantID] = true
 		nodes[n.ID] = true
-		if !gateways[n.GatewayID] {
+		if !gateways[n.GatewayID] && !database.IsDefaultInternalGateway(n.GatewayID) {
 			return fmt.Errorf("backup node references unknown gateway %q", n.GatewayID)
+		}
+		if n.Plan != "" && n.Plan != matcher.PlanGaming && !matcher.IsLegacyPlan(n.Plan) {
+			return fmt.Errorf("backup node %q has invalid plan %q", n.ID, n.Plan)
+		}
+		if n.UsageBytes < 0 || n.LastClientCount < 0 {
+			return fmt.Errorf("backup node %q has negative counters", n.ID)
+		}
+		for _, ip := range n.RegisteredUserIPs {
+			if net.ParseIP(strings.TrimSpace(ip)) == nil {
+				return fmt.Errorf("backup node %q has invalid registered IP %q", n.ID, ip)
+			}
 		}
 	}
 	codes := map[string]bool{}
+	codeHashes := map[string]bool{}
 	for _, c := range payload.JoinCodes {
-		if c.ID == "" || codes[c.ID] {
+		if c.ID == "" || c.GatewayID == "" || codes[c.ID] || codeHashes[c.CodeHash] {
 			return fmt.Errorf("backup contains an incomplete or duplicate join code")
 		}
+		if !validHexHash(c.CodeHash) {
+			return fmt.Errorf("backup join code %q has an invalid code hash", c.ID)
+		}
 		codes[c.ID] = true
-		if c.GatewayID != "" && !gateways[c.GatewayID] {
+		codeHashes[c.CodeHash] = true
+		if !gateways[c.GatewayID] {
 			return fmt.Errorf("backup join code references unknown gateway %q", c.GatewayID)
+		}
+		if c.ExpiresAt < 0 || c.UsedAt < 0 || c.RevokedAt < 0 {
+			return fmt.Errorf("backup join code %q has negative timestamps", c.ID)
 		}
 	}
 	for _, c := range payload.Clients {
@@ -480,5 +732,78 @@ func validateMasterRefs(payload *backupPayload) error {
 			return fmt.Errorf("backup subscriber references unknown node %q", c.NodeID)
 		}
 	}
+	// Reseller node assignments must name nodes that will exist.
+	for _, r := range payload.Resellers {
+		for _, nodeID := range r.AllowedNodeIDs {
+			if !nodes[nodeID] && !database.IsDefaultInternalNode(nodeID) {
+				return fmt.Errorf("backup reseller %q is assigned unknown node %q", r.ID, nodeID)
+			}
+		}
+	}
 	return nil
+}
+
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeMasterPayload migrates legacy record shapes in place:
+// empty node_mode (pre-mode resellers with assigned nodes were
+// master-mode), empty billing_mode (legacy), a reseller with no
+// wallet row at all (legacy panel — synthesise the legacy wallet
+// so PAYG paths never meet a wallet-less reseller), and an empty
+// gateway approval status (awaiting join).
+func normalizeMasterPayload(payload *backupPayload, present masterPresence) {
+	for i := range payload.Resellers {
+		r := &payload.Resellers[i]
+		if r.NodeMode == "" {
+			if len(r.AllowedNodeIDs) > 0 {
+				r.NodeMode = database.NodeModeMaster
+			} else {
+				r.NodeMode = database.NodeModeOwn
+			}
+		}
+		for j, plan := range r.AllowedPlans {
+			if matcher.IsLegacyPlan(plan) {
+				r.AllowedPlans[j] = matcher.PlanGaming
+			}
+		}
+	}
+	for i := range payload.ResellerWallets {
+		if payload.ResellerWallets[i].BillingMode == "" {
+			payload.ResellerWallets[i].BillingMode = database.BillingLegacy
+		}
+	}
+	if present.resellers && present.wallets {
+		have := map[string]bool{}
+		for _, w := range payload.ResellerWallets {
+			have[w.ResellerID] = true
+		}
+		for _, r := range payload.Resellers {
+			if !have[r.ID] {
+				payload.ResellerWallets = append(payload.ResellerWallets, database.ResellerWallet{
+					ResellerID: r.ID, BillingMode: database.BillingLegacy,
+					CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+				})
+			}
+		}
+	}
+	for i := range payload.Gateways {
+		if payload.Gateways[i].ApprovalStatus == "" {
+			payload.Gateways[i].ApprovalStatus = database.GatewayAwaitingJoin
+		}
+		if payload.Gateways[i].ConfigVersion < 1 {
+			payload.Gateways[i].ConfigVersion = 1
+		}
+	}
+	for i := range payload.LogicalNodes {
+		if payload.LogicalNodes[i].Plan == "" || matcher.IsLegacyPlan(payload.LogicalNodes[i].Plan) {
+			payload.LogicalNodes[i].Plan = matcher.PlanGaming
+		}
+	}
 }

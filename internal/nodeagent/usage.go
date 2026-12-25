@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -40,6 +41,12 @@ type tenantUsageLedger struct {
 	months    map[string]uint64
 	pending   uint64
 	lastFlush time.Time
+	// broken: the on-disk ledger was unreadable/invalid. It is
+	// preserved untouched (never overwritten with a fresh zero
+	// ledger, which would reset the tenant's cap accounting);
+	// in-memory counting continues for this run and the operator
+	// can repair or remove the file and restart.
+	broken bool
 }
 
 func loadTenantUsageLedger(path string) (*tenantUsageLedger, error) {
@@ -55,12 +62,12 @@ func loadTenantUsageLedger(path string) (*tenantUsageLedger, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return l, nil
 		}
-		// A torn/corrupt ledger must not take the node offline. Keep the
-		// damaged file aside for the operator and start a fresh ledger;
-		// relaying (the product) continues either way.
-		backup := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
-		_ = os.Rename(path, backup)
-		return l, fmt.Errorf("usage ledger %s was unreadable and was moved to %s: %w", path, backup, err)
+		l.broken = true
+		return l, fmt.Errorf("usage ledger %s is unreadable and was preserved untouched (accounting continues in memory; repair or remove it and restart): %w", path, err)
+	}
+	if err := validateUsageLedgerFile(&f); err != nil {
+		l.broken = true
+		return l, fmt.Errorf("usage ledger %s is invalid and was preserved untouched: %w", path, err)
 	}
 	l.total = f.TotalBytes
 	if f.Days != nil {
@@ -70,6 +77,32 @@ func loadTenantUsageLedger(path string) (*tenantUsageLedger, error) {
 		l.months = f.Months
 	}
 	return l, nil
+}
+
+// validateUsageLedgerFile rejects shapes a torn write or hand edit
+// produces: malformed bucket keys, a total smaller than a bucket
+// it must contain, or a future timestamp.
+func validateUsageLedgerFile(f *usageLedgerFile) error {
+	for k, v := range f.Days {
+		if _, err := time.Parse("2006-01-02", k); err != nil {
+			return fmt.Errorf("day bucket %q is not a date", k)
+		}
+		if v > f.TotalBytes {
+			return fmt.Errorf("day bucket %q exceeds the all-time total", k)
+		}
+	}
+	for k, v := range f.Months {
+		if _, err := time.Parse("2006-01", k); err != nil {
+			return fmt.Errorf("month bucket %q is not a month", k)
+		}
+		if v > f.TotalBytes {
+			return fmt.Errorf("month bucket %q exceeds the all-time total", k)
+		}
+	}
+	if f.UpdatedAt < 0 || f.UpdatedAt > time.Now().Unix()+10*365*86400 {
+		return fmt.Errorf("updated_at %d is out of range", f.UpdatedAt)
+	}
+	return nil
 }
 
 func usageDayKey(t time.Time) string   { return t.Format("2006-01-02") }
@@ -84,10 +117,16 @@ func (l *tenantUsageLedger) add(delta uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	l.total += delta
-	l.days[usageDayKey(now)] += delta
-	l.months[usageMonthKey(now)] += delta
-	l.pending += delta
+	addCapped := func(v uint64) uint64 {
+		if math.MaxUint64-v < delta {
+			return math.MaxUint64
+		}
+		return v + delta
+	}
+	l.total = addCapped(l.total)
+	l.days[usageDayKey(now)] = addCapped(l.days[usageDayKey(now)])
+	l.months[usageMonthKey(now)] = addCapped(l.months[usageMonthKey(now)])
+	l.pending = addCapped(l.pending)
 	// Flush at most every few seconds (or per megabyte) so a busy relay
 	// does not rewrite the file per packet, while a crash loses only a
 	// few seconds of accounting.
@@ -142,6 +181,13 @@ func (l *tenantUsageLedger) flush() {
 }
 
 func (l *tenantUsageLedger) flushLocked(now time.Time) error {
+	if l.broken {
+		// Never overwrite the preserved corrupt ledger with this
+		// run's partial totals. Back off so add() does not retry
+		// the write per packet.
+		l.lastFlush = now
+		return fmt.Errorf("usage ledger %s is corrupt and preserved; not overwriting", l.path)
+	}
 	// Bound the file: keep roughly thirteen months of days and three
 	// years of months. The all-time total is stored separately and is
 	// never pruned.
@@ -167,6 +213,9 @@ func (l *tenantUsageLedger) flushLocked(now time.Time) error {
 		return err
 	}
 	if err := writeFileAtomic0600(l.path, append(data, '\n')); err != nil {
+		// Back off: without this, a failing flush (full disk)
+		// retries a full file write on every relayed packet.
+		l.lastFlush = now
 		return err
 	}
 	l.pending = 0

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -471,11 +472,16 @@ func (ws *WebServer) handleSalesBotWebhook(w http.ResponseWriter, r *http.Reques
 // and auto-update loops; the timed backup schedule is untouched.
 func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 	tick := func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[SalesBot] scheduler panic recovered: %v", rec)
+			}
+		}()
 		ws.salesBotMu.Lock()
-		defer ws.salesBotMu.Unlock()
 		ws.replaySalesInbox(ctx)
 		bot := ws.loadSalesBot()
 		if !bot.Enabled || bot.Token == "" {
+			ws.salesBotMu.Unlock()
 			return
 		}
 		if !bot.WebhookConnected || bot.WebhookURL != mustSalesBotWebhookURL(ws) {
@@ -484,6 +490,8 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 			cancel()
 			bot = ws.loadSalesBot()
 		}
+		ws.salesBotMu.Unlock()
+		// Reminders deliver outside the lock (collect/mark inside).
 		cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		ws.sendSalesBotReminders(cctx, bot)
 		cancel()

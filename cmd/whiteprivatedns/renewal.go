@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log"
 	"time"
 
 	"whiteprivatedns/internal/database"
@@ -43,12 +44,19 @@ func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func(
 			case <-stop:
 				return
 			case <-ticker.C:
-				persistAccountKey()
-				for _, check := range renewChecks {
-					if check != nil {
-						check()
+				func() {
+					defer func() {
+						if rec := recover(); rec != nil {
+							log.Printf("[ACME] renewal panic recovered: %v", rec)
+						}
+					}()
+					persistAccountKey()
+					for _, check := range renewChecks {
+						if check != nil {
+							check()
+						}
 					}
-				}
+				}()
 			}
 		}
 	}()

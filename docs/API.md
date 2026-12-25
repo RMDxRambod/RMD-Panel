@@ -145,7 +145,7 @@ Returns the build version, channel, release codename, and semantic sync hash.
 
 #### Request
 ```bash
-curl -s http://127.0.0.1:8080/api/v1/version
+curl -s http://127.0.0.1:8080/<admin-path>/api/v1/version
 ```
 
 #### Response (`200 OK`)
@@ -182,6 +182,8 @@ same payload the dashboard polls. Every field below is present on every response
 ```json
 {
   "status": "healthy",
+  "healthy": true,
+  "clients": 128,
   "version": {
     "version": "2.2.0",
     "channel": "beta.8",
@@ -553,7 +555,7 @@ There is no undo and no soft-delete: the record, its token, its UUID and its usa
 
 ## 🔑 4. Master API Key Management (`/api-key`)
 
-### `GET /api/v1/api-key` — Get Master API Key
+### `GET /api/v1/api-key` — Master Key Status (masked)
 ```bash
 curl -s http://127.0.0.1:8080/api/v1/api-key \
   -H "X-API-Key: wpdns_live_your_key_here"
@@ -563,16 +565,20 @@ curl -s http://127.0.0.1:8080/api/v1/api-key \
 ```json
 {
   "success": true,
-  "api_key": "wpdns_live_2f8c41a90b7d4e63",
+  "api_key_set": true,
+  "api_key": "wpdns_li…",
   "api_bind": "127.0.0.1",
   "data": {
-    "api_key": "wpdns_live_2f8c41a90b7d4e63",
+    "api_key_set": true,
+    "api_key": "wpdns_li…",
     "api_bind": "127.0.0.1"
   }
 }
 ```
 
-`data` is a duplicate of the two fields beside it and exists only because an older dashboard build read them from there. Read the top-level names in new code; the nested copy is kept so nothing already shipped breaks.
+The key itself is **never** returned by GET — only a masked prefix and
+`api_key_set`; the full key is shown exactly once, by the POST rotation
+below (or in Settings). `data` is a duplicate of the fields beside it and exists only because an older dashboard build read them from there. Read the top-level names in new code; the nested copy is kept so nothing already shipped breaks.
 
 `api_bind` is the operational half of this response: `127.0.0.1` means the REST API answers **only** the server itself, and a call from anywhere else gets the `403` described above however valid the key is. `0.0.0.0` means **Public API** is on and the key is the only thing standing in front of an admin surface.
 
@@ -694,14 +700,15 @@ These three routes are **unauthenticated by design** — the token in the path *
 
 | Route | What it does |
 | :--- | :--- |
-| `GET /sub/{token}` | Binds the caller's current IP to the subscription and renders the Persian portal page (quota, expiry countdown, setup guide). `GET /ip/{token}` is the same handler under the older path. |
-| `GET /api/sub/{token}/sync` | The JSON half, called by the portal's *«بروزرسانی آی‌پی من»* button. Registers the caller's IP and returns the account's live figures. |
+| `GET /sub/{token}` | Renders the subscriber portal page (quota, expiry, setup guide, DNS addresses). Read-only for link previews/crawlers; the page's button registers the IP. |
+| `GET /api/sub/{token}` | JSON twin of the portal: live figures for the subscription (404 for an unknown token). |
+| `POST /ip/{token}` | Programmatic IP registration: body `{"secret":"<ip_password>","ip":"203.0.113.9"}` (secret = the `ip_password`/`register_secret` from create; `ip` optional = caller address). |
 
 **A subscription link is a write, and that is the point.** A registration *replaces* the account's single allowed IP with the caller's address, which is what makes the link a one-click fix for a subscriber whose home IP just changed. It also means anything that fetches the link on their behalf would take the subscription:
 
 - **Link previews and prefetches are detected and suppressed.** A fetch that identifies itself as speculative (`Sec-Purpose`, `Purpose`, `X-Purpose`, `X-Moz`) or carries a known crawler / unfurler `User-Agent` (Telegram, WhatsApp, Discord, Slack, search engines, …) resolves the token **read-only**: the real page is rendered, no address is bound, and the page says so and points at the sync button. So a bot may post the link into a chat safely.
 - **`curl` and `wget` are not treated as crawlers.** A router script or cron job on the subscriber's network hitting this URL after a reconnect is asking for exactly that registration.
-- **`/api/sub/{token}/sync` always registers**, whatever the `User-Agent` claims. It is reached only from an already-open page, and it is the recovery path when the detection above guesses wrong — so it is never suppressed.
+- **Registration is explicit**: the portal button and `POST /ip/{token}` (with the registration secret) bind the address; merely opening `/sub/{token}` never steals a binding from a preview fetch.
 
 The detection is advisory: a crawler presenting a browser's `User-Agent` cannot be told apart from a subscriber. If you distribute these links at scale and want a guarantee, send the subscriber to the page and let them press the button, or bind the address yourself with `PUT /api/v1/clients/{id}` from your own backend.
 

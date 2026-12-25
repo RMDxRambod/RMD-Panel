@@ -68,8 +68,12 @@ class CustomizationTest(unittest.TestCase):
                            "show_button": True},
             misc={"receipt_to_topic": True,
                   "get_link_button": False, "show_errors": True})
-        self.assertEqual(cfg["custom_texts"],
-                         {"buy_intro": "متن خرید سفارشی"})
+        # Known texts are sanitized; bounded unknown keys survive
+        # a round-trip so a newer panel's settings are not wiped
+        # by an older one (round 5 forward compatibility).
+        self.assertEqual(cfg["custom_texts"]["buy_intro"],
+                         "متن خرید سفارشی")
+        self.assertEqual(cfg["custom_texts"]["unknown"], "x")
         self.assertEqual(cfg["menu_layout"]["order"][:2],
                          ["wallet", "buy"])
         self.assertEqual(cfg["menu_layout"]["columns"], 3)

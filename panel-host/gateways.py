@@ -13,7 +13,7 @@ http(method, url, json_body=..., form=..., headers=...)
     -> (status, data)
 where data is a dict for JSON responses, else text.
 
-create_payment returns (redirect_url, gateway_ref[, note_fa]);
+create_payment returns (redirect_url, gateway_ref[, note]);
 redirect_url may be "" for card-based gateways (Residesh), where
 the note carries the card + exact amount for the buyer.
 verify_payment returns (ok, transaction_id). Callback params may
@@ -535,24 +535,66 @@ def _http(http):
     return http or default_http
 
 
+_ERRORS_EN = {
+    "آدرس درگاه قابل دسترسی نیست؛ دامنهٔ درگاه را بررسی کنید.":
+        "Gateway address is unreachable; check its domain.",
+    "آدرس درگاه باید HTTPS عمومی باشد.":
+        "Gateway address must be public HTTPS.",
+    "پاسخ درگاه بیش از حد بزرگ بود.":
+        "Gateway response was too large.",
+    "اتصال به درگاه برقرار نشد.":
+        "Could not connect to the gateway.",
+    "درگاه پرداخت شناخته‌شده نیست.": "Unknown payment gateway.",
+    "تنظیمات درگاه پرداخت کامل نیست.":
+        "Payment gateway settings are incomplete.",
+    "سفارش پرداخت نامعتبر است.": "Invalid payment order.",
+    "آدرس درگاه باید HTTPS باشد.": "Gateway address must use HTTPS.",
+    "خطای درگاه پرداخت.": "Payment gateway error.",
+}
+
+
+def _error_text(message, lang="fa"):
+    text = str(message or "")
+    if lang == "fa":
+        return text
+    if text in _ERRORS_EN:
+        return _ERRORS_EN[text]
+    if any("\u0600" <= ch <= "\u06ff" for ch in text):
+        return "Payment gateway error."
+    return text
+
+
+def _exact_note(config, amount):
+    if (config or {}).get("_lang") == "en":
+        return "Exact amount payable: {:,} Toman".format(amount)
+    return "مبلغ دقیق قابل پرداخت: {:,} تومان".format(amount)
+
+
 def create_payment(gateway_id, config, amount_toman, order_id,
-                   callback_url, http=None):
-    """Return (redirect_url, gateway_ref[, note_fa])."""
+                   callback_url, http=None, lang="fa"):
+    """Return (redirect_url, gateway_ref[, note])."""
     fn = _CREATE.get(gateway_id)
     if fn is None:
-        raise GatewayError("درگاه پرداخت شناخته‌شده نیست.")
-    config = config or {}
+        raise GatewayError(_error_text(
+            "درگاه پرداخت شناخته‌شده نیست.", lang))
+    config = dict(config or {})
+    config["_lang"] = "en" if lang == "en" else "fa"
     # Fail closed: a gateway with missing merchant credentials
     # (e.g. an empty API key, which would also make webhook
     # signatures forgeable) is never used, even if a stale
     # enabled flag or a hand-built config reaches here.
     if not _configured(gateway_id, config):
-        raise GatewayError("تنظیمات درگاه پرداخت کامل نیست.")
+        raise GatewayError(_error_text(
+            "تنظیمات درگاه پرداخت کامل نیست.", lang))
     amount = int(amount_toman)
     if amount <= 0 or not str(order_id or ""):
-        raise GatewayError("سفارش پرداخت نامعتبر است.")
-    return fn(config, amount, str(order_id),
-              callback_url, _http(http))
+        raise GatewayError(_error_text(
+            "سفارش پرداخت نامعتبر است.", lang))
+    try:
+        return fn(config, amount, str(order_id),
+                  callback_url, _http(http))
+    except GatewayError as exc:
+        raise GatewayError(_error_text(str(exc), lang)) from exc
 
 
 def verify_payment(gateway_id, config, amount_toman, order,
@@ -806,7 +848,7 @@ def _cubepay_create(config, amount, order_id, callback, http):
     note = ""
     payable = _int(_dig(data, "pay_amount_toman"))
     if payable and payable != amount:
-        note = "مبلغ دقیق قابل پرداخت: {:,} تومان".format(payable)
+        note = _exact_note(config, payable)
     return url, str(authority), note
 
 
@@ -946,7 +988,7 @@ def _aban_create(config, amount, order_id, callback, http):
     note = ""
     payable = _int(_dig(data, "payable_toman"))
     if payable and payable != amount:
-        note = "مبلغ دقیق قابل پرداخت: {:,} تومان".format(payable)
+        note = _exact_note(config, payable)
     return url, str(authority), note
 
 
@@ -1146,7 +1188,7 @@ def _atlaspay_create(config, amount, order_id, callback, http):
         _fail("atlaspay order failed")
     note = ""
     if total and total != amount:
-        note = "مبلغ دقیق قابل پرداخت: {:,} تومان".format(total)
+        note = _exact_note(config, total)
     # Keep the expected total for strict verification.
     ref = "%s:%s" % (gateway_order, total or amount)
     return url, ref, note
@@ -1312,12 +1354,20 @@ def _residesh_create(config, amount, order_id, callback, http):
     pay_toman = _int(_dig(data, "pay_toman"))
     if not pay_toman or pay_toman <= 0:
         _fail("residesh order failed")
-    note = ("💳 مبلغ دقیق {:,} تومان را به این کارت واریز کنید:\n"
-            "<code>{}</code>\n{} · {}\n"
-            "بعد از واریز، تحویل خودکار انجام می‌شود.").format(
-                pay_toman, _dig(data, "card_number") or "",
-                _dig(data, "card_holder") or "",
-                _dig(data, "bank") or "")
+    if config.get("_lang") == "en":
+        note = ("💳 Transfer the exact amount of {:,} Toman "
+                "to this card:\n<code>{}</code>\n{} · {}\n"
+                "Delivery is automatic after payment.").format(
+                    pay_toman, _dig(data, "card_number") or "",
+                    _dig(data, "card_holder") or "",
+                    _dig(data, "bank") or "")
+    else:
+        note = ("💳 مبلغ دقیق {:,} تومان را به این کارت واریز کنید:\n"
+                "<code>{}</code>\n{} · {}\n"
+                "بعد از واریز، تحویل خودکار انجام می‌شود.").format(
+                    pay_toman, _dig(data, "card_number") or "",
+                    _dig(data, "card_holder") or "",
+                    _dig(data, "bank") or "")
     return "", str(gateway_order), note
 
 

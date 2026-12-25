@@ -225,12 +225,17 @@ func (s *staticServer) lookup(p string) *staticAsset {
 
 // serveGuide writes the standalone Persian guide document.
 func (s *staticServer) serveGuide(w http.ResponseWriter, r *http.Request) bool {
+	return s.serveGuideLang(w, r, "guide-fa.html")
+}
+
+// serveGuideLang writes one standalone guide document by file name.
+func (s *staticServer) serveGuideLang(w http.ResponseWriter, r *http.Request, name string) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return true
 	}
-	a := s.assets["guide-fa.html"]
+	a := s.assets[name]
 	if a == nil {
 		return false
 	}

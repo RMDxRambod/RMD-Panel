@@ -13,6 +13,13 @@ import (
 	"time"
 )
 
+func fakeELF(payload string) []byte {
+	hdr := make([]byte, 20)
+	hdr[0], hdr[1], hdr[2], hdr[3] = 0x7f, 'E', 'L', 'F'
+	hdr[18] = 62
+	return append(hdr, payload...)
+}
+
 func stageForApply(t *testing.T, cfg *InstanceConfig, payload []byte) string {
 	t.Helper()
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
@@ -51,7 +58,7 @@ func TestApplyStagedUpdateSuccessAndRollback(t *testing.T) {
 	cfg := labConfig(t, nil)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "rmd-node")
-	if err := os.WriteFile(bin, []byte("old-binary"), 0o755); err != nil {
+	if err := os.WriteFile(bin, fakeELF("old-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	stageForApply(t, cfg, []byte("new-binary"))
@@ -78,7 +85,7 @@ func TestApplyStagedUpdateSuccessAndRollback(t *testing.T) {
 	if got, _ := os.ReadFile(bin); !strings.HasSuffix(string(got), "new-binary") {
 		t.Fatalf("binary after update = %q", got)
 	}
-	if got, _ := os.ReadFile(bin + ".prev"); string(got) != "old-binary" {
+	if got, _ := os.ReadFile(bin + ".prev"); !strings.HasSuffix(string(got), "old-binary") {
 		t.Fatalf("prev binary = %q", got)
 	}
 	if _, err := os.Stat(cfg.stagedUpdateMeta()); !os.IsNotExist(err) {

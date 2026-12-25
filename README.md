@@ -540,4 +540,4 @@ Connect your own bot or website to either panel: scoped API keys, signed webhook
 - [English API guide](docs/API-EN.md)
 - [مستندات API فارسی](docs/API-FA.md)
 - [Examples](integrations/examples/)
-- In-panel docs: `/api/v1/docs`, OpenAPI at `/api/v1/openapi.json`
+- In-panel docs: `/<admin-path>/api/v2/docs?lang=en` (Swagger: `/<admin-path>/api/v1/docs`), OpenAPI at `/<admin-path>/api/v2/openapi.json`

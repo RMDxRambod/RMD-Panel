@@ -21,10 +21,13 @@ secret; update dedupe is scoped per bot because Telegram update_ids
 are only unique per bot.
 """
 
+import datetime
+import decimal
 import hashlib
 import hmac
 import html
 import json
+import math
 import re
 import secrets
 import sqlite3
@@ -91,6 +94,230 @@ def fmt_price(value, lang="fa"):
                                             "۰۱۲۳۴۵۶۷۸۹٬"))
         return text + " تومان"
     return text + " Toman"
+
+
+def _tehran_tz():
+    tz = getattr(master, "TEHRAN", None)
+    if tz is not None:
+        return tz
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("Asia/Tehran")
+    except Exception:
+        return datetime.timezone(datetime.timedelta(hours=3,
+                                                     minutes=30))
+
+
+# Jalali conversion (the arithmetic jalaali algorithm).  Keeping it
+# here makes every bot/mini-app/sales-tab date use one Tehran/Jalali
+# formatter instead of a mix of Gregorian, UTC and server-local dates.
+_JALALI_BREAKS = (-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181,
+                  1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394,
+                  2456, 3178)
+
+
+def _tdiv(a, b):
+    q = abs(a) // abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+def _tmod(a, b):
+    return a - _tdiv(a, b) * b
+
+
+def _jal_cal(jy):
+    breaks = _JALALI_BREAKS
+    gy = jy + 621
+    leap_j = -14
+    jp = breaks[0]
+    jump = 0
+    for jm in breaks[1:]:
+        jump = jm - jp
+        if jy < jm:
+            break
+        leap_j += _tdiv(jump, 33) * 8 + _tdiv(_tmod(jump, 33), 4)
+        jp = jm
+    n = jy - jp
+    leap_j += _tdiv(n, 33) * 8 + _tdiv(_tmod(n, 33) + 3, 4)
+    if _tmod(jump, 33) == 4 and jump - n == 4:
+        leap_j += 1
+    leap_g = _tdiv(gy, 4) - _tdiv((_tdiv(gy, 100) + 1) * 3, 4) - 150
+    march = 20 + leap_j - leap_g
+    if jump - n < 6:
+        n = n - jump + _tdiv(jump + 4, 33) * 33
+    leap = _tmod(_tmod(n + 1, 33) - 1, 4)
+    if leap == -1:
+        leap = 4
+    return leap, gy, march
+
+
+def _gregorian_to_jdn(gy, gm, gd):
+    return (_tdiv((gy + _tdiv(gm - 8, 6) + 100100) * 1461, 4)
+            + _tdiv(153 * _tmod(gm + 9, 12) + 2, 5) + gd
+            - 34840408
+            - _tdiv(_tdiv(gy + 100100 + _tdiv(gm - 8, 6), 100)
+                    * 3, 4) + 752)
+
+
+def _jdn_to_gregorian(jdn):
+    j = 4 * jdn + 139361631
+    j += _tdiv(_tdiv(4 * jdn + 183187720, 146097) * 3, 4) * 4 - 3908
+    i = _tdiv(_tmod(j, 1461), 4) * 5 + 308
+    gd = _tdiv(_tmod(i, 153), 5) + 1
+    gm = _tmod(_tdiv(i, 153), 12) + 1
+    gy = _tdiv(j, 1461) - 100100 + _tdiv(8 - gm, 6)
+    return gy, gm, gd
+
+
+def _jalali_to_jdn(jy, jm, jd):
+    _leap, gy, march = _jal_cal(jy)
+    return (_gregorian_to_jdn(gy, 3, march)
+            + (jm - 1) * 31 - _tdiv(jm, 7) * (jm - 7) + jd - 1)
+
+
+def _jdn_to_jalali(jdn):
+    gy = _jdn_to_gregorian(jdn)[0]
+    jy = gy - 621
+    leap, _gy, march = _jal_cal(jy)
+    jdn1f = _gregorian_to_jdn(gy, 3, march)
+    k = jdn - jdn1f
+    if k >= 0:
+        if k <= 185:
+            return jy, 1 + _tdiv(k, 31), _tmod(k, 31) + 1
+        k -= 186
+    else:
+        jy -= 1
+        k += 179
+        if leap == 1:
+            k += 1
+    return jy, 7 + _tdiv(k, 30), _tmod(k, 30) + 1
+
+
+def jalali_from_gregorian(year, month, day):
+    return _jdn_to_jalali(_gregorian_to_jdn(year, month, day))
+
+
+def gregorian_from_jalali(year, month, day):
+    return _jdn_to_gregorian(_jalali_to_jdn(year, month, day))
+
+
+def _fa_digits(text):
+    return str(text).translate(str.maketrans(
+        "0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def fmt_jalali_ts(ts, lang="fa", with_time=True, with_zone=True):
+    """One Jalali/Tehran timestamp format for bot + mini-app."""
+    if not ts:
+        return "—"
+    try:
+        dt = datetime.datetime.fromtimestamp(int(ts), _tehran_tz())
+    except (OverflowError, OSError, ValueError):
+        return "—"
+    jy, jm, jd = jalali_from_gregorian(dt.year, dt.month, dt.day)
+    text = "%04d/%02d/%02d" % (jy, jm, jd)
+    if with_time:
+        text += " %02d:%02d" % (dt.hour, dt.minute)
+    if with_zone:
+        text += " (تهران)" if lang == "fa" else " (Tehran)"
+    return _fa_digits(text) if lang == "fa" else text
+
+
+def fmt_jalali_date(ts, lang="fa"):
+    return fmt_jalali_ts(ts, lang, with_time=False, with_zone=False)
+
+
+def tehran_day_start(ts):
+    dt = datetime.datetime.fromtimestamp(int(ts), _tehran_tz())
+    return int(dt.replace(hour=0, minute=0, second=0,
+                          microsecond=0).timestamp())
+
+
+def tehran_period_bounds(now):
+    """Calendar bounds in Tehran/Jalali, not rolling 24h/30d."""
+    now = int(now)
+    today = tehran_day_start(now)
+    yesterday = tehran_day_start(today - 1)
+    dt = datetime.datetime.fromtimestamp(now, _tehran_tz())
+    jy, jm, _jd = jalali_from_gregorian(dt.year, dt.month, dt.day)
+
+    def month_start(year, month):
+        gy, gm, gd = gregorian_from_jalali(year, month, 1)
+        return int(datetime.datetime(
+            gy, gm, gd, tzinfo=_tehran_tz()).timestamp())
+
+    month = month_start(jy, jm)
+    prev_year, prev_month = (jy - 1, 12) if jm == 1 else (jy, jm - 1)
+    prev = month_start(prev_year, prev_month)
+    return {"today": today, "yesterday": yesterday,
+            "month": month, "prev_month": prev}
+
+
+def parse_tehran_date(text):
+    """Parse a Jalali (preferred) or legacy Gregorian date.
+
+    Returns the Tehran-midnight unix timestamp, or None.  Persian
+    digits and either '/' or '-' separators are accepted.
+    """
+    raw = str(text or "").strip().translate(str.maketrans(
+        "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩/", "01234567890123456789-"))
+    match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", raw)
+    if not match:
+        return None
+    year, month, day = (int(part) for part in match.groups())
+    try:
+        if year < 1700:
+            if not 1 <= month <= 12:
+                return None
+            max_day = 31 if month <= 6 else 30
+            if month == 12 and _jal_cal(year)[0] != 0:
+                max_day = 29
+            if not 1 <= day <= max_day:
+                return None
+            gy, gm, gd = gregorian_from_jalali(year, month, day)
+            if jalali_from_gregorian(gy, gm, gd) != (year, month, day):
+                return None
+        else:
+            gy, gm, gd = year, month, day
+            datetime.date(gy, gm, gd)
+    except (OverflowError, ValueError):
+        return None
+    return int(datetime.datetime(
+        gy, gm, gd, tzinfo=_tehran_tz()).timestamp())
+
+
+def format_gb_value(cap_bytes):
+    """Exact GB decimal for a byte cap (1.5 GB never becomes 1)."""
+    cap = int(cap_bytes or 0)
+    if cap <= 0:
+        return "0"
+    with decimal.localcontext() as ctx:
+        ctx.prec = 50
+        value = (decimal.Decimal(cap) / decimal.Decimal(GB)).normalize()
+    return format(value, "f")
+
+
+def format_traffic_cap(cap_bytes, lang="fa"):
+    cap = int(cap_bytes or 0)
+    if not cap:
+        return "نامحدود" if lang == "fa" else "unlimited"
+    # Display rounds (never truncates) beyond six decimals; the
+    # edit form keeps the exact value via format_gb_value().
+    with decimal.localcontext() as ctx:
+        ctx.prec = 50
+        gb = (decimal.Decimal(cap) / decimal.Decimal(GB)).quantize(
+            decimal.Decimal("0.000001"),
+            rounding=decimal.ROUND_HALF_UP).normalize()
+    if gb == 0:
+        mb = round(cap / (1024 ** 2), 2)
+        value = ("%f" % mb).rstrip("0").rstrip(".")
+        unit_fa, unit_en = " مگ", " MB"
+    else:
+        value = format(gb, "f")
+        unit_fa, unit_en = " گیگ", " GB"
+    if lang == "fa":
+        return _fa_digits(value.replace(".", "٫")) + unit_fa
+    return value + unit_en
 
 
 def grouped_card(card):
@@ -437,6 +664,7 @@ def settings_for(app, conn, scope):
         return main_settings(app, conn)
     reseller = master.get_reseller(conn, scope)
     if reseller is None:
+        cleanup_orphan_reseller_scopes(conn, scope)
         return None
     return reseller_settings(app, conn, reseller)
 
@@ -485,6 +713,44 @@ TEXT_CATALOG = {
     "trust_intro": ("اعتماد", "متن کانال اعتماد",
                     "✅ خریدهای موفق در کانال اعتماد منتشر می‌شود."),
 }
+# English defaults/labels for the same catalog.  Seller-written
+# custom text is never machine-translated or silently replaced; only
+# built-in defaults switch language.
+TEXT_CATALOG_EN = {
+    "welcome": ("Start", "Welcome text", ""),
+    "rules": ("Start", "Rules", ""),
+    "faq": ("Support", "FAQ", ""),
+    "support_text": ("Support", "Support guide",
+                     "Choose a department and write your message; "
+                     "the reply will arrive in this bot."),
+    "pause_message": ("Sales", "Sales paused text",
+                      "⛔ Sales are paused for now; please try "
+                      "again shortly."),
+    "delivery_footer": ("Delivery", "Delivery footer",
+                        "✅ Your subscription is active; open the "
+                        "subscription link and set the DNS on your "
+                        "device."),
+    "buy_intro": ("Sales", "Buy section text",
+                  "Choose a gaming DNS plan:"),
+    "renew_intro": ("Sales", "Renew section text",
+                    "Choose the subscription to renew:"),
+    "trial_intro": ("Sales", "Free trial text",
+                    "Your free gaming DNS trial is ready."),
+    "wallet_intro": ("Account", "Wallet text", "👤 Your profile"),
+    "mysubs_intro": ("Account", "My subscriptions text",
+                     "🎮 Your DNS subscriptions"),
+    "orders_intro": ("Account", "Orders text", "🧾 Your orders"),
+    "tariff_intro": ("Sales", "Tariff text",
+                     "💎 Gaming DNS subscription tariffs"),
+    "education_intro": ("Guides", "Guides section text",
+                        "📚 DNS setup guides"),
+    "referral_intro": ("Account", "Referral text", "👥 Referral"),
+    "panel_intro": ("Panel", "Buy panel text",
+                    "👑 Pay-as-you-go reseller panel"),
+    "trust_intro": ("Trust", "Trust channel text",
+                    "✅ Successful purchases are posted to the "
+                    "trust channel."),
+}
 # Main menu stays short: only the primary actions. Renewal lives
 # in "اشتراک‌های من", trial/tariff in buy, orders/referral in the
 # wallet and faq/rules/trust in education.
@@ -494,6 +760,10 @@ MENU_LABELS = {
     "miniapp": "مینی‌اپ", "buy": "خرید اشتراک DNS",
     "mysubs": "اشتراک‌های من", "wallet": "کیف پول و شارژ",
     "education": "آموزش و راهنما", "support": "پشتیبانی"}
+MENU_LABELS_EN = {
+    "miniapp": "Mini App", "buy": "Buy DNS subscription",
+    "mysubs": "My subscriptions", "wallet": "Wallet & charge",
+    "education": "Guides & help", "support": "Support"}
 # Reaction picker: one side is the command/section, the other is
 # the emoji. Only sections that really trigger on a user message.
 REACTION_SECTIONS = (
@@ -503,6 +773,12 @@ REACTION_SECTIONS = (
     ("wallet", "👛 پیام کیف پول"),
     ("support", "💬 پیام پشتیبانی"),
     ("message", "✉️ هر پیام دیگر"))
+REACTION_LABELS_EN = {
+    "start": "🚀 Bot start (/start)", "buy": "🛒 Buy message",
+    "mysubs": "🎮 Subscription message",
+    "wallet": "👛 Wallet message",
+    "support": "💬 Support message",
+    "message": "✉️ Any other message"}
 REACTION_EMOJIS = ("❤", "🔥", "👍", "🎉", "😍", "👏", "🙏",
                    "💯", "⚡", "🏆", "😎", "🤩")
 PROFILE_FIELDS = ("id", "referral_code", "username", "subs",
@@ -512,6 +788,12 @@ PROFILE_LABELS = {
     "username": "یوزرنیم", "subs": "اشتراک DNS",
     "orders": "سفارش", "invited": "زیرمجموعه",
     "balance": "موجودی کیف پول", "transactions": "تراکنش‌های اخیر"}
+PROFILE_LABELS_EN = {
+    "id": "ID", "referral_code": "Referral code",
+    "username": "Username", "subs": "DNS subscriptions",
+    "orders": "Orders", "invited": "Referrals",
+    "balance": "Wallet balance",
+    "transactions": "Recent transactions"}
 BANNER_SECTIONS = ("start", "buy", "renew", "trial", "mysubs",
                    "wallet", "referral", "tariff", "education",
                    "support", "faq", "orders", "rules", "panel",
@@ -524,6 +806,14 @@ BANNER_LABELS = {
     "support": "پشتیبانی", "faq": "سؤالات متداول",
     "orders": "سفارش‌ها", "rules": "قوانین", "panel": "خرید پنل",
     "trust": "کانال اعتماد"}
+BANNER_LABELS_EN = {
+    "start": "Start", "buy": "Buy", "renew": "Renew",
+    "trial": "Free trial", "mysubs": "My subscriptions",
+    "wallet": "Wallet", "referral": "Referral",
+    "tariff": "Tariff", "education": "Guides",
+    "support": "Support", "faq": "FAQ", "orders": "Orders",
+    "rules": "Rules", "panel": "Buy panel",
+    "trust": "Trust channel"}
 
 CONFIG_DEFAULTS = {
     "pay_card": True,
@@ -576,7 +866,84 @@ CONFIG_DEFAULTS = {
 }
 
 
-def _clean_join_channel(raw):
+REMOVED_BOT_CONFIG_KEYS = frozenset((
+    "cap_alert_percent", "renew_cashback_percent",
+    "wholesale_min_amount"))
+UNKNOWN_CONFIG_BUDGET = 262144
+
+
+def _unknown_config_value(value, budget, depth=0):
+    """Deep-copy a JSON-like unknown config value within budget.
+
+    Unknown/future keys survive a downgrade-then-upgrade round trip
+    instead of being silently erased by normalize_bot_config().
+    Explicitly removed legacy keys are handled by the caller.
+    """
+    if depth > 6 or budget[0] <= 0:
+        return False, None
+    if value is None or isinstance(value, bool):
+        budget[0] -= 8
+        return True, value
+    if isinstance(value, int):
+        if abs(value) > 10 ** 18:
+            return False, None
+        budget[0] -= 24
+        return True, value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return False, None
+        budget[0] -= 24
+        return True, value
+    if isinstance(value, str):
+        if len(value) > 65536 or len(value) > budget[0]:
+            return False, None
+        budget[0] -= len(value) + 8
+        return True, value
+    if isinstance(value, list):
+        out = []
+        for item in value[:100]:
+            ok, clean = _unknown_config_value(item, budget, depth + 1)
+            if ok:
+                out.append(clean)
+            if budget[0] <= 0:
+                break
+        return True, out
+    if isinstance(value, dict):
+        out = {}
+        for key, item in list(value.items())[:100]:
+            if not isinstance(key, str) or not key or len(key) > 100 \
+                    or any(ord(ch) < 32 for ch in key):
+                continue
+            budget[0] -= len(key) + 8
+            ok, clean = _unknown_config_value(item, budget, depth + 1)
+            if ok:
+                out[key] = clean
+            if budget[0] <= 0:
+                break
+        return True, out
+    return False, None
+
+
+def _merge_unknown_config(dst, src, known, budget, removed=()):
+    if not isinstance(dst, dict) or not isinstance(src, dict):
+        return dst
+    known = set(known) | set(removed)
+    for key, value in src.items():
+        if key in known or key in dst:
+            continue
+        if not isinstance(key, str) or not key or len(key) > 100 \
+                or any(ord(ch) < 32 for ch in key):
+            continue
+        budget[0] -= len(key) + 8
+        ok, clean = _unknown_config_value(value, budget)
+        if ok:
+            dst[key] = clean
+        if budget[0] <= 0:
+            break
+    return dst
+
+
+def _clean_join_channel(raw, budget=None):
     if not isinstance(raw, dict):
         return None
     chat = str(raw.get("chat") or "").strip()
@@ -592,9 +959,13 @@ def _clean_join_channel(raw):
     if not link.startswith("https://t.me/"):
         link = "https://t.me/" + chat.lstrip("@") \
             if chat.startswith("@") else ""
-    return {"chat": chat,
-            "title": str(raw.get("title") or chat)[:80],
-            "link": link[:200]}
+    out = {"chat": chat,
+           "title": str(raw.get("title") or chat)[:80],
+           "link": link[:200]}
+    if budget is not None:
+        _merge_unknown_config(
+            out, raw, ("chat", "title", "link"), budget)
+    return out
 
 
 def validate_image_data(value, max_bytes=600 * 1024):
@@ -639,10 +1010,11 @@ def _banner_value(value):
 def normalize_bot_config(raw):
     cfg = dict(CONFIG_DEFAULTS)
     cfg["campaign"] = dict(CONFIG_DEFAULTS["campaign"])
-    if isinstance(raw, dict):
-        for key in CONFIG_DEFAULTS:
-            if key in raw:
-                cfg[key] = raw[key]
+    raw_source = raw if isinstance(raw, dict) else {}
+    budget = [UNKNOWN_CONFIG_BUDGET]
+    for key in CONFIG_DEFAULTS:
+        if key in raw_source:
+            cfg[key] = raw_source[key]
     cfg["miniapp_enabled"] = bool(cfg.get("miniapp_enabled", True))
     cfg["miniapp_button_text"] = str(
         cfg.get("miniapp_button_text") or "🚀 ورود به مینی‌اپ")[:40]
@@ -655,7 +1027,7 @@ def normalize_bot_config(raw):
     channels = []
     if isinstance(cfg["join_channels"], list):
         for item in cfg["join_channels"][:10]:
-            cleaned = _clean_join_channel(item)
+            cleaned = _clean_join_channel(item, budget)
             if cleaned and cleaned["chat"] not in \
                     [c["chat"] for c in channels]:
                 channels.append(cleaned)
@@ -675,13 +1047,13 @@ def normalize_bot_config(raw):
             return max(lo, min(hi, int(value)))
         except (TypeError, ValueError):
             return default
-    cfg["campaign"] = {
+    cfg["campaign"] = _merge_unknown_config({
         "enabled": bool(camp.get("enabled")),
         "percent": _int(camp.get("percent"), 0, 0, 100),
         "title": str(camp.get("title") or "")[:80],
         "starts_at": _int(camp.get("starts_at")),
         "ends_at": _int(camp.get("ends_at")),
-    }
+    }, camp, CONFIG_DEFAULTS["campaign"], budget)
     cfg["first_buy_percent"] = _int(cfg["first_buy_percent"], 0, 0, 100)
     cfg["min_charge"] = _int(cfg["min_charge"], 1000, 100, 10 ** 9)
     # min>max stays visible so save paths can reject it
@@ -708,9 +1080,10 @@ def normalize_bot_config(raw):
         cfg[key] = str(cfg[key] or "")[:2000]
     feats = cfg.get("features") if isinstance(
         cfg.get("features"), dict) else {}
-    cfg["features"] = {
+    cfg["features"] = _merge_unknown_config({
         key: bool(feats.get(key, default))
-        for key, default in CONFIG_DEFAULTS["features"].items()}
+        for key, default in CONFIG_DEFAULTS["features"].items()},
+        feats, CONFIG_DEFAULTS["features"], budget)
     if not cfg["features"]["miniapp"]:
         cfg["miniapp_enabled"] = False
     cfg["card_cashback_percent"] = _int(
@@ -740,7 +1113,9 @@ def normalize_bot_config(raw):
                 title = str(item.get("title") or "").strip()[:80]
                 body = str(item.get("body") or "").strip()[:3000]
                 if title and body:
-                    edu.append({"title": title, "body": body})
+                    edu.append(_merge_unknown_config(
+                        {"title": title, "body": body}, item,
+                        ("title", "body"), budget))
     cfg["education"] = edu
     rg = cfg.get("report_group") if isinstance(
         cfg.get("report_group"), dict) else {}
@@ -753,7 +1128,13 @@ def normalize_bot_config(raw):
             value = _int(rg["topics"].get(key), 0, 0, 10 ** 9)
             if value:
                 topics[key] = value
-    cfg["report_group"] = {"chat": chat, "topics": topics}
+    if isinstance(rg.get("topics"), dict):
+        _merge_unknown_config(
+            topics, rg["topics"],
+            ("purchase", "ticket", "error"), budget)
+    cfg["report_group"] = _merge_unknown_config(
+        {"chat": chat, "topics": topics}, rg,
+        ("chat", "topics"), budget)
     anti = cfg.get("antispam") if isinstance(
         cfg.get("antispam"), dict) else {}
     reactions = {}
@@ -765,16 +1146,18 @@ def normalize_bot_config(raw):
                 emoji = "❤"
             if key in known and emoji in REACTION_EMOJIS:
                 reactions[str(key)] = emoji
-    cfg["antispam"] = {
+    cfg["antispam"] = _merge_unknown_config({
         "max_messages": _int(anti.get("max_messages"), 0, 0, 1000),
         "window_seconds": _int(
             anti.get("window_seconds"), 60, 5, 86400),
-        "reactions": reactions}
+        "reactions": reactions}, anti,
+        ("max_messages", "window_seconds", "reactions"), budget)
     texts = cfg.get("custom_texts") if isinstance(
         cfg.get("custom_texts"), dict) else {}
-    cfg["custom_texts"] = {
+    cfg["custom_texts"] = _merge_unknown_config({
         key: str(texts.get(key) or "")[:8000]
-        for key in TEXT_CATALOG if str(texts.get(key) or "").strip()}
+        for key in TEXT_CATALOG if str(texts.get(key) or "").strip()},
+        texts, TEXT_CATALOG, budget)
     def _layout(raw, allowed, columns=False):
         raw = raw if isinstance(raw, dict) else {}
         order = []
@@ -787,7 +1170,8 @@ def normalize_bot_config(raw):
         out = {"order": order, "hidden": hidden}
         if columns:
             out["columns"] = _int(raw.get("columns"), 2, 1, 3)
-        return out
+        return _merge_unknown_config(
+            out, raw, ("order", "hidden", "columns"), budget)
     cfg["menu_layout"] = _layout(cfg.get("menu_layout"),
                                  MENU_ITEMS, columns=True)
     cfg["profile_layout"] = _layout(cfg.get("profile_layout"),
@@ -803,17 +1187,21 @@ def normalize_bot_config(raw):
         return value if value.startswith("https://") else ""
     styles_raw = app_raw.get("button_styles") if isinstance(
         app_raw.get("button_styles"), dict) else {}
-    cfg["appearance"] = {
+    button_styles = _merge_unknown_config({
+        key: value for key, value in styles_raw.items()
+        if key in MENU_ITEMS and value in (
+            "primary", "success", "danger")},
+        styles_raw, MENU_ITEMS, budget)
+    cfg["appearance"] = _merge_unknown_config({
         "button_style": style if style in (
             "default", "primary", "success", "danger") else "default",
-        "button_styles": {
-            key: value for key, value in styles_raw.items()
-            if key in MENU_ITEMS and value in (
-                "primary", "success", "danger")},
+        "button_styles": button_styles,
         "accent_color": accent.lower(),
         "logo_url": _banner_value(app_raw.get("logo_url")),
         "panel_logo_url": _banner_value(
-            app_raw.get("panel_logo_url"))}
+            app_raw.get("panel_logo_url"))}, app_raw,
+        ("button_style", "button_styles", "accent_color",
+         "logo_url", "panel_logo_url"), budget)
     banners = cfg.get("section_banners") if isinstance(
         cfg.get("section_banners"), dict) else {}
     kept, total = {}, 0
@@ -822,6 +1210,16 @@ def normalize_bot_config(raw):
         if value and total + len(value) <= BANNER_TOTAL_MAX:
             kept[key] = value
             total += len(value)
+    for key, value in banners.items():
+        if key in BANNER_SECTIONS or key in kept:
+            continue
+        if not isinstance(key, str) or not re.fullmatch(
+                r"[A-Za-z0-9_.-]{1,64}", key):
+            continue
+        clean = _banner_value(value)
+        if clean and total + len(clean) <= BANNER_TOTAL_MAX:
+            kept[key] = clean
+            total += len(clean)
     cfg["section_banners"] = kept
     trust_raw = cfg.get("trust_channel") if isinstance(
         cfg.get("trust_channel"), dict) else {}
@@ -835,16 +1233,306 @@ def normalize_bot_config(raw):
         "post_purchases": bool(
             trust_raw.get("post_purchases", True)),
         "show_button": bool(trust_raw.get("show_button", True))}
+    _merge_unknown_config(
+        cfg["trust_channel"], trust_raw,
+        ("enabled", "chat", "link", "title", "post_purchases",
+         "show_button"), budget)
     misc = cfg.get("misc") if isinstance(
         cfg.get("misc"), dict) else {}
-    cfg["misc"] = {
+    cfg["misc"] = _merge_unknown_config({
         "receipt_to_topic": bool(misc.get("receipt_to_topic")),
         "get_link_button": bool(misc.get("get_link_button", True)),
-        "show_errors": bool(misc.get("show_errors"))}
+        "show_errors": bool(misc.get("show_errors"))}, misc,
+        ("receipt_to_topic", "get_link_button", "show_errors"),
+        budget)
+    _merge_unknown_config(
+        cfg, raw_source, CONFIG_DEFAULTS, budget,
+        removed=REMOVED_BOT_CONFIG_KEYS)
+    for key in REMOVED_BOT_CONFIG_KEYS:
+        cfg.pop(key, None)
     return cfg
 
 
+def _table_exists(conn, table):
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name=?", (table,)).fetchone() is not None
+    except Exception:
+        return False
+
+
+def _table_columns(conn, table):
+    if not _table_exists(conn, table):
+        return set()
+    return {row[1] for row in conn.execute(
+        "PRAGMA table_info(%s)" % table).fetchall()}
+
+
+def cleanup_orphan_reseller_scopes(conn, scope=None):
+    """Remove/rehome data whose reseller scope no longer exists.
+
+    The panel delete flow already moves most buyer data to main;
+    this is the safety net for leftovers (config, admins, sessions,
+    scheduled broadcasts, code attempts, processed updates, daily
+    report keys and disabled gateways) and for a reseller row removed
+    outside that flow.  Money/history moves to main like the delete
+    flow; ephemeral scope state is deleted and gateways are
+    tombstoned, so a later reseller reusing the id inherits nothing.
+    Caller commits.
+    """
+    if not _table_exists(conn, "resellers"):
+        return []
+    existing = {row[0] for row in conn.execute(
+        "SELECT id FROM resellers").fetchall()}
+    if scope is not None:
+        scopes = [scope] if scope and scope != MAIN and \
+            scope not in existing and \
+            not str(scope).startswith("deleted:") else []
+    else:
+        found = set()
+        for table, column in (
+                ("sales_bot_config", "scope"),
+                ("sales_bot_admins", "scope"),
+                ("sales_bot_sessions", "scope"),
+                ("sales_scheduled_broadcasts", "scope"),
+                ("sales_code_attempts", "scope"),
+                ("sales_processed_updates", "scope"),
+                ("telegram_updates", "scope"),
+                ("sales_bot_users", "scope"),
+                ("sales_wallet_tx", "scope"),
+                ("sales_tickets", "scope"),
+                ("sales_orders", "owner"),
+                ("sales_offers", "owner"),
+                ("sales_discounts", "owner"),
+                ("sales_gift_codes", "owner"),
+                ("sales_reminders", "owner"),
+                ("dns_trial_claims", "scope"),
+                ("gateways", "owner_reseller_id"),
+                ("node_users", "reseller_id"),
+                ("sub_themes", "reseller_id"),
+                ("reseller_nodes", "reseller_id"),
+                ("reseller_sessions", "reseller_id")):
+            if column not in _table_columns(conn, table):
+                continue
+            for row in conn.execute(
+                    "SELECT DISTINCT %s FROM %s WHERE %s<>'' "
+                    "AND %s<>'main'" % (column, table, column,
+                                        column)).fetchall():
+                value = str(row[0] or "")
+                if value and value not in existing and \
+                        not value.startswith("deleted:"):
+                    found.add(value)
+        if _table_exists(conn, "settings"):
+            prefix = "dns_sales_daily_report_day:"
+            for row in conn.execute(
+                    "SELECT key FROM settings WHERE key LIKE ?",
+                    (prefix + "%",)).fetchall():
+                value = str(row[0])[len(prefix):]
+                if value and value not in existing:
+                    found.add(value)
+        scopes = sorted(found)
+    cleaned = []
+    for orphan in scopes:
+        tombstone = "deleted:" + orphan
+        # Buyer balances/history move to main (same as panel delete).
+        if _table_exists(conn, "sales_bot_users"):
+            for buyer in conn.execute(
+                    "SELECT * FROM sales_bot_users WHERE scope=?",
+                    (orphan,)).fetchall():
+                main_buyer = conn.execute(
+                    "SELECT * FROM sales_bot_users WHERE scope='main' "
+                    "AND telegram_user_id=?",
+                    (buyer["telegram_user_id"],)).fetchone()
+                if main_buyer is None:
+                    conn.execute(
+                        "UPDATE sales_bot_users SET scope='main' "
+                        "WHERE scope=? AND telegram_user_id=?",
+                        (orphan, buyer["telegram_user_id"]))
+                else:
+                    conn.execute(
+                        "UPDATE sales_bot_users SET balance=balance+? "
+                        "WHERE scope='main' AND telegram_user_id=?",
+                        (int(buyer["balance"] or 0),
+                         buyer["telegram_user_id"]))
+                    conn.execute(
+                        "DELETE FROM sales_bot_users WHERE scope=? "
+                        "AND telegram_user_id=?",
+                        (orphan, buyer["telegram_user_id"]))
+        for table in ("sales_wallet_tx", "sales_tickets",
+                      "sales_message_log"):
+            if "scope" in _table_columns(conn, table):
+                conn.execute(
+                    "UPDATE %s SET scope='main' WHERE scope=?" % table,
+                    (orphan,))
+        # Discounts/gifts/orders move to main without collisions.
+        if _table_exists(conn, "sales_discounts"):
+            for disc in conn.execute(
+                    "SELECT * FROM sales_discounts WHERE owner=?",
+                    (orphan,)).fetchall():
+                main_disc = conn.execute(
+                    "SELECT id FROM sales_discounts WHERE owner='main' "
+                    "AND code=?", (disc["code"],)).fetchone()
+                if main_disc is None:
+                    conn.execute(
+                        "UPDATE sales_discounts SET owner='main' "
+                        "WHERE id=?", (disc["id"],))
+                else:
+                    conn.execute(
+                        "UPDATE sales_discounts SET "
+                        "used_count=used_count+? WHERE id=?",
+                        (int(disc["used_count"] or 0), main_disc[0]))
+                    conn.execute(
+                        "DELETE FROM sales_discounts WHERE id=?",
+                        (disc["id"],))
+        if _table_exists(conn, "sales_gift_codes"):
+            for gift in conn.execute(
+                    "SELECT * FROM sales_gift_codes WHERE owner=?",
+                    (orphan,)).fetchall():
+                main_gift = conn.execute(
+                    "SELECT * FROM sales_gift_codes WHERE owner='main' "
+                    "AND code=?", (gift["code"],)).fetchone()
+                if main_gift is None:
+                    conn.execute(
+                        "UPDATE sales_gift_codes SET owner='main' "
+                        "WHERE id=?", (gift["id"],))
+                elif int(main_gift["amount"] or 0) == \
+                        int(gift["amount"] or 0):
+                    conn.execute(
+                        "UPDATE sales_gift_codes SET "
+                        "max_uses=max_uses+?,used_count=used_count+? "
+                        "WHERE id=?",
+                        (int(gift["max_uses"] or 0),
+                         int(gift["used_count"] or 0), main_gift["id"]))
+                    if _table_exists(conn, "sales_gift_redemptions"):
+                        conn.execute(
+                            "UPDATE sales_gift_redemptions SET "
+                            "code_id=? WHERE code_id=? AND "
+                            "telegram_user_id NOT IN (SELECT "
+                            "telegram_user_id FROM "
+                            "sales_gift_redemptions WHERE code_id=?)",
+                            (main_gift["id"], gift["id"],
+                             main_gift["id"]))
+                        conn.execute(
+                            "DELETE FROM sales_gift_redemptions "
+                            "WHERE code_id=?", (gift["id"],))
+                    conn.execute(
+                        "DELETE FROM sales_gift_codes WHERE id=?",
+                        (gift["id"],))
+                else:
+                    conn.execute(
+                        "UPDATE sales_gift_codes SET owner='main',"
+                        "code=? WHERE id=?",
+                        ("%s-%s" % (gift["code"], gift["id"][:6]),
+                         gift["id"]))
+        if _table_exists(conn, "sales_orders"):
+            for order in conn.execute(
+                    "SELECT id,payment_method,gateway_txn FROM "
+                    "sales_orders WHERE owner=? AND gateway_txn<>''",
+                    (orphan,)).fetchall():
+                if not conn.execute(
+                        "SELECT 1 FROM sales_orders WHERE owner='main' "
+                        "AND payment_method=? AND gateway_txn=?",
+                        (order["payment_method"],
+                         order["gateway_txn"])).fetchone():
+                    continue
+                candidate = "%s#dup-%s" % (
+                    order["gateway_txn"], order["id"])
+                while conn.execute(
+                        "SELECT 1 FROM sales_orders WHERE "
+                        "payment_method=? AND gateway_txn=? AND id<>? "
+                        "AND owner IN ('main',?)",
+                        (order["payment_method"], candidate,
+                         order["id"], orphan)).fetchone():
+                    candidate += "#dup"
+                conn.execute(
+                    "UPDATE sales_orders SET gateway_txn=? WHERE id=?",
+                    (candidate, order["id"]))
+            conn.execute(
+                "UPDATE sales_orders SET owner='main' WHERE owner=?",
+                (orphan,))
+            for column in ("renew_reseller_id",
+                           "provisioned_reseller_id"):
+                if column in _table_columns(conn, "sales_orders"):
+                    conn.execute(
+                        "UPDATE sales_orders SET %s='' WHERE %s=?"
+                        % (column, column), (orphan,))
+        if _table_exists(conn, "node_users"):
+            conn.execute(
+                "UPDATE node_users SET reseller_id='' "
+                "WHERE reseller_id=?", (orphan,))
+        if _table_exists(conn, "dns_trial_claims"):
+            conn.execute(
+                "INSERT OR IGNORE INTO dns_trial_claims(scope,"
+                "telegram_user_id,user_id,created_at) SELECT 'main',"
+                "telegram_user_id,user_id,created_at FROM "
+                "dns_trial_claims WHERE scope=?", (orphan,))
+        # Gateways never become master or a new reseller's gateway.
+        if "owner_reseller_id" in _table_columns(conn, "gateways"):
+            if _table_exists(conn, "gateway_join_codes"):
+                conn.execute(
+                    "UPDATE gateway_join_codes SET revoked_at=? "
+                    "WHERE gateway_id IN (SELECT id FROM gateways "
+                    "WHERE owner_reseller_id=?) AND used_at IS NULL "
+                    "AND revoked_at IS NULL",
+                    (int(time.time()), orphan))
+            columns = _table_columns(conn, "gateways")
+            clears = [name for name in (
+                "credential_hash", "provisional_credential_hash",
+                "provisional_credential_enc", "pending_credential_enc",
+                "prev_credential_hash") if name in columns]
+            assignments = ["owner_reseller_id=?", "enabled=0"]
+            assignments += ["%s=''" % name for name in clears]
+            conn.execute(
+                "UPDATE gateways SET %s WHERE owner_reseller_id=?"
+                % ",".join(assignments), (tombstone, orphan))
+        if _table_exists(conn, "sales_broadcast_claims") and \
+                _table_exists(conn, "sales_scheduled_broadcasts"):
+            conn.execute(
+                "DELETE FROM sales_broadcast_claims WHERE id IN "
+                "(SELECT id FROM sales_scheduled_broadcasts "
+                "WHERE scope=?)", (orphan,))
+        for table, column in (
+                ("sales_offers", "owner"),
+                ("sales_reminders", "owner"),
+                ("dns_trial_claims", "scope"),
+                ("sales_bot_config", "scope"),
+                ("sales_bot_admins", "scope"),
+                ("sales_admin_log", "scope"),
+                ("sales_bot_sessions", "scope"),
+                ("miniapp_sessions", "scope"),
+                ("miniapp_idempotency", "scope"),
+                ("sales_scheduled_broadcasts", "scope"),
+                ("sales_code_attempts", "scope"),
+                ("sales_processed_updates", "scope"),
+                ("telegram_updates", "scope"),
+                ("sales_auto_receipt_attempts", "scope"),
+                ("reseller_nodes", "reseller_id"),
+                ("reseller_sessions", "reseller_id"),
+                ("reseller_wallets", "reseller_id"),
+                ("reseller_wallet_tx", "reseller_id"),
+                ("reseller_user_billing", "reseller_id")):
+            if column in _table_columns(conn, table):
+                conn.execute(
+                    "DELETE FROM %s WHERE %s=?" % (table, column),
+                    (orphan,))
+        if _table_exists(conn, "sub_themes"):
+            conn.execute(
+                "DELETE FROM sub_themes WHERE owner_type='reseller' "
+                "AND reseller_id=?", (orphan,))
+        if _table_exists(conn, "settings"):
+            conn.execute(
+                "DELETE FROM settings WHERE key=?",
+                ("dns_sales_daily_report_day:" + orphan,))
+        cleaned.append(orphan)
+    return cleaned
+
+
 def bot_config(conn, scope):
+    if scope != MAIN:
+        # A deleted reseller's config must not resurrect if the id
+        # is ever reused.
+        cleanup_orphan_reseller_scopes(conn, scope)
     try:
         row = conn.execute(
             "SELECT config_json FROM sales_bot_config WHERE scope=?",
@@ -861,6 +1549,8 @@ def bot_config(conn, scope):
 
 
 def save_bot_config(conn, scope, cfg, now=None):
+    if scope != MAIN and cleanup_orphan_reseller_scopes(conn, scope):
+        return normalize_bot_config({})
     cfg = normalize_bot_config(cfg)
     conn.execute(
         "INSERT INTO sales_bot_config(scope,config_json,updated_at) "
@@ -955,7 +1645,7 @@ def first_buy_off(conn, settings, user_id, price):
     return max(0, min(int(price), int(price) * percent // 100))
 
 
-def payment_methods(settings, kind="dns"):
+def payment_methods(settings, kind="dns", lang="fa"):
     """Enabled payment methods for a buyer right now.
 
     Returns list of ('card', label) / ('gateway:<id>', label) /
@@ -967,14 +1657,14 @@ def payment_methods(settings, kind="dns"):
     cfg = settings.get("config") or normalize_bot_config({})
     methods = []
     if cfg.get("pay_card") and valid_card(settings.get("card_number")):
-        methods.append(("card", "کارت‌به‌کارت"))
+        methods.append(("card", "کارت‌به‌کارت" if lang == "fa" else "Card-to-card"))
     import gateways as gw
     for gw_id, label in gw.enabled_gateways(
-            settings.get("gateways") or {}):
+            settings.get("gateways") or {}, lang):
         methods.append(("gateway:" + gw_id, label))
     if kind not in ("wallet", "panel_wallet") and \
             feature_on(settings, "wallet"):
-        methods.append(("wallet", "کیف پول"))
+        methods.append(("wallet", "کیف پول" if lang == "fa" else "Wallet"))
     return methods
 
 
@@ -1380,16 +2070,65 @@ def apply_cashback(app, conn, order):
     return amount
 
 
+AUTO_RECEIPT_MAX_ATTEMPTS = 12
+AUTO_RECEIPT_SCAN_LIMIT = 100
+AUTO_RECEIPT_APPROVE_LIMIT = 20
+
+
+def _ensure_auto_receipt_attempts(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS sales_auto_receipt_attempts("
+        "order_id TEXT PRIMARY KEY,scope TEXT NOT NULL,"
+        "attempts INTEGER NOT NULL DEFAULT 0,"
+        "last_attempt_at INTEGER NOT NULL DEFAULT 0,"
+        "next_retry_at INTEGER NOT NULL DEFAULT 0,"
+        "last_error TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS "
+        "idx_sales_auto_receipt_retry ON "
+        "sales_auto_receipt_attempts(scope,next_retry_at)")
+
+
+def _auto_receipt_error(exc):
+    text = "%s: %s" % (type(exc).__name__, exc)
+    text = re.sub(r"\d{3,}:[A-Za-z0-9_-]{3,}",
+                  "[redacted]", text)
+    text = re.sub(
+        r"(?i)\b(token|password|secret|api[_-]?key|"
+        r"authorization)\s*[:=]\s*[^\s,;]+",
+        r"\1=[redacted]", text)
+    text = re.sub(r"(?i)\bBearer\s+[^\s,;]+",
+                  "Bearer [redacted]", text)
+    text = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[redacted]",
+                  text)
+    text = re.sub(r"\b[A-Za-z0-9_+/=-]{48,}\b", "[redacted]", text)
+    return " ".join(text.split())[:300]
+
+
 def process_auto_receipts(app, conn, transport=None):
     """Approve card receipts per card_review_mode; no cron needed.
 
     The auto timer runs from receipt_submitted_at (when the current
     receipt arrived), never from created_at: a receipt resubmitted
-    after rejection waits the full card_auto_minutes again. Also
-    sweeps expired unpaid-gateway discount reservations.
+    after rejection waits the full card_auto_minutes again.  A
+    failing order is backed off (1m doubling to 6h, capped at
+    AUTO_RECEIPT_MAX_ATTEMPTS) and logged, and the scan continues
+    past it in the same run, so poison orders cannot starve the
+    queue.  Also sweeps expired discount reservations and orphan
+    reseller scopes.
     """
-    if release_expired_discount_reservations(conn, now=app.now()):
+    now = app.now()
+    _ensure_auto_receipt_attempts(conn)
+    if cleanup_orphan_reseller_scopes(conn):
         conn.commit()
+    if release_expired_discount_reservations(conn, now=now):
+        conn.commit()
+    # Attempts for decided/deleted orders are dead weight.
+    conn.execute(
+        "DELETE FROM sales_auto_receipt_attempts WHERE order_id "
+        "NOT IN (SELECT id FROM sales_orders WHERE "
+        "status='pending')")
+    conn.commit()
     done = 0
     scopes = [MAIN] + [r["id"] for r in conn.execute(
         "SELECT id FROM resellers WHERE bot_enabled=1").fetchall()]
@@ -1401,36 +2140,109 @@ def process_auto_receipts(app, conn, transport=None):
         mode = cfg.get("card_review_mode") or "manual"
         if mode == "manual":
             continue
-        cutoff = app.now() if mode == "none" else \
-            app.now() - int(cfg.get("card_auto_minutes") or 30) * 60
-        rows = conn.execute(
-            "SELECT * FROM sales_orders WHERE owner=? AND "
-            "status='pending' AND payment_method IN "
-            "('card','split:card') AND "
-            "COALESCE(receipt_submitted_at,created_at)<=? AND "
-            "(receipt_file_id<>'' OR receipt_text<>'') "
-            "ORDER BY COALESCE(receipt_submitted_at,created_at) "
-            "LIMIT 20",
-            (scope, cutoff)).fetchall()
+        cutoff = now if mode == "none" else \
+            now - int(cfg.get("card_auto_minutes") or 30) * 60
         bot = DnsSalesBot(app, scope, transport=transport)
-        for order in rows:
-            try:
-                _order, text = approve_order(
-                    app, conn, order["id"], "auto-receipt")
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                continue
-            done += 1
-            post_trust_purchase(app, conn, _order)
-            if settings.get("token") and text:
+        approved = 0
+        scanned = 0
+        attempted = set()
+        while approved < AUTO_RECEIPT_APPROVE_LIMIT and \
+                scanned < AUTO_RECEIPT_SCAN_LIMIT:
+            exclude = ""
+            args = [scope, cutoff, now, AUTO_RECEIPT_MAX_ATTEMPTS]
+            if attempted:
+                exclude = " AND o.id NOT IN (%s)" % ",".join(
+                    "?" * len(attempted))
+                args.extend(sorted(attempted))
+            limit = min(20, AUTO_RECEIPT_SCAN_LIMIT - scanned)
+            args.append(limit)
+            rows = conn.execute(
+                "SELECT o.*,COALESCE(a.attempts,0) AS "
+                "auto_attempts FROM sales_orders o LEFT JOIN "
+                "sales_auto_receipt_attempts a ON a.order_id=o.id "
+                "WHERE o.owner=? AND o.status='pending' AND "
+                "o.payment_method IN ('card','split:card') AND "
+                "COALESCE(o.receipt_submitted_at,o.created_at)<=? "
+                "AND (o.receipt_file_id<>'' OR o.receipt_text<>'') "
+                "AND COALESCE(a.next_retry_at,0)<=? AND "
+                "COALESCE(a.attempts,0)<?" + exclude +
+                " ORDER BY COALESCE(a.next_retry_at,0),"
+                "COALESCE(o.receipt_submitted_at,o.created_at),o.id "
+                "LIMIT ?", args).fetchall()
+            if not rows:
+                break
+            for order in rows:
+                if approved >= AUTO_RECEIPT_APPROVE_LIMIT or \
+                        scanned >= AUTO_RECEIPT_SCAN_LIMIT:
+                    break
+                scanned += 1
+                attempted.add(order["id"])
+                buyer = conn.execute(
+                    "SELECT lang FROM sales_bot_users WHERE scope=? "
+                    "AND telegram_user_id=?",
+                    (scope, str(order["telegram_user_id"]))).fetchone()
+                lang = buyer[0] if buyer and buyer[0] in ("fa", "en") \
+                    else "fa"
                 try:
-                    bot.send(settings["token"],
-                             order["telegram_user_id"], text)
-                except Exception:
-                    pass
+                    _order, text = approve_order(
+                        app, conn, order["id"], "auto-receipt",
+                        lang=lang)
+                    conn.execute(
+                        "DELETE FROM sales_auto_receipt_attempts "
+                        "WHERE order_id=?", (order["id"],))
+                    conn.commit()
+                except Exception as exc:
+                    conn.rollback()
+                    fresh = conn.execute(
+                        "SELECT status FROM sales_orders WHERE id=?",
+                        (order["id"],)).fetchone()
+                    if fresh is None or fresh[0] != "pending":
+                        conn.execute(
+                            "DELETE FROM "
+                            "sales_auto_receipt_attempts WHERE "
+                            "order_id=?", (order["id"],))
+                        conn.commit()
+                        continue
+                    attempts = int(order["auto_attempts"] or 0) + 1
+                    delay = min(6 * 3600,
+                                60 * (2 ** min(attempts - 1, 9)))
+                    next_retry = now + delay \
+                        if attempts < AUTO_RECEIPT_MAX_ATTEMPTS else 0
+                    error = _auto_receipt_error(exc)
+                    _ensure_auto_receipt_attempts(conn)
+                    conn.execute(
+                        "INSERT INTO sales_auto_receipt_attempts("
+                        "order_id,scope,attempts,last_attempt_at,"
+                        "next_retry_at,last_error) VALUES(?,?,?,?,?,?) "
+                        "ON CONFLICT(order_id) DO UPDATE SET "
+                        "scope=excluded.scope,"
+                        "attempts=excluded.attempts,"
+                        "last_attempt_at=excluded.last_attempt_at,"
+                        "next_retry_at=excluded.next_retry_at,"
+                        "last_error=excluded.last_error",
+                        (order["id"], scope, attempts, now,
+                         next_retry, error))
+                    log_admin(
+                        conn, scope, "auto-receipt",
+                        "auto_receipt_error",
+                        "%s attempt %d/%d next=%s %s" % (
+                            order_code(order["id"]), attempts,
+                            AUTO_RECEIPT_MAX_ATTEMPTS,
+                            fmt_jalali_ts(next_retry, "en")
+                            if next_retry else "manual", error),
+                        now=now)
+                    conn.commit()
+                    continue
+                approved += 1
+                done += 1
+                post_trust_purchase(app, conn, _order)
+                if settings.get("token") and text:
+                    try:
+                        bot.send(settings["token"],
+                                 order["telegram_user_id"], text)
+                    except Exception:
+                        pass
     return done
-
 
 
 def search_buyers(conn, scope, query, limit=10):
@@ -1479,7 +2291,7 @@ def orders_csv(conn, scope):
         # buyer/offer text must not become a spreadsheet formula.
         writer.writerow([master.csv_safe(value) for value in [
             order_code(order["id"]),
-            master.fmt_ts(order["created_at"]), order["kind"],
+            fmt_jalali_ts(order["created_at"], "en"), order["kind"],
             order["offer_title"] or order["kind"],
             order["telegram_user_id"], order["telegram_username"],
             order["price"], order["status"],
@@ -1489,10 +2301,21 @@ def orders_csv(conn, scope):
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
-def test_gateway(app, conn, scope, gateway_id):
+
+def buyer_lang(conn, scope, telegram_user_id):
+    try:
+        row = conn.execute(
+            "SELECT lang FROM sales_bot_users WHERE scope=? AND "
+            "telegram_user_id=?",
+            (scope, str(telegram_user_id))).fetchone()
+    except Exception:
+        return "fa"
+    return "en" if row and row["lang"] == "en" else "fa"
+
+def test_gateway(app, conn, scope, gateway_id, lang="fa"):
     """Create a minimal test payment link; no order is created.
 
-    Returns (ok, message_fa). The link only proves the merchant
+    Returns (ok, message). The link only proves the merchant
     credentials work; the admin is told not to pay it.
     """
     import gateways as gw
@@ -1500,21 +2323,33 @@ def test_gateway(app, conn, scope, gateway_id):
     config = ((settings or {}).get("gateways") or {}).get(
         gateway_id) or {}
     if gateway_id not in gw.GATEWAYS:
-        return False, "درگاه شناخته‌شده نیست."
+        return False, ("درگاه شناخته‌شده نیست." if lang == "fa"
+                       else "Unknown gateway.")
     if not config.get("enabled"):
-        return False, "این درگاه خاموش است؛ اول روشنش کنید."
+        return False, ("این درگاه خاموش است؛ اول روشنش کنید."
+                       if lang == "fa" else
+                       "This gateway is off; enable it first.")
     if not gw._configured(gateway_id, config):
-        return False, "اطلاعات مرچنت این درگاه کامل نیست."
+        return False, ("اطلاعات مرچنت این درگاه کامل نیست."
+                       if lang == "fa" else
+                       "Merchant credentials are incomplete.")
     callback = gateway_callback_url(
         app, conn, scope, gateway_id, "test")
     try:
         result = gw.create_payment(
             gateway_id, config, 1000,
             "test-%s-%d" % (scope, app.now()), callback,
-            http=app.gateway_http())
+            http=app.gateway_http(), lang=lang)
     except Exception as exc:
-        return False, "تست درگاه ناموفق بود: %s" % str(exc)[:200]
+        return False, (("تست درگاه ناموفق بود: %s" % str(exc)[:200])
+                       if lang == "fa" else
+                       ("Gateway test failed: %s" % str(exc)[:200]))
     url = result[0] if result else ""
+    if lang != "fa":
+        return True, ("✅ Gateway responded and a test link "
+                      "was created"
+                      + (":\n" + url if url else "")
+                      + "\nThis link is only a test; do not pay it.")
     return True, ("✅ درگاه پاسخ داد و لینک تست ساخته شد"
                   + (":\n" + url if url else "")
                   + "\nاین لینک فقط برای تست است؛ پرداختش نکنید.")
@@ -1611,10 +2446,12 @@ def reaction_section_for(text):
     return "message"
 
 
-def offer_category(offer):
+def offer_category(offer, lang="fa"):
     cat = (offer["category"] if "category" in offer.keys()
            else "") or ""
-    return "گیمینگ" if cat == "عمده" else cat
+    if not cat:
+        return ""
+    return category_label(cat, lang)
 
 
 def offer_price(conn, offer):
@@ -1755,43 +2592,56 @@ def _clean_legacy_text(value):
 
 def rules_text(settings, lang):
     custom = _clean_legacy_text(settings.get("rules")).strip()
-    if custom:
+    if custom and custom not in (DEFAULT_RULES_FA, DEFAULT_RULES_EN):
         return custom
     return DEFAULT_RULES_FA if lang == "fa" else DEFAULT_RULES_EN
 
 
 def faq_text(settings, lang):
     custom = _clean_legacy_text(settings.get("faq")).strip()
-    if custom:
+    if custom and custom not in (DEFAULT_FAQ_FA, DEFAULT_FAQ_EN):
         return custom
     return DEFAULT_FAQ_FA if lang == "fa" else DEFAULT_FAQ_EN
 
 
 def welcome_text(settings, lang):
     custom = _clean_legacy_text(settings.get("welcome")).strip()
-    if custom:
+    brand = settings.get("brand") or ""
+    defaults = {
+        "سلام! به ربات فروش %s خوش آمدید." % brand,
+        "Hello! Welcome to the %s sales bot." % brand}
+    if custom and custom not in defaults:
         return custom
     if lang == "fa":
-        return "سلام! به ربات فروش %s خوش آمدید." % settings["brand"]
-    return "Hello! Welcome to the %s sales bot." % settings["brand"]
+        return "سلام! به ربات فروش %s خوش آمدید." % brand
+    return "Hello! Welcome to the %s sales bot." % brand
 
 
-def custom_text(settings, key):
+def custom_text(settings, key, lang="fa"):
     cfg = (settings or {}).get("config") or {}
     value = str((cfg.get("custom_texts") or {}).get(key)
                 or "").strip()
+    catalog = TEXT_CATALOG if lang == "fa" else TEXT_CATALOG_EN
+    other = TEXT_CATALOG_EN if lang == "fa" else TEXT_CATALOG
     if value:
+        # A stored built-in default follows the buyer language;
+        # seller-written text is returned exactly as written.
+        if value == other.get(key, ("", "", ""))[2] and \
+                catalog.get(key, ("", "", ""))[2]:
+            return catalog[key][2]
         return value
     if key == "welcome":
-        return welcome_text(settings, "fa")
+        return welcome_text(settings, lang)
     if key == "rules":
-        return rules_text(settings, "fa")
+        return rules_text(settings, lang)
     if key == "faq":
-        return faq_text(settings, "fa")
+        return faq_text(settings, lang)
     if key in ("support_text", "pause_message", "delivery_footer"):
-        return str(cfg.get(key) or "").strip() or \
-            TEXT_CATALOG[key][2]
-    return TEXT_CATALOG.get(key, ("", "", ""))[2]
+        stored = str(cfg.get(key) or "").strip()
+        if stored and stored != other[key][2]:
+            return stored
+        return catalog[key][2]
+    return catalog.get(key, ("", "", ""))[2]
 
 
 def styled_button(settings, button, key=None):
@@ -1814,6 +2664,127 @@ def section_banner(settings, section):
         return settings.get("banner") or (
             (cfg.get("appearance") or {}).get("logo_url") or "")
     return ""
+
+
+_DEPARTMENT_LABELS_EN = {
+    "فروش": "Sales", "فنی DNS": "Technical DNS",
+    "مالی": "Finance", "پشتیبانی": "Support",
+}
+
+
+def department_label(department, lang="fa"):
+    department = str(department or "")
+    if lang == "fa":
+        return department
+    return _DEPARTMENT_LABELS_EN.get(department, department)
+
+
+def category_label(category, lang="fa"):
+    category = str(category or "")
+    if category in ("", "عمده"):
+        category = "گیمینگ"
+    if lang != "fa" and category == "گیمینگ":
+        return "Gaming"
+    return category
+
+
+_BUYER_ERRORS_EN = {
+    "متن تیکت را بنویسید.": "Write your ticket message.",
+    "مبلغ انتقال باید بیشتر از صفر باشد.":
+        "Transfer amount must be greater than zero.",
+    "به خودتان نمی‌توانید انتقال دهید.":
+        "You cannot transfer to yourself.",
+    "گیرنده در این ربات پیدا نشد؛ اول باید ربات را استارت کند.":
+        "Recipient not found; they must start this bot first.",
+    "ظرفیت فروش پنل تمام شده است.": "Panel sales capacity is full.",
+    "سقف فروش پنل تکمیل شده است.": "Panel sales cap reached.",
+    "ساخت نام کاربری انجام نشد؛ دوباره تلاش کنید.":
+        "Could not create a username; please try again.",
+    "این سرور به پنل شما اختصاص داده نشده است.":
+        "This server is not assigned to your panel.",
+    "این پلن دیگر مجاز نیست و تمدید با آن ممکن نیست.":
+        "This plan is no longer allowed; renewal is blocked.",
+    "این پلن برای پنل شما مجاز نیست.":
+        "This plan is not allowed for your panel.",
+    "این سرور غیرفعال یا در انتظار تأیید است.":
+        "This server is disabled or pending approval.",
+    "سقف تعداد کاربر پنل شما پر شده است.":
+        "Your panel user cap is reached.",
+    "ساخت اشتراک با محدودیت پنل روبه‌رو شد؛ با پشتیبانی در تماس باشید.":
+        "Subscription creation hit a panel limit; contact support.",
+    "پنل نمایندگی فعال نیست.": "The reseller panel is not active.",
+    "موجودی کیف پول پنل تمام شده است.":
+        "The panel wallet balance is empty.",
+    "اشتراک پیدا نشد.": "Subscription not found.",
+    "این اشتراک متعلق به خریدار دیگری است.":
+        "This subscription belongs to another buyer.",
+    "فعلاً سروری برای ساخت اشتراک در دسترس نیست؛ کمی بعد دوباره تلاش کنید.":
+        "No server is available right now; try again shortly.",
+    "موجودی کیف پول کافی نیست.": "Insufficient wallet balance.",
+    "کد تخفیف معتبر نیست یا ظرفیت استفاده‌اش تمام شده است.":
+        "Discount code is invalid or fully used.",
+    "این محصول فعلاً برای فروش فعال نیست.":
+        "This product is not currently on sale.",
+    "مبلغ سفارش معتبر نیست.": "Invalid order amount.",
+    "سفارش در انتظار شما زیاد است؛ اول تکلیف آن‌ها مشخص شود.":
+        "You have too many pending orders.",
+    "این رسید قبلاً برای سفارش دیگری ثبت شده است؛ رسید تازه بفرستید.":
+        "This receipt was already used for another order.",
+    "ظرفیت این پلن تمام شده است.": "This plan is sold out.",
+    "تخفیف خرید اول قبلاً استفاده شده است.":
+        "The first-purchase discount was already used.",
+    "شارژ کیف پول با پرداخت ترکیبی ممکن نیست.":
+        "Split payment is not available for wallet charges.",
+    "روش پرداخت ترکیبی معتبر نیست.": "Invalid split payment method.",
+    "پرداخت ترکیبی وقتی ممکن است که موجودی کیف پول بیشتر از صفر و کمتر از مبلغ سفارش باشد.":
+        "Split payment needs a wallet balance above zero and below the order amount.",
+    "سهم کیف پول معتبر نیست.": "Invalid wallet share.",
+    "مبلغ شارژ معتبر نیست.": "Invalid charge amount.",
+    "پنل پیدا نشد.": "Panel not found.",
+    "سفارش پیدا نشد.": "Order not found.",
+    "این سفارش در انتظار تأیید نیست.":
+        "This order is not awaiting approval.",
+    "این سفارش در حال تأیید است.": "This order is being approved.",
+    "این پلن دیگر وجود ندارد.": "This plan no longer exists.",
+    "شارژ کیف پول پنل فقط در ربات اصلی است.":
+        "Panel wallet charging is only in the main bot.",
+    "فروش پنل فقط در ربات اصلی است.":
+        "Panel sales are only in the main bot.",
+    "کد هدیه معتبر نیست.": "Invalid gift code.",
+    "این کد هدیه قبلاً استفاده شده است.":
+        "This gift code was already used.",
+}
+
+
+def buyer_error_text(error, lang="fa"):
+    """Buyer-safe error in the buyer's language.
+
+    Internal ProvisionError messages are Persian; known ones are
+    translated exactly and an unknown Persian message becomes a
+    generic English failure instead of leaking into an EN chat.
+    """
+    text = str(error or "").strip()
+    if lang == "fa":
+        return text
+    if text in _BUYER_ERRORS_EN:
+        return _BUYER_ERRORS_EN[text]
+    match = re.fullmatch(
+        r"برای ساخت پنل حداقل ([\d,]+) تومان موجودی در کیف پول "
+        r"ربات لازم است؛ موجودی شما ([\d,]+) تومان است\. اول کیف "
+        r"پول ربات را شارژ کنید\.", text)
+    if match:
+        return ("Creating a panel needs at least %s Toman in "
+                "your bot wallet; your balance is %s Toman. "
+                "Charge the bot wallet first."
+                % match.groups())
+    match = re.fullmatch(
+        r"حداقل شارژ کیف پول پنل ([\d,]+) تومان است\.", text)
+    if match:
+        return ("Minimum panel wallet charge is %s Toman."
+                % match.group(1))
+    if any("\u0600" <= ch <= "\u06ff" for ch in text):
+        return "The operation could not be completed; please try again."
+    return text
 
 
 def trust_channel(settings):
@@ -1908,8 +2879,7 @@ def offer_summary(offer, lang="fa", price=None):
     if offer["kind"] == "dns":
         parts.append(master.plan_label(offer["plan"], lang))
         cap = int(offer["traffic_cap_bytes"] or 0)
-        parts.append(("%s GB" % (cap // GB)) if cap else
-                     ("نامحدود" if lang == "fa" else "unlimited"))
+        parts.append(format_traffic_cap(cap, lang))
     else:
         if offer["max_users"]:
             parts.append(("%d کاربر" % offer["max_users"])
@@ -1917,7 +2887,7 @@ def offer_summary(offer, lang="fa", price=None):
                          ("%d users" % offer["max_users"]))
         cap = int(offer["traffic_cap_bytes"] or 0)
         if cap:
-            parts.append("%s GB" % (cap // GB))
+            parts.append(format_traffic_cap(cap, lang))
         plans = master.normalize_allowed_plans(
             offer["allowed_plans"], fallback=offer["plan"])
         parts.append(master.plan_labels(plans, lang))
@@ -1971,12 +2941,17 @@ def parse_offer_form(form, owner, kind, conn=None):
     if price <= 0:
         return None, "price"
     try:
-        cap_gb = float(_norm(form.get("traffic_cap_gb"))
-                       .replace(",", "") or 0)
-    except ValueError:
+        cap_gb = decimal.Decimal(
+            _norm(form.get("traffic_cap_gb")).replace(",", "")
+            or "0")
+    except decimal.InvalidOperation:
         return None, "traffic_cap"
-    if cap_gb < 0:
+    if not cap_gb.is_finite() or cap_gb < 0 or cap_gb > 10 ** 9:
         return None, "traffic_cap"
+    with decimal.localcontext() as ctx:
+        ctx.prec = 50
+        cap_bytes = int((cap_gb * GB).to_integral_value(
+            rounding=decimal.ROUND_HALF_UP))
     raw_clients = _norm(form.get("max_clients") or "1")
     if not raw_clients.isdigit():
         return None, "max_clients"
@@ -1988,7 +2963,7 @@ def parse_offer_form(form, owner, kind, conn=None):
         "title_fa": title_fa, "title_en": title_en,
         "plan": plan, "allowed_plans": json.dumps(allowed),
         "duration_months": months, "duration_days": days,
-        "traffic_cap_bytes": int(cap_gb * GB),
+        "traffic_cap_bytes": cap_bytes,
         "max_users": max(0, _int("max_users", 10 ** 6)),
         "max_clients": max_clients,
         "price": price,
@@ -2367,11 +3342,10 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
     # gateway_dns_pair already falls back to last_reported_ip,
     # so bot delivery shows the same primary as every surface.
     dns_addr = master.gateway_dns_pair(gateway)[0]
-    expires = master.fmt_ts(user["expires_at"]) \
+    expires = fmt_jalali_ts(user["expires_at"], lang) \
         if user["expires_at"] else "—"
     cap = int(user["traffic_cap_bytes"] or 0)
-    cap_text = ("%s GB" % (cap // GB)) if cap else \
-        ("نامحدود" if lang == "fa" else "unlimited")
+    cap_text = format_traffic_cap(cap, lang)
     if lang == "fa":
         lines = [
             "✅ اشتراک DNS شما فعال شد.",
@@ -2429,7 +3403,7 @@ def reseller_delivery_text(app, conn, reseller, username, password,
         if wallet is not None else "0"
     _wallet, active = master.reseller_wallet_state(
         conn, reseller, app.now())
-    expires = master.fmt_ts(reseller["expires_at"]) \
+    expires = fmt_jalali_ts(reseller["expires_at"], lang) \
         if reseller["expires_at"] else "—"
     if lang == "fa":
         lines = ["👑 <b>پنل شما آماده است</b>",
@@ -3165,11 +4139,17 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
         wallet, _credited = master.credit_reseller_wallet(
             conn, reseller["id"], int(order["price"] or 0),
             kind="charge", order_id=order_id, now=now)
-        text = ("✅ کیف پول پنل شما شارژ شد.\nمبلغ: %s\n"
-                "موجودی کیف پول پنل: %s تومان"
-                % (fmt_price(order["price"], lang),
-                   esc(master.fmt_micro(
-                       wallet["balance_micro"]))))
+        text = (("✅ کیف پول پنل شما شارژ شد.\nمبلغ: %s\n"
+                 "موجودی کیف پول پنل: %s تومان"
+                 % (fmt_price(order["price"], lang),
+                    esc(master.fmt_micro(
+                        wallet["balance_micro"]))))
+                if lang == "fa" else
+                ("✅ Panel wallet charged.\nAmount: %s\n"
+                 "Panel wallet balance: %s Toman"
+                 % (fmt_price(order["price"], lang),
+                    esc(master.fmt_micro(
+                        wallet["balance_micro"])))))
         _emit_order_paid(conn, order_id, now)
         return get_order(conn, order_id), text
     if not kind_allowed(conn, owner, order["kind"]):
@@ -3837,16 +4817,24 @@ class DnsSalesBot:
             url = miniapp_mod.miniapp_url(self.app, conn, self.scope)
             if url:
                 buttons["miniapp"] = {
-                    "text": miniapp_mod.miniapp_button_text(settings),
+                    "text": miniapp_mod.miniapp_button_text(settings, lang),
                     "web_app": {"url": url}}
-        buttons["buy"] = btn("🛒 خرید اشتراک DNS", "ds:buy")
+        buttons["buy"] = btn(
+            "🛒 خرید اشتراک DNS" if lang == "fa"
+            else "🛒 Buy DNS subscription", "ds:buy")
         buttons["mysubs"] = btn(
-            "🎮 اشتراک‌ها و پنل‌های من" if self.scope == MAIN
-            else "🎮 اشتراک‌های من", "ds:mysubs")
+            ("🎮 اشتراک‌ها و پنل‌های من" if self.scope == MAIN
+             else "🎮 اشتراک‌های من") if lang == "fa" else
+            ("🎮 My subscriptions & panels"
+             if self.scope == MAIN else "🎮 My subscriptions"),
+            "ds:mysubs")
         if feature_on(settings, "wallet"):
-            buttons["wallet"] = btn("👛 کیف پول و شارژ", "ds:wallet")
-        buttons["education"] = btn("📚 آموزش و راهنما",
-                                   "ds:education")
+            buttons["wallet"] = btn(
+                "👛 کیف پول و شارژ" if lang == "fa"
+                else "👛 Wallet & charge", "ds:wallet")
+        buttons["education"] = btn(
+            "📚 آموزش و راهنما" if lang == "fa"
+            else "📚 Guides & help", "ds:education")
         if feature_on(settings, "support") and \
                 feature_on(settings, "tickets"):
             buttons["support"] = btn(tr(lang, "support"),
@@ -3862,7 +4850,7 @@ class DnsSalesBot:
             rows.append([styled_button(settings, buttons[key], key)
                          for key in order[idx:idx + columns]])
         if self.is_admin(settings, user_id, conn):
-            rows.append([btn("🛠 پنل مدیریت", "ds:adm")])
+            rows.append([btn("🛠 پنل مدیریت" if lang == "fa" else "🛠 Admin panel", "ds:adm")])
         return kb(*rows)
 
     def send_section_banner(self, settings, token, chat_id,
@@ -3961,9 +4949,29 @@ class DnsSalesBot:
         word = "Servers" if len(rows) != 1 else "Server"
         return "%s: %s" % (word, "online" if online else "offline")
 
-    def payg_card_text(self, conn, settings):
+    def payg_card_text(self, conn, settings, lang="fa"):
         prices = master.payg_prices(conn)
         monthly = prices["user_hourly"] * 24 * 30
+        if lang != "fa":
+            return (
+                "🛒 🎮 Gaming { user DNS %s Toman }\n\n"
+                "🌐 Traffic: unlimited ♾\n"
+                "👤 Users: unlimited\n"
+                "📱 Devices per user: 1 to 5, selectable\n"
+                "⏳ Panel validity: unlimited while balance remains\n"
+                "💵 Each active user: %s Toman/hour\n"
+                "⏱ Fixed panel cost: %s Toman/hour\n"
+                "📅 Each active user per month: %s Toman\n\n"
+                "🔋 Only active users are charged: no prepayment "
+                "and traffic is free. Each user is charged only "
+                "for active minutes. (Pay as you go)\n"
+                "🔋 Minimum panel balance: %s Toman — moved from "
+                "your bot wallet to your panel wallet."
+                % ("{:,}".format(prices["display_dns_price"]),
+                   "{:,}".format(prices["user_hourly"]),
+                   "{:,}".format(prices["fixed_hourly"]),
+                   "{:,}".format(monthly),
+                   "{:,}".format(panel_min_balance(conn))))
         return (
             "🛒 🎮 گیمینگ { دی‌ان‌اس کاربری %s تومان }\n\n"
             "🌐 ترافیک: نامحدود ♾\n"
@@ -4001,7 +5009,7 @@ class DnsSalesBot:
                            user_id, message_id)
             return
         text = self.server_status_line(conn, lang) + "\n\n" + \
-            self.payg_card_text(conn, settings)
+            self.payg_card_text(conn, settings, lang)
         rows = []
         existing = self._my_panel(conn, user_id) \
             if user_id is not None else None
@@ -4009,22 +5017,36 @@ class DnsSalesBot:
             wallet, active = master.reseller_wallet_state(
                 conn, existing, self.app.now())
             conn.commit()
-            text += ("\n\n👑 پنل شما: <code>%s</code>\n"
-                     "موجودی کیف پول پنل: %s تومان\nوضعیت: %s"
-                     % (esc(existing["username"]),
-                        esc(master.fmt_micro(
-                            wallet["balance_micro"])),
-                        "فعال" if active else
-                        "متوقف — کیف پول پنل را شارژ کنید"))
-            rows.append([btn("➕ شارژ کیف پول پنل",
-                             "ds:panelcharge")])
+            text += (("\n\n👑 پنل شما: <code>%s</code>\n"
+                      "موجودی کیف پول پنل: %s تومان\nوضعیت: %s"
+                      % (esc(existing["username"]),
+                         esc(master.fmt_micro(
+                             wallet["balance_micro"])),
+                         "فعال" if active else
+                         "متوقف — کیف پول پنل را شارژ کنید"))
+                     if lang == "fa" else
+                     ("\n\n👑 Your panel: <code>%s</code>\n"
+                      "Panel wallet balance: %s Toman\nStatus: %s"
+                      % (esc(existing["username"]),
+                         esc(master.fmt_micro(
+                             wallet["balance_micro"])),
+                         "Active" if active else
+                         "Stopped — charge the panel wallet")))
+            rows.append([btn(
+                "➕ شارژ کیف پول پنل" if lang == "fa"
+                else "➕ Charge panel wallet", "ds:panelcharge")])
         elif panel_sales_cap_reached(conn):
-            text += "\n\nسقف فروش پنل تکمیل شده است."
+            text += ("\n\nسقف فروش پنل تکمیل شده است."
+                     if lang == "fa" else
+                     "\n\nPanel sales cap reached.")
         else:
-            rows.append([btn("👑 ساخت پنل", "ds:panelcreate")])
+            rows.append([btn(
+                "👑 ساخت پنل" if lang == "fa" else "👑 Create panel",
+                "ds:panelcreate")])
             if int(settings.get("panel_trial_days") or 0) > 0:
-                rows.append([btn("🎁 تست رایگان پنل",
-                                 "ds:paneltrial")])
+                rows.append([btn(
+                    "🎁 تست رایگان پنل" if lang == "fa"
+                    else "🎁 Free panel trial", "ds:paneltrial")])
         rows.append([btn(tr(lang, "back"),
                          "ds:buy" if sell_mode_for(conn, self.scope)
                          == "both" else "ds:menu")])
@@ -4046,7 +5068,9 @@ class DnsSalesBot:
         if panel_sales_cap_reached(conn):
             self.present(token, chat_id, esc(
                 "سقف فروش پنل تکمیل شده است؛ فعلاً پنل جدید "
-                "فروخته نمی‌شود."),
+                "فروخته نمی‌شود." if lang == "fa" else
+                "Panel sales cap reached; no new panel is sold "
+                "right now."),
                 kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
         try:
@@ -4055,8 +5079,10 @@ class DnsSalesBot:
                     self.app, conn, user_id,
                     user.get("username", ""))
         except ProvisionError as exc:
-            self.present(token, chat_id, esc(str(exc)),
-                         kb([btn("👛 کیف پول و شارژ", "ds:wallet")],
+            self.present(
+                token, chat_id, esc(buyer_error_text(exc, lang)),
+                kb([btn("👛 کیف پول و شارژ" if lang == "fa"
+                        else "👛 Wallet & charge", "ds:wallet")],
                             [btn(tr(lang, "back"), "ds:offers:reseller")]),
                          message_id)
             return
@@ -4064,12 +5090,16 @@ class DnsSalesBot:
         text = reseller_delivery_text(
             self.app, conn, reseller, username, password, lang)
         if moved:
-            text += ("\n\n✅ %s تومان از کیف پول ربات شما کم و "
-                     "به کیف پول پنل اضافه شد."
-                     % "{:,}".format(moved))
+            text += (("\n\n✅ %s تومان از کیف پول ربات شما کم و "
+                      "به کیف پول پنل اضافه شد."
+                      % "{:,}".format(moved)) if lang == "fa" else
+                     ("\n\n✅ %s Toman moved from your bot wallet "
+                      "to your panel wallet."
+                      % "{:,}".format(moved)))
         conn.commit()
         self.send(token, chat_id, text,
-                  kb([btn("➕ شارژ کیف پول پنل",
+                  kb([btn("➕ شارژ کیف پول پنل" if lang == "fa"
+                          else "➕ Charge panel wallet",
                           "ds:panelcharge")],
                      [btn(tr(lang, "menu"), "ds:menu")]))
 
@@ -4094,18 +5124,26 @@ class DnsSalesBot:
                          {"renew_reseller_id": reseller["id"]})
         conn.commit()
         cfg = settings.get("config") or {}
-        rows = [[btn("➕ شارژ %s تومان" % "{:,}".format(amount),
+        rows = [[btn(("➕ شارژ %s تومان" % "{:,}".format(amount))
+                     if lang == "fa" else
+                     ("➕ Charge %s Toman" % "{:,}".format(amount)),
                      "ds:panelcharge:%d" % amount)]
                 for amount in effective_charge_amounts(
                     cfg.get("charge_amounts"),
                     prices["min_charge"])]
         rows.append([btn(tr(lang, "cancel"), "ds:cancel")])
         self.present(token, chat_id, esc(
-            "موجودی کیف پول پنل: %s تومان\n"
-            "مبلغ شارژ را انتخاب کنید یا به تومان بفرستید. "
-            "حداقل شارژ: %s تومان"
-            % (master.fmt_micro(wallet["balance_micro"]),
-               "{:,}".format(prices["min_charge"]))),
+            ("موجودی کیف پول پنل: %s تومان\n"
+             "مبلغ شارژ را انتخاب کنید یا به تومان بفرستید. "
+             "حداقل شارژ: %s تومان"
+             % (master.fmt_micro(wallet["balance_micro"]),
+                "{:,}".format(prices["min_charge"])))
+            if lang == "fa" else
+            ("Panel wallet balance: %s Toman\n"
+             "Choose a charge amount or send it in Toman. "
+             "Minimum charge: %s Toman"
+             % (master.fmt_micro(wallet["balance_micro"]),
+                "{:,}".format(prices["min_charge"])))),
             kb(*rows), message_id)
 
     def _panel_charge_amount_message(self, conn, settings, token,
@@ -4115,8 +5153,11 @@ class DnsSalesBot:
         prices = master.payg_prices(conn)
         if amount < prices["min_charge"]:
             self.send(token, chat_id, esc(
-                "حداقل شارژ کیف پول پنل %s تومان است."
-                % "{:,}".format(prices["min_charge"])))
+                ("حداقل شارژ کیف پول پنل %s تومان است."
+                 % "{:,}".format(prices["min_charge"]))
+                if lang == "fa" else
+                ("Minimum panel wallet charge is %s Toman."
+                 % "{:,}".format(prices["min_charge"]))))
             return True
         reseller = self._my_panel(conn, user.get("id"))
         if reseller is None or reseller["id"] != \
@@ -4160,7 +5201,7 @@ class DnsSalesBot:
                         "Panel sales cap reached; no new panel "
                         "is sold right now.")
             elif paused and custom_pause:
-                text = custom_pause
+                text = custom_text(settings, "pause_message", lang)
             else:
                 text = ("فروش فعلاً در حالت تعمیرات متوقف است."
                         if paused and lang == "fa" else
@@ -4173,8 +5214,7 @@ class DnsSalesBot:
                          kb([btn(tr(lang, "menu"), "ds:menu")]),
                          message_id)
             return
-        title = (custom_text(settings, "buy_intro") if lang == "fa"
-                 else "Choose a plan:")
+        title = custom_text(settings, "buy_intro", lang)
         camp = (settings.get("config") or {}).get("campaign") or {}
         if campaign_active(settings, now=self.app.now()):
             title = ("🏷 %s: %d٪ تخفیف خودکار روی همه پلن‌ها\n%s"
@@ -4206,7 +5246,7 @@ class DnsSalesBot:
                 "🎁 تست رایگان پنل" if lang == "fa"
                 else "🎁 Free panel trial", "ds:paneltrial")])
         for offer in offers[:20]:
-            cat = offer_category(offer)
+            cat = offer_category(offer, lang)
             label = offer_summary(offer, lang,
                                   price=offer_price(conn, offer))
             if cat:
@@ -4361,9 +5401,10 @@ class DnsSalesBot:
             _pw = master.get_reseller_wallet(
                 conn, data.get("renew_reseller_id", ""))
             if _pw is not None:
-                lines.append("موجودی کیف پول پنل: %s تومان" %
-                             esc(master.fmt_micro(
-                                 _pw["balance_micro"])))
+                lines.append(
+                    ("موجودی کیف پول پنل: %s تومان" if lang == "fa"
+                     else "Panel wallet balance: %s Toman") %
+                    esc(master.fmt_micro(_pw["balance_micro"])))
         elif (settings.get("config") or {}).get("pay_wallet", True):
             lines.append("%s: %s" % (
                 "موجودی کیف پول" if lang == "fa"
@@ -4372,7 +5413,7 @@ class DnsSalesBot:
         lines.append("")
         # Only enabled methods are shown; each one is switched
         # separately (card / every gateway / wallet).
-        methods = payment_methods(settings, data.get("kind"))
+        methods = payment_methods(settings, data.get("kind"), lang)
         # Card hidden until the first approved payment is not a
         # usable method for this buyer: never offer a button
         # that only leads to a dead end.
@@ -4499,7 +5540,7 @@ class DnsSalesBot:
                     conn, self.scope, user_id) >= amount > 0)]
             self.present(token, chat_id, esc(
                 card_after_first_text(lang, has_other=bool(others))),
-                kb([btn("💳 روش‌های پرداخت", "ds:paymethods")],
+                kb([btn("💳 روش‌های پرداخت" if lang == "fa" else "💳 Payment methods", "ds:paymethods")],
                    [btn(tr(lang, "support"), "ds:support")],
                    [btn(tr(lang, "menu"), "ds:menu")]),
                 message_id)
@@ -4584,16 +5625,25 @@ class DnsSalesBot:
         self.send_section_banner(settings, token, chat_id,
                                  "wallet")
         values = {
-            "id": "شناسه: <code>%s</code>" % esc(user_id),
-            "referral_code": "کد معرف: <code>%s</code>"
+            "id": ("شناسه: <code>%s</code>" if lang == "fa"
+                   else "ID: <code>%s</code>") % esc(user_id),
+            "referral_code": ("کد معرف: <code>%s</code>"
+                              if lang == "fa" else
+                              "Referral code: <code>%s</code>")
             % esc(user_id),
-            "username": "یوزرنیم: %s" % esc(
+            "username": ("یوزرنیم: %s" if lang == "fa"
+                         else "Username: %s") % esc(
                 "@" + profile["username"]
                 if profile and profile["username"] else "—"),
-            "subs": "اشتراک DNS: %d" % subs,
-            "orders": "سفارش: %d" % orders,
-            "invited": "زیرمجموعه: %d" % invited,
-            "balance": "👛 موجودی کیف پول: <b>%s</b>"
+            "subs": ("اشتراک DNS: %d" if lang == "fa"
+                     else "DNS subscriptions: %d") % subs,
+            "orders": ("سفارش: %d" if lang == "fa"
+                       else "Orders: %d") % orders,
+            "invited": ("زیرمجموعه: %d" if lang == "fa"
+                        else "Invited: %d") % invited,
+            "balance": ("👛 موجودی کیف پول: <b>%s</b>"
+                        if lang == "fa" else
+                        "👛 Wallet balance: <b>%s</b>")
             % esc(fmt_price(balance, lang)),
             "transactions": "\n".join(
                 "%s %s · %s" % (
@@ -4603,7 +5653,7 @@ class DnsSalesBot:
         layout = (settings.get("config") or {}).get(
             "profile_layout") or {}
         hidden = set(layout.get("hidden") or [])
-        lines = [esc(custom_text(settings, "wallet_intro"))]
+        lines = [esc(custom_text(settings, "wallet_intro", lang))]
         for key in layout.get("order") or PROFILE_FIELDS:
             if key not in hidden and values.get(key):
                 lines.append(values[key])
@@ -4627,7 +5677,7 @@ class DnsSalesBot:
             rows.append([btn("✏️ " + ("مبلغ دلخواه" if lang == "fa"
                                       else "Custom amount"),
                              "ds:charge:custom")])
-            rows.append([btn("🎁 کد هدیه", "ds:gift")])
+            rows.append([btn("🎁 کد هدیه" if lang == "fa" else "🎁 Gift code", "ds:gift")])
         if feature_on(settings, "referral"):
             rows.append([btn(tr(lang, "referral"),
                              "ds:referral")])
@@ -4639,40 +5689,41 @@ class DnsSalesBot:
     def show_tariff(self, conn, settings, token, chat_id, lang,
                     user_id, message_id=None):
         self.send_section_banner(settings, token, chat_id, "tariff")
-        lines = [esc(custom_text(settings, "tariff_intro")),
+        lines = [esc(custom_text(settings, "tariff_intro", lang)),
                  self.server_status_line(conn, lang), ""]
         offers = [o for o in list_offers(conn, self.scope, "dns",
                                          enabled_only=True)
                   if offer_sellable(conn, self.scope, o)]
         categories = []
         for offer in offers:
-            cat = offer_category(offer) or "گیمینگ"
+            cat = offer_category(offer, lang) or category_label("", lang)
             if cat not in categories:
                 categories.append(cat)
         for cat in categories:
             lines.append("— %s" % cat)
             for offer in offers:
-                oc = offer_category(offer) or "گیمینگ"
+                oc = offer_category(offer, lang) or category_label("", lang)
                 if oc == cat:
                     lines.append("🎮 " + offer_summary(
                         offer, lang, price=offer_price(conn, offer)))
         if not offers:
-            lines.append("فعلاً پلنی فعال نیست.")
+            lines.append("فعلاً پلنی فعال نیست." if lang == "fa" else "No plan is currently active.")
         if self.scope == MAIN and kind_allowed(
                 conn, self.scope, "reseller"):
-            lines += ["", self.payg_card_text(conn, settings)]
+            lines += ["", self.payg_card_text(conn, settings, lang)]
         self.present(token, chat_id, esc("\n".join(lines)[:3900]),
-                     kb([btn("🛒 خرید اشتراک DNS", "ds:buy")],
-                        [btn("⬅️ آموزش و راهنما",
+                     kb([btn("🛒 خرید اشتراک DNS" if lang == "fa"
+                             else "🛒 Buy DNS subscription",
+                             "ds:buy")],
+                        [btn("⬅️ آموزش و راهنما" if lang == "fa"
+                             else "⬅️ Guides & help",
                              "ds:education")]),
                      message_id)
 
-    def education_items(self, settings):
+    def education_items(self, settings, lang="fa"):
         cfg = settings.get("config") or {}
         items = list(cfg.get("education") or [])
-        if items:
-            return items
-        return [
+        defaults_fa = [
             {"title": "🎮 ست‌کردن DNS روی کنسول",
              "body": "در تنظیمات شبکه کنسول، DNS را دستی کنید و "
                      "DNS اعلام‌شده در لینک اشتراک را وارد کنید؛ "
@@ -4685,33 +5736,54 @@ class DnsSalesBot:
              "body": "در تنظیمات Wi-Fi شبکه، IP را دستی کنید و "
                      "DNS اشتراک را در بخش DNS وارد کنید."},
         ]
+        defaults_en = [
+            {"title": "🎮 Set DNS on a console",
+             "body": "In the console network settings, choose "
+                     "manual DNS and enter the DNS shown in your "
+                     "subscription link; first press “Register my "
+                     "IP” in that link."},
+            {"title": "🌐 Set DNS on a router",
+             "body": "In the router WAN/Internet panel, enable "
+                     "manual DNS and enter your subscription DNS; "
+                     "then restart the router once."},
+            {"title": "📱 Set DNS on a phone",
+             "body": "In the Wi-Fi network settings, use a manual "
+                     "IP configuration and enter your subscription "
+                     "DNS in the DNS field."},
+        ]
+        if items and items not in (defaults_fa, defaults_en):
+            return items
+        return defaults_fa if lang == "fa" else defaults_en
 
     def show_education(self, conn, settings, token, chat_id, lang,
                        user_id, message_id=None, index=None):
         self.send_section_banner(settings, token, chat_id, "education")
-        items = self.education_items(settings)
+        items = self.education_items(settings, lang)
         if index is not None and 0 <= index < len(items):
             item = items[index]
             self.present(token, chat_id, esc(
                 item["title"] + "\n\n" + item["body"]),
-                kb([btn("⬅️ آموزش", "ds:education")],
+                kb([btn("⬅️ آموزش" if lang == "fa" else "⬅️ Guides", "ds:education")],
                    [btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
         rows = [[btn(item["title"][:48], "ds:edu:%d" % i)]
                 for i, item in enumerate(items)]
         rows.append([btn(tr(lang, "tariff"), "ds:tariff"),
-                     btn("❓ سؤالات متداول", "ds:faq")])
+                     btn(tr(lang, "faq"), "ds:faq")])
         if feature_on(settings, "rules"):
             rows.append([btn(tr(lang, "rules"), "ds:rules")])
         trust = trust_channel(settings)
         if trust.get("enabled") and trust.get("show_button") and \
                 trust.get("link"):
             rows.append([{
-                "text": "✅ " + (trust.get("title")
-                                 or "کانال اعتماد خرید"),
+                "text": "✅ " + (
+                    trust.get("title") if trust.get("title") and
+                    trust.get("title") != "کانال اعتماد خرید" else
+                    ("کانال اعتماد خرید" if lang == "fa"
+                     else "Purchase trust channel")),
                 "url": trust["link"]}])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
-        self.present(token, chat_id, esc(custom_text(settings, "education_intro")), kb(*rows),
+        self.present(token, chat_id, esc(custom_text(settings, "education_intro", lang)), kb(*rows),
             message_id)
 
     def show_support_departments(self, conn, settings, token,
@@ -4720,14 +5792,15 @@ class DnsSalesBot:
         if not feature_on(settings, "support") or \
                 not feature_on(settings, "tickets"):
             self.present(token, chat_id, esc(
-                "پشتیبانی فعلاً غیرفعال است."),
+                "پشتیبانی فعلاً غیرفعال است." if lang == "fa"
+                else "Support is currently disabled."),
                 kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
         cfg = settings.get("config") or {}
         deps = cfg.get("ticket_departments") or ["فروش"]
-        rows = [[btn("🎫 " + dep, "ds:support:%d" % i)]
+        rows = [[btn("🎫 " + department_label(dep, lang), "ds:support:%d" % i)]
                 for i, dep in enumerate(deps)]
-        rows.append([btn("❓ سؤالات متداول", "ds:faq")])
+        rows.append([btn(tr(lang, "faq"), "ds:faq")])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
         # Typing directly also works (default department); choosing
         # a department button overwrites this session.
@@ -4735,9 +5808,12 @@ class DnsSalesBot:
                          {"department": deps[0] if deps else ""})
         conn.commit()
         custom = (cfg.get("support_text") or "").strip()
-        text = "💬 پشتیبانی\nدپارتمان را انتخاب کنید:"
+        text = ("💬 پشتیبانی\nدپارتمان را انتخاب کنید:"
+                if lang == "fa" else
+                "💬 Support\nChoose a department:")
         if custom:
-            text = custom + "\n\n" + text
+            text = custom_text(settings, "support_text", lang) + \
+                "\n\n" + text
         self.present(token, chat_id, esc(text), kb(*rows),
                      message_id)
 
@@ -4762,7 +5838,7 @@ class DnsSalesBot:
         link = ("https://t.me/%s?start=ref_%s" % (username, user_id)
                 if username else "")
         if lang == "fa":
-            lines = [esc(custom_text(settings, "referral_intro")),
+            lines = [esc(custom_text(settings, "referral_intro", lang)),
                      "با لینک شما خرید کنند، %d٪ مبلغ خرید به کیف "
                      "پول شما اضافه می‌شود." % percent,
                      "دعوت‌شده‌ها: %d" % invited,
@@ -4771,7 +5847,7 @@ class DnsSalesBot:
                 lines += ["", "لینک دعوت شما:",
                           "<code>%s</code>" % esc(link)]
         else:
-            lines = ["👥 Referral",
+            lines = [esc(custom_text(settings, "referral_intro", lang)),
                      "Earn %d%% of purchases made through your link, "
                      "credited to your wallet." % percent,
                      "Invited: %d" % invited,
@@ -4782,7 +5858,7 @@ class DnsSalesBot:
         self.present(token, chat_id, "\n".join(
             esc(line) if "<code>" not in line else line
             for line in lines),
-            kb([btn("⬅️ کیف پول", "ds:wallet")]), message_id)
+            kb([btn("⬅️ کیف پول" if lang == "fa" else "⬅️ Wallet", "ds:wallet")]), message_id)
 
     def my_subs(self, conn, user_id):
         if self.scope == MAIN:
@@ -4814,68 +5890,86 @@ class DnsSalesBot:
             # panel is not offered a disabled section.
             show_panels = reseller is not None or \
                 kind_allowed(conn, self.scope, "reseller")
-            text = ("🎮 <b>اشتراک‌ها و پنل‌های من</b>\n"
-                    "کدام را می‌خواهید ببینید؟")
+            text = (("🎮 <b>اشتراک‌ها و پنل‌های من</b>\n"
+                     "کدام را می‌خواهید ببینید?")
+                    if lang == "fa" else
+                    ("🎮 <b>My subscriptions & panels</b>\n"
+                     "Which would you like to view?"))
             rows = []
             if show_panels:
-                rows.append([btn("👑 پنل‌های من", "ds:mypanels")])
+                rows.append([btn("👑 پنل‌های من" if lang == "fa" else "👑 My panels", "ds:mypanels")])
             rows += [
-                [btn("🎮 اشتراک‌های من", "ds:mysubslist")],
+                [btn("🎮 اشتراک‌های من" if lang == "fa" else "🎮 My subscriptions", "ds:mysubslist")],
                 [btn(tr(lang, "menu"), "ds:menu")],
             ]
             self.present(token, chat_id, text, kb(*rows),
                          message_id)
             return
         if view == "subs" and not subs:
-            text = ("🎮 <b>اشتراک‌های من</b>\n"
-                    "هنوز اشتراکی ندارید.\n"
-                    "قدم بعدی: یک پلن گیمینگ بخرید یا تست "
-                    "رایگان بگیرید.")
+            text = (("🎮 <b>اشتراک‌های من</b>\n"
+                     "هنوز اشتراکی ندارید.\n"
+                     "قدم بعدی: یک پلن گیمینگ بخرید یا تست "
+                     "رایگان بگیرید.") if lang == "fa" else
+                    ("🎮 <b>My subscriptions</b>\n"
+                     "You have no subscription yet.\n"
+                     "Next step: buy a gaming plan or take a "
+                     "free trial."))
             rows = [[btn(tr(lang, "buy"), "ds:buy")]]
             if feature_on(settings, "trial") and \
                     int(settings.get("trial_days") or 0) > 0:
                 rows.append([btn(tr(lang, "trial"), "ds:trial")])
-            rows.append([btn("⬅️ اشتراک‌ها و پنل‌های من",
+            rows.append([btn("⬅️ اشتراک‌ها و پنل‌های من" if lang == "fa" else "⬅️ My subscriptions & panels",
                              "ds:mysubs")])
             rows.append([btn(tr(lang, "menu"), "ds:menu")])
             self.present(token, chat_id, text, kb(*rows),
                          message_id)
             return
         if view == "panels" and reseller is None:
-            text = ("👑 <b>پنل‌های من</b>\n"
-                    "هنوز پنلی ندارید.\n"
-                    "قدم بعدی: از بخش خرید، پنل نمایندگی "
-                    "بسازید.")
+            text = (("👑 <b>پنل‌های من</b>\n"
+                     "هنوز پنلی ندارید.\n"
+                     "قدم بعدی: از بخش خرید، پنل نمایندگی "
+                     "بسازید.") if lang == "fa" else
+                    ("👑 <b>My panels</b>\n"
+                     "You have no panel yet.\n"
+                     "Next step: create a reseller panel from "
+                     "the buy section."))
             rows = []
             if kind_allowed(conn, self.scope, "reseller"):
-                rows.append([btn("👑 ساخت پنل", "ds:panel")])
-            rows += [[btn("⬅️ اشتراک‌ها و پنل‌های من",
+                rows.append([btn("👑 ساخت پنل" if lang == "fa" else "👑 Create panel", "ds:panel")])
+            rows += [[btn("⬅️ اشتراک‌ها و پنل‌های من" if lang == "fa" else "⬅️ My subscriptions & panels",
                           "ds:mysubs")],
                      [btn(tr(lang, "menu"), "ds:menu")]]
             self.present(token, chat_id, text, kb(*rows),
                          message_id)
             return
         now = self.app.now()
-        lines = ["🎮 <b>اشتراک‌ها و پنل شما</b>"]
+        lines = ["🎮 <b>اشتراک‌ها و پنل شما</b>" if lang == "fa" else "🎮 <b>Your subscriptions & panel</b>"]
         rows = []
         for user in (subs if view == "subs" else []):
             status = master.user_status_key(user, now)
             label = {"active": "✅", "disabled": "⛔",
                      "expired": "⌛"}.get(status, "•")
-            status_text = {
+            status_text = ({
                 "active": "فعال", "disabled": "غیرفعال",
-                "expired": "منقضی"}.get(status, status)
+                "expired": "منقضی"} if lang == "fa" else {
+                "active": "Active", "disabled": "Disabled",
+                "expired": "Expired"}).get(status, status)
             lines.append(
-                "\n%s <b>اشتراک</b> <code>%s</code>"
-                "\nوضعیت: %s · پلن: %s"
-                "\nانقضا: %s" % (
+                (("\n%s <b>اشتراک</b> <code>%s</code>"
+                  "\nوضعیت: %s · پلن: %s"
+                  "\nانقضا: %s") if lang == "fa" else
+                 ("\n%s <b>Subscription</b> <code>%s</code>"
+                  "\nStatus: %s · Plan: %s"
+                  "\nExpires: %s")) % (
                     label, esc(user["username"]),
                     esc(status_text),
                     esc(master.plan_label(user["plan"], lang)),
-                    esc(master.fmt_ts(user["expires_at"]))
-                    if user["expires_at"] else "نامحدود"))
+                    esc(fmt_jalali_ts(user["expires_at"], lang))
+                    if user["expires_at"] else
+                    ("نامحدود" if lang == "fa" else "Unlimited")))
             rows.append([btn(
-                "📋 جزئیات %s" % user["username"],
+                ("📋 جزئیات %s" if lang == "fa"
+                 else "📋 Details %s") % user["username"],
                 "ds:sub:" + user["id"])])
             if kind_allowed(conn, self.scope, "dns"):
                 rows.append([btn(
@@ -4887,39 +5981,58 @@ class DnsSalesBot:
             conn.commit()
             if wallet["billing_mode"] == "legacy":
                 lines.append(
-                    "\n👑 <b>پنل شما</b> <code>%s</code>"
-                    "\nموجودی کیف پول پنل: <b>%s تومان</b>"
-                    "\nوضعیت: %s · انقضا: %s"
-                    "\nقدم بعدی: برای فعال‌ماندن پنل، کیف پول "
-                    "پنل را شارژ کنید." % (
+                    (("\n👑 <b>پنل شما</b> <code>%s</code>"
+                      "\nموجودی کیف پول پنل: <b>%s تومان</b>"
+                      "\nوضعیت: %s · انقضا: %s"
+                      "\nقدم بعدی: برای فعال‌ماندن پنل، کیف پول "
+                      "پنل را شارژ کنید.") if lang == "fa" else
+                     ("\n👑 <b>Your panel</b> <code>%s</code>"
+                      "\nPanel wallet balance: <b>%s Toman</b>"
+                      "\nStatus: %s · Expires: %s"
+                      "\nNext step: charge the panel wallet to "
+                      "keep it active.")) % (
                         esc(reseller["username"]),
                         esc(master.fmt_micro(
                             wallet["balance_micro"])),
-                        "✅ فعال" if active else "⛔ متوقف",
-                        esc(master.fmt_ts(reseller["expires_at"]))
-                        if reseller["expires_at"] else "نامحدود"))
+                        ("✅ فعال" if active else "⛔ متوقف")
+                        if lang == "fa" else
+                        ("✅ Active" if active else "⛔ Stopped"),
+                        esc(fmt_jalali_ts(reseller["expires_at"], lang))
+                        if reseller["expires_at"] else
+                        ("نامحدود" if lang == "fa"
+                         else "Unlimited")))
             else:
                 lines.append(
-                    "\n👑 <b>پنل شما</b> <code>%s</code>"
-                    "\nموجودی کیف پول پنل: <b>%s تومان</b>"
-                    "\nوضعیت: %s%s" % (
+                    (("\n👑 <b>پنل شما</b> <code>%s</code>"
+                      "\nموجودی کیف پول پنل: <b>%s تومان</b>"
+                      "\nوضعیت: %s%s") if lang == "fa" else
+                     ("\n👑 <b>Your panel</b> <code>%s</code>"
+                      "\nPanel wallet balance: <b>%s Toman</b>"
+                      "\nStatus: %s%s")) % (
                         esc(reseller["username"]),
                         esc(master.fmt_micro(
                             wallet["balance_micro"])),
-                        "✅ فعال" if active else "⛔ متوقف",
+                        ("✅ فعال" if active else "⛔ متوقف")
+                        if lang == "fa" else
+                        ("✅ Active" if active else "⛔ Stopped"),
                         "" if active else
-                        "\nقدم بعدی: کیف پول پنل را شارژ کنید "
-                        "تا پنل و کاربرانش دوباره فعال شوند."))
+                        ("\nقدم بعدی: کیف پول پنل را شارژ کنید "
+                         "تا پنل و کاربرانش دوباره فعال شوند."
+                         if lang == "fa" else
+                         "\nNext step: charge the panel wallet "
+                         "so the panel and its users reactivate.")))
             if kind_allowed(conn, self.scope, "reseller"):
-                rows.append([btn("➕ شارژ کیف پول پنل",
-                                 "ds:panelcharge")])
+                rows.append([btn(
+                    "➕ شارژ کیف پول پنل" if lang == "fa"
+                    else "➕ Charge panel wallet",
+                    "ds:panelcharge")])
             rows.append([btn(
                 "🔑 بازنشانی رمز پنل" if lang == "fa"
                 else "🔑 Reset panel password",
                 "ds:resetpw:" + reseller["id"])])
         rows.append([btn(tr(lang, "orders"), "ds:orders")])
         if self.scope == MAIN:
-            rows.append([btn("⬅️ اشتراک‌ها و پنل‌های من",
+            rows.append([btn("⬅️ اشتراک‌ها و پنل‌های من" if lang == "fa" else "⬅️ My subscriptions & panels",
                              "ds:mysubs")])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
@@ -4943,35 +6056,62 @@ class DnsSalesBot:
                                86399) // 86400))
         url = subscription_url(self.app, conn, user, self.scope)
         conn.commit()
-        lines = [
-            "🎮 <b>%s</b>" % esc(user["username"]),
-            "وضعیت: %s" % ("فعال" if master.user_status_key(
-                user, now) == "active" else "غیرفعال/منقضی"),
-            "انقضا: %s · %s روز مانده" % (
-                esc(master.fmt_ts(user["expires_at"]))
-                if user["expires_at"] else "—", days),
-            "مصرف: %s از %s" % (
-                esc(master.human_bytes(usage)),
-                esc(master.human_bytes(cap)) if cap else "نامحدود"),
-            "دستگاه: %d" % max(1, min(5, int(
-                user["max_clients"] or 1))),
-            "لینک اشتراک:\n<code>%s</code>" % esc(url),
-        ]
+        active = master.user_status_key(user, now) == "active"
+        if lang == "fa":
+            lines = [
+                "🎮 <b>%s</b>" % esc(user["username"]),
+                "وضعیت: %s" % ("فعال" if active
+                                else "غیرفعال/منقضی"),
+                "انقضا: %s · %s روز مانده" % (
+                    esc(fmt_jalali_ts(user["expires_at"], lang))
+                    if user["expires_at"] else "—", days),
+                "مصرف: %s از %s" % (
+                    esc(master.human_bytes(usage)),
+                    esc(master.human_bytes(cap)) if cap
+                    else "نامحدود"),
+                "دستگاه: %d" % max(1, min(5, int(
+                    user["max_clients"] or 1))),
+                "لینک اشتراک:\n<code>%s</code>" % esc(url),
+            ]
+        else:
+            lines = [
+                "🎮 <b>%s</b>" % esc(user["username"]),
+                "Status: %s" % ("Active" if active
+                                 else "Disabled/expired"),
+                "Expires: %s · %s days left" % (
+                    esc(fmt_jalali_ts(user["expires_at"], lang))
+                    if user["expires_at"] else "—", days),
+                "Usage: %s of %s" % (
+                    esc(master.human_bytes(usage)),
+                    esc(master.human_bytes(cap)) if cap
+                    else "unlimited"),
+                "Devices: %d" % max(1, min(5, int(
+                    user["max_clients"] or 1))),
+                "Subscription link:\n<code>%s</code>" % esc(url),
+            ]
         auto = bool(user["auto_renew"]) if \
             "auto_renew" in user.keys() else False
         rows = []
         if ((settings.get("config") or {}).get("misc") or {}).get(
                 "get_link_button", True) and url:
-            rows.append([{"text": "🔗 دریافت لینک اشتراک",
+            rows.append([{"text": "🔗 دریافت لینک اشتراک"
+                          if lang == "fa" else
+                          "🔗 Get subscription link",
                           "url": url}])
         rows += [
-            [btn("🔁 تمدید", "ds:renew:u:" + user["id"])],
-            [btn("📨 ارسال دوباره تحویل",
+            [btn(tr(lang, "renew"),
+                 "ds:renew:u:" + user["id"])],
+            [btn("📨 ارسال دوباره تحویل" if lang == "fa"
+                 else "📨 Resend delivery",
                  "ds:redeliver:" + user["id"])],
-            [btn("🧹 بازنشانی IP ثبت‌شده",
+            [btn("🧹 بازنشانی IP ثبت‌شده" if lang == "fa"
+                 else "🧹 Reset registered IPs",
                  "ds:resetip:" + user["id"])],
-            [btn(("🔕 خاموش‌کردن تمدید خودکار" if auto else
-                  "🔔 روشن‌کردن تمدید خودکار از کیف پول"),
+            [btn((("🔕 خاموش‌کردن تمدید خودکار" if auto else
+                   "🔔 روشن‌کردن تمدید خودکار از کیف پول")
+                  if lang == "fa" else
+                  ("🔕 Turn off auto-renew" if auto else
+                   "🔔 Turn on wallet auto-renew")),
                  "ds:autorenew:" + user["id"])],
             [btn(tr(lang, "back"), "ds:mysubs")],
         ]
@@ -4989,13 +6129,16 @@ class DnsSalesBot:
             # at the end, so a failed redemption must not leave
             # a burned code/redemption behind.
             conn.rollback()
-            self.send(token, chat_id, esc(str(exc)))
+            self.send(token, chat_id,
+                      esc(buyer_error_text(exc, lang)))
             return True
         self.clear_session(conn, user.get("id"))
         conn.commit()
         self.send(token, chat_id, esc(
-            "🎁 کد هدیه اعمال شد؛ %s به کیف پول شما اضافه شد."
-            % fmt_price(amount, lang)),
+            ("🎁 کد هدیه اعمال شد؛ %s به کیف پول شما اضافه شد."
+             % fmt_price(amount, lang)) if lang == "fa" else
+            ("🎁 Gift code applied; %s added to your wallet."
+             % fmt_price(amount, lang))),
             kb([btn(tr(lang, "wallet"), "ds:wallet")],
                [btn(tr(lang, "menu"), "ds:menu")]))
         return True
@@ -5011,10 +6154,10 @@ class DnsSalesBot:
             text = ("سفارشی ندارید." if lang == "fa"
                     else "No orders yet.")
             self.present(token, chat_id, esc(text),
-                         kb([btn("⬅️ کیف پول", "ds:wallet")]),
+                         kb([btn("⬅️ کیف پول" if lang == "fa" else "⬅️ Wallet", "ds:wallet")]),
                          message_id)
             return
-        lines, rows = [esc(custom_text(settings, "orders_intro"))], []
+        lines, rows = [esc(custom_text(settings, "orders_intro", lang))], []
         for order in rows_data:
             status = master.order_status_label(order["status"], lang)
             lines.append("🧾 <code>%s</code> · %s · %s · %s" % (
@@ -5035,7 +6178,7 @@ class DnsSalesBot:
                         "%s %s" % (tr(lang, "resend_receipt"),
                                    order_code(order["id"])),
                         "ds:resend:" + order["id"])])
-        rows.append([btn("⬅️ کیف پول", "ds:wallet")])
+        rows.append([btn("⬅️ کیف پول" if lang == "fa" else "⬅️ Wallet", "ds:wallet")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
 
@@ -5335,7 +6478,7 @@ class DnsSalesBot:
         return rows, [g for g in rows
                       if master.gateway_online(g, now)]
 
-    def _readiness_items(self, conn, settings):
+    def _readiness_items(self, conn, settings, lang="fa"):
         cfg = settings.get("config") or {}
         methods = payment_methods(settings)
         import gateways as gw
@@ -5351,22 +6494,35 @@ class DnsSalesBot:
                   if o["enabled"]]
         gateways, online = self._online_gateways(conn)
         webhook = str(settings.get("webhook_status") or "")
+        labels = {
+            "token": ("توکن ربات", "Bot token"),
+            "webhook": ("وبهوک ربات", "Bot webhook"),
+            "plan": ("پلن فعال", "Active plan"),
+            "method": ("روش پرداخت فعال", "Active payment method"),
+            "pay_ready": ("کارت یا درگاه آماده",
+                          "Card or gateway ready"),
+            "join": ("کانال جوین اجباری", "Forced-join channel"),
+            "miniapp": ("مینی‌اپ", "Mini App"),
+            "node": ("نود آنلاین", "Online node"),
+            "rules": ("متن قوانین (در پنل تحت وب)",
+                      "Rules text (in the web panel)"),
+        }
+        def label(key):
+            return labels[key][0 if lang == "fa" else 1]
         return [
-            ("توکن ربات", bool(settings.get("token")),
+            (label("token"), bool(settings.get("token")),
              "technical"),
-            ("وبهوک ربات", webhook == "connected",
+            (label("webhook"), webhook == "connected",
              "technical"),
-            ("پلن فعال", bool(offers), "plans"),
-            ("روش پرداخت فعال", bool(methods), "pay"),
-            ("کارت یا درگاه آماده", card_ok or gateway_ok,
-             "pay"),
-            ("کانال جوین اجباری",
-             True, "join"),
-            ("مینی‌اپ", bool(cfg.get("miniapp_enabled", True)),
-             "sales"),
-            ("نود آنلاین", bool(online), "panels"),
-            ("متن قوانین (در پنل تحت وب)",
-             bool(rules_text(settings, "fa").strip()), "shop"),
+            (label("plan"), bool(offers), "plans"),
+            (label("method"), bool(methods), "pay"),
+            (label("pay_ready"), card_ok or gateway_ok, "pay"),
+            (label("join"), True, "join"),
+            (label("miniapp"),
+             bool(cfg.get("miniapp_enabled", True)), "sales"),
+            (label("node"), bool(online), "panels"),
+            (label("rules"),
+             bool(rules_text(settings, lang).strip()), "shop"),
         ]
 
     def _show_admin_hub(self, conn, settings, token, chat_id,
@@ -5375,20 +6531,24 @@ class DnsSalesBot:
         lines = [intro] if intro else []
         rows = []
         if section == "readiness":
-            lines.append("🚦 آمادگی فروش")
+            lines.append("🚦 آمادگی فروش" if lang == "fa"
+                         else "🚦 Sales readiness")
             for label, ok, target in self._readiness_items(
-                    conn, settings):
+                    conn, settings, lang):
                 detail = ""
-                if label == "کانال جوین اجباری":
-                    detail = " (%d کانال)" % len(
-                        cfg.get("join_channels") or []) \
-                        if cfg.get("join_channels") else \
-                        " (اختیاری، فعال نیست)"
+                if target == "join":
+                    count = len(cfg.get("join_channels") or [])
+                    if lang == "fa":
+                        detail = (" (%d کانال)" % count if count
+                                  else " (اختیاری، فعال نیست)")
+                    else:
+                        detail = (" (%d channels)" % count if count
+                                  else " (optional, not enabled)")
                 lines.append("%s %s%s" % (
                     "✅" if ok else "❌", label, detail))
                 rows.append([btn(
-                    "تنظیم: " + label,
-                    "ds:adm:sec:" + target)])
+                    ("تنظیم: " if lang == "fa" else "Configure: ")
+                    + label, "ds:adm:sec:" + target)])
         elif section == "donate":
             lines.append("💖 حمایت مالی (دونیت)")
             url = cfg.get("donate_url") or ""
@@ -5938,7 +7098,7 @@ class DnsSalesBot:
                 "فعال" if campaign_active(
                     settings, now=self.app.now()) else "خاموش",
                 int(camp.get("percent") or 0),
-                " · تا " + master.fmt_ts(camp["ends_at"])
+                " · تا " + fmt_jalali_ts(camp["ends_at"], lang)
                 if camp.get("ends_at") else ""))
             rows.append([self._toggle_btn(
                 "کمپین تخفیف زمان‌دار", camp.get("enabled"),
@@ -5960,9 +7120,9 @@ class DnsSalesBot:
                     (self.scope,)).fetchall():
                 window = ""
                 if "starts_at" in d.keys() and d["starts_at"]:
-                    window += " از " + master.fmt_ts(d["starts_at"])
+                    window += " از " + fmt_jalali_ts(d["starts_at"], lang)
                 if d["expires_at"]:
-                    window += " تا " + master.fmt_ts(d["expires_at"])
+                    window += " تا " + fmt_jalali_ts(d["expires_at"], lang)
                 lines.append("%s %s · %s · %d/%s%s" % (
                     "✅" if d["enabled"] else "⛔", d["code"],
                     ("%d%%" % d["percent"]) if d["percent"]
@@ -6084,18 +7244,21 @@ class DnsSalesBot:
                     "ORDER BY send_at LIMIT 10",
                     (self.scope,)).fetchall():
                 lines.append("🗓 %s · %s: %s" % (
-                    master.fmt_ts(row["send_at"]), row["audience"],
+                    fmt_jalali_ts(row["send_at"], lang), row["audience"],
                     row["text"][:80]))
                 rows.append([btn("🗑 لغو پیام زمان‌بندی‌شده",
                                  "ds:adm:sched:%s:del" % row["id"])])
         elif section == "stats":
             now = self.app.now()
             lines.append("📊 آمار ربات")
+            bounds = tehran_period_bounds(now)
             ranges = [("کل", 0, now), ("ساعت اخیر", now - 3600, now),
-                      ("امروز", now - 86400, now),
-                      ("دیروز", now - 2 * 86400, now - 86400),
-                      ("ماه فعلی", now - 30 * 86400, now),
-                      ("ماه قبل", now - 60 * 86400, now - 30 * 86400)]
+                      ("امروز", bounds["today"], now),
+                      ("دیروز", bounds["yesterday"],
+                       bounds["today"] - 1),
+                      ("ماه فعلی", bounds["month"], now),
+                      ("ماه قبل", bounds["prev_month"],
+                       bounds["month"] - 1)]
             for label, since, until in ranges:
                 st = stats_range(conn, self.scope, since, until)
                 lines.append(
@@ -6232,7 +7395,7 @@ class DnsSalesBot:
             lines.append("🎮 %s · %s · تا %s" % (
                 sub["username"], "فعال" if sub["enabled"]
                 else "غیرفعال",
-                master.fmt_ts(sub["expires_at"])
+                fmt_jalali_ts(sub["expires_at"], lang)
                 if sub["expires_at"] else "نامحدود"))
         if panel is not None:
             wallet = master.ensure_reseller_wallet(
@@ -6308,7 +7471,7 @@ class DnsSalesBot:
                      master.order_status_label(
                          order["status"], "fa"),
                      order["payment_method"]),
-                 master.fmt_ts(order["created_at"])]
+                 fmt_jalali_ts(order["created_at"], lang)]
         rows = []
         if order["status"] == "pending":
             rows.append([
@@ -6620,7 +7783,7 @@ class DnsSalesBot:
                 "edu_add": "عنوان آموزش تازه:",
                 "report_group": "آیدی عددی گروه گزارش و تاپیک‌ها را بفرستید، مثل: -100123 11 22 33 (خرید تیکت خطا)؛ برای حذف 0:",
                 "antispam_max": "سقف پیام در دقیقه (۰=خاموش):",
-                "stats_date": "تاریخ آمار را بفرستید، مثل 2026-12-23:",
+                "stats_date": "تاریخ جلالی آمار را بفرستید، مثل 1405/10/04:",
                 "cap_alert": "وقتی چند جای خالی برای پنل تازه ماند هشدار بدهم؟ (۰=فقط وقتی سقف پر شد):",
                 "panel_min_balance": "حداقل موجودی کیف پول ربات برای ساخت پنل (تومان؛ از کیف پول ربات کم و به کیف پول پنل اضافه می‌شود):",
                 "campaign_percent": "درصد کمپین تخفیف:",
@@ -6836,7 +7999,7 @@ class DnsSalesBot:
                         "%s · %s · تا %s" % (
                             x["username"],
                             "فعال" if x["enabled"] else "غیرفعال",
-                            master.fmt_ts(x["expires_at"])
+                            fmt_jalali_ts(x["expires_at"], lang)
                             if x["expires_at"] else "نامحدود")
                         for x in items] or ["اشتراکی نیست."]
                 elif act == "orders":
@@ -6861,7 +8024,7 @@ class DnsSalesBot:
                         (self.scope, str(target))).fetchall()
                     lines = ["💳 تراکنش‌های %s" % target] + [
                         "%s · %s · %s" % (
-                            master.fmt_ts(x["created_at"]),
+                            fmt_jalali_ts(x["created_at"], lang),
                             x["kind"] or "—",
                             fmt_price(x["amount"]))
                         for x in items] or ["تراکنشی نیست."]
@@ -6983,10 +8146,8 @@ class DnsSalesBot:
             return
         if sub == "sched" and len(parts) > 3:
             if len(parts) > 4 and parts[4] == "del":
-                conn.execute(
-                    "DELETE FROM sales_scheduled_broadcasts "
-                    "WHERE id=? AND scope=? AND sent_at IS NULL",
-                    (parts[3], self.scope))
+                cancel_scheduled_broadcast(
+                    conn, self.scope, parts[3], now=self.app.now())
                 self._log(conn, user_id, "broadcast_cancel",
                           parts[3])
                 done("bcast", "🗑 پیام زمان‌بندی‌شده لغو شد.")
@@ -7108,7 +8269,7 @@ class DnsSalesBot:
                     "ORDER BY created_at DESC, id DESC LIMIT 20",
                     (self.scope,)).fetchall():
                 lines.append("%s · %s · %s %s" % (
-                    master.fmt_ts(row["created_at"]), row["actor"],
+                    fmt_jalali_ts(row["created_at"], lang), row["actor"],
                     row["action"], row["detail"]))
             if len(lines) == 1:
                 lines.append("هنوز لاگی نیست.")
@@ -7728,22 +8889,19 @@ class DnsSalesBot:
             self._log(conn, user_id, "report_group", nums[0])
             return finish("channel", "✅ گروه گزارش ذخیره شد.")
         if field == "stats_date":
-            import datetime
-            try:
-                day = datetime.date.fromisoformat(text.strip())
-            except ValueError:
-                return fail("تاریخ را مثل 2026-12-23 بفرستید:")
-            start = int(datetime.datetime(
-                day.year, day.month, day.day).timestamp())
-            st = stats_range(conn, self.scope, start,
-                             start + 86400)
+            start = parse_tehran_date(text)
+            if start is None:
+                return fail("تاریخ جلالی را مثل 1405/10/04 بفرستید:")
+            end = tehran_day_start(start + 90000) - 1
+            st = stats_range(conn, self.scope, start, end)
             self.clear_session(conn, user_id)
             conn.commit()
             self.send(token, chat_id, esc(
                 "📊 آمار %s\nکاربر %d · خریدار %d · تست %d · "
                 "فروش %d · %s · تمدید %d (%s٪) · تبدیل %s٪ · "
                 "میانگین %s" % (
-                    text.strip(), st["users"], st["buyers"],
+                    fmt_jalali_date(start), st["users"],
+                    st["buyers"],
                     st["trials"], st["sales"],
                     fmt_price(st["revenue"]), st["renewals"],
                     st["renew_percent"],
@@ -8303,7 +9461,10 @@ class DnsSalesBot:
         except ProvisionError as exc:
             conn.rollback()
             self.present(token, chat_id,
-                         esc("تست فعلاً ممکن نیست: %s" % exc),
+                         esc(("تست فعلاً ممکن نیست: %s" % exc)
+                             if lang == "fa" else
+                             ("Trial is not available now: %s"
+                              % buyer_error_text(exc, lang))),
                          kb([btn(tr(lang, "menu"), "ds:menu")]))
             return
         conn.execute(
@@ -8598,7 +9759,8 @@ class DnsSalesBot:
             except ProvisionError as exc:
                 self.clear_session(conn, user_id)
                 conn.commit()
-                self.send(token, chat_id, esc(str(exc)),
+                self.send(token, chat_id,
+                          esc(buyer_error_text(exc, lang)),
                           kb([btn(tr(lang, "menu"), "ds:menu")]))
                 return True
         elif data.get("kind") == "wallet":
@@ -8612,7 +9774,8 @@ class DnsSalesBot:
                 conn.rollback()
                 self.clear_session(conn, user_id)
                 conn.commit()
-                self.send(token, chat_id, esc(str(exc)),
+                self.send(token, chat_id,
+                          esc(buyer_error_text(exc, lang)),
                           kb([btn(tr(lang, "menu"), "ds:menu")]))
                 return True
         else:
@@ -8755,7 +9918,8 @@ class DnsSalesBot:
                             "Wallet balance dropped below the "
                             "quoted share; choose a payment "
                             "method again.")
-                    self.send(token, chat_id, esc(message),
+                    self.send(token, chat_id, esc(
+                        buyer_error_text(message, lang)),
                               kb([btn(tr(lang, "menu"),
                                       "ds:menu")]))
                     return True
@@ -8865,7 +10029,10 @@ class DnsSalesBot:
         if len(nums) != 2 or not nums[0].isdigit() or \
                 parse_amount_text(nums[1]) is None:
             self.send(token, chat_id, esc(
-                "شناسه گیرنده و مبلغ را بفرستید، مثل: 123456789 50000"))
+                "شناسه گیرنده و مبلغ را بفرستید، مثل: 123456789 50000"
+                if lang == "fa" else
+                "Send recipient ID and amount, e.g. "
+                "123456789 50000"))
             return True
         to_id, amount = nums[0], parse_amount_text(nums[1])
         # Confirmation step: show summary, confirm by button.
@@ -8874,9 +10041,13 @@ class DnsSalesBot:
                          {"to_id": to_id, "amount": amount})
         conn.commit()
         self.send(token, chat_id, esc(
-            "🔁 انتقال %s به شناسه %s؟" % (
-                fmt_price(amount, lang), to_id)),
-            kb([btn("✅ تأیید انتقال", "ds:transferok")],
+            ("🔁 انتقال %s به شناسه %s؟" % (
+                fmt_price(amount, lang), to_id))
+            if lang == "fa" else
+            ("🔁 Transfer %s to ID %s?" % (
+                fmt_price(amount, lang), to_id))),
+            kb([btn("✅ تأیید انتقال" if lang == "fa"
+                    else "✅ Confirm transfer", "ds:transferok")],
                [btn(tr(lang, "cancel"), "ds:cancel")]))
         return True
 
@@ -8910,8 +10081,9 @@ class DnsSalesBot:
             # Never claim success for a ticket that was not
             # stored, and never notify admins about it.
             self.send(token, chat_id, esc(
-                str(exc) if isinstance(exc, ProvisionError)
-                else "ثبت تیکت ناموفق بود؛ دوباره تلاش کنید."
+                buyer_error_text(exc, lang)
+                if isinstance(exc, ProvisionError) else
+                "ثبت تیکت ناموفق بود؛ دوباره تلاش کنید."
                 if lang == "fa" else
                 "Ticket could not be saved; please retry."),
                 kb([btn(tr(lang, "menu"), "ds:menu")]))
@@ -8979,6 +10151,13 @@ class DnsSalesBot:
                 self.send(token, chat_id, esc(
                     "این تیکت قبلاً پاسخ داده شده است."))
                 return True
+        target_row = conn.execute(
+            "SELECT lang FROM sales_bot_users WHERE scope=? AND "
+            "telegram_user_id=?", (self.scope, str(target))).fetchone()
+        target_lang = "en" if target_row and \
+            target_row["lang"] == "en" else "fa"
+        reply_head = ("💬 پاسخ پشتیبانی" if target_lang == "fa"
+                      else "💬 Support reply")
         try:
             photos = message.get("photo")
             if isinstance(photos, list) and photos and \
@@ -8986,12 +10165,12 @@ class DnsSalesBot:
                 self.api(token, "sendPhoto", {
                     "chat_id": target,
                     "photo": photos[-1].get("file_id", ""),
-                    "caption": ("💬 پاسخ پشتیبانی\n" +
+                    "caption": (reply_head + "\n" +
                                 esc(text))[:1000],
                     "parse_mode": "HTML"})
             else:
                 self.send(token, target,
-                          "💬 پاسخ پشتیبانی\n\n" + esc(text[:3000]))
+                          reply_head + "\n\n" + esc(text[:3000]))
             try:
                 if ticket_id:
                     pass  # claimed before sending, above
@@ -9103,9 +10282,10 @@ class DnsSalesBot:
                 message = ("موجودی کیف پول کافی نیست."
                            if lang == "fa" else
                            "Insufficient wallet balance.")
-            self.present(token, chat_id, esc(message),
-                         kb([btn(tr(lang, "menu"), "ds:menu")]),
-                         message_id)
+            self.present(token, chat_id, esc(
+                buyer_error_text(message, lang)),
+                kb([btn(tr(lang, "menu"), "ds:menu")]),
+                message_id)
             return
         try:
             order, delivery = approve_order(
@@ -9115,7 +10295,8 @@ class DnsSalesBot:
             self.present(token, chat_id, esc(
                 "تحویل انجام نشد و مبلغ به کیف پول برگشت: %s" % exc
                 if lang == "fa" else
-                "Delivery failed; the amount was refunded: %s" % exc),
+                "Delivery failed; the amount was refunded: %s"
+                % buyer_error_text(exc, lang)),
                 kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
         conn.execute(
@@ -9179,9 +10360,11 @@ class DnsSalesBot:
                     now=self.app.now())
             except ProvisionError as exc:
                 conn.rollback()
-                self.present(token, chat_id, esc(str(exc)),
-                             kb([btn(tr(lang, "menu"),
-                                     "ds:menu")]), message_id)
+                self.present(
+                    token, chat_id,
+                    esc(buyer_error_text(exc, lang)),
+                    kb([btn(tr(lang, "menu"), "ds:menu")]),
+                    message_id)
                 return
         elif data.get("kind") == "wallet":
             try:
@@ -9192,9 +10375,11 @@ class DnsSalesBot:
                     now=self.app.now())
             except ProvisionError as exc:
                 conn.rollback()
-                self.present(token, chat_id, esc(str(exc)),
-                             kb([btn(tr(lang, "menu"),
-                                     "ds:menu")]), message_id)
+                self.present(
+                    token, chat_id,
+                    esc(buyer_error_text(exc, lang)),
+                    kb([btn(tr(lang, "menu"), "ds:menu")]),
+                    message_id)
                 return
         else:
             if not offer_sellable(conn, self.scope, offer):
@@ -9223,9 +10408,11 @@ class DnsSalesBot:
                     invite_code=data.get("invite_code", ""))
             except ProvisionError as exc:
                 conn.rollback()
-                self.present(token, chat_id, esc(str(exc)),
-                             kb([btn(tr(lang, "menu"),
-                                     "ds:menu")]), message_id)
+                self.present(
+                    token, chat_id,
+                    esc(buyer_error_text(exc, lang)),
+                    kb([btn(tr(lang, "menu"), "ds:menu")]),
+                    message_id)
                 return
         conn.commit()
         # The gateway collects only the external share; a split
@@ -9236,7 +10423,7 @@ class DnsSalesBot:
         try:
             result = gw.create_payment(
                 gateway_id, config, external, order["id"], callback,
-                http=self.app.gateway_http())
+                http=self.app.gateway_http(), lang=lang)
             url, ref = result[0], result[1]
             note = result[2] if len(result) > 2 else ""
         except Exception:
@@ -9523,10 +10710,16 @@ class DnsSalesBot:
                 ips = [i for i in (_u["registered_ip"] or "")
                        .split(",") if i]
                 self.present(token, chat_id, esc(
-                    "🧹 همهٔ IPهای ثبت‌شدهٔ این اشتراک پاک شود؟"
-                    + ("\n" + "، ".join(ips) if ips else
-                       "\nفعلاً IP ثبت‌شده‌ای نیست.")),
-                    kb([btn("✅ بله، پاک کن",
+                    ("🧹 همهٔ IPهای ثبت‌شدهٔ این اشتراک پاک شود؟"
+                     + ("\n" + "، ".join(ips) if ips else
+                        "\nفعلاً IP ثبت‌شده‌ای نیست."))
+                    if lang == "fa" else
+                    ("🧹 Clear all registered IPs for this "
+                     "subscription?"
+                     + ("\n" + ", ".join(ips) if ips else
+                        "\nNo IP is currently registered."))),
+                    kb([btn("✅ بله، پاک کن" if lang == "fa"
+                            else "✅ Yes, clear",
                             "ds:resetipok:" + _u["id"])],
                        [btn(tr(lang, "cancel"),
                             "ds:sub:" + _u["id"])]),
@@ -9543,7 +10736,9 @@ class DnsSalesBot:
                 conn.commit()
                 self.present(token, chat_id, esc(
                     "✅ IP ثبت‌شده پاک شد؛ از لینک اشتراک دوباره "
-                    "ثبت کنید."),
+                    "ثبت کنید." if lang == "fa" else
+                    "✅ Registered IPs cleared; register again "
+                    "from the subscription link."),
                     kb([btn(tr(lang, "menu"), "ds:menu")]),
                     message_id)
             else:
@@ -9564,7 +10759,8 @@ class DnsSalesBot:
                              {})
             conn.commit()
             self.present(token, chat_id, esc(
-                "کد هدیه را بفرستید."),
+                "کد هدیه را بفرستید." if lang == "fa"
+                else "Send your gift code."),
                 kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                 message_id)
         elif action == "wallet":
@@ -9666,9 +10862,14 @@ class DnsSalesBot:
                                  "awaiting_transfer", {})
                 conn.commit()
                 self.present(token, chat_id, esc(
-                    "🔁 انتقال موجودی\nشناسه عددی گیرنده و مبلغ "
-                    "را بفرستید، مثل:\n123456789 50000\nگیرنده "
-                    "باید قبلاً همین ربات را استارت کرده باشد."),
+                    ("🔁 انتقال موجودی\nشناسه عددی گیرنده و مبلغ "
+                     "را بفرستید، مثل:\n123456789 50000\nگیرنده "
+                     "باید قبلاً همین ربات را استارت کرده باشد.")
+                    if lang == "fa" else
+                    ("🔁 Transfer balance\nSend the recipient's "
+                     "numeric ID and amount, e.g.:\n"
+                     "123456789 50000\nThe recipient must have "
+                     "started this bot first.")),
                     kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                     message_id)
         elif action == "transferok":
@@ -9692,7 +10893,8 @@ class DnsSalesBot:
                         now=self.app.now())
                     conn.commit()
                     self.present(token, chat_id, esc(
-                        "✅ انتقال انجام شد."),
+                        "✅ انتقال انجام شد." if lang == "fa"
+                        else "✅ Transfer completed."),
                         kb([btn(tr(lang, "wallet"), "ds:wallet")],
                            [btn(tr(lang, "menu"), "ds:menu")]),
                         message_id)
@@ -9700,8 +10902,10 @@ class DnsSalesBot:
                     # A debit whose credit failed must not be
                     # committed by the webhook's final commit.
                     conn.rollback()
-                    self.present(token, chat_id, esc(str(exc)),
-                                 kb([btn(tr(lang, "wallet"),
+                    self.present(
+                        token, chat_id,
+                        esc(buyer_error_text(exc, lang)),
+                        kb([btn(tr(lang, "wallet"),
                                          "ds:wallet")]),
                                  message_id)
         elif action == "mytickets":
@@ -9714,15 +10918,16 @@ class DnsSalesBot:
                 "SELECT * FROM sales_tickets WHERE scope=? AND "
                 "telegram_user_id=? ORDER BY created_at DESC "
                 "LIMIT 10", (self.scope, str(user_id))).fetchall()
-            lines = ["🎫 تیکت‌های من"]
+            lines = ["🎫 تیکت‌های من" if lang == "fa" else "🎫 My tickets"]
             for t in rows_data:
                 lines.append("%s [%s] %s · %s" % (
                     "🟢" if t["status"] == "open" else "✅",
-                    t["department"] if "department" in t.keys()
-                    and t["department"] else "پشتیبانی",
+                    department_label(
+                        t["department"] if "department" in t.keys()
+                        and t["department"] else "پشتیبانی", lang),
                     (t["text"] or "")[:80], t["status"]))
             if not rows_data:
-                lines.append("تیکتی ندارید.")
+                lines.append("تیکتی ندارید." if lang == "fa" else "You have no tickets.")
             self.present(token, chat_id, esc("\n".join(lines)),
                          kb([btn(tr(lang, "support"), "ds:support")],
                             [btn(tr(lang, "menu"), "ds:menu")]),
@@ -9731,7 +10936,9 @@ class DnsSalesBot:
             self.send_section_banner(settings, token, chat_id, "faq")
             self.present(token, chat_id,
                          esc(faq_text(settings, lang)[:3500]),
-                         kb([btn("⬅️ آموزش و راهنما",
+                         kb([btn("⬅️ آموزش و راهنما"
+                                 if lang == "fa" else
+                                 "⬅️ Guides & help",
                                  "ds:education")]),
                          message_id)
         elif action == "support":
@@ -9749,9 +10956,14 @@ class DnsSalesBot:
                                  {"department": department})
                 conn.commit()
                 self.present(token, chat_id, esc(
-                    "🎫 تیکت [%s]\nپیام پشتیبانی را همین‌جا "
-                    "بفرستید (متن یا عکس)؛ پاسخ در همین ربات "
-                    "می‌آید." % department),
+                    ("🎫 تیکت [%s]\nپیام پشتیبانی را همین‌جا "
+                     "بفرستید (متن یا عکس)؛ پاسخ در همین ربات "
+                     "می‌آید." % department_label(department, lang))
+                    if lang == "fa" else
+                    ("🎫 Ticket [%s]\nSend your support message "
+                     "here (text or photo); the reply will arrive "
+                     "in this bot."
+                     % department_label(department, lang))),
                     kb([btn(tr(lang, "cancel"), "ds:cancel")]),
                     message_id)
             else:
@@ -9897,11 +11109,13 @@ def send_daily_report(app, conn, scope, transport=None, force=False):
     if not targets:
         return 0
     now = app.now()
-    today = period_stats(conn, scope, now - 86400)
+    today = period_stats(
+        conn, scope, tehran_period_bounds(now)["today"])
     week = period_stats(conn, scope, now - 7 * 86400)
     stats = owner_stats(conn, scope)
     lines = ["📊 گزارش روزانه فروش",
-             "۲۴ ساعت: %d سفارش · %d تأیید · %s" % (
+             "امروز (%s): %d سفارش · %d تأیید · %s" % (
+                 fmt_jalali_date(now),
                  today["orders"], today["approved"],
                  fmt_price(today["revenue"])),
              "۷ روز: %d سفارش · %s" % (
@@ -9938,11 +11152,9 @@ def send_daily_report(app, conn, scope, transport=None, force=False):
 
 
 def process_daily_report(app, conn, transport=None):
-    """Once a day per bot scope (main + every reseller bot)."""
-    import datetime
+    """Once per Tehran/Jalali day per bot scope."""
     now = app.now()
-    day = datetime.datetime.fromtimestamp(
-        now, datetime.timezone.utc).strftime("%Y-%m-%d")
+    day = fmt_jalali_date(now, "en").replace("/", "-")
     sent = 0
     scopes = [MAIN] + [r[0] for r in conn.execute(
         "SELECT id FROM resellers WHERE bot_enabled=1").fetchall()]
@@ -9993,22 +11205,116 @@ def check_panel_cap_alert(app, conn, transport=None):
     return sent
 
 
-def process_scheduled_broadcasts(app, conn, transport=None):
-    """Send due scheduled broadcasts (opportunistic, no cron)."""
-    now = app.now()
-    sent_total = 0
-    for row in conn.execute(
-            "SELECT * FROM sales_scheduled_broadcasts WHERE "
-            "sent_at IS NULL AND send_at<=? ORDER BY send_at "
-            "LIMIT 20", (now,)).fetchall():
-        sent = broadcast(app, conn, row["scope"], row["audience"],
-                         row["text"], transport=transport)
+def _ensure_broadcast_claims(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS sales_broadcast_claims("
+        "id TEXT PRIMARY KEY,claimed_at INTEGER NOT NULL DEFAULT 0,"
+        "attempts INTEGER NOT NULL DEFAULT 0,"
+        "last_error TEXT NOT NULL DEFAULT '')")
+
+
+def cancel_scheduled_broadcast(conn, scope, broadcast_id, now=None):
+    """Cancel unless a fresh claim is already sending it."""
+    now = int(now or time.time())
+    _ensure_broadcast_claims(conn)
+    cur = conn.execute(
+        "DELETE FROM sales_scheduled_broadcasts WHERE id=? AND "
+        "scope=? AND sent_at IS NULL AND NOT EXISTS (SELECT 1 FROM "
+        "sales_broadcast_claims c WHERE c.id="
+        "sales_scheduled_broadcasts.id AND c.claimed_at>?)",
+        (broadcast_id, scope, now - 900))
+    if cur.rowcount:
         conn.execute(
-            "UPDATE sales_scheduled_broadcasts SET sent_at=?,"
-            "sent_count=? WHERE id=?", (now, sent, row["id"]))
-        log_admin(conn, row["scope"], row["created_by"],
-                  "broadcast_scheduled_sent", str(sent), now=now)
-        sent_total += sent
+            "DELETE FROM sales_broadcast_claims WHERE id=?",
+            (broadcast_id,))
+    return cur.rowcount > 0
+
+
+def process_scheduled_broadcasts(app, conn, transport=None):
+    """Send due scheduled broadcasts (opportunistic, no cron).
+
+    Host/server parity: a broadcast is marked sent only after at
+    least one real delivery; zero deliveries (or an error) moves it
+    one hour later instead of dropping it.  An atomic claim stops
+    concurrent periodic runs sending the same broadcast twice, and
+    one failing row never blocks the rest of the queue.
+    """
+    now = app.now()
+    _ensure_broadcast_claims(conn)
+    if cleanup_orphan_reseller_scopes(conn):
+        conn.commit()
+    conn.execute(
+        "DELETE FROM sales_broadcast_claims WHERE id NOT IN "
+        "(SELECT id FROM sales_scheduled_broadcasts)")
+    conn.commit()
+    sent_total = 0
+    rows = conn.execute(
+        "SELECT b.* FROM sales_scheduled_broadcasts b LEFT JOIN "
+        "sales_broadcast_claims c ON c.id=b.id WHERE "
+        "b.sent_at IS NULL AND b.send_at<=? AND "
+        "COALESCE(c.claimed_at,0)<=? ORDER BY b.send_at,b.id "
+        "LIMIT 20", (now, now - 900)).fetchall()
+    for row in rows:
+        cur = conn.execute(
+            "INSERT INTO sales_broadcast_claims(id,claimed_at,"
+            "attempts,last_error) VALUES(?,?,1,'') "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "claimed_at=excluded.claimed_at,"
+            "attempts=sales_broadcast_claims.attempts+1 "
+            "WHERE sales_broadcast_claims.claimed_at<=?",
+            (row["id"], now, now - 900))
+        conn.commit()
+        if not cur.rowcount:
+            continue
+        fresh = conn.execute(
+            "SELECT * FROM sales_scheduled_broadcasts WHERE id=? "
+            "AND sent_at IS NULL", (row["id"],)).fetchone()
+        claim = conn.execute(
+            "SELECT attempts FROM sales_broadcast_claims WHERE id=?",
+            (row["id"],)).fetchone()
+        attempts = int(claim[0] or 1) if claim else 1
+        if fresh is None:
+            conn.execute(
+                "DELETE FROM sales_broadcast_claims WHERE id=?",
+                (row["id"],))
+            conn.commit()
+            continue
+        error = ""
+        try:
+            sent = broadcast(
+                app, conn, fresh["scope"], fresh["audience"],
+                fresh["text"], transport=transport)
+        except Exception as exc:
+            sent = 0
+            error = _auto_receipt_error(exc)
+        if sent > 0:
+            conn.execute(
+                "UPDATE sales_scheduled_broadcasts SET sent_at=?,"
+                "sent_count=? WHERE id=? AND sent_at IS NULL",
+                (now, sent, fresh["id"]))
+            conn.execute(
+                "DELETE FROM sales_broadcast_claims WHERE id=?",
+                (fresh["id"],))
+            log_admin(conn, fresh["scope"], fresh["created_by"],
+                      "broadcast_scheduled_sent", str(sent), now=now)
+            sent_total += sent
+        else:
+            retry_at = now + 3600
+            conn.execute(
+                "UPDATE sales_scheduled_broadcasts SET send_at=?,"
+                "sent_count=0 WHERE id=? AND sent_at IS NULL",
+                (retry_at, fresh["id"]))
+            conn.execute(
+                "UPDATE sales_broadcast_claims SET claimed_at=0,"
+                "last_error=? WHERE id=?",
+                (error or "zero deliveries", fresh["id"]))
+            log_admin(
+                conn, fresh["scope"], fresh["created_by"],
+                "broadcast_scheduled_retry",
+                "attempt %d next=%s %s" % (
+                    attempts, fmt_jalali_ts(retry_at, "en"),
+                    error or "zero deliveries"), now=now)
+        conn.commit()
     return sent_total
 
 
@@ -10276,9 +11582,8 @@ def import_bot_settings(app, conn, scope, payload):
             "duration_months": str(
                 offer.get("duration_months") or 0),
             "duration_days": str(offer.get("duration_days") or 0),
-            "traffic_cap_gb": repr(
-                _backup_int(offer.get("traffic_cap_bytes"))
-                / GB),
+            "traffic_cap_gb": format_gb_value(
+                _backup_int(offer.get("traffic_cap_bytes"))),
             "max_users": str(offer.get("max_users") or 0),
             "max_clients": str(offer.get("max_clients") or 1),
             "enabled": "1" if offer.get("enabled") else "",
@@ -10386,9 +11691,13 @@ def broadcast(app, conn, scope, audience, text, transport=None):
     if audience == "panel":
         if scope != MAIN:
             return 0
+        blocked = {r[0] for r in conn.execute(
+            "SELECT telegram_user_id FROM sales_bot_users WHERE "
+            "scope=? AND blocked=1", (scope,)).fetchall()}
         ids = [r[0] for r in conn.execute(
             "SELECT DISTINCT telegram_user_id FROM resellers "
-            "WHERE telegram_user_id<>''").fetchall()]
+            "WHERE telegram_user_id<>'' AND enabled=1").fetchall()
+            if r[0] not in blocked]
     elif audience == "all":
         admins = set(admin_ids(conn, settings))
         ids = [r[0] for r in conn.execute(
@@ -10396,17 +11705,20 @@ def broadcast(app, conn, scope, audience, text, transport=None):
             "scope=? AND blocked=0", (scope,)).fetchall()
             if r[0] not in admins]
     else:
+        blocked = {r[0] for r in conn.execute(
+            "SELECT telegram_user_id FROM sales_bot_users WHERE "
+            "scope=? AND blocked=1", (scope,)).fetchall()}
         ids = [r[0] for r in conn.execute(
             "SELECT DISTINCT telegram_user_id FROM sales_orders "
             "WHERE owner=? AND kind='dns' AND status='approved'",
-            (scope,)).fetchall()]
+            (scope,)).fetchall() if r[0] not in blocked]
     bot = DnsSalesBot(app, scope, transport=transport)
     sent = 0
     for telegram_id in ids:
         try:
             bot.send(settings["token"], telegram_id, esc(text))
             sent += 1
-        except RuntimeError:
+        except Exception:
             continue
     return sent
 
@@ -10825,17 +12137,17 @@ def process_sales_reminders(app, conn, transport=None):
             lang = bot.lang_of(conn, telegram_id)
             if kind == "reseller":
                 text = ("⏰ پنل نمایندگی «%s» تا %s منقضی می‌شود."
-                        % (name, master.fmt_ts(expires))
+                        % (name, fmt_jalali_ts(expires, lang))
                         if lang == "fa" else
                         "⏰ Reseller panel expires on %s."
-                        % master.fmt_ts(expires))
+                        % fmt_jalali_ts(expires, lang))
                 renew_cb = "ds:renew:r:" + subject_id
             else:
                 text = ("⏰ اشتراک «%s» تا %s منقضی می‌شود."
-                        % (name, master.fmt_ts(expires))
+                        % (name, fmt_jalali_ts(expires, lang))
                         if lang == "fa" else
                         "⏰ Subscription expires on %s."
-                        % master.fmt_ts(expires))
+                        % fmt_jalali_ts(expires, lang))
                 renew_cb = "ds:renew:u:" + subject_id
             try:
                 bot.send(settings["token"], telegram_id, esc(text),
@@ -10867,7 +12179,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
     v = dict(offer) if offer else {}
     def val(key, default=""):
         return esc(v.get(key, default))
-    cap_gb = int(v.get("traffic_cap_bytes") or 0) // GB
+    cap_gb = format_gb_value(v.get("traffic_cap_bytes"))
     plans = list(master.PLANS) if allowed_plans is None else \
         master.normalize_allowed_plans(allowed_plans, allow_empty=True)
     plan = master.normalize_plan(v.get("plan")) or \
@@ -10916,7 +12228,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
         'max="3650" dir="ltr" value="%s"></div></div>'
         '<div class="grid2"><div><label>%s</label>'
         '<input type="number" name="traffic_cap_gb" min="0" '
-        'dir="ltr" value="%s"></div>'
+        'step="any" dir="ltr" value="%s"></div>'
         '<div><label>%s</label>'
         '<input type="number" name="max_users" min="0" dir="ltr" '
         'value="%s"></div></div>'
@@ -10935,7 +12247,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
         'dir="ltr" value="%s"></div>'
         '<div><label>%s</label>'
         '<input type="text" name="category" maxlength="40" '
-        'value="%s" placeholder="گیمینگ"></div></div>'
+        'value="%s" placeholder="%s"></div></div>'
         % (kind,
            "Title (FA)" if en else "عنوان فارسی", val("title_fa"),
            "Title (EN)" if en else "عنوان انگلیسی", val("title_en"),
@@ -10959,7 +12271,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
            "Stock limit (0=unlimited)" if en else
            "ظرفیت فروش (۰=نامحدود)", val("stock_limit", 0),
            "Category" if en else "دسته‌بندی پلن",
-           val("category", "")))
+           val("category", ""), "Gaming" if en else "گیمینگ"))
 
 
 def _offers_html(conn, lang, owner, base, csrf):
@@ -11142,7 +12454,7 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
             '<td class="actions-cell">%s</td></tr>'
             % (oid, "Order" if en else "سفارش",
                esc(order_code(order["id"])),
-               esc(master.fmt_ts(order["created_at"])),
+               esc(fmt_jalali_ts(order["created_at"], lang)),
                "Buyer" if en else "خریدار",
                esc("@" + order["telegram_username"]
                    if order["telegram_username"] else "—"),
@@ -11445,6 +12757,80 @@ def _sales_error(req, owner, base, message, status=400,
         _up.quote(str(message)[:300]))
 
 
+_SALES_MESSAGES_EN = {
+    'یوزرنیم ربات نامعتبر است.': 'Invalid bot username.',
+    'تنظیمات ذخیره شد ولی اتصال تلگرام انجام نشد.': 'Settings saved, but Telegram connection failed.',
+    'شماره کارت باید ۱۶ رقم باشد.': 'Card number must be 16 digits.',
+    'حداقل شارژ نمی\u200cتواند از حداکثر بیشتر باشد.': 'Minimum charge cannot exceed maximum charge.',
+    'این بخش فقط در ربات اصلی است.': 'This section is only in the main bot.',
+    'متن شناخته\u200cشده نیست.': 'Unknown text.',
+    'متن به پیش\u200cفرض برگشت.': 'Text reset to default.',
+    'عکس بنر معتبر نیست؛ PNG/JPEG/WebP تا ۶۰۰ کیلوبایت انتخاب کنید.': 'Invalid banner image; choose PNG/JPEG/WebP up to 600 KB.',
+    'لینک حمایت باید با https:// شروع شود.': 'Donation link must start with https://.',
+    'مجموع حجم بنرها از سقف مجاز بیشتر است؛ چند بنر را حذف یا کوچک\u200cتر کنید.': 'Total banner size exceeds the limit; remove or shrink some banners.',
+    'عکس لوگو معتبر نیست؛ PNG/JPEG/WebP تا ۶۰۰ کیلوبایت انتخاب کنید.': 'Invalid logo image; choose PNG/JPEG/WebP up to 600 KB.',
+    'آیدی کانال اعتماد نامعتبر است.': 'Invalid trust channel ID.',
+    'آیدی کانال نامعتبر است.': 'Invalid channel ID.',
+    'کانال پیدا نشد.': 'Channel not found.',
+    'کانالی ثبت نشده است.': 'No channel is registered.',
+    'پیام زمان\u200cبندی شد.': 'Message scheduled.',
+    'تیکت پیدا نشد.': 'Ticket not found.',
+    'این تیکت قبلاً بسته شده است.': 'This ticket is already closed.',
+    'متن پاسخ یا توکن ربات نیست.': 'Reply text or bot token is missing.',
+    'این تیکت قبلاً پاسخ داده شده است.': 'This ticket was already answered.',
+    'ارسال پاسخ ناموفق بود.': 'Sending the reply failed.',
+    'پاسخ ارسال شد.': 'Reply sent.',
+    'انجام شد.': 'Done.',
+    'برای عملیات همگانی تأیید را بزنید.': 'Confirm the bulk action first.',
+    'آیدی عددی نامعتبر است.': 'Invalid numeric ID.',
+    'برای عملیات گروهی، تیک تأیید بررسی رسیدها را بزنید.': 'Confirm receipt review for the bulk action first.',
+    'گزارش ارسال شد.': 'Report sent.',
+    'ارسال گزارش ناموفق بود.': 'Sending the report failed.',
+    'برای برگرداندن بکاپ، تأیید را بزنید.': 'Confirm backup restore first.',
+    'بخش نامعتبر است.': 'Invalid section.',
+}
+
+
+def _sales_message_text(text, lang="fa"):
+    text = str(text or "")
+    if lang == "fa" or not text:
+        return text
+    if text in _SALES_MESSAGES_EN:
+        return _SALES_MESSAGES_EN[text]
+    patterns = [
+        (r"پیام همگانی به (\d+) نفر ارسال شد\.",
+         r"Broadcast sent to \1 people."),
+        (r"عکس بنر (.+) معتبر نیست؛ PNG/JPEG/WebP تا ۶۰۰ کیلوبایت انتخاب کنید\.",
+         r"Invalid banner image; choose PNG/JPEG/WebP up to 600 KB."),
+        (r"شارژ همگانی: (\d+) پنل \((.+)\) \+ (\d+) ربات \((.+)\) = (.+)",
+         r"Bulk charge: \1 panels (\2) + \3 bots (\4) = \5"),
+        (r"عملیات همگانی روی (\d+) مورد انجام شد\.",
+         r"Bulk action completed on \1 items."),
+        (r"قیمت (\d+) پلن به‌روز شد\.",
+         r"Prices updated for \1 plans."),
+        (r"انجام شد: (\d+) · ناموفق: (\d+)",
+         r"Done: \1 · Failed: \2"),
+        (r"برگرداندن انجام نشد: (.+)", r"Restore failed."),
+        (r"بکاپ برگردانده شد: (.+)", r"Backup restored."),
+        (r"تست اتصال ناموفق بود: (.+)",
+         r"Connection test failed."),
+        (r"✅ ربات وصل است: (@\S+)",
+         r"✅ Bot connected: \1"),
+    ]
+    for pattern, replacement in patterns:
+        if re.fullmatch(pattern, text):
+            return re.sub(pattern, replacement, text).replace(
+                "تومان", "Toman")
+    out = text.replace("ربات ادمین کانال نیست",
+                       "bot is not a channel admin")
+    out = out.replace("؛ ", "; ")
+    if any("\u0600" <= ch <= "\u06ff" for ch in out):
+        if "✅" in out or "❌" in out:
+            return out
+        return "Operation failed; check the values and try again."
+    return out
+
+
 def _sales_flash(req, lang):
     en = lang == "en"
     msg = req.query.get("msg", "")
@@ -11459,7 +12845,8 @@ def _sales_flash(req, lang):
     if msg in texts:
         out += master.alert_html("ok", texts[msg])
     if req.query.get("err"):
-        detail = (req.query.get("err_text") or "")[:300]
+        detail = _sales_message_text(
+            (req.query.get("err_text") or "")[:300], lang)
         out += master.alert_html(
             "err", detail or ("Operation failed; check the values "
             "and try again." if en else
@@ -11582,8 +12969,8 @@ def _discounts_html(conn, lang, owner, base, csrf):
                d["max_uses"] or "∞",
                (("on" if d["enabled"] else "off") if en else
                 ("فعال" if d["enabled"] else "خاموش")) +
-               ((" · " + master.fmt_ts(d["starts_at"]) + " → " +
-                 master.fmt_ts(d["expires_at"]))
+               ((" · " + fmt_jalali_ts(d["starts_at"], lang) + " → " +
+                 fmt_jalali_ts(d["expires_at"], lang))
                 if "starts_at" in d.keys() and d["starts_at"]
                 and d["expires_at"] else ""),
                base.rsplit("/sales", 1)[0], d["id"],
@@ -11992,7 +13379,7 @@ def handle_reseller_wallet(app, req, conn, reseller):
     tx_items = "".join(
         '<tr><td>%s</td><td>%s</td><td dir="ltr">%s</td>'
         '<td dir="ltr">%s</td></tr>' % (
-            esc(master.fmt_ts(t["created_at"])),
+            esc(fmt_jalali_ts(t["created_at"], lang)),
             esc(kind_labels.get(t["kind"], wallet_tx_label(t["kind"]))),
             esc(("+" if t["amount_micro"] > 0 else "") +
                 master.fmt_micro(t["amount_micro"])),
@@ -12446,10 +13833,11 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                 re.fullmatch(r"[a-z_]+", sub):
             url += "&sub=" + sub
         if note:
-            url += "&note_text=" + _up.quote(note[:300])
+            url += "&note_text=" + _up.quote(
+                _sales_message_text(note, lang)[:300])
         elif err:
             url += "&err=sales_error&err_text=" + \
-                _up.quote(err[:300])
+                _up.quote(_sales_message_text(err, lang)[:300])
         else:
             url += "&msg=sales_saved"
         return master.redirect(req, url)
@@ -12593,7 +13981,7 @@ def _handle_sales_section_post(app, req, conn, scope, base,
     if section == "pay":
         if action.startswith("test_gateway:"):
             gw_id = action.split(":", 1)[1]
-            ok, message = test_gateway(app, conn, scope, gw_id)
+            ok, message = test_gateway(app, conn, scope, gw_id, lang)
             log_admin(conn, scope, actor, "gateway_test", gw_id,
                       now=app.now())
             conn.commit()
@@ -13054,10 +14442,9 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                 conn.commit()
             return back("bcast", note="پیام زمان‌بندی شد.")
         if action.startswith("cancel:"):
-            conn.execute(
-                "DELETE FROM sales_scheduled_broadcasts WHERE "
-                "id=? AND scope=? AND sent_at IS NULL",
-                (action.split(":", 1)[1], scope))
+            cancel_scheduled_broadcast(
+                conn, scope, action.split(":", 1)[1],
+                now=app.now())
             log_admin(conn, scope, actor, "broadcast_cancel",
                       now=app.now())
             conn.commit()
@@ -13096,9 +14483,9 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         if action == "close":
             cur = conn.execute(
                 "UPDATE sales_tickets SET status='answered',"
-                "answered_at=?,answered_by=? WHERE id=? AND "
+                "answered_at=?,answered_by=? WHERE id=? AND scope=? AND "
                 "status='open'",
-                (app.now(), actor, ticket_id))
+                (app.now(), actor, ticket_id, scope))
             if cur.rowcount == 0:
                 conn.rollback()
                 return back("tickets",
@@ -13114,23 +14501,27 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                             err="متن پاسخ یا توکن ربات نیست.")
             claim = conn.execute(
                 "UPDATE sales_tickets SET status='answered',"
-                "answered_at=?,answered_by=? WHERE id=? AND "
+                "answered_at=?,answered_by=? WHERE id=? AND scope=? AND "
                 "status='open'",
-                (app.now(), actor, ticket_id))
+                (app.now(), actor, ticket_id, scope))
             conn.commit()
             if claim.rowcount == 0:
                 return back(
                     "tickets",
                     err="این تیکت قبلاً پاسخ داده شده است.")
             try:
-                bot.send(settings["token"],
-                         row["telegram_user_id"],
-                         "💬 پاسخ پشتیبانی\n\n" + esc(text))
+                bot.send(
+                    settings["token"], row["telegram_user_id"],
+                    ("💬 پاسخ پشتیبانی" if buyer_lang(
+                        conn, scope, row["telegram_user_id"]) == "fa"
+                     else "💬 Support reply")
+                    + "\n\n" + esc(text))
             except RuntimeError:
                 conn.execute(
                     "UPDATE sales_tickets SET status='open',"
                     "answered_at=NULL,answered_by='' WHERE id=? "
-                    "AND status='answered'", (ticket_id,))
+                    "AND scope=? AND status='answered'",
+                    (ticket_id, scope))
                 conn.commit()
                 return back("tickets", err="ارسال پاسخ ناموفق بود.")
             log_admin(conn, scope, actor, "ticket_reply",
@@ -13271,7 +14662,10 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                     continue
                 try:
                     order, delivery = approve_order(
-                        app, conn, oid, "panel", lang="fa")
+                        app, conn, oid, "panel",
+                        lang=buyer_lang(
+                            conn, scope,
+                            order["telegram_user_id"]))
                 except ProvisionError:
                     conn.rollback()
                     failed += 1
@@ -13408,13 +14802,18 @@ def _dashboard_html(app, conn, lang, scope):
     """
     en = lang == "en"
     now = app.now()
-    day = 86400
-    start = now - 13 * day
+    today = datetime.datetime.fromtimestamp(now, _tehran_tz()).date()
+    starts = []
+    for offset in range(13, -1, -1):
+        day = today - datetime.timedelta(days=offset)
+        starts.append(int(datetime.datetime(
+            day.year, day.month, day.day,
+            tzinfo=_tehran_tz()).timestamp()))
     rows = []
     max_rev = 1
-    for i in range(14):
-        lo = start + i * day
-        hi = lo + day
+    for i, lo in enumerate(starts):
+        hi = starts[i + 1] if i + 1 < len(starts) else \
+            tehran_day_start(now + 90000)
         r = conn.execute(
             "SELECT COUNT(*) AS n, COALESCE(SUM(price),0) AS rev "
             "FROM sales_orders WHERE owner=? AND status='approved' "
@@ -13432,19 +14831,24 @@ def _dashboard_html(app, conn, lang, scope):
         'linear-gradient(180deg,#00e5ff,#00e5a0);border-radius:4px '
         '4px 0 0;margin:0 2px"></div>'
         '<div class="muted" style="font-size:10px">%s</div></div>' % (
-            esc(master.fmt_ts(lo)), esc(fmt_price(rev, lang)),
+            esc(fmt_jalali_ts(lo, lang)), esc(fmt_price(rev, lang)),
             max(3, int(90 * rev / max_rev)),
-            esc(master.fmt_ts(lo)[5:10]))
+            esc(fmt_jalali_date(lo, lang)[5:]))
         for lo, _n, rev, _u in rows)
     total_rev = sum(r[2] for r in rows)
     total_orders = sum(r[1] for r in rows)
     total_users = sum(r[3] for r in rows)
     kind_rows = "".join(
         '<tr><td>%s</td><td>%d</td><td>%s</td></tr>' % (
-            esc({"dns": "اشتراک DNS", "reseller": "پنل نمایندگی",
-                 "wallet": "شارژ کیف پول",
-                 "panel_wallet": "شارژ کیف پول پنل"}.get(
-                     r["kind"], r["kind"]) if not en else r["kind"]),
+            esc(({"dns": "اشتراک DNS", "reseller": "پنل نمایندگی",
+                  "wallet": "شارژ کیف پول",
+                  "panel_wallet": "شارژ کیف پول پنل"}
+                 if not en else
+                 {"dns": "DNS subscription",
+                  "reseller": "Reseller panel",
+                  "wallet": "Wallet charge",
+                  "panel_wallet": "Panel wallet charge"}).get(
+                     r["kind"], r["kind"])),
             r["n"], esc(fmt_price(r["rev"], lang)))
         for r in conn.execute(
             "SELECT kind,COUNT(*) AS n,COALESCE(SUM(price),0) AS rev "
@@ -13452,7 +14856,8 @@ def _dashboard_html(app, conn, lang, scope):
             "GROUP BY kind ORDER BY rev DESC", (scope,)).fetchall())
     method_rows = "".join(
         '<tr><td dir="ltr">%s</td><td>%d</td><td>%s</td></tr>' % (
-            esc(r["payment_method"] or "—"), r["n"],
+            esc(payment_method_label(
+                r["payment_method"], lang)), r["n"],
             esc(fmt_price(r["rev"], lang)))
         for r in conn.execute(
             "SELECT payment_method,COUNT(*) AS n,"
@@ -13501,7 +14906,8 @@ def _texts_html(settings, cfg, base, csrf, en):
              'id="text-search" placeholder="%s">' % (
                  L("جستجو در متن‌ها", "Search texts"),
                  L("نام یا دسته متن…", "Text name or category…")))
-    for key, (category, label, _default) in TEXT_CATALOG.items():
+    catalog = TEXT_CATALOG_EN if en else TEXT_CATALOG
+    for key, (category, label, _default) in catalog.items():
         value = custom_text(settings, key)
         inner += (
             '<div class="text-item" data-search="%s %s %s">'
@@ -13520,7 +14926,7 @@ def _texts_html(settings, cfg, base, csrf, en):
                     settings["support"], kind="text")
     inner += _image_picker("banner", L("عکس بنر شروع",
                                        "Start banner image"),
-                           settings.get("banner") or "")
+                           settings.get("banner") or "", en)
     inner += _field(L("لینک حمایت مالی (دونیت)", "Donation link"),
                     "donate_url", cfg.get("donate_url") or "",
                     kind="text")
@@ -13529,43 +14935,54 @@ def _texts_html(settings, cfg, base, csrf, en):
               ".trim();document.querySelectorAll('.text-item')"
               ".forEach(function(el){el.style.display="
               "(!q||el.dataset.search.indexOf(q)>-1)?'':'none'})});"
-              "</script>" + _IMAGE_PICKER_JS)
+              "</script>" + _image_picker_js(en))
     return _section_card(L("متن‌های ربات", "Bot texts"), base, csrf,
                          "texts", inner, en)
 
 
-_IMAGE_PICKER_JS = """<script>
+def _image_picker_js(en=False):
+    message = ("Image must be at most 600 KB." if en else
+               "عکس حداکثر ۶۰۰ کیلوبایت باشد.")
+    return """<script>
 document.querySelectorAll('input[type=file][data-img-target]')
 .forEach(function(f){f.addEventListener('change',function(){
 var file=f.files[0];if(!file)return;
-if(file.size>600*1024){alert('عکس حداکثر ۶۰۰ کیلوبایت باشد.');
+if(file.size>600*1024){alert(%r);
 f.value='';return}
 var r=new FileReader();r.onload=function(){
 document.querySelector('[name='+f.dataset.imgTarget+']').value=r.result;
 var img=document.querySelector('[data-img-preview='+f.dataset.imgTarget+']');
 if(img){img.src=r.result;img.style.display=''}};
 r.readAsDataURL(file)})});
-</script>"""
+</script>""" % message
 
 
-def _image_picker(name, label, current):
+def _image_picker(name, label, current, en=False):
     preview = ('<img data-img-preview="%s_data" alt="" '
                'style="max-width:100%%;max-height:160px;'
                'border-radius:10px;%s" src="%s">' % (
                    name, "" if current else "display:none",
                    esc(current) if current else ""))
-    remove = _check(name + "_remove", "حذف عکس فعلی", False) \
-        if current else ""
+    remove = _check(
+        name + "_remove",
+        "Remove current image" if en else "حذف عکس فعلی",
+        False) if current else ""
     return ('<div class="img-picker"><label>%s</label>%s'
             '<input type="file" accept="image/png,image/jpeg,'
             'image/webp" data-img-target="%s_data">'
             '<input type="hidden" name="%s_data" value="">'
-            '<p class="muted small">عکس را مستقیم انتخاب کنید '
-            '(PNG/JPEG/WebP تا ۶۰۰ کیلوبایت)؛ لینک لازم نیست.</p>'
-            '%s</div>' % (esc(label), preview, name, name, remove))
+            '<p class="muted small">%s</p>'
+            '%s</div>' % (
+                esc(label), preview, name, name,
+                ("Choose the image directly (PNG/JPEG/WebP up "
+                 "to 600 KB); no link needed." if en else
+                 "عکس را مستقیم انتخاب کنید "
+                 "(PNG/JPEG/WebP تا ۶۰۰ کیلوبایت)؛ لینک لازم نیست."),
+                remove))
 
 
-def _layout_rows(prefix, allowed, labels, layout, styles=None):
+def _layout_rows(prefix, allowed, labels, layout, styles=None,
+                 en=False):
     order = [k for k in (layout.get("order") or []) if k in allowed]
     order += [k for k in allowed if k not in order]
     hidden = set(layout.get("hidden") or [])
@@ -13580,20 +14997,26 @@ def _layout_rows(prefix, allowed, labels, layout, styles=None):
                     " selected" if styles.get(key, "default")
                     == value else "", label)
                 for value, label in (
-                    ("default", "رنگ پیش‌فرض"),
-                    ("primary", "🔵 آبی"), ("success", "🟢 سبز"),
-                    ("danger", "🔴 قرمز")))
+                    ("default", "Default color" if en
+                     else "رنگ پیش‌فرض"),
+                    ("primary", "🔵 Blue" if en else "🔵 آبی"),
+                    ("success", "🟢 Green" if en else "🟢 سبز"),
+                    ("danger", "🔴 Red" if en else "🔴 قرمز")))
             color = ('<select name="menu_style_%s" '
-                     'aria-label="رنگ دکمه">%s</select>' % (key, opts))
+                     'aria-label="%s">%s</select>' % (
+                         key, "Button color" if en else "رنگ دکمه",
+                         opts))
         rows += (
             '<div class="layout-row" draggable="true" '
             'data-key="%s" data-label="%s">'
-            '<span class="drag-handle" title="بکشید">⠿</span>'
+            '<span class="drag-handle" title="%s">⠿</span>'
             '<input type="hidden" name="%s_order" value="%s">'
             '<span class="layout-label">%s</span>%s%s</div>' % (
-                key, esc(labels[key]), prefix, key,
+                key, esc(labels[key]),
+                "Drag" if en else "بکشید", prefix, key,
                 esc(labels[key]), color,
-                _check(prefix + "_show_" + key, "نمایش",
+                _check(prefix + "_show_" + key,
+                       "Show" if en else "نمایش",
                        key not in hidden)))
     return rows + "</div>"
 
@@ -13643,9 +15066,10 @@ def _appearance_html(settings, cfg, base, csrf, en, sub=""):
             "نمایش هر دکمه همین‌جاست و پیش‌نمایش زنده پایین است.",
             "Drag buttons to reorder; visibility here, live "
             "preview below."))
-        inner += _layout_rows("menu", MENU_ITEMS, MENU_LABELS,
-                              menu,
-                              appearance.get("button_styles"))
+        inner += _layout_rows(
+            "menu", MENU_ITEMS,
+            MENU_LABELS_EN if en else MENU_LABELS, menu,
+            appearance.get("button_styles"), en)
         inner += _field(L("تعداد ستون منو (۱ تا ۳)",
                           "Menu columns"),
                         "menu_columns", menu.get("columns") or 2,
@@ -13655,8 +15079,10 @@ def _appearance_html(settings, cfg, base, csrf, en, sub=""):
     if part in ("all", "account"):
         inner += "<h3>%s</h3>" % L("چیدمان حساب/پروفایل",
                                    "Account/profile layout")
-        inner += _layout_rows("profile", PROFILE_FIELDS,
-                              PROFILE_LABELS, profile)
+        inner += _layout_rows(
+            "profile", PROFILE_FIELDS,
+            PROFILE_LABELS_EN if en else PROFILE_LABELS,
+            profile, en=en)
     if part in ("all", "colors", "look"):
         style_opts = "".join(
             '<option value="%s"%s>%s</option>' % (
@@ -13683,25 +15109,27 @@ def _appearance_html(settings, cfg, base, csrf, en, sub=""):
         inner += ('<p class="muted small">%s</p>' % L(
             "رنگ هر دکمه جدا از چیدمان کیبورد انتخاب می‌شود.",
             "Per-button colors are picked in keyboard layout."))
-        inner += _layout_rows("menu", MENU_ITEMS, MENU_LABELS,
-                              menu,
-                              appearance.get("button_styles"))
+        inner += _layout_rows(
+            "menu", MENU_ITEMS,
+            MENU_LABELS_EN if en else MENU_LABELS, menu,
+            appearance.get("button_styles"), en)
     if part in ("all", "look"):
         inner += _image_picker(
             "logo_url", L("لوگوی ربات", "Bot logo"),
-            appearance.get("logo_url") or "")
+            appearance.get("logo_url") or "", en)
         inner += _image_picker(
             "panel_logo_url", L("لوگوی پنل/مینی‌اپ",
                                 "Panel/Mini App logo"),
-            appearance.get("panel_logo_url") or "")
+            appearance.get("panel_logo_url") or "", en)
     if part in ("all", "banners"):
         inner += "<h3>%s</h3>" % L("بنر تصویری هر بخش",
                                    "Banner image per section")
         banners = cfg.get("section_banners") or {}
         for key in BANNER_SECTIONS:
-            inner += _image_picker("banner_" + key,
-                                   BANNER_LABELS[key],
-                                   banners.get(key) or "")
+            inner += _image_picker(
+                "banner_" + key,
+                (BANNER_LABELS_EN if en else BANNER_LABELS)[key],
+                banners.get(key) or "", en)
     if part in ("all", "trust"):
         inner += "<h3>%s</h3>" % L("کانال اعتماد خرید",
                                    "Purchase trust channel")
@@ -13746,7 +15174,7 @@ def _appearance_html(settings, cfg, base, csrf, en, sub=""):
             L("مشاهده خطاهای اخیر در مدیریت ربات",
               "Show recent errors in bot admin"),
             misc.get("show_errors"))
-    inner += _IMAGE_PICKER_JS + (r"""<script>
+    inner += _image_picker_js(en) + (r"""<script>
 (function(){
 var box=document.getElementById('menu-preview');
 var colors={primary:'#2a7fff',success:'#1faa59',danger:'#d64545'};
@@ -13825,7 +15253,8 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
     body = _sales_flash(req, lang)
     if req.query.get("note_text"):
         body += master.alert_html(
-            "ok", req.query.get("note_text")[:300])
+            "ok", _sales_message_text(
+                req.query.get("note_text")[:300], lang))
     body += '<div class="page-head"><h1>%s</h1></div>' % L(
         "پنل تحت وب ربات", "Bot web panel")
     stat_items = [
@@ -13853,13 +15282,13 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                  "technical": "sales"}.get(target, "sales"),
                 L("تنظیم", "Configure"))
             for label, ok, target in bot._readiness_items(
-                conn, settings))
+                conn, settings, lang))
         body += ('<div class="card"><h2>%s</h2>'
                  '<table class="tbl">%s</table></div>' % (
                      L("آمادگی فروش", "Sales readiness"),
                      rows_html))
     elif tab == "education":
-        guides = [
+        guides = ([
             ("📌 آموزش فعال‌سازی مینی‌اپ در BotFather",
              "BotFather ← /mybots ← ربات ← Bot Settings ← "
              "Menu Button ← Configure Menu Button؛ آدرس "
@@ -13875,7 +15304,23 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
              "رکورد CNAME و TXT نشان‌داده‌شده را در DNS "
              "دامنه بگذارید و بررسی اتصال را بزنید؛ "
              "نیم‌سرور عوض نمی‌شود."),
-        ]
+        ] if not en else [
+            ("📌 Enable the Mini App in BotFather",
+             "BotFather ← /mybots ← your bot ← Bot Settings "
+             "← Menu Button ← Configure Menu Button; enter "
+             "this panel's Mini App URL and save the button "
+             "text."),
+            ("🖥 Subscription servers",
+             "Server status is shown on the dashboard; if a "
+             "server is offline, contact support."),
+            ("👛 Panel wallet charging",
+             "Charge from this panel; costs are deducted "
+             "per minute from the same wallet."),
+            ("🌐 Subscription domain",
+             "Add the shown CNAME and TXT records to the "
+             "domain DNS and check the connection; "
+             "nameservers do not change."),
+        ])
         body += "".join(
             '<div class="card"><h2>%s</h2><p>%s</p></div>' %
             (esc(title), esc(text)) for title, text in guides)
@@ -13892,7 +15337,7 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                 base, master.csrf_field(csrf), idx,
                 L("حذف", "Delete"))
             for idx, item in enumerate(
-                bot.education_items(settings)))
+                bot.education_items(settings, lang)))
         body += ('<div class="card"><h2>%s</h2>'
                  '<table class="tbl">%s</table></div>' % (
                      L("آموزش‌های خریدار", "Buyer guides"),
@@ -13951,9 +15396,9 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                     '<span>%s</span>'
                     '<select name="reaction_%s" '
                     'style="min-width:110px;font-size:18px">'
-                    '<option value="">🚫 خاموش</option>%s'
+                    '<option value="">🚫 %s</option>%s'
                     '</select></div>' % (
-                        esc(label), key,
+                        esc(label), key, L("خاموش", "Off"),
                         "".join(
                             '<option value="%s"%s>%s</option>' % (
                                 emoji,
@@ -13961,7 +15406,10 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                                     key) == emoji else "",
                                 emoji)
                             for emoji in REACTION_EMOJIS))
-                    for key, label in REACTION_SECTIONS)))
+                    for key, label in (
+                        (k, REACTION_LABELS_EN[k]) if en
+                        else (k, label)
+                        for k, label in REACTION_SECTIONS))))
         body += _section_card(
             L("مرکز وضعیت قابلیت‌ها", "Feature centre"), base,
             csrf, "features", inner, en)
@@ -14207,7 +15655,8 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             '</button></form>' % (
                 base, master.csrf_field(csrf), gw_id,
                 L("تست", "Test"), esc(label))
-            for gw_id, (label, _e, _f) in gw.GATEWAYS.items())
+            for gw_id, (_fa, _en, _f) in gw.GATEWAYS.items()
+            for label in [_en if en else _fa])
         body += ('<div class="card"><h2>%s</h2>'
                  '<p class="muted small">%s</p>%s</div>' % (
                      L("تست درگاه", "Gateway test"),
@@ -14264,10 +15713,14 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
               "(moved into the panel wallet)"),
             "panel_min_balance", panel_min_balance(conn))
         _payg = master.payg_prices(conn)
-        inner += ('<p class="muted small">مدل فروش پنل: '
-                  'Pay as you go — هزینهٔ ثابت و هر کاربر فعال '
-                  'دقیقه‌ای از کیف پول پنل کم می‌شود؛ تعداد کاربر '
-                  'نامحدود و دستگاه هر کاربر ۱ تا ۵ است.</p>')
+        inner += ('<p class="muted small">%s</p>' % L(
+            "مدل فروش پنل: Pay as you go — هزینهٔ ثابت و هر "
+            "کاربر فعال دقیقه‌ای از کیف پول پنل کم می‌شود؛ "
+            "تعداد کاربر نامحدود و دستگاه هر کاربر ۱ تا ۵ است.",
+            "Panel sales model: Pay as you go — the fixed fee "
+            "and each active user are charged per minute from "
+            "the panel wallet; users are unlimited and each "
+            "user can have 1 to 5 devices."))
         inner += ('<div class="grid2">%s%s</div>' % (
             _field(L("قیمت نمایشی دی‌ان‌اس کاربری (تومان)",
                      "Display DNS price (Toman)"),
@@ -14284,9 +15737,13 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                      "Min panel-wallet charge (Toman)"),
                    "payg_min_charge", _payg["min_charge"],
                    attrs='min="1"')))
-        inner += ('<p class="muted small">هر کاربر فعال در ماه: '
-                  '%s تومان (خودکار: ساعتی × ۲۴ × ۳۰)</p>'
-                  % "{:,}".format(_payg["user_hourly"] * 24 * 30))
+        inner += ('<p class="muted small">%s</p>' % L(
+            "هر کاربر فعال در ماه: %s تومان "
+            "(خودکار: ساعتی × ۲۴ × ۳۰)"
+            % "{:,}".format(_payg["user_hourly"] * 24 * 30),
+            "Each active user per month: %s Toman "
+            "(automatic: hourly × 24 × 30)"
+            % "{:,}".format(_payg["user_hourly"] * 24 * 30)))
         _dnm = settings.get("panel_default_node_mode") or "own"
         inner += (
             '<div><label>%s</label>'
@@ -14334,7 +15791,7 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
         if camp.get("ends_at"):
             inner += ('<p class="muted small">%s: %s</p>' % (
                 L("پایان کمپین", "Campaign ends"),
-                esc(master.fmt_ts(camp["ends_at"]))))
+                esc(fmt_jalali_ts(camp["ends_at"], lang))))
         inner += ('<div class="grid2">%s%s</div>' % (
             _field(L("تخفیف خرید اول ٪ (۰=خاموش)",
                      "First-buy discount % (0=off)"),
@@ -14373,7 +15830,8 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             '<input type="hidden" name="department" value="%s">'
             '<button class="btn small danger" name="action" '
             'value="dept_remove">%s</button></form></td></tr>' % (
-                esc(dep), base, master.csrf_field(csrf), esc(dep),
+                esc(department_label(dep, lang)), base,
+                master.csrf_field(csrf), esc(dep),
                 L("حذف", "Delete"))
             for dep in cfg.get("ticket_departments") or [])
         body += ('<div class="card"><h2>%s</h2>'
@@ -14494,8 +15952,15 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             items += (
                 '<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>'
                 '<td>%s</td></tr>' % (
-                    esc(master.fmt_ts(row["send_at"])),
-                    esc(row["audience"]), esc(row["text"][:80]),
+                    esc(fmt_jalali_ts(row["send_at"], lang)),
+                    esc({"dns": L("خریدارهای اشتراک",
+                                   "Subscription buyers"),
+                          "all": L("همه کاربران ربات",
+                                   "All bot users"),
+                          "panel": L("نماینده‌ها",
+                                     "Resellers")}.get(
+                              row["audience"], row["audience"])),
+                    esc(row["text"][:80]),
                     esc(L("ارسال شد (%d)" % row["sent_count"],
                           "sent (%d)" % row["sent_count"])
                         if row["sent_at"] else
@@ -14519,27 +15984,29 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
     elif tab == "stats":
         body += _dashboard_html(app, conn, lang, scope)
         now = app.now()
+        bounds = tehran_period_bounds(now)
         rows_html = ""
         for label, since, until in (
                 (L("کل", "All"), 0, now),
                 (L("ساعت اخیر", "Last hour"), now - 3600, now),
-                (L("امروز", "Today"), now - 86400, now),
-                (L("دیروز", "Yesterday"), now - 2 * 86400,
-                 now - 86400),
-                (L("ماه فعلی", "This month"), now - 30 * 86400,
-                 now),
-                (L("ماه قبل", "Last month"), now - 60 * 86400,
-                 now - 30 * 86400)):
+                (L("امروز", "Today"), bounds["today"], now),
+                (L("دیروز", "Yesterday"), bounds["yesterday"],
+                 bounds["today"] - 1),
+                (L("ماه فعلی", "This month"), bounds["month"], now),
+                (L("ماه قبل", "Last month"), bounds["prev_month"],
+                 bounds["month"] - 1)):
             st = stats_range(conn, scope, since, until)
             rows_html += (
                 '<tr><td>%s</td><td>%d</td><td>%d</td><td>%d</td>'
-                '<td>%d</td><td>%s</td><td>%d (%s٪)</td>'
-                '<td>%s٪</td><td>%s</td><td>%s</td></tr>' % (
+                '<td>%d</td><td>%s</td><td>%d (%s%s)</td>'
+                '<td>%s%s</td><td>%s</td><td>%s</td></tr>' % (
                     esc(label), st["users"], st["buyers"],
                     st["trials"], st["sales"],
                     esc(fmt_price(st["revenue"], lang)),
                     st["renewals"], st["renew_percent"],
+                    "%" if en else "٪",
                     st["conversion_percent"],
+                    "%" if en else "٪",
                     esc(fmt_price(st["avg_purchase"], lang)),
                     esc(fmt_price(st["forecast_month"], lang))))
         inner = ('<div class="table-wrap"><table '
@@ -14802,7 +16269,7 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
         log_items = "".join(
             '<tr><td>%s</td><td dir="ltr">%s</td><td>%s</td>'
             '<td>%s</td></tr>' % (
-                esc(master.fmt_ts(r["created_at"])),
+                esc(fmt_jalali_ts(r["created_at"], lang)),
                 esc(r["actor"]), esc(r["action"]),
                 esc(r["detail"]))
             for r in conn.execute(

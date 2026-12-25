@@ -385,58 +385,79 @@ func (p *UpstreamPool) exchangeRacing(req *dns.Msg, upstreams []string, timeout 
 
 	resChan := make(chan result, len(upstreams))
 
-	for _, u := range upstreams {
-		go func(addr string) {
+	launch := func(addr string) {
+		go func() {
 			start := time.Now()
 			resp, rtt, err := p.queryOne(ctx, req, addr)
 			dur := time.Since(start)
-
-			// A query abandoned because another upstream already answered is not
-			// an upstream failure. Recording it added an error to every healthy
-			// resolver on every raced query, so the dashboard's error column
-			// counted how often each resolver *lost the race* — the fastest
-			// upstream looked the most broken the more it was used. A deadline
-			// that expired is still counted: that one is the upstream's fault.
-			//
-			// v2.1.0 B-12 remediation: the classification tests the ERROR, not
-			// the shared context's current state. A genuine failure at t=1ms
-			// raced a winner at t=5ms used to reach this line after cancel()
-			// and read ctx.Err()==Canceled, silently dropping a real failure
-			// from the dashboard. errors.Is(err, ...) answers per-goroutine.
 			if err == nil || !errors.Is(err, context.Canceled) {
 				p.recordStat(addr, dur, err == nil && usableRcode(resp))
 			}
-
 			select {
 			case resChan <- result{resp: resp, duration: rtt, upstream: addr, err: err}:
 			case <-ctx.Done():
 			}
-		}(u)
+		}()
 	}
+
+	// Hedged racing: the first upstream goes immediately, the next
+	// only after a hedge delay (or when every launched attempt has
+	// failed). Firing at every upstream on every query multiplied
+	// upstream traffic and goroutines by the pool size for a win
+	// the fastest resolver usually delivers alone.
+	hedge := timeout / 4
+	if hedge > 200*time.Millisecond {
+		hedge = 200 * time.Millisecond
+	}
+	if hedge < 20*time.Millisecond {
+		hedge = 20 * time.Millisecond
+	}
+	launched, finished := 0, 0
+	launchNext := func() {
+		if launched < len(upstreams) {
+			launch(upstreams[launched])
+			launched++
+		}
+	}
+	launchNext()
+	hedgeTimer := time.NewTimer(hedge)
+	defer hedgeTimer.Stop()
 
 	var (
 		lastErr  error
 		fallback *result
 	)
 collect:
-	for range upstreams {
+	for finished < len(upstreams) {
 		select {
+		case <-hedgeTimer.C:
+			if launched < len(upstreams) {
+				launchNext()
+				hedgeTimer.Reset(hedge)
+			}
 		case res := <-resChan:
+			finished++
 			if res.err == nil && usableRcode(res.resp) {
-				cancel() // immediately cancel other upstreams to free CPU
+				cancel()
 				return res.resp, res.duration, res.upstream, nil
 			}
 			if res.err != nil {
 				lastErr = res.err
-				continue
-			}
-			// A real DNS message, just not a usable one. Hold the first as a
-			// fallback and keep waiting: if no upstream does better, the client
-			// should still get the upstream's own verdict rather than a
-			// fabricated SERVFAIL.
-			if fallback == nil && res.resp != nil {
+			} else if fallback == nil && res.resp != nil {
 				held := res
 				fallback = &held
+			}
+			// Everything in flight failed: do not wait out the
+			// hedge delay for the next upstream.
+			if finished >= launched && launched < len(upstreams) {
+				launchNext()
+				if !hedgeTimer.Stop() {
+					select {
+					case <-hedgeTimer.C:
+					default:
+					}
+				}
+				hedgeTimer.Reset(hedge)
 			}
 		case <-ctx.Done():
 			break collect

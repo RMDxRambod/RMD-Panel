@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { ClientRow, PolicyEntry } from '../../api/types'
 import { gamingOnlyPlans, profileLabel } from '../../lib/panel'
+import { fmtDate } from '../../lib/locale'
 import { LoadError } from '../../components/ui'
 import { copyText, fromLocalInput, isProbablyIP, toLocalInput } from './helpers'
 
@@ -199,7 +200,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
   })
 
   const expiryHint = expiry
-    ? t('clients.durationUntil', { date: new Date(expiry).toLocaleDateString(i18n.language) })
+    ? t('clients.durationUntil', { date: fmtDate(i18n.language === 'fa', new Date(expiry)) })
     : t('clients.lifetime')
 
   const pending = save.isPending || regenSecret.isPending || regenUuid.isPending || resetTraffic.isPending

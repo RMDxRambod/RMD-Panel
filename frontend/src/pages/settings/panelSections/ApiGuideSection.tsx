@@ -1,4 +1,4 @@
-import { Alert, Card, Collapse, Empty, Typography } from 'antd'
+import { Card, Collapse, Empty, Typography } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { LoadError } from '../../../components/ui'
 import { useSalesBot } from '../../../lib/panel'
@@ -11,7 +11,8 @@ export default function ApiGuideSection() {
   if (bot.error && !bot.data)
     return <LoadError error={bot.error} onRetry={() => void bot.refetch()} />
   if (!bot.data) return <Card size="small" loading />
-  if (!bot.data.api_guide_fa)
+  const guide = i18n.language === 'fa' ? bot.data.api_guide_fa : bot.data.api_guide_en || bot.data.api_guide_fa
+  if (!guide)
     return (
       <Card size="small">
         <Empty description={t('settings.apiGuide')} />
@@ -27,11 +28,8 @@ export default function ApiGuideSection() {
             label: t('settings.apiGuide'),
             children: (
               <>
-                {i18n.language !== 'fa' && (
-                  <Alert type="info" showIcon style={{ marginBottom: 12 }} title="This guide is currently available in Persian only." />
-                )}
-                <Typography.Paragraph dir="rtl" type="secondary" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0, textAlign: 'start' }}>
-                  {bot.data.api_guide_fa}
+                <Typography.Paragraph dir={i18n.language === 'fa' ? 'rtl' : 'ltr'} type="secondary" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0, textAlign: 'start' }}>
+                  {guide}
                 </Typography.Paragraph>
               </>
             ),

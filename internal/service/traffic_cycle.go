@@ -262,6 +262,7 @@ func (s *ClientService) resetTrafficCycle(id string, newCount uint64, now time.T
 		log.Printf("[ClientService] Could not roll over the traffic cycle of %s: %v", id, err)
 		return false
 	}
+	s.refreshClientIndex(client)
 	if err := s.bumpNodeForReset(client.NodeID); err != nil {
 		log.Printf("[ClientService] Traffic cycle of %s rolled over but the node gateway bump failed: %v", id, err)
 	}

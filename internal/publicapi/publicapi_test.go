@@ -24,8 +24,8 @@ func TestScopesAndRequiredScope(t *testing.T) {
 		{"POST", "/api/v1/tickets/1/reply", ScopeTicketsWrite},
 		{"GET", "/api/v1/api-keys", ScopeAdmin},
 		{"GET", "/api/v1/webhooks", ScopeWebhooksWrite},
-		{"POST", "/api/v1/policies", ScopeAdmin},
-		{"POST", "/api/v1/cache/flush", ScopeAdmin},
+		{"POST", "/api/v1/policies", ScopePoliciesWrite},
+		{"POST", "/api/v1/cache/flush", ScopeCacheWrite},
 	}
 	for _, c := range cases {
 		if got := RequiredScope(c.method, c.path); got != c.want {

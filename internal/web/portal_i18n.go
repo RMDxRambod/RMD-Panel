@@ -222,7 +222,7 @@ var portalFa = portalText{
 	StatusRegistered: "آی‌پی جدید شما با موفقیت ثبت و همگام شد!",
 	StatusConfirmed:  "آی‌پی شما تأیید شد و اشتراک فعال است.",
 	StatusPreview: "این لینک توسط پیش‌نمایش پیام‌رسان یا مرورگر باز شده و آی‌پی شما ثبت نشد. " +
-		"برای اتصال، دکمهٔ «بروزرسانی آی‌پی من» را در بالای همین صفحه بزنید.",
+		"برای اتصال، دکمهٔ «به‌روزرسانی آی‌پی من» را در بالای همین صفحه بزنید.",
 	ErrExpiredTitle:     "اعتبار اشتراک شما به پایان رسیده است",
 	ErrExpiredNote:      "برای ادامهٔ استفاده با ارائه‌دهندهٔ سرویس در تماس باشید.",
 	ErrUnavailableTitle: "سرویس در حال حاضر در دسترس نیست",
@@ -230,7 +230,7 @@ var portalFa = portalText{
 	LabelProfile:        "پروفایل اشتراک:",
 	ProfileGaming:       "گیمینگ",
 	ErrInvalidTitle:     "لینک اشتراک نامعتبر است",
-	ErrInvalidNote:      "Invalid or unknown subscription token.",
+	ErrInvalidNote:      "این لینک اشتراک معتبر نیست یا منقضی شده است.",
 	ErrIPLabel:          "آی‌پی شناسایی‌شده شما:",
 
 	CardIdentity: "مشخصات اشتراک",
@@ -240,23 +240,23 @@ var portalFa = portalText{
 	BtnCopy:      "کپی",
 
 	CardIPStatus:    "وضعیت اتصال آی‌پی (IP Status)",
-	PillBound:       "ثبت شده",
+	PillBound:       "ثبت‌شده",
 	LabelDetectedIP: "آی‌پی شناسایی‌شده (Detected IP):",
 	HintModem: "هر بار که مودم یا اینترنت شما قطع و وصل شود، آی‌پی عوض می‌شود. " +
-		"در آن صورت کافی است همین صفحه را باز کنید و دکمهٔ «بروزرسانی آی‌پی من» را بزنید.",
+		"در آن صورت کافی است همین صفحه را باز کنید و دکمهٔ «به‌روزرسانی آی‌پی من» را بزنید.",
 
 	CardTraffic:    "مصرف ترافیک (Traffic Usage)",
-	LabelRemaining: "حجم باقیمانده:",
+	LabelRemaining: "حجم باقی‌مانده:",
 	LabelAutoRenew: "بازنشانی خودکار حجم",
 	PillQuotaSpent: "حجم مصرفی این دوره به پایان رسیده است",
-	WordRemaining:  "باقیمانده",
+	WordRemaining:  "باقی‌مانده",
 	Unlimited:      "نامحدود (Unlimited)",
 	LifetimeLabel:  "نامحدود (Lifetime)",
 	CycleDaily:     "روزانه",
 	CycleWeekly:    "هفتگی",
 	CycleMonthly:   "ماهانه",
 
-	CardCountdown: "زمان باقیمانده اشتراک",
+	CardCountdown: "زمان باقی‌ماندهٔ اشتراک",
 	UnitDays:      "روز (Days)",
 	UnitHours:     "ساعت (Hours)",
 	UnitMins:      "دقیقه (Mins)",
@@ -355,11 +355,11 @@ var portalFa = portalText{
 	// half of the message — the subscriber can still select the text by hand.
 	MsgCopyFail: "کپی خودکار ممکن نشد — متن را دستی انتخاب کنید",
 
-	CardRegister:         "ثبت یا بروزرسانی آی‌پی",
+	CardRegister:         "ثبت یا به‌روزرسانی آی‌پی",
 	LabelSecret:          "رمز ثبت (Registration Secret):",
 	PlaceholderSecret:    "رمز ثبت خود را اینجا وارد کنید",
 	BtnRegister:          "ثبت آی‌پی من",
-	HintSecret:           "رمز ثبت را اپراتور شما هنگام فروش اشتراک تحویل داده است. با هر بار رزرو مودم، همین صفحه را باز کنید، رمز را وارد کنید و دکمه را بزنید.",
+	HintSecret:           "رمز ثبت را اپراتور شما هنگام فروش اشتراک تحویل داده است. با هر بار ری‌استارت مودم، همین صفحه را باز کنید، رمز را وارد کنید و دکمه را بزنید.",
 	MsgRegisterOK:        "آی‌پی جدید با موفقیت ثبت شد!",
 	MsgRegisterFail:      "ثبت آی‌پی ناموفق بود — رمز و آدرس را بررسی کنید.",
 	MsgRegisterDenied:    "رمز ثبت اشتباه است یا لینک نامعتبر است.",
@@ -367,7 +367,7 @@ var portalFa = portalText{
 	MsgRegisterExpired:   "این اشتراک منقضی شده است. برای تمدید با پشتیبانی تماس بگیرید.",
 	MsgRegisterQuota:     "حجم این اشتراک به پایان رسیده است. برای شارژ با پشتیبانی تماس بگیرید.",
 	MsgRegisterConflict:  "این آی‌پی قبلاً برای اشتراک دیگری ثبت شده است. با پشتیبانی تماس بگیرید.",
-	StatusOverview:       "این صفحه نمای کلی اشتراک شماست؛ آی‌پی شناسایی‌شده‌ی شما در پایین نمایش داده شده است.",
+	StatusOverview:       "این صفحه نمای کلی اشتراک شماست؛ آی‌پی شناسایی‌شدهٔ شما در پایین نمایش داده شده است.",
 }
 
 // portalEn is what a request has to ask for. The console menu names are the same strings

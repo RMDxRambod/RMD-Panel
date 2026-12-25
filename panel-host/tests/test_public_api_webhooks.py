@@ -114,7 +114,11 @@ class ApiBase(unittest.TestCase):
             "/api/v1/api-keys", payload, headers=self.auth())
         self.assertEqual(resp["status"], 201, resp["body"])
         data = json.loads(resp["body"])["data"]
-        return data["key"], data["api_key"]
+        # Server-panel contract: api_key = raw secret shown once,
+        # key = the record object (aliases raw_key/api_key_record).
+        self.assertEqual(data["raw_key"], data["api_key"])
+        self.assertEqual(data["api_key_record"], data["key"])
+        return data["api_key"], data["key"]
 
 
 class ScopedKeysTest(ApiBase):
@@ -148,7 +152,7 @@ class ScopedKeysTest(ApiBase):
         resp = self.client.request(
             "POST", "/api/v2/api-keys/%s/rotate" % info["id"],
             headers=self.auth())
-        new_raw = json.loads(resp["body"])["data"]["key"]
+        new_raw = json.loads(resp["body"])["data"]["api_key"]
         self.assertEqual(self.client.request(
             "GET", "/api/v1/status",
             headers=self.auth(raw))["status"], 401)

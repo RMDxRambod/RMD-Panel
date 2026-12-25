@@ -34,7 +34,7 @@ export default function BrandSection() {
       qc.setQueryData(['panel-brand'], b)
       void message.success(L('Saved', 'ذخیره شد'))
     },
-    onError: (e) => void message.error(errText(e, 'Failed')),
+    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
   })
 
   return (

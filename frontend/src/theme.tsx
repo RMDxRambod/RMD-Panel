@@ -148,6 +148,9 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
       /* storage blocked */
     }
     document.documentElement.dataset.theme = mode
+    // Native controls (datetime-local picker, scrollbars) follow the
+    // panel theme instead of the OS one.
+    document.documentElement.style.colorScheme = mode === 'light' ? 'light' : 'dark'
     document.documentElement.style.setProperty('--neon', neon)
     document.body.style.background = mode === 'light' ? '#f5f5f5' : mode === 'ultra' ? '#000' : '#141414'
   }, [mode, neon])

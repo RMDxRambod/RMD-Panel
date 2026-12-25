@@ -139,9 +139,21 @@ func (db *DB) SnapshotBackup(settingKeys []string) (*BackupData, error) {
 		}
 		if b := tx.Bucket(bucketSettings); b != nil {
 			keys := append([]string{}, settingKeys...)
-			for _, r := range out.Resellers {
-				keys = append(keys, "sales_bot_state:"+r.ID)
+			// Every scoped bot state rides along, not only states
+			// of resellers still present: a legacy/orphaned scope
+			// (deleted reseller, pre-reseller bot) must not vanish
+			// from the backup and then be deleted on restore.
+			seenKey := map[string]bool{}
+			for _, k := range keys {
+				seenKey[k] = true
 			}
+			_ = b.ForEach(func(k, v []byte) error {
+				if strings.HasPrefix(string(k), "sales_bot_state:") && !seenKey[string(k)] {
+					keys = append(keys, string(k))
+					seenKey[string(k)] = true
+				}
+				return nil
+			})
 			for _, key := range keys {
 				data := b.Get([]byte(key))
 				if data == nil {
@@ -164,13 +176,27 @@ func (db *DB) SnapshotBackup(settingKeys []string) (*BackupData, error) {
 	return out, nil
 }
 
+// BackupRestoreOptions selects which master sections the archive
+// actually carries. A section absent from a legacy archive is left
+// untouched (never wiped to empty); a present section — even an
+// empty one — replaces its bucket. DeleteAbsentSettings is the
+// complete-archive rule (schema >= 2): an allowlisted setting the
+// archive does not carry was cleared before backup and is deleted,
+// as are stale scoped bot states. Legacy archives never delete
+// absent settings: absence there means "did not exist yet".
+type BackupRestoreOptions struct {
+	ReplaceResellers     bool
+	ReplaceWallets       bool
+	ReplaceWalletTx      bool
+	ReplaceUserBilling   bool
+	ReplaceGateways      bool
+	ReplaceLogicalNodes  bool
+	ReplaceJoinCodes     bool
+	DeleteAbsentSettings bool
+}
+
 // RestoreBackup replaces the backup set in ONE transaction.
-// settingKeys absent from data.Settings are DELETED (the archive
-// is the truth: a setting cleared before backup must not survive
-// restore), as are scoped sales_bot_state:* keys the archive does
-// not carry. masterPresent=false (legacy archive) leaves the
-// reseller/gateway buckets untouched.
-func (db *DB) RestoreBackup(data *BackupData, settingKeys []string, masterPresent bool) error {
+func (db *DB) RestoreBackup(data *BackupData, settingKeys []string, opts BackupRestoreOptions) error {
 	// Encode everything before opening the write transaction.
 	type kv struct {
 		bucket []byte
@@ -211,37 +237,49 @@ func (db *DB) RestoreBackup(data *BackupData, settingKeys []string, masterPresen
 		}
 		writes = append(writes, kv{bucketPolicies, p.Key, enc})
 	}
-	if masterPresent {
+	if opts.ReplaceResellers {
 		for _, r := range data.Resellers {
 			if err := addSealed(bucketResellers, r.ID, r); err != nil {
 				return err
 			}
 		}
+	}
+	if opts.ReplaceWallets {
 		for _, w := range data.ResellerWallets {
 			if err := addSealed(bucketResellerWallets, w.ResellerID, w); err != nil {
 				return err
 			}
 		}
+	}
+	if opts.ReplaceWalletTx {
 		for _, t := range data.ResellerWalletTx {
 			if err := addSealed(bucketResellerWalletTx, t.ID, t); err != nil {
 				return err
 			}
 		}
+	}
+	if opts.ReplaceUserBilling {
 		for _, bl := range data.ResellerUserBilling {
 			if err := addSealed(bucketResellerUserBill, bl.UserID, bl); err != nil {
 				return err
 			}
 		}
+	}
+	if opts.ReplaceGateways {
 		for _, g := range data.Gateways {
 			if err := addSealed(bucketGateways, g.ID, g); err != nil {
 				return err
 			}
 		}
+	}
+	if opts.ReplaceLogicalNodes {
 		for _, n := range data.LogicalNodes {
 			if err := addSealed(bucketNodes, n.ID, n); err != nil {
 				return err
 			}
 		}
+	}
+	if opts.ReplaceJoinCodes {
 		for _, c := range data.JoinCodes {
 			if err := addSealed(bucketJoinCodes, c.ID, c); err != nil {
 				return err
@@ -255,10 +293,21 @@ func (db *DB) RestoreBackup(data *BackupData, settingKeys []string, masterPresen
 	}
 
 	replaceBuckets := [][]byte{bucketClients, bucketPolicies}
-	if masterPresent {
-		replaceBuckets = append(replaceBuckets,
-			bucketResellers, bucketResellerWallets, bucketResellerWalletTx,
-			bucketResellerUserBill, bucketGateways, bucketNodes, bucketJoinCodes)
+	for _, section := range []struct {
+		replace bool
+		bucket  []byte
+	}{
+		{opts.ReplaceResellers, bucketResellers},
+		{opts.ReplaceWallets, bucketResellerWallets},
+		{opts.ReplaceWalletTx, bucketResellerWalletTx},
+		{opts.ReplaceUserBilling, bucketResellerUserBill},
+		{opts.ReplaceGateways, bucketGateways},
+		{opts.ReplaceLogicalNodes, bucketNodes},
+		{opts.ReplaceJoinCodes, bucketJoinCodes},
+	} {
+		if section.replace {
+			replaceBuckets = append(replaceBuckets, section.bucket)
+		}
 	}
 	return db.bolt.Update(func(tx *bolt.Tx) error {
 		for _, bucket := range replaceBuckets {
@@ -273,26 +322,29 @@ func (db *DB) RestoreBackup(data *BackupData, settingKeys []string, masterPresen
 		if err != nil {
 			return err
 		}
-		// Absent allowlisted settings and stale scoped states die.
-		for _, key := range settingKeys {
-			if _, ok := data.Settings[key]; !ok {
-				if err := settingsBucket.Delete([]byte(key)); err != nil {
+		// Complete archives only: absent allowlisted settings and
+		// stale scoped states die. Legacy archives keep them.
+		if opts.DeleteAbsentSettings {
+			for _, key := range settingKeys {
+				if _, ok := data.Settings[key]; !ok {
+					if err := settingsBucket.Delete([]byte(key)); err != nil {
+						return err
+					}
+				}
+			}
+			var staleScoped [][]byte
+			_ = settingsBucket.ForEach(func(k, v []byte) error {
+				if strings.HasPrefix(string(k), "sales_bot_state:") {
+					if _, ok := data.Settings[string(k)]; !ok {
+						staleScoped = append(staleScoped, append([]byte(nil), k...))
+					}
+				}
+				return nil
+			})
+			for _, k := range staleScoped {
+				if err := settingsBucket.Delete(k); err != nil {
 					return err
 				}
-			}
-		}
-		var staleScoped [][]byte
-		_ = settingsBucket.ForEach(func(k, v []byte) error {
-			if strings.HasPrefix(string(k), "sales_bot_state:") {
-				if _, ok := data.Settings[string(k)]; !ok {
-					staleScoped = append(staleScoped, append([]byte(nil), k...))
-				}
-			}
-			return nil
-		})
-		for _, k := range staleScoped {
-			if err := settingsBucket.Delete(k); err != nil {
-				return err
 			}
 		}
 		for _, w := range writes {

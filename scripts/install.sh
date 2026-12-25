@@ -186,7 +186,7 @@ echo -e "  ${GREEN}✓ Architecture detected: ${ARCH} (${BIN_ARCH})${NC}"
 # ref so the binary and the auxiliary files can never disagree.
 WHITEPRIVATEDNS_REF="${WHITEPRIVATEDNS_REF:-}"
 if [ -z "${WHITEPRIVATEDNS_BINARY:-}" ] && [[ ! "${WHITEPRIVATEDNS_REF}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then
-    echo -e "${RED}[Error] Set WHITEPRIVATEDNS_REF to an exact release tag (for example v1.0.46), or use WHITEPRIVATEDNS_BINARY with this checkout.${NC}"
+    echo -e "${RED}[Error] Set WHITEPRIVATEDNS_REF to an exact release tag (for example v1.0.47), or use WHITEPRIVATEDNS_BINARY with this checkout.${NC}"
     exit 1
 fi
 ONLINE_CONFIG_EXAMPLE="$(mktemp /tmp/whiteprivatedns-cfg.XXXXXX)"

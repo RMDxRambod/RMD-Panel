@@ -1,11 +1,14 @@
 package update
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 )
 
@@ -45,6 +48,10 @@ type UpdateState struct {
 	// RollbackStartedAt: rollback unit launched; RolledBack is
 	// only recorded once the previous version boots healthy.
 	RollbackStartedAt int64 `json:"rollback_started_at,omitempty"`
+	// PreviousSHA256 pins the snapshot binary: rollback verifies
+	// the .prev file is exactly the binary that was snapshotted
+	// (not truncated, swapped, or built for another arch).
+	PreviousSHA256 string `json:"previous_sha256,omitempty"`
 }
 
 // AutoUpdateBlocked reports whether the AUTOMATIC updater must skip
@@ -55,7 +62,13 @@ func (c *Checker) AutoUpdateBlocked(latest string) bool {
 	if latest == "" {
 		return false
 	}
-	st := c.LoadState()
+	st, err := c.loadStateStrict()
+	if err != nil {
+		// Corrupt state may be hiding the failed-version guard:
+		// automatic updates stay off until it is repaired, rather
+		// than looping install-fail-rollback.
+		return true
+	}
 	if st.FailedVersion != "" && latest == st.FailedVersion {
 		return true
 	}
@@ -81,17 +94,47 @@ func (c *Checker) statePath() string {
 	return filepath.Join(c.installDir(), updateStateName)
 }
 
-// LoadState reads the persisted update state (zero value when absent).
+// LoadState reads the persisted update state (zero value when absent
+// or unreadable; display paths only — decisions use loadStateStrict).
 func (c *Checker) LoadState() UpdateState {
-	var st UpdateState
-	raw, err := os.ReadFile(c.statePath())
-	if err == nil {
-		_ = json.Unmarshal(raw, &st)
-	}
+	st, _ := c.loadStateStrict()
 	return st
 }
 
+// loadStateStrict distinguishes absent (zero, no error) from
+// corrupt: a corrupt state file must never be silently treated as
+// "no update ever failed" nor overwritten by the next save.
+func (c *Checker) loadStateStrict() (UpdateState, error) {
+	var st UpdateState
+	raw, err := os.ReadFile(c.statePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return st, nil
+		}
+		return st, fmt.Errorf("read update state: %w", err)
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return UpdateState{}, fmt.Errorf("update state %s is corrupt and was preserved: %w", c.statePath(), err)
+	}
+	if st.StartedAt < 0 || st.RollbackStartedAt < 0 {
+		return UpdateState{}, fmt.Errorf("update state %s has negative timestamps", c.statePath())
+	}
+	if st.Healthy && st.RolledBack {
+		return UpdateState{}, fmt.Errorf("update state %s is ambiguous (healthy and rolled back)", c.statePath())
+	}
+	return st, nil
+}
+
+// StateError reports a corrupt persisted update state, if any.
+func (c *Checker) StateError() error {
+	_, err := c.loadStateStrict()
+	return err
+}
+
 func (c *Checker) saveState(st UpdateState) error {
+	if _, err := c.loadStateStrict(); err != nil {
+		return err // never overwrite a corrupt state file
+	}
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -118,7 +161,8 @@ func (c *Checker) SnapshotPrevious(target string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	hash := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(out, hash), in); err != nil {
 		_ = out.Close()
 		_ = os.Remove(tmp)
 		return err
@@ -137,14 +181,70 @@ func (c *Checker) SnapshotPrevious(target string) error {
 	}
 	return c.saveState(UpdateState{
 		PreviousVersion: c.current, TargetVersion: target,
-		StartedAt: time.Now().Unix(),
+		StartedAt:      time.Now().Unix(),
+		PreviousSHA256: hex.EncodeToString(hash.Sum(nil)),
 	})
 }
 
-// RollbackAvailable reports whether a previous binary is on disk.
+// RollbackAvailable reports whether a usable previous binary is on
+// disk: present, an ELF for this architecture, and — when the
+// snapshot recorded it — byte-identical to the snapshotted binary.
 func (c *Checker) RollbackAvailable() bool {
+	return c.verifyPreviousBinary() == nil
+}
+
+func (c *Checker) verifyPreviousBinary() error {
 	info, err := os.Stat(c.previousBinaryPath())
-	return err == nil && info.Size() > 0
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("previous binary is empty")
+	}
+	if err := checkELFArchFile(c.previousBinaryPath()); err != nil {
+		return err
+	}
+	st, err := c.loadStateStrict()
+	if err != nil {
+		return err
+	}
+	if st.PreviousSHA256 != "" {
+		f, err := os.Open(c.previousBinaryPath())
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		hash := sha256.New()
+		if _, err := io.Copy(hash, f); err != nil {
+			return err
+		}
+		if hex.EncodeToString(hash.Sum(nil)) != st.PreviousSHA256 {
+			return fmt.Errorf("previous binary does not match the snapshot checksum; refusing rollback to an unverified binary")
+		}
+	}
+	return nil
+}
+
+// checkELFArchFile verifies an ELF header for this architecture.
+func checkELFArchFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hdr := make([]byte, 20)
+	if _, err := io.ReadFull(f, hdr); err != nil {
+		return fmt.Errorf("previous binary is not an executable")
+	}
+	if hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F' {
+		return fmt.Errorf("previous binary is not an ELF binary")
+	}
+	machine := uint16(hdr[18]) | uint16(hdr[19])<<8
+	want := map[string]uint16{"amd64": 62, "arm64": 183}[runtime.GOARCH]
+	if want == 0 || machine != want {
+		return fmt.Errorf("previous binary architecture mismatch (ELF machine %d, want %s)", machine, runtime.GOARCH)
+	}
+	return nil
 }
 
 // MarkHealthy confirms the running (target) version came up well. It
@@ -152,7 +252,10 @@ func (c *Checker) RollbackAvailable() bool {
 // update the old binary restarts and used to mark the update healthy,
 // so the automatic rollback could never fire.
 func (c *Checker) MarkHealthy() {
-	st := c.LoadState()
+	st, err := c.loadStateStrict()
+	if err != nil {
+		return // corrupt state is preserved, never overwritten
+	}
 	if st.TargetVersion == "" || st.Healthy || st.RolledBack {
 		return
 	}
@@ -182,6 +285,11 @@ func DecideRollback(st UpdateState, now time.Time) bool {
 	if st.TargetVersion == "" || st.Healthy || st.RolledBack || st.StartedAt == 0 {
 		return false
 	}
+	// A start time far in the future is corrupt state (or a broken
+	// clock): it must not defer the rollback decision forever.
+	if st.StartedAt > now.Unix()+int64(HealthWindow/time.Second) {
+		return true
+	}
 	return now.Unix()-st.StartedAt > int64(HealthWindow/time.Second)
 }
 
@@ -195,10 +303,13 @@ func (c *Checker) Rollback() error {
 	if reason := c.canApply(); reason != "" {
 		return fmt.Errorf("%s", reason)
 	}
-	if !c.RollbackAvailable() {
-		return fmt.Errorf("update: no previous version is stored for rollback")
+	if err := c.verifyPreviousBinary(); err != nil {
+		return fmt.Errorf("update: no usable previous version is stored for rollback: %w", err)
 	}
-	st := c.LoadState()
+	st, err := c.loadStateStrict()
+	if err != nil {
+		return err
+	}
 	target := filepath.Join(c.installDir(), binaryName)
 	// Atomic swap: stage beside the target, fsync, rename over
 	// it — cp -f truncates the running binary in place and a

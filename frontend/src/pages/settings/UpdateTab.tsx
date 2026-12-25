@@ -7,10 +7,11 @@ import type { UpdateStatus } from '../../api/types'
 import ReauthModal, { type Reauth } from '../../components/ReauthModal'
 import { waitForRestart } from '../../layout/UpdateBanner'
 import { errText, useConfig } from '../../lib/panel'
+import { fmtDateTime } from '../../lib/locale'
 import { LoadError } from '../../components/ui'
 
 export default function UpdateTab() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { message } = App.useApp()
   const qc = useQueryClient()
   const { data: cfg } = useConfig()
@@ -78,7 +79,7 @@ export default function UpdateTab() {
             <Descriptions.Item label={t('settings.update.latest')}>
               <code dir="ltr">{st.latest || '—'}</code>
             </Descriptions.Item>
-            {st.checked_at && st.checked_at.slice(0, 4) !== '0001' && <Descriptions.Item label={t('settings.update.checkedAt')}>{new Date(st.checked_at).toLocaleString()}</Descriptions.Item>}
+            {st.checked_at && st.checked_at.slice(0, 4) !== '0001' && <Descriptions.Item label={t('settings.update.checkedAt')}>{fmtDateTime(i18n.language === 'fa', new Date(st.checked_at))}</Descriptions.Item>}
           </Descriptions>
           {st.error && <Alert type="warning" showIcon title={friendlyApiError(st.error)} />}
           {busy && <Alert type="info" showIcon title={t('update.updating')} />}
@@ -132,9 +133,9 @@ export default function UpdateTab() {
       )}
       <ReauthModal
         open={rollbackOpen}
-        title="Rollback"
-        body="Restore the previous panel version? Data is kept; the service restarts."
-        okText="Rollback"
+        title={i18n.language === 'fa' ? 'بازگردانی نسخهٔ قبلی' : 'Rollback'}
+        body={i18n.language === 'fa' ? 'نسخهٔ قبلی پنل برگردانده شود؟ داده‌ها حفظ می‌شوند و سرویس ری‌استارت می‌شود.' : 'Restore the previous panel version? Data is kept; the service restarts.'}
+        okText={i18n.language === 'fa' ? 'بازگردانی' : 'Rollback'}
         danger
         onCancel={() => setRollbackOpen(false)}
         onSubmit={async (r) => void (await rollback.mutateAsync(r))}

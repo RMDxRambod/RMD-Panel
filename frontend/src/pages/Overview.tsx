@@ -10,6 +10,7 @@ import { useQueryStream } from '../hooks/useQueryStream'
 import { initialQps, qpsFailure, qpsPollDelay, qpsSample, recentQueries, telemetryLabel, type QpsState } from '../lib/qps'
 import { LoadError, PageHeader, StatusPill } from '../components/ui'
 import { profileLabel, useRole, useSalesBot } from '../lib/panel'
+import { fmtDate } from '../lib/locale'
 import { expiryDate, formatBytes, lastSeenDate, statusOf } from './clients/helpers'
 
 // Clean dashboard: four stat cards and the recent users table.
@@ -296,7 +297,7 @@ export default function Overview() {
                 key: 'exp',
                 render: (_, c) => {
                   const d = expiryDate(c)
-                  return d ? d.toLocaleDateString(i18n.language) : t('clients.lifetime')
+                  return d ? fmtDate(i18n.language === 'fa', d) : t('clients.lifetime')
                 },
               },
               {

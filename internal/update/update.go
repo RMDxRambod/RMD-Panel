@@ -150,9 +150,12 @@ func (c *Checker) Run(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		cctx, cancel := context.WithTimeout(ctx, time.Minute)
-		_, _ = c.Check(cctx)
-		cancel()
+		func() {
+			defer func() { _ = recover() }()
+			cctx, cancel := context.WithTimeout(ctx, time.Minute)
+			_, _ = c.Check(cctx)
+			cancel()
+		}()
 		select {
 		case <-ctx.Done():
 			return

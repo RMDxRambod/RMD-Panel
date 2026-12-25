@@ -316,7 +316,8 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		// every cause — a subscriber whose address was already bound to another
 		// subscription, or whose plan had lapsed, was told their secret was
 		// wrong and had no idea what to fix.
-		status, reason, msg := http.StatusBadRequest, "invalid", err.Error()
+		status, reason, msg := http.StatusInternalServerError, "internal",
+			"خطای داخلی سرور؛ کمی بعد دوباره تلاش کنید. / Internal server error; please try again later."
 		switch {
 		case errors.Is(err, database.ErrClientNotFound):
 			// Token unknown OR secret wrong — one answer for both (C-03).
@@ -336,10 +337,14 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 			status, reason = http.StatusConflict, "conflict"
 			msg = "This IP address is already registered to another subscription. Contact your provider."
 		}
-		if status == http.StatusBadRequest {
-			// Bad address text and genuine failures share the 400: the caller
-			// can retry either way, and the reason travels in the body.
-			reason = "invalid"
+		if errors.Is(err, service.ErrInvalidIP) {
+			status, reason = http.StatusBadRequest, "invalid"
+			msg = "آدرس IP معتبر نیست. / That IP address is not valid."
+		}
+		if status == http.StatusInternalServerError {
+			// Internal detail stays in the server log; the
+			// subscriber gets a plain Persian/English line.
+			log.Printf("[Portal] register IP internal error: %v", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -771,7 +776,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	limitGB := view.TrafficLimitGB
 	data.QuotaExceeded = view.QuotaExceeded
 	percent := 0.0
-	data.TrafficDisplay = fmt.Sprintf("%.2f MB / Unlimited", usedMB)
+	data.TrafficDisplay = fmt.Sprintf("%s / %s", formatBytesUnit(view.TrafficUsedBytes), t.Unlimited)
 	data.TrafficRemaining = t.Unlimited
 
 	if limitGB > 0 {
@@ -796,13 +801,13 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	if label, ok := trafficCycleLabel(client.TrafficResetCycle, t); ok && limitGB > 0 && view.NextTrafficReset != nil {
 		data.HasCycle = true
 		data.CycleLabel = label
-		data.NextResetAt = view.NextTrafficReset.Format("2006-01-02 15:04:05")
+		data.NextResetAt = formatDateTimeTehran(*view.NextTrafficReset, lang == portalLangFa)
 	}
 
 	data.ExpiresAt = t.LifetimeLabel
 	data.Lifetime = true
 	if !client.ExpiresAt.IsZero() {
-		data.ExpiresAt = client.ExpiresAt.Format("2006-01-02 15:04:05")
+		data.ExpiresAt = formatDateTimeTehran(client.ExpiresAt, lang == portalLangFa)
 		data.ExpiresUnix = client.ExpiresAt.Unix()
 		data.Lifetime = false
 		if remaining := time.Until(client.ExpiresAt); remaining > 0 {

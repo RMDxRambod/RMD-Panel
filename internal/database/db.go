@@ -135,6 +135,10 @@ func openDatabase(dbPath string, cipher *crypto.Cipher, existing bool) (*DB, err
 			_ = bdb.Close()
 			return nil, fmt.Errorf("refusing to modify invalid persisted state: %w", err)
 		}
+		if err := db.guardSchemaVersion(); err != nil {
+			_ = bdb.Close()
+			return nil, err
+		}
 		afterExistingStoreValidation()
 	}
 
@@ -194,6 +198,12 @@ func openDatabase(dbPath string, cipher *crypto.Cipher, existing bool) (*DB, err
 		log.Printf("[DB] Encrypted the subscription token of %d client(s) that an older version stored in cleartext.", n)
 		converted += n
 	}
+	if n, err := db.encryptLegacySealedBuckets(); err != nil {
+		log.Printf("[DB] Could not encrypt the legacy master records: %v; they stay in cleartext.", err)
+	} else if n > 0 {
+		log.Printf("[DB] Encrypted %d master record(s) (reseller/wallet/gateway/node) that were stored in cleartext.", n)
+		converted += n
+	}
 
 	// Re-encrypting in place is not enough on its own — see compactDatabase.
 	if converted > 0 {
@@ -209,6 +219,11 @@ func openDatabase(dbPath string, cipher *crypto.Cipher, existing bool) (*DB, err
 		}
 	}
 
+	if err := db.stampSchemaVersion(); err != nil {
+		// Without the stamp a later downgrade cannot be detected;
+		// that is a warning, not a reason to refuse service.
+		log.Printf("[DB] Could not stamp the schema version: %v", err)
+	}
 	return db, nil
 }
 
@@ -219,7 +234,10 @@ func (db *DB) validateStoredState() error {
 	if err := db.ValidateClients(); err != nil {
 		return err
 	}
-	return db.ValidateResellerBuckets()
+	if err := db.ValidateResellerBuckets(); err != nil {
+		return err
+	}
+	return db.validateCrossRefs()
 }
 
 // compactDatabase rewrites the database file and returns a handle to the

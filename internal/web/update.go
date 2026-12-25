@@ -109,7 +109,15 @@ type updateSettings struct {
 func (ws *WebServer) autoUpdateEnabled() bool {
 	var s updateSettings
 	if ws.db != nil {
-		_ = ws.db.GetSetting(updateSettingsKey, &s)
+		if err := ws.db.GetSetting(updateSettingsKey, &s); err != nil {
+			// Unreadable update settings must not read as
+			// "automatic updates on": fail closed to manual
+			// until the record is repaired. The corrupt record
+			// itself is preserved (SetSetting refuses to
+			// overwrite it).
+			log.Printf("[Update] update settings unreadable, automatic updates paused: %v", err)
+			return false
+		}
 	}
 	return s.AutoUpdate == nil || *s.AutoUpdate
 }
@@ -215,6 +223,11 @@ func (ws *WebServer) runAutoUpdate(ctx context.Context) {
 	ticker := time.NewTicker(6 * time.Hour)
 	defer ticker.Stop()
 	check := func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[Update] scheduler panic recovered: %v", rec)
+			}
+		}()
 		cctx, cancel := context.WithTimeout(ctx, time.Minute)
 		status, err := ws.updater.Check(cctx)
 		cancel()
@@ -251,6 +264,11 @@ func (ws *WebServer) runAutoUpdate(ctx context.Context) {
 // healthy (target came up), rolled back, or the health window passes
 // with the wrong version running, which triggers the rollback.
 func (ws *WebServer) watchUpdateHealth(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[Update] health watcher panic recovered: %v", rec)
+		}
+	}()
 	// Soak: target version must survive 90s of serving first.
 	soak := time.NewTimer(90 * time.Second)
 	select {

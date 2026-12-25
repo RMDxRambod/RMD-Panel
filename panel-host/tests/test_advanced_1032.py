@@ -237,6 +237,9 @@ class Advanced1032Test(unittest.TestCase):
         resp = self.client.post_form("/admin/backup/restore", {
             "backup_restore_data": plain, "confirm_restore": "1"})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
+        # Restore invalidates every session (security epoch), so
+        # the admin logs in again before the next step.
+        login(self.client)
         # encrypted download restores too
         encrypted = self.client.get("/admin/backup/download")["body"]
         self.assertIn("RMD-BACKUP-1", encrypted)
@@ -244,6 +247,7 @@ class Advanced1032Test(unittest.TestCase):
             "backup_restore_data": encrypted,
             "confirm_restore": "1"})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
+        login(self.client)
         body = self.client.get("/admin/settings?tab=backup")["body"]
         self.assertIn("بازیابی بکاپ مرکزی", body)
         self.assertIn("backup_restore_data", body)

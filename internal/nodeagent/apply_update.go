@@ -85,6 +85,12 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	if _, ok := parseUpdateVersion(meta.Version); !ok || len(want) != 64 {
 		return fmt.Errorf("staged update metadata is incomplete; nothing changed")
 	}
+	if _, err := hex.DecodeString(want); err != nil || meta.StagedAt < 0 || meta.IssuedAt < 0 {
+		return fmt.Errorf("staged update metadata is corrupt; nothing changed")
+	}
+	if meta.StagedAt > a.now().Unix()+3600 {
+		return fmt.Errorf("staged update metadata has a future staged_at; nothing changed")
+	}
 	// Stale staged update (e.g. keep-data reinstall months later)
 	// must not apply: it may predate security fixes in the binary
 	// installed since. 7-day window from staging.
@@ -127,6 +133,15 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	if err := copyFileAtomic(a.binaryPath, prev, 0o755); err != nil {
 		return fmt.Errorf("back up current binary: %w", err)
 	}
+	// The rollback target must be verified BEFORE the swap: a
+	// truncated/wrong-arch .prev discovered after a failed update
+	// leaves the node with neither binary runnable.
+	if err := checkELFArch(prev); err != nil {
+		return fmt.Errorf("previous binary backup is not usable, update not started: %w", err)
+	}
+	if prevSum, err := fileSHA256(prev); err != nil || prevSum != current {
+		return fmt.Errorf("previous binary backup does not match the running binary, update not started")
+	}
 	if err := copyFileAtomicVerified(staged, a.binaryPath, 0o755, want); err != nil {
 		return fmt.Errorf("install staged binary: %w", err)
 	}
@@ -146,7 +161,7 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		if ferr := a.cfg.recordFailedUpdate(meta); ferr != nil {
 			healthErr = fmt.Errorf("%v (also recording failed update: %w)", healthErr, ferr)
 		}
-		if rbErr := copyFileAtomic(prev, a.binaryPath, 0o755); rbErr != nil {
+		if rbErr := copyFileAtomicVerified(prev, a.binaryPath, 0o755, current); rbErr != nil {
 			return fmt.Errorf("update %s failed health check (%v) and rollback copy failed: %w",
 				meta.Version, healthErr, rbErr)
 		}
@@ -207,6 +222,15 @@ func (a *stagedUpdateApplier) statusFresh(since time.Time, expectVersion string)
 		return false
 	}
 	if st.UpdatedAt < since.Unix()-2 || st.StartedAt < since.Unix()-2 {
+		return false
+	}
+	// A fresh status in a broken state is not health: the new
+	// binary must actually be serving (or legitimately idle:
+	// disabled by the panel, pending approval, unjoined, offline
+	// waiting for its first heartbeat).
+	switch st.State {
+	case "serving", "disabled", "pending_approval", "unjoined", "offline", "joining":
+	default:
 		return false
 	}
 	// Real health: the restarted process must report the expected

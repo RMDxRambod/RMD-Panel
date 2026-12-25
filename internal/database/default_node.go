@@ -1,6 +1,10 @@
 package database
 
-import "strings"
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
 
 // EnsureDefaultInternalNode creates (or repairs) the server panel's
 // built-in default node: one internal gateway + one internal logical
@@ -23,6 +27,12 @@ import "strings"
 // an external node are untouched.
 func (db *DB) EnsureDefaultInternalNode(now int64, initialEnabled bool, publicIP, domain, version string) (*Gateway, error) {
 	g, err := db.GetGateway(DefaultInternalGatewayID)
+	if err != nil && !errors.Is(err, ErrGatewayNotFound) {
+		// A corrupt/undecryptable internal gateway is NOT "absent":
+		// recreating it here would silently re-enable a node the
+		// operator disabled and wipe its stored state (fail-open).
+		return nil, fmt.Errorf("read default internal gateway: %w", err)
+	}
 	if err != nil {
 		g = &Gateway{
 			ID:             DefaultInternalGatewayID,
@@ -58,6 +68,9 @@ func (db *DB) EnsureDefaultInternalNode(now int64, initialEnabled bool, publicIP
 	}
 
 	node, err := db.GetLogicalNode(DefaultInternalNodeID)
+	if err != nil && !errors.Is(err, ErrLogicalNodeNotFound) {
+		return g, fmt.Errorf("read default internal node: %w", err)
+	}
 	if err != nil {
 		node = &LogicalNode{
 			ID:        DefaultInternalNodeID,
@@ -81,15 +94,21 @@ func (db *DB) EnsureDefaultInternalNode(now int64, initialEnabled bool, publicIP
 	}
 	node.UpdatedAt = now
 	if err := db.SaveLogicalNode(*node); err != nil {
-		return nil, err
+		return g, err
 	}
 
 	clients, err := db.ListClientsRaw()
-	if err == nil {
-		for i := range clients {
-			if clients[i].NodeID == "" {
-				clients[i].NodeID = DefaultInternalNodeID
-				_ = db.SaveClient(clients[i])
+	if err != nil {
+		return g, fmt.Errorf("list clients for default-node assignment: %w", err)
+	}
+	for i := range clients {
+		if clients[i].NodeID == "" {
+			clients[i].NodeID = DefaultInternalNodeID
+			if err := db.SaveClient(clients[i]); err != nil {
+				// The gateway itself is valid (callers may still
+				// honour its Enabled switch), but the assignment
+				// failure must surface instead of a false success.
+				return g, fmt.Errorf("assign client %q to default node: %w", clients[i].ID, err)
 			}
 		}
 	}

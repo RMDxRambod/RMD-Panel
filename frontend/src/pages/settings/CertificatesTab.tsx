@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { AcmeStatus, IpCertStatus } from '../../api/types'
 import { errText, useConfig } from '../../lib/panel'
+import { fmtDateTime, fmtNum } from '../../lib/locale'
 import { LoadError } from '../../components/ui'
 
 type Purpose = 'panel' | 'dot' | 'subscription'
@@ -42,7 +43,7 @@ function IpCertCard() {
     )
   if (!cert?.enabled) return null
 
-  const fmt = (value: string) => parseDate(value)?.toLocaleString(i18n.language) ?? null
+  const fmt = (value: string) => (parseDate(value) ? fmtDateTime(i18n.language === 'fa', parseDate(value)!) : null) ?? null
   const expiry = parseDate(cert.not_after)
   // Days left as of the last poll, so render stays pure and the count
   // refreshes with the status instead of the wall clock.
@@ -89,7 +90,7 @@ function IpCertCard() {
           </Descriptions.Item>
           <Descriptions.Item label={t('settings.certs.ipExpiry')}>
             {expiry && daysLeft !== null
-              ? `${expiry.toLocaleString(i18n.language)} · ${daysLeft > 0 ? t('settings.certs.ipDaysLeft', { days: daysLeft.toLocaleString(i18n.language) }) : t('settings.certs.ipExpired')}`
+              ? `${fmtDateTime(i18n.language === 'fa', expiry)} · ${daysLeft > 0 ? t('settings.certs.ipDaysLeft', { days: fmtNum(i18n.language === 'fa', daysLeft) }) : t('settings.certs.ipExpired')}`
               : t('settings.certs.ipNoExpiry')}
           </Descriptions.Item>
           <Descriptions.Item label={t('settings.certs.ipLastAttempt')}>

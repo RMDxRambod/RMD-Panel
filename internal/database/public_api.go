@@ -78,6 +78,22 @@ type PublicAPIState struct {
 	Webhooks    []PublicWebhook           `json:"webhooks,omitempty"`
 	Deliveries  []PublicWebhookDelivery   `json:"deliveries,omitempty"`
 	Idempotency []PublicIdempotencyRecord `json:"idempotency,omitempty"`
+	// Outbox is the durable webhook delivery queue: events are
+	// persisted here before any delivery attempt, so a panel
+	// restart (or a receiver outage longer than the old in-memory
+	// retry chain) no longer loses them.
+	Outbox []PublicWebhookOutbox `json:"outbox,omitempty"`
+}
+
+// PublicWebhookOutbox is one queued webhook delivery.
+type PublicWebhookOutbox struct {
+	ID        string `json:"id"`
+	WebhookID string `json:"webhook_id"`
+	Event     string `json:"event"`
+	Body      string `json:"body"`
+	Attempts  int    `json:"attempts,omitempty"`
+	NextAt    int64  `json:"next_at,omitempty"`
+	CreatedAt int64  `json:"created_at"`
 }
 
 const (
@@ -92,11 +108,22 @@ const (
 
 // LoadPublicAPIState reads the record (empty when absent).
 func (db *DB) LoadPublicAPIState() PublicAPIState {
-	var st PublicAPIState
-	if db != nil {
-		_ = db.GetSetting(publicAPISettingKey, &st)
-	}
+	st, _ := db.LoadPublicAPIStateErr()
 	return st
+}
+
+// LoadPublicAPIStateErr distinguishes absent from unreadable: a
+// corrupt record must never be treated as empty and then saved
+// over (wiping every API key and webhook).
+func (db *DB) LoadPublicAPIStateErr() (PublicAPIState, error) {
+	var st PublicAPIState
+	if db == nil {
+		return st, nil
+	}
+	if err := db.GetSetting(publicAPISettingKey, &st); err != nil {
+		return PublicAPIState{}, err
+	}
+	return st, nil
 }
 
 // MutatePublicAPIState runs fn against the state under the store
@@ -110,9 +137,15 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 	}
 	db.publicAPIMu.Lock()
 	defer db.publicAPIMu.Unlock()
-	st := db.LoadPublicAPIState()
+	st, err := db.LoadPublicAPIStateErr()
+	if err != nil {
+		return err
+	}
 	if err := fn(&st); err != nil {
 		return err
+	}
+	if len(st.Outbox) > 1000 {
+		st.Outbox = st.Outbox[len(st.Outbox)-1000:]
 	}
 	if len(st.Deliveries) > maxPublicDeliveries {
 		st.Deliveries = st.Deliveries[len(st.Deliveries)-maxPublicDeliveries:]

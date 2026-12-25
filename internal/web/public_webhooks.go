@@ -439,30 +439,241 @@ func signWebhook(secret string, ts int64, body []byte) string {
 }
 
 // emitPublicEvent queues an event to every enabled subscribed
-// webhook. Async and panic-safe: the producing request never waits
-// and never fails because a receiver is down.
+// webhook. The event is persisted to the durable outbox first and
+// delivered by the capped worker: a restart or a long receiver
+// outage no longer loses it, and a burst of events cannot spawn
+// unbounded goroutines. Async and panic-safe.
 func (ws *WebServer) emitPublicEvent(event string, data map[string]any) {
 	if ws == nil || ws.db == nil {
 		return
 	}
-	go func() {
-		defer func() { _ = recover() }()
-		st := ws.db.LoadPublicAPIState()
-		for _, wh := range st.Webhooks {
-			if !wh.Enabled {
-				continue
-			}
-			subscribed := false
-			for _, e := range wh.Events {
-				if e == event {
-					subscribed = true
-				}
-			}
-			if subscribed {
-				ws.deliverWebhook(wh, event, data)
+	defer func() { _ = recover() }()
+	st, err := ws.db.LoadPublicAPIStateErr()
+	if err != nil {
+		log.Printf("[WEBHOOK] event %s dropped: state unreadable: %v", event, err)
+		return
+	}
+	now := time.Now().Unix()
+	var entries []database.PublicWebhookOutbox
+	for _, wh := range st.Webhooks {
+		if !wh.Enabled {
+			continue
+		}
+		subscribed := false
+		for _, e := range wh.Events {
+			if e == event {
+				subscribed = true
 			}
 		}
+		if !subscribed {
+			continue
+		}
+		deliveryID := sbRandomHex(8)
+		payload := map[string]any{
+			"id": deliveryID, "event": event, "created_at": now, "data": data,
+		}
+		body, _ := json.Marshal(payload)
+		entries = append(entries, database.PublicWebhookOutbox{
+			ID: deliveryID, WebhookID: wh.ID, Event: event,
+			Body: string(body), NextAt: now, CreatedAt: now,
+		})
+	}
+	if len(entries) == 0 {
+		return
+	}
+	if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		st.Outbox = append(st.Outbox, entries...)
+		return nil
+	}); err != nil {
+		log.Printf("[WEBHOOK] event %s outbox persist failed: %v", event, err)
+		return
+	}
+	ws.kickWebhookWorker()
+}
+
+// kickWebhookWorker starts the single outbox worker if needed and
+// wakes it.
+func (ws *WebServer) kickWebhookWorker() {
+	ws.webhookWorkerMu.Lock()
+	if ws.webhookWake == nil {
+		ws.webhookWake = make(chan struct{}, 1)
+	}
+	if !ws.webhookWorkerRun {
+		ws.webhookWorkerRun = true
+		go ws.webhookOutboxLoop()
+	}
+	wake := ws.webhookWake
+	ws.webhookWorkerMu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+// webhookOutboxLoop drains due outbox entries with at most 4
+// concurrent deliveries, retrying with backoff until the attempt
+// budget (webhookRetryDelays) is exhausted. It exits after a quiet
+// minute; the next emit restarts it. Entries survive restarts in
+// the stored state and are picked up on the next emit/kick.
+func (ws *WebServer) webhookOutboxLoop() {
+	defer func() {
+		_ = recover()
+		ws.webhookWorkerMu.Lock()
+		ws.webhookWorkerRun = false
+		ws.webhookWorkerMu.Unlock()
 	}()
+	sem := make(chan struct{}, 4)
+	for {
+		worked := ws.drainWebhookOutbox(sem)
+		wait := time.Minute
+		if worked {
+			wait = 2 * time.Second
+		}
+		ws.webhookWorkerMu.Lock()
+		wake := ws.webhookWake
+		ws.webhookWorkerMu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+			if !worked {
+				return
+			}
+		}
+	}
+}
+
+func (ws *WebServer) drainWebhookOutbox(sem chan struct{}) bool {
+	st, err := ws.db.LoadPublicAPIStateErr()
+	if err != nil || len(st.Outbox) == 0 {
+		return false
+	}
+	now := time.Now().Unix()
+	byID := map[string]database.PublicWebhook{}
+	for _, wh := range st.Webhooks {
+		byID[wh.ID] = wh
+	}
+	worked := false
+	for _, entry := range st.Outbox {
+		if entry.NextAt > now {
+			continue
+		}
+		wh, ok := byID[entry.WebhookID]
+		if !ok || !wh.Enabled {
+			// Webhook deleted/disabled: drop the queued delivery.
+			ws.finishOutboxEntry(entry, database.PublicWebhookDelivery{
+				ID: entry.ID, WebhookID: entry.WebhookID, Event: entry.Event,
+				CreatedAt: entry.CreatedAt, Attempts: entry.Attempts,
+				Error: "webhook deleted or disabled",
+			}, true)
+			worked = true
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			return worked
+		}
+		// Claim with a lease before launching: the next drain pass
+		// must not launch the same entry again while this attempt
+		// is still in flight.
+		claimed := false
+		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			for i := range st.Outbox {
+				if st.Outbox[i].ID == entry.ID && st.Outbox[i].NextAt <= now {
+					st.Outbox[i].NextAt = now + 60
+					claimed = true
+				}
+			}
+			return nil
+		})
+		if !claimed {
+			<-sem
+			continue
+		}
+		worked = true
+		go func(entry database.PublicWebhookOutbox, wh database.PublicWebhook) {
+			defer func() { <-sem; _ = recover() }()
+			ws.attemptOutboxEntry(entry, wh)
+		}(entry, wh)
+	}
+	return worked
+}
+
+// attemptOutboxEntry makes one delivery attempt and persists the
+// outcome: success/exhaustion removes the entry and records the
+// delivery; a retryable failure reschedules it with backoff.
+func (ws *WebServer) attemptOutboxEntry(entry database.PublicWebhookOutbox, wh database.PublicWebhook) {
+	start := time.Now()
+	delivery := database.PublicWebhookDelivery{
+		ID: entry.ID, WebhookID: wh.ID, Event: entry.Event,
+		CreatedAt: entry.CreatedAt, Attempts: entry.Attempts + 1,
+	}
+	status, errText, retryable := ws.webhookAttempt(wh, entry.Event, entry.ID, []byte(entry.Body))
+	delivery.StatusCode = status
+	delivery.Error = errText
+	delivery.Success = status >= 200 && status < 300
+	delivery.DurationMS = time.Since(start).Milliseconds()
+	if delivery.Success || !retryable || delivery.Attempts >= len(webhookRetryDelays) {
+		ws.finishOutboxEntry(entry, delivery, true)
+		return
+	}
+	delay := webhookRetryDelays[delivery.Attempts]
+	_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		for i := range st.Outbox {
+			if st.Outbox[i].ID == entry.ID {
+				st.Outbox[i].Attempts = delivery.Attempts
+				st.Outbox[i].NextAt = time.Now().Add(delay).Unix()
+			}
+		}
+		return nil
+	})
+}
+
+func (ws *WebServer) finishOutboxEntry(entry database.PublicWebhookOutbox, delivery database.PublicWebhookDelivery, record bool) {
+	_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+		out := st.Outbox[:0]
+		for _, e := range st.Outbox {
+			if e.ID != entry.ID {
+				out = append(out, e)
+			}
+		}
+		st.Outbox = out
+		if record {
+			st.Deliveries = append(st.Deliveries, delivery)
+		}
+		return nil
+	})
+}
+
+// webhookAttempt performs one signed POST. retryable=false for
+// 4xx (except 408/429), which will not heal by retrying.
+func (ws *WebServer) webhookAttempt(wh database.PublicWebhook, event, deliveryID string, body []byte) (int, string, bool) {
+	ts := time.Now().Unix()
+	req, err := http.NewRequest(http.MethodPost, wh.URL, bytes.NewReader(body))
+	if err != nil {
+		return 0, "invalid URL", false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "RMD-PANEL-Webhook/1.0")
+	req.Header.Set("X-RMD-Event", event)
+	req.Header.Set("X-RMD-Delivery", deliveryID)
+	req.Header.Set("X-RMD-Signature", signWebhook(wh.Secret, ts, body))
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	resp, err := webhookHTTPDo(ctx, req)
+	cancel()
+	if err != nil {
+		return 0, err.Error(), true
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.StatusCode, "", false
+	}
+	retryable := !(resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+		resp.StatusCode != 408 && resp.StatusCode != 429)
+	return resp.StatusCode, fmt.Sprintf("receiver answered HTTP %d", resp.StatusCode), retryable
 }
 
 // deliverWebhook performs the retry chain and records the outcome.
@@ -551,13 +762,22 @@ func (ws *WebServer) sweepNodeOffline(now int64) {
 		ws.nodeOnlineState = map[string]bool{}
 	}
 	var wentOffline []database.Gateway
+	seen := make(map[string]bool, len(gateways))
 	for _, g := range gateways {
+		seen[g.ID] = true
 		online := g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
-			g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+			g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
+			g.LastReportedStatus == "serving"
 		if ws.nodeOnlineState[g.ID] && !online && g.LastHeartbeatAt > 0 {
 			wentOffline = append(wentOffline, g)
 		}
 		ws.nodeOnlineState[g.ID] = online
+	}
+	// Deleted gateways leave the state map (it grew forever).
+	for id := range ws.nodeOnlineState {
+		if !seen[id] {
+			delete(ws.nodeOnlineState, id)
+		}
 	}
 	ws.nodeStateMu.Unlock()
 	for _, g := range wentOffline {
@@ -576,7 +796,14 @@ func (ws *WebServer) startNodeOfflineWatcher() {
 			ticker := time.NewTicker(60 * time.Second)
 			defer ticker.Stop()
 			for range ticker.C {
-				ws.sweepNodeOffline(time.Now().Unix())
+				func() {
+					defer func() {
+						if rec := recover(); rec != nil {
+							log.Printf("[Node] offline sweep panic recovered: %v", rec)
+						}
+					}()
+					ws.sweepNodeOffline(time.Now().Unix())
+				}()
 			}
 		}()
 	})

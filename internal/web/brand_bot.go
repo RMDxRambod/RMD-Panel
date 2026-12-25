@@ -320,7 +320,8 @@ type salesBotView struct {
 	Orders         []salesBotOrderView    `json:"orders"`
 	// APIGuide is the Persian connection guide the dashboard renders: how the
 	// customer's own sales bot talks to this panel's REST API.
-	APIGuide string `json:"api_guide_fa"`
+	APIGuide   string `json:"api_guide_fa"`
+	APIGuideEN string `json:"api_guide_en"`
 }
 
 type salesBotOrderView struct {
@@ -342,6 +343,11 @@ const salesBotGuideFA = "ربات فروش داخل خود پنل است و نص
 	"پلن‌ها و قیمت‌ها از همین صفحه یا با دستور مدیر /setprice در ربات تنظیم می‌شوند و در یک رکورد همگام می‌مانند؛ پرداخت کارت‌به‌کارت با رسید و تأیید مدیر، کیف پول یا پرداخت آنلاین فعال است و خرید هیچ نام یا شماره تماسی نمی‌گیرد و اشتراک فقط بعد از تأیید ساخته/تمدید می‌شود. " +
 	"خاموش‌کردن ربات یا پاک‌کردن توکن، webhook را از تلگرام حذف می‌کند و «تست اتصال» اتصال را ترمیم می‌کند. توکن ربات و راز webhook هرگز در پاسخ API برنمی‌گردند. " +
 	"API فروش (/api/v1/sales-bot/…) برای یکپارچه‌سازی خارجی همچنان در دسترس است ولی برای خود ربات لازم نیست."
+
+const salesBotGuideEN = "The sales bot lives inside the panel itself; no separate install or cron is needed: enter the BotFather token here, enable the bot and connect the Telegram manager with the connect button and one-time code (no numeric ID to type). The panel connects the Telegram webhook on the panel/subscription HTTPS domain itself (path /telegram/sales-bot/webhook) and sends expiry reminders internally. " +
+	"Plans and prices are set on this page or with the manager /setprice command in the bot and stay in one synced record; card-to-card with receipt and manager approval, wallet and online payment are supported, buying never asks for a name or phone number, and the subscription is created/renewed only after approval. " +
+	"Disabling the bot or clearing the token removes the webhook from Telegram, and Test connection repairs it. The bot token and webhook secret never come back in API responses. " +
+	"The sales API (/api/v1/sales-bot/…) stays available for external integration but is not needed for the bot itself."
 
 func maskBotToken(token string) string {
 	token = strings.TrimSpace(token)
@@ -449,7 +455,8 @@ func (ws *WebServer) botView(bot salesBotSettings) salesBotView {
 		Plans: plans, PlansUpdatedAt: bot.PlansUpdatedAt,
 		AllowedPlans: allowed, Config: service.LoadSalesBotConfig(ws.db),
 		TextDefaults: service.SalesBotTextDefaults(), Orders: orders,
-		APIGuide: salesBotGuideFA,
+		APIGuide:   salesBotGuideFA,
+		APIGuideEN: salesBotGuideEN,
 	}
 }
 

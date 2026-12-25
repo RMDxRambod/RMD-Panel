@@ -8,6 +8,7 @@ import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
 import { LoadError } from '../components/ui'
 import { copyText, useRole, useSeedOnStoredChange } from '../lib/panel'
+import { fmtDate, fmtNum } from '../lib/locale'
 
 // Master pages: resellers (multi-tenant panels + PAYG wallet) and
 // nodes (gateways joined outbound-only + logical nodes), mirroring
@@ -444,7 +445,7 @@ export function Servers() {
                       <Tag color={g.dot_running === true ? 'green' : 'default'}>{g.dot_running === undefined ? '—' : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       {g.transports_available === false && <Tag color="orange">{L(f, 'گواهی DoH/DoT ندارد', 'No DoH/DoT certificate')}</Tag>}
                       {g.transports_available === undefined && <Tag>—</Tag>}
-                      {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {new Date(g.cert_not_after * 1000).toLocaleDateString()}</Typography.Text> : null}
+                      {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {fmtDate(f, new Date(g.cert_not_after * 1000))}</Typography.Text> : null}
                     </Space>
                     {g.transports_error && <Alert type="error" showIcon message={g.transports_error} />}
                     <Typography.Text type="secondary">
@@ -460,7 +461,7 @@ export function Servers() {
                           rowKey={(q, i) => `${q.timestamp}-${i}`}
                           dataSource={[...(g.recent_queries ?? [])].reverse().slice(0, 20)}
                           columns={[
-                            { title: L(f, 'زمان', 'Time'), dataIndex: 'timestamp', render: (v: string) => new Date(v).toLocaleTimeString() },
+                            { title: L(f, 'زمان', 'Time'), dataIndex: 'timestamp', render: (v: string) => (f ? new Date(v).toLocaleTimeString('fa-IR', { timeZone: 'Asia/Tehran' }) : new Date(v).toLocaleTimeString('en-US')) },
                             { title: L(f, 'دامنه', 'Domain'), dataIndex: 'domain' },
                             { title: 'IP', dataIndex: 'client_ip', responsive: ['md'] },
                             { title: L(f, 'حساب', 'Account'), dataIndex: 'account_name', responsive: ['md'], render: (v?: string) => v || '—' },
@@ -979,7 +980,7 @@ export function Resellers() {
           <Form.Item name="traffic_cap_gb" label={L(f, 'سقف ترافیک (گیگ، ۰=نامحدود)', 'Traffic cap (GB, 0=unlimited)')}>
             <InputNumber min={0} style={{ width: '100%' }} />
           </Form.Item>
-          <Form.Item name="expires_at" label={L(f, 'انقضای نماینده (خالی=نامحدود)', 'Reseller expiry (empty=lifetime)')}>
+          <Form.Item name="expires_at" label={L(f, 'انقضای نماینده (خالی=نامحدود)', 'Reseller expiry (empty=lifetime)')} extra={f ? 'تقویم انتخابگر میلادی است؛ تاریخ شمسی نماینده در فهرست نماینده‌ها دیده می‌شود.' : undefined}>
             <Input type="datetime-local" dir="ltr" />
           </Form.Item>
           <Form.Item name="sub_theme_id" label={L(f, 'تم صفحهٔ اشتراک کاربران نماینده', 'Subscription theme for this reseller')}>
@@ -998,8 +999,8 @@ export function Resellers() {
             onClick={() => { walletForm.resetFields(); setWalletFor(null) }}>{L(f, 'انصراف', 'Cancel')}</Button>,
           <Popconfirm key="ok"
             title={L(f,
-              `${walletKind === 'debit' ? 'کسر' : 'شارژ'} ${Number(walletAmount ?? 0).toLocaleString()} تومان ${walletKind === 'debit' ? 'از' : 'به'} کیف پول «${walletFor?.username ?? ''}»؟`,
-              `${walletKind === 'debit' ? 'Debit' : 'Credit'} ${Number(walletAmount ?? 0).toLocaleString()} Toman ${walletKind === 'debit' ? 'from' : 'to'} “${walletFor?.username ?? ''}” wallet?`)}
+              `${walletKind === 'debit' ? 'کسر' : 'شارژ'} ${fmtNum(true, Number(walletAmount ?? 0))} تومان ${walletKind === 'debit' ? 'از' : 'به'} کیف پول «${walletFor?.username ?? ''}»؟`,
+              `${walletKind === 'debit' ? 'Debit' : 'Credit'} ${fmtNum(false, Number(walletAmount ?? 0))} Toman ${walletKind === 'debit' ? 'from' : 'to'} “${walletFor?.username ?? ''}” wallet?`)}
             okText={L(f, 'بله، انجام بده', 'Yes, do it')} cancelText={L(f, 'انصراف', 'Cancel')}
             okButtonProps={{ danger: walletKind === 'debit', loading: walletMove.isPending, disabled: walletMove.isPending || !walletAmount }}
             onConfirm={() => { if (!walletMove.isPending) walletForm.submit() }}>

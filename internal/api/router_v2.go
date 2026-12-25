@@ -93,6 +93,13 @@ type v2ClientDTO struct {
 	// admin/operator/master-key callers; emptied for viewer sessions by
 	// redactViewForRole, and never on any public route.
 	RegisterSecret string `json:"register_secret,omitempty"`
+	// Delivery fields, identical names on both panels.
+	SubscriptionURL string `json:"subscription_url"`
+	DNSPrimary      string `json:"dns_primary"`
+	DNSSecondary    string `json:"dns_secondary"`
+	IPPassword      string `json:"ip_password"`
+	Username        string `json:"username"`
+	ClientLimit     int    `json:"client_limit"`
 }
 
 // RegisterRoutesV2 attaches the /api/v2 endpoints.
@@ -145,7 +152,9 @@ func (a *API) handleV2Status(w http.ResponseWriter, r *http.Request) {
 	publicIP, apiBind := a.settings.Endpoint()
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":    "healthy",
+		"healthy":   true,
 		"version":   version.Get(),
+		"clients":   a.clients.Count(),
 		"telemetry": stats,
 		"public_ip": publicIP,
 		"api_bind":  apiBind,
@@ -194,7 +203,7 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 		page := clients[start:end]
 		items := make([]v2ClientDTO, 0, len(page))
 		for _, c := range page {
-			items = append(items, v2ViewToDTO(r, c))
+			items = append(items, a.v2ViewToDTO(r, c))
 		}
 		var next string
 		if end < len(clients) {
@@ -208,7 +217,12 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var req struct {
 			DisplayName     string   `json:"display_name"`
+			Username        string   `json:"username"` // host-panel alias
+			Name            string   `json:"name"`     // v1 alias
 			ValidityDays    int      `json:"validity_days"`
+			Days            int      `json:"days"`         // host-panel alias
+			ClientLimit     int      `json:"client_limit"` // host-panel IP cap
+			MaxClients      int      `json:"max_clients"`
 			AllowedIPs      []string `json:"allowed_ips"`
 			QuotaLimitGB    float64  `json:"quota_limit_gb"`
 			QuotaResetCycle string   `json:"quota_reset_cycle"`
@@ -219,8 +233,20 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 		if !decodeStrict(w, r, &req) {
 			return
 		}
+		if req.DisplayName == "" {
+			req.DisplayName = req.Username
+		}
+		if req.DisplayName == "" {
+			req.DisplayName = req.Name
+		}
+		if req.ValidityDays == 0 {
+			req.ValidityDays = req.Days
+		}
+		if req.ClientLimit == 0 {
+			req.ClientLimit = req.MaxClients
+		}
 		if strings.TrimSpace(req.DisplayName) == "" {
-			writeProblem(w, http.StatusBadRequest, "invalid_request", "display_name is required")
+			writeProblem(w, http.StatusBadRequest, "invalid_request", "display_name (or username) is required")
 			return
 		}
 		nonEmptyIPs := 0
@@ -245,6 +271,7 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 			Note:              req.Note,
 			CustomPolicies:    req.PolicyIDs,
 			ProfilePlan:       req.ProfilePlan,
+			MaxClients:        req.ClientLimit,
 		})
 		if err != nil {
 			httpx.WriteClientError(w, err)
@@ -256,7 +283,7 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Location", "/api/v2/clients/"+client.ID)
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(client)))
+		_ = json.NewEncoder(w).Encode(a.v2ViewToDTO(r, a.clients.ViewClient(client)))
 
 	default:
 		writeProblem(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET, HEAD or POST")
@@ -285,7 +312,7 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusNotFound, "not_found", "no client with that id")
 			return
 		}
-		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(client)))
+		_ = json.NewEncoder(w).Encode(a.v2ViewToDTO(r, a.clients.ViewClient(client)))
 
 	case http.MethodPatch:
 		var req v2PatchRequest
@@ -312,7 +339,7 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
 			return
 		}
-		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(updated)))
+		_ = json.NewEncoder(w).Encode(a.v2ViewToDTO(r, a.clients.ViewClient(updated)))
 
 	case http.MethodDelete:
 		// NodeID is read before the delete; the bump lands after
@@ -395,7 +422,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			writeProblem(w, http.StatusNotFound, "not_found", "no client with that id")
 			return
 		}
-		_ = json.NewEncoder(w).Encode(v2ViewToDTO(r, a.clients.ViewClient(client)))
+		_ = json.NewEncoder(w).Encode(a.v2ViewToDTO(r, a.clients.ViewClient(client)))
 	}
 	bump := func() bool {
 		if err := a.bumpClientNode(clientID); err != nil {
@@ -545,7 +572,7 @@ func (a *API) handleV2FlushCache(w http.ResponseWriter, r *http.Request) {
 // v2ViewToDTO converts the service view into the v2 wire shape. A
 // viewer session gets the redacted view first, so token, note and
 // register_secret arrive empty (the DTO carries no UUID at all).
-func v2ViewToDTO(r *http.Request, c service.ClientView) v2ClientDTO {
+func (a *API) v2ViewToDTO(r *http.Request, c service.ClientView) v2ClientDTO {
 	c = redactViewForRole(r, c)
 	dto := v2ClientDTO{
 		ID:               c.ID,
@@ -566,6 +593,10 @@ func v2ViewToDTO(r *http.Request, c service.ClientView) v2ClientDTO {
 	if !c.ExpiresAt.IsZero() {
 		dto.ExpiresAt = c.ExpiresAt.UTC().Format(timeFormatRFC3339)
 	}
+	dto.SubscriptionURL, dto.DNSPrimary, dto.DNSSecondary, dto.IPPassword =
+		a.deliveryFields(r, &c.Client)
+	dto.Username = c.Name
+	dto.ClientLimit = c.MaxClients
 	return dto
 }
 

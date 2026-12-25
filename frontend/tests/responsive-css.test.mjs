@@ -101,7 +101,7 @@ test('sidebar unified with host: headings, settings accordion, bot panel last, V
   assert.match(app, /path="sales" element=\{<BotWebPanel \/>\}/)
   // Brand mark + Version footer in sider and drawer.
   assert.match(layout, /\/brand\/rmd-panel-mark\.svg/)
-  assert.match(layout, /<span>Version<\/span>/)
+  assert.match(layout, /fa \? 'نسخه' : 'Version'/)
   assert.match(layout, /cfg\?\.version\?\.display/)
   assert.match(layout, /title=\{brand\(false\)\}/)
 })

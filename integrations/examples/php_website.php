@@ -1,13 +1,13 @@
 <?php
 // RMD PANEL API example for a PHP sales website (server-side only!).
-//   putenv RMD_PANEL_URL=https://panel.example.com
+//   putenv RMD_PANEL_URL=https://panel.example.com/ADMIN_PATH  (server panel; host panel: domain root only)
 //   putenv RMD_API_KEY=rmd_...
 // Never expose the API key to the browser.
 
 function rmd_api(string $method, string $path, ?array $body = null, array $extra = []): array {
     $ch = curl_init(rtrim(getenv('RMD_PANEL_URL'), '/') . '/api/v1' . $path);
     $headers = array_merge(
-        ['Authorization: Bearer ' . getenv('RMD_API_KEY'), 'Content-Type: application/json'],
+        ['Authorization: Bearer ' . getenv('RMD_API_KEY'), 'Content-Type: application/json', 'X-RMD-Envelope: 1'],
         $extra
     );
     curl_setopt_array($ch, [

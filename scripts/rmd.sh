@@ -116,7 +116,17 @@ set_port() {
   echo "پورت پنل $port شد و پنل ری‌استارت شد."
 }
 
-svc() { systemctl "$1" "$2" 2>/dev/null || echo "سرویس $2 پیدا نشد یا خطا داد"; }
+svc() {
+  # Never swallow systemctl's own error or its exit code: a failed
+  # start that prints one vague line and exits 0 reads as success to
+  # both the operator and any script wrapping rmd.
+  local rc=0
+  systemctl "$1" "$2" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "عملیات $1 روی سرویس $2 ناموفق بود (کد $rc)؛ وضعیت: systemctl status $2" >&2
+    return "$rc"
+  fi
+}
 
 # وضعیت واقعی هر اتصال panels[] هر نمونهٔ نود: از node.json همان نمونه و
 # status.json سطح نمونه (panels[] داخلش) خوانده می‌شود؛ credential فقط
@@ -668,7 +678,7 @@ update_all() {
   return "$rc"
 }
 uninstall() {
-  read -r -p "برای حذف کامل پنل و نودها DELETE را تایپ کنید: " a
+  if ! read -r -p "برای حذف کامل پنل و نودها DELETE را تایپ کنید: " a; then echo "لغو شد."; return; fi
   [ "$a" = "DELETE" ] || { echo "لغو شد."; return; }
   if ! backup; then
     echo "حذف متوقف شد چون بکاپ ساخته نشد." >&2
@@ -709,7 +719,7 @@ case "${1:-menu}" in
   info|show-info) show_info ;;
   update) update_all ;;
   backup) backup ;;
-  reset-password) read -r -s -p "رمز تازه: " p; echo; reset_password "$p" ;;
+  reset-password) if read -r -s -p "رمز تازه: " p; then echo; reset_password "$p"; else echo "لغو شد." >&2; exit 1; fi ;;
   port) set_port "${2:?پورت را بدهید}" ;;
   domain) set_domain_mode domain "${2:?دامنه را بدهید}" ;;
   ip) set_domain_mode ip ;;
@@ -721,13 +731,15 @@ case "${1:-menu}" in
       echo "1) وضعیت  2) شروع  3) توقف  4) ری‌استارت  5) لاگ"
       echo "6) اطلاعات ورود  7) آپدیت  8) بکاپ  9) بازنشانی رمز"
       echo "10) تغییر پورت  11) دامنه  12) حالت IP  13) حذف امن  0) خروج"
-      read -r -p "انتخاب: " n
+      # EOF (closed stdin / Ctrl-D) leaves the menu instead of
+      # spinning on "invalid choice" forever.
+      if ! read -r -p "انتخاب: " n; then echo; exit 0; fi
       case "$n" in
         1) status_all;; 2) svc start rmd-panel;; 3) svc stop rmd-panel;;
         4) svc restart rmd-panel;; 5) logs;; 6) show_info;; 7) update_all;;
-        8) backup;; 9) read -r -s -p "رمز تازه: " p; echo; reset_password "$p";;
-        10) read -r -p "پورت تازه: " p; set_port "$p";;
-        11) read -r -p "دامنه واقعی: " p; set_domain_mode domain "$p";;
+        8) backup;; 9) if read -r -s -p "رمز تازه: " p; then echo; reset_password "$p"; else echo; fi;;
+        10) if read -r -p "پورت تازه: " p; then set_port "$p"; fi;;
+        11) if read -r -p "دامنه واقعی: " p; then set_domain_mode domain "$p"; fi;;
         12) set_domain_mode ip;; 13) uninstall;; 0) exit 0;;
         *) echo "انتخاب نامعتبر";;
       esac

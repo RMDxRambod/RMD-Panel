@@ -305,11 +305,10 @@ func sbDaysText(days int, lang string) string {
 	return fmt.Sprintf("%d %s", days, sbTr(lang, "days"))
 }
 
+// sbFmtDate is the one buyer-facing date: Jalali, Asia/Tehran —
+// the same day the portal and mini-app show.
 func sbFmtDate(unix int64) string {
-	if unix <= 0 {
-		return "—"
-	}
-	return time.Unix(unix, 0).UTC().Format("2006-01-02")
+	return formatJalaliTehran(unix)
 }
 
 func sbDaysLeft(now, expiry int64) int64 {
@@ -581,9 +580,110 @@ type salesBotState struct {
 	MiniAppInitSeen map[string]int64             `json:"miniapp_init_seen,omitempty"`
 	MiniAppSessions map[string]miniAppSession    `json:"miniapp_sessions,omitempty"`
 	MiniAppIdem     map[string]miniAppIdemRecord `json:"miniapp_idem,omitempty"`
+	// BroadcastQueue is the durable retry queue for broadcast
+	// deliveries that failed (rate limit, transient network):
+	// failures used to be dropped silently, and a scheduled
+	// broadcast with partial delivery either lost the rest or
+	// re-sent to everyone on retry.
+	BroadcastQueue []salesBroadcastRetry `json:"broadcast_queue,omitempty"`
 	// loadErr marks a state that could not be read: saving it would
 	// overwrite the real record with an empty one, so save refuses.
 	loadErr error `json:"-"`
+}
+
+type salesBroadcastRetry struct {
+	ChatID   int64  `json:"chat_id"`
+	Text     string `json:"text"`
+	Attempts int    `json:"attempts"`
+	NextAt   int64  `json:"next_at"`
+}
+
+// pruneSalesBotState bounds the state blob: it is rewritten whole on
+// every save, so unbounded history (reminders, attempts, closed
+// tickets, old terminal orders) made every bot update slower and
+// the blob bigger forever. Money/order history that matters is
+// kept; only terminal, long-dead records go.
+func pruneSalesBotState(st *salesBotState, now int64) {
+	if st == nil {
+		return
+	}
+	for k, sentAt := range st.Reminders {
+		if sentAt < now-180*86400 {
+			delete(st.Reminders, k)
+		}
+	}
+	for k, attempts := range st.LinkAttempts {
+		kept := attempts[:0]
+		for _, at := range attempts {
+			if at > now-86400 {
+				kept = append(kept, at)
+			}
+		}
+		if len(kept) == 0 {
+			delete(st.LinkAttempts, k)
+		} else {
+			st.LinkAttempts[k] = kept
+		}
+	}
+	for k, exp := range st.MiniAppInitSeen {
+		if exp < now {
+			delete(st.MiniAppInitSeen, k)
+		}
+	}
+	for k, sess := range st.MiniAppSessions {
+		if sess.ExpiresAt > 0 && sess.ExpiresAt < now {
+			delete(st.MiniAppSessions, k)
+		}
+	}
+	for k, rec := range st.MiniAppIdem {
+		if rec.At > 0 && rec.At < now-86400 {
+			delete(st.MiniAppIdem, k)
+		}
+	}
+	if len(st.Processed) > 500 {
+		st.Processed = st.Processed[len(st.Processed)-500:]
+	}
+	if len(st.RecentErrors) > 20 {
+		st.RecentErrors = st.RecentErrors[:20]
+	}
+	if len(st.WalletTxns) > 10000 {
+		st.WalletTxns = st.WalletTxns[len(st.WalletTxns)-10000:]
+	}
+	for id, o := range st.Orders {
+		if o != nil && o.Status == "rejected" && o.UpdatedAt > 0 && o.UpdatedAt < now-180*86400 {
+			delete(st.Orders, id)
+		}
+	}
+	for id, r := range st.Requests {
+		if r != nil && r.Status == "answered" && r.UpdatedAt > 0 && r.UpdatedAt < now-180*86400 {
+			delete(st.Requests, id)
+		}
+	}
+	for id, t := range st.Tickets {
+		if t != nil && t.Status == "closed" && t.UpdatedAt > 0 && t.UpdatedAt < now-180*86400 {
+			delete(st.Tickets, id)
+		}
+	}
+	if len(st.Shop.Scheduled) > 0 {
+		kept := st.Shop.Scheduled[:0]
+		for _, item := range st.Shop.Scheduled {
+			if item.SentAt > 0 && item.SentAt < now-90*86400 {
+				continue
+			}
+			kept = append(kept, item)
+		}
+		st.Shop.Scheduled = kept
+	}
+	// Broadcast retry queue: drop exhausted entries.
+	if len(st.BroadcastQueue) > 0 {
+		kept := st.BroadcastQueue[:0]
+		for _, q := range st.BroadcastQueue {
+			if q.Attempts < 5 {
+				kept = append(kept, q)
+			}
+		}
+		st.BroadcastQueue = kept
+	}
 }
 
 func (ws *WebServer) loadSalesBotState() *salesBotState {
@@ -675,6 +775,7 @@ func (ws *WebServer) saveSalesBotState(st *salesBotState) error {
 	if st != nil && st.loadErr != nil {
 		return st.loadErr
 	}
+	pruneSalesBotState(st, time.Now().Unix())
 	if ws.db != nil {
 		return ws.db.SetSetting(salesBotStateKey(ws.salesScope), st)
 	}
@@ -3810,19 +3911,45 @@ func sbNormalizeDigits(s string) string {
 	}, s)
 }
 
-// sbParseAmount reads a typed amount ("۳۰۰٬۰۰۰ تومان", "300,000").
+// sbParseAmount reads a typed amount ("۳۰۰٬۰۰۰ تومان", "300,000",
+// "۵۰٫۵" = 50.5 -> 51). Persian/Arabic digits and thousand
+// separators are normalised; a decimal part (٫ or .) rounds to the
+// nearest Toman instead of being concatenated ("1.5" used to read
+// as 15).
 func sbParseAmount(s string) (int64, bool) {
-	var digits []byte
-	for _, r := range sbNormalizeDigits(s) {
-		if r >= '0' && r <= '9' {
-			digits = append(digits, byte(r))
+	norm := sbNormalizeDigits(s)
+	var intDigits, fracDigits []byte
+	seenDot := false
+	for _, r := range norm {
+		switch {
+		case r >= '0' && r <= '9':
+			if seenDot {
+				fracDigits = append(fracDigits, byte(r))
+			} else {
+				intDigits = append(intDigits, byte(r))
+			}
+		case r == '.' || r == '٫':
+			if seenDot {
+				return 0, false
+			}
+			seenDot = true
+		case r == ',' || r == '٬' || r == ' ' || r == '\u00a0':
+			// thousand separators / spaces
+		case r == '-':
+			return 0, false
 		}
 	}
-	if len(digits) == 0 || len(digits) > 15 {
+	if len(intDigits) == 0 || len(intDigits) > 15 {
 		return 0, false
 	}
-	amount, err := strconv.ParseInt(string(digits), 10, 64)
-	if err != nil || amount <= 0 || amount > 1000000000000 {
+	amount, err := strconv.ParseInt(string(intDigits), 10, 64)
+	if err != nil || amount < 0 || amount > 1000000000000 {
+		return 0, false
+	}
+	if len(fracDigits) > 0 && fracDigits[0] >= '5' {
+		amount++
+	}
+	if amount <= 0 {
 		return 0, false
 	}
 	return amount, true
@@ -4731,11 +4858,51 @@ func (rt *salesBotRuntime) doBroadcast(body string) int {
 		if rt.langOf(u.ID) == "fa" {
 			template = rt.cfg.BroadcastFA
 		}
-		text := sbApplyTemplate(template, body)
-		if rt.send(u.ID, sbTruncateRunes(text, 4096), nil) == nil {
+		text := sbTruncateRunes(sbApplyTemplate(template, body), 4096)
+		if rt.send(u.ID, text, nil) == nil {
 			sent++
+		} else {
+			rt.enqueueBroadcastRetry(u.ID, text)
 		}
 	}
+	return sent
+}
+
+// enqueueBroadcastRetry queues one failed broadcast delivery for
+// the scheduler to retry with backoff (max 5 attempts).
+func (rt *salesBotRuntime) enqueueBroadcastRetry(chatID int64, text string) {
+	if len(rt.state.BroadcastQueue) >= 5000 {
+		return
+	}
+	rt.state.BroadcastQueue = append(rt.state.BroadcastQueue, salesBroadcastRetry{
+		ChatID: chatID, Text: text, Attempts: 1, NextAt: rt.now + 300,
+	})
+}
+
+// drainBroadcastQueue retries due broadcast deliveries; called by
+// the scheduler pass. Returns how many landed.
+func (rt *salesBotRuntime) drainBroadcastQueue() int {
+	if len(rt.state.BroadcastQueue) == 0 {
+		return 0
+	}
+	sent := 0
+	kept := rt.state.BroadcastQueue[:0]
+	for _, q := range rt.state.BroadcastQueue {
+		if q.NextAt > rt.now {
+			kept = append(kept, q)
+			continue
+		}
+		if err := rt.send(q.ChatID, q.Text, nil); err == nil {
+			sent++
+			continue
+		}
+		q.Attempts++
+		if q.Attempts < 5 {
+			q.NextAt = rt.now + int64(300*q.Attempts)
+			kept = append(kept, q)
+		}
+	}
+	rt.state.BroadcastQueue = kept
 	return sent
 }
 
@@ -4914,18 +5081,80 @@ func (rt *salesBotRuntime) adminBroadcast(chatID int64, text, lang string, u *sa
 
 var salesBotReminderDays = []int64{7, 3, 1}
 
-// sendSalesBotReminders is the scheduler entry point; the caller holds
-// salesBotMu.
+// reminderJob is one due expiry reminder, collected under
+// salesBotMu and delivered outside it: the network sends used to
+// run under the lock, stalling every bot update behind Telegram
+// latency for the whole reminder batch.
+type reminderJob struct {
+	key      string
+	chatID   int64
+	text     string
+	keyboard any
+	alertID  int64
+	alert    string
+}
+
+// sendSalesBotReminders is the scheduler entry point. It manages
+// salesBotMu itself: collect+mark under the lock, deliver outside
+// it, unmark failures under the lock for the next pass.
 func (ws *WebServer) sendSalesBotReminders(ctx context.Context, bot salesBotSettings) int {
+	ws.salesBotMu.Lock()
 	rt := ws.newSalesBotRuntime(ctx, bot)
-	sent := rt.sendReminders()
+	jobs := rt.collectReminders()
 	rt.runDueShopJobs()
-	rt.saveState()
+	rt.drainBroadcastQueue()
+	_ = rt.saveState()
+	ws.salesBotMu.Unlock()
+
+	sent := 0
+	var failed []string
+	for _, job := range jobs {
+		if err := rt.sendHTML(job.chatID, job.text, job.keyboard); err != nil {
+			failed = append(failed, job.key)
+			continue
+		}
+		sent++
+		if job.alertID != 0 {
+			_ = rt.send(job.alertID, job.alert, nil)
+		}
+	}
+	if len(failed) > 0 {
+		ws.salesBotMu.Lock()
+		fresh := ws.loadSalesBotState()
+		for _, key := range failed {
+			delete(fresh.Reminders, key)
+		}
+		_ = ws.saveSalesBotState(fresh)
+		ws.salesBotMu.Unlock()
+	}
 	return sent
 }
 
+// sendReminders is the admin-button path (already under the lock):
+// collect and deliver inline, unmarking failures.
 func (rt *salesBotRuntime) sendReminders() int {
+	jobs := rt.collectReminders()
 	sent := 0
+	for _, job := range jobs {
+		if err := rt.sendHTML(job.chatID, job.text, job.keyboard); err != nil {
+			delete(rt.state.Reminders, job.key)
+			continue
+		}
+		sent++
+		if job.alertID != 0 {
+			_ = rt.send(job.alertID, job.alert, nil)
+		}
+	}
+	if len(jobs) > 0 {
+		_ = rt.saveState()
+	}
+	return sent
+}
+
+// collectReminders marks due reminders as sent (dedupe) and
+// returns them for delivery. Caller holds salesBotMu.
+func (rt *salesBotRuntime) collectReminders() []reminderJob {
+	var jobs []reminderJob
 	for _, sub := range rt.state.Subscriptions {
 		expiry := sub.ExpiresAt
 		if rt.ws.clients != nil {
@@ -4976,22 +5205,18 @@ func (rt *salesBotRuntime) sendReminders() int {
 		} else {
 			text = fmt.Sprintf(sbTr(lang, "reminder"), sbEsc(sbProfileLabel(sub.Profile, lang)), daysLeft, sbFmtDate(expiry))
 		}
-		if err := rt.sendHTML(sub.TelegramUserID, text, inlineKeyboard(
-			[]map[string]any{kbButton(sbTr(lang, "menu_renew"), "renewsub:"+sub.PanelClientID)},
-			[]map[string]any{kbButton(sbTr(lang, "menu_support"), "menu:support"),
-				kbButton(sbTr(lang, "main_menu"), "menu:main")},
-		)); err != nil {
-			continue // not marked sent; the next pass retries
-		}
-		if alertID := rt.alertChatID(); alertID != 0 {
-			_ = rt.send(alertID, fmt.Sprintf("⏰ یادآوری تمدید اشتراک %s: %d روز تا انقضا (%s)",
-				sub.PanelClientID, daysLeft, sbFmtDate(expiry)), nil)
-		}
 		rt.state.Reminders[key] = rt.now
-		sent++
+		jobs = append(jobs, reminderJob{
+			key: key, chatID: sub.TelegramUserID, text: text,
+			keyboard: inlineKeyboard(
+				[]map[string]any{kbButton(sbTr(lang, "menu_renew"), "renewsub:"+sub.PanelClientID)},
+				[]map[string]any{kbButton(sbTr(lang, "menu_support"), "menu:support"),
+					kbButton(sbTr(lang, "main_menu"), "menu:main")},
+			),
+			alertID: rt.alertChatID(),
+			alert: fmt.Sprintf("⏰ یادآوری تمدید اشتراک %s: %d روز تا انقضا (%s)",
+				sub.PanelClientID, daysLeft, sbFmtDate(expiry)),
+		})
 	}
-	if sent > 0 {
-		rt.saveState()
-	}
-	return sent
+	return jobs
 }

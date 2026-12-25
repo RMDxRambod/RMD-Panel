@@ -13,7 +13,7 @@ import {
   StopOutlined,
 } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Alert, App, Button, Card, Descriptions, Dropdown, Empty, Form, Grid, Input, Modal, Progress, Select, Space, Table, Typography } from 'antd'
+import { Alert, App, Button, Card, Descriptions, Dropdown, Empty, Form, Grid, Input, Modal, Pagination, Progress, Select, Space, Table, Typography } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
@@ -21,6 +21,7 @@ import { post, request } from '../api/client'
 import type { ClientRow, ClientsResponse, PanelConfig } from '../api/types'
 import { PageHeader, StatusPill } from '../components/ui'
 import { profileLabel, useRole } from '../lib/panel'
+import { fmtDate, fmtDateTime, fmtNum } from '../lib/locale'
 import CopyButton from '../components/CopyButton'
 import { useMode } from '../theme'
 import ClientFormModal from './clients/ClientFormModal'
@@ -51,7 +52,7 @@ function Expiry({ c }: { c: ClientRow }) {
   const ms = d.getTime() - Date.now()
   return (
     <div style={{ whiteSpace: 'nowrap' }}>
-      <div>{d.toLocaleDateString(i18n.language)}</div>
+      <div>{fmtDate(i18n.language === 'fa', d)}</div>
       <Typography.Text type={ms > 0 ? 'secondary' : 'danger'} style={{ fontSize: 12 }}>
         {ms > 0 ? t('clients.remaining', { d: Math.floor(ms / 86400000), h: Math.floor((ms % 86400000) / 3600000) }) : t('clients.expired')}
       </Typography.Text>
@@ -87,7 +88,7 @@ function Traffic({ c }: { c: ClientRow }) {
       )}
       {next && !isNaN(next.getTime()) && (
         <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-          {t('clients.resets', { date: next.toLocaleDateString(i18n.language) })}
+          {t('clients.resets', { date: fmtDate(i18n.language === 'fa', next) })}
         </Typography.Text>
       )}
     </div>
@@ -169,7 +170,7 @@ function DetailsModal({ c, onClose }: { c: ClientRow | null; onClose: () => void
             <Typography.Text code dir="ltr">{c.id}</Typography.Text>
           </Descriptions.Item>
           {c.token ? (
-            <Descriptions.Item label="Slug">
+            <Descriptions.Item label={t('clients.slug')}>
               <span dir="ltr"><Typography.Text code style={{ fontSize: 12 }}>{c.token}</Typography.Text> {!readOnly && <CopyButton text={c.token} />}</span>
             </Descriptions.Item>
           ) : null}
@@ -177,15 +178,15 @@ function DetailsModal({ c, onClose }: { c: ClientRow | null; onClose: () => void
           <Descriptions.Item label={t('clients.colIp')}>
             {(c.allowed_ips ?? []).length ? <span dir="ltr">{(c.allowed_ips ?? []).join(', ')}</span> : t('clients.noIp')}
           </Descriptions.Item>
-          <Descriptions.Item label={t('clients.colExpiry')}>{exp ? exp.toLocaleString(i18n.language) : t('clients.lifetime')}</Descriptions.Item>
+          <Descriptions.Item label={t('clients.colExpiry')}>{exp ? fmtDateTime(i18n.language === 'fa', exp) : t('clients.lifetime')}</Descriptions.Item>
           <Descriptions.Item label={t('clients.colTraffic')}>
             <bdi dir="ltr">
               {formatBytes(Math.max(0, c.traffic_used_bytes || 0))}
               {c.traffic_limit_gb > 0 ? ` / ${c.traffic_limit_gb} GB` : ''}
             </bdi>
           </Descriptions.Item>
-          <Descriptions.Item label={t('clients.colQueries')}>{c.total_queries.toLocaleString(i18n.language)}</Descriptions.Item>
-          <Descriptions.Item label={t('clients.colSeen')}>{seen ? seen.toLocaleString(i18n.language) : t('clients.never')}</Descriptions.Item>
+          <Descriptions.Item label={t('clients.colQueries')}>{fmtNum(i18n.language === 'fa', c.total_queries)}</Descriptions.Item>
+          <Descriptions.Item label={t('clients.colSeen')}>{seen ? fmtDateTime(i18n.language === 'fa', seen) : t('clients.never')}</Descriptions.Item>
           {c.custom_policies?.length ? (
             <Descriptions.Item label={t('clients.fPolicies')}>{c.custom_policies.join(', ')}</Descriptions.Item>
           ) : null}
@@ -302,6 +303,7 @@ export default function Clients() {
   const [ipFor, setIpFor] = useState<ClientRow | null>(null)
   const [detailsFor, setDetailsFor] = useState<ClientRow | null>(null)
   const [created, setCreated] = useState<ClientRow | null>(null)
+  const [mobilePage, setMobilePage] = useState(1)
   const [secretShown, setSecretShown] = useState(false)
   const [params, setParams] = useSearchParams()
   useEffect(() => {
@@ -408,7 +410,7 @@ export default function Clients() {
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <PageHeader
         title={t('clients.title')}
-        subtitle={t('clients.countSubtitle', { n: all.length.toLocaleString(i18n.language) })}
+        subtitle={t('clients.countSubtitle', { n: fmtNum(i18n.language === 'fa', all.length) })}
         action={
           readOnly ? undefined : (
             <Button type="primary" icon={<PlusOutlined />} onClick={() => setFormFor(null)}>
@@ -427,12 +429,12 @@ export default function Clients() {
           placeholder={t('clients.search')}
           aria-label={t('clients.search')}
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => { setSearch(e.target.value); setMobilePage(1) }}
           style={{ flex: '1 1 220px', minWidth: 0, maxWidth: mobile ? undefined : 360 }}
         />
         <Select
           value={statusFilter}
-          onChange={setStatusFilter}
+          onChange={(v) => { setStatusFilter(v); setMobilePage(1) }}
           style={{ flex: mobile ? '1 1 150px' : undefined, minWidth: 150 }}
           aria-label={t('clients.colStatus')}
           options={[{ value: 'all', label: t('clients.allStatuses') }, ...(['active', 'disabled', 'expired', 'noQuota'] as const).map((s) => ({ value: s, label: t(`clients.${s}`) }))]}
@@ -443,9 +445,24 @@ export default function Clients() {
         <Space orientation="vertical" size={10} style={{ width: '100%' }}>
           {!data && <Card loading />}
           {data && filtered.length === 0 && <Card>{empty}</Card>}
-          {filtered.map((c) => (
-            <ClientCard key={c.id} c={c} a={actions} />
-          ))}
+          {filtered
+            .slice(
+              (Math.min(mobilePage, Math.max(1, Math.ceil(filtered.length / 20))) - 1) * 20,
+              Math.min(mobilePage, Math.max(1, Math.ceil(filtered.length / 20))) * 20,
+            )
+            .map((c) => (
+              <ClientCard key={c.id} c={c} a={actions} />
+            ))}
+          {filtered.length > 20 && (
+            <Pagination
+              current={Math.min(mobilePage, Math.ceil(filtered.length / 20))}
+              pageSize={20}
+              total={filtered.length}
+              showSizeChanger={false}
+              onChange={setMobilePage}
+              style={{ textAlign: 'center' }}
+            />
+          )}
         </Space>
       ) : (
         <Card styles={{ body: { padding: '4px 6px 8px' } }}>
@@ -500,7 +517,7 @@ export default function Clients() {
       <ClientFormModal open={formFor !== undefined && !readOnly} client={formFor ? (all.find((x) => x.id === formFor.id) ?? formFor) : null} allowedPlans={data?.allowed_plans ?? []} onClose={() => setFormFor(undefined)} onCreated={(c) => { setSecretShown(false); setCreated(c) }} />
       <SetIpModal client={ipFor ? (all.find((x) => x.id === ipFor.id) ?? ipFor) : null} onClose={() => setIpFor(null)} />
       <DetailsModal c={detailsFor ? (all.find((x) => x.id === detailsFor.id) ?? detailsFor) : null} onClose={() => setDetailsFor(null)} />
-      <Modal open={created !== null} title={t('clients.created')} onCancel={() => { setSecretShown(false); setCreated(null) }} footer={<Button onClick={() => { setSecretShown(false); setCreated(null) }}>OK</Button>} destroyOnHidden width="min(480px, calc(100vw - 24px))">
+      <Modal open={created !== null} title={t('clients.created')} onCancel={() => { setSecretShown(false); setCreated(null) }} footer={<Button onClick={() => { setSecretShown(false); setCreated(null) }}>{t('common.ok')}</Button>} destroyOnHidden width="min(480px, calc(100vw - 24px))">
         {created && (() => {
           const l = actions.links(created)
           return (
@@ -521,7 +538,7 @@ export default function Clients() {
               </Space>
               {created.token ? (
                 <>
-                  <Typography.Text type="secondary">Slug</Typography.Text>
+                  <Typography.Text type="secondary">{t('clients.slug')}</Typography.Text>
                   <span dir="ltr"><Typography.Text code>{created.token}</Typography.Text> <CopyButton text={created.token} /></span>
                 </>
               ) : null}

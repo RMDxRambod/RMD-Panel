@@ -254,7 +254,7 @@ export default function AppLayout() {
         }}
       >
         <Button type="text" size="small" icon={<CopyOutlined />} title={fa ? 'کپی IP' : 'Copy IP'} aria-label={fa ? 'کپی IP' : 'Copy IP'} onClick={() => void quick('ip')} />
-        <Button type="text" size="small" icon={<ToolOutlined />} title="Diagnostics" aria-label="Diagnostics" onClick={() => void quick('diag')} />
+        <Button type="text" size="small" icon={<ToolOutlined />} title={fa ? 'عیب‌یابی' : 'Diagnostics'} aria-label={fa ? 'عیب‌یابی' : 'Diagnostics'} onClick={() => void quick('diag')} />
         <Button type="text" size="small" icon={<ThunderboltOutlined />} title={fa ? 'پاک‌کردن کش' : 'Flush cache'} aria-label={fa ? 'پاک‌کردن کش' : 'Flush cache'} onClick={() => void quick('flush')} />
         <Button type="text" size="small" icon={<ReloadOutlined />} title={fa ? 'ریست runtime' : 'Reset runtime'} aria-label={fa ? 'ریست runtime' : 'Reset runtime'} onClick={() => void quick('restart')} />
       </div>
@@ -327,7 +327,7 @@ export default function AppLayout() {
       <img src="/brand/rmd-panel-mark.svg" alt="" width={24} height={24} style={{ width: 24, height: 24, flex: 'none', display: 'block' }} />
       {!compact && (
         <>
-          <span>Version</span>
+          <span>{fa ? 'نسخه' : 'Version'}</span>
           <span className="rmd-side-foot-ver" dir="ltr">
             {version ?? '—'}
             {hash ? ` · ${hash.slice(0, 7)}` : ''}
@@ -421,7 +421,7 @@ export default function AppLayout() {
         >
           <Button
             type="text"
-            aria-label="Toggle menu"
+            aria-label={fa ? 'باز/بسته‌کردن منو' : 'Toggle menu'}
             icon={mobile || collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
             onClick={() => (mobile ? setDrawer(true) : setCollapsed((c) => !c))}
           />

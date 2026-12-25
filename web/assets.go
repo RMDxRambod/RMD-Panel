@@ -51,6 +51,7 @@ import "embed"
 
 //go:embed login.html
 //go:embed guide-fa.html
+//go:embed guide-en.html
 //go:embed css/portal.css
 //go:embed swagger/swagger-ui.css
 //go:embed swagger/swagger-ui-bundle.js

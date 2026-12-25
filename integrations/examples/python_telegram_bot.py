@@ -3,7 +3,7 @@
 
 Setup:
     pip install requests
-    export RMD_PANEL_URL="https://panel.example.com"
+    export RMD_PANEL_URL="https://panel.example.com/ADMIN_PATH"  # server panel: include hidden admin path; host panel: domain root only
     export RMD_API_KEY="rmd_..."          # create in panel: API & Developer
     export TELEGRAM_BOT_TOKEN="..."       # from @BotFather
     python3 python_telegram_bot.py
@@ -19,7 +19,7 @@ import uuid
 import requests
 
 PANEL = os.environ["RMD_PANEL_URL"].rstrip("/") + "/api/v1"
-HEADERS = {"Authorization": "Bearer " + os.environ["RMD_API_KEY"]}
+HEADERS = {"Authorization": "Bearer " + os.environ["RMD_API_KEY"], "X-RMD-Envelope": "1"}
 TG = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"]
 
 

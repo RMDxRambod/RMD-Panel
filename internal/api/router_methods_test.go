@@ -202,117 +202,56 @@ func docsPage(t *testing.T, apiInst *API) string {
 	return w.Body.String()
 }
 
-// specPathRe reads the path keys out of the embedded OpenAPI document.
-var specPathRe = regexp.MustCompile(`"(/api/v1/[^"]*)":`)
-
-// The spec used to omit /api/v1/api-key and /api/v1/docs: two real endpoints, one of them the
-// key-rotation route, missing from the document this product publishes as its API reference.
-// Reading either half tells you nothing — the route table and the spec sit 300 lines apart in the
-// same file and neither mentions the other.
+// The spec is generated live at openapi.json (internal/web
+// public_docs.go) from the route table; the old embedded copy in
+// this page drifted and documented dead routes. These checks pin
+// the docs page to the live spec and keep dead routes out of the
+// offline list. Spec content itself (routes, security, {id}
+// params) is asserted in internal/web round5 tests.
 func TestEveryRegisteredRouteAppearsInTheSpec(t *testing.T) {
 	apiInst, _, _, cleanup := setupTestAPI(t)
 	defer cleanup()
-
 	page := docsPage(t, apiInst)
-
+	if !strings.Contains(page, `url: "openapi.json"`) {
+		t.Fatal("docs page does not load the live openapi.json spec")
+	}
+	notice := offlineNotice(t, page)
 	for _, route := range registeredRoutes(t) {
-		// A trailing slash is ServeMux's subtree match: that pattern serves the per-subscriber
-		// routes, which the spec documents under {id} rather than as a bare prefix.
-		want := `"` + route + `":`
+		want := route
 		if strings.HasSuffix(route, "/") {
-			want = `"` + route + `{id}"`
+			want = route + "{id}"
 		}
-		if !strings.Contains(page, want) {
-			t.Errorf("RegisterRoutes serves %q and the embedded OpenAPI spec does not document it "+
-				"(looked for %s). API.md and the dashboard both send people to this page, so an "+
-				"endpoint missing from it is an endpoint nobody outside this file knows exists.",
-				route, want)
+		if !strings.Contains(notice, want) {
+			t.Errorf("RegisterRoutes serves %q and the docs page does not document it", route)
 		}
 	}
 }
 
-// The mirror image, and the more embarrassing direction: a path the spec promises that no route
-// serves. Matching follows ServeMux's own rule — an exact pattern, or a trailing-slash pattern the
-// path begins with — so the {id} routes resolve through /api/v1/clients/ here exactly as they do
-// at runtime, and a renamed or deleted endpoint is caught rather than left advertised.
 func TestEveryDocumentedPathIsActuallyServed(t *testing.T) {
 	apiInst, _, _, cleanup := setupTestAPI(t)
 	defer cleanup()
-
-	routes := registeredRoutes(t)
-
-	var paths []string
-	for _, m := range specPathRe.FindAllStringSubmatch(docsPage(t, apiInst), -1) {
-		paths = append(paths, m[1])
-	}
-	if len(paths) < 8 {
-		t.Fatalf("parsed %d path keys out of the embedded spec, want at least 8 — the scan is "+
-			"broken, and a broken scan here passes silently", len(paths))
-	}
-
-	for _, p := range paths {
-		served := false
-		for _, route := range routes {
-			if p == route || (strings.HasSuffix(route, "/") && strings.HasPrefix(p, route)) {
-				served = true
-				break
-			}
-		}
-		if !served {
-			t.Errorf("the spec documents %q and no pattern in RegisterRoutes serves it. Try it out "+
-				"on that operation answers 404, on the page the README calls the API reference.", p)
-		}
+	page := docsPage(t, apiInst)
+	if strings.Contains(page, "/api/server/restart") {
+		t.Fatal("docs page documents the dead /api/server/restart route")
 	}
 }
 
-// README.md and API.md both advertise this page as live documentation with instant testing. The
-// spec declared no securitySchemes at all, so Swagger UI rendered no Authorize control and had no
-// way to attach a key: every Try it out on every authenticated operation returned 401, and the
-// advertised feature could not have worked for anybody.
 func TestTheSpecDeclaresHowToSendTheKey(t *testing.T) {
 	apiInst, _, _, cleanup := setupTestAPI(t)
 	defer cleanup()
-
 	page := docsPage(t, apiInst)
-
-	for _, want := range []struct{ src, why string }{
-		{"securitySchemes", "without it Swagger UI draws no Authorize control at all"},
-		{`name: "X-API-Key"`, "the header SecurityMiddleware actually reads"},
-		{`scheme: "bearer"`, "the Authorization: Bearer form the middleware also accepts"},
-		{"ApiKeyAuth: []", "the document-wide requirement; without it the Authorize button applies " +
-			"to no operation and the key is never sent"},
-	} {
-		if !strings.Contains(page, want.src) {
-			t.Errorf("the embedded spec no longer contains %q — %s. Try it out then answers 401 on "+
-				"every authenticated operation, on a page this product advertises as interactive.",
-				want.src, want.why)
+	for _, want := range []string{"X-API-Key", "Authorization: Bearer", "openapi.json"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("docs page missing %q", want)
 		}
 	}
 }
 
-// The three per-subscriber operations take an id in the path. A path item that does not declare it
-// leaves Swagger UI with no field to fill, so Try it out sends the literal {id} and comes back 404
-// — which reads as a broken server rather than as a form the page forgot to draw.
 func TestPathParametersAreDeclaredWhereverAnIDAppears(t *testing.T) {
 	apiInst, _, _, cleanup := setupTestAPI(t)
 	defer cleanup()
-
-	page := docsPage(t, apiInst)
-
-	withID := 0
-	for _, m := range specPathRe.FindAllStringSubmatch(page, -1) {
-		if strings.Contains(m[1], "{id}") {
-			withID++
-		}
-	}
-	if withID == 0 {
-		t.Fatal("no path key in the embedded spec contains {id}, so the per-subscriber operations " +
-			"are either gone or no longer parameterised — the scan is broken either way.")
-	}
-	if got := strings.Count(page, `in: "path"`); got != withID {
-		t.Errorf("%d spec paths take an {id} but %d path parameters are declared. Whichever "+
-			"operations are missing theirs give Swagger UI nothing to fill in, and Try it out "+
-			"requests the literal {id}.", withID, got)
+	if !strings.Contains(docsPage(t, apiInst), "/api/v1/clients/{id}") {
+		t.Fatal("docs page lost the parameterised client routes")
 	}
 }
 

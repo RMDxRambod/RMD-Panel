@@ -83,6 +83,11 @@ type WebServer struct {
 	nodeStateMu     sync.Mutex
 	nodeOnlineState map[string]bool
 	nodeWatchOnce   sync.Once
+	// webhook outbox worker (public_webhooks.go): one loop, capped
+	// concurrent deliveries, woken on emit.
+	webhookWake      chan struct{}
+	webhookWorkerMu  sync.Mutex
+	webhookWorkerRun bool
 	// salesScope is "" for the master bot or a reseller ID while a
 	// reseller bot pass runs under salesBotMu (sales_shop_panel.go).
 	salesScope   string
@@ -489,8 +494,8 @@ func (ws *WebServer) BuildHandler() http.Handler {
 			}
 			return
 		}
-		if p == ap+"/guide-fa.html" {
-			if !ws.staticHandler().serveGuide(w, r) {
+		if p == ap+"/guide-fa.html" || p == ap+"/guide-en.html" {
+			if !ws.staticHandler().serveGuideLang(w, r, p[len(ap)+1:]) {
 				http.Error(w, "guide not found", http.StatusNotFound)
 			}
 			return

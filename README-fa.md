@@ -568,4 +568,4 @@ TSbcBbpcTiHtXUKNifQZf3e6Mua5dT2Tvm
 - [مستندات API فارسی](docs/API-FA.md)
 - [English API guide](docs/API-EN.md)
 - [مثال‌ها](integrations/examples/)
-- مستندات داخل پنل: `/api/v1/docs` و OpenAPI در `/api/v1/openapi.json`
+- مستندات داخل پنل: `/<admin-path>/api/v2/docs?lang=fa` (Swagger: `/<admin-path>/api/v1/docs`) و OpenAPI در `/<admin-path>/api/v2/openapi.json`

@@ -8,6 +8,7 @@ import CopyButton from '../../components/CopyButton'
 import ReauthModal, { type Reauth } from '../../components/ReauthModal'
 import { LoadError } from '../../components/ui'
 import { errText, useConfig } from '../../lib/panel'
+import { fmtNum } from '../../lib/locale'
 
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/
 
@@ -94,7 +95,7 @@ export default function GeneralTab() {
             <Typography.Text>{!whitelistKnown ? '—' : whitelist ? t('clients.modeWhitelist') : t('clients.modePublic')}</Typography.Text>
             <Switch checked={whitelist} disabled={!whitelistKnown} loading={mode.isPending} onChange={onMode} aria-label={t('clients.modeTitle')} />
             <Typography.Text type="secondary">
-              {fa ? 'دسترسی ردشده' : 'Access denied'}: {stats.data ? stats.data.access_denied.toLocaleString() : '—'}
+              {fa ? 'دسترسی ردشده' : 'Access denied'}: {stats.data ? fmtNum(fa, stats.data.access_denied) : '—'}
             </Typography.Text>
           </Space>
         </div>

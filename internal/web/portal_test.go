@@ -186,8 +186,11 @@ func TestPortalRejectsUnknownToken(t *testing.T) {
 	ws.buildAdminHandler().ServeHTTP(w, req)
 
 	body := w.Body.String()
-	if !strings.Contains(body, "Invalid or unknown") {
+	if !strings.Contains(body, "لینک اشتراک نامعتبر است") {
 		t.Error("an unknown token did not render the invalid-subscription page")
+	}
+	if strings.Contains(body, "Invalid or unknown") {
+		t.Error("the Persian error page leaked the English note")
 	}
 	if strings.Contains(body, "CLIENT_TOKEN") {
 		t.Error("the error page leaked a template placeholder")

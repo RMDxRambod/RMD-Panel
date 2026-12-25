@@ -108,9 +108,11 @@ def miniapp_enabled(settings):
     return bool(cfg.get("miniapp_enabled", True))
 
 
-def miniapp_button_text(settings):
+def miniapp_button_text(settings, lang="fa"):
     cfg = (settings or {}).get("config") or {}
     text = str(cfg.get("miniapp_button_text") or "").strip()
+    if lang != "fa" and text in ("", "🚀 ورود به مینی‌اپ"):
+        return "🚀 Open Mini App"
     return (text or "🚀 ورود به مینی‌اپ")[:40]
 
 
@@ -534,7 +536,7 @@ class MiniApp:
             "id": user["id"], "username": user["username"],
             "status": master.user_status_key(user, now),
             "expires_at": user["expires_at"],
-            "expires_text": master.fmt_ts(user["expires_at"])
+            "expires_text": dns_sales.fmt_jalali_ts(user["expires_at"])
             if user["expires_at"] else "نامحدود",
             "days_left": max(0, (int(user["expires_at"]) - now +
                                  86399) // 86400)
@@ -658,10 +660,13 @@ class MiniApp:
                     "price": dns_sales.offer_price(conn, offer),
                     "months": int(offer["duration_months"] or 0),
                     "days": int(offer["duration_days"] or 0),
-                    "cap_text": ("%d گیگ" % (
-                        int(offer["traffic_cap_bytes"] or 0) //
-                        dns_sales.GB))
-                    if offer["traffic_cap_bytes"] else "نامحدود",
+                    "duration_text": master.duration_text(
+                        offer["duration_months"],
+                        offer["duration_days"], "fa").translate(
+                            str.maketrans(
+                                "0123456789", "۰۱۲۳۴۵۶۷۸۹")),
+                    "cap_text": dns_sales.format_traffic_cap(
+                        offer["traffic_cap_bytes"], "fa"),
                     "max_clients": max(1, min(5, int(
                         offer["max_clients"] or 1))),
                     "category": dns_sales.offer_category(offer)
@@ -679,7 +684,7 @@ class MiniApp:
                 dns_sales.order_external_amount(o),
             "status_text": master.order_status_label(
                 o["status"], "fa"),
-            "created_text": master.fmt_ts(o["created_at"]),
+            "created_text": dns_sales.fmt_jalali_ts(o["created_at"]),
             "reject_reason": (dns_sales.REJECT_REASONS.get(
                 o["reject_reason"], ("", ""))[0]
                 if o["status"] == "rejected" else ""),
@@ -690,7 +695,7 @@ class MiniApp:
         wallet_txs = [{
             "amount": int(t["amount"] or 0), "kind": t["kind"],
             "kind_label": dns_sales.wallet_tx_label(t["kind"]),
-            "created_text": master.fmt_ts(t["created_at"]),
+            "created_text": dns_sales.fmt_jalali_ts(t["created_at"]),
         } for t in conn.execute(
             "SELECT * FROM sales_wallet_tx WHERE scope=? AND "
             "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
@@ -699,7 +704,7 @@ class MiniApp:
             "text": (t["text"] or "")[:300], "status": t["status"],
             "department": (t["department"] if
                            "department" in t.keys() else "") or "",
-            "created_text": master.fmt_ts(t["created_at"]),
+            "created_text": dns_sales.fmt_jalali_ts(t["created_at"]),
         } for t in conn.execute(
             "SELECT * FROM sales_tickets WHERE scope=? AND "
             "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
@@ -1880,7 +1885,7 @@ catch(e){toast(e.message,1);}};
 function offerCard(o,renew){
  return '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(o.title)+
  '</h2><span class="spacer"></span><span class="price">'+fa(o.price)+' تومان</span></div>'+
- '<p class="muted"><span class="chip">'+esc(o.category||"گیمینگ")+'</span> مدت: '+(o.months?fa(o.months)+" ماه":fa(o.days)+" روز")+
+ '<p class="muted"><span class="chip">'+esc(o.category||"گیمینگ")+'</span> مدت: '+esc(o.duration_text||((o.months?fa(o.months)+" ماه":"")+(o.months&&o.days?" + ":"")+(o.days?fa(o.days)+" روز":"")))+
  ' · حجم: '+esc(o.cap_text)+' · دستگاه: '+fa(o.max_clients)+'</p>'+
  '<button class="block" onclick="checkout(\\''+o.id+"','"+(renew||"")+'\\')">'+
  (renew?"🔁 تمدید با این پلن":"🛒 خرید")+"</button></div>";}

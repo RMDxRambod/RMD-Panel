@@ -28,6 +28,7 @@ import ReauthModal, { type Reauth } from '../components/ReauthModal'
 import { PageHeader } from '../components/ui'
 import { errText } from '../lib/panel'
 import { SALES_TREE, salesHref } from '../lib/salesTree'
+import { fmtNum, fmtUnixDateTime, statusLabel } from '../lib/locale'
 import SalesBotSection from './settings/panelSections/SalesBotSection'
 
 // Bot web panel: the host panel's Faoxima tree, every page real —
@@ -70,8 +71,8 @@ interface Panel {
   stats: Record<string, any>
 }
 
-const fmt = (n: number) => Number(n || 0).toLocaleString('en-US')
-const date = (ts: number) => (ts ? new Date(ts * 1000).toLocaleString() : '—')
+const fmt = fmtNum
+const date = fmtUnixDateTime
 // unix seconds -> <input type="datetime-local"> value in LOCAL time
 // (toISOString is UTC and shifts the displayed campaign end).
 const unixToLocalInput = (unix?: number) => {
@@ -136,9 +137,9 @@ export default function BotWebPanel() {
         void message.success(
           r.result?.replayed
             ? L(`Already applied earlier — charged ${charged}, extended ${extended}; nobody was charged twice.`,
-                `قبلاً اعمال شده بود — شارژ ${charged} نفر و تمدید ${extended} اشتراک؛ کسی دوباره شارژ نشد.`)
+                `قبلاً اعمال شده بود — شارژ ${fmt(true, charged)} نفر و تمدید ${fmt(true, extended)} اشتراک؛ کسی دوباره شارژ نشد.`)
             : L(`Bulk done — charged ${charged} users, extended ${extended} subscriptions.`,
-                `عملیات همگانی انجام شد — ${charged} کاربر شارژ و ${extended} اشتراک تمدید شد.`),
+                `عملیات همگانی انجام شد — ${fmt(true, charged)} کاربر شارژ و ${fmt(true, extended)} اشتراک تمدید شد.`),
         )
       } else if (vars.action === 'gateway_test') {
         if (r.result?.pay_url) void message.success(L('Test payment link created', 'لینک پرداخت تست ساخته شد'))
@@ -355,9 +356,9 @@ function Readiness({ ctx }: { ctx: Ctx }) {
           </div>
         ))}
         <Descriptions size="small" column={{ xs: 1, sm: 3 }}>
-          <Descriptions.Item label={L('Pending orders', 'سفارش در انتظار')}>{d.summary.pending}</Descriptions.Item>
-          <Descriptions.Item label={L('Bot users', 'کاربران ربات')}>{d.summary.users}</Descriptions.Item>
-          <Descriptions.Item label={L('Open tickets', 'تیکت باز')}>{d.summary.open_tickets}</Descriptions.Item>
+          <Descriptions.Item label={L('Pending orders', 'سفارش در انتظار')}>{fmt(ctx.fa, d.summary.pending)}</Descriptions.Item>
+          <Descriptions.Item label={L('Bot users', 'کاربران ربات')}>{fmt(ctx.fa, d.summary.users)}</Descriptions.Item>
+          <Descriptions.Item label={L('Open tickets', 'تیکت باز')}>{fmt(ctx.fa, d.summary.open_tickets)}</Descriptions.Item>
         </Descriptions>
       </Space>
     </Card>
@@ -420,11 +421,11 @@ function Stats({ ctx }: { ctx: Ctx }) {
             [L('Buyers', 'خریداران'), s.buyers],
             [L('Trials', 'تست‌ها'), s.trials],
             [L('Sales', 'فروش'), s.sales],
-            [L('Revenue (Toman)', 'درآمد (تومان)'), fmt(s.revenue)],
+            [L('Revenue (Toman)', 'درآمد (تومان)'), fmt(ctx.fa, s.revenue)],
             [L('Renewals', 'تمدیدها'), s.renewals],
             [L('Conversion %', 'نرخ تبدیل ٪'), Number(s.conversion_percent ?? 0).toFixed(1)],
-            [L('Avg purchase', 'میانگین خرید'), fmt(s.avg_purchase)],
-            [L('Month forecast', 'پیش‌بینی ماه'), fmt(s.forecast_month)],
+            [L('Avg purchase', 'میانگین خرید'), fmt(ctx.fa, s.avg_purchase)],
+            [L('Month forecast', 'پیش‌بینی ماه'), fmt(ctx.fa, s.forecast_month)],
           ].map(([label, v]) => (
             <Col key={String(label)} xs={12} md={8} xl={6}>
               <Statistic title={label} value={v as any} />
@@ -450,15 +451,15 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
         columns={[
           { title: L('Code', 'کد'), dataIndex: 'id', render: (v: string) => <code dir="ltr">{v.slice(0, 8)}</code> },
           { title: L('Buyer', 'خریدار'), render: (_: any, o: any) => o.username || o.telegram_user_id },
-          { title: L('Kind', 'نوع'), dataIndex: 'kind' },
-          { title: L('Price', 'مبلغ'), dataIndex: 'price', render: (v: number) => fmt(v) },
-          { title: L('Method', 'روش'), render: (_: any, o: any) => o.gateway_id || o.pay_method },
+          { title: L('Kind', 'نوع'), dataIndex: 'kind', render: (v: string) => statusLabel(ctx.fa, v) },
+          { title: L('Price', 'مبلغ'), dataIndex: 'price', render: (v: number) => fmt(ctx.fa, v) },
+          { title: L('Method', 'روش'), render: (_: any, o: any) => statusLabel(ctx.fa, o.gateway_id || o.pay_method) },
           {
             title: L('Status', 'وضعیت'),
             dataIndex: 'status',
-            render: (v: string) => <Tag color={v === 'approved' ? 'green' : v === 'rejected' ? 'red' : 'orange'}>{v}</Tag>,
+            render: (v: string) => <Tag color={v === 'approved' ? 'green' : v === 'rejected' ? 'red' : 'orange'}>{statusLabel(ctx.fa, v)}</Tag>,
           },
-          { title: L('Date', 'تاریخ'), dataIndex: 'created_at', render: (v: number) => date(v) },
+          { title: L('Date', 'تاریخ'), dataIndex: 'created_at', render: (v: number) => date(ctx.fa, v) },
           {
             title: '',
             render: (_: any, o: any) =>
@@ -546,10 +547,10 @@ function Users({ ctx }: { ctx: Ctx }) {
           columns={[
             { title: 'ID', dataIndex: 'id', render: (v: number) => <code dir="ltr">{v}</code> },
             { title: L('Username', 'نام کاربری'), dataIndex: 'username', render: (v: string) => (v ? `@${v}` : '—') },
-            { title: L('Wallet', 'کیف پول'), dataIndex: 'wallet_balance', render: (v: number) => fmt(v) },
+            { title: L('Wallet', 'کیف پول'), dataIndex: 'wallet_balance', render: (v: number) => fmt(ctx.fa, v) },
             { title: L('Subs', 'اشتراک'), dataIndex: 'subs' },
             { title: L('Orders', 'سفارش'), dataIndex: 'orders' },
-            { title: L('Spent', 'مجموع خرج'), dataIndex: 'spent', render: (v: number) => fmt(v) },
+            { title: L('Spent', 'مجموع خرج'), dataIndex: 'spent', render: (v: number) => fmt(ctx.fa, v) },
             { title: L('Invitees', 'زیرمجموعه'), dataIndex: 'invited' },
             {
               title: L('Status', 'وضعیت'),
@@ -597,7 +598,7 @@ function Users({ ctx }: { ctx: Ctx }) {
         />
         {foundOrders.length > 0 && (
           <Typography.Text type="secondary">
-            {L('Orders of this user', 'سفارش‌های این کاربر')}: {foundOrders.map((o: any) => `${o.id.slice(0, 8)} (${o.status})`).join('، ')}
+            {L('Orders of this user', 'سفارش‌های این کاربر')}: {foundOrders.map((o: any) => `${o.id.slice(0, 8)} (${statusLabel(ctx.fa, o.status)})`).join('، ')}
           </Typography.Text>
         )}
       </Card>
@@ -624,7 +625,7 @@ function Users({ ctx }: { ctx: Ctx }) {
           <Popconfirm
             title={L(
               `Apply to all bot users? Charge ${bulk.amount} Toman and extend ${bulk.days} days per user.`,
-              `روی همهٔ کاربران ربات اعمال شود؟ شارژ ${bulk.amount} تومان و تمدید ${bulk.days} روز برای هر کاربر.`,
+              `روی همهٔ کاربران ربات اعمال شود؟ شارژ ${fmt(ctx.fa, bulk.amount)} تومان و تمدید ${fmt(ctx.fa, bulk.days)} روز برای هر کاربر.`,
             )}
             okText={L('Apply', 'اعمال')}
             cancelText={L('Cancel', 'انصراف')}
@@ -685,7 +686,7 @@ function Tickets({ ctx }: { ctx: Ctx }) {
         ) : (
           <Space orientation="vertical" size={14} style={{ width: '100%' }}>
             {rows.map((t: any) => (
-              <Card key={t.id} size="small" title={`#${t.id} · ${t.username ? '@' + t.username : t.telegram_user_id}${t.department ? ' · ' + t.department : ''}`} extra={<Tag>{t.status}</Tag>}>
+              <Card key={t.id} size="small" title={`#${t.id} · ${t.username ? '@' + t.username : t.telegram_user_id}${t.department ? ' · ' + t.department : ''}`} extra={<Tag>{statusLabel(ctx.fa, t.status)}</Tag>}>
                 <Space orientation="vertical" size={6} style={{ width: '100%' }}>
                   {(t.messages ?? []).map((m: any, i: number) => (
                     <div key={i}>
@@ -795,7 +796,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
               <div key={s.id} style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span style={{ flex: 1, overflowWrap: 'anywhere' }}>{s.text}</span>
                 <Tag>{s.audience}</Tag>
-                <span>{s.sent_at ? `${L('Sent', 'ارسال شد')} · ${s.sent_count}` : date(s.send_at)}</span>
+                <span>{s.sent_at ? `${L('Sent', 'ارسال شد')} · ${s.sent_count}` : date(ctx.fa, s.send_at)}</span>
                 {!s.sent_at && (
                   <Button size="small" danger loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('broadcast_cancel', { id: s.id })}>
                     {L('Cancel', 'لغو')}
@@ -960,7 +961,7 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
             {num('user_hourly', L('Per active user / hour (Toman)', 'هر کاربر فعال در ساعت (تومان)'))}
             {num('min_charge', L('Min panel wallet charge (Toman)', 'حداقل شارژ کیف پول پنل (تومان)'))}
             <Field label={L('Monthly cost per active user', 'هزینهٔ ماهانهٔ هر کاربر فعال')}>
-              <b>{fmt(Number(p.user_hourly ?? 0) * 24 * 30)} {L('Toman', 'تومان')}</b>
+              <b>{fmt(ctx.fa, Number(p.user_hourly ?? 0) * 24 * 30)} {L('Toman', 'تومان')}</b>
             </Field>
             <Field label={L('Default node mode for new panels', 'حالت نود پیش‌فرض پنل‌های تازه')}>
               <Select
@@ -1156,7 +1157,7 @@ function Wallet({ ctx }: { ctx: Ctx }) {
       <Card>
         <Row gutter={[16, 16]}>
           <Col xs={12} md={8}>
-            <Statistic title={L('Total balances (Toman)', 'مجموع موجودی‌ها (تومان)')} value={fmt(d.summary.wallet_total)} />
+            <Statistic title={L('Total balances (Toman)', 'مجموع موجودی‌ها (تومان)')} value={fmt(ctx.fa, d.summary.wallet_total)} />
           </Col>
           <Col xs={12} md={8}>
             <Statistic title={L('Users with balance', 'کاربران دارای موجودی')} value={d.users.filter((u: any) => u.wallet_balance > 0).length} />
@@ -1184,8 +1185,8 @@ function Wallet({ ctx }: { ctx: Ctx }) {
           </Field>
           <Popconfirm
             title={L(
-              `${delta > 0 ? 'Credit' : 'Debit'} ${Math.abs(delta).toLocaleString()} Toman ${delta > 0 ? 'to' : 'from'} user ${userId ?? ''}?`,
-              `${delta > 0 ? 'شارژ' : 'کسر'} ${Math.abs(delta).toLocaleString()} تومان ${delta > 0 ? 'به' : 'از'} کیف پول کاربر ${userId ?? ''}؟`,
+              `${delta > 0 ? 'Credit' : 'Debit'} ${fmt(false, Math.abs(delta))} Toman ${delta > 0 ? 'to' : 'from'} user ${userId ?? ''}?`,
+              `${delta > 0 ? 'شارژ' : 'کسر'} ${fmt(true, Math.abs(delta))} تومان ${delta > 0 ? 'به' : 'از'} کیف پول کاربر ${userId ?? ''}؟`,
             )}
             okText={L('Yes, do it', 'بله، انجام بده')}
             cancelText={L('Cancel', 'انصراف')}
@@ -1210,10 +1211,10 @@ function Wallet({ ctx }: { ctx: Ctx }) {
           scroll={{ x: 'max-content' }}
           columns={[
             { title: L('User', 'کاربر'), dataIndex: 'telegram_user_id' },
-            { title: L('Kind', 'نوع'), dataIndex: 'kind' },
-            { title: L('Delta', 'مبلغ'), dataIndex: 'delta', render: (v: number) => fmt(v) },
-            { title: L('Balance after', 'موجودی بعد'), dataIndex: 'balance_after', render: (v: number) => fmt(v) },
-            { title: L('Date', 'تاریخ'), dataIndex: 'created_at', render: (v: number) => date(v) },
+            { title: L('Kind', 'نوع'), dataIndex: 'kind', render: (v: string) => statusLabel(ctx.fa, v) },
+            { title: L('Delta', 'مبلغ'), dataIndex: 'delta', render: (v: number) => fmt(ctx.fa, v) },
+            { title: L('Balance after', 'موجودی بعد'), dataIndex: 'balance_after', render: (v: number) => fmt(ctx.fa, v) },
+            { title: L('Date', 'تاریخ'), dataIndex: 'created_at', render: (v: number) => date(ctx.fa, v) },
           ]}
         />
       </Card>
@@ -1244,6 +1245,11 @@ function Discount({ ctx }: { ctx: Ctx }) {
                   value={unixToLocalInput(ctx.shop.campaign_ends_at)}
                   onChange={(e) => ctx.set({ campaign_ends_at: e.target.value ? Math.floor(new Date(e.target.value).getTime() / 1000) : 0 })}
                 />
+                {ctx.fa && ctx.shop.campaign_ends_at ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    معادل شمسی: {date(true, Number(ctx.shop.campaign_ends_at))} (تهران)
+                  </Typography.Text>
+                ) : null}
               </Field>
               <Num ctx={ctx} k="first_buy_percent" label={L('First-buy discount %', 'تخفیف خرید اول ٪')} min={0} max={100} />
               <Num ctx={ctx} k="referral_percent" label={L('Referral commission %', 'درصد کمیسیون زیرمجموعه')} min={0} max={100} />
@@ -1287,8 +1293,8 @@ function Discount({ ctx }: { ctx: Ctx }) {
           scroll={{ x: 'max-content' }}
           columns={[
             { title: L('Code', 'کد'), dataIndex: 'code', render: (v: string) => <code dir="ltr">{v}</code> },
-            { title: L('Kind', 'نوع'), dataIndex: 'kind' },
-            { title: L('Value', 'مقدار'), dataIndex: 'value', render: (v: number) => fmt(v) },
+            { title: L('Kind', 'نوع'), dataIndex: 'kind', render: (v: string) => statusLabel(ctx.fa, v) },
+            { title: L('Value', 'مقدار'), dataIndex: 'value', render: (v: number) => fmt(ctx.fa, v) },
             { title: L('Used', 'استفاده'), render: (_: any, c: any) => `${c.used_count ?? 0}${c.max_uses ? ' / ' + c.max_uses : ''}` },
             { title: L('Enabled', 'فعال'), dataIndex: 'enabled', render: (v: boolean) => (v ? '✅' : '❌') },
             {
@@ -1655,9 +1661,9 @@ function Tools({ ctx }: { ctx: Ctx }) {
             <div key={o.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
               <code dir="ltr">{o.id.slice(0, 8)}</code>
               <span>
-                {o.kind} · {fmt(o.price)} · {o.status}
+                {statusLabel(ctx.fa, o.kind)} · {fmt(ctx.fa, o.price)} · {statusLabel(ctx.fa, o.status)}
               </span>
-              <span>{date(o.created_at)}</span>
+              <span>{date(ctx.fa, o.created_at)}</span>
             </div>
           ))}
           {d.bot?.last_error && <Alert type="error" showIcon title={friendlyApiError(d.bot.last_error)} />}

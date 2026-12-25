@@ -167,6 +167,14 @@ func (s *StatsService) PushQueryLog(item database.QueryLogItem) {
 	// dashboards meant N JSON encodes of the same query on the resolver's
 	// single core. The channel now carries the finished frame and the writer
 	// side prints it verbatim.
+	// No dashboard listening: skip the JSON marshal entirely
+	// (it ran on every query, subscriber or not).
+	s.sseMu.RLock()
+	if len(s.sseClients) == 0 {
+		s.sseMu.RUnlock()
+		return
+	}
+	s.sseMu.RUnlock()
 	frame := ""
 	if data, err := json.Marshal(item); err == nil {
 		frame = "event: query\ndata: " + string(data) + "\n\n"

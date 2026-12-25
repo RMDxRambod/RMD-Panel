@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"strings"
@@ -252,7 +253,7 @@ func (ws *WebServer) sendBackupDocument(ctx context.Context) error {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	_ = mw.WriteField("chat_id", recipient)
-	_ = mw.WriteField("caption", "RMD PANEL encrypted backup "+time.Now().Format("2006-01-02 15:04"))
+	_ = mw.WriteField("caption", "بکاپ رمزگذاری‌شدهٔ RMD PANEL — "+formatDateTimeTehran(time.Now(), true)+" (تهران)")
 	part, err := mw.CreateFormFile("document",
 		"rmd-panel-backup-"+time.Now().Format("20060102-1504")+".enc")
 	if err != nil {
@@ -346,14 +347,25 @@ func (ws *WebServer) runBackupScheduler(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			b := ws.loadBackupBot()
-			if !b.Enabled || b.NextRunAt == 0 || now.Unix() < b.NextRunAt {
-				continue
-			}
-			sendCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			err := ws.sendBackupDocument(sendCtx)
-			cancel()
-			ws.recordBackupResult(err)
+			func(now time.Time) {
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("[Backup] scheduler panic recovered: %v", rec)
+					}
+				}()
+				ws.backupSchedulerTick(ctx, now)
+			}(now)
 		}
 	}
+}
+
+func (ws *WebServer) backupSchedulerTick(ctx context.Context, now time.Time) {
+	b := ws.loadBackupBot()
+	if !b.Enabled || b.NextRunAt == 0 || now.Unix() < b.NextRunAt {
+		return
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	err := ws.sendBackupDocument(sendCtx)
+	cancel()
+	ws.recordBackupResult(err)
 }

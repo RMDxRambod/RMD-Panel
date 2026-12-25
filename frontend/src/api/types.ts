@@ -202,6 +202,7 @@ export interface SalesBotStatus {
   allowed_plans: string[]
   config: Record<string, unknown>
   api_guide_fa?: string
+  api_guide_en?: string
   bot_username?: string
   username?: string
   webhook_connected?: boolean

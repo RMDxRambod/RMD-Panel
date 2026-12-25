@@ -31,14 +31,14 @@ func TestRound4BackupAbsentSettingAndRefs(t *testing.T) {
 		Resellers:       []database.Reseller{{ID: "r1", Username: "u1"}},
 		ResellerWallets: []database.ResellerWallet{{ResellerID: "ghost", BillingMode: database.BillingPayg}},
 	}
-	if err := validateMasterRefs(bad); err == nil {
+	if err := validateMasterRefs(bad, masterPresence{resellers: true, wallets: true}, masterFallback{}); err == nil {
 		t.Fatal("wallet referencing unknown reseller accepted")
 	}
 	bad2 := &backupPayload{
 		Gateways:     []database.Gateway{{ID: "g1"}},
 		LogicalNodes: []database.LogicalNode{{ID: "n1", GatewayID: "ghost"}},
 	}
-	if err := validateMasterRefs(bad2); err == nil {
+	if err := validateMasterRefs(bad2, masterPresence{gateways: true, nodes: true}, masterFallback{}); err == nil {
 		t.Fatal("node referencing unknown gateway accepted")
 	}
 }

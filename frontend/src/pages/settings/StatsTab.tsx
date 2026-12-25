@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { request } from '../../api/client'
 import type { Stats } from '../../api/types'
 import { formatBytes } from '../clients/helpers'
+import { fmtNum } from '../../lib/locale'
 
 // Technical DNS/system stats (QPS, cache, latency, upstreams, load). They
 // used to sit folded on the dashboard; the dashboard is now only the main
@@ -44,7 +45,7 @@ function TechnicalStats({ s }: { s: Stats }) {
           <Card size="small">
             <Statistic title={t('overview.queryRate')} value={s.qps} precision={1} suffix="QPS" />
             <Typography.Text type="secondary">
-              {t('overview.totalQueries')}: {s.total_queries.toLocaleString()}
+              {t('overview.totalQueries')}: {fmtNum(fa, s.total_queries)}
             </Typography.Text>
           </Card>
         </Col>
@@ -52,7 +53,7 @@ function TechnicalStats({ s }: { s: Stats }) {
           <Card size="small">
             <Statistic title={`${t('overview.cache')} ${t('overview.hitRatio')}`} value={s.cache_hit_ratio * (s.cache_hit_ratio <= 1 ? 100 : 1)} precision={1} suffix="%" />
             <Typography.Text type="secondary">
-              {s.cache_entries.toLocaleString()} {t('overview.items')}
+              {fmtNum(fa, s.cache_entries)} {t('overview.items')}
             </Typography.Text>
           </Card>
         </Col>
@@ -137,7 +138,7 @@ function TechnicalStats({ s }: { s: Stats }) {
               ))}
             </Row>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {fa ? 'حل‌شده از بالادستی' : 'Resolved upstream'}: {(s.latency_uncached?.count ?? 0).toLocaleString()}
+              {fa ? 'حل‌شده از بالادستی' : 'Resolved upstream'}: {fmtNum(fa, s.latency_uncached?.count ?? 0)}
             </Typography.Text>
           </Card>
         </Col>

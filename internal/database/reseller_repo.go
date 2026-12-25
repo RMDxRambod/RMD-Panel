@@ -28,17 +28,12 @@ var (
 
 // Sealed-record helpers: same envelope as settings, so a copied
 // data.db exposes neither bot tokens nor node credentials.
+//
+// Like SetSetting, an unreadable existing record is never silently
+// overwritten and unknown fields of the existing object survive.
 func (db *DB) putSealed(bucket []byte, key string, val any) error {
-	data, err := db.encodeSetting(val)
-	if err != nil {
-		return err
-	}
 	return db.bolt.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists(bucket)
-		if err != nil {
-			return err
-		}
-		return b.Put([]byte(key), data)
+		return db.putSealedTx(tx, bucket, key, val)
 	})
 }
 
@@ -85,17 +80,31 @@ func (db *DB) SaveReseller(r Reseller) error {
 	if r.ID == "" || r.Username == "" {
 		return fmt.Errorf("reseller id and username are required")
 	}
-	// Username uniqueness across the bucket.
-	existing, err := db.ListResellers()
-	if err != nil {
-		return err
-	}
-	for _, other := range existing {
-		if other.ID != r.ID && other.Username == r.Username {
-			return ErrDuplicateUsername
+	// Username uniqueness is checked inside the SAME write
+	// transaction as the put: the old list-then-put pair let two
+	// concurrent creates with one username both pass.
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(bucketResellers)
+		if err != nil {
+			return err
 		}
-	}
-	return db.putSealed(bucketResellers, r.ID, r)
+		if err := b.ForEach(func(k, v []byte) error {
+			if string(k) == r.ID {
+				return nil
+			}
+			var other Reseller
+			if err := db.decodeSetting(v, &other); err != nil {
+				return fmt.Errorf("existing reseller %q unreadable: %w", k, err)
+			}
+			if other.Username == r.Username {
+				return ErrDuplicateUsername
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return db.putSealedTx(tx, bucketResellers, r.ID, r)
+	})
 }
 
 func (db *DB) GetReseller(id string) (*Reseller, error) {
@@ -197,11 +206,27 @@ func (db *DB) DeleteResellerWallet(resellerID string) error {
 
 // putSealedTx writes one sealed record inside an existing bolt tx.
 func (db *DB) putSealedTx(tx *bolt.Tx, bucket []byte, key string, val any) error {
-	data, err := db.encodeSetting(val)
+	b, err := tx.CreateBucketIfNotExists(bucket)
 	if err != nil {
 		return err
 	}
-	b, err := tx.CreateBucketIfNotExists(bucket)
+	var merged json.RawMessage
+	if existing := b.Get([]byte(key)); existing != nil {
+		var raw json.RawMessage
+		if err := db.decodeSetting(existing, &raw); err != nil {
+			return fmt.Errorf("refusing to overwrite unreadable %s record %q: %w", bucket, key, err)
+		}
+		merged, err = mergeUnknownFields(raw, val)
+		if err != nil {
+			return err
+		}
+	} else {
+		merged, err = json.Marshal(val)
+		if err != nil {
+			return err
+		}
+	}
+	data, err := db.encodeSetting(merged)
 	if err != nil {
 		return err
 	}
@@ -257,6 +282,19 @@ func (db *DB) DeleteResellerWalletTx(id string) error {
 	return db.deleteSealed(bucketResellerWalletTx, id)
 }
 
+// GetResellerWalletTx reads one ledger row by id.
+func (db *DB) GetResellerWalletTx(id string) (*ResellerWalletTx, error) {
+	var tx ResellerWalletTx
+	found, err := db.getSealed(bucketResellerWalletTx, id, &tx)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrWalletNotFound
+	}
+	return &tx, nil
+}
+
 // WalletTxByOrder finds the idempotency record for (order, kind).
 func (db *DB) WalletTxByOrder(orderID, kind string) (*ResellerWalletTx, bool, error) {
 	if orderID == "" {
@@ -310,6 +348,11 @@ func (db *DB) ListResellerUserBilling(resellerID string) ([]ResellerUserBilling,
 	return list, err
 }
 
+// ListAllResellerUserBilling returns every billing segment.
+func (db *DB) ListAllResellerUserBilling() ([]ResellerUserBilling, error) {
+	return db.ListResellerUserBilling("")
+}
+
 func (db *DB) DeleteResellerUserBilling(userID string) error {
 	return db.deleteSealed(bucketResellerUserBill, userID)
 }
@@ -361,16 +404,30 @@ func (db *DB) SaveLogicalNode(n LogicalNode) error {
 	if n.ID == "" || n.GatewayID == "" || n.TenantID == "" {
 		return fmt.Errorf("logical node id, gateway id and tenant id are required")
 	}
-	existing, err := db.ListLogicalNodes("")
-	if err != nil {
-		return err
-	}
-	for _, other := range existing {
-		if other.ID != n.ID && other.TenantID == n.TenantID {
-			return ErrDuplicateTenant
+	// Tenant uniqueness inside the write transaction (see
+	// SaveReseller): list-then-put raced.
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(bucketNodes)
+		if err != nil {
+			return err
 		}
-	}
-	return db.putSealed(bucketNodes, n.ID, n)
+		if err := b.ForEach(func(k, v []byte) error {
+			if string(k) == n.ID {
+				return nil
+			}
+			var other LogicalNode
+			if err := db.decodeSetting(v, &other); err != nil {
+				return fmt.Errorf("existing logical node %q unreadable: %w", k, err)
+			}
+			if other.TenantID == n.TenantID {
+				return ErrDuplicateTenant
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return db.putSealedTx(tx, bucketNodes, n.ID, n)
+	})
 }
 
 func (db *DB) GetLogicalNode(id string) (*LogicalNode, error) {

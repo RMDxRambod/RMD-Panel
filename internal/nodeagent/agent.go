@@ -267,6 +267,13 @@ func (a *Agent) prepareConnection(conn *panelConnection) error {
 	if err != nil {
 		return err
 	}
+	if cred != nil && cred.InstanceID != "" && cred.InstanceID != id {
+		return fmt.Errorf("node credential belongs to instance %q, not this instance %q; refusing to use it", cred.InstanceID, id)
+	}
+	if cred != nil && cred.KeyFingerprint != "" && identity != nil &&
+		cred.KeyFingerprint != identity.fingerprint {
+		return fmt.Errorf("node credential was approved for a different node key (fingerprint mismatch); re-join with a fresh code")
+	}
 	a.mu.Lock()
 	conn.instanceID = id
 	conn.identity = identity
@@ -597,11 +604,29 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	// bump on some panels; same version + different content must
 	// still apply, or expiry/toggles never reach the node.
 	contentHash := ""
+	// Usage figures are excluded from the content hash: they move
+	// on every heartbeat (the panel echoes back what the node just
+	// reported), and hashing them forced a full config apply —
+	// client re-sync, cache flush, fsyncs — every 30 seconds for
+	// a change that is not a config change at all. The node's
+	// local cumulative counter is authoritative for usage anyway.
+	hashTenants := make([]RemoteTenant, len(norm.tenants))
+	for i, tenant := range norm.tenants {
+		hashTenants[i] = tenant
+		if len(tenant.Clients) > 0 {
+			clients := make([]RemoteClient, len(tenant.Clients))
+			copy(clients, tenant.Clients)
+			for j := range clients {
+				clients[j].TrafficUsedBytes = nil
+			}
+			hashTenants[i].Clients = clients
+		}
+	}
 	if raw, err := json.Marshal(struct {
 		Enabled   bool
 		ExpiresAt int64
 		Tenants   []RemoteTenant
-	}{norm.enabled, norm.expiresAt, norm.tenants}); err == nil {
+	}{norm.enabled, norm.expiresAt, hashTenants}); err == nil {
 		sum := sha256.Sum256(raw)
 		contentHash = hex.EncodeToString(sum[:])
 	}
@@ -695,12 +720,26 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	}
 	// Tenants absent from this panel's snapshot leave the routing
 	// table at once (isolation: a removed logical node serves
-	// nobody). Their runtimes stay open until shutdown so in-flight
-	// relays can finish metering and a re-added tenant reuses its
-	// database without a lock fight. Other panels' tenants are not
-	// part of this snapshot and stay exactly as they were.
+	// nobody) and their runtimes are closed and dropped: keeping
+	// every retired tenant's watcher/flusher goroutines, DB handle
+	// and cache open until shutdown leaked one runtime per deleted
+	// logical node. On-disk data stays, so a re-added tenant
+	// reopens over its previous database/ledger. Other panels'
+	// tenants are not part of this snapshot and stay as they were.
 	sort.Strings(keys)
 	conn.tenantKeys = keys
+	{
+		live := map[string]bool{}
+		for _, key := range keys {
+			live[key] = true
+		}
+		for key, tenant := range a.tenants {
+			if tenant.conn == conn && !live[key] {
+				tenant.close()
+				delete(a.tenants, key)
+			}
+		}
+	}
 	conn.defaultTenantKey = ""
 	if norm.defaultTenantID != "" {
 		conn.defaultTenantKey = conn.tenantKey(norm.defaultTenantID)
@@ -1664,14 +1703,14 @@ func (a *Agent) Run(ctx context.Context, joinCode string) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				a.mu.Lock()
-				wasServing := a.serving
-				a.reconcileLocked()
-				changed := wasServing != a.serving
-				a.mu.Unlock()
-				if changed {
-					a.writeStatus()
-				}
+				func() {
+					defer func() {
+						if rec := recover(); rec != nil {
+							log.Printf("[Node] reconcile panic recovered: %v", rec)
+						}
+					}()
+					a.reconcileTick()
+				}()
 			}
 		}
 	}()
@@ -1687,6 +1726,17 @@ func (a *Agent) Run(ctx context.Context, joinCode string) error {
 	<-ctx.Done()
 	wg.Wait()
 	return nil
+}
+
+func (a *Agent) reconcileTick() {
+	a.mu.Lock()
+	wasServing := a.serving
+	a.reconcileLocked()
+	changed := wasServing != a.serving
+	a.mu.Unlock()
+	if changed {
+		a.writeStatus()
+	}
 }
 
 // connectionLoop is one panel connection's outbound lifecycle:

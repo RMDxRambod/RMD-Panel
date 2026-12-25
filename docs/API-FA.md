@@ -3,10 +3,17 @@
 با این API می‌توانید ربات تلگرام جدا، سایت فروش، یا هر سیستم خودتان را به پنل RMD وصل کنید.
 همین API در **هر دو پنل** هست: پنل هاست و پنل سرور. مستندات تعاملی و OpenAPI هم داخل خود پنل است:
 
-- `GET /api/v1/docs` — مستندات داخل پنل (فارسی/انگلیسی)
-- `GET /api/v1/openapi.json` — مشخصات OpenAPI برای Swagger/Postman/تولید کلاینت
+- `GET /api/v2/docs?lang=fa` — مستندات داخل پنل (فارسی؛ `?lang=en` انگلیسی)؛
+  `GET /api/v1/docs` نمایشگر Swagger روی همان مشخصات است
+- `GET /api/v1/openapi.json` و `GET /api/v2/openapi.json` — مشخصات OpenAPI برای Swagger/Postman/تولید کلاینت
 
 نسخهٔ دوم هم با همان مسیرها روی `/api/v2/*` در دسترس است.
+
+> **آدرس پایه و مسیر ادمین:** در **پنل سرور** همهٔ مسیرهای API زیر مسیر مخفی
+> ادمین‌اند: `https://panel.example.com/ADMIN_PATH/api/v2/...` (به‌جای
+> `ADMIN_PATH` همان تکه‌ای را بگذارید که در آدرس پنل‌تان هست). در **پنل هاست**
+> همان قرارداد روی ریشهٔ دامنه است: `https://panel.example.com/api/v2/...`.
+> مثال‌های زیر فرم هاست‌اند؛ روی پنل سرور قبل از `/api` مقدار `/ADMIN_PATH` را اضافه کنید.
 
 ## شروع سریع
 
@@ -28,7 +35,7 @@ curl -H "Authorization: Bearer $RMD_API_KEY" https://panel.example.com/api/v1/st
 پاسخ موفق:
 
 ```json
-{"ok": true, "data": {"status": "ok", "panel": "RMD PANEL", "version": "1.0.37"}}
+{"ok": true, "data": {"status": "healthy", "healthy": true, "version": {"version": "1.0.37"}, "clients": 128, "public_ip": "203.0.113.5", "api_bind": "0.0.0.0", "telemetry": {}}}
 ```
 
 پاسخ خطا همیشه همین قالب است:
@@ -80,8 +87,10 @@ curl -H "Authorization: Bearer $RMD_API_KEY" \
 | `wallet:write` | شارژ و تنظیم کیف پول (پنل نماینده / خریدار) |
 | `orders:write` | عملیات سفارش |
 | `tickets:write` | پاسخ و بستن تیکت |
-| `nodes:write` | عملیات نود (مثل خالی‌کردن کش) |
-| `webhooks:write` | مدیریت وبهوک‌ها |
+| `nodes:write` | عملیات نود |
+| `cache:write` | خالی‌کردن کش (`POST /cache/flush`) |
+| `policies:write` | تغییر قوانین/دسته‌های گیمینگ (`POST /policies`) |
+| `webhooks:write` | مدیریت وبهوک‌ها (خواندن وبهوک هم همین scope را می‌خواهد) |
 | `admin` | همه‌چیز، ازجمله مدیریت کلیدهای API |
 
 کلید قدیمی مستر پنل همچنان با دسترسی `admin` کار می‌کند.
@@ -91,24 +100,32 @@ curl -H "Authorization: Bearer $RMD_API_KEY" \
 هر کلید سقف درخواست در دقیقه دارد. هدرهای پاسخ:
 
 ```
-X-RateLimit-Limit: 120
-X-RateLimit-Remaining: 119
+X-RateLimit-Limit: 300
+X-RateLimit-Remaining: 299
 X-RateLimit-Reset: 1735000000
 ```
 
-عبور از سقف یعنی `429` با کد `rate_limited`؛ بعد از زمان Reset دوباره تلاش کنید (backoff).
+پیش‌فرض کلید scoped ‏۳۰۰ درخواست/دقیقه (قابل تنظیم تا ۱۰۰۰۰)، کلید مستر/نشست
+۱۲۰۰/دقیقه و ترمز احراز ناموفق ۶۰/دقیقه برای هر IP است. عبور از سقف یعنی `429`
+با کد `rate_limited` و هدر `Retry-After`؛ بعد از زمان Reset دوباره تلاش کنید (backoff).
 
 ## Idempotency برای عملیات پولی
 
 برای شارژ کیف پول و هر عملیات پولی هدر `Idempotency-Key` با یک شناسهٔ یکتا برای هر عملیات بفرستید.
-اگر شبکه قطع شد و دوباره فرستادید، پنل همان نتیجهٔ اول را برمی‌گرداند و پول دوبار جابه‌جا نمی‌شود:
+اگر شبکه قطع شد و دوباره فرستادید، پنل همان نتیجهٔ اول را برمی‌گرداند
+(`Idempotency-Replayed: true`) و پول دوبار جابه‌جا نمی‌شود. همان کلید با
+**بدنهٔ متفاوت** یعنی `409 idempotency_conflict` و کلیدی که تلاش اولش وسط کار
+قطع شده `409 idempotency_pending` است (اول تطبیق بدهید، کورکورانه تکرار نکنید).
+رکوردها **۳۰ روز** نگه داشته می‌شوند. شارژ کیف پول نماینده در پنل هاست
+`POST /resellers/{id}/wallet/charge {"amount":N}` و در پنل سرور
+`POST /resellers/{id}/wallet {"action":"credit","amount":N}` است:
 
 ```bash
-curl -X POST https://panel.example.com/api/v1/resellers/RESELLER_ID/wallet/charge \
+curl -X POST https://panel.example.com/ADMIN_PATH/api/v2/resellers/RESELLER_ID/wallet \
   -H "Authorization: Bearer $RMD_API_KEY" \
   -H "Idempotency-Key: charge-2026-0001" \
   -H "Content-Type: application/json" \
-  -d '{"amount": 100000}'
+  -d '{"action":"credit","amount":100000}'
 ```
 
 ## منابع و مسیرها
@@ -118,7 +135,7 @@ curl -X POST https://panel.example.com/api/v1/resellers/RESELLER_ID/wallet/charg
 - `GET /api/v1/version`
 - `GET /api/v1/stats` — آمار مصرف و سلامت
 - `GET /api/v1/policies` / `POST /api/v1/policies` — دسته‌های گیمینگ و قوانین
-- `POST /api/v1/cache/flush` — خالی‌کردن کش نودها (`nodes:write`)
+- `POST /api/v1/cache/flush` — خالی‌کردن کش پنل و نودها (`cache:write`)
 
 ### کاربران (اشتراک DNS)
 - `GET /api/v1/clients` — فهرست

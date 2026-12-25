@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"math/big"
 	"net/http"
@@ -174,6 +175,12 @@ func (ws *WebServer) ensureResellerWallet(resellerID, mode string, now, trialEnd
 	if err == nil {
 		return w, nil
 	}
+	if !errors.Is(err, database.ErrWalletNotFound) {
+		// A corrupt/unreadable wallet is not an absent one:
+		// recreating it here would zero the balance and flip the
+		// panel to legacy (free) service.
+		return nil, err
+	}
 	if mode == "" {
 		mode = database.BillingLegacy
 	}
@@ -203,6 +210,21 @@ func walletLedgerRow(resellerID string, amountMicro, balanceAfter int64, kind, o
 		BalanceAfterMicro: balanceAfter, Kind: kind, OrderID: orderID,
 		PeriodStart: periodStart, PeriodEnd: periodEnd, Detail: detail, CreatedAt: now,
 	}
+}
+
+// walletTxSeen is the idempotency lookup: deterministic row id
+// first (O(1)), full scan only as a legacy fallback for rows
+// written before deterministic ids.
+func (ws *WebServer) walletTxSeen(resellerID, orderID, kind string) (bool, error) {
+	sum := sha256.Sum256([]byte(resellerID + "|" + kind + "|" + orderID))
+	id := "ord-" + hex.EncodeToString(sum[:16])
+	if _, err := ws.db.GetResellerWalletTx(id); err == nil {
+		return true, nil
+	} else if !errors.Is(err, database.ErrWalletNotFound) {
+		return false, err
+	}
+	_, seen, err := ws.db.WalletTxByOrder(orderID, kind)
+	return seen, err
 }
 
 func (ws *WebServer) walletTx(resellerID string, amountMicro, balanceAfter int64, kind, orderID string, periodStart, periodEnd, now int64, detail string) error {
@@ -276,6 +298,10 @@ func (ws *WebServer) billResellerWallet(resellerID string, now int64) (*database
 }
 
 func (ws *WebServer) billResellerWalletLocked(resellerID string, now int64) (*database.ResellerWallet, error) {
+	return ws.billResellerWalletPre(resellerID, now, nil)
+}
+
+func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *paygPreload) (*database.ResellerWallet, error) {
 	wallet, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0)
 	if err != nil {
 		return nil, err
@@ -341,39 +367,47 @@ func (ws *WebServer) billResellerWalletLocked(resellerID string, now int64) (*da
 		return ws.db.GetResellerWallet(resellerID)
 	}
 	prices := ws.loadPaygSettings()
-	segments, err := ws.activeUserSegments(resellerID, start, now)
+	segments, err := ws.activeUserSegmentsPre(resellerID, start, now, pre)
 	if err != nil {
 		return nil, err
 	}
-	points := map[int64]bool{start: true, now: true}
+	// Sweep line over segment boundaries: O(S log S). The old
+	// points-x-segments double loop was O(S^2) per wallet per tick.
+	type boundary struct {
+		at    int64
+		delta int64
+	}
+	bounds := make([]boundary, 0, 2*len(segments)+2)
+	bounds = append(bounds, boundary{start, 0}, boundary{now, 0})
 	for _, seg := range segments {
-		for _, p := range []int64{seg[0], seg[1]} {
-			if p > start && p < now {
-				points[p] = true
-			}
+		segStart, segEnd := seg[0], seg[1]
+		if segStart < start {
+			segStart = start
 		}
+		if segEnd == 0 || segEnd > now {
+			segEnd = now
+		}
+		if segEnd <= segStart {
+			continue
+		}
+		bounds = append(bounds, boundary{segStart, 1}, boundary{segEnd, -1})
 	}
-	sorted := make([]int64, 0, len(points))
-	for p := range points {
-		sorted = append(sorted, p)
-	}
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	sort.Slice(bounds, func(i, j int) bool {
+		if bounds[i].at != bounds[j].at {
+			return bounds[i].at < bounds[j].at
+		}
+		return bounds[i].delta < bounds[j].delta
+	})
 	totalMicro := new(big.Int)
 	var userSeconds int64
-	for i := 0; i+1 < len(sorted); i++ {
-		a, b := sorted[i], sorted[i+1]
+	var users int64
+	for i := 0; i+1 < len(bounds); i++ {
+		users += bounds[i].delta
+		a, b := bounds[i].at, bounds[i+1].at
 		if b <= a {
 			continue
 		}
-		users := int64(0)
-		for _, seg := range segments {
-			if seg[0] <= a && (seg[1] == 0 || seg[1] > a) {
-				users++
-			}
-		}
 		userSeconds += users * (b - a)
-		// Exact integer micro-Toman, rounded half-up per segment,
-		// computed in big.Int so price*users*seconds cannot wrap.
 		hourly := new(big.Int).Add(big.NewInt(prices.FixedHourly),
 			new(big.Int).Mul(big.NewInt(users), big.NewInt(prices.UserHourly)))
 		seg := new(big.Int).Mul(hourly, big.NewInt(paygMicro))
@@ -394,12 +428,32 @@ func (ws *WebServer) billResellerWalletLocked(resellerID string, now int64) (*da
 	wallet.LastBilledAt = now
 	wallet.UpdatedAt = now
 	if charge > 0 {
-		// Balance + usage ledger in one transaction, with a
-		// deterministic per-period order id: a crash/retry of the
-		// same period can neither double-charge nor lose the row.
-		orderID := fmt.Sprintf("usage:%s:%d:%d", resellerID, start, now)
-		if err := ws.saveWalletWithTx(nil, wallet, -charge, "usage", orderID, start, now, now,
-			fmt.Sprintf("fixed+users user_seconds=%d", userSeconds)); err != nil {
+		// Balance + usage ledger in one transaction. Usage rows
+		// aggregate per UTC day (deterministic order id): billing
+		// every minute used to append 1,440 ledger rows a day per
+		// panel, unbounded. The day's row accumulates amount and
+		// user-seconds; a crash/retry cannot double-charge because
+		// LastBilledAt advances in the same transaction.
+		day := time.Unix(now, 0).UTC().Format("2006-01-02")
+		orderID := fmt.Sprintf("usage:%s:%s", resellerID, day)
+		amount := -charge
+		periodStart := start
+		detail := fmt.Sprintf("fixed+users user_seconds=%d", userSeconds)
+		sum := sha256.Sum256([]byte(resellerID + "|usage|" + orderID))
+		rowID := "ord-" + hex.EncodeToString(sum[:16])
+		if existing, err := ws.db.GetResellerWalletTx(rowID); err == nil && existing != nil {
+			amount += existing.AmountMicro
+			if existing.PeriodStart > 0 && existing.PeriodStart < periodStart {
+				periodStart = existing.PeriodStart
+			}
+			var prevSeconds int64
+			if _, err := fmt.Sscanf(existing.Detail, "fixed+users user_seconds=%d", &prevSeconds); err == nil {
+				detail = fmt.Sprintf("fixed+users user_seconds=%d", prevSeconds+userSeconds)
+			}
+		} else if err != nil && !errors.Is(err, database.ErrWalletNotFound) {
+			return nil, err
+		}
+		if err := ws.saveWalletWithTx(nil, wallet, amount, "usage", orderID, periodStart, now, now, detail); err != nil {
 			return nil, err
 		}
 	} else if err := ws.db.SaveResellerWallet(*wallet); err != nil {
@@ -416,18 +470,69 @@ func (ws *WebServer) billResellerWalletLocked(resellerID string, now int64) (*da
 // user accrues nothing, an expired user stops at expiry, a deleted
 // user stops at segment end, an orphaned open segment accrues
 // nothing instead of forever.
-func (ws *WebServer) activeUserSegments(resellerID string, from, to int64) ([][2]int64, error) {
-	billing, err := ws.db.ListResellerUserBilling(resellerID)
-	if err != nil {
-		return nil, err
-	}
+// paygPreload carries the client/billing sets loaded once for a
+// whole billAll sweep, grouped by reseller: billing each wallet
+// used to re-list every client and billing row (O(R x C)).
+type paygPreload struct {
+	clientsByID       map[string]*database.Client
+	clientsByReseller map[string][]*database.Client
+	billingByReseller map[string][]database.ResellerUserBilling
+}
+
+func (ws *WebServer) loadPaygPreload() (*paygPreload, error) {
 	clients, err := ws.db.ListClientsRaw()
 	if err != nil {
 		return nil, err
 	}
-	byID := map[string]*database.Client{}
+	billing, err := ws.db.ListAllResellerUserBilling()
+	if err != nil {
+		return nil, err
+	}
+	pre := &paygPreload{
+		clientsByID:       map[string]*database.Client{},
+		clientsByReseller: map[string][]*database.Client{},
+		billingByReseller: map[string][]database.ResellerUserBilling{},
+	}
 	for i := range clients {
-		byID[clients[i].ID] = &clients[i]
+		pre.clientsByID[clients[i].ID] = &clients[i]
+		if clients[i].OwnerResellerID != "" {
+			pre.clientsByReseller[clients[i].OwnerResellerID] = append(pre.clientsByReseller[clients[i].OwnerResellerID], &clients[i])
+		}
+	}
+	for _, b := range billing {
+		pre.billingByReseller[b.ResellerID] = append(pre.billingByReseller[b.ResellerID], b)
+	}
+	return pre, nil
+}
+
+func (ws *WebServer) activeUserSegments(resellerID string, from, to int64) ([][2]int64, error) {
+	return ws.activeUserSegmentsPre(resellerID, from, to, nil)
+}
+
+func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pre *paygPreload) ([][2]int64, error) {
+	var billing []database.ResellerUserBilling
+	var clients []*database.Client
+	byID := map[string]*database.Client{}
+	if pre != nil {
+		billing = pre.billingByReseller[resellerID]
+		clients = pre.clientsByReseller[resellerID]
+		byID = pre.clientsByID
+	} else {
+		var err error
+		billing, err = ws.db.ListResellerUserBilling(resellerID)
+		if err != nil {
+			return nil, err
+		}
+		all, err := ws.db.ListClientsRaw()
+		if err != nil {
+			return nil, err
+		}
+		for i := range all {
+			byID[all[i].ID] = &all[i]
+			if all[i].OwnerResellerID == resellerID {
+				clients = append(clients, &all[i])
+			}
+		}
 	}
 	// Users created before billing tracking (or by paths that did not
 	// track) still accrue from creation: synthesize a segment.
@@ -461,9 +566,8 @@ func (ws *WebServer) activeUserSegments(resellerID string, from, to int64) ([][2
 		seen[b.UserID] = true
 		add(b.StartedAt, b.EndedAt, byID[b.UserID])
 	}
-	for i := range clients {
-		c := &clients[i]
-		if c.OwnerResellerID != resellerID || seen[c.ID] {
+	for _, c := range clients {
+		if seen[c.ID] {
 			continue
 		}
 		add(c.CreatedAt.Unix(), 0, c)
@@ -476,16 +580,73 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 	if err != nil {
 		return 0
 	}
+	// One grouped preload for the whole sweep (was O(R x C): every
+	// wallet re-listed every client). paygMu is held across the
+	// sweep so the preload cannot go stale mid-billing; individual
+	// bill calls from requests queue behind it as before.
+	paygMu.Lock()
+	defer paygMu.Unlock()
+	var pre *paygPreload
+	needPre := false
+	for _, w := range wallets {
+		if w.BillingMode != database.BillingLegacy && w.BillingMode != "" {
+			needPre = true
+		}
+	}
+	if needPre {
+		loaded, err := ws.loadPaygPreload()
+		if err != nil {
+			return 0
+		}
+		pre = loaded
+	}
 	n := 0
 	for _, w := range wallets {
 		if w.BillingMode == database.BillingLegacy || w.BillingMode == "" {
 			continue
 		}
-		if _, err := ws.billResellerWallet(w.ResellerID, now); err == nil {
+		if _, err := ws.billResellerWalletPre(w.ResellerID, now, pre); err == nil {
 			n++
 		}
 	}
+	ws.prunePaygLedgerLocked(now)
 	return n
+}
+
+var paygLastPrune int64
+
+// prunePaygLedgerLocked bounds ledger growth: aggregated usage
+// rows and fully-billed ended user segments older than ~13 months
+// are dropped. Charge/order rows are kept forever (they are the
+// idempotency record). Runs at most daily, under paygMu.
+func (ws *WebServer) prunePaygLedgerLocked(now int64) {
+	if now-paygLastPrune < 24*3600 {
+		return
+	}
+	paygLastPrune = now
+	cutoff := now - 400*24*3600
+	if txs, err := ws.db.ListResellerWalletTx(""); err == nil {
+		for _, tx := range txs {
+			if tx.Kind == "usage" && tx.PeriodEnd > 0 && tx.PeriodEnd < cutoff {
+				_ = ws.db.DeleteResellerWalletTx(tx.ID)
+			}
+		}
+	}
+	wallets, err := ws.db.ListResellerWallets()
+	if err != nil {
+		return
+	}
+	billedThrough := map[string]int64{}
+	for _, w := range wallets {
+		billedThrough[w.ResellerID] = w.LastBilledAt
+	}
+	if billing, err := ws.db.ListAllResellerUserBilling(); err == nil {
+		for _, b := range billing {
+			if b.EndedAt > 0 && b.EndedAt < cutoff && billedThrough[b.ResellerID] >= b.EndedAt {
+				_ = ws.db.DeleteResellerUserBilling(b.UserID)
+			}
+		}
+	}
 }
 
 // settleResellerBilling bills up to now before a state change so the
@@ -526,7 +687,7 @@ func (ws *WebServer) creditResellerWalletLocked(resellerID string, amountToman i
 		return nil, false, err
 	}
 	if orderID != "" {
-		if _, seen, err := ws.db.WalletTxByOrder(orderID, kind); err != nil {
+		if seen, err := ws.walletTxSeen(resellerID, orderID, kind); err != nil {
 			return nil, false, err
 		} else if seen {
 			// Already credited; still repair a suspension flip
@@ -592,7 +753,7 @@ func (ws *WebServer) debitResellerWallet(resellerID string, amountToman int64, k
 		return nil, false, err
 	}
 	if orderID != "" {
-		if _, seen, err := ws.db.WalletTxByOrder(orderID, kind); err != nil {
+		if seen, err := ws.walletTxSeen(resellerID, orderID, kind); err != nil {
 			return nil, false, err
 		} else if seen {
 			if wallet.BalanceMicro == 0 && wallet.BillingMode == database.BillingPayg {
@@ -698,6 +859,11 @@ func (ws *WebServer) endResellerUserBillingErr(userID string, now int64) error {
 // users drop from DNS/node configs) without waiting for a request.
 func (ws *WebServer) runPaygScheduler(ctx context.Context) {
 	tick := func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[PAYG] scheduler panic recovered: %v", rec)
+			}
+		}()
 		if ws.db != nil {
 			ws.billAllResellerWallets(time.Now().Unix())
 		}

@@ -98,8 +98,8 @@ export default function Guide() {
 
       <Typography.Text type="secondary">
         {t('guide.moreHelp')}{' '}
-        <a href={`${ADMIN_BASE}/guide-fa.html`} target="_blank" rel="noopener noreferrer">
-          {i18n.language === 'fa' ? 'راهنمای فارسی کامل' : 'Full Persian guide'}
+        <a href={`${ADMIN_BASE}/guide-${i18n.language === 'fa' ? 'fa' : 'en'}.html`} target="_blank" rel="noopener noreferrer">
+          {i18n.language === 'fa' ? 'راهنمای فارسی کامل' : 'Full English guide'}
         </a>
       </Typography.Text>
     </Space>

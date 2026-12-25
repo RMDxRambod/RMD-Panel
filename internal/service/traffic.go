@@ -229,9 +229,16 @@ func (s *ClientService) StartTrafficFlusher(interval time.Duration) func() {
 		for {
 			select {
 			case <-ticker.C:
-				if err := s.FlushTraffic(); err != nil {
-					log.Printf("[ClientService] Traffic flush failed: %v", err)
-				}
+				func() {
+					defer func() {
+						if rec := recover(); rec != nil {
+							log.Printf("[ClientService] traffic flush panic recovered: %v", rec)
+						}
+					}()
+					if err := s.FlushTraffic(); err != nil {
+						log.Printf("[ClientService] Traffic flush failed: %v", err)
+					}
+				}()
 			case <-stopChan:
 				// Usage counted since the last tick would otherwise be lost on
 				// every restart, which is how a metered account becomes free.

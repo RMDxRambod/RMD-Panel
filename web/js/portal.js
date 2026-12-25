@@ -166,6 +166,19 @@
   // two numbers above. Deriving it here would put the enforcement rule in a second
   // place, and the copy that runs on the subscriber's phone is the one that would be
   // wrong about a limit large enough to lose precision.
+  // Mirror of Go formatBytesUnit (jalali.go).
+  function formatBytesUnit(bytes) {
+    var unit = 1024;
+    if (bytes < unit) return bytes + ' B';
+    var div = unit;
+    var exp = 0;
+    for (var n = bytes / unit; n >= unit; n /= unit) {
+      div *= unit;
+      exp++;
+    }
+    return (bytes / div).toFixed(2) + ' ' + 'KMGTPE'[exp] + 'B';
+  }
+
   function renderQuota(usedBytes, limitGB, exceeded) {
     var display = document.getElementById('traffic-display');
     var fill = document.getElementById('traffic-fill');
@@ -177,7 +190,11 @@
     if (pill) pill.classList.toggle('is-gone', !exceeded);
 
     if (!limitGB || limitGB <= 0) {
-      if (display) display.textContent = usedMB.toFixed(2) + ' MB / Unlimited';
+      // Same localized word Go painted first (data-unlimited), and
+      // the same scaled unit (formatBytesUnit), so sync never flips
+      // a Persian page to "MB / Unlimited".
+      var unlimited = (left && left.getAttribute('data-unlimited')) || 'Unlimited';
+      if (display) display.textContent = formatBytesUnit(usedBytes) + ' / ' + unlimited;
       if (left) left.textContent = left.getAttribute('data-unlimited') || '';
       if (fill) fill.style.width = '0%';
       return;

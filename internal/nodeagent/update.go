@@ -210,17 +210,27 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	// only push a strictly newer release.
 	if raw, err := os.ReadFile(a.cfg.appliedUpdateMeta()); err == nil {
 		var applied stagedUpdate
-		if json.Unmarshal(raw, &applied) == nil && applied.Version != "" &&
-			!updateVersionNewer(d.Version, applied.Version) {
+		if err := json.Unmarshal(raw, &applied); err != nil {
+			// Corrupt applied-state may hide the anti-downgrade
+			// record: refuse staging until it is repaired.
+			return "", fmt.Errorf("applied update state is corrupt and was preserved; refusing to stage: %w", err)
+		}
+		if applied.Version != "" && !updateVersionNewer(d.Version, applied.Version) {
 			return "", fmt.Errorf("update %s is not newer than applied %s; downgrade refused",
 				d.Version, applied.Version)
 		}
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("read applied update state: %w", err)
 	}
 	want := strings.ToLower(strings.TrimSpace(d.SHA256))
 	if raw, err := os.ReadFile(a.cfg.failedUpdateMeta()); err == nil {
 		var failed stagedUpdate
-		if json.Unmarshal(raw, &failed) == nil &&
-			failed.Version == d.Version && failed.SHA256 == want &&
+		if err := json.Unmarshal(raw, &failed); err != nil {
+			// Corrupt failed-state may hide the rolled-back
+			// issuance: refuse rather than loop install/fail.
+			return "", fmt.Errorf("failed update state is corrupt and was preserved; refusing to stage: %w", err)
+		}
+		if failed.Version == d.Version && failed.SHA256 == want &&
 			failed.IssuedAt == d.IssuedAt {
 			// This exact issuance already failed and rolled
 			// back. Report it (the panel clears the directive)

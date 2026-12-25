@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -125,6 +126,30 @@ func newTenantRuntimeInternal(cfg *InstanceConfig, pool *upstream.UpstreamPool, 
 	return t, nil
 }
 
+// routingChanged compares the fields that decide where a query
+// goes; client/usage/cap changes do not invalidate cached answers.
+func routingChanged(prev, next RemoteTenant) bool {
+	if prev.ID() == "" {
+		return true
+	}
+	shape := func(t RemoteTenant) string {
+		raw, _ := json.Marshal(struct {
+			Plans     []string
+			Defs      map[string][]string
+			Rules     map[string]bool
+			Blocked   []string
+			Direct    []string
+			AllowAll  bool
+			Domain    string
+			SNI       []string
+			Upstreams []string
+		}{t.AllowedPlans, t.PlanDefinitions, t.Rules, t.CustomBlocked,
+			t.CustomDirect, t.AllowAll, t.Domain, t.SNIDomains, t.Upstreams})
+		return string(raw)
+	}
+	return shape(prev) != shape(next)
+}
+
 func rateLimitFor(cfg *InstanceConfig, remote RemoteTenant) int {
 	if remote.RateLimitQPS != nil {
 		return *remote.RateLimitQPS
@@ -226,6 +251,22 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 	if len(remote.AllowedPlans) == 0 {
 		warnings = append(warnings, "no allowed_plans: nothing proxies for this tenant")
 	}
+	// Validate plan definitions WITHOUT mutating the live matcher:
+	// a snapshot that fails halfway must leave the previous config
+	// serving exactly as it was (no half-applied tenant).
+	if remote.PlanDefinitions != nil {
+		if _, err := matcher.NormalizePlanDefinitions(remote.PlanDefinitions); err != nil {
+			t.lastErr = err.Error()
+			return fmt.Errorf("tenant %s: plan definitions: %w", t.id, err)
+		}
+	}
+	// Client set first, in one DB transaction. Only after it lands
+	// do matcher/cache/allow_all/pool move, so any failure above
+	// the swap keeps the old snapshot fully in force.
+	if err := t.syncClientsLocked(remote); err != nil {
+		t.lastErr = err.Error()
+		return err
+	}
 	if err := t.matcher.SetPlanDefinitions(remote.PlanDefinitions); err != nil {
 		t.lastErr = err.Error()
 		return fmt.Errorf("tenant %s: plan definitions: %w", t.id, err)
@@ -243,7 +284,12 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 	// Custom proxied domains / pinned records stay locked empty, exactly
 	// as in the customer panel: they would walk around the plan lock.
 	t.matcher.SetCustomRules(nil, remote.CustomBlocked, remote.CustomDirect, nil)
-	t.cache.Flush()
+	// Flush only when routing-relevant fields actually changed:
+	// flushing on every apply (usage-only snapshots, re-applies)
+	// threw away the whole DNS cache every heartbeat.
+	if routingChanged(t.remote, remote) {
+		t.cache.Flush()
+	}
 
 	if t.clients.IsAllowAll() != remote.AllowAll {
 		if err := t.clients.SetAllowAll(remote.AllowAll); err != nil {
@@ -276,10 +322,6 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 	t.pool = wantPool
 	t.poolKey = poolKey
 
-	if err := t.syncClientsLocked(remote); err != nil {
-		t.lastErr = err.Error()
-		return err
-	}
 	t.remote = remote
 	t.enabled = remote.IsEnabled()
 	t.warnings = warnings
@@ -311,6 +353,7 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 	}
 	now := time.Now()
 	keep := make(map[string]bool, len(remote.Clients))
+	var batch []database.Client
 	for _, rc := range remote.Clients {
 		keep[rc.ID] = true
 		old := byID[rc.ID]
@@ -404,16 +447,18 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 			// A manual reset still zeroes via TrafficResetAt above.
 			c.TrafficUsedBytes = *rc.TrafficUsedBytes
 		}
-		if err := t.db.SaveClient(c); err != nil {
-			return fmt.Errorf("tenant %s: save client %s: %w", t.id, rc.ID, err)
-		}
+		batch = append(batch, c)
 	}
+	var deleteIDs []string
 	for id := range byID {
 		if !keep[id] {
-			if err := t.db.DeleteClient(id); err != nil {
-				return fmt.Errorf("tenant %s: delete removed client %s: %w", t.id, id, err)
-			}
+			deleteIDs = append(deleteIDs, id)
 		}
+	}
+	// One transaction for the whole set: a duplicate identity or a
+	// write failure leaves the previous subscribers untouched.
+	if err := t.db.ReplaceClients(batch, deleteIDs); err != nil {
+		return fmt.Errorf("tenant %s: sync clients: %w", t.id, err)
 	}
 	t.clients.Reload()
 	if clients, err := t.db.ListClients(); err == nil {
