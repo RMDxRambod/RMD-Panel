@@ -83,6 +83,27 @@ def stub(command, args):
                 print('192.0.2.10')
                 return 0
             port = json.loads(Path('/opt/whiteprivatedns/config.json').read_text())['server']['web_port'] if Path('/opt/whiteprivatedns/config.json').exists() else 0
+            # Round-7 identity health: /<admin>/api/v2/version must
+            # answer 200 with the v2 identity and this binary's
+            # version, via --resolve to loopback. The fixture only
+            # knew the old ui/login/css probes, so every identity
+            # probe fell through to "unexpected" (97) and the
+            # installer looped to its 390s health deadline --
+            # the 45s smoke timeout. Synthetic health, NOT a
+            # TLS/ACME test; the real gate stays untouched.
+            if url == f'https://{DOMAIN}:{port}/{ADMIN_PATH}/api/v2/version' \
+                    and '--resolve' in args \
+                    and args[args.index('--resolve') + 1] == f'{DOMAIN}:{port}:127.0.0.1' \
+                    and '-w' in args:
+                version = REF[1:].split('-')[0]
+                # Compact JSON, byte-shape like the real daemon:
+                # the installer's version extraction greps for
+                # "version":{"version":"..."} with no spaces.
+                print(json.dumps({'api': 'v2',
+                                  'version': {'version': version}},
+                                 separators=(',', ':')))
+                print('200', end='')
+                return 0
             probes = [f'https://{DOMAIN}:{port}/{ADMIN_PATH}/{path}'
                       for path in ('ui/', 'login')]
             probes.append(f'https://{DOMAIN}:{port}/css/portal.css')
@@ -93,8 +114,16 @@ def stub(command, args):
         if args == ['is-active', '--quiet', 'whiteprivatedns']:
             return 0 if (FIXTURE / 'started').exists() else 3
         if args in (['is-enabled', '--quiet', 'whiteprivatedns'],
-                    ['is-active', '--quiet', 'systemd-resolved']):
+                    ['is-active', '--quiet', 'systemd-resolved'],
+                    ['is-failed', '--quiet', 'whiteprivatedns']):
             return 3
+        if args == ['show', 'whiteprivatedns',
+                    '--property=MainPID', '--value']:
+            # Identity health tracks a stable MainPID across its
+            # consecutive probes; listener_owner_ok then finds no
+            # ss line for the synthetic port and passes.
+            print('4242' if (FIXTURE / 'started').exists() else '0')
+            return 0
         if args == ['restart', 'whiteprivatedns']:
             (FIXTURE / 'started').touch()  # Never starts the daemon.
             return 0
@@ -107,7 +136,9 @@ def stub(command, args):
         if args == ['-u', 'whiteprivatedns', '-n', '0', '--show-cursor']:
             print('-- cursor: smoke-cursor')
             return 0
-        if args == ['-u', 'whiteprivatedns', '--no-pager', '--after-cursor=smoke-cursor']:
+        if args == ['-u', 'whiteprivatedns', '--no-pager', '--after-cursor=smoke-cursor'] \
+                or (len(args) == 4 and args[:3] == ['-u', 'whiteprivatedns', '--no-pager']
+                    and args[3].startswith('--since=@')):
             port = json.loads(Path('/opt/whiteprivatedns/config.json').read_text())['server']['web_port']
             print(f'Dashboard : https://0.0.0.0:{port}/{ADMIN_PATH}/login')
             return 0
@@ -214,8 +245,11 @@ def inside():
             assert note is not None and note.read() == b'preserve this in the archive'
         assert not (target / 'operator-note.txt').exists(), 'Confirmed reinstall did not replace install tree'
         assert (FIXTURE / 'started').exists(), 'Confirmed reinstall did not restart the service'
+        # Identity probe + the three trusted-cert asset probes.
         assert sum('endpoint verified on port' in line for line in result.stdout.splitlines()
-                   if not line.startswith('+')) == 3, 'Did not exercise all health probes'
+                   if not line.startswith('+')) == 4, 'Did not exercise all health probes'
+        assert 'Panel identity endpoint verified on port' in displayed, \
+            'Identity health probe did not pass'
         print('PASS: actual scripts/install.sh exit 0; all six artifact URLs share WHITEPRIVATEDNS_REF')
         for url in fetched:
             print('  ' + url)
