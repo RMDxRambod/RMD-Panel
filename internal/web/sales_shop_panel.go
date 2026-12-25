@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -610,6 +611,12 @@ func (rt *salesBotRuntime) panelTrialDays() int {
 	if days < 1 {
 		days = 1
 	}
+	// A stored config past the cap must not wrap the trial
+	// expiry (round 13); clamp at the one resolution point so
+	// the label and the granted trial stay identical.
+	if days > service.MaxValidityDays {
+		days = service.MaxValidityDays
+	}
 	return days
 }
 
@@ -633,6 +640,12 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 		return nil, "", fmt.Errorf("panel sale is master-only")
 	}
 	if existing := ws.resellerByTelegramID(order.TelegramUserID); existing != nil {
+		if !existing.Enabled && order.Kind == "panel" {
+			// Never approve money into a disabled panel (round
+			// 13); createPanelOrder already refuses before money
+			// moves, this covers a disable mid-payment.
+			return nil, "", fmt.Errorf("panel is disabled")
+		}
 		// Repeat purchase returns the existing panel; a paid panel
 		// order tops its wallet up instead of creating a second one.
 		if order.Kind == "panel" && order.Price > 0 {
@@ -767,6 +780,60 @@ func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Res
 	return strings.Join(lines, "\n")
 }
 
+// convertTrialPanelToPayg converts a trial panel to PAYG after a
+// paid panel order settles (round 13 product rule, documented
+// here as the one place it is decided):
+//
+//   - A DISABLED panel is never silently re-enabled by money:
+//     createPanelOrder refuses the order before any money moves
+//     (panel_disabled), and settle refuses again if the panel was
+//     disabled while payment was in flight — the order stays
+//     pending for the admin (re-enable + approve, or reject =
+//     refund), it is never approved into a dead panel.
+//   - A TRIAL panel that pays converts to PAYG immediately: the
+//     trial caps (user cap, trial expiry) lift, billing starts
+//     at conversion (the trial period is never back-billed), and
+//     the paid balance is what keeps it serving. Keeping the
+//     trial after payment left a paid panel capped and expiring
+//     like a free one.
+//   - Admin goodwill credits (panel API / public API wallet
+//     charge) do NOT convert: only a buyer-paid panel order does.
+//
+// Idempotent: a retry after a partial settle finds PAYG already
+// and does nothing; the credit itself is order-idempotent.
+func (ws *WebServer) convertTrialPanelToPayg(reseller *database.Reseller, now int64) error {
+	wallet, err := ws.db.GetResellerWallet(reseller.ID)
+	if err != nil {
+		if errors.Is(err, database.ErrWalletNotFound) {
+			return nil // no wallet row: nothing trial-shaped to convert
+		}
+		return err
+	}
+	if wallet.BillingMode != database.BillingTrial {
+		return nil
+	}
+	trialEnds := wallet.TrialEndsAt
+	if err := ws.setWalletBillingMode(reseller.ID, database.BillingPayg, now, 0,
+		func(w *database.ResellerWallet) {
+			w.TrialEndsAt = 0
+			w.Suspended = w.BalanceMicro <= 0
+		}); err != nil {
+		return err
+	}
+	// The trial expiry cap on the reseller row was the trial's,
+	// not an admin cap: clear it only when it still equals the
+	// trial end (an admin-set expiry is left alone). MaxUsers is
+	// ignored for PAYG panels, so it needs no clearing.
+	if trialEnds > 0 && reseller.ExpiresAt == trialEnds {
+		reseller.ExpiresAt = 0
+		reseller.UpdatedAt = now
+		if err := ws.db.SaveReseller(*reseller); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // settlePanelOrder finishes panel / panel_wallet / panel_trial.
 func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 	ws := rt.ws
@@ -783,7 +850,16 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 		if reseller == nil {
 			return fmt.Errorf("panel not found")
 		}
+		if !reseller.Enabled {
+			// Disabled while payment was in flight: never approve
+			// money into a dead panel (round 13). The order stays
+			// pending for the admin; rejection refunds the buyer.
+			return fmt.Errorf("panel is disabled")
+		}
 		if _, _, err := ws.creditResellerWallet(reseller.ID, order.Price, "panel_wallet", order.ID, rt.now, "شارژ پنل"); err != nil {
+			return err
+		}
+		if err := ws.convertTrialPanelToPayg(reseller, rt.now); err != nil {
 			return err
 		}
 		order.Status = "approved"
@@ -797,6 +873,15 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 		reseller, password, err := rt.provisionPanel(order, order.Kind == "panel_trial")
 		if err != nil {
 			return err
+		}
+		if order.Kind == "panel" {
+			// A paid panel order on an existing trial panel
+			// converts it to PAYG (round 13; see
+			// convertTrialPanelToPayg). A fresh panel is already
+			// PAYG and this is a no-op.
+			if err := ws.convertTrialPanelToPayg(reseller, rt.now); err != nil {
+				return err
+			}
 		}
 		order.Status = "approved"
 		order.PanelClientID = reseller.ID
@@ -826,6 +911,17 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 	}
 	if payMethod == "free" && !(kind == "panel_trial" && amount == 0) {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
+	// Round 13 product rule: a disabled panel cannot be bought
+	// or charged — refuse BEFORE any money moves, with a clear
+	// message, instead of taking the money and approving an
+	// order into a panel that stays disabled. (A trial panel
+	// that pays converts to PAYG at settle; see
+	// convertTrialPanelToPayg.)
+	if kind == "panel" || kind == "panel_wallet" {
+		if existing := ws.resellerByTelegramID(u.ID); existing != nil && !existing.Enabled {
+			return nil, "", "", &checkoutError{"panel_disabled"}
+		}
 	}
 	settings := ws.loadPaygSettings()
 	switch kind {

@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -171,29 +170,6 @@ func (ws *WebServer) totpGate(w http.ResponseWriter, r *http.Request, code strin
 func (ws *WebServer) totpGateQuiet(code string) bool {
 	if !ws.authSettings.TOTPEnabledNow() {
 		return true
-	}
-	code = strings.TrimSpace(code)
-	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.spendTOTP(ws.primaryUsername(), code)
-}
-
-// totpRequestGate is totpGate in request-shaped form, for the v1 REST router
-// (internal/api cannot import this package to call the writer version, and
-// its handlers own their own responses). The code comes from the JSON body
-// only: a code is a credential, and this codebase's own rule for credentials
-// is that they do not ride query strings, where access logs and proxy logs
-// copy them.
-func (ws *WebServer) totpRequestGate(r *http.Request) bool {
-	if !ws.authSettings.TOTPEnabledNow() {
-		return true
-	}
-	code := ""
-	if r.Body != nil {
-		var body struct {
-			Code string `json:"code"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err == nil {
-			code = body.Code
-		}
 	}
 	code = strings.TrimSpace(code)
 	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.spendTOTP(ws.primaryUsername(), code)

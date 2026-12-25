@@ -88,7 +88,7 @@ class InstallerStaticTest(unittest.TestCase):
             'print_access_box "${IP_SCHEME}" "${IP_HOST', self.text)
         self.assertIn('print_access_box "https" "${DOMAIN}"', self.text)
         self.assertIn(
-            "/opt/whiteprivatedns/certs/acme/ip-cert-status.json",
+            "${INSTALL_DIR}/certs/acme/ip-cert-status.json",
             self.text)
         self.assertIn("wait_for_ip_cert_status", self.text)
         self.assertIn("print_ip_cert_status_lines", self.text)

@@ -348,11 +348,20 @@ func (a *Agent) stageUpdate(ctx context.Context,
 					" (auto-apply watcher will install it)", nil
 			}
 		}
+		// Publish under the applier's lock (round 13):
+		// rewriting meta while the root applier is mid-
+		// apply interleaved the two issuances.
+		release, err := acquireApplyLock(a.cfg.DataDir, time.Now())
+		if err != nil {
+			return "", fmt.Errorf(
+				"staged update apply in progress; staging deferred: %w", err)
+		}
 		meta, _ := json.Marshal(stagedUpdate{
 			Version: d.Version, SHA256: want,
 			StagedAt: time.Now().Unix(), IssuedAt: d.IssuedAt})
-		if err := writeFileAtomic(a.cfg.stagedUpdateMeta(), meta,
-			0o644); err != nil {
+		err = writeFileAtomic(a.cfg.stagedUpdateMeta(), meta, 0o644)
+		release()
+		if err != nil {
 			return "", err
 		}
 		return "staged " + d.Version +
@@ -378,7 +387,26 @@ func (a *Agent) stageUpdate(ctx context.Context,
 			}
 			return fmt.Errorf("update redirect to untrusted host %s", req.URL.Host)
 		}}
-	if err := a.downloadUpdateBinary(ctx, client, d.URL, want); err != nil {
+	partial, err := a.downloadUpdateBinary(ctx, client, d.URL, want)
+	if err != nil {
+		return "", err
+	}
+	// Publish (rename binary + write meta) atomically
+	// against the applier (round 13): the applier holds
+	// this lock for its whole run, so it can never read
+	// one issuance's meta with another's binary, and a
+	// staging that lands mid-apply defers to the next
+	// heartbeat instead of being silently lost.
+	release, err := acquireApplyLock(a.cfg.DataDir, time.Now())
+	if err != nil {
+		return "", fmt.Errorf(
+			"staged update apply in progress; staging deferred: %w", err)
+	}
+	defer release()
+	if err := os.Rename(partial, a.cfg.stagedUpdateBinary()); err != nil {
+		return "", err
+	}
+	if err := syncDir(a.cfg.DataDir); err != nil {
 		return "", err
 	}
 	meta, _ := json.Marshal(stagedUpdate{
@@ -414,16 +442,18 @@ const (
 // a checksum-keyed .part file: a retry (this call or a later
 // heartbeat) sends Range and appends; a checksum mismatch or
 // oversize body deletes the partial, a network failure keeps it.
+// downloadUpdateBinary returns the verified partial path;
+// publishing it is the caller's job under the apply lock.
 func (a *Agent) downloadUpdateBinary(ctx context.Context,
-	client *http.Client, url, want string) error {
+	client *http.Client, url, want string) (string, error) {
 	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
-		return err
+		return "", err
 	}
 	// Disk pre-check before any byte moves: staging needs the
 	// binary plus margin, or the node fills its disk mid-write.
 	if free := freeDiskBytesFn(a.cfg.DataDir); free >= 0 &&
 		free < updateDiskMargin {
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"download: not enough free disk space to stage update (%d bytes free)", free)
 	}
 	partial := filepath.Join(a.cfg.DataDir,
@@ -446,24 +476,24 @@ func (a *Agent) downloadUpdateBinary(ctx context.Context,
 				(0.8 + 0.4*randFloat()))
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return "", ctx.Err()
 			case <-time.After(backoff):
 			}
 		}
 		done, retryable, err := a.downloadUpdateOnce(
 			ctx, client, url, want, partial)
 		if done {
-			return nil
+			return partial, nil
 		}
 		lastErr = err
 		if !retryable {
-			return err
+			return "", err
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 	}
-	return lastErr
+	return "", lastErr
 }
 
 // isDiskFull reports ENOSPC anywhere in the error chain:
@@ -627,8 +657,9 @@ func (a *Agent) copyUpdateBody(f *os.File, body io.Reader, have int64) (int64, e
 	}
 }
 
-// finishStagedDownload verifies checksum+ELF and renames the
-// partial into the staged binary path.
+// finishStagedDownload verifies checksum+ELF of the
+// partial. It does NOT rename it into place: publishing
+// happens in stageUpdate under the apply lock (round 13).
 func (a *Agent) finishStagedDownload(partial, want string) (bool, bool, error) {
 	got, err := fileSHA256(partial)
 	if err != nil {
@@ -645,12 +676,6 @@ func (a *Agent) finishStagedDownload(partial, want string) (bool, bool, error) {
 		return false, false, err
 	}
 	if err := os.Chmod(partial, 0o755); err != nil {
-		return false, false, err
-	}
-	if err := os.Rename(partial, a.cfg.stagedUpdateBinary()); err != nil {
-		return false, false, err
-	}
-	if err := syncDir(a.cfg.DataDir); err != nil {
 		return false, false, err
 	}
 	return true, false, nil

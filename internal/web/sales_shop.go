@@ -1120,13 +1120,30 @@ func (rt *salesBotRuntime) expireAwaitingPayments() int {
 	return len(expired)
 }
 
+// orderLatePaymentRefundable reports whether a verified gateway
+// payment for this order must land in the buyer's wallet instead
+// of provisioning: the order is dead (rejected — expired OR
+// manually rejected by the admin while awaiting payment, round
+// 13), it really went through a gateway, and the external share
+// has not already been returned. A manually rejected
+// awaiting_payment order used to strand a later verified payment:
+// the callback only recognised payment_expired. The wallet share
+// was already returned at rejection/expiry, so only the external
+// share is credited, exactly once (ExternalRefunded).
+func orderLatePaymentRefundable(order *salesBotOrder) bool {
+	return order != nil && order.Status == "rejected" &&
+		order.GatewayID != "" && !order.ExternalRefunded &&
+		orderExternalDue(order) > 0
+}
+
 // settleLateExpiredPayment handles a verified gateway payment that
-// landed after the order expired: the subscription is NOT
-// provisioned from a dead order, but the money is never stranded —
-// the external share is credited to the buyer's wallet exactly
-// once (the wallet share already returned at expiry).
+// landed after the order died (expiry or manual rejection): the
+// subscription is NOT provisioned from a dead order, but the money
+// is never stranded — the external share is credited to the
+// buyer's wallet exactly once (the wallet share already returned
+// at rejection/expiry).
 func (rt *salesBotRuntime) settleLateExpiredPayment(order *salesBotOrder, txID string) error {
-	if order.Status != "rejected" || order.RejectReason != "payment_expired" || order.ExternalRefunded {
+	if !orderLatePaymentRefundable(order) {
 		return fmt.Errorf("order not awaiting payment")
 	}
 	order.Paid, order.PaidAt = true, rt.now
@@ -1142,8 +1159,8 @@ func (rt *salesBotRuntime) settleLateExpiredPayment(order *salesBotOrder, txID s
 	}
 	lang := rt.langOf(order.TelegramUserID)
 	_ = rt.sendHTML(order.TelegramUserID, shopText(lang,
-		"⏰ پرداخت سفارش "+sbOrderCode(order.ID)+" بعد از پایان مهلت رسید؛ مبلغ پرداختی به کیف پول شما برگشت و می‌توانید دوباره خرید کنید.",
-		"⏰ Payment for order "+sbOrderCode(order.ID)+" arrived after its window; the amount was returned to your wallet and you can buy again."),
+		"⏰ پرداخت سفارش "+sbOrderCode(order.ID)+" بعد از لغو سفارش رسید؛ مبلغ پرداختی به کیف پول شما برگشت و می‌توانید دوباره خرید کنید.",
+		"⏰ Payment for order "+sbOrderCode(order.ID)+" arrived after the order was cancelled; the amount was returned to your wallet and you can buy again."),
 		inlineKeyboard(sbMainRow(lang)))
 	return nil
 }
@@ -1183,6 +1200,8 @@ func checkoutErrText(lang, code string) string {
 		return shopText(lang, "رسید پرداخت را وارد کنید.", "Enter the payment receipt.")
 	case code == "card_missing":
 		return sbTr(lang, "card_missing")
+	case code == "panel_disabled":
+		return shopText(lang, "پنل شما غیرفعال است؛ خرید یا شارژ پنل ممکن نیست. برای فعال‌سازی با پشتیبانی همین ربات در تماس باشید؛ مبلغی از شما گرفته نشده است.", "Your panel is disabled; buying or charging it is not possible. Contact this bot's support to re-enable it; no money was taken.")
 	case code == "no_sub":
 		return sbTr(lang, "no_subs")
 	}
@@ -1402,12 +1421,23 @@ func (rt *salesBotRuntime) startOnlinePayment(order *salesBotOrder, gatewayID st
 	if external <= 0 {
 		return "", "", &checkoutError{"online_unavailable"}
 	}
+	// Snapshot the conversion rate from the SAME config the
+	// create call prices with, before it runs (round 13): the
+	// invoice amount is derived from this rate, so verify must
+	// judge the callback against it even if the admin edits the
+	// configured rate while the buyer is paying.
+	rate, hasRate := gatewayConfiguredRate(cfg, gatewayID)
 	payURL, ref, note, err := gatewayCreate(rt.ctx, def, cfg, external, order.ID, callback)
 	if err != nil {
 		return "", "", &checkoutError{"online_unavailable"}
 	}
 	order.GatewayID = gatewayID
 	order.GatewayRef = ref
+	if hasRate {
+		order.GatewayRate = rate
+	} else {
+		order.GatewayRate = 0
+	}
 	order.Status = "awaiting_payment"
 	order.PaymentExpiresAt = rt.now + awaitingPaymentTTLSeconds
 	order.UpdatedAt = rt.now
@@ -1672,8 +1702,9 @@ func (rt *salesBotRuntime) completeOnlineOrder(order *salesBotOrder, txID string
 	if err := rt.gatewayTxConflict(order, txID); err != nil {
 		return err
 	}
-	if order.Status == "rejected" && order.RejectReason == "payment_expired" {
-		// Verified money arrived after expiry: refund to wallet.
+	if orderLatePaymentRefundable(order) {
+		// Verified money arrived after the order died (expiry or
+		// manual rejection): refund to wallet, never provision.
 		return rt.settleLateExpiredPayment(order, txID)
 	}
 	if order.Status == "provisioning" {

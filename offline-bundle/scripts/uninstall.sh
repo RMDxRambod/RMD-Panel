@@ -266,7 +266,9 @@ rm -f /etc/systemd/resolved.conf.d/whiteprivatedns.conf
 # resolved brings the stub listener back; the resolv.conf that was there before has to be
 # put back from the marker the installer left, or the host keeps resolving through
 # 1.1.1.1 forever and DHCP- or netplan-supplied nameservers never take effect again.
-if [ -f "${RESOLV_MARKER}" ]; then
+if [ -L "${RESOLV_MARKER}" ]; then
+    echo -e "  ${YELLOW}! Resolver marker is a symlink; leaving /etc/resolv.conf as it is.${NC}"
+elif [ -f "${RESOLV_MARKER}" ]; then
     RESOLV_KIND=$(head -n 1 "${RESOLV_MARKER}")
     case "${RESOLV_KIND}" in
         symlink)
@@ -282,8 +284,12 @@ if [ -f "${RESOLV_MARKER}" ]; then
             fi
             ;;
         file)
-            rm -f /etc/resolv.conf
-            tail -n +2 "${RESOLV_MARKER}" > /etc/resolv.conf
+            # Atomic + 0644 (round 13): no window without
+            # resolv.conf, and not the marker's tight mode.
+            _resolv_tmp=$(mktemp /etc/.resolv.conf.XXXXXX)
+            tail -n +2 "${RESOLV_MARKER}" > "${_resolv_tmp}"
+            chmod 644 "${_resolv_tmp}"
+            mv -f "${_resolv_tmp}" /etc/resolv.conf
             echo -e "  ${GREEN}✓ /etc/resolv.conf restored from backup.${NC}"
             ;;
         absent)
@@ -369,6 +375,13 @@ elif [ -e /usr/local/bin/wpdns ]; then
 fi
 
 echo -e "${CYAN}[7/7] Removing ${INSTALL_DIR}...${NC}"
+# Round 13: final recheck -- a manual start during the
+# long backup/purge must not be deleted under a live daemon.
+if systemctl is-active --quiet whiteprivatedns 2>/dev/null; then
+    echo -e "  ${RED}✗ whiteprivatedns was started again during uninstall; stopping it before removal.${NC}"
+    systemctl stop whiteprivatedns 2>/dev/null || true
+    systemctl disable whiteprivatedns 2>/dev/null || true
+fi
 rm -rf "${INSTALL_DIR}"
 
 echo ""

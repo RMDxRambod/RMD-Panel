@@ -721,3 +721,231 @@ func (db *DB) ValidateResellerBuckets() error {
 	_ = json.Valid
 	return nil
 }
+
+// DeleteResellerCascadeAtomic deletes a reseller and everything it
+// owns in ONE bolt transaction (round 13): its clients (owned, or
+// on its own gateways' nodes), their PAYG billing segments, its
+// gateways with their logical nodes and join codes, its wallet
+// and ledger, its sales-bot state record (cleared to
+// emptySalesState under salesStateKey), dangling AllowedNodeIDs
+// assignments on other resellers, and finally the reseller row.
+//
+// The old cascade was a sequence of independent deletes that
+// pressed on after a failure and deleted the reseller row anyway:
+// a mid-cascade error left a partial tenant whose record was
+// gone, so the admin could not retry (the route 404s) and the
+// leftovers (wallet, gateways, clients) were orphaned forever.
+// Here any failure rolls the whole transaction back — the
+// reseller record survives untouched and the delete is simply
+// retryable. A corrupt record anywhere it must look fails the
+// cascade closed rather than guessing ownership.
+func (db *DB) DeleteResellerCascadeAtomic(resellerID, salesStateKey string, emptySalesState any) error {
+	if resellerID == "" {
+		return ErrResellerNotFound
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		collect := func(bucket []byte, decode func(key string, data []byte) error) error {
+			b := tx.Bucket(bucket)
+			if b == nil {
+				return nil
+			}
+			return b.ForEach(func(k, v []byte) error {
+				return decode(string(k), v)
+			})
+		}
+		deleteKey := func(bucket []byte, key string) error {
+			b := tx.Bucket(bucket)
+			if b == nil {
+				return nil
+			}
+			return b.Delete([]byte(key))
+		}
+
+		// The reseller must exist; collect every other reseller
+		// for the AllowedNodeIDs prune.
+		var others []Reseller
+		found := false
+		if err := collect(bucketResellers, func(key string, data []byte) error {
+			var r Reseller
+			if err := db.decodeSetting(data, &r); err != nil {
+				return fmt.Errorf("reseller %q unreadable: %w", key, err)
+			}
+			if key == resellerID {
+				found = true
+				return nil
+			}
+			others = append(others, r)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if !found {
+			return ErrResellerNotFound
+		}
+
+		// Owned gateways, then their nodes and join codes.
+		ownedGateways := map[string]bool{}
+		if err := collect(bucketGateways, func(key string, data []byte) error {
+			var g Gateway
+			if err := db.decodeSetting(data, &g); err != nil {
+				return fmt.Errorf("gateway %q unreadable: %w", key, err)
+			}
+			if g.OwnerResellerID == resellerID {
+				ownedGateways[key] = true
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		ownedNodes := map[string]bool{}
+		if err := collect(bucketNodes, func(key string, data []byte) error {
+			var n LogicalNode
+			if err := db.decodeSetting(data, &n); err != nil {
+				return fmt.Errorf("logical node %q unreadable: %w", key, err)
+			}
+			if ownedGateways[n.GatewayID] {
+				ownedNodes[key] = true
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		var joinCodeIDs []string
+		if err := collect(bucketJoinCodes, func(key string, data []byte) error {
+			var c GatewayJoinCode
+			if err := db.decodeSetting(data, &c); err != nil {
+				return fmt.Errorf("join code %q unreadable: %w", key, err)
+			}
+			if ownedGateways[c.GatewayID] {
+				joinCodeIDs = append(joinCodeIDs, key)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		// Clients owned by the tenant or sitting on its nodes.
+		// Only the plaintext head fields are read; a record that
+		// does not parse fails closed (ownership unknowable).
+		var clientIDs []string
+		if err := collect(bucketClients, func(key string, data []byte) error {
+			var head struct {
+				OwnerResellerID string `json:"owner_reseller_id"`
+				NodeID          string `json:"node_id"`
+			}
+			if err := json.Unmarshal(data, &head); err != nil {
+				return fmt.Errorf("client %q unreadable: %w", key, err)
+			}
+			if head.OwnerResellerID == resellerID || ownedNodes[head.NodeID] {
+				clientIDs = append(clientIDs, key)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		deletedClients := map[string]bool{}
+		for _, id := range clientIDs {
+			deletedClients[id] = true
+		}
+
+		// Billing segments of the deleted clients and of the
+		// tenant itself die with the wallet/ledger they billed
+		// into (the old cascade ended them and left orphans no
+		// sweep could ever bill or prune).
+		var segmentIDs []string
+		if err := collect(bucketResellerUserBill, func(key string, data []byte) error {
+			var seg ResellerUserBilling
+			if err := db.decodeSetting(data, &seg); err != nil {
+				return fmt.Errorf("billing segment %q unreadable: %w", key, err)
+			}
+			if seg.ResellerID == resellerID || deletedClients[key] {
+				segmentIDs = append(segmentIDs, key)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		// Wallet ledger rows of the tenant.
+		var txIDs []string
+		if err := collect(bucketResellerWalletTx, func(key string, data []byte) error {
+			var row ResellerWalletTx
+			if err := db.decodeSetting(data, &row); err != nil {
+				return fmt.Errorf("wallet tx %q unreadable: %w", key, err)
+			}
+			if row.ResellerID == resellerID {
+				txIDs = append(txIDs, key)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		// Everything is collected and readable; now delete, all
+		// inside this transaction.
+		for _, id := range clientIDs {
+			if err := deleteKey(bucketClients, id); err != nil {
+				return err
+			}
+		}
+		for _, id := range segmentIDs {
+			if err := deleteKey(bucketResellerUserBill, id); err != nil {
+				return err
+			}
+		}
+		for id := range ownedNodes {
+			if err := deleteKey(bucketNodes, id); err != nil {
+				return err
+			}
+		}
+		for _, id := range joinCodeIDs {
+			if err := deleteKey(bucketJoinCodes, id); err != nil {
+				return err
+			}
+		}
+		for id := range ownedGateways {
+			if err := deleteKey(bucketGateways, id); err != nil {
+				return err
+			}
+		}
+		for _, id := range txIDs {
+			if err := deleteKey(bucketResellerWalletTx, id); err != nil {
+				return err
+			}
+		}
+		if err := deleteKey(bucketResellerWallets, resellerID); err != nil {
+			return err
+		}
+		// Sales-bot state: cleared to the empty state the web
+		// layer passes in (a leftover blob would resurrect the
+		// tenant's users/orders if the id were ever reused).
+		if salesStateKey != "" {
+			if err := db.putSealedTx(tx, bucketSettings, salesStateKey, emptySalesState); err != nil {
+				return err
+			}
+		}
+		// Prune dangling node assignments on surviving resellers.
+		for i := range others {
+			kept := others[i].AllowedNodeIDs[:0:0]
+			changed := false
+			for _, id := range others[i].AllowedNodeIDs {
+				if ownedNodes[id] {
+					changed = true
+					continue
+				}
+				kept = append(kept, id)
+			}
+			if !changed {
+				continue
+			}
+			others[i].AllowedNodeIDs = kept
+			if err := db.putSealedTx(tx, bucketResellers, others[i].ID, others[i]); err != nil {
+				return err
+			}
+		}
+		// The reseller row goes last; a failure anywhere above
+		// rolled everything back, so it is never deleted over a
+		// partial cascade.
+		return deleteKey(bucketResellers, resellerID)
+	})
+}

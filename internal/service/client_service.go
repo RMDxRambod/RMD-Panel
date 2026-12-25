@@ -48,6 +48,41 @@ func emitClientEvent(event string, client *database.Client, days int) {
 // a recurring quota that never recurs.
 var ErrInvalidTrafficCycle = errors.New("invalid traffic reset cycle")
 
+// MaxValidityDays caps one create/renew/extend duration (round
+// 13). time.Duration(days)*24*time.Hour overflows int64
+// nanoseconds past ~106751 days, so a huge Days wrapped into a
+// past (or otherwise wrong) expiry instead of failing. 36500
+// days (100 years) matches the control layer's create bound and
+// stays far from the overflow; 0 still means lifetime.
+const MaxValidityDays = 36500
+
+// ErrInvalidValidityDays is the sentinel for a duration outside
+// the accepted range, so handlers answer a clear 400 instead of
+// storing a wrapped expiry.
+var ErrInvalidValidityDays = errors.New("validity days out of range")
+
+func checkValidityDays(days int) error {
+	if days < 0 || days > MaxValidityDays {
+		return fmt.Errorf("%w: days must be between 0 and %d (0 means the account never expires)", ErrInvalidValidityDays, MaxValidityDays)
+	}
+	return nil
+}
+
+// addValidityDays adds a capped duration. AddDate avoids the
+// duration multiplication entirely, and the result is checked so
+// repeated renewals cannot walk the expiry out of the
+// representable/sane range either.
+func addValidityDays(base time.Time, days int) (time.Time, error) {
+	if days < -MaxValidityDays || days > MaxValidityDays {
+		return time.Time{}, fmt.Errorf("%w: days must be between %d and %d", ErrInvalidValidityDays, -MaxValidityDays, MaxValidityDays)
+	}
+	expiry := base.AddDate(0, 0, days)
+	if expiry.Year() > 9999 || expiry.Year() < 1 {
+		return time.Time{}, fmt.Errorf("%w: resulting expiry is out of range", ErrInvalidValidityDays)
+	}
+	return expiry, nil
+}
+
 // normalizeAllowedIP validates an operator-supplied address and returns it in the
 // one form the resolver can actually match.
 //
@@ -866,8 +901,8 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	// Negative values read as their opposite here: a limit below zero failed
 	// every comparison and behaved as unlimited, a negative validity ran
 	// lifetime. A typo'd "-50" must not silently invert the plan's meaning.
-	if req.Days < 0 {
-		return nil, fmt.Errorf("validity days cannot be negative (omit or send 0 for an account that never expires)")
+	if err := checkValidityDays(req.Days); err != nil {
+		return nil, err
 	}
 	if req.TrafficLimitGB < 0 {
 		return nil, fmt.Errorf("traffic limit cannot be negative (0 means unlimited)")
@@ -915,7 +950,11 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	if !req.ExpiresAt.IsZero() {
 		expiresAt = req.ExpiresAt
 	} else if req.Days > 0 {
-		expiresAt = now.Add(time.Duration(req.Days) * 24 * time.Hour)
+		var err error
+		expiresAt, err = addValidityDays(now, req.Days)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// A cycle is anchored at creation rather than left zero: the sweep would anchor it
@@ -1001,6 +1040,13 @@ func (s *ClientService) CreateClient(name string, days int, ip string) (*databas
 }
 
 func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*database.Client, error) {
+	// Validate the duration before mutating anything: a refused
+	// edit must not half-apply (round 13).
+	if req.DaysToAdd != nil {
+		if _, err := addValidityDays(time.Now(), *req.DaysToAdd); err != nil {
+			return nil, err
+		}
+	}
 	client, err := s.db.GetClient(id)
 	if err != nil {
 		return nil, err
@@ -1064,7 +1110,11 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 		if time.Now().After(base) {
 			base = time.Now()
 		}
-		client.ExpiresAt = base.Add(time.Duration(*req.DaysToAdd) * 24 * time.Hour)
+		expiry, err := addValidityDays(base, *req.DaysToAdd)
+		if err != nil {
+			return nil, err
+		}
+		client.ExpiresAt = expiry
 	}
 	if req.Enabled != nil {
 		client.Enabled = *req.Enabled
@@ -1190,8 +1240,8 @@ func (s *ClientService) RemoveClientIP(id string, ip string) error {
 }
 
 func (s *ClientService) RenewClient(id string, days int) error {
-	if days < 0 {
-		return fmt.Errorf("renewal days cannot be negative")
+	if err := checkValidityDays(days); err != nil {
+		return err
 	}
 	client, err := s.db.GetClient(id)
 	if err != nil {
@@ -1205,7 +1255,11 @@ func (s *ClientService) RenewClient(id string, days int) error {
 		if time.Now().After(base) {
 			base = time.Now()
 		}
-		client.ExpiresAt = base.Add(time.Duration(days) * 24 * time.Hour)
+		expiry, err := addValidityDays(base, days)
+		if err != nil {
+			return err
+		}
+		client.ExpiresAt = expiry
 	}
 	client.Enabled = true
 	if err := s.db.SaveClient(*client); err != nil {

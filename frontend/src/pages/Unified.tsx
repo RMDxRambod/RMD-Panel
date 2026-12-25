@@ -437,10 +437,12 @@ export function Servers() {
                     <Space wrap>
                       <span>DoH:</span>
                       <Switch size="small" checked={g.doh_enabled === true} disabled={readOnly || rowBusy(g.id) || g.doh_enabled === undefined}
+                        aria-label={L(f, `فعال بودن DoH نود ${g.name}`, `DoH enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'doh-enable' : 'doh-disable')} />
                       <Tag color={g.doh_running === true ? 'green' : 'default'}>{g.doh_running === undefined ? '—' : g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       <span>DoT:</span>
                       <Switch size="small" checked={g.dot_enabled === true} disabled={readOnly || rowBusy(g.id) || g.dot_enabled === undefined}
+                        aria-label={L(f, `فعال بودن DoT نود ${g.name}`, `DoT enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'dot-enable' : 'dot-disable')} />
                       <Tag color={g.dot_running === true ? 'green' : 'default'}>{g.dot_running === undefined ? '—' : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       {g.transports_available === false && <Tag color="orange">{L(f, 'گواهی DoH/DoT ندارد', 'No DoH/DoT certificate')}</Tag>}
@@ -865,6 +867,11 @@ export function Resellers() {
             { title: L(f, 'صورتحساب', 'Billing'), responsive: ['md'], render: (_, r) => r.wallet?.billing_mode ?? 'legacy' },
             { title: L(f, 'موجودی پنل (تومان)', 'Panel balance (Toman)'), responsive: ['md'], render: (_, r) => r.wallet?.balance_toman ?? '0' },
             { title: L(f, 'کاربران', 'Users'), dataIndex: 'users', responsive: ['md'] },
+            {
+              title: L(f, 'انقضا', 'Expiry'),
+              responsive: ['md'],
+              render: (_, r) => (r.expires_at ? fmtDate(f, new Date(r.expires_at * 1000)) : L(f, 'نامحدود', 'Lifetime')),
+            },
             {
               title: L(f, 'تم ساب', 'Sub theme'),
               responsive: ['md'],

@@ -12,17 +12,21 @@ const miniAppHTML = `<!DOCTYPE html>
 <title>فروشگاه</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{--bg:#0b0b0f;--card:#16161e;--line:#262633;--text:#f2f2f5;--muted:#9a9aad;--accent:#7c5cff;--ok:#2ecc71;--bad:#ff5c5c}
+:root{--bg:#0b0b0f;--card:#16161e;--line:#262633;--text:#f2f2f5;--muted:#9a9aad;--accent:#6d4aff;--on-accent:#fff;--ok:#2ecc71;--bad:#ff5c5c}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Tahoma,system-ui,sans-serif;padding:calc(14px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(84px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left))}
 h1{font-size:19px;margin:4px 0 2px;overflow-wrap:anywhere}.muted{color:var(--muted);font-size:13px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
 .plan{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer}
 .plan.sel{border-color:var(--accent)}
-button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:11px 14px;font-size:15px;cursor:pointer;width:100%;margin:6px 0}
+button{background:var(--accent);color:var(--on-accent);overflow-wrap:anywhere;border:0;border-radius:10px;padding:11px 14px;font-size:15px;cursor:pointer;width:100%;margin:6px 0}
 button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
 button:disabled{opacity:.45}
 input,textarea,select{width:100%;background:#0f0f16;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:11px;margin:6px 0;font-size:16px}
-.row{display:flex;gap:8px}.row>*{flex:1}
+.row{display:flex;gap:8px}.row>*{flex:1;min-width:0}
+/* Long unbroken plan/ticket/rules text must wrap inside its card,
+   never push the page sideways on a phone. */
+.card,.plan>*,#rulesText,#tickets .card div,#subs .card,#txns,#orders{overflow-wrap:anywhere;min-width:0}
+.plan>*{min-width:0}input,textarea,select{min-width:0}
 .tabs{position:fixed;bottom:0;right:0;left:0;background:#101018;border-top:1px solid var(--line);display:flex;padding:8px calc(8px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left))}
 .tabs.hide{display:none}
 .tabs button{background:transparent;color:var(--muted);margin:0;border-radius:8px}
@@ -64,6 +68,7 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
       <div><b data-i18n="panelSale"></b></div>
       <div class="muted" id="panelInfo"></div>
       <label for="panelAmount" data-i18n="panelAmount"></label><input id="panelAmount" inputmode="numeric" class="hide" placeholder="مبلغ شارژ پنل به تومان">
+      <div id="panelError" role="alert"></div>
       <div id="panelButtons"></div>
       <div id="panelCardBox" class="hide">
         <div id="panelCardAmount" class="muted"></div>
@@ -207,7 +212,7 @@ noTxns:"تراکنشی نیست.",noOrders:"سفارشی نیست.",
 walletShare:"سهم کیف پول {amount}",remaining:"باقی‌مانده {amount}",
 ticket:"تیکت",support:"پشتیبانی",you:"شما",reply:"پاسخ",send:"ارسال",replySent:"پاسخ ارسال شد.",error:"خطا",
 totalAmount:"مبلغ کل {amount}",cardRemainingOnly:"فقط باقی‌مانده را کارت‌به‌کارت کنید: {amount}",payableAmount:"مبلغ قابل پرداخت: {amount}",
-enterPanelAmount:"مبلغ شارژ پنل را وارد کنید.",panelAmountUnknown:"مبلغ پنل مشخص نیست.",
+enterPanelAmount:"مبلغ شارژ پنل را وارد کنید.",panelAmountUnknown:"مبلغ پنل مشخص نیست.",panelBad:"مبلغ شارژ پنل باید حداقل {min} باشد.",
 payFailed:"پرداخت انجام نشد.",payLink:"\n🌐 پرداخت",redirecting:"در حال انتقال به صفحهٔ پرداخت…",
 doneDefault:"✅ انجام شد. جزئیات در ربات ارسال شد.",walletDeducted:"سهم کیف پول {amount} کم شد",
 rulesAccepted:"قوانین پذیرفته شد.",rulesAcceptFailed:"پذیرش قوانین ثبت نشد؛ دوباره تلاش کنید.",
@@ -242,7 +247,7 @@ noTxns:"No transactions.",noOrders:"No orders.",
 walletShare:"Wallet share {amount}",remaining:"Remaining {amount}",
 ticket:"Ticket",support:"Support",you:"You",reply:"Reply",send:"Send",replySent:"Reply sent.",error:"Error",
 totalAmount:"Total {amount}",cardRemainingOnly:"Card-to-card only the remainder: {amount}",payableAmount:"Amount payable: {amount}",
-enterPanelAmount:"Enter the panel top-up amount.",panelAmountUnknown:"Panel amount is not set.",
+enterPanelAmount:"Enter the panel top-up amount.",panelAmountUnknown:"Panel amount is not set.",panelBad:"Panel top-up must be at least {min}.",
 payFailed:"Payment did not go through.",payLink:"\n🌐 Pay",redirecting:"Redirecting to the payment page…",
 doneDefault:"✅ Done. Details were sent in the bot.",walletDeducted:"Wallet share {amount} deducted",
 rulesAccepted:"Rules accepted.",rulesAcceptFailed:"Accepting the rules was not recorded; please try again.",
@@ -377,6 +382,7 @@ async function api(action, extra){
     apiBusy = false;
     wasDisabled.forEach((d,b)=>{ b.disabled = d; });
     validateTopup();
+    validatePanel();
     restoreFocus(focusSel);
   }
 }
@@ -463,6 +469,7 @@ function renderPanel(){
     $("panelTrial").textContent = t("panelTrial",{days:trialDays.toLocaleString(LANG==="en"?"en-US":"fa-IR")});
   }
   $("panelButtons").innerHTML = payButtonsHTML("panel");
+  validatePanel();
   $("panelCardNumber").textContent = S.card_number||"";
 }
 
@@ -486,7 +493,21 @@ function render(){
   applyLang();
   hideCardBoxes();
   $("brand").textContent = S.brand || t("shop");
-  if (S.accent) document.documentElement.style.setProperty("--accent", S.accent);
+  if (S.accent){
+    document.documentElement.style.setProperty("--accent", S.accent);
+    // A light custom accent with fixed white button text fails
+    // contrast; pick the button text colour by luminance.
+    const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(S.accent.trim());
+    if (m){
+      const hex = m[1].length === 3 ? m[1].split("").map(c=>c+c).join("") : m[1];
+      const n = parseInt(hex, 16);
+      const lin = [16,8,0].map(sh=>{ const c=((n>>sh)&255)/255;
+        return c<=0.03928 ? c/12.92 : Math.pow((c+0.055)/1.055,2.4); });
+      const lum = 0.2126*lin[0]+0.7152*lin[1]+0.0722*lin[2];
+      document.documentElement.style.setProperty("--on-accent",
+        (lum+0.05)/0.054 >= 1.05/(lum+0.05) ? "#0b0b0f" : "#ffffff");
+    }
+  }
   if (S.logo) { const lg = $("logo"); lg.src = S.logo; lg.style.display = "block"; }
   if (S.trust && S.trust.enabled && S.trust.link && /^https:\/\//.test(S.trust.link)) {
     $("trustBox").classList.remove("hide");
@@ -541,7 +562,10 @@ function render(){
   $("serversStatus").className = "tag " + (srv.any_online ? "on" : "off");
   $("plans").classList.toggle("hide", dnsOff);
   $("dnsCard").classList.toggle("hide", dnsOff);
-  $("guideCard").classList.toggle("hide", dnsOff && !(S.panel&&S.panel.enabled));
+  // Panel-only shop: the DNS buying guide and the servers card
+  // describe a product this shop does not sell — hide both.
+  $("guideCard").classList.toggle("hide", dnsOff);
+  $("serversCard").classList.toggle("hide", dnsOff);
   const buyOff = dnsOff && !(S.panel&&S.panel.enabled);
   $("tabbtn-buy").classList.toggle("hide", buyOff);
   $("tabbtn-wallet").classList.toggle("hide", S.wallet_enabled === false);
@@ -636,6 +660,7 @@ function bindPay(){
           (due !== null ? t("payableAmount",{amount:fmt(due)}) : "");
       }
       if (scope==="panel"){
+        if (!validatePanel()){ msg(t("panelBad",{min:fmt((S.panel||{}).min_charge||0)})); $("panelAmount").focus(); return; }
         cardMethod = method;
         const due = panelDue();
         $("panelCardAmount").textContent = method==="wallet_card" && due !== null ?
@@ -656,6 +681,25 @@ function bindPay(){
   });
 }
 
+// Panel charge guard, same shape as the wallet top-up guard: an
+// empty or below-minimum amount never reaches a payment button,
+// the card box, or doPay — the buyer sees the minimum instead.
+function validatePanel(){
+  if (!S) return true;
+  const P = S.panel||{};
+  if (!P.enabled || !P.has_panel){
+    $("panelAmount").setAttribute("aria-invalid","false");
+    $("panelError").textContent = "";
+    return true;
+  }
+  const v = parseAmountFa($("panelAmount").value);
+  const min = P.min_charge || 0;
+  const bad = !v || (min > 0 && v < min);
+  $("panelAmount").setAttribute("aria-invalid", bad && v ? "true" : "false");
+  $("panelError").textContent = bad && v ? t("panelBad",{min:fmt(min)}) : "";
+  document.querySelectorAll('[data-pay^="panel:"]').forEach(b=>{ b.disabled = bad; });
+  return !bad;
+}
 function validateTopup(){
   if (!S) return true;
   const v = parseAmountFa($("topupAmount").value);
@@ -688,6 +732,9 @@ async function doPay(scope, method, gw, receipt){
     const P = S.panel||{};
     const amount = panelDue();
     if (!amount){ msg(P.has_panel ? t("enterPanelAmount") : t("panelAmountUnknown")); return; }
+    if (P.has_panel && P.min_charge && amount < P.min_charge){
+      msg(t("panelBad",{min:fmt(P.min_charge)})); $("panelAmount").focus(); return;
+    }
     r = await api(P.has_panel ? "panel_charge" : "panel_buy", {
       amount:amount, pay_method:method, online_id:gw, receipt:receipt,
       expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});

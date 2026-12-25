@@ -109,15 +109,18 @@ export default function UpdateTab() {
               disabled={!settings.data}
               loading={setAuto.isPending}
               onChange={(v) => setAuto.mutate(v)}
-              checkedChildren="Auto"
-              unCheckedChildren="Manual"
+              aria-label={i18n.language === 'fa' ? 'به‌روزرسانی خودکار' : 'Automatic updates'}
+              checkedChildren={i18n.language === 'fa' ? 'خودکار' : 'Auto'}
+              unCheckedChildren={i18n.language === 'fa' ? 'دستی' : 'Manual'}
             />
             <Typography.Text type="secondary">
-              {settings.data?.previous_version ? `Previous: ${settings.data.previous_version}` : ''}
+              {settings.data?.previous_version
+                ? `${i18n.language === 'fa' ? 'نسخهٔ قبلی' : 'Previous'}: ${settings.data.previous_version}`
+                : ''}
             </Typography.Text>
             {settings.data?.rollback_available && (
               <Button danger disabled={busy} onClick={() => setRollbackOpen(true)}>
-                Rollback
+                {i18n.language === 'fa' ? 'بازگردانی نسخهٔ قبلی' : 'Rollback'}
               </Button>
             )}
             <Button loading={check.isPending} disabled={busy} onClick={() => check.mutate()}>

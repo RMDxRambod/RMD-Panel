@@ -14,7 +14,9 @@ ETC_DIR="${RMD_ETC_DIR:-/etc}"
 # وضعیت گواهی IP را خود باینری اینجا می‌نویسد (قرارداد ثابت با باینری):
 # ip, state (valid|pending|failed|disabled), https, not_after,
 # last_attempt_at, last_error_fa, next_retry_at.
-IP_CERT_STATUS_FILE="${RMD_IP_CERT_STATUS_FILE:-/opt/whiteprivatedns/certs/acme/ip-cert-status.json}"
+# Round 13: one ACME dir -- <panel>/certs/acme, where the
+# daemon (config-derived) writes it, inside ReadWritePaths.
+IP_CERT_STATUS_FILE="${RMD_IP_CERT_STATUS_FILE:-$PANEL_DIR/certs/acme/ip-cert-status.json}"
 CLI_LOCK_HELD=0
 # One mutating rmd operation at a time (update/backup/port/domain/
 # uninstall/...): two terminals must not interleave restart and
@@ -359,6 +361,16 @@ node_status_lines() {
   RMD_OPT_DIR="$OPT_DIR" python3 - <<'PYEOF'
 import glob, json, os, time
 
+def as_str(value, default=""):
+    return value if isinstance(value, str) and value else default
+
+def as_num(value, default=0):
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return value
+    return default
+
 opt = os.environ.get("RMD_OPT_DIR", "/opt")
 found = False
 for inst in sorted(glob.glob(os.path.join(opt, "rmd-node-*"))):
@@ -368,41 +380,55 @@ for inst in sorted(glob.glob(os.path.join(opt, "rmd-node-*"))):
     found = True
     name = os.path.basename(inst)[len("rmd-node-"):]
     try:
-        cfg = json.load(open(cfg_path, encoding="utf-8"))
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if not isinstance(cfg, dict):
+            raise ValueError("config is not an object")
     except Exception:
         print("نود %s: کانفیگ %s خوانده نشد (خراب است)؛ وضعیت اتصال‌ها نامشخص است."
               % (name, cfg_path))
         continue
-    panels = cfg.get("panels") or []
-    if not panels and cfg.get("panel_url"):
+    panels = cfg.get("panels")
+    if not isinstance(panels, list):
+        panels = []
+    panels = [p for p in panels if isinstance(p, dict)]
+    if not panels and as_str(cfg.get("panel_url")):
         panels = [{"name": name, "panel_url": cfg["panel_url"],
-                   "data_dir": cfg.get("data_dir") or os.path.join(inst, "data")}]
-    data_dir = cfg.get("data_dir") or os.path.join(inst, "data")
+                   "data_dir": as_str(cfg.get("data_dir"),
+                                      os.path.join(inst, "data"))}]
+    data_dir = as_str(cfg.get("data_dir"), os.path.join(inst, "data"))
     if not os.path.isabs(data_dir):
         data_dir = os.path.join(inst, data_dir)
     status = {}
     try:
-        status = json.load(open(os.path.join(data_dir, "status.json"),
-                                encoding="utf-8"))
+        with open(os.path.join(data_dir, "status.json"),
+                  encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            status = loaded
     except Exception:
         status = {}
     by_name = {}
-    for entry in status.get("panels") or []:
-        if isinstance(entry, dict) and entry.get("name"):
-            by_name[entry["name"]] = entry
-    interval = cfg.get("heartbeat_interval_sec") or 30
-    updated = status.get("updated_at") or 0
+    entries = status.get("panels")
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict) and as_str(entry.get("name")):
+                by_name[entry["name"]] = entry
+    interval = as_num(cfg.get("heartbeat_interval_sec"), 30) or 30
+    updated = as_num(status.get("updated_at"), 0)
     fresh = (not updated) or (time.time() - updated <= 3 * interval + 30)
     print("نمونهٔ نود %s: %d اتصال" % (name, len(panels)))
     if not panels:
         print("  └ هیچ اتصالی ثبت نشده است.")
     for panel in panels:
-        pname = panel.get("name") or "?"
-        purl = panel.get("panel_url") or "?"
-        pdata = panel.get("data_dir") or os.path.join(data_dir, "panels", pname)
+        pname = as_str(panel.get("name"), "?")
+        purl = as_str(panel.get("panel_url"), "?")
+        pdata = as_str(panel.get("data_dir"),
+                       os.path.join(data_dir, "panels", pname))
         if not os.path.isabs(pdata):
             pdata = os.path.join(inst, pdata)
-        join_file = panel.get("join_code_file") or os.path.join(pdata, "join-code")
+        join_file = as_str(panel.get("join_code_file"),
+                           os.path.join(pdata, "join-code"))
         if not os.path.isabs(join_file):
             join_file = os.path.join(inst, join_file)
         joined = (os.path.isfile(os.path.join(pdata, "node-credential.json"))
@@ -411,13 +437,17 @@ for inst in sorted(glob.glob(os.path.join(opt, "rmd-node-*"))):
                       os.path.join(data_dir, "node-credential.json"))))
         has_code = False
         try:
-            has_code = bool(open(join_file, encoding="utf-8").read().strip())
+            # Bounded read (round 13): existence of a code
+            # needs a few bytes, never the whole file.
+            with open(join_file, encoding="utf-8",
+                      errors="replace") as fh:
+                has_code = bool(fh.read(4096).strip())
         except Exception:
             has_code = False
         entry = by_name.get(pname)
-        if entry and fresh and entry.get("serving"):
+        if entry and fresh and entry.get("serving") is True:
             state = "فعال (تأییدشده و در حال سرویس)"
-        elif entry and fresh and entry.get("state"):
+        elif entry and fresh and as_str(entry.get("state")):
             state = {"serving": "فعال (تأییدشده و در حال سرویس)",
                       "pending_approval": "منتظر تأیید مدیر در پنل خودش",
                       "joining": "در حال اتصال به پنل خودش",
@@ -835,12 +865,19 @@ try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
     try:
         os.chown(tmp, st.st_uid, st.st_gid)
     except OSError:
         pass
     os.chmod(tmp, stat.S_IMODE(st.st_mode))
     os.replace(tmp, path)
+    dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 except Exception as exc:
     try:
         os.unlink(tmp)

@@ -215,79 +215,87 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case http.MethodPost:
-		var req struct {
-			DisplayName     string   `json:"display_name"`
-			Username        string   `json:"username"` // host-panel alias
-			Name            string   `json:"name"`     // v1 alias
-			ValidityDays    int      `json:"validity_days"`
-			Days            int      `json:"days"`         // host-panel alias
-			ClientLimit     int      `json:"client_limit"` // host-panel IP cap
-			MaxClients      int      `json:"max_clients"`
-			AllowedIPs      []string `json:"allowed_ips"`
-			QuotaLimitGB    float64  `json:"quota_limit_gb"`
-			QuotaResetCycle string   `json:"quota_reset_cycle"`
-			PolicyIDs       []string `json:"policy_ids"`
-			ProfilePlan     string   `json:"profile_plan"`
-			Note            string   `json:"note"`
-		}
-		if !decodeStrict(w, r, &req) {
-			return
-		}
-		if req.DisplayName == "" {
-			req.DisplayName = req.Username
-		}
-		if req.DisplayName == "" {
-			req.DisplayName = req.Name
-		}
-		if req.ValidityDays == 0 {
-			req.ValidityDays = req.Days
-		}
-		if req.ClientLimit == 0 {
-			req.ClientLimit = req.MaxClients
-		}
-		if strings.TrimSpace(req.DisplayName) == "" {
-			writeProblem(w, http.StatusBadRequest, "invalid_request", "display_name (or username) is required")
-			return
-		}
-		nonEmptyIPs := 0
-		for _, ip := range req.AllowedIPs {
-			if strings.TrimSpace(ip) != "" {
-				nonEmptyIPs++
-			}
-		}
-		if nonEmptyIPs > 1 {
-			writeProblem(w, http.StatusBadRequest, "invalid_request", "allowed_ips accepts at most one address per client")
-			return
-		}
-		client, err := a.clients.ProvisionClient(service.CreateClientRequest{
-			Name: req.DisplayName,
-			Days: req.ValidityDays,
-			// v1 accepted one `ip`; v2 takes the plural list and uses the first,
-			// because the storage model is still 1-IP-bound per account and a
-			// silent multi-IP create would be a lie.
-			IP:                firstNonEmpty(req.AllowedIPs),
-			TrafficLimitGB:    req.QuotaLimitGB,
-			TrafficResetCycle: req.QuotaResetCycle,
-			Note:              req.Note,
-			CustomPolicies:    req.PolicyIDs,
-			ProfilePlan:       req.ProfilePlan,
-			MaxClients:        req.ClientLimit,
+		a.idempotentClientCreate(w, r, func(w http.ResponseWriter) {
+			a.handleV2ClientsCreate(w, r)
 		})
-		if err != nil {
-			httpx.WriteClientError(w, err)
-			return
-		}
-		if err := a.bumpNode(client.NodeID); err != nil {
-			writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
-			return
-		}
-		w.Header().Set("Location", "/api/v2/clients/"+client.ID)
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(a.v2ViewToDTO(r, a.clients.ViewClient(client)))
 
 	default:
 		writeProblem(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET, HEAD or POST")
 	}
+}
+
+// handleV2ClientsCreate is the POST /api/v2/clients body, run
+// under the idempotency runner by handleV2Clients.
+func (a *API) handleV2ClientsCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DisplayName     string   `json:"display_name"`
+		Username        string   `json:"username"` // host-panel alias
+		Name            string   `json:"name"`     // v1 alias
+		ValidityDays    int      `json:"validity_days"`
+		Days            int      `json:"days"`         // host-panel alias
+		ClientLimit     int      `json:"client_limit"` // host-panel IP cap
+		MaxClients      int      `json:"max_clients"`
+		AllowedIPs      []string `json:"allowed_ips"`
+		QuotaLimitGB    float64  `json:"quota_limit_gb"`
+		QuotaResetCycle string   `json:"quota_reset_cycle"`
+		PolicyIDs       []string `json:"policy_ids"`
+		ProfilePlan     string   `json:"profile_plan"`
+		Note            string   `json:"note"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	if req.DisplayName == "" {
+		req.DisplayName = req.Username
+	}
+	if req.DisplayName == "" {
+		req.DisplayName = req.Name
+	}
+	if req.ValidityDays == 0 {
+		req.ValidityDays = req.Days
+	}
+	if req.ClientLimit == 0 {
+		req.ClientLimit = req.MaxClients
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		writeProblem(w, http.StatusBadRequest, "invalid_request", "display_name (or username) is required")
+		return
+	}
+	nonEmptyIPs := 0
+	for _, ip := range req.AllowedIPs {
+		if strings.TrimSpace(ip) != "" {
+			nonEmptyIPs++
+		}
+	}
+	if nonEmptyIPs > 1 {
+		writeProblem(w, http.StatusBadRequest, "invalid_request", "allowed_ips accepts at most one address per client")
+		return
+	}
+	client, err := a.clients.ProvisionClient(service.CreateClientRequest{
+		Name: req.DisplayName,
+		Days: req.ValidityDays,
+		// v1 accepted one `ip`; v2 takes the plural list and uses the first,
+		// because the storage model is still 1-IP-bound per account and a
+		// silent multi-IP create would be a lie.
+		IP:                firstNonEmpty(req.AllowedIPs),
+		TrafficLimitGB:    req.QuotaLimitGB,
+		TrafficResetCycle: req.QuotaResetCycle,
+		Note:              req.Note,
+		CustomPolicies:    req.PolicyIDs,
+		ProfilePlan:       req.ProfilePlan,
+		MaxClients:        req.ClientLimit,
+	})
+	if err != nil {
+		writeClientErr(w, err)
+		return
+	}
+	if err := a.bumpNode(client.NodeID); err != nil {
+		writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	w.Header().Set("Location", "/api/v2/clients/"+client.ID)
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(a.v2ViewToDTO(r, a.clients.ViewClient(client)))
 }
 
 // handleV2ClientItem: one client, actions under /actions/{name}.
@@ -332,7 +340,7 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 		}
 		updated, err := a.clients.UpdateClient(id, req.toService())
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if before != nil && before.NodeID != updated.NodeID {
@@ -353,7 +361,7 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 		before, _ := a.clients.GetClient(id)
 		// Round 12: delete + segment end in ONE transaction.
 		if err := a.deleteClientAtomic(id, before); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if before != nil {
@@ -441,7 +449,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 	switch action {
 	case "reset-traffic":
 		if err := a.clients.ResetClientTraffic(clientID); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if !bump() {
@@ -451,7 +459,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 	case "regenerate-uuid":
 		newUUID, err := a.clients.RegenerateUUID(clientID)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if !bump() {
@@ -461,7 +469,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 	case "regenerate-secret":
 		secret, err := a.clients.RegenerateRegisterSecret(clientID)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if !bump() {
@@ -484,7 +492,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			return
 		}
 		if err := a.clients.RenewClient(clientID, req.Days); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if !bump() {
@@ -515,7 +523,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			return
 		}
 		if _, err := a.clients.ToggleClient(clientID, enabled); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if !bump() {
@@ -540,7 +548,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			err = a.clients.RemoveClientIP(clientID, req.IP)
 		}
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if !bump() {

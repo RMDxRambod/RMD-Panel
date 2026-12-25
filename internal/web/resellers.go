@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"regexp"
@@ -228,6 +229,17 @@ func (ws *WebServer) resellerAllowedPlans(reseller *database.Reseller) []string 
 // must not both pass the check.
 var subDomainMu sync.Mutex
 
+// checkDaysCap bounds every day-count a reseller surface accepts
+// (round 13): int64(days)*86400 and time.Duration(days)*24h both
+// wrap for huge inputs, landing the expiry in the past instead
+// of failing. One cap, shared with the client service.
+func checkDaysCap(days int) error {
+	if days < 0 || days > service.MaxValidityDays {
+		return fmt.Errorf("مدت باید بین ۰ تا %d روز باشد", service.MaxValidityDays)
+	}
+	return nil
+}
+
 type resellerInput struct {
 	Username       string   `json:"username"`
 	Password       string   `json:"password"`
@@ -321,6 +333,9 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 	}
 	if in.MaxUsers < 0 || in.ExpiresAt < 0 || !validTrafficGB(in.TrafficCapGB) {
 		return nil, fmt.Errorf("سقف نماینده نامعتبر است")
+	}
+	if err := checkDaysCap(in.TrialDays); err != nil {
+		return nil, err
 	}
 	enabled := true
 	if in.Enabled != nil {
@@ -461,104 +476,41 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 	}
 }
 
-// deleteResellerCascade deletes the tenant, its wallet/ledger/
-// billing, its users and the gateways it owned (with their nodes,
-// join codes and any clients on those nodes). Data of other
-// tenants is untouched. Lists are gathered before the first
-// delete; deletions are best-effort and the first failure is
-// returned, so deleted:true is only ever reported after the full
-// cascade succeeded.
+// deleteResellerCascade deletes the tenant and everything it
+// owns ATOMICALLY (round 13): one bolt transaction in the
+// database layer (clients, billing segments, gateways/nodes/join
+// codes, wallet/ledger, sales-bot state, dangling node
+// assignments, the reseller row last). The old sequence of
+// independent deletes pressed on after a failure and removed
+// the reseller row over a partial cascade, so the leftovers
+// could never be retried (the route 404s once the row is gone).
+// Now a failure rolls everything back and the delete is simply
+// retryable; deleted:true is only reported after the full
+// cascade committed.
 func (ws *WebServer) deleteResellerCascade(reseller *database.Reseller, now int64) error {
-	clients, err := ws.db.ListClientsRaw()
-	if err != nil {
-		return err
-	}
-	gateways, err := ws.db.ListGateways()
-	if err != nil {
-		return err
-	}
-	txs, err := ws.db.ListResellerWalletTx(reseller.ID)
-	if err != nil {
-		return err
-	}
-	type ownedGateway struct {
-		gateway database.Gateway
-		nodes   []database.LogicalNode
-		codes   []database.GatewayJoinCode
-	}
-	var owned []ownedGateway
-	ownedNodeIDs := map[string]bool{}
-	for _, g := range gateways {
-		if g.OwnerResellerID != reseller.ID {
-			continue
-		}
-		nodes, err := ws.db.ListLogicalNodes(g.ID)
-		if err != nil {
-			return err
-		}
-		codes, err := ws.db.ListJoinCodes(g.ID)
-		if err != nil {
-			return err
-		}
-		for _, n := range nodes {
-			ownedNodeIDs[n.ID] = true
-		}
-		owned = append(owned, ownedGateway{gateway: g, nodes: nodes, codes: codes})
-	}
-	var first error
-	note := func(err error) {
-		if err != nil && first == nil {
-			first = err
-		}
-	}
-	// Round 12: clients + ended segments in ONE transaction,
-	// first; a failure aborts the cascade before anything else
-	// is deleted, so it stays retryable and no debt is erased
-	// by a crash between the two writes.
-	var clientIDs []string
-	for _, c := range clients {
-		if c.OwnerResellerID == reseller.ID || ownedNodeIDs[c.NodeID] {
-			clientIDs = append(clientIDs, c.ID)
-		}
-	}
-	if err := ws.db.DeleteClientsAndEndBilling(clientIDs, now, false); err != nil {
-		if ws.clients != nil {
-			ws.clients.Reload()
-		}
-		return err
-	}
-	for _, og := range owned {
-		for _, n := range og.nodes {
-			note(ws.db.DeleteLogicalNode(n.ID))
-		}
-		for _, code := range og.codes {
-			note(ws.db.DeleteJoinCode(code.ID))
-		}
-		note(ws.db.DeleteGateway(og.gateway.ID))
-	}
-	for _, tx := range txs {
-		note(ws.db.DeleteResellerWalletTx(tx.ID))
-	}
-	// The reseller's sales-bot state dies with the tenant; a
-	// leftover blob would resurrect its users/orders if the id
-	// were ever reused and bloats every backup until then. There
-	// is no setting-delete in the store API, so the record is
-	// cleared to an empty state under the sales lock (a scoped
-	// bot pass must not save it back afterwards).
+	// The sales lock is held across the transaction so a scoped
+	// bot pass cannot save the tenant's state back afterwards.
 	ws.salesBotMu.Lock()
-	note(ws.db.SetSetting(salesBotStateKey(reseller.ID), &salesBotState{}))
+	err := ws.db.DeleteResellerCascadeAtomic(reseller.ID,
+		salesBotStateKey(reseller.ID), &salesBotState{})
 	ws.salesBotMu.Unlock()
-	note(ws.pruneResellerAllowedNodeIDs(ownedNodeIDs))
-	note(ws.db.DeleteResellerWallet(reseller.ID))
-	note(ws.db.DeleteReseller(reseller.ID))
+	if err != nil {
+		return err
+	}
 	if ws.sessions != nil {
 		ws.sessions.DeleteForUser("reseller:" + reseller.ID)
 	}
-	note(ws.bumpAllGatewayConfigsErr(now))
+	// The delete has committed; a gateway-config bump failure
+	// must not report the cascade as failed (it cannot be
+	// retried — the tenant is gone). Log it; gateways re-pull on
+	// their next config version/heartbeat cycle.
+	if err := ws.bumpAllGatewayConfigsErr(now); err != nil {
+		log.Printf("[Resellers] gateway bump after deleting reseller %s failed: %v", reseller.ID, err)
+	}
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
-	return first
+	return nil
 }
 
 // updateReseller applies an admin reseller edit. Only fields in the
@@ -588,6 +540,9 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if (has("max_users") && in.MaxUsers < 0) || (has("expires_at") && in.ExpiresAt < 0) ||
 		(has("traffic_cap_gb") && !validTrafficGB(in.TrafficCapGB)) {
 		return fmt.Errorf("سقف نماینده نامعتبر است")
+	}
+	if err := checkDaysCap(in.TrialDays); err != nil {
+		return err
 	}
 	if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
 		return internalOpErr(err)
@@ -835,8 +790,11 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 	if in.MaxClients < 0 || in.MaxClients > 5 {
 		return fmt.Errorf("تعداد دستگاه هر کاربر باید بین ۱ تا ۵ باشد")
 	}
-	if !validTrafficGB(in.TrafficLimitGB) || in.Days < 0 {
+	if !validTrafficGB(in.TrafficLimitGB) {
 		return fmt.Errorf("حجم یا مدت کاربر نامعتبر است")
+	}
+	if err := checkDaysCap(in.Days); err != nil {
+		return err
 	}
 	wallet, active := ws.resellerWalletState(reseller, now, true)
 	mode := database.BillingLegacy
@@ -1123,6 +1081,10 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			if in.ExtendDays <= 0 {
 				in.ExtendDays = 30
 			}
+			if err := checkDaysCap(in.ExtendDays); err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 				return
@@ -1380,6 +1342,12 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 		if present("sub_theme_id") && in.SubThemeID != "" && !ws.themeExists(in.SubThemeID) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "تم پیدا نشد")
 			return
+		}
+		if present("bot_trial_days") {
+			if err := checkDaysCap(in.BotTrialDays); err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		if reseller.SubLocked {
 			brandChanged :=

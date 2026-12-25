@@ -527,6 +527,15 @@ type salesBotOrder struct {
 	// the sweep rejects the order and releases coupon + wallet
 	// share exactly once. Zero on legacy orders = CreatedAt+TTL.
 	PaymentExpiresAt int64 `json:"payment_expires_at,omitempty"`
+	// GatewayRate is the conversion rate snapshot at payment
+	// creation for rate-based gateways (NOWPayments
+	// toman_per_usd, Plisio toman_per_trx), round 13: verify
+	// judges the paid crypto amount against THIS rate, so an
+	// admin rate edit between create and callback can neither
+	// reject a correctly paid invoice nor accept an underpaid
+	// one. Zero on legacy orders (verify falls back to the
+	// configured rate, the only rate those orders ever had).
+	GatewayRate float64 `json:"gateway_rate,omitempty"`
 }
 
 type salesBotSubscription struct {
@@ -742,7 +751,9 @@ func pruneSalesBotState(st *salesBotState, now int64) {
 		}
 	}
 	for k, rec := range st.MiniAppIdem {
-		if rec.At > 0 && rec.At < now-86400 {
+		// Pending reservations never expire (round 13): dropping
+		// one would let its key execute a second time.
+		if !rec.Pending && rec.At > 0 && rec.At < now-86400 {
 			delete(st.MiniAppIdem, k)
 		}
 	}
@@ -766,6 +777,9 @@ func pruneSalesBotState(st *salesBotState, now int64) {
 		}
 		ages := make([]idemAge, 0, len(st.MiniAppIdem))
 		for k, rec := range st.MiniAppIdem {
+			if rec.Pending {
+				continue // never evicted (round 13)
+			}
 			ages = append(ages, idemAge{k, rec.At, rec.financial()})
 		}
 		// Tier 0: cheap. Tier 1: financial, not fresh. Tier 2:

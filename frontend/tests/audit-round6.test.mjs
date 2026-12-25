@@ -24,7 +24,10 @@ test('no href-less anchors; Field label; row names; confirms', () => {
   for (const f of ['src/pages/Guide.tsx','src/pages/Overview.tsx','src/pages/settings/NetworkTab.tsx','src/pages/BotWebPanel.tsx','src/pages/ApiGateway.tsx'])
     assert.doesNotMatch(read(f), /<a onClick/, f)
   const bot = read('src/pages/BotWebPanel.tsx')
-  assert.match(bot, /<label htmlFor=\{id\}>/)
+  // Round 13: htmlFor pointed at the antd wrapper div; the label
+  // now reaches the control itself via aria-labelledby.
+  assert.match(bot, /'aria-labelledby': id/)
+  assert.doesNotMatch(bot, /<label htmlFor=\{id\}>/)
   assert.match(bot, /aria-pressed=\{range === k\}/)
   assert.match(bot, /Enable gateway/)
   assert.doesNotMatch(bot, /'✅' : '❌'/)

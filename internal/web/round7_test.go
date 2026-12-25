@@ -117,7 +117,7 @@ func TestRound7MiniAppPins(t *testing.T) {
 		"function focusIdentity", "function restoreFocus",
 		"const focusSel = focusIdentity(document.activeElement);",
 		"clearDrafts={};\n  restoreFocus(focusSel);",
-		"wasDisabled.forEach((d,b)=>{ b.disabled = d; });\n    validateTopup();\n    restoreFocus(focusSel);",
+		"wasDisabled.forEach((d,b)=>{ b.disabled = d; });\n    validateTopup();\n    validatePanel();\n    restoreFocus(focusSel);",
 		"renewOff", "disabled aria-disabled=\"true\" data-renew=",
 		"if (S.dns_enabled === false){ msg(t(\"renewOff\")); return; }",
 		"if (dnsOff && renewClient)",

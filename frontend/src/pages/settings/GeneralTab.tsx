@@ -89,9 +89,9 @@ export default function GeneralTab() {
         {clientsList.error && !clientsList.data && (
           <LoadError error={clientsList.error} onRetry={() => void clientsList.refetch()} />
         )}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
-          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{t('clients.modeHint')}</Typography.Text>
-          <Space>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap', minWidth: 0 }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12.5, flex: '1 1 220px', minWidth: 0 }}>{t('clients.modeHint')}</Typography.Text>
+          <Space wrap>
             <Typography.Text>{!whitelistKnown ? '—' : whitelist ? t('clients.modeWhitelist') : t('clients.modePublic')}</Typography.Text>
             <Switch checked={whitelist} disabled={!whitelistKnown} loading={mode.isPending} onChange={onMode} aria-label={t('clients.modeTitle')} />
             <Typography.Text type="secondary">

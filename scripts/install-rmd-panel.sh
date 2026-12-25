@@ -35,6 +35,13 @@ umask 077
 # تنظیمات انتشار نهایی.
 # {arch} در آدرس با amd64 یا arm64 جایگزین می‌شود.
 # ------------------------------------------------------------------------------
+# RELEASE_TAG is pinned by the release workflow next to the
+# checksums (round 13): the binary comes from the exact
+# release this installer shipped in, never a moving
+# "latest" that flipped mid-download. Empty in the source
+# tree: resolve the latest tag once per attempt and retry
+# the resolve+download consistently on mismatch.
+RELEASE_TAG=""
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
 RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
 RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
@@ -79,7 +86,13 @@ HAD_UPDATE_UNITS=0
 # وضعیت گواهی IP را خود باینری اینجا می‌نویسد (قرارداد ثابت با باینری):
 # ip, state (valid|pending|failed|disabled), https, not_after,
 # last_attempt_at, last_error_fa, next_retry_at. گواهی کنارش <IP>.crt است.
-IP_CERT_STATUS_FILE="/opt/whiteprivatedns/certs/acme/ip-cert-status.json"
+# Round 13: ONE ACME directory for the panel install --
+# <install>/certs/acme, derived by the daemon from its
+# config path and inside the unit's ReadWritePaths. The
+# old legacy /opt/whiteprivatedns path meant a panel-only
+# install wrote status where nobody looked, and a leftover
+# legacy dir made the daemon write outside its sandbox.
+IP_CERT_STATUS_FILE="${INSTALL_DIR}/certs/acme/ip-cert-status.json"
 IP_CERT_FOUND=0
 IP_CERT_IP=""
 IP_CERT_STATE=""
@@ -230,8 +243,25 @@ require_real_backups_dir() {
 # meanwhile has different bytes and survives.
 OPERATION_GUARD_SNAPSHOT=""
 OPERATION_GUARD_ACQUIRED=0
-clear_operation_guard_if_unchanged() {
-    [ -n "${OPERATION_GUARD_SNAPSHOT}" ] || return 0
+# with_operation_guard_lock <fn>: run fn under the SAME
+# flock the Go daemon takes for guard check/create/
+# compare-delete (INSTALL_DIR/.update-operation.lock,
+# round 13). The shell compare-delete used to race the
+# daemon's acquire: read snapshot, daemon replaces guard,
+# shell deletes the NEW guard.
+with_operation_guard_lock() {
+    if command -v flock >/dev/null 2>&1 && [ -d "${INSTALL_DIR}" ] \
+        && [ ! -L "${INSTALL_DIR}/.update-operation.lock" ]; then
+        (
+            exec 8>>"${INSTALL_DIR}/.update-operation.lock" || exit 1
+            flock -w 30 8 || exit 1
+            "$@"
+        )
+    else
+        "$@"
+    fi
+}
+_clear_operation_guard_locked() {
     local current=""
     if [ -f "${INSTALL_DIR}/.update-operation.json" ] \
         && [ ! -L "${INSTALL_DIR}/.update-operation.json" ]; then
@@ -240,18 +270,40 @@ clear_operation_guard_if_unchanged() {
     if [ "${current}" = "${OPERATION_GUARD_SNAPSHOT}" ]; then
         rm -f "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true
     fi
+}
+clear_operation_guard_if_unchanged() {
+    [ -n "${OPERATION_GUARD_SNAPSHOT}" ] || return 0
+    with_operation_guard_lock _clear_operation_guard_locked || true
     OPERATION_GUARD_SNAPSHOT=""
 }
 acquire_shell_operation_guard() {
     [ "${OPERATION_GUARD_ACQUIRED}" = "1" ] && return 0
     [ -d "${INSTALL_DIR}" ] || return 0
     OPERATION_GUARD_ACQUIRED=1
+    # Snapshot-or-create under the shared guard flock so a
+    # daemon acquire cannot interleave (round 13). The
+    # snapshot travels back via a temp file because the
+    # locked section runs in a subshell.
+    local _snap_file
+    _snap_file="$(mktemp "${TMPDIR:-/tmp}/rmd-guard-snap.XXXXXX" 2>/dev/null || true)"
+    if [ -n "${_snap_file}" ]; then
+        OPERATION_GUARD_SNAP_FILE="${_snap_file}"
+        with_operation_guard_lock _acquire_shell_operation_guard_locked || true
+        OPERATION_GUARD_SNAPSHOT="$(cat "${_snap_file}" 2>/dev/null || true)"
+        rm -f "${_snap_file}"
+        return 0
+    fi
+    _acquire_shell_operation_guard_locked
+}
+_acquire_shell_operation_guard_locked() {
     local guard="${INSTALL_DIR}/.update-operation.json"
     if [ -L "${guard}" ]; then
         rm -f "${guard}" 2>/dev/null || true
     fi
     if [ -f "${guard}" ]; then
         OPERATION_GUARD_SNAPSHOT="$(cat "${guard}" 2>/dev/null || true)"
+        [ -n "${OPERATION_GUARD_SNAP_FILE:-}" ] \
+            && printf '%s' "${OPERATION_GUARD_SNAPSHOT}" > "${OPERATION_GUARD_SNAP_FILE}"
         return 0
     fi
     local content
@@ -264,6 +316,9 @@ acquire_shell_operation_guard() {
     elif [ -f "${guard}" ] && [ ! -L "${guard}" ]; then
         OPERATION_GUARD_SNAPSHOT="$(cat "${guard}" 2>/dev/null || true)"
     fi
+    [ -n "${OPERATION_GUARD_SNAP_FILE:-}" ] \
+        && printf '%s' "${OPERATION_GUARD_SNAPSHOT}" > "${OPERATION_GUARD_SNAP_FILE}"
+    return 0
 }
 arm_txn() {
     TXN_ARMED=1
@@ -1102,6 +1157,16 @@ sync_update_state() {
     # TO and failed_version is the version rolled back FROM, so
     # state, .prev and the running binary agree afterwards.
     local target_version="${SYNC_TARGET_VERSION:-${EXPECTED_PANEL_VERSION:-}}"
+    # Round 13: failed_version comes from the service-
+    # writable state file and lands in JSON unescaped; only
+    # a plain release version may pass.
+    case "${failed_version}" in
+        v[0-9]*.[0-9]*.[0-9]*|[0-9]*.[0-9]*.[0-9]*) : ;;
+        *) failed_version="" ;;
+    esac
+    case "${failed_version}" in
+        *[!A-Za-z0-9.-]*) failed_version="" ;;
+    esac
     if [ -n "${SYNC_FAILED_VERSION:-}" ]; then
         failed_version="${SYNC_FAILED_VERSION}"
     elif [ -n "${failed_version}" ] \
@@ -1304,14 +1369,70 @@ flock -w 900 9 || exit 1
 # arrived meanwhile queues behind it in the root-only dir and
 # is restored when this run ends; a queued request older than
 # a fresh REQUEST runs first (swap).
+# Spill slots (round 13): PROCESSING (orphaned claim) +
+# QUEUED + a fresh REQUEST can all exist at once. The old
+# shape then claimed REQUEST over PROCESSING, silently
+# destroying the orphaned request. Extra requests now park
+# in unique spill files in the root-only dir, in arrival
+# order, and restore_queued promotes QUEUED then the
+# oldest spill -- no request is ever overwritten.
+spill_request() { # move REQUEST to the next free spill slot
+    local n=1 slot
+    while [ "${n}" -le 16 ]; do
+        slot="${ENV_DIR}/.update-request.queued.${n}"
+        if [ ! -e "${slot}" ] && [ ! -L "${slot}" ]; then
+            mv -f "${REQUEST}" "${slot}" && return 0
+            return 1
+        fi
+        n=$((n + 1))
+    done
+    return 1
+}
 restore_queued() {
-    if [ -f "${QUEUED}" ] && [ ! -L "${QUEUED}" ] && [ ! -e "${REQUEST}" ]; then
+    if [ ! -e "${REQUEST}" ] && [ -f "${QUEUED}" ] && [ ! -L "${QUEUED}" ]; then
         mv -f "${QUEUED}" "${REQUEST}" 2>/dev/null || true
+    fi
+    if [ ! -e "${QUEUED}" ]; then
+        local n=1 slot
+        while [ "${n}" -le 16 ]; do
+            slot="${ENV_DIR}/.update-request.queued.${n}"
+            if [ -f "${slot}" ] && [ ! -L "${slot}" ]; then
+                mv -f "${slot}" "${QUEUED}" 2>/dev/null || true
+                break
+            fi
+            n=$((n + 1))
+        done
+    fi
+    # If REQUEST is still absent (QUEUED was empty), promote
+    # the spill that just became QUEUED in the same pass.
+    if [ ! -e "${REQUEST}" ] && [ -f "${QUEUED}" ] && [ ! -L "${QUEUED}" ]; then
+        mv -f "${QUEUED}" "${REQUEST}" 2>/dev/null || true
+        restore_queued_spill_only
+    fi
+}
+restore_queued_spill_only() {
+    if [ ! -e "${QUEUED}" ]; then
+        local n=1 slot
+        while [ "${n}" -le 16 ]; do
+            slot="${ENV_DIR}/.update-request.queued.${n}"
+            if [ -f "${slot}" ] && [ ! -L "${slot}" ]; then
+                mv -f "${slot}" "${QUEUED}" 2>/dev/null || true
+                break
+            fi
+            n=$((n + 1))
+        done
     fi
 }
 if [ -f "${PROCESSING}" ] && [ ! -L "${PROCESSING}" ]; then
-    if [ -f "${REQUEST}" ] && [ ! -L "${REQUEST}" ] && [ ! -e "${QUEUED}" ]; then
-        mv -f "${REQUEST}" "${QUEUED}" 2>/dev/null || true
+    if [ -f "${REQUEST}" ] && [ ! -L "${REQUEST}" ]; then
+        if [ ! -e "${QUEUED}" ]; then
+            mv -f "${REQUEST}" "${QUEUED}" 2>/dev/null || true
+        else
+            spill_request || {
+                echo "rmd-panel update helper: request queue is full; nothing was overwritten" >&2
+                exit 1
+            }
+        fi
     fi
     if [ ! -e "${REQUEST}" ]; then
         echo "rmd-panel update helper: resuming claimed request left by an interrupted helper" >&2
@@ -1319,9 +1440,11 @@ if [ -f "${PROCESSING}" ] && [ ! -L "${PROCESSING}" ]; then
     fi
 elif [ -f "${QUEUED}" ] && [ ! -L "${QUEUED}" ]; then
     if [ -f "${REQUEST}" ] && [ ! -L "${REQUEST}" ]; then
-        mv -f "${REQUEST}" "${QUEUED}.swap" 2>/dev/null \
-            && mv -f "${QUEUED}" "${REQUEST}" 2>/dev/null \
-            && mv -f "${QUEUED}.swap" "${QUEUED}" 2>/dev/null || true
+        # Older QUEUED runs first; the fresh REQUEST parks
+        # in a unique spill slot (never a fixed .swap name
+        # a leftover could be overwritten through).
+        spill_request \
+            && mv -f "${QUEUED}" "${REQUEST}" 2>/dev/null || true
     elif [ ! -e "${REQUEST}" ]; then
         mv -f "${QUEUED}" "${REQUEST}" || exit 1
     fi
@@ -1337,6 +1460,16 @@ if [ ! -f "${REQUEST}" ]; then
 fi
 # Claim atomically into the root-only dir: after this the
 # unprivileged daemon cannot change what will be executed.
+if [ -e "${PROCESSING}" ] || [ -L "${PROCESSING}" ]; then
+    # A claim appeared meanwhile: park this request in the
+    # queue instead of overwriting the claim (round 13).
+    if [ ! -e "${QUEUED}" ]; then
+        mv -f "${REQUEST}" "${QUEUED}" 2>/dev/null || true
+    else
+        spill_request || true
+    fi
+    exit 0
+fi
 mv -f "${REQUEST}" "${PROCESSING}" || exit 0
 chmod 0600 "${PROCESSING}"
 # Guard ownership (round 11): only the exact guard record
@@ -1348,13 +1481,21 @@ if [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ]; then
 fi
 clear_operation() {
     [ -n "${OPERATION_SNAPSHOT}" ] || return 0
-    local current=""
-    if [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ]; then
-        current="$(cat "${OPERATION}" 2>/dev/null || true)"
-    fi
-    if [ "${current}" = "${OPERATION_SNAPSHOT}" ]; then
-        rm -f "${OPERATION}"
-    fi
+    # Compare-delete under the SAME flock the daemon takes
+    # for guard acquire (round 13): without it the daemon
+    # could replace the guard between read and rm and this
+    # helper would delete the new operation's guard.
+    (
+        exec 8>>"${INSTALL_DIR}/.update-operation.lock" || exit 0
+        flock -w 30 8 || exit 0
+        current=""
+        if [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ]; then
+            current="$(cat "${OPERATION}" 2>/dev/null || true)"
+        fi
+        if [ "${current}" = "${OPERATION_SNAPSHOT}" ]; then
+            rm -f "${OPERATION}"
+        fi
+    )
     OPERATION_SNAPSHOT=""
 }
 action="$(sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "${PROCESSING}" | head -n 1)"
@@ -1648,7 +1789,7 @@ rollback)
         "${INSTALL_DIR}/backups/pre-update-"*)
             backup_name="${backup_dir#"${INSTALL_DIR}/backups/"}"
             case "${backup_name}" in
-                */*|*..*|"") backup_dir="" ;;
+                */*|*..*|""|*[!A-Za-z0-9._-]*) backup_dir="" ;;
             esac ;;
         *) backup_dir="" ;;
     esac
@@ -2246,17 +2387,6 @@ case "${RELEASE_URL}" in
     https://*) : ;;
     *) die "آدرس دانلود باید با https:// شروع شود." ;;
 esac
-DOWNLOAD_URL="${RELEASE_URL//\{arch\}/${ARCH}}"
-info "در حال دانلود پنل (${ARCH})…"
-curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
-    --max-filesize 268435456 \
-    --speed-limit 1024 --speed-time 60 \
-    --proto '=https' --tlsv1.2 \
-    -o "${TMP_BIN}" "${DOWNLOAD_URL}" \
-    || die "دانلود پنل ناموفق بود. اینترنت سرور را بررسی کنید و دوباره اجرا کنید."
-[ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ دوباره اجرا کنید."
-ok "دانلود تمام شد."
-
 # checksum انتشار اجباری و ثابت است؛ برای هر معماری جداگانه داخل اسکریپت
 # ثبت شده و هیچ ورودی‌ای جای آن را نمی‌گیرد.
 [ -n "${RELEASE_SHA256}" ] || die "checksum انتشار برای معماری ${ARCH} تنظیم نشده است؛ فایل نصب نشد."
@@ -2266,9 +2396,53 @@ case "${EXPECTED_SHA}" in
         die "مقدار checksum (sha256) معتبر نیست." ;;
 esac
 [ "${#EXPECTED_SHA}" -eq 64 ] || die "مقدار checksum (sha256) باید ۶۴ نویسه باشد."
-ACTUAL_SHA="$(sha256sum "${TMP_BIN}" | awk '{print $1}')"
+# Round 13: binary from the exact release this installer
+# shipped in (RELEASE_TAG pinned beside the checksums);
+# empty tag resolves latest once per attempt via
+# panel-version.json and retries resolve+download
+# consistently on mismatch. Checksum never weakened.
+ACTUAL_SHA=""
+_dl_attempt=0
+while [ "${_dl_attempt}" -lt 3 ]; do
+    _dl_attempt=$((_dl_attempt + 1))
+    _dl_tag="${RELEASE_TAG}"
+    if [ -z "${_dl_tag}" ]; then
+        _ver_json="$(mktemp /tmp/rmd-version.XXXXXX)"
+        if curl -fsSL --connect-timeout 15 --max-time 60 \
+                --max-filesize 1048576 --proto '=https' --tlsv1.2 \
+                -o "${_ver_json}" \
+                "https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/panel-version.json" 2>/dev/null; then
+            _ver="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "${_ver_json}" | head -n 1)"
+            case "${_ver}" in
+                [0-9]*.[0-9]*.[0-9]*) _dl_tag="v${_ver}" ;;
+            esac
+        fi
+        rm -f "${_ver_json}"
+    fi
+    case "${_dl_tag}" in
+        v[0-9]*.[0-9]*.[0-9]*)
+            DOWNLOAD_URL="https://github.com/RMDxRambod/RMD-Panel/releases/download/${_dl_tag}/rmd-panel-linux-${ARCH}" ;;
+        *)
+            DOWNLOAD_URL="${RELEASE_URL//\{arch\}/${ARCH}}" ;;
+    esac
+    info "در حال دانلود پنل (${ARCH}${_dl_tag:+، ریلیز ${_dl_tag}})…"
+    curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
+        --max-filesize 268435456 \
+        --speed-limit 1024 --speed-time 60 \
+        --proto '=https' --tlsv1.2 \
+        -o "${TMP_BIN}" "${DOWNLOAD_URL}" \
+        || die "دانلود پنل ناموفق بود. اینترنت سرور را بررسی کنید و دوباره اجرا کنید."
+    [ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ دوباره اجرا کنید."
+    ACTUAL_SHA="$(sha256sum "${TMP_BIN}" | awk '{print $1}')"
+    [ "${ACTUAL_SHA}" = "${EXPECTED_SHA}" ] && break
+    if [ "${_dl_attempt}" -lt 3 ]; then
+        warn "checksum باینری با ریلیز این نصب‌کننده نمی‌خواند (ممکن است ریلیز تازه وسط دانلود منتشر شده باشد)؛ تلاش دوبارهٔ یکدست…"
+        sleep 2
+    fi
+done
+ok "دانلود تمام شد."
 if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
-    die "checksum فایل دانلودشده با مقدار مورد انتظار یکی نیست؛ فایل نصب نشد. دوباره اجرا کنید و اگر باز هم خطا بود به پشتیبانی اطلاع دهید."
+    die "checksum فایل دانلودشده با مقدار مورد انتظار یکی نیست؛ فایل نصب نشد. دستور نصب را دوباره اجرا کنید تا نصب‌کننده و باینری از یک ریلیز بیایند."
 fi
 ok "checksum فایل درست است."
 
@@ -2293,6 +2467,28 @@ fi
 
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0750 "${INSTALL_DIR}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 "${INSTALL_DIR}/certs"
+install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 "${INSTALL_DIR}/certs/acme"
+# ACME migration (round 13): certificates issued under the
+# legacy /opt/whiteprivatedns/certs/acme move (copy, never
+# symlink) into the panel's own certs/acme -- the one
+# directory the daemon now uses, inside ReadWritePaths.
+# Existing panel certs win; legacy files are left in place.
+if [ -d /opt/whiteprivatedns/certs/acme ] \
+    && [ ! -L /opt/whiteprivatedns/certs/acme ] \
+    && [ ! -L "${INSTALL_DIR}/certs" ]; then
+    install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 \
+        "${INSTALL_DIR}/certs/acme"
+    for _acme_f in /opt/whiteprivatedns/certs/acme/*; do
+        [ -f "${_acme_f}" ] && [ ! -L "${_acme_f}" ] || continue
+        _acme_base="$(basename "${_acme_f}")"
+        case "${_acme_base}" in *[!A-Za-z0-9._-]*) continue ;; esac
+        if [ ! -e "${INSTALL_DIR}/certs/acme/${_acme_base}" ]; then
+            safe_copy "${_acme_f}" \
+                "${INSTALL_DIR}/certs/acme/${_acme_base}" 0600 \
+                "${SERVICE_USER}:${SERVICE_USER}" || true
+        fi
+    done
+fi
 install -d -o root -g "${SERVICE_USER}" -m 0750 "${ENV_DIR}"
 
 # فضای دیسک لازم پیش از بکاپ و توقف سرویس محاسبه می‌شود (دور ۸):
@@ -2513,12 +2709,11 @@ if want_domain is not None:
     if tls.get("domain") != new_domain:
         tls["domain"] = new_domain
         changed = True
-    # auto_cert stays on in both modes: domain mode issues the domain
-    # certificate, IP mode issues the short-lived certificate for the
-    # server IP itself. An update with no --ip on an existing IP
-    # install lands here with ip_mode inferred, so it only turns
-    # issuance on and changes nothing else about that install.
-    if tls.get("auto_cert") is not True:
+    # Round 13: auto_cert is only forced on when the
+    # operator explicitly asked for a domain/IP change in
+    # this run. A plain update used to flip an operator's
+    # deliberate auto_cert=false back to True every time.
+    if change_requested and tls.get("auto_cert") is not True:
         tls["auto_cert"] = True
         changed = True
     # ip_mode is the explicit opt-in that lets the binary bind 0.0.0.0
@@ -2536,12 +2731,19 @@ try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
     try:
         os.chown(tmp, st.st_uid, st.st_gid)
     except OSError:
         pass  # ownership is best-effort; removal must not fail over it
     os.chmod(tmp, stat.S_IMODE(st.st_mode))
     os.replace(tmp, path)
+    dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 except Exception:
     try:
         os.unlink(tmp)
@@ -2664,14 +2866,47 @@ if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
     fi
     # The legacy service-writable marker is never read again.
     rm -f "${INSTALL_DIR}/.resolv-backup"
-    if [ ! -f /etc/systemd/resolved.conf.d/rmd-panel.conf ]; then
+    # Self-healing resolver (round 13): idempotent on every
+    # run, not only first takeover. A drop-in left behind
+    # with a broken resolv.conf (stub symlink, missing,
+    # empty, only the dead 127.0.0.53 stub) is repaired
+    # atomically; a valid operator resolv.conf is kept.
+    _dropin_changed=0
+    install -d -m 0755 /etc/systemd/resolved.conf.d
+    if [ ! -f /etc/systemd/resolved.conf.d/rmd-panel.conf ] \
+        || ! grep -qx 'DNSStubListener=no' \
+            /etc/systemd/resolved.conf.d/rmd-panel.conf 2>/dev/null; then
+        _dropin_tmp="$(mktemp /etc/systemd/resolved.conf.d/.rmd-panel.XXXXXX)" \
+            || die "فایل drop-in مربوط به systemd-resolved ساخته نشد؛ نصب متوقف شد."
+        printf '[Resolve]\nDNSStubListener=no\n' > "${_dropin_tmp}"
+        chmod 0644 "${_dropin_tmp}"
+        atomic_replace "${_dropin_tmp}" \
+            /etc/systemd/resolved.conf.d/rmd-panel.conf \
+            || die "فایل drop-in مربوط به systemd-resolved ثبت نشد؛ نصب متوقف شد."
+        _dropin_changed=1
+    fi
+    _resolv_broken=0
+    if [ -L /etc/resolv.conf ] || [ ! -f /etc/resolv.conf ]; then
+        _resolv_broken=1
+    elif ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+[^[:space:]]+' \
+            /etc/resolv.conf 2>/dev/null; then
+        _resolv_broken=1
+    elif ! grep -E '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf \
+            | grep -qvE 'nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)'; then
+        _resolv_broken=1
+    fi
+    if [ "${_resolv_broken}" = "1" ]; then
+        _resolv_tmp="$(mktemp /etc/.resolv.conf.XXXXXX)" \
+            || die "فایل موقت resolv.conf ساخته نشد؛ نصب متوقف شد."
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' \
+            > "${_resolv_tmp}"
+        chmod 0644 "${_resolv_tmp}"
+        atomic_replace "${_resolv_tmp}" /etc/resolv.conf \
+            || die "resolv.conf ثبت نشد؛ نصب متوقف شد."
+        info "resolv.conf خراب بود و با nameserverهای سالم به‌صورت اتمیک اصلاح شد."
+    fi
+    if [ "${_dropin_changed}" = "1" ]; then
         info "آزادکردن پورت ۵۳ از systemd-resolved…"
-        install -d -m 0755 /etc/systemd/resolved.conf.d
-        printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/rmd-panel.conf
-        chmod 0644 /etc/systemd/resolved.conf.d/rmd-panel.conf
-        rm -f /etc/resolv.conf
-        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > /etc/resolv.conf
-        chmod 0644 /etc/resolv.conf
         systemctl restart systemd-resolved || warn "ری‌استارت systemd-resolved ناموفق بود؛ اگر پنل بالا نیامد پورت ۵۳ را بررسی کنید."
         ok "پورت ۵۳ آزاد شد."
     fi

@@ -741,7 +741,11 @@ func apiKeyView(k database.PublicAPIKey) map[string]any {
 // sensitiveKeyScopes: any write scope (or admin) makes a key a
 // durable mutation credential. Gating only literal "admin" let a
 // stolen session mint a near-full key (every write scope) with no
-// reauth at all.
+// reauth at all. Round 13: creating or rotating ANY key — even a
+// read-only one — requires reauth from a session, because even a
+// read key is a durable credential that outlives the session and
+// reads subscriber data; sensitiveKeyScopes now only decides the
+// scope-upgrade (PATCH) gate.
 func sensitiveKeyScopes(scopes []string) bool {
 	for _, s := range scopes {
 		if s != publicapi.ScopeRead {
@@ -751,9 +755,9 @@ func sensitiveKeyScopes(scopes []string) bool {
 	return false
 }
 
-// requireAdminKeyReauth gates minting/rotating/upgrading a
-// write-capable key from a dashboard SESSION: a stolen session
-// must not silently mint a durable full-access credential.
+// requireAdminKeyReauth gates minting/rotating/upgrading a key
+// from a dashboard SESSION: a stolen session must not silently
+// mint a durable credential of any scope, read-only included.
 // Master/admin keys already are that credential and skip reauth.
 func (ws *WebServer) requireAdminKeyReauth(w http.ResponseWriter, ident *pubIdentity, password, code string) bool {
 	if ident == nil || !ident.Session {
@@ -781,9 +785,15 @@ func (ws *WebServer) requireAdminKeyReauth(w http.ResponseWriter, ident *pubIden
 		}
 	}
 	if !ok {
-		tracker.RecordFailure(key)
+		// Only an actual guess spends the budget, exactly like
+		// requireSensitiveReauth: an empty submission is a
+		// missing-credential refusal, not a guess, and must not
+		// lock the real admin out.
+		if strings.TrimSpace(password) != "" {
+			tracker.RecordFailure(key)
+		}
 		pubErr(w, http.StatusUnauthorized, "reauth_required",
-			"current_password (and two-factor code when enabled) is required to create or rotate a write-capable key")
+			"current_password (and two-factor code when enabled) is required to create or rotate an API key")
 		return false
 	}
 	tracker.RecordSuccess(key)
@@ -829,8 +839,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 				pubErr(w, http.StatusBadRequest, "invalid_request", "rate_per_min out of range")
 				return
 			}
-			if sensitiveKeyScopes(scopes) &&
-				!ws.requireAdminKeyReauth(w, ident, in.CurrentPassword, in.Code) {
+			if !ws.requireAdminKeyReauth(w, ident, in.CurrentPassword, in.Code) {
 				return
 			}
 			if strings.TrimSpace(in.Name) == "" {
@@ -901,16 +910,12 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 		if body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10)); len(body) > 0 {
 			_ = json.Unmarshal(body, &rin)
 		}
-		if ident != nil && ident.Session {
-			st := ws.db.LoadPublicAPIState()
-			for _, k := range st.Keys {
-				if k.ID == id && sensitiveKeyScopes(k.Scopes) {
-					if !ws.requireAdminKeyReauth(w, ident, rin.CurrentPassword, rin.Code) {
-						return
-					}
-					break
-				}
-			}
+		// Rotation mints a fresh durable credential whatever the
+		// scopes — read-only included (round 13) — so a session
+		// always reauths. requireAdminKeyReauth itself skips
+		// master/admin-key callers.
+		if !ws.requireAdminKeyReauth(w, ident, rin.CurrentPassword, rin.Code) {
+			return
 		}
 		raw := publicapi.GenerateKey()
 		var found *database.PublicAPIKey

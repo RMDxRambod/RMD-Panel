@@ -107,6 +107,9 @@ jobs:
           ARM64_SHA="$(sha256sum dist/rmd-panel-linux-arm64 | cut -d' ' -f1)"
           sed -i "s/^RELEASE_SHA256_AMD64=.*/RELEASE_SHA256_AMD64=\"$AMD64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
           sed -i "s/^RELEASE_SHA256_ARM64=.*/RELEASE_SHA256_ARM64=\"$ARM64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
+          sed -i "s/^RELEASE_TAG=.*/RELEASE_TAG=\"$GITHUB_REF_NAME\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
+          grep -q "^RELEASE_TAG=\"$GITHUB_REF_NAME\"" dist/install-rmd-panel.sh
+          grep -q "^RELEASE_TAG=\"$GITHUB_REF_NAME\"" dist/install-rmd-node.sh
           # cPanel host package: runtime files only, no tests/screenshots.
           zip -r dist/RMD-PANEL-Host-cPanel.zip panel-host/app.py panel-host/dns_sales.py panel-host/miniapp.py panel-host/gateways.py panel-host/passenger_wsgi.py panel-host/admin_cli.py panel-host/requirements.txt panel-host/README.fa.md panel-host/BOT-README.fa.md panel-host/assets
           cd dist

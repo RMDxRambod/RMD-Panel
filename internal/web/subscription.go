@@ -3,7 +3,6 @@ package web
 import (
 	"fmt"
 	"net"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -459,14 +458,13 @@ func (ws *WebServer) validateSubscriptionCertificate() string {
 }
 
 // acmeDir names where this daemon's embedded ACME client stores issued
-// pairs. It mirrors the layout choice in cmd/whiteprivatedns/main.go: under
-// /opt/whiteprivatedns when installed, beside the working directory otherwise.
+// pairs. Round 13: one unified layout derived from the config directory
+// (<install>/certs/acme), set on the manager by main; the fallback is the
+// same relative path, never the legacy /opt/whiteprivatedns tree whose
+// mere existence used to hijack issuance outside the unit sandbox.
 func (ws *WebServer) acmeDir() string {
 	if ws.acmeManager != nil && ws.acmeManager.CertDir != "" {
 		return ws.acmeManager.CertDir
-	}
-	if _, err := os.Stat("/opt/whiteprivatedns"); err == nil {
-		return "/opt/whiteprivatedns/certs/acme"
 	}
 	return "certs/acme"
 }

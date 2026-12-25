@@ -36,8 +36,15 @@ echo "======================================================"
 echo " Requesting Let's Encrypt SSL Certificate for: $DOMAIN"
 echo "======================================================"
 
-mkdir -p "$DEST_DIR"
-chmod 700 "$DEST_DIR" 2>/dev/null || true
+if [ ! -d "$DEST_DIR" ]; then
+  mkdir -p "$DEST_DIR"
+  # Only a directory we just created gets tightened
+  # (round 13): an operator-supplied existing DEST_DIR
+  # (e.g. /etc/ssl) must not be chmod 700'd.
+  chmod 700 "$DEST_DIR" 2>/dev/null || true
+elif [ "$DEST_DIR" = "/opt/whiteprivatedns/certs" ]; then
+  chmod 700 "$DEST_DIR" 2>/dev/null || true
+fi 2>/dev/null || true
 # Pre-tighten an existing key BEFORE acme.sh overwrites it
 # (round 9): --install-cert into a 0644 key.pem left the new
 # private key world-readable until the final chmod. A planted
@@ -133,7 +140,11 @@ restore_service() {
         systemctl start whiteprivatedns >/dev/null 2>&1 || true
     fi
 }
+# Round 13: Ctrl+C / SIGTERM mid-issuance must also put
+# the service back; cleanup is idempotent via SERVICE_STOPPED.
 trap restore_service EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # No --force on purpose. A valid, not-near-expiry certificate makes --issue a
 # no-op ("Skip. So next time use --force"), which is exactly what a re-run of

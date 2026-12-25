@@ -49,7 +49,10 @@ function previewVars(style: ThemeStyle): CSSProperties {
     '--sunken': mix(style.bg, style.fg, 92), '--line': mix(style.accent, 'transparent', 34),
     '--line-soft': mix(style.muted, 'transparent', 30), '--ink': style.fg, '--ink-dim': style.muted,
     '--ink-body': mix(style.fg, style.bg, 86), '--cyan': style.accent,
-    '--cyan-deep': mix(style.accent, 'black', 68), '--on-accent': onAccentText(style.accent),
+    // Same direction rule as themeCSSFor: the gradient's far end
+    // moves away from the button text colour.
+    '--cyan-deep': onAccentText(style.accent) === '#041016' ? mix(style.accent, 'white', 78) : mix(style.accent, 'black', 68),
+    '--on-accent': onAccentText(style.accent),
     '--radius': style.radius,
   } as CSSProperties
 }
@@ -70,7 +73,7 @@ function Preview({ style, fa }: { style: ThemeStyle; fa: boolean }) {
         <div style={{ fontWeight: 700, fontSize: style.family === 'clock' ? 24 : 18, color: 'var(--ink-body)' }}>
           {fa ? 'فعال' : 'Active'} · 30 {fa ? 'روز' : 'days'}
         </div>
-        <div style={{ marginTop: 10, background: 'var(--cyan)', color: 'var(--on-accent)', borderRadius: 999, textAlign: 'center', padding: '6px 0', fontWeight: 700 }}>
+        <div style={{ marginTop: 10, background: 'linear-gradient(135deg, var(--cyan), var(--cyan-deep))', color: 'var(--on-accent)', borderRadius: 999, textAlign: 'center', padding: '6px 0', fontWeight: 700 }}>
           {fa ? 'ثبت آی‌پی من' : 'Register my IP'}
         </div>
       </div>

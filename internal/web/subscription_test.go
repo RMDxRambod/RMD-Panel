@@ -484,7 +484,8 @@ func TestPortalThemeCSSEmptyRendersNothing(t *testing.T) {
 	if strings.Count(w.Body.String(), "<style>") != 1 {
 		t.Error("an empty theme rendered a theme style element")
 	}
-	if !strings.Contains(w.Body.String(), "<style>:root{--accent:") {
+	// Round 13: the neon block is scoped away from the light theme.
+	if !strings.Contains(w.Body.String(), "<style>:root:not([data-theme='light']){--accent:") {
 		t.Error("the neon variable block is missing")
 	}
 	if strings.Contains(w.Body.String(), "&lt;style&gt;") {

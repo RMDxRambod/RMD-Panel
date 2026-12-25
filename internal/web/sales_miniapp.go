@@ -51,9 +51,15 @@ type miniAppIdemRecord struct {
 	// evicted last: a flood of cheap actions (accept_rules,
 	// ticket replies) must never push a purchase record out of
 	// the cap and let its key replay as a second charge.
-	Financial bool           `json:"financial,omitempty"`
-	Response  map[string]any `json:"response"`
-	At        int64          `json:"at"`
+	Financial bool `json:"financial,omitempty"`
+	// Pending marks a reservation stored BEFORE the action ran
+	// (round 13): a crash between the money move and the final
+	// record leaves this behind, and a retry with the same key
+	// is refused instead of executing a second time. It is
+	// never evicted early and carries no response yet.
+	Pending  bool           `json:"pending,omitempty"`
+	Response map[string]any `json:"response,omitempty"`
+	At       int64          `json:"at"`
 }
 
 // Money-moving mini-app actions; everything else mutating
@@ -115,7 +121,7 @@ func miniAppIdemSanitized(resp map[string]any) map[string]any {
 func miniAppIdemStore(records map[string]miniAppIdemRecord, key string, rec miniAppIdemRecord, now int64) bool {
 	rec.Response = miniAppIdemSanitized(rec.Response)
 	for k, r := range records {
-		if r.At > 0 && r.At < now-86400 {
+		if !r.Pending && r.At > 0 && r.At < now-86400 {
 			delete(records, k)
 			continue
 		}
@@ -138,7 +144,9 @@ func miniAppIdemStore(records map[string]miniAppIdemRecord, key string, rec mini
 		oldestKey, found := "", false
 		var oldestAt int64
 		for k, r := range records {
-			if !match(k, r) {
+			// A pending reservation is never evicted (round 13):
+			// dropping it would let its key execute a second time.
+			if r.Pending || !match(k, r) {
 				continue
 			}
 			if !found || r.At < oldestAt || (r.At == oldestAt && k < oldestKey) {
@@ -539,9 +547,17 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 	// Idempotency: mandatory for mutating actions, bound to the
 	// exact body. Same key+body replays the stored response (with
 	// fresh state); same key, different body is a conflict.
+	// Round 13: the record is RESERVED (pending) and persisted
+	// before the action runs — the old shape stored it after, so
+	// a crash between the money move and the record let a retry
+	// execute twice — and a resolvable failure (wallet_low,
+	// price_changed, coupon, …) is not cached, so fixing the
+	// cause and retrying with the same key executes instead of
+	// replaying the failure forever.
 	mutating := miniAppMutatingActions[req.Action]
 	idemKey := strings.TrimSpace(req.IdempotencyKey)
 	bodyHash := ""
+	storeKey := ""
 	if mutating {
 		if idemKey == "" || len(idemKey) > 128 {
 			fail("idempotency_key_required")
@@ -552,11 +568,20 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		bindReq.InitData, bindReq.SessionToken = "", ""
 		bindRaw, _ := json.Marshal(bindReq)
 		bodyHash = miniAppHash(string(bindRaw))
-		storeKey := strconv.FormatInt(u.ID, 10) + "|" + idemKey
+		storeKey = strconv.FormatInt(u.ID, 10) + "|" + idemKey
 		if rec, seen := rt.state.MiniAppIdem[storeKey]; seen {
 			if rec.BodyHash != bodyHash {
 				writeJSON(http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_conflict",
 					"message": shopText(lang, "این درخواست قبلاً با مشخصات دیگری ثبت شده است.", "This request was already recorded with different details.")})
+				return
+			}
+			if rec.Pending {
+				// A previous attempt reserved this key and never
+				// pinned its outcome (crash mid-action): the money
+				// may already have moved, so refuse rather than
+				// execute a second time.
+				writeJSON(http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_pending",
+					"message": shopText(lang, "این درخواست قبلاً ثبت شده و نتیجه‌اش مشخص نیست؛ وضعیت سفارش‌ها را بررسی کنید و اگر لازم بود با پشتیبانی در تماس باشید.", "This request was already recorded and its outcome is unknown; check your orders and contact support if needed.")})
 				return
 			}
 			// Stored responses carry no state/pay_url/note;
@@ -594,26 +619,6 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSON(http.StatusOK, payload)
 			return
 		}
-		defer func() {
-			if captured == nil || capturedStatus != http.StatusOK {
-				return
-			}
-			// The rules gate refusal is not an executed action:
-			// storing it would replay "rules_required" for this
-			// key even after the buyer accepts the rules.
-			if captured["error"] == "rules_required" {
-				return
-			}
-			if rt.state.MiniAppIdem == nil {
-				rt.state.MiniAppIdem = map[string]miniAppIdemRecord{}
-			}
-			miniAppIdemStore(rt.state.MiniAppIdem, storeKey, miniAppIdemRecord{
-				UserID: u.ID, BodyHash: bodyHash, Action: req.Action,
-				Financial: miniAppFinancialActions[req.Action],
-				Response:  miniAppIdemSanitized(captured), At: now.Unix(),
-			}, now.Unix())
-			rt.saveState()
-		}()
 	}
 	// Attach the issued session to whatever response follows.
 	origWriteJSON := writeJSON
@@ -626,12 +631,70 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		origWriteJSON(status, payload)
 	}
 	// Rules gate, same as the bot: nothing sells before acceptance.
+	// It runs before the reservation: a rules refusal is not an
+	// executed action and must not consume the key.
 	if !rt.rulesAccepted(u) && req.Action != "accept_rules" && req.Action != "me" {
 		writeJSON(http.StatusOK, map[string]any{
 			"ok": false, "error": "rules_required",
 			"rules_fa": rt.rulesFA(), "rules_en": rt.rulesEN(),
 		})
 		return
+	}
+	if mutating {
+		// Reserve pending BEFORE the action (and before any money
+		// moves), persisted in the same state blob the action's
+		// own saves commit: crash-atomic. If the reservation
+		// cannot be stored, the action does not run at all.
+		if rt.state.MiniAppIdem == nil {
+			rt.state.MiniAppIdem = map[string]miniAppIdemRecord{}
+		}
+		stored := miniAppIdemStore(rt.state.MiniAppIdem, storeKey, miniAppIdemRecord{
+			UserID: u.ID, BodyHash: bodyHash, Action: req.Action,
+			Financial: miniAppFinancialActions[req.Action],
+			Pending:   true, At: now.Unix(),
+		}, now.Unix())
+		if !stored {
+			writeJSON(http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "idempotency_store_full",
+				"message": shopText(lang, "در حال حاضر ثبت درخواست ممکن نیست؛ کمی بعد دوباره تلاش کنید.", "The request cannot be recorded right now; try again shortly.")})
+			return
+		}
+		if err := rt.saveState(); err != nil {
+			delete(rt.state.MiniAppIdem, storeKey)
+			writeJSON(http.StatusInternalServerError, map[string]any{"ok": false, "error": "state_unavailable"})
+			return
+		}
+		defer func() {
+			if captured == nil || capturedStatus != http.StatusOK {
+				// No pinned outcome: the pending reservation
+				// stays and blocks a double-executing retry.
+				return
+			}
+			executed := captured["ok"] == true
+			if _, hasOrder := captured["order_id"]; hasOrder {
+				// An order exists (e.g. settle_failed queued for
+				// the admin): money may have moved, so this
+				// outcome is pinned exactly like a success.
+				executed = true
+			}
+			if !executed {
+				// Resolvable failure (wallet_low, price_changed,
+				// coupon, duplicate, …): nothing executed, so
+				// drop the reservation — fixing the cause and
+				// retrying with the same key must run, not
+				// replay the failure. If the drop cannot be
+				// persisted the pending record remains (safe
+				// side: a retry is refused, never doubled).
+				delete(rt.state.MiniAppIdem, storeKey)
+				rt.saveState()
+				return
+			}
+			miniAppIdemStore(rt.state.MiniAppIdem, storeKey, miniAppIdemRecord{
+				UserID: u.ID, BodyHash: bodyHash, Action: req.Action,
+				Financial: miniAppFinancialActions[req.Action],
+				Response:  miniAppIdemSanitized(captured), At: now.Unix(),
+			}, now.Unix())
+			rt.saveState()
+		}()
 	}
 
 	switch req.Action {
@@ -812,7 +875,7 @@ func (rt *salesBotRuntime) miniAppOrderResult(
 			// A panel settle failure is not a success: the panel
 			// was not created/charged, say so plainly.
 			writeJSON(http.StatusOK, map[string]any{
-				"ok": false, "error": "settle_failed",
+				"ok": false, "error": "settle_failed", "order_id": order.ID,
 				"message": shopText(lang,
 					"فعال‌سازی پنل انجام نشد؛ مبلغی از دست نرفته و سفارش برای بررسی مدیریت ثبت شده است.",
 					"Panel activation failed; no money was lost and the order is queued for admin review."),

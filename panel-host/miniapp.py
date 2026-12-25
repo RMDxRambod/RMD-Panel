@@ -1966,6 +1966,12 @@ function restoreFocus(saved){
   try{el.setSelectionRange(saved.start,saved.end);}catch(e){}}
  return true;}
 
+function invalidField(id,msg){const el=$(id);
+ if(el){el.setAttribute("aria-invalid","true");el.focus();}
+ toast(msg,1);return false;}
+document.addEventListener("input",e=>{
+ if(e.target&&e.target.removeAttribute)
+  e.target.removeAttribute("aria-invalid");});
 function toast(msg,err){const t=$("toast");t.textContent=msg;
 t.setAttribute("role",err?"alert":"status");
 t.setAttribute("aria-live",err?"assertive":"polite");
@@ -2141,6 +2147,8 @@ function render(){
  ({home:vHome,buy:vBuy,subs:vSubs,wallet:vWallet,panel:vPanel,more:vMore}[tab]||vHome)();
  restoreDraft();restoreFocus(savedFocus);}
 window.acceptRules=async()=>{try{await api("rules/accept?scope="+encodeURIComponent(SCOPE),{});
+ }catch(e){toast(e.message,1);return;}
+ try{
  /* Land on home deterministically, and move focus with the
     screen change: the accept button is gone after load(),
     so without this focus falls to <body> and keyboard /
@@ -2148,7 +2156,9 @@ window.acceptRules=async()=>{try{await api("rules/accept?scope="+encodeURICompon
  tab="home";subView="hub";await load();window.scrollTo(0,0);
  const el=document.querySelector('[data-nav="home"]')||$("view");
  if(el)el.focus({preventScroll:true});}
-catch(e){toast(e.message,1);}};
+catch(e){/* Acceptance already succeeded server-side; a failed
+   refresh must not read as a failed acceptance. */
+ toast("قوانین قبول شد، اما تازه‌سازی صفحه نشد؛ مینی‌اپ را دوباره باز کنید.",1);}};
 function offerCard(o,renew){
  return '<div class="card"><div class="row"><h2 style="margin:0">🎮 '+esc(o.title)+
  '</h2><span class="spacer"></span><span class="price">'+fa(o.price)+' تومان</span></div>'+
@@ -2378,13 +2388,15 @@ function paySheet(title,amount,methods,extra,allowSplit){
  // Keep the whole context so a discount quote can re-render
  // the sheet with the exact payable amount and split shares.
  const prev=payCtx||{};
- payCtx={title:title,amount:amount,methods:methods||[],
+ payCtx={title:title,amount:amount,baseAmount:amount,
+  methods:methods||[],
   extra:extra||"",allowSplit:!!allowSplit,
   balance:(data.wallet&&data.wallet.balance)||0,
   path:prev.path||"",body:prev.body||{},
   method:prev.method||"",receiptText:prev.receiptText||"",
   receiptImage:prev.receiptImage||"",
-  receiptName:prev.receiptName||"",off:prev.off||0};
+  receiptName:prev.receiptName||"",off:0,
+  discount:"",quotedCode:null,quoteStale:false};
  renderPaySheet();
  if(payCtx.path==="buy")quoteDiscount(false);}
 function renderPaySheet(){
@@ -2424,18 +2436,41 @@ function renderPaySheet(){
  (payCtx.off?'<br>🏷 تخفیف اعمال‌شده: '+fa(payCtx.off)+' تومان':"")+
  (payCtx.allowSplit?'<br>موجودی کیف پول: '+fa(balance)+' تومان':"")+
  '</p>'+notice+(payCtx.extra||"")+
- '<div id="methods">'+shown.map(m=>'<button class="method'+
+ (payCtx.quoteStale?'<p class="muted" role="status">کد تخفیف '+
+  'تغییر کرد؛ مبلغ قبلی باطل شد. برای ادامه «اعمال تخفیف» را '+
+  'دوباره بزنید.</p>':"")+
+ '<div id="methods" role="radiogroup" '+
+ 'aria-label="روش پرداخت">'+shown.map(m=>'<button type="button" '+
+  'class="method'+
   (m.id===payCtx.method?" sel":"")+'" data-m="'+esc(m.id)+
-  '" onclick="pickMethod(this)">'+
+  '" role="radio" aria-checked="'+
+  (m.id===payCtx.method?"true":"false")+'"'+
+  (m.id===payCtx.method?' data-autofocus="1"':"")+
+  ' onclick="pickMethod(this)">'+
   (m.id==="card"?"💳 ":m.id==="wallet"?"👛 ":
    m.id.indexOf("split:")===0?"👛 ":"🌐 ")+esc(m.label)+
   "</button>").join("")+"</div>"+
  '<div id="cardBox"></div>'+
  '<button class="block" id="payBtn" onclick="submitPay()"'+
- (dead?" disabled":"")+'>'+(dead?"پرداخت ممکن نیست":"پرداخت")+
+ (dead||payCtx.quoteStale?" disabled":"")+'>'+
+ (dead?"پرداخت ممکن نیست":payCtx.quoteStale?
+  "اول تخفیف را دوباره اعمال کنید":"پرداخت")+
  '</button><br><button class="ghost block" '+
  'onclick="closeSheet()">انصراف</button>');
- const d=$("discount");if(d)d.value=discountVal;
+ const d=$("discount");
+ if(d){d.value=discountVal;
+  d.addEventListener("input",()=>{
+   if(!payCtx||payCtx.path!=="buy"||payCtx.quoteStale)return;
+   if(d.value.trim()===payCtx.quotedCode)return;
+   /* The displayed amount belongs to the previously quoted
+      code: editing the input voids it (back to the base price,
+      no discount) and payment stays disabled until the buyer
+      re-applies and gets a fresh quote. */
+   payCtx.quoteStale=true;payCtx.off=0;
+   payCtx.amount=payCtx.baseAmount;
+   const receipt=($("receipt")||{}).value;
+   if(receipt!=null)payCtx.receiptText=receipt;
+   renderPaySheet();});}
  const sel=document.querySelector(".method.sel")||
   document.querySelector(".method");
  if(sel)pickMethod(sel);}
@@ -2448,6 +2483,7 @@ async function quoteDiscount(manual){
    encodeURIComponent(SCOPE),
    {offer_id:payCtx.body.offer_id,discount_code:code});
   if(!payCtx||payCtx.path!=="buy")return;
+  payCtx.quotedCode=code;payCtx.quoteStale=false;
   payCtx.amount=q.amount;payCtx.off=q.off;
   payCtx.balance=q.balance;
   const receipt=($("receipt")||{}).value;
@@ -2455,15 +2491,22 @@ async function quoteDiscount(manual){
   renderPaySheet();
   if(manual)toast(q.off?"🏷 تخفیف اعمال شد: "+fa(q.off)+
    " تومان":"تخفیفی روی این مبلغ نیست.");
- }catch(e){if(manual)toast(e.message,1);}}
+ }catch(e){if(manual){
+   /* A failed re-quote also voids the displayed amount: it may
+      belong to a code that no longer applies. */
+   if(payCtx&&payCtx.path==="buy"&&!payCtx.quoteStale){
+    payCtx.quoteStale=true;payCtx.off=0;
+    payCtx.amount=payCtx.baseAmount;renderPaySheet();}
+   toast(e.message,1);}}}
 window.quoteDiscount=quoteDiscount;
 window.pickMethod=el=>{if(!el||!payCtx)return;
  // Switching method never wipes the typed receipt/image.
  const oldReceipt=$("receipt");
  if(oldReceipt)payCtx.receiptText=oldReceipt.value;
  payCtx.method=el.dataset.m;
- document.querySelectorAll(".method").forEach(b=>
-  b.classList.toggle("sel",b===el));
+ document.querySelectorAll(".method").forEach(b=>{
+  b.classList.toggle("sel",b===el);
+  b.setAttribute("aria-checked",b===el?"true":"false");});
  const walletCharge=payCtx.path==="wallet/charge"||
   payCtx.path==="panel/charge";
  const splitCard=payCtx.method==="split:card";
@@ -2494,6 +2537,9 @@ window.pickMethod=el=>{if(!el||!payCtx)return;
 const digits=v=>String(v||"").replace(/[۰-۹]/g,d=>"۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g,d=>"٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[^0-9]/g,"");
 async function submitPay(){
  if(busy||!payCtx||!payCtx.method)return;
+ if(payCtx.quoteStale){
+  toast("کد تخفیف تغییر کرده است؛ اول «اعمال تخفیف» را دوباره بزنید.",1);
+  const d=$("discount");if(d)d.focus();return;}
  /* Card (or split card) needs a receipt: warn while the sheet
     and the typed receipt are still on screen, not after a
     server rejection. Wallet-charge card takes an image only. */
@@ -2502,27 +2548,34 @@ async function submitPay(){
    payCtx.path==="panel/charge";
   const receiptText=(($("receipt")||{}).value||"").trim();
   if(walletCharge&&!payCtx.receiptImage){
-   toast("عکس رسید را انتخاب کنید.",1);return;}
+   invalidField("receiptFile","عکس رسید را انتخاب کنید.");return;}
   if(!walletCharge&&receiptText.length<4&&!payCtx.receiptImage){
-   toast("رسید واریزی را وارد کنید (متن/شماره پیگیری).",1);
-   const el=$("receipt");if(el)el.focus();return;}}
+   invalidField("receipt",
+    "رسید واریزی را وارد کنید (متن/شماره پیگیری).");return;}}
  busy=true;
  const btn=$("payBtn");btn.disabled=true;btn.textContent="در حال انجام…";
+ const body=Object.assign({},payCtx.body,{method:payCtx.method,
+  receipt_text:($("receipt")||{}).value||"",
+  receipt_image:payCtx.receiptImage||"",
+  discount_code:($("discount")||{}).value||""});
+ const st=stableIdem(payCtx.path,body);
+ body.idempotency_key=st.key;
+ let r;
  try{
-  const body=Object.assign({},payCtx.body,{method:payCtx.method,
-   receipt_text:($("receipt")||{}).value||"",
-   receipt_image:payCtx.receiptImage||"",
-   discount_code:($("discount")||{}).value||""});
-  const st=stableIdem(payCtx.path,body);
-  body.idempotency_key=st.key;
-  const r=await api(payCtx.path+"?scope="+encodeURIComponent(SCOPE),body);
-  store.del(st.storeKey);
-  closeSheet();
-  showResult(r);
-  if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
-   else window.open(r.payment_url,"_blank");}
-  await load();
- }catch(e){toast(e.message,1);btn.disabled=false;btn.textContent="پرداخت";}
+  r=await api(payCtx.path+"?scope="+encodeURIComponent(SCOPE),body);
+ }catch(e){toast(e.message,1);btn.disabled=false;
+  btn.textContent="پرداخت";busy=false;return;}
+ /* The operation succeeded: from here a refresh failure is NOT
+    an operation failure, and the pay button is never re-armed
+    for a second charge. */
+ store.del(st.storeKey);
+ closeSheet();
+ showResult(r);
+ if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
+  else window.open(r.payment_url,"_blank");}
+ try{await load();}
+ catch(e){toast("عملیات انجام شد، اما تازه‌سازی اطلاعات نشد؛ "+
+  "مینی‌اپ را دوباره باز کنید تا وضعیت تازه را ببینید.",1);}
  busy=false;}
 window.submitPay=submitPay;
 const idem=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,10);
@@ -2552,27 +2605,44 @@ window.checkout=(offerId,renew)=>{
  payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};};
 window.chargeWallet=amt=>{
  const amount=amt||Number(digits(($("chargeAmt")||{}).value));
- if(!amount){toast("مبلغ شارژ را وارد کنید.",1);return;}
+ if(!amt){
+  const w=data.wallet||{};
+  if(!amount||amount<(w.min_charge||0))
+   return invalidField("chargeAmt",
+    "حداقل مبلغ شارژ "+fa(w.min_charge)+" تومان است.");
+  if(w.max_charge&&amount>w.max_charge)
+   return invalidField("chargeAmt",
+    "حداکثر مبلغ شارژ "+fa(w.max_charge)+" تومان است.");}
  payCtx={path:"wallet/charge",body:{amount:amount}};
  paySheet("شارژ کیف پول",amount,data.charge_methods);
  payCtx.path="wallet/charge";payCtx.body={amount:amount};};
 window.chargePanel=()=>{
  const amount=Number(digits(($("panelAmt")||{}).value));
- if(!amount){toast("مبلغ شارژ را وارد کنید.",1);return;}
+ const min=(data.panel&&data.panel.card&&
+  data.panel.card.min_charge)||0;
+ if(!amount||amount<min)
+  return invalidField("panelAmt",
+   "حداقل مبلغ شارژ کیف پول پنل "+fa(min)+" تومان است.");
  payCtx={path:"panel/charge",body:{amount:amount}};
  paySheet("شارژ کیف پول پنل",amount,data.panel_methods);
  payCtx.path="panel/charge";payCtx.body={amount:amount};};
 async function simple(path,body,after){
  if(busy)return false;busy=true;
  const st=stableIdem(path,body||{});
- let ok=false;
- try{const r=await api(path+"?scope="+encodeURIComponent(SCOPE),
-  Object.assign({idempotency_key:st.key},body||{}));
-  store.del(st.storeKey);
-  showResult(r);
-  await load();if(after)after();ok=true;}
- catch(e){toast(e.message,1);}
- busy=false;return ok;}
+ let r;
+ try{r=await api(path+"?scope="+encodeURIComponent(SCOPE),
+  Object.assign({idempotency_key:st.key},body||{}));}
+ catch(e){toast(e.message,1);busy=false;return false;}
+ /* Success is final here: a failed refresh afterwards gets its
+    own message and never turns the result into a failure (the
+    caller may close its sheet on ok, e.g. receipt resend). */
+ store.del(st.storeKey);
+ showResult(r);
+ try{await load();}
+ catch(e){toast("عملیات انجام شد، اما تازه‌سازی اطلاعات نشد؛ "+
+  "مینی‌اپ را دوباره باز کنید تا وضعیت تازه را ببینید.",1);}
+ if(after)after();
+ busy=false;return true;}
 window.chargePanelAmt=amt=>{const i=$("panelAmt");if(i)i.value=amt;chargePanel();};
 window.copyPanelInfo=()=>{const p=data.panel&&data.panel.panel;if(!p)return;
  copyText("نام پنل: "+p.username+"\\nآدرس ورود: "+p.login_url+"\\nنام کاربری: "+p.username+"\\nرمز عبور در این کپی نیست؛ هنگام تحویل یا بازنشانی رمز نشان داده می‌شود.");};
@@ -2586,13 +2656,20 @@ window.createPanel=()=>{
  'می‌شود و پنل ساخته می‌شود. ادامه می‌دهید؟</p>'+
  '<button class="block" onclick="confirmCreatePanel('+
  amount+')">✅ تأیید و ساخت پنل</button><br>'+
- '<button class="ghost block" onclick="closeSheet()">'+
- 'انصراف</button>');};
+ '<button class="ghost block" data-autofocus="1" '+
+ 'onclick="closeSheet()">انصراف</button>');};
 window.confirmCreatePanel=async amount=>{closeSheet();
  await simple("panel/create",{confirm_amount:amount});};
-window.redeemGift=()=>simple("gift",{code:($("giftCode")||{}).value||""});
-window.sendTicket=()=>simple("ticket",{text:($("ticketText")||{}).value||"",
- department:($("ticketDept")||{}).value||""});
+window.redeemGift=()=>{
+ const code=(($("giftCode")||{}).value||"").trim();
+ if(!code)return invalidField("giftCode","کد هدیه را وارد کنید.");
+ return simple("gift",{code:code});};
+window.sendTicket=()=>{
+ const text=(($("ticketText")||{}).value||"").trim();
+ if(text.length<3)
+  return invalidField("ticketText","متن تیکت را بنویسید.");
+ return simple("ticket",{text:text,
+  department:($("ticketDept")||{}).value||""});};
 window.transferWallet=()=>{
  const target=digits(($("transferTarget")||{}).value);
  const amount=Number(digits(($("transferAmt")||{}).value));
@@ -2601,7 +2678,8 @@ window.transferWallet=()=>{
  '<p class="muted">مبلغ <b class="price">'+fa(amount)+' تومان</b> به شناسه <span dir="ltr">'+
  esc(target)+'</span> منتقل شود؟ این کار برگشت‌پذیر نیست.</p>'+
  '<button class="block" onclick="confirmTransfer(\\''+target+'\\','+amount+')">✅ تأیید انتقال</button>'+
- '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+ '<br><button class="ghost block" data-autofocus="1" '+
+ 'onclick="closeSheet()">انصراف</button>');};
 window.confirmTransfer=async(target,amount)=>{closeSheet();
  await simple("wallet/transfer",{target_id:target,amount:amount,confirm:true});};
 window.registerIp=id=>simple("sub/register-ip",
@@ -2613,7 +2691,8 @@ window.confirmDeleteIp=(id,ip)=>{
  '<p class="muted">IP <span dir="ltr">'+esc(ip)+'</span> حذف شود؟ '+
  'دستگاه آن IP دیگر وصل نمی‌شود.</p>'+
  '<button class="block" onclick="deleteIp(\\''+id+'\\',\\''+esc(ip)+'\\')">✅ بله، حذف کن</button><br>'+
- '<button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+ '<button class="ghost block" data-autofocus="1" '+
+ 'onclick="closeSheet()">انصراف</button>');};
 window.deleteIp=async(id,ip)=>{closeSheet();
  await simple("sub/register-ip",{sub_id:id,
   password:ipPassword(id),ip_action:"delete:"+ip});};
@@ -2626,7 +2705,8 @@ window.confirmReplaceIp=id=>{
  (oldest?' (<span dir="ltr">'+esc(oldest)+'</span>)':"")+
  ' حذف و IP فعلی شما ثبت شود؟</p>'+
  '<button class="block" onclick="replaceIp(\\''+id+'\\')">✅ بله، جایگزین کن</button><br>'+
- '<button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+ '<button class="ghost block" data-autofocus="1" '+
+ 'onclick="closeSheet()">انصراف</button>');};
 window.replaceIp=async id=>{closeSheet();
  await simple("sub/register-ip",{sub_id:id,
   password:ipPassword(id),ip_action:"replace"});};
@@ -2637,7 +2717,8 @@ window.confirmResetIp=id=>{
  (s&&s.registered_ips.length?' ('+esc(s.registered_ips.join("، "))+')':"")+
  ' پاک شود؟</p>'+
  '<button class="block" onclick="resetIp(\\''+id+'\\')">✅ بله، پاک کن</button><br>'+
- '<button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+ '<button class="ghost block" data-autofocus="1" '+
+ 'onclick="closeSheet()">انصراف</button>');};
 window.resetIp=async id=>{closeSheet();
  await simple("sub/reset-ip",{sub_id:id});};
 window.autoRenew=(id,on)=>{
@@ -2655,7 +2736,8 @@ window.autoRenew=(id,on)=>{
   'نمی‌شود روشنش کرد.')+'</p>'+
  (price?'<button class="block" data-sub="'+esc(id)+'" '+
  'onclick="confirmAutoRenew(this.dataset.sub,'+price+')">✅ تأیید تمدید خودکار</button><br>':'')+
- '<button class="ghost block" onclick="closeSheet()">'+
+ '<button class="ghost block" data-autofocus="1" '+
+ 'onclick="closeSheet()">'+
  (price?'انصراف':'بستن')+'</button>');};
 window.confirmAutoRenew=async(id,price)=>{closeSheet();
  await simple("sub/auto-renew",{sub_id:id,enabled:true,
@@ -2669,7 +2751,8 @@ window.resendReceipt=id=>{
   fa(o.external_amount)+' تومان</p>':"")+
  '<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'+
  '<button class="block" onclick="submitResend(\\''+id+'\\')">ارسال</button>'+
- '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+ '<br><button class="ghost block" data-autofocus="1" '+
+ 'onclick="closeSheet()">انصراف</button>');};
 window.submitResend=async id=>{
  /* Capture + validate BEFORE closing: closing first meant an
     error toast left the sheet gone and reopening rendered an
@@ -2677,8 +2760,8 @@ window.submitResend=async id=>{
     receipts warn here instead of a silent server rejection. */
  const receipt=(($("receipt")||{}).value||"").trim();
  if(receipt.length<4){
-  toast("رسید واریزی را وارد کنید (متن/شماره پیگیری).",1);
-  const el=$("receipt");if(el)el.focus();return;}
+  invalidField("receipt",
+   "رسید واریزی را وارد کنید (متن/شماره پیگیری).");return;}
  const ok=await simple("orders/resend",{order_id:id,
   receipt_text:receipt});
  if(ok)closeSheet();};

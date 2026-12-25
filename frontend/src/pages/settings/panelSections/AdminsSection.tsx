@@ -55,6 +55,9 @@ export default function AdminsSection() {
     } else run()
   }
   const adminUrl = (a: PanelAdmin) => `/api/admins/${encodeURIComponent(a.username)}`
+  const roleLabel = (r: string) =>
+    r === 'admin' ? L('Admin', 'مدیر') : r === 'operator' ? L('Operator', 'اپراتور') : r === 'viewer' ? L('Viewer', 'مشاهده‌گر') : r
+  const roleOptions = ['admin', 'operator', 'viewer'].map((r) => ({ value: r, label: roleLabel(r) }))
 
   return (
     <Card title={L('Staff accounts', 'حساب‌های مدیران')} loading={admins.isLoading}>
@@ -77,19 +80,20 @@ export default function AdminsSection() {
             render: (_, a) =>
               a.primary ? (
                 <Typography.Text type="secondary" style={{ overflowWrap: 'anywhere' }}>
-                  admin · {L('primary', 'اصلی')}
+                  {roleLabel('admin')} · {L('primary', 'اصلی')}
                 </Typography.Text>
               ) : (
                 <Select
                   size="small"
                   disabled={pending}
                   value={a.role}
+                  aria-label={`${L('Role of', 'نقش')} ${a.username}`}
                   style={{ width: mobile ? 'min(88px, 27vw)' : 112 }}
-                  options={['admin', 'operator', 'viewer'].map((r) => ({ value: r, label: r }))}
+                  options={roleOptions}
                   onChange={(role) =>
                     actOn(
                       a,
-                      L(`Change role of “${a.username}” to ${role}`, `تغییر نقش «${a.username}» به ${role}`),
+                      L(`Change role of “${a.username}” to ${roleLabel(role)}`, `تغییر نقش «${a.username}» به ${roleLabel(role)}`),
                       (r) => request(adminUrl(a), { method: 'PUT', body: JSON.stringify({ role, ...r }) }),
                       role !== 'admin'
                         ? L('This is your own account. Demoting yourself removes your admin access immediately. Continue?', 'این حساب خود شماست؛ با پایین‌آوردن نقش، دسترسی مدیریتی‌تان همین حالا قطع می‌شود. ادامه می‌دهید؟')
@@ -106,6 +110,7 @@ export default function AdminsSection() {
               <Switch
                 size="small"
                 checked={a.enabled}
+                aria-label={`${L('Enabled', 'فعال بودن')} ${a.username}`}
                 disabled={a.primary || pending}
                 loading={pending}
                 onChange={(enabled) =>
@@ -175,7 +180,7 @@ export default function AdminsSection() {
             <Input.Password />
           </Form.Item>
           <Form.Item name="role" label={L('Role', 'نقش')} initialValue="operator">
-            <Select options={['admin', 'operator', 'viewer'].map((r) => ({ value: r, label: r }))} />
+            <Select options={roleOptions} />
           </Form.Item>
         </Space>
         <Button type="primary" htmlType="submit" loading={adminAct.isPending} disabled={adminAct.isPending}>

@@ -72,7 +72,7 @@ export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
       algorithm: antTheme.defaultAlgorithm,
       components: {
         Layout: { siderBg: '#ffffff', headerBg: '#ffffff', bodyBg: '#f6f7f9' },
-        Menu: { itemSelectedBg: 'rgba(8,145,178,0.10)', itemSelectedColor: '#0e7490' },
+        Menu: { itemSelectedBg: `${linkColorFor(mode, neon)}1a`, itemSelectedColor: linkColorFor(mode, neon) },
         Table: { headerColor: '#6b7280', rowHoverBg: 'rgba(15,23,42,0.03)', borderColor: 'rgba(15,23,42,0.07)' },
         Card: { colorBorderSecondary: 'rgba(15,23,42,0.08)' },
       },
@@ -94,7 +94,7 @@ export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
       algorithm: antTheme.darkAlgorithm,
       components: {
         Layout: { siderBg: '#0e1013', headerBg: '#0e1013', bodyBg: '#0b0d10' },
-        Menu: { darkItemBg: 'transparent', darkItemSelectedBg: 'rgba(34,211,238,0.12)', darkItemSelectedColor: neon, darkItemColor: 'rgba(226,232,240,0.78)', darkItemHoverBg: 'rgba(148,163,184,0.08)' },
+        Menu: { darkItemBg: 'transparent', darkItemSelectedBg: `${neon}1f`, darkItemSelectedColor: linkColorFor(mode, neon), darkItemColor: 'rgba(226,232,240,0.78)', darkItemHoverBg: 'rgba(148,163,184,0.08)' },
         Table: { headerColor: 'rgba(226,232,240,0.5)', rowHoverBg: 'rgba(148,163,184,0.05)', borderColor: 'rgba(148,163,184,0.09)' },
         Card: { colorBorderSecondary: 'rgba(148,163,184,0.12)' },
       },
@@ -114,7 +114,7 @@ export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
     },
     components: {
       Layout: { siderBg: '#050505', headerBg: '#050505', bodyBg: '#000' },
-      Menu: { darkItemBg: 'transparent', darkItemSelectedBg: 'rgba(34,211,238,0.12)', darkItemSelectedColor: neon, darkItemColor: 'rgba(226,232,240,0.78)', darkItemHoverBg: 'rgba(148,163,184,0.08)' },
+      Menu: { darkItemBg: 'transparent', darkItemSelectedBg: `${neon}1f`, darkItemSelectedColor: linkColorFor(mode, neon), darkItemColor: 'rgba(226,232,240,0.78)', darkItemHoverBg: 'rgba(148,163,184,0.08)' },
       Table: { headerColor: 'rgba(226,232,240,0.5)', rowHoverBg: 'rgba(148,163,184,0.05)', borderColor: 'rgba(148,163,184,0.09)' },
       Card: { colorBorderSecondary: 'rgba(148,163,184,0.12)' },
     },
@@ -196,6 +196,10 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
     // panel theme instead of the OS one.
     document.documentElement.style.colorScheme = mode === 'light' ? 'light' : 'dark'
     document.documentElement.style.setProperty('--neon', neon)
+    // Text ON the neon (skip-link, active chips) and neon AS text
+    // (focus rings) both follow the custom colour's luminance.
+    document.documentElement.style.setProperty('--on-neon', onAccentText(neon))
+    document.documentElement.style.setProperty('--neon-text', linkColorFor(mode, neon))
     document.body.style.background = mode === 'light' ? '#f5f5f5' : mode === 'ultra' ? '#000' : '#141414'
   }, [mode, neon])
   const value = useMemo(() => ({ mode, setMode, neon, slogan, applyBrand }), [mode, neon, slogan, applyBrand])

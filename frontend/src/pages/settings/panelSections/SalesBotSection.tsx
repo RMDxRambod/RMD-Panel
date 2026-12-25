@@ -190,6 +190,10 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
     saveBot.mutate({
       enabled,
       token: botToken,
+      // The channel-id field lives on the texts card, whose save
+      // is this one: omitting channel_id silently dropped the
+      // edit behind a "Saved" toast.
+      channel_id: botChannel,
       config,
     })
   }
@@ -359,7 +363,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
               fontWeight: active ? 800 : 600,
               border: `1px solid ${active ? 'var(--ant-color-primary, #22d3ee)' : 'rgba(148,163,184,0.35)'}`,
               background: active ? 'var(--ant-color-primary, #22d3ee)' : 'transparent',
-              color: active ? '#02141a' : 'inherit',
+              color: active ? 'var(--on-neon, #02141a)' : 'inherit',
             })
             return (
               <div
@@ -388,6 +392,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                         <button
                           key={x}
                           type="button"
+                          aria-pressed={p.profile_plan === x}
                           style={chip(p.profile_plan === x)}
                           onClick={() => {
                             const autoNames = [profileLabel(p.profile_plan, true), profileLabel(p.profile_plan, false)]

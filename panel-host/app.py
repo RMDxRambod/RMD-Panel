@@ -6074,6 +6074,9 @@ def process_auto_update(app, conn, opener=None):
 # run so one periodic pass never holds a long write lock. Ledger,
 # orders, trial identities and pending/future rows are never
 # pruned.
+# miniapp.INITDATA_MAX_AGE (3600) + allowed clock skew (300):
+# how long a miniapp_sessions tombstone must outlive expiry.
+MINIAPP_INITDATA_TOMBSTONE_SECONDS = 3600 + 300
 _RETENTION = (
     ("node_events", "ts<?", 90 * 86400),
     ("admin_notifications",
@@ -6091,7 +6094,15 @@ _RETENTION = (
     ("api_rate_buckets", "window_start<?", 2 * 86400),
     ("sessions", "expires_at<?", 0),
     ("reseller_sessions", "expires_at<?", 0),
-    ("miniapp_sessions", "expires_at<?", 0),
+    # A miniapp_sessions row is also the single-use initData
+    # tombstone: deleting it at session expiry (30 min) reopened
+    # a replay window for the rest of the initData validity
+    # (INITDATA_MAX_AGE=3600 in miniapp.py, plus the 300s clock
+    # skew). Keep the row until created_at is older than that,
+    # exactly like MiniApp.auth's own cleanup.
+    ("miniapp_sessions",
+     "expires_at<? AND created_at<?-%d"
+     % MINIAPP_INITDATA_TOMBSTONE_SECONDS, 0),
     ("attempts", "ts<?", 7 * 86400),
     ("gateway_join_codes",
      "(used_at IS NOT NULL OR revoked_at IS NOT NULL "
@@ -6947,17 +6958,55 @@ function closeModal(m){
   modalReturnFocus=null;}
 /* Connect labels to their control when the server markup did
    not pair them (for/id), so screen readers announce them. */
+/* The control a label belongs to is the first VISIBLE control
+   after it in its container -- never a hidden CSRF field (the
+   first input of most direct forms), never a previous field's
+   control, and never a control another label already claimed.
+   The search stops at the next label so a group heading cannot
+   steal the following field's control. */
+var claimedControls=[];
+function visibleControlIn(root){
+  if(!root||!root.querySelectorAll)return null;
+  var found=null;
+  root.querySelectorAll(
+    'input:not([type=hidden]),select,textarea').forEach(
+    function(el){
+      if(!found&&claimedControls.indexOf(el)<0)found=el;});
+  return found;}
+function controlAfterLabel(label){
+  var inside=visibleControlIn(label);
+  if(inside)return inside;
+  var node=label.nextElementSibling;
+  while(node){
+    if(node.tagName==='LABEL')return null;
+    if(node.matches&&node.matches(
+        'input:not([type=hidden]),select,textarea')){
+      if(claimedControls.indexOf(node)<0)return node;
+    }else{
+      /* A container holding its own label belongs to that
+         label, not to this one. */
+      if(!(node.querySelector&&node.querySelector('label'))){
+        var found=visibleControlIn(node);
+        if(found)return found;
+      }
+    }
+    node=node.nextElementSibling;
+  }
+  var wrap=label.parentElement;
+  var sibling=wrap&&wrap.nextElementSibling;
+  if(sibling&&sibling.tagName!=='LABEL'&&
+     !(sibling.querySelector&&sibling.querySelector('label'))){
+    if(sibling.matches&&sibling.matches(
+        'input:not([type=hidden]),select,textarea'))
+      return claimedControls.indexOf(sibling)<0?sibling:null;
+    return visibleControlIn(sibling);
+  }
+  return null;}
 document.querySelectorAll('label:not([for])').forEach(
   function(label,idx){
-    var wrap=label.parentElement;
-    var control=label.querySelector('input,select,textarea')
-      ||(wrap&&wrap.querySelector(
-        ':scope > input,:scope > select,:scope > textarea'))
-      ||(wrap&&wrap.nextElementSibling&&
-         wrap.nextElementSibling.querySelector
-         ?wrap.nextElementSibling.querySelector(
-           'input,select,textarea'):null);
+    var control=controlAfterLabel(label);
     if(!control||control.type==='hidden')return;
+    claimedControls.push(control);
     if(!control.id)control.id='auto-field-'+idx;
     label.setAttribute('for',control.id);});
 /* Three-dot buttons announce the row they belong to. */
@@ -7334,6 +7383,8 @@ def page(req, title, body, authed=False, csrf="", brand=None):
     direction = "rtl" if lang == "fa" else "ltr"
     title_text = translate_ui(title, lang)
     body = translate_ui(body, lang)
+    if authed and _is_viewer(req):
+        body = _viewer_readonly_body(body, lang)
     head = ('<!DOCTYPE html><html lang="%s" dir="%s"><head>'
             '<meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -7472,6 +7523,94 @@ def page(req, title, body, authed=False, csrf="", brand=None):
 
 def alert_html(kind, text):
     return '<div class="alert %s">%s</div>' % (kind, esc(text))
+
+
+_VIEWER_SENSITIVE_INPUT = re.compile(
+    r"card_number|card_holder|api[_-]?key|secret|token|password|"
+    r"passwd|private|merchant|iban|sheba", re.I)
+_VIEWER_CARD_TEXT = re.compile(
+    r"(?<![0-9A-Za-z])(?:\d{4}[ \-]){3}\d{4}(?:[ \-]\d{1,3})?"
+    r"(?![0-9])|(?<![0-9])\d{16,19}(?![0-9])"
+    r"|(?<![0-9A-Za-z])IR\d{24}(?![0-9])", re.I)
+
+
+def _viewer_mask_sensitive(body):
+    """Mask financial/credential values a viewer must not read.
+
+    Card numbers (grouped or bare), IBANs, and the value of any
+    sensitive-named input (card, gateway key/secret, password
+    fields whose value would otherwise sit readable in the HTML
+    source). Amounts and ordinary read-only data stay visible.
+    """
+    def mask_input(match):
+        tag = match.group(0)
+        name = re.search(r'name\s*=\s*"([^"]*)"', tag, re.I)
+        if not name or name.group(1).lower() == "csrf" or \
+                not _VIEWER_SENSITIVE_INPUT.search(name.group(1)):
+            return tag
+        return re.sub(r'value\s*=\s*"[^"]*"',
+                      'value="••••••••"', tag, count=1,
+                      flags=re.I)
+    body = re.sub(r"<input\b[^>]*>", mask_input, body, flags=re.I)
+
+    def mask_text(match):
+        digits = re.sub(r"\D", "", match.group(0))
+        tail = digits[-4:] if len(digits) >= 4 else ""
+        return "•••• •••• •••• " + tail if tail else "••••"
+    return _VIEWER_CARD_TEXT.sub(mask_text, body)
+
+
+def _viewer_readonly_body(body, lang):
+    """Viewer role: POST forms render disabled, with the reason.
+
+    Every mutating form in the page body is wrapped in a disabled
+    fieldset (the logout form in the shell is outside the body
+    and stays usable), a read-only notice explains why, and
+    sensitive financial/credential values are masked. The server
+    still refuses viewer POSTs; this only stops dead controls.
+    """
+    en = lang == "en"
+    note = ('<div class="alert warn" id="viewer-readonly-note" '
+            'role="note">%s</div>' % (
+                "Read-only (viewer) role: forms are disabled and "
+                "sensitive financial details are masked."
+                if en else
+                "نقش viewer فقط خواندن است: فرم‌ها غیرفعال‌اند و "
+                "جزئیات حساس مالی ماسک شده‌اند."))
+    out = []
+    stack = []
+    pos = 0
+    for match in re.finditer(r"<form\b[^>]*>|</form\s*>", body,
+                             re.I):
+        out.append(body[pos:match.start()])
+        tag = match.group(0)
+        if tag.lower().startswith("</form"):
+            if stack and stack.pop():
+                out.append("</fieldset>")
+            out.append(tag)
+        else:
+            method = re.search(
+                r'method\s*=\s*["\']?(\w+)', tag, re.I)
+            action = re.search(
+                r'action\s*=\s*["\']([^"\']*)', tag, re.I)
+            mutating = bool(method) and \
+                method.group(1).lower() == "post" and not (
+                    action and action.group(1).split("?")[0]
+                    == "/logout")
+            stack.append(mutating)
+            out.append(tag)
+            if mutating:
+                out.append(
+                    '<fieldset disabled '
+                    'aria-describedby="viewer-readonly-note" '
+                    'style="border:0;margin:0;padding:0;'
+                    'min-width:0">')
+        pos = match.end()
+    out.append(body[pos:])
+    while stack:
+        if stack.pop():
+            out.append("</fieldset>")
+    return note + _viewer_mask_sensitive("".join(out))
 
 
 _FORM_SECRET_HINTS = ("csrf", "password", "passwd", "token", "secret",
@@ -11525,34 +11664,50 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
     # --- connection guide per node ---
     guide_forms = ""
     for gw in gateways:
-        primary, secondary = gateway_dns_pair(gw)
-        doh = gw["guide_doh_url"] or (
-            "https://%s/dns-query" % gw["domain"]
-            if gw["domain"] else "")
+        # Only the admin's custom guide value goes in the input;
+        # the derived default is the placeholder. Prefilling the
+        # derived value and saving froze it as a custom override
+        # that no longer followed the node's domain/IP, and
+        # clearing the field is how the override is removed.
+        derived_primary = (gw["domain"] or gw["server_ip"]
+                           or gw["last_reported_ip"] or "")
+        derived_doh = ("https://%s/dns-query" % gw["domain"]
+                       if gw["domain"] else
+                       "https://…/dns-query")
+        derived_ip = ("" if gw["domain"] else
+                      gw["server_ip"] or gw["last_reported_ip"]
+                      or "")
         guide_forms += (
             '<form method="post" action="/admin/advanced/guide/%s">%s'
             '<h3>%s</h3><div class="grid2">'
             '<div><label>Primary DNS</label>'
             '<input type="text" name="guide_primary" dir="ltr" '
-            'value="%s"></div>'
+            'value="%s" placeholder="%s"></div>'
             '<div><label>Secondary DNS</label>'
             '<input type="text" name="guide_secondary" dir="ltr" '
-            'value="%s"></div>'
+            'value="%s" placeholder="%s"></div>'
             '<div><label>DoH URL</label>'
             '<input type="text" name="guide_doh_url" dir="ltr" '
-            'value="%s" placeholder="https://…/dns-query"></div>'
+            'value="%s" placeholder="%s"></div>'
             '<div><label>%s</label>'
             '<input type="text" name="guide_public_ip" dir="ltr" '
-            'value="%s"></div></div>'
+            'value="%s" placeholder="%s"></div></div>'
+            '<p class="muted small">%s</p>'
             '<div class="form-foot"><button class="btn ghost small" '
             'type="submit">%s</button></div></form>'
             % (esc(gw["id"]), csrf_field(csrf), esc(gw["name"]),
-               esc(gw["guide_primary"] or primary),
-               esc(gw["guide_secondary"] or secondary),
-               esc(doh),
+               esc(gw["guide_primary"]), esc(derived_primary),
+               esc(gw["guide_secondary"]), esc(SECONDARY_DNS),
+               esc(gw["guide_doh_url"]), esc(derived_doh),
                "Public IP" if en else "IP عمومی",
-               esc(gw["guide_public_ip"] or gw["server_ip"]
-                   or gw["last_reported_ip"] or ""),
+               esc(gw["guide_public_ip"]), esc(derived_ip),
+               "Empty = the placeholder default is shown to "
+               "buyers; a filled value overrides it everywhere "
+               "(subscription page, delivery card, bot)."
+               if en else
+               "خالی یعنی همان مقدار پیش‌فرض (placeholder) به "
+               "خریدار نشان داده می‌شود؛ مقدار پرشده همه‌جا "
+               "(صفحه اشتراک، کارت تحویل، ربات) جایگزین آن می‌شود.",
                "Save guide" if en else "ذخیرهٔ راهنما"))
     steps = (
         "<ol><li>Android: Settings → Network → Private DNS → "
@@ -13375,7 +13530,16 @@ def handle_account_settings(app, req, conn):
                 "تکرار رمز یکسان نیست.")
         set_setting(conn, "admin_password_hash",
                     hash_password(new_password))
+    old_username = app.admin_username(conn)
     set_setting(conn, "admin_username", username)
+    if username.lower() != old_username.lower():
+        # Live primary sessions carry the old name; without this
+        # the rename silently signed the admin (including the
+        # current session) out on the next request.
+        conn.execute(
+            "UPDATE sessions SET username=? WHERE username=? "
+            "COLLATE NOCASE", (username, old_username))
+        req.admin_name = username
     if changing_password:
         current_token = req.cookies.get("wpd_session", "")
         conn.execute(
@@ -14074,29 +14238,62 @@ def get_gateway(conn, gateway_id):
 SECONDARY_DNS = "1.1.1.1"
 
 
+def _gateway_field(gateway, key):
+    if gateway is None:
+        return ""
+    try:
+        return str(gateway[key] or "").strip()
+    except (KeyError, IndexError, TypeError):
+        # Dict without the key, or a Row from a query that did
+        # not select the column.
+        return ""
+
+
 def gateway_dns_pair(gateway):
     """(primary, secondary) DNS shown to a user, everywhere.
 
-    Primary is the gateway domain when set, else its server IP,
-    else the last IP the node reported; secondary is always
-    1.1.1.1. The rich subscription page, the delivery card, theme
-    values and bot delivery all use this one helper so the pair
-    can never drift between surfaces.
+    The admin's per-node connection guide (guide_primary /
+    guide_secondary, Advanced settings) wins when set; otherwise
+    primary is the gateway domain, else its server IP, else the
+    last IP the node reported, and secondary is 1.1.1.1. The rich
+    subscription page, the delivery card, theme values and bot
+    delivery all use this one helper so the pair can never drift
+    between surfaces -- and a saved guide value is what buyers
+    actually get, not a dead setting.
     """
-    if gateway is not None:
+    guide_primary = _gateway_field(gateway, "guide_primary")
+    guide_secondary = _gateway_field(gateway, "guide_secondary")
+    primary = guide_primary
+    if not primary:
         for key in ("domain", "server_ip", "last_reported_ip"):
-            try:
-                value = gateway[key]
-            except (KeyError, IndexError, TypeError):
-                # Dict without the key, or a Row from a query
-                # that did not select the column.
-                continue
             # Strip each candidate on its own: a whitespace-only
             # domain must not shadow a real server IP.
-            primary = str(value or "").strip()
+            primary = _gateway_field(gateway, key)
             if primary:
-                return primary, SECONDARY_DNS
-    return "", SECONDARY_DNS
+                break
+    return primary, guide_secondary or SECONDARY_DNS
+
+
+def gateway_guide(gateway):
+    """The full connection guide shown to a buyer for one node.
+
+    guide_doh_url / guide_public_ip override the derived DoH URL
+    (https://<domain>/dns-query) and public IP when the admin set
+    them in Advanced settings. The raw server IP is only the
+    public IP when it is itself the primary DNS (no domain/guide
+    in front of it); behind a domain it stays undisclosed.
+    """
+    primary, secondary = gateway_dns_pair(gateway)
+    domain = _gateway_field(gateway, "domain")
+    doh_url = _gateway_field(gateway, "guide_doh_url") or (
+        "https://%s/dns-query" % domain if domain else "")
+    public_ip = _gateway_field(gateway, "guide_public_ip")
+    if not public_ip and not domain and not _gateway_field(
+            gateway, "guide_primary"):
+        public_ip = _gateway_field(gateway, "server_ip") or \
+            _gateway_field(gateway, "last_reported_ip")
+    return {"primary": primary, "secondary": secondary,
+            "doh_url": doh_url, "public_ip": public_ip}
 
 
 def get_logical_node(conn, node_id):
@@ -16113,7 +16310,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.54"
+PANEL_VERSION = "1.0.55"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -17392,6 +17589,7 @@ def handle_panel_update(app, req, conn):
     lang = getattr(req, "lang", "fa")
     en = lang == "en"
     message = ""
+    message_ok = True
     if req.method == "POST":
         action = (req.form.get("action") or "").strip()
         if action == "check":
@@ -17399,7 +17597,7 @@ def handle_panel_update(app, req, conn):
             message = ("Version check done." if en
                        else "بررسی نسخه انجام شد.")
         elif action == "apply":
-            _ok, message = apply_panel_update(app, conn)
+            message_ok, message = apply_panel_update(app, conn)
         elif action == "unblacklist":
             set_setting(conn, "panel_update_blacklist", "[]")
             conn.commit()
@@ -17421,7 +17619,7 @@ def handle_panel_update(app, req, conn):
                 message = ("Auto-update disabled." if en
                            else "آپدیت خودکار خاموش شد.")
         elif action == "rollback":
-            _ok, message = rollback_panel_update(app, conn)
+            message_ok, message = rollback_panel_update(app, conn)
     status = panel_update_status(app, conn)
     csrf = req.csrf_token()
     avail = bool(status.get("available"))
@@ -17532,7 +17730,8 @@ def handle_panel_update(app, req, conn):
     body = (
         '<div class="page-head"><h1>⬆ %s</h1></div>'
         % ("Master panel update" if en else "آپدیت پنل مستر")
-        + (alert_html("ok", message) if message else "")
+        + (alert_html("ok" if message_ok else "err", message)
+           if message else "")
         + '<div class="card"><h2>%s</h2>'
           '<p>%s: <b title="%s">%s</b> · %s: '
           '<b title="%s">%s</b></p>%s%s'
@@ -23519,7 +23718,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
     node = get_logical_node(conn, user["node_id"]) \
         if user["node_id"] else None
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    primary, secondary = gateway_dns_pair(gateway)
+    guide = gateway_guide(gateway)
+    primary, secondary = guide["primary"], guide["secondary"]
     # Only real DNS values get a row + copy button: copying a
     # placeholder ("—" / "") and showing ✓ misleads the buyer.
     dns_rows = "".join(
@@ -23528,7 +23728,10 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         '</div>' % (label, esc(item), esc(item),
                     "Copy" if en else "کپی")
         for label, item in (("Primary", primary),
-                            ("Secondary", secondary))
+                            ("Secondary", secondary),
+                            ("DoH URL", guide["doh_url"]),
+                            ("Public IP" if en else "IP عمومی",
+                             guide["public_ip"]))
         if item and item != "—") or (
         '<p class="muted">%s</p>' % (
             "DNS is not set for this subscription yet; "
@@ -24065,7 +24268,8 @@ def _reg_password_note(app, conn, user, lang, action_url="",
                "New password" if en else "ساخت رمز تازه"))
     _node = get_logical_node(conn, user["node_id"]) if user["node_id"] else None
     _gw = get_gateway(conn, _node["gateway_id"]) if _node else None
-    _primary, _secondary = gateway_dns_pair(_gw)
+    _guide = gateway_guide(_gw)
+    _primary, _secondary = _guide["primary"], _guide["secondary"]
     _primary = _primary or "—"
     _dns_html = (
         '<label style="margin-top:10px">Primary DNS</label>'
@@ -24079,6 +24283,19 @@ def _reg_password_note(app, conn, user, lang, action_url="",
         % (esc(_primary), esc(_primary), "Copy" if en else "کپی",
            esc(_secondary), esc(_secondary),
            "Copy" if en else "کپی"))
+    for _label, _value in (("DoH URL", _guide["doh_url"]),
+                           ("Public IP" if en else "IP عمومی",
+                            _guide["public_ip"])):
+        if _value:
+            _dns_html += (
+                '<label style="margin-top:10px">%s</label>'
+                '<div class="grid2" style="align-items:end">'
+                '<input type="text" readonly dir="ltr" value="%s">'
+                '<div><button class="btn ghost small" '
+                'type="button" data-copy="%s">%s</button>'
+                '</div></div>'
+                % (esc(_label), esc(_value), esc(_value),
+                   "Copy" if en else "کپی"))
     return (
         '<div class="card delivery-card" style="margin:12px 0;padding:14px">'
         '<b>%s</b>'
@@ -24242,7 +24459,8 @@ def subscription_values(conn, user, reseller, req):
             conn, reseller, now)
         if not _active:
             status = "disabled"
-    dns, secondary_dns = gateway_dns_pair(gateway)
+    guide = gateway_guide(gateway)
+    dns, secondary_dns = guide["primary"], guide["secondary"]
     configs = [dns] if dns else []
     portal = sub_portal_settings(conn)
     branding = master_branding(conn)
@@ -24280,6 +24498,8 @@ def subscription_values(conn, user, reseller, req):
         "configs": "\n".join(configs),
         "dns_servers": (dns + "\n" + secondary_dns)
         if dns else secondary_dns,
+        "doh_url": guide["doh_url"],
+        "public_ip": guide["public_ip"],
         "registered_ip": ", ".join(
             parse_registered_ips(user["registered_ip"])) or "—",
         "registration_password": "",
@@ -26878,11 +27098,41 @@ def wrong_host_page(app, req, conn, for_reseller):
     return respond(req, 403, page(req, title, body))
 
 
+def _miniapp_scope_host_ok(app, req, conn, scope):
+    """Bind a miniapp scope to the host it may be served on.
+
+    The main shop (master brand) exists only on the central/admin
+    domain; a reseller shop only on the shared reseller domain or
+    that reseller's own verified custom domain. Serving either
+    scope on the other side's host leaked the master brand onto
+    reseller domains (and reseller shops onto the admin domain).
+    Loopback is the local-dev exception dispatch already makes.
+    """
+    host = (getattr(req, "host", "") or "").strip().lower()
+    try:
+        loopback = ipaddress.ip_address(
+            getattr(req, "peer_ip", "") or "").is_loopback
+    except Exception:
+        loopback = False
+    if loopback and host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if scope == "main":
+        return host in admin_domains(app)
+    if host == reseller_domain(app, conn):
+        return True
+    claimed = conn.execute(
+        "SELECT id FROM resellers WHERE lower(trim(sub_domain))=? "
+        "AND sub_domain_status='verified'", (host,)).fetchone()
+    return claimed is not None and claimed["id"] == scope
+
+
 def _miniapp_route(app, req, conn):
     """Telegram Mini App page + API, or None when not a miniapp path.
 
-    Scope comes from the path (page) or ?scope=/body (API) and is
-    always re-validated against that bot's token server-side.
+    Scope comes from the path (page) or ?scope=/body (API), is
+    bound to the current host (main = central domain only,
+    reseller = reseller/custom domain only), and is always
+    re-validated against that bot's token server-side.
     """
     path = req.path
     if path != "/miniapp" and not path.startswith("/miniapp/"):
@@ -26893,10 +27143,15 @@ def _miniapp_route(app, req, conn):
         scope = req.query.get("scope") or ""
         if not scope and isinstance(req.json_body, dict):
             scope = str(req.json_body.get("scope") or "")
-        return miniapp_mod.handle_miniapp(
-            app, req, conn, scope or "main", action=action)
-    scope = path[len("/miniapp"):].strip("/") or "main"
-    return miniapp_mod.handle_miniapp(app, req, conn, scope)
+        scope = scope or "main"
+    else:
+        action = None
+        scope = path[len("/miniapp"):].strip("/") or "main"
+    if not _miniapp_scope_host_ok(app, req, conn, scope):
+        # Neutral, brand-free refusal like the other host splits.
+        return json_respond(req, 404, {"status": "not_found"})
+    return miniapp_mod.handle_miniapp(
+        app, req, conn, scope, action=action)
 
 
 def handle_landing(app, req, conn):
@@ -27040,7 +27295,8 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
             status = "disabled"
     node = get_logical_node(conn, user["node_id"])
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    primary, secondary = gateway_dns_pair(gateway)
+    guide = gateway_guide(gateway)
+    primary, secondary = guide["primary"], guide["secondary"]
     cap = int(user["traffic_cap_bytes"] or 0)
     used = int(user["usage_bytes"] or 0)
     portal = sub_portal_settings(conn)
@@ -27063,7 +27319,9 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
                          // 86400) if user["expires_at"] else None,
         "traffic_reset_cycle": user["traffic_reset_cycle"]
         if "traffic_reset_cycle" in user.keys() else "",
-        "dns": {"primary": primary, "secondary": secondary},
+        "dns": {"primary": primary, "secondary": secondary,
+                "doh_url": guide["doh_url"],
+                "public_ip": guide["public_ip"]},
         "dns_servers": [v for v in (primary, secondary) if v],
         "registered_ips": parse_registered_ips(user["registered_ip"]),
         "current_ip": req.ip,
@@ -27080,9 +27338,13 @@ def _rest_delivery_fields(app, conn, user, identity=None):
     secrets at all."""
     node = get_logical_node(conn, user["node_id"])
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    primary, secondary = gateway_dns_pair(gateway)
-    fields = {"subscription_url": "", "dns_primary": primary,
-              "dns_secondary": secondary, "ip_password": ""}
+    guide = gateway_guide(gateway)
+    fields = {"subscription_url": "",
+              "dns_primary": guide["primary"],
+              "dns_secondary": guide["secondary"],
+              "doh_url": guide["doh_url"],
+              "public_ip": guide["public_ip"],
+              "ip_password": ""}
     if app is None:
         return fields
     if identity is not None and not api_scope_ok(
@@ -27802,7 +28064,8 @@ def _rest_page(req, items, total):
 
 def _rest_gateway_json(conn, gateway, now, nodes=None,
                        user_counts=None):
-    primary, secondary = gateway_dns_pair(gateway)
+    guide = gateway_guide(gateway)
+    primary, secondary = guide["primary"], guide["secondary"]
     return {
         "id": gateway["id"], "name": gateway["name"],
         "owner_reseller_id": gateway["owner_reseller_id"] or None,
@@ -27814,6 +28077,8 @@ def _rest_gateway_json(conn, gateway, now, nodes=None,
         "domain": gateway["domain"],
         "server_ip": gateway["server_ip"],
         "dns_primary": primary, "dns_secondary": secondary,
+        "doh_url": guide["doh_url"],
+        "public_ip": guide["public_ip"],
         "version": gateway["version"],
         "config_version": int(gateway["config_version"] or 0),
         "cache_flush_seq": int(gateway["cache_flush_seq"] or 0)

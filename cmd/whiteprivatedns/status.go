@@ -35,12 +35,14 @@ func runStatusCommand(configPath string, out io.Writer) error {
 	if out == nil {
 		out = io.Discard
 	}
+	configPath = defaultConfigPath(configPath)
+	unit := serviceUnitForConfig(configPath)
 	fmt.Fprintf(out, " WhitePrivateDns %s\n", version.Short())
 	fmt.Fprintln(out, strings.Repeat("─", 62))
 
 	// 1. Service state (systemd only; the installers always create the unit).
 	if runtime.GOOS != "windows" {
-		if commandOutput, err := exec.Command("systemctl", "is-active", "whiteprivatedns").Output(); err == nil {
+		if commandOutput, err := exec.Command("systemctl", "is-active", unit).Output(); err == nil {
 			state := strings.TrimSpace(string(commandOutput))
 			if state == "active" {
 				fmt.Fprintln(out, " Service        : active (systemd)")
@@ -155,7 +157,7 @@ func runStatusCommand(configPath string, out io.Writer) error {
 	// 5. The panel certificate, parsed rather than shelled out to openssl.
 	domain := tlsCfg.GetDomain()
 	fmt.Fprintf(out, " Panel domain   : %s\n", orNone(domain))
-	certPath := resolveDataPath(tlsCfg.CertPath)
+	certPath := resolveDataPath(configPath, tlsCfg.CertPath)
 	if leaf, err := readCertLeaf(certPath); err != nil {
 		fmt.Fprintf(out, " Certificate    : %s unreadable (%v)\n", certPath, err)
 	} else {
@@ -177,7 +179,7 @@ func runStatusCommand(configPath string, out io.Writer) error {
 	// which this command does not open; the startup banner records it in the
 	// journal, so on a systemd box that is where it comes from.
 	if runtime.GOOS != "windows" {
-		if journalOutput, err := exec.Command("journalctl", "-u", "whiteprivatedns", "--no-pager", "-b", "-n", "400").Output(); err == nil {
+		if journalOutput, err := exec.Command("journalctl", "-u", unit, "--no-pager", "-b", "-n", "400").Output(); err == nil {
 			for _, line := range strings.Split(string(journalOutput), "\n") {
 				i := strings.Index(line, "/ui/")
 				if i < 16 {
@@ -204,17 +206,14 @@ func runStatusCommand(configPath string, out io.Writer) error {
 	return nil
 }
 
-// resolveDataPath mirrors the daemon's own resolution order for the relative
-// cert paths a config usually carries: /opt/whiteprivatedns when it exists, the
-// working directory otherwise.
-func resolveDataPath(p string) string {
+// resolveDataPath resolves a relative cert path against
+// the install directory the config belongs to (round 13),
+// not a hardcoded legacy directory.
+func resolveDataPath(configPath, p string) string {
 	if p == "" || filepath.IsAbs(p) {
 		return p
 	}
-	if _, err := os.Stat("/opt/whiteprivatedns"); err == nil {
-		return filepath.Join("/opt/whiteprivatedns", p)
-	}
-	return p
+	return filepath.Join(installDirForConfig(configPath), p)
 }
 
 // readCertLeaf parses the first certificate of a PEM file. The daemon's

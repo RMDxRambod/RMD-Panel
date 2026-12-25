@@ -267,11 +267,25 @@ func (ws *WebServer) landingPageForHost(host string) string {
 		brand = string(runes[:80])
 	}
 	esc := html.EscapeString(brand)
-	page := strings.NewReplacer(
+	page := landingPageHTML
+	// A Persian/Arabic-script brand under lang="en" with .35em
+	// letter-spacing renders disconnected and LTR: declare the
+	// language/direction and drop the tracking for that script.
+	for _, r := range brand {
+		if r >= 0x0600 && r <= 0x06ff || r >= 0x0750 && r <= 0x077f || r >= 0xfb50 && r <= 0xfdff || r >= 0xfe70 && r <= 0xfeff {
+			page = strings.NewReplacer(
+				`<html lang="en">`, `<html lang="fa" dir="rtl">`,
+				"letter-spacing: .35em;", "letter-spacing: normal;",
+				"text-indent: .35em;", "text-indent: 0;",
+			).Replace(page)
+			break
+		}
+	}
+	page = strings.NewReplacer(
 		"<title>RMD PANEL</title>", "<title>"+esc+"</title>",
 		"<h1>RMD PANEL</h1>", "<h1>"+esc+"</h1>",
 		">RMD PANEL</p>", ">"+esc+"</p>",
-	).Replace(landingPageHTML)
+	).Replace(page)
 	// Drop the master-mark favicon for a plain neutral dot.
 	if start := strings.Index(page, `<link rel="icon"`); start >= 0 {
 		if end := strings.Index(page[start:], ">"); end >= 0 {

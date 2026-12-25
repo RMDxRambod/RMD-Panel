@@ -194,12 +194,15 @@ function Ldap() {
     (key) => f[key as keyof typeof f],
   )
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }))
-  const urlBad = f.url !== '' && !/^ldaps?:\/\//.test(f.url)
+  const urlBad = f.url !== '' && !/^ldaps?:\/\//.test(f.url.trim())
+  // Enabled with an empty URL used to save (and end every
+  // session) into a broken LDAP config.
+  const urlMissing = f.enabled && f.url.trim() === ''
 
   const save = useMutation({
     // The server reads "enabled" as the string "true"; an empty bind password keeps the stored one.
     mutationFn: (r: Reauth) =>
-      post('/api/auth/ldap', { enabled: f.enabled ? 'true' : 'false', ldap_server_url: f.url, ldap_bind_dn: f.bindDn, ldap_bind_password: f.bindPw, ldap_base_dn: f.baseDn, ldap_user_attr: f.attr, ldap_login_mode: f.mode, ...r }),
+      post('/api/auth/ldap', { enabled: f.enabled ? 'true' : 'false', ldap_server_url: f.url.trim(), ldap_bind_dn: f.bindDn, ldap_bind_password: f.bindPw, ldap_base_dn: f.baseDn, ldap_user_attr: f.attr, ldap_login_mode: f.mode, ...r }),
     onSuccess: () => {
       setOpen(false)
       ended()
@@ -212,7 +215,7 @@ function Ldap() {
         <Form.Item label={t('settings.security.ldapEnabled')}>
           <Switch checked={f.enabled} onChange={(v) => set('enabled', v)} />
         </Form.Item>
-        <Form.Item label={t('settings.security.ldapUrl')} validateStatus={urlBad ? 'error' : undefined} help={urlBad ? t('settings.security.ldapUrlBad') : undefined}>
+        <Form.Item label={t('settings.security.ldapUrl')} validateStatus={urlBad || urlMissing ? 'error' : undefined} help={urlMissing ? t('settings.security.ldapUrlRequired') : urlBad ? t('settings.security.ldapUrlBad') : undefined}>
           <Input dir="ltr" placeholder="ldaps://ldap.example.com:636" value={f.url} onChange={(e) => set('url', e.target.value)} />
         </Form.Item>
         <Form.Item label={t('settings.security.ldapBindDn')}>
@@ -239,7 +242,7 @@ function Ldap() {
           />
         </Form.Item>
         <Alert type="warning" showIcon title={t('settings.security.ldapSessions')} style={{ marginBottom: 16 }} />
-        <Button type="primary" disabled={urlBad} onClick={() => setOpen(true)}>
+        <Button type="primary" disabled={urlBad || urlMissing} onClick={() => { if (!urlBad && !urlMissing) setOpen(true) }}>
           {t('shared.save')}
         </Button>
       </Form>

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -36,12 +37,18 @@ type API struct {
 	tlsSettings *database.TLSSettings
 	sessions    *service.SessionManager
 
-	// totpGate is injected by the web server (this package cannot import it)
-	// so the state-changing POSTs here face the same second factor the
-	// dashboard's equivalents enforce. nil in harnesses: the gate then reads
-	// as "2FA not in force", which is exactly what the dashboard's gate does
-	// when TOTP is off.
-	totpGate func(*http.Request) bool
+	// sensitiveReauthGate is injected by the web server (this
+	// package cannot import it) so credential rotation here faces
+	// exactly the dashboard's gate (round 13): the caller's OWN
+	// current password unconditionally, plus that same admin's
+	// TOTP when enrolled, with guessing rate-limited/locked. The
+	// old TOTP-only predicate let a hijacked session rotate the
+	// master key with nothing when 2FA was off, checked the
+	// primary admin's secret even for an additional admin's
+	// session, and had no guessing limit. nil (a harness that
+	// never wired it) fails CLOSED: rotation is refused rather
+	// than silently unguarded.
+	sensitiveReauthGate func(w http.ResponseWriter, r *http.Request, password, code string) bool
 
 	// subscriptionBaseFn is injected by the web server for the sales-bot
 	// contract endpoints.
@@ -147,11 +154,48 @@ func (a *API) SetSubscriptionBaseProvider(fn func() string) {
 	a.subscriptionBaseFn = fn
 }
 
-// SetTOTPGate attaches the second-factor predicate for credential-changing
-// POSTs. The dashboard enforces it on /api/settings/regenerate-api-key; the
-// v1 route does the same work and must not become the unguarded copy of it.
-func (a *API) SetTOTPGate(g func(*http.Request) bool) {
-	a.totpGate = g
+// SetSensitiveReauthGate attaches the dashboard's sensitive-action
+// reauth (own current password + own TOTP, rate-limited) for
+// credential-changing POSTs. The dashboard enforces it on
+// /api/settings/regenerate-api-key; the v1 route does the same
+// work and must not become the unguarded copy of it.
+func (a *API) SetSensitiveReauthGate(g func(w http.ResponseWriter, r *http.Request, password, code string) bool) {
+	a.sensitiveReauthGate = g
+}
+
+// writeClientErr is httpx.WriteClientError plus the round-13
+// validity-days sentinel as a clear 400 (httpx cannot know the
+// new sentinel; a huge Days is the caller's typo, not a 500).
+func writeClientErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrInvalidValidityDays) {
+		httpx.WriteJSONErrorFor(w, http.StatusBadRequest, err)
+		return
+	}
+	httpx.WriteClientError(w, err)
+}
+
+// apiCallerContextKey carries the authenticated caller identity
+// (master / scoped key id / session:<username>) for idempotency
+// namespacing: one caller must never replay another's response.
+type apiCallerContextKey struct{}
+
+func requestCallerID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	id, _ := r.Context().Value(apiCallerContextKey{}).(string)
+	return id
+}
+
+// idempotentClientCreate honours the documented Idempotency-Key
+// on POST /clients (round 13) through the same runner the wallet
+// operations use: replay of the first response, 409 on a
+// different payload, pending reservation before the create.
+func (a *API) idempotentClientCreate(w http.ResponseWriter, r *http.Request, run func(http.ResponseWriter)) {
+	service.RunPublicIdempotent(a.db, w, r, requestCallerID(r),
+		func(w http.ResponseWriter, status int, code, message string) {
+			writeAPIError(w, r, status, code, message)
+		}, run)
 }
 
 func NewAPI(
@@ -282,6 +326,7 @@ func (a *API) securityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if rateID != "" {
+			r = r.WithContext(context.WithValue(r.Context(), apiCallerContextKey{}, rateID))
 			ok, limit, remaining, reset := publicapi.Shared.Allow(rateID, rateLimit)
 			publicapi.SetRateHeaders(w, limit, remaining, reset)
 			if !ok {
@@ -434,6 +479,19 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case http.MethodPost:
+		a.idempotentClientCreate(w, r, func(w http.ResponseWriter) {
+			a.handleClientsCreate(w, r)
+		})
+
+	default:
+		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
+	}
+}
+
+// handleClientsCreate is the POST /api/v1/clients body, run under
+// the idempotency runner by handleClients.
+func (a *API) handleClientsCreate(w http.ResponseWriter, r *http.Request) {
+	{
 		var req struct {
 			Name           string   `json:"name"`
 			Username       string   `json:"username"` // host-panel alias of name
@@ -493,7 +551,7 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 			MaxClients:     req.ClientLimit,
 		})
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if err := a.bumpNode(client.NodeID); err != nil {
@@ -502,9 +560,6 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(a.wireClient(r, a.clients.ViewClient(client)))
-
-	default:
-		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
 	}
 }
 
@@ -524,7 +579,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			// Not a blanket 404: this reached the database, and a bbolt write failure
 			// answering "no such client" sends an integration hunting for a record
 			// that is sitting right there in the list.
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if err := a.bumpClientNode(clientID); err != nil {
@@ -541,7 +596,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := a.clients.ResetClientTraffic(clientID); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if err := a.bumpClientNode(clientID); err != nil {
@@ -573,12 +628,12 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := a.clients.RenewClient(clientID, req.Days); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		client, err := a.clients.GetClient(clientID)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if err := a.bumpNode(client.NodeID); err != nil {
@@ -613,7 +668,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		}
 		updated, err := a.clients.ToggleClient(clientID, enabled)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if err := a.bumpNode(updated.NodeID); err != nil {
@@ -630,7 +685,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		}
 		secret, err := a.clients.RegenerateRegisterSecret(clientID)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if err := a.bumpClientNode(clientID); err != nil {
@@ -664,7 +719,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := a.clients.SetClientIP(clientID, ip); err != nil {
-				httpx.WriteClientError(w, err)
+				writeClientErr(w, err)
 				return
 			}
 		case http.MethodDelete:
@@ -673,7 +728,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := a.clients.RemoveClientIP(clientID, ip); err != nil {
-				httpx.WriteClientError(w, err)
+				writeClientErr(w, err)
 				return
 			}
 		default:
@@ -682,7 +737,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		}
 		client, err := a.clients.GetClient(clientID)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if err := a.bumpNode(client.NodeID); err != nil {
@@ -721,7 +776,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		}
 		updated, err := a.clients.UpdateClient(id, req)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if before != nil && before.NodeID != updated.NodeID {
@@ -746,7 +801,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		// Round 12: delete + segment end in ONE transaction, so a
 		// crash between them cannot erase the unbilled debt.
 		if err := a.deleteClientAtomic(id, before); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if before != nil {
@@ -859,14 +914,27 @@ func (a *API) handleAPIKey(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	case http.MethodPost:
-		// Regenerate Master API Key. The second factor first, exactly as the
-		// dashboard's rotate endpoint enforces it: a live session is accepted
-		// by SecurityMiddleware, so without this gate a hijacked session could
-		// rotate the key with two-factor on — the one credential change the
-		// dashboard refuses to do unguarded.
-		if a.totpGate != nil && !a.totpGate(r) {
-			httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+		// Regenerate Master API Key, behind exactly the dashboard's
+		// gate (round 13): the caller's own current password
+		// unconditionally (2FA off is no exception — a hijacked
+		// session must not mint a durable credential), plus that
+		// same admin's TOTP when enrolled, guessing rate-limited.
+		// Credentials ride the JSON body only, never the query
+		// string where access logs copy them.
+		var payload struct {
+			CurrentPassword string `json:"current_password"`
+			Code            string `json:"code"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&payload)
+		}
+		if a.sensitiveReauthGate == nil {
+			httpx.WriteJSONError(w, http.StatusServiceUnavailable,
+				"reauth_required: current_password (and two-factor code when enabled) is required for this action")
 			return
+		}
+		if !a.sensitiveReauthGate(w, r, payload.CurrentPassword, payload.Code) {
+			return // the gate wrote the refusal (401/429)
 		}
 		newKey := crypto.GenerateAPIKey()
 

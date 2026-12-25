@@ -155,7 +155,7 @@ func TestRound11ChunkedDownloadDiskGuard(t *testing.T) {
 	defer srv.Close()
 	agent := &Agent{cfg: &InstanceConfig{DataDir: t.TempDir()}}
 	want := strings.Repeat("a", 64)
-	err := agent.downloadUpdateBinary(context.Background(),
+	_, err := agent.downloadUpdateBinary(context.Background(),
 		srv.Client(), srv.URL, want)
 	if err == nil || !strings.Contains(err.Error(), "disk") {
 		t.Fatalf("chunked low-disk download not refused: %v", err)

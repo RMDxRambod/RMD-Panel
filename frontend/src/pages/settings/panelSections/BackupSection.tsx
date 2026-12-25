@@ -266,6 +266,25 @@ export default function BackupSection() {
     })
   }
 
+  // "Send backup now" sends the SAVED config: it must not run
+  // before the bot is configured (token + passphrase + recipient)
+  // or while token/recipient/interval/passphrase edits are still
+  // unsaved — the backup would go out with the old settings
+  // behind a success toast.
+  const bb = backupBot.data
+  const bbUnsaved = bbToken !== '' || bbPass !== '' ||
+    (bb ? bbRecipient !== (bb.recipient_override ?? '') || bbInterval !== (bb.interval_hours ?? 24) : false)
+  const bbNotReady = !bb
+    ? L('Backup bot settings are still loading.', 'تنظیمات ربات بکاپ هنوز بارگذاری نشده است.')
+    : !bb.has_token
+      ? L('No backup bot token saved yet.', 'هنوز توکن ربات بکاپ ذخیره نشده است.')
+      : !bb.has_passphrase
+        ? L('No backup passphrase saved yet.', 'هنوز رمز بکاپ ذخیره نشده است.')
+        : !bb.recipient_override && !bb.manager_connected
+          ? L('No recipient: connect the Telegram manager or save a recipient override.', 'گیرنده‌ای نیست؛ مدیر تلگرام را وصل کنید یا گیرندهٔ جایگزین ذخیره کنید.')
+          : bbUnsaved
+            ? L('Unsaved changes above — save the backup bot first; sending now would use the old saved settings.', 'تغییر ذخیره‌نشده دارید؛ اول ربات بکاپ را ذخیره کنید، وگرنه ارسال با تنظیمات قدیمی انجام می‌شود.')
+            : ''
   const field = (label: string, node: React.ReactNode) => (
     <div>
       <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{label}</Typography.Text>
@@ -513,10 +532,15 @@ export default function BackupSection() {
             >
               {L('Save backup bot', 'ذخیره ربات بکاپ')}
             </Button>
-            <Button loading={sendNow.isPending} disabled={sendNow.isPending} onClick={() => { if (!sendNow.isPending) askReauth(L('Send backup now', 'ارسال بکاپ الان'), async (r) => { await sendNow.mutateAsync(r) }) }}>
+            <Button loading={sendNow.isPending} disabled={sendNow.isPending || !!bbNotReady} onClick={() => { if (!sendNow.isPending && !bbNotReady) askReauth(L('Send backup now', 'ارسال بکاپ الان'), async (r) => { await sendNow.mutateAsync(r) }) }}>
               {L('Send backup now', 'ارسال بکاپ الان')}
             </Button>
           </Space>
+          {bbNotReady && (
+            <Typography.Text type="warning" style={{ fontSize: 12.5 }}>
+              {bbNotReady}
+            </Typography.Text>
+          )}
         </div>
         </fieldset>
       </Card>

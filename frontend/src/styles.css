@@ -193,17 +193,19 @@ body {
   color: #fbbf24;
   background: rgba(251, 191, 36, 0.12);
 }
+/* Light status text sits on its own tint: the previous greens/
+   ambers measured 2.8–4.1:1 there. */
 html[data-theme='light'] .rmd-status-active {
-  color: #059669;
+  color: #047857;
 }
 html[data-theme='light'] .rmd-status-expired {
-  color: #dc2626;
+  color: #b91c1c;
 }
 html[data-theme='light'] .rmd-status-disabled {
-  color: #6b7280;
+  color: #4b5563;
 }
 html[data-theme='light'] .rmd-status-noQuota {
-  color: #d97706;
+  color: #92400e;
 }
 
 /* Settings section list rows (clean list, not a button row). */
@@ -556,7 +558,12 @@ video {
   }
 }
 
-.skip-link{position:absolute;inset-inline-start:12px;top:-60px;z-index:100;background:var(--neon,#22d3ee);color:#041016;padding:8px 14px;border-radius:8px;font-weight:700;transition:top .15s}
+.skip-link{position:absolute;inset-inline-start:12px;top:-60px;z-index:100;background:var(--neon,#22d3ee);color:var(--on-neon,#041016);padding:8px 14px;border-radius:8px;font-weight:700;transition:top .15s}
 .skip-link:focus{top:12px}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
-.table-scroll:focus-visible{outline:2px solid var(--neon,#22d3ee);outline-offset:2px}
+.table-scroll:focus-visible{outline:2px solid var(--neon-text,#22d3ee);outline-offset:2px}
+/* Settings cards: two columns when they fit, one full-width
+   column on a phone — the class had no rule, so cards and
+   their flex rows could push past a narrow viewport. */
+.card-columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px;align-items:start;min-width:0}
+.card-columns>*{min-width:0}

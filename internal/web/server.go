@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -32,6 +33,16 @@ import (
 	"whiteprivatedns/internal/update"
 	"whiteprivatedns/internal/version"
 )
+
+// writeClientErr is httpx.WriteClientError plus the round-13
+// validity-days sentinel as a clear 400.
+func writeClientErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrInvalidValidityDays) {
+		httpx.WriteJSONErrorFor(w, http.StatusBadRequest, err)
+		return
+	}
+	httpx.WriteClientError(w, err)
+}
 
 type WebServer struct {
 	db         *database.DB
@@ -306,11 +317,14 @@ func NewWebServer(
 			ws.upstreams.BenchmarkAll()
 		}
 	})
-	// The v1 router's credential-changing POSTs face the same second factor
-	// the dashboard's equivalents run: with 2FA on, a hijacked session must
-	// not be able to rotate the REST key through /api/v1/api-key when
-	// /api/settings/regenerate-api-key would demand the code.
-	apiInst.SetTOTPGate(ws.totpRequestGate)
+	// The v1 router's credential-changing POSTs face exactly the
+	// dashboard's sensitive-action gate (round 13): the caller's
+	// own current password unconditionally, plus that same
+	// admin's TOTP when enrolled, guessing rate-limited. A
+	// hijacked session must not rotate the REST key through
+	// /api/v1/api-key when /api/settings/regenerate-api-key
+	// would demand both.
+	apiInst.SetSensitiveReauthGate(ws.requireSensitiveReauth)
 	// Public-API client/policy mutations bump the owning external
 	// gateway exactly like dashboard mutations do.
 	apiInst.SetGatewayBumpers(ws.bumpNodeGatewayErr, func() error {
@@ -2206,7 +2220,7 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			Note: req.Note,
 		})
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if bumpFailed(w, ws.bumpNodeGatewayErr(client.NodeID)) {
@@ -2248,7 +2262,7 @@ func (ws *WebServer) handleClientsDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := ws.deleteAdminClient(req.ID); err != nil {
-		httpx.WriteClientError(w, err)
+		writeClientErr(w, err)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]bool{"deleted": true})
@@ -2269,7 +2283,7 @@ func (ws *WebServer) handleClientsAddIP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := ws.clients.SetClientIP(req.ID, req.IP); err != nil {
-		httpx.WriteClientError(w, err)
+		writeClientErr(w, err)
 		return
 	}
 	if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
@@ -2293,7 +2307,7 @@ func (ws *WebServer) handleClientsRemoveIP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := ws.clients.RemoveClientIP(req.ID, req.IP); err != nil {
-		httpx.WriteClientError(w, err)
+		writeClientErr(w, err)
 		return
 	}
 	if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
@@ -2334,7 +2348,7 @@ func (ws *WebServer) handleClientsRenew(w http.ResponseWriter, r *http.Request) 
 	if req.ProfilePlan != nil {
 		if _, err := ws.clients.UpdateClient(req.ID,
 			service.UpdateClientRequest{ProfilePlan: req.ProfilePlan, DaysToAdd: &days}); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
@@ -2344,7 +2358,7 @@ func (ws *WebServer) handleClientsRenew(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := ws.clients.RenewClient(req.ID, days); err != nil {
-		httpx.WriteClientError(w, err)
+		writeClientErr(w, err)
 		return
 	}
 	if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
@@ -2376,7 +2390,7 @@ func (ws *WebServer) handleClientsToggle(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if _, err := ws.clients.ToggleClient(req.ID, req.Enabled); err != nil {
-		httpx.WriteClientError(w, err)
+		writeClientErr(w, err)
 		return
 	}
 	if bumpFailed(w, ws.bumpClientGatewayErr(req.ID)) {
@@ -2426,7 +2440,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			// Not a blanket 404: this reached the database, and a bbolt write
 			// failure answering "no such client" sends the operator hunting for a
 			// client that is sitting right there in the list.
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if bumpFailed(w, ws.bumpClientGatewayErr(clientID)) {
@@ -2446,7 +2460,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 		}
 		newSecret, err := ws.clients.RegenerateRegisterSecret(clientID)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if bumpFailed(w, ws.bumpClientGatewayErr(clientID)) {
@@ -2462,7 +2476,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if err := ws.clients.ResetClientTraffic(clientID); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		if bumpFailed(w, ws.bumpClientGatewayErr(clientID)) {
@@ -2503,7 +2517,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 		}
 		updated, err := ws.clients.UpdateClient(id, req)
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		// Decorated for the same reason, and because changing the cycle moves the next
@@ -2523,7 +2537,7 @@ func (ws *WebServer) handleClientAction(w http.ResponseWriter, r *http.Request) 
 
 	case http.MethodDelete:
 		if err := ws.deleteAdminClient(id); err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"deleted": true})

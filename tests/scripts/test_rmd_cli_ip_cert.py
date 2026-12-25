@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rmd CLI: IP-certificate status line and IP-mode auto_cert.
 
-The binary writes /opt/whiteprivatedns/certs/acme/ip-cert-status.json
+The binary writes <panel>/certs/acme/ip-cert-status.json (round 13)
 (ip, state, https, not_after, last_attempt_at, last_error_fa,
 next_retry_at). ``rmd status`` shows one Persian line from it when the
 file exists, ``rmd show-info`` prints https only when it is really
@@ -50,7 +50,7 @@ class IpCertStatusLineTest(unittest.TestCase):
 
     def test_status_all_shows_the_line(self):
         self.assertIn(
-            "/opt/whiteprivatedns/certs/acme/ip-cert-status.json",
+            "$PANEL_DIR/certs/acme/ip-cert-status.json",
             self.text)
         status_all = re.search(r"(status_all\(\) \{.*?\n\})\n",
                                self.text, re.S)

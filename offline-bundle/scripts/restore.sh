@@ -47,7 +47,11 @@ REMOVE_IF_ABSENT = ('data.db-wal', 'data.db-shm', 'admin-path.txt',
                     '.update-state.json', 'default-node.desired',
                     'rmd-panel.prev', 'whiteprivatedns.prev')
 PREV_NAMES = ('rmd-panel.prev', 'whiteprivatedns.prev')
-MAX_BYTES = 2 * 1024**3
+# Round 13: 2 GiB was below a legitimate uninstall backup
+# (data.db + certs + .prev binaries); such a backup could
+# never be restored. The disk-space check below still
+# bounds the real requirement before anything stops.
+MAX_BYTES = 16 * 1024**3
 MAX_MEMBERS = 10000
 
 
@@ -210,7 +214,7 @@ def stage_archive(archive, stage):
             entries.append((member, name))
             total += member.size
             if member.size < 0 or total > MAX_BYTES:
-                fail('Archive exceeds the 2 GiB restore limit.')
+                fail('Archive exceeds the 16 GiB restore limit.')
         if not {'data.db', 'master.key'}.issubset(seen):
             fail('Backup must contain both data.db and master.key; never restore them separately.')
         # Resolve every cert link chain against the entry table
@@ -270,7 +274,7 @@ def stage_archive(archive, stage):
             if kind == 'file':
                 materialized += regular_sizes[final]
                 if materialized > MAX_BYTES:
-                    fail('Archive exceeds the 2 GiB restore limit '
+                    fail('Archive exceeds the 16 GiB restore limit '
                          'once certificate links are followed.')
         # Copy bytes, not archive metadata: owners and modes are
         # not trusted. Validated cert links are recreated as
@@ -571,12 +575,24 @@ def run():
             backup_dir = target.parent if data_only else Path('/root')
             was_active = False
             stopped = False
+            masked = False
             if not data_only:
                 was_active = subprocess.run(
                     ['systemctl', 'is-active', '--quiet', service]
                 ).returncode == 0
             try:
                 if not data_only:
+                    # Round 13: persistently mask BEFORE the
+                    # swap. A reboot mid-restore used to boot
+                    # the service on half-moved data; a mask
+                    # survives reboot (unlike --runtime) and
+                    # is lifted only after the journal is
+                    # gone (success or completed rollback).
+                    # The enable symlink is untouched by mask,
+                    # so unmask restores the boot behaviour.
+                    subprocess.run(['systemctl', 'mask', service],
+                                   check=True)
+                    masked = True
                     subprocess.run(['systemctl', 'stop', service],
                                    check=True)
                     stopped = True
@@ -663,6 +679,10 @@ def run():
                     raise
                 journal.unlink(missing_ok=True)
                 fsync_dir(journal.parent)
+                if masked:
+                    subprocess.run(['systemctl', 'unmask', service],
+                                   check=False)
+                    masked = False
             except BaseException:
                 # Pre-swap failure (stop/backup/journal) or a swap
                 # failure whose rollback completed: the previous
@@ -670,6 +690,10 @@ def run():
                 # is restarted automatically instead of being left
                 # down. If rollback was incomplete the journal
                 # still exists and the service stays stopped.
+                if masked and not journal.exists():
+                    subprocess.run(['systemctl', 'unmask', service],
+                                   check=False)
+                    masked = False
                 if stopped and was_active and not journal.exists():
                     if subprocess.run(['systemctl', 'start', service]).returncode == 0:
                         print(service + ' was restarted; the previous '

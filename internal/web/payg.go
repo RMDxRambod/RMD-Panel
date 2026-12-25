@@ -132,9 +132,31 @@ func (ws *WebServer) loadPaygSettings() paygSettings {
 	return s
 }
 
+// paygSettingsMu serialises compare-settle-save so two price
+// saves cannot interleave their settles (round 13). It is OUTER
+// to paygMu (the settle takes paygMu); nothing takes it while
+// holding paygMu.
+var paygSettingsMu sync.Mutex
+
 func (ws *WebServer) savePaygSettings(s paygSettings) error {
+	paygSettingsMu.Lock()
+	defer paygSettingsMu.Unlock()
 	s.PanelDefaultNodeMode = database.NormalizeNodeMode(s.PanelDefaultNodeMode)
 	s.SellMode = normalizeSellMode(s.SellMode)
+	// Round 13: a price change must never reprice the unbilled
+	// past. Billing reads the CURRENT settings for the whole
+	// LastBilledAt..now period, so saving a new FixedHourly/
+	// UserHourly first charged the elapsed period at the new
+	// price. Settle every wallet at the OLD price first; if the
+	// settle fails the new price is not saved at all. This lives
+	// in savePaygSettings itself so both save surfaces (admin
+	// route and sales-panel save_payg) inherit it.
+	old := ws.loadPaygSettings()
+	if s.FixedHourly != old.FixedHourly || s.UserHourly != old.UserHourly {
+		if _, err := ws.billAllResellerWalletsErr(time.Now().Unix()); err != nil {
+			return fmt.Errorf("settling PAYG billing at the current price before saving the new price failed: %w", err)
+		}
+	}
 	return ws.db.SetSetting(paygSettingsKey, s)
 }
 
@@ -716,9 +738,18 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 }
 
 func (ws *WebServer) billAllResellerWallets(now int64) int {
+	n, _ := ws.billAllResellerWalletsErr(now)
+	return n
+}
+
+// billAllResellerWalletsErr is the sweep with its failure
+// surfaced: the price-change path (round 13) must know the
+// settle did not land before it saves a new price over the
+// unbilled period. The scheduler keeps the count-only wrapper.
+func (ws *WebServer) billAllResellerWalletsErr(now int64) (int, error) {
 	wallets, err := ws.db.ListResellerWallets()
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	// One grouped preload for the whole sweep (was O(R x C): every
 	// wallet re-listed every client). paygMu is held across the
@@ -736,7 +767,7 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 	if needPre {
 		loaded, err := ws.loadPaygPreload()
 		if err != nil {
-			return 0
+			return 0, err
 		}
 		pre = loaded
 	}
@@ -744,13 +775,23 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 		pre.deferWrites = true
 	}
 	n := 0
+	var firstErr error
 	for _, w := range wallets {
 		if w.BillingMode == database.BillingLegacy || w.BillingMode == "" {
 			continue
 		}
 		if _, err := ws.billResellerWalletPre(w.ResellerID, now, pre); err == nil {
 			n++
+		} else if firstErr == nil {
+			firstErr = err
 		}
+	}
+	if firstErr != nil {
+		// A wallet that could not settle keeps its old
+		// LastBilledAt; saving a new price now would reprice its
+		// unbilled period. The deferred batch is dropped whole
+		// (nothing was persisted), so a retry re-bills cleanly.
+		return n, firstErr
 	}
 	if pre != nil && len(pre.pending) > 0 {
 		if err := ws.db.SaveWalletsWithTx(pre.pending); err != nil {
@@ -759,7 +800,7 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 			// suspension flag all stay at their pre-sweep values,
 			// so the next sweep re-bills this period exactly once.
 			log.Printf("[PAYG] batch wallet save failed: %v", err)
-			return 0
+			return 0, err
 		}
 		if pre.flipPending {
 			ws.bumpAllGatewayConfigs(now)
@@ -769,7 +810,7 @@ func (ws *WebServer) billAllResellerWallets(now int64) int {
 		}
 	}
 	ws.prunePaygLedgerLocked(now)
-	return n
+	return n, nil
 }
 
 var paygLastPrune int64

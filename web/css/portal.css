@@ -82,7 +82,7 @@
   --line-soft: rgba(148, 163, 184, 0.16);
   --ink: #f8fafc;
   --ink-dim: #94a3b8;
-  --ink-faint: #64748b;
+  --ink-faint: #8b9bb4; /* #64748b measured ~3.9:1 on the dark panel */
   --ink-body: #cbd5e1;
   --cyan: #38bdf8;
   --cyan-deep: #0891b2;

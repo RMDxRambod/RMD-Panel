@@ -208,6 +208,22 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		}
 	}
 	if current == want {
+		// Round 13: identical bytes alone never record the
+		// update as applied. After a failed rollback the
+		// broken new binary is exactly current==want, and
+		// the old shape recorded it applied without any
+		// health proof. The running service must prove
+		// health (active + fresh serving status reporting
+		// this version); otherwise the issuance is parked
+		// as failed and nothing is recorded applied.
+		if !a.currentBinaryHealthy(ctx, meta.Version) {
+			_ = a.cfg.recordFailedUpdate(meta)
+			_ = os.Rename(a.cfg.stagedUpdateMeta(),
+				a.cfg.stagedUpdateMeta()+".failed")
+			return fmt.Errorf(
+				"staged update %s is installed but the service is not healthy; not recording it as applied",
+				meta.Version)
+		}
 		if err := a.recordBinarySHA(want); err != nil {
 			return err
 		}
@@ -253,6 +269,14 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		if ferr := a.cfg.recordFailedUpdate(meta); ferr != nil {
 			healthErr = fmt.Errorf("%v (also recording failed update: %w)", healthErr, ferr)
 		}
+		// Round 13: park the metadata as .failed NOW, before
+		// any rollback step can fail. The old shape renamed
+		// it only after a fully successful rollback, so a
+		// failed rollback copy left the meta live with the
+		// broken binary installed -- and the next attempt
+		// saw current==want and recorded it applied.
+		_ = os.Rename(a.cfg.stagedUpdateMeta(),
+			a.cfg.stagedUpdateMeta()+".failed")
 		if rbErr := copyFileAtomicVerified(prev, a.binaryPath, 0o755, current); rbErr != nil {
 			return fmt.Errorf("update %s failed health check (%v) and rollback copy failed: %w",
 				meta.Version, healthErr, rbErr)
@@ -265,14 +289,53 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 			return fmt.Errorf("update %s failed health check (%v); rolled back but service still unhealthy: %w",
 				meta.Version, healthErr, rbErr)
 		}
-		// Keep the staged files for inspection, but rename the meta
-		// so the .path unit does not retry the same broken update in
-		// a loop. A fresh panel directive re-stages it.
-		_ = os.Rename(a.cfg.stagedUpdateMeta(),
-			a.cfg.stagedUpdateMeta()+".failed")
+		// Meta already parked as .failed above; staged files
+		// stay for inspection. A fresh panel directive
+		// re-stages it.
 		return fmt.Errorf("update %s failed health check and was rolled back: %w",
 			meta.Version, healthErr)
 	}
+}
+
+// currentBinaryHealthy proves the already-installed binary
+// is actually serving: unit active and a fresh status in a
+// healthy state reporting the expected version. Used by
+// the current==want path, which must not record applied
+// on bytes alone (round 13).
+func (a *stagedUpdateApplier) currentBinaryHealthy(
+	ctx context.Context, expectVersion string) bool {
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err := a.run(rctx, "systemctl", "is-active", "--quiet", a.unit)
+	cancel()
+	if err != nil {
+		return false
+	}
+	st, err := LoadStatus(a.cfg)
+	if err != nil {
+		return false
+	}
+	// Status must be recent (the daemon rewrites it every
+	// heartbeat); a stale file proves nothing about now.
+	if st.UpdatedAt < a.now().Unix()-600 {
+		return false
+	}
+	switch st.State {
+	case "serving", "disabled", "pending_approval",
+		"unjoined", "offline", "joining":
+	default:
+		return false
+	}
+	if expectVersion != "" {
+		want := strings.TrimPrefix(expectVersion, "v")
+		got := strings.TrimPrefix(strings.TrimSpace(st.Version), "v")
+		if i := strings.IndexByte(got, '-'); i >= 0 {
+			got = got[:i]
+		}
+		if got != want {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *stagedUpdateApplier) restartAndCheck(ctx context.Context, since time.Time, expectVersion string) error {
@@ -468,7 +531,12 @@ func acquireApplyLock(dataDir string, now time.Time) (func(), error) {
 		if statErr != nil {
 			continue
 		}
-		stale := now.Sub(info.ModTime()) > 15*time.Minute
+		// Round 13: a lock with a future mtime (clock set
+		// back, planted file) never aged out -- now.Sub
+		// stayed negative and every apply was refused
+		// forever. Far-future is corrupt, hence stale.
+		stale := now.Sub(info.ModTime()) > 15*time.Minute ||
+			info.ModTime().After(now.Add(5*time.Minute))
 		if boot := bootTime(); !boot.IsZero() &&
 			info.ModTime().Before(boot) {
 			stale = true

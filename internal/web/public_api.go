@@ -1,22 +1,17 @@
 package web
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/netutil"
 	"whiteprivatedns/internal/publicapi"
+	"whiteprivatedns/internal/service"
 )
 
 // Public API (1.0.36): the full resource surface a separate bot or
@@ -164,141 +159,18 @@ func (ws *WebServer) pubAuth(w http.ResponseWriter, r *http.Request, panel bool)
 // pubIdempotent runs a money operation once per Idempotency-Key:
 // a retry with the same key (same API key + route) replays the
 // first response instead of charging twice. No header = run plain.
-// pubIdempotencyMu serialises check-execute-record so two
-// concurrent retries with the same key cannot both execute.
-var pubIdempotencyMu sync.Mutex
-
+// The runner is shared with POST /clients in the REST router
+// (service.RunPublicIdempotent, round 13) so the documented
+// contract is one implementation at one level everywhere.
 func (ws *WebServer) pubIdempotent(w http.ResponseWriter, r *http.Request, ident *pubIdentity, run func(http.ResponseWriter)) {
-	header := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if header == "" || ws.db == nil {
-		run(w)
-		return
+	callerID := ""
+	if ident != nil {
+		callerID = ident.KeyID
 	}
-	// Read the payload first: the record pins its hash, so the
-	// same key with a different payload is a 409 instead of
-	// replaying the first charge's response. The body is restored
-	// for the handler.
-	var payload []byte
-	if r.Body != nil {
-		payload, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-		r.Body = io.NopCloser(bytes.NewReader(payload))
-	}
-	bodySum := sha256.Sum256(payload)
-	bodyHash := hex.EncodeToString(bodySum[:])
-	pubIdempotencyMu.Lock()
-	defer pubIdempotencyMu.Unlock()
-	sum := sha256.Sum256([]byte(ident.KeyID + "|" + r.Method + "|" + r.URL.Path + "|" + header))
-	hash := hex.EncodeToString(sum[:])
-	now := time.Now().Unix()
-	st := ws.db.LoadPublicAPIState()
-	for _, rec := range st.Idempotency {
-		if rec.Key != hash {
-			continue
-		}
-		if rec.BodyHash != "" && rec.BodyHash != bodyHash {
-			pubErr(w, http.StatusConflict, "idempotency_conflict",
-				"Idempotency-Key was already used with a different payload")
-			return
-		}
-		if rec.Pending {
-			// A previous attempt reserved this key and its
-			// outcome was never pinned (crash or store failure
-			// after the money moved). Refusing is the only safe
-			// answer: re-running could charge twice.
-			pubErr(w, http.StatusConflict, "idempotency_pending",
-				"a previous request with this Idempotency-Key did not finish; reconcile before retrying with a new key")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Idempotency-Replayed", "true")
-		w.WriteHeader(rec.Status)
-		_, _ = w.Write([]byte(rec.Body))
-		return
-	}
-	// Capacity: unexpired records are never evicted to make room,
-	// so a full store refuses BEFORE money moves.
-	live := 0
-	for _, rec := range st.Idempotency {
-		if rec.CreatedAt >= now-database.IdempotencyRetentionSecs {
-			live++
-		}
-	}
-	if live >= database.MaxPublicIdempotency {
-		pubErr(w, http.StatusServiceUnavailable, "idempotency_store_full",
-			"idempotency record store is full; retry later")
-		return
-	}
-	// Reserve BEFORE executing: if storing the outcome later
-	// fails, the pending record blocks a double-executing retry.
-	if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
-		st.Idempotency = append(st.Idempotency, database.PublicIdempotencyRecord{
-			Key: hash, BodyHash: bodyHash, Pending: true, CreatedAt: now,
-		})
-		return nil
-	}); err != nil {
-		pubErr(w, http.StatusInternalServerError, "internal",
-			"idempotency record could not be stored; operation not executed")
-		return
-	}
-	rec := &pubRecorder{ResponseWriter: w, status: http.StatusOK}
-	run(rec)
-	body := rec.body.Bytes()
-	if rec.status >= 400 {
-		// Validation/insufficient-funds outcomes stay retryable:
-		// drop the reservation so a corrected payload can run.
-		// If the drop fails the pending record remains and blocks
-		// retries — safe side, never a double charge.
-		_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
-			kept := st.Idempotency[:0]
-			for _, existing := range st.Idempotency {
-				if existing.Key != hash {
-					kept = append(kept, existing)
-				}
-			}
-			st.Idempotency = kept
-			return nil
-		})
-	} else if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
-		for i := range st.Idempotency {
-			if st.Idempotency[i].Key == hash {
-				st.Idempotency[i].Pending = false
-				st.Idempotency[i].Status = rec.status
-				st.Idempotency[i].Body = string(body)
-				return nil
-			}
-		}
-		return nil
-	}); err != nil {
-		// Money moved, outcome unpinned, pending record stays:
-		// report the unknown outcome honestly; a retry with this
-		// key gets idempotency_pending, not a second charge.
-		pubErr(w, http.StatusInternalServerError, "internal",
-			"operation executed but its idempotency record could not be stored; do not retry with a new key without reconciling")
-		return
-	}
-	for k, vs := range rec.Header() {
-		w.Header()[k] = vs
-	}
-	w.WriteHeader(rec.status)
-	_, _ = w.Write(body)
-}
-
-type pubRecorder struct {
-	http.ResponseWriter
-	status int
-	body   bytes.Buffer
-	header http.Header
-}
-
-func (p *pubRecorder) Header() http.Header {
-	if p.header == nil {
-		p.header = http.Header{}
-	}
-	return p.header
-}
-func (p *pubRecorder) WriteHeader(status int) { p.status = status }
-func (p *pubRecorder) Write(b []byte) (int, error) {
-	return p.body.Write(b)
+	service.RunPublicIdempotent(ws.db, w, r, callerID,
+		func(w http.ResponseWriter, status int, code, message string) {
+			pubErr(w, status, code, message)
+		}, run)
 }
 
 func pubDecode(w http.ResponseWriter, r *http.Request, dst any) bool {

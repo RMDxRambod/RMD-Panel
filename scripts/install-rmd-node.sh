@@ -63,6 +63,14 @@ umask 077
 # را عوض نمی‌کند). {arch} با amd64 یا arm64 جایگزین می‌شود. این مقادیر باید
 # هم‌زمان با نصب‌کنندهٔ پنل به‌روز شوند.
 # ------------------------------------------------------------------------------
+# RELEASE_TAG is pinned by the release workflow next to the
+# checksums below (same sed step), so the binary is downloaded
+# from the exact release this installer shipped in -- never
+# from a moving "latest" that may have flipped to a newer
+# release between fetching this installer and the binary.
+# Empty in the source tree: fetch_binary then resolves the
+# latest tag once per attempt and retries consistently.
+RELEASE_TAG=""
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
 RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
 RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
@@ -387,9 +395,166 @@ valid_port() {
     [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
 }
 
+# instance_id lands in node.json and the manifest verbatim
+# (round 13): only a plain token may pass, so a tampered
+# manifest cannot inject JSON or break the identity record.
+valid_instance_id() {
+    case "$1" in ""|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    [ "${#1}" -le 128 ]
+}
+
+# json_escape <value>: escape a string for a JSON string
+# literal (backslash, quote, control characters). Every
+# manifest/config-derived value written into node.json goes
+# through here in addition to its own validation.
+json_escape() {
+    local v="$1"
+    v="${v//\\/\\\\}"
+    v="${v//\"/\\\"}"
+    v="${v//$'\n'/\\n}"
+    v="${v//$'\r'/\\r}"
+    v="${v//$'\t'/\\t}"
+    printf '%s' "${v}"
+}
+
+# validate_identity_fields: BIND_IP/PUBLIC_IP/DOMAIN/
+# INSTANCE_ID globals (from CLI or manifest) must be plain
+# values before they reach node.json, the manifest or the
+# certificate SAN (round 13). A tampered manifest field used
+# to flow unescaped into JSON and into openssl -addext.
+validate_identity_fields() {
+    valid_ipv4 "${BIND_IP:-}" \
+        || die "IP نمونه معتبر نیست (manifest یا ورودی خراب است)؛ چیزی تغییر نکرد. IP درست را با --ip بدهید یا manifest را اصلاح کنید."
+    if [ -n "${PUBLIC_IP:-}" ]; then
+        valid_ipv4 "${PUBLIC_IP}" \
+            || die "IP عمومی نمونه معتبر نیست (manifest یا ورودی خراب است)؛ چیزی تغییر نکرد."
+    fi
+    if [ -n "${DOMAIN:-}" ]; then
+        valid_domain "${DOMAIN}" \
+            || die "دامنهٔ نمونه معتبر نیست (manifest یا ورودی خراب است)؛ چیزی تغییر نکرد."
+    fi
+    if [ -n "${INSTANCE_ID:-}" ]; then
+        valid_instance_id "${INSTANCE_ID}" \
+            || die "instance_id نمونه معتبر نیست (manifest خراب است)؛ چیزی تغییر نکرد."
+    fi
+}
+
+# The instance tree's shape (round 13): the instance root and
+# bin/ are ROOT-owned and not writable by the instance user.
+# The root used to belong to the daemon user, so the daemon
+# could rename the root-owned bin/ aside and plant its own
+# binary where root health/usage/CLI checks then executed
+# it. Only data/certs/logs/run belong to the instance user.
+# Any symlink in the fixed tree is refused before root
+# mkdir/chmod/chown/cp follows it outside the instance.
+assert_instance_tree_safe() {
+    local d
+    for d in "${INST_DIR}" "${INST_DIR}/bin" "${INST_DIR}/data" \
+             "${INST_DIR}/certs" "${INST_DIR}/logs" "${INST_DIR}/run" \
+             "${INST_DIR}/backups" "${INST_DIR}/data/panels"; do
+        if [ -L "${d}" ]; then
+            die "مسیر نمونه symlink است و استفاده نمی‌شود: ${d#${ROOT}} — آن را دستی بررسی و حذف کنید و دوباره اجرا کنید؛ چیزی تغییر نکرد."
+        fi
+        if [ -e "${d}" ] && [ ! -d "${d}" ]; then
+            die "مسیر نمونه پوشه نیست: ${d#${ROOT}} — آن را دستی بررسی کنید؛ چیزی تغییر نکرد."
+        fi
+    done
+}
+
+ensure_instance_dirs() {
+    assert_instance_tree_safe
+    mkdir -p "${INST_DIR}/bin" "${INST_DIR}/data" "${INST_DIR}/certs" \
+        "${INST_DIR}/logs" "${INST_DIR}/run"
+    ensure_backups_dir
+    assert_instance_tree_safe
+    # Root-owned, world-traversable root + bin: the daemon can
+    # read node.json/manifest and execute bin/rmd-node, but
+    # cannot rename bin/, replace node.json or plant files
+    # beside them. Writable state lives in the user dirs.
+    chmod 0751 "${INST_DIR}"
+    chmod 0755 "${INST_DIR}/bin"
+    chmod g-s "${INST_DIR}/bin" 2>/dev/null || true
+    chmod 0700 "${INST_DIR}/data" "${INST_DIR}/certs" \
+        "${INST_DIR}/run" "${INST_DIR}/backups"
+    chmod 0750 "${INST_DIR}/logs"
+    chown root:root "${INST_DIR}" "${INST_DIR}/bin" \
+        "${INST_DIR}/backups" 2>/dev/null || true
+    chown "${INST_USER}:${INST_USER}" "${INST_DIR}/data" \
+        "${INST_DIR}/certs" "${INST_DIR}/logs" "${INST_DIR}/run" \
+        2>/dev/null || true
+    if [ "${FAKE_ROOT}" != "1" ]; then
+        # Prove the fix landed: a chown that silently failed
+        # (odd filesystem) must not leave a daemon-writable
+        # instance root behind a success message.
+        local owner
+        owner="$(stat -c %u "${INST_DIR}" 2>/dev/null || echo x)"
+        [ "${owner}" = "0" ] \
+            || die "مالکیت پوشهٔ نمونه به root منتقل نشد؛ نصب متوقف شد تا باینری نمونه قابل جایگزینی توسط دیمن نماند."
+        owner="$(stat -c %u "${INST_DIR}/bin" 2>/dev/null || echo x)"
+        [ "${owner}" = "0" ] \
+            || die "مالکیت پوشهٔ bin نمونه root نیست؛ نصب متوقف شد."
+    fi
+}
+
+# verify_instance_binary: the installed binary may be
+# executed by root only when the whole path is proven
+# root-owned (instance root, bin/, the file itself, no
+# symlinks, not group/other-writable) and, when the root
+# checksum record exists, the bytes match it (round 13).
+verify_instance_binary() {
+    local bin="${INST_DIR}/bin/rmd-node" d owner mode
+    [ -f "${bin}" ] && [ ! -L "${bin}" ] && [ -x "${bin}" ] || return 1
+    for d in "${INST_DIR}" "${INST_DIR}/bin"; do
+        [ -d "${d}" ] && [ ! -L "${d}" ] || return 1
+    done
+    if [ "${FAKE_ROOT}" != "1" ]; then
+        for d in "${INST_DIR}" "${INST_DIR}/bin" "${bin}"; do
+            owner="$(stat -c %u "${d}" 2>/dev/null || echo x)"
+            [ "${owner}" = "0" ] || return 1
+            mode="$(stat -c %a "${d}" 2>/dev/null || echo 777)"
+            case "${mode}" in *[2367][2367]) return 1 ;; esac
+        done
+    fi
+    if [ -f "${INST_ETC}/binary.sha256" ] \
+        && [ ! -L "${INST_ETC}/binary.sha256" ]; then
+        local want got
+        want="$(tr -d '[:space:]' < "${INST_ETC}/binary.sha256")"
+        case "${want}" in *[!0-9a-f]*|"") return 1 ;; esac
+        [ "${#want}" -eq 64 ] || return 1
+        got="$(sha256sum "${bin}" | awk '{print $1}')"
+        [ "${got}" = "${want}" ] || return 1
+    fi
+    return 0
+}
+
+# run_instance_binary <args...>: run the instance binary
+# WITHOUT root privileges when possible (health/usage/CLI
+# tag reads never need root); fall back to a verified
+# root-owned binary only when runuser is unavailable.
+run_instance_binary() {
+    local bin="${INST_DIR}/bin/rmd-node"
+    [ -x "${bin}" ] && [ ! -L "${bin}" ] || return 1
+    if [ "${FAKE_ROOT}" = "1" ]; then
+        timeout 10 "${bin}" "$@"
+        return $?
+    fi
+    if command -v runuser >/dev/null 2>&1 \
+        && id "${INST_USER}" >/dev/null 2>&1; then
+        runuser -u "${INST_USER}" -- timeout 10 "${bin}" "$@"
+        return $?
+    fi
+    verify_instance_binary || return 1
+    timeout 10 "${bin}" "$@"
+}
+
 # مسیرهای یک نمونه (با پیشوند fake root برای تست؛ محتوای unit همیشه مسیر
 # واقعی را دارد چون روی سرور واقعی ROOT خالی است).
 instance_paths() { # instance_paths <name>
+    # Round 13: the name becomes filesystem paths, a unit
+    # name and a username -- refuse anything valid_name
+    # rejects, whoever the caller got it from (manifest,
+    # scan, CLI).
+    valid_name "$1" || die "نام نمونه معتبر نیست: $1"
     INST_NAME="$1"
     INST_USER="rmd-node-$1"
     INST_UNIT="rmd-node-$1.service"
@@ -791,7 +956,13 @@ EOF_PANELS
 # مشتری فقط داخل پوشهٔ خودش ساخته می‌شود.
 ensure_panel_dirs() {
     local i dir
+    # Round 13: a planted symlink at data/, data/panels/ or a
+    # panel dir sent root mkdir/chmod/chown and the credential
+    # copy outside the instance. Refuse every link in the
+    # fixed tree and in each panel dir before touching it.
+    assert_instance_tree_safe
     mkdir -p "${INST_DIR}/data/panels"
+    assert_instance_tree_safe
     chmod 0700 "${INST_DIR}/data" "${INST_DIR}/data/panels"
     chown "${INST_USER}:${INST_USER}" "${INST_DIR}/data" "${INST_DIR}/data/panels" 2>/dev/null || true
     for i in "${!PANEL_NAMES[@]}"; do
@@ -800,17 +971,38 @@ ensure_panel_dirs() {
             "${INST_DIR}/"*) : ;;
             *) continue ;; # data_dir بیرون نمونه را نصاب نمی‌سازد/دست نمی‌زند
         esac
+        if [ -L "${dir}" ] || { [ -e "${dir}" ] && [ ! -d "${dir}" ]; }; then
+            die "پوشهٔ دادهٔ اتصال «${PANEL_NAMES[$i]}» symlink یا فایل است و استفاده نمی‌شود؛ چیزی تغییر نکرد. آن را دستی بررسی کنید."
+        fi
         mkdir -p "${dir}"
+        if [ -L "${dir}" ] || [ ! -d "${dir}" ]; then
+            die "پوشهٔ دادهٔ اتصال «${PANEL_NAMES[$i]}» ساخته نشد؛ چیزی تغییر نکرد."
+        fi
         chmod 0700 "${dir}"
         chown "${INST_USER}:${INST_USER}" "${dir}" 2>/dev/null || true
         # مهاجرت credential قدیمیِ سطح نمونه به پوشهٔ اتصال خودش (کپی،
-        # نه جابه‌جایی؛ اصلش برای برگشت می‌ماند).
+        # نه جابه‌جایی؛ اصلش برای برگشت می‌ماند). Atomic via a
+        # unique mktemp (O_EXCL) + rename: a planted symlink at
+        # the destination or a predictable temp name must not
+        # redirect this root copy of a credential.
         if [ "${PANEL_NAMES[$i]}" = "${INST_NAME}" ] \
             && [ -f "${INST_CREDENTIAL_FILE}" ] \
-            && [ ! -f "${dir}/node-credential.json" ]; then
-            cp -f "${INST_CREDENTIAL_FILE}" "${dir}/node-credential.json"
-            chmod 0600 "${dir}/node-credential.json"
-            chown "${INST_USER}:${INST_USER}" "${dir}/node-credential.json" 2>/dev/null || true
+            && [ ! -L "${INST_CREDENTIAL_FILE}" ] \
+            && [ ! -e "${dir}/node-credential.json" ] \
+            && [ ! -L "${dir}/node-credential.json" ]; then
+            local cred_tmp
+            cred_tmp="$(mktemp "${dir}/.credential.XXXXXX")" \
+                || die "کپی credential اتصال ساخته نشد؛ چیزی تغییر نکرد."
+            if ! cp -f "${INST_CREDENTIAL_FILE}" "${cred_tmp}" \
+                || ! cmp -s "${INST_CREDENTIAL_FILE}" "${cred_tmp}"; then
+                rm -f "${cred_tmp}"
+                die "کپی credential اتصال کامل نشد؛ چیزی تغییر نکرد."
+            fi
+            chmod 0600 "${cred_tmp}"
+            chown "${INST_USER}:${INST_USER}" "${cred_tmp}" 2>/dev/null || true
+            fsync_path "${cred_tmp}"
+            mv -f "${cred_tmp}" "${dir}/node-credential.json"
+            fsync_path "${dir}"
         fi
     done
 }
@@ -1063,6 +1255,48 @@ acquire_installer_lock() {
         die "یک عملیات نصب/آپدیت دیگر روی همین نمونهٔ نود همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد و کد مصرف نشد."
     fi
     INSTALLER_LOCK_HELD=1
+}
+
+# release_installer_lock: drop the instance flock early
+# (round 13) so the staged-update watcher/helper started at
+# the end of a successful install can take it immediately
+# instead of queueing behind this process for its whole
+# 240s wait and losing the staged update.
+release_installer_lock() {
+    [ "${INSTALLER_LOCK_HELD}" = "1" ] || return 0
+    INSTALLER_LOCK_HELD=0
+    if command -v flock >/dev/null 2>&1; then
+        flock -u 9 2>/dev/null || true
+    fi
+    # No 2>/dev/null here: exec with only redirections
+    # applies them to the whole shell, which would silence
+    # every later warn() on stderr.
+    exec 9>&- || true
+}
+
+# config_snapshot_hash / require_config_unchanged (round
+# 13): config+manifest are read before the instance lock
+# for prompts/preflight; after taking the lock the exact
+# bytes are re-checked, so a concurrent operation that
+# changed them in between cannot be silently overwritten
+# from the stale in-memory copy. The join code is not yet
+# consumed at that point, so refusing is safe.
+config_snapshot_hash() {
+    local f
+    for f in "${INST_CONFIG:-}" "${INST_MANIFEST:-}" \
+             "${INST_KEEP_DATA_FILE:-}"; do
+        if [ -n "${f}" ] && [ -f "${f}" ] && [ ! -L "${f}" ]; then
+            sha256sum "${f}" 2>/dev/null | awk '{print $1}'
+        else
+            printf 'absent\n'
+        fi
+    done | sha256sum | awk '{print $1}'
+}
+require_config_unchanged() { # <snapshot>
+    [ -n "${1:-}" ] || return 0
+    if [ "$(config_snapshot_hash)" != "$1" ]; then
+        die "کانفیگ/مشخصات همین نمونه هم‌زمان توسط عملیات دیگری عوض شد؛ چیزی تغییر نکرد و کد مصرف نشد. دستور را دوباره اجرا کنید."
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1354,12 +1588,21 @@ check_port() { # check_port <proto> <port> <label>
 scan_instances() {
     local dir manifest iname imode iip
     for dir in "${ROOT}"/opt/rmd-node-*; do
-        [ -d "${dir}" ] || continue
+        [ -d "${dir}" ] && [ ! -L "${dir}" ] || continue
         manifest="${dir}/.rmd-node-instance"
-        [ -f "${manifest}" ] || continue
+        [ -f "${manifest}" ] && [ ! -L "${manifest}" ] || continue
         iname="$(manifest_get "${manifest}" name)"
+        # Round 13: the manifest name reaches instance_paths
+        # (paths, unit names, user names) in every consumer.
+        # An invalid or directory-mismatched name is not an
+        # instance this installer may act on -- skip it here
+        # so no consumer ever sees it.
+        valid_name "${iname}" || continue
+        [ "${dir}" = "${ROOT}/opt/rmd-node-${iname}" ] || continue
         imode="$(manifest_get "${manifest}" mode)"
+        case "${imode}" in gateway|standalone) : ;; *) imode="standalone" ;; esac
         iip="$(manifest_get "${manifest}" ip)"
+        valid_ipv4 "${iip}" || iip=""
         printf '%s\t%s\t%s\n' "${iname}" "${imode}" "${iip}"
     done
 }
@@ -1446,6 +1689,13 @@ load_manifest_fields() {
     [ -n "${MEMORY_MAX}" ] || MEMORY_MAX="768M"
     CPU_QUOTA="$(manifest_get "${INST_MANIFEST}" cpu_quota)"
     [ -n "${CPU_QUOTA}" ] || CPU_QUOTA="100%"
+    # Round 13: manifest fields are validated where they are
+    # loaded, before any consumer writes them into node.json,
+    # a unit, the manifest again or a certificate SAN.
+    validate_identity_fields
+    validate_resource_limits
+    case "${IP_SOURCE}" in *[!A-Za-z0-9._-]*) IP_SOURCE="existing" ;; esac
+    case "${DOMAIN_SOURCE}" in *[!A-Za-z0-9._-]*) DOMAIN_SOURCE="existing" ;; esac
 }
 
 known_services_report() {
@@ -1620,19 +1870,57 @@ fetch_binary() {
     fi
     command -v curl >/dev/null 2>&1 || die "curl پیدا نشد؛ برای دانلود باینری لازم است (apt-get install curl) و نصب‌کننده خودش چیزی نصب نمی‌کند تا روی سرور مشترک تغییری ندهد."
     command -v sha256sum >/dev/null 2>&1 || die "sha256sum پیدا نشد (بستهٔ coreutils)؛ بدون بررسی checksum نصب نمی‌کنیم."
-    local url="${RELEASE_URL//\{arch\}/${ARCH}}"
-    info "در حال دانلود باینری نود (${ARCH})…"
-    curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
-        --max-filesize 268435456 \
-        --speed-limit 1024 --speed-time 60 \
-        --proto '=https' --tlsv1.2 \
-        -o "${TMP_BIN}" "${url}" \
-        || die "دانلود باینری ناموفق بود. اینترنت سرور را بررسی کنید؛ چیزی روی سرور تغییر نکرد."
-    [ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ چیزی نصب نشد."
-    local actual
-    actual="$(sha256sum "${TMP_BIN}" | awk '{print $1}')"
+    # Round 13: download from the exact release this
+    # installer shipped in. RELEASE_TAG is pinned by the
+    # release workflow beside the checksums; when it is
+    # empty (source tree), resolve the latest tag ONCE per
+    # attempt via panel-version.json and fetch the binary
+    # from that exact tag, retrying the whole resolve+
+    # download consistently on a checksum mismatch (a
+    # release published mid-download) -- the embedded
+    # checksum is never weakened or re-read from the wire.
+    local attempt=0 tag="" url="" actual=""
+    while [ "${attempt}" -lt 3 ]; do
+        attempt=$((attempt + 1))
+        tag="${RELEASE_TAG}"
+        if [ -z "${tag}" ]; then
+            local version_json version
+            version_json="$(mktemp "${TMPDIR:-/tmp}/rmd-version.XXXXXX")" || break
+            if curl -fsSL --connect-timeout 15 --max-time 60 \
+                    --max-filesize 1048576 --proto '=https' --tlsv1.2 \
+                    -o "${version_json}" \
+                    "https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/panel-version.json" 2>/dev/null; then
+                version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "${version_json}" | head -n 1)"
+                case "${version}" in
+                    [0-9]*.[0-9]*.[0-9]*) tag="v${version}" ;;
+                esac
+            fi
+            rm -f "${version_json}"
+        fi
+        case "${tag}" in
+            v[0-9]*.[0-9]*.[0-9]*)
+                url="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}/rmd-panel-linux-${ARCH}" ;;
+            *)
+                url="${RELEASE_URL//\{arch\}/${ARCH}}" ;;
+        esac
+        info "در حال دانلود باینری نود (${ARCH}${tag:+، ریلیز ${tag}})…"
+        if ! curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
+                --max-filesize 268435456 \
+                --speed-limit 1024 --speed-time 60 \
+                --proto '=https' --tlsv1.2 \
+                -o "${TMP_BIN}" "${url}"; then
+            die "دانلود باینری ناموفق بود. اینترنت سرور را بررسی کنید؛ چیزی روی سرور تغییر نکرد."
+        fi
+        [ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ چیزی نصب نشد."
+        actual="$(sha256sum "${TMP_BIN}" | awk '{print $1}')"
+        [ "${actual}" = "${RELEASE_SHA256}" ] && break
+        if [ "${attempt}" -lt 3 ]; then
+            warn "checksum باینری با ریلیز این نصب‌کننده نمی‌خواند (ممکن است ریلیز تازه وسط دانلود منتشر شده باشد)؛ تلاش دوبارهٔ یکدست…"
+            sleep 2
+        fi
+    done
     if [ "${actual}" != "${RELEASE_SHA256}" ]; then
-        die "checksum فایل دانلودشده با مقدار مورد انتظار یکی نیست؛ فایل نصب نشد و چیزی تغییر نکرد."
+        die "checksum فایل دانلودشده با مقدار مورد انتظار یکی نیست؛ فایل نصب نشد و چیزی تغییر نکرد. دستور نصب را دوباره اجرا کنید تا نصب‌کننده و باینری از یک ریلیز بیایند."
     fi
     ok "checksum باینری درست است."
     local magic
@@ -1767,6 +2055,13 @@ PYEOF
 
 write_node_config() { # write_node_config <path>
     local path="$1"
+    # Round 13: identity fields validated + every string
+    # JSON-escaped below; the write is a unique mktemp
+    # (O_EXCL) in the instance root + fsync + rename, never
+    # the predictable "<path>.new" a planted symlink could
+    # redirect root's write through.
+    assert_instance_tree_safe
+    validate_identity_fields
     validate_node_config "${path}"
     local mode="dedicated"
     if [ "${MODE}" = "gateway" ] || [ "${#PANEL_NAMES[@]}" -gt 1 ]; then
@@ -1813,7 +2108,12 @@ write_node_config() { # write_node_config <path>
             heartbeat_interval_sec)
                 case "${v}" in ''|*[!0-9]*|0) : ;; *) heartbeat="${v}" ;; esac ;;
             cache_size)
-                case "${v}" in ''|*[!0-9]*) : ;; *) cache_size="${v}" ;; esac ;;
+                case "${v}" in ''|*[!0-9]*) : ;;
+                    *) cache_size="${v}"
+                       # Round 13: no unbounded cache_size --
+                       # it sizes per-tenant caches in RAM.
+                       [ "${cache_size}" -gt 200000 ] && cache_size=200000 ;;
+                esac ;;
             rate_limit_qps)
                 case "${v}" in ''|*[!0-9-]*|-|*--*) : ;; *) rate_limit="${v}" ;; esac ;;
             allow_nonstandard_ports)
@@ -1845,7 +2145,7 @@ EOF_PRESERVED
     fi
     local extra_block="" u
     [ -n "${cfg_credential}" ] && extra_block="${extra_block},
-  \"credential_file\": \"${cfg_credential}\""
+  \"credential_file\": \"$(json_escape "${cfg_credential}")\""
     [ -n "${allow_nonstandard}" ] && extra_block="${extra_block},
   \"allow_nonstandard_ports\": ${allow_nonstandard}"
     if [ "${#upstreams[@]}" -gt 0 ]; then
@@ -1867,8 +2167,8 @@ EOF_PRESERVED
         # tls کاستوم اپراتور عیناً می‌ماند.
         tls_block=",
   \"tls\": {
-    \"cert_file\": \"${tls_cert}\",
-    \"key_file\": \"${tls_key}\",
+    \"cert_file\": \"$(json_escape "${tls_cert}")\",
+    \"key_file\": \"$(json_escape "${tls_key}")\",
     \"dot_port\": ${tls_dot},
     \"doh_port\": ${tls_doh}
   }"
@@ -1883,7 +2183,7 @@ EOF_PRESERVED
     fi
     local domain_block=""
     [ -n "${DOMAIN}" ] && domain_block="
-  \"domain\": \"${DOMAIN}\","
+  \"domain\": \"$(json_escape "${DOMAIN}")\","
     local panels_block i
     if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
         panels_block='"panels": [],'
@@ -1892,10 +2192,10 @@ EOF_PRESERVED
         for i in "${!PANEL_NAMES[@]}"; do
             panels_block="${panels_block}
     {
-      \"name\": \"${PANEL_NAMES[$i]}\",
-      \"panel_url\": \"${PANEL_URLS[$i]}\",
-      \"data_dir\": \"${PANEL_DATA_DIRS[$i]}\",
-      \"join_code_file\": \"${PANEL_JOIN_FILES[$i]}\"
+      \"name\": \"$(json_escape "${PANEL_NAMES[$i]}")\",
+      \"panel_url\": \"$(json_escape "${PANEL_URLS[$i]}")\",
+      \"data_dir\": \"$(json_escape "${PANEL_DATA_DIRS[$i]}")\",
+      \"join_code_file\": \"$(json_escape "${PANEL_JOIN_FILES[$i]}")\"
     }"
             if [ "${i}" -lt $((${#PANEL_NAMES[@]} - 1)) ]; then
                 panels_block="${panels_block},"
@@ -1904,16 +2204,20 @@ EOF_PRESERVED
         panels_block="${panels_block}
   ],"
     fi
-    cat > "${path}.new" <<EOF
+    valid_name "${cfg_name}" || cfg_name="${INST_NAME}"
+    local cfg_tmp
+    cfg_tmp="$(mktemp "$(dirname "${path}")/.node.json.XXXXXX")" \
+        || die "فایل موقت کانفیگ نود ساخته نشد؛ چیزی تغییر نکرد."
+    cat > "${cfg_tmp}" <<EOF
 {
-  "instance_id": "${INSTANCE_ID}",
+  "instance_id": "$(json_escape "${INSTANCE_ID}")",
   "mode": "${mode}",
-  "name": "${cfg_name}",
+  "name": "$(json_escape "${cfg_name}")",
   ${panels_block}
-  "bind_ip": "${BIND_IP}",
-  "public_ip": "${PUBLIC_IP:-${BIND_IP}}",${domain_block}
-  "data_dir": "${cfg_data_dir}",
-  "log_file": "${cfg_log_file}",
+  "bind_ip": "$(json_escape "${BIND_IP}")",
+  "public_ip": "$(json_escape "${PUBLIC_IP:-${BIND_IP}}")",${domain_block}
+  "data_dir": "$(json_escape "${cfg_data_dir}")",
+  "log_file": "$(json_escape "${cfg_log_file}")",
   "dns_port": ${dns_port},
   "http_port": ${http_port},
   "https_port": ${https_port},
@@ -1924,9 +2228,11 @@ EOF_PRESERVED
   "heartbeat_interval_sec": ${heartbeat}${extra_block}${tls_block}
 }
 EOF
-    chmod 0600 "${path}.new"
-    chown "${INST_USER}:${INST_USER}" "${path}.new" 2>/dev/null || true
-    mv -f "${path}.new" "${path}"
+    chmod 0600 "${cfg_tmp}"
+    chown "${INST_USER}:${INST_USER}" "${cfg_tmp}" 2>/dev/null || true
+    fsync_path "${cfg_tmp}"
+    mv -f "${cfg_tmp}" "${path}"
+    fsync_path "$(dirname "${path}")"
 }
 
 # کلید و سرتیفیکیت خود نود همین‌جا ساخته می‌شود؛ نصاب هیچ سرتیفیکیتی وارد
@@ -1952,6 +2258,11 @@ cert_pair_valid() { # cert_pair_valid <cert> <key>
 }
 
 ensure_node_certificate() {
+    # SAN/CN inputs validated before openssl sees them
+    # (round 13): a tampered manifest domain/IP must not
+    # inject extra SANs or subject fields.
+    validate_identity_fields
+    assert_instance_tree_safe
     CERT_READY=0
     if node_certificate_pair_valid; then
         chmod 0644 "${INST_CERT_FILE}"
@@ -2063,20 +2374,46 @@ write_update_units() {
     local data_dir_real meta_real
     data_dir_real="$(instance_data_dir_real)"
     meta_real="${data_dir_real}/update-staged.json"
+    if [ -L "${INST_ETC}" ] || { [ -e "${INST_ETC}" ] && [ ! -d "${INST_ETC}" ]; }; then
+        die "پوشهٔ etc نمونه symlink یا فایل است و استفاده نمی‌شود؛ چیزی تغییر نکرد."
+    fi
     mkdir -p "${INST_ETC}"
     chmod 0750 "${INST_ETC}"
+    chown root:root "${INST_ETC}" 2>/dev/null || true
     # Pin the installed binary's checksum in the root-only etc
     # dir. The helper verifies a copy against this record before
     # executing it as root; the Go applier updates the record
-    # after a healthy update/rollback.
+    # after a healthy update/rollback. Round 13: only a
+    # proven root-owned binary path is pinned (a planted
+    # fake must never become the pinned "trusted" binary),
+    # and the record is written via unique mktemp + rename.
     if [ -f "${INST_DIR}/bin/rmd-node" ]; then
+        local _pin_tmp
+        if [ "${FAKE_ROOT}" != "1" ]; then
+            local _d _owner
+            for _d in "${INST_DIR}" "${INST_DIR}/bin" \
+                      "${INST_DIR}/bin/rmd-node"; do
+                [ ! -L "${_d}" ] \
+                    || die "مسیر باینری نمونه symlink است؛ checksum آن ثبت نشد و چیزی تغییر نکرد."
+                _owner="$(stat -c %u "${_d}" 2>/dev/null || echo x)"
+                [ "${_owner}" = "0" ] \
+                    || die "باینری نمونه یا پوشه‌اش مالک root نیست؛ checksum آن ثبت نشد. update نصب‌کننده را دوباره اجرا کنید."
+            done
+        fi
+        _pin_tmp="$(mktemp "${INST_ETC}/.binary-sha.XXXXXX")" \
+            || die "رکورد checksum باینری ساخته نشد؛ چیزی تغییر نکرد."
         sha256sum "${INST_DIR}/bin/rmd-node" | awk '{print $1}' \
-            > "${INST_ETC}/binary.sha256.new"
-        chmod 0600 "${INST_ETC}/binary.sha256.new"
-        chown root:root "${INST_ETC}/binary.sha256.new" 2>/dev/null || true
-        mv -f "${INST_ETC}/binary.sha256.new" "${INST_ETC}/binary.sha256"
+            > "${_pin_tmp}"
+        chmod 0600 "${_pin_tmp}"
+        chown root:root "${_pin_tmp}" 2>/dev/null || true
+        fsync_path "${_pin_tmp}"
+        mv -f "${_pin_tmp}" "${INST_ETC}/binary.sha256"
+        fsync_path "${INST_ETC}"
     fi
-    cat > "${INST_UPDATE_HELPER}.new" <<'HELPER'
+    local helper_tmp unit_tmp path_tmp
+    helper_tmp="$(mktemp "${INST_ETC}/.apply-staged.XXXXXX")" \
+        || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
+    cat > "${helper_tmp}" <<'HELPER'
 #!/bin/bash
 # Root-owned staged-update applier for one RMD node instance.
 # All update logic (expiry, anti-downgrade, checksum, ELF,
@@ -2097,6 +2434,16 @@ mkdir -p /run/lock 2>/dev/null || true
 exec 9>"/run/lock/rmd-node-__NAME__.lock"
 flock -w 240 9 || exit 1
 [ -f "${META}" ] || exit 0
+# Round 13: root executes a copy of BIN only when the whole
+# path is proven root-owned (instance root, bin/, file; no
+# symlinks). The daemon user owns data/ but must never be
+# able to rename bin/ aside and plant the binary root runs.
+for _p in "${DIR}" "${DIR}/bin" "${BIN}" "${ETC}" "${RECORD}"; do
+    if [ -L "${_p}" ] || [ "$(stat -c %u "${_p}" 2>/dev/null || echo x)" != "0" ]; then
+        echo "staged update: binary path is not proven root-owned; refusing to execute it as root. Re-run the node installer update." >&2
+        exit 1
+    fi
+done
 want="$(cat "${RECORD}" 2>/dev/null | tr -d '[:space:]')"
 case "${want}" in
     *[!0-9a-f]*|"")
@@ -2131,17 +2478,21 @@ HELPER
     # sequential passes rescanned inserted values, so a
     # data_dir containing __DIR__/__NAME__ had its META path
     # rewritten by the later substitutions.
-    replace_placeholders "${INST_UPDATE_HELPER}.new" \
+    replace_placeholders "${helper_tmp}" \
         "__META__" "$(printf '%q' "${meta_real}")" \
         "__DIR__" "$(printf '%q' "${INST_DIR_REAL}")" \
         "__ETC__" "$(printf '%q' "${INST_ETC_REAL}")" \
         "__UNIT__" "$(printf '%q' "${INST_UNIT}")" \
         "__NAME__" "${INST_NAME}" \
         || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
-    chmod 0755 "${INST_UPDATE_HELPER}.new"
-    chown root:root "${INST_UPDATE_HELPER}.new" 2>/dev/null || true
-    mv -f "${INST_UPDATE_HELPER}.new" "${INST_UPDATE_HELPER}"
-    cat > "${INST_UPDATE_UNIT_FILE}.new" <<EOF
+    chmod 0755 "${helper_tmp}"
+    chown root:root "${helper_tmp}" 2>/dev/null || true
+    fsync_path "${helper_tmp}"
+    mv -f "${helper_tmp}" "${INST_UPDATE_HELPER}"
+    fsync_path "${INST_ETC}"
+    unit_tmp="$(mktemp "$(dirname "${INST_UPDATE_UNIT_FILE}")/.unit.XXXXXX")" \
+        || die "یونیت آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
+    cat > "${unit_tmp}" <<EOF
 [Unit]
 Description=RMD NODE ${INST_NAME} automatic staged update
 After=network.target
@@ -2159,15 +2510,18 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF
-    chmod 0644 "${INST_UPDATE_UNIT_FILE}.new"
-    mv -f "${INST_UPDATE_UNIT_FILE}.new" "${INST_UPDATE_UNIT_FILE}"
+    chmod 0644 "${unit_tmp}"
+    fsync_path "${unit_tmp}"
+    mv -f "${unit_tmp}" "${INST_UPDATE_UNIT_FILE}"
     # PathExists (not only PathChanged): a staged update left by
     # a power cut or a failed helper run is applied when the
     # watcher starts at boot, not only on the next change. The
     # update service is also enabled for boot as a second check;
     # the Go applier's lock + expiry/anti-downgrade make a
     # duplicate run harmless.
-    cat > "${INST_UPDATE_PATH_FILE}.new" <<EOF
+    path_tmp="$(mktemp "$(dirname "${INST_UPDATE_PATH_FILE}")/.path.XXXXXX")" \
+        || die "یونیت watcher آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
+    cat > "${path_tmp}" <<EOF
 [Unit]
 Description=RMD NODE ${INST_NAME} staged update watcher
 
@@ -2179,12 +2533,18 @@ Unit=${INST_UPDATE_UNIT}
 [Install]
 WantedBy=multi-user.target
 EOF
-    chmod 0644 "${INST_UPDATE_PATH_FILE}.new"
-    mv -f "${INST_UPDATE_PATH_FILE}.new" "${INST_UPDATE_PATH_FILE}"
+    chmod 0644 "${path_tmp}"
+    fsync_path "${path_tmp}"
+    mv -f "${path_tmp}" "${INST_UPDATE_PATH_FILE}"
 }
 
 write_manifest() {
-    cat > "${INST_MANIFEST}.new" <<EOF
+    assert_instance_tree_safe
+    validate_identity_fields
+    local manifest_tmp
+    manifest_tmp="$(mktemp "${INST_DIR}/.manifest.XXXXXX")" \
+        || die "فایل موقت manifest ساخته نشد؛ چیزی تغییر نکرد."
+    cat > "${manifest_tmp}" <<EOF
 name=${INST_NAME}
 mode=${MODE}
 ip=${BIND_IP}
@@ -2202,8 +2562,11 @@ cert_ready=${CERT_READY}
 join_state=${JOIN_STATE}
 installer_version=${INSTALLER_VERSION}
 EOF
-    chmod 0644 "${INST_MANIFEST}.new"
-    mv -f "${INST_MANIFEST}.new" "${INST_MANIFEST}"
+    chmod 0644 "${manifest_tmp}"
+    chown root:root "${manifest_tmp}" 2>/dev/null || true
+    fsync_path "${manifest_tmp}"
+    mv -f "${manifest_tmp}" "${INST_MANIFEST}"
+    fsync_path "${INST_DIR}"
     # نشان keep-data اینجا پاک نمی‌شود: manifest تازه هنوز ثابت نکرده
     # نصب موفق است. نشان فقط بعد از موفقیت کامل نصب (daemon-reload و
     # restart/سلامت) در cmd_install پاک می‌شود تا اگر وسط راه شکست
@@ -2216,10 +2579,20 @@ EOF
 # قدیمیِ مانده در آن، هنگام مهاجرت به join-code همان اتصال منتقل و از
 # env پاک می‌شود تا یک کد دوبار مصرف نشود.
 ensure_env_file() {
+    if [ -L "${INST_ETC}" ] || [ -L "${INST_ENV_FILE}" ]; then
+        die "پوشه یا فایل env نمونه symlink است و استفاده نمی‌شود؛ چیزی تغییر نکرد."
+    fi
     mkdir -p "${INST_ETC}"
     chmod 0750 "${INST_ETC}"
+    chown root:root "${INST_ETC}" 2>/dev/null || true
     if [ ! -f "${INST_ENV_FILE}" ]; then
-        printf '# RMD node environment; join codes live in each panel join_code_file.\n' > "${INST_ENV_FILE}"
+        local env_tmp
+        env_tmp="$(mktemp "${INST_ETC}/.node-env.XXXXXX")" \
+            || die "فایل env نمونه ساخته نشد؛ چیزی تغییر نکرد."
+        printf '# RMD node environment; join codes live in each panel join_code_file.\n' > "${env_tmp}"
+        chmod 0600 "${env_tmp}"
+        chown root:root "${env_tmp}" 2>/dev/null || true
+        mv -f "${env_tmp}" "${INST_ENV_FILE}"
     fi
     chmod 0600 "${INST_ENV_FILE}"
     chown root:root "${INST_ENV_FILE}" 2>/dev/null || true
@@ -2232,7 +2605,8 @@ legacy_env_join_code() {
 
 scrub_join_code_env() {
     [ -f "${INST_ENV_FILE}" ] || return 0
-    local tmp="${INST_ENV_FILE}.new"
+    local tmp
+    tmp="$(mktemp "${INST_ETC}/.node-env.XXXXXX")" || return 1
     grep -Ev '^(WPDNS_NODE_JOIN_CODE|RMD_NODE_JOIN_CODE|RMD_NODE_JOIN_TOKEN|[A-Z_]*ACTIVATION_KEY)=' \
         "${INST_ENV_FILE}" > "${tmp}" || true
     if [ ! -s "${tmp}" ]; then
@@ -2680,7 +3054,7 @@ node_identity_ok() {
     # operation installed or rolled back to).
     if [ -x "${INST_DIR}/bin/rmd-node" ]; then
         local bin_version
-        bin_version="$(timeout 5 "${INST_DIR}/bin/rmd-node" -version 2>/dev/null \
+        bin_version="$(run_instance_binary -version 2>/dev/null \
             | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
         if [ -n "${bin_version}" ]; then
             [ "${st_version#v}" = "${bin_version#v}" ] || return 1
@@ -3104,6 +3478,8 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
         || die "gateway با نام «${gateway_name}» پیدا نشد؛ اول نود اول را روی این سرور نصب کنید: sudo bash install-rmd-node.sh install --mode gateway"
     [ -x "${INST_DIR}/bin/rmd-node" ] && [ -f "${INST_UNIT_FILE}" ] \
         || die "باینری/سرویس gateway «${gateway_name}» کامل نیست؛ اول update همان نمونه را اجرا کنید. چیزی تغییر نکرد و کد مصرف نشد."
+    local cfg_snapshot
+    cfg_snapshot="$(config_snapshot_hash)"
     load_panels
     load_manifest_fields
     TARGET_PANEL_NAME="${node_name}"
@@ -3153,6 +3529,7 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     fi
 
     acquire_installer_lock
+    require_config_unchanged "${cfg_snapshot}"
     # بکاپ فقط کانفیگ/manifest/env همین نمونه و join-code همین اتصال.
     ensure_backups_dir
     local backup_dir="${INST_DIR}/backups/pre-connection-${node_name}-$(date +%Y%m%d-%H%M%S)-$$"
@@ -3358,6 +3735,8 @@ cmd_install() {
         reset_panels
     fi
     check_foreign_collision
+    local cfg_snapshot
+    cfg_snapshot="$(config_snapshot_hash)"
     load_panels
     TARGET_PANEL_NAME="${NAME}"
     if [ "${REINSTALL}" = "1" ] && [ "${#PANEL_NAMES[@]}" -gt 0 ]; then
@@ -3426,6 +3805,23 @@ cmd_install() {
         INSTANCE_ID="$(sed -n 's/.*"instance_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]*\)".*/\1/p' "${INST_CONFIG}" | head -n 1)"
     fi
     [ -n "${INSTANCE_ID}" ] || INSTANCE_ID="node-${NAME}-$(random_hex 8)"
+    # Manifest-sourced identity fields validated before
+    # preflight/prompts (round 13); BIND_IP may still be
+    # resolved below, so only validate what is present.
+    if [ -n "${BIND_IP}" ]; then
+        valid_ipv4 "${BIND_IP}" \
+            || die "IP ثبت‌شدهٔ نمونه در manifest معتبر نیست؛ چیزی تغییر نکرد و کد مصرف نشد. IP درست را با --ip بدهید."
+    fi
+    if [ -n "${PUBLIC_IP}" ]; then
+        valid_ipv4 "${PUBLIC_IP}" \
+            || die "IP عمومی ثبت‌شدهٔ نمونه در manifest معتبر نیست؛ چیزی تغییر نکرد و کد مصرف نشد."
+    fi
+    if [ -n "${DOMAIN}" ] && [ "${NO_DOMAIN}" != "1" ]; then
+        valid_domain "${DOMAIN}" \
+            || die "دامنهٔ ثبت‌شدهٔ نمونه در manifest معتبر نیست؛ چیزی تغییر نکرد و کد مصرف نشد."
+    fi
+    valid_instance_id "${INSTANCE_ID}" \
+        || die "instance_id ثبت‌شدهٔ نمونه معتبر نیست؛ چیزی تغییر نکرد و کد مصرف نشد."
 
     [ -n "${BIND_IP}" ] || resolve_bind_ip
     [ -n "${IP_SOURCE}" ] || IP_SOURCE="manual"
@@ -3454,6 +3850,7 @@ cmd_install() {
     fi
 
     acquire_installer_lock
+    require_config_unchanged "${cfg_snapshot}"
     # دانلود و بررسی checksum قبل از هر تغییری روی سرور.
     fetch_binary
 
@@ -3501,25 +3898,10 @@ cmd_install() {
         ok "کاربر سیستمی ${INST_USER} ساخته شد."
     fi
 
-    if [ -L "${INST_DIR}/backups" ]; then
-        die "پوشهٔ بکاپ نمونه (${INST_DIR_REAL}/backups) symlink است و استفاده نمی‌شود؛ چیزی تغییر نکرد. آن را دستی بررسی و حذف کنید و دوباره اجرا کنید."
-    fi
-    mkdir -p "${INST_DIR}/bin" "${INST_DIR}/data" "${INST_DIR}/certs" \
-        "${INST_DIR}/logs" "${INST_DIR}/run"
-    ensure_backups_dir
-    # bin مالک root می‌ماند تا کاربر سرویس نتواند باینری را عوض کند، ولی
-    # باید برای همان کاربر قابل عبور (x) باشد؛ با 0750 root:root سرویس با
-    # Permission denied اصلاً اجرا نمی‌شد و نصب rollback می‌شد. باینری
-    # عمومی ریلیز است و رازی در bin نیست، پس 0755 امن است.
-    chmod 0750 "${INST_DIR}" "${INST_DIR}/logs"
-    chmod 0755 "${INST_DIR}/bin"
-    # A setgid parent would otherwise leave bin at 2755; chmod 0755 alone
-    # does not clear an inherited setgid bit in every environment.
-    chmod g-s "${INST_DIR}/bin" 2>/dev/null || true
-    chmod 0700 "${INST_DIR}/data" "${INST_DIR}/certs" "${INST_DIR}/run" "${INST_DIR}/backups"
-    chown "${INST_USER}:${INST_USER}" "${INST_DIR}" "${INST_DIR}/data" \
-        "${INST_DIR}/certs" "${INST_DIR}/logs" "${INST_DIR}/run" 2>/dev/null || true
-    chown root:root "${INST_DIR}/bin" "${INST_DIR}/backups" 2>/dev/null || true
+    # Round 13: instance root + bin root-owned (the daemon
+    # user must not rename bin/ aside and plant a binary
+    # root later executes); symlink tree refused.
+    ensure_instance_dirs
     if [ "${KEPT_DATA}" = "1" ]; then
         # دادهٔ نگه‌داشته‌شده ممکن است مال uid کاربر حذف‌شده (purge) باشد؛
         # مالکیتش به کاربر نمونه برمی‌گردد تا credential خوانده شود.
@@ -3738,8 +4120,12 @@ EOF_REINSTALL_DISK
     mv -f "${_bin_tmp}" "${INST_DIR}/bin/rmd-node"
 
     mkdir -p "${ROOT}/etc/systemd/system"
-    write_unit "${INST_UNIT_FILE}.new"
-    mv -f "${INST_UNIT_FILE}.new" "${INST_UNIT_FILE}"
+    local unit_tmp
+    unit_tmp="$(mktemp "${ROOT}/etc/systemd/system/.rmd-node-unit.XXXXXX")" \
+        || die "یونیت نمونه ساخته نشد؛ چیزی تغییر نکرد."
+    write_unit "${unit_tmp}"
+    fsync_path "${unit_tmp}"
+    mv -f "${unit_tmp}" "${INST_UNIT_FILE}"
     write_update_units
     local should_start=0
     if node_joined || [ "${have_code}" = "1" ] || join_code_stored; then
@@ -3779,14 +4165,13 @@ EOF_REINSTALL_DISK
     fi
     enable_or_warn "${INST_UPDATE_PATH_UNIT}"
     enable_or_warn "${INST_UPDATE_UNIT}"
-    systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
-    # A staged update left from before this install/update (power
-    # cut, failed helper) applies now, not at some future change.
-    if staged_update_ready; then
-        if ! systemctl start "${INST_UPDATE_UNIT}" >/dev/null 2>&1; then
-            warn "آپدیت آمادهٔ قبلی اعمال نشد و به نسخهٔ سالم برگشت؛ جزئیات: journalctl -u ${INST_UPDATE_UNIT} -n 50 --no-pager"
-        fi
-    fi
+    # Round 13: the watcher/helper are NOT started here.
+    # This process still holds the instance lock, so the
+    # helper queued behind it for its whole 240s flock wait
+    # (the install appeared hung ~4 minutes) and then timed
+    # out, losing the staged update. They start after the
+    # install fully succeeded and the lock is released,
+    # at the end of cmd_install.
     if [ "${should_start}" = "1" ]; then
         enable_or_warn "${INST_UNIT}"
         if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
@@ -3849,6 +4234,17 @@ EOF_REINSTALL_DISK
     prune_backups pre-connection
     prune_backups pre-uninstall
     disarm_txn
+    # Install succeeded: release the instance lock FIRST,
+    # then start the staged-update watcher and apply any
+    # staged update left from before (power cut, failed
+    # helper) right now (round 13 ordering).
+    release_installer_lock
+    systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    if staged_update_ready; then
+        if ! systemctl start "${INST_UPDATE_UNIT}" >/dev/null 2>&1; then
+            warn "آپدیت آمادهٔ قبلی اعمال نشد و به نسخهٔ سالم برگشت؛ جزئیات: journalctl -u ${INST_UPDATE_UNIT} -n 50 --no-pager"
+        fi
+    fi
 
     echo
     if [ "${REINSTALL}" = "1" ]; then
@@ -3922,17 +4318,23 @@ apply_staged_update() {
     esac
     [ "${#want}" -eq 64 ] \
         || die "رکورد checksum باینری نمونه معتبر نیست؛ آپدیت اعمال نشد."
+    if [ -L "${INST_ETC}" ] || [ -L "${bin}" ] \
+        || [ -L "${INST_DIR}" ] || [ -L "${INST_DIR}/bin" ]; then
+        die "مسیر باینری نمونه symlink است و به‌عنوان root اجرا نشد؛ چیزی تغییر نکرد."
+    fi
     mkdir -p "${INST_ETC}"
-    local copy="${INST_ETC}/.apply-bin"
-    cp -f "${bin}" "${copy}.tmp-$$" \
+    local copy="${INST_ETC}/.apply-bin" copy_tmp
+    copy_tmp="$(mktemp "${INST_ETC}/.apply-bin.XXXXXX")" \
         || die "کپی باینری فعلی برای اعمال آپدیت ساخته نشد؛ چیزی تغییر نکرد."
-    chmod 0755 "${copy}.tmp-$$"
-    got="$(sha256sum "${copy}.tmp-$$" | awk '{print $1}')"
+    cp -f "${bin}" "${copy_tmp}" \
+        || { rm -f "${copy_tmp}"; die "کپی باینری فعلی برای اعمال آپدیت ساخته نشد؛ چیزی تغییر نکرد."; }
+    chmod 0755 "${copy_tmp}"
+    got="$(sha256sum "${copy_tmp}" | awk '{print $1}')"
     if [ "${got}" != "${want}" ]; then
-        rm -f "${copy}.tmp-$$"
+        rm -f "${copy_tmp}"
         die "باینری نصب‌شده با رکورد checksum روت نمی‌خواند و به‌عنوان root اجرا نشد؛ با update نصب‌کننده باینری را دوباره نصب و ثبت کنید: sudo bash install-rmd-node.sh update --name ${NAME}"
     fi
-    mv -f "${copy}.tmp-$$" "${copy}"
+    mv -f "${copy_tmp}" "${copy}"
     info "اعمال آپدیت آمادهٔ نمونهٔ «${NAME}» با همان منطق helper خودکار (بررسی انقضا/عدم دانگرید/checksum/سلامت و rollback)…"
     local rc=0
     RMD_NODE_LOCK_HELD=1 \
@@ -3994,12 +4396,12 @@ cmd_update() {
     instance_paths "${NAME}"
     [ -f "${INST_MANIFEST}" ] || die "نمونه‌ای با نام «${NAME}» پیدا نشد؛ اول install کنید."
     acquire_installer_lock
-    MODE="$(manifest_get "${INST_MANIFEST}" mode)"
-    [ "${MODE}" = "gateway" ] || MODE="standalone"
-    BIND_IP="$(manifest_get "${INST_MANIFEST}" ip)"
+    load_panels
+    local _mem_given="${MEMORY_MAX}" _cpu_given="${CPU_QUOTA}"
+    load_manifest_fields
+    [ "${MEMORY_GIVEN}" = "1" ] && MEMORY_MAX="${_mem_given}"
+    [ "${CPU_GIVEN}" = "1" ] && CPU_QUOTA="${_cpu_given}"
     IP_SOURCE="existing"
-    PUBLIC_IP="$(manifest_get "${INST_MANIFEST}" public_ip)"
-    DOMAIN="$(manifest_get "${INST_MANIFEST}" domain)"
     info "آپدیت نمونهٔ «${NAME}» (حالت ${MODE}، IP ${BIND_IP})؛ فقط همین نمونه لمس می‌شود، همهٔ اتصال‌ها با پنل و کد و کلید خودشان حفظ می‌شوند و کد تازه لازم نیست."
     if staged_update_ready; then
         apply_staged_update
@@ -4488,6 +4890,13 @@ cmd_status() {
     if [ "${#PANEL_NAMES[@]}" -gt 1 ]; then mode="gateway"; fi
     ip="$(manifest_get "${INST_MANIFEST}" ip)"
     domain="$(manifest_get "${INST_MANIFEST}" domain)"
+    # Round 13: manifest is daemon-writable; never print
+    # raw control characters to the operator terminal.
+    case "${mode}" in standalone|gateway) ;; *) mode="standalone" ;; esac
+    valid_ipv4 "${ip}" || ip="(نامعتبر)"
+    if [ -n "${domain}" ] && ! valid_domain "${domain}"; then
+        domain="(نامعتبر)"
+    fi
     BIND_IP="${ip}"
     active="$(systemctl is-active "${INST_UNIT}" 2>/dev/null || true)"
     enabled="$(systemctl is-enabled "${INST_UNIT}" 2>/dev/null || true)"
@@ -4679,7 +5088,7 @@ EOF_USAGE_SCAN
     fi
     [ -x "${INST_DIR}/bin/rmd-node" ] || die "باینری نود پیدا نشد؛ اول update را اجرا کنید."
     local raw rc
-    raw="$("${INST_DIR}/bin/rmd-node" node usage -config "${INST_DIR}/node.json" -tenant "${node_name}" 2>&1)"
+    raw="$(run_instance_binary node usage -config "${INST_DIR}/node.json" -tenant "${node_name}" 2>&1)"
     rc=$?
     if [ "${rc}" -ne 0 ]; then
         printf '%s\n' "${raw}" | redact_stream $(instance_secret_files) \
@@ -5039,6 +5448,8 @@ cmd_uninstall() {
         fi
         die "نمونه‌ای با نام «${NAME}» پیدا نشد؛ چیزی حذف نشد."
     fi
+    local cfg_snapshot
+    cfg_snapshot="$(config_snapshot_hash)"
     load_panels
     local mode i
     mode="$(manifest_get "${INST_MANIFEST}" mode)"
@@ -5051,6 +5462,7 @@ cmd_uninstall() {
         warn "برای حذف فقط یک نود: uninstall --gateway ${NAME} --name <نام-نود>"
     fi
     acquire_installer_lock
+    require_config_unchanged "${cfg_snapshot}"
     confirm "نمونهٔ «${NAME}» (${mode}) حذف شود؟ فقط سرویس و فایل‌های همین نمونه پاک می‌شود." \
         || die "حذف لغو شد؛ چیزی تغییر نکرد."
 
@@ -5066,6 +5478,11 @@ cmd_uninstall() {
     systemctl disable "${INST_UPDATE_PATH_UNIT}" \
         "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
     systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
+    # Round 13: a manual start during uninstall must not
+    # resurrect the daemon over half-deleted files.
+    if systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
+        die "سرویس نمونه دوباره دستی فعال شده است؛ حذف متوقف شد و چیزی پاک نشد. اول سرویس را متوقف کنید و دوباره اجرا کنید."
+    fi
     rm -f "${INST_UNIT_FILE}" "${INST_UPDATE_UNIT_FILE}" "${INST_UPDATE_PATH_FILE}"
     systemctl daemon-reload >/dev/null 2>&1 || true
     rm -rf "${INST_ETC}"
@@ -5091,8 +5508,29 @@ cmd_uninstall() {
         chmod 0600 "${INST_KEEP_DATA_FILE}"
         ok "سرویس نمونهٔ «${NAME}» حذف شد؛ کانفیگ و داده در ${INST_DIR_REAL} ماند (کدهای یک‌بارمصرف پاک شدند) و نصب دوباره با همان نام ممکن است: sudo bash install-rmd-node.sh install --name ${NAME}"
     else
+        # Round 13: full delete archives first (root-only,
+        # outside the instance, join codes excluded) -- a
+        # mistaken uninstall must not be unrecoverable.
+        local archive_dir="${ROOT}/root/rmd-node-backups" archive_file
+        mkdir -p "${archive_dir}"
+        chmod 0700 "${archive_dir}" 2>/dev/null || true
+        archive_file="$(mktemp "${archive_dir}/rmd-node-${NAME}-$(date +%Y%m%d%H%M%S)-XXXXXX.tar.gz")" \
+            || die "آرشیو پیش از حذف ساخته نشد؛ نمونه حذف نشد."
+        chmod 0600 "${archive_file}"
+        if ! tar -czf "${archive_file}" \
+                --exclude='*/join-code' --exclude='join-code' \
+                --exclude='*/panel-join-code' --exclude='panel-join-code' \
+                -C "$(dirname "${INST_DIR}")" "$(basename "${INST_DIR}")" 2>/dev/null \
+            || ! tar -tzf "${archive_file}" >/dev/null 2>&1; then
+            rm -f "${archive_file}"
+            die "آرشیو پیش از حذف کامل نشد؛ نمونه حذف نشد. فضای دیسک را بررسی کنید."
+        fi
+        fsync_path "${archive_file}"
+        if systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
+            die "سرویس نمونه دوباره دستی فعال شده است؛ حذف متوقف شد. آرشیو پیش از حذف در ${archive_file#${ROOT}} ماند."
+        fi
         rm -rf "${INST_DIR}"
-        ok "نمونهٔ «${NAME}» به‌طور کامل حذف شد."
+        ok "نمونهٔ «${NAME}» به‌طور کامل حذف شد. آرشیو پیش از حذف (بدون کد اتصال): ${archive_file#${ROOT}}"
     fi
     if [ "${PURGE}" = "1" ]; then
         if id "${INST_USER}" >/dev/null 2>&1; then
@@ -5237,7 +5675,7 @@ install_rmd_cli() {
     # arbitrary newer CLI with this node binary.
     local dest_dir="${ROOT}/usr/local/bin" tmp="" sums="" want="" got="" tag=""
     if [ -n "${INST_DIR:-}" ] && [ -f "${INST_DIR}/bin/rmd-node" ]; then
-        tag="$(timeout 5 "${INST_DIR}/bin/rmd-node" -version 2>/dev/null \
+        tag="$(run_instance_binary -version 2>/dev/null \
             | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
     fi
     case "${tag}" in

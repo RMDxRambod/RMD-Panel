@@ -293,8 +293,9 @@ func TestRound10DownloadRetryResumeDisk(t *testing.T) {
 	if err := os.WriteFile(partial, payload[:1000], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := agent.downloadUpdateBinary(context.Background(),
-		srv.Client(), srv.URL, want); err != nil {
+	downloaded, err := agent.downloadUpdateBinary(context.Background(),
+		srv.Client(), srv.URL, want)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() < 2 {
@@ -303,7 +304,7 @@ func TestRound10DownloadRetryResumeDisk(t *testing.T) {
 	if rng, _ := sawRange.Load().(string); rng != "bytes=1000-" {
 		t.Fatalf("resume Range = %q, want bytes=1000-", rng)
 	}
-	staged, err := os.ReadFile(filepath.Join(agent.cfg.DataDir, "rmd-node.update"))
+	staged, err := os.ReadFile(downloaded)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +317,7 @@ func TestRound10DownloadRetryResumeDisk(t *testing.T) {
 	freeDiskBytesFn = func(string) int64 { return 1024 }
 	defer func() { freeDiskBytesFn = oldFree }()
 	agent2 := &Agent{cfg: &InstanceConfig{DataDir: t.TempDir()}}
-	err = agent2.downloadUpdateBinary(context.Background(),
+	_, err = agent2.downloadUpdateBinary(context.Background(),
 		srv.Client(), srv.URL, want)
 	if err == nil || !strings.Contains(err.Error(), "disk") {
 		t.Fatalf("low disk not refused: %v", err)

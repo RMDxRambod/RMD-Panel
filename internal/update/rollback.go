@@ -537,32 +537,42 @@ func checkELFArchFile(path string) error {
 // update the old binary restarts and used to mark the update healthy,
 // so the automatic rollback could never fire.
 func (c *Checker) MarkHealthy() {
-	st, err := c.loadStateStrict()
-	if err != nil {
-		return // corrupt state is preserved, never overwritten
-	}
-	if st.TargetVersion == "" || st.Healthy || st.RolledBack {
-		return
-	}
-	if c.current == st.PreviousVersion && st.RollbackStartedAt > 0 {
-		// The previous version is back and this process (web +
-		// DNS stack) is up: the rollback really succeeded.
-		st.RolledBack = true
-		st.Healthy = false
-		st.FailedVersion = st.TargetVersion
+	// Round 13: load-check-save-clear under the operation
+	// flock. Unlocked, a concurrent update could write a
+	// fresh state between load and save and MarkHealthy
+	// then overwrote it with the stale record (and cleared
+	// the new operation's guard).
+	_ = c.withOperationLock(func() error {
+		st, err := c.loadStateStrict()
+		if err != nil {
+			return nil // corrupt state preserved, never overwritten
+		}
+		if st.TargetVersion == "" || st.Healthy || st.RolledBack {
+			return nil
+		}
+		if c.current == st.PreviousVersion && st.RollbackStartedAt > 0 {
+			// The previous version is back and this process
+			// (web + DNS stack) is up: rollback succeeded.
+			st.RolledBack = true
+			st.Healthy = false
+			st.FailedVersion = st.TargetVersion
+			_ = c.saveState(st)
+			c.clearOperationMatchingLocked(
+				func([]byte) bool { return true })
+			return nil
+		}
+		if c.current != st.TargetVersion {
+			return nil
+		}
+		st.Healthy = true
+		st.FailedVersion = ""
 		_ = c.saveState(st)
-		c.clearOperation()
-		return
-	}
-	if c.current != st.TargetVersion {
-		return
-	}
-	st.Healthy = true
-	st.FailedVersion = ""
-	_ = c.saveState(st)
-	// The target version is up healthy: the update operation
-	// has really ended, so the cross-process guard lifts.
-	c.clearOperation()
+		// The target version is up healthy: the update
+		// operation has really ended, so the guard lifts.
+		c.clearOperationMatchingLocked(
+			func([]byte) bool { return true })
+		return nil
+	})
 }
 
 // CurrentVersion is the running build's tag.

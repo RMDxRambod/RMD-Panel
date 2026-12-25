@@ -745,16 +745,30 @@ func portalIPBound(allowed []string, current string) bool {
 // portal.css actually consumes (--cyan and derivatives), with
 // --on-accent chosen by relative luminance so text on the accent
 // stays readable for light and dark neons alike.
+//
+// The neon is scoped to the dark theme only: portal.css already
+// darkens --cyan for the light theme (#0e7490), and a raw neon
+// (the default turquoise measures 1.81:1 on the light page) must
+// never override that. --cyan-deep is the far end of the primary
+// button gradient, so it moves AWAY from the button text colour:
+// lightened when the text is near-black, darkened when it is
+// white — a fixed darken left purple/pink neons with neither
+// text colour readable across the whole gradient.
 func portalNeonCSS(neon string) template.HTML {
 	neon = normalizeNeon(neon)
 	if neon == "" {
 		return ""
 	}
-	return template.HTML("<style>:root{--accent:" + neon + ";--neon:" + neon + ";--cyan:" + neon +
-		";--cyan-deep:color-mix(in srgb," + neon + " 68%,black)" +
+	onAccent := onAccentFor(neon)
+	deep := "color-mix(in srgb," + neon + " 68%,black)"
+	if onAccent == "#041016" {
+		deep = "color-mix(in srgb," + neon + " 78%,white)"
+	}
+	return template.HTML("<style>:root:not([data-theme='light']){--accent:" + neon + ";--neon:" + neon + ";--cyan:" + neon +
+		";--cyan-deep:" + deep +
 		";--line:color-mix(in srgb," + neon + " 32%,transparent)" +
 		";--wash-top:color-mix(in srgb," + neon + " 22%,transparent)" +
-		";--on-accent:" + onAccentFor(neon) + "}</style>")
+		";--on-accent:" + onAccent + "}</style>")
 }
 
 // onAccentFor picks near-black or white text for a hex accent by

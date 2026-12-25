@@ -250,16 +250,17 @@ function SaveBar({ ctx }: { ctx: Ctx }) {
 
 function Field({ label, children, help }: { label: string; children: ReactNode; help?: string }) {
   const id = useId()
-  const child = isValidElement(children)
-    ? cloneElement(children as ReactElement<{ id?: string }>, { id: (children.props as { id?: string }).id ?? id })
+  const childProps = isValidElement(children) ? (children.props as Record<string, unknown>) : {}
+  const child = isValidElement(children) && !childProps['aria-label'] && !childProps['aria-labelledby']
+    ? cloneElement(children as ReactElement<Record<string, unknown>>, { 'aria-labelledby': id })
     : children
   return (
     <div style={{ minWidth: 0 }}>
-      <label htmlFor={id}>
+      <span id={id}>
         <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
           {label}
         </Typography.Text>
-      </label>
+      </span>
       <div style={{ marginTop: 6 }}>{child}</div>
       {help && (
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -561,6 +562,15 @@ function Users({ ctx }: { ctx: Ctx }) {
     }
     return bulkKey.current.key
   }
+  // Bulk audience as the backend applies it: every non-blocked
+  // bot user (panel/smart modes skip users with no panel wallet).
+  const bulkUsers = d.users.filter((u: any) => !u.blocked)
+  const bulkSubs = bulkUsers.reduce((n: number, u: any) => n + Number(u.subs ?? 0), 0)
+  const bulkModeLabel = bulk.mode === 'panel'
+    ? L('Panel wallet', 'کیف پول پنل')
+    : bulk.mode === 'smart'
+      ? L('Smart (panel, else bot)', 'هوشمند (پنل، وگرنه ربات)')
+      : L('Bot wallet', 'کیف پول ربات')
   const rows = d.users.filter((u: any) => {
     if (q && !String(u.id).includes(q) && !(u.username ?? '').toLowerCase().includes(q.toLowerCase())) return false
     if (filter === 'balance' && !(u.wallet_balance > 0)) return false
@@ -677,8 +687,8 @@ function Users({ ctx }: { ctx: Ctx }) {
           </Field>
           <Popconfirm
             title={L(
-              `Apply to all bot users? Charge ${bulk.amount} Toman and extend ${bulk.days} days per user.`,
-              `روی همهٔ کاربران ربات اعمال شود؟ شارژ ${fmt(ctx.fa, bulk.amount)} تومان و تمدید ${fmt(ctx.fa, bulk.days)} روز برای هر کاربر.`,
+              `Apply to all bot users (${bulkUsers.length} non-blocked, mode: ${bulkModeLabel})? Charge ${bulk.amount} Toman each — ${bulk.amount * bulkUsers.length} Toman in total — and extend ${bulkSubs} subscriptions by ${bulk.days} days each.`,
+              `روی همهٔ کاربران ربات اعمال شود؟ مخاطب: ${fmt(ctx.fa, bulkUsers.length)} کاربر غیرمسدود، حالت: ${bulkModeLabel}. شارژ هر کاربر ${fmt(ctx.fa, bulk.amount)} تومان — مجموع ${fmt(ctx.fa, bulk.amount * bulkUsers.length)} تومان — و تمدید ${fmt(ctx.fa, bulkSubs)} اشتراک، هرکدام ${fmt(ctx.fa, bulk.days)} روز.${bulk.mode === 'bot' ? '' : ' در حالت پنل/هوشمند فقط کاربر دارای کیف پول پنل شارژ می‌شود، پس مجموع واقعی کمتر است.'}`,
             )}
             okText={L('Apply', 'اعمال')}
             cancelText={L('Cancel', 'انصراف')}
@@ -802,27 +812,49 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
   const [text, setText] = useState('')
   const [delay, setDelay] = useState(1)
   const scheduled: any[] = ctx.shop.scheduled_broadcasts ?? []
+  const audienceOptions = [
+    { value: 'all', label: L('All bot users', 'همهٔ کاربران ربات') },
+    { value: 'buyers', label: L('Subscription buyers', 'خریداران اشتراک') },
+    { value: 'resellers', label: L('Resellers', 'نماینده‌ها') },
+  ]
+  const audienceLabel = audienceOptions.find((o) => o.value === audience)?.label ?? audience
+  // Recipient count for the chosen audience, from the same panel
+  // data the backend resolves it from (all = rules-accepted,
+  // non-blocked; buyers = non-blocked with a subscription;
+  // resellers = enabled resellers, an upper bound — only those
+  // with a Telegram id actually receive it).
+  const recipientCount = audience === 'buyers'
+    ? d.users.filter((u: any) => !u.blocked && Number(u.subs ?? 0) > 0).length
+    : audience === 'resellers'
+      ? (d.resellers ?? []).filter((r: any) => r.enabled).length
+      : Number(d.summary.broadcast_recipients ?? 0)
+  const audienceLine = audience === 'resellers'
+    ? L(
+        `Audience: ${audienceLabel} — up to ${recipientCount} recipients (only those with a Telegram id receive it).`,
+        `مخاطب: ${audienceLabel} — حداکثر ${fmt(ctx.fa, recipientCount)} گیرنده (فقط نماینده‌های دارای آیدی تلگرام می‌گیرند).`,
+      )
+    : L(
+        `Audience: ${audienceLabel} — ${recipientCount} recipients.`,
+        `مخاطب: ${audienceLabel} — ${fmt(ctx.fa, recipientCount)} گیرنده.`,
+      )
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <Card>
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
           <Typography.Text type="secondary">
-            {L('Recipients now', 'گیرندگان فعلی')}: {d.summary.broadcast_recipients}
+            {L('Recipients now', 'گیرندگان فعلی')}: {fmt(ctx.fa, recipientCount)} · {audienceLabel}
           </Typography.Text>
           <Select
             value={audience}
             onChange={setAudience}
             style={{ width: '100%', maxWidth: 280 }}
-            options={[
-              { value: 'all', label: L('All bot users', 'همهٔ کاربران ربات') },
-              { value: 'buyers', label: L('Subscription buyers', 'خریداران اشتراک') },
-              { value: 'resellers', label: L('Resellers', 'نماینده‌ها') },
-            ]}
+            aria-label={L('Broadcast audience', 'مخاطب پیام همگانی')}
+            options={audienceOptions}
           />
           <Input.TextArea value={text} onChange={(e) => setText(e.target.value)} rows={5} placeholder={L('Message…', 'متن پیام…')} />
           <Space wrap align="end">
             <Popconfirm
-              title={L('Send now?', 'همین حالا ارسال شود؟')}
+              title={L(`Send now? ${audienceLine}`, `همین حالا ارسال شود؟ ${audienceLine}`)}
               okText={L('Send', 'ارسال')}
               cancelText={L('Cancel', 'انصراف')}
               onConfirm={() => { if (!ctx.busy) ctx.doAct('broadcast_send', { audience, text }, (r) => { if (Number(r.result?.queued ?? r.result?.sent ?? 0) > 0 && Number(r.result?.dropped ?? 0) === 0) setText('') }) }}
@@ -834,9 +866,21 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
             <Field label={L('Delay (hours)', 'تأخیر (ساعت)')}>
               <InputNumber value={delay} min={0} onChange={(v) => setDelay(v ?? 0)} />
             </Field>
-            <Button disabled={!text.trim() || ctx.busy} loading={ctx.busy} onClick={() => ctx.doAct('broadcast_schedule', { audience, text, delay_hours: delay }, () => setText(''))}>
-              {L('Schedule', 'زمان‌بندی')}
-            </Button>
+            <Popconfirm
+              title={delay <= 0
+                ? L(`Delay is zero: this sends immediately, not later. ${audienceLine} Send now?`,
+                    `تأخیر صفر است؛ پیام همین حالا ارسال می‌شود، نه بعداً. ${audienceLine} ارسال شود؟`)
+                : L(`Schedule for ${delay} hour(s) from now? ${audienceLine}`,
+                    `برای ${fmt(ctx.fa, delay)} ساعت دیگر زمان‌بندی شود؟ ${audienceLine}`)}
+              okText={delay <= 0 ? L('Send now', 'ارسال الان') : L('Schedule', 'زمان‌بندی')}
+              cancelText={L('Cancel', 'انصراف')}
+              okButtonProps={{ loading: ctx.busy, disabled: ctx.busy || !text.trim() }}
+              onConfirm={() => { if (!ctx.busy && text.trim()) ctx.doAct('broadcast_schedule', { audience, text, delay_hours: delay }, () => setText('')) }}
+            >
+              <Button disabled={!text.trim() || ctx.busy} loading={ctx.busy}>
+                {L('Schedule', 'زمان‌بندی')}
+              </Button>
+            </Popconfirm>
           </Space>
         </Space>
       </Card>
@@ -848,7 +892,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
             {scheduled.map((s: any) => (
               <div key={s.id} style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span style={{ flex: 1, overflowWrap: 'anywhere' }}>{s.text}</span>
-                <Tag>{s.audience}</Tag>
+                <Tag>{audienceOptions.find((o) => o.value === s.audience)?.label ?? s.audience}</Tag>
                 <span>{s.sent_at ? `${L('Sent', 'ارسال شد')} · ${s.sent_count}` : date(ctx.fa, s.send_at)}</span>
                 {!s.sent_at && (
                   <Button size="small" danger loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('broadcast_cancel', { id: s.id })}>
@@ -1278,7 +1322,7 @@ function Wallet({ ctx }: { ctx: Ctx }) {
 
 function Discount({ ctx }: { ctx: Ctx }) {
   const { d, L } = ctx
-  const [coupon, setCoupon] = useState<any>({ code: '', kind: 'percent', value: 10, enabled: true })
+  const [coupon, setCoupon] = useState<any>({ code: '', kind: 'percent', value: 10, max_uses: 1, enabled: true })
   const topReferrers = useMemo(
     () => [...d.users].filter((u: any) => u.invited > 0).sort((a: any, b: any) => b.invited - a.invited).slice(0, 10),
     [d.users],
@@ -1332,13 +1376,30 @@ function Discount({ ctx }: { ctx: Ctx }) {
           <Field label={L('Value', 'مقدار')}>
             <InputNumber value={coupon.value} min={1} max={coupon.kind === 'percent' ? 100 : undefined} onChange={(v) => setCoupon({ ...coupon, value: coupon.kind === 'percent' ? Math.min(v ?? 0, 100) : (v ?? 0) })} />
           </Field>
-          <Field label={L('Max uses (0=∞)', 'سقف استفاده (۰=∞)')}>
-            <InputNumber value={coupon.max_uses ?? 0} min={0} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 0 })} />
+          <Field
+            label={L('Max uses (minimum 1)', 'سقف استفاده (حداقل ۱)')}
+            help={L(
+              'Zero is NOT unlimited: the server stores it as 1. For many uses, enter a large number.',
+              'صفر نامحدود نیست؛ سرور آن را ۱ ذخیره می‌کند. برای استفادهٔ زیاد، عدد بزرگ وارد کنید.',
+            )}
+          >
+            <InputNumber value={coupon.max_uses ?? 1} min={1} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 1 })} />
           </Field>
-          <Button type="primary" loading={ctx.busy} disabled={!coupon.code || ctx.busy || (coupon.kind === 'percent' && coupon.value > 100)} onClick={() => ctx.doAct('coupon_save', coupon, () => setCoupon({ code: '', kind: 'percent', value: 10, enabled: true }))}>
+          <Button type="primary" loading={ctx.busy} disabled={!coupon.code || ctx.busy || (coupon.kind === 'percent' && coupon.value > 100)} onClick={() => ctx.doAct('coupon_save', { ...coupon, max_uses: Math.max(1, Number(coupon.max_uses ?? 1)) }, () => setCoupon({ code: '', kind: 'percent', value: 10, max_uses: 1, enabled: true }))}>
             {L('Save code', 'ذخیره کد')}
           </Button>
         </Space>
+        {coupon.kind === 'gift' && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            title={L(
+              `Gift code liability: ${fmt(ctx.fa, Number(coupon.value ?? 0))} Toman × ${fmt(ctx.fa, Math.max(1, Number(coupon.max_uses ?? 1)))} uses = ${fmt(ctx.fa, Number(coupon.value ?? 0) * Math.max(1, Number(coupon.max_uses ?? 1)))} Toman total wallet credit. Zero max-uses is stored as 1, never unlimited.`,
+              `تعهد کد هدیه: ${fmt(ctx.fa, Number(coupon.value ?? 0))} تومان × ${fmt(ctx.fa, Math.max(1, Number(coupon.max_uses ?? 1)))} استفاده = مجموع ${fmt(ctx.fa, Number(coupon.value ?? 0) * Math.max(1, Number(coupon.max_uses ?? 1)))} تومان شارژ کیف پول. سقف صفر، ۱ ذخیره می‌شود و هرگز نامحدود نیست.`,
+            )}
+          />
+        )}
         <Table
           size="small"
           rowKey="code"
@@ -1349,15 +1410,35 @@ function Discount({ ctx }: { ctx: Ctx }) {
             { title: L('Code', 'کد'), dataIndex: 'code', render: (v: string) => <code dir="ltr">{v}</code> },
             { title: L('Kind', 'نوع'), dataIndex: 'kind', render: (v: string) => statusLabel(ctx.fa, v) },
             { title: L('Value', 'مقدار'), dataIndex: 'value', render: (v: number) => fmt(ctx.fa, v) },
-            { title: L('Used', 'استفاده'), render: (_: any, c: any) => `${c.used_count ?? 0}${c.max_uses ? ' / ' + c.max_uses : ''}` },
+            { title: L('Used', 'استفاده'), render: (_: any, c: any) => `${fmt(ctx.fa, c.used_count ?? 0)} / ${c.max_uses ? fmt(ctx.fa, c.max_uses) : L('unlimited (legacy)', 'نامحدود (قدیمی)')}` },
             { title: L('Enabled', 'فعال'), dataIndex: 'enabled', render: (v: boolean) => <Tag color={v ? 'green' : 'default'}>{v ? L('Enabled', 'فعال') : L('Disabled', 'غیرفعال')}</Tag> },
             {
               title: '',
               render: (_: any, c: any) => (
                 <Space>
-                  <Button size="small" loading={ctx.busy} disabled={ctx.busy} aria-label={`${c.enabled ? L('Disable coupon', 'غیرفعال‌کردن کوپن') : L('Enable coupon', 'فعال‌کردن کوپن')}: ${c.code}`} onClick={() => ctx.doAct('coupon_save', { ...c, enabled: !c.enabled })}>
-                    {c.enabled ? L('Disable', 'غیرفعال') : L('Enable', 'فعال')}
-                  </Button>
+                  {c.max_uses ? (
+                    <Button size="small" loading={ctx.busy} disabled={ctx.busy} aria-label={`${c.enabled ? L('Disable coupon', 'غیرفعال‌کردن کوپن') : L('Enable coupon', 'فعال‌کردن کوپن')}: ${c.code}`} onClick={() => ctx.doAct('coupon_save', { ...c, enabled: !c.enabled })}>
+                      {c.enabled ? L('Disable', 'غیرفعال') : L('Enable', 'فعال')}
+                    </Button>
+                  ) : (
+                    // Legacy unlimited (max_uses=0): re-saving clamps
+                    // it to 1 server-side — warn before that happens
+                    // silently behind an enable/disable toggle.
+                    <Popconfirm
+                      title={L(
+                        `“${c.code}” is legacy unlimited (max uses 0). Saving it now stores max uses as 1 — it will no longer be unlimited. Continue?`,
+                        `«${c.code}» قدیمی و نامحدود است (سقف استفاده صفر). ذخیرهٔ الان سقف را ۱ می‌کند و دیگر نامحدود نخواهد بود. ادامه می‌دهید؟`,
+                      )}
+                      okText={L('Yes, cap it at 1', 'بله، سقف ۱ شود')}
+                      cancelText={L('Cancel', 'انصراف')}
+                      okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
+                      onConfirm={() => { if (!ctx.busy) ctx.doAct('coupon_save', { ...c, max_uses: 1, enabled: !c.enabled }) }}
+                    >
+                      <Button size="small" loading={ctx.busy} disabled={ctx.busy} aria-label={`${c.enabled ? L('Disable coupon', 'غیرفعال‌کردن کوپن') : L('Enable coupon', 'فعال‌کردن کوپن')}: ${c.code}`}>
+                        {c.enabled ? L('Disable', 'غیرفعال') : L('Enable', 'فعال')}
+                      </Button>
+                    </Popconfirm>
+                  )}
                   <Popconfirm
                     title={L(`Delete coupon “${c.code}”?`, `کوپن «${c.code}» حذف شود؟`)}
                     okText={L('Yes, delete', 'بله، حذف کن')}

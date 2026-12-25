@@ -163,7 +163,7 @@ func (a *API) handleV1SalesBotPlans(w http.ResponseWriter, r *http.Request) {
 		}
 		plans, err := service.ValidateSalesPlans(req.Plans, allowedPlans())
 		if err != nil {
-			httpx.WriteClientError(w, err)
+			writeClientErr(w, err)
 			return
 		}
 		catalog, err := service.SaveSalesPlans(a.db, plans)
@@ -236,7 +236,7 @@ func (a *API) handleV1SalesBotClients(w http.ResponseWriter, r *http.Request) {
 		Note: req.Note, ProfilePlan: plan.ProfilePlan,
 	})
 	if err != nil {
-		httpx.WriteClientError(w, err)
+		writeClientErr(w, err)
 		return
 	}
 	if err := a.bumpNode(client.NodeID); err != nil {

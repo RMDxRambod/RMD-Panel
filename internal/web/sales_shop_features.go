@@ -229,8 +229,23 @@ func (rt *salesBotRuntime) campaignPercent() int {
 	return 0
 }
 
+// isPlanPurchaseKind reports whether an order kind is a
+// subscription purchase (the thing the first-buy discount is
+// for). Wallet top-ups, panel buys/charges/trials and gateway
+// probes are not: round 13 — an approved top-up used to burn the
+// first-buy discount before the buyer ever bought a plan, the
+// host panel only lets a purchase order consume it. Legacy plan
+// orders carry kind "" or "buy".
+func isPlanPurchaseKind(kind string) bool {
+	switch kind {
+	case "", "new", "renewal", "buy":
+		return true
+	}
+	return false
+}
+
 // firstBuyPercentFor is the first-buy percentage still available to
-// the buyer: 0 once any order was approved, and 0 while another
+// the buyer: 0 once a plan purchase was approved, and 0 while another
 // pending/awaiting/provisioning order already holds the reserved
 // first-buy slot (round 7 — several card-to-card pendings each used
 // to carry the first-buy discount and all could be approved).
@@ -244,7 +259,7 @@ func (rt *salesBotRuntime) firstBuyPercentFor(userID int64, excludeOrderID strin
 		if o.TelegramUserID != userID || o.ID == excludeOrderID {
 			continue
 		}
-		if o.Status == "approved" {
+		if o.Status == "approved" && isPlanPurchaseKind(o.Kind) {
 			return 0
 		}
 		if o.FirstBuyReserved &&

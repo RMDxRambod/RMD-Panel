@@ -208,8 +208,11 @@ class MiniappReceiptTest(unittest.TestCase):
                         block.index("closeSheet()"))
         self.assertIn("if(ok)closeSheet()", block)
         self.assertIn("رسید واریزی را وارد کنید", block)
-        # simple() reports success/failure to its caller.
-        self.assertIn("busy=false;return ok;}", src)
+        # simple() reports success/failure to its caller; a
+        # refresh failure after success still returns true
+        # (round 13), an operation failure returns false.
+        self.assertIn("busy=false;return true;}", src)
+        self.assertIn("busy=false;return false;}", src)
         # Card payment warns on an empty receipt up front.
         pay = src[src.index("async function submitPay"):]
         self.assertIn("receiptText.length<4", pay[:1200])

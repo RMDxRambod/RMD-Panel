@@ -193,7 +193,9 @@ func TestSplitPaymentCardRejectResendApprove(t *testing.T) {
 
 // Gateway-create failure and admin rejection of an awaiting split
 // online order both return the wallet share exactly once; a late
-// callback on the rejected order provisions nothing.
+// verified callback on the rejected order provisions nothing but
+// refunds the external share to the wallet (round 13 — it used to
+// strand that money).
 func TestSplitPaymentGatewayFailureAndAwaitingReject(t *testing.T) {
 	h := newShopHarness(t)
 	h.enableZarinpal()
@@ -235,8 +237,13 @@ func TestSplitPaymentGatewayFailureAndAwaitingReject(t *testing.T) {
 	if clients, _ := h.ws.clients.ListClients(); len(clients) != 0 {
 		t.Fatal("callback on rejected split order provisioned")
 	}
-	if got := h.user(222).WalletBalance; got != 50000 {
-		t.Fatalf("late callback moved money: %d", got)
+	if got := h.user(222).WalletBalance; got != 150000 {
+		t.Fatalf("late verified payment balance = %d, want 150000 (wallet share + external refund)", got)
+	}
+	// Repeat callback refunds nothing twice.
+	h.callback("gw=zarinpal&order=" + order.ID + "&Authority=ASPLIT2&Status=OK")
+	if got := h.user(222).WalletBalance; got != 150000 {
+		t.Fatalf("repeat late callback moved money again: %d", got)
 	}
 }
 

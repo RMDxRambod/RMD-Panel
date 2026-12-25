@@ -201,6 +201,22 @@ class Client:
                 path_info.startswith("/reseller/"):
             # Resellers sign in on their own subdomain.
             default_host = "reseller.example.com"
+        elif path_info == "/miniapp" or \
+                path_info.startswith("/miniapp/"):
+            # Miniapp scope is host-bound: main on the central
+            # domain, a reseller scope on the reseller domain.
+            scope = ""
+            for pair in query.split("&"):
+                if pair.startswith("scope="):
+                    scope = pair[len("scope="):]
+            if not scope and isinstance(json_body, dict):
+                scope = str(json_body.get("scope") or "")
+            if not scope and path_info.startswith("/miniapp/") \
+                    and not path_info.startswith("/miniapp/api/"):
+                scope = path_info[len("/miniapp/"):].strip("/")
+            default_host = ("panel.example.com"
+                            if scope in ("", "main")
+                            else "reseller.example.com")
         else:
             default_host = "panel.example.com"
         environ = {

@@ -241,41 +241,30 @@ type release struct {
 }
 
 func (c *Checker) latest(ctx context.Context) (release, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		c.apiBase+"/repos/"+c.repo+"/releases?per_page=30", nil)
-	if err != nil {
-		return release{}, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "WhitePrivateDns-update-check")
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return release{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return release{}, fmt.Errorf("update: GitHub answered %s", resp.Status)
-	}
-	var rels []struct {
-		Tag        string `json:"tag_name"`
-		HTMLURL    string `json:"html_url"`
-		Body       string `json:"body"`
-		Draft      bool   `json:"draft"`
-		Prerelease bool   `json:"prerelease"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAPIBody)).Decode(&rels); err != nil {
-		return release{}, err
-	}
-	// A stable install is never offered a beta; a beta install sees everything.
+	// Round 13: paginate. Only the first 30 releases were
+	// read, so once 30 newer (pre)releases existed the
+	// newest stable fell off the page and updates silently
+	// stopped being offered. Up to 10 pages of 100.
 	_, curPre := parse(c.current)
 	allowPre := len(curPre) > 0
 	var best release
-	for _, r := range rels {
-		if r.Draft || !tagRe.MatchString(r.Tag) || (r.Prerelease && !allowPre) {
-			continue
+	for page := 1; page <= 10; page++ {
+		rels, err := c.releasesPage(ctx, page)
+		if err != nil {
+			return release{}, err
 		}
-		if best.Tag == "" || Newer(r.Tag, best.Tag) {
-			best = release{Tag: r.Tag, URL: r.HTMLURL, Notes: r.Body}
+		for _, r := range rels {
+			if r.Draft || !tagRe.MatchString(r.Tag) ||
+				(r.Prerelease && !allowPre) {
+				continue
+			}
+			if best.Tag == "" || Newer(r.Tag, best.Tag) {
+				best = release{Tag: r.Tag, URL: r.HTMLURL,
+					Notes: r.Body}
+			}
+		}
+		if len(rels) < 100 {
+			break
 		}
 	}
 	if best.Tag == "" {
@@ -289,6 +278,40 @@ func (c *Checker) latest(ctx context.Context) (release, error) {
 		best.URL = "https://github.com/" + c.repo + "/releases/tag/" + best.Tag
 	}
 	return best, nil
+}
+
+type githubRelease struct {
+	Tag        string `json:"tag_name"`
+	HTMLURL    string `json:"html_url"`
+	Body       string `json:"body"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
+}
+
+func (c *Checker) releasesPage(ctx context.Context,
+	page int) ([]githubRelease, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d",
+			c.apiBase, c.repo, page), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "WhitePrivateDns-update-check")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("update: GitHub answered %s", resp.Status)
+	}
+	var rels []githubRelease
+	if err := json.NewDecoder(
+		io.LimitReader(resp.Body, maxAPIBody)).Decode(&rels); err != nil {
+		return nil, err
+	}
+	return rels, nil
 }
 
 // Apply starts the updater for tag, which must be the latest known newer release.

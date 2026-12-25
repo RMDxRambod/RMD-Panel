@@ -246,6 +246,44 @@ func cfgNum(cfg *salesGatewayConfig, field string) (float64, bool) {
 	return gwNum(cfg.field(field))
 }
 
+// gatewayRateField names the conversion-rate config field of the
+// rate-based gateways ("" for every other gateway).
+func gatewayRateField(gatewayID string) string {
+	switch gatewayID {
+	case "nowpayments":
+		return "toman_per_usd"
+	case "plisio":
+		return "toman_per_trx"
+	}
+	return ""
+}
+
+// gatewayConfiguredRate reads the currently configured rate for a
+// rate-based gateway; ok=false when absent or not positive/finite.
+func gatewayConfiguredRate(cfg *salesGatewayConfig, gatewayID string) (float64, bool) {
+	field := gatewayRateField(gatewayID)
+	if field == "" || cfg == nil {
+		return 0, false
+	}
+	rate, ok := cfgNum(cfg, field)
+	if !ok || rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 0, false
+	}
+	return rate, true
+}
+
+// gatewayOrderRate is the rate verify must judge against: the
+// snapshot stored on the order at creation (round 13), falling
+// back to the configured rate only for legacy orders created
+// before the snapshot existed.
+func gatewayOrderRate(cfg *salesGatewayConfig, order *salesBotOrder, gatewayID string) (float64, bool) {
+	if order != nil && order.GatewayRate > 0 &&
+		!math.IsNaN(order.GatewayRate) && !math.IsInf(order.GatewayRate, 0) {
+		return order.GatewayRate, true
+	}
+	return gatewayConfiguredRate(cfg, gatewayID)
+}
+
 // gwHMACOK is the host's _hmac_ok: hex HMAC of the raw body,
 // optional sha256=/sha512= prefix, constant-time compare.
 func gwHMACOK(newHash func() hash.Hash, secret string, body []byte, given string) bool {
@@ -592,8 +630,8 @@ func abanVerify(ctx context.Context, cfg *salesGatewayConfig,
 
 func nowpaymentsCreate(ctx context.Context, cfg *salesGatewayConfig,
 	amount int64, orderID, callbackURL string) (string, string, string, error) {
-	rate, ok := cfgNum(cfg, "toman_per_usd")
-	if !ok || rate == 0 {
+	rate, ok := gatewayConfiguredRate(cfg, "nowpayments")
+	if !ok {
 		return "", "", "", fmt.Errorf("nowpayments rate missing")
 	}
 	usd := gwRound(float64(amount)/rate, 2)
@@ -656,9 +694,11 @@ func nowpaymentsVerify(cfg *salesGatewayConfig, amount int64, order *salesBotOrd
 		actually < expected-0.000001 {
 		return false, ""
 	}
-	rate, rateOK := cfgNum(cfg, "toman_per_usd")
+	// Judge against the rate snapshot from creation, not today's
+	// configured rate (round 13).
+	rate, rateOK := gatewayOrderRate(cfg, order, "nowpayments")
 	priceUSD, priceOK := gwNum(params["price_amount"])
-	if !rateOK || rate == 0 || !priceOK ||
+	if !rateOK || !priceOK ||
 		priceUSD*rate < float64(amount)*0.98 {
 		return false, ""
 	}
@@ -775,8 +815,8 @@ func pyWriteJSONString(b *strings.Builder, s string) {
 
 func plisioCreate(ctx context.Context, cfg *salesGatewayConfig,
 	amount int64, orderID, callbackURL string) (string, string, string, error) {
-	rate, ok := cfgNum(cfg, "toman_per_trx")
-	if !ok || rate == 0 {
+	rate, ok := gatewayConfiguredRate(cfg, "plisio")
+	if !ok {
 		return "", "", "", fmt.Errorf("plisio rate missing")
 	}
 	trx := gwRound(float64(amount)/rate, 6)
@@ -894,13 +934,14 @@ func plisioVerify(cfg *salesGatewayConfig, amount int64, order *salesBotOrder,
 		return false, ""
 	}
 	// Amount check: the signed TRX amount must cover the order at
-	// the configured rate (2% tolerance for rounding/fees).
-	rate, ok := cfgNum(cfg, "toman_per_trx")
+	// the rate snapshot from creation (round 13; 2% tolerance for
+	// rounding/fees), not today's configured rate.
+	rate, ok := gatewayOrderRate(cfg, order, "plisio")
 	paid, paidOK := gwNum(params["amount"])
 	if !paidOK {
 		paid, paidOK = gwNum(params["source_amount"])
 	}
-	if !ok || rate <= 0 || !paidOK || paid*rate < float64(amount)*0.98 {
+	if !ok || !paidOK || paid*rate < float64(amount)*0.98 {
 		return false, ""
 	}
 	if cur := gwParamStr(params, "currency"); cur != "" && !strings.EqualFold(cur, "TRX") {

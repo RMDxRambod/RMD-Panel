@@ -202,7 +202,9 @@ test('17. sales bot locked until loaded; plans save sends plans + stored enabled
 test('18. backup bot locked until loaded; toggle keeps edits; send-now locks', () => {
   assert.match(backup, /<fieldset disabled=\{!backupBot\.data\}/)
   assert.match(backup, /recipient: bbRecipient,\s*interval_hours: bbInterval/)
-  assert.match(backup, /loading=\{sendNow\.isPending\} disabled=\{sendNow\.isPending\}/)
+  // Round 13: send-now also locks until configured with no
+  // unsaved edits (bbNotReady), not only while sending.
+  assert.match(backup, /loading=\{sendNow\.isPending\} disabled=\{sendNow\.isPending \|\| !!bbNotReady\}/)
   assert.match(backup, /<LoadError error=\{backupBot\.error\}/)
 })
 

@@ -41,6 +41,61 @@ import (
 
 const banner = "\n  WhitePrivateDns\n"
 
+// installDirForConfig is the one install-layout derivation
+// (round 13): the directory holding config.json. The panel
+// install (/opt/rmd-panel), the legacy install
+// (/opt/whiteprivatedns) and a dev tree all follow from it,
+// instead of probing for the legacy directory's existence --
+// which sent a panel-only install's ACME state to a
+// relative path nobody read, and a leftover legacy dir
+// sent it outside the panel unit's ReadWritePaths sandbox.
+func installDirForConfig(configPath string) string {
+	if strings.TrimSpace(configPath) != "" {
+		if dir := filepath.Dir(configPath); dir != "" && dir != "." {
+			return dir
+		}
+	}
+	// No config path: prefer an installed layout that
+	// actually has a config, panel first.
+	for _, dir := range []string{"/opt/rmd-panel", "/opt/whiteprivatedns"} {
+		if _, err := os.Stat(filepath.Join(dir, "config.json")); err == nil {
+			return dir
+		}
+	}
+	return "."
+}
+
+// acmeDirForConfig is the single ACME directory:
+// <install>/certs/acme for every layout.
+func acmeDirForConfig(configPath string) string {
+	return filepath.Join(installDirForConfig(configPath), "certs", "acme")
+}
+
+// defaultConfigPath resolves `wpdns status` with no -config
+// to the installed panel/legacy config instead of a
+// hardcoded legacy assumption.
+func defaultConfigPath(configPath string) string {
+	if strings.TrimSpace(configPath) != "" {
+		return configPath
+	}
+	dir := installDirForConfig("")
+	if dir != "." {
+		return filepath.Join(dir, "config.json")
+	}
+	return "config.json"
+}
+
+// serviceUnitForConfig names the systemd unit for the
+// layout the config belongs to.
+func serviceUnitForConfig(configPath string) string {
+	switch filepath.Base(installDirForConfig(configPath)) {
+	case "rmd-panel":
+		return "rmd-panel"
+	default:
+		return "whiteprivatedns"
+	}
+}
+
 func main() {
 	// Node mode is a separate process shape (outbound-managed, no panel,
 	// no database of its own at this level) and parses its own flags, so
@@ -702,10 +757,7 @@ func main() {
 	} else {
 		acmeAccountKey = seeded
 	}
-	acmeDir := "/opt/whiteprivatedns/certs/acme"
-	if _, err := os.Stat("/opt/whiteprivatedns"); err != nil {
-		acmeDir = "certs/acme" // a non-installed (dev) run keeps its tree local
-	}
+	acmeDir := acmeDirForConfig(*configPath)
 	_, acmeContactEmail := tlsSettings.ACMEContact()
 	acmeManager := acme.NewManager("", acmeContactEmail, acmeDir, acmeAccountKey)
 	webServer.SetACMEManager(acmeManager)

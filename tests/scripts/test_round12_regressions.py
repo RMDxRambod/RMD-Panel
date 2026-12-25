@@ -43,8 +43,12 @@ class PanelGuardEarlyFailureTests(unittest.TestCase):
     def test_guard_lifted_on_early_exit_newer_guard_survives(self):
         text = read("scripts/install-rmd-panel.sh")
         funcs = extract_funcs(text, (
-            "cleanup", "clear_operation_guard_if_unchanged",
-            "acquire_shell_operation_guard", "run_txn_rollback"))
+            "cleanup", "with_operation_guard_lock",
+            "_clear_operation_guard_locked",
+            "clear_operation_guard_if_unchanged",
+            "acquire_shell_operation_guard",
+            "_acquire_shell_operation_guard_locked",
+            "run_txn_rollback"))
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             script = f"""
@@ -64,8 +68,10 @@ exit 1
             self.assertFalse((td / ".update-operation.json").exists(),
                              "guard left behind after early failure")
             # A newer operation's guard (different bytes) survives.
-            script2 = script.replace(
-                "exit 1",
+            # Replace only the final exit (the extracted
+            # lock helper contains its own "exit 1").
+            head, _, tail = script.rpartition("exit 1")
+            script2 = head + (
                 f"printf '%s' '{{\"action\":\"update\",\"started_at\":1}}' "
                 f"> \"{td}/.update-operation.json\"\nexit 1")
             proc = run(["bash", "-c", script2])

@@ -144,16 +144,37 @@ spinner_stop() {
 # Detected once, up front. It used to be fetched after the banner — which is
 # why the domain prompt printed "Point an A record at  first" with an empty
 # address: the prompt runs in step 4 and the variable did not exist yet.
+# Round 13: the detected public IP is validated as a plain
+# IPv4 before it reaches prompts, banners or comparisons;
+# an endpoint answering HTML/garbage must not flow through.
+valid_ipv4() {
+    local ip="$1" IFS=. part
+    case "${ip}" in *[!0-9.]*) return 1 ;; esac
+    # shellcheck disable=SC2086
+    set -- ${ip}
+    [ "$#" -eq 4 ] || return 1
+    for part in "$@"; do
+        case "${part}" in ""|*[!0-9]*) return 1 ;; esac
+        [ "${#part}" -le 3 ] || return 1
+        [ "${part}" -le 255 ] || return 1
+        case "${part}" in 0?*) return 1 ;; esac
+    done
+    case "${ip}" in 0.*|127.*|224.*|255.255.255.255) return 1 ;; esac
+    return 0
+}
 PUBLIC_IP=""
 for _ip_ep in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com https://checkip.amazonaws.com; do
     _ip_val=$(curl -fsS --connect-timeout 3 --max-time 5 "${_ip_ep}" 2>/dev/null | tr -d '[:space:]')
-    if [ -n "${_ip_val}" ]; then
+    if valid_ipv4 "${_ip_val}"; then
         PUBLIC_IP="${_ip_val}"
         break
     fi
 done
 if [ -z "${PUBLIC_IP}" ]; then
-    PUBLIC_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+    _ip_val=$(hostname -I 2>/dev/null | awk '{print $1}')
+    if valid_ipv4 "${_ip_val}"; then
+        PUBLIC_IP="${_ip_val}"
+    fi
 fi
 if [ -z "${PUBLIC_IP}" ]; then
     PUBLIC_IP="YOUR_SERVER_IP"
@@ -587,7 +608,10 @@ elif [ ! -f "${INSTALL_DIR}/config.json" ] && [ -f "./config.example.json" ]; th
 fi
 
 if [ -n "${FRESH_CONFIG_SOURCE}" ]; then
-    cp -f "${FRESH_CONFIG_SOURCE}" "${INSTALL_DIR}/config.json"
+    # Round 13: 0600 from the first byte -- the copy used
+    # to sit at the template's 0644 through both sed
+    # passes with generated credentials inside.
+    install -m 600 "${FRESH_CONFIG_SOURCE}" "${INSTALL_DIR}/config.json"
 
     # config.example.json is a public template, so its placeholder credentials are
     # public too. Replace them with per-install random values before the daemon
@@ -623,7 +647,9 @@ if [ -n "${FRESH_CONFIG_SOURCE}" ]; then
     sed -i "s|\"web_port\": [0-9]*|\"web_port\": ${PANEL_PORT}|" "${INSTALL_DIR}/config.json"
     echo -e "  ${CYAN}Panel management port for this install: ${BOLD}${PANEL_PORT}${NC}"
 
-    if grep -q 'CHANGE-ME-BEFORE-FIRST-RUN' "${INSTALL_DIR}/config.json"; then
+    if grep -q 'CHANGE-ME-BEFORE-FIRST-RUN' "${INSTALL_DIR}/config.json" \
+        || ! grep -q "\"admin_password\": \"${GENERATED_ADMIN_PASSWORD}\"" "${INSTALL_DIR}/config.json" \
+        || ! grep -q "\"api_key\": \"${GENERATED_API_KEY}\"" "${INSTALL_DIR}/config.json"; then
         # sed did not take. Warn loudly rather than silently shipping the public
         # placeholder as a working login.
         GENERATED_ADMIN_PASSWORD=""
@@ -691,8 +717,12 @@ EOF
         fi
         chmod 600 "${RESOLV_MARKER}" 2>/dev/null || true
     fi
-    rm -f /etc/resolv.conf
-    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > /etc/resolv.conf
+    # Atomic (round 13): mktemp in /etc + rename, mode
+    # pinned 0644 -- never a window with no resolv.conf.
+    _resolv_tmp=$(mktemp /etc/.resolv.conf.XXXXXX)
+    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > "${_resolv_tmp}"
+    chmod 644 "${_resolv_tmp}"
+    mv -f "${_resolv_tmp}" /etc/resolv.conf
     echo -e "  ${GREEN}✓ Port 53 released successfully!${NC}"
     echo -e "  ${CYAN}  Previous resolver configuration recorded for uninstall.${NC}"
 else

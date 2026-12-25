@@ -90,6 +90,10 @@ type PublicIdempotencyRecord struct {
 	// pending record stays and a retry is refused instead of
 	// executing the charge a second time.
 	Pending bool `json:"pending,omitempty"`
+	// Headers holds the replay-relevant response headers
+	// (Location, Content-Type) so a replayed create answers
+	// exactly like the first attempt (round 13).
+	Headers map[string][]string `json:"headers,omitempty"`
 }
 
 type PublicAPIState struct {

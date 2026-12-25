@@ -476,6 +476,12 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 	if c.CacheSize < 0 {
 		return fmt.Errorf("node config: cache_size must not be negative")
 	}
+	// Round 13: cap cache_size -- it sizes per-tenant RAM
+	// caches, and an unbounded value (typo or tampered
+	// config) could OOM the instance.
+	if c.CacheSize > 200000 {
+		c.CacheSize = 200000
+	}
 	if c.RateLimitQPS == 0 {
 		c.RateLimitQPS = 200
 	}

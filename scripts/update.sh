@@ -195,22 +195,42 @@ info "Verified release binary SHA-256: $ACTUAL_SHA"
 # BEFORE stopping the service (round 8): backup of the whole
 # install + staged old/new binaries must fit, or the running
 # service stays up and nothing changes.
-NEED_KB=16384
-for _f in "$INSTALL_DIR" "$DOWNLOAD_DIR/binary"; do
-    _kb="$(du -sk "$_f" 2>/dev/null | awk '{print $1}')"
+# Round 13: backup space is checked on the backup
+# filesystem and staging space on the INSTALL filesystem;
+# the old single check measured everything against
+# BACKUP_DIR, so a full install filesystem passed.
+_kb_of() {
+    local _kb
+    _kb="$(du -sk "$1" 2>/dev/null | awk '{print $1}')"
     case "$_kb" in ''|*[!0-9]*) _kb=0 ;; esac
-    NEED_KB=$((NEED_KB + _kb))
-done
-# Staged old+new binary copies on the install filesystem.
-NEED_KB=$((NEED_KB + $(du -sk "$INSTALL_DIR/whiteprivatedns" 2>/dev/null | awk '{print $1+0}')))
+    printf '%s' "$_kb"
+}
+BACKUP_NEED_KB=$((16384 + $(_kb_of "$INSTALL_DIR")))
+STAGING_NEED_KB=$((16384 + $(_kb_of "$DOWNLOAD_DIR/binary") + $(_kb_of "$INSTALL_DIR/whiteprivatedns")))
+BACKUP_DEV="$(df -Pk "$BACKUP_DIR" 2>/dev/null | awk 'NR==2 {print $1}')"
+INSTALL_DEV="$(df -Pk "$INSTALL_DIR" 2>/dev/null | awk 'NR==2 {print $1}')"
+if [[ -n "$BACKUP_DEV" && "$BACKUP_DEV" == "$INSTALL_DEV" ]]; then
+    BACKUP_NEED_KB=$((BACKUP_NEED_KB + STAGING_NEED_KB))
+    STAGING_NEED_KB=0
+fi
 FREE_KB="$(df -Pk "$BACKUP_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
 case "$FREE_KB" in
     ''|*[!0-9]*) : ;;
     *)
-        if (( FREE_KB < NEED_KB )); then
-            die "Not enough free disk space for the update backup (need about ${NEED_KB} KB, have ${FREE_KB} KB). The service was not stopped and nothing was changed."
+        if (( FREE_KB < BACKUP_NEED_KB )); then
+            die "Not enough free disk space for the update backup (need about ${BACKUP_NEED_KB} KB, have ${FREE_KB} KB). The service was not stopped and nothing was changed."
         fi ;;
 esac
+if (( STAGING_NEED_KB > 0 )); then
+    INSTALL_FREE_KB="$(df -Pk "$INSTALL_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
+    case "$INSTALL_FREE_KB" in
+        ''|*[!0-9]*) : ;;
+        *)
+            if (( INSTALL_FREE_KB < STAGING_NEED_KB )); then
+                die "Not enough free disk space for update staging in $INSTALL_DIR (need about ${STAGING_NEED_KB} KB, have ${INSTALL_FREE_KB} KB). The service was not stopped and nothing was changed."
+            fi ;;
+    esac
+fi
 BACKUP_ARCHIVE="$(mktemp "$BACKUP_DIR/whiteprivatedns-update-XXXXXXXX.tar.gz")" \
     || die 'Could not create the backup archive; the service was not stopped and nothing was changed.'
 chmod 600 "$BACKUP_ARCHIVE"

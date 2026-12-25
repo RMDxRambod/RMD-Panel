@@ -38,10 +38,10 @@ type builtinTheme struct {
 
 var builtinThemes = []builtinTheme{
 	{"liquid-glass-dark", "Liquid Glass تیره", "Liquid Glass dark", themeStyle{"#070b14", "#eef4ff", "rgba(255,255,255,.07)", "#9db2cc", "#38bdf8", "26px", "glass"}, true},
-	{"liquid-glass-light", "Liquid Glass روشن", "Liquid Glass light", themeStyle{"#e8eef7", "#14213a", "rgba(255,255,255,.55)", "#5d6f8c", "#2563eb", "26px", "glass"}, true},
+	{"liquid-glass-light", "Liquid Glass روشن", "Liquid Glass light", themeStyle{"#e8eef7", "#14213a", "rgba(255,255,255,.55)", "#4f617c", "#2563eb", "26px", "glass"}, true},
 	{"dashboard-tabs", "داشبورد تب‌دار", "Tabbed dashboard", themeStyle{"#0a0e13", "#e9f1ef", "#11161d", "#8d9d97", "#2dd4bf", "18px", "tabs"}, true},
 	{"gaming-neon", "گیمینگ نئونی", "Gaming neon", themeStyle{"#0b0618", "#f3eaff", "#170d2e", "#a58fd0", "#a855f7", "14px", "gaming"}, true},
-	{"minimal-white", "مینیمال سفید", "Minimal white", themeStyle{"#f7f7f4", "#181818", "#ffffff", "#707070", "#111111", "14px", "minimal"}, true},
+	{"minimal-white", "مینیمال سفید", "Minimal white", themeStyle{"#f7f7f4", "#181818", "#ffffff", "#5f5f5f", "#111111", "14px", "minimal"}, true},
 	{"terminal", "ترمینال", "Terminal", themeStyle{"#020604", "#b6ffce", "#04120a", "#4f9a6a", "#22c55e", "6px", "terminal"}, true},
 	{"live-clock", "ساعت و تقویم زنده", "Live clock & calendar", themeStyle{"#0a0a12", "#f2f2fa", "#14141f", "#9a9ab5", "#f59e0b", "22px", "clock"}, true},
 	{"big-status", "کارت بزرگ وضعیت", "Big status card", themeStyle{"#0c0f0a", "#f4f7e8", "#161b10", "#a3ad8d", "#84cc16", "30px", "bigcard"}, true},
@@ -101,6 +101,14 @@ func themeCSSFor(st themeStyle) string {
 	mix := func(c, with string, pct int) string {
 		return fmt.Sprintf("color-mix(in srgb,%s %d%%,%s)", c, pct, with)
 	}
+	// --cyan-deep is the far end of the primary-button gradient:
+	// move it away from the button text colour (lighten for
+	// near-black text, darken for white), or purple/pink accents
+	// leave neither text colour readable across the gradient.
+	cyanDeep := mix(st.Accent, "black", 68)
+	if onAccentFor(st.Accent) == "#041016" {
+		cyanDeep = mix(st.Accent, "white", 78)
+	}
 	vars := []string{
 		"--bg:" + st.BG,
 		"--panel:" + st.Card,
@@ -113,10 +121,10 @@ func themeCSSFor(st themeStyle) string {
 		"--line-soft:" + mix(st.Muted, "transparent", 30),
 		"--ink:" + st.FG,
 		"--ink-dim:" + st.Muted,
-		"--ink-faint:" + mix(st.Muted, st.BG, 78),
+		"--ink-faint:" + mix(st.Muted, st.BG, 92),
 		"--ink-body:" + mix(st.FG, st.BG, 86),
 		"--cyan:" + st.Accent,
-		"--cyan-deep:" + mix(st.Accent, "black", 68),
+		"--cyan-deep:" + cyanDeep,
 		"--green:" + green,
 		"--red:" + red,
 		"--amber:" + amber,

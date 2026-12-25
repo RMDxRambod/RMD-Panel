@@ -1089,8 +1089,10 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 			page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
 			return true
 		}
-		lateExpired := order.Status == "rejected" && order.RejectReason == "payment_expired" &&
-			!order.ExternalRefunded
+		// Round 13: a manually rejected awaiting_payment order is
+		// the same late-payment shape as an expired one — verify
+		// and refund to the wallet instead of stranding the money.
+		lateExpired := orderLatePaymentRefundable(order)
 		// A provisioning order is a paid order stranded
 		// mid-provisioning: a repeat callback may finish it
 		// (round 10 recovery), it is not a dead end.
@@ -1169,8 +1171,7 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 			page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
 			return
 		}
-		lateExpired := order.Status == "rejected" && order.RejectReason == "payment_expired" &&
-			!order.ExternalRefunded
+		lateExpired := orderLatePaymentRefundable(order)
 		if order.Status != "awaiting_payment" && order.Status != "provisioning" && !lateExpired {
 			fail()
 			return
@@ -1200,6 +1201,14 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 			page(true,
 				"پرداخت تأیید شد؛ اشتراک شما در حال آماده‌سازی است و در ربات ارسال می‌شود.",
 				"Payment confirmed; your subscription is being prepared and will arrive in the bot.")
+			return
+		}
+		if order.Status == "rejected" && order.ExternalRefunded {
+			// Late payment on a dead order: refunded to the wallet,
+			// nothing provisioned — say exactly that.
+			page(true,
+				"پرداخت تأیید شد؛ چون سفارش لغو شده بود، مبلغ به کیف پول شما برگشت.",
+				"Payment confirmed; the order had been cancelled, so the amount was returned to your wallet.")
 			return
 		}
 		if order.Kind == "topup" {
