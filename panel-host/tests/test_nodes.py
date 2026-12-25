@@ -1285,8 +1285,11 @@ class SubscriptionThemeDomainTest(unittest.TestCase):
             self.assertIn("ring", body)
             self.assertIn("data-copy", body)
             self.assertIn("reg_password", body)
+            # No external requests; the sample DoH URL is copyable
+            # text, not a fetched resource.
             self.assertNotIn("https://", body.replace(
-                "HTTPS/SNI", ""))
+                "HTTPS/SNI", "").replace(
+                "https://gw.example.com/dns-query", ""))
         tabs = self.client.get(
             "/admin/themes/builtin/dashboard-tabs/preview")["body"]
         self.assertIn("tab-status", tabs)
