@@ -69,9 +69,20 @@ else
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Round 8: prove the replacement BEFORE anything legacy is
+# stopped or deleted -- host architecture, ELF machine, exact
+# version.json agreement and a mandatory checksum. The old
+# script picked the amd64 binary first on any host, verified a
+# checksum only if a sums file happened to exist, and let the
+# offline installer discover a wrong-arch/wrong-version binary
+# only after v1 was already deleted.
+case "$(uname -m)" in
+    x86_64|amd64)   MIGRATE_ARCH="amd64"; MIGRATE_MACHINE="3e00" ;;
+    aarch64|arm64)  MIGRATE_ARCH="arm64"; MIGRATE_MACHINE="b700" ;;
+    *) say "${RED}Error: unsupported architecture $(uname -m) (amd64/arm64 only); nothing was touched.${NC}"; exit 1 ;;
+esac
 MIGRATE_BIN=""
-for candidate in "${SCRIPT_DIR}/rmd-panel-linux-amd64" \
-                 "${SCRIPT_DIR}/rmd-panel-linux-arm64" \
+for candidate in "${SCRIPT_DIR}/rmd-panel-linux-${MIGRATE_ARCH}" \
                  "${SCRIPT_DIR}/whiteprivatedns"; do
     if [ -f "${candidate}" ] && [ ! -L "${candidate}" ] && [ -s "${candidate}" ]; then
         MIGRATE_BIN="${candidate}"
@@ -79,7 +90,7 @@ for candidate in "${SCRIPT_DIR}/rmd-panel-linux-amd64" \
     fi
 done
 if [ ! -f "${SCRIPT_DIR}/install.sh" ] || [ -z "${MIGRATE_BIN}" ]; then
-    say "${RED}Error: install.sh and the WhitePrivateDns binary must sit next to this script.${NC}"
+    say "${RED}Error: install.sh and the ${MIGRATE_ARCH} WhitePrivateDns binary must sit next to this script.${NC}"
     say "Put this file inside the offline bundle directory and run it from there."
     exit 1
 fi
@@ -87,27 +98,73 @@ bash -n "${SCRIPT_DIR}/install.sh" || {
     say "${RED}Error: install.sh next to this script is not valid bash; nothing was touched.${NC}"
     exit 1
 }
-# If the bundle carries checksums, the binary MUST verify before the
-# old install is deleted.
+ELF_MAGIC="$(od -An -N4 -tx1 "${MIGRATE_BIN}" | tr -d ' \n')"
+ELF_MACHINE="$(od -An -j 18 -N 2 -tx1 "${MIGRATE_BIN}" | tr -d ' \n')"
+if [ "${ELF_MAGIC}" != "7f454c46" ] || [ "${ELF_MACHINE}" != "${MIGRATE_MACHINE}" ]; then
+    say "${RED}Error: $(basename "${MIGRATE_BIN}") is not a ${MIGRATE_ARCH} ELF binary (magic=${ELF_MAGIC} machine=${ELF_MACHINE}); nothing was touched.${NC}"
+    exit 1
+fi
+ok "binary architecture verified (${MIGRATE_ARCH} ELF)"
+# version.json is mandatory and must agree exactly with the
+# binary's own -version line (same contract as install-offline).
+if [ ! -f "${SCRIPT_DIR}/version.json" ] || [ -L "${SCRIPT_DIR}/version.json" ]; then
+    say "${RED}Error: version.json missing from the offline bundle; nothing was touched.${NC}"
+    exit 1
+fi
+META_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/version.json" | head -n 1)"
+META_CHANNEL="$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/version.json" | head -n 1)"
+META_CODENAME="$(sed -n 's/.*"codename"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/version.json" | head -n 1)"
+case "${META_VERSION}" in
+    [0-9]*.[0-9]*.[0-9]*) : ;;
+    *) say "${RED}Error: invalid version.json in the offline bundle; nothing was touched.${NC}"; exit 1 ;;
+esac
+case "${META_CODENAME}" in
+    ""|*[!A-Za-z0-9\ _-]*) say "${RED}Error: invalid version.json codename; nothing was touched.${NC}"; exit 1 ;;
+esac
+META_REF="v${META_VERSION}"
+[ -n "${META_CHANNEL}" ] && META_REF="${META_REF}-${META_CHANNEL}"
+META_HASH="$(printf '{"channel":"%s","codename":"%s","version":"%s"}' "${META_CHANNEL}" "${META_CODENAME}" "${META_VERSION}" | sha256sum | cut -c 1-8)"
+chmod +x "${MIGRATE_BIN}" 2>/dev/null || true
+if command -v timeout >/dev/null 2>&1; then
+    BIN_VERSION_OUT="$(timeout 5 "${MIGRATE_BIN}" -version 2>/dev/null | head -n 1 || true)"
+else
+    BIN_VERSION_OUT="$("${MIGRATE_BIN}" -version 2>/dev/null | head -n 1 || true)"
+fi
+case "${BIN_VERSION_OUT}" in
+    "WhitePrivateDns ${META_REF} (hash:${META_HASH})"*) : ;;
+    *)
+        say "${RED}Error: binary reports '${BIN_VERSION_OUT}', expected WhitePrivateDns ${META_REF} (hash:${META_HASH}); nothing was touched.${NC}"
+        exit 1 ;;
+esac
+ok "binary version verified (${BIN_VERSION_OUT})"
+# Checksum is mandatory and pinned by the bundle's sums file:
+# no sums file, no entry, or a mismatch all abort before the
+# old install is stopped or deleted.
+SUMS_FILE=""
 for sums in "${SCRIPT_DIR}/SHA256SUMS.txt" "${SCRIPT_DIR}/checksums.txt"; do
-    if [ -f "${sums}" ]; then
-        EXPECTED_SHA="$(awk -v b="$(basename "${MIGRATE_BIN}")" \
-            '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == b) print $1 }' "${sums}" | head -n 1)"
-        ACTUAL_SHA="$(sha256sum "${MIGRATE_BIN}" | awk '{print $1}')"
-        case "${EXPECTED_SHA}" in
-            *[!0-9a-fA-F]*|"")
-                say "${RED}Error: no checksum for $(basename "${MIGRATE_BIN}") in ${sums}; nothing was touched.${NC}"
-                exit 1 ;;
-        esac
-        if [ "${#EXPECTED_SHA}" -ne 64 ] \
-            || [ "$(printf '%s' "${EXPECTED_SHA}" | tr 'A-F' 'a-f')" != "${ACTUAL_SHA}" ]; then
-            say "${RED}Error: binary checksum mismatch against ${sums}; nothing was touched.${NC}"
-            exit 1
-        fi
-        ok "binary checksum verified"
+    if [ -f "${sums}" ] && [ ! -L "${sums}" ]; then
+        SUMS_FILE="${sums}"
         break
     fi
 done
+if [ -z "${SUMS_FILE}" ]; then
+    say "${RED}Error: SHA256SUMS.txt missing from the offline bundle; refusing to delete the old install for an unverified binary. Nothing was touched.${NC}"
+    exit 1
+fi
+EXPECTED_SHA="$(awk -v b="$(basename "${MIGRATE_BIN}")" \
+    '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == b) print $1 }' "${SUMS_FILE}" | head -n 1)"
+ACTUAL_SHA="$(sha256sum "${MIGRATE_BIN}" | awk '{print $1}')"
+case "${EXPECTED_SHA}" in
+    *[!0-9a-fA-F]*|"")
+        say "${RED}Error: no checksum for $(basename "${MIGRATE_BIN}") in ${SUMS_FILE}; nothing was touched.${NC}"
+        exit 1 ;;
+esac
+if [ "${#EXPECTED_SHA}" -ne 64 ] \
+    || [ "$(printf '%s' "${EXPECTED_SHA}" | tr 'A-F' 'a-f')" != "${ACTUAL_SHA}" ]; then
+    say "${RED}Error: binary checksum mismatch against ${SUMS_FILE}; nothing was touched.${NC}"
+    exit 1
+fi
+ok "binary checksum verified (${SUMS_FILE})"
 # Never migrate over a current RMD panel install.
 if [ -f /opt/rmd-panel/config.json ] || systemctl is-active --quiet rmd-panel 2>/dev/null; then
     say "${RED}Error: a current RMD PANEL install exists on this server; migration refused and nothing was touched.${NC}"
@@ -180,19 +237,12 @@ archive_failed() {
 }
 if [ "$NO_BACKUP" -ne 1 ]; then
     step "2/8" "Archiving the old install to /root"
-    # Stop the daemon first: data.db is a BoltDB file the running service
-    # writes continuously, and a tar taken mid-commit is not a consistent copy.
-    systemctl stop hyperdns 2>/dev/null && ok "hyperdns service stopped for a consistent archive"
-    pkill -x hyperdns 2>/dev/null && warn "leftover hyperdns processes killed" || true
-    sleep 1
     # Archive EVERYTHING this script is about to delete — the
     # full deletion set: install tree, /etc + logs, BOTH unit
     # locations, the resolved drop-in, every CLI link and every
     # cron file it rewrites. The old list missed the /usr/lib
     # unit, the CLI links and cron, so those deletions were
     # irreversible despite the archive contract.
-    ARCHIVE="$(mktemp --suffix=.tar.gz "/root/hyperdns-v1-remnant-$(date +%Y%m%d_%H%M%S).XXXXXX")"
-    chmod 600 "$ARCHIVE"
     ARCHIVE_MEMBERS=""
     for member in opt/hyperdns etc/hyperdns var/log/hyperdns \
                   etc/systemd/system/hyperdns.service \
@@ -215,13 +265,41 @@ if [ "$NO_BACKUP" -ne 1 ]; then
         esac
     done
     if [ -z "${ARCHIVE_MEMBERS}" ]; then
-        # No v1 footprint at all: nothing to archive or delete,
-        # so an empty archive must not abort the install.
-        rm -f "$ARCHIVE"
+        # No v1 footprint at all: nothing to archive or delete.
         ok "no legacy files to archive"
-        if [ "$WAS_ACTIVE" -eq 1 ]; then
-            systemctl start hyperdns 2>/dev/null || true
-        fi
+    else
+        # Required space + the archive file itself (mktemp, 0600)
+        # BEFORE stopping the old service: a full /root must be
+        # discovered while v1 is still running.
+        NEED_KB=16384
+        for member in ${ARCHIVE_MEMBERS}; do
+            member_kb="$(du -sk "/${member}" 2>/dev/null | awk '{print $1}')"
+            case "${member_kb}" in ''|*[!0-9]*) member_kb=0 ;; esac
+            NEED_KB=$((NEED_KB + member_kb))
+        done
+        FREE_KB="$(df -Pk /root 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${FREE_KB}" in
+            ''|*[!0-9]*) warn "free space in /root could not be read; continuing" ;;
+            *)
+                if [ "${FREE_KB}" -lt "${NEED_KB}" ]; then
+                    say "${RED}Error: not enough free space in /root for the archive (need about ${NEED_KB} KB, have ${FREE_KB} KB); the old service was not stopped and nothing was touched.${NC}"
+                    exit 1
+                fi ;;
+        esac
+        ARCHIVE="$(mktemp --suffix=.tar.gz "/root/hyperdns-v1-remnant-$(date +%Y%m%d_%H%M%S).XXXXXX")" || {
+            say "${RED}Error: archive file could not be created in /root; the old service was not stopped and nothing was touched.${NC}"
+            exit 1
+        }
+        chmod 600 "$ARCHIVE"
+        # Stop the daemon first: data.db is a BoltDB file the
+        # running service writes continuously, and a tar taken
+        # mid-commit is not a consistent copy.
+        systemctl stop hyperdns 2>/dev/null && ok "hyperdns service stopped for a consistent archive"
+        pkill -x hyperdns 2>/dev/null && warn "leftover hyperdns processes killed" || true
+        sleep 1
+    fi
+    if [ -z "${ARCHIVE_MEMBERS}" ]; then
+        :
     # shellcheck disable=SC2086
     elif tar czf "$ARCHIVE" -C / ${ARCHIVE_MEMBERS} 2>/dev/null \
         && [ -s "$ARCHIVE" ] && tar tzf "$ARCHIVE" >/dev/null 2>&1; then

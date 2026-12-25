@@ -151,9 +151,15 @@ type salesShopConfig struct {
 }
 
 type salesBulkRun struct {
-	Charged   int   `json:"charged"`
-	Extended  int   `json:"extended"`
-	CreatedAt int64 `json:"created_at"`
+	// Fingerprint binds the idempotency key to the exact batch
+	// parameters (mode|amount|days): the same key replayed with
+	// different parameters is a 409, never a silent resume/replay
+	// of a different batch. Empty on pre-round-8 runs (adopted on
+	// first resume, since their parameters were never recorded).
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Charged     int    `json:"charged"`
+	Extended    int    `json:"extended"`
+	CreatedAt   int64  `json:"created_at"`
 	// Crash-resume journal: users/subs already applied in this
 	// batch, persisted after each one. A retry with the same
 	// idempotency key resumes instead of re-charging everyone.

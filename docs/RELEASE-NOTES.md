@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.50
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.50
+
+- **دور هشتم ممیزی — نصب و آپدیت**: باندل آفلاین با اسکریپت‌های canonical همگام و در CI/release با cmp قفل شد؛ بکاپ uninstall قابل restore شد (WAL/SHM/version و sidecarها)؛ دانگرید staged قدیمی نود بسته شد؛ migrate پیش از حذف v1 معماری/ELF/نسخه/checksum اجباری را ثابت می‌کند؛ uninstall پیش از stop آرشیو امن می‌سازد؛ restore sidecarها را ژورنال‌دار swap و در شکست سرویس را برمی‌گرداند؛ rollback دیگر .prev را مصرف نمی‌کند؛ CLI ‏rmd از همان تگ ریلیز نصب‌شده می‌آید نه latest؛ فضای دیسک پیش از stop چک می‌شود؛ tenant حذف‌شده GC با مهلت ۳۰ روز و سقف حجم گرفت.
+- **پول و امنیت**: سفارش درگاه بدون رزرو هم منقضی و پرداخت دیرهنگام به کیف پول برمی‌گردد؛ درگاه غیرفعال‌شده پرداخت معتبر قبلی را گم نمی‌کند؛ /status دامنه مشترک نماینده خنثی و بدون سرور مستر شد؛ بادی بزرگ پیش احراز خوانده نمی‌شود؛ سرریز سقف ترافیک نماینده، برخورد PAYG دو نماینده، مسموم‌سازی stamp/IP نود، ارتقای scope wallet، fingerprint شارژ گروهی و credential در URL وبهوک بسته شدند؛ دانلود بازی با سوییچ کاربر واقعاً باز می‌شود.
+- **بار و خرابی**: heartbeat هر دو پنل config_hash و خواندن نقطه‌ای گرفت و کانفیگ کامل تکراری برنمی‌گردد؛ قفل SQLite/SQL حین ارسال تلگرام نگه داشته نمی‌شود و ارسال ربات سرور بعد از unlock flush می‌شود؛ snapshot پیش-restore هر دو پنل سقف تعداد/حجم و گزارش دیسک گرفت؛ بکاپ هاست جریانی و کم‌حافظه شد؛ DNS miss coalesce و کش منفی کوتاه گرفت؛ کار پس‌زمینه per-tenant و آپ‌استریم بودجه سراسری گرفتند.
+- **خریدار و نماینده**: تمدید اشتراک مادام‌العمر دیگر آن را محدود نمی‌کند؛ وضعیت مینی‌اپ هر دو پنل مؤثر شد (فعال/منقضی/حجم تمام/غیرفعال) و «سرورها: آنلاین» با degraded یا نود غیرفعال دروغ نمی‌گوید؛ نشت دامنه مستر در کارت تحویل نماینده بسته شد؛ فوکوس کپی fallback و تغییر زبان و مینی‌اپ حفظ می‌شود؛ عنوان پورتال انگلیسی و ناوبری موبایل باریک اصلاح شد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.50: eighth audit round. Offline bundle synced and cmp-locked in CI/release, restorable uninstall backups, node staged-downgrade guard, migrate preflight (arch/ELF/version/mandatory checksum), safe uninstall ordering, journaled restore sidecars, non-consuming rollback, release-pinned rmd CLI, disk-space preflight before stop, deleted-tenant GC, gateway order expiry with late-payment wallet refund, disabled-gateway settlement, neutral reseller /status, pre-auth body limits, reseller cap overflow, PAYG cross-reseller collision, node stamp/IP poisoning, wallet scope escalation, bulk-charge fingerprint, webhook URL credentials, working per-client game-download switch, config_hash heartbeats, bot sends outside locks, capped pre-restore snapshots, streaming host backup, DNS miss coalescing, lifetime renew, effective mini-app status and honest server online state, reseller delivery brand leak, focus fixes. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.49
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

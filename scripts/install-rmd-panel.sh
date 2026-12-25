@@ -928,16 +928,22 @@ sync_update_state() {
     fi
     failed_version="$(sed -n 's/.*"failed_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
-    # A deliberate manual update to the failed version clears the
-    # auto-update block for it; any other failed version stays.
-    if [ -n "${failed_version}" ] \
-        && [ "${failed_version}" = "${EXPECTED_PANEL_VERSION:-}" ]; then
+    # Rollback sync overrides: target is the version rolled back
+    # TO and failed_version is the version rolled back FROM, so
+    # state, .prev and the running binary agree afterwards.
+    local target_version="${SYNC_TARGET_VERSION:-${EXPECTED_PANEL_VERSION:-}}"
+    if [ -n "${SYNC_FAILED_VERSION:-}" ]; then
+        failed_version="${SYNC_FAILED_VERSION}"
+    elif [ -n "${failed_version}" ] \
+        && [ "${failed_version}" = "${target_version}" ]; then
+        # A deliberate manual update to the failed version clears
+        # the auto-update block for it; any other stays.
         failed_version=""
     fi
     state_tmp="${INSTALL_DIR}/.update-state.json.tmp-$$"
     {
         printf '{"previous_version":"%s","target_version":"%s","started_at":%s,"previous_sha256":"%s","backup_dir":"%s"' \
-            "${prev_version}" "${EXPECTED_PANEL_VERSION:-}" \
+            "${prev_version}" "${target_version}" \
             "$(date +%s)" "${prev_sha}" "${BACKUP_DIR:-}"
         if [ -n "${failed_version}" ]; then
             printf ',"failed_version":"%s"' "${failed_version}"
@@ -962,10 +968,14 @@ rollback_previous_panel() {
     # cp از روی آن روی فایل دیگری ننویسد.
     [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
         && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ] || return 1
-    local prev_version=""
+    local prev_version="" from_version=""
     if command -v timeout >/dev/null 2>&1; then
         prev_version="$(timeout 5 "${INSTALL_DIR}/rmd-panel.prev" -version 2>/dev/null \
             | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+        if [ -f "${INSTALL_DIR}/rmd-panel" ] && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; then
+            from_version="$(timeout 5 "${INSTALL_DIR}/rmd-panel" -version 2>/dev/null \
+                | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+        fi
     fi
     systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
     local stop_attempt=0
@@ -973,8 +983,18 @@ rollback_previous_panel() {
         && [ "${stop_attempt}" -lt 15 ]; do
         stop_attempt=$((stop_attempt + 1)); sleep 1
     done
-    chmod 0755 "${INSTALL_DIR}/rmd-panel.prev"
-    atomic_replace "${INSTALL_DIR}/rmd-panel.prev" \
+    # Validated COPY, never a move (round 8): atomic_replace of
+    # .prev itself consumed the only rollback binary, so a
+    # second rollback (or the helper's) had nothing to roll
+    # back to and .update-state.json pinned a missing file.
+    local rollback_tmp="${INSTALL_DIR}/.rmd-panel.rollback.new"
+    rm -f "${rollback_tmp}"
+    cp -f "${INSTALL_DIR}/rmd-panel.prev" "${rollback_tmp}" \
+        || { rm -f "${rollback_tmp}"; return 1; }
+    cmp -s "${INSTALL_DIR}/rmd-panel.prev" "${rollback_tmp}" \
+        || { rm -f "${rollback_tmp}"; return 1; }
+    chmod 0755 "${rollback_tmp}"
+    atomic_replace "${rollback_tmp}" \
         "${INSTALL_DIR}/rmd-panel" || return 1
     # Config/env/marker the update migrated or rewrote go back too;
     # the old binary must not boot on the new config.
@@ -1010,7 +1030,14 @@ rollback_previous_panel() {
     # Same identity health as the update itself, expecting the
     # PREVIOUS version: "active" or any HTTP answer does not
     # prove the rolled-back panel serves.
-    panel_health_check "${prev_version}"
+    panel_health_check "${prev_version}" || return 1
+    # Keep .update-state.json in sync with the preserved .prev
+    # and the binary now running; a stale state made the next
+    # helper rollback refuse the (correct) .prev.
+    HAD_PREV_BINARY=1 SYNC_TARGET_VERSION="${prev_version}" \
+        SYNC_FAILED_VERSION="${from_version}" sync_update_state \
+        || warn "پنل به نسخهٔ قبلی برگشت و سالم است، ولی همگام‌سازی .update-state.json ناموفق بود؛ برگشت بعدی از داخل پنل ممکن است رد شود."
+    return 0
 }
 
 # Root update helper for in-panel update/rollback. The daemon
@@ -1356,6 +1383,23 @@ rollback)
     fi
     systemctl restart rmd-panel >/dev/null 2>&1 || true
     if health "${prev_version}"; then
+        # Sync .update-state.json with the preserved .prev (the
+        # staged copy above never consumed it) and the version
+        # now running; failed_version is the one rolled back
+        # from, so auto-update does not retry it silently.
+        prev_sha="$(sha256sum "${prev}" | awk '{print $1}')"
+        state_tmp="${INSTALL_DIR}/.update-state.json.tmp-$$"
+        if [ "${#prev_sha}" -eq 64 ] && {
+            printf '{"previous_version":"%s","target_version":"%s","started_at":%s,"previous_sha256":"%s","backup_dir":"%s","failed_version":"%s"}\n' \
+                "${prev_version}" "${prev_version}" "$(date +%s)" \
+                "${prev_sha}" "${backup_dir}" "${current_version}"
+        } > "${state_tmp}"; then
+            chmod 0600 "${state_tmp}"
+            chown rmd-panel:rmd-panel "${state_tmp}" 2>/dev/null || true
+            atomic_replace "${state_tmp}" "${INSTALL_DIR}/.update-state.json" || true
+        else
+            rm -f "${state_tmp}"
+        fi
         rm -rf "${keep_dir}"
         rm -f "${PROCESSING}" "${OPERATION}"
         exit 0
@@ -1864,6 +1908,38 @@ fi
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0750 "${INSTALL_DIR}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 "${INSTALL_DIR}/certs"
 install -d -o root -g "${SERVICE_USER}" -m 0750 "${ENV_DIR}"
+
+# فضای دیسک لازم پیش از بکاپ و توقف سرویس محاسبه می‌شود (دور ۸):
+# بکاپ pre-update (کانفیگ+دیتابیس+WAL/SHM+کلید) + کپی .prev +
+# باینری تازه + حاشیه. کشف پر بودن دیسک بعد از stop یعنی پنل
+# خاموش و آپدیت نیمه‌کاره؛ اینجا هنوز هیچ چیزی تغییر نکرده است.
+require_update_disk_space() {
+    local need_kb=65536 f kb free_kb dest
+    for f in "${INSTALL_DIR}/config.json" "${ENV_FILE}" \
+             "${INSTALL_DIR}/data.db" "${INSTALL_DIR}/data.db-wal" \
+             "${INSTALL_DIR}/data.db-shm" "${INSTALL_DIR}/master.key" \
+             "${INSTALL_DIR}/version.json" \
+             "${INSTALL_DIR}/default-node.desired" \
+             "${INSTALL_DIR}/rmd-panel" "${TMP_BIN}"; do
+        if [ -f "${f}" ] && [ ! -L "${f}" ]; then
+            kb="$(du -sk "${f}" 2>/dev/null | awk '{print $1}')"
+            case "${kb}" in ''|*[!0-9]*) kb=0 ;; esac
+            need_kb=$((need_kb + kb))
+        fi
+    done
+    dest="${INSTALL_DIR}"
+    [ -d "${dest}" ] || dest="/opt"
+    free_kb="$(df -Pk "${dest}" 2>/dev/null | awk 'NR==2 {print $4}')"
+    case "${free_kb}" in
+        ''|*[!0-9]*)
+            warn "فضای آزاد دیسک خوانده نشد؛ ادامه با احتیاط." ;;
+        *)
+            if [ "${free_kb}" -lt "${need_kb}" ]; then
+                die "فضای آزاد دیسک برای بکاپ و آپدیت کافی نیست (حدود ${need_kb}KB لازم، ${free_kb}KB آزاد). سرویس متوقف نشد و چیزی تغییر نکرد؛ فضا آزاد کنید و دوباره اجرا کنید."
+            fi ;;
+    esac
+}
+require_update_disk_space
 
 # بکاپ کانفیگ/env نصب موجود همین حالا و قبل از مهاجرت کانفیگ (بخش ۶) و
 # بازنویسی env (بخش ۷) گرفته می‌شود تا بکاپ pre-update وضعیت واقعی
@@ -2501,17 +2577,31 @@ info "════════════════════════�
 # دستور مدیریت rmd به‌صورت اتمیک: دانلود در فایل موقت همان پوشه،
 # بررسی syntax، بعد rename؛ دانلود ناقص دستور فعلی را خراب نمی‌کند.
 install_rmd_cli() {
-    local tmp=""
+    # Pin the CLI to the release this operation installed
+    # (round 8): fetching rmd.sh + SHA256SUMS.txt from
+    # "latest" could pair a newer CLI with the panel binary
+    # just installed (or race a release flip between the two
+    # fetches). One tag, one sums fetch, both files from it.
+    local tag="${EXPECTED_PANEL_VERSION:-}"
+    if [ -z "${tag}" ] && [ -f "${INSTALL_DIR}/rmd-panel" ]; then
+        tag="$(timeout 5 "${INSTALL_DIR}/rmd-panel" -version 2>/dev/null \
+            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    fi
+    case "${tag}" in
+        v[0-9]*.[0-9]*.[0-9]*) : ;;
+        *) return 1 ;;
+    esac
+    local base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
+    local tmp="" sums="" want="" got=""
     tmp="$(mktemp /usr/local/bin/.rmd.XXXXXX 2>/dev/null || true)"
     [ -n "${tmp}" ] || return 1
-    local sums="" want="" got=""
     sums="$(mktemp /tmp/.rmd-sums.XXXXXX 2>/dev/null || true)"
     if [ -n "${sums}" ] \
-        && curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/SHA256SUMS.txt -o "${sums}" 2>/dev/null; then
+        && curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
         want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "rmd.sh") print $1 }' "${sums}")"
     fi
     [ -n "${sums}" ] && rm -f "${sums}"
-    if curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
+    if curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
         && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null \
         && [ "${#want}" -eq 64 ] \
         && got="$(sha256sum "${tmp}" | awk '{print $1}')" \

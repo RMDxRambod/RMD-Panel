@@ -549,6 +549,21 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 // a DB read error must never become an empty snapshot, which the
 // node would apply as "every tenant/client deleted".
 func (ws *WebServer) gatewayConfigErr(g *database.Gateway, now int64) (map[string]any, error) {
+	config, _, err := ws.gatewayConfigErrBoundary(g, now)
+	return config, err
+}
+
+// gatewayConfigErrBoundary also returns the next time-driven flip
+// inside the snapshot (client/reseller expiry, trial end): the
+// heartbeat hash cache is valid until then or a version bump,
+// whichever comes first (round 8).
+func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (map[string]any, int64, error) {
+	boundary := now + 24*3600
+	noteBoundary := func(at int64) {
+		if at > now && at < boundary {
+			boundary = at
+		}
+	}
 	approval := g.ApprovalStatus
 	if approval == "" {
 		approval = database.GatewayAwaitingJoin
@@ -584,11 +599,11 @@ func (ws *WebServer) gatewayConfigErr(g *database.Gateway, now int64) (map[strin
 		planDefs = ws.planDefinitions()
 		resellers, err := ws.db.ListResellers()
 		if err != nil {
-			return nil, fmt.Errorf("list resellers for gateway config: %w", err)
+			return nil, boundary, fmt.Errorf("list resellers for gateway config: %w", err)
 		}
 		wallets, err := ws.db.ListResellerWallets()
 		if err != nil {
-			return nil, fmt.Errorf("list wallets for gateway config: %w", err)
+			return nil, boundary, fmt.Errorf("list wallets for gateway config: %w", err)
 		}
 		resellerByID := map[string]*database.Reseller{}
 		for i := range resellers {
@@ -598,13 +613,19 @@ func (ws *WebServer) gatewayConfigErr(g *database.Gateway, now int64) (map[strin
 		for i := range wallets {
 			walletByID[wallets[i].ResellerID] = &wallets[i]
 		}
+		for i := range resellers {
+			noteBoundary(resellers[i].ExpiresAt)
+		}
+		for i := range wallets {
+			noteBoundary(wallets[i].TrialEndsAt)
+		}
 		clients, err := ws.db.ListClientsRaw()
 		if err != nil {
-			return nil, fmt.Errorf("list clients for gateway config: %w", err)
+			return nil, boundary, fmt.Errorf("list clients for gateway config: %w", err)
 		}
 		logical, err := ws.db.ListLogicalNodes(g.ID)
 		if err != nil {
-			return nil, fmt.Errorf("list logical nodes for gateway config: %w", err)
+			return nil, boundary, fmt.Errorf("list logical nodes for gateway config: %w", err)
 		}
 		// Group once: scanning every client per logical node was
 		// O(nodes x clients) on every heartbeat.
@@ -650,6 +671,7 @@ func (ws *WebServer) gatewayConfigErr(g *database.Gateway, now int64) (map[strin
 				var expires int64
 				if !c.ExpiresAt.IsZero() {
 					expires = c.ExpiresAt.Unix()
+					noteBoundary(expires)
 				}
 				users = append(users, map[string]any{
 					"user_id": c.ID, "username": c.Name, "node_id": node.ID,
@@ -752,7 +774,7 @@ func (ws *WebServer) gatewayConfigErr(g *database.Gateway, now int64) (map[strin
 			"acme_domain": g.ACMEDomain, "acme_email": g.ACMEEmail,
 			"acme_seq": g.ACMESeq,
 		},
-	}, nil
+	}, boundary, nil
 }
 
 // downloadEnabledFor derives the tenant download policy from the
@@ -892,8 +914,8 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	if rep.Domain != "" {
 		g.LastReportedDomain = rep.Domain
 	}
-	if rep.PublicIP != "" {
-		g.LastReportedIP = rep.PublicIP
+	if ip := canonicalNodeIP(rep.PublicIP); ip != "" {
+		g.LastReportedIP = ip
 	}
 	if rep.KeyFingerprint != "" {
 		g.KeyFingerprint = rep.KeyFingerprint
@@ -1443,30 +1465,61 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		byTenant[logical[i].ID] = &logical[i]
 	}
 	stale := rep.ConfigVersion > 0 && rep.ConfigVersion < gateway.ConfigVersion
-	// Load the client set once (only when usage was reported).
+	// Point-read only the reported clients (round 8): the old path
+	// decrypted every client record on every heartbeat, and built
+	// the IP-owner map from all of them. Ownership now comes from
+	// the blind IP index (database.ClientIPOwners).
 	var clientByID map[string]*database.Client
-	ipOwner := map[string]string{}
-	needClients := false
-	for _, t := range rep.Tenants {
-		if len(t.ClientUsage) > 0 && byTenant[t.TenantID] != nil {
-			needClients = true
+	reportedIPs := map[string][]string{} // clientID -> sanitized IPs
+	{
+		var ids []string
+		for _, t := range rep.Tenants {
+			if byTenant[t.TenantID] == nil {
+				continue
+			}
+			for _, cu := range t.ClientUsage {
+				ids = append(ids, cu.ID)
+			}
+		}
+		if len(ids) > 0 {
+			loaded, err := ws.db.GetClientsRawByIDs(ids)
+			if err != nil {
+				log.Printf("[Node] heartbeat client lookup failed: %v", err)
+				nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+				return
+			}
+			clientByID = loaded
 		}
 	}
-	if needClients {
-		allClients, err := ws.db.ListClientsRaw()
-		if err != nil {
-			log.Printf("[Node] heartbeat client lookup failed: %v", err)
-			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
-			return
-		}
-		clientByID = make(map[string]*database.Client, len(allClients))
-		for i := range allClients {
-			clientByID[allClients[i].ID] = &allClients[i]
-			for _, ip := range allClients[i].AllowedIPs {
-				if _, taken := ipOwner[ip]; !taken {
-					ipOwner[ip] = allClients[i].ID
-				}
+	ipOwner := map[string]string{}
+	if !stale && len(clientByID) > 0 {
+		var candidates []string
+		for _, t := range rep.Tenants {
+			node := byTenant[t.TenantID]
+			if node == nil {
+				continue
 			}
+			for _, cu := range t.ClientUsage {
+				client := clientByID[cu.ID]
+				if client == nil || client.NodeID != node.ID || cu.AllowedIPs == nil {
+					continue
+				}
+				ips := sanitizeReportedIPs(cu.AllowedIPs, client.MaxClients)
+				if len(cu.AllowedIPs) > 0 && len(ips) == 0 {
+					continue // all garbage: never unbind on a bad report
+				}
+				reportedIPs[cu.ID] = ips
+				candidates = append(candidates, ips...)
+			}
+		}
+		if len(candidates) > 0 {
+			owners, err := ws.db.ClientIPOwners(candidates)
+			if err != nil {
+				log.Printf("[Node] heartbeat IP owner lookup failed: %v", err)
+				nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+				return
+			}
+			ipOwner = owners
 		}
 	}
 	var changedClients []database.Client
@@ -1506,28 +1559,18 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				client.TrafficUsedBytes = cu.TrafficUsedBytes
 				changed = true
 			}
-			if cu.TrafficResetAt > client.TrafficManualResetAt {
-				client.TrafficManualResetAt = cu.TrafficResetAt
-				client.TrafficUsedBytes = cu.TrafficUsedBytes
+			// Stamp hygiene (round 8): only a stamp inside
+			// (0, now+skew] is believed; a poisoned stored stamp
+			// is repaired instead of blocking resets forever.
+			if applyReportedTrafficReset(client, cu.TrafficResetAt, cu.TrafficUsedBytes, now) {
 				changed = true
 			}
-			if !stale && cu.AllowedIPs != nil {
-				capIPs := client.MaxClients
-				ips := cu.AllowedIPs
-				if capIPs > 1 {
-					if len(ips) > capIPs {
-						ips = ips[:capIPs]
-					}
-				} else if len(ips) > 1 {
-					ips = ips[:1]
-				}
+			if ips, ok := reportedIPs[cu.ID]; ok && !stale {
 				dup := false
 				for _, ip := range ips {
-					if ip != "" {
-						if owner, taken := ipOwner[ip]; taken && owner != client.ID {
-							dup = true
-							break
-						}
+					if owner, taken := ipOwner[ip]; taken && owner != client.ID {
+						dup = true
+						break
 					}
 				}
 				if dup {
@@ -2132,8 +2175,12 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 		if in.Enabled != nil {
 			g.Enabled = *in.Enabled
 		}
+		if ip := strings.TrimSpace(in.ServerIP); ip != "" && canonicalNodeIP(ip) == "" {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "server_ip is not a valid IP address")
+			return
+		}
 		g.Domain = strings.ToLower(strings.TrimSpace(in.Domain))
-		g.ServerIP = strings.TrimSpace(in.ServerIP)
+		g.ServerIP = canonicalNodeIP(in.ServerIP)
 		g.GuidePrimary, g.GuideSecondary = in.GuidePrimary, in.GuideSecondary
 		g.GuideDoHURL, g.GuidePublicIP = in.GuideDoHURL, in.GuidePublicIP
 		if err := ws.saveGatewayBump(g, now); err != nil {

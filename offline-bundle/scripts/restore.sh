@@ -9,6 +9,7 @@ import hashlib
 import json
 import signal
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -26,6 +27,26 @@ parser.add_argument('--rmd-panel', action='store_true', help='restore into the R
 parser.add_argument('--legacy', action='store_true', help='restore into the legacy /opt/whiteprivatedns layout (service whiteprivatedns)')
 args = parser.parse_args()
 NAMES = ('config.json', 'data.db', 'master.key', 'certs')
+# Round 8: an uninstall/rmd backup also carries the SQLite
+# sidecars and version.json, and a complete backup carries the
+# panel sidecars. They are part of the same atomic swap: leaving
+# the fresh install's data.db-wal beside the restored data.db
+# would replay another database's WAL into it, and leaving its
+# admin-path.txt/.update-state.json/.prev/default-node.desired
+# beside restored data points operators and rollback at the
+# wrong install. Sidecars/WAL absent from the archive are
+# therefore REMOVED (journaled + in the pre-restore backup),
+# never left stale; version.json absent keeps the installed
+# binary's own file.
+EXTRA_NAMES = ('data.db-wal', 'data.db-shm', 'version.json',
+               'admin-path.txt', '.update-state.json',
+               'default-node.desired', 'rmd-panel.prev',
+               'whiteprivatedns.prev')
+ALL_NAMES = NAMES + EXTRA_NAMES
+REMOVE_IF_ABSENT = ('data.db-wal', 'data.db-shm', 'admin-path.txt',
+                    '.update-state.json', 'default-node.desired',
+                    'rmd-panel.prev', 'whiteprivatedns.prev')
+PREV_NAMES = ('rmd-panel.prev', 'whiteprivatedns.prev')
 MAX_BYTES = 2 * 1024**3
 MAX_MEMBERS = 10000
 
@@ -101,7 +122,7 @@ def stage_archive(archive, stage):
             parts = name.split('/')
             if any(part in ('', '.', '..') for part in parts) or '\\' in name:
                 fail('Archive contains an unsafe path.')
-            if parts[0] not in NAMES or (len(parts) > 1 and parts[0] != 'certs'):
+            if parts[0] not in ALL_NAMES or (len(parts) > 1 and parts[0] != 'certs'):
                 fail('Not an uninstall backup: unexpected archive member.')
             if name in seen:
                 fail('Archive contains duplicate members.')
@@ -174,6 +195,62 @@ def stage_archive(archive, stage):
             with (stage / 'config.json').open() as config:
                 if not isinstance(json.load(config), dict):
                     fail('config.json must contain a JSON object.')
+        # Validate every extra before anything is touched: a
+        # torn WAL, a non-JSON version/state file or a fake
+        # .prev must fail --check, not the swap.
+        wal = stage / 'data.db-wal'
+        if wal.exists() and wal.stat().st_size:
+            with wal.open('rb') as fh:
+                if fh.read(4) not in (b'\x37\x7f\x06\x82',
+                                      b'\x37\x7f\x06\x83'):
+                    fail('data.db-wal is not a SQLite WAL file.')
+        if (stage / 'version.json').exists():
+            with (stage / 'version.json').open() as fh:
+                meta = json.load(fh)
+            if not isinstance(meta, dict) or not re.fullmatch(
+                    r'[0-9]+\.[0-9]+\.[0-9]+',
+                    str(meta.get('version') or '')):
+                fail('version.json must be a JSON object with a '
+                     'semver version.')
+        if (stage / 'admin-path.txt').exists():
+            admin = (stage / 'admin-path.txt').read_text(
+                encoding='utf-8', errors='strict').strip()
+            if not re.fullmatch(r'[0-9a-f]{16}', admin):
+                fail('admin-path.txt must contain one 16-hex admin path.')
+        if (stage / 'default-node.desired').exists():
+            desired = (stage / 'default-node.desired').read_text(
+                encoding='utf-8', errors='strict').strip()
+            if desired not in ('on', 'off'):
+                fail('default-node.desired must contain on or off.')
+        state_file = stage / '.update-state.json'
+        prevs = [name for name in PREV_NAMES if (stage / name).exists()]
+        if len(prevs) > 1:
+            fail('Backup contains both panel and legacy .prev binaries.')
+        for name in prevs:
+            with (stage / name).open('rb') as fh:
+                if fh.read(4) != b'\x7fELF':
+                    fail(name + ' is not an ELF binary.')
+            if not (stage / name).stat().st_size:
+                fail(name + ' must not be empty.')
+        if state_file.exists():
+            with state_file.open() as fh:
+                update_state = json.load(fh)
+            if not isinstance(update_state, dict):
+                fail('.update-state.json must contain a JSON object.')
+            want = str(update_state.get('previous_sha256') or '')
+            if want and not re.fullmatch(r'[0-9a-f]{64}', want):
+                fail('.update-state.json previous_sha256 is malformed.')
+            if want:
+                # State and .prev are one rollback pair: a state
+                # pinning a checksum whose binary is absent (or
+                # different) would make rollback refuse or, worse,
+                # verify the wrong binary after restore.
+                if not prevs:
+                    fail('.update-state.json pins a .prev checksum '
+                         'but the backup has no .prev binary.')
+                if sha256_file(stage / prevs[0]) != want:
+                    fail('.prev binary does not match '
+                         '.update-state.json previous_sha256.')
     private_tree(stage)
 
 
@@ -262,12 +339,21 @@ def run():
             os.close(dir_lock_fd)
             fail('Another install/update/restore operation is already '
                  'running for this install; nothing was changed.')
-        for name in NAMES:
+        for name in ALL_NAMES:
             path = target / name
             if path.exists() or path.is_symlink():
                 plain_tree(path)
                 if (name == 'certs') != path.is_dir():
                     fail('Destination has an unexpected file type.')
+        if not data_only:
+            # A .prev for the other layout is not this install's
+            # rollback binary; restoring it would plant a stale,
+            # unverifiable binary beside this service.
+            wrong_prev = ('whiteprivatedns.prev' if use_rmd
+                          else 'rmd-panel.prev')
+            if (staged / wrong_prev).exists():
+                fail('Backup .prev binary (' + wrong_prev + ') does '
+                     'not match the restore layout; nothing changed.')
         if not data_only:
             if not (target / binary).is_file():
                 fail('Install the ' + binary + ' binary before restoring.')
@@ -275,7 +361,7 @@ def run():
             if state != 'loaded':
                 fail('Install the ' + service + ' systemd service before restoring.')
         print('Target: ' + str(target), flush=True)
-        print('Replaces archived data and settings. Missing optional config/certs are left unchanged.', flush=True)
+        print('Replaces archived data and settings. Missing optional config/certs are left unchanged; stale WAL/sidecars absent from the archive are removed.', flush=True)
         if data_only:
             print('Data-only mode: no service control. Ensure nothing is using this directory.', flush=True)
         if not args.yes:
@@ -287,6 +373,31 @@ def run():
                         fail('Cancelled; no destination files changed.')
             except OSError:
                 fail('No terminal available. Use --yes only after reviewing the backup and target.')
+        # Disk space BEFORE stopping (and before staging copies):
+        # the pre-restore backup (current set, uncompressed
+        # estimate) plus the incoming copy must fit, or the
+        # service stays up and nothing changes. A full disk
+        # discovered after the stop used to leave the panel down.
+        def tree_bytes(root):
+            total = 0
+            for path in [root, *root.rglob('*')]:
+                if path.is_file() and not path.is_symlink():
+                    total += path.stat().st_size
+            return total
+        backup_dest = target.parent if data_only else Path('/root')
+        current_bytes = sum(tree_bytes(target / name)
+                            for name in ALL_NAMES
+                            if (target / name).exists())
+        incoming_bytes = tree_bytes(staged)
+        margin = 16 * 1024 * 1024
+        for dest, needed in ((target.parent, incoming_bytes + margin),
+                             (backup_dest, current_bytes + margin)):
+            free = shutil.disk_usage(dest).free
+            if free < needed:
+                fail('Not enough free disk space on ' + str(dest)
+                     + ': need about ' + str(needed) + ' bytes, have '
+                     + str(free) + '; service was not stopped and '
+                     'nothing was changed.')
         # Prepare on the destination filesystem so each replacement is a rename.
         with tempfile.TemporaryDirectory(prefix='.whiteprivatedns-restore-', dir=target.parent) as work:
             work = Path(work)
@@ -303,77 +414,122 @@ def run():
                     os.chown(path, owner.st_uid, owner.st_gid)
             original = work / 'original'
             original.mkdir(mode=0o700)
-            if not data_only:
-                subprocess.run(['systemctl', 'stop', service], check=True)
-                state = subprocess.check_output(['systemctl', 'show', service, '--property=ActiveState', '--value'], text=True).strip()
-                if state not in ('inactive', 'failed'):
-                    fail('Service did not stop; no data was replaced.')
+            for name in PREV_NAMES:
+                if (incoming / name).exists():
+                    (incoming / name).chmod(0o755)
             backup_dir = target.parent if data_only else Path('/root')
-            fd, backup = tempfile.mkstemp(prefix='whiteprivatedns-before-restore-', suffix='.tar.gz', dir=backup_dir)
-            os.close(fd)
-            with tarfile.open(backup, 'w:gz', dereference=False) as out:
-                for name in NAMES:
-                    if (target / name).exists():
-                        out.add(target / name, arcname=name)
-            os.chmod(backup, 0o600)
-            with open(backup, 'rb') as fh:
-                os.fsync(fh.fileno())
-            fsync_dir(Path(backup_dir))
-            with tarfile.open(backup, 'r:gz') as check:
-                for member in check:
-                    if member.isfile():
-                        with check.extractfile(member) as fh:
-                            while fh.read(1024 * 1024):
-                                pass
-            print('Current state backup: ' + backup, flush=True)
-            print('Archive SHA-256: ' + sha256_file(args.archive), flush=True)
-            state = {"target": str(target), "archive": str(args.archive),
-                     "archive_sha256": sha256_file(args.archive),
-                     "pre_restore_backup": backup,
-                     "moved": [], "installed": []}
-            write_journal(journal, state)
-            moved = []
-            installed = []
+            was_active = False
+            stopped = False
+            if not data_only:
+                was_active = subprocess.run(
+                    ['systemctl', 'is-active', '--quiet', service]
+                ).returncode == 0
             try:
-                for name in NAMES:
-                    if not (incoming / name).exists():
-                        continue
-                    if (target / name).exists():
-                        os.replace(target / name, original / name)
-                        moved.append(name)
-                        state["moved"] = list(moved)
-                        write_journal(journal, state)
-                    os.replace(incoming / name, target / name)
-                    installed.append(name)
-                    state["installed"] = list(installed)
-                    write_journal(journal, state)
-                    fsync_dir(target)
-            except BaseException:
-                signal.signal(signal.SIGINT, signal.SIG_IGN)
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                if not data_only:
+                    subprocess.run(['systemctl', 'stop', service],
+                                   check=True)
+                    stopped = True
+                    state = subprocess.check_output(['systemctl', 'show', service, '--property=ActiveState', '--value'], text=True).strip()
+                    if state not in ('inactive', 'failed'):
+                        fail('Service did not stop; no data was replaced.')
+                fd, backup = tempfile.mkstemp(prefix='whiteprivatedns-before-restore-', suffix='.tar.gz', dir=backup_dir)
+                os.close(fd)
+                with tarfile.open(backup, 'w:gz', dereference=False) as out:
+                    for name in ALL_NAMES:
+                        if (target / name).exists():
+                            out.add(target / name, arcname=name)
+                os.chmod(backup, 0o600)
+                with open(backup, 'rb') as fh:
+                    os.fsync(fh.fileno())
+                fsync_dir(Path(backup_dir))
+                with tarfile.open(backup, 'r:gz') as check:
+                    for member in check:
+                        if member.isfile():
+                            with check.extractfile(member) as fh:
+                                while fh.read(1024 * 1024):
+                                    pass
+                print('Current state backup: ' + backup, flush=True)
+                print('Archive SHA-256: ' + sha256_file(args.archive), flush=True)
+                state = {"target": str(target), "archive": str(args.archive),
+                         "archive_sha256": sha256_file(args.archive),
+                         "pre_restore_backup": backup,
+                         "moved": [], "installed": [], "removed": []}
+                write_journal(journal, state)
+                moved = []
+                installed = []
+                removed = []
                 try:
-                    for name in reversed(installed):
-                        path = target / name
-                        if path.is_dir():
-                            shutil.rmtree(path)
-                        else:
-                            path.unlink()
-                    for name in moved:
-                        os.replace(original / name, target / name)
+                    for name in ALL_NAMES:
+                        if not (incoming / name).exists():
+                            if name in REMOVE_IF_ABSENT and \
+                                    (target / name).exists():
+                                # Stale WAL/sidecar of the fresh
+                                # install: journaled removal in
+                                # the same swap (pre-restore
+                                # backup above holds it).
+                                os.replace(target / name,
+                                           original / name)
+                                moved.append(name)
+                                removed.append(name)
+                                state["moved"] = list(moved)
+                                state["removed"] = list(removed)
+                                write_journal(journal, state)
+                                fsync_dir(target)
+                            continue
+                        if (target / name).exists():
+                            os.replace(target / name, original / name)
+                            moved.append(name)
+                            state["moved"] = list(moved)
+                            write_journal(journal, state)
+                        os.replace(incoming / name, target / name)
+                        installed.append(name)
+                        state["installed"] = list(installed)
+                        write_journal(journal, state)
+                        fsync_dir(target)
                 except BaseException:
-                    # Keep the journal: rollback itself was interrupted
-                    # or incomplete and the next run must not proceed
-                    # as if nothing happened.
-                    recovery = Path(tempfile.mkdtemp(prefix='whiteprivatedns-restore-recovery-', dir=target.parent))
-                    os.replace(original, recovery / 'original')
-                    print('Rollback incomplete. Original files retained at: ' + str(recovery), file=sys.stderr)
-                    print('Complete pre-restore archive: ' + backup, file=sys.stderr)
+                    signal.signal(signal.SIGINT, signal.SIG_IGN)
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    try:
+                        for name in reversed(installed):
+                            path = target / name
+                            if path.is_dir():
+                                shutil.rmtree(path)
+                            else:
+                                path.unlink()
+                        for name in moved:
+                            os.replace(original / name, target / name)
+                    except BaseException:
+                        # Keep the journal: rollback itself was interrupted
+                        # or incomplete and the next run must not proceed
+                        # as if nothing happened.
+                        recovery = Path(tempfile.mkdtemp(prefix='whiteprivatedns-restore-recovery-', dir=target.parent))
+                        os.replace(original, recovery / 'original')
+                        print('Rollback incomplete. Original files retained at: ' + str(recovery), file=sys.stderr)
+                        print('Complete pre-restore archive: ' + backup, file=sys.stderr)
+                        raise
+                    journal.unlink(missing_ok=True)
+                    fsync_dir(journal.parent)
                     raise
                 journal.unlink(missing_ok=True)
                 fsync_dir(journal.parent)
+            except BaseException:
+                # Pre-swap failure (stop/backup/journal) or a swap
+                # failure whose rollback completed: the previous
+                # install is intact, so a service that was running
+                # is restarted automatically instead of being left
+                # down. If rollback was incomplete the journal
+                # still exists and the service stays stopped.
+                if stopped and was_active and not journal.exists():
+                    if subprocess.run(['systemctl', 'start', service]).returncode == 0:
+                        print(service + ' was restarted; the previous '
+                              'install is running again.', flush=True)
+                    else:
+                        print('WARNING: ' + service + ' could not be '
+                              'restarted automatically; check: '
+                              'systemctl status ' + service,
+                              file=sys.stderr)
                 raise
-            journal.unlink(missing_ok=True)
-            fsync_dir(journal.parent)
+
         print('Restore complete. Database and key were both restored; retain backups until the application has been checked.')
         if not data_only:
             print(service + ' is STOPPED. Check restored domains, ports and firewall rules, then run: systemctl start ' + service)
@@ -390,6 +546,6 @@ try:
     run()
 except (Exception, KeyboardInterrupt) as exc:
     print('Restore failed: ' + str(exc), file=sys.stderr)
-    print('If service shutdown was reached, the panel service remains stopped. Do not start it until the error is resolved.', file=sys.stderr)
+    print('If the swap could not be rolled back, the panel service remains stopped and the restore journal was kept; otherwise a previously running service was restarted.', file=sys.stderr)
     sys.exit(1)
 PY

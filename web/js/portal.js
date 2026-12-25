@@ -85,6 +85,18 @@
   // http. The textarea is positioned off-screen rather than hidden because a
   // display:none or visibility:hidden element cannot be selected.
   function legacyCopy(text) {
+    // The throwaway textarea steals focus (and the text selection)
+    // from whatever the subscriber was on; removing it dropped
+    // focus to <body>. Remember and restore both.
+    var prev = document.activeElement;
+    var selStart = null;
+    var selEnd = null;
+    if (prev && (prev.tagName === 'INPUT' || prev.tagName === 'TEXTAREA')) {
+      try {
+        selStart = prev.selectionStart;
+        selEnd = prev.selectionEnd;
+      } catch (e) { /* some input types have no selection */ }
+    }
     var ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
@@ -101,6 +113,12 @@
       ok = false;
     }
     document.body.removeChild(ta);
+    if (prev && prev !== document.body && document.contains(prev) && prev.focus) {
+      prev.focus({ preventScroll: true });
+      if (selStart !== null && prev.setSelectionRange) {
+        try { prev.setSelectionRange(selStart, selEnd); } catch (e) { /* ignore */ }
+      }
+    }
     return ok;
   }
 

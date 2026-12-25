@@ -124,7 +124,23 @@ func joinChatRef(chat string) any {
 	return chat
 }
 
+// channelMemberCache short-caches positive membership answers so
+// the join gate does not put a Telegram round trip under
+// salesBotMu on every message (round 9). Negatives are not cached:
+// a user who just joined must pass immediately.
+var channelMemberCache = struct {
+	sync.Mutex
+	entries map[string]time.Time
+}{entries: map[string]time.Time{}}
+
 func (rt *salesBotRuntime) isChannelMember(chat string, userID int64) (bool, string) {
+	key := rt.bot.Token + "|" + strings.TrimSpace(chat) + "|" + strconv.FormatInt(userID, 10)
+	channelMemberCache.Lock()
+	if until, ok := channelMemberCache.entries[key]; ok && time.Now().Before(until) {
+		channelMemberCache.Unlock()
+		return true, "member"
+	}
+	channelMemberCache.Unlock()
 	var res struct {
 		Status string `json:"status"`
 	}
@@ -135,6 +151,12 @@ func (rt *salesBotRuntime) isChannelMember(chat string, userID int64) (bool, str
 	}
 	switch res.Status {
 	case "creator", "administrator", "member", "restricted":
+		channelMemberCache.Lock()
+		if len(channelMemberCache.entries) > 4096 {
+			channelMemberCache.entries = map[string]time.Time{}
+		}
+		channelMemberCache.entries[key] = time.Now().Add(60 * time.Second)
+		channelMemberCache.Unlock()
 		return true, res.Status
 	}
 	return false, res.Status
@@ -300,10 +322,10 @@ func (rt *salesBotRuntime) react(chatID, messageID int64, section string) {
 	if emoji == "" || !allowedReactions[emoji] || messageID == 0 {
 		return
 	}
-	_ = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "setMessageReaction", map[string]any{
+	_ = rt.telegramSend("setMessageReaction", map[string]any{
 		"chat_id": chatID, "message_id": messageID,
 		"reaction": []map[string]any{{"type": "emoji", "emoji": emoji}},
-	}, nil)
+	})
 }
 
 func (rt *salesBotRuntime) notifyNewUser(u *salesBotUser) {
@@ -441,7 +463,7 @@ func (rt *salesBotRuntime) sendDailyReport(force bool) int {
 		if topic := shop.ReportTopics["buy"]; topic != 0 {
 			payload["message_thread_id"] = topic
 		}
-		if rt.ws.telegramCall(rt.ctx, rt.bot.Token, "sendMessage", payload, nil) == nil {
+		if rt.telegramSend("sendMessage", payload) == nil {
 			sent++
 		}
 	}
@@ -524,8 +546,8 @@ func (rt *salesBotRuntime) postTrustPurchase(order *salesBotOrder) {
 	if order.Kind == "panel" || order.Kind == "panel_wallet" {
 		text = fmt.Sprintf("✅ یک پنل نمایندگی فعال/شارژ شد\nمبلغ: %s تومان", sbFormatPrice(order.Price, "fa"))
 	}
-	_ = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "sendMessage",
-		map[string]any{"chat_id": joinChatRef(shop.TrustChat), "text": text}, nil)
+	_ = rt.telegramSend("sendMessage",
+		map[string]any{"chat_id": joinChatRef(shop.TrustChat), "text": text})
 }
 
 // reportToGroup sends an order/ticket/error notice to the report
@@ -539,7 +561,7 @@ func (rt *salesBotRuntime) reportToGroup(topic, text string) {
 	if id := shop.ReportTopics[topic]; id != 0 {
 		payload["message_thread_id"] = id
 	}
-	_ = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "sendMessage", payload, nil)
+	_ = rt.telegramSend("sendMessage", payload)
 }
 
 // --- banners (data URL -> real photo) ---------------------------------------

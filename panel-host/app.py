@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
@@ -2387,6 +2388,8 @@ _EXTRA_INDEXES = (
     "ON gateways(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_nodes_created "
     "ON nodes(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_telegram_updates_processed "
+    "ON telegram_updates(processed_at)",
 )
 
 
@@ -4506,7 +4509,8 @@ def _notification_backoff(attempts, now):
 
 
 def notify_admin(app, conn, event, text, subject_id="",
-                 throttle_seconds=0, transport=None):
+                 throttle_seconds=0, transport=None,
+                 commit_before_send=False):
     """Queue + try to send an admin notification. Caller commits.
 
     Sent to Rambod's Telegram via the sales-bot settings when a token
@@ -4547,6 +4551,10 @@ def notify_admin(app, conn, event, text, subject_id="",
             "next_retry_at=? WHERE id=?",
             (_notification_backoff(1, now), notification_id))
         return notification_id
+    if commit_before_send:
+        # Periodic callers: the queued row is the claim; commit
+        # it so the Telegram call holds no SQLite write lock.
+        conn.commit()
     try:
         send_telegram_text(
             settings["token"], recipient, text,
@@ -4559,6 +4567,8 @@ def notify_admin(app, conn, event, text, subject_id="",
             (str(exc)[:300], _notification_backoff(1, now),
              notification_id))
         record_bot_status(conn, "error", str(exc), now=now)
+        if commit_before_send:
+            conn.commit()
         logger.warning("admin notification %s failed: %s",
                        event, str(exc)[:200])
         return notification_id
@@ -4566,6 +4576,8 @@ def notify_admin(app, conn, event, text, subject_id="",
         "UPDATE admin_notifications SET status='sent',sent_at=?,"
         "attempts=attempts+1 WHERE id=?",
         (now, notification_id))
+    if commit_before_send:
+        conn.commit()
     return notification_id
 
 
@@ -4717,8 +4729,14 @@ def process_node_monitoring(app, conn, transport=None):
         else:
             set_setting(conn, key, wanted)
             continue
+        # Claim the monitor state + commit before the send so
+        # periodic monitoring holds no write lock across
+        # Telegram.
+        set_setting(conn, key, wanted)
+        conn.commit()
         notify_admin(app, conn, "node_" + wanted, text,
-                     subject_id=str(gw["id"]), transport=transport)
+                     subject_id=str(gw["id"]), transport=transport,
+                     commit_before_send=True)
         # Same node.online/node.offline webhook events the server
         # panel emits (1.0.37 parity): offline once on the drop,
         # online once on recovery; first sighting only baselines.
@@ -4974,6 +4992,106 @@ def build_central_backup(app, conn, include_secrets=False):
             if extra:
                 backup["extra_tables"] = extra
         return backup
+    finally:
+        if own_txn:
+            conn.rollback()
+
+
+def build_central_backup_bytes(app, conn, include_secrets=False,
+                               max_bytes=None):
+    """Streaming central backup: (payload_bytes, total_rows).
+
+    Rows are encoded one at a time straight from the cursor
+    into a single bytearray -- no whole-backup dict, no indented
+    JSON string and no second encoded copy in RAM. The build
+    aborts as soon as the payload would pass ``max_bytes`` (or
+    the restore row cap), instead of finishing an unrestorable
+    backup and only then noticing. Same format/sections as
+    build_central_backup().
+    """
+    if max_bytes is None:
+        max_bytes = BACKUP_MAX_BYTES
+    own_txn = not conn.in_transaction
+    if own_txn:
+        conn.execute("BEGIN")
+    try:
+        settings = get_settings(conn, SAFE_SETTING_KEYS)
+        if include_secrets:
+            for row in conn.execute(
+                    "SELECT key,value FROM settings"):
+                settings[row[0]] = row[1]
+            for key in BACKUP_SECRET_SETTING_KEYS:
+                settings.setdefault(key, "")
+        out = bytearray()
+        total_rows = 0
+
+        def emit(chunk):
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8")
+            out.extend(chunk)
+            if len(out) > max_bytes:
+                raise ValueError(
+                    "backup too large to restore "
+                    "(over %d bytes)" % max_bytes)
+
+        def emit_table(table):
+            nonlocal total_rows
+            emit(json.dumps(table) + ":[")
+            first = True
+            if _table_exists(conn, table):
+                cursor = conn.execute(
+                    "SELECT * FROM %s ORDER BY rowid" % table)
+                while True:
+                    rows = cursor.fetchmany(500)
+                    if not rows:
+                        break
+                    for row in rows:
+                        item = dict(row)
+                        if not include_secrets:
+                            for column in BACKUP_SECRET_COLUMNS.get(
+                                    table, ()):
+                                item.pop(column, None)
+                        emit(("" if first else ",") + json.dumps(
+                            item, ensure_ascii=False,
+                            separators=(",", ":")))
+                        first = False
+                        total_rows += 1
+                        if total_rows > MAX_RESTORE_ROWS:
+                            raise ValueError(
+                                "backup too large to restore "
+                                "(over %d rows)"
+                                % MAX_RESTORE_ROWS)
+            emit("]")
+
+        emit('{"format":"RMD-PANEL-CENTRAL-BACKUP-2",'
+             '"exported_at":%d,"panel":"RMD PANEL",'
+             '"panel_version":%s,"central_url":%s,'
+             '"includes_secrets":%s,"settings":%s'
+             % (app.now(), json.dumps(PANEL_VERSION),
+                json.dumps(app.cfg.get("central_url")
+                           or CENTRAL_URL),
+                "true" if include_secrets else "false",
+                json.dumps(settings, ensure_ascii=False,
+                           separators=(",", ":"))))
+        for table in BACKUP_TABLES:
+            emit(",")
+            emit_table(table)
+        if include_secrets:
+            extra = [name for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table'").fetchall()
+                if name not in CURRENT_TABLES
+                and name not in RETIRED_TABLES
+                and not name.startswith("sqlite_")]
+            if extra:
+                emit(',"extra_tables":{')
+                for index, name in enumerate(extra):
+                    if index:
+                        emit(",")
+                    emit_table(name)
+                emit("}")
+        emit("}")
+        return bytes(out), total_rows
     finally:
         if own_txn:
             conn.rollback()
@@ -5590,31 +5708,69 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
     return counts
 
 
-def verify_backup_restore(app, conn, payload=None, encrypted=None):
-    """Encrypt, decrypt and restore into a throwaway database.
+def _verify_backup_envelope(app, encrypted):
+    """Tag-check an encrypted envelope without decrypting it
+    into another full-size plaintext copy."""
+    try:
+        envelope = json.loads(encrypted.decode("utf-8"))
+        if envelope.get("format") not in ("RMD-BACKUP-1",
+                                          "RAMBOD-BACKUP-1"):
+            return False
+        salt = b64_decode_loose(envelope["salt"])
+        nonce = b64_decode_loose(envelope["nonce"])
+        ciphertext = b64_decode_loose(envelope["ciphertext"])
+        tag = b64_decode_loose(envelope["tag"])
+        iterations = int(envelope["iterations"])
+        if not 10000 <= iterations <= 2000000 or \
+                len(ciphertext) > BACKUP_MAX_BYTES or \
+                len(salt) > 64 or len(nonce) > 64:
+            return False
+        master = _backup_key(app, salt, iterations)
+        mac_key = hmac.new(master, b"backup-mac",
+                           hashlib.sha256).digest()
+        expected = hmac.new(mac_key, salt + nonce + ciphertext,
+                            hashlib.sha256).digest()
+        return hmac.compare_digest(tag, expected)
+    except Exception:
+        return False
 
-    With payload/encrypted given, verifies exactly those bytes
-    (the ones about to be sent) instead of rebuilding and
-    re-encrypting a second, different backup."""
-    if payload is None:
-        payload = json.dumps(
-            build_central_backup(app, conn, include_secrets=True),
-            ensure_ascii=False).encode("utf-8")
-    if encrypted is None:
-        encrypted = encrypt_backup(app, payload)
-    plain = decrypt_backup(app, encrypted)
-    if plain is None:
-        raise ValueError("backup decrypt verification failed")
-    data = json.loads(plain.decode("utf-8"))
+
+def verify_backup_restore(app, conn, payload=None, encrypted=None):
+    """Verify a backup restores into a throwaway database.
+
+    Copies are released as soon as they are consumed: the
+    envelope is tag-checked (not decrypted) when the payload is
+    already known, the payload bytes are dropped once parsed,
+    and the parsed dict is dropped before the integrity checks,
+    so payload+encrypted+plaintext+dict never sit in RAM at
+    once.
+    """
+    if payload is None and encrypted is None:
+        payload, _rows = build_central_backup_bytes(
+            app, conn, include_secrets=True)
+    if encrypted is not None:
+        if payload is None:
+            payload = decrypt_backup(app, encrypted)
+            if payload is None:
+                raise ValueError(
+                    "backup decrypt verification failed")
+        elif not _verify_backup_envelope(app, encrypted):
+            raise ValueError("backup envelope verification failed")
+        encrypted = None
+    data = json.loads(payload.decode("utf-8"))
+    payload = None
     temp = sqlite3.connect(":memory:")
     temp.row_factory = sqlite3.Row
     try:
         migrate_db(temp)
         counts = restore_central_backup(
             app, temp, data, trusted_secrets=True)
-        integrity = temp.execute("PRAGMA integrity_check").fetchone()[0]
+        data = None
+        integrity = temp.execute(
+            "PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":
-            raise ValueError("restored database integrity check failed")
+            raise ValueError(
+                "restored database integrity check failed")
         fk = temp.execute("PRAGMA foreign_key_check").fetchall()
         if fk:
             raise ValueError(
@@ -5649,16 +5805,16 @@ def encrypt_backup(app, plaintext_bytes):
     ciphertext = _hmac_xor(plaintext_bytes, enc_key, nonce)
     tag = hmac.new(mac_key, salt + nonce + ciphertext,
                    hashlib.sha256).digest()
-    envelope = {
-        "format": "RMD-BACKUP-1",
-        "kdf": "PBKDF2-HMAC-SHA256",
-        "iterations": iterations,
-        "salt": b64url_nopad(salt),
-        "nonce": b64url_nopad(nonce),
-        "ciphertext": b64url_nopad(ciphertext),
-        "tag": b64url_nopad(tag),
-    }
-    return json.dumps(envelope, indent=2).encode("utf-8")
+    # Compact envelope assembled as bytes: no indented JSON and
+    # no extra full-size string copy of the base64 ciphertext.
+    return b"".join((
+        b'{"format":"RMD-BACKUP-1","kdf":"PBKDF2-HMAC-SHA256",'
+        b'"iterations":' + str(iterations).encode() +
+        b',"salt":"' + b64url_nopad(salt).encode() +
+        b'","nonce":"' + b64url_nopad(nonce).encode() +
+        b'","ciphertext":"',
+        base64.urlsafe_b64encode(ciphertext).rstrip(b"="),
+        b'","tag":"' + b64url_nopad(tag).encode() + b'"}'))
 
 
 def decrypt_backup(app, envelope_bytes):
@@ -5702,32 +5858,30 @@ def send_backup_to_telegram(app, conn, transport=None):
         set_setting(conn, "backup_last_status", "error")
         set_setting(conn, "backup_last_error", error)
         return False, error
-    backup = build_central_backup(app, conn, include_secrets=True)
-    total_rows = sum(len(backup.get(t) or [])
-                     for t in BACKUP_TABLES)
-    payload = json.dumps(backup, ensure_ascii=False,
-                         indent=2).encode("utf-8")
-    if total_rows > MAX_RESTORE_ROWS or \
-            len(payload) > BACKUP_MAX_BYTES:
-        # Never send a backup this panel could not restore.
-        error = ("backup too large to restore (%d rows, %d bytes)"
-                 % (total_rows, len(payload)))
+    try:
+        payload, total_rows = build_central_backup_bytes(
+            app, conn, include_secrets=True)
+    except ValueError as exc:
+        # The build itself aborted at the restore cap; never
+        # send a backup this panel could not restore.
+        error = str(exc)
         set_setting(conn, "backup_last_status", "error")
         set_setting(conn, "backup_last_error", error)
         return False, error
-    encrypted = encrypt_backup(app, payload)
     try:
         # Verify-restore into a throwaway DB BEFORE sending, so
         # a backup that would fail on the worst day is caught
-        # (and reported) on an ordinary day instead. Verifies
-        # the exact envelope that will be sent.
-        verify_backup_restore(app, conn, payload=payload,
-                              encrypted=encrypted)
+        # (and reported) on an ordinary day instead. Verifying
+        # the payload before encrypting keeps payload+encrypted+
+        # plaintext copies from coexisting in RAM.
+        verify_backup_restore(app, conn, payload=payload)
     except Exception as exc:
         error = "backup verification failed: %s" % exc
         set_setting(conn, "backup_last_status", "error")
         set_setting(conn, "backup_last_error", error[:300])
         return False, error
+    encrypted = encrypt_backup(app, payload)
+    payload = None
     filename = "rmd-panel-backup-%s.json.enc" % datetime.fromtimestamp(
         app.now(), TEHRAN).strftime("%Y%m%d-%H%M")
     try:
@@ -6812,6 +6966,12 @@ document.addEventListener('click',function(e){
    fall back to a temporary textarea + execCommand, and always
    tell the user whether it worked, restoring the label after. */
 function copyFallback(text){
+  /* The temporary textarea steals focus (and any text
+     selection) when selected; save and restore both so copy
+     never yanks the user out of the field/button they were on. */
+  var prev=document.activeElement;
+  var start=null,end=null;
+  try{start=prev.selectionStart;end=prev.selectionEnd;}catch(e){}
   var ta=document.createElement('textarea');
   ta.value=text;ta.setAttribute('readonly','');
   ta.style.position='fixed';ta.style.opacity='0';
@@ -6819,7 +6979,12 @@ function copyFallback(text){
   ta.setSelectionRange(0,text.length);
   var ok=false;
   try{ok=document.execCommand('copy');}catch(e){ok=false;}
-  ta.remove();return ok;
+  ta.remove();
+  if(prev&&prev!==document.body&&document.contains(prev)){
+    prev.focus({preventScroll:true});
+    if(start!=null&&prev.setSelectionRange){
+      try{prev.setSelectionRange(start,end);}catch(e){}}}
+  return ok;
 }
 function copyWithFeedback(btn){
   var text=btn.getAttribute('data-copy')||'';
@@ -7376,28 +7541,54 @@ class Request:
         except (TypeError, ValueError):
             length = 0
         self.content_length = max(0, length)
-        # The backup-restore upload carries the whole backup in
-        # a form field (128 MiB cap); other session routes keep
-        # 16 MiB. A large body is NOT read into RAM before the
-        # admin/reseller session is proven: over the pre-auth
-        # cap it is deferred (load_body after auth) and an
-        # unauthenticated large body gets 413 unread.
-        self.body_cap = (128 * 1024 * 1024
-                         if self.path == "/admin/backup/restore"
-                         else 16 * 1024 * 1024)
-        pre_auth_cap = 4 * 1024 * 1024
-        session_route = self.path.startswith(
-            ("/admin/", "/reseller/")) or self.path in (
-                "/admin", "/reseller")
+        # Per-protocol body caps, and no large body is read into
+        # RAM before authentication:
+        # - backup-restore upload: 128 MiB, session routes 16 MiB,
+        #   deferred over 4 MiB until the session is proven;
+        # - Telegram webhook: a real update is far under 1 MiB;
+        #   over 64 KiB the read is deferred until the webhook
+        #   secret header is verified;
+        # - node join: a handful of short fields, 64 KiB hard cap
+        #   (the join code lives in the body, so this small read
+        #   is the pre-auth maximum);
+        # - node heartbeat: per-client usage for up to 20000
+        #   clients fits in 8 MiB; over 256 KiB the read is
+        #   deferred until the bearer credential is verified.
+        # Anything over its route cap gets 413 unread.
+        if self.path == "/admin/backup/restore":
+            self.body_cap = 128 * 1024 * 1024
+            pre_auth_cap = 4 * 1024 * 1024
+            deferrable = True
+        elif self.path.startswith("/telegram/webhook"):
+            self.body_cap = 1 * 1024 * 1024
+            pre_auth_cap = 64 * 1024
+            deferrable = True
+        elif self.path == "/api/node/join":
+            self.body_cap = 64 * 1024
+            pre_auth_cap = self.body_cap
+            deferrable = False
+        elif self.path == "/api/node/heartbeat":
+            self.body_cap = 8 * 1024 * 1024
+            pre_auth_cap = 256 * 1024
+            deferrable = True
+        elif self.path.startswith(
+                ("/admin/", "/reseller/")) or self.path in (
+                "/admin", "/reseller"):
+            self.body_cap = 16 * 1024 * 1024
+            pre_auth_cap = 4 * 1024 * 1024
+            deferrable = True
+        else:
+            self.body_cap = 16 * 1024 * 1024
+            pre_auth_cap = 4 * 1024 * 1024
+            deferrable = False
         self.body_deferred = bool(
-            self.content_length > pre_auth_cap and session_route
+            deferrable
+            and self.content_length > pre_auth_cap
             and self.content_length <= self.body_cap)
         self.body_too_large = bool(
             self.content_length > self.body_cap
             or (self.content_length > pre_auth_cap
-                and not session_route
-                and not self.path.startswith(
-                    ("/api/node/", "/telegram/webhook"))))
+                and not deferrable))
         if not self.body_deferred and not self.body_too_large:
             self.load_body()
 
@@ -7410,8 +7601,29 @@ class Request:
             return
         self._body_loaded = True
         length = min(self.content_length, self.body_cap)
-        raw = self.environ["wsgi.input"].read(length) \
-            if length > 0 else b""
+        # Chunked read with a deadline: a slow-drip body cannot
+        # hold the worker (and its RAM) indefinitely; on expiry
+        # the partial body is dropped and parsing fails closed.
+        try:
+            budget = max(0.1, float(self.app.cfg.get(
+                "body_read_deadline_seconds", 10)))
+        except (TypeError, ValueError):
+            budget = 10.0
+        deadline = time.monotonic() + budget
+        chunks = []
+        remaining = length
+        stream = self.environ["wsgi.input"]
+        while remaining > 0:
+            if time.monotonic() > deadline:
+                chunks = []
+                self.body_too_large = True
+                break
+            chunk = stream.read(min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
         self.raw_body = raw
         self.body_deferred = False
         ctype = self.environ.get("CONTENT_TYPE", "")
@@ -11699,6 +11911,96 @@ def _list_pre_restore_snapshots(app):
     return out
 
 
+# Unconfirmed pre-restore snapshots are capped too: without a
+# cap, repeated restores filled the disk one full backup at a
+# time. The newest snapshot is always kept; older unconfirmed
+# ones beyond the count/size cap are pruned with a warning the
+# backup tab surfaces (see _snapshot_disk_report).
+SNAPSHOT_MAX_UNCONFIRMED = 10
+SNAPSHOT_MAX_UNCONFIRMED_BYTES = 512 * 1024 * 1024
+
+
+def _snapshot_disk_report(app):
+    """Snapshot disk usage vs caps, for the backup tab."""
+    snaps = _list_pre_restore_snapshots(app)
+    unconfirmed = [snap for snap in snaps
+                   if not snap["confirmed"]]
+    report = {
+        "count": len(snaps),
+        "bytes": sum(snap["size"] for snap in snaps),
+        "unconfirmed_count": len(unconfirmed),
+        "unconfirmed_bytes": sum(
+            snap["size"] for snap in unconfirmed),
+        "max_unconfirmed": SNAPSHOT_MAX_UNCONFIRMED,
+        "max_unconfirmed_bytes": SNAPSHOT_MAX_UNCONFIRMED_BYTES,
+        "free_bytes": None,
+        "prune_warning": None,
+    }
+    try:
+        report["free_bytes"] = shutil.disk_usage(
+            os.path.dirname(os.path.abspath(
+                app.cfg["db_path"]))).free
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(
+                _snapshot_dir(app),
+                ".snapshot-prune-warning.json"),
+                encoding="utf-8") as fh:
+            report["prune_warning"] = json.load(fh)
+    except Exception:
+        pass
+    report["near_cap"] = bool(
+        report["unconfirmed_count"] >=
+        SNAPSHOT_MAX_UNCONFIRMED * 0.8
+        or report["unconfirmed_bytes"] >=
+        SNAPSHOT_MAX_UNCONFIRMED_BYTES * 0.8)
+    return report
+
+
+def _prune_unconfirmed_snapshots(app):
+    """Enforce the unconfirmed count/size cap, oldest first.
+
+    The newest unconfirmed snapshot (the one a just-finished
+    restore may still need) is never pruned. Returns how many
+    were removed; a warning file + log line record the prune
+    so it is never silent.
+    """
+    unconfirmed = [snap for snap in
+                   _list_pre_restore_snapshots(app)
+                   if not snap["confirmed"]]
+    total = sum(snap["size"] for snap in unconfirmed)
+    pruned = 0
+    while len(unconfirmed) > 1 and (
+            len(unconfirmed) > SNAPSHOT_MAX_UNCONFIRMED
+            or total > SNAPSHOT_MAX_UNCONFIRMED_BYTES):
+        old = unconfirmed.pop()  # oldest (list is newest-first)
+        total -= old["size"]
+        for path in (old["path"], old["path"] + ".meta.json"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        pruned += 1
+    if pruned:
+        logger.warning(
+            "pruned %d unconfirmed pre-restore snapshot(s) "
+            "over the cap (%d / %d bytes)",
+            pruned, SNAPSHOT_MAX_UNCONFIRMED,
+            SNAPSHOT_MAX_UNCONFIRMED_BYTES)
+        try:
+            snap_dir = _snapshot_dir(app)
+            os.makedirs(snap_dir, exist_ok=True)
+            with open(os.path.join(
+                    snap_dir, ".snapshot-prune-warning.json"),
+                    "w", encoding="utf-8") as fh:
+                json.dump({"pruned": pruned, "at": app.now()},
+                          fh)
+        except Exception:
+            pass
+    return pruned
+
+
 def _prune_confirmed_snapshots(app, keep=3):
     confirmed = [item for item in _list_pre_restore_snapshots(app)
                  if item["confirmed"]]
@@ -11717,10 +12019,10 @@ def _snapshot_before_restore(app, conn):
     preserved across later restores until the admin confirms
     it from the backup tab; only confirmed snapshots prune
     (newest 3 kept)."""
-    payload = json.dumps(
-        build_central_backup(app, conn, include_secrets=True),
-        ensure_ascii=False).encode("utf-8")
+    payload, _rows = build_central_backup_bytes(
+        app, conn, include_secrets=True)
     encrypted = encrypt_backup(app, payload)
+    payload = None
     snap_dir = _snapshot_dir(app)
     os.makedirs(snap_dir, exist_ok=True)
     snap_id = "%d-%s" % (app.now(), secrets.token_hex(3))
@@ -11744,6 +12046,7 @@ def _snapshot_before_restore(app, conn):
         os.fsync(fh.fileno())
     os.replace(meta_tmp, path + ".meta.json")
     _prune_confirmed_snapshots(app)
+    _prune_unconfirmed_snapshots(app)
     return path
 
 
@@ -12475,8 +12778,36 @@ def handle_system(app, req, conn):
                         "بازیابی درست بود — تأیید")),
                    _name, csrf_field(csrf),
                    "Delete" if en else "حذف"))
+        _disk = _snapshot_disk_report(app)
+        _disk_line = (
+            '<p class="muted small">%s: %s · %s · %s: %s/%s · '
+            '%s: %s/%s%s</p>' % (
+                "Disk" if en else "دیسک",
+                esc(human_bytes(_disk["bytes"])),
+                ("%d snapshot(s)" % _disk["count"] if en else
+                 "%d اسنپ‌شات" % _disk["count"]),
+                "Unconfirmed" if en else "تأییدنشده",
+                _disk["unconfirmed_count"],
+                _disk["max_unconfirmed"],
+                "Unconfirmed size" if en else "حجم تأییدنشده",
+                esc(human_bytes(_disk["unconfirmed_bytes"])),
+                esc(human_bytes(
+                    _disk["max_unconfirmed_bytes"])),
+                (" · %s: %s" % (
+                    "Free" if en else "فضای آزاد",
+                    esc(human_bytes(_disk["free_bytes"]))))
+                if _disk["free_bytes"] is not None else ""))
+        _disk_warn = ""
+        if _disk["near_cap"] or _disk["prune_warning"]:
+            _disk_warn = alert_html("err", (
+                "Unconfirmed snapshots are near/over the cap; "
+                "confirm or delete old ones before they are "
+                "pruned automatically." if en else
+                "اسنپ‌شات‌های تأییدنشده نزدیک/بالای سقف‌اند؛ "
+                "قبل از حذف خودکار، قدیمی‌ها را تأیید یا حذف "
+                "کنید."))
         snapshot_card = (
-            '<div class="card"><h2>%s</h2>%s%s</div>' % (
+            '<div class="card"><h2>%s</h2>%s%s%s%s</div>' % (
                 "Pre-restore snapshots" if en else
                 "اسنپ‌شات‌های قبل از بازیابی",
                 ('<p class="muted small">%s: <span class="mono">'
@@ -12488,6 +12819,7 @@ def handle_system(app, req, conn):
                      esc(os.path.join(_snapshot_dir(app),
                                       _highlight))))
                 if _highlight else "",
+                _disk_line, _disk_warn,
                 _snap_rows or ('<div class="empty">%s</div>' % (
                     "No snapshot yet." if en else
                     "هنوز اسنپ‌شاتی نیست."))))
@@ -13064,9 +13396,10 @@ def handle_backup_verify(app, req, conn):
 
 
 def handle_backup_download(app, req, conn):
-    payload = json.dumps(build_central_backup(app, conn, include_secrets=True),
-                         ensure_ascii=False, indent=2).encode("utf-8")
+    payload, _rows = build_central_backup_bytes(
+        app, conn, include_secrets=True)
     encrypted = encrypt_backup(app, payload)
+    payload = None
     filename = "rmd-panel-backup-%s.json.enc" % datetime.fromtimestamp(
         app.now(), TEHRAN).strftime("%Y%m%d-%H%M")
     return respond(
@@ -13100,8 +13433,7 @@ def handle_export(app, req, conn, kind, fmt):
             return respond(req, 404, page(
                 req, "Export", alert_html("err", "Not found."),
                 authed=True, csrf=req.csrf_token()))
-        body = json.dumps(build_central_backup(app, conn),
-                          ensure_ascii=False, indent=2).encode("utf-8")
+        body, _rows = build_central_backup_bytes(app, conn)
         return respond(
             req, 200, body, "application/json; charset=utf-8",
             extra_headers=[("Content-Disposition",
@@ -13455,6 +13787,30 @@ def gateway_healthy(gateway, now):
     return True
 
 
+def gateway_serving(conn, gateway, now, reseller_id=""):
+    """Buyer-facing online: healthy AND at least one enabled
+    logical node actually serving. A degraded gateway (recent
+    heartbeat, unhealthy report) or one whose logical nodes are
+    all disabled reads offline to buyers, never online. With
+    reseller_id, the enabled node must be that reseller's own
+    or assigned to them."""
+    if not gateway_healthy(gateway, now):
+        return False
+    if reseller_id:
+        row = conn.execute(
+            "SELECT 1 FROM nodes n WHERE n.gateway_id=? AND "
+            "n.enabled=1 AND (?=? OR EXISTS (SELECT 1 FROM "
+            "reseller_nodes rn WHERE rn.node_id=n.id AND "
+            "rn.reseller_id=?)) LIMIT 1",
+            (gateway["id"], gateway["owner_reseller_id"] or "",
+             reseller_id, reseller_id)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM nodes WHERE gateway_id=? AND "
+            "enabled=1 LIMIT 1", (gateway["id"],)).fetchone()
+    return row is not None
+
+
 def gateway_status_key(gateway, now):
     """disabled > pending/rejected > degraded > online > offline
     (seen before) > pending_join."""
@@ -13561,6 +13917,56 @@ def user_status_key(user, now):
     return "active"
 
 
+def effective_user_status_key(conn, user, now):
+    """One buyer-facing effective status, cause not disclosed.
+
+    Active only when the user is enabled and unexpired, the
+    traffic quota is not exhausted, the logical node is enabled
+    and (for reseller users) the reseller panel and its wallet
+    are in service. Quota/reseller/wallet/node causes all read
+    as the same plain "disabled" so a buyer never learns, say,
+    that their reseller's wallet ran dry.
+    """
+    base = user_status_key(user, now)
+    if base != "active":
+        return base
+    cap = int(user["traffic_cap_bytes"] or 0)
+    if cap and int(user["usage_bytes"] or 0) >= cap:
+        return "disabled"
+    node_id = user["node_id"] if "node_id" in user.keys() else ""
+    if node_id:
+        node = conn.execute(
+            "SELECT enabled FROM nodes WHERE id=?",
+            (node_id,)).fetchone()
+        if node is not None and not node[0]:
+            return "disabled"
+    reseller_id = user["reseller_id"] or ""
+    if reseller_id:
+        reseller = get_reseller(conn, reseller_id)
+        if reseller is None or not reseller["enabled"]:
+            return "disabled"
+        wallet = conn.execute(
+            "SELECT * FROM reseller_wallets WHERE reseller_id=?",
+            (reseller_id,)).fetchone()
+        mode = wallet["billing_mode"] if wallet is not None \
+            else "legacy"
+        if reseller["expires_at"] and \
+                int(reseller["expires_at"]) <= now and \
+                mode == "legacy":
+            return "disabled"
+        if mode == "legacy":
+            pass
+        elif mode == "trial" and wallet["trial_ends_at"] and \
+                now < int(wallet["trial_ends_at"]):
+            pass
+        elif int(wallet["balance_micro"] or 0) > 0 and \
+                not wallet["suspended"]:
+            pass
+        else:
+            return "disabled"
+    return "active"
+
+
 def _assigned_user_config(user, node, gateway_enabled, now,
                           reseller=None, wallet_active=True,
                           expiry_applies=True):
@@ -13605,7 +14011,33 @@ def _assigned_user_config(user, node, gateway_enabled, now,
     }
 
 
-def gateway_config(conn, gateway, now=None, app=None):
+def _config_content_hash(config):
+    """Hash of the config content, volatile usage excluded.
+
+    Usage counters change on every heartbeat; including them
+    would make the hash change every time and defeat the
+    unchanged-config contract. Everything else (users, caps,
+    expiry, enabled/effective flags, plans, policy, transports,
+    version) is hashed, so any real change flips the hash.
+    """
+    def strip(value):
+        if isinstance(value, dict):
+            return {k: strip(v) for k, v in value.items()
+                    if k not in ("usage_bytes", "client_count",
+                                 "traffic_used_bytes",
+                                 "config_hash",
+                                 "config_unchanged")}
+        if isinstance(value, list):
+            return [strip(v) for v in value]
+        return value
+    canonical = json.dumps(
+        strip(config), ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def gateway_config(conn, gateway, now=None, app=None,
+                   known_hash=""):
     """The gateway's assigned, versioned config (heartbeat answer).
 
     Routing data (tenant, plan, SNI domains, registered user IPs and
@@ -13705,6 +14137,12 @@ def gateway_config(conn, gateway, now=None, app=None):
         # across several tenants of one node).
         allow_all_assigned = False
         secrets_dirty = False
+        # (client, raw_user, token_placeholder, reg_placeholder):
+        # secrets are NOT decrypted while building; placeholders
+        # derived from the encrypted blobs feed the content hash,
+        # and real values are filled in only when the full config
+        # is actually sent (never for an unchanged heartbeat).
+        pending_secrets = []
         for node in gateway_nodes:
             node_enabled = bool(node["enabled"])
             raw_users = users_by_node.get(node["id"], [])
@@ -13732,7 +14170,10 @@ def gateway_config(conn, gateway, now=None, app=None):
                 "sni_domains": sni_domains,
                 "registered_user_ips": _json_list(
                     node["registered_user_ips"]),
-                "users": users,
+                # No per-node "users" copy: the same users already
+                # travel once in tenants[].clients (canonical
+                # agent shape) and once in the top-level users[]
+                # panel view; a third copy tripled the payload.
             })
             # Canonical agent shape (internal/nodeagent.RemoteConfig):
             # tenants[]/clients[]. The nodes[]/users[] view above is
@@ -13767,37 +14208,15 @@ def gateway_config(conn, gateway, now=None, app=None):
                     user, plan_definitions.get("gaming", []))
                 if download_enabled:
                     custom_policies.append("enable_downloads")
-                token = ""
-                register_secret = ""
-                if app is not None:
-                    # The node portal/register flow authenticates
-                    # with these; mint once and persist (committed
-                    # below) so legacy accounts work too.
-                    if raw_user["sub_token_enc"]:
-                        token = _decrypt_cached(raw_user["sub_token_enc"]) or ""
-                    if not token:
-                        token = "rmd_sub_" + secrets.token_urlsafe(24)
-                        conn.execute(
-                            "UPDATE node_users SET "
-                            "sub_token_hash=?,sub_token_enc=? "
-                            "WHERE id=?",
-                            (node_secret_hash(token),
-                             encrypt_secret(app, token),
-                             raw_user["id"]))
-                        secrets_dirty = True
-                    if raw_user["reg_password_enc"]:
-                        register_secret = _decrypt_cached(raw_user["reg_password_enc"]) or ""
-                    if not register_secret:
-                        register_secret = secrets.token_urlsafe(9)
-                        conn.execute(
-                            "UPDATE node_users SET "
-                            "reg_password_hash=?,reg_password_enc=? "
-                            "WHERE id=?",
-                            (node_secret_hash(register_secret),
-                             encrypt_secret(app, register_secret),
-                             raw_user["id"]))
-                        secrets_dirty = True
-                clients.append({
+                token = ("enc:" + hashlib.sha256(
+                    raw_user["sub_token_enc"].encode()
+                ).hexdigest()[:24]
+                    if raw_user["sub_token_enc"] else "")
+                register_secret = ("enc:" + hashlib.sha256(
+                    raw_user["reg_password_enc"].encode()
+                ).hexdigest()[:24]
+                    if raw_user["reg_password_enc"] else "")
+                client = {
                     "id": user["user_id"],
                     "traffic_used_bytes": int(
                         user["usage_bytes"] or 0),
@@ -13820,7 +14239,10 @@ def gateway_config(conn, gateway, now=None, app=None):
                         user.get("traffic_reset_cycle", ""),
                     "traffic_reset_at":
                         int(user.get("usage_reset_at") or 0),
-                })
+                }
+                clients.append(client)
+                pending_secrets.append(
+                    (client, raw_user, token, register_secret))
             tenant = {
                 "tenant_id": node["tenant_id"],
                 "node_id": node["id"],
@@ -13854,9 +14276,7 @@ def gateway_config(conn, gateway, now=None, app=None):
             if policy["upstreams"]:
                 tenant["upstreams"] = policy["upstreams"]
             tenants.append(tenant)
-        if secrets_dirty:
-            conn.commit()
-    return {
+    config = {
         "config_version": int(gateway["config_version"]),
         "cache_flush_seq": int(
             gateway["cache_flush_seq"] or 0)
@@ -13906,6 +14326,91 @@ def gateway_config(conn, gateway, now=None, app=None):
             "doh_enabled": True, "dot_enabled": True,
             "acme_domain": "", "acme_email": "", "acme_seq": 0},
     }
+    # config_hash contract (same as the server panel): the node
+    # echoes the hash of the config it applied; when it matches,
+    # the full config is NOT resent and no secret is decrypted --
+    # only the unchanged stub travels. Placeholders derived from
+    # the encrypted blobs stand in for the real secrets in the
+    # hash, so a rotated/re-minted secret flips the hash.
+    pending = pending_secrets if approved else []
+    needs_mint = app is not None and any(
+        not raw["sub_token_enc"] or not raw["reg_password_enc"]
+        for _c, raw, _t, _r in pending)
+    content_hash = _config_content_hash(config)
+    if known_hash and known_hash == content_hash \
+            and not needs_mint:
+        return {
+            "config_version": config["config_version"],
+            "cache_flush_seq": config["cache_flush_seq"],
+            "config_hash": content_hash,
+            "config_unchanged": True,
+            "enabled": enabled,
+            "service_active": enabled,
+            "approval_status": approval,
+            "gateway_id": gateway["id"],
+            "name": gateway["name"],
+            "heartbeat_interval_seconds":
+                NODE_HEARTBEAT_INTERVAL_SECONDS,
+            "nodes": [], "tenants": [], "plans": [],
+            "plan_definitions": {}, "users": [],
+            "transports": config["transports"],
+        }
+    if app is not None and pending:
+        # Full config is being sent: now (and only now) decrypt
+        # the portal/register secrets, minting+persisting any
+        # legacy account that has none yet.
+        minted = False
+        filled = []
+        for client, raw_user, token_ph, reg_ph in pending:
+            token = _decrypt_cached(raw_user["sub_token_enc"]) \
+                if raw_user["sub_token_enc"] else None
+            if not token:
+                token = secrets.token_urlsafe(24)
+                enc = encrypt_secret(app, token)
+                conn.execute(
+                    "UPDATE node_users SET sub_token_hash=?,"
+                    "sub_token_enc=? WHERE id=?",
+                    (node_secret_hash(token), enc, raw_user["id"]))
+                token_ph = "enc:" + hashlib.sha256(
+                    enc.encode()).hexdigest()[:24]
+                minted = True
+            register_secret = _decrypt_cached(
+                raw_user["reg_password_enc"]) \
+                if raw_user["reg_password_enc"] else None
+            if not register_secret:
+                register_secret = secrets.token_urlsafe(18)
+                enc = encrypt_secret(app, register_secret)
+                conn.execute(
+                    "UPDATE node_users SET reg_password_hash=?,"
+                    "reg_password_enc=? WHERE id=?",
+                    (node_secret_hash(register_secret), enc,
+                     raw_user["id"]))
+                reg_ph = "enc:" + hashlib.sha256(
+                    enc.encode()).hexdigest()[:24]
+                minted = True
+            client["token"] = token
+            client["register_secret"] = register_secret
+            filled.append((client, token, register_secret,
+                           token_ph, reg_ph))
+        if minted:
+            conn.commit()
+            # Hash must describe the post-mint state, or the
+            # node's echoed hash would never match next time.
+            for client, _t, _r, token_ph, reg_ph in filled:
+                client["token"] = token_ph
+                client["register_secret"] = reg_ph
+            content_hash = _config_content_hash(config)
+            for client, token, register_secret, _tp, _rp \
+                    in filled:
+                client["token"] = token
+                client["register_secret"] = register_secret
+    elif pending:
+        for client, _raw, _t, _r in pending:
+            client["token"] = ""
+            client["register_secret"] = ""
+    config["config_hash"] = content_hash
+    config["config_unchanged"] = False
+    return config
 
 
 def log_node_event(conn, gateway_id, event, detail="", ip="", now=None,
@@ -15090,7 +15595,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.49"
+PANEL_VERSION = "1.0.50"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -16436,18 +16941,31 @@ def fetch_latest_release_update(arch, opener=None):
     return None
 
 
-def public_server_status_page(app, req, conn, owner_reseller_id=""):
+def public_server_status_page(app, req, conn, owner_reseller_id="",
+                              neutral=False):
     """Public buyer status: server(s), online/offline, nothing else.
 
     No node wording, no names, no IPs, no numbers beyond the plain
     server label. Scoped to the master servers, or to one
-    reseller's own servers on their custom domain.
+    reseller's own/assigned servers on their custom domain --
+    never a fallback to the whole master fleet. On the shared
+    reseller domain (neutral=True) there is no single seller, so
+    the page is brandless and shows no gateway at all instead of
+    leaking the master brand and master servers to every
+    reseller's buyers.
     """
-    rows = conn.execute(
-        "SELECT * FROM gateways WHERE enabled=1 AND "
-        "approval_status='approved' AND owner_reseller_id=? "
-        "ORDER BY created_at", (owner_reseller_id,)).fetchall()
-    if not rows and owner_reseller_id:
+    if neutral:
+        rows = []
+    elif owner_reseller_id:
+        rows = conn.execute(
+            "SELECT DISTINCT g.* FROM gateways g WHERE "
+            "g.enabled=1 AND g.approval_status='approved' AND "
+            "(g.owner_reseller_id=? OR EXISTS (SELECT 1 FROM "
+            "nodes n JOIN reseller_nodes rn ON rn.node_id=n.id "
+            "WHERE n.gateway_id=g.id AND rn.reseller_id=?)) "
+            "ORDER BY g.created_at",
+            (owner_reseller_id, owner_reseller_id)).fetchall()
+    else:
         rows = conn.execute(
             "SELECT * FROM gateways WHERE enabled=1 AND "
             "approval_status='approved' AND owner_reseller_id='' "
@@ -16458,7 +16976,8 @@ def public_server_status_page(app, req, conn, owner_reseller_id=""):
         ("سرورها" if len(rows) != 1 else "سرور")
     items = []
     for index, gw in enumerate(rows, 1):
-        online = gateway_online(gw, now)
+        online = gateway_serving(conn, gw, now,
+                                 owner_reseller_id)
         label = word if len(rows) == 1 else "%s %d" % (word, index)
         state = ("online" if online else "offline") if en else \
             ("آنلاین" if online else "آفلاین")
@@ -16491,10 +17010,12 @@ def public_server_status_page(app, req, conn, owner_reseller_id=""):
         '</style><div class="status-wrap"><div class="status-card">'
         '<h1>%s</h1>%s</div></div>' % (esc(title), "".join(items)))
     # On a reseller's domain the master brand must not appear
-    # in the page title/favicon either.
+    # in the page title/favicon either; the shared reseller
+    # domain is fully brandless.
     return respond(req, 200, page(
-        req, title, body, brand=brand if owner_reseller_id
-        else None))
+        req, title, body,
+        brand="" if neutral else
+        (brand if owner_reseller_id else None)))
 
 
 def handle_gateway_action(app, req, conn, gateway_id, action):
@@ -19854,9 +20375,8 @@ def handle_reseller_nodes(app, req, conn, reseller):
             "ON n.id=u.node_id WHERE n.gateway_id=? AND "
             "u.reseller_id=?", (gateway["id"], reseller["id"])
         ).fetchone()["c"]
-        online = gateway_online(gateway, now) and \
-            gateway["approval_status"] == "approved" and \
-            gateway["enabled"]
+        online = gateway_serving(conn, gateway, now,
+                                 reseller["id"])
         status = ('<span class="badge b-active">%s</span>'
                   % ("Online" if en else "آنلاین")) if online else \
             ('<span class="badge b-disabled">%s</span>'
@@ -20211,8 +20731,8 @@ def handle_reseller_dashboard(app, req, conn, reseller):
         if node is None:
             continue
         gateway = get_gateway(conn, node["gateway_id"])
-        online = gateway and gateway_online(gateway, now) and \
-            gateway["approval_status"] == "approved"
+        online = bool(gateway) and node["enabled"] and \
+            gateway_serving(conn, gateway, now, reseller["id"])
         node_cards.append(
             '<div class="node-row"><b>%s</b> %s'
             '<span class="sub">%s · %s</span></div>'
@@ -21734,7 +22254,9 @@ inset-inline:12px;z-index:5;background:__CARD__;
 backdrop-filter:blur(16px);border:1px solid __ACCENT__44;
 border-radius:20px;padding:8px;justify-content:space-around}
 .fam-sidebar .bottom-nav a{color:__FG__;text-decoration:none;
-font-size:13px;font-weight:700;padding:8px 10px}
+font-size:13px;font-weight:700;padding:8px 6px;flex:1 1 0;
+min-width:0;text-align:center;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis}
 }
 @media (max-width:420px){.clock{font-size:44px}.stats{grid-template-columns:1fr 1fr}
 .hero,.card{padding:19px}}
@@ -22233,11 +22755,23 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
             % ("Status" if en else "وضعیت",
                "Register IP" if en else "ثبت IP",
                "Guide" if en else "راهنما"))
+        # Bottom nav on narrow phones: short visible labels so
+        # nothing is cut off, full name in aria-label.
+        bottom_links = (
+            '<a href="#status" aria-label="%s">%s</a>'
+            '<a href="#dns" aria-label="DNS">DNS</a>'
+            '<a href="#ip" aria-label="%s">IP</a>'
+            '<a href="#guide" aria-label="%s">%s</a>'
+            % ("Status" if en else "وضعیت",
+               "Status" if en else "وضعیت",
+               "Register IP" if en else "ثبت IP",
+               "Guide" if en else "راهنما",
+               "Guide" if en else "راهنما"))
         main = ('<div class="layout"><aside class="side">%s</aside>'
                 '<div>%s%s%s%s</div></div>'
                 '<nav class="bottom-nav">%s</nav>'
                 % (nav_links, hero, dns_card, ip_card, guide,
-                   nav_links))
+                   bottom_links))
     else:
         main = clock_card + hero + dns_card + ip_card + guide
     direction = "rtl" if lang == "fa" else "ltr"
@@ -22265,11 +22799,19 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         'b.addEventListener("click",function(){'
         'var t=b.getAttribute("data-copy");'
         'var label=b.textContent;'
-        'function fb(){var ta=document.createElement("textarea");'
+        'function fb(){var prev=document.activeElement;'
+        'var st=null,en=null;'
+        'try{st=prev.selectionStart;en=prev.selectionEnd;}catch(e){}'
+        'var ta=document.createElement("textarea");'
         'ta.value=t;ta.style.position="fixed";ta.style.opacity="0";'
         'document.body.appendChild(ta);ta.select();'
         'var ok=false;try{ok=document.execCommand("copy");}'
-        'catch(e){}ta.remove();return ok;}'
+        'catch(e){}ta.remove();'
+        'if(prev&&prev!==document.body&&document.contains(prev)){'
+        'prev.focus({preventScroll:true});'
+        'if(st!=null&&prev.setSelectionRange){'
+        'try{prev.setSelectionRange(st,en);}catch(e){}}}'
+        'return ok;}'
         'function done(ok){b.textContent=ok?"✓":"✗";'
         'setTimeout(function(){b.textContent=label;},1400);}'
         'if(navigator.clipboard&&navigator.clipboard.writeText){'
@@ -23998,7 +24540,9 @@ def parse_node_fields(req):
              ("reported_status", "status", "state")),
             ("identity_public_key", ("identity_public_key",)),
             ("identity_signature", ("identity_signature",)),
-            ("identity_ts", ("identity_ts",))):
+            ("identity_ts", ("identity_ts",)),
+            ("config_hash",
+             ("config_hash", "applied_config_hash"))):
         value = ""
         for alias in aliases:
             raw = data.get(alias)
@@ -24224,6 +24768,9 @@ def parse_node_fields(req):
         if applied == "invalid":
             return None
     fields["applied_config_version"] = applied
+    if fields.get("config_hash") and not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,128}", fields["config_hash"]):
+        return None
     disk_free = fields["_agent_usage"].get(
         "disk_free_mb", data.get("disk_free_mb"))
     if disk_free is None or isinstance(disk_free, bool):
@@ -24729,6 +25276,11 @@ def handle_api_node_heartbeat(app, req, conn):
         app.record_attempt(conn, "node_heartbeat", req.ip, False)
         conn.commit()
         return api_error(req, 401, "invalid_gateway_credential", app=app)
+    # Credential proven: a deferred large heartbeat body may
+    # only be read now.
+    req.load_body()
+    if getattr(req, "body_too_large", False):
+        return api_error(req, 413, "payload_too_large", app=app)
     fields = parse_node_fields(req)
     if fields is None:
         return api_error(req, 400, "bad_request", app=app)
@@ -24899,7 +25451,10 @@ def handle_api_node_heartbeat(app, req, conn):
     app.clear_attempts(conn, [("node_heartbeat", req.ip, "")])
     conn.commit()
     gateway = get_gateway(conn, gateway["id"])
-    config = gateway_config(conn, gateway, now, app=app)
+    config = gateway_config(
+        conn, gateway, now, app=app,
+        known_hash="" if delivered_credential else
+        (fields.get("config_hash") or ""))
     enabled = bool(gateway["enabled"])
     body = {
         "status": "ok" if enabled else "disabled",
@@ -24915,9 +25470,15 @@ def handle_api_node_heartbeat(app, req, conn):
         "heartbeat_interval_seconds": NODE_HEARTBEAT_INTERVAL_SECONDS,
         "heartbeat_interval_sec": NODE_HEARTBEAT_INTERVAL_SECONDS,
         "config_version": config["config_version"],
-        "config": config,
+        "config_hash": config.get("config_hash", ""),
+        "config_unchanged": bool(
+            config.get("config_unchanged")),
         "server_time": now,
     }
+    if not config.get("config_unchanged"):
+        # Same contract as the server panel: an unchanged
+        # snapshot is omitted entirely, not resent as a stub.
+        body["config"] = config
     if gateway["update_version"] and gateway["update_url"] and \
             gateway["update_sha256"]:
         body["update"] = {
@@ -25043,6 +25604,11 @@ def handle_telegram_webhook(app, req, conn):
             conn.commit()
         return json_respond(req, 403, {"ok": False,
                                        "error": "unauthorized"})
+    # Secret proven: a deferred webhook body may only be read now.
+    req.load_body()
+    if getattr(req, "body_too_large", False):
+        return json_respond(req, 413, {"ok": False,
+                                       "error": "payload too large"})
     update = req.json_body
     if not isinstance(update, dict):
         return json_respond(req, 400, {"ok": False,
@@ -25053,9 +25619,9 @@ def handle_telegram_webhook(app, req, conn):
             "INSERT OR IGNORE INTO telegram_updates(scope,update_id,"
             "processed_at) VALUES('main',?,?)",
             (update_id, app.now()))
-        conn.execute(
-            "DELETE FROM telegram_updates WHERE processed_at<?",
-            (app.now() - 30 * 86400,))
+        # No retention DELETE here: it scanned the whole dedupe
+        # table on every message. prune_retention() deletes old
+        # rows in bounded batches during periodic work.
         conn.commit()
         if cursor.rowcount == 0:
             return json_respond(req, 200, {"ok": True,
@@ -25114,6 +25680,11 @@ def handle_reseller_webhook(app, req, conn, reseller_id):
             conn.commit()
         return json_respond(req, 403, {"ok": False,
                                        "error": "unauthorized"})
+    # Secret proven: a deferred webhook body may only be read now.
+    req.load_body()
+    if getattr(req, "body_too_large", False):
+        return json_respond(req, 413, {"ok": False,
+                                       "error": "payload too large"})
     update = req.json_body
     if not isinstance(update, dict):
         return json_respond(req, 400, {"ok": False,
@@ -25124,9 +25695,9 @@ def handle_reseller_webhook(app, req, conn, reseller_id):
             "INSERT OR IGNORE INTO telegram_updates(scope,update_id,"
             "processed_at) VALUES(?,?,?)",
             (reseller_id, update_id, app.now()))
-        conn.execute(
-            "DELETE FROM telegram_updates WHERE processed_at<?",
-            (app.now() - 30 * 86400,))
+        # No retention DELETE here: it scanned the whole dedupe
+        # table on every message. prune_retention() deletes old
+        # rows in bounded batches during periodic work.
         conn.commit()
         if cursor.rowcount == 0:
             return json_respond(req, 200, {"ok": True,
@@ -28620,7 +29191,9 @@ def _dispatch_inner(app, req):
             return dns_sales.handle_banner_image(
                 app, req, conn, match.group(1), match.group(2))
         if path == "/status" and method == "GET":
-            return public_server_status_page(app, req, conn)
+            return public_server_status_page(
+                app, req, conn,
+                neutral=req.host == res_domain)
         if path == "/healthz" and method == "GET":
             return json_respond(req, 200, {
                 "status": "ok", "panel": "RMD PANEL",

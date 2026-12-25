@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,9 @@ func newTenantRuntimeInternal(cfg *InstanceConfig, pool *upstream.UpstreamPool, 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("tenant %s: create data dir: %w", remote.ID(), err)
 	}
+	// A re-added tenant reopens its previous directory: the
+	// deleted-tenant GC marker must not collect it later.
+	_ = os.Remove(filepath.Join(dir, tenantDeletedMarker))
 	cipher, err := crypto.LoadOrGenerateMasterKey(filepath.Join(dir, "master.key"))
 	if err != nil {
 		return nil, fmt.Errorf("tenant %s: %w", remote.ID(), err)
@@ -702,4 +706,139 @@ func (t *tenantRuntime) usageFromStatus(st TenantStatus, clients []database.Clie
 func (t *tenantRuntime) registeredClient(ip string) *database.Client {
 	c, _ := t.clients.IsIPAllowed(ip)
 	return c
+}
+
+// Deleted-tenant directory GC (round 8). A tenant removed from
+// the panel snapshot keeps its on-disk directory (database,
+// master key, usage ledger) so a re-added tenant reopens over
+// its previous data -- but nothing ever collected it, so every
+// deleted logical node leaked disk forever. Now: the first
+// sweep that sees an orphan stamps .deleted-at (the grace
+// clock; orphans from before this feature start their grace
+// at discovery, never retroactively), directories are removed
+// after a 30-day grace, and the total orphaned size is capped
+// (oldest first) so a churn of deleted tenants cannot fill the
+// disk inside the grace window. Every sweep is reported in
+// status.json (tenant_gc).
+const (
+	tenantDeletedMarker = ".deleted-at"
+	tenantGCGrace       = 30 * 24 * time.Hour
+)
+
+// tenantGCCapBytes caps total orphaned tenant data (var for tests).
+var tenantGCCapBytes int64 = 512 << 20
+
+type orphanTenantDir struct {
+	path      string
+	deletedAt time.Time
+	size      int64
+}
+
+func tenantDirSize(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type().IsRegular() {
+			if info, err := d.Info(); err == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
+}
+
+// gcDeletedTenantsLocked sweeps every connection that has an
+// applied snapshot (before that, the live set is unknown and
+// nothing may be marked or deleted). Caller holds agent.mu.
+func (a *Agent) gcDeletedTenantsLocked(now time.Time) TenantGCStatus {
+	report := TenantGCStatus{
+		CapBytes:  tenantGCCapBytes,
+		GraceDays: int(tenantGCGrace / (24 * time.Hour)),
+		LastRunAt: now.Unix(),
+	}
+	var orphans []orphanTenantDir
+	for _, conn := range a.connections {
+		if conn == nil || conn.cfg == nil || !conn.hasApplied {
+			continue
+		}
+		live := map[string]bool{}
+		for _, tenant := range a.tenants {
+			if tenant.conn == conn {
+				live[tenant.tenantID] = true
+			}
+		}
+		base := filepath.Join(conn.cfg.DataDir, "tenants")
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				report.LastError = err.Error()
+			}
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 ||
+				!tenantIDPattern.MatchString(name) ||
+				name == "." || name == ".." {
+				continue
+			}
+			dir := filepath.Join(base, name)
+			if live[name] {
+				_ = os.Remove(filepath.Join(dir, tenantDeletedMarker))
+				continue
+			}
+			marker := filepath.Join(dir, tenantDeletedMarker)
+			deletedAt := time.Time{}
+			if raw, err := os.ReadFile(marker); err == nil {
+				if sec, err := strconv.ParseInt(
+					strings.TrimSpace(string(raw)), 10, 64); err == nil && sec > 0 {
+					deletedAt = time.Unix(sec, 0)
+				}
+			}
+			if deletedAt.IsZero() || deletedAt.After(now) {
+				deletedAt = now
+				if err := writeFileAtomic(marker,
+					[]byte(strconv.FormatInt(now.Unix(), 10)+"\n"),
+					0o600); err != nil {
+					report.LastError = err.Error()
+				}
+			}
+			orphans = append(orphans, orphanTenantDir{
+				path: dir, deletedAt: deletedAt,
+				size: tenantDirSize(dir)})
+		}
+	}
+	sort.Slice(orphans, func(i, j int) bool {
+		return orphans[i].deletedAt.Before(orphans[j].deletedAt)
+	})
+	var total int64
+	for _, orphan := range orphans {
+		total += orphan.size
+	}
+	for _, orphan := range orphans {
+		expired := now.Sub(orphan.deletedAt) >= tenantGCGrace
+		overCap := total > tenantGCCapBytes
+		if !expired && !overCap {
+			report.OrphanedDirs++
+			report.OrphanedBytes += orphan.size
+			continue
+		}
+		if err := os.RemoveAll(orphan.path); err != nil {
+			report.LastError = err.Error()
+			report.OrphanedDirs++
+			report.OrphanedBytes += orphan.size
+			continue
+		}
+		total -= orphan.size
+		report.DeletedDirs++
+		report.DeletedBytes += orphan.size
+		log.Printf("[Node] tenant GC: removed deleted tenant directory %s (%d bytes, deleted %s)",
+			orphan.path, orphan.size,
+			orphan.deletedAt.Format(time.RFC3339))
+	}
+	a.tenantGC = report
+	return report
 }

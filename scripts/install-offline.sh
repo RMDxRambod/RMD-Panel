@@ -297,21 +297,42 @@ if [ -f "${INSTALL_DIR}/whiteprivatedns" ] || [ -f "${INSTALL_DIR}/config.json" 
         exit 1
     fi
 
+    # Required disk space + the archive file itself (mktemp,
+    # 0600 from the first byte) BEFORE stopping the service
+    # (round 8): a full /root discovered after the stop left
+    # the panel down with nothing replaced.
+    NEED_KB=16384
+    install_kb="$(du -sk "${INSTALL_DIR}" 2>/dev/null | awk '{print $1}')"
+    case "${install_kb}" in ''|*[!0-9]*) install_kb=0 ;; esac
+    NEED_KB=$((NEED_KB + install_kb))
+    FREE_KB="$(df -Pk /root 2>/dev/null | awk 'NR==2 {print $4}')"
+    case "${FREE_KB}" in
+        ''|*[!0-9]*) : ;;
+        *)
+            if [ "${FREE_KB}" -lt "${NEED_KB}" ]; then
+                echo -e "  ${RED}✗ Not enough free space in /root for the pre-install archive (need about ${NEED_KB} KB, have ${FREE_KB} KB). The service was not stopped and nothing was changed.${NC}"
+                exit 1
+            fi ;;
+    esac
+    if ! ARCHIVE="$(mktemp --suffix=.tar.gz "/root/whiteprivatedns-preinstall-$(date +%Y%m%d_%H%M%S).XXXXXX")"; then
+        echo -e "  ${RED}✗ Could not create a backup path; the service was not stopped and no files were replaced.${NC}"
+        exit 1
+    fi
+    chmod 600 "${ARCHIVE}"
+
     WAS_ACTIVE=0
     if systemctl is-active --quiet whiteprivatedns 2>/dev/null; then
         echo -e "  ${CYAN}Gracefully stopping the running service...${NC}"
-        systemctl stop whiteprivatedns || { echo -e "  ${RED}Could not stop the existing service; no files replaced.${NC}"; exit 1; }
+        if ! systemctl stop whiteprivatedns; then
+            rm -f "${ARCHIVE}"
+            echo -e "  ${RED}Could not stop the existing service; no files replaced.${NC}"
+            exit 1
+        fi
         WAS_ACTIVE=1
     fi
 
     # A unique archive holds the complete installation, including the database,
     # master key, config, and certificates. Verify it before removing anything.
-    if ! ARCHIVE="$(mktemp --suffix=.tar.gz "/root/whiteprivatedns-preinstall-$(date +%Y%m%d_%H%M%S).XXXXXX")"; then
-        if [ "${WAS_ACTIVE}" = "1" ]; then systemctl start whiteprivatedns || true; fi
-        echo -e "  ${RED}✗ Could not create a backup path; no files replaced.${NC}"
-        exit 1
-    fi
-    chmod 600 "${ARCHIVE}"
     if tar czf "${ARCHIVE}" -C / opt/whiteprivatedns && [ -s "${ARCHIVE}" ] && tar tzf "${ARCHIVE}" >/dev/null; then
         echo -e "  ${GREEN}✓ Previous install archived to: ${ARCHIVE}${NC}"
         echo -e "  ${GREEN}  archive sha256: $(sha256sum "${ARCHIVE}" | awk '{print $1}')${NC}"

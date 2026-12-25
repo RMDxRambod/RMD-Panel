@@ -80,6 +80,12 @@ type StatsService struct {
 	// already-closed channel, so callers may pair it with defer.
 	stop      chan struct{}
 	closeOnce sync.Once
+
+	// Shared-scheduler state (round 8): touched only by the one
+	// telemetry goroutine after registration.
+	teleDue       time.Time
+	teleLastTotal uint64
+	teleCounter   int
 }
 
 // maxSSEClients bounds concurrent live-log subscribers. Each one holds a
@@ -102,8 +108,84 @@ func NewStatsService(
 		stop:          make(chan struct{}),
 	}
 
-	go s.telemetryLoop()
+	registerTelemetry(s)
 	return s
+}
+
+// --- shared staggered telemetry scheduler (round 8) ---------------------------
+//
+// Every tenant used to run its own 1s telemetryLoop: N tenants = N
+// goroutines each sampling process CPU/memory/goroutines every
+// second — the same process-wide numbers, read N times. Now one
+// goroutine ticks at 100ms, services are due once a second at
+// staggered phases, and process metrics are sampled once per tick
+// for every due service.
+
+type telemetryRegistryT struct {
+	mu         sync.Mutex
+	services   map[*StatsService]struct{}
+	started    bool
+	seq        uint64
+	memSamples []metrics.Sample
+	memOK      bool
+	cpuRing    []cpuSample
+	tick       int
+}
+
+var telemetryRegistry = &telemetryRegistryT{services: map[*StatsService]struct{}{}}
+
+func registerTelemetry(s *StatsService) {
+	telemetryRegistry.mu.Lock()
+	defer telemetryRegistry.mu.Unlock()
+	telemetryRegistry.seq++
+	// Stagger: phase = seq mod 10 x 100ms inside the 1s period.
+	s.teleDue = time.Now().Add(time.Duration(telemetryRegistry.seq%10) * 100 * time.Millisecond)
+	telemetryRegistry.services[s] = struct{}{}
+	if !telemetryRegistry.started {
+		telemetryRegistry.started = true
+		telemetryRegistry.memSamples, telemetryRegistry.memOK = newMemorySamples()
+		if cs, err := processCPUSeconds(); err == nil {
+			telemetryRegistry.cpuRing = append(telemetryRegistry.cpuRing,
+				cpuSample{seconds: cs, at: time.Now()})
+		}
+		go telemetrySchedulerLoop()
+	}
+}
+
+func unregisterTelemetry(s *StatsService) {
+	telemetryRegistry.mu.Lock()
+	delete(telemetryRegistry.services, s)
+	telemetryRegistry.mu.Unlock()
+}
+
+func telemetrySchedulerLoop() {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for now := range ticker.C {
+		telemetryRegistry.mu.Lock()
+		var due []*StatsService
+		for s := range telemetryRegistry.services {
+			if !now.Before(s.teleDue) {
+				s.teleDue = now.Add(time.Second)
+				due = append(due, s)
+			}
+		}
+		if len(due) == 0 {
+			telemetryRegistry.mu.Unlock()
+			continue
+		}
+		// Process metrics sampled ONCE for all due services.
+		numCPU := runtime.NumCPU()
+		heapBytes, sysBytes, haveMem := sampleMemory(
+			telemetryRegistry.memSamples, telemetryRegistry.memOK, telemetryRegistry.tick)
+		cpuPct, haveCPU := sampleCPU(&telemetryRegistry.cpuRing, numCPU)
+		goroutines := runtime.NumGoroutine()
+		telemetryRegistry.tick++
+		telemetryRegistry.mu.Unlock()
+		for _, s := range due {
+			s.sampleTelemetry(numCPU, heapBytes, sysBytes, haveMem, cpuPct, haveCPU, goroutines)
+		}
+	}
 }
 
 func (s *StatsService) RecordQuery() {
@@ -333,87 +415,47 @@ func sampleCPU(ring *[]cpuSample, numCPU int) (float64, bool) {
 	return pct, true
 }
 
-// telemetryLoop samples the process's own vital signs once a second, for the tiles on
-// the dashboard's home tab: query rate, throughput, memory, CPU, goroutines.
-//
-// Everything is read *outside* telemetryMu and written inside it, in one critical
-// section per tick. The reads include a file read or a syscall (processCPUSeconds), and
-// holding the lock across those would make a dashboard poll wait on /proc.
-func (s *StatsService) telemetryLoop() {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+// sampleTelemetry folds one second of counters into the cached
+// tiles. Called by the shared scheduler with process metrics
+// already sampled once for every due service.
+func (s *StatsService) sampleTelemetry(numCPU int, heapBytes, sysBytes uint64, haveMem bool, cpuPct float64, haveCPU bool, goroutines int) {
+	current := s.totalQueries.Load()
+	delta := current - s.teleLastTotal
+	s.teleLastTotal = current
 
-	var lastTotal uint64
-	var counter int
-
-	memSamples, memOK := newMemorySamples()
-
-	cpuRing := make([]cpuSample, 0, cpuWindowTicks+1)
-	if cs, err := processCPUSeconds(); err == nil {
-		cpuRing = append(cpuRing, cpuSample{seconds: cs, at: time.Now()})
+	var bytesSent, bytesRecv uint64
+	if s.getProxyStats != nil {
+		_, _, bytesSent, bytesRecv = s.getProxyStats()
 	}
 
-	for {
-		select {
-		case <-s.stop:
-			return
-		case <-ticker.C:
-		}
-
-		current := s.totalQueries.Load()
-		delta := current - lastTotal
-		lastTotal = current
-
-		var bytesSent, bytesRecv uint64
-		if s.getProxyStats != nil {
-			_, _, bytesSent, bytesRecv = s.getProxyStats()
-		}
-
-		// runtime.NumCPU is fixed for the life of the process, but it is read here
-		// rather than once before the loop because sampleCPU needs it to clamp, and a
-		// zero would clamp the first reading of a multi-core process to 100%.
-		numCPU := runtime.NumCPU()
-		heapBytes, sysBytes, haveMem := sampleMemory(memSamples, memOK, counter)
-		cpuPct, haveCPU := sampleCPU(&cpuRing, numCPU)
-		goroutines := runtime.NumGoroutine()
-
-		s.telemetryMu.Lock()
-
-		s.qpsWindow[s.qpsIndex] = delta
-		s.qpsIndex = (s.qpsIndex + 1) % 10
-
-		var sum uint64
-		for _, v := range s.qpsWindow {
-			sum += v
-		}
-		s.qpsRate = float64(sum) / 10.0
-
-		// Network throughput (KB/s) from SNI proxy byte counters. Skipped on the very
-		// first tick, where there is no earlier reading to difference against and the
-		// counters' absolute values would be reported as one second of traffic.
-		if s.lastBytesSent > 0 || s.lastBytesRecv > 0 || counter > 0 {
-			dOut := bytesSent - s.lastBytesSent
-			dIn := bytesRecv - s.lastBytesRecv
-			s.speedInKBps = float64(dIn) / 1024.0
-			s.speedOutKBps = float64(dOut) / 1024.0
-		}
-		s.lastBytesSent = bytesSent
-		s.lastBytesRecv = bytesRecv
-
-		if haveMem {
-			s.cachedRAMMB = float64(heapBytes) / 1024.0 / 1024.0
-			s.cachedSysMB = float64(sysBytes) / 1024.0 / 1024.0
-		}
-		if haveCPU {
-			s.cachedCPUPct = cpuPct
-		}
-		s.numGoroutines = goroutines
-		s.numCPU = numCPU
-
-		s.telemetryMu.Unlock()
-
-		counter++
+	s.telemetryMu.Lock()
+	s.qpsWindow[s.qpsIndex] = delta
+	s.qpsIndex = (s.qpsIndex + 1) % 10
+	var sum uint64
+	for _, v := range s.qpsWindow {
+		sum += v
 	}
+	s.qpsRate = float64(sum) / 10.0
+	if s.lastBytesSent > 0 || s.lastBytesRecv > 0 || s.teleCounter > 0 {
+		dOut := bytesSent - s.lastBytesSent
+		dIn := bytesRecv - s.lastBytesRecv
+		s.speedInKBps = float64(dIn) / 1024.0
+		s.speedOutKBps = float64(dOut) / 1024.0
+	}
+	s.lastBytesSent = bytesSent
+	s.lastBytesRecv = bytesRecv
+	if haveMem {
+		s.cachedRAMMB = float64(heapBytes) / 1024.0 / 1024.0
+		s.cachedSysMB = float64(sysBytes) / 1024.0 / 1024.0
+	}
+	if haveCPU {
+		s.cachedCPUPct = cpuPct
+	}
+	s.numGoroutines = goroutines
+	s.numCPU = numCPU
+	s.telemetryMu.Unlock()
+
+	s.teleCounter++
 }
 
 // Close stops the telemetry loop. Every counter the service already holds stays
@@ -426,7 +468,10 @@ func (s *StatsService) telemetryLoop() {
 // request and exits when that request's context is cancelled, so tearing their
 // channels down from here would race with the handler writing to them.
 func (s *StatsService) Close() {
-	s.closeOnce.Do(func() { close(s.stop) })
+	s.closeOnce.Do(func() {
+		unregisterTelemetry(s)
+		close(s.stop)
+	})
 }
 
 // numCPUFactor caps process CPU%% against the core count (100%% per core).

@@ -53,14 +53,20 @@ func TestMatchForClientProfile(t *testing.T) {
 		}
 		filtered := m.FilterClientPoliciesForPlan("combined", []string{key, "enable_steam"})
 		for _, f := range filtered {
-			if f == key {
+			// enable_downloads is the per-client download switch:
+			// globally locked, but a client selection may carry it.
+			if f == key && key != "enable_downloads" {
 				t.Errorf("locked policy %s survived profile filtering", key)
 			}
 		}
 	}
 	if got, _ := m.MatchForClientProfile("steamcontent.com", "gaming",
-		[]string{"enable_steam", "enable_downloads"}); got == ActionProxy {
-		t.Error("download depot proxied for gaming profile")
+		[]string{"enable_steam", "enable_downloads"}); got != ActionProxy {
+		t.Error("per-client download switch did not proxy the depot for gaming profile")
+	}
+	if got, _ := m.MatchForClientProfile("steamcontent.com", "gaming",
+		[]string{"enable_steam"}); got == ActionProxy {
+		t.Error("download depot proxied without the per-client switch")
 	}
 	if got, _ := m.MatchForClientProfile(social, "gaming",
 		[]string{"enable_discord"}); got == ActionProxy {

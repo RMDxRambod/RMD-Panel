@@ -19,6 +19,7 @@ interface FormValues {
   traffic: number | null
   cycle: string
   policies: string[]
+  game_downloads: boolean
   profile_plan: string
   note: string
   enabled: boolean
@@ -32,8 +33,16 @@ const NON_GAMING_POLICIES = new Set([
   'enable_discord', 'enable_twitch', 'enable_kick', 'enable_spotify',
   'enable_soundcloud', 'enable_google', 'enable_social',
   'enable_platforms_extra', 'enable_ai', 'enable_dev403',
-  'enable_adblock', 'enable_familysafe', 'enable_downloads',
+  'enable_adblock', 'enable_familysafe',
 ])
+// Game downloads are the one exception, matching the host panel's
+// «دانلود بازی: باز» option: the matcher opens a download only when this
+// custom policy is present AND an enabled game category proxies the
+// domain. It is surfaced solely as its own switch below, so it stays
+// out of the generic policy picker (and Select all) like the
+// non-gaming keys above.
+const GAME_DOWNLOADS_POLICY = 'enable_downloads'
+const hiddenFromPicker = (key: string) => NON_GAMING_POLICIES.has(key) || key === GAME_DOWNLOADS_POLICY
 const expiryForDays = (days: number) => toLocalInput(new Date(Date.now() + days * 86400000).toISOString())
 
 // client === null creates; otherwise edits that client. onCreated receives the server's record
@@ -109,7 +118,8 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       ip: client?.allowed_ips?.[0] ?? '',
       traffic: client?.traffic_limit_gb || null,
       cycle: ['daily', 'weekly', 'monthly'].includes(client?.traffic_reset_cycle ?? '') ? client?.traffic_reset_cycle : '',
-      policies: (client?.custom_policies ?? []).filter((k) => !NON_GAMING_POLICIES.has(k)),
+      policies: (client?.custom_policies ?? []).filter((k) => !hiddenFromPicker(k)),
+      game_downloads: (client?.custom_policies ?? []).includes(GAME_DOWNLOADS_POLICY),
       // Legacy social/combined records edit as gaming.
       profile_plan: 'gaming',
       note: client?.note ?? '',
@@ -133,10 +143,14 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
   const save = useMutation({
     mutationFn: async (v: FormValues) => {
       const lockedKeys = new Set((catalog.data?.catalog ?? []).filter((p) => p.locked).map((p) => p.key))
+      // The picker never carries the downloads key, so filtering it out
+      // here and re-adding it only when the switch is on adds/removes
+      // exactly that one policy and leaves the rest untouched.
+      const selectedPolicies = (v.policies ?? []).filter((k) => !hiddenFromPicker(k) && !lockedKeys.has(k))
       const base = {
         traffic_limit_gb: v.traffic ?? 0,
         traffic_reset_cycle: v.cycle ?? '',
-        custom_policies: (v.policies ?? []).filter((k) => !NON_GAMING_POLICIES.has(k) && !lockedKeys.has(k)),
+        custom_policies: v.game_downloads ? [...selectedPolicies, GAME_DOWNLOADS_POLICY] : selectedPolicies,
         profile_plan: 'gaming',
       }
       const exp = fromLocalInput(v.expiry)
@@ -283,6 +297,15 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
           <Select options={nodeOptions} loading={gateways.isLoading} disabled={gateways.isLoading || (gateways.isError && !gateways.data)} />
         </Form.Item>
 
+        <Form.Item
+          name="game_downloads"
+          label={i18n.language === 'fa' ? 'دانلود بازی: باز' : 'Game downloads: open'}
+          valuePropName="checked"
+          extra={i18n.language === 'fa' ? 'دانلود فقط برای دسته‌های بازیِ فعال باز می‌شود.' : 'Downloads open only for enabled game categories.'}
+        >
+          <Switch />
+        </Form.Item>
+
         <Collapse
           ghost
           items={[
@@ -352,7 +375,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                         onClick={() =>
                           form.setFieldValue(
                             'policies',
-                            (catalog.data?.catalog ?? []).filter((p) => !p.locked && !NON_GAMING_POLICIES.has(p.key)).map((p) => p.key),
+                            (catalog.data?.catalog ?? []).filter((p) => !p.locked && !hiddenFromPicker(p.key)).map((p) => p.key),
                           )
                         }
                       >
@@ -369,7 +392,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                         disabled={!catalog.data}
                         loading={catalog.isLoading}
                         optionFilterProp="label"
-                        options={(catalog.data?.catalog ?? []).filter((p) => !p.locked && !NON_GAMING_POLICIES.has(p.key)).map((p) => ({ value: p.key, label: p.label || p.key }))}
+                        options={(catalog.data?.catalog ?? []).filter((p) => !p.locked && !hiddenFromPicker(p.key)).map((p) => ({ value: p.key, label: p.label || p.key }))}
                       />
                     </Form.Item>
                   </Form.Item>

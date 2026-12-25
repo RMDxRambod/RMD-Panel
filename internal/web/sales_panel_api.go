@@ -2,7 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -320,10 +322,16 @@ func (ws *WebServer) handleSalesPanel(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
-		ws.salesBotMu.Lock()
-		result, err := ws.salesPanelDo(r.Context(), req)
+		var result any
+		var err error
+		var view map[string]any
+		ws.runSalesPass(r.Context(), func() {
+			result, err = ws.salesPanelDo(r.Context(), req)
+			if err == nil {
+				view = ws.salesPanelView()
+			}
+		})
 		if err != nil {
-			ws.salesBotMu.Unlock()
 			status := http.StatusBadRequest
 			if pe, ok := err.(*panelActionError); ok {
 				status = pe.status
@@ -331,8 +339,6 @@ func (ws *WebServer) handleSalesPanel(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, status, err.Error())
 			return
 		}
-		view := ws.salesPanelView()
-		ws.salesBotMu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result, "panel": view})
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
@@ -672,12 +678,27 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if shop.BulkRuns == nil {
 			shop.BulkRuns = map[string]salesBulkRun{}
 		}
+		fpSum := sha256.Sum256([]byte(in.Mode + "|" +
+			strconv.FormatInt(in.Amount, 10) + "|" + strconv.Itoa(in.Days)))
+		fingerprint := hex.EncodeToString(fpSum[:])
 		run, seen := shop.BulkRuns[in.IdempotencyKey]
+		if seen && run.Fingerprint != "" && run.Fingerprint != fingerprint {
+			return nil, panelErr(http.StatusConflict,
+				"idempotency_key was already used with different bulk parameters")
+		}
 		if seen && run.Finished {
 			return map[string]any{"charged": run.Charged, "extended": run.Extended, "replayed": true}, nil
 		}
 		if !seen {
-			run = salesBulkRun{CreatedAt: rt.now}
+			run = salesBulkRun{CreatedAt: rt.now, Fingerprint: fingerprint}
+			shop.BulkRuns[in.IdempotencyKey] = run
+			if err := save(); err != nil {
+				return nil, err
+			}
+		} else if run.Fingerprint == "" {
+			// Legacy run: adopt the fingerprint so a later replay
+			// with different parameters conflicts from here on.
+			run.Fingerprint = fingerprint
 			shop.BulkRuns[in.IdempotencyKey] = run
 			if err := save(); err != nil {
 				return nil, err

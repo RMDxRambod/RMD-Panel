@@ -44,6 +44,11 @@ type exchangeSemaphore struct{ ch chan struct{} }
 // no shared budget is installed.
 const DefaultExchangeConcurrency = 512
 
+// MaxUpstreams caps the pool size (round 8): the list was
+// unbounded, so a pasted/configured list of thousands multiplied
+// racing goroutines, benchmark probes and stats without limit.
+const MaxUpstreams = 32
+
 // SetExchangeBudget installs a shared exchange semaphore (the
 // node agent passes the same channel to every tenant pool).
 func (p *UpstreamPool) SetExchangeBudget(sem chan struct{}) {
@@ -99,6 +104,9 @@ func normalizeUpstreams(list []string) []string {
 		}
 		seen[addr] = struct{}{}
 		out = append(out, addr)
+		if len(out) >= MaxUpstreams {
+			break
+		}
 	}
 	return out
 }
@@ -263,6 +271,11 @@ func (p *UpstreamPool) BenchmarkAll() {
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
+			release, aerr := p.acquireAttempt(context.Background())
+			if aerr != nil {
+				return
+			}
+			defer release()
 			start := time.Now()
 			resp, _, err := p.udpClient.Exchange(m, addr)
 			dur := time.Since(start)
@@ -289,21 +302,11 @@ func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, 
 		return nil, 0, "", errors.New("no upstream resolvers configured")
 	}
 
-	if sem := p.exchangeSem.Load(); sem != nil {
-		// Capture the semaphore locally: acquire and release must
-		// hit the SAME channel even if the budget is swapped
-		// mid-exchange. Brief queue, then refuse: an unbounded
-		// wait would just move the pile-up into handler goroutines.
-		timer := time.NewTimer(200 * time.Millisecond)
-		select {
-		case sem.ch <- struct{}{}:
-			timer.Stop()
-			defer func() { <-sem.ch }()
-		case <-timer.C:
-			return nil, 0, "", errors.New("upstream concurrency budget exhausted")
-		}
-	}
-
+	// No per-exchange slot (round 8): the semaphore counts
+	// ATTEMPTS (sockets), acquired in queryOne — one exchange
+	// racing N upstreams with TCP retries holds N+ sockets, and
+	// counting it as one let the real socket count multiply past
+	// the budget by the pool size.
 	queryMsg := p.prepareQuery(req, ecs)
 
 	if racing && len(upstreams) > 1 {
@@ -398,11 +401,42 @@ func questionSummary(m *dns.Msg) string {
 // comes back truncated so large RRsets (many A records, DNSSEC) are not silently
 // clipped. A failed TCP retry leaves the truncated UDP answer in place — clipped
 // beats nothing. Whatever comes back has to answer the question that was asked.
+// acquireAttempt takes one socket slot from the shared budget.
+// Brief queue, then refuse: an unbounded wait would just move the
+// pile-up into handler goroutines. The returned release must be
+// called exactly once.
+func (p *UpstreamPool) acquireAttempt(ctx context.Context) (func(), error) {
+	sem := p.exchangeSem.Load()
+	if sem == nil {
+		return func() {}, nil
+	}
+	timer := time.NewTimer(200 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case sem.ch <- struct{}{}:
+		return func() { <-sem.ch }, nil
+	case <-timer.C:
+		return nil, errors.New("upstream concurrency budget exhausted")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (p *UpstreamPool) queryOne(ctx context.Context, req *dns.Msg, addr string) (*dns.Msg, time.Duration, error) {
+	release, err := p.acquireAttempt(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
 	resp, rtt, err := p.udpClient.ExchangeContext(ctx, req, addr)
+	release()
 	if err == nil && resp != nil && resp.Truncated {
-		if tcpResp, tcpRTT, tcpErr := p.tcpClient.ExchangeContext(ctx, req, addr); tcpErr == nil && tcpResp != nil {
-			resp, rtt, err = tcpResp, tcpRTT, nil
+		// The TCP retry is a second socket: its own slot.
+		if releaseTCP, aerr := p.acquireAttempt(ctx); aerr == nil {
+			tcpResp, tcpRTT, tcpErr := p.tcpClient.ExchangeContext(ctx, req, addr)
+			releaseTCP()
+			if tcpErr == nil && tcpResp != nil {
+				resp, rtt, err = tcpResp, tcpRTT, nil
+			}
 		}
 	}
 	if err == nil && !answersTheQuestion(req, resp) {

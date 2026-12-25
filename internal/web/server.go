@@ -80,6 +80,14 @@ type WebServer struct {
 	// reminder scheduler and bot-settings saves all mutate the same
 	// settings/state records, so they take turns instead of racing.
 	salesBotMu sync.Mutex
+	// salesSendQueue, when set under salesBotMu, collects Telegram
+	// sends for the current pass so they flush AFTER the lock is
+	// released (round 9): network latency no longer serialises
+	// every bot/miniapp/callback behind one slow send.
+	salesSendQueue *[]telegramSendJob
+	// salesReconcileMu serialises Telegram webhook reconciliation
+	// (network) without holding salesBotMu (round 9).
+	salesReconcileMu sync.Mutex
 	// node online/offline webhook transitions (public_webhooks.go)
 	nodeStateMu     sync.Mutex
 	nodeOnlineState map[string]bool

@@ -161,6 +161,16 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		// account has no cycle.
 		"next_traffic_reset": view.NextTrafficReset,
 		"quota_exceeded":     view.QuotaExceeded,
+
+		// Per-client delivery links on the OWNER's domain: a
+		// reseller-owned client's card copied from the master panel
+		// used to carry the master subscription/DoH domain because
+		// the dashboard rebuilt links from /api/config. These are
+		// the same owner-domain links the bot delivers; they carry
+		// only the token the caller already presented.
+		"subscription_link": ws.subscriptionLinkForClient(client),
+		"register_link":     ws.registerLinkForClient(client),
+		"doh_url":           ws.dohURLForClient(client),
 	})
 }
 
@@ -394,7 +404,8 @@ func (ws *WebServer) handleIPPage(w http.ResponseWriter, r *http.Request) {
 	// buyer, so the master brand/logo must never appear here. The
 	// language follows the same negotiation as the portal itself.
 	lang := negotiatePortalLang(w, r, ws.loadPanelBrand().Language)
-	title := "اشتراک"
+	t := portalBundle(lang)
+	title := t.NeutralTitle
 	if ws.db != nil {
 		if name := strings.TrimSpace(service.LoadSalesBotConfig(ws.db).BrandName); name != "" && ws.salesScope == "" {
 			title = name
@@ -402,13 +413,10 @@ func (ws *WebServer) handleIPPage(w http.ResponseWriter, r *http.Request) {
 	}
 	// A reseller-scoped shop uses that reseller's own brand, never master's.
 	if ws.salesScope != "" && ws.db != nil {
-		title = "اشتراک"
+		title = t.NeutralTitle
 		if reseller, err := ws.db.GetReseller(ws.salesScope); err == nil && reseller != nil && reseller.BrandName != "" {
 			title = reseller.BrandName
 		}
-	}
-	if lang != portalLangFa && title == "اشتراک" {
-		title = "Subscription"
 	}
 	dir := portalDir(lang)
 	head, body := "IP registration API", "POST your new address here with your registration secret.<br>Open your <b>/sub/…</b> portal link to manage your IP."
@@ -787,7 +795,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		}
 		data.NeutralBrand = true
 		data.HasLogo = false
-		data.Title = "اشتراک"
+		data.Title = t.NeutralTitle
 		data.Slogan = ""
 		data.NeonCSS = ""
 		data.ThemeCSS = ""
@@ -835,9 +843,8 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 			// only runs for a resolved client.
 			data.NeutralBrand = true
 			data.HasLogo = false
-			data.Title = "اشتراک"
+			data.Title = t.NeutralTitle
 			if lang != portalLangFa {
-				data.Title = "Subscription"
 				data.T.Subtitle = "Low-Latency Gaming DNS Engine"
 			} else {
 				data.T.Subtitle = "سرویس دامنه‌شکن کم‌تأخیر"

@@ -72,7 +72,10 @@ type Agent struct {
 	mu      sync.Mutex
 	tenants map[string]*tenantRuntime // every runtime ever created (active + retired), internal keys
 	serving bool
-	logFile *os.File
+	// tenantGC is the last deleted-tenant GC sweep report,
+	// surfaced in status.json (see tenant.go).
+	tenantGC TenantGCStatus
+	logFile  *os.File
 	// Update staging is process-wide (one binary), whichever panel
 	// pushed the directive.
 	updateKey    string
@@ -725,6 +728,12 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		}
 		a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
 		a.applyTransportsLocked(norm.transports)
+		// Same snapshot again is still a GC tick: a tenant
+		// deleted 30 days ago must be collected even when the
+		// panel config never changes again.
+		if a.gcDeletedTenantsLocked(time.Now()).DeletedDirs > 0 {
+			a.writeStatusLocked()
+		}
 		return nil
 	}
 
@@ -841,6 +850,10 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 			}
 		}
 	}
+	// Mark/collect deleted-tenant directories (30-day grace,
+	// size cap, status report). Runs on every applied snapshot
+	// so orphans from before this feature are discovered too.
+	a.gcDeletedTenantsLocked(time.Now())
 	conn.defaultTenantKey = ""
 	if norm.defaultTenantID != "" {
 		conn.defaultTenantKey = conn.tenantKey(norm.defaultTenantID)
@@ -1750,6 +1763,10 @@ func (a *Agent) writeStatusLocked() {
 			ps.OfflineGraceExpiresAt = conn.graceDeadline()
 			st.Panels = append(st.Panels, ps)
 		}
+	}
+	if a.tenantGC.LastRunAt > 0 {
+		gc := a.tenantGC
+		st.TenantGC = &gc
 	}
 	data, err := marshalJSONIndent(st)
 	if err != nil {

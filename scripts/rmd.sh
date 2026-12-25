@@ -781,15 +781,14 @@ PYEOF
     echo "محدودیت تلگرام: وبهوک فقط پورت‌های 443/80/88/8443 را قبول می‌کند و مینی‌اپ روی https://IP ممکن است رد شود؛ برای آن‌ها دامنه مطمئن‌تر است."
   fi
 }
-# Verify a downloaded release file against the release SHA256SUMS.txt.
-verify_release_file() { # verify_release_file <asset> <path>
-  local sums want got
-  sums=$(mktemp) || return 1
-  if ! curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' "$REL/SHA256SUMS.txt" -o "$sums" 2>/dev/null; then
-    rm -f "$sums"; return 1
-  fi
-  want=$(awk -v name="$1" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == name) print $1 }' "$sums")
-  rm -f "$sums"
+# Verify a downloaded release file against a SHA256SUMS.txt
+# fetched ONCE for the whole operation (round 8): re-fetching
+# sums from "latest" per file could verify the installer
+# against one release and the CLI against the next.
+verify_release_file() { # verify_release_file <asset> <path> <sums-file>
+  local want got
+  [ -f "$3" ] || return 1
+  want=$(awk -v name="$1" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == name) print $1 }' "$3")
   [ "${#want}" -eq 64 ] || return 1
   got=$(sha256sum "$2" 2>/dev/null | awk '{print $1}')
   [ -n "$got" ] && [ "$got" = "$want" ]
@@ -815,8 +814,34 @@ backup() {
   if [ -d "$PANEL_DIR/certs" ] && [ ! -L "$PANEL_DIR/certs" ]; then
     parts+=("certs")
   fi
+  # Round 8: WAL/SHM, version and sidecars ride along so the
+  # backup restores as one consistent set (restore.sh swaps
+  # them atomically and removes stale ones absent here).
+  for part in data.db-wal data.db-shm version.json admin-path.txt \
+              .update-state.json default-node.desired rmd-panel.prev; do
+    if [ -f "$PANEL_DIR/$part" ] && [ ! -L "$PANEL_DIR/$part" ]; then
+      parts+=("$part")
+    fi
+  done
   mkdir -p "$d" || { echo "بکاپ ساخته نشد: پوشهٔ بکاپ ساخته نشد." >&2; return 1; }
   chmod 0700 "$d" 2>/dev/null || true
+  # Required space BEFORE stopping the panel: parts size +
+  # margin must fit in the backup dir, or nothing changes.
+  local need_kb=16384 free_kb part_kb
+  for part in "${parts[@]}"; do
+    part_kb=$(du -sk "$PANEL_DIR/$part" 2>/dev/null | awk '{print $1}')
+    case "$part_kb" in ''|*[!0-9]*) part_kb=0 ;; esac
+    need_kb=$((need_kb + part_kb))
+  done
+  free_kb=$(df -Pk "$d" 2>/dev/null | awk 'NR==2 {print $4}')
+  case "$free_kb" in
+    ''|*[!0-9]*) : ;;
+    *)
+      if [ "$free_kb" -lt "$need_kb" ]; then
+        echo "بکاپ ساخته نشد: فضای آزاد کافی نیست (حدود ${need_kb}KB لازم، ${free_kb}KB آزاد). پنل متوقف نشد و چیزی تغییر نکرد." >&2
+        return 1
+      fi ;;
+  esac
   # Consistent copy: stop the panel while tar reads the bbolt file
   # (a live copy can tear), then start it again if it was running.
   local was_active=0
@@ -865,24 +890,53 @@ update_all() {
   acquire_cli_lock
   local tmp rc=0
   tmp=$(mktemp -d) || return 1
-  # Installer is executed as root: verify it against the release
-  # SHA256SUMS.txt first, exactly like the binary it installs.
-  if curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" \
-      && verify_release_file install-rmd-panel.sh "$tmp/p.sh" \
+  # Pin the whole operation to ONE release tag (round 8):
+  # resolve latest once via panel-version.json, then fetch
+  # SHA256SUMS.txt once and both the installer and rmd.sh
+  # from that exact tag. The old shape fetched installer,
+  # sums (twice) and CLI all from "latest" separately, so a
+  # release flip mid-operation paired files from two releases
+  # -- and the CLI updated even when the panel update failed.
+  local version="" tag="" base=""
+  if curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' \
+      "$REL/panel-version.json" -o "$tmp/panel-version.json" 2>/dev/null; then
+    version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+      "$tmp/panel-version.json" | head -n 1)
+  fi
+  case "$version" in
+    [0-9]*.[0-9]*.[0-9]*) tag="v$version" ;;
+    *)
+      echo "آپدیت ناموفق بود: نسخهٔ آخرین ریلیز خوانده نشد؛ چیزی تغییر نکرد." >&2
+      rm -rf "$tmp"
+      return 1 ;;
+  esac
+  base="https://github.com/RMDxRambod/RMD-Panel/releases/download/$tag"
+  if ! curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' \
+      "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" 2>/dev/null; then
+    echo "آپدیت ناموفق بود: SHA256SUMS.txt ریلیز $tag دانلود نشد؛ چیزی تغییر نکرد." >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  # Installer is executed as root: verify it against the pinned
+  # release SHA256SUMS.txt first, exactly like the binary.
+  if curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' "$base/install-rmd-panel.sh" -o "$tmp/p.sh" \
+      && verify_release_file install-rmd-panel.sh "$tmp/p.sh" "$tmp/SHA256SUMS.txt" \
       && bash -n "$tmp/p.sh" && RMD_PANEL_LOCK_HELD=1 bash "$tmp/p.sh"; then
     :
   else
-    echo "آپدیت پنل ناموفق بود (دانلود یا checksum یا نصب)" >&2
-    rc=1
+    echo "آپدیت پنل ناموفق بود (دانلود یا checksum یا نصب)؛ دستور rmd هم دست نخورد تا با پنل هم‌نسخه بماند." >&2
+    rm -rf "$tmp"
+    return 1
   fi
-  # نصب اتمیک CLI: دانلود و بررسی checksum در فایل موقت همان پوشه،
-  # بعد rename؛ دانلود ناقص هرگز دستور rmd فعلی را خراب نمی‌کند.
+  # نصب اتمیک CLI از همان تگ pin‌شده: دانلود و بررسی checksum در
+  # فایل موقت همان پوشه، بعد rename؛ دانلود ناقص هرگز دستور rmd
+  # فعلی را خراب نمی‌کند.
   local cli_tmp=""
   cli_tmp=$(mktemp "$BIN_DIR/.rmd.XXXXXX" 2>/dev/null || true)
   if [ -n "$cli_tmp" ] \
-      && curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' "$REL/rmd.sh" -o "$cli_tmp" \
+      && curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' "$base/rmd.sh" -o "$cli_tmp" \
       && [ -s "$cli_tmp" ] && bash -n "$cli_tmp" \
-      && verify_release_file rmd.sh "$cli_tmp"; then
+      && verify_release_file rmd.sh "$cli_tmp" "$tmp/SHA256SUMS.txt"; then
     chmod 0755 "$cli_tmp"
     if mv -f "$cli_tmp" "$BIN_DIR/rmd"; then
       echo "دستور rmd به‌روز شد."

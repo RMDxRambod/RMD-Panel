@@ -51,6 +51,12 @@ func webhookURLAllowed(raw string) error {
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("invalid webhook URL")
 	}
+	if u.User != nil {
+		// Credentials in the URL would be stored, listed back and
+		// leaked into delivery errors; the signing secret is the
+		// authentication mechanism.
+		return fmt.Errorf("webhook URL must not contain credentials")
+	}
 	if u.Scheme == "http" {
 		host := u.Hostname()
 		if host == "localhost" {
@@ -69,9 +75,38 @@ func webhookURLAllowed(raw string) error {
 	return validatePublicHTTPSBase(origin)
 }
 
+// redactWebhookURL strips any userinfo from a stored webhook URL
+// (records written before userinfo was refused at create/update).
+func redactWebhookURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
+}
+
+// redactWebhookError removes the stored URL (and its userinfo) from
+// a delivery error before it is persisted/shown: http client errors
+// embed the full request URL.
+func redactWebhookError(wh database.PublicWebhook, text string) string {
+	if wh.URL != "" {
+		text = strings.ReplaceAll(text, wh.URL, redactWebhookURL(wh.URL))
+	}
+	if u, err := url.Parse(wh.URL); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			text = strings.ReplaceAll(text, pw, "***")
+		}
+		if name := u.User.Username(); name != "" {
+			text = strings.ReplaceAll(text, name+"@", "***@")
+		}
+	}
+	return text
+}
+
 func webhookView(wh database.PublicWebhook) map[string]any {
 	return map[string]any{
-		"id": wh.ID, "name": wh.Name, "url": wh.URL, "events": wh.Events,
+		"id": wh.ID, "name": wh.Name, "url": redactWebhookURL(wh.URL), "events": wh.Events,
 		"enabled": wh.Enabled, "created_at": wh.CreatedAt, "updated_at": wh.UpdatedAt,
 		"has_secret": wh.Secret != "",
 	}
@@ -664,7 +699,7 @@ func (ws *WebServer) webhookAttempt(wh database.PublicWebhook, event, deliveryID
 	resp, err := webhookHTTPDo(ctx, req)
 	cancel()
 	if err != nil {
-		return 0, err.Error(), true
+		return 0, redactWebhookError(wh, err.Error()), true
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
@@ -707,7 +742,7 @@ func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, dat
 		resp, err := webhookHTTPDo(ctx, req)
 		cancel()
 		if err != nil {
-			delivery.Error = err.Error()
+			delivery.Error = redactWebhookError(wh, err.Error())
 			delivery.StatusCode = 0
 			continue
 		}

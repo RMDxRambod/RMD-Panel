@@ -34,6 +34,12 @@ class StatusUpdateAlertsTest(unittest.TestCase):
             "created_at,updated_at) VALUES"
             "('gw1','secret-name','approved',1,?,0,'203.0.113.9',"
             "'arm64',?,?)", (now, now, now))
+        # Buyer-facing online also needs an enabled logical node.
+        self.conn.execute(
+            "INSERT INTO nodes(id,gateway_id,tenant_id,name,plan,"
+            "enabled,created_at,updated_at) VALUES"
+            "('node1','gw1','tenant1','secret-name','gaming',1,?,?)",
+            (now, now))
         self.conn.commit()
 
     def tearDown(self):

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/netutil"
 )
 
@@ -840,14 +841,21 @@ func resolveGatewayCallbackOrder(rt *salesBotRuntime, gatewayID, orderID string,
 	return nil
 }
 
-// handleGatewayCallback is the public return/webhook endpoint for
-// online payments (?pay=callback&gw=<id>[&order=<id>] on the webhook
-// path). It trusts nothing in the request: the order must be
-// awaiting payment, attempts are capped, and the gateway itself
-// must confirm the exact amount server-to-server before anything is
-// credited or provisioned. Repeat callbacks on a settled order are
-// a harmless success page. Caller holds salesBotMu.
-func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Request) {
+// handleGatewayCallbackScoped is the public return/webhook
+// endpoint for online payments (?pay=callback&gw=<id>[&order=<id>]
+// on the webhook path). It trusts nothing in the request: the order
+// must be awaiting payment, attempts are capped, and the gateway
+// itself must confirm the exact amount server-to-server before
+// anything is credited or provisioned. Repeat callbacks on a
+// settled order are a harmless success page.
+//
+// Round 9 lock split: phase 1 (resolve/check) and phase 2 (settle)
+// run under salesBotMu in the right scope; the gateway's
+// server-to-server verification — the network part — runs between
+// them with no lock held, and Telegram sends from settling flush
+// after unlock. reseller is nil for the master bot.
+func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.Request, reseller *database.Reseller) {
+	botUsername := ""
 	page := func(ok bool, fa, en string) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		icon := "✅"
@@ -855,8 +863,8 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 			icon = "⚠️"
 		}
 		botLink := ""
-		if bot := ws.loadSalesBot(); bot.BotUsername != "" {
-			botLink = "<p><a href=\"https://t.me/" + bot.BotUsername +
+		if botUsername != "" {
+			botLink = "<p><a href=\"https://t.me/" + botUsername +
 				"\" style=\"color:#7c5cff\">بازگشت به ربات / Back to the bot</a></p>"
 		}
 		_, _ = w.Write([]byte("<!DOCTYPE html><html lang=\"fa\" dir=\"rtl\"><meta charset=\"utf-8\">" +
@@ -873,30 +881,18 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 		page(false, shopNoDomainFA, shopNoDomainEN)
 		return
 	}
-	bot := ws.loadSalesBot()
-	if !bot.Enabled || bot.Token == "" {
-		fail()
-		return
-	}
-	gatewayID := r.URL.Query().Get("gw")
-	orderID := r.URL.Query().Get("order")
-	def, ok := salesGatewayDefByID(gatewayID)
-	if !ok {
-		fail()
-		return
-	}
 	// Callback params, merged like the host: query, then form body,
 	// then JSON body (later wins), types preserved. The raw body
 	// and headers are kept untouched for webhook signatures.
+	// Parsing needs no lock.
+	gatewayID := r.URL.Query().Get("gw")
+	orderID := r.URL.Query().Get("order")
 	params := map[string]any{}
 	for k, vs := range r.URL.Query() {
 		if len(vs) > 0 {
 			params[k] = vs[0]
 		}
 	}
-	// bodyParams is the gateway's own payload only. Signature
-	// checks (NOWPayments/Plisio) run over this, never over our
-	// callback routing query (pay/gw/order/json).
 	bodyParams := map[string]any{}
 	var rawBody []byte
 	if r.Method == http.MethodPost {
@@ -925,8 +921,6 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if len(bodyParams) == 0 {
-		// GET callback: the gateway payload rides the query; strip
-		// only our routing keys from the signed set.
 		for k, v := range params {
 			switch k {
 			case "pay", "gw", "order", "json":
@@ -935,81 +929,150 @@ func (ws *WebServer) handleGatewayCallback(w http.ResponseWriter, r *http.Reques
 			}
 		}
 	}
-	verifyRaw := rawBody
-	if def.Custom &&
-		strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-		verifyRaw = nil // form posts are not signed custom webhooks
-	}
-	rt := ws.newSalesBotRuntime(r.Context(), bot)
-	if rt.state.loadErr != nil {
-		http.Error(w, "state unavailable", http.StatusInternalServerError)
-		return
-	}
-	order := resolveGatewayCallbackOrder(rt, gatewayID, orderID, params)
-	if order == nil {
-		fail()
-		return
-	}
-	if order.Status == "approved" {
-		page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
-		return
-	}
-	// An expired order whose payment still lands goes through the
-	// same server-to-server verification, then the amount returns
-	// to the buyer's wallet (settleLateExpiredPayment) instead of
-	// being stranded.
-	lateExpired := order.Status == "rejected" && order.RejectReason == "payment_expired" &&
-		!order.ExternalRefunded
-	if order.Status != "awaiting_payment" && !lateExpired {
-		fail()
-		return
-	}
-	cfg := rt.gatewayConfig(gatewayID)
-	if cfg == nil || !cfg.configured(def) {
-		fail()
-		return
-	}
-	if !gatewayCallbackAllowed(cfg, order) {
-		fail()
-		return
-	}
-	if callbackAttemptsExhausted(order, rt.now) {
-		fail()
-		return
-	}
-	// Split payment: verify only the external share the gateway
-	// collected (Price-WalletUsed); the wallet share was debited
-	// at order creation and is not the gateway's to confirm.
-	verifyParams := params
-	if gatewayID == "nowpayments" || gatewayID == "plisio" {
-		verifyParams = bodyParams
-	}
-	verified, txID := gatewayVerify(r.Context(), def, cfg, orderExternalDue(order), order,
-		verifyParams, verifyRaw, r.Header, netutil.ClientIP(r))
-	if !verified {
-		order.CallbackAttempts++
-		if order.CallbackWindowAt == 0 {
-			order.CallbackWindowAt = rt.now
+
+	// Phase 1 under the lock, in scope: resolve + check + snapshot.
+	var def salesGatewayDef
+	var cfg *salesGatewayConfig
+	var orderSnap salesBotOrder
+	var verifyParams map[string]any
+	var verifyRaw []byte
+	var amountDue int64
+	handled := false
+	phase1 := func() bool {
+		bot := ws.loadSalesBot()
+		botUsername = bot.BotUsername
+		if !bot.Enabled || bot.Token == "" {
+			fail()
+			return true
 		}
+		var ok bool
+		def, ok = salesGatewayDefByID(gatewayID)
+		if !ok {
+			fail()
+			return true
+		}
+		verifyRaw = rawBody
+		if def.Custom &&
+			strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+			verifyRaw = nil // form posts are not signed custom webhooks
+		}
+		rt := ws.newSalesBotRuntime(r.Context(), bot)
+		if rt.state.loadErr != nil {
+			http.Error(w, "state unavailable", http.StatusInternalServerError)
+			return true
+		}
+		order := resolveGatewayCallbackOrder(rt, gatewayID, orderID, params)
+		if order == nil {
+			fail()
+			return true
+		}
+		if order.Status == "approved" {
+			page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
+			return true
+		}
+		lateExpired := order.Status == "rejected" && order.RejectReason == "payment_expired" &&
+			!order.ExternalRefunded
+		if order.Status != "awaiting_payment" && !lateExpired {
+			fail()
+			return true
+		}
+		cfg = rt.gatewayConfig(gatewayID)
+		if cfg == nil || !cfg.configured(def) {
+			fail()
+			return true
+		}
+		if !gatewayCallbackAllowed(cfg, order) {
+			fail()
+			return true
+		}
+		if callbackAttemptsExhausted(order, rt.now) {
+			fail()
+			return true
+		}
+		// Split payment: verify only the external share.
+		verifyParams = params
+		if gatewayID == "nowpayments" || gatewayID == "plisio" {
+			verifyParams = bodyParams
+		}
+		orderSnap = *order
+		amountDue = orderExternalDue(order)
+		cfgCopy := *cfg
+		cfg = &cfgCopy
+		return false
+	}
+	ws.salesBotMu.Lock()
+	if reseller != nil {
+		_ = ws.withResellerBotScope(reseller, func() { handled = phase1() })
+	} else {
+		handled = phase1()
+	}
+	ws.salesBotMu.Unlock()
+	if handled {
+		return
+	}
+
+	// Verification network call: NO lock held.
+	verified, txID := gatewayVerify(r.Context(), def, cfg, amountDue, &orderSnap,
+		verifyParams, verifyRaw, r.Header, netutil.ClientIP(r))
+
+	// Phase 2 under the lock, in scope: reload, recheck, settle.
+	// Telegram sends queue and flush after unlock.
+	queue := &[]telegramSendJob{}
+	phase2 := func() {
+		bot := ws.loadSalesBot()
+		rt := ws.newSalesBotRuntime(r.Context(), bot)
+		if rt.state.loadErr != nil {
+			http.Error(w, "state unavailable", http.StatusInternalServerError)
+			return
+		}
+		order := rt.state.Orders[orderSnap.ID]
+		if order == nil {
+			fail()
+			return
+		}
+		if order.Status == "approved" {
+			page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
+			return
+		}
+		lateExpired := order.Status == "rejected" && order.RejectReason == "payment_expired" &&
+			!order.ExternalRefunded
+		if order.Status != "awaiting_payment" && !lateExpired {
+			fail()
+			return
+		}
+		if !verified {
+			order.CallbackAttempts++
+			if order.CallbackWindowAt == 0 {
+				order.CallbackWindowAt = rt.now
+			}
+			rt.saveState()
+			fail()
+			return
+		}
+		order.CallbackAttempts = 0
 		rt.saveState()
-		fail()
-		return
-	}
-	order.CallbackAttempts = 0
-	rt.saveState()
-	if err := rt.completeOnlineOrder(order, txID); err != nil {
-		// Money is verified and recorded; provisioning is in the
-		// admin queue and the buyer was told in the bot.
+		if err := rt.completeOnlineOrder(order, txID); err != nil {
+			page(true,
+				"پرداخت تأیید شد؛ اشتراک شما در حال آماده‌سازی است و در ربات ارسال می‌شود.",
+				"Payment confirmed; your subscription is being prepared and will arrive in the bot.")
+			return
+		}
+		if order.Kind == "topup" {
+			page(true, "پرداخت تأیید و کیف پول شما شارژ شد.", "Payment confirmed and your wallet was topped up.")
+			return
+		}
 		page(true,
-			"پرداخت تأیید شد؛ اشتراک شما در حال آماده‌سازی است و در ربات ارسال می‌شود.",
-			"Payment confirmed; your subscription is being prepared and will arrive in the bot.")
-		return
+			"پرداخت تأیید شد؛ اشتراک شما در ربات ارسال شد.",
+			"Payment confirmed; your subscription was sent in the bot.")
 	}
-	if order.Kind == "topup" {
-		page(true, "پرداخت تأیید و کیف پول شما شارژ شد.", "Payment confirmed and your wallet was topped up.")
-		return
+	ws.salesBotMu.Lock()
+	ws.salesSendQueue = queue
+	if reseller != nil {
+		_ = ws.withResellerBotScope(reseller, phase2)
+	} else {
+		phase2()
 	}
-	page(true,
-		"پرداخت تأیید شد؛ اشتراک شما در ربات ارسال شد.",
-		"Payment confirmed; your subscription was sent in the bot.")
+	ws.salesSendQueue = nil
+	ws.salesBotMu.Unlock()
+	ws.flushTelegramSends(r.Context(), queue)
 }

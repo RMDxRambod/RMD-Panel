@@ -124,26 +124,47 @@ func TestDownloadVetoLeavesTheStorefrontAlone(t *testing.T) {
 func TestDownloadVetoPerClientMatrix(t *testing.T) {
 	const depot = "steamcontent.com"
 
-	t.Run("global off beats a plan that selected it", func(t *testing.T) {
-		m := NewMatcher() // veto off
-		// The subscriber's plan names the download category, but the operator pays for
-		// the bandwidth, so the operator's OFF wins.
+	t.Run("per-client switch open proxies the depot", func(t *testing.T) {
+		m := NewMatcher() // global veto locked on
+		mustMatchClient(t, m, depot, []string{"enable_steam", "enable_downloads"}, ActionProxy)
+	})
+
+	t.Run("per-client switch closed keeps the depot direct", func(t *testing.T) {
+		m := NewMatcher()
+		mustMatchClient(t, m, depot, []string{"enable_steam"}, ActionDirect)
+		mustMatchClient(t, m, "store.steampowered.com", []string{"enable_steam"}, ActionProxy)
+	})
+
+	t.Run("switch without the game category proxies nothing", func(t *testing.T) {
+		m := NewMatcher()
+		mustMatchClient(t, m, depot, []string{"enable_downloads"}, ActionDirect)
+		m.SetRuleEnabled("enable_steam", false)
 		mustMatchClient(t, m, depot, []string{"enable_steam", "enable_downloads"}, ActionDirect)
 	})
 
-	t.Run("an enable attempt changes nothing for any plan", func(t *testing.T) {
+	t.Run("global enable attempt still refused, per-client still works", func(t *testing.T) {
 		m := NewMatcher()
 		if m.SetRuleEnabled("enable_downloads", true) {
-			t.Fatal("enable_downloads could be switched on; it is locked")
+			t.Fatal("enable_downloads could be switched on globally; it is locked")
 		}
-		mustMatchClient(t, m, depot, []string{"enable_steam", "enable_downloads"}, ActionDirect)
+		mustMatchClient(t, m, depot, []string{"enable_steam", "enable_downloads"}, ActionProxy)
 		mustMatchClient(t, m, depot, []string{"enable_steam"}, ActionDirect)
-		mustMatchClient(t, m, "store.steampowered.com", []string{"enable_steam"}, ActionProxy)
+		// No client selection: global veto still direct.
+		mustMatch(t, m, depot, ActionDirect)
 	})
 
 	t.Run("a client with no plan inherits the veto", func(t *testing.T) {
 		m := NewMatcher()
 		mustMatchClient(t, m, depot, nil, ActionDirect)
+	})
+
+	t.Run("filters preserve the per-client switch only", func(t *testing.T) {
+		m := NewMatcher()
+		got := m.FilterClientPoliciesForPlan("gaming",
+			[]string{"enable_steam", "enable_downloads", "enable_discord"})
+		if len(got) != 2 || got[0] != "enable_steam" || got[1] != "enable_downloads" {
+			t.Errorf("FilterClientPoliciesForPlan = %v, want [enable_steam enable_downloads]", got)
+		}
 	})
 }
 

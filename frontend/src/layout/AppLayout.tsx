@@ -97,7 +97,6 @@ export default function AppLayout() {
   const isAdmin = me?.role === 'admin'
   const rawTab = new URLSearchParams(search).get('tab') ?? 'general'
   const settingsTab = SETTINGS_TABS.some((s) => s.tab === rawTab) ? rawTab : (LEGACY_TAB[rawTab] ?? 'general')
-  const firstNav = useRef(true)
   useEffect(() => {
     const titles: Record<string, string> = {
       '/overview': t('nav.dashboard'), '/clients': t('nav.users'), '/servers': t('nav.servers'),
@@ -113,9 +112,20 @@ export default function AppLayout() {
       el.setAttribute('aria-label', fa ? 'جدول — برای اسکرول افقی فوکوس کنید' : 'Table — focus to scroll horizontally')
       el.classList.add('table-scroll')
     })
-    if (firstNav.current) { firstNav.current = false; return }
-    document.getElementById('main-content')?.focus({ preventScroll: true })
   }, [pathname, t, i18n.language])
+  // Focus moves to main ONLY on a route change. This used to ride
+  // the effect above, so switching language in the header (t and
+  // i18n.language change, pathname does not) yanked focus from the
+  // language button to main.
+  const prevPathname = useRef<string | null>(null)
+  useEffect(() => {
+    if (prevPathname.current === null || prevPathname.current === pathname) {
+      prevPathname.current = pathname
+      return
+    }
+    prevPathname.current = pathname
+    document.getElementById('main-content')?.focus({ preventScroll: true })
+  }, [pathname])
   const selected = pathname.startsWith('/api')
     ? '/api'
     : pathname.startsWith('/policies')

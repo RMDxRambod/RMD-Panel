@@ -3505,6 +3505,8 @@ WALLET_TX_LABELS = {
     "purchase": ("خرید اشتراک", "Subscription purchase"),
     "auto_renew": ("تمدید خودکار", "Auto-renewal"),
     "wallet_refund": ("برگشت به کیف پول", "Wallet refund"),
+    "late_payment": ("پرداخت دیرهنگام سفارش منقضی",
+                     "Late payment for an expired order"),
     "referral": ("کمیسیون زیرمجموعه", "Referral commission"),
     "cashback": ("کش‌بک", "Cashback"),
     "gift": ("کد هدیه", "Gift code"),
@@ -3561,11 +3563,16 @@ def wallet_move(conn, scope, telegram_user_id, amount, kind,
     return balance
 
 
-# An unpaid gateway order holds its discount reservation for at
-# most this long; after that the reservation expires (the order is
-# rejected as expired) so a never-paid checkout cannot block a
-# max_uses code forever. Card orders wait for the admin instead.
+# An unpaid gateway order expires after this long whether or not
+# it holds a discount/wallet reservation: the order itself (not
+# just its reservations) is rejected as expired, so a never-paid
+# checkout cannot sit pending forever (blocking the pending limit
+# and looking payable). Card orders wait for the admin instead.
+# A verified payment that still arrives after expiry is credited
+# to the buyer wallet (or flagged for manual review) by the
+# gateway callback, never silently lost.
 DISCOUNT_RESERVATION_TTL = 86400
+GATEWAY_ORDER_TTL = DISCOUNT_RESERVATION_TTL
 
 
 def _reserve_discount(conn, owner, code, now):
@@ -3624,10 +3631,11 @@ def release_expired_discount_reservations(conn, now=None):
 
     Only gateway checkouts expire (plain or split wallet+gateway):
     a card receipt pending admin review keeps its discount and
-    wallet reservations until approved or rejected. An order
-    expires when it holds either reservation past the TTL; the
-    conditional UPDATE is the claim, so the discount use and the
-    wallet share are each released exactly once. Caller commits.
+    wallet reservations until approved or rejected. Expiry is
+    independent of reservations: a plain gateway order with no
+    discount and no wallet share expires too. The conditional
+    UPDATE is the claim, so the discount use and the wallet
+    share are each released exactly once. Caller commits.
     Returns how many orders expired.
     """
     now = int(now or time.time())
@@ -3636,9 +3644,8 @@ def release_expired_discount_reservations(conn, now=None):
         "status='pending' AND "
         "(payment_method LIKE 'gateway:%' OR "
         "payment_method LIKE 'split:gateway:%') AND "
-        "((discount_reserved=1 AND discount_code<>'') OR "
-        "wallet_reserved=1) AND created_at<=?",
-        (now - DISCOUNT_RESERVATION_TTL,)).fetchall()
+        "created_at<=? ORDER BY created_at LIMIT 500",
+        (now - GATEWAY_ORDER_TTL,)).fetchall()
     done = 0
     for row in rows:
         cur = conn.execute(
@@ -3646,9 +3653,7 @@ def release_expired_discount_reservations(conn, now=None):
             "reject_reason='other',decided_by='expired',"
             "decided_at=?,updated_at=?,discount_reserved=0,"
             "wallet_reserved=0 "
-            "WHERE id=? AND status='pending' AND "
-            "((discount_reserved=1 AND discount_code<>'') OR "
-            "wallet_reserved=1)",
+            "WHERE id=? AND status='pending'",
             (now, now, row["id"]))
         if cur.rowcount:
             if row["discount_code"] and int(
@@ -3777,6 +3782,10 @@ def create_order(conn, owner, offer, telegram_user_id,
         began = True
     reserved = 0
     try:
+        # Stale unpaid gateway orders expire here too, so they
+        # never block this buyer's pending limit (or a discount
+        # code) between periodic sweeps.
+        release_expired_discount_reservations(conn, now=now)
         if total < 0 or total > 10 ** 12 or \
                 int(discount_off or 0) < 0 or \
                 int(discount_off or 0) > 10 ** 12:
@@ -4955,8 +4964,10 @@ class DnsSalesBot:
                 "owner_reseller_id=?", (self.scope,)).fetchall()
             rows = list(rows) + [g for g in own if g["id"] not
                                  in {r["id"] for r in rows}]
-        online = any(master.gateway_online(g, self.app.now())
-                     for g in rows)
+        online = any(master.gateway_serving(
+            conn, g, self.app.now(),
+            "" if self.scope == MAIN else self.scope)
+            for g in rows)
         if lang == "fa":
             word = "سرورها" if len(rows) != 1 else "سرور"
             return "%s: %s" % (word, "آنلاین" if online
@@ -6519,7 +6530,10 @@ class DnsSalesBot:
             seen[row["id"]] = row
         rows = list(seen.values())
         return rows, [g for g in rows
-                      if master.gateway_online(g, now)]
+                      if master.gateway_serving(
+                          conn, g, now,
+                          "" if self.scope == MAIN
+                          else self.scope)]
 
     def _readiness_items(self, conn, settings, lang="fa"):
         cfg = settings.get("config") or {}
@@ -6808,8 +6822,9 @@ class DnsSalesBot:
                 lines.append(
                     "حالت سرور را مدیر پنل اصلی تعیین می‌کند.")
             for gw_row in gateways[:10]:
-                is_online = master.gateway_online(
-                    gw_row, self.app.now())
+                is_online = master.gateway_serving(
+                    conn, gw_row, self.app.now(),
+                    "" if self.scope == MAIN else self.scope)
                 lines.append("%s %s · %s%s" % (
                     "🟢" if is_online else "🔴",
                     gw_row["name"],
@@ -11204,7 +11219,7 @@ def send_daily_report(app, conn, scope, transport=None, force=False):
             "approval_status='approved' AND owner_reseller_id=''"
         ).fetchall()
         online = sum(1 for g in gateways
-                     if master.gateway_online(g, now))
+                     if master.gateway_serving(conn, g, now))
         word = "سرورها" if len(gateways) != 1 else "سرور"
         lines.append("%s: %s (%d از %d)" % (
             word, "آنلاین" if online else "آفلاین", online,
@@ -11235,10 +11250,18 @@ def process_daily_report(app, conn, transport=None):
             "dns_sales_daily_report_day:" + scope
         if master.get_setting(conn, key, "") == day:
             continue
+        # Claim the day and commit BEFORE sending, so the
+        # Telegram calls never run inside a write transaction
+        # (and a concurrent run cannot double-send); a zero
+        # delivery releases the claim for a later retry.
+        master.set_setting(conn, key, day)
+        conn.commit()
         if send_daily_report(app, conn, scope,
                              transport=transport):
-            master.set_setting(conn, key, day)
             sent += 1
+        else:
+            master.set_setting(conn, key, "")
+            conn.commit()
     return sent
 
 
@@ -11268,12 +11291,17 @@ def check_panel_cap_alert(app, conn, transport=None):
     else:
         text = ("🚧 فقط %d جای خالی برای پنل تازه مانده است "
                 "(%d پنل فعال از سقف %d)." % (remaining, count, cap))
+    # Claim + commit before the Telegram send (no write lock
+    # held across the network); release on zero delivery.
+    master.set_setting(conn, "dns_sales_cap_alert_key", key)
+    log_admin(conn, MAIN, "system", "panel_cap_alert", text,
+              now=app.now())
+    conn.commit()
     sent = bot.notify_admins(conn, settings, settings["token"],
                              esc(text))
-    if sent:
-        master.set_setting(conn, "dns_sales_cap_alert_key", key)
-        log_admin(conn, MAIN, "system", "panel_cap_alert", text,
-                  now=app.now())
+    if not sent:
+        master.set_setting(conn, "dns_sales_cap_alert_key", "")
+        conn.commit()
     return sent
 
 
@@ -12107,6 +12135,10 @@ def maybe_sync_reseller_webhooks(app, conn, limit=20):
         if not healthy and checked and now - checked < 300:
             continue
         sync_reseller_webhook(app, conn, reseller)
+        # Commit between resellers: one sync's status writes
+        # must not hold the write lock across the next sync's
+        # Telegram calls.
+        conn.commit()
         done += 1
     return done
 
@@ -12310,51 +12342,81 @@ def process_auto_renew(app, conn, transport=None):
 
 
 def process_sales_reminders(app, conn, transport=None):
-    """Remind DNS buyers / reseller buyers 3 and 1 days before
-    expiry through the bot they bought from. Caller commits."""
+    """Remind DNS buyers / reseller buyers before expiry through
+    the bot they bought from.
+
+    Bounded work per run: the SQL window only loads subjects
+    expiring within the maximum reminder horizon (60 days, the
+    config cap), at most ``reminder_max_per_run`` sends (cfg,
+    default 100) inside a ``reminder_budget_seconds`` budget
+    (cfg, default 20s); the rest wait for the next periodic run.
+    Each reminder is claimed (dedupe row) and COMMITTED before
+    its Telegram send, so a slow send never holds the SQLite
+    write lock; a failed send releases its claim for a later
+    retry. Caller commits any remainder.
+    """
     now = app.now()
     sent = 0
     transport = transport if transport is not None else \
         app.telegram_transport()
+    try:
+        budget = max(0.0, float(app.cfg.get(
+            "reminder_budget_seconds", 20)))
+    except (TypeError, ValueError):
+        budget = 20.0
+    try:
+        max_sends = max(1, int(app.cfg.get(
+            "reminder_max_per_run", 100)))
+    except (TypeError, ValueError):
+        max_sends = 100
+    deadline = time.monotonic() + budget
+    horizon = now + 60 * 86400
     subjects = []
     for user in conn.execute(
-            "SELECT * FROM node_users WHERE telegram_user_id<>'' "
-            "AND expires_at IS NOT NULL AND expires_at>? AND "
-            "enabled=1", (now,)).fetchall():
-        owner = user["reseller_id"] or MAIN
-        subjects.append(("dns", user["id"], owner,
+            "SELECT id,reseller_id,telegram_user_id,expires_at,"
+            "username FROM node_users WHERE "
+            "telegram_user_id<>'' AND expires_at IS NOT NULL "
+            "AND expires_at>? AND expires_at<=? AND enabled=1 "
+            "ORDER BY expires_at LIMIT 2000",
+            (now, horizon)).fetchall():
+        subjects.append(("dns", user["id"],
+                         user["reseller_id"] or MAIN,
                          user["telegram_user_id"],
                          int(user["expires_at"]),
                          user["username"]))
     for reseller in conn.execute(
-            "SELECT * FROM resellers WHERE telegram_user_id<>'' "
-            "AND expires_at IS NOT NULL AND expires_at>? AND "
-            "enabled=1", (now,)).fetchall():
+            "SELECT id,telegram_user_id,expires_at,username "
+            "FROM resellers WHERE telegram_user_id<>'' AND "
+            "expires_at IS NOT NULL AND expires_at>? AND "
+            "expires_at<=? AND enabled=1 "
+            "ORDER BY expires_at LIMIT 2000",
+            (now, horizon)).fetchall():
         subjects.append(("reseller", reseller["id"], MAIN,
                          reseller["telegram_user_id"],
                          int(reseller["expires_at"]),
                          reseller["username"]))
     settings_cache = {}
+    days_cache = {}
     for kind, subject_id, owner, telegram_id, expires, name in \
             subjects:
+        if sent >= max_sends or time.monotonic() >= deadline:
+            break
         days_left = (expires - now) / 86400.0
         # Catch-up windows: a reminder missed while the panel was
         # quiet is still sent (3-day any time in (1,3], 1-day in
         # (0,1]); dedupe keeps each to once per expiry.
-        reminder_days = sorted(
-            (bot_config(conn, owner).get("reminder_days")
-             or [3, 1]), reverse=True)
+        if owner not in days_cache:
+            days_cache[owner] = sorted(
+                (bot_config(conn, owner).get("reminder_days")
+                 or [3, 1]), reverse=True)
+        reminder_days = days_cache[owner]
         for idx, days_before in enumerate(reminder_days):
+            if sent >= max_sends or \
+                    time.monotonic() >= deadline:
+                break
             lower = reminder_days[idx + 1] \
                 if idx + 1 < len(reminder_days) else 0
             if not (lower < days_left <= days_before):
-                continue
-            seen = conn.execute(
-                "SELECT 1 FROM sales_reminders WHERE "
-                "subject_type=? AND subject_id=? AND days_before=? "
-                "AND expires_at=?",
-                (kind, subject_id, days_before, expires)).fetchone()
-            if seen:
                 continue
             if owner not in settings_cache:
                 settings_cache[owner] = settings_for(app, conn,
@@ -12379,18 +12441,34 @@ def process_sales_reminders(app, conn, transport=None):
                         "⏰ Subscription expires on %s."
                         % fmt_jalali_ts(expires, lang))
                 renew_cb = "ds:renew:u:" + subject_id
-            try:
-                bot.send(settings["token"], telegram_id, esc(text),
-                         kb([btn("🔁 تمدید سریع" if lang == "fa"
-                                 else "🔁 Quick renew", renew_cb)]))
-            except RuntimeError:
-                continue
-            conn.execute(
-                "INSERT OR IGNORE INTO sales_reminders(subject_type,"
-                "subject_id,owner,telegram_user_id,days_before,"
-                "expires_at,sent_at) VALUES(?,?,?,?,?,?,?)",
+            # Claim + commit BEFORE the network send: the dedupe
+            # row is the claim, and no write transaction is open
+            # while Telegram is called.
+            claim = conn.execute(
+                "INSERT OR IGNORE INTO sales_reminders("
+                "subject_type,subject_id,owner,telegram_user_id,"
+                "days_before,expires_at,sent_at) "
+                "VALUES(?,?,?,?,?,?,?)",
                 (kind, subject_id, owner, str(telegram_id),
                  days_before, expires, now))
+            conn.commit()
+            if not claim.rowcount:
+                continue
+            try:
+                bot.send(settings["token"], telegram_id,
+                         esc(text),
+                         kb([btn("🔁 تمدید سریع" if lang == "fa"
+                                 else "🔁 Quick renew",
+                                 renew_cb)]))
+            except RuntimeError:
+                # Release the claim so a later run retries.
+                conn.execute(
+                    "DELETE FROM sales_reminders WHERE "
+                    "subject_type=? AND subject_id=? AND "
+                    "days_before=? AND expires_at=?",
+                    (kind, subject_id, days_before, expires))
+                conn.commit()
+                continue
             sent += 1
     return sent
 
@@ -13438,11 +13516,55 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
     settings = settings_for(app, conn, order["owner"])
     config = ((settings or {}).get("gateways") or {}).get(
         gateway_id) or {}
-    if not config.get("enabled") or \
-            not gw.gateway_ready(gateway_id, config):
-        # Fail closed: a disabled/incomplete gateway config
-        # must never approve (or bless) a callback.
-        return respond_page(page_fail, 400)
+    if not gw.gateway_ready(gateway_id, config):
+        # Credentials were removed after this order was created,
+        # so the payment cannot be verified here. Never lose it
+        # silently: record the gateway reference the callback
+        # carries and alert the admins for manual settlement.
+        # (A merely disabled gateway with credentials intact
+        # still verifies/settles below: disabling stops NEW
+        # checkouts, it must not swallow money already paid for
+        # an order created while the gateway was enabled.)
+        if order["status"] == "approved":
+            # Already delivered: an unverifiable replay proves
+            # nothing and gets no manual-review blessing.
+            return respond_page(page_fail, 400)
+        candidate = ""
+        for key in ("Authority", "authority", "ref_id", "txn_id",
+                    "transaction_id", "invoice_id", "token", "id",
+                    "PaymentId", "PaymentID", "slug"):
+            value = params.get(key)
+            if value not in (None, ""):
+                candidate = str(value)[:200]
+                break
+        if candidate and order["status"] != "approved":
+            claim_gateway_txn(conn, order, candidate,
+                              only_if_empty=True)
+        log_admin(conn, order["owner"], "gateway",
+                  "gateway_callback_unverifiable",
+                  "%s %s" % (order_code(order["id"]),
+                             candidate or "-"), now=app.now())
+        conn.commit()
+        try:
+            bot = DnsSalesBot(app, order["owner"],
+                              transport=app.telegram_transport())
+            token = (settings or {}).get("token")
+            if token:
+                bot.notify_admins(
+                    conn, settings, token,
+                    "⚠️ پرداخت درگاه قابل تأیید خودکار نیست "
+                    "(تنظیمات درگاه حذف/ناقص شده)؛ بررسی دستی "
+                    "لازم است.\nسفارش: <code>%s</code>\n"
+                    "مبلغ درگاه: %s تومان\nمرجع: <code>%s</code>"
+                    % (esc(order_code(order["id"])),
+                       "{:,}".format(
+                           order_external_amount(order)),
+                       esc(candidate or "-")))
+        except Exception:
+            pass
+        return respond_page(
+            "✅ پرداخت شما ثبت شد؛ سفارش نیازمند پیگیری پشتیبانی "
+            "است و به‌زودی بررسی می‌شود.")
     try:
         # Verify only the external share: a split order's wallet
         # share was already deducted at creation and never went
@@ -13467,25 +13589,63 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
     if not ok:
         return respond_page(page_fail)
     if order["status"] != "pending":
-        # Paid after the order was rejected/expired: never lose the
-        # money silently and never auto-deliver over an admin's
-        # rejection. Record the transaction and alert the admins
-        # for manual delivery/refund. The claim is atomic and
-        # unique: if another order already holds this payment, it
-        # is not recorded here a second time (admins still get the
-        # alert below with the txn for manual follow-up).
-        if txn and claim_gateway_txn(
-                conn, order, txn, only_if_empty=True):
+        # Paid after the order was rejected/expired: never lose
+        # the money silently and never auto-deliver over an
+        # admin's rejection. An EXPIRED order (nobody rejected
+        # it; the buyer just paid late) credits the external
+        # share to the buyer wallet exactly once -- the txn
+        # claim and the credit commit together, and a duplicate
+        # callback finds the late_payment row and does nothing.
+        # Anything else (admin rejection, panel/reseller kinds,
+        # no txn to dedupe on, no wallet row) is recorded and
+        # alerted for manual delivery/refund.
+        credited = 0
+        already = bool(conn.execute(
+            "SELECT 1 FROM sales_wallet_tx WHERE scope=? AND "
+            "order_id=? AND kind='late_payment'",
+            (order["owner"], order["id"])).fetchone())
+        if txn and not already and \
+                order["decided_by"] == "expired" and \
+                order["kind"] in ("dns", "wallet") and \
+                order_external_amount(order) > 0 and \
+                claim_gateway_txn(conn, order, txn,
+                                  only_if_empty=True):
+            try:
+                wallet_move(conn, order["owner"],
+                            order["telegram_user_id"],
+                            order_external_amount(order),
+                            "late_payment", order["id"],
+                            now=app.now())
+                conn.commit()
+                credited = order_external_amount(order)
+            except Exception:
+                conn.rollback()
+        if not credited and not already and txn and \
+                claim_gateway_txn(conn, order, txn,
+                                  only_if_empty=True):
             conn.commit()
         try:
             bot = DnsSalesBot(app, order["owner"],
                               transport=app.telegram_transport())
             token = (settings or {}).get("token") or ""
+            if token and credited:
+                try:
+                    bot.send(
+                        token, order["telegram_user_id"],
+                        "✅ پرداخت دیرهنگام سفارش منقضی "
+                        "<code>%s</code> به کیف پول شما برگشت: "
+                        "%s تومان. می‌توانید دوباره خرید کنید."
+                        % (esc(order_code(order["id"])),
+                           "{:,}".format(credited)))
+                except Exception:
+                    pass
             if token:
                 bot.notify_admins(
                     conn, settings, token,
-                    "⚠️ پرداخت درگاه برای سفارش ردشده/منقضی ثبت شد؛ "
-                    "تحویل دستی یا بازپرداخت لازم است.\n"
+                    ("✅ پرداخت دیرهنگام سفارش منقضی به کیف پول "
+                     "خریدار برگشت.\n" if credited else
+                     "⚠️ پرداخت درگاه برای سفارش ردشده/منقضی ثبت شد؛ "
+                     "تحویل دستی یا بازپرداخت لازم است.\n") +
                     "سفارش: <code>%s</code>\nمبلغ درگاه: %s تومان%s\n"
                     "تراکنش: <code>%s</code>" % (
                         esc(order_code(order["id"])),

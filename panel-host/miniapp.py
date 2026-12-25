@@ -517,8 +517,10 @@ class MiniApp:
             rows = list(rows) + [g for g in own
                                  if g["id"] not in
                                  {r["id"] for r in rows}]
-        return any(master.gateway_online(g, self.app.now())
-                   for g in rows)
+        return any(master.gateway_serving(
+            conn, g, self.app.now(),
+            "" if self.scope == MAIN else self.scope)
+            for g in rows)
 
     def _sub_json(self, conn, user):
         now = self.app.now()
@@ -534,7 +536,8 @@ class MiniApp:
             [i for i in (user["registered_ip"] or "").split(",") if i]
         return {
             "id": user["id"], "username": user["username"],
-            "status": master.user_status_key(user, now),
+            "status": master.effective_user_status_key(
+                conn, user, now),
             "expires_at": user["expires_at"],
             "expires_text": dns_sales.fmt_jalali_ts(user["expires_at"])
             if user["expires_at"] else "نامحدود",
@@ -1756,7 +1759,8 @@ word-break:break-all;background:#060b10;border:1px dashed #24404e;border-radius:
 nav{position:fixed;inset-inline:0;bottom:0;background:rgba(5,9,13,.94);backdrop-filter:blur(12px);
 border-top:1px solid #1b2b35;padding:8px 8px calc(8px + env(safe-area-inset-bottom));z-index:5}
 nav .inner{max-width:560px;margin:0 auto;display:flex;gap:4px}
-nav button{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:transparent;color:#8fb3bd;padding:9px 2px;font-size:11px;border-radius:12px}
+nav button{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:transparent;color:#8fb3bd;padding:9px 1px;font-size:11px;border-radius:12px}
+@media(max-width:380px){nav button{font-size:10px;padding:9px 0}}
 nav button.active{background:#0d2129;color:var(--accent,#00e5ff)}
 .toast{position:fixed;inset-inline:14px;bottom:86px;max-width:532px;margin:0 auto;z-index:9;
 background:#0b1c24;border:1px solid rgba(0,229,255,.5);color:#dff8ff;border-radius:14px;
@@ -1799,6 +1803,41 @@ function setServerOnline(v){lastServerOnline=!!v;$("srvPill").style.display="";$
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fa=n=>Number(n||0).toLocaleString("fa-IR");
+/* Focus identity across re-renders: innerHTML replacement
+   destroys the focused element and focus falls to <body>.
+   Capture a stable identity (id / data-nav / data-m / onclick)
+   plus text selection, then restore it on the rebuilt element
+   with the same identity -- never steal focus that is still
+   valid somewhere else. */
+function focusKey(el){
+ if(!el||el===document.body)return null;
+ if(el.id)return'[id="'+el.id.replace(/["\\\\]/g,"")+'"]';
+ const nav=el.getAttribute&&el.getAttribute("data-nav");
+ if(nav)return'[data-nav="'+nav+'"]';
+ const m=el.getAttribute&&el.getAttribute("data-m");
+ if(m)return'.method[data-m="'+m.replace(/["\\\\]/g,"")+'"]';
+ const oc=el.getAttribute&&el.getAttribute("onclick");
+ if(oc)return'[onclick="'+oc.replace(/"/g,'\\\\"')+'"]';
+ return null;}
+function captureFocus(){
+ const el=document.activeElement,key=focusKey(el);
+ if(!key)return null;
+ let start=null,end=null;
+ try{start=el.selectionStart;end=el.selectionEnd;}catch(e){}
+ return{key:key,start:start,end:end};}
+function restoreFocus(saved){
+ if(!saved)return false;
+ const cur=document.activeElement;
+ if(cur&&cur!==document.body&&document.contains(cur))
+  return false;
+ let el=null;
+ try{el=document.querySelector(saved.key);}catch(e){}
+ if(!el)return false;
+ el.focus({preventScroll:true});
+ if(saved.start!=null&&el.setSelectionRange){
+  try{el.setSelectionRange(saved.start,saved.end);}catch(e){}}
+ return true;}
+
 function toast(msg,err){const t=$("toast");t.textContent=msg;
 t.setAttribute("role",err?"alert":"status");
 t.setAttribute("aria-live",err?"assertive":"polite");
@@ -1866,11 +1905,18 @@ async function exchangeAuth(){
  store.set("rmd_mini_csrf_"+SCOPE,csrf);}
 async function load(){data=await api("bootstrap?scope="+encodeURIComponent(SCOPE));render();}
 function nav(){
- const items=[["home","🏠 خانه"],["buy","🛒 خرید"],["subs","🎮 اشتراک من"]];
- if(!data||!data.features||data.features.wallet)items.push(["wallet","👛 کیف پول"]);
- items.push(["more","📚 آموزش"]);
- if(data&&data.panel&&(data.panel.sellable||data.panel.panel))items.splice(3,0,["panel","👑 پنل"]);
- $("nav").innerHTML=items.map(i=>'<button class="'+(tab===i[0]?"active":"")+
+ /* Short visible labels so six items fit a narrow phone
+    without truncation; the full name stays in aria-label. */
+ const items=[["home","🏠 خانه","خانه"],["buy","🛒 خرید","خرید"],
+  ["subs","🎮 اشتراک","اشتراک من"]];
+ if(!data||!data.features||data.features.wallet)
+  items.push(["wallet","👛 کیف پول","کیف پول"]);
+ items.push(["more","📚 آموزش","آموزش"]);
+ if(data&&data.panel&&(data.panel.sellable||data.panel.panel))
+  items.splice(3,0,["panel","👑 پنل","پنل نمایندگی"]);
+ $("nav").innerHTML=items.map(i=>'<button class="'+
+  (tab===i[0]?"active":"")+'" data-nav="'+i[0]+
+  '" aria-label="'+esc(i[2])+'" title="'+esc(i[2])+
   '" onclick="go(\\''+i[0]+'\\')">'+i[1]+"</button>").join("");}
 const formDraft={};
 function saveDraft(){document.querySelectorAll(
@@ -1892,6 +1938,7 @@ async function copyText(t){
    await navigator.clipboard.writeText(t);
    toast("کپی شد ✅");return;}}catch(e){}
  // Fallback for Telegram webviews without clipboard API.
+ const savedFocus=captureFocus();
  try{const ta=document.createElement("textarea");
   ta.value=t;ta.setAttribute("readonly","");
   ta.style.position="fixed";ta.style.opacity="0";
@@ -1899,7 +1946,9 @@ async function copyText(t){
   ta.setSelectionRange(0,t.length);
   const ok=document.execCommand("copy");
   document.body.removeChild(ta);
-  if(ok){toast("کپی شد ✅");return;}}catch(e){}
+  restoreFocus(savedFocus);
+  if(ok){toast("کپی شد ✅");return;}}catch(e){
+  restoreFocus(savedFocus);}
  toast("کپی خودکار نشد؛ متن را نگه دارید و دستی کپی کنید.",1);}
 window.copyText=copyText;
 window.copySub=(id,field)=>{const s=(data.subs||[]).find(
@@ -1935,6 +1984,7 @@ function trustCard(){const t=data.trust_channel||{};
  'مشاهده کانال اعتماد</a></div>':"";}
 function render(){
  if(!data)return;
+ const savedFocus=captureFocus();
  $("brand").textContent=data.brand;
  const ap=data.appearance||{};
  if(ap.accent_color)document.documentElement.style.setProperty(
@@ -1945,9 +1995,10 @@ function render(){
  nav();
  if(!data.rules_accepted){$("view").innerHTML=
   '<div class="card"><h2>📜 قوانین خرید</h2><pre>'+esc(data.rules)+
-  '</pre><br><button class="block" onclick="acceptRules()">قوانین را قبول دارم</button></div>';return;}
+  '</pre><br><button class="block" onclick="acceptRules()">قوانین را قبول دارم</button></div>';
+  restoreFocus(savedFocus);return;}
  ({home:vHome,buy:vBuy,subs:vSubs,wallet:vWallet,panel:vPanel,more:vMore}[tab]||vHome)();
- restoreDraft();}
+ restoreDraft();restoreFocus(savedFocus);}
 window.acceptRules=async()=>{try{await api("rules/accept?scope="+encodeURIComponent(SCOPE),{});await load();}
 catch(e){toast(e.message,1);}};
 function offerCard(o,renew){
@@ -2138,14 +2189,22 @@ function vMore(){
 // ---- payment sheet ----
 let payCtx=null;
 let sheetReturnFocus=null;
-function openSheet(html){sheetReturnFocus=document.activeElement;
+function openSheet(html){
+ const alreadyOpen=$("sheet").classList.contains("open");
+ /* sheetReturnFocus is captured only when the sheet first
+    opens; re-rendering an open sheet (discount quote, method
+    switch) must not overwrite it with an element inside the
+    sheet, and must keep the inner focus identity instead of
+    jumping to the first field. */
+ const innerFocus=alreadyOpen?captureFocus():null;
+ if(!alreadyOpen)sheetReturnFocus=captureFocus();
  $("sheetBox").innerHTML=html;$("sheet").className="sheet open";
+ if(innerFocus&&restoreFocus(innerFocus))return;
  const first=$("sheetBox").querySelector(
   "input,textarea,select,button:not([disabled])");
  if(first)first.focus();}
 window.closeSheet=()=>{$("sheet").className="sheet";
- if(sheetReturnFocus&&sheetReturnFocus.focus)
-  sheetReturnFocus.focus();sheetReturnFocus=null;};
+ restoreFocus(sheetReturnFocus);sheetReturnFocus=null;};
 $("sheet").addEventListener("click",e=>{if(e.target.id==="sheet")closeSheet();});
 document.addEventListener("keydown",e=>{
  if(!$("sheet").classList.contains("open"))return;

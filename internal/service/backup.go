@@ -199,14 +199,18 @@ type RestoreResult struct {
 	// PreRestoreSnapshot: an automatic snapshot of the pre-restore
 	// state was stored (setting pre_restore_backup, same
 	// passphrase) before anything was replaced.
-	PreRestoreSnapshot   bool     `json:"pre_restore_snapshot"`
-	PreRestoreSnapshotAt int64    `json:"pre_restore_snapshot_at,omitempty"`
-	PreRestoreSnapshotID string   `json:"pre_restore_snapshot_id,omitempty"`
-	Clients              int      `json:"clients"`
-	Policies             int      `json:"policies"`
-	Settings             []string `json:"settings"`
-	RestartRequired      bool     `json:"restart_required"`
-	Note                 string   `json:"note"`
+	PreRestoreSnapshot   bool   `json:"pre_restore_snapshot"`
+	PreRestoreSnapshotAt int64  `json:"pre_restore_snapshot_at,omitempty"`
+	PreRestoreSnapshotID string `json:"pre_restore_snapshot_id,omitempty"`
+	// Disk report for the snapshot store after this restore.
+	PreRestoreSnapshots       int      `json:"pre_restore_snapshots,omitempty"`
+	PreRestoreSnapshotBytes   int64    `json:"pre_restore_snapshot_bytes,omitempty"`
+	PreRestoreSnapshotsPruned int      `json:"pre_restore_snapshots_pruned,omitempty"`
+	Clients                   int      `json:"clients"`
+	Policies                  int      `json:"policies"`
+	Settings                  []string `json:"settings"`
+	RestartRequired           bool     `json:"restart_required"`
+	Note                      string   `json:"note"`
 }
 
 // RestoreBackupArchive decrypts and applies an archive. Everything is
@@ -440,7 +444,7 @@ func restoreBackupArchiveLocked(db *database.DB, archive []byte, passphrase stri
 	// Append, never overwrite (round 7): each snapshot keeps its
 	// own id/time and stays until the operator confirms/dismisses
 	// it, so a second restore cannot destroy the first snapshot.
-	snapshotID, err := appendPreRestoreSnapshotLocked(db, snapshotAt, snapshot)
+	snapshotID, snapCount, snapBytes, snapPruned, err := appendPreRestoreSnapshotLocked(db, snapshotAt, snapshot)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("pre-restore snapshot could not be stored, restore not applied: %w", err)
 	}
@@ -464,8 +468,9 @@ func restoreBackupArchiveLocked(db *database.DB, archive []byte, passphrase stri
 	}
 	return RestoreResult{
 		PreRestoreSnapshot: true, PreRestoreSnapshotAt: snapshotAt,
-		PreRestoreSnapshotID: snapshotID,
-		Clients:              len(payload.Clients), Policies: len(payload.Policies),
+		PreRestoreSnapshotID: snapshotID, PreRestoreSnapshots: snapCount,
+		PreRestoreSnapshotBytes: snapBytes, PreRestoreSnapshotsPruned: snapPruned,
+		Clients: len(payload.Clients), Policies: len(payload.Policies),
 		Settings: applied, RestartRequired: true,
 		Note: "Backup restored. Restart the panel so every restored setting takes effect, then sign in and check the panel.",
 	}, nil
@@ -475,12 +480,28 @@ func restoreBackupArchiveLocked(db *database.DB, archive []byte, passphrase stri
 //
 // Round 7: snapshots used to land in one setting with no id and no
 // way to use them — no download, no restore, and the next restore
-// overwrote the previous snapshot. Now each has an id + time, is
-// listed/downloadable/restorable via the API, and is kept until
-// the operator confirms (dismisses) it.
+// overwrote the previous snapshot. Each got an id + time and stayed
+// until dismissed.
+//
+// Round 8: they also lived in ONE blob — every append/list/confirm
+// loaded and rewrote every archive, and nothing capped count or
+// total size, so repeated restores grew the DB without bound. Now
+// each snapshot is its own record (pre_restore_snapshot:<id>), the
+// index setting holds metadata only, count/total bytes are capped
+// (oldest pruned first, newest always kept), and the disk usage is
+// reported in the restore result and the snapshot list API.
 
 const preRestoreSnapshotsKey = "pre_restore_backups"
 const preRestoreLegacyKey = "pre_restore_backup"
+const preRestoreRecordPrefix = "pre_restore_snapshot:"
+
+// Snapshot store caps: at most 5 snapshots and 192MiB of archives
+// (three max-size archives) — enough rollback history without
+// letting restores eat the disk.
+const (
+	MaxPreRestoreSnapshots     = 5
+	MaxPreRestoreSnapshotBytes = 192 << 20
+)
 
 type preRestoreSnapshotRecord struct {
 	ID        string `json:"id"`
@@ -495,82 +516,150 @@ type PreRestoreSnapshotInfo struct {
 	SizeBytes int    `json:"size_bytes"`
 }
 
-func loadPreRestoreSnapshots(db *database.DB) []preRestoreSnapshotRecord {
-	var list []preRestoreSnapshotRecord
-	_ = db.GetSetting(preRestoreSnapshotsKey, &list)
-	// Legacy single snapshot (pre-round-7) joins the list under a
-	// derived id unless it is already there.
+func preRestoreRecordKey(id string) string { return preRestoreRecordPrefix + id }
+
+// loadPreRestoreIndex returns snapshot metadata oldest-first,
+// migrating the round-7 single-blob list (and the pre-round-7
+// single snapshot) into per-snapshot records on first touch.
+// Caller holds backupMu.
+func loadPreRestoreIndex(db *database.DB) []PreRestoreSnapshotInfo {
+	var raw []struct {
+		ID        string `json:"id"`
+		CreatedAt int64  `json:"created_at"`
+		SizeBytes int    `json:"size_bytes"`
+		Archive   string `json:"archive"`
+	}
+	_ = db.GetSetting(preRestoreSnapshotsKey, &raw)
+	index := make([]PreRestoreSnapshotInfo, 0, len(raw))
+	migrated := false
+	for _, rec := range raw {
+		if rec.ID == "" {
+			continue
+		}
+		size := rec.SizeBytes
+		if rec.Archive != "" {
+			// Round-7 blob entry: split it into its own record.
+			_ = db.SetSetting(preRestoreRecordKey(rec.ID), preRestoreSnapshotRecord{
+				ID: rec.ID, CreatedAt: rec.CreatedAt, Archive: rec.Archive,
+			})
+			size = len(rec.Archive)
+			migrated = true
+		}
+		index = append(index, PreRestoreSnapshotInfo{
+			ID: rec.ID, CreatedAt: rec.CreatedAt, SizeBytes: size,
+		})
+	}
 	var legacy struct {
 		CreatedAt int64  `json:"created_at"`
 		Archive   string `json:"archive"`
 	}
 	if err := db.GetSetting(preRestoreLegacyKey, &legacy); err == nil && legacy.Archive != "" {
+		id := fmt.Sprintf("legacy-%d", legacy.CreatedAt)
 		found := false
-		for _, rec := range list {
-			if rec.Archive == legacy.Archive && rec.CreatedAt == legacy.CreatedAt {
+		for _, info := range index {
+			if info.ID == id {
 				found = true
-				break
 			}
 		}
 		if !found {
-			list = append(list, preRestoreSnapshotRecord{
-				ID:        fmt.Sprintf("legacy-%d", legacy.CreatedAt),
-				CreatedAt: legacy.CreatedAt, Archive: legacy.Archive,
+			_ = db.SetSetting(preRestoreRecordKey(id), preRestoreSnapshotRecord{
+				ID: id, CreatedAt: legacy.CreatedAt, Archive: legacy.Archive,
+			})
+			index = append(index, PreRestoreSnapshotInfo{
+				ID: id, CreatedAt: legacy.CreatedAt, SizeBytes: len(legacy.Archive),
 			})
 		}
+		_ = db.SetSetting(preRestoreLegacyKey, map[string]any{})
+		migrated = true
 	}
-	return list
+	if migrated {
+		_ = savePreRestoreIndex(db, index)
+	}
+	return index
 }
 
-func savePreRestoreSnapshots(db *database.DB, list []preRestoreSnapshotRecord) error {
-	if list == nil {
-		list = []preRestoreSnapshotRecord{}
+func savePreRestoreIndex(db *database.DB, index []PreRestoreSnapshotInfo) error {
+	if index == nil {
+		index = []PreRestoreSnapshotInfo{}
 	}
-	if err := db.SetSetting(preRestoreSnapshotsKey, list); err != nil {
-		return err
-	}
-	// The legacy copy is folded into the list now; clear it so it
-	// cannot resurrect a dismissed snapshot.
-	_ = db.SetSetting(preRestoreLegacyKey, map[string]any{})
-	return nil
+	return db.SetSetting(preRestoreSnapshotsKey, index)
 }
 
-func appendPreRestoreSnapshotLocked(db *database.DB, createdAt int64, archive []byte) (string, error) {
+func deletePreRestoreRecord(db *database.DB, id string) {
+	_ = db.SetSetting(preRestoreRecordKey(id), map[string]any{})
+}
+
+// appendPreRestoreSnapshotLocked stores one snapshot as its own
+// record, then enforces the count/size caps by pruning the oldest
+// (never the one just written). Returns id, remaining count, total
+// bytes and how many were pruned.
+func appendPreRestoreSnapshotLocked(db *database.DB, createdAt int64, archive []byte) (string, int, int64, int, error) {
 	raw := make([]byte, 8)
 	if _, err := rand.Read(raw); err != nil {
-		return "", err
+		return "", 0, 0, 0, err
 	}
 	id := fmt.Sprintf("%d-%s", createdAt, hex.EncodeToString(raw))
-	list := loadPreRestoreSnapshots(db)
-	list = append(list, preRestoreSnapshotRecord{
+	if err := db.SetSetting(preRestoreRecordKey(id), preRestoreSnapshotRecord{
 		ID: id, CreatedAt: createdAt, Archive: string(archive),
-	})
-	if err := savePreRestoreSnapshots(db, list); err != nil {
-		return "", err
+	}); err != nil {
+		return "", 0, 0, 0, err
 	}
-	return id, nil
+	index := loadPreRestoreIndex(db)
+	index = append(index, PreRestoreSnapshotInfo{
+		ID: id, CreatedAt: createdAt, SizeBytes: len(archive),
+	})
+	var total int64
+	for _, info := range index {
+		total += int64(info.SizeBytes)
+	}
+	pruned := 0
+	for len(index) > 1 && (len(index) > MaxPreRestoreSnapshots || total > MaxPreRestoreSnapshotBytes) {
+		oldest := index[0]
+		index = index[1:]
+		total -= int64(oldest.SizeBytes)
+		deletePreRestoreRecord(db, oldest.ID)
+		pruned++
+	}
+	if err := savePreRestoreIndex(db, index); err != nil {
+		return "", 0, 0, 0, err
+	}
+	return id, len(index), total, pruned, nil
 }
 
 // ListPreRestoreSnapshots returns snapshot metadata, newest first.
 func ListPreRestoreSnapshots(db *database.DB) []PreRestoreSnapshotInfo {
 	backupMu.Lock()
 	defer backupMu.Unlock()
-	list := loadPreRestoreSnapshots(db)
-	out := make([]PreRestoreSnapshotInfo, 0, len(list))
-	for i := len(list) - 1; i >= 0; i-- {
-		out = append(out, PreRestoreSnapshotInfo{
-			ID: list[i].ID, CreatedAt: list[i].CreatedAt,
-			SizeBytes: len(list[i].Archive),
-		})
+	index := loadPreRestoreIndex(db)
+	out := make([]PreRestoreSnapshotInfo, 0, len(index))
+	for i := len(index) - 1; i >= 0; i-- {
+		out = append(out, index[i])
 	}
 	return out
 }
 
+// PreRestoreSnapshotDiskUsage reports the snapshot store's disk
+// footprint: count, total archive bytes, and the caps.
+func PreRestoreSnapshotDiskUsage(db *database.DB) (count int, totalBytes int64) {
+	backupMu.Lock()
+	defer backupMu.Unlock()
+	for _, info := range loadPreRestoreIndex(db) {
+		count++
+		totalBytes += int64(info.SizeBytes)
+	}
+	return count, totalBytes
+}
+
 func findPreRestoreSnapshot(db *database.DB, id string) (preRestoreSnapshotRecord, bool) {
-	for _, rec := range loadPreRestoreSnapshots(db) {
-		if rec.ID == id {
+	for _, info := range loadPreRestoreIndex(db) {
+		if info.ID != id {
+			continue
+		}
+		var rec preRestoreSnapshotRecord
+		if err := db.GetSetting(preRestoreRecordKey(id), &rec); err == nil && rec.Archive != "" {
 			return rec, true
 		}
+		return preRestoreSnapshotRecord{}, false
 	}
 	return preRestoreSnapshotRecord{}, false
 }
@@ -591,7 +680,7 @@ func PreRestoreSnapshotArchive(db *database.DB, id string) ([]byte, PreRestoreSn
 
 // RestorePreRestoreSnapshot restores one stored snapshot. The
 // restore itself snapshots the current state first (appended, so
-// this snapshot survives until confirmed).
+// this snapshot survives until confirmed — subject to the caps).
 func RestorePreRestoreSnapshot(db *database.DB, id, passphrase string) (RestoreResult, error) {
 	backupMu.Lock()
 	defer backupMu.Unlock()
@@ -604,24 +693,25 @@ func RestorePreRestoreSnapshot(db *database.DB, id, passphrase string) (RestoreR
 
 // ConfirmPreRestoreSnapshot dismisses a snapshot: the operator
 // confirmed the restore it guarded, so it may be deleted. Until
-// then snapshots are kept.
+// then snapshots are kept (subject to the caps).
 func ConfirmPreRestoreSnapshot(db *database.DB, id string) error {
 	backupMu.Lock()
 	defer backupMu.Unlock()
-	list := loadPreRestoreSnapshots(db)
-	kept := list[:0]
+	index := loadPreRestoreIndex(db)
+	kept := index[:0]
 	found := false
-	for _, rec := range list {
-		if rec.ID == id {
+	for _, info := range index {
+		if info.ID == id {
 			found = true
 			continue
 		}
-		kept = append(kept, rec)
+		kept = append(kept, info)
 	}
 	if !found {
 		return fmt.Errorf("pre-restore snapshot not found")
 	}
-	return savePreRestoreSnapshots(db, kept)
+	deletePreRestoreRecord(db, id)
+	return savePreRestoreIndex(db, kept)
 }
 
 // migrateBackupSettingProfiles rewrites profile_plan / trial_profile /

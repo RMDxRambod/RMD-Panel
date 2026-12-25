@@ -44,7 +44,9 @@ jobs:
 
       - name: Maintenance script regression tests
         run: |
-          for script in scripts/*.sh offline-bundle/install.sh offline-bundle/scripts/*.sh; do bash -n "$script"; done
+          for script in scripts/*.sh offline-bundle/install.sh offline-bundle/migrate-from-v1.sh offline-bundle/scripts/*.sh; do bash -n "$script"; done
+          cmp scripts/install-offline.sh offline-bundle/install.sh
+          cmp scripts/migrate-from-v1.sh offline-bundle/migrate-from-v1.sh
           cmp scripts/restore.sh offline-bundle/scripts/restore.sh
           cmp scripts/uninstall.sh offline-bundle/scripts/uninstall.sh
           python3 tests/scripts/test_restore.py

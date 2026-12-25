@@ -173,8 +173,13 @@ func (ws *WebServer) handleBackupSnapshots(w http.ResponseWriter, r *http.Reques
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
 		return
 	}
+	count, totalBytes := service.PreRestoreSnapshotDiskUsage(ws.db)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"snapshots": service.ListPreRestoreSnapshots(ws.db),
+		"snapshots":          service.ListPreRestoreSnapshots(ws.db),
+		"snapshot_count":     count,
+		"snapshot_bytes":     totalBytes,
+		"snapshot_max":       service.MaxPreRestoreSnapshots,
+		"snapshot_max_bytes": service.MaxPreRestoreSnapshotBytes,
 	})
 }
 
@@ -249,9 +254,12 @@ func (ws *WebServer) handleBackupSnapshotConfirm(w http.ResponseWriter, r *http.
 		httpx.WriteJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	count, totalBytes := service.PreRestoreSnapshotDiskUsage(ws.db)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"confirmed": true,
-		"snapshots": service.ListPreRestoreSnapshots(ws.db),
+		"confirmed":      true,
+		"snapshots":      service.ListPreRestoreSnapshots(ws.db),
+		"snapshot_count": count,
+		"snapshot_bytes": totalBytes,
 	})
 }
 

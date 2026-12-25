@@ -1,10 +1,13 @@
 package web
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"net"
+	"strings"
 
 	"whiteprivatedns/internal/database"
 )
@@ -47,8 +50,13 @@ func gatewayConfigHash(config map[string]any) string {
 	if err != nil {
 		return ""
 	}
+	// Canonical form (round 8): UseNumber keeps int64 fields exact
+	// (float64 rounding made distinct expiries/caps hash alike),
+	// map keys marshal sorted, volatile counters are stripped.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var generic any
-	if err := json.Unmarshal(raw, &generic); err != nil {
+	if err := dec.Decode(&generic); err != nil {
 		return ""
 	}
 	stripVolatileConfig(generic)
@@ -75,12 +83,15 @@ func stripVolatileConfig(v any) {
 }
 
 // configValidUntil bounds how long a cached hash may answer
-// "unchanged" without rebuilding: the next client expiry inside
-// the snapshot (effective_enabled flips there with no version
-// bump), capped at 45s so a same-second change the version missed
-// is delayed by at most about one heartbeat.
+// "unchanged" without rebuilding. Validity is version + expiry,
+// not a 45s timer (round 8): the cache entry already keys on the
+// gateway config version, so it stays valid until the next
+// time-driven flip inside the snapshot — the next client expiry
+// (effective_enabled flips there with no version bump). With no
+// expiry ahead it is valid until the version moves; the far
+// horizon only forces an eventual revalidation.
 func configValidUntil(config map[string]any, now int64) int64 {
-	valid := now + 45
+	valid := now + 24*3600
 	tenants, _ := config["tenants"].([]map[string]any)
 	for _, tenant := range tenants {
 		clients, _ := tenant["clients"].([]map[string]any)
@@ -107,11 +118,14 @@ func (ws *WebServer) gatewayConfigForHeartbeat(g *database.Gateway, now int64, a
 			return nil, entry.hash, true, nil
 		}
 	}
-	config, err := ws.gatewayConfigErr(g, now)
+	config, boundary, err := ws.gatewayConfigErrBoundary(g, now)
 	if err != nil {
 		return nil, "", false, err
 	}
 	hash := gatewayConfigHash(config)
+	if until := configValidUntil(config, now); until < boundary {
+		boundary = until
+	}
 	ws.gatewayConfigCacheMu.Lock()
 	if ws.gatewayConfigCache == nil {
 		ws.gatewayConfigCache = map[string]*gatewayConfigCacheEntry{}
@@ -120,7 +134,7 @@ func (ws *WebServer) gatewayConfigForHeartbeat(g *database.Gateway, now int64, a
 		ws.gatewayConfigCache = map[string]*gatewayConfigCacheEntry{}
 	}
 	ws.gatewayConfigCache[g.ID] = &gatewayConfigCacheEntry{
-		version: g.ConfigVersion, hash: hash, validUntil: configValidUntil(config, now),
+		version: g.ConfigVersion, hash: hash, validUntil: boundary,
 	}
 	ws.gatewayConfigCacheMu.Unlock()
 	return config, hash, agentHash != "" && agentHash == hash, nil
@@ -252,4 +266,78 @@ func gatewayReportMaterialChange(before, after *database.Gateway) bool {
 		return true
 	}
 	return a != b
+}
+
+// --- round 8: reported stamp/IP hygiene ------------------------------------
+
+// trafficResetSkewSeconds is how far ahead of panel time a node's
+// traffic_reset_at stamp may be (clock skew) and still be believed.
+const trafficResetSkewSeconds = 300
+
+// validTrafficResetStamp: a reset stamp is only believed inside
+// (0, now+skew]. A far-future stamp used to poison the record:
+// every later manual reset compared smaller and was ignored, and
+// the echoed stamp kept zeroing usage.
+func validTrafficResetStamp(stamp, now int64) bool {
+	return stamp > 0 && stamp <= now+trafficResetSkewSeconds
+}
+
+// applyReportedTrafficReset folds one reported stamp into the
+// client, repairing a poisoned stored stamp. It reports whether
+// the record changed. Usage bytes are only rewound by a believed
+// newer reset, never by a poisoned echo.
+func applyReportedTrafficReset(client *database.Client, stamp int64, usedBytes uint64, now int64) bool {
+	if client.TrafficManualResetAt > now+trafficResetSkewSeconds {
+		// Poisoned stored stamp: restore the node's believed stamp
+		// when it has one, else clamp to now so the next manual
+		// reset (which stamps > now) wins again.
+		if validTrafficResetStamp(stamp, now) {
+			client.TrafficManualResetAt = stamp
+		} else {
+			client.TrafficManualResetAt = now
+		}
+		return true
+	}
+	if validTrafficResetStamp(stamp, now) && stamp > client.TrafficManualResetAt {
+		client.TrafficManualResetAt = stamp
+		client.TrafficUsedBytes = usedBytes
+		return true
+	}
+	return false
+}
+
+// sanitizeReportedIPs parses, canonicalises and de-duplicates a
+// node-reported address list, capped at capIPs (<=0 means 1).
+// Unparseable entries are dropped, never stored.
+func sanitizeReportedIPs(raw []string, capIPs int) []string {
+	if capIPs <= 0 {
+		capIPs = 1
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, entry := range raw {
+		ip := net.ParseIP(strings.TrimSpace(entry))
+		if ip == nil {
+			continue
+		}
+		canon := ip.String()
+		if seen[canon] {
+			continue
+		}
+		seen[canon] = true
+		out = append(out, canon)
+		if len(out) >= capIPs {
+			break
+		}
+	}
+	return out
+}
+
+// canonicalNodeIP validates a node-reported public IP; "" when the
+// report is not an IP literal at all.
+func canonicalNodeIP(raw string) string {
+	if ip := net.ParseIP(strings.TrimSpace(raw)); ip != nil {
+		return ip.String()
+	}
+	return ""
 }

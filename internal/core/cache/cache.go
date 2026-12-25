@@ -138,6 +138,10 @@ type Cache struct {
 	// channel, so callers may pair it with defer without tracking ownership.
 	stop      chan struct{}
 	closeOnce sync.Once
+
+	// Shared-sweeper state (round 8): touched only by the one
+	// sweep goroutine after registration.
+	sweepDue time.Time
 }
 
 func NewCache(maxSize int, minTTL, maxTTL uint32) *Cache {
@@ -168,9 +172,63 @@ func NewCache(maxSize int, minTTL, maxTTL uint32) *Cache {
 		}
 	}
 
-	go c.cleanupLoop()
+	registerCacheSweep(c)
 
 	return c
+}
+
+// --- shared staggered sweep (round 8) ---------------------------------------
+//
+// Every tenant cache used to run its own 30s cleanupLoop goroutine
+// and timer; N tenants = N sweepers waking in lockstep. Now one
+// goroutine ticks every second and sweeps each cache every 30s at
+// a staggered phase.
+
+type cacheSweepRegistryT struct {
+	mu      sync.Mutex
+	caches  map[*Cache]struct{}
+	started bool
+	seq     uint64
+}
+
+var cacheSweepRegistry = &cacheSweepRegistryT{caches: map[*Cache]struct{}{}}
+
+func registerCacheSweep(c *Cache) {
+	cacheSweepRegistry.mu.Lock()
+	defer cacheSweepRegistry.mu.Unlock()
+	cacheSweepRegistry.seq++
+	c.sweepDue = time.Now().Add(30*time.Second +
+		time.Duration(cacheSweepRegistry.seq%30)*time.Second)
+	cacheSweepRegistry.caches[c] = struct{}{}
+	if !cacheSweepRegistry.started {
+		cacheSweepRegistry.started = true
+		go cacheSweepLoop()
+	}
+}
+
+func unregisterCacheSweep(c *Cache) {
+	cacheSweepRegistry.mu.Lock()
+	delete(cacheSweepRegistry.caches, c)
+	cacheSweepRegistry.mu.Unlock()
+}
+
+func cacheSweepLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for now := range ticker.C {
+		cacheSweepRegistry.mu.Lock()
+		var due []*Cache
+		for c := range cacheSweepRegistry.caches {
+			if !now.Before(c.sweepDue) {
+				c.sweepDue = now.Add(30 * time.Second)
+				due = append(due, c)
+			}
+		}
+		cacheSweepRegistry.mu.Unlock()
+		for _, c := range due {
+			c.sweepOnce()
+		}
+	}
 }
 
 // SetMaxSize moves the entry/byte budget and trims shards that
@@ -631,33 +689,23 @@ func (c *Cache) Count() int {
 	return total
 }
 
-// cleanupLoop reclaims entries nothing will ask for again. It drops an entry only
-// once it is past its expiry *and* past the serve-stale grace window: a sweep that
-// went by expiry alone would delete an entry that Lookup was still entitled to
-// serve, so a name that expired seconds before the sweep lost its grace window
-// entirely and cost the next client a full upstream round trip.
-func (c *Cache) cleanupLoop() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-c.stop:
-			return
-		case <-ticker.C:
-		}
-
-		cutoff := time.Now().Add(-c.staleFor)
-		for i := range c.shards {
-			shard := c.shards[i]
-			shard.mu.Lock()
-			for k, e := range shard.entries {
-				if cutoff.After(e.expireAt) {
-					shard.deleteLocked(k)
-				}
+// sweepOnce reclaims entries nothing will ask for again. It drops
+// an entry only once it is past its expiry *and* past the
+// serve-stale grace window: a sweep that went by expiry alone
+// would delete an entry that Lookup was still entitled to serve,
+// so a name that expired seconds before the sweep lost its grace
+// window entirely and cost the next client a full upstream trip.
+func (c *Cache) sweepOnce() {
+	cutoff := time.Now().Add(-c.staleFor)
+	for i := range c.shards {
+		shard := c.shards[i]
+		shard.mu.Lock()
+		for k, e := range shard.entries {
+			if cutoff.After(e.expireAt) {
+				shard.deleteLocked(k)
 			}
-			shard.mu.Unlock()
 		}
+		shard.mu.Unlock()
 	}
 }
 
@@ -671,7 +719,10 @@ func (c *Cache) cleanupLoop() {
 // their own key and the semaphore slot they release on the way out, and blocking
 // a shutdown on an upstream that is timing out is worse than letting them finish.
 func (c *Cache) Close() {
-	c.closeOnce.Do(func() { close(c.stop) })
+	c.closeOnce.Do(func() {
+		unregisterCacheSweep(c)
+		close(c.stop)
+	})
 }
 
 func (c *Cache) GetStats() (int, uint64, uint64) {

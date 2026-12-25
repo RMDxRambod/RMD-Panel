@@ -455,18 +455,16 @@ func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *htt
 		ws.serveMiniAppPage(w, r)
 		return
 	case q.Get("app") == "api" && r.Method == http.MethodPost:
-		ws.salesBotMu.Lock()
-		defer ws.salesBotMu.Unlock()
-		ws.withResellerBotScope(reseller, func() {
-			ws.handleMiniAppAPI(w, r)
+		// Deferred-send pass: sends flush after unlock (round 9).
+		ws.runSalesPass(r.Context(), func() {
+			ws.withResellerBotScope(reseller, func() {
+				ws.handleMiniAppAPI(w, r)
+			})
 		})
 		return
 	case q.Get("pay") == "callback":
-		ws.salesBotMu.Lock()
-		defer ws.salesBotMu.Unlock()
-		ws.withResellerBotScope(reseller, func() {
-			ws.handleGatewayCallback(w, r)
-		})
+		// Gateway verification outside the lock (round 9).
+		ws.handleGatewayCallbackScoped(w, r, reseller)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -491,11 +489,11 @@ func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *htt
 		http.Error(w, "inbox unavailable", http.StatusInternalServerError)
 		return
 	}
-	ws.salesBotMu.Lock()
-	ws.withResellerBotScope(reseller, func() {
-		ws.processSalesBotUpdate(r.Context(), ws.loadSalesBot(), update)
+	ws.runSalesPass(r.Context(), func() {
+		ws.withResellerBotScope(reseller, func() {
+			ws.processSalesBotUpdate(r.Context(), ws.loadSalesBot(), update)
+		})
 	})
-	ws.salesBotMu.Unlock()
 	ws.removeSalesInbox(inboxID)
 	w.WriteHeader(http.StatusOK)
 }
@@ -1234,9 +1232,9 @@ func (ws *WebServer) handleSalesBotWebhookEntry(w http.ResponseWriter, r *http.R
 		}
 		_ = json.Unmarshal(body, &probe)
 		if strings.HasPrefix(probe.Action, "panel_") {
-			ws.salesBotMu.Lock()
-			defer ws.salesBotMu.Unlock()
-			ws.handlePanelMiniAppAPI(w, r, body)
+			ws.runSalesPass(r.Context(), func() {
+				ws.handlePanelMiniAppAPI(w, r, body)
+			})
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))

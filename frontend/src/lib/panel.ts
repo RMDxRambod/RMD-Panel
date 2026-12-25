@@ -16,6 +16,13 @@ export async function copyText(text: string): Promise<boolean> {
     await navigator.clipboard.writeText(text)
     return true
   } catch {
+    // The fallback textarea steals focus (and any text selection);
+    // removing it used to drop focus to <body>. Restore both.
+    const prev = document.activeElement as HTMLElement | null
+    const sel =
+      prev instanceof HTMLInputElement || prev instanceof HTMLTextAreaElement
+        ? { start: prev.selectionStart, end: prev.selectionEnd }
+        : null
     const ta = document.createElement('textarea')
     ta.value = text
     ta.style.position = 'fixed'
@@ -26,6 +33,16 @@ export async function copyText(text: string): Promise<boolean> {
       return document.execCommand('copy')
     } finally {
       ta.remove()
+      if (prev && prev !== document.body && document.contains(prev)) {
+        prev.focus({ preventScroll: true })
+        if (sel && sel.start !== null && (prev instanceof HTMLInputElement || prev instanceof HTMLTextAreaElement)) {
+          try {
+            prev.setSelectionRange(sel.start, sel.end)
+          } catch {
+            /* some input types have no selection */
+          }
+        }
+      }
     }
   }
 }

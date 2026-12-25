@@ -26,7 +26,7 @@ import CopyButton from '../components/CopyButton'
 import { useMode } from '../theme'
 import ClientFormModal from './clients/ClientFormModal'
 import { KNOWN, NON_GAMING_KEYS } from './policyMeta'
-import { copyText, expiryDate, formatBytes, isProbablyIP, lastSeenDate, linksFor, statusOf, type Links, type Status } from './clients/helpers'
+import { copyText, expiryDate, formatBytes, isProbablyIP, lastSeenDate, linksFor, statusOf, type Status } from './clients/helpers'
 
 // Clean users page: title, search, one status filter, one primary
 // "Create user" button and a quiet table. Each row carries only a status
@@ -43,7 +43,7 @@ interface Actions {
   removeIp: (c: ClientRow, ip: string) => void
   details: (c: ClientRow) => void
   copy: (text: string, doneMsg?: string) => void
-  links: (c: ClientRow) => Links
+  copyClient: (c: ClientRow, kind: 'portal' | 'reg' | 'card') => void
 }
 
 function Expiry({ c }: { c: ClientRow }) {
@@ -98,7 +98,6 @@ function Traffic({ c }: { c: ClientRow }) {
 
 function RowMenu({ c, a }: { c: ClientRow; a: Actions }) {
   const { t } = useTranslation()
-  const l = a.links(c)
   const ips = c.allowed_ips ?? []
   return (
     <Dropdown
@@ -110,7 +109,11 @@ function RowMenu({ c, a }: { c: ClientRow; a: Actions }) {
             ? []
             : [
                 { key: 'edit', icon: <EditOutlined />, label: t('clients.edit'), disabled: a.busy, onClick: () => a.edit(c) },
-                { key: 'renew', icon: <FieldTimeOutlined />, label: t('clients.renew'), disabled: a.busy, onClick: () => a.renew(c) },
+                // Lifetime (zero expiry): renewal would cap it, so the
+                // item is disabled and says so instead of offering +30d.
+                expiryDate(c)
+                  ? { key: 'renew', icon: <FieldTimeOutlined />, label: t('clients.renew'), disabled: a.busy, onClick: () => a.renew(c) }
+                  : { key: 'renew', icon: <FieldTimeOutlined />, label: t('clients.lifetime'), disabled: true },
               ]),
           { key: 'details', icon: <InfoCircleOutlined />, label: t('clients.details'), onClick: () => a.details(c) },
           // Copy links carry the register secret (card/DoH): a
@@ -119,9 +122,9 @@ function RowMenu({ c, a }: { c: ClientRow; a: Actions }) {
             ? []
             : [
                 { type: 'divider' as const },
-                { key: 'portal', icon: <LinkOutlined />, label: t('clients.copyPortal'), onClick: () => a.copy(l.portal) },
-                { key: 'reg', icon: <LinkOutlined />, label: t('clients.copyReg'), onClick: () => a.copy(l.reg) },
-                { key: 'card', icon: <SendOutlined />, label: t('clients.copyCard'), onClick: () => a.copy(l.card(c, t('clients.lifetime')), t('clients.cardCopied')) },
+                { key: 'portal', icon: <LinkOutlined />, label: t('clients.copyPortal'), onClick: () => a.copyClient(c, 'portal') },
+                { key: 'reg', icon: <LinkOutlined />, label: t('clients.copyReg'), onClick: () => a.copyClient(c, 'reg') },
+                { key: 'card', icon: <SendOutlined />, label: t('clients.copyCard'), onClick: () => a.copyClient(c, 'card') },
                 { key: 'uuid', icon: <CopyOutlined />, label: t('clients.copyUuid'), disabled: !c.uuid, onClick: () => a.copy(c.uuid) },
               ]),
           { type: 'divider' },
@@ -376,7 +379,7 @@ export default function Clients() {
       })
     },
     renew: (c) => {
-      if (act.isPending) return
+      if (act.isPending || !expiryDate(c)) return
       modal.confirm({
         title: `${t('clients.renew')}: ${c.name}`,
         content: i18n.language === 'fa' ? '۳۰ روز به اشتراک اضافه می‌شود.' : '30 days are added to the subscription.',
@@ -405,7 +408,31 @@ export default function Clients() {
       }),
     details: (c) => setDetailsFor(c),
     copy: async (text, doneMsg) => void ((await copyText(text)) ? message.success(doneMsg ?? t('clients.copied')) : message.error(t('shared.copyFailed'))),
-    links: (c) => linksFor(c, origin, dohUrl, publicIp),
+    // Per-client links come from the backend (/api/sub/<token>,
+    // root path — not the admin namespace) on the owner's domain.
+    // Rebuilding them here from /api/config put the MASTER domain
+    // on a reseller-owned client's delivery card. For an owned
+    // client there is no local fallback: copying nothing beats
+    // leaking the master domain.
+    copyClient: async (c, kind) => {
+      let backend: { portal?: string; reg?: string; doh?: string } | undefined
+      try {
+        const res = await fetch(`/api/sub/${encodeURIComponent(c.token)}`)
+        if (res.ok) {
+          const data = (await res.json()) as { subscription_link?: string; register_link?: string; doh_url?: string }
+          backend = { portal: data.subscription_link, reg: data.register_link, doh: data.doh_url }
+        }
+      } catch {
+        backend = undefined
+      }
+      if (c.owner_reseller_id && !backend?.portal) {
+        void message.error(i18n.language === 'fa' ? 'لینک اختصاصی این کاربر از سرور گرفته نشد؛ برای جلوگیری از نشت دامنهٔ اصلی، چیزی کپی نشد.' : 'Could not fetch this client’s own link from the server; nothing was copied, to avoid leaking the main domain.')
+        return
+      }
+      const l = linksFor(c, origin, dohUrl, publicIp, backend)
+      const text = kind === 'portal' ? l.portal : kind === 'reg' ? l.reg : l.card(c, t('clients.lifetime'))
+      void ((await copyText(text)) ? message.success(kind === 'card' ? t('clients.cardCopied') : t('clients.copied')) : message.error(t('shared.copyFailed')))
+    },
   }
 
   if (list.error && !data) {
@@ -539,7 +566,6 @@ export default function Clients() {
       <DetailsModal c={detailsFor ? (all.find((x) => x.id === detailsFor.id) ?? detailsFor) : null} onClose={() => setDetailsFor(null)} />
       <Modal open={created !== null} title={t('clients.created')} onCancel={() => { setSecretShown(false); setCreated(null) }} footer={<Button onClick={() => { setSecretShown(false); setCreated(null) }}>{t('common.ok')}</Button>} destroyOnHidden width="min(480px, calc(100vw - 24px))">
         {created && (() => {
-          const l = actions.links(created)
           return (
             <Space orientation="vertical" style={{ width: '100%' }}>
               <Typography.Text>{t('clients.createdBody')}</Typography.Text>
@@ -563,8 +589,8 @@ export default function Clients() {
                 </>
               ) : null}
               <Space wrap>
-                <Button icon={<LinkOutlined />} onClick={() => actions.copy(l.portal)}>{t('clients.copyPortal')}</Button>
-                <Button icon={<SendOutlined />} onClick={() => actions.copy(l.card(created, t('clients.lifetime')), t('clients.cardCopied'))}>{t('clients.copyCard')}</Button>
+                <Button icon={<LinkOutlined />} onClick={() => actions.copyClient(created, 'portal')}>{t('clients.copyPortal')}</Button>
+                <Button icon={<SendOutlined />} onClick={() => actions.copyClient(created, 'card')}>{t('clients.copyCard')}</Button>
               </Space>
             </Space>
           )

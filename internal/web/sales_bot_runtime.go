@@ -865,6 +865,30 @@ type salesBotRuntime struct {
 	// suppressWalletEvent lets the public API emit wallet.charged
 	// itself, once, after the state save succeeds.
 	suppressWalletEvent bool
+	// sendQueue collects Telegram sends to flush outside
+	// salesBotMu (round 9); nil means send inline.
+	sendQueue *[]telegramSendJob
+}
+
+// telegramSendJob is one queued Bot API send.
+type telegramSendJob struct {
+	token   string
+	method  string
+	payload map[string]any
+}
+
+// telegramSend sends now, or queues for the post-lock flush when
+// the pass runs deferred. Queued sends report success: callers
+// that branch on a send error (edit-then-send fallback) treat a
+// queued edit as shown; a flush failure is logged by the flusher.
+func (rt *salesBotRuntime) telegramSend(method string, payload map[string]any) error {
+	if rt.sendQueue != nil {
+		*rt.sendQueue = append(*rt.sendQueue, telegramSendJob{
+			token: rt.bot.Token, method: method, payload: payload,
+		})
+		return nil
+	}
+	return rt.ws.telegramCall(rt.ctx, rt.bot.Token, method, payload, nil)
 }
 
 // salesBotConfigFor builds the runtime config for the current
@@ -884,7 +908,7 @@ func (ws *WebServer) salesBotConfigFor(bot salesBotSettings) service.SalesBotCon
 
 func (ws *WebServer) newSalesBotRuntime(ctx context.Context, bot salesBotSettings) *salesBotRuntime {
 	return &salesBotRuntime{
-		ws: ws, ctx: ctx, bot: bot,
+		ws: ws, ctx: ctx, bot: bot, sendQueue: ws.salesSendQueue,
 		cfg:   ws.salesBotConfigFor(bot),
 		state: ws.loadSalesBotState(),
 		now:   time.Now().Unix(),
@@ -923,7 +947,7 @@ func (rt *salesBotRuntime) sendMode(chatID int64, text string, keyboard any, htm
 	if keyboard != nil {
 		payload["reply_markup"] = keyboard
 	}
-	return rt.ws.telegramCall(rt.ctx, rt.bot.Token, "sendMessage", payload, nil)
+	return rt.telegramSend("sendMessage", payload)
 }
 
 func (rt *salesBotRuntime) sendMedia(chatID int64, kind, fileID, caption string) error {
@@ -931,14 +955,14 @@ func (rt *salesBotRuntime) sendMedia(chatID int64, kind, fileID, caption string)
 	if kind == "document" {
 		method, field = "sendDocument", "document"
 	}
-	return rt.ws.telegramCall(rt.ctx, rt.bot.Token, method, map[string]any{
+	return rt.telegramSend(method, map[string]any{
 		"chat_id": chatID, field: fileID, "caption": sbTruncateRunes(sbScrubBuyerText(caption), 1024),
-	}, nil)
+	})
 }
 
 func (rt *salesBotRuntime) answerCallback(id, text string) {
-	_ = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "answerCallbackQuery",
-		map[string]any{"callback_query_id": id, "text": sbScrubBuyerText(text)}, nil)
+	_ = rt.telegramSend("answerCallbackQuery",
+		map[string]any{"callback_query_id": id, "text": sbScrubBuyerText(text)})
 }
 
 func (rt *salesBotRuntime) editMessageMode(chatID, messageID int64, text string, keyboard any, htmlMode bool) error {
@@ -953,7 +977,7 @@ func (rt *salesBotRuntime) editMessageMode(chatID, messageID int64, text string,
 	if keyboard != nil {
 		payload["reply_markup"] = keyboard
 	}
-	return rt.ws.telegramCall(rt.ctx, rt.bot.Token, "editMessageText", payload, nil)
+	return rt.telegramSend("editMessageText", payload)
 }
 
 func (rt *salesBotRuntime) editMessage(chatID, messageID int64, text string) {
@@ -976,8 +1000,8 @@ func (rt *salesBotRuntime) presentHTML(chatID int64, text string, keyboard any) 
 }
 
 func (rt *salesBotRuntime) deleteMessage(chatID, messageID int64) {
-	_ = rt.ws.telegramCall(rt.ctx, rt.bot.Token, "deleteMessage",
-		map[string]any{"chat_id": chatID, "message_id": messageID}, nil)
+	_ = rt.telegramSend("deleteMessage",
+		map[string]any{"chat_id": chatID, "message_id": messageID})
 }
 
 func inlineKeyboard(rows ...[]map[string]any) map[string]any {

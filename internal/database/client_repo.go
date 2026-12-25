@@ -75,6 +75,7 @@ type encClient struct {
 	TokenMAC          string    `json:"token_mac,omitempty"`
 	RegisterSecretEnc string    `json:"register_secret_enc,omitempty"`
 	AllowedIPEnc      string    `json:"allowed_ip_enc"`
+	AllowedIPMACs     []string  `json:"allowed_ip_macs,omitempty"`
 	TrafficLimitGB    float64   `json:"traffic_limit_gb"`
 	MaxClients        int       `json:"max_clients,omitempty"`
 	TrafficUsedBytes  uint64    `json:"traffic_used_bytes"`
@@ -210,6 +211,7 @@ func (db *DB) packClient(c Client) ([]byte, error) {
 		TokenMAC:          db.cipher.BlindIndex(c.Token),
 		RegisterSecretEnc: secretEnc,
 		AllowedIPEnc:      ipEnc,
+		AllowedIPMACs:     db.ipMACs(c.AllowedIPs),
 		TrafficLimitGB:    c.TrafficLimitGB,
 		MaxClients:        c.MaxClients,
 		TrafficUsedBytes:  c.TrafficUsedBytes,

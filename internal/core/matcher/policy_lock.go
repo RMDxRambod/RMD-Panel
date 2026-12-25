@@ -407,6 +407,17 @@ func LockedPolicyKeys() []string {
 	return out
 }
 
+// isDownloadsPolicy reports whether p names the per-client download
+// switch. It is the one locked category a client selection may carry:
+// globally locked off (veto active), per-client it lifts the veto for
+// that client only when their game category proxies the name
+// (matcher.go matchProfile). Filters preserve it; every other locked
+// category is still dropped.
+func isDownloadsPolicy(p string) bool {
+	p = strings.TrimSpace(p)
+	return p == "enable_downloads" || p == RuleDownloads
+}
+
 // FilterClientPolicies drops locked (and blank) entries from a per-client
 // policy selection, so an account can never be sold a category the matcher
 // will refuse to honor. Unknown keys are kept: they match nothing today, and
@@ -419,7 +430,7 @@ func FilterClientPolicies(policies []string) []string {
 	out := make([]string, 0, len(policies))
 	for _, p := range policies {
 		p = strings.TrimSpace(p)
-		if p == "" || IsLockedPolicy(p) {
+		if p == "" || (IsLockedPolicy(p) && !isDownloadsPolicy(p)) {
 			continue
 		}
 		out = append(out, p)
@@ -437,10 +448,10 @@ func FilterClientPoliciesForPlan(profile string, policies []string) []string {
 	out := make([]string, 0, len(policies))
 	for _, p := range policies {
 		p = strings.TrimSpace(p)
-		if p == "" || IsLockedPolicy(p) {
+		if p == "" || (IsLockedPolicy(p) && !isDownloadsPolicy(p)) {
 			continue
 		}
-		if profile != "" && !IsPolicyAllowedForPlan(profile, p) {
+		if profile != "" && !isDownloadsPolicy(p) && !IsPolicyAllowedForPlan(profile, p) {
 			key := p
 			if k := presetKeyByName[p]; k != "" {
 				key = k
@@ -611,7 +622,7 @@ func (m *Matcher) FilterClientPolicies(policies []string) []string {
 	out := make([]string, 0, len(policies))
 	for _, p := range policies {
 		p = strings.TrimSpace(p)
-		if p == "" || m.IsLockedPolicy(p) {
+		if p == "" || (m.IsLockedPolicy(p) && !isDownloadsPolicy(p)) {
 			continue
 		}
 		out = append(out, p)
@@ -645,10 +656,10 @@ func (m *Matcher) FilterClientPoliciesForPlan(profile string, policies []string)
 	out := make([]string, 0, len(policies))
 	for _, p := range policies {
 		p = strings.TrimSpace(p)
-		if p == "" || m.IsLockedPolicy(p) {
+		if p == "" || (m.IsLockedPolicy(p) && !isDownloadsPolicy(p)) {
 			continue
 		}
-		if profile != "" && !m.IsPolicyAllowedForPlan(profile, p) {
+		if profile != "" && !isDownloadsPolicy(p) && !m.IsPolicyAllowedForPlan(profile, p) {
 			// Unknown keys are kept (they match nothing today); known
 			// categories outside the profile are dropped.
 			key := p

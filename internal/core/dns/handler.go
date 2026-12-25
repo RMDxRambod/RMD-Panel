@@ -5,7 +5,9 @@ import (
 	"log"
 	"math"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,6 +72,113 @@ type Handler struct {
 	upstreamErrLog *logsample.Sampler
 	tcLog          *logsample.Sampler
 	proxyFailLog   *logsample.Sampler
+
+	// missMu guards the miss-coalescing table and the short
+	// SERVFAIL negative cache (round 8): a burst of identical
+	// cache misses used to fan out into identical upstream
+	// exchanges, and a failing name re-hit upstream on every
+	// query with no negative caching at all.
+	missMu   sync.Mutex
+	inflight map[string]*missCall
+	negFail  map[string]time.Time
+}
+
+// missCall is one in-flight upstream exchange shared by every
+// identical miss that arrives while it runs.
+type missCall struct {
+	done chan struct{}
+	resp *dns.Msg
+	err  error
+}
+
+// servfailNegativeTTL is how long a SERVFAIL outcome is answered
+// from the negative cache instead of re-querying upstream.
+const servfailNegativeTTL = 5 * time.Second
+
+// maxNegativeEntries caps the SERVFAIL cache; expired entries are
+// pruned on insert once past the cap.
+const maxNegativeEntries = 4096
+
+// missKey identifies an upstream exchange: question + DO/CD variant
+// (the same identity the cache keys on). ECS never varies per
+// client here (operator-configured only), so it is not in the key.
+func missKey(r *dns.Msg) string {
+	q := r.Question[0]
+	do := false
+	if opt := r.IsEdns0(); opt != nil {
+		do = opt.Do()
+	}
+	return strings.ToLower(q.Name) + "|" + strconv.Itoa(int(q.Qtype)) + "|" +
+		strconv.Itoa(int(q.Qclass)) + "|" + strconv.FormatBool(do) + "|" +
+		strconv.FormatBool(r.CheckingDisabled)
+}
+
+// exchangeCoalesced runs the upstream exchange for r, coalescing
+// identical concurrent misses into one exchange and answering
+// recent SERVFAILs from the negative cache. Followers get a copy
+// re-addressed to their own request id/question. The leader's
+// response is returned as-is (the caller filters/caches it);
+// follower copies are marked shared so the caller does not
+// re-cache or re-filter a copy another client already handled —
+// filtering is per-client, so followers still filter their copy.
+func (h *Handler) exchangeCoalesced(r *dns.Msg) (resp *dns.Msg, shared bool, negCached bool, err error) {
+	key := missKey(r)
+	now := time.Now()
+	h.missMu.Lock()
+	if h.inflight == nil {
+		h.inflight = map[string]*missCall{}
+		h.negFail = map[string]time.Time{}
+	}
+	if until, ok := h.negFail[key]; ok && now.Before(until) {
+		h.missMu.Unlock()
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeServerFailure)
+		return m, true, true, nil
+	}
+	if call, ok := h.inflight[key]; ok {
+		h.missMu.Unlock()
+		<-call.done
+		if call.err != nil || call.resp == nil {
+			m := new(dns.Msg)
+			m.SetRcode(r, dns.RcodeServerFailure)
+			return m, true, false, call.err
+		}
+		cp := call.resp.Copy()
+		cp.Id = r.Id
+		cp.Question = r.Question
+		return cp, true, false, nil
+	}
+	call := &missCall{done: make(chan struct{})}
+	h.inflight[key] = call
+	h.missMu.Unlock()
+
+	resp, _, _, err = h.upstreams.Exchange(r)
+
+	h.missMu.Lock()
+	// Followers copy from a snapshot: the leader goes on to filter
+	// and TTL-clamp its own response in place.
+	if resp != nil {
+		call.resp = resp.Copy()
+	}
+	call.err = err
+	delete(h.inflight, key)
+	if err != nil || (resp != nil && resp.Rcode == dns.RcodeServerFailure) {
+		if len(h.negFail) >= maxNegativeEntries {
+			for k, until := range h.negFail {
+				if now.After(until) {
+					delete(h.negFail, k)
+				}
+			}
+		}
+		if len(h.negFail) < maxNegativeEntries {
+			h.negFail[key] = time.Now().Add(servfailNegativeTTL)
+		}
+	} else {
+		delete(h.negFail, key)
+	}
+	h.missMu.Unlock()
+	close(call.done)
+	return resp, false, false, err
 }
 
 // maxInFlightQueries is the per-handler (per-tenant) concurrent
@@ -704,10 +813,17 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 		}
 	}
 
-	// 6. Query Upstream Resolver Pool (Fastest Racing)
-	resp, _, _, err := h.upstreams.Exchange(r)
+	// 6. Query Upstream Resolver Pool (Fastest Racing), coalescing
+	// identical concurrent misses and short-caching SERVFAILs.
+	resp, shared, negCached, err := h.exchangeCoalesced(r)
+	if negCached {
+		h.logQuery(start, clientIP, accountName, proto, domain, "SERVFAIL (negative cache)", "SERVFAIL", true)
+		return resp
+	}
 	if err != nil {
-		h.upstreamErrLog.Printf("[DNS] Upstream query error for %s: %v", domain, err)
+		if !shared {
+			h.upstreamErrLog.Printf("[DNS] Upstream query error for %s: %v", domain, err)
+		}
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeServerFailure)
 		return m
@@ -723,7 +839,7 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	if resp != nil {
 		h.filterBailiwick(resp, r, activeClient)
 	}
-	if h.cache != nil && resp != nil && !resp.Truncated && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
+	if !shared && h.cache != nil && resp != nil && !resp.Truncated && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
 		// PutRequest keys the entry by this request's DO/CD variant and
 		// strips the OPT record (ECS echo included) from the stored copy.
 		// It runs before normalizeUpstreamReply below, which gates the AD
@@ -748,8 +864,11 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 		return m
 	}
 
+	if shared && h.cache != nil && resp != nil {
+		h.cache.ClampTTLs(resp)
+	}
 	normalizeUpstreamReply(resp, r)
-	h.logQuery(start, clientIP, accountName, proto, domain, ruleName, action.String(), false)
+	h.logQuery(start, clientIP, accountName, proto, domain, ruleName, action.String(), shared)
 	return resp
 }
 

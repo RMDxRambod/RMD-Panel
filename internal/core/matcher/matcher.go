@@ -677,8 +677,22 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 	// A veto and nothing more. If it does not fire, the loop below proxies the name
 	// under whichever game preset owns it, unchanged.
 	if name, ok := m.downloads.lookup(d, acceptAll); ok && !f.accept(name) {
+		// Per-client exception (round 8): the global category stays
+		// locked off (veto active for everyone by default), but a
+		// client whose own policy selection carries enable_downloads
+		// AND whose game category actually proxies this name gets the
+		// download relayed. The switch alone proxies nothing: with
+		// the game category off/unselected the proxied lookup below
+		// finds nothing and the name stays direct.
+		if f.perClient && policyAllows(policies, RuleDownloads) {
+			if _, proxied := m.proxied.lookup(d, f); proxied {
+				// Fall through to the proxy verdict below.
+				goto proxiedVerdict
+			}
+		}
 		return ActionDirect, name
 	}
+proxiedVerdict:
 	if name, ok := m.proxied.lookup(d, f); ok {
 		if m.proxyDisabled {
 			// No allowed plan configured: the game

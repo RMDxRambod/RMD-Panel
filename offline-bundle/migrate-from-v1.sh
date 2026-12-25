@@ -55,10 +55,34 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# One migration at a time: concurrent runs must not interleave
+# archive/delete/install.
+if command -v flock >/dev/null 2>&1; then
+    mkdir -p /run/lock 2>/dev/null || true
+    exec 9>/run/lock/whiteprivatedns-install.lock
+    if ! flock -n 9; then
+        say "${RED}Error: another migration/install is already running; nothing was touched.${NC}"
+        exit 1
+    fi
+else
+    warn "flock is unavailable; concurrent migrations are not locked."
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Round 8: prove the replacement BEFORE anything legacy is
+# stopped or deleted -- host architecture, ELF machine, exact
+# version.json agreement and a mandatory checksum. The old
+# script picked the amd64 binary first on any host, verified a
+# checksum only if a sums file happened to exist, and let the
+# offline installer discover a wrong-arch/wrong-version binary
+# only after v1 was already deleted.
+case "$(uname -m)" in
+    x86_64|amd64)   MIGRATE_ARCH="amd64"; MIGRATE_MACHINE="3e00" ;;
+    aarch64|arm64)  MIGRATE_ARCH="arm64"; MIGRATE_MACHINE="b700" ;;
+    *) say "${RED}Error: unsupported architecture $(uname -m) (amd64/arm64 only); nothing was touched.${NC}"; exit 1 ;;
+esac
 MIGRATE_BIN=""
-for candidate in "${SCRIPT_DIR}/rmd-panel-linux-amd64" \
-                 "${SCRIPT_DIR}/rmd-panel-linux-arm64" \
+for candidate in "${SCRIPT_DIR}/rmd-panel-linux-${MIGRATE_ARCH}" \
                  "${SCRIPT_DIR}/whiteprivatedns"; do
     if [ -f "${candidate}" ] && [ ! -L "${candidate}" ] && [ -s "${candidate}" ]; then
         MIGRATE_BIN="${candidate}"
@@ -66,7 +90,7 @@ for candidate in "${SCRIPT_DIR}/rmd-panel-linux-amd64" \
     fi
 done
 if [ ! -f "${SCRIPT_DIR}/install.sh" ] || [ -z "${MIGRATE_BIN}" ]; then
-    say "${RED}Error: install.sh and the WhitePrivateDns binary must sit next to this script.${NC}"
+    say "${RED}Error: install.sh and the ${MIGRATE_ARCH} WhitePrivateDns binary must sit next to this script.${NC}"
     say "Put this file inside the offline bundle directory and run it from there."
     exit 1
 fi
@@ -74,27 +98,73 @@ bash -n "${SCRIPT_DIR}/install.sh" || {
     say "${RED}Error: install.sh next to this script is not valid bash; nothing was touched.${NC}"
     exit 1
 }
-# If the bundle carries checksums, the binary MUST verify before the
-# old install is deleted.
+ELF_MAGIC="$(od -An -N4 -tx1 "${MIGRATE_BIN}" | tr -d ' \n')"
+ELF_MACHINE="$(od -An -j 18 -N 2 -tx1 "${MIGRATE_BIN}" | tr -d ' \n')"
+if [ "${ELF_MAGIC}" != "7f454c46" ] || [ "${ELF_MACHINE}" != "${MIGRATE_MACHINE}" ]; then
+    say "${RED}Error: $(basename "${MIGRATE_BIN}") is not a ${MIGRATE_ARCH} ELF binary (magic=${ELF_MAGIC} machine=${ELF_MACHINE}); nothing was touched.${NC}"
+    exit 1
+fi
+ok "binary architecture verified (${MIGRATE_ARCH} ELF)"
+# version.json is mandatory and must agree exactly with the
+# binary's own -version line (same contract as install-offline).
+if [ ! -f "${SCRIPT_DIR}/version.json" ] || [ -L "${SCRIPT_DIR}/version.json" ]; then
+    say "${RED}Error: version.json missing from the offline bundle; nothing was touched.${NC}"
+    exit 1
+fi
+META_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/version.json" | head -n 1)"
+META_CHANNEL="$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/version.json" | head -n 1)"
+META_CODENAME="$(sed -n 's/.*"codename"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/version.json" | head -n 1)"
+case "${META_VERSION}" in
+    [0-9]*.[0-9]*.[0-9]*) : ;;
+    *) say "${RED}Error: invalid version.json in the offline bundle; nothing was touched.${NC}"; exit 1 ;;
+esac
+case "${META_CODENAME}" in
+    ""|*[!A-Za-z0-9\ _-]*) say "${RED}Error: invalid version.json codename; nothing was touched.${NC}"; exit 1 ;;
+esac
+META_REF="v${META_VERSION}"
+[ -n "${META_CHANNEL}" ] && META_REF="${META_REF}-${META_CHANNEL}"
+META_HASH="$(printf '{"channel":"%s","codename":"%s","version":"%s"}' "${META_CHANNEL}" "${META_CODENAME}" "${META_VERSION}" | sha256sum | cut -c 1-8)"
+chmod +x "${MIGRATE_BIN}" 2>/dev/null || true
+if command -v timeout >/dev/null 2>&1; then
+    BIN_VERSION_OUT="$(timeout 5 "${MIGRATE_BIN}" -version 2>/dev/null | head -n 1 || true)"
+else
+    BIN_VERSION_OUT="$("${MIGRATE_BIN}" -version 2>/dev/null | head -n 1 || true)"
+fi
+case "${BIN_VERSION_OUT}" in
+    "WhitePrivateDns ${META_REF} (hash:${META_HASH})"*) : ;;
+    *)
+        say "${RED}Error: binary reports '${BIN_VERSION_OUT}', expected WhitePrivateDns ${META_REF} (hash:${META_HASH}); nothing was touched.${NC}"
+        exit 1 ;;
+esac
+ok "binary version verified (${BIN_VERSION_OUT})"
+# Checksum is mandatory and pinned by the bundle's sums file:
+# no sums file, no entry, or a mismatch all abort before the
+# old install is stopped or deleted.
+SUMS_FILE=""
 for sums in "${SCRIPT_DIR}/SHA256SUMS.txt" "${SCRIPT_DIR}/checksums.txt"; do
-    if [ -f "${sums}" ]; then
-        EXPECTED_SHA="$(awk -v b="$(basename "${MIGRATE_BIN}")" \
-            '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == b) print $1 }' "${sums}" | head -n 1)"
-        ACTUAL_SHA="$(sha256sum "${MIGRATE_BIN}" | awk '{print $1}')"
-        case "${EXPECTED_SHA}" in
-            *[!0-9a-fA-F]*|"")
-                say "${RED}Error: no checksum for $(basename "${MIGRATE_BIN}") in ${sums}; nothing was touched.${NC}"
-                exit 1 ;;
-        esac
-        if [ "${#EXPECTED_SHA}" -ne 64 ] \
-            || [ "$(printf '%s' "${EXPECTED_SHA}" | tr 'A-F' 'a-f')" != "${ACTUAL_SHA}" ]; then
-            say "${RED}Error: binary checksum mismatch against ${sums}; nothing was touched.${NC}"
-            exit 1
-        fi
-        ok "binary checksum verified"
+    if [ -f "${sums}" ] && [ ! -L "${sums}" ]; then
+        SUMS_FILE="${sums}"
         break
     fi
 done
+if [ -z "${SUMS_FILE}" ]; then
+    say "${RED}Error: SHA256SUMS.txt missing from the offline bundle; refusing to delete the old install for an unverified binary. Nothing was touched.${NC}"
+    exit 1
+fi
+EXPECTED_SHA="$(awk -v b="$(basename "${MIGRATE_BIN}")" \
+    '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == b) print $1 }' "${SUMS_FILE}" | head -n 1)"
+ACTUAL_SHA="$(sha256sum "${MIGRATE_BIN}" | awk '{print $1}')"
+case "${EXPECTED_SHA}" in
+    *[!0-9a-fA-F]*|"")
+        say "${RED}Error: no checksum for $(basename "${MIGRATE_BIN}") in ${SUMS_FILE}; nothing was touched.${NC}"
+        exit 1 ;;
+esac
+if [ "${#EXPECTED_SHA}" -ne 64 ] \
+    || [ "$(printf '%s' "${EXPECTED_SHA}" | tr 'A-F' 'a-f')" != "${ACTUAL_SHA}" ]; then
+    say "${RED}Error: binary checksum mismatch against ${SUMS_FILE}; nothing was touched.${NC}"
+    exit 1
+fi
+ok "binary checksum verified (${SUMS_FILE})"
 # Never migrate over a current RMD panel install.
 if [ -f /opt/rmd-panel/config.json ] || systemctl is-active --quiet rmd-panel 2>/dev/null; then
     say "${RED}Error: a current RMD PANEL install exists on this server; migration refused and nothing was touched.${NC}"
@@ -145,35 +215,98 @@ if [ "$ASSUME_YES" -ne 1 ]; then
     [ "$CONFIRM" = "MIGRATE" ] || { say "${YELLOW}Cancelled. Nothing was modified.${NC}"; exit 0; }
 fi
 
+WAS_ACTIVE=0
+systemctl is-active --quiet hyperdns 2>/dev/null && WAS_ACTIVE=1
+# On archive failure the old service must come back: it was
+# stopped for a consistent archive, and leaving it stopped (with
+# a partial archive in /root) turned a failed migration into an
+# outage. The partial archive is removed too — it must never be
+# mistaken for a complete copy.
+archive_failed() {
+    rm -f "$ARCHIVE"
+    say "${RED}ARCHIVE FAILED — the partial archive was removed (is /root full?).${NC}"
+    say "${RED}The old install was NOT deleted.${NC}"
+    if [ "$WAS_ACTIVE" -eq 1 ]; then
+        if systemctl start hyperdns 2>/dev/null; then
+            say "${YELLOW}The hyperdns service was restarted; the old install is running again.${NC}"
+        else
+            say "${RED}The hyperdns service could not be restarted; check: systemctl status hyperdns${NC}"
+        fi
+    fi
+    exit 1
+}
 if [ "$NO_BACKUP" -ne 1 ]; then
     step "2/8" "Archiving the old install to /root"
-    # Stop the daemon first: data.db is a BoltDB file the running service
-    # writes continuously, and a tar taken mid-commit is not a consistent copy.
-    systemctl stop hyperdns 2>/dev/null && ok "hyperdns service stopped for a consistent archive"
-    pkill -x hyperdns 2>/dev/null && warn "leftover hyperdns processes killed" || true
-    sleep 1
-    # Archive EVERYTHING this script is about to delete — not just /opt: a
-    # hand-maintained /etc/hyperdns or stray logs are irreversible losses too,
-    # and the archive-then-delete contract has to cover the full deletion set.
-    ARCHIVE="$(mktemp --suffix=.tar.gz "/root/hyperdns-v1-remnant-$(date +%Y%m%d_%H%M%S).XXXXXX")"
-    chmod 600 "$ARCHIVE"
+    # Archive EVERYTHING this script is about to delete — the
+    # full deletion set: install tree, /etc + logs, BOTH unit
+    # locations, the resolved drop-in, every CLI link and every
+    # cron file it rewrites. The old list missed the /usr/lib
+    # unit, the CLI links and cron, so those deletions were
+    # irreversible despite the archive contract.
     ARCHIVE_MEMBERS=""
     for member in opt/hyperdns etc/hyperdns var/log/hyperdns \
                   etc/systemd/system/hyperdns.service \
-                  etc/systemd/resolved.conf.d/hyperdns.conf; do
-        [ -e "/${member}" ] && ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
+                  usr/lib/systemd/system/hyperdns.service \
+                  etc/systemd/resolved.conf.d/hyperdns.conf \
+                  usr/local/bin/hdns usr/bin/hdns \
+                  usr/local/bin/hyperdns usr/bin/hyperdns \
+                  etc/cron.d/hyperdns \
+                  var/spool/cron/root var/spool/cron/crontabs/root; do
+        [ -e "/${member}" ] || [ -L "/${member}" ] \
+            && ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
     done
+    # Cron files elsewhere that mention hyperdns are rewritten
+    # below only in the fixed list; archive any other file the
+    # footprint scan found mentioning it, too.
+    for f in $(grep -rls hyperdns /etc/cron.d /var/spool/cron/crontabs /var/spool/cron/root 2>/dev/null); do
+        case " ${ARCHIVE_MEMBERS} " in
+            *" ${f#/} "*) : ;;
+            *) ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${f#/}" ;;
+        esac
+    done
+    if [ -z "${ARCHIVE_MEMBERS}" ]; then
+        # No v1 footprint at all: nothing to archive or delete.
+        ok "no legacy files to archive"
+    else
+        # Required space + the archive file itself (mktemp, 0600)
+        # BEFORE stopping the old service: a full /root must be
+        # discovered while v1 is still running.
+        NEED_KB=16384
+        for member in ${ARCHIVE_MEMBERS}; do
+            member_kb="$(du -sk "/${member}" 2>/dev/null | awk '{print $1}')"
+            case "${member_kb}" in ''|*[!0-9]*) member_kb=0 ;; esac
+            NEED_KB=$((NEED_KB + member_kb))
+        done
+        FREE_KB="$(df -Pk /root 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${FREE_KB}" in
+            ''|*[!0-9]*) warn "free space in /root could not be read; continuing" ;;
+            *)
+                if [ "${FREE_KB}" -lt "${NEED_KB}" ]; then
+                    say "${RED}Error: not enough free space in /root for the archive (need about ${NEED_KB} KB, have ${FREE_KB} KB); the old service was not stopped and nothing was touched.${NC}"
+                    exit 1
+                fi ;;
+        esac
+        ARCHIVE="$(mktemp --suffix=.tar.gz "/root/hyperdns-v1-remnant-$(date +%Y%m%d_%H%M%S).XXXXXX")" || {
+            say "${RED}Error: archive file could not be created in /root; the old service was not stopped and nothing was touched.${NC}"
+            exit 1
+        }
+        chmod 600 "$ARCHIVE"
+        # Stop the daemon first: data.db is a BoltDB file the
+        # running service writes continuously, and a tar taken
+        # mid-commit is not a consistent copy.
+        systemctl stop hyperdns 2>/dev/null && ok "hyperdns service stopped for a consistent archive"
+        pkill -x hyperdns 2>/dev/null && warn "leftover hyperdns processes killed" || true
+        sleep 1
+    fi
+    if [ -z "${ARCHIVE_MEMBERS}" ]; then
+        :
     # shellcheck disable=SC2086
-    if [ -n "${ARCHIVE_MEMBERS}" ] \
-        && tar czf "$ARCHIVE" -C / ${ARCHIVE_MEMBERS} 2>/dev/null \
+    elif tar czf "$ARCHIVE" -C / ${ARCHIVE_MEMBERS} 2>/dev/null \
         && [ -s "$ARCHIVE" ] && tar tzf "$ARCHIVE" >/dev/null 2>&1; then
         ok "archive sha256: $(sha256sum "$ARCHIVE" | awk '{print $1}')"
         ok "archived to ${ARCHIVE} (keep it until the new install is verified)"
     else
-        # The wipe below is irreversible; with no archive it must not run.
-        say "${RED}ARCHIVE FAILED — ${ARCHIVE} is empty or missing (is /root full?).${NC}"
-        say "${RED}The old install was NOT touched and will NOT be deleted. Re-run after freeing space.${NC}"
-        exit 1
+        archive_failed
     fi
 else
     systemctl stop hyperdns 2>/dev/null || true
@@ -223,8 +356,20 @@ ok "hdns / hyperdns CLI links removed"
 
 # cron lines that reference hyperdns (v1 never installed any, but a hand-run may have)
 for f in /etc/cron.d/hyperdns /var/spool/cron/root /var/spool/cron/crontabs/root; do
-    if [ -f "$f" ] && grep -q hyperdns "$f" 2>/dev/null; then
-        sed -i '/hyperdns/d' "$f" && ok "hyperdns cron lines removed from $f"
+    # Never edit through a symlink, and replace atomically: a
+    # crash mid-edit must not leave a truncated crontab.
+    if [ -f "$f" ] && [ ! -L "$f" ] && grep -q hyperdns "$f" 2>/dev/null; then
+        cron_tmp="$(mktemp "$(dirname "$f")/.hyperdns-cron.XXXXXX" 2>/dev/null || true)"
+        if [ -n "${cron_tmp}" ] \
+            && { grep -v hyperdns "$f" > "${cron_tmp}" || [ "$?" -eq 1 ]; }; then
+            chmod --reference="$f" "${cron_tmp}" 2>/dev/null || chmod 0600 "${cron_tmp}"
+            chown --reference="$f" "${cron_tmp}" 2>/dev/null || true
+            mv -f "${cron_tmp}" "$f" \
+                && ok "hyperdns cron lines removed from $f"
+        else
+            rm -f "${cron_tmp}"
+            warn "could not rewrite $f; remove its hyperdns lines manually"
+        fi
     fi
 done
 
@@ -233,12 +378,24 @@ step "7/8" "Verifying the sweep"
 LEFT=0
 systemctl is-active --quiet hyperdns 2>/dev/null && { warn "hyperdns service STILL ACTIVE"; LEFT=1; }
 [ -d /opt/hyperdns ] && { warn "/opt/hyperdns still present"; LEFT=1; }
+[ -d /etc/hyperdns ] && { warn "/etc/hyperdns still present"; LEFT=1; }
+[ -d /var/log/hyperdns ] && { warn "/var/log/hyperdns still present"; LEFT=1; }
+[ -e /etc/systemd/system/hyperdns.service ] && { warn "hyperdns unit still present"; LEFT=1; }
+[ -e /usr/lib/systemd/system/hyperdns.service ] && { warn "hyperdns /usr/lib unit still present"; LEFT=1; }
+[ -e /etc/systemd/resolved.conf.d/hyperdns.conf ] && { warn "resolved drop-in still present"; LEFT=1; }
 for cli in /usr/local/bin/hdns /usr/bin/hdns /usr/local/bin/hyperdns /usr/bin/hyperdns; do
     [ -e "$cli" ] && { warn "$cli still present"; LEFT=1; }
 done
 pgrep -x hyperdns >/dev/null 2>&1 && { warn "a hyperdns process is still alive"; LEFT=1; }
 if [ "$LEFT" -eq 0 ]; then
     ok "no hyperdns trace left on the system"
+else
+    # A surviving trace (above all a still-active service holding
+    # 53/80/443) must stop the migration: installing over it
+    # fails deep in the installer or, worse, half-works beside
+    # the old daemon. The archive in /root is the way back.
+    say "${RED}Error: legacy traces remain (see above); migration stopped before installing. Remove them by hand and re-run.${NC}"
+    exit 1
 fi
 
 # Firewall rules are printed, not deleted — the operator decides.
@@ -254,4 +411,4 @@ chmod +x install.sh "${MIGRATE_BIN}" 2>/dev/null || true
 say "Handing over to the v2.2.0 installer (it asks for the panel domain —"
 say "HTTPS is mandatory and the daemon issues its own certificate)."
 say ""
-exec env WHITEPRIVATEDNS_BINARY="${MIGRATE_BIN}" bash ./install.sh
+exec env WHITEPRIVATEDNS_BINARY="${MIGRATE_BIN}" RMD_LEGACY_LOCK_HELD=1 bash ./install.sh

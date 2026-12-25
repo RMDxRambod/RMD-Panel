@@ -54,6 +54,10 @@ type portalText struct {
 	// Page chrome.
 	DocTitle    string // <title> of the portal page
 	ErrDocTitle string // <title> of the error page
+	// NeutralTitle is the brand heading when no brand may show
+	// (reseller-owned client without a brand name, unknown token):
+	// it follows the page language, never a fixed Persian literal.
+	NeutralTitle string
 	// Subtitle is the line under the brand heading. It names the product and the
 	// engine, with the running version templated in at render time so a released
 	// build never advertises a stale one. The heading itself is the operator's own
@@ -221,6 +225,7 @@ type portalText struct {
 var portalFa = portalText{
 	DocTitle:     "اشتراک هوشمند",
 	ErrDocTitle:  "خطا در اشتراک",
+	NeutralTitle: "اشتراک",
 	Subtitle:     "WhitePrivateDns %s • سرویس دامنه‌شکن کم‌تأخیر",
 	PillActive:   "فعال",
 	PillInactive: "غیرفعال",
@@ -388,6 +393,7 @@ var portalFa = portalText{
 var portalEn = portalText{
 	DocTitle:     "Smart Subscription",
 	ErrDocTitle:  "Subscription Error",
+	NeutralTitle: "Subscription",
 	Subtitle:     "WhitePrivateDns %s • Low-Latency Gaming DNS Engine",
 	PillActive:   "ACTIVE",
 	PillInactive: "INACTIVE",

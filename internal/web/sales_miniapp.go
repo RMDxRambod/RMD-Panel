@@ -554,30 +554,64 @@ func (rt *salesBotRuntime) miniAppOrderResult(
 
 // miniAppServers is the buyer-facing server status: only
 // online/offline counts, never names, addresses or node jargon.
-// Reseller scope counts only that reseller's allowed nodes.
+//
+// The count is over ENABLED logical nodes in the seller's scope
+// (reseller: its allowed nodes; master: master-owned gateways'
+// nodes), and a node is online only when it can really serve:
+// gateway enabled and — for an external node — approved, fresh
+// heartbeat and reporting "serving". A degraded/error node, a
+// stale heartbeat, a legacy empty status, or a gateway whose
+// logical nodes are all disabled must not read "online" to buyers
+// (the old gateway-level count did all four).
 func (rt *salesBotRuntime) miniAppServers() map[string]any {
 	online, total := 0, 0
 	if rt.ws.db != nil {
-		if rt.ws.salesScope != "" {
+		allowed := map[string]bool{}
+		scoped := rt.ws.salesScope != ""
+		if scoped {
 			if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil && reseller != nil {
-				for _, n := range rt.ws.nodeViewsForReseller(reseller) {
-					total++
-					if n["online"] == true {
-						online++
-					}
+				for _, id := range rt.ws.allowedNodeIDsFor(reseller) {
+					allowed[id] = true
 				}
 			}
-		} else if gateways, err := rt.ws.db.ListGateways(); err == nil {
-			now := time.Now().Unix()
-			for i := range gateways {
-				g := &gateways[i]
-				if !g.Enabled || (!g.IsInternal && g.ApprovalStatus != "approved") {
-					continue
-				}
-				total++
-				if rt.ws.viewGateway(g, now).Online {
+		}
+		gateways, _ := rt.ws.db.ListGateways()
+		byID := map[string]int{}
+		for i := range gateways {
+			byID[gateways[i].ID] = i
+		}
+		nodes, _ := rt.ws.db.ListLogicalNodes("")
+		now := time.Now().Unix()
+		for i := range nodes {
+			n := &nodes[i]
+			if !n.Enabled {
+				continue
+			}
+			if scoped && !allowed[n.ID] {
+				continue
+			}
+			gi, ok := byID[n.GatewayID]
+			if !ok {
+				continue
+			}
+			g := &gateways[gi]
+			if !scoped && g.OwnerResellerID != "" {
+				continue // a reseller's node never serves master buyers
+			}
+			total++
+			if !g.Enabled {
+				continue
+			}
+			if isInternalGateway(g) {
+				if rt.ws.defaultEngine == nil || rt.ws.defaultNodeRunning() {
 					online++
 				}
+				continue
+			}
+			if g.ApprovalStatus == "approved" &&
+				g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
+				g.LastReportedStatus == "serving" {
+				online++
 			}
 		}
 	}
@@ -610,11 +644,33 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		if client == nil {
 			continue
 		}
+		// Effective status from the backend, not the raw enabled
+		// flag: an enabled-but-expired (or quota-spent) sub used to
+		// read "active" in the mini app. Expiry also comes from the
+		// client record itself — the stored sub copy goes stale when
+		// the plan becomes lifetime (zero expiry).
+		expiresAt := int64(0)
+		if !client.ExpiresAt.IsZero() {
+			expiresAt = client.ExpiresAt.Unix()
+		}
+		quotaExceeded := client.TrafficLimitGB > 0 &&
+			float64(client.TrafficUsedBytes) >= client.TrafficLimitGB*1024*1024*1024
+		status := "active"
+		switch {
+		case !client.Enabled:
+			status = "disabled"
+		case expiresAt > 0 && expiresAt <= time.Now().Unix():
+			status = "expired"
+		case quotaExceeded:
+			status = "quota_exceeded"
+		}
 		entry := map[string]any{
 			"client_id": sub.PanelClientID, "profile": sub.Profile, "name": client.Name,
-			"expires_at": sub.ExpiresAt, "enabled": client.Enabled,
-			"used_gb":  float64(client.TrafficUsedBytes) / (1024 * 1024 * 1024),
-			"limit_gb": client.TrafficLimitGB,
+			"expires_at": expiresAt, "enabled": client.Enabled,
+			"status": status, "lifetime": expiresAt == 0,
+			"quota_exceeded": quotaExceeded,
+			"used_gb":        float64(client.TrafficUsedBytes) / (1024 * 1024 * 1024),
+			"limit_gb":       client.TrafficLimitGB,
 		}
 		if link := rt.ws.subscriptionLinkForClient(client); link != "" {
 			entry["link"] = link

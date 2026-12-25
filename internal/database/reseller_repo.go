@@ -295,17 +295,21 @@ func (db *DB) GetResellerWalletTx(id string) (*ResellerWalletTx, error) {
 	return &tx, nil
 }
 
-// WalletTxByOrder finds the idempotency record for (order, kind).
-func (db *DB) WalletTxByOrder(orderID, kind string) (*ResellerWalletTx, bool, error) {
-	if orderID == "" {
+// WalletTxByOrder finds the idempotency record for
+// (reseller, order, kind). The reseller scope is part of the key:
+// two resellers reusing one order id (a shared external reference,
+// a bulk key) must not see each other's row as their own
+// already-applied credit.
+func (db *DB) WalletTxByOrder(resellerID, orderID, kind string) (*ResellerWalletTx, bool, error) {
+	if orderID == "" || resellerID == "" {
 		return nil, false, nil
 	}
-	all, err := db.ListResellerWalletTx("")
+	all, err := db.ListResellerWalletTx(resellerID)
 	if err != nil {
 		return nil, false, err
 	}
 	for i := range all {
-		if all[i].OrderID == orderID && all[i].Kind == kind {
+		if all[i].ResellerID == resellerID && all[i].OrderID == orderID && all[i].Kind == kind {
 			return &all[i], true, nil
 		}
 	}

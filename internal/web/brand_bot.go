@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"whiteprivatedns/internal/httpx"
@@ -495,7 +496,8 @@ func (ws *WebServer) handleBotSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ws.salesBotMu.Lock()
-		defer ws.salesBotMu.Unlock()
+		unlock := sync.OnceFunc(ws.salesBotMu.Unlock)
+		defer unlock()
 		bot := ws.loadSalesBot()
 		oldToken := bot.Token
 		bot.Enabled = req.Enabled
@@ -594,7 +596,9 @@ func (ws *WebServer) handleBotSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 		defer cancel()
-		ws.reconcileSalesBotLocked(ctx, oldToken, &bot, reconcileOnSave)
+		// Reconcile network outside salesBotMu (round 9).
+		unlock()
+		ws.reconcileSalesBot(ctx, oldToken, &bot, reconcileOnSave)
 		_ = json.NewEncoder(w).Encode(ws.botView(bot))
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
@@ -611,15 +615,15 @@ func (ws *WebServer) handleBotTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.salesBotMu.Lock()
-	defer ws.salesBotMu.Unlock()
 	bot := ws.loadSalesBot()
+	ws.salesBotMu.Unlock()
 	if bot.Token == "" {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "توکن ربات ثبت نشده است / No bot token is saved yet")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
-	if friendly := ws.reconcileSalesBotLocked(ctx, bot.Token, &bot, reconcileOnTest); friendly != "" {
+	if friendly := ws.reconcileSalesBot(ctx, bot.Token, &bot, reconcileOnTest); friendly != "" {
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": friendly, "bot": ws.botView(bot)})
 		return

@@ -179,8 +179,32 @@ META_HASH="$(printf '{"channel":"%s","codename":"%s","version":"%s"}' "$META_CHA
 [[ "$VERSION_OUTPUT" == *"(hash:${META_HASH})"* ]] || die 'Version metadata hash does not match the binary.'
 info "Verified release binary SHA-256: $ACTUAL_SHA"
 
-# Stop before creating the archive so SQLite state and related files are a
-# consistent snapshot. An initially inactive service remains inactive.
+# Required disk space + the archive file itself (mktemp, 0600)
+# BEFORE stopping the service (round 8): backup of the whole
+# install + staged old/new binaries must fit, or the running
+# service stays up and nothing changes.
+NEED_KB=16384
+for _f in "$INSTALL_DIR" "$DOWNLOAD_DIR/binary"; do
+    _kb="$(du -sk "$_f" 2>/dev/null | awk '{print $1}')"
+    case "$_kb" in ''|*[!0-9]*) _kb=0 ;; esac
+    NEED_KB=$((NEED_KB + _kb))
+done
+# Staged old+new binary copies on the install filesystem.
+NEED_KB=$((NEED_KB + $(du -sk "$INSTALL_DIR/whiteprivatedns" 2>/dev/null | awk '{print $1+0}')))
+FREE_KB="$(df -Pk "$BACKUP_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
+case "$FREE_KB" in
+    ''|*[!0-9]*) : ;;
+    *)
+        if (( FREE_KB < NEED_KB )); then
+            die "Not enough free disk space for the update backup (need about ${NEED_KB} KB, have ${FREE_KB} KB). The service was not stopped and nothing was changed."
+        fi ;;
+esac
+BACKUP_ARCHIVE="$(mktemp "$BACKUP_DIR/whiteprivatedns-update-XXXXXXXX.tar.gz")" \
+    || die 'Could not create the backup archive; the service was not stopped and nothing was changed.'
+chmod 600 "$BACKUP_ARCHIVE"
+# Stop before filling the archive so SQLite state and related
+# files are a consistent snapshot. An initially inactive
+# service remains inactive.
 if (( WAS_ACTIVE )); then
     SERVICE_TOUCHED=1
     systemctl stop "$SERVICE" || die 'Could not stop the service; no files were replaced.'
@@ -188,7 +212,6 @@ if (( WAS_ACTIVE )); then
         die 'Service remained active after stop; no files were replaced.'
     fi
 fi
-BACKUP_ARCHIVE="$(mktemp "$BACKUP_DIR/whiteprivatedns-update-XXXXXXXX.tar.gz")"
 tar -C "$(dirname "$INSTALL_DIR")" -czf "$BACKUP_ARCHIVE" -- "$(basename "$INSTALL_DIR")" || die 'Backup failed; no files were replaced.'
 tar -tzf "$BACKUP_ARCHIVE" >/dev/null || die 'Backup verification failed; no files were replaced.'
 BACKUP_READY=1

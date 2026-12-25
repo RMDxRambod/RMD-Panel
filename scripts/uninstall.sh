@@ -28,7 +28,7 @@ NC='\033[0m'
 INSTALL_DIR="/opt/whiteprivatedns"
 RESOLV_MARKER="${INSTALL_DIR}/.resolv-backup"
 FIREWALL_MARKER="${INSTALL_DIR}/.firewall-backup"
-BACKUP_ARCHIVE="/root/whiteprivatedns-backup-$(date +%Y%m%d_%H%M%S).tar.gz"
+BACKUP_ARCHIVE=""  # created with mktemp (0600) before the service stops
 
 ASSUME_YES=false
 PURGE=false
@@ -84,11 +84,12 @@ echo -e "${RED}${BOLD} WhitePrivateDns Clean & Complete Uninstaller${NC}"
 echo -e "${RED}${BOLD}=========================================================================${NC}"
 echo ""
 echo "This uninstaller will completely remove WhitePrivateDns from this server:"
-echo "  1. Stop and disable the systemd service ('whiteprivatedns')"
-echo "  2. Remove the systemd service unit (/etc/systemd/system/whiteprivatedns.service)"
-echo "  3. Restore the system DNS resolver that was replaced to free port 53"
-echo "  4. Remove only the firewall rules this server's installer opened"
-echo "  5. Archive config.json, data.db, master.key and certs/ to /root"
+echo "  1. Archive config.json, data.db (+WAL/SHM), master.key, version.json,"
+echo "     sidecars and certs/ to a private (0600) archive in /root"
+echo "  2. Stop and disable the systemd service ('whiteprivatedns')"
+echo "  3. Remove the systemd service unit (/etc/systemd/system/whiteprivatedns.service)"
+echo "  4. Restore the system DNS resolver that was replaced to free port 53"
+echo "  5. Remove only the firewall rules this server's installer opened"
 echo "  6. Remove the global 'wpdns' command (/usr/local/bin/wpdns)"
 echo "  7. Remove ${INSTALL_DIR} entirely"
 echo ""
@@ -111,8 +112,8 @@ fi
 if [ "${PURGE}" = true ]; then
     echo -e "${RED}${BOLD}--purge was passed: NO backup will be taken. This is unrecoverable.${NC}"
 else
-    echo -e "${CYAN}A backup archive will be written first:${NC}"
-    echo -e "${CYAN}  ${BACKUP_ARCHIVE}${NC}"
+    echo -e "${CYAN}A private backup archive (mktemp, mode 600) will be written first in /root,${NC}"
+    echo -e "${CYAN}before the service is stopped or anything is removed.${NC}"
 fi
 echo ""
 
@@ -134,26 +135,129 @@ if [ "${ASSUME_YES}" != true ]; then
 fi
 
 echo ""
-echo -e "${CYAN}[1/7] Stopping and disabling the whiteprivatedns service...${NC}"
-systemctl stop whiteprivatedns 2>/dev/null || true
-# Prove it stopped before archiving/deleting: a live daemon would
-# tear the database copy and keep holding port 53 with files gone.
-STOP_ATTEMPT=0
-while systemctl is-active --quiet whiteprivatedns 2>/dev/null; do
-    STOP_ATTEMPT=$((STOP_ATTEMPT + 1))
-    if [ "${STOP_ATTEMPT}" -ge 15 ]; then
+echo ""
+echo -e "${CYAN}[1/7] Archiving configuration, database, and keys...${NC}"
+# Round 8 ordering: the archive file is created with mktemp
+# (0600 from the first byte -- it will hold master.key) and the
+# required disk space is checked BEFORE the service stops and
+# before the unit/resolver/firewall are touched. The old order
+# removed all of those first, then archived, and on archive
+# failure claimed "nothing has been deleted yet" with the
+# service stopped and its unit gone.
+WAS_ACTIVE=0
+systemctl is-active --quiet whiteprivatedns 2>/dev/null && WAS_ACTIVE=1
+stop_service_verified() {
+    systemctl stop whiteprivatedns 2>/dev/null || true
+    # Prove it stopped before archiving/deleting: a live daemon
+    # would tear the database copy and keep holding port 53.
+    STOP_ATTEMPT=0
+    while systemctl is-active --quiet whiteprivatedns 2>/dev/null; do
+        STOP_ATTEMPT=$((STOP_ATTEMPT + 1))
+        if [ "${STOP_ATTEMPT}" -ge 15 ]; then
+            return 1
+        fi
+        sleep 1
+    done
+    return 0
+}
+if [ "${PURGE}" = true ]; then
+    echo -e "  ${RED}Skipped: --purge was passed, so nothing is being kept.${NC}"
+elif [ -d "${INSTALL_DIR}" ]; then
+    ARCHIVE_MEMBERS=""
+    for member in config.json data.db data.db-wal data.db-shm \
+                  master.key version.json admin-path.txt \
+                  .update-state.json default-node.desired \
+                  rmd-panel.prev whiteprivatedns.prev certs; do
+        if [ -L "${INSTALL_DIR}/${member}" ]; then
+            echo -e "  ${RED}✗ ${INSTALL_DIR}/${member} is a symlink; refusing to archive through it. Nothing was changed; replace it with the real file and re-run, or use --purge.${NC}"
+            exit 1
+        fi
+        if [ -e "${INSTALL_DIR}/${member}" ]; then
+            ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
+        fi
+    done
+    if [ -n "${ARCHIVE_MEMBERS}" ]; then
+        # Required space first, while the service still runs:
+        # uncompressed member size + margin must fit in /root.
+        NEED_KB=16384
+        for member in ${ARCHIVE_MEMBERS}; do
+            member_kb="$(du -sk "${INSTALL_DIR}/${member}" 2>/dev/null | awk '{print $1}')"
+            case "${member_kb}" in ''|*[!0-9]*) member_kb=0 ;; esac
+            NEED_KB=$((NEED_KB + member_kb))
+        done
+        FREE_KB="$(df -Pk /root 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${FREE_KB}" in
+            ''|*[!0-9]*)
+                echo -e "  ${YELLOW}! Free space in /root could not be read; continuing.${NC}" ;;
+            *)
+                if [ "${FREE_KB}" -lt "${NEED_KB}" ]; then
+                    echo -e "  ${RED}✗ Not enough free space in /root for the backup (need about ${NEED_KB} KB, have ${FREE_KB} KB). The service was not stopped and nothing was changed.${NC}"
+                    exit 1
+                fi ;;
+        esac
+        BACKUP_ARCHIVE="$(mktemp "/root/whiteprivatedns-backup-$(date +%Y%m%d_%H%M%S)-XXXXXX.tar.gz")" || {
+            echo -e "  ${RED}✗ Backup archive could not be created in /root. The service was not stopped and nothing was changed.${NC}"
+            exit 1
+        }
+        chmod 600 "${BACKUP_ARCHIVE}"
+        echo -e "${CYAN}[2/7] Stopping the whiteprivatedns service for a consistent archive...${NC}"
+        if ! stop_service_verified; then
+            rm -f "${BACKUP_ARCHIVE}"
+            echo -e "${RED}✗ Service did not stop; the empty archive was removed and nothing was deleted. Check: systemctl status whiteprivatedns${NC}"
+            exit 1
+        fi
+        # ARCHIVE_MEMBERS is a deliberate word list of fixed names.
+        # shellcheck disable=SC2086
+        if tar -czf "${BACKUP_ARCHIVE}" -C "${INSTALL_DIR}" ${ARCHIVE_MEMBERS} 2>/dev/null \
+            && [ -s "${BACKUP_ARCHIVE}" ] \
+            && tar -tzf "${BACKUP_ARCHIVE}" >/dev/null 2>&1; then
+            chmod 600 "${BACKUP_ARCHIVE}"
+            ARCHIVE_SIZE=$(du -h "${BACKUP_ARCHIVE}" 2>/dev/null | cut -f1 || echo "?")
+            echo -e "  ${GREEN}✓ Backup written: ${BACKUP_ARCHIVE} (${ARCHIVE_SIZE}, mode 600)${NC}"
+            echo -e "  ${CYAN}  After reinstalling, restore with: bash ${INSTALL_DIR}/scripts/restore.sh '${BACKUP_ARCHIVE}'${NC}"
+        else
+            rm -f "${BACKUP_ARCHIVE}"
+            echo -e "  ${RED}✗ Backup failed; the partial archive was removed. Nothing was deleted and the unit/resolver/firewall were not touched.${NC}"
+            if [ "${WAS_ACTIVE}" -eq 1 ]; then
+                if systemctl start whiteprivatedns 2>/dev/null; then
+                    echo -e "  ${YELLOW}The service was restarted; the install is running again. Free space in /root and re-run, or use --purge.${NC}"
+                else
+                    echo -e "  ${RED}The service could not be restarted; check: systemctl status whiteprivatedns${NC}"
+                fi
+            fi
+            exit 1
+        fi
+    else
+        echo -e "  ${YELLOW}! Nothing to archive (no config.json, data.db, master.key, or certs/).${NC}"
+        echo -e "${CYAN}[2/7] Stopping the whiteprivatedns service...${NC}"
+        stop_service_verified || {
+            echo -e "${RED}✗ Service did not stop; nothing was deleted. Check: systemctl status whiteprivatedns${NC}"
+            exit 1
+        }
+    fi
+else
+    echo -e "  ${YELLOW}! ${INSTALL_DIR} does not exist; nothing to archive.${NC}"
+    echo -e "${CYAN}[2/7] Stopping the whiteprivatedns service...${NC}"
+    stop_service_verified || {
         echo -e "${RED}✗ Service did not stop; nothing was deleted. Check: systemctl status whiteprivatedns${NC}"
         exit 1
-    fi
-    sleep 1
-done
+    }
+fi
+if [ "${PURGE}" = true ]; then
+    echo -e "${CYAN}[2/7] Stopping the whiteprivatedns service...${NC}"
+    stop_service_verified || {
+        echo -e "${RED}✗ Service did not stop; nothing was deleted. Check: systemctl status whiteprivatedns${NC}"
+        exit 1
+    }
+fi
 systemctl disable whiteprivatedns 2>/dev/null || true
 
-echo -e "${CYAN}[2/7] Removing the systemd service unit...${NC}"
+
+echo -e "${CYAN}[3/7] Removing the systemd service unit...${NC}"
 rm -f /etc/systemd/system/whiteprivatedns.service
 systemctl daemon-reload 2>/dev/null || true
 
-echo -e "${CYAN}[3/7] Restoring the system DNS resolver...${NC}"
+echo -e "${CYAN}[4/7] Restoring the system DNS resolver...${NC}"
 rm -f /etc/systemd/resolved.conf.d/whiteprivatedns.conf
 
 # The drop-in is only half of what step [2/6] of the installer changed. It also replaced
@@ -200,7 +304,7 @@ if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
     echo -e "  ${GREEN}✓ systemd-resolved restarted; the port 53 stub listener is back.${NC}"
 fi
 
-echo -e "${CYAN}[4/7] Removing the firewall rules this installer opened...${NC}"
+echo -e "${CYAN}[5/7] Removing the firewall rules this installer opened...${NC}"
 
 # Only the rules recorded at install time, and only the ones that were not already there.
 # An uninstaller that closed every port unconditionally would close 80, 443 or 8080 on a
@@ -255,40 +359,6 @@ else
     echo -e "  ${YELLOW}    ufw status   (or)   firewall-cmd --list-ports${NC}"
 fi
 
-echo -e "${CYAN}[5/7] Archiving configuration, database, and keys...${NC}"
-if [ "${PURGE}" = true ]; then
-    echo -e "  ${RED}Skipped: --purge was passed, so nothing is being kept.${NC}"
-elif [ -d "${INSTALL_DIR}" ]; then
-    # tar is given explicit member names rather than the whole directory, so the archive
-    # carries what cannot be reinstalled and not the 12 MB binary or a backups/ tree that
-    # may already hold several copies of itself.
-    ARCHIVE_MEMBERS=""
-    for member in config.json data.db data.db-wal data.db-shm master.key version.json certs; do
-        if [ -e "${INSTALL_DIR}/${member}" ]; then
-            ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
-        fi
-    done
-    if [ -n "${ARCHIVE_MEMBERS}" ]; then
-        # ARCHIVE_MEMBERS is a deliberate word list of fixed, space-free names.
-        # shellcheck disable=SC2086
-        if tar -czf "${BACKUP_ARCHIVE}" -C "${INSTALL_DIR}" ${ARCHIVE_MEMBERS} 2>/dev/null \
-            && [ -s "${BACKUP_ARCHIVE}" ] && tar -tzf "${BACKUP_ARCHIVE}" >/dev/null 2>&1; then
-            chmod 600 "${BACKUP_ARCHIVE}" 2>/dev/null || true
-            ARCHIVE_SIZE=$(du -h "${BACKUP_ARCHIVE}" 2>/dev/null | cut -f1 || echo "?")
-            echo -e "  ${GREEN}✓ Backup written: ${BACKUP_ARCHIVE} (${ARCHIVE_SIZE}, mode 600)${NC}"
-            echo -e "  ${CYAN}  After reinstalling, restore with: bash ${INSTALL_DIR}/scripts/restore.sh '${BACKUP_ARCHIVE}'${NC}"
-        else
-            echo -e "  ${RED}✗ Backup failed. Nothing has been deleted yet — resolve this first,${NC}"
-            echo -e "  ${RED}  or re-run with --purge if you genuinely do not want the data.${NC}"
-            exit 1
-        fi
-    else
-        echo -e "  ${YELLOW}! Nothing to archive (no config.json, data.db, master.key, or certs/).${NC}"
-    fi
-else
-    echo -e "  ${YELLOW}! ${INSTALL_DIR} does not exist; nothing to archive.${NC}"
-fi
-
 echo -e "${CYAN}[6/7] Removing the global CLI command 'wpdns'...${NC}"
 # Only if it is this installation's symlink. install.sh creates it with `ln -sf`, so a
 # regular file of the same name belongs to something else and is left where it is.
@@ -303,7 +373,7 @@ rm -rf "${INSTALL_DIR}"
 
 echo ""
 echo -e "${GREEN}${BOLD}✓ WhitePrivateDns has been cleanly and completely uninstalled.${NC}"
-if [ "${PURGE}" != true ] && [ -f "${BACKUP_ARCHIVE}" ]; then
+if [ "${PURGE}" != true ] && [ -n "${BACKUP_ARCHIVE}" ] && [ -f "${BACKUP_ARCHIVE}" ]; then
     echo -e "${CYAN}Your data is not gone — it is in ${BACKUP_ARCHIVE}${NC}"
     echo -e "${CYAN}Keep master.key with it: the database inside cannot be decrypted without it.${NC}"
 fi

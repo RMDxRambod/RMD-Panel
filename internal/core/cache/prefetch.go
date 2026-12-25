@@ -46,10 +46,19 @@ const (
 	// again.
 	maxRefreshWorkers = 64
 
+	// maxGlobalRefreshWorkers caps background refreshes across
+	// ALL tenant caches (round 8): the per-cache semaphore alone
+	// multiplied by tenant count.
+	maxGlobalRefreshWorkers = 128
+
 	// prefetchFraction is the share of an entry's lifetime, at the end, during
 	// which a lookup also starts a refresh: the last tenth.
 	prefetchFraction = 10
 )
+
+// globalRefreshSem is the process-wide refresh budget shared by
+// every cache; a refresh needs a per-cache slot AND a global slot.
+var globalRefreshSem = make(chan struct{}, maxGlobalRefreshWorkers)
 
 // RefreshFunc re-resolves one question in one DO/CD variant. The variant is
 // part of the contract, not a detail: refreshing a DO=1 entry with a plain
@@ -261,6 +270,15 @@ func (c *Cache) startRefresh(q dns.Question, v Variant, key string, refresh Refr
 		c.refreshDropped.Add(1)
 		return false
 	}
+	select {
+	case globalRefreshSem <- struct{}{}:
+	default:
+		// Global budget exhausted by other tenants: same skip.
+		<-c.refreshSem
+		c.releaseFlight(key)
+		c.refreshDropped.Add(1)
+		return false
+	}
 
 	c.refreshes.Add(1)
 	go c.runRefresh(q, v, key, refresh)
@@ -271,6 +289,7 @@ func (c *Cache) runRefresh(q dns.Question, v Variant, key string, refresh Refres
 	// The generation this refresh was born into (v2.1.0 B-14 remediation).
 	gen := c.generation.Load()
 	defer func() {
+		<-globalRefreshSem
 		<-c.refreshSem
 		c.releaseFlight(key)
 		// A panic in an upstream exchange would otherwise take the whole resolver

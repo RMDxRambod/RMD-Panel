@@ -1011,9 +1011,11 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 	if req.ExpiresAt != nil {
 		client.ExpiresAt = *req.ExpiresAt
 	}
-	if req.DaysToAdd != nil && *req.DaysToAdd != 0 {
+	// A zero expiry is a lifetime plan: adding days must never
+	// turn it into a dated (expiring) one.
+	if req.DaysToAdd != nil && *req.DaysToAdd != 0 && !client.ExpiresAt.IsZero() {
 		base := client.ExpiresAt
-		if base.IsZero() || time.Now().After(base) {
+		if time.Now().After(base) {
 			base = time.Now()
 		}
 		client.ExpiresAt = base.Add(time.Duration(*req.DaysToAdd) * 24 * time.Hour)
@@ -1137,11 +1139,16 @@ func (s *ClientService) RenewClient(id string, days int) error {
 	if err != nil {
 		return err
 	}
-	base := client.ExpiresAt
-	if base.IsZero() || time.Now().After(base) {
-		base = time.Now()
+	// A zero expiry is a lifetime plan: renewal re-enables it but
+	// must never stamp a finite expiry onto it (a +30d renew used
+	// to silently cap a lifetime subscription at 30 days).
+	if !client.ExpiresAt.IsZero() {
+		base := client.ExpiresAt
+		if time.Now().After(base) {
+			base = time.Now()
+		}
+		client.ExpiresAt = base.Add(time.Duration(days) * 24 * time.Hour)
 	}
-	client.ExpiresAt = base.Add(time.Duration(days) * 24 * time.Hour)
 	client.Enabled = true
 	if err := s.db.SaveClient(*client); err != nil {
 		return err

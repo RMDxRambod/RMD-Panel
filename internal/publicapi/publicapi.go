@@ -95,9 +95,15 @@ func RequiredScope(method, path string) string {
 	if parts := strings.Split(strings.Trim(rest, "/"), "/"); len(parts) > 0 {
 		resource = parts[0]
 	}
-	// Reseller wallet charges are wallet operations, not reseller CRUD.
-	if resource == "resellers" && strings.Contains(rest, "/wallet") && !read {
-		return ScopeWalletWrite
+	// Reseller wallet charges are wallet operations, not reseller
+	// CRUD — but only the exact /resellers/{id}/wallet route. A
+	// substring match let a wallet:write key reach reseller CRUD
+	// through ids/segments merely containing "wallet"
+	// (/resellers/wallet, /resellers/{id}/walletx, .../wallet/extra).
+	if resource == "resellers" && !read {
+		if parts := strings.Split(strings.Trim(rest, "/"), "/"); len(parts) == 3 && parts[2] == "wallet" {
+			return ScopeWalletWrite
+		}
 	}
 	writeScope := map[string]string{
 		"clients":   ScopeClientsWrite,

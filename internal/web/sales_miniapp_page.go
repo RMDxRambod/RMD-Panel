@@ -181,7 +181,7 @@ renewConfirm:"تمدید اشتراک «{name}» انجام شود؟",renewOff:"
 noPlan:"پلنی برای فروش فعال نیست.",days:"روز",lifetime:"مادام‌العمر",gb:"گیگ",unlimited:"نامحدود",
 coupon:"کد تخفیف (اختیاری)",receipt:"رسید پرداخت",panelAmount:"مبلغ شارژ پنل به تومان",topupAmount:"مبلغ شارژ به تومان",
 gift:"کد هدیه",ticketText:"متن تیکت",copyCard:"📋 کپی شماره کارت",cardCopied:"شماره کارت کپی شد.",holder:"به نام: ",
-active:"فعال",inactive:"غیرفعال",expiry:"انقضا: ",used:"مصرف: ",renew:"♻️ تمدید",copyLink:"📋 کپی لینک اشتراک",
+active:"فعال",inactive:"غیرفعال",expired:"منقضی شده",quotaDone:"حجم تمام شده",expiry:"انقضا: ",used:"مصرف: ",renew:"♻️ تمدید",copyLink:"📋 کپی لینک اشتراک",
 linkCopied:"لینک اشتراک کپی شد.",noSubs:"اشتراکی ندارید.",sub:"اشتراک",
 steps:["یک پلن انتخاب کنید.","اگر کد تخفیف دارید وارد و بررسی کنید.","روش پرداخت را انتخاب کنید.","در کارت‌به‌کارت، رسید را بنویسید و ثبت کنید."],
 topupRange:"مبلغ شارژ بین {min} و {max} است.",topupBad:"مبلغ باید بین {min} و {max} باشد.",
@@ -196,7 +196,7 @@ renewConfirm:"Renew subscription “{name}”?",renewOff:"DNS subscription sales
 noPlan:"No plan is available for sale.",days:"days",lifetime:"Lifetime",gb:"GB",unlimited:"Unlimited",
 coupon:"Discount code (optional)",receipt:"Payment receipt",panelAmount:"Panel top-up amount (Toman)",topupAmount:"Top-up amount (Toman)",
 gift:"Gift code",ticketText:"Ticket text",copyCard:"📋 Copy card number",cardCopied:"Card number copied.",holder:"Account holder: ",
-active:"Active",inactive:"Inactive",expiry:"Expires: ",used:"Used: ",renew:"♻️ Renew",copyLink:"📋 Copy subscription link",
+active:"Active",inactive:"Inactive",expired:"Expired",quotaDone:"Quota used up",expiry:"Expires: ",used:"Used: ",renew:"♻️ Renew",copyLink:"📋 Copy subscription link",
 linkCopied:"Subscription link copied.",noSubs:"You have no subscriptions.",sub:"Subscription",
 steps:["Select a plan.","Enter and check a discount code if you have one.","Choose a payment method.","For card-to-card, write the receipt and submit."],
 topupRange:"Top-up amount must be between {min} and {max}.",topupBad:"Amount must be between {min} and {max}.",
@@ -232,12 +232,25 @@ async function copyText(text, okMsg){
     }
     throw new Error("no clipboard");
   } catch(e) {
+    // The fallback textarea steals focus (and any text selection);
+    // removing it used to drop focus to <body>. Restore both.
+    const prev = document.activeElement;
+    let selStart = null, selEnd = null;
+    if (prev && /INPUT|TEXTAREA/.test(prev.tagName)){
+      try { selStart = prev.selectionStart; selEnd = prev.selectionEnd; } catch(e2) {}
+    }
     const ta = document.createElement("textarea");
     ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
     document.body.appendChild(ta); ta.select();
     let done = false;
     try { done = document.execCommand("copy"); } catch(e2) {}
     ta.remove();
+    if (prev && prev !== document.body && document.contains(prev) && prev.focus){
+      prev.focus({preventScroll:true});
+      if (selStart !== null && prev.setSelectionRange){
+        try { prev.setSelectionRange(selStart, selEnd); } catch(e2) {}
+      }
+    }
     if (done) msg(okMsg, true);
     else msg("کپی خودکار ممکن نشد؛ متن را دستی انتخاب و کپی کنید.");
   }
@@ -438,6 +451,10 @@ function render(){
   // DNS sales off: a stale renewal must not ride into the buy tab,
   // where only the panel card would be left to pay by mistake.
   if (dnsOff && renewClient){ renewClient = ""; renewName = ""; }
+  // A lifetime sub must never ride into renewal either.
+  if (renewClient && (S.subs||[]).some(sb=>sb.client_id===renewClient && (sb.lifetime || !sb.expires_at))){
+    renewClient = ""; renewName = "";
+  }
   // Renewal banner stays until cancelled or paid.
   $("renewBanner").classList.toggle("hide", !renewClient);
   if (renewClient) $("renewText").textContent = t("renewing",{name:renewName||t("sub")});
@@ -471,13 +488,21 @@ function render(){
   $("txns").innerHTML = (S.txns||[]).map(tx=>
     "<div>"+esc(tx.label)+": "+(tx.delta>=0?"+":"−")+fmt(Math.abs(tx.delta))+"</div>").join("") || "تراکنشی نیست.";
   $("subs").innerHTML = (S.subs||[]).map(sb=>{
-    const exp = sb.expires_at ? new Date(sb.expires_at*1000).toLocaleDateString(LANG==="en"?"en-US":"fa-IR",{timeZone:"Asia/Tehran"}) : "—";
-    return '<div class="card"><b>'+esc(sb.name||t("sub"))+'</b> <span class="tag '+(sb.enabled?"on":"off")+'">'+
-      esc(sb.enabled?t("active"):t("inactive"))+'</span><div class="muted">'+esc(t("expiry"))+esc(exp)+" · "+esc(t("used"))+
+    const exp = sb.expires_at ? new Date(sb.expires_at*1000).toLocaleDateString(LANG==="en"?"en-US":"fa-IR",{timeZone:"Asia/Tehran"}) : t("lifetime");
+    // Effective status from the backend (active/expired/
+    // quota_exceeded/disabled), never the raw enabled flag alone.
+    const st = sb.status || (sb.enabled ? "active" : "disabled");
+    const stLabel = st==="active" ? t("active") : st==="expired" ? t("expired")
+      : st==="quota_exceeded" ? t("quotaDone") : t("inactive");
+    return '<div class="card"><b>'+esc(sb.name||t("sub"))+'</b> <span class="tag '+(st==="active"?"on":"off")+'">'+
+      esc(stLabel)+'</span><div class="muted">'+esc(t("expiry"))+esc(exp)+" · "+esc(t("used"))+
       sb.used_gb.toFixed(2)+" / "+esc(sb.limit_gb||"∞")+" "+t("gb")+"</div>"+
       (sb.link? "<code>"+esc(sb.link)+"</code>"+
         '<button class="ghost" data-copy-link="'+esc(sb.link)+'">'+esc(t("copyLink"))+'</button>':"")+
-      (dnsOff
+      // Lifetime: renewal would cap it — disabled, labelled lifetime.
+      ((sb.lifetime || !sb.expires_at)
+        ? '<button class="ghost" disabled aria-disabled="true">'+esc(t("lifetime"))+'</button>'
+        : dnsOff
         ? '<button class="ghost" disabled aria-disabled="true" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>'+
           '<div class="muted" role="note">'+esc(t("renewOff"))+'</div>'
         : '<button class="ghost" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>')+'</div>';

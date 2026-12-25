@@ -2259,8 +2259,20 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         if [ "${#_bin_want}" -eq 64 ] && [ "${_bin_got}" != "${_bin_want}" ]; then
             warn "باینری rollback با checksum زمان بکاپ نمی‌خواند و برگردانده نشد؛ باینری فعلی ماند."
         else
-            mv -f "${INST_DIR}/bin/rmd-node.prev" "${INST_DIR}/bin/rmd-node"
-            chmod 0755 "${INST_DIR}/bin/rmd-node"
+            # Validated COPY (round 8): mv consumed .prev, so a
+            # second rollback had no binary left. backup_copy_
+            # validated byte-compares and renames atomically;
+            # .prev itself stays for the next rollback.
+            if backup_copy_validated "${INST_DIR}/bin/rmd-node.prev" \
+                "${INST_DIR}/bin/rmd-node" 0755; then
+                _bin_got="$(sha256sum "${INST_DIR}/bin/rmd-node" \
+                    2>/dev/null | awk '{print $1}')"
+                if [ "${#_bin_want}" -eq 64 ] && [ "${_bin_got}" != "${_bin_want}" ]; then
+                    warn "باینری برگشته با checksum زمان بکاپ نمی‌خواند؛ وضعیت نود را بررسی کنید."
+                fi
+            else
+                warn "کپی باینری rollback کامل نشد؛ باینری فعلی ماند و .prev حفظ شد."
+            fi
         fi
     elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/bin.absent" ]; then
         rm -f "${INST_DIR}/bin/rmd-node" "${INST_DIR}/bin/rmd-node.new"
@@ -2866,6 +2878,31 @@ cmd_install() {
     # نمی‌شود و در rollback هم دست نمی‌خورد.
     local backup_dir=""
     if [ "${EXISTING}" = "1" ]; then
+        # Required disk space BEFORE the snapshot and any stop
+        # (round 8): snapshot files + .prev copy + new binary +
+        # margin must fit, or nothing changes and the running
+        # instance stays up.
+        local _need_kb=65536 _f _kb _free_kb
+        for _f in "${INST_DIR}/node.json" "${INST_DIR}/config.json" \
+                  "${INST_DIR}/bin/rmd-node" "${INST_UNIT_FILE}" \
+                  "${INST_UPDATE_UNIT_FILE}" "${INST_UPDATE_PATH_FILE}" \
+                  "${INST_UPDATE_HELPER}" "${INST_CERT_FILE}" \
+                  "${INST_KEY_FILE}" "${INST_MANIFEST}" \
+                  "${INST_ENV_FILE}" "${TMP_BIN}"; do
+            if [ -f "${_f}" ] && [ ! -L "${_f}" ]; then
+                _kb="$(du -sk "${_f}" 2>/dev/null | awk '{print $1}')"
+                case "${_kb}" in ''|*[!0-9]*) _kb=0 ;; esac
+                _need_kb=$((_need_kb + _kb))
+            fi
+        done
+        _free_kb="$(df -Pk "${INST_DIR}" 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${_free_kb}" in
+            ''|*[!0-9]*) warn "فضای آزاد دیسک خوانده نشد؛ ادامه با احتیاط." ;;
+            *)
+                if [ "${_free_kb}" -lt "${_need_kb}" ]; then
+                    die "فضای آزاد دیسک برای بکاپ و آپدیت نمونه کافی نیست (حدود ${_need_kb}KB لازم، ${_free_kb}KB آزاد). چیزی تغییر نکرد و نمونهٔ در حال اجرا متوقف نشد؛ فضا آزاد کنید و دوباره اجرا کنید."
+                fi ;;
+        esac
         backup_dir="${INST_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)-$$"
         # Build the snapshot in a temp sibling and only arm the
         # transaction with it after backup_finish (COMPLETE
@@ -4144,12 +4181,35 @@ main "$@"
 # rename؛ دانلود ناقص دستور فعلی را خراب نمی‌کند و دستورهای فقط‌خواندنی
 # (status/list/usage/logs/preflight/dry-run) هیچ چیزی را عوض نمی‌کنند.
 install_rmd_cli() {
-    local dest_dir="${ROOT}/usr/local/bin" tmp=""
+    # Pin the CLI to the release of the binary this operation
+    # installed (round 8), verified against that release's
+    # SHA256SUMS.txt fetched once. The old shape fetched
+    # rmd.sh from "latest" with no checksum at all, pairing an
+    # arbitrary newer CLI with this node binary.
+    local dest_dir="${ROOT}/usr/local/bin" tmp="" sums="" want="" got="" tag=""
+    if [ -n "${INST_DIR:-}" ] && [ -f "${INST_DIR}/bin/rmd-node" ]; then
+        tag="$(timeout 5 "${INST_DIR}/bin/rmd-node" -version 2>/dev/null \
+            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    fi
+    case "${tag}" in
+        v[0-9]*.[0-9]*.[0-9]*) : ;;
+        *) return 1 ;;
+    esac
+    local base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
     mkdir -p "${dest_dir}" 2>/dev/null || return 1
     tmp="$(mktemp "${dest_dir}/.rmd.XXXXXX" 2>/dev/null || true)"
     [ -n "${tmp}" ] || return 1
-    if curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
-        && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null; then
+    sums="$(mktemp "${dest_dir}/.rmd-sums.XXXXXX" 2>/dev/null || true)"
+    if [ -n "${sums}" ] \
+        && curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
+        want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "rmd.sh") print $1 }' "${sums}")"
+    fi
+    [ -n "${sums}" ] && rm -f "${sums}"
+    if curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
+        && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null \
+        && [ "${#want}" -eq 64 ] \
+        && got="$(sha256sum "${tmp}" | awk '{print $1}')" \
+        && [ "${got}" = "${want}" ]; then
         chmod 0755 "${tmp}"
         if mv -f "${tmp}" "${dest_dir}/rmd"; then
             echo 'دستور مدیریت: rmd'

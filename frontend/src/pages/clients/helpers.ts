@@ -54,7 +54,14 @@ export async function copyText(text: string): Promise<boolean> {
     await navigator.clipboard.writeText(text)
     return true
   } catch {
-    // clipboard API needs a secure context; plain-HTTP panels fall back to execCommand
+    // clipboard API needs a secure context; plain-HTTP panels fall back to execCommand.
+    // The fallback textarea steals focus (and any text selection);
+    // removing it used to drop focus to <body>. Restore both.
+    const prev = document.activeElement as HTMLElement | null
+    const sel =
+      prev instanceof HTMLInputElement || prev instanceof HTMLTextAreaElement
+        ? { start: prev.selectionStart, end: prev.selectionEnd }
+        : null
     const ta = document.createElement('textarea')
     ta.value = text
     ta.style.position = 'fixed'
@@ -65,6 +72,16 @@ export async function copyText(text: string): Promise<boolean> {
       return document.execCommand('copy')
     } finally {
       ta.remove()
+      if (prev && prev !== document.body && document.contains(prev)) {
+        prev.focus({ preventScroll: true })
+        if (sel && sel.start !== null && (prev instanceof HTMLInputElement || prev instanceof HTMLTextAreaElement)) {
+          try {
+            prev.setSelectionRange(sel.start, sel.end)
+          } catch {
+            /* some input types have no selection */
+          }
+        }
+      }
     }
   }
 }
@@ -118,18 +135,36 @@ export interface Links {
   card: (c: ClientRow, lifetime: string) => string
 }
 
+export interface BackendLinks {
+  portal?: string
+  reg?: string
+  doh?: string
+}
+
 // origin = subscription_origin from /api/config (falls back to where the panel is open);
 // dohUrl = doh_url from /api/config; publicIp = public_ip from /api/clients.
-export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp: string): Links {
+// backend = per-client links from /api/sub/<token> on the OWNER's domain:
+// for a reseller-owned client they must win over the master origin/doh
+// above, or the copied delivery card leaks the master domain.
+export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp: string, backend?: BackendLinks): Links {
   const base = origin || window.location.origin
-  const portal = `${base}/sub/${c.token}`
-  const reg = `${base}/ip/${c.token}`
+  const portal = backend?.portal || `${base}/sub/${c.token}`
+  const reg = backend?.reg || `${base}/ip/${c.token}`
   let dns = publicIp
   if (!dns || ['127.0.0.1', '0.0.0.0', 'localhost'].includes(dns)) {
-    const h = window.location.hostname
+    // Owner-domain link first: the panel hostname is the master's.
+    let h = ''
+    try {
+      h = backend?.portal ? new URL(backend.portal).hostname : ''
+    } catch {
+      h = ''
+    }
+    if (!h && !c.owner_reseller_id) h = window.location.hostname
     dns = h && h !== '127.0.0.1' && h !== 'localhost' ? h : publicIp || '127.0.0.1'
   }
-  const dohBase = dohUrl.replace(/\/+$/, '')
+  // Backend links present: an empty DoH means none for this owner —
+  // never fall back to the master doh_url.
+  const dohBase = (backend ? backend.doh ?? '' : dohUrl).replace(/\/+$/, '')
   const doh = dohBase && c.token && c.register_secret ? `${dohBase}/${c.token}/${c.register_secret}` : ''
   return { portal, reg, card: (cl, lifetime) => telegramMessage(cl.id, 'گیمینگ', expiryText(cl, lifetime), portal, reg, cl.register_secret, dns, doh) }
 }

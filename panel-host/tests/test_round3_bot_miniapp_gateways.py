@@ -199,12 +199,15 @@ class Round3Test(unittest.TestCase):
             cookies = {}
             headers = {}
 
+        # Round 8: credentials missing after order creation --
+        # the payment is recorded for manual settlement instead
+        # of being silently lost with a 400.
         resp = dns_sales.handle_gateway_callback(
             self.panel_app, Req(), conn, "zarinpal", order["id"])
-        self.assertTrue(str(resp[0]).startswith("400"))
-        self.assertEqual(
-            self.db("SELECT status FROM sales_orders")[0]["status"],
-            "pending")
+        self.assertTrue(str(resp[0]).startswith("200"))
+        row = self.db("SELECT * FROM sales_orders")[0]
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["gateway_txn"], "A1")
         conn.execute(
             "UPDATE sales_orders SET status='approved' WHERE id=?",
             (order["id"],))

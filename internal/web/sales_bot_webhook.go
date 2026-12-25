@@ -225,16 +225,32 @@ const (
 	reconcileOnSchedule
 )
 
-// reconcileSalesBotLocked brings Telegram in line with the saved settings
+// reconcileSalesBot brings Telegram in line with the saved settings
 // and records username/id/status/last_error/webhook_connected on bot,
-// persisting it. The caller holds salesBotMu and has already saved bot, so
-// the webhook handler can authenticate updates the moment setWebhook lands.
+// persisting it. The caller has already saved bot, so the webhook
+// handler can authenticate updates the moment setWebhook lands.
 // A Telegram failure never undoes the settings save: it is reported through
 // bot.LastError (and the returned friendly string) instead.
 //
 // oldToken is the token stored before this save ("" when unchanged is not
 // distinguishable, so callers pass the previous value verbatim).
+func (ws *WebServer) reconcileSalesBot(ctx context.Context, oldToken string, bot *salesBotSettings, mode salesBotReconcileMode) string {
+	ws.salesReconcileMu.Lock()
+	defer ws.salesReconcileMu.Unlock()
+	return ws.reconcileSalesBotLocked(ctx, oldToken, bot, mode)
+}
+
+// reconcileSalesBotLocked does the Telegram network work WITHOUT
+// salesBotMu (round 9); each save takes it briefly (scope-safe:
+// master bot only). Callers must not hold salesBotMu.
 func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken string, bot *salesBotSettings, mode salesBotReconcileMode) string {
+	saveBot := func() {
+		ws.salesBotMu.Lock()
+		if ws.salesScope == "" {
+			ws.saveSalesBot(*bot)
+		}
+		ws.salesBotMu.Unlock()
+	}
 	// A replaced or cleared token must not keep receiving updates.
 	if oldToken != "" && oldToken != bot.Token {
 		_ = ws.telegramCall(ctx, oldToken, "deleteWebhook", map[string]any{"drop_pending_updates": false}, nil)
@@ -244,7 +260,7 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 		bot.WebhookConnected = false
 		bot.WebhookURL = ""
 		bot.LastTestOK = false
-		ws.saveSalesBot(*bot)
+		saveBot()
 		return ""
 	}
 	if !bot.Enabled {
@@ -257,19 +273,19 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 			if err := ws.telegramCall(ctx, bot.Token, "deleteWebhook", map[string]any{"drop_pending_updates": false}, nil); err != nil {
 				bot.LastError = friendlyTelegramError(err, "delete")
 				bot.LastTestOK = false
-				ws.saveSalesBot(*bot)
+				saveBot()
 				return bot.LastError
 			}
 			bot.WebhookURL = ""
 			bot.LastError = ""
 			bot.LastTestOK = false
-			ws.saveSalesBot(*bot)
+			saveBot()
 			return ""
 		}
 		// Test/scheduler while disabled: verify the token only; never
 		// resurrect a webhook the operator switched off.
 		if mode == reconcileOnSchedule {
-			ws.saveSalesBot(*bot)
+			saveBot()
 			return ""
 		}
 	}
@@ -286,7 +302,7 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 		bot.WebhookConnected = false
 		bot.BotStatus = salesBotStatusError
 		bot.LastError = friendlyTelegramError(err, "getme")
-		ws.saveSalesBot(*bot)
+		saveBot()
 		return bot.LastError
 	}
 	bot.BotID = me.ID
@@ -294,7 +310,7 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 	if !bot.Enabled { // connection test of a disabled bot
 		bot.LastTestOK = true
 		bot.LastError = ""
-		ws.saveSalesBot(*bot)
+		saveBot()
 		return ""
 	}
 
@@ -304,14 +320,14 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 		bot.WebhookConnected = false
 		bot.BotStatus = salesBotStatusError
 		bot.LastError = salesBotNoDomainError
-		ws.saveSalesBot(*bot)
+		saveBot()
 		return bot.LastError
 	}
 	if bot.WebhookSecret == "" {
 		bot.WebhookSecret = newSalesBotWebhookSecret()
 	}
 	// Persist the secret before Telegram can call back with it.
-	ws.saveSalesBot(*bot)
+	saveBot()
 	err = ws.telegramCall(ctx, bot.Token, "setWebhook", map[string]any{
 		"url":             webhookURL,
 		"secret_token":    bot.WebhookSecret,
@@ -322,7 +338,7 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 		bot.WebhookConnected = false
 		bot.BotStatus = salesBotStatusError
 		bot.LastError = friendlyTelegramError(err, "webhook")
-		ws.saveSalesBot(*bot)
+		saveBot()
 		return bot.LastError
 	}
 	// Modern command menu (best effort; never blocks the connection).
@@ -371,7 +387,7 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 	bot.BotStatus = salesBotStatusConnected
 	bot.LastTestOK = true
 	bot.LastError = ""
-	ws.saveSalesBot(*bot)
+	saveBot()
 	return ""
 }
 
@@ -392,6 +408,30 @@ func (ws *WebServer) saveSalesBot(bot salesBotSettings) error {
 
 // --- webhook endpoint ----------------------------------------------------------
 
+// runSalesPass runs one bot pass under salesBotMu with Telegram
+// sends deferred, then flushes them AFTER unlocking (round 9).
+// State mutation stays serialised; network latency does not.
+func (ws *WebServer) runSalesPass(ctx context.Context, fn func()) {
+	queue := &[]telegramSendJob{}
+	ws.salesBotMu.Lock()
+	ws.salesSendQueue = queue
+	fn()
+	ws.salesSendQueue = nil
+	ws.salesBotMu.Unlock()
+	ws.flushTelegramSends(ctx, queue)
+}
+
+func (ws *WebServer) flushTelegramSends(ctx context.Context, queue *[]telegramSendJob) {
+	if queue == nil {
+		return
+	}
+	for _, job := range *queue {
+		if err := ws.telegramCall(ctx, job.token, job.method, job.payload, nil); err != nil {
+			log.Printf("[SalesBot] deferred %s failed: %v", job.method, err)
+		}
+	}
+}
+
 // handleSalesBotWebhook is the public Telegram entry point. It is mounted
 // in BuildHandler (panel listener) and on the subscriber surface (a
 // customer subscription domain on its own port), always behind the domain
@@ -405,12 +445,11 @@ func (ws *WebServer) handleSalesBotWebhook(w http.ResponseWriter, r *http.Reques
 		httpx.WriteMethodNotAllowed(w, "GET, POST")
 		return
 	}
-	ws.salesBotMu.Lock()
-	defer ws.salesBotMu.Unlock()
-	// The shop layer rides this same public path (it is the only
-	// public route the panel exposes): the Telegram mini app page
-	// and its initData API, and the online-payment callback. The
-	// Telegram update flow below keeps its secret gate untouched.
+	// Round 9 lock split: the mini-app page needs no lock, the
+	// mini-app API and bot updates run as deferred-send passes
+	// (state serialised, Telegram sends flushed after unlock),
+	// and the payment callback verifies with the gateway outside
+	// the lock entirely (sales_gateway.go).
 	switch r.URL.Query().Get("app") {
 	case "miniapp":
 		if r.Method != http.MethodGet {
@@ -424,37 +463,48 @@ func (ws *WebServer) handleSalesBotWebhook(w http.ResponseWriter, r *http.Reques
 			httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		ws.handleMiniAppAPI(w, r)
+		ws.runSalesPass(r.Context(), func() { ws.handleMiniAppAPI(w, r) })
 		return
 	}
 	if r.URL.Query().Get("pay") == "callback" {
-		ws.handleGatewayCallback(w, r)
+		ws.handleGatewayCallbackScoped(w, r, nil)
 		return
 	}
 	if r.Method != http.MethodPost {
 		httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
-	bot := ws.loadSalesBot()
-	secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
-	if bot.WebhookSecret == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(bot.WebhookSecret)) != 1 {
-		httpx.WriteJSONError(w, http.StatusForbidden, "forbidden")
-		return
-	}
+	// Parse before the lock; secret check + inbox dedupe under a
+	// short lock (loadSalesBot is scope-sensitive).
 	var update salesBotUpdate
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&update); err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "invalid update")
 		return
 	}
+	ws.salesBotMu.Lock()
+	bot := ws.loadSalesBot()
+	secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
+	if bot.WebhookSecret == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(bot.WebhookSecret)) != 1 {
+		ws.salesBotMu.Unlock()
+		httpx.WriteJSONError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	var inboxID string
+	var inboxErr error
 	if bot.Enabled && bot.Token != "" {
 		// Durable inbox first: a crash during processing replays
 		// from the inbox instead of losing the update.
-		inboxID, err := ws.appendSalesInbox("", update)
-		if err != nil {
-			httpx.WriteJSONError(w, http.StatusInternalServerError, "inbox unavailable")
-			return
-		}
-		ws.processSalesBotUpdate(r.Context(), bot, update)
+		inboxID, inboxErr = ws.appendSalesInbox("", update)
+	}
+	ws.salesBotMu.Unlock()
+	if inboxErr != nil {
+		httpx.WriteJSONError(w, http.StatusInternalServerError, "inbox unavailable")
+		return
+	}
+	if bot.Enabled && bot.Token != "" {
+		ws.runSalesPass(r.Context(), func() {
+			ws.processSalesBotUpdate(r.Context(), bot, update)
+		})
 		ws.removeSalesInbox(inboxID)
 	}
 	// Disabled bot: acknowledge and drop, so a webhook Telegram could not
@@ -477,20 +527,22 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 				log.Printf("[SalesBot] scheduler panic recovered: %v", rec)
 			}
 		}()
-		ws.salesBotMu.Lock()
-		ws.replaySalesInbox(ctx)
-		bot := ws.loadSalesBot()
+		var bot salesBotSettings
+		ws.runSalesPass(ctx, func() {
+			ws.replaySalesInbox(ctx)
+			bot = ws.loadSalesBot()
+		})
 		if !bot.Enabled || bot.Token == "" {
-			ws.salesBotMu.Unlock()
 			return
 		}
 		if !bot.WebhookConnected || bot.WebhookURL != mustSalesBotWebhookURL(ws) {
 			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			ws.reconcileSalesBotLocked(cctx, bot.Token, &bot, reconcileOnSchedule)
+			ws.reconcileSalesBot(cctx, bot.Token, &bot, reconcileOnSchedule)
 			cancel()
+			ws.salesBotMu.Lock()
 			bot = ws.loadSalesBot()
+			ws.salesBotMu.Unlock()
 		}
-		ws.salesBotMu.Unlock()
 		// Reminders deliver outside the lock (collect/mark inside).
 		cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		ws.sendSalesBotReminders(cctx, bot)

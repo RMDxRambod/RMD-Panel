@@ -140,21 +140,6 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	if meta.StagedAt > a.now().Unix()+3600 {
 		return fmt.Errorf("staged update metadata has a future staged_at; nothing changed")
 	}
-	// Stale staged update (e.g. keep-data reinstall months later)
-	// must not apply: it may predate security fixes in the binary
-	// installed since. 7-day window from staging.
-	if meta.StagedAt > 0 && a.now().Unix()-meta.StagedAt > 7*24*3600 {
-		_ = os.Rename(a.cfg.stagedUpdateMeta(), a.cfg.stagedUpdateMeta()+".expired")
-		return fmt.Errorf("staged update %s expired (staged %d); refusing to apply", meta.Version, meta.StagedAt)
-	}
-	if rv := runningVersion(); rv != "" {
-		if _, ok := parseUpdateVersion(rv); ok && !updateVersionNewer(meta.Version, rv) {
-			// Already running it (or newer): if binary matches, record; else refuse downgrade.
-			if sum, err := fileSHA256(a.cfg.stagedUpdateBinary()); err != nil || sum != want {
-				return fmt.Errorf("staged update %s is not newer than running %s; downgrade refused", meta.Version, rv)
-			}
-		}
-	}
 	staged := a.cfg.stagedUpdateBinary()
 	got, err := fileSHA256(staged)
 	if err != nil {
@@ -169,6 +154,58 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	current, err := fileSHA256(a.binaryPath)
 	if err != nil {
 		return fmt.Errorf("read current binary: %w", err)
+	}
+	// expireStaged parks the metadata so the .path unit cannot
+	// retry it, drops the staged binary, and records the
+	// CURRENT binary as applied: a later directive for the same
+	// old release then hits the anti-downgrade gate at staging
+	// time instead of being staged and refused forever.
+	expireStaged := func() {
+		_ = os.Rename(a.cfg.stagedUpdateMeta(),
+			a.cfg.stagedUpdateMeta()+".expired")
+		_ = os.Remove(staged)
+		if rv := runningVersion(); rv != "" {
+			if _, ok := parseUpdateVersion(rv); ok {
+				_ = a.recordApplied(stagedUpdate{
+					Version: rv, SHA256: current,
+					IssuedAt: meta.IssuedAt})
+			}
+		}
+	}
+	// Stale staged update (e.g. keep-data reinstall months later)
+	// must not apply: it may predate security fixes in the binary
+	// installed since. 7-day window from staging; a missing
+	// staged_at (0) is not a fresh staging either.
+	if meta.StagedAt == 0 || a.now().Unix()-meta.StagedAt > 7*24*3600 {
+		expireStaged()
+		return fmt.Errorf("staged update %s expired (staged %d); refusing to apply", meta.Version, meta.StagedAt)
+	}
+	// Anti-downgrade at apply time (round 8): the old shape only
+	// refused when the staged checksum ALSO mismatched, so a
+	// correctly-checksummed OLDER binary sailed through and was
+	// installed over the newer running one. Strictly older than
+	// running is refused and expired; same version (identical
+	// bytes = already applied below, different bytes = a repair
+	// re-issue of the same release) still applies.
+	if rv := runningVersion(); rv != "" {
+		if _, ok := parseUpdateVersion(rv); ok &&
+			updateVersionNewer(rv, meta.Version) {
+			expireStaged()
+			return fmt.Errorf("staged update %s is not newer than running %s; downgrade refused and staged update expired", meta.Version, rv)
+		}
+	}
+	// The applied record is a second floor: a manual installer
+	// update may have moved the binary past a staged directive
+	// whose version still looks newer than a stale running
+	// version string.
+	if raw, err := os.ReadFile(a.cfg.appliedUpdateMeta()); err == nil {
+		var applied stagedUpdate
+		if err := json.Unmarshal(raw, &applied); err == nil &&
+			applied.Version != "" &&
+			updateVersionNewer(applied.Version, meta.Version) {
+			expireStaged()
+			return fmt.Errorf("staged update %s is not newer than applied %s; downgrade refused and staged update expired", meta.Version, applied.Version)
+		}
 	}
 	if current == want {
 		if err := a.recordBinarySHA(want); err != nil {

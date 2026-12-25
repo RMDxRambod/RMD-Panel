@@ -95,6 +95,24 @@ type Status struct {
 	// Like the rest of the status file it carries no credential and
 	// no subscriber data.
 	Panels []PanelStatus `json:"panels,omitempty"`
+	// TenantGC reports deleted-tenant directory garbage
+	// collection (round 8): orphaned dirs kept for the grace
+	// window, their size against the cap, and what the last
+	// sweep deleted. No tenant ids or subscriber data.
+	TenantGC *TenantGCStatus `json:"tenant_gc,omitempty"`
+}
+
+// TenantGCStatus is the operator-visible deleted-tenant GC
+// report in status.json.
+type TenantGCStatus struct {
+	OrphanedDirs  int    `json:"orphaned_dirs"`
+	OrphanedBytes int64  `json:"orphaned_bytes"`
+	DeletedDirs   int    `json:"deleted_dirs"`
+	DeletedBytes  int64  `json:"deleted_bytes"`
+	CapBytes      int64  `json:"cap_bytes"`
+	GraceDays     int    `json:"grace_days"`
+	LastRunAt     int64  `json:"last_run_at"`
+	LastError     string `json:"last_error,omitempty"`
 }
 
 // PanelStatus is one panel connection's operator-visible state.

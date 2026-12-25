@@ -223,7 +223,7 @@ func (ws *WebServer) walletTxSeen(resellerID, orderID, kind string) (bool, error
 	} else if !errors.Is(err, database.ErrWalletNotFound) {
 		return false, err
 	}
-	_, seen, err := ws.db.WalletTxByOrder(orderID, kind)
+	_, seen, err := ws.db.WalletTxByOrder(resellerID, orderID, kind)
 	return seen, err
 }
 

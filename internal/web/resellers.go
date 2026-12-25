@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -30,6 +31,39 @@ import (
 // OwnerResellerID.
 
 const roleReseller = "reseller"
+
+// maxTrafficGB caps any float64 GB figure (reseller cap, per-user
+// limit) far below the int64 byte overflow point: 2^33 GB is 8 EiB,
+// and float64(gb)*2^30 converted to int64 past ~8.6e9 GB wrapped
+// negative, turning a huge cap into no cap / a bypassed check.
+const maxTrafficGB = 1 << 33
+
+// trafficGBToBytes converts GB to bytes overflow-safely: NaN/Inf/
+// negative become 0, anything past the cap saturates at MaxInt64.
+func trafficGBToBytes(gb float64) int64 {
+	if math.IsNaN(gb) || gb <= 0 {
+		return 0
+	}
+	if gb >= maxTrafficGB {
+		return math.MaxInt64
+	}
+	return int64(gb * 1024 * 1024 * 1024)
+}
+
+func validTrafficGB(gb float64) bool {
+	return !math.IsNaN(gb) && !math.IsInf(gb, 0) && gb >= 0 && gb <= maxTrafficGB
+}
+
+// saturatingAddInt64 adds without wrapping (allocated-traffic sums).
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
 
 var resellerUsernameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$`)
 
@@ -280,7 +314,7 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 			return nil, fmt.Errorf("تم پیدا نشد")
 		}
 	}
-	if in.MaxUsers < 0 || in.ExpiresAt < 0 || in.TrafficCapGB < 0 {
+	if in.MaxUsers < 0 || in.ExpiresAt < 0 || !validTrafficGB(in.TrafficCapGB) {
 		return nil, fmt.Errorf("سقف نماینده نامعتبر است")
 	}
 	enabled := true
@@ -322,7 +356,7 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 		SubLocked:  in.SubLocked != nil && *in.SubLocked,
 	}
 	if in.TrafficCapGB > 0 {
-		reseller.TrafficCapBytes = int64(in.TrafficCapGB * 1024 * 1024 * 1024)
+		reseller.TrafficCapBytes = trafficGBToBytes(in.TrafficCapGB)
 	}
 	if err := ws.db.SaveReseller(*reseller); err != nil {
 		return nil, internalOpErr(err)
@@ -538,7 +572,7 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		}
 	}
 	if (has("max_users") && in.MaxUsers < 0) || (has("expires_at") && in.ExpiresAt < 0) ||
-		(has("traffic_cap_gb") && in.TrafficCapGB < 0) {
+		(has("traffic_cap_gb") && !validTrafficGB(in.TrafficCapGB)) {
 		return fmt.Errorf("سقف نماینده نامعتبر است")
 	}
 	ws.settleResellerBilling(reseller.ID, now)
@@ -584,7 +618,7 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	}
 	if has("traffic_cap_gb") {
 		if in.TrafficCapGB > 0 {
-			reseller.TrafficCapBytes = int64(in.TrafficCapGB * 1024 * 1024 * 1024)
+			reseller.TrafficCapBytes = trafficGBToBytes(in.TrafficCapGB)
 		} else {
 			reseller.TrafficCapBytes = 0
 		}
@@ -785,7 +819,7 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 	if in.MaxClients < 0 || in.MaxClients > 5 {
 		return fmt.Errorf("تعداد دستگاه هر کاربر باید بین ۱ تا ۵ باشد")
 	}
-	if in.TrafficLimitGB < 0 || in.Days < 0 {
+	if !validTrafficGB(in.TrafficLimitGB) || in.Days < 0 {
 		return fmt.Errorf("حجم یا مدت کاربر نامعتبر است")
 	}
 	wallet, active := ws.resellerWalletState(reseller, now, true)
@@ -805,7 +839,7 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 		}
 		users++
 		if existing == nil || c.ID != existing.ID {
-			allocated += int64(c.TrafficLimitGB * 1024 * 1024 * 1024)
+			allocated = saturatingAddInt64(allocated, trafficGBToBytes(c.TrafficLimitGB))
 		}
 	}
 	if mode != database.BillingPayg && existing == nil && reseller.MaxUsers > 0 && users >= reseller.MaxUsers {
@@ -815,7 +849,7 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 		if in.TrafficLimitGB <= 0 {
 			return fmt.Errorf("برای کاربر سقف حجم تعیین کنید؛ سقف نماینده محدود است")
 		}
-		if allocated+int64(in.TrafficLimitGB*1024*1024*1024) > reseller.TrafficCapBytes {
+		if trafficGBToBytes(in.TrafficLimitGB) > reseller.TrafficCapBytes-allocated || allocated > reseller.TrafficCapBytes {
 			return fmt.Errorf("سقف حجم نماینده رد می‌شود")
 		}
 	}
