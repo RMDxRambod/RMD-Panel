@@ -15,6 +15,7 @@ host, no network is reached, no daemon is started.
 import argparse
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -25,7 +26,24 @@ import tempfile
 import uuid
 
 FIXTURE = Path('/umask')
-REF = 'v2.2.0-beta.4-umask-pinned'
+
+
+def _ref():
+    # The installer refuses a version.json whose ref differs from
+    # WHITEPRIVATEDNS_REF, so pin the repo's real version (host:
+    # repo/version.json; container: staged offline-bundle/version.json).
+    for candidate in (Path(__file__).resolve().parents[2] / 'version.json',
+                      FIXTURE / 'offline-bundle' / 'version.json'):
+        if candidate.exists():
+            meta = json.loads(candidate.read_text())
+            ref = 'v' + meta['version']
+            if meta.get('channel'):
+                ref += '-' + meta['channel']
+            return ref
+    raise RuntimeError('version.json not found for umask fixture')
+
+
+REF = _ref()
 DOMAIN = 'installer-umask.invalid'
 ADMIN_PATH = '0123456789abcdef'
 
@@ -67,12 +85,12 @@ def stub(command, args):
         if len(urls) == 1 and '-o' in args:
             url = urls[0]
             out = args[args.index('-o') + 1]
-            if '/whiteprivatedns-linux-amd64' in url:
+            if '/rmd-panel-linux-amd64' in url:
                 shutil.copyfile(FIXTURE / 'whiteprivatedns', out)
                 return 0
-            if url.endswith('/checksums.txt'):
+            if url.endswith('/SHA256SUMS.txt'):
                 digest = hashlib.sha256((FIXTURE / 'whiteprivatedns').read_bytes()).hexdigest()
-                Path(out).write_text(f'{digest}  whiteprivatedns-linux-amd64\n')
+                Path(out).write_text(f'{digest}  rmd-panel-linux-amd64\n')
                 return 0
             if url.endswith('/config.example.json'):
                 shutil.copyfile(FIXTURE / 'config.example.json', out)

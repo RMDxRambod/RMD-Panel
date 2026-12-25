@@ -24,7 +24,24 @@ import uuid
 
 
 FIXTURE = Path('/smoke')
-REF = 'v2.2.0-beta.4-smoke-pinned'
+
+
+def _ref():
+    # The installer now refuses a version.json whose ref differs from
+    # WHITEPRIVATEDNS_REF, so the fixture pins the repo's real version
+    # (host: repo/version.json; container: the staged /smoke/version.json).
+    for candidate in (Path(__file__).resolve().parents[2] / 'version.json',
+                      FIXTURE / 'version.json'):
+        if candidate.exists():
+            meta = json.loads(candidate.read_text())
+            ref = 'v' + meta['version']
+            if meta.get('channel'):
+                ref += '-' + meta['channel']
+            return ref
+    raise RuntimeError('version.json not found for smoke fixture')
+
+
+REF = _ref()
 DOMAIN = 'installer-smoke.invalid'
 ADMIN_PATH = '0123456789abcdef'
 
