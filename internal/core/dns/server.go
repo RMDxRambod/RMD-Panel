@@ -80,6 +80,13 @@ type Server struct {
 	webMux    http.Handler
 	udpServer *dns.Server
 	tcpServer *dns.Server
+	// udpConn/tcpLn are the raw sockets behind udpServer/tcpServer.
+	// miekg's ShutdownContext can return while its serve goroutine
+	// still holds the PacketConn, so Stop closes these explicitly:
+	// a restart (node disable/enable, process restart in tests) must
+	// never see its own previous socket as "address already in use".
+	udpConn   net.PacketConn
+	tcpLn     net.Listener
 	dotServer *dns.Server
 	dohServer *http.Server
 	dohLn     net.Listener
@@ -195,6 +202,7 @@ func (s *Server) start(strict bool) error {
 	if err != nil {
 		return fail(fmt.Errorf("bind DNS UDP %s: %w", udpAddr, err))
 	}
+	s.udpConn = pc
 	s.udpServer = &dns.Server{PacketConn: pc, Handler: s.handler}
 	// Capture the server in a local for the closure (v2.1.0 B-05 remediation):
 	// the goroutine read the shared field, and the TCP-bind failure path below
@@ -219,6 +227,7 @@ func (s *Server) start(strict bool) error {
 		_ = pc.Close()
 		return fail(fmt.Errorf("bind DNS TCP %s: %w", tcpAddr, err))
 	}
+	s.tcpLn = tcpLn
 	s.tcpServer = &dns.Server{
 		Listener:      netutil.LimitListener(tcpLn, maxTCPConns),
 		Handler:       s.handler,
@@ -499,6 +508,17 @@ func (s *Server) Stop() {
 		if srv != nil {
 			_ = srv.ShutdownContext(ctx)
 		}
+	}
+	// ShutdownContext alone races the serve goroutines releasing
+	// the sockets; close the raw listeners so the ports are free
+	// the moment Stop returns.
+	if s.udpConn != nil {
+		_ = s.udpConn.Close()
+		s.udpConn = nil
+	}
+	if s.tcpLn != nil {
+		_ = s.tcpLn.Close()
+		s.tcpLn = nil
 	}
 	s.udpServer, s.tcpServer = nil, nil
 	// The TLS listeners' fields are mutated under tlsMu (RebindTLS); shutdown
