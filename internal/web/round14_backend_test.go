@@ -573,7 +573,9 @@ func TestRound14BroadcastDisabledAndScheduledPending(t *testing.T) {
 	if item.SentCount != 1 || len(item.PendingIDs) != 2 || item.DroppedCount != 2 {
 		t.Fatalf("partial scheduled = %+v, want 1 queued / 2 pending", item)
 	}
-	// Queue drains; next pass queues the tail and completes.
+	// Audience order is map order: whichever recipient fit first,
+	// the two pending ones are exactly the tail that must queue.
+	pending := append([]int64(nil), item.PendingIDs...)
 	h.seed(func(st *salesBotState) { st.BroadcastQueue = nil })
 	rt = r7Runtime(h)
 	rt.state.Shop.Scheduled[0].SendAt = now - 10
@@ -590,7 +592,7 @@ func TestRound14BroadcastDisabledAndScheduledPending(t *testing.T) {
 	for _, q := range st.BroadcastQueue {
 		seen[q.ChatID]++
 	}
-	for _, id := range []int64{2002, 2003} {
+	for _, id := range pending {
 		if seen[id] != 1 {
 			t.Fatalf("pending recipient %d queued %d times, want 1", id, seen[id])
 		}
