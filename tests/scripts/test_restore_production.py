@@ -105,6 +105,11 @@ def systemctl(args):
         if status == 0:
             (FIXTURE / 'stopped').touch()  # Never stops a daemon; there is none.
         return status
+    if args in (['mask', 'whiteprivatedns'], ['unmask', 'whiteprivatedns']):
+        # Round 13: restore masks persistently before the swap so a
+        # reboot cannot start the service on half-moved data, and
+        # unmasks only after the journal is gone.
+        return int(state.get(args[0] + '_status', 0))
     if args == ['start', 'whiteprivatedns']:
         status = int(state.get('start_status', 0))
         if status == 0 and (FIXTURE / 'stopped').exists():
