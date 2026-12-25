@@ -4,7 +4,9 @@
 tests/scripts/test_restore.py covers --data-dir (offline/disposable) mode only. This
 suite covers PRODUCTION mode: the path that checks the installed binary and systemd
 unit, stops the whiteprivatedns service, replaces /opt/whiteprivatedns members, and deliberately
-leaves the service stopped for the operator to verify before starting it again.
+leaves the service stopped for the operator to verify before starting it again. On a
+pre-swap failure (or a swap failure whose rollback completed) a service that was
+running is restarted automatically instead of being left down.
 
 The production path mutates a real systemd unit and a real /opt/whiteprivatedns, so like
 tests/scripts/test_install_smoke.py it never runs on the host. Allowlisted public
@@ -75,7 +77,9 @@ def systemctl(args):
     """Stub for the only external command restore.sh's production path invokes.
 
     Defaults model a healthy install: unit loaded, running, stop succeeds and the
-    unit goes inactive. load_state() overrides model the failure modes.
+    unit goes inactive, start succeeds and the unit is active again. load_state()
+    overrides model the failure modes. is-active mirrors real systemctl: exit 0
+    only while the unit is active, 3 otherwise, and --quiet prints nothing.
     """
     require_container()
     with (FIXTURE / 'calls.jsonl').open('a') as log:
@@ -90,9 +94,22 @@ def systemctl(args):
         else:
             print(state.get('active_before_stop', 'active'))
         return 0
+    if args == ['is-active', '--quiet', 'whiteprivatedns']:
+        if (FIXTURE / 'stopped').exists():
+            active = state.get('active_after_stop', 'inactive') == 'active'
+        else:
+            active = state.get('active_before_stop', 'active') == 'active'
+        return 0 if active else 3
     if args == ['stop', 'whiteprivatedns']:
-        (FIXTURE / 'stopped').touch()  # Never stops a daemon; there is none.
-        return int(state.get('stop_status', 0))
+        status = int(state.get('stop_status', 0))
+        if status == 0:
+            (FIXTURE / 'stopped').touch()  # Never stops a daemon; there is none.
+        return status
+    if args == ['start', 'whiteprivatedns']:
+        status = int(state.get('start_status', 0))
+        if status == 0 and (FIXTURE / 'stopped').exists():
+            (FIXTURE / 'stopped').unlink()  # Back up; there is no daemon.
+        return status
     with (FIXTURE / 'unexpected').open('a') as log:
         log.write(json.dumps(['systemctl', args]) + '\n')
     print(f'Unexpected stub call: systemctl {args}', file=sys.stderr)
@@ -194,9 +211,15 @@ def test_production_restore_replaces_members_and_leaves_service_stopped():
 
     calls = read_calls()
     assert ['systemctl', ['show', 'whiteprivatedns', '--property=LoadState', '--value']] in calls, calls
+    assert ['systemctl', ['is-active', '--quiet', 'whiteprivatedns']] in calls, \
+        'restore did not record whether the service was running before stopping it'
+    assert (calls.index(['systemctl', ['is-active', '--quiet', 'whiteprivatedns']])
+            < calls.index(['systemctl', ['stop', 'whiteprivatedns']])), \
+        'was-active must be probed before the stop, not after'
     assert ['systemctl', ['stop', 'whiteprivatedns']] in calls, 'service was not stopped'
     assert ['systemctl', ['show', 'whiteprivatedns', '--property=ActiveState', '--value']] in calls, calls
-    assert not any(args[:1] == ['start'] for _, args in calls), 'restore started the service'
+    assert not any(args[:1] == ['start'] for _, args in calls), \
+        'a successful restore must leave the service stopped for the operator'
     assert 'Restore complete' in result.stdout, result.stdout
     assert 'whiteprivatedns is STOPPED' in result.stdout, 'script did not report the service stopped'
     assert not (FIXTURE / 'unexpected').exists(), 'restore.sh made an unstubbed call'
@@ -211,6 +234,8 @@ def test_optional_members_preserved_when_absent_from_archive():
     assert (target / 'master.key').read_bytes() == b'new-key'
     for name in ('config.json', 'certs/old.crt'):
         assert (target / name).read_bytes() == OLD[name], f'optional member replaced: {name}'
+    assert not any(args[:1] == ['start'] for _, args in read_calls()), \
+        'a successful restore must leave the service stopped for the operator'
     assert not (FIXTURE / 'unexpected').exists()
 
 
@@ -234,6 +259,8 @@ def test_prompt_without_tty_fails_and_changes_nothing():
     assert ['systemctl', ['show', 'whiteprivatedns', '--property=LoadState', '--value']] in calls, calls
     assert ['systemctl', ['stop', 'whiteprivatedns']] not in calls, \
         'a declined prompt must not stop the service'
+    assert ['systemctl', ['is-active', '--quiet', 'whiteprivatedns']] not in calls, \
+        'a declined prompt must not reach service control at all'
 
 
 def test_archive_missing_master_key_fails_before_any_destination_change():
@@ -265,7 +292,7 @@ def test_unloaded_service_fails_without_stopping_or_writing():
     assert 'Install the whiteprivatedns systemd service before restoring' in result.stderr, result.stderr
     assert_untouched()
     assert not (FIXTURE / 'stopped').exists(), 'restore stopped a unit it never verified'
-    assert ['systemctl', 'stop', 'whiteprivatedns'] not in read_calls()
+    assert ['systemctl', ['stop', 'whiteprivatedns']] not in read_calls()
 
 
 def test_stop_failure_aborts_before_any_destination_change():
@@ -275,6 +302,12 @@ def test_stop_failure_aborts_before_any_destination_change():
     assert result.returncode != 0, 'a failed shutdown must abort the restore'
     assert 'non-zero exit status 5' in result.stderr, result.stderr
     assert_untouched()
+    calls = read_calls()
+    assert ['systemctl', ['is-active', '--quiet', 'whiteprivatedns']] in calls, calls
+    # The stop never succeeded, so there is nothing to restart: the auto-restart
+    # on pre-swap failure only fires for a service restore actually stopped.
+    assert ['systemctl', ['start', 'whiteprivatedns']] not in calls, \
+        'restore started a service it never managed to stop'
 
 
 def test_service_still_active_after_stop_aborts_without_replacing_data():
@@ -284,6 +317,35 @@ def test_service_still_active_after_stop_aborts_without_replacing_data():
     assert result.returncode != 0, 'a still-running service must abort the restore'
     assert 'Service did not stop' in result.stderr, result.stderr
     assert_untouched()
+    # Pre-swap failure with the previous install intact: a service that was
+    # running before the stop is restarted automatically, not left down.
+    assert ['systemctl', ['start', 'whiteprivatedns']] in read_calls(), \
+        'previously running service was not restarted after the aborted restore'
+    assert 'whiteprivatedns was restarted' in result.stdout, result.stdout
+
+
+def test_service_inactive_before_restore_is_not_started_after_abort():
+    reset()
+    # Same pre-swap abort as above, but the unit was not running before the
+    # stop: the auto-restart must not bring up a service that was down.
+    write_state(active_before_stop='inactive', active_after_stop='active')
+    result = run_restore(make_archive({'data.db': b'new-db', 'master.key': b'new-key'}), '--yes')
+    assert result.returncode != 0, 'a still-running service must abort the restore'
+    assert 'Service did not stop' in result.stderr, result.stderr
+    assert_untouched()
+    assert ['systemctl', ['start', 'whiteprivatedns']] not in read_calls(), \
+        'restore started a service that was not running before it'
+
+
+def test_failed_auto_restart_warns_and_still_aborts():
+    reset()
+    write_state(active_after_stop='active', start_status=5)
+    result = run_restore(make_archive({'data.db': b'new-db', 'master.key': b'new-key'}), '--yes')
+    assert result.returncode != 0, 'a still-running service must abort the restore'
+    assert 'Service did not stop' in result.stderr, result.stderr
+    assert_untouched()
+    assert ['systemctl', ['start', 'whiteprivatedns']] in read_calls(), read_calls()
+    assert 'could not be restarted automatically' in result.stderr, result.stderr
 
 
 def test_data_dir_on_production_target_is_rejected():
@@ -338,6 +400,10 @@ TESTS = [
      test_stop_failure_aborts_before_any_destination_change),
     ('service still active after stop aborts without replacing data',
      test_service_still_active_after_stop_aborts_without_replacing_data),
+    ('service inactive before restore is not started after abort',
+     test_service_inactive_before_restore_is_not_started_after_abort),
+    ('failed auto-restart warns and still aborts',
+     test_failed_auto_restart_warns_and_still_aborts),
     ('--data-dir on the production target is rejected',
      test_data_dir_on_production_target_is_rejected),
     ('concurrent restore lock is taken and released',
@@ -375,7 +441,8 @@ def inside():
         sys.exit(1)
     print('REAL: unchanged scripts/restore.sh bytes, Go production binary on disk, '
           'tar/gzip/rename/chmod/flock syscall results under /opt/whiteprivatedns and /root')
-    print('MOCKED: systemctl (load/active state and stop); no daemon, systemd or network')
+    print('MOCKED: systemctl (load/active state, is-active, stop and start); '
+          'no daemon, systemd or network')
 
 
 # -------------------------------------------------------------------------- host
