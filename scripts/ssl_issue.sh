@@ -13,6 +13,21 @@ if [ -z "$DOMAIN" ]; then
     echo "Usage: $0 <domain> [email] [dest_dir]"
     exit 1
 fi
+case "$DOMAIN" in
+    *[!a-zA-Z0-9.-]*|.*|*.|*..*|-*|"")
+        echo "Error: '$DOMAIN' is not a bare hostname." >&2; exit 1 ;;
+    *.*) : ;;
+    *) echo "Error: '$DOMAIN' is not a bare hostname." >&2; exit 1 ;;
+esac
+case "$EMAIL" in
+    *[!A-Za-z0-9@._%+-]*|*@*@*|"")
+        echo "Error: invalid email." >&2; exit 1 ;;
+esac
+case "$DEST_DIR" in
+    /*) : ;;
+    *) echo "Error: dest_dir must be an absolute path." >&2; exit 1 ;;
+esac
+[ -L "$DEST_DIR" ] && { echo "Error: dest_dir is a symlink; refusing." >&2; exit 1; }
 
 echo "======================================================"
 echo " Requesting Let's Encrypt SSL Certificate for: $DOMAIN"
@@ -49,15 +64,12 @@ elif [ -f "$HOME/.acme.sh/acme.sh" ]; then
 elif [ -f "/root/.acme.sh/acme.sh" ]; then
     ACME="/root/.acme.sh/acme.sh"
 else
-    echo "[SSL] Installing acme.sh client..."
-    curl -fsSL https://get.acme.sh | sh -s email="$EMAIL"
-    if [ -f "$HOME/.acme.sh/acme.sh" ]; then
-        ACME="$HOME/.acme.sh/acme.sh"
-    elif [ -f "/root/.acme.sh/acme.sh" ]; then
-        ACME="/root/.acme.sh/acme.sh"
-    else
-        ACME="acme.sh"
-    fi
+    # No curl|sh: an unverified remote script must not run as root.
+    # The daemon issues its own certificate in-process; this legacy
+    # helper only runs with an acme.sh the operator installed and
+    # verified themselves.
+    echo "Error: acme.sh not found. Install it from a verified source first, or let the daemon issue its own certificate." >&2
+    exit 1
 fi
 
 # Set default CA to Let's Encrypt
@@ -73,8 +85,12 @@ echo "[SSL] Issuing certificate for $DOMAIN via standalone HTTP-01 (port 80)..."
 # stopped — every subscriber loses DNS because a certificate request failed. With
 # `set -e` the script would exit right there and never restart anything. The trap makes
 # the restart unconditional, whichever way this script ends.
+WAS_ACTIVE=0
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet whiteprivatedns 2>/dev/null; then
+    WAS_ACTIVE=1
+fi
 restore_service() {
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled whiteprivatedns >/dev/null 2>&1; then
+    if [ "${WAS_ACTIVE}" = "1" ] && command -v systemctl >/dev/null 2>&1; then
         systemctl start whiteprivatedns >/dev/null 2>&1 || true
     fi
 }

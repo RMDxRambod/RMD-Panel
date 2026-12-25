@@ -3,6 +3,7 @@
 charge, full single-user management."""
 
 import os
+import shutil
 import sys
 import unittest
 
@@ -334,7 +335,7 @@ class DedupeBulkUserTest(PanelUxTest):
         # Build a fake official release.
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as zf:
-            zf.writestr("panel-host/app.py", "# new app\n")
+            zf.writestr("panel-host/app.py", "# new app\nPANEL_VERSION = '9.9.9'\ndef migrate_db(conn):\n    conn.execute('CREATE TABLE IF NOT EXISTS _mig_ok(x)')\n")
             zf.writestr("panel-host/dns_sales.py", "# new\n")
             zf.writestr("panel-host/miniapp.py", "# new\n")
             zf.writestr("panel-host/gateways.py", "# new\n")
@@ -375,6 +376,7 @@ class DedupeBulkUserTest(PanelUxTest):
         self.assertEqual(found["sha256"], sha)
         # Apply into a temp install dir; data preserved, backup made.
         install = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, install, ignore_errors=True)
         with open(os.path.join(install, "app.py"), "w") as fh:
             fh.write("# old\n")
         os.makedirs(os.path.join(install, "panel-data"))

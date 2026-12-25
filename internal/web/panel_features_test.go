@@ -82,12 +82,12 @@ func TestMultiAdminRoles(t *testing.T) {
 	defer cleanup()
 
 	w := postJSON(t, h, "/api/admins",
-		`{"username":"op1","password":"Zx7-quiet-lantern-op","role":"operator"}`, tok)
+		`{"username":"op1","password":"Zx7-quiet-lantern-op","role":"operator","current_password":"`+testAdminPassword+`"}`, tok)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create operator = %d %s", w.Code, w.Body.String())
 	}
 	w = postJSON(t, h, "/api/admins",
-		`{"username":"view1","password":"Zx7-quiet-lantern-view","role":"viewer"}`, tok)
+		`{"username":"view1","password":"Zx7-quiet-lantern-view","role":"viewer","current_password":"`+testAdminPassword+`"}`, tok)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create viewer = %d %s", w.Code, w.Body.String())
 	}

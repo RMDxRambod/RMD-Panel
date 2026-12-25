@@ -96,11 +96,75 @@ enable_or_warn() {
 }
 
 cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM ERR
+    if [ "${rc}" -ne 0 ]; then
+        run_txn_rollback
+    fi
     if [ -n "${TMP_BIN}" ] && [ -f "${TMP_BIN}" ]; then
         rm -f "${TMP_BIN}"
     fi
+    exit "${rc}"
 }
 trap cleanup EXIT
+
+# Transaction rollback: after the old service is stopped for update,
+# an interrupt or unexpected error must not leave the panel stopped
+# or half-updated. Explicit failure branches roll back and disarm.
+TXN_ARMED=0
+TXN_WAS_ACTIVE=0
+arm_txn() { TXN_ARMED=1; }
+disarm_txn() { TXN_ARMED=0; }
+run_txn_rollback() {
+    [ "${TXN_ARMED}" = "1" ] || return 0
+    TXN_ARMED=0
+    [ "${BASHPID:-$$}" = "$$" ] || return 0
+    warn "عملیات قطع شد؛ برگشت خودکار به نسخهٔ قبلی پنل…"
+    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
+        && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ]; then
+        rollback_previous_panel || true
+    elif [ "${FRESH_INSTALL:-0}" = "1" ]; then
+        stop_verified "${SERVICE_NAME}" || true
+        systemctl disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+        rm -f "${UNIT_FILE}" "${INSTALL_DIR}/rmd-panel" \
+              "${INSTALL_DIR}/config.json" \
+              "${INSTALL_DIR}/default-node.desired"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    elif [ "${TXN_WAS_ACTIVE}" = "1" ]; then
+        systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    fi
+}
+on_txn_signal() {
+    local rc="$1"
+    trap - INT TERM ERR
+    run_txn_rollback
+    exit "${rc}"
+}
+trap 'on_txn_signal 130' INT
+trap 'on_txn_signal 143' TERM
+on_unexpected_error() {
+    local rc=$?
+    trap - ERR INT TERM
+    run_txn_rollback
+    printf '✕ خطا: نصب‌کنندهٔ پنل در مرحله‌ای پیش‌بینی‌نشده متوقف شد (کد خروج %s، خط %s).\n' \
+        "${rc}" "${BASH_LINENO[0]:-نامشخص}" >&2
+    exit "${rc}"
+}
+trap on_unexpected_error ERR
+
+stop_verified() { # stop_verified <unit>
+    systemctl stop "$1" >/dev/null 2>&1 || true
+    local attempt=0 state
+    while [ "${attempt}" -lt 15 ]; do
+        state="$(systemctl is-active "$1" 2>/dev/null || true)"
+        case "${state}" in
+            inactive|failed|unknown|"") return 0 ;;
+        esac
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    return 1
+}
 
 usage() {
     cat <<'EOF'
@@ -444,13 +508,26 @@ backup_pre_update() { # backup_pre_update <config|data>
     if [ "${phase}" = "config" ]; then
         copy_into_backup "${INSTALL_DIR}/config.json" config.json
         copy_into_backup "${ENV_FILE}" rmd-panel.env
+        copy_into_backup "${INSTALL_DIR}/default-node.desired" default-node.desired
+        copy_into_backup "${INSTALL_DIR}/version.json" version.json
     else
         copy_into_backup "${INSTALL_DIR}/data.db" data.db
+        copy_into_backup "${INSTALL_DIR}/data.db-wal" data.db-wal
+        copy_into_backup "${INSTALL_DIR}/data.db-shm" data.db-shm
         copy_into_backup "${INSTALL_DIR}/master.key" master.key
         [ -f "${BACKUP_DIR}/config.json" ] \
             || copy_into_backup "${INSTALL_DIR}/config.json" config.json
         [ -f "${BACKUP_DIR}/rmd-panel.env" ] \
             || copy_into_backup "${ENV_FILE}" rmd-panel.env
+        # A backup missing the database or its key is not a backup:
+        # fail before replacing anything rather than report success.
+        local essential
+        for essential in data.db master.key; do
+            if [ -f "${INSTALL_DIR}/${essential}" ] \
+                && [ ! -s "${BACKUP_DIR}/${essential}" ]; then
+                die "بکاپ قبل از آپدیت کامل نشد (${essential} کپی نشد)؛ چیزی جایگزین نشد. فضای دیسک و دسترسی ${INSTALL_DIR}/backups را بررسی کنید."
+            fi
+        done
     fi
 }
 
@@ -485,9 +562,33 @@ rollback_previous_panel() {
     [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
         && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ] || return 1
     systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    local stop_attempt=0
+    while systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null \
+        && [ "${stop_attempt}" -lt 15 ]; do
+        stop_attempt=$((stop_attempt + 1)); sleep 1
+    done
     mv -f "${INSTALL_DIR}/rmd-panel.prev" "${INSTALL_DIR}/rmd-panel" \
         || return 1
     chmod 0755 "${INSTALL_DIR}/rmd-panel"
+    # Config/env/marker the update migrated or rewrote go back too;
+    # the old binary must not boot on the new config.
+    if [ -n "${BACKUP_DIR:-}" ] && [ -d "${BACKUP_DIR}" ]; then
+        local pair src dst
+        for pair in "config.json:${INSTALL_DIR}/config.json" \
+                    "rmd-panel.env:${ENV_FILE}" \
+                    "default-node.desired:${INSTALL_DIR}/default-node.desired"; do
+            src="${BACKUP_DIR}/${pair%%:*}"; dst="${pair#*:}"
+            if [ -f "${src}" ] && [ ! -L "${src}" ]; then
+                rm -f "${dst}"
+                cp -f "${src}" "${dst}" || return 1
+                chmod 0600 "${dst}"
+            elif [ "${pair%%:*}" = "default-node.desired" ]; then
+                rm -f "${dst}"
+            fi
+        done
+        chown "${SERVICE_USER}:${SERVICE_USER}" \
+            "${INSTALL_DIR}/config.json" 2>/dev/null || true
+    fi
     if [ -f "${PREV_UNIT_FILE}" ] && [ ! -L "${PREV_UNIT_FILE}" ]; then
         rm -f "${UNIT_FILE}"
         cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}" || return 1
@@ -510,6 +611,7 @@ wait_admin_path() {
         attempt=$((attempt + 1))
         sleep 1
     done
+    return 0
 }
 
 print_access_box() { # print_access_box <scheme> <host> <port> <admin-path> <username> <password>
@@ -705,6 +807,14 @@ fi
 DOMAIN="$(printf '%s' "${DOMAIN}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 EXPLICIT_DOMAIN="${DOMAIN}"
 EXISTING_DOMAIN=""
+if [ -L "${INSTALL_DIR}/config.json" ]; then
+    die "کانفیگ پنل (${INSTALL_DIR}/config.json) symlink است؛ نصب متوقف شد و چیزی تغییر نکرد. آن را با فایل واقعی جایگزین کنید."
+fi
+if [ ! -f "${INSTALL_DIR}/config.json" ] \
+    && { [ -f "${INSTALL_DIR}/data.db" ] || [ -f "${INSTALL_DIR}/master.key" ] \
+         || [ -f "${INSTALL_DIR}/rmd-panel" ]; }; then
+    die "نصب قبلی پنل هست ولی config.json حذف شده است؛ نصب تازه روی دادهٔ قبلی انجام نمی‌شود تا رمز و تنظیمات و دادهٔ فروش از بین نرود. config.json را از بکاپ برگردانید (پوشهٔ ${INSTALL_DIR}/backups) و دوباره اجرا کنید؛ چیزی تغییر نکرد."
+fi
 if [ -f "${INSTALL_DIR}/config.json" ]; then
     FRESH_INSTALL=0
     EXISTING_DOMAIN="$(sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/config.json" | head -n 1 | tr '[:upper:]' '[:lower:]')"
@@ -835,6 +945,28 @@ install -d -o root -g root -m 0750 "${ENV_DIR}"
 # از توقف سرویس به همین پوشه اضافه می‌شود.
 if [ "${FRESH_INSTALL}" = "0" ]; then
     backup_pre_update config
+fi
+# Stop the old daemon BEFORE migrating config / rewriting env /
+# backing up the database: a running daemon can rewrite config.json
+# from memory and a live bbolt copy can tear. Prove it stopped.
+TXN_WAS_ACTIVE=0
+systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null && TXN_WAS_ACTIVE=1
+if ! stop_verified "${SERVICE_NAME}"; then
+    die "سرویس قبلی پنل متوقف نشد؛ آپدیت انجام نشد و چیزی جایگزین نشد. وضعیت را ببینید: systemctl status ${SERVICE_NAME}"
+fi
+HAD_PREV_BINARY=0
+if [ -f "${INSTALL_DIR}/rmd-panel" ] && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; then
+    rm -f "${INSTALL_DIR}/rmd-panel.prev"
+    cp -f "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/rmd-panel.prev"
+    chmod 0755 "${INSTALL_DIR}/rmd-panel.prev"
+    HAD_PREV_BINARY=1
+else
+    rm -f "${INSTALL_DIR}/rmd-panel.prev"
+fi
+save_prev_unit
+arm_txn
+if [ "${FRESH_INSTALL}" = "0" ]; then
+    backup_pre_update data
 fi
 
 # ۶) کانفیگ اولیه (فقط نصب تازه؛ آپدیت کانفیگ و داده را دست نمی‌زند) ----------
@@ -1010,7 +1142,16 @@ fi
 # ۷) فایل env سرویس (خالی؛ فقط برای سازگاری unit و پاک‌سازی نصب‌های قبلی) ----
 # فایل env از نو نوشته می‌شود، پس متغیرهای قدیمیِ مدل قبلی از نصب‌های
 # قبلی خودکار حذف می‌شوند. پنل برای کارکردن به هیچ متغیر محیطی نیاز ندارد.
-printf '# RMD PANEL: no environment variables are required.\n' > "${ENV_FILE}.new"
+# Preserve operator variables (e.g. WHITEPRIVATEDNS_UPDATE_CHECK);
+# only legacy activation/license keys from the retired model go.
+if [ -f "${ENV_FILE}" ] && [ ! -L "${ENV_FILE}" ]; then
+    grep -Ev '^[A-Z_]*(ACTIVATION|LICENSE|LICENCE)[A-Z_]*=' \
+        "${ENV_FILE}" > "${ENV_FILE}.new" || true
+else
+    : > "${ENV_FILE}.new"
+fi
+[ -s "${ENV_FILE}.new" ] \
+    || printf '# RMD PANEL: no environment variables are required.\n' > "${ENV_FILE}.new"
 chmod 0600 "${ENV_FILE}.new"
 mv -f "${ENV_FILE}.new" "${ENV_FILE}"
 
@@ -1081,35 +1222,10 @@ if [ -d /run/whiteprivatedns ] && ! systemctl is-active --quiet "${SERVICE_NAME}
     rm -rf /run/whiteprivatedns
 fi
 
-systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-HAD_PREV_BINARY=0
-if [ -f "${INSTALL_DIR}/rmd-panel" ] \
-    && [ ! -L "${INSTALL_DIR}/rmd-panel" ]; then
-    # مقصد اول پاک می‌شود تا symlink کاشته‌شده در پوشهٔ سرویس، cp روت
-    # را روی data.db/config هدایت نکند.
-    rm -f "${INSTALL_DIR}/rmd-panel.prev"
-    cp -f "${INSTALL_DIR}/rmd-panel" "${INSTALL_DIR}/rmd-panel.prev"
-    chmod 0755 "${INSTALL_DIR}/rmd-panel.prev"
-    HAD_PREV_BINARY=1
-else
-    # باینری قبلیِ معمولی نیست؛ prev کهنه/کاشته‌شده هم نباید rollback
-    # را به نسخهٔ نامربوط برگرداند.
-    rm -f "${INSTALL_DIR}/rmd-panel.prev"
-fi
-if [ -n "${BACKUP_DIR}" ] || [ "${HAD_PREV_BINARY}" = "1" ]; then
-    # مرحلهٔ دوم بکاپ قبل از آپدیت: دیتابیس/کلید حالا که سرویس متوقف
-    # است یکدست کپی می‌شود و کنار کانفیگ/env قبل از تغییر (بخش ۵)
-    # می‌نشیند. این بکاپ محلی و رمزنشده است؛ بکاپ اصلی و رمزگذاری‌شده
-    # از ربات بکاپ است و این پوشه را نباید جایی آپلود/ارسال کنید.
-    backup_pre_update data
+stop_verified "${SERVICE_NAME}" \
+    || die "سرویس پنل متوقف نشد؛ باینری جایگزین نشد. وضعیت را ببینید: systemctl status ${SERVICE_NAME}"
+if [ -n "${BACKUP_DIR}" ]; then
     ok "بکاپ قبل از آپدیت گرفته شد: ${BACKUP_DIR} (محلی و رمزنشده؛ ارسالش نکنید)"
-    # فقط ۳ بکاپ آخر قبل از آپدیت نگه داشته می‌شود تا دیسک پر نشود.
-    # shellcheck disable=SC2012
-    ls -1dt "${INSTALL_DIR}/backups"/pre-update-* 2>/dev/null | tail -n +4 | while IFS= read -r old_backup; do
-        case "${old_backup}" in
-            "${INSTALL_DIR}/backups/pre-update-"*) rm -rf "${old_backup}" ;;
-        esac
-    done
 fi
 install -o root -g root -m 0755 "${TMP_BIN}" "${INSTALL_DIR}/rmd-panel.new"
 mv -f "${INSTALL_DIR}/rmd-panel.new" "${INSTALL_DIR}/rmd-panel"
@@ -1169,8 +1285,10 @@ if ! systemctl daemon-reload; then
     if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
         warn "daemon-reload ناموفق بود؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
         if rollback_previous_panel; then
+            disarm_txn
             die "آپدیت ناموفق بود (daemon-reload) و پنل به نسخهٔ قبلی برگشت و الان فعال است. باینری و یونیت قبلی برگشتند، ولی نسخهٔ جدید ممکن است پیش از شکست، داده را تغییر یا migrate کرده باشد؛ بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست و وضعیت پنل و لاگ را بررسی کنید. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
         fi
+        disarm_txn
         die "آپدیت ناموفق بود (daemon-reload) و نسخهٔ قبلی هم فعال نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
     fi
     die "daemon-reload ناموفق بود و نصب کامل نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بعد از رفع علت، همین دستور را دوباره اجرا کنید."
@@ -1180,8 +1298,10 @@ if ! systemctl restart "${SERVICE_NAME}"; then
     if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
         warn "restart نسخهٔ جدید ناموفق بود؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
         if rollback_previous_panel; then
+            disarm_txn
             die "آپدیت ناموفق بود (restart) و پنل به نسخهٔ قبلی برگشت و الان فعال است. باینری و یونیت قبلی برگشتند، ولی نسخهٔ جدید ممکن است پیش از شکست، داده را تغییر یا migrate کرده باشد؛ بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست و وضعیت پنل و لاگ را بررسی کنید. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
         fi
+        disarm_txn
         die "آپدیت ناموفق بود (restart) و نسخهٔ قبلی هم فعال نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
     fi
     die "شروع سرویس ناموفق بود. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
@@ -1192,24 +1312,82 @@ if ! service_stays_up; then
     if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
         warn "نسخهٔ جدید بالا نیامد؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
         if rollback_previous_panel; then
+            disarm_txn
             die "آپدیت ناموفق بود و پنل به نسخهٔ قبلی برگشت و الان فعال است. باینری و یونیت قبلی برگشتند، ولی نسخهٔ جدید ممکن است پیش از شکست، داده را تغییر یا migrate کرده باشد؛ بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست و وضعیت پنل و لاگ را بررسی کنید. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
         fi
         die "آپدیت ناموفق بود و نسخهٔ قبلی هم بالا نیامد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
     fi
     die "سرویس پنل شروع نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — اگر خطای گواهی/دامنه بود، رکورد A و بازبودن پورت ۸۰ را بررسی کنید."
 fi
-ok "سرویس RMD PANEL فعال است."
-# در حالت IP پنل باید واقعاً روی 0.0.0.0 گوش بدهد، نه فقط loopback؛
-# فعال‌بودن سرویس و جواب localhost به‌تنهایی کافی نیست.
-if [ "${IP_MODE}" = "1" ] && command -v ss >/dev/null 2>&1; then
+# Health = process stable AND panel port answering HTTP on loopback
+# (any status code; 000 = nothing listening). A daemon that stays
+# "active" while the panel listener never binds is a failed update
+# and rolls back like a crash.
+PANEL_ANSWERED=0
+if [ -n "${PANEL_PORT:-}" ] && command -v curl >/dev/null 2>&1; then
+    health_attempt=0
+    while [ "${health_attempt}" -lt 20 ]; do
+        health_code="$(curl -sk -o /dev/null -w '%{http_code}' \
+            --connect-timeout 2 --max-time 4 \
+            "https://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || true)"
+        if [ -z "${health_code}" ] || [ "${health_code}" = "000" ]; then
+            health_code="$(curl -s -o /dev/null -w '%{http_code}' \
+                --connect-timeout 2 --max-time 4 \
+                "http://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || true)"
+        fi
+        if [ -n "${health_code}" ] && [ "${health_code}" != "000" ]; then
+            PANEL_ANSWERED=1
+            break
+        fi
+        health_attempt=$((health_attempt + 1))
+        sleep 1
+    done
+else
+    PANEL_ANSWERED=1
+fi
+# در حالت IP پنل باید واقعاً روی 0.0.0.0 گوش بدهد، نه فقط loopback.
+if [ "${PANEL_ANSWERED}" = "1" ] && [ "${IP_MODE}" = "1" ] \
+    && command -v ss >/dev/null 2>&1; then
     LISTEN_LINE="$(ss -tln 2>/dev/null | grep -E ":${PANEL_PORT}[[:space:]]" || true)"
     case "${LISTEN_LINE}" in
         *"0.0.0.0:${PANEL_PORT}"*|*"[::]:${PANEL_PORT}"*|*"*:${PANEL_PORT}"*)
             ok "پنل روی همهٔ اینترفیس‌ها گوش می‌دهد (0.0.0.0:${PANEL_PORT})؛ با IP سرور باز می‌شود." ;;
         *)
-            die "پنل فقط روی loopback گوش می‌دهد و با IP سرور باز نمی‌شود. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager" ;;
+            PANEL_ANSWERED=0 ;;
     esac
 fi
+if [ "${PANEL_ANSWERED}" != "1" ]; then
+    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
+        warn "پنل روی پورت ${PANEL_PORT} جواب نمی‌دهد؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
+        if rollback_previous_panel; then
+            disarm_txn
+            die "آپدیت ناموفق بود (پنل جواب نداد) و پنل به نسخهٔ قبلی برگشت و الان فعال است. بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست. لاگ: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+        fi
+        disarm_txn
+        die "آپدیت ناموفق بود (پنل جواب نداد) و نسخهٔ قبلی هم فعال نشد. لاگ: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید."
+    fi
+    die "پنل روی پورت ${PANEL_PORT} جواب نمی‌دهد و نصب کامل نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+fi
+ok "سرویس RMD PANEL فعال است و پنل روی پورت ${PANEL_PORT} جواب می‌دهد."
+# Prune only after the new version proved healthy, keep current + 2,
+# and never recurse through a planted symlink.
+if [ -n "${BACKUP_DIR}" ] && [ -d "${INSTALL_DIR}/backups" ]; then
+    # shellcheck disable=SC2012
+    ls -1dt "${INSTALL_DIR}/backups"/pre-update-* 2>/dev/null \
+        | grep -vxF "${BACKUP_DIR}" | tail -n +3 \
+        | while IFS= read -r old_backup; do
+            case "${old_backup}" in
+                "${INSTALL_DIR}/backups/pre-update-"*)
+                    if [ -L "${old_backup}" ]; then
+                        rm -f "${old_backup}"
+                    elif [ -d "${old_backup}" ]; then
+                        rm -rf "${old_backup}"
+                    fi
+                    ;;
+            esac
+        done || true
+fi
+disarm_txn
 
 # در حالت IP بعد از شروع سرویس وضعیت گواهی IP خوانده می‌شود؛ اگر
 # صدور در جریان است حداکثر حدود ۹۰ ثانیه صبر می‌شود تا آدرس پایانی
@@ -1309,8 +1487,18 @@ install_rmd_cli() {
     local tmp=""
     tmp="$(mktemp /usr/local/bin/.rmd.XXXXXX 2>/dev/null || true)"
     [ -n "${tmp}" ] || return 1
-    if curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
-        && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null; then
+    local sums="" want="" got=""
+    sums="$(mktemp /tmp/.rmd-sums.XXXXXX 2>/dev/null || true)"
+    if [ -n "${sums}" ] \
+        && curl -fsSL --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/SHA256SUMS.txt -o "${sums}" 2>/dev/null; then
+        want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "rmd.sh") print $1 }' "${sums}")"
+    fi
+    [ -n "${sums}" ] && rm -f "${sums}"
+    if curl -fsSL --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
+        && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null \
+        && [ "${#want}" -eq 64 ] \
+        && got="$(sha256sum "${tmp}" | awk '{print $1}')" \
+        && [ "${got}" = "${want}" ]; then
         chmod 0755 "${tmp}"
         if mv -f "${tmp}" /usr/local/bin/rmd; then
             echo 'دستور مدیریت: rmd'

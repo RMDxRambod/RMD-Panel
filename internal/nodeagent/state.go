@@ -65,26 +65,29 @@ type appliedConfig struct {
 // on every transition and heartbeat. It carries no credential and no
 // subscriber data. `whiteprivatedns node status -config ...` prints it.
 type Status struct {
-	InstanceID     string         `json:"instance_id"`
-	Name           string         `json:"name,omitempty"`
-	NodeID         string         `json:"node_id,omitempty"`
-	Mode           Mode           `json:"mode"`
-	State          string         `json:"state"` // unjoined|joining|pending_approval|serving|disabled|rejected|expired|credential_invalid|duplicate_credential|degraded|offline|error|stopped
-	Approved       bool           `json:"approved"`
-	KeyFingerprint string         `json:"key_fingerprint,omitempty"`
-	Enabled        bool           `json:"enabled"`
-	Serving        bool           `json:"serving"`
-	BindIP         string         `json:"bind_ip"`
-	PublicIP       string         `json:"public_ip"`
-	Domain         string         `json:"domain,omitempty"`
-	Version        string         `json:"version"`
-	ConfigVersion  int64          `json:"config_version"`
-	Joined         bool           `json:"joined"`
-	LastHeartbeat  int64          `json:"last_heartbeat_at,omitempty"`
-	LastError      string         `json:"last_error,omitempty"`
-	StartedAt      int64          `json:"started_at"`
-	UpdatedAt      int64          `json:"updated_at"`
-	Tenants        []TenantStatus `json:"tenants,omitempty"`
+	InstanceID     string `json:"instance_id"`
+	Name           string `json:"name,omitempty"`
+	NodeID         string `json:"node_id,omitempty"`
+	Mode           Mode   `json:"mode"`
+	State          string `json:"state"` // unjoined|joining|pending_approval|serving|disabled|rejected|expired|credential_invalid|duplicate_credential|degraded|offline|error|stopped
+	Approved       bool   `json:"approved"`
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	Serving        bool   `json:"serving"`
+	BindIP         string `json:"bind_ip"`
+	PublicIP       string `json:"public_ip"`
+	Domain         string `json:"domain,omitempty"`
+	Version        string `json:"version"`
+	ConfigVersion  int64  `json:"config_version"`
+	Joined         bool   `json:"joined"`
+	LastHeartbeat  int64  `json:"last_heartbeat_at,omitempty"`
+	// OfflineGraceExpiresAt: cached config stops serving after
+	// this instant if the panel stays unreachable (72h grace).
+	OfflineGraceExpiresAt int64          `json:"offline_grace_expires_at,omitempty"`
+	LastError             string         `json:"last_error,omitempty"`
+	StartedAt             int64          `json:"started_at"`
+	UpdatedAt             int64          `json:"updated_at"`
+	Tenants               []TenantStatus `json:"tenants,omitempty"`
 	// Panels is present only on a multi-panel gateway: one entry per
 	// panel connection, so the seller can see which customer's node
 	// is pending/rejected/disabled while the others keep serving.
@@ -95,18 +98,19 @@ type Status struct {
 
 // PanelStatus is one panel connection's operator-visible state.
 type PanelStatus struct {
-	Name           string `json:"name"`
-	NodeID         string `json:"node_id,omitempty"`
-	InstanceID     string `json:"instance_id,omitempty"`
-	State          string `json:"state"`
-	Approved       bool   `json:"approved"`
-	Enabled        bool   `json:"enabled"`
-	Serving        bool   `json:"serving"`
-	ConfigVersion  int64  `json:"config_version"`
-	KeyFingerprint string `json:"key_fingerprint,omitempty"`
-	Domain         string `json:"domain,omitempty"`
-	LastHeartbeat  int64  `json:"last_heartbeat_at,omitempty"`
-	LastError      string `json:"last_error,omitempty"`
+	Name                  string `json:"name"`
+	NodeID                string `json:"node_id,omitempty"`
+	InstanceID            string `json:"instance_id,omitempty"`
+	State                 string `json:"state"`
+	Approved              bool   `json:"approved"`
+	Enabled               bool   `json:"enabled"`
+	Serving               bool   `json:"serving"`
+	ConfigVersion         int64  `json:"config_version"`
+	KeyFingerprint        string `json:"key_fingerprint,omitempty"`
+	Domain                string `json:"domain,omitempty"`
+	LastHeartbeat         int64  `json:"last_heartbeat_at,omitempty"`
+	OfflineGraceExpiresAt int64  `json:"offline_grace_expires_at,omitempty"`
+	LastError             string `json:"last_error,omitempty"`
 }
 
 type TenantStatus struct {

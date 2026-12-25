@@ -63,8 +63,8 @@ func TestUpdateApplyIsGatedByPasswordAndSafeEnvironment(t *testing.T) {
 	if w := updateCall(h, http.MethodGet, "/api/update/apply", tok, ""); w.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET apply = %d, want 405", w.Code)
 	}
-	if w := updateCall(h, http.MethodPost, "/api/update/apply", tok, `{"version":"v9.9.9","current_password":"wrong"}`); w.Code != http.StatusForbidden {
-		t.Errorf("apply with a wrong password = %d, want 403", w.Code)
+	if w := updateCall(h, http.MethodPost, "/api/update/apply", tok, `{"version":"v9.9.9","current_password":"wrong"}`); w.Code != http.StatusUnauthorized {
+		t.Errorf("apply with a wrong password = %d, want 401", w.Code)
 	}
 	// Right password, but nothing newer is known and the test host is not a
 	// supported install: refused without running anything.

@@ -95,24 +95,30 @@ class TotpTest(ParityBase):
         body = self.client.get("/admin/settings?tab=general")["body"]
         self.assertIn("/admin/settings/totp/setup", body)
         resp = self.client.post_form(
-            "/admin/settings/totp/setup", {})
+            "/admin/settings/totp/setup",
+            {"current_password": ADMIN_PASSWORD})
         self.assertEqual(resp["status"], 200, resp["body"][:300])
         match = re.search(r"secret=([A-Z2-7]+)", resp["body"])
         self.assertIsNotNone(match, resp["body"][:500])
         secret = match.group(1)
         # wrong code does not enable
         resp = self.client.post_form(
-            "/admin/settings/totp/enable", {"totp_code": "000000"})
+            "/admin/settings/totp/enable",
+            {"current_password": ADMIN_PASSWORD,
+             "totp_code": "000000"})
         self.assertEqual(resp["status"], 401)
         code = panel_app.totp_code(secret, self.clock[0])
         resp = self.client.post_form(
-            "/admin/settings/totp/enable", {"totp_code": code})
+            "/admin/settings/totp/enable",
+            {"current_password": ADMIN_PASSWORD,
+             "totp_code": code})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         body = self.client.get("/admin/settings?tab=general")["body"]
         self.assertIn("/admin/settings/totp/disable", body)
         # setup again while on is refused
         resp = self.client.post_form(
-            "/admin/settings/totp/setup", {})
+            "/admin/settings/totp/setup",
+            {"current_password": ADMIN_PASSWORD})
         self.assertEqual(resp["status"], 409)
 
         fresh = Client(self.client.app)
@@ -158,16 +164,28 @@ class TotpTest(ParityBase):
                          fresh2.get("/login")["body"])
         login(fresh2)
 
-    def test_sub_admin_cannot_manage_totp(self):
+    def test_sub_admin_manages_only_own_totp(self):
         resp = self.client.post_form("/admin/advanced/admins", {
             "action": "create", "username": "boss2",
-            "password": "Sub-Admin-Pass-1", "role": "admin"})
+            "password": "Sub-Admin-Pass-1", "role": "admin",
+            "current_password": ADMIN_PASSWORD})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         sub = Client(self.client.app)
         sub.cookies["wpd_lang"] = "en"
         login(sub, username="boss2", password="Sub-Admin-Pass-1")
-        resp = sub.post_form("/admin/settings/totp/setup", {})
-        self.assertEqual(resp["status"], 403)
+        # Wrong (primary) password: refused. Own password: the
+        # sub-admin enrols their own TOTP, primary unaffected.
+        resp = sub.post_form(
+            "/admin/settings/totp/setup",
+            {"current_password": ADMIN_PASSWORD})
+        self.assertEqual(resp["status"], 401)
+        resp = sub.post_form(
+            "/admin/settings/totp/setup",
+            {"current_password": "Sub-Admin-Pass-1"})
+        self.assertEqual(resp["status"], 200, resp["body"][:300])
+        fresh = Client(self.client.app)
+        self.assertNotIn('name="totp_code"',
+                         fresh.get("/login")["body"])
 
 
 class RestParityTest(ParityBase):
@@ -442,7 +460,9 @@ class LogoTest(ParityBase):
             "GET", "/reseller/login",
             headers={"Host": "reseller.example.org"})["body"]
         self.assertNotIn(PNG_1PX, body)
-        self.assertIn("/assets/rambod-panel.svg", body)
+        # Neutral reseller sign-in: no master logo at all.
+        self.assertNotIn("/assets/rambod-panel.svg", body)
+        self.assertNotIn("RMD PANEL", body)
 
 
 if __name__ == "__main__":

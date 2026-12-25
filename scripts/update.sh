@@ -74,7 +74,7 @@ fi
 [[ "$RELEASE_BASE" == https://* && "$RAW_BASE" == https://* ]] || die 'Download base URLs must use HTTPS.'
 RELEASE_BASE="${RELEASE_BASE%/}"
 RAW_BASE="${RAW_BASE%/}"
-ASSET="whiteprivatedns-linux-${ARCH}"
+ASSET="rmd-panel-linux-${ARCH}"
 
 DOWNLOAD_DIR="$(mktemp -d /tmp/whiteprivatedns-update.XXXXXXXX)"
 STAGE_DIR=''
@@ -117,7 +117,7 @@ cleanup() {
         rm -f -- "$STAGE_DIR/next-binary" "$STAGE_DIR/next-version.json" "$STAGE_DIR/old-binary" "$STAGE_DIR/old-version.json"
         rmdir -- "$STAGE_DIR" 2>/dev/null || true
     fi
-    rm -f -- "$DOWNLOAD_DIR/binary" "$DOWNLOAD_DIR/checksums.txt" "$DOWNLOAD_DIR/version.json"
+    rm -f -- "$DOWNLOAD_DIR/binary" "$DOWNLOAD_DIR/SHA256SUMS.txt" "$DOWNLOAD_DIR/version.json"
     rmdir -- "$DOWNLOAD_DIR" 2>/dev/null || true
     exit "$code"
 }
@@ -129,11 +129,11 @@ info "Downloading $REF for Linux $ARCH..."
 curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
     "${RELEASE_BASE}/${ASSET}" -o "$DOWNLOAD_DIR/binary" || die 'Binary download failed. Existing installation was not touched.'
 curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
-    "${RELEASE_BASE}/checksums.txt" -o "$DOWNLOAD_DIR/checksums.txt" || die 'Checksum download failed. Existing installation was not touched.'
+    "${RELEASE_BASE}/SHA256SUMS.txt" -o "$DOWNLOAD_DIR/SHA256SUMS.txt" || die 'Checksum download failed. Existing installation was not touched.'
 curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
-    "${RAW_BASE}/offline-bundle/version.json" -o "$DOWNLOAD_DIR/version.json" || die 'Version metadata download failed. Existing installation was not touched.'
+    "${RAW_BASE}/version.json" -o "$DOWNLOAD_DIR/version.json" || die 'Version metadata download failed. Existing installation was not touched.'
 
-EXPECTED_SHA="$(awk -v name="$ASSET" '$2 == name { print $1 }' "$DOWNLOAD_DIR/checksums.txt")"
+EXPECTED_SHA="$(awk -v name="$ASSET" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == name) print $1 }' "$DOWNLOAD_DIR/SHA256SUMS.txt")"
 ACTUAL_SHA="$(sha256sum "$DOWNLOAD_DIR/binary" | awk '{ print $1 }')"
 [[ "$EXPECTED_SHA" =~ ^[A-Fa-f0-9]{64}$ && "${EXPECTED_SHA,,}" == "${ACTUAL_SHA,,}" ]] || die 'Binary SHA-256 mismatch. Existing installation was not touched.'
 chmod 0700 "$DOWNLOAD_DIR/binary"
@@ -142,7 +142,7 @@ VERSION_OUTPUT="$("$DOWNLOAD_DIR/binary" -version)" || die 'Downloaded binary fa
 META_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DOWNLOAD_DIR/version.json" | head -n 1)"
 META_CHANNEL="$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DOWNLOAD_DIR/version.json" | head -n 1)"
 META_CODENAME="$(sed -n 's/.*"codename"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DOWNLOAD_DIR/version.json" | head -n 1)"
-[[ "$META_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$META_CHANNEL" =~ ^[A-Za-z0-9.-]*$ && "$META_CODENAME" =~ ^[A-Za-z0-9_-]*$ ]] || die 'Invalid version metadata.'
+[[ "$META_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$META_CHANNEL" =~ ^[A-Za-z0-9.-]*$ && "$META_CODENAME" =~ ^[A-Za-z0-9][A-Za-z0-9\ _-]*$ ]] || die 'Invalid version metadata.'
 META_REF="v${META_VERSION}"
 if [[ -n "$META_CHANNEL" ]]; then META_REF="${META_REF}-${META_CHANNEL}"; fi
 [[ "$META_REF" == "$REF" ]] || die "Version metadata reports $META_REF, expected $REF."
@@ -178,10 +178,31 @@ mv -f -- "$STAGE_DIR/next-version.json" "$INSTALL_DIR/version.json"
 
 if (( WAS_ACTIVE )); then
     systemctl start "$SERVICE" || die 'New service failed to start.'
-    sleep "$HEALTH_WAIT"
-    systemctl is-active --quiet "$SERVICE" || die 'New service did not remain active after restart.'
+    # Stable, not momentarily active: Restart=always crash-loops pass
+    # a single is-active check. Require consecutive active checks.
+    stable=0
+    for _ in $(seq 1 $((HEALTH_WAIT + 10))); do
+        if systemctl is-active --quiet "$SERVICE"; then
+            stable=$((stable + 1))
+            (( stable >= 3 )) && break
+        else
+            stable=0
+        fi
+        sleep 1
+    done
+    (( stable >= 3 )) || die 'New service did not remain active after restart.'
 fi
 CHANGED=0
+# Prune old update backups, keep current + 2 newest; never follow
+# a planted symlink out of the backup directory.
+ls -1dt "$BACKUP_DIR"/whiteprivatedns-update-*.tar.gz 2>/dev/null \
+    | grep -vxF "$BACKUP_ARCHIVE" | tail -n +3 \
+    | while IFS= read -r old_backup; do
+        case "$old_backup" in
+            "$BACKUP_DIR"/whiteprivatedns-update-*.tar.gz)
+                rm -f -- "$old_backup" ;;
+        esac
+      done || true
 info "Updated WhitePrivateDns to $REF. Configuration, database, key, and certificates were kept in place."
 if (( WAS_ACTIVE == 0 )); then info 'Service was inactive before the update and remains inactive.'; fi
 info "Retain this backup until you have verified the dashboard: $BACKUP_ARCHIVE"

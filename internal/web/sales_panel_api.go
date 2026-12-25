@@ -650,6 +650,13 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if !in.Confirm {
 			return nil, fmt.Errorf("bulk action needs confirmation")
 		}
+		// Mandatory batch key: without it a crash/retry re-charged
+		// every user. The key also seeds the deterministic per-user
+		// order ids below.
+		in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
+		if in.IdempotencyKey == "" || len(in.IdempotencyKey) > 128 {
+			return nil, fmt.Errorf("idempotency_key is required for bulk actions")
+		}
 		if in.Mode == "" {
 			in.Mode = "bot"
 		}
@@ -662,63 +669,104 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if in.Amount == 0 && in.Days == 0 {
 			return nil, fmt.Errorf("nothing to do: amount and days are zero")
 		}
-		if in.IdempotencyKey != "" {
-			if prev, seen := shop.BulkRuns[in.IdempotencyKey]; seen {
-				return map[string]any{"charged": prev.Charged, "extended": prev.Extended, "replayed": true}, nil
+		if shop.BulkRuns == nil {
+			shop.BulkRuns = map[string]salesBulkRun{}
+		}
+		run, seen := shop.BulkRuns[in.IdempotencyKey]
+		if seen && run.Finished {
+			return map[string]any{"charged": run.Charged, "extended": run.Extended, "replayed": true}, nil
+		}
+		if !seen {
+			run = salesBulkRun{CreatedAt: rt.now}
+			shop.BulkRuns[in.IdempotencyKey] = run
+			if err := save(); err != nil {
+				return nil, err
 			}
 		}
-		charged, extended := 0, 0
+		doneUsers := map[int64]bool{}
+		for _, id := range run.DoneUsers {
+			doneUsers[id] = true
+		}
+		doneSubs := map[string]bool{}
+		for _, id := range run.DoneSubs {
+			doneSubs[id] = true
+		}
+		persistRun := func() error {
+			shop.BulkRuns[in.IdempotencyKey] = run
+			return save()
+		}
 		if in.Amount > 0 {
 			for _, u := range st.Users {
-				if u == nil || st.BlockedUsers[strconv.FormatInt(u.ID, 10)] {
+				if u == nil || st.BlockedUsers[strconv.FormatInt(u.ID, 10)] || doneUsers[u.ID] {
 					continue
 				}
+				orderID := "bulk:" + in.IdempotencyKey + ":" + strconv.FormatInt(u.ID, 10)
+				chargedUser := false
 				if in.Mode == "panel" || in.Mode == "smart" {
-					if ws.creditPanelWalletByTelegram(u.ID, in.Amount) {
-						charged++
-						continue
-					}
-					if in.Mode == "panel" {
+					if ws.creditPanelWalletByTelegram(u.ID, in.Amount, orderID) {
+						chargedUser = true
+					} else if in.Mode == "panel" {
+						run.DoneUsers = append(run.DoneUsers, u.ID)
+						doneUsers[u.ID] = true
+						if err := persistRun(); err != nil {
+							return nil, err
+						}
 						continue
 					}
 				}
-				if _, ok := rt.walletMove(u.ID, in.Amount, "admin_adjust", ""); ok {
-					charged++
+				if !chargedUser {
+					if _, ok := rt.walletMove(u.ID, in.Amount, "admin_adjust", orderID); ok {
+						chargedUser = true
+					}
+				}
+				if chargedUser {
+					run.Charged++
+				}
+				run.DoneUsers = append(run.DoneUsers, u.ID)
+				doneUsers[u.ID] = true
+				// Journal after EVERY user: state (bot wallet) and
+				// the done-list commit in the same save; panel
+				// credits are idempotent by the deterministic
+				// order id even if this save is the crash point.
+				if err := persistRun(); err != nil {
+					return nil, err
 				}
 			}
 		}
 		if in.Days > 0 && ws.clients != nil {
-			seen := map[string]bool{}
+			seenSub := map[string]bool{}
 			for _, sub := range st.Subscriptions {
-				if seen[sub.PanelClientID] {
+				if seenSub[sub.PanelClientID] || doneSubs[sub.PanelClientID] {
 					continue
 				}
-				seen[sub.PanelClientID] = true
+				seenSub[sub.PanelClientID] = true
 				if err := ws.clients.RenewClient(sub.PanelClientID, in.Days); err == nil {
-					extended++
+					run.Extended++
+				}
+				run.DoneSubs = append(run.DoneSubs, sub.PanelClientID)
+				doneSubs[sub.PanelClientID] = true
+				if err := persistRun(); err != nil {
+					return nil, err
 				}
 			}
 		}
-		if in.IdempotencyKey != "" {
-			if shop.BulkRuns == nil {
-				shop.BulkRuns = map[string]salesBulkRun{}
-			}
-			shop.BulkRuns[in.IdempotencyKey] = salesBulkRun{Charged: charged, Extended: extended, CreatedAt: rt.now}
-			if len(shop.BulkRuns) > 100 {
-				var oldest string
-				var oldestAt int64 = 1 << 62
-				for k, v := range shop.BulkRuns {
-					if v.CreatedAt < oldestAt {
-						oldest, oldestAt = k, v.CreatedAt
-					}
+		run.Finished = true
+		if len(shop.BulkRuns) > 100 {
+			var oldest string
+			var oldestAt int64 = 1 << 62
+			for k, v := range shop.BulkRuns {
+				if k != in.IdempotencyKey && v.Finished && v.CreatedAt < oldestAt {
+					oldest, oldestAt = k, v.CreatedAt
 				}
+			}
+			if oldest != "" {
 				delete(shop.BulkRuns, oldest)
 			}
 		}
-		if err := save(); err != nil {
+		if err := persistRun(); err != nil {
 			return nil, err
 		}
-		return map[string]any{"charged": charged, "extended": extended}, nil
+		return map[string]any{"charged": run.Charged, "extended": run.Extended}, nil
 
 	case "ticket_reply":
 		var in struct {
@@ -1032,7 +1080,7 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 
 // creditPanelWalletByTelegram tops up the PAYG panel wallet of the
 // reseller this Telegram user bought (bulk charge smart/panel modes).
-func (ws *WebServer) creditPanelWalletByTelegram(telegramID, amount int64) bool {
+func (ws *WebServer) creditPanelWalletByTelegram(telegramID, amount int64, orderID string) bool {
 	if ws.db == nil || amount <= 0 {
 		return false
 	}
@@ -1046,7 +1094,7 @@ func (ws *WebServer) creditPanelWalletByTelegram(telegramID, amount int64) bool 
 		if r.TelegramUserID != strconv.FormatInt(telegramID, 10) {
 			continue
 		}
-		_, _, err := ws.creditResellerWallet(r.ID, amount, "admin_adjust", "", time.Now().Unix(), "شارژ همگانی")
+		_, _, err := ws.creditResellerWallet(r.ID, amount, "admin_adjust", orderID, time.Now().Unix(), "شارژ همگانی")
 		return err == nil
 	}
 	return false

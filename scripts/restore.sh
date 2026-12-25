@@ -5,6 +5,7 @@ command -v python3 >/dev/null 2>&1 || { printf '%s\n' 'Error: python3 is require
 exec python3 - "$@" <<'PY'
 import argparse
 import fcntl
+import hashlib
 import json
 import signal
 import os
@@ -51,6 +52,34 @@ def private_tree(path):
         path.chmod(0o600)
 
 
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_journal(journal, state):
+    tmp = journal.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, journal)
+    fsync_dir(journal.parent)
+
+
 def stage_archive(archive, stage):
     if not archive.is_file():
         fail('Backup archive does not exist or is not a file.')
@@ -94,6 +123,8 @@ def stage_archive(archive, stage):
                 output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with source.extractfile(member) as src, output.open('xb') as dst:
                     shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
                 if output.stat().st_size != member.size:
                     fail('Archive file is truncated.')
         for name in ('data.db', 'master.key'):
@@ -125,6 +156,12 @@ def run():
         for ancestor in (target, *target.parents):
             if ancestor.is_symlink():
                 fail('Restore directory and its parents must not be symlinks.')
+        journal = target.parent / ".whiteprivatedns-restore-journal.json"
+        if journal.exists() or journal.is_symlink():
+            fail("A previous restore journal exists at " + str(journal)
+                 + "; a restore may have been interrupted mid-swap. "
+                 "Inspect the journal and the pre-restore backup it names, "
+                 "finish or undo that restore by hand, then remove the journal.")
         lock_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -176,7 +213,20 @@ def run():
                 for name in NAMES:
                     if (target / name).exists():
                         out.add(target / name, arcname=name)
+            os.chmod(backup, 0o600)
+            with tarfile.open(backup, 'r:gz') as check:
+                for member in check:
+                    if member.isfile():
+                        with check.extractfile(member) as fh:
+                            while fh.read(1024 * 1024):
+                                pass
             print('Current state backup: ' + backup, flush=True)
+            print('Archive SHA-256: ' + sha256_file(args.archive), flush=True)
+            state = {"target": str(target), "archive": str(args.archive),
+                     "archive_sha256": sha256_file(args.archive),
+                     "pre_restore_backup": backup,
+                     "moved": [], "installed": []}
+            write_journal(journal, state)
             moved = []
             installed = []
             try:
@@ -186,8 +236,13 @@ def run():
                     if (target / name).exists():
                         os.replace(target / name, original / name)
                         moved.append(name)
+                        state["moved"] = list(moved)
+                        write_journal(journal, state)
                     os.replace(incoming / name, target / name)
                     installed.append(name)
+                    state["installed"] = list(installed)
+                    write_journal(journal, state)
+                    fsync_dir(target)
             except BaseException:
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -201,12 +256,19 @@ def run():
                     for name in moved:
                         os.replace(original / name, target / name)
                 except BaseException:
+                    # Keep the journal: rollback itself was interrupted
+                    # or incomplete and the next run must not proceed
+                    # as if nothing happened.
                     recovery = Path(tempfile.mkdtemp(prefix='whiteprivatedns-restore-recovery-', dir=target.parent))
                     os.replace(original, recovery / 'original')
                     print('Rollback incomplete. Original files retained at: ' + str(recovery), file=sys.stderr)
                     print('Complete pre-restore archive: ' + backup, file=sys.stderr)
                     raise
+                journal.unlink(missing_ok=True)
+                fsync_dir(journal.parent)
                 raise
+            journal.unlink(missing_ok=True)
+            fsync_dir(journal.parent)
         print('Restore complete. Database and key were both restored; retain backups until the application has been checked.')
         if not data_only:
             print('WhitePrivateDns is STOPPED. Check restored domains, ports and firewall rules, then run: systemctl start whiteprivatedns')

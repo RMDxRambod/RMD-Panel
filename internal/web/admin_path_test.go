@@ -132,7 +132,7 @@ func TestAdminPathRegeneration(t *testing.T) {
 		t.Fatalf("the path changed to %q without confirmation", ws.AdminPath())
 	}
 
-	w = post(`{"confirm":true}`)
+	w = post(`{"confirm":true,"current_password":"` + testAdminPassword + `"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("regeneration with confirm = %d, want 200 — body %s", w.Code, w.Body.String())
 	}

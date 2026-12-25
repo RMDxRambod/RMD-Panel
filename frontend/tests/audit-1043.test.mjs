@@ -169,7 +169,8 @@ test('14. downloads check res.ok, toast and lock; backup pass cleared', () => {
   assert.match(bot, /if \(!res\.ok\)/)
   assert.match(bot, /CSV download failed/)
   assert.match(bot, /disabled=\{csvBusy\}/)
-  assert.match(bot, /Backup download failed/)
+  // Sales backup export is reauth-gated now; errors show in ReauthModal.
+  assert.match(bot, /action: 'backup_export',\s*data: \{ \.\.\.r \}/)
   assert.match(backup, /if \(!res\.ok\)/)
   assert.match(backup, /setBackupPass\(''\)/)
   assert.match(backup, /disabled=\{exportBusy\}/)

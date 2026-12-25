@@ -429,7 +429,7 @@ func TestTOTPEnableDisableSpendCode(t *testing.T) {
 	tok := bearerFor(t, h)
 	secret := enrollAndEnable(t, h, tok)
 	enableCode := codeFor(t, secret, totpStepStart().Add(-30*time.Second))
-	if ws.totpReplay.spend(enableCode) {
+	if ws.totpReplay.spendFor("admin", enableCode) {
 		t.Fatal("enable code was not spent; it can be replayed at login")
 	}
 	if w := loginWithCode(t, h, "admin", testAdminPassword, enableCode); w.Code != http.StatusUnauthorized {
@@ -449,7 +449,7 @@ func TestTOTPEnableDisableSpendCode(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("disable = %d — %s", w.Code, w.Body.String())
 	}
-	if ws.totpReplay.spend(disableCode) {
+	if ws.totpReplay.spendFor("admin", disableCode) {
 		t.Fatal("disable code was not spent")
 	}
 }

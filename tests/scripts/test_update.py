@@ -88,7 +88,7 @@ class UpdateTests(unittest.TestCase):
 
     def _write_checksums(self):
         digest = hashlib.sha256((self.release / "binary").read_bytes()).hexdigest()
-        (self.release / "checksums.txt").write_text(f"{digest}  whiteprivatedns-linux-amd64\n")
+        (self.release / "SHA256SUMS.txt").write_text(f"{digest}  rmd-panel-linux-amd64\n")
 
     def _write_stubs(self):
         curl = self.stubs / "curl"
@@ -102,9 +102,9 @@ while (($#)); do
 done
 printf '%s\\n' "$url" >> "$FAKE_STATE_DIR/urls"
 case "$url" in
-    */whiteprivatedns-linux-amd64) cp "$FAKE_RELEASE_DIR/binary" "$out" ;;
-    */checksums.txt) cp "$FAKE_RELEASE_DIR/checksums.txt" "$out" ;;
-    */offline-bundle/version.json) cp "$FAKE_RELEASE_DIR/version.json" "$out" ;;
+    */rmd-panel-linux-amd64) cp "$FAKE_RELEASE_DIR/binary" "$out" ;;
+    */SHA256SUMS.txt) cp "$FAKE_RELEASE_DIR/SHA256SUMS.txt" "$out" ;;
+    */version.json) cp "$FAKE_RELEASE_DIR/version.json" "$out" ;;
     *) exit 22 ;;
 esac
 """)
@@ -191,7 +191,7 @@ esac
         self.assert_user_data_unchanged()
 
     def test_bad_checksum_never_stops_or_replaces_install(self):
-        (self.release / "checksums.txt").write_text("0" * 64 + "  whiteprivatedns-linux-amd64\n")
+        (self.release / "SHA256SUMS.txt").write_text("0" * 64 + "  rmd-panel-linux-amd64\n")
         result = self.run_update()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("SHA-256 mismatch", result.stderr)
@@ -223,7 +223,7 @@ esac
         self.assertTrue((self.state / "active").exists())
 
     def test_wrong_version_metadata_rejected_before_stop(self):
-        (self.release / "version.json").write_text(json.dumps({"version": "2.2.0", "channel": "beta.99"}))
+        (self.release / "version.json").write_text(json.dumps({"version": "2.2.0", "channel": "beta.99", "codename": "WhitePrivateDns"}))
         result = self.run_update()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Version metadata reports", result.stderr)

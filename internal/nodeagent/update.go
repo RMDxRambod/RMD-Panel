@@ -14,9 +14,12 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"whiteprivatedns/internal/version"
 )
 
 // UpdateDirective is a panel-pushed node update: download the binary
@@ -62,12 +65,18 @@ func (c *InstanceConfig) failedUpdateMeta() string {
 	return filepath.Join(c.DataDir, "update-failed.json")
 }
 
-func (c *InstanceConfig) recordFailedUpdate(meta stagedUpdate) {
+func (c *InstanceConfig) recordFailedUpdate(meta stagedUpdate) error {
 	raw, err := json.Marshal(meta)
-	if err == nil {
-		_ = writeFileAtomic(c.failedUpdateMeta(), raw, 0o644)
+	if err != nil {
+		return err
 	}
+	return writeFileAtomic(c.failedUpdateMeta(), raw, 0o644)
 }
+
+// runningVersion is the version of this process; anti-downgrade is
+// measured against it, not only against a previously applied
+// update record (a fresh install has no record). Var for tests.
+var runningVersion = func() string { return version.Get().Version }
 
 // officialUpdatePrefix is the ONLY download source a panel-pushed
 // update may use. The node usually belongs to a node seller while
@@ -79,7 +88,7 @@ func (c *InstanceConfig) recordFailedUpdate(meta stagedUpdate) {
 // (A var so tests can point it at a local TLS server.)
 var officialUpdatePrefix = "https://github.com/RMDxRambod/RMD-Panel/releases/download/"
 
-func validateUpdateURL(raw string) error {
+func validateUpdateURL(raw, wantVersion string) error {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" ||
 		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -88,10 +97,25 @@ func validateUpdateURL(raw string) error {
 	if !strings.HasPrefix(raw, officialUpdatePrefix) {
 		return fmt.Errorf("update URL must be an official RMD release asset")
 	}
-	base := path.Base(parsed.Path)
-	if base != "rmd-panel-linux-amd64" && base != "rmd-panel-linux-arm64" {
+	// Bind URL to directive: tag segment must be exactly this
+	// version and asset exactly this architecture. Otherwise a
+	// panel could label an old/wrong-arch binary as a new release.
+	rest := strings.TrimPrefix(raw, officialUpdatePrefix)
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 {
 		return fmt.Errorf("update URL must be an official RMD release asset")
 	}
+	tag := strings.TrimPrefix(strings.TrimSpace(wantVersion), "v")
+	if parts[0] != "v"+tag {
+		return fmt.Errorf("update URL tag %q does not match version %q", parts[0], wantVersion)
+	}
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return fmt.Errorf("node updates unsupported on architecture %s", runtime.GOARCH)
+	}
+	if parts[1] != "rmd-panel-linux-"+runtime.GOARCH {
+		return fmt.Errorf("update asset %q is not for architecture %s", parts[1], runtime.GOARCH)
+	}
+	_ = path.Base
 	return nil
 }
 
@@ -169,11 +193,18 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	// the staged binary and its metadata.
 	a.updateMu.Lock()
 	defer a.updateMu.Unlock()
-	if err := validateUpdateURL(d.URL); err != nil {
+	if err := validateUpdateURL(d.URL, d.Version); err != nil {
 		return "", err
 	}
 	if _, ok := parseUpdateVersion(d.Version); !ok {
 		return "", fmt.Errorf("update version %q is not a release version", d.Version)
+	}
+	// Anti-downgrade vs the RUNNING binary first (fresh installs
+	// have no applied record to compare with).
+	if rv := runningVersion(); rv != "" {
+		if _, ok := parseUpdateVersion(rv); ok && !updateVersionNewer(d.Version, rv) {
+			return "", fmt.Errorf("update %s is not newer than running %s; downgrade refused", d.Version, rv)
+		}
 	}
 	// Anti-downgrade: once an update has been applied, a panel may
 	// only push a strictly newer release.
@@ -285,6 +316,9 @@ func (a *Agent) stageUpdate(ctx context.Context,
 			"checksum mismatch (got %s, want %s); staged update discarded",
 			got[:12], want[:12])
 	}
+	if err := checkELFArch(tmpName); err != nil {
+		return "", err
+	}
 	if err := os.Rename(tmpName,
 		a.cfg.stagedUpdateBinary()); err != nil {
 		return "", err
@@ -395,4 +429,27 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
 	w.written += int64(n)
 	return n, err
+}
+
+// checkELFArch verifies staged bytes are an ELF for this arch, so
+// a mislabelled asset fails at staging, not at exec after swap.
+func checkELFArch(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hdr := make([]byte, 20)
+	if _, err := io.ReadFull(f, hdr); err != nil {
+		return fmt.Errorf("staged update is not an executable binary")
+	}
+	if hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F' {
+		return fmt.Errorf("staged update is not an ELF binary")
+	}
+	machine := uint16(hdr[18]) | uint16(hdr[19])<<8
+	want := map[string]uint16{"amd64": 62, "arm64": 183}[runtime.GOARCH]
+	if want == 0 || machine != want {
+		return fmt.Errorf("staged update architecture mismatch (ELF machine %d, want %s)", machine, runtime.GOARCH)
+	}
+	return nil
 }

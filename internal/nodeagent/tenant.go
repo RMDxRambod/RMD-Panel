@@ -151,6 +151,14 @@ func (t *tenantRuntime) remoteSnapshot() RemoteTenant {
 	return t.remote
 }
 
+// setEnabled flips the tenant switch without touching stored
+// clients (failed-first-apply rollback path).
+func (t *tenantRuntime) setEnabled(enabled bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.enabled = enabled
+}
+
 func (t *tenantRuntime) isEnabled() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -378,7 +386,11 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 				c.TrafficResetAnchor = now
 			}
 		}
-		if !resetApplied && rc.TrafficUsedBytes != nil && *rc.TrafficUsedBytes > c.TrafficUsedBytes {
+		// A local cycle reset stamps TrafficManualResetAt newer
+		// than the panel's snapshot stamp: the panel figure is
+		// pre-reset and adopting it resurrects the old total.
+		localResetNewer := old != nil && old.TrafficManualResetAt > int64(rc.TrafficResetAt)
+		if !resetApplied && !localResetNewer && rc.TrafficUsedBytes != nil && *rc.TrafficUsedBytes > c.TrafficUsedBytes {
 			// (Skipped entirely on the snapshot that applied a
 			// reset: its usage figure may be the pre-reset total
 			// a stale heartbeat reported, and adopting it would
@@ -409,6 +421,11 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 		for i := range clients {
 			sum += clients[i].TrafficUsedBytes
 		}
+		// Never let a sync shrink the baseline: deleting a client
+		// must not refund its historical usage against the cap.
+		if prev := t.trafficUsedApprox(); prev > sum {
+			sum = prev
+		}
 		t.baselineUsed.Store(sum)
 		t.baselineRelay.Store(t.relayBytes.Load())
 	}
@@ -429,6 +446,10 @@ func (t *tenantRuntime) capBytes() uint64 {
 }
 
 // trafficUsedApprox is the tenant's aggregate usage for cap/heartbeat.
+// The persisted ledger total is the floor: it includes anonymous
+// (allow_all) relay bytes and bytes of since-deleted clients, both
+// of which the client-sum baseline used to drop — the cap was
+// systematically under-counted.
 func (t *tenantRuntime) trafficUsedApprox() uint64 {
 	relay := t.relayBytes.Load()
 	base := t.baselineRelay.Load()
@@ -436,7 +457,11 @@ func (t *tenantRuntime) trafficUsedApprox() uint64 {
 	if relay > base {
 		since = relay - base
 	}
-	return t.baselineUsed.Load() + since
+	used := t.baselineUsed.Load() + since
+	if ledger := t.usageLedger.snapshot().Total; ledger > used {
+		used = ledger
+	}
+	return used
 }
 
 func (t *tenantRuntime) capExceeded() bool {
@@ -543,6 +568,7 @@ func (t *tenantRuntime) usage() TenantUsage {
 				Enabled:          c.Enabled,
 				AllowedIPs:       append([]string(nil), c.AllowedIPs...),
 				MaxClients:       c.MaxClients,
+				TrafficResetAt:   c.TrafficManualResetAt,
 			}
 			if !c.ExpiresAt.IsZero() {
 				cu.ExpiresAt = c.ExpiresAt.Unix()

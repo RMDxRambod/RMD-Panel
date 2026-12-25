@@ -2,8 +2,9 @@ import { App, Button, Card, Collapse, Input, InputNumber, Space, Switch, Typogra
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, downloadBlob, getToken, post, request, throwIf401 } from '../../../api/client'
-import { errText, useSeedOnStoredChange } from '../../../lib/panel'
+import { api, downloadBlob, friendlyApiError, getToken, post, request, throwIf401 } from '../../../api/client'
+import { useSeedOnStoredChange } from '../../../lib/panel'
+import ReauthModal, { type Reauth } from '../../../components/ReauthModal'
 import { LoadError } from '../../../components/ui'
 
 // Encrypted backup + Telegram backup bot (Settings > Backup).
@@ -44,13 +45,22 @@ export default function BackupSection() {
     (key) => (key === 'recipient' ? bbRecipient : bbInterval),
   )
   const [exportBusy, setExportBusy] = useState(false)
+  // Every backup action is sensitive server-side (current_password +
+  // TOTP when on); the pending action waits here for ReauthModal.
+  const [reauthFor, setReauthFor] = useState<{
+    title: string
+    danger?: boolean
+    run: (r: Reauth) => Promise<void>
+  } | null>(null)
+  const askReauth = (title: string, run: (r: Reauth) => Promise<void>, danger = false) =>
+    setReauthFor({ title, run, danger })
   const sendNow = useMutation({
-    mutationFn: () => post('/api/settings/backup-bot/send', {}),
+    mutationFn: (r: Reauth) => post('/api/settings/backup-bot/send', { ...r }),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ['backup-bot'] })
       void message.success(L('Done', 'انجام شد'))
     },
-    onError: (e) => void message.error(errText(e, 'Failed')),
+    // Errors surface inside ReauthModal.
   })
   const backupAct = useMutation({
     mutationFn: async (fn: () => Promise<unknown>) => fn(),
@@ -58,41 +68,36 @@ export default function BackupSection() {
       await qc.invalidateQueries({ queryKey: ['backup-bot'] })
       void message.success(L('Done', 'انجام شد'))
     },
-    onError: (e) => void message.error(errText(e, 'Failed')),
   })
 
-  const exportBackup = async () => {
+  const exportBackup = async (r: Reauth) => {
     if (exportBusy) return
-    if (backupPass.length < 10) {
-      void message.error(L('Backup passphrase must be at least 10 characters', 'رمز بکاپ باید حداقل ۱۰ نویسه باشد'))
-      return
-    }
     setExportBusy(true)
     try {
       const res = await fetch(api('/api/settings/backup/export'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
-        body: JSON.stringify({ passphrase: backupPass }),
+        body: JSON.stringify({ passphrase: backupPass, ...r }),
       })
-      throwIf401(res)
       if (!res.ok) {
-        void message.error((await res.json().catch(() => ({})))?.error ?? L('Backup download failed', 'دانلود بکاپ انجام نشد'))
-        return
+        const body = await res.json().catch(() => null)
+        const raw = typeof body?.error === 'string' ? body.error : ''
+        // Wrong reauth password is a 401 too, but the session is
+        // alive — only a plain 401 announces an expired session.
+        if (res.status === 401 && !/reauth/i.test(raw)) throwIf401(res)
+        throw new Error(friendlyApiError(raw, res.status))
       }
       // A 200 with a JSON/HTML body is an error page, not a backup:
       // never save it as .enc and call it a download.
       const type = res.headers.get('content-type') ?? ''
       if (type.includes('application/json') || type.includes('text/html')) {
         const body = await res.json().catch(() => null)
-        void message.error(body?.error ?? L('Backup download failed', 'دانلود بکاپ انجام نشد'))
-        return
+        throw new Error(friendlyApiError(body?.error ?? '', res.status))
       }
       const blob = await res.blob()
       if (blob.size === 0) throw new Error(L('Backup download failed', 'دانلود بکاپ انجام نشد'))
       downloadBlob(blob, 'rmd-panel-backup.enc')
       setBackupPass('')
-    } catch (e) {
-      void message.error(errText(e, L('Backup download failed', 'دانلود بکاپ انجام نشد')))
     } finally {
       setExportBusy(false)
     }
@@ -103,7 +108,7 @@ export default function BackupSection() {
     if (restoreFileInput.current) restoreFileInput.current.value = ''
   }
   const restore = useMutation({
-    mutationFn: async ({ file, passphrase }: { file: File; passphrase: string }) => {
+    mutationFn: async ({ file, passphrase, reauth }: { file: File; passphrase: string; reauth: Reauth }) => {
       if (file.size > 32 * 1024 * 1024) {
         throw new Error(L('Backup file is too large (max 32 MiB)', 'فایل بکاپ بیش از حد بزرگ است (حداکثر ۳۲ مگابایت)'))
       }
@@ -113,7 +118,7 @@ export default function BackupSection() {
       } catch {
         throw new Error(L('This file is not a valid backup', 'این فایل بکاپ معتبری نیست'))
       }
-      return post<{ note: string }>('/api/settings/backup/restore', { passphrase, archive })
+      return post<{ note: string }>('/api/settings/backup/restore', { passphrase, archive, ...reauth })
     },
     onSuccess: async () => {
       // Restored data replaces users/resellers/settings wholesale:
@@ -121,7 +126,8 @@ export default function BackupSection() {
       await qc.invalidateQueries()
       void message.success(L('Backup restored. Panel data was replaced; sign in again if asked.', 'بکاپ بازیابی شد و داده‌های پنل جایگزین شدند؛ اگر خواسته شد دوباره وارد شوید.'))
     },
-    onError: (e) => void message.error(errText(e, L('Restore failed', 'بازیابی انجام نشد'))),
+    // Errors surface inside ReauthModal; the stashed file/passphrase
+    // in the pending action let a wrong password be retried.
     // Whatever the outcome, the chosen file and passphrase do not linger.
     onSettled: clearRestoreInputs,
   })
@@ -149,12 +155,12 @@ export default function BackupSection() {
       okText: L('Yes, restore and overwrite', 'بله، بازیابی و جایگزین کن'),
       okButtonProps: { danger: true },
       cancelText: L('Cancel', 'انصراف'),
-      onOk: async () => {
-        try {
-          await restore.mutateAsync({ file, passphrase })
-        } catch {
-          // Error already toasted by the mutation; close the confirm.
-        }
+      onOk: () => {
+        askReauth(
+          L('Restore this backup?', 'این بکاپ بازیابی شود؟'),
+          async (r) => { await restore.mutateAsync({ file, passphrase, reauth: r }) },
+          true,
+        )
       },
       onCancel: clearRestoreInputs,
     })
@@ -175,7 +181,7 @@ export default function BackupSection() {
             L('Backup passphrase (min 10 chars)', 'رمز بکاپ (حداقل ۱۰ نویسه)'),
             <Space.Compact style={{ width: '100%' }}>
               <Input.Password value={backupPass} disabled={exportBusy} onChange={(e) => setBackupPass(e.target.value)} />
-              <Button loading={exportBusy} disabled={exportBusy || backupPass.length < 10} onClick={() => void exportBackup()}>{L('Download backup', 'دانلود بکاپ')}</Button>
+              <Button loading={exportBusy} disabled={exportBusy || backupPass.length < 10} onClick={() => askReauth(L('Download backup', 'دانلود بکاپ'), exportBackup)}>{L('Download backup', 'دانلود بکاپ')}</Button>
             </Space.Compact>,
           )}
           {field(
@@ -216,7 +222,11 @@ export default function BackupSection() {
               onChange={(enabled) => {
                 // Toggle only: unsaved recipient/interval edits are
                 // saved by the Save button, never smuggled by a switch.
-                if (!backupAct.isPending) backupAct.mutate(() => post('/api/settings/backup-bot', { enabled }))
+                if (!backupAct.isPending)
+                  askReauth(
+                    enabled ? L('Enable backup bot', 'فعال‌کردن ربات بکاپ') : L('Disable backup bot', 'غیرفعال‌کردن ربات بکاپ'),
+                    async (r) => { await backupAct.mutateAsync(() => post('/api/settings/backup-bot', { enabled, ...r })) },
+                  )
               }}
             />
             <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
@@ -229,7 +239,7 @@ export default function BackupSection() {
                   : L('manager not connected', 'مدیر تلگرام وصل نیست')}{' '}
               · {L('every', 'هر')}{' '}
               {backupBot.data?.interval_hours ?? 24}h
-              {backupBot.data?.last_error ? ` · ${backupBot.data.last_error}` : ''}
+              {backupBot.data?.last_error ? ` · ${friendlyApiError(backupBot.data.last_error)}` : ''}
             </Typography.Text>
           </div>
           {field(
@@ -280,30 +290,49 @@ export default function BackupSection() {
               type="primary"
               loading={backupAct.isPending}
               disabled={backupAct.isPending || (bbPass.length > 0 && bbPass.length < 10)}
-              onClick={() =>
-                backupAct.mutate(async () => {
-                  const r = await post('/api/settings/backup-bot', {
-                    enabled: backupBot.data?.enabled ?? false,
-                    token: bbToken,
-                    recipient: bbRecipient,
-                    interval_hours: bbInterval,
-                    passphrase: bbPass,
+              onClick={() => {
+                const payload = {
+                  enabled: backupBot.data?.enabled ?? false,
+                  token: bbToken,
+                  recipient: bbRecipient,
+                  interval_hours: bbInterval,
+                  passphrase: bbPass,
+                }
+                askReauth(L('Save backup bot', 'ذخیره ربات بکاپ'), async (r) => {
+                  await backupAct.mutateAsync(async () => {
+                    const out = await post('/api/settings/backup-bot', { ...payload, ...r })
+                    setBbToken('')
+                    setBbPass('')
+                    return out
                   })
-                  setBbToken('')
-                  setBbPass('')
-                  return r
                 })
-              }
+              }}
             >
               {L('Save backup bot', 'ذخیره ربات بکاپ')}
             </Button>
-            <Button loading={sendNow.isPending} disabled={sendNow.isPending} onClick={() => { if (!sendNow.isPending) sendNow.mutate() }}>
+            <Button loading={sendNow.isPending} disabled={sendNow.isPending} onClick={() => { if (!sendNow.isPending) askReauth(L('Send backup now', 'ارسال بکاپ الان'), async (r) => { await sendNow.mutateAsync(r) }) }}>
               {L('Send backup now', 'ارسال بکاپ الان')}
             </Button>
           </Space>
         </div>
         </fieldset>
       </Card>
+      <ReauthModal
+        open={!!reauthFor}
+        danger={reauthFor?.danger}
+        title={reauthFor?.title ?? ''}
+        body={L(
+          'Backup actions need your current password (and the two-factor code when it is on).',
+          'برای کارهای بکاپ، رمز فعلی‌تان لازم است (و کد دومرحله‌ای اگر فعال باشد).',
+        )}
+        okText={L('Confirm', 'تأیید')}
+        onCancel={() => setReauthFor(null)}
+        onSubmit={async (r) => {
+          if (!reauthFor) return
+          await reauthFor.run(r)
+          setReauthFor(null)
+        }}
+      />
     </Space>
   )
 }

@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -346,6 +347,7 @@ class Round3Test(unittest.TestCase):
     # 9 -----------------------------------------------------------
     def test_update_rollback_sync_and_cache(self):
         tmp = tempfile.mkdtemp(prefix="rmd-update-test-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         install = os.path.join(tmp, "panel-host")
         os.makedirs(os.path.join(install, "assets"))
         for name in master._UPDATE_CORE_MODULES:

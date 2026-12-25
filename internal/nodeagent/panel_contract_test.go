@@ -134,9 +134,13 @@ func TestPanelConfigNormalizeTenantsClients(t *testing.T) {
 	if tenant.Clients[1].IsEnabled() {
 		t.Fatal("disabled client parsed as enabled")
 	}
-	// Wider CIDR must be rejected, never widened to a range.
+	// Wider CIDR must be dropped, never widened to a range.
 	cfg.Tenants[0].Clients[0].AllowedIPs = []string{"203.0.113.0/24"}
-	if _, err := cfg.normalize("gw-uuid-1", ModeGateway); err == nil {
-		t.Fatal("wider CIDR accepted as allowed_ip")
+	normCIDR, err := cfg.normalize("gw-uuid-1", ModeGateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(normCIDR.tenants[0].Clients[0].AllowedIPs) != 0 {
+		t.Fatalf("wider CIDR kept as allowed_ip: %v", normCIDR.tenants[0].Clients[0].AllowedIPs)
 	}
 }

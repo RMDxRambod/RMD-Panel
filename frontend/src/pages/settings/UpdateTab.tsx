@@ -2,7 +2,7 @@ import { Alert, App, Button, Card, Descriptions, Space, Switch, Typography } fro
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { post, request } from '../../api/client'
+import { friendlyApiError, post, request } from '../../api/client'
 import type { UpdateStatus } from '../../api/types'
 import ReauthModal, { type Reauth } from '../../components/ReauthModal'
 import { waitForRestart } from '../../layout/UpdateBanner'
@@ -33,7 +33,10 @@ export default function UpdateTab() {
     onSuccess: () => {
       setRollbackOpen(false)
       setBusy(true)
-      waitForRestart(() => setBusy(false))
+      waitForRestart(() => {
+        setBusy(false)
+        void message.error(t('settings.update.slow'))
+      })
     },
     onError: (e) => void message.error(errText(e, t('shared.failed'))),
   })
@@ -77,7 +80,7 @@ export default function UpdateTab() {
             </Descriptions.Item>
             {st.checked_at && st.checked_at.slice(0, 4) !== '0001' && <Descriptions.Item label={t('settings.update.checkedAt')}>{new Date(st.checked_at).toLocaleString()}</Descriptions.Item>}
           </Descriptions>
-          {st.error && <Alert type="warning" showIcon title={st.error} />}
+          {st.error && <Alert type="warning" showIcon title={friendlyApiError(st.error)} />}
           {busy && <Alert type="info" showIcon title={t('update.updating')} />}
           {st.available ? (
             <Alert
@@ -95,7 +98,7 @@ export default function UpdateTab() {
           ) : (
             !st.error && <Typography.Text type="secondary">{t('settings.update.upToDate')}</Typography.Text>
           )}
-          {st.available && !st.can_apply && st.blocked_reason && <Alert type="warning" showIcon title={st.blocked_reason} />}
+          {st.available && !st.can_apply && st.blocked_reason && <Alert type="warning" showIcon title={friendlyApiError(st.blocked_reason)} />}
           {settings.error && !settings.data && (
             <LoadError error={settings.error} onRetry={() => void settings.refetch()} />
           )}

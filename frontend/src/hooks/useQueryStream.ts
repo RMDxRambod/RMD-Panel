@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, post } from '../api/client'
+import { api, post, ApiError } from '../api/client'
 
 // One DNS query as internal/database QueryLogItem serialises it.
 export interface QueryItem {
@@ -88,7 +88,13 @@ export function useQueryStream(held: boolean) {
         const { ticket } = await post<{ ticket: string }>('/api/auth/sse-ticket', {})
         if (closed || gen !== generation) return
         es = new EventSource(`${api('/events/stream')}?ticket=${encodeURIComponent(ticket)}`)
-      } catch {
+      } catch (e) {
+        // Dead session: stop hammering the ticket endpoint; the
+        // session-expired warning already tells the operator.
+        if (e instanceof ApiError && e.status === 401) {
+          setStatus('reconnecting')
+          return
+        }
         scheduleRetry(gen)
         return
       }

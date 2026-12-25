@@ -12,6 +12,7 @@ package web
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -64,7 +65,12 @@ func (ws *WebServer) verifyAdminPassword(username, password string) (ok bool, we
 	passMatch := crypto.VerifyPassword(adminPass, password)
 	<-ws.kdfGate
 
-	userMatch := subtle.ConstantTimeCompare([]byte(username), []byte(adminUser)) == 1
+	// Hash both names first: ConstantTimeCompare on raw strings
+	// returns early on length mismatch, leaking the username
+	// length through timing.
+	userHash := sha256.Sum256([]byte(username))
+	adminHash := sha256.Sum256([]byte(adminUser))
+	userMatch := subtle.ConstantTimeCompare(userHash[:], adminHash[:]) == 1
 	return userMatch && passMatch, weak
 }
 
@@ -86,6 +92,58 @@ func (ws *WebServer) reauthCurrentPassword(password string) bool {
 func (ws *WebServer) adminPasswordNeedsAttention() bool {
 	_, verifier, weak := ws.settings.AdminCredentials()
 	return weak || !crypto.IsPasswordHash(verifier)
+}
+
+func (ws *WebServer) reauthTracker() *service.LoginAttemptTracker {
+	ws.reauthLimiterOnce.Do(func() {
+		if ws.reauthLimiter == nil {
+			ws.reauthLimiter = service.NewLoginAttemptTrackerWithLimit(10)
+		}
+	})
+	return ws.reauthLimiter
+}
+
+// requireSensitiveReauth gates a sensitive action (backup
+// export/restore, admin-path regeneration, admin management,
+// backup-bot changes) behind the caller's OWN current password
+// plus TOTP when enrolled (primary: panel TOTP; additional
+// admin: their own TOTP). Guesses are rate-limited per
+// address+account. Returns false after writing the refusal.
+func (ws *WebServer) requireSensitiveReauth(w http.ResponseWriter, r *http.Request, password, code string) bool {
+	identity := ws.sessionIdentity(r)
+	key := "reauth:" + netutil.ClientIP(r) + ":" + identity.Username
+	tracker := ws.reauthTracker()
+	if tracker.IsBlocked(key) {
+		httpx.WriteJSONError(w, http.StatusTooManyRequests,
+			"Too many failed re-authentication attempts; try again later")
+		return false
+	}
+	ok := false
+	if identity.Primary {
+		ok = ws.reauthCurrentPassword(password)
+		if ok && ws.authSettings.TOTPEnabledNow() {
+			ok = auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), strings.TrimSpace(code)) &&
+				ws.totpReplay.spendFor(identity.Username, strings.TrimSpace(code))
+		}
+	} else {
+		if _, found := ws.verifyPanelAdmin(identity.Username, password); found {
+			ok = true
+			if secret, enabled := ws.panelAdminTOTP(identity.Username); enabled {
+				ok = auth.ValidateTOTP(secret, strings.TrimSpace(code)) &&
+					ws.totpReplay.spendFor(identity.Username, strings.TrimSpace(code))
+			}
+		}
+	}
+	if !ok {
+		if strings.TrimSpace(password) != "" {
+			tracker.RecordFailure(key)
+		}
+		httpx.WriteJSONError(w, http.StatusUnauthorized,
+			"reauth_required: current_password (and two-factor code when enabled) is required for this action")
+		return false
+	}
+	tracker.RecordSuccess(key)
+	return true
 }
 
 // requireAuth gates dashboard APIs behind a valid session token (Bearer header
@@ -287,8 +345,11 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Additional panel accounts (admin/operator/viewer) with their own
 	// passwords. LDAP-only mode stays primary-only, as before.
-	if !ok && mode != "ldap" {
-		if account, found := ws.verifyPanelAdmin(req.Username, req.Password); found {
+	// The check runs even when the primary already matched, so
+	// response timing does not reveal which account class a
+	// username belongs to.
+	if mode != "ldap" {
+		if account, found := ws.verifyPanelAdmin(req.Username, req.Password); found && !ok {
 			ok = true
 			weak = false
 			identity = service.SessionIdentity{Username: account.Username, Role: account.Role}
@@ -310,15 +371,21 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// credential has already verified, so an unauthenticated prober learns
 	// nothing they could not learn by guessing the password correctly.
 	twofactorRequired := false
-	// The enrolled TOTP secret belongs to the primary account; additional
-	// accounts authenticate with their own password only.
-	if ok && identity.Primary && ws.authSettings.TOTPEnabledNow() {
-		code := strings.TrimSpace(req.Code)
-		// The replay guard makes the login code single-use too: a code
-		// captured at login must not also authorise a rotation or an unlock.
-		if !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) || !ws.totpReplay.spend(code) {
-			ok = false
-			twofactorRequired = true
+	if ok {
+		// Primary: panel TOTP. Additional admin: their own TOTP
+		// when enrolled (per-account, round 4).
+		secret, totpOn := "", false
+		if identity.Primary && ws.authSettings.TOTPEnabledNow() {
+			secret, totpOn = ws.authSettings.GetTOTPSecret(), true
+		} else if !identity.Primary {
+			secret, totpOn = ws.panelAdminTOTP(identity.Username)
+		}
+		if totpOn {
+			code := strings.TrimSpace(req.Code)
+			if !auth.ValidateTOTP(secret, code) || !ws.totpReplay.spendFor(identity.Username, code) {
+				ok = false
+				twofactorRequired = true
+			}
 		}
 	}
 
@@ -433,7 +500,14 @@ func (ws *WebServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		"is_default_password": needsAttention,
 		// The dashboard's 2FA prompts key off this; without it the
 		// UI could not tell an enrolled admin from a fresh one.
-		"totp_enabled": ws.authSettings.TOTPEnabledNow(),
+		"totp_enabled": func() bool {
+			if identity.Primary {
+				return ws.authSettings.TOTPEnabledNow()
+			}
+			_, on := ws.panelAdminTOTP(identity.Username)
+			return on
+		}(),
+		"totp_scope": "per-account",
 	})
 }
 
@@ -467,7 +541,7 @@ func (ws *WebServer) handleConfigServer(w http.ResponseWriter, r *http.Request) 
 	}
 	// Second factor, checked before the re-auth KDF so a wrong code costs the
 	// attacker nothing but the request itself.
-	if !ws.totpGate(w, req.Code) {
+	if !ws.totpGate(w, r, req.Code) {
 		return
 	}
 
@@ -628,17 +702,11 @@ func (ws *WebServer) handleRegenerateAPIKey(w http.ResponseWriter, r *http.Reque
 	if r.Body != nil {
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&payload)
 	}
-	if !ws.reauthCurrentPassword(payload.CurrentPassword) {
-		clientIP := netutil.ClientIP(r)
-		log.Printf("[Web] Rejected API key rotation from %s: current password did not match", clientIP)
-		httpx.WriteJSONError(w, http.StatusForbidden, "Current password is incorrect")
-		return
-	}
 	code := r.URL.Query().Get("code")
 	if payload.Code != "" {
 		code = payload.Code
 	}
-	if !ws.totpGate(w, code) {
+	if !ws.requireSensitiveReauth(w, r, payload.CurrentPassword, code) {
 		return
 	}
 
@@ -691,7 +759,9 @@ func (ws *WebServer) handleRegenerateAdminPath(w http.ResponseWriter, r *http.Re
 
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req struct {
-		Confirm bool `json:"confirm"`
+		Confirm         bool   `json:"confirm"`
+		CurrentPassword string `json:"current_password"`
+		Code            string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Confirm {
 		httpx.WriteJSONError(w, http.StatusBadRequest,
@@ -699,6 +769,9 @@ func (ws *WebServer) handleRegenerateAdminPath(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
+		return
+	}
 	newPath := GenerateAdminPath()
 
 	// UpdateAndPersist rolls the field back if the database write fails, so the
@@ -878,7 +951,7 @@ func (ws *WebServer) handleAuthUnlock(w http.ResponseWriter, r *http.Request) {
 	}
 	// Second factor first: a stolen dashboard session must not be able to
 	// unlock brute-force attempts against itself.
-	if !ws.totpGate(w, req.Code) {
+	if !ws.totpGate(w, r, req.Code) {
 		return
 	}
 

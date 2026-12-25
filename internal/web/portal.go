@@ -687,29 +687,39 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		data.ServerDNS = "127.0.0.1"
 	}
 
-	// A reseller's assigned subscription theme (and its own slogan /
-	// neon) wins over the panel-wide theme on its users' pages.
-	if client != nil && client.OwnerResellerID != "" && ws.db != nil {
-		if reseller, err := ws.db.GetReseller(client.OwnerResellerID); err == nil {
-			if css := ws.resellerThemeCSS(reseller); css != "" {
-				data.ThemeCSS = wrapThemeCSS(css)
-			}
-			if reseller.SubSlogan != "" {
+	// A reseller-owned client NEVER sees master branding — title,
+	// slogan, neon, theme CSS or logo — even when the reseller
+	// record is gone (deleted reseller: the old code skipped this
+	// whole block and rendered the master brand) and even when
+	// the reseller set a brand name but no slogan/neon/theme
+	// (master values used to leak through the gaps). Start from
+	// neutral, then layer only the reseller's own branding.
+	if client != nil && client.OwnerResellerID != "" {
+		// Subtitle names the master product + version: neutralise.
+		if lang == portalLangFa {
+			data.T.Subtitle = "سرویس دامنه‌شکن کم‌تأخیر"
+		} else {
+			data.T.Subtitle = "Low-Latency Gaming DNS Engine"
+		}
+		data.NeutralBrand = true
+		data.HasLogo = false
+		data.Title = "اشتراک"
+		data.Slogan = ""
+		data.NeonCSS = ""
+		data.ThemeCSS = ""
+		if ws.db != nil {
+			if reseller, err := ws.db.GetReseller(client.OwnerResellerID); err == nil && reseller != nil {
+				if css := ws.resellerThemeCSS(reseller); css != "" {
+					data.ThemeCSS = wrapThemeCSS(css)
+				}
 				data.Slogan = reseller.SubSlogan
-			}
-			if neon := normalizeNeon(reseller.NeonColor); neon != "" {
-				data.NeonCSS = template.HTML("<style>:root{--accent:" + neon +
-					";--neon:" + neon + "}</style>")
-			}
-			// A reseller's buyer must never see the master brand
-			// or logo (the stored logo is the master's).
-			data.NeutralBrand = true
-			data.HasLogo = false
-			if reseller.BrandName != "" {
-				data.Title = reseller.BrandName
-			} else {
-				data.Title = "اشتراک"
-				data.Slogan = reseller.SubSlogan
+				if neon := normalizeNeon(reseller.NeonColor); neon != "" {
+					data.NeonCSS = template.HTML("<style>:root{--accent:" + neon +
+						";--neon:" + neon + "}</style>")
+				}
+				if reseller.BrandName != "" {
+					data.Title = reseller.BrandName
+				}
 			}
 		}
 	}

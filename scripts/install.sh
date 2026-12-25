@@ -93,7 +93,7 @@ spinner_start() {
     SPINNER_PID=$!
     # If the installer dies while a spin is live, take the spinner with it —
     # a leak would keep printing frames into the user's next prompt.
-    trap 'spinner_stop' EXIT
+    trap 'spinner_stop; rm -f "${ONLINE_CONFIG_EXAMPLE:-}" "${ONLINE_RESTORE:-}" "${ONLINE_UNINSTALL:-}" "${ONLINE_VERSION_JSON:-}" "${ONLINE_CHECKSUMS:-}" "${DL_BIN:-}"' EXIT
 }
 spinner_msg() {
     # Update the message under a live spinner (e.g. "issuing certificate..."
@@ -184,15 +184,27 @@ echo -e "  ${GREEN}✓ Architecture detected: ${ARCH} (${BIN_ARCH})${NC}"
 # beta installer pulling from it silently fetches the older stable binary and
 # the install fails deep in the v2.2.0 flow. Both URLs derive from the single
 # ref so the binary and the auxiliary files can never disagree.
-WHITEPRIVATEDNS_REF="${WHITEPRIVATEDNS_REF:-v2.2.0-beta.8}"
+WHITEPRIVATEDNS_REF="${WHITEPRIVATEDNS_REF:-}"
+if [ -z "${WHITEPRIVATEDNS_BINARY:-}" ] && [[ ! "${WHITEPRIVATEDNS_REF}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then
+    echo -e "${RED}[Error] Set WHITEPRIVATEDNS_REF to an exact release tag (for example v1.0.46), or use WHITEPRIVATEDNS_BINARY with this checkout.${NC}"
+    exit 1
+fi
 ONLINE_CONFIG_EXAMPLE="$(mktemp /tmp/whiteprivatedns-cfg.XXXXXX)"
 ONLINE_RESTORE="$(mktemp /tmp/whiteprivatedns-restore.XXXXXX)"
 ONLINE_UNINSTALL="$(mktemp /tmp/whiteprivatedns-uninstall.XXXXXX)"
 ONLINE_VERSION_JSON="$(mktemp /tmp/whiteprivatedns-ver.XXXXXX)"
 ONLINE_CHECKSUMS="$(mktemp /tmp/whiteprivatedns-sums.XXXXXX)"
+trap 'rm -f "${ONLINE_CONFIG_EXAMPLE:-}" "${ONLINE_RESTORE:-}" "${ONLINE_UNINSTALL:-}" "${ONLINE_VERSION_JSON:-}" "${ONLINE_CHECKSUMS:-}" "${DL_BIN:-}"' EXIT
 if [ -n "${WHITEPRIVATEDNS_BINARY:-}" ]; then
-    SOURCE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-    if [ ! -s "${WHITEPRIVATEDNS_BINARY}" ] || [ ! -s "${SOURCE_ROOT}/config.example.json" ] || [ ! -s "${SOURCE_ROOT}/scripts/restore.sh" ] || [ ! -s "${SOURCE_ROOT}/scripts/uninstall.sh" ] || [ ! -s "${SOURCE_ROOT}/offline-bundle/version.json" ]; then
+    # Repo layout (scripts/install.sh) or offline-bundle layout
+    # (install.sh beside config.example.json + scripts/).
+    if [ -f "${SCRIPT_DIR}/config.example.json" ] \
+        && [ -f "${SCRIPT_DIR}/scripts/restore.sh" ]; then
+        SOURCE_ROOT="${SCRIPT_DIR}"
+    else
+        SOURCE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+    fi
+    if [ ! -s "${WHITEPRIVATEDNS_BINARY}" ] || [ ! -s "${SOURCE_ROOT}/config.example.json" ] || [ ! -s "${SOURCE_ROOT}/scripts/restore.sh" ] || [ ! -s "${SOURCE_ROOT}/scripts/uninstall.sh" ] || [ ! -s "${SOURCE_ROOT}/version.json" ]; then
         echo -e "${RED}[Error] The local binary or required files are missing. Build from this checkout first.${NC}"
         exit 1
     fi
@@ -200,27 +212,28 @@ if [ -n "${WHITEPRIVATEDNS_BINARY:-}" ]; then
     cp "${SOURCE_ROOT}/config.example.json" "${ONLINE_CONFIG_EXAMPLE}"
     cp "${SOURCE_ROOT}/scripts/restore.sh" "${ONLINE_RESTORE}"
     cp "${SOURCE_ROOT}/scripts/uninstall.sh" "${ONLINE_UNINSTALL}"
-    cp "${SOURCE_ROOT}/offline-bundle/version.json" "${ONLINE_VERSION_JSON}"
+    cp "${SOURCE_ROOT}/version.json" "${ONLINE_VERSION_JSON}"
 else
     # A renamed checkout must never silently install artifacts from the old
     # upstream release. Set the owner/repository of an actual WhitePrivateDns
     # release explicitly when using the online installer.
-    if [[ ! "${WHITEPRIVATEDNS_REPOSITORY:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-        echo -e "${RED}[Error] Set WHITEPRIVATEDNS_REPOSITORY=owner/repo for a WhitePrivateDns release, or use WHITEPRIVATEDNS_BINARY with this checkout.${NC}"
+    WHITEPRIVATEDNS_REPOSITORY="${WHITEPRIVATEDNS_REPOSITORY:-RMDxRambod/RMD-Panel}"
+    if [[ ! "${WHITEPRIVATEDNS_REPOSITORY}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        echo -e "${RED}[Error] WHITEPRIVATEDNS_REPOSITORY must be owner/repo for a WhitePrivateDns release, or use WHITEPRIVATEDNS_BINARY with this checkout.${NC}"
         exit 1
     fi
     RAW_BASE="https://raw.githubusercontent.com/${WHITEPRIVATEDNS_REPOSITORY}/${WHITEPRIVATEDNS_REF}"
     RELEASE_BASE="https://github.com/${WHITEPRIVATEDNS_REPOSITORY}/releases/download/${WHITEPRIVATEDNS_REF}"
     DL_BIN="$(mktemp /tmp/whiteprivatedns-bin.XXXXXX)"
-    if curl -fL --retry 3 --connect-timeout 10 "${RELEASE_BASE}/whiteprivatedns-linux-${BIN_ARCH}" -o "${DL_BIN}" 2>/dev/null && [ -s "${DL_BIN}" ]; then
-        if ! curl -fsL --retry 3 "${RELEASE_BASE}/checksums.txt" -o "${ONLINE_CHECKSUMS}" || [ ! -s "${ONLINE_CHECKSUMS}" ]; then
+    if curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 "${RELEASE_BASE}/rmd-panel-linux-${BIN_ARCH}" -o "${DL_BIN}" 2>/dev/null && [ -s "${DL_BIN}" ]; then
+        if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RELEASE_BASE}/SHA256SUMS.txt" -o "${ONLINE_CHECKSUMS}" || [ ! -s "${ONLINE_CHECKSUMS}" ]; then
             echo -e "${RED}[Error] Could not download release checksums.${NC}"
             exit 1
         fi
-        EXPECTED_SHA="$(awk -v name="whiteprivatedns-linux-${BIN_ARCH}" '$2 == name {print $1}' "${ONLINE_CHECKSUMS}")"
+        EXPECTED_SHA="$(awk -v name="rmd-panel-linux-${BIN_ARCH}" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == name) print $1 }' "${ONLINE_CHECKSUMS}")"
         ACTUAL_SHA="$(sha256sum "${DL_BIN}" | awk '{print $1}')"
         if [[ ! "${EXPECTED_SHA}" =~ ^[a-fA-F0-9]{64}$ ]] || [ "${EXPECTED_SHA,,}" != "${ACTUAL_SHA,,}" ]; then
-            echo -e "${RED}[Error] Release binary checksum does not match checksums.txt.${NC}"
+            echo -e "${RED}[Error] Release binary checksum does not match SHA256SUMS.txt.${NC}"
             exit 1
         fi
         rm -f "${ONLINE_CHECKSUMS}"
@@ -231,20 +244,49 @@ else
         echo -e "${RED}[Error] Could not download the WhitePrivateDns binary from GitHub Releases.${NC}"
         exit 1
     fi
-    if ! curl -fsL --retry 3 "${RAW_BASE}/config.example.json" -o "${ONLINE_CONFIG_EXAMPLE}" || [ ! -s "${ONLINE_CONFIG_EXAMPLE}" ]; then
+    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RAW_BASE}/config.example.json" -o "${ONLINE_CONFIG_EXAMPLE}" || [ ! -s "${ONLINE_CONFIG_EXAMPLE}" ]; then
         echo -e "${RED}[Error] Could not download config.example.json from ${WHITEPRIVATEDNS_REF}.${NC}"
         exit 1
     fi
-    if ! curl -fsL --retry 3 "${RAW_BASE}/scripts/restore.sh" -o "${ONLINE_RESTORE}" || [ ! -s "${ONLINE_RESTORE}" ]; then
+    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RAW_BASE}/scripts/restore.sh" -o "${ONLINE_RESTORE}" || [ ! -s "${ONLINE_RESTORE}" ]; then
         echo -e "${RED}[Error] Could not download restore.sh from ${WHITEPRIVATEDNS_REF}.${NC}"
         exit 1
     fi
-    if ! curl -fsL --retry 3 "${RAW_BASE}/scripts/uninstall.sh" -o "${ONLINE_UNINSTALL}" || [ ! -s "${ONLINE_UNINSTALL}" ]; then
+    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RAW_BASE}/scripts/uninstall.sh" -o "${ONLINE_UNINSTALL}" || [ ! -s "${ONLINE_UNINSTALL}" ]; then
         echo -e "${RED}[Error] Could not download uninstall.sh from ${WHITEPRIVATEDNS_REF}.${NC}"
         exit 1
     fi
-    curl -fsL --retry 3 "${RAW_BASE}/offline-bundle/version.json" -o "${ONLINE_VERSION_JSON}" 2>/dev/null || true
+    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RAW_BASE}/version.json" -o "${ONLINE_VERSION_JSON}" || [ ! -s "${ONLINE_VERSION_JSON}" ]; then
+        echo -e "${RED}[Error] Could not download version.json from ${WHITEPRIVATEDNS_REF}.${NC}"
+        exit 1
+    fi
 fi
+
+# The binary must report the exact version/codename in version.json
+# (codename is "RMD PANEL" — it contains a space). A mismatched pair
+# would trip the daemon's startup drift check after the wipe below.
+META_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${ONLINE_VERSION_JSON}" | head -n 1)"
+META_CHANNEL="$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${ONLINE_VERSION_JSON}" | head -n 1)"
+META_CODENAME="$(sed -n 's/.*"codename"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${ONLINE_VERSION_JSON}" | head -n 1)"
+if [[ ! "${META_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ ! "${META_CHANNEL}" =~ ^[A-Za-z0-9.-]*$ ]] || [[ ! "${META_CODENAME}" =~ ^[A-Za-z0-9][A-Za-z0-9\ _-]*$ ]]; then
+    echo -e "${RED}[Error] Invalid version.json metadata; nothing was installed.${NC}"
+    exit 1
+fi
+META_REF="v${META_VERSION}"
+[ -n "${META_CHANNEL}" ] && META_REF="${META_REF}-${META_CHANNEL}"
+if [ -n "${WHITEPRIVATEDNS_REF:-}" ] && [ "${META_REF}" != "${WHITEPRIVATEDNS_REF}" ]; then
+    echo -e "${RED}[Error] version.json reports ${META_REF}, expected ${WHITEPRIVATEDNS_REF}; nothing was installed.${NC}"
+    exit 1
+fi
+META_HASH="$(printf '{"channel":"%s","codename":"%s","version":"%s"}' "${META_CHANNEL}" "${META_CODENAME}" "${META_VERSION}" | sha256sum | cut -c 1-8)"
+BIN_VERSION_OUT="$("${SRC_BIN}" -version 2>/dev/null | head -n 1 || true)"
+case "${BIN_VERSION_OUT}" in
+    "WhitePrivateDns ${META_REF} (hash:${META_HASH})"*) : ;;
+    *)
+        echo -e "${RED}[Error] Binary reports '${BIN_VERSION_OUT}', expected WhitePrivateDns ${META_REF} (hash:${META_HASH}); nothing was installed.${NC}"
+        exit 1
+        ;;
+esac
 
 # ==============================================================================
 # REINSTALL: an existing installation is replaced with a fresh config,

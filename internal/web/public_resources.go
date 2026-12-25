@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"whiteprivatedns/internal/auth"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/publicapi"
 	"whiteprivatedns/internal/service"
@@ -666,25 +667,55 @@ func apiKeyView(k database.PublicAPIKey) map[string]any {
 	}
 }
 
-// requireAdminKeyReauth gates minting/rotating/upgrading an
-// admin-scope key from a dashboard SESSION: a stolen session must
-// not silently mint a durable full-access credential. Master/admin
-// keys already are that credential and skip reauth.
+// sensitiveKeyScopes: any write scope (or admin) makes a key a
+// durable mutation credential. Gating only literal "admin" let a
+// stolen session mint a near-full key (every write scope) with no
+// reauth at all.
+func sensitiveKeyScopes(scopes []string) bool {
+	for _, s := range scopes {
+		if s != publicapi.ScopeRead {
+			return true
+		}
+	}
+	return false
+}
+
+// requireAdminKeyReauth gates minting/rotating/upgrading a
+// write-capable key from a dashboard SESSION: a stolen session
+// must not silently mint a durable full-access credential.
+// Master/admin keys already are that credential and skip reauth.
 func (ws *WebServer) requireAdminKeyReauth(w http.ResponseWriter, ident *pubIdentity, password, code string) bool {
 	if ident == nil || !ident.Session {
 		return true
 	}
-	if !ws.reauthCurrentPassword(password) {
-		pubErr(w, http.StatusUnauthorized, "reauth_required",
-			"current_password is required to create or rotate an admin-scope key")
+	// Rate-limited like every other reauth surface.
+	key := "reauth:apikey:" + ident.Username
+	tracker := ws.reauthTracker()
+	if tracker.IsBlocked(key) {
+		pubErr(w, http.StatusTooManyRequests, "reauth_locked",
+			"too many failed re-authentication attempts; try again later")
 		return false
 	}
-	if ws.authSettings.TOTPEnabledNow() &&
-		!ws.totpGateQuiet(code) {
+	ok := false
+	if ident.Username == "" || ident.Username == ws.primaryUsername() {
+		ok = ws.reauthCurrentPassword(password)
+		if ok && ws.authSettings.TOTPEnabledNow() {
+			ok = ws.totpGateQuiet(code)
+		}
+	} else if _, found := ws.verifyPanelAdmin(ident.Username, password); found {
+		ok = true
+		if secret, enabled := ws.panelAdminTOTP(ident.Username); enabled {
+			ok = auth.ValidateTOTP(secret, strings.TrimSpace(code)) &&
+				ws.totpReplay.spendFor(ident.Username, strings.TrimSpace(code))
+		}
+	}
+	if !ok {
+		tracker.RecordFailure(key)
 		pubErr(w, http.StatusUnauthorized, "reauth_required",
-			"a current two-factor code is required to create or rotate an admin-scope key")
+			"current_password (and two-factor code when enabled) is required to create or rotate a write-capable key")
 		return false
 	}
+	tracker.RecordSuccess(key)
 	return true
 }
 
@@ -727,7 +758,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 				pubErr(w, http.StatusBadRequest, "invalid_request", "rate_per_min out of range")
 				return
 			}
-			if publicapi.HasScope(scopes, publicapi.ScopeAdmin) &&
+			if sensitiveKeyScopes(scopes) &&
 				!ws.requireAdminKeyReauth(w, ident, in.CurrentPassword, in.Code) {
 				return
 			}
@@ -802,7 +833,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 		if ident != nil && ident.Session {
 			st := ws.db.LoadPublicAPIState()
 			for _, k := range st.Keys {
-				if k.ID == id && publicapi.HasScope(k.Scopes, publicapi.ScopeAdmin) {
+				if k.ID == id && sensitiveKeyScopes(k.Scopes) {
 					if !ws.requireAdminKeyReauth(w, ident, rin.CurrentPassword, rin.Code) {
 						return
 					}
@@ -858,7 +889,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 		}
 		if in.Scopes != nil {
 			if scopes, ok := publicapi.NormalizeScopes(*in.Scopes); ok &&
-				publicapi.HasScope(scopes, publicapi.ScopeAdmin) &&
+				sensitiveKeyScopes(scopes) &&
 				!ws.requireAdminKeyReauth(w, ident, in.CurrentPassword, in.Code) {
 				return
 			}

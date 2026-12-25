@@ -561,41 +561,96 @@ PYEOF
   fi
   echo "اگر قبلاً دامنه را از داخل خود پنل عوض کرده‌اید، تنظیم داخل پنل اولویت دارد و باید همان‌جا عوض شود."
 }
+# Verify a downloaded release file against the release SHA256SUMS.txt.
+verify_release_file() { # verify_release_file <asset> <path>
+  local sums want got
+  sums=$(mktemp) || return 1
+  if ! curl -fsSL --proto '=https' "$REL/SHA256SUMS.txt" -o "$sums" 2>/dev/null; then
+    rm -f "$sums"; return 1
+  fi
+  want=$(awk -v name="$1" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == name) print $1 }' "$sums")
+  rm -f "$sums"
+  [ "${#want}" -eq 64 ] || return 1
+  got=$(sha256sum "$2" 2>/dev/null | awk '{print $1}')
+  [ -n "$got" ] && [ "$got" = "$want" ]
+}
+
 backup() {
   local d="$PANEL_DIR/backups" f part
   local parts=()
+  # A backup without the database AND its key is useless; refuse to
+  # call a partial copy a backup. Symlinked parts are not followed.
   for part in config.json data.db master.key; do
-    [ -f "$PANEL_DIR/$part" ] && parts+=("$part")
+    if [ -f "$PANEL_DIR/$part" ] && [ ! -L "$PANEL_DIR/$part" ]; then
+      parts+=("$part")
+    fi
   done
-  if [ "${#parts[@]}" -eq 0 ]; then
-    echo "بکاپ ساخته نشد: هیچ فایل پنلی در $PANEL_DIR پیدا نشد." >&2
+  if [ "${#parts[@]}" -ne 3 ]; then
+    echo "بکاپ ساخته نشد: config.json و data.db و master.key هر سه لازم‌اند و در $PANEL_DIR کامل نیستند." >&2
     return 1
   fi
   mkdir -p "$d" || { echo "بکاپ ساخته نشد: پوشهٔ بکاپ ساخته نشد." >&2; return 1; }
-  f="$d/rmd-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
-  if ! tar -czf "$f" -C "$PANEL_DIR" "${parts[@]}" 2>/dev/null; then
+  chmod 0700 "$d" 2>/dev/null || true
+  # Consistent copy: stop the panel while tar reads the bbolt file
+  # (a live copy can tear), then start it again if it was running.
+  local was_active=0
+  if systemctl is-active --quiet rmd-panel 2>/dev/null; then
+    was_active=1
+    if ! systemctl stop rmd-panel 2>/dev/null \
+        || systemctl is-active --quiet rmd-panel 2>/dev/null; then
+      echo "بکاپ ساخته نشد: پنل متوقف نشد تا کپی یکدست گرفته شود." >&2
+      return 1
+    fi
+  fi
+  f=$(mktemp "$d/rmd-backup-$(date +%Y%m%d-%H%M%S)-XXXXXX.tar.gz") || {
+    [ "$was_active" = "1" ] && systemctl start rmd-panel 2>/dev/null
+    echo "بکاپ ساخته نشد: فایل بکاپ ساخته نشد." >&2
+    return 1
+  }
+  chmod 0600 "$f"
+  if ! tar -czf "$f" -C "$PANEL_DIR" "${parts[@]}" 2>/dev/null \
+      || ! tar -tzf "$f" >/dev/null 2>&1; then
     rm -f "$f"
+    [ "$was_active" = "1" ] && systemctl start rmd-panel 2>/dev/null
     echo "بکاپ ساخته نشد؛ آرشیو ناقص حذف شد." >&2
     return 1
   fi
+  if [ "$was_active" = "1" ] && ! systemctl start rmd-panel 2>/dev/null; then
+    echo "بکاپ ساخته شد: $f — ولی پنل دوباره بالا نیامد؛ لاگ: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    return 1
+  fi
   echo "بکاپ ساخته شد: $f"
+  echo "SHA-256: $(sha256sum "$f" | awk '{print $1}')"
+  # Keep the 5 newest rmd backups; never recurse through symlinks.
+  # shellcheck disable=SC2012
+  ls -1dt "$d"/rmd-backup-*.tar.gz 2>/dev/null | grep -vxF "$f" | tail -n +5 \
+    | while IFS= read -r old_backup; do
+        case "$old_backup" in
+          "$d"/rmd-backup-*.tar.gz) rm -f "$old_backup" ;;
+        esac
+      done || true
 }
 update_all() {
   local tmp rc=0
   tmp=$(mktemp -d) || return 1
-  if curl -fsSL "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" && bash "$tmp/p.sh"; then
+  # Installer is executed as root: verify it against the release
+  # SHA256SUMS.txt first, exactly like the binary it installs.
+  if curl -fsSL --proto '=https' "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" \
+      && verify_release_file install-rmd-panel.sh "$tmp/p.sh" \
+      && bash -n "$tmp/p.sh" && bash "$tmp/p.sh"; then
     :
   else
-    echo "آپدیت پنل ناموفق بود" >&2
+    echo "آپدیت پنل ناموفق بود (دانلود یا checksum یا نصب)" >&2
     rc=1
   fi
-  # نصب اتمیک CLI: دانلود و بررسی در فایل موقت همان پوشه، بعد rename؛
-  # دانلود ناقص هرگز دستور rmd فعلی را خراب نمی‌کند.
+  # نصب اتمیک CLI: دانلود و بررسی checksum در فایل موقت همان پوشه،
+  # بعد rename؛ دانلود ناقص هرگز دستور rmd فعلی را خراب نمی‌کند.
   local cli_tmp=""
   cli_tmp=$(mktemp "$BIN_DIR/.rmd.XXXXXX" 2>/dev/null || true)
   if [ -n "$cli_tmp" ] \
-      && curl -fsSL "$REL/rmd.sh" -o "$cli_tmp" \
-      && [ -s "$cli_tmp" ] && bash -n "$cli_tmp"; then
+      && curl -fsSL --proto '=https' "$REL/rmd.sh" -o "$cli_tmp" \
+      && [ -s "$cli_tmp" ] && bash -n "$cli_tmp" \
+      && verify_release_file rmd.sh "$cli_tmp"; then
     chmod 0755 "$cli_tmp"
     if mv -f "$cli_tmp" "$BIN_DIR/rmd"; then
       echo "دستور rmd به‌روز شد."
@@ -619,12 +674,29 @@ uninstall() {
     echo "حذف متوقف شد چون بکاپ ساخته نشد." >&2
     return 1
   fi
-  systemctl stop rmd-panel 'rmd-node*' 2>/dev/null || true
-  systemctl disable rmd-panel 'rmd-node*' 2>/dev/null || true
+  # Stop watcher/updater/service units and prove the panel stopped
+  # before removing unit files; a still-running process must not be
+  # left holding ports with its unit deleted.
+  local u
+  for u in $(systemctl list-units 'rmd-node*-update.path' 'rmd-node*-update.service' --no-legend 2>/dev/null | awk '{print $1}'); do
+    systemctl stop "$u" 2>/dev/null || true
+  done
+  for u in $(systemctl list-units 'rmd-node*.service' --no-legend 2>/dev/null | awk '{print $1}'); do
+    systemctl stop "$u" 2>/dev/null || true
+    systemctl disable "$u" 2>/dev/null || true
+  done
+  systemctl stop rmd-panel 2>/dev/null || true
+  if systemctl is-active --quiet rmd-panel 2>/dev/null; then
+    echo "حذف متوقف شد: سرویس پنل متوقف نشد؛ یونیت‌ها حذف نشدند. وضعیت: systemctl status rmd-panel" >&2
+    return 1
+  fi
+  systemctl disable rmd-panel 2>/dev/null || true
   rm -f /etc/systemd/system/rmd-panel.service /etc/systemd/system/rmd-node*.service \
-    /etc/systemd/system/rmd-node-*-update.path /etc/systemd/system/rmd-node-*-update.service
+    /etc/systemd/system/rmd-node-*-update.path /etc/systemd/system/rmd-node-*-update.service \
+    /etc/systemd/resolved.conf.d/rmd-panel.conf
   systemctl daemon-reload 2>/dev/null || true
   echo "سرویس‌ها حذف شدند؛ داده در $PANEL_DIR ماند تا خودتان پاک کنید."
+  echo "بکاپ داخل $PANEL_DIR/backups است؛ قبل از پاک‌کردن داده آن را جای امن کپی کنید."
 }
 logs() { journalctl -u rmd-panel -n 80 --no-pager 2>/dev/null || echo "لاگی نیست"; }
 

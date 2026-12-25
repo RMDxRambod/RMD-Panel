@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -27,7 +28,35 @@ import (
 // never offers the button and the page/API answer with the plain
 // domain-required message instead of a broken shop.
 
-const miniAppInitDataMaxAge = 24 * time.Hour
+// initData freshness 1h (like the host panel) and one-time use:
+// the first request exchanges it for a 1h session token; replaying
+// the same initData afterwards is refused.
+const miniAppInitDataMaxAge = time.Hour
+const miniAppSessionTTL = time.Hour
+
+type miniAppSession struct {
+	UserID    int64 `json:"user_id"`
+	ExpiresAt int64 `json:"expires_at"`
+}
+
+type miniAppIdemRecord struct {
+	UserID   int64          `json:"user_id"`
+	BodyHash string         `json:"body_hash"`
+	Response map[string]any `json:"response"`
+	At       int64          `json:"at"`
+}
+
+var miniAppMutatingActions = map[string]bool{
+	"buy": true, "renew": true, "panel_buy": true,
+	"panel_charge": true, "panel_trial": true, "topup": true,
+	"gift": true, "ticket_create": true, "ticket_reply": true,
+	"accept_rules": true,
+}
+
+func miniAppHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
 
 type miniAppUser struct {
 	ID           int64  `json:"id"`
@@ -111,15 +140,18 @@ func miniAppDomainRequired(w http.ResponseWriter) {
 }
 
 type miniAppRequest struct {
-	InitData   string `json:"init_data"`
-	Action     string `json:"action"`
-	PlanID     string `json:"plan_id"`
-	ClientID   string `json:"client_id"`
-	CouponCode string `json:"coupon_code"`
-	PayMethod  string `json:"pay_method"` // wallet|online|card|wallet_online|wallet_card (split, buy/renew/panel_buy only)
-	GatewayID  string `json:"online_id"`
-	Amount     int64  `json:"amount"`
-	Receipt    string `json:"receipt"`
+	InitData       string `json:"init_data"`
+	SessionToken   string `json:"session_token"`
+	IdempotencyKey string `json:"idempotency_key"`
+	ExpectedPrice  *int64 `json:"expected_price"`
+	Action         string `json:"action"`
+	PlanID         string `json:"plan_id"`
+	ClientID       string `json:"client_id"`
+	CouponCode     string `json:"coupon_code"`
+	PayMethod      string `json:"pay_method"` // wallet|online|card|wallet_online|wallet_card (split, buy/renew/panel_buy only)
+	GatewayID      string `json:"online_id"`
+	Amount         int64  `json:"amount"`
+	Receipt        string `json:"receipt"`
 	// ExpectedWalletShare is the split wallet share the page
 	// quoted; when present, a balance that no longer yields
 	// exactly that share refuses the order instead of silently
@@ -133,7 +165,10 @@ type miniAppRequest struct {
 // handler) holds salesBotMu, so every action is serialised with bot
 // updates and money moves stay atomic.
 func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
+	var capturedStatus int
+	var captured map[string]any
 	writeJSON := func(status int, payload map[string]any) {
+		capturedStatus, captured = status, payload
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(payload)
@@ -150,14 +185,14 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "bot_off"})
 		return
 	}
-	var req miniAppRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
 		writeJSON(http.StatusBadRequest, map[string]any{"ok": false, "error": "bad_request"})
 		return
 	}
-	tgUser, err := verifyInitData(req.InitData, bot.Token, time.Now())
-	if err != nil {
-		writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "bad_init_data"})
+	var req miniAppRequest
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		writeJSON(http.StatusBadRequest, map[string]any{"ok": false, "error": "bad_request"})
 		return
 	}
 	rt := ws.newSalesBotRuntime(r.Context(), bot)
@@ -166,6 +201,55 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rt.saveState()
+	now := time.Now()
+	// Auth: a session token from a previous exchange, or fresh
+	// one-time initData (<=1h old, never seen before) exchanged
+	// for a session token returned in the response.
+	var tgUser *miniAppUser
+	issuedSession := ""
+	if req.SessionToken != "" {
+		if sess, ok := rt.state.MiniAppSessions[miniAppHash(req.SessionToken)]; ok && sess.ExpiresAt > now.Unix() {
+			tgUser = &miniAppUser{ID: sess.UserID}
+		}
+	}
+	if tgUser == nil {
+		user, err := verifyInitData(req.InitData, bot.Token, now)
+		if err != nil {
+			writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "bad_init_data",
+				"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید."})
+			return
+		}
+		initHash := miniAppHash(req.InitData)
+		if _, seen := rt.state.MiniAppInitSeen[initHash]; seen {
+			writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "init_data_replayed",
+				"message_fa": "نشست منقضی شده؛ مینی‌اپ را ببندید و از داخل ربات دوباره باز کنید."})
+			return
+		}
+		if rt.state.MiniAppInitSeen == nil {
+			rt.state.MiniAppInitSeen = map[string]int64{}
+		}
+		if rt.state.MiniAppSessions == nil {
+			rt.state.MiniAppSessions = map[string]miniAppSession{}
+		}
+		// Prune expired auth records.
+		for k, exp := range rt.state.MiniAppInitSeen {
+			if exp <= now.Unix() {
+				delete(rt.state.MiniAppInitSeen, k)
+			}
+		}
+		for k, sess := range rt.state.MiniAppSessions {
+			if sess.ExpiresAt <= now.Unix() {
+				delete(rt.state.MiniAppSessions, k)
+			}
+		}
+		rt.state.MiniAppInitSeen[initHash] = now.Unix() + int64(miniAppInitDataMaxAge/time.Second)
+		issuedSession = sbRandomHex(24)
+		rt.state.MiniAppSessions[miniAppHash(issuedSession)] = miniAppSession{
+			UserID: user.ID, ExpiresAt: now.Unix() + int64(miniAppSessionTTL/time.Second),
+		}
+		tgUser = user
+		rt.saveState()
+	}
 	shim := tgUserShim(tgUser)
 	u := rt.user(&shim)
 	lang := u.Lang
@@ -174,10 +258,86 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fail := func(code string) {
-		writeJSON(http.StatusOK, map[string]any{
+		payload := map[string]any{
 			"ok": false, "error": code,
 			"message": checkoutErrText(lang, code),
-		})
+		}
+		if issuedSession != "" {
+			payload["session_token"] = issuedSession
+		}
+		writeJSON(http.StatusOK, payload)
+	}
+	// Idempotency: mandatory for mutating actions, bound to the
+	// exact body. Same key+body replays the stored response (with
+	// fresh state); same key, different body is a conflict.
+	mutating := miniAppMutatingActions[req.Action]
+	idemKey := strings.TrimSpace(req.IdempotencyKey)
+	bodyHash := ""
+	if mutating {
+		if idemKey == "" || len(idemKey) > 128 {
+			fail("idempotency_key_required")
+			return
+		}
+		var bindReq miniAppRequest
+		_ = json.Unmarshal(rawBody, &bindReq)
+		bindReq.InitData, bindReq.SessionToken = "", ""
+		bindRaw, _ := json.Marshal(bindReq)
+		bodyHash = miniAppHash(string(bindRaw))
+		storeKey := strconv.FormatInt(u.ID, 10) + "|" + idemKey
+		if rec, seen := rt.state.MiniAppIdem[storeKey]; seen {
+			if rec.BodyHash != bodyHash {
+				writeJSON(http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_conflict",
+					"message": shopText(lang, "این درخواست قبلاً با مشخصات دیگری ثبت شده است.", "This request was already recorded with different details.")})
+				return
+			}
+			payload := map[string]any{}
+			for k, v := range rec.Response {
+				payload[k] = v
+			}
+			payload["replayed"] = true
+			if _, hasState := payload["state"]; hasState {
+				payload["state"] = rt.miniAppState(u)
+			}
+			if issuedSession != "" {
+				payload["session_token"] = issuedSession
+			}
+			writeJSON(http.StatusOK, payload)
+			return
+		}
+		defer func() {
+			if captured == nil || capturedStatus != http.StatusOK {
+				return
+			}
+			if rt.state.MiniAppIdem == nil {
+				rt.state.MiniAppIdem = map[string]miniAppIdemRecord{}
+			}
+			// Prune day-old records; cap the map.
+			for k, rec := range rt.state.MiniAppIdem {
+				if rec.At < now.Unix()-86400 {
+					delete(rt.state.MiniAppIdem, k)
+				}
+			}
+			stored := map[string]any{}
+			for k, v := range captured {
+				if k != "session_token" {
+					stored[k] = v
+				}
+			}
+			rt.state.MiniAppIdem[storeKey] = miniAppIdemRecord{
+				UserID: u.ID, BodyHash: bodyHash, Response: stored, At: now.Unix(),
+			}
+			rt.saveState()
+		}()
+	}
+	// Attach the issued session to whatever response follows.
+	origWriteJSON := writeJSON
+	writeJSON = func(status int, payload map[string]any) {
+		if issuedSession != "" {
+			if _, ok := payload["session_token"]; !ok {
+				payload["session_token"] = issuedSession
+			}
+		}
+		origWriteJSON(status, payload)
 	}
 	// Rules gate, same as the bot: nothing sells before acceptance.
 	if !rt.rulesAccepted(u) && req.Action != "accept_rules" && req.Action != "me" {
@@ -216,6 +376,22 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			fail("plan_unavailable")
 			return
 		}
+		if req.ExpectedPrice != nil {
+			discount := int64(0)
+			if req.CouponCode != "" {
+				if d, reason := rt.couponDiscountFor(req.CouponCode, plan.Price, u.ID); reason == "" {
+					discount = d
+				}
+			}
+			if plan.Price-discount != *req.ExpectedPrice {
+				writeJSON(http.StatusOK, map[string]any{
+					"ok": false, "error": "price_changed",
+					"message": checkoutErrText(lang, "price_changed"),
+					"due":     plan.Price - discount, "state": rt.miniAppState(u),
+				})
+				return
+			}
+		}
 		kind := "new"
 		if req.Action == "renew" {
 			kind = "renewal"
@@ -246,8 +422,25 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		}[req.Action]
 		amount := req.Amount
 		if kind == "panel" {
-			if min := ws.loadPaygSettings().PanelMinBalance; amount < min {
-				amount = min
+			if min := ws.loadPaygSettings().PanelMinBalance; amount == 0 {
+				amount = min // unspecified: the displayed minimum
+			} else if amount < min {
+				writeJSON(http.StatusOK, map[string]any{
+					"ok": false, "error": "price_changed",
+					"message": checkoutErrText(lang, "price_changed"),
+					"due":     min, "state": rt.miniAppState(u),
+				})
+				return
+			}
+		}
+		if kind == "panel_wallet" {
+			if min := ws.loadPaygSettings().MinCharge; amount > 0 && amount < min {
+				writeJSON(http.StatusOK, map[string]any{
+					"ok": false, "error": "price_changed",
+					"message": checkoutErrText(lang, "price_changed"),
+					"due":     min, "state": rt.miniAppState(u),
+				})
+				return
 			}
 		}
 		if kind == "panel" && isSplitPayMethod(req.PayMethod) &&
@@ -375,7 +568,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			continue
 		}
 		entry := map[string]any{
-			"client_id": sub.PanelClientID, "profile": sub.Profile,
+			"client_id": sub.PanelClientID, "profile": sub.Profile, "name": client.Name,
 			"expires_at": sub.ExpiresAt, "enabled": client.Enabled,
 			"used_gb":  float64(client.TrafficUsedBytes) / (1024 * 1024 * 1024),
 			"limit_gb": client.TrafficLimitGB,
@@ -453,8 +646,9 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		"dns_enabled": rt.ws.dnsSellEnabled(), "panel": panel,
 		"lang": lang, "brand": brand,
 		"accent": rt.shop().AccentColor, "logo": rt.shop().PanelLogoData,
-		"trust": map[string]any{"enabled": rt.shop().TrustEnabled && shopBool(rt.shop().TrustShowButton, true),
-			"title": rt.shop().TrustTitle, "link": rt.shop().TrustLink},
+		"trust": map[string]any{"enabled": rt.shop().TrustEnabled && shopBool(rt.shop().TrustShowButton, true) &&
+			strings.HasPrefix(strings.TrimSpace(rt.shop().TrustLink), "https://"),
+			"title": rt.shop().TrustTitle, "link": strings.TrimSpace(rt.shop().TrustLink)},
 		"rules_accepted": rt.rulesAccepted(u),
 		"rules_fa":       rt.rulesFA(), "rules_en": rt.rulesEN(),
 		"wallet_enabled": rt.walletEnabled(),

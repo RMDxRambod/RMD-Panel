@@ -50,7 +50,17 @@ type Handler struct {
 	// so the query path reads it without synchronisation.
 	limiter *rateLimiter
 	limited atomic.Uint64
+
+	// inFlight bounds concurrent queries for THIS handler. Each
+	// tenant runs its own handler, so this is the per-tenant
+	// TCP/DoT/UDP concurrency cap: one tenant's flood cannot
+	// occupy every upstream worker for the others.
+	inFlight atomic.Int64
 }
+
+// maxInFlightQueries is the per-handler (per-tenant) concurrent
+// query ceiling across all transports.
+const maxInFlightQueries = 1024
 
 func NewHandler(
 	access AccessProvider,
@@ -354,6 +364,20 @@ func normalizeProto(p string) string {
 }
 
 func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) *dns.Msg {
+	if h.inFlight.Add(1) > maxInFlightQueries {
+		h.inFlight.Add(-1)
+		proto := "UDP"
+		if len(protocol) > 0 && protocol[0] != "" {
+			proto = normalizeProto(protocol[0])
+		}
+		if proto == "UDP" {
+			return nil
+		}
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeRefused)
+		return m
+	}
+	defer h.inFlight.Add(-1)
 	start := time.Now()
 	h.totalQueries.Add(1)
 	if h.telemetry != nil {
@@ -467,6 +491,16 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	// 3. Custom record overrides outrank every preset rule. Both address
 	// families are answered here — previously only A was intercepted, so a
 	// client could reach the real host by asking for AAAA instead.
+	if customIP, ok := h.matcher.GetCustomRecord(domain); ok && q.Qtype != dns.TypeA && q.Qtype != dns.TypeAAAA {
+		// A custom-record name must not leak its real TXT/CNAME/MX
+		// either: every other qtype sinks empty, never upstream.
+		if net.ParseIP(strings.TrimSpace(customIP)) != nil {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			h.logQuery(start, clientIP, accountName, proto, domain, "Custom Record", "CUSTOM_SINK", false)
+			return m
+		}
+	}
 	if customIP, ok := h.matcher.GetCustomRecord(domain); ok && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA) {
 		if ip := net.ParseIP(strings.TrimSpace(customIP)); ip != nil {
 			m := new(dns.Msg)
@@ -555,6 +589,14 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 			h.logQuery(start, clientIP, accountName, proto, domain, ruleName, "PROXY_IPV6_SINK", false)
 			return m
 		}
+		// Every remaining qtype (TXT/MX/CNAME/SRV/PTR/...) sinks
+		// empty too. Falling through to upstream handed back the
+		// REAL records of a proxied name — CNAME target, mail and
+		// text records included — defeating the proxy entirely.
+		m := new(dns.Msg)
+		m.SetReply(r)
+		h.logQuery(start, clientIP, accountName, proto, domain, ruleName, "PROXY_QTYPE_SINK", false)
+		return m
 	}
 
 	// 5. Cache, consulted only on the DIRECT path. When the lookup ran before
@@ -601,6 +643,9 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	// served the same partial to every client for a full TTL, and a TC=1 over
 	// a connection transport is a protocol violation. The racer now refuses to
 	// hand one back as a winner; this gate is the second fence.
+	if resp != nil {
+		h.filterBailiwick(resp, r, activeClient)
+	}
 	if h.cache != nil && resp != nil && !resp.Truncated && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
 		// PutRequest keys the entry by this request's DO/CD variant and
 		// strips the OPT record (ECS echo included) from the stored copy.
@@ -629,6 +674,102 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	normalizeUpstreamReply(resp, r)
 	h.logQuery(start, clientIP, accountName, proto, domain, ruleName, action.String(), false)
 	return resp
+}
+
+// filterBailiwick strips records an upstream answer has no
+// business carrying for this question (round 4): answer records
+// outside the qname/CNAME chain, authority records that are not a
+// parent-zone SOA/NS, and additional records nobody referenced.
+// A CNAME chain that lands on a proxied/blocked name is truncated
+// at the CNAME — the client re-queries the target and gets the
+// sink/proxy answer instead of the real address riding along.
+func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Client) {
+	if len(req.Question) != 1 {
+		return
+	}
+	norm := func(s string) string { return strings.ToLower(dns.Fqdn(s)) }
+	chain := map[string]bool{norm(req.Question[0].Name): true}
+	// Expand the CNAME chain from the answer itself, truncating
+	// where it crosses into proxy/block territory for this client.
+	for {
+		grew := false
+		for _, rr := range resp.Answer {
+			cn, ok := rr.(*dns.CNAME)
+			if !ok || !chain[norm(cn.Hdr.Name)] {
+				continue
+			}
+			target := norm(cn.Target)
+			if chain[target] {
+				continue
+			}
+			targetDomain := strings.TrimSuffix(target, ".")
+			var act matcher.Action
+			if activeClient != nil {
+				act, _ = h.matcher.MatchForClientProfile(targetDomain, activeClient.ProfilePlan, activeClient.CustomPolicies)
+			} else {
+				act, _ = h.matcher.Match(targetDomain)
+			}
+			if act == matcher.ActionProxy || act == matcher.ActionBlock {
+				continue // do not admit the target into the chain
+			}
+			chain[target] = true
+			grew = true
+		}
+		if !grew {
+			break
+		}
+	}
+	answer := resp.Answer[:0]
+	referenced := map[string]bool{}
+	for name := range chain {
+		referenced[name] = true
+	}
+	for _, rr := range resp.Answer {
+		if !chain[norm(rr.Header().Name)] {
+			continue
+		}
+		answer = append(answer, rr)
+		switch t := rr.(type) {
+		case *dns.MX:
+			referenced[norm(t.Mx)] = true
+		case *dns.NS:
+			referenced[norm(t.Ns)] = true
+		case *dns.SRV:
+			referenced[norm(t.Target)] = true
+		}
+	}
+	resp.Answer = answer
+	ns := resp.Ns[:0]
+	for _, rr := range resp.Ns {
+		owner := norm(rr.Header().Name)
+		keep := false
+		if rr.Header().Rrtype == dns.TypeSOA || rr.Header().Rrtype == dns.TypeNS {
+			for name := range chain {
+				if name == owner || strings.HasSuffix(name, "."+owner) {
+					keep = true
+					break
+				}
+			}
+		}
+		if keep {
+			ns = append(ns, rr)
+			if t, ok := rr.(*dns.NS); ok {
+				referenced[norm(t.Ns)] = true
+			}
+		}
+	}
+	resp.Ns = ns
+	extra := resp.Extra[:0]
+	for _, rr := range resp.Extra {
+		if rr.Header().Rrtype == dns.TypeOPT {
+			extra = append(extra, rr)
+			continue
+		}
+		if referenced[norm(rr.Header().Name)] {
+			extra = append(extra, rr)
+		}
+	}
+	resp.Extra = extra
 }
 
 // normalizeUpstreamReply rebuilds the parts of a fresh upstream reply that

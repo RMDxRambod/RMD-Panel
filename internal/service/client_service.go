@@ -236,12 +236,79 @@ func GenerateRegisterSecret() string {
 	return hex.EncodeToString(b)
 }
 
+// internalEligibility decides which accounts the PANEL's internal
+// engine may serve (round 4): only accounts assigned to the
+// internal node (or unassigned legacy), owned by master or by an
+// active reseller authorised for that node. Before this, the
+// internal engine served every enabled account in the DB —
+// external-node users, suspended/disabled resellers' users, and
+// own-mode resellers' users all resolved on the panel itself.
+// A node-local tenant DB has no internal gateway record and keeps
+// serving its own snapshot clients exactly as before.
+type internalEligibility struct {
+	panelMode bool
+	resellers map[string]*database.Reseller
+	wallets   map[string]*database.ResellerWallet
+	now       int64
+}
+
+func (s *ClientService) loadEligibility(now time.Time) internalEligibility {
+	e := internalEligibility{now: now.Unix()}
+	if s.db == nil {
+		return e
+	}
+	if _, err := s.db.GetGateway(database.DefaultInternalGatewayID); err != nil {
+		return e // node-local tenant DB: no panel tenancy here
+	}
+	e.panelMode = true
+	e.resellers = map[string]*database.Reseller{}
+	if list, err := s.db.ListResellers(); err == nil {
+		for i := range list {
+			e.resellers[list[i].ID] = &list[i]
+		}
+	}
+	e.wallets = map[string]*database.ResellerWallet{}
+	if list, err := s.db.ListResellerWallets(); err == nil {
+		for i := range list {
+			e.wallets[list[i].ResellerID] = &list[i]
+		}
+	}
+	return e
+}
+
+func (e internalEligibility) eligible(c *database.Client) bool {
+	if !e.panelMode {
+		return true
+	}
+	if c.NodeID != "" && !database.IsDefaultInternalNode(c.NodeID) {
+		return false // assigned to an external node: not ours to serve
+	}
+	if c.OwnerResellerID == "" {
+		return true
+	}
+	r := e.resellers[c.OwnerResellerID]
+	if r == nil || !database.ResellerServiceActive(r, e.wallets[c.OwnerResellerID], e.now) {
+		return false
+	}
+	if database.NormalizeNodeMode(r.NodeMode) != database.NodeModeMaster {
+		return false // own-mode reseller: their node serves, not ours
+	}
+	for _, id := range r.AllowedNodeIDs {
+		if database.IsDefaultInternalNode(id) {
+			return true
+		}
+	}
+	return false
+}
+
 // reloadCache loads all clients from DB into in-memory fast lookup tables
 func (s *ClientService) reloadCache() {
 	clients, err := s.db.ListClients()
 	if err != nil {
 		return
 	}
+	now := time.Now()
+	elig := s.loadEligibility(now)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -250,10 +317,34 @@ func (s *ClientService) reloadCache() {
 	s.ipMap = make(map[string]*database.Client, len(clients))
 	s.tokenMap = make(map[string]*database.Client, len(clients))
 	s.uuidMap = make(map[string]*database.Client, len(clients))
-	now := time.Now()
 
+	// Ambiguous IPs (same address on two eligible accounts) serve
+	// NOBODY: last-writer-wins silently billed/served the wrong
+	// tenant. Panel writes reject duplicates; this is the fence
+	// for records that already exist.
+	ipOwner := map[string]string{}
+	ambiguous := map[string]bool{}
 	for i := range clients {
-		s.indexLocked(&clients[i], now)
+		c := &clients[i]
+		if !c.Enabled || (!c.ExpiresAt.IsZero() && now.After(c.ExpiresAt)) || !elig.eligible(c) {
+			continue
+		}
+		for _, ip := range c.AllowedIPs {
+			if ip == "" {
+				continue
+			}
+			if owner, seen := ipOwner[ip]; seen && owner != c.ID {
+				ambiguous[ip] = true
+			} else {
+				ipOwner[ip] = c.ID
+			}
+		}
+	}
+	for ip := range ambiguous {
+		log.Printf("[ClientService] IP %s is registered to multiple eligible accounts; refusing it until the duplicate is removed", ip)
+	}
+	for i := range clients {
+		s.indexLockedElig(&clients[i], now, elig, ambiguous)
 	}
 }
 
@@ -264,6 +355,10 @@ func (s *ClientService) reloadCache() {
 // the subscription has run out. Only ipMap is restricted to accounts the resolver
 // should currently answer for.
 func (s *ClientService) indexLocked(c *database.Client, now time.Time) {
+	s.indexLockedElig(c, now, s.loadEligibility(now), nil)
+}
+
+func (s *ClientService) indexLockedElig(c *database.Client, now time.Time, elig internalEligibility, ambiguous map[string]bool) {
 	if c == nil || c.ID == "" {
 		return
 	}
@@ -280,8 +375,11 @@ func (s *ClientService) indexLocked(c *database.Client, now time.Time) {
 	if !c.ExpiresAt.IsZero() && now.After(c.ExpiresAt) {
 		return
 	}
+	if !elig.eligible(c) {
+		return
+	}
 	for _, ip := range c.AllowedIPs {
-		if ip != "" {
+		if ip != "" && !ambiguous[ip] {
 			s.ipMap[ip] = c
 		}
 	}
@@ -367,7 +465,16 @@ func (s *ClientService) IsIPAllowed(ip string) (*database.Client, bool) {
 	}
 
 	client, ok := s.ipMap[ip]
-	return client, ok
+	if !ok || client == nil {
+		return nil, false
+	}
+	// The index is rebuilt on mutations, but expiry is time-based:
+	// an account that expired since the last reload must stop
+	// resolving now, not at the next panel edit.
+	if !client.Enabled || (!client.ExpiresAt.IsZero() && time.Now().After(client.ExpiresAt)) {
+		return nil, false
+	}
+	return client, true
 }
 
 func (s *ClientService) IsAllowAll() bool {
@@ -538,6 +645,22 @@ func (s *ClientService) validateNodeID(nodeID string) error {
 	return nil
 }
 
+// checkDuplicateIPs rejects an address already registered to a
+// different account. Two tenants sharing one IP makes resolver
+// attribution ambiguous (who is served/billed) and lets one
+// reseller DoS another's user by claiming their address.
+func (s *ClientService) checkDuplicateIPs(excludeID string, ips []string) error {
+	for _, ip := range ips {
+		if ip == "" {
+			continue
+		}
+		if found, owner := s.db.IPOwner(ip, excludeID); found {
+			return fmt.Errorf("%w: already bound to account %s", ErrDuplicateIPConflict, owner)
+		}
+	}
+	return nil
+}
+
 func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Client, error) {
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
@@ -611,6 +734,9 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	}
 	if normalized != "" {
 		ips = []string{normalized}
+	}
+	if err := s.checkDuplicateIPs("", ips); err != nil {
+		return nil, err
 	}
 
 	// Same reason as ips above: an omitted custom_policies must not come back as null.
@@ -695,6 +821,9 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 		if normalized == "" {
 			client.AllowedIPs = []string{}
 		} else {
+			if err := s.checkDuplicateIPs(client.ID, []string{normalized}); err != nil {
+				return nil, err
+			}
 			client.AllowedIPs = []string{normalized}
 		}
 	}
@@ -799,6 +928,9 @@ func (s *ClientService) SetClientIP(id string, ip string) error {
 	if normalized == "" {
 		client.AllowedIPs = []string{}
 	} else {
+		if err := s.checkDuplicateIPs(client.ID, []string{normalized}); err != nil {
+			return err
+		}
 		client.AllowedIPs = []string{normalized}
 	}
 	client.LastSeen = time.Now()

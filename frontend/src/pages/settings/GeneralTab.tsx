@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { ADMIN_BASE, post, request, signOutTo } from '../../api/client'
 import type { ClientsResponse, Stats } from '../../api/types'
 import CopyButton from '../../components/CopyButton'
+import ReauthModal, { type Reauth } from '../../components/ReauthModal'
 import { LoadError } from '../../components/ui'
 import { errText, useConfig } from '../../lib/panel'
 
@@ -49,14 +50,15 @@ export default function GeneralTab() {
     onSuccess: () => { void message.success(t('settings.general.idleSaved')); void refresh() },
     onError: onErr,
   })
+  const [regenOpen, setRegenOpen] = useState(false)
   const regen = useMutation({
-    mutationFn: () => post<{ admin_path: string }>('/api/settings/regenerate-admin-path', { confirm: true }),
+    // Sensitive: server requires current_password (+ TOTP when on).
+    mutationFn: (r: Reauth) => post<{ admin_path: string }>('/api/settings/regenerate-admin-path', { confirm: true, ...r }),
     onSuccess: (r) => {
       // All sessions died server-side; the login now lives under the new path.
       void message.success(t('settings.general.pathRegenerated'))
       signOutTo(r.admin_path ? `/${r.admin_path}/login` : `${ADMIN_BASE}/login`)
     },
-    onError: onErr,
   })
 
   // DNS access mode (whitelist/public) — moved here from the Users page so
@@ -151,10 +153,19 @@ export default function GeneralTab() {
             okText={t('settings.general.regen')}
             okButtonProps={{ danger: true, loading: regen.isPending }}
             cancelText={t('common.cancel')}
-            onConfirm={() => regen.mutate()}
+            onConfirm={() => setRegenOpen(true)}
           >
             <Button danger>{t('settings.general.regen')}</Button>
           </Popconfirm>
+          <ReauthModal
+            open={regenOpen}
+            danger
+            title={t('settings.general.regenTitle')}
+            body={t('settings.general.regenBody')}
+            okText={t('settings.general.regen')}
+            onCancel={() => setRegenOpen(false)}
+            onSubmit={async (r) => { await regen.mutateAsync(r); setRegenOpen(false) }}
+          />
         </Space>
       </Card>
     </div>

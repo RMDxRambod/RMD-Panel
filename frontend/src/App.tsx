@@ -5,7 +5,7 @@ import faIR from 'antd/locale/fa_IR'
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router'
-import { ADMIN_BASE } from './api/client'
+import { ADMIN_BASE, ApiError } from './api/client'
 import { isRtl } from './i18n'
 import AppLayout from './layout/AppLayout'
 import ApiGateway from './pages/ApiGateway'
@@ -21,7 +21,17 @@ import { Resellers, Servers } from './pages/Unified'
 import { themeFor, ThemeModeProvider, useMode } from './theme'
 import { useRole } from './lib/panel'
 
-const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 1000, refetchOnWindowFocus: false } } })
+// A 401/403 will not heal by retrying; retrying only spams the dead
+// session in the background while the operator reads the warning.
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 1000,
+      refetchOnWindowFocus: false,
+      retry: (count, error) => !(error instanceof ApiError && (error.status === 401 || error.status === 403)) && count < 2,
+    },
+  },
+})
 
 // Admin-only routes (settings, bot web panel, themes, API, resellers):
 // operator/viewer sessions are bounced to the overview instead of

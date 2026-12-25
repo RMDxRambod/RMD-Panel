@@ -161,6 +161,13 @@ type Gateway struct {
 	// with the whole record at rest.
 	ProvisionalCredential string `json:"provisional_credential,omitempty"`
 	PendingCredential     string `json:"pending_credential,omitempty"`
+	// ProvisionalExpiresAt / PrevExpiresAt bound how long the
+	// provisional (pre-approval) and previous (pre-rotation)
+	// credentials stay valid. Without a bound, a leaked
+	// provisional/previous credential authenticates forever
+	// whenever the node never comes back to collect the final one.
+	ProvisionalExpiresAt int64 `json:"provisional_expires_at,omitempty"`
+	PrevExpiresAt        int64 `json:"prev_expires_at,omitempty"`
 
 	InstanceID     string `json:"instance_id,omitempty"`
 	Domain         string `json:"domain,omitempty"`

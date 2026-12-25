@@ -250,6 +250,7 @@ const (
 
 // normalized is a validated snapshot ready to apply.
 type normalizedConfig struct {
+	warnings        []string
 	version         int64
 	enabled         bool
 	expiresAt       int64
@@ -306,6 +307,7 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 	out.defaultTenantID = strings.TrimSpace(rc.DefaultTenantID)
 
 	seenTenants := map[string]bool{}
+	seenGlobalIPs := map[string]string{} // ip -> tenant/client, across tenants
 	totalClients := 0
 	for i := range tenants {
 		t := &tenants[i]
@@ -342,7 +344,11 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 		}
 		for key := range t.Rules {
 			if _, known := matcher.PresetRuleKeys[key]; !known {
-				return nil, fmt.Errorf("tenant %s: unknown rule key %q", id, key)
+				// A newer panel's rule key must not freeze this
+				// node's whole config: drop the key, apply rest.
+				out.warnings = append(out.warnings, fmt.Sprintf("tenant %s: unknown rule key %q dropped", id, key))
+				delete(t.Rules, key)
+				continue
 			}
 			if matcher.IsLockedPolicy(key) {
 				// Gaming-only: social/locked toggles from an old panel
@@ -363,7 +369,8 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			return nil, fmt.Errorf("tenant %s: expires_at/max_clients/traffic_limit_gb must not be negative", id)
 		}
 		if t.MaxClients > 0 && len(t.Clients) > t.MaxClients {
-			return nil, fmt.Errorf("tenant %s: %d clients exceeds max_clients cap %d", id, len(t.Clients), t.MaxClients)
+			out.warnings = append(out.warnings, fmt.Sprintf("tenant %s: %d clients exceeds max_clients cap %d; extra clients quarantined", id, len(t.Clients), t.MaxClients))
+			t.Clients = t.Clients[:t.MaxClients]
 		}
 		totalClients += len(t.Clients)
 		if totalClients > maxClientsPerNode {
@@ -376,14 +383,19 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			c := &t.Clients[j]
 			c.ID = strings.TrimSpace(c.ID)
 			if !clientIDPattern.MatchString(c.ID) {
-				return nil, fmt.Errorf("tenant %s: client id %q is invalid", id, c.ID)
+				out.warnings = append(out.warnings, fmt.Sprintf("tenant %s: client id %q invalid; client quarantined", id, c.ID))
+				c.ID = ""
+				continue
 			}
 			if seenClients[c.ID] {
-				return nil, fmt.Errorf("tenant %s: duplicate client id %q", id, c.ID)
+				out.warnings = append(out.warnings, fmt.Sprintf("tenant %s: duplicate client id %q; later copy quarantined", id, c.ID))
+				c.ID = ""
+				continue
 			}
 			seenClients[c.ID] = true
 			if len(c.AllowedIPs) > maxIPsPerClient {
-				return nil, fmt.Errorf("tenant %s client %s: %d allowed_ips, limit is %d", id, c.ID, len(c.AllowedIPs), maxIPsPerClient)
+				out.warnings = append(out.warnings, fmt.Sprintf("tenant %s client %s: %d allowed_ips over limit %d; truncated", id, c.ID, len(c.AllowedIPs), maxIPsPerClient))
+				c.AllowedIPs = c.AllowedIPs[:maxIPsPerClient]
 			}
 			ips := make([]string, 0, len(c.AllowedIPs))
 			seenIP := map[string]bool{}
@@ -401,7 +413,8 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 				}
 				ip := net.ParseIP(raw)
 				if ip == nil {
-					return nil, fmt.Errorf("tenant %s client %s: allowed_ip %q is not an IP address", id, c.ID, raw)
+					out.warnings = append(out.warnings, fmt.Sprintf("tenant %s client %s: allowed_ip %q is not an IP address; dropped", id, c.ID, raw))
+					continue
 				}
 				s := ip.String()
 				if !seenIP[s] {
@@ -415,23 +428,42 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			// instead of serving the wrong subscriber.
 			if tok := strings.TrimSpace(c.Token); tok != "" {
 				if other, dup := seenTokens[tok]; dup {
-					return nil, fmt.Errorf("tenant %s: clients %s and %s share one token", id, other, c.ID)
+					// One bad client must not freeze the gateway:
+					// quarantine the later copy, apply the rest.
+					out.warnings = append(out.warnings, fmt.Sprintf("tenant %s: clients %s and %s share one token; %s quarantined", id, other, c.ID, c.ID))
+					c.ID = ""
+					continue
 				}
 				seenTokens[tok] = c.ID
 			}
 			if c.IsEnabled() {
+				kept := ips[:0]
 				for _, ip := range ips {
 					if other, dup := seenActiveIPs[ip]; dup {
-						return nil, fmt.Errorf("tenant %s: clients %s and %s share allowed_ip %s", id, other, c.ID, ip)
+						out.warnings = append(out.warnings, fmt.Sprintf("tenant %s: clients %s and %s share allowed_ip %s; dropped from %s", id, other, c.ID, ip, c.ID))
+						continue
+					}
+					// Cross-tenant shared IP is the gateway design
+					// (domain/SNI disambiguates); keep it, but warn:
+					// overlapping rules resolve deterministically to
+					// the first tenant, never ambiguously to both.
+					if other, dup := seenGlobalIPs[ip]; dup && !strings.HasPrefix(other, id+"/") {
+						out.warnings = append(out.warnings, fmt.Sprintf("allowed_ip %s shared by %s and tenant %s client %s; domain routing disambiguates", ip, other, id, c.ID))
+					} else if !dup {
+						seenGlobalIPs[ip] = id + "/" + c.ID
 					}
 					seenActiveIPs[ip] = c.ID
+					kept = append(kept, ip)
 				}
+				ips = kept
+				c.AllowedIPs = ips
 			}
 			if c.MaxClients < 0 {
-				return nil, fmt.Errorf("tenant %s client %s: max_clients must not be negative", id, c.ID)
+				c.MaxClients = 0
 			}
 			if c.MaxClients > 0 && len(c.AllowedIPs) > c.MaxClients {
-				return nil, fmt.Errorf("tenant %s client %s: %d allowed_ips exceeds max_clients cap %d", id, c.ID, len(c.AllowedIPs), c.MaxClients)
+				out.warnings = append(out.warnings, fmt.Sprintf("tenant %s client %s: %d allowed_ips exceeds max_clients cap %d; truncated", id, c.ID, len(c.AllowedIPs), c.MaxClients))
+				c.AllowedIPs = c.AllowedIPs[:c.MaxClients]
 			}
 			if strings.TrimSpace(c.ProfilePlan) != "" {
 				plan := matcher.NormalizePlan(c.ProfilePlan)
@@ -457,6 +489,15 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 				return nil, fmt.Errorf("tenant %s client %s: traffic_reset_cycle %q is not daily, weekly or monthly", id, c.ID, c.TrafficResetCycle)
 			}
 		}
+	}
+	for i := range tenants {
+		kept := tenants[i].Clients[:0]
+		for _, c := range tenants[i].Clients {
+			if c.ID != "" {
+				kept = append(kept, c)
+			}
+		}
+		tenants[i].Clients = kept
 	}
 	if out.defaultTenantID != "" && !seenTenants[out.defaultTenantID] {
 		return nil, fmt.Errorf("default_tenant_id %q is not one of the tenants", out.defaultTenantID)

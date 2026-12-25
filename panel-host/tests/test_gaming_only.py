@@ -8,6 +8,7 @@ UI surface offers a social/combined plan or category again.
 """
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -135,6 +136,7 @@ class GamingOnlyUnitTest(unittest.TestCase):
 class GamingOnlyMigrationTest(unittest.TestCase):
     def legacy_db(self):
         tmp = tempfile.mkdtemp(prefix="wpd-gaming-only-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         path = os.path.join(tmp, "legacy.db")
         conn = sqlite3.connect(path)
         conn.row_factory = sqlite3.Row
@@ -255,6 +257,7 @@ class GamingOnlyMigrationTest(unittest.TestCase):
 
     def test_legacy_backup_restore_migrates(self):
         tmp = tempfile.mkdtemp(prefix="wpd-gaming-restore-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         conn = sqlite3.connect(os.path.join(tmp, "fresh.db"))
         conn.row_factory = sqlite3.Row
         master.migrate_db(conn)

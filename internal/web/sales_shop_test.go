@@ -8,11 +8,13 @@ import (
 
 // shopHarness drives the bot webhook with unique update ids.
 type shopHarness struct {
-	t      *testing.T
-	ws     *WebServer
-	fake   *fakeTelegram
-	secret string
-	next   int64
+	t           *testing.T
+	ws          *WebServer
+	fake        *fakeTelegram
+	secret      string
+	next        int64
+	miniSess    map[string]string
+	miniIdemSeq int
 }
 
 func newShopHarness(t *testing.T) *shopHarness {

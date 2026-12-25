@@ -19,6 +19,7 @@ Run from panel-host/:  python3 -m unittest tests.test_nodes -v
 import hashlib
 import json
 import os
+import shutil
 import re
 import sqlite3
 import sys
@@ -949,6 +950,7 @@ class NodeModeTest(unittest.TestCase):
         from test_panel_host import ADMIN_PASSWORD
         from app import create_app, hash_password
         tmp = tempfile.mkdtemp(prefix="wpd-node-migration-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         db = os.path.join(tmp, "panel.db")
         conn = sqlite3.connect(db)
         conn.executescript(

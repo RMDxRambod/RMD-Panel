@@ -46,13 +46,13 @@ type backupPayload struct {
 	// Multi-tenant master records. Nil in a pre-reseller archive:
 	// restore then leaves the current records untouched; a present
 	// (even empty) section replaces them.
-	Resellers           []database.Reseller            `json:"resellers,omitempty"`
-	ResellerWallets     []database.ResellerWallet      `json:"reseller_wallets,omitempty"`
-	ResellerWalletTx    []database.ResellerWalletTx    `json:"reseller_wallet_tx,omitempty"`
-	ResellerUserBilling []database.ResellerUserBilling `json:"reseller_user_billing,omitempty"`
-	Gateways            []database.Gateway             `json:"gateways,omitempty"`
-	LogicalNodes        []database.LogicalNode         `json:"logical_nodes,omitempty"`
-	JoinCodes           []database.GatewayJoinCode     `json:"join_codes,omitempty"`
+	Resellers           []database.Reseller            `json:"resellers"`
+	ResellerWallets     []database.ResellerWallet      `json:"reseller_wallets"`
+	ResellerWalletTx    []database.ResellerWalletTx    `json:"reseller_wallet_tx"`
+	ResellerUserBilling []database.ResellerUserBilling `json:"reseller_user_billing"`
+	Gateways            []database.Gateway             `json:"gateways"`
+	LogicalNodes        []database.LogicalNode         `json:"logical_nodes"`
+	JoinCodes           []database.GatewayJoinCode     `json:"join_codes"`
 }
 
 type backupEnvelope struct {
@@ -82,64 +82,22 @@ func BuildBackupArchive(db *database.DB, passphrase string) ([]byte, error) {
 	if err := ValidateBackupPassphrase(passphrase); err != nil {
 		return nil, err
 	}
-	// Raw clients: a suspended reseller user must back up with its
-	// stored toggle, not the effective (suspended) Enabled.
-	clients, err := db.ListClientsRaw()
+	// One consistent snapshot (single bolt View): bucket-by-bucket
+	// reads tore under concurrent writes.
+	snap, err := db.SnapshotBackup(backupSettingKeys)
 	if err != nil {
 		return nil, err
 	}
-	policies, err := db.ListPolicies()
-	if err != nil {
-		return nil, err
+	clients, policies, settings := snap.Clients, snap.Policies, snap.Settings
+	resellers, wallets := snap.Resellers, snap.ResellerWallets
+	walletTx, userBilling := snap.ResellerWalletTx, snap.ResellerUserBilling
+	gateways, logicalNodes, joinCodes := snap.Gateways, snap.LogicalNodes, snap.JoinCodes
+	if clients == nil {
+		clients = []database.Client{}
 	}
-	settings := map[string]json.RawMessage{}
-	for _, key := range backupSettingKeys {
-		raw, ok, err := db.GetSettingRaw(key)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			settings[key] = raw
-		}
+	if policies == nil {
+		policies = []database.Policy{}
 	}
-	resellers, err := db.ListResellers()
-	if err != nil {
-		return nil, err
-	}
-	wallets, err := db.ListResellerWallets()
-	if err != nil {
-		return nil, err
-	}
-	walletTx, err := db.ListResellerWalletTx("")
-	if err != nil {
-		return nil, err
-	}
-	userBilling, err := db.ListResellerUserBilling("")
-	if err != nil {
-		return nil, err
-	}
-	gateways, err := db.ListGateways()
-	if err != nil {
-		return nil, err
-	}
-	logicalNodes, err := db.ListLogicalNodes("")
-	if err != nil {
-		return nil, err
-	}
-	joinCodes, err := db.ListJoinCodes("")
-	if err != nil {
-		return nil, err
-	}
-	// Per-reseller bot state rides in settings under its scope key.
-	for _, r := range resellers {
-		key := "sales_bot_state:" + r.ID
-		if raw, ok, err := db.GetSettingRaw(key); err == nil && ok {
-			settings[key] = raw
-		}
-	}
-	// Present-but-empty, never null: restore distinguishes a
-	// section that was empty at backup time from a pre-reseller
-	// archive that never had the section.
 	if resellers == nil {
 		resellers = []database.Reseller{}
 	}
@@ -277,42 +235,39 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 		seenPolicies[pol.Key] = true
 	}
 
-	masterPresent := payload.Resellers != nil || payload.ResellerWallets != nil ||
-		payload.ResellerWalletTx != nil || payload.ResellerUserBilling != nil ||
-		payload.Gateways != nil || payload.LogicalNodes != nil || payload.JoinCodes != nil
+	// Payload version: an archive from a NEWER panel may carry
+	// records this build would silently mangle; refuse it.
+	if payload.Version != "" && versionNewer(payload.Version, version.Get().Version) {
+		return RestoreResult{}, fmt.Errorf(
+			"backup was created by a newer panel version (%s > %s); upgrade the panel first",
+			payload.Version, version.Get().Version)
+	}
+	// Master sections are all-or-none. A partial set (some nil,
+	// some present) used to wipe the nil sections to empty.
+	masterSections := []bool{
+		payload.Resellers != nil, payload.ResellerWallets != nil,
+		payload.ResellerWalletTx != nil, payload.ResellerUserBilling != nil,
+		payload.Gateways != nil, payload.LogicalNodes != nil, payload.JoinCodes != nil,
+	}
+	masterPresent := false
+	partial := false
+	for _, present := range masterSections {
+		if present {
+			masterPresent = true
+		} else {
+			partial = true
+		}
+	}
+	// Archives from this build always carry every section (no
+	// omitempty); a partial set at the current version is crafted
+	// or corrupt and must not wipe the absent sections. Older
+	// archives used omitempty, where absent meant empty.
+	if masterPresent && partial && payload.Version == version.Get().Version {
+		return RestoreResult{}, fmt.Errorf("backup contains a partial master section set; refusing to restore")
+	}
 	if masterPresent {
-		seen := map[string]bool{}
-		seenNames := map[string]bool{}
-		for _, r := range payload.Resellers {
-			if r.ID == "" || r.Username == "" || seen[r.ID] || seenNames[r.Username] {
-				return RestoreResult{}, fmt.Errorf("backup contains an incomplete or duplicate reseller record")
-			}
-			seen[r.ID] = true
-			seenNames[r.Username] = true
-		}
-		for _, w := range payload.ResellerWallets {
-			if w.ResellerID == "" || w.BalanceMicro < 0 {
-				return RestoreResult{}, fmt.Errorf("backup contains an invalid reseller wallet")
-			}
-			switch w.BillingMode {
-			case database.BillingLegacy, database.BillingTrial, database.BillingPayg:
-			default:
-				return RestoreResult{}, fmt.Errorf("backup contains an invalid billing mode")
-			}
-		}
-		seenGateways := map[string]bool{}
-		for _, g := range payload.Gateways {
-			if g.ID == "" || seenGateways[g.ID] {
-				return RestoreResult{}, fmt.Errorf("backup contains an incomplete or duplicate gateway record")
-			}
-			seenGateways[g.ID] = true
-		}
-		seenNodes := map[string]bool{}
-		for _, n := range payload.LogicalNodes {
-			if n.ID == "" || n.GatewayID == "" || seenNodes[n.ID] {
-				return RestoreResult{}, fmt.Errorf("backup contains an incomplete or duplicate node record")
-			}
-			seenNodes[n.ID] = true
+		if err := validateMasterRefs(&payload); err != nil {
+			return RestoreResult{}, err
 		}
 	}
 
@@ -337,66 +292,33 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 		}
 	}
 
-	// Replace subscribers.
-	existing, err := db.ListClientsRaw()
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	keep := map[string]bool{}
-	for _, c := range payload.Clients {
-		keep[c.ID] = true
-		if err := db.SaveClient(c); err != nil {
-			return RestoreResult{}, err
-		}
-	}
-	for _, c := range existing {
-		if !keep[c.ID] {
-			if err := db.DeleteClient(c.ID); err != nil {
-				return RestoreResult{}, err
-			}
-		}
-	}
-	// Replace policies.
-	existingPolicies, err := db.ListPolicies()
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	keepPolicy := map[string]bool{}
-	for _, p := range payload.Policies {
-		keepPolicy[p.Key] = true
-	}
-	if err := db.SavePolicies(payload.Policies); err != nil {
-		return RestoreResult{}, err
-	}
-	for _, p := range existingPolicies {
-		if !keepPolicy[p.Key] {
-			if err := db.DeletePolicy(p.Key); err != nil {
-				return RestoreResult{}, err
-			}
-		}
-	}
-	// Settings.
-	applied := []string{}
-	for _, key := range backupSettingKeys {
-		if raw, ok := payload.Settings[key]; ok {
-			if err := db.SetSettingRaw(key, raw); err != nil {
-				return RestoreResult{}, err
-			}
-			applied = append(applied, key)
-		}
-	}
-	if masterPresent {
-		if err := restoreMasterRecords(db, payload); err != nil {
-			return RestoreResult{}, err
-		}
-	}
+	// One transaction for the whole restore: a failure anywhere
+	// leaves the panel exactly as it was. Absent allowlisted
+	// settings are deleted (archive is truth).
 	for key, raw := range payload.Settings {
 		if strings.HasPrefix(key, "sales_bot_state:") {
-			if err := db.SetSettingRaw(key, migrateBackupSettingProfiles(raw)); err != nil {
-				return RestoreResult{}, err
-			}
+			payload.Settings[key] = migrateBackupSettingProfiles(raw)
+		}
+	}
+	applied := []string{}
+	for _, key := range backupSettingKeys {
+		if _, ok := payload.Settings[key]; ok {
 			applied = append(applied, key)
 		}
+	}
+	for key := range payload.Settings {
+		if strings.HasPrefix(key, "sales_bot_state:") {
+			applied = append(applied, key)
+		}
+	}
+	if err := db.RestoreBackup(&database.BackupData{
+		Clients: payload.Clients, Policies: payload.Policies,
+		Settings: payload.Settings, Resellers: payload.Resellers,
+		ResellerWallets: payload.ResellerWallets, ResellerWalletTx: payload.ResellerWalletTx,
+		ResellerUserBilling: payload.ResellerUserBilling, Gateways: payload.Gateways,
+		LogicalNodes: payload.LogicalNodes, JoinCodes: payload.JoinCodes,
+	}, backupSettingKeys, masterPresent); err != nil {
+		return RestoreResult{}, err
 	}
 	return RestoreResult{
 		Clients: len(payload.Clients), Policies: len(payload.Policies),
@@ -444,133 +366,118 @@ func migrateBackupSettingProfiles(raw json.RawMessage) json.RawMessage {
 	return out
 }
 
-// restoreMasterRecords replaces the reseller/wallet/gateway/node
-// buckets with the archive's sections.
-func restoreMasterRecords(db *database.DB, payload backupPayload) error {
-	keepResellers := map[string]bool{}
+// versionNewer compares dotted numeric versions (a > b).
+func versionNewer(a, b string) bool {
+	parse := func(v string) [3]int {
+		var out [3]int
+		v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+		if i := strings.IndexByte(v, '-'); i >= 0 {
+			v = v[:i]
+		}
+		for i, part := range strings.SplitN(v, ".", 3) {
+			n := 0
+			for _, ch := range part {
+				if ch < '0' || ch > '9' {
+					break
+				}
+				n = n*10 + int(ch-'0')
+			}
+			out[i] = n
+		}
+		return out
+	}
+	av, bv := parse(a), parse(b)
+	for i := range av {
+		if av[i] != bv[i] {
+			return av[i] > bv[i]
+		}
+	}
+	return false
+}
+
+// validateMasterRefs checks uniqueness and referential integrity
+// of the master sections before any write.
+func validateMasterRefs(payload *backupPayload) error {
+	resellers := map[string]bool{}
+	names := map[string]bool{}
 	for _, r := range payload.Resellers {
-		keepResellers[r.ID] = true
-		if err := db.SaveReseller(r); err != nil {
-			return err
+		if r.ID == "" || r.Username == "" || resellers[r.ID] || names[r.Username] {
+			return fmt.Errorf("backup contains an incomplete or duplicate reseller record")
 		}
+		resellers[r.ID] = true
+		names[r.Username] = true
 	}
-	existing2, err := db.ListResellers()
-	if err != nil {
-		return err
-	}
-	for _, r := range existing2 {
-		if !keepResellers[r.ID] {
-			if err := db.DeleteReseller(r.ID); err != nil {
-				return err
-			}
-		}
-	}
-	keepWallets := map[string]bool{}
+	wallets := map[string]bool{}
 	for _, w := range payload.ResellerWallets {
-		keepWallets[w.ResellerID] = true
-		if err := db.SaveResellerWallet(w); err != nil {
-			return err
+		if w.ResellerID == "" || w.BalanceMicro < 0 || wallets[w.ResellerID] {
+			return fmt.Errorf("backup contains an invalid or duplicate reseller wallet")
+		}
+		if !resellers[w.ResellerID] {
+			return fmt.Errorf("backup wallet references unknown reseller %q", w.ResellerID)
+		}
+		wallets[w.ResellerID] = true
+		switch w.BillingMode {
+		case database.BillingLegacy, database.BillingTrial, database.BillingPayg:
+		default:
+			return fmt.Errorf("backup contains an invalid billing mode")
 		}
 	}
-	existing3, err := db.ListResellerWallets()
-	if err != nil {
-		return err
-	}
-	for _, w := range existing3 {
-		if !keepWallets[w.ResellerID] {
-			if err := db.DeleteResellerWallet(w.ResellerID); err != nil {
-				return err
-			}
-		}
-	}
-	keepTx := map[string]bool{}
+	txIDs := map[string]bool{}
 	for _, tx := range payload.ResellerWalletTx {
-		keepTx[tx.ID] = true
-		if err := db.SaveResellerWalletTx(tx); err != nil {
-			return err
+		if tx.ID == "" || txIDs[tx.ID] {
+			return fmt.Errorf("backup contains an incomplete or duplicate wallet transaction")
+		}
+		txIDs[tx.ID] = true
+		if tx.ResellerID != "" && !resellers[tx.ResellerID] {
+			return fmt.Errorf("backup wallet transaction references unknown reseller %q", tx.ResellerID)
 		}
 	}
-	existing4, err := db.ListResellerWalletTx("")
-	if err != nil {
-		return err
-	}
-	for _, tx := range existing4 {
-		if !keepTx[tx.ID] {
-			if err := db.DeleteResellerWalletTx(tx.ID); err != nil {
-				return err
-			}
-		}
-	}
-	keepBilling := map[string]bool{}
+	billing := map[string]bool{}
 	for _, b := range payload.ResellerUserBilling {
-		keepBilling[b.UserID] = true
-		if err := db.SaveResellerUserBilling(b); err != nil {
-			return err
+		if b.UserID == "" || billing[b.UserID] {
+			return fmt.Errorf("backup contains an incomplete or duplicate billing record")
+		}
+		billing[b.UserID] = true
+		if b.ResellerID != "" && !resellers[b.ResellerID] {
+			return fmt.Errorf("backup billing references unknown reseller %q", b.ResellerID)
 		}
 	}
-	existing5, err := db.ListResellerUserBilling("")
-	if err != nil {
-		return err
-	}
-	for _, b := range existing5 {
-		if !keepBilling[b.UserID] {
-			if err := db.DeleteResellerUserBilling(b.UserID); err != nil {
-				return err
-			}
-		}
-	}
-	keepGateways := map[string]bool{}
+	gateways := map[string]bool{}
 	for _, g := range payload.Gateways {
-		keepGateways[g.ID] = true
-		if err := db.SaveGateway(g); err != nil {
-			return err
+		if g.ID == "" || gateways[g.ID] {
+			return fmt.Errorf("backup contains an incomplete or duplicate gateway record")
+		}
+		gateways[g.ID] = true
+		if g.OwnerResellerID != "" && !resellers[g.OwnerResellerID] {
+			return fmt.Errorf("backup gateway references unknown reseller %q", g.OwnerResellerID)
 		}
 	}
-	existing6, err := db.ListGateways()
-	if err != nil {
-		return err
-	}
-	for _, g := range existing6 {
-		if !keepGateways[g.ID] {
-			if err := db.DeleteGateway(g.ID); err != nil {
-				return err
-			}
-		}
-	}
-	keepNodes := map[string]bool{}
+	nodes := map[string]bool{}
 	for _, n := range payload.LogicalNodes {
-		keepNodes[n.ID] = true
-		if err := db.SaveLogicalNode(n); err != nil {
-			return err
+		if n.ID == "" || n.GatewayID == "" || nodes[n.ID] {
+			return fmt.Errorf("backup contains an incomplete or duplicate node record")
+		}
+		nodes[n.ID] = true
+		if !gateways[n.GatewayID] {
+			return fmt.Errorf("backup node references unknown gateway %q", n.GatewayID)
 		}
 	}
-	existing7, err := db.ListLogicalNodes("")
-	if err != nil {
-		return err
-	}
-	for _, n := range existing7 {
-		if !keepNodes[n.ID] {
-			if err := db.DeleteLogicalNode(n.ID); err != nil {
-				return err
-			}
-		}
-	}
-	keepCodes := map[string]bool{}
+	codes := map[string]bool{}
 	for _, c := range payload.JoinCodes {
-		keepCodes[c.ID] = true
-		if err := db.SaveJoinCode(c); err != nil {
-			return err
+		if c.ID == "" || codes[c.ID] {
+			return fmt.Errorf("backup contains an incomplete or duplicate join code")
+		}
+		codes[c.ID] = true
+		if c.GatewayID != "" && !gateways[c.GatewayID] {
+			return fmt.Errorf("backup join code references unknown gateway %q", c.GatewayID)
 		}
 	}
-	existing8, err := db.ListJoinCodes("")
-	if err != nil {
-		return err
-	}
-	for _, c := range existing8 {
-		if !keepCodes[c.ID] {
-			if err := db.DeleteJoinCode(c.ID); err != nil {
-				return err
-			}
+	for _, c := range payload.Clients {
+		if c.OwnerResellerID != "" && !resellers[c.OwnerResellerID] {
+			return fmt.Errorf("backup subscriber references unknown reseller %q", c.OwnerResellerID)
+		}
+		if c.NodeID != "" && !nodes[c.NodeID] && !database.IsDefaultInternalNode(c.NodeID) {
+			return fmt.Errorf("backup subscriber references unknown node %q", c.NodeID)
 		}
 	}
 	return nil

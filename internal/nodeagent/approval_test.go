@@ -339,13 +339,16 @@ func rawHTTP(t *testing.T, port int, req string) string {
 }
 
 func TestTenantCapsExpiryAndClientDisable(t *testing.T) {
-	// Max-clients cap rejects the snapshot whole.
+	// Max-clients cap quarantines excess clients; snapshot applies.
 	over := gatewayConfigV1()
-	over.Tenants[0].MaxClients = 0
 	over.Tenants[0].Clients = append(over.Tenants[0].Clients, RemoteClient{ID: "g2"})
 	over.Tenants[0].MaxClients = 1
-	if _, err := over.normalize("gw", ModeGateway); err == nil || !strings.Contains(err.Error(), "max_clients") {
+	normOver, err := over.normalize("gw", ModeGateway)
+	if err != nil {
 		t.Fatalf("max_clients normalize error = %v", err)
+	}
+	if len(normOver.tenants[0].Clients) != 1 || len(normOver.warnings) == 0 {
+		t.Fatalf("over-cap clients not quarantined: %+v warnings=%v", normOver.tenants[0].Clients, normOver.warnings)
 	}
 
 	cfg := labConfig(t, nil)

@@ -361,7 +361,7 @@ def _resolver_ips(hostname, resolver=None):
         answers = effective(hostname)
     except Exception:
         raise GatewayError(
-            "gateway base_url host cannot be resolved")
+            "آدرس درگاه قابل دسترسی نیست؛ دامنهٔ درگاه را بررسی کنید.")
     if isinstance(answers, str):
         answers = [answers]
     ips = []
@@ -380,15 +380,15 @@ def _resolver_ips(hostname, resolver=None):
             ip = ipaddress.ip_address(str(candidate).strip())
         except ValueError:
             raise GatewayError(
-                "gateway base_url host cannot be resolved")
+                "آدرس درگاه قابل دسترسی نیست؛ دامنهٔ درگاه را بررسی کنید.")
         if not _is_global_ip(ip):
             raise GatewayError(
-                "gateway base_url must be a public https URL")
+                "آدرس درگاه باید HTTPS عمومی باشد.")
         if str(ip) not in ips:
             ips.append(str(ip))
     if not ips:
         raise GatewayError(
-            "gateway base_url host cannot be resolved")
+            "آدرس درگاه قابل دسترسی نیست؛ دامنهٔ درگاه را بررسی کنید.")
     return ips
 
 
@@ -401,7 +401,7 @@ def _validated_public_https(value, resolver=None,
         normalize_path=normalize_path)
     if syntax is None:
         raise GatewayError(
-            "gateway base_url must be a public https URL")
+            "آدرس درگاه باید HTTPS عمومی باشد.")
     normalized, host, is_ip = syntax
     ips = [host] if is_ip else _resolver_ips(host, resolver)
     return normalized, host, ips
@@ -453,10 +453,10 @@ def _pinned_https_request(method, url, data, headers, timeout,
                 length = None
             if length is not None and \
                     length > max_response_bytes:
-                raise GatewayError("gateway response too large")
+                raise GatewayError("پاسخ درگاه بیش از حد بزرگ بود.")
             body = resp.read(max_response_bytes + 1)
             if len(body) > max_response_bytes:
-                raise GatewayError("gateway response too large")
+                raise GatewayError("پاسخ درگاه بیش از حد بزرگ بود.")
             return resp.status, body
         except GatewayError:
             raise
@@ -469,7 +469,7 @@ def _pinned_https_request(method, url, data, headers, timeout,
                 conn.close()
             if raw is not None:
                 raw.close()
-    raise GatewayError("gateway unreachable: %s" % last_error)
+    raise GatewayError("اتصال به درگاه برقرار نشد.")
 
 
 def default_http(method, url, json_body=None, form=None,
@@ -496,7 +496,7 @@ def default_http(method, url, json_body=None, form=None,
         status, body_bytes = _pinned_https_request(
             method, url, data, hdrs, timeout, resolver, cap)
         if len(body_bytes) > cap:
-            raise GatewayError("gateway response too large")
+            raise GatewayError("پاسخ درگاه بیش از حد بزرگ بود.")
         body = body_bytes.decode("utf-8", "replace")
     else:
         request = urllib.request.Request(
@@ -508,7 +508,7 @@ def default_http(method, url, json_body=None, form=None,
                     body_bytes = resp.read(max_response_bytes + 1)
                     if len(body_bytes) > max_response_bytes:
                         raise GatewayError(
-                            "gateway response too large")
+                            "پاسخ درگاه بیش از حد بزرگ بود.")
                     body = body_bytes.decode("utf-8", "replace")
                 else:
                     body = resp.read().decode("utf-8", "replace")
@@ -518,13 +518,13 @@ def default_http(method, url, json_body=None, form=None,
                 body_bytes = exc.read(max_response_bytes + 1)
                 if len(body_bytes) > max_response_bytes:
                     raise GatewayError(
-                        "gateway response too large")
+                        "پاسخ درگاه بیش از حد بزرگ بود.")
                 body = body_bytes.decode("utf-8", "replace")
             else:
                 body = exc.read().decode("utf-8", "replace")
             status = exc.code
         except (urllib.error.URLError, OSError) as exc:
-            raise GatewayError("gateway unreachable: %s" % exc)
+            raise GatewayError("اتصال به درگاه برقرار نشد.")
     try:
         return status, json.loads(body)
     except ValueError:
@@ -540,17 +540,17 @@ def create_payment(gateway_id, config, amount_toman, order_id,
     """Return (redirect_url, gateway_ref[, note_fa])."""
     fn = _CREATE.get(gateway_id)
     if fn is None:
-        raise GatewayError("unknown gateway")
+        raise GatewayError("درگاه پرداخت شناخته‌شده نیست.")
     config = config or {}
     # Fail closed: a gateway with missing merchant credentials
     # (e.g. an empty API key, which would also make webhook
     # signatures forgeable) is never used, even if a stale
     # enabled flag or a hand-built config reaches here.
     if not _configured(gateway_id, config):
-        raise GatewayError("gateway config incomplete")
+        raise GatewayError("تنظیمات درگاه پرداخت کامل نیست.")
     amount = int(amount_toman)
     if amount <= 0 or not str(order_id or ""):
-        raise GatewayError("gateway order invalid")
+        raise GatewayError("سفارش پرداخت نامعتبر است.")
     return fn(config, amount, str(order_id),
               callback_url, _http(http))
 
@@ -560,7 +560,7 @@ def verify_payment(gateway_id, config, amount_toman, order,
     """Return (ok, transaction_id)."""
     fn = _VERIFY.get(gateway_id)
     if fn is None:
-        raise GatewayError("unknown gateway")
+        raise GatewayError("درگاه پرداخت شناخته‌شده نیست.")
     config = config or {}
     if not _configured(gateway_id, config):
         return False, ""
@@ -638,11 +638,11 @@ def _https_url(value):
 def _base_url(config):
     base = _cfg(config, "base_url").rstrip("/")
     if not base.startswith("https://"):
-        raise GatewayError("gateway base_url must be https")
+        raise GatewayError("آدرس درگاه باید HTTPS باشد.")
     return base
 
 
-def _fail(message="gateway error"):
+def _fail(message="خطای درگاه پرداخت."):
     raise GatewayError(message)
 
 

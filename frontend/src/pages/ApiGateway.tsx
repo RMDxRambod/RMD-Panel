@@ -3,7 +3,7 @@ import { Alert, App, Button, Card, Input, InputNumber, Modal, Popconfirm, Select
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ADMIN_BASE, post, request } from '../api/client'
+import { ADMIN_BASE, friendlyApiError, post, request } from '../api/client'
 import type { PanelConfig } from '../api/types'
 import CopyButton from '../components/CopyButton'
 import { LoadError } from '../components/ui'
@@ -288,9 +288,11 @@ function ScopedKeysCard() {
   const [scopes, setScopes] = useState<string[]>(['read'])
   const [rate, setRate] = useState(300)
   const [editing, setEditing] = useState<ScopedKey | null>(null)
-  // Minting/upgrading/rotating an admin-scope key from a session
-  // needs reauth server-side (current_password + TOTP when on);
-  // the pending action waits here while ReauthModal collects it.
+  // Minting/upgrading/rotating a write-capable key (any scope beyond
+  // read) from a session needs reauth server-side (current_password +
+  // TOTP when on); the pending action waits here while ReauthModal
+  // collects it. Read-only keys stay reauth-free, like the server.
+  const sensitiveScopes = (list: string[]) => list.some((s) => s !== 'read')
   const [reauthFor, setReauthFor] = useState<
     { kind: 'create' } | { kind: 'update' } | { kind: 'rotate'; key: ScopedKey } | null
   >(null)
@@ -375,7 +377,7 @@ function ScopedKeysCard() {
             placeholder="scopes"
           />
           <InputNumber value={rate} min={1} max={100000} onChange={(v) => setRate(v ?? 300)} addonAfter={L('/min', 'در دقیقه')} />
-          <Button type="primary" loading={create.isPending} disabled={scopes.length === 0 || create.isPending} onClick={() => { if (create.isPending) return; if (scopes.includes('admin')) setReauthFor({ kind: 'create' }); else create.mutate(undefined) }}>
+          <Button type="primary" loading={create.isPending} disabled={scopes.length === 0 || create.isPending} onClick={() => { if (create.isPending) return; if (sensitiveScopes(scopes)) setReauthFor({ kind: 'create' }); else create.mutate(undefined) }}>
             {L('Create key', 'ساخت کلید')}
           </Button>
         </Space>
@@ -422,7 +424,7 @@ function ScopedKeysCard() {
                     >
                       {L('Edit', 'ویرایش')}
                     </Button>
-                    {k.scopes.includes('admin') ? (
+                    {sensitiveScopes(k.scopes) ? (
                       <Button size="small" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) setReauthFor({ kind: 'rotate', key: k }) }}>
                         {L('Rotate', 'چرخش')}
                       </Button>
@@ -470,7 +472,7 @@ function ScopedKeysCard() {
         keyboard={!update.isPending}
         cancelButtonProps={{ disabled: update.isPending }}
         okButtonProps={{ disabled: editScopes.length === 0 || update.isPending }}
-        onOk={() => { if (update.isPending) return; if (editScopes.includes('admin')) setReauthFor({ kind: 'update' }); else update.mutate(undefined) }}
+        onOk={() => { if (update.isPending) return; if (sensitiveScopes(editScopes)) setReauthFor({ kind: 'update' }); else update.mutate(undefined) }}
         onCancel={() => { if (!update.isPending) setEditing(null) }}
       >
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
@@ -506,8 +508,8 @@ function ScopedKeysCard() {
         danger={reauthFor?.kind === 'rotate'}
         title={L('Confirm with your password', 'تأیید با رمز عبور')}
         body={L(
-          'An admin-scope key is a full-access credential, so creating, upgrading or rotating one needs your current password (and the two-factor code when it is on).',
-          'کلید با دسترسی ادمین یعنی دسترسی کامل؛ برای ساخت، ارتقا یا چرخش آن رمز فعلی‌تان لازم است (و کد دومرحله‌ای اگر فعال باشد).',
+          'A write-capable key is a durable credential, so creating, upgrading or rotating one needs your current password (and the two-factor code when it is on).',
+          'کلید دارای دسترسی نوشتن یک اعتبار ماندگار است؛ برای ساخت، ارتقا یا چرخش آن رمز فعلی‌تان لازم است (و کد دومرحله‌ای اگر فعال باشد).',
         )}
         okText={
           reauthFor?.kind === 'create'
@@ -631,7 +633,7 @@ function WebhooksCard() {
         void message[d?.success ? 'success' : 'warning'](
           d?.success
             ? L(`Ping delivered (HTTP ${d.status_code})`, `پینگ تحویل شد (HTTP ${d.status_code})`)
-            : L(`Ping failed: ${d?.error ?? 'unknown'}`, `پینگ ناموفق: ${d?.error ?? ''}`),
+            : L(`Ping failed: ${d?.error ?? 'unknown'}`, `پینگ ناموفق: ${friendlyApiError(d?.error ?? '')}`),
         )
       } else void message.success(L('Done', 'انجام شد'))
     },

@@ -339,15 +339,10 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 		return compensate(err)
 	}
 	if mode == database.BillingTrial {
-		w, err := ws.db.GetResellerWallet(reseller.ID)
-		if err != nil || w == nil {
-			if err == nil {
-				err = fmt.Errorf("wallet not found")
-			}
-			return compensate(err)
-		}
-		w.BillingMode, w.TrialEndsAt, w.LastBilledAt, w.Suspended = mode, trialEnds, now, false
-		if err := ws.db.SaveResellerWallet(*w); err != nil {
+		err := ws.setWalletBillingMode(reseller.ID, mode, now, trialEnds, func(w *database.ResellerWallet) {
+			w.TrialEndsAt, w.Suspended = trialEnds, false
+		})
+		if err != nil {
 			return compensate(err)
 		}
 	}
@@ -616,24 +611,19 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		return internalOpErr(err)
 	}
 	if in.BillingMode != "" {
-		wallet, err := ws.ensureResellerWallet(reseller.ID, in.BillingMode, now, 0)
-		if err != nil || wallet == nil {
-			if err == nil {
-				err = fmt.Errorf("wallet not found")
+		// Under paygMu on the freshest row: the old unlocked
+		// read-modify-write lost concurrent bill/credit updates.
+		err := ws.setWalletBillingMode(reseller.ID, in.BillingMode, now, 0, func(wallet *database.ResellerWallet) {
+			if in.BillingMode == database.BillingTrial {
+				days := in.TrialDays
+				if days <= 0 {
+					days = 1
+				}
+				wallet.TrialEndsAt = now + int64(days)*86400
+				wallet.Suspended = false
 			}
-			return internalOpErr(err)
-		}
-		wallet.BillingMode = in.BillingMode
-		wallet.LastBilledAt = now
-		if in.BillingMode == database.BillingTrial {
-			days := in.TrialDays
-			if days <= 0 {
-				days = 1
-			}
-			wallet.TrialEndsAt = now + int64(days)*86400
-			wallet.Suspended = false
-		}
-		if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+		})
+		if err != nil {
 			return internalOpErr(err)
 		}
 	}

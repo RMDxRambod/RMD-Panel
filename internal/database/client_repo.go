@@ -682,6 +682,13 @@ func (db *DB) registerIP(client *Client, newIP string) (*Client, bool, error) {
 // findOwnerOfIP walks the accounts bucket for a record whose registered address
 // is ip, belonging to a different client than excludeID. Returns whether such a
 // record exists and its account name (best-effort, for the error message).
+// IPOwner reports whether ip is registered to a different account
+// than excludeID (panel write paths reject cross-tenant duplicates
+// with it; the resolver refuses ambiguous IPs as a fence).
+func (db *DB) IPOwner(ip string, excludeID string) (bool, string) {
+	return db.findOwnerOfIP(ip, excludeID)
+}
+
 func (db *DB) findOwnerOfIP(ip string, excludeID string) (bool, string) {
 	owner := ""
 	found := false

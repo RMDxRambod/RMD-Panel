@@ -316,6 +316,13 @@ func LoadSalesBotConfig(db *database.DB) SalesBotConfig {
 	if db != nil {
 		_ = db.GetSetting(SalesBotSettingKey, &cfg)
 	}
+	return FinalizeSalesBotConfig(cfg)
+}
+
+// FinalizeSalesBotConfig fills built-in text defaults. A reseller
+// bot scope builds its config from the reseller's own bot record
+// (never the master setting) and finalizes it the same way.
+func FinalizeSalesBotConfig(cfg SalesBotConfig) SalesBotConfig {
 	if cfg.RenewalContact == "" {
 		cfg.RenewalContact = DefaultRenewalContact
 	}

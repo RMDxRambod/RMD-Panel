@@ -95,10 +95,15 @@ func (ws *WebServer) handleBackupExport(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Passphrase string `json:"passphrase"`
+		Passphrase      string `json:"passphrase"`
+		CurrentPassword string `json:"current_password"`
+		Code            string `json:"code"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
 		return
 	}
 	archive, err := service.BuildBackupArchive(ws.db, req.Passphrase)
@@ -121,11 +126,16 @@ func (ws *WebServer) handleBackupRestore(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Passphrase string          `json:"passphrase"`
-		Archive    json.RawMessage `json:"archive"`
+		Passphrase      string          `json:"passphrase"`
+		Archive         json.RawMessage `json:"archive"`
+		CurrentPassword string          `json:"current_password"`
+		Code            string          `json:"code"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&req); err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
 		return
 	}
 	archive := []byte(req.Archive)
@@ -165,9 +175,14 @@ func (ws *WebServer) handleBackupBotSettings(w http.ResponseWriter, r *http.Requ
 			IntervalHours   int     `json:"interval_hours"`
 			Passphrase      string  `json:"passphrase"`
 			ClearPassphrase bool    `json:"clear_passphrase"`
+			CurrentPassword string  `json:"current_password"`
+			Code            string  `json:"code"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
 			return
 		}
 		b := ws.loadBackupBot()
@@ -299,6 +314,16 @@ func (ws *WebServer) handleBackupBotSend(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodPost {
 		httpx.WriteMethodNotAllowed(w, "POST")
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		Code            string `json:"code"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
+	}
+	if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)

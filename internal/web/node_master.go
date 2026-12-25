@@ -1,6 +1,7 @@
 package web
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -41,7 +43,70 @@ const (
 	nodeJoinCodeTTLSeconds      = 30 * 60
 	nodeHeartbeatIntervalSecond = 30
 	nodeOnlineWindowSeconds     = 120
+	// Provisional/previous credentials live at most this long
+	// after join/approve/rotate; after it they are refused and
+	// cleared instead of authenticating forever.
+	nodeStaleCredentialTTLSeconds = 7 * 24 * 3600
+	// Heartbeat bodies carry per-client usage; the old 1MiB cap
+	// 400'd large gateways and the agent treated that as
+	// fail-closed, sleeping the whole node.
+	nodeHeartbeatMaxBody = 16 << 20
+	nodeJoinMaxBody      = 256 << 10
 )
+
+// verifyNodeSignature checks the Ed25519 request signature the
+// agent sends on every join/heartbeat:
+// Ed25519("<ts>.<path>.<hex(sha256(body))>") with a 5-minute
+// freshness window. expectedKeyHex, when set, pins the key (the
+// one registered at join); otherwise the header key is used and
+// returned for pinning.
+func verifyNodeSignature(r *http.Request, body []byte, expectedKeyHex string) (string, bool) {
+	keyHex := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Node-Public-Key")))
+	if expectedKeyHex != "" {
+		if keyHex != "" && keyHex != strings.ToLower(expectedKeyHex) {
+			return "", false
+		}
+		keyHex = strings.ToLower(expectedKeyHex)
+	}
+	pub, err := hex.DecodeString(keyHex)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return "", false
+	}
+	tsRaw := strings.TrimSpace(r.Header.Get("X-Node-Timestamp"))
+	var ts int64
+	if _, err := fmt.Sscan(tsRaw, &ts); err != nil || ts <= 0 {
+		return "", false
+	}
+	if drift := time.Now().Unix() - ts; drift > 300 || drift < -300 {
+		return "", false
+	}
+	sig, err := hex.DecodeString(strings.TrimSpace(r.Header.Get("X-Node-Signature")))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return "", false
+	}
+	sum := sha256.Sum256(body)
+	msg := fmt.Sprintf("%d.%s.%s", ts, r.URL.Path, hex.EncodeToString(sum[:]))
+	if !ed25519.Verify(ed25519.PublicKey(pub), []byte(msg), sig) {
+		return "", false
+	}
+	return keyHex, true
+}
+
+func readNodeBody(w http.ResponseWriter, r *http.Request, max int64) ([]byte, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			// Distinct code: the agent must treat an oversized
+			// report as degraded/transport, never fail-closed.
+			nodeAPIError(w, http.StatusRequestEntityTooLarge, "heartbeat_too_large")
+		} else {
+			nodeAPIError(w, http.StatusBadRequest, "bad_request")
+		}
+		return nil, false
+	}
+	return body, true
+}
 
 func boolOrDefault(v *bool, def bool) bool {
 	if v == nil {
@@ -471,6 +536,15 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 	allUsers := []map[string]any{}
 	planDefs := map[string][]string{}
 	rules := ws.loadRulesConfig()
+	// Preset category toggles ride in every tenant (round 4):
+	// without them an external node never saw a toggle change —
+	// only custom lists synced.
+	presetRules := map[string]bool{}
+	for key := range matcher.PresetRuleKeys {
+		if v, ok := rules[key].(bool); ok {
+			presetRules[key] = v
+		}
+	}
 	customBlocked, _ := rules["custom_blocked"].([]string)
 	customDirect, _ := rules["custom_direct"].([]string)
 	if customBlocked == nil {
@@ -480,9 +554,9 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 		customDirect = []string{}
 	}
 	if approved {
-		// Settle PAYG first so an exhausted panel drops out of this
-		// very config instead of the next periodic run.
-		ws.billAllResellerWallets(now)
+		// PAYG settlement is the CALLER's job, before gatewayMu is
+		// taken (lock order paygMu -> gatewayMu). Billing here
+		// deadlocked the join handler, which holds gatewayMu.
 		planDefs = ws.planDefinitions()
 		resellers, _ := ws.db.ListResellers()
 		wallets, _ := ws.db.ListResellerWallets()
@@ -546,7 +620,7 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 					"max_clients":   c.MaxClients, "expires_at": expires,
 					"enabled": c.Enabled, "effective_enabled": effective,
 					"reseller_id": c.OwnerResellerID, "note": c.Note,
-					"download_enabled":    true,
+					"download_enabled":    downloadEnabledFor(c),
 					"traffic_cap_bytes":   int64(c.TrafficLimitGB * 1024 * 1024 * 1024),
 					"traffic_reset_cycle": c.TrafficResetCycle,
 					"usage_reset_at":      c.TrafficManualResetAt,
@@ -570,7 +644,7 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 				tenantClients = append(tenantClients, map[string]any{
 					"id": c.ID, "name": c.Name, "allowed_ips": ips,
 					"profile_plan": "gaming", "custom_policies": policies,
-					"download_enabled": true, "max_clients": capIPs,
+					"download_enabled": downloadEnabledFor(c), "max_clients": capIPs,
 					"traffic_limit_gb":   c.TrafficLimitGB,
 					"traffic_used_bytes": c.TrafficUsedBytes,
 					"expires_at":         expires, "enabled": effective,
@@ -608,7 +682,7 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 				"tenant_id": node.TenantID, "node_id": node.ID, "name": node.Name,
 				"enabled": node.Enabled, "domain": domain, "sni_domains": sni,
 				"allowed_plans": []string{"gaming"}, "plan_definitions": planDefs,
-				"allow_all": false, "custom_blocked": customBlocked,
+				"allow_all": false, "rules": presetRules, "custom_blocked": customBlocked,
 				"custom_direct": customDirect, "clients": tenantClients,
 			})
 		}
@@ -641,6 +715,18 @@ func (ws *WebServer) gatewayConfig(g *database.Gateway, now int64) map[string]an
 			"acme_seq": g.ACMESeq,
 		},
 	}
+}
+
+// downloadEnabledFor derives the tenant download policy from the
+// account's own policies instead of the hardcoded true that made
+// the field dead on the panel side.
+func downloadEnabledFor(c *database.Client) bool {
+	for _, p := range c.CustomPolicies {
+		if p == "enable_downloads" {
+			return true
+		}
+	}
+	return false
 }
 
 // --- join / heartbeat ------------------------------------------------------------
@@ -691,6 +777,7 @@ type nodeReport struct {
 			TrafficUsedBytes uint64   `json:"traffic_used_bytes"`
 			AllowedIPs       []string `json:"allowed_ips"`
 			MaxClients       int      `json:"max_clients"`
+			TrafficResetAt   int64    `json:"traffic_reset_at"`
 		} `json:"client_usage"`
 	} `json:"tenants"`
 	UpdateStatus string `json:"update_status"`
@@ -769,7 +856,9 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	if rep.KeyFingerprint != "" {
 		g.KeyFingerprint = rep.KeyFingerprint
 	}
-	if rep.PublicKey != "" {
+	if rep.PublicKey != "" && g.PublicKey == "" {
+		// Pin once (at join); a heartbeat must never re-pin the
+		// identity key to a different one.
 		g.PublicKey = rep.PublicKey
 	}
 	g.LastHeartbeatAt = now
@@ -851,13 +940,28 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteMethodNotAllowed(w, "POST")
 		return
 	}
+	rawBody, ok := readNodeBody(w, r, nodeJoinMaxBody)
+	if !ok {
+		return
+	}
 	var rep nodeReport
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&rep); err != nil ||
+	if err := json.Unmarshal(rawBody, &rep); err != nil ||
 		strings.TrimSpace(rep.JoinCode) == "" || strings.TrimSpace(rep.InstanceID) == "" {
 		nodeAPIError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
+	// The join must be signed by the identity key it registers:
+	// otherwise anyone holding a leaked join code could pin THEIR
+	// key (or none) and the approved fingerprint would be fiction.
+	signedKey, sigOK := verifyNodeSignature(r, rawBody, "")
+	if !sigOK || !strings.EqualFold(signedKey, strings.TrimSpace(rep.PublicKey)) {
+		nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
+		return
+	}
 	now := time.Now().Unix()
+	// Settle PAYG before gatewayMu (lock order paygMu -> gatewayMu)
+	// so an exhausted panel drops out of the config below.
+	ws.billAllResellerWallets(now)
 	// One-time means one-time under concurrency too: the whole
 	// check-consume-issue sequence serialises on gatewayMu, so two
 	// simultaneous joins with the same code cannot both mint a
@@ -948,8 +1052,14 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	provisional := newNodeSecret("rmd_node_", 32)
 	gateway.ProvisionalCredentialHash = nodeSecretHash(provisional)
 	gateway.ProvisionalCredential = provisional
+	gateway.ProvisionalExpiresAt = now + nodeStaleCredentialTTLSeconds
 	gateway.PendingCredential = ""
 	gateway.PrevCredentialHash = ""
+	gateway.PrevExpiresAt = 0
+	gateway.PublicKey = signedKey
+	if rep.KeyFingerprint != "" {
+		gateway.KeyFingerprint = rep.KeyFingerprint
+	}
 	gateway.ApprovalStatus = database.GatewayPendingApproval
 	gateway.JoinRequestedAt = now
 	gateway.ApprovedAt, gateway.RejectedAt = 0, 0
@@ -996,6 +1106,10 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	if credential == r.Header.Get("Authorization") {
 		credential = ""
 	}
+	rawBody, bodyOK := readNodeBody(w, r, nodeHeartbeatMaxBody)
+	if !bodyOK {
+		return
+	}
 	var gateway *database.Gateway
 	kind := ""
 	digest := ""
@@ -1029,8 +1143,41 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
 		return
 	}
+	now0 := time.Now().Unix()
+	// Stale provisional/previous credentials expire: after the
+	// bound they authenticate nobody and are cleared.
+	if (kind == "provisional" && gateway.ProvisionalExpiresAt > 0 && now0 > gateway.ProvisionalExpiresAt) ||
+		(kind == "previous" && gateway.PrevExpiresAt > 0 && now0 > gateway.PrevExpiresAt) {
+		gatewayMu.Lock()
+		if cur, err := ws.db.GetGateway(gateway.ID); err == nil && cur != nil {
+			if kind == "provisional" {
+				cur.ProvisionalCredentialHash, cur.ProvisionalCredential, cur.ProvisionalExpiresAt = "", "", 0
+			} else {
+				cur.PrevCredentialHash, cur.PrevExpiresAt = "", 0
+				// The undelivered final credential dies with the
+				// previous one; admin rotates again to recover.
+				cur.PendingCredential = ""
+			}
+			_ = ws.db.SaveGateway(*cur)
+		}
+		gatewayMu.Unlock()
+		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
+		return
+	}
+	// Signature pinned to the key registered at join. Gateways
+	// joined before pinning (no stored key) must present a valid
+	// signature with the key they report, which then pins.
+	if gateway.PublicKey != "" {
+		if _, sigOK := verifyNodeSignature(r, rawBody, gateway.PublicKey); !sigOK {
+			nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
+			return
+		}
+	} else if _, sigOK := verifyNodeSignature(r, rawBody, ""); !sigOK {
+		nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
+		return
+	}
 	var rep nodeReport
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&rep); err != nil {
+	if err := json.Unmarshal(rawBody, &rep); err != nil {
 		nodeAPIError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
@@ -1042,7 +1189,11 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		nodeAPIError(w, http.StatusForbidden, "gateway_mismatch")
 		return
 	}
-	if rep.InstanceID != "" && gateway.InstanceID != "" && rep.InstanceID != gateway.InstanceID {
+	// instance_id is mandatory and must be the joined instance:
+	// a copied credential on a second machine must not heartbeat
+	// as this node by simply omitting the field.
+	if strings.TrimSpace(rep.InstanceID) == "" ||
+		(gateway.InstanceID != "" && rep.InstanceID != gateway.InstanceID) {
 		nodeAPIError(w, http.StatusForbidden, "instance_mismatch")
 		return
 	}
@@ -1069,6 +1220,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			if cur, err := ws.db.GetGateway(gateway.ID); err == nil && cur != nil &&
 				cur.ApprovalStatus == database.GatewayRejected {
 				cur.ProvisionalCredentialHash, cur.ProvisionalCredential = "", ""
+				cur.ProvisionalExpiresAt, cur.PrevExpiresAt = 0, 0
 				cur.CredentialHash, cur.PrevCredentialHash, cur.PendingCredential = "", "", ""
 				if err := ws.db.SaveGateway(*cur); err != nil {
 					log.Printf("[Node] rejected credential cleanup for gateway %s failed: %v", gateway.ID, err)
@@ -1122,6 +1274,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			cur, err := ws.db.GetGateway(gateway.ID)
 			if err == nil && cur != nil && cur.CredentialHash == digest {
 				cur.ProvisionalCredentialHash, cur.ProvisionalCredential = "", ""
+				cur.ProvisionalExpiresAt, cur.PrevExpiresAt = 0, 0
 				cur.PrevCredentialHash, cur.PendingCredential = "", ""
 				if err := ws.db.SaveGateway(*cur); err != nil {
 					// The old credential is still valid in the
@@ -1179,6 +1332,14 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				client.TrafficUsedBytes = cu.TrafficUsedBytes
 				changed = true
 			}
+			// A node-side cycle reset reports its stamp: accept
+			// the lower post-reset figure instead of resurrecting
+			// the pre-reset total from the panel copy.
+			if cu.TrafficResetAt > client.TrafficManualResetAt {
+				client.TrafficManualResetAt = cu.TrafficResetAt
+				client.TrafficUsedBytes = cu.TrafficUsedBytes
+				changed = true
+			}
 			if !stale && cu.AllowedIPs != nil {
 				capIPs := client.MaxClients
 				ips := cu.AllowedIPs
@@ -1189,7 +1350,21 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				} else if len(ips) > 1 {
 					ips = ips[:1]
 				}
-				if strings.Join(ips, ",") != strings.Join(client.AllowedIPs, ",") {
+				// Cross-tenant duplicate fence: a node report may
+				// not claim an address registered to a different
+				// account (ambiguous attribution / DoS).
+				dup := false
+				for _, ip := range ips {
+					if ip != "" {
+						if found, _ := ws.db.IPOwner(ip, client.ID); found {
+							dup = true
+							break
+						}
+					}
+				}
+				if dup {
+					log.Printf("[Node] heartbeat IP report for client %s rejected: address bound to another account", client.ID)
+				} else if strings.Join(ips, ",") != strings.Join(client.AllowedIPs, ",") {
 					client.AllowedIPs = ips
 					changed = true
 				}
@@ -1233,6 +1408,10 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	gateway = fresh
+	ws.billAllResellerWallets(now)
+	if fresh2, ok2 := ws.reloadGateway(w, gateway.ID); ok2 {
+		gateway = fresh2
+	}
 	config := ws.gatewayConfig(gateway, now)
 	enabled := gateway.Enabled
 	body := map[string]any{
@@ -1441,6 +1620,10 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		g.ApprovedAt, g.RejectedAt = now, 0
 		g.CredentialHash = nodeSecretHash(final)
 		g.PrevCredentialHash = ""
+		g.PrevExpiresAt = 0
+		// The provisional credential only has to survive until
+		// the node collects the final one: bound it from now.
+		g.ProvisionalExpiresAt = now + nodeStaleCredentialTTLSeconds
 		g.PendingCredential = final
 		if err := saveBump(); err != nil {
 			return nil, err
@@ -1471,6 +1654,7 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		}
 		next := newNodeSecret("rmd_node_", 32)
 		g.PrevCredentialHash = g.CredentialHash
+		g.PrevExpiresAt = now + nodeStaleCredentialTTLSeconds
 		g.CredentialHash = nodeSecretHash(next)
 		g.PendingCredential = next
 		g.CredentialRotatedAt = now
@@ -1480,6 +1664,7 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 	case "revoke-credential":
 		g.CredentialHash, g.PrevCredentialHash = "", ""
 		g.ProvisionalCredentialHash, g.ProvisionalCredential, g.PendingCredential = "", "", ""
+		g.ProvisionalExpiresAt, g.PrevExpiresAt = 0, 0
 		g.ApprovalStatus = database.GatewayAwaitingJoin
 		if err := saveBump(); err != nil {
 			return nil, err

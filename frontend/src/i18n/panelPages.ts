@@ -16,7 +16,7 @@ export const enPages = {
       dohUrl: 'Public DoH URL', dohUrlHelp: 'Leave empty unless DoH is published behind a tunnel or CDN. Must be https://host/dns-query. Only changes what the Connect guide shows.', dohSaved: 'Public DoH URL saved',
       session: 'Dashboard session', idle: 'Idle timeout (minutes)', idleHelp: 'Between 5 and 1440. A session ends after this much inactivity.', idleSaved: 'Session timeout applied',
       adminPath: 'Hidden admin path', adminPathHelp: 'The panel lives under this secret path. It is a locator, not a credential — keep passwords and two-factor on.',
-      regen: 'Regenerate path', regenTitle: 'Regenerate the admin path?', regenBody: 'Every bookmark, integration and session under the old path stops working immediately and you will be signed out.', pathRegenerated: 'Admin path regenerated — sign in at the new address',
+      regen: 'Regenerate path', regenTitle: 'Regenerate the admin path?', regenBody: 'Every bookmark, integration and session under the old path stops working immediately and you will be signed out. Enter your current password (and the two-factor code when it is on) to continue.', pathRegenerated: 'Admin path regenerated — sign in at the new address',
     },
     security: {
       signedOut: 'All sessions were ended. Signing you out…',
@@ -58,7 +58,7 @@ export const enPages = {
     },
     update: {
       title: 'Software update', current: 'Installed', latest: 'Latest release', checkedAt: 'Last checked', check: 'Check now', upToDate: 'You are on the latest version', found: 'A new version is available', checkFailed: 'The check failed — see the message below',
-      disabled: 'Update checks are disabled on this server.', slow: 'The update is taking longer than expected. Check: journalctl -u whiteprivatedns-update',
+      disabled: 'Update checks are disabled on this server.', slow: 'The update is taking longer than expected. Wait a few minutes and refresh this page; if it does not come back, ask the server admin to check the update service.',
     },
   },
   api: {
@@ -99,7 +99,7 @@ export const faPages: typeof enPages = {
       dohUrl: 'URL عمومی DoH', dohUrlHelp: 'اگر DoH پشت تونل یا CDN منتشر نشده خالی بگذارید. باید به شکل https://host/dns-query باشد و فقط آنچه راهنمای اتصال نشان می‌دهد را تغییر می‌دهد.', dohSaved: 'URL عمومی DoH ذخیره شد',
       session: 'نشست داشبورد', idle: 'مهلت بی‌فعالیتی (دقیقه)', idleHelp: 'بین ۵ تا ۱۴۴۰. نشست پس از این مدت بی‌فعالیتی بسته می‌شود.', idleSaved: 'مهلت نشست اعمال شد',
       adminPath: 'مسیر مخفی مدیریت', adminPathHelp: 'پنل زیر این مسیر مخفی قرار دارد. این مسیر فقط نشانی است و جای رمز عبور نمی‌گیرد؛ رمز و دومرحله‌ای را روشن نگه دارید.',
-      regen: 'ساخت مسیر جدید', regenTitle: 'مسیر مدیریت دوباره ساخته شود؟', regenBody: 'همهٔ بوکمارک‌ها، یکپارچه‌سازی‌ها و نشست‌های مسیر قبلی فوراً از کار می‌افتند و از حساب خارج می‌شوید.', pathRegenerated: 'مسیر مدیریت تغییر کرد — از نشانی جدید وارد شوید',
+      regen: 'ساخت مسیر جدید', regenTitle: 'مسیر مدیریت دوباره ساخته شود؟', regenBody: 'همهٔ بوکمارک‌ها، یکپارچه‌سازی‌ها و نشست‌های مسیر قبلی فوراً از کار می‌افتند و از حساب خارج می‌شوید. برای ادامه رمز فعلی‌تان را وارد کنید (و کد دومرحله‌ای اگر فعال باشد).', pathRegenerated: 'مسیر مدیریت تغییر کرد — از نشانی جدید وارد شوید',
     },
     security: {
       signedOut: 'همهٔ نشست‌ها بسته شد. در حال خروج…',
@@ -141,7 +141,7 @@ export const faPages: typeof enPages = {
     },
     update: {
       title: 'به‌روزرسانی نرم‌افزار', current: 'نصب‌شده', latest: 'آخرین نسخه', checkedAt: 'آخرین بررسی', check: 'بررسی اکنون', upToDate: 'آخرین نسخه را دارید', found: 'نسخهٔ جدید موجود است', checkFailed: 'بررسی ناموفق بود — پیام زیر را ببینید',
-      disabled: 'بررسی به‌روزرسانی روی این سرور غیرفعال است.', slow: 'به‌روزرسانی بیش از انتظار طول کشید. بررسی کنید: journalctl -u whiteprivatedns-update',
+      disabled: 'بررسی به‌روزرسانی روی این سرور غیرفعال است.', slow: 'به‌روزرسانی بیشتر از حد معمول طول کشید. چند دقیقه صبر کنید و این صفحه را تازه کنید؛ اگر پنل برنگشت، از مدیر سرور بخواهید وضعیت سرویس به‌روزرسانی را بررسی کند.',
     },
   },
   api: {

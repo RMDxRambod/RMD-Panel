@@ -1,12 +1,15 @@
 package web
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"whiteprivatedns/internal/auth"
 	"whiteprivatedns/internal/crypto"
 	"whiteprivatedns/internal/httpx"
 	"whiteprivatedns/internal/service"
@@ -44,15 +47,22 @@ type panelAdmin struct {
 	Enabled      bool   `json:"enabled"`
 	CreatedAt    int64  `json:"created_at,omitempty"`
 	UpdatedAt    int64  `json:"updated_at,omitempty"`
+	// Per-account TOTP (round 4): additional admins were
+	// password-only while the primary had 2FA. Secret is sealed
+	// with the settings bucket like the password hash.
+	TOTPSecret        string `json:"totp_secret,omitempty"`
+	TOTPPendingSecret string `json:"totp_pending_secret,omitempty"`
+	TOTPEnabled       bool   `json:"totp_enabled,omitempty"`
 }
 
 type panelAdminView struct {
-	Username  string `json:"username"`
-	Role      string `json:"role"`
-	Enabled   bool   `json:"enabled"`
-	Primary   bool   `json:"primary"`
-	CreatedAt int64  `json:"created_at,omitempty"`
-	UpdatedAt int64  `json:"updated_at,omitempty"`
+	Username    string `json:"username"`
+	Role        string `json:"role"`
+	Enabled     bool   `json:"enabled"`
+	Primary     bool   `json:"primary"`
+	TOTPEnabled bool   `json:"totp_enabled"`
+	CreatedAt   int64  `json:"created_at,omitempty"`
+	UpdatedAt   int64  `json:"updated_at,omitempty"`
 }
 
 func normalizeRole(role string) string {
@@ -89,11 +99,13 @@ func (ws *WebServer) savePanelAdmins(admins []panelAdmin) error {
 func (ws *WebServer) panelAdminViews() []panelAdminView {
 	views := []panelAdminView{{
 		Username: ws.primaryUsername(), Role: roleAdmin, Enabled: true, Primary: true,
+		TOTPEnabled: ws.authSettings.TOTPEnabledNow(),
 	}}
 	for _, a := range ws.loadPanelAdmins() {
 		views = append(views, panelAdminView{
 			Username: a.Username, Role: a.Role, Enabled: a.Enabled,
-			CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
+			TOTPEnabled: a.TOTPEnabled,
+			CreatedAt:   a.CreatedAt, UpdatedAt: a.UpdatedAt,
 		})
 	}
 	return views
@@ -103,12 +115,16 @@ func (ws *WebServer) panelAdminViews() []panelAdminView {
 // runs under the same gate as the primary login, and always runs (a dummy
 // verifier for unknown/disabled names) so timing does not enumerate users.
 func (ws *WebServer) verifyPanelAdmin(username, password string) (panelAdmin, bool) {
+	// Scan every account with a hashed constant-time name
+	// comparison: early break / raw compare leaked which names
+	// exist (and their length) through timing.
+	wantHash := sha256.Sum256([]byte(username))
 	var found *panelAdmin
 	for _, a := range ws.loadPanelAdmins() {
-		if a.Username == username {
+		nameHash := sha256.Sum256([]byte(a.Username))
+		if subtle.ConstantTimeCompare(nameHash[:], wantHash[:]) == 1 {
 			copy := a
 			found = &copy
-			break
 		}
 	}
 	verifier := ""
@@ -242,13 +258,18 @@ func (ws *WebServer) handlePanelAdmins(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"admins": ws.panelAdminViews()})
 	case http.MethodPost:
 		var req struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
-			Role     string `json:"role"`
-			Enabled  *bool  `json:"enabled"`
+			Username        string `json:"username"`
+			Password        string `json:"password"`
+			Role            string `json:"role"`
+			Enabled         *bool  `json:"enabled"`
+			CurrentPassword string `json:"current_password"`
+			Code            string `json:"code"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
 			return
 		}
 		username := strings.TrimSpace(req.Username)
@@ -305,7 +326,12 @@ func (ws *WebServer) handlePanelAdmins(w http.ResponseWriter, r *http.Request) {
 // DELETE removes. The primary account is immutable here.
 func (ws *WebServer) handlePanelAdminItem(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	username := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/admins/"), "/")
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/admins/"), "/")
+	if parts := strings.Split(rest, "/"); len(parts) == 3 && parts[1] == "totp" {
+		ws.handlePanelAdminTOTP(w, r, parts[0], parts[2])
+		return
+	}
+	username := rest
 	if username == "" {
 		httpx.WriteJSONError(w, http.StatusNotFound, "Account not found")
 		return
@@ -330,6 +356,16 @@ func (ws *WebServer) handlePanelAdminItem(w http.ResponseWriter, r *http.Request
 
 	switch r.Method {
 	case http.MethodDelete:
+		var delReq struct {
+			CurrentPassword string `json:"current_password"`
+			Code            string `json:"code"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&delReq)
+		}
+		if !ws.requireSensitiveReauth(w, r, delReq.CurrentPassword, delReq.Code) {
+			return
+		}
 		after := append(append([]panelAdmin{}, admins[:idx]...), admins[idx+1:]...)
 		if err := guardLastAdmin(admins, after, true); err != nil {
 			httpx.WriteJSONError(w, http.StatusForbidden, err.Error())
@@ -345,12 +381,17 @@ func (ws *WebServer) handlePanelAdminItem(w http.ResponseWriter, r *http.Request
 		_ = json.NewEncoder(w).Encode(map[string]any{"admins": ws.panelAdminViews()})
 	case http.MethodPut, http.MethodPatch:
 		var req struct {
-			Role     *string `json:"role"`
-			Enabled  *bool   `json:"enabled"`
-			Password *string `json:"password"`
+			Role            *string `json:"role"`
+			Enabled         *bool   `json:"enabled"`
+			Password        *string `json:"password"`
+			CurrentPassword string  `json:"current_password"`
+			Code            string  `json:"code"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
 			return
 		}
 		after := append([]panelAdmin{}, admins...)
@@ -394,5 +435,120 @@ func (ws *WebServer) handlePanelAdminItem(w http.ResponseWriter, r *http.Request
 		_ = json.NewEncoder(w).Encode(map[string]any{"admins": ws.panelAdminViews()})
 	default:
 		httpx.WriteMethodNotAllowed(w, "PUT, PATCH, DELETE")
+	}
+}
+
+// panelAdminTOTP returns an additional admin's TOTP secret/enabled.
+func (ws *WebServer) panelAdminTOTP(username string) (string, bool) {
+	for _, a := range ws.loadPanelAdmins() {
+		if a.Username == username {
+			return a.TOTPSecret, a.TOTPEnabled && a.TOTPSecret != ""
+		}
+	}
+	return "", false
+}
+
+// handlePanelAdminTOTP: POST /api/admins/<username>/totp/<setup|enable|disable>
+// Self-service for additional admins (own password reauth; enable
+// also needs a code from the pending secret). The primary account
+// keeps its existing /api/auth/2fa flow.
+func (ws *WebServer) handlePanelAdminTOTP(w http.ResponseWriter, r *http.Request, username, action string) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		httpx.WriteMethodNotAllowed(w, "POST")
+		return
+	}
+	identity := ws.sessionIdentity(r)
+	if identity.Primary || identity.Username != username {
+		httpx.WriteJSONError(w, http.StatusForbidden,
+			"two-factor enrollment is self-service for your own account")
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		Code            string `json:"code"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	// Password-only reauth here: enable/disable consume the code
+	// themselves; requiring it twice would burn the single-use code.
+	if _, found := ws.verifyPanelAdmin(username, req.CurrentPassword); !found {
+		key := "reauth:" + r.RemoteAddr + ":" + username
+		ws.reauthTracker().RecordFailure(key)
+		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+		return
+	}
+	admins := ws.loadPanelAdmins()
+	idx := -1
+	for i, a := range admins {
+		if a.Username == username {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		httpx.WriteJSONError(w, http.StatusNotFound, "Account not found")
+		return
+	}
+	switch action {
+	case "setup":
+		if admins[idx].TOTPEnabled {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "two-factor is already enabled; disable it first")
+			return
+		}
+		secret := auth.GenerateTOTPSecret()
+		admins[idx].TOTPPendingSecret = secret
+		if err := ws.savePanelAdmins(admins); err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save the account")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true, "secret": secret,
+			"otpauth_uri": auth.OTPAuthURI("WhitePrivateDns", username, secret),
+		})
+	case "enable":
+		code := strings.TrimSpace(req.Code)
+		pending := admins[idx].TOTPPendingSecret
+		if pending == "" || !auth.ValidateTOTP(pending, code) ||
+			!ws.totpReplay.spendFor(username, code) {
+			httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+			return
+		}
+		admins[idx].TOTPSecret = pending
+		admins[idx].TOTPPendingSecret = ""
+		admins[idx].TOTPEnabled = true
+		admins[idx].UpdatedAt = time.Now().Unix()
+		if err := ws.savePanelAdmins(admins); err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save the account")
+			return
+		}
+		if ws.sessions != nil {
+			ws.sessions.DeleteForUser(username)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "totp_enabled": true})
+	case "disable":
+		if admins[idx].TOTPEnabled {
+			code := strings.TrimSpace(req.Code)
+			if !auth.ValidateTOTP(admins[idx].TOTPSecret, code) ||
+				!ws.totpReplay.spendFor(username, code) {
+				httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+				return
+			}
+		}
+		admins[idx].TOTPSecret = ""
+		admins[idx].TOTPPendingSecret = ""
+		admins[idx].TOTPEnabled = false
+		admins[idx].UpdatedAt = time.Now().Unix()
+		if err := ws.savePanelAdmins(admins); err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save the account")
+			return
+		}
+		if ws.sessions != nil {
+			ws.sessions.DeleteForUser(username)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "totp_enabled": false})
+	default:
+		httpx.WriteJSONError(w, http.StatusNotFound, "unknown action")
 	}
 }

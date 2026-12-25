@@ -57,6 +57,8 @@ type panelConnection struct {
 	configVersion     int64
 	cacheFlushSeq     int64
 	hasApplied        bool
+	appliedHash       string // content hash of applied snapshot (same-version change detection)
+	usageCursor       int    // rotating window over client-usage reports
 	lastHeartbeat     time.Time
 	lastErr           string
 	state             string
@@ -85,6 +87,12 @@ type panelConnection struct {
 	gateEnabled   atomic.Bool
 	gateBlocked   atomic.Bool
 	gateExpiresAt atomic.Int64
+	// gateGraceDeadline is the offline-grace deadline (unix): the
+	// cached config serves at most offlineGraceSeconds past the
+	// last successful heartbeat (or the cached snapshot's apply
+	// time across a restart), then fails closed until the panel
+	// answers again. 0 = no deadline yet (never applied).
+	gateGraceDeadline atomic.Int64
 
 	// Confirmed address for this connection (panel-assigned domain /
 	// public IP), read by the portal without agent.mu.
@@ -120,16 +128,35 @@ func (c *panelConnection) refreshGateLocked() {
 	c.gateExpiresAt.Store(c.nodeExpiresAt)
 }
 
+// offlineGraceSeconds bounds cached-config serving while the
+// panel is unreachable: 72 hours, then fail closed (heartbeat
+// keeps polling, so recovery is automatic when the panel returns).
+const offlineGraceSeconds = 72 * 3600
+
 // gateOpen reports whether this panel currently allows its tenants to
-// serve: approved, enabled, not blocked, not expired.
+// serve: approved, enabled, not blocked, not expired, and inside
+// the offline grace window.
 func (c *panelConnection) gateOpen() bool {
 	if !c.gateApproved.Load() || !c.gateEnabled.Load() || c.gateBlocked.Load() {
 		return false
 	}
-	if exp := c.gateExpiresAt.Load(); exp > 0 && time.Now().Unix() >= exp {
+	now := time.Now().Unix()
+	if exp := c.gateExpiresAt.Load(); exp > 0 && now >= exp {
+		return false
+	}
+	if deadline := c.gateGraceDeadline.Load(); deadline > 0 && now > deadline {
 		return false
 	}
 	return true
+}
+
+// graceDeadline returns the offline-grace deadline for status/log.
+func (c *panelConnection) graceDeadline() int64 { return c.gateGraceDeadline.Load() }
+
+// notePanelContact extends the offline grace from a successful
+// heartbeat/join answer.
+func (c *panelConnection) notePanelContact(now time.Time) {
+	c.gateGraceDeadline.Store(now.Unix() + offlineGraceSeconds)
 }
 
 func (c *panelConnection) expired() bool {

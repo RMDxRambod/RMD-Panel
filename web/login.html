@@ -223,6 +223,7 @@
           username: 'Admin username', password: 'Password', twofa: 'Two-factor code',
           submit: 'Sign in',
           errGeneric: 'Invalid credentials', errNet: 'Server connection failed',
+          errServer: 'The server hit a problem. Wait a moment and try again.',
           errWait: 'Too many attempts. Wait a few minutes and try again.',
           errCode: 'Your password was accepted — enter the 6-digit code from your authenticator app.',
           errEmpty: 'Enter your username and password.', errCodeLen: 'Enter the 6-digit two-factor code.',
@@ -233,6 +234,7 @@
           username: 'نام کاربری مدیر', password: 'رمز عبور', twofa: 'کد دو‌مرحله‌ای',
           submit: 'ورود',
           errGeneric: 'نام کاربری یا رمز عبور اشتباه است', errNet: 'اتصال به سرور برقرار نشد',
+          errServer: 'سرور با مشکلی روبه‌رو شد؛ چند لحظه صبر کنید و دوباره تلاش کنید.',
           errWait: 'تلاش‌های ناموفق زیاد است. چند دقیقه بعد دوباره امتحان کنید.',
           errCode: 'رمز شما تأیید شد — کد ۶ رقمی اپلیکیشن احراز هویت را وارد کنید.',
           errEmpty: 'نام کاربری و رمز عبور را وارد کنید.', errCodeLen: 'کد دومرحله‌ای ۶ رقمی را وارد کنید.',
@@ -339,8 +341,13 @@
                 document.getElementById('login-code').focus();
                 showError(t.errCode);
               } else {
-                // A 401's body is English server text; the page's own string is translated.
-                showError(res.status !== 401 && body && body.error ? String(body.error) : t.errGeneric);
+                // Server error bodies are raw English; never show them
+                // to a Persian operator. Only already-Persian text (or
+                // the English UI) may pass through.
+                var raw = body && body.error ? String(body.error) : '';
+                if (res.status >= 500) showError(t.errServer);
+                else if (raw && (lang === 'en' || /[\u0600-\u06FF]/.test(raw)) && res.status !== 401) showError(raw);
+                else showError(t.errGeneric);
               }
               submitBtn.disabled = false;
               return;

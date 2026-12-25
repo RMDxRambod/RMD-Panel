@@ -12,6 +12,7 @@ import (
 	"whiteprivatedns/internal/auth"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
+	"whiteprivatedns/internal/netutil"
 )
 
 // The v2.1 authentication surface: TOTP enrollment and LDAP directory
@@ -53,6 +54,12 @@ func newTOTPReplayGuard() *totpReplayGuard {
 	return &totpReplayGuard{seen: map[string]time.Time{}}
 }
 
+// spendFor is spend keyed per account, so two admins whose
+// authenticators show the same digits do not burn each other.
+func (g *totpReplayGuard) spendFor(username, code string) bool {
+	return g.spend(username + ":" + code)
+}
+
 // spend reports whether this code has not been used yet, and records it.
 func (g *totpReplayGuard) spend(code string) bool {
 	if g == nil || code == "" {
@@ -78,15 +85,28 @@ func (g *totpReplayGuard) spend(code string) bool {
 // must carry a current, not-yet-spent one-time code; without or with a wrong
 // one the request is answered 401 and false comes back. When 2FA is off it is
 // a no-op, so a pre-enrollment deployment keeps working unchanged.
-func (ws *WebServer) totpGate(w http.ResponseWriter, code string) bool {
+func (ws *WebServer) totpGate(w http.ResponseWriter, r *http.Request, code string) bool {
 	if !ws.authSettings.TOTPEnabledNow() {
 		return true
 	}
+	// Guessing a 6-digit code must be rate-limited exactly like
+	// guessing the password: same tracker, per address+account.
+	identity := ws.sessionIdentity(r)
+	key := "reauth:" + netutil.ClientIP(r) + ":" + identity.Username
+	tracker := ws.reauthTracker()
+	if tracker.IsBlocked(key) {
+		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed attempts; try again later")
+		return false
+	}
 	code = strings.TrimSpace(code)
-	if !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) || !ws.totpReplay.spend(code) {
+	if !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) || !ws.totpReplay.spendFor(identity.Username, code) {
+		if code != "" {
+			tracker.RecordFailure(key)
+		}
 		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 		return false
 	}
+	tracker.RecordSuccess(key)
 	return true
 }
 
@@ -97,7 +117,7 @@ func (ws *WebServer) totpGateQuiet(code string) bool {
 		return true
 	}
 	code = strings.TrimSpace(code)
-	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.totpReplay.spend(code)
+	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.totpReplay.spendFor(ws.primaryUsername(), code)
 }
 
 // totpRequestGate is totpGate in request-shaped form, for the v1 REST router
@@ -120,7 +140,7 @@ func (ws *WebServer) totpRequestGate(r *http.Request) bool {
 		}
 	}
 	code = strings.TrimSpace(code)
-	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.totpReplay.spend(code)
+	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.totpReplay.spendFor(ws.primaryUsername(), code)
 }
 
 // mapGetter adapts a decoded JSON map.
@@ -208,7 +228,7 @@ func (ws *WebServer) handleAuth2FAEnable(w http.ResponseWriter, r *http.Request)
 	// other gated endpoint (login included) in its validity window.
 	code := strings.TrimSpace(body.Get("code"))
 	if pending := ws.authSettings.GetPendingSecret(); pending != "" &&
-		auth.ValidateTOTP(pending, code) && !ws.totpReplay.spend(code) {
+		auth.ValidateTOTP(pending, code) && !ws.totpReplay.spendFor(ws.primaryUsername(), code) {
 		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
@@ -255,7 +275,7 @@ func (ws *WebServer) handleAuth2FADisable(w http.ResponseWriter, r *http.Request
 	if ws.authSettings.TOTPEnabledNow() {
 		code := strings.TrimSpace(body.Get("code"))
 		if code == "" || !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) ||
-			!ws.totpReplay.spend(code) {
+			!ws.totpReplay.spendFor(ws.primaryUsername(), code) {
 			httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}
@@ -329,7 +349,7 @@ func (ws *WebServer) handleLDAPSettings(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteJSONError(w, http.StatusForbidden, "Current password is incorrect")
 		return
 	}
-	if !ws.totpGate(w, body.Get("code")) {
+	if !ws.totpGate(w, r, body.Get("code")) {
 		return
 	}
 

@@ -44,6 +44,9 @@ func TestStageUpdateChecksumAndReject(t *testing.T) {
 		}))
 	defer srv.Close()
 	// Point the official-asset pin at the test server for this test.
+	oldRunning := runningVersion
+	runningVersion = func() string { return "1.0.0" }
+	defer func() { runningVersion = oldRunning }()
 	oldPrefix := officialUpdatePrefix
 	officialUpdatePrefix = srv.URL + "/releases/download/"
 	defer func() { officialUpdatePrefix = oldPrefix }()
@@ -98,7 +101,7 @@ func TestStageUpdateChecksumAndReject(t *testing.T) {
 	}
 	for _, v := range []string{"v1.0.29", "v1.0.30"} {
 		if _, err := agent.stageUpdate(context.Background(),
-			&UpdateDirective{Version: v, URL: official,
+			&UpdateDirective{Version: v, URL: srv.URL + "/releases/download/" + v + "/rmd-panel-linux-amd64",
 				SHA256: good}); err == nil ||
 			!strings.Contains(err.Error(), "downgrade") {
 			t.Fatalf("downgrade to %s must be refused: %v", v, err)

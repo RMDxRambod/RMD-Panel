@@ -37,13 +37,22 @@ find_python() {
   command -v python3 || command -v python
 }
 
+case "$PORT" in
+  ''|*[!0-9]*) echo "PORT معتبر نیست." >&2; exit 2 ;;
+esac
+[ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "PORT معتبر نیست." >&2; exit 2; }
+
 pid_alive() {
-  [ -f "$PID_FILE" ] || return 1
+  [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ] || return 1
   local pid; pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
-  # فقط پروسهٔ خودمان: خط فرمان باید app.py همین پنل باشد
+  case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  # فقط پروسهٔ خودمان: خط فرمان باید app.py همین پنل باشد و cwd
+  # پروسه همان پوشهٔ پنل باشد تا pid بازیافتی پروسهٔ دیگری کشته نشود.
   if [ -r "/proc/$pid/cmdline" ]; then
     tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "app.py" || return 1
+    local cwd; cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+    [ -z "$cwd" ] || [ "$cwd" = "$PANEL_DIR" ] || return 1
   fi
   echo "$pid"
 }
@@ -70,7 +79,16 @@ cmd_stop() {
   if [ -z "$pid" ]; then echo "پنل ترمینال در حال اجرا نیست."; rm -f "$PID_FILE"; return 0; fi
   kill "$pid" 2>/dev/null || true
   for _ in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-  kill -9 "$pid" 2>/dev/null || true
+  if kill -0 "$pid" 2>/dev/null; then
+    # Re-verify identity before SIGKILL (pid could have been reused).
+    if [ "$(pid_alive || true)" = "$pid" ]; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  fi
+  if kill -0 "$pid" 2>/dev/null && [ "$(pid_alive || true)" = "$pid" ]; then
+    echo "پنل متوقف نشد (pid $pid)." >&2
+    return 1
+  fi
   rm -f "$PID_FILE"
   echo "پنل متوقف شد."
 }

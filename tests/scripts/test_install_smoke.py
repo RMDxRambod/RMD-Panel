@@ -33,12 +33,12 @@ def downloads():
     raw = f'https://raw.githubusercontent.com/RMDxRambod/RMD-Panel/{REF}'
     release = f'https://github.com/RMDxRambod/RMD-Panel/releases/download/{REF}'
     return {
-        f'{release}/whiteprivatedns-linux-amd64': 'whiteprivatedns',
-        f'{release}/checksums.txt': 'checksums.txt',
+        f'{release}/rmd-panel-linux-amd64': 'whiteprivatedns',
+        f'{release}/SHA256SUMS.txt': 'SHA256SUMS.txt',
         f'{raw}/config.example.json': 'config.example.json',
         f'{raw}/scripts/restore.sh': 'restore.sh',
         f'{raw}/scripts/uninstall.sh': 'uninstall.sh',
-        f'{raw}/offline-bundle/version.json': 'version.json',
+        f'{raw}/version.json': 'version.json',
     }
 
 
@@ -229,8 +229,8 @@ def main():
         build = ['go', 'build', '-trimpath', '-o', str(binary), './cmd/whiteprivatedns']
         print('BUILD (offline, linux/amd64): ' + ' '.join(build), flush=True)
         subprocess.run(build, cwd=repo, env=env, check=True, timeout=180)
-        (Path(temp) / 'checksums.txt').write_text(
-            f'{hashlib.sha256(binary.read_bytes()).hexdigest()}  whiteprivatedns-linux-amd64\n'
+        (Path(temp) / 'SHA256SUMS.txt').write_text(
+            f'{hashlib.sha256(binary.read_bytes()).hexdigest()}  rmd-panel-linux-amd64\n'
         )
         # Do not tar the repo: it may contain private configs, databases, and keys.
         # The installer runs its exact working-tree bytes. .gitattributes requires
@@ -244,12 +244,12 @@ def main():
         payload = io.BytesIO()
         with tarfile.open(fileobj=payload, mode='w') as archive:
             for source, name in [(binary, 'whiteprivatedns'),
-                                 (Path(temp) / 'checksums.txt', 'checksums.txt'),
+                                 (Path(temp) / 'SHA256SUMS.txt', 'SHA256SUMS.txt'),
                                  (repo / 'scripts/install.sh', 'install.sh'),
                                  (repo / 'scripts/restore.sh', 'restore.sh'),
                                  (repo / 'scripts/uninstall.sh', 'uninstall.sh'),
                                  (repo / 'config.example.json', 'config.example.json'),
-                                 (repo / 'offline-bundle/version.json', 'version.json'),
+                                 (repo / 'version.json', 'version.json'),
                                  (Path(__file__).resolve(), 'test_install_smoke.py')]:
                 info = tarfile.TarInfo(name)
                 raw = Path(source).read_bytes()

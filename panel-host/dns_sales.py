@@ -618,6 +618,12 @@ def validate_image_data(value, max_bytes=600 * 1024):
                 and raw[8:12] == b"WEBP"))
 
 
+# Total uploaded-banner budget across all sections: each banner
+# is capped at 600 KB, but fifteen of them would bloat every
+# config read and the mini-app bootstrap.
+BANNER_TOTAL_MAX = 1800000
+
+
 def _banner_value(value):
     """Uploaded banner (data URL) or a legacy https banner."""
     value = str(value or "").strip()
@@ -810,10 +816,13 @@ def normalize_bot_config(raw):
             app_raw.get("panel_logo_url"))}
     banners = cfg.get("section_banners") if isinstance(
         cfg.get("section_banners"), dict) else {}
-    cfg["section_banners"] = {
-        key: _banner_value(banners.get(key))
-        for key in BANNER_SECTIONS
-        if _banner_value(banners.get(key))}
+    kept, total = {}, 0
+    for key in BANNER_SECTIONS:
+        value = _banner_value(banners.get(key))
+        if value and total + len(value) <= BANNER_TOTAL_MAX:
+            kept[key] = value
+            total += len(value)
+    cfg["section_banners"] = kept
     trust_raw = cfg.get("trust_channel") if isinstance(
         cfg.get("trust_channel"), dict) else {}
     trust = _clean_join_channel(trust_raw) or {
@@ -981,6 +990,38 @@ def no_payment_text(lang="fa"):
             "possible right now. Please contact support.")
 
 
+def card_after_first_blocked(conn, settings, scope, user_id):
+    """True when card-to-card exists but its number is hidden
+    until the buyer's first approved payment."""
+    cfg = (settings or {}).get("config") or {}
+    if not cfg.get("card_show_after_first"):
+        return False
+    if not payment_method_enabled(settings, "card"):
+        return False
+    paid = conn.execute(
+        "SELECT 1 FROM sales_orders WHERE owner=? AND "
+        "telegram_user_id=? AND status='approved' LIMIT 1",
+        (scope, str(user_id))).fetchone()
+    return paid is None
+
+
+def card_after_first_text(lang="fa", has_other=False):
+    if lang == "fa":
+        return ("شماره کارت بعد از اولین پرداخت موفق نمایش "
+                "داده می‌شود؛ " + (
+                    "برای پرداخت اول از روش‌های دیگر یا "
+                    "پشتیبانی استفاده کنید." if has_other else
+                    "فعلاً روش پرداخت دیگری فعال نیست؛ با "
+                    "پشتیبانی در تماس باشید تا راه پرداخت اول "
+                    "را بگوید."))
+    return ("The card number is shown after your first "
+            "successful payment; " + (
+                "use another method or support for the first "
+                "payment." if has_other else
+                "no other payment method is enabled; contact "
+                "support for the first payment."))
+
+
 def method_disabled_text(lang="fa"):
     return ("این روش پرداخت غیرفعال شده است؛ روش دیگری را "
             "انتخاب کنید." if lang == "fa" else
@@ -1124,6 +1165,19 @@ def bulk_charge_wallets(conn, scope, amount, mode="smart",
             "شارژ کیف پول پنل فقط در ربات اصلی است.")
     now = int(now or time.time())
     batch = str(batch_id or uuid.uuid4().hex)
+    # Database-level uniqueness for one batch credit per bot
+    # wallet: the seen-check below is only a fast path, this
+    # partial unique index is what makes a concurrent replay
+    # impossible. Legacy duplicates (pre-index double credits)
+    # must not break the charge, hence the guarded create.
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS "
+            "idx_sales_wallet_bulk_once ON sales_wallet_tx"
+            "(scope,telegram_user_id,order_id) "
+            "WHERE kind='bulk_charge' AND order_id<>''")
+    except sqlite3.Error:
+        pass
     rows = conn.execute(
         "SELECT telegram_user_id FROM sales_bot_users WHERE scope=? "
         "AND blocked=0 ORDER BY telegram_user_id",
@@ -1138,13 +1192,26 @@ def bulk_charge_wallets(conn, scope, amount, mode="smart",
             report["skipped"] += 1
             continue
         if owner is not None:
-            _wallet, credited = master.credit_reseller_wallet(
-                conn, owner["id"], amount, kind="bulk_charge",
-                order_id="bulk:%s:%s" % (batch, owner["id"]),
-                now=now, detail="bulk_charge:%s" % mode)
+            # Savepoint: credit_reseller_wallet updates the
+            # balance before inserting its (unique) ledger row,
+            # so a duplicate batch that loses the ledger race
+            # must roll its balance update back, not commit it.
+            conn.execute("SAVEPOINT bulk_panel")
+            try:
+                _wallet, credited = master.credit_reseller_wallet(
+                    conn, owner["id"], amount, kind="bulk_charge",
+                    order_id="bulk:%s:%s" % (batch, owner["id"]),
+                    now=now, detail="bulk_charge:%s" % mode)
+            except Exception:
+                conn.execute("ROLLBACK TO bulk_panel")
+                conn.execute("RELEASE bulk_panel")
+                raise
             if credited:
+                conn.execute("RELEASE bulk_panel")
                 report["panel_count"] += 1
             else:
+                conn.execute("ROLLBACK TO bulk_panel")
+                conn.execute("RELEASE bulk_panel")
                 report["skipped"] += 1
         else:
             seen = conn.execute(
@@ -1155,9 +1222,20 @@ def bulk_charge_wallets(conn, scope, amount, mode="smart",
             if seen:
                 report["skipped"] += 1
                 continue
-            wallet_move(conn, scope, uid, amount, "bulk_charge",
-                        order_id="bulk:%s:%s" % (batch, uid),
-                        now=now)
+            conn.execute("SAVEPOINT bulk_bot")
+            try:
+                wallet_move(conn, scope, uid, amount,
+                            "bulk_charge",
+                            order_id="bulk:%s:%s" % (batch, uid),
+                            now=now)
+            except sqlite3.IntegrityError:
+                # Unique-index loser of a concurrent replay:
+                # undo the balance move, count as skipped.
+                conn.execute("ROLLBACK TO bulk_bot")
+                conn.execute("RELEASE bulk_bot")
+                report["skipped"] += 1
+                continue
+            conn.execute("RELEASE bulk_bot")
             report["bot_count"] += 1
     report["total_count"] = report["panel_count"] + \
         report["bot_count"]
@@ -2000,7 +2078,21 @@ def _unique_username(conn, node_id, prefix="dns"):
             (node_id, name)).fetchone()
         if not clash:
             return name
-    raise ProvisionError("username allocation failed")
+    raise ProvisionError("ساخت نام کاربری انجام نشد؛ دوباره تلاش کنید.")
+
+
+_CAP_ERROR_FA = {
+    "This node is not assigned to you.":
+        "این سرور به پنل شما اختصاص داده نشده است.",
+    "This plan is no longer allowed; renewal with it is "
+    "blocked.": "این پلن دیگر مجاز نیست و تمدید با آن ممکن نیست.",
+    "This plan is not allowed for you.":
+        "این پلن برای پنل شما مجاز نیست.",
+    "This node is disabled or pending approval.":
+        "این سرور غیرفعال یا در انتظار تأیید است.",
+    "Your user cap is reached.":
+        "سقف تعداد کاربر پنل شما پر شده است.",
+}
 
 
 def _check_reseller_caps(conn, reseller, values, existing_user_id=None):
@@ -2008,7 +2100,12 @@ def _check_reseller_caps(conn, reseller, values, existing_user_id=None):
         None, conn, reseller, values["node_id"], values,
         existing_user_id=existing_user_id)
     if err:
-        raise ProvisionError(err)
+        # Buyer-facing: never leak the panel's English cap
+        # messages into the bot/mini-app.
+        raise ProvisionError(_CAP_ERROR_FA.get(err, err if any(
+            "؀" <= ch <= "ۿ" for ch in err) else
+            "ساخت اشتراک با محدودیت پنل روبه‌رو شد؛ با پشتیبانی "
+            "در تماس باشید."))
 
 
 def provision_dns(app, conn, owner, offer, telegram_user_id,
@@ -2032,7 +2129,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
                 allowed = master.reseller_allowed_plans(_r)
                 if plan not in allowed:
                     raise ProvisionError(
-                        "plan not allowed for reseller")
+                        "این پلن برای این پنل مجاز نیست.")
                 if int(_r["traffic_cap_bytes"] or 0) > 0:
                     cap = GB  # capped reseller: trial must carry a cap
     else:
@@ -2045,7 +2142,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
     if owner != MAIN:
         reseller = master.get_reseller(conn, owner)
         if reseller is None:
-            raise ProvisionError("reseller inactive")
+            raise ProvisionError("پنل نمایندگی فعال نیست.")
         _wallet, _active = master.reseller_wallet_state(
             conn, reseller, now)
         if not _active:
@@ -2053,17 +2150,16 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
                 "موجودی کیف پول پنل تمام شده است.")
         max_clients = max(1, min(5, int(max_clients or 1)))
         if plan not in master.reseller_allowed_plans(reseller):
-            raise ProvisionError("plan not allowed for reseller")
+            raise ProvisionError("این پلن برای این پنل مجاز نیست.")
 
     if renew_user_id:
         user = master.get_node_user(conn, renew_user_id)
         if user is None or (user["reseller_id"] or MAIN) != owner \
                 and not (owner == MAIN and not user["reseller_id"]):
-            raise ProvisionError("subscription not found")
+            raise ProvisionError("اشتراک پیدا نشد.")
         if str(user["telegram_user_id"] or "") != \
                 str(telegram_user_id):
-            raise ProvisionError("subscription belongs to another "
-                                 "buyer")
+            raise ProvisionError("این اشتراک متعلق به خریدار دیگری است.")
         base = max(now, int(user["expires_at"] or 0))
         expires = master.add_duration(base, months, days)
         values = {"node_id": user["node_id"], "plan": plan,
@@ -2101,7 +2197,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
         conn, owner, plan,
         (settings or {}).get("default_node_id", ""))
     if not nodes:
-        raise ProvisionError("no node available")
+        raise ProvisionError("فعلاً سروری برای ساخت اشتراک در دسترس نیست؛ کمی بعد دوباره تلاش کنید.")
     expires = master.add_duration(now, months, days)
     last_err = None
     for node in nodes:
@@ -2143,7 +2239,7 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
             "client": master._rest_client_json(conn, fresh, now)},
             now=now)
         return fresh
-    raise last_err or ProvisionError("no node available")
+    raise last_err or ProvisionError("فعلاً سروری برای ساخت اشتراک در دسترس نیست؛ کمی بعد دوباره تلاش کنید.")
 
 
 def provision_reseller(app, conn, offer, telegram_user_id,
@@ -2166,7 +2262,7 @@ def provision_reseller(app, conn, offer, telegram_user_id,
         if reseller is None or str(
                 reseller["telegram_user_id"] or "") != \
                 str(telegram_user_id):
-            raise ProvisionError("reseller account not found")
+            raise ProvisionError("حساب پنل پیدا نشد.")
         # PAYG: renewing a panel no longer extends an expiry; the
         # account becomes/stays balance-based with no user cap.
         # Settle first: a disabled panel's off period is not billed
@@ -2421,6 +2517,30 @@ def effective_charge_amounts(amounts, min_charge, max_charge=None):
 # wallet / discount / referral
 # ---------------------------------------------------------------------------
 
+WALLET_TX_LABELS = {
+    "charge": ("شارژ کیف پول", "Wallet charge"),
+    "purchase": ("خرید اشتراک", "Subscription purchase"),
+    "auto_renew": ("تمدید خودکار", "Auto-renewal"),
+    "wallet_refund": ("برگشت به کیف پول", "Wallet refund"),
+    "referral": ("کمیسیون زیرمجموعه", "Referral commission"),
+    "cashback": ("کش‌بک", "Cashback"),
+    "gift": ("کد هدیه", "Gift code"),
+    "transfer_in": ("انتقال دریافتی", "Transfer received"),
+    "transfer_out": ("انتقال ارسالی", "Transfer sent"),
+    "bulk_charge": ("شارژ همگانی", "Bulk charge"),
+    "panel_create": ("ساخت پنل", "Panel creation"),
+    "manual": ("تنظیم مدیر", "Admin adjustment"),
+    "usage": ("هزینهٔ استفاده", "Usage fee"),
+}
+
+
+def wallet_tx_label(kind, lang="fa"):
+    label = WALLET_TX_LABELS.get(str(kind or ""))
+    if label:
+        return label[0] if lang == "fa" else label[1]
+    return "تراکنش کیف پول" if lang == "fa" else "Wallet transaction"
+
+
 def wallet_balance(conn, scope, telegram_user_id):
     row = conn.execute(
         "SELECT balance FROM sales_bot_users WHERE scope=? AND "
@@ -2442,7 +2562,7 @@ def wallet_move(conn, scope, telegram_user_id, amount, kind,
         "WHERE scope=? AND telegram_user_id=? AND balance+?>=0",
         (amount, now, scope, str(telegram_user_id), amount))
     if cur.rowcount == 0:
-        raise ProvisionError("insufficient wallet balance")
+        raise ProvisionError("موجودی کیف پول کافی نیست.")
     conn.execute(
         "INSERT INTO sales_wallet_tx(id,scope,telegram_user_id,"
         "amount,kind,order_id,created_at) VALUES(?,?,?,?,?,?,?)",
@@ -2659,7 +2779,7 @@ def create_order(conn, owner, offer, telegram_user_id,
     never take a wallet share.
     """
     if not kind_allowed(conn, owner, offer["kind"]):
-        raise ProvisionError("this product is not on sale")
+        raise ProvisionError("این محصول فعلاً برای فروش فعال نیست.")
     now = int(now or time.time())
     total = int(offer["price"] or 0) if price is None \
         else int(price)
@@ -2860,7 +2980,7 @@ def create_panel_wallet_order(conn, amount, telegram_user_id,
             % "{:,}".format(prices["min_charge"]))
     reseller = master.get_reseller(conn, reseller_id)
     if reseller is None:
-        raise ProvisionError("panel not found")
+        raise ProvisionError("پنل پیدا نشد.")
     offer = {"id": "", "kind": "panel_wallet", "plan": "gaming",
              "allowed_plans": '["gaming"]', "price": int(amount),
              "title_fa": "شارژ کیف پول پنل",
@@ -2970,17 +3090,17 @@ def approve_order(app, conn, order_id, decided_by, lang="fa",
     now = int(now or app.now())
     order = get_order(conn, order_id)
     if order is None:
-        raise ProvisionError("order not found")
+        raise ProvisionError("سفارش پیدا نشد.")
     if order["status"] == "approved":
         return order, _redelivery_text(app, conn, order, lang)
     if order["status"] != "pending":
-        raise ProvisionError("order is not pending")
+        raise ProvisionError("این سفارش در انتظار تأیید نیست.")
     claim = conn.execute(
         "UPDATE sales_orders SET decided_by=? WHERE id=? AND "
         "status='pending' AND (decided_by='' OR decided_by IS NULL)",
         (decided_by, order_id))
     if claim.rowcount == 0:
-        raise ProvisionError("order is being approved")
+        raise ProvisionError("این سفارش در حال تأیید است.")
     offer = None
     snap = order["offer_snapshot"] if "offer_snapshot" in \
         order.keys() else ""
@@ -2996,7 +3116,7 @@ def approve_order(app, conn, order_id, decided_by, lang="fa",
         conn.execute(
             "UPDATE sales_orders SET decided_by='' WHERE id=? AND "
             "status='pending'", (order_id,))
-        raise ProvisionError("offer no longer exists")
+        raise ProvisionError("این پلن دیگر وجود ندارد.")
     owner = order["owner"]
     try:
         return _approve_claimed(app, conn, order, offer, owner,
@@ -3031,11 +3151,11 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
         return get_order(conn, order_id), text
     if order["kind"] == "panel_wallet":
         if owner != MAIN or not order["renew_reseller_id"]:
-            raise ProvisionError("panel wallet charge is main-bot only")
+            raise ProvisionError("شارژ کیف پول پنل فقط در ربات اصلی است.")
         reseller = master.get_reseller(
             conn, order["renew_reseller_id"])
         if reseller is None:
-            raise ProvisionError("panel not found")
+            raise ProvisionError("پنل پیدا نشد.")
         conn.execute(
             "UPDATE sales_orders SET status='approved',"
             "wallet_reserved=0,"
@@ -3053,13 +3173,13 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
         _emit_order_paid(conn, order_id, now)
         return get_order(conn, order_id), text
     if not kind_allowed(conn, owner, order["kind"]):
-        raise ProvisionError("this product is not on sale")
+        raise ProvisionError("این محصول فعلاً برای فروش فعال نیست.")
     if order["kind"] == "reseller":
         if owner != MAIN:
-            raise ProvisionError("reseller sales are main-bot only")
+            raise ProvisionError("فروش پنل فقط در ربات اصلی است.")
         if not order["renew_reseller_id"] and \
                 panel_sales_cap_reached(conn):
-            raise ProvisionError("panel sales cap reached")
+            raise ProvisionError("سقف فروش پنل تکمیل شده است.")
         reseller, username, password = provision_reseller(
             app, conn, offer, order["telegram_user_id"],
             order["telegram_username"],
@@ -3595,6 +3715,31 @@ class DnsSalesBot:
             "DELETE FROM sales_bot_sessions WHERE scope=? AND "
             "telegram_user_id=?", (self.scope, str(user_id)))
 
+    def claim_session(self, conn, user_id, state):
+        """Atomically consume a session in ``state``; data or None.
+
+        The conditional DELETE is the claim: two concurrent taps
+        (transfer confirm, wallet purchase, bulk confirm) both
+        read the session first, but only the one whose DELETE
+        removes the row may move money; the other gets None.
+        Caller commits with the money move, so a rollback (failed
+        transfer/purchase) restores the session for a retry, and
+        an expired session is never claimed.
+        """
+        row = conn.execute(
+            "DELETE FROM sales_bot_sessions WHERE scope=? AND "
+            "telegram_user_id=? AND state=? AND updated_at>=? "
+            "RETURNING data_json",
+            (self.scope, str(user_id), state,
+             self.app.now() - 86400)).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except ValueError:
+            data = {}
+        return data if isinstance(data, dict) else {}
+
     def is_admin(self, settings, user_id, conn=None):
         if is_primary_admin(settings, user_id):
             return True
@@ -3769,9 +3914,13 @@ class DnsSalesBot:
             return
         text = ("چه چیزی می‌خرید؟" if lang == "fa"
                 else "What would you like to buy?")
-        rows = [[btn(tr(lang, "buy_dns"), "ds:offers:dns")],
-                [btn(tr(lang, "buy_reseller"),
-                     "ds:offers:reseller")]]
+        rows = []
+        if kind_allowed(conn, self.scope, "dns"):
+            rows.append([btn(tr(lang, "buy_dns"),
+                             "ds:offers:dns")])
+        if kind_allowed(conn, self.scope, "reseller"):
+            rows.append([btn(tr(lang, "buy_reseller"),
+                             "ds:offers:reseller")])
         if feature_on(settings, "trial") and \
                 kind_allowed(conn, self.scope, "dns") and \
                 int(settings.get("trial_days") or 0) > 0:
@@ -4125,7 +4274,9 @@ class DnsSalesBot:
             "enabled=1 LIMIT 1", (self.scope,)).fetchone()
         if usable == ["card"] and not has_discount and \
                 not campaign_active(settings, now=self.app.now()) \
-                and not first_buy_off(conn, settings, uid, amount):
+                and not first_buy_off(conn, settings, uid, amount) \
+                and not card_after_first_blocked(
+                    conn, settings, self.scope, uid):
             self.show_card_payment(
                 conn, settings, token, chat_id, lang, uid,
                 message_id)
@@ -4222,6 +4373,14 @@ class DnsSalesBot:
         # Only enabled methods are shown; each one is switched
         # separately (card / every gateway / wallet).
         methods = payment_methods(settings, data.get("kind"))
+        # Card hidden until the first approved payment is not a
+        # usable method for this buyer: never offer a button
+        # that only leads to a dead end.
+        card_blocked = card_after_first_blocked(
+            conn, settings, self.scope, user_id)
+        if card_blocked:
+            methods = [(m, label) for m, label in methods
+                       if m != "card"]
         # Split payment: a partial balance (never for a wallet /
         # panel-wallet charge, where wallet is not offered) can
         # cover part of the price, card/gateway the rest. The
@@ -4267,8 +4426,22 @@ class DnsSalesBot:
                 rows.append([btn("🌐 " + label,
                                  "ds:pay:gw:" +
                                  method.split(":", 1)[1])])
+        if card_blocked:
+            lines.append(esc(card_after_first_text(
+                lang, has_other=bool(rows))))
         if not rows:
-            lines.append(esc(no_payment_text(lang)))
+            if not card_blocked:
+                # Wallet-only with a short balance is not "no
+                # method": say what is actually missing.
+                lines.append(esc(
+                    ("موجودی کیف پول برای این مبلغ کافی نیست و "
+                     "روش پرداخت دیگری فعال نیست؛ با پشتیبانی "
+                     "در تماس باشید." if lang == "fa" else
+                     "Your wallet balance does not cover this "
+                     "and no other payment method is enabled; "
+                     "contact support.")
+                    if any(m == "wallet" for m, _l in methods)
+                    else no_payment_text(lang)))
             rows.append([btn(tr(lang, "support"), "ds:support")])
         else:
             lines.append("روش پرداخت را انتخاب کنید:"
@@ -4318,22 +4491,19 @@ class DnsSalesBot:
                            user_id, message_id)
             return
         amount, _offer = self._pay_amount(conn, data, settings, user_id)
-        cfg = settings.get("config") or {}
-        if cfg.get("card_show_after_first"):
-            paid = conn.execute(
-                "SELECT 1 FROM sales_orders WHERE owner=? AND "
-                "telegram_user_id=? AND status='approved' LIMIT 1",
-                (self.scope, str(user_id))).fetchone()
-            if paid is None:
-                self.present(token, chat_id, esc(
-                    "شماره کارت بعد از اولین پرداخت موفق نمایش "
-                    "داده می‌شود؛ برای پرداخت اول از درگاه یا "
-                    "پشتیبانی استفاده کنید."),
-                    kb([btn("💳 روش‌های پرداخت", "ds:paymethods")],
-                       [btn(tr(lang, "support"), "ds:support")],
-                       [btn(tr(lang, "menu"), "ds:menu")]),
-                    message_id)
-                return
+        if card_after_first_blocked(
+                conn, settings, self.scope, user_id):
+            others = [(m, label) for m, label in payment_methods(
+                settings, data.get("kind")) if m != "card" and
+                (m != "wallet" or wallet_balance(
+                    conn, self.scope, user_id) >= amount > 0)]
+            self.present(token, chat_id, esc(
+                card_after_first_text(lang, has_other=bool(others))),
+                kb([btn("💳 روش‌های پرداخت", "ds:paymethods")],
+                   [btn(tr(lang, "support"), "ds:support")],
+                   [btn(tr(lang, "menu"), "ds:menu")]),
+                message_id)
+            return
         off, code = self._effective_off(conn, data, settings, user_id)
         # Split: quote both shares now and pin the wallet share
         # in the session. The buyer transfers only the external
@@ -4429,7 +4599,7 @@ class DnsSalesBot:
                 "%s %s · %s" % (
                     "➕" if tx["amount"] > 0 else "➖",
                     esc(fmt_price(abs(tx["amount"]), lang)),
-                    esc(tx["kind"])) for tx in txs)}
+                    esc(wallet_tx_label(tx["kind"], lang))) for tx in txs)}
         layout = (settings.get("config") or {}).get(
             "profile_layout") or {}
         hidden = set(layout.get("hidden") or [])
@@ -4638,10 +4808,18 @@ class DnsSalesBot:
                 "AND telegram_user_id<>'' ORDER BY created_at "
                 "LIMIT 1", (str(user_id),)).fetchone()
         if view == "hub":
+            # Panels entry only when panels exist for this
+            # buyer: an existing panel stays visible even if
+            # new panel sales are paused, but a buyer with no
+            # panel is not offered a disabled section.
+            show_panels = reseller is not None or \
+                kind_allowed(conn, self.scope, "reseller")
             text = ("🎮 <b>اشتراک‌ها و پنل‌های من</b>\n"
                     "کدام را می‌خواهید ببینید؟")
-            rows = [
-                [btn("👑 پنل‌های من", "ds:mypanels")],
+            rows = []
+            if show_panels:
+                rows.append([btn("👑 پنل‌های من", "ds:mypanels")])
+            rows += [
                 [btn("🎮 اشتراک‌های من", "ds:mysubslist")],
                 [btn(tr(lang, "menu"), "ds:menu")],
             ]
@@ -4668,10 +4846,12 @@ class DnsSalesBot:
                     "هنوز پنلی ندارید.\n"
                     "قدم بعدی: از بخش خرید، پنل نمایندگی "
                     "بسازید.")
-            rows = [[btn("👑 ساخت پنل", "ds:panel")],
-                    [btn("⬅️ اشتراک‌ها و پنل‌های من",
-                         "ds:mysubs")],
-                    [btn(tr(lang, "menu"), "ds:menu")]]
+            rows = []
+            if kind_allowed(conn, self.scope, "reseller"):
+                rows.append([btn("👑 ساخت پنل", "ds:panel")])
+            rows += [[btn("⬅️ اشتراک‌ها و پنل‌های من",
+                          "ds:mysubs")],
+                     [btn(tr(lang, "menu"), "ds:menu")]]
             self.present(token, chat_id, text, kb(*rows),
                          message_id)
             return
@@ -7006,8 +7186,13 @@ class DnsSalesBot:
                 {"mode": parts[3]}, message_id)
             return
         if sub in ("bulkchargeok", "bulkextendok"):
-            state, data = self.get_session(conn, user_id)
-            if state != "adm_bulk_confirm":
+            # Claim atomically: a double-tap on confirm must
+            # not run the bulk charge/extend twice. Rollback on
+            # failure restores the confirm session.
+            data = self.claim_session(
+                conn, user_id, "adm_bulk_confirm")
+            if data is None:
+                conn.rollback()
                 done("users", "عملیات همگانی در انتظاری نیست.")
                 return
             try:
@@ -7032,7 +7217,6 @@ class DnsSalesBot:
                 conn.rollback()
                 done("users", "❌ " + str(exc))
                 return
-            self.clear_session(conn, user_id)
             self._log(conn, user_id, "bulk", detail)
             if sub == "bulkchargeok":
                 done("users",
@@ -8563,7 +8747,7 @@ class DnsSalesBot:
                     conn.commit()
                     message = str(exc)
                     if data.get("split") and \
-                            "insufficient" in message:
+                            "موجودی کیف پول کافی نیست" in message:
                         message = (
                             "موجودی کیف پول از سهم اعلام‌شده کمتر "
                             "شده است؛ دوباره روش پرداخت را "
@@ -8878,6 +9062,25 @@ class DnsSalesBot:
                 kb([btn(tr(lang, "charge"), "ds:wallet")],
                    [btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
+        # Claim the checkout session atomically: a double-tap
+        # must not create (and charge) two wallet orders. The
+        # claim commits with the order below; any failure rolls
+        # both back, restoring the session for a retry.
+        claimed = self.claim_session(
+            conn, user_id, "choosing_payment")
+        if claimed is None or claimed.get("offer_id") != \
+                data.get("offer_id") or claimed.get("kind") != \
+                data.get("kind"):
+            conn.rollback()
+            self.present(token, chat_id, esc(
+                "این خرید قبلاً انجام شده است؛ سفارش‌ها را "
+                "ببینید." if lang == "fa" else
+                "This purchase was already processed."),
+                kb([btn(tr(lang, "orders"), "ds:orders")],
+                   [btn(tr(lang, "menu"), "ds:menu")]),
+                message_id)
+            return
+        data = claimed
         try:
             # create_order deducts the full wallet share itself.
             order = create_order(
@@ -8896,7 +9099,7 @@ class DnsSalesBot:
         except ProvisionError as exc:
             conn.rollback()
             message = str(exc)
-            if "insufficient" in message:
+            if "موجودی کیف پول کافی نیست" in message:
                 message = ("موجودی کیف پول کافی نیست."
                            if lang == "fa" else
                            "Insufficient wallet balance.")
@@ -8904,7 +9107,6 @@ class DnsSalesBot:
                          kb([btn(tr(lang, "menu"), "ds:menu")]),
                          message_id)
             return
-        self.clear_session(conn, user_id)
         try:
             order, delivery = approve_order(
                 self.app, conn, order["id"], "wallet", lang=lang)
@@ -9143,6 +9345,11 @@ class DnsSalesBot:
         elif action == "buy":
             self.show_buy(conn, settings, token, chat_id, lang,
                           user_id, message_id)
+        elif action == "panel":
+            # "ساخت پنل" from My panels: show the PAYG card
+            # first (price/minimum), never create silently.
+            self.show_panel_payg(conn, settings, token, chat_id,
+                                 lang, message_id, user_id)
         elif action == "panelcreate":
             if self.join_gate(conn, settings, token, chat_id, lang,
                               user_id, message_id):
@@ -9296,8 +9503,8 @@ class DnsSalesBot:
             self.show_sub_details(conn, settings, token, chat_id,
                                   lang, user_id, parts[2],
                                   message_id)
-        elif action in ("redeliver", "resetip", "autorenew") \
-                and len(parts) > 2:
+        elif action in ("redeliver", "resetip", "resetipok",
+                        "autorenew") and len(parts) > 2:
             _u = master.get_node_user(conn, parts[2])
             _owner = "" if self.scope == MAIN else self.scope
             if _u is None or str(_u["telegram_user_id"] or "") != \
@@ -9311,6 +9518,20 @@ class DnsSalesBot:
                     kb([btn(tr(lang, "menu"), "ds:menu")]))
                 conn.commit()
             elif action == "resetip":
+                # Destructive: confirm first, showing what
+                # will be removed.
+                ips = [i for i in (_u["registered_ip"] or "")
+                       .split(",") if i]
+                self.present(token, chat_id, esc(
+                    "🧹 همهٔ IPهای ثبت‌شدهٔ این اشتراک پاک شود؟"
+                    + ("\n" + "، ".join(ips) if ips else
+                       "\nفعلاً IP ثبت‌شده‌ای نیست.")),
+                    kb([btn("✅ بله، پاک کن",
+                            "ds:resetipok:" + _u["id"])],
+                       [btn(tr(lang, "cancel"),
+                            "ds:sub:" + _u["id"])]),
+                    message_id)
+            elif action == "resetipok":
                 conn.execute(
                     "UPDATE node_users SET registered_ip='',"
                     "updated_at=? WHERE id=?",
@@ -9455,8 +9676,12 @@ class DnsSalesBot:
                 self.show_menu(conn, settings, token, chat_id, lang,
                                user_id, message_id)
                 return True
-            state, data = self.get_session(conn, user_id)
-            if state != "awaiting_transfer_confirm":
+            # Claim first: a double-tap on confirm must move
+            # the money exactly once.
+            data = self.claim_session(
+                conn, user_id, "awaiting_transfer_confirm")
+            if data is None:
+                conn.rollback()
                 self.show_wallet(conn, settings, token, chat_id,
                                  lang, user_id, message_id)
             else:
@@ -9465,7 +9690,6 @@ class DnsSalesBot:
                         conn, self.scope, user_id,
                         data.get("to_id"), data.get("amount"),
                         now=self.app.now())
-                    self.clear_session(conn, user_id)
                     conn.commit()
                     self.present(token, chat_id, esc(
                         "✅ انتقال انجام شد."),
@@ -9827,10 +10051,19 @@ def export_bot_settings(app, conn, scope):
         offer.pop("owner", None)
     discounts = []
     for d in conn.execute(
-            "SELECT code,percent,amount,max_uses,starts_at,"
-            "expires_at,enabled FROM sales_discounts WHERE owner=?",
-            (scope,)).fetchall():
+            "SELECT code,percent,amount,max_uses,used_count,"
+            "starts_at,expires_at,enabled FROM sales_discounts "
+            "WHERE owner=?", (scope,)).fetchall():
         discounts.append(dict(d))
+    gift_codes = []
+    try:
+        for g in conn.execute(
+                "SELECT code,amount,max_uses,used_count,"
+                "expires_at,enabled FROM sales_gift_codes "
+                "WHERE owner=?", (scope,)).fetchall():
+            gift_codes.append(dict(g))
+    except Exception:
+        gift_codes = []
     payload = {
         "format": "BOT-SETTINGS-1",
         "scope_kind": "main" if scope == MAIN else "reseller",
@@ -9847,6 +10080,7 @@ def export_bot_settings(app, conn, scope):
             (settings.get("gateways") or {}).items()},
         "offers": offers,
         "discounts": discounts,
+        "gift_codes": gift_codes,
         "admins": extra_admin_ids(conn, scope),
     }
     if scope == MAIN:
@@ -9862,6 +10096,74 @@ def export_bot_settings(app, conn, scope):
     return payload
 
 
+def _backup_int(value, default=0, lo=0, hi=10 ** 12):
+    if isinstance(value, bool):
+        return default
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _validate_backup(payload):
+    """Reject a corrupt backup before anything is written.
+
+    A half-valid file must never partially replace settings,
+    plans or codes: types are checked up front and any
+    structural problem raises a buyer-safe Persian error with
+    the current configuration untouched.
+    """
+    def bad():
+        raise ProvisionError(
+            "فایل بکاپ خراب یا ناقص است؛ چیزی تغییر نکرد.")
+    if not isinstance(payload, dict):
+        bad()
+    for key in ("settings", "panel_settings", "config",
+                "gateway_enabled"):
+        if key in payload and payload[key] is not None and \
+                not isinstance(payload[key], dict):
+            bad()
+    for key in ("offers", "discounts", "gift_codes", "admins"):
+        if key in payload and payload[key] is not None and \
+                not isinstance(payload[key], list):
+            bad()
+    for key in ("offers", "discounts", "gift_codes"):
+        for item in payload.get(key) or []:
+            if not isinstance(item, dict):
+                bad()
+            for field, value in item.items():
+                if field in ("price", "duration_months",
+                             "duration_days",
+                             "traffic_cap_bytes", "max_users",
+                             "max_clients", "sort",
+                             "stock_limit", "percent", "amount",
+                             "max_uses", "used_count",
+                             "starts_at", "expires_at",
+                             "enabled") and value is not None:
+                    if isinstance(value, bool):
+                        continue
+                    try:
+                        int(value)
+                    except (TypeError, ValueError):
+                        bad()
+    settings = payload.get("settings") or {}
+    card = re.sub(r"\D", "", str(settings.get(
+        "card_number") or ""))
+    if card and not valid_card(card):
+        bad()
+    banner = str(settings.get("banner") or "")
+    if banner and not _banner_value(banner):
+        bad()
+    config = payload.get("config") or {}
+    banners = config.get("section_banners")
+    if banners is not None and not isinstance(banners, dict):
+        bad()
+    if isinstance(banners, dict) and sum(
+            len(str(v or "")) for v in banners.values()) > \
+            BANNER_TOTAL_MAX:
+        bad()
+
+
 def import_bot_settings(app, conn, scope, payload):
     """Restore a bot-settings backup into one scope.
 
@@ -9875,6 +10177,7 @@ def import_bot_settings(app, conn, scope, payload):
             "format") not in ("BOT-SETTINGS-1",
                               "RMD-BOT-SETTINGS-1"):
         raise ProvisionError("فایل بکاپ معتبر نیست")
+    _validate_backup(payload)
     bot = DnsSalesBot(app, scope)
     saved = payload.get("settings") or {}
     for key in ("card_number", "card_holder", "support", "welcome",
@@ -9883,7 +10186,7 @@ def import_bot_settings(app, conn, scope, payload):
         if key in saved:
             value = saved[key]
             if key in ("trial_days", "referral_percent"):
-                value = max(0, min(100, int(value or 0)))
+                value = _backup_int(value, 0, 0, 100)
             elif key == "pause_dns":
                 value = 1 if value else 0
             else:
@@ -9919,7 +10222,7 @@ def import_bot_settings(app, conn, scope, payload):
                 if key in payg:
                     bot._save_seller(
                         conn, seller_key,
-                        max(0, int(payg[key] or 0)))
+                        _backup_int(payg[key]))
         for key, seller_key in mapping.items():
             if key in panel:
                 value = panel[key]
@@ -9927,6 +10230,8 @@ def import_bot_settings(app, conn, scope, payload):
                     value = normalize_sell_mode(value)
                 elif isinstance(value, bool):
                     value = 1 if value else 0
+                elif key != "sell_mode":
+                    value = _backup_int(value)
                 bot._save_seller(conn, seller_key, value)
     if isinstance(payload.get("config"), dict):
         save_bot_config(conn, scope, payload["config"],
@@ -9971,14 +10276,16 @@ def import_bot_settings(app, conn, scope, payload):
             "duration_months": str(
                 offer.get("duration_months") or 0),
             "duration_days": str(offer.get("duration_days") or 0),
-            "traffic_cap_gb": str(
-                int(offer.get("traffic_cap_bytes") or 0) // GB),
+            "traffic_cap_gb": repr(
+                _backup_int(offer.get("traffic_cap_bytes"))
+                / GB),
             "max_users": str(offer.get("max_users") or 0),
             "max_clients": str(offer.get("max_clients") or 1),
             "enabled": "1" if offer.get("enabled") else "",
             "sort": str(offer.get("sort") or 0),
             "stock_limit": str(offer.get("stock_limit") or 0),
             "allowed_plans": "gaming",
+            "category": str(offer.get("category") or "")[:40],
         }, scope, kind, conn=conn)
         if error:
             continue
@@ -9994,15 +10301,47 @@ def import_bot_settings(app, conn, scope, payload):
             "INSERT OR IGNORE INTO sales_discounts(id,owner,code,"
             "percent,amount,max_uses,used_count,starts_at,"
             "expires_at,enabled,created_at) "
-            "VALUES(?,?,?,?,?,?,0,?,?,?,?)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (uuid.uuid4().hex, scope,
              re.sub(r"[^A-Za-z0-9_-]", "", str(d["code"])).upper(),
-             max(0, min(100, int(d.get("percent") or 0))),
-             max(0, int(d.get("amount") or 0)),
-             max(0, int(d.get("max_uses") or 0)),
-             d.get("starts_at"), d.get("expires_at"),
+             _backup_int(d.get("percent"), 0, 0, 100),
+             _backup_int(d.get("amount")),
+             _backup_int(d.get("max_uses")),
+             _backup_int(d.get("used_count")),
+             _backup_int(d.get("starts_at")) or None,
+             _backup_int(d.get("expires_at")) or None,
              1 if d.get("enabled", 1) else 0, app.now()))
         discount_count += 1
+    # Gift codes ride along in new backups (used_count kept, so
+    # a restore cannot resurrect spent codes); an old backup
+    # without them leaves current codes untouched. Redemptions
+    # of replaced codes are dropped with them.
+    if isinstance(payload.get("gift_codes"), list):
+        conn.execute(
+            "DELETE FROM sales_gift_redemptions WHERE code_id IN "
+            "(SELECT id FROM sales_gift_codes WHERE owner=?)",
+            (scope,))
+        conn.execute(
+            "DELETE FROM sales_gift_codes WHERE owner=?",
+            (scope,))
+        for g in payload["gift_codes"]:
+            if not isinstance(g, dict) or not g.get("code"):
+                continue
+            code = re.sub(r"[^A-Za-z0-9_-]", "",
+                          str(g["code"])).upper()
+            if not code or _backup_int(g.get("amount")) <= 0:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO sales_gift_codes(id,"
+                "owner,code,amount,max_uses,used_count,"
+                "expires_at,enabled,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, scope, code,
+                 _backup_int(g.get("amount")),
+                 _backup_int(g.get("max_uses")),
+                 _backup_int(g.get("used_count")),
+                 _backup_int(g.get("expires_at")) or None,
+                 1 if g.get("enabled", 1) else 0, app.now()))
     conn.execute("DELETE FROM sales_bot_admins WHERE scope=?",
                  (scope,))
     for admin_id in payload.get("admins") or []:
@@ -10355,6 +10694,50 @@ def process_auto_renew(app, conn, transport=None):
         price = offer_price(conn, offer)
         if price <= 0 or wallet_balance(
                 conn, owner, user["telegram_user_id"]) < price:
+            continue
+        # Claim this expiry exactly once: two overlapping cron
+        # runs both snapshot the same user, but only the run
+        # whose claim row lands may charge. The claim commits
+        # with the renewal; a failure rolls it back so the next
+        # run can retry. Stale claims are pruned.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS "
+            "sales_auto_renew_claims(user_id TEXT NOT NULL,"
+            "expires_at INTEGER NOT NULL,claimed_at INTEGER "
+            "NOT NULL,PRIMARY KEY(user_id,expires_at))")
+        conn.execute(
+            "DELETE FROM sales_auto_renew_claims "
+            "WHERE claimed_at<?", (now - 30 * 86400,))
+        claim = conn.execute(
+            "INSERT OR IGNORE INTO sales_auto_renew_claims"
+            "(user_id,expires_at,claimed_at) VALUES(?,?,?)",
+            (user["id"], int(user["expires_at"]), now))
+        if claim.rowcount == 0:
+            conn.rollback()
+            continue
+        # Re-check after the claim: the snapshot may be stale
+        # (buyer turned auto-renew off, renewed manually, was
+        # disabled, or spent the balance while we waited).
+        fresh = master.get_node_user(conn, user["id"])
+        if fresh is None or not fresh["enabled"] or not (
+                "auto_renew" in fresh.keys()
+                and fresh["auto_renew"]) or \
+                int(fresh["expires_at"] or 0) != \
+                int(user["expires_at"]) or \
+                str(fresh["telegram_user_id"]) != \
+                str(user["telegram_user_id"]) or \
+                master.normalize_plan(fresh["plan"]) != \
+                master.normalize_plan(offer["plan"]):
+            conn.rollback()
+            continue
+        offer = get_offer(conn, offer["id"])
+        if offer is None or not offer_sellable(conn, owner, offer):
+            conn.rollback()
+            continue
+        price = offer_price(conn, offer)
+        if price <= 0 or wallet_balance(
+                conn, owner, user["telegram_user_id"]) < price:
+            conn.rollback()
             continue
         try:
             order = create_order(
@@ -11031,12 +11414,34 @@ def handle_order_action(app, req, conn, owner, base, order_id,
                         status=404)
 
 
-def _sales_error(req, owner, base, message, status=400):
-    # Rendered by the owning page handler via a flash query param;
-    # kept simple and safe (no reflected HTML).
+def _sales_error(req, owner, base, message, status=400,
+                 tab="", sub=""):
+    # Rendered by the owning page handler via a flash query
+    # param; kept simple and safe (no reflected HTML). The
+    # tab/sub the admin was on survive the redirect, and the
+    # page script restores the unsaved form values, so an
+    # error never dumps them back on the default tab with an
+    # empty form.
     import urllib.parse as _up
+    form = getattr(req, "form", {}) or {}
+    query = getattr(req, "query", {}) or {}
+    path = str(getattr(req, "path", "") or "")
+    inferred = ("plans" if "/sales/offers" in path else
+                "stats" if "/sales/orders" in path else
+                "discount" if "/sales/discounts" in path else "")
+    tab = tab or form.get("tab") or query.get("tab") or inferred
+    sub = sub or form.get("sub") or form.get(
+        "appearance_part") or form.get("pay_part") or \
+        query.get("sub") or ""
+    if sub == "all":
+        sub = ""
+    url = base + "?"
+    if re.fullmatch(r"[a-z_]+", tab or ""):
+        url += "tab=" + tab + "&"
+    if re.fullmatch(r"[a-z_]+", sub or ""):
+        url += "sub=" + sub + "&"
     return master.redirect(
-        req, base + "?err=sales_error&err_text=" +
+        req, url + "err=sales_error&err_text=" +
         _up.quote(str(message)[:300]))
 
 
@@ -11588,7 +11993,7 @@ def handle_reseller_wallet(app, req, conn, reseller):
         '<tr><td>%s</td><td>%s</td><td dir="ltr">%s</td>'
         '<td dir="ltr">%s</td></tr>' % (
             esc(master.fmt_ts(t["created_at"])),
-            esc(kind_labels.get(t["kind"], t["kind"])),
+            esc(kind_labels.get(t["kind"], wallet_tx_label(t["kind"]))),
             esc(("+" if t["amount_micro"] > 0 else "") +
                 master.fmt_micro(t["amount_micro"])),
             esc(master.fmt_micro(t["balance_after_micro"])))
@@ -11711,7 +12116,7 @@ def _wallet_html(conn, lang, owner, base, csrf):
         "ORDER BY created_at DESC LIMIT 10", (owner,)).fetchall()
     tx_items = "".join(
         '<tr><td dir="ltr">%s</td><td>%s</td><td>%s</td></tr>' % (
-            esc(t["telegram_user_id"]), esc(t["kind"] or "—"),
+            esc(t["telegram_user_id"]), esc(wallet_tx_label(t["kind"], lang)),
             esc(fmt_price(t["amount"], lang))) for t in tx)
     return (
         '<div class="card"><h2>%s</h2>'
@@ -12032,6 +12437,14 @@ def _handle_sales_section_post(app, req, conn, scope, base,
     def back(tab=None, note="", err=""):
         import urllib.parse as _up
         url = "%s?tab=%s" % (base, tab or section or "sales")
+        # Stay on the sub-section the form came from
+        # (appearance parts / custom gateway), on success and
+        # on error alike.
+        sub = form.get("sub") or form.get("appearance_part") \
+            or form.get("pay_part") or ""
+        if sub and sub != "all" and \
+                re.fullmatch(r"[a-z_]+", sub):
+            url += "&sub=" + sub
         if note:
             url += "&note_text=" + _up.quote(note[:300])
         elif err:
@@ -12425,6 +12838,12 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                 value = data or old_banners.get(key) or ""
                 if value:
                     banners[key] = value
+            if sum(len(v) for v in banners.values()) > \
+                    BANNER_TOTAL_MAX:
+                return back(
+                    "appearance",
+                    err="مجموع حجم بنرها از سقف مجاز بیشتر است؛ "
+                        "چند بنر را حذف یا کوچک‌تر کنید.")
             changes["section_banners"] = banners
         if part in ("all", "colors", "look"):
             old_appearance = dict(cfg.get("appearance") or {})
@@ -14398,6 +14817,52 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                      log_items or
                      '<tr><td class="muted">—</td></tr>'))
 
+    # Unsaved form values survive tab/sub switches and error
+    # redirects (sessionStorage, this browser tab only).
+    # Passwords, files, CSRF and image payloads are never
+    # stored; a successful save clears the draft.
+    body += """<script>(function(){
+var q=new URLSearchParams(location.search);
+var base='rmd-sales-draft:'+location.pathname+':'+
+ (q.get('tab')||'sales')+':'+(q.get('sub')||'');
+function key(f){var s=f.querySelector('[name=section]');
+ return base+':'+(f.getAttribute('action')||'')+':'+
+ (s?s.value:'');}
+function fields(f){return Array.prototype.slice.call(
+ f.querySelectorAll('input,select,textarea')).filter(
+ function(el){return el.name&&el.type!=='password'&&
+ el.type!=='file'&&el.type!=='hidden'&&el.type!=='submit'&&
+ el.name!=='csrf_token'&&el.name.indexOf('banner_data')!==0&&
+ el.name!=='backup_json';});}
+if(q.get('msg')==='sales_saved'||q.get('note_text')){
+ try{Object.keys(sessionStorage).forEach(function(k){
+  if(k.indexOf(base+':')===0)
+   sessionStorage.removeItem(k);});}catch(e){}}
+document.querySelectorAll('form').forEach(function(f){
+ var k=key(f),draft=null;
+ try{draft=JSON.parse(sessionStorage.getItem(k)||'null');}
+ catch(e){}
+ if(draft){fields(f).forEach(function(el){
+  if(!(el.name in draft))return;var v=draft[el.name];
+  if(el.type==='checkbox'||el.type==='radio')
+   el.checked=Array.isArray(v)?v.indexOf(el.value)>=0:v===el.value;
+  else if(el.multiple&&Array.isArray(v))
+   Array.prototype.forEach.call(el.options,function(o){
+    o.selected=v.indexOf(o.value)>=0;});
+  else el.value=v;});}
+ function save(){var out={};fields(f).forEach(function(el){
+   if(el.type==='checkbox'||el.type==='radio'){
+    if(el.checked){out[el.name]=out[el.name]||[];
+     out[el.name].push(el.value);}}
+   else if(el.multiple)out[el.name]=
+    Array.prototype.filter.call(el.options,function(o){
+     return o.selected;}).map(function(o){return o.value;});
+   else out[el.name]=el.value;});
+  try{sessionStorage.setItem(k,JSON.stringify(out));}
+  catch(e){}}
+ f.addEventListener('input',save);
+ f.addEventListener('change',save);});
+})();</script>"""
     title = L("پنل تحت وب ربات", "Bot web panel")
     if scope == MAIN:
         return master.respond(req, 200, master.page(

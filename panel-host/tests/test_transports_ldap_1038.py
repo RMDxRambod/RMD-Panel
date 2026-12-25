@@ -50,7 +50,11 @@ class Transports1038Test(NodeModeTest):
         self.assertIn("Live query log", resp["body"])
         self.assertIn("DoH", resp["body"])
         resp = self.client.request("GET", "/admin/nodes?live=1")
-        self.assertIn('http-equiv="refresh"', resp["body"])
+        # Smart live-refresh (defers while typing/modal), never a
+        # blind meta refresh that loses form input.
+        self.assertNotIn('http-equiv="refresh"', resp["body"])
+        self.assertIn("setTimeout(tick,delay)", resp["body"])
+        self.assertIn("__rmdFormDirty", resp["body"])
 
         # Toggle DoH off + ACME request: desired state stored,
         # config version bumped, heartbeat config carries it.

@@ -2,6 +2,7 @@ package service
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"strings"
 	"sync"
@@ -191,6 +192,28 @@ func (s *SessionManager) Validate(token string) bool {
 		s.mu.Unlock()
 	}
 	return true
+}
+
+// ValidHash reports whether a live session exists whose token
+// hashes (sha256 hex) to hash. SSE tickets bind to this hash so
+// they die with their session without storing the token itself.
+func (s *SessionManager) ValidHash(hash string) bool {
+	if s == nil || hash == "" {
+		return false
+	}
+	s.mu.RLock()
+	tokens := make([]string, 0, len(s.sessions))
+	for tok := range s.sessions {
+		tokens = append(tokens, tok)
+	}
+	s.mu.RUnlock()
+	for _, tok := range tokens {
+		sum := sha256.Sum256([]byte(tok))
+		if hex.EncodeToString(sum[:]) == hash {
+			return s.Validate(tok)
+		}
+	}
+	return false
 }
 
 // DeleteAll revokes all active sessions (e.g. after admin password change).

@@ -122,7 +122,7 @@ func (ws *WebServer) saveSalesBotStateForScope(scope string, st *salesBotState) 
 // with: their token/brand/card/plans, master plans (filtered to the
 // allowed set) when they have not customised their own.
 func (ws *WebServer) resellerBotSettings(r *database.Reseller) salesBotSettings {
-	master := ws.loadSalesBot()
+	master := ws.loadMasterSalesBot()
 	brand := r.BrandName
 	if brand == "" {
 		brand = r.Name
@@ -213,7 +213,7 @@ func (ws *WebServer) persistResellerBotSettings(r *database.Reseller, bot salesB
 	// change must reach this bot. Only a plan set that differs from
 	// the inherited one is the reseller's own and is stored.
 	if len(bot.Plans) > 0 {
-		inherited := inheritedResellerPlans(r, ws.loadSalesBot().Plans)
+		inherited := inheritedResellerPlans(r, ws.loadMasterSalesBot().Plans)
 		if reflect.DeepEqual(bot.Plans, inherited) {
 			r.BotPlansJSON = ""
 		} else if raw, err := json.Marshal(bot.Plans); err == nil {
@@ -243,10 +243,13 @@ type salesScopeSwap struct {
 	Scope       string `json:"scope"`
 }
 
-// recoverSalesScopeSwap restores master bot/state after a crash
-// mid-swap. Caller holds salesBotMu (or is starting up). The backup
-// is cleared only after a successful restore; a corrupt backup is
-// kept (and reported) instead of being silently dropped.
+// recoverSalesScopeSwap repairs a crash left by the OLD swap-based
+// scope pass (pre-round-4): the master keys may still hold a
+// reseller's bot/state. Scoped mutations found there are first
+// persisted to the scope's own keys — the old recovery restored
+// the master snapshot over them and silently lost the reseller's
+// money/orders — then the master snapshot is restored. The backup
+// is cleared only after a successful restore.
 func (ws *WebServer) recoverSalesScopeSwap() error {
 	if ws.db == nil {
 		return fmt.Errorf("database unavailable")
@@ -268,6 +271,27 @@ func (ws *WebServer) recoverSalesScopeSwap() error {
 			return fmt.Errorf("corrupt sales scope swap backup: invalid master snapshot")
 		}
 	}
+	if swap.Scope != "" {
+		// Whatever differs from the master snapshot in the master
+		// keys is scoped data from the crashed pass: keep it.
+		if cur, ok, err := ws.db.GetSettingRaw(salesBotStateSettingKey); err == nil && ok &&
+			len(cur) > 0 && string(cur) != swap.MasterState {
+			if err := ws.db.SetSettingRaw(salesBotStateKey(swap.Scope), cur); err != nil {
+				return err
+			}
+		}
+		if cur, ok, err := ws.db.GetSettingRaw(salesBotSettingKey); err == nil && ok &&
+			len(cur) > 0 && string(cur) != swap.MasterBot {
+			if r, err := ws.db.GetReseller(swap.Scope); err == nil && r != nil {
+				var bot salesBotSettings
+				if err := json.Unmarshal(cur, &bot); err == nil {
+					if err := ws.persistResellerBotSettings(r, bot); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
 	if swap.MasterBot != "" {
 		if err := ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage(swap.MasterBot)); err != nil {
 			return err
@@ -281,11 +305,11 @@ func (ws *WebServer) recoverSalesScopeSwap() error {
 	return ws.db.SetSettingRaw(salesScopeSwapBackupKey, json.RawMessage(`""`))
 }
 
-// withResellerBotScope runs fn with the reseller's bot+state swapped
-// into the runtime's setting keys. Caller holds salesBotMu. Every
-// step's error is reported; the master snapshot is restored in a
-// defer (even on panic) and the crash backup is cleared only after
-// that restore succeeds.
+// withResellerBotScope runs fn as the reseller's bot scope DIRECTLY:
+// state loads/saves hit sales_bot_state:<id>, bot settings come from
+// (and persist to) the reseller record. No swap into the master
+// keys, so a crash mid-pass loses nothing that was saved and can
+// never contaminate the master bot. Caller holds salesBotMu.
 func (ws *WebServer) withResellerBotScope(r *database.Reseller, fn func()) (err error) {
 	if ws.db == nil {
 		return fmt.Errorf("database unavailable")
@@ -293,127 +317,64 @@ func (ws *WebServer) withResellerBotScope(r *database.Reseller, fn func()) (err 
 	if err := ws.recoverSalesScopeSwap(); err != nil {
 		return err
 	}
-	masterBotMsg, _, err := ws.db.GetSettingRaw(salesBotSettingKey)
-	if err != nil {
-		return err
-	}
-	masterStateMsg, _, err := ws.db.GetSettingRaw(salesBotStateSettingKey)
-	if err != nil {
-		return err
-	}
-	masterBot, masterState := string(masterBotMsg), string(masterStateMsg)
-	backup, err := json.Marshal(salesScopeSwap{MasterBot: masterBot, MasterState: masterState, Scope: r.ID})
-	if err != nil {
-		return err
-	}
-	if err := ws.db.SetSettingRaw(salesScopeSwapBackupKey, backup); err != nil {
-		return err
-	}
-
-	// restore persists the scoped records (when persist is true) and
-	// puts the master snapshot back. The backup survives any
-	// restore failure so the next pass can recover.
-	restore := func(persist bool) error {
-		var firstErr error
-		note := func(e error) {
-			if e != nil && firstErr == nil {
-				firstErr = e
-			}
-		}
-		if persist {
-			raw, ok, e := ws.db.GetSettingRaw(salesBotStateSettingKey)
-			note(e)
-			if e == nil && ok && len(raw) > 0 {
-				note(ws.db.SetSettingRaw(salesBotStateKey(r.ID), raw))
-				var st salesBotState
-				if e := json.Unmarshal([]byte(raw), &st); e != nil {
-					note(e)
-				} else if len(st.Shop.Gateways) > 0 {
-					if gw, e := json.Marshal(st.Shop.Gateways); e != nil {
-						note(e)
-					} else {
-						r.BotGatewaysJSON = string(gw)
-					}
-					r.BotReferralPercent = st.Shop.ReferralPercent
-				}
-			}
-			raw, ok, e = ws.db.GetSettingRaw(salesBotSettingKey)
-			note(e)
-			if e == nil && ok && len(raw) > 0 {
-				var after salesBotSettings
-				if e := json.Unmarshal([]byte(raw), &after); e != nil {
-					note(e)
-				} else {
-					note(ws.persistResellerBotSettings(r, after))
-				}
-			}
-		}
-		restoreBot := masterBot
-		if restoreBot == "" {
-			restoreBot = "{}"
-		}
-		restoreState := masterState
-		if restoreState == "" {
-			restoreState = "{}"
-		}
-		botErr := ws.db.SetSettingRaw(salesBotSettingKey, json.RawMessage(restoreBot))
-		stateErr := ws.db.SetSettingRaw(salesBotStateSettingKey, json.RawMessage(restoreState))
-		if botErr != nil || stateErr != nil {
-			note(botErr)
-			note(stateErr)
-			return firstErr // backup kept for recovery
-		}
-		note(ws.db.SetSettingRaw(salesScopeSwapBackupKey, json.RawMessage(`""`)))
-		return firstErr
-	}
-
-	bot := ws.resellerBotSettings(r)
-	rawBot, err := json.Marshal(bot)
-	if err != nil {
-		_ = restore(false)
-		return err
-	}
-	if err := ws.db.SetSettingRaw(salesBotSettingKey, rawBot); err != nil {
-		_ = restore(false)
-		return err
-	}
+	// Seed gateway configs / referral percent from the reseller
+	// record into the scoped state when it has none yet.
 	state, err := ws.loadSalesBotStateForScopeErr(r.ID)
 	if err != nil {
-		_ = restore(false)
 		return err
 	}
-	// Gateway configs live in state.Shop; seed from the reseller
-	// record when the scoped state has none yet.
+	seeded := false
 	if len(state.Shop.Gateways) == 0 && r.BotGatewaysJSON != "" {
 		if err := json.Unmarshal([]byte(r.BotGatewaysJSON), &state.Shop.Gateways); err != nil {
-			_ = restore(false)
 			return err
 		}
+		seeded = true
 	}
 	if state.Shop.ReferralPercent == 0 && r.BotReferralPercent > 0 {
 		state.Shop.ReferralPercent = r.BotReferralPercent
+		seeded = true
 	}
-	if err := ws.saveSalesBotStateForScope("", state); err != nil {
-		_ = restore(false)
-		return err
+	if seeded {
+		if err := ws.saveSalesBotStateForScope(r.ID, state); err != nil {
+			return err
+		}
 	}
-
+	prevScope := ws.salesScope
 	ws.salesScope = r.ID
 	defer func() {
-		ws.salesScope = ""
+		ws.salesScope = prevScope
 		if rec := recover(); rec != nil {
-			_ = restore(true)
+			ws.syncResellerShopConfig(r)
 			panic(rec)
 		}
-		if rerr := restore(true); rerr != nil && err == nil {
-			err = rerr
-		}
-		if err == nil {
-			ws.sweepResellerBotClients(r)
-		}
+		ws.syncResellerShopConfig(r)
+		ws.sweepResellerBotClients(r)
 	}()
 	fn()
 	return nil
+}
+
+// syncResellerShopConfig mirrors gateway configs + referral percent
+// from the scoped state back onto the reseller record (the panel's
+// view of them), after a scoped pass.
+func (ws *WebServer) syncResellerShopConfig(r *database.Reseller) {
+	st := ws.loadSalesBotStateForScope(r.ID)
+	if len(st.Shop.Gateways) == 0 && st.Shop.ReferralPercent == 0 {
+		return
+	}
+	fresh, err := ws.db.GetReseller(r.ID)
+	if err != nil || fresh == nil {
+		return
+	}
+	if len(st.Shop.Gateways) > 0 {
+		if gw, err := json.Marshal(st.Shop.Gateways); err == nil {
+			fresh.BotGatewaysJSON = string(gw)
+		}
+	}
+	fresh.BotReferralPercent = st.Shop.ReferralPercent
+	fresh.UpdatedAt = time.Now().Unix()
+	_ = ws.db.SaveReseller(*fresh)
+	*r = *fresh
 }
 
 // sweepResellerBotClients assigns ownership for clients the scoped
@@ -523,12 +484,20 @@ func (ws *WebServer) handleResellerSalesBotWebhook(w http.ResponseWriter, r *htt
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	w.WriteHeader(http.StatusOK)
+	// Persist before ack/process: the old ack-first flow lost the
+	// update entirely on a crash during processing.
+	inboxID, err := ws.appendSalesInbox(reseller.ID, update)
+	if err != nil {
+		http.Error(w, "inbox unavailable", http.StatusInternalServerError)
+		return
+	}
 	ws.salesBotMu.Lock()
-	defer ws.salesBotMu.Unlock()
 	ws.withResellerBotScope(reseller, func() {
 		ws.processSalesBotUpdate(r.Context(), ws.loadSalesBot(), update)
 	})
+	ws.salesBotMu.Unlock()
+	ws.removeSalesInbox(inboxID)
+	w.WriteHeader(http.StatusOK)
 }
 
 // reconcileResellerBot (re)connects a reseller bot webhook after a

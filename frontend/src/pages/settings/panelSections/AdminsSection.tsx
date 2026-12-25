@@ -1,10 +1,12 @@
 import { DeleteOutlined } from '@ant-design/icons'
 import { App, Button, Card, Form, Grid, Input, Popconfirm, Select, Space, Switch, Table, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../../../api/client'
 import type { PanelAdmin } from '../../../api/types'
-import { errText, useMe } from '../../../lib/panel'
+import { useMe } from '../../../lib/panel'
+import ReauthModal, { type Reauth } from '../../../components/ReauthModal'
 import { LoadError } from '../../../components/ui'
 
 // Staff accounts (Settings > Admins).
@@ -28,13 +30,20 @@ export default function AdminsSection() {
       await qc.invalidateQueries({ queryKey: ['admins'] })
       void message.success(L('Saved', 'ذخیره شد'))
     },
-    onError: (e) => void message.error(errText(e, 'Failed')),
+    // Errors surface inside ReauthModal (every action below is gated
+    // by it: the server requires current_password + TOTP when on).
   })
+  // Pending sensitive action waiting for password (+ TOTP) confirmation.
+  const [reauthFor, setReauthFor] = useState<{
+    title: string
+    danger?: boolean
+    run: (r: Reauth) => Promise<unknown>
+  } | null>(null)
 
   const pending = adminAct.isPending
-  const actOn = (a: PanelAdmin, fn: () => Promise<unknown>, selfWarning?: string) => {
+  const actOn = (a: PanelAdmin, title: string, fn: (r: Reauth) => Promise<unknown>, selfWarning?: string) => {
     if (pending) return
-    const run = () => adminAct.mutate(fn)
+    const run = () => setReauthFor({ title, run: fn })
     if (selfWarning && me?.username === a.username) {
       modal.confirm({
         title: selfWarning,
@@ -80,7 +89,8 @@ export default function AdminsSection() {
                   onChange={(role) =>
                     actOn(
                       a,
-                      () => request(adminUrl(a), { method: 'PUT', body: JSON.stringify({ role }) }),
+                      L(`Change role of “${a.username}” to ${role}`, `تغییر نقش «${a.username}» به ${role}`),
+                      (r) => request(adminUrl(a), { method: 'PUT', body: JSON.stringify({ role, ...r }) }),
                       role !== 'admin'
                         ? L('This is your own account. Demoting yourself removes your admin access immediately. Continue?', 'این حساب خود شماست؛ با پایین‌آوردن نقش، دسترسی مدیریتی‌تان همین حالا قطع می‌شود. ادامه می‌دهید؟')
                         : undefined,
@@ -101,7 +111,10 @@ export default function AdminsSection() {
                 onChange={(enabled) =>
                   actOn(
                     a,
-                    () => request(adminUrl(a), { method: 'PUT', body: JSON.stringify({ enabled }) }),
+                    enabled
+                      ? L(`Enable “${a.username}”`, `فعال‌کردن «${a.username}»`)
+                      : L(`Disable “${a.username}”`, `غیرفعال‌کردن «${a.username}»`),
+                    (r) => request(adminUrl(a), { method: 'PUT', body: JSON.stringify({ enabled, ...r }) }),
                     !enabled
                       ? L('This is your own account. Disabling it signs you out and locks you out. Continue?', 'این حساب خود شماست؛ غیرفعال‌کردنش شما را بیرون می‌اندازد و قفل می‌کند. ادامه می‌دهید؟')
                       : undefined,
@@ -126,7 +139,11 @@ export default function AdminsSection() {
                   okButtonProps={{ danger: true, loading: adminAct.isPending, disabled: adminAct.isPending }}
                   onConfirm={() => {
                     if (!adminAct.isPending)
-                      adminAct.mutate(() => request(adminUrl(a), { method: 'DELETE' }))
+                      setReauthFor({
+                        title: L(`Delete admin “${a.username}”`, `حذف مدیر «${a.username}»`),
+                        danger: true,
+                        run: (r) => request(adminUrl(a), { method: 'DELETE', body: JSON.stringify({ ...r }) }),
+                      })
                   }}
                 >
                   <Button type="text" danger icon={<DeleteOutlined />} loading={adminAct.isPending} disabled={adminAct.isPending} aria-label={L('Delete', 'حذف')} />
@@ -139,12 +156,16 @@ export default function AdminsSection() {
         form={adminForm}
         layout="vertical"
         style={{ marginTop: 20, maxWidth: 520 }}
-        onFinish={(v) =>
-          adminAct.mutate(async () => {
-            await post('/api/admins', v)
-            adminForm.resetFields()
+        onFinish={(v) => {
+          if (adminAct.isPending) return
+          setReauthFor({
+            title: L(`Add admin “${v.username}”`, `افزودن مدیر «${v.username}»`),
+            run: async (r) => {
+              await post('/api/admins', { ...v, ...r })
+              adminForm.resetFields()
+            },
           })
-        }
+        }}
       >
         <Space wrap align="start" style={{ display: 'flex' }} styles={{ item: { flex: '1 1 160px' } }}>
           <Form.Item name="username" label={L('Username', 'نام کاربری')} rules={[{ required: true }]}>
@@ -161,6 +182,22 @@ export default function AdminsSection() {
           {L('Add admin', 'افزودن مدیر')}
         </Button>
       </Form>
+      <ReauthModal
+        open={!!reauthFor}
+        danger={reauthFor?.danger}
+        title={reauthFor?.title ?? ''}
+        body={L(
+          'Managing staff accounts needs your current password (and the two-factor code when it is on).',
+          'برای مدیریت حساب‌های مدیران، رمز فعلی‌تان لازم است (و کد دومرحله‌ای اگر فعال باشد).',
+        )}
+        okText={L('Confirm', 'تأیید')}
+        onCancel={() => setReauthFor(null)}
+        onSubmit={async (r) => {
+          if (!reauthFor) return
+          await adminAct.mutateAsync(() => reauthFor.run(r))
+          setReauthFor(null)
+        }}
+      />
     </Card>
   )
 }

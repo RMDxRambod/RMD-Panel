@@ -404,7 +404,8 @@ class CentralBackupRestoreTest(unittest.TestCase):
         conn = fresh_app.db()
         try:
             counts = master.restore_central_backup(
-                fresh_app, conn, restored_data)
+                fresh_app, conn, restored_data,
+                trusted_secrets=True)
             conn.commit()
             self.assertEqual(counts["gateways"], 1)
             self.assertEqual(counts["nodes"], 1)

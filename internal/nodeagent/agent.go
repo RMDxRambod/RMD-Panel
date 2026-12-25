@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -294,6 +295,11 @@ func (a *Agent) prepareConnection(conn *panelConnection) error {
 		return err
 	}
 	if cached != nil && cred.IsApproved() {
+		// Offline grace runs from the cached snapshot's apply
+		// time, so a restart does not restart the 72h clock.
+		if cached.AppliedAt > 0 {
+			conn.gateGraceDeadline.Store(cached.AppliedAt + offlineGraceSeconds)
+		}
 		a.mu.Lock()
 		conn.enabled = cached.Enabled
 		conn.refreshGateLocked()
@@ -463,9 +469,16 @@ func (a *Agent) joinConnectionLocked(ctx context.Context, conn *panelConnection,
 		a.writeStatus()
 		return err
 	}
-	pending := normalizedStatus(resp.Status) == "pending_approval" ||
-		normalizedStatus(resp.Status) == "pending" ||
-		normalizedStatus(resp.Status) == "awaiting_approval" ||
+	// Only an EXPLICIT approved/ok/active/joined status approves.
+	// An empty or unknown status used to fall through as approved
+	// (!pending) and serve with no approval at all; now it stays
+	// pending and heartbeat polls the real decision.
+	approvedStatus := false
+	switch normalizedStatus(resp.Status) {
+	case "approved", "ok", "active", "joined":
+		approvedStatus = true
+	}
+	pending := !approvedStatus ||
 		(resp.PendingToken != "" && resp.Credential == "" && resp.NodeCredential == "" && resp.Token == "")
 	newCred := &Credential{
 		NodeID:     resp.NodeID,
@@ -576,11 +589,27 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		a.syncLegacyLocked()
 		return err
 	}
+	for _, warning := range norm.warnings {
+		log.Printf("[Node] panel %s: config v%d: %s", conn.label(), norm.version, warning)
+	}
+	// Content hash: time-based changes (client/reseller expiry,
+	// rule toggles) move the snapshot content without a version
+	// bump on some panels; same version + different content must
+	// still apply, or expiry/toggles never reach the node.
+	contentHash := ""
+	if raw, err := json.Marshal(struct {
+		Enabled   bool
+		ExpiresAt int64
+		Tenants   []RemoteTenant
+	}{norm.enabled, norm.expiresAt, norm.tenants}); err == nil {
+		sum := sha256.Sum256(raw)
+		contentHash = hex.EncodeToString(sum[:])
+	}
 	if conn.hasApplied && norm.version < conn.configVersion {
 		log.Printf("[Node] panel %s: ignoring stale config v%d (applied v%d)", conn.label(), norm.version, conn.configVersion)
 		return nil
 	}
-	if conn.hasApplied && norm.version == conn.configVersion {
+	if conn.hasApplied && norm.version == conn.configVersion && contentHash == conn.appliedHash {
 		// Same snapshot again: only the enable flag may have moved,
 		// plus a cache-flush command.
 		if norm.enabled != conn.enabled {
@@ -604,6 +633,11 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		tenant  *tenantRuntime
 		prev    RemoteTenant
 		created bool
+		// prevValid: the tenant had a real applied snapshot before
+		// this one. Rolling back to an empty prev (tenant existed
+		// but never applied) would syncClients-delete every stored
+		// client — data loss dressed as rollback.
+		prevValid bool
 	}
 	var staged []stagedTenant
 	var keys []string
@@ -612,6 +646,7 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		key := conn.tenantKey(remote.ID())
 		tenant, ok := a.tenants[key]
 		created := false
+		prevValid := false
 		var prev RemoteTenant
 		if ok && tenant.conn != nil && tenant.conn != conn {
 			applyErrs = append(applyErrs, fmt.Errorf("tenant %s already owned by panel %s", key, tenant.panelName))
@@ -627,11 +662,12 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 			created = true
 		} else {
 			prev = tenant.remoteSnapshot()
+			prevValid = prev.ID() != ""
 		}
 		if err := tenant.applyRemote(a.pool, remote); err != nil {
 			applyErrs = append(applyErrs, err)
 		}
-		staged = append(staged, stagedTenant{tenant, prev, created})
+		staged = append(staged, stagedTenant{tenant, prev, created, prevValid})
 		keys = append(keys, key)
 	}
 	if len(applyErrs) > 0 {
@@ -639,6 +675,11 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 			if st.created {
 				st.tenant.close()
 				delete(a.tenants, st.tenant.id)
+			} else if !st.prevValid {
+				// No valid previous snapshot: disable the tenant
+				// and keep its stored data untouched.
+				st.tenant.setEnabled(false)
+				log.Printf("[Node] panel %s: tenant %s disabled after failed first apply; stored data kept", conn.label(), st.tenant.id)
 			} else if rbErr := st.tenant.applyRemote(a.pool, st.prev); rbErr != nil {
 				log.Printf("[Node] panel %s: config rollback tenant %s failed: %v", conn.label(), st.tenant.id, rbErr)
 			}
@@ -667,6 +708,7 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 	conn.enabled = norm.enabled
 	conn.nodeExpiresAt = norm.expiresAt
 	conn.configVersion = norm.version
+	conn.appliedHash = contentHash
 	conn.hasApplied = true
 	a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
 	conn.lastErr = ""
@@ -1125,6 +1167,7 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 
 	a.mu.Lock()
 	conn.lastHeartbeat = time.Now()
+	conn.notePanelContact(conn.lastHeartbeat)
 	if resp.heartbeatIntervalSec() > 0 {
 		conn.heartbeatInterval = time.Duration(clampHeartbeatSec(resp.heartbeatIntervalSec())) * time.Second
 	}
@@ -1327,6 +1370,44 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 			alerts = append(alerts, "tenant_disabled:"+st.TenantID)
 		}
 	}
+	// Page client-usage reports: a huge gateway's full list blew
+	// the panel body cap and the refusal slept the node. Each
+	// heartbeat carries a rotating window; every client is
+	// reported within a few heartbeats.
+	const maxClientUsagePerHeartbeat = 2000
+	totalUsage := 0
+	for i := range tenantUsages {
+		totalUsage += len(tenantUsages[i].ClientUsage)
+	}
+	if totalUsage > maxClientUsagePerHeartbeat {
+		a.mu.Lock()
+		start := conn.usageCursor % totalUsage
+		conn.usageCursor = start + maxClientUsagePerHeartbeat
+		a.mu.Unlock()
+		remaining := maxClientUsagePerHeartbeat
+		skip := start
+		for i := range tenantUsages {
+			list := tenantUsages[i].ClientUsage
+			if skip >= len(list) {
+				skip -= len(list)
+				tenantUsages[i].ClientUsage = nil
+				continue
+			}
+			list = list[skip:]
+			skip = 0
+			if len(list) > remaining {
+				list = list[:remaining]
+			}
+			remaining -= len(list)
+			tenantUsages[i].ClientUsage = list
+			if remaining <= 0 {
+				for j := i + 1; j < len(tenantUsages); j++ {
+					tenantUsages[j].ClientUsage = nil
+				}
+				break
+			}
+		}
+	}
 	usage := a.nodeUsageFor(conn, tenantUsages)
 	if usage.CPUPercent >= 90 {
 		alerts = append(alerts, "high_cpu")
@@ -1467,6 +1548,7 @@ func (a *Agent) writeStatusLocked() {
 	if !a.lastHeartbeat.IsZero() {
 		st.LastHeartbeat = a.lastHeartbeat.Unix()
 	}
+	st.OfflineGraceExpiresAt = primary.graceDeadline()
 	for _, conn := range a.connections {
 		if conn.cred != nil {
 			st.Joined = true
@@ -1506,6 +1588,7 @@ func (a *Agent) writeStatusLocked() {
 			if !conn.lastHeartbeat.IsZero() {
 				ps.LastHeartbeat = conn.lastHeartbeat.Unix()
 			}
+			ps.OfflineGraceExpiresAt = conn.graceDeadline()
 			st.Panels = append(st.Panels, ps)
 		}
 	}

@@ -219,7 +219,7 @@ class ResellerDomainTest(unittest.TestCase):
             self.assertEqual(resp["status"], 404, host)
 
     def test_admin_can_change_reseller_domain(self):
-        form = {"master_lang": "en", "session_days": "365",
+        form = {"master_lang": "en", "session_days": "30",
                 "lockout_max_failures": "10",
                 "lockout_window_minutes": "15",
                 "lockout_minutes": "15",

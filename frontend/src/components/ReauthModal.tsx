@@ -1,7 +1,7 @@
 import { Alert, Input, Modal, Space } from 'antd'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useConfig } from '../lib/panel'
+import { useMe } from '../lib/panel'
 import { LoadError } from './ui'
 
 export interface Reauth {
@@ -24,12 +24,15 @@ export default function ReauthModal({
   onSubmit: (r: Reauth) => Promise<void>
 }) {
   const { t } = useTranslation()
-  const { data, error, refetch } = useConfig()
+  // Per-account TOTP state (/api/auth/me): the sensitive-action gate
+  // checks the CALLER's own password + code — for an additional admin
+  // that is their own TOTP, not the primary admin's config flag.
+  const { data, error, refetch } = useMe()
   const [password, setPassword] = useState('')
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
-  const totp = !!data?.auth?.totp_enabled
+  const totp = !!data?.totp_enabled
 
   useEffect(() => {
     if (open) {

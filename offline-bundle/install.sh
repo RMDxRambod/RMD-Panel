@@ -165,24 +165,87 @@ validate_domain() {
 # ==============================================================================
 echo -e "${CYAN}${BOLD}[1/6] Verifying Offline Package Integrity...${NC}"
 
+ARCH=$(uname -m)
+case "${ARCH}" in
+    x86_64|amd64) BIN_ARCH="amd64" ;;
+    aarch64|arm64) BIN_ARCH="arm64" ;;
+    *) echo -e "${RED}[Error] Unsupported architecture: ${ARCH}${NC}"; exit 1 ;;
+esac
 SRC_BIN=""
-if [ -f "${SCRIPT_DIR}/whiteprivatedns" ]; then
-    SRC_BIN="${SCRIPT_DIR}/whiteprivatedns"
-elif [ -f "${SCRIPT_DIR}/whiteprivatedns-linux" ]; then
-    SRC_BIN="${SCRIPT_DIR}/whiteprivatedns-linux"
-elif [ -f "./whiteprivatedns" ]; then
-    SRC_BIN="./whiteprivatedns"
-elif [ -f "./whiteprivatedns-linux" ]; then
-    SRC_BIN="./whiteprivatedns-linux"
-fi
+for candidate in "${SCRIPT_DIR}/rmd-panel-linux-${BIN_ARCH}" \
+                 "${SCRIPT_DIR}/whiteprivatedns" \
+                 "${SCRIPT_DIR}/whiteprivatedns-linux" \
+                 "./rmd-panel-linux-${BIN_ARCH}" \
+                 "./whiteprivatedns" "./whiteprivatedns-linux"; do
+    if [ -f "${candidate}" ] && [ ! -L "${candidate}" ] && [ -s "${candidate}" ]; then
+        SRC_BIN="${candidate}"
+        break
+    fi
+done
 
 if [ -z "${SRC_BIN}" ]; then
-    echo -e "${RED}[Error] Offline binary 'whiteprivatedns' not found in current directory!${NC}"
+    echo -e "${RED}[Error] Offline binary not found (expected rmd-panel-linux-${BIN_ARCH} or whiteprivatedns next to this script).${NC}"
     echo -e "Please ensure you have extracted all files from the offline package."
     exit 1
 fi
+# ELF + runnable + version/codename must agree with version.json
+# (codename "RMD PANEL" contains a space) before anything is wiped.
+ELF_MAGIC="$(od -An -N4 -tx1 "${SRC_BIN}" | tr -d ' \n')"
+if [ "${ELF_MAGIC}" != "7f454c46" ]; then
+    echo -e "${RED}[Error] Offline binary is not a Linux ELF binary; nothing was installed.${NC}"
+    exit 1
+fi
+chmod +x "${SRC_BIN}" 2>/dev/null || true
+VERSION_JSON=""
+for candidate in "${SCRIPT_DIR}/version.json" "./version.json"; do
+    [ -f "${candidate}" ] && { VERSION_JSON="${candidate}"; break; }
+done
+if [ -z "${VERSION_JSON}" ]; then
+    echo -e "${RED}[Error] version.json missing from the offline package; nothing was installed.${NC}"
+    exit 1
+fi
+META_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${VERSION_JSON}" | head -n 1)"
+META_CHANNEL="$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${VERSION_JSON}" | head -n 1)"
+META_CODENAME="$(sed -n 's/.*"codename"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${VERSION_JSON}" | head -n 1)"
+if [[ ! "${META_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ ! "${META_CODENAME}" =~ ^[A-Za-z0-9][A-Za-z0-9\ _-]*$ ]]; then
+    echo -e "${RED}[Error] Invalid version.json in the offline package; nothing was installed.${NC}"
+    exit 1
+fi
+META_REF="v${META_VERSION}"
+[ -n "${META_CHANNEL}" ] && META_REF="${META_REF}-${META_CHANNEL}"
+META_HASH="$(printf '{"channel":"%s","codename":"%s","version":"%s"}' "${META_CHANNEL}" "${META_CODENAME}" "${META_VERSION}" | sha256sum | cut -c 1-8)"
+BIN_VERSION_OUT="$("${SRC_BIN}" -version 2>/dev/null | head -n 1 || true)"
+case "${BIN_VERSION_OUT}" in
+    "WhitePrivateDns ${META_REF} (hash:${META_HASH})"*) : ;;
+    *)
+        echo -e "${RED}[Error] Binary reports '${BIN_VERSION_OUT}', expected WhitePrivateDns ${META_REF} (hash:${META_HASH}); nothing was installed.${NC}"
+        exit 1
+        ;;
+esac
+# If the package carries a checksum file, it MUST verify.
+for sums in "${SCRIPT_DIR}/SHA256SUMS.txt" "./SHA256SUMS.txt" \
+            "${SCRIPT_DIR}/checksums.txt" "./checksums.txt"; do
+    if [ -f "${sums}" ]; then
+        EXPECTED_SHA="$(awk -v a="rmd-panel-linux-${BIN_ARCH}" -v b="$(basename "${SRC_BIN}")" \
+            '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == a || f == b) print $1 }' "${sums}" | head -n 1)"
+        ACTUAL_SHA="$(sha256sum "${SRC_BIN}" | awk '{print $1}')"
+        if [[ ! "${EXPECTED_SHA}" =~ ^[a-fA-F0-9]{64}$ ]] || [ "${EXPECTED_SHA,,}" != "${ACTUAL_SHA,,}" ]; then
+            echo -e "${RED}[Error] Offline binary checksum does not match ${sums}; nothing was installed.${NC}"
+            exit 1
+        fi
+        echo -e "  ${GREEN}✓ Offline binary checksum verified (${sums})${NC}"
+        break
+    fi
+done
+# Required package files, checked before any wipe.
+for required in config.example.json scripts/restore.sh scripts/uninstall.sh; do
+    if [ ! -f "${SCRIPT_DIR}/${required}" ] && [ ! -f "./${required}" ]; then
+        echo -e "${RED}[Error] Offline package is incomplete: ${required} missing; nothing was installed.${NC}"
+        exit 1
+    fi
+done
 
-echo -e "  ${GREEN}✓ Found offline binary: ${SRC_BIN}${NC}"
+echo -e "  ${GREEN}✓ Found offline binary: ${SRC_BIN} (${BIN_VERSION_OUT})${NC}"
 
 # ==============================================================================
 # REINSTALL: an existing installation is replaced with a fresh config,

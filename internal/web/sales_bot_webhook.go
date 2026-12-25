@@ -376,6 +376,13 @@ func (ws *WebServer) reconcileSalesBotLocked(ctx context.Context, oldToken strin
 
 func (ws *WebServer) saveSalesBot(bot salesBotSettings) error {
 	migrateBotProfiles(&bot)
+	if ws.salesScope != "" {
+		r, err := ws.db.GetReseller(ws.salesScope)
+		if err != nil || r == nil {
+			return fmt.Errorf("reseller bot scope unavailable")
+		}
+		return ws.persistResellerBotSettings(r, bot)
+	}
 	if ws.db != nil {
 		return ws.db.SetSetting(salesBotSettingKey, bot)
 	}
@@ -439,7 +446,15 @@ func (ws *WebServer) handleSalesBotWebhook(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if bot.Enabled && bot.Token != "" {
+		// Durable inbox first: a crash during processing replays
+		// from the inbox instead of losing the update.
+		inboxID, err := ws.appendSalesInbox("", update)
+		if err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "inbox unavailable")
+			return
+		}
 		ws.processSalesBotUpdate(r.Context(), bot, update)
+		ws.removeSalesInbox(inboxID)
 	}
 	// Disabled bot: acknowledge and drop, so a webhook Telegram could not
 	// delete does not retry forever.
@@ -458,6 +473,7 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 	tick := func() {
 		ws.salesBotMu.Lock()
 		defer ws.salesBotMu.Unlock()
+		ws.replaySalesInbox(ctx)
 		bot := ws.loadSalesBot()
 		if !bot.Enabled || bot.Token == "" {
 			return

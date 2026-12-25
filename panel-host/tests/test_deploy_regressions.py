@@ -59,8 +59,15 @@ class MigrateRegressionTest(unittest.TestCase):
         # Pre-upgrade shape: a retired table plus the old subject
         # column name in a surviving table.
         conn.executescript("""
+        CREATE TABLE licenses (id TEXT PRIMARY KEY, plan TEXT);
+        INSERT INTO licenses VALUES('old1','social');
         CREATE TABLE retired_model (id TEXT PRIMARY KEY, plan TEXT);
-        INSERT INTO retired_model VALUES('old1','social');
+        INSERT INTO retired_model VALUES('keep1','social');
+        CREATE TABLE sales_code_attempts (
+            scope TEXT, created_at INTEGER);
+        INSERT INTO sales_code_attempts VALUES('s',1);
+        CREATE TABLE sales_form_tokens (id TEXT PRIMARY KEY);
+        CREATE TABLE sales_processed_updates (id TEXT PRIMARY KEY);
         CREATE TABLE trial_identities (
             identity_hash TEXT PRIMARY KEY, kind TEXT NOT NULL,
             old_subject TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -72,7 +79,16 @@ class MigrateRegressionTest(unittest.TestCase):
         panel.migrate_db(conn)  # idempotent
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertNotIn("retired_model", tables)
+        # Explicitly retired tables drop; unknown/live tables are
+        # preserved so a code rollback cannot delete newer data.
+        self.assertNotIn("licenses", tables)
+        self.assertIn("retired_model", tables)
+        self.assertIn("sales_code_attempts", tables)
+        self.assertIn("sales_form_tokens", tables)
+        self.assertIn("sales_processed_updates", tables)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM sales_code_attempts"
+        ).fetchone()[0], 1)
         rows = conn.execute(
             "SELECT kind,subject_id FROM trial_identities").fetchall()
         self.assertEqual([(r[0], r[1]) for r in rows],

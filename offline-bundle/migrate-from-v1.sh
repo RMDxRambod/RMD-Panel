@@ -56,9 +56,48 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ ! -f "${SCRIPT_DIR}/install.sh" ] || [ ! -f "${SCRIPT_DIR}/whiteprivatedns" ]; then
+MIGRATE_BIN=""
+for candidate in "${SCRIPT_DIR}/rmd-panel-linux-amd64" \
+                 "${SCRIPT_DIR}/rmd-panel-linux-arm64" \
+                 "${SCRIPT_DIR}/whiteprivatedns"; do
+    if [ -f "${candidate}" ] && [ ! -L "${candidate}" ] && [ -s "${candidate}" ]; then
+        MIGRATE_BIN="${candidate}"
+        break
+    fi
+done
+if [ ! -f "${SCRIPT_DIR}/install.sh" ] || [ -z "${MIGRATE_BIN}" ]; then
     say "${RED}Error: install.sh and the WhitePrivateDns binary must sit next to this script.${NC}"
-    say "Put this file inside the v2.2.0 offline bundle directory and run it from there."
+    say "Put this file inside the offline bundle directory and run it from there."
+    exit 1
+fi
+bash -n "${SCRIPT_DIR}/install.sh" || {
+    say "${RED}Error: install.sh next to this script is not valid bash; nothing was touched.${NC}"
+    exit 1
+}
+# If the bundle carries checksums, the binary MUST verify before the
+# old install is deleted.
+for sums in "${SCRIPT_DIR}/SHA256SUMS.txt" "${SCRIPT_DIR}/checksums.txt"; do
+    if [ -f "${sums}" ]; then
+        EXPECTED_SHA="$(awk -v b="$(basename "${MIGRATE_BIN}")" \
+            '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == b) print $1 }' "${sums}" | head -n 1)"
+        ACTUAL_SHA="$(sha256sum "${MIGRATE_BIN}" | awk '{print $1}')"
+        case "${EXPECTED_SHA}" in
+            *[!0-9a-fA-F]*|"")
+                say "${RED}Error: no checksum for $(basename "${MIGRATE_BIN}") in ${sums}; nothing was touched.${NC}"
+                exit 1 ;;
+        esac
+        if [ "${#EXPECTED_SHA}" -ne 64 ] \
+            || [ "$(printf '%s' "${EXPECTED_SHA}" | tr 'A-F' 'a-f')" != "${ACTUAL_SHA}" ]; then
+            say "${RED}Error: binary checksum mismatch against ${sums}; nothing was touched.${NC}"
+            exit 1
+        fi
+        ok "binary checksum verified"
+        break
+    fi
+done
+# Never migrate over a current RMD panel install.
+if [ -f /opt/rmd-panel/config.json ] || systemctl is-active --quiet rmd-panel 2>/dev/null; then
+    say "${RED}Error: a current RMD PANEL install exists on this server; migration refused and nothing was touched.${NC}"
     exit 1
 fi
 
@@ -116,13 +155,19 @@ if [ "$NO_BACKUP" -ne 1 ]; then
     # Archive EVERYTHING this script is about to delete — not just /opt: a
     # hand-maintained /etc/hyperdns or stray logs are irreversible losses too,
     # and the archive-then-delete contract has to cover the full deletion set.
-    ARCHIVE="/root/hyperdns-v1-remnant-$(date +%Y%m%d_%H%M%S).tar.gz"
-    tar czf "$ARCHIVE" -C / \
-        $([ -d /opt/hyperdns ] && echo opt/hyperdns) \
-        $([ -d /etc/hyperdns ] && echo etc/hyperdns) \
-        $([ -d /var/log/hyperdns ] && echo var/log/hyperdns) \
-        2>/dev/null || true
-    if [ -s "$ARCHIVE" ]; then
+    ARCHIVE="$(mktemp --suffix=.tar.gz "/root/hyperdns-v1-remnant-$(date +%Y%m%d_%H%M%S).XXXXXX")"
+    chmod 600 "$ARCHIVE"
+    ARCHIVE_MEMBERS=""
+    for member in opt/hyperdns etc/hyperdns var/log/hyperdns \
+                  etc/systemd/system/hyperdns.service \
+                  etc/systemd/resolved.conf.d/hyperdns.conf; do
+        [ -e "/${member}" ] && ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
+    done
+    # shellcheck disable=SC2086
+    if [ -n "${ARCHIVE_MEMBERS}" ] \
+        && tar czf "$ARCHIVE" -C / ${ARCHIVE_MEMBERS} 2>/dev/null \
+        && [ -s "$ARCHIVE" ] && tar tzf "$ARCHIVE" >/dev/null 2>&1; then
+        ok "archive sha256: $(sha256sum "$ARCHIVE" | awk '{print $1}')"
         ok "archived to ${ARCHIVE} (keep it until the new install is verified)"
     else
         # The wipe below is irreversible; with no archive it must not run.
@@ -142,6 +187,11 @@ systemctl disable hyperdns 2>/dev/null && ok "hyperdns service disabled"
 pkill -x hyperdns 2>/dev/null && ok "leftover hyperdns processes killed" || true
 sleep 1
 pgrep -x hyperdns >/dev/null 2>&1 && { pkill -9 -x hyperdns 2>/dev/null || true; warn "had to force-kill"; } || ok "no hyperdns process left"
+sleep 1
+if pgrep -x hyperdns >/dev/null 2>&1; then
+    say "${RED}Error: a hyperdns process is still running; refusing to delete files under it. Nothing was deleted.${NC}"
+    exit 1
+fi
 
 # ── Units ────────────────────────────────────────────────────────────────────
 step "4/8" "Removing systemd units"
@@ -200,8 +250,8 @@ fi
 # ── Install v2.2.0 ───────────────────────────────────────────────────────────
 step "8/8" "Installing WhitePrivateDns v2.2.0"
 cd "$SCRIPT_DIR" || exit 1
-chmod +x install.sh whiteprivatedns 2>/dev/null || true
+chmod +x install.sh "${MIGRATE_BIN}" 2>/dev/null || true
 say "Handing over to the v2.2.0 installer (it asks for the panel domain —"
 say "HTTPS is mandatory and the daemon issues its own certificate)."
 say ""
-exec bash ./install.sh
+exec env WHITEPRIVATEDNS_BINARY="${MIGRATE_BIN}" bash ./install.sh

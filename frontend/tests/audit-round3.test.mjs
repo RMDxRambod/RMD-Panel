@@ -78,7 +78,7 @@ test('5. join-code copy uses HTTP fallback; admin usernames encoded', () => {
 test('6. sales-bot toggle sends only enabled; plans keep stored enabled + labels', () => {
   assert.match(salesBot, /saveBot\.mutate\(\{ enabled: nextEnabled \}\)/)
   assert.match(salesBot, /label_fa: name, label_en: name/)
-  assert.match(backup, /\{ enabled: next \}|\{ enabled \}/)
+  assert.match(backup, /\{ enabled, \.\.\.r \}/) // toggle-only payload + reauth
 })
 
 test('7. wallet charge stable idempotency and applied:false warning', () => {
@@ -141,10 +141,10 @@ test('18. login logo fallback + empty validation; portal Enter/busy/countdown', 
   assert.match(portal, /data-expires/)
 })
 
-test('19. admin-scope API key create/upgrade/rotate send reauth', () => {
-  assert.match(apiGateway, /scopes\.includes\('admin'\)[^}]*setReauthFor\(\{ kind: 'create' \}\)/)
-  assert.match(apiGateway, /editScopes\.includes\('admin'\)[^}]*setReauthFor\(\{ kind: 'update' \}\)/)
-  assert.match(apiGateway, /k\.scopes\.includes\('admin'\)/)
+test('19. write-capable API key create/upgrade/rotate send reauth', () => {
+  assert.match(apiGateway, /sensitiveScopes\(scopes\)[^}]*setReauthFor\(\{ kind: 'create' \}\)/)
+  assert.match(apiGateway, /sensitiveScopes\(editScopes\)[^}]*setReauthFor\(\{ kind: 'update' \}\)/)
+  assert.match(apiGateway, /sensitiveScopes\(k\.scopes\)/)
   assert.match(apiGateway, /create\.mutateAsync\(r\)/)
   assert.match(apiGateway, /update\.mutateAsync\(r\)/)
   assert.match(apiGateway, /kind: 'rotate', reauth: r/)

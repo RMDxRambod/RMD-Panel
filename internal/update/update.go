@@ -36,8 +36,15 @@ const (
 	maxAPIBody    = 2 << 20
 	maxScriptSize = 256 << 10
 	maxNotes      = 4000
-	installedBin  = "/opt/whiteprivatedns/whiteprivatedns"
-	updateUnit    = "whiteprivatedns-update"
+	// The real install layout (install-rmd-panel.sh): binary and
+	// service are rmd-panel under /opt/rmd-panel. The old
+	// /opt/whiteprivatedns path meant self-update could never
+	// apply on a real install.
+	installedBin = "/opt/rmd-panel/rmd-panel"
+	installedDir = "/opt/rmd-panel"
+	binaryName   = "rmd-panel"
+	serviceName  = "rmd-panel"
+	updateUnit   = "rmd-panel-update"
 
 	// applyWindow is how long after starting the updater another start is refused.
 	// A failed update leaves the old process running, so the guard must expire.
@@ -236,14 +243,18 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 		}
 	}()
 
-	// Keep the previous binary for panel rollback (best-effort;
-	// update.sh has its own backup too).
-	_ = c.SnapshotPrevious(tag)
+	// Keep the previous binary for panel rollback. A snapshot
+	// failure must abort BEFORE anything changes: proceeding
+	// without a rollback copy while claiming one exists is how
+	// a bad update becomes unrecoverable.
+	if err := c.SnapshotPrevious(tag); err != nil {
+		return fmt.Errorf("update: could not snapshot current binary for rollback: %w", err)
+	}
 	dir, err := os.MkdirTemp("", "wpdns-update-")
 	if err != nil {
 		return err
 	}
-	script := filepath.Join(dir, "update.sh")
+	script := filepath.Join(dir, "install-rmd-panel.sh")
 	if err := c.fetchVerified(ctx, tag, script); err != nil {
 		_ = os.RemoveAll(dir)
 		return err
@@ -251,6 +262,7 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	// --collect removes the unit afterwards; a still-running unit of the same
 	// name makes systemd-run fail, which is the cross-process guard.
 	err = c.run("systemd-run", "--unit="+updateUnit, "--collect", "--quiet",
+		"--setenv=RMD_PANEL_RELEASE_TAG="+tag,
 		"--setenv=WHITEPRIVATEDNS_REF="+tag,
 		"bash", script)
 	if err != nil {
@@ -265,11 +277,14 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 // SHA-256 matches the release's checksums.txt.
 func (c *Checker) fetchVerified(ctx context.Context, tag, dest string) error {
 	base := c.downloadBase + "/" + tag
-	sums, err := c.get(ctx, base+"/checksums.txt", 1<<20)
+	// Real release assets: SHA256SUMS.txt + install-rmd-panel.sh
+	// (checksums.txt / whiteprivatedns-update.sh never existed in
+	// a published release, so every apply failed at this step).
+	sums, err := c.get(ctx, base+"/SHA256SUMS.txt", 1<<20)
 	if err != nil {
 		return err
 	}
-	const asset = "whiteprivatedns-update.sh"
+	const asset = "install-rmd-panel.sh"
 	want := ""
 	for _, line := range strings.Split(string(sums), "\n") {
 		f := strings.Fields(line)
@@ -329,7 +344,7 @@ func applyBlocker() string {
 		return "Running in Docker: pull the new image and recreate the container instead."
 	}
 	if exe, err := os.Executable(); err != nil || filepath.Clean(exe) != installedBin {
-		return "Self-update only supports the standard install at /opt/whiteprivatedns."
+		return "Self-update only supports the standard install at /opt/rmd-panel."
 	}
 	if _, err := exec.LookPath("systemd-run"); err != nil {
 		return "systemd-run is not available on this host."

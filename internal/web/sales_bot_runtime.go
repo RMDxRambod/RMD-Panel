@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html"
 	"net"
@@ -574,6 +575,12 @@ type salesBotState struct {
 	NextTicketID int64                   `json:"next_ticket_id,omitempty"`
 	Shop         salesShopConfig         `json:"shop,omitempty"`
 	RecentErrors []string                `json:"recent_errors,omitempty"`
+	// Mini-app auth/idempotency (sales_miniapp.go): consumed
+	// initData hashes, issued session tokens (hashed), and stored
+	// mutating-action responses keyed by idempotency key.
+	MiniAppInitSeen map[string]int64             `json:"miniapp_init_seen,omitempty"`
+	MiniAppSessions map[string]miniAppSession    `json:"miniapp_sessions,omitempty"`
+	MiniAppIdem     map[string]miniAppIdemRecord `json:"miniapp_idem,omitempty"`
 	// loadErr marks a state that could not be read: saving it would
 	// overwrite the real record with an empty one, so save refuses.
 	loadErr error `json:"-"`
@@ -587,7 +594,7 @@ func (ws *WebServer) loadSalesBotState() *salesBotState {
 func (ws *WebServer) loadSalesBotStateErr() (*salesBotState, error) {
 	st := &salesBotState{}
 	if ws.db != nil {
-		if err := ws.db.GetSetting(salesBotStateSettingKey, st); err != nil {
+		if err := ws.db.GetSetting(salesBotStateKey(ws.salesScope), st); err != nil {
 			st.loadErr = err
 			st.Users = map[string]*salesBotUser{}
 			st.Orders = map[string]*salesBotOrder{}
@@ -669,7 +676,7 @@ func (ws *WebServer) saveSalesBotState(st *salesBotState) error {
 		return st.loadErr
 	}
 	if ws.db != nil {
-		return ws.db.SetSetting(salesBotStateSettingKey, st)
+		return ws.db.SetSetting(salesBotStateKey(ws.salesScope), st)
 	}
 	return nil
 }
@@ -749,10 +756,25 @@ type salesBotRuntime struct {
 	suppressWalletEvent bool
 }
 
+// salesBotConfigFor builds the runtime config for the current
+// scope: master reads the master setting; a reseller scope derives
+// it from the reseller's own bot record so master texts/card/plans
+// never leak into a reseller bot (the old swap hid this).
+func (ws *WebServer) salesBotConfigFor(bot salesBotSettings) service.SalesBotConfig {
+	if ws.salesScope == "" {
+		return service.LoadSalesBotConfig(ws.db)
+	}
+	var cfg service.SalesBotConfig
+	if raw, err := json.Marshal(bot); err == nil {
+		_ = json.Unmarshal(raw, &cfg)
+	}
+	return service.FinalizeSalesBotConfig(cfg)
+}
+
 func (ws *WebServer) newSalesBotRuntime(ctx context.Context, bot salesBotSettings) *salesBotRuntime {
 	return &salesBotRuntime{
 		ws: ws, ctx: ctx, bot: bot,
-		cfg:   service.LoadSalesBotConfig(ws.db),
+		cfg:   ws.salesBotConfigFor(bot),
 		state: ws.loadSalesBotState(),
 		now:   time.Now().Unix(),
 	}
@@ -767,7 +789,7 @@ func (rt *salesBotRuntime) saveBot() error {
 	if err := rt.ws.saveSalesBot(rt.bot); err != nil {
 		return err
 	}
-	rt.cfg = service.LoadSalesBotConfig(rt.ws.db)
+	rt.cfg = rt.ws.salesBotConfigFor(rt.bot)
 	return nil
 }
 
@@ -1550,20 +1572,25 @@ func (ws *WebServer) processSalesBotUpdate(ctx context.Context, bot salesBotSett
 	if rt.state.loadErr != nil {
 		return // never process (or save) over an unreadable state
 	}
-	// Dedupe redelivered updates before any side effect.
+	// Dedupe redelivered updates before any side effect, but mark
+	// processed only AFTER handling: marking first meant a crash
+	// mid-order replayed into the dedupe and the order was lost.
 	if update.UpdateID != 0 {
 		for _, id := range rt.state.Processed {
 			if id == update.UpdateID {
 				return
 			}
 		}
-		rt.state.Processed = append(rt.state.Processed, update.UpdateID)
-		if len(rt.state.Processed) > 500 {
-			rt.state.Processed = rt.state.Processed[len(rt.state.Processed)-500:]
+	}
+	defer func() {
+		if update.UpdateID != 0 {
+			rt.state.Processed = append(rt.state.Processed, update.UpdateID)
+			if len(rt.state.Processed) > 500 {
+				rt.state.Processed = rt.state.Processed[len(rt.state.Processed)-500:]
+			}
 		}
 		rt.saveState()
-	}
-	defer rt.saveState()
+	}()
 
 	switch {
 	case update.CallbackQuery != nil:

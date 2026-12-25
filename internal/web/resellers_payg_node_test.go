@@ -2,6 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -28,19 +31,39 @@ func mtAdminToken(t *testing.T, h http.Handler) string {
 	return tok
 }
 
+var mtNodePub, mtNodePriv, _ = ed25519.GenerateKey(nil)
+
 func mtReq(t *testing.T, h http.Handler, method, path, body, bearer string) *httptest.ResponseRecorder {
 	t.Helper()
-	var rdr *strings.Reader
-	if body != "" {
-		rdr = strings.NewReader(body)
-	} else {
-		rdr = strings.NewReader("")
+	// Node join/heartbeat require a signed request with pinned key
+	// (round 4); sign transparently like the real agent.
+	signNode := strings.HasPrefix(path, "/api/node/")
+	if signNode && body != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(body), &m) == nil {
+			if _, ok := m["public_key"]; !ok {
+				m["public_key"] = hex.EncodeToString(mtNodePub)
+			}
+			if _, ok := m["instance_id"]; !ok {
+				m["instance_id"] = "inst-test"
+			}
+			raw, _ := json.Marshal(m)
+			body = string(raw)
+		}
 	}
-	req := httptest.NewRequest(method, path, rdr)
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "203.0.113.9:5555"
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if signNode {
+		ts := time.Now().Unix()
+		sum := sha256.Sum256([]byte(body))
+		msg := fmt.Sprintf("%d.%s.%s", ts, path, hex.EncodeToString(sum[:]))
+		req.Header.Set("X-Node-Timestamp", fmt.Sprint(ts))
+		req.Header.Set("X-Node-Public-Key", hex.EncodeToString(mtNodePub))
+		req.Header.Set("X-Node-Signature", hex.EncodeToString(ed25519.Sign(mtNodePriv, []byte(msg))))
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)

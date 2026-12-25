@@ -394,8 +394,8 @@ func TestSecondFactorGatesCredentialChanges(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+tok2)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	if w.Code != http.StatusForbidden {
-		t.Errorf("api-key rotation without a password = %d, want 403", w.Code)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("api-key rotation without a password = %d, want 401", w.Code)
 	}
 	req = httptest.NewRequest(http.MethodPost, "/api/settings/regenerate-api-key",
 		strings.NewReader(`{"current_password":"`+testAdminPassword+`"}`))

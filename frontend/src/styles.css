@@ -487,3 +487,63 @@ video {
   margin-inline-start: auto;
   font-weight: 650;
 }
+
+@media (max-width: 767px) {
+  /* Touch targets: small/icon-only buttons (copy, regenerate, quick
+     actions, table row actions) were ~24px — too small to tap reliably. */
+  .ant-btn {
+    min-height: 40px;
+  }
+  .ant-btn-icon-only {
+    min-width: 40px;
+  }
+  .ant-radio-button-wrapper {
+    min-height: 40px;
+    line-height: 38px;
+  }
+  .ant-dropdown .ant-dropdown-menu-item {
+    padding: 10px 12px;
+  }
+  .ant-tabs .ant-tabs-tab {
+    min-height: 40px;
+  }
+  /* Banner alerts (update / session-expired): actions wrap to their
+     own full-width row instead of squeezing the title off-screen. */
+  .ant-alert {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+  .ant-alert-action {
+    margin-inline-start: 0;
+    width: 100%;
+  }
+  .ant-alert-action .ant-space {
+    display: flex;
+    width: 100%;
+  }
+  .ant-alert-action .ant-btn {
+    flex: 1 1 auto;
+  }
+  /* Compact input+button rows (UUID/secret) shrink the input, never
+     push the buttons out of the modal. */
+  .ant-space-compact {
+    max-width: 100%;
+  }
+  .ant-space-compact > .ant-input,
+  .ant-space-compact > .ant-input-affix-wrapper {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .ant-space-compact > .ant-btn {
+    flex: none;
+  }
+  /* Fixed 130px description labels starve the value on a 320px phone. */
+  .ant-descriptions-item-label {
+    width: 96px !important;
+  }
+  /* Select/picker text also triggers iOS focus zoom below 16px. */
+  .ant-select-selection-item,
+  .ant-picker-input > input {
+    font-size: 16px;
+  }
+}

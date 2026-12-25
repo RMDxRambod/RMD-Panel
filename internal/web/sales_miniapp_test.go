@@ -45,6 +45,27 @@ func signInitData(t *testing.T, token string, userID int64, username string, aut
 
 func (h *shopHarness) miniAPI(t *testing.T, payload map[string]any) map[string]any {
 	t.Helper()
+	// Round 4: initData is one-time; reuse the issued session
+	// token, and mutating actions carry an idempotency key.
+	if h.miniSess == nil {
+		h.miniSess = map[string]string{}
+	}
+	init, _ := payload["init_data"].(string)
+	if init != "" {
+		if sess, ok := h.miniSess[init]; ok {
+			payload = cloneMiniPayload(payload)
+			delete(payload, "init_data")
+			payload["session_token"] = sess
+		}
+	}
+	switch payload["action"] {
+	case "buy", "renew", "panel_buy", "panel_charge", "panel_trial", "topup", "gift", "ticket_create", "ticket_reply", "accept_rules":
+		if _, ok := payload["idempotency_key"]; !ok {
+			payload = cloneMiniPayload(payload)
+			h.miniIdemSeq++
+			payload["idempotency_key"] = fmt.Sprintf("test-idem-%d", h.miniIdemSeq)
+		}
+	}
 	raw, _ := json.Marshal(payload)
 	req := httptest.NewRequest(http.MethodPost, salesBotWebhookPath+"?app=api",
 		strings.NewReader(string(raw)))
@@ -57,6 +78,19 @@ func (h *shopHarness) miniAPI(t *testing.T, payload map[string]any) map[string]a
 		t.Fatalf("miniapp api response %d not JSON: %q", w.Code, w.Body.String())
 	}
 	out["_status"] = float64(w.Code)
+	if init != "" {
+		if sess, _ := out["session_token"].(string); sess != "" {
+			h.miniSess[init] = sess
+		}
+	}
+	return out
+}
+
+func cloneMiniPayload(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in)+2)
+	for k, v := range in {
+		out[k] = v
+	}
 	return out
 }
 

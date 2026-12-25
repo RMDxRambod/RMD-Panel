@@ -87,6 +87,11 @@ type WebServer struct {
 	// reseller bot pass runs under salesBotMu (sales_shop_panel.go).
 	salesScope   string
 	loginLimiter *service.LoginAttemptTracker
+	// reauthLimiter bounds password/TOTP guessing on sensitive
+	// re-auth endpoints (backup, admin management, path regen):
+	// a stolen session must not get unlimited guesses.
+	reauthLimiter     *service.LoginAttemptTracker
+	reauthLimiterOnce sync.Once
 	// portalLimiter is the failure-based rate limit on the public
 	// subscriber portal (/sub, /api/sub, /ip). Built lazily so test
 	// harnesses that construct WebServer by hand still get one.

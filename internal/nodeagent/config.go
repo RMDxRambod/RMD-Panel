@@ -29,6 +29,7 @@
 package nodeagent
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -203,6 +204,9 @@ func LoadInstanceConfig(path string) (*InstanceConfig, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse node config %s: %w", path, err)
 	}
+	if dec.More() {
+		return nil, fmt.Errorf("parse node config %s: trailing data after config object", path)
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		abs = path
@@ -338,6 +342,15 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 		}
 		c.TLS.CertFile = c.resolve(c.TLS.CertFile)
 		c.TLS.KeyFile = c.resolve(c.TLS.KeyFile)
+		// Load the pair now: a missing/mismatched/expired cert must
+		// fail config load loudly, not silently degrade DoT/DoH.
+		pair, err := tls.LoadX509KeyPair(c.TLS.CertFile, c.TLS.KeyFile)
+		if err != nil {
+			return fmt.Errorf("node config: tls cert/key invalid: %w", err)
+		}
+		if len(pair.Certificate) == 0 {
+			return fmt.Errorf("node config: tls cert_file contains no certificate")
+		}
 		if c.TLS.DoTPort == 0 {
 			c.TLS.DoTPort = StandardDoTPort
 		}

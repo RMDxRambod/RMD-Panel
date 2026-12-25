@@ -48,7 +48,8 @@ INITDATA_MAX_AGE = 3600
 IDEMPOTENT_ACTIONS = frozenset((
     "buy", "wallet/charge", "panel/charge", "panel/create",
     "panel/trial", "trial", "wallet/transfer", "gift", "ticket",
-    "orders/resend"))
+    "orders/resend", "sub/register-ip", "sub/reset-ip",
+    "sub/auto-renew"))
 # A pending claim older than this is treated as abandoned (the
 # owner crashed mid-action) and may be taken over. It must exceed
 # the slowest action (gateway link creation, ~20s HTTP timeout).
@@ -426,13 +427,52 @@ class MiniApp:
             except Exception:
                 pass
 
+    def _idem_checkpoint(self, conn, response):
+        """Record the result inside the money transaction.
+
+        Called right before the commit that moves money /
+        creates the order, so the idempotency record and the
+        money land atomically: a crash after that commit can
+        never be replayed into a second charge. The final
+        _idem_complete may still enrich the response (payment
+        URL, auto-approval); the checkpoint already carries
+        the order code. No commit here; the caller's commit
+        is the atomic point and a rollback undoes both.
+        """
+        ctx = getattr(self, "_idem_ctx", None)
+        if not ctx:
+            return
+        user_id, key, claim_token = ctx
+        conn.execute(
+            "UPDATE miniapp_idempotency SET state='done',"
+            "response_json=? WHERE scope=? AND "
+            "telegram_user_id=? AND idem_key=? AND "
+            "claim_token=?",
+            (json.dumps(response, ensure_ascii=False), self.scope,
+             str(user_id), key, claim_token))
+
+    def _idem_uncheckpoint(self, conn):
+        """Undo a checkpoint in a transaction that undoes the
+        money (dead gateway checkout rejected): back to
+        pending so the failure releases the claim."""
+        ctx = getattr(self, "_idem_ctx", None)
+        if not ctx:
+            return
+        user_id, key, claim_token = ctx
+        conn.execute(
+            "UPDATE miniapp_idempotency SET state='pending',"
+            "response_json='' WHERE scope=? AND "
+            "telegram_user_id=? AND idem_key=? AND "
+            "claim_token=?",
+            (self.scope, str(user_id), key, claim_token))
+
     def _idem_complete(self, conn, user_id, key, response,
                        claim_token=""):
         cur = conn.execute(
             "UPDATE miniapp_idempotency SET state='done',"
             "response_json=? WHERE scope=? AND "
             "telegram_user_id=? AND idem_key=? AND "
-            "state='pending' AND claim_token=?",
+            "claim_token=?",
             (json.dumps(response, ensure_ascii=False), self.scope,
              str(user_id), key, claim_token))
         conn.execute(
@@ -527,9 +567,10 @@ class MiniApp:
                         self, "settings_cache") else None,
                 prices["min_charge"]),
         }
-        if not dns_sales.kind_allowed(conn, MAIN, "reseller"):
-            return {"sellable": False, "card": card, "panel": None}
+        sellable = dns_sales.kind_allowed(conn, MAIN, "reseller")
         existing = self.bot._my_panel(conn, user_id)
+        if not sellable and existing is None:
+            return {"sellable": False, "card": card, "panel": None}
         panel = None
         if existing is not None:
             wallet, active = master.reseller_wallet_state(
@@ -544,7 +585,7 @@ class MiniApp:
                     self.app, conn),
             }
         return {
-            "sellable": True, "card": card, "panel": panel,
+            "sellable": sellable, "card": card, "panel": panel,
             "cap_reached": dns_sales.panel_sales_cap_reached(conn),
             "min_balance": dns_sales.panel_min_balance(conn),
             "trial_days": int(self.settings_cache.get(
@@ -648,6 +689,7 @@ class MiniApp:
             (self.scope, str(user["id"]))).fetchall()]
         wallet_txs = [{
             "amount": int(t["amount"] or 0), "kind": t["kind"],
+            "kind_label": dns_sales.wallet_tx_label(t["kind"]),
             "created_text": master.fmt_ts(t["created_at"]),
         } for t in conn.execute(
             "SELECT * FROM sales_wallet_tx WHERE scope=? AND "
@@ -684,9 +726,10 @@ class MiniApp:
             "SELECT 1 FROM sales_orders WHERE owner=? AND "
             "telegram_user_id=? AND status='approved' LIMIT 1",
             (self.scope, str(user["id"]))).fetchone()
+        card_blocked = dns_sales.card_after_first_blocked(
+            conn, settings, self.scope, user["id"])
         card_visible = dns_sales.payment_method_enabled(
-            settings, "card") and not (
-                cfg.get("card_show_after_first") and not prior_paid)
+            settings, "card") and not card_blocked
         profile_row = conn.execute(
             "SELECT * FROM sales_bot_users WHERE scope=? AND "
             "telegram_user_id=?", (self.scope, str(user["id"]))).fetchone()
@@ -742,6 +785,7 @@ class MiniApp:
                     settings.get("card_number")),
                 "holder": settings.get("card_holder") or "",
             } if card_visible else None,
+            "card_blocked_after_first": card_blocked,
             "trial_days": int(settings.get("trial_days") or 0)
             if dns_sales.kind_allowed(conn, self.scope, "dns")
             and dns_sales.feature_on(settings, "trial") else 0,
@@ -756,7 +800,10 @@ class MiniApp:
             },
             "tickets": tickets,
             "appearance": cfg.get("appearance") or {},
-            "section_banners": cfg.get("section_banners") or {},
+            "section_banners": {
+                key: value for key, value in
+                (cfg.get("section_banners") or {}).items()
+                if key in ("start", "buy", "wallet", "trust")},
             "start_banner": dns_sales.section_banner(
                 settings, "start"),
             "texts": {key: dns_sales.custom_text(settings, key)
@@ -860,6 +907,11 @@ class MiniApp:
             conn.execute(
                 "UPDATE sales_orders SET delivered_at=? WHERE id=?",
                 (self.app.now(), order["id"]))
+            self._idem_checkpoint(conn, {
+                "status": "approved",
+                "order_code": dns_sales.order_code(order["id"]),
+                "message": "✅ پرداخت و تحویل انجام شد.",
+                "delivery": _plain(delivery)})
             conn.commit()
             dns_sales.post_trust_purchase(self.app, conn, order)
             self.bot.notify_admin_order(
@@ -876,11 +928,27 @@ class MiniApp:
                     "telegram_user_id=? AND status='approved' "
                     "LIMIT 1", (self.scope, str(user["id"]))).fetchone()
                 if not prior:
+                    others = [m for m, _l in
+                              dns_sales.payment_methods(
+                                  settings, kind)
+                              if m != "card" and (
+                                  m != "wallet" or
+                                  dns_sales.wallet_balance(
+                                      conn, self.scope,
+                                      user["id"]) >= amount > 0)]
                     raise MiniAppError(
-                        "شماره کارت بعد از اولین پرداخت موفق "
-                        "نمایش داده می‌شود؛ از درگاه یا پشتیبانی "
-                        "استفاده کنید.")
+                        dns_sales.card_after_first_text(
+                            "fa", has_other=bool(others)))
             order = make(method, None if split else 0)
+            self._idem_checkpoint(conn, {
+                "status": "pending",
+                "order_code": dns_sales.order_code(order["id"]),
+                "message": "🧾 رسید ثبت شد و در انتظار تأیید "
+                           "مدیر است.",
+                "wallet_amount":
+                    dns_sales.order_wallet_amount(order),
+                "external_amount":
+                    dns_sales.order_external_amount(order)})
             conn.commit()
             self.bot.notify_admin_order(
                 conn, settings, settings["token"], order)
@@ -913,6 +981,15 @@ class MiniApp:
             gateway_id = base.split(":", 1)[1]
             import gateways as gw
             order = make(method, None if split else 0)
+            self._idem_checkpoint(conn, {
+                "status": "pending",
+                "order_code": dns_sales.order_code(order["id"]),
+                "message": "سفارش ساخته شد؛ وضعیت پرداخت را در "
+                           "سفارش‌ها ببینید.",
+                "wallet_amount":
+                    dns_sales.order_wallet_amount(order),
+                "external_amount":
+                    dns_sales.order_external_amount(order)})
             conn.commit()
             external = dns_sales.order_external_amount(order)
             callback = dns_sales.gateway_callback_url(
@@ -933,6 +1010,7 @@ class MiniApp:
                 dns_sales.reject_order(
                     conn, order["id"], "gateway",
                     now=self.app.now())
+                self._idem_uncheckpoint(conn)
                 conn.commit()
                 raise MiniAppError("ساخت لینک پرداخت ناموفق بود؛ "
                                    "روش دیگری را انتخاب کنید.")
@@ -970,6 +1048,9 @@ class MiniApp:
                 dns_sales.record_code_failure(
                     conn, self.scope, user["id"], "discount",
                     now=self.app.now())
+                # Persist the failed attempt: the caller's
+                # rollback must not erase the rate limit.
+                conn.commit()
                 raise MiniAppError("کد تخفیف معتبر نیست.")
             off = dns_sales.discount_amount(discount, base)
             used = discount["code"]
@@ -1019,22 +1100,43 @@ class MiniApp:
             args=(user["id"], idem, claim_token, stop),
             daemon=True)
         heartbeat.start()
+        self._idem_ctx = (user["id"], idem, claim_token)
         try:
             result = self._action(conn, settings, req, user, name,
                                   body)
         except BaseException:
             stop.set()
+            self._idem_ctx = None
             conn.rollback()
             self._idem_release(conn, user["id"], idem,
                                claim_token)
             raise
         stop.set()
+        self._idem_ctx = None
         self._idem_complete(conn, user["id"], idem, result,
                             claim_token)
         return result
 
     def _action(self, conn, settings, req, user, name, body):
         uid = user["id"]
+        if name == "buy/quote":
+            # Exact payable amount (code/campaign/first-buy)
+            # so the sheet quotes the card/split shares the
+            # server will actually charge, never the list price.
+            offer = dns_sales.get_offer(
+                conn, body.get("offer_id", ""))
+            if offer is None or offer["kind"] != "dns" or \
+                    not dns_sales.offer_sellable(
+                        conn, self.scope, offer):
+                raise MiniAppError("این پلن فعال نیست.", 404)
+            amount, off, _code = self._amount_off(
+                conn, settings, user, offer,
+                str(body.get("discount_code") or "").strip())
+            conn.commit()
+            return {"amount": amount, "off": off,
+                    "base": dns_sales.offer_price(conn, offer),
+                    "balance": dns_sales.wallet_balance(
+                        conn, self.scope, uid)}
         if name == "buy":
             self._join_gate(conn, settings, user)
             offer = dns_sales.get_offer(conn, body.get("offer_id", ""))
@@ -1115,10 +1217,12 @@ class MiniApp:
             except dns_sales.ProvisionError as exc:
                 conn.rollback()
                 raise MiniAppError(str(exc))
-            conn.commit()
-            return {"message": "🎁 کد هدیه اعمال شد؛ %s به کیف پول "
+            result = {"message": "🎁 کد هدیه اعمال شد؛ %s به کیف پول "
                                "شما اضافه شد." %
                     dns_sales.fmt_price(amount)}
+            self._idem_checkpoint(conn, result)
+            conn.commit()
+            return result
         if name == "wallet/transfer":
             if not dns_sales.feature_on(settings, "wallet"):
                 raise MiniAppError("کیف پول فعلاً غیرفعال است.")
@@ -1133,10 +1237,12 @@ class MiniApp:
             except dns_sales.ProvisionError as exc:
                 conn.rollback()
                 raise MiniAppError(str(exc))
-            conn.commit()
-            return {"message": "✅ انتقال انجام شد؛ %s از کیف پول "
+            result = {"message": "✅ انتقال انجام شد؛ %s از کیف پول "
                                "شما کم شد." %
                     dns_sales.fmt_price(amount)}
+            self._idem_checkpoint(conn, result)
+            conn.commit()
+            return result
         if name == "trial":
             self._join_gate(conn, settings, user)
             days = int(settings.get("trial_days") or 0)
@@ -1162,9 +1268,11 @@ class MiniApp:
                 (self.scope, str(uid), sub["id"], self.app.now()))
             delivery = dns_sales.dns_delivery_text(
                 self.app, conn, sub, self.scope, "fa")
+            result = {"message": "✅ تست رایگان فعال شد.",
+                      "delivery": _plain(delivery)}
+            self._idem_checkpoint(conn, result)
             conn.commit()
-            return {"message": "✅ تست رایگان فعال شد.",
-                    "delivery": _plain(delivery)}
+            return result
         if name == "ticket":
             # Idempotency is claimed centrally in action().
             if not dns_sales.feature_on(settings, "support") or \
@@ -1191,12 +1299,16 @@ class MiniApp:
                 conn.rollback()
                 raise MiniAppError(str(exc))
             if not created:
+                result = {"message": "🎫 تیکت شما قبلاً ثبت شده "
+                                     "است؛ پاسخ در ربات می‌آید."}
+                self._idem_checkpoint(conn, result)
                 conn.commit()
-                return {"message": "🎫 تیکت شما قبلاً ثبت شده "
-                                   "است؛ پاسخ در ربات می‌آید."}
-            master.kick_webhook_delivery(self.app)
+                return result
             result = {"message": "🎫 تیکت شما ثبت شد؛ پاسخ در ربات "
                                  "می‌آید."}
+            self._idem_checkpoint(conn, result)
+            conn.commit()
+            master.kick_webhook_delivery(self.app)
             head = "🎫 تیکت پشتیبانی [%s] از %s (<code>%s</code>)" % (
                 esc(department),
                 esc("@" + user["username"] if user["username"]
@@ -1245,6 +1357,10 @@ class MiniApp:
                     conn, order["id"], uid, "", "text", receipt,
                     now=self.app.now()):
                 raise MiniAppError("این سفارش قابل ارسال مجدد نیست.")
+            self._idem_checkpoint(conn, {
+                "status": "pending",
+                "order_code": dns_sales.order_code(order["id"]),
+                "message": "🧾 رسید جدید ثبت شد."})
             conn.commit()
             self.bot.notify_admin_order(
                 conn, settings, settings["token"],
@@ -1282,9 +1398,11 @@ class MiniApp:
                     "WHERE id=?",
                     (1 if body.get("enabled") else 0,
                      self.app.now(), sub["id"]))
-                conn.commit()
-                return {"message": "✅ تمدید خودکار %s شد." % (
+                result = {"message": "✅ تمدید خودکار %s شد." % (
                     "روشن" if body.get("enabled") else "خاموش")}
+                self._idem_checkpoint(conn, result)
+                conn.commit()
+                return result
             if name == "sub/reset-ip":
                 conn.execute(
                     "UPDATE node_users SET registered_ip='',"
@@ -1294,8 +1412,10 @@ class MiniApp:
                 if node is not None:
                     master.bump_gateway_config(
                         conn, node["gateway_id"], self.app.now())
+                result = {"message": "🧹 IP ثبت‌شده پاک شد."}
+                self._idem_checkpoint(conn, result)
                 conn.commit()
-                return {"message": "🧹 IP ثبت‌شده پاک شد."}
+                return result
             password = str(body.get("password") or "")
             expected = sub["reg_password_hash"] or ""
             if not expected or not hmac.compare_digest(
@@ -1320,11 +1440,13 @@ class MiniApp:
             elif current_ip in ips:
                 message = "IP شما از قبل ثبت شده است."
             elif len(ips) < cap:
+                # Replace with room to spare is a plain add:
+                # never drop an existing IP needlessly.
                 ips.append(current_ip)
                 message = "✅ IP شما ثبت شد."
             elif cap == 1 or action == "replace":
                 ips = ips[1:] + [current_ip] if ips else [current_ip]
-                message = "✅ IP شما ثبت شد."
+                message = "✅ IP شما ثبت شد؛ قدیمی‌ترین IP حذف شد."
             else:
                 raise MiniAppError(
                     "سقف IP پر است؛ یک IP را حذف کنید یا "
@@ -1337,13 +1459,18 @@ class MiniApp:
             if node is not None:
                 master.bump_gateway_config(
                     conn, node["gateway_id"], self.app.now())
+            result = {"message": message, "registered_ips": ips}
+            self._idem_checkpoint(conn, result)
             conn.commit()
-            return {"message": message, "registered_ips": ips}
+            return result
         # Panel (Pay as you go) — main bot only, server-side closed
         # for reseller scopes even if the client asks directly.
         if name.startswith("panel/"):
-            if self.scope != MAIN or not dns_sales.kind_allowed(
-                    conn, MAIN, "reseller"):
+            if self.scope != MAIN or (
+                    not dns_sales.kind_allowed(
+                        conn, MAIN, "reseller") and not (
+                        name == "panel/charge" and
+                        self.bot._my_panel(conn, uid) is not None)):
                 raise MiniAppError("خرید پنل در این ربات نیست.", 404)
             if name == "panel/create":
                 self._join_gate(conn, settings, user)
@@ -1364,12 +1491,14 @@ class MiniApp:
                     raise MiniAppError(str(exc))
                 delivery = dns_sales.reseller_delivery_text(
                     self.app, conn, reseller, username, password, "fa")
+                result = {"message": "👑 پنل شما ساخته شد؛ %s تومان "
+                                     "از کیف پول ربات به کیف پول "
+                                     "پنل منتقل شد." % format(
+                                         moved, ","),
+                          "delivery": _plain(delivery)}
+                self._idem_checkpoint(conn, result)
                 conn.commit()
-                return {"message": "👑 پنل شما ساخته شد؛ %s تومان "
-                                   "از کیف پول ربات به کیف پول "
-                                   "پنل منتقل شد." % format(
-                                       moved, ","),
-                        "delivery": _plain(delivery)}
+                return result
             if name == "panel/trial":
                 self._join_gate(conn, settings, user)
                 days = int(settings.get("panel_trial_days") or 0)
@@ -1401,9 +1530,11 @@ class MiniApp:
                      self.app.now()))
                 delivery = dns_sales.reseller_delivery_text(
                     self.app, conn, reseller, username, password, "fa")
+                result = {"message": "🎁 تست رایگان پنل فعال شد.",
+                          "delivery": _plain(delivery)}
+                self._idem_checkpoint(conn, result)
                 conn.commit()
-                return {"message": "🎁 تست رایگان پنل فعال شد.",
-                        "delivery": _plain(delivery)}
+                return result
             if name == "panel/charge":
                 reseller = self.bot._my_panel(conn, uid)
                 if reseller is None:
@@ -1518,27 +1649,27 @@ def page_html(scope):
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 @font-face{font-family:Vazirmatn;src:url(/assets/vazirmatn-var.woff2) format('woff2');font-display:swap}
-*{box-sizing:border-box}html,body{margin:0;padding:0}
+*{box-sizing:border-box}html,body{margin:0;padding:0;overflow-x:hidden;max-width:100%}
 body{font-family:Vazirmatn,system-ui,sans-serif;background:#05070a;color:#eef6f8;
 background-image:radial-gradient(600px 300px at 85% -80px,rgba(0,229,255,.16),transparent 60%),
 radial-gradient(500px 260px at 0% 110%,rgba(0,255,170,.08),transparent 60%);
 min-height:100vh;padding:14px 14px 92px}
 .wrap{max-width:560px;margin:0 auto}
-header{display:flex;align-items:center;gap:10px;padding:6px 2px 14px}
+header{display:flex;align-items:center;gap:10px;padding:6px 2px 14px;min-width:0}header>div{min-width:0}h1{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .logo{width:42px;height:42px;border-radius:13px;background:#0a1118;border:1px solid rgba(0,229,255,.45);
 display:grid;place-items:center;font-size:21px;box-shadow:0 0 18px rgba(0,229,255,.25)}
 h1{font-size:18px;margin:0}.sub{color:#8fb3bd;font-size:12px;margin-top:2px}
 .pill{margin-inline-start:auto;font-size:12px;padding:6px 10px;border-radius:999px;border:1px solid #1d2c35;background:#0a1118;white-space:nowrap}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#ff5470;margin-inline-end:6px}
 .dot.on{background:#00e5a0;box-shadow:0 0 10px #00e5a0}
-.card{background:linear-gradient(160deg,rgba(16,26,34,.92),rgba(8,13,18,.94));
+.card{overflow-wrap:anywhere;background:linear-gradient(160deg,rgba(16,26,34,.92),rgba(8,13,18,.94));
 border:1px solid #1b2b35;border-radius:18px;padding:16px;margin:0 0 12px;
 box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .card h2{font-size:15px;margin:0 0 10px}
 .muted{color:#8fb3bd;font-size:13px;line-height:1.9}
 .big{font-size:24px;font-weight:800}
 .price{color:var(--accent,#00e5ff);font-weight:800}
-.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row>*{min-width:0}img{max-width:100%}
 .spacer{flex:1}
 button{font-family:inherit;cursor:pointer;border:0;border-radius:13px;padding:12px 16px;
 font-size:14px;font-weight:700;background:linear-gradient(135deg,#00c2ff,#00e5a0);color:#02141a}
@@ -1546,11 +1677,11 @@ button.ghost{background:#0d1821;color:#cfeef5;border:1px solid #213845}
 button.danger{background:#2a1218;color:#ff8fa3;border:1px solid #4a1e2a}
 button:disabled{opacity:.45;cursor:default}
 button.block{width:100%}
-input,textarea,select{width:100%;font-family:inherit;font-size:14px;color:#eef6f8;
+input,textarea,select{width:100%;max-width:100%;font-family:inherit;font-size:16px;color:#eef6f8;
 background:#081017;border:1px solid #213845;border-radius:12px;padding:12px;margin:6px 0}
 textarea{min-height:84px;resize:vertical}
 label{font-size:12px;color:#8fb3bd}
-.mono{direction:ltr;text-align:left;font-family:ui-monospace,monospace;font-size:12px;
+.mono{direction:ltr;text-align:left;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;font-family:ui-monospace,monospace;font-size:12px;
 word-break:break-all;background:#060b10;border:1px dashed #24404e;border-radius:10px;padding:10px;margin:8px 0}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 @media(max-width:380px){.grid{grid-template-columns:1fr}}
@@ -1559,7 +1690,7 @@ word-break:break-all;background:#060b10;border:1px dashed #24404e;border-radius:
 nav{position:fixed;inset-inline:0;bottom:0;background:rgba(5,9,13,.94);backdrop-filter:blur(12px);
 border-top:1px solid #1b2b35;padding:8px 8px calc(8px + env(safe-area-inset-bottom));z-index:5}
 nav .inner{max-width:560px;margin:0 auto;display:flex;gap:4px}
-nav button{flex:1;background:transparent;color:#8fb3bd;padding:9px 2px;font-size:11px;border-radius:12px}
+nav button{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:transparent;color:#8fb3bd;padding:9px 2px;font-size:11px;border-radius:12px}
 nav button.active{background:#0d2129;color:var(--accent,#00e5ff)}
 .toast{position:fixed;inset-inline:14px;bottom:86px;max-width:532px;margin:0 auto;z-index:9;
 background:#0b1c24;border:1px solid rgba(0,229,255,.5);color:#dff8ff;border-radius:14px;
@@ -1570,12 +1701,12 @@ padding:13px 15px;font-size:13px;line-height:1.9;display:none;white-space:pre-wr
 .sheet .box{background:#0a1219;border-top:1px solid #24404e;border-radius:22px 22px 0 0;
 width:100%;max-width:560px;margin:0 auto;padding:18px 16px calc(18px + env(safe-area-inset-bottom));
 max-height:88vh;overflow:auto}
-.method{display:flex;align-items:center;gap:10px;width:100%;text-align:right;background:#0d1821;
+.method{display:flex;align-items:center;gap:10px;width:100%;text-align:right;overflow-wrap:anywhere;background:#0d1821;
 color:#eef6f8;border:1px solid #213845;margin:0 0 8px}
 .method.sel{border-color:#00e5ff;box-shadow:0 0 0 1px #00e5ff inset}
 pre{white-space:pre-wrap;font-family:inherit;font-size:13px;line-height:2;margin:0}
 .empty{text-align:center;color:#8fb3bd;padding:22px 8px;font-size:13px;line-height:2}
-a{color:var(--accent,#00e5ff)}.banner{width:100%;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:contain;border-radius:13px}
+a{color:var(--accent,#00e5ff)}.banner{width:100%;max-height:220px;object-fit:cover;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:contain;border-radius:13px}
 </style></head><body>
 <div class="wrap">
 <header><div class="logo" id="logo">__LOGO__</div><div><h1 id="brand">DNS گیمینگ</h1>
@@ -1666,13 +1797,59 @@ function nav(){
  const items=[["home","🏠 خانه"],["buy","🛒 خرید"],["subs","🎮 اشتراک من"]];
  if(!data||!data.features||data.features.wallet)items.push(["wallet","👛 کیف پول"]);
  items.push(["more","📚 آموزش"]);
- if(data&&data.panel&&data.panel.sellable)items.splice(3,0,["panel","👑 پنل"]);
+ if(data&&data.panel&&(data.panel.sellable||data.panel.panel))items.splice(3,0,["panel","👑 پنل"]);
  $("nav").innerHTML=items.map(i=>'<button class="'+(tab===i[0]?"active":"")+
   '" onclick="go(\\''+i[0]+'\\')">'+i[1]+"</button>").join("");}
-window.go=t=>{tab=t;if(t==="subs")subView="hub";render();window.scrollTo(0,0);};
-window.subGo=v=>{subView=v;render();window.scrollTo(0,0);};
-function copyText(t){if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast("کپی شد ✅"));}
+const formDraft={};
+function saveDraft(){document.querySelectorAll(
+ "#view input,#view textarea,#view select").forEach(el=>{
+  if(el.id&&el.type!=="file")formDraft[el.id]=el.value;});}
+function restoreDraft(){document.querySelectorAll(
+ "#view input,#view textarea,#view select").forEach(el=>{
+  if(el.id&&el.id in formDraft&&el.type!=="file")
+   el.value=formDraft[el.id];});}
+window.go=t=>{saveDraft();tab=t;if(t==="subs")subView="hub";
+ render();window.scrollTo(0,0);};
+window.subGo=v=>{saveDraft();subView=v;render();
+ window.scrollTo(0,0);};
+async function copyText(t){
+ t=String(t==null?"":t);
+ try{if(navigator.clipboard&&window.isSecureContext!==false){
+   await navigator.clipboard.writeText(t);
+   toast("کپی شد ✅");return;}}catch(e){}
+ // Fallback for Telegram webviews without clipboard API.
+ try{const ta=document.createElement("textarea");
+  ta.value=t;ta.setAttribute("readonly","");
+  ta.style.position="fixed";ta.style.opacity="0";
+  document.body.appendChild(ta);ta.select();
+  ta.setSelectionRange(0,t.length);
+  const ok=document.execCommand("copy");
+  document.body.removeChild(ta);
+  if(ok){toast("کپی شد ✅");return;}}catch(e){}
+ toast("کپی خودکار نشد؛ متن را نگه دارید و دستی کپی کنید.",1);}
 window.copyText=copyText;
+window.copySub=(id,field)=>{const s=(data.subs||[]).find(
+ x=>x.id===id);if(s)copyText(s[field]||"");};
+window.copyReferral=()=>copyText(
+ (data.referral&&data.referral.link)||"");
+window.copyCard=()=>copyText(
+ ((data.card&&data.card.number)||"").replace(/ /g,""));
+window.deliveryText="";
+function showDelivery(message,delivery){
+ // Credentials/delivery stay on screen with a copy button
+ // until the buyer closes them; never a vanishing toast.
+ window.deliveryText=delivery||"";
+ openSheet('<h2 style="margin:0 0 8px">'+esc(message)+'</h2>'+
+  '<div class="mono" style="white-space:pre-wrap">'+
+  esc(window.deliveryText)+'</div>'+
+  '<p class="muted">این اطلاعات را همین حالا کپی و نگه دارید؛ '+
+  'رمز پنل بعداً نشان داده نمی‌شود.</p>'+
+  '<button class="block" onclick="copyText(window.deliveryText)">'+
+  '📋 کپی اطلاعات تحویل</button><br>'+
+  '<button class="ghost block" onclick="closeSheet()">بستن</button>');}
+function showResult(r){
+ if(r&&r.delivery)showDelivery(r.message||"انجام شد.",r.delivery);
+ else toast((r&&r.message)||"انجام شد.");}
 function banner(sec){const b=(data.section_banners||{})[sec]||
  (sec==="start"?data.start_banner:"");
  return b?'<img class="banner" alt="" src="'+esc(b)+'">':"";}
@@ -1696,7 +1873,8 @@ function render(){
  if(!data.rules_accepted){$("view").innerHTML=
   '<div class="card"><h2>📜 قوانین خرید</h2><pre>'+esc(data.rules)+
   '</pre><br><button class="block" onclick="acceptRules()">قوانین را قبول دارم</button></div>';return;}
- ({home:vHome,buy:vBuy,subs:vSubs,wallet:vWallet,panel:vPanel,more:vMore}[tab]||vHome)();}
+ ({home:vHome,buy:vBuy,subs:vSubs,wallet:vWallet,panel:vPanel,more:vMore}[tab]||vHome)();
+ restoreDraft();}
 window.acceptRules=async()=>{try{await api("rules/accept?scope="+encodeURIComponent(SCOPE),{});await load();}
 catch(e){toast(e.message,1);}};
 function offerCard(o,renew){
@@ -1711,7 +1889,8 @@ function groupedOffers(renew){
  return cats.map(c=>'<h2 style="font-size:14px;margin:14px 2px 8px">— '+esc(c)+'</h2>'+
   data.offers.filter(o=>(o.category||"گیمینگ")===c).map(o=>offerCard(o,renew)).join("")).join("");}
 function vHome(){
- let h=banner('start')+'<div class="card"><div class="row"><div><div class="muted">موجودی کیف پول</div>'+
+ let h=banner('start');
+ if(data.wallet&&data.wallet.enabled)h+='<div class="card"><div class="row"><div><div class="muted">موجودی کیف پول</div>'+
  '<div class="big">'+fa(data.wallet.balance)+' تومان</div></div><span class="spacer"></span>'+
  '<button class="ghost" onclick="go(\\'wallet\\')">شارژ</button></div></div>';
  if(data.subs.length){const s=data.subs[0];
@@ -1730,10 +1909,12 @@ function vBuy(){
  (data.offers.length?groupedOffers(""):
  '<div class="card"><div class="empty">فعلاً پلنی برای فروش فعال نیست.</div></div>');}
 function vSubs(){
- if(subView==="hub"){$("view").innerHTML=
+ if(subView==="hub"){const showPanels=data.panel&&
+   (data.panel.sellable||data.panel.panel);
+  $("view").innerHTML=
   '<div class="card"><h2>🎮 اشتراک‌ها و پنل‌های من</h2>'+
   '<p class="muted">کدام را می‌خواهید ببینید؟</p>'+
-  '<button class="block" onclick="subGo(\\'panels\\')">👑 پنل‌های من</button><br>'+
+  (showPanels?'<button class="block" onclick="subGo(\\'panels\\')">👑 پنل‌های من</button><br>':"")+
   '<button class="block ghost" onclick="subGo(\\'subs\\')">🎮 اشتراک‌های من</button></div>';return;}
  if(subView==="panels"){vPanel();return;}
  if(!data.subs.length){$("view").innerHTML=
@@ -1745,17 +1926,24 @@ function vSubs(){
  (s.status==="active"?"فعال":"غیرفعال/منقضی")+'</span></div>'+
  '<p class="muted">انقضا: '+esc(s.expires_text)+(s.days_left!=null?" · "+fa(s.days_left)+" روز مانده":"")+
  '<br>مصرف: '+esc(s.usage_text)+' از '+esc(s.cap_text)+' · دستگاه: '+fa(s.max_clients)+
- '<br>IP ثبت‌شده: '+(s.registered_ips.length?esc(s.registered_ips.join("، ")):"—")+'</p>'+
+ '<br>IP ثبت‌شده ('+fa(s.registered_ips.length)+' از '+fa(s.max_clients)+'):</p>'+
+ (s.registered_ips.length?s.registered_ips.map(ip=>
+  '<div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(ip)+'</span>'+
+  '<button class="danger" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">حذف</button></div>').join("")
+  :'<p class="muted">—</p>')+
  '<label>لینک اشتراک</label><div class="mono">'+esc(s.subscription_url)+'</div>'+
- '<div class="row"><button class="ghost" onclick="copyText(\\''+esc(s.subscription_url)+'\\')">📋 کپی لینک</button>'+
+ '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">📋 کپی لینک</button>'+
  '<a href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener"><button class="ghost">بازکردن</button></a></div>'+
  '<label>رمز ثبت IP</label><div class="mono">'+esc(s.reg_password||"—")+'</div>'+
  '<div class="row"><input id="pw-'+s.id+'" placeholder="رمز ثبت IP" style="flex:1;min-width:140px">'+
- '<button onclick="registerIp(\\''+s.id+'\\')">ثبت IP من</button></div>'+
+ '<button onclick="registerIp(\\''+s.id+'\\')">ثبت IP من</button>'+
+ (s.registered_ips.length>=s.max_clients?
+  '<button class="ghost" onclick="confirmReplaceIp(\\''+s.id+'\\')">جایگزینی قدیمی‌ترین</button>':"")+
+ '</div>'+
  '<div class="row" style="margin-top:8px"><button class="ghost" onclick="renewSub(\\''+s.id+'\\')">🔁 تمدید</button>'+
  '<button class="ghost" onclick="autoRenew(\\''+s.id+"',"+(!s.auto_renew)+')">'+
  (s.auto_renew?"🔕 خاموش‌کردن تمدید خودکار":"🔔 تمدید خودکار از کیف پول")+'</button>'+
- '<button class="danger" onclick="resetIp(\\''+s.id+'\\')">🧹 بازنشانی IP</button></div></div>'
+ '<button class="danger" onclick="confirmResetIp(\\''+s.id+'\\')">🧹 بازنشانی IP</button></div></div>'
  ).join("");}
 window.renewSub=id=>{$("view").innerHTML=
  '<h2 style="font-size:15px;margin:4px 2px 10px">تمدید اشتراک</h2>'+
@@ -1797,8 +1985,7 @@ function vWallet(){
  if(f.referral!==false)h+='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
  fa(r.percent)+'٪ مبلغ خرید به کیف پول شما اضافه می‌شود.<br>دعوت‌شده‌ها: '+fa(r.invited)+
  ' · درآمد: '+fa(r.earned)+' تومان</p>'+
- (r.link?'<div class="mono">'+esc(r.link)+'</div><button class="ghost" onclick="copyText(\\''+
-  esc(r.link)+'\\')">📋 کپی لینک دعوت</button>':"")+"</div>";
+ (r.link?'<div class="mono">'+esc(r.link)+'</div><button class="ghost" onclick="copyReferral()">📋 کپی لینک دعوت</button>':"")+"</div>";
  h+='<div class="card"><h2>🧾 سفارش‌های من</h2>'+
  (data.orders.length?data.orders.map(o=>'<p class="muted"><b>'+esc(o.code)+'</b> · '+
   esc(o.title)+' · '+fa(o.price)+' تومان · '+esc(o.status_text)+
@@ -1810,10 +1997,10 @@ function vWallet(){
   '<div class="empty">سفارشی ندارید.</div>')+"</div>";
  if(w.txs.length)h+='<div class="card"><h2>آخرین تراکنش‌ها</h2>'+
   w.txs.map(t=>'<p class="muted">'+(t.amount>0?"➕ ":"➖ ")+fa(Math.abs(t.amount))+
-  ' تومان · '+esc(t.kind)+' · '+esc(t.created_text)+"</p>").join("")+"</div>";
+  ' تومان · '+esc(t.kind_label||t.kind)+' · '+esc(t.created_text)+"</p>").join("")+"</div>";
  $("view").innerHTML=h;}
 function vPanel(){
- const p=data.panel;if(!p||!p.sellable){go("home");return;}
+ const p=data.panel;if(!p||(!p.sellable&&!p.panel)){go("home");return;}
  const c=p.card;
  const details='<details><summary>جزئیات و قیمت‌ها</summary>'+
  '<p class="muted">🎮 گیمینگ · دی‌ان‌اس کاربری '+fa(c.display_dns_price)+' تومان'+
@@ -1874,57 +2061,121 @@ function openSheet(html){$("sheetBox").innerHTML=html;$("sheet").className="shee
 window.closeSheet=()=>{$("sheet").className="sheet";};
 $("sheet").addEventListener("click",e=>{if(e.target.id==="sheet")closeSheet();});
 function paySheet(title,amount,methods,extra,allowSplit){
- // Split payment (buy only, never a wallet/panel charge): a
- // partial balance covers part of the price, card/gateway the
- // rest. Full wallet shows only when the balance covers it.
- const balance=(data.wallet&&data.wallet.balance)||0;
- const splitOk=allowSplit&&methods.some(m=>m.id==="wallet")&&
-  balance>0&&balance<amount;
+ // Keep the whole context so a discount quote can re-render
+ // the sheet with the exact payable amount and split shares.
+ const prev=payCtx||{};
+ payCtx={title:title,amount:amount,methods:methods||[],
+  extra:extra||"",allowSplit:!!allowSplit,
+  balance:(data.wallet&&data.wallet.balance)||0,
+  path:prev.path||"",body:prev.body||{},
+  method:prev.method||"",receiptText:prev.receiptText||"",
+  receiptImage:prev.receiptImage||"",
+  receiptName:prev.receiptName||"",off:prev.off||0};
+ renderPaySheet();
+ if(payCtx.path==="buy")quoteDiscount(false);}
+function renderPaySheet(){
+ const amount=payCtx.amount,balance=payCtx.balance;
+ const cardBlocked=!!data.card_blocked_after_first;
+ const usable=payCtx.methods.filter(m=>
+  !(cardBlocked&&m.id==="card"));
+ const splitOk=payCtx.allowSplit&&
+  usable.some(m=>m.id==="wallet")&&balance>0&&balance<amount;
  let shown=[];
- methods.forEach(m=>{
-  if(m.id==="wallet"){if(balance>=amount)shown.push(m);return;}
+ usable.forEach(m=>{
+  if(m.id==="wallet"){if(balance>=amount&&amount>0)shown.push(m);return;}
   if(splitOk)shown.push({id:"split:"+m.id,label:
    "کیف پول + "+(m.id==="card"?"کارت":m.label)+" ("+
    fa(balance)+" تومان از کیف پول، "+fa(amount-balance)+
    " تومان "+(m.id==="card"?"کارت‌به‌کارت":"آنلاین")+")"});
   shown.push(m);});
- payCtx={method:(shown[0]||{}).id||"",extra:extra||"",
-  amount:amount,balance:balance};
- openSheet('<h2 style="margin:0 0 8px">'+esc(title)+'</h2>'+
- '<p class="muted">مبلغ قابل پرداخت: <b class="price">'+fa(amount)+' تومان</b>'+
- (allowSplit?'<br>موجودی کیف پول: '+fa(balance)+' تومان':"")+'</p>'+
- (extra||"")+
+ if(!shown.some(m=>m.id===payCtx.method))
+  payCtx.method=(shown[0]||{}).id||"";
+ const dead=!shown.length;
+ let notice="";
+ if(cardBlocked)notice='<p class="muted">شماره کارت بعد از '+
+  'اولین پرداخت موفق نمایش داده می‌شود؛ '+(dead?
+  'فعلاً روش پرداخت دیگری فعال نیست؛ با پشتیبانی در تماس '+
+  'باشید تا راه پرداخت اول را بگوید.':
+  'برای پرداخت اول از روش‌های دیگر استفاده کنید.')+'</p>';
+ else if(dead)notice='<p class="muted">'+
+  (payCtx.methods.some(m=>m.id==="wallet")?
+   'موجودی کیف پول برای این مبلغ کافی نیست و روش پرداخت '+
+   'دیگری فعال نیست؛ با پشتیبانی در تماس باشید.':
+   'هیچ روش پرداختی فعال نیست؛ خرید فعلاً ممکن نیست. با '+
+   'پشتیبانی در تماس باشید.')+'</p>';
+ const discountVal=($("discount")||{}).value||payCtx.discount||"";
+ openSheet('<h2 style="margin:0 0 8px">'+esc(payCtx.title)+'</h2>'+
+ '<p class="muted">مبلغ قابل پرداخت: <b class="price">'+
+ fa(amount)+' تومان</b>'+
+ (payCtx.off?'<br>🏷 تخفیف اعمال‌شده: '+fa(payCtx.off)+' تومان':"")+
+ (payCtx.allowSplit?'<br>موجودی کیف پول: '+fa(balance)+' تومان':"")+
+ '</p>'+notice+(payCtx.extra||"")+
  '<div id="methods">'+shown.map(m=>'<button class="method'+
-  (m.id===payCtx.method?" sel":"")+'" data-m="'+esc(m.id)+'" onclick="pickMethod(this)">'+
+  (m.id===payCtx.method?" sel":"")+'" data-m="'+esc(m.id)+
+  '" onclick="pickMethod(this)">'+
   (m.id==="card"?"💳 ":m.id==="wallet"?"👛 ":
-   m.id.indexOf("split:")===0?"👛 ":"🌐 ")+esc(m.label)+"</button>").join("")+"</div>"+
+   m.id.indexOf("split:")===0?"👛 ":"🌐 ")+esc(m.label)+
+  "</button>").join("")+"</div>"+
  '<div id="cardBox"></div>'+
- '<button class="block" id="payBtn" onclick="submitPay()">پرداخت</button>'+
- '<br><button class="ghost block" onclick="closeSheet()">انصراف</button>');
- pickMethod(document.querySelector(".method"));}
-window.pickMethod=el=>{if(!el)return;payCtx.method=el.dataset.m;
- document.querySelectorAll(".method").forEach(b=>b.classList.toggle("sel",b===el));
- const walletCharge=payCtx.path==="wallet/charge"||payCtx.path==="panel/charge";
+ '<button class="block" id="payBtn" onclick="submitPay()"'+
+ (dead?" disabled":"")+'>'+(dead?"پرداخت ممکن نیست":"پرداخت")+
+ '</button><br><button class="ghost block" '+
+ 'onclick="closeSheet()">انصراف</button>');
+ const d=$("discount");if(d)d.value=discountVal;
+ const sel=document.querySelector(".method.sel")||
+  document.querySelector(".method");
+ if(sel)pickMethod(sel);}
+async function quoteDiscount(manual){
+ if(!payCtx||payCtx.path!=="buy")return;
+ const code=(($("discount")||{}).value||"").trim();
+ payCtx.discount=code;
+ if(!manual&&code)return;
+ try{const q=await api("buy/quote?scope="+
+   encodeURIComponent(SCOPE),
+   {offer_id:payCtx.body.offer_id,discount_code:code});
+  if(!payCtx||payCtx.path!=="buy")return;
+  payCtx.amount=q.amount;payCtx.off=q.off;
+  payCtx.balance=q.balance;
+  const receipt=($("receipt")||{}).value;
+  if(receipt!=null)payCtx.receiptText=receipt;
+  renderPaySheet();
+  if(manual)toast(q.off?"🏷 تخفیف اعمال شد: "+fa(q.off)+
+   " تومان":"تخفیفی روی این مبلغ نیست.");
+ }catch(e){if(manual)toast(e.message,1);}}
+window.quoteDiscount=quoteDiscount;
+window.pickMethod=el=>{if(!el||!payCtx)return;
+ // Switching method never wipes the typed receipt/image.
+ const oldReceipt=$("receipt");
+ if(oldReceipt)payCtx.receiptText=oldReceipt.value;
+ payCtx.method=el.dataset.m;
+ document.querySelectorAll(".method").forEach(b=>
+  b.classList.toggle("sel",b===el));
+ const walletCharge=payCtx.path==="wallet/charge"||
+  payCtx.path==="panel/charge";
  const splitCard=payCtx.method==="split:card";
  $("cardBox").innerHTML=(payCtx.method==="card"||splitCard)&&data.card?
   '<p class="muted">'+(splitCard?
    fa(payCtx.balance)+' تومان از کیف پول شما کم می‌شود؛ فقط سهم کارت‌به‌کارت ('+
    fa(payCtx.amount-payCtx.balance)+' تومان) را به کارت زیر واریز کنید و ':
-   'مبلغ را کارت‌به‌کارت به کارت زیر واریز کنید و ')+
+   'مبلغ '+fa(payCtx.amount)+' تومان را کارت‌به‌کارت به کارت زیر واریز کنید و ')+
   (walletCharge?'فقط عکس رسید را انتخاب کنید؛ متن قبول نمی‌شود.':'رسید را متنی وارد کنید.')+
   ' بعد از تأیید مدیر، تحویل خودکار انجام می‌شود.</p><div class="mono">'+
-  esc(data.card.number)+'</div><p class="muted">به نام: '+esc(data.card.holder)+'</p>'+
-  '<button class="ghost" onclick="copyText(\\''+esc(data.card.number.replace(/ /g,""))+
-  '\\')">📋 کپی شماره کارت</button>'+
+  esc(data.card.number)+'</div><p class="muted">به نام: '+
+  esc(data.card.holder)+'</p>'+
+  '<button class="ghost" onclick="copyCard()">📋 کپی شماره کارت</button>'+
   (walletCharge?
    '<label>📷 عکس رسید</label><input type="file" id="receiptFile" accept="image/png,image/jpeg,image/webp">'+
-   '<p class="muted" id="receiptName">فقط عکس رسید قبول می‌شود.</p>'
+   '<p class="muted" id="receiptName">'+
+   esc(payCtx.receiptName||"فقط عکس رسید قبول می‌شود.")+'</p>'
    :'<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'):"";
+ const receipt=$("receipt");
+ if(receipt)receipt.value=payCtx.receiptText||"";
  const rf=$("receiptFile");
  if(rf)rf.addEventListener("change",()=>{const f=rf.files[0];if(!f)return;
   if(f.size>600*1024){toast("عکس رسید حداکثر ۶۰۰ کیلوبایت باشد.",1);rf.value="";return;}
   const r=new FileReader();r.onload=()=>{payCtx.receiptImage=r.result;
-   $("receiptName").textContent="عکس انتخاب شد: "+f.name;};
+   payCtx.receiptName="عکس انتخاب شد: "+f.name;
+   $("receiptName").textContent=payCtx.receiptName;};
   r.readAsDataURL(f);});};
 const digits=v=>String(v||"").replace(/[۰-۹]/g,d=>"۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g,d=>"٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[^0-9]/g,"");
 async function submitPay(){
@@ -1940,7 +2191,7 @@ async function submitPay(){
   const r=await api(payCtx.path+"?scope="+encodeURIComponent(SCOPE),body);
   store.del(st.storeKey);
   closeSheet();
-  toast((r.message||"انجام شد.")+(r.delivery?"\\n\\n"+r.delivery:""));
+  showResult(r);
   if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
    else window.open(r.payment_url,"_blank");}
   await load();
@@ -1954,9 +2205,12 @@ const idem=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,10);
 // original result instead of creating a second order/charge.
 // The key is cleared only after a successful response, so a
 // deliberate repeat purchase gets a fresh key.
-function sigHash(str){let h=0x811c9dc5;for(let i=0;i<str.length;i++){
- h^=str.charCodeAt(i);h=Math.imul(h,0x01000193);}
- return (h>>>0).toString(36)+"_"+str.length.toString(36);}
+function sigHash(str){let h1=0x811c9dc5,h2=0x01000193;
+ for(let i=0;i<str.length;i++){const c=str.charCodeAt(i);
+  h1^=c;h1=Math.imul(h1,0x01000193);
+  h2=Math.imul(h2^c,0x85ebca6b);h2^=h2>>>13;}
+ return (h1>>>0).toString(36)+"_"+(h2>>>0).toString(36)+
+  "_"+str.length.toString(36);}
 function stableIdem(path,body){
  const k="rmd_idem_"+SCOPE+"_"+sigHash(path+"|"+JSON.stringify(body));
  let v=store.get(k);if(!v){v=idem();store.set(k,v);}
@@ -1965,7 +2219,9 @@ window.checkout=(offerId,renew)=>{
  const o=data.offers.find(x=>x.id===offerId);if(!o)return;
  payCtx={path:"buy",body:{offer_id:offerId,renew_user_id:renew||""}};
  paySheet((renew?"تمدید: ":"خرید: ")+o.title,o.price,data.methods,
-  '<label>کد تخفیف (اختیاری)</label><input id="discount" placeholder="کد تخفیف">',true);
+  '<label>کد تخفیف (اختیاری)</label><div class="row">'+
+  '<input id="discount" placeholder="کد تخفیف" style="flex:1">'+
+  '<button class="ghost" onclick="quoteDiscount(true)">اعمال تخفیف</button></div>',true);
  payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};};
 window.chargeWallet=amt=>{
  const amount=amt||Number(digits(($("chargeAmt")||{}).value));
@@ -1985,7 +2241,7 @@ async function simple(path,body,after){
  try{const r=await api(path+"?scope="+encodeURIComponent(SCOPE),
   Object.assign({idempotency_key:st.key},body||{}));
   store.del(st.storeKey);
-  toast((r.message||"انجام شد.")+(r.delivery?"\\n\\n"+r.delivery:""));
+  showResult(r);
   await load();if(after)after();}
  catch(e){toast(e.message,1);}
  busy=false;}
@@ -2011,7 +2267,40 @@ window.confirmTransfer=async(target,amount)=>{closeSheet();
  await simple("wallet/transfer",{target_id:target,amount:amount,confirm:true});};
 window.registerIp=id=>simple("sub/register-ip",
  {sub_id:id,password:($("pw-"+id)||{}).value||""});
-window.resetIp=id=>simple("sub/reset-ip",{sub_id:id});
+function ipPassword(id){return ($("pw-"+id)||{}).value||"";}
+window.confirmDeleteIp=(id,ip)=>{
+ if(!ipPassword(id)){toast("اول رمز ثبت IP را وارد کنید.",1);return;}
+ openSheet('<h2 style="margin:0 0 8px">حذف IP ثبت‌شده</h2>'+
+ '<p class="muted">IP <span dir="ltr">'+esc(ip)+'</span> حذف شود؟ '+
+ 'دستگاه آن IP دیگر وصل نمی‌شود.</p>'+
+ '<button class="block" onclick="deleteIp(\\''+id+'\\',\\''+esc(ip)+'\\')">✅ بله، حذف کن</button><br>'+
+ '<button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+window.deleteIp=async(id,ip)=>{closeSheet();
+ await simple("sub/register-ip",{sub_id:id,
+  password:ipPassword(id),ip_action:"delete:"+ip});};
+window.confirmReplaceIp=id=>{
+ if(!ipPassword(id)){toast("اول رمز ثبت IP را وارد کنید.",1);return;}
+ const s=(data.subs||[]).find(x=>x.id===id);
+ const oldest=s&&s.registered_ips[0];
+ openSheet('<h2 style="margin:0 0 8px">جایگزینی IP</h2>'+
+ '<p class="muted">سقف IP پر است. قدیمی‌ترین IP'+
+ (oldest?' (<span dir="ltr">'+esc(oldest)+'</span>)':"")+
+ ' حذف و IP فعلی شما ثبت شود؟</p>'+
+ '<button class="block" onclick="replaceIp(\\''+id+'\\')">✅ بله، جایگزین کن</button><br>'+
+ '<button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+window.replaceIp=async id=>{closeSheet();
+ await simple("sub/register-ip",{sub_id:id,
+  password:ipPassword(id),ip_action:"replace"});};
+window.confirmResetIp=id=>{
+ const s=(data.subs||[]).find(x=>x.id===id);
+ openSheet('<h2 style="margin:0 0 8px">بازنشانی IP</h2>'+
+ '<p class="muted">همهٔ IPهای ثبت‌شدهٔ این اشتراک'+
+ (s&&s.registered_ips.length?' ('+esc(s.registered_ips.join("، "))+')':"")+
+ ' پاک شود؟</p>'+
+ '<button class="block" onclick="resetIp(\\''+id+'\\')">✅ بله، پاک کن</button><br>'+
+ '<button class="ghost block" onclick="closeSheet()">انصراف</button>');};
+window.resetIp=async id=>{closeSheet();
+ await simple("sub/reset-ip",{sub_id:id});};
 window.autoRenew=(id,on)=>simple("sub/auto-renew",{sub_id:id,enabled:on});
 window.resendReceipt=id=>{
  const o=(data.orders||[]).find(x=>x.id===id);

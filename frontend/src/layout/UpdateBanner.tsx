@@ -2,7 +2,7 @@ import { App, Alert, Button, Input, Modal, Space } from 'antd'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { post, request, ApiError, api, getToken } from '../api/client'
+import { post, request, ApiError, api, getToken, friendlyApiError } from '../api/client'
 import type { PanelConfig, UpdateStatus } from '../api/types'
 import { useRole } from '../lib/panel'
 
@@ -72,7 +72,7 @@ export default function UpdateBanner() {
       setBusy(true)
       waitForRestart(() => {
         setBusy(false)
-        void message.error('The update is taking longer than expected. Check: journalctl -u whiteprivatedns-update')
+        void message.error(t('settings.update.slow'))
       })
     },
     onError: (e) => void message.error(e instanceof ApiError ? e.message : t('update.failed')),
@@ -104,13 +104,13 @@ export default function UpdateBanner() {
               type="primary"
               size="small"
               disabled={busy || st.in_progress}
-              title={st.can_apply ? undefined : st.blocked_reason}
+              title={st.can_apply ? undefined : friendlyApiError(st.blocked_reason ?? '')}
               onClick={() => {
                 if (st.can_apply) {
                   setPassword('')
                   setCode('')
                   setOpen(true)
-                } else void message.error(st.blocked_reason ?? '')
+                } else void message.error(st.blocked_reason ? friendlyApiError(st.blocked_reason) : t('update.failed'))
               }}
             >
               {t('update.now')}

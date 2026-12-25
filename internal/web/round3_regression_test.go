@@ -46,7 +46,7 @@ func TestAuthMeTotpAndOperatorConfigNodes(t *testing.T) {
 		{"op3", "Zx7-quiet-lantern-op3", "operator"},
 		{"view3", "Zx7-quiet-lantern-view3", "viewer"},
 	} {
-		body := `{"username":"` + acct.user + `","password":"` + acct.pass + `","role":"` + acct.role + `"}`
+		body := `{"username":"` + acct.user + `","password":"` + acct.pass + `","role":"` + acct.role + `","current_password":"` + testAdminPassword + `"}`
 		if w := postJSON(t, h, "/api/admins", body, tok); w.Code != http.StatusCreated {
 			t.Fatalf("create %s = %d %s", acct.role, w.Code, w.Body.String())
 		}

@@ -133,11 +133,17 @@ DEFAULT_PLAN_DEFINITIONS = {
 }
 TRIAL_MAX_CLIENTS = 5
 TRIAL_DAYS = (1, 3)
-DEFAULT_SESSION_DAYS = 365
+DEFAULT_SESSION_DAYS = 30
+MAX_SESSION_DAYS = 30
+DEFAULT_SESSION_IDLE_MINUTES = 720
 MAX_WALLET_AMOUNT_TOMAN = 10 ** 12
 MAX_THEMES_PER_OWNER = 50
 MAX_THEME_CSS_TOTAL_BYTES = 512 * 1024
 MAX_RESTORE_ROWS = 100000
+# Upload/decrypt caps sized for a generated backup of a busy
+# panel (the old 15/20MB caps rejected its own backups).
+BACKUP_MAX_BYTES = 64 * 1024 * 1024
+BACKUP_MAX_UPLOAD_CHARS = 96 * 1024 * 1024
 MAX_RESTORE_VALUE_CHARS = 2 * 1024 * 1024
 DEFAULT_LOCKOUT_MAX_FAILURES = 10
 DEFAULT_LOCKOUT_WINDOW_MINUTES = 10
@@ -223,6 +229,8 @@ API_ERRORS = {
                      "Too many failed attempts; try again later."),
     "unavailable": ("در حال حاضر در دسترس نیست.",
                     "Currently unavailable."),
+    "database_busy": ("پنل شلوغ است؛ چند ثانیه دیگر دوباره تلاش کنید.",
+                      "The panel is busy; please retry shortly."),
     "server_not_configured": ("سرور هنوز پیکربندی نشده است.",
                               "The server is not configured yet."),
     "method_not_allowed": ("فقط POST.", "POST only."),
@@ -270,6 +278,14 @@ def hash_password(password, iterations=260000):
     return "pbkdf2_sha256${}${}${}".format(
         iterations, base64.b64encode(salt).decode(),
         base64.b64encode(dk).decode())
+
+
+# Fixed dummy hash: login paths with no matching account still run
+# one full PBKDF2 verification, so response timing does not reveal
+# whether a username exists.
+_DUMMY_PASSWORD_HASH = (
+    "pbkdf2_sha256$260000$AAAAAAAAAAAAAAAAAAAAAA==$"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 
 def check_password(password, stored):
@@ -1002,6 +1018,15 @@ def translate_ui(html_text, lang):
     return html_text
 
 
+def fa_digits(value, lang="fa"):
+    """Version/number text with Persian digits in the fa UI
+    (Latin digits stay in en, and in title/data attributes)."""
+    text = str(value or "")
+    if lang == "en":
+        return text
+    return text.translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
 
 
 def totp_code(secret_b32, at_time, digits=6, period=30):
@@ -1101,6 +1126,12 @@ CREATE TABLE IF NOT EXISTS panel_admins (
     -- admin | operator | viewer (primary admin is not a row here)
     role TEXT NOT NULL DEFAULT 'viewer',
     enabled INTEGER NOT NULL DEFAULT 1,
+    -- Per-admin TOTP (extra admins enrol their own; the primary
+    -- admin's secret lives in settings).
+    totp_secret_enc TEXT NOT NULL DEFAULT '',
+    totp_pending_secret_enc TEXT NOT NULL DEFAULT '',
+    totp_enabled INTEGER NOT NULL DEFAULT 0,
+    totp_last_counter INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1187,6 +1218,9 @@ CREATE TABLE IF NOT EXISTS gateways (
     update_url TEXT NOT NULL DEFAULT '',
     update_sha256 TEXT NOT NULL DEFAULT '',
     update_status TEXT NOT NULL DEFAULT '',
+    -- When the update directive was issued; a newer issued_at tells
+    -- the agent to retry a version it previously rolled back.
+    update_issued_at INTEGER NOT NULL DEFAULT 0,
     arch TEXT NOT NULL DEFAULT '',
     uptime_seconds INTEGER,
     last_applied_config_version INTEGER,
@@ -1920,21 +1954,31 @@ CURRENT_TABLES = {
     "miniapp_sessions", "miniapp_idempotency", "panel_admins",
     "api_keys", "api_rate_buckets", "api_idempotency",
     "webhooks", "webhook_deliveries",
+    # Live tables created by dns_sales.py (not in SCHEMA here).
+    "sales_code_attempts", "sales_form_tokens",
+    "sales_processed_updates",
+}
+
+# Only these explicitly retired tables are ever dropped. An
+# unknown table is preserved: it may belong to a newer panel
+# version, and rolling the code back must not delete its data.
+RETIRED_TABLES = {
+    "bulk_batches", "license_events", "licenses", "orders",
+    "reminders",
 }
 
 
 def _drop_retired_tables(conn):
-    """Drop tables from retired panel models.
+    """Drop only explicitly retired tables.
 
-    The panel database is owned by this app; anything outside the
-    current schema is leftover from a retired model and is removed
-    so an upgraded host carries no trace of it. Back up before
-    upgrading, as the release notes say.
+    Unknown tables are left untouched: live dns_sales tables were
+    being dropped on every migration, and a code rollback to an
+    older schema would delete newer tables' data.
     """
     rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     for (name,) in rows:
-        if name not in CURRENT_TABLES and name != "sqlite_sequence":
+        if name in RETIRED_TABLES and name not in CURRENT_TABLES:
             conn.execute('DROP TABLE IF EXISTS "%s"' % name.replace('"', ""))
     # Retired subject column in tables that survive: rename the one
     # unknown column to subject_id, preserving its values.
@@ -1985,6 +2029,7 @@ def migrate_db(conn):
             ("update_url", "TEXT NOT NULL DEFAULT ''"),
             ("update_sha256", "TEXT NOT NULL DEFAULT ''"),
             ("update_status", "TEXT NOT NULL DEFAULT ''"),
+            ("update_issued_at", "INTEGER NOT NULL DEFAULT 0"),
             ("arch", "TEXT NOT NULL DEFAULT ''"),
             ("stats_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("guide_primary", "TEXT NOT NULL DEFAULT ''"),
@@ -2131,7 +2176,13 @@ def migrate_db(conn):
                 ("role", "TEXT NOT NULL DEFAULT 'admin'"),
                 ("last_seen", "INTEGER"))),
             ("reseller_sessions", (
-                ("last_seen", "INTEGER"),))):
+                ("last_seen", "INTEGER"),)),
+            ("panel_admins", (
+                ("totp_secret_enc", "TEXT NOT NULL DEFAULT ''"),
+                ("totp_pending_secret_enc",
+                 "TEXT NOT NULL DEFAULT ''"),
+                ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("totp_last_counter", "INTEGER")))):
         cols = {row[1] for row in conn.execute(
             "PRAGMA table_info(%s)" % table).fetchall()}
         for name, definition in columns:
@@ -2347,11 +2398,14 @@ def admin_domains(app):
     """Hostnames that serve the admin panel: the configured central
     URL host plus the built-in default (so changing CENTRAL_URL can
     never lock the admin out of the original domain)."""
-    domains = {CENTRAL_DOMAIN}
     configured = normalize_host_domain(app.cfg.get("central_url"))
-    if configured:
-        domains.add(configured)
-    return domains
+    if configured and configured != CENTRAL_DOMAIN:
+        # Configured host plus the built-in default: a stale or
+        # mistyped CENTRAL_URL must never lock the admin out of
+        # the panel entirely (the vhost itself is bound by the
+        # host; this only decides which Host values route here).
+        return {configured, CENTRAL_DOMAIN}
+    return {CENTRAL_DOMAIN}
 
 
 def sibling_domain(app, label):
@@ -2498,8 +2552,11 @@ def master_lang(conn, cookie_lang=""):
 
 
 def session_ttl_seconds(conn):
+    # Hard cap: a stored legacy value (the old one-year default, or
+    # up to 3650 from the old form) can never mint a year-long
+    # session again.
     return get_int_setting(conn, "session_days", DEFAULT_SESSION_DAYS,
-                           1, 3650) * 86400
+                           1, MAX_SESSION_DAYS) * 86400
 
 
 def lockout_settings(conn):
@@ -3531,6 +3588,10 @@ class PanelApp:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
+        # Explicit busy timeout: concurrent Passenger workers wait
+        # for the writer instead of failing with "database is
+        # locked" on the first contention.
+        conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
     def admin_password_hash(self, conn):
@@ -3915,7 +3976,8 @@ BACKUP_TABLES = (
     "api_keys", "webhooks",
 )
 BACKUP_SECRET_COLUMNS = {
-    "panel_admins": ("password_hash",),
+    "panel_admins": ("password_hash", "totp_secret_enc",
+                     "totp_pending_secret_enc"),
     "gateways": ("credential_hash", "provisional_credential_hash",
                  "provisional_credential_enc",
                  "pending_credential_enc", "prev_credential_hash"),
@@ -3962,26 +4024,37 @@ def build_central_backup(app, conn, include_secrets=False):
     backup includes them so restore_central_backup() can bring the
     panel back with nodes still connected.
     """
-    settings = {key: get_setting(conn, key, "")
-                for key in SAFE_SETTING_KEYS}
-    if include_secrets:
-        for key in BACKUP_SECRET_SETTING_KEYS:
-            settings[key] = get_setting(conn, key, "")
-    backup = {
-        "format": "RMD-PANEL-CENTRAL-BACKUP-2",
-        "exported_at": app.now(),
-        "panel": "RMD PANEL",
-        "central_url": app.cfg.get("central_url") or CENTRAL_URL,
-        "includes_secrets": bool(include_secrets),
-        "settings": settings,
-    }
-    for table in BACKUP_TABLES:
-        backup[table] = _backup_table_rows(conn, table,
-                                           include_secrets)
-    return backup
+    # One read snapshot: every table/settings read sees the same
+    # instant, never a half-committed mix from concurrent writes.
+    own_txn = not conn.in_transaction
+    if own_txn:
+        conn.execute("BEGIN")
+    try:
+        settings = {key: get_setting(conn, key, "")
+                    for key in SAFE_SETTING_KEYS}
+        if include_secrets:
+            for key in BACKUP_SECRET_SETTING_KEYS:
+                settings[key] = get_setting(conn, key, "")
+        backup = {
+            "format": "RMD-PANEL-CENTRAL-BACKUP-2",
+            "exported_at": app.now(),
+            "panel": "RMD PANEL",
+            "panel_version": PANEL_VERSION,
+            "central_url": app.cfg.get("central_url")
+            or CENTRAL_URL,
+            "includes_secrets": bool(include_secrets),
+            "settings": settings,
+        }
+        for table in BACKUP_TABLES:
+            backup[table] = _backup_table_rows(conn, table,
+                                               include_secrets)
+        return backup
+    finally:
+        if own_txn:
+            conn.rollback()
 
 
-def restore_central_backup(app, conn, data):
+def restore_central_backup(app, conn, data, trusted_secrets=False):
     """Restore a build_central_backup() dict into conn.
 
     Upsert by primary key, in FK order, only known tables/columns.
@@ -4001,10 +4074,27 @@ def restore_central_backup(app, conn, data):
             "RMD-PANEL-CENTRAL-BACKUP-2",
             "RAMBOD-PANEL-CENTRAL-BACKUP-1"):
         raise ValueError("unknown central backup format")
-    includes_secrets = bool(data.get("includes_secrets"))
-    # Restore caps, validated before anything is written.
+    backup_version = str(data.get("panel_version") or "")
+    if backup_version and _version_tuple(backup_version) > \
+            _version_tuple(PANEL_VERSION):
+        raise ValueError(
+            "backup was made by a newer panel version (%s); "
+            "update this panel first" % backup_version)
+    # Secret authority comes from the encrypted envelope, never
+    # from a flag inside the JSON itself: a hand-edited plain
+    # backup claiming includes_secrets must not wipe credentials.
+    includes_secrets = bool(trusted_secrets
+                            and data.get("includes_secrets"))
+    # Restore caps + row shape, validated before anything is
+    # written: a corrupt row is an error, never silently skipped.
     total_rows = 0
+    table_pk = {}
     for table in BACKUP_TABLES:
+        info = conn.execute(
+            "PRAGMA table_info(%s)" % table).fetchall()
+        table_pk[table] = [row[1] for row in sorted(
+            (row for row in info if row[5]),
+            key=lambda row: row[5])]
         rows = data.get(table)
         if rows is None:
             continue
@@ -4013,22 +4103,45 @@ def restore_central_backup(app, conn, data):
         total_rows += len(rows)
         if total_rows > MAX_RESTORE_ROWS:
             raise ValueError("backup has too many rows")
+        seen_pk = set()
         for item in rows:
-            if isinstance(item, dict):
-                for value in item.values():
-                    if isinstance(value, str) and \
-                            len(value) > MAX_RESTORE_VALUE_CHARS:
-                        raise ValueError(
-                            "backup value is too large")
+            if not isinstance(item, dict):
+                raise ValueError(
+                    "backup row in %s is not an object" % table)
+            for key, value in item.items():
+                if isinstance(value, str) and \
+                        len(value) > MAX_RESTORE_VALUE_CHARS:
+                    raise ValueError("backup value is too large")
+                if isinstance(value, (dict, list)) and \
+                        key != "allowed_plans":
+                    raise ValueError(
+                        "backup value in %s.%s has a bad type"
+                        % (table, key))
+            pk_columns = table_pk[table]
+            if pk_columns:
+                pk = tuple(item.get(col) for col in pk_columns)
+                if any(v is None or v == "" for v in pk):
+                    raise ValueError(
+                        "backup row in %s is missing its key"
+                        % table)
+                if pk in seen_pk:
+                    raise ValueError(
+                        "backup has a duplicate key in %s" % table)
+                seen_pk.add(pk)
     settings_in = data.get("settings") or {}
     if not isinstance(settings_in, dict) or \
             len(settings_in) > 1000:
         raise ValueError("backup settings section is invalid")
     for value in settings_in.values():
-        if isinstance(value, str) and \
-                len(value) > MAX_RESTORE_VALUE_CHARS:
+        if not isinstance(value, str):
+            raise ValueError("backup setting value is not text")
+        if len(value) > MAX_RESTORE_VALUE_CHARS:
             raise ValueError("backup setting value is too large")
     counts = {}
+    # A backup carrying every section is a full replace: rows
+    # absent from it are deleted. A partial/legacy backup merges.
+    full_replace = all(isinstance(data.get(table), list)
+                       for table in BACKUP_TABLES)
 
     def restore_table(table, rows):
         info = conn.execute(
@@ -4041,7 +4154,8 @@ def restore_central_backup(app, conn, data):
         done = 0
         for item in rows or []:
             if not isinstance(item, dict):
-                continue
+                raise ValueError(
+                    "backup row in %s is not an object" % table)
             item = dict(item)
             item.pop("effective_status", None)
             if isinstance(item.get("allowed_plans"), list):
@@ -4129,7 +4243,8 @@ def restore_central_backup(app, conn, data):
                     item["gateway_txn"] = _candidate
             keys = [k for k in item if k in columns]
             if not keys:
-                continue
+                raise ValueError(
+                    "backup row in %s has no known columns" % table)
             if pk_columns and all(col in keys for col in pk_columns):
                 update_keys = [k for k in keys if k not in pk_columns]
                 sql = "INSERT INTO %s(%s) VALUES(%s)" % (
@@ -4153,30 +4268,67 @@ def restore_central_backup(app, conn, data):
             done += 1
         counts[table] = done
 
-    for table in BACKUP_TABLES:
-        restore_table(table, data.get(table))
-    # Restored users/nodes may differ from what nodes last applied
-    # (including download flags from an older backup): force a
-    # fresh snapshot on the next heartbeat.
-    gateway_cols = {row[1] for row in conn.execute(
-        "PRAGMA table_info(gateways)").fetchall()}
-    if "config_version" in gateway_cols:
-        conn.execute(
-            "UPDATE gateways SET config_version=config_version+1")
-    settings = data.get("settings") or {}
-    allowed = set(SAFE_SETTING_KEYS) | set(BACKUP_SECRET_SETTING_KEYS)
-    restored_settings = 0
-    for key, value in settings.items():
-        if key in allowed and isinstance(value, str):
-            if not includes_secrets and \
-                    key in BACKUP_SECRET_SETTING_KEYS and \
-                    not value and get_setting(conn, key, ""):
-                # A plain backup must not wipe an existing secret.
-                continue
-            set_setting(conn, key, value)
-            restored_settings += 1
-    counts["settings"] = restored_settings
-    _migrate_gaming_only(conn)
+    conn.execute("SAVEPOINT rmd_restore")
+    try:
+        if full_replace:
+            for table in reversed(BACKUP_TABLES):
+                pk_columns = table_pk[table]
+                if not pk_columns:
+                    conn.execute("DELETE FROM %s" % table)
+                    continue
+                keep = {tuple(item.get(col) for col in pk_columns)
+                        for item in data.get(table) or []}
+                existing = conn.execute(
+                    "SELECT %s FROM %s" % (
+                        ",".join(pk_columns), table)).fetchall()
+                for row in existing:
+                    pk = tuple(row[col] for col in pk_columns)
+                    if pk not in keep:
+                        conn.execute(
+                            "DELETE FROM %s WHERE %s" % (
+                                table, " AND ".join(
+                                    "%s=?" % col
+                                    for col in pk_columns)), pk)
+        for table in BACKUP_TABLES:
+            restore_table(table, data.get(table))
+        # Restored users/nodes may differ from what nodes last
+        # applied (including download flags from an older
+        # backup): force a fresh snapshot on the next heartbeat.
+        gateway_cols = {row[1] for row in conn.execute(
+            "PRAGMA table_info(gateways)").fetchall()}
+        if "config_version" in gateway_cols:
+            conn.execute(
+                "UPDATE gateways SET "
+                "config_version=config_version+1")
+        settings = data.get("settings") or {}
+        allowed = set(SAFE_SETTING_KEYS) | set(
+            BACKUP_SECRET_SETTING_KEYS)
+        if full_replace:
+            for key in allowed:
+                if key in settings:
+                    continue
+                if not includes_secrets and \
+                        key in BACKUP_SECRET_SETTING_KEYS:
+                    continue
+                conn.execute(
+                    "DELETE FROM settings WHERE key=?", (key,))
+        restored_settings = 0
+        for key, value in settings.items():
+            if key in allowed and isinstance(value, str):
+                if not includes_secrets and \
+                        key in BACKUP_SECRET_SETTING_KEYS and \
+                        not value and get_setting(conn, key, ""):
+                    # A plain backup must not wipe a secret.
+                    continue
+                set_setting(conn, key, value)
+                restored_settings += 1
+        counts["settings"] = restored_settings
+        _migrate_gaming_only(conn)
+    except Exception:
+        conn.execute("ROLLBACK TO rmd_restore")
+        conn.execute("RELEASE rmd_restore")
+        raise
+    conn.execute("RELEASE rmd_restore")
     return counts
 
 
@@ -4193,7 +4345,8 @@ def verify_backup_restore(app, conn):
     temp.row_factory = sqlite3.Row
     try:
         temp.executescript(SCHEMA)
-        counts = restore_central_backup(app, temp, data)
+        counts = restore_central_backup(
+            app, temp, data, trusted_secrets=True)
         integrity = temp.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":
             raise ValueError("restored database integrity check failed")
@@ -4257,7 +4410,7 @@ def decrypt_backup(app, envelope_bytes):
         tag = b64_decode_loose(envelope["tag"])
         iterations = int(envelope["iterations"])
         if not 10000 <= iterations <= 2000000 or \
-                len(ciphertext) > 20 * 1024 * 1024 or \
+                len(ciphertext) > BACKUP_MAX_BYTES or \
                 len(salt) > 64 or len(nonce) > 64:
             return None
         master = _backup_key(app, salt, iterations)
@@ -5096,8 +5249,68 @@ document.addEventListener('click',function(e){
   if(closer){var mm=closer.closest('.modal');if(mm)mm.classList.remove('open');
     pendingConfirmForm=null;}
   var copy=e.target.closest('[data-copy]');
-  if(copy&&navigator.clipboard){navigator.clipboard.writeText(
-    copy.getAttribute('data-copy'));copy.textContent=copy.getAttribute('data-copied')||'✓';}
+  if(copy&&copy.getAttribute('data-copy'))copyWithFeedback(copy);
+});
+/* Copy that also works where navigator.clipboard is missing or
+   rejects (plain http on shared hosting, denied permission):
+   fall back to a temporary textarea + execCommand, and always
+   tell the user whether it worked, restoring the label after. */
+function copyFallback(text){
+  var ta=document.createElement('textarea');
+  ta.value=text;ta.setAttribute('readonly','');
+  ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.select();
+  ta.setSelectionRange(0,text.length);
+  var ok=false;
+  try{ok=document.execCommand('copy');}catch(e){ok=false;}
+  ta.remove();return ok;
+}
+function copyWithFeedback(btn){
+  var text=btn.getAttribute('data-copy')||'';
+  if(!btn.getAttribute('data-copy-label'))
+    btn.setAttribute('data-copy-label',btn.textContent);
+  var label=btn.getAttribute('data-copy-label');
+  function done(ok){
+    btn.textContent=ok?(btn.getAttribute('data-copied')||'✓ کپی شد')
+      :(btn.getAttribute('data-copy-failed')||'✗ کپی نشد');
+    btn.setAttribute('aria-live','polite');
+    setTimeout(function(){btn.textContent=label;},1800);
+  }
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(
+      function(){done(true);},
+      function(){done(copyFallback(text));});
+  }else{done(copyFallback(text));}
+}
+/* Typing state for the smart live-refresh: never reload over a
+   half-filled form. Cleared when a form is actually submitted. */
+window.__rmdFormDirty=false;
+document.addEventListener('input',function(e){
+  if(e.target.closest&&e.target.closest('form'))
+    window.__rmdFormDirty=true;},true);
+document.addEventListener('change',function(e){
+  if(e.target.closest&&e.target.closest('form'))
+    window.__rmdFormDirty=true;},true);
+document.addEventListener('submit',function(){
+  window.__rmdFormDirty=false;},true);
+/* Mobile tables: fill any missing td data-label from the header
+   row so every cell is labelled on narrow screens, including
+   tables that forgot to emit data-label server-side. */
+document.querySelectorAll('table').forEach(function(table){
+  var heads=[].slice.call(table.querySelectorAll('thead th'))
+    .map(function(th){return th.textContent.trim();});
+  if(!heads.length)return;
+  table.querySelectorAll('tbody tr').forEach(function(row){
+    var col=0;
+    [].slice.call(row.children).forEach(function(cell){
+      var span=parseInt(cell.getAttribute('colspan')||'1',10)||1;
+      if(cell.tagName==='TD'&&span===1&&
+         !cell.hasAttribute('data-label')&&heads[col]&&
+         !cell.classList.contains('actions-cell'))
+        cell.setAttribute('data-label',heads[col]);
+      col+=span;
+    });
+  });
 });
 document.addEventListener('keydown',function(e){
   if(e.key==='Escape'){pendingConfirmForm=null;
@@ -5128,6 +5341,29 @@ if(new URLSearchParams(location.search).get('edit')==='1'){
   if(em)em.classList.add('open');}
 })();</script>
 """
+
+
+def live_refresh_html(seconds=15):
+    """Auto-refresh that never reloads over the user.
+
+    Replaces the old <meta http-equiv="refresh">, which fired
+    mid-typing and with a modal open, losing form input. This
+    defers while a modal is open, a field is focused, a form is
+    dirty, or the tab is hidden, retrying every 5 seconds."""
+    return ('<script>(function(){var delay=%d;'
+            'function busy(){'
+            'if(document.hidden)return true;'
+            'if(document.querySelector(".modal.open"))return true;'
+            'if(window.__rmdFormDirty)return true;'
+            'var a=document.activeElement;'
+            'if(a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))'
+            'return true;'
+            'if(a&&a.isContentEditable)return true;'
+            'return false;}'
+            'function tick(){if(busy()){setTimeout(tick,5000);}'
+            'else{location.reload();}}'
+            'setTimeout(tick,delay);})();</script>'
+            % (int(seconds) * 1000))
 
 
 def modal(mid, title, inner, lang="fa"):
@@ -5204,7 +5440,7 @@ def master_logo_url(req):
     return getattr(req, "master_logo", "") or DEFAULT_LOGO_URL
 
 
-def page(req, title, body, authed=False, csrf=""):
+def page(req, title, body, authed=False, csrf="", brand=None):
     neon = normalize_neon_color(getattr(req, "neon", "")) or DEFAULT_NEON
     lang = getattr(req, "lang", "en")
     if lang not in LANGS:
@@ -5216,11 +5452,14 @@ def page(req, title, body, authed=False, csrf=""):
             '<meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link rel="preload" href="/assets/vazirmatn-var.woff2" as="font" type="font/woff2" crossorigin>'
-            '<title>%s — RMD PANEL</title>'
-            '<link rel="icon" href="%s">'
+            '<title>%s</title>%s'
             '<style>:root{--neon:%s}%s</style></head>'
-            % (lang, direction, esc(title_text),
-               esc(master_logo_url(req)), neon, CSS))
+            % (lang, direction,
+               esc(title_text if brand == "" else
+                   "%s — %s" % (title_text, brand or "RMD PANEL")),
+               ('<link rel="icon" href="%s">'
+                % esc(master_logo_url(req))) if brand is None else "",
+               neon, CSS))
     lang_switch = ('<span class="lang-switch">'
                    '<a href="/lang/en"%s>EN</a> · '
                    '<a href="/lang/fa"%s>FA</a></span>'
@@ -5244,6 +5483,10 @@ def page(req, title, body, authed=False, csrf=""):
                                      "/admin/export")),
     }
     en = lang == "en"
+    # Operator sessions cannot open Settings at all (403); do
+    # not show sidebar entries that only lead to an error.
+    # (Sales/themes stay: operator may read them.)
+    operator = _is_operator(req)
     sales_item = sales_sidebar_item(
         lang, "/admin/sales", path, getattr(req, "query", {}), "main")
     tab = (getattr(req, "query", {}) or {}).get("tab", "general")
@@ -5270,9 +5513,9 @@ def page(req, title, body, authed=False, csrf=""):
         + side_link("/admin/resellers", "resellers",
                     t(lang, "resellers"), active["resellers"])
         + side_section("Configuration" if en else "پیکربندی")
-        + side_collapsible("settings", t(lang, "settings"),
-                           settings_sub, open_=active["settings"],
-                           active=active["settings"])
+        + ("" if operator else side_collapsible(
+            "settings", t(lang, "settings"), settings_sub,
+            open_=active["settings"], active=active["settings"]))
         + side_collapsible(
             "theme",
             "Subscription themes" if en else "تم‌های اشتراک",
@@ -5307,8 +5550,8 @@ def page(req, title, body, authed=False, csrf=""):
         '<div class="side-foot">'
         '<img src="%s" alt="RMD PANEL" '
         'onerror="this.style.display=\'none\'">'
-        '<span>Version</span><span class="ver">%s</span></div>'
-        '</aside>'
+        '<span>%s</span><span class="ver" title="%s">%s</span>'
+        '</div></aside>'
         '<div class="main-wrap">'
         '<div class="topbar">'
         '<label class="hamburger" for="nav-toggle" aria-label="Menu">☰</label>'
@@ -5325,17 +5568,78 @@ def page(req, title, body, authed=False, csrf=""):
         '</div></details></div></div>'
         '<main>%s</main></div></div>%s%s</body></html>'
         % (esc(master_logo_url(req)), t(lang, "master_panel"),
-           links, esc(master_logo_url(req)), PANEL_VERSION,
+           links, esc(master_logo_url(req)),
+           "Version" if en else "نسخه", esc(PANEL_VERSION),
+           esc(fa_digits(PANEL_VERSION, lang)),
            icon("search"), search_ph, search_ph, lang_switch,
            esc(username[:1].upper()), esc(username),
            t(lang, "master_panel"),
-           menu_link("/admin/settings", t(lang, "settings")),
+           "" if operator else menu_link(
+               "/admin/settings", t(lang, "settings")),
            csrf_field(csrf), t(lang, "logout"), body,
            confirm_modal_html(lang), PAGE_JS))
     return (head + shell).encode("utf-8")
 
 def alert_html(kind, text):
     return '<div class="alert %s">%s</div>' % (kind, esc(text))
+
+
+_FORM_SECRET_HINTS = ("csrf", "password", "passwd", "token", "secret",
+                      "totp", "otp", "card_number", "private")
+
+
+def form_error_html(req, message, back_href, back_label):
+    """Error body that does not throw the user's input away.
+
+    The back button uses history.back() so the browser restores
+    the form exactly as typed; the submitted non-secret values
+    are also listed (capped) so nothing is lost even when the
+    browser reloads the form instead."""
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    rows = []
+    form = getattr(req, "form", {}) or {}
+    for key in sorted(form):
+        low = key.lower()
+        if any(hint in low for hint in _FORM_SECRET_HINTS):
+            continue
+        if low.endswith("_data") or low in ("backup_restore_data",):
+            continue
+        value = str(form.get(key) or "")
+        if not value or len(value) > 500:
+            continue
+        rows.append(
+            '<tr><td data-label="%s" class="mono">%s</td>'
+            '<td data-label="%s">%s</td></tr>' % (
+                "Field" if en else "فیلد", esc(key),
+                "Your input" if en else "ورودی شما", esc(value)))
+        if len(rows) >= 30:
+            break
+    preserved = ""
+    if rows:
+        preserved = (
+            '<p class="muted small">%s</p>'
+            '<div class="table-wrap"><table class="responsive">'
+            '<tbody>%s</tbody></table></div>' % (
+                "Your input is kept below; go back to fix it "
+                "without retyping everything." if en else
+                "ورودی‌هایتان پایین نگه داشته شده؛ برگردید و بدون "
+                "تایپ دوباره اصلاحش کنید.",
+                "".join(rows)))
+    return (alert_html("err", message) + preserved
+            + '<p><button class="btn" type="button" '
+              'onclick="history.back()">%s</button> '
+              '<a class="btn ghost" href="%s">%s</a></p>' % (
+                  "Back to the form" if en else "بازگشت به فرم",
+                  esc(back_href), esc(back_label)))
+
+
+def _is_operator(req):
+    return getattr(req, "admin_role", "admin") == "operator"
+
+
+def _is_admin_role(req):
+    return getattr(req, "admin_role", "admin") == "admin"
 
 
 def csrf_field(csrf):
@@ -5423,19 +5727,26 @@ class Request:
         self.query = {k: v[0] for k, v in parse_qs(
             environ.get("QUERY_STRING", "")).items()}
         self.ip = environ.get("REMOTE_ADDR", "") or ""
-        forwarded = environ.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
-        if forwarded and valid_ip(forwarded):
-            trust = str(app.cfg.get("trust_x_forwarded_for") or "")
-            peer_private = False
-            try:
-                peer = ipaddress.ip_address(self.ip)
-                peer_private = bool(peer.is_loopback or peer.is_private
-                                    or peer.is_link_local)
-            except Exception:
-                peer_private = False
-            if trust == "1" or (trust != "0" and peer_private):
-                self.ip = normalize_ip(forwarded)
+        self.peer_ip = self.ip
+        # X-Forwarded-For is honoured ONLY when the operator
+        # explicitly declares a proxy that overwrites it
+        # (RMD_TRUST_X_FORWARDED_FOR=1). A private/loopback peer is
+        # NOT proof of a proxy: on shared hosting Passenger itself
+        # often presents a loopback peer for every visitor, which
+        # made the header attacker-controlled (lockout/IP-allowlist
+        # spoofing).
+        trust_proxy = str(
+            app.cfg.get("trust_x_forwarded_for") or "") == "1"
+        forwarded = environ.get(
+            "HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+        if trust_proxy and forwarded and valid_ip(forwarded):
+            self.ip = normalize_ip(forwarded)
         self.scheme = environ.get("wsgi.url_scheme", "http")
+        if trust_proxy:
+            proto = environ.get(
+                "HTTP_X_FORWARDED_PROTO", "").split(",")[0].strip()
+            if proto in ("http", "https"):
+                self.scheme = proto
         self.authorization = environ.get("HTTP_AUTHORIZATION", "") or ""
         self.neon = DEFAULT_NEON
         self.lang = "en"
@@ -5455,7 +5766,12 @@ class Request:
             length = int(environ.get("CONTENT_LENGTH") or 0)
         except (TypeError, ValueError):
             length = 0
-        length = max(0, min(length, 16 * 1024 * 1024))
+        # The backup-restore upload carries the whole backup in a
+        # form field; every other route keeps the tight cap.
+        body_cap = (128 * 1024 * 1024
+                    if self.path == "/admin/settings/backup"
+                    else 16 * 1024 * 1024)
+        length = max(0, min(length, body_cap))
         raw = environ["wsgi.input"].read(length) if length > 0 else b""
         self.raw_body = raw
         ctype = environ.get("CONTENT_TYPE", "")
@@ -5476,7 +5792,13 @@ class Request:
             return True
         if setting == "0":
             return False
-        return self.scheme == "https"
+        if self.scheme == "https":
+            return True
+        # Behind TLS-terminating shared hosting wsgi.url_scheme is
+        # often "http" while the browser is on https; without
+        # Secure the session cookie would also travel over plain
+        # http. Default to Secure on every non-loopback host.
+        return self.host not in ("localhost", "127.0.0.1", "::1")
 
     def set_cookie(self, name, value, max_age=None, http_only=True):
         parts = ["%s=%s" % (name, value), "Path=/", "SameSite=Lax"]
@@ -5551,7 +5873,10 @@ PANEL_ROLES = ("admin", "operator", "viewer")
 
 
 def session_idle_minutes(conn):
-    return get_int_setting(conn, "session_idle_minutes", 0, 0, 10080)
+    # Default idle timeout is on (12h); only an explicitly stored 0
+    # turns it off.
+    return get_int_setting(conn, "session_idle_minutes",
+                           DEFAULT_SESSION_IDLE_MINUTES, 0, 10080)
 
 
 def current_admin(app, req, conn):
@@ -5608,17 +5933,28 @@ def current_admin(app, req, conn):
         return None
     if not getattr(req, "_session_refreshed", False):
         ttl = session_ttl_seconds(conn)
+        # Absolute cap from creation: sliding can never extend a
+        # session past created_at + ttl, however active it is.
+        created_at = int(row["created_at"] or now)
+        absolute_end = created_at + ttl
+        if absolute_end <= now:
+            conn.execute("DELETE FROM sessions WHERE token_hash=?",
+                         (token_hash,))
+            conn.commit()
+            return None
         slide = int(row["expires_at"]) - now < ttl // 2
         touch = idle > 0 or not last_seen or now - int(last_seen) >= 60
         if slide or touch:
+            new_expiry = min(now + ttl, absolute_end) if slide \
+                else min(int(row["expires_at"]), absolute_end)
             conn.execute(
                 "UPDATE sessions SET expires_at=?,last_seen=? "
                 "WHERE token_hash=?",
-                (now + ttl if slide else int(row["expires_at"]),
-                 now, token_hash))
+                (new_expiry, now, token_hash))
             conn.commit()
             if slide:
-                req.set_cookie("wpd_session", token, max_age=ttl)
+                req.set_cookie("wpd_session", token,
+                               max_age=max(0, new_expiry - now))
         req._session_refreshed = True
     req.admin_name = identity["username"]
     req.admin_role = identity["role"]
@@ -5627,28 +5963,48 @@ def current_admin(app, req, conn):
 
 
 def admin_role_forbidden(role, path, method):
-    """Role matrix for /admin/* (primary admin passes everything).
+    """Role matrix for /admin/*, mirroring the Go panel.
 
-    viewer: read-only -- every POST is refused, and secret-bearing
-    downloads/exports/update are refused even on GET.
-    operator: day-to-day management, but no settings, backup,
-    update, API key or admin management.
+    admin: everything. viewer: read-only, and credential/money
+    downloads are refused even on GET. operator: runs subscribers
+    (node-user create/edit/enable/disable/delete/extend), plan
+    policies and cache flush only -- resellers (create/edit/delete/
+    password/wallet), sales orders/offers/discounts, gateways and
+    logical nodes (incl. join codes and credentials), themes,
+    settings, bot, backup, exports and update are admin-only, so
+    an operator session can never take over a reseller account or
+    approve its own order.
     """
     if role == "admin":
         return False
+    if role not in ("viewer", "operator"):
+        return True
+    # Secret/money-bearing reads: admin-only for both roles.
+    if path.startswith(("/admin/backup/", "/admin/export/",
+                        "/admin/update",
+                        "/admin/sales/export.csv",
+                        "/admin/sales/backup.json")) or \
+            re.match(r"^/admin/themes/[^/]+/export$", path) or \
+            re.match(r"^/admin/themes/reseller/[^/]+/preview$",
+                     path):
+        return True
+    if method in ("GET", "HEAD"):
+        if role == "operator":
+            return path.startswith((
+                "/admin/settings", "/admin/system", "/admin/bot",
+                "/admin/advanced/"))
+        return False
     if role == "viewer":
-        if method == "POST":
-            return True
-        return path.startswith(("/admin/backup/", "/admin/export/",
-                                "/admin/update"))
-    if role == "operator":
-        if re.match(r"^/admin/resellers/[A-Za-z0-9-]+/wallet-charge$",
-                    path):
-            return True
-        return path.startswith((
-            "/admin/settings", "/admin/system", "/admin/update",
-            "/admin/backup/", "/admin/export/", "/admin/advanced/",
-            "/admin/bot"))
+        return True
+    # operator writes: subscribers + policies + cache flush only.
+    if path in ("/admin/nodes/users/new",
+                "/admin/settings/plan-rules",
+                "/admin/advanced/cache-clear"):
+        return False
+    if re.match(r"^/admin/nodes/users/[A-Za-z0-9-]+/"
+                r"(edit|enable|disable|delete|extend|"
+                r"regen-reg-password|reset-usage)$", path):
+        return False
     return True
 
 
@@ -5879,10 +6235,35 @@ def normalize_webhook_events(value):
     return events, ""
 
 
-def valid_webhook_url(url):
-    """https anywhere, http only to loopback (local dev receiver).
-    Returns (ok, error). SSRF guard: no private/link-local hosts
-    except loopback over http for a receiver on the same box."""
+def _webhook_is_loopback_host(host):
+    host = (host or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _webhook_resolve(host, port):
+    """All IPs a webhook host resolves to (tests monkeypatch)."""
+    import socket
+    infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    ips = []
+    for info in infos:
+        ip = info[4][0]
+        if ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def valid_webhook_url(url, allow_loopback=False):
+    """Public https only; http/loopback only for an admin identity
+    (local dev receiver). Returns (ok, error).
+
+    Delivery resolves and pins the validated IP, so DNS
+    rebinding between create and send cannot reach a private
+    address either."""
     try:
         parsed = urllib.parse.urlparse(str(url or "").strip())
     except Exception:
@@ -5892,21 +6273,26 @@ def valid_webhook_url(url):
     if parsed.username or parsed.password:
         return False, "url must not contain credentials"
     host = parsed.hostname.lower()
-    if host in ("localhost",):
+    if _webhook_is_loopback_host(host):
+        if not allow_loopback:
+            return False, ("loopback webhook urls are admin-only")
         return True, ""
+    if parsed.scheme != "https":
+        return False, "http is only allowed to loopback; use https"
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return (parsed.scheme == "https"), \
-            "" if parsed.scheme == "https" else \
-            "http is only allowed to loopback; use https"
-    if ip.is_loopback:
+        ip = None
+    if ip is not None:
+        if not ip.is_global:
+            return False, "url host must be a public address"
         return True, ""
-    if not ip.is_global:
-        return False, "url host must be a public address"
-    return (parsed.scheme == "https"), \
-        "" if parsed.scheme == "https" else \
-        "http is only allowed to loopback; use https"
+    # Hostnames are not resolved here: DNS answers differ per
+    # network and change over time. The pinned delivery transport
+    # resolves once, requires every answer to be public, and
+    # connects to the validated IP — that is the enforcement
+    # point, including against rebinding after creation.
+    return True, ""
 
 
 def webhook_events_of(row):
@@ -5999,17 +6385,80 @@ def webhook_signature(secret, timestamp, body_bytes):
 
 def _webhook_http_post(app, url, body_bytes, headers, timeout=10):
     """POST one delivery; returns HTTP status code. Tests inject
-    cfg['webhook_transport'](url, body, headers) -> status."""
+    cfg['webhook_transport'](url, body, headers) -> status.
+
+    SSRF-safe transport (same model as the Go panel): the host is
+    resolved once, every answer must be public (or loopback for a
+    loopback url an admin created), the TCP connection is pinned
+    to a validated IP while TLS SNI/Host keep the hostname, and
+    redirects are never followed (a 3xx is returned as-is and the
+    caller records it as a failed delivery)."""
     transport = app.cfg.get("webhook_transport")
     if transport is not None:
         return int(transport(url, body_bytes, headers))
-    request = urllib.request.Request(
-        url, data=body_bytes, method="POST", headers=headers)
+    import http.client
+    import socket
+    import ssl
+    parsed = urllib.parse.urlparse(str(url or ""))
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError("webhook url is not valid")
+    loopback = _webhook_is_loopback_host(host)
+    if parsed.scheme == "http" and not loopback:
+        raise ValueError("webhook url must be https")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
-            return int(resp.status)
-    except urllib.error.HTTPError as exc:
-        return int(exc.code)
+        literal = ipaddress.ip_address(host)
+        ips = [host]
+    except ValueError:
+        literal = None
+        ips = _webhook_resolve(host, port)
+    if not ips:
+        raise ValueError("webhook host does not resolve")
+    for value in ips:
+        addr = ipaddress.ip_address(value)
+        if loopback:
+            if not addr.is_loopback:
+                raise ValueError(
+                    "webhook host resolves outside loopback")
+        elif not addr.is_global:
+            raise ValueError(
+                "webhook host resolves to a non-public address")
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    last_exc = None
+    for value in ips:
+        sock = None
+        try:
+            sock = socket.create_connection((value, port),
+                                            timeout=timeout)
+            sock.settimeout(timeout)
+            if parsed.scheme == "https":
+                context = ssl.create_default_context()
+                sock = context.wrap_socket(
+                    sock, server_hostname=host)
+            conn = http.client.HTTPConnection(
+                host, port, timeout=timeout)
+            conn.sock = sock
+            conn.request("POST", path, body=body_bytes,
+                         headers=dict(headers))
+            resp = conn.getresponse()
+            status = int(resp.status)
+            try:
+                resp.read(65536)
+            except Exception:
+                pass
+            conn.close()
+            return status
+        except Exception as exc:
+            last_exc = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    raise last_exc or ValueError("webhook delivery failed")
 
 
 def process_webhook_deliveries(app, conn, now=None, limit=20):
@@ -6024,12 +6473,35 @@ def process_webhook_deliveries(app, conn, now=None, limit=20):
             "SELECT d.*,w.url AS hook_url,w.secret_enc AS hook_secret,"
             "w.enabled AS hook_enabled FROM webhook_deliveries d "
             "JOIN webhooks w ON w.id=d.webhook_id "
-            "WHERE d.status='pending' AND d.next_attempt_at<=? "
+            "WHERE d.status IN ('pending','sending') "
+            "AND d.next_attempt_at<=? "
             "ORDER BY d.created_at LIMIT ?",
             (now, int(limit))).fetchall()
     except sqlite3.Error:
         return result
     for row in rows:
+        # Atomic claim: exactly one worker moves the delivery to
+        # 'sending' with a lease in next_attempt_at; a crash mid-
+        # send is recovered when the lease expires. Money events
+        # (order.paid / wallet.charged) can no longer be sent
+        # twice by concurrent workers.
+        lease_until = now + 120
+        try:
+            claimed = conn.execute(
+                "UPDATE webhook_deliveries SET status='sending',"
+                "attempts=attempts+1,next_attempt_at=?,updated_at=? "
+                "WHERE id=? AND status IN ('pending','sending') "
+                "AND next_attempt_at<=?",
+                (lease_until, now, row["id"], now))
+            conn.commit()
+        except sqlite3.Error:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            continue
+        if claimed.rowcount != 1:
+            continue
         body = row["payload_json"].encode("utf-8")
         attempts = int(row["attempts"] or 0) + 1
         status_code = None
@@ -6056,30 +6528,36 @@ def process_webhook_deliveries(app, conn, now=None, limit=20):
                     error = "HTTP %d" % status_code
             except Exception as exc:
                 error = str(exc)[:300] or exc.__class__.__name__
+        # Only the lease holder finalizes; if the lease expired
+        # and another worker re-claimed, this update is a no-op.
+        guard = " WHERE id=? AND status='sending' " \
+            "AND next_attempt_at=?"
         if not error:
             conn.execute(
                 "UPDATE webhook_deliveries SET status='success',"
                 "attempts=?,last_status_code=?,last_error='',"
-                "delivered_at=?,updated_at=? WHERE id=?",
-                (attempts, status_code, now, now, row["id"]))
+                "delivered_at=?,updated_at=?" + guard,
+                (attempts, status_code, now, now, row["id"],
+                 lease_until))
             result["sent"] += 1
         elif attempts >= WEBHOOK_MAX_ATTEMPTS or \
                 not row["hook_enabled"]:
             conn.execute(
                 "UPDATE webhook_deliveries SET status='failed',"
                 "attempts=?,last_status_code=?,last_error=?,"
-                "updated_at=? WHERE id=?",
-                (attempts, status_code, error, now, row["id"]))
+                "updated_at=?" + guard,
+                (attempts, status_code, error, now, row["id"],
+                 lease_until))
             result["failed"] += 1
         else:
             backoff = WEBHOOK_BACKOFF[
                 min(attempts - 1, len(WEBHOOK_BACKOFF) - 1)]
             conn.execute(
-                "UPDATE webhook_deliveries SET attempts=?,"
-                "last_status_code=?,last_error=?,next_attempt_at=?,"
-                "updated_at=? WHERE id=?",
+                "UPDATE webhook_deliveries SET status='pending',"
+                "attempts=?,last_status_code=?,last_error=?,"
+                "next_attempt_at=?,updated_at=?" + guard,
                 (attempts, status_code, error, now + backoff,
-                 now, row["id"]))
+                 now, row["id"], lease_until))
             result["retried"] += 1
         conn.commit()
     return result
@@ -6228,7 +6706,7 @@ def login_page(req, error="", status=200, totp_required=False, conn=None):
             '<form method="post" action="/login">%s'
             '<label>%s</label>'
             '<input type="text" name="username" dir="ltr" required '
-            'autofocus autocomplete="username">'
+            'value="%s" autofocus autocomplete="username">'
             '<label>%s</label>'
             '<input type="password" name="password" required '
             'autocomplete="current-password">%s'
@@ -6241,7 +6719,10 @@ def login_page(req, error="", status=200, totp_required=False, conn=None):
                if slogan else "",
                alert_html("err", error) if error else "",
                csrf_field(req.csrf_token()),
-               t(lang, "username"), t(lang, "password"),
+               t(lang, "username"),
+               esc((getattr(req, "form", {}) or {}).get(
+                   "username", "")),
+               t(lang, "password"),
                ('<label>%s</label><input type="text" name="totp_code" '
                 'dir="ltr" inputmode="numeric" autocomplete="one-time-code">'
                 % t(lang, "totp_code")) if totp_required else "",
@@ -6263,7 +6744,7 @@ def setup_page(req, error="", status=200):
             '<label>%s</label>'
             '<input type="password" name="setup_token" required>'
             '<label>%s</label>'
-            '<input type="text" name="username" dir="ltr" value="admin" '
+            '<input type="text" name="username" dir="ltr" value="%s" '
             'required autocomplete="username">'
             '<label>%s</label>'
             '<input type="password" name="password" required>'
@@ -6283,6 +6764,8 @@ def setup_page(req, error="", status=200):
                csrf_field(req.csrf_token()),
                "Setup token" if lang == "en" else "توکن راه‌اندازی",
                t(lang, "username"),
+               esc((getattr(req, "form", {}) or {}).get(
+                   "username", "") or "admin"),
                "Master password (at least 10 characters)"
                if lang == "en" else "رمز پنل مستر (حداقل ۱۰ نویسه)",
                "Repeat password" if lang == "en" else "تکرار رمز",
@@ -6296,6 +6779,25 @@ def totp_enabled(conn):
     and confirmed it (setup -> enable with a valid code)."""
     return get_setting(conn, "totp_enabled", "") == "1" and bool(
         get_setting(conn, "totp_secret_enc", ""))
+
+
+def sub_admin_totp_enabled(sub):
+    try:
+        return bool(sub["totp_enabled"]) and bool(
+            sub["totp_secret_enc"])
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+def totp_any_enabled(conn):
+    if totp_enabled(conn):
+        return True
+    try:
+        return conn.execute(
+            "SELECT 1 FROM panel_admins WHERE totp_enabled=1 "
+            "AND totp_secret_enc<>'' LIMIT 1").fetchone() is not None
+    except Exception:
+        return False
 
 
 # --- LDAP sign-in (1.0.38, mirrors the server panel) ---------------------
@@ -6414,6 +6916,18 @@ def ldap_settings(conn):
     }
 
 
+def ldap_plain_allowed(hostname):
+    """Plain ldap:// sends the admin password in cleartext; only a
+    loopback directory (same machine) may use it."""
+    host = (hostname or "").strip().lower()
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def ldap_authenticate(app, conn, username, password):
     """True only when the directory binds the admin's entry."""
     cfg = ldap_settings(conn)
@@ -6421,6 +6935,9 @@ def ldap_authenticate(app, conn, username, password):
         return False
     parsed = urllib.parse.urlparse(cfg["url"])
     if parsed.scheme not in ("ldap", "ldaps") or not parsed.hostname:
+        return False
+    if parsed.scheme == "ldap" and not ldap_plain_allowed(
+            parsed.hostname):
         return False
     import socket
     import ssl
@@ -6457,9 +6974,11 @@ def ldap_authenticate(app, conn, username, password):
                           + _ber(0x30, _ber_str("dn")))
             sock.sendall(_ber(0x30, _ber_int(msg_id) + search))
             user_dn = ""
+            entries = 0
             while True:
                 _id, op_tag, content = _ldap_recv(sock)
                 if op_tag == 0x64:  # search result entry
+                    entries += 1
                     _t, s, e, _n = _ber_read(content, 0)
                     user_dn = content[s:e].decode("utf-8", "replace")
                 elif op_tag == 0x65:  # search done
@@ -6468,7 +6987,10 @@ def ldap_authenticate(app, conn, username, password):
                     break
                 else:
                     return False
-            if not user_dn:
+            # Exactly one entry: several entries mean the filter
+            # is ambiguous and binding the last one could sign in
+            # as a different directory account.
+            if entries != 1 or not user_dn:
                 return False
             return _ldap_bind(sock, msg_id + 1, user_dn, password)
         finally:
@@ -6504,6 +7026,15 @@ def handle_ldap_save(app, req, conn):
                 req, "LDAP URL must be ldap:// or ldaps:// with a "
                 "host." if en else
                 "آدرس LDAP باید ldap:// یا ldaps:// با هاست باشد.")
+        if parsed.scheme == "ldap" and not ldap_plain_allowed(
+                parsed.hostname):
+            return _settings_error(
+                req, "Plain ldap:// sends the password in "
+                "cleartext and is only allowed for a loopback "
+                "directory; use ldaps://." if en else
+                "ldap:// ساده رمز را بدون رمزنگاری می‌فرستد و "
+                "فقط برای دایرکتوری روی همین دستگاه مجاز است؛ "
+                "از ldaps:// استفاده کنید.")
         if not (req.form.get("ldap_base_dn") or "").strip():
             return _settings_error(
                 req, "Base DN is required." if en else
@@ -6547,17 +7078,18 @@ def handle_login(app, req, conn):
     if req.method == "GET":
         if is_authed(app, req, conn):
             return redirect(req, "/admin/dashboard")
-        return login_page(req, totp_required=totp_enabled(conn), conn=conn)
+        return login_page(req, totp_required=totp_any_enabled(conn), conn=conn)
     if not req.csrf_ok():
         return login_page(req, "Invalid request (CSRF)." if lang == "en"
                           else "درخواست نامعتبر است (CSRF).", 403,
-                          totp_required=totp_enabled(conn), conn=conn)
+                          totp_required=totp_any_enabled(conn), conn=conn)
+    # Lockout scopes: per IP, and per (IP, username). A global
+    # per-username lock would let anyone lock the real admin out
+    # from anywhere by failing logins under their name.
     login_subject = hashlib.sha256(
-        ("login:" + (req.form.get("username", "") or "").strip().lower())
+        ("login:" + req.ip + "\0"
+         + (req.form.get("username", "") or "").strip().lower())
         .encode()).hexdigest()
-    # The lockout limits the admin configured in Settings govern
-    # sign-in (max failures / counting window / lock duration),
-    # per IP and per username alike.
     if app.lockout_retry_after(conn, [("login", req.ip, ""),
                                       ("login", req.ip,
                                        login_subject)]):
@@ -6565,7 +7097,7 @@ def handle_login(app, req, conn):
                           if lang == "en" else
                           "تلاش‌های ناموفق زیاد است؛ کمی بعد دوباره "
                           "تلاش کنید.", 429,
-                          totp_required=totp_enabled(conn), conn=conn)
+                          totp_required=totp_any_enabled(conn), conn=conn)
     username = (req.form.get("username", "") or "").strip()
     password = req.form.get("password", "")
     # Primary admin first (always role admin), then an enabled
@@ -6582,21 +7114,26 @@ def handle_login(app, req, conn):
     if sub is not None:
         # A colliding sub-admin record owns this username; the
         # primary password/LDAP path must not mint a primary
-        # session (or skip TOTP) under a sub-admin's name.
-        if login_mode != "ldap" and sub["enabled"] and \
-                check_password(password, sub["password_hash"]):
+        # session (or skip TOTP) under a sub-admin's name. The
+        # password is verified even for a disabled record so timing
+        # does not reveal the account state.
+        password_ok = check_password(password, sub["password_hash"])
+        if login_mode != "ldap" and sub["enabled"] and password_ok:
             role = sub["role"] if sub["role"] in PANEL_ROLES \
                 else "viewer"
             identity = (sub["username"], role)
-    elif is_primary_name and login_mode in ("local", "both") \
-            and check_password(password, stored):
-        identity = (app.admin_username(conn), "admin")
-        primary_auth = True
-    elif is_primary_name and login_mode in ("ldap", "both") \
-            and ldap_authenticate(app, conn, username, password):
-        # Only the primary admin username may come through LDAP.
-        identity = (app.admin_username(conn), "admin")
-        primary_auth = True
+    elif is_primary_name:
+        password_ok = check_password(password, stored)
+        if login_mode in ("local", "both") and password_ok:
+            identity = (app.admin_username(conn), "admin")
+            primary_auth = True
+        elif login_mode in ("ldap", "both") and \
+                ldap_authenticate(app, conn, username, password):
+            # Only the primary admin username may come through LDAP.
+            identity = (app.admin_username(conn), "admin")
+            primary_auth = True
+    else:
+        check_password(password, _DUMMY_PASSWORD_HASH)
     if identity is None:
         app.record_attempt(conn, "login", req.ip, False,
                            subject=login_subject)
@@ -6604,7 +7141,25 @@ def handle_login(app, req, conn):
         return login_page(req, "Wrong username or password."
                           if lang == "en" else
                           "نام کاربری یا رمز عبور اشتباه است.", 401,
-                          totp_required=totp_enabled(conn), conn=conn)
+                          totp_required=totp_any_enabled(conn), conn=conn)
+    if identity is not None and not primary_auth and sub is not None \
+            and sub_admin_totp_enabled(sub):
+        secret = decrypt_secret(app, sub["totp_secret_enc"]) or ""
+        counter = verify_totp(secret, req.form.get("totp_code", ""),
+                              app.now())
+        last_used = sub["totp_last_counter"]
+        if counter is None or (last_used is not None
+                               and counter <= int(last_used)):
+            app.record_attempt(conn, "login", req.ip, False,
+                               subject=login_subject)
+            conn.commit()
+            return login_page(req, "Wrong two-factor code."
+                              if lang == "en" else
+                              "کد ورود دومرحله‌ای اشتباه است.", 401,
+                              totp_required=True, conn=conn)
+        conn.execute(
+            "UPDATE panel_admins SET totp_last_counter=? WHERE id=?",
+            (counter, sub["id"]))
     if totp_enabled(conn) and primary_auth:
         secret = decrypt_secret(
             app, get_setting(conn, "totp_secret_enc", "")) or ""
@@ -6613,7 +7168,8 @@ def handle_login(app, req, conn):
         last_used = get_setting(conn, "totp_last_counter", "")
         if counter is None or (last_used.isdigit()
                                and counter <= int(last_used)):
-            app.record_attempt(conn, "login", req.ip, False)
+            app.record_attempt(conn, "login", req.ip, False,
+                               subject=login_subject)
             conn.commit()
             return login_page(req, "Wrong two-factor code."
                               if lang == "en" else
@@ -6844,10 +7400,10 @@ def offer_card_html(index, offer, lang="fa"):
         '<div class="offer-preview-off"%s>%s</div></div>'
         '<div class="offer-errors" role="alert" hidden></div>'
         '<div class="offer-actions">'
-        '<button class="btn ghost small" type="button" data-copy>%s'
-        '</button>'
-        '<button class="btn danger small" type="button" data-delete>%s'
-        '</button></div>'
+        '<button class="btn ghost small" type="button" '
+        'data-copy-offer>%s</button>'
+        '<button class="btn danger small" type="button" '
+        'data-delete-offer>%s</button></div>'
         '</section>'
         % (esc(offer_card_title(offer, lang)),
            index, " checked" if offer["enabled"] else "",
@@ -6950,9 +7506,20 @@ function bind(card){
     b.addEventListener("click",function(){
       f(card,"months").value=b.getAttribute("data-months");
       f(card,"days").value=0;refresh();});});
-  card.querySelector("[data-delete]").addEventListener("click",function(){
+  card.querySelector("[data-delete-offer]").addEventListener("click",function(){
+    var btn=card.querySelector("[data-delete-offer]");
+    if(!btn.getAttribute("data-armed")){
+      btn.setAttribute("data-armed","1");
+      btn.setAttribute("data-label",btn.textContent);
+      btn.textContent=L.confirmDelete;
+      btn.classList.add("danger-solid");
+      setTimeout(function(){
+        btn.removeAttribute("data-armed");
+        btn.textContent=btn.getAttribute("data-label");
+        btn.classList.remove("danger-solid");},4000);
+      return;}
     card.remove();refresh();});
-  card.querySelector("[data-copy]").addEventListener("click",function(){
+  card.querySelector("[data-copy-offer]").addEventListener("click",function(){
     var clone=card.cloneNode(true);
     clone.querySelectorAll("input").forEach(function(el,i){
       var src=card.querySelectorAll("input")[i];
@@ -7003,6 +7570,9 @@ def offers_editor_html(offers, lang="fa"):
             "بستهٔ فعال باید قیمت داشته باشد.",
         "errDuplicate": "Duplicate package — change or delete one."
             if en else "این بسته تکراری است؛ یکی را تغییر دهید یا حذف کنید.",
+        "confirmDelete": "Delete this package? Click again to "
+            "confirm." if en else
+            "این بسته حذف شود؟ برای تأیید دوباره بزنید.",
     }
     blank = {"id": "", "plans": ["gaming"], "price": 0,
              "duration_months": 1, "duration_days": 0,
@@ -7306,6 +7876,44 @@ def bot_settings_form(req, settings, error=""):
     return body
 
 
+
+def _bot_settings_with_form(settings, form):
+    """Overlay submitted bot-settings values for an error re-render,
+    so a validation error never throws away what was typed.
+    The bot token is never echoed back."""
+    settings = dict(settings)
+    if "bot_enabled" in form or "bot_enabled_present" in form:
+        settings["enabled"] = bool(form.get("bot_enabled"))
+    for form_key, key in (
+            ("bot_admin_telegram_id", "admin_telegram_id"),
+            ("bot_alert_telegram_id", "alert_telegram_id"),
+            ("bot_renewal_telegram_id", "renewal_telegram_id"),
+            ("bot_backup_chat_id", "backup_chat_id"),
+            ("bot_contact_username", "contact_username")):
+        if form_key in form:
+            settings[key] = (form.get(form_key) or "").strip()
+    payment = dict(settings.get("payment") or {})
+    if "payment_card_number" in form:
+        payment["card_number"] = (
+            form.get("payment_card_number") or "").strip()
+    if "payment_card_holder" in form:
+        payment["card_holder"] = (
+            form.get("payment_card_holder") or "").strip()
+    settings["payment"] = payment
+    texts = dict(settings.get("texts") or {})
+    effective = dict(settings.get("effective_texts") or {})
+    for key in BOT_TEXT_KEYS:
+        form_key = "bot_" + key
+        if form_key in form:
+            texts[key] = form.get(form_key) or ""
+            effective[key] = texts[key]
+    settings["texts"] = texts
+    settings["effective_texts"] = effective
+    if form.get("bot_welcome_fa") is not None:
+        settings["welcome_text"] = form.get("bot_welcome_fa") or ""
+    return settings
+
+
 def handle_bot_settings(app, req, conn):
     lang = getattr(req, "lang", "en")
     if req.method == "GET":
@@ -7322,7 +7930,8 @@ def handle_bot_settings(app, req, conn):
     form = req.form
     admin_id = (form.get("bot_admin_telegram_id") or "").strip()
     if admin_id and not re.match(r"^\d{3,20}$", admin_id):
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         return respond(req, 400, page(
             req, "ربات فروش",
             settings_tabs(lang, "bot") + bot_settings_form(req, settings,
@@ -7331,7 +7940,8 @@ def handle_bot_settings(app, req, conn):
     for field in ("bot_alert_telegram_id", "bot_renewal_telegram_id"):
         value = (form.get(field) or "").strip()
         if value and not re.match(r"^\d{3,20}$", value):
-            settings = load_bot_settings(app, conn)
+            settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
             return respond(req, 400, page(
                 req, "ربات فروش",
                 bot_settings_form(
@@ -7343,7 +7953,8 @@ def handle_bot_settings(app, req, conn):
     welcome = (form.get("bot_welcome_fa")
                or form.get("bot_welcome_text") or "").strip()
     if len(welcome) > 2000:
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         return respond(req, 400, page(
             req, "ربات فروش",
             settings_tabs(lang, "bot") + bot_settings_form(req, settings,
@@ -7456,7 +8067,8 @@ def handle_bot_settings(app, req, conn):
             o["enabled"] and o["price"] <= 0 for o in (offers or [])):
         offer_error = "zero_price"
     if offer_error:
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         settings["offers"] = offers
         messages = {
             "invalid": (
@@ -7484,7 +8096,8 @@ def handle_bot_settings(app, req, conn):
             authed=True, csrf=req.csrf_token()))
     backup_chat_id = (form.get("bot_backup_chat_id") or "").strip()
     if backup_chat_id and not re.match(r"^-?\d{3,20}$", backup_chat_id):
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         return respond(req, 400, page(
             req, "ربات فروش",
             bot_settings_form(
@@ -7495,7 +8108,8 @@ def handle_bot_settings(app, req, conn):
             authed=True, csrf=req.csrf_token()))
     token = (form.get("bot_token") or "").strip()
     if token and not re.match(r"^\d{5,}:[A-Za-z0-9_\-]{20,}$", token):
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         return respond(req, 400, page(
             req, "ربات فروش",
             settings_tabs(lang, "bot") + bot_settings_form(req, settings,
@@ -7505,7 +8119,8 @@ def handle_bot_settings(app, req, conn):
                          form.get("payment_card_number") or "")
     card_holder_value = (form.get("payment_card_holder") or "").strip()
     if card_digits and not (16 <= len(card_digits) <= 19):
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         return respond(req, 400, page(
             req, "ربات فروش",
             bot_settings_form(
@@ -7513,7 +8128,8 @@ def handle_bot_settings(app, req, conn):
                 "شماره کارت باید ۱۶ تا ۱۹ رقم باشد."),
             authed=True, csrf=req.csrf_token()))
     if card_digits and not card_holder_value:
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         return respond(req, 400, page(
             req, "ربات فروش",
             bot_settings_form(
@@ -7524,7 +8140,8 @@ def handle_bot_settings(app, req, conn):
     contact_raw = (form.get("bot_contact_username") or "").strip()
     if contact_raw and not re.match(
             r"^@?[A-Za-z0-9_]{5,32}$", contact_raw):
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         return respond(req, 400, page(
             req, "ربات فروش",
             bot_settings_form(
@@ -7533,7 +8150,8 @@ def handle_bot_settings(app, req, conn):
             authed=True, csrf=req.csrf_token()))
     for key in ("rules_fa", "rules_en"):
         if len((form.get("bot_" + key) or "").strip()) > 7000:
-            settings = load_bot_settings(app, conn)
+            settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
             return respond(req, 400, page(
                 req, "ربات فروش",
                 bot_settings_form(
@@ -7547,7 +8165,8 @@ def handle_bot_settings(app, req, conn):
                 and 0 <= trial_price_3 <= 10 ** 12):
             raise ValueError("trial price out of range")
     except ValueError:
-        settings = load_bot_settings(app, conn)
+        settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
         return respond(req, 400, page(
             req, "ربات فروش",
             bot_settings_form(
@@ -7624,7 +8243,8 @@ def handle_bot_settings(app, req, conn):
             set_setting(conn, "bot_token_enc", encrypt_secret(app, token))
         except Exception:
             conn.rollback()
-            settings = load_bot_settings(app, conn)
+            settings = _bot_settings_with_form(
+            load_bot_settings(app, conn), form)
             return respond(req, 503, page(
                 req, "ربات فروش",
                 bot_settings_form(
@@ -7705,10 +8325,11 @@ def handle_bot_test_connection(app, req, conn):
 
 def _advanced_error(req, message, status=400):
     lang = getattr(req, "lang", "en")
-    body = ('<div class="card"><h1>%s</h1>%s'
-            '<p><a href="/admin/settings?tab=advanced">%s</a></p></div>'
+    body = ('<div class="card"><h1>%s</h1>%s</div>'
             % ("Advanced" if lang == "en" else "پیشرفته",
-               alert_html("err", message), t(lang, "back")))
+               form_error_html(
+                   req, message, "/admin/settings?tab=advanced",
+                   t(lang, "back"))))
     return respond(req, status, page(
         req, "Advanced" if lang == "en" else "پیشرفته", body,
         authed=True, csrf=req.csrf_token()))
@@ -7723,6 +8344,20 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
     en = lang == "en"
     now = app.now()
     query = getattr(req, "query", {}) or {}
+    # Re-authentication fields for minting durable credentials /
+    # managing panel admins (checked server-side by _reauth_ok).
+    reauth_fields = (
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="password" name="current_password" '
+        'autocomplete="current-password"></div>'
+        '<div><label>%s</label>'
+        '<input type="text" name="totp_code" dir="ltr" '
+        'inputmode="numeric" autocomplete="one-time-code">'
+        '</div></div>'
+        % (("Current password (required for admin scope / "
+            "admin management)") if en else
+           "رمز فعلی (برای دسترسی admin و مدیریت مدیران لازم است)",
+           t(lang, "totp_code")))
     gateways = conn.execute(
         "SELECT * FROM gateways ORDER BY created_at").fetchall()
     total_usage = sum(int(g["usage_bytes"] or 0) for g in gateways)
@@ -8020,14 +8655,23 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         or "panel.example.com"
     scheme = getattr(req, "scheme", "https") or "https"
     base = "%s://%s" % (scheme, host)
-    if role == "admin":
+    if role == "admin" and getattr(req, "admin_primary", False):
         api_key = ensure_api_key(app, conn)
         key_html = ('<p><span class="mono" dir="ltr">%s</span></p>'
                     '<form method="post" '
                     'action="/admin/advanced/api-key-regen">%s'
+                    '<label>%s</label>'
+                    '<input type="password" name="current_password" '
+                    'autocomplete="current-password" required>'
+                    '<label>%s</label>'
+                    '<input type="text" name="totp_code" dir="ltr" '
+                    'inputmode="numeric" '
+                    'autocomplete="one-time-code">'
                     '<button class="btn ghost small" type="submit"%s>'
                     '%s</button></form>'
                     % (esc(api_key), csrf_field(csrf),
+                       "Current password" if en else "رمز فعلی",
+                       t(lang, "totp_code"),
                        confirm_attrs(
                            "The old API key stops working "
                            "immediately." if en else
@@ -8129,7 +8773,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 'inputmode="numeric" value="%s" '
                 'placeholder="1735689600"></div></div>'
                 '<label class="check"><input type="checkbox" '
-                'name="enabled" value="1"%s><span>%s</span></label>'
+                'name="enabled" value="1"%s><span>%s</span></label>%s'
                 '<div class="form-foot"><button class="btn small" '
                 'type="submit">%s</button></div></form></details>'
                 % ("Edit key" if en else "ویرایش کلید",
@@ -8149,7 +8793,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                        if key["expires_at"] else ""),
                    " checked" if key["enabled"]
                    and not key["revoked_at"] else "",
-                   "Enabled" if en else "فعال",
+                   "Enabled" if en else "فعال", reauth_fields,
                    "Save changes" if en else "ذخیرهٔ تغییرات"))
             key_rows += (
                 '<tr><td><b>%s</b><span class="sub mono" dir="ltr">'
@@ -8159,7 +8803,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 '<form method="post" style="display:inline" '
                 'action="/admin/advanced/api-keys">%s'
                 '<input type="hidden" name="action" value="rotate">'
-                '<input type="hidden" name="key_id" value="%s">'
+                '<input type="hidden" name="key_id" value="%s">%s'
                 '<button class="btn ghost small" type="submit">%s'
                 '</button></form> '
                 '<form method="post" style="display:inline" '
@@ -8174,7 +8818,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                    esc(state),
                    esc(fmt_ts(key["last_used_at"])
                        if key["last_used_at"] else "—"),
-                   csrf_field(csrf), esc(key["id"]),
+                   csrf_field(csrf), esc(key["id"]), reauth_fields,
                    "Rotate" if en else "چرخش کلید",
                    csrf_field(csrf), esc(key["id"]),
                    "Revoke" if en else "لغو"))
@@ -8199,7 +8843,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             '<label>%s</label>'
             '<input type="text" name="expires_at" dir="ltr" '
             'inputmode="numeric" placeholder="1735689600">'
-            '<label>%s</label>%s'
+            '<label>%s</label>%s%s'
             '<div class="form-foot"><button class="btn" '
             'type="submit">%s</button></div></form></div>'
             % ("Scoped API keys" if en else "کلیدهای API با دسترسی محدود",
@@ -8223,6 +8867,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                "Expires at (unix seconds, empty = never)" if en
                else "انقضا (ثانیهٔ یونیکس، خالی = بدون انقضا)",
                "Scopes" if en else "دسترسی‌ها (scope)", scope_boxes,
+               reauth_fields,
                "Create API key" if en else "ساخت کلید API"))
         hook_rows = ""
         for hook in conn.execute(
@@ -8411,21 +9056,21 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 '<label class="check"><input type="checkbox" '
                 'name="enabled"%s> %s</label> '
                 '<input type="password" name="password" '
-                'placeholder="%s" autocomplete="new-password"> '
+                'placeholder="%s" autocomplete="new-password"> %s'
                 '<button class="btn small" type="submit">%s</button>'
                 '</form>'
                 '<form method="post" action="/admin/advanced/admins">'
                 '%s<input type="hidden" name="action" value="delete">'
-                '<input type="hidden" name="admin_id" value="%s">'
+                '<input type="hidden" name="admin_id" value="%s">%s'
                 '<button class="btn danger small" type="submit"%s>%s'
                 '</button></form>'
                 % (csrf_field(csrf), esc(sub["id"]), role_options,
                    " checked" if sub["enabled"] else "",
                    "enabled" if en else "فعال",
                    "new password (optional)" if en else
-                   "رمز تازه (اختیاری)",
+                   "رمز تازه (اختیاری)", reauth_fields,
                    "Save" if en else "ذخیره",
-                   csrf_field(csrf), esc(sub["id"]),
+                   csrf_field(csrf), esc(sub["id"]), reauth_fields,
                    confirm_attrs(
                        "This admin is deleted and signed out."
                        if en else
@@ -8456,12 +9101,12 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             '<option value="admin">admin</option>'
             '<option value="operator">operator</option>'
             '<option value="viewer" selected>viewer</option>'
-            '</select></div></div>'
+            '</select></div></div>%s'
             '<div class="form-foot"><button class="btn" type="submit">'
             '%s</button></div></form>'
             % (csrf_field(csrf), t(lang, "username"),
                t(lang, "password"),
-               "Role" if en else "نقش",
+               "Role" if en else "نقش", reauth_fields,
                "Create admin" if en else "ساخت مدیر"))
     admins_card = (
         '<div class="card"><h2>%s</h2>'
@@ -8472,12 +9117,18 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         % ("Panel admins & roles" if en else "مدیران پنل و نقش‌ها",
            t(lang, "username"), "Role" if en else "نقش",
            "Status" if en else "وضعیت", admin_rows, create_admin,
-           "viewer is read-only; operator cannot open settings, "
-           "backup, update, the API key or admin management; the "
-           "primary admin is always admin." if en else
-           "viewer فقط خواندن است؛ operator به تنظیمات، بکاپ، "
-           "آپدیت، کلید API و مدیریت مدیران دسترسی ندارد؛ مدیر "
-           "اصلی همیشه admin است."))
+           "viewer is read-only; operator only runs subscribers "
+           "and policies (no resellers, orders, nodes, themes, "
+           "settings, backup, update or keys); the primary admin "
+           "is always admin and only the primary sees/regenerates "
+           "the master API key. Extra admins enrol their own "
+           "TOTP in Settings." if en else
+           "viewer فقط خواندن است؛ operator فقط کاربران و "
+           "سیاست‌ها را مدیریت می‌کند (نه نماینده، سفارش، نود، "
+           "تم، تنظیمات، بکاپ، آپدیت یا کلید)؛ مدیر اصلی همیشه "
+           "admin است و فقط او کلید مستر API را می‌بیند/تازه "
+           "می‌کند. مدیرهای اضافی TOTP خودشان را در تنظیمات "
+           "فعال می‌کنند."))
 
     # --- security: idle timeout + lockout unlock ---
     failures = conn.execute(
@@ -8756,6 +9407,14 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
     form = req.form
     back = "/admin/settings?tab=advanced&msg="
     if action == "admins":
+        if not _reauth_ok(app, req, conn):
+            conn.rollback()
+            return _advanced_error(req, (
+                "Current password (and two-factor code if "
+                "enabled) is required for admin management."
+                if en else
+                "برای مدیریت مدیران، رمز فعلی (و کد دومرحله‌ای "
+                "در صورت فعال‌بودن) لازم است."), 401)
         sub_action = (form.get("action") or "").strip()
         if sub_action == "create":
             username = (form.get("username") or "").strip()
@@ -8859,6 +9518,16 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     req.form_multi.get("scopes") or [])
                 if error:
                     return _advanced_error(req, error)
+                if "admin" in scopes and not _reauth_ok(
+                        app, req, conn):
+                    conn.rollback()
+                    return _advanced_error(req, (
+                        "Current password (and two-factor code if "
+                        "enabled) is required for an admin-scope "
+                        "key." if en else
+                        "برای کلید با دسترسی admin، رمز فعلی (و کد "
+                        "دومرحله‌ای در صورت فعال‌بودن) لازم است."),
+                        401)
                 try:
                     rate = int(form.get("rate_limit_per_minute")
                                or API_DEFAULT_RATE_LIMIT)
@@ -8898,6 +9567,17 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     req.form_multi.get("scopes") or [])
                 if error:
                     return _advanced_error(req, error)
+                if ("admin" in scopes or "admin" in
+                        api_key_scopes(key_row)) and not _reauth_ok(
+                        app, req, conn):
+                    conn.rollback()
+                    return _advanced_error(req, (
+                        "Current password (and two-factor code if "
+                        "enabled) is required for an admin-scope "
+                        "key." if en else
+                        "برای کلید با دسترسی admin، رمز فعلی (و کد "
+                        "دومرحله‌ای در صورت فعال‌بودن) لازم است."),
+                        401)
                 try:
                     rate = int(form.get("rate_limit_per_minute")
                                or 0)
@@ -8929,6 +9609,20 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                 conn.commit()
                 return redirect(req, back + "advanced_saved")
             if sub_action == "rotate":
+                _existing = conn.execute(
+                    "SELECT * FROM api_keys WHERE id=?",
+                    (key_id,)).fetchone()
+                if _existing is not None and "admin" in \
+                        api_key_scopes(_existing) and not _reauth_ok(
+                        app, req, conn):
+                    conn.rollback()
+                    return _advanced_error(req, (
+                        "Current password (and two-factor code if "
+                        "enabled) is required for an admin-scope "
+                        "key." if en else
+                        "برای کلید با دسترسی admin، رمز فعلی (و کد "
+                        "دومرحله‌ای در صورت فعال‌بودن) لازم است."),
+                        401)
                 _row, raw = rotate_api_key(conn, key_id, now=now)
                 if _row is None:
                     return _advanced_error(req, (
@@ -8948,7 +9642,7 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
         # webhooks
         if sub_action == "create":
             url = (form.get("url") or "").strip()
-            ok, error = valid_webhook_url(url)
+            ok, error = valid_webhook_url(url, allow_loopback=True)
             if not ok:
                 return _advanced_error(req, error)
             events, error = normalize_webhook_events(
@@ -8978,7 +9672,7 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                 "وبهوک پیدا نشد."), 404)
         if sub_action == "update":
             url = (form.get("url") or "").strip()
-            ok, error = valid_webhook_url(url)
+            ok, error = valid_webhook_url(url, allow_loopback=True)
             if not ok:
                 return _advanced_error(req, error)
             events, error = normalize_webhook_events(
@@ -9054,6 +9748,19 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
         return _advanced_error(req, (
             "Invalid action." if en else "عملیات نامعتبر."), 404)
     if action == "api-key-regen":
+        identity, _sub = _admin_actor(app, req, conn)
+        if identity is None or not identity.get("primary"):
+            return _advanced_error(req, (
+                "Only the primary admin regenerates the master "
+                "API key." if en else
+                "فقط مدیر اصلی کلید مستر API را تازه می‌کند."), 403)
+        if not _reauth_ok(app, req, conn):
+            conn.rollback()
+            return _advanced_error(req, (
+                "Current password (and two-factor code if "
+                "enabled) is required." if en else
+                "رمز فعلی (و کد دومرحله‌ای در صورت فعال‌بودن) "
+                "لازم است."), 401)
         regenerate_api_key(app, conn)
         return redirect(req, back + "api_key_regenerated")
     if action == "unlock-lockout":
@@ -9216,7 +9923,7 @@ def handle_backup_restore(app, req, conn):
         return _advanced_error(req, (
             "No backup file was selected." if en else
             "فایل بکاپ انتخاب نشده است."))
-    if len(raw) > 15 * 1024 * 1024:
+    if len(raw) > BACKUP_MAX_UPLOAD_CHARS:
         return _advanced_error(req, (
             "Backup file is too large." if en else
             "حجم فایل بکاپ بیش از حد است."))
@@ -9227,6 +9934,7 @@ def handle_backup_restore(app, req, conn):
             "Backup file is not valid JSON." if en else
             "فایل بکاپ JSON معتبر نیست."))
     data = parsed
+    trusted_secrets = False
     if isinstance(parsed, dict) and parsed.get("format") in (
             "RMD-BACKUP-1", "RAMBOD-BACKUP-1"):
         plain = decrypt_backup(app, raw.encode("utf-8"))
@@ -9236,6 +9944,7 @@ def handle_backup_restore(app, req, conn):
                 "secret file or damaged file)." if en else
                 "بکاپ رمزگذاری‌شده باز نشد (فایل اسرار اشتباه است "
                 "یا فایل خراب شده)."))
+        trusted_secrets = True
         try:
             data = json.loads(plain.decode("utf-8"))
         except Exception:
@@ -9243,7 +9952,8 @@ def handle_backup_restore(app, req, conn):
                 "Decrypted backup is not valid JSON." if en else
                 "بکاپ بازشده JSON معتبر نیست."))
     try:
-        counts = restore_central_backup(app, conn, data)
+        counts = restore_central_backup(
+            app, conn, data, trusted_secrets=trusted_secrets)
     except Exception as exc:
         conn.rollback()
         return _advanced_error(req, (
@@ -9328,7 +10038,7 @@ def handle_system(app, req, conn):
         '<option value="en"%s>English</option>'
         '<option value="fa"%s>فارسی</option></select></div>'
         '<div><label>%s</label>'
-        '<input type="number" name="session_days" min="1" max="3650" '
+        '<input type="number" name="session_days" min="1" max="30" '
         'value="%d"></div></div>'
         '<div class="grid2">'
         '<div><label>%s</label>'
@@ -9366,7 +10076,7 @@ def handle_system(app, req, conn):
            "Session lifetime (days)" if en else
            "عمر نشست (روز)",
            get_int_setting(conn, "session_days", DEFAULT_SESSION_DAYS,
-                           1, 3650),
+                           1, MAX_SESSION_DAYS),
            "Reseller sign-in domain" if en else
            "دامنه ورود نماینده‌ها",
            esc(get_setting(conn, "reseller_domain", "")),
@@ -9401,8 +10111,10 @@ def handle_system(app, req, conn):
            "The lockout protects panel sign-in attempts." if en else
            "قفل برای محافظت از تلاش‌های ورود به پنل است.",
            "Save settings" if en else "ذخیره تنظیمات"))
-    totp_on = totp_enabled(conn)
-    if getattr(req, "admin_primary", True):
+    _identity, _sub = _admin_actor(app, req, conn)
+    totp_on = _actor_totp_on(conn, _identity, _sub) \
+        if _identity else False
+    if _identity and _identity.get("role") == "admin":
         if totp_on:
             totp_html = (
                 '<div class="card-foot"><p><span class="badge '
@@ -9430,15 +10142,21 @@ def handle_system(app, req, conn):
                 '<div class="card-foot"><p class="muted small">%s</p>'
                 '<form method="post" '
                 'action="/admin/settings/totp/setup">%s'
+                '<label>%s</label>'
+                '<input type="password" name="current_password" '
+                'autocomplete="current-password" required>'
                 '<button class="btn ghost small" type="submit">%s'
                 '</button></form></div>'
-                % ("Two-factor login (TOTP) is off. Enrol an "
-                   "authenticator app to require a one-time code "
-                   "at sign-in." if en else
-                   "ورود دومرحله‌ای (TOTP) خاموش است. برای لازم‌شدن "
-                   "کد یک‌بارمصرف هنگام ورود، اپ احراز هویت را "
-                   "ثبت کنید.",
+                % ("Two-factor login (TOTP) is off for your "
+                   "account. Enrol an authenticator app to require "
+                   "a one-time code at sign-in; every admin has "
+                   "their own secret." if en else
+                   "ورود دومرحله‌ای (TOTP) برای حساب شما خاموش "
+                   "است. برای لازم‌شدن کد یک‌بارمصرف هنگام ورود، "
+                   "اپ احراز هویت را ثبت کنید؛ هر مدیر کلید "
+                   "خودش را دارد.",
                    csrf_field(csrf),
+                   "Current password" if en else "رمز فعلی",
                    "Set up 2FA" if en else "راه‌اندازی 2FA"))
     else:
         totp_html = ""
@@ -9535,12 +10253,16 @@ def handle_system(app, req, conn):
                 "must be reachable from this host on 389/636; a "
                 "private directory cannot be reached from shared "
                 "hosting, and local admin + sub-admins + TOTP "
-                "remain the fallback." if en else
+                "remain the fallback. Plain ldap:// is refused "
+                "except on loopback (cleartext password); use "
+                "ldaps://." if en else
                 "ورود دایرکتوری فقط برای مدیر اصلی (همان مدل پنل "
                 "سرور). دایرکتوری باید از این هاست روی 389/636 در "
                 "دسترس باشد؛ دایرکتوری خصوصی از هاست اشتراکی دیده "
                 "نمی‌شود و مدیر محلی + مدیرهای فرعی + TOTP پشتیبان "
-                "می‌مانند."),
+                "می‌مانند. ldap:// ساده جز روی همین دستگاه رد "
+                "می‌شود (رمز بدون رمزنگاری)؛ از ldaps:// استفاده "
+                "کنید."),
                csrf_field(csrf),
                " checked" if lc["enabled"] else "",
                "Enable LDAP sign-in" if en else "فعال‌کردن ورود LDAP",
@@ -9809,10 +10531,10 @@ def handle_neon_save(app, req, conn):
 
 def _settings_error(req, message, status=400):
     lang = getattr(req, "lang", "en")
-    body = ('<div class="card"><h1>%s</h1>%s'
-            '<p><a href="/admin/settings">%s</a></p></div>'
-            % (t(lang, "settings_system"), alert_html("err", message),
-               t(lang, "back")))
+    body = ('<div class="card"><h1>%s</h1>%s</div>'
+            % (t(lang, "settings_system"),
+               form_error_html(req, message, "/admin/settings",
+                               t(lang, "back"))))
     return respond(req, status, page(req, t(lang, "settings_system"),
                                      body, authed=True,
                                      csrf=req.csrf_token()))
@@ -9859,7 +10581,7 @@ def handle_general_settings(app, req, conn):
         return _settings_error(
             req, "Settings must be numbers." if lang == "en" else
             "تنظیمات باید عدد باشند.")
-    bounds = {"session_days": (1, 3650),
+    bounds = {"session_days": (1, MAX_SESSION_DAYS),
               "lockout_max_failures": (1, 1000),
               "lockout_window_minutes": (1, 10080),
               "lockout_minutes": (1, 10080),
@@ -9924,6 +10646,9 @@ def handle_general_settings(app, req, conn):
 def handle_account_settings(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
+    guard = _totp_primary_guard(app, req, conn)
+    if guard is not None:
+        return guard
     username = (req.form.get("username") or "").strip()
     current = req.form.get("current_password", "")
     new_password = req.form.get("new_password", "")
@@ -9980,50 +10705,169 @@ def _totp_primary_guard(app, req, conn):
     if identity is None or not identity.get("primary"):
         lang = getattr(req, "lang", "en")
         return _settings_error(
-            req, "Only the primary admin manages two-factor login."
+            req, "Only the primary admin can do this."
             if lang == "en" else
-            "فقط مدیر اصلی ورود دومرحله‌ای را مدیریت می‌کند.", 403)
+            "فقط مدیر اصلی می‌تواند این کار را انجام دهد.", 403)
     return None
+
+
+def _admin_actor(app, req, conn):
+    """(identity, sub_row_or_None) for the signed-in panel admin."""
+    identity = current_admin(app, req, conn)
+    if identity is None:
+        return None, None
+    if identity.get("primary"):
+        return identity, None
+    sub = conn.execute(
+        "SELECT * FROM panel_admins WHERE username=? COLLATE NOCASE",
+        (identity["username"],)).fetchone()
+    return identity, sub
+
+
+def _actor_password_ok(app, conn, identity, sub, password):
+    if identity is None:
+        return False
+    stored = app.admin_password_hash(conn) if identity.get(
+        "primary") else (sub["password_hash"] if sub else "")
+    return bool(stored) and check_password(password or "", stored)
+
+
+def _actor_totp_on(conn, identity, sub):
+    if identity is None:
+        return False
+    if identity.get("primary"):
+        return totp_enabled(conn)
+    return sub is not None and sub_admin_totp_enabled(sub)
+
+
+def _actor_totp_spend(app, conn, identity, sub, code):
+    """Verify + spend one TOTP code for this actor (replay-safe)."""
+    if identity.get("primary"):
+        secret = decrypt_secret(
+            app, get_setting(conn, "totp_secret_enc", "")) or ""
+        counter = verify_totp(secret, code or "", app.now())
+        last_used = get_setting(conn, "totp_last_counter", "")
+        if counter is None or (last_used.isdigit()
+                               and counter <= int(last_used)):
+            return False
+        set_setting(conn, "totp_last_counter", counter)
+        return True
+    if sub is None:
+        return False
+    secret = decrypt_secret(app, sub["totp_secret_enc"]) or ""
+    counter = verify_totp(secret, code or "", app.now())
+    last_used = sub["totp_last_counter"]
+    if counter is None or (last_used is not None
+                           and counter <= int(last_used)):
+        return False
+    conn.execute(
+        "UPDATE panel_admins SET totp_last_counter=? WHERE id=?",
+        (counter, sub["id"]))
+    return True
+
+
+def _reauth_ok(app, req, conn):
+    """Current password (+ own TOTP code when enrolled) from the
+    form fields current_password / totp_code. Gates minting durable
+    credentials and panel-admin management from a session, so a
+    stolen session alone cannot create an admin-scope key or a new
+    admin account. Caller commits (TOTP counter spend)."""
+    identity, sub = _admin_actor(app, req, conn)
+    if identity is None:
+        return False
+    if not _actor_password_ok(
+            app, conn, identity, sub,
+            req.form.get("current_password", "")):
+        return False
+    if _actor_totp_on(conn, identity, sub):
+        return _actor_totp_spend(
+            app, conn, identity, sub, req.form.get("totp_code", ""))
+    return True
+
+
+def _revoke_other_sessions(req, conn, identity):
+    token = req.cookies.get("wpd_session", "")
+    digest = hashlib.sha256(token.encode()).hexdigest() \
+        if token else ""
+    if identity.get("primary"):
+        conn.execute(
+            "DELETE FROM sessions WHERE token_hash<>?", (digest,))
+    else:
+        conn.execute(
+            "DELETE FROM sessions WHERE username=? COLLATE NOCASE "
+            "AND token_hash<>?", (identity["username"], digest))
+
+
+def _totp_actor_guard(app, req, conn):
+    """(identity, sub, error): primary or an extra admin managing
+    their OWN two-factor login. Operator/viewer have no settings
+    access and no TOTP enrolment surface."""
+    identity, sub = _admin_actor(app, req, conn)
+    if identity is None or identity.get("role") != "admin" or (
+            not identity.get("primary") and sub is None):
+        lang = getattr(req, "lang", "en")
+        return None, None, _settings_error(
+            req, "Only an admin manages two-factor login."
+            if lang == "en" else
+            "فقط مدیر ورود دومرحله‌ای را مدیریت می‌کند.", 403)
+    return identity, sub, None
 
 
 def handle_totp_setup(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
-    guard = _totp_primary_guard(app, req, conn)
+    identity, sub, guard = _totp_actor_guard(app, req, conn)
     if guard is not None:
         return guard
-    if totp_enabled(conn):
+    if not _actor_password_ok(
+            app, conn, identity, sub,
+            req.form.get("current_password", "")):
+        return _settings_error(
+            req, "Current password is wrong." if en else
+            "رمز فعلی اشتباه است.", 401)
+    if _actor_totp_on(conn, identity, sub):
         return _settings_error(
             req, "Two-factor login is already on; disable it first."
             if en else
             "ورود دومرحله‌ای فعال است؛ اول غیرفعالش کنید.", 409)
-    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    secret = base64.b32encode(secrets.token_bytes(20)).decode()
     try:
-        set_setting(conn, "totp_pending_secret_enc",
-                    encrypt_secret(app, secret))
+        pending_enc = encrypt_secret(app, secret)
     except Exception:
         conn.rollback()
         return _settings_error(
             req, "Secure secret storage is unavailable." if en else
             "ذخیرهٔ امن اسرار در دسترس نیست.", 503)
+    if identity.get("primary"):
+        set_setting(conn, "totp_pending_secret_enc", pending_enc)
+    else:
+        conn.execute(
+            "UPDATE panel_admins SET totp_pending_secret_enc=? "
+            "WHERE id=?", (pending_enc, sub["id"]))
     conn.commit()
     uri = ("otpauth://totp/RMD%%20PANEL:%s?secret=%s&issuer="
-           "RMD%%20PANEL" % (app.admin_username(conn), secret))
+           "RMD%%20PANEL" % (identity["username"], secret))
     body = (
         '<div class="card"><h1>%s</h1>'
         '<p>%s</p><div class="keybox">%s</div>'
         '<p class="mono">%s</p>'
         '<form method="post" action="/admin/settings/totp/enable">%s'
         '<label>%s</label>'
+        '<input type="password" name="current_password" '
+        'autocomplete="current-password" required>'
+        '<label>%s</label>'
         '<input type="text" name="totp_code" dir="ltr" '
-        'inputmode="numeric" required>'
+        'inputmode="numeric" autocomplete="one-time-code" required>'
         '<button class="btn" type="submit">%s</button></form></div>'
         % ("Two-factor login (TOTP)" if en else "ورود دومرحله‌ای (TOTP)",
-           "Add this secret to your authenticator app, then enter a "
-           "code to enable it. It is shown only here." if en else
-           "این کلید را به اپ احراز هویت اضافه کنید و برای فعال‌سازی "
-           "یک کد وارد کنید. فقط همین‌جا نمایش داده می‌شود.",
+           "Add this secret to your authenticator app, then enter "
+           "your current password and a code to enable it. It is "
+           "shown only here." if en else
+           "این کلید را به اپ احراز هویت اضافه کنید و برای "
+           "فعال‌سازی رمز فعلی و یک کد وارد کنید. فقط همین‌جا "
+           "نمایش داده می‌شود.",
            esc(secret), esc(uri), csrf_field(req.csrf_token()),
+           "Current password" if en else "رمز فعلی",
            t(lang, "totp_code"),
            "Enable 2FA" if en else "فعال‌کردن 2FA"))
     return respond(req, 200, page(req, "2FA", body, authed=True,
@@ -10032,56 +10876,89 @@ def handle_totp_setup(app, req, conn):
 
 def handle_totp_enable(app, req, conn):
     lang = getattr(req, "lang", "en")
-    guard = _totp_primary_guard(app, req, conn)
+    en = lang == "en"
+    identity, sub, guard = _totp_actor_guard(app, req, conn)
     if guard is not None:
         return guard
-    secret = decrypt_secret(
-        app, get_setting(conn, "totp_pending_secret_enc", "")) or ""
-    counter = verify_totp(secret, req.form.get("totp_code", ""), app.now())
+    if not _actor_password_ok(
+            app, conn, identity, sub,
+            req.form.get("current_password", "")):
+        return _settings_error(
+            req, "Current password is wrong." if en else
+            "رمز فعلی اشتباه است.", 401)
+    if identity.get("primary"):
+        pending_enc = get_setting(conn, "totp_pending_secret_enc", "")
+    else:
+        pending_enc = sub["totp_pending_secret_enc"] or ""
+    secret = decrypt_secret(app, pending_enc) or ""
+    counter = verify_totp(secret, req.form.get("totp_code", ""),
+                          app.now())
     if not secret or counter is None:
         return _settings_error(
-            req, "Wrong two-factor code." if lang == "en" else
+            req, "Wrong two-factor code." if en else
             "کد ورود دومرحله‌ای اشتباه است.", 401)
-    set_setting(conn, "totp_secret_enc",
-                get_setting(conn, "totp_pending_secret_enc", ""))
-    set_setting(conn, "totp_pending_secret_enc", "")
-    set_setting(conn, "totp_enabled", "1")
-    set_setting(conn, "totp_last_counter", counter)
+    if identity.get("primary"):
+        set_setting(conn, "totp_secret_enc", pending_enc)
+        set_setting(conn, "totp_pending_secret_enc", "")
+        set_setting(conn, "totp_enabled", "1")
+        set_setting(conn, "totp_last_counter", counter)
+    else:
+        conn.execute(
+            "UPDATE panel_admins SET totp_secret_enc=?,"
+            "totp_pending_secret_enc='',totp_enabled=1,"
+            "totp_last_counter=? WHERE id=?",
+            (pending_enc, counter, sub["id"]))
+    # Enabling 2FA ends every other session of this account: a
+    # session minted before enrolment must not ride past it.
+    _revoke_other_sessions(req, conn, identity)
     conn.commit()
     return redirect(req, "/admin/settings?tab=general&msg=totp_enabled")
 
 
 def handle_totp_disable(app, req, conn):
     lang = getattr(req, "lang", "en")
-    guard = _totp_primary_guard(app, req, conn)
+    en = lang == "en"
+    identity, sub, guard = _totp_actor_guard(app, req, conn)
     if guard is not None:
         return guard
-    if not check_password(req.form.get("current_password", ""),
-                          app.admin_password_hash(conn)):
+    if not _actor_password_ok(
+            app, conn, identity, sub,
+            req.form.get("current_password", "")):
         return _settings_error(
-            req, "Current password is wrong." if lang == "en" else
+            req, "Current password is wrong." if en else
             "رمز فعلی اشتباه است.", 401)
-    if totp_enabled(conn):
-        secret = decrypt_secret(
-            app, get_setting(conn, "totp_secret_enc", "")) or ""
-        counter = verify_totp(secret, req.form.get("totp_code", ""),
-                              app.now())
-        last_used = get_setting(conn, "totp_last_counter", "")
-        if counter is None or (last_used.isdigit()
-                               and counter <= int(last_used)):
-            return _settings_error(
-                req, "Wrong two-factor code." if lang == "en" else
-                "کد ورود دومرحله‌ای اشتباه است.", 401)
-    set_setting(conn, "totp_enabled", "0")
-    set_setting(conn, "totp_secret_enc", "")
-    set_setting(conn, "totp_pending_secret_enc", "")
-    set_setting(conn, "totp_last_counter", "")
+    if _actor_totp_on(conn, identity, sub) and not _actor_totp_spend(
+            app, conn, identity, sub,
+            req.form.get("totp_code", "")):
+        conn.rollback()
+        return _settings_error(
+            req, "Wrong two-factor code." if en else
+            "کد ورود دومرحله‌ای اشتباه است.", 401)
+    if identity.get("primary"):
+        set_setting(conn, "totp_enabled", "0")
+        set_setting(conn, "totp_secret_enc", "")
+        set_setting(conn, "totp_pending_secret_enc", "")
+        set_setting(conn, "totp_last_counter", "")
+    else:
+        conn.execute(
+            "UPDATE panel_admins SET totp_enabled=0,"
+            "totp_secret_enc='',totp_pending_secret_enc='',"
+            "totp_last_counter=NULL WHERE id=?", (sub["id"],))
+    _revoke_other_sessions(req, conn, identity)
     conn.commit()
     return redirect(req, "/admin/settings?tab=general&msg=totp_disabled")
 
 
 def handle_revoke_sessions(app, req, conn):
-    conn.execute("DELETE FROM sessions")
+    identity, _sub = _admin_actor(app, req, conn)
+    if identity is not None and identity.get("primary"):
+        conn.execute("DELETE FROM sessions")
+    elif identity is not None:
+        # An extra admin revokes only their own sessions, never
+        # the primary admin's.
+        conn.execute(
+            "DELETE FROM sessions WHERE username=? COLLATE NOCASE",
+            (identity["username"],))
     conn.commit()
     req.set_cookie("wpd_session", "", max_age=0)
     return redirect(req, "/login?msg=sessions_revoked")
@@ -10309,14 +11186,18 @@ def handle_dashboard(app, req, conn):
         conn.rollback()
         upd = {"available": False, "version": PANEL_VERSION}
     update_banner = ""
-    if upd.get("available"):
+    if upd.get("available") and _is_admin_role(req):
         update_banner = (
             '<div class="card"><b>⬆ آپدیت تازه پنل مستر: '
-            'نسخه %s</b> <span class="muted">(فعلی %s)</span>'
+            'نسخه <span title="%s">%s</span></b> '
+            '<span class="muted">(فعلی <span title="%s">%s</span>)'
+            '</span>'
             '<a class="btn" style="margin-inline-start:10px" '
             'href="/admin/update">آپدیت</a></div>'
             % (esc(upd.get("version") or ""),
-               esc(PANEL_VERSION)))
+               esc(fa_digits(upd.get("version") or "", lang)),
+               esc(PANEL_VERSION),
+               esc(fa_digits(PANEL_VERSION, lang))))
     body = ((alert_html("ok", msg_text(req,msg)) if msg in MSG_FA else "") + warnings + update_banner
         + '<div class="page-head"><h1>%s</h1><a class="btn" href="/admin/nodes">+ %s</a></div>' % (t(lang,"dashboard"), t(lang,"nodes"))
         + stat_cards([("Gateways online" if en else "سرور نود آنلاین", "%d/%d" % (gateways_online,len(gateways))),
@@ -10619,7 +11500,7 @@ def _assigned_user_config(user, node, gateway_enabled, now,
     }
 
 
-def gateway_config(conn, gateway, now=None):
+def gateway_config(conn, gateway, now=None, app=None):
     """The gateway's assigned, versioned config (heartbeat answer).
 
     Routing data (tenant, plan, SNI domains, registered user IPs and
@@ -10657,6 +11538,12 @@ def gateway_config(conn, gateway, now=None):
                 wallet_active[rid],
                 _w is None or _w["billing_mode"] == "legacy")
         owner_id = gateway["owner_reseller_id"] or ""
+        # allow_all is the master tenant's own policy: it lands on
+        # the first enabled tenant of a master gateway only, never
+        # on a reseller gateway's tenants (and never duplicated
+        # across several tenants of one node).
+        allow_all_assigned = False
+        secrets_dirty = False
         for node in logical_nodes_of(conn, gateway["id"]):
             node_enabled = bool(node["enabled"])
             raw_users = assigned_users_of(conn, node["id"])
@@ -10695,7 +11582,7 @@ def gateway_config(conn, gateway, now=None):
             # matches) instead of silently widening access.
             allowed_plans = ["gaming"]
             clients = []
-            for user in users:
+            for user, raw_user in zip(users, raw_users):
                 allowed_ips = parse_registered_ips(
                     user["registered_ip"])
                 cap = int(user["max_clients"] or 0)
@@ -10719,8 +11606,44 @@ def gateway_config(conn, gateway, now=None):
                     user, plan_definitions.get("gaming", []))
                 if download_enabled:
                     custom_policies.append("enable_downloads")
+                token = ""
+                register_secret = ""
+                if app is not None:
+                    # The node portal/register flow authenticates
+                    # with these; mint once and persist (committed
+                    # below) so legacy accounts work too.
+                    if raw_user["sub_token_enc"]:
+                        token = decrypt_secret(
+                            app, raw_user["sub_token_enc"]) or ""
+                    if not token:
+                        token = "rmd_sub_" + secrets.token_urlsafe(24)
+                        conn.execute(
+                            "UPDATE node_users SET "
+                            "sub_token_hash=?,sub_token_enc=? "
+                            "WHERE id=?",
+                            (node_secret_hash(token),
+                             encrypt_secret(app, token),
+                             raw_user["id"]))
+                        secrets_dirty = True
+                    if raw_user["reg_password_enc"]:
+                        register_secret = decrypt_secret(
+                            app, raw_user["reg_password_enc"]) or ""
+                    if not register_secret:
+                        register_secret = secrets.token_urlsafe(9)
+                        conn.execute(
+                            "UPDATE node_users SET "
+                            "reg_password_hash=?,reg_password_enc=? "
+                            "WHERE id=?",
+                            (node_secret_hash(register_secret),
+                             encrypt_secret(app, register_secret),
+                             raw_user["id"]))
+                        secrets_dirty = True
                 clients.append({
                     "id": user["user_id"],
+                    "traffic_used_bytes": int(
+                        user["usage_bytes"] or 0),
+                    "token": token,
+                    "register_secret": register_secret,
                     "name": user["username"],
                     "allowed_ips": allowed_ips,
                     "profile_plan": normalize_plan(user["plan"])
@@ -10748,19 +11671,32 @@ def gateway_config(conn, gateway, now=None):
                 "sni_domains": sni_domains,
                 "allowed_plans": allowed_plans,
                 "plan_definitions": plan_definitions,
+                # Category rules for this tenant (the node matcher
+                # applies them instead of built-in defaults).
+                "rules": {
+                    key: key in set(
+                        plan_definitions.get("gaming", []))
+                    for key in PLAN_POLICY_KEYS},
                 # Advanced access policy: the Go node applies these
                 # per tenant (custom lists, allow_all, rate limit,
-                # per-tenant upstream pool).
-                "allow_all": policy["allow_all"],
+                # per-tenant upstream pool). allow_all belongs to
+                # the master tenant only (see above).
+                "allow_all": bool(
+                    policy["allow_all"] and not owner_id
+                    and node_enabled and not allow_all_assigned),
                 "custom_blocked": policy["custom_blocked"],
                 "custom_direct": policy["custom_direct"],
                 "clients": clients,
             }
+            if tenant["allow_all"]:
+                allow_all_assigned = True
             if policy["rate_limit_qps"] > 0:
                 tenant["rate_limit_qps"] = policy["rate_limit_qps"]
             if policy["upstreams"]:
                 tenant["upstreams"] = policy["upstreams"]
             tenants.append(tenant)
+        if secrets_dirty:
+            conn.commit()
     return {
         "config_version": int(gateway["config_version"]),
         "cache_flush_seq": int(
@@ -11687,8 +12623,7 @@ def handle_nodes(app, req, conn):
              '<div class="page-head"><div><h2>%s %s %s %s</h2>'             '<div class="sub muted small">%s · <span class="mono">%s</span>'
             '</div></div>'
             '<div style="display:flex;gap:8px;align-items:center">'
-            '<button class="btn ghost small" type="button" '
-            'data-open="add-node-%s">+ %s</button>%s</div></div>'
+            '%s%s</div></div>'
             '%s%s'
             '<dl>'
             '<dt>%s</dt><dd>%s <span class="muted small">(%s: %s)</span></dd>'
@@ -11708,8 +12643,11 @@ def handle_nodes(app, req, conn):
             % (esc(gw["name"]), _gateway_badge(gw, now, lang),
                _approval_badge(gw, lang), owner_label,
                "Gateway" if en else "gateway", gid,
-               gid, "Logical node" if en else "نود",
-               dots_menu(menu_items),
+               ('<button class="btn ghost small" type="button" '
+                'data-open="add-node-%s">+ %s</button>'
+                % (gid, "Logical node" if en else "نود"))
+               if _is_admin_role(req) else "",
+               dots_menu(menu_items) if _is_admin_role(req) else "",
                pending_html, error_html,
                "Status" if en else "وضعیت",
                _gateway_badge(gw, now, lang),
@@ -11782,15 +12720,13 @@ def handle_nodes(app, req, conn):
            "Add gateway" if en else "افزودن سرور نود"),
         lang=lang)
     msg = req.query.get("msg", "")
-    live_refresh = ('<meta http-equiv="refresh" content="15">'
+    live_refresh = (live_refresh_html(15)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
         + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + '<div class="page-head"><div><h1>%s</h1>'
-        '<div class="sub">%s</div></div>'
-        '<button class="btn" type="button" '
-        'data-open="add-gateway-modal">+ %s</button></div>'
+        '<div class="sub">%s</div></div>%s</div>'
         % (t(lang, "nodes"),
            ("Shared gateways and the logical nodes (tenants) on them. "
             "Management is outbound heartbeat; end-user service runs "
@@ -11798,7 +12734,10 @@ def handle_nodes(app, req, conn):
             if en else
             "سرورهای نود و نودهای روی آن‌ها. هر سرور خودش به "
             "پنل وصل می‌شود و تنظیمات را خودکار می‌گیرد."),
-           "Add gateway" if en else "افزودن سرور نود")
+           ('<button class="btn" type="button" '
+            'data-open="add-gateway-modal">+ %s</button>'
+            % ("Add gateway" if en else "افزودن سرور نود"))
+           if _is_admin_role(req) else "")
         + '<div class="stats">%s%s%s%s</div>'
         % (stat("Gateways" if en else "سرورهای نود", len(gateways)),
            stat("Online" if en else "آنلاین", online),
@@ -11809,7 +12748,8 @@ def handle_nodes(app, req, conn):
            '<div class="card"><div class="empty">%s</div></div>' % (
                "No gateway yet. Add one to get its join code." if en else
                "هنوز سرور نودی نیست. یکی اضافه کنید تا کد اتصالش را بگیرید."))
-        + add_gateway_modal + "".join(modals))
+        + ((add_gateway_modal + "".join(modals))
+           if _is_admin_role(req) else ""))
     return respond(req, 200, page(req, t(lang, "nodes"), body,
                                   authed=True, csrf=csrf))
 
@@ -11866,9 +12806,9 @@ def join_code_shown_page(req, gateway, raw_code, rotated=False):
 
 def _nodes_error(req, message, status=400):
     lang = getattr(req, "lang", "en")
-    body = (alert_html("err", message)
-            + '<p><a href="/admin/nodes">%s</a></p>'
-            % ("Back to nodes" if lang == "en" else "بازگشت به نودها"))
+    body = form_error_html(
+        req, message, "/admin/nodes",
+        "Back to nodes" if lang == "en" else "بازگشت به نودها")
     return respond(req, status, page(
         req, t(lang, "nodes"), body, authed=True, csrf=req.csrf_token()))
 
@@ -11902,7 +12842,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.45"
+PANEL_VERSION = "1.0.46"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -12010,8 +12950,11 @@ def panel_update_status(app, conn, force=False, opener=None):
                   "releases/latest" % UPDATE_REPO,
                   "published_at": ""}
     cached["current"] = PANEL_VERSION
+    cached["blacklisted"] = str(cached.get("version") or "") in \
+        _blacklisted_versions(conn)
     cached["available"] = _version_tuple(
-        cached.get("version")) > _version_tuple(PANEL_VERSION)
+        cached.get("version")) > _version_tuple(PANEL_VERSION) \
+        and not cached["blacklisted"]
     cached["checked_at"] = checked
     return cached
 
@@ -12034,25 +12977,46 @@ def _compile_staged_panel(staging):
                     compile(fh.read(), name, "exec")
 
 
+def _is_protected_rel(rel, protected):
+    """True when install-relative ``rel`` is a protected path or
+    lives under a protected directory."""
+    norm = os.path.normpath(rel)
+    for item in protected:
+        item = os.path.normpath(item)
+        if norm == item or norm.startswith(item + os.sep):
+            return True
+    return False
+
+
 def _sync_staged_panel(staging, install_dir, protect=()):
     """Make install_dir match staging exactly (code tree only).
 
     Files the new tree no longer carries are removed, so an
     update cannot leave a deleted module behind and a rollback
     cannot leave an update-added file behind. Skip dirs and
-    protected paths (database, backups) are never touched."""
+    protected paths (database, backups, secrets) are never
+    touched -- neither overwritten by the copy phase nor removed
+    by the delete phase, even when the staged tree (a hostile or
+    mis-packaged zip, or a backup taken while data lived inside
+    the install tree) carries a file at a protected path."""
     import shutil
+    protected = {os.path.normpath(x) for x in protect if x}
     staged = set()
-    for base, _dirs, files in os.walk(staging):
+    for base, dirs, files in os.walk(staging):
+        dirs[:] = [d for d in dirs if d not in _UPDATE_SKIP_DIRS
+                   and not os.path.islink(os.path.join(base, d))]
         for name in files:
             rel = os.path.relpath(os.path.join(base, name), staging)
+            if rel.split(os.sep)[0] in _UPDATE_SKIP_DIRS:
+                continue
+            if _is_protected_rel(rel, protected):
+                continue
             staged.add(rel)
             dst = os.path.join(install_dir, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if os.path.islink(dst):
                 os.remove(dst)
             shutil.copy2(os.path.join(base, name), dst)
-    protected = {os.path.normpath(x) for x in protect if x}
     for base, dirs, files in os.walk(install_dir, topdown=False):
         rel_base = os.path.relpath(base, install_dir)
         top = "" if rel_base == "." else rel_base.split(os.sep)[0]
@@ -12061,7 +13025,7 @@ def _sync_staged_panel(staging, install_dir, protect=()):
         for name in files:
             rel = name if rel_base == "." else os.path.join(
                 rel_base, name)
-            if rel in staged or os.path.normpath(rel) in protected:
+            if rel in staged or _is_protected_rel(rel, protected):
                 continue
             # Only managed release files are deleted: root modules,
             # assets and the shipped docs. Host files (.htaccess,
@@ -12074,46 +13038,473 @@ def _sync_staged_panel(staging, install_dir, protect=()):
                            "BOT-README.fa.md"))
             if not deletable:
                 continue
-            if any(os.path.normpath(rel).startswith(
-                    x + os.sep) for x in protected):
-                continue
             try:
                 os.remove(os.path.join(base, name))
             except OSError:
                 pass
-        if rel_base != ".":
+        if rel_base != "." and not _is_protected_rel(
+                rel_base, protected):
             try:
                 os.rmdir(base)
             except OSError:
                 pass
 
 
+def _rel_inside(full, install_dir):
+    """Install-relative path for ``full``, or None when outside.
+
+    A sibling directory literally named ``..data`` is INSIDE the
+    install tree; only a real ``..`` component escapes it, so the
+    check must not be a bare startswith("..")."""
+    rel = os.path.relpath(os.path.abspath(full),
+                          os.path.abspath(install_dir))
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return None
+    return rel
+
+
 def _update_protected_paths(app, install_dir):
+    """Install-relative paths the updater must never touch: the
+    database (+ WAL/SHM/journal), the backups directory and the
+    bot secret key, wherever they live inside the install tree."""
     protect = []
-    for path in (app.cfg.get("db_path") or "",):
-        if not path:
-            continue
-        full = os.path.abspath(path)
-        rel = os.path.relpath(full, install_dir)
-        if not rel.startswith(".."):
+    db_path = app.cfg.get("db_path") or ""
+    candidates = []
+    if db_path:
+        candidates.append(db_path)
+        candidates += [db_path + suffix for suffix in
+                       ("-wal", "-shm", "-journal")]
+        data_dir = os.path.dirname(os.path.abspath(db_path))
+        candidates.append(os.path.join(data_dir, "backups"))
+        candidates.append(os.path.join(data_dir, "bot-secret.key"))
+    secret_file = (app.cfg.get("bot_secret_key_file") or "").strip()
+    if secret_file:
+        candidates.append(secret_file)
+    for path in candidates:
+        rel = _rel_inside(path, install_dir)
+        if rel and rel != "." and rel not in protect:
             protect.append(rel)
-            protect.append(os.path.join(os.path.dirname(rel),
-                                        "backups"))
     return protect
+
+
+def _update_data_dir(app):
+    return os.path.dirname(os.path.abspath(app.cfg["db_path"]))
+
+
+def _update_backup_dir(app):
+    return os.path.join(_update_data_dir(app), "backups")
+
+
+class _UpdateBusy(Exception):
+    """Another update/rollback already holds the update lock."""
+
+
+class _update_lock:
+    """Exclusive cross-process lock for update/rollback.
+
+    Two Passenger workers (or auto-update racing a manual click)
+    must never sync the code tree at the same time. flock on a
+    lock file next to the DB; O_EXCL fallback where flock is
+    unavailable. Raises _UpdateBusy instead of queueing."""
+
+    def __init__(self, app):
+        self.path = os.path.join(_update_data_dir(app),
+                                 ".rmd-update.lock")
+        self._fh = None
+        self._excl = False
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            self._fh = open(self.path, "a+")
+            try:
+                fcntl.flock(self._fh.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self._fh.close()
+                self._fh = None
+                raise _UpdateBusy()
+        else:
+            try:
+                fd = os.open(self.path + ".excl",
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                raise _UpdateBusy()
+            os.close(fd)
+            self._excl = True
+        return self
+
+    def __exit__(self, *exc):
+        if self._fh is not None:
+            try:
+                import fcntl
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            self._fh.close()
+            self._fh = None
+        if self._excl:
+            self._excl = False
+            try:
+                os.remove(self.path + ".excl")
+            except OSError:
+                pass
+        return False
+
+
+def _blacklisted_versions(conn):
+    try:
+        value = json.loads(get_setting(
+            conn, "panel_update_blacklist", "") or "[]")
+    except Exception:
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def _blacklist_version(conn, version):
+    """Remember a version that failed to install, so auto-update
+    (and the banner) never retry the same broken release. The
+    admin can clear it from the update page to retry manually."""
+    version = str(version or "").strip()
+    if not version:
+        return
+    versions = _blacklisted_versions(conn)
+    if version not in versions:
+        versions.append(version)
+        set_setting(conn, "panel_update_blacklist",
+                    json.dumps(versions[-20:]))
+    conn.commit()
+
+
+def _valid_update_backup(path, require_core=True):
+    """A backup zip is selectable only when it is complete: a
+    readable zip, CRC-clean, carrying every core module and each
+    core module compiling. A half-written zip from a killed
+    update must never be chosen for rollback.
+
+    require_core=False only checks zip integrity; it is used at
+    creation time so updating an already-broken install (a core
+    module missing) is not blocked by its own backup."""
+    import zipfile
+    try:
+        if not path or os.path.getsize(path) == 0:
+            return False
+        with zipfile.ZipFile(path) as zf:
+            if zf.testzip() is not None:
+                return False
+            if require_core:
+                names = {info.filename.replace("\\", "/")
+                         for info in zf.infolist()}
+                for name in _UPDATE_CORE_MODULES:
+                    if name not in names:
+                        return False
+                    compile(zf.read(name).decode("utf-8"), name,
+                            "exec")
+        return True
+    except Exception:
+        return False
+
+
+def _update_backup_candidates(app):
+    backup_dir = _update_backup_dir(app)
+    try:
+        names = [n for n in os.listdir(backup_dir)
+                 if n.startswith("rmd-panel-backup-")
+                 and n.endswith(".zip")]
+    except OSError:
+        return []
+    paths = [os.path.join(backup_dir, n) for n in names]
+
+    def sort_key(path):
+        try:
+            return (os.path.getmtime(path), os.path.basename(path))
+        except OSError:
+            return (0, os.path.basename(path))
+
+    return sorted(paths, key=sort_key, reverse=True)
+
+
+def latest_update_backup(app):
+    """Newest VALID pre-update backup zip path, or "".
+
+    Falls back past incomplete/corrupt backups to the newest one
+    that actually validates instead of selecting a broken zip."""
+    for path in _update_backup_candidates(app):
+        if _valid_update_backup(path):
+            return path
+    return ""
+
+
+def _prune_update_backups(app, keep_path=""):
+    """Delete incomplete backups and all but the kept one.
+
+    Only called under the update lock after a successful
+    update/rollback, so exactly one (valid) backup remains on
+    the host; an invalid kept candidate is never pruned-to."""
+    for path in _update_backup_candidates(app):
+        if keep_path and os.path.abspath(path) == \
+                os.path.abspath(keep_path):
+            continue
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _create_update_backup(app, install_dir):
+    """Snapshot the current code tree into a uniquely named zip.
+
+    The backup never contains itself, older backups, the
+    database/secrets or skip dirs, even when the data directory
+    lives inside the install tree. On any failure the partial
+    zip is deleted, so an incomplete backup is never left behind
+    to be selected later. Returns the backup path."""
+    import zipfile
+    backup_dir = _update_backup_dir(app)
+    os.makedirs(backup_dir, exist_ok=True)
+    backup_path = ""
+    for _attempt in range(20):
+        candidate = os.path.join(
+            backup_dir, "rmd-panel-backup-%d-%d-%s.zip" % (
+                app.now(), os.getpid(), secrets.token_hex(3)))
+        try:
+            fd = os.open(candidate,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        backup_path = candidate
+        break
+    if not backup_path:
+        raise OSError("could not allocate a unique backup name")
+    protected = _update_protected_paths(app, install_dir)
+    backup_rel = _rel_inside(backup_dir, install_dir)
+    try:
+        with zipfile.ZipFile(backup_path, "w",
+                             zipfile.ZIP_DEFLATED) as zf:
+            for base, dirs, files in os.walk(install_dir):
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in _UPDATE_SKIP_DIRS
+                    and not os.path.islink(os.path.join(base, d))
+                    and not _is_protected_rel(
+                        os.path.relpath(os.path.join(base, d),
+                                        install_dir), protected)
+                    and (not backup_rel or os.path.relpath(
+                        os.path.join(base, d), install_dir)
+                        != backup_rel)]
+                for name in files:
+                    full = os.path.join(base, name)
+                    rel = os.path.relpath(full, install_dir)
+                    if os.path.islink(full):
+                        continue
+                    if os.path.abspath(full) == \
+                            os.path.abspath(backup_path):
+                        continue  # never back up the backup itself
+                    if backup_rel and _is_protected_rel(
+                            rel, [backup_rel]):
+                        continue
+                    if _is_protected_rel(rel, protected):
+                        continue
+                    zf.write(full, rel)
+        if not _valid_update_backup(backup_path,
+                                    require_core=False):
+            raise ValueError("backup validation failed")
+    except Exception:
+        try:
+            os.remove(backup_path)
+        except OSError:
+            pass
+        raise
+    return backup_path
+
+
+def _extract_update_zip(payload_or_path, staging, strip_prefix=""):
+    """Extract a zip into staging with path checks. Returns the
+    total expanded size. Protected/skip entries are the caller's
+    sync-phase concern; traversal entries are dropped here."""
+    import io
+    import zipfile
+    if isinstance(payload_or_path, (bytes, bytearray)):
+        source = io.BytesIO(bytes(payload_or_path))
+    else:
+        source = payload_or_path
+    with zipfile.ZipFile(source) as zf:
+        total = sum(info.file_size for info in zf.infolist())
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in name.split("/"):
+                continue  # never extract outside staging
+            if strip_prefix:
+                if not name.startswith(strip_prefix):
+                    continue
+                name = name[len(strip_prefix):]
+            if not name or name.split("/")[0] in _UPDATE_SKIP_DIRS:
+                continue
+            target = os.path.join(staging, name)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if not name.endswith("/"):
+                with open(target, "wb") as fh:
+                    fh.write(zf.read(info))
+    return total
+
+
+def _staged_panel_version(staging):
+    """PANEL_VERSION declared by the staged app.py, read with ast
+    (never executed), or "" when absent/not a plain string."""
+    import ast
+    try:
+        with open(os.path.join(staging, "app.py"),
+                  encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+    except Exception:
+        return ""
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "PANEL_VERSION"
+                for t in node.targets):
+            if isinstance(node.value, ast.Constant) and \
+                    isinstance(node.value.value, str):
+                return node.value.value
+    return ""
+
+
+def _verify_staged_panel(app, conn, staging, expected_version):
+    """Import the staged panel and run its DB migration on a COPY
+    of the live database, before anything is synced.
+
+    Runs in a subprocess so a broken/hanging new version cannot
+    take the running panel down with it, and on a throwaway copy
+    so a destructive migration is caught before it ever touches
+    the real DB. Raises ValueError with a short reason."""
+    import subprocess
+    import sys
+    import tempfile
+    declared = _staged_panel_version(staging)
+    if not declared:
+        raise ValueError("staged app.py declares no PANEL_VERSION")
+    if _version_tuple(declared) != _version_tuple(expected_version):
+        raise ValueError(
+            "zip PANEL_VERSION %s does not match release %s"
+            % (declared, expected_version))
+    tmp = tempfile.mkdtemp(prefix="rmd-migrate-check-")
+    try:
+        db_copy = os.path.join(tmp, "panel-copy.db")
+        try:
+            dest = sqlite3.connect(db_copy)
+            try:
+                conn.backup(dest)
+            finally:
+                dest.close()
+        except Exception:
+            import shutil
+            shutil.copyfile(app.cfg["db_path"], db_copy)
+        script = (
+            "import os, sqlite3, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import app as staged\n"
+            "if str(getattr(staged, 'PANEL_VERSION', '')) != "
+            "sys.argv[3]:\n"
+            "    raise SystemExit('imported PANEL_VERSION mismatch')\n"
+            "migrate = getattr(staged, 'migrate_db', None)\n"
+            "if migrate is None:\n"
+            "    raise SystemExit('staged panel has no migrate_db')\n"
+            "conn = sqlite3.connect(sys.argv[2])\n"
+            "conn.row_factory = sqlite3.Row\n"
+            "migrate(conn)\n"
+            "conn.commit()\n"
+            "row = conn.execute('PRAGMA integrity_check').fetchone()\n"
+            "if not row or row[0] != 'ok':\n"
+            "    raise SystemExit('integrity_check failed')\n"
+            "conn.close()\n")
+        env = {"PATH": os.environ.get("PATH", ""),
+               "PYTHONDONTWRITEBYTECODE": "1",
+               "PYTHONNOUSERSITE": "1"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script, staging, db_copy,
+             declared],
+            capture_output=True, text=True, timeout=90,
+            cwd=staging, env=env)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            detail = detail.splitlines()[-1] if detail else \
+                "exit %d" % proc.returncode
+            raise ValueError(
+                "staged import/migration check failed: %s"
+                % detail[:300])
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _restore_backup_zip(app, backup_path, install_dir):
+    """Sync a backup zip over install_dir (protected paths kept).
+    Raises on failure -- callers must not swallow it."""
+    import shutil
+    import tempfile
+    staging = tempfile.mkdtemp(prefix="rmd-restore-")
+    try:
+        total = _extract_update_zip(backup_path, staging)
+        if total > 200 * 1024 * 1024:
+            raise ValueError("backup expands too large")
+        _compile_staged_panel(staging)
+        _sync_staged_panel(
+            staging, install_dir,
+            _update_protected_paths(app, install_dir))
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _touch_restart(app, install_dir):
+    try:
+        os.makedirs(os.path.join(install_dir, "tmp"), exist_ok=True)
+        with open(os.path.join(install_dir, "tmp", "restart.txt"),
+                  "w") as fh:
+            fh.write(str(app.now()))
+    except OSError:
+        pass
 
 
 def apply_panel_update(app, conn, opener=None, install_dir=None):
     """Download, verify, back up, install, rollback on failure.
 
     Only code files from the official zip are replaced; panel-data
-    (database/settings) is never touched. Returns (ok, message).
+    (database/settings) is never touched. The staged tree must
+    declare the release version, import cleanly and migrate a
+    copy of the live DB before the sync starts. A version that
+    fails is blacklisted so it is not retried automatically, and
+    a failed rollback is reported as such, never as success.
+    Returns (ok, message).
     """
     import hashlib
     import shutil
     import tempfile
-    import zipfile
+    try:
+        with _update_lock(app):
+            return _apply_panel_update_locked(
+                app, conn, opener=opener, install_dir=install_dir)
+    except _UpdateBusy:
+        return False, ("آپدیت یا برگشت دیگری همین حالا در حال "
+                       "انجام است؛ چند لحظه بعد دوباره تلاش کنید.")
+
+
+def _apply_panel_update_locked(app, conn, opener=None,
+                               install_dir=None):
+    import hashlib
+    import shutil
+    import tempfile
     status = panel_update_status(app, conn, force=True,
                                  opener=opener)
+    if status.get("blacklisted"):
+        return False, ("نسخه %s قبلاً خراب نصب شد و در لیست سیاه "
+                       "است؛ آپدیت خودکار آن را دوباره نصب "
+                       "نمی‌کند. برای تلاش دستی، اول آن را از "
+                       "لیست سیاه در همین صفحه بردارید."
+                       % status.get("version"))
     if not status.get("available"):
         return False, "نسخه تازه‌ای نیست؛ پنل به‌روز است."
     if not status.get("sha256"):
@@ -12136,100 +13527,46 @@ def apply_panel_update(app, conn, opener=None, install_dir=None):
     if hashlib.sha256(payload).hexdigest() != status["sha256"]:
         return False, ("SHA256 زیپ با چک‌سام رسمی یکی نیست؛ "
                        "آپدیت متوقف شد و چیزی تغییر نکرد.")
-    data_dir = os.path.dirname(os.path.abspath(
-        app.cfg["db_path"]))
-    backup_dir = os.path.join(data_dir, "backups")
-    os.makedirs(backup_dir, exist_ok=True)
-    backup_path = os.path.join(
-        backup_dir, "rmd-panel-backup-%d.zip" % app.now())
-    skip = ("__pycache__", "panel-data", "tmp")
     try:
-        with zipfile.ZipFile(backup_path, "w",
-                             zipfile.ZIP_DEFLATED) as zf:
-            for base, dirs, files in os.walk(install_dir):
-                dirs[:] = [d for d in dirs if d not in skip]
-                for name in files:
-                    full = os.path.join(base, name)
-                    zf.write(full, os.path.relpath(
-                        full, install_dir))
+        backup_path = _create_update_backup(app, install_dir)
     except Exception:
         return False, "بکاپ قبل از آپدیت ساخته نشد؛ آپدیت متوقف شد."
     staging = tempfile.mkdtemp(prefix="rmd-update-")
     try:
-        import io
-        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
-            if sum(info.file_size for info in zf.infolist()) > \
-                    100 * 1024 * 1024:
-                raise ValueError("update zip expands too large")
-            for info in zf.infolist():
-                name = info.filename.replace("\\", "/")
-                if name.startswith("/") or ".." in \
-                        name.split("/"):
-                    continue  # never extract outside staging
-                if not name.startswith("panel-host/"):
-                    continue
-                rel = name[len("panel-host/"):]
-                if not rel or rel.split("/")[0] in skip:
-                    continue
-                target = os.path.join(staging, rel)
-                os.makedirs(os.path.dirname(target),
-                            exist_ok=True)
-                if not name.endswith("/"):
-                    with open(target, "wb") as fh:
-                        fh.write(zf.read(info))
+        total = _extract_update_zip(payload, staging,
+                                    strip_prefix="panel-host/")
+        if total > 100 * 1024 * 1024:
+            raise ValueError("update zip expands too large")
         _compile_staged_panel(staging)
+        _verify_staged_panel(app, conn, staging, status["version"])
         _sync_staged_panel(
             staging, install_dir,
             _update_protected_paths(app, install_dir))
-    except Exception:
+    except Exception as exc:
         # Rollback from the pre-update backup, removing any file
-        # the failed update added.
+        # the failed update added. A rollback failure is reported
+        # plainly -- never swallowed behind a success message.
+        _blacklist_version(conn, status.get("version"))
         try:
-            restore_dir = tempfile.mkdtemp(prefix="rmd-restore-")
-            try:
-                with zipfile.ZipFile(backup_path) as zf:
-                    for info in zf.infolist():
-                        name = info.filename.replace("\\", "/")
-                        if name.startswith("/") or ".." in \
-                                name.split("/"):
-                            continue
-                        if not name or name.split("/")[0] in skip:
-                            continue
-                        target = os.path.join(restore_dir, name)
-                        os.makedirs(os.path.dirname(target),
-                                    exist_ok=True)
-                        if not name.endswith("/"):
-                            with open(target, "wb") as fh:
-                                fh.write(zf.read(info))
-                _sync_staged_panel(
-                    restore_dir, install_dir,
-                    _update_protected_paths(app, install_dir))
-            finally:
-                shutil.rmtree(restore_dir, ignore_errors=True)
-        except Exception:
-            pass
-        return False, ("آپدیت خراب شد و به نسخه قبلی برگشت "
-                       "(rollback). بکاپ: %s"
-                       % os.path.basename(backup_path))
+            _restore_backup_zip(app, backup_path, install_dir)
+        except Exception as rollback_exc:
+            return False, ("آپدیت خراب شد (%s) و برگشت خودکار هم "
+                           "ناموفق بود (%s). پنل ممکن است نیمه‌کاره "
+                           "باشد؛ بکاپ %s را دستی برگردانید و "
+                           "Python App را Restart کنید."
+                           % (exc, rollback_exc,
+                              os.path.basename(backup_path)))
+        _touch_restart(app, install_dir)
+        return False, ("آپدیت خراب شد (%s) و به نسخه قبلی برگشت "
+                       "(rollback). نسخه %s در لیست سیاه رفت تا "
+                       "دوباره خودکار نصب نشود. بکاپ: %s"
+                       % (exc, status.get("version"),
+                          os.path.basename(backup_path)))
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    # Keep only the newest backup.
-    for name in os.listdir(backup_dir):
-        if name.startswith("rmd-panel-backup-") and \
-                name != os.path.basename(backup_path):
-            try:
-                os.remove(os.path.join(backup_dir, name))
-            except OSError:
-                pass
-    # Ask Passenger (cPanel Python App) to restart.
-    try:
-        os.makedirs(os.path.join(install_dir, "tmp"),
-                    exist_ok=True)
-        with open(os.path.join(install_dir, "tmp",
-                               "restart.txt"), "w") as fh:
-            fh.write(str(app.now()))
-    except OSError:
-        pass
+    # Keep only the newest (validated) backup.
+    _prune_update_backups(app, keep_path=backup_path)
+    _touch_restart(app, install_dir)
     set_setting(conn, "panel_update_latest", "")
     set_setting(conn, "panel_update_checked_at", 0)
     conn.commit()
@@ -12239,31 +13576,25 @@ def apply_panel_update(app, conn, opener=None, install_dir=None):
                   % status["version"])
 
 
-def latest_update_backup(app):
-    """Newest pre-update backup zip path, or ""."""
-    data_dir = os.path.dirname(os.path.abspath(app.cfg["db_path"]))
-    backup_dir = os.path.join(data_dir, "backups")
-    try:
-        names = [n for n in os.listdir(backup_dir)
-                 if n.startswith("rmd-panel-backup-")
-                 and n.endswith(".zip")]
-    except OSError:
-        return ""
-    if not names:
-        return ""
-    return os.path.join(backup_dir, sorted(names)[-1])
-
-
 def rollback_panel_update(app, conn, install_dir=None):
-    """Manually restore the newest pre-update backup zip.
+    """Manually restore the newest valid pre-update backup zip.
 
-    Only code files are restored (panel-data/database untouched);
-    entries are path-checked and the core modules compile-checked
-    in staging before anything is copied over. Returns (ok, msg).
+    A snapshot of the CURRENT tree is taken first, so the
+    rollback itself can be undone and a half-finished rollback
+    sync can be restored; errors are reported, never swallowed.
+    Only code files are restored (database/secrets untouched).
+    Returns (ok, msg).
     """
-    import shutil
-    import tempfile
-    import zipfile
+    try:
+        with _update_lock(app):
+            return _rollback_panel_update_locked(
+                app, conn, install_dir=install_dir)
+    except _UpdateBusy:
+        return False, ("آپدیت یا برگشت دیگری همین حالا در حال "
+                       "انجام است؛ چند لحظه بعد دوباره تلاش کنید.")
+
+
+def _rollback_panel_update_locked(app, conn, install_dir=None):
     backup_path = latest_update_backup(app)
     if not backup_path:
         return False, ("بکاپ آپدیت قبلی پیدا نشد؛ برگشت دستی "
@@ -12272,49 +13603,40 @@ def rollback_panel_update(app, conn, install_dir=None):
         os.path.abspath(__file__))
     if not os.access(install_dir, os.W_OK):
         return False, "پوشه پنل قابل نوشتن نیست؛ برگشت ممکن نیست."
-    skip = ("__pycache__", "panel-data", "tmp")
-    staging = tempfile.mkdtemp(prefix="rmd-rollback-")
+    # Snapshot the current tree before touching anything.
     try:
-        with zipfile.ZipFile(backup_path) as zf:
-            if sum(info.file_size for info in zf.infolist()) > \
-                    200 * 1024 * 1024:
-                return False, "بکاپ حجم غیرعادی دارد؛ برگشت متوقف شد."
-            for info in zf.infolist():
-                name = info.filename.replace("\\", "/")
-                if name.startswith("/") or ".." in name.split("/"):
-                    continue
-                if not name or name.split("/")[0] in skip:
-                    continue
-                target = os.path.join(staging, name)
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                if not name.endswith("/"):
-                    with open(target, "wb") as fh:
-                        fh.write(zf.read(info))
-        try:
-            _compile_staged_panel(staging)
-        except Exception as exc:
-            return False, ("بکاپ ناقص یا خراب است (%s)؛ چیزی "
-                           "تغییر نکرد." % exc)
-        _sync_staged_panel(
-            staging, install_dir,
-            _update_protected_paths(app, install_dir))
+        snapshot_path = _create_update_backup(app, install_dir)
     except Exception as exc:
-        return False, "برگشت ناموفق بود: %s" % exc
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        return False, ("اسنپ‌شات وضعیت فعلی ساخته نشد (%s)؛ "
+                       "برگشت انجام نشد و چیزی تغییر نکرد." % exc)
     try:
-        os.makedirs(os.path.join(install_dir, "tmp"), exist_ok=True)
-        with open(os.path.join(install_dir, "tmp", "restart.txt"),
-                  "w") as fh:
-            fh.write(str(app.now()))
-    except OSError:
-        pass
+        _restore_backup_zip(app, backup_path, install_dir)
+    except Exception as exc:
+        try:
+            _restore_backup_zip(app, snapshot_path, install_dir)
+        except Exception as restore_exc:
+            return False, ("برگشت ناموفق بود (%s) و بازگردانی "
+                           "وضعیت فعلی هم ناموفق بود (%s). بکاپ "
+                           "وضعیت فعلی: %s؛ دستی برگردانید و "
+                           "Restart کنید."
+                           % (exc, restore_exc,
+                              os.path.basename(snapshot_path)))
+        return False, ("برگشت ناموفق بود: %s — وضعیت فعلی "
+                       "بازگردانی شد و چیزی از دست نرفت." % exc)
+    # The pre-rollback snapshot becomes the one kept backup, so
+    # this rollback can itself be undone.
+    _prune_update_backups(app, keep_path=snapshot_path)
+    _touch_restart(app, install_dir)
     set_setting(conn, "panel_update_latest", "")
     set_setting(conn, "panel_update_checked_at", 0)
     conn.commit()
-    return True, ("✅ پنل به بکاپ قبل از آپدیت برگشت (%s). اگر صفحه "
-                  "عوض نشد، Python App را در cPanel یک بار Restart "
-                  "کنید." % os.path.basename(backup_path))
+    return True, ("✅ پنل به بکاپ قبل از آپدیت برگشت (%s). "
+                  "اسنپ‌شات وضعیت قبل از برگشت نگه داشته شد "
+                  "(%s) تا برگشت قابل خنثی‌کردن باشد. اگر صفحه "
+                  "عوض نشد، Python App را در cPanel یک بار "
+                  "Restart کنید."
+                  % (os.path.basename(backup_path),
+                     os.path.basename(snapshot_path)))
 
 
 def handle_panel_update(app, req, conn):
@@ -12325,98 +13647,200 @@ def handle_panel_update(app, req, conn):
         action = (req.form.get("action") or "").strip()
         if action == "check":
             panel_update_status(app, conn, force=True)
-            message = "بررسی نسخه انجام شد."
+            message = ("Version check done." if en
+                       else "بررسی نسخه انجام شد.")
         elif action == "apply":
             _ok, message = apply_panel_update(app, conn)
+        elif action == "unblacklist":
+            set_setting(conn, "panel_update_blacklist", "[]")
+            conn.commit()
+            message = ("Blacklist cleared; the version can be "
+                       "installed again." if en else
+                       "لیست سیاه پاک شد؛ نسخه دوباره قابل نصب است.")
         elif action == "auto-toggle":
             set_setting(conn, "auto_update_enabled",
                         "1" if req.form.get("auto_update_enabled")
                         else "0")
             conn.commit()
-            message = ("آپدیت خودکار فعال شد؛ در بررسی دوره‌ای "
-                       "ریلیز رسمی نصب می‌شود."
-                       if req.form.get("auto_update_enabled")
-                       else "آپدیت خودکار خاموش شد.")
+            if req.form.get("auto_update_enabled"):
+                message = ("Auto-update enabled; the official "
+                           "release installs on the periodic check."
+                           if en else
+                           "آپدیت خودکار فعال شد؛ در بررسی دوره‌ای "
+                           "ریلیز رسمی نصب می‌شود.")
+            else:
+                message = ("Auto-update disabled." if en
+                           else "آپدیت خودکار خاموش شد.")
         elif action == "rollback":
             _ok, message = rollback_panel_update(app, conn)
     status = panel_update_status(app, conn)
     csrf = req.csrf_token()
     avail = bool(status.get("available"))
-    head = ("⬆ آپدیت تازه پنل: نسخه %s" % esc(status["version"])
-            if avail else "✅ پنل به‌روز است")
+    blacklisted = bool(status.get("blacklisted"))
+    latest = status.get("version") or PANEL_VERSION
+    backup = latest_update_backup(app)
+    if avail:
+        head = ("⬆ Panel update available: version %s"
+                % fa_digits(latest, lang) if en else
+                "⬆ آپدیت تازه پنل: نسخه %s" % fa_digits(latest, lang))
+    elif blacklisted:
+        head = ("⛔ Version %s failed before and is blacklisted"
+                % fa_digits(latest, lang) if en else
+                "⛔ نسخه %s قبلاً خراب نصب شد و در لیست سیاه است"
+                % fa_digits(latest, lang))
+    else:
+        head = "✅ Panel is up to date" if en else "✅ پنل به‌روز است"
+    apply_button = ""
+    if avail:
+        apply_button = (
+            '<button class="btn" name="action" value="apply"%s>'
+            '⬆ %s</button>' % (
+                confirm_attrs(
+                    "Install the update with backup and SHA256 "
+                    "verification?" if en else
+                    "آپدیت خودکار با بکاپ و بررسی SHA256 انجام شود؟",
+                    "Update panel?" if en else "آپدیت پنل؟",
+                    "Update" if en else "آپدیت"),
+                "Safe auto-update" if en else "آپدیت خودکار امن"))
+    blacklist_html = ""
+    if blacklisted:
+        blacklist_html = (
+            '<p class="muted small">%s</p>'
+            '<form method="post" action="/admin/update">%s'
+            '<button class="btn ghost small" name="action" '
+            'value="unblacklist">%s</button></form>' % (
+                "Auto-update will not retry this version. Clear "
+                "the blacklist only if you want to try it again "
+                "manually." if en else
+                "آپدیت خودکار این نسخه را دوباره نصب نمی‌کند. "
+                "فقط اگر می‌خواهید دستی دوباره تلاش کنید، آن را "
+                "از لیست سیاه بردارید.",
+                csrf_field(csrf),
+                "Clear blacklist" if en else "برداشتن از لیست سیاه"))
+    rollback_html = (
+        '<form method="post" action="/admin/update">%s'
+        '<button class="btn danger small" name="action" '
+        'value="rollback"%s>↩ %s (%s)</button></form>' % (
+            csrf_field(csrf),
+            confirm_attrs(
+                "Roll back to the pre-update backup?" if en else
+                "به بکاپ قبل از آپدیت برگردیم؟",
+                "Roll back?" if en else "برگشت؟",
+                "Roll back" if en else "برگشت", danger=True),
+            "Roll back to the previous backup" if en else
+            "برگشت به بکاپ آپدیت قبلی",
+            esc(os.path.basename(backup)))) if backup else (
+        '<p class="muted small">%s</p>' % (
+            "No previous update backup; manual rollback is not "
+            "available." if en else
+            "بکاپ آپدیت قبلی وجود ندارد؛ برگشت دستی ممکن نیست."))
+    safety_items = (
+        "<li>The zip downloads only from the official GitHub "
+        "release.</li>"
+        "<li>SHA256 is verified; a mismatch changes nothing.</li>"
+        "<li>The staged version must match the release, import "
+        "cleanly and migrate a copy of the database first.</li>"
+        "<li>A backup of the panel files is taken before the "
+        "update (only the newest valid backup is kept).</li>"
+        "<li><span class=\"mono\">panel-data</span>, settings and "
+        "the database are never touched.</li>"
+        "<li>A failed install rolls back automatically and the "
+        "broken version is blacklisted.</li>") if en else (
+        "<li>زیپ فقط از ریلیز رسمی GitHub دانلود می‌شود.</li>"
+        "<li>SHA256 زیپ با چک‌سام رسمی بررسی می‌شود؛ یکی "
+        "نباشد چیزی تغییر نمی‌کند.</li>"
+        "<li>نسخهٔ داخل زیپ باید با ریلیز یکی باشد، سالم "
+        "import شود و مهاجرت دیتابیس اول روی کپی دیتابیس "
+        "تست می‌شود.</li>"
+        "<li>قبل از آپدیت از فایل‌های پنل بکاپ گرفته می‌شود "
+        "(فقط آخرین بکاپ معتبر می‌ماند).</li>"
+        "<li><span class=\"mono\">panel-data</span> و تنظیمات و "
+        "دیتابیس دست نمی‌خورند.</li>"
+        "<li>اگر نصب خراب شود، خودکار به نسخه قبلی برمی‌گردد "
+        "(rollback) و نسخهٔ خراب در لیست سیاه می‌رود.</li>")
+    manual_items = (
+        "<li>Back up the panel folder and "
+        "<span class=\"mono\">panel-data</span>.</li>"
+        "<li>Download the official zip and compare its SHA256 "
+        "with the value above.</li>"
+        "<li>In the host File Manager, extract the zip over the "
+        "app folder; do not delete "
+        "<span class=\"mono\">panel-data</span>.</li>"
+        "<li>Restart the app in cPanel → Setup Python App.</li>"
+        "<li>If anything is wrong, restore the backup and "
+        "restart again.</li>") if en else (
+        "<li>از پوشه پنل و <span class=\"mono\">panel-data"
+        "</span> بکاپ بگیرید.</li>"
+        "<li>زیپ رسمی را از لینک بالا دانلود کنید و SHA256 "
+        "آن را با مقدار بالا مقایسه کنید.</li>"
+        "<li>در File Manager هاست، زیپ را روی پوشه اپ Extract "
+        "کنید؛ <span class=\"mono\">panel-data</span> را حذف "
+        "نکنید.</li>"
+        "<li>در cPanel ← Setup Python App دکمه Restart را "
+        "بزنید.</li>"
+        "<li>اگر مشکلی بود، بکاپ را برگردانید و دوباره "
+        "Restart کنید.</li>")
     body = (
-        '<div class="page-head"><h1>⬆ آپدیت پنل مستر</h1></div>'
+        '<div class="page-head"><h1>⬆ %s</h1></div>'
+        % ("Master panel update" if en else "آپدیت پنل مستر")
         + (alert_html("ok", message) if message else "")
         + '<div class="card"><h2>%s</h2>'
-          '<p>نسخه فعلی: <b>%s</b> · آخرین نسخه رسمی: <b>%s</b></p>'
-          '%s'
+          '<p>%s: <b title="%s">%s</b> · %s: '
+          '<b title="%s">%s</b></p>%s%s'
           '<form method="post" action="/admin/update">%s'
           '<button class="btn" name="action" value="check">'
-          '🔄 بررسی نسخه تازه</button> %s</form>'
-          '<p class="muted small">منبع رسمی: <a href="%s" '
+          '🔄 %s</button> %s</form>'
+          '<p class="muted small">%s: <a href="%s" '
           'target="_blank" rel="noopener">GitHub Releases</a>%s'
           '</p></div>'
-        % (esc(head), esc(PANEL_VERSION),
-           esc(status.get("version") or PANEL_VERSION),
-           ('<p>SHA256 زیپ رسمی: <span class="mono">%s</span></p>'
-            % esc(status["sha256"])) if status.get("sha256")
+        % (esc(head),
+           "Current version" if en else "نسخه فعلی",
+           esc(PANEL_VERSION), esc(fa_digits(PANEL_VERSION, lang)),
+           "Latest official version" if en else "آخرین نسخه رسمی",
+           esc(latest), esc(fa_digits(latest, lang)),
+           ('<p>%s: <span class="mono">%s</span></p>' % (
+               "Official zip SHA256" if en else "SHA256 زیپ رسمی",
+               esc(status["sha256"]))) if status.get("sha256")
            else "",
+           blacklist_html,
            csrf_field(csrf),
-           ('<button class="btn" name="action" value="apply" '
-            'onclick="return confirm(\'آپدیت خودکار با بکاپ و '
-            'بررسی SHA256 انجام شود؟\')">⬆ آپدیت خودکار امن'
-            '</button>' if avail else ""),
+           "Check for updates" if en else "بررسی نسخه تازه",
+           apply_button,
+           "Official source" if en else "منبع رسمی",
            esc(status.get("release_url") or ""),
-           (' · <a href="%s">دانلود زیپ رسمی</a>'
-            % esc(status["zip_url"]))
+           (' · <a href="%s">%s</a>' % (
+               esc(status["zip_url"]),
+               "Download official zip" if en else
+               "دانلود زیپ رسمی"))
            if status.get("zip_url") else "")
-        + '<div class="card"><h2>آپدیت خودکار چطور امن است؟</h2>'
-          '<ol>'
-          '<li>زیپ فقط از ریلیز رسمی GitHub دانلود می‌شود.</li>'
-          '<li>SHA256 زیپ با چک‌سام رسمی بررسی می‌شود؛ یکی '
-          'نباشد چیزی تغییر نمی‌کند.</li>'
-          '<li>قبل از آپدیت از فایل‌های پنل بکاپ گرفته می‌شود '
-          '(فقط آخرین بکاپ می‌ماند).</li>'
-          '<li><span class="mono">panel-data</span> و تنظیمات و '
-          'دیتابیس دست نمی‌خورند.</li>'
-          '<li>اگر نصب خراب شود، خودکار به نسخه قبلی برمی‌گردد '
-          '(rollback).</li></ol></div>'
-        + ('<div class="card"><h2>آپدیت خودکار و برگشت دستی</h2>'
-           '<form method="post" action="/admin/update">%s'
-           '<label class="check"><input type="checkbox" '
-           'name="auto_update_enabled"%s> آپدیت خودکار پنل</label> '
-           '<button class="btn ghost small" name="action" '
-           'value="auto-toggle">ذخیره</button></form>'
-           '<p class="muted small">دوره‌ای بررسی می‌شود و فقط '
-           'ریلیز رسمی با چک‌سام نصب می‌شود.</p>%s</div>'
-           % (csrf_field(csrf),
-              " checked" if get_bool_setting(
-                  conn, "auto_update_enabled", False) else "",
-              ('<form method="post" action="/admin/update">%s'
-               '<button class="btn danger small" name="action" '
-               'value="rollback" onclick="return confirm('
-               '\'به بکاپ قبل از آپدیت برگردیم؟\')">'
-               '↩ برگشت به بکاپ آپدیت قبلی (%s)</button></form>'
-               % (csrf_field(csrf),
-                  esc(os.path.basename(latest_update_backup(app)))))
-              if latest_update_backup(app) else
-              '<p class="muted small">بکاپ آپدیت قبلی وجود ندارد؛ '
-              'برگشت دستی ممکن نیست.</p>'))
-        + '<div class="card"><h2>اگر آپدیت خودکار ممکن نبود '
-          '(دستی)</h2><ol>'
-          '<li>از پوشه پنل و <span class="mono">panel-data'
-          '</span> بکاپ بگیرید.</li>'
-          '<li>زیپ رسمی را از لینک بالا دانلود کنید و SHA256 '
-          'آن را با مقدار بالا مقایسه کنید.</li>'
-          '<li>در File Manager هاست، زیپ را روی پوشه اپ Extract '
-          'کنید؛ <span class="mono">panel-data</span> را حذف '
-          'نکنید.</li>'
-          '<li>در cPanel ← Setup Python App دکمه Restart را '
-          'بزنید.</li>'
-          '<li>اگر مشکلی بود، بکاپ را برگردانید و دوباره '
-          'Restart کنید.</li></ol></div>')
-    return respond(req, 200, page(req, "آپدیت پنل", body,
-                                  authed=True, csrf=csrf))
+        + '<div class="card"><h2>%s</h2><ol>%s</ol></div>' % (
+            "How is auto-update safe?" if en else
+            "آپدیت خودکار چطور امن است؟", safety_items)
+        + '<div class="card"><h2>%s</h2>'
+          '<form method="post" action="/admin/update">%s'
+          '<label class="check"><input type="checkbox" '
+          'name="auto_update_enabled"%s> %s</label> '
+          '<button class="btn ghost small" name="action" '
+          'value="auto-toggle">%s</button></form>'
+          '<p class="muted small">%s</p>%s</div>'
+          % ("Auto-update and manual rollback" if en else
+             "آپدیت خودکار و برگشت دستی",
+             csrf_field(csrf),
+             " checked" if get_bool_setting(
+                 conn, "auto_update_enabled", False) else "",
+             "Auto-update the panel" if en else "آپدیت خودکار پنل",
+             "Save" if en else "ذخیره",
+             "Checked periodically; only the official release "
+             "with a verified checksum installs." if en else
+             "دوره‌ای بررسی می‌شود و فقط ریلیز رسمی با چک‌سام "
+             "نصب می‌شود.",
+             rollback_html)
+        + '<div class="card"><h2>%s</h2><ol>%s</ol></div>' % (
+            "If auto-update is not possible (manual)" if en else
+            "اگر آپدیت خودکار ممکن نبود (دستی)", manual_items))
+    return respond(req, 200, page(
+        req, "Panel update" if en else "آپدیت پنل", body,
+        authed=True, csrf=csrf))
 
 
 
@@ -12430,7 +13854,10 @@ def fetch_latest_release_update(arch, opener=None):
     agent still downloads and verifies the checksum itself and the
     staged update rolls back on a failed health check.
     """
-    arch = arch if arch in ("amd64", "arm64") else "amd64"
+    if arch not in ("amd64", "arm64"):
+        # Unknown arch must not silently fetch the amd64 binary
+        # for an arm node (or vice versa).
+        return None
     asset = "rmd-panel-linux-" + arch
     open_url = opener or (
         lambda url: urllib.request.urlopen(
@@ -12604,6 +14031,14 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         return redirect(
             req, "/admin/nodes?msg=gateway_credential_rotated")
     if action == "update-latest":
+        if (gateway["arch"] or "") not in ("amd64", "arm64"):
+            return _nodes_error(
+                req, "This node's architecture is not known yet "
+                "(it reports it on heartbeat); wait for a "
+                "heartbeat or use the manual form." if en else
+                "معماری این نود هنوز مشخص نیست (در heartbeat "
+                "گزارش می‌شود)؛ منتظر heartbeat بمانید یا از فرم "
+                "دستی استفاده کنید.")
         found = fetch_latest_release_update(gateway["arch"] or "")
         if not found:
             return _nodes_error(
@@ -12614,8 +14049,9 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         version, url, sha = found
         conn.execute(
             "UPDATE gateways SET update_version=?,update_url=?,"
-            "update_sha256=?,update_status='' WHERE id=?",
-            (version, url, sha, gateway_id))
+            "update_sha256=?,update_status='',update_issued_at=? "
+            "WHERE id=?",
+            (version, url, sha, now, gateway_id))
         log_node_event(conn, gateway_id, "update_directive_set",
                        version, req.ip, now)
         conn.commit()
@@ -12633,8 +14069,9 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                     "آپدیت به نسخه، آدرس HTTPS و SHA-256 نیاز دارد.")
         conn.execute(
             "UPDATE gateways SET update_version=?,update_url=?,"
-            "update_sha256=?,update_status='' WHERE id=?",
-            (version, url, sha, gateway_id))
+            "update_sha256=?,update_status='',update_issued_at=? "
+            "WHERE id=?",
+            (version, url, sha, now, gateway_id))
         log_node_event(conn, gateway_id, "update_directive_set",
                        version, req.ip, now)
         conn.commit()
@@ -13220,9 +14657,9 @@ def handle_node_user_create(app, req, conn):
 
     def fail(message, status=400):
         if from_users:
-            body = (alert_html("err", message)
-                    + '<p><a href="/admin/users">%s</a></p>'
-                    % ("Back to users" if en else "بازگشت به کاربران"))
+            body = form_error_html(
+                req, message, "/admin/users",
+                "Back to users" if en else "بازگشت به کاربران")
             return respond(req, status, page(
                 req, t(lang, "users"), body, authed=True,
                 csrf=req.csrf_token()))
@@ -14336,15 +15773,13 @@ def handle_resellers(app, req, conn):
            "Add reseller" if en else "افزودن نماینده"),
         lang=lang)
     msg = req.query.get("msg", "")
-    live_refresh = ('<meta http-equiv="refresh" content="15">'
+    live_refresh = (live_refresh_html(15)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
         + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + '<div class="page-head"><div><h1>%s</h1>'
-        '<div class="sub">%s</div></div>'
-        '<button class="btn" type="button" '
-        'data-open="add-reseller-modal">+ %s</button></div>'
+        '<div class="sub">%s</div></div>%s</div>'
         % (t(lang, "resellers"),
            ("Resellers sign in at %s with their own account; they "
             "only see their own users, allowed nodes and plans, "
@@ -14353,7 +15788,10 @@ def handle_resellers(app, req, conn):
             "نماینده‌ها با حساب خودشان از %s وارد می‌شوند و فقط "
             "کاربران خودشان، نودها و پلن‌های مجاز را در سقف "
             "خودشان می‌بینند." % reseller_login_url(app, conn)),
-           "Add reseller" if en else "افزودن نماینده")
+           ('<button class="btn" type="button" '
+            'data-open="add-reseller-modal">+ %s</button>'
+            % ("Add reseller" if en else "افزودن نماینده"))
+           if _is_admin_role(req) else "")
         + '<p><a class="btn ghost small" href="/admin/themes">%s</a></p>'
         % ("Subscription themes / template import" if en else
            "تم‌های اشتراک / وارد کردن تم صفحه اشتراک")
@@ -14373,17 +15811,18 @@ def handle_resellers(app, req, conn):
            if rows else
            '<div class="empty">%s</div>' % (
                "No reseller yet." if en else "هنوز نماینده‌ای نیست."))
-        + add_modal + "".join(modals))
+        + ((add_modal + "".join(modals))
+           if _is_admin_role(req) else ""))
     return respond(req, 200, page(req, t(lang, "resellers"), body,
                                   authed=True, csrf=csrf))
 
 
 def _resellers_error(req, message, status=400):
     lang = getattr(req, "lang", "en")
-    body = (alert_html("err", message)
-            + '<p><a href="/admin/resellers">%s</a></p>'
-            % ("Back to resellers" if lang == "en" else
-               "بازگشت به نماینده‌ها"))
+    body = form_error_html(
+        req, message, "/admin/resellers",
+        "Back to resellers" if lang == "en" else
+        "بازگشت به نماینده‌ها")
     return respond(req, status, page(
         req, t(lang, "resellers"), body, authed=True,
         csrf=req.csrf_token()))
@@ -14655,7 +16094,7 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
              "Charge panel wallet" if en else
              "شارژ کیف پول پنل"))
     msg = req.query.get("msg", "")
-    live_refresh = ('<meta http-equiv="refresh" content="15">'
+    live_refresh = (live_refresh_html(15)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -14717,6 +16156,10 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         conn.execute("UPDATE resellers SET enabled=?,updated_at=? "
                      "WHERE id=?",
                      (1 if action == "enable" else 0, now, reseller_id))
+        if action == "disable":
+            conn.execute(
+                "DELETE FROM reseller_sessions WHERE reseller_id=?",
+                (reseller_id,))
         _bump_all_gateway_configs(conn, now)
         _sync_reseller_bot(app, conn, reseller_id)
         conn.commit()
@@ -15127,7 +16570,12 @@ def handle_admin_users(app, req, conn):
         if user["enabled"]:
             menu.append(menu_action(
                 csrf, "/admin/nodes/users/%s/disable" % uid,
-                "Disable" if en else "غیرفعال‌کردن"))
+                "Disable" if en else "غیرفعال‌کردن",
+                confirm=("Disable this user? It applies in the "
+                         "next config." if en else
+                         "این کاربر غیرفعال شود؟ در تنظیمات بعدی "
+                         "اعمال می‌شود."),
+                confirm_ok="Disable" if en else "غیرفعال‌کردن"))
         else:
             menu.append(menu_action(
                 csrf, "/admin/nodes/users/%s/enable" % uid,
@@ -15248,7 +16696,7 @@ def handle_admin_users(app, req, conn):
            "Add user" if en else "افزودن کاربر"),
         lang=lang)
     msg = req.query.get("msg", "")
-    live_refresh = ('<meta http-equiv="refresh" content="15">'
+    live_refresh = (live_refresh_html(15)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -15295,7 +16743,8 @@ def handle_admin_users(app, req, conn):
            '<div class="empty">%s</div>' % (
                "No assigned user found." if en else
                "کاربر اختصاص‌یافته‌ای پیدا نشد."))
-        + add_modal + "".join(modals))
+        + ("" if _is_viewer(req)
+           else add_modal + "".join(modals)))
     return respond(req, 200, page(req, t(lang, "users"), body,
                                   authed=True, csrf=csrf))
 
@@ -15316,11 +16765,26 @@ def current_reseller(app, req, conn):
         (token_hash, app.now())).fetchone()
     if row is None:
         return None
-    # Same idle timeout as admin sessions (0 = off).
+    if not reseller_active(row, app.now()):
+        # Disabled/expired: destroy the session, do not merely
+        # refuse it -- re-enabling must not revive an old cookie.
+        conn.execute(
+            "DELETE FROM reseller_sessions WHERE token_hash=?",
+            (token_hash,))
+        conn.commit()
+        return None
+    # Same idle timeout as admin sessions.
     idle = session_idle_minutes(conn)
     now = app.now()
     last_seen = row["session_last_seen"] or row["session_created_at"]
     if idle and last_seen and now - int(last_seen) > idle * 60:
+        conn.execute(
+            "DELETE FROM reseller_sessions WHERE token_hash=?",
+            (token_hash,))
+        conn.commit()
+        return None
+    if int(row["session_created_at"] or now) + \
+            session_ttl_seconds(conn) <= now:
         conn.execute(
             "DELETE FROM reseller_sessions WHERE token_hash=?",
             (token_hash,))
@@ -15343,7 +16807,17 @@ def reseller_page(req, reseller, title, body, csrf=""):
     direction = "rtl" if lang == "fa" else "ltr"
     neon = normalize_neon_color(reseller["neon_color"]) or \
         normalize_neon_color(getattr(req, "neon", "")) or DEFAULT_NEON
-    brand = reseller["brand_name"] or "RMD PANEL"
+    # The reseller's own brand; with none set, their name/username
+    # -- never the master brand leaking into a reseller panel.
+    brand = (reseller["brand_name"] or reseller["name"]
+             or reseller["username"])
+    try:
+        reseller_logo = reseller["sub_logo_data"] or ""
+    except (KeyError, IndexError, TypeError):
+        reseller_logo = ""
+    logo_img = (('<img src="%s" alt="" '
+                 'onerror="this.style.display=\'none\'">'
+                 % esc(reseller_logo)) if reseller_logo else "")
     path = getattr(req, "path", "")
     sales_item = sales_sidebar_item(
         lang, "/reseller/sales", path, getattr(req, "query", {}),
@@ -15409,24 +16883,19 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link rel="preload" href="/assets/vazirmatn-var.woff2" as="font" type="font/woff2" crossorigin>'
-        '<title>%s — %s</title>'
-        '<link rel="icon" href="/assets/rambod-panel.svg">'
+        '<title>%s — %s</title>%s'
         '<style>:root{--neon:%s}%s</style></head>'
         '<body><div class="shell">'
         '<input class="nav-toggle" type="checkbox" id="nav-toggle">'
         '<label class="scrim" for="nav-toggle" aria-hidden="true"></label>'
         '<aside class="sidebar">'
-        '<a class="side-brand" href="/reseller">'
-        '<img src="/assets/rambod-panel.svg" alt="" '
-        'onerror="this.style.display=\'none\'">'
+        '<a class="side-brand" href="/reseller">%s'
         '<span><span class="name">%s</span><br>'
         '<span class="sub">%s</span></span>'
         '<span class="chev">⌄</span></a>'
         '<nav class="side-nav">%s</nav>'
-        '<div class="side-foot">'
-        '<img src="/assets/rambod-panel.svg" alt="" '
-        'onerror="this.style.display=\'none\'">'
-        '<span>Version</span><span class="ver">%s</span>'
+        '<div class="side-foot">%s'
+        '<span>%s</span><span class="ver" title="%s">%s</span>'
         '</div></aside>'
         '<div class="main-wrap"><div class="topbar">'
         '<label class="hamburger" for="nav-toggle" aria-label="Menu">☰</label>'
@@ -15439,9 +16908,14 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<button class="menu-item" type="submit">%s</button></form>'
         '</div></details></span></div>'
         '<main>%s</main></div></div>%s%s</body></html>'
-        % (lang, direction, esc(title), esc(brand), neon, CSS,
+        % (lang, direction, esc(title), esc(brand),
+           ('<link rel="icon" href="%s">' % esc(reseller_logo))
+           if reseller_logo else "",
+           neon, CSS, logo_img,
            esc(brand), "Reseller panel" if en else "پنل نمایندگی",
-           links, PANEL_VERSION, lang_switch,
+           links, logo_img,
+           "Version" if en else "نسخه", esc(PANEL_VERSION),
+           esc(fa_digits(PANEL_VERSION, lang)), lang_switch,
            esc((reseller["username"] or "R")[:1].upper()),
            esc(reseller["username"]),
            "Reseller" if en else "نماینده",
@@ -15453,16 +16927,16 @@ def reseller_page(req, reseller, title, body, csrf=""):
 def reseller_login_page(req, error="", status=200):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
+    # Neutral sign-in on the reseller domain: which reseller it
+    # is is only known after login, and the master brand/logo
+    # must never show here.
     body = (
-        '<div class="brand-hero">'
-        '<img src="/assets/rambod-panel.svg" alt="RMD PANEL" '
-        'onerror="this.style.display=\'none\'"></div>'
         '<div class="card"><h1>%s</h1>'
-        '<p class="muted">RMD PANEL — %s</p>%s'
+        '<p class="muted">%s</p>%s'
         '<form method="post" action="/reseller/login">%s'
         '<label>%s</label>'
         '<input type="text" name="username" dir="ltr" required '
-        'autofocus autocomplete="username">'
+        'value="%s" autofocus autocomplete="username">'
         '<label>%s</label>'
         '<input type="password" name="password" required '
         'autocomplete="current-password">'
@@ -15473,10 +16947,12 @@ def reseller_login_page(req, error="", status=200):
            alert_html("err", error) if error else "",
            csrf_field(req.csrf_token()),
            "Username" if en else "نام کاربری",
+           esc((getattr(req, "form", {}) or {}).get("username", "")),
            "Password" if en else "رمز عبور",
            "Log in" if en else "ورود"))
     return respond(req, status, page(
-        req, "Reseller login" if en else "ورود نماینده", body))
+        req, "Reseller login" if en else "ورود نماینده", body,
+        brand=""))
 
 
 def handle_reseller_login(app, req, conn):
@@ -15491,11 +16967,12 @@ def handle_reseller_login(app, req, conn):
             req, "Invalid request (CSRF)." if en else
             "درخواست نامعتبر است (CSRF).", status=403)
     username = (req.form.get("username") or "").strip().lower()
-    # Same configured lockout as the master sign-in, per IP and
-    # per username: rotating IPs cannot guess one reseller's
-    # password without limit.
+    # Same configured lockout as the master sign-in: per IP and
+    # per (IP, username) -- never a global per-username lock an
+    # attacker could use to lock a reseller out from anywhere.
     login_subject = hashlib.sha256(
-        ("reseller_login:" + username).encode()).hexdigest()
+        ("reseller_login:" + req.ip + "\0" + username)
+        .encode()).hexdigest()
     if app.lockout_retry_after(
             conn, [("reseller_login", req.ip, ""),
                    ("reseller_login", req.ip, login_subject)]):
@@ -15507,8 +16984,11 @@ def handle_reseller_login(app, req, conn):
     reseller = conn.execute(
         "SELECT * FROM resellers WHERE username=?",
         (username,)).fetchone()
-    if reseller is None or not check_password(
-            password, reseller["password_hash"]):
+    password_ok = check_password(
+        password,
+        reseller["password_hash"] if reseller is not None
+        else _DUMMY_PASSWORD_HASH)
+    if reseller is None or not password_ok:
         app.record_attempt(conn, "reseller_login", req.ip, False,
                            subject=login_subject)
         conn.commit()
@@ -15535,6 +17015,12 @@ def handle_reseller_login(app, req, conn):
                                login_subject)])
     conn.commit()
     req.set_cookie("wpd_reseller_session", token, max_age=ttl)
+    # Rotate the CSRF token at sign-in (like the master login): a
+    # token planted/fixated before login must not stay valid for
+    # the authenticated session.
+    csrf = secrets.token_urlsafe(32)
+    req.cookies["wpd_csrf"] = csrf
+    req.set_cookie("wpd_csrf", csrf, max_age=ttl)
     return redirect(req, "/reseller")
 
 
@@ -15557,10 +17043,9 @@ def _reseller_guard(app, req, conn):
 
 def _reseller_nodes_error(req, reseller, message, status=400):
     lang = getattr(req, "lang", "en")
-    body = (alert_html("err", message)
-            + '<p><a href="/reseller/nodes">%s</a></p>'
-            % ("Back to my node" if lang == "en" else
-               "بازگشت به نود من"))
+    body = form_error_html(
+        req, message, "/reseller/nodes",
+        "Back to my node" if lang == "en" else "بازگشت به نود من")
     return respond(req, status, reseller_page(
         req, reseller, "My node" if lang == "en" else "نود من",
         body, csrf=req.csrf_token()))
@@ -15800,7 +17285,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
                        for plan in reseller_allowed_plans(reseller)),
                "Add logical node" if en else "افزودن نود"))
     msg = req.query.get("msg", "")
-    live_refresh = ('<meta http-equiv="refresh" content="15">'
+    live_refresh = (live_refresh_html(15)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -16092,8 +17577,7 @@ def handle_reseller_dashboard(app, req, conn, reseller):
         '%s: %s</p>'
         '<p><a class="btn" href="%s">%s</a> '
         '<button class="btn ghost" type="button" '
-        'onclick="navigator.clipboard&&navigator.clipboard.'
-        'writeText(this.dataset.info)" data-info="%s">%s</button></p>'
+        'data-copy="%s">%s</button></p>'
         '<p class="muted">%s</p></div>' % (
             "👑 Your panel is ready" if en else
             "👑 پنل شما آماده است",
@@ -16172,10 +17656,10 @@ def handle_reseller_dashboard(app, req, conn, reseller):
 
 def _reseller_user_error(req, reseller, message, status=400):
     lang = getattr(req, "lang", "en")
-    body = (alert_html("err", message)
-            + '<p><a href="/reseller/users">%s</a></p>'
-            % ("Back to my users" if lang == "en" else
-               "بازگشت به کاربران من"))
+    body = form_error_html(
+        req, message, "/reseller/users",
+        "Back to my users" if lang == "en" else
+        "بازگشت به کاربران من")
     return respond(req, status, reseller_page(
         req, reseller, "Users" if lang == "en" else "کاربران", body,
         csrf=req.csrf_token()))
@@ -16294,7 +17778,12 @@ def handle_reseller_users(app, req, conn, reseller):
         if user["enabled"]:
             menu.append(menu_action(
                 csrf, "/reseller/users/%s/disable" % uid,
-                "Disable" if en else "غیرفعال‌کردن"))
+                "Disable" if en else "غیرفعال‌کردن",
+                confirm=("Disable this user? It applies in the "
+                         "next config." if en else
+                         "این کاربر غیرفعال شود؟ در تنظیمات بعدی "
+                         "اعمال می‌شود."),
+                confirm_ok="Disable" if en else "غیرفعال‌کردن"))
         else:
             menu.append(menu_action(
                 csrf, "/reseller/users/%s/enable" % uid,
@@ -16389,7 +17878,7 @@ def handle_reseller_users(app, req, conn, reseller):
            "Add user" if en else "افزودن کاربر"),
         lang=lang)
     msg = req.query.get("msg", "")
-    live_refresh = ('<meta http-equiv="refresh" content="15">'
+    live_refresh = (live_refresh_html(15)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
@@ -18051,9 +19540,18 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         'document.querySelectorAll("[data-copy]").forEach(function(b){'
         'b.addEventListener("click",function(){'
         'var t=b.getAttribute("data-copy");'
-        'if(navigator.clipboard){navigator.clipboard.writeText(t);}'
-        'b.textContent="✓";setTimeout(function(){'
-        'b.textContent="%s";},1400);});});'
+        'var label=b.textContent;'
+        'function fb(){var ta=document.createElement("textarea");'
+        'ta.value=t;ta.style.position="fixed";ta.style.opacity="0";'
+        'document.body.appendChild(ta);ta.select();'
+        'var ok=false;try{ok=document.execCommand("copy");}'
+        'catch(e){}ta.remove();return ok;}'
+        'function done(ok){b.textContent=ok?"✓":"✗";'
+        'setTimeout(function(){b.textContent=label;},1400);}'
+        'if(navigator.clipboard&&navigator.clipboard.writeText){'
+        'navigator.clipboard.writeText(t).then('
+        'function(){done(true);},function(){done(fb());});}'
+        'else{done(fb());}});});'
         'var c=document.getElementById("live-clock");'
         'if(c){var tick=function(){var d=new Date();'
         'c.textContent=d.toLocaleTimeString("%s");'
@@ -18070,7 +19568,6 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
            main, support,
            "Sample preview" if sample and en else
            "پیش‌نمایش نمونه" if sample else "",
-           "Copy" if en else "کپی",
            "en-GB" if en else "fa-IR",
            "en-GB" if en else "fa-IR"))
     return respond(req, status, html_doc.encode("utf-8"),
@@ -18544,8 +20041,10 @@ def subscription_values(conn, user, reseller, req):
     if reseller is not None:
         # A reseller's subscription page never leaks the master
         # brand: no master name, logo or slogan as fallback.
+        # No master portal title here either: it is the master
+        # brand leaking onto a reseller's subscription page.
         brand_name = reseller["brand_name"] or reseller["name"] \
-            or portal["title"] or reseller["username"]
+            or reseller["username"]
         logo = reseller["sub_logo_data"] or ""
         slogan = reseller["sub_slogan"] or ""
     else:
@@ -18768,15 +20267,23 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         return json_respond(req, 404, {"status": "not_found"})
     lang = getattr(req, "lang", "en")
     en = lang == "en"
+    # Per IP *and* per subscription token: rotating IPs must not
+    # give unlimited guesses at one account's registration
+    # password.
+    token_subject = hashlib.sha256(
+        ("reg_ip:" + node_secret_hash(token)).encode()).hexdigest()
     if app.recent_failures(conn, "reg_ip", req.ip, API_WINDOW) \
-            >= 10:
+            >= 10 or app.recent_failures(
+                conn, "reg_ip", req.ip, API_WINDOW,
+                subject=token_subject) >= 10:
         return json_respond(req, 429, {"status": "rate_limited"})
     user = conn.execute(
         "SELECT * FROM node_users WHERE sub_token_hash=? "
         "AND sub_token_hash<>''",
         (node_secret_hash(token),)).fetchone()
     if user is None:
-        app.record_attempt(conn, "reg_ip", req.ip, False)
+        app.record_attempt(conn, "reg_ip", req.ip, False,
+                           subject=token_subject)
         conn.commit()
         return json_respond(req, 404, {"status": "not_found"})
     reseller = get_reseller(conn, user["reseller_id"]) \
@@ -18788,7 +20295,8 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
     expected = user["reg_password_hash"] or ""
     if not expected or not hmac.compare_digest(
             node_secret_hash(password), expected):
-        app.record_attempt(conn, "reg_ip", req.ip, False)
+        app.record_attempt(conn, "reg_ip", req.ip, False,
+                           subject=token_subject)
         conn.commit()
         return subscription_page(
             req, conn, user, reseller, sub_token=token, status=403,
@@ -19639,17 +21147,29 @@ def _node_int_field(data, name, maximum=10 ** 15):
     return "invalid"
 
 
+# A busy node reports every subscriber's usage each heartbeat; the
+# old 500-entry cap rejected the whole heartbeat and effectively
+# slept the node once it passed 500 customers. Usage lists are now
+# accepted up to a high cap and truncated (never rejected) beyond
+# it, and one malformed usage entry is skipped instead of killing
+# the heartbeat.
+HEARTBEAT_MAX_USAGE_ENTRIES = 20000
+HEARTBEAT_MAX_TENANTS = 256
+
+
 def parse_node_fields(req):
     """Join/heartbeat JSON fields, or None when malformed.
 
     An empty heartbeat body is fine ({}); a non-object body is not.
+    Usage lists truncate/skip instead of rejecting (see above);
+    fields["usage_truncated"] reports that some usage was dropped.
     """
     data = req.json_body
     if data is None:
         data = {}
     if not isinstance(data, dict):
         return None
-    fields = {}
+    fields = {"usage_truncated": False}
     for name, aliases in (
             ("join_code", ("join_code",)),
             ("gateway_id", ("gateway_id", "node_id")),
@@ -19729,61 +21249,87 @@ def parse_node_fields(req):
     node_usage = []
     raw_usage = data.get("nodes_usage")
     if raw_usage is not None:
-        if not isinstance(raw_usage, list) or len(raw_usage) > 200:
+        if not isinstance(raw_usage, list):
             return None
+        if len(raw_usage) > HEARTBEAT_MAX_TENANTS:
+            fields["usage_truncated"] = True
+            raw_usage = raw_usage[:HEARTBEAT_MAX_TENANTS]
         for item in raw_usage:
             if not isinstance(item, dict):
-                return None
+                fields["usage_truncated"] = True
+                continue
             entry = {}
+            bad = False
             for key in ("node_id", "tenant_id"):
                 raw = item.get(key)
                 if raw is not None and (not isinstance(raw, str)
                                         or len(raw) > 128):
-                    return None
+                    bad = True
+                    break
                 entry[key] = (raw or "").strip()
+            if bad:
+                fields["usage_truncated"] = True
+                continue
             for key in ("client_count", "traffic_bytes"):
                 value = _node_int_field(item, key)
                 if value == "invalid":
-                    return None
+                    bad = True
+                    break
                 entry[key] = value
+            if bad:
+                fields["usage_truncated"] = True
+                continue
             node_usage.append(entry)
     # Go agent shape: tenants[{tenant_id,clients,traffic_used_bytes,
     # client_usage[{id,traffic_used_bytes}]}].
     agent_users_usage = []
     raw_tenants = data.get("tenants")
     if raw_tenants is not None:
-        if not isinstance(raw_tenants, list) \
-                or len(raw_tenants) > 200:
+        if not isinstance(raw_tenants, list):
             return None
+        if len(raw_tenants) > HEARTBEAT_MAX_TENANTS:
+            fields["usage_truncated"] = True
+            raw_tenants = raw_tenants[:HEARTBEAT_MAX_TENANTS]
         for item in raw_tenants:
             if not isinstance(item, dict):
-                return None
+                fields["usage_truncated"] = True
+                continue
             tenant_id = item.get("tenant_id") or ""
             if not isinstance(tenant_id, str) or len(tenant_id) > 128:
-                return None
+                fields["usage_truncated"] = True
+                continue
             clients = _node_int_field(item, "clients")
             traffic = _node_int_field(item, "traffic_used_bytes")
             if clients == "invalid" or traffic == "invalid":
-                return None
+                fields["usage_truncated"] = True
+                continue
             node_usage.append({
                 "node_id": "", "tenant_id": tenant_id.strip(),
                 "client_count": clients, "traffic_bytes": traffic})
             raw_clients = item.get("client_usage")
             if raw_clients is None:
                 continue
-            if not isinstance(raw_clients, list) \
-                    or len(raw_clients) > 500:
-                return None
+            if not isinstance(raw_clients, list):
+                fields["usage_truncated"] = True
+                continue
+            room = HEARTBEAT_MAX_USAGE_ENTRIES - len(
+                agent_users_usage)
+            if len(raw_clients) > room:
+                fields["usage_truncated"] = True
+                raw_clients = raw_clients[:max(0, room)]
             for client in raw_clients:
                 if not isinstance(client, dict):
-                    return None
+                    fields["usage_truncated"] = True
+                    continue
                 client_id = client.get("id") or ""
                 if not isinstance(client_id, str) \
                         or len(client_id) > 128:
-                    return None
+                    fields["usage_truncated"] = True
+                    continue
                 used = _node_int_field(client, "traffic_used_bytes")
                 if used == "invalid":
-                    return None
+                    fields["usage_truncated"] = True
+                    continue
                 raw_ips = client.get("allowed_ips")
                 allowed_ips = None
                 if raw_ips is not None:
@@ -19791,7 +21337,8 @@ def parse_node_fields(req):
                             or len(raw_ips) > 16 or any(
                                 not isinstance(v, str)
                                 or len(v) > 64 for v in raw_ips):
-                        return None
+                        fields["usage_truncated"] = True
+                        continue
                     allowed_ips = parse_registered_ips(
                         ",".join(raw_ips))
                 agent_users_usage.append({
@@ -19935,23 +21482,37 @@ def parse_node_fields(req):
     users_usage = []
     raw_users = data.get("users_usage")
     if raw_users is not None:
-        if not isinstance(raw_users, list) or len(raw_users) > 500:
+        if not isinstance(raw_users, list):
             return None
+        room = HEARTBEAT_MAX_USAGE_ENTRIES - len(agent_users_usage)
+        if len(raw_users) > room:
+            fields["usage_truncated"] = True
+            raw_users = raw_users[:max(0, room)]
         for item in raw_users:
             if not isinstance(item, dict):
-                return None
+                fields["usage_truncated"] = True
+                continue
             entry = {}
+            bad = False
             for key in ("user_id", "username"):
                 raw = item.get(key)
                 if raw is not None and (not isinstance(raw, str)
                                         or len(raw) > 128):
-                    return None
+                    bad = True
+                    break
                 entry[key] = (raw or "").strip()
+            if bad:
+                fields["usage_truncated"] = True
+                continue
             for key in ("client_count", "traffic_bytes"):
                 value = _node_int_field(item, key)
                 if value == "invalid":
-                    return None
+                    bad = True
+                    break
                 entry[key] = value
+            if bad:
+                fields["usage_truncated"] = True
+                continue
             users_usage.append(entry)
     fields["users_usage"] = users_usage + agent_users_usage
     return fields
@@ -20099,7 +21660,7 @@ def handle_api_node_join(app, req, conn):
                 app.clear_attempts(conn, [("node_join", req.ip, "")])
                 conn.commit()
                 gateway = get_gateway(conn, row["gateway_id"])
-                config = gateway_config(conn, gateway, now)
+                config = gateway_config(conn, gateway, now, app=app)
                 enabled = status == "approved" \
                     and bool(gateway["enabled"])
                 return json_respond(req, 200, {
@@ -20171,7 +21732,7 @@ def handle_api_node_join(app, req, conn):
     app.record_attempt(conn, "node_join", req.ip, True)
     conn.commit()
     gateway = get_gateway(conn, row["gateway_id"])
-    config = gateway_config(conn, gateway, now)
+    config = gateway_config(conn, gateway, now, app=app)
     return json_respond(req, 200, {
         "status": "pending_approval",
         "code": "pending_approval",
@@ -20255,7 +21816,7 @@ def handle_api_node_heartbeat(app, req, conn):
         app.clear_attempts(conn, [("node_heartbeat", req.ip, "")])
         conn.commit()
         gateway = get_gateway(conn, gateway["id"])
-        config = gateway_config(conn, gateway, now)
+        config = gateway_config(conn, gateway, now, app=app)
         status = approval if approval in ("pending_approval",
                                           "rejected") else \
             "pending_approval"
@@ -20370,7 +21931,7 @@ def handle_api_node_heartbeat(app, req, conn):
     app.clear_attempts(conn, [("node_heartbeat", req.ip, "")])
     conn.commit()
     gateway = get_gateway(conn, gateway["id"])
-    config = gateway_config(conn, gateway, now)
+    config = gateway_config(conn, gateway, now, app=app)
     enabled = bool(gateway["enabled"])
     body = {
         "status": "ok" if enabled else "disabled",
@@ -20395,7 +21956,12 @@ def handle_api_node_heartbeat(app, req, conn):
             "version": gateway["update_version"],
             "url": gateway["update_url"],
             "sha256": gateway["update_sha256"],
+            "issued_at": int(
+                gateway["update_issued_at"] or 0)
+            if "update_issued_at" in gateway.keys() else 0,
         }
+    if fields.get("usage_truncated"):
+        body["usage_truncated"] = True
     if delivered_credential:
         body["credential"] = delivered_credential
         body["credential_type"] = "bearer"
@@ -21625,7 +23191,15 @@ def _idem_store(conn, identity, req, rest, data, key, status, obj,
 
 
 def _rest_required_scope(method, rest):
-    if method == "GET":
+    if method in ("GET", "HEAD"):
+        # A bare "read" key must not enumerate API keys, webhooks
+        # (URLs + delivery log) or support tickets (buyer messages).
+        if rest == "api-keys" or rest.startswith("api-keys/"):
+            return "admin"
+        if rest == "webhooks" or rest.startswith("webhooks/"):
+            return "webhooks:write"
+        if rest == "tickets" or rest.startswith("tickets/"):
+            return "tickets:write"
         return "read"
     if rest.startswith("api-keys") or rest.startswith(
             ("plans", "offers")):
@@ -22419,7 +23993,10 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 "events": list(WEBHOOK_EVENTS)})
         if method == "POST":
             url = str(data.get("url") or "").strip()
-            ok, error = valid_webhook_url(url)
+            ok, error = valid_webhook_url(
+                url, allow_loopback=bool(
+                    identity.get("master")
+                    or "admin" in (identity.get("scopes") or [])))
             if not ok:
                 return _rest_fail(req, 400, "bad_request", error)
             events, error = normalize_webhook_events(
@@ -22478,6 +24055,14 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             return _rest_ok(req, 200, _rest_page(
                 req, items[offset:offset + limit], len(items)))
         if method == "POST" and action == "test":
+            _hook_host = (urllib.parse.urlparse(
+                hook["url"] or "").hostname or "")
+            if _webhook_is_loopback_host(_hook_host) and not (
+                    identity.get("master")
+                    or "admin" in (identity.get("scopes") or [])):
+                return _rest_fail(
+                    req, 403, "forbidden",
+                    "loopback webhook urls are admin-only")
             payload = {"id": str(uuid.uuid4()), "event": "ping",
                        "created_at": now,
                        "data": {"message": "ping from RMD PANEL",
@@ -22517,7 +24102,11 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 updates["name"] = str(data.get("name") or "")[:80]
             if "url" in data:
                 url = str(data.get("url") or "").strip()
-                ok, error = valid_webhook_url(url)
+                ok, error = valid_webhook_url(
+                    url, allow_loopback=bool(
+                        identity.get("master")
+                        or "admin" in (identity.get("scopes")
+                                       or [])))
                 if not ok:
                     return _rest_fail(req, 400, "bad_request",
                                       error)
@@ -23403,8 +24992,15 @@ def _dispatch_inner(app, req):
         # Session/CSRF cookies are host-only (no Domain attribute),
         # so admin and reseller sessions never cross subdomains.
         res_domain = reseller_domain(app, conn)
+        _peer_loopback = False
+        try:
+            _peer_loopback = ipaddress.ip_address(
+                getattr(req, "peer_ip", "") or "").is_loopback
+        except Exception:
+            _peer_loopback = False
         is_admin_host = req.host in admin_domains(app) or \
-            req.host in ("localhost", "127.0.0.1", "::1")
+            (req.host in ("localhost", "127.0.0.1", "::1")
+             and _peer_loopback)
         if req.host == connect_domain(app):
             if path not in CUSTOMER_API_PATHS:
                 return json_respond(req, 404, {"status": "not_found"})
@@ -24093,7 +25689,26 @@ def _dispatch_inner(app, req):
 
 
 def dispatch(app, req):
-    response = _dispatch_inner(app, req)
+    try:
+        response = _dispatch_inner(app, req)
+    except sqlite3.OperationalError as exc:
+        # A locked database under load is a transient 503 with a
+        # safe message, never a raw traceback/500.
+        if "locked" in str(exc).lower() or \
+                "busy" in str(exc).lower():
+            lang = getattr(req, "lang", "fa")
+            if req.path.startswith("/api/"):
+                return api_error(req, 503, "database_busy",
+                                 app=app)
+            return respond(
+                req, 503,
+                page(req, "503",
+                     '<div class="card"><h1>503</h1><p>%s</p></div>'
+                     % ("The panel is busy; please retry in a "
+                        "few seconds." if lang == "en" else
+                        "پنل شلوغ است؛ چند ثانیه دیگر دوباره تلاش "
+                        "کنید.")))
+        raise
     # Drain due webhook deliveries produced by this request (bot
     # orders/tickets, wallet charges, ...) on a daemon thread;
     # the response above is already complete and never waits.

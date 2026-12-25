@@ -373,6 +373,23 @@ func (ws *WebServer) loadSalesBot() salesBotSettings {
 }
 
 func (ws *WebServer) loadSalesBotErr() (salesBotSettings, error) {
+	// Direct scope (round 4): a reseller pass reads the reseller's
+	// own bot record; the master setting is never swapped in/out,
+	// so a crash mid-pass cannot lose scoped money/orders or leak
+	// them into the master bot.
+	if ws.salesScope != "" {
+		r, err := ws.db.GetReseller(ws.salesScope)
+		if err != nil || r == nil {
+			return salesBotSettings{}, fmt.Errorf("reseller bot scope unavailable")
+		}
+		bot := ws.resellerBotSettings(r)
+		migrateBotProfiles(&bot)
+		return bot, nil
+	}
+	return ws.loadMasterSalesBotErr()
+}
+
+func (ws *WebServer) loadMasterSalesBotErr() (salesBotSettings, error) {
 	var bot salesBotSettings
 	if ws.db != nil {
 		if err := ws.db.GetSetting(salesBotSettingKey, &bot); err != nil {
@@ -381,6 +398,11 @@ func (ws *WebServer) loadSalesBotErr() (salesBotSettings, error) {
 	}
 	migrateBotProfiles(&bot)
 	return bot, nil
+}
+
+func (ws *WebServer) loadMasterSalesBot() salesBotSettings {
+	bot, _ := ws.loadMasterSalesBotErr()
+	return bot
 }
 
 func (ws *WebServer) botView(bot salesBotSettings) salesBotView {

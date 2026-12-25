@@ -3,7 +3,7 @@ import { Alert, App, Button, Card, Collapse, Input, InputNumber, Popconfirm, Seg
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { post } from '../../../api/client'
+import { friendlyApiError, post } from '../../../api/client'
 import type { SalesPlan } from '../../../api/types'
 import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../lib/panel'
 import { LoadError } from '../../../components/ui'
@@ -219,7 +219,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
               {statusText}
             </Typography.Text>
           </div>
-          {bot.data?.last_error && <Alert type="error" showIcon title={bot.data.last_error} />}
+          {bot.data?.last_error && <Alert type="error" showIcon title={friendlyApiError(bot.data.last_error)} />}
           {field(
             L('Bot token', 'توکن ربات'),
             <>

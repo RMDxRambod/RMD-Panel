@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -34,6 +36,10 @@ func newTest(t *testing.T, current string, h http.Handler) *Checker {
 	c.apiBase = srv.URL
 	c.downloadBase = srv.URL + "/dl"
 	c.canApply = func() string { return "" }
+	c.dir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(c.dir, "rmd-panel"), []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	return c
 }
 
@@ -78,10 +84,10 @@ func updaterServer(script, sumOverride string) http.Handler {
 	mux.HandleFunc("/repos/owner/repo/releases", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `[{"tag_name":"v2.2.1","html_url":"https://github.com/owner/repo/releases/tag/v2.2.1"}]`)
 	})
-	mux.HandleFunc("/dl/v2.2.1/checksums.txt", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s  whiteprivatedns-update.sh\n", hexSum)
+	mux.HandleFunc("/dl/v2.2.1/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s  install-rmd-panel.sh\n", hexSum)
 	})
-	mux.HandleFunc("/dl/v2.2.1/whiteprivatedns-update.sh", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, script) })
+	mux.HandleFunc("/dl/v2.2.1/install-rmd-panel.sh", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, script) })
 	return mux
 }
 

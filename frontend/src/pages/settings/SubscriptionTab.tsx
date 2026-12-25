@@ -2,7 +2,7 @@ import { App, Button, Card, Form, Input, InputNumber, Popconfirm, Space, Switch,
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, getToken, post, request, throwIf401 } from '../../api/client'
+import { api, friendlyApiError, getToken, post, request, throwIf401 } from '../../api/client'
 import type { PanelConfig, SubscriptionConfig } from '../../api/types'
 import { errText, useConfig, useSeedOnStoredChange } from '../../lib/panel'
 import { LoadError } from '../../components/ui'
@@ -54,7 +54,7 @@ export default function SubscriptionTab() {
       })
     },
     onSuccess: (r) => {
-      if (r.listener_error) void message.warning(`${t('settings.subscription.listenerError')}: ${r.listener_error}`)
+      if (r.listener_error) void message.warning(`${t('settings.subscription.listenerError')}: ${friendlyApiError(r.listener_error)}`)
       else void message.success(t('settings.subscription.saved'))
       void qc.invalidateQueries({ queryKey: ['config'] })
     },
@@ -122,7 +122,7 @@ export default function SubscriptionTab() {
                   throwIf401(res)
                   if (!res.ok) {
                     const body = await res.json().catch(() => null)
-                    throw new Error(body?.error ?? res.statusText)
+                    throw new Error(friendlyApiError(body?.error ?? res.statusText, res.status))
                   }
                   setLogoErr(false)
                   setLogoVer((v) => v + 1)

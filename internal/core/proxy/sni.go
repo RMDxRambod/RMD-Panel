@@ -40,6 +40,18 @@ const (
 	// established relays.
 	maxPendingHandshakes = 2048
 
+	// Per-tenant caps (round 4): the global pools alone let one
+	// tenant (or one source address) fill every relay/handshake
+	// slot and starve the rest of the gateway.
+	maxRelaysPerTenant  = 512
+	maxPendingPerSource = 64
+
+	// relayRevalidateInterval is how often established relays are
+	// re-checked against access/quota/policy: a revoke, disable,
+	// delete or expiry must sever live relays, not just refuse
+	// the next connection.
+	relayRevalidateInterval = 30 * time.Second
+
 	// handshakeTimeout bounds how long a connection may sit without producing a
 	// parseable ClientHello or Host header.
 	handshakeTimeout = 5 * time.Second
@@ -189,6 +201,118 @@ type Server struct {
 	slots chan struct{}
 	// pending is the semaphore for connections still in the handshake.
 	pending chan struct{}
+
+	// Established-relay registry for periodic severing and
+	// per-tenant caps.
+	relaysMu      sync.Mutex
+	relays        map[*relayEntry]struct{}
+	tenantRelays  map[string]int
+	sourcePending map[string]int
+}
+
+// relayEntry is one established relay's revalidation context.
+type relayEntry struct {
+	tenantKey           string
+	clientIP            string
+	hostname            string
+	isTLS               bool
+	listenPort          int
+	clientID            string // "" = anonymous allow-all
+	access              AccessValidator
+	meter               TrafficMeter
+	clientDomainAllowed func(*database.Client, string) bool
+	publicDomainAllowed func(string) bool
+	clientConn          net.Conn
+	targetConn          net.Conn
+}
+
+func (e *relayEntry) sever() {
+	_ = e.clientConn.Close()
+	if e.targetConn != nil {
+		_ = e.targetConn.Close()
+	}
+}
+
+// stillAllowed re-runs the admission decision for an established
+// relay against current state.
+func (s *Server) stillAllowed(e *relayEntry) bool {
+	if s.router != nil {
+		route, ok := s.router.Route(e.clientIP, e.hostname, e.isTLS, e.listenPort)
+		if !ok || route == nil || route.TenantID != e.tenantKey {
+			return false
+		}
+	}
+	if e.access == nil {
+		return true
+	}
+	client, allowed := e.access.IsIPAllowed(e.clientIP)
+	if !allowed {
+		return false
+	}
+	if e.clientID != "" {
+		if client == nil || client.ID != e.clientID {
+			return false // revoked / deleted / address moved
+		}
+		if !client.Enabled || (!client.ExpiresAt.IsZero() && time.Now().After(client.ExpiresAt)) {
+			return false
+		}
+		if e.meter != nil && e.meter.QuotaExceeded(client) {
+			return false
+		}
+		if e.clientDomainAllowed != nil && !e.clientDomainAllowed(client, e.hostname) {
+			return false
+		}
+		return true
+	}
+	// Anonymous allow-all relay: only while the name stays public.
+	return e.publicDomainAllowed != nil && e.publicDomainAllowed(e.hostname)
+}
+
+func (s *Server) severLoop(ctx context.Context) {
+	ticker := time.NewTicker(relayRevalidateInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.relaysMu.Lock()
+			entries := make([]*relayEntry, 0, len(s.relays))
+			for e := range s.relays {
+				entries = append(entries, e)
+			}
+			s.relaysMu.Unlock()
+			for _, e := range entries {
+				if !s.stillAllowed(e) {
+					e.sever()
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) registerRelay(e *relayEntry) bool {
+	s.relaysMu.Lock()
+	defer s.relaysMu.Unlock()
+	if s.tenantRelays[e.tenantKey] >= maxRelaysPerTenant {
+		return false
+	}
+	if s.relays == nil {
+		s.relays = map[*relayEntry]struct{}{}
+		s.tenantRelays = map[string]int{}
+	}
+	s.relays[e] = struct{}{}
+	s.tenantRelays[e.tenantKey]++
+	return true
+}
+
+func (s *Server) unregisterRelay(e *relayEntry) {
+	s.relaysMu.Lock()
+	defer s.relaysMu.Unlock()
+	if _, ok := s.relays[e]; ok {
+		delete(s.relays, e)
+		s.tenantRelays[e.tenantKey]--
+	}
 }
 
 // SetChallengeResponder attaches the ACME challenge source. Called once at
@@ -287,6 +411,7 @@ func (s *Server) start(strict bool) error {
 	s.mu.Lock()
 	s.cancel = cancel
 	s.mu.Unlock()
+	go s.severLoop(ctx)
 
 	host := s.bindHost
 	if host == "" {
@@ -355,10 +480,9 @@ func (s *Server) Running() bool {
 	return s.running && len(s.listeners) > 0
 }
 
-// Stop closes every listener; new connections are refused from here.
-// Established relays are not severed (the context only stops accept loops
-// and pending dials) — they drain on their idle timeout. The same Server
-// may be Started again afterwards.
+// Stop closes every listener AND severs established relays: a
+// stopped/disabled tenant must stop carrying traffic now, not at
+// idle timeout. The same Server may be Started again afterwards.
 func (s *Server) Stop() {
 	s.mu.Lock()
 	cancel := s.cancel
@@ -372,6 +496,15 @@ func (s *Server) Stop() {
 	}
 	for _, ln := range listeners {
 		_ = ln.Close()
+	}
+	s.relaysMu.Lock()
+	entries := make([]*relayEntry, 0, len(s.relays))
+	for e := range s.relays {
+		entries = append(entries, e)
+	}
+	s.relaysMu.Unlock()
+	for _, e := range entries {
+		e.sever()
 	}
 }
 
@@ -443,10 +576,32 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 		return
 	}
 	handshaking := true
+	// Per-source pending cap: one address may not hold the whole
+	// handshake pool (tenant is unknown until SNI is read, so the
+	// source address is the finest key available here).
+	srcIP, _, _ := net.SplitHostPort(clientConn.RemoteAddr().String())
+	s.relaysMu.Lock()
+	if s.sourcePending == nil {
+		s.sourcePending = map[string]int{}
+	}
+	if s.sourcePending[srcIP] >= maxPendingPerSource {
+		s.relaysMu.Unlock()
+		<-s.pending
+		s.refused.Add(1)
+		return
+	}
+	s.sourcePending[srcIP]++
+	s.relaysMu.Unlock()
 	endHandshake := func() {
 		if handshaking {
 			handshaking = false
 			<-s.pending
+			s.relaysMu.Lock()
+			s.sourcePending[srcIP]--
+			if s.sourcePending[srcIP] <= 0 {
+				delete(s.sourcePending, srcIP)
+			}
+			s.relaysMu.Unlock()
 		}
 	}
 	defer endHandshake()
@@ -504,6 +659,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	var onTraffic func(uint64)
 	var onRelayStart, onRelayEnd func()
 	var localHTTP http.Handler
+	tenantKey := "internal"
 	var client *database.Client
 	resolveClient := func() bool {
 		if access != nil {
@@ -583,6 +739,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 			s.refused.Add(1)
 			return
 		}
+		tenantKey = route.TenantID
 		access = route.Access
 		meter = route.Meter
 		if meter == nil {
@@ -654,6 +811,21 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	}
 	defer targetConn.Close()
 	tuneTCP(targetConn)
+
+	entry := &relayEntry{
+		tenantKey: tenantKey, clientIP: clientIP, hostname: hostname,
+		isTLS: isTLS, listenPort: listenPort, access: access, meter: meter,
+		clientDomainAllowed: clientDomainAllowed, publicDomainAllowed: publicDomainAllowed,
+		clientConn: clientConn, targetConn: targetConn,
+	}
+	if client != nil {
+		entry.clientID = client.ID
+	}
+	if !s.registerRelay(entry) {
+		s.refused.Add(1)
+		return
+	}
+	defer s.unregisterRelay(entry)
 
 	s.activeRelays.Add(1)
 	s.totalRelays.Add(1)

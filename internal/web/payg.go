@@ -37,6 +37,14 @@ const paygMicro = 1000000
 // paygMu serialises every wallet mutation (bill/credit/debit) so a
 // scheduler tick and a payment callback cannot interleave a
 // read-modify-write of the same balance.
+//
+// LOCK ORDER (round 4): paygMu is OUTER, gatewayMu is INNER.
+// setWalletSuspended runs under paygMu and bumps gateway configs
+// (gatewayMu); nothing may take paygMu while holding gatewayMu —
+// the join handler used to (gatewayMu -> gatewayConfig -> bill ->
+// paygMu -> bump -> gatewayMu: a self-deadlock). Billing therefore
+// happens before gatewayMu is taken / outside gatewayConfig, and
+// gateway-scoped cascades settle billing before locking.
 var paygMu sync.Mutex
 
 // paygMaxAmountToman caps one credit/debit; amount*paygMicro then
@@ -179,7 +187,7 @@ func (ws *WebServer) ensureResellerWallet(resellerID, mode string, now, trialEnd
 	return w, nil
 }
 
-func (ws *WebServer) walletTx(resellerID string, amountMicro, balanceAfter int64, kind, orderID string, periodStart, periodEnd, now int64, detail string) error {
+func walletLedgerRow(resellerID string, amountMicro, balanceAfter int64, kind, orderID string, periodStart, periodEnd, now int64, detail string) database.ResellerWalletTx {
 	if len(detail) > 200 {
 		detail = detail[:200]
 	}
@@ -190,27 +198,51 @@ func (ws *WebServer) walletTx(resellerID string, amountMicro, balanceAfter int64
 		sum := sha256.Sum256([]byte(resellerID + "|" + kind + "|" + orderID))
 		id = "ord-" + hex.EncodeToString(sum[:16])
 	}
-	return ws.db.SaveResellerWalletTx(database.ResellerWalletTx{
+	return database.ResellerWalletTx{
 		ID: id, ResellerID: resellerID, AmountMicro: amountMicro,
 		BalanceAfterMicro: balanceAfter, Kind: kind, OrderID: orderID,
 		PeriodStart: periodStart, PeriodEnd: periodEnd, Detail: detail, CreatedAt: now,
-	})
+	}
 }
 
-// saveWalletWithTx persists balance+ledger as one logical step: if
-// the ledger write fails the wallet is reverted to its previous
-// snapshot, so a retry cannot double-apply the movement.
+func (ws *WebServer) walletTx(resellerID string, amountMicro, balanceAfter int64, kind, orderID string, periodStart, periodEnd, now int64, detail string) error {
+	return ws.db.SaveResellerWalletTx(walletLedgerRow(resellerID, amountMicro, balanceAfter, kind, orderID, periodStart, periodEnd, now, detail))
+}
+
+// saveWalletWithTx persists balance+ledger in ONE bolt transaction
+// (database.SaveWalletWithTx). The old two-write version reverted
+// on a ledger error, but a crash between the writes left the
+// balance moved with no idempotency record: the retry then applied
+// the movement again. prev is kept for signature compatibility.
 func (ws *WebServer) saveWalletWithTx(prev, next *database.ResellerWallet, amountMicro int64, kind, orderID string, periodStart, periodEnd, now int64, detail string) error {
-	if err := ws.db.SaveResellerWallet(*next); err != nil {
+	_ = prev
+	row := walletLedgerRow(next.ResellerID, amountMicro, next.BalanceMicro, kind, orderID, periodStart, periodEnd, now, detail)
+	return ws.db.SaveWalletWithTx(*next, &row)
+}
+
+// setWalletBillingMode changes billing mode/trial under paygMu on
+// the freshest row. Callers used to read-modify-write the wallet
+// outside the lock, so a concurrent bill/credit was lost (or the
+// mode change was). mutate runs under the lock on the stored row.
+func (ws *WebServer) setWalletBillingMode(resellerID, mode string, now, trialEndsAt int64, mutate func(*database.ResellerWallet)) error {
+	paygMu.Lock()
+	defer paygMu.Unlock()
+	w, err := ws.ensureResellerWallet(resellerID, mode, now, trialEndsAt)
+	if err != nil {
 		return err
 	}
-	if err := ws.walletTx(next.ResellerID, amountMicro, next.BalanceMicro, kind, orderID, periodStart, periodEnd, now, detail); err != nil {
-		if rerr := ws.db.SaveResellerWallet(*prev); rerr != nil {
-			return fmt.Errorf("wallet ledger failed (%v) and revert failed: %w", err, rerr)
-		}
-		return err
+	if fresh, err := ws.db.GetResellerWallet(resellerID); err == nil && fresh != nil {
+		w = fresh
 	}
-	return nil
+	if mode != "" {
+		w.BillingMode = mode
+	}
+	w.LastBilledAt = now
+	w.UpdatedAt = now
+	if mutate != nil {
+		mutate(w)
+	}
+	return ws.db.SaveResellerWallet(*w)
 }
 
 // setWalletSuspended flips the flag and, on a real change, bumps
@@ -361,14 +393,21 @@ func (ws *WebServer) billResellerWalletLocked(resellerID string, now int64) (*da
 	wallet.BalanceMicro = newBalance
 	wallet.LastBilledAt = now
 	wallet.UpdatedAt = now
-	if err := ws.db.SaveResellerWallet(*wallet); err != nil {
+	if charge > 0 {
+		// Balance + usage ledger in one transaction, with a
+		// deterministic per-period order id: a crash/retry of the
+		// same period can neither double-charge nor lose the row.
+		orderID := fmt.Sprintf("usage:%s:%d:%d", resellerID, start, now)
+		if err := ws.saveWalletWithTx(nil, wallet, -charge, "usage", orderID, start, now, now,
+			fmt.Sprintf("fixed+users user_seconds=%d", userSeconds)); err != nil {
+			return nil, err
+		}
+	} else if err := ws.db.SaveResellerWallet(*wallet); err != nil {
 		return nil, err
 	}
-	if charge > 0 {
-		_ = ws.walletTx(resellerID, -charge, newBalance, "usage", "", start, now, now,
-			fmt.Sprintf("fixed+users user_seconds=%d", userSeconds))
+	if err := ws.setWalletSuspended(wallet, newBalance <= 0, now); err != nil {
+		return nil, err
 	}
-	ws.setWalletSuspended(wallet, newBalance <= 0, now)
 	return ws.db.GetResellerWallet(resellerID)
 }
 
@@ -647,11 +686,11 @@ func (ws *WebServer) endResellerUserBillingErr(userID string, now int64) error {
 		return nil
 	}
 	b.EndedAt = now
-	if err := ws.db.SaveResellerUserBilling(*b); err != nil {
-		return err
-	}
-	_, err = ws.billResellerWallet(b.ResellerID, now)
-	return err
+	// No inline bill: this runs inside gatewayMu-held cascades and
+	// billing takes paygMu (lock order paygMu -> gatewayMu). The
+	// segment end caps accrual at now; the minute scheduler (and
+	// the next heartbeat/join settlement) bills the final period.
+	return ws.db.SaveResellerUserBilling(*b)
 }
 
 // runPaygScheduler bills every non-legacy wallet each minute beside

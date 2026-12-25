@@ -29,7 +29,7 @@ func TestDecideRollback(t *testing.T) {
 
 func TestSnapshotAndRollbackAvailable(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "whiteprivatedns"), []byte("binary-v1"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "rmd-panel"), []byte("binary-v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	c := &Checker{current: "v1.0.0", dir: dir}

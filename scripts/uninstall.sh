@@ -126,6 +126,17 @@ fi
 echo ""
 echo -e "${CYAN}[1/7] Stopping and disabling the whiteprivatedns service...${NC}"
 systemctl stop whiteprivatedns 2>/dev/null || true
+# Prove it stopped before archiving/deleting: a live daemon would
+# tear the database copy and keep holding port 53 with files gone.
+STOP_ATTEMPT=0
+while systemctl is-active --quiet whiteprivatedns 2>/dev/null; do
+    STOP_ATTEMPT=$((STOP_ATTEMPT + 1))
+    if [ "${STOP_ATTEMPT}" -ge 15 ]; then
+        echo -e "${RED}✗ Service did not stop; nothing was deleted. Check: systemctl status whiteprivatedns${NC}"
+        exit 1
+    fi
+    sleep 1
+done
 systemctl disable whiteprivatedns 2>/dev/null || true
 
 echo -e "${CYAN}[2/7] Removing the systemd service unit...${NC}"
@@ -146,6 +157,10 @@ if [ -f "${RESOLV_MARKER}" ]; then
     case "${RESOLV_KIND}" in
         symlink)
             RESOLV_TARGET=$(sed -n '2p' "${RESOLV_MARKER}")
+            case "${RESOLV_TARGET}" in
+                /*) : ;;
+                *) RESOLV_TARGET="" ;;
+            esac
             if [ -n "${RESOLV_TARGET}" ]; then
                 rm -f /etc/resolv.conf
                 ln -s "${RESOLV_TARGET}" /etc/resolv.conf
@@ -184,6 +199,9 @@ if [ -f "${FIREWALL_MARKER}" ]; then
     REMOVED=0
     ABSENT=0
     while read -r backend port; do
+        case "${port}" in
+            ''|*[!0-9/]*|*/*/*) continue ;;
+        esac
         if [ -n "${backend}" ] && [ -n "${port}" ]; then
             case "${backend}" in
                 ufw)
@@ -235,7 +253,7 @@ elif [ -d "${INSTALL_DIR}" ]; then
     # carries what cannot be reinstalled and not the 12 MB binary or a backups/ tree that
     # may already hold several copies of itself.
     ARCHIVE_MEMBERS=""
-    for member in config.json data.db master.key certs; do
+    for member in config.json data.db data.db-wal data.db-shm master.key version.json certs; do
         if [ -e "${INSTALL_DIR}/${member}" ]; then
             ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
         fi
@@ -243,7 +261,8 @@ elif [ -d "${INSTALL_DIR}" ]; then
     if [ -n "${ARCHIVE_MEMBERS}" ]; then
         # ARCHIVE_MEMBERS is a deliberate word list of fixed, space-free names.
         # shellcheck disable=SC2086
-        if tar -czf "${BACKUP_ARCHIVE}" -C "${INSTALL_DIR}" ${ARCHIVE_MEMBERS} 2>/dev/null; then
+        if tar -czf "${BACKUP_ARCHIVE}" -C "${INSTALL_DIR}" ${ARCHIVE_MEMBERS} 2>/dev/null \
+            && [ -s "${BACKUP_ARCHIVE}" ] && tar -tzf "${BACKUP_ARCHIVE}" >/dev/null 2>&1; then
             chmod 600 "${BACKUP_ARCHIVE}" 2>/dev/null || true
             ARCHIVE_SIZE=$(du -h "${BACKUP_ARCHIVE}" 2>/dev/null | cut -f1 || echo "?")
             echo -e "  ${GREEN}✓ Backup written: ${BACKUP_ARCHIVE} (${ARCHIVE_SIZE}, mode 600)${NC}"

@@ -18,9 +18,15 @@ func stageForApply(t *testing.T, cfg *InstanceConfig, payload []byte) string {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if len(payload) < 20 || payload[0] != 0x7f {
+		hdr := make([]byte, 20)
+		hdr[0], hdr[1], hdr[2], hdr[3] = 0x7f, 'E', 'L', 'F'
+		hdr[18] = 62 // x86-64; tests run on amd64 CI
+		payload = append(hdr, payload...)
+	}
 	sum := sha256.Sum256(payload)
 	meta, _ := json.Marshal(stagedUpdate{
-		Version: "9.9", SHA256: hex.EncodeToString(sum[:]),
+		Version: "9.9.9", SHA256: hex.EncodeToString(sum[:]),
 		StagedAt: time.Now().Unix()})
 	if err := os.WriteFile(cfg.stagedUpdateBinary(), payload, 0o755); err != nil {
 		t.Fatal(err)
@@ -35,7 +41,7 @@ func writeFreshStatus(t *testing.T, cfg *InstanceConfig) {
 	t.Helper()
 	now := time.Now().Unix()
 	st := Status{InstanceID: "x", Mode: cfg.Mode, State: "serving",
-		StartedAt: now, UpdatedAt: now}
+		Version: "v9.9.9", StartedAt: now, UpdatedAt: now}
 	if err := writeJSON0600(cfg.statusPath(), &st); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +75,7 @@ func TestApplyStagedUpdateSuccessAndRollback(t *testing.T) {
 	if err := a.apply(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(bin); string(got) != "new-binary" {
+	if got, _ := os.ReadFile(bin); !strings.HasSuffix(string(got), "new-binary") {
 		t.Fatalf("binary after update = %q", got)
 	}
 	if got, _ := os.ReadFile(bin + ".prev"); string(got) != "old-binary" {
@@ -107,7 +113,7 @@ func TestApplyStagedUpdateSuccessAndRollback(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "rolled back") {
 		t.Fatalf("rollback error = %v", err)
 	}
-	if got, _ := os.ReadFile(bin); string(got) != "new-binary" {
+	if got, _ := os.ReadFile(bin); !strings.HasSuffix(string(got), "new-binary") {
 		t.Fatalf("binary after rollback = %q, want previous good", got)
 	}
 	if _, err := os.Stat(cfg.stagedUpdateMeta() + ".failed"); err != nil {
@@ -172,12 +178,15 @@ func TestRemoteConfigPlanDefinitionsAndClientCap(t *testing.T) {
 	if len(defs) != 1 || defs[0] != "enable_riot" {
 		t.Fatalf("definitions not canonicalised gaming-only: %v", defs)
 	}
-	// Over-cap snapshot is rejected whole.
+	// Over-cap IPs are truncated with a warning, snapshot applies.
 	cfg.Tenants[0].Clients[0].AllowedIPs = append(
 		cfg.Tenants[0].Clients[0].AllowedIPs, "203.0.113.3")
-	if _, err := cfg.normalize("t1", ModeGateway); err == nil ||
-		!strings.Contains(err.Error(), "max_clients") {
+	normCap, err := cfg.normalize("t1", ModeGateway)
+	if err != nil {
 		t.Fatalf("over-cap error = %v", err)
+	}
+	if got := normCap.tenants[0].Clients[0].AllowedIPs; len(got) != 2 {
+		t.Fatalf("over-cap IPs not truncated: %v", got)
 	}
 	// Always-locked category in definitions is rejected whole.
 	cfg.Tenants[0].Clients[0].AllowedIPs =

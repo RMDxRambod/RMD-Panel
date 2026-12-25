@@ -23,7 +23,8 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router'
-import { ADMIN_BASE, api, downloadBlob, getToken, post, request, throwIf401 } from '../api/client'
+import { ADMIN_BASE, api, downloadBlob, friendlyApiError, getToken, post, request, throwIf401 } from '../api/client'
+import ReauthModal, { type Reauth } from '../components/ReauthModal'
 import { PageHeader } from '../components/ui'
 import { errText } from '../lib/panel'
 import { SALES_TREE, salesHref } from '../lib/salesTree'
@@ -129,15 +130,29 @@ export default function BotWebPanel() {
       } else if (vars.action === 'report_now') {
         if (r.result?.sent) void message.success(L('Daily report sent', 'گزارش روزانه ارسال شد'))
         else void message.warning(L('Daily report was not sent (check the report group/manager)', 'گزارش روزانه ارسال نشد (گروه گزارش/مدیر را بررسی کنید)'))
+      } else if (vars.action === 'bulk_users') {
+        const charged = Number(r.result?.charged ?? 0)
+        const extended = Number(r.result?.extended ?? 0)
+        void message.success(
+          r.result?.replayed
+            ? L(`Already applied earlier — charged ${charged}, extended ${extended}; nobody was charged twice.`,
+                `قبلاً اعمال شده بود — شارژ ${charged} نفر و تمدید ${extended} اشتراک؛ کسی دوباره شارژ نشد.`)
+            : L(`Bulk done — charged ${charged} users, extended ${extended} subscriptions.`,
+                `عملیات همگانی انجام شد — ${charged} کاربر شارژ و ${extended} اشتراک تمدید شد.`),
+        )
       } else if (vars.action === 'gateway_test') {
         if (r.result?.pay_url) void message.success(L('Test payment link created', 'لینک پرداخت تست ساخته شد'))
-        else if (r.result?.note) void message.info(String(r.result.note))
+        else if (r.result?.note) void message.info(friendlyApiError(String(r.result.note)))
         else void message.warning(L('Gateway test returned no payment link', 'تست درگاه لینک پرداختی برنگرداند'))
       } else {
         void message.success(L('Saved', 'ذخیره شد'))
       }
     },
-    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+    onError: (e, vars) => {
+      // Reauth-gated actions show the reason inside ReauthModal.
+      const data = vars.data as { current_password?: unknown } | undefined
+      if (!data?.current_password) void message.error(errText(e, L('Failed', 'انجام نشد')))
+    },
   })
   const doAct = (action: string, data?: unknown, onOk?: () => void) => {
     // One action at a time across the whole page: a double click on
@@ -386,7 +401,7 @@ function Stats({ ctx }: { ctx: Ctx }) {
                 throwIf401(res)
                 if (!res.ok) {
                   const body = await res.json().catch(() => null)
-                  throw new Error(body?.error ?? res.statusText)
+                  throw new Error(friendlyApiError(body?.error ?? res.statusText, res.status))
                 }
                 downloadBlob(await res.blob(), 'rmd-sales-orders.csv')
               } catch (e) {
@@ -477,6 +492,21 @@ function Users({ ctx }: { ctx: Ctx }) {
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState('all')
   const [bulk, setBulk] = useState({ mode: 'bot', amount: 0, days: 0 })
+  // Mandatory idempotency_key: one key per confirmed bulk intent,
+  // kept across a failed/lost attempt so a retry resumes the same
+  // batch server-side instead of charging everyone again. Changing
+  // mode/amount/days is a new intent and mints a new key; success
+  // clears it so the next deliberate bulk run charges again.
+  const bulkKey = useRef<{ fingerprint: string; key: string } | null>(null)
+  const bulkIdempotencyKey = () => {
+    const fingerprint = `${bulk.mode}|${bulk.amount}|${bulk.days}`
+    if (bulkKey.current?.fingerprint !== fingerprint) {
+      const key = globalThis.crypto?.randomUUID?.() ??
+        `bulk-${Date.now()}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`
+      bulkKey.current = { fingerprint, key }
+    }
+    return bulkKey.current.key
+  }
   const rows = d.users.filter((u: any) => {
     if (q && !String(u.id).includes(q) && !(u.username ?? '').toLowerCase().includes(q.toLowerCase())) return false
     if (filter === 'balance' && !(u.wallet_balance > 0)) return false
@@ -599,7 +629,14 @@ function Users({ ctx }: { ctx: Ctx }) {
             okText={L('Apply', 'اعمال')}
             cancelText={L('Cancel', 'انصراف')}
             okButtonProps={{ loading: ctx.busy, disabled: ctx.busy || (bulk.amount <= 0 && bulk.days <= 0) }}
-            onConfirm={() => { if (bulk.amount > 0 || bulk.days > 0) ctx.doAct('bulk_users', { ...bulk, confirm: true }) }}
+            onConfirm={() => {
+              if (ctx.busy || (bulk.amount <= 0 && bulk.days <= 0)) return
+              ctx.doAct(
+                'bulk_users',
+                { ...bulk, confirm: true, idempotency_key: bulkIdempotencyKey() },
+                () => { bulkKey.current = null },
+              )
+            }}
           >
             <Button type="primary" loading={ctx.busy} disabled={ctx.busy || (bulk.amount <= 0 && bulk.days <= 0)}>
               {L('Apply bulk', 'اعمال همگانی')}
@@ -1518,6 +1555,11 @@ function Tools({ ctx }: { ctx: Ctx }) {
   const { message } = App.useApp()
   const [restoreText, setRestoreText] = useState('')
   const [backupBusy, setBackupBusy] = useState(false)
+  const [reauthFor, setReauthFor] = useState<{
+    title: string
+    danger?: boolean
+    run: (r: Reauth) => Promise<void>
+  } | null>(null)
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <Card title={L('Bot settings backup', 'بکاپ تنظیمات ربات')}>
@@ -1533,17 +1575,23 @@ function Tools({ ctx }: { ctx: Ctx }) {
               type="primary"
               loading={backupBusy}
               disabled={backupBusy}
-              onClick={async () => {
+              onClick={() => {
                 if (backupBusy) return
-                setBackupBusy(true)
-                try {
-                  const res = await post<{ result: any }>('/api/sales-panel', { action: 'backup_export' })
-                  downloadBlob(new Blob([JSON.stringify(res.result, null, 2)], { type: 'application/json' }), 'rmd-sales-backup.json')
-                } catch (e) {
-                  void message.error(errText(e, L('Backup download failed', 'دانلود بکاپ انجام نشد')))
-                } finally {
-                  setBackupBusy(false)
-                }
+                setReauthFor({
+                  title: L('Download backup', 'دانلود بکاپ'),
+                  run: async (r) => {
+                    setBackupBusy(true)
+                    try {
+                      const res = await post<{ result: any }>('/api/sales-panel', {
+                        action: 'backup_export',
+                        data: { ...r },
+                      })
+                      downloadBlob(new Blob([JSON.stringify(res.result, null, 2)], { type: 'application/json' }), 'rmd-sales-backup.json')
+                    } finally {
+                      setBackupBusy(false)
+                    }
+                  },
+                })
               }}
             >
               {L('Download backup', 'دانلود بکاپ')}
@@ -1568,11 +1616,18 @@ function Tools({ ctx }: { ctx: Ctx }) {
               cancelText={L('Cancel', 'انصراف')}
               okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
               onConfirm={() => {
+                let parsed: Record<string, unknown>
                 try {
-                  ctx.doAct('backup_restore', { ...JSON.parse(restoreText), confirm: true })
+                  parsed = JSON.parse(restoreText)
                 } catch {
                   void message.error(L('Invalid JSON file', 'فایل JSON معتبر نیست'))
+                  return
                 }
+                setReauthFor({
+                  title: L('Restore settings from this file?', 'تنظیمات از این فایل بازگردانده شود؟'),
+                  danger: true,
+                  run: async (r) => { await ctx.actAsync('backup_restore', { ...parsed, confirm: true, ...r }) },
+                })
               }}
             >
               <Button danger loading={ctx.busy} disabled={!restoreText || ctx.busy}>
@@ -1605,9 +1660,25 @@ function Tools({ ctx }: { ctx: Ctx }) {
               <span>{date(o.created_at)}</span>
             </div>
           ))}
-          {d.bot?.last_error && <Alert type="error" showIcon title={d.bot.last_error} />}
+          {d.bot?.last_error && <Alert type="error" showIcon title={friendlyApiError(d.bot.last_error)} />}
         </Space>
       </Card>
+      <ReauthModal
+        open={!!reauthFor}
+        danger={reauthFor?.danger}
+        title={reauthFor?.title ?? ''}
+        body={L(
+          'Backup actions need your current password (and the two-factor code when it is on).',
+          'برای کارهای بکاپ، رمز فعلی‌تان لازم است (و کد دومرحله‌ای اگر فعال باشد).',
+        )}
+        okText={L('Confirm', 'تأیید')}
+        onCancel={() => setReauthFor(null)}
+        onSubmit={async (r) => {
+          if (!reauthFor) return
+          await reauthFor.run(r)
+          setReauthFor(null)
+        }}
+      />
     </Space>
   )
 }

@@ -163,10 +163,43 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Transaction rollback: once a mutating operation arms TXN_ROLLBACK_FN,
+# an interrupt (INT/TERM) or unexpected error runs that operation's
+# rollback instead of leaving a half-installed instance / half-added
+# connection behind. Explicit failure branches roll back themselves
+# and disarm; the guard makes a second run a no-op.
+TXN_ROLLBACK_FN=""
+TXN_ROLLBACK_RUNNING=0
+TXN_BACKUP_DIR=""
+TXN_WAS_ACTIVE=0
+arm_txn() { TXN_ROLLBACK_FN="$1"; }
+disarm_txn() { TXN_ROLLBACK_FN=""; }
+run_txn_rollback() {
+    [ -n "${TXN_ROLLBACK_FN}" ] || return 0
+    [ "${TXN_ROLLBACK_RUNNING}" = "1" ] && return 0
+    [ "${BASHPID:-$$}" = "$$" ] || return 0
+    TXN_ROLLBACK_RUNNING=1
+    local fn="${TXN_ROLLBACK_FN}"
+    TXN_ROLLBACK_FN=""
+    warn "عملیات قطع شد؛ برگشت خودکار به وضعیت قبل از عملیات…"
+    "${fn}" || true
+    TXN_ROLLBACK_RUNNING=0
+}
+on_txn_signal() {
+    local rc="$1"
+    trap - INT TERM ERR
+    run_txn_rollback
+    exit "${rc}"
+}
+trap 'on_txn_signal 130' INT
+trap 'on_txn_signal 143' TERM
+
 # خروج خاموش ممنوع: هر دستور پیش‌بینی‌نشده‌ای که با set -e نصب را متوقف
 # کند، باید با پیام فارسی روشن تمام شود تا نصاب بداند نصب کامل نشده است.
 on_unexpected_error() {
     local rc=$?
+    trap - ERR INT TERM
+    run_txn_rollback
     printf '✕ خطا: نصب‌کنندهٔ نود در مرحله‌ای پیش‌بینی‌نشده متوقف شد (کد خروج %s، خط %s). نصب کامل نشده است؛ خروجی همین دستور را نگه دارید و دوباره با همان دستور اجرا کنید. اگر باز هم همین‌جا متوقف شد، این پیام و چند خط قبلش را برای پشتیبانی بفرستید.\n' \
         "${rc}" "${BASH_LINENO[0]:-نامشخص}" >&2
     exit "${rc}"
@@ -440,6 +473,7 @@ panel_join_fs_file() { # panel_join_fs_file <name>
 load_panels() {
     reset_panels
     [ -f "${INST_CONFIG}" ] || return 0
+    [ "${VALIDATE_CONFIG:-0}" = "1" ] && validate_node_config "${INST_CONFIG}"
     local line key value pname="" purl="" pdata="" pjoin="" in_panels=0 seen=0
     while IFS= read -r line || [ -n "${line}" ]; do
         key="$(printf '%s' "${line}" | sed -n 's/^[[:space:]]*"\([a-z_]*\)"[[:space:]]*:.*/\1/p')"
@@ -1365,8 +1399,65 @@ preserved_config_values() { # preserved_config_values <path>
         }'
 }
 
+# The binary parses node.json with DisallowUnknownFields: an unknown
+# key (newer binary's field, typo) makes the service refuse to start,
+# and this installer's rewrite would silently DROP it. Refuse before
+# any mutation instead of losing operator/future config. Invalid JSON
+# likewise: load_panels would read it as "no panels" and the rewrite
+# would erase every connection.
+validate_node_config() { # validate_node_config <path>
+    [ -f "$1" ] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$1" <<'PYEOF' || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است یا کلید ناشناخته دارد؛ چیزی تغییر نکرد. کانفیگ را اصلاح کنید یا با نسخهٔ باینری هم‌نسخه‌اش کنید و دوباره اجرا کنید."
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+if not isinstance(cfg, dict):
+    raise SystemExit(1)
+top = {"instance_id","mode","name","panel_url","panels","bind_ip",
+ "public_ip","domain","data_dir","log_file","credential_file","dns_port",
+ "http_port","https_port","game_chat_tls_port","game_chat_xmpp_port",
+ "riot_rtm_port","riot_patcher_port","allow_nonstandard_ports","upstreams",
+ "heartbeat_interval_sec","cache_size","rate_limit_qps","tls"}
+if set(cfg) - top:
+    raise SystemExit(1)
+panels = cfg.get("panels", [])
+if not isinstance(panels, list):
+    raise SystemExit(1)
+for entry in panels:
+    if not isinstance(entry, dict) or set(entry) - {"name","panel_url","data_dir","join_code_file"}:
+        raise SystemExit(1)
+tls = cfg.get("tls")
+if tls is not None and (not isinstance(tls, dict)
+        or set(tls) - {"cert_file","key_file","dot_port","doh_port"}):
+    raise SystemExit(1)
+PYEOF
+        return 0
+    fi
+    # No python3: at least refuse unknown top-level keys (depth-1 scan).
+    local unknown
+    unknown="$(sed -e 's/,/\n/g' -e 's/\[/[\n/g' -e 's/\]/\n]/g' \
+        -e 's/{/{\n/g' -e 's/}/\n}/g' "$1" | awk '
+        function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
+        {
+            line = trim($0)
+            if (line == "{" || line == "[") { depth++; next }
+            if (line == "}" || line == "]") { depth--; next }
+            if (depth != 1) next
+            if (!match(line, /^"[^"]+"[ \t]*:/)) next
+            key = substr(line, 2, RLENGTH - 3); gsub(/[ \t]/, "", key)
+            if (key !~ /^(instance_id|mode|name|panel_url|panels|bind_ip|public_ip|domain|data_dir|log_file|credential_file|dns_port|http_port|https_port|game_chat_tls_port|game_chat_xmpp_port|riot_rtm_port|riot_patcher_port|allow_nonstandard_ports|upstreams|heartbeat_interval_sec|cache_size|rate_limit_qps|tls)$/)
+                print key
+        }')"
+    [ -z "${unknown}" ] \
+        || die "کانفیگ ${INST_DIR_REAL}/node.json کلید ناشناخته دارد (${unknown})؛ چیزی تغییر نکرد. کانفیگ را اصلاح کنید و دوباره اجرا کنید."
+}
+
 write_node_config() { # write_node_config <path>
     local path="$1"
+    validate_node_config "${path}"
     local mode="dedicated"
     if [ "${MODE}" = "gateway" ] || [ "${#PANEL_NAMES[@]}" -gt 1 ]; then
         mode="gateway"
@@ -1455,7 +1546,9 @@ EOF_PRESERVED
     [ -n "${rate_limit}" ] && extra_block="${extra_block},
   \"rate_limit_qps\": ${rate_limit}"
     local tls_block=""
-    if [ "${DISABLE_EXTRA}" != "1" ] && [ -n "${tls_cert}" ] && [ -n "${tls_key}" ]; then
+    if [ "${DISABLE_EXTRA}" != "1" ] && [ -n "${tls_cert}" ] && [ -n "${tls_key}" ] \
+        && [ -f "$(config_fs_path "${tls_cert}")" ] \
+        && [ -f "$(config_fs_path "${tls_key}")" ]; then
         # tls کاستوم اپراتور عیناً می‌ماند.
         tls_block=",
   \"tls\": {
@@ -1524,14 +1617,34 @@ EOF
 # کلید و سرتیفیکیت خود نود همین‌جا ساخته می‌شود؛ نصاب هیچ سرتیفیکیتی وارد
 # نمی‌کند. سرتیفیکیت خودامضاست (هویت نود برای DoT/DoH) و گواهی عمومی CA
 # نیست. در نصب دوباره، جفت موجود حفظ می‌شود تا هویت نود عوض نشود.
+# Existing pair is only reused when it is a real, matching, unexpired
+# cert/key. A torn pair (crash between the two renames, hand-copied
+# files, expired cert) used to be trusted on size alone and DoT/DoH
+# then failed at runtime with CERT_READY=1 in the manifest.
+node_certificate_pair_valid() {
+    [ -f "${INST_CERT_FILE}" ] && [ ! -L "${INST_CERT_FILE}" ] \
+        && [ -f "${INST_KEY_FILE}" ] && [ ! -L "${INST_KEY_FILE}" ] \
+        && [ -s "${INST_CERT_FILE}" ] && [ -s "${INST_KEY_FILE}" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 0
+    openssl x509 -in "${INST_CERT_FILE}" -noout -checkend 0 >/dev/null 2>&1 || return 1
+    local cert_pub key_pub
+    cert_pub="$(openssl x509 -in "${INST_CERT_FILE}" -pubkey -noout 2>/dev/null)" || return 1
+    key_pub="$(openssl pkey -in "${INST_KEY_FILE}" -pubout 2>/dev/null)" || return 1
+    [ -n "${cert_pub}" ] && [ "${cert_pub}" = "${key_pub}" ]
+}
+
 ensure_node_certificate() {
     CERT_READY=0
-    if [ -s "${INST_CERT_FILE}" ] && [ -s "${INST_KEY_FILE}" ]; then
+    if node_certificate_pair_valid; then
         chmod 0644 "${INST_CERT_FILE}"
         chmod 0600 "${INST_KEY_FILE}"
         chown "${INST_USER}:${INST_USER}" "${INST_CERT_FILE}" "${INST_KEY_FILE}" 2>/dev/null || true
         CERT_READY=1
         return 0
+    fi
+    if [ -e "${INST_CERT_FILE}" ] || [ -e "${INST_KEY_FILE}" ]; then
+        warn "جفت کلید/سرتیفیکیت موجود نود معتبر نیست (ناقص، ناهماهنگ یا منقضی)؛ جفت تازه ساخته می‌شود تا DoT/DoH با سرتیفیکیت خراب بالا نیاید."
+        rm -f "${INST_CERT_FILE}" "${INST_KEY_FILE}"
     fi
     if ! command -v openssl >/dev/null 2>&1; then
         warn "openssl پیدا نشد؛ کلید/سرتیفیکیت نود ساخته نشد و DoT/DoH خاموش می‌ماند. اتصال با کد و سرویس 53/80/443 بعد از تأیید مدیر کار می‌کند."
@@ -1540,8 +1653,10 @@ ensure_node_certificate() {
     local cn="${DOMAIN:-${INST_NAME}}"
     local san="IP:${BIND_IP}"
     [ -n "${DOMAIN}" ] && san="${san},DNS:${DOMAIN}"
-    local tmp_key="${INST_CERT_FILE}.key.new" tmp_cert="${INST_CERT_FILE}.new"
-    rm -f "${tmp_key}" "${tmp_cert}"
+    local tmp_key tmp_cert
+    tmp_key="$(mktemp "$(dirname "${INST_KEY_FILE}")/.node-key.XXXXXX")" || return 1
+    tmp_cert="$(mktemp "$(dirname "${INST_CERT_FILE}")/.node-cert.XXXXXX")" \
+        || { rm -f "${tmp_key}"; return 1; }
     if ! openssl req -x509 -newkey rsa:2048 -nodes \
             -keyout "${tmp_key}" -out "${tmp_cert}" -days 825 \
             -subj "/CN=${cn}" -addext "subjectAltName=${san}" >/dev/null 2>&1; then
@@ -1550,7 +1665,7 @@ ensure_node_certificate() {
         openssl req -x509 -newkey rsa:2048 -nodes \
             -keyout "${tmp_key}" -out "${tmp_cert}" -days 825 \
             -subj "/CN=${cn}" >/dev/null 2>&1 \
-            || { warn "ساخت کلید/سرتیفیکیت نود ناموفق بود."; return 1; }
+            || { rm -f "${tmp_key}" "${tmp_cert}"; warn "ساخت کلید/سرتیفیکیت نود ناموفق بود."; return 1; }
     fi
     chmod 0600 "${tmp_key}"
     chmod 0644 "${tmp_cert}"
@@ -1646,8 +1761,14 @@ if [ "${current}" = "${want}" ]; then
     exit 0
 fi
 install_atomic() {
-    local src="$1" dst="$2" tmp="${dst}.rmd-new-$$"
-    cp -f "${src}" "${tmp}" && chmod 0755 "${tmp}" && chown root:root "${tmp}" 2>/dev/null; mv -f "${tmp}" "${dst}"
+    local src="$1" dst="$2" tmp
+    tmp="$(mktemp "$(dirname "${dst}")/.rmd-new.XXXXXX")" || return 1
+    if ! cp -f "${src}" "${tmp}" || ! chmod 0755 "${tmp}" \
+        || ! chown root:root "${tmp}"; then
+        rm -f "${tmp}"
+        return 1
+    fi
+    mv -f "${tmp}" "${dst}"
 }
 health() {
     local since="$1" deadline=$(( $(date +%s) + 45 )) stable=0 now mtime
@@ -1845,7 +1966,14 @@ prune_backups() { # prune_backups <pre-connection|pre-uninstall|pre-update> [exc
         | tail -n "+${keep_from}" \
         | while IFS= read -r old_backup; do
             case "${old_backup}" in
-                "${INST_DIR}/backups/$1-"*) rm -rf "${old_backup}" ;;
+                "${INST_DIR}/backups/$1-"*)
+                    # Never recurse through a symlink planted in backups/.
+                    if [ -L "${old_backup}" ]; then
+                        rm -f "${old_backup}"
+                    elif [ -d "${old_backup}" ]; then
+                        rm -rf "${old_backup}"
+                    fi
+                    ;;
             esac
         done || true
     return 0
@@ -1897,6 +2025,23 @@ service_stays_up() {
     return 1
 }
 
+# Stop a unit and prove it stopped. "systemctl stop || true" followed
+# by deleting files left a still-running process holding 53/80/443
+# with its binary/config gone when stop failed or timed out.
+stop_verified() { # stop_verified <unit>
+    systemctl stop "$1" >/dev/null 2>&1 || true
+    local attempt=0 state
+    while [ "${attempt}" -lt 15 ]; do
+        state="$(systemctl is-active "$1" 2>/dev/null || true)"
+        case "${state}" in
+            inactive|failed|unknown|"") return 0 ;;
+        esac
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    return 1
+}
+
 # ------------------------------------------------------------------------------
 # نصب / آپدیت درجا. ترتیب امن: preflight، دانلود و بررسی، بعد تغییرات —
 # و تغییرات فقط داخل پوشه و unit همین نمونه است.
@@ -1937,9 +2082,10 @@ check_foreign_collision() {
 
 rollback_fresh() {
     warn "برگشت نصب تازه: فقط فایل‌ها و سرویس همین نمونه («${INST_NAME}») پاک می‌شود."
-    systemctl stop "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    stop_verified "${INST_UPDATE_PATH_UNIT}" || true
+    stop_verified "${INST_UPDATE_UNIT}" || true
     systemctl disable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
-    systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+    stop_verified "${INST_UNIT}" || true
     systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
     rm -f "${INST_UNIT_FILE}" "${INST_UPDATE_UNIT_FILE}" "${INST_UPDATE_PATH_FILE}"
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -1997,7 +2143,8 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         systemctl stop "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
         systemctl disable "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
     fi
-    if [ -f "${INST_DIR}/bin/rmd-node.prev" ]; then
+    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/bin.snapshot" ] \
+        && [ -f "${INST_DIR}/bin/rmd-node.prev" ]; then
         mv -f "${INST_DIR}/bin/rmd-node.prev" "${INST_DIR}/bin/rmd-node"
         chmod 0755 "${INST_DIR}/bin/rmd-node"
     elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/bin.absent" ]; then
@@ -2059,6 +2206,78 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
+# Rollback bodies for the transaction trap (see arm_txn). They read
+# TXN_* globals set by the arming operation; locals of that operation
+# are not visible here.
+txn_rollback_install() {
+    if [ "${EXISTING:-0}" = "1" ]; then
+        restore_existing_backup "${TXN_BACKUP_DIR}"
+        scrub_backups_join_codes
+        if [ "${KEPT_DATA:-0}" != "1" ] && [ "${TXN_WAS_ACTIVE}" = "1" ]; then
+            systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
+            service_stays_up || true
+        fi
+    else
+        rollback_fresh
+    fi
+}
+
+TXN_NODE_NAME=""; TXN_DATA_DIR=""; TXN_ENTRY_EXISTS=0
+TXN_DATA_EXISTED=0; TXN_CRED_EXISTED=0
+txn_rollback_connection() {
+    restore_existing_backup "${TXN_BACKUP_DIR}"
+    scrub_backups_join_codes
+    if [ "${TXN_ENTRY_EXISTS}" != "1" ] && [ "${TXN_DATA_EXISTED}" != "1" ]; then
+        rm -rf "${TXN_DATA_DIR}"
+    elif [ "${TXN_ENTRY_EXISTS}" != "1" ] && [ "${TXN_CRED_EXISTED}" != "1" ]; then
+        rm -f "${TXN_DATA_DIR}/node-credential.json" \
+              "${TXN_DATA_DIR}/credential.json" \
+              "${TXN_DATA_DIR}/status.json"
+    fi
+    load_panels
+    if [ "${TXN_WAS_ACTIVE}" = "1" ]; then
+        systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
+        service_stays_up || true
+    else
+        systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+    fi
+}
+
+TXN_TRASH_DIR=""; TXN_SECRET_DIR=""
+# Secret/identity files of one connection: credential alone is not
+# the whole identity — node-key.pem signs heartbeats and
+# applied-config.json can serve the deleted customer's snapshot.
+CONNECTION_SECRET_FILES="node-credential.json credential.json status.json node-key.pem node-cert.pem node.csr.pem identity.json applied-config.json acme.crt acme.key acme-account.key"
+txn_rollback_delete() {
+    restore_existing_backup "${TXN_BACKUP_DIR}"
+    scrub_backups_join_codes
+    if [ -n "${TXN_TRASH_DIR}" ] && [ -d "${TXN_TRASH_DIR}" ] \
+        && [ ! -e "${TXN_DATA_DIR}" ]; then
+        mkdir -p "$(dirname "${TXN_DATA_DIR}")"
+        mv -f "${TXN_TRASH_DIR}" "${TXN_DATA_DIR}"
+    fi
+    if [ -n "${TXN_SECRET_DIR}" ] && [ -d "${TXN_SECRET_DIR}" ]; then
+        local sf
+        for sf in ${CONNECTION_SECRET_FILES}; do
+            if [ -f "${TXN_SECRET_DIR}/${sf}" ] && [ ! -e "${TXN_DATA_DIR}/${sf}" ]; then
+                mkdir -p "${TXN_DATA_DIR}"
+                mv -f "${TXN_SECRET_DIR}/${sf}" "${TXN_DATA_DIR}/${sf}"
+            fi
+        done
+        if [ -f "${TXN_SECRET_DIR}/instance-credential.json" ] \
+            && [ ! -e "${INST_CREDENTIAL_FILE}" ]; then
+            mv -f "${TXN_SECRET_DIR}/instance-credential.json" \
+                "${INST_CREDENTIAL_FILE}"
+        fi
+        rm -rf "${TXN_SECRET_DIR}"
+    fi
+    load_panels
+    if [ "${TXN_WAS_ACTIVE}" = "1" ]; then
+        systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
+        service_stays_up || true
+    fi
+}
+
 # prompt_node_name: هنگام نصب، اگر اسم نود با --name داده نشده باشد از
 # نصاب پرسیده می‌شود (از ترمینال، حتی وقتی اسکریپت با curl پایپ شده).
 # خالی یعنی node1. در اجرای غیرتعاملی (بدون ترمینال) همان node1 می‌ماند
@@ -2116,6 +2335,7 @@ migrate_legacy_env_code() {
 }
 
 add_or_join_connection() { # add_or_join_connection <instance> <node-name>
+    VALIDATE_CONFIG=1
     local gateway_name="$1" node_name="$2"
     valid_name "${gateway_name}" || die "نام gateway معتبر نیست."
     valid_name "${node_name}" || die "نام نود معتبر نیست."
@@ -2209,6 +2429,11 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
         cred_existed=1
     fi
 
+    TXN_BACKUP_DIR="${backup_dir}"; TXN_WAS_ACTIVE="${was_active}"
+    TXN_NODE_NAME="${node_name}"; TXN_DATA_DIR="${data_dir_pre}"
+    TXN_ENTRY_EXISTS="${entry_exists}"; TXN_DATA_EXISTED="${data_existed}"
+    TXN_CRED_EXISTED="${cred_existed}"
+    arm_txn txn_rollback_connection
     ensure_panel_dirs
     migrate_legacy_env_code
     write_panel_join_code "${node_name}" "${JOIN_CODE}"
@@ -2239,6 +2464,7 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
         else
             systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
         fi
+        disarm_txn
         die "افزودن نود «${node_name}» ناموفق بود و gateway به کانفیگ قبلی برگشت؛ اتصال‌های دیگر حفظ شدند. لاگ: bash install-rmd-node.sh logs --gateway ${gateway_name} --name ${node_name}"
     fi
     wait_for_join "${node_name}"
@@ -2256,6 +2482,7 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
         rmdir "$(legacy_record_dir "${node_name}")" 2>/dev/null || true
     fi
 
+    disarm_txn
     echo
     if [ "${entry_exists}" = "1" ]; then
         ok "نود «${node_name}» با کد خودش به پنل خودش وصل شد."
@@ -2292,6 +2519,7 @@ validate_resource_limits() {
 }
 
 cmd_install() {
+    VALIDATE_CONFIG=1
     require_root
     valid_name "${NAME}" || die "نام نمونه معتبر نیست: فقط حروف کوچک انگلیسی، عدد و خط تیره، شروع با حرف، حداکثر ۲۰ نویسه (مثل node1)."
     if [ -n "${BIND_IP}" ]; then
@@ -2471,6 +2699,8 @@ cmd_install() {
     # خورد، rollback همان سرویس قبلی را دوباره فعال کند و خاموش نماند.
     local was_active=0
     systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
+    TXN_WAS_ACTIVE="${was_active}"; TXN_BACKUP_DIR=""
+    arm_txn txn_rollback_install
     if ! id "${INST_USER}" >/dev/null 2>&1; then
         useradd --system --no-create-home --home-dir "${INST_DIR_REAL}" \
             --shell /usr/sbin/nologin "${INST_USER}" \
@@ -2507,6 +2737,7 @@ cmd_install() {
     local backup_dir=""
     if [ "${EXISTING}" = "1" ]; then
         backup_dir="${INST_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)-$$"
+        TXN_BACKUP_DIR="${backup_dir}"
         mkdir -p "${backup_dir}"
         chmod 0700 "${backup_dir}"
         local f
@@ -2519,6 +2750,8 @@ cmd_install() {
         [ -f "${INST_CONFIG}" ] || : > "${backup_dir}/node.json.absent"
         if [ -f "${INST_DIR}/bin/rmd-node" ]; then
             cp -f "${INST_DIR}/bin/rmd-node" "${INST_DIR}/bin/rmd-node.prev"
+            chmod 0755 "${INST_DIR}/bin/rmd-node.prev"
+            : > "${backup_dir}/bin.snapshot"
         else
             : > "${backup_dir}/bin.absent"
         fi
@@ -2637,6 +2870,11 @@ cmd_install() {
         rollback_fresh
         die "daemon-reload ناموفق بود و نصب تازه به‌طور کامل برگشت (فقط فایل‌های همین نمونه پاک شد؛ سرویس‌های دیگر دست‌نخورده ماندند). علت را از لاگ systemd بررسی کنید و دوباره اجرا کنید."
     fi
+    if [ "${KEPT_DATA}" = "1" ]; then
+        rm -f "${INST_DATA_DIR}/rmd-node.update" \
+              "${INST_DATA_DIR}/update-staged.json" \
+              "${INST_DATA_DIR}/update-staged.json.failed"
+    fi
     enable_or_warn "${INST_UPDATE_PATH_UNIT}"
     systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
     if [ "${should_start}" = "1" ]; then
@@ -2676,6 +2914,7 @@ cmd_install() {
     prune_backups pre-update
     prune_backups pre-connection
     prune_backups pre-uninstall
+    disarm_txn
 
     echo
     ok "نصب نمونهٔ «${NAME}» تمام شد (حالت: ${MODE})."
@@ -3352,6 +3591,7 @@ EOF_LIST
 # اتصال‌های دیگر لمس نمی‌شود.
 # ------------------------------------------------------------------------------
 delete_connection() { # delete_connection <gateway> <node>
+    VALIDATE_CONFIG=1
     local gateway_name="$1" node_name="$2"
     instance_paths "${gateway_name}"
     [ -f "${INST_MANIFEST}" ] || die "gateway با نام «${gateway_name}» پیدا نشد؛ چیزی حذف نشد."
@@ -3394,6 +3634,10 @@ delete_connection() { # delete_connection <gateway> <node>
     prune_backups pre-uninstall "${backup_dir}"
     local was_active=0
     systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
+    TXN_BACKUP_DIR="${backup_dir}"; TXN_WAS_ACTIVE="${was_active}"
+    TXN_NODE_NAME="${node_name}"; TXN_DATA_DIR="${data_dir}"
+    TXN_TRASH_DIR=""; TXN_SECRET_DIR=""
+    arm_txn txn_rollback_delete
 
     # ورودی همین اتصال از panels[] برداشته می‌شود؛ بقیه عیناً می‌مانند.
     local -a keep_names=() keep_urls=() keep_data=() keep_join=()
@@ -3415,46 +3659,56 @@ delete_connection() { # delete_connection <gateway> <node>
     if [ "${KEEP_DATA}" != "1" ]; then
         case "${data_dir}" in
             "${INST_DIR}/data/panels/"*)
-                if [ -d "${data_dir}" ]; then
+                if [ -d "${data_dir}" ] && [ ! -L "${data_dir}" ]; then
                     trash_dir="${backup_dir}/panel-data"
+                    TXN_TRASH_DIR="${trash_dir}"
                     mv -f "${data_dir}" "${trash_dir}"
                 fi
                 ;;
             *)
-                warn "data_dir این اتصال بیرون پوشهٔ نمونه است و دست نخورد: ${data_dir}"
+                # Outside the instance tree the directory itself is
+                # not ours to delete, but the deleted connection's
+                # credential/key/applied-config must not survive:
+                # move exactly those known files to the backup
+                # (deleted on success, restored on rollback).
+                warn "data_dir این اتصال بیرون پوشهٔ نمونه است؛ فقط credential و کلید و وضعیت همان اتصال از آن برداشته می‌شود: ${data_dir}"
+                secret_dir="${backup_dir}/panel-secrets"
+                TXN_SECRET_DIR="${secret_dir}"
+                mkdir -p "${secret_dir}"; chmod 0700 "${secret_dir}"
+                local sf
+                for sf in ${CONNECTION_SECRET_FILES}; do
+                    if [ -f "${data_dir}/${sf}" ] && [ ! -L "${data_dir}/${sf}" ]; then
+                        mv -f "${data_dir}/${sf}" "${secret_dir}/${sf}"
+                    fi
+                done
                 ;;
         esac
     else
         # داده می‌ماند تا نصب دوباره با همان نام ممکن باشد، ولی کد
-        # یک‌بارمصرف و credential/status اتصال حذف‌شده نمی‌ماند؛ وگرنه
-        # نصب دوبارهٔ همان نام با credential قبلی «وصل‌شده» دیده می‌شود
-        # و کد تازه‌اش مصرف نمی‌شود. تا موفقیت حذف، این فایل‌ها در بکاپ
-        # جاری نگه داشته می‌شوند تا rollback آن‌ها را برگرداند.
+        # یک‌بارمصرف و credential/کلید/وضعیت اتصال حذف‌شده نمی‌ماند؛
+        # وگرنه نصب دوبارهٔ همان نام با هویت قبلی «وصل‌شده» دیده
+        # می‌شود و کد تازه‌اش مصرف نمی‌شود. تا موفقیت حذف، این
+        # فایل‌ها در بکاپ جاری نگه داشته می‌شوند تا rollback
+        # آن‌ها را برگرداند. data_dir بیرون نمونه هم همین حکم را دارد.
         if [ -e "${join_file}" ]; then
             : > "${join_file}" 2>/dev/null || rm -f "${join_file}"
             chmod 0600 "${join_file}" 2>/dev/null || true
         fi
-        case "${data_dir}" in
-            "${INST_DIR}/data/panels/"*)
-                secret_dir="${backup_dir}/panel-secrets"
-                mkdir -p "${secret_dir}"
-                chmod 0700 "${secret_dir}"
-                local sf
-                for sf in node-credential.json credential.json status.json; do
-                    if [ -f "${data_dir}/${sf}" ]; then
-                        mv -f "${data_dir}/${sf}" "${secret_dir}/${sf}"
-                    fi
-                done
-                if [ "${node_name}" = "${INST_NAME}" ] \
-                    && [ -f "${INST_CREDENTIAL_FILE}" ]; then
-                    mv -f "${INST_CREDENTIAL_FILE}" \
-                        "${secret_dir}/instance-credential.json"
-                fi
-                ;;
-            *)
-                warn "data_dir این اتصال بیرون پوشهٔ نمونه است و دست نخورد: ${data_dir}"
-                ;;
-        esac
+        secret_dir="${backup_dir}/panel-secrets"
+        TXN_SECRET_DIR="${secret_dir}"
+        mkdir -p "${secret_dir}"
+        chmod 0700 "${secret_dir}"
+        local sf
+        for sf in ${CONNECTION_SECRET_FILES}; do
+            if [ -f "${data_dir}/${sf}" ] && [ ! -L "${data_dir}/${sf}" ]; then
+                mv -f "${data_dir}/${sf}" "${secret_dir}/${sf}"
+            fi
+        done
+        if [ "${node_name}" = "${INST_NAME}" ] \
+            && [ -f "${INST_CREDENTIAL_FILE}" ]; then
+            mv -f "${INST_CREDENTIAL_FILE}" \
+                "${secret_dir}/instance-credential.json"
+        fi
     fi
 
     write_node_config "${INST_CONFIG}"
@@ -3463,7 +3717,7 @@ delete_connection() { # delete_connection <gateway> <node>
 
     local restart_ok=1
     if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
-        systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+        stop_verified "${INST_UNIT}" || restart_ok=0
         systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
     elif [ "${was_active}" = "1" ] || node_joined || join_code_stored; then
         enable_or_warn "${INST_UNIT}"
@@ -3473,30 +3727,8 @@ delete_connection() { # delete_connection <gateway> <node>
     fi
     if [ "${restart_ok}" != "1" ]; then
         warn "gateway بعد از حذف بالا نیامد؛ کانفیگ و دادهٔ قبلی برمی‌گردد تا نودهای دیگر آسیب نبینند…"
-        restore_existing_backup "${backup_dir}"
-        scrub_backups_join_codes
-        if [ -n "${trash_dir}" ] && [ -d "${trash_dir}" ] && [ ! -e "${data_dir}" ]; then
-            mkdir -p "$(dirname "${data_dir}")"
-            mv -f "${trash_dir}" "${data_dir}"
-        fi
-        if [ -n "${secret_dir}" ] && [ -d "${secret_dir}" ]; then
-            local sf
-            for sf in node-credential.json credential.json status.json; do
-                if [ -f "${secret_dir}/${sf}" ] && [ ! -e "${data_dir}/${sf}" ]; then
-                    mkdir -p "${data_dir}"
-                    mv -f "${secret_dir}/${sf}" "${data_dir}/${sf}"
-                fi
-            done
-            if [ -f "${secret_dir}/instance-credential.json" ] \
-                && [ ! -e "${INST_CREDENTIAL_FILE}" ]; then
-                mv -f "${secret_dir}/instance-credential.json" \
-                    "${INST_CREDENTIAL_FILE}"
-            fi
-            rm -rf "${secret_dir}"
-        fi
-        load_panels
-        systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
-        service_stays_up || true
+        txn_rollback_delete
+        disarm_txn
         die "حذف نود «${node_name}» ناموفق بود و gateway به وضعیت قبلی برگشت؛ نودهای دیگر حفظ شدند."
     fi
     if [ -n "${trash_dir}" ] && [ -d "${trash_dir}" ]; then
@@ -3509,6 +3741,7 @@ delete_connection() { # delete_connection <gateway> <node>
     scrub_backups_join_codes
     prune_backups pre-connection
     prune_backups pre-uninstall
+    disarm_txn
     if legacy_record_exists "${node_name}"; then
         rm -rf "$(legacy_record_dir "${node_name}")"
     fi
@@ -3560,14 +3793,27 @@ cmd_uninstall() {
     confirm "نمونهٔ «${NAME}» (${mode}) حذف شود؟ فقط سرویس و فایل‌های همین نمونه پاک می‌شود." \
         || die "حذف لغو شد؛ چیزی تغییر نکرد."
 
-    systemctl stop "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    # Stop watcher, updater and service and PROVE they stopped before
+    # deleting anything: a running updater could reinstall the binary
+    # mid-uninstall, and a service that ignored stop would keep
+    # 53/80/443 with its files gone.
+    stop_verified "${INST_UPDATE_PATH_UNIT}" || true
+    stop_verified "${INST_UPDATE_UNIT}" || true
+    if ! stop_verified "${INST_UNIT}"; then
+        die "سرویس نمونهٔ «${NAME}» متوقف نشد؛ چیزی حذف نشد. وضعیت را ببینید: systemctl status ${INST_UNIT}"
+    fi
     systemctl disable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
-    systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
     systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
     rm -f "${INST_UNIT_FILE}" "${INST_UPDATE_UNIT_FILE}" "${INST_UPDATE_PATH_FILE}"
     systemctl daemon-reload >/dev/null 2>&1 || true
     rm -rf "${INST_ETC}"
     if [ "${KEEP_DATA}" = "1" ]; then
+        # A staged update left in kept data would fire the moment the
+        # path watcher is recreated on reinstall — possibly an old or
+        # already-failed binary. It is not data worth keeping.
+        rm -f "${INST_DATA_DIR}/rmd-node.update" \
+              "${INST_DATA_DIR}/update-staged.json" \
+              "${INST_DATA_DIR}/update-staged.json.failed"
         for i in "${!PANEL_NAMES[@]}"; do
             scrub_panel_join_code "${PANEL_NAMES[$i]}"
         done

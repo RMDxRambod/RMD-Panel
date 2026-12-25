@@ -23,6 +23,17 @@ type LoginAttemptTracker struct {
 	maxTracked  int
 }
 
+// NewLoginAttemptTrackerWithLimit is for reauth/TOTP guessing,
+// where a few missing-code prompts must not lock the operator out
+// as fast as password login does.
+func NewLoginAttemptTrackerWithLimit(maxFailures int) *LoginAttemptTracker {
+	tr := NewLoginAttemptTracker()
+	if maxFailures > 0 {
+		tr.maxFailures = maxFailures
+	}
+	return tr
+}
+
 func NewLoginAttemptTracker() *LoginAttemptTracker {
 	return &LoginAttemptTracker{
 		attempts:    make(map[string][]time.Time),

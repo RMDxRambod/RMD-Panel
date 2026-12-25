@@ -35,6 +35,7 @@ import { SALES_TREE, salesHref, salesKeyFromSearch } from '../lib/salesTree'
 import i18n from '../i18n'
 import { useMode, type Mode } from '../theme'
 import UpdateBanner from './UpdateBanner'
+import SessionExpiredGuard from '../components/SessionExpiredGuard'
 
 const { Sider, Header, Content } = Layout
 
@@ -489,6 +490,7 @@ export default function AppLayout() {
             </Dropdown>
           </div>
         </Header>
+        <SessionExpiredGuard />
         <UpdateBanner />
         <Content style={{ padding: mobile ? '16px 12px 28px' : '24px 24px 40px' }}>
           <div style={{ maxWidth: 1240, margin: '0 auto', width: '100%' }}>

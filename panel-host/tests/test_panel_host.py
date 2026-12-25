@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -140,6 +141,9 @@ class Client:
 
 def make_client(test_case, **overrides):
     tmp = tempfile.mkdtemp(prefix="wpd-panel-test-")
+    # Every test DB lives here; without cleanup a full suite
+    # leaks >1000 dirs and fills /tmp (tmpfs) mid-run.
+    test_case.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
     cfg = {
         "db_path": os.path.join(tmp, "panel.db"),
         "admin_password_hash": hash_password(ADMIN_PASSWORD,
@@ -150,6 +154,19 @@ def make_client(test_case, **overrides):
     }
     cfg.update(overrides)
     wsgi_app = create_app(cfg)
+    # Tests jump the fake clock by days (expiry/billing); the
+    # production 12h session idle timeout would log the admin
+    # out mid-test for an unrelated reason. Idle behaviour has
+    # its own explicit tests that turn it back on.
+    _conn = sqlite3.connect(cfg["db_path"])
+    try:
+        _conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("session_idle_minutes", "0"))
+        _conn.commit()
+    finally:
+        _conn.close()
     client = Client(wsgi_app)
     client.cookies["wpd_lang"] = "en"
     client.db_path = cfg["db_path"]

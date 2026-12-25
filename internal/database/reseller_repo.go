@@ -195,6 +195,41 @@ func (db *DB) DeleteResellerWallet(resellerID string) error {
 	return db.deleteSealed(bucketResellerWallets, resellerID)
 }
 
+// putSealedTx writes one sealed record inside an existing bolt tx.
+func (db *DB) putSealedTx(tx *bolt.Tx, bucket []byte, key string, val any) error {
+	data, err := db.encodeSetting(val)
+	if err != nil {
+		return err
+	}
+	b, err := tx.CreateBucketIfNotExists(bucket)
+	if err != nil {
+		return err
+	}
+	return b.Put([]byte(key), data)
+}
+
+// SaveWalletWithTx persists a wallet row and its ledger row in ONE
+// bolt transaction: a crash between the two writes used to leave
+// the balance moved with no ledger/idempotency record, so a retry
+// applied the same movement a second time. ledger may be nil.
+func (db *DB) SaveWalletWithTx(w ResellerWallet, ledger *ResellerWalletTx) error {
+	if w.ResellerID == "" {
+		return fmt.Errorf("wallet reseller id is required")
+	}
+	if ledger != nil && (ledger.ID == "" || ledger.ResellerID != w.ResellerID) {
+		return fmt.Errorf("wallet tx id and matching reseller id are required")
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		if err := db.putSealedTx(tx, bucketResellerWallets, w.ResellerID, w); err != nil {
+			return err
+		}
+		if ledger != nil {
+			return db.putSealedTx(tx, bucketResellerWalletTx, ledger.ID, *ledger)
+		}
+		return nil
+	})
+}
+
 func (db *DB) SaveResellerWalletTx(tx ResellerWalletTx) error {
 	if tx.ID == "" || tx.ResellerID == "" {
 		return fmt.Errorf("wallet tx id and reseller id are required")

@@ -224,6 +224,10 @@ type ClientUsage struct {
 	// next config snapshot.
 	AllowedIPs []string `json:"allowed_ips,omitempty"`
 	MaxClients int      `json:"max_clients,omitempty"`
+	// TrafficResetAt is the last usage-reset stamp (manual or
+	// local cycle rollover): the panel accepts the lower
+	// post-reset figure when this advances.
+	TrafficResetAt int64 `json:"traffic_reset_at,omitempty"`
 }
 
 type HeartbeatResponse struct {
@@ -654,6 +658,12 @@ func (c *centralClient) Heartbeat(ctx context.Context, cred *Credential, req Hea
 	if code == http.StatusUnauthorized || code == http.StatusForbidden ||
 		code == http.StatusNotFound {
 		return nil, failClosedHeartbeat(code, &resp)
+	}
+	if code == http.StatusRequestEntityTooLarge ||
+		normalizedStatus(resp.Status) == "heartbeat_too_large" {
+		// Oversized report: degraded/transport, never fail-closed.
+		// The next heartbeat pages the usage list smaller.
+		return nil, centralRefusal("heartbeat", code, resp.Status, resp.Error)
 	}
 	if code != http.StatusOK {
 		if resp.isApproved() {

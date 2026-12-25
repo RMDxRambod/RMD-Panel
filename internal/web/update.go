@@ -73,12 +73,8 @@ func (ws *WebServer) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		Code            string `json:"code"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
-	if !ws.reauthCurrentPassword(req.CurrentPassword) {
-		log.Printf("[Update] Rejected update request from %s: current password did not match", netutil.ClientIP(r))
-		httpx.WriteJSONError(w, http.StatusForbidden, "Current password is incorrect")
-		return
-	}
-	if !ws.totpGate(w, req.Code) {
+	if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
+		log.Printf("[Update] Rejected update request from %s: reauth failed", netutil.ClientIP(r))
 		return
 	}
 	// Detached from the request: the updater outlives this handler, and the
@@ -182,11 +178,7 @@ func (ws *WebServer) handleUpdateRollback(w http.ResponseWriter, r *http.Request
 		Code            string `json:"code"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
-	if !ws.reauthCurrentPassword(req.CurrentPassword) {
-		httpx.WriteJSONError(w, http.StatusForbidden, "Current password is incorrect")
-		return
-	}
-	if !ws.totpGate(w, req.Code) {
+	if !ws.requireSensitiveReauth(w, r, req.CurrentPassword, req.Code) {
 		return
 	}
 	if err := ws.updater.Rollback(); err != nil {
@@ -213,11 +205,12 @@ func (ws *WebServer) runAutoUpdate(ctx context.Context) {
 	// back, instead of the decision being made once at boot.
 	st := ws.updater.LoadState()
 	if st.TargetVersion != "" && !st.Healthy && !st.RolledBack {
-		if ws.updater.CurrentVersion() == st.TargetVersion {
-			ws.updater.MarkHealthy()
-		} else {
-			go ws.watchUpdateHealth(ctx)
-		}
+		// Real health, not just "process started": the target
+		// version must stay up through a soak window with the
+		// web stack serving before it is marked healthy. A
+		// binary that crashes 10s after boot used to be marked
+		// healthy at second 0 and never rolled back.
+		go ws.watchUpdateHealth(ctx)
 	}
 	ticker := time.NewTicker(6 * time.Hour)
 	defer ticker.Stop()
@@ -258,6 +251,14 @@ func (ws *WebServer) runAutoUpdate(ctx context.Context) {
 // healthy (target came up), rolled back, or the health window passes
 // with the wrong version running, which triggers the rollback.
 func (ws *WebServer) watchUpdateHealth(ctx context.Context) {
+	// Soak: target version must survive 90s of serving first.
+	soak := time.NewTimer(90 * time.Second)
+	select {
+	case <-ctx.Done():
+		soak.Stop()
+		return
+	case <-soak.C:
+	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -265,7 +266,8 @@ func (ws *WebServer) watchUpdateHealth(ctx context.Context) {
 		if st.TargetVersion == "" || st.Healthy || st.RolledBack {
 			return
 		}
-		if ws.updater.CurrentVersion() == st.TargetVersion {
+		if ws.updater.CurrentVersion() == st.TargetVersion ||
+			(st.RollbackStartedAt > 0 && ws.updater.CurrentVersion() == st.PreviousVersion) {
 			ws.updater.MarkHealthy()
 			return
 		}

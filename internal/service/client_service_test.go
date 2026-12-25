@@ -265,23 +265,14 @@ func TestRegisterIPRefusesADuplicateAddressAndKeepsBothAccounts(t *testing.T) {
 		t.Errorf("the refused account lost its own binding (%q), want b1", got)
 	}
 
-	// The operator override still works: a human moving the address between
-	// accounts is an explicit decision, and the conditional de-index must not
-	// take the entry with the old owner.
-	if err := svc.SetClientIP("b1", shared); err != nil {
-		t.Fatalf("SetClientIP override: %v", err)
+	// Operator SetClientIP to an address another account owns is
+	// refused too (duplicate IP in panel is rejected, round 4);
+	// the original owner keeps the mapping.
+	if err := svc.SetClientIP("b1", shared); err == nil {
+		t.Fatal("SetClientIP duplicate override accepted")
 	}
-	if got := indexedIP(t, svc, shared); got != "b1" {
-		t.Fatalf("after the operator override the shared address maps to %q, want b1", got)
-	}
-
-	// And when the first account later moves away on its own, its de-index
-	// must not take the entry the second account now owns with it.
-	if _, _, err := funcIP(svc, "tok-a", "203.0.113.51"); err != nil {
-		t.Fatalf("first account move: %v", err)
-	}
-	if got := indexedIP(t, svc, shared); got != "b1" {
-		t.Errorf("the first account's move took the second account's entry with it (%q), want b1", got)
+	if got := indexedIP(t, svc, shared); got != "a1" {
+		t.Fatalf("after refused override the shared address maps to %q, want a1", got)
 	}
 }
 

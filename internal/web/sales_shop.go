@@ -153,6 +153,12 @@ type salesBulkRun struct {
 	Charged   int   `json:"charged"`
 	Extended  int   `json:"extended"`
 	CreatedAt int64 `json:"created_at"`
+	// Crash-resume journal: users/subs already applied in this
+	// batch, persisted after each one. A retry with the same
+	// idempotency key resumes instead of re-charging everyone.
+	DoneUsers []int64  `json:"done_users,omitempty"`
+	DoneSubs  []string `json:"done_subs,omitempty"`
+	Finished  bool     `json:"finished,omitempty"`
 }
 
 func shopBool(p *bool, def bool) bool {
@@ -322,7 +328,7 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 	// not credit the same order twice.
 	if delta > 0 && orderID != "" {
 		switch kind {
-		case "topup_card", "topup_online", "cashback", "commission", "gift":
+		case "topup_card", "topup_online", "cashback", "commission", "gift", "admin_adjust":
 			for _, txn := range rt.state.WalletTxns {
 				if txn.TelegramUser == userID && txn.Kind == kind && txn.OrderID == orderID {
 					return u.WalletBalance, true
@@ -899,6 +905,8 @@ func checkoutErrText(lang, code string) string {
 		return couponReasonText(lang, strings.TrimPrefix(code, "coupon:"))
 	case code == "wallet_low":
 		return shopText(lang, "موجودی کیف پول کافی نیست؛ اول کیف پول را شارژ کنید.", "Wallet balance is not enough; top up your wallet first.")
+	case code == "price_changed":
+		return shopText(lang, "قیمت یا مبلغ از وقتی دیدید تغییر کرده؛ صفحه تازه شد، دوباره بررسی و پرداخت کنید.", "The price/amount changed since it was quoted; the page was refreshed, please review and pay again.")
 	case code == "balance_changed":
 		return shopText(lang, "موجودی کیف پول از وقتی سهم‌ها را دیدید تغییر کرده؛ صفحه را تازه کنید و دوباره انتخاب کنید.", "Your wallet balance changed since the shares were quoted; refresh and choose again.")
 	case code == "online_unavailable":

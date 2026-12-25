@@ -21,7 +21,7 @@ import (
 // unhealthy update. Panel data is never touched by a rollback.
 
 const (
-	previousBinaryName = "whiteprivatedns.prev"
+	previousBinaryName = "rmd-panel.prev"
 	updateStateName    = ".update-state.json"
 	// HealthWindow is how long a started update may stay unconfirmed
 	// before automatic rollback is decided.
@@ -42,6 +42,9 @@ type UpdateState struct {
 	// the admin still works (SnapshotPrevious starts a fresh
 	// state), and a newer release is unaffected.
 	FailedVersion string `json:"failed_version,omitempty"`
+	// RollbackStartedAt: rollback unit launched; RolledBack is
+	// only recorded once the previous version boots healthy.
+	RollbackStartedAt int64 `json:"rollback_started_at,omitempty"`
 }
 
 // AutoUpdateBlocked reports whether the AUTOMATIC updater must skip
@@ -67,7 +70,7 @@ func (c *Checker) installDir() string {
 	if c.dir != "" {
 		return c.dir
 	}
-	return filepath.Dir(installedBin)
+	return installedDir
 }
 
 func (c *Checker) previousBinaryPath() string {
@@ -104,7 +107,7 @@ func (c *Checker) saveState(st UpdateState) error {
 // Best-effort in Apply: a snapshot failure must not block update.sh,
 // which has its own backup.
 func (c *Checker) SnapshotPrevious(target string) error {
-	src := filepath.Join(c.installDir(), "whiteprivatedns")
+	src := filepath.Join(c.installDir(), binaryName)
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -117,9 +120,16 @@ func (c *Checker) SnapshotPrevious(target string) error {
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, c.previousBinaryPath()); err != nil {
@@ -144,6 +154,15 @@ func (c *Checker) RollbackAvailable() bool {
 func (c *Checker) MarkHealthy() {
 	st := c.LoadState()
 	if st.TargetVersion == "" || st.Healthy || st.RolledBack {
+		return
+	}
+	if c.current == st.PreviousVersion && st.RollbackStartedAt > 0 {
+		// The previous version is back and this process (web +
+		// DNS stack) is up: the rollback really succeeded.
+		st.RolledBack = true
+		st.Healthy = false
+		st.FailedVersion = st.TargetVersion
+		_ = c.saveState(st)
 		return
 	}
 	if c.current != st.TargetVersion {
@@ -180,20 +199,30 @@ func (c *Checker) Rollback() error {
 		return fmt.Errorf("update: no previous version is stored for rollback")
 	}
 	st := c.LoadState()
+	target := filepath.Join(c.installDir(), binaryName)
+	// Atomic swap: stage beside the target, fsync, rename over
+	// it — cp -f truncates the running binary in place and a
+	// crash mid-copy leaves neither version runnable. Then
+	// restart and verify the service actually stays up; the
+	// state file records RolledBack only from inside the unit
+	// AFTER that health check passes, never on mere launch.
 	script := fmt.Sprintf(
-		"cp -f %q %q && chmod 755 %q && systemctl restart whiteprivatedns",
-		c.previousBinaryPath(),
-		filepath.Join(c.installDir(), "whiteprivatedns"),
-		filepath.Join(c.installDir(), "whiteprivatedns"))
-	if err := c.run("systemd-run", "--unit=whiteprivatedns-rollback",
+		"set -e; staged=$(mktemp %q); cp -f %q \"$staged\"; chmod 755 \"$staged\"; "+
+			"mv -f \"$staged\" %q; systemctl restart %s; sleep 5; "+
+			"systemctl is-active --quiet %s",
+		filepath.Join(c.installDir(), ".rollback.XXXXXX"),
+		c.previousBinaryPath(), target, serviceName, serviceName)
+	if err := c.run("systemd-run", "--unit=rmd-panel-rollback",
 		"--collect", "--quiet", "bash", "-c", script); err != nil {
 		return fmt.Errorf("update: could not start rollback: %w", err)
 	}
-	st.RolledBack = true
-	st.Healthy = false
-	if st.TargetVersion != "" {
-		st.FailedVersion = st.TargetVersion
+	// Record intent, not success: RolledBack/FailedVersion are
+	// set when the previous version is observed running healthy
+	// (MarkRolledBackHealthy at boot), so a rollback unit that
+	// fails does not burn the failed-version guard.
+	st.RollbackStartedAt = time.Now().Unix()
+	if err := c.saveState(st); err != nil {
+		return fmt.Errorf("update: rollback started but state could not be recorded: %w", err)
 	}
-	_ = c.saveState(st)
 	return nil
 }

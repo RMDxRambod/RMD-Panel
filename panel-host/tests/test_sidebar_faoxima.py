@@ -17,7 +17,7 @@ class SidebarFaoximaTest(unittest.TestCase):
     def test_master_sections_and_collapsible_settings(self):
         html = render()
         for label in ("منوی اصلی", "مدیریت", "پیکربندی",
-                      "پنل تحت وب ربات", "Version"):
+                      "پنل تحت وب ربات", "نسخه"):
             self.assertIn(label, html)
         self.assertIn('class="side-collapse"', html)
         self.assertIn("/admin/settings?tab=update", html)

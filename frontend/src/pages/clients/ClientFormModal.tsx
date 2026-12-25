@@ -211,7 +211,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       maskClosable={!pending}
       keyboard={!pending}
       cancelButtonProps={{ disabled: pending }}
-      okButtonProps={{ disabled: pending || !catalog.data }}
+      okButtonProps={{ disabled: pending || (editing && catalog.isLoading && !catalog.data) }}
       onCancel={() => { if (!pending) onClose() }}
       onOk={() => form.submit()}
       okText={editing ? t('clients.save') : t('clients.add')}
@@ -268,7 +268,14 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
           <LoadError error={gateways.error} onRetry={() => void gateways.refetch()} />
         )}
         {catalog.error && !catalog.data && (
-          <LoadError error={catalog.error} onRetry={() => void catalog.refetch()} />
+          <>
+            <LoadError error={catalog.error} onRetry={() => void catalog.refetch()} />
+            <Typography.Text type="warning" style={{ display: 'block', marginBottom: 12, fontSize: 12.5 }}>
+              {i18n.language === 'fa'
+                ? 'فهرست سیاست‌ها بارگذاری نشد، اما ساخت/ذخیرهٔ سادهٔ کاربر همچنان ممکن است؛ سیاست‌های فعلی دست‌نخورده می‌مانند.'
+                : 'The policy catalog failed to load, but a simple create/save still works; existing policies stay untouched.'}
+            </Typography.Text>
+          </>
         )}
         <Form.Item name="node_id" label={i18n.language === 'fa' ? 'نود' : 'Node'}
           extra={i18n.language === 'fa' ? 'کاربر روی همین نود سرویس می‌گیرد؛ نود پیش‌فرض موتور داخلی خود پنل است.' : 'The user is served by this node; the default node is the panel\'s internal engine.'}>
@@ -384,7 +391,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                           >
                             <Input dir="ltr" />
                           </Form.Item>
-                          <Button icon={<ReloadOutlined />} title={t('clients.regenUuid')} aria-label={t('clients.regenUuid')} loading={regenUuid.isPending} disabled={pending} onClick={() => { if (!pending) regenUuid.mutate() }} />
+                          <Button icon={<ReloadOutlined />} title={t('clients.regenUuid')} aria-label={t('clients.regenUuid')} loading={regenUuid.isPending} disabled={pending} onClick={() => { if (!pending) modal.confirm({ title: t('clients.regenUuid'), content: t('clients.regenUuidConfirm'), okText: t('clients.regenUuid'), okButtonProps: { danger: true }, cancelText: t('common.cancel'), onOk: () => regenUuid.mutateAsync() }) }} />
                         </Space.Compact>
                       </Form.Item>
                       <Form.Item label={t('clients.fSecret')}>
@@ -401,7 +408,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                           />
                         </Space.Compact>
                       </Form.Item>
-                      <Button danger loading={resetTraffic.isPending} disabled={pending} onClick={() => { if (!pending) resetTraffic.mutate() }}>
+                      <Button danger loading={resetTraffic.isPending} disabled={pending} onClick={() => { if (!pending) modal.confirm({ title: t('clients.resetTraffic'), content: t('clients.resetTrafficConfirm'), okText: t('clients.resetTraffic'), okButtonProps: { danger: true }, cancelText: t('common.cancel'), onOk: () => resetTraffic.mutateAsync() }) }}>
                         {t('clients.resetTraffic')}
                       </Button>
                     </>

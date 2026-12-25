@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import re
 import sqlite3
 import sys
@@ -16,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as panel_app  # noqa: E402
-from test_panel_host import Client, login, make_client  # noqa: E402
+from test_panel_host import ADMIN_PASSWORD, Client, login, make_client  # noqa: E402
 
 PNG_1PX = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
            "CAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
@@ -86,12 +87,14 @@ class Advanced1032Test(unittest.TestCase):
                                ("view1", "viewer")):
             resp = self.client.post_form("/admin/advanced/admins", {
                 "action": "create", "username": username,
-                "password": "Sub-Admin-Pass-1", "role": role})
+                "password": "Sub-Admin-Pass-1", "role": role,
+                "current_password": ADMIN_PASSWORD})
             self.assertEqual(resp["status"], 302, resp["body"][:300])
         # duplicate + primary username rejected
         resp = self.client.post_form("/admin/advanced/admins", {
             "action": "create", "username": "admin",
-            "password": "Sub-Admin-Pass-1", "role": "admin"})
+            "password": "Sub-Admin-Pass-1", "role": "admin",
+            "current_password": ADMIN_PASSWORD})
         self.assertEqual(resp["status"], 400)
         key = self.api_key()
 
@@ -134,12 +137,14 @@ class Advanced1032Test(unittest.TestCase):
         conn.close()
         resp = self.client.post_form("/admin/advanced/admins", {
             "action": "update", "admin_id": view_id, "role": "admin",
-            "enabled": "1"})
+            "enabled": "1",
+            "current_password": ADMIN_PASSWORD})
         self.assertEqual(resp["status"], 302)
         self.assertEqual(
             viewer.get("/admin/settings?tab=advanced")["status"], 200)
         resp = self.client.post_form("/admin/advanced/admins", {
-            "action": "update", "admin_id": view_id, "role": "viewer"})
+            "action": "update", "admin_id": view_id, "role": "viewer",
+            "current_password": ADMIN_PASSWORD})
         self.assertEqual(resp["status"], 302)
         resp = viewer.get("/admin/dashboard")
         self.assertEqual(resp["status"], 302)
@@ -147,7 +152,8 @@ class Advanced1032Test(unittest.TestCase):
             "Location", ""))
         # delete
         resp = self.client.post_form("/admin/advanced/admins", {
-            "action": "delete", "admin_id": view_id})
+            "action": "delete", "admin_id": view_id,
+            "current_password": ADMIN_PASSWORD})
         self.assertEqual(resp["status"], 302)
         conn = self.db()
         self.assertIsNone(conn.execute(
@@ -208,7 +214,8 @@ class Advanced1032Test(unittest.TestCase):
         self.assertEqual(resp["status"], 404)
         # regenerate kills the old key
         resp = self.client.post_form(
-            "/admin/advanced/api-key-regen", {})
+            "/admin/advanced/api-key-regen",
+            {"current_password": ADMIN_PASSWORD})
         self.assertEqual(resp["status"], 302)
         resp = self.client.request("GET", "/api/v1/status",
                                    headers=auth)
@@ -378,6 +385,7 @@ class Advanced1032Test(unittest.TestCase):
             zf.writestr("gateways.py", "# old gateways\n")
             zf.writestr("../evil.py", "evil")
         install_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, install_dir, ignore_errors=True)
         with open(os.path.join(install_dir, "app.py"), "w") as fh:
             fh.write("# new app\n")
         ok, msg = panel_app.rollback_panel_update(
@@ -541,6 +549,7 @@ class Advanced1032Test(unittest.TestCase):
     # migration from a pre-1.0.32 shape ------------------------------
     def test_migration_additive(self):
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         path = os.path.join(tmp, "old.db")
         conn = sqlite3.connect(path)
         conn.executescript(

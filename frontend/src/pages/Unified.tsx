@@ -88,6 +88,7 @@ interface GatewayRow {
   version?: string
   usage_bytes?: number
   last_heartbeat_at?: number
+  offline_grace_expires_at?: number
   config_version: number
   nodes: LogicalNode[]
   is_internal?: boolean
@@ -128,6 +129,24 @@ const fmtBytes = (n?: number) => {
   let i = 0
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
   return `${v.toFixed(1)} ${units[i]}`
+}
+
+// Offline grace (72h): a separate node keeps serving its cached
+// config for at most 72 hours after losing the panel, then stops
+// until it reconnects. The deadline is the node's reported
+// offline_grace_expires_at when present, else last heartbeat + 72h.
+const OFFLINE_GRACE_HOURS = 72
+const graceDeadline = (g: GatewayRow): number => {
+  if (g.offline_grace_expires_at) return g.offline_grace_expires_at
+  return g.last_heartbeat_at ? g.last_heartbeat_at + OFFLINE_GRACE_HOURS * 3600 : 0
+}
+const graceRemainingText = (f: boolean, deadline: number): string => {
+  const secs = deadline - Math.floor(Date.now() / 1000)
+  if (secs <= 0) return L(f, 'مهلت آفلاین تمام شده', 'Offline grace expired')
+  const hours = Math.ceil(secs / 3600)
+  if (hours >= 2) return L(f, `مهلت آفلاین: حدود ${hours} ساعت مانده`, `Offline grace: ~${hours}h left`)
+  const mins = Math.max(1, Math.ceil(secs / 60))
+  return L(f, `مهلت آفلاین: حدود ${mins} دقیقه مانده`, `Offline grace: ~${mins}m left`)
 }
 
 // Controlled ACME inputs, seeded once when the row is opened (mount);
@@ -395,6 +414,25 @@ export function Servers() {
                   </>
                 ) : (
                   <>
+                    {g.approval_status !== 'pending_approval' && g.approval_status !== 'rejected' && (
+                      g.online ? (
+                        <Alert type="info" showIcon message={L(f,
+                          'مهلت آفلاین ۷۲ ساعت: اگر ارتباط این نود با پنل قطع شود، حداکثر ۷۲ ساعت با کانفیگ ذخیره‌شده سرویس می‌دهد و بعد از آن تا وصل‌شدن دوباره به پنل متوقف می‌شود.',
+                          '72h offline grace: if this node loses the panel it keeps serving its cached config for at most 72 hours, then stops until it reconnects.')} />
+                      ) : graceDeadline(g) > Date.now() / 1000 ? (
+                        <Alert type="warning" showIcon message={L(f,
+                          `این نود آفلاین است و با کانفیگ ذخیره‌شده کار می‌کند؛ مهلت آفلاین ۷۲ ساعته‌اش تا ${new Date(graceDeadline(g) * 1000).toLocaleString('fa-IR')} تمام می‌شود (${graceRemainingText(f, graceDeadline(g))}) و بعد از آن سرویس متوقف می‌شود.`,
+                          `This node is offline and serving its cached config; its 72h offline grace ends ${new Date(graceDeadline(g) * 1000).toLocaleString()} (${graceRemainingText(f, graceDeadline(g))}), then service stops.`)} />
+                      ) : graceDeadline(g) > 0 ? (
+                        <Alert type="error" showIcon message={L(f,
+                          `مهلت آفلاین ۷۲ ساعتهٔ این نود در ${new Date(graceDeadline(g) * 1000).toLocaleString('fa-IR')} تمام شده است؛ سرویس آن تا وصل‌شدن دوباره به پنل متوقف است.`,
+                          `This node's 72h offline grace expired at ${new Date(graceDeadline(g) * 1000).toLocaleString()}; its service stays stopped until it reconnects to the panel.`)} />
+                      ) : (
+                        <Alert type="info" showIcon message={L(f,
+                          'این نود هنوز به پنل وصل نشده است؛ پس از اولین اتصال، اگر ارتباطش با پنل قطع شود حداکثر ۷۲ ساعت با کانفیگ ذخیره‌شده سرویس می‌دهد.',
+                          'This node has not connected yet; after its first connection, losing the panel leaves at most 72 hours of cached-config serving.')} />
+                      )
+                    )}
                     <Space wrap>
                       <span>DoH:</span>
                       <Switch size="small" checked={g.doh_enabled === true} disabled={readOnly || rowBusy(g.id) || g.doh_enabled === undefined}
@@ -468,7 +506,25 @@ export function Servers() {
                 </Space>
               ),
             },
-            { title: L(f, 'وضعیت', 'Status'), render: (_, g) => statusTag(g) },
+            {
+              title: L(f, 'وضعیت', 'Status'),
+              render: (_, g) => (
+                <Space direction="vertical" size={4}>
+                  {statusTag(g)}
+                  {!g.is_internal && g.approval_status !== 'pending_approval' && g.approval_status !== 'rejected' && (
+                    g.online ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {L(f, 'مهلت آفلاین: ۷۲ ساعت', 'Offline grace: 72h')}
+                      </Typography.Text>
+                    ) : graceDeadline(g) > 0 ? (
+                      <Tag color={graceDeadline(g) > Date.now() / 1000 ? 'orange' : 'red'}>
+                        {graceRemainingText(f, graceDeadline(g))}
+                      </Tag>
+                    ) : null
+                  )}
+                </Space>
+              ),
+            },
             { title: L(f, 'دامنه / IP', 'Domain / IP'), render: (_, g) => g.domain || g.server_ip || '—' },
             { title: L(f, 'نسخه', 'Version'), dataIndex: 'version', render: (v?: string) => v || '—' },
             { title: L(f, 'مصرف', 'Usage'), render: (_, g) => fmtBytes(g.usage_bytes) },
