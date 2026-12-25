@@ -374,6 +374,11 @@ func TestRound16ACMEStatePersistsAcrossRestart(t *testing.T) {
 	if got := issues.Load(); got != 2 {
 		t.Fatalf("domain change without seq did not issue: issues = %d", got)
 	}
+	// Wait for the async issuance to finish persisting before
+	// TempDir cleanup, or RemoveAll races the writer.
+	waitIssued(second)
+	second.acmeMu.Lock()
+	second.acmeMu.Unlock()
 }
 
 func TestRound16ConfigApplyFailureStillStagesUpdate(t *testing.T) {
