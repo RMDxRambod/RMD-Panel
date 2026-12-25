@@ -135,9 +135,27 @@ class RollbackTest(unittest.TestCase):
             self.assertIn("فعال است", branch, needle)
 
     def _extract(self, name):
-        match = re.search(rf"({name}\(\) \{{.*?\n\}})\n", self.text, re.S)
+        # One-liner definitions first (warn/die/...): the block
+        # pattern below would otherwise run past their closing
+        # brace into the next function.
+        match = re.search(rf"^({name}\(\)\s*\{{.*\}})\s*$",
+                          self.text, re.M)
+        if match is None:
+            match = re.search(rf"({name}\(\) \{{.*?\n\}})\n",
+                              self.text, re.S)
         self.assertIsNotNone(match, name)
         return match.group(1)
+
+    def _helpers(self):
+        # Every real installer helper the extracted functions call,
+        # so the fixture runs the shipped code instead of stubs.
+        # Round 9 added safe_write/safe_copy (rollback, update-state
+        # sync) and require_real_backups_dir (pre-update backup);
+        # rollback also reaches enable_or_warn and sync_update_state.
+        return "\n".join(self._extract(name) for name in (
+            "warn", "die", "fsync_path", "atomic_replace",
+            "safe_write", "safe_copy", "require_real_backups_dir",
+            "enable_or_warn", "sync_update_state")) + "\n"
 
     def _run_rollback(self, tmp, fail_reload=False, with_prev=True,
                       prev_is_symlink=False, unit_is_symlink=False):
@@ -185,10 +203,12 @@ class RollbackTest(unittest.TestCase):
             "set -u\n"
             f'INSTALL_DIR="{install_dir}"\n'
             'SERVICE_NAME="rmd-panel"\n'
+            'SERVICE_USER="rmd-panel"\n'
             f'UNIT_FILE="{unit_file}"\n'
             f'PREV_UNIT_FILE="{prev_unit_file}"\n'
-            + self._extract("fsync_path") + "\n"
-            + self._extract("atomic_replace") + "\n"
+            f'ENV_FILE="{env_dir}/rmd-panel.env"\n'
+            'BACKUP_DIR=""\n'
+            + self._helpers()
             # Identity health itself is covered by
             # test_panel_health; here it mirrors the stub unit.
             + f'panel_health_check() {{ [ -f "{state}/active" ]; }}\n'
@@ -281,8 +301,7 @@ class RollbackTest(unittest.TestCase):
             f'INSTALL_DIR="{install_dir}"\n'
             f'UNIT_FILE="{unit_file}"\n'
             f'PREV_UNIT_FILE="{prev_unit_file}"\n'
-            + self._extract("fsync_path") + "\n"
-            + self._extract("atomic_replace") + "\n"
+            + self._helpers()
             + self._extract("save_prev_unit") + "\n"
             "save_prev_unit\n")
         resp = subprocess.run(["bash", "-c", script], capture_output=True,
@@ -345,8 +364,7 @@ class RollbackTest(unittest.TestCase):
                 f'INSTALL_DIR="{install_dir}"\n'
                 f'ENV_FILE="{env_dir}/rmd-panel.env"\n'
                 'BACKUP_DIR=""\n'
-                'die() { echo "die: $*" >&2; exit 1; }\n'
-                + self._extract("fsync_path") + "\n"
+                + self._helpers()
                 + self._extract("copy_into_backup") + "\n"
                 + self._extract("backup_pre_update") + "\n"
                 "backup_pre_update config\n"
