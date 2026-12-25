@@ -1,0 +1,155 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+
+	"whiteprivatedns/internal/database"
+)
+
+// tlsModeMarkerName is the one-shot desired-state marker the rmd CLI
+// and the panel installer drop beside the database when the operator
+// changes the panel domain / IP mode from outside the panel:
+//
+//	domain:<domain>   serve the panel on that domain (HTTPS + ACME)
+//	ip                serve the panel on the server IP (no domain)
+//
+// The persisted "tls" record wins over config.json after first boot,
+// so editing config.json alone silently changed nothing — the CLI
+// used to detect the mismatch after restart, roll the file back and
+// send the operator into the panel. The marker is the explicit
+// operator instruction that outranks the stored record exactly once:
+// it is consumed here, before any service is constructed, persisted
+// back into the database so file and record agree, and deleted. A
+// plain restart or update writes no marker, so a domain changed
+// inside the panel is never overridden.
+const tlsModeMarkerName = "tls-mode.desired"
+
+// consumeTLSModeMarker applies and removes the marker at markerPath,
+// mutating tls and persisting it through persist (db.SetSetting).
+// It reports whether a valid marker was applied.
+//
+//   - No marker: (false, nil), nothing touched.
+//   - Invalid marker: logged and deleted so a bad file cannot wedge
+//     every later boot; tls and the database stay as they were.
+//   - Persist failure: the in-memory values are restored and the
+//     marker is KEPT, so the next boot retries and the caller (the
+//     CLI, which checks that the marker was consumed) can roll back
+//     instead of reporting a change that never landed.
+//   - Marker removal failure after a successful persist: (true, err).
+//     The change is in force and stored; the leftover marker would
+//     only re-apply the same state on the next boot.
+//
+// Startup is single-threaded and no listener exists yet, so the
+// guarded Domain field is assigned directly, exactly like
+// applyConfigFile and the example-domain cleanup in main.
+func consumeTLSModeMarker(markerPath string, tls *database.TLSSettings, persist func(*database.TLSSettings) error) (bool, error) {
+	if tls == nil {
+		return false, database.ErrTLSSettingsNil
+	}
+	raw, err := os.ReadFile(markerPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		// Unreadable (permissions, I/O): keep the file. Deleting an
+		// instruction we could not read would silently drop the
+		// operator's change; keeping it lets the CLI see that it was
+		// not consumed and roll back with a clear cause.
+		return false, fmt.Errorf("reading TLS mode marker %s: %w", markerPath, err)
+	}
+
+	content := strings.TrimSpace(string(raw))
+	domain := ""
+	switch {
+	case content == "ip":
+		// domain stays empty: IP mode below.
+	case strings.HasPrefix(content, "domain:"):
+		domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.TrimPrefix(content, "domain:"))), ".")
+		if !validMarkerDomain(domain) {
+			log.Printf("[Main] Ignoring invalid TLS mode marker %q: %q is not a usable panel domain", content, domain)
+			return false, removeTLSModeMarker(markerPath)
+		}
+	default:
+		log.Printf("[Main] Ignoring unrecognised TLS mode marker %q", content)
+		return false, removeTLSModeMarker(markerPath)
+	}
+
+	beforeDomain, beforeIPMode := tls.Domain, tls.IPMode
+	beforeHTTPS, beforeAutoRenew := tls.PanelHTTPS, tls.AutoRenewACME
+	if domain != "" {
+		tls.Domain = domain
+		tls.IPMode = false
+		tls.PanelHTTPS = true
+	} else {
+		tls.Domain = ""
+		tls.IPMode = true
+		// Plain HTTP until the short-lived IP certificate is issued;
+		// web.Start flips PanelHTTPS on only with a valid pair.
+		tls.PanelHTTPS = false
+	}
+	// Both modes issue/renew automatically: the domain certificate
+	// in domain mode, the short-lived IP certificate in IP mode.
+	tls.AutoRenewACME = true
+
+	if persist != nil {
+		if err := persist(tls); err != nil {
+			tls.Domain, tls.IPMode = beforeDomain, beforeIPMode
+			tls.PanelHTTPS, tls.AutoRenewACME = beforeHTTPS, beforeAutoRenew
+			return false, fmt.Errorf("persisting TLS mode from marker: %w", err)
+		}
+	}
+	if domain != "" {
+		log.Printf("[Main] TLS mode from CLI/installer marker: domain %s (certificate issuance starts automatically; DNS A record and port 80 required)", domain)
+	} else {
+		log.Printf("[Main] TLS mode from CLI/installer marker: IP mode (no domain)")
+	}
+	return true, removeTLSModeMarker(markerPath)
+}
+
+func removeTLSModeMarker(markerPath string) error {
+	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing TLS mode marker %s: %w", markerPath, err)
+	}
+	return nil
+}
+
+// validMarkerDomain is the binary-side check on a marker domain. The
+// CLI and installer already validate, but the marker sits in a
+// service-writable directory and its content becomes the name a
+// certificate is requested for, so it is never trusted as-is.
+func validMarkerDomain(domain string) bool {
+	if domain == "" || len(domain) > 253 || !strings.Contains(domain, ".") {
+		return false
+	}
+	if strings.ContainsAny(domain, " \t\r\n/:_") || strings.HasPrefix(domain, ".") ||
+		strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+		return false
+	}
+	if isExampleDomain(domain) || domain == "localhost" ||
+		strings.HasSuffix(domain, ".localhost") || strings.HasSuffix(domain, ".local") {
+		return false
+	}
+	numeric := true
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			switch {
+			case r >= 'a' && r <= 'z':
+				numeric = false
+			case r >= '0' && r <= '9':
+			case r == '-':
+				numeric = false
+			default:
+				return false
+			}
+		}
+	}
+	// An IPv4 literal is not a domain; IP mode is the marker for that.
+	return !numeric
+}

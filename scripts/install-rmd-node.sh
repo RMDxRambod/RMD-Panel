@@ -25,6 +25,18 @@
 # مشتری را می‌پرسد و آن را به‌عنوان اتصال جدا به gateway موجود اضافه
 # می‌کند؛ نود دوم هرگز به پنل مشتری اول وصل نمی‌شود.
 #
+# نصب مجدد (reinstall) برای خریداری است که نودش از قبل نصب و وصل شده و
+# فایل‌ها/سرویسش خراب شده است: باینری و یونیت و فایل‌های نمونه از نو و
+# سالم نصب می‌شوند، ولی هویت کامل حفظ می‌شود — instance_id، کلید و
+# credential، اتصال به همان پنل(ها)، اسم نود، داده و مصرف و کاربران و
+# IPهای ثبت‌شده. کد اتصال تازه لازم نیست، join یا ثبت تازه‌ای ساخته
+# نمی‌شود و تأیید دوباره در پنل لازم نیست؛ پس زمان باقی‌مانده و حجم و
+# مصرف خریدار (که سمت پنل‌اند) دست نمی‌خورد و دورهٔ تازه‌ای شروع
+# نمی‌شود. بدون --name نمونهٔ نصب‌شده خودکار پیدا می‌شود و اگر چند
+# نمونه هست انتخاب روشن داده می‌شود. قبل از تغییر از باینری/یونیت/
+# کانفیگ/داده بکاپ گرفته می‌شود و اگر نود تازه بالا نیامد یا سلامت
+# هویتی/هویت حفظ‌شده تأیید نشد، وضعیت قبلی خودکار برمی‌گردد.
+#
 # این نصب‌کننده برای سرور مشترک طراحی شده است: پنل‌های دیگر، Sanaei/3x-ui،
 # Marzban، Docker، nginx و نودهای دیگر روی همان سرور می‌مانند و این اسکریپت
 # به هیچ‌کدام دست نمی‌زند؛ هیچ سرویس دیگری stop/restart/kill نمی‌شود،
@@ -130,6 +142,15 @@ DOMAIN_SOURCE=""
 INSTANCE_ID=""
 CERT_READY=0
 JOIN_STATE="not-joined"
+# reinstall: همان مسیر نصب درجا روی نمونهٔ موجود، با این تفاوت‌ها که
+# نمونه خودکار پیدا می‌شود، هیچ کد/پنل تازه‌ای گرفته یا اتصال تازه‌ای
+# ساخته نمی‌شود، از داده هم اسنپ‌شات rollback گرفته می‌شود و بعد از
+# restart حفظ هویت (instance_id و اتصال‌ها و credentialها) صریحاً
+# بررسی می‌شود؛ موفقیت فقط وقتی اعلام می‌شود که این بررسی پاس شود.
+REINSTALL=0
+REINSTALL_EXPECTED_INSTANCE_ID=""
+REINSTALL_EXPECTED_PANELS=""
+REINSTALL_DATA_SNAPSHOT_DIR=""
 HEALTH_STABLE="${RMD_NODE_HEALTH_STABLE:-5}"
 case "${HEALTH_STABLE}" in *[!0-9]*|"") HEALTH_STABLE=5 ;; esac
 
@@ -152,7 +173,11 @@ die_conflict() {
         *rmd-panel*)
             printf '%s\n' "پنل روی همین سرور است: اگر کاربرها داخل همان پنل‌اند نود جدا لازم نیست و DNS کاربر همین IP سرور است. اگر نود برای پنل هاست می‌خواهید، اول بزنید: sudo bash install-rmd-panel.sh --with-node و بعد دوباره نصب نود را روی همین IP بزنید." >&2 ;;
     esac
-    printf '%s\n' "کد یک‌بارمصرف مصرف نشد. راه‌حل: برای نود مستقل یک IP آزاد دیگر با --ip بدهید، یا روی همین IP نود تازه را با install و اسم و آدرس پنل و کد همان مشتری به‌عنوان اتصال جدا به gateway موجود اضافه کنید، یا سرویس اشغال‌کننده را خودتان جابه‌جا کنید." >&2
+    if [ "${REINSTALL:-0}" = "1" ]; then
+        printf '%s\n' "نصب مجدد انجام نشد و هویت و اتصال و زمان باقی‌ماندهٔ نود دست نخورد. سرویس اشغال‌کننده را خودتان جابه‌جا یا متوقف کنید و دوباره بزنید: sudo bash install-rmd-node.sh reinstall — اگر فقط پورت‌های اضافه (853/8443/5222/5223/2099/8393) اشغال‌اند، با --disable-extra-ports نصب مجدد کنید تا فقط 53/80/443 گرفته شود." >&2
+    else
+        printf '%s\n' "کد یک‌بارمصرف مصرف نشد. راه‌حل: برای نود مستقل یک IP آزاد دیگر با --ip بدهید، یا روی همین IP نود تازه را با install و اسم و آدرس پنل و کد همان مشتری به‌عنوان اتصال جدا به gateway موجود اضافه کنید، یا سرویس اشغال‌کننده را خودتان جابه‌جا کنید." >&2
+    fi
     exit 2
 }
 
@@ -234,6 +259,18 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
   sudo bash install-rmd-node.sh install
   sudo bash install-rmd-node.sh install --gateway <نام-gateway> --name <نام-نود>
 
+نصب مجدد نود نصب‌شده (فایل یا سرویس نود خراب شده ولی خرید/اتصالش سر
+جایش است): باینری و سرویس و فایل‌ها از نو و سالم نصب می‌شوند، ولی
+هویت نود، اتصال به همان پنل(ها)، کاربران، مصرف و زمان باقی‌مانده دست
+نمی‌خورد؛ کد اتصال تازه لازم نیست، ثبت یا تأیید تازه‌ای در پنل ساخته
+نمی‌شود و دورهٔ تازه‌ای شروع نمی‌شود. دستور آماده برای خریدار:
+  curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall
+  sudo bash install-rmd-node.sh reinstall
+بدون --name نمونهٔ نصب‌شده خودکار پیدا می‌شود؛ اگر چند نمونه روی سرور
+هست، لیست و انتخاب روشن داده می‌شود و همهٔ اتصال‌های نمونهٔ انتخاب‌شده
+حفظ می‌شوند. قبل از تغییر بکاپ گرفته می‌شود و اگر نود تازه بالا نیامد،
+وضعیت قبلی خودکار برمی‌گردد.
+
 استفادهٔ کامل:
   sudo bash install-rmd-node.sh preflight [--name <نام>] [--mode standalone|gateway] [--ip <IP>]
   sudo bash install-rmd-node.sh install [--mode standalone|gateway] [--gateway <نام-gateway>]
@@ -245,6 +282,11 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         اتصالِ ساخته‌شدهٔ بدون کد را با کد خودش وصل می‌کند؛
                         اگر پنلش ثبت نشده باشد آدرس پنل همان مشتری هم
                         پرسیده می‌شود.
+  sudo bash install-rmd-node.sh reinstall [--name <نام>] [--dry-run]
+                        نصب مجدد همان نود نصب‌شده با حفظ هویت و اتصال‌ها
+                        و مصرف و زمان باقی‌مانده؛ کد تازه و تأیید دوباره
+                        لازم نیست. --name می‌تواند اسم نود/اتصال باشد؛
+                        بدون آن نمونه خودکار پیدا می‌شود.
   sudo bash install-rmd-node.sh update [--name <نام>]  (آپدیت پنل خودکار اعمال می‌شود؛ این برای دستی است)
   sudo bash install-rmd-node.sh restart [--name <نام>]
   sudo bash install-rmd-node.sh status --name <نام> [--gateway <نام-gateway>]
@@ -280,8 +322,8 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
   --domain <دامنه>      دامنهٔ اختیاری؛ اگر ندهید از hostname معتبر تشخیص
                         داده می‌شود و اگر نبود، نود بدون دامنه بالا می‌آید
   --no-domain           دامنهٔ تشخیص‌داده‌شده استفاده نشود
-  --dry-run             فقط preflight؛ هیچ فایل/سرویسی تغییر نمی‌کند و کد
-                        پرسیده/مصرف نمی‌شود
+  --dry-run             فقط preflight (در install و reinstall)؛ هیچ
+                        فایل/سرویسی تغییر نمی‌کند و کد پرسیده/مصرف نمی‌شود
   --memory-max <سقف>    سقف RAM نمونه، مثل 768M یا 1G (پیش‌فرض 768M)
   --cpu-quota <درصد>    سقف CPU نمونه، مثل 100% (پیش‌فرض 100%)
   --disable-extra-ports فقط 53/80/443؛ پورت‌های 853/8443/5222/5223/2099/8393
@@ -299,7 +341,9 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
 همان اتصال (0600) می‌نشیند، بعد از اتصال پاک می‌شود و هیچ‌جا چاپ
 نمی‌شود. فایروال دست نمی‌خورد؛ 53 (UDP/TCP) و 80 و 443 را فقط روی IP
 نود خودتان باز کنید. اجرای دوبارهٔ install با همان نام، آپدیت درجا و
-امن است و اتصال‌های دیگر را حفظ می‌کند.
+امن است و اتصال‌های دیگر را حفظ می‌کند؛ برای تعمیر نود نصب‌شده بدون
+کد و بدون دست‌خوردن زمان باقی‌مانده، reinstall همان کار را با پیدا
+کردن خودکار نمونه و بررسی صریح حفظ هویت انجام می‌دهد.
 EOF
 }
 
@@ -968,6 +1012,18 @@ confirm() { # confirm <پیام>
     [ "${ASSUME_YES}" = "1" ] && return 0
     ask "$1 [y/N] " 0
     case "${ASK_VALUE}" in y|Y|yes|YES|بله) return 0 ;; *) return 1 ;; esac
+}
+
+# رقم‌های فارسی/عربی انتخاب شماره‌ای به رقم انگلیسی. جایگزینی جدا جدا
+# است، نه sed y: در locale POSIX طول رشته‌های y برابر حساب نمی‌شود و
+# تبدیل با خطا خالی برمی‌گشت.
+normalize_digits() {
+    sed -e 's/۰/0/g' -e 's/۱/1/g' -e 's/۲/2/g' -e 's/۳/3/g' \
+        -e 's/۴/4/g' -e 's/۵/5/g' -e 's/۶/6/g' -e 's/۷/7/g' \
+        -e 's/۸/8/g' -e 's/۹/9/g' \
+        -e 's/٠/0/g' -e 's/١/1/g' -e 's/٢/2/g' -e 's/٣/3/g' \
+        -e 's/٤/4/g' -e 's/٥/5/g' -e 's/٦/6/g' -e 's/٧/7/g' \
+        -e 's/٨/8/g' -e 's/٩/9/g'
 }
 
 require_root() {
@@ -2273,14 +2329,24 @@ scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
         return 0
     fi
     backups_dir_safe || return 0
-    for d in "${INST_DIR}/backups"/* "${INST_DIR}/backups"/.snapshot.*; do
+    for d in "${INST_DIR}/backups"/* "${INST_DIR}/backups"/.snapshot.* \
+             "${INST_DIR}/backups"/.reinstall-data.*; do
         [ -e "${d}" ] || [ -L "${d}" ] || continue
         # Never recurse/truncate through a planted symlink.
         if [ -L "${d}" ]; then rm -f "${d}"; continue; fi
         [ -d "${d}" ] || continue
         # Stale snapshot temp dirs (killed mid-backup) hold join
-        # codes/keys and are never restorable: remove them.
+        # codes/keys and are never restorable: remove them. The
+        # reinstall data snapshot of the operation running right
+        # now is the one exception: it is that operation's
+        # rollback source and is removed by the operation itself
+        # on success or after a successful rollback restore.
         case "${d}" in
+            */.reinstall-data.*)
+                [ -n "${REINSTALL_DATA_SNAPSHOT_DIR:-}" ] \
+                    && [ "${d}" = "${REINSTALL_DATA_SNAPSHOT_DIR}" ] \
+                    && continue
+                rm -rf "${d}"; continue ;;
             *.tmp-*|*/.snapshot.*) rm -rf "${d}"; continue ;;
         esac
         [ -n "${except_dir}" ] && [ "${d}" = "${except_dir}" ] && continue
@@ -2351,6 +2417,191 @@ prune_backups() { # prune_backups <pre-connection|pre-uninstall|pre-update> [exc
             esac
         done || true
     return 0
+}
+
+# ------------------------------------------------------------------------------
+# اسنپ‌شات دادهٔ reinstall: بکاپ معمول قبل از آپدیت عمداً credential/داده
+# را کپی نمی‌کند (داده دست نمی‌خورد و کپی credential نباید در بکاپ‌ها
+# انباشته شود)، ولی در نصب مجدد اگر باینری تازه داده را تغییر داد و بعد
+# سلامت هویتی رد شد، برگشت باید داده را هم به قبل برگرداند. پس فقط برای
+# مدت همین عملیات، بعد از توقف اثبات‌شدهٔ سرویس، از پوشه‌های دادهٔ همین
+# نمونه اسنپ‌شات اعتبارسنجی‌شده گرفته می‌شود؛ بعد از موفقیت یا برگشت
+# موفق پاک می‌شود و فقط اگر برگشت داده خودش شکست خورد، با نام recovery
+# می‌ماند و مسیرش گفته می‌شود. اسنپ‌شات ناقص (قطع وسط کپی) هرگز
+# برگردانده نمی‌شود: نشان COMPLETE آخر نوشته و پوشه اتمیک rename می‌شود.
+# ------------------------------------------------------------------------------
+# پوشه‌های دادهٔ همین نمونه که هویت/مصرف/کاربران در آن‌هاست: دادهٔ سطح
+# نمونه، data_dir کانفیگ و data_dir هر اتصال؛ تودرتوها یک بار می‌آیند و
+# مسیر بیرون نمونه هرگز وارد اسنپ‌شات/برگشت نمی‌شود.
+reinstall_data_dirs() {
+    local -a dirs=("${INST_DIR}/data" "$(instance_data_fs_dir)")
+    local -A seen=()
+    local i d other skip
+    for i in "${!PANEL_NAMES[@]}"; do
+        dirs+=("$(panel_data_fs_dir "${PANEL_NAMES[$i]}")")
+    done
+    for d in "${dirs[@]}"; do
+        case "${d}" in
+            "${INST_DIR}/"*) : ;;
+            *) continue ;;
+        esac
+        [ -n "${seen[${d}]:-}" ] && continue
+        seen["${d}"]=1
+        skip=0
+        for other in "${dirs[@]}"; do
+            [ "${other}" = "${d}" ] && continue
+            case "${d}" in
+                "${other}/"*) skip=1; break ;;
+            esac
+        done
+        [ "${skip}" = "1" ] && continue
+        printf '%s\n' "${d}"
+    done
+}
+
+# هش محتوای یک پوشهٔ داده برای اعتبارسنجی کپی اسنپ‌شات/برگشت: فایل‌های
+# معمولی با sha256 و symlinkها با مقصدشان؛ خود credential خوانده و چاپ
+# نمی‌شود، فقط هشش برای مقایسهٔ برابری استفاده می‌شود.
+reinstall_dir_manifest() { # reinstall_dir_manifest <dir>
+    ( cd "$1" 2>/dev/null && {
+        find . -type f -exec sha256sum {} + 2>/dev/null | sort
+        find . -type l -printf 'link %p -> %l\n' 2>/dev/null | sort
+      } )
+}
+
+reinstall_snapshot_data() {
+    REINSTALL_DATA_SNAPSHOT_DIR=""
+    ensure_backups_dir
+    local tmp final idx=0 dir rel mode
+    tmp="$(mktemp -d "${INST_DIR}/backups/.reinstall-data.tmp.XXXXXX")" \
+        || return 1
+    chmod 0700 "${tmp}"
+    : > "${tmp}/entries.tsv"
+    chmod 0600 "${tmp}/entries.tsv"
+    while IFS= read -r dir; do
+        [ -n "${dir}" ] || continue
+        idx=$((idx + 1))
+        rel="${dir#"${INST_DIR}"/}"
+        if [ -d "${dir}" ] && [ ! -L "${dir}" ]; then
+            mode="$(stat -c '%a' "${dir}" 2>/dev/null || printf '700')"
+            mkdir -p "${tmp}/${idx}" || { rm -rf "${tmp}"; return 1; }
+            chmod 0700 "${tmp}/${idx}"
+            cp -a "${dir}/." "${tmp}/${idx}/" \
+                || { rm -rf "${tmp}"; return 1; }
+            reinstall_dir_manifest "${dir}" > "${tmp}/${idx}.sha256" \
+                || { rm -rf "${tmp}"; return 1; }
+            chmod 0600 "${tmp}/${idx}.sha256"
+            reinstall_dir_manifest "${tmp}/${idx}" \
+                | cmp -s - "${tmp}/${idx}.sha256" \
+                || { rm -rf "${tmp}"; return 1; }
+            printf '%s\t%s\tpresent\t%s\n' "${idx}" "${rel}" "${mode}" \
+                >> "${tmp}/entries.tsv" || { rm -rf "${tmp}"; return 1; }
+        elif [ -e "${dir}" ] || [ -L "${dir}" ]; then
+            # مسیر داده فایل یا symlink است: هویت روی مسیر سالم نیست و
+            # اسنپ‌شات/برگشت روی آن امن نیست؛ عملیات قبل از تغییر می‌ایستد.
+            rm -rf "${tmp}"
+            return 1
+        else
+            printf '%s\t%s\tabsent\t700\n' "${idx}" "${rel}" \
+                >> "${tmp}/entries.tsv" || { rm -rf "${tmp}"; return 1; }
+        fi
+    done <<EOF_REINSTALL_DIRS
+$(reinstall_data_dirs)
+EOF_REINSTALL_DIRS
+    printf 'complete\n' > "${tmp}/COMPLETE" || { rm -rf "${tmp}"; return 1; }
+    chmod 0600 "${tmp}/COMPLETE"
+    fsync_path "${tmp}/COMPLETE"
+    fsync_path "${tmp}"
+    final="${INST_DIR}/backups/.reinstall-data-$$"
+    if [ -L "${final}" ]; then rm -f "${final}"; else rm -rf "${final}"; fi
+    mv -f "${tmp}" "${final}" || { rm -rf "${tmp}"; return 1; }
+    fsync_path "${INST_DIR}/backups"
+    REINSTALL_DATA_SNAPSHOT_DIR="${final}"
+    return 0
+}
+
+# برگرداندن داده از اسنپ‌شات reinstall (فقط اسنپ‌شات کامل). هر پوشه با
+# کنارگذاشتن نسخهٔ فعلی و کپی اعتبارسنجی‌شده جایگزین می‌شود؛ اگر کپی
+# شکست خورد نسخهٔ کنارگذاشته‌شده برمی‌گردد. موفقیت یعنی اسنپ‌شات پاک
+# می‌شود تا کپی credential نماند؛ شکست یعنی اسنپ‌شات با نام recovery
+# می‌ماند و مسیرش در هشدار می‌آید.
+reinstall_restore_data() {
+    local snap="${REINSTALL_DATA_SNAPSHOT_DIR:-}"
+    [ -n "${snap}" ] || return 0
+    if [ ! -f "${snap}/COMPLETE" ] || [ ! -f "${snap}/entries.tsv" ]; then
+        warn "اسنپ‌شات دادهٔ نصب مجدد کامل نیست و داده از روی آن برگردانده نشد؛ دادهٔ فعلی دست‌نخورده ماند."
+        rm -rf "${snap}"
+        REINSTALL_DATA_SNAPSHOT_DIR=""
+        return 1
+    fi
+    local idx rel state mode target aside ok=1
+    while IFS="$(printf '\t')" read -r idx rel state mode; do
+        [ -n "${idx}" ] || continue
+        case "${rel}" in
+            ""|/*|../*|*/../*|*/..) ok=0; break ;;
+        esac
+        target="${INST_DIR}/${rel}"
+        case "${target}" in
+            "${INST_DIR}/"*) : ;;
+            *) ok=0; break ;;
+        esac
+        if [ "${state}" = "absent" ]; then
+            if [ -L "${target}" ]; then rm -f "${target}"; else rm -rf "${target}"; fi
+            continue
+        fi
+        [ -d "${snap}/${idx}" ] || { ok=0; break; }
+        aside="${target}.reinstall-rollback-$$"
+        if [ -L "${aside}" ]; then rm -f "${aside}"; else rm -rf "${aside}"; fi
+        if [ -e "${target}" ] || [ -L "${target}" ]; then
+            mv -f "${target}" "${aside}" || { ok=0; break; }
+        fi
+        mkdir -p "$(dirname "${target}")" || { ok=0; break; }
+        if cp -a "${snap}/${idx}" "${target}" \
+            && reinstall_dir_manifest "${target}" \
+                | cmp -s - "${snap}/${idx}.sha256"; then
+            case "${mode}" in ''|*[!0-7]*) mode=700 ;; esac
+            chmod "${mode}" "${target}" 2>/dev/null || true
+            chown "${INST_USER}:${INST_USER}" "${target}" 2>/dev/null || true
+            if [ -L "${aside}" ]; then rm -f "${aside}"; else rm -rf "${aside}"; fi
+        else
+            if [ -L "${target}" ]; then rm -f "${target}"; else rm -rf "${target}"; fi
+            if [ -e "${aside}" ] || [ -L "${aside}" ]; then
+                mv -f "${aside}" "${target}" || true
+            fi
+            ok=0; break
+        fi
+    done < "${snap}/entries.tsv"
+    if [ "${ok}" = "1" ]; then
+        rm -rf "${snap}"
+        REINSTALL_DATA_SNAPSHOT_DIR=""
+        return 0
+    fi
+    local recovery="${INST_DIR}/backups/pre-reinstall-recovery-$(date +%Y%m%d-%H%M%S)-$$"
+    if mv -f "${snap}" "${recovery}" 2>/dev/null; then
+        warn "برگشت دادهٔ نصب مجدد کامل نشد؛ اسنپ‌شات داده برای بازیابی دستی نگه داشته شد: ${INST_DIR_REAL}/backups/$(basename "${recovery}") — آن را جایی ارسال نکنید و قبل از حذف دستی، وضعیت نود را با پشتیبانی بررسی کنید."
+    else
+        warn "برگشت دادهٔ نصب مجدد کامل نشد و اسنپ‌شات داده سر جایش ماند: ${INST_DIR_REAL}/backups/$(basename "${snap}") — آن را جایی ارسال نکنید."
+    fi
+    REINSTALL_DATA_SNAPSHOT_DIR=""
+    return 1
+}
+
+# بعد از موفقیت نصب مجدد، اسنپ‌شات داده دیگر لازم نیست و پاک می‌شود تا
+# کپی credential/داده در بکاپ‌ها نماند؛ دادهٔ اصلی سر جایش است.
+reinstall_discard_data_snapshot() {
+    local snap="${REINSTALL_DATA_SNAPSHOT_DIR:-}"
+    [ -n "${snap}" ] || return 0
+    case "${snap}" in
+        "${INST_DIR}/backups/.reinstall-data-"*)
+            if [ -L "${snap}" ]; then rm -f "${snap}"; else rm -rf "${snap}"; fi
+            ;;
+    esac
+    REINSTALL_DATA_SNAPSHOT_DIR=""
+}
+
+reinstall_snapshot_kept_warn() {
+    [ -n "${REINSTALL_DATA_SNAPSHOT_DIR:-}" ] || return 0
+    warn "اسنپ‌شات دادهٔ نصب مجدد برای بررسی دستی نگه داشته شد: ${INST_DIR_REAL}/backups/$(basename "${REINSTALL_DATA_SNAPSHOT_DIR}") — آن را جایی ارسال نکنید."
 }
 
 # بعد از شروع سرویس، مدت کوتاهی منتظر credential همان اتصال می‌مانیم تا
@@ -2587,17 +2838,20 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
     # healthy config; the caller restarts the untouched service.
     if [ -n "${backup_dir}" ] && [ ! -f "${backup_dir}/COMPLETE" ]; then
         warn "بکاپ rollback کامل نیست و چیزی از آن برگردانده نشد؛ کانفیگ سالم فعلی دست‌نخورده ماند."
+        reinstall_snapshot_kept_warn
         return 1
     fi
     if [ -L "${INST_DIR}/backups" ] \
         || { [ -n "${backup_dir}" ] && [ -L "${backup_dir}" ]; }; then
         warn "پوشهٔ بکاپ نمونه symlink است و rollback از روی آن انجام نشد؛ کانفیگ فعلی دست‌نخورده ماند."
+        reinstall_snapshot_kept_warn
         return 1
     fi
     # Prove the old process stopped before restoring config/
     # join code/binary under it (round 9).
     if ! stop_verified "${INST_UNIT}"; then
         warn "سرویس نمونه متوقف نشد و rollback انجام نشد؛ کانفیگ فعلی دست‌نخورده ماند."
+        reinstall_snapshot_kept_warn
         return 1
     fi
     # یونیت‌هایی که قبل از این تلاش نبودند و تازه ساخته/فعال شده‌اند
@@ -2704,6 +2958,11 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
             rm -f "${join_file}"
         fi
     fi
+    # reinstall: داده هم از اسنپ‌شات همان عملیات برمی‌گردد تا باینری
+    # تازه‌ای که قبل از ردشدن سلامت، داده/credential را تغییر داده
+    # باشد چیزی از خودش جا نگذارد. در عملیات‌های دیگر اسنپ‌شاتی نیست
+    # و این قدم no-op است.
+    reinstall_restore_data || true
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
@@ -3101,6 +3360,12 @@ cmd_install() {
     check_foreign_collision
     load_panels
     TARGET_PANEL_NAME="${NAME}"
+    if [ "${REINSTALL}" = "1" ] && [ "${#PANEL_NAMES[@]}" -gt 0 ]; then
+        # در نصب مجدد اتصال هدف تازه‌ای نیست؛ بکاپ کد اتصال و برگشت
+        # روی اولین اتصال موجود نمونه انجام می‌شود و بقیه در اسنپ‌شات
+        # دادهٔ reinstall هستند.
+        TARGET_PANEL_NAME="${PANEL_NAMES[0]}"
+    fi
 
     # مقادیر نمونهٔ موجود حفظ می‌شود تا نصب دوباره idempotent باشد و هویت،
     # IP، دامنه، credential، داده و سرتیفیکیت نود بی‌دلیل عوض نشود.
@@ -3176,6 +3441,12 @@ cmd_install() {
     run_preflight
 
     if [ "${DRY_RUN}" = "1" ]; then
+        if [ "${REINSTALL}" = "1" ]; then
+            ok "dry-run تمام شد: نمونهٔ «${NAME}» (${MODE}) روی ${BIND_IP} قابل نصب مجدد است."
+            info "هیچ فایل یا سرویسی تغییر نکرد؛ هویت و اتصال‌ها و زمان باقی‌مانده دست نخورد و کد تازه‌ای لازم نیست."
+            info "برای نصب مجدد واقعی: sudo bash install-rmd-node.sh reinstall --name ${NAME}"
+            return 0
+        fi
         ok "dry-run تمام شد: نمونهٔ «${NAME}» (${MODE}) روی ${BIND_IP} قابل نصب است."
         info "هیچ فایل یا سرویسی تغییر نکرد و کد یک‌بارمصرف پرسیده/مصرف نشد."
         info "برای نصب واقعی: sudo bash install-rmd-node.sh install --mode ${MODE} (اسم نود، آدرس پنل همان مشتری و کد همان مشتری پرسیده می‌شود)"
@@ -3190,7 +3461,12 @@ cmd_install() {
     # تازه نمی‌خواهد و کد اضافه ذخیره/مصرف نمی‌شود؛ اتصال‌های دیگر هم
     # در نصب دوباره دست نمی‌خورند.
     local have_code=0
-    if panel_index "${NAME}" >/dev/null && panel_joined "${NAME}"; then
+    if [ "${REINSTALL}" = "1" ]; then
+        # نصب مجدد هرگز کد یا آدرس پنل نمی‌پرسد و اتصال تازه‌ای به
+        # panels[] اضافه نمی‌کند؛ همهٔ اتصال‌های موجود با همان پنل و
+        # credential خودشان می‌مانند و join تازه‌ای ساخته نمی‌شود.
+        JOIN_CODE=""; JOIN_CODE_FILE=""; PANEL_URL=""
+    elif panel_index "${NAME}" >/dev/null && panel_joined "${NAME}"; then
         if [ -n "${JOIN_CODE}" ] || [ -n "${JOIN_CODE_FILE}" ]; then
             warn "نود «${NAME}» قبلاً به پنل خودش وصل شده است؛ کد داده‌شده ذخیره یا مصرف نمی‌شود."
         fi
@@ -3273,6 +3549,19 @@ cmd_install() {
                 _need_kb=$((_need_kb + _kb))
             fi
         done
+        if [ "${REINSTALL}" = "1" ]; then
+            # اسنپ‌شات دادهٔ rollback نصب مجدد هم جا می‌خواهد؛ کمبود
+            # فضا قبل از هر تغییری و قبل از توقف سرویس معلوم می‌شود.
+            local _data_dir
+            while IFS= read -r _data_dir; do
+                [ -d "${_data_dir}" ] || continue
+                _kb="$(du -sk "${_data_dir}" 2>/dev/null | awk '{print $1}')"
+                case "${_kb}" in ''|*[!0-9]*) _kb=0 ;; esac
+                _need_kb=$((_need_kb + _kb))
+            done <<EOF_REINSTALL_DISK
+$(reinstall_data_dirs)
+EOF_REINSTALL_DISK
+        fi
         _free_kb="$(df -Pk "${INST_DIR}" 2>/dev/null | awk 'NR==2 {print $4}')"
         case "${_free_kb}" in
             ''|*[!0-9]*) warn "فضای آزاد دیسک خوانده نشد؛ ادامه با احتیاط." ;;
@@ -3352,7 +3641,7 @@ cmd_install() {
         fi
         [ -d "${INST_ETC}" ] || : > "${snap}/etc.absent"
         local target_join_file
-        target_join_file="$(panel_join_fs_file "${NAME}")"
+        target_join_file="$(panel_join_fs_file "${TARGET_PANEL_NAME}")"
         if [ -f "${target_join_file}" ]; then
             backup_copy_validated "${target_join_file}" \
                 "${snap}/panel-join-code" 0600 \
@@ -3381,12 +3670,42 @@ cmd_install() {
         disarm_txn
         die "سرویس قبلی نمونه متوقف نشد؛ کانفیگ و کد اتصال و باینری تغییر نکرد و کد مصرف نشد. وضعیت را ببینید: bash install-rmd-node.sh status --name ${NAME}"
     fi
+    if [ "${REINSTALL}" = "1" ]; then
+        # اسنپ‌شات داده بعد از توقف اثبات‌شدهٔ سرویس و قبل از هر
+        # تغییر کانفیگ/باینری گرفته می‌شود تا برگشت، داده و credential
+        # و مصرف را هم دقیقاً به قبل برگرداند.
+        if ! reinstall_snapshot_data; then
+            restore_existing_backup "${backup_dir}"
+            scrub_backups_join_codes
+            if [ "${KEPT_DATA}" = "1" ]; then
+                die "بکاپ دادهٔ نصب مجدد کامل نشد؛ نصب مجدد انجام نشد و دادهٔ نگه‌داشته‌شده و نشان آن سر جایشان ماندند و سرویس حذف‌شده برنگشت. فضای دیسک و مسیرهای دادهٔ نمونه را بررسی کنید و دوباره اجرا کنید."
+            fi
+            if [ "${was_active}" = "1" ]; then
+                enable_or_warn "${INST_UNIT}"
+                if systemctl restart "${INST_UNIT}" && service_stays_up; then
+                    die "بکاپ دادهٔ نصب مجدد کامل نشد و نصب مجدد انجام نشد؛ نمونه به وضعیت قبلی خودش برگشت و الان فعال است و هویت و زمان باقی‌مانده دست نخورد. فضای دیسک و مسیرهای دادهٔ نمونه را بررسی کنید و دوباره اجرا کنید."
+                fi
+                die "بکاپ دادهٔ نصب مجدد کامل نشد و سرویس قبلی هم فعال نشد. بکاپ در ${INST_DIR_REAL}/backups/ هست؛ چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+            fi
+            die "بکاپ دادهٔ نصب مجدد کامل نشد و نصب مجدد انجام نشد؛ نمونه به وضعیت قبلی خودش برگشت و چیزی تغییر نکرد. فضای دیسک و مسیرهای دادهٔ نمونه را بررسی کنید و دوباره اجرا کنید."
+        fi
+        ok "بکاپ دادهٔ نود برای برگشت خودکار گرفته شد (فقط تا پایان همین عملیات نگه داشته می‌شود تا کپی credential در بکاپ‌ها نماند)."
+    fi
     if ! ensure_node_certificate; then
         if [ "${EXISTING}" = "1" ]; then
             restore_existing_backup "${backup_dir}"
             scrub_backups_join_codes
             if [ "${KEPT_DATA}" = "1" ]; then
                 die "ساخت سرتیفیکیت ناموفق بود؛ نصب دوباره انجام نشد و دادهٔ نگه‌داشته‌شده و نشان آن سر جایشان ماندند و سرویس حذف‌شده برنگشت. علت را رفع کنید و نصب را با همان نام دوباره اجرا کنید."
+            fi
+            if [ "${was_active}" = "1" ]; then
+                # سرویس قبلی برای این عملیات متوقف شده بود؛ برگشت
+                # یعنی همان سرویس قبلی دوباره فعال شود، نه خاموش بماند.
+                enable_or_warn "${INST_UNIT}"
+                if systemctl restart "${INST_UNIT}" && service_stays_up; then
+                    die "ساخت سرتیفیکیت ناموفق بود و نمونه به وضعیت قبلی خودش برگشت و الان فعال است؛ سرویس دیگری لمس نشد."
+                fi
+                die "ساخت سرتیفیکیت ناموفق بود و سرویس قبلی هم فعال نشد. بکاپ در ${INST_DIR_REAL}/backups/ هست؛ چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
             fi
             die "ساخت سرتیفیکیت ناموفق بود و نمونه به وضعیت قبلی خودش برگشت؛ سرویس دیگری لمس نشد."
         fi
@@ -3497,6 +3816,30 @@ cmd_install() {
         JOIN_STATE="$(derive_join_state)"
         write_manifest
     fi
+    if [ "${REINSTALL}" = "1" ] && ! reinstall_identity_preserved; then
+        # سلامت پروسه کافی نیست: اگر هویت روی دیسک همان قبلی نیست
+        # (instance_id یا اتصال‌ها یا credentialها عوض شده‌اند) نصب
+        # مجدد موفق اعلام نمی‌شود و وضعیت قبلی کامل برمی‌گردد.
+        warn "هویت نود بعد از نصب مجدد تأیید نشد؛ برگشت خودکار به وضعیت قبلی همین نمونه…"
+        restore_existing_backup "${backup_dir}"
+        scrub_backups_join_codes
+        if [ "${KEPT_DATA}" = "1" ]; then
+            die "نصب مجدد ناموفق بود و هویت نود تأیید نشد؛ دادهٔ نگه‌داشته‌شده و نشان آن سر جایشان ماندند و سرویس حذف‌شده برنگشت. چیزی را دستی پاک نکنید و وضعیت را با پشتیبانی بررسی کنید."
+        fi
+        if [ "${was_active}" = "1" ] || [ "${should_start}" = "1" ]; then
+            enable_or_warn "${INST_UNIT}"
+            if systemctl restart "${INST_UNIT}" && service_stays_up; then
+                die "نصب مجدد ناموفق بود و هویت نود تأیید نشد؛ نمونه به وضعیت قبلی خودش برگشت و الان فعال است و زمان باقی‌مانده دست نخورد. بکاپ در ${INST_DIR_REAL}/backups/ هست؛ چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+            fi
+            die "نصب مجدد ناموفق بود، هویت نود تأیید نشد و نسخهٔ قبلی هم فعال نشد. بکاپ در ${INST_DIR_REAL}/backups/ هست؛ چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+        fi
+        die "نصب مجدد ناموفق بود و هویت نود تأیید نشد؛ نمونه به وضعیت قبلی خودش برگشت و زمان باقی‌مانده دست نخورد."
+    fi
+    if [ "${REINSTALL}" = "1" ]; then
+        # موفقیت تأیید شد: اسنپ‌شات داده پاک می‌شود تا کپی credential
+        # در بکاپ‌ها نماند؛ بکاپ معمول قبل از آپدیت سر جایش است.
+        reinstall_discard_data_snapshot
+    fi
     # نصب کاملاً موفق شد (daemon-reload و restart/سلامت یا خاموش‌ماندن
     # عمدی بدون کد): حالا نشان keep-data دیگر لازم نیست و پاک می‌شود.
     rm -f "${INST_KEEP_DATA_FILE}"
@@ -3508,7 +3851,12 @@ cmd_install() {
     disarm_txn
 
     echo
-    ok "نصب نمونهٔ «${NAME}» تمام شد (حالت: ${MODE})."
+    if [ "${REINSTALL}" = "1" ]; then
+        ok "نصب مجدد نمونهٔ «${NAME}» تمام شد (حالت: ${MODE}): باینری و سرویس و فایل‌ها از نو نصب شدند و هویت نود حفظ شد."
+        info "  اتصال به همان پنل(ها)، کاربران و IPهای ثبت‌شده، مصرف و زمان باقی‌مانده دست نخورد؛ کد اتصال تازه لازم نبود و ثبت یا تأیید تازه‌ای در پنل ساخته نشد."
+    else
+        ok "نصب نمونهٔ «${NAME}» تمام شد (حالت: ${MODE})."
+    fi
     info "  IP نود: ${BIND_IP} (${IP_SOURCE}) | دامنه: ${DOMAIN:-ندارد} | DNS: 53 (UDP/TCP) | HTTP: 80 | HTTPS/SNI: 443"
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         info "  پورت‌های اضافه خاموش‌اند؛ بعد از تأیید فقط 53/80/443 گرفته می‌شود."
@@ -3523,11 +3871,23 @@ cmd_install() {
     for pi in "${!PANEL_NAMES[@]}"; do
         info "  اتصال «${PANEL_NAMES[$pi]}» | پنل خودش: ${PANEL_URLS[$pi]} | وضعیت: $(panel_state "${PANEL_NAMES[$pi]}")"
     done
-    info "  نود تازه روی همین سرور: sudo bash install-rmd-node.sh install (اسم نود، آدرس پنل همان مشتری و کد همان مشتری پرسیده می‌شود و اتصال جدا به همین درگاه مشترک اضافه می‌شود؛ درگاه فقط پورت‌های مشترک را شریک می‌کند)"
-    if panel_index "${NAME}" >/dev/null; then
-        print_join_state "$(panel_state "${NAME}")" "${NAME}"
+    if [ "${REINSTALL}" = "1" ]; then
+        if [ "${should_start}" = "1" ] \
+            && printf '%s' "${REINSTALL_EXPECTED_PANELS}" \
+                | awk -F '\t' '$3 == 1 { found = 1 } END { exit !found }'; then
+            ok "سرویس نود با همان هویت قبلی بالا آمد و سلامت هویتی آن تأیید شد؛ تأیید دوباره در پنل لازم نیست."
+        elif [ "${should_start}" = "1" ]; then
+            ok "سرویس نود بالا آمد و اتصال قبلی با همان کد ذخیره‌شدهٔ خودش ادامه پیدا کرد؛ کد تازه لازم نیست و منتظر تأیید مدیر در پنل خودتان بمانید."
+        else
+            warn "فایل‌ها و سرویس از نو نصب شدند، ولی این نود هنوز به هیچ پنلی وصل نیست و سرویس کاربر نهایی فعال نیست؛ نصب مجدد اتصال یا کد تازه نمی‌سازد. برای اتصال اول با کد پنل خودتان: sudo bash install-rmd-node.sh join --name ${NAME}"
+        fi
     else
-        print_join_state "${JOIN_STATE}" "${NAME}"
+        info "  نود تازه روی همین سرور: sudo bash install-rmd-node.sh install (اسم نود، آدرس پنل همان مشتری و کد همان مشتری پرسیده می‌شود و اتصال جدا به همین درگاه مشترک اضافه می‌شود؛ درگاه فقط پورت‌های مشترک را شریک می‌کند)"
+        if panel_index "${NAME}" >/dev/null; then
+            print_join_state "$(panel_state "${NAME}")" "${NAME}"
+        else
+            print_join_state "${JOIN_STATE}" "${NAME}"
+        fi
     fi
     info "  در فایروال خودتان فقط روی IP ${BIND_IP} پورت‌های 53 (UDP/TCP) و 80 و 443 را باز کنید؛ نصب‌کننده فایروال را دست نزد و پورت مدیریتی ورودی وجود ندارد."
     info "  وضعیت: bash install-rmd-node.sh status --name ${NAME} | مصرف: bash install-rmd-node.sh usage (لیست شماره‌دار) | لاگ: bash install-rmd-node.sh logs --name ${NAME}"
@@ -3644,6 +4004,235 @@ cmd_update() {
     if staged_update_ready; then
         apply_staged_update
         return 0
+    fi
+    cmd_install
+}
+
+# ------------------------------------------------------------------------------
+# reinstall: نصب مجدد نود نصب‌شده برای خریدار (دستور آمادهٔ فروشنده روی
+# سرور خودش زده می‌شود). روی همان مسیر نصب درجا (cmd_install) سوار است —
+# preflight پورت، دانلود با checksum، بکاپ، جایگزینی اتمیک باینری/یونیت،
+# سلامت هویتی و rollback — با سه تفاوت: نمونه خودکار پیدا می‌شود، هیچ
+# کد/آدرس پنل تازه‌ای گرفته و هیچ اتصال/join تازه‌ای ساخته نمی‌شود، و
+# حفظ هویت بعد از restart صریحاً بررسی می‌شود. چون ثبت تازه‌ای سمت پنل
+# ساخته نمی‌شود، زمان باقی‌مانده و حجم و مصرف و کاربران خریدار دست
+# نمی‌خورد. دکمه/ API پنل برای reinstall عمداً ساخته نشده است: شروع آن
+# از راه دور یعنی restart و جایگزینی باینری روی سرور خریدار بدون حضور
+# خودش و بدون امکان دیدن تعارض پورت/خطای محلی؛ فقط CLI روی همان سرور.
+# ------------------------------------------------------------------------------
+REINSTALL_INSTALL_COMMAND='curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install'
+
+# نمونه‌های قابل نصب مجدد روی این سرور: manifest نصب‌شده یا نشان
+# keep-data (سرویس حذف شده ولی کانفیگ و داده و credential مانده است).
+# خروجی: نام<TAB>manifest|keep-data
+scan_reinstall_candidates() {
+    local dir iname
+    for dir in "${ROOT}"/opt/rmd-node-*; do
+        [ -d "${dir}" ] || continue
+        if [ -f "${dir}/.rmd-node-instance" ]; then
+            iname="$(manifest_get "${dir}/.rmd-node-instance" name)"
+            if valid_name "${iname}" \
+                && [ "${dir}" = "${ROOT}/opt/rmd-node-${iname}" ]; then
+                printf '%s\tmanifest\n' "${iname}"
+            fi
+        elif [ -f "${dir}/.rmd-node-keep-data" ]; then
+            iname="$(manifest_get "${dir}/.rmd-node-keep-data" name)"
+            if valid_name "${iname}" \
+                && [ "${dir}" = "${ROOT}/opt/rmd-node-${iname}" ]; then
+                printf '%s\tkeep-data\n' "${iname}"
+            fi
+        fi
+    done
+}
+
+reinstall_not_found() { # reinstall_not_found [name]
+    if [ -n "${1:-}" ]; then
+        die "نود نصب‌شده‌ای با نام «$1» روی این سرور پیدا نشد و چیزی تغییر نکرد. نصب مجدد فقط برای نودی است که قبلاً روی همین سرور نصب شده باشد؛ اول نصب اولیه را با کد اتصال پنل خودتان انجام دهید:
+  ${REINSTALL_INSTALL_COMMAND}"
+    fi
+    die "هیچ نود نصب‌شده‌ای روی این سرور پیدا نشد و چیزی تغییر نکرد. نصب مجدد فقط برای نودی است که قبلاً روی همین سرور نصب شده باشد؛ اول نصب اولیه را با کد اتصال پنل خودتان انجام دهید:
+  ${REINSTALL_INSTALL_COMMAND}"
+}
+
+# هویت قبل از نصب مجدد ثبت می‌شود تا بعد از restart با وضعیت روی دیسک
+# مقایسه شود: instance_id و برای هر اتصال اسم و پنل خودش و اینکه
+# credential داشته یا کد ذخیره‌شدهٔ در حال اتصال.
+reinstall_capture_identity() {
+    local manifest_src="${INST_MANIFEST}" i joined code_stored
+    [ "${KEPT_DATA}" = "1" ] && manifest_src="${INST_KEEP_DATA_FILE}"
+    REINSTALL_EXPECTED_INSTANCE_ID="$(manifest_get "${manifest_src}" instance_id)"
+    if [ -z "${REINSTALL_EXPECTED_INSTANCE_ID}" ] && [ -f "${INST_CONFIG}" ]; then
+        REINSTALL_EXPECTED_INSTANCE_ID="$(sed -n 's/.*"instance_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]*\)".*/\1/p' "${INST_CONFIG}" | head -n 1)"
+    fi
+    REINSTALL_EXPECTED_PANELS=""
+    for i in "${!PANEL_NAMES[@]}"; do
+        joined=0; code_stored=0
+        panel_joined "${PANEL_NAMES[$i]}" && joined=1
+        panel_join_code_stored "${PANEL_NAMES[$i]}" && code_stored=1
+        REINSTALL_EXPECTED_PANELS="${REINSTALL_EXPECTED_PANELS}${PANEL_NAMES[$i]}	${PANEL_URLS[$i]}	${joined}	${code_stored}
+"
+    done
+}
+
+# بعد از نصب مجدد، هویت روی دیسک باید دقیقاً همان قبلی باشد: همان
+# instance_id، همان اتصال‌ها با همان پنل‌ها، credential هر اتصال
+# وصل‌شده سر جایش، و هیچ اتصال تازه‌ای ساخته نشده باشد. تنها تغییر
+# مجاز این است که اتصالی که کد ذخیره‌شدهٔ خودش را داشت، همان join قبلی
+# را کامل کرده باشد.
+reinstall_identity_preserved() {
+    load_panels
+    local expected_count=0 pname purl joined code_stored now_joined now_code
+    while IFS="$(printf '\t')" read -r pname purl joined code_stored; do
+        [ -n "${pname}" ] || continue
+        expected_count=$((expected_count + 1))
+        panel_index "${pname}" >/dev/null || return 1
+        [ "$(panel_url_of "${pname}")" = "${purl}" ] || return 1
+        now_joined=0; now_code=0
+        panel_joined "${pname}" && now_joined=1
+        panel_join_code_stored "${pname}" && now_code=1
+        if [ "${joined}" = "1" ]; then
+            [ "${now_joined}" = "1" ] || return 1
+        elif [ "${code_stored}" = "1" ]; then
+            [ "${now_joined}" = "1" ] || [ "${now_code}" = "1" ] || return 1
+        else
+            [ "${now_joined}" = "0" ] && [ "${now_code}" = "0" ] || return 1
+        fi
+    done <<EOF_REINSTALL_EXPECTED
+${REINSTALL_EXPECTED_PANELS}
+EOF_REINSTALL_EXPECTED
+    [ "${#PANEL_NAMES[@]}" -eq "${expected_count}" ] || return 1
+    if [ -n "${REINSTALL_EXPECTED_INSTANCE_ID}" ]; then
+        local now_id=""
+        if [ -f "${INST_CONFIG}" ]; then
+            now_id="$(sed -n 's/.*"instance_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]*\)".*/\1/p' "${INST_CONFIG}" | head -n 1)"
+        fi
+        [ "${now_id}" = "${REINSTALL_EXPECTED_INSTANCE_ID}" ] || return 1
+    fi
+    return 0
+}
+
+cmd_reinstall() {
+    require_root
+    # نصب مجدد تنظیمات نمونه را عوض نمی‌کند؛ گزینه‌ای که هویت/IP/حالت/
+    # سقف‌ها را تغییر می‌دهد اینجا رد می‌شود تا خریدار با دستور آماده
+    # چیزی را ناخواسته عوض نکند. --disable-extra-ports استثناست: اگر
+    # فقط پورت اضافه اشغال شده باشد، راه روشن ادامه با 53/80/443 است.
+    if [ "${MODE_GIVEN}" = "1" ] || [ -n "${BIND_IP}" ] \
+        || [ -n "${PUBLIC_IP}" ] || [ "${DOMAIN_GIVEN}" = "1" ] \
+        || [ "${NO_DOMAIN}" = "1" ] || [ "${MEMORY_GIVEN}" = "1" ] \
+        || [ "${CPU_GIVEN}" = "1" ] || [ -n "${WEB_PORT}" ] \
+        || [ "${KEEP_DATA}" = "1" ] || [ "${PURGE}" = "1" ]; then
+        die "نصب مجدد تنظیمات نود (IP، حالت، دامنه و سقف منابع) را تغییر نمی‌دهد و چیزی تغییر نکرد. فقط بزنید: sudo bash install-rmd-node.sh reinstall — برای تغییر تنظیمات از install با همان نام استفاده کنید."
+    fi
+    # کد یا آدرس پنل تازه در نصب مجدد هرگز استفاده نمی‌شود؛ اگر در محیط
+    # یا دستور آمده باشد نادیده گرفته می‌شود تا join تازه‌ای ساخته نشود.
+    if [ -n "${JOIN_CODE}" ] || [ -n "${JOIN_CODE_FILE}" ] \
+        || [ "${PANEL_URL_GIVEN}" = "1" ]; then
+        warn "در نصب مجدد کد اتصال یا آدرس پنل تازه استفاده نمی‌شود؛ اتصال‌های ثبت‌شدهٔ خود نود حفظ می‌شوند و ثبت تازه‌ای ساخته نمی‌شود."
+    fi
+    JOIN_CODE=""; JOIN_CODE_FILE=""; PANEL_URL=""; PANEL_URL_GIVEN=0
+
+    local -a candidates=()
+    local cname ckind
+    while IFS="$(printf '\t')" read -r cname ckind; do
+        [ -n "${cname}" ] || continue
+        candidates+=("${cname}")
+    done <<EOF_REINSTALL_CANDIDATES
+$(scan_reinstall_candidates)
+EOF_REINSTALL_CANDIDATES
+
+    local target=""
+    if [ -n "${GATEWAY}" ]; then
+        valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
+        target="${GATEWAY}"
+    elif [ -n "${NAME}" ]; then
+        valid_name "${NAME}" || die "نام نود معتبر نیست."
+        local c
+        for c in "${candidates[@]}"; do
+            [ "${c}" = "${NAME}" ] && target="${NAME}"
+        done
+        if [ -z "${target}" ]; then
+            # اسم یک اتصال داخل gateway: کل نمونهٔ درگاه نصب مجدد
+            # می‌شود و همهٔ اتصال‌هایش حفظ می‌شوند.
+            if find_panel_connection "${NAME}"; then
+                if [ "${CONN_COUNT}" -gt 1 ]; then
+                    die "نود «${NAME}» روی چند gateway هست و چیزی تغییر نکرد؛ gateway را مشخص کنید: sudo bash install-rmd-node.sh reinstall --gateway <نام-gateway> --name ${NAME}"
+                fi
+                target="${CONN_GATEWAY}"
+                info "نود «${NAME}» روی gateway «${target}» است؛ کل نمونهٔ درگاه نصب مجدد می‌شود و همهٔ اتصال‌هایش با پنل و کلید خودشان حفظ می‌شوند."
+            else
+                reinstall_not_found "${NAME}"
+            fi
+        fi
+    elif [ "${#candidates[@]}" -eq 0 ]; then
+        reinstall_not_found
+    elif [ "${#candidates[@]}" -eq 1 ]; then
+        target="${candidates[0]}"
+    else
+        # چند نمونه: انتخاب روشن. در ترمینال شماره پرسیده می‌شود؛
+        # غیرتعاملی لیست و دستور دقیق هر نمونه داده و متوقف می‌شود.
+        info "روی این سرور چند نمونهٔ نود نصب شده است:"
+        local i
+        for i in "${!candidates[@]}"; do
+            info "  $((i + 1)). ${candidates[$i]}"
+        done
+        ask "شمارهٔ نمونه‌ای که باید نصب مجدد شود را وارد کنید: " 0
+        local choice
+        choice="$(printf '%s' "${ASK_VALUE}" \
+            | normalize_digits | tr -d '[:space:]')"
+        ASK_VALUE=""
+        case "${choice}" in
+            ''|*[!0-9]*)
+                local list_cmds="" c
+                for c in "${candidates[@]}"; do
+                    list_cmds="${list_cmds}
+  sudo bash install-rmd-node.sh reinstall --name ${c}"
+                done
+                die "نمونه‌ای انتخاب نشد و چیزی تغییر نکرد. نصب مجدد هر نمونه با دستور خودش انجام می‌شود:${list_cmds}"
+                ;;
+        esac
+        choice=$((10#${choice}))
+        if [ "${choice}" -lt 1 ] || [ "${choice}" -gt "${#candidates[@]}" ]; then
+            die "شمارهٔ انتخاب‌شده معتبر نیست و چیزی تغییر نکرد. دوباره اجرا کنید و شمارهٔ نمونه را از لیست انتخاب کنید، یا اسم نمونه را بدهید: sudo bash install-rmd-node.sh reinstall --name <نام-نمونه>"
+        fi
+        target="${candidates[$((choice - 1))]}"
+    fi
+
+    # هدف باید واقعاً نمونهٔ نصب‌شده (یا keep-data) باشد.
+    local found=0 c
+    for c in "${candidates[@]}"; do
+        [ "${c}" = "${target}" ] && found=1
+    done
+    [ "${found}" = "1" ] || reinstall_not_found "${target}"
+    if [ -n "${GATEWAY}" ] && [ -n "${NAME}" ] && [ "${NAME}" != "${GATEWAY}" ]; then
+        valid_name "${NAME}" || die "نام نود معتبر نیست."
+        instance_paths "${target}"
+        VALIDATE_CONFIG=1
+        load_panels
+        panel_index "${NAME}" >/dev/null \
+            || die "نود «${NAME}» روی gateway «${target}» پیدا نشد و چیزی تغییر نکرد. اتصال‌های این gateway: ${PANEL_NAMES[*]:-ندارد}"
+    fi
+
+    NAME="${target}"
+    GATEWAY=""
+    instance_paths "${NAME}"
+    check_foreign_collision
+    [ "${EXISTING}" = "1" ] || reinstall_not_found "${NAME}"
+    VALIDATE_CONFIG=1
+    load_panels
+    if [ ! -f "${INST_CONFIG}" ]; then
+        die "کانفیگ نود «${NAME}» (${INST_DIR_REAL}/node.json) پیدا نشد؛ هویت و اتصال این نود قابل بازیابی نیست و چیزی تغییر نکرد. اگر دادهٔ نود پاک شده است، نصب اولیه با کد تازه لازم است:
+  ${REINSTALL_INSTALL_COMMAND}"
+    fi
+    if [ "${#PANEL_NAMES[@]}" -eq 0 ] && [ -f "${INST_CREDENTIAL_FILE}" ]; then
+        die "در کانفیگ نود «${NAME}» اتصال ثبت‌شده‌ای نیست ولی credential آن مانده است؛ هویت این نود با نصب مجدد قابل حفظ نیست و چیزی تغییر نکرد. وضعیت را با پشتیبانی بررسی کنید و فایل‌های نمونه را دستی پاک نکنید."
+    fi
+    reinstall_capture_identity
+    REINSTALL=1
+    info "نصب مجدد نمونهٔ «${NAME}»: باینری و سرویس و فایل‌ها از نو و سالم نصب می‌شوند؛ هویت نود و اتصال به همان پنل(ها) و کاربران و مصرف و زمان باقی‌مانده حفظ می‌شود."
+    info "کد اتصال تازه لازم نیست، ثبت یا تأیید تازه‌ای در پنل ساخته نمی‌شود و دورهٔ تازه‌ای شروع نمی‌شود."
+    if [ "${#PANEL_NAMES[@]}" -eq 0 ]; then
+        warn "این نمونه هنوز به هیچ پنلی وصل نشده است؛ نصب مجدد فایل‌ها را تازه می‌کند ولی اتصال یا کد تازه نمی‌سازد."
     fi
     cmd_install
 }
@@ -3945,7 +4534,9 @@ cmd_status() {
 # مصرف امروز/این ماه/کل همان نود نشان داده می‌شود. آی‌پی کاربر، نام
 # کاربر و لینک اشتراک هیچ‌جا چاپ نمی‌شود.
 persian_number() { # persian_number <n>
-    printf '%s' "$1" | sed 'y/0123456789/۰۱۲۳۴۵۶۷۸۹/'
+    printf '%s' "$1" | sed -e 's/0/۰/g' -e 's/1/۱/g' -e 's/2/۲/g' \
+        -e 's/3/۳/g' -e 's/4/۴/g' -e 's/5/۵/g' -e 's/6/۶/g' \
+        -e 's/7/۷/g' -e 's/8/۸/g' -e 's/9/۹/g'
 }
 
 format_usage_bytes() { # format_usage_bytes <bytes>
@@ -4070,7 +4661,7 @@ EOF_USAGE_SCAN
     else
         IFS= read -r choice || choice=""
     fi
-    choice="$(printf '%s' "${choice}" | sed 'y/۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩/01234567890123456789/' | tr -d '[:space:]')"
+    choice="$(printf '%s' "${choice}" | normalize_digits | tr -d '[:space:]')"
     case "${choice}" in
         ""|*[!0-9]*)
             die "شمارهٔ نود معتبر نیست؛ دوباره usage را اجرا کن و شمارهٔ یکی از نودهای لیست را وارد کن." ;;
@@ -4523,7 +5114,7 @@ main() {
         exit 1
     fi
     case "$1" in
-        preflight|install|join|update|restart|status|usage|logs|uninstall|list)
+        preflight|install|reinstall|join|update|restart|status|usage|logs|uninstall|list)
             COMMAND="$1"; shift ;;
         -h|--help)
             usage; exit 0 ;;
@@ -4602,15 +5193,20 @@ main() {
             prompt_node_name
             cmd_install
             ;;
+        reinstall)
+            # بدون --name نمونهٔ نصب‌شده خودکار پیدا می‌شود؛ اسم پیش‌فرض
+            # node1 اینجا اعمال نمی‌شود تا نمونهٔ اشتباه دست نخورد.
+            cmd_reinstall
+            ;;
         usage)
             if [ "${DRY_RUN}" = "1" ]; then
-                die "--dry-run فقط برای preflight و install است."
+                die "--dry-run فقط برای preflight و install و reinstall است."
             fi
             cmd_usage
             ;;
         join|update|restart|status|logs|uninstall)
             if [ "${DRY_RUN}" = "1" ]; then
-                die "--dry-run فقط برای preflight و install است."
+                die "--dry-run فقط برای preflight و install و reinstall است."
             fi
             [ -n "${NAME}" ] || NAME="node1"
             case "${COMMAND}" in
@@ -4673,7 +5269,7 @@ install_rmd_cli() {
     return 1
 }
 case "${COMMAND}" in
-    install|join|update)
+    install|reinstall|join|update)
         if [ "${DRY_RUN}" != "1" ] && ! install_rmd_cli; then
             warn "دستور مدیریت rmd نصب/به‌روز نشد (دانلود ناموفق)؛ نسخهٔ قبلی اگر بود دست نخورد. نود نصب شده است و بعداً با اجرای دوبارهٔ update دستور rmd هم می‌آید."
         fi

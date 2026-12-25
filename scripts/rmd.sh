@@ -689,9 +689,100 @@ valid_domain() {
   done
   [ "${#d}" -le 253 ]
 }
-# دامنه/حالت IP: کانفیگ اتمیک عوض می‌شود (بقیهٔ کلیدهای کاستوم می‌مانند)،
-# پنل ری‌استارت و فعال‌بودنش بررسی می‌شود؛ اگر بالا نیامد کانفیگ قبلی
-# برمی‌گردد و خطای روشن داده می‌شود. موفقیت الکی چاپ نمی‌شود.
+# مارکر یک‌بارمصرف حالت TLS کنار دیتابیس: رکورد tls دیتابیس بعد از
+# بوت اول بر config.json مقدم است، پس ویرایش فایل به‌تنهایی دامنه را
+# عوض نمی‌کرد. این مارکر دستور صریح اپراتور است؛ باینری در بوت
+# بعدی آن را مصرف می‌کند، در دیتابیس persist می‌کند و حذفش می‌کند.
+# مصرف‌شدن مارکر + جواب‌دادن پنل یعنی تغییر واقعاً اعمال شده است.
+TLS_MODE_MARKER="$PANEL_DIR/tls-mode.desired"
+# نوشتن اتمیک مارکر با مالکیت مالک config.json و mode 0600: دیمن با
+# کاربر سرویس اجرا می‌شود و باید بتواند آن را بخواند و حذف کند؛
+# rename روی symlink احتمالی هم خود لینک را جایگزین می‌کند، نه هدفش را.
+write_tls_mode_marker() { # write_tls_mode_marker <domain:<domain>|ip>
+  python3 - "$CONFIG" "$TLS_MODE_MARKER" "$1" <<'PYEOF'
+import os, sys, tempfile
+config, marker, content = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    st = os.stat(config)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(marker) or ".",
+                               prefix=".tls-mode-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, marker)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(os.path.dirname(marker) or ".", os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except Exception as exc:
+    print("مارکر حالت TLS نوشته نشد (%s)." % exc, file=sys.stderr)
+    raise SystemExit(1)
+PYEOF
+}
+# حالت قبلی از روی بکاپ config: برای rollback بعد از ری‌استارت لازم
+# است، چون مارکر تازه ممکن است مصرف و رکورد دیتابیس عوض شده باشد؛
+# برگرداندن فایل به‌تنهایی دیتابیس را برنمی‌گرداند. خروجی خالی یعنی
+# حالت قبلی نه دامنه بوده نه حالت IP (فقط loopback) و مارکری برایش
+# نیست؛ آن‌وقت مارکر فعلی حذف می‌شود تا بعداً غافلگیرانه اعمال نشود.
+tls_marker_for_config() { # tls_marker_for_config <config-path>
+  local marker
+  marker=$(python3 - "$1" <<'PYEOF' 2>/dev/null
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    tls = cfg.get("tls") if isinstance(cfg, dict) else None
+    if not isinstance(tls, dict):
+        tls = {}
+    domain = str(tls.get("domain") or "").strip().lower().rstrip(".")
+    if domain:
+        print("domain:" + domain)
+    elif tls.get("ip_mode") is True:
+        print("ip")
+except Exception:
+    pass
+PYEOF
+)
+  case "$marker" in
+    domain:*)
+      if valid_domain "${marker#domain:}"; then
+        printf '%s' "$marker"
+      fi
+      ;;
+    ip) printf 'ip' ;;
+  esac
+}
+restore_config_backup() { # restore_config_backup <backup-path>
+  local restore_tmp
+  restore_tmp=$(mktemp "$PANEL_DIR/.config-restore.XXXXXX" 2>/dev/null || true)
+  if [ -n "$restore_tmp" ] && cp -f "$1" "$restore_tmp"; then
+    chmod 0600 "$restore_tmp"
+    mv -f "$restore_tmp" "$CONFIG"
+  else
+    cp -f "$1" "$CONFIG"
+  fi
+}
+# دامنه/حالت IP از CLI: کانفیگ اتمیک عوض و مارکر یک‌بارمصرف نوشته
+# می‌شود تا باینری در بوت بعدی رکورد دیتابیس را هم همان کند؛ پنل
+# ری‌استارت و جواب‌دادنش و مصرف‌شدن مارکر بررسی می‌شود. پیش از
+# صدور گواهی پنل ممکن است HTTP یا با گواهی قبلی بالا بیاید، پس
+# probe گواهی معیار موفقیت نیست؛ معیار، مصرف مارکر + جواب پنل است.
+# شکست واقعی: کانفیگ قبلی + مارکر حالت قبلی برمی‌گردد تا دیتابیس
+# هم برگردد و علت روشن گفته می‌شود. موفقیت الکی چاپ نمی‌شود.
 set_domain_mode() { # set_domain_mode <domain|ip> [domain]
   acquire_cli_lock
   local mode="$1" domain="${2:-}"
@@ -762,65 +853,77 @@ PYEOF
     rm -f "$backup"
     return 1
   fi
-  # The DB tls record wins over config.json after first boot, so
-  # writing the file alone can silently change nothing. Restart,
-  # wait for the panel to answer (issuance may take minutes
-  # before the port binds), then probe the mode it ACTUALLY
-  # serves. A mismatch restores the old config and fails loudly
-  # instead of printing success for a change that never landed.
-  local port real_mode mode_ok=0
-  port=$(panel_real_port)
-  if ! systemctl restart rmd-panel 2>/dev/null \
-      || ! wait_panel_answer "$port"; then
-    local restore_tmp
-    restore_tmp=$(mktemp "$PANEL_DIR/.config-restore.XXXXXX" 2>/dev/null || true)
-    if [ -n "$restore_tmp" ] && cp -f "$backup" "$restore_tmp"; then
-      chmod 0600 "$restore_tmp"
-      mv -f "$restore_tmp" "$CONFIG"
-    else
-      cp -f "$backup" "$CONFIG"
-    fi
-    systemctl restart rmd-panel 2>/dev/null || true
+  # مارکر باید پیش از ری‌استارت روی دیسک باشد؛ اگر نوشته نشد هنوز
+  # چیزی اعمال نشده و کانفیگ قبلی بدون ری‌استارت برمی‌گردد.
+  local marker_content
+  if [ "$mode" = "domain" ]; then
+    marker_content="domain:$domain"
+  else
+    marker_content="ip"
+  fi
+  if ! write_tls_mode_marker "$marker_content"; then
+    restore_config_backup "$backup"
     rm -f "$backup"
-    echo "پنل با تنظیم تازه در مهلت بررسی جواب نداد؛ کانفیگ قبلی برگشت. لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    echo "تغییر اعمال نشد: مارکر حالت TLS در $PANEL_DIR نوشته نشد و کانفیگ قبلی برگشت؛ دسترسی نوشتن آن پوشه را بررسی کنید و دوباره اجرا کنید." >&2
     return 1
   fi
-  real_mode=$(probe_tls_mode "$port" "$domain")
-  if [ "$mode" = "domain" ]; then
-    case "$real_mode" in
-      "domain:$domain"|"domain:*.${domain#*.}") mode_ok=1 ;;
-    esac
-  else
-    case "$real_mode" in ip|http) mode_ok=1 ;; esac
-  fi
-  if [ "$mode_ok" != "1" ] && [ "$real_mode" != "unknown" ]; then
-    local restore_tmp
-    restore_tmp=$(mktemp "$PANEL_DIR/.config-restore.XXXXXX" 2>/dev/null || true)
-    if [ -n "$restore_tmp" ] && cp -f "$backup" "$restore_tmp"; then
-      chmod 0600 "$restore_tmp"
-      mv -f "$restore_tmp" "$CONFIG"
+  local port real_mode
+  port=$(panel_real_port)
+  # rollback مشترک شکست‌های بعد از ری‌استارت: کانفیگ قبلی برمی‌گردد
+  # و مارکر حالت قبلی (از روی بکاپ) نوشته می‌شود تا بوت بعدی رکورد
+  # دیتابیس را هم به حالت قبلی برگرداند؛ بعد پنل دوباره ری‌استارت و
+  # جواب‌دادنش بررسی می‌شود تا برگشت هم الکی اعلام نشود.
+  rollback_domain_mode() { # rollback_domain_mode <علت>
+    local why="$1" prev_marker
+    prev_marker=$(tls_marker_for_config "$backup")
+    restore_config_backup "$backup"
+    if [ -n "$prev_marker" ]; then
+      write_tls_mode_marker "$prev_marker" || rm -f "$TLS_MODE_MARKER"
     else
-      cp -f "$backup" "$CONFIG"
+      rm -f "$TLS_MODE_MARKER"
     fi
-    systemctl restart rmd-panel 2>/dev/null || true
     rm -f "$backup"
-    case "$real_mode" in
-      domain:*)
-        echo "تغییر اعمال نشد: تنظیم TLS ذخیره‌شده در دیتابیس پنل بر config.json مقدم است و پنل هنوز روی دامنهٔ «${real_mode#domain:}» بالا است؛ کانفیگ قبلی برگشت. دامنه/حالت IP را از داخل خود پنل عوض کنید (تنظیمات ← صدور گواهی SSL)." >&2 ;;
-      *)
-        echo "تغییر اعمال نشد: تنظیم TLS ذخیره‌شده در دیتابیس پنل بر config.json مقدم است و پنل هنوز در حالت IP بالا است؛ کانفیگ قبلی برگشت. دامنه را از داخل خود پنل وصل کنید (تنظیمات ← صدور گواهی SSL؛ رکورد A و پورت ۸۰ باز باشد)." >&2 ;;
-    esac
+    if systemctl restart rmd-panel 2>/dev/null \
+        && wait_panel_answer "$port"; then
+      if [ -n "$prev_marker" ] && [ -e "$TLS_MODE_MARKER" ]; then
+        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد، ولی مارکر حالت قبلی هنوز مصرف نشده است (باینری قدیمی یا خطای نوشتن دیتابیس)؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+      elif [ -z "$prev_marker" ]; then
+        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد؛ حالت قبلی نه دامنه بود نه حالت IP، پس برای برگرداندن رکورد دیتابیس مارکری نیست و ممکن است دیتابیس روی حالت تازه مانده باشد؛ وضعیت را با rmd show-info بررسی کنید." >&2
+      else
+        echo "$why کانفیگ و حالت قبلی برگشت و پنل روی آن جواب می‌دهد؛ تغییر انجام نشد." >&2
+      fi
+    else
+      echo "$why کانفیگ قبلی برگشت ولی پنل روی آن هم در مهلت بررسی جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    fi
+    return 1
+  }
+  if ! systemctl restart rmd-panel 2>/dev/null \
+      || ! wait_panel_answer "$port"; then
+    rollback_domain_mode "پنل با تنظیم تازه در مهلت بررسی جواب نداد؛"
+    return 1
+  fi
+  if [ -e "$TLS_MODE_MARKER" ] || [ -L "$TLS_MODE_MARKER" ]; then
+    # پنل جواب می‌دهد ولی مارکر مصرف نشده: باینری آن را نمی‌شناسد
+    # (نسخهٔ قدیمی) یا persist در دیتابیس ناموفق بوده است. تغییر
+    # اعمال نشده و نباید موفقیت اعلام شود.
+    rollback_domain_mode "تغییر اعمال نشد: پنل جواب می‌دهد ولی مارکر حالت TLS مصرف نشد (باینری پنل قدیمی است یا نوشتن دیتابیس ناموفق بود)؛"
     return 1
   fi
   rm -f "$backup"
-  if [ "$real_mode" = "unknown" ]; then
-    echo "هشدار: حالت واقعی TLS پنل خوانده نشد (openssl/curl در دسترس نیست)؛ اعمال‌شدن تغییر تأیید نشد. آدرس واقعی را با rmd show-info بررسی کنید؛ اگر دامنه از داخل پنل قبلاً عوض شده باشد، تنظیم داخل پنل مقدم است." >&2
-  fi
+  # مارکر مصرف شده و پنل جواب می‌دهد: تغییر در دیتابیس ثبت شده است.
+  # probe فقط برای دقیق‌گفتن وضعیت گواهی است، نه معیار موفقیت؛ پیش
+  # از صدور، پنل ممکن است HTTP یا با گواهی قبلی جواب بدهد.
+  real_mode=$(probe_tls_mode "$port" "$domain")
   if [ "$mode" = "domain" ]; then
-    echo "دامنهٔ پنل «$domain» شد و پنل روی همان دامنه جواب می‌دهد."
-    echo "رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد تا گواهی HTTPS صادر و تمدید شود."
+    case "$real_mode" in
+      "domain:$domain"|"domain:*.${domain#*.}")
+        echo "دامنهٔ پنل «$domain» شد، در دیتابیس ثبت شد و پنل با گواهی همان دامنه جواب می‌دهد." ;;
+      *)
+        echo "دامنهٔ پنل «$domain» شد و در دیتابیس ثبت شد؛ صدور گواهی HTTPS خودکار شروع می‌شود و تا صدور ممکن است پنل موقت با HTTP یا گواهی قبلی جواب بدهد." ;;
+    esac
+    echo "رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد تا گواهی صادر و تمدید شود؛ آدرس را با rmd show-info بررسی کنید."
   else
-    echo "پنل روی حالت IP رفت (بدون دامنه) و جواب می‌دهد؛ گواهی IP خودکار گرفته می‌شود (اعتبار حدود ۶ روز، تمدید خودکار؛ پورت 80 باید از اینترنت باز باشد) و تا صدور پنل با HTTP بالا است. آدرس را با rmd show-info و وضعیت گواهی را با rmd status ببینید."
+    echo "پنل روی حالت IP رفت (بدون دامنه)، در دیتابیس ثبت شد و جواب می‌دهد؛ گواهی IP خودکار گرفته می‌شود (اعتبار حدود ۶ روز، تمدید خودکار؛ پورت 80 باید از اینترنت باز باشد) و تا صدور پنل با HTTP بالا است. آدرس را با rmd show-info و وضعیت گواهی را با rmd status ببینید."
     echo "محدودیت تلگرام: وبهوک فقط پورت‌های 443/80/88/8443 را قبول می‌کند و مینی‌اپ روی https://IP ممکن است رد شود؛ برای آن‌ها دامنه مطمئن‌تر است."
   fi
 }

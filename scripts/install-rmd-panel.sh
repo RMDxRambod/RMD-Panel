@@ -287,6 +287,7 @@ cleanup_fresh_install() {
     rm -f "${UNIT_FILE}" "${INSTALL_DIR}/rmd-panel" \
           "${INSTALL_DIR}/rmd-panel.prev" \
           "${INSTALL_DIR}/default-node.desired" \
+          "${INSTALL_DIR}/tls-mode.desired" \
           "${UPDATE_REQUEST_FILE}"
     clear_operation_guard_if_unchanged
     if [ "${HAD_UPDATE_UNITS:-0}" != "1" ]; then
@@ -2586,6 +2587,31 @@ if [ "${WITH_NODE_GIVEN}" = "1" ]; then
     fi
 fi
 
+# ۶ج) مارکر یک‌بارمصرف حالت TLS: تغییر صریح دامنه/حالت IP روی نصب
+# موجود. رکورد tls دیتابیس بر config.json مقدم است، پس تغییر کانفیگ
+# به‌تنهایی اعمال نمی‌شد و نصب‌کننده در پایان شکست اعلام می‌کرد.
+# دیمن این مارکر را در بوت بعدی مصرف می‌کند، رکورد دیتابیس را همان
+# می‌کند و حذفش می‌کند. آپدیت عادی (بدون --domain/--ip صریح) مارکر
+# نمی‌نویسد تا دامنه‌ای که داخل پنل عوض شده دست نخورد؛ نصب تازه هم
+# مارکر نمی‌خواهد چون کانفیگ اولیه رکورد دیتابیس را seed می‌کند.
+if [ "${FRESH_INSTALL}" = "0" ] \
+    && { [ -n "${EXPLICIT_DOMAIN}" ] || [ "${EXPLICIT_IP}" = "1" ]; }; then
+    if [ "${IP_MODE}" = "1" ]; then
+        TLS_MODE_DESIRED="ip"
+    else
+        TLS_MODE_DESIRED="domain:${DOMAIN}"
+    fi
+    printf '%s\n' "${TLS_MODE_DESIRED}" \
+        | safe_write "${INSTALL_DIR}/tls-mode.desired" 0600 \
+            "${SERVICE_USER}:${SERVICE_USER}" \
+        || die "مارکر حالت TLS نوشته نشد؛ تغییر دامنه/حالت IP اعمال نشد و نصب متوقف شد. فضای دیسک و دسترسی ${INSTALL_DIR} را بررسی کنید و همین دستور را دوباره اجرا کنید."
+    if [ "${IP_MODE}" = "1" ]; then
+        ok "حالت IP در بوت بعدی روی دیتابیس پنل هم اعمال می‌شود."
+    else
+        ok "دامنهٔ «${DOMAIN}» در بوت بعدی روی دیتابیس پنل هم اعمال می‌شود و صدور گواهی خودکار شروع می‌شود (رکورد A و پورت ۸۰ لازم است)."
+    fi
+fi
+
 # ۷) فایل env سرویس (خالی؛ فقط برای سازگاری unit و پاک‌سازی نصب‌های قبلی) ----
 # فایل env از نو نوشته می‌شود، پس متغیرهای قدیمیِ مدل قبلی از نصب‌های
 # قبلی خودکار حذف می‌شوند. پنل برای کارکردن به هیچ متغیر محیطی نیاز ندارد.
@@ -2844,38 +2870,39 @@ if [ -n "${BACKUP_DIR}" ] && [ -d "${INSTALL_DIR}/backups" ] \
             esac
         done || true
 fi
-# Explicit domain/IP change on an existing install: the DB tls
-# record wins over config.json, so verify the mode the daemon
-# actually serves now. A mismatch is an explicit failure with
-# the real address — never a success message for a change that
-# did not take effect. Config is restored from the pre-update
-# backup so file and DB do not diverge.
+# Explicit domain/IP change on an existing install: the one-shot
+# tls-mode.desired marker (section 6c) is what makes it real, since
+# the DB tls record wins over config.json. Health already proved
+# the panel answers; a consumed marker therefore means the stored
+# record now matches the requested mode. The certificate probe is
+# NOT the success criterion: before issuance lands the panel may
+# answer HTTP or with the previous certificate, and rolling back a
+# change that did apply was the old bug. Only an unconsumed marker
+# is a real failure (old binary, or the DB write failed): restore
+# the pre-update config, drop the marker so it cannot apply later
+# out of nowhere, and fail with the clear cause.
 if [ "${FRESH_INSTALL}" = "0" ] \
     && { [ -n "${EXPLICIT_DOMAIN}" ] || [ "${EXPLICIT_IP}" = "1" ]; }; then
-    _tls_real="$(probe_tls_mode "${PANEL_PORT}")"
-    _tls_ok=0
-    if [ "${IP_MODE}" = "1" ]; then
-        case "${_tls_real}" in ip|http) _tls_ok=1 ;; esac
-    elif [ "${_tls_real}" = "domain:${DOMAIN}" ] \
-        || [ "${_tls_real}" = "domain:*.${DOMAIN#*.}" ]; then
-        _tls_ok=1
-    fi
-    if [ "${_tls_ok}" != "1" ] && [ "${_tls_real}" != "unknown" ]; then
+    if [ -e "${INSTALL_DIR}/tls-mode.desired" ] \
+        || [ -L "${INSTALL_DIR}/tls-mode.desired" ]; then
         if [ -n "${BACKUP_DIR}" ] && [ -f "${BACKUP_DIR}/config.json" ]; then
             safe_copy "${BACKUP_DIR}/config.json" \
                 "${INSTALL_DIR}/config.json" 0600 \
                 "${SERVICE_USER}:${SERVICE_USER}" 2>/dev/null || true
         fi
+        rm -f "${INSTALL_DIR}/tls-mode.desired"
         disarm_txn
-        case "${_tls_real}" in
-            domain:*)
-                die "تغییر دامنه/حالت IP اعمال نشد: تنظیم TLS ذخیره‌شده در دیتابیس پنل بر config.json مقدم است و پنل هنوز روی دامنهٔ «${_tls_real#domain:}» بالا است (آدرس واقعی: https://${_tls_real#domain:}:${PANEL_PORT}). باینری به‌روز و پنل سالم است و کانفیگ به حالت قبلی برگشت. دامنه را از داخل خود پنل عوض کنید (تنظیمات ← صدور گواهی SSL برای دامنهٔ تازه) یا برای حالت IP اول دامنه را همان‌جا حذف کنید." ;;
-            *)
-                die "تغییر دامنه/حالت IP اعمال نشد: تنظیم TLS ذخیره‌شده در دیتابیس پنل بر config.json مقدم است و پنل هنوز در حالت IP بالا است (آدرس واقعی را با rmd show-info ببینید؛ پورت ${PANEL_PORT}). باینری به‌روز و پنل سالم است و کانفیگ به حالت قبلی برگشت. دامنه را از داخل خود پنل وصل کنید (تنظیمات ← صدور گواهی SSL برای دامنهٔ تازه؛ رکورد A و پورت ۸۰ باز باشد)." ;;
-        esac
+        die "تغییر دامنه/حالت IP اعمال نشد: پنل سالم و جواب می‌دهد ولی مارکر حالت TLS مصرف نشد (باینری پنل قدیمی است یا نوشتن دیتابیس ناموفق بود). کانفیگ به حالت قبلی برگشت و مارکر حذف شد تا بعداً غافلگیرانه اعمال نشود. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بعد از رفع علت، همین دستور را دوباره اجرا کنید یا از CLI بزنید: rmd domain <دامنه> / rmd ip"
     fi
-    if [ "${_tls_real}" = "unknown" ]; then
-        warn "حالت واقعی TLS پنل بعد از restart خوانده نشد (openssl/curl در دسترس نیست یا پنل جواب نمی‌دهد)؛ آدرس واقعی را با rmd show-info بررسی کنید. اگر دامنه از داخل پنل قبلاً عوض شده باشد، تنظیم داخل پنل مقدم است."
+    _tls_real="$(probe_tls_mode "${PANEL_PORT}")"
+    if [ "${IP_MODE}" != "1" ] \
+        && [ "${_tls_real}" != "domain:${DOMAIN}" ] \
+        && [ "${_tls_real}" != "domain:*.${DOMAIN#*.}" ]; then
+        warn "دامنهٔ «${DOMAIN}» روی دیتابیس پنل اعمال شد و صدور گواهی HTTPS خودکار شروع شده است؛ تا صدور ممکن است پنل موقت با HTTP یا گواهی قبلی جواب بدهد. رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد؛ آدرس واقعی را با rmd show-info بررسی کنید."
+    elif [ "${IP_MODE}" = "1" ]; then
+        ok "حالت IP روی دیتابیس پنل اعمال شد؛ گواهی IP خودکار گرفته می‌شود و تا صدور پنل با HTTP بالا است (پورت 80 باز باشد)."
+    else
+        ok "دامنهٔ «${DOMAIN}» روی دیتابیس پنل اعمال شد و پنل با گواهی همان دامنه جواب می‌دهد."
     fi
 fi
 # Health passed: the fresh attempt is complete. Mark healthy

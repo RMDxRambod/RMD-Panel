@@ -67,12 +67,34 @@ func freePort(t *testing.T) int {
 // disabling frees only that port, plain DNS keeps serving, and
 // enabling on a busy port errors instead of pretending.
 func TestTransportToggle1038(t *testing.T) {
-	dnsPort, dotPort, dohPort := freePort(t), freePort(t), freePort(t)
-	s := NewServer(stubHandler{}, selfSignedTLS(t),
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}),
-		"127.0.0.1", dnsPort, dotPort, dohPort)
-	if err := s.StartStrict(); err != nil {
-		t.Fatal(err)
+	// freePort closes its probe listener, so three calls can hand
+	// back the same port and a parallel test can grab one between
+	// probe and bind; retry StartStrict on fresh distinct ports.
+	var s *Server
+	var dnsPort, dotPort, dohPort int
+	for attempt := 0; ; attempt++ {
+		seen := map[int]bool{}
+		next := func() int {
+			for {
+				p := freePort(t)
+				if !seen[p] {
+					seen[p] = true
+					return p
+				}
+			}
+		}
+		dnsPort, dotPort, dohPort = next(), next(), next()
+		s = NewServer(stubHandler{}, selfSignedTLS(t),
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}),
+			"127.0.0.1", dnsPort, dotPort, dohPort)
+		err := s.StartStrict()
+		if err == nil {
+			break
+		}
+		s.Stop()
+		if attempt >= 4 {
+			t.Fatal(err)
+		}
 	}
 	defer s.Stop()
 	doh, dot, avail := s.TransportsState()

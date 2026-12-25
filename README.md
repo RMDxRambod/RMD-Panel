@@ -388,6 +388,37 @@ sudo bash install-rmd-node.sh install
 Then approve the node in the panel. Until approval, no end-user service is active.
 Full guide: [docs/RMD-NODE-INSTALLER-FA.md](docs/RMD-NODE-INSTALLER-FA.md).
 
+### Reinstall a node (repair, same identity)
+
+If an installed node's files or service are broken but its purchase and
+panel connection are intact, reinstall it in place — this is the ready
+command a node seller can hand to the buyer to run on their own server:
+
+```bash
+curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall
+```
+
+The binary, systemd service and instance files are installed fresh and
+healthy, but the node's identity is preserved: `instance_id`, key and
+credential, the connection to the same panel(s), the node name, data,
+usage, users and registered IPs. **No new join code is needed, no new
+registration is created and no re-approval in the panel is required —
+so the buyer's remaining time, quota and usage do not change and no
+new period starts.** Without `--name` the installed instance is found
+automatically; with several instances on one server a clear numbered
+choice is offered, and every connection of the chosen instance is
+preserved. Before anything changes, the installer backs up the binary,
+units, config and data and runs the same read-only port preflight
+(53/80/443 taken by another service such as Sanaei/3x-ui stops the
+reinstall untouched; ports held by the node itself are fine). If the
+new service does not come up or its identity health check fails, the
+previous state is restored automatically. If no node is installed on
+the server yet, `reinstall` says so and shows the initial install
+command instead. Reinstall is CLI-only on the node server — there is
+deliberately no panel button/API/heartbeat trigger for it, so a
+binary swap and restart never happen on a buyer's server without the
+buyer running it and seeing local errors such as port conflicts.
+
 Useful commands: `status`, `logs`, `restart`, `update`, `uninstall` — each touches
 only that node/instance. For usage, run one command with no node name in it:
 

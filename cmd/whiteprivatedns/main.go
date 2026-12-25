@@ -237,6 +237,23 @@ func main() {
 		log.Fatalf("[Main] Refusing to start with unreadable persisted settings: %v", err)
 	}
 
+	// Panel domain / IP mode from the CLI or installer: the stored
+	// "tls" record above wins over config.json, so an operator who
+	// ran `rmd domain`/`rmd ip` (or the installer with --domain/--ip)
+	// left a one-shot tls-mode.desired marker beside the database.
+	// Consume it now — after the authoritative records are loaded,
+	// before any service is constructed — and persist the result so
+	// the database and config.json agree from this boot on. A failure
+	// keeps the marker (see consumeTLSModeMarker) and the daemon
+	// still starts on the previously stored mode; the CLI sees the
+	// unconsumed marker and rolls back instead of claiming success.
+	if applied, err := consumeTLSModeMarker(
+		filepath.Join(filepath.Dir(dPath), tlsModeMarkerName), tlsSettings,
+		func(s *database.TLSSettings) error { return db.SetSetting("tls", s) },
+	); err != nil {
+		log.Printf("[Main] TLS mode marker not applied (applied=%v): %v; panel keeps the stored TLS mode", applied, err)
+	}
+
 	// Default internal node (1.0.38): the panel's own engine appears
 	// in the Nodes list from the first install / by migration, can be
 	// disabled to free 53/80/443 for a separate node, and its stored

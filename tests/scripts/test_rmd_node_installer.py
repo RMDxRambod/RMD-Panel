@@ -1561,6 +1561,347 @@ class UpdateUninstallTest(InstallerTestCase):
 
 
 
+class ReinstallTest(InstallerTestCase):
+    """reinstall: fresh binary/service/files, same identity.
+
+    The buyer command must never ask for or consume a new join code,
+    never create a new panel registration (so remaining time, quota,
+    usage and users panel-side cannot change), preserve every
+    connection of the instance, stop untouched on a foreign port
+    conflict, and roll back binary/config/data when the new service
+    does not come up healthy.
+    """
+
+    INSTALL_CMD = ("curl -fsSL https://github.com/RMDxRambod/RMD-Panel"
+                   "/releases/latest/download/install-rmd-node.sh"
+                   " | sudo bash -s -- install")
+    REINSTALL_CMD = ("curl -fsSL https://github.com/RMDxRambod/RMD-Panel"
+                     "/releases/latest/download/install-rmd-node.sh"
+                     " | sudo bash -s -- reinstall")
+
+    def test_reinstall_without_installed_node_shows_initial_install(self):
+        before = self.srv.snapshot()
+        resp = self.srv.run(["reinstall"])
+        self.assertNotEqual(resp.returncode, 0)
+        out = resp.stdout + resp.stderr
+        self.assertIn("هیچ نود نصب‌شده‌ای روی این سرور پیدا نشد", out)
+        self.assertIn("اول نصب اولیه", out)
+        self.assertIn(self.INSTALL_CMD, out)
+        self.assertEqual(before, self.srv.snapshot())
+        resp = self.srv.run(["reinstall", "--name", "ghost"])
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("نود نصب‌شده‌ای با نام «ghost»", resp.stderr)
+        self.assertIn(self.INSTALL_CMD, resp.stderr)
+        self.assertEqual(before, self.srv.snapshot())
+        log = self.srv.systemctl_log()
+        for verb in ("stop", "restart", "start", "disable", "enable"):
+            self.assertNotIn(f"systemctl {verb}", log)
+
+    def test_reinstall_auto_discovers_and_preserves_identity_no_code(self):
+        # Node name is not node1: reinstall without --name must find
+        # the one installed instance by itself.
+        resp = self.install("alpha", IP1)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        inst = self.srv.root / "opt/rmd-node-alpha"
+        cfg_before = self.config("alpha")
+        credential_before = (
+            inst / "data/panels/alpha/node-credential.json").read_bytes()
+        cert_before = (inst / "certs/node.crt").read_bytes()
+        key_before = (inst / "certs/node.key").read_bytes()
+        write(inst / "data/usage-marker.txt", "usage-kept\n", 0o600)
+        write(inst / "data/panels/alpha/tenants-marker.txt",
+              "tenants-kept\n", 0o600)
+        # Broken files the buyer is reinstalling over: garbage binary,
+        # missing units. Identity/data stay.
+        write(inst / "bin/rmd-node", "garbage-not-a-binary\n", 0o755)
+        (self.srv.root /
+         "etc/systemd/system/rmd-node-alpha.service").unlink()
+        (self.srv.root /
+         "etc/systemd/system/rmd-node-alpha-update.service").unlink()
+        foreign_before = self.srv.foreign_snapshot()
+        self.srv.clear_systemctl_log()
+        # A fresh code/panel in the environment must be ignored, never
+        # consumed and never turned into a new registration.
+        resp = self.srv.run(["reinstall"],
+                            {"RMD_NODE_JOIN_CODE": CODE2,
+                             "RMD_PANEL_URL": PANEL_B})
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("نصب مجدد نمونهٔ «alpha» تمام شد", out)
+        self.assertIn("زمان باقی‌مانده دست نخورد", out)
+        self.assertIn("کد اتصال تازه لازم نبود", out)
+        self.assertIn("تأیید دوباره در پنل لازم نیست", out)
+        self.assertNotIn(CODE2, out)
+        self.assertNotIn(FAKE_CREDENTIAL, out)
+        cfg_after = self.config("alpha")
+        self.assertEqual(cfg_after["instance_id"],
+                         cfg_before["instance_id"])
+        self.assertEqual(cfg_after["panels"], cfg_before["panels"])
+        self.assertEqual(cfg_after["panels"][0]["panel_url"], PANEL_A)
+        self.assertEqual(
+            (inst / "data/panels/alpha/node-credential.json").read_bytes(),
+            credential_before)
+        self.assertEqual((inst / "certs/node.crt").read_bytes(),
+                         cert_before)
+        self.assertEqual((inst / "certs/node.key").read_bytes(), key_before)
+        self.assertEqual((inst / "data/usage-marker.txt").read_text(),
+                         "usage-kept\n")
+        self.assertEqual(
+            (inst / "data/panels/alpha/tenants-marker.txt").read_text(),
+            "tenants-kept\n")
+        # Binary and units are fresh and healthy again.
+        self.assertEqual((inst / "bin/rmd-node").read_bytes(),
+                         self.srv.fake_binary.read_bytes())
+        self.assertTrue((self.srv.root /
+                         "etc/systemd/system/rmd-node-alpha.service"
+                         ).exists())
+        self.assertTrue(self.srv.unit_active("rmd-node-alpha.service"))
+        join_code = inst / "data/panels/alpha/join-code"
+        if join_code.exists():
+            self.assertNotIn(CODE2, join_code.read_text())
+        # The data snapshot is operation-scoped: no copy of the
+        # credential is left behind in backups after success.
+        self.assertEqual(
+            list((inst / "backups").glob(".reinstall-data*")), [])
+        for path in (inst / "backups").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(
+                    FAKE_CREDENTIAL,
+                    path.read_text(encoding="utf-8", errors="ignore"),
+                    str(path))
+        self.assertEqual(foreign_before, self.srv.foreign_snapshot())
+        self.srv.assert_only_own_service_calls(
+            self, ["rmd-node-alpha.service",
+                   "rmd-node-alpha-update.service",
+                   "rmd-node-alpha-update.path"])
+
+    def test_reinstall_gateway_preserves_all_connections(self):
+        resp = self.install("gw1", IP1, mode="gateway")
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        for name, panel, code in (("alpha", PANEL_B, CODE2),
+                                  ("beta", PANEL_C, CODE3)):
+            resp = self.install(name, IP1, mode=None, panel=panel,
+                                code=code)
+            self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        inst = self.srv.root / "opt/rmd-node-gw1"
+        panels_before = self.config("gw1")["panels"]
+        self.assertEqual([p["name"] for p in panels_before],
+                         ["gw1", "alpha", "beta"])
+        credentials_before = {
+            name: (inst / f"data/panels/{name}/node-credential.json"
+                   ).read_bytes()
+            for name in ("gw1", "alpha", "beta")}
+        instance_id = self.config("gw1")["instance_id"]
+        # The gateway's own listeners on 53/80/443 are not a conflict.
+        self.srv.set_listeners([
+            f'tcp LISTEN 0 4096 {IP1}:443 0.0.0.0:* users:(("rmd-node",pid=901,fd=7))',
+            f'tcp LISTEN 0 4096 {IP1}:80 0.0.0.0:* users:(("rmd-node",pid=901,fd=8))',
+            f'udp UNCONN 0 0 {IP1}:53 0.0.0.0:* users:(("rmd-node",pid=901,fd=9))',
+        ])
+        write(self.srv.root / "proc/901/cgroup",
+              "0::/system.slice/rmd-node-gw1.service\n", 0o644)
+        foreign_before = self.srv.foreign_snapshot()
+        self.srv.clear_systemctl_log()
+        # Naming one connection reinstalls the whole gateway instance
+        # and preserves every connection; no new entry is created.
+        resp = self.srv.run(["reinstall", "--name", "alpha"],
+                            {"RMD_NODE_JOIN_CODE": CODE,
+                             "RMD_PANEL_URL": PANEL_A})
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("در اختیار همین نمونه است", out)
+        self.assertIn("نصب مجدد نمونهٔ «gw1» تمام شد", out)
+        self.assertNotIn(FAKE_CREDENTIAL, out)
+        self.assertEqual(self.config("gw1")["panels"], panels_before)
+        self.assertEqual(self.config("gw1")["instance_id"], instance_id)
+        for name, credential in credentials_before.items():
+            self.assertEqual(
+                (inst / f"data/panels/{name}/node-credential.json"
+                 ).read_bytes(), credential, name)
+        self.assertEqual(foreign_before, self.srv.foreign_snapshot())
+        self.srv.assert_only_own_service_calls(
+            self, ["rmd-node-gw1.service", "rmd-node-gw1-update.service",
+                   "rmd-node-gw1-update.path"])
+
+    def test_reinstall_health_failure_rolls_back(self):
+        resp = self.install("node1", IP1)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        inst = self.srv.root / "opt/rmd-node-node1"
+        cfg_before = self.config("node1")
+        old_binary = (inst / "bin/rmd-node").read_bytes()
+        credential_before = (
+            inst / "data/panels/node1/node-credential.json").read_bytes()
+        write(inst / "data/panels/node1/usage-marker.txt",
+              "usage-kept\n", 0o600)
+        write(inst / "data/panels/node1/status.json",
+              '{"state":"serving","marker":"before"}\n', 0o600)
+        foreign_before = self.srv.foreign_snapshot()
+        self.srv.clear_systemctl_log()
+        # New release binary; the new service fails to start, so the
+        # previous binary/config/data must come back and stay up.
+        write(self.srv.fake_binary, '#!/bin/sh\necho "rmd-node fake 2.0.0"\n')
+        self.srv.fail_next_start("rmd-node-node1.service")
+        resp = self.srv.run(["reinstall"],
+                            {"RMD_NODE_JOIN_CODE": "",
+                             "RMD_PANEL_URL": ""})
+        self.assertNotEqual(resp.returncode, 0)
+        out = resp.stdout + resp.stderr
+        self.assertIn("برگشت", out)
+        self.assertNotIn("نصب مجدد نمونهٔ «node1» تمام شد", out)
+        self.assertEqual((inst / "bin/rmd-node").read_bytes(), old_binary)
+        self.assertEqual(self.config("node1"), cfg_before)
+        self.assertEqual(
+            (inst / "data/panels/node1/node-credential.json").read_bytes(),
+            credential_before)
+        self.assertEqual(
+            (inst / "data/panels/node1/usage-marker.txt").read_text(),
+            "usage-kept\n")
+        self.assertIn('"marker":"before"',
+                      (inst / "data/panels/node1/status.json").read_text())
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+        self.assertEqual(
+            list((inst / "backups").glob(".reinstall-data*")), [])
+        for path in (inst / "backups").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(
+                    FAKE_CREDENTIAL,
+                    path.read_text(encoding="utf-8", errors="ignore"),
+                    str(path))
+        self.assertEqual(foreign_before, self.srv.foreign_snapshot())
+        self.srv.assert_only_own_service_calls(
+            self, ["rmd-node-node1.service",
+                   "rmd-node-node1-update.service",
+                   "rmd-node-node1-update.path"])
+
+    def test_reinstall_foreign_port_conflict_stops_untouched(self):
+        resp = self.install("node1", IP1)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        # Sanaei/xray took 53/443 on the node IP while it was down:
+        # reinstall must stop before any change and touch nothing.
+        self.srv.set_listeners([
+            f'tcp LISTEN 0 4096 {IP1}:443 0.0.0.0:* users:(("xray",pid=111,fd=7))',
+            f'udp UNCONN 0 0 {IP1}:53 0.0.0.0:* users:(("xray",pid=111,fd=9))',
+        ])
+        before = self.srv.snapshot()
+        self.srv.clear_systemctl_log()
+        resp = self.srv.run(["reinstall"])
+        self.assertEqual(resp.returncode, 2, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("تعارض پورت", out)
+        self.assertIn("نصب مجدد انجام نشد", out)
+        self.assertIn("زمان باقی‌ماندهٔ نود دست نخورد", out)
+        self.assertEqual(before, self.srv.snapshot())
+        log = self.srv.systemctl_log()
+        for verb in ("stop", "restart", "start", "disable", "enable"):
+            self.assertNotIn(f"systemctl {verb}", log)
+
+    def test_reinstall_multiple_instances_clear_choice(self):
+        self.assertEqual(self.install("node1", IP1).returncode, 0)
+        self.srv.set_listeners([])
+        resp = self.install("node2", IP2, panel=PANEL_B, code=CODE2)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        inst1 = self.srv.root / "opt/rmd-node-node1"
+        write(inst1 / "bin/rmd-node", "node1-untouched\n", 0o755)
+        node2_id = self.config("node2")["instance_id"]
+        node2_credential = (
+            self.srv.root /
+            "opt/rmd-node-node2/data/panels/node2/node-credential.json"
+        ).read_bytes()
+        before = self.srv.snapshot()
+        self.srv.clear_systemctl_log()
+        resp = self.srv.run(["reinstall"])
+        self.assertNotEqual(resp.returncode, 0)
+        out = resp.stdout + resp.stderr
+        self.assertIn("چند نمونهٔ نود", out)
+        self.assertIn("reinstall --name node1", out)
+        self.assertIn("reinstall --name node2", out)
+        self.assertEqual(before, self.srv.snapshot())
+        # Choosing one instance reinstalls only that one.
+        resp = self.srv.run(["reinstall", "--name", "node2"],
+                            {"RMD_NODE_JOIN_CODE": "",
+                             "RMD_PANEL_URL": ""})
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertEqual(self.config("node2")["instance_id"], node2_id)
+        self.assertEqual(
+            (self.srv.root /
+             "opt/rmd-node-node2/data/panels/node2/node-credential.json"
+             ).read_bytes(), node2_credential)
+        self.assertEqual((inst1 / "bin/rmd-node").read_text(),
+                         "node1-untouched\n")
+
+    def test_reinstall_keep_data_restores_service_without_code(self):
+        resp = self.install("node1", IP1)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        inst = self.srv.root / "opt/rmd-node-node1"
+        instance_id = self.config("node1")["instance_id"]
+        credential_before = (
+            inst / "data/panels/node1/node-credential.json").read_bytes()
+        resp = self.srv.run(["uninstall", "--name", "node1",
+                             "--keep-data", "--yes"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertFalse((self.srv.root /
+                          "etc/systemd/system/rmd-node-node1.service"
+                          ).exists())
+        resp = self.srv.run(["reinstall"],
+                            {"RMD_NODE_JOIN_CODE": CODE2,
+                             "RMD_PANEL_URL": PANEL_B})
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("نصب مجدد نمونهٔ «node1» تمام شد", out)
+        self.assertNotIn(CODE2, out)
+        self.assertTrue((inst / ".rmd-node-instance").exists())
+        self.assertFalse((inst / ".rmd-node-keep-data").exists())
+        self.assertTrue(self.srv.unit_active("rmd-node-node1.service"))
+        self.assertEqual(self.config("node1")["instance_id"], instance_id)
+        self.assertEqual(
+            (inst / "data/panels/node1/node-credential.json").read_bytes(),
+            credential_before)
+
+    def test_reinstall_not_connected_creates_no_join(self):
+        resp = self.install("node1", IP1, code="")
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        inst = self.srv.root / "opt/rmd-node-node1"
+        panels_before = self.config("node1")["panels"]
+        self.assertFalse(
+            (inst / "data/panels/node1/node-credential.json").exists())
+        resp = self.srv.run(["reinstall"],
+                            {"RMD_NODE_JOIN_CODE": CODE2,
+                             "RMD_PANEL_URL": PANEL_B})
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        out = resp.stdout + resp.stderr
+        self.assertIn("هنوز به هیچ پنلی وصل نیست", out)
+        self.assertIn("اتصال یا کد تازه نمی‌سازد", out)
+        self.assertNotIn(CODE2, out)
+        self.assertEqual(self.config("node1")["panels"], panels_before)
+        self.assertFalse(
+            (inst / "data/panels/node1/node-credential.json").exists())
+        self.assertFalse(self.srv.unit_active("rmd-node-node1.service"))
+
+    def test_reinstall_dry_run_settings_guard_and_help(self):
+        resp = self.install("node1", IP1)
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        before = self.srv.snapshot()
+        self.srv.clear_systemctl_log()
+        resp = self.srv.run(["reinstall", "--dry-run"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertIn("dry-run", resp.stdout)
+        self.assertIn("قابل نصب مجدد است", resp.stdout)
+        self.assertEqual(before, self.srv.snapshot())
+        # Settings-changing options are refused, nothing changes.
+        resp = self.srv.run(["reinstall", "--ip", IP2])
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("تنظیمات نود", resp.stderr)
+        self.assertEqual(before, self.srv.snapshot())
+        log = self.srv.systemctl_log()
+        for verb in ("stop", "restart", "start", "disable", "enable"):
+            self.assertNotIn(f"systemctl {verb}", log)
+        resp = self.srv.run(["--help"])
+        self.assertEqual(resp.returncode, 0, resp.stdout + resp.stderr)
+        self.assertIn(self.REINSTALL_CMD, resp.stdout)
+        self.assertIn("زمان باقی‌مانده دست", resp.stdout)
+        self.assertIn("کد اتصال تازه لازم نیست", resp.stdout)
+
+
 class JoinCodeAutoDetectTest(InstallerTestCase):
     def test_install_only_code_auto_ip_domain_pending(self):
         # No --name/--ip/--domain/--certificate: only the one-time code.
