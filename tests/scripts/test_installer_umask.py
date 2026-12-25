@@ -32,8 +32,10 @@ def _ref():
     # The installer refuses a version.json whose ref differs from
     # WHITEPRIVATEDNS_REF, so pin the repo's real version (host:
     # repo/version.json; container: staged offline-bundle/version.json).
-    for candidate in (Path(__file__).resolve().parents[2] / 'version.json',
-                      FIXTURE / 'offline-bundle' / 'version.json'):
+    here = Path(__file__).resolve()
+    candidates = [here.parents[2] / 'version.json'] if len(here.parents) > 2 else []
+    candidates.append(FIXTURE / 'offline-bundle' / 'version.json')
+    for candidate in candidates:
         if candidate.exists():
             meta = json.loads(candidate.read_text())
             ref = 'v' + meta['version']

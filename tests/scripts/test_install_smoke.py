@@ -30,8 +30,10 @@ def _ref():
     # The installer now refuses a version.json whose ref differs from
     # WHITEPRIVATEDNS_REF, so the fixture pins the repo's real version
     # (host: repo/version.json; container: the staged /smoke/version.json).
-    for candidate in (Path(__file__).resolve().parents[2] / 'version.json',
-                      FIXTURE / 'version.json'):
+    here = Path(__file__).resolve()
+    candidates = [here.parents[2] / 'version.json'] if len(here.parents) > 2 else []
+    candidates.append(FIXTURE / 'version.json')
+    for candidate in candidates:
         if candidate.exists():
             meta = json.loads(candidate.read_text())
             ref = 'v' + meta['version']
