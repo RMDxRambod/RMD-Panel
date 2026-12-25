@@ -3,6 +3,8 @@ package nodeagent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -49,8 +51,24 @@ var reinstallTransport http.RoundTripper
 
 const (
 	maxReinstallInstallerBytes = 8 << 20
-	reinstallRunTimeout        = 25 * time.Minute
+	// Timeout accounting (round 17), one budget per phase and
+	// the phases sum inside the systemd unit's TimeoutStartSec:
+	// helper flock wait 240s (shell) + installer+SHA256SUMS
+	// download 180s (ONE deadline for both files) + installer
+	// run 1500s + staged-update queue 15s + tail < 2400s unit.
+	// The agent's 45m running expiry likewise covers flock +
+	// download + run with margin, and expiry defers while the
+	// instance operation lock is held (queued behind a manual
+	// operation) up to twice that.
+	reinstallDownloadTimeout = 3 * time.Minute
+	reinstallRunTimeout      = 25 * time.Minute
+	reinstallHelperFlockWait = 240 * time.Second
+	reinstallUnitTimeout     = 2400 * time.Second
 )
+
+// reinstallSyncDir is a test seam for the claim/finish directory
+// fsyncs (round 17 power-cut durability).
+var reinstallSyncDir = syncDir
 
 type reinstallRunner func(ctx context.Context, env []string, name string, args ...string) (string, error)
 
@@ -61,10 +79,12 @@ type reinstallApplier struct {
 	run     reinstallRunner
 	now     func() time.Time
 	timeout time.Duration
+	ran     bool // the installer actually executed (cooldown)
 }
 
 func defaultReinstallRunner(ctx context.Context, env []string, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	prepareCommandKill(cmd)
 	cmd.Env = env
 	var buf bytes.Buffer
 	cmd.Stdout = &tailWriter{buf: &buf, max: 256 << 10}
@@ -131,17 +151,44 @@ func (a *reinstallApplier) apply(ctx context.Context) error {
 
 	reqPath := a.cfg.reinstallRequestPath()
 	procPath := a.cfg.reinstallProcessingPath()
+	// parkBad moves a permanently-invalid request aside
+	// (round 17): the .path watcher fires on PathExists, so a
+	// corrupt/symlink request left in place re-ran this helper
+	// in a tight loop forever, and a corrupt one got no result
+	// at all. Parked as .bad it is inspectable, the watcher
+	// goes quiet, and the directory fsync makes the park
+	// survive a power cut.
+	parkBad := func(path string) {
+		if err := os.Rename(path, path+".bad"); err != nil {
+			_ = os.Remove(path)
+		}
+		_ = reinstallSyncDir(a.cfg.DataDir)
+	}
 	// Leftover .processing: a previous run claimed a request and
 	// died before writing its result (power cut, kill). It is
 	// reported failed and never executed again — the agent's
 	// dedupe state already says running for that id, and only an
-	// honest terminal report can close it.
+	// honest terminal report can close it. Round 17: if a
+	// terminal result for that id already exists, the .processing
+	// file is a power-cut resurrection of the finish-time removal
+	// — the recorded outcome stands and is never overwritten
+	// with a false "interrupted/failed".
 	if _, err := os.Lstat(procPath); err == nil {
-		if leftover, lerr := readReinstallRequest(procPath); lerr == nil && leftover.ID != "" {
-			_ = a.writeResult(leftover, "failed",
-				"نصب مجدد نیمه‌کاره قطع شد و نتیجهٔ آن نامشخص است؛ وضعیت نود را بررسی کنید و در صورت نیاز دوباره از پنل درخواست بدهید.")
+		leftover, lerr := readReinstallRequest(procPath)
+		switch {
+		case lerr == nil && reinstallIDPattern.MatchString(leftover.ID):
+			if !a.hasTerminalResult(leftover) {
+				a.ran = true // it executed (or died trying): cooldown
+				_ = a.writeResult(leftover, "failed",
+					"نصب مجدد نیمه‌کاره قطع شد و نتیجهٔ آن نامشخص است؛ وضعیت نود را بررسی کنید و در صورت نیاز دوباره از پنل درخواست بدهید.")
+			}
+			_ = os.Remove(procPath)
+			_ = reinstallSyncDir(a.cfg.DataDir)
+		default:
+			// Unreadable/invalid leftover: no id to report a
+			// result for; park it so the watcher goes quiet.
+			parkBad(procPath)
 		}
-		_ = os.Remove(procPath)
 		if _, err := os.Lstat(reqPath); err != nil {
 			return fmt.Errorf("previous panel reinstall was interrupted; reported failed, nothing re-run")
 		}
@@ -160,23 +207,60 @@ func (a *reinstallApplier) apply(ctx context.Context) error {
 		}
 		return fmt.Errorf("claim reinstall request: %w", err)
 	}
+	// Round 17: the claim rename is only durable once the
+	// directory is fsynced; without it a power cut resurrects
+	// reinstall-request.json and the reinstall executes a
+	// second time. If durability cannot be proven, do not
+	// execute: park the claim and report honestly.
+	if err := reinstallSyncDir(a.cfg.DataDir); err != nil {
+		req, rerr := readReinstallRequest(procPath)
+		parkBad(procPath)
+		if rerr == nil && reinstallIDPattern.MatchString(req.ID) {
+			_ = a.writeResult(req, "failed",
+				"نصب مجدد شروع نشد: ثبت درخواست روی دیسک سرور نود قطعی نشد؛ وضعیت دیسک را بررسی کنید و دوباره از پنل درخواست بدهید.")
+		}
+		return fmt.Errorf("claim reinstall request durability: %w; nothing executed", err)
+	}
 	if info, lerr := os.Lstat(procPath); lerr != nil ||
 		info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		_ = os.Remove(procPath)
-		return fmt.Errorf("reinstall request is not a regular file; nothing changed")
+		parkBad(procPath)
+		return fmt.Errorf("reinstall request is not a regular file; parked, nothing changed")
 	}
 	req, err := readReinstallRequest(procPath)
 	if err != nil || !reinstallIDPattern.MatchString(req.ID) ||
 		(req.Connection != "" && !instanceIDPattern.MatchString(req.Connection)) {
-		_ = os.Remove(procPath)
-		return fmt.Errorf("reinstall request is corrupt; nothing changed")
+		// A parseable id still gets an honest terminal result
+		// (round 17: a corrupt request used to vanish with no
+		// result and the panel waited for the running expiry).
+		if err == nil && reinstallIDPattern.MatchString(req.ID) {
+			_ = a.writeResult(req, "failed",
+				"درخواست نصب مجدد روی سرور نود خراب بود و شروع نشد؛ دوباره از پنل درخواست بدهید.")
+		}
+		parkBad(procPath)
+		return fmt.Errorf("reinstall request is corrupt; parked, nothing changed")
 	}
 	finish := func(state, message string, retErr error) error {
 		if werr := a.writeResult(req, state, message); werr != nil && retErr == nil {
 			retErr = fmt.Errorf("write reinstall result: %w", werr)
 		}
-		_ = os.Remove(procPath)
+		// Round 17: remove + directory fsync, so a power cut
+		// cannot resurrect .processing and flip a recorded
+		// success to "interrupted/failed" on the next run.
+		if rerr := os.Remove(procPath); rerr != nil && !os.IsNotExist(rerr) && retErr == nil {
+			retErr = fmt.Errorf("remove reinstall processing file: %w", rerr)
+		}
+		if serr := reinstallSyncDir(a.cfg.DataDir); serr != nil && retErr == nil {
+			retErr = fmt.Errorf("sync reinstall claim removal: %w", serr)
+		}
 		return retErr
+	}
+	// A resurrected request whose outcome is already recorded
+	// (power cut between result write and claim removal) is
+	// never executed again.
+	if a.hasTerminalResult(req) {
+		_ = os.Remove(procPath)
+		_ = reinstallSyncDir(a.cfg.DataDir)
+		return fmt.Errorf("panel reinstall %s already has a recorded result; nothing re-run", req.ID)
 	}
 	if req.ExpiresAt > 0 && a.now().Unix() > req.ExpiresAt {
 		return finish("failed",
@@ -199,6 +283,7 @@ func (a *reinstallApplier) apply(ctx context.Context) error {
 			args = append(args, "--new-token-panel", req.Connection)
 		}
 	}
+	a.ran = true
 	rctx, cancel := context.WithTimeout(ctx, a.timeout)
 	output, runErr := a.run(rctx, reinstallChildEnv(), "/bin/bash", args...)
 	cancel()
@@ -248,6 +333,33 @@ func readReinstallRequest(path string) (*reinstallRequest, error) {
 	return &req, nil
 }
 
+// hasTerminalResult reports whether a recorded outcome for
+// this exact request already exists (its own per-connection
+// slot, or the legacy shared slot from an older applier).
+func (a *reinstallApplier) hasTerminalResult(req *reinstallRequest) bool {
+	paths := []string{a.cfg.reinstallResultPathFor(req.Connection)}
+	if legacy := a.cfg.reinstallResultPath(); legacy != paths[0] {
+		paths = append(paths, legacy)
+	}
+	for _, path := range paths {
+		raw, err := readStateFileBounded(path, 64<<10)
+		if err != nil {
+			continue
+		}
+		var res reinstallResult
+		if json.Unmarshal(raw, &res) != nil {
+			continue
+		}
+		if res.ID == req.ID && res.Connection == req.Connection {
+			switch res.State {
+			case "succeeded", "failed", "rolled_back":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *reinstallApplier) writeResult(req *reinstallRequest, state, message string) error {
 	raw, err := marshalJSONIndent(reinstallResult{
 		ID: req.ID, Connection: req.Connection, State: state,
@@ -256,9 +368,27 @@ func (a *reinstallApplier) writeResult(req *reinstallRequest, state, message str
 	if err != nil {
 		return err
 	}
+	// Per-connection slot (round 17): another customer's result
+	// can never overwrite this one before it is adopted.
 	// 0644: the agent (service user) reads and deletes it; no
 	// secret inside.
-	return writeFileAtomic(a.cfg.reinstallResultPath(), raw, 0o644)
+	if err := writeFileAtomic(a.cfg.reinstallResultPathFor(req.Connection), raw, 0o644); err != nil {
+		return err
+	}
+	// Shared-gateway cooldown record: only an executed reinstall
+	// (the installer ran, or died mid-run) cools the gateway
+	// down for other connections; a request that never started
+	// (expired, download failed, corrupt) does not.
+	if a.ran {
+		cdRaw, err := marshalJSONIndent(reinstallCooldown{
+			Connection: req.Connection, ID: req.ID,
+			FinishedAt: a.now().Unix(),
+		})
+		if err == nil {
+			_ = writeFileAtomic(a.cfg.reinstallCooldownPath(), cdRaw, 0o644)
+		}
+	}
+	return nil
 }
 
 // queueStagedUpdate starts the update unit without blocking when
@@ -302,9 +432,13 @@ func reinstallChildEnv() []string {
 }
 
 // downloadInstaller fetches the official installer into the
-// root-only etc dir. The script itself is the same trust root as
-// the manual `curl … | sudo bash` install command; the binary it
-// installs is checksum-pinned inside it.
+// root-only etc dir and verifies it against the SHA256SUMS.txt
+// of the SAME release (round 17: the script root executes was
+// previously trusted on shape markers alone). Installer and
+// sums share ONE download deadline so the unit timeout
+// accounting is exact; a checksum mismatch retries the pair
+// once (a release published between the two fetches), then
+// refuses to execute anything.
 func (a *reinstallApplier) downloadInstaller(ctx context.Context) (string, error) {
 	if info, err := os.Lstat(a.etcDir); err != nil {
 		return "", fmt.Errorf("node etc dir unavailable: %w", err)
@@ -314,7 +448,6 @@ func (a *reinstallApplier) downloadInstaller(ctx context.Context) (string, error
 		return "", fmt.Errorf("node etc dir is not root-owned; refusing to download the installer there")
 	}
 	client := &http.Client{
-		Timeout:   3 * time.Minute,
 		Transport: reinstallTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
@@ -334,27 +467,58 @@ func (a *reinstallApplier) downloadInstaller(ctx context.Context) (string, error
 			return fmt.Errorf("installer redirect to untrusted host %s", req.URL.Host)
 		},
 	}
-	rctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	rctx, cancel := context.WithTimeout(ctx, reinstallDownloadTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(rctx, http.MethodGet, reinstallInstallerURL, nil)
-	if err != nil {
-		return "", err
+	fetch := func(url string, maxBytes int64) ([]byte, error) {
+		req, err := http.NewRequestWithContext(rctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "RMD-Node-Reinstall")
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("download %s: HTTP %d", url, resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(body)) > maxBytes {
+			return nil, fmt.Errorf("download %s: too large", url)
+		}
+		return body, nil
 	}
-	req.Header.Set("User-Agent", "RMD-Node-Reinstall")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
+	sumsURL := strings.TrimSuffix(reinstallInstallerURL, "install-rmd-node.sh") + "SHA256SUMS.txt"
+	var body []byte
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		installerBody, err := fetch(reinstallInstallerURL, maxReinstallInstallerBytes)
+		if err != nil {
+			return "", err
+		}
+		sumsBody, err := fetch(sumsURL, 1<<20)
+		if err != nil {
+			return "", fmt.Errorf("installer checksum file: %w", err)
+		}
+		want, ok := sha256SumsEntry(string(sumsBody), "install-rmd-node.sh")
+		if !ok {
+			return "", fmt.Errorf("SHA256SUMS.txt has no install-rmd-node.sh entry; refusing to execute the installer")
+		}
+		sum := sha256.Sum256(installerBody)
+		if hex.EncodeToString(sum[:]) != want {
+			lastErr = fmt.Errorf("installer checksum mismatch against SHA256SUMS.txt; refusing to execute it")
+			continue // release rollover between fetches: retry the pair once
+		}
+		body = installerBody
+		lastErr = nil
+		break
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("installer download HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReinstallInstallerBytes+1))
-	if err != nil {
-		return "", err
-	}
-	if len(body) > maxReinstallInstallerBytes {
-		return "", fmt.Errorf("installer download too large")
+	if body == nil {
+		return "", lastErr
 	}
 	text := string(body)
 	if !strings.HasPrefix(text, "#!") ||
@@ -390,4 +554,27 @@ func (a *reinstallApplier) downloadInstaller(ctx context.Context) (string, error
 		return "", err
 	}
 	return tmpName, nil
+}
+
+// sha256SumsEntry extracts one file's hex digest from a
+// sha256sum-format listing ("<hex>  <name>" or "<hex> *<name>").
+func sha256SumsEntry(sums, name string) (string, bool) {
+	for _, line := range strings.Split(sums, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		if strings.TrimPrefix(fields[1], "*") != name {
+			continue
+		}
+		digest := strings.ToLower(fields[0])
+		if len(digest) != 64 {
+			return "", false
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			return "", false
+		}
+		return digest, true
+	}
+	return "", false
 }

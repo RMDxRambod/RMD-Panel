@@ -617,26 +617,23 @@ func (ws *WebServer) serverStatusLines(scope string) []serverStatusLine {
 	return out
 }
 
-func (rt *salesBotRuntime) showServerStatus(chatID int64, lang string) {
-	lines := rt.ws.serverStatusLines(rt.ws.salesScope)
-	var b strings.Builder
-	b.WriteString(shopText(lang, "🖥 <b>وضعیت سرورها</b>", "🖥 <b>Server status</b>"))
-	// Buyer-facing status is aggregate only (round 9): individual
-	// node names/topology are operations data, never shown to
-	// buyers. One line: servers online when at least one is.
-	online := false
-	for _, line := range lines {
+// serverStatusStateLine is the one buyer-facing status line:
+// aggregate only (round 9) — individual node names/topology are
+// operations data, never shown to buyers. Servers read online
+// when at least one server in this bot's scope is online.
+func (rt *salesBotRuntime) serverStatusStateLine(lang string) string {
+	for _, line := range rt.ws.serverStatusLines(rt.ws.salesScope) {
 		if line.Online {
-			online = true
-			break
+			return shopText(lang, "🟢 سرورها: آنلاین", "🟢 Servers: Online")
 		}
 	}
-	state := shopText(lang, "🔴 سرورها: آفلاین", "🔴 Servers: Offline")
-	if online {
-		state = shopText(lang, "🟢 سرورها: آنلاین", "🟢 Servers: Online")
-	}
-	b.WriteString("\n\n" + state)
-	rt.presentHTML(chatID, b.String(), inlineKeyboard(sbMainRow(lang)))
+	return shopText(lang, "🔴 سرورها: آفلاین", "🔴 Servers: Offline")
+}
+
+func (rt *salesBotRuntime) showServerStatus(chatID int64, lang string) {
+	text := shopText(lang, "🖥 <b>وضعیت سرورها</b>", "🖥 <b>Server status</b>") +
+		"\n\n" + rt.serverStatusStateLine(lang)
+	rt.presentHTML(chatID, text, inlineKeyboard(sbMainRow(lang)))
 }
 
 // enqueueBroadcastRetry is the legacy failed-delivery entry point,

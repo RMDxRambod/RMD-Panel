@@ -68,7 +68,8 @@ type miniAppIdemRecord struct {
 var miniAppFinancialActions = map[string]bool{
 	"buy": true, "renew": true, "panel_buy": true,
 	"panel_charge": true, "panel_trial": true, "topup": true,
-	"gift": true,
+	"gift": true, "wallet/transfer": true, "trial": true,
+	"sub/auto-renew": true,
 }
 
 const (
@@ -209,7 +210,10 @@ var miniAppMutatingActions = map[string]bool{
 	"buy": true, "renew": true, "panel_buy": true,
 	"panel_charge": true, "panel_trial": true, "topup": true,
 	"gift": true, "ticket_create": true, "ticket_reply": true,
-	"accept_rules": true,
+	"accept_rules": true, "wallet/transfer": true, "trial": true,
+	"orders/continue-payment": true, "orders/resend": true,
+	"sub/register-ip": true, "sub/reset-ip": true,
+	"sub/auto-renew": true,
 }
 
 func miniAppHash(s string) string {
@@ -381,6 +385,13 @@ type miniAppRequest struct {
 	ExpectedWalletShare *int64 `json:"expected_wallet_share"`
 	Text                string `json:"text"`
 	TicketID            int64  `json:"ticket_id"`
+	OrderID             string `json:"order_id"`
+	TargetID            int64  `json:"target_id"`
+	Confirm             bool   `json:"confirm"`
+	ConfirmAmount       int64  `json:"confirm_amount"`
+	Enabled             *bool  `json:"enabled"`
+	Secret              string `json:"secret"`
+	IPAction            string `json:"ip_action"`
 }
 
 // handleMiniAppAPI is the mini app's JSON API. Caller (the webhook
@@ -820,14 +831,20 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		dueAmount := amount
+		if kind == "panel" {
+			if q, reason := rt.quotePlan(u.ID, amount, req.CouponCode); reason == "" {
+				dueAmount = q.Due
+			}
+		}
 		if kind == "panel" && isSplitPayMethod(req.PayMethod) &&
 			req.ExpectedWalletShare != nil &&
-			splitWalletShare(u.WalletBalance, amount) != *req.ExpectedWalletShare {
+			splitWalletShare(u.WalletBalance, dueAmount) != *req.ExpectedWalletShare {
 			fail("balance_changed")
 			return
 		}
-		order, payURL, note, err := rt.createPanelOrderProduct(u, kind, req.ProductID, amount,
-			req.PayMethod, req.GatewayID, req.Receipt)
+		order, payURL, note, err := rt.createPanelOrderProductCoupon(u, kind, req.ProductID, amount,
+			req.PayMethod, req.GatewayID, req.Receipt, req.CouponCode)
 		rt.miniAppOrderResult(writeJSON, lang, order, payURL, note, err)
 	case "topup":
 		if lo, hi := rt.topupLimits(); req.Amount < lo || req.Amount > hi {
@@ -877,6 +894,72 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		rt.saveState()
 		ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID, "from": "buyer"})
 		rt.notifyAdminTicket(t)
+		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
+	case "wallet/transfer":
+		if !req.Confirm {
+			fail("confirm_required")
+			return
+		}
+		if code := rt.transferWalletBalance(u, req.TargetID, req.Amount); code != "" {
+			fail(code)
+			return
+		}
+		writeJSON(http.StatusOK, map[string]any{"ok": true, "balance": u.WalletBalance, "state": rt.miniAppState(u)})
+	case "trial":
+		if !rt.cfg.TrialEnabled || !rt.featureOn("trial") || !rt.ws.dnsSellEnabled() {
+			fail("trial_disabled")
+			return
+		}
+		if _, claimed := rt.state.TrialClaims[strconv.FormatInt(u.ID, 10)]; claimed {
+			fail("trial_used")
+			return
+		}
+		if rt.joinGateBlocksOrder(u.ID) {
+			fail("join_required")
+			return
+		}
+		shim := tgUserShim(tgUser)
+		rt.finishTrial(u.ID, lang, &shim)
+		if _, claimed := rt.state.TrialClaims[strconv.FormatInt(u.ID, 10)]; !claimed {
+			fail("plan_unavailable")
+			return
+		}
+		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
+	case "orders/continue-payment":
+		order, payURL, code := rt.continuePaymentOrder(u, req.OrderID, req.GatewayID)
+		if code != "" {
+			fail(code)
+			return
+		}
+		writeJSON(http.StatusOK, map[string]any{
+			"ok": true, "order_id": order.ID, "pay_url": payURL,
+			"message": shopText(lang, "فقط آخرین لینک پرداخت را پرداخت کنید.", "Pay only the latest payment link."),
+			"state":   rt.miniAppState(u),
+		})
+	case "orders/resend":
+		if code := rt.resendReceiptMini(u, req.OrderID, req.Receipt); code != "" {
+			fail(code)
+			return
+		}
+		writeJSON(http.StatusOK, map[string]any{"ok": true, "order_id": req.OrderID, "state": rt.miniAppState(u)})
+	case "sub/reset-ip":
+		if code := rt.resetSubIP(u, req.ClientID); code != "" {
+			fail(code)
+			return
+		}
+		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
+	case "sub/register-ip":
+		if code := rt.registerSubIP(u, req.ClientID, req.Secret, netutil.ClientIP(r), req.IPAction); code != "" {
+			fail(code)
+			return
+		}
+		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
+	case "sub/auto-renew":
+		enable := req.Enabled != nil && *req.Enabled
+		if code := rt.setAutoRenew(u, req.ClientID, enable, req.ConfirmAmount); code != "" {
+			fail(code)
+			return
+		}
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
 	default:
 		writeJSON(http.StatusBadRequest, map[string]any{"ok": false, "error": "unknown_action"})
@@ -1016,7 +1099,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		// buy loops on price_changed forever.
 		quote, _ := rt.quotePlan(u.ID, p.Price, "")
 		plans = append(plans, map[string]any{
-			"id": p.ID, "label": sbPlanLabel(p, lang), "days": p.Days,
+			"id": p.ID, "label": sbPlanLabel(p, lang), "days": p.Days, "duration_months": p.Months,
 			"traffic_gb": p.TrafficGB, "price": quote.Due,
 			"list_price": p.Price, "discount": quote.Discount,
 			"extra_percent": quote.ExtraPercent,
@@ -1066,6 +1149,12 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		if secret := rt.deliveryRegisterSecret(client); secret != "" {
 			entry["register_secret"] = secret
 		}
+		entry["registered_ips"] = client.AllowedIPs
+		entry["auto_renew"] = sub.AutoRenew
+		entry["auto_renew_max_amount"] = sub.AutoRenewMaxAmount
+		if _, price, ok := rt.autoRenewPrice(u, sub); ok && expiresAt > 0 {
+			entry["auto_renew_price"] = price
+		}
 		subs = append(subs, entry)
 	}
 	orders := []map[string]any{}
@@ -1077,7 +1166,10 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			"id": o.ID, "code": sbOrderCode(o.ID), "kind": o.Kind,
 			"status": o.Status, "price": o.Price, "created_at": o.CreatedAt,
 			"pay_method": o.PayMethod, "wallet_used": o.WalletUsed,
-			"external_due": orderExternalDue(o),
+			"external_due":     orderExternalDue(o),
+			"can_continue_pay": (o.Status == "pending" || o.Status == "awaiting_payment") && (o.PayMethod == "online" || o.PayMethod == "wallet_online"),
+			"can_resend":       o.Status == "rejected" && o.Kind != "topup" && o.Kind != "panel_wallet" && (o.PayMethod == "card" || o.PayMethod == "wallet_card") && o.ReceiptResubmits < sbMaxReceiptResubmits && !o.ExternalRefunded,
+			"online_id":        o.GatewayID,
 		})
 	}
 	txns := []map[string]any{}
@@ -1200,5 +1292,9 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			"invited": invited, "earned": earned,
 		},
 		"topup_min": topupLo, "topup_max": topupHi,
+		"trial": map[string]any{
+			"enabled": rt.cfg.TrialEnabled && rt.featureOn("trial") && rt.ws.dnsSellEnabled(),
+			"claimed": rt.state.TrialClaims[strconv.FormatInt(u.ID, 10)] != nil,
+		},
 	}
 }

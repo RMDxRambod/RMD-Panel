@@ -128,6 +128,24 @@ func normalizeAllowedIP(raw string) (string, error) {
 	if ip == nil {
 		return "", fmt.Errorf("%w: %q", ErrInvalidIP, raw)
 	}
+	// Round 17 decision, careful with existing deployments:
+	// private, loopback, CGNAT and link-local addresses stay
+	// valid — a node/panel on a LAN, a local test client, or a
+	// subscriber behind carrier NAT legitimately registers one,
+	// and rejecting them would break those installs and strand
+	// stored records. What is refused is an address that can
+	// never be the source of a DNS query, so whitelisting it can
+	// only be a typo that silently matches nobody (or, for
+	// multicast/broadcast, a group address no single subscriber
+	// owns): unspecified, multicast, broadcast, and the reserved
+	// 240.0.0.0/4 block.
+	if ip.IsUnspecified() || ip.IsMulticast() {
+		return "", fmt.Errorf("%w: %q", ErrInvalidIP, raw)
+	}
+	if v4 := ip.To4(); v4 != nil &&
+		(v4[0] >= 240 || v4.Equal(net.IPv4bcast)) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidIP, raw)
+	}
 	// String() collapses a v4-mapped v6 address to its dotted quad, which is what a
 	// dual-stack listener reports for an IPv4 peer, so no separate To4 branch is
 	// needed to make the two sides agree.
@@ -763,7 +781,9 @@ func (s *ClientService) SetAllowAll(allow bool) error {
 type CreateClientRequest struct {
 	Name string
 	Days int
-	IP   string
+	// Months is calendar months (Tehran, clamped) added before Days.
+	Months int
+	IP     string
 
 	// ExpiresAt is the absolute moment the plan ends. Set, it wins over Days —
 	// the panel's picker answers an exact date, and rounding it into whole days
@@ -979,6 +999,9 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	if err := checkValidityDays(req.Days); err != nil {
 		return nil, err
 	}
+	if req.Months < 0 || req.Months > 1200 {
+		return nil, fmt.Errorf("months must be between 0 and 1200")
+	}
 	if req.TrafficLimitGB < 0 {
 		return nil, fmt.Errorf("traffic limit cannot be negative (0 means unlimited)")
 	}
@@ -1024,12 +1047,8 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	var expiresAt time.Time
 	if !req.ExpiresAt.IsZero() {
 		expiresAt = req.ExpiresAt
-	} else if req.Days > 0 {
-		var err error
-		expiresAt, err = addValidityDays(now, req.Days)
-		if err != nil {
-			return nil, err
-		}
+	} else if req.Days > 0 || req.Months > 0 {
+		expiresAt = AddCalendarDuration(now, req.Months, req.Days)
 	}
 
 	// A cycle is anchored at creation rather than left zero: the sweep would anchor it

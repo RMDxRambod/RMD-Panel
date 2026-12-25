@@ -35,9 +35,83 @@ import time
 import uuid
 
 import app as master
+import gateways as _gateways
 
 MAIN = "main"
 GB = 1024 ** 3
+
+# Buyer-copy scrubber (server parity, sbScrubBuyerText): no
+# outgoing sales-bot message may name the upstream
+# arrangement behind the shop, even when an operator-
+# written custom text (welcome, rules, support, payment
+# note, broadcast, reply) mentions it. The patterns
+# themselves name that arrangement, so they are stored
+# XOR-obfuscated exactly like the server panel and
+# decoded at import: a plain strings scan of the shipped
+# files must not hand out the very names this hides.
+_SCRUB_MASK = (0x4d, 0x91, 0x27, 0xe4, 0x6b, 0x18, 0xad, 0x5a)
+
+
+def _scrub_pattern(encoded, seed):
+    plain = bytes(
+        b ^ _SCRUB_MASK[(i + seed) % len(_SCRUB_MASK)]
+        ^ ((seed * 29 + i * 7) & 0xFF)
+        for i, b in enumerate(encoded))
+    return re.compile(plain.decode("utf-8"))
+
+
+_FORBIDDEN_BUYER_REFS = (
+    (_scrub_pattern(bytes([0xa4, 0x3c, 0xa6, 0x70, 0x4d, 0x84, 0x7e, 0x66, 0xaa, 0x08, 0xe2, 0x5d, 0x47, 0xb3, 0x44, 0xa4, 0x64, 0xda, 0x12, 0xa8, 0xd3, 0x72, 0x99, 0xaf, 0x7a, 0x98, 0x5f, 0xde, 0x89]), 1), 'اشتراک'),
+    (_scrub_pattern(bytes([0x35, 0x9a, 0x4a, 0x7e, 0x89, 0x66, 0x44, 0x98, 0x3a, 0xf9, 0xb7, 0xec, 0x08, 0xbf, 0xb0, 0x5c, 0xe8, 0x39]), 2), 'اشتراک'),
+    (_scrub_pattern(bytes([0x6a, 0x8b, 0xa4, 0x47, 0xf0, 0xb3, 0x4c, 0xdc, 0x41, 0x24, 0x00, 0xd1, 0x42, 0x27, 0x82, 0x3f, 0x92, 0xd9, 0x14, 0xf4, 0x61, 0x14, 0xb8, 0x75, 0xc3, 0xdc, 0x49, 0xca, 0x6b, 0xb6, 0x06, 0xce, 0x55, 0x8c, 0xd9]), 3), 'فروشگاه'),
+    (_scrub_pattern(bytes([0x37, 0x5c, 0x46, 0xfa, 0xb0, 0x67, 0xca, 0x35, 0xa2, 0xd9, 0x4b, 0xe8, 0xae, 0x2e, 0x90, 0x57, 0xea, 0x9f]), 4), 'shop'),
+    (_scrub_pattern(bytes([0x51, 0x86, 0x1d, 0x5a, 0xe5, 0x1b, 0x87, 0x18, 0x8d, 0x0e, 0xa7, 0x4a, 0xf1, 0x13, 0xa6, 0x4b, 0xb0, 0x7d, 0xe7, 0x80, 0x00]), 5), 'سرویس'),
+    (_scrub_pattern(bytes([0x2b, 0xd0, 0x98, 0x7b, 0x8e, 0x50, 0xdd, 0xb3, 0x39, 0xd6, 0xd5, 0x36, 0x56, 0xc6, 0x08, 0x6a, 0xc1, 0x09, 0x04, 0xd0]), 6), 'service'),
+    (_scrub_pattern(bytes([0x48, 0x1b, 0x90, 0x60, 0xd8, 0x09, 0x35, 0xe2, 0x80, 0xc1, 0x58, 0x8c]), 7), 'اشتراک'),
+    (_scrub_pattern(bytes([0x8d, 0x41, 0xb8, 0x30, 0x33, 0x71, 0xd3, 0x2a, 0x0e, 0xd3, 0x67, 0x8a, 0x34, 0x28, 0xba, 0x6e, 0x49, 0xac]), 8), 'subscription'),
+    (_scrub_pattern(bytes([0x4d, 0xae, 0x2f, 0xc2, 0xe1, 0x2f, 0xad, 0xca]), 9), 'مدیریت'),
+    (_scrub_pattern(bytes([0x2d, 0xf2, 0x32, 0x06, 0xcf, 0x7d, 0x6c, 0xa3, 0x0e, 0xf1, 0x66, 0x05, 0x87, 0x45]), 10), 'shop'),
+)
+_EXAMPLE_HOST_RE = re.compile(
+    r"(?i)([a-z0-9-]+\.)*example\.(com|net|org)")
+
+
+def scrub_buyer_text(text):
+    """Last line of defence for buyer-facing copy.
+
+    Ordinary Persian/English seller text passes through
+    untouched; only the forbidden upstream references
+    (and example hosts) are replaced, exactly like the
+    server panel."""
+    text = _EXAMPLE_HOST_RE.sub("اشتراک", str(text or ""))
+    for pattern, replacement in _FORBIDDEN_BUYER_REFS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _scrub_markup(markup):
+    """Copy of an inline keyboard with scrubbed button labels
+    (seller-named custom menu buttons reach buyers too)."""
+    if not isinstance(markup, dict):
+        return markup
+    rows = markup.get("inline_keyboard")
+    if not isinstance(rows, list):
+        return markup
+    cleaned = []
+    for row in rows:
+        if not isinstance(row, list):
+            cleaned.append(row)
+            continue
+        cleaned_row = []
+        for button in row:
+            if isinstance(button, dict) and \
+                    isinstance(button.get("text"), str):
+                button = dict(
+                    button,
+                    text=scrub_buyer_text(button["text"]))
+            cleaned_row.append(button)
+        cleaned.append(cleaned_row)
+    return dict(markup, inline_keyboard=cleaned)
 
 DEFAULT_RULES_FA = (
     "قوانین خرید:\n"
@@ -368,6 +442,10 @@ def parse_amount_text(value, allow_negative=False,
         if not re.fullmatch(r"[+-]?\d+" if allow_negative
                             else r"\+?\d+", text or ""):
             return None
+        # Thousands of digits: int() itself raises past the
+        # interpreter digit limit -- a user error, not a 500.
+        if len(text.lstrip("+-")) > 18:
+            return None
         amount = int(text)
     if abs(amount) > max_abs:
         return None
@@ -514,23 +592,61 @@ def payment_method_label(method, lang="fa", settings=None):
 
 
 def receipt_in_use(conn, owner, receipt_file_id,
-                   exclude_order_id=""):
+                   exclude_order_id="", receipt_text=""):
     """True when this receipt already backs another live order.
 
     The same card receipt (Telegram file_id or mini-app/web
     image data) must never fund two orders/charges in one bot:
     a pending or approved order holding it blocks reuse. A
     rejected order does not (the transfer was not accepted).
+    A text receipt (tracking reference) dedupes the same way,
+    on its normalized hash -- it used to be reusable verbatim
+    for a second order.
     """
     receipt = str(receipt_file_id or "")
-    if not receipt:
-        return False
-    row = conn.execute(
-        "SELECT 1 FROM sales_orders WHERE owner=? AND "
-        "receipt_file_id=? AND status IN ('pending','approved') "
-        "AND id<>? LIMIT 1",
-        (owner, receipt, exclude_order_id or "")).fetchone()
-    return row is not None
+    if receipt:
+        row = conn.execute(
+            "SELECT 1 FROM sales_orders WHERE owner=? AND "
+            "receipt_file_id=? AND status IN "
+            "('pending','approved') AND id<>? LIMIT 1",
+            (owner, receipt, exclude_order_id or "")).fetchone()
+        if row is not None:
+            return True
+    digest = master.receipt_text_hash(receipt_text)
+    if digest and "receipt_text_hash" not in {
+            row[1] for row in conn.execute(
+                "PRAGMA table_info(sales_orders)").fetchall()}:
+        # Pre-migration schema: exact-text match still dedupes.
+        row = conn.execute(
+            "SELECT 1 FROM sales_orders WHERE owner=? AND "
+            "receipt_text=? AND status IN "
+            "('pending','approved') AND id<>? LIMIT 1",
+            (owner, str(receipt_text).strip(),
+             exclude_order_id or "")).fetchone()
+        return row is not None
+    if digest:
+        # Legacy/restored rows may lack the hash; backfill the
+        # live ones for this owner before deciding (callers hold
+        # the write lock: create_order / resubmit_receipt).
+        for row in conn.execute(
+                "SELECT id,receipt_text FROM sales_orders "
+                "WHERE owner=? AND receipt_text<>'' AND "
+                "receipt_text_hash='' AND status IN "
+                "('pending','approved')",
+                (owner,)).fetchall():
+            old = master.receipt_text_hash(row[1])
+            if old:
+                conn.execute(
+                    "UPDATE sales_orders SET "
+                    "receipt_text_hash=? WHERE id=?",
+                    (old, row[0]))
+        row = conn.execute(
+            "SELECT 1 FROM sales_orders WHERE owner=? AND "
+            "receipt_text_hash=? AND status IN "
+            "('pending','approved') AND id<>? LIMIT 1",
+            (owner, digest, exclude_order_id or "")).fetchone()
+        return row is not None
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -705,7 +821,7 @@ TEXT_CATALOG = {
                         "✅ اشتراک شما فعال شد؛ لینک اشتراک را "
                         "باز کنید و DNS را روی دستگاه تنظیم کنید."),
     "buy_intro": ("فروش", "متن بخش خرید",
-                  "پلن مناسب DNS گیمینگ را انتخاب کنید:"),
+                  "🛒 خرید اشتراک DNS گیمینگ\n\n🎮 برای بازی روان‌تر و اتصال پایدارتر، بسته‌ای را انتخاب کنید که با مدت بازی و تعداد دستگاهتان جور است.\n\n📌 راهنمای خرید:\n۱. بستهٔ موردنظرتان را از دکمه‌های زیر انتخاب کنید.\n۲. روش پرداخت را انتخاب کنید و پرداخت را کامل کنید.\n۳. بعد از تأیید پرداخت، اشتراکتان فعال می‌شود و لینک اشتراک را همین‌جا دریافت می‌کنید.\n۴. لینک را باز کنید، «ثبت IP من» را بزنید و DNS اعلام‌شده را روی کنسول، گوشی یا مودم تنظیم کنید.\n\n💎 مدت، حجم و قیمت هر بسته روی دکمهٔ همان بسته نوشته شده است؛ اگر اولین خریدتان است، شروع با بستهٔ کوتاه‌تر انتخاب امن‌تری است."),
     "renew_intro": ("فروش", "متن بخش تمدید",
                     "اشتراکی را که می‌خواهید تمدید کنید انتخاب کنید:"),
     "trial_intro": ("فروش", "متن تست رایگان",
@@ -714,8 +830,6 @@ TEXT_CATALOG = {
     "mysubs_intro": ("حساب", "متن اشتراک‌های من",
                      "🎮 اشتراک‌های DNS شما"),
     "orders_intro": ("حساب", "متن سفارش‌ها", "🧾 سفارش‌های شما"),
-    "tariff_intro": ("فروش", "متن تعرفه",
-                     "💎 تعرفه اشتراک‌های DNS گیمینگ"),
     "education_intro": ("آموزش", "متن بخش آموزش",
                         "📚 آموزش تنظیم DNS"),
     "referral_intro": ("حساب", "متن زیرمجموعه‌گیری",
@@ -743,7 +857,7 @@ TEXT_CATALOG_EN = {
                         "subscription link and set the DNS on your "
                         "device."),
     "buy_intro": ("Sales", "Buy section text",
-                  "Choose a gaming DNS plan:"),
+                  "🛒 Buy a gaming DNS subscription\n\n🎮 For smoother gameplay and a steadier connection, pick the package that fits how long you play and how many devices you use.\n\n📌 How to buy:\n1. Choose your package from the buttons below.\n2. Pick a payment method and complete the payment.\n3. Once payment is confirmed, your subscription is activated and you receive your subscription link right here.\n4. Open the link, press “Register my IP”, and set the shown DNS on your console, phone or modem.\n\n💎 Each button shows that package's duration, data and price; if this is your first purchase, starting with a shorter package is the safer choice."),
     "renew_intro": ("Sales", "Renew section text",
                     "Choose the subscription to renew:"),
     "trial_intro": ("Sales", "Free trial text",
@@ -752,8 +866,6 @@ TEXT_CATALOG_EN = {
     "mysubs_intro": ("Account", "My subscriptions text",
                      "🎮 Your DNS subscriptions"),
     "orders_intro": ("Account", "Orders text", "🧾 Your orders"),
-    "tariff_intro": ("Sales", "Tariff text",
-                     "💎 Gaming DNS subscription tariffs"),
     "education_intro": ("Guides", "Guides section text",
                         "📚 DNS setup guides"),
     "referral_intro": ("Account", "Referral text", "👥 Referral"),
@@ -763,8 +875,14 @@ TEXT_CATALOG_EN = {
                     "✅ Successful purchases are posted to the "
                     "trust channel."),
 }
+# Stored copies of the old one-line buy default (older backups /
+# imports) follow the new default instead of pinning the old text;
+# seller-written custom text is untouched.
+_LEGACY_BUY_INTRO_DEFAULTS = frozenset((
+    "پلن مناسب DNS گیمینگ را انتخاب کنید:",
+    "Choose a gaming DNS plan:"))
 # Main menu stays short: only the primary actions. Renewal lives
-# in "اشتراک‌های من", trial/tariff in buy, orders/referral in the
+# in "اشتراک‌های من", trial in buy, orders/referral in the
 # wallet and faq/rules/trust in education.
 MENU_ITEMS = ("miniapp", "buy", "mysubs", "wallet", "education",
               "support")
@@ -807,14 +925,14 @@ PROFILE_LABELS_EN = {
     "balance": "Wallet balance",
     "transactions": "Recent transactions"}
 BANNER_SECTIONS = ("start", "buy", "renew", "trial", "mysubs",
-                   "wallet", "referral", "tariff", "education",
+                   "wallet", "referral", "education",
                    "support", "faq", "orders", "rules", "panel",
                    "trust")
 BANNER_LABELS = {
     "start": "شروع", "buy": "خرید", "renew": "تمدید",
     "trial": "تست رایگان", "mysubs": "اشتراک‌های من",
     "wallet": "کیف پول", "referral": "زیرمجموعه‌گیری",
-    "tariff": "تعرفه", "education": "آموزش",
+    "education": "آموزش",
     "support": "پشتیبانی", "faq": "سؤالات متداول",
     "orders": "سفارش‌ها", "rules": "قوانین", "panel": "خرید پنل",
     "trust": "کانال اعتماد"}
@@ -822,7 +940,7 @@ BANNER_LABELS_EN = {
     "start": "Start", "buy": "Buy", "renew": "Renew",
     "trial": "Free trial", "mysubs": "My subscriptions",
     "wallet": "Wallet", "referral": "Referral",
-    "tariff": "Tariff", "education": "Guides",
+    "education": "Guides",
     "support": "Support", "faq": "FAQ", "orders": "Orders",
     "rules": "Rules", "panel": "Buy panel",
     "trust": "Trust channel"}
@@ -1250,6 +1368,9 @@ def normalize_bot_config(raw):
         key: str(texts.get(key) or "")[:8000]
         for key in TEXT_CATALOG if str(texts.get(key) or "").strip()},
         texts, TEXT_CATALOG, budget)
+    # The tariff page/button is gone; a stored tariff text from
+    # an older config is dropped, never shown again.
+    cfg["custom_texts"].pop("tariff_intro", None)
     def _layout(raw, allowed, columns=False):
         raw = raw if isinstance(raw, dict) else {}
         order = []
@@ -1314,6 +1435,7 @@ def normalize_bot_config(raw):
         if clean and total + len(clean) <= BANNER_TOTAL_MAX:
             kept[key] = clean
             total += len(clean)
+    kept.pop("tariff", None)
     cfg["section_banners"] = kept
     trust_raw = cfg.get("trust_channel") if isinstance(
         cfg.get("trust_channel"), dict) else {}
@@ -2841,6 +2963,9 @@ def custom_text(settings, key, lang="fa"):
     catalog = TEXT_CATALOG if lang == "fa" else TEXT_CATALOG_EN
     other = TEXT_CATALOG_EN if lang == "fa" else TEXT_CATALOG
     if value:
+        if key == "buy_intro" and \
+                value in _LEGACY_BUY_INTRO_DEFAULTS:
+            return catalog[key][2]
         # A stored built-in default follows the buyer language;
         # seller-written text is returned exactly as written.
         if value == other.get(key, ("", "", ""))[2] and \
@@ -3171,11 +3296,16 @@ def parse_offer_form(form, owner, kind, conn=None):
         raw = _norm(form.get(name)).replace(",", "")
         try:
             value = int(float(raw)) if raw else 0
-        except ValueError:
+        except (ValueError, OverflowError):
+            # float('9'*400) is inf and int(inf) raises
+            # OverflowError: a huge typed amount is a form
+            # error/clamp, never a 500.
             return -1
-        if value < 0:
+        if value < 0 or value > maximum:
+            # Over-range is a form error, never a silently
+            # clamped different price/duration.
             return -1
-        return min(value, maximum)
+        return value
     title_fa = (form.get("title_fa") or "").strip()[:80]
     title_en = (form.get("title_en") or "").strip()[:80]
     plan = master.normalize_plan(form.get("plan") or "gaming")
@@ -3228,7 +3358,7 @@ def parse_offer_form(form, owner, kind, conn=None):
         cap_bytes = int((cap_gb * GB).to_integral_value(
             rounding=decimal.ROUND_HALF_UP))
     raw_clients = _norm(form.get("max_clients") or "1")
-    if not raw_clients.isdigit():
+    if not raw_clients.isdigit() or len(raw_clients) > 7:
         return None, "max_clients"
     max_clients = int(raw_clients)
     if max_clients < 1 or max_clients > 10 ** 6:
@@ -3240,7 +3370,8 @@ def parse_offer_form(form, owner, kind, conn=None):
     raw_users = _norm(form.get("max_users"))
     if form.get("max_users_unlimited"):
         max_users = 0
-    elif raw_users and not raw_users.isdigit():
+    elif raw_users and (not raw_users.isdigit()
+                        or len(raw_users) > 7):
         return None, "max_users"
     elif not raw_users or raw_users == "0":
         if form.get("max_users_cap_ui"):
@@ -3258,6 +3389,11 @@ def parse_offer_form(form, owner, kind, conn=None):
         form, "stock_limit")
     if _stock_error:
         return None, "stock_limit"
+    if _stock_value is not None and _stock_value > 10 ** 6:
+        return None, "stock_limit"
+    sort_value = _int("sort", 100000)
+    if sort_value < 0:
+        return None, "sort"
     return {
         "owner": owner, "kind": kind,
         "title_fa": title_fa, "title_en": title_en,
@@ -3268,9 +3404,9 @@ def parse_offer_form(form, owner, kind, conn=None):
         "max_clients": max_clients,
         "price": price,
         "enabled": 1 if form.get("enabled") else 0,
-        "sort": _int("sort", 100000),
+        "sort": sort_value,
         "billing_mode": billing_mode,
-        "stock_limit": max(0, min(10 ** 6, _stock_value or 0)),
+        "stock_limit": max(0, _stock_value or 0),
         "category": ("گیمینگ" if (form.get("category") or "")
                      .strip() == "عمده" else
                      (form.get("category") or "").strip()[:40]),
@@ -3591,7 +3727,8 @@ def _apply_panel_product(conn, reseller_id, offer, now,
                     wallet, "manual_traffic_used_bytes") or 0))
             effective_cap = remaining + new_cap
         conn.execute(
-            "UPDATE resellers SET max_users=?,traffic_cap_bytes=?,"
+            "UPDATE resellers SET max_users=?,"
+            "user_cap_enforced=1,traffic_cap_bytes=?,"
             "allowed_plans=?,expires_at=NULL,"
             "panel_offer_expires_at=?,panel_offer_order_id=?,"
             "updated_at=? WHERE id=?",
@@ -3612,6 +3749,7 @@ def _apply_panel_product(conn, reseller_id, offer, now,
     else:
         conn.execute(
             "UPDATE resellers SET max_users=?,"
+            "user_cap_enforced=1,"
             "traffic_cap_bytes=0,allowed_plans=?,expires_at=NULL,"
             "panel_offer_expires_at=?,panel_offer_order_id=?,"
             "updated_at=? WHERE id=?",
@@ -3690,10 +3828,11 @@ def provision_reseller(app, conn, offer, telegram_user_id,
         offer_end = master.add_duration(now, months, days)
     conn.execute(
         "INSERT INTO resellers(id,username,password_hash,name,"
-        "brand_name,enabled,max_users,traffic_cap_bytes,expires_at,"
+        "brand_name,enabled,max_users,user_cap_enforced,"
+        "traffic_cap_bytes,expires_at,"
         "panel_offer_expires_at,panel_offer_order_id,"
         "allowed_plans,node_mode,telegram_user_id,created_at,"
-        "updated_at) VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?)",
+        "updated_at) VALUES(?,?,?,?,?,1,?,1,?,?,?,?,?,?,?,?,?)",
         (reseller_id, username, master.hash_password(password),
          ("@" + telegram_username) if telegram_username else "",
          "", _offer_max_users(offer),
@@ -3731,8 +3870,9 @@ def provision_reseller(app, conn, offer, telegram_user_id,
     return fresh, username, password
 
 
-def subscription_url(app, conn, user, owner):
-    token = master.ensure_user_sub_token(app, conn, user)
+def subscription_url(app, conn, user, owner, commit=True):
+    token = master.ensure_user_sub_token(
+        app, conn, user, commit=commit)
     return master.subscription_url(
         app, conn, user, token,
         reseller_id="" if owner == MAIN else owner)
@@ -3745,8 +3885,13 @@ def _delivery_footer(conn, owner):
 
 
 def dns_delivery_text(app, conn, user, owner, lang="fa"):
-    url = subscription_url(app, conn, user, owner)
-    password = master.ensure_user_reg_password(app, conn, user)
+    # No inner commit (same rule as reseller_delivery_text):
+    # minting a legacy user's secrets inside the approve
+    # transaction must not land it before referral/cashback
+    # and the caller's idempotency checkpoint.
+    url = subscription_url(app, conn, user, owner, commit=False)
+    password = master.ensure_user_reg_password(
+        app, conn, user, commit=False)
     node = master.get_logical_node(conn, user["node_id"])
     gateway = master.get_gateway(conn, node["gateway_id"]) \
         if node else None
@@ -3807,17 +3952,22 @@ def reseller_delivery_text(app, conn, reseller, username, password,
 
     Shows the panel type (Pay as you go / دستی), its duration and
     caps. Password is shown only at delivery/reset; otherwise
-    masked."""
+    masked. Never commits: callers run this inside the purchase /
+    panel-create transaction, and an inner commit would land the
+    panel (and its one-time password) before the idempotency
+    checkpoint, referral and cashback -- a crash or rollback
+    after it lost the password, let a replay buy a second panel
+    and dropped the referral/cashback. The billing writes
+    reseller_wallet_state makes ride the caller's commit (and
+    recompute harmlessly if the caller rolls back)."""
     url = master.reseller_login_url(app, conn)
-    wallet = master.get_reseller_wallet(conn, reseller["id"])
     prices = master.payg_prices(conn)
-    balance = master.fmt_micro(wallet["balance_micro"]) \
-        if wallet is not None else "0"
     _wallet, active = master.reseller_wallet_state(
         conn, reseller, app.now())
-    conn.commit()
     reseller = master.get_reseller(conn, reseller["id"]) or reseller
     wallet = master.get_reseller_wallet(conn, reseller["id"])
+    balance = master.fmt_micro(wallet["balance_micro"]) \
+        if wallet is not None else "0"
     mode = wallet["billing_mode"] if wallet is not None else "legacy"
     offer_end = master._row_value(
         reseller, "panel_offer_expires_at")
@@ -4290,8 +4440,9 @@ def create_order(conn, owner, offer, telegram_user_id,
                     raise ProvisionError(
                         "سفارش در انتظار شما زیاد است؛ اول "
                         "تکلیف آن‌ها مشخص شود.")
-        if receipt_file_id and receipt_in_use(
-                conn, owner, receipt_file_id):
+        if (receipt_file_id or receipt_text) and receipt_in_use(
+                conn, owner, receipt_file_id,
+                receipt_text=receipt_text):
             raise ProvisionError(
                 "این رسید قبلاً برای سفارش دیگری ثبت شده "
                 "است؛ رسید تازه بفرستید.")
@@ -4379,12 +4530,13 @@ def create_order(conn, owner, offer, telegram_user_id,
     conn.execute(
         "INSERT INTO sales_orders(id,owner,kind,offer_id,offer_title,"
         "offer_snapshot,telegram_user_id,telegram_username,price,status,"
-        "receipt_file_id,receipt_kind,receipt_text,renew_user_id,"
+        "receipt_file_id,receipt_kind,receipt_text,"
+        "receipt_text_hash,renew_user_id,"
         "renew_reseller_id,payment_method,wallet_amount,"
         "external_amount,wallet_reserved,discount_code,"
         "discount_amount,discount_reserved,receipt_submitted_at,"
         "created_at,updated_at) VALUES(?,?,?,?,?,"
-        "?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (order_id, owner, offer["kind"], offer["id"],
          offer_title(offer, "fa"),
          json.dumps(dict(dict(offer), plan="gaming",
@@ -4399,6 +4551,8 @@ def create_order(conn, owner, offer, telegram_user_id,
          telegram_username or "",
          total,
          receipt_file_id, receipt_kind, (receipt_text or "")[:2000],
+         master.receipt_text_hash(
+             (receipt_text or "")[:2000]),
          renew_user_id, renew_reseller_id, payment_method,
          wallet_amount, external_amount,
          1 if wallet_amount else 0,
@@ -4852,6 +5006,18 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
     Caller commits.
     """
     now = int(now or time.time())
+    # One write lock for the dedupe check + claim below: two
+    # rejected orders resubmitting the same receipt photo/text
+    # concurrently both passed the unlocked check and both went
+    # pending on one transfer. Caller commits/rolls back.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    else:
+        # Upgrade a deferred transaction to the write lock
+        # before reading, so the checks see committed state.
+        conn.execute(
+            "UPDATE sales_orders SET updated_at=updated_at "
+            "WHERE id=?", (order_id,))
     order = get_order(conn, order_id)
     if order is None or \
             str(order["telegram_user_id"]) != str(telegram_user_id) \
@@ -4863,18 +5029,21 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
     # turned into a manually approvable receipt order.
     if split_base_method(order["payment_method"]) != "card":
         return False
-    if receipt_file_id and receipt_in_use(
+    if (receipt_file_id or receipt_text) and receipt_in_use(
             conn, order["owner"], receipt_file_id,
-            exclude_order_id=order_id):
+            exclude_order_id=order_id,
+            receipt_text=receipt_text):
         return False
     cur = conn.execute(
         "UPDATE sales_orders SET status='pending',receipt_file_id=?,"
-        "receipt_kind=?,receipt_text=?,reject_reason='',"
+        "receipt_kind=?,receipt_text=?,receipt_text_hash=?,"
+        "reject_reason='',"
         "receipt_resubmits=receipt_resubmits+1,decided_by='',"
         "decided_at=NULL,receipt_submitted_at=?,updated_at=? "
         "WHERE id=? AND telegram_user_id=? AND status='rejected' "
         "AND receipt_resubmits < 3",
         (receipt_file_id, receipt_kind, (receipt_text or "")[:2000],
+         master.receipt_text_hash((receipt_text or "")[:2000]),
          now, now, order_id, str(telegram_user_id)))
     if not cur.rowcount:
         return False
@@ -4885,13 +5054,18 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
         conn.execute(
             "UPDATE sales_orders SET status='rejected',"
             "receipt_file_id=?,receipt_kind=?,receipt_text=?,"
+            "receipt_text_hash=?,"
             "reject_reason=?,decided_by=?,decided_at=?,"
             "receipt_submitted_at=?,"
             "receipt_resubmits=receipt_resubmits-1,"
             "discount_reserved=0,wallet_reserved=0,updated_at=? "
             "WHERE id=? AND status='pending'",
             (order["receipt_file_id"], order["receipt_kind"],
-             order["receipt_text"], order["reject_reason"],
+             order["receipt_text"],
+             order["receipt_text_hash"]
+             if "receipt_text_hash" in order.keys() else
+             master.receipt_text_hash(order["receipt_text"]),
+             order["reject_reason"],
              order["decided_by"], order["decided_at"],
              order["receipt_submitted_at"]
              if "receipt_submitted_at" in order.keys()
@@ -4987,7 +5161,7 @@ def kb(*rows):
 
 T = {
     "buy": ("🛒 خرید", "🛒 Buy"),
-    "buy_dns": ("🛒 خرید اشتراک", "🛒 Buy subscription"),
+    "buy_dns": ("🎮 خرید اشتراک DNS", "🎮 Buy DNS subscription"),
     "buy_reseller": ("👑 خرید پنل", "👑 Buy panel"),
     "trial": ("🎁 تست رایگان", "🎁 Free trial"),
     "my_subs": ("📦 اشتراک‌های من", "📦 My subscriptions"),
@@ -5014,7 +5188,6 @@ T = {
     "pay_wallet": ("👛 پرداخت از کیف پول", "👛 Pay from wallet"),
     "pay_card": ("💳 کارت‌به‌کارت", "💳 Card-to-card"),
     "ticket": ("🎫 تیکت پشتیبانی", "🎫 Support ticket"),
-    "tariff": ("💎 تعرفه اشتراک‌ها", "💎 Tariffs"),
     "education": ("📚 آموزش", "📚 Guides"),
 }
 
@@ -5033,16 +5206,26 @@ class DnsSalesBot:
         self.transport = transport
 
     # -- plumbing ------------------------------------------------------
-    def api(self, token, method, payload, timeout=15):
+    # 8s, not 15: a bot update often writes before it sends, so
+    # the send runs inside the write transaction; a hung
+    # Telegram call must stay inside the panel's 10s
+    # busy_timeout or every concurrent writer (admin login,
+    # heartbeat, miniapp) 503s as "panel busy" behind one
+    # buyer message.
+    def api(self, token, method, payload, timeout=8):
         return master.telegram_api_call(
             token, method, payload, timeout=timeout,
             transport=self.transport)
 
     def send(self, token, chat_id, text, markup=None):
-        payload = {"chat_id": chat_id, "text": text,
+        # Buyer-copy scrubber on every outgoing message (and
+        # button label): seller custom texts and broadcasts
+        # ride this path, exactly like the server panel.
+        payload = {"chat_id": chat_id,
+                   "text": scrub_buyer_text(text),
                    "parse_mode": "HTML"}
         if markup is not None:
-            payload["reply_markup"] = markup
+            payload["reply_markup"] = _scrub_markup(markup)
         return self.api(token, "sendMessage", payload)
 
     def present(self, token, chat_id, text, markup=None,
@@ -5051,8 +5234,9 @@ class DnsSalesBot:
             try:
                 self.api(token, "editMessageText", {
                     "chat_id": chat_id, "message_id": message_id,
-                    "text": text, "parse_mode": "HTML",
-                    "reply_markup": markup or
+                    "text": scrub_buyer_text(text),
+                    "parse_mode": "HTML",
+                    "reply_markup": _scrub_markup(markup) or
                     {"inline_keyboard": []}})
                 return
             except RuntimeError as exc:
@@ -5063,14 +5247,15 @@ class DnsSalesBot:
     def answer(self, token, callback_id, text=""):
         try:
             self.api(token, "answerCallbackQuery",
-                     {"callback_query_id": callback_id, "text": text})
+                     {"callback_query_id": callback_id,
+                      "text": scrub_buyer_text(text)})
         except RuntimeError:
             pass
 
     # -- users / sessions ----------------------------------------------
 
     def report_event(self, conn, settings, token, kind, text,
-                     timeout=15):
+                     timeout=8):
         cfg = settings.get("config") or {}
         group = cfg.get("report_group") or {}
         chat = group.get("chat") or ""
@@ -5496,20 +5681,70 @@ class DnsSalesBot:
                              "reseller", message_id,
                              user_id=user_id)
             return
-        text = ("چه چیزی می‌خرید؟" if lang == "fa"
-                else "What would you like to buy?")
+        dns_ok = kind_allowed(conn, self.scope, "dns")
+        panel_ok = kind_allowed(conn, self.scope, "reseller")
+        trial_ok = feature_on(settings, "trial") and dns_ok and \
+            int(settings.get("trial_days") or 0) > 0
+        if lang == "fa":
+            lines = ["🛒 خرید اشتراک",
+                     self.server_status_line(conn, lang), ""]
+            if dns_ok:
+                lines += [
+                    "🎮 اشتراک DNS گیمینگ",
+                    "برای بازی روان‌تر و اتصال پایدارتر روی "
+                    "کنسول، گوشی و مودم؛ بستهٔ مناسب مدت و "
+                    "تعداد دستگاهتان را انتخاب کنید و بعد از "
+                    "تأیید پرداخت، لینک اشتراک را همین‌جا "
+                    "تحویل بگیرید.", ""]
+            if panel_ok:
+                lines += [
+                    "👑 پنل نمایندگی",
+                    "برای فروش اشتراک با ربات و برند خودتان، "
+                    "با مدیریت کامل مشتری‌ها و قیمت‌ها.", ""]
+            if trial_ok:
+                lines += [
+                    "🎁 هنوز مطمئن نیستید؟ اول تست رایگان را "
+                    "فعال کنید و بعد با خیال راحت بخرید.", ""]
+            lines.append(
+                "📌 مسیر خریدتان را از دکمه‌های زیر انتخاب "
+                "کنید؛ قیمت و جزئیات هر بسته در قدم بعدی، "
+                "روی دکمهٔ همان بسته نوشته شده است.")
+        else:
+            lines = ["🛒 Buy a subscription",
+                     self.server_status_line(conn, lang), ""]
+            if dns_ok:
+                lines += [
+                    "🎮 Gaming DNS subscription",
+                    "For smoother gameplay and a steadier "
+                    "connection on console, phone and modem; "
+                    "pick the package that fits your play time "
+                    "and device count, and receive your "
+                    "subscription link right here once payment "
+                    "is confirmed.", ""]
+            if panel_ok:
+                lines += [
+                    "👑 Reseller panel",
+                    "Sell subscriptions with your own bot and "
+                    "brand, with full control over customers "
+                    "and prices.", ""]
+            if trial_ok:
+                lines += [
+                    "🎁 Not sure yet? Activate the free trial "
+                    "first, then buy with confidence.", ""]
+            lines.append(
+                "📌 Choose your path below; each package's "
+                "price and details are on its button in the "
+                "next step.")
+        text = "\n".join(lines)
         rows = []
-        if kind_allowed(conn, self.scope, "dns"):
+        if dns_ok:
             rows.append([btn(tr(lang, "buy_dns"),
                              "ds:offers:dns")])
-        if kind_allowed(conn, self.scope, "reseller"):
+        if panel_ok:
             rows.append([btn(tr(lang, "buy_reseller"),
                              "ds:offers:reseller")])
-        if feature_on(settings, "trial") and \
-                kind_allowed(conn, self.scope, "dns") and \
-                int(settings.get("trial_days") or 0) > 0:
+        if trial_ok:
             rows.append([btn(tr(lang, "trial"), "ds:trial")])
-        rows.append([btn(tr(lang, "tariff"), "ds:tariff")])
         rows.append([btn(tr(lang, "back"), "ds:menu")])
         markup = kb(*rows)
         self.present(token, chat_id, esc(text), markup, message_id)
@@ -5901,7 +6136,11 @@ class DnsSalesBot:
                          kb([btn(tr(lang, "menu"), "ds:menu")]),
                          message_id)
             return
-        title = custom_text(settings, "buy_intro", lang)
+        intro_key = ("renew_intro" if (renew_user_id or
+                                       renew_reseller_id)
+                     else "panel_intro" if kind == "reseller"
+                     else "buy_intro")
+        title = custom_text(settings, intro_key, lang)
         camp = (settings.get("config") or {}).get("campaign") or {}
         if campaign_active(settings, now=self.app.now()):
             title = ("🏷 %s: %d٪ تخفیف خودکار روی همه پلن‌ها\n%s"
@@ -5911,7 +6150,7 @@ class DnsSalesBot:
                      "🏷 %d%% campaign discount on all plans\n%s"
                      % (int(camp.get("percent") or 0), title))
         title = self.server_status_line(conn, lang) + \
-            "\n" + title
+            "\n\n" + title
         if (renew_user_id or renew_reseller_id) and user_id is not None:
             # Renew target lives in the session: offer+target ids in
             # callback_data would exceed Telegram's 64-byte limit.
@@ -5951,9 +6190,9 @@ class DnsSalesBot:
             page = 0
         page = min(max(page, 0), pages - 1)
         if pages > 1:
-            title += ("\nصفحه %d از %d (%d پلن)" % (
+            title += ("\n\nصفحه %d از %d (%d پلن)" % (
                 page + 1, pages, len(offers)) if lang == "fa"
-                else "\nPage %d of %d (%d plans)" % (
+                else "\n\nPage %d of %d (%d plans)" % (
                     page + 1, pages, len(offers)))
         for offer in offers[page * page_size:
                             (page + 1) * page_size]:
@@ -5980,7 +6219,6 @@ class DnsSalesBot:
             if feature_on(settings, "trial") and \
                     int(settings.get("trial_days") or 0) > 0:
                 rows.append([btn(tr(lang, "trial"), "ds:trial")])
-            rows.append([btn(tr(lang, "tariff"), "ds:tariff")])
         rows.append([btn(tr(lang, "back"),
                          "ds:mysubs" if (renew_user_id
                                          or renew_reseller_id)
@@ -6410,41 +6648,6 @@ class DnsSalesBot:
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
                      message_id)
 
-    def show_tariff(self, conn, settings, token, chat_id, lang,
-                    user_id, message_id=None):
-        self.send_section_banner(settings, token, chat_id, "tariff")
-        lines = [esc(custom_text(settings, "tariff_intro", lang)),
-                 self.server_status_line(conn, lang), ""]
-        offers = [o for o in list_offers(conn, self.scope, "dns",
-                                         enabled_only=True)
-                  if offer_sellable(
-                      conn, self.scope, o, now=self.app.now())]
-        categories = []
-        for offer in offers:
-            cat = offer_category(offer, lang) or category_label("", lang)
-            if cat not in categories:
-                categories.append(cat)
-        for cat in categories:
-            lines.append("— %s" % cat)
-            for offer in offers:
-                oc = offer_category(offer, lang) or category_label("", lang)
-                if oc == cat:
-                    lines.append("🎮 " + offer_summary(
-                        offer, lang, price=offer_price(conn, offer)))
-        if not offers:
-            lines.append("فعلاً پلنی فعال نیست." if lang == "fa" else "No plan is currently active.")
-        if self.scope == MAIN and kind_allowed(
-                conn, self.scope, "reseller"):
-            lines += ["", self.payg_card_text(conn, settings, lang)]
-        self.present(token, chat_id, esc("\n".join(lines)[:3900]),
-                     kb([btn("🛒 خرید اشتراک DNS" if lang == "fa"
-                             else "🛒 Buy DNS subscription",
-                             "ds:buy")],
-                        [btn("⬅️ آموزش و راهنما" if lang == "fa"
-                             else "⬅️ Guides & help",
-                             "ds:education")]),
-                     message_id)
-
     def education_items(self, settings, lang="fa"):
         cfg = settings.get("config") or {}
         items = list(cfg.get("education") or [])
@@ -6493,8 +6696,7 @@ class DnsSalesBot:
             return
         rows = [[btn(item["title"][:48], "ds:edu:%d" % i)]
                 for i, item in enumerate(items)]
-        rows.append([btn(tr(lang, "tariff"), "ds:tariff"),
-                     btn(tr(lang, "faq"), "ds:faq")])
+        rows.append([btn(tr(lang, "faq"), "ds:faq")])
         if feature_on(settings, "rules"):
             rows.append([btn(tr(lang, "rules"), "ds:rules")])
         trust = trust_channel(settings)
@@ -11138,8 +11340,8 @@ class DnsSalesBot:
                 self.api(token, "sendPhoto", {
                     "chat_id": target,
                     "photo": photos[-1].get("file_id", ""),
-                    "caption": (reply_head + "\n" +
-                                esc(text))[:1000],
+                    "caption": scrub_buyer_text(
+                        reply_head + "\n" + esc(text))[:1000],
                     "parse_mode": "HTML"})
             else:
                 self.send(token, target,
@@ -11896,9 +12098,6 @@ class DnsSalesBot:
                 self.show_payment_methods(
                     conn, settings, token, chat_id, lang, user_id,
                     message_id)
-        elif action == "tariff":
-            self.show_tariff(conn, settings, token, chat_id, lang,
-                             user_id, message_id)
         elif action == "education":
             self.show_education(conn, settings, token, chat_id,
                                 lang, user_id, message_id)
@@ -12753,6 +12952,15 @@ def import_bot_settings(app, conn, scope, payload):
             "stock_limit": str(offer.get("stock_limit") or 0),
             "allowed_plans": "gaming",
             "category": str(offer.get("category") or "")[:40],
+            # The exported model must survive the round-trip:
+            # without it parse_offer_form defaulted a Manual
+            # (دستی) panel product to Pay as you go (and zeroed
+            # its traffic cap). The UI marker makes an unknown
+            # mode an error instead of a silent PAYG.
+            "billing_mode": str(
+                offer.get("billing_mode") or
+                ("payg" if kind == "reseller" else "")),
+            "billing_mode_ui": "1" if kind == "reseller" else "",
         }, scope, kind, conn=conn)
         if error:
             continue
@@ -13077,6 +13285,8 @@ def sync_reseller_webhook(app, conn, reseller, transport=None,
             (error, now, reseller["id"]))
         return {"ok": False, "status": "error", "error": error,
                 "username": ""}
+    rotated_hash = ""
+    username = ""
     try:
         me = master.telegram_api_call(token, "getMe", {}, timeout=8,
                                       transport=transport)
@@ -13088,19 +13298,25 @@ def sync_reseller_webhook(app, conn, reseller, transport=None,
             "allowed_updates": ["message", "callback_query"],
             "drop_pending_updates": False, "max_connections": 10,
         }, timeout=10, transport=transport)
-        conn.execute(
-            "UPDATE resellers SET bot_webhook_secret_hash_prev="
-            "bot_webhook_secret_hash,bot_webhook_secret_hash=?,"
-            "bot_username=CASE WHEN ?<>'' THEN '@'||? ELSE "
-            "bot_username END WHERE id=?",
-            (hashlib.sha256(secret.encode()).hexdigest(), username,
-             username, reseller["id"]))
+        # Do NOT write the rotated hash yet: a write here opened
+        # a transaction that held the SQLite write lock across
+        # the getWebhookInfo call below.  It is stored with the
+        # status write after the network, and also on the error
+        # path (setWebhook already succeeded by then).
+        rotated_hash = hashlib.sha256(
+            secret.encode()).hexdigest()
         info = master.telegram_api_call(token, "getWebhookInfo", {},
                                         timeout=8,
                                         transport=transport)
         if not isinstance(info, dict) or info.get("url") != url:
             raise RuntimeError(
                 "Telegram webhook URL could not be verified.")
+        conn.execute(
+            "UPDATE resellers SET bot_webhook_secret_hash_prev="
+            "bot_webhook_secret_hash,bot_webhook_secret_hash=?,"
+            "bot_username=CASE WHEN ?<>'' THEN '@'||? ELSE "
+            "bot_username END WHERE id=?",
+            (rotated_hash, username, username, reseller["id"]))
         conn.execute(
             "UPDATE resellers SET bot_webhook_status='connected',"
             "bot_webhook_error=?,bot_webhook_checked_at=? WHERE id=?",
@@ -13111,6 +13327,14 @@ def sync_reseller_webhook(app, conn, reseller, transport=None,
                 "username": username}
     except RuntimeError as exc:
         error = master._sanitize_bot_error(exc, token, previous_token)
+        if rotated_hash:
+            conn.execute(
+                "UPDATE resellers SET "
+                "bot_webhook_secret_hash_prev="
+                "bot_webhook_secret_hash,bot_webhook_secret_hash=?,"
+                "bot_username=CASE WHEN ?<>'' THEN '@'||? ELSE "
+                "bot_username END WHERE id=?",
+                (rotated_hash, username, username, reseller["id"]))
         conn.execute(
             "UPDATE resellers SET bot_webhook_status='error',"
             "bot_webhook_error=?,bot_webhook_checked_at=? WHERE id=?",
@@ -13585,14 +13809,16 @@ def _stat(label, value):
 def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
     en = lang == "en"
     v = dict(offer) if offer else {}
-    creating = offer is None
+    creating = offer is None or bool(v.get("_creating"))
 
     def val(key, default=""):
         return esc(v.get(key, default))
 
     # Exact decimal text (never float/"%g"): a plain edit must
     # round-trip the stored byte cap unchanged.
-    cap_gb_num = format_gb_value(v.get("traffic_cap_bytes"))
+    cap_gb_num = (v.get("traffic_cap_gb")
+                  if "traffic_cap_gb" in v else
+                  format_gb_value(v.get("traffic_cap_bytes")))
     plans = list(master.PLANS) if allowed_plans is None else \
         master.normalize_allowed_plans(allowed_plans, allow_empty=True)
     plan = master.normalize_plan(v.get("plan")) or \
@@ -13622,7 +13848,9 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
                     for p in master.PLANS)))
         # Panel product type first, neither model pre-selected on
         # add: Pay as you go or دستی (Manual), then that form.
-        mode = offer_billing_mode(v) if not creating else ""
+        mode = v.get("billing_mode") \
+            if v.get("billing_mode") in ("payg", "manual") else \
+            (offer_billing_mode(v) if not creating else "")
         type_html = (
             '<div class="card" style="margin:0 0 14px;'
             'padding:14px" data-panel-type-picker>'
@@ -13670,11 +13898,13 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
                         "ثابت.")))))
     rest_open = ('<div data-panel-rest%s>'
                  % (" hidden" if kind == "reseller" and creating
-                    else ""))
+                    and not v.get("billing_mode") else ""))
     traffic_field = (
         '<div data-panel-model="manual"%s><label>%s</label>%s</div>'
         % ("" if kind != "reseller" or
-           (not creating and offer_billing_mode(v) == "manual")
+           v.get("billing_mode") == "manual" or
+           (not creating and "billing_mode" not in v
+            and offer_billing_mode(v) == "manual")
            else " hidden",
            "Traffic cap (GB)" if en else "سقف حجم (گیگ)",
            master.cap_field_html(
@@ -13738,7 +13968,8 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
                max_value=1000000),
            "Number of clients (number of IPs that can be registered)" if en else
            "تعداد کلاینت (تعداد IP های قابل ثبت)",
-           val("max_clients", 1) if int(v.get("max_clients") or 0) >= 1 else 1,
+           val("max_clients", 1)
+           if str(v.get("max_clients") or "").strip() else 1,
            "Sort" if en else "ترتیب", val("sort", 0),
            " checked" if v.get("enabled", 1) else "",
            "Enabled" if en else "فعال",
@@ -13750,7 +13981,8 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
            val("category", ""), "Gaming" if en else "گیمینگ"))
 
 
-def _offers_html(conn, lang, owner, base, csrf):
+def _offers_html(conn, lang, owner, base, csrf, form_values=None,
+                 form_target=""):
     en = lang == "en"
     allowed_plans = None
     if owner != MAIN:
@@ -13817,10 +14049,16 @@ def _offers_html(conn, lang, owner, base, csrf):
                 '<button class="btn" type="submit">%s</button>'
                 '</div></form>'
                 % (base, oid, master.csrf_field(csrf),
-                   _offer_fields(lang, offer, kind, allowed_plans=allowed_plans),
+                   _offer_fields(
+                       lang,
+                       form_values
+                       if form_target == "edit-offer-%s" % oid
+                       else offer,
+                       kind, allowed_plans=allowed_plans),
                    "Cancel" if en else "لغو",
                    "Save" if en else "ذخیره"),
-                lang=lang))
+                lang=lang,
+                open_=form_target == "edit-offer-%s" % oid))
         table = ('<div class="table-wrap"><table class="responsive">'
                  '<thead><tr><th>%s</th><th>%s</th><th>%s</th>'
                  '<th>%s</th><th></th></tr></thead><tbody>%s</tbody>'
@@ -13843,10 +14081,16 @@ def _offers_html(conn, lang, owner, base, csrf):
             '</button><button class="btn" type="submit">%s</button>'
             '</div></form>'
             % (base, master.csrf_field(csrf),
-               _offer_fields(lang, None, kind, allowed_plans=allowed_plans),
+               _offer_fields(
+                   lang,
+                   form_values
+                   if form_target == "add-offer-%s" % kind
+                   else None,
+                   kind, allowed_plans=allowed_plans),
                "Cancel" if en else "لغو",
                "Add" if en else "افزودن"),
-            lang=lang)
+            lang=lang,
+            open_=form_target == "add-offer-%s" % kind)
         enabled_count = sum(1 for o in offers if o["enabled"])
         warn = ('<p class="muted small">⚠️ %s</p>' % (
             "Over 20 active plans: the bot paginates them "
@@ -14036,6 +14280,64 @@ def _deliver_from_panel(app, conn, owner, order, delivery):
     return True
 
 
+def _offer_form_submitted(req, creating):
+    """Submitted offer-form values for re-rendering the filled
+    form after a validation error (nothing secret in it)."""
+    form = req.form
+
+    def cap(name):
+        if form.get(name + "_unlimited") == "1":
+            return 0
+        return form.get(name, "")
+
+    multi = getattr(req, "form_multi", {}) or {}
+    return {
+        "_creating": creating,
+        "title_fa": form.get("title_fa", ""),
+        "title_en": form.get("title_en", ""),
+        "plan": form.get("plan", ""),
+        "price": form.get("price", ""),
+        "duration_months": form.get("duration_months", ""),
+        "duration_days": form.get("duration_days", ""),
+        "traffic_cap_gb": cap("traffic_cap_gb"),
+        "max_users": cap("max_users"),
+        "max_clients": form.get("max_clients", ""),
+        "sort": form.get("sort", ""),
+        "enabled": 1 if form.get("enabled") == "1" else 0,
+        "stock_limit": cap("stock_limit"),
+        "category": form.get("category", ""),
+        "billing_mode": form.get("billing_mode", ""),
+        "allowed_plans": list(multi.get("allowed_plans") or []),
+    }
+
+
+def _offer_form_error_text(error, en):
+    if error == "billing_mode":
+        return ("Choose the panel product type first: "
+                "Pay as you go or Manual." if en else
+                "اول نوع محصول پنل را انتخاب کنید: "
+                "Pay as you go یا دستی.")
+    if error in ("max_users", "traffic_cap", "stock_limit"):
+        return ("Type a cap or turn Unlimited on; an empty "
+                "cap is not unlimited." if en else
+                "عدد سقف را وارد کنید یا «نامحدود» را روشن "
+                "کنید؛ خالی یعنی نامحدود نیست.")
+    return ("Plan price/duration is invalid." if en else
+            "قیمت یا مدت پلن نامعتبر است.")
+
+
+def _offer_form_error_page(app, req, conn, owner, base, error,
+                           form_target, creating):
+    reseller = (master.get_reseller(conn, owner)
+                if owner != MAIN else None)
+    return _render_sales_page(
+        app, req, conn, owner, base, reseller,
+        form_error=_offer_form_error_text(
+            error, getattr(req, "lang", "en") == "en"),
+        form_values=_offer_form_submitted(req, creating),
+        form_target=form_target, status=400)
+
+
 def handle_offer_action(app, req, conn, owner, base, offer_id,
                         action):
     lang = getattr(req, "lang", "en")
@@ -14052,24 +14354,9 @@ def handle_offer_action(app, req, conn, owner, base, offer_id,
             form["allowed_plans"] = ",".join(multi["allowed_plans"])
         values, error = parse_offer_form(form, owner, kind, conn=conn)
         if error:
-            return _sales_error(
-                req, owner, base,
-                ("Choose the panel product type first: "
-                 "Pay as you go or Manual."
-                 if error == "billing_mode" else
-                 "Type a cap or turn Unlimited on; an empty "
-                 "cap is not unlimited."
-                 if error in ("max_users", "traffic_cap",
-                              "stock_limit") else
-                 "Plan price/duration is invalid.") if en else
-                ("اول نوع محصول پنل را انتخاب کنید: "
-                 "Pay as you go یا دستی."
-                 if error == "billing_mode" else
-                 "عدد سقف را وارد کنید یا «نامحدود» را روشن "
-                 "کنید؛ خالی یعنی نامحدود نیست."
-                 if error in ("max_users", "traffic_cap",
-                              "stock_limit") else
-                 "قیمت یا مدت پلن نامعتبر است."))
+            return _offer_form_error_page(
+                app, req, conn, owner, base, error,
+                "add-offer-%s" % kind, creating=True)
         save_offer(conn, values, now=app.now())
         log_admin(conn, owner, "panel", "offer_create", kind,
                   now=app.now())
@@ -14092,24 +14379,9 @@ def handle_offer_action(app, req, conn, owner, base, offer_id,
             form["allowed_plans"] = ",".join(multi["allowed_plans"])
         values, error = parse_offer_form(form, owner, offer["kind"], conn=conn)
         if error:
-            return _sales_error(
-                req, owner, base,
-                ("Choose the panel product type first: "
-                 "Pay as you go or Manual."
-                 if error == "billing_mode" else
-                 "Type a cap or turn Unlimited on; an empty "
-                 "cap is not unlimited."
-                 if error in ("max_users", "traffic_cap",
-                              "stock_limit") else
-                 "Plan price/duration is invalid.") if en else
-                ("اول نوع محصول پنل را انتخاب کنید: "
-                 "Pay as you go یا دستی."
-                 if error == "billing_mode" else
-                 "عدد سقف را وارد کنید یا «نامحدود» را روشن "
-                 "کنید؛ خالی یعنی نامحدود نیست."
-                 if error in ("max_users", "traffic_cap",
-                              "stock_limit") else
-                 "قیمت یا مدت پلن نامعتبر است."))
+            return _offer_form_error_page(
+                app, req, conn, owner, base, error,
+                "edit-offer-%s" % offer_id, creating=False)
         save_offer(conn, values, offer_id=offer_id, now=app.now())
     elif action == "toggle":
         if not offer["enabled"] and owner != MAIN and \
@@ -14812,6 +15084,7 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
         # still verifies/settles below: disabling stops NEW
         # checkouts, it must not swallow money already paid for
         # an order created while the gateway was enabled.)
+        order = get_order(conn, order_id) or order
         if order["status"] == "approved":
             # Already delivered: an unverifiable replay proves
             # nothing and gets no manual-review blessing.
@@ -14861,6 +15134,16 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
             dict(order), params, http=app.gateway_http())
     except Exception:
         ok, txn = False, ""
+    # Verify is a network call: the order may have been approved
+    # by a concurrent callback, rejected by an admin or expired
+    # while it ran. Every status decision below must use the
+    # fresh row -- the stale one auto-delivered over a rejection,
+    # skipped the late-payment credit for an order that expired
+    # mid-verify, and re-delivered an already-approved order.
+    fresh = get_order(conn, order_id)
+    if fresh is None:
+        return respond_page(page_fail, 404)
+    order = fresh
     if order["status"] == "approved":
         # A duplicate callback only gets the success page when
         # it actually verifies (or carries the recorded
@@ -14970,18 +15253,29 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
     post_trust_purchase(app, conn, order)
     token = (settings or {}).get("token") or ""
     if token:
-        try:
-            bot.send(token, order["telegram_user_id"],
-                     "🧾 <code>%s</code>\n\n%s" % (
-                         esc(order_code(order["id"])), delivery),
-                     kb([btn(tr(lang, "menu"), "ds:menu")]))
-            conn.execute(
-                "UPDATE sales_orders SET delivered_at=? WHERE id=?",
-                (app.now(), order_id))
-            conn.commit()
-        except RuntimeError:
-            pass
-        bot.notify_admin_order(conn, settings, token, order)
+        # Claim the delivery atomically: a concurrent callback
+        # that also verified (and got the redelivery text from
+        # approve_order) must not send the same delivery twice.
+        claim = conn.execute(
+            "UPDATE sales_orders SET delivered_at=? WHERE id=? "
+            "AND delivered_at IS NULL",
+            (app.now(), order_id))
+        conn.commit()
+        if claim.rowcount:
+            try:
+                bot.send(token, order["telegram_user_id"],
+                         "🧾 <code>%s</code>\n\n%s" % (
+                             esc(order_code(order["id"])),
+                             delivery),
+                         kb([btn(tr(lang, "menu"), "ds:menu")]))
+            except RuntimeError:
+                # Send failed: release the claim so a later
+                # callback / admin redelivery can deliver.
+                conn.execute(
+                    "UPDATE sales_orders SET delivered_at=NULL "
+                    "WHERE id=?", (order_id,))
+                conn.commit()
+            bot.notify_admin_order(conn, settings, token, order)
     return respond_page(page_ok)
 
 
@@ -15474,11 +15768,16 @@ SALES_SETTINGS_TREE = (
     ("appearance", "misc", "⚙️ تنظیمات متفرقه", "Misc"),
     ("appearance", "trust", "🛡 کانال اعتماد", "Trust channel"),
     ("appearance", "banners", "🖼 تنظیم بنر", "Banners"),
-    ("pay", "custom_api", "🖥 درگاه سفارشی API",
-     "Custom gateway API"),
-    ("pay", "payment_connector", "🔗 کانکتور پرداخت",
-     "Payment connector"),
-)
+) + tuple(
+    # Server parity: every one of the 15 payment gateways is
+    # its own settings-tree entry (its own clean sub-page),
+    # not just the two custom ones.
+    ("pay", _gw_id,
+     ("🖥 " if _gw_id == "custom_api" else
+      "🔗 " if _gw_id == "payment_connector" else "💳 ")
+     + _gw_labels[0],
+     _gw_labels[1])
+    for _gw_id, _gw_labels in _gateways.GATEWAYS.items())
 
 
 def _sales_tabs(lang, base, tab, scope, sub=""):
@@ -15763,11 +16062,11 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                         err="" if ok else message)
         pay_part = form.get("pay_part") or ""
         _gw_err = _gateway_form_error(
-            form, only_ids=(pay_part,) if pay_part in (
-                "custom_api", "payment_connector") else None)
+            form, only_ids=(pay_part,) if pay_part in _gateways.GATEWAYS
+            else None)
         if _gw_err:
             return back("pay", err=_gw_err)
-        if pay_part in ("custom_api", "payment_connector"):
+        if pay_part in _gateways.GATEWAYS:
             current = load_gateway_config(
                 app, master.get_setting(
                     conn, "dns_sales_gateways_enc", "")
@@ -16749,7 +17048,9 @@ def _texts_html(settings, cfg, base, csrf, en):
             '<button class="btn small ghost" type="submit" '
             'name="action" value="reset:%s">%s</button></div>' % (
                 esc(category), esc(label), esc(key), esc(category),
-                esc(label), key, 5 if key in ("rules", "faq") else 2,
+                esc(label), key,
+                8 if key == "buy_intro" else
+                5 if key in ("rules", "faq") else 2,
                 esc(value), L("پیش‌نمایش", "Preview"),
                 esc(value).replace("\n", "<br>"), key,
                 L("بازگردانی به پیش‌فرض", "Reset to default")))
@@ -17066,7 +17367,9 @@ document.addEventListener('change',draw);draw()})();
                          csrf, "appearance", inner, en)
 
 
-def _render_sales_page(app, req, conn, scope, base, reseller=None):
+def _render_sales_page(app, req, conn, scope, base, reseller=None,
+                       form_error="", form_values=None,
+                       form_target="", status=200):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     csrf = req.csrf_token()
@@ -17075,17 +17378,20 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
     stats = owner_stats(conn, scope)
     tabs = SALES_TABS_MAIN if scope == MAIN else \
         SALES_TABS_RESELLER
-    tab = req.query.get("tab") or "sales"
+    tab = req.query.get("tab") or \
+        ("plans" if form_target else "sales")
     if tab not in [t[0] for t in tabs]:
         tab = "sales"
     sub = req.query.get("sub") or ""
     if sub not in ("keyboard", "menu", "account", "colors",
-                   "look", "misc", "trust", "banners",
-                   "custom_api", "payment_connector"):
+                   "look", "misc", "trust", "banners") \
+            and sub not in _gateways.GATEWAYS:
         sub = ""
     def L(fa, en_text):
         return en_text if en else fa
     body = _sales_flash(req, lang)
+    if form_error:
+        body += master.alert_html("err", form_error)
     if req.query.get("note_text"):
         body += master.alert_html(
             "ok", _sales_message_text(
@@ -17400,17 +17706,13 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             L("فروش و حالت فروش", "Sales & sell mode"), base, csrf,
             "sales", inner, en)
 
-    elif tab == "pay" and sub in ("custom_api",
-                                   "payment_connector"):
+    elif tab == "pay" and sub in _gateways.GATEWAYS:
         inner = ('<input type="hidden" name="pay_part" '
                  'value="%s">' % sub)
         inner += _gateways_html(lang, settings.get("gateways")
                                 or {}, only_ids=(sub,))
         body += _section_card(
-            L("درگاه سفارشی API" if sub == "custom_api"
-              else "کانکتور پرداخت",
-              "Custom gateway API" if sub == "custom_api"
-              else "Payment connector"),
+            _gateways.GATEWAYS[sub][1] if en else _gateways.GATEWAYS[sub][0],
             base, csrf, "pay", inner, en)
     elif tab == "pay":
         inner = ('<p class="muted small">%s</p>' % L(
@@ -17501,7 +17803,9 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                        "pay it."), test_rows))
 
     elif tab == "plans":
-        body += _offers_html(conn, lang, scope, base, csrf)
+        body += _offers_html(conn, lang, scope, base, csrf,
+                             form_values=form_values,
+                             form_target=form_target)
         body += _section_card(
             L("تغییر گروهی قیمت پلن‌ها", "Bulk plan price change"),
             base, csrf, "plans",
@@ -18171,11 +18475,12 @@ document.querySelectorAll('form').forEach(function(f){
   else if(el.multiple&&Array.isArray(v))
    Array.prototype.forEach.call(el.options,function(o){
     o.selected=v.indexOf(o.value)>=0;});
-  else el.value=v;});}
+  else el.value=v;
+  el.dispatchEvent(new Event('change',{bubbles:true}));});}
  function save(){var out={};fields(f).forEach(function(el){
    if(el.type==='checkbox'||el.type==='radio'){
-    if(el.checked){out[el.name]=out[el.name]||[];
-     out[el.name].push(el.value);}}
+    out[el.name]=out[el.name]||[];
+    if(el.checked)out[el.name].push(el.value);}
    else if(el.multiple)out[el.name]=
     Array.prototype.filter.call(el.options,function(o){
      return o.selected;}).map(function(o){return o.value;});
@@ -18187,9 +18492,9 @@ document.querySelectorAll('form').forEach(function(f){
 })();</script>"""
     title = L("پنل تحت وب ربات", "Bot web panel")
     if scope == MAIN:
-        return master.respond(req, 200, master.page(
+        return master.respond(req, status, master.page(
             req, title, body, authed=True, csrf=csrf))
-    return master.respond(req, 200, master.reseller_page(
+    return master.respond(req, status, master.reseller_page(
         req, reseller, title, body, csrf=csrf))
 
 

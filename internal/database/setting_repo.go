@@ -256,6 +256,11 @@ func ValidateBackupSetting(key string, raw json.RawMessage) error {
 			s.MinCharge < 0 || s.PanelMinBalance < 0 || s.PanelSalesCap < 0 {
 			return fmt.Errorf("payg_settings contains negative amounts")
 		}
+		if s.DisplayDNSPrice > 1000000000000 || s.FixedHourly > 1000000000000 ||
+			s.UserHourly > 1000000000000 || s.MinCharge > 1000000000000 ||
+			s.PanelMinBalance > 1000000000000 {
+			return fmt.Errorf("payg_settings amounts out of range")
+		}
 		if s.PanelDurationDays < 0 || s.PanelDurationDays > 36500 ||
 			s.PanelMaxUsers < 0 || s.PanelMaxUsers > 1000000 {
 			return fmt.Errorf("payg_settings panel offer caps out of range")

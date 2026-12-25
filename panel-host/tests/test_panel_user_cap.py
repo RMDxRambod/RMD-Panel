@@ -190,7 +190,12 @@ class PanelUserCapTest(unittest.TestCase):
     # enforcement ----------------------------------------------------
     def test_cap_enforced_payg_bot_and_delete_frees_slot(self):
         rid = self.make_reseller(max_users=2)
+        # Explicit cap (parity): a legacy PAYG cap without the
+        # enforced flag is grandfathered and does not bind.
         conn = self.conn()
+        conn.execute("UPDATE resellers SET user_cap_enforced=1 "
+                     "WHERE id=?", (rid,))
+        conn.commit()
         master.ensure_reseller_wallet(
             conn, rid, mode="payg", now=self.clock[0])
         conn.execute(
@@ -442,6 +447,9 @@ class PanelUserCapTest(unittest.TestCase):
     def test_rest_api_create_blocked_at_cap(self):
         rid = self.make_reseller(max_users=1)
         conn = self.conn()
+        conn.execute("UPDATE resellers SET user_cap_enforced=1 "
+                     "WHERE id=?", (rid,))
+        conn.commit()
         master.ensure_reseller_wallet(
             conn, rid, mode="payg", now=self.clock[0])
         conn.execute(

@@ -138,7 +138,12 @@ type ResellerWallet struct {
 	BalanceMicro int64  `json:"balance_micro"`
 	TrialEndsAt  int64  `json:"trial_ends_at,omitempty"`
 	LastBilledAt int64  `json:"last_billed_at"`
-	Suspended    bool   `json:"suspended,omitempty"`
+	// BillingRemainder is the sub-micro-Toman numerator (over
+	// 3600) carried between PAYG billing runs, exactly like the
+	// host panel, so short runs never systematically round the
+	// charge up or down.
+	BillingRemainder int64 `json:"billing_remainder,omitempty"`
+	Suspended        bool  `json:"suspended,omitempty"`
 	// Manual («دستی») traffic accounting: the accumulated bytes
 	// this panel's users consumed in the current manual term,
 	// plus the last-seen per-client usage the accumulator was
@@ -159,8 +164,13 @@ type ResellerWallet struct {
 	// landed but before the cap save still applies the exact
 	// carry instead of recomputing it from a zeroed accumulator.
 	ManualCarryBytes int64 `json:"manual_carry_bytes,omitempty"`
-	CreatedAt        int64 `json:"created_at"`
-	UpdatedAt        int64 `json:"updated_at"`
+	// ManualTermExpiresAt is the absolute term end an admin manual
+	// renewal (ManualOrderID "admin-renewal:<hash>") granted, so a
+	// double-click/retry with the same idempotency key re-applies
+	// the same end instead of extending the term again (round 17).
+	ManualTermExpiresAt int64 `json:"manual_term_expires_at,omitempty"`
+	CreatedAt           int64 `json:"created_at"`
+	UpdatedAt           int64 `json:"updated_at"`
 }
 
 // ResellerWalletTx is one ledger row. A non-empty OrderID makes the
@@ -281,6 +291,23 @@ type Gateway struct {
 	ReinstallState       string `json:"reinstall_state,omitempty"` // pending|running|succeeded|failed|rolled_back
 	ReinstallMessage     string `json:"reinstall_message,omitempty"`
 	ReinstallUpdatedAt   int64  `json:"reinstall_updated_at,omitempty"`
+
+	// Panel-requested upstream benchmark (بنچمارک آپ‌استریم از داخل
+	// پنل), the host panel's contract mirrored: the directive
+	// rides the heartbeat ({"benchmark":{id,requested_at,
+	// expires_at}}, ten-minute pending window) and the node
+	// reports back ({"benchmark_result":{id,state,message,
+	// updated_at,upstreams:[{address,latency_ms,hits,errors}]}}).
+	// Stored state is pending until the node itself reports;
+	// BenchmarkResultJSON is the node's reported upstream list,
+	// never panel-invented latencies.
+	BenchmarkID          string `json:"benchmark_id,omitempty"`
+	BenchmarkRequestedAt int64  `json:"benchmark_requested_at,omitempty"`
+	BenchmarkExpiresAt   int64  `json:"benchmark_expires_at,omitempty"`
+	BenchmarkState       string `json:"benchmark_state,omitempty"` // pending|running|succeeded|failed
+	BenchmarkMessage     string `json:"benchmark_message,omitempty"`
+	BenchmarkUpdatedAt   int64  `json:"benchmark_updated_at,omitempty"`
+	BenchmarkResultJSON  string `json:"benchmark_result_json,omitempty"`
 
 	// DoH/DoT transport management (1.0.38): desired state set by the
 	// admin (nil = default on), reported state from the node's last

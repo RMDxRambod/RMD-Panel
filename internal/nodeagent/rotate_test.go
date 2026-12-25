@@ -219,8 +219,12 @@ func TestRotateCredentialsCommitRefusedAbortsAndRestoresOld(t *testing.T) {
 		Panels: []PanelConnectionConfig{rotateTestConn(t, dir, "alpha", srv.URL, "old-token-a", true)},
 	}
 	_, err := RotateCredentials(context.Background(), cfg, &strings.Builder{})
-	if !errors.Is(err, ErrRotationCommittedUnverified) {
-		t.Fatalf("want unverified (partial) error, got %v", err)
+	// Round 17: abort succeeded and the old file is back, so
+	// nothing rotated — a plain failure (exit 1), never the
+	// exit-3 "new token installed" claim.
+	if err == nil || errors.Is(err, ErrRotationCommittedUnverified) ||
+		errors.Is(err, ErrRotationRestoreFailed) {
+		t.Fatalf("want plain rollback error, got %v", err)
 	}
 	if !panel.aborted || panel.committed {
 		t.Fatalf("panel state: aborted=%v committed=%v", panel.aborted, panel.committed)

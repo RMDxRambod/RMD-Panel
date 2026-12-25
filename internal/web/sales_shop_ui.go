@@ -99,6 +99,9 @@ func (rt *salesBotRuntime) showWallet(chatID int64, lang string, u *salesBotUser
 			kbButton(shopText(lang, "➕ شارژ کیف پول", "➕ Top up wallet"), "wallet:topup"),
 			kbButton(shopText(lang, "🎁 کد هدیه", "🎁 Gift code"), "wallet:gift"),
 		})
+		rows = append(rows, []map[string]any{
+			kbButton(shopText(lang, "↔️ انتقال موجودی", "↔️ Transfer balance"), "wallet:transfer"),
+		})
 	}
 	if appURL := rt.miniAppURL(); appURL != "" {
 		rows = append(rows, []map[string]any{
@@ -489,6 +492,77 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 	case data == "wallet:topup":
 		answer()
 		rt.showTopupAmounts(chatID, lang, u)
+	case data == "wallet:transfer":
+		answer()
+		u.SessionState = "awaiting_transfer"
+		u.Session = salesBotSession{}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, shopText(lang,
+			"↔️ <b>انتقال موجودی</b>\nآیدی عددی گیرنده و مبلغ را بفرستید؛ مثال: <code>123456789 50000</code>\nگیرنده باید قبلاً همین ربات را استارت کرده باشد.",
+			"↔️ <b>Transfer balance</b>\nSend recipient numeric id and amount; e.g. <code>123456789 50000</code>\nThe recipient must have started this bot."),
+			inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+	case strings.HasPrefix(data, "wallet:transfer:confirm:"):
+		answer()
+		nonce := strings.TrimPrefix(data, "wallet:transfer:confirm:")
+		if u.SessionState != "transfer_confirm" || nonce == "" || nonce != u.Session.TransferNonce {
+			rt.showWallet(chatID, lang, u)
+			return true
+		}
+		target, amount := u.Session.TransferTargetID, u.Session.TopupAmount
+		u.clearSession()
+		if code := rt.transferWalletBalance(u, target, amount); code != "" {
+			rt.presentHTML(chatID, "⚠️ "+checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
+		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
+			"✅ انتقال انجام شد. موجودی: <b>%s</b>", "✅ Transfer done. Balance: <b>%s</b>"),
+			sbFormatPrice(u.WalletBalance, lang)), inlineKeyboard(sbMainRow(lang)))
+	case strings.HasPrefix(data, "autorenew:"):
+		answer()
+		clientID := strings.TrimPrefix(data, "autorenew:")
+		sub, client := rt.ownSubClient(u, clientID)
+		if sub == nil {
+			rt.showSubscriptions(chatID, lang, u.ID)
+			return true
+		}
+		if sub.AutoRenew {
+			rt.setAutoRenew(u, clientID, false, 0)
+			rt.presentHTML(chatID, shopText(lang, "تمدید خودکار خاموش شد.", "Auto-renew turned off."),
+				inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
+		_, price, ok := rt.autoRenewPrice(u, sub)
+		if !ok || client.ExpiresAt.IsZero() {
+			rt.presentHTML(chatID, shopText(lang, "تمدید خودکار برای این اشتراک ممکن نیست.", "Auto-renew is not available for this subscription."),
+				inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
+		u.SessionState = "autorenew_confirm"
+		u.Session = salesBotSession{PanelClientID: clientID, TopupAmount: price, TransferNonce: sbRandomHex(12)}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
+			"🔁 <b>تمدید خودکار</b>\nنزدیک انقضا مبلغ <b>%s</b> از کیف پول کم و اشتراک تمدید می‌شود. اگر قیمت از این مبلغ بیشتر شود، تمدید خودکار متوقف می‌شود و مبلغی کم نمی‌شود. تأیید می‌کنید؟",
+			"🔁 <b>Auto-renew</b>\nNear expiry <b>%s</b> is charged from your wallet and the subscription renews. If the price rises above this, auto-renew stops and nothing is charged. Confirm?"),
+			sbFormatPrice(price, lang)),
+			inlineKeyboard([]map[string]any{
+				kbButton(shopText(lang, "✅ تأیید", "✅ Confirm"), "autorenew:confirm:"+u.Session.TransferNonce),
+				kbButton(sbTr(lang, "cancel"), "cancel"),
+			}))
+	case strings.HasPrefix(data, "autorenew:confirm:"):
+		answer()
+		nonce := strings.TrimPrefix(data, "autorenew:confirm:")
+		if u.SessionState != "autorenew_confirm" || nonce != u.Session.TransferNonce {
+			rt.showSubscriptions(chatID, lang, u.ID)
+			return true
+		}
+		clientID, price := u.Session.PanelClientID, u.Session.TopupAmount
+		u.clearSession()
+		if code := rt.setAutoRenew(u, clientID, true, price); code != "" {
+			rt.presentHTML(chatID, "⚠️ "+checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
+		rt.presentHTML(chatID, shopText(lang, "✅ تمدید خودکار روشن شد.", "✅ Auto-renew turned on."),
+			inlineKeyboard(sbMainRow(lang)))
 	case data == "wallet:gift":
 		answer()
 		u.SessionState = "awaiting_gift"
@@ -716,6 +790,36 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 			inlineKeyboard(
 				[]map[string]any{kbButton(sbTr(lang, "menu_buy"), "menu:buy")},
 				sbMainRow(lang)))
+	case "awaiting_transfer":
+		fields := strings.Fields(text)
+		var target, amount int64
+		var ok bool
+		if len(fields) == 2 {
+			target, _ = strconv.ParseInt(fields[0], 10, 64)
+			amount, ok = sbParseAmount(fields[1])
+		}
+		if !ok || target == 0 || amount <= 0 || amount > 10000000000 || target == u.ID {
+			rt.presentHTML(chatID, shopText(lang,
+				"⚠️ قالب درست: <code>آیدی گیرنده مبلغ</code>", "⚠️ Format: <code>recipient_id amount</code>"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return
+		}
+		if _, exists := rt.state.Users[strconv.FormatInt(target, 10)]; !exists {
+			rt.presentHTML(chatID, shopText(lang,
+				"⚠️ گیرنده هنوز این ربات را استارت نکرده است.", "⚠️ The recipient has not started this bot yet."),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return
+		}
+		u.SessionState = "transfer_confirm"
+		u.Session = salesBotSession{TransferTargetID: target, TopupAmount: amount, TransferNonce: sbRandomHex(12)}
+		rt.touchSession(u)
+		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
+			"↔️ انتقال <b>%s</b> به کاربر <code>%d</code>؟", "↔️ Transfer <b>%s</b> to user <code>%d</code>?"),
+			sbFormatPrice(amount, lang), target),
+			inlineKeyboard([]map[string]any{
+				kbButton(shopText(lang, "✅ تأیید انتقال", "✅ Confirm transfer"), "wallet:transfer:confirm:"+u.Session.TransferNonce),
+				kbButton(sbTr(lang, "cancel"), "cancel"),
+			}))
 	case "awaiting_topup_amount":
 		amount, ok := sbParseAmount(text)
 		lo, hi := rt.topupLimits()

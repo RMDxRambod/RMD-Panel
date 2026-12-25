@@ -356,6 +356,16 @@ func (ws *WebServer) loadPaygSettings() paygSettings {
 var paygSettingsMu sync.Mutex
 
 func (ws *WebServer) savePaygSettings(s paygSettings) error {
+	// Round 17: the amount cap lives here, not only on the admin
+	// route — the sales-panel save_payg surface saved unbounded
+	// prices/minimums (a huge hourly price drains every panel, a
+	// huge minimum blocks every charge).
+	for _, v := range []int64{s.DisplayDNSPrice, s.FixedHourly,
+		s.UserHourly, s.MinCharge, s.PanelMinBalance} {
+		if v < 0 || v > paygMaxAmountToman {
+			return fmt.Errorf("مبلغ نامعتبر است")
+		}
+	}
 	if err := validatePanelOfferCaps(s); err != nil {
 		return err
 	}
@@ -813,7 +823,7 @@ func (ws *WebServer) manualTrafficTotals(resellerID string) (map[string]int64, e
 // ManualOrderID, so a retry that finds the reset already landed
 // returns the exact carry for the cap save that follows.
 // Caller holds the tenant's cap lock (lock order cap -> paygMu).
-func (ws *WebServer) beginManualTerm(resellerID, orderID string, oldCap, now int64) (carry int64, err error) {
+func (ws *WebServer) beginManualTerm(resellerID, orderID string, oldCap, now, termExpiresAt int64) (carry int64, err error) {
 	paygMu.Lock()
 	defer paygMu.Unlock()
 	wallet, err := ws.ensureResellerWallet(resellerID, database.BillingManual, now, 0)
@@ -844,6 +854,7 @@ func (ws *WebServer) beginManualTerm(resellerID, orderID string, oldCap, now int
 	wallet.ManualTrafficSeen = totals
 	wallet.ManualOrderID = orderID
 	wallet.ManualCarryBytes = carry
+	wallet.ManualTermExpiresAt = termExpiresAt
 	wallet.Suspended = false
 	wallet.LastBilledAt = now
 	wallet.UpdatedAt = now
@@ -1030,7 +1041,15 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		}
 		return bounds[i].delta < bounds[j].delta
 	})
-	totalMicro := new(big.Int)
+	// Exact integer arithmetic with a carried sub-micro
+	// remainder (numerator over 3600), like the host panel:
+	// rounding each short run half-up systematically
+	// over-charged versus the exact hourly price.
+	rem0 := wallet.BillingRemainder
+	if rem0 < 0 || rem0 >= 3600 {
+		rem0 = 0
+	}
+	numerator := big.NewInt(rem0)
 	var userSeconds int64
 	var users int64
 	for i := 0; i+1 < len(bounds); i++ {
@@ -1044,16 +1063,22 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 			new(big.Int).Mul(big.NewInt(users), big.NewInt(prices.UserHourly)))
 		seg := new(big.Int).Mul(hourly, big.NewInt(paygMicro))
 		seg.Mul(seg, big.NewInt(b-a))
-		seg.Add(seg, big.NewInt(1800))
-		seg.Quo(seg, big.NewInt(3600))
-		totalMicro.Add(totalMicro, seg)
+		numerator.Add(numerator, seg)
 	}
+	totalMicro := new(big.Int)
+	remainder := new(big.Int)
+	totalMicro.QuoRem(numerator, big.NewInt(3600), remainder)
+	wallet.BillingRemainder = remainder.Int64()
 	charge := wallet.BalanceMicro
 	if totalMicro.IsInt64() && totalMicro.Int64() < charge {
 		charge = totalMicro.Int64()
 	}
 	if charge > wallet.BalanceMicro {
 		charge = wallet.BalanceMicro
+	}
+	if !totalMicro.IsInt64() || charge < totalMicro.Int64() {
+		// Suspended shortfall is not debt (host parity).
+		wallet.BillingRemainder = 0
 	}
 	newBalance := wallet.BalanceMicro - charge
 	wallet.BalanceMicro = newBalance
@@ -1504,6 +1529,29 @@ func (ws *WebServer) settleBillingForGateway(gatewayID string, now int64) error 
 		includeOwn = true
 	}
 	return ws.settleBillingForNodeIDs(nodeIDs, includeOwn, now)
+}
+
+// reservedWalletKinds are ledger kinds only internal flows may
+// stamp (round 17): panel_purchase/panel_wallet carry the panel
+// order idempotency, usage is billing. A public/admin wallet
+// charge accepting them let a caller pre-poison that idempotency
+// (kind+order_id of a future panel order credited for a token
+// amount, so the real settle then read "already credited").
+var reservedWalletKinds = map[string]bool{
+	"panel_purchase": true, "panel_wallet": true, "usage": true,
+}
+
+// validatePublicWalletKind gates a caller-supplied wallet kind/
+// order id on the public and dashboard wallet endpoints.
+func validatePublicWalletKind(kind, orderID string) error {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if reservedWalletKinds[k] {
+		return fmt.Errorf("این نوع تراکنش داخلی است و از این مسیر قابل ثبت نیست")
+	}
+	if len(k) > 64 || len(strings.TrimSpace(orderID)) > 128 {
+		return fmt.Errorf("نوع یا شناسه سفارش تراکنش بیش از حد طولانی است")
+	}
+	return nil
 }
 
 // creditResellerWallet credits a panel wallet; with an orderID the

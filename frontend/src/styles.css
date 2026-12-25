@@ -567,3 +567,11 @@ video {
    their flex rows could push past a narrow viewport. */
 .card-columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px;align-items:start;min-width:0}
 .card-columns>*{min-width:0}
+
+/* Node list on narrow phones: status + reinstall summary inside the
+   name cell (first viewport); desktop has the Status/Actions
+   columns, so the duplicate stays hidden there. */
+.node-mobile-summary{display:none}
+@media (max-width: 767px){
+  .node-mobile-summary{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+}

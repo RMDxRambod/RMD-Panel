@@ -240,20 +240,21 @@ class DedupeBulkUserTest(PanelUxTest):
         labels = self.buttons()
         self.assertTrue(any("تمدید" in b for b in labels))
         self.assertTrue(any("سفارش" in b for b in labels))
-        # Trial + tariff under buy.
+        # Trial under buy; the tariff button is gone entirely.
         bot.process_update(cb(111, "ds:buy"))
         labels = self.buttons()
         self.assertTrue(any("تست رایگان" in b for b in labels))
-        self.assertTrue(any("تعرفه" in b for b in labels))
+        self.assertFalse(any("تعرفه" in b for b in labels))
         # Referral + orders under wallet.
         bot.process_update(cb(111, "ds:wallet"))
         labels = self.buttons()
         self.assertTrue(any("زیرمجموعه" in b for b in labels))
         self.assertTrue(any("سفارش" in b for b in labels))
-        # Tariff/faq/rules under education.
+        # Faq/rules under education; no tariff button there.
         bot.process_update(cb(111, "ds:education"))
         labels = self.buttons()
-        for needle in ("تعرفه", "سؤالات متداول", "قوانین"):
+        self.assertFalse(any("تعرفه" in b for b in labels))
+        for needle in ("سؤالات متداول", "قوانین"):
             self.assertTrue(any(needle in b for b in labels),
                             needle)
         # Old bare renew button lands in my subs.

@@ -24,7 +24,7 @@ func TestRound7MiniAppQuoteParity(t *testing.T) {
 		}
 	}
 
-	// With a coupon: 150000 -10% coupon = 135000, -(20+10)% = 94500.
+	// Largest discount only: campaign 20% beats coupon/first-buy 10%.
 	h := newShopHarness(t)
 	h.seed(seed(200000))
 	init := h.initData(222, "buyer")
@@ -32,7 +32,7 @@ func TestRound7MiniAppQuoteParity(t *testing.T) {
 		"init_data": init, "action": "accept_rules"}); res["ok"] != true {
 		t.Fatalf("accept_rules = %v", res)
 	}
-	// State plan price is the no-coupon quote (150000 -30% = 105000),
+	// State plan price is the no-coupon quote (150000 -20% = 120000),
 	// so a buy without checking a coupon sends a matching
 	// expected_price instead of the list price.
 	res := h.miniAPI(t, map[string]any{"init_data": init, "action": "me"})
@@ -42,32 +42,32 @@ func TestRound7MiniAppQuoteParity(t *testing.T) {
 		t.Fatalf("state plans = %v", state["plans"])
 	}
 	plan0, _ := plans[0].(map[string]any)
-	if plan0["price"] != float64(105000) || plan0["list_price"] != float64(150000) {
-		t.Fatalf("state plan quote = %v, want price 105000 list 150000", plan0)
+	if plan0["price"] != float64(120000) || plan0["list_price"] != float64(150000) {
+		t.Fatalf("state plan quote = %v, want price 120000 list 150000", plan0)
 	}
 	res = h.miniAPI(t, map[string]any{
 		"init_data": init, "action": "coupon_check",
 		"plan_id": "gaming-30", "coupon_code": "SALE10"})
-	if res["ok"] != true || res["due"] != float64(94500) ||
-		res["discount"] != float64(55500) {
-		t.Fatalf("coupon_check = %v, want due 94500 discount 55500", res)
+	if res["ok"] != true || res["due"] != float64(120000) ||
+		res["discount"] != float64(30000) {
+		t.Fatalf("coupon_check = %v, want due 120000 discount 30000", res)
 	}
 	// The due coupon_check quoted is accepted as expected_price and
 	// is exactly what the wallet is charged (no price_changed loop).
 	res = h.miniAPI(t, map[string]any{
 		"init_data": init, "action": "buy", "plan_id": "gaming-30",
 		"coupon_code": "SALE10", "pay_method": "wallet",
-		"expected_price": 94500})
+		"expected_price": 120000})
 	if res["ok"] != true || res["status"] != "approved" ||
-		res["price"] != float64(94500) {
+		res["price"] != float64(120000) {
 		t.Fatalf("buy at quoted due = %v", res)
 	}
-	if got := h.user(222).WalletBalance; got != 200000-94500 {
+	if got := h.user(222).WalletBalance; got != 200000-120000 {
 		t.Fatalf("balance = %d, want %d", got, 200000-94500)
 	}
 
-	// Without a coupon, split payment: quoted due 105000, wallet
-	// share 100000, external 5000. expected_price comes from the
+	// Without a coupon, split payment: quoted due 120000, wallet
+	// share 100000, external 20000. expected_price comes from the
 	// state plan price; expected_wallet_share is the full balance
 	// the page sends for a split.
 	h2 := newShopHarness(t)
@@ -87,10 +87,10 @@ func TestRound7MiniAppQuoteParity(t *testing.T) {
 	res = h2.miniAPI(t, map[string]any{
 		"init_data": init2, "action": "buy", "plan_id": "gaming-30",
 		"pay_method": "wallet_online", "online_id": "zarinpal",
-		"expected_price": 105000, "expected_wallet_share": 100000})
-	if res["ok"] != true || res["price"] != float64(105000) ||
+		"expected_price": 120000, "expected_wallet_share": 100000})
+	if res["ok"] != true || res["price"] != float64(120000) ||
 		res["wallet_used"] != float64(100000) ||
-		res["external_due"] != float64(5000) {
+		res["external_due"] != float64(20000) {
 		t.Fatalf("split buy at quoted due = %v", res)
 	}
 	if got := h2.user(222).WalletBalance; got != 0 {

@@ -28,13 +28,12 @@ func (rt *salesBotRuntime) featureOn(key string) bool { return rt.shop().feature
 // the web panel (Texts map). Empty = built-in default.
 var shopTextDefaults = map[string][2]string{
 	"pause_message":   {"⏸ فروش موقتاً متوقف است؛ کمی بعد دوباره سر بزنید.", "⏸ Sales are paused for now; please check back soon."},
-	"buy_intro":       {"🛒 پلن مناسب را انتخاب کنید:", "🛒 Pick a plan:"},
+	"buy_intro":       {"🛒 خرید اشتراک DNS گیمینگ", "🛒 Buy a gaming DNS subscription"},
 	"renew_intro":     {"♻️ اشتراکی که می‌خواهید تمدید شود را انتخاب کنید:", "♻️ Pick the subscription to renew:"},
 	"trial_intro":     {"🎁 تست رایگان اشتراک گیمینگ:", "🎁 Free gaming trial:"},
 	"wallet_intro":    {"👛 کیف پول شما:", "👛 Your wallet:"},
 	"mysubs_intro":    {"📦 اشتراک‌های شما:", "📦 Your subscriptions:"},
 	"orders_intro":    {"🧾 سفارش‌های شما:", "🧾 Your orders:"},
-	"tariff_intro":    {"💎 تعرفه‌ها:", "💎 Tariffs:"},
 	"education_intro": {"📚 آموزش و راهنما:", "📚 Guides:"},
 	"referral_intro":  {"👥 زیرمجموعه‌گیری:", "👥 Referral:"},
 	"panel_intro":     {"🖥 پنل نمایندگی:", "🖥 Reseller panel:"},
@@ -449,6 +448,35 @@ func (rt *salesBotRuntime) joinGateOK(chatID int64, lang string, userID int64, d
 	return false
 }
 
+// joinGateBlocksOrder is the order-time forced-join verdict
+// (round 17): the gate used to run only when a bot screen opened,
+// so the mini-app (no gate at all) and a stale bot session could
+// order/trial/charge without joining. Every order-creation entry
+// point now checks here. The error behaviour matches the screen
+// gate: a membership that genuinely cannot be checked (Telegram/
+// config failure) never locks the buyer out — only a known
+// non-member is blocked. Admins are exempt, as on the screens.
+func (rt *salesBotRuntime) joinGateBlocksOrder(userID int64) bool {
+	channels := rt.shop().JoinChannels
+	if len(channels) == 0 || rt.isAdmin(userID) {
+		return false
+	}
+	for _, ch := range channels {
+		res := rt.checkChannelMember(ch.Chat, userID)
+		if !res.member && !res.checkFailed {
+			return true
+		}
+	}
+	return false
+}
+
+func (rt *salesBotRuntime) checkJoinGateOrder(userID int64) error {
+	if rt.joinGateBlocksOrder(userID) {
+		return &checkoutError{"join_required"}
+	}
+	return nil
+}
+
 // --- campaign / first-buy discount ------------------------------------------
 
 // campaignPercent is the live campaign percentage (0 when off or
@@ -743,6 +771,7 @@ func (rt *salesBotRuntime) sendDailyReport(force bool) int {
 // runDueShopJobs: scheduled broadcasts, daily report, card
 // auto-approve. Called from the sales scheduler pass.
 func (rt *salesBotRuntime) runDueShopJobs() {
+	rt.processAutoRenewals()
 	// Expired online payments first: their coupon uses, wallet
 	// shares and first-buy slots are released before anything
 	// else reads order state.

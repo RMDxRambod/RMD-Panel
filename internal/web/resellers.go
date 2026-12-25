@@ -1,8 +1,11 @@
 package web
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -367,6 +370,11 @@ type resellerInput struct {
 	// ("" clears back to the panel theme). Pointer: absent = keep.
 	SubThemeID *string `json:"sub_theme_id"`
 	SubLocked  *bool   `json:"sub_locked"`
+	// IdempotencyKey makes a manual renewal retry-safe (round 17):
+	// the dashboard sends one key per renewal intent (header
+	// Idempotency-Key or this field); a double-click/retry with
+	// the same key replays instead of extending term+volume again.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 func (ws *WebServer) handleAdminResellers(w http.ResponseWriter, r *http.Request) {
@@ -583,34 +591,31 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 	case http.MethodGet, http.MethodHead:
 		writeJSON(w, http.StatusOK, ws.viewReseller(reseller, now))
 	case http.MethodPut, http.MethodPost:
-		// Parse a present-map exactly like the public API: a field
-		// the panel form omits keeps its stored value (neon_color,
-		// expires_at, traffic_cap_gb were silently zeroed by the
-		// old full-form semantics); an explicit zero/empty clears.
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
-		if err != nil {
-			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
-			return
+		// Round 17: a manual renewal from the dashboard is a money
+		// operation — honour Idempotency-Key (header, or the
+		// idempotency_key body field promoted to it) exactly like
+		// the public API, so a double-click/retry replays the
+		// first response instead of extending term+volume again.
+		// No key = plain run (updateReseller still stamps a body
+		// key on the wallet for its own replay guard).
+		if strings.TrimSpace(r.Header.Get("Idempotency-Key")) == "" && r.Body != nil {
+			peek, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+			r.Body = io.NopCloser(bytes.NewReader(peek))
+			var probe struct {
+				IdempotencyKey string `json:"idempotency_key"`
+			}
+			if json.Unmarshal(peek, &probe) == nil &&
+				strings.TrimSpace(probe.IdempotencyKey) != "" {
+				r.Header.Set("Idempotency-Key", strings.TrimSpace(probe.IdempotencyKey))
+			}
 		}
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(body, &raw); err != nil {
-			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
-			return
-		}
-		var in resellerInput
-		if err := json.Unmarshal(body, &in); err != nil {
-			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
-			return
-		}
-		present := map[string]bool{}
-		for k := range raw {
-			present[k] = true
-		}
-		if err := ws.updateReseller(reseller, in, now, present); err != nil {
-			writeOpError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, ws.viewReseller(reseller, now))
+		service.RunPublicIdempotent(ws.db, w, r,
+			"session:"+ws.sessionIdentity(r).Username,
+			func(w http.ResponseWriter, status int, code, message string) {
+				httpx.WriteJSONError(w, status, message)
+			}, func(w http.ResponseWriter) {
+				ws.updateResellerFromDashboard(w, r, reseller, now)
+			})
 	case http.MethodDelete:
 		if err := ws.deleteResellerCascade(reseller, now); err != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
@@ -620,6 +625,35 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST, PUT, DELETE")
 	}
+}
+
+func (ws *WebServer) updateResellerFromDashboard(w http.ResponseWriter, r *http.Request, reseller *database.Reseller, now int64) {
+	// Parse a present-map exactly like the public API: a field the panel
+	// form omits keeps its stored value; an explicit zero/empty clears.
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	var in resellerInput
+	if err := json.Unmarshal(body, &in); err != nil {
+		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	present := map[string]bool{}
+	for k := range raw {
+		present[k] = true
+	}
+	if err := ws.updateReseller(reseller, in, now, present); err != nil {
+		writeOpError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ws.viewReseller(reseller, now))
 }
 
 // deleteResellerCascade deletes the tenant and everything it
@@ -722,6 +756,9 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if err := checkDaysCap(in.DurationDays); err != nil {
 		return err
 	}
+	if len(strings.TrimSpace(in.IdempotencyKey)) > 128 {
+		return fmt.Errorf("کلید idempotency بیش از حد طولانی است")
+	}
 	if has("telegram_user_id") {
 		if err := validateTelegramUserID(strings.TrimSpace(in.TelegramUserID)); err != nil {
 			return err
@@ -758,6 +795,24 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		currentMode = wallet.BillingMode
 	}
 	oldTrafficCap := reseller.TrafficCapBytes
+	// Round 17: an admin manual renewal carrying an idempotency
+	// key is applied once. The wallet stamps the key hash plus
+	// the absolute term end it granted (beginManualTerm); a retry
+	// re-applies that same end and the same volume carry instead
+	// of extending term and volume a second time.
+	renewalOrderID := ""
+	renewalAppliedExpiry := int64(0)
+	if key := strings.TrimSpace(in.IdempotencyKey); key != "" &&
+		in.BillingMode == database.BillingManual &&
+		has("duration_days") && in.DurationDays > 0 {
+		sum := sha256.Sum256([]byte(reseller.ID + "|" + key))
+		renewalOrderID = "admin-renewal:" + hex.EncodeToString(sum[:16])
+		if wallet, werr := ws.db.GetResellerWallet(reseller.ID); werr == nil &&
+			wallet != nil && wallet.ManualOrderID == renewalOrderID &&
+			wallet.ManualTermExpiresAt > 0 {
+			renewalAppliedExpiry = wallet.ManualTermExpiresAt
+		}
+	}
 	if in.Username != "" && in.Username != reseller.Username {
 		if !resellerUsernameRe.MatchString(in.Username) {
 			return fmt.Errorf("نام کاربری نماینده نامعتبر است")
@@ -829,7 +884,9 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	// Manual term extension: duration_days extends from the
 	// current future end (renewal never loses paid time), or
 	// from now when the term already ran out.
-	if has("duration_days") && in.DurationDays > 0 {
+	if renewalAppliedExpiry > 0 {
+		reseller.PanelOfferExpiresAt = renewalAppliedExpiry
+	} else if has("duration_days") && in.DurationDays > 0 {
 		base := now
 		if reseller.PanelOfferExpiresAt > base {
 			base = reseller.PanelOfferExpiresAt
@@ -861,13 +918,29 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		// then baselined with a swallowed read error —
 		// consumption in between was free, and a failed baseline
 		// emptied the seen map.
-		carry, err := ws.beginManualTerm(reseller.ID, "", oldTrafficCap, now)
+		carry, err := ws.beginManualTerm(reseller.ID, renewalOrderID, oldTrafficCap, now, reseller.PanelOfferExpiresAt)
 		if err != nil {
 			return internalOpErr(err)
 		}
 		if has("traffic_cap_gb") && currentMode == database.BillingManual &&
 			oldTrafficCap > 0 && reseller.TrafficCapBytes > 0 {
 			reseller.TrafficCapBytes = saturatingAddInt64(carry, reseller.TrafficCapBytes)
+		}
+	}
+	// Round 17: converting a manual panel to PAYG by admin edit
+	// must drop the manual term/traffic cap, exactly like the
+	// purchase conversion does. Keeping them left the stale
+	// PanelOfferExpiresAt capping every new user's expiry (born
+	// dead once it passed) and the manual traffic cap on a wallet
+	// panel. Explicit values in this same edit win.
+	if in.BillingMode == database.BillingPayg &&
+		currentMode == database.BillingManual {
+		if !has("panel_offer_expires_at") &&
+			!(has("duration_days") && in.DurationDays > 0) {
+			reseller.PanelOfferExpiresAt = 0
+		}
+		if !has("traffic_cap_gb") {
+			reseller.TrafficCapBytes = 0
 		}
 	}
 	reseller.UpdatedAt = now
@@ -974,6 +1047,10 @@ func (ws *WebServer) handleAdminResellerWallet(w http.ResponseWriter, r *http.Re
 			httpx.WriteJSONError(w, http.StatusBadRequest, "مبلغ نامعتبر است")
 			return
 		}
+		if err := validatePublicWalletKind(in.Kind, in.OrderID); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		var wallet *database.ResellerWallet
 		var done bool
 		var err error
@@ -1046,6 +1123,35 @@ type resellerClientInput struct {
 	MaxClients     int      `json:"max_clients"`
 	CustomPolicies []string `json:"custom_policies"`
 	Note           string   `json:"note"`
+	// MaxClientsSet distinguishes an explicit max_clients (must
+	// be 1..5; explicit 0 is refused, never unlimited) from an
+	// omitted one (default 1).
+	MaxClientsSet bool `json:"-"`
+	// grandfatherPlan: edit of an existing user may keep a plan
+	// that is no longer allowed, without extending expiry.
+	grandfatherPlan bool
+}
+
+func (in *resellerClientInput) UnmarshalJSON(data []byte) error {
+	type alias resellerClientInput
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, (*alias)(in)); err != nil {
+		return err
+	}
+	_, in.MaxClientsSet = raw["max_clients"]
+	return nil
+}
+
+// effectiveMaxClients is the device count a reseller-path user
+// gets: omitted = 1, explicit must already have passed 1..5.
+func (in resellerClientInput) effectiveMaxClients() int {
+	if in.MaxClients <= 0 {
+		return 1
+	}
+	return in.MaxClients
 }
 
 // resellerCapLocks serialises cap-check + mutation per reseller
@@ -1111,9 +1217,21 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 		}
 	}
 	if !planOK {
-		return fmt.Errorf("این پلن برای شما مجاز نیست")
+		// Grandfather (host parity): editing an existing user
+		// may keep its now-disallowed plan, but never extend
+		// its expiry under that plan. Create/renewal never.
+		grandfathered := in.grandfatherPlan && existing != nil &&
+			existing.ProfilePlan == plan
+		if !grandfathered {
+			return fmt.Errorf("این پلن برای شما مجاز نیست")
+		}
+		if in.Days > 0 && !existing.ExpiresAt.IsZero() &&
+			now+int64(in.Days)*86400 > existing.ExpiresAt.Unix() {
+			return fmt.Errorf("این پلن برای شما مجاز نیست؛ تمدید با پلن حذف‌شده ممکن نیست")
+		}
 	}
-	if in.MaxClients < 0 || in.MaxClients > 5 {
+	if in.MaxClients > 5 || in.MaxClients < 0 ||
+		(in.MaxClientsSet && in.MaxClients < 1) {
 		return fmt.Errorf("تعداد دستگاه هر کاربر باید بین ۱ تا ۵ باشد")
 	}
 	if !validTrafficGB(in.TrafficLimitGB) {
@@ -1227,9 +1345,7 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	}
 	raw.OwnerResellerID = reseller.ID
 	raw.NodeID = in.NodeID
-	if in.MaxClients > 0 {
-		raw.MaxClients = in.MaxClients
-	}
+	raw.MaxClients = in.effectiveMaxClients()
 	// Expiry cap: legacy expiry and/or purchased offer end.
 	if capAt := ws.resellerClientExpiryCap(reseller, now); capAt > 0 {
 		capTime := time.Unix(capAt, 0)
@@ -1580,7 +1696,11 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		}
 		if !present("max_clients") {
 			in.MaxClients = client.MaxClients
+			if in.MaxClients <= 0 {
+				in.MaxClients = 1 // legacy unlimited normalises to 1
+			}
 		}
+		in.grandfatherPlan = true
 		// The same caps create enforces — node, plan, devices,
 		// allocated traffic — checked against the effective
 		// (post-edit) values, not just the sent ones.
@@ -1598,9 +1718,7 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		client.NodeID = in.NodeID
 		client.ProfilePlan = in.ProfilePlan
 		client.TrafficLimitGB = in.TrafficLimitGB
-		if in.MaxClients > 0 {
-			client.MaxClients = in.MaxClients
-		}
+		client.MaxClients = in.effectiveMaxClients()
 		if present("custom_policies") && in.CustomPolicies != nil {
 			client.CustomPolicies = in.CustomPolicies
 		}

@@ -12,9 +12,14 @@ import CopyButton from '../components/CopyButton'
 import { PANEL_PRODUCT_LIMITS, panelModelLabel, resellerTerm, type PanelBillingMode } from '../lib/panelModels'
 import { copyText, useRole, useSeedOnStoredChange } from '../lib/panel'
 import {
-  isReinstallActive, nodeReinstallCommand, nodeReinstallRequest, nodeReinstallView,
-  nodeTokenState, type NodeReinstallFields, type NodeReinstallPhase,
+  isFreshReinstallView, isReinstallActive, nodeReinstallCommand, nodeReinstallRequest,
+  nodeReinstallView, nodeTokenState, type NodeReinstallFields, type NodeReinstallPhase,
+  type NodeReinstallView,
 } from '../lib/nodeReinstall'
+import {
+  isBenchmarkActive, nodeBenchmarkRequest, nodeBenchmarkView,
+  type NodeBenchmarkFields, type NodeBenchmarkState, type NodeBenchmarkUpstream,
+} from '../lib/nodeBenchmark'
 import { fmtDate, fmtNum, fmtUnixDateTime, localeNumberProps } from '../lib/locale'
 
 // Master pages: resellers (multi-tenant panels + PAYG wallet) and
@@ -107,7 +112,7 @@ interface RecentQuery {
   latency_ms?: number
   cached?: boolean
 }
-interface GatewayRow extends NodeReinstallFields {
+interface GatewayRow extends NodeReinstallFields, NodeBenchmarkFields {
   id: string
   name: string
   owner_reseller_id?: string
@@ -227,10 +232,12 @@ export function Servers() {
   const gateways = useQuery({
     queryKey: ['gateways'],
     queryFn: () => request<{ gateways: GatewayRow[] }>('/api/nodes/gateways'),
-    // Live reinstall status: poll every 3s while one is pending or
-    // running, otherwise the usual 15s heartbeat cadence.
+    // Live reinstall/benchmark status: poll every 3s while one is
+    // pending or running, otherwise the usual 15s heartbeat cadence.
     refetchInterval: (query) =>
-      (query.state.data?.gateways ?? []).some((g) => isReinstallActive(nodeReinstallView(g).phase))
+      (query.state.data?.gateways ?? []).some((g) =>
+        isBenchmarkActive(nodeBenchmarkView(g).state)
+        || isReinstallActive(nodeReinstallView(g).phase))
         ? 3000
         : 15000,
   })
@@ -246,6 +253,28 @@ export function Servers() {
         // connection and that can still fail, so no definite
         // "Done" until the running tag actually flips.
         message.info(L(f, 'ثبت شد؛ در اتصال بعدی نود اعمال می‌شود و ممکن است ناموفق باشد', 'Saved; it applies on the node’s next connection and may still fail'))
+      else if (vars.action === 'acme-set')
+        // Recorded is not issued: the node runs ACME on its next
+        // heartbeat and that can still fail (DNS, port 80, rate
+        // limit) — the ACME status tag is the outcome, not this.
+        message.info(L(f, 'درخواست گواهی ثبت شد؛ صدور/تمدید در heartbeat بعدی روی خود نود انجام می‌شود و ممکن است ناموفق باشد — نتیجه را در وضعیت ACME همین نود ببینید', 'Certificate request recorded; issuance/renewal runs on the node at its next heartbeat and may still fail — see the outcome in this node’s ACME status'))
+      else if (vars.action === 'update-directive')
+        // Recorded is not updated: the node downloads + verifies +
+        // installs on its next heartbeat; update_status reports it.
+        message.info(L(f, 'دستور آپدیت ثبت شد؛ نود در heartbeat بعدی آن را می‌گیرد و اعمال می‌کند و ممکن است ناموفق باشد — نتیجه را در «وضعیت آپدیت» همین نود ببینید', 'Update directive recorded; the node picks it up and applies it at its next heartbeat and it may still fail — see the outcome in this node’s update status'))
+      else if (vars.action === 'benchmark')
+        // Recorded is not measured: the request rides the node's
+        // next heartbeat and latencies exist only when the node
+        // itself reports them — the benchmark block in this node's
+        // details is the outcome, not this toast.
+        message.info(L(f, 'درخواست بنچمارک آپ‌استریم ثبت شد؛ هنوز نتیجه‌ای نیست — در heartbeat بعدی به نود می‌رسد و تأخیرها فقط وقتی نمایش داده می‌شوند که خود نود گزارش کند؛ نتیجه را در جزئیات همین نود ببینید', 'Upstream benchmark request recorded; there is no result yet — it reaches the node on its next heartbeat and latencies show only when the node itself reports them; see the outcome in this node’s details'))
+      else if (vars.action === 'update-latest')
+        // One-click latest update: recorded is not updated — the
+        // node resolves/downloads/verifies/applies on its next
+        // heartbeat and update_status reports the real outcome.
+        // Until the backend action lands the call fails and the
+        // server error is toasted as-is (onError), never a fake Done.
+        message.info(L(f, 'درخواست آپدیت به آخرین نسخه ثبت شد؛ نود در heartbeat بعدی آن را می‌گیرد و اعمال می‌کند و ممکن است ناموفق باشد — نتیجه را در «وضعیت آپدیت» همین نود ببینید', 'Update-to-latest request recorded; the node picks it up and applies it at its next heartbeat and it may still fail — see the outcome in this node’s update status'))
       else message.success(L(f, 'انجام شد', 'Done'))
     },
     onError: (e: Error) => message.error(e.message),
@@ -338,6 +367,10 @@ export function Servers() {
   const [reinstallStep, setReinstallStep] = useState<'choose' | 'confirm' | 'status'>('choose')
   const [reinstallNewToken, setReinstallNewToken] = useState(false)
   const [reinstallError, setReinstallError] = useState('')
+  // The reinstall view as it stood when THIS request was submitted:
+  // the status step only trusts data fresher than this baseline, so
+  // a previous request's success is never shown as the new one's.
+  const [reinstallBaseline, setReinstallBaseline] = useState<NodeReinstallView | null>(null)
   const reinstallChoiceRef = useRef<HTMLDivElement | null>(null)
   // The modal reads the freshest polled row, not the click-time copy.
   const reinstallLive = reinstallFor
@@ -362,15 +395,21 @@ export function Servers() {
     setReinstallStep('choose')
     setReinstallNewToken(false)
     setReinstallError('')
+    setReinstallBaseline(null)
   }
   const closeReinstall = () => {
     if (reinstall.isPending) return
     setReinstallFor(null)
     setReinstallError('')
+    setReinstallBaseline(null)
   }
   const submitReinstall = () => {
     if (!reinstallFor) return
     setReinstallError('')
+    // Freeze the pre-request status: until the server reports
+    // something fresher than this, the status step shows "waiting",
+    // never the previous request's outcome.
+    setReinstallBaseline(nodeReinstallView(reinstallLive ?? reinstallFor))
     void withBusy(reinstallFor.id, () =>
       reinstall.mutateAsync({ id: reinstallFor.id, newToken: reinstallNewToken }))
   }
@@ -465,6 +504,118 @@ export function Servers() {
         onClick={() => openReinstall(g)}>
         {L(f, 'نصب مجدد نود', 'Reinstall node')}
       </Button>
+    )
+  }
+
+  // Panel-requested upstream benchmark ("بنچمارک آپ‌استریم‌ها"),
+  // mirroring the host panel: can_benchmark gates the button (never
+  // the internal default node, never a not-yet-approved node, never
+  // a read-only role), the POST only records the request, and the
+  // state/result below is whatever the node itself reported on a
+  // later heartbeat — pending/running show no latency at all.
+  const benchmarkStateTag = (state: NodeBenchmarkState, rawState = '') => {
+    switch (state) {
+      case 'pending':
+        return <Tag color="gold">{L(f, 'بنچمارک در انتظار گزارش نود', 'Benchmark pending node report')}</Tag>
+      case 'running':
+        return <Tag color="processing">{L(f, 'در حال بنچمارک آپ‌استریم‌ها', 'Benchmarking upstreams')}</Tag>
+      case 'succeeded':
+        return <Tag color="green">{L(f, 'بنچمارک انجام شد (گزارش خود نود)', 'Benchmark done (node-reported)')}</Tag>
+      case 'failed':
+        return <Tag color="red">{L(f, 'بنچمارک ناموفق (گزارش خود نود)', 'Benchmark failed (node-reported)')}</Tag>
+      case 'expired':
+        return <Tag color="orange">{L(f, 'بنچمارک بی‌نتیجه ماند', 'Benchmark expired, no result')}</Tag>
+      case 'unknown':
+        return <Tag color="orange">{L(f, 'وضعیت بنچمارک نامشخص', 'Benchmark status unknown')}{rawState && rawState !== 'unknown' ? <>: <span dir="ltr">{rawState}</span></> : null}</Tag>
+      default:
+        return null
+    }
+  }
+  const benchmarkAction = async (g: GatewayRow, el: HTMLElement | null) => {
+    const view = nodeBenchmarkView(g)
+    if (isBenchmarkActive(view.state)) {
+      // Already in flight: say so instead of queueing a second one
+      // (the backend refuses it too). The button stays enabled and
+      // focused so keyboard users are not dropped to <body> while
+      // the node is measuring.
+      message.info(L(f, 'بنچمارک این نود از قبل در انتظار/در حال انجام است و دومی ثبت نشد؛ تا گزارش نود صبر کنید', 'A benchmark for this node is already pending/running and a second one was not queued; wait for the node’s report'))
+      return
+    }
+    await gatewayAction(g, nodeBenchmarkRequest().action)
+    // The row re-renders (busy -> pending) under the click; put
+    // focus back on the very button that was pressed.
+    if (el && document.contains(el)) el.focus()
+  }
+  const benchmarkButton = (g: GatewayRow) => {
+    if (!g.can_benchmark) return null
+    const view = nodeBenchmarkView(g)
+    const active = isBenchmarkActive(view.state)
+    return (
+      <Button size="small"
+        title={active
+          ? L(f, 'بنچمارک این نود در جریان است', 'A benchmark of this node is already in progress')
+          : L(f, 'تأخیر آپ‌استریم‌های این نود از خود نود اندازه گرفته می‌شود؛ درخواست در heartbeat بعدی به نود می‌رسد', 'Measures this node’s upstream latencies from the node itself; the request reaches it on its next heartbeat')}
+        aria-label={`${L(f, 'بنچمارک آپ‌استریم‌های نود', 'Benchmark node upstreams')}: ${g.name}`}
+        aria-disabled={active || undefined}
+        loading={rowBusy(g.id)}
+        disabled={readOnly || rowBusy(g.id)}
+        onClick={(e) => void benchmarkAction(g, e.currentTarget)}>
+        {L(f, 'بنچمارک آپ‌استریم‌ها', 'Benchmark upstreams')}
+      </Button>
+    )
+  }
+  // Benchmark state + node-reported upstream rows for the expanded
+  // row. Shown whenever the button may show or a previous request
+  // exists (e.g. the node was disabled since); nothing for the
+  // internal/pending nodes that can never be benchmarked.
+  const benchmarkBlock = (g: GatewayRow) => {
+    const view = nodeBenchmarkView(g)
+    if (!g.can_benchmark && view.state === 'idle') return null
+    return (
+      <Space direction="vertical" size={8} style={{ width: '100%' }} aria-live="polite">
+        <Space wrap>
+          <Typography.Text strong>{L(f, 'بنچمارک آپ‌استریم', 'Upstream benchmark')}</Typography.Text>
+          {benchmarkStateTag(view.state, view.rawState)}
+          {benchmarkButton(g)}
+        </Space>
+        {view.state === 'idle' ? (
+          <Typography.Text type="secondary">
+            {L(f, 'هنوز بنچمارکی برای این نود درخواست نشده است؛ با دکمهٔ بالا درخواست ثبت می‌شود، در heartbeat بعدی به نود می‌رسد و تأخیرها فقط از گزارش خود نود اینجا می‌آیند.',
+              'No benchmark has been requested for this node yet; the button records a request, it reaches the node on its next heartbeat, and latencies appear here only from the node’s own report.')}
+          </Typography.Text>
+        ) : (
+          <>
+            <Space wrap>
+              {view.requestedAt ? (
+                <Typography.Text type="secondary">
+                  {L(f, 'درخواست:', 'Requested:')} {fmtUnixDateTime(f, view.requestedAt)}
+                </Typography.Text>
+              ) : null}
+              {view.updatedAt ? (
+                <Typography.Text type="secondary">
+                  {L(f, 'آخرین گزارش نود:', 'Last node report:')} {fmtUnixDateTime(f, view.updatedAt)}
+                </Typography.Text>
+              ) : null}
+            </Space>
+            {view.message && (
+              <Typography.Text type={view.state === 'failed' ? 'danger' : 'secondary'}>
+                {view.message}
+              </Typography.Text>
+            )}
+            {view.upstreams.length > 0 && (
+              <Table<NodeBenchmarkUpstream> size="small" pagination={false} scroll={{ x: 'max-content' }}
+                rowKey={(u, i) => `${u.address}-${i}`}
+                dataSource={view.upstreams}
+                columns={[
+                  { title: L(f, 'آپ‌استریم', 'Upstream'), dataIndex: 'address', render: (v: string) => <span dir="ltr" style={{ wordBreak: 'break-all' }}>{v}</span> },
+                  { title: L(f, 'تأخیر', 'Latency'), dataIndex: 'latency_ms', render: (v: number) => <span dir="ltr">{fmtNum(f, Math.round(v * 10) / 10)} ms</span> },
+                  { title: L(f, 'موفق', 'Hits'), dataIndex: 'hits', render: (v: number) => fmtNum(f, v) },
+                  { title: L(f, 'خطا', 'Errors'), dataIndex: 'errors', render: (v: number) => fmtNum(f, v) },
+                ]} />
+            )}
+          </>
+        )}
+      </Space>
     )
   }
 
@@ -658,6 +809,9 @@ export function Servers() {
                       <Button size="small" disabled={readOnly || rowBusy(g.id)} aria-label={`${L(f, 'به‌روزرسانی نود', 'Update node')}: ${g.name}`} onClick={() => openUpdate(g)}>
                         {L(f, 'آپدیت نود', 'Update node')}
                       </Button>
+                      <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} aria-label={`${L(f, 'آپدیت نود به آخرین نسخه', 'Update node to latest version')}: ${g.name}`} onClick={() => void gatewayAction(g, 'update-latest')}>
+                        {L(f, 'آپدیت به آخرین نسخه', 'Update to latest')}
+                      </Button>
                       {reinstallButton(g)}
                       {rotateAction(g)}
                       <Popconfirm
@@ -687,6 +841,7 @@ export function Servers() {
                       </Typography.Text>
                     )}
                     {reinstallBlock(g)}
+                    {benchmarkBlock(g)}
                   </Space>
                 )}
                 {g.is_internal ? (
@@ -804,9 +959,23 @@ export function Servers() {
             {
               title: L(f, 'نام', 'Name'),
               render: (_, g) => (
-                <Space>
-                  <span>{g.name}</span>
-                  {g.is_internal && <Tag color="blue">{L(f, 'پیش‌فرض/داخلی', 'Default/internal')}</Tag>}
+                <Space direction="vertical" size={6}>
+                  <Space wrap>
+                    <span>{g.name}</span>
+                    {g.is_internal && <Tag color="blue">{L(f, 'پیش‌فرض/داخلی', 'Default/internal')}</Tag>}
+                  </Space>
+                  {/* Narrow phones: status + reinstall in the first
+                      column, inside the initial view — the Status
+                      and Actions columns sit past the sideways
+                      scroll there. Hidden from md up, where those
+                      columns are visible anyway. */}
+                  <span className="node-mobile-summary">
+                    {statusTag(g)}
+                    {!g.is_internal && reinstallPhaseTag(nodeReinstallView(g).phase, nodeReinstallView(g).rawStatus)}
+                    {!g.is_internal && benchmarkStateTag(nodeBenchmarkView(g).state, nodeBenchmarkView(g).rawState)}
+                    {!g.is_internal && reinstallButton(g)}
+                    {benchmarkButton(g)}
+                  </span>
                 </Space>
               ),
             },
@@ -816,6 +985,7 @@ export function Servers() {
                 <Space direction="vertical" size={4}>
                   {statusTag(g)}
                   {!g.is_internal && reinstallPhaseTag(nodeReinstallView(g).phase, nodeReinstallView(g).rawStatus)}
+                  {!g.is_internal && benchmarkStateTag(nodeBenchmarkView(g).state, nodeBenchmarkView(g).rawState)}
                   {!g.is_internal && g.approval_status !== 'pending_approval' && g.approval_status !== 'rejected' && (
                     g.online ? (
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -830,10 +1000,10 @@ export function Servers() {
                 </Space>
               ),
             },
-            { title: L(f, 'دامنه / IP', 'Domain / IP'), render: (_, g) => g.domain || g.server_ip || '—' },
-            { title: L(f, 'نسخه', 'Version'), dataIndex: 'version', render: (v?: string) => v || '—' },
-            { title: L(f, 'مصرف', 'Usage'), render: (_, g) => fmtBytes(g.usage_bytes) },
-            { title: L(f, 'نودها', 'Nodes'), render: (_, g) => g.nodes?.length ?? 0 },
+            { title: L(f, 'دامنه / IP', 'Domain / IP'), responsive: ['md'], render: (_, g) => g.domain || g.server_ip || '—' },
+            { title: L(f, 'نسخه', 'Version'), dataIndex: 'version', responsive: ['md'], render: (v?: string) => v || '—' },
+            { title: L(f, 'مصرف', 'Usage'), responsive: ['md'], render: (_, g) => fmtBytes(g.usage_bytes) },
+            { title: L(f, 'نودها', 'Nodes'), responsive: ['md'], render: (_, g) => g.nodes?.length ?? 0 },
             {
               title: L(f, 'عملیات', 'Actions'),
               render: (_, g) => (
@@ -852,6 +1022,10 @@ export function Servers() {
                     <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} onClick={() => void gatewayAction(g, 'join-code')}>{L(f, 'کد اتصال', 'Join code')}</Button>
                   )}
                   {!g.is_internal && reinstallButton(g)}
+                  {benchmarkButton(g)}
+                  {!g.is_internal && (
+                    <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} aria-label={`${L(f, 'آپدیت نود به آخرین نسخه', 'Update node to latest version')}: ${g.name}`} onClick={() => void gatewayAction(g, 'update-latest')}>{L(f, 'آپدیت به آخرین نسخه', 'Update to latest')}</Button>
+                  )}
                   {!g.is_internal && rotateAction(g)}
                   <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} onClick={() => void gatewayAction(g, 'cache-flush')}>{L(f, 'پاک‌کردن کش', 'Flush cache')}</Button>
                   {g.is_internal && g.enabled ? (
@@ -1078,7 +1252,19 @@ export function Servers() {
                     `Reinstall node “${reinstallLive?.name ?? ''}” keeping its current token? No join code or fresh approval is needed, and identity, users, usage and remaining time are preserved.`)} />
           )}
           {reinstallStep === 'status' && reinstallLive && <>
-            {reinstallStatusLine(reinstallLive, true)}
+            {isFreshReinstallView(nodeReinstallView(reinstallLive), reinstallBaseline)
+              ? reinstallStatusLine(reinstallLive, true)
+              : (
+                <Space direction="vertical" size={4} style={{ width: '100%' }} aria-live="polite">
+                  <Space wrap>
+                    <span>{L(f, 'وضعیت نصب مجدد:', 'Reinstall status:')}</span>
+                    <Tag color="gold">{L(f, 'درخواست ثبت شد؛ منتظر وضعیت تازه از سرور…', 'Request recorded; waiting for a fresh status from the server…')}</Tag>
+                  </Space>
+                  <Typography.Text type="secondary">
+                    {L(f, 'وضعیت درخواست قبلی اینجا نشان داده نمی‌شود؛ به‌محض گزارش تازهٔ سرور، وضعیت همین درخواست می‌آید.', 'The previous request’s status is not shown here; this request’s status appears as soon as the server reports fresh data.')}
+                  </Typography.Text>
+                </Space>
+              )}
             <Typography.Text type="secondary">
               {L(f,
                 'وضعیت هر چند ثانیه از سرور تازه می‌شود: در انتظار، در حال نصب مجدد، موفق، ناموفق یا برگشت به نصب قبلی (rollback). بستن این پنجره نصب مجدد را متوقف نمی‌کند و وضعیت در فهرست نودها می‌ماند.',
@@ -1106,7 +1292,11 @@ export function Resellers() {
   // Delivery card after a create: login address + username, the
   // same neutral reseller surface the bot hands buyers (never the
   // master admin path).
-  const [created, setCreated] = useState<ResellerRow | null>(null)
+  const [created, setCreated] = useState<{
+    row: ResellerRow
+    initialBalance: number
+    creditError: string
+  } | null>(null)
   // Remount key for the create/edit form: a cancelled draft (or a
   // previous reseller's values, CapInput state included) must never
   // resurface in the next open.
@@ -1141,13 +1331,34 @@ export function Resellers() {
     ...(themes.data?.builtin ?? []).map((t) => ({ value: t.id, label: f ? t.name_fa : t.name_en })),
     ...(themes.data?.imported ?? []).map((t) => ({ value: t.id, label: t.name })),
   ]
+  const gatewayStatusText = (g: GatewayRow) =>
+    g.approval_status === 'pending_approval'
+      ? L(f, 'در انتظار تأیید', 'pending approval')
+      : g.approval_status === 'rejected'
+        ? L(f, 'رد شده', 'rejected')
+        : !g.enabled
+          ? L(f, 'غیرفعال', 'disabled')
+          : g.online
+            ? L(f, 'آنلاین', 'online')
+            : L(f, 'آفلاین', 'offline')
   const nodeOptions = (gateways.data?.gateways ?? [])
     .filter((g) => !g.owner_reseller_id)
-    .flatMap((g) => (g.nodes ?? []).map((n) => ({ value: n.id, label: `${g.name} / ${n.name}${n.is_internal ? ` (${L(f, 'پیش‌فرض/داخلی', 'Default/internal')})` : ''}` })))
+    .flatMap((g) => (g.nodes ?? []).map((n) => ({
+      value: n.id,
+      label: `${g.name} / ${n.name}${n.is_internal ? ` (${L(f, 'پیش‌فرض/داخلی', 'Default/internal')})` : ''} — ${gatewayStatusText(g)}`,
+    })))
   const invalidate = () => qc.invalidateQueries({ queryKey: ['resellers'] })
 
+  // One Idempotency-Key per manual-renewal intent (round 17): the
+  // backend now honours it on the dashboard update, so a
+  // double-click/retry after a timeout replays the first renewal
+  // instead of extending term+volume again. The key is stable for
+  // the same intent tuple until a save succeeds (then the next
+  // deliberate renewal is a new intent with a fresh key); changing
+  // the extension/caps is a new intent too.
+  const renewIntent = useRef<{ key: string; idem: string } | null>(null)
   const save = useMutation({
-    mutationFn: (values: Record<string, unknown>) => {
+    mutationFn: async (values: Record<string, unknown>) => {
       // Exact resellerInput contract: a Manual term travels as
       // duration_days (create / extension) or panel_offer_expires_at
       // (the real stored end). There is no manual_price field in
@@ -1170,6 +1381,21 @@ export function Resellers() {
         if (!Number.isFinite(ms)) throw new Error(L(f, 'تاریخ انقضا معتبر نیست', 'Expiry date is not valid'))
         return Math.floor(ms / 1000)
       }
+      // Master mode with no allowed node is a dead panel: the
+      // reseller would get no server at all. Block it here (and in
+      // the field rule) instead of saving it silently.
+      const allowedNodeIds = Array.isArray(values.allowed_node_ids) ? values.allowed_node_ids : []
+      if (values.node_mode === 'master' && allowedNodeIds.length === 0) {
+        throw new Error(L(f, 'حالت «نودهای مستر» دست‌کم یک نود مجاز می‌خواهد؛ یک نود انتخاب کنید یا حالت را «نود خودش» کنید', 'Master-nodes mode needs at least one allowed node; pick a node or switch to Own nodes'))
+      }
+      // Initial PAYG balance (create only): the create contract has
+      // no balance field, so it is credited right after creation
+      // through the admin wallet endpoint (idempotent order id,
+      // exactly like the host panel). 0 = deliberately zero.
+      const initialBalance = !edit && billingMode === 'payg' ? values.initial_balance : 0
+      if (initialBalance !== 0 && (typeof initialBalance !== 'number' || !Number.isInteger(initialBalance) || initialBalance < 0 || initialBalance > 1000000000000)) {
+        throw new Error(L(f, 'موجودی اولیه باید عدد صحیح نامنفی باشد (۰ = بدون موجودی اولیه)', 'Initial balance must be a non-negative integer (0 = no initial balance)'))
+      }
       const nowSec = Math.floor(Date.now() / 1000)
       const payload: Record<string, unknown> = {
         username: values.username,
@@ -1177,7 +1403,8 @@ export function Resellers() {
         brand_name: values.brand_name ?? '',
         neon_color: typeof values.neon_color === 'string' ? values.neon_color.trim() : '',
         node_mode: values.node_mode,
-        allowed_node_ids: values.allowed_node_ids ?? [],
+        // Own mode: stale master selections must not ride along.
+        allowed_node_ids: values.node_mode === 'master' ? allowedNodeIds : [],
         billing_mode: billingMode,
         max_users: maxUsers,
         traffic_cap_gb: values.traffic_cap_gb,
@@ -1221,16 +1448,54 @@ export function Resellers() {
           payload.panel_offer_expires_at = parseLocal(values.panel_offer_expires_at)
         }
       }
-      return edit
-        ? request<ResellerRow>(`/api/resellers/${edit.id}`, { method: 'PUT', body: JSON.stringify(payload) })
-        : post<ResellerRow>('/api/resellers', payload)
+      if (edit) {
+        // Manual renewal (duration_days on an edit) is a money
+        // operation: send this intent's unique Idempotency-Key as
+        // header and body field, exactly as the backend accepts.
+        const headers: Record<string, string> = {}
+        if (billingMode === 'manual' && typeof payload.duration_days === 'number') {
+          const intentKey = [edit.id, payload.duration_days, payload.traffic_cap_gb, payload.max_users, payload.panel_offer_expires_at].join('|')
+          if (renewIntent.current?.key !== intentKey) {
+            renewIntent.current = {
+              key: intentKey,
+              idem: `ui-renew-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`,
+            }
+          }
+          headers['Idempotency-Key'] = renewIntent.current.idem
+          payload.idempotency_key = renewIntent.current.idem
+        }
+        const row = await request<ResellerRow>(`/api/resellers/${edit.id}`, { method: 'PUT', headers, body: JSON.stringify(payload) })
+        return { row, initialBalance: 0, creditError: '' }
+      }
+      const row = await post<ResellerRow>('/api/resellers', payload)
+      let creditError = ''
+      if (billingMode === 'payg' && typeof initialBalance === 'number' && initialBalance > 0) {
+        try {
+          await post(`/api/resellers/${row.id}/wallet`, {
+            action: 'credit',
+            kind: 'panel_create',
+            amount: initialBalance,
+            order_id: `admin-create:${row.id}`,
+            detail: 'initial balance',
+          })
+        } catch (e) {
+          // The reseller EXISTS; only the initial credit failed.
+          // The delivery card says exactly that and names the next
+          // step — never a fake "created with balance".
+          creditError = e instanceof Error ? e.message : String(e)
+        }
+      }
+      return { row, initialBalance: typeof initialBalance === 'number' ? initialBalance : 0, creditError }
     },
-    onSuccess: (row) => {
+    onSuccess: (out) => {
       const wasCreate = !edit
+      // Renewal landed: the next deliberate renewal is a new
+      // intent and must not replay this key.
+      renewIntent.current = null
       form.resetFields(); setEdit(null); setCreateOpen(false); setCreateMode(null)
       setFormKey((k) => k + 1)
       invalidate()
-      if (wasCreate && row?.username) setCreated(row)
+      if (wasCreate && out.row?.username) setCreated(out)
       else message.success(L(f, 'ذخیره شد', 'Saved'))
     },
     onError: (e: Error) => message.error(e.message),
@@ -1281,6 +1546,9 @@ export function Resellers() {
       for (const k of ['fixed_hourly', 'user_hourly', 'min_charge', 'panel_min_balance', 'panel_sales_cap', 'panel_max_users', 'display_dns_price'] as const) {
         if (values[k] === null || values[k] === undefined) {
           throw new Error(L(f, 'همهٔ فیلدهای عددی را وارد کنید؛ خالی‌کردن فیلد آن را نامحدود یا صفر نمی‌کند', 'Fill every numeric field; clearing a field does not make it unlimited or zero'))
+        }
+        if (typeof values[k] !== 'number' || !Number.isInteger(values[k]) || (values[k] as number) < 0) {
+          throw new Error(L(f, 'مبلغ‌ها و سقف فروش باید عدد صحیح نامنفی باشند؛ مبلغ اعشاری پذیرفته نمی‌شود', 'Amounts and the sales cap must be non-negative integers; decimal amounts are not accepted'))
         }
       }
       // Merge over a fresh read, not the page-load snapshot, so a
@@ -1352,6 +1620,9 @@ export function Resellers() {
       duration_days: mode === 'manual' ? 30 : null,
       panel_offer_expires_at: '',
       expires_at: '',
+      // Like the host panel: a new PAYG panel starts at the
+      // minimum charge unless the admin deliberately zeroes it.
+      initial_balance: mode === 'payg' ? (data.data?.payg?.min_charge ?? 0) : null,
     })
     focusSoon(chooserRef.current)
   }
@@ -1360,6 +1631,7 @@ export function Resellers() {
   // the stored one: converting to Manual shows duration/expiry,
   // converting away hides the Manual fields.
   const watchedMode = Form.useWatch('billing_mode', form) as string | undefined
+  const watchedNodeMode = Form.useWatch('node_mode', form) as string | undefined
   const formMode = edit ? (watchedMode ?? editMode) : createMode
   const termText = (r: ResellerRow) => {
     const term = resellerTerm(
@@ -1457,17 +1729,21 @@ export function Resellers() {
           disabled={!data.data?.payg}
           onFinish={(v) => savePayg.mutate(v)}>
           <Space wrap align="start">
-            <Form.Item name="fixed_hourly" label={L(f, 'هزینه ثابت (تومان/ساعت)', 'Fixed fee (Toman/hour)')}>
-              <InputNumber min={0} {...localeNumberProps(f)} />
+            <Form.Item name="fixed_hourly" label={L(f, 'هزینه ثابت (تومان/ساعت)', 'Fixed fee (Toman/hour)')}
+              rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? Promise.resolve() : Promise.reject(new Error(L(f, 'مبلغ باید عدد صحیح نامنفی باشد؛ اعشاری پذیرفته نمی‌شود', 'Amount must be a non-negative integer; decimals are not accepted'))) }]}>
+              <InputNumber min={0} step={1} precision={0} {...localeNumberProps(f)} />
             </Form.Item>
-            <Form.Item name="user_hourly" label={L(f, 'هر کاربر فعال (تومان/ساعت)', 'Per active user (Toman/hour)')}>
-              <InputNumber min={0} {...localeNumberProps(f)} />
+            <Form.Item name="user_hourly" label={L(f, 'هر کاربر فعال (تومان/ساعت)', 'Per active user (Toman/hour)')}
+              rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? Promise.resolve() : Promise.reject(new Error(L(f, 'مبلغ باید عدد صحیح نامنفی باشد؛ اعشاری پذیرفته نمی‌شود', 'Amount must be a non-negative integer; decimals are not accepted'))) }]}>
+              <InputNumber min={0} step={1} precision={0} {...localeNumberProps(f)} />
             </Form.Item>
-            <Form.Item name="min_charge" label={L(f, 'حداقل شارژ (تومان)', 'Minimum charge (Toman)')}>
-              <InputNumber min={0} {...localeNumberProps(f)} />
+            <Form.Item name="min_charge" label={L(f, 'حداقل شارژ (تومان)', 'Minimum charge (Toman)')}
+              rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? Promise.resolve() : Promise.reject(new Error(L(f, 'مبلغ باید عدد صحیح نامنفی باشد؛ اعشاری پذیرفته نمی‌شود', 'Amount must be a non-negative integer; decimals are not accepted'))) }]}>
+              <InputNumber min={0} step={1} precision={0} {...localeNumberProps(f)} />
             </Form.Item>
-            <Form.Item name="panel_min_balance" label={L(f, 'حداقل موجودی شروع پنل', 'Panel minimum balance')}>
-              <InputNumber min={0} {...localeNumberProps(f)} />
+            <Form.Item name="panel_min_balance" label={L(f, 'حداقل موجودی شروع پنل', 'Panel minimum balance')}
+              rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? Promise.resolve() : Promise.reject(new Error(L(f, 'مبلغ باید عدد صحیح نامنفی باشد؛ اعشاری پذیرفته نمی‌شود', 'Amount must be a non-negative integer; decimals are not accepted'))) }]}>
+              <InputNumber min={0} step={1} precision={0} {...localeNumberProps(f)} />
             </Form.Item>
             <Form.Item name="panel_default_node_mode" label={L(f, 'حالت سرور پیش‌فرض پنل جدید', 'Default server mode')}>
               <Select style={{ width: 180 }} options={[
@@ -1493,8 +1769,9 @@ export function Resellers() {
               <InputNumber min={0} step={1} precision={0} max={PANEL_PRODUCT_LIMITS.maxUsers}
                 disabled={!!data.data?.payg?.panel_products_set} {...localeNumberProps(f)} />
             </Form.Item>
-            <Form.Item name="display_dns_price" label={L(f, 'قیمت نمایشی DNS (تومان)', 'Displayed DNS price (Toman)')}>
-              <InputNumber min={0} {...localeNumberProps(f)} />
+            <Form.Item name="display_dns_price" label={L(f, 'قیمت نمایشی DNS (تومان)', 'Displayed DNS price (Toman)')}
+              rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? Promise.resolve() : Promise.reject(new Error(L(f, 'مبلغ باید عدد صحیح نامنفی باشد؛ اعشاری پذیرفته نمی‌شود', 'Amount must be a non-negative integer; decimals are not accepted'))) }]}>
+              <InputNumber min={0} step={1} precision={0} {...localeNumberProps(f)} />
             </Form.Item>
           </Space>
           <Button type="primary" htmlType="submit" loading={savePayg.isPending} disabled={!data.data?.payg || savePayg.isPending}>{L(f, 'ذخیره', 'Save')}</Button>
@@ -1576,8 +1853,17 @@ export function Resellers() {
               { value: 'master', label: L(f, 'نودهای مستر', 'Master nodes') },
             ]} />
           </Form.Item>
-          <Form.Item name="allowed_node_ids" label={L(f, 'نودهای مجاز مستر', 'Allowed master nodes')}>
-            <Select mode="multiple" options={nodeOptions} />
+          <Form.Item name="allowed_node_ids" label={L(f, 'نودهای مجاز مستر', 'Allowed master nodes')}
+            dependencies={['node_mode']}
+            extra={watchedNodeMode === 'master'
+              ? L(f, 'دست‌کم یک نود انتخاب کنید؛ بدون نود مجاز، نماینده هیچ سروری ندارد و ذخیره نمی‌شود. وضعیت هر نود کنار اسمش آمده است.', 'Pick at least one node; with no allowed node the reseller has no server and cannot be saved. Each node’s status is shown next to its name.')
+              : L(f, 'در حالت «نود خودش» این انتخاب‌گر خاموش است؛ نماینده نود خودش را وصل می‌کند.', 'In Own-nodes mode this selector is off; the reseller connects their own node.')}
+            rules={[{ validator: (_: unknown, v: unknown) =>
+              form.getFieldValue('node_mode') !== 'master' || (Array.isArray(v) && v.length > 0)
+                ? Promise.resolve()
+                : Promise.reject(new Error(L(f, 'حالت «نودهای مستر» دست‌کم یک نود مجاز می‌خواهد', 'Master-nodes mode needs at least one allowed node'))) }]}>
+            <Select mode="multiple" options={nodeOptions} disabled={watchedNodeMode !== 'master'}
+              placeholder={watchedNodeMode === 'master' ? L(f, 'نود مجاز را انتخاب کنید', 'Pick allowed nodes') : L(f, 'فقط در حالت نودهای مستر', 'Master-nodes mode only')} />
           </Form.Item>
           {edit && (
             <Form.Item name="billing_mode" label={L(f, 'نوع پنل', 'Panel type')}>
@@ -1601,6 +1887,18 @@ export function Resellers() {
             <Alert type="info" showIcon style={{ marginBottom: 16 }} message={L(f,
               `Pay as you go: کیف پول پنل با هزینهٔ ثابت ${fmtNum(f, data.data?.payg?.fixed_hourly ?? 0)} تومان/ساعت + هر کاربر فعال ${fmtNum(f, data.data?.payg?.user_hourly ?? 0)} تومان/ساعت و حداقل شارژ ${fmtNum(f, data.data?.payg?.min_charge ?? 0)} تومان؛ قیمت‌ها در کارت «فروش پنل Pay as you go» تنظیم می‌شوند.`,
               `Pay as you go: panel wallet at a fixed ${fmtNum(f, data.data?.payg?.fixed_hourly ?? 0)} Toman/hour + ${fmtNum(f, data.data?.payg?.user_hourly ?? 0)} Toman/hour per active user, minimum charge ${fmtNum(f, data.data?.payg?.min_charge ?? 0)} Toman; prices live in the Pay-as-you-go panel sales card.`)} />
+          )}
+          {!edit && formMode === 'payg' && (
+            <Form.Item name="initial_balance" label={L(f, 'موجودی اولیهٔ کیف پول پنل (تومان)', 'Initial panel wallet balance (Toman)')}
+              extra={L(f,
+                `پیش‌فرض حداقل شارژ (${fmtNum(f, data.data?.payg?.min_charge ?? 0)} تومان) است و همان لحظهٔ ساخت به کیف پول نماینده شارژ می‌شود. اگر صفر بگذارید، پنل با موجودی صفر تحویل داده می‌شود و تا شارژ بعدی متوقف می‌ماند.`,
+                `Defaults to the minimum charge (${fmtNum(f, data.data?.payg?.min_charge ?? 0)} Toman) and is credited to the reseller wallet at creation. Zero delivers the panel with a zero balance, paused until the next charge.`)}
+              rules={[{ validator: (_: unknown, v: unknown) =>
+                typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 1000000000000
+                  ? Promise.resolve()
+                  : Promise.reject(new Error(L(f, 'موجودی اولیه باید عدد صحیح نامنفی باشد (۰ = بدون موجودی اولیه)؛ اعشاری پذیرفته نمی‌شود', 'Initial balance must be a non-negative integer (0 = none); decimals are not accepted'))) }]}>
+              <InputNumber min={0} max={1000000000000} step={1} precision={0} style={{ width: '100%' }} {...localeNumberProps(f)} />
+            </Form.Item>
           )}
           {!edit && formMode === 'manual' && (
             <Form.Item name="duration_days" label={L(f, 'مدت پنل دستی (روز)', 'Manual panel duration (days)')}
@@ -1658,7 +1956,17 @@ export function Resellers() {
       <Modal open={!!created}
         title={L(f, 'نماینده ساخته شد — اطلاعات تحویل', 'Reseller created — delivery details')}
         onCancel={() => setCreated(null)}
-        footer={[<Button key="ok" type="primary" onClick={() => setCreated(null)}>{L(f, 'فهمیدم', 'Done')}</Button>]}>
+        footer={[
+          ...((created?.row.wallet?.billing_mode ?? created?.row.billing_mode) === 'payg' && (created?.creditError || !created?.initialBalance)
+            ? [<Button key="charge" type="primary" onClick={() => {
+                if (!created) return
+                walletForm.resetFields()
+                setWalletFor(created.row)
+                setCreated(null)
+              }}>{L(f, 'قدم بعدی: شارژ کیف پول پنل', 'Next step: charge the panel wallet')}</Button>]
+            : []),
+          <Button key="ok" type={(created?.row.wallet?.billing_mode ?? created?.row.billing_mode) === 'payg' && (created?.creditError || !created?.initialBalance) ? 'default' : 'primary'} onClick={() => setCreated(null)}>{L(f, 'فهمیدم', 'Done')}</Button>,
+        ]}>
         {created && (
           <Space direction="vertical" size={10} style={{ width: '100%' }}>
             <div>
@@ -1670,14 +1978,29 @@ export function Resellers() {
             </div>
             <div>
               <Typography.Text type="secondary">{L(f, 'نام کاربری:', 'Username:')}</Typography.Text>{' '}
-              <Typography.Text code dir="ltr">{created.username}</Typography.Text>{' '}
-              <CopyButton text={created.username} label={L(f, 'کپی نام کاربری', 'Copy username')} />
+              <Typography.Text code dir="ltr">{created.row.username}</Typography.Text>{' '}
+              <CopyButton text={created.row.username} label={L(f, 'کپی نام کاربری', 'Copy username')} />
             </div>
             <div>
               <Typography.Text type="secondary">{L(f, 'نوع پنل:', 'Panel type:')}</Typography.Text>{' '}
-              <Tag color="blue">{panelModelLabel(created.wallet?.billing_mode ?? created.billing_mode ?? 'legacy', f)}</Tag>
-              {termText(created)}
+              <Tag color="blue">{panelModelLabel(created.row.wallet?.billing_mode ?? created.row.billing_mode ?? 'legacy', f)}</Tag>
+              {termText(created.row)}
             </div>
+            {(created.row.wallet?.billing_mode ?? created.row.billing_mode) === 'payg' && (
+              created.creditError ? (
+                <Alert type="error" showIcon message={L(f,
+                  `نماینده ساخته شد، ولی شارژ موجودی اولیهٔ ${fmtNum(f, created.initialBalance)} تومان انجام نشد (${created.creditError}). موجودی فعلی صفر است و پنل تا شارژ متوقف می‌ماند؛ قدم بعدی: با دکمهٔ پایین کیف پول پنل را شارژ کنید، بعد اطلاعات ورود را بفرستید.`,
+                  `The reseller was created, but the initial ${fmtNum(f, created.initialBalance)} Toman credit did NOT land (${created.creditError}). The balance is zero and the panel stays paused until charged; next step: charge the panel wallet with the button below, then send the login details.`)} />
+              ) : created.initialBalance > 0 ? (
+                <Alert type="success" showIcon message={L(f,
+                  `موجودی اولیهٔ ${fmtNum(f, created.initialBalance)} تومان به کیف پول پنل شارژ شد؛ پنل فعال است و می‌توانید اطلاعات ورود را برای نماینده بفرستید.`,
+                  `The initial ${fmtNum(f, created.initialBalance)} Toman was credited to the panel wallet; the panel is active and you can send the login details to the reseller.`)} />
+              ) : (
+                <Alert type="warning" showIcon message={L(f,
+                  `موجودی اولیه صفر است؛ پنل تا شارژ کیف پول متوقف می‌ماند و سرویس نمی‌دهد. قدم بعدی: پیش از فرستادن اطلاعات ورود، کیف پول پنل را دست‌کم ${fmtNum(f, data.data?.payg?.min_charge ?? 0)} تومان (حداقل شارژ) شارژ کنید — دکمهٔ پایین همین کار را می‌کند.`,
+                  `The initial balance is zero; the panel stays paused and serves nothing until the wallet is charged. Next step: before sending the login details, charge the panel wallet at least ${fmtNum(f, data.data?.payg?.min_charge ?? 0)} Toman (the minimum charge) — the button below does exactly that.`)} />
+              )
+            )}
             <Typography.Text type="secondary">
               {L(f, 'رمز عبور همان است که در فرم وارد کردید و اینجا دوباره نشان داده نمی‌شود؛ آدرس و نام کاربری را برای نماینده بفرستید.', 'The password is the one you entered in the form and is not shown again here; send the address and username to the reseller.')}
             </Typography.Text>
@@ -1735,8 +2058,12 @@ export function Resellers() {
                   { value: 'debit', label: L(f, 'کسر', 'Debit') },
                 ]} />
               </Form.Item>
-              <Form.Item name="amount" label={L(f, 'مبلغ (تومان)', 'Amount (Toman)')} rules={[{ required: true, type: 'number', min: 1, message: L(f, 'مبلغ باید بیشتر از صفر باشد', 'Amount must be greater than zero') }]}>
-                <InputNumber min={1} style={{ width: '100%' }} {...localeNumberProps(f)} />
+              <Form.Item name="amount" label={L(f, 'مبلغ (تومان)', 'Amount (Toman)')}
+                rules={[{ validator: (_: unknown, v: unknown) =>
+                  typeof v === 'number' && Number.isInteger(v) && v >= 1
+                    ? Promise.resolve()
+                    : Promise.reject(new Error(L(f, 'مبلغ باید عدد صحیح بیشتر از صفر باشد؛ اعشاری پذیرفته نمی‌شود', 'Amount must be an integer greater than zero; decimals are not accepted'))) }]}>
+                <InputNumber min={1} step={1} precision={0} style={{ width: '100%' }} {...localeNumberProps(f)} />
               </Form.Item>
             </Form>
           </>

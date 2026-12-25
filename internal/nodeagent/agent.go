@@ -112,6 +112,15 @@ type Agent struct {
 	// across connections: one instance-wide request file, one
 	// reinstall at a time (see reinstall.go).
 	reinstallMu sync.Mutex
+	// benchmarkMu serialises panel-benchmark directive handling;
+	// benchmarkRunning is the instance-wide single-run slot
+	// (connection name -> directive id), so two panels sharing
+	// one gateway never probe at once (see benchmark.go).
+	// benchmarkProbe is the per-sample probe, nil = real DNS;
+	// tests substitute a fake.
+	benchmarkMu      sync.Mutex
+	benchmarkRunning map[string]string
+	benchmarkProbe   func(context.Context, string) (time.Duration, bool)
 	// legacyJoinCodeFile is the -join-code-file of the single-panel
 	// CLI shape; deleted after a successful join like a panel's.
 	legacyJoinCodeFile string
@@ -1723,6 +1732,13 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 		// token is minted for the requesting connection only.
 		a.handleReinstallDirective(ctx, conn, cred, resp.Reinstall)
 	}
+	if resp.Benchmark != nil {
+		// Panel-requested upstream benchmark for THIS connection:
+		// probes this connection's effective upstreams only, one
+		// run at a time instance-wide, deduped by id (see
+		// benchmark.go).
+		a.handleBenchmarkDirective(ctx, conn, cred, resp.Benchmark)
+	}
 	// Retry listener start if a previous bind failure left the
 	// gateway degraded while some tenant is servable (e.g. the
 	// conflicting process went away), and clear the offline mark
@@ -1888,6 +1904,7 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 		Alerts:          alerts,
 		UpdateStatus:    updateStatus,
 		ReinstallStatus: a.reinstallStatusFor(conn),
+		BenchmarkResult: a.benchmarkResultFor(conn),
 		RecentQueries:   recentQueries,
 		Transports:      transports,
 	}

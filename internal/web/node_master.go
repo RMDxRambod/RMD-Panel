@@ -426,6 +426,12 @@ type gatewayView struct {
 	// request and its honest state, null before the first one.
 	CanReinstall bool           `json:"can_reinstall"`
 	Reinstall    *reinstallView `json:"reinstall"`
+	// Panel-requested upstream benchmark (see node_benchmark.go):
+	// can_benchmark gates the «بنچمارک آپ‌استریم‌ها» button,
+	// benchmark carries the latest request, its honest state and
+	// the node-reported upstream rows, null before the first one.
+	CanBenchmark bool           `json:"can_benchmark"`
+	Benchmark    *benchmarkView `json:"benchmark"`
 }
 
 // viewGatewayForRole is viewGateway with the operator redaction:
@@ -442,6 +448,7 @@ func (ws *WebServer) viewGatewayForRole(g *database.Gateway, now int64, role str
 		// Read-only operators watch the state; the button is not
 		// theirs to press.
 		v.CanReinstall = false
+		v.CanBenchmark = false
 	}
 	return v
 }
@@ -503,6 +510,15 @@ func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
 		// pending/running past its deadline.
 		v.ReinstallState = v.Reinstall.State
 		v.ReinstallMessage = v.Reinstall.Message
+	}
+	v.CanBenchmark = canBenchmarkGateway(g)
+	v.Benchmark = benchmarkViewFor(g, now)
+	if v.Benchmark != nil {
+		// Flat fields mirror the derived verdict too, so a reader
+		// of benchmark_state/benchmark_message never sees a stale
+		// pending/running past its deadline.
+		v.BenchmarkState = v.Benchmark.State
+		v.BenchmarkMessage = v.Benchmark.Message
 	}
 	return v
 }
@@ -886,6 +902,9 @@ type nodeReport struct {
 	// ReinstallStatus is the node's report on a panel-requested
 	// reinstall (see node_reinstall.go for the contract).
 	ReinstallStatus *nodeReinstallReport `json:"reinstall_status"`
+	// BenchmarkResult is the node's report on a panel-requested
+	// upstream benchmark (see node_benchmark.go for the contract).
+	BenchmarkResult *nodeBenchmarkReport `json:"benchmark_result"`
 	// RecentQueries is the node's last query-log batch for the
 	// admin live log (1.0.38). Stored verbatim (capped) on the
 	// gateway; never exposed to resellers/buyers.
@@ -909,6 +928,63 @@ type nodeReport struct {
 func (ws *WebServer) recordGatewayReport(g *database.Gateway, rep *nodeReport, now int64) error {
 	gatewayMu.Lock()
 	defer gatewayMu.Unlock()
+	return ws.recordGatewayReportLocked(g, rep, now)
+}
+
+// errGatewayCredentialStale: the credential/approval the heartbeat
+// authenticated with no longer matches the stored row (revoked,
+// rejected, rotated or re-joined while the request was in
+// flight). The report must not land.
+var errGatewayCredentialStale = fmt.Errorf("gateway credential no longer valid")
+
+// recordGatewayReportChecked is recordGatewayReport with the
+// final approval/credential review INSIDE gatewayMu, on the
+// freshest row, before any report field is applied (round 17).
+// The old flow applied the report first and reviewed approval/
+// credential afterwards on a reload: a revoke landing between
+// the auth lookup and the report still got its heartbeat state,
+// usage and reinstall report written over the revoked row.
+func (ws *WebServer) recordGatewayReportChecked(g *database.Gateway, rep *nodeReport, now int64, digest, kind string) error {
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	fresh, err := ws.db.GetGateway(g.ID)
+	if err != nil || fresh == nil {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("gateway %s not found", g.ID)
+	}
+	if gatewayCredentialKind(fresh, digest) != kind {
+		return errGatewayCredentialStale
+	}
+	switch kind {
+	case "final", "previous":
+		if fresh.ApprovalStatus != database.GatewayApproved {
+			return errGatewayCredentialStale
+		}
+		if kind == "previous" && fresh.PrevExpiresAt > 0 && now > fresh.PrevExpiresAt {
+			return errGatewayCredentialStale
+		}
+	case "provisional":
+		switch fresh.ApprovalStatus {
+		case database.GatewayPendingApproval, database.GatewayApproved,
+			database.GatewayRejected:
+		default:
+			return errGatewayCredentialStale
+		}
+		if fresh.ProvisionalExpiresAt > 0 && now > fresh.ProvisionalExpiresAt {
+			return errGatewayCredentialStale
+		}
+	default:
+		return errGatewayCredentialStale
+	}
+	if fresh.InstanceID != "" && rep.InstanceID != fresh.InstanceID {
+		return errGatewayCredentialStale
+	}
+	if g.PublicKey != "" && fresh.PublicKey != g.PublicKey {
+		return errGatewayCredentialStale
+	}
+	*g = *fresh
 	return ws.recordGatewayReportLocked(g, rep, now)
 }
 
@@ -992,6 +1068,11 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	// id, forward transitions only (applyReinstallReport). A
 	// changed state is material, so it saves immediately below.
 	applyReinstallReport(g, rep.ReinstallStatus, now)
+	// Panel-requested upstream benchmark report: only the
+	// current request id, forward transitions only
+	// (applyBenchmarkReport). A changed state is material, so
+	// it saves immediately below.
+	applyBenchmarkReport(g, rep.BenchmarkResult, now)
 	g.DoHRunning = rep.Transports.DoHRunning
 	g.DoTRunning = rep.Transports.DoTRunning
 	g.TransportsAvail = rep.Transports.Available
@@ -1372,7 +1453,11 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	now := time.Now().Unix()
-	if err := ws.recordGatewayReport(gateway, &rep, now); err != nil {
+	if err := ws.recordGatewayReportChecked(gateway, &rep, now, digest, kind); err != nil {
+		if errors.Is(err, errGatewayCredentialStale) {
+			nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
+			return
+		}
 		// A heartbeat whose report was not saved must not answer
 		// ok: the node would believe its state/usage landed.
 		log.Printf("[Node] heartbeat report save failed for gateway %s: %v", gateway.ID, err)
@@ -1475,6 +1560,12 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			gatewayMu.Lock()
 			cur, err := ws.db.GetGateway(gateway.ID)
 			if err == nil && cur != nil && cur.CredentialHash == digest {
+				if cur.PrevCredentialHash != "" {
+					// Implicit rotation commit (round 17): stamp
+					// the cooldown/reinstall slot exactly like the
+					// explicit commit endpoint.
+					cur.CredentialRotatedAt = now
+				}
 				cur.ProvisionalCredentialHash, cur.ProvisionalCredential = "", ""
 				cur.ProvisionalExpiresAt, cur.PrevExpiresAt = 0, 0
 				cur.PrevCredentialHash, cur.PendingCredential = "", ""
@@ -1787,8 +1878,14 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	// Panel-requested reinstall directive for THIS node only,
 	// re-delivered until its terminal report lands (the node
 	// dedupes by id). Rides light responses too.
-	if directive := reinstallDirective(gateway); directive != nil {
+	if directive := reinstallDirective(gateway, now); directive != nil {
 		body["reinstall"] = directive
+	}
+	// Panel-requested upstream benchmark directive for THIS node
+	// only, re-delivered until its terminal report lands (the
+	// node dedupes by id). Rides light responses too.
+	if directive := benchmarkDirective(gateway, now); directive != nil {
+		body["benchmark"] = directive
 	}
 	if credentialCleanupErr != "" {
 		body["credential_cleanup_error"] = credentialCleanupErr
@@ -1836,6 +1933,31 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 // commit response cannot leave the old credential valid forever.
 // Only an approved gateway rotates; a provisional (pending
 // approval) credential is refused and nothing changes.
+// nodeRotationCooldownSeconds bounds node-initiated credential
+// rotation that is NOT tied to a panel reinstall request (round
+// 17). Rotation used to be repeatable without limit by whoever
+// held the node credential+identity key. The contract now:
+//   - a panel reinstall request with new_token authorises exactly
+//     one rotation (a mint after that request was stamped, while
+//     it is pending/running and unexpired);
+//   - otherwise (installer --new-token run by hand on the node)
+//     one rotation per cooldown window, stamped by
+//     CredentialRotatedAt — legitimate reinstalls keep working,
+//     a loop cannot keep minting fresh credentials.
+//
+// Collecting an already-minted pending credential (prepare retry
+// / admin rotation) and commit/abort are never rate-limited.
+const nodeRotationCooldownSeconds = 3600
+
+func nodeRotationMintAllowed(g *database.Gateway, now int64) bool {
+	if g.ReinstallNewToken && reinstallActive(g, now) &&
+		g.CredentialRotatedAt < g.ReinstallRequestedAt {
+		return true
+	}
+	return g.CredentialRotatedAt == 0 ||
+		now-g.CredentialRotatedAt >= nodeRotationCooldownSeconds
+}
+
 func (ws *WebServer) handleNodeRotateCredential(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		httpx.WriteMethodNotAllowed(w, "POST")
@@ -1935,6 +2057,13 @@ func (ws *WebServer) handleNodeRotateCredential(w http.ResponseWriter, r *http.R
 		nodeAPIError(w, http.StatusConflict, "credential_rotation_not_approved")
 		return
 	}
+	if !cur.Enabled && action != "abort" {
+		// Round 17: no rotation for a disabled gateway. Abort
+		// stays open so an in-flight rotation can always be
+		// unwound back to the old credential.
+		nodeAPIError(w, http.StatusConflict, "credential_rotation_gateway_disabled")
+		return
+	}
 	freshKind := gatewayCredentialKind(cur, digest)
 	if freshKind != "final" && freshKind != "previous" {
 		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
@@ -1974,12 +2103,18 @@ func (ws *WebServer) handleNodeRotateCredential(w http.ResponseWriter, r *http.R
 			nodeAPIError(w, http.StatusConflict, "credential_rotation_unavailable")
 			return
 		}
+		if !nodeRotationMintAllowed(cur, now) {
+			nodeAPIError(w, http.StatusTooManyRequests, "credential_rotation_rate_limited")
+			return
+		}
 		next := newNodeSecret("rmd_node_", 32)
 		cur.PrevCredentialHash = cur.CredentialHash
 		cur.PrevExpiresAt = now + nodeStaleCredentialTTLSeconds
 		cur.CredentialHash = nodeSecretHash(next)
 		cur.PendingCredential = next
-		cur.CredentialRotatedAt = now
+		// CredentialRotatedAt stamps at COMMIT (round 17): an
+		// aborted rotation must not consume the cooldown/reinstall
+		// slot — the installer legitimately prepares again.
 		cur.UpdatedAt = now
 		if err := ws.db.SaveGateway(*cur); err != nil {
 			// Nothing was handed out and the stored row is
@@ -2006,6 +2141,7 @@ func (ws *WebServer) handleNodeRotateCredential(w http.ResponseWriter, r *http.R
 		cur.PrevExpiresAt = 0
 		cur.ProvisionalCredentialHash, cur.ProvisionalCredential = "", ""
 		cur.ProvisionalExpiresAt = 0
+		cur.CredentialRotatedAt = now
 		cur.UpdatedAt = now
 		if err := ws.db.SaveGateway(*cur); err != nil {
 			log.Printf("[Node] rotate-credential commit save failed for gateway %s: %v", cur.ID, err)
@@ -2096,6 +2232,80 @@ func (ws *WebServer) saveGatewayBump(g *database.Gateway, now int64) error {
 	return ws.db.SaveGateway(*g)
 }
 
+// latestReleaseOpener fetches a URL for the one-click node update;
+// tests substitute it. Production uses a bounded client.
+var latestReleaseOpener = func(url string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "RMD-PANEL")
+	req.Header.Set("Accept", "application/vnd.github+json")
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("release fetch: %s", resp.Status)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+}
+
+const nodeUpdateRepo = "RMDxRambod/RMD-Panel"
+
+// fetchLatestReleaseUpdate returns (version,url,sha256) for the
+// latest GitHub release's linux binary for arch, checksum from the
+// release SHA256SUMS.txt — exactly the host panel's contract. The
+// node agent still verifies the checksum itself before applying.
+func fetchLatestReleaseUpdate(arch string) (string, string, string, bool) {
+	if arch != "amd64" && arch != "arm64" {
+		return "", "", "", false
+	}
+	asset := "rmd-panel-linux-" + arch
+	raw, err := latestReleaseOpener(
+		"https://api.github.com/repos/" + nodeUpdateRepo + "/releases/latest")
+	if err != nil {
+		return "", "", "", false
+	}
+	var release struct {
+		TagName string `json:"tag_name"`
+		Assets  []struct {
+			Name string `json:"name"`
+			URL  string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if json.Unmarshal(raw, &release) != nil {
+		return "", "", "", false
+	}
+	version := strings.TrimSpace(release.TagName)
+	if len(version) > 64 {
+		version = version[:64]
+	}
+	assets := map[string]string{}
+	for _, a := range release.Assets {
+		assets[a.Name] = a.URL
+	}
+	url, sumsURL := assets[asset], assets["SHA256SUMS.txt"]
+	if version == "" || !strings.HasPrefix(url, "https://") ||
+		!strings.HasPrefix(sumsURL, "https://") {
+		return "", "", "", false
+	}
+	sumsRaw, err := latestReleaseOpener(sumsURL)
+	if err != nil || len(sumsRaw) > 256<<10 {
+		return "", "", "", false
+	}
+	for _, line := range strings.Split(string(sumsRaw), "\n") {
+		parts := strings.Fields(line)
+		if len(parts) >= 2 && strings.TrimPrefix(parts[len(parts)-1], "*") == asset &&
+			regexp.MustCompile(`^[0-9a-fA-F]{64}$`).MatchString(parts[0]) {
+			return version, url, strings.ToLower(parts[0]), true
+		}
+	}
+	return "", "", "", false
+}
+
 // gatewayAction performs approve/reject/rotate/etc. Caller has
 // already authorized ownership (admin, or the owning reseller).
 // Save failures are returned as errInternalOp (500), validation
@@ -2115,6 +2325,24 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		// first would erase the unbilled period.
 		if err := ws.settleBillingForGateway(g.ID, now); err != nil {
 			return nil, internalOpErr(err)
+		}
+	}
+	// One-click update-latest: fetch the latest release +
+	// checksum BEFORE gatewayMu so a slow GitHub call never
+	// blocks heartbeats; enabled/arch are re-checked on the
+	// fresh record inside the lock.
+	var latestVersion, latestURL, latestSHA string
+	if action == "update-latest" && !isInternalGateway(g) {
+		if !g.Enabled {
+			return nil, fmt.Errorf("این نود غیرفعال است؛ اول آن را فعال کنید، بعد آپدیت بخواهید. چیزی تغییر نکرد")
+		}
+		if g.Arch != "amd64" && g.Arch != "arm64" {
+			return nil, fmt.Errorf("معماری این نود هنوز مشخص نیست؛ منتظر اتصال نود بمانید یا از فرم دستی استفاده کنید")
+		}
+		var ok bool
+		latestVersion, latestURL, latestSHA, ok = fetchLatestReleaseUpdate(g.Arch)
+		if !ok {
+			return nil, fmt.Errorf("دریافت آخرین نسخه ممکن نشد؛ دوباره تلاش کنید یا از فرم دستی استفاده کنید")
 		}
 	}
 	// Serialise against heartbeat/join/bump and re-read: the
@@ -2155,6 +2383,8 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 			return map[string]any{"gateway": ws.viewGateway(g, now)}, nil
 		case "reinstall":
 			return nil, fmt.Errorf("نود پیش‌فرض داخلی روی همین سرور پنل اجرا می‌شود و نصب مجدد ندارد؛ برای آن دکمه یا عملیات نصب مجدد وجود ندارد")
+		case "benchmark":
+			return nil, fmt.Errorf("نود پیش‌فرض داخلی روی همین سرور پنل اجرا می‌شود و بنچمارک نود ندارد؛ برای آن دکمه یا عملیات بنچمارک آپ‌استریم وجود ندارد")
 		default:
 			return nil, fmt.Errorf("نود پیش‌فرض داخلی کد اتصال و کلید ندارد؛ فقط فعال/غیرفعال و پاک‌کردن کش روی آن انجام می‌شود")
 		}
@@ -2257,6 +2487,9 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		if g.ApprovalStatus != database.GatewayApproved || g.CredentialHash == "" {
 			return nil, fmt.Errorf("فقط کلید اتصال سرور نود تأییدشده قابل چرخش است")
 		}
+		if !g.Enabled {
+			return nil, fmt.Errorf("این نود غیرفعال است؛ اول آن را فعال کنید، بعد کلیدش را بچرخانید. چیزی تغییر نکرد")
+		}
 		if g.PendingCredential != "" {
 			// A rotation is already in flight: rotating again
 			// would replace PrevCredentialHash and strand the
@@ -2282,6 +2515,10 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		g.ReinstallID, g.ReinstallState, g.ReinstallMessage = "", "", ""
 		g.ReinstallRequestedAt, g.ReinstallExpiresAt, g.ReinstallUpdatedAt = 0, 0, 0
 		g.ReinstallNewToken = false
+		// Same for a pending benchmark directive.
+		g.BenchmarkID, g.BenchmarkState, g.BenchmarkMessage = "", "", ""
+		g.BenchmarkRequestedAt, g.BenchmarkExpiresAt, g.BenchmarkUpdatedAt = 0, 0, 0
+		g.BenchmarkResultJSON = ""
 		g.ApprovalStatus = database.GatewayAwaitingJoin
 		if err := saveBump(); err != nil {
 			return nil, err
@@ -2307,12 +2544,35 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		if err := ws.requestGatewayReinstall(g, newToken, now); err != nil {
 			return nil, err
 		}
+	case "benchmark":
+		// «بنچمارک آپ‌استریم‌ها» from the panel: the request is
+		// stored here, rides the node's next heartbeat and the
+		// state stays pending until the node itself reports —
+		// this action never claims a latency was measured.
+		if err := ws.requestGatewayBenchmark(g, now); err != nil {
+			return nil, err
+		}
+	case "update-latest":
+		if !g.Enabled {
+			return nil, fmt.Errorf("این نود غیرفعال است؛ اول آن را فعال کنید، بعد آپدیت بخواهید. چیزی تغییر نکرد")
+		}
+		if g.Arch != "amd64" && g.Arch != "arm64" {
+			return nil, fmt.Errorf("معماری این نود هنوز مشخص نیست؛ منتظر اتصال نود بمانید یا از فرم دستی استفاده کنید")
+		}
+		g.UpdateVersion, g.UpdateURL, g.UpdateSHA256, g.UpdateStatus = latestVersion, latestURL, latestSHA, ""
+		g.UpdateIssuedAt = now
+		if err := save(); err != nil {
+			return nil, err
+		}
 	case "update-directive":
 		version, _ := in["update_version"].(string)
 		url, _ := in["update_url"].(string)
 		sha, _ := in["update_sha256"].(string)
 		sha = strings.ToLower(strings.TrimSpace(sha))
 		if version != "" || url != "" || sha != "" {
+			if !g.Enabled {
+				return nil, fmt.Errorf("این نود غیرفعال است؛ اول آن را فعال کنید، بعد آپدیت بخواهید. چیزی تغییر نکرد")
+			}
 			if version == "" || !strings.HasPrefix(url, "https://") ||
 				!regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(sha) {
 				return nil, fmt.Errorf("آپدیت به نسخه، آدرس HTTPS و SHA-256 نیاز دارد")

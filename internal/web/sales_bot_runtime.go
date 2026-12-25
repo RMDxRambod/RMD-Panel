@@ -71,12 +71,14 @@ var salesBotText = map[string]map[string]string{
 		"guide":              "📖 Guide & register IP",
 		"welcome":            "Hello! Welcome 👋\nPick an option below to get started.",
 		"no_plans":           "No plan is on sale right now; please check back soon.",
-		"pick_profile":       "🛒 <b>Buy subscription</b>\nChoose the type that fits you:",
-		"renew_profile_pick": "♻️ <b>Renew subscription</b>\nChoose the renewal type:",
-		"pick_variant":       "Now choose duration & volume:",
+		"pick_profile":       "🛒 <b>Buy a gaming DNS subscription</b>\nGet set up for online gaming in a few taps: pick a package, pay, and your subscription link is sent right here.",
+		"buy_guide":          "📋 <b>How to buy</b>\n1) Pick the package that fits you.\n2) Have a discount code? Enter it at the next step.\n3) Complete the payment; once it is confirmed, your subscription link is sent right here.\n4) Open the link and follow the guide inside it to activate the subscription on your device.",
+		"buy_packages":       "💎 <b>Subscription packages</b>",
+		"renew_profile_pick": "♻️ <b>Renew subscription</b>\nPick the renewal package that fits you:",
+		"pick_variant":       "📦 <b>Choose your package</b>\nDuration, volume and price are shown for every package — tap the one you want:",
 		"renew_pick":         "♻️ <b>Renew</b>\nPick the subscription to renew:",
 		"from_price":         "from %s", "options": "%d options", "selected": "Selected",
-		"desc_gaming": "For online gaming — stable connection, low ping first.",
+		"desc_gaming": "Gaming subscription for online play — a stable connection with simple setup, no complicated settings.",
 		"pay_title":   "💳 <b>Card-to-card payment</b>",
 		"amount_due":  "Amount due", "card_number": "Card number", "card_holder": "Holder",
 		"order_placed":     "⏳ <b>Order registered</b>\nYour payment is being reviewed. As soon as it is confirmed, your subscription will be sent right here.",
@@ -145,12 +147,14 @@ var salesBotText = map[string]map[string]string{
 		"guide":              "📖 آموزش و ثبت IP",
 		"welcome":            "سلام! خوش آمدید 👋\nبرای شروع، یکی از گزینه‌های زیر را انتخاب کنید.",
 		"no_plans":           "در حال حاضر پلنی برای فروش فعال نیست؛ کمی بعد دوباره سر بزنید.",
-		"pick_profile":       "🛒 <b>خرید اشتراک</b>\nنوع اشتراک مناسب‌تان را انتخاب کنید:",
-		"renew_profile_pick": "♻️ <b>تمدید اشتراک</b>\nنوع تمدید را انتخاب کنید:",
-		"pick_variant":       "حالا مدت و حجم را انتخاب کنید:",
+		"pick_profile":       "🛒 <b>خرید اشتراک DNS گیمینگ</b>\nبرای بازی آنلاین، یک اشتراک آماده و بی‌دردسر بگیرید؛ بسته را انتخاب کنید، پرداخت کنید و لینک اشتراک همان‌جا برایتان ارسال می‌شود.",
+		"buy_guide":          "📋 <b>ترتیب خرید</b>\n۱) بستهٔ مناسب‌تان را انتخاب کنید.\n۲) اگر کد تخفیف دارید، در مرحلهٔ بعد واردش کنید.\n۳) پرداخت را کامل کنید؛ بعد از تأیید، لینک اشتراک همین‌جا ارسال می‌شود.\n۴) لینک را باز کنید و طبق راهنمای داخل آن، اشتراک را روی دستگاه‌تان فعال کنید.",
+		"buy_packages":       "💎 <b>بسته‌های اشتراک</b>",
+		"renew_profile_pick": "♻️ <b>تمدید اشتراک</b>\nبستهٔ تمدید مناسب‌تان را انتخاب کنید:",
+		"pick_variant":       "📦 <b>بستهٔ اشتراک را انتخاب کنید</b>\nمدت، حجم و قیمت هر بسته مشخص است؛ روی بستهٔ موردنظرتان بزنید:",
 		"renew_pick":         "♻️ <b>تمدید</b>\nاشتراک موردنظر برای تمدید را انتخاب کنید:",
 		"from_price":         "از %s", "options": "%d گزینه", "selected": "انتخاب شما",
-		"desc_gaming": "مناسب بازی آنلاین؛ اتصال پایدار و پینگ پایین.",
+		"desc_gaming": "اشتراک گیمینگ برای بازی آنلاین؛ اتصال پایدار و راه‌اندازی ساده، بدون تنظیمات پیچیده.",
 		"pay_title":   "💳 <b>پرداخت کارت‌به‌کارت</b>",
 		"amount_due":  "مبلغ قابل پرداخت", "card_number": "شماره کارت", "card_holder": "به نام",
 		"order_placed":     "⏳ <b>سفارش ثبت شد</b>\nپرداخت شما در حال بررسی است؛ به‌محض تأیید، اشتراک همین‌جا ارسال می‌شود.",
@@ -300,6 +304,17 @@ func sbQuotaText(gb float64, lang string) string {
 	return fmt.Sprintf("%g GB", gb)
 }
 
+func sbDurationText(months, days int, lang string) string {
+	if months <= 0 {
+		return sbDaysText(days, lang)
+	}
+	monthWord := shopText(lang, "ماه", "month(s)")
+	if days <= 0 {
+		return fmt.Sprintf("%d %s", months, monthWord)
+	}
+	return fmt.Sprintf("%d %s + %d %s", months, monthWord, days, sbTr(lang, "days"))
+}
+
 func sbDaysText(days int, lang string) string {
 	if days <= 0 {
 		return sbTr(lang, "lifetime")
@@ -412,6 +427,7 @@ type salesBotSession struct {
 	Nonce         string  `json:"nonce,omitempty"`
 	SnapPrice     int64   `json:"snap_price,omitempty"`
 	SnapDays      int     `json:"snap_days,omitempty"`
+	SnapMonths    int     `json:"snap_months,omitempty"`
 	SnapQuotaGB   float64 `json:"snap_quota_gb,omitempty"`
 	SnapProfile   string  `json:"snap_profile,omitempty"`
 	ExpiresAt     int64   `json:"expires_at,omitempty"`
@@ -446,7 +462,9 @@ type salesBotSession struct {
 	// PanelProductID is the panel product the buyer picked on
 	// the panel screen (payg or manual), carried through the
 	// pay-choice / receipt steps into the order snapshot.
-	PanelProductID string `json:"panel_product_id,omitempty"`
+	PanelProductID   string `json:"panel_product_id,omitempty"`
+	TransferTargetID int64  `json:"transfer_target_id,omitempty"`
+	TransferNonce    string `json:"transfer_nonce,omitempty"`
 }
 
 type salesBotUser struct {
@@ -476,6 +494,7 @@ type salesBotOrder struct {
 	Profile          string  `json:"profile"`
 	Price            int64   `json:"price"`
 	Days             int     `json:"days"`
+	Months           int     `json:"duration_months,omitempty"`
 	QuotaGB          float64 `json:"quota_gb"`
 	TrafficReset     string  `json:"traffic_reset,omitempty"`
 	ReceiptText      string  `json:"receipt_text,omitempty"`
@@ -563,6 +582,10 @@ type salesBotOrder struct {
 	PanelProductID    string  `json:"panel_product_id,omitempty"`
 	PanelBillingMode  string  `json:"panel_billing_mode,omitempty"`
 	PanelTrafficCapGB float64 `json:"panel_traffic_cap_gb,omitempty"`
+	// Continue-payment link claim (120s reuse window).
+	PayLinkURL     string `json:"pay_link_url,omitempty"`
+	PayLinkGateway string `json:"pay_link_gateway,omitempty"`
+	PayLinkClaimAt int64  `json:"pay_link_claim_at,omitempty"`
 }
 
 type salesBotSubscription struct {
@@ -573,6 +596,11 @@ type salesBotSubscription struct {
 	ExpiresAt      int64  `json:"expires_at,omitempty"`
 	CreatedAt      int64  `json:"created_at"`
 	UpdatedAt      int64  `json:"updated_at"`
+	// Wallet auto-renew with buyer-confirmed amount cap and a
+	// per-expiry claim so one expiry is charged at most once.
+	AutoRenew            bool  `json:"auto_renew,omitempty"`
+	AutoRenewMaxAmount   int64 `json:"auto_renew_max_amount,omitempty"`
+	AutoRenewClaimExpiry int64 `json:"auto_renew_claim_expiry,omitempty"`
 }
 
 type salesBotRequest struct {
@@ -1459,7 +1487,7 @@ func (rt *salesBotRuntime) planByID(id string) (service.SalesPlan, bool) {
 }
 
 func sbValidPlan(p service.SalesPlan) bool {
-	return p.Enabled && p.Price > 0 && p.Price <= 1000000000000 && p.Days >= 0 && p.Days <= 3650 && p.TrafficGB >= 0 && p.TrafficGB <= 100000
+	return p.Enabled && p.Price > 0 && p.Price <= 1000000000000 && p.Days >= 0 && p.Days <= 3650 && p.Months >= 0 && p.Months <= 120 && p.TrafficGB >= 0 && p.TrafficGB <= 1000000000
 }
 
 func sbValidCard(card string) bool {
@@ -1490,7 +1518,7 @@ func sbPlanLabel(p service.SalesPlan, lang string) string {
 
 // sbPlanButton is the compact variant label: duration · volume · price.
 func sbPlanButton(p service.SalesPlan, lang string) string {
-	return fmt.Sprintf("%s · %s · %s", sbDaysText(p.Days, lang),
+	return fmt.Sprintf("%s · %s · %s", sbDurationText(p.Months, p.Days, lang),
 		sbQuotaText(p.TrafficGB, lang), sbFormatPrice(p.Price, lang))
 }
 
@@ -1859,6 +1887,13 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 		introKey = "renew_intro"
 	}
 	lines := []string{rt.introLine(introKey) + sbTr(lang, titleKey), ""}
+	if mode == "buy" {
+		// Buyer-facing buy page: aggregate server status only
+		// («سرورها: آنلاین/آفلاین», never names or topology), then
+		// the buying guide, then the packages.
+		lines = append(lines, rt.serverStatusStateLine(lang), "",
+			sbTr(lang, "buy_guide"), "", sbTr(lang, "buy_packages"), "")
+	}
 	rows := make([][]map[string]any, 0, len(profiles)+1)
 	for _, profile := range profiles {
 		plans := rt.plansForProfile(profile)
@@ -1879,7 +1914,10 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 			priceLine,
 			"")
 		rows = append(rows, []map[string]any{kbButton(
-			sbProfileIcon(profile)+" "+sbProfileLabel(profile, lang), prefix+profile)})
+			sbProfileIcon(profile)+" "+shopText(lang,
+				"اشتراک "+sbProfileLabel(profile, lang)+" — انتخاب بسته",
+				sbProfileLabel(profile, lang)+" subscription — choose a package"),
+			prefix+profile)})
 	}
 	rows = append(rows, sbBackCancelRow(lang, "menu:main"))
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
@@ -2229,7 +2267,7 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 	}
 
 	switch u.SessionState {
-	case "awaiting_coupon", "awaiting_gift", "awaiting_topup_amount",
+	case "awaiting_coupon", "awaiting_gift", "awaiting_topup_amount", "awaiting_transfer",
 		"awaiting_topup_receipt", "awaiting_ticket", "awaiting_ticket_reply":
 		rt.shopSessionMessage(chatID, lang, u, msg, text)
 		return
@@ -2348,7 +2386,7 @@ func (rt *salesBotRuntime) orderSummary(lang string, plan service.SalesPlan, ses
 		sbTr(lang, "summary"), "",
 		fmt.Sprintf("%s %s: <b>%s</b>", sbProfileIcon(plan.ProfilePlan),
 			sbTr(lang, "profile"), sbEsc(sbProfileLabel(plan.ProfilePlan, lang))),
-		fmt.Sprintf("⏳ %s: %s", sbTr(lang, "term"), sbDaysText(plan.Days, lang)),
+		fmt.Sprintf("⏳ %s: %s", sbTr(lang, "term"), sbDurationText(plan.Months, plan.Days, lang)),
 		fmt.Sprintf("📊 %s: %s", sbTr(lang, "volume"), sbQuotaText(plan.TrafficGB, lang)),
 		fmt.Sprintf("💰 %s: <b>%s</b>", sbTr(lang, "price"), sbFormatPrice(plan.Price, lang)),
 	}
@@ -2384,6 +2422,7 @@ func (rt *salesBotRuntime) snapshotSession(u *salesBotUser, plan service.SalesPl
 	u.Session.UserID = u.ID
 	u.Session.SnapPrice = plan.Price
 	u.Session.SnapDays = plan.Days
+	u.Session.SnapMonths = plan.Months
 	u.Session.SnapQuotaGB = plan.TrafficGB
 	u.Session.SnapProfile = plan.ProfilePlan
 	if u.Session.Nonce == "" {
@@ -2806,7 +2845,7 @@ func (rt *salesBotRuntime) showOrders(chatID int64, lang string, userID int64) {
 		lines = append(lines,
 			fmt.Sprintf("%s %s <b>%s</b> · %s · %s", sbOrderStatusIcon(o.Status),
 				sbProfileIcon(o.Profile), sbEsc(sbProfileLabel(o.Profile, lang)),
-				sbDaysText(o.Days, lang), sbQuotaText(o.QuotaGB, lang)),
+				sbDurationText(o.Months, o.Days, lang), sbQuotaText(o.QuotaGB, lang)),
 			fmt.Sprintf("💰 %s · %s", sbFormatPrice(o.Price, lang),
 				sbTr(lang, "status_"+o.Status)),
 			fmt.Sprintf("%s: <code>%s</code>", sbTr(lang, "order_code"),
@@ -2942,6 +2981,15 @@ func (rt *salesBotRuntime) showSubscriptions(chatID int64, lang string, userID i
 		rows = append(rows, []map[string]any{kbButton(
 			sbTr(lang, "menu_renew")+" · "+sbProfileLabel(sub.Profile, lang),
 			"renewsub:"+sub.PanelClientID)})
+		if !client.ExpiresAt.IsZero() {
+			label := shopText(lang, "🔁 تمدید خودکار: خاموش", "🔁 Auto-renew: off")
+			if sub.AutoRenew {
+				label = shopText(lang,
+					fmt.Sprintf("🔁 تمدید خودکار: روشن (سقف %s)", sbFormatPrice(sub.AutoRenewMaxAmount, lang)),
+					fmt.Sprintf("🔁 Auto-renew: on (cap %s)", sbFormatPrice(sub.AutoRenewMaxAmount, lang)))
+			}
+			rows = append(rows, []map[string]any{kbButton(label, "autorenew:"+sub.PanelClientID)})
+		}
 	}
 	if len(rows) == 0 {
 		rt.presentHTML(chatID, sbTr(lang, "no_subs"), inlineKeyboard(append([][]map[string]any{{kbButton(sbTr(lang, "menu_buy"), "menu:buy")}}, footer...)...))
@@ -3408,7 +3456,7 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 			return
 		}
 	}
-	if sess.SnapPrice != plan.Price || sess.SnapDays != plan.Days ||
+	if sess.SnapPrice != plan.Price || sess.SnapDays != plan.Days || sess.SnapMonths != plan.Months ||
 		sess.SnapQuotaGB != plan.TrafficGB || sess.SnapProfile != plan.ProfilePlan {
 		u.Session.Nonce = sbRandomHex(16)
 		_ = rt.sendHTML(chatID, sbTr(lang, "price_changed"), nil)
@@ -3450,10 +3498,10 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 		ID: sbRandomHex(12), Kind: kind, TelegramUserID: u.ID, Username: u.Username,
 		PlanID: plan.ID, Profile: plan.ProfilePlan,
 		Price: plan.Price - discount, ListPrice: plan.Price,
-		DiscountCode: sess.CouponCode, DiscountAmount: discount,
+		DiscountCode: map[bool]string{true: sess.CouponCode}[quote.CouponApplied], DiscountAmount: discount,
 		FirstBuyReserved: quote.FirstBuyReserved,
 		PayMethod:        payMethod,
-		Days:             plan.Days, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
+		Days:             plan.Days, Months: plan.Months, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
 		ReceiptText:   sess.ReceiptText,
 		ReceiptFileID: sess.ReceiptFileID, ReceiptKind: sess.ReceiptKind,
 		Status: "pending", PanelClientID: sess.PanelClientID,
@@ -3560,7 +3608,7 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) bool {
 		"👤 خریدار: " + buyer,
 		fmt.Sprintf("%s پلن: <b>%s</b> · %s · %s", sbProfileIcon(order.Profile),
 			sbEsc(sbProfileLabel(order.Profile, "fa")),
-			sbDaysText(order.Days, "fa"), sbQuotaText(order.QuotaGB, "fa")),
+			sbDurationText(order.Months, order.Days, "fa"), sbQuotaText(order.QuotaGB, "fa")),
 		"💰 مبلغ: <b>" + sbFormatPrice(order.Price, "fa") + "</b>",
 	}
 	if order.DiscountAmount > 0 {
@@ -3866,7 +3914,7 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		doneWord = "تمدید"
 	}
 	delivered := rt.sendDelivery(order.TelegramUserID, buyerLang, readyKey,
-		order.Profile, order.Days, order.QuotaGB, sub, client) == nil
+		order.Profile, order.Months, order.Days, order.QuotaGB, sub, client) == nil
 	text := "✅ سفارش تأیید و اشتراک " + doneWord + " شد."
 	if delivered {
 		text += " لینک برای خریدار ارسال شد."
@@ -3929,7 +3977,8 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		if !before.ExpiresAt.IsZero() {
 			currentExpiry = before.ExpiresAt.Unix()
 		}
-		already := order.PreExpiry > 0 && currentExpiry >= order.PreExpiry+int64(order.Days)*86400-3600
+		targetExpiry := service.AddCalendarDuration(time.Unix(order.PreExpiry, 0), order.Months, order.Days).Unix()
+		already := order.PreExpiry > 0 && currentExpiry >= targetExpiry-3600
 		if order.PreExpiry == 0 {
 			order.PreExpiry = currentExpiry
 			if order.PreExpiry == 0 {
@@ -3945,12 +3994,16 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 			TrafficLimitGB: &quota, TrafficResetCycle: &cycle,
 			Enabled: &enabled, ProfilePlan: &profile, CustomPolicies: &policies,
 		}
-		if order.Days == 0 {
+		if order.Days == 0 && order.Months == 0 {
 			zero := time.Time{}
 			req.ExpiresAt = &zero
 		} else if !already && currentExpiry > 0 {
-			days := order.Days
-			req.DaysToAdd = &days
+			base := time.Unix(currentExpiry, 0)
+			if rt.now > currentExpiry {
+				base = time.Unix(rt.now, 0)
+			}
+			expiry := service.AddCalendarDuration(base, order.Months, order.Days)
+			req.ExpiresAt = &expiry
 		}
 		// Round 12: settle PAYG before the expiry moves, or the
 		// expired/disabled gap before this renewal gets back-billed
@@ -4019,8 +4072,8 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 			return nil, err
 		}
 		client, err := rt.ws.clients.ProvisionClient(service.CreateClientRequest{
-			Name:              fmt.Sprintf("tg-%d", order.TelegramUserID),
-			Days:              order.Days,
+			Name: fmt.Sprintf("tg-%d", order.TelegramUserID),
+			Days: order.Days, Months: order.Months,
 			TrafficLimitGB:    order.QuotaGB,
 			TrafficResetCycle: order.TrafficReset,
 			Note:              fmt.Sprintf("%s tg:%d profile:%s plan:%s", marker, order.TelegramUserID, order.Profile, order.PlanID),
@@ -4074,8 +4127,8 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		return client, nil
 	}
 	return rt.ws.clients.ProvisionClient(service.CreateClientRequest{
-		Name:              fmt.Sprintf("tg-%d", order.TelegramUserID),
-		Days:              order.Days,
+		Name: fmt.Sprintf("tg-%d", order.TelegramUserID),
+		Days: order.Days, Months: order.Months,
 		TrafficLimitGB:    order.QuotaGB,
 		TrafficResetCycle: order.TrafficReset,
 		Note:              fmt.Sprintf("%s tg:%d profile:%s plan:%s", marker, order.TelegramUserID, order.Profile, order.PlanID),
@@ -4141,12 +4194,12 @@ func (rt *salesBotRuntime) deliveryRegisterSecret(client *database.Client) strin
 // deliveryText is the modern subscription hand-over card: congrats,
 // plan/duration/volume, expiry, copyable link and DNS, one short
 // register-IP line. Nothing else.
-func (rt *salesBotRuntime) deliveryText(lang, titleKey, profile string, days int, quotaGB float64, sub *salesBotSubscription, client *database.Client) (string, string) {
+func (rt *salesBotRuntime) deliveryText(lang, titleKey, profile string, months, days int, quotaGB float64, sub *salesBotSubscription, client *database.Client) (string, string) {
 	lines := []string{
 		sbTr(lang, titleKey), "",
 		fmt.Sprintf("%s %s: <b>%s</b>", sbProfileIcon(profile), sbTr(lang, "plan"),
 			sbEsc(sbProfileLabel(profile, lang))),
-		fmt.Sprintf("⏳ %s: %s", sbTr(lang, "term"), sbDaysText(days, lang)),
+		fmt.Sprintf("⏳ %s: %s", sbTr(lang, "term"), sbDurationText(months, days, lang)),
 		fmt.Sprintf("📊 %s: %s", sbTr(lang, "volume"), sbQuotaText(quotaGB, lang)),
 	}
 	var expiry int64
@@ -4203,14 +4256,22 @@ func (rt *salesBotRuntime) deliveryKeyboard(lang, link string) map[string]any {
 	return inlineKeyboard(rows...)
 }
 
-func (rt *salesBotRuntime) sendDelivery(chatID int64, lang, titleKey, profile string, days int, quotaGB float64, sub *salesBotSubscription, client *database.Client) error {
-	text, link := rt.deliveryText(lang, titleKey, profile, days, quotaGB, sub, client)
+func (rt *salesBotRuntime) sendDelivery(chatID int64, lang, titleKey, profile string, months, days int, quotaGB float64, sub *salesBotSubscription, client *database.Client) error {
+	text, link := rt.deliveryText(lang, titleKey, profile, months, days, quotaGB, sub, client)
 	return rt.sendHTML(chatID, text, rt.deliveryKeyboard(lang, link))
 }
 
 // --- trial / link / support ---------------------------------------------------------------
 
 func (rt *salesBotRuntime) finishTrial(chatID int64, lang string, tg *tgUser) {
+	// Round 17: re-check forced join at claim time, not only when
+	// the trial screen opened. A known non-member gets the join
+	// screen; an uncheckable membership never locks the buyer out
+	// (joinGateBlocksOrder), matching the screen gate.
+	if rt.joinGateBlocksOrder(tg.ID) {
+		rt.joinGateOK(chatID, lang, tg.ID, "menu:trial")
+		return
+	}
 	if !rt.cfg.TrialEnabled {
 		rt.presentHTML(chatID, sbTr(lang, "trial_disabled"), inlineKeyboard(sbMainRow(lang)))
 		return
@@ -4386,7 +4447,7 @@ func (rt *salesBotRuntime) finishTrial(chatID int64, lang string, tg *tgUser) {
 	sub.ExpiresAt = expiry
 	sub.UpdatedAt = rt.now
 	rt.saveState()
-	_ = rt.sendDelivery(chatID, lang, "trial_ready", profile, days, quota, sub, client)
+	_ = rt.sendDelivery(chatID, lang, "trial_ready", profile, 0, days, quota, sub, client)
 }
 
 func (rt *salesBotRuntime) finishLink(chatID int64, lang string, msg *tgMessage, text string) {
@@ -4825,7 +4886,7 @@ func (rt *salesBotRuntime) admShowPending(chatID int64, lang string) {
 			kind, sbFormatPrice(o.Price, lang),
 			sbTr(lang, "order_code"), sbOrderCode(o.ID),
 			sbEsc(rt.admUserLabel(o.Username, lang)),
-			sbDaysText(o.Days, lang), sbQuotaText(o.QuotaGB, lang))
+			sbDurationText(o.Months, o.Days, lang), sbQuotaText(o.QuotaGB, lang))
 		if o.PayMethod != "" {
 			card += "\n   💳 " + admText(lang, payMethodLabelFA(o.PayMethod), o.PayMethod)
 		}
@@ -5153,7 +5214,7 @@ func (rt *salesBotRuntime) admShowSettings(chatID int64, lang, note string) {
 		label := sbPlanLabel(plan, lang)
 		lines = append(lines, fmt.Sprintf("%s %s: <b>%s</b> · %s · %s",
 			sbProfileIcon(plan.ProfilePlan), sbEsc(label),
-			sbFormatPrice(plan.Price, lang), sbDaysText(plan.Days, lang),
+			sbFormatPrice(plan.Price, lang), sbDurationText(plan.Months, plan.Days, lang),
 			sbQuotaText(plan.TrafficGB, lang)))
 		rows = append(rows, []map[string]any{kbButton(
 			admText(lang, "✏️ قیمت "+label, "✏️ "+label+" price"),

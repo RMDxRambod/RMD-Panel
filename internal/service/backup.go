@@ -107,14 +107,116 @@ type backupPayload struct {
 	JoinCodes           []database.GatewayJoinCode     `json:"join_codes"`
 }
 
+// Portable backup contract (shared with the host panel):
+//
+// Envelope JSON: {format:"rmd-panel-backup-v1", kdf:"argon2id",
+// kdf_params:{time:3,memory_kib:65536,threads:4,key_len:32},
+// cipher:"aes-256-gcm", aad:"rmd-panel-backup-v1", salt, nonce,
+// ciphertext, created_at, version}. salt (16 bytes), nonce (12
+// bytes) and ciphertext are standard base64 with padding.
+// Key = Argon2id(passphrase UTF-8, salt, time=3, memory=65536 KiB,
+// threads=4, keyLen=32). Ciphertext = AES-256-GCM Seal with the
+// format string as AAD; the 16-byte GCM tag is appended to the
+// ciphertext (Go/Python cryptography convention).
+// Plaintext is UTF-8 JSON {schema:2, version, clients, policies,
+// settings, resellers, reseller_wallets, reseller_wallet_tx,
+// reseller_user_billing, gateways, logical_nodes, join_codes}.
+// Every section is present (possibly empty) at schema 2. The host
+// panel implements this exact envelope+payload to exchange
+// passphrase backups with the server panel; the fixed test vector
+// in backup_portable_test.go is the shared fixture.
+type backupKDFParams struct {
+	Time      uint32 `json:"time"`
+	MemoryKiB uint32 `json:"memory_kib"`
+	Threads   uint8  `json:"threads"`
+	KeyLen    uint32 `json:"key_len"`
+}
+
 type backupEnvelope struct {
-	Format     string `json:"format"`
-	KDF        string `json:"kdf"`
-	Salt       string `json:"salt"`
-	Nonce      string `json:"nonce"`
-	Ciphertext string `json:"ciphertext"`
-	CreatedAt  int64  `json:"created_at"`
-	Version    string `json:"version"`
+	Format     string           `json:"format"`
+	KDF        string           `json:"kdf"`
+	KDFParams  *backupKDFParams `json:"kdf_params,omitempty"`
+	Cipher     string           `json:"cipher,omitempty"`
+	AAD        string           `json:"aad,omitempty"`
+	Salt       string           `json:"salt"`
+	Nonce      string           `json:"nonce"`
+	Ciphertext string           `json:"ciphertext"`
+	CreatedAt  int64            `json:"created_at"`
+	Version    string           `json:"version"`
+}
+
+var portableKDFParams = backupKDFParams{Time: 3, MemoryKiB: 64 * 1024, Threads: 4, KeyLen: 32}
+
+// EncryptPortableBackupPayload seals a plaintext payload under the
+// shared contract above.
+func EncryptPortableBackupPayload(plain []byte, passphrase string, salt, nonce []byte, createdAt int64, version string) ([]byte, error) {
+	if len(salt) != 16 || len(nonce) != 12 {
+		return nil, fmt.Errorf("corrupt backup archive")
+	}
+	block, err := aes.NewCipher(backupKey(passphrase, salt))
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	params := portableKDFParams
+	return json.Marshal(backupEnvelope{
+		Format: BackupFormat, KDF: "argon2id", KDFParams: &params,
+		Cipher: "aes-256-gcm", AAD: BackupFormat,
+		Salt:  base64.StdEncoding.EncodeToString(salt),
+		Nonce: base64.StdEncoding.EncodeToString(nonce),
+		Ciphertext: base64.StdEncoding.EncodeToString(
+			gcm.Seal(nil, nonce, plain, []byte(BackupFormat))),
+		CreatedAt: createdAt, Version: version,
+	})
+}
+
+// DecryptPortableBackupArchive opens an archive produced under the
+// shared contract (by either panel) and returns the plaintext JSON.
+func DecryptPortableBackupArchive(archive []byte, passphrase string) ([]byte, error) {
+	var env backupEnvelope
+	if err := json.Unmarshal(archive, &env); err != nil || env.Format != BackupFormat {
+		return nil, fmt.Errorf("not a %s archive", BackupFormat)
+	}
+	if env.KDF != "" && env.KDF != "argon2id" {
+		return nil, fmt.Errorf("unsupported backup kdf %q", env.KDF)
+	}
+	if env.KDFParams != nil && *env.KDFParams != portableKDFParams {
+		return nil, fmt.Errorf("unsupported backup kdf parameters")
+	}
+	if env.Cipher != "" && env.Cipher != "aes-256-gcm" {
+		return nil, fmt.Errorf("unsupported backup cipher %q", env.Cipher)
+	}
+	if env.AAD != "" && env.AAD != BackupFormat {
+		return nil, fmt.Errorf("unsupported backup aad")
+	}
+	salt, err := base64.StdEncoding.DecodeString(env.Salt)
+	if err != nil || len(salt) != 16 {
+		return nil, fmt.Errorf("corrupt backup archive")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(env.Nonce)
+	if err != nil || len(nonce) != 12 {
+		return nil, fmt.Errorf("corrupt backup archive")
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(env.Ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("corrupt backup archive")
+	}
+	block, err := aes.NewCipher(backupKey(passphrase, salt))
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := gcm.Open(nil, nonce, ciphertext, []byte(BackupFormat))
+	if err != nil {
+		return nil, fmt.Errorf("backup passphrase is wrong or the archive is corrupt")
+	}
+	return plain, nil
 }
 
 func backupKey(passphrase string, salt []byte) []byte {
@@ -224,8 +326,10 @@ func buildBackupArchiveLocked(db *database.DB, passphrase string) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
+	params := portableKDFParams
 	env := backupEnvelope{
-		Format: BackupFormat, KDF: "argon2id",
+		Format: BackupFormat, KDF: "argon2id", KDFParams: &params,
+		Cipher: "aes-256-gcm", AAD: BackupFormat,
 		Salt:  base64.StdEncoding.EncodeToString(salt),
 		Nonce: base64.StdEncoding.EncodeToString(nonce),
 		// Seal in place over the plaintext buffer (exact
@@ -279,35 +383,9 @@ func restoreBackupArchiveLocked(db *database.DB, archive []byte, passphrase stri
 	if err := ValidateBackupPassphrase(passphrase); err != nil {
 		return RestoreResult{}, err
 	}
-	var env backupEnvelope
-	if err := json.Unmarshal(archive, &env); err != nil || env.Format != BackupFormat {
-		return RestoreResult{}, fmt.Errorf("not a %s archive", BackupFormat)
-	}
-	salt, err := base64.StdEncoding.DecodeString(env.Salt)
-	if err != nil || len(salt) != 16 {
-		return RestoreResult{}, fmt.Errorf("corrupt backup archive")
-	}
-	nonce, err := base64.StdEncoding.DecodeString(env.Nonce)
-	if err != nil || len(nonce) != 12 {
-		// A wrong-length nonce panics inside GCM Open; a malformed
-		// archive must be a clean 400, never a crashed handler.
-		return RestoreResult{}, fmt.Errorf("corrupt backup archive")
-	}
-	ciphertext, err := base64.StdEncoding.DecodeString(env.Ciphertext)
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("corrupt backup archive")
-	}
-	block, err := aes.NewCipher(backupKey(passphrase, salt))
+	plain, err := DecryptPortableBackupArchive(archive, passphrase)
 	if err != nil {
 		return RestoreResult{}, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	plain, err := gcm.Open(nil, nonce, ciphertext, []byte(BackupFormat))
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("backup passphrase is wrong or the archive is corrupt")
 	}
 	var payload backupPayload
 	if err := json.Unmarshal(plain, &payload); err != nil {

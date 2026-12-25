@@ -4,6 +4,7 @@ import (
 	"log"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"whiteprivatedns/internal/database"
 )
@@ -66,6 +67,17 @@ func daysInMonth(year int, month time.Month) int {
 // would be billed for a period that gets longer every time it crosses February.
 // Clamping gives the behaviour every subscription service has: the 31st becomes
 // the 28th in February and is the 31st again in March.
+// AddCalendarDuration adds calendar months (clamped, Asia/Tehran
+// wall clock, host parity) then plain days.
+func AddCalendarDuration(t time.Time, months, days int) time.Time {
+	loc, err := time.LoadLocation("Asia/Tehran")
+	if err != nil {
+		loc = time.UTC
+	}
+	out := addMonthsClamped(t.In(loc), months)
+	return out.AddDate(0, 0, days)
+}
+
 func addMonthsClamped(t time.Time, months int) time.Time {
 	year, month, day := t.Date()
 	hour, min, sec := t.Clock()

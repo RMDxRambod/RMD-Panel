@@ -551,7 +551,7 @@ export default function AppLayout() {
             </Dropdown>
             <Dropdown trigger={['click']} menu={{ ...profileMenu, selectedKeys: [`theme:${mode}`] }} placement="bottomRight">
               <Button type="text" aria-label={username} title={username} style={{ display: 'flex', alignItems: 'center', gap: 8, height: 40, paddingInline: 6, maxWidth: mobile ? undefined : 240, minWidth: 0 }}>
-                <Avatar size={28} style={{ background: 'rgba(34,211,238,0.16)', color: 'var(--neon, #22d3ee)', fontWeight: 700, fontSize: 13, flex: 'none' }}>
+                <Avatar size={28} style={{ background: 'rgba(34,211,238,0.16)', color: 'var(--neon-text, #22d3ee)', fontWeight: 700, fontSize: 13, flex: 'none' }}>
                   {username.slice(0, 1).toUpperCase()}
                 </Avatar>
                 {!mobile && (

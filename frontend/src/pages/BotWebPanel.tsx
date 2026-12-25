@@ -114,6 +114,20 @@ export default function BotWebPanel() {
     shopDirty.current = true
     setShop((s) => ({ ...s, ...patch }))
   }
+  // The PAYG/product draft also lives HERE, not inside a tab page:
+  // switching tabs unmounts the page component, and a draft kept
+  // there was silently wiped and reseeded from the server. Kept at
+  // page level it survives tab switches until saved (the unsaved
+  // warnings say so); only a successful save clears it.
+  const [paygDraft, setPaygDraft] = useState<any>(null)
+  const [paygDirty, setPaygDirty] = useState(false)
+  useEffect(() => {
+    if (panel.data && !paygDirty) setPaygDraft(panel.data.payg ?? null)
+  }, [panel.data, paygDirty])
+  const setPaygDraftDirty = (next: any) => {
+    setPaygDirty(true)
+    setPaygDraft(next)
+  }
   const act = useMutation({
     mutationFn: (body: { action: string; data?: unknown; silent?: boolean }) =>
       post<{ ok: boolean; result: any; panel: Panel }>('/api/sales-panel', body),
@@ -222,7 +236,11 @@ export default function BotWebPanel() {
       />
     )
   const d = panel.data
-  const ctx: Ctx = { d, shop, set, saveShop, doAct, actAsync, busy: act.isPending, fa, L }
+  const ctx: Ctx = {
+    d, shop, set, saveShop, doAct, actAsync, busy: act.isPending, fa, L,
+    paygDraft, paygDirty, setPaygDraft: setPaygDraftDirty,
+    clearPaygDraft: (fresh: any) => { setPaygDirty(false); setPaygDraft(fresh ?? null) },
+  }
   const page = renderPage(key, ctx)
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
@@ -239,6 +257,10 @@ interface Ctx {
   d: Panel
   shop: Shop
   set: (patch: Shop) => void
+  paygDraft: any
+  paygDirty: boolean
+  setPaygDraft: (next: any) => void
+  clearPaygDraft: (fresh: any) => void
   saveShop: () => void
   doAct: (action: string, data?: unknown, onOk?: (r: { ok: boolean; result: any; panel: Panel }) => void) => void
   actAsync: (action: string, data?: unknown, silent?: boolean) => Promise<{ result: any; panel: Panel }>
@@ -291,6 +313,8 @@ function Num({ ctx, k, label, min, max, suffix }: { ctx: Ctx; k: string; label: 
         value={ctx.shop[k] === null || ctx.shop[k] === undefined ? null : Number(ctx.shop[k])}
         min={min}
         max={max}
+        step={1}
+        precision={0}
         addonAfter={suffix}
         style={{ width: '100%' }}
         onChange={(v) => ctx.set({ [k]: typeof v === 'number' ? v : null })}
@@ -304,10 +328,12 @@ function Toggle({ ctx, k, label, def = false }: { ctx: Ctx; k: string; label: st
   return (
     <Space>
       <Switch checked={v} onChange={(x) => ctx.set({ [k]: x })} aria-label={label} />
-      <button type="button" tabIndex={-1} onClick={() => ctx.set({ [k]: !v })}
-        style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}>
+      {/* Caption toggles for mouse users only: aria-hidden span, not
+          a second button — a screen reader gets ONE control (the
+          switch, with its label and state), not a stateless twin. */}
+      <span aria-hidden="true" onClick={() => ctx.set({ [k]: !v })} style={{ cursor: 'pointer' }}>
         <Typography.Text>{label}</Typography.Text>
-      </button>
+      </span>
     </Space>
   )
 }
@@ -747,10 +773,10 @@ function Users({ ctx }: { ctx: Ctx }) {
             />
           </Field>
           <Field label={L('Amount per user (Toman)', 'مبلغ هر کاربر (تومان)')}>
-            <InputNumber value={bulk.amount} min={0} onChange={(v) => setBulk({ ...bulk, amount: v ?? 0 })} />
+            <InputNumber value={bulk.amount} min={0} step={1} precision={0} onChange={(v) => setBulk({ ...bulk, amount: v ?? 0 })} />
           </Field>
           <Field label={L('Extend subscriptions (days)', 'تمدید اشتراک‌ها (روز)')}>
-            <InputNumber value={bulk.days} min={0} onChange={(v) => setBulk({ ...bulk, days: v ?? 0 })} />
+            <InputNumber value={bulk.days} min={0} step={1} precision={0} onChange={(v) => setBulk({ ...bulk, days: v ?? 0 })} />
           </Field>
           <Popconfirm
             title={L(
@@ -931,7 +957,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
               </Button>
             </Popconfirm>
             <Field label={L('Delay (hours)', 'تأخیر (ساعت)')}>
-              <InputNumber value={delay} min={0} onChange={(v) => setDelay(v ?? 0)} />
+              <InputNumber value={delay} min={0} step={1} precision={0} onChange={(v) => setDelay(v ?? 0)} />
             </Field>
             <Popconfirm
               title={delay <= 0
@@ -979,16 +1005,11 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
 // server values replace the local snapshot (never a stale one).
 function usePayg(ctx: Ctx) {
   const { message } = App.useApp()
-  const [payg, setPaygState] = useState<any>(null)
-  const dirty = useRef(false)
-  useEffect(() => {
-    if (ctx.d.payg && !dirty.current) setPaygState(ctx.d.payg)
-  }, [ctx.d.payg])
-  const p = payg ?? ctx.d.payg ?? {}
-  const setPayg = (next: any) => {
-    dirty.current = true
-    setPaygState(next)
-  }
+  // Draft state is page-level (see BotWebPanel): this hook is just
+  // the save orchestration over it, so a tab switch mid-edit keeps
+  // every product/PAYG change instead of reseeding from the server.
+  const p = ctx.paygDraft ?? ctx.d.payg ?? {}
+  const setPayg = ctx.setPaygDraft
   // One save for the whole card: shop fields first, then PAYG
   // fields. The two calls are reported as what they are — shop
   // saved + panel settings rejected is a partial save with the
@@ -1009,8 +1030,7 @@ function usePayg(ctx: Ctx) {
     }
     try {
       const r = await ctx.actAsync('save_payg', payload, true)
-      dirty.current = false
-      if (r.panel?.payg) setPaygState(r.panel.payg)
+      ctx.clearPaygDraft(r.panel?.payg ?? payload)
       void message.success(ctx.L('Saved', 'ذخیره شد'))
       return true
     } catch (e) {
@@ -1034,6 +1054,10 @@ function SalesMode({ ctx }: { ctx: Ctx }) {
       <SalesBotSection part="connection" />
       <Card title={L('Sell mode & pauses', 'حالت فروش و توقف‌ها')}>
         <Space orientation="vertical" size={14} style={{ width: '100%' }}>
+          {ctx.paygDirty && (
+            <Alert type="warning" showIcon
+              title={L('Unsaved panel/product changes — kept if you switch tabs; press “Save all” to apply them.', 'تغییرات پنل/محصول ذخیره نشده‌اند — با جابه‌جایی تب هم نگه داشته می‌شوند؛ برای اعمال «ذخیره همه» را بزنید.')} />
+          )}
           {grid(
             <>
               <Field label={L('Sell mode', 'حالت فروش')}>
@@ -1054,6 +1078,8 @@ function SalesMode({ ctx }: { ctx: Ctx }) {
                 <InputNumber
                   value={ctx.shop.pending_limit === null ? null : (ctx.shop.pending_limit ?? 3)}
                   min={0}
+                  step={1}
+                  precision={0}
                   status={ctx.shop.pending_limit === null ? 'error' : undefined}
                   style={{ width: '100%' }}
                   onChange={(v) => ctx.set({ pending_limit: typeof v === 'number' ? v : null })}
@@ -1100,7 +1126,7 @@ function Plans({ ctx }: { ctx: Ctx }) {
       <Card title={L('Bulk price change', 'تغییر گروهی قیمت')}>
         <Space wrap align="end">
           <Field label={L('Percent (+/-)', 'درصد (مثبت/منفی)')}>
-            <InputNumber value={percent} min={-90} max={500} onChange={(v) => setPercent(v ?? 0)} />
+            <InputNumber value={percent} min={-90} max={500} step={1} precision={0} onChange={(v) => setPercent(v ?? 0)} />
           </Field>
           <Space>
             <Switch checked={enabledOnly} onChange={setEnabledOnly} aria-label={L('Enabled plans only', 'فقط پلن‌های فعال')} />
@@ -1134,8 +1160,10 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
       <InputNumber
         value={p[k] === null || p[k] === undefined ? null : Number(p[k])}
         min={0}
-        status={p[k] === null ? 'error' : undefined}
-        aria-invalid={p[k] === null || undefined}
+        step={1}
+        precision={0}
+        status={p[k] === null || (typeof p[k] === 'number' && !Number.isInteger(p[k])) ? 'error' : undefined}
+        aria-invalid={p[k] === null || (typeof p[k] === 'number' && !Number.isInteger(p[k])) || undefined}
         style={{ width: '100%' }}
         {...localeNumberProps(ctx.fa)}
         onChange={(v) => setP({ [k]: typeof v === 'number' ? v : null })}
@@ -1145,7 +1173,9 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
   const numericKeys = ['panel_sales_cap', 'panel_min_balance', 'display_dns_price', 'fixed_hourly', 'user_hourly', 'min_charge']
   const numericError = numericKeys.some((k) => p[k] === null || p[k] === undefined)
     ? L('Fill every numeric field; clearing a field does not make it unlimited or zero.', 'همهٔ فیلدهای عددی را وارد کنید؛ خالی‌کردن فیلد آن را نامحدود یا صفر نمی‌کند.')
-    : ''
+    : numericKeys.some((k) => typeof p[k] !== 'number' || !Number.isInteger(p[k]) || p[k] < 0)
+      ? L('Amounts and the panel sales cap must be non-negative integers; decimal amounts are not accepted.', 'مبلغ‌ها و سقف فروش پنل باید عدد صحیح نامنفی باشند؛ مبلغ اعشاری پذیرفته نمی‌شود.')
+      : ''
   // Admin-defined panel products, in the backend's exact shape
   // (name, no per-product hourly price, PAYG has no traffic cap or
   // fixed price). Server rows are normalized on the way in:
@@ -1160,9 +1190,13 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
   }
   const [newProductMode, setNewProductMode] = useState<PanelBillingMode | null>(null)
   const [addingProduct, setAddingProduct] = useState(false)
-  // Product edits are a local draft until "Save all": the add flow
-  // and the buyer preview say so instead of implying a save.
-  const [productsDirty, setProductsDirty] = useState(false)
+  // Product edits are a draft until "Save all" (kept across tab
+  // switches at page level). Dirtiness is DERIVED from draft vs
+  // saved catalogue, so returning to this tab still warns instead
+  // of presenting the unsaved draft as the live catalogue.
+  const productsDirty =
+    JSON.stringify(products.map(serializePanelProduct)) !==
+    JSON.stringify(normalizePanelProducts(ctx.d.payg?.panel_products).map(serializePanelProduct))
   const addButtonRef = useRef<HTMLButtonElement | null>(null)
   const chooserRef = useRef<HTMLDivElement | null>(null)
   const productRefs = useRef<Record<string, HTMLDivElement | null>>({})
@@ -1170,7 +1204,6 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
     if (el) requestAnimationFrame(() => el.focus())
   }
   const setProducts = (next: PanelProduct[]) => {
-    setProductsDirty(true)
     setP({
       panel_products: next.map(serializePanelProduct),
       panel_products_set: true,
@@ -1208,13 +1241,19 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
                   value={x.duration_days} onChange={(v) => updProduct(x.id, { duration_days: v })} />
               </Field>
               <Field label={L('Fixed price (Toman)', 'قیمت ثابت (تومان)')}>
-                <InputNumber value={x.price} min={0} max={PANEL_PRODUCT_LIMITS.price} status={x.price === null || x.price <= 0 ? 'error' : undefined}
-                  aria-invalid={x.price === null || x.price <= 0 || undefined}
+                <InputNumber value={x.price} min={0} max={PANEL_PRODUCT_LIMITS.price} step={1} precision={0}
+                  status={x.price === null || x.price <= 0 || !Number.isInteger(x.price) ? 'error' : undefined}
+                  aria-invalid={x.price === null || x.price <= 0 || !Number.isInteger(x.price) || undefined}
                   style={{ width: '100%' }} {...localeNumberProps(ctx.fa)}
                   onChange={(v) => updProduct(x.id, { price: typeof v === 'number' ? v : null })} />
                 {(x.price === null || x.price <= 0) && (
                   <Typography.Text type="danger" style={{ fontSize: 12 }}>
                     {L('A Manual product needs a fixed price above zero; clearing it does not make it free.', 'محصول دستی قیمت ثابت بالای صفر می‌خواهد؛ خالی‌کردن قیمت آن را رایگان نمی‌کند.')}
+                  </Typography.Text>
+                )}
+                {x.price !== null && x.price > 0 && !Number.isInteger(x.price) && (
+                  <Typography.Text type="danger" role="alert" style={{ fontSize: 12 }}>
+                    {L('Price must be a whole number of Toman; a decimal price is not accepted.', 'قیمت باید عدد صحیح تومان باشد؛ قیمت اعشاری پذیرفته نمی‌شود.')}
                   </Typography.Text>
                 )}
               </Field>
@@ -1263,12 +1302,11 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
     // panel_products_set the backend treats a lone legacy product
     // as the old global offer and overwrites its duration/user cap
     // from the legacy fields, silently discarding product edits.
-    const ok = await saveAll({
+    await saveAll({
       ...p,
       panel_products: products.map(serializePanelProduct),
       panel_products_set: true,
     })
-    if (ok) setProductsDirty(false)
   }
   const enabledProducts = products.filter((x) => x.enabled)
   return (
@@ -1285,6 +1323,10 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
           </Descriptions.Item>
           <Descriptions.Item label={L('Free trial', 'تست رایگان')}>{L(`${fmt(ctx.fa, trialDays)} day(s) · up to ${fmt(ctx.fa, trialUsers)} users`, `${fmt(ctx.fa, trialDays)} روز · حداکثر ${fmt(ctx.fa, trialUsers)} کاربر`)}</Descriptions.Item>
         </Descriptions>
+        {ctx.paygDirty && !productsDirty && (
+          <Alert type="warning" showIcon
+            title={L('Unsaved panel settings — kept if you switch tabs; press “Save all” to apply them.', 'تنظیمات پنل ذخیره نشده‌اند — با جابه‌جایی تب هم نگه داشته می‌شوند؛ برای اعمال «ذخیره همه» را بزنید.')} />
+        )}
         {grid(
           <>
             {num('panel_sales_cap', L('Panel sales cap (0 = unlimited)', 'سقف فروش پنل (۰ = نامحدود)'))}
@@ -1328,7 +1370,7 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
               type="warning"
               showIcon
               style={{ marginTop: 10 }}
-              title={L('Unsaved product changes — buyers still see the saved catalogue until you press “Save all”.', 'تغییرات محصول ذخیره نشده‌اند — تا «ذخیره همه» را نزنید، خریدار همان کاتالوگ ذخیره‌شده را می‌بیند.')}
+              title={L('Unsaved product changes — kept if you switch tabs; buyers still see the saved catalogue until you press “Save all”.', 'تغییرات محصول ذخیره نشده‌اند — با جابه‌جایی تب هم نگه داشته می‌شوند؛ تا «ذخیره همه» را نزنید، خریدار همان کاتالوگ ذخیره‌شده را می‌بیند.')}
             />
           )}
           <Space orientation="vertical" size={12} style={{ width: '100%', marginTop: 12 }}>
@@ -1350,10 +1392,9 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
                     onChange={(v) => updProduct(x.id, { enabled: v })}
                     aria-label={`${L('Product enabled', 'فعال بودن محصول')}: ${productLabel(x)}`}
                   />
-                  <button type="button" tabIndex={-1} onClick={() => updProduct(x.id, { enabled: !x.enabled })}
-                    style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}>
+                  <span aria-hidden="true" onClick={() => updProduct(x.id, { enabled: !x.enabled })} style={{ cursor: 'pointer' }}>
                     <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
-                  </button>
+                  </span>
                   <Popconfirm
                     title={L(`Delete product “${productLabel(x)}”?`, `محصول «${productLabel(x)}» حذف شود؟`)}
                     description={L('It leaves the draft now and the catalogue on “Save all”; panels already sold keep working.', 'همین حالا از پیش‌نویس و با «ذخیره همه» از کاتالوگ حذف می‌شود؛ پنل‌های فروخته‌شده سر جایشان می‌مانند.')}
@@ -1672,7 +1713,7 @@ function Wallet({ ctx }: { ctx: Ctx }) {
             <InputNumber value={userId} onChange={setUserId} style={{ width: '100%', maxWidth: 200 }} />
           </Field>
           <Field label={L('Delta (Toman, +/-)', 'مبلغ تغییر (تومان، +/-)')}>
-            <InputNumber value={delta} onChange={(v) => setDelta(v ?? 0)} style={{ width: '100%', maxWidth: 200 }} />
+            <InputNumber value={delta} step={1} precision={0} onChange={(v) => setDelta(v ?? 0)} style={{ width: '100%', maxWidth: 200 }} />
           </Field>
           <Popconfirm
             title={L(
@@ -1767,7 +1808,7 @@ function Discount({ ctx }: { ctx: Ctx }) {
             />
           </Field>
           <Field label={L('Value', 'مقدار')}>
-            <InputNumber value={coupon.value} min={1} max={coupon.kind === 'percent' ? 100 : undefined} onChange={(v) => setCoupon({ ...coupon, value: coupon.kind === 'percent' ? Math.min(v ?? 0, 100) : (v ?? 0) })} />
+            <InputNumber value={coupon.value} min={1} step={1} precision={0} max={coupon.kind === 'percent' ? 100 : undefined} onChange={(v) => setCoupon({ ...coupon, value: coupon.kind === 'percent' ? Math.min(v ?? 0, 100) : (v ?? 0) })} />
           </Field>
           <Field
             label={L('Max uses (minimum 1)', 'سقف استفاده (حداقل ۱)')}
@@ -1776,7 +1817,7 @@ function Discount({ ctx }: { ctx: Ctx }) {
               'صفر نامحدود نیست؛ سرور آن را ۱ ذخیره می‌کند. برای استفادهٔ زیاد، عدد بزرگ وارد کنید.',
             )}
           >
-            <InputNumber value={coupon.max_uses ?? 1} min={1} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 1 })} />
+            <InputNumber value={coupon.max_uses ?? 1} min={1} step={1} precision={0} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 1 })} />
           </Field>
           <Button type="primary" loading={ctx.busy} disabled={!coupon.code || ctx.busy || (coupon.kind === 'percent' && coupon.value > 100)} onClick={() => ctx.doAct('coupon_save', { ...coupon, max_uses: Math.max(1, Number(coupon.max_uses ?? 1)) }, () => setCoupon({ code: '', kind: 'percent', value: 10, max_uses: 1, enabled: true }))}>
             {L('Save code', 'ذخیره کد')}
@@ -2225,7 +2266,6 @@ const TEXT_CATALOG: Array<[string, string, string]> = [
   ['wallet_intro', 'Wallet intro', 'مقدمهٔ کیف پول'],
   ['mysubs_intro', 'My subscriptions intro', 'مقدمهٔ اشتراک‌های من'],
   ['orders_intro', 'Orders intro', 'مقدمهٔ سفارش‌ها'],
-  ['tariff_intro', 'Tariff intro', 'مقدمهٔ تعرفه‌ها'],
   ['education_intro', 'Education intro', 'مقدمهٔ آموزش'],
   ['referral_intro', 'Referral intro', 'مقدمهٔ زیرمجموعه‌گیری'],
   ['panel_intro', 'Panel intro', 'مقدمهٔ پنل'],
@@ -2302,8 +2342,13 @@ function LayoutPage({ ctx, kind, hideSave }: { ctx: Ctx; kind: 'menu' | 'profile
   const items = kind === 'menu' ? MENU_ITEMS : PROFILE_ITEMS
   const layoutKey = kind === 'menu' ? 'menu_layout' : 'profile_layout'
   const layout = ctx.shop[layoutKey] ?? {}
-  const order: string[] = layout.order?.length ? layout.order : items.map(([k]) => k)
-  const hidden: string[] = layout.hidden ?? []
+  // Silently drop unknown keys from a stored layout (e.g. the
+  // removed pricing button) so an old layout never breaks or
+  // resurrects a dead entry.
+  const known = new Set(items.map(([k]) => k))
+  const storedOrder: string[] = (layout.order ?? []).filter((k: string) => known.has(k))
+  const order: string[] = storedOrder.length ? storedOrder : items.map(([k]) => k)
+  const hidden: string[] = (layout.hidden ?? []).filter((k: string) => known.has(k))
   const labelOf = (k: string) => {
     const it = items.find(([x]) => x === k)
     return it ? (fa ? it[2] : it[1]) : k
@@ -2564,7 +2609,6 @@ const BANNER_SECTIONS: Array<[string, string, string]> = [
   ['mysubs', 'My subscriptions', 'اشتراک‌های من'],
   ['wallet', 'Wallet', 'کیف پول'],
   ['referral', 'Referral', 'زیرمجموعه‌گیری'],
-  ['tariff', 'Tariff', 'تعرفه'],
   ['education', 'Education', 'آموزش'],
   ['support', 'Support', 'پشتیبانی'],
   ['faq', 'FAQ', 'سؤالات متداول'],

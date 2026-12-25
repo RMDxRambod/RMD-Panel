@@ -120,7 +120,9 @@ test('9. one save per card; payg state refreshed after save', () => {
   assert.doesNotMatch(bot, /Save sell mode|Save panel pricing|Save alert/)
   assert.match(bot, /await ctx\.actAsync\('save_shop', ctx\.shop, true\)/)
   assert.match(bot, /const r = await ctx\.actAsync\('save_payg', payload, true\)/)
-  assert.match(bot, /if \(r\.panel\?\.payg\) setPaygState\(r\.panel\.payg\)/)
+  // Round 17: draft is page-level; a successful save reseeds it
+  // from the fresh server payg and clears the dirty flag.
+  assert.match(bot, /ctx\.clearPaygDraft\(r\.panel\?\.payg \?\? payload\)/)
 })
 
 test('10. load failures show retry alerts, counters are dashes', () => {

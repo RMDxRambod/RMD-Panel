@@ -2912,8 +2912,13 @@ flock -w 240 9 || exit 1
 # reinstall installs the latest binary anyway, and its applier
 # queues the update unit afterwards for anything still staged.
 MODE=update
-if { [ -f "${REINSTALL_REQ}" ] && [ ! -L "${REINSTALL_REQ}" ]; } \
-    || { [ -f "${REINSTALL_PROC}" ] && [ ! -L "${REINSTALL_PROC}" ]; }; then
+# Round 17: ANY request/processing entry (symlink, FIFO, corrupt
+# file) goes to the Go applier, which parks it as .bad with an
+# honest result when it can. The old regular-file-only gate left
+# a planted symlink in place while the .path unit's PathExists
+# re-ran this helper in a tight loop forever.
+if [ -e "${REINSTALL_REQ}" ] || [ -L "${REINSTALL_REQ}" ] \
+    || [ -e "${REINSTALL_PROC}" ] || [ -L "${REINSTALL_PROC}" ]; then
     MODE=reinstall
 elif [ ! -f "${META}" ]; then
     exit 0
@@ -3006,15 +3011,23 @@ HELPER
     # of a panel reinstall writes (this instance's units, the rmd
     # CLI, the instance system user); nothing else is writable.
     # TimeoutStartSec=2400 (round 16): worst case is flock wait
-    # 240s + installer download 180s + reinstall run 1500s +
-    # queue/health tail -- the old 1800s could kill a healthy
-    # panel reinstall that had queued behind a manual operation.
+    # 240s + installer+SHA256SUMS download 180s (one deadline,
+    # round 17) + reinstall run 1500s + staged-update queue 15s
+    # + tail -- the old 1800s could kill a healthy panel
+    # reinstall that had queued behind a manual operation.
+    # StartLimit (round 17): a permanently failing helper (bad
+    # checksum record, unsafe lock, unparkable request) must not
+    # hot-loop on the .path unit's PathExists; 10 starts per
+    # 10 minutes bounds it while legitimate update+reinstall
+    # sequences stay well under the burst.
     unit_tmp="$(mktemp "$(dirname "${INST_UPDATE_UNIT_FILE}")/.unit.XXXXXX")" \
         || die "یونیت آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
     cat > "${unit_tmp}" <<EOF
 [Unit]
 Description=RMD NODE ${INST_NAME} automatic staged update / panel reinstall
 After=network.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
 
 [Service]
 Type=oneshot
@@ -4827,7 +4840,11 @@ EOF_REINSTALL_DISK
               "$(instance_data_fs_dir)/update-staged.json.failed" \
               "$(instance_data_fs_dir)/reinstall-request.json" \
               "$(instance_data_fs_dir)/reinstall-request.json.processing" \
-              "$(instance_data_fs_dir)/reinstall-result.json"
+              "$(instance_data_fs_dir)/reinstall-request.json.bad" \
+              "$(instance_data_fs_dir)/reinstall-request.json.processing.bad" \
+              "$(instance_data_fs_dir)/reinstall-result.json" \
+              "$(instance_data_fs_dir)"/reinstall-result-*.json \
+              "$(instance_data_fs_dir)/reinstall-cooldown.json"
     fi
     enable_or_warn "${INST_UPDATE_PATH_UNIT}"
     enable_or_warn "${INST_UPDATE_UNIT}"
@@ -6667,7 +6684,11 @@ cmd_uninstall() {
               "$(instance_data_fs_dir)/update-staged.json.failed" \
               "$(instance_data_fs_dir)/reinstall-request.json" \
               "$(instance_data_fs_dir)/reinstall-request.json.processing" \
-              "$(instance_data_fs_dir)/reinstall-result.json"
+              "$(instance_data_fs_dir)/reinstall-request.json.bad" \
+              "$(instance_data_fs_dir)/reinstall-request.json.processing.bad" \
+              "$(instance_data_fs_dir)/reinstall-result.json" \
+              "$(instance_data_fs_dir)"/reinstall-result-*.json \
+              "$(instance_data_fs_dir)/reinstall-cooldown.json"
         for i in "${!PANEL_NAMES[@]}"; do
             scrub_panel_join_code "${PANEL_NAMES[$i]}"
         done

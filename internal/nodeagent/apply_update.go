@@ -42,6 +42,7 @@ type stagedUpdateApplier struct {
 
 func defaultUpdateRunner(ctx context.Context, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
+	prepareCommandKill(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %w (%s)", name, strings.Join(args, " "),

@@ -23,7 +23,6 @@ import { PageHeader, StatusPill } from '../components/ui'
 import { profileLabel, useRole } from '../lib/panel'
 import { fmtDate, fmtDateTime, fmtNum } from '../lib/locale'
 import CopyButton from '../components/CopyButton'
-import { useMode } from '../theme'
 import ClientFormModal from './clients/ClientFormModal'
 import { KNOWN, NON_GAMING_KEYS } from './policyMeta'
 import { copyText, expiryDate, formatBytes, isProbablyIP, lastSeenDate, linksFor, statusOf, type Status } from './clients/helpers'
@@ -63,7 +62,6 @@ function Expiry({ c }: { c: ClientRow }) {
 
 function Traffic({ c }: { c: ClientRow }) {
   const { t, i18n } = useTranslation()
-  const { neon } = useMode()
   const used = c.traffic_used_bytes > 0 ? c.traffic_used_bytes : 0
   const limit = c.traffic_limit_gb > 0 ? c.traffic_limit_gb : 0
   const next = c.next_traffic_reset ? new Date(c.next_traffic_reset) : null
@@ -83,7 +81,7 @@ function Traffic({ c }: { c: ClientRow }) {
           size="small"
           showInfo={false}
           status={c.quota_exceeded ? 'exception' : 'normal'}
-          strokeColor={c.quota_exceeded ? undefined : pct >= 80 ? '#f59e0b' : neon}
+          strokeColor={c.quota_exceeded ? undefined : pct >= 80 ? '#f59e0b' : 'var(--neon-text, #22d3ee)'}
           style={{ margin: '2px 0 0', lineHeight: 1 }}
         />
       )}

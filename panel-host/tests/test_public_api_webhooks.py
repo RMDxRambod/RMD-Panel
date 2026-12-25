@@ -663,5 +663,49 @@ class ResellerThemeTest(ApiBase):
         self.assertNotIn("OTHER-SECRET", self.sub_page())
 
 
+class RestClientDurationCapTest(ApiBase):
+    """REST user duration cap matches the server panel
+    (service.MaxValidityDays = 36500), not the old 3650."""
+
+    def test_create_at_36500_days_and_reject_36501(self):
+        self.assertEqual(panel_app.REST_MAX_DAYS, 36500)
+        auth = self.auth()
+        resp = self.client.post_json("/api/v1/clients", {
+            "username": "longlived", "days": 36500,
+            "max_clients": 1}, headers=auth)
+        self.assertEqual(resp["status"], 201, resp["body"])
+        conn = self.db()
+        row = conn.execute(
+            "SELECT expires_at FROM node_users "
+            "WHERE username='longlived'").fetchone()
+        conn.close()
+        self.assertEqual(
+            row["expires_at"],
+            self.clock[0] + 36500 * 86400)
+        resp = self.client.post_json("/api/v1/clients", {
+            "username": "toolong", "days": 36501,
+            "max_clients": 1}, headers=auth)
+        self.assertEqual(resp["status"], 400, resp["body"])
+        self.assertIn("36500", resp["body"])
+        conn = self.db()
+        row = conn.execute(
+            "SELECT id FROM node_users WHERE username='toolong'"
+        ).fetchone()
+        conn.close()
+        self.assertIsNone(row)
+
+    def test_update_days_to_add_at_cap(self):
+        auth = self.auth()
+        resp = self.client.request(
+            "PUT", "/api/v1/clients/user1",
+            json_body={"days_to_add": 36500}, headers=auth)
+        self.assertEqual(resp["status"], 200, resp["body"])
+        resp = self.client.request(
+            "PUT", "/api/v1/clients/user1",
+            json_body={"days_to_add": 36501}, headers=auth)
+        self.assertEqual(resp["status"], 400, resp["body"])
+        self.assertIn("36500", resp["body"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1322,7 +1322,7 @@ const portalPageHTML = `<!DOCTYPE html>
         <div>
           <div class="label">{{.T.LabelUUID}}</div>
           <div class="copy-row">
-            <span class="copy-row-val">{{.UUID}}</span>
+            <span class="copy-row-val" title="{{.UUID}}">{{.UUID}}</span>
             <button type="button" class="copy-btn" data-copy="{{.UUID}}" data-copied="{{.T.CopiedUUID}}">{{.T.BtnCopy}}</button>
           </div>
         </div>

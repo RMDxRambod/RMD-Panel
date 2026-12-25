@@ -197,9 +197,11 @@ class GatewaySettleTest(HostBase):
 
 
 class TrialUnlimitedTest(HostBase):
-    """5: cleared expiry = unlimited trial, never PAYG/suspend."""
+    """5: parity — a trial without an end is NOT unlimited
+    free; it converts to PAYG (no back-billing, no data loss)
+    and clearing the expiry never mints one."""
 
-    def test_null_trial_ends_never_converts(self):
+    def test_null_trial_ends_converts_to_payg(self):
         rid = self.make_reseller()
         now = self.clock[0]
         conn = self.conn()
@@ -213,14 +215,15 @@ class TrialUnlimitedTest(HostBase):
         wallet = master.bill_reseller_wallet(
             conn, rid, now + 30 * 86400)
         conn.commit()
-        self.assertEqual(wallet["billing_mode"], "trial")
+        self.assertEqual(wallet["billing_mode"], "payg")
+        self.assertEqual(wallet["balance_micro"], 0)
         reseller = master.get_reseller(conn, rid)
         _w, active = master.reseller_wallet_state(
             conn, reseller, now + 30 * 86400)
-        self.assertTrue(active)
+        self.assertFalse(active)
         conn.close()
 
-    def test_clearing_expiry_in_edit_keeps_trial(self):
+    def test_clearing_expiry_in_edit_keeps_trial_end(self):
         rid = self.make_reseller()
         now = self.clock[0]
         conn = self.conn()
@@ -248,14 +251,15 @@ class TrialUnlimitedTest(HostBase):
         wallet = self.db(
             "SELECT * FROM reseller_wallets WHERE reseller_id=?",
             (rid,))[0]
-        self.assertIsNone(wallet["trial_ends_at"])
-        self.assertEqual(wallet["suspended"], 0)
+        # The previous trial end survives the cleared field:
+        # no unlimited free trial was created.
+        self.assertEqual(wallet["trial_ends_at"], now + 86400)
         self.clock[0] += 30 * 86400
         conn = self.conn()
         wallet2 = master.bill_reseller_wallet(
             conn, rid, self.clock[0])
         conn.commit(); conn.close()
-        self.assertEqual(wallet2["billing_mode"], "trial")
+        self.assertEqual(wallet2["billing_mode"], "payg")
 
 
 class UpdateCheckTest(HostBase):

@@ -88,6 +88,9 @@ type panelConnection struct {
 	// a directive that was refused without replacing the stored
 	// state of the request still in flight (see reinstall.go).
 	reinstallTransient *ReinstallStatus
+	// benchmarkTransient is the same one-shot shape for a refused
+	// benchmark directive (see benchmark.go).
+	benchmarkTransient *BenchmarkResult
 	// defaultTenantKey is this panel's default tenant (internal key)
 	// for unknown source addresses, or "".
 	defaultTenantKey string

@@ -25,7 +25,9 @@ const (
 	ScopeClientsWrite   = "clients:write"
 	ScopeResellersWrite = "resellers:write"
 	ScopeWalletWrite    = "wallet:write"
+	ScopeOrdersRead     = "orders:read"
 	ScopeOrdersWrite    = "orders:write"
+	ScopeTicketsRead    = "tickets:read"
 	ScopeTicketsWrite   = "tickets:write"
 	ScopeNodesWrite     = "nodes:write"
 	ScopeWebhooksWrite  = "webhooks:write"
@@ -36,7 +38,8 @@ const (
 
 var AllScopes = []string{
 	ScopeRead, ScopeClientsWrite, ScopeResellersWrite, ScopeWalletWrite,
-	ScopeOrdersWrite, ScopeTicketsWrite, ScopeNodesWrite,
+	ScopeOrdersRead, ScopeOrdersWrite, ScopeTicketsRead, ScopeTicketsWrite,
+	ScopeNodesWrite,
 	ScopeWebhooksWrite, ScopeCacheWrite, ScopePoliciesWrite, ScopeAdmin,
 }
 
@@ -128,6 +131,12 @@ func RequiredScope(method, path string) string {
 		if resource == "api-key" || resource == "backup" {
 			return ScopeAdmin
 		}
+		if resource == "orders" {
+			return ScopeOrdersRead
+		}
+		if resource == "tickets" {
+			return ScopeTicketsRead
+		}
 		return ScopeRead
 	}
 	if writeScope != "" {
@@ -143,6 +152,14 @@ func Allowed(scopes []string, method, path string) bool {
 	want := RequiredScope(method, path)
 	if HasScope(scopes, want) {
 		return true
+	}
+	// Host parity: blanket read, the resource read scope, or
+	// its write scope may read orders/tickets.
+	if want == ScopeOrdersRead {
+		return HasScope(scopes, ScopeRead) || HasScope(scopes, ScopeOrdersWrite)
+	}
+	if want == ScopeTicketsRead {
+		return HasScope(scopes, ScopeRead) || HasScope(scopes, ScopeTicketsWrite)
 	}
 	if want == ScopeRead {
 		rest := path
@@ -195,11 +212,15 @@ func GenerateSecret() string {
 // --- per-key rate limiter (fixed minute window) ---------------------
 
 const (
-	DefaultRatePerMin = 300
+	DefaultRatePerMin = 120
 	MasterRatePerMin  = 1200
 	// MaxRatePerMin caps a scoped key's budget: a stored
 	// rate_per_min of e.g. 2^31 used to be effectively unlimited.
-	MaxRatePerMin = 10000
+	MaxRatePerMin = 100000
+	// UnlimitedRate is the limiter sentinel for an explicitly
+	// unlimited key (rate_per_min 0 at create/PATCH). A stored
+	// legacy 0 still means DefaultRatePerMin.
+	UnlimitedRate = -1
 	// FailedAuthPerMin caps failed authentication attempts per
 	// peer IP per minute (credential guessing brake). Only
 	// failures count, so a valid user behind shared NAT is not
@@ -231,6 +252,14 @@ const (
 	authFailOverflowKey = "authfail:__overflow__"
 	rateOverflowKey     = "__overflow__"
 )
+
+// KeyRateLimit resolves a stored key rate to a limiter budget.
+func KeyRateLimit(unlimited bool, rate int) int {
+	if unlimited {
+		return UnlimitedRate
+	}
+	return rate
+}
 
 // Limiter is a process-wide fixed-window limiter keyed by API key id
 // ("master" for the legacy key). Windows are per key, so one noisy
@@ -270,8 +299,12 @@ func (l *Limiter) sweepLocked(now time.Time) {
 
 // Allow consumes one request for keyID. It returns the limit, the
 // remaining allowance after this request, and the window reset time.
-// limit<=0 means the default.
+// limit==0 means the default; UnlimitedRate never blocks and
+// reports limit/remaining 0 like the host panel.
 func (l *Limiter) Allow(keyID string, limit int) (bool, int, int, time.Time) {
+	if limit == UnlimitedRate {
+		return true, 0, 0, l.now().Add(time.Minute)
+	}
 	if limit <= 0 {
 		limit = DefaultRatePerMin
 	}

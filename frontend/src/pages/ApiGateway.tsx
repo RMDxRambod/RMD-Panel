@@ -836,10 +836,9 @@ function WebhooksCard() {
           </div>
           <Space>
             <Switch checked={editEnabled} onChange={setEditEnabled} aria-label={L('Enabled', 'فعال')} />
-            <button type="button" tabIndex={-1} onClick={() => setEditEnabled(!editEnabled)}
-              style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}>
+            <span aria-hidden="true" onClick={() => setEditEnabled(!editEnabled)} style={{ cursor: 'pointer' }}>
               <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
-            </button>
+            </span>
           </Space>
         </Space>
       </Modal>

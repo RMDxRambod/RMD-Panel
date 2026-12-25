@@ -34,6 +34,15 @@ func TestNormalizeAllowedIP(t *testing.T) {
 		{"upper-case v6 is lower-cased", "2001:DB8::AB", "2001:db8::ab"},
 		{"expanded v6 is compressed", "2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"},
 		{"v6 loopback", "::1", "::1"},
+		// Round 17 decision: private/loopback/CGNAT/link-local stay
+		// valid (LAN node, local client, carrier NAT); only
+		// never-a-peer addresses are refused (reject table below).
+		{"private v4", "192.168.1.20", "192.168.1.20"},
+		{"private v4 10/8", "10.0.0.7", "10.0.0.7"},
+		{"loopback v4", "127.0.0.1", "127.0.0.1"},
+		{"cgnat", "100.64.1.2", "100.64.1.2"},
+		{"link-local v4", "169.254.1.2", "169.254.1.2"},
+		{"unique-local v6", "fd00::1", "fd00::1"},
 
 		// Empty means "no address on file", which both UpdateClient and SetClientIP
 		// rely on to clear the list. It is not an error.
@@ -73,6 +82,13 @@ func TestNormalizeAllowedIPRejects(t *testing.T) {
 		{"too many v6 groups", "2001:db8::1::2"},
 		{"a stray quote from a copy-paste", `"203.0.113.9"`},
 		{"a URL", "https://203.0.113.9"},
+		// Round 17: never a DNS query source.
+		{"unspecified v4", "0.0.0.0"},
+		{"unspecified v6", "::"},
+		{"multicast v4", "224.0.0.1"},
+		{"multicast v6", "ff02::1"},
+		{"broadcast", "255.255.255.255"},
+		{"reserved 240/4", "240.0.0.1"},
 	}
 
 	for _, tc := range tests {

@@ -105,7 +105,10 @@ func reinstallMessageFor(g *database.Gateway, state string) string {
 // can be reinstalled from the panel. The internal default node
 // runs inside this panel process — it has no button and no action.
 func canReinstallGateway(g *database.Gateway) bool {
-	return g != nil && !isInternalGateway(g) &&
+	// Round 17: a disabled gateway offers no reinstall either —
+	// reinstalling/rotating a node the owner switched off must
+	// not resurrect service behind the disable.
+	return g != nil && !isInternalGateway(g) && g.Enabled &&
 		g.ApprovalStatus == database.GatewayApproved &&
 		g.CredentialHash != ""
 }
@@ -159,6 +162,9 @@ func (ws *WebServer) requestGatewayReinstall(g *database.Gateway, newToken bool,
 	if g.ApprovalStatus != database.GatewayApproved || g.CredentialHash == "" {
 		return fmt.Errorf("نصب مجدد فقط برای نودی است که وصل و در پنل تأیید شده باشد؛ این نود هنوز تأیید نشده است و چیزی تغییر نکرد")
 	}
+	if !g.Enabled {
+		return fmt.Errorf("این نود غیرفعال است؛ اول آن را فعال کنید، بعد نصب مجدد بخواهید. چیزی تغییر نکرد")
+	}
 	if reinstallActive(g, now) {
 		return fmt.Errorf("نصب مجدد این نود همین حالا در حال انجام است؛ درخواست تازه‌ای ثبت نشد. تا گزارش پایانی نود صبر کنید")
 	}
@@ -183,8 +189,19 @@ func (ws *WebServer) requestGatewayReinstall(g *database.Gateway, newToken bool,
 // so a lost response can never reinstall twice, and a node that
 // only comes back after the expiry reports the honest failure
 // itself. Terminal requests are never re-delivered.
-func reinstallDirective(g *database.Gateway) map[string]any {
-	if g == nil || g.ReinstallID == "" {
+func reinstallDirective(g *database.Gateway, now int64) map[string]any {
+	if g == nil || g.ReinstallID == "" || !g.Enabled {
+		// A gateway disabled after the request was stored does
+		// not receive the directive until re-enabled (round 17).
+		return nil
+	}
+	// Round 17: expiry is enforced panel-side too. An expired
+	// pending request is never delivered (the old code re-sent it
+	// forever and left expiry to the node); a running request is
+	// already picked up, so its directive keeps riding until the
+	// terminal report or the running deadline.
+	if g.ReinstallState == "pending" && g.ReinstallExpiresAt > 0 &&
+		now > g.ReinstallExpiresAt {
 		return nil
 	}
 	switch g.ReinstallState {
@@ -241,18 +258,35 @@ func applyReinstallReport(g *database.Gateway, rep *nodeReinstallReport, now int
 	// terminal report is final.
 	switch g.ReinstallState {
 	case "pending":
-		// any reported state may land (a fast failure may skip
-		// the running report entirely)
+		// Round 17: an expired pending request accepts no report
+		// (expiry is panel-enforced, not node-trusted), and
+		// "succeeded" must pass through running — a success claim
+		// for a request the node never reported starting is not
+		// believed. A fast failure/rollback may still skip the
+		// running report.
+		if g.ReinstallExpiresAt > 0 && now > g.ReinstallExpiresAt {
+			return false
+		}
+		if state == "succeeded" {
+			return false
+		}
 	case "running":
 		if state == "running" {
-			// Still running: refresh the deadline only when the
-			// message actually changed, so identical heartbeats
-			// do not force a save every 30s.
+			// Still running: every heartbeat report refreshes the
+			// running deadline (round 17). The old code refreshed
+			// only on a message change, so a live node reporting
+			// the same running line read "unknown" after the
+			// deadline. Identical reports inside a minute do not
+			// force a save; the deadline is 45 minutes, so a
+			// minute-granular refresh is plenty.
 			msg := sanitizeReinstallMessage(rep.Message)
-			if msg == "" || msg == g.ReinstallMessage {
+			if (msg == "" || msg == g.ReinstallMessage) &&
+				now-g.ReinstallUpdatedAt < 60 {
 				return false
 			}
-			g.ReinstallMessage = msg
+			if msg != "" {
+				g.ReinstallMessage = msg
+			}
 			g.ReinstallUpdatedAt = now
 			return true
 		}

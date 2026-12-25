@@ -14,6 +14,12 @@ func openInstanceLockFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 }
 
+// openInstanceLockProbe: read-only probe of an existing lock
+// file (round 17); see instance_lock_unix.go.
+func openInstanceLockProbe(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY, 0)
+}
+
 func verifyInstanceLockFile(f *os.File, path string) error {
 	info, err := f.Stat()
 	if err != nil {

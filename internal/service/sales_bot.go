@@ -35,8 +35,9 @@ type SalesPlan struct {
 	LabelFA      string  `json:"label_fa,omitempty"`
 	LabelEN      string  `json:"label_en,omitempty"`
 	ProfilePlan  string  `json:"profile_plan"` // gaming only (legacy social/combined migrate to gaming on load)
-	Days         int     `json:"days"`         // 0 = lifetime
-	TrafficGB    float64 `json:"traffic_gb"`   // 0 = unlimited
+	Days         int     `json:"days"`         // extra days; 0+0 months = lifetime
+	Months       int     `json:"duration_months,omitempty"`
+	TrafficGB    float64 `json:"traffic_gb"` // 0 = unlimited
 	TrafficReset string  `json:"quota_reset_cycle,omitempty"`
 	Price        int64   `json:"price"` // as the operator prices (e.g. تومان)
 	Currency     string  `json:"currency,omitempty"`
@@ -124,7 +125,7 @@ func ValidateSalesPlans(plans []SalesPlan, allowed []string) ([]SalesPlan, error
 				return nil, fmt.Errorf("%w: sales plan %q uses %q", ErrProfileNotAllowed, p.ID, p.ProfilePlan)
 			}
 		}
-		if p.Days < 0 || p.Days > 3650 || p.TrafficGB < 0 || p.TrafficGB > 100000 || p.Price < 0 || p.Price > 1000000000000 {
+		if p.Days < 0 || p.Days > 3650 || p.Months < 0 || p.Months > 120 || p.TrafficGB < 0 || p.TrafficGB > 1000000000 || p.Price < 0 || p.Price > 1000000000000 {
 			return nil, fmt.Errorf("sales plan %q days/traffic/price out of range", p.ID)
 		}
 		if p.Enabled && p.Price <= 0 {

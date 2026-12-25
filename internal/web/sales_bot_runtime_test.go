@@ -1020,7 +1020,7 @@ func TestSalesBotScrubParityAndCards(t *testing.T) {
 	sub := &salesBotSubscription{TelegramUserID: 222, PanelClientID: client.ID,
 		Profile: "combined", ExpiresAt: client.ExpiresAt.Unix()}
 	fake.reset()
-	if err := rt.sendDelivery(222, "fa", "sub_ready", "combined", 30, 50, sub, client); err != nil {
+	if err := rt.sendDelivery(222, "fa", "sub_ready", "combined", 0, 30, 50, sub, client); err != nil {
 		t.Fatal(err)
 	}
 	text = fake.lastTextTo(222)

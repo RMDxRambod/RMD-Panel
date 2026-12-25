@@ -41,7 +41,7 @@ class SellModeTest(DnsSalesTest):
         bot.process_update(cb(111, "ds:rules:accept"))
         self.assertIn("🛒 خرید اشتراک DNS", self.buttons())
         bot.process_update(cb(111, "ds:buy"))
-        self.assertIn("🛒 خرید اشتراک", self.buttons())
+        self.assertIn("🎮 خرید اشتراک DNS", self.buttons())
         self.assertIn("👑 خرید پنل", self.buttons())
 
     def test_dns_only_hides_and_rejects_panel(self):
@@ -78,7 +78,7 @@ class SellModeTest(DnsSalesTest):
         self.set_mode("panel")
         bot.process_update(cb(111, "ds:rules:accept"))
         bot.process_update(cb(111, "ds:buy"))
-        self.assertNotIn("🛒 خرید اشتراک", self.buttons())
+        self.assertNotIn("🎮 خرید اشتراک DNS", self.buttons())
         bot.process_update(cb(111, "ds:offers:dns"))
         bot.process_update(cb(111, "ds:offer:" + dns_id))
         bot.process_update(photo_msg(111))

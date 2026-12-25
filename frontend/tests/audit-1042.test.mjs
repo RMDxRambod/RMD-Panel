@@ -94,7 +94,8 @@ test('5. reseller edit never keeps the previous password or drops fields', () =>
   // Reset on cancel and on save success; modal destroyed when hidden.
   assert.match(unified, /const closeResellerForm = \(\) => \{\s*form\.resetFields\(\)/)
   assert.match(unified, /onCancel=\{closeResellerForm\}/)
-  assert.match(unified, /onSuccess: \(row\) => \{/)
+  // Round 17: onSuccess receives {row, initialBalance, creditError}.
+  assert.match(unified, /onSuccess: \(out\) => \{/)
   assert.match(unified, /form\.resetFields\(\); setEdit\(null\)/)
   assert.ok(unified.split('destroyOnHidden').length - 1 >= 2)
   assert.match(unified, /<Input\.Password dir="ltr" autoComplete="new-password" \/>/)

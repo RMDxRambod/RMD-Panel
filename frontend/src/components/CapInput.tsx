@@ -80,16 +80,16 @@ export default function CapInput({
             aria-label={`${ariaLabel}: ${label}`}
           />
           {/* The caption toggles too — a dead label next to a switch
-              reads as broken. tabIndex -1: the switch itself is the
-              one keyboard stop. */}
-          <button
-            type="button"
-            tabIndex={-1}
+              reads as broken. Mouse-only aria-hidden span: the
+              switch is the one keyboard/screen-reader control
+              (label + state), never a second stateless button. */}
+          <span
+            aria-hidden="true"
             onClick={() => apply(capToggle(draft, !draft.unlimited))}
-            style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}
+            style={{ cursor: 'pointer' }}
           >
             <Typography.Text>{label}</Typography.Text>
-          </button>
+          </span>
         </Space>
       )}
       {!draft.unlimited && (

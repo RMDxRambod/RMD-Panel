@@ -36,7 +36,7 @@ func TestRegisterSecretIssuedDeliveredAndPortalRescue(t *testing.T) {
 	rt := &salesBotRuntime{ws: ws, ctx: context.Background(),
 		state: &salesBotState{}, now: 1700000000}
 	rt.state.Shop.ensure()
-	text, _ := rt.deliveryText("fa", "sub_ready", "gaming", 30, 50, nil, client)
+	text, _ := rt.deliveryText("fa", "sub_ready", "gaming", 0, 30, 50, nil, client)
 	if !strings.Contains(text, client.RegisterSecret) || !strings.Contains(text, "/sub/") {
 		t.Fatalf("delivery card missing link or secret:\n%s", text)
 	}

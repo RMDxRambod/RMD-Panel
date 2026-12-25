@@ -1,3 +1,18 @@
+# RMD PANEL v1.0.60
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.60
+
+- **دور هفدهم ممیزی** در هر چهار مسیر بسته شد: بک‌اند Go، پنل هاست، فرانت و نصب/نود (ازجمله تحویل و موجودی اولیهٔ PAYG، پیش‌نویس محصول، وضعیت صادقانهٔ نصب مجدد و آپدیت، اعتبارسنجی مبالغ و سقف فروش، قفل‌ها و idempotency، رسید و جوین اجباری مینی‌اپ، StartLimit و سقف زمانی helper آپدیت نود).
+- **هم‌سطحی هاست/سرور**: پورتال نماینده، بنچمارک و آپدیت یک‌کلیکی نود به آخرین نسخه، تمدید دستی idempotent، ماندهٔ میکروی PAYG، پاک‌سازی متن خریدار، سقف وبهوک و چرخش کلید API، نصب مجدد/آپدیت نود غیرفعال، بکاپ قابل‌حمل با passphrase، درخت تنظیمات ۱۵ درگاه و صفحه‌بندی در هر دو پنل هم‌سطح شد.
+- **بنچمارک آپ‌استریم نود**: از داخل هر دو پنل درخواست بنچمارک به نود می‌رود و تأخیرها فقط از گزارش نهایی خود نود نمایش داده می‌شوند؛ وضعیت‌های در انتظار/در حال اجرا/منقضی/نامعلوم عدد ساختگی نشان نمی‌دهند.
+- **اصلاح 503 «پنل شلوغ است» هاست**: ریشه قفل نوشتن SQLite بود؛ تماس شبکه‌ای دیگر داخل تراکنش نوشتن نگه داشته نمی‌شود و ورود/داشبورد ادمین زیر قفل نوشتن سریع و 200 می‌ماند. نویسندهٔ واقعاً گیرکرده همچنان 503 صادقانه با Retry-After می‌گیرد.
+- **متن خرید و حذف تعرفه**: صفحهٔ خرید ربات و مینی‌اپ در هر دو پنل متن راهنمای حرفه‌ای فارسی/انگلیسی گرفت و دکمهٔ «تعرفه» از همهٔ سطح‌ها (منو، کیبورد، چیدمان قابل‌تنظیم، کال‌بک و مینی‌اپ) کامل برداشته شد؛ چیدمان ذخیره‌شدهٔ قدیمی دارای آن بی‌صدا تمیز می‌شود و نمی‌شکند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.60: seventeenth audit round closed across Go backend, host panel, frontend and installer/node (PAYG initial balance and honest delivery, product drafts, honest reinstall/update status, amount and sales-cap validation, locks and idempotency, mini-app receipt and forced join, node update-helper StartLimit and timeout accounting). Host/server parity: reseller portal, node benchmark and one-click update-latest, idempotent manual renewal, PAYG micro-remainder carry, buyer-text scrub, webhook caps and API-key rotation, disabled-node reinstall/update, portable passphrase backup, the 15-gateway settings tree and pagination. Node upstream benchmark from both panels, with latencies shown only from the node's terminal report and no invented numbers for pending/running/expired/unknown. Host "panel busy" 503 fixed at the root (SQLite write lock held across network calls); admin login/dashboard stay fast under a write lock, and a genuinely stuck writer still gets an honest 503 with Retry-After. Professional fa/en buy-page copy in bot and mini-app on both panels, and the tariff button removed from every surface (menu, keyboard, customizable layout, callbacks, mini-app), with old stored layouts cleaned silently. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.59
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

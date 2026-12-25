@@ -12,6 +12,7 @@ import base64
 import calendar
 import csv
 import decimal
+import gzip
 import io
 import hashlib
 import hmac
@@ -67,12 +68,27 @@ NODE_HEARTBEAT_INTERVAL_SECONDS = 30
 NODE_STALE_CREDENTIAL_TTL_SECONDS = 7 * 24 * 3600
 NODE_ONLINE_WINDOW_SECONDS = 120
 # Panel-requested node reinstall: the directive rides the node's
-# heartbeat answer and must be picked up (and finished) within
-# this window; after it the panel reports the outcome as unknown
-# instead of pretending success, and a fresh request may be made.
+# heartbeat answer and must be picked up within this window
+# (server parity: pending 30 minutes); a running request with
+# no report for the running deadline (45 minutes) reads
+# unknown instead of pretending success, and a fresh request
+# may then be made.
 NODE_REINSTALL_TTL_SECONDS = 30 * 60
+NODE_REINSTALL_RUNNING_DEADLINE_SECONDS = 45 * 60
 NODE_REINSTALL_STATES = ("running", "succeeded", "failed",
                          "rolled_back")
+# Panel-requested upstream benchmark, same heartbeat pattern:
+# the panel sends `benchmark` {id, requested_at, expires_at}
+# in the heartbeat answer; a node that supports it answers
+# with `benchmark_result` {id, state, message, updated_at,
+# upstreams:[{address, latency_ms, hits, errors}]} in its
+# next heartbeat. A node build without benchmark support
+# ignores the unknown field and never reports — after the
+# pending window the panel shows that honestly (node update
+# needed) instead of inventing latencies.
+NODE_BENCHMARK_TTL_SECONDS = 10 * 60
+NODE_BENCHMARK_RUNNING_DEADLINE_SECONDS = 10 * 60
+NODE_BENCHMARK_STATES = ("running", "succeeded", "failed")
 # Standard end-user service ports on a gateway. A random port is never
 # presented as the standard DNS service: consoles/routers only accept
 # DNS on 53, HTTPS/SNI on 443 and HTTP on 80. Gateway management is
@@ -1483,6 +1499,20 @@ CREATE TABLE IF NOT EXISTS gateways (
     reinstall_state TEXT NOT NULL DEFAULT '',
     reinstall_message TEXT NOT NULL DEFAULT '',
     reinstall_status_updated_at INTEGER,
+    -- Panel-requested upstream benchmark + node-reported result
+    -- (heartbeat contract: benchmark / benchmark_result). State:
+    -- '' | pending | running | succeeded | failed; pending past
+    -- benchmark_expires_at (or running with a stale report)
+    -- reads as expired/unknown — an old node that does not
+    -- understand the directive never reports, and the panel
+    -- says so instead of inventing latencies.
+    benchmark_id TEXT NOT NULL DEFAULT '',
+    benchmark_requested_at INTEGER,
+    benchmark_expires_at INTEGER,
+    benchmark_state TEXT NOT NULL DEFAULT '',
+    benchmark_message TEXT NOT NULL DEFAULT '',
+    benchmark_status_updated_at INTEGER,
+    benchmark_result_json TEXT NOT NULL DEFAULT '',
     arch TEXT NOT NULL DEFAULT '',
     uptime_seconds INTEGER,
     last_applied_config_version INTEGER,
@@ -1576,6 +1606,13 @@ CREATE TABLE IF NOT EXISTS resellers (
     enabled INTEGER NOT NULL DEFAULT 1,
     -- Caps: 0 = unlimited. expires_at = reseller time cap.
     max_users INTEGER NOT NULL DEFAULT 0,
+    -- Server parity (UserCapEnforced): max_users binds a PAYG
+    -- panel only when this flag is set (panel-offer purchase
+    -- or an explicit admin max_users edit). Legacy/trial/
+    -- manual panels always enforce max_users. Existing PAYG
+    -- panels keep the flag off (grandfathered), so the
+    -- offer-cap feature never suddenly caps them.
+    user_cap_enforced INTEGER NOT NULL DEFAULT 0,
     traffic_cap_bytes INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER,
     -- Purchased panel-product term end (both models) + the order
@@ -1787,6 +1824,7 @@ CREATE TABLE IF NOT EXISTS sales_orders (
     receipt_file_id TEXT NOT NULL DEFAULT '',
     receipt_kind TEXT NOT NULL DEFAULT '',
     receipt_text TEXT NOT NULL DEFAULT '',
+    receipt_text_hash TEXT NOT NULL DEFAULT '',
     reject_reason TEXT NOT NULL DEFAULT '',
     receipt_resubmits INTEGER NOT NULL DEFAULT 0,
     renew_user_id TEXT NOT NULL DEFAULT '',
@@ -2300,6 +2338,8 @@ CURRENT_TABLES = {
     # Live tables created by dns_sales.py (not in SCHEMA here).
     "sales_code_attempts", "sales_form_tokens",
     "sales_processed_updates", "sales_auto_renew_claims",
+    "miniapp_payment_link_claims", "sales_auto_receipt_attempts",
+    "sales_broadcast_claims",
 }
 
 # Only these explicitly retired tables are ever dropped. An
@@ -2371,6 +2411,30 @@ LIVE_TABLE_DDL = (
     "CREATE TABLE IF NOT EXISTS sales_auto_renew_claims("
     "user_id TEXT NOT NULL,expires_at INTEGER NOT NULL,"
     "claimed_at INTEGER NOT NULL,PRIMARY KEY(user_id,expires_at))",
+    # Mini-app continue-payment claims (miniapp.py owns the
+    # logic; the table must exist on a fresh restore target or
+    # its rows were skipped as unknown extra_tables).
+    "CREATE TABLE IF NOT EXISTS miniapp_payment_link_claims("
+    "order_id TEXT PRIMARY KEY,scope TEXT NOT NULL,"
+    "telegram_user_id TEXT NOT NULL,"
+    "claim_token TEXT NOT NULL,state TEXT NOT NULL,"
+    "payment_url_enc TEXT NOT NULL DEFAULT '',"
+    "response_json TEXT NOT NULL DEFAULT '',"
+    "created_at INTEGER NOT NULL,"
+    "expires_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS sales_auto_receipt_attempts("
+    "order_id TEXT PRIMARY KEY,scope TEXT NOT NULL,"
+    "attempts INTEGER NOT NULL DEFAULT 0,"
+    "last_attempt_at INTEGER NOT NULL DEFAULT 0,"
+    "next_retry_at INTEGER NOT NULL DEFAULT 0,"
+    "last_error TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS sales_broadcast_claims("
+    "id TEXT PRIMARY KEY,claimed_at INTEGER NOT NULL DEFAULT 0,"
+    "attempts INTEGER NOT NULL DEFAULT 0,"
+    "last_error TEXT NOT NULL DEFAULT '',"
+    "lease_until INTEGER NOT NULL DEFAULT 0,"
+    "cursor_id TEXT NOT NULL DEFAULT '',"
+    "partial_sent INTEGER NOT NULL DEFAULT 0)",
 )
 
 
@@ -2519,6 +2583,8 @@ _EXTRA_INDEXES = (
     "ON nodes(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_telegram_updates_processed "
     "ON telegram_updates(processed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_sales_orders_receipt_hash "
+    "ON sales_orders(owner, receipt_text_hash, status)",
 )
 
 
@@ -2593,7 +2659,19 @@ def migrate_db(conn):
 
 
 def _migrate_db_inner(conn):
+    # Fresh install = no settings table yet. Only a fresh
+    # install gets the server panel's default (automatic
+    # updates on, with the existing journal/rollback); an
+    # existing panel's stored choice — including "never
+    # toggled, so off" — is never rewritten by an upgrade.
+    _fresh_install = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='settings'").fetchone() is None
     conn.executescript(SCHEMA)
+    if _fresh_install:
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(key,value) "
+            "VALUES('auto_update_enabled','1')")
     _ensure_live_tables(conn)
     _drop_retired_tables(conn)
     # Columns added after their table shipped (upgraded DBs).
@@ -2661,6 +2739,14 @@ def _migrate_db_inner(conn):
             ("reinstall_state", "TEXT NOT NULL DEFAULT ''"),
             ("reinstall_message", "TEXT NOT NULL DEFAULT ''"),
             ("reinstall_status_updated_at", "INTEGER"),
+            ("benchmark_id", "TEXT NOT NULL DEFAULT ''"),
+            ("benchmark_requested_at", "INTEGER"),
+            ("benchmark_expires_at", "INTEGER"),
+            ("benchmark_state", "TEXT NOT NULL DEFAULT ''"),
+            ("benchmark_message", "TEXT NOT NULL DEFAULT ''"),
+            ("benchmark_status_updated_at", "INTEGER"),
+            ("benchmark_result_json",
+             "TEXT NOT NULL DEFAULT ''"),
             ("arch", "TEXT NOT NULL DEFAULT ''"),
             ("stats_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("guide_primary", "TEXT NOT NULL DEFAULT ''"),
@@ -2759,7 +2845,12 @@ def _migrate_db_inner(conn):
                 ("node_mode", "TEXT NOT NULL DEFAULT 'master'"),
                 ("panel_offer_expires_at", "INTEGER"),
                 ("panel_offer_order_id",
-                 "TEXT NOT NULL DEFAULT ''"))),
+                 "TEXT NOT NULL DEFAULT ''"),
+                # Grandfather flag: pre-existing rows get 0, so
+                # an old PAYG panel without an explicit product
+                # cap is not suddenly capped (server parity).
+                ("user_cap_enforced",
+                 "INTEGER NOT NULL DEFAULT 0"))),
             ("sales_orders", (
                 ("offer_snapshot", "TEXT NOT NULL DEFAULT ''"),
                 ("payment_method",
@@ -2781,6 +2872,8 @@ def _migrate_db_inner(conn):
                 ("discount_reserved",
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("receipt_submitted_at", "INTEGER"),
+                ("receipt_text_hash",
+                 "TEXT NOT NULL DEFAULT ''"),
                 ("trust_posted_at", "INTEGER"))),
             ("sales_bot_users", (
                 ("balance", "INTEGER NOT NULL DEFAULT 0"),
@@ -3029,6 +3122,17 @@ def _migrate_db_inner(conn):
             "COALESCE(NULLIF(updated_at,0),created_at) "
             "WHERE receipt_submitted_at IS NULL AND "
             "(receipt_file_id<>'' OR receipt_text<>'')")
+        # Text-receipt dedupe hash for pre-existing orders.
+        for row in conn.execute(
+                "SELECT id,receipt_text FROM sales_orders "
+                "WHERE receipt_text<>'' AND "
+                "receipt_text_hash=''").fetchall():
+            digest = receipt_text_hash(row[1])
+            if digest:
+                conn.execute(
+                    "UPDATE sales_orders SET "
+                    "receipt_text_hash=? WHERE id=?",
+                    (digest, row[0]))
     except Exception:
         conn.rollback()
         raise
@@ -3172,13 +3276,15 @@ def _derived_reseller_domain(app):
     return sibling or RESELLER_DOMAIN
 
 
-def reseller_domain(app, conn):
+def reseller_domain(app, conn, stored=None):
     """The reseller sign-in hostname: admin setting, then env/config,
     then the conventional ``reseller.`` sibling of the admin domain,
     then the built-in default. A value colliding with the admin or
     connect host is ignored rather than merging the two panels."""
     sibling = sibling_domain(app, "reseller")
-    for candidate in (get_setting(conn, "reseller_domain", ""),
+    if stored is None:
+        stored = get_setting(conn, "reseller_domain", "")
+    for candidate in (stored,
                       app.cfg.get("reseller_domain") or "",
                       sibling,
                       RESELLER_DOMAIN):
@@ -4395,6 +4501,17 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
     pressing Test connection, or opening the panel after an upgrade is
     enough. No cron job or polling process is involved. Caller commits.
     The webhook secret itself is never stored; only its SHA-256 hash is.
+
+    NO write happens before or between the Telegram calls: the old
+    code stamped bot_webhook_last_attempt_at first, which opened a
+    write transaction that then held the single SQLite write lock
+    across getMe+setWebhook+getWebhookInfo (up to ~26s of network
+    timeouts, past the 10s busy_timeout) -- every concurrent
+    writer (admin login/session, heartbeat, bot, miniapp) queued
+    behind it and then 503'd as "panel busy".  All status writes
+    are collected and applied in one short transaction at the end
+    of each branch; the attempt stamp still throttles retries
+    because maybe_sync_bot_webhook only re-enters after it lands.
     """
     settings = load_bot_settings(app, conn, include_token=True)
     token = settings.get("token") or ""
@@ -4402,7 +4519,9 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
     transport = transport if transport is not None \
         else app.telegram_transport()
     now = app.now()
-    set_setting(conn, "bot_webhook_last_attempt_at", now)
+
+    def stamp_attempt():
+        set_setting(conn, "bot_webhook_last_attempt_at", now)
 
     # A replaced/cleared token must not keep receiving updates.
     if previous_token and previous_token != token:
@@ -4425,6 +4544,7 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
         status = "disabled" if not settings["enabled"] else "error"
         error = "" if not settings["enabled"] else \
             "Bot is enabled but its token is missing or unreadable."
+        stamp_attempt()
         set_setting(conn, "bot_webhook_status", status)
         set_setting(conn, "bot_webhook_url", "")
         set_setting(conn, "bot_webhook_error", error)
@@ -4443,12 +4563,18 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
     url = bot_webhook_url(app)
     if not url.startswith("https://"):
         error = "Webhook needs an HTTPS central URL."
+        stamp_attempt()
         set_setting(conn, "bot_webhook_status", "error")
         set_setting(conn, "bot_webhook_error", error)
         set_setting(conn, "bot_webhook_checked_at", now)
         record_bot_status(conn, "error", error, now=now)
         return {"ok": False, "status": "error", "username": "",
                 "url": url, "error": error}
+    # Set once setWebhook succeeds: the rotated secret must be
+    # persisted even when the getWebhookInfo verify then fails,
+    # or Telegram would sign updates with a secret whose hash
+    # the panel never stored.
+    rotated = None
     try:
         me = telegram_api_call(token, "getMe", {}, timeout=8,
                                transport=transport)
@@ -4463,19 +4589,8 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
             "drop_pending_updates": False,
             "max_connections": 10,
         }, timeout=10, transport=transport)
-        # Persist the new secret hash at once (before verifying), and
-        # keep the previous hash acceptable for in-flight updates
-        # Telegram already queued with the old secret.
-        set_setting(conn, "bot_webhook_secret_hash_prev", previous_hash)
-        set_setting(
-            conn, "bot_webhook_secret_hash_prev_expires_at",
-            now + PREV_WEBHOOK_SECRET_TTL_SECONDS
-            if previous_hash else "")
-        set_setting(
-            conn, "bot_webhook_secret_hash_prev_expiry_hash",
-            previous_hash)
-        set_setting(conn, "bot_webhook_secret_hash",
-                    hashlib.sha256(secret.encode()).hexdigest())
+        rotated = (previous_hash,
+                   hashlib.sha256(secret.encode()).hexdigest())
         info = telegram_api_call(token, "getWebhookInfo", {}, timeout=8,
                                  transport=transport)
         if not isinstance(info, dict) or info.get("url") != url:
@@ -4484,6 +4599,8 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
         pending = info.get("pending_update_count", 0)
         last_error = _sanitize_bot_error(
             info.get("last_error_message", ""), token, previous_token)
+        stamp_attempt()
+        _store_rotated_webhook_secret(conn, rotated, now)
         set_setting(conn, "bot_webhook_status", "connected")
         set_setting(conn, "bot_webhook_url", url)
         set_setting(conn, "bot_webhook_error", last_error)
@@ -4496,6 +4613,9 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
                 "pending_updates": pending}
     except RuntimeError as exc:
         error = _sanitize_bot_error(exc, token, previous_token)
+        stamp_attempt()
+        if rotated is not None:
+            _store_rotated_webhook_secret(conn, rotated, now)
         set_setting(conn, "bot_webhook_status", "error")
         set_setting(conn, "bot_webhook_url", url)
         set_setting(conn, "bot_webhook_error", error)
@@ -4504,6 +4624,21 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
         return {"ok": False, "status": "error", "username": "",
                 "url": url, "error": error}
 
+
+def _store_rotated_webhook_secret(conn, rotated, now):
+    """Persist a rotated webhook secret hash, keeping the previous
+    hash acceptable for in-flight updates Telegram already queued
+    with the old secret."""
+    previous_hash, new_hash = rotated
+    set_setting(conn, "bot_webhook_secret_hash_prev", previous_hash)
+    set_setting(
+        conn, "bot_webhook_secret_hash_prev_expires_at",
+        now + PREV_WEBHOOK_SECRET_TTL_SECONDS
+        if previous_hash else "")
+    set_setting(
+        conn, "bot_webhook_secret_hash_prev_expiry_hash",
+        previous_hash)
+    set_setting(conn, "bot_webhook_secret_hash", new_hash)
 
 def maybe_sync_bot_webhook(app, conn, force=False):
     """Repair/register an existing saved bot without user setup.
@@ -4523,9 +4658,78 @@ def maybe_sync_bot_webhook(app, conn, force=False):
     attempt = get_setting(conn, "bot_webhook_last_attempt_at", "")
     if not force and attempt.isdigit() and now - int(attempt) < 300:
         return None
+    # Claim the attempt (and commit it) BEFORE the Telegram
+    # calls: sync_bot_webhook itself writes nothing until the
+    # network is done, so without this claim two workers could
+    # sync -- and rotate the webhook secret -- concurrently.
+    # The claim transaction is short; no lock is held across
+    # the network.
+    set_setting(conn, "bot_webhook_last_attempt_at", now)
+    conn.commit()
     result = sync_bot_webhook(app, conn)
     conn.commit()
     return result
+
+
+def kick_bot_webhook_sync(app):
+    """Run maybe_sync_bot_webhook off the request path.
+
+    It used to run inline on every admin GET: when a recheck was
+    due, the admin's own page load waited for up to three
+    Telegram calls (and, before the write-deferral fix, held the
+    DB write lock for all of them).  Single-flight per app with
+    an in-process 5-minute kick throttle -- the DB stamps inside
+    maybe_sync_bot_webhook remain the cross-worker throttle.
+    cfg['periodic_sync']=True runs inline (tests / tiny installs).
+    """
+    def _run():
+        conn = None
+        try:
+            conn = app.db()
+            maybe_sync_bot_webhook(app, conn)
+        except Exception:
+            logger.exception("bot webhook sync failed")
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if app.cfg.get("periodic_sync"):
+        _run()
+        return True
+    lock = getattr(app, "_bot_sync_lock", None)
+    if lock is None:
+        lock = app._bot_sync_lock = threading.Lock()
+    with lock:
+        now = time.monotonic()
+        if getattr(app, "_bot_sync_running", False) or \
+                now - getattr(app, "_bot_sync_kicked_at", 0) < 300:
+            return False
+        app._bot_sync_running = True
+        app._bot_sync_kicked_at = now
+
+    def _thread():
+        try:
+            _run()
+        finally:
+            with lock:
+                app._bot_sync_running = False
+
+    try:
+        threading.Thread(target=_thread, daemon=True).start()
+    except Exception:
+        logger.exception("bot webhook sync thread start failed")
+        with lock:
+            app._bot_sync_running = False
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -4540,6 +4744,98 @@ _ATTEMPTS_PRUNE_LAST = {}
 _ATTEMPTS_PRUNE_LOCK = threading.Lock()
 _ATTEMPTS_PRUNE_INTERVAL = 300
 _ATTEMPTS_PRUNE_BATCH = 1000
+
+# How long a writer waits for the single SQLite write lock before
+# the request fails as "database is locked" (the 503 "panel busy"
+# page).  WAL readers never wait; only writers queue here, so this
+# is also the budget every lock holder must stay inside: no code
+# path may hold an open write transaction across a network call
+# (Telegram/gateway timeouts exceed this and used to lock the
+# admin out of their own panel for the whole call).
+DB_BUSY_TIMEOUT_MS = 10000
+
+# One idle "keeper" connection per (pid, db path), held for the
+# life of the worker and never used for queries.  Closing the
+# LAST connection to a WAL database checkpoints and deletes the
+# -wal/-shm files, so without a keeper every request paid WAL
+# teardown + recreation on slow shared-host disks (measured as
+# the bulk of db() time); with one, opening a request connection
+# is a plain file open.  The keeper holds no transaction/snapshot,
+# so it never blocks writers or checkpointing of committed data.
+_DB_KEEPERS = {}
+_DB_KEEPERS_LOCK = threading.Lock()
+# Keeper connections inherited across fork() must not be closed
+# from the child (the fd belongs to the parent); leak them here.
+_DB_KEEPERS_ORPHANED = []
+
+
+def _db_keeper(db_path):
+    key = (os.getpid(), os.path.abspath(str(db_path)))
+    with _DB_KEEPERS_LOCK:
+        keeper = _DB_KEEPERS.get(key)
+        if keeper is not None:
+            return keeper
+        for old_key in [k for k in _DB_KEEPERS
+                        if k[1] == key[1] and k[0] != key[0]]:
+            _DB_KEEPERS_ORPHANED.append(_DB_KEEPERS.pop(old_key))
+        keeper = sqlite3.connect(db_path, timeout=10)
+        try:
+            keeper.execute("PRAGMA journal_mode=WAL").fetchone()
+            # Touch the DB so the -wal/-shm pair exists and stays.
+            keeper.execute(
+                "SELECT name FROM sqlite_master LIMIT 1").fetchall()
+        except Exception:
+            keeper.close()
+            raise
+        _DB_KEEPERS[key] = keeper
+        # Bound the cache (tests mint a DB per case): a worker
+        # serves one panel DB, so keeping the newest few is
+        # plenty and old keepers close cleanly in-process.
+        while len(_DB_KEEPERS) > 4:
+            old_key = next(iter(_DB_KEEPERS))
+            if old_key == key:
+                break
+            try:
+                _DB_KEEPERS.pop(old_key).close()
+            except Exception:
+                pass
+        return keeper
+
+
+def _is_db_locked(exc):
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def _best_effort_write(conn, sql, params=()):
+    """Run one housekeeping write without ever queueing for the
+    write lock: session last_seen touches and dead-session
+    cleanup on a GET must not wait out (or fail on) a busy
+    writer -- in WAL the read that authenticated the admin never
+    blocked, so the touch must not become the thing that 503s
+    them.  Returns True when the write landed; a locked DB just
+    skips this round (the next request retries naturally)."""
+    if conn.in_transaction:
+        # Caller already holds a transaction; write inside it.
+        conn.execute(sql, params)
+        return True
+    try:
+        conn.execute("PRAGMA busy_timeout=0")
+        try:
+            conn.execute(sql, params)
+            conn.commit()
+            return True
+        finally:
+            conn.execute(
+                "PRAGMA busy_timeout=%d" % DB_BUSY_TIMEOUT_MS)
+    except sqlite3.OperationalError as exc:
+        if not _is_db_locked(exc):
+            raise
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
 
 
 class PanelApp:
@@ -4597,14 +4893,28 @@ class PanelApp:
         return int(self.cfg["now_fn"]())
 
     def db(self):
+        # The keeper sets WAL once per worker and keeps the
+        # -wal/-shm pair alive (see _db_keeper); re-running
+        # PRAGMA journal_mode=WAL on every request connection was
+        # pure overhead once the mode is persistent in the DB
+        # header.  A keeper failure must never take the panel
+        # down: fall back to setting WAL on this connection.
+        wal_ready = False
+        if str(self.cfg["db_path"]) != ":memory:":
+            try:
+                _db_keeper(self.cfg["db_path"])
+                wal_ready = True
+            except Exception:
+                logger.exception("db keeper failed")
         conn = sqlite3.connect(self.cfg["db_path"], timeout=10)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        if not wal_ready:
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         # Explicit busy timeout: concurrent Passenger workers wait
         # for the writer instead of failing with "database is
         # locked" on the first contention.
-        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA busy_timeout=%d" % DB_BUSY_TIMEOUT_MS)
         return conn
 
     def admin_password_hash(self, conn):
@@ -5150,6 +5460,13 @@ BACKUP_TABLES = (
     "api_rate_buckets", "api_idempotency", "attempts",
     "sales_code_attempts", "sales_form_tokens",
     "sales_processed_updates", "sales_auto_renew_claims",
+    # Live claim/attempt state: losing it on restore re-mints
+    # payment links, resets auto-receipt retry budgets and can
+    # re-send a broadcast. They used to ride extra_tables,
+    # which a fresh restore target skipped (tables not yet
+    # created lazily).
+    "miniapp_payment_link_claims", "sales_auto_receipt_attempts",
+    "sales_broadcast_claims",
 )
 BACKUP_SECRET_COLUMNS = {
     "panel_admins": ("password_hash", "totp_secret_enc",
@@ -5173,6 +5490,8 @@ BACKUP_SECRET_COLUMNS = {
     "reseller_sessions": ("token_hash",),
     "miniapp_sessions": ("token_hash", "csrf_hash", "init_hash"),
     "sales_form_tokens": ("token",),
+    "miniapp_payment_link_claims": ("claim_token",
+                                   "payment_url_enc"),
 }
 BACKUP_SECRET_SETTING_KEYS = (
     "admin_password_hash", "totp_secret_enc", "totp_enabled",
@@ -5397,6 +5716,18 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
     includes_secrets = bool(trusted_secrets
                             and data.get("includes_secrets"))
     _ensure_live_tables(conn)
+    # Older backups carried the three live claim tables in
+    # extra_tables; promote them to their real sections so the
+    # full-replace decision and restore see them (a fresh
+    # target used to skip them entirely).
+    _extra = data.get("extra_tables")
+    if isinstance(_extra, dict):
+        _promoted = {table: _extra[table]
+                     for table in BACKUP_TABLES
+                     if not isinstance(data.get(table), list)
+                     and isinstance(_extra.get(table), list)}
+        if _promoted:
+            data = dict(data, **_promoted)
     # Restore caps + row shape, validated before anything is
     # written: a corrupt row is an error, never silently skipped.
     total_rows = 0
@@ -5747,6 +6078,12 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
                              item.get("kind") or "")).fetchone():
                         candidate += "#dup"
                     item["order_id"] = candidate
+            if table == "miniapp_payment_link_claims":
+                # Plain backup strips claim_token/payment_url_enc
+                # (NOT NULL, no default): restore the claim state
+                # with empty secrets instead of failing the row.
+                item.setdefault("claim_token", "")
+                item.setdefault("payment_url_enc", "")
             if table == "api_keys" and not item.get("key_hash"):
                 # Plain backup: the key itself is not carried, so
                 # the row cannot authenticate; skip it rather
@@ -6149,6 +6486,1401 @@ def decrypt_backup(app, envelope_bytes):
         return None
 
 
+# --------------------------------------------------------------------------
+# Portable passphrase backup (shared host/server contract).
+#
+# Envelope JSON: {format:"rmd-panel-backup-v1", kdf:"argon2id",
+# kdf_params:{time:3,memory_kib:65536,threads:4,key_len:32},
+# cipher:"aes-256-gcm", aad:"rmd-panel-backup-v1", salt, nonce,
+# ciphertext, created_at, version}. salt (16 bytes), nonce (12
+# bytes) and ciphertext are standard base64 with padding.
+# Key = Argon2id(passphrase UTF-8, salt, t=3, m=65536 KiB, p=4,
+# 32 bytes); AES-256-GCM with the format string as AAD, tag
+# appended. Passphrase minimum 10 characters. This is byte-for-
+# byte the server panel's format (internal/service/backup.go);
+# the shared fixture archive decrypts identically here.
+#
+# Plaintext payload: {schema:2, version, clients, policies,
+# settings, resellers, reseller_wallets, reseller_wallet_tx,
+# reseller_user_billing, gateways, logical_nodes, join_codes}
+# mapped from the host tables, PLUS a "host_backup" section with
+# the full central backup (secrets included) so a host restore
+# loses nothing host-only (sales, themes, bot state). The
+# server panel ignores the extra section and restores the
+# mapped core; a server archive (no host_backup) imports here
+# through the reverse mapping. Import merges/upserts like the
+# central restore — it never deletes host-only data — and
+# validates everything before the first write, so a wrong
+# passphrase or corrupt archive changes nothing.
+#
+# Crypto backends, in order: argon2-cffi / cryptography when
+# installed, else the system libargon2 + libcrypto (OpenSSL EVP)
+# through ctypes. When neither exists the feature reports
+# itself unavailable instead of writing a fake-format file.
+# --------------------------------------------------------------------------
+
+PORTABLE_BACKUP_FORMAT = "rmd-panel-backup-v1"
+PORTABLE_BACKUP_MAX_BYTES = 64 * 1024 * 1024
+_PORTABLE_KDF = {"time": 3, "memory_kib": 65536, "threads": 4,
+                 "key_len": 32}
+_PORTABLE_SETTING_KEYS = (
+    "server", "dns", "sniproxy", "tls", "subscription", "auth",
+    "access", "allow_all", "migration", "panel_brand",
+    "panel_admins", "sales_bot", "backup_bot", "update_settings",
+    "subscription_logo", "sales_bot_state", "payg_settings",
+    "sub_themes", "public_api", "public_api_outbox")
+_portable_crypto_cache = {}
+
+
+class PortableBackupUnavailable(Exception):
+    """No Argon2id/AES-GCM backend on this host."""
+
+
+def _portable_argon2id(passphrase_bytes, salt):
+    cached = _portable_crypto_cache.get("argon2")
+    if cached is None:
+        try:
+            from argon2.low_level import Type, hash_secret_raw
+            cached = ("cffi", hash_secret_raw, Type)
+        except Exception:
+            cached = False
+            try:
+                import ctypes
+                import ctypes.util
+                name = ctypes.util.find_library("argon2") or \
+                    "libargon2.so.1"
+                lib = ctypes.CDLL(name)
+                lib.argon2id_hash_raw.argtypes = [
+                    ctypes.c_uint32, ctypes.c_uint32,
+                    ctypes.c_uint32, ctypes.c_char_p,
+                    ctypes.c_size_t, ctypes.c_char_p,
+                    ctypes.c_size_t, ctypes.c_void_p,
+                    ctypes.c_size_t]
+                lib.argon2id_hash_raw.restype = ctypes.c_int
+                cached = ("ctypes", lib, ctypes)
+            except Exception:
+                cached = False
+        _portable_crypto_cache["argon2"] = cached
+    if not cached:
+        raise PortableBackupUnavailable(
+            "Argon2id is not available on this host")
+    if cached[0] == "cffi":
+        _tag, hash_secret_raw, type_cls = cached
+        return hash_secret_raw(
+            passphrase_bytes, salt, time_cost=3,
+            memory_cost=65536, parallelism=4, hash_len=32,
+            type=type_cls.ID)
+    _tag, lib, ctypes = cached
+    out = ctypes.create_string_buffer(32)
+    rc = lib.argon2id_hash_raw(
+        3, 65536, 4, passphrase_bytes, len(passphrase_bytes),
+        salt, len(salt), out, 32)
+    if rc != 0:
+        raise PortableBackupUnavailable(
+            "Argon2id failed on this host (rc=%d)" % rc)
+    return out.raw
+
+
+def _portable_aes_gcm(key, nonce, data, encrypt):
+    cached = _portable_crypto_cache.get("gcm")
+    if cached is None:
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead \
+                import AESGCM
+            cached = ("cryptography", AESGCM)
+        except Exception:
+            cached = False
+            try:
+                import ctypes
+                import ctypes.util
+                name = ctypes.util.find_library("crypto") or \
+                    "libcrypto.so.3"
+                lib = ctypes.CDLL(name)
+                vp = ctypes.c_void_p
+                lib.EVP_CIPHER_CTX_new.argtypes = []
+                lib.EVP_CIPHER_CTX_new.restype = vp
+                lib.EVP_CIPHER_CTX_free.argtypes = [vp]
+                lib.EVP_CIPHER_CTX_free.restype = None
+                lib.EVP_aes_256_gcm.argtypes = []
+                lib.EVP_aes_256_gcm.restype = vp
+                lib.EVP_CipherInit_ex.argtypes = [
+                    vp, vp, vp, ctypes.c_char_p, ctypes.c_char_p,
+                    ctypes.c_int]
+                lib.EVP_CipherInit_ex.restype = ctypes.c_int
+                lib.EVP_CIPHER_CTX_ctrl.argtypes = [
+                    vp, ctypes.c_int, ctypes.c_int, vp]
+                lib.EVP_CIPHER_CTX_ctrl.restype = ctypes.c_int
+                lib.EVP_CipherUpdate.argtypes = [
+                    vp, vp, ctypes.POINTER(ctypes.c_int),
+                    ctypes.c_char_p, ctypes.c_int]
+                lib.EVP_CipherUpdate.restype = ctypes.c_int
+                lib.EVP_CipherFinal_ex.argtypes = [
+                    vp, vp, ctypes.POINTER(ctypes.c_int)]
+                lib.EVP_CipherFinal_ex.restype = ctypes.c_int
+                cached = ("ctypes", lib, ctypes)
+            except Exception:
+                cached = False
+        _portable_crypto_cache["gcm"] = cached
+    if not cached:
+        raise PortableBackupUnavailable(
+            "AES-GCM is not available on this host")
+    aad = PORTABLE_BACKUP_FORMAT.encode("ascii")
+    if cached[0] == "cryptography":
+        aesgcm = cached[1](key)
+        if encrypt:
+            return aesgcm.encrypt(nonce, data, aad)
+        try:
+            return aesgcm.decrypt(nonce, data, aad)
+        except Exception:
+            return None
+    _tag, lib, ctypes = cached
+    ctx = lib.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise PortableBackupUnavailable(
+            "AES-GCM context failed on this host")
+    try:
+        mode = 1 if encrypt else 0
+        if lib.EVP_CipherInit_ex(
+                ctx, lib.EVP_aes_256_gcm(), None, None, None,
+                mode) != 1:
+            raise PortableBackupUnavailable("AES-GCM init failed")
+        # EVP_CTRL_GCM_SET_IVLEN = 9
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, 9, len(nonce), None) != 1:
+            raise PortableBackupUnavailable("AES-GCM IV failed")
+        if lib.EVP_CipherInit_ex(
+                ctx, None, None, key, nonce, mode) != 1:
+            raise PortableBackupUnavailable("AES-GCM key failed")
+        out = ctypes.create_string_buffer(len(data) + 16)
+        out_len = ctypes.c_int(0)
+        if lib.EVP_CipherUpdate(
+                ctx, None, ctypes.byref(out_len), aad,
+                len(aad)) != 1:
+            raise PortableBackupUnavailable("AES-GCM AAD failed")
+        body = data if encrypt else data[:-16]
+        if lib.EVP_CipherUpdate(
+                ctx, out, ctypes.byref(out_len), body,
+                len(body)) != 1:
+            raise PortableBackupUnavailable("AES-GCM update failed")
+        total = out_len.value
+        if not encrypt:
+            # EVP_CTRL_GCM_SET_TAG = 17
+            tag = ctypes.create_string_buffer(data[-16:], 16)
+            if lib.EVP_CIPHER_CTX_ctrl(ctx, 17, 16, tag) != 1:
+                raise PortableBackupUnavailable(
+                    "AES-GCM tag failed")
+        fin = ctypes.c_int(0)
+        rc = lib.EVP_CipherFinal_ex(
+            ctx, ctypes.byref(out, total), ctypes.byref(fin))
+        if not encrypt and rc != 1:
+            return None  # wrong passphrase / corrupt archive
+        if rc != 1:
+            raise PortableBackupUnavailable("AES-GCM final failed")
+        total += fin.value
+        if encrypt:
+            # EVP_CTRL_GCM_GET_TAG = 16
+            tag = ctypes.create_string_buffer(16)
+            if lib.EVP_CIPHER_CTX_ctrl(ctx, 16, 16, tag) != 1:
+                raise PortableBackupUnavailable(
+                    "AES-GCM tag failed")
+            return out.raw[:total] + tag.raw
+        return out.raw[:total]
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+
+
+def portable_backup_available():
+    """True when a real Argon2id+AES-GCM backend exists."""
+    try:
+        _portable_argon2id(b"probe-passphrase", b"\x00" * 16)
+        _portable_aes_gcm(b"\x00" * 32, b"\x00" * 12, b"probe",
+                          True)
+        return True
+    except PortableBackupUnavailable:
+        return False
+
+
+def _validate_portable_passphrase(passphrase):
+    if len(str(passphrase or "")) < 10:
+        raise ValueError(
+            "backup passphrase must be at least 10 characters")
+
+
+def encrypt_portable_backup(plain_bytes, passphrase, salt=None,
+                            nonce=None, created_at=0,
+                            version=""):
+    """Seal plaintext bytes under the shared contract."""
+    _validate_portable_passphrase(passphrase)
+    salt = salt if salt is not None else secrets.token_bytes(16)
+    nonce = nonce if nonce is not None else \
+        secrets.token_bytes(12)
+    if len(salt) != 16 or len(nonce) != 12:
+        raise ValueError("corrupt backup archive")
+    key = _portable_argon2id(
+        str(passphrase).encode("utf-8"), salt)
+    ciphertext = _portable_aes_gcm(key, nonce, plain_bytes, True)
+    envelope = {
+        "format": PORTABLE_BACKUP_FORMAT,
+        "kdf": "argon2id",
+        "kdf_params": dict(_PORTABLE_KDF),
+        "cipher": "aes-256-gcm",
+        "aad": PORTABLE_BACKUP_FORMAT,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+        "created_at": int(created_at or 0),
+        "version": str(version or ""),
+    }
+    archive = json.dumps(
+        envelope, separators=(",", ":")).encode("utf-8")
+    if len(archive) > PORTABLE_BACKUP_MAX_BYTES:
+        raise ValueError(
+            "backup archive would exceed the 64MiB restore "
+            "limit; reduce stored data before backing up")
+    return archive
+
+
+def decrypt_portable_backup(archive_bytes, passphrase):
+    """Open a portable archive; plaintext bytes or ValueError.
+
+    Mirrors the server: legacy envelopes without kdf_params /
+    cipher / aad metadata still open; wrong parameters, a
+    wrong passphrase or corruption are one honest error."""
+    _validate_portable_passphrase(passphrase)
+    if len(archive_bytes or b"") > PORTABLE_BACKUP_MAX_BYTES:
+        raise ValueError("backup archive too large")
+    try:
+        envelope = json.loads(archive_bytes.decode("utf-8"))
+    except Exception:
+        raise ValueError(
+            "not a %s archive" % PORTABLE_BACKUP_FORMAT)
+    if not isinstance(envelope, dict) or \
+            envelope.get("format") != PORTABLE_BACKUP_FORMAT:
+        raise ValueError(
+            "not a %s archive" % PORTABLE_BACKUP_FORMAT)
+    if envelope.get("kdf") not in (None, "", "argon2id"):
+        raise ValueError("unsupported backup kdf")
+    params = envelope.get("kdf_params")
+    if params is not None and params != _PORTABLE_KDF:
+        raise ValueError("unsupported backup kdf parameters")
+    if envelope.get("cipher") not in (None, "", "aes-256-gcm"):
+        raise ValueError("unsupported backup cipher")
+    if envelope.get("aad") not in (None, "",
+                                   PORTABLE_BACKUP_FORMAT):
+        raise ValueError("unsupported backup aad")
+    try:
+        salt = base64.b64decode(envelope["salt"], validate=True)
+        nonce = base64.b64decode(envelope["nonce"], validate=True)
+        ciphertext = base64.b64decode(
+            envelope["ciphertext"], validate=True)
+    except Exception:
+        raise ValueError("corrupt backup archive")
+    if len(salt) != 16 or len(nonce) != 12 or \
+            len(ciphertext) < 16:
+        raise ValueError("corrupt backup archive")
+    key = _portable_argon2id(
+        str(passphrase).encode("utf-8"), salt)
+    plain = _portable_aes_gcm(key, nonce, ciphertext, False)
+    if plain is None:
+        raise ValueError(
+            "backup passphrase is wrong or the archive is "
+            "corrupt")
+    return plain
+
+
+def _rfc3339(unix_ts):
+    if not unix_ts:
+        return "0001-01-01T00:00:00Z"
+    return datetime.fromtimestamp(
+        int(unix_ts), timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_rfc3339(value):
+    """Unix seconds from an RFC3339 stamp; 0 for zero/empty."""
+    text = str(value or "").strip()
+    if not text or text.startswith("0001-01-01"):
+        return 0
+    try:
+        parsed = datetime.fromisoformat(
+            text.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("backup contains an invalid timestamp")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+def _portable_rows(conn, table):
+    if not _table_exists(conn, table):
+        return []
+    return [dict(row) for row in conn.execute(
+        "SELECT * FROM %s ORDER BY rowid" % table).fetchall()]
+
+
+def build_portable_payload(app, conn):
+    """Server-shaped payload mapped from the host tables, plus
+    the full host central backup under "host_backup"."""
+    clients = []
+    skipped_clients = 0
+    for user in _portable_rows(conn, "node_users"):
+        token = decrypt_secret(app, user.get("sub_token_enc"))
+        if not token or not str(user.get("username") or "").strip():
+            # The server refuses incomplete subscribers; such a
+            # row still travels in host_backup for host restore.
+            skipped_clients += 1
+            continue
+        register = decrypt_secret(
+            app, user.get("reg_password_enc")) or ""
+        allowed = []
+        registered = str(user.get("registered_ip") or "").strip()
+        if registered:
+            try:
+                ipaddress.ip_address(registered)
+                allowed = [registered]
+            except ValueError:
+                allowed = []
+        custom = parse_custom_policies(user.get("custom_policies"))
+        clients.append({
+            "id": user["id"],
+            "uuid": "",
+            "name": user["username"],
+            "token": token,
+            "allowed_ips": allowed,
+            "traffic_limit_gb":
+                int(user.get("traffic_cap_bytes") or 0) / float(
+                    1 << 30),
+            "max_clients": int(user.get("max_clients") or 0),
+            "traffic_used_bytes": int(user.get("usage_bytes") or 0),
+            "expires_at": _rfc3339(user.get("expires_at")),
+            "created_at": _rfc3339(user.get("created_at")),
+            "last_seen": _rfc3339(user.get("updated_at")),
+            "total_queries": 0,
+            "enabled": bool(user.get("enabled")),
+            "note": user.get("note") or "",
+            "custom_policies": custom or [],
+            "profile_plan": "gaming",
+            "register_secret": register,
+            "traffic_reset_cycle":
+                user.get("traffic_reset_cycle") or "",
+            "traffic_reset_anchor": _rfc3339(
+                user.get("usage_reset_at")),
+            "traffic_reset_count": 0,
+            "traffic_prev_cycle_bytes": 0,
+            "traffic_manual_reset_at": 0,
+            "owner_reseller_id": user.get("reseller_id") or "",
+            "node_id": user.get("node_id") or "",
+        })
+    plan_defs = get_plan_definitions(conn)
+    gaming_keys = set(plan_defs.get("gaming") or [])
+    policies = [{
+        "key": key, "name": label_en, "category": "gaming",
+        "enabled": key in gaming_keys, "custom_domains": [],
+    } for key, label_en, _label_fa in PLAN_POLICY_CATALOG]
+    access = access_policy(conn)
+    if access["custom_blocked"] or access["custom_direct"]:
+        policies.append({
+            "key": "custom_blocked_domains",
+            "name": "Custom blocked domains",
+            "category": "custom", "enabled": True,
+            "custom_domains": access["custom_blocked"],
+        })
+        policies.append({
+            "key": "custom_direct_domains",
+            "name": "Custom direct domains",
+            "category": "custom", "enabled": True,
+            "custom_domains": access["custom_direct"],
+        })
+    allowed_nodes = {}
+    for row in _portable_rows(conn, "reseller_nodes"):
+        allowed_nodes.setdefault(row["reseller_id"], []).append(
+            row["node_id"])
+    resellers = []
+    for r in _portable_rows(conn, "resellers"):
+        try:
+            plans = json.loads(r.get("allowed_plans") or "[]")
+        except ValueError:
+            plans = []
+        bot_gateways = decrypt_secret(
+            app, r.get("bot_gateways_enc")) or ""
+        resellers.append({
+            "id": r["id"], "username": r["username"],
+            "password_hash": r.get("password_hash") or "",
+            "name": r.get("name") or "",
+            "brand_name": r.get("brand_name") or "",
+            "neon_color": r.get("neon_color") or "",
+            "enabled": bool(r.get("enabled")),
+            "max_users": int(r.get("max_users") or 0),
+            "traffic_cap_bytes":
+                int(r.get("traffic_cap_bytes") or 0),
+            "expires_at": int(r.get("expires_at") or 0),
+            "panel_offer_expires_at":
+                int(r.get("panel_offer_expires_at") or 0),
+            "user_cap_enforced":
+                bool(r.get("user_cap_enforced")),
+            "panel_offer_order_id":
+                r.get("panel_offer_order_id") or "",
+            "allowed_plans": plans if isinstance(plans, list)
+                else [],
+            "node_mode": r.get("node_mode") or "own",
+            "allowed_node_ids": allowed_nodes.get(r["id"], []),
+            "telegram_user_id": r.get("telegram_user_id") or "",
+            "bot_token": decrypt_secret(
+                app, r.get("bot_token_enc")) or "",
+            "bot_username": r.get("bot_username") or "",
+            "bot_enabled": bool(r.get("bot_enabled")),
+            "bot_admin_telegram_id":
+                r.get("bot_admin_telegram_id") or "",
+            "bot_card_number": r.get("bot_card_number") or "",
+            "bot_card_holder": r.get("bot_card_holder") or "",
+            "bot_support": r.get("bot_support") or "",
+            "bot_welcome": r.get("bot_welcome") or "",
+            "bot_rules": r.get("bot_rules") or "",
+            "bot_faq": r.get("bot_faq") or "",
+            "bot_trial_days": int(r.get("bot_trial_days") or 0),
+            "bot_referral_percent":
+                int(r.get("bot_referral_percent") or 0),
+            "bot_banner": r.get("bot_banner") or "",
+            "bot_pause_dns": bool(r.get("bot_pause_dns")),
+            "bot_webhook_secret": "",
+            "bot_gateways_json": bot_gateways,
+            "bot_plans_json": "",
+            "sub_slogan": r.get("sub_slogan") or "",
+            "sub_domain": r.get("sub_domain") or "",
+            "sub_theme_mode": r.get("sub_theme_mode") or "",
+            "sub_bg_color": r.get("sub_bg_color") or "",
+            "sub_locked": bool(r.get("sub_locked")),
+            "sub_theme_id": r.get("assigned_theme_id") or "",
+            "created_at": int(r.get("created_at") or 0),
+            "updated_at": int(r.get("updated_at") or 0),
+        })
+    wallets = []
+    for w in _portable_rows(conn, "reseller_wallets"):
+        try:
+            seen = json.loads(w.get("manual_traffic_seen") or "{}")
+        except ValueError:
+            seen = {}
+        wallets.append({
+            "reseller_id": w["reseller_id"],
+            "billing_mode": w.get("billing_mode") or "legacy",
+            "balance_micro": int(w.get("balance_micro") or 0),
+            "trial_ends_at": int(w.get("trial_ends_at") or 0),
+            "last_billed_at": int(w.get("last_billed_at") or 0),
+            "billing_remainder":
+                int(w.get("billing_remainder") or 0),
+            "suspended": bool(w.get("suspended")),
+            "manual_traffic_used_bytes":
+                int(w.get("manual_traffic_used_bytes") or 0),
+            "manual_traffic_seen":
+                seen if isinstance(seen, dict) else {},
+            "manual_order_id": w.get("manual_order_id") or "",
+            "created_at": int(w.get("created_at") or 0),
+            "updated_at": int(w.get("updated_at") or 0),
+        })
+    wallet_tx = [{
+        "id": tx["id"], "reseller_id": tx["reseller_id"],
+        "amount_micro": int(tx.get("amount_micro") or 0),
+        "balance_after_micro":
+            int(tx.get("balance_after_micro") or 0),
+        "kind": tx.get("kind") or "",
+        "order_id": tx.get("order_id") or "",
+        "period_start": int(tx.get("period_start") or 0),
+        "period_end": int(tx.get("period_end") or 0),
+        "detail": tx.get("detail") or "",
+        "created_at": int(tx.get("created_at") or 0),
+    } for tx in _portable_rows(conn, "reseller_wallet_tx")]
+    user_billing = [{
+        "user_id": b["user_id"], "reseller_id": b["reseller_id"],
+        "started_at": int(b.get("started_at") or 0),
+        "ended_at": int(b.get("ended_at") or 0),
+    } for b in _portable_rows(conn, "reseller_user_billing")]
+    gateways = []
+    for g in _portable_rows(conn, "gateways"):
+        gateways.append({
+            "id": g["id"], "name": g.get("name") or "",
+            "owner_reseller_id": g.get("owner_reseller_id") or "",
+            "enabled": bool(g.get("enabled")),
+            "credential_hash": g.get("credential_hash") or "",
+            "prev_credential_hash":
+                g.get("prev_credential_hash") or "",
+            "provisional_credential_hash":
+                g.get("provisional_credential_hash") or "",
+            "provisional_credential": decrypt_secret(
+                app, g.get("provisional_credential_enc")) or "",
+            "pending_credential": decrypt_secret(
+                app, g.get("pending_credential_enc")) or "",
+            "provisional_expires_at":
+                int(g.get("provisional_expires_at") or 0),
+            "prev_expires_at": int(g.get("prev_expires_at") or 0),
+            "instance_id": g.get("instance_id") or "",
+            "domain": g.get("domain") or "",
+            "server_ip": g.get("server_ip") or "",
+            "version": g.get("version") or "",
+            "arch": g.get("arch") or "",
+            "public_key": g.get("identity_public_key") or "",
+            "last_reported_domain":
+                g.get("last_reported_domain") or "",
+            "last_reported_ip": g.get("last_reported_ip") or "",
+            "last_client_count":
+                int(g.get("last_client_count") or 0),
+            "usage_bytes": int(g.get("usage_bytes") or 0),
+            "last_reported_status":
+                g.get("last_reported_status") or "",
+            "last_health_status":
+                g.get("last_health_status") or "",
+            "last_health_message":
+                g.get("last_health_message") or "",
+            "last_error": g.get("last_error") or "",
+            "last_error_at": int(g.get("last_error_at") or 0),
+            "cpu_percent": float(g.get("cpu_percent") or 0),
+            "memory_percent": float(g.get("memory_percent") or 0),
+            "disk_percent": float(g.get("disk_percent") or 0),
+            "disk_free_mb": float(g.get("disk_free_mb") or 0),
+            "uptime_seconds": int(g.get("uptime_seconds") or 0),
+            "stats_json": g.get("stats_json") or "",
+            "config_version": int(g.get("config_version") or 0),
+            "cache_flush_seq": int(g.get("cache_flush_seq") or 0),
+            "approval_status": g.get("approval_status") or "",
+            "join_requested_at":
+                int(g.get("join_requested_at") or 0),
+            "approved_at": int(g.get("approved_at") or 0),
+            "rejected_at": int(g.get("rejected_at") or 0),
+            "credential_rotated_at":
+                int(g.get("credential_rotated_at") or 0),
+            "last_applied_config_version":
+                int(g.get("last_applied_config_version") or 0),
+            "joined_at": int(g.get("joined_at") or 0),
+            "last_heartbeat_at":
+                int(g.get("last_heartbeat_at") or 0),
+            "default_node_done":
+                bool(g.get("default_node_done")),
+            "update_version": g.get("update_version") or "",
+            "update_url": g.get("update_url") or "",
+            "update_status": g.get("update_status") or "",
+            "update_issued_at":
+                int(g.get("update_issued_at") or 0),
+            "reinstall_id": g.get("reinstall_id") or "",
+            "reinstall_new_token":
+                bool(g.get("reinstall_new_token")),
+            "reinstall_requested_at":
+                int(g.get("reinstall_requested_at") or 0),
+            "reinstall_expires_at":
+                int(g.get("reinstall_expires_at") or 0),
+            "reinstall_state": g.get("reinstall_state") or "",
+            "reinstall_message": g.get("reinstall_message") or "",
+            "reinstall_updated_at":
+                int(g.get("reinstall_status_updated_at") or 0),
+            "guide_primary": g.get("guide_primary") or "",
+            "guide_secondary": g.get("guide_secondary") or "",
+            "guide_doh_url": g.get("guide_doh_url") or "",
+            "guide_public_ip": g.get("guide_public_ip") or "",
+            "created_at": int(g.get("created_at") or 0),
+            "updated_at": int(g.get("updated_at") or 0),
+        })
+    logical_nodes = []
+    for n in _portable_rows(conn, "nodes"):
+        def _json_list(raw):
+            try:
+                value = json.loads(raw or "[]")
+            except ValueError:
+                return []
+            return value if isinstance(value, list) else []
+        logical_nodes.append({
+            "id": n["id"], "gateway_id": n.get("gateway_id") or "",
+            "tenant_id": n.get("tenant_id") or "",
+            "name": n.get("name") or "",
+            "enabled": bool(n.get("enabled")),
+            "plan": n.get("plan") or "gaming",
+            "sni_domains": _json_list(n.get("sni_domains")),
+            "registered_user_ips":
+                _json_list(n.get("registered_user_ips")),
+            "last_client_count":
+                int(n.get("last_client_count") or 0),
+            "usage_bytes": int(n.get("usage_bytes") or 0),
+            "created_at": int(n.get("created_at") or 0),
+            "updated_at": int(n.get("updated_at") or 0),
+        })
+    join_codes = [{
+        "id": j["id"], "gateway_id": j.get("gateway_id") or "",
+        "code_hash": j.get("code_hash") or "",
+        "expires_at": int(j.get("expires_at") or 0),
+        "used_at": int(j.get("used_at") or 0),
+        "revoked_at": int(j.get("revoked_at") or 0),
+        "created_at": int(j.get("created_at") or 0),
+    } for j in _portable_rows(conn, "gateway_join_codes")]
+    prices = payg_prices(conn)
+    settings = {
+        "allow_all": bool(access["allow_all"]),
+        "payg_settings": {
+            "display_dns_price": prices["display_dns_price"],
+            "fixed_hourly": prices["fixed_hourly"],
+            "user_hourly": prices["user_hourly"],
+            "min_charge": prices["min_charge"],
+            "panel_default_node_mode":
+                default_panel_node_mode(conn),
+        },
+    }
+    admins = []
+    for a in _portable_rows(conn, "panel_admins"):
+        if a.get("username") and a.get("password_hash") and \
+                a.get("role") in ("admin", "operator", "viewer"):
+            admins.append({
+                "username": a["username"],
+                "password_hash": a["password_hash"],
+                "role": a["role"],
+            })
+    if admins:
+        settings["panel_admins"] = admins
+    payload = {
+        "schema": 2,
+        "version": PANEL_VERSION,
+        "clients": clients,
+        "policies": policies,
+        "settings": settings,
+        "resellers": resellers,
+        "reseller_wallets": wallets,
+        "reseller_wallet_tx": wallet_tx,
+        "reseller_user_billing": user_billing,
+        "gateways": gateways,
+        "logical_nodes": logical_nodes,
+        "join_codes": join_codes,
+        "host_backup": build_central_backup(
+            app, conn, include_secrets=True),
+    }
+    return payload, skipped_clients
+
+
+def build_portable_backup_archive(app, conn, passphrase):
+    """(archive_bytes, skipped_clients) for download."""
+    payload, skipped = build_portable_payload(app, conn)
+    plain = json.dumps(
+        payload, ensure_ascii=False,
+        separators=(",", ":")).encode("utf-8")
+    archive = encrypt_portable_backup(
+        plain, passphrase, created_at=app.now(),
+        version=PANEL_VERSION)
+    return archive, skipped
+
+
+
+_PORTABLE_MASTER_SECTIONS = (
+    "resellers", "reseller_wallets", "reseller_wallet_tx",
+    "reseller_user_billing", "gateways", "logical_nodes",
+    "join_codes")
+
+
+def _portable_upsert(conn, table, row, pk_columns):
+    columns = [r[1] for r in conn.execute(
+        "PRAGMA table_info(%s)" % table).fetchall()]
+    values = {k: v for k, v in row.items() if k in columns}
+    keys = list(values)
+    updates = [k for k in keys if k not in pk_columns]
+    sql = "INSERT INTO %s (%s) VALUES (%s)" % (
+        table, ",".join(keys), ",".join("?" * len(keys)))
+    if updates:
+        sql += " ON CONFLICT(%s) DO UPDATE SET %s" % (
+            ",".join(pk_columns),
+            ",".join("%s=excluded.%s" % (k, k) for k in updates))
+    else:
+        sql += " ON CONFLICT(%s) DO NOTHING" % ",".join(pk_columns)
+    conn.execute(sql, [values[k] for k in keys])
+
+
+def _portable_int(value, field):
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            "backup field %s is not an integer" % field)
+    return value
+
+
+def _portable_str(value, field):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("backup field %s is not text" % field)
+    return value
+
+
+def restore_portable_payload(app, conn, payload):
+    """Import a portable payload (server or host-made).
+
+    A host-made archive carries host_backup: the full central
+    restore runs and nothing is lost. A server archive maps
+    its sections onto the host tables (merge/upsert, like the
+    central restore). Everything is validated before the
+    first write; caller commits, and rolls back on ValueError.
+    Returns {section: count, ...} including honest notes for
+    records that needed a placeholder node."""
+    if not isinstance(payload, dict):
+        raise ValueError("corrupt backup payload")
+    schema = payload.get("schema") or 0
+    if not isinstance(schema, int) or isinstance(schema, bool):
+        raise ValueError("corrupt backup payload")
+    if schema > 2:
+        raise ValueError(
+            "backup schema %d is newer than this panel supports "
+            "(2); upgrade the panel first" % schema)
+    version = str(payload.get("version") or "")
+    if version and _version_tuple(version) > \
+            _version_tuple(PANEL_VERSION):
+        raise ValueError(
+            "backup was created by a newer panel version (%s); "
+            "upgrade the panel first" % version)
+    host_backup = payload.get("host_backup")
+    if isinstance(host_backup, dict) and host_backup.get(
+            "format") == "RMD-PANEL-CENTRAL-BACKUP-2":
+        counts = restore_central_backup(
+            app, conn, host_backup, trusted_secrets=True)
+        counts = dict(counts)
+        counts["host_backup"] = 1
+        return counts
+    sections = {}
+    for name in ("clients", "policies") + \
+            _PORTABLE_MASTER_SECTIONS:
+        value = payload.get(name)
+        if value is None:
+            if schema >= 2:
+                raise ValueError(
+                    "backup contains a partial master section "
+                    "set; refusing to restore")
+            value = []
+        if not isinstance(value, list) or not all(
+                isinstance(item, dict) for item in value):
+            raise ValueError(
+                "backup section %s is malformed" % name)
+        if len(value) > MAX_RESTORE_ROWS:
+            raise ValueError("backup has too many rows")
+        sections[name] = value
+    settings = payload.get("settings") or {}
+    if not isinstance(settings, dict):
+        raise ValueError("backup settings are malformed")
+    for key in settings:
+        if key not in _PORTABLE_SETTING_KEYS and not (
+                key.startswith("sales_bot_state:") and
+                len(key) > len("sales_bot_state:")):
+            raise ValueError(
+                "backup contains an unsupported setting %r"
+                % key)
+    # ---- validate records + references before any write ----
+    def _ids(name, field="id"):
+        seen = set()
+        for item in sections[name]:
+            value = item.get(field)
+            if not isinstance(value, str) or not value:
+                raise ValueError(
+                    "backup %s record is missing its %s"
+                    % (name, field))
+            if value in seen:
+                raise ValueError(
+                    "backup contains a duplicate %s record" % name)
+            seen.add(value)
+        return seen
+
+    reseller_ids = _ids("resellers")
+    gateway_ids = _ids("gateways")
+    node_ids = _ids("logical_nodes")
+    _ids("clients")
+    _ids("reseller_wallet_tx")
+    _ids("join_codes")
+    existing = {
+        "resellers": {r[0] for r in conn.execute(
+            "SELECT id FROM resellers").fetchall()},
+        "gateways": {r[0] for r in conn.execute(
+            "SELECT id FROM gateways").fetchall()},
+        "nodes": {r[0] for r in conn.execute(
+            "SELECT id FROM nodes").fetchall()},
+    }
+    known_resellers = reseller_ids | existing["resellers"]
+    known_gateways = gateway_ids | existing["gateways"]
+    known_nodes = node_ids | existing["nodes"]
+    seen_tokens = set()
+    for client in sections["clients"]:
+        token = client.get("token")
+        if not isinstance(token, str) or not token or \
+                not str(client.get("name") or "").strip():
+            raise ValueError(
+                "backup contains an incomplete subscriber "
+                "record")
+        if token in seen_tokens:
+            raise ValueError(
+                "backup contains a duplicate subscriber record")
+        seen_tokens.add(token)
+        owner = client.get("owner_reseller_id") or ""
+        if owner and owner not in known_resellers:
+            raise ValueError(
+                "backup subscriber references an unknown "
+                "reseller")
+        limit = client.get("traffic_limit_gb") or 0
+        if isinstance(limit, bool) or \
+                not isinstance(limit, (int, float)) or limit < 0:
+            raise ValueError(
+                "backup subscriber has a negative quota")
+        if client.get("traffic_reset_cycle") not in (
+                None, "", "daily", "weekly", "monthly"):
+            raise ValueError(
+                "backup subscriber has an invalid "
+                "traffic_reset_cycle")
+        for ip in client.get("allowed_ips") or []:
+            try:
+                ipaddress.ip_address(str(ip).strip())
+            except ValueError:
+                raise ValueError(
+                    "backup subscriber has an invalid allowed IP")
+        _parse_rfc3339(client.get("expires_at"))
+    for gateway in sections["gateways"]:
+        owner = gateway.get("owner_reseller_id") or ""
+        if owner and owner not in known_resellers:
+            raise ValueError(
+                "backup gateway references an unknown reseller")
+    internal_gateways = {
+        g["id"] for g in sections["gateways"]
+        if g.get("is_internal")}
+    for node in sections["logical_nodes"]:
+        if node.get("gateway_id") not in known_gateways and \
+                node.get("gateway_id") not in internal_gateways:
+            raise ValueError(
+                "backup logical node references an unknown "
+                "gateway")
+    for wallet in sections["reseller_wallets"]:
+        if wallet.get("reseller_id") not in known_resellers:
+            raise ValueError(
+                "backup wallet references an unknown reseller")
+        if wallet.get("billing_mode") not in (
+                None, "", "legacy", "trial", "payg", "manual"):
+            raise ValueError(
+                "backup wallet has an invalid billing_mode")
+    for name in ("reseller_wallet_tx", "reseller_user_billing"):
+        for item in sections[name]:
+            if item.get("reseller_id") not in known_resellers:
+                raise ValueError(
+                    "backup %s record references an unknown "
+                    "reseller" % name)
+    for code in sections["join_codes"]:
+        if code.get("gateway_id") not in known_gateways:
+            raise ValueError(
+                "backup join code references an unknown gateway")
+    seen_policies = set()
+    for policy in sections["policies"]:
+        key = policy.get("key")
+        if not isinstance(key, str) or not key or \
+                key in seen_policies:
+            raise ValueError(
+                "backup contains an incomplete or duplicate "
+                "policy record")
+        seen_policies.add(key)
+        if policy.get("category") not in (
+                None, "", "gaming", "streaming", "dev", "custom",
+                "preset", "social", "combined"):
+            raise ValueError(
+                "backup policy has an invalid category")
+    now = app.now()
+    counts = {}
+    # ---- settings: apply what maps, preserve the rest ----
+    if settings:
+        set_setting(conn, "portable_server_settings_json",
+                    json.dumps(settings, ensure_ascii=False))
+    if isinstance(settings.get("allow_all"), bool):
+        set_setting(conn, "access_allow_all",
+                    "1" if settings["allow_all"] else "0")
+    payg = settings.get("payg_settings")
+    if isinstance(payg, dict):
+        for src, dst in (
+                ("display_dns_price",
+                 "dns_sales_payg_display_dns_price"),
+                ("fixed_hourly", "dns_sales_payg_fixed_hourly"),
+                ("user_hourly", "dns_sales_payg_user_hourly"),
+                ("min_charge", "dns_sales_payg_min_charge")):
+            value = payg.get(src)
+            if isinstance(value, int) and \
+                    not isinstance(value, bool) and \
+                    0 <= value <= 10 ** 12:
+                set_setting(conn, dst, str(value))
+        mode = payg.get("panel_default_node_mode")
+        if mode in ("master", "own"):
+            set_setting(conn, "dns_sales_panel_default_node_mode",
+                        mode)
+    admins = settings.get("panel_admins")
+    if isinstance(admins, list):
+        for admin in admins:
+            if not isinstance(admin, dict):
+                continue
+            username = admin.get("username")
+            password_hash = admin.get("password_hash")
+            role = admin.get("role")
+            if username and isinstance(password_hash, str) and \
+                    password_hash.startswith("pbkdf2_sha256$") \
+                    and role in ("admin", "operator", "viewer"):
+                _portable_upsert(conn, "panel_admins", {
+                    "id": "portable-" + username,
+                    "username": username,
+                    "password_hash": password_hash,
+                    "role": role,
+                    "created_at": now, "updated_at": now,
+                }, ("username",))
+    # ---- resellers + assignments ----
+    for r in sections["resellers"]:
+        _portable_upsert(conn, "resellers", {
+            "id": r["id"],
+            "username": _portable_str(r.get("username"),
+                                      "username"),
+            "password_hash": _portable_str(
+                r.get("password_hash"), "password_hash"),
+            "name": _portable_str(r.get("name"), "name"),
+            "brand_name": _portable_str(r.get("brand_name"),
+                                        "brand_name"),
+            "neon_color": _portable_str(r.get("neon_color"),
+                                        "neon_color"),
+            "enabled": 1 if r.get("enabled") else 0,
+            "max_users": _portable_int(r.get("max_users"),
+                                       "max_users"),
+            "user_cap_enforced":
+                1 if r.get("user_cap_enforced") else 0,
+            "traffic_cap_bytes": _portable_int(
+                r.get("traffic_cap_bytes"), "traffic_cap_bytes"),
+            "expires_at": _portable_int(r.get("expires_at"),
+                                        "expires_at") or None,
+            "panel_offer_expires_at": _portable_int(
+                r.get("panel_offer_expires_at"),
+                "panel_offer_expires_at") or None,
+            "panel_offer_order_id": _portable_str(
+                r.get("panel_offer_order_id"),
+                "panel_offer_order_id"),
+            "allowed_plans": json.dumps(
+                r.get("allowed_plans") or ["gaming"]),
+            "node_mode": r.get("node_mode")
+                if r.get("node_mode") in ("master", "own")
+                else "own",
+            "bot_token_enc": encrypt_secret(
+                app, r["bot_token"]) if r.get("bot_token")
+                else "",
+            "bot_username": _portable_str(r.get("bot_username"),
+                                          "bot_username"),
+            "telegram_user_id": _portable_str(
+                r.get("telegram_user_id"), "telegram_user_id"),
+            "bot_enabled": 1 if r.get("bot_enabled") else 0,
+            "bot_card_number": _portable_str(
+                r.get("bot_card_number"), "bot_card_number"),
+            "bot_card_holder": _portable_str(
+                r.get("bot_card_holder"), "bot_card_holder"),
+            "bot_support": _portable_str(r.get("bot_support"),
+                                         "bot_support"),
+            "bot_welcome": _portable_str(r.get("bot_welcome"),
+                                         "bot_welcome"),
+            "bot_rules": _portable_str(r.get("bot_rules"),
+                                       "bot_rules"),
+            "bot_faq": _portable_str(r.get("bot_faq"), "bot_faq"),
+            "bot_admin_telegram_id": _portable_str(
+                r.get("bot_admin_telegram_id"),
+                "bot_admin_telegram_id"),
+            "bot_trial_days": _portable_int(
+                r.get("bot_trial_days"), "bot_trial_days"),
+            "bot_gateways_enc": encrypt_secret(
+                app, r["bot_gateways_json"])
+                if r.get("bot_gateways_json") else "",
+            "bot_referral_percent": _portable_int(
+                r.get("bot_referral_percent"),
+                "bot_referral_percent"),
+            "bot_banner": _portable_str(r.get("bot_banner"),
+                                        "bot_banner"),
+            "bot_pause_dns": 1 if r.get("bot_pause_dns") else 0,
+            "sub_slogan": _portable_str(r.get("sub_slogan"),
+                                        "sub_slogan"),
+            "sub_domain": _portable_str(r.get("sub_domain"),
+                                        "sub_domain"),
+            "sub_theme_mode": _portable_str(
+                r.get("sub_theme_mode"), "sub_theme_mode"),
+            "sub_bg_color": _portable_str(r.get("sub_bg_color"),
+                                          "sub_bg_color"),
+            "sub_locked": 1 if r.get("sub_locked") else 0,
+            "assigned_theme_id": _portable_str(
+                r.get("sub_theme_id"), "sub_theme_id"),
+            "created_at": _portable_int(r.get("created_at"),
+                                        "created_at") or now,
+            "updated_at": _portable_int(r.get("updated_at"),
+                                        "updated_at") or now,
+        }, ("id",))
+        conn.execute(
+            "DELETE FROM reseller_nodes WHERE reseller_id=?",
+            (r["id"],))
+        for node_id in r.get("allowed_node_ids") or []:
+            if node_id in known_nodes:
+                conn.execute(
+                    "INSERT OR IGNORE INTO reseller_nodes "
+                    "(reseller_id,node_id) VALUES (?,?)",
+                    (r["id"], node_id))
+    counts["resellers"] = len(sections["resellers"])
+    for w in sections["reseller_wallets"]:
+        seen = w.get("manual_traffic_seen")
+        _portable_upsert(conn, "reseller_wallets", {
+            "reseller_id": w["reseller_id"],
+            "billing_mode": w.get("billing_mode") or "legacy",
+            "balance_micro": _portable_int(
+                w.get("balance_micro"), "balance_micro"),
+            "trial_ends_at": _portable_int(
+                w.get("trial_ends_at"), "trial_ends_at") or None,
+            "last_billed_at": _portable_int(
+                w.get("last_billed_at"), "last_billed_at"),
+            "billing_remainder": _portable_int(
+                w.get("billing_remainder"), "billing_remainder"),
+            "suspended": 1 if w.get("suspended") else 0,
+            "manual_traffic_used_bytes": _portable_int(
+                w.get("manual_traffic_used_bytes"),
+                "manual_traffic_used_bytes"),
+            "manual_traffic_seen": json.dumps(
+                seen if isinstance(seen, dict) else {}),
+            "manual_order_id": _portable_str(
+                w.get("manual_order_id"), "manual_order_id"),
+            "created_at": _portable_int(w.get("created_at"),
+                                        "created_at") or now,
+            "updated_at": _portable_int(w.get("updated_at"),
+                                        "updated_at") or now,
+        }, ("reseller_id",))
+    counts["reseller_wallets"] = len(sections["reseller_wallets"])
+    for tx in sections["reseller_wallet_tx"]:
+        _portable_upsert(conn, "reseller_wallet_tx", {
+            "id": tx["id"], "reseller_id": tx["reseller_id"],
+            "amount_micro": _portable_int(
+                tx.get("amount_micro"), "amount_micro"),
+            "balance_after_micro": _portable_int(
+                tx.get("balance_after_micro"),
+                "balance_after_micro"),
+            "kind": _portable_str(tx.get("kind"), "kind"),
+            "order_id": _portable_str(tx.get("order_id"),
+                                      "order_id"),
+            "period_start": _portable_int(
+                tx.get("period_start"), "period_start") or None,
+            "period_end": _portable_int(
+                tx.get("period_end"), "period_end") or None,
+            "detail": _portable_str(tx.get("detail"), "detail"),
+            "created_at": _portable_int(tx.get("created_at"),
+                                        "created_at") or now,
+        }, ("id",))
+    counts["reseller_wallet_tx"] = len(
+        sections["reseller_wallet_tx"])
+    for b in sections["reseller_user_billing"]:
+        if not isinstance(b.get("user_id"), str) or \
+                not b.get("user_id"):
+            raise ValueError(
+                "backup billing record is missing its user_id")
+        _portable_upsert(conn, "reseller_user_billing", {
+            "user_id": b["user_id"],
+            "reseller_id": b["reseller_id"],
+            "started_at": _portable_int(b.get("started_at"),
+                                        "started_at"),
+            "ended_at": _portable_int(b.get("ended_at"),
+                                      "ended_at") or None,
+        }, ("user_id",))
+    counts["reseller_user_billing"] = len(
+        sections["reseller_user_billing"])
+    # ---- gateways / logical nodes (internal server node is
+    # the server's own engine; it has no host counterpart) ----
+    imported_gateways = 0
+    for g in sections["gateways"]:
+        if g.get("is_internal"):
+            continue
+        _portable_upsert(conn, "gateways", {
+            "id": g["id"],
+            "name": _portable_str(g.get("name"), "name"),
+            "owner_reseller_id": _portable_str(
+                g.get("owner_reseller_id"), "owner_reseller_id"),
+            "enabled": 1 if g.get("enabled") else 0,
+            "credential_hash": _portable_str(
+                g.get("credential_hash"), "credential_hash"),
+            "instance_id": _portable_str(g.get("instance_id"),
+                                         "instance_id"),
+            "domain": _portable_str(g.get("domain"), "domain"),
+            "server_ip": _portable_str(g.get("server_ip"),
+                                       "server_ip"),
+            "version": _portable_str(g.get("version"), "version"),
+            "arch": _portable_str(g.get("arch"), "arch"),
+            "identity_public_key": _portable_str(
+                g.get("public_key"), "public_key"),
+            "last_reported_domain": _portable_str(
+                g.get("last_reported_domain"),
+                "last_reported_domain"),
+            "last_reported_ip": _portable_str(
+                g.get("last_reported_ip"), "last_reported_ip"),
+            "last_client_count": _portable_int(
+                g.get("last_client_count"), "last_client_count"),
+            "usage_bytes": _portable_int(g.get("usage_bytes"),
+                                         "usage_bytes"),
+            "last_reported_status": _portable_str(
+                g.get("last_reported_status"),
+                "last_reported_status"),
+            "config_version": _portable_int(
+                g.get("config_version"), "config_version"),
+            "cache_flush_seq": _portable_int(
+                g.get("cache_flush_seq"), "cache_flush_seq"),
+            "approval_status": _portable_str(
+                g.get("approval_status"), "approval_status")
+                or "awaiting_join",
+            "provisional_credential_hash": _portable_str(
+                g.get("provisional_credential_hash"),
+                "provisional_credential_hash"),
+            "provisional_credential_enc": encrypt_secret(
+                app, g["provisional_credential"])
+                if g.get("provisional_credential") else "",
+            "pending_credential_enc": encrypt_secret(
+                app, g["pending_credential"])
+                if g.get("pending_credential") else "",
+            "join_requested_at": _portable_int(
+                g.get("join_requested_at"), "join_requested_at")
+                or None,
+            "approved_at": _portable_int(g.get("approved_at"),
+                                         "approved_at") or None,
+            "rejected_at": _portable_int(g.get("rejected_at"),
+                                         "rejected_at") or None,
+            "last_health_status": _portable_str(
+                g.get("last_health_status"), "last_health_status"),
+            "last_health_message": _portable_str(
+                g.get("last_health_message"),
+                "last_health_message"),
+            "last_error": _portable_str(g.get("last_error"),
+                                        "last_error"),
+            "last_error_at": _portable_int(
+                g.get("last_error_at"), "last_error_at") or None,
+            "prev_credential_hash": _portable_str(
+                g.get("prev_credential_hash"),
+                "prev_credential_hash"),
+            "credential_rotated_at": _portable_int(
+                g.get("credential_rotated_at"),
+                "credential_rotated_at") or None,
+            "provisional_expires_at": _portable_int(
+                g.get("provisional_expires_at"),
+                "provisional_expires_at") or None,
+            "prev_expires_at": _portable_int(
+                g.get("prev_expires_at"), "prev_expires_at")
+                or None,
+            "update_version": _portable_str(
+                g.get("update_version"), "update_version"),
+            "update_url": _portable_str(g.get("update_url"),
+                                        "update_url"),
+            "update_status": _portable_str(
+                g.get("update_status"), "update_status"),
+            "update_issued_at": _portable_int(
+                g.get("update_issued_at"), "update_issued_at"),
+            "reinstall_id": _portable_str(g.get("reinstall_id"),
+                                          "reinstall_id"),
+            "reinstall_new_token":
+                1 if g.get("reinstall_new_token") else 0,
+            "reinstall_requested_at": _portable_int(
+                g.get("reinstall_requested_at"),
+                "reinstall_requested_at") or None,
+            "reinstall_expires_at": _portable_int(
+                g.get("reinstall_expires_at"),
+                "reinstall_expires_at") or None,
+            "reinstall_state": _portable_str(
+                g.get("reinstall_state"), "reinstall_state"),
+            "reinstall_message": _portable_str(
+                g.get("reinstall_message"), "reinstall_message"),
+            "reinstall_status_updated_at": _portable_int(
+                g.get("reinstall_updated_at"),
+                "reinstall_updated_at") or None,
+            "uptime_seconds": _portable_int(
+                g.get("uptime_seconds"), "uptime_seconds")
+                or None,
+            "last_applied_config_version": _portable_int(
+                g.get("last_applied_config_version"),
+                "last_applied_config_version") or None,
+            "joined_at": _portable_int(g.get("joined_at"),
+                                       "joined_at") or None,
+            "last_heartbeat_at": _portable_int(
+                g.get("last_heartbeat_at"), "last_heartbeat_at")
+                or None,
+            "default_node_done":
+                1 if g.get("default_node_done") else 0,
+            "stats_json": _portable_str(g.get("stats_json"),
+                                        "stats_json") or "{}",
+            "guide_primary": _portable_str(
+                g.get("guide_primary"), "guide_primary"),
+            "guide_secondary": _portable_str(
+                g.get("guide_secondary"), "guide_secondary"),
+            "guide_doh_url": _portable_str(
+                g.get("guide_doh_url"), "guide_doh_url"),
+            "guide_public_ip": _portable_str(
+                g.get("guide_public_ip"), "guide_public_ip"),
+            "created_at": _portable_int(g.get("created_at"),
+                                        "created_at") or now,
+            "updated_at": _portable_int(g.get("updated_at"),
+                                        "updated_at") or now,
+        }, ("id",))
+        imported_gateways += 1
+    counts["gateways"] = imported_gateways
+    imported_nodes = 0
+    skipped_internal_nodes = set()
+    for n in sections["logical_nodes"]:
+        if n.get("is_internal") or \
+                n.get("gateway_id") in internal_gateways:
+            skipped_internal_nodes.add(n["id"])
+            continue
+        _portable_upsert(conn, "nodes", {
+            "id": n["id"], "gateway_id": n["gateway_id"],
+            "tenant_id": _portable_str(n.get("tenant_id"),
+                                       "tenant_id") or n["id"],
+            "name": _portable_str(n.get("name"), "name"),
+            "enabled": 1 if n.get("enabled") else 0,
+            "plan": "gaming",
+            "sni_domains": json.dumps(
+                n.get("sni_domains") or []),
+            "registered_user_ips": json.dumps(
+                n.get("registered_user_ips") or []),
+            "last_client_count": _portable_int(
+                n.get("last_client_count"), "last_client_count"),
+            "usage_bytes": _portable_int(n.get("usage_bytes"),
+                                         "usage_bytes"),
+            "created_at": _portable_int(n.get("created_at"),
+                                        "created_at") or now,
+            "updated_at": _portable_int(n.get("updated_at"),
+                                        "updated_at") or now,
+        }, ("id",))
+        imported_nodes += 1
+    counts["logical_nodes"] = imported_nodes
+    for code in sections["join_codes"]:
+        if code.get("gateway_id") in internal_gateways:
+            continue
+        _portable_upsert(conn, "gateway_join_codes", {
+            "id": code["id"], "gateway_id": code["gateway_id"],
+            "code_hash": _portable_str(code.get("code_hash"),
+                                       "code_hash"),
+            "expires_at": _portable_int(code.get("expires_at"),
+                                        "expires_at"),
+            "used_at": _portable_int(code.get("used_at"),
+                                     "used_at") or None,
+            "revoked_at": _portable_int(code.get("revoked_at"),
+                                        "revoked_at") or None,
+            "created_at": _portable_int(code.get("created_at"),
+                                        "created_at") or now,
+        }, ("id",))
+    counts["join_codes"] = len(sections["join_codes"])
+    # ---- policies -> gaming plan rules + custom domains ----
+    if sections["policies"]:
+        gaming = [p["key"] for p in sections["policies"]
+                  if p.get("category") in (None, "", "gaming")
+                  and p.get("enabled")
+                  and p["key"] in PLAN_POLICY_KEYS]
+        if gaming:
+            defs = get_plan_definitions(conn)
+            defs["gaming"] = gaming
+            set_setting(conn, "plan_rules_json", json.dumps(
+                normalize_plan_definitions(defs)))
+        for policy in sections["policies"]:
+            domains = [str(d) for d in
+                       policy.get("custom_domains") or []]
+            if policy["key"] == "custom_blocked_domains" and \
+                    domains:
+                set_setting(conn, "custom_blocked_domains",
+                            "\n".join(domains))
+            if policy["key"] == "custom_direct_domains" and \
+                    domains:
+                set_setting(conn, "custom_direct_domains",
+                            "\n".join(domains))
+    counts["policies"] = len(sections["policies"])
+    # ---- clients -> node_users ----
+    placeholder_node = None
+    placeholder_clients = 0
+    used_usernames = {}
+    for row in conn.execute(
+            "SELECT node_id,username,id FROM node_users"):
+        used_usernames.setdefault(row[0], {})[row[1]] = row[2]
+    for client in sections["clients"]:
+        node_id = client.get("node_id") or ""
+        if node_id not in known_nodes or \
+                node_id in skipped_internal_nodes:
+            if placeholder_node is None:
+                placeholder_node = _portable_placeholder_node(
+                    conn, now)
+            node_id = placeholder_node
+            placeholder_clients += 1
+        username = str(client.get("name") or "").strip()[:80] \
+            or client["id"]
+        taken = used_usernames.setdefault(node_id, {})
+        if taken.get(username) not in (None, client["id"]):
+            suffix = 2
+            while ("%s-%d" % (username, suffix)) in taken:
+                suffix += 1
+            username = "%s-%d" % (username, suffix)
+        taken[username] = client["id"]
+        token = client["token"]
+        register = client.get("register_secret") or ""
+        allowed = client.get("allowed_ips") or []
+        custom = client.get("custom_policies")
+        _portable_upsert(conn, "node_users", {
+            "id": client["id"], "node_id": node_id,
+            "customer": username, "username": username,
+            "plan": "gaming",
+            "registered_ip": str(allowed[0]).strip()
+                if allowed else "",
+            "traffic_cap_bytes": int(round(
+                float(client.get("traffic_limit_gb") or 0)
+                * (1 << 30))),
+            "max_clients": _portable_int(
+                client.get("max_clients"), "max_clients"),
+            "expires_at": _parse_rfc3339(
+                client.get("expires_at")) or None,
+            "enabled": 1 if client.get("enabled") else 0,
+            "custom_policies": json.dumps(custom)
+                if isinstance(custom, list) and custom else "",
+            "reseller_id": client.get("owner_reseller_id") or "",
+            "sub_token_hash": hashlib.sha256(
+                token.encode()).hexdigest(),
+            "sub_token_enc": encrypt_secret(app, token),
+            "reg_password_hash": hashlib.sha256(
+                register.encode()).hexdigest() if register
+                else "",
+            "reg_password_enc": encrypt_secret(app, register)
+                if register else "",
+            "usage_bytes": _portable_int(
+                client.get("traffic_used_bytes"),
+                "traffic_used_bytes"),
+            "note": _portable_str(client.get("note"), "note"),
+            "traffic_reset_cycle": client.get(
+                "traffic_reset_cycle") or "",
+            "usage_reset_at": _parse_rfc3339(
+                client.get("traffic_reset_anchor")) or 0,
+            "created_at": _parse_rfc3339(
+                client.get("created_at")) or now,
+            "updated_at": now,
+        }, ("id",))
+    counts["clients"] = len(sections["clients"])
+    if placeholder_clients:
+        counts["clients_on_placeholder_node"] = \
+            placeholder_clients
+    return counts
+
+
+def _portable_placeholder_node(conn, now):
+    """Disabled gateway+node holding imported subscribers whose
+    server node has no host counterpart (e.g. the server's own
+    internal engine), so no subscriber is silently dropped."""
+    gateway_id = "imported-placeholder"
+    node_id = "imported-placeholder-node"
+    _portable_upsert(conn, "gateways", {
+        "id": gateway_id, "name": "Imported (no node yet)",
+        "owner_reseller_id": "", "enabled": 0,
+        "approval_status": "awaiting_join",
+        "created_at": now, "updated_at": now,
+    }, ("id",))
+    _portable_upsert(conn, "nodes", {
+        "id": node_id, "gateway_id": gateway_id,
+        "tenant_id": node_id, "name": "Imported (no node yet)",
+        "enabled": 0, "plan": "gaming",
+        "sni_domains": "[]", "registered_user_ips": "[]",
+        "created_at": now, "updated_at": now,
+    }, ("id",))
+    return node_id
+
+
+def restore_portable_backup_archive(app, conn, archive_bytes,
+                                    passphrase):
+    """Decrypt + import; counts dict. Caller commits."""
+    plain = decrypt_portable_backup(archive_bytes, passphrase)
+    try:
+        payload = json.loads(plain.decode("utf-8"))
+    except Exception:
+        raise ValueError("corrupt backup payload")
+    return restore_portable_payload(app, conn, payload)
+
 def send_backup_to_telegram(app, conn, transport=None):
     """Send the encrypted central backup via the backup bot.
 
@@ -6250,13 +7982,11 @@ def _sales_periodic(app, conn, transport=None):
     )
     sent = 0
     for name, step in steps:
-        conn.execute("SAVEPOINT rmd_sales_periodic")
+        # No SAVEPOINT (see process_periodic): a stale read
+        # snapshot across a network send made the next write
+        # fail instantly as "database is locked".
         try:
             value = step()
-            try:
-                conn.execute("RELEASE rmd_sales_periodic")
-            except sqlite3.Error:
-                pass  # step committed; savepoint already gone
             if name == "sales_reminders":
                 sent = value or 0
             # Release the write lock between network-sending
@@ -6264,10 +7994,9 @@ def _sales_periodic(app, conn, transport=None):
             conn.commit()
         except Exception:
             try:
-                conn.execute("ROLLBACK TO rmd_sales_periodic")
-                conn.execute("RELEASE rmd_sales_periodic")
-            except Exception:
                 conn.rollback()
+            except Exception:
+                pass
             logger.exception("sales periodic step %s failed", name)
     return sent
 
@@ -6286,7 +8015,8 @@ def process_auto_update(app, conn, opener=None):
         return False
     set_setting(conn, "auto_update_last_attempt_at", app.now())
     conn.commit()
-    status = panel_update_status(app, conn, opener=opener)
+    status = panel_update_status(app, conn, opener=opener,
+                                 inline_refresh=True)
     if not status.get("available"):
         return False
     ok, message = apply_panel_update(app, conn, opener=opener)
@@ -6390,7 +8120,7 @@ def prune_retention(conn, now, batch=5000):
 def process_periodic(app, conn, transport=None):
     """Reminders, backup, retries, monitoring, retention.
 
-    Every step is isolated with a savepoint and logged on
+    Every step is isolated (rollback on failure) and logged on
     failure: previously the first exception (e.g. one wallet)
     silently killed the whole run -- no backup, no alerts, no
     webhook drain -- and the claimed stamp hid it for the whole
@@ -6400,13 +8130,18 @@ def process_periodic(app, conn, transport=None):
     result = {"reminders": 0, "errors": {}}
 
     def run(name, fn, default=None, _retried=False):
-        conn.execute("SAVEPOINT rmd_periodic")
+        # No SAVEPOINT around the step: it opened a read snapshot
+        # that went stale the moment any other worker committed
+        # during the step's network sends, so the step's first
+        # write after a send failed instantly with SQLITE_BUSY_
+        # SNAPSHOT (busy_timeout cannot retry that) and the whole
+        # step re-ran, duplicating Telegram sends.  It also made
+        # conn.in_transaction true, defeating the BEGIN IMMEDIATE
+        # serialisation inside billing/wallet steps.  Steps that
+        # need atomicity take their own BEGIN IMMEDIATE; a failed
+        # step just rolls back its uncommitted remainder.
         try:
             value = fn()
-            try:
-                conn.execute("RELEASE rmd_periodic")
-            except sqlite3.Error:
-                pass  # step committed; savepoint already gone
             # Commit between steps: steps do network sends, and a
             # write transaction held across them starves every
             # other worker ("database is locked" on user create).
@@ -6414,10 +8149,9 @@ def process_periodic(app, conn, transport=None):
             return value
         except Exception as exc:
             try:
-                conn.execute("ROLLBACK TO rmd_periodic")
-                conn.execute("RELEASE rmd_periodic")
-            except Exception:
                 conn.rollback()
+            except Exception:
+                pass
             if not _retried and isinstance(
                     exc, sqlite3.OperationalError) and \
                     "locked" in str(exc).lower():
@@ -6634,6 +8368,7 @@ main{width:100%;max-width:1080px;margin:0 auto;padding:26px 26px 64px}
 main.narrow{max-width:460px;padding-top:9vh}
 /* ---- surfaces ---- */
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:16px}
+.card[id]{scroll-margin-top:76px}
 .page-head{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:18px}
 .page-head .sub{color:var(--muted);font-size:13px;margin-top:2px}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
@@ -7030,6 +8765,7 @@ MSG_FA = {
                          "غیرفعال می‌شوند.",
     "reseller_deleted": "نماینده حذف شد؛ کاربرانش به مدیر منتقل شدند.",
     "node_reinstall_requested": "درخواست نصب مجدد نود ثبت شد؛ در اتصال خودکار بعدی به نود می‌رسد و نتیجه فقط وقتی موفق است که خود نود گزارش کند.",
+    "node_benchmark_requested": "درخواست بنچمارک آپ‌استریم ثبت شد؛ در اتصال خودکار بعدی به نود می‌رسد و تأخیرها فقط وقتی نمایش داده می‌شوند که خود نود گزارش کند (نود قدیمی بدون پشتیبانی بنچمارک نتیجه‌ای برنمی‌گرداند).",
     "gateway_credential_rotated": "تعویض کلید اتصال شروع شد؛ کلید اتصالٔ جدید در اتصال خودکار بعدی تحویل و قدیمی بعد از اولین استفاده از جدید باطل می‌شود.",
     "advanced_saved": "تنظیمات پیشرفته ذخیره شد؛ در اتصال خودکار بعدی نودها اعمال می‌شود.",
     "cache_cleared": "درخواست خالی‌کردن کش ثبت شد؛ در اتصال خودکار بعدی (heartbeat) روی نودها اعمال می‌شود.",
@@ -7094,6 +8830,7 @@ MSG_EN = {
     "reseller_deleted": "Reseller deleted; its users moved to the "
                         "admin.",
     "node_reinstall_requested": "Node reinstall requested; it reaches the node on its next heartbeat and only counts as successful when the node itself reports success.",
+    "node_benchmark_requested": "Upstream benchmark requested; it reaches the node on its next heartbeat and latencies show only when the node itself reports them (an older node build without benchmark support returns no result).",
     "gateway_credential_rotated": "Credential rotation started; the new credential is delivered on the next heartbeat and the old one dies when the new one is first used.",
     "advanced_saved": "Advanced settings saved; they apply on the nodes' next heartbeat.",
     "cache_cleared": "Cache clear requested; it applies on the nodes' next heartbeat.",
@@ -7109,6 +8846,32 @@ def msg_text(req, msg):
     lang = getattr(req, "lang", "en")
     table = MSG_EN if lang == "en" else MSG_FA
     return table.get(msg, MSG_FA.get(msg, ""))
+
+
+def _nodes_msg_html(req, gateways, lang):
+    """Success alert for the node pages; the reinstall message
+    names the node it was requested for (looked up server-side
+    from the gateway id, never reflected from the query)."""
+    msg = req.query.get("msg", "")
+    if msg not in MSG_FA:
+        return ""
+    if msg == "node_reinstall_requested":
+        wanted = req.query.get("gateway", "")
+        for gateway in gateways or []:
+            if gateway["id"] == wanted:
+                name = gateway["name"] or gateway["id"]
+                text = (
+                    "Reinstall requested for node «%s»; it "
+                    "reaches the node on its next heartbeat and "
+                    "only counts as successful when the node "
+                    "itself reports success." % name
+                    if lang == "en" else
+                    "درخواست نصب مجدد نود «%s» ثبت شد؛ در "
+                    "اتصال خودکار بعدی به نود می‌رسد و نتیجه "
+                    "فقط وقتی موفق است که خود نود گزارش کند."
+                    % name)
+                return alert_html("ok", text)
+    return alert_html("ok", msg_text(req, msg))
 
 
 ICONS = {
@@ -7127,6 +8890,8 @@ ICONS = {
     "appearance": '<circle cx="12" cy="12" r="3.4"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.2 5.2l1.8 1.8M17 17l1.8 1.8M18.8 5.2 17 7M7 17l-1.8 1.8"/>',
     "update": '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3.5V8h-4.5"/>',
     "api": '<path d="m8 7-5 5 5 5M16 7l5 5-5 5"/>',
+    "logs": '<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>',
+    "guide": '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/>',
     "general": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z"/>',
     "profile": '<circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c.9-3.4 3.8-5 7.5-5s6.6 1.6 7.5 5"/>',
     "theme": '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M8 9v11"/>',
@@ -7318,6 +9083,17 @@ document.addEventListener('click',function(e){
     e.preventDefault();
     var cm=document.getElementById('confirm-modal');
     pendingConfirmForm=confirmBtn.closest('form');
+    /* Validate BEFORE the modal: a required field left empty
+       (e.g. the reinstall confirmation checkbox) must show its
+       native error now, not after the user confirms in the
+       modal and the submit silently dies. */
+    if(pendingConfirmForm&&!pendingConfirmForm.noValidate&&
+       !confirmBtn.formNoValidate&&
+       pendingConfirmForm.checkValidity&&
+       !pendingConfirmForm.checkValidity()){
+      pendingConfirmForm.reportValidity();
+      pendingConfirmForm=null;pendingConfirmSubmitter=null;
+      return;}
     /* The trigger is usually the submit button carrying the
        action (name="action" value="apply"/"rollback"/...);
        remember it so confirming submits WITH that name/value.
@@ -7565,15 +9341,16 @@ def live_refresh_html(seconds=15, lang="fa"):
             'setTimeout(tick,delay);})();</script>')
 
 
-def modal(mid, title, inner, lang="fa"):
+def modal(mid, title, inner, lang="fa", open_=False):
     close = "Close" if lang == "en" else "بستن"
-    return ('<div class="modal" id="%s" role="dialog" aria-modal="true" '
-            'aria-labelledby="%s-title">'
+    return ('<div class="modal%s" id="%s" role="dialog" '
+            'aria-modal="true" aria-labelledby="%s-title">'
             '<div class="modal-box"><div class="modal-head">'
             '<h2 id="%s-title">%s</h2>'
             '<button class="icon-btn" type="button" data-close '
             'aria-label="%s">✕</button></div>%s</div></div>'
-            % (mid, mid, mid, esc(title), close, inner))
+            % (" open" if open_ else "", mid, mid, mid,
+               esc(title), close, inner))
 
 
 def dots_menu(items, label=""):
@@ -7692,6 +9469,10 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         "settings": path.startswith(("/admin/settings", "/admin/system",
                                      "/admin/bot", "/admin/backup",
                                      "/admin/export")),
+        "policies": path.startswith("/admin/policies"),
+        "logs": path.startswith("/admin/logs"),
+        "guide": path.startswith("/admin/guide"),
+        "api": path == "/admin/api",
     }
     en = lang == "en"
     # Operator sessions cannot open Settings at all (403); do
@@ -7727,6 +9508,21 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         + ("" if operator else side_collapsible(
             "settings", t(lang, "settings"), settings_sub,
             open_=active["settings"], active=active["settings"]))
+        # Standalone pages like the server panel sidebar;
+        # same cards as Settings > Advanced, nothing removed.
+        # Operator keeps Policies/Guide (its role matrix);
+        # Logs/API stay admin/viewer like Settings.
+        + side_link("/admin/policies", "security",
+                    "Policies" if en else "سیاست‌ها",
+                    active["policies"])
+        + ("" if operator else
+           side_link("/admin/logs", "logs",
+                     "Logs" if en else "لاگ‌ها", active["logs"]))
+        + side_link("/admin/guide", "guide",
+                    "Guide" if en else "راهنما", active["guide"])
+        + ("" if operator else
+           side_link("/admin/api", "api",
+                     "API" if en else "API", active["api"]))
         + side_collapsible(
             "theme",
             "Subscription themes" if en else "تم‌های اشتراک",
@@ -8447,6 +10243,22 @@ def respond(req, status, body, content_type="text/html; charset=utf-8",
     caller_csp = bool(extra_headers) and any(
         name.lower() == "content-security-policy"
         for name, _ in extra_headers)
+    # Pages inline ~46KB of CSS/JS; on shared hosting the
+    # transfer (not the render) dominates login/status latency
+    # for a remote checker/browser.  gzip when the client asks
+    # for it (Apache/mod_deflate behind Passenger then leaves
+    # the already-encoded body alone).
+    if len(body) > 1024 and isinstance(body, (bytes, bytearray)) \
+            and content_type.startswith(
+                ("text/html", "application/json", "text/plain")) \
+            and "gzip" in (getattr(req, "headers", {}) or {}).get(
+                "accept-encoding", "").lower() \
+            and not (extra_headers and any(
+                name.lower() == "content-encoding"
+                for name, _ in extra_headers)):
+        body = gzip.compress(bytes(body), compresslevel=6)
+        extra_headers = list(extra_headers or []) + [
+            ("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]
     headers = [("Content-Type", content_type),
                ("Content-Length", str(len(body))),
                ("X-Content-Type-Options", "nosniff"),
@@ -8484,9 +10296,10 @@ def redirect(req, location):
     return respond(req, 302, b"", extra_headers=[("Location", location)])
 
 
-def json_respond(req, status, obj):
+def json_respond(req, status, obj, extra_headers=None):
     body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    return respond(req, status, body, "application/json; charset=utf-8")
+    return respond(req, status, body, "application/json; charset=utf-8",
+                   extra_headers=extra_headers)
 
 
 # --------------------------------------------------------------------------
@@ -8526,9 +10339,9 @@ def current_admin(app, req, conn):
     idle = session_idle_minutes(conn)
     last_seen = row["last_seen"] if "last_seen" in row.keys() else None
     if idle and last_seen and now - int(last_seen) > idle * 60:
-        conn.execute("DELETE FROM sessions WHERE token_hash=?",
-                     (token_hash,))
-        conn.commit()
+        _best_effort_write(
+            conn, "DELETE FROM sessions WHERE token_hash=?",
+            (token_hash,))
         return None
     username = (row["username"] or "") if "username" in row.keys() else ""
     primary_name = app.admin_username(conn)
@@ -8540,9 +10353,9 @@ def current_admin(app, req, conn):
         "NOCASE", (username,)).fetchone() if username else None
     if sub is not None:
         if not sub["enabled"]:
-            conn.execute("DELETE FROM sessions WHERE token_hash=?",
-                         (token_hash,))
-            conn.commit()
+            _best_effort_write(
+                conn, "DELETE FROM sessions WHERE token_hash=?",
+                (token_hash,))
             return None
         role = sub["role"] if sub["role"] in PANEL_ROLES else "viewer"
         identity = {"username": sub["username"], "role": role,
@@ -8551,9 +10364,9 @@ def current_admin(app, req, conn):
         identity = {"username": primary_name, "role": "admin",
                     "primary": True}
     else:
-        conn.execute("DELETE FROM sessions WHERE token_hash=?",
-                     (token_hash,))
-        conn.commit()
+        _best_effort_write(
+            conn, "DELETE FROM sessions WHERE token_hash=?",
+            (token_hash,))
         return None
     if not getattr(req, "_session_refreshed", False):
         ttl = session_ttl_seconds(conn)
@@ -8562,20 +10375,24 @@ def current_admin(app, req, conn):
         created_at = int(row["created_at"] or now)
         absolute_end = created_at + ttl
         if absolute_end <= now:
-            conn.execute("DELETE FROM sessions WHERE token_hash=?",
-                         (token_hash,))
-            conn.commit()
+            _best_effort_write(
+                conn, "DELETE FROM sessions WHERE token_hash=?",
+                (token_hash,))
             return None
         slide = int(row["expires_at"]) - now < ttl // 2
-        touch = idle > 0 or not last_seen or now - int(last_seen) >= 60
+        # Refresh last_seen at most once a minute (idle
+        # enforcement keeps 60s granularity): touching on every
+        # request made each admin GET a write+fsync that queued
+        # behind -- and could 503 on -- any busy writer.
+        touch = not last_seen or now - int(last_seen) >= 60
         if slide or touch:
             new_expiry = min(now + ttl, absolute_end) if slide \
                 else min(int(row["expires_at"]), absolute_end)
-            conn.execute(
+            _best_effort_write(
+                conn,
                 "UPDATE sessions SET expires_at=?,last_seen=? "
                 "WHERE token_hash=?",
                 (new_expiry, now, token_hash))
-            conn.commit()
             if slide:
                 req.set_cookie("wpd_session", token,
                                max_age=max(0, new_expiry - now))
@@ -8616,7 +10433,8 @@ def admin_role_forbidden(role, path, method):
         if role == "operator":
             return path.startswith((
                 "/admin/settings", "/admin/system", "/admin/bot",
-                "/admin/advanced/"))
+                "/admin/advanced/", "/admin/logs")) or \
+                path == "/admin/api"
         return False
     if role == "viewer":
         return True
@@ -8747,26 +10565,25 @@ def create_api_key(conn, name, scopes, rate_limit=None,
 
 
 def rotate_api_key(conn, key_id, now=None):
-    """Replace a key's secret; returns (row, raw_once) or (None, '')."""
+    """Replace a key's secret; returns (row, raw_once) or (None, '').
+
+    Server-panel parity: rotation never resurrects a key. A
+    revoked key rotates to nothing (callers answer 404, exactly
+    like the server); an expired or disabled key keeps its
+    expiry/enabled state, so the fresh secret is just as dead
+    as the old one until an admin explicitly re-enables/extends
+    it through the edit form."""
     now = int(now if now is not None else time.time())
     row = conn.execute("SELECT * FROM api_keys WHERE id=?",
                        (key_id,)).fetchone()
-    if row is None:
+    if row is None or row["revoked_at"]:
         return None, ""
     raw = "rmd_api_" + secrets.token_urlsafe(32)
-    # Rotating an expired key must not hand back a dead key:
-    # it gets a fresh expiry (the original lifetime, or 30 days
-    # when that was not positive).
-    expires_at = row["expires_at"]
-    if expires_at and int(expires_at) <= now:
-        lifetime = int(expires_at) - int(row["created_at"] or now)
-        expires_at = now + (lifetime if lifetime > 0
-                            else 30 * 86400)
     conn.execute(
-        "UPDATE api_keys SET key_hash=?,prefix=?,enabled=1,"
-        "revoked_at=NULL,expires_at=?,updated_at=? WHERE id=?",
+        "UPDATE api_keys SET key_hash=?,prefix=?,updated_at=? "
+        "WHERE id=? AND revoked_at IS NULL",
         (hashlib.sha256(raw.encode()).hexdigest(), raw[:16],
-         expires_at, now, key_id))
+         now, key_id))
     return conn.execute("SELECT * FROM api_keys WHERE id=?",
                         (key_id,)).fetchone(), raw
 
@@ -8995,9 +10812,19 @@ def webhook_events_of(row):
     return events if isinstance(events, list) else []
 
 
+MAX_WEBHOOKS = 50
+
+
 def create_webhook(app, conn, name, url, events, secret=None,
                    enabled=True, now=None):
-    """Create a webhook; returns (row, secret_once)."""
+    """Create a webhook; returns (row, secret_once).
+
+    Server-panel parity: at most MAX_WEBHOOKS webhooks exist;
+    creating the 51st raises ValueError and writes nothing."""
+    count = conn.execute(
+        "SELECT COUNT(*) FROM webhooks").fetchone()[0]
+    if count >= MAX_WEBHOOKS:
+        raise ValueError("webhook limit reached")
     now = int(now if now is not None else app.now())
     raw_secret = secret or ("whsec_" + secrets.token_urlsafe(32))
     hook_id = str(uuid.uuid4())
@@ -9506,9 +11333,16 @@ def is_authed(app, req, conn):
 def login_page(req, error="", status=200, totp_required=False, conn=None):
     lang = getattr(req, "lang", "en")
     msg = req.query.get("msg", "")
-    branding = master_branding(conn) if conn is not None else {}
-    logo_src = branding.get("logo") or DEFAULT_LOGO_URL
-    slogan = branding.get("slogan") or ""
+    # Dispatch already loaded branding into the request shell;
+    # re-querying it here doubled the settings reads (and the
+    # logo data URL fetch) on the login page.
+    if hasattr(req, "master_logo"):
+        logo_src = req.master_logo or DEFAULT_LOGO_URL
+        slogan = getattr(req, "master_slogan", "") or ""
+    else:
+        branding = master_branding(conn) if conn is not None else {}
+        logo_src = branding.get("logo") or DEFAULT_LOGO_URL
+        slogan = branding.get("slogan") or ""
     body = ('<div class="brand-hero">'
             '<img src="%s" alt="RMD PANEL" '
             'onerror="this.style.display=\'none\'"></div>'
@@ -9601,12 +11435,17 @@ def sub_admin_totp_enabled(sub):
 
 
 def totp_any_enabled(conn):
-    if totp_enabled(conn):
-        return True
+    # One query (was three settings reads + a panel_admins scan
+    # on every login page render).
     try:
         return conn.execute(
+            "SELECT 1 WHERE EXISTS ("
+            "SELECT 1 FROM settings WHERE key='totp_enabled' "
+            "AND value='1') AND EXISTS ("
+            "SELECT 1 FROM settings WHERE key='totp_secret_enc' "
+            "AND value<>'') OR EXISTS ("
             "SELECT 1 FROM panel_admins WHERE totp_enabled=1 "
-            "AND totp_secret_enc<>'' LIMIT 1").fetchone() is not None
+            "AND totp_secret_enc<>'') LIMIT 1").fetchone() is not None
     except Exception:
         return False
 
@@ -9981,20 +11820,34 @@ def handle_login(app, req, conn):
                               if lang == "en" else
                               "کد ورود دومرحله‌ای اشتباه است.", 401,
                               totp_required=True, conn=conn)
-    app.record_attempt(conn, "login", req.ip, True)
-    # A successful sign-in clears the failure streak, so earlier
-    # typos cannot combine with one later mistake into a lockout.
-    app.clear_attempts(conn, [("login", req.ip, ""),
-                              ("login", req.ip, login_subject)])
-    token = secrets.token_urlsafe(32)
-    ttl = session_ttl_seconds(conn)
-    conn.execute(
-        "INSERT INTO sessions(token_hash,created_at,expires_at,"
-        "username,role,last_seen) VALUES(?,?,?,?,?,?)",
-        (hashlib.sha256(token.encode()).hexdigest(), app.now(),
-         app.now() + ttl, identity[0], identity[1], app.now()))
-    conn.execute("DELETE FROM sessions WHERE expires_at<?", (app.now(),))
-    conn.commit()
+    # The password check above (pbkdf2) takes long enough that a
+    # heartbeat/bot commit can land mid-login; the session write
+    # then queues on the write lock.  Retry this small, atomic
+    # write block a few times instead of 503-ing a correct admin
+    # login as "panel busy" (rollback between attempts makes the
+    # replay exact: no duplicate session/attempt rows).
+    for _login_attempt in range(4):
+        try:
+            app.record_attempt(conn, "login", req.ip, True)
+            # A successful sign-in clears the failure streak, so earlier
+            # typos cannot combine with one later mistake into a lockout.
+            app.clear_attempts(conn, [("login", req.ip, ""),
+                                      ("login", req.ip, login_subject)])
+            token = secrets.token_urlsafe(32)
+            ttl = session_ttl_seconds(conn)
+            conn.execute(
+                "INSERT INTO sessions(token_hash,created_at,expires_at,"
+                "username,role,last_seen) VALUES(?,?,?,?,?,?)",
+                (hashlib.sha256(token.encode()).hexdigest(), app.now(),
+                 app.now() + ttl, identity[0], identity[1], app.now()))
+            conn.execute("DELETE FROM sessions WHERE expires_at<?", (app.now(),))
+            conn.commit()
+            break
+        except sqlite3.OperationalError as exc:
+            conn.rollback()
+            if not _is_db_locked(exc) or _login_attempt == 3:
+                raise
+            time.sleep(0.25 * (_login_attempt + 1))
     req.set_cookie("wpd_session", token, max_age=ttl)
     csrf = secrets.token_urlsafe(32)
     req.cookies["wpd_csrf"] = csrf
@@ -11411,12 +13264,60 @@ def _advanced_error(req, message, status=400):
         authed=True, csrf=req.csrf_token()))
 
 
+def plan_rules_card_html(conn, lang, csrf=""):
+    """Plan-rules card, shared by Settings > Advanced and
+    the standalone Policies page (server parity)."""
+    en = lang == "en"
+    plan_defs = get_plan_definitions(conn)
+    plan_sections = ""
+    for plan in PLANS:
+        checks = "".join(
+            '<label class="check"><input type="checkbox" '
+            'name="plan_rule_%s" value="%s"%s> %s</label>'
+            % (plan, key,
+               " checked" if key in plan_defs.get(plan, []) else "",
+               esc(label_en if en else label_fa))
+            for key, label_en, label_fa in PLAN_POLICY_CATALOG)
+        plan_sections += (
+            '<details class="advanced"><summary>%s (%d)</summary>'
+            '<div class="grid2">%s</div></details>'
+            % (esc(plan_label(plan, lang)),
+               len(plan_defs.get(plan, [])), checks))
+    plan_rules_card = (
+        '<div class="card"><h2>%s</h2>'
+        '<form method="post" action="/admin/settings/plan-rules">%s'
+        '%s<p class="muted small">%s</p>'
+        '<div class="form-foot"><button class="btn" type="submit">%s'
+        '</button></div></form></div>'
+        % ("Plan rules (synced to nodes)" if en else
+           "قوانین پلن‌ها (همگام به نودها)",
+           csrf_field(csrf), plan_sections,
+           "Categories per plan are synced to every node on its next "
+           "heartbeat. Locked categories stay locked in every "
+           "plan. Game downloads "
+           "and updates are a per-user advanced setting (open by "
+           "default), not a plan category." if en else
+           "دسته‌های هر پلن در اتصال خودکار بعدی به همه نودها همگام "
+           "می‌شود. دسته‌های قفل‌شده در همه پلن‌ها قفل "
+           "می‌مانند. دانلود و آپدیت "
+           "بازی تنظیم پیشرفتهٔ هر کاربر است (پیش‌فرض باز)، نه "
+           "دستهٔ پلن.",
+           "Save plan rules" if en else "ذخیره قوانین پلن‌ها"))
+    return plan_rules_card
+
+
 def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
-                  req=None, role="admin"):
+                  req=None, role="admin", section="all"):
     """Real server-panel features in master Settings -> Advanced:
     node status/health/stats, diagnostics, access policy, REST API,
     panel admins, security, branding, subscription portal, connection
-    guide, event log and cache/update operations."""
+    guide, event log and cache/update operations.
+
+    section selects the standalone sidebar pages (server
+    parity): "policies" | "logs" | "guide" | "api" render only
+    their cards; "all" is the full Advanced tab. Nothing is
+    removed from Advanced — the pages are additional doors to
+    the same cards/forms."""
     en = lang == "en"
     now = app.now()
     query = getattr(req, "query", {}) or {}
@@ -12426,13 +14327,16 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         for row in attempt_rows_data)
     events_card = (
         '<div class="card"><h2>%s</h2>'
-        '<form method="get" action="/admin/settings" class="toolbar">'
-        '<input type="hidden" name="tab" value="advanced">'
+        '<form method="get" action="%s" class="toolbar">'
+        '%s'
         '<input type="text" name="q" value="%s" placeholder="%s">'
         '<input type="text" name="event" value="%s" placeholder="%s">'
         '<button class="btn ghost small" type="submit">%s</button>'
         '</form>%s%s</div>'
         % ("Event log" if en else "لاگ رویدادها",
+           "/admin/logs" if section == "logs" else "/admin/settings",
+           "" if section == "logs" else
+           '<input type="hidden" name="tab" value="advanced">',
            esc(q), "Search…" if en else "جست‌وجو…",
            esc(event_filter),
            "event filter" if en else "فیلتر رویداد",
@@ -12499,6 +14403,14 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
            "موتور DNS، کوئری زنده و DoH روی خود نود/سرور اجرا می‌شوند، "
            "نه روی هاست اشتراکی.",
            _node_reinstall_html(lang)))
+    if section == "policies":
+        return games_card + plan_rules_card + rules_card
+    if section == "logs":
+        return diagnostics_card + events_card
+    if section == "guide":
+        return guide_card
+    if section == "api":
+        return rest_card + api_keys_card + webhooks_card + api_card
     return (nodes_card + stats_card + diagnostics_card + games_card
             + plan_rules_card + rules_card + rest_card
             + api_keys_card + webhooks_card + admins_card
@@ -12776,10 +14688,18 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     "Secret must be at least 16 characters."
                     if en else
                     "secret باید حداقل ۱۶ نویسه باشد."))
-            _row, raw_secret = create_webhook(
-                app, conn, form.get("name") or "", url, events,
-                secret=secret,
-                enabled=bool(form.get("enabled")), now=now)
+            try:
+                _row, raw_secret = create_webhook(
+                    app, conn, form.get("name") or "", url, events,
+                    secret=secret,
+                    enabled=bool(form.get("enabled")), now=now)
+            except ValueError:
+                conn.rollback()
+                return _advanced_error(req, (
+                    "Webhook limit reached (50); delete one "
+                    "first." if en else
+                    "سقف وبهوک پر است (۵۰)؛ اول یکی را حذف "
+                    "کنید."))
             conn.commit()
             return secret_page(
                 "Webhook secret" if en else "secret وبهوک",
@@ -13410,6 +15330,38 @@ def handle_backup_restore(app, req, conn):
 
 
 
+ADVANCED_SECTION_PAGES = {
+    "/admin/policies": ("policies", "Policies", "سیاست‌ها"),
+    "/admin/logs": ("logs", "Logs", "لاگ‌ها"),
+    "/admin/guide": ("guide", "Guide", "راهنما"),
+    "/admin/api": ("api", "API", "API"),
+}
+
+
+def handle_advanced_section(app, req, conn, section):
+    """Standalone Policies/Logs/Guide/API pages (server
+    sidebar parity): the same Advanced cards on their own
+    page; Settings > Advanced keeps every card too."""
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    csrf = req.csrf_token()
+    titles = {name: (en_title, fa_title)
+              for name, en_title, fa_title
+              in ADVANCED_SECTION_PAGES.values()}
+    title = titles[section][0 if en else 1]
+    plan_card = plan_rules_card_html(conn, lang, csrf) \
+        if section == "policies" else ""
+    body = advanced_html(
+        app, conn, lang, csrf, plan_card, req,
+        role=getattr(req, "admin_role", "admin"),
+        section=section)
+    msg = req.query.get("msg", "")
+    if msg:
+        body = alert_html("ok", msg) + body
+    return respond(req, 200, page(req, title, body, authed=True,
+                                  csrf=csrf))
+
+
 def handle_system(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
@@ -13844,41 +15796,7 @@ def handle_system(app, req, conn):
            "تا بازیابی نودها را وصل نگه دارد؛ بدون اسرار خام و "
            "کلید خصوصی. بازیابی به فایل/متغیر اسرار بیرون از "
            "دیتابیس نیاز دارد (README)."))
-    plan_defs = get_plan_definitions(conn)
-    plan_sections = ""
-    for plan in PLANS:
-        checks = "".join(
-            '<label class="check"><input type="checkbox" '
-            'name="plan_rule_%s" value="%s"%s> %s</label>'
-            % (plan, key,
-               " checked" if key in plan_defs.get(plan, []) else "",
-               esc(label_en if en else label_fa))
-            for key, label_en, label_fa in PLAN_POLICY_CATALOG)
-        plan_sections += (
-            '<details class="advanced"><summary>%s (%d)</summary>'
-            '<div class="grid2">%s</div></details>'
-            % (esc(plan_label(plan, lang)),
-               len(plan_defs.get(plan, [])), checks))
-    plan_rules_card = (
-        '<div class="card"><h2>%s</h2>'
-        '<form method="post" action="/admin/settings/plan-rules">%s'
-        '%s<p class="muted small">%s</p>'
-        '<div class="form-foot"><button class="btn" type="submit">%s'
-        '</button></div></form></div>'
-        % ("Plan rules (synced to nodes)" if en else
-           "قوانین پلن‌ها (همگام به نودها)",
-           csrf_field(csrf), plan_sections,
-           "Categories per plan are synced to every node on its next "
-           "heartbeat. Locked categories stay locked in every "
-           "plan. Game downloads "
-           "and updates are a per-user advanced setting (open by "
-           "default), not a plan category." if en else
-           "دسته‌های هر پلن در اتصال خودکار بعدی به همه نودها همگام "
-           "می‌شود. دسته‌های قفل‌شده در همه پلن‌ها قفل "
-           "می‌مانند. دانلود و آپدیت "
-           "بازی تنظیم پیشرفتهٔ هر کاربر است (پیش‌فرض باز)، نه "
-           "دستهٔ پلن.",
-           "Save plan rules" if en else "ذخیره قوانین پلن‌ها"))
+    plan_rules_card = plan_rules_card_html(conn, lang, csrf)
     exports = (
         '<details class="advanced"><summary>%s</summary>%s'
         '<p><a href="/admin/export/backup.json">%s</a></p></details>'
@@ -14067,8 +15985,71 @@ def handle_system(app, req, conn):
                 _snap_rows or ('<div class="empty">%s</div>' % (
                     "No snapshot yet." if en else
                     "هنوز اسنپ‌شاتی نیست."))))
-        content = backup_section + restore_card + snapshot_card \
-            + exports
+        portable_card = (
+            '<div class="card"><h2>%s</h2>'
+            '<form method="post" '
+            'action="/admin/backup/portable-export">%s'
+            '<label>%s</label>'
+            '<input type="password" name="portable_passphrase" '
+            'dir="ltr" autocomplete="new-password" '
+            'minlength="10" required>'
+            '<div class="form-foot"><button class="btn" '
+            'type="submit">%s</button></div></form>'
+            '<form method="post" '
+            'action="/admin/backup/portable-import">%s'
+            '<label>%s</label>'
+            '<input type="file" accept=".json,application/json" '
+            'onchange="var f=this.files[0];if(!f)return;'
+            'var r=new FileReader();r.onload=function(){'
+            'document.getElementById(\'portable-backup-data\')'
+            '.value=r.result};r.readAsText(f);">'
+            '<input type="hidden" name="portable_backup_data" '
+            'id="portable-backup-data">'
+            '<label>%s</label>'
+            '<input type="password" name="portable_passphrase" '
+            'dir="ltr" autocomplete="current-password" '
+            'minlength="10" required>'
+            '<label class="check"><input type="checkbox" '
+            'name="confirm_restore" value="1"> %s</label>'
+            '<div class="form-foot"><button class="btn" '
+            'type="submit">%s</button></div></form>'
+            '<p class="muted small">%s</p></div>'
+            % ("Portable backup (host ⇄ server)" if en else
+               "بکاپ قابل حمل (هاست ⇄ سرور)",
+               csrf_field(csrf),
+               "Passphrase (at least 10 characters)" if en else
+               "رمز بکاپ (حداقل ۱۰ نویسه)",
+               "Download portable backup" if en else
+               "دانلود بکاپ قابل حمل",
+               csrf_field(csrf),
+               "Portable backup file (rmd-panel-backup-v1)"
+               if en else
+               "فایل بکاپ قابل حمل (rmd-panel-backup-v1)",
+               "Passphrase (at least 10 characters)" if en else
+               "رمز بکاپ (حداقل ۱۰ نویسه)",
+               "I confirm current data is merged/replaced by "
+               "the backup" if en else
+               "تأیید می‌کنم داده‌های فعلی با بکاپ جایگزین/ادغام شود",
+               "Import portable backup" if en else
+               "واردکردن بکاپ قابل حمل",
+               "Same passphrase format as the server panel "
+               "(Argon2id + AES-GCM): this file restores on the "
+               "server panel and a server portable backup "
+               "imports here. Import merges records and never "
+               "deletes host-only data; a snapshot of the "
+               "current state is taken first. Restoring this "
+               "file on the server replaces its core sections "
+               "and settings that the host does not carry."
+               if en else
+               "همان فرمت رمزدار پنل سرور (Argon2id + AES-GCM): "
+               "این فایل روی پنل سرور بازیابی می‌شود و بکاپ قابل "
+               "حمل سرور هم اینجا وارد می‌شود. واردکردن رکوردها "
+               "را ادغام می‌کند و دادهٔ مخصوص هاست را حذف "
+               "نمی‌کند؛ قبلش از وضعیت فعلی اسنپ‌شات گرفته "
+               "می‌شود. بازیابی این فایل روی سرور، بخش‌های اصلی "
+               "و تنظیماتی را که هاست ندارد جایگزین می‌کند."))
+        content = backup_section + restore_card + portable_card \
+            + snapshot_card + exports
     else:
         content = (general + plan_rules_card + account
                    + '<details class="advanced"><summary>%s</summary>%s%s'
@@ -14668,6 +16649,111 @@ def handle_backup_download(app, req, conn):
                         'attachment; filename="%s"' % filename)])
 
 
+def handle_portable_backup_export(app, req, conn):
+    """Download the passphrase portable backup (host/server
+    shared format rmd-panel-backup-v1)."""
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    passphrase = req.form.get("portable_passphrase") or ""
+    if len(passphrase) < 10:
+        return _settings_error(req, (
+            "Backup passphrase must be at least 10 characters."
+            if en else
+            "رمز بکاپ قابل حمل باید حداقل ۱۰ نویسه باشد."))
+    try:
+        archive, _skipped = build_portable_backup_archive(
+            app, conn, passphrase)
+    except PortableBackupUnavailable:
+        conn.rollback()
+        return _settings_error(req, (
+            "Portable backup is not available on this host: "
+            "no Argon2id/AES-GCM backend (argon2-cffi, "
+            "cryptography, or system libargon2+libcrypto) was "
+            "found. No file was created." if en else
+            "بکاپ قابل حمل روی این هاست در دسترس نیست: هیچ "
+            "بک‌اند Argon2id/AES-GCM پیدا نشد و فایلی ساخته "
+            "نشد."), 503)
+    except ValueError as exc:
+        conn.rollback()
+        return _settings_error(req, str(exc))
+    filename = "rmd-panel-portable-backup-%s.json" % \
+        datetime.fromtimestamp(
+            app.now(), TEHRAN).strftime("%Y%m%d-%H%M")
+    return respond(
+        req, 200, archive, "application/octet-stream",
+        extra_headers=[("Content-Disposition",
+                        'attachment; filename="%s"' % filename)])
+
+
+def handle_portable_backup_import(app, req, conn):
+    """Import a portable backup from the server panel (or a
+    host-made one). Validated before any write; a snapshot of
+    the current state is taken first like the central
+    restore."""
+    lang = getattr(req, "lang", "en")
+    en = lang == "en"
+    if not req.form.get("confirm_restore"):
+        return _settings_error(req, (
+            "Tick the confirmation to import the backup."
+            if en else
+            "برای واردکردن بکاپ، تیک تأیید را بزنید."))
+    passphrase = req.form.get("portable_passphrase") or ""
+    if len(passphrase) < 10:
+        return _settings_error(req, (
+            "Backup passphrase must be at least 10 characters."
+            if en else
+            "رمز بکاپ قابل حمل باید حداقل ۱۰ نویسه باشد."))
+    raw = (req.form.get("portable_backup_data") or "").strip()
+    if not raw:
+        return _settings_error(req, (
+            "No backup file was selected." if en else
+            "فایل بکاپ انتخاب نشده است."))
+    if len(raw) > PORTABLE_BACKUP_MAX_BYTES:
+        return _settings_error(req, (
+            "Backup file is too large." if en else
+            "حجم فایل بکاپ بیش از حد است."))
+    # Decrypt + validate first: wrong passphrase / corrupt
+    # archive must change nothing, not even a snapshot.
+    try:
+        plain = decrypt_portable_backup(
+            raw.encode("utf-8"), passphrase)
+        payload = json.loads(plain.decode("utf-8"))
+    except PortableBackupUnavailable:
+        return _settings_error(req, (
+            "Portable backup is not available on this host: "
+            "no Argon2id/AES-GCM backend was found. Nothing "
+            "changed." if en else
+            "بکاپ قابل حمل روی این هاست در دسترس نیست و چیزی "
+            "تغییر نکرد."), 503)
+    except Exception as exc:
+        return _settings_error(req, (
+            "Portable backup could not be opened: %s" % exc
+            if en else
+            "بکاپ قابل حمل باز نشد (رمز اشتباه یا فایل خراب): "
+            "%s" % exc))
+    try:
+        _snapshot_before_restore(app, conn)
+    except Exception:
+        conn.rollback()
+        return _settings_error(req, (
+            "Pre-import snapshot failed; import aborted."
+            if en else
+            "اسنپ‌شات قبل از واردکردن انجام نشد؛ واردکردن "
+            "متوقف شد."), 500)
+    try:
+        counts = restore_portable_payload(app, conn, payload)
+    except Exception as exc:
+        conn.rollback()
+        return _settings_error(req, (
+            "Portable backup import failed, nothing was "
+            "changed: %s" % exc if en else
+            "واردکردن بکاپ قابل حمل انجام نشد و چیزی تغییر "
+            "نکرد: %s" % exc))
+    conn.commit()
+    return redirect(
+        req, "/admin/settings?tab=backup&msg=backup_restored")
+
+
 def handle_reminders_process(app, req, conn):
     process_periodic(app, conn)
     conn.commit()
@@ -14899,7 +16985,8 @@ def handle_dashboard(app, req, conn):
 )
     return respond(req,200,page(req,t(lang,"dashboard"),body,authed=True,csrf=csrf))
 
-def api_error(req, status, code, lic=None, app=None, extra=None):
+def api_error(req, status, code, lic=None, app=None, extra=None,
+              extra_headers=None):
     message_fa, message_en = API_ERRORS.get(
         code, ("خطای نامشخص.", "Unknown error."))
     obj = {
@@ -14916,7 +17003,8 @@ def api_error(req, status, code, lic=None, app=None, extra=None):
         obj["server_time"] = app.now()
     if extra:
         obj.update(extra)
-    return json_respond(req, status, obj)
+    return json_respond(req, status, obj,
+                        extra_headers=extra_headers)
 
 
 
@@ -14960,6 +17048,25 @@ def validate_reported_binding(req, app, fields):
 
 def node_secret_hash(value):
     return hashlib.sha256((value or "").strip().encode("utf-8")).hexdigest()
+
+
+def normalize_receipt_text(value):
+    """Canonical card-receipt text for duplicate detection.
+
+    Persian/Arabic digits fold to ASCII, case folds and
+    whitespace collapses, so the same tracking reference typed
+    two ways is still one receipt."""
+    text = str(value or "").translate(str.maketrans(
+        "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    return " ".join(text.casefold().split())
+
+
+def receipt_text_hash(value):
+    normalized = normalize_receipt_text(value)
+    if len(normalized) < 4:
+        return ""
+    return hashlib.sha256(
+        normalized.encode("utf-8")).hexdigest()
 
 
 def new_gateway_join_code():
@@ -15101,6 +17208,33 @@ def gateway_serving(conn, gateway, now, reseller_id=""):
         row = conn.execute(
             "SELECT 1 FROM nodes WHERE gateway_id=? AND "
             "enabled=1 LIMIT 1", (gateway["id"],)).fetchone()
+    return row is not None
+
+
+def gateways_any_serving(conn, gateways, now, reseller_id=""):
+    """gateways_any_serving: any() over gateway_serving with ONE
+    nodes query for the whole fleet (the public /status page and
+    the miniapp home used to query per gateway).  Rows need the
+    gateway_healthy columns plus id/owner_reseller_id."""
+    healthy = [gw for gw in gateways if gateway_healthy(gw, now)]
+    if not healthy:
+        return False
+    marks = ",".join("?" for _ in healthy)
+    if reseller_id:
+        row = conn.execute(
+            "SELECT 1 FROM nodes n JOIN gateways g "
+            "ON g.id=n.gateway_id WHERE n.gateway_id IN (%s) "
+            "AND n.enabled=1 AND (g.owner_reseller_id=? OR "
+            "EXISTS (SELECT 1 FROM reseller_nodes rn "
+            "WHERE rn.node_id=n.id AND rn.reseller_id=?)) "
+            "LIMIT 1" % marks,
+            [gw["id"] for gw in healthy]
+            + [reseller_id, reseller_id]).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM nodes WHERE gateway_id IN (%s) "
+            "AND enabled=1 LIMIT 1" % marks,
+            [gw["id"] for gw in healthy]).fetchone()
     return row is not None
 
 
@@ -15817,12 +17951,15 @@ def gateway_config(conn, gateway, now=None, app=None,
             token = _decrypt_cached(raw_user["sub_token_enc"]) \
                 if raw_user["sub_token_enc"] else None
             if not token:
-                token = secrets.token_urlsafe(24)
-                enc = encrypt_secret(app, token)
-                conn.execute(
-                    "UPDATE node_users SET sub_token_hash=?,"
-                    "sub_token_enc=? WHERE id=?",
-                    (node_secret_hash(token), enc, raw_user["id"]))
+                # CAS mint: a concurrent config build / portal
+                # request may mint first; send the winner's
+                # secret, never overwrite it with ours.
+                token = ensure_user_sub_token(
+                    app, conn, raw_user, commit=False)
+                _fresh = conn.execute(
+                    "SELECT sub_token_enc FROM node_users "
+                    "WHERE id=?", (raw_user["id"],)).fetchone()
+                enc = _fresh[0] if _fresh else ""
                 token_ph = "enc:" + hashlib.sha256(
                     enc.encode()).hexdigest()[:24]
                 minted = True
@@ -15830,13 +17967,12 @@ def gateway_config(conn, gateway, now=None, app=None,
                 raw_user["reg_password_enc"]) \
                 if raw_user["reg_password_enc"] else None
             if not register_secret:
-                register_secret = secrets.token_urlsafe(18)
-                enc = encrypt_secret(app, register_secret)
-                conn.execute(
-                    "UPDATE node_users SET reg_password_hash=?,"
-                    "reg_password_enc=? WHERE id=?",
-                    (node_secret_hash(register_secret), enc,
-                     raw_user["id"]))
+                register_secret = ensure_user_reg_password(
+                    app, conn, raw_user, commit=False)
+                _fresh = conn.execute(
+                    "SELECT reg_password_enc FROM node_users "
+                    "WHERE id=?", (raw_user["id"],)).fetchone()
+                enc = _fresh[0] if _fresh else ""
                 reg_ph = "enc:" + hashlib.sha256(
                     enc.encode()).hexdigest()[:24]
                 minted = True
@@ -16069,6 +18205,17 @@ def _node_token_status_text(gateway, now, lang):
         ago_text(_row_value(gateway, "last_heartbeat_at"), now, lang))
 
 
+# SQL fragment clearing a pending reinstall directive. Revoking
+# or rejecting a credential (or a fresh join on the same gateway)
+# must not leave the old request behind for the next node that
+# connects to pick up as if it were meant for it.
+_REINSTALL_CLEAR_SQL = (
+    "reinstall_id='',reinstall_new_token=0,"
+    "reinstall_requested_at=NULL,reinstall_expires_at=NULL,"
+    "reinstall_state='',reinstall_message='',"
+    "reinstall_status_updated_at=NULL,")
+
+
 def _reinstall_effective_state(gateway, now):
     """Stored reinstall state as the panel must honestly show it.
 
@@ -16079,10 +18226,21 @@ def _reinstall_effective_state(gateway, now):
     if gateway is None or not _row_value(gateway, "reinstall_id"):
         return ""
     state = _row_value(gateway, "reinstall_state") or "pending"
-    expires = _row_value(gateway, "reinstall_expires_at")
-    if state in ("pending", "running") and expires and \
-            now > int(expires):
-        return "expired"
+    if state == "pending":
+        expires = _row_value(gateway, "reinstall_expires_at")
+        if expires and now > int(expires):
+            return "expired"
+    elif state == "running":
+        # Server parity: running is bounded from the node's
+        # last report (45 minutes), not from the request; past
+        # it the outcome is unknown, never a fabricated
+        # success/failure.
+        updated = _row_value(
+            gateway, "reinstall_status_updated_at") or \
+            _row_value(gateway, "reinstall_requested_at")
+        if updated and now - int(updated) > \
+                NODE_REINSTALL_RUNNING_DEADLINE_SECONDS:
+            return "unknown"
     return state
 
 
@@ -16095,7 +18253,9 @@ def _reinstall_directive(gateway, now):
     simply re-delivered on the next heartbeat). Terminal or
     expired requests are never sent again.
     """
-    if gateway is None:
+    if gateway is None or not _row_value(gateway, "enabled"):
+        # Disabled after the request was stored: the directive
+        # is not delivered until re-enabled (server round 17).
         return None
     if _reinstall_effective_state(gateway, now) not in (
             "pending", "running"):
@@ -16150,27 +18310,285 @@ def _record_reinstall_status(conn, gateway, fields, now, ip=""):
     # plausible window, else stamp the panel's receipt time.
     updated_at = reported_at if requested_at <= reported_at \
         <= now + 300 else now
-    conn.execute(
+    # Conditional on the CURRENT row, not the snapshot read
+    # before this heartbeat: a concurrent heartbeat may have
+    # already landed a terminal state (or a newer report), and
+    # this stale one must not regress it. Terminal states are
+    # final and report times only move forward.
+    cur = conn.execute(
         "UPDATE gateways SET reinstall_state=?,"
         "reinstall_message=?,reinstall_status_updated_at=?,"
-        "updated_at=? WHERE id=? AND reinstall_id=?",
+        "updated_at=? WHERE id=? AND reinstall_id=? "
+        "AND reinstall_state NOT IN "
+        "('succeeded','failed','rolled_back') "
+        "AND (reinstall_status_updated_at IS NULL "
+        "OR reinstall_status_updated_at<=?)",
         (state, message, updated_at, now, gateway["id"],
-         report["id"]))
-    if state != stored or message != (
-            _row_value(gateway, "reinstall_message") or ""):
+         report["id"], updated_at))
+    if cur.rowcount and (state != stored or message != (
+            _row_value(gateway, "reinstall_message") or "")):
         log_node_event(conn, gateway["id"],
                        "node_reinstall_" + state, message, ip, now)
+
+
+def _benchmark_effective_state(gateway, now):
+    """Stored benchmark state as honestly shown: pending past
+    its window is 'expired' (no report came — the node may be
+    an older build without benchmark support), running with a
+    stale report is 'unknown'."""
+    if gateway is None or not _row_value(gateway, "benchmark_id"):
+        return ""
+    state = _row_value(gateway, "benchmark_state") or "pending"
+    if state == "pending":
+        expires = _row_value(gateway, "benchmark_expires_at")
+        if expires and now > int(expires):
+            return "expired"
+    elif state == "running":
+        updated = _row_value(
+            gateway, "benchmark_status_updated_at") or \
+            _row_value(gateway, "benchmark_requested_at")
+        if updated and now - int(updated) > \
+                NODE_BENCHMARK_RUNNING_DEADLINE_SECONDS:
+            return "unknown"
+    return state
+
+
+def _benchmark_directive(gateway, now):
+    """Heartbeat-answer `benchmark` field, or None (disabled
+    nodes and terminal/expired requests get nothing)."""
+    if gateway is None or not _row_value(gateway, "enabled"):
+        return None
+    if _benchmark_effective_state(gateway, now) not in (
+            "pending", "running"):
+        return None
+    return {
+        "id": _row_value(gateway, "benchmark_id"),
+        "requested_at": int(
+            _row_value(gateway, "benchmark_requested_at") or 0),
+        "expires_at": int(
+            _row_value(gateway, "benchmark_expires_at") or 0),
+    }
+
+
+def _record_benchmark_result(conn, gateway, fields, now, ip=""):
+    """Store the node's `benchmark_result` heartbeat report;
+    only the current request id counts and a terminal state
+    never regresses."""
+    report = fields.get("benchmark_result")
+    if not report or gateway is None:
+        return
+    if not _row_value(gateway, "benchmark_id") or \
+            report["id"] != _row_value(gateway, "benchmark_id"):
+        return
+    stored = _row_value(gateway, "benchmark_state") or "pending"
+    if stored in ("succeeded", "failed"):
+        return
+    state = report["state"]
+    message = _sanitize_reinstall_message(report.get("message"))
+    reported_at = int(report.get("updated_at") or 0)
+    requested_at = int(
+        _row_value(gateway, "benchmark_requested_at") or 0)
+    updated_at = reported_at if requested_at <= reported_at \
+        <= now + 300 else now
+    result_json = json.dumps(report.get("upstreams") or [])
+    cur = conn.execute(
+        "UPDATE gateways SET benchmark_state=?,"
+        "benchmark_message=?,benchmark_status_updated_at=?,"
+        "benchmark_result_json=?,updated_at=? WHERE id=? "
+        "AND benchmark_id=? AND benchmark_state NOT IN "
+        "('succeeded','failed') "
+        "AND (benchmark_status_updated_at IS NULL "
+        "OR benchmark_status_updated_at<=?)",
+        (state, message, updated_at, result_json, now,
+         gateway["id"], report["id"], updated_at))
+    if cur.rowcount and state != stored:
+        log_node_event(conn, gateway["id"],
+                       "node_benchmark_" + state, message, ip, now)
+
+
+def _start_node_benchmark(conn, gateway, now,
+                          owner_reseller_id, ip="", actor=""):
+    """Create a benchmark request; None on success, else an
+    error key: disabled | not_ready | offline | duplicate |
+    lost. An offline node gets no fake pending request: the
+    directive rides the heartbeat, so the node must be
+    connected now."""
+    if not _row_value(gateway, "enabled"):
+        return "disabled"
+    if gateway["approval_status"] != "approved" or \
+            not gateway["credential_hash"]:
+        return "not_ready"
+    last = _row_value(gateway, "last_heartbeat_at")
+    if not last or now - int(last) > NODE_ONLINE_WINDOW_SECONDS:
+        return "offline"
+    if _benchmark_effective_state(gateway, now) in (
+            "pending", "running"):
+        return "duplicate"
+    request_id = str(uuid.uuid4())
+    cur = conn.execute(
+        "UPDATE gateways SET benchmark_id=?,"
+        "benchmark_requested_at=?,benchmark_expires_at=?,"
+        "benchmark_state='pending',benchmark_message='',"
+        "benchmark_status_updated_at=NULL,"
+        "benchmark_result_json='',updated_at=? WHERE id=? "
+        "AND owner_reseller_id=? AND enabled=1 "
+        "AND approval_status='approved' "
+        "AND credential_hash<>'' AND ("
+        "benchmark_id='' OR benchmark_state IN "
+        "('','succeeded','failed') "
+        "OR (benchmark_state='pending' AND "
+        "(benchmark_expires_at IS NULL "
+        "OR benchmark_expires_at<?)) "
+        "OR (benchmark_state='running' AND "
+        "COALESCE(benchmark_status_updated_at,"
+        "benchmark_requested_at,0)<?))",
+        (request_id, now, now + NODE_BENCHMARK_TTL_SECONDS, now,
+         gateway["id"], owner_reseller_id, now,
+         now - NODE_BENCHMARK_RUNNING_DEADLINE_SECONDS))
+    if cur.rowcount == 0:
+        conn.rollback()
+        fresh = get_gateway(conn, gateway["id"])
+        if fresh is None or \
+                fresh["owner_reseller_id"] != owner_reseller_id:
+            return "lost"
+        if not _row_value(fresh, "enabled"):
+            return "disabled"
+        if _benchmark_effective_state(fresh, now) in (
+                "pending", "running"):
+            return "duplicate"
+        return "not_ready"
+    log_node_event(conn, gateway["id"], "node_benchmark_requested",
+                   actor, ip, now)
+    return None
+
+
+def _benchmark_error_text(error, lang):
+    en = lang == "en"
+    texts = {
+        "disabled": (
+            "This node is disabled; enable it first, then "
+            "request the benchmark. Nothing changed." if en else
+            "این نود غیرفعال است؛ اول فعالش کنید، بعد بنچمارک "
+            "بخواهید. چیزی تغییر نکرد."),
+        "not_ready": (
+            "This node is not approved/connected yet, so a "
+            "benchmark cannot reach it." if en else
+            "این نود هنوز تأیید/وصل نشده است و بنچمارک به آن "
+            "نمی‌رسد."),
+        "offline": (
+            "This node is offline (no recent heartbeat), so no "
+            "benchmark was queued. Wait until it connects, then "
+            "try again." if en else
+            "این نود آفلاین است (اتصال خودکار تازه ندارد) و "
+            "بنچمارکی ثبت نشد؛ وقتی وصل شد دوباره تلاش کنید."),
+        "duplicate": (
+            "A benchmark for this node is already "
+            "pending/running; a second one was not queued."
+            if en else
+            "بنچمارک این نود از قبل در انتظار/در حال انجام است "
+            "و دومی ثبت نشد."),
+        "lost": (
+            "Node not found." if en else "نود پیدا نشد."),
+    }
+    return texts.get(error, texts["not_ready"])
+
+
+def _benchmark_panel_html(lang, gateway, now, csrf, action_url):
+    """Upstream benchmark button + last result next to the
+    node. Latencies are only what the node itself reported;
+    no report inside the window says so (old node build)."""
+    en = lang == "en"
+    state = _benchmark_effective_state(gateway, now)
+    labels = {
+        "pending": ("Pending — waiting for the node's report"
+                    if en else "در انتظار — منتظر گزارش نود"),
+        "running": ("Benchmarking now" if en else
+                    "در حال بنچمارک"),
+        "succeeded": ("Done (reported by the node)" if en else
+                      "انجام شد (گزارش خود نود)"),
+        "failed": ("Failed (reported by the node)" if en else
+                   "ناموفق (گزارش خود نود)"),
+        "expired": (
+            "No result came back — the node may run an older "
+            "build without benchmark support and needs a node "
+            "update; no latency was measured." if en else
+            "نتیجه‌ای برنگشت — نود ممکن است نسخهٔ قدیمی بدون "
+            "پشتیبانی بنچمارک باشد و نیازمند آپدیت نود است؛ "
+            "تأخیری اندازه گرفته نشد."),
+        "unknown": (
+            "Unknown — the node stopped reporting mid-run; no "
+            "result was confirmed." if en else
+            "نامشخص — نود وسط کار گزارش نداد و نتیجه‌ای تأیید "
+            "نشد."),
+    }
+    rows = ""
+    if state == "succeeded":
+        try:
+            upstreams = json.loads(
+                _row_value(gateway, "benchmark_result_json")
+                or "[]")
+        except ValueError:
+            upstreams = []
+        for item in upstreams if isinstance(upstreams, list) \
+                else []:
+            if not isinstance(item, dict):
+                continue
+            latency = item.get("latency_ms")
+            latency_text = ("%.1f ms" % latency
+                            if isinstance(latency, (int, float))
+                            else "—")
+            rows += (
+                '<tr><td class="mono" dir="ltr">%s</td>'
+                '<td dir="ltr">%s</td><td>%s</td><td>%s</td></tr>'
+                % (esc(str(item.get("address") or "")),
+                   esc(latency_text),
+                   esc(str(item.get("hits") or 0)),
+                   esc(str(item.get("errors") or 0))))
+    table = (
+        '<div class="table-wrap"><table><thead><tr>'
+        '<th>%s</th><th>%s</th><th>%s</th><th>%s</th>'
+        '</tr></thead><tbody>%s</tbody></table></div>'
+        % ("Upstream" if en else "آپ‌استریم",
+           "Latency" if en else "تأخیر",
+           "Hits" if en else "موفق",
+           "Errors" if en else "خطا", rows)) if rows else ""
+    message = _row_value(gateway, "benchmark_message") or ""
+    status = ""
+    if state:
+        status = '<p class="muted small">%s%s</p>' % (
+            esc(labels.get(state, state)),
+            (" — " + esc(message)) if message else "")
+    disabled = not _row_value(gateway, "enabled")
+    form = "" if disabled else (
+        '<form method="post" action="%s">%s'
+        '<div class="form-foot"><button class="btn ghost small" '
+        'type="submit">%s</button></div></form>'
+        % (esc(action_url), csrf_field(csrf),
+           "Benchmark upstreams" if en else
+           "بنچمارک آپ‌استریم‌ها"))
+    if disabled:
+        status += ('<p class="muted small">%s</p>'
+                   % esc(_benchmark_error_text("disabled", lang)))
+    return ('<div class="card"><h2>%s</h2>%s%s%s</div>'
+            % ("Upstream benchmark" if en else
+               "بنچمارک آپ‌استریم", status, table, form))
 
 
 def _start_node_reinstall(conn, gateway, now, new_token,
                           owner_reseller_id, ip="", actor=""):
     """Create a reinstall request; None on success, else an
-    error key: not_ready | rotation_pending | duplicate | lost.
+    error key: disabled | not_ready | rotation_pending |
+    duplicate | lost.
 
     The conditional UPDATE re-checks ownership and the
     no-simultaneous-request rule atomically, so a stale owner or
     a double submit can never queue a second reinstall.
     """
+    if not _row_value(gateway, "enabled"):
+        # Server round 17: reinstalling a node the owner
+        # switched off must not resurrect service behind the
+        # disable.
+        return "disabled"
     if gateway["approval_status"] != "approved" or \
             not gateway["credential_hash"]:
         return "not_ready"
@@ -16186,21 +18604,29 @@ def _start_node_reinstall(conn, gateway, now, new_token,
         "reinstall_expires_at=?,reinstall_state='pending',"
         "reinstall_message='',reinstall_status_updated_at=NULL,"
         "updated_at=? WHERE id=? AND owner_reseller_id=? "
+        "AND enabled=1 "
         "AND approval_status='approved' AND credential_hash<>'' "
         "AND pending_credential_enc='' AND ("
         "reinstall_id='' OR reinstall_state IN "
         "('','succeeded','failed','rolled_back') "
-        "OR reinstall_expires_at IS NULL "
-        "OR reinstall_expires_at<?)",
+        "OR (reinstall_state='pending' AND "
+        "(reinstall_expires_at IS NULL "
+        "OR reinstall_expires_at<?)) "
+        "OR (reinstall_state='running' AND "
+        "COALESCE(reinstall_status_updated_at,"
+        "reinstall_requested_at,0)<?))",
         (request_id, 1 if new_token else 0, now,
          now + NODE_REINSTALL_TTL_SECONDS, now, gateway["id"],
-         owner_reseller_id, now))
+         owner_reseller_id, now,
+         now - NODE_REINSTALL_RUNNING_DEADLINE_SECONDS))
     if cur.rowcount == 0:
         conn.rollback()
         fresh = get_gateway(conn, gateway["id"])
         if fresh is None or \
                 fresh["owner_reseller_id"] != owner_reseller_id:
             return "lost"
+        if not _row_value(fresh, "enabled"):
+            return "disabled"
         if _reinstall_effective_state(fresh, now) in (
                 "pending", "running"):
             return "duplicate"
@@ -16246,6 +18672,11 @@ def _reinstall_error_text(error, lang):
             "درخواست نصب مجدد این نود از قبل در انتظار/در حال "
             "انجام است و درخواست دومی ثبت نشد؛ منتظر نتیجه یا "
             "پایان مهلتش بمانید."),
+        "disabled": (
+            "This node is disabled; enable it first, then "
+            "request the reinstall. Nothing changed." if en else
+            "این نود غیرفعال است؛ اول آن را فعال کنید، بعد نصب "
+            "مجدد بخواهید. چیزی تغییر نکرد."),
         "lost": (
             "Node not found." if en else "نود پیدا نشد."),
         "not_owner": (
@@ -16295,10 +18726,17 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
             if en else
             "نامشخص/ناموفق — مهلت گذشت و نتیجه‌ای از نود نرسید؛ "
             "موفقیت تأیید نشده است"),
+        "unknown": (
+            "Unknown — no final report from the node for over "
+            "45 minutes; check the node, then request again if "
+            "needed" if en else
+            "نامشخص — بیش از ۴۵ دقیقه گزارش پایانی از نود "
+            "نیامد؛ وضعیت نود را بررسی کنید و در صورت نیاز "
+            "دوباره درخواست بدهید"),
     }
     css = {"pending": "b-pending", "running": "b-pending",
            "succeeded": "b-active", "failed": "b-expired",
-           "rolled_back": "b-expired",
+           "rolled_back": "b-expired", "unknown": "b-expired",
            "expired": "b-expired"}.get(state, "b-pending")
     status_html = ""
     if state:
@@ -16372,6 +18810,9 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
             "نصب مجدد این نود از قبل در انتظار/در حال انجام "
             "است؛ تا وقتی نتیجه گزارش شود یا مهلت ۳۰ دقیقه‌ای‌اش "
             "بگذرد، درخواست دومی نمی‌شود ثبت کرد.")
+    if not _row_value(gateway, "enabled"):
+        return head + '<p class="muted small">%s</p>' % esc(
+            _reinstall_error_text("disabled", lang))
     if gateway["approval_status"] != "approved" or \
             not gateway["credential_hash"]:
         return head + '<p class="muted small">%s</p>' % esc(
@@ -16379,13 +18820,14 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
     if gateway["pending_credential_enc"]:
         return head + '<p class="muted small">%s</p>' % esc(
             _reinstall_error_text("rotation_pending", lang))
+    node_name = gateway["name"] or gateway["id"]
     confirm_body = (
-        "Reinstall this node now? It may disconnect briefly. "
+        "Reinstall node «%s» now? It may disconnect briefly. "
         "Its identity, users, usage and remaining time are "
-        "preserved." if en else
-        "همین نود الان نصب مجدد شود؟ ممکن است مدت کوتاهی قطع "
+        "preserved." % node_name if en else
+        "نود «%s» الان نصب مجدد شود؟ ممکن است مدت کوتاهی قطع "
         "شود. هویت، کاربران، مصرف و زمان باقی‌مانده‌اش حفظ "
-        "می‌شود.")
+        "می‌شود." % node_name)
     return head + (
         '<form method="post" action="%s">%s'
         '<label><input type="radio" name="reinstall_token_mode" '
@@ -16410,14 +18852,16 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
            else
            "توکن تازه صادر و توکن قبلی باطل می‌شود؛ همان هویت "
            "و تایم و داده حفظ می‌شود و تأیید دوباره لازم نیست",
-           "I confirm reinstalling this node; its identity, "
-           "users, usage and remaining time are preserved."
-           if en else
-           "تأیید می‌کنم نصب مجدد همین نود شروع شود؛ هویت، "
-           "کاربران، مصرف و زمان باقی‌مانده‌اش حفظ می‌شود.",
+           ("I confirm reinstalling node «%s»; its identity, "
+            "users, usage and remaining time are preserved."
+            % esc(node_name)) if en else
+           ("تأیید می‌کنم نصب مجدد نود «%s» شروع شود؛ هویت، "
+            "کاربران، مصرف و زمان باقی‌مانده‌اش حفظ می‌شود."
+            % esc(node_name)),
            confirm_attrs(
                confirm_body,
-               "Reinstall node" if en else "نصب مجدد نود",
+               ("Reinstall node «%s»" % node_name) if en else
+               ("نصب مجدد نود «%s»" % node_name),
                "Start reinstall" if en else "شروع نصب مجدد"),
            "Reinstall node" if en else "نصب مجدد نود"))
 
@@ -17332,7 +19776,7 @@ def handle_nodes(app, req, conn):
             owner_label = ('<span class="badge b-active">%s</span>'
                            % ("Master node" if en else "نود مستر"))
         cards.append(
-            '<div class="card">'
+            '<div class="card" id="gateway-%s">'
              '<div class="page-head"><div><h2>%s %s %s %s</h2>'             '<div class="sub muted small">%s · <span class="mono">%s</span>'
             '</div></div>'
             '<div style="display:flex;gap:8px;align-items:center">'
@@ -17354,7 +19798,7 @@ def handle_nodes(app, req, conn):
             '%s'
             '<h3>%s (%d)</h3>%s%s%s%s'
             '</div>'
-            % (esc(gw["name"]), _gateway_badge(gw, now, lang),
+            % (gid, esc(gw["name"]), _gateway_badge(gw, now, lang),
                _approval_badge(gw, lang), owner_label,
                "Gateway" if en else "gateway", gid,
                ('<button class="btn ghost small" type="button" '
@@ -17392,6 +19836,11 @@ def handle_nodes(app, req, conn):
                    lang, gw, now, csrf,
                    "/admin/nodes/gateways/%s/reinstall" % gid,
                    can_request=not gw["owner_reseller_id"])
+                + ("" if gw["owner_reseller_id"] else
+                   _benchmark_panel_html(
+                       lang, gw, now, csrf,
+                       "/admin/nodes/gateways/%s/benchmark"
+                       % gid))
                 + _node_reinstall_html(lang, gw, now))
                if _is_admin_role(req) else "",
                "Logical nodes" if en else "نودها", len(nodes),
@@ -17444,7 +19893,7 @@ def handle_nodes(app, req, conn):
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
-        + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
+        + _nodes_msg_html(req, gateways, lang)
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div>%s</div>'
         % (t(lang, "nodes"),
@@ -17563,7 +20012,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.59"
+PANEL_VERSION = "1.0.60"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -17641,7 +20090,59 @@ def fetch_panel_update(opener=None):
         return None
 
 
-def panel_update_status(app, conn, force=False, opener=None):
+def _kick_update_check(app):
+    """Refresh the cached update status on a daemon thread.
+
+    The dashboard/update page used to fetch GitHub inline when
+    the 6h cache expired: the admin's page load waited seconds
+    for three network calls, and the status write afterwards
+    queued on the write lock.  Single-flight per app; the DB
+    attempt stamp remains the cross-worker throttle.
+    """
+    lock = getattr(app, "_update_check_lock", None)
+    if lock is None:
+        lock = app._update_check_lock = threading.Lock()
+    with lock:
+        now = time.monotonic()
+        if getattr(app, "_update_check_running", False) or \
+                now - getattr(app, "_update_check_kicked_at", 0) < 300:
+            return False
+        app._update_check_running = True
+        app._update_check_kicked_at = now
+
+    def _thread():
+        conn = None
+        try:
+            conn = app.db()
+            panel_update_status(app, conn, force=True)
+        except Exception:
+            logger.exception("background update check failed")
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            with lock:
+                app._update_check_running = False
+
+    try:
+        threading.Thread(target=_thread, daemon=True).start()
+    except Exception:
+        logger.exception("update check thread start failed")
+        with lock:
+            app._update_check_running = False
+        return False
+    return True
+
+
+def panel_update_status(app, conn, force=False, opener=None,
+                        inline_refresh=False):
     """Cached update status; checks GitHub at most every 6 hours.
 
     A failed fetch is reported honestly (``check_failed``): it
@@ -17649,7 +20150,12 @@ def panel_update_status(app, conn, force=False, opener=None):
     SUCCESSFUL check), never overwrites the cached latest
     release, and never reads as "up to date". Failures are
     throttled by a separate last-attempt stamp so a broken
-    network is not retried on every page load."""
+    network is not retried on every page load.
+
+    A due refresh runs in the background and the cached status
+    is returned at once, unless the caller explicitly needs the
+    fresh answer (force / inline_refresh / an injected opener /
+    periodic_sync tests): page loads never wait for GitHub."""
     now = app.now()
     cached = {}
     try:
@@ -17668,8 +20174,14 @@ def panel_update_status(app, conn, force=False, opener=None):
         conn, "panel_update_check_failed", "") == "1"
     if not isinstance(cached, dict):
         cached = {}
-    if force or now - max(checked, attempt) >= 6 * 3600 \
-            or (not cached and not attempt):
+    due = force or now - max(checked, attempt) >= 6 * 3600 \
+        or (not cached and not attempt)
+    if due and not force and not inline_refresh \
+            and opener is None \
+            and not app.cfg.get("periodic_sync"):
+        _kick_update_check(app)
+        due = False
+    if due:
         found = fetch_panel_update(opener)
         set_setting(conn, "panel_update_last_attempt_at", now)
         if found:
@@ -19151,31 +21663,38 @@ def public_server_status_page(app, req, conn, owner_reseller_id="",
     leaking the master brand and master servers to every
     reseller's buyers.
     """
+    # Only the columns the health check reads (g.* dragged
+    # stats_json and encrypted credential copies into a public
+    # page), and one nodes query for the whole fleet instead of
+    # gateway_serving's per-gateway query (N+1 on /status).
+    _cols = ("g.id,g.enabled,g.approval_status,"
+             "g.last_heartbeat_at,g.last_health_status,"
+             "g.last_error,g.owner_reseller_id")
     if neutral:
         rows = []
     elif owner_reseller_id:
         rows = conn.execute(
-            "SELECT DISTINCT g.* FROM gateways g WHERE "
+            "SELECT DISTINCT %s FROM gateways g WHERE "
             "g.enabled=1 AND g.approval_status='approved' AND "
             "(g.owner_reseller_id=? OR EXISTS (SELECT 1 FROM "
             "nodes n JOIN reseller_nodes rn ON rn.node_id=n.id "
             "WHERE n.gateway_id=g.id AND rn.reseller_id=?)) "
-            "ORDER BY g.created_at",
+            "ORDER BY g.created_at" % _cols,
             (owner_reseller_id, owner_reseller_id)).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM gateways WHERE enabled=1 AND "
-            "approval_status='approved' AND owner_reseller_id='' "
-            "ORDER BY created_at").fetchall()
+            "SELECT %s FROM gateways g WHERE g.enabled=1 AND "
+            "g.approval_status='approved' AND "
+            "g.owner_reseller_id='' "
+            "ORDER BY g.created_at" % _cols).fetchall()
     now = app.now()
     en = getattr(req, "lang", "fa") == "en"
     # Aggregate only: one online/offline for the whole service.
     # Per-server rows (and even the server count, via singular/
     # plural or numbering) leak fleet size and which server is
     # down; buyers only need "سرورها: آنلاین/آفلاین".
-    online = any(gateway_serving(conn, gw, now,
-                                  owner_reseller_id)
-                 for gw in rows)
+    online = gateways_any_serving(
+        conn, rows, now, owner_reseller_id)
     word = "Servers" if en else "سرورها"
     state = ("online" if online else "offline") if en else \
         ("آنلاین" if online else "آفلاین")
@@ -19262,6 +21781,7 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         _settle_gateway_billing(conn, gateway_id, now)
         conn.execute(
             "UPDATE gateways SET approval_status='rejected',"
+            + _REINSTALL_CLEAR_SQL +
             "rejected_at=?,credential_hash='',"
             "prev_credential_hash='',prev_expires_at=NULL,"
             "pending_credential_enc='',"
@@ -19308,7 +21828,23 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                 status=404 if error == "lost" else 400)
         conn.commit()
         return redirect(
-            req, "/admin/nodes?msg=node_reinstall_requested")
+            req, "/admin/nodes?msg=node_reinstall_requested"
+            "&gateway=%s#gateway-%s" % (gateway_id, gateway_id))
+    if action == "benchmark":
+        if gateway["owner_reseller_id"]:
+            return _nodes_error(
+                req, _benchmark_error_text("lost", lang),
+                status=403)
+        error = _start_node_benchmark(
+            conn, gateway, now, "", req.ip, actor="admin")
+        if error:
+            return _nodes_error(
+                req, _benchmark_error_text(error, lang),
+                status=404 if error == "lost" else 400)
+        conn.commit()
+        return redirect(
+            req, "/admin/nodes?msg=node_benchmark_requested"
+            "&gateway=%s#gateway-%s" % (gateway_id, gateway_id))
     if action == "rotate-credential":
         if gateway["approval_status"] != "approved" or \
                 not gateway["credential_hash"]:
@@ -19342,6 +21878,13 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         return redirect(
             req, "/admin/nodes?msg=gateway_credential_rotated")
     if action == "update-latest":
+        if not gateway["enabled"]:
+            return _nodes_error(
+                req, "This node is disabled; enable it first, "
+                "then request the update. Nothing changed."
+                if en else
+                "این نود غیرفعال است؛ اول آن را فعال کنید، بعد "
+                "آپدیت بخواهید. چیزی تغییر نکرد.")
         if (gateway["arch"] or "") not in ("amd64", "arm64"):
             return _nodes_error(
                 req, "This node's architecture is not known yet "
@@ -19372,6 +21915,16 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         url = (req.form.get("update_url") or "").strip()[:500]
         sha = (req.form.get("update_sha256") or "").strip().lower()
         if version or url or sha:
+            if not gateway["enabled"]:
+                # Issuing an update directive to a disabled
+                # node is blocked (server round 17); clearing
+                # one (empty form) stays allowed.
+                return _nodes_error(
+                    req, "This node is disabled; enable it "
+                    "first, then request the update. Nothing "
+                    "changed." if en else
+                    "این نود غیرفعال است؛ اول آن را فعال کنید، "
+                    "بعد آپدیت بخواهید. چیزی تغییر نکرد.")
             if not version or not url.startswith("https://") or \
                     not re.fullmatch(r"[0-9a-f]{64}", sha):
                 return _nodes_error(
@@ -19395,6 +21948,7 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
             "provisional_credential_hash='',"
             "provisional_credential_enc='',"
             "provisional_expires_at=NULL,pending_credential_enc='',"
+            + _REINSTALL_CLEAR_SQL +
             "approval_status='awaiting_join' WHERE id=?",
             (gateway_id,))
         bump_gateway_config(conn, gateway_id, now)
@@ -20529,15 +23083,36 @@ def reseller_service_active(reseller, wallet, now):
 
 
 def _trial_active(wallet, now):
-    """Trial wallet still in its free window. A NULL
-    trial_ends_at means an unlimited trial (the admin cleared
-    the expiry), NOT an already-ended one: it must never flip
-    the panel to PAYG/suspended on its own."""
+    """Trial wallet still in its free window.
+
+    Server parity: a trial serves free only until its end. A
+    NULL trial_ends_at (legacy record, or an expiry the admin
+    cleared) is NOT an unlimited free trial — it is not free
+    at all; the panel then serves only on wallet balance like
+    PAYG, and billing converts it (see bill_reseller_wallet).
+    No data is deleted either way."""
     if wallet is None or wallet["billing_mode"] != "trial":
         return False
     ends = wallet["trial_ends_at"] \
         if "trial_ends_at" in wallet.keys() else None
-    return not ends or int(now) < int(ends)
+    return bool(ends) and int(now) < int(ends)
+
+
+def user_cap_binds(reseller, mode):
+    """Whether max_users is a hard ceiling for this panel.
+
+    Server parity (UserCapEnforced grandfathering): legacy,
+    trial and manual panels always enforce max_users; a PAYG
+    panel enforces it only when the cap was explicitly set
+    (panel-offer purchase or admin max_users edit, which set
+    user_cap_enforced). An old PAYG panel carrying a leftover
+    max_users without the flag is grandfathered — not capped
+    more strictly than on the server panel."""
+    if not reseller or not int(reseller["max_users"] or 0):
+        return False
+    if mode != "payg":
+        return True
+    return bool(_row_value(reseller, "user_cap_enforced"))
 
 
 def _convert_trial_user_cap(conn, reseller_id, now):
@@ -20552,9 +23127,11 @@ def _convert_trial_user_cap(conn, reseller_id, now):
     paid_cap = get_int_setting(
         conn, "dns_sales_panel_max_users", 0, 0, 1000000)
     conn.execute(
-        "UPDATE resellers SET max_users=?,updated_at=? "
+        "UPDATE resellers SET max_users=?,"
+        "user_cap_enforced=CASE WHEN ?>0 THEN 1 "
+        "ELSE user_cap_enforced END,updated_at=? "
         "WHERE id=? AND max_users=?",
-        (paid_cap, now, reseller_id, trial_cap))
+        (paid_cap, paid_cap, now, reseller_id, trial_cap))
 
 
 def _wallet_tx(conn, reseller_id, amount_micro, balance_after,
@@ -20687,20 +23264,23 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
                 "AND last_billed_at<?",
                 (now, now, reseller_id, now))
         if wallet["billing_mode"] == "trial" and \
-                wallet["trial_ends_at"] and \
-                now >= int(wallet["trial_ends_at"]):
-            # Trial expired while the panel was disabled: convert
-            # to PAYG now and clear the mirrored expiry, or
-            # re-enabling leaves expires_at in the past and the
-            # reseller login stays locked forever.
+                (not wallet["trial_ends_at"] or
+                 now >= int(wallet["trial_ends_at"])):
+            # Trial expired (or legacy no-end trial, which is
+            # not unlimited-free) while the panel was disabled:
+            # convert to PAYG now and clear the mirrored
+            # expiry, or re-enabling leaves expires_at in the
+            # past and the reseller login stays locked forever.
             conn.execute(
                 "UPDATE reseller_wallets SET billing_mode='payg',"
                 "last_billed_at=?,updated_at=? WHERE reseller_id=?",
                 (now, now, reseller_id))
-            conn.execute(
-                "UPDATE resellers SET expires_at=NULL,updated_at=? "
-                "WHERE id=? AND expires_at=?",
-                (now, reseller_id, int(wallet["trial_ends_at"])))
+            if wallet["trial_ends_at"]:
+                conn.execute(
+                    "UPDATE resellers SET expires_at=NULL,"
+                    "updated_at=? WHERE id=? AND expires_at=?",
+                    (now, reseller_id,
+                     int(wallet["trial_ends_at"])))
             _convert_trial_user_cap(conn, reseller_id, now)
             wallet = get_reseller_wallet(conn, reseller_id)
         if wallet["billing_mode"] == "payg" and \
@@ -20720,12 +23300,16 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
     term_over = horizon < now
     trial_end = wallet["trial_ends_at"]
     if wallet["billing_mode"] == "trial":
-        if not trial_end or now < int(trial_end):
-            # Unlimited trial (no end date) or still inside it:
-            # nothing accrues and it never converts to PAYG.
+        if trial_end and now < int(trial_end):
+            # Still inside the trial window: nothing accrues.
             return wallet
-        # Trial over: billing starts at trial end, never before.
-        start = max(start, int(trial_end or now))
+        # Trial over — or a legacy trial with NO end date,
+        # which is not an unlimited free trial (server
+        # parity): it converts to PAYG now. Billing starts at
+        # the trial end, or at now for the no-end record, so
+        # the free past is never back-billed and no data is
+        # deleted; with no balance the panel suspends below.
+        start = max(start, int(trial_end)) if trial_end else now
         conn.execute(
             "UPDATE reseller_wallets SET billing_mode='payg',"
             "last_billed_at=?,updated_at=? WHERE reseller_id=?",
@@ -21168,8 +23752,7 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
                '<span class="sub" style="display:block">%s</span>'
                '</span></label>'
                % (value,
-                  " checked" if (not creating and mode == value)
-                  else "",
+                  " checked" if mode == value else "",
                   esc(label), esc(desc))
                for value, label, desc in type_choices)))
     payg_html = (
@@ -21178,7 +23761,7 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         '<div class="grid2"><div><label>%s</label>'
         '<input type="number" name="initial_balance" dir="ltr" '
         'min="0" step="1" value="%s"></div></div></div>'
-        % ("" if (not creating and mode == "payg") else " hidden",
+        % ("" if mode == "payg" else " hidden",
            ("Pay as you go: panel wallet at a fixed %s Toman/hour "
             "+ %s Toman/hour per active user, minimum charge %s "
             "Toman; when the balance runs out the panel pauses "
@@ -21204,12 +23787,16 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         # its own explicit switch and really clears the end.
         duration_field = (
             '<input type="number" name="manual_duration_days" '
-            'dir="ltr" min="0" max="36500" step="1" value="" '
+            'dir="ltr" min="0" max="36500" step="1" value="%s" '
             'placeholder="0">'
             '<label class="check"><input type="checkbox" '
-            'name="manual_term_unlimited" value="1"> %s</label>'
+            'name="manual_term_unlimited" value="1"%s> %s</label>'
             '<p class="muted small">%s</p>'
-            % ("Make the term unlimited (clear the end date)"
+            % (val("manual_duration_days")
+               if v.get("manual_duration_days") else "",
+               " checked" if v.get("manual_term_unlimited")
+               else "",
+               "Make the term unlimited (clear the end date)"
                if en else
                "نامحدود کردن مدت (حذف تاریخ پایان)",
                "Empty = no extension, current term stays. "
@@ -21236,7 +23823,7 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         '<input type="number" name="manual_price" dir="ltr" '
         'min="0" step="1" value="%s"></div>'
         '</div></div>'
-        % ("" if (not creating and mode == "manual") else " hidden",
+        % ("" if mode == "manual" else " hidden",
            duration_label, duration_field,
            "Fixed price (Toman)" if en else "قیمت ثابت (تومان)",
            val("manual_price")))
@@ -21253,11 +23840,19 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         "function(el){el.hidden=!sel||"
         "el.getAttribute('data-panel-model')!==sel.value;});"
         "var rest=form.querySelector('[data-panel-rest]');"
-        "if(rest)rest.hidden=!sel;}"
+        "if(rest)rest.hidden=!sel;"
+        # Required fields inside the hidden rest must not block
+        # submit before a type is chosen (unfocusable control);
+        # they become required once the rest is shown.
+        "var pw=form.querySelector('[name=password]');"
+        "if(pw&&pw.hasAttribute('data-password-required'))"
+        "pw.required=!!sel;"
+        "var un=form.querySelector('[name=username]');"
+        "if(un)un.required=!!sel;}"
         "form.querySelectorAll('[data-panel-type]').forEach("
         "function(r){r.addEventListener('change',sync);});"
         "sync();})();</script>")
-    rest_hidden = ' hidden' if creating else ""
+    rest_hidden = ' hidden' if creating and not mode else ""
     return (
         type_html + type_js
         + '<div data-panel-rest%s>' % rest_hidden
@@ -21267,7 +23862,7 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         'maxlength="64" value="%s"></div>'
         '<div><label>%s%s</label>'
         '<input type="password" name="password" dir="ltr" '
-        'autocomplete="new-password"></div>'
+        'autocomplete="new-password" minlength="8"%s></div>'
         '</div>'
         '<div class="grid2">'
         '<div><label>%s</label>'
@@ -21280,6 +23875,9 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
            "Password" if en else "رمز عبور",
            " *" if creating else
            (" (empty = unchanged)" if en else " (خالی = بدون تغییر)"),
+           (' required data-password-required="1"'
+            if creating and mode else
+            ' data-password-required="1"' if creating else ""),
            "Name" if en else "نام", val("name"),
            "Brand name" if en else "نام برند", val("brand_name"))
         + payg_html + manual_html
@@ -21447,6 +24045,14 @@ def parse_reseller_form(app, req, conn, existing=None):
     except ValueError:
         return None, ("Expiry date is not valid." if en else
                       "تاریخ انقضا معتبر نیست.")
+    if billing_mode == "trial" and not expires_at:
+        # Clearing the expiry must not mint an unlimited free
+        # trial (server parity): a trial always has an end.
+        return None, (
+            "A trial panel needs an expiry date; clearing it "
+            "does not make an unlimited free trial." if en else
+            "پنل تست باید تاریخ پایان داشته باشد؛ پاک‌کردن "
+            "انقضا تست نامحدود رایگان نمی‌سازد.")
     allowed = normalize_allowed_plans(
         req.form_multi.get("allowed_plans") or [], allow_empty=True)
     node_mode = (form.get("node_mode") or
@@ -21489,6 +24095,14 @@ def _sync_reseller_bot(app, conn, reseller_id, previous_token=""):
         import dns_sales
         fresh = get_reseller(conn, reseller_id)
         if fresh is not None:
+            # Commit the caller's pending writes first: sync
+            # makes Telegram calls, and an open write transaction
+            # would hold the SQLite write lock across all of
+            # them (the "panel busy" 503 for everyone else).
+            # Every caller is at a complete-write point here and
+            # commits again after; sync's own writes stay for
+            # that commit.
+            conn.commit()
             dns_sales.sync_reseller_webhook(
                 app, conn, fresh, previous_token=previous_token)
     except Exception:
@@ -21520,14 +24134,18 @@ def _save_reseller(app, conn, values, existing=None):
         reseller_id = str(uuid.uuid4())
         conn.execute(
             "INSERT INTO resellers(id,username,password_hash,name,"
-            "brand_name,max_users,traffic_cap_bytes,expires_at,"
+            "brand_name,max_users,user_cap_enforced,"
+            "traffic_cap_bytes,expires_at,"
             "panel_offer_expires_at,"
             "allowed_plans,node_mode,bot_token_enc,bot_username,sub_locked,"
             "created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (reseller_id, values["username"],
              hash_password(values["password"]), values["name"],
              values["brand_name"], values["max_users"],
+             # The create form's cap field is explicit (typed
+             # number or Unlimited), so it binds even on PAYG.
+             1,
              values["traffic_cap_bytes"],
              None if mode == "manual" else values["expires_at"],
              (now + int(values.get("manual_duration_days") or 0)
@@ -21548,11 +24166,19 @@ def _save_reseller(app, conn, values, existing=None):
             if values["bot_token"] else existing["bot_token_enc"]
         conn.execute(
             "UPDATE resellers SET username=?,password_hash=?,name=?,"
-            "brand_name=?,max_users=?,traffic_cap_bytes=?,expires_at=?,"
+            "brand_name=?,max_users=?,"
+            # An explicit admin max_users edit makes the cap
+            # bind on PAYG too (server parity); an untouched
+            # cap keeps a grandfathered panel grandfathered.
+            "user_cap_enforced=CASE WHEN ?<>? THEN 1 "
+            "ELSE user_cap_enforced END,"
+            "traffic_cap_bytes=?,expires_at=?,"
             "allowed_plans=?,node_mode=?,bot_token_enc=?,bot_username=?,"
             "sub_locked=?,updated_at=? WHERE id=?",
             (values["username"], password_hash, values["name"],
              values["brand_name"], values["max_users"],
+             int(values["max_users"] or 0),
+             int(existing["max_users"] or 0),
              values["traffic_cap_bytes"], values["expires_at"],
              json.dumps(values["allowed_plans"]), values["node_mode"],
              bot_token_enc,
@@ -21683,16 +24309,24 @@ def _save_reseller(app, conn, values, existing=None):
         _wallet = get_reseller_wallet(conn, reseller_id)
         if _wallet is not None and \
                 _wallet["billing_mode"] == "trial":
-            # Clearing the expiry means an unlimited trial
-            # (trial_ends_at NULL), never an ended one; lift
-            # any suspension so the panel does not stay dark.
-            _ends = values.get("expires_at")
+            # Clearing the expiry never creates an unlimited
+            # free trial (server parity): with no new end the
+            # previous trial end stays (and the reseller
+            # expiry mirror is restored); a legacy no-end
+            # record stays no-end and billing converts it to
+            # PAYG — it is not free either way.
+            _ends = values.get("expires_at") or \
+                _wallet["trial_ends_at"]
             conn.execute(
                 "UPDATE reseller_wallets SET trial_ends_at=?,"
-                "suspended=CASE WHEN ? IS NULL OR ?>? "
+                "suspended=CASE WHEN ? IS NOT NULL AND ?>? "
                 "THEN 0 ELSE suspended END,"
                 "updated_at=? WHERE reseller_id=?",
                 (_ends, _ends, _ends, now, now, reseller_id))
+            if not values.get("expires_at") and _ends:
+                conn.execute(
+                    "UPDATE resellers SET expires_at=? "
+                    "WHERE id=?", (_ends, reseller_id))
     if existing is None:
         _fresh = get_reseller(conn, reseller_id)
         if _fresh is not None:
@@ -21720,7 +24354,44 @@ def _save_reseller(app, conn, values, existing=None):
     return reseller_id
 
 
-def handle_resellers(app, req, conn):
+def _reseller_form_submitted(req):
+    """Non-secret submitted reseller-form values, for re-rendering
+    the filled form after a validation error instead of dropping
+    everything the admin typed. Password/bot token never echo."""
+    form = req.form
+
+    def cap(name):
+        if form.get(name + "_unlimited") == "1":
+            return 0
+        return form.get(name, "")
+
+    return {
+        "username": form.get("username", ""),
+        "name": form.get("name", ""),
+        "brand_name": form.get("brand_name", ""),
+        "billing_mode": form.get("billing_mode", ""),
+        "initial_balance": form.get("initial_balance", ""),
+        "manual_price": form.get("manual_price", ""),
+        "manual_duration_days": cap("manual_duration_days"),
+        "manual_term_unlimited":
+            form.get("manual_term_unlimited") == "1",
+        "max_users": cap("max_users"),
+        "traffic_cap_gb": cap("traffic_cap_gb"),
+        "expires_at_input": form.get("expires_at_input", ""),
+        "allowed_plans": list(
+            (getattr(req, "form_multi", {}) or {}).get(
+                "allowed_plans") or []),
+        "node_ids": list(
+            (getattr(req, "form_multi", {}) or {}).get(
+                "node_ids") or []),
+        "node_mode": form.get("node_mode", "master"),
+        "bot_username": form.get("bot_username", ""),
+        "sub_locked": form.get("sub_locked") == "1",
+    }
+
+
+def handle_resellers(app, req, conn, form_error="", form_values=None,
+                     form_target="", status=200):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     now = app.now()
@@ -21729,6 +24400,7 @@ def handle_resellers(app, req, conn):
         "SELECT * FROM resellers ORDER BY rowid").fetchall()
     rows = []
     modals = []
+    form_values = form_values or {}
     for reseller in resellers:
         rid = esc(reseller["id"])
         stats = reseller_stats(conn, reseller["id"])
@@ -21843,7 +24515,10 @@ def handle_resellers(app, req, conn):
             '</button><button class="btn" type="submit">%s</button>'
             '</div></form>'
             % (rid, csrf_field(csrf),
-               _reseller_form_fields(lang, conn, {
+               _reseller_form_fields(lang, conn, (
+                   form_values
+                   if form_target == "edit-reseller-%s" % rid
+                   else {
                    "username": reseller["username"],
                    "name": reseller["name"],
                    "brand_name": reseller["brand_name"],
@@ -21862,9 +24537,10 @@ def handle_resellers(app, req, conn):
                    # 0 = no renewal on a plain edit; typing days
                    # (switch off) extends the manual term.
                    "manual_duration_days": 0,
-               }, creating=False),
+                   }), creating=False),
                "Cancel" if en else "لغو", "Save" if en else "ذخیره"),
-            lang=lang))
+            lang=lang,
+            open_=form_target == "edit-reseller-%s" % rid))
     add_modal = modal(
         "add-reseller-modal",
         "Add reseller" if en else "افزودن نماینده",
@@ -21872,15 +24548,19 @@ def handle_resellers(app, req, conn):
         '<div class="form-foot">'
         '<button class="btn ghost" type="button" data-close>%s</button>'
         '<button class="btn" type="submit">%s</button></div></form>'
-        % (csrf_field(csrf), _reseller_form_fields(lang, conn),
+        % (csrf_field(csrf), _reseller_form_fields(
+            lang, conn,
+            form_values if form_target == "add-reseller-modal"
+            else None),
            "Cancel" if en else "لغو",
            "Add reseller" if en else "افزودن نماینده"),
-        lang=lang)
+        lang=lang, open_=form_target == "add-reseller-modal")
     msg = req.query.get("msg", "")
     live_refresh = (live_refresh_html(15, lang)
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
+        + (alert_html("err", form_error) if form_error else "")
         + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div>%s</div>'
@@ -21917,8 +24597,8 @@ def handle_resellers(app, req, conn):
                "No reseller yet." if en else "هنوز نماینده‌ای نیست."))
         + ((add_modal + "".join(modals))
            if _is_admin_role(req) else ""))
-    return respond(req, 200, page(req, t(lang, "resellers"), body,
-                                  authed=True, csrf=csrf))
+    return respond(req, status, page(req, t(lang, "resellers"), body,
+                                     authed=True, csrf=csrf))
 
 
 def _resellers_error(req, message, status=400):
@@ -22242,15 +24922,21 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
 def handle_reseller_create(app, req, conn):
     values, error = parse_reseller_form(app, req, conn)
     if error:
-        return _resellers_error(req, error)
+        return handle_resellers(
+            app, req, conn, form_error=error,
+            form_values=_reseller_form_submitted(req),
+            form_target="add-reseller-modal", status=400)
     try:
         _save_reseller(app, conn, values)
     except sqlite3.IntegrityError:
         conn.rollback()
-        return _resellers_error(
-            req, "This username is already taken."
-            if getattr(req, "lang", "en") == "en" else
-            "این نام کاربری قبلاً گرفته شده است.")
+        return handle_resellers(
+            app, req, conn,
+            form_error=("This username is already taken."
+                        if getattr(req, "lang", "en") == "en" else
+                        "این نام کاربری قبلاً گرفته شده است."),
+            form_values=_reseller_form_submitted(req),
+            form_target="add-reseller-modal", status=400)
     conn.commit()
     return redirect(req, "/admin/resellers?msg=reseller_saved")
 
@@ -22267,14 +24953,23 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         values, error = parse_reseller_form(app, req, conn,
                                             existing=reseller)
         if error:
-            return _resellers_error(req, error)
+            return handle_resellers(
+                app, req, conn, form_error=error,
+                form_values=_reseller_form_submitted(req),
+                form_target="edit-reseller-%s" % reseller_id,
+                status=400)
         try:
             _save_reseller(app, conn, values, existing=reseller)
         except sqlite3.IntegrityError:
             conn.rollback()
-            return _resellers_error(
-                req, "This username is already taken." if en else
-                "این نام کاربری قبلاً گرفته شده است.")
+            return handle_resellers(
+                app, req, conn,
+                form_error=("This username is already taken." if en
+                            else
+                            "این نام کاربری قبلاً گرفته شده است."),
+                form_values=_reseller_form_submitted(req),
+                form_target="edit-reseller-%s" % reseller_id,
+                status=400)
         conn.commit()
         return redirect(req, "/admin/resellers?msg=reseller_saved")
     if action in ("enable", "disable"):
@@ -22354,6 +25049,7 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         _sync_reseller_bot(app, conn, reseller_id)
         conn.execute(
             "UPDATE gateways SET enabled=0,credential_hash='',"
+            + _REINSTALL_CLEAR_SQL +
             "provisional_credential_hash='',"
             "provisional_credential_enc='',pending_credential_enc='',"
             "prev_credential_hash='',updated_at=? "
@@ -22903,36 +25599,34 @@ def current_reseller(app, req, conn):
     if not reseller_active(row, app.now()):
         # Disabled/expired: destroy the session, do not merely
         # refuse it -- re-enabling must not revive an old cookie.
-        conn.execute(
+        _best_effort_write(
+            conn,
             "DELETE FROM reseller_sessions WHERE token_hash=?",
             (token_hash,))
-        conn.commit()
         return None
     # Same idle timeout as admin sessions.
     idle = session_idle_minutes(conn)
     now = app.now()
     last_seen = row["session_last_seen"] or row["session_created_at"]
     if idle and last_seen and now - int(last_seen) > idle * 60:
-        conn.execute(
+        _best_effort_write(
+            conn,
             "DELETE FROM reseller_sessions WHERE token_hash=?",
             (token_hash,))
-        conn.commit()
         return None
     if int(row["session_created_at"] or now) + \
             session_ttl_seconds(conn) <= now:
-        conn.execute(
+        _best_effort_write(
+            conn,
             "DELETE FROM reseller_sessions WHERE token_hash=?",
             (token_hash,))
-        conn.commit()
         return None
     if not last_seen or now - int(last_seen) >= 60:
-        try:
-            conn.execute(
-                "UPDATE reseller_sessions SET last_seen=? "
-                "WHERE token_hash=?", (now, token_hash))
-            conn.commit()
-        except sqlite3.Error:
-            conn.rollback()
+        # Best-effort with no lock queueing (see current_admin).
+        _best_effort_write(
+            conn,
+            "UPDATE reseller_sessions SET last_seen=? "
+            "WHERE token_hash=?", (now, token_hash))
     return row
 
 
@@ -23397,7 +26091,8 @@ def handle_reseller_nodes(app, req, conn, reseller):
                    if node["enabled"] else
                    ("Enable" if en else "فعال")))
         cards.append(
-            '<div class="card"><div class="page-head"><div>'
+            '<div class="card" id="gateway-%s">'
+            '<div class="page-head"><div>'
             '<h2>%s %s</h2><div class="sub">%s · %s · %s: %d</div>'
             '</div></div>'
             '<dl><dt>%s</dt><dd>%s</dd><dt>%s</dt><dd>%s</dd>'
@@ -23415,7 +26110,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
             '</select></div></div>'
             '<div class="form-foot"><button class="btn ghost small" '
             'type="submit">%s</button></div></form></div>'
-            % (esc(gateway["name"]), status,
+            % (gid, esc(gateway["name"]), status,
                _approval_badge(gateway, lang),
                ("Last heartbeat %s" % ago_text(
                    gateway["last_heartbeat_at"], now, lang)) if en
@@ -23435,6 +26130,9 @@ def handle_reseller_nodes(app, req, conn, reseller):
                _node_reinstall_panel_html(
                    lang, gateway, now, csrf,
                    "/reseller/nodes/gateways/%s/reinstall" % gid)
+               + _benchmark_panel_html(
+                   lang, gateway, now, csrf,
+                   "/reseller/nodes/gateways/%s/benchmark" % gid)
                + _node_reinstall_html(lang, gateway, now),
                "".join(actions), "".join(node_rows),
                csrf_field(csrf), gid,
@@ -23450,7 +26148,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
                     if req.query.get("live") == "1" else "")
     body = (
         live_refresh
-        + (alert_html("ok", msg_text(req, msg)) if msg in MSG_FA else "")
+        + _nodes_msg_html(req, gateways, lang)
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div></div>'
         % ("My node" if en else "نود من",
@@ -23570,7 +26268,21 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
                 status=404 if error == "lost" else 400)
         conn.commit()
         return redirect(
-            req, "/reseller/nodes?msg=node_reinstall_requested")
+            req, "/reseller/nodes?msg=node_reinstall_requested"
+            "&gateway=%s#gateway-%s" % (gateway_id, gateway_id))
+    if action == "benchmark":
+        error = _start_node_benchmark(
+            conn, gateway, now, reseller["id"], req.ip,
+            actor="reseller=%s" % reseller["username"])
+        if error:
+            return _reseller_nodes_error(
+                req, reseller,
+                _benchmark_error_text(error, lang),
+                status=404 if error == "lost" else 400)
+        conn.commit()
+        return redirect(
+            req, "/reseller/nodes?msg=node_benchmark_requested"
+            "&gateway=%s#gateway-%s" % (gateway_id, gateway_id))
     if action == "join-code":
         if not _claim_owner():
             return _lost()
@@ -23622,6 +26334,7 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         _settle_gateway_billing(conn, gateway_id, now)
         cur = conn.execute(
             "UPDATE gateways SET approval_status='rejected',"
+            + _REINSTALL_CLEAR_SQL +
             "rejected_at=?,credential_hash='',"
             "prev_credential_hash='',prev_expires_at=NULL,"
             "pending_credential_enc='',"
@@ -23673,6 +26386,7 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
             "provisional_credential_hash='',"
             "provisional_credential_enc='',"
             "provisional_expires_at=NULL,pending_credential_enc='',"
+            + _REINSTALL_CLEAR_SQL +
             "approval_status='awaiting_join',updated_at=? WHERE id=? "
             "AND owner_reseller_id=?",
             (now, gateway_id, reseller["id"]))
@@ -24006,12 +26720,14 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
         return ("موجودی کیف پول پنل تمام شده است؛ اول کیف پول "
                 "پنل را شارژ کنید.")
     stats = reseller_stats(conn, reseller["id"])
-    # The user cap binds every billing mode (legacy, trial and
-    # PAYG alike): a bought/configured cap is a hard ceiling on
-    # NEW users. Existing users are never deleted by a cap
-    # change; creation simply stays blocked until the count is
-    # back under the cap (deleting a user frees a slot).
-    if existing_user_id is None and reseller["max_users"] \
+    # The user cap is a hard ceiling on NEW users when it
+    # binds (user_cap_binds: always for legacy/trial/manual;
+    # for PAYG only an explicitly-set product/admin cap —
+    # grandfathered old PAYG panels are not suddenly capped).
+    # Existing users are never deleted by a cap change;
+    # creation simply stays blocked until the count is back
+    # under the cap (deleting a user frees a slot).
+    if existing_user_id is None and user_cap_binds(reseller, mode) \
             and stats["users"] >= int(reseller["max_users"]):
         return ("سقف کاربر پنل شما پر شده است (حداکثر %d کاربر)؛ "
                 "برای ساخت کاربر تازه اول یک کاربر را حذف کنید "
@@ -26373,33 +29089,59 @@ def render_theme_tokens(html_text, values):
 
 def _ensure_user_secret(app, conn, user, hash_col, enc_col,
                         make_raw, commit=True):
-    fresh = conn.execute(
-        "SELECT * FROM node_users WHERE id=?", (user["id"],)).fetchone()
-    if fresh is not None:
-        user = fresh
-    if user[enc_col]:
-        raw = decrypt_secret(app, user[enc_col])
-        if raw:
-            if user[hash_col] != node_secret_hash(raw):
-                # Encrypted copy exists but the hash the portal
-                # checks is missing/stale: the buyer typed the
-                # right password and was still rejected. Repair
-                # the hash from the encrypted copy.
-                conn.execute(
-                    "UPDATE node_users SET %s=? WHERE id=?"
-                    % hash_col,
-                    (node_secret_hash(raw), user["id"]))
-                if commit:
-                    conn.commit()
+    # Compare-and-swap on the encrypted value we read: two
+    # concurrent first-creations (portal + mini-app, two admin
+    # tabs) each minted a different secret and the later UPDATE
+    # silently invalidated the password/token the first response
+    # had just shown. The loser now re-reads and returns the
+    # winner's secret, so every response carries a working one.
+    for _attempt in range(4):
+        fresh = conn.execute(
+            "SELECT * FROM node_users WHERE id=?",
+            (user["id"],)).fetchone()
+        if fresh is not None:
+            user = fresh
+        if user[enc_col]:
+            raw = decrypt_secret(app, user[enc_col])
+            if raw:
+                if user[hash_col] != node_secret_hash(raw):
+                    # Encrypted copy exists but the hash the
+                    # portal checks is missing/stale: the buyer
+                    # typed the right password and was still
+                    # rejected. Repair the hash from the
+                    # encrypted copy (only if it is still the
+                    # copy we read).
+                    conn.execute(
+                        "UPDATE node_users SET %s=? WHERE id=? "
+                        "AND %s=?" % (hash_col, enc_col),
+                        (node_secret_hash(raw), user["id"],
+                         user[enc_col]))
+                    if commit:
+                        conn.commit()
+                return raw
+        raw = make_raw()
+        cur = conn.execute(
+            "UPDATE node_users SET %s=?,%s=? WHERE id=? AND %s=?"
+            % (hash_col, enc_col, enc_col),
+            (node_secret_hash(raw), encrypt_secret(app, raw),
+             user["id"], user[enc_col] or ""))
+        if cur.rowcount:
+            if commit:
+                conn.commit()
             return raw
-    raw = make_raw()
-    conn.execute(
-        "UPDATE node_users SET %s=?,%s=? WHERE id=?"
-        % (hash_col, enc_col),
-        (node_secret_hash(raw), encrypt_secret(app, raw), user["id"]))
-    if commit:
-        conn.commit()
-    return raw
+        if commit:
+            # Release any snapshot so the re-read sees the
+            # winner's committed secret.
+            conn.rollback()
+    # Extremely contended: return whatever is stored now.
+    fresh = conn.execute(
+        "SELECT * FROM node_users WHERE id=?",
+        (user["id"],)).fetchone()
+    if fresh is not None and fresh[enc_col]:
+        raw = decrypt_secret(app, fresh[enc_col])
+        if raw:
+            return raw
+    raise RuntimeError("could not mint user secret")
 
 
 def ensure_user_sub_token(app, conn, user, commit=True):
@@ -27000,6 +29742,75 @@ def handle_subscription(app, req, conn, token, host_reseller=None):
                              sub_token=token)
 
 
+def apply_registered_ip_change(conn, user_id, current_ip,
+                               action, now):
+    """Register/delete one IP under the write lock.
+
+    Returns (outcome, ips, user): outcome is one of
+    registered | replaced | already | deleted | full |
+    conflict | not_registered | missing. The row is re-read
+    inside the lock and the cross-account conflict check runs
+    there too: two concurrent registrations (portal + mini-app,
+    or two accounts claiming one IP) used to compute from the
+    same snapshot and the later UPDATE silently dropped the
+    first IP / shared the IP between accounts. Caller commits.
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    else:
+        conn.execute(
+            "UPDATE node_users SET updated_at=updated_at "
+            "WHERE id=?", (user_id,))
+    user = conn.execute(
+        "SELECT * FROM node_users WHERE id=?",
+        (user_id,)).fetchone()
+    if user is None:
+        return "missing", [], None
+    ips = parse_registered_ips(user["registered_ip"])
+    cap = max(1, int(user["max_clients"] or 1))
+    action = (action or "register").strip()
+    if not action.startswith("delete:") and current_ip not in ips:
+        conflict = conn.execute(
+            "SELECT registered_ip FROM node_users WHERE "
+            "node_id=? AND id<>? AND registered_ip<>''",
+            (user["node_id"], user["id"])).fetchall()
+        if any(current_ip in parse_registered_ips(row[0])
+               for row in conflict):
+            return "conflict", ips, user
+    if action.startswith("delete:"):
+        delete_ip = action.split(":", 1)[1]
+        if delete_ip not in ips:
+            return "not_registered", ips, user
+        ips = [ip for ip in ips if ip != delete_ip]
+        outcome = "deleted"
+    elif current_ip in ips:
+        return "already", ips, user
+    elif len(ips) < cap:
+        ips.append(current_ip)
+        outcome = "registered"
+    elif cap == 1 or action == "replace":
+        ips = ips[1:] + [current_ip] if ips else [current_ip]
+        outcome = "replaced"
+    else:
+        return "full", ips, user
+    cur = conn.execute(
+        "UPDATE node_users SET registered_ip=?,updated_at=? "
+        "WHERE id=? AND registered_ip=?",
+        (",".join(ips), now, user["id"],
+         user["registered_ip"] or ""))
+    if cur.rowcount == 0:
+        # Lost to a writer outside the lock discipline: report
+        # the fresh state instead of pretending success.
+        fresh = conn.execute(
+            "SELECT * FROM node_users WHERE id=?",
+            (user_id,)).fetchone()
+        fresh_ips = parse_registered_ips(
+            fresh["registered_ip"]) if fresh else []
+        return ("already" if current_ip in fresh_ips
+                else "full"), fresh_ips, fresh
+    return outcome, ips, user
+
+
 def handle_register_ip(app, req, conn, token, host_reseller=None):
     if not sub_portal_settings(conn)["enabled"]:
         return json_respond(req, 404, {"status": "not_found"})
@@ -27080,62 +29891,45 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
     # max_clients is the number of IPs this account may register.
     # Legacy 0 means one IP. Cap 1 replaces; larger caps never
     # silently drop an IP: the user deletes one or explicitly
-    # replaces the oldest.
-    ips = parse_registered_ips(user["registered_ip"])
-    cap = max(1, int(user["max_clients"] or 1))
+    # replaces the oldest. The change itself runs under the
+    # write lock on a fresh row (apply_registered_ip_change).
     action = (req.form.get("ip_action") or "register").strip()
-    if not action.startswith("delete:") and \
-            current_ip not in ips:
+    if action.startswith("delete:") and \
+            req.form.get("confirm_delete") != "1":
+        return subscription_page(
+            req, conn, user, reseller, sub_token=token,
+            reg_message=(
+                "Tick the confirmation to delete this IP."
+                if en else
+                "برای حذف این IP، تیک تأیید حذف را بزنید."))
+    outcome, ips, fresh = apply_registered_ip_change(
+        conn, user["id"], current_ip, action, app.now())
+    if fresh is not None:
+        user = fresh
+    cap = max(1, int(user["max_clients"] or 1))
+    if outcome == "conflict":
         # The same IP on another account of this node would
         # make the node matcher ambiguous: reject clearly
         # (without naming the other account) instead of
         # silently sharing the IP.
-        conflict = conn.execute(
-            "SELECT registered_ip FROM node_users WHERE "
-            "node_id=? AND id<>? AND registered_ip<>''",
-            (user["node_id"], user["id"])).fetchall()
-        if any(current_ip in parse_registered_ips(row[0])
-               for row in conflict):
-            return subscription_page(
-                req, conn, user, reseller, sub_token=token,
-                reg_message=(
-                    "This IP is already registered to another "
-                    "subscription on this server. Contact the "
-                    "seller if this is your IP." if en else
-                    "این IP قبلاً برای اشتراک دیگری روی همین "
-                    "سرور ثبت شده است؛ اگر IP شماست با فروشنده "
-                    "در تماس باشید."))
-    message = None
-    if action.startswith("delete:"):
-        if req.form.get("confirm_delete") != "1":
-            return subscription_page(
-                req, conn, user, reseller, sub_token=token,
-                reg_message=(
-                    "Tick the confirmation to delete this IP."
-                    if en else
-                    "برای حذف این IP، تیک تأیید حذف را بزنید."))
-        delete_ip = action.split(":", 1)[1]
-        if delete_ip not in ips:
-            return subscription_page(
-                req, conn, user, reseller, sub_token=token,
-                reg_message=("That IP is not registered." if en else
-                             "این IP ثبت نشده است."))
-        ips = [ip for ip in ips if ip != delete_ip]
-        message = ("IP %s was deleted." % delete_ip if en else
-                   "IP %s حذف شد." % delete_ip)
-    elif current_ip in ips:
-        message = ("Your IP %s is already registered." % current_ip
-                   if en else
-                   "IP شما (%s) از قبل ثبت شده است." % current_ip)
-    elif len(ips) < cap:
-        ips.append(current_ip)
-        message = ("Your IP %s was registered." % current_ip if en
-                   else "IP شما (%s) ثبت شد." % current_ip)
-    elif cap == 1 or action == "replace":
-        ips = ips[1:] + [current_ip] if ips else [current_ip]
-        message = ("Your IP %s was registered." % current_ip if en
-                   else "IP شما (%s) ثبت شد." % current_ip)
-    else:
+        conn.rollback()
+        return subscription_page(
+            req, conn, user, reseller, sub_token=token,
+            reg_message=(
+                "This IP is already registered to another "
+                "subscription on this server. Contact the "
+                "seller if this is your IP." if en else
+                "این IP قبلاً برای اشتراک دیگری روی همین "
+                "سرور ثبت شده است؛ اگر IP شماست با فروشنده "
+                "در تماس باشید."))
+    if outcome == "not_registered":
+        conn.rollback()
+        return subscription_page(
+            req, conn, user, reseller, sub_token=token,
+            reg_message=("That IP is not registered." if en else
+                         "این IP ثبت نشده است."))
+    if outcome == "full":
+        conn.rollback()
         return subscription_page(
             req, conn, user, reseller, sub_token=token,
             reg_message=(
@@ -27143,11 +29937,23 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
                 "replace the oldest IP." % (len(ips), cap) if en else
                 "سقف IP شما پر است (%d از %d). یک IP را حذف کنید یا "
                 "قدیمی‌ترین IP را جایگزین کنید." % (len(ips), cap)))
-    conn.execute(
-        "UPDATE node_users SET registered_ip=?,updated_at=? WHERE id=?",
-        (",".join(ips), app.now(), user["id"]))
+    if outcome == "missing":
+        conn.rollback()
+        return _sub_error_response(req, 404)
+    delete_ip = action.split(":", 1)[1] \
+        if action.startswith("delete:") else ""
+    message = {
+        "deleted": ("IP %s was deleted." % delete_ip if en else
+                    "IP %s حذف شد." % delete_ip),
+        "already": ("Your IP %s is already registered."
+                    % current_ip if en else
+                    "IP شما (%s) از قبل ثبت شده است."
+                    % current_ip),
+    }.get(outcome, ("Your IP %s was registered." % current_ip
+                    if en else
+                    "IP شما (%s) ثبت شد." % current_ip))
     node = get_logical_node(conn, user["node_id"])
-    if node is not None:
+    if node is not None and outcome != "already":
         bump_gateway_config(conn, node["gateway_id"], app.now())
         log_node_event(conn, node["gateway_id"], "user_ip_registered",
                        "user %s updated registered IPs" % user["username"],
@@ -28249,6 +31055,65 @@ def parse_node_fields(req):
             "message": rmessage.strip()[:512],
             "updated_at": rupdated or 0,
         }
+    # Panel-requested upstream benchmark report (fixed
+    # contract): benchmark_result {id, state, message,
+    # updated_at, upstreams:[{address, latency_ms, hits,
+    # errors}]}. Same strict shaping; caps keep a hostile or
+    # buggy node from stuffing the panel.
+    fields["benchmark_result"] = None
+    raw_bench = data.get("benchmark_result")
+    if raw_bench is not None:
+        if not isinstance(raw_bench, dict):
+            return None
+        bid = raw_bench.get("id")
+        bstate = raw_bench.get("state")
+        bmessage = raw_bench.get("message", "")
+        if bmessage is None:
+            bmessage = ""
+        bupdated = _node_int_field(raw_bench, "updated_at")
+        raw_ups = raw_bench.get("upstreams") or []
+        if not isinstance(bid, str) or not re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", bid.strip()) \
+                or bstate not in NODE_BENCHMARK_STATES \
+                or not isinstance(bmessage, str) \
+                or len(bmessage) > 512 \
+                or bupdated == "invalid" \
+                or not isinstance(raw_ups, list) \
+                or len(raw_ups) > 32:
+            return None
+        upstreams = []
+        for item in raw_ups:
+            if not isinstance(item, dict):
+                return None
+            address = item.get("address", "")
+            latency = item.get("latency_ms")
+            hits = item.get("hits", 0)
+            errors = item.get("errors", 0)
+            if not isinstance(address, str) \
+                    or not address.strip() \
+                    or len(address) > 255 \
+                    or isinstance(latency, bool) \
+                    or not isinstance(latency, (int, float)) \
+                    or not 0 <= latency <= 600000 \
+                    or isinstance(hits, bool) \
+                    or not isinstance(hits, int) \
+                    or not 0 <= hits <= 1000000 \
+                    or isinstance(errors, bool) \
+                    or not isinstance(errors, int) \
+                    or not 0 <= errors <= 1000000:
+                return None
+            upstreams.append({
+                "address": address.strip(),
+                "latency_ms": float(latency),
+                "hits": hits, "errors": errors})
+        fields["benchmark_result"] = {
+            "id": bid.strip(),
+            "state": bstate,
+            "message": bmessage.strip()[:512],
+            "updated_at": bupdated or 0,
+            "upstreams": upstreams,
+        }
     # 1.0.38: recent query batch for the admin live log. Strictly
     # shaped and capped; a malformed batch rejects the heartbeat
     # like every other malformed field.
@@ -28726,6 +31591,7 @@ def handle_api_node_join(app, req, conn):
         "provisional_credential_enc=?,provisional_expires_at=?,"
         "pending_credential_enc='',prev_credential_hash='',"
         "prev_expires_at=NULL,identity_public_key=?,"
+        + _REINSTALL_CLEAR_SQL +
         "approval_status='pending_approval',"
         "join_requested_at=?,approved_at=NULL,rejected_at=NULL,"
         "instance_id=?,joined_at=COALESCE(joined_at,?),"
@@ -28962,6 +31828,7 @@ def handle_api_node_heartbeat(app, req, conn):
     # (ignored for a superseded id; never regresses a terminal
     # state). Committed with the rest of this heartbeat.
     _record_reinstall_status(conn, gateway, fields, now, req.ip)
+    _record_benchmark_result(conn, gateway, fields, now, req.ip)
     if credential_kind == "previous":
         # Rotation in flight: the old credential may only fetch the
         # new one; it dies when the new one is first used.
@@ -29119,8 +31986,10 @@ def handle_api_node_heartbeat(app, req, conn):
         # Same contract as the server panel: an unchanged
         # snapshot is omitted entirely, not resent as a stub.
         body["config"] = config
-    if gateway["update_version"] and gateway["update_url"] and \
-            gateway["update_sha256"]:
+    if enabled and gateway["update_version"] and \
+            gateway["update_url"] and gateway["update_sha256"]:
+        # A directive stored before the node was disabled is
+        # not delivered until re-enabled (server round 17).
         body["update"] = {
             "version": gateway["update_version"],
             "url": gateway["update_url"],
@@ -29132,6 +32001,9 @@ def handle_api_node_heartbeat(app, req, conn):
     reinstall = _reinstall_directive(gateway, now)
     if reinstall is not None:
         body["reinstall"] = reinstall
+    benchmark = _benchmark_directive(gateway, now)
+    if benchmark is not None:
+        body["benchmark"] = benchmark
     if fields.get("usage_truncated"):
         body["usage_truncated"] = True
     if delivered_credential:
@@ -29825,7 +32697,11 @@ def _rest_error(req, status, code, message):
         "status": code, "error": message})
 
 
-REST_MAX_DAYS = 3650
+# Server-panel parity (service.MaxValidityDays): a REST client
+# duration may run to 36500 days on either panel; the same
+# bound covers reseller expires_days/manual_duration_days,
+# which the server also caps at 36500.
+REST_MAX_DAYS = 36500
 REST_MAX_CAP_BYTES = 10 ** 6 * 1024 ** 3
 REST_MAX_EXPIRES_AT = 4102444800  # 2100-01-01
 
@@ -30507,15 +33383,20 @@ def _rest_fail(req, status, code, message):
 
 
 def _rest_pagination(req):
+    # Server-panel parity (pubPagination): a missing, unparsable
+    # or non-positive limit means the default page size 100 —
+    # limit=0 must not collapse to a 1-row page.
     try:
         limit = int(req.query.get("limit") or 100)
     except (TypeError, ValueError):
+        limit = 100
+    if limit <= 0:
         limit = 100
     try:
         offset = int(req.query.get("offset") or 0)
     except (TypeError, ValueError):
         offset = 0
-    return max(1, min(limit, 500)), max(0, offset)
+    return min(limit, 500), max(0, offset)
 
 
 def _rest_page(req, items, total):
@@ -31116,6 +33997,12 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                               "api key not found")
         if action == "rotate" and method == "POST":
             row, raw = rotate_api_key(conn, key_id, now=now)
+            if row is None:
+                # Revoked keys do not rotate back to life
+                # (server answers 404 for them too).
+                conn.rollback()
+                return _rest_fail(req, 404, "not_found",
+                                  "api key not found")
             conn.commit()
             record = api_key_json(row, now)
             return _rest_ok(req, 200, {
@@ -31831,9 +34718,14 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                                   "secret must be at least 16 "
                                   "characters")
             enabled = _rest_bool(data.get("enabled"), True)
-            row, raw_secret = create_webhook(
-                app, conn, data.get("name") or "", url, events,
-                secret=secret, enabled=enabled, now=now)
+            try:
+                row, raw_secret = create_webhook(
+                    app, conn, data.get("name") or "", url, events,
+                    secret=secret, enabled=enabled, now=now)
+            except ValueError:
+                conn.rollback()
+                return _rest_fail(req, 400, "invalid_request",
+                                  "webhook limit reached")
             conn.commit()
             return _rest_ok(req, 201, {
                 "webhook": webhook_json(conn, row),
@@ -32078,6 +34970,12 @@ def _rest_reseller_values(app, conn, data, existing, now):
     if existing is None and billing_mode == "manual" and \
             manual_price <= 0:
         return None, "manual_price is required for a manual panel"
+    if billing_mode == "trial" and not expires_at and not (
+            _existing_wallet is not None and
+            _existing_wallet["billing_mode"] == "trial" and
+            _existing_wallet["trial_ends_at"]):
+        # No unlimited free trial through the API either.
+        return None, "expires_at is required for a trial panel"
     initial_balance = _rest_bounded_int(
         data.get("initial_balance") or 0, 0, 10 ** 12)
     if initial_balance is None:
@@ -32990,9 +35888,20 @@ def _handle_rest_api_inner(app, req, conn, version, rest):
 def _dispatch_inner(app, req):
     conn = app.db()
     try:
-        req.neon = get_neon_color(conn)
-        req.master_logo = master_branding(conn)["logo"]
-        req.lang = master_lang(conn, req.cookies.get("wpd_lang", ""))
+        # One batched settings read for the whole request shell
+        # (was four separate SELECTs before routing even
+        # started, on every request incl. login/status/heartbeat).
+        _shell = get_settings(conn, [
+            "neon_color", "master_logo_data", "master_slogan",
+            "master_lang", "reseller_domain"])
+        req.neon = normalize_neon_color(_shell["neon_color"]) \
+            or DEFAULT_NEON
+        req.master_logo = _shell["master_logo_data"]
+        req.master_slogan = _shell["master_slogan"]
+        _cookie_lang = req.cookies.get("wpd_lang", "")
+        req.lang = _cookie_lang if _cookie_lang in LANGS else (
+            _shell["master_lang"] if _shell["master_lang"] in LANGS
+            else "fa")
         path, method = req.path, req.method
         if getattr(req, "body_too_large", False):
             return json_respond(req, 413, {
@@ -33006,7 +35915,9 @@ def _dispatch_inner(app, req):
         #   reseller's subscription pages only
         # Session/CSRF cookies are host-only (no Domain attribute),
         # so admin and reseller sessions never cross subdomains.
-        res_domain = reseller_domain(app, conn)
+        res_domain = reseller_domain(
+            app, conn, stored=_shell["reseller_domain"])
+        req.reseller_domain = res_domain
         _peer_loopback = False
         try:
             _peer_loopback = ipaddress.ip_address(
@@ -33162,7 +36073,7 @@ def _dispatch_inner(app, req):
             req.lang = match.group(1)
             req.set_cookie("wpd_lang", req.lang,
                            max_age=DEFAULT_SESSION_DAYS * 86400)
-            if req.host == reseller_domain(app, conn):
+            if req.host == res_domain:
                 target = "/reseller" if current_reseller(
                     app, req, conn) is not None else "/reseller/login"
             else:
@@ -33182,7 +36093,7 @@ def _dispatch_inner(app, req):
                     not referer_path.startswith("/lang/") and \
                     _lang_referer_ok(
                         referer_path,
-                        req.host == reseller_domain(app, conn)):
+                        req.host == res_domain):
                 target = referer_path
             return redirect(req, target)
         match = re.match(
@@ -33296,7 +36207,7 @@ def _dispatch_inner(app, req):
             match = re.match(
                 r"^/reseller/nodes/gateways/([A-Za-z0-9-]+)/"
                 r"(join-code|revoke-join-code|revoke-credential|"
-                r"reinstall|approve|reject|enable|disable)$", path)
+                r"reinstall|benchmark|approve|reject|enable|disable)$", path)
             if match and method == "POST":
                 return handle_reseller_gateway_action(
                     app, req, conn, reseller, match.group(1),
@@ -33503,11 +36414,10 @@ def _dispatch_inner(app, req):
             if method == "GET":
                 # Existing saved bots connect automatically after an
                 # upgrade; periodic work also runs opportunistically.
-                # Both are throttled and need no manual scheduler.
-                try:
-                    maybe_sync_bot_webhook(app, conn)
-                except Exception:
-                    conn.rollback()
+                # Both are throttled, run off the request path and
+                # need no manual scheduler: an admin page load must
+                # never wait for Telegram or periodic work.
+                kick_bot_webhook_sync(app)
                 kick_periodic(app, interval=60)
             if path in ("/admin", "/admin/dashboard") and method == "GET":
                 return handle_dashboard(app, req, conn)
@@ -33572,7 +36482,7 @@ def _dispatch_inner(app, req):
                 return handle_gateway_create(app, req, conn)
             match = re.match(
                 r"^/admin/nodes/gateways/([A-Za-z0-9-]+)/"
-                r"(join-code|revoke-join-code|revoke-credential|rotate-credential|reinstall|update-directive|update-latest|approve|reject|enable|"
+                r"(join-code|revoke-join-code|revoke-credential|rotate-credential|reinstall|benchmark|update-directive|update-latest|approve|reject|enable|"
                 r"disable|delete|doh-enable|doh-disable|dot-enable|dot-disable|acme-set)$", path)
             if match and method == "POST":
                 return handle_gateway_action(app, req, conn,
@@ -33728,6 +36638,10 @@ def _dispatch_inner(app, req):
                 if req.query.get("tab") == "bot":
                     return handle_bot_settings(app, req, conn)
                 return handle_system(app, req, conn)
+            if path in ADVANCED_SECTION_PAGES and method == "GET":
+                return handle_advanced_section(
+                    app, req, conn,
+                    ADVANCED_SECTION_PAGES[path][0])
             if path == "/admin/settings/neon" and method == "POST":
                 return handle_neon_save(app, req, conn)
             if path == "/admin/settings/general" and method == "POST":
@@ -33756,6 +36670,12 @@ def _dispatch_inner(app, req):
                 return handle_backup_verify(app, req, conn)
             if path == "/admin/backup/restore" and method == "POST":
                 return handle_backup_restore(app, req, conn)
+            if path == "/admin/backup/portable-export" \
+                    and method == "POST":
+                return handle_portable_backup_export(app, req, conn)
+            if path == "/admin/backup/portable-import" \
+                    and method == "POST":
+                return handle_portable_backup_import(app, req, conn)
             match = re.match(
                 r"^/admin/backup/snapshot/([A-Za-z0-9._-]+)/"
                 r"(download|restore|confirm|delete)$", path)
@@ -33795,17 +36715,41 @@ def _dispatch_inner(app, req):
 
 
 def dispatch(app, req):
-    try:
-        response = _dispatch_inner(app, req)
-    except sqlite3.OperationalError as exc:
-        # A locked database under load is a transient 503 with a
-        # safe message, never a raw traceback/500.
-        if "locked" in str(exc).lower() or \
-                "busy" in str(exc).lower():
+    # Safe methods retry internally on a locked DB: the common
+    # cause is a stale read snapshot (SQLITE_BUSY_SNAPSHOT fails
+    # instantly, busy_timeout cannot help), and a fresh attempt
+    # a beat later succeeds -- the admin must not be bounced out
+    # of their own panel by a heartbeat/bot commit landing
+    # mid-page.  POSTs are never replayed here (orders, wallet
+    # charges and payments are not idempotent at this layer);
+    # they keep the honest 503 + Retry-After below, after the
+    # full busy_timeout queueing already happened inside SQLite.
+    attempts = 3 if req.method in ("GET", "HEAD") else 1
+    for attempt in range(attempts):
+        try:
+            response = _dispatch_inner(app, req)
+            break
+        except sqlite3.OperationalError as exc:
+            if not _is_db_locked(exc):
+                raise
+            if attempt + 1 < attempts:
+                logger.warning(
+                    "db locked on %s %s; retrying (%d/%d)",
+                    req.method, req.path, attempt + 1, attempts)
+                # Session-touch bookkeeping must re-run on the
+                # fresh attempt, not stay marked done.
+                req._session_refreshed = False
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            # A locked database under load is a transient 503
+            # with a safe message and an honest Retry-After,
+            # never a raw traceback/500.
             lang = getattr(req, "lang", "fa")
             if req.path.startswith("/api/"):
-                return api_error(req, 503, "database_busy",
-                                 app=app)
+                return api_error(
+                    req, 503, "database_busy", app=app,
+                    extra={"retry_after_seconds": 3},
+                    extra_headers=[("Retry-After", "3")])
             return respond(
                 req, 503,
                 page(req, "503",
@@ -33813,8 +36757,8 @@ def dispatch(app, req):
                      % ("The panel is busy; please retry in a "
                         "few seconds." if lang == "en" else
                         "پنل شلوغ است؛ چند ثانیه دیگر دوباره تلاش "
-                        "کنید.")))
-        raise
+                        "کنید.")),
+                extra_headers=[("Retry-After", "3")])
     # Drain due webhook deliveries produced by this request (bot
     # orders/tickets, wallet charges, ...) on a daemon thread;
     # the response above is already complete and never waits.

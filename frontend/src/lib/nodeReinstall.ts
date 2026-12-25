@@ -154,3 +154,23 @@ export const nodeReinstallView = (g: NodeReinstallFields): NodeReinstallView => 
 
 export const isReinstallActive = (phase: NodeReinstallPhase): boolean =>
   phase === 'pending' || phase === 'running'
+
+// A status step opened for a NEW request must never present the
+// PREVIOUS request's outcome as this one's: the baseline is the
+// view captured at submit time, and only a view that moved past it
+// (newer request/update stamp, or a different phase/message) counts
+// as fresh data for the new request. An identical view is the old
+// request still sitting in the cache — the UI says "waiting for a
+// fresh status" instead of showing the old success/failure.
+export const reinstallFingerprint = (v: NodeReinstallView): string =>
+  [v.phase, v.rawStatus, v.message, v.newToken ?? '', v.requestedAt ?? 0, v.updatedAt ?? 0].join('|')
+
+export const isFreshReinstallView = (
+  view: NodeReinstallView,
+  baseline: NodeReinstallView | null,
+): boolean => {
+  if (!baseline) return true
+  if ((view.requestedAt ?? 0) > (baseline.requestedAt ?? 0)) return true
+  if ((view.updatedAt ?? 0) > (baseline.updatedAt ?? 0)) return true
+  return reinstallFingerprint(view) !== reinstallFingerprint(baseline)
+}

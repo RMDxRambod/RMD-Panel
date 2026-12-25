@@ -119,6 +119,40 @@ func (c *InstanceConfig) reinstallResultPath() string {
 	return filepath.Join(c.DataDir, "reinstall-result.json")
 }
 
+// reinstallResultPathFor is the per-connection result slot
+// (round 17): on a shared gateway one shared result file meant
+// customer B's finished reinstall overwrote customer A's
+// not-yet-adopted result, and A was later told "failed/unknown"
+// for a reinstall that had succeeded. The legacy single slot
+// stays for the unnamed connection and for adopting a result an
+// older applier wrote there.
+func (c *InstanceConfig) reinstallResultPathFor(connection string) string {
+	if connection == "" || !instanceIDPattern.MatchString(connection) {
+		return c.reinstallResultPath()
+	}
+	return filepath.Join(c.DataDir, "reinstall-result-"+connection+".json")
+}
+
+func (c *InstanceConfig) reinstallCooldownPath() string {
+	return filepath.Join(c.DataDir, "reinstall-cooldown.json")
+}
+
+// reinstallCooldown is the instance-wide last-executed record
+// the root applier writes when the installer actually ran.
+type reinstallCooldown struct {
+	Connection string `json:"connection"`
+	ID         string `json:"id"`
+	FinishedAt int64  `json:"finished_at"`
+}
+
+// Shared-gateway reinstall cooldown (round 17): one customer's
+// panel reinstall restarts the whole shared instance, so another
+// customer's request right after it is refused for this long.
+// The same connection may retry its own reinstall immediately,
+// and a dedicated (single-panel) node is not cooled down — its
+// owner disrupts only themselves.
+const reinstallSharedCooldown = time.Hour
+
 func loadReinstallState(path string) (*reinstallState, error) {
 	raw, err := readStateFileBounded(path, 64<<10)
 	if err != nil {
@@ -188,16 +222,31 @@ func (a *Agent) reinstallStatusFor(conn *panelConnection) *ReinstallStatus {
 // file is removed after adoption; another connection's result is
 // left for that connection.
 func (a *Agent) adoptReinstallResult(conn *panelConnection, st *reinstallState) *reinstallState {
-	path := a.cfg.reinstallResultPath()
-	raw, err := readStateFileBounded(path, 64<<10)
-	if err != nil {
-		return nil
+	// This connection's own slot first, then the legacy shared
+	// slot (a result an older applier wrote there is adopted
+	// only when it names this connection and request).
+	paths := []string{a.cfg.reinstallResultPathFor(conn.name)}
+	if legacy := a.cfg.reinstallResultPath(); legacy != paths[0] {
+		paths = append(paths, legacy)
 	}
+	var path string
 	var res reinstallResult
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil
+	for _, candidate := range paths {
+		raw, err := readStateFileBounded(candidate, 64<<10)
+		if err != nil {
+			continue
+		}
+		var parsed reinstallResult
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			continue
+		}
+		if parsed.ID != st.ID || parsed.Connection != conn.name {
+			continue
+		}
+		path, res = candidate, parsed
+		break
 	}
-	if res.ID != st.ID || res.Connection != conn.name {
+	if path == "" {
 		return nil
 	}
 	switch res.State {
@@ -217,6 +266,7 @@ func (a *Agent) adoptReinstallResult(conn *panelConnection, st *reinstallState) 
 		return nil
 	}
 	_ = os.Remove(path)
+	_ = syncDir(a.cfg.DataDir)
 	log.Printf("[Node] panel %s: reinstall %s: %s", conn.label(), next.ID, next.State)
 	return &next
 }
@@ -233,8 +283,24 @@ func (a *Agent) expireStuckReinstall(conn *panelConnection, st *reinstallState) 
 	_, reqErr := os.Lstat(a.cfg.reinstallRequestPath())
 	_, procErr := os.Lstat(a.cfg.reinstallProcessingPath())
 	claimed := procErr == nil
+	// Round 17: an unclaimed request queued behind a MANUAL
+	// installer/update operation (the instance lock is held, the
+	// helper is flock-waiting) is not an old helper — the old
+	// 10-minute expiry misdiagnosed it, deleted the request and
+	// told the panel to reinstall by hand. While the lock is
+	// held, defer expiry up to a hard cap (manual op + this
+	// reinstall back to back); past the cap the outcome is
+	// honestly unknown. The same deferral covers a claimed
+	// reinstall still genuinely running under the lock.
+	lockHeld := now-started > int64(reinstallUnclaimedTimeout.Seconds()) &&
+		a.instanceOperationLockHeld()
+	if lockHeld && now-started <= int64((2*reinstallRunningTimeout).Seconds()) {
+		return nil
+	}
 	var message string
 	switch {
+	case !claimed && reqErr == nil && lockHeld:
+		message = "نصب مجدد در صف عملیات دیگری روی سرور نود بیش از مهلت مقرر ماند و شروع نشد؛ وضعیت نود را بررسی کنید و دوباره از پنل درخواست بدهید."
 	case !claimed && reqErr == nil && now-started > int64(reinstallUnclaimedTimeout.Seconds()):
 		message = "نصب مجدد شروع نشد: helper نصب مجدد روی این سرور در دسترس نیست یا درخواست را برنداشت؛ نصاب نود را یک بار دستی به‌روز کنید و دوباره از پنل درخواست بدهید."
 	case !claimed && reqErr != nil && now-started > int64(reinstallUnclaimedTimeout.Seconds()):
@@ -258,10 +324,44 @@ func (a *Agent) expireStuckReinstall(conn *panelConnection, st *reinstallState) 
 		var req reinstallRequest
 		if json.Unmarshal(raw, &req) == nil && req.ID == st.ID {
 			_ = os.Remove(a.cfg.reinstallRequestPath())
+			_ = syncDir(a.cfg.DataDir)
 		}
 	}
 	log.Printf("[Node] panel %s: reinstall %s failed: %s", conn.label(), next.ID, message)
 	return &next
+}
+
+var instanceNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,19}$`)
+
+// instanceOperationLockHeld probes the shared per-instance
+// operation flock without taking it: opening read-only and
+// trying a non-blocking exclusive lock (flock works on a
+// read-only fd; the service user cannot write the root-owned
+// lock file). The installer writes cfg.Name = instance name, so
+// the lock path is derivable; anything unexpected reads as
+// "not held" and the old expiry behaviour applies.
+func (a *Agent) instanceOperationLockHeld() bool {
+	name := a.cfg.Name
+	if !instanceNamePattern.MatchString(name) {
+		return false
+	}
+	dir := os.Getenv("RMD_NODE_LOCK_DIR")
+	if dir == "" {
+		dir = "/run/lock"
+	}
+	f, err := openInstanceLockProbe(filepath.Join(dir, "rmd-node-"+name+".lock"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if err := tryLockFile(f); err != nil {
+		return true // someone holds it
+	}
+	unlockFile(f)
+	return false
 }
 
 // handleReinstallDirective accepts (or dedupes/refuses) one panel
@@ -324,6 +424,25 @@ func (a *Agent) handleReinstallDirective(ctx context.Context, conn *panelConnect
 			if json.Unmarshal(raw, &other) == nil && other.ID != "" && other.ID != d.ID {
 				a.persistReinstallFailure(conn, d, now,
 					"نصب مجدد دیگری روی این سرور در حال انجام است؛ این درخواست شروع نشد. تا پایان آن صبر کنید و دوباره درخواست بدهید.")
+				return
+			}
+		}
+	}
+	// Shared-gateway cooldown (round 17): a reinstall restarts
+	// the whole instance for every customer on it, so a
+	// DIFFERENT connection's request within the cooldown of the
+	// last executed reinstall is refused honestly instead of
+	// bouncing the gateway again. Same connection (retrying its
+	// own) and dedicated nodes are not cooled down.
+	if len(a.cfg.Panels) > 1 {
+		if raw, err := readStateFileBounded(a.cfg.reinstallCooldownPath(), 64<<10); err == nil {
+			var cd reinstallCooldown
+			if json.Unmarshal(raw, &cd) == nil && cd.FinishedAt > 0 &&
+				cd.Connection != conn.name &&
+				now-cd.FinishedAt < int64(reinstallSharedCooldown.Seconds()) {
+				remainMin := (int64(reinstallSharedCooldown.Seconds()) - (now - cd.FinishedAt) + 59) / 60
+				a.persistReinstallFailure(conn, d, now, fmt.Sprintf(
+					"نصب مجدد دیگری روی این سرور مشترک تازه انجام شده است؛ برای جلوگیری از قطعی پیاپی همهٔ مشتری‌ها، این درخواست شروع نشد. حدود %d دقیقهٔ دیگر دوباره درخواست بدهید.", remainMin))
 				return
 			}
 		}

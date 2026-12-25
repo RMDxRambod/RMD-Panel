@@ -18,7 +18,10 @@ test('1 host miniapp: full English by buyer language, rules included', () => {
   // Telegram client seeds it, Persian never overwrites English.
   assert.ok(mini.includes('dns_sales.buyer_lang(conn, self.scope'))
   assert.ok(mini.includes('"lang": dns_sales.buyer_lang('))
-  assert.ok(mini.includes('"rules": dns_sales.rules_text(settings, lang)'))
+  // Rules ride the buyer-text scrub (host/server parity): both the
+  // pre-acceptance and full payloads, still in the buyer language.
+  assert.equal(mini.split('"rules": dns_sales.scrub_buyer_text(').length - 1, 2)
+  assert.ok(mini.includes('dns_sales.rules_text(settings, lang)),'))
   assert.ok(mini.includes('dns_sales.custom_text(settings, key, lang)'))
   // Page strings are bilingual and applied by language.
   assert.ok(mini.includes('serversOn:"Servers: Online"'))

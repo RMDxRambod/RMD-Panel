@@ -18,6 +18,13 @@ func openInstanceLockFile(path string) (*os.File, error) {
 		os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o644)
 }
 
+// openInstanceLockProbe opens an EXISTING lock file read-only
+// (never creates, never follows a symlink) so the agent can
+// probe whether an operation holds it (round 17).
+func openInstanceLockProbe(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+}
+
 // verifyInstanceLockFile proves the opened lock is a regular
 // file owned by root or by this process's user, and not
 // writable by group/other (a pre-planted attacker-owned lock

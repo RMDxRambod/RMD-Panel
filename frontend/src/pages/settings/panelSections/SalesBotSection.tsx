@@ -365,6 +365,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
             if (p.days === null) errors.push(L('Enter the duration, or turn on Lifetime.', 'مدت را وارد کنید یا «مادام‌العمر» را روشن کنید.'))
             if (p.traffic_gb === null) errors.push(L('Enter the volume cap, or turn on Unlimited.', 'سقف حجم را وارد کنید یا «نامحدود» را روشن کنید.'))
             if (p.enabled && (p.price === null || p.price <= 0)) errors.push(L('An enabled package needs a price.', 'بستهٔ فعال باید قیمت داشته باشد.'))
+            if (p.price !== null && p.price > 0 && !Number.isInteger(p.price)) errors.push(L('Price must be a whole number of Toman; a decimal price is not accepted.', 'قیمت باید عدد صحیح تومان باشد؛ قیمت اعشاری پذیرفته نمی‌شود.'))
             if (plans.some((x, j) => j < i && dupKey(x) === dupKey(p))) errors.push(L('Duplicate package — change or delete one.', 'این بسته تکراری است؛ یکی را تغییر دهید یا حذف کنید.'))
             const chip = (active: boolean): React.CSSProperties => ({
               padding: '9px 18px',
@@ -391,10 +392,9 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                   <Typography.Text strong style={{ fontSize: 15, flex: '1 1 220px', minWidth: 0 }}>{title}</Typography.Text>
                   <Space size={8}>
                     <Switch checked={p.enabled} onChange={(v) => upd({ enabled: v })} aria-label={`${L('Package enabled', 'فعال بودن بسته')}: ${title}`} />
-                    <button type="button" tabIndex={-1} onClick={() => upd({ enabled: !p.enabled })}
-                      style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}>
+                    <span aria-hidden="true" onClick={() => upd({ enabled: !p.enabled })} style={{ cursor: 'pointer' }}>
                       <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
-                    </button>
+                    </span>
                   </Space>
                 </div>
 
@@ -461,17 +461,26 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                   )}
                   {field(
                     L('Price (Toman)', 'قیمت (تومان)'),
+                    <>
                     <InputNumber
                       value={p.price}
                       min={0}
+                      step={1}
+                      precision={0}
                       placeholder={fa ? '۱۵۰٬۰۰۰' : '150,000'}
                       {...localeNumberProps(fa)}
                       style={{ width: '100%' }}
-                      status={p.price === null || (p.enabled && p.price <= 0) ? 'error' : undefined}
-                      aria-invalid={p.price === null || (p.enabled && p.price <= 0) || undefined}
+                      status={p.price === null || (p.enabled && p.price <= 0) || (p.price !== null && !Number.isInteger(p.price)) ? 'error' : undefined}
+                      aria-invalid={p.price === null || (p.enabled && p.price <= 0) || (p.price !== null && !Number.isInteger(p.price)) || undefined}
                       onChange={(v) => upd({ price: typeof v === 'number' ? v : null })}
                       aria-label={L('Price (Toman)', 'قیمت (تومان)')}
-                    />,
+                    />
+                    {p.price !== null && p.price > 0 && !Number.isInteger(p.price) && (
+                      <Typography.Text type="danger" role="alert" style={{ fontSize: 12 }}>
+                        {L('Price must be a whole number of Toman; a decimal price is not accepted.', 'قیمت باید عدد صحیح تومان باشد؛ قیمت اعشاری پذیرفته نمی‌شود.')}
+                      </Typography.Text>
+                    )}
+                    </>,
                   )}
                 </div>
 
@@ -643,7 +652,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
           <Space wrap align="center">
             <Switch checked={Boolean(cfgForm.trial_enabled)} onChange={(v) => cfgSet('trial_enabled', v)} aria-label={L('Trial', 'تست رایگان')} />
             <Typography.Text>{L('Trial', 'تست رایگان')}</Typography.Text>
-            <InputNumber value={cfgForm.trial_days === null ? null : Number(cfgForm.trial_days ?? 1)} min={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', typeof v === 'number' ? v : null)} aria-label={L('Trial duration (days)', 'مدت تست (روز)')} />
+            <InputNumber value={cfgForm.trial_days === null ? null : Number(cfgForm.trial_days ?? 1)} min={0} step={1} precision={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', typeof v === 'number' ? v : null)} aria-label={L('Trial duration (days)', 'مدت تست (روز)')} />
             <InputNumber value={cfgForm.trial_quota_gb === null ? null : Number(cfgForm.trial_quota_gb ?? 0)} min={0} addonAfter="GB" onChange={(v) => cfgSet('trial_quota_gb', typeof v === 'number' ? v : null)} aria-label={L('Trial volume (GB, 0 = unlimited)', 'حجم تست (گیگ، ۰ = نامحدود)')} />
             <Select
               value="gaming"

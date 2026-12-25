@@ -907,7 +907,7 @@ func (ws *WebServer) applyPanelOffer(resellerID string, order *salesBotOrder, no
 		// carry persists on the wallet, so consumption between
 		// sync and baseline is not free and a baseline read
 		// failure aborts instead of emptying the seen map.
-		carry, err := ws.beginManualTerm(resellerID, order.ID, before.TrafficCapBytes, now)
+		carry, err := ws.beginManualTerm(resellerID, order.ID, before.TrafficCapBytes, now, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -956,7 +956,7 @@ func (ws *WebServer) applyPanelOffer(resellerID string, order *salesBotOrder, no
 			// wallet step may not have: beginManualTerm is
 			// idempotent per order, so completing it here never
 			// resets the accumulator twice.
-			if _, err := ws.beginManualTerm(resellerID, order.ID, before.TrafficCapBytes, now); err != nil {
+			if _, err := ws.beginManualTerm(resellerID, order.ID, before.TrafficCapBytes, now, 0); err != nil {
 				return nil, err
 			}
 		}
@@ -1150,6 +1150,15 @@ func (ws *WebServer) resolvePanelOrderTarget(order *salesBotOrder) (*database.Re
 	return existing, nil
 }
 
+// panelCreditAmount is the balance a panel purchase credits:
+// the list amount, even when a discount lowered what was paid.
+func panelCreditAmount(order *salesBotOrder) int64 {
+	if order.ListPrice > order.Price {
+		return order.ListPrice
+	}
+	return order.Price
+}
+
 // provisionPanel creates (or returns) the buyer's panel, in
 // whichever model the purchased product names. A repeat
 // purchase renews/converts the SAME panel, never a second one.
@@ -1201,7 +1210,7 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 				// grants a free conversion/cap-lift when a
 				// later step fails and the order is refunded.
 				if order.Price > 0 {
-					fresh, err := ws.creditEnabledPanelWalletOpts(existing.ID, order.Price,
+					fresh, err := ws.creditEnabledPanelWalletOpts(existing.ID, panelCreditAmount(order),
 						"panel_purchase", order.ID, rt.now, "شارژ پنل", false, true)
 					if err != nil {
 						return nil, "", err
@@ -1321,9 +1330,9 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 		}
 		return nil, "", err
 	}
-	if order.Kind == "panel" && order.Price > 0 &&
+	if order.Kind == "panel" && panelCreditAmount(order) > 0 &&
 		orderPanelMode(order) != database.BillingManual {
-		if _, err := ws.creditEnabledPanelWallet(reseller.ID, order.Price, "panel_purchase", order.ID, rt.now, "موجودی اولیه پنل", false); err != nil {
+		if _, err := ws.creditEnabledPanelWallet(reseller.ID, panelCreditAmount(order), "panel_purchase", order.ID, rt.now, "موجودی اولیه پنل", false); err != nil {
 			// Panel exists but is unfunded; keep the password
 			// recoverable by resetting it to the value this
 			// attempt generated, and surface the error so the
@@ -1631,7 +1640,19 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 // accepted only when a single product is on sale.
 func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, productID string, amount int64,
 	payMethod, gatewayID, receiptText string, receiptFile ...string) (*salesBotOrder, string, string, error) {
+	return rt.createPanelOrderProductCoupon(u, kind, productID, amount, payMethod, gatewayID, receiptText, "", receiptFile...)
+}
+
+// createPanelOrderProductCoupon additionally applies the single
+// largest discount (coupon/campaign/first-buy) to a panel purchase
+// (kind "panel"), exactly like a DNS plan order and the host panel.
+// panel_wallet / panel_trial never discount.
+func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, productID string, amount int64,
+	payMethod, gatewayID, receiptText, couponCode string, receiptFile ...string) (*salesBotOrder, string, string, error) {
 	ws := rt.ws
+	if err := rt.checkJoinGateOrder(u.ID); err != nil {
+		return nil, "", "", err
+	}
 	if !ws.panelSellEnabled() {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
@@ -1692,10 +1713,26 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 	default:
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
-	if amount > shopTopupMax {
+	if amount > shopPanelOrderMax {
 		return nil, "", "", &checkoutError{"amount_invalid"}
 	}
-	if payMethod == "free" && !(kind == "panel_trial" && amount == 0) {
+	// Discount (panel purchase only): amount stays the list
+	// price / credited balance; due is what the buyer pays.
+	listAmount := amount
+	var quote planQuote
+	if kind == "panel" && amount > 0 {
+		var reason string
+		quote, reason = rt.quotePlan(u.ID, amount, couponCode)
+		if reason != "" {
+			return nil, "", "", &checkoutError{"coupon:" + reason}
+		}
+		amount = quote.Due
+		if amount == 0 {
+			payMethod = "free"
+		}
+	}
+	if payMethod == "free" && !(kind == "panel_trial" && amount == 0) &&
+		!(kind == "panel" && amount == 0 && quote.Discount > 0) {
 		// "free" is internal-only for the zero-amount trial.
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
@@ -1720,10 +1757,59 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 			return nil, "", "", &checkoutError{"duplicate_order"}
 		}
 	}
+	// Round 17: reserve panel-sales capacity at ORDER time, not
+	// only at provision. The cap counts existing panels plus
+	// in-flight new-panel orders (pending/awaiting/provisioning)
+	// from buyers who do not own a panel yet, so two buyers cannot
+	// both pay for the last seat and one be refused after payment.
+	// Renewing/charging an existing panel never consumes a seat.
+	if (kind == "panel" || kind == "panel_trial") &&
+		ws.resellerByTelegramID(u.ID) == nil {
+		if cap := settings.PanelSalesCap; cap > 0 {
+			resellers, _ := ws.db.ListResellers()
+			seats := len(resellers)
+			reserved := map[int64]bool{}
+			for _, o := range rt.state.Orders {
+				if o == nil || o.TelegramUserID == u.ID || reserved[o.TelegramUserID] {
+					continue
+				}
+				if (o.Kind == "panel" || o.Kind == "panel_trial") &&
+					(o.Status == "pending" || o.Status == "awaiting_payment" ||
+						o.Status == "provisioning") && o.PlanID == "" &&
+					ws.resellerByTelegramID(o.TelegramUserID) == nil {
+					reserved[o.TelegramUserID] = true
+					seats++
+				}
+			}
+			if seats >= cap {
+				return nil, "", "", &checkoutError{"panel_cap_reached"}
+			}
+		}
+	}
+	// Round 17: a card-to-card panel order needs a receipt exactly
+	// like a plan/top-up order. Without this an empty receipt was
+	// created pending and card review mode "none" auto-approved it
+	// with no payment evidence at all. A receipt photo/document
+	// counts; the stored text is trimmed and capped at 500 runes.
+	receiptFileID := ""
+	if len(receiptFile) > 0 {
+		receiptFileID = receiptFile[0]
+	}
+	if (payMethod == "card" || payMethod == "wallet_card") &&
+		strings.TrimSpace(receiptText) == "" && receiptFileID == "" {
+		return nil, "", "", &checkoutError{"receipt_required"}
+	}
+	appliedCode := ""
+	if quote.CouponApplied {
+		appliedCode = couponCode
+	}
 	order := &salesBotOrder{
 		ID: sbRandomHex(8), TelegramUserID: u.ID, Username: u.Username, Kind: kind,
-		Price: amount, ListPrice: amount, PayMethod: payMethod,
-		ReceiptText: receiptText, CreatedAt: rt.now, UpdatedAt: rt.now,
+		Price: amount, ListPrice: listAmount, PayMethod: payMethod,
+		DiscountCode: appliedCode, DiscountAmount: quote.Discount,
+		FirstBuyReserved: quote.FirstBuyReserved,
+		ReceiptText:      sbTruncateRunes(strings.TrimSpace(receiptText), 500),
+		CreatedAt:        rt.now, UpdatedAt: rt.now,
 	}
 	// Receipt photo/document rides the order from creation, before
 	// save + admin notify (see createTopupOrder).
@@ -1747,6 +1833,7 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 	if existing := ws.resellerByTelegramID(u.ID); existing != nil {
 		order.PlanID = existing.ID
 	}
+	rt.countCouponUse(order)
 	switch payMethod {
 	case "wallet":
 		if !rt.walletEnabled() || u.WalletBalance < amount {
@@ -1756,6 +1843,7 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 		order.Paid, order.PaidAt = true, rt.now
 		rt.state.Orders[order.ID] = order
 		if _, ok := rt.walletMove(u.ID, -amount, "panel_purchase", order.ID); !ok {
+			rt.releaseCouponUse(order)
 			delete(rt.state.Orders, order.ID)
 			return nil, "", "", &checkoutError{"wallet_low"}
 		}
@@ -1778,6 +1866,7 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 		order.Status = "awaiting_payment"
 		rt.state.Orders[order.ID] = order
 		if payMethod == "wallet_online" && !rt.debitWalletShare(u, order, amount) {
+			rt.releaseCouponUse(order)
 			delete(rt.state.Orders, order.ID)
 			return nil, "", "", &checkoutError{"wallet_low"}
 		}
@@ -1785,6 +1874,7 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 		payURL, note, err := rt.startOnlinePayment(order, gatewayID)
 		if err != nil {
 			rt.releaseWalletShare(order)
+			rt.releaseCouponUse(order)
 			delete(rt.state.Orders, order.ID)
 			rt.saveState()
 			return nil, "", "", err
@@ -1798,11 +1888,13 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 		order.Status = "pending"
 		rt.state.Orders[order.ID] = order
 		if payMethod == "wallet_card" && !rt.debitWalletShare(u, order, amount) {
+			rt.releaseCouponUse(order)
 			delete(rt.state.Orders, order.ID)
 			return nil, "", "", &checkoutError{"wallet_low"}
 		}
 		if err := rt.saveState(); err != nil {
 			rt.releaseWalletShare(order)
+			rt.releaseCouponUse(order)
 			delete(rt.state.Orders, order.ID)
 			rt.noteError("panel receipt save failed: %v", err)
 			return nil, "", "", &checkoutError{"receipt_save_failed"}
@@ -1936,10 +2028,23 @@ func (rt *salesBotRuntime) showPanelPayChoice(chatID int64, lang string, u *sale
 	u.SessionState = "panel_pay_choice"
 	u.Session = salesBotSession{Kind: kind, TopupAmount: amount, PanelProductID: productID}
 	rt.touchSession(u)
+	// Panel purchase discount (campaign/first-buy) lowers the
+	// amount due; the session keeps the list amount.
+	due := amount
+	var discount int64
+	if kind == "panel" {
+		q := rt.quotePlanDiscount(u.ID, amount, 0)
+		due, discount = q.Due, q.Discount
+	}
+	amount = due
 	lines := []string{
 		shopText(lang, "💳 <b>پرداخت</b>", "💳 <b>Payment</b>"), "",
 		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "مبلغ", "Amount"), sbFormatPrice(amount, lang)),
 		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی کیف پول", "Wallet balance"), sbFormatPrice(u.WalletBalance, lang)),
+	}
+	if discount > 0 {
+		lines = append(lines, fmt.Sprintf("%s: <b>%s</b>",
+			shopText(lang, "تخفیف", "Discount"), sbFormatPrice(discount, lang)))
 	}
 	if kind == "panel" {
 		settings := rt.ws.loadPaygSettings()
@@ -2056,6 +2161,9 @@ func (rt *salesBotRuntime) panelCallback(chatID int64, lang string, u *salesBotU
 		method := strings.TrimPrefix(data, "panel:pay:")
 		switch {
 		case method == "card" || method == "wallet_card":
+			if kind == "panel" {
+				amount = rt.quotePlanDiscount(u.ID, amount, 0).Due
+			}
 			u.SessionState = "awaiting_topup_receipt"
 			u.Session.PayMethod = method
 			u.Session.WalletShare = 0
@@ -2149,7 +2257,7 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 	switch u.SessionState {
 	case "awaiting_topup_amount":
 		amount, ok := sbParseAmount(text)
-		if !ok || amount < settings.MinCharge || amount > shopTopupMax {
+		if !ok || amount < settings.MinCharge || amount > shopPanelOrderMax {
 			rt.presentHTML(chatID, "⚠️ "+checkoutErrText(lang, "amount_invalid"),
 				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
 			return true
@@ -2173,6 +2281,10 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 			return true
 		}
 		kind, amount := u.Session.Kind, u.Session.TopupAmount
+		due := amount
+		if kind == "panel" {
+			due = rt.quotePlanDiscount(u.ID, amount, 0).Due
+		}
 		if receipt == "" {
 			receipt = sbTr(lang, "receipt_photo")
 		}
@@ -2181,8 +2293,8 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 			// Same guard as plan split card: debit the quoted share
 			// only if the balance still yields exactly it.
 			if kind != "panel" || !rt.walletEnabled() ||
-				u.Session.WalletShare <= 0 || u.Session.WalletShare >= amount ||
-				splitWalletShare(u.WalletBalance, amount) != u.Session.WalletShare {
+				u.Session.WalletShare <= 0 || u.Session.WalletShare >= due ||
+				splitWalletShare(u.WalletBalance, due) != u.Session.WalletShare {
 				u.clearSession()
 				rt.presentHTML(chatID, shopText(lang,
 					"⚠️ موجودی کیف پول از وقتی سهم‌ها را دیدید تغییر کرده؛ سفارش ثبت و مبلغی کم نشد. دوباره از بخش پنل اقدام کنید. اگر مبلغی کارت‌به‌کارت کرده‌اید، به پشتیبانی پیام بدهید.",

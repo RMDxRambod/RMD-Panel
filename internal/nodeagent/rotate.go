@@ -42,6 +42,24 @@ import (
 // printed or logged.
 var ErrRotationCommittedUnverified = errors.New("credential rotation committed panel-side but could not be fully verified")
 
+// ErrRotationRestoreFailed (round 17): the panel ABORTED the
+// rotation (the new credential is dead panel-side, the old one is
+// the valid one) but the old credential file could not be put
+// back, so the file on disk holds the invalidated new token.
+// This must never be reported as ErrRotationCommittedUnverified
+// (exit 3 tells the installer "the file on disk is the valid
+// token, keep it" — the exact opposite, and the node locks
+// itself out). Exit 1 lets the installer restore its snapshot,
+// which holds the still-valid old token.
+var ErrRotationRestoreFailed = errors.New("credential rotation aborted panel-side but the old credential file could not be restored")
+
+// Test seams for the restore paths (round 17): a store failure
+// after a successful abort is exactly the lockout shape.
+var (
+	rotateStoreCredential = storeCredential
+	rotateRenameFile      = os.Rename
+)
+
 type RotateResult struct {
 	Rotated []string // connection labels whose token is new and committed
 	Skipped []string // connection labels left untouched (unjoined/pending)
@@ -57,6 +75,46 @@ type rotateTarget struct {
 	prepared   *RotateCredentialResponse
 	written    bool
 	committed  bool
+	backupPath string // pre-written old credential (round 17)
+}
+
+// restoreOldCredential puts the old credential file back. The
+// backup was written BEFORE the new file, so restoring is a
+// same-directory rename — metadata only, it succeeds even when
+// the disk is full and a fresh storeCredential write cannot
+// (the round-17 lockout: abort succeeded panel-side, the store
+// of the old token failed, and the invalidated new token stayed
+// on disk). Falls back to a plain store when no backup exists.
+func (t *rotateTarget) restoreOldCredential() error {
+	if t.backupPath != "" {
+		if err := rotateRenameFile(t.backupPath, t.conn.cfg.CredentialFile); err == nil {
+			t.backupPath = ""
+			t.written = false
+			return syncDir(filepath.Dir(t.conn.cfg.CredentialFile))
+		}
+	}
+	if err := rotateStoreCredential(t.conn.cfg.CredentialFile, t.cred); err != nil {
+		return err
+	}
+	t.written = false
+	if t.backupPath != "" {
+		_ = os.Remove(t.backupPath)
+		_ = syncDir(filepath.Dir(t.backupPath))
+		t.backupPath = ""
+	}
+	return nil
+}
+
+// dropBackup removes the pre-written old credential once the new
+// one is committed panel-side, so no copy of the (now dead) old
+// token lingers on disk.
+func (t *rotateTarget) dropBackup() {
+	if t.backupPath == "" {
+		return
+	}
+	_ = os.Remove(t.backupPath)
+	_ = syncDir(filepath.Dir(t.backupPath))
+	t.backupPath = ""
 }
 
 func rotateRefusalFa(err error) string {
@@ -232,6 +290,24 @@ func rotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Write
 		t.prepared = resp
 	}
 
+	// Phase 1.5 (round 17): pre-write every old credential as a
+	// same-directory backup BEFORE any file is replaced, so a
+	// later restore is a rename (works on a full disk) instead of
+	// a fresh write that can fail after the panel already
+	// aborted/committed. A backup that cannot be written aborts
+	// the whole rotation with nothing changed.
+	for _, t := range targets {
+		backup := t.conn.cfg.CredentialFile + ".rotate-prev"
+		if err := rotateStoreCredential(backup, t.cred); err != nil {
+			for _, done := range targets {
+				done.dropBackup()
+			}
+			abortPrepared(ctx, targets)
+			return nil, fmt.Errorf("اتصال «%s»: نسخهٔ پشتیبان توکن قبلی نوشته نشد (%v)؛ چرخش شروع نشد و توکن قبلی سالم ماند", t.label, err)
+		}
+		t.backupPath = backup
+	}
+
 	// Phase 2: replace every credential file atomically.
 	for _, t := range targets {
 		next := *t.cred
@@ -247,25 +323,33 @@ func rotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Write
 		if strings.TrimSpace(t.prepared.Domain) != "" {
 			next.Domain = t.prepared.Domain
 		}
-		if err := storeCredential(t.conn.cfg.CredentialFile, &next); err != nil {
-			// Restore the files already replaced; if a restore
-			// itself fails, that file holds the panel's final
-			// credential and must NOT be aborted panel-side.
+		if err := rotateStoreCredential(t.conn.cfg.CredentialFile, &next); err != nil {
+			// Restore every file that may have been replaced —
+			// including THIS one: a store can fail after its
+			// rename landed (chmod/dir-sync), leaving the new
+			// token on disk, and aborting that connection
+			// panel-side would invalidate the only token the
+			// file holds. If a restore itself fails, that file
+			// holds the panel's prepared credential and must
+			// NOT be aborted panel-side.
 			restoreFailed := false
 			for _, done := range targets {
-				if !done.written {
+				if !done.written && done != t {
 					continue
 				}
-				if rerr := storeCredential(done.conn.cfg.CredentialFile, done.cred); rerr != nil {
+				if rerr := done.restoreOldCredential(); rerr != nil {
 					restoreFailed = true
 					done.committed = true // keep panel state as-is
-				} else {
-					done.written = false
+				}
+			}
+			for _, done := range targets {
+				if !done.written && !done.committed {
+					done.dropBackup()
 				}
 			}
 			abortPrepared(ctx, targets)
 			if restoreFailed {
-				return result, fmt.Errorf("%w: نوشتن توکن جدید اتصال «%s» ناموفق بود و برگرداندن فایل قبلی هم کامل نشد؛ فایل فعلی همان توکن معتبر پنل است و نود قفل نمی‌شود، ولی وضعیت را با پشتیبانی بررسی کنید", ErrRotationCommittedUnverified, t.label)
+				return result, fmt.Errorf("%w: نوشتن توکن جدید اتصال «%s» ناموفق بود و برگرداندن فایل قبلی هم کامل نشد؛ فایل فعلی همان توکن آماده‌شدهٔ پنل است و نود با همان وصل می‌شود، ولی وضعیت را با پشتیبانی بررسی کنید", ErrRotationCommittedUnverified, t.label)
 			}
 			return nil, fmt.Errorf("اتصال «%s»: توکن جدید روی دیسک نوشته نشد (%v)؛ چرخش برگردانده شد و توکن قبلی سالم ماند", t.label, err)
 		}
@@ -274,6 +358,8 @@ func rotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Write
 
 	// Phase 3: commit everywhere; the old credential dies here.
 	var unverified []string
+	var restored []string
+	var restoreFailed []string
 	for _, t := range targets {
 		_, err := t.conn.client.RotateCredentialCommit(ctx, t.prepared.Credential, t.req)
 		if err != nil {
@@ -284,6 +370,7 @@ func rotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Write
 		}
 		if err == nil {
 			t.committed = true
+			t.dropBackup()
 			result.Rotated = append(result.Rotated, t.label)
 			continue
 		}
@@ -296,20 +383,30 @@ func rotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Write
 		var abortRefusal *RotateRefusal
 		switch {
 		case abortErr == nil:
-			if rerr := storeCredential(t.conn.cfg.CredentialFile, t.cred); rerr != nil {
-				unverified = append(unverified, t.label)
+			// Round 17: the abort KILLED the new token
+			// panel-side; the old token is the valid one.
+			// Restoring its file is a pre-written-backup
+			// rename. If even that fails, the file on disk
+			// holds a dead token — that is
+			// ErrRotationRestoreFailed (exit 1, installer
+			// snapshot restore brings the valid old token
+			// back), never the exit-3 "file on disk is
+			// valid" claim.
+			if rerr := t.restoreOldCredential(); rerr != nil {
+				restoreFailed = append(restoreFailed, t.label)
 			} else {
-				t.written = false
-				unverified = append(unverified, t.label+" (توکن قبلی برگشت)")
+				restored = append(restored, t.label)
 			}
 		case errors.As(abortErr, &abortRefusal) &&
 			abortRefusal.Code == "credential_rotation_already_committed":
 			t.committed = true
+			t.dropBackup()
 			result.Rotated = append(result.Rotated, t.label)
 		default:
 			// Panel unreachable: the new credential file stays;
 			// it is the panel's final credential and the first
 			// heartbeat with it finishes the commit panel-side.
+			t.dropBackup()
 			unverified = append(unverified, t.label)
 		}
 	}
@@ -319,15 +416,42 @@ func rotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Write
 	for _, label := range skipped {
 		fmt.Fprintf(stdout, "اتصال «%s» هنوز وصل/تأیید نشده است؛ توکنی برای عوض‌کردن نداشت و دست نخورد.\n", label)
 	}
+	if len(restoreFailed) > 0 && len(result.Rotated) == 0 && len(unverified) == 0 {
+		return result, fmt.Errorf("%w: چرخش توکن اتصال‌های %s در پنل لغو شد و توکن قبلی معتبر ماند، ولی فایل توکن قبلی روی دیسک برگردانده نشد و فایل فعلی توکن باطل‌شده را دارد؛ برگرداندن اسنپ‌شات نصب مجدد یا پشتیبانی لازم است و نود تا آن موقع با این فایل وصل نمی‌شود", ErrRotationRestoreFailed, strings.Join(restoreFailed, "، "))
+	}
+	if len(restoreFailed) > 0 {
+		// Mixed with committed/unverified connections: an
+		// installer snapshot rollback would resurrect the DEAD
+		// old tokens of the committed ones, so keep the data
+		// (exit 3) and name the locked connections honestly —
+		// their .rotate-prev backup holds the valid old token.
+		return result, fmt.Errorf("%w: چرخش بعضی اتصال‌ها نهایی شد، ولی اتصال‌های %s در پنل لغو شدند و فایل توکن قبلی‌شان برگردانده نشد و فایل فعلی‌شان توکن باطل‌شده دارد؛ نسخهٔ پشتیبان توکن معتبر قبلی کنار فایل credential آن‌ها مانده و بازیابی با پشتیبانی لازم است", ErrRotationCommittedUnverified, strings.Join(restoreFailed, "، "))
+	}
 	if len(unverified) > 0 {
 		return result, fmt.Errorf("%w: تأیید نهایی چرخش توکن اتصال‌های %s از پنل گرفته نشد؛ فایل توکن فعلی همان توکن معتبر پنل است و نود با همان وصل می‌شود و قفل نمی‌شود", ErrRotationCommittedUnverified, strings.Join(unverified, "، "))
+	}
+	if len(restored) > 0 {
+		if len(result.Rotated) == 0 {
+			// Nothing rotated: every connection is back on
+			// its old, still-valid token. A plain failure
+			// (exit 1) so the installer rolls the reinstall
+			// back instead of keeping it under the false
+			// exit-3 claim that a new token is installed.
+			return nil, fmt.Errorf("چرخش توکن اتصال‌های %s در پنل نهایی نشد و لغو شد؛ توکن قبلی برگشت و سالم ماند و نود با همان توکن قبلی وصل می‌شود", strings.Join(restored, "، "))
+		}
+		// Mixed: committed connections keep their new token,
+		// restored ones keep their old token; both are valid
+		// panel-side, but the rotation did not fully land.
+		return result, fmt.Errorf("%w: چرخش توکن بعضی اتصال‌ها نهایی شد و اتصال‌های %s به توکن قبلی معتبر خود برگشتند؛ هیچ اتصالی قفل نشد، ولی وضعیت را با پشتیبانی بررسی کنید", ErrRotationCommittedUnverified, strings.Join(restored, "، "))
 	}
 	return result, nil
 }
 
 // RotateCredentialsCLI is the `node rotate-credential` entry point:
 // exit 0 = every approved connection rotated and committed,
-// exit 1 = nothing changed (old token valid), exit 3 = rotation
+// exit 1 = nothing rotated, or the panel aborted but the old
+// file could not be restored (old token is the valid one; the
+// installer's snapshot restore is the recovery), exit 3 = rotation
 // committed panel-side but not fully verified (new token file is
 // the valid one; never restore the old credential over it).
 func RotateCredentialsCLI(cfg *InstanceConfig, stdout, stderr io.Writer, onlyPanel string) int {

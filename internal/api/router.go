@@ -298,7 +298,7 @@ func (a *API) securityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 					return
 				}
 				authorized = true
-				rateID, rateLimit = key.ID, key.RatePerMin
+				rateID, rateLimit = key.ID, publicapi.KeyRateLimit(key.RateUnlimited, key.RatePerMin)
 				r = r.WithContext(context.WithValue(r.Context(), apiKeyIDContextKey{}, key.ID))
 				r = r.WithContext(context.WithValue(r.Context(), apiScopesContextKey{}, key.Scopes))
 				// last_used_at is best-effort and throttled to once a

@@ -59,7 +59,7 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
 
 <main id="app" class="hide">
   <section id="tab-buy" role="tabpanel" aria-labelledby="tabbtn-buy">
-    <div class="card" id="guideCard"><b data-i18n="guideTitle"></b><ol id="guideSteps" style="margin:8px 0;padding-inline-start:22px"></ol></div>
+    <div class="card" id="guideCard"><b data-i18n="guideTitle"></b><div class="muted" data-i18n="buyIntro" style="margin-top:6px"></div><ol id="guideSteps" style="margin:8px 0;padding-inline-start:22px"></ol></div>
     <div class="card" id="serversCard"><b data-i18n="servers"></b> <span id="serversStatus"></span></div>
     <div class="banner hide" id="renewBanner"><span id="renewText"></span>
       <button class="ghost" id="renewCancel" data-i18n="cancelRenew"></button></div>
@@ -85,6 +85,7 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
       <button class="ghost hide" id="panelTrial">🧪 تست پنل</button>
       <button class="ghost hide" id="panelRenewToggle">🔄 تمدید پنل</button>
     </div>
+    <div class="card hide" id="trialCard"><button id="trialBtn" data-i18n="trialBtn">🧪 تست رایگان DNS</button></div>
     <div class="card" id="dnsCard">
       <label for="coupon" data-i18n="coupon"></label><input id="coupon" placeholder="🎟 کد تخفیف (اختیاری)">
       <div class="row">
@@ -122,6 +123,12 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
         <label for="topupReceipt" data-i18n="receipt"></label><textarea id="topupReceipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
         <button id="topupCardPay" data-i18n="submitTopup">ثبت شارژ با رسید</button>
       </div>
+    </div>
+    <div class="card">
+      <div><b data-i18n="transferTitle"></b></div>
+      <label for="transferTo" data-i18n="transferTo"></label><input id="transferTo" inputmode="numeric" placeholder="123456789">
+      <label for="transferAmount" data-i18n="transferAmount"></label><input id="transferAmount" inputmode="numeric" placeholder="مبلغ به تومان">
+      <button id="transferBtn" data-i18n="transferBtn">انتقال موجودی</button>
     </div>
     <div class="card">
       <div><b data-i18n="giftTitle"></b></div>
@@ -192,15 +199,15 @@ const parseAmountFa = v => {
 let LANG = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user &&
   /^en/i.test(tg.initDataUnsafe.user.language_code || "")) ? "en" : "fa";
 const STR = {
-fa:{shop:"فروشگاه",balance:"موجودی کیف پول: ",guideTitle:"ترتیب خرید",servers:"سرورها:",online:"آنلاین",offline:"آفلاین",
-cancelRenew:"لغو تمدید",renewing:"در حال تمدید اشتراک «{name}» — پلن و روش پرداخت را انتخاب کنید؛ این خرید جدید نیست.",
+fa:{shop:"فروشگاه",balance:"موجودی کیف پول: ",guideTitle:"🛒 خرید اشتراک DNS گیمینگ",buyIntro:"برای بازی آنلاین، یک اشتراک آماده و بی‌دردسر بگیرید؛ بسته را انتخاب کنید، پرداخت کنید و لینک اشتراک در ربات برایتان ارسال می‌شود.",servers:"سرورها:",online:"آنلاین",offline:"آفلاین",
+cancelRenew:"لغو تمدید",renewing:"در حال تمدید اشتراک «{name}» — بسته را انتخاب و پرداخت را کامل کنید؛ این خرید جدید نیست.",
 renewConfirm:"تمدید اشتراک «{name}» انجام شود؟",renewOff:"فروش و تمدید اشتراک DNS فعلاً غیرفعال است؛ برای تمدید با پشتیبانی تماس بگیرید.",selectPlan:"اول یک پلن انتخاب کنید.",noPay:"روش پرداختی فعال نیست؛ برای خرید با پشتیبانی تماس بگیرید.",
 noPlan:"پلنی برای فروش فعال نیست.",days:"روز",lifetime:"مادام‌العمر",gb:"گیگ",unlimited:"نامحدود",
 coupon:"کد تخفیف (اختیاری)",receipt:"رسید پرداخت",panelAmount:"مبلغ شارژ پنل به تومان",topupAmount:"مبلغ شارژ به تومان",
 gift:"کد هدیه",ticketText:"متن تیکت",copyCard:"📋 کپی شماره کارت",cardCopied:"شماره کارت کپی شد.",holder:"به نام: ",
 active:"فعال",inactive:"غیرفعال",expired:"منقضی شده",quotaDone:"حجم تمام شده",expiry:"انقضا: ",used:"مصرف: ",renew:"♻️ تمدید",copyLink:"📋 کپی لینک اشتراک",copySecret:"📋 کپی رمز ثبت",secretLabel:"🔑 رمز ثبت آی‌پی (داخل لینک واردش کنید):",secretCopied:"رمز ثبت کپی شد.",
 linkCopied:"لینک اشتراک کپی شد.",noSubs:"اشتراکی ندارید.",sub:"اشتراک",
-steps:["یک پلن انتخاب کنید.","اگر کد تخفیف دارید وارد و بررسی کنید.","روش پرداخت را انتخاب کنید.","در کارت‌به‌کارت، رسید را بنویسید و ثبت کنید."],
+steps:["بستهٔ مناسب‌تان را از فهرست زیر انتخاب کنید.","اگر کد تخفیف دارید، وارد و بررسی کنید.","پرداخت را کامل کنید؛ بعد از تأیید، لینک اشتراک در ربات ارسال می‌شود.","لینک را باز کنید و طبق راهنمای داخل آن، اشتراک را روی دستگاه‌تان فعال کنید."],
 topupRange:"مبلغ شارژ بین {min} و {max} است.",topupBad:"مبلغ باید بین {min} و {max} باشد.",
 walletPay:"👛 پرداخت با کیف پول",cardPay:"💳 کارت‌به‌کارت",split:"👛 پرداخت ترکیبی: سهم کیف پول {a} · باقی‌مانده {b}",
 acceptRules:"✅ قوانین را می‌پذیرم",panelSale:"🖥 پنل فروش DNS",cardNumber:"شماره کارت:",submitReceipt:"ثبت سفارش با رسید",
@@ -229,16 +236,23 @@ enterGift:"کد هدیه را وارد کنید.",enterReceipt:"رسید پرد�
 openInBot:"این صفحه را از داخل ربات تلگرام باز کنید.",loginFailed:"ورود ممکن نشد؛ صفحه را از داخل ربات باز کنید.",
 copyManual:"کپی خودکار ممکن نشد؛ متن را دستی انتخاب و کپی کنید.",
 busyWait:"در حال انجام درخواست قبلی…",badResponse:"پاسخ سرور خوانا نبود؛ دوباره تلاش کنید.",
-connFailed:"اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید."},
-en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"How to buy",servers:"Servers:",online:"Online",offline:"Offline",
-cancelRenew:"Cancel renewal",renewing:"Renewing subscription “{name}” — pick a plan and payment method; this is not a new purchase.",
+connFailed:"اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید.",
+transferTitle:"↔️ انتقال موجودی",transferTo:"آیدی عددی گیرنده",transferAmount:"مبلغ انتقال به تومان",transferBtn:"انتقال موجودی",
+transferConfirm:"انتقال {amount} به کاربر {id} انجام شود؟ گیرنده باید قبلاً همین ربات را استارت کرده باشد.",transferDone:"✅ انتقال انجام شد.",
+trialBtn:"🧪 تست رایگان DNS",trialDone:"✅ تست رایگان فعال شد. جزئیات در ربات ارسال شد.",
+autoRenewOn:"🔁 تمدید خودکار: روشن (سقف {amount}) — خاموش کن",autoRenewOff:"🔁 تمدید خودکار از کیف پول ({amount})",
+autoRenewConfirm:"نزدیک انقضا {amount} از کیف پول کم و اشتراک تمدید شود؟ اگر قیمت بیشتر شود، تمدید خودکار متوقف می‌شود و مبلغی کم نمی‌شود.",
+registerIP:"📍 ثبت آی‌پی فعلی",resetIP:"🧹 بازنشانی آی‌پی",registeredIPs:"آی‌پی‌های ثبت‌شده: ",
+continuePay:"🌐 ادامه پرداخت",resendReceipt:"🧾 ارسال مجدد رسید",resendPrompt:"متن رسید جدید را بنویسید",onlyLatestLink:"فقط آخرین لینک پرداخت را پرداخت کنید."},
+en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"🛒 Buy a gaming DNS subscription",buyIntro:"Get set up for online gaming in a few taps: pick a package, pay, and your subscription link is sent in the bot.",servers:"Servers:",online:"Online",offline:"Offline",
+cancelRenew:"Cancel renewal",renewing:"Renewing subscription “{name}” — pick a package and complete the payment; this is not a new purchase.",
 renewConfirm:"Renew subscription “{name}”?",renewOff:"DNS subscription sales and renewal are currently unavailable; please contact support to renew.",selectPlan:"Select a plan first.",noPay:"No payment method is available; please contact support to buy.",
 noPlan:"No plan is available for sale.",days:"days",lifetime:"Lifetime",gb:"GB",unlimited:"Unlimited",
 coupon:"Discount code (optional)",receipt:"Payment receipt",panelAmount:"Panel top-up amount (Toman)",topupAmount:"Top-up amount (Toman)",
 gift:"Gift code",ticketText:"Ticket text",copyCard:"📋 Copy card number",cardCopied:"Card number copied.",holder:"Account holder: ",
 active:"Active",inactive:"Inactive",expired:"Expired",quotaDone:"Quota used up",expiry:"Expires: ",used:"Used: ",renew:"♻️ Renew",copyLink:"📋 Copy subscription link",copySecret:"📋 Copy registration secret",secretLabel:"🔑 IP registration secret (enter it inside the link):",secretCopied:"Registration secret copied.",
 linkCopied:"Subscription link copied.",noSubs:"You have no subscriptions.",sub:"Subscription",
-steps:["Select a plan.","Enter and check a discount code if you have one.","Choose a payment method.","For card-to-card, write the receipt and submit."],
+steps:["Pick the package that fits you from the list below.","Enter and check a discount code if you have one.","Complete the payment; once it is confirmed, your subscription link is sent in the bot.","Open the link and follow the guide inside it to activate the subscription on your device."],
 topupRange:"Top-up amount must be between {min} and {max}.",topupBad:"Amount must be between {min} and {max}.",
 walletPay:"👛 Pay with wallet",cardPay:"💳 Card to card",split:"👛 Split payment: wallet share {a} · remaining {b}",
 acceptRules:"✅ I accept the rules",panelSale:"🖥 DNS panel sale",cardNumber:"Card number:",submitReceipt:"Submit order with receipt",
@@ -267,7 +281,14 @@ enterGift:"Enter the gift code.",enterReceipt:"Write the payment receipt.",enter
 openInBot:"Open this page from inside the Telegram bot.",loginFailed:"Login failed; open the page from inside the bot.",
 copyManual:"Automatic copy failed; select and copy the text manually.",
 busyWait:"Previous request still in progress…",badResponse:"Server response was unreadable; please try again.",
-connFailed:"Connection failed; check your internet and try again."}};
+connFailed:"Connection failed; check your internet and try again.",
+transferTitle:"↔️ Transfer balance",transferTo:"Recipient numeric id",transferAmount:"Transfer amount (Toman)",transferBtn:"Transfer balance",
+transferConfirm:"Transfer {amount} to user {id}? The recipient must have started this bot.",transferDone:"✅ Transfer done.",
+trialBtn:"🧪 Free DNS trial",trialDone:"✅ Free trial activated. Details were sent in the bot.",
+autoRenewOn:"🔁 Auto-renew: on (cap {amount}) — turn off",autoRenewOff:"🔁 Auto-renew from wallet ({amount})",
+autoRenewConfirm:"Charge {amount} from your wallet near expiry and renew? If the price rises, auto-renew stops and nothing is charged.",
+registerIP:"📍 Register current IP",resetIP:"🧹 Reset IP",registeredIPs:"Registered IPs: ",
+continuePay:"🌐 Continue payment",resendReceipt:"🧾 Resend receipt",resendPrompt:"Write the new receipt text",onlyLatestLink:"Pay only the latest payment link."}};
 function t(k, vars){ let v=(STR[LANG]&&STR[LANG][k])||STR.fa[k]||k;
   if(vars) Object.keys(vars).forEach(x=>{ v=String(v).replace("{"+x+"}", vars[x]); }); return v; }
 function applyLang(){
@@ -350,7 +371,7 @@ function restoreFocus(sel){
 }
 let apiBusy = false, sessionToken = "";
 const pendingKeys = {};
-const mutating = {buy:1,renew:1,panel_buy:1,panel_charge:1,panel_trial:1,topup:1,gift:1,ticket_create:1,ticket_reply:1,accept_rules:1};
+const mutating = {buy:1,renew:1,panel_buy:1,panel_charge:1,panel_trial:1,topup:1,gift:1,ticket_create:1,ticket_reply:1,accept_rules:1,"wallet/transfer":1,trial:1,"orders/continue-payment":1,"orders/resend":1,"sub/register-ip":1,"sub/reset-ip":1,"sub/auto-renew":1};
 function newIdemKey(){
   if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
   return "k" + Date.now() + Math.random().toString(16).slice(2);
@@ -689,6 +710,7 @@ function render(){
   // and focus would sit on a button nobody can see or reach.
   const selTab = document.querySelector('#tabs button[aria-selected="true"]');
   if (!selTab || selTab.classList.contains("hide")) switchTab("subs");
+  $("trialCard").classList.toggle("hide", !(S.trial && S.trial.enabled && !S.trial.claimed) || dnsOff);
   renderPanel();
   $("payButtons").innerHTML = payButtonsHTML("buy");
   $("topupButtons").innerHTML = payButtonsHTML("topup");
@@ -727,7 +749,14 @@ function render(){
         : dnsOff
         ? '<button class="ghost" disabled aria-disabled="true" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>'+
           '<div class="muted" role="note">'+esc(t("renewOff"))+'</div>'
-        : '<button class="ghost" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>')+'</div>';
+        : '<button class="ghost" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>')+
+      ((sb.registered_ips&&sb.registered_ips.length)? '<div class="muted">'+esc(t("registeredIPs"))+esc(sb.registered_ips.join(", "))+'</div>' : "")+
+      (sb.register_secret? '<button class="ghost" data-register-ip="'+esc(sb.client_id)+'" data-secret="'+esc(sb.register_secret)+'">'+esc(t("registerIP"))+'</button>' : "")+
+      ((sb.registered_ips&&sb.registered_ips.length)? '<button class="ghost" data-reset-ip="'+esc(sb.client_id)+'">'+esc(t("resetIP"))+'</button>' : "")+
+      (!(sb.lifetime||!sb.expires_at) && (sb.auto_renew || sb.auto_renew_price)
+        ? '<button class="ghost" data-auto-renew="'+esc(sb.client_id)+'" data-price="'+esc(sb.auto_renew_price||0)+'" data-on="'+(sb.auto_renew?1:0)+'">'+
+          esc(sb.auto_renew ? t("autoRenewOn",{amount:fmt(sb.auto_renew_max_amount)}) : t("autoRenewOff",{amount:fmt(sb.auto_renew_price)}))+'</button>' : "")+
+      '</div>';
   }).join("") || '<div class="card muted">'+esc(t("noSubs"))+'</div>';
   document.querySelectorAll("[data-copy-link]").forEach(el=>el.onclick=()=>{
     copyText(el.dataset.copyLink, t("linkCopied"));
@@ -743,11 +772,39 @@ function render(){
     const target = document.querySelector("[data-plan]") || $("renewCancel");
     if (target && !target.disabled && !target.closest(".hide")) target.focus({preventScroll:true});
   });
+  document.querySelectorAll("[data-register-ip]").forEach(el=>el.onclick=async()=>{
+    const r = await api("sub/register-ip", {client_id:el.dataset.registerIp, secret:el.dataset.secret, ip_action:"register"});
+    if (r.ok){ S=r.state; render(); msg(t("doneDefault"), true);} else msg(serverMsg(r)||t("error"));
+  });
+  document.querySelectorAll("[data-reset-ip]").forEach(el=>el.onclick=async()=>{
+    const r = await api("sub/reset-ip", {client_id:el.dataset.resetIp});
+    if (r.ok){ S=r.state; render(); msg(t("doneDefault"), true);} else msg(serverMsg(r)||t("error"));
+  });
+  document.querySelectorAll("[data-auto-renew]").forEach(el=>el.onclick=async()=>{
+    const on = el.dataset.on==="1", price = +el.dataset.price||0;
+    if (!on && !confirm(t("autoRenewConfirm",{amount:fmt(price)}))) return;
+    const r = await api("sub/auto-renew", {client_id:el.dataset.autoRenew, enabled:!on, confirm_amount:price});
+    if (r.ok){ S=r.state; render(); msg(t("doneDefault"), true);} else msg(serverMsg(r)||t("error"));
+  });
   $("orders").innerHTML = (S.orders||[]).map(o=>
     "<div>"+esc(o.code)+" · "+fmt(o.price)+" · "+esc(statusLabel(orderStatus,o.status))+
     (o.wallet_used && o.wallet_used < o.price ?
       " · "+esc(t("walletShare",{amount:fmt(o.wallet_used)}))+" · "+esc(t("remaining",{amount:fmt(o.external_due)})) : "")+
+    (o.can_continue_pay? '<button class="ghost" data-continue-pay="'+esc(o.id)+'" data-gw="'+esc(o.online_id||"")+'">'+esc(t("continuePay"))+'</button>' : "")+
+    (o.can_resend? '<div class="row"><input id="resend-'+esc(o.id)+'" placeholder="'+esc(t("resendPrompt"))+'"><button data-resend="'+esc(o.id)+'">'+esc(t("resendReceipt"))+'</button></div>' : "")+
     "</div>").join("") || esc(t("noOrders"));
+  document.querySelectorAll("[data-continue-pay]").forEach(el=>el.onclick=async()=>{
+    const r = await api("orders/continue-payment", {order_id:el.dataset.continuePay, online_id:el.dataset.gw});
+    if (r.ok && r.pay_url){ if (r.state) S=r.state; render(); msg(serverMsg(r)||t("onlyLatestLink"), true);
+      if (tg && tg.openLink) tg.openLink(r.pay_url); else location.href = r.pay_url; }
+    else msg(serverMsg(r)||t("error"));
+  });
+  document.querySelectorAll("[data-resend]").forEach(el=>el.onclick=async()=>{
+    const id = el.dataset.resend, v = $("resend-"+id).value.trim();
+    if (v.length < 4){ msg(t("enterReceipt")); return; }
+    const r = await api("orders/resend", {order_id:id, receipt:v});
+    if (r.ok){ clearDrafts["resend-"+id]=true; S=r.state; render(); msg(t("doneDefault"), true);} else msg(serverMsg(r)||t("error"));
+  });
   $("tickets").innerHTML = (S.tickets||[]).map(tk=>
     '<div class="card"><b>'+esc(t("ticket"))+" #"+esc(tk.id)+"</b> <span class='muted'>"+esc(statusLabel(ticketStatus,tk.status))+"</span>"+
     (tk.messages||[]).map(m=>"<div><b>"+esc(m.from==="admin"?t("support"):t("you"))+":</b> "+esc(m.text)+"</div>").join("")+
@@ -1023,6 +1080,17 @@ $("giftRedeem").onclick = async()=>{
   const r = await api("gift", {coupon_code:$("giftCode").value.trim()});
   if (r.ok){ S=r.state; render(); msg(t("giftAdded",{amount:fmt(r.amount)}), true); }
   else msg(serverMsg(r)||t("couponInvalid"));
+};
+$("transferBtn").onclick = async()=>{
+  const to = parseInt($("transferTo").value, 10), amount = parseAmountFa($("transferAmount").value);
+  if (!to || !amount){ msg(t("error")); return; }
+  if (!confirm(t("transferConfirm",{amount:fmt(amount),id:to}))) return;
+  const r = await api("wallet/transfer", {target_id:to, amount:amount, confirm:true});
+  if (r.ok){ S=r.state; render(); msg(t("transferDone"), true);} else msg(serverMsg(r)||t("error"));
+};
+$("trialBtn").onclick = async()=>{
+  const r = await api("trial", {});
+  if (r.ok){ S=r.state; render(); msg(t("trialDone"), true);} else msg(serverMsg(r)||t("error"));
 };
 $("copyReferral").onclick = ()=>{
   const link = (S.referral||{}).link||"";

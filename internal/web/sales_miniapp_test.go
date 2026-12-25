@@ -59,7 +59,7 @@ func (h *shopHarness) miniAPI(t *testing.T, payload map[string]any) map[string]a
 		}
 	}
 	switch payload["action"] {
-	case "buy", "renew", "panel_buy", "panel_charge", "panel_trial", "topup", "gift", "ticket_create", "ticket_reply", "accept_rules":
+	case "buy", "renew", "panel_buy", "panel_charge", "panel_trial", "topup", "gift", "ticket_create", "ticket_reply", "accept_rules", "wallet/transfer", "trial", "orders/continue-payment", "orders/resend", "sub/register-ip", "sub/reset-ip", "sub/auto-renew":
 		if _, ok := payload["idempotency_key"]; !ok {
 			payload = cloneMiniPayload(payload)
 			h.miniIdemSeq++

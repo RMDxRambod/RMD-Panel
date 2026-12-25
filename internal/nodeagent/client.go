@@ -133,6 +133,10 @@ type HeartbeatRequest struct {
 	// ReinstallStatus reports a panel-requested reinstall back to
 	// the panel that asked (contract in reinstall.go).
 	ReinstallStatus *ReinstallStatus `json:"reinstall_status,omitempty"`
+	// BenchmarkResult reports a panel-requested upstream
+	// benchmark back to the panel that asked (contract in
+	// benchmark.go).
+	BenchmarkResult *BenchmarkResult `json:"benchmark_result,omitempty"`
 	// RecentQueries: last query-log batch for the panel admin's live
 	// log (this connection's tenants only). Transports: real
 	// DoH/DoT listener state + certificate expiry + ACME status.
@@ -269,6 +273,9 @@ type HeartbeatResponse struct {
 	// Reinstall is a panel-requested reinstall directive for this
 	// connection (contract in reinstall.go).
 	Reinstall *ReinstallDirective `json:"reinstall,omitempty"`
+	// Benchmark is a panel-requested upstream benchmark directive
+	// for this connection (contract in benchmark.go).
+	Benchmark *BenchmarkDirective `json:"benchmark,omitempty"`
 }
 
 // heartbeatIntervalSec accepts both field-name variants.

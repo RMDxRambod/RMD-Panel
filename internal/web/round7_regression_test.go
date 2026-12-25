@@ -49,10 +49,12 @@ func TestRound7QuoteChargeParity(t *testing.T) {
 			Value: 10, Enabled: true}
 	})
 	rt := r7Runtime(h)
-	u := r7User(rt, 222, 94500)
-	// Display quote: 150000 -10% coupon = 135000; -(20+10)% = 94500.
+	u := r7User(rt, 222, 120000)
+	// Largest discount only (host parity): campaign 20% beats
+	// coupon 10% and first-buy 10%; nothing stacks, coupon and
+	// first-buy slot stay unconsumed.
 	q, reason := rt.quotePlan(222, 150000, "SALE10")
-	if reason != "" || q.Due != 94500 || !q.FirstBuyReserved {
+	if reason != "" || q.Due != 120000 || q.FirstBuyReserved || q.CouponApplied {
 		t.Fatalf("quote = %+v reason %q", q, reason)
 	}
 	if d := rt.sessionDiscount(salesBotSession{UserID: 222, CouponCode: "SALE10"}, 150000); d != q.Discount {
@@ -62,7 +64,7 @@ func TestRound7QuoteChargeParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if order.Price != 94500 || order.DiscountAmount != 55500 || order.Status != "approved" {
+	if order.Price != 120000 || order.DiscountAmount != 30000 || order.Status != "approved" {
 		t.Fatalf("charged order = %+v", order)
 	}
 	if u.WalletBalance != 0 {

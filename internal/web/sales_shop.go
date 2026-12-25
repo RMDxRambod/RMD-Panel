@@ -28,8 +28,11 @@ import (
 func shopText(lang, fa, en string) string { return admText(lang, fa, en) }
 
 const (
-	shopTopupMin = 10000
-	shopTopupMax = 10000000
+	shopTopupMin = 1000
+	shopTopupMax = 100000000
+	// shopPanelOrderMax: panel orders buy up to the manual
+	// product price cap (1e12), not the wallet top-up cap.
+	shopPanelOrderMax = 1000000000000
 	// Ledger cap: the blob is rewritten whole on every save, so the
 	// oldest entries fall off past this many (balances are stored on
 	// the user, never recomputed from the ledger).
@@ -218,6 +221,37 @@ func (c *salesShopConfig) ensure() {
 	if c.ReferralPercent > 100 {
 		c.ReferralPercent = 100
 	}
+	// The tariff button/section was removed: silently drop its
+	// remnants from stored configs (old menu layouts, texts,
+	// banners, button styles) so an old layout never breaks or
+	// resurrects a dead button.
+	delete(c.Texts, "tariff_intro")
+	delete(c.SectionBanners, "tariff")
+	delete(c.ButtonStyles, "tariff")
+	c.MenuLayout.Order = dropLayoutKey(c.MenuLayout.Order, "tariff")
+	c.MenuLayout.Hidden = dropLayoutKey(c.MenuLayout.Hidden, "tariff")
+}
+
+// dropLayoutKey removes every occurrence of key, preserving order;
+// the input slice is returned untouched when key is absent.
+func dropLayoutKey(keys []string, key string) []string {
+	found := false
+	for _, k := range keys {
+		if k == key {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return keys
+	}
+	out := keys[:0]
+	for _, k := range keys {
+		if k != key {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 func (rt *salesBotRuntime) shop() *salesShopConfig {
@@ -442,6 +476,9 @@ func walletTxnLabel(kind, lang string) string {
 		"commission":     {"پورسانت زیرمجموعه", "Referral commission"},
 		"gift":           {"کد هدیه", "Gift code"},
 		"admin_adjust":   {"اصلاح توسط مدیریت", "Admin adjustment"},
+		"transfer_out":   {"انتقال موجودی", "Balance transfer out"},
+		"transfer_in":    {"دریافت موجودی", "Balance transfer in"},
+		"auto_renew":     {"تمدید خودکار", "Auto-renew"},
 	}
 	pair, ok := labels[kind]
 	if !ok {
@@ -702,8 +739,9 @@ func couponReasonText(lang, reason string) string {
 	return shopText(lang, "این کد معتبر نیست.", "This code is not valid.")
 }
 
-// planQuote is THE price computation for a plan order (round 7):
-// coupon first, then campaign + first-buy percent of the remainder.
+// planQuote is THE price computation for a plan order: only the
+// single largest discount (coupon vs campaign vs first-buy, host
+// parity) applies — discounts never stack.
 // Display (bot screens, mini app) and charge (createPlanOrder, card
 // createOrder) both go through it under salesBotMu, so the shown
 // price and the charged price cannot diverge — campaign/first-buy
@@ -716,6 +754,10 @@ type planQuote struct {
 	Discount       int64 // CouponDiscount + ExtraDiscount
 	Due            int64
 	ExtraPercent   int
+	// CouponApplied: the coupon was the winning discount, so the
+	// order must carry (and consume) the code. When campaign or
+	// first-buy wins, the code is not consumed.
+	CouponApplied bool
 	// FirstBuyReserved: the first-buy percent actually contributed,
 	// so the created order must hold the buyer's first-buy slot.
 	FirstBuyReserved bool
@@ -731,29 +773,28 @@ func (rt *salesBotRuntime) quotePlanDiscount(userID, listPrice, couponDiscount i
 	if couponDiscount > listPrice {
 		couponDiscount = listPrice
 	}
-	q := planQuote{ListPrice: listPrice, CouponDiscount: couponDiscount}
-	remainder := listPrice - couponDiscount
 	campaign := rt.campaignPercent()
 	firstBuy := rt.firstBuyPercentFor(userID, "")
-	q.ExtraPercent = campaign + firstBuy
-	if q.ExtraPercent > 100 {
-		q.ExtraPercent = 100
+	campaignAmt := listPrice * int64(campaign) / 100
+	firstAmt := listPrice * int64(firstBuy) / 100
+	q := planQuote{ListPrice: listPrice}
+	// Largest wins; ties keep coupon, then campaign, then
+	// first-buy (host _effective_off order).
+	switch {
+	case couponDiscount > 0 && couponDiscount >= campaignAmt && couponDiscount >= firstAmt:
+		q.CouponDiscount = couponDiscount
+		q.Discount = couponDiscount
+		q.CouponApplied = true
+	case campaignAmt > 0 && campaignAmt >= firstAmt:
+		q.ExtraDiscount = campaignAmt
+		q.ExtraPercent = campaign
+		q.Discount = campaignAmt
+	case firstAmt > 0:
+		q.ExtraDiscount = firstAmt
+		q.ExtraPercent = firstBuy
+		q.Discount = firstAmt
+		q.FirstBuyReserved = true
 	}
-	if remainder > 0 && q.ExtraPercent > 0 {
-		q.ExtraDiscount = remainder * int64(q.ExtraPercent) / 100
-	}
-	// First-buy reserves its slot only when it changed the price:
-	// a 100% campaign alone must not consume the first-buy slot.
-	if firstBuy > 0 && remainder > 0 {
-		without := campaign
-		if without > 100 {
-			without = 100
-		}
-		if q.ExtraDiscount > remainder*int64(without)/100 {
-			q.FirstBuyReserved = true
-		}
-	}
-	q.Discount = couponDiscount + q.ExtraDiscount
 	if q.Discount > listPrice {
 		q.Discount = listPrice
 	}
@@ -1248,6 +1289,10 @@ func checkoutErrText(lang, code string) string {
 				sbFormatPrice(shopTopupMin, lang), sbFormatPrice(shopTopupMax, lang)))
 	case code == "receipt_save_failed":
 		return shopText(lang, "⚠️ رسید شما ذخیره نشد و سفارشی ثبت نشده است؛ مبلغی از کیف پول کم نشده. چند لحظه صبر کنید و رسید را دوباره بفرستید. اگر پول را کارت‌به‌کارت کرده‌اید و باز هم خطا دیدید، به پشتیبانی همین ربات پیام بدهید.", "⚠️ Your receipt could not be saved and no order was registered; nothing was deducted from your wallet. Wait a moment and send the receipt again. If you already transferred the money and it still fails, message this bot's support.")
+	case code == "join_required":
+		return shopText(lang, "📣 برای ثبت سفارش، اول عضو کانال‌های اجباری شوید و بعد دوباره تلاش کنید؛ مبلغی از شما گرفته نشده است.", "📣 Join the required channels first, then try again; no money was taken.")
+	case code == "panel_cap_reached":
+		return shopText(lang, "ظرفیت فروش پنل در حال حاضر پر است؛ مبلغی از شما گرفته نشده است. بعداً دوباره تلاش کنید یا به پشتیبانی پیام دهید.", "Panel sales capacity is full right now; no money was taken. Try again later or message support.")
 	case code == "receipt_required":
 		return shopText(lang, "رسید پرداخت را وارد کنید.", "Enter the payment receipt.")
 	case code == "card_missing":
@@ -1266,20 +1311,24 @@ func checkoutErrText(lang, code string) string {
 // Caller saves state (or settlePaidOrder does).
 func (rt *salesBotRuntime) newShopOrder(u *salesBotUser, kind string, plan service.SalesPlan,
 	clientID, couponCode string, quote planQuote, payMethod string) *salesBotOrder {
+	appliedCode := ""
+	if quote.CouponApplied {
+		appliedCode = couponCode
+	}
 	order := &salesBotOrder{
 		ID: sbRandomHex(12), Kind: kind, TelegramUserID: u.ID, Username: u.Username,
 		PlanID: plan.ID, Profile: plan.ProfilePlan,
 		Price: quote.Due, ListPrice: plan.Price,
-		DiscountCode: couponCode, DiscountAmount: quote.Discount,
+		DiscountCode: appliedCode, DiscountAmount: quote.Discount,
 		FirstBuyReserved: quote.FirstBuyReserved,
-		PayMethod:        payMethod, Days: plan.Days, QuotaGB: plan.TrafficGB,
+		PayMethod:        payMethod, Days: plan.Days, Months: plan.Months, QuotaGB: plan.TrafficGB,
 		TrafficReset: plan.TrafficReset, PanelClientID: clientID,
 		CreatedAt: rt.now, UpdatedAt: rt.now,
 	}
 	if kind == "topup" {
 		order.Price = plan.Price
 		order.ListPrice = plan.Price
-		order.Days, order.QuotaGB, order.PlanID, order.Profile = 0, 0, "", ""
+		order.Days, order.Months, order.QuotaGB, order.PlanID, order.Profile = 0, 0, 0, "", ""
 	}
 	rt.state.Orders[order.ID] = order
 	rt.countCouponUse(order)
@@ -1378,7 +1427,7 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 		readyKey = "sub_renewed"
 	}
 	_ = rt.sendDelivery(order.TelegramUserID, buyerLang, readyKey,
-		order.Profile, order.Days, order.QuotaGB, sub, client)
+		order.Profile, order.Months, order.Days, order.QuotaGB, sub, client)
 	return nil
 }
 
@@ -1511,6 +1560,9 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 	clientID, couponCode, payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
 	if rt.state.loadErr != nil {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
+	if err := rt.checkJoinGateOrder(u.ID); err != nil {
+		return nil, "", "", err
 	}
 	if !sbValidPlan(plan) {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
@@ -1672,6 +1724,9 @@ func (rt *salesBotRuntime) createTopupOrder(u *salesBotUser, amount int64,
 	payMethod, gatewayID, receiptText string, receiptFile ...string) (*salesBotOrder, string, string, error) {
 	if rt.state.loadErr != nil {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
+	if err := rt.checkJoinGateOrder(u.ID); err != nil {
+		return nil, "", "", err
 	}
 	if isSplitPayMethod(payMethod) || payMethod == "wallet" || payMethod == "free" {
 		return nil, "", "", &checkoutError{"amount_invalid"}

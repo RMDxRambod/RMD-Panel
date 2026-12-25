@@ -2,12 +2,15 @@ package nodeagent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -172,6 +175,13 @@ func readReinstallResult(t *testing.T, cfg *InstanceConfig) reinstallResult {
 	t.Helper()
 	raw, err := os.ReadFile(cfg.reinstallResultPath())
 	if err != nil {
+		// Per-connection result slot (round 17).
+		matches, _ := filepath.Glob(filepath.Join(cfg.DataDir, "reinstall-result-*.json"))
+		if len(matches) == 1 {
+			raw, err = os.ReadFile(matches[0])
+		}
+	}
+	if err != nil {
 		t.Fatalf("result file: %v", err)
 	}
 	var res reinstallResult
@@ -183,12 +193,18 @@ func readReinstallResult(t *testing.T, cfg *InstanceConfig) reinstallResult {
 
 func fakeInstallerServer(t *testing.T, code int) *httptest.Server {
 	t.Helper()
+	installerBody := "#!/usr/bin/env bash\n# RMD NODE installer\ncmd_reinstall() { :; }\n"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if code != http.StatusOK {
 			w.WriteHeader(code)
 			return
 		}
-		fmt.Fprint(w, "#!/usr/bin/env bash\n# RMD NODE installer\ncmd_reinstall() { :; }\n")
+		if strings.HasSuffix(r.URL.Path, "SHA256SUMS.txt") {
+			sum := sha256.Sum256([]byte(installerBody))
+			fmt.Fprintf(w, "%s  install-rmd-node.sh\n", hex.EncodeToString(sum[:]))
+			return
+		}
+		fmt.Fprint(w, installerBody)
 	}))
 	t.Cleanup(srv.Close)
 	old := reinstallInstallerURL

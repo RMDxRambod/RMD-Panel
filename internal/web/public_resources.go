@@ -279,13 +279,23 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 				pubErr(w, http.StatusBadRequest, "invalid_request", "action must be credit or debit")
 				return
 			}
+			if err := validatePublicWalletKind("", in.OrderID); err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			// Host parity: API wallet kind is fixed, never
+			// caller-chosen (api_charge credit / api_adjust debit).
+			kind := "api_charge"
+			if in.Action == "debit" {
+				kind = "api_adjust"
+			}
 			var wallet *database.ResellerWallet
 			var done bool
 			var err error
 			if in.Action == "debit" {
-				wallet, done, err = ws.debitResellerWallet(reseller.ID, in.Amount, in.Kind, in.OrderID, now, in.Detail)
+				wallet, done, err = ws.debitResellerWallet(reseller.ID, in.Amount, kind, in.OrderID, now, in.Detail)
 			} else {
-				wallet, done, err = ws.creditResellerWallet(reseller.ID, in.Amount, in.Kind, in.OrderID, now, in.Detail)
+				wallet, done, err = ws.creditResellerWallet(reseller.ID, in.Amount, kind, in.OrderID, now, in.Detail)
 			}
 			if err != nil {
 				pubErr(w, http.StatusBadRequest, "wallet_error", err.Error())
@@ -420,10 +430,7 @@ func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ide
 			pubErr(w, http.StatusBadRequest, "invalid_request", "user_id and a non-zero delta/amount are required")
 			return
 		}
-		kind := in.Kind
-		if kind == "" {
-			kind = "api_adjust"
-		}
+		kind := "api_adjust" // fixed API kind (host parity)
 		ws.salesBotMu.Lock()
 		bot := ws.loadSalesBot()
 		rt := ws.newSalesBotRuntime(r.Context(), bot)
@@ -470,7 +477,7 @@ func orderViewFor(o *salesBotOrder, ident *pubIdentity) map[string]any {
 	discountCode := ""
 	if o.DiscountCode != "" {
 		discountCode = "•••"
-		if ident != nil && !ident.readOnlyFor(publicapi.ScopeOrdersWrite) {
+		if ident.canSeeSensitive(publicapi.ScopeOrdersRead, publicapi.ScopeOrdersWrite) {
 			discountCode = o.DiscountCode
 		}
 	}
@@ -480,7 +487,7 @@ func orderViewFor(o *salesBotOrder, ident *pubIdentity) map[string]any {
 		"telegram_user_id": o.TelegramUserID, "username": o.Username,
 		"plan_id": o.PlanID, "profile": o.Profile, "price_toman": o.Price,
 		"list_price_toman": o.ListPrice, "discount_code": discountCode,
-		"discount_toman": o.DiscountAmount, "days": o.Days, "quota_gb": o.QuotaGB,
+		"discount_toman": o.DiscountAmount, "days": o.Days, "duration_months": o.Months, "quota_gb": o.QuotaGB,
 		"pay_method": o.PayMethod, "gateway_id": o.GatewayID,
 		"paid": o.Paid, "paid_at": o.PaidAt, "wallet_used_toman": o.WalletUsed,
 		"panel_client_id": o.PanelClientID, "created_at": o.CreatedAt, "updated_at": o.UpdatedAt,
@@ -545,7 +552,7 @@ func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, ident *pu
 // ticketForIdent copies a ticket with message texts redacted for
 // a read-only scoped key (no tickets:write).
 func ticketForIdent(t *salesTicket, ident *pubIdentity) *salesTicket {
-	if t == nil || !ident.readOnlyFor(publicapi.ScopeTicketsWrite) {
+	if t == nil || ident.canSeeSensitive(publicapi.ScopeTicketsRead, publicapi.ScopeTicketsWrite) {
 		return t
 	}
 	cp := *t
@@ -753,7 +760,7 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 		items = append(items, map[string]any{
 			"id": p.ID, "name": p.Name, "label_fa": p.LabelFA, "label_en": p.LabelEN,
 			"profile_plan": "gaming", "price_toman": p.Price, "currency": p.Currency,
-			"days": p.Days, "quota_gb": p.TrafficGB, "traffic_reset_cycle": p.TrafficReset,
+			"days": p.Days, "duration_months": p.Months, "quota_gb": p.TrafficGB, "traffic_reset_cycle": p.TrafficReset,
 			"enabled": p.Enabled,
 		})
 	}
@@ -771,9 +778,19 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 // --- API keys -----------------------------------------------------------------
 
 func apiKeyView(k database.PublicAPIKey) map[string]any {
+	rate := k.RatePerMin
+	if k.RateUnlimited {
+		rate = 0
+	} else if rate <= 0 {
+		rate = publicapi.DefaultRatePerMin
+	}
 	return map[string]any{
 		"id": k.ID, "name": k.Name, "prefix": k.Prefix, "scopes": k.Scopes,
-		"rate_per_min": k.RatePerMin, "created_at": k.CreatedAt,
+		"rate_per_min": rate, "rate_limit_per_minute": rate,
+		"rate_unlimited": k.RateUnlimited,
+		"enabled":        !k.Disabled, "expires_at": k.ExpiresAt,
+		"expired":      k.ExpiresAt != 0 && k.ExpiresAt <= time.Now().Unix(),
+		"created_at":   k.CreatedAt,
 		"last_used_at": k.LastUsedAt, "revoked": k.RevokedAt != 0, "revoked_at": k.RevokedAt,
 	}
 }
@@ -850,6 +867,13 @@ func (ws *WebServer) requireSessionReauth(w http.ResponseWriter, r *http.Request
 
 // effectiveKeyRate resolves a stored rate_per_min to the budget
 // the limiter actually applies (0 = default, capped at the max).
+func effectiveKeyRateFor(k database.PublicAPIKey) int {
+	if k.RateUnlimited {
+		return int(^uint(0) >> 1) // effectively infinite for raise checks
+	}
+	return effectiveKeyRate(k.RatePerMin)
+}
+
 func effectiveKeyRate(rate int) int {
 	if rate <= 0 {
 		return publicapi.DefaultRatePerMin
@@ -918,7 +942,9 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 			var in struct {
 				Name            string   `json:"name"`
 				Scopes          []string `json:"scopes"`
-				RatePerMin      int      `json:"rate_per_min"`
+				RatePerMin      *int     `json:"rate_per_min"`
+				ExpiresAt       int64    `json:"expires_at"`
+				Enabled         *bool    `json:"enabled"`
 				CurrentPassword string   `json:"current_password"`
 				Code            string   `json:"code"`
 			}
@@ -926,12 +952,23 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 				return
 			}
 			scopes, ok := publicapi.NormalizeScopes(in.Scopes)
-			if !ok || len(scopes) == 0 {
-				pubErr(w, http.StatusBadRequest, "invalid_request", "scopes must be a non-empty list of: "+strings.Join(publicapi.AllScopes, ", "))
+			if !ok {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "scopes must be a list of: "+strings.Join(publicapi.AllScopes, ", "))
 				return
 			}
-			if in.RatePerMin < 0 || in.RatePerMin > publicapi.MaxRatePerMin {
-				pubErr(w, http.StatusBadRequest, "invalid_request", "rate_per_min out of range")
+			if len(scopes) == 0 {
+				scopes = []string{publicapi.ScopeRead} // empty = read (host)
+			}
+			rate, unlimited := publicapi.DefaultRatePerMin, false
+			if in.RatePerMin != nil {
+				if *in.RatePerMin < 0 || *in.RatePerMin > publicapi.MaxRatePerMin {
+					pubErr(w, http.StatusBadRequest, "invalid_request", "rate_per_min out of range")
+					return
+				}
+				rate, unlimited = *in.RatePerMin, *in.RatePerMin == 0
+			}
+			if in.ExpiresAt != 0 && in.ExpiresAt <= now {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "expires_at must be in the future")
 				return
 			}
 			if !ws.requireAdminKeyReauth(w, r, ident, in.CurrentPassword, in.Code) {
@@ -944,7 +981,9 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 			key := database.PublicAPIKey{
 				ID: sbRandomHex(8), Name: strings.TrimSpace(in.Name),
 				Prefix: publicapi.KeyDisplayPrefix(raw), Hash: publicapi.HashKey(raw),
-				Scopes: scopes, RatePerMin: in.RatePerMin, CreatedAt: now,
+				Scopes: scopes, RatePerMin: rate, RateUnlimited: unlimited,
+				ExpiresAt: in.ExpiresAt, Disabled: in.Enabled != nil && !*in.Enabled,
+				CreatedAt: now,
 			}
 			if err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 				st.Keys = append(st.Keys, key)
@@ -1060,6 +1099,8 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 			Name            *string   `json:"name"`
 			Scopes          *[]string `json:"scopes"`
 			RatePerMin      *int      `json:"rate_per_min"`
+			ExpiresAt       *int64    `json:"expires_at"`
+			Enabled         *bool     `json:"enabled"`
 			CurrentPassword string    `json:"current_password"`
 			Code            string    `json:"code"`
 		}
@@ -1084,7 +1125,8 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 		if in.RatePerMin != nil && ident != nil && ident.Session {
 			st := ws.db.LoadPublicAPIState()
 			for _, k := range st.Keys {
-				if k.ID == id && effectiveKeyRate(*in.RatePerMin) > effectiveKeyRate(k.RatePerMin) {
+				if k.ID == id && (*in.RatePerMin == 0 && !k.RateUnlimited ||
+					(*in.RatePerMin != 0 && effectiveKeyRate(*in.RatePerMin) > effectiveKeyRateFor(k))) {
 					needsReauth = true
 					if action == "create or rotate an API key" {
 						action = "raise an API key rate limit"
@@ -1111,8 +1153,11 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 				}
 				if in.Scopes != nil {
 					scopes, ok := publicapi.NormalizeScopes(*in.Scopes)
-					if !ok || len(scopes) == 0 {
+					if !ok {
 						return errInvalidScopes
+					}
+					if len(scopes) == 0 {
+						scopes = []string{publicapi.ScopeRead}
 					}
 					st.Keys[i].Scopes = scopes
 				}
@@ -1121,6 +1166,20 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 						return errInvalidScopes
 					}
 					st.Keys[i].RatePerMin = *in.RatePerMin
+					st.Keys[i].RateUnlimited = *in.RatePerMin == 0
+				}
+				if in.ExpiresAt != nil {
+					if *in.ExpiresAt != 0 && *in.ExpiresAt <= now {
+						return errInvalidScopes
+					}
+					st.Keys[i].ExpiresAt = *in.ExpiresAt
+				}
+				if in.Enabled != nil {
+					if *in.Enabled && st.Keys[i].ExpiresAt != 0 &&
+						st.Keys[i].ExpiresAt <= now {
+						return errInvalidScopes
+					}
+					st.Keys[i].Disabled = !*in.Enabled
 				}
 				cp := st.Keys[i]
 				found = &cp

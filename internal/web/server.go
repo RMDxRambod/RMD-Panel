@@ -359,6 +359,12 @@ func NewWebServer(
 		ws.emitPublicEvent(event, map[string]any{
 			"id": client.ID, "name": client.Name, "days": days,
 			"enabled": client.Enabled, "owner_reseller_id": client.OwnerResellerID,
+			"node_id": client.NodeID, "profile_plan": client.ProfilePlan,
+			"traffic_limit_gb":   client.TrafficLimitGB,
+			"traffic_used_bytes": client.TrafficUsedBytes,
+			"max_clients":        client.MaxClients, "allowed_ips": client.AllowedIPs,
+			"traffic_reset_cycle": client.TrafficResetCycle,
+			"created_at":          client.CreatedAt.Unix(),
 			"expires_at": func() int64 {
 				if client.ExpiresAt.IsZero() {
 					return 0

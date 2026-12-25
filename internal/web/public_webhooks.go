@@ -468,8 +468,77 @@ func normalizeWebhookEvents(in []string) ([]string, error) {
 
 // --- delivery engine ----------------------------------------------------------
 
-// webhookRetryDelays is the backoff between attempts (test seam).
-var webhookRetryDelays = []time.Duration{0, 2 * time.Second, 8 * time.Second, 30 * time.Second}
+// webhookRetryDelays is the backoff before each attempt (test
+// seam): 5 attempts, host parity 60/300/1800/7200 between them.
+var webhookRetryDelays = []time.Duration{0, 60 * time.Second, 300 * time.Second, 1800 * time.Second, 7200 * time.Second}
+
+// webhookSupersetData returns the host+server superset payload:
+// flat fields stay for compatibility, the nested resource object
+// (client/order/ticket/reseller/wallet/node) is added, plus host
+// field aliases. Secrets are never added.
+func webhookSupersetData(event string, data map[string]any) map[string]any {
+	out := make(map[string]any, len(data)+4)
+	for k, v := range data {
+		out[k] = v
+	}
+	alias := func(dst, src string) {
+		if _, ok := out[dst]; !ok {
+			if v, ok := out[src]; ok {
+				out[dst] = v
+			}
+		}
+	}
+	alias("price", "price_toman")
+	alias("list_price", "list_price_toman")
+	alias("payment_method", "pay_method")
+	alias("wallet_amount", "wallet_used_toman")
+	alias("discount_amount", "discount_toman")
+	if price, ok := out["price"].(int64); ok {
+		if wallet, ok := out["wallet_amount"].(int64); ok {
+			if _, exists := out["external_amount"]; !exists {
+				out["external_amount"] = price - wallet
+			}
+		}
+	}
+	nested := func(key string) {
+		if _, ok := out[key]; ok {
+			return
+		}
+		inner := make(map[string]any, len(out))
+		for k, v := range out {
+			inner[k] = v
+		}
+		out[key] = inner
+	}
+	if _, ok := out["client_id"]; ok {
+		nested("client")
+	}
+	if _, ok := out["order_id"]; ok {
+		nested("order")
+	}
+	if _, ok := out["ticket_id"]; ok {
+		nested("ticket")
+	}
+	if _, ok := out["reseller_id"]; ok {
+		nested("reseller")
+	}
+	switch {
+	case strings.HasPrefix(event, "client."):
+		nested("client")
+	case strings.HasPrefix(event, "order."):
+		nested("order")
+	case strings.HasPrefix(event, "ticket."):
+		nested("ticket")
+	case strings.HasPrefix(event, "reseller."):
+		nested("reseller")
+	case strings.HasPrefix(event, "wallet."):
+		nested("wallet")
+	case strings.HasPrefix(event, "node."):
+		nested("node")
+		nested("gateway")
+	}
+	return out
+}
 
 // webhookHTTPDo is the outbound seam (tests stand in a receiver).
 var webhookHTTPDo = func(ctx context.Context, req *http.Request) (*http.Response, error) {
@@ -543,7 +612,7 @@ func (ws *WebServer) emitPublicEvents(events []pendingPublicEvent) {
 			}
 			deliveryID := sbRandomHex(8)
 			payload := map[string]any{
-				"id": deliveryID, "event": ev.event, "created_at": now, "data": ev.data,
+				"id": deliveryID, "event": ev.event, "created_at": now, "data": webhookSupersetData(ev.event, ev.data),
 			}
 			body, _ := json.Marshal(payload)
 			entries = append(entries, database.PublicWebhookOutbox{
@@ -718,8 +787,9 @@ func (ws *WebServer) finishOutboxEntry(entry database.PublicWebhookOutbox, deliv
 	})
 }
 
-// webhookAttempt performs one signed POST. retryable=false for
-// 4xx (except 408/429), which will not heal by retrying.
+// webhookAttempt performs one signed POST. Every non-2xx is
+// retryable up to the attempt budget (host parity, 4xx included);
+// only a disabled/deleted webhook or unreadable secret stops.
 func (ws *WebServer) webhookAttempt(wh database.PublicWebhook, event, deliveryID string, body []byte) (int, string, bool) {
 	ts := time.Now().Unix()
 	req, err := http.NewRequest(http.MethodPost, wh.URL, bytes.NewReader(body))
@@ -730,6 +800,7 @@ func (ws *WebServer) webhookAttempt(wh database.PublicWebhook, event, deliveryID
 	req.Header.Set("User-Agent", "RMD-PANEL-Webhook/1.0")
 	req.Header.Set("X-RMD-Event", event)
 	req.Header.Set("X-RMD-Delivery", deliveryID)
+	req.Header.Set("X-RMD-Timestamp", strconv.FormatInt(ts, 10))
 	req.Header.Set("X-RMD-Signature", signWebhook(wh.Secret, ts, body))
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	resp, err := webhookHTTPDo(ctx, req)
@@ -742,16 +813,14 @@ func (ws *WebServer) webhookAttempt(wh database.PublicWebhook, event, deliveryID
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp.StatusCode, "", false
 	}
-	retryable := !(resp.StatusCode >= 400 && resp.StatusCode < 500 &&
-		resp.StatusCode != 408 && resp.StatusCode != 429)
-	return resp.StatusCode, fmt.Sprintf("receiver answered HTTP %d", resp.StatusCode), retryable
+	return resp.StatusCode, fmt.Sprintf("receiver answered HTTP %d", resp.StatusCode), true
 }
 
 // deliverWebhook performs the retry chain and records the outcome.
 func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, data map[string]any) database.PublicWebhookDelivery {
 	deliveryID := sbRandomHex(8)
 	payload := map[string]any{
-		"id": deliveryID, "event": event, "created_at": time.Now().Unix(), "data": data,
+		"id": deliveryID, "event": event, "created_at": time.Now().Unix(), "data": webhookSupersetData(event, data),
 	}
 	body, _ := json.Marshal(payload)
 	start := time.Now()
@@ -773,6 +842,7 @@ func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, dat
 		req.Header.Set("User-Agent", "RMD-PANEL-Webhook/1.0")
 		req.Header.Set("X-RMD-Event", event)
 		req.Header.Set("X-RMD-Delivery", deliveryID)
+		req.Header.Set("X-RMD-Timestamp", strconv.FormatInt(ts, 10))
 		req.Header.Set("X-RMD-Signature", signWebhook(wh.Secret, ts, body))
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		resp, err := webhookHTTPDo(ctx, req)
@@ -791,11 +861,7 @@ func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, dat
 			break
 		}
 		delivery.Error = fmt.Sprintf("receiver answered HTTP %d", resp.StatusCode)
-		// 4xx (except 408/429) will not heal by retrying.
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
-			resp.StatusCode != 408 && resp.StatusCode != 429 {
-			break
-		}
+		// Host parity: retry every non-2xx, 4xx included.
 	}
 	delivery.DurationMS = time.Since(start).Milliseconds()
 	if ws.db != nil {

@@ -754,7 +754,7 @@ class MiniApp:
         if not ctx:
             return
         user_id, key, claim_token = ctx
-        conn.execute(
+        cur = conn.execute(
             "UPDATE miniapp_idempotency SET state='done',"
             "response_json=? WHERE scope=? AND "
             "telegram_user_id=? AND idem_key=? AND "
@@ -762,6 +762,16 @@ class MiniApp:
             (json.dumps(_idem_stored_response(response),
                         ensure_ascii=False), self.scope,
              str(user_id), key, claim_token))
+        if cur.rowcount == 0:
+            # The claim was taken over (this owner looked
+            # crashed): committing the money now would leave
+            # no idempotency record, so the takeover/replay
+            # would execute -- and charge -- a second time.
+            # Fail inside the transaction; the caller rolls
+            # the whole action back.
+            raise MiniAppError(
+                "درخواست قبلی هنوز در حال انجام است؛ کمی "
+                "بعد دوباره تلاش کنید.", 409)
 
     def _idem_uncheckpoint(self, conn):
         """Undo a checkpoint in a transaction that undoes the
@@ -806,29 +816,34 @@ class MiniApp:
 
     # -- read model ------------------------------------------------------
     def _server_online(self, conn):
+        # Only the health-check columns (g.* dragged stats_json
+        # and encrypted credential copies along), one nodes
+        # query for the fleet instead of one per gateway.
+        cols = ("id,enabled,approval_status,last_heartbeat_at,"
+                "last_health_status,last_error,owner_reseller_id")
         if self.scope == MAIN:
             rows = conn.execute(
-                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "SELECT %s FROM gateways WHERE enabled=1 AND "
                 "approval_status='approved' AND "
-                "owner_reseller_id=''").fetchall()
+                "owner_reseller_id=''" % cols).fetchall()
         else:
             rows = conn.execute(
-                "SELECT DISTINCT g.* FROM gateways g JOIN nodes n "
+                "SELECT DISTINCT %s FROM gateways g JOIN nodes n "
                 "ON n.gateway_id=g.id JOIN reseller_nodes rn "
                 "ON rn.node_id=n.id WHERE rn.reseller_id=? AND "
-                "g.enabled=1 AND g.approval_status='approved'",
+                "g.enabled=1 AND g.approval_status='approved'"
+                % ",".join("g." + c for c in cols.split(",")),
                 (self.scope,)).fetchall()
             own = conn.execute(
-                "SELECT * FROM gateways WHERE enabled=1 AND "
-                "approval_status='approved' AND owner_reseller_id=?",
-                (self.scope,)).fetchall()
+                "SELECT %s FROM gateways WHERE enabled=1 AND "
+                "approval_status='approved' AND owner_reseller_id=?"
+                % cols, (self.scope,)).fetchall()
             rows = list(rows) + [g for g in own
                                  if g["id"] not in
                                  {r["id"] for r in rows}]
-        return any(master.gateway_serving(
-            conn, g, self.app.now(),
+        return master.gateways_any_serving(
+            conn, rows, self.app.now(),
             "" if self.scope == MAIN else self.scope)
-            for g in rows)
 
     def _sub_json(self, conn, user, lang="fa"):
         now = self.app.now()
@@ -1026,7 +1041,8 @@ class MiniApp:
                             "balance": 0},
                 "server_online": self._server_online(conn),
                 "rules_accepted": False,
-                "rules": dns_sales.rules_text(settings, lang),
+                "rules": dns_sales.scrub_buyer_text(
+                    dns_sales.rules_text(settings, lang)),
                 "faq": "", "welcome": "", "support": "",
                 "offers": [], "subs": [], "orders": [],
                 "wallet": {"balance": 0, "enabled": False,
@@ -1198,10 +1214,14 @@ class MiniApp:
             "rules_accepted": (not dns_sales.feature_on(
                 settings, "rules")) or self.bot.rules_ok(
                 conn, settings, user["id"], user["username"]),
-            "rules": dns_sales.rules_text(settings, lang),
-            "faq": dns_sales.faq_text(settings, lang),
-            "welcome": dns_sales.welcome_text(settings, lang),
-            "support": settings.get("support") or "",
+            "rules": dns_sales.scrub_buyer_text(
+                    dns_sales.rules_text(settings, lang)),
+            "faq": dns_sales.scrub_buyer_text(
+                dns_sales.faq_text(settings, lang)),
+            "welcome": dns_sales.scrub_buyer_text(
+                dns_sales.welcome_text(settings, lang)),
+            "support": dns_sales.scrub_buyer_text(
+                settings.get("support") or ""),
             "offers": offers, "subs": subs, "orders": orders,
             "wallet": {
                 "balance": dns_sales.wallet_balance(
@@ -2123,49 +2143,35 @@ class MiniApp:
                 current_ip = str(ipaddress.ip_address(req.ip))
             except ValueError:
                 raise MiniAppError("IP شما خوانده نشد.")
-            ips = [i for i in (sub["registered_ip"] or "").split(",")
-                   if i]
-            cap = max(1, int(sub["max_clients"] or 1))
             action = str(body.get("ip_action") or "register")
-            if not action.startswith("delete:") and \
-                    current_ip not in ips and any(
-                        current_ip in master.parse_registered_ips(
-                            row[0])
-                        for row in conn.execute(
-                            "SELECT registered_ip FROM node_users "
-                            "WHERE node_id=? AND id<>? AND "
-                            "registered_ip<>''",
-                            (sub["node_id"], sub["id"])).fetchall()):
+            # Locked, fresh-row change (shared with the portal):
+            # concurrent registrations no longer drop each
+            # other's IP or share one IP between accounts.
+            outcome, ips, _fresh = \
+                master.apply_registered_ip_change(
+                    conn, sub["id"], current_ip, action,
+                    self.app.now())
+            if outcome == "conflict":
                 raise MiniAppError(
                     "این IP قبلاً برای اشتراک دیگری روی همین "
                     "سرور ثبت شده است؛ اگر IP شماست با پشتیبانی "
                     "در تماس باشید.")
-            if action.startswith("delete:"):
-                delete_ip = action.split(":", 1)[1]
-                if delete_ip not in ips:
-                    raise MiniAppError("این IP ثبت نشده است.", 404)
-                ips = [i for i in ips if i != delete_ip]
-                message = "IP حذف شد."
-            elif current_ip in ips:
-                message = "IP شما از قبل ثبت شده است."
-            elif len(ips) < cap:
-                # Replace with room to spare is a plain add:
-                # never drop an existing IP needlessly.
-                ips.append(current_ip)
-                message = "✅ IP شما ثبت شد."
-            elif cap == 1 or action == "replace":
-                ips = ips[1:] + [current_ip] if ips else [current_ip]
-                message = "✅ IP شما ثبت شد؛ قدیمی‌ترین IP حذف شد."
-            else:
+            if outcome == "not_registered":
+                raise MiniAppError("این IP ثبت نشده است.", 404)
+            if outcome == "full":
                 raise MiniAppError(
                     "سقف IP پر است؛ یک IP را حذف کنید یا "
                     "قدیمی‌ترین را جایگزین کنید.")
-            conn.execute(
-                "UPDATE node_users SET registered_ip=?,updated_at=? "
-                "WHERE id=?", (",".join(ips), self.app.now(),
-                               sub["id"]))
+            if outcome == "missing":
+                raise MiniAppError("اشتراک پیدا نشد.", 404)
+            message = {
+                "deleted": "IP حذف شد.",
+                "already": "IP شما از قبل ثبت شده است.",
+                "replaced": "✅ IP شما ثبت شد؛ قدیمی‌ترین IP "
+                            "حذف شد.",
+            }.get(outcome, "✅ IP شما ثبت شد.")
             node = master.get_logical_node(conn, sub["node_id"])
-            if node is not None:
+            if node is not None and outcome != "already":
                 master.bump_gateway_config(
                     conn, node["gateway_id"], self.app.now())
             result = {"message": message, "registered_ips": ips}
@@ -2305,6 +2311,11 @@ class MiniApp:
                         payment_method=m, wallet_amount=w,
                         discount_code=code, discount_off=off))
             if name == "panel/charge":
+                # Forced-join parity with the bot (and with
+                # panel/create, panel/buy, wallet/charge here):
+                # charging the panel wallet was the one money
+                # action that skipped the join gate.
+                self._join_gate(conn, settings, user)
                 reseller = self.bot._my_panel(conn, uid)
                 if reseller is None:
                     raise MiniAppError("اول پنل بسازید.", 404)
@@ -2388,7 +2399,10 @@ def _amount(value):
         text = value.strip().translate(str.maketrans(
             "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
         text = re.sub(r"[\s,٬_]", "", text)
-        return int(text) if text.isdigit() else 0
+        # Thousands of digits raise in int() (digit limit):
+        # an invalid amount, not a 500.
+        return int(text) if text.isdigit() and \
+            len(text) <= 18 else 0
     return 0
 
 
@@ -2594,7 +2608,7 @@ active:"✅ فعال",inactive:"⛔ غیرفعال/منقضی",expiry:"انقض�
 viewSub:"مشاهده اشتراک",freeTrial:"🎁 تست رایگان",
 trialText:"{days} روز تست DNS گیمینگ، بدون پرداخت.",activateTrial:"فعال‌کردن تست",
 gamingPlans:"پلن‌های گیمینگ",noPlan:"فعلاً پلنی برای فروش فعال نیست.",
-buyIntro:"خرید اشتراک DNS گیمینگ",subsPanels:"🎮 اشتراک‌ها و پنل‌های من",
+buyIntro:"🛒 خرید اشتراک DNS گیمینگ\\n\\n🎮 برای بازی روان‌تر و اتصال پایدارتر، بسته‌ای را انتخاب کنید که با مدت بازی و تعداد دستگاهتان جور است.\\n\\n📌 راهنمای خرید:\\n۱. بستهٔ موردنظرتان را از دکمه‌های زیر انتخاب کنید.\\n۲. روش پرداخت را انتخاب کنید و پرداخت را کامل کنید.\\n۳. بعد از تأیید پرداخت، اشتراکتان فعال می‌شود و لینک اشتراک را همین‌جا دریافت می‌کنید.\\n۴. لینک را باز کنید، «ثبت IP من» را بزنید و DNS اعلام‌شده را روی کنسول، گوشی یا مودم تنظیم کنید.\\n\\n💎 مدت، حجم و قیمت هر بسته روی دکمهٔ همان بسته نوشته شده است؛ اگر اولین خریدتان است، شروع با بستهٔ کوتاه‌تر انتخاب امن‌تری است.",subsPanels:"🎮 اشتراک‌ها و پنل‌های من",
 whichView:"کدام را می‌خواهید ببینید؟",myPanels:"👑 پنل‌های من",
 mySubs:"🎮 اشتراک‌های من",
 noSubs:"هنوز اشتراکی ندارید.<br>قدم بعدی: یک پلن گیمینگ بخرید.",
@@ -2728,7 +2742,7 @@ viewSub:"View subscription",freeTrial:"🎁 Free trial",
 trialText:"{days} days of gaming DNS trial, no payment.",
 activateTrial:"Activate trial",gamingPlans:"Gaming plans",
 noPlan:"No plan is available for sale right now.",
-buyIntro:"Buy a gaming DNS subscription",
+buyIntro:"🛒 Buy a gaming DNS subscription\\n\\n🎮 For smoother gameplay and a steadier connection, pick the package that fits how long you play and how many devices you use.\\n\\n📌 How to buy:\\n1. Choose your package from the buttons below.\\n2. Pick a payment method and complete the payment.\\n3. Once payment is confirmed, your subscription is activated and you receive your subscription link right here.\\n4. Open the link, press “Register my IP”, and set the shown DNS on your console, phone or modem.\\n\\n💎 Each button shows that package's duration, data and price; if this is your first purchase, starting with a shorter package is the safer choice.",
 subsPanels:"🎮 My subscriptions and panels",
 whichView:"Which one do you want to see?",myPanels:"👑 My panels",
 mySubs:"🎮 My subscriptions",
@@ -3176,7 +3190,7 @@ function vHome(){
   '<div class="card"><div class="empty">'+t("noPlan")+'</div></div>';
  h+=trustCard();$("view").innerHTML=h;}
 function vBuy(){
- $("view").innerHTML=banner('buy')+'<h2 style="font-size:15px;margin:4px 2px 10px">'+esc((data.texts||{}).buy_intro||t("buyIntro"))+'</h2>'+
+ $("view").innerHTML=banner('buy')+'<div class="card" style="white-space:pre-line;line-height:1.9">'+esc((data.texts||{}).buy_intro||t("buyIntro"))+'</div>'+
  (data.offers.length?groupedOffers(""):
  '<div class="card"><div class="empty">'+t("noPlan")+'</div></div>');}
 function vSubs(){

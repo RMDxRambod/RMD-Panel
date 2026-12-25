@@ -117,9 +117,9 @@ function QpsCard({ fa }: { fa: boolean }) {
         aria-label={fa ? `نمودار نرخ کوئری: آخرین ${last ?? '—'} کوئری بر ثانیه، بیشینه ${max}، وضعیت ${telemetryLabel(state.telemetry)}` : `Query rate chart: latest ${last ?? '—'} qps, peak ${max}, status ${telemetryLabel(state.telemetry)}`}>
         {segments.map((pts, i) =>
           pts.includes(' ') ? (
-            <polyline key={i} points={pts} fill="none" stroke="var(--neon, #22d3ee)" strokeWidth="2" />
+            <polyline key={i} points={pts} fill="none" stroke="var(--neon-text, #22d3ee)" strokeWidth="2" />
           ) : (
-            <circle key={i} cx={pts.split(',')[0]} cy={pts.split(',')[1]} r="2.5" fill="var(--neon, #22d3ee)" />
+            <circle key={i} cx={pts.split(',')[0]} cy={pts.split(',')[1]} r="2.5" fill="var(--neon-text, #22d3ee)" />
           ),
         )}
       </svg>

@@ -170,11 +170,15 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         self.assertNotIn("wholesale_min_amount", cfg)
         bot.process_update(msg(111, "/start"))
         bot.process_update(cb(111, "ds:rules:accept"))
-        bot.process_update(cb(111, "ds:tariff"))
-        self.assertTrue(any("— گیمینگ" in t
-                            for t in self.sent_texts()))
-        self.assertFalse(any("عمده" in t
+        # No tariff page/button: packages list on the buy page
+        # under the gaming category, never wholesale.
+        bot.process_update(cb(111, "ds:offers:dns"))
+        self.assertTrue(any("گیمینگ" in b
+                            for b in self.buttons()))
+        self.assertFalse(any("عمده" in t or "تعرفه" in t
                              for t in self.sent_texts()))
+        self.assertFalse(any("تعرفه" in b
+                             for b in self.buttons()))
 
     def test_card_cashback_only_idempotent(self):
         self.main_bot()
@@ -227,9 +231,12 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         offer = dns_sales.get_offer(conn, offer_id)
         orders = []
         for index in range(3):
+            # Distinct receipt per order: receipt dedupe
+            # (round 17) rejects the same receipt twice.
             order = dns_sales.create_order(
                 conn, "main", offer, 111, "buyer",
-                receipt_kind="text", receipt_text="receipt",
+                receipt_kind="text",
+                receipt_text="receipt-%d" % index,
                 now=self.clock[0] - 3600, payment_method="card")
             orders.append(order["id"])
         conn.commit()

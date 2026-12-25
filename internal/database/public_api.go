@@ -48,9 +48,17 @@ type PublicAPIKey struct {
 	Hash       string   `json:"hash"`
 	Scopes     []string `json:"scopes"`
 	RatePerMin int      `json:"rate_per_min,omitempty"`
-	CreatedAt  int64    `json:"created_at"`
-	LastUsedAt int64    `json:"last_used_at,omitempty"`
-	RevokedAt  int64    `json:"revoked_at,omitempty"`
+	// RateUnlimited: explicit rate_per_min 0 (host parity).
+	// Legacy keys with RatePerMin 0 and no flag keep the
+	// default budget instead of becoming unlimited.
+	RateUnlimited bool  `json:"rate_unlimited,omitempty"`
+	ExpiresAt     int64 `json:"expires_at,omitempty"`
+	// Disabled is stored inverted so legacy keys (absent)
+	// stay enabled; the API view exposes enabled.
+	Disabled   bool  `json:"disabled,omitempty"`
+	CreatedAt  int64 `json:"created_at"`
+	LastUsedAt int64 `json:"last_used_at,omitempty"`
+	RevokedAt  int64 `json:"revoked_at,omitempty"`
 }
 
 // PublicWebhook is one outbound event subscription. Secret signs
@@ -519,7 +527,8 @@ func (db *DB) FindPublicAPIKeyByHash(hash string) *PublicAPIKey {
 			k, ok := db.publicAPIKeyCache[hash]
 			lastUsed := db.publicAPILastUsed[k.ID]
 			db.publicAPICacheMu.Unlock()
-			if !ok {
+			if !ok || k.Disabled || k.RevokedAt != 0 ||
+				(k.ExpiresAt != 0 && k.ExpiresAt <= now) {
 				return nil
 			}
 			if lastUsed > k.LastUsedAt {
@@ -545,7 +554,8 @@ func (db *DB) FindPublicAPIKeyByHash(hash string) *PublicAPIKey {
 		cache := map[string]PublicAPIKey{}
 		var found *PublicAPIKey
 		for i := range st.Keys {
-			if st.Keys[i].RevokedAt == 0 && st.Keys[i].Hash != "" {
+			if st.Keys[i].RevokedAt == 0 && !st.Keys[i].Disabled &&
+				(st.Keys[i].ExpiresAt == 0 || st.Keys[i].ExpiresAt > now) && st.Keys[i].Hash != "" {
 				cache[st.Keys[i].Hash] = st.Keys[i]
 				if st.Keys[i].Hash == hash {
 					k := st.Keys[i]

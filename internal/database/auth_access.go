@@ -201,11 +201,19 @@ func (a *AuthSettings) SetTOTPPending(secret string, persist func(*AuthSettings)
 	if a.TOTPEnabled && a.TOTPConfirmedAt != "" {
 		return errors.New("two-factor is already active; disable it before enrolling again")
 	}
+	// Round 17: roll the pending secret back on a persist
+	// failure, like DisableTOTP — the runtime must not hold an
+	// enrollment the store never recorded.
+	before := a.TOTPPending
 	a.TOTPPending = secret
 	if persist == nil {
 		return nil
 	}
-	return persist(a)
+	if err := persist(a); err != nil {
+		a.TOTPPending = before
+		return err
+	}
+	return nil
 }
 
 // ConfirmTOTP verifies a code against the pending secret and, on success,
@@ -223,6 +231,12 @@ func (a *AuthSettings) ConfirmTOTP(code, confirmedAt string, verify func(secret,
 	if !verify(a.TOTPPending, code) {
 		return false, nil
 	}
+	// Round 17: snapshot every field the promotion touches. The
+	// old rollback dropped TOTPPending (enrollment lost, code
+	// already spent) and blanked any previous secret/confirmed
+	// stamp instead of restoring them.
+	enabled, secret, pending, confirmed :=
+		a.TOTPEnabled, a.TOTPSecret, a.TOTPPending, a.TOTPConfirmedAt
 	a.TOTPEnabled = true
 	a.TOTPSecret = a.TOTPPending
 	a.TOTPPending = ""
@@ -232,9 +246,8 @@ func (a *AuthSettings) ConfirmTOTP(code, confirmedAt string, verify func(secret,
 	}
 	if err := persist(a); err != nil {
 		// Roll the promotion back so the record matches what was stored.
-		a.TOTPEnabled = false
-		a.TOTPSecret = ""
-		a.TOTPConfirmedAt = ""
+		a.TOTPEnabled, a.TOTPSecret, a.TOTPPending, a.TOTPConfirmedAt =
+			enabled, secret, pending, confirmed
 		return false, err
 	}
 	return true, nil

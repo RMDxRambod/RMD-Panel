@@ -639,9 +639,12 @@
   unicode-bidi: isolate;
   font-size: 12px;
   color: var(--cyan-text, var(--cyan));
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* Round 17: the UUID wrapped instead of truncating with an
+     ellipsis on mobile (the full value also rides title=). */
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 .copy-btn {

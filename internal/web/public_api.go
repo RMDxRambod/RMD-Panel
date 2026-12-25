@@ -38,6 +38,20 @@ type pubIdentity struct {
 
 // readOnlyFor reports a scoped identity without the resource's
 // write scope: secrets in read responses are redacted for it.
+// canSeeSensitive reports whether the identity may see a
+// resource's sensitive read fields (order discount code, ticket
+// text): session/master/admin, or the resource read/write scope.
+func (id *pubIdentity) canSeeSensitive(readScope, writeScope string) bool {
+	if id == nil {
+		return false
+	}
+	if id.Session || id.KeyID == "master" {
+		return true
+	}
+	return publicapi.HasScope(id.Scopes, readScope) ||
+		publicapi.HasScope(id.Scopes, writeScope)
+}
+
 func (id *pubIdentity) readOnlyFor(writeScope string) bool {
 	if id == nil || id.Session || id.KeyID == "master" {
 		return false
@@ -138,7 +152,7 @@ func (ws *WebServer) pubAuth(w http.ResponseWriter, r *http.Request, panel bool)
 				return nil, false
 			}
 			ident = &pubIdentity{KeyID: key.ID, Scopes: key.Scopes}
-			rateLimit = key.RatePerMin
+			rateLimit = publicapi.KeyRateLimit(key.RateUnlimited, key.RatePerMin)
 			ws.db.NotePublicAPIKeyUsed(key.ID)
 		}
 	}

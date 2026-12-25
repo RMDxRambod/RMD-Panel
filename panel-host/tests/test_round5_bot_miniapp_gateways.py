@@ -526,7 +526,8 @@ class Round5Test(unittest.TestCase):
         self.bot.show_menu(conn, settings, "tok", 111, "en", 111)
         self.bot.show_buy(conn, settings, "tok", 111, "en", 111)
         self.bot.show_wallet(conn, settings, "tok", 111, "en", 111)
-        self.bot.show_tariff(conn, settings, "tok", 111, "en", 111)
+        self.bot.show_offers(conn, settings, "tok", 111, "en",
+                             "dns", user_id=111)
         self.bot.show_education(
             conn, settings, "tok", 111, "en", 111)
         self.bot.show_education(
