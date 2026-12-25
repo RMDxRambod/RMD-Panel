@@ -183,7 +183,25 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	// Rename preserves the temp file's mode; assert it anyway in case a
 	// filesystem ignored the chmod.
-	return os.Chmod(path, perm)
+	if err := os.Chmod(path, perm); err != nil {
+		return err
+	}
+	// The rename itself is only durable once the directory is
+	// fsynced: without this a power cut can resurrect the old
+	// file (or lose the new credential/config entirely) even
+	// though the temp file was fsynced before the rename.
+	return syncDir(dir)
+}
+
+// syncDir fsyncs a directory so a rename/create inside it survives
+// a power cut.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func writeJSON0600(path string, v any) error {

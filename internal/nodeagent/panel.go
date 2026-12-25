@@ -58,6 +58,7 @@ type panelConnection struct {
 	cacheFlushSeq     int64
 	hasApplied        bool
 	appliedHash       string // content hash of applied snapshot (same-version change detection)
+	serverConfigHash  string // panel's stable config hash, echoed next heartbeat (round 6)
 	usageCursor       int    // rotating window over client-usage reports
 	lastHeartbeat     time.Time
 	lastErr           string

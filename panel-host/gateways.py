@@ -178,6 +178,12 @@ GATEWAYS = {
 }
 
 CUSTOM_GATEWAYS = ("custom_api", "payment_connector")
+# Gateways whose base_url is seller-supplied: all of them get
+# the custom gateways' SSRF treatment (public HTTPS only, port
+# 443, DNS answers validated + IP pinned, no redirects, capped
+# response), not just the custom pair.
+USER_BASE_URL_GATEWAYS = CUSTOM_GATEWAYS + ("abangateway",
+                                           "residesh")
 # Response cap for the custom gateways' default HTTP transport.
 CUSTOM_MAX_RESPONSE_BYTES = 64 * 1024
 # Injectable DNS resolver for the custom gateways (tests): a
@@ -226,12 +232,24 @@ def enabled_gateways(config, lang="fa"):
         # A custom gateway with a non-public / non-HTTPS base
         # is never offered (syntax only here; DNS answers are
         # validated again on every request).
-        if gateway_id in CUSTOM_GATEWAYS and \
+        if gateway_id in USER_BASE_URL_GATEWAYS and \
                 _public_https_syntax(cfg.get("base_url")) is None:
             continue
         out.append((gateway_id,
                     gateway_label(gateway_id, lang, cfg)))
     return out
+
+
+def base_url_syntax_ok(gateway_id, value):
+    """Form-save check: a seller-supplied base_url must be
+    public HTTPS (syntax; DNS is re-validated per request).
+    Empty is allowed here (gateway simply stays unconfigured);
+    fixed-host gateways have no base_url to check."""
+    if gateway_id not in USER_BASE_URL_GATEWAYS:
+        return True
+    if not str(value or "").strip():
+        return True
+    return _public_https_syntax(value) is not None
 
 
 def gateway_ready(gateway_id, cfg):
@@ -499,29 +517,34 @@ def default_http(method, url, json_body=None, form=None,
             raise GatewayError("پاسخ درگاه بیش از حد بزرگ بود.")
         body = body_bytes.decode("utf-8", "replace")
     else:
+        # Fixed-host gateways too: redirects are never followed
+        # (a compromised/misconfigured endpoint must not bounce
+        # the panel, credentials attached, to another host) and
+        # the response is always capped.
+        cap = max_response_bytes or CUSTOM_MAX_RESPONSE_BYTES
         request = urllib.request.Request(
             url, data=data, headers=hdrs, method=method)
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg,
+                                 headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
         try:
-            with urllib.request.urlopen(
-                    request, timeout=timeout) as resp:
-                if max_response_bytes:
-                    body_bytes = resp.read(max_response_bytes + 1)
-                    if len(body_bytes) > max_response_bytes:
-                        raise GatewayError(
-                            "پاسخ درگاه بیش از حد بزرگ بود.")
-                    body = body_bytes.decode("utf-8", "replace")
-                else:
-                    body = resp.read().decode("utf-8", "replace")
-                status = resp.status
-        except urllib.error.HTTPError as exc:
-            if max_response_bytes:
-                body_bytes = exc.read(max_response_bytes + 1)
-                if len(body_bytes) > max_response_bytes:
+            with opener.open(request, timeout=timeout) as resp:
+                body_bytes = resp.read(cap + 1)
+                if len(body_bytes) > cap:
                     raise GatewayError(
                         "پاسخ درگاه بیش از حد بزرگ بود.")
                 body = body_bytes.decode("utf-8", "replace")
-            else:
-                body = exc.read().decode("utf-8", "replace")
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            body_bytes = exc.read(cap + 1)
+            if len(body_bytes) > cap:
+                raise GatewayError(
+                    "پاسخ درگاه بیش از حد بزرگ بود.")
+            body = body_bytes.decode("utf-8", "replace")
             status = exc.code
         except (urllib.error.URLError, OSError) as exc:
             raise GatewayError("اتصال به درگاه برقرار نشد.")
@@ -678,10 +701,35 @@ def _https_url(value):
 
 
 def _base_url(config):
-    base = _cfg(config, "base_url").rstrip("/")
-    if not base.startswith("https://"):
-        raise GatewayError("آدرس درگاه باید HTTPS باشد.")
+    """Seller-supplied base_url, SSRF-validated exactly like the
+    custom gateways: public HTTPS, port 443, every DNS answer
+    global. Returns the normalized base."""
+    base, _host, _ips = _validated_public_https(
+        _cfg(config, "base_url"), _config_resolver(config))
     return base
+
+
+def _user_base_http(http, config, method, url, body=None,
+                    headers=None):
+    """Call http for a seller-base_url gateway, asking capable
+    transports for the pinned/no-redirect/capped treatment.
+    Legacy injected fakes are called as before (the base_url
+    was already DNS-validated by _base_url)."""
+    kwargs = {}
+    try:
+        params = inspect.signature(http).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "public_https_only" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in params.values()):
+        kwargs = {
+            "public_https_only": True,
+            "max_response_bytes": CUSTOM_MAX_RESPONSE_BYTES,
+            "resolver": _config_resolver(config),
+        }
+    return http(method, url, json_body=body, headers=headers,
+                **kwargs)
 
 
 def _fail(message="خطای درگاه پرداخت."):
@@ -973,10 +1021,10 @@ def _variza_verify(config, amount, order, params, http):
 
 def _aban_create(config, amount, order_id, callback, http):
     base = _base_url(config)
-    _status, data = http(
-        "POST", base + "/create",
-        json_body={"amount": amount, "order_id": order_id,
-                   "callback_url": callback},
+    _status, data = _user_base_http(
+        http, config, "POST", base + "/create",
+        body={"amount": amount, "order_id": order_id,
+              "callback_url": callback},
         headers={"Authorization": "Bearer " + _cfg(config, "api_key")})
     authority = _dig(data, "authority")
     url = _https_url(_dig(data, "payment_link"))
@@ -996,10 +1044,10 @@ def _aban_verify(config, amount, order, params, http):
     authority = str(order.get("gateway_ref") or "")
     if not authority:
         return False, ""
-    status, data = http(
-        "POST", _base_url(config) + "/verify",
-        json_body={"authority": authority,
-                   "order_id": str(order.get("id"))},
+    status, data = _user_base_http(
+        http, config, "POST", _base_url(config) + "/verify",
+        body={"authority": authority,
+              "order_id": str(order.get("id"))},
         headers={"Authorization": "Bearer " + _cfg(config, "api_key")})
     if status < 200 or status >= 300 or \
             not isinstance(data, dict) or not data.get("success"):
@@ -1338,9 +1386,9 @@ def _tetraminator_verify(config, amount, order, params, http):
 
 def _residesh_create(config, amount, order_id, callback, http):
     base = _base_url(config)
-    _status, data = http(
-        "POST", base + "/api/v1/orders",
-        json_body={"amount_toman": amount, "ref": order_id},
+    _status, data = _user_base_http(
+        http, config, "POST", base + "/api/v1/orders",
+        body={"amount_toman": amount, "ref": order_id},
         headers={"Authorization": "Bearer " + _cfg(config, "api_key")})
     gateway_order = _dig(data, "order_id")
     if not gateway_order or \
@@ -1388,8 +1436,8 @@ def _residesh_verify(config, amount, order, params, http):
     if params.get("ref") is not None and \
             str(params["ref"]) != str(order.get("id")):
         return False, ""
-    _status, data = http(
-        "GET", _base_url(config) + "/api/v1/orders/"
+    _status, data = _user_base_http(
+        http, config, "GET", _base_url(config) + "/api/v1/orders/"
         + urllib.parse.quote(gateway_order),
         headers={"Authorization": "Bearer " + secret})
     if not isinstance(data, dict) or data.get("status") != "paid":

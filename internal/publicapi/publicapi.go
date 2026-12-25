@@ -206,17 +206,60 @@ type rateWindow struct {
 	count int
 }
 
+// Hard caps on tracked windows (round 6). Auth-failure keys are
+// attacker-controlled (one per source IP), so an unbounded map let
+// a rotating-IP flood grow memory without limit — and the old
+// opportunistic sweep scanned the whole map under the mutex on
+// every new window once it passed 512 entries: O(N) per request,
+// O(N^2) per flood, all serialised. Now: a hard entry cap, a
+// sub-cap for authfail keys so they can never evict/starve real
+// API-key windows, a shared overflow window once a cap is hit
+// (rotating IPs then share one failure budget instead of each
+// getting a fresh one), and bounded periodic sweeps.
+const (
+	maxRateWindows      = 8192
+	maxAuthFailWindows  = 6144
+	rateSweepInterval   = 15 * time.Second
+	rateSweepMaxScan    = 512
+	authFailPrefix      = "authfail:"
+	authFailOverflowKey = "authfail:__overflow__"
+	rateOverflowKey     = "__overflow__"
+)
+
 // Limiter is a process-wide fixed-window limiter keyed by API key id
 // ("master" for the legacy key). Windows are per key, so one noisy
 // integration cannot starve another.
 type Limiter struct {
-	mu      sync.Mutex
-	windows map[string]*rateWindow
-	now     func() time.Time
+	mu        sync.Mutex
+	windows   map[string]*rateWindow
+	authFails int // live authfail:* entries (overflow excluded)
+	lastSweep time.Time
+	now       func() time.Time
 }
 
 func NewLimiter() *Limiter {
 	return &Limiter{windows: map[string]*rateWindow{}, now: time.Now}
+}
+
+// sweepLocked deletes expired windows, scanning at most
+// rateSweepMaxScan entries so the mutex is never held for an
+// O(N) walk. Map iteration starts at a random bucket, so repeated
+// bounded sweeps cover the whole table over time.
+func (l *Limiter) sweepLocked(now time.Time) {
+	l.lastSweep = now
+	scanned := 0
+	for k, v := range l.windows {
+		if scanned >= rateSweepMaxScan {
+			return
+		}
+		scanned++
+		if now.Sub(v.start) >= time.Minute {
+			delete(l.windows, k)
+			if strings.HasPrefix(k, authFailPrefix) && k != authFailOverflowKey && l.authFails > 0 {
+				l.authFails--
+			}
+		}
+	}
 }
 
 // Allow consumes one request for keyID. It returns the limit, the
@@ -232,18 +275,38 @@ func (l *Limiter) Allow(keyID string, limit int) (bool, int, int, time.Time) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if now.Sub(l.lastSweep) >= rateSweepInterval {
+		l.sweepLocked(now)
+	}
 	w := l.windows[keyID]
-	if w == nil || now.Sub(w.start) >= time.Minute {
-		w = &rateWindow{start: now}
-		l.windows[keyID] = w
-		// Opportunistic sweep so revoked keys do not accumulate.
-		if len(l.windows) > 512 {
-			for k, v := range l.windows {
-				if now.Sub(v.start) >= time.Minute {
-					delete(l.windows, k)
-				}
+	if w == nil {
+		// New key: enforce the hard caps before allocating.
+		isAuthFail := strings.HasPrefix(keyID, authFailPrefix)
+		if (isAuthFail && l.authFails >= maxAuthFailWindows) ||
+			len(l.windows) >= maxRateWindows {
+			// One bounded sweep may free expired entries; if the
+			// table is still full the caller shares the overflow
+			// window instead of growing the map.
+			l.sweepLocked(now)
+		}
+		if isAuthFail && l.authFails >= maxAuthFailWindows {
+			keyID = authFailOverflowKey
+			w = l.windows[keyID]
+		} else if len(l.windows) >= maxRateWindows {
+			keyID = rateOverflowKey
+			w = l.windows[keyID]
+		}
+		if w == nil {
+			w = &rateWindow{start: now}
+			l.windows[keyID] = w
+			if isAuthFail && keyID != authFailOverflowKey {
+				l.authFails++
 			}
 		}
+	}
+	if now.Sub(w.start) >= time.Minute {
+		w.start = now
+		w.count = 0
 	}
 	reset := w.start.Add(time.Minute)
 	if w.count >= limit {

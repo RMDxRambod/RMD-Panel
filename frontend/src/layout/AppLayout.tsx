@@ -6,7 +6,6 @@ import {
   CrownOutlined,
   DashboardOutlined,
   DatabaseOutlined,
-  DownOutlined,
   GlobalOutlined,
   ImportOutlined,
   LogoutOutlined,
@@ -25,7 +24,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query'
 import { App, Avatar, Button, Drawer, Dropdown, Form, Grid, Input, Layout, Menu, Modal, Typography } from 'antd'
 import type { MenuProps } from 'antd'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Outlet, useLocation, useNavigate } from 'react-router'
 import { post, setToken, signOut } from '../api/client'
@@ -98,6 +97,25 @@ export default function AppLayout() {
   const isAdmin = me?.role === 'admin'
   const rawTab = new URLSearchParams(search).get('tab') ?? 'general'
   const settingsTab = SETTINGS_TABS.some((s) => s.tab === rawTab) ? rawTab : (LEGACY_TAB[rawTab] ?? 'general')
+  const firstNav = useRef(true)
+  useEffect(() => {
+    const titles: Record<string, string> = {
+      '/overview': t('nav.dashboard'), '/clients': t('nav.users'), '/servers': t('nav.servers'),
+      '/resellers': t('nav.resellers'), '/policies': t('nav.policies'), '/logs': t('nav.logs'),
+      '/guide': t('nav.guide'), '/sales': t('nav.botWebPanel'), '/themes': t('nav.themes'),
+      '/api': t('nav.api'), '/settings': t('nav.settings'),
+    }
+    const key = Object.keys(titles).find((k) => pathname.startsWith(k))
+    document.title = key ? `${titles[key]} · RMD PANEL` : 'RMD PANEL'
+    document.querySelectorAll('.ant-table-content, .ant-table-body').forEach((el) => {
+      el.setAttribute('tabindex', '0')
+      el.setAttribute('role', 'region')
+      el.setAttribute('aria-label', fa ? 'جدول — برای اسکرول افقی فوکوس کنید' : 'Table — focus to scroll horizontally')
+      el.classList.add('table-scroll')
+    })
+    if (firstNav.current) { firstNav.current = false; return }
+    document.getElementById('main-content')?.focus({ preventScroll: true })
+  }, [pathname, t, i18n.language])
   const selected = pathname.startsWith('/api')
     ? '/api'
     : pathname.startsWith('/policies')
@@ -261,6 +279,7 @@ export default function AppLayout() {
     )
 
   const menu = (
+    <nav aria-label={fa ? 'منوی اصلی' : 'Main menu'} style={{ display: 'flex', flex: '1 1 auto', minHeight: 0 }}>
     <Menu
       mode="inline"
       selectedKeys={[selected]}
@@ -275,6 +294,7 @@ export default function AppLayout() {
       }}
       style={{ borderInline: 0, background: 'transparent', flex: '1 1 auto', overflowY: 'auto' }}
     />
+    </nav>
   )
 
   const modes: Mode[] = ['light', 'dark', 'ultra']
@@ -316,7 +336,6 @@ export default function AppLayout() {
             <span className="rmd-side-brand-name">RMD PANEL</span>
             <span className="rmd-side-brand-sub">{slogan || t('nav.masterPanel')}</span>
           </span>
-          <DownOutlined style={{ fontSize: 11, opacity: 0.6 }} />
         </>
       )}
     </button>
@@ -354,7 +373,7 @@ export default function AppLayout() {
       {
         key: 'theme',
         label: t('common.theme'),
-        children: modes.map((m) => ({ key: `theme:${m}`, label: t(`common.${m}`) })),
+        children: modes.map((m) => ({ key: `theme:${m}`, label: `${m === mode ? '✓ ' : ''}${t(`common.${m}`)}` })),
       },
       { type: 'divider' as const },
       { key: 'signout', icon: <LogoutOutlined />, label: t('common.signOut') },
@@ -368,6 +387,7 @@ export default function AppLayout() {
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
+      <a className="skip-link" href="#main-content">{fa ? 'پرش به محتوای اصلی' : 'Skip to main content'}</a>
       {!mobile && (
         <Sider
           collapsible
@@ -390,7 +410,7 @@ export default function AppLayout() {
       {mobile && (
         <Drawer
           open={drawer}
-          onClose={() => setDrawer(false)}
+          onClose={() => { setDrawer(false); document.getElementById('header-menu-btn')?.focus() }}
           placement={i18n.dir() === 'rtl' ? 'right' : 'left'}
           size={272}
           styles={{ body: { padding: '10px 10px 12px', display: 'flex', flexDirection: 'column' }, header: { padding: '12px 14px' } }}
@@ -420,6 +440,7 @@ export default function AppLayout() {
           }}
         >
           <Button
+            id="header-menu-btn"
             type="text"
             aria-label={fa ? 'باز/بسته‌کردن منو' : 'Toggle menu'}
             icon={mobile || collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
@@ -429,10 +450,12 @@ export default function AppLayout() {
             <img src="/brand/rmd-panel-mark.svg" alt="RMD PANEL" width={30} height={30} style={{ width: 30, height: 30, flex: 'none', display: 'block' }} />
           )}
           <Input
+            type="search"
             allowClear
             prefix={<SearchOutlined style={{ opacity: 0.5 }} />}
             placeholder={t('clients.search')}
-            aria-label={t('clients.search')}
+            aria-label={`${t('clients.search')} — ${fa ? 'Enter برای جست‌وجوی کاربر' : 'press Enter to search users'}`}
+            title={fa ? 'جست‌وجوی کاربر؛ Enter بزنید' : 'Search users; press Enter'}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onPressEnter={() => {
@@ -471,11 +494,11 @@ export default function AppLayout() {
                 },
               }}
             >
-              <Button type="text" aria-label={t('common.language')} dir="ltr" style={{ fontWeight: 600 }}>
-                EN·FA
+              <Button type="text" aria-label={`${t('common.language')}: ${fa ? 'فارسی' : 'English'}`} style={{ fontWeight: 600 }}>
+                {fa ? 'فارسی' : 'English'}
               </Button>
             </Dropdown>
-            <Dropdown trigger={['click']} menu={profileMenu} placement="bottomRight">
+            <Dropdown trigger={['click']} menu={{ ...profileMenu, selectedKeys: [`theme:${mode}`] }} placement="bottomRight">
               <Button type="text" aria-label={username} style={{ display: 'flex', alignItems: 'center', gap: 8, height: 40, paddingInline: 6 }}>
                 <Avatar size={28} style={{ background: 'rgba(34,211,238,0.16)', color: 'var(--neon, #22d3ee)', fontWeight: 700, fontSize: 13 }}>
                   {username.slice(0, 1).toUpperCase()}
@@ -492,7 +515,7 @@ export default function AppLayout() {
         </Header>
         <SessionExpiredGuard />
         <UpdateBanner />
-        <Content style={{ padding: mobile ? '16px 12px 28px' : '24px 24px 40px' }}>
+        <Content id="main-content" tabIndex={-1} style={{ padding: mobile ? '16px 12px 28px' : '24px 24px 40px', outline: 'none' }}>
           <div style={{ maxWidth: 1240, margin: '0 auto', width: '100%' }}>
             <Outlet />
           </div>

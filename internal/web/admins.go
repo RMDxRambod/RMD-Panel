@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"whiteprivatedns/internal/auth"
 	"whiteprivatedns/internal/crypto"
 	"whiteprivatedns/internal/httpx"
+	"whiteprivatedns/internal/netutil"
 	"whiteprivatedns/internal/service"
 )
 
@@ -131,9 +133,12 @@ func (ws *WebServer) verifyPanelAdmin(username, password string) (panelAdmin, bo
 	if found != nil {
 		verifier = found.PasswordHash
 	}
-	ws.kdfGate <- struct{}{}
+	release, acquired := ws.acquireKDF(context.Background())
+	if !acquired {
+		return panelAdmin{}, false
+	}
 	ok := crypto.VerifyPassword(verifier, password)
-	<-ws.kdfGate
+	release()
 	if found == nil || !found.Enabled || !ok {
 		return panelAdmin{}, false
 	}
@@ -474,9 +479,18 @@ func (ws *WebServer) handlePanelAdminTOTP(w http.ResponseWriter, r *http.Request
 	}
 	// Password-only reauth here: enable/disable consume the code
 	// themselves; requiring it twice would burn the single-use code.
+	// Limiter key is the client IP (round 6): RemoteAddr carries
+	// the ephemeral port, so every attempt was a fresh key and the
+	// block never engaged; and the block is checked BEFORE the
+	// password KDF, like every other reauth path.
+	key := "reauth:" + netutil.ClientIP(r) + ":" + username
+	tracker := ws.reauthTracker()
+	if tracker.IsBlocked(key) {
+		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed attempts; try again later")
+		return
+	}
 	if _, found := ws.verifyPanelAdmin(username, req.CurrentPassword); !found {
-		key := "reauth:" + r.RemoteAddr + ":" + username
-		ws.reauthTracker().RecordFailure(key)
+		tracker.RecordFailure(key)
 		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
@@ -511,10 +525,12 @@ func (ws *WebServer) handlePanelAdminTOTP(w http.ResponseWriter, r *http.Request
 		code := strings.TrimSpace(req.Code)
 		pending := admins[idx].TOTPPendingSecret
 		if pending == "" || !auth.ValidateTOTP(pending, code) ||
-			!ws.totpReplay.spendFor(username, code) {
+			!ws.spendTOTP(username, code) {
+			tracker.RecordFailure(key)
 			httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}
+		tracker.RecordSuccess(key)
 		admins[idx].TOTPSecret = pending
 		admins[idx].TOTPPendingSecret = ""
 		admins[idx].TOTPEnabled = true
@@ -531,10 +547,12 @@ func (ws *WebServer) handlePanelAdminTOTP(w http.ResponseWriter, r *http.Request
 		if admins[idx].TOTPEnabled {
 			code := strings.TrimSpace(req.Code)
 			if !auth.ValidateTOTP(admins[idx].TOTPSecret, code) ||
-				!ws.totpReplay.spendFor(username, code) {
+				!ws.spendTOTP(username, code) {
+				tracker.RecordFailure(key)
 				httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 				return
 			}
+			tracker.RecordSuccess(key)
 		}
 		admins[idx].TOTPSecret = ""
 		admins[idx].TOTPPendingSecret = ""

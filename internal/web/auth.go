@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"time"
 
 	"whiteprivatedns/internal/auth"
 	"whiteprivatedns/internal/crypto"
@@ -45,6 +46,34 @@ func kdfConcurrency() int {
 	return n
 }
 
+// acquireKDF takes a KDF slot with a bounded queue (round 6):
+// the old bare channel send queued unboundedly, so a login flood
+// piled up goroutines/connections behind the gate instead of
+// being refused. ok=false means busy — callers answer 503, never
+// a fake "invalid credentials". A hand-built WebServer with a nil
+// gate gets one lazily instead of deadlocking on a nil channel.
+func (ws *WebServer) acquireKDF(ctx context.Context) (release func(), ok bool) {
+	ws.kdfGateMu.Lock()
+	if ws.kdfGate == nil {
+		ws.kdfGate = make(chan struct{}, kdfConcurrency())
+	}
+	gate := ws.kdfGate
+	ws.kdfGateMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case gate <- struct{}{}:
+		return func() { <-gate }, true
+	case <-ctx.Done():
+		return nil, false
+	case <-timer.C:
+		return nil, false
+	}
+}
+
 // verifyAdminPassword compares a submitted credential pair against the stored
 // admin record under the KDF gate. It reports whether the pair authenticates and
 // whether the stored password is flagged as failing the current policy.
@@ -53,6 +82,11 @@ func kdfConcurrency() int {
 // would make the response time reveal whether a name exists, and would skip the
 // KDF, turning username enumeration into a timing oracle.
 func (ws *WebServer) verifyAdminPassword(username, password string) (ok bool, weak bool) {
+	ok, weak, _ = ws.verifyAdminPasswordCtx(context.Background(), username, password)
+	return ok, weak
+}
+
+func (ws *WebServer) verifyAdminPasswordCtx(ctx context.Context, username, password string) (ok bool, weak bool, busy bool) {
 	adminUser, adminPass, weak := ws.settings.AdminCredentials()
 
 	if adminUser == "" {
@@ -61,9 +95,12 @@ func (ws *WebServer) verifyAdminPassword(username, password string) (ok bool, we
 
 	// Bound concurrent KDF work. The gate is only entered once the cheap checks
 	// are done so a flood of malformed requests cannot occupy a slot.
-	ws.kdfGate <- struct{}{}
+	release, acquired := ws.acquireKDF(ctx)
+	if !acquired {
+		return false, weak, true
+	}
 	passMatch := crypto.VerifyPassword(adminPass, password)
-	<-ws.kdfGate
+	release()
 
 	// Hash both names first: ConstantTimeCompare on raw strings
 	// returns early on length mismatch, leaking the username
@@ -71,7 +108,7 @@ func (ws *WebServer) verifyAdminPassword(username, password string) (ok bool, we
 	userHash := sha256.Sum256([]byte(username))
 	adminHash := sha256.Sum256([]byte(adminUser))
 	userMatch := subtle.ConstantTimeCompare(userHash[:], adminHash[:]) == 1
-	return userMatch && passMatch, weak
+	return userMatch && passMatch, weak, false
 }
 
 // reauthCurrentPassword re-authenticates the operator before a credential
@@ -80,10 +117,18 @@ func (ws *WebServer) verifyAdminPassword(username, password string) (ok bool, we
 // endpoint that rotates a credential calls this first: a hijacked session
 // token must be able to look, but never to touch.
 func (ws *WebServer) reauthCurrentPassword(password string) bool {
+	ok, _ := ws.reauthCurrentPasswordCtx(context.Background(), password)
+	return ok
+}
+
+func (ws *WebServer) reauthCurrentPasswordCtx(ctx context.Context, password string) (bool, bool) {
 	_, verifier, _ := ws.settings.AdminCredentials()
-	ws.kdfGate <- struct{}{}
-	defer func() { <-ws.kdfGate }()
-	return crypto.VerifyPassword(verifier, password)
+	release, acquired := ws.acquireKDF(ctx)
+	if !acquired {
+		return false, true
+	}
+	defer release()
+	return crypto.VerifyPassword(verifier, password), false
 }
 
 // adminPasswordNeedsAttention reports whether the dashboard should keep nagging
@@ -123,14 +168,14 @@ func (ws *WebServer) requireSensitiveReauth(w http.ResponseWriter, r *http.Reque
 		ok = ws.reauthCurrentPassword(password)
 		if ok && ws.authSettings.TOTPEnabledNow() {
 			ok = auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), strings.TrimSpace(code)) &&
-				ws.totpReplay.spendFor(identity.Username, strings.TrimSpace(code))
+				ws.spendTOTP(identity.Username, strings.TrimSpace(code))
 		}
 	} else {
 		if _, found := ws.verifyPanelAdmin(identity.Username, password); found {
 			ok = true
 			if secret, enabled := ws.panelAdminTOTP(identity.Username); enabled {
 				ok = auth.ValidateTOTP(secret, strings.TrimSpace(code)) &&
-					ws.totpReplay.spendFor(identity.Username, strings.TrimSpace(code))
+					ws.spendTOTP(identity.Username, strings.TrimSpace(code))
 			}
 		}
 	}
@@ -338,10 +383,20 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		} else if mode == "both" {
 			// The directory did not take the credentials; "both" means the
 			// local record still gets its chance.
-			ok, weak = ws.verifyAdminPassword(req.Username, req.Password)
+			var busy bool
+			ok, weak, busy = ws.verifyAdminPasswordCtx(r.Context(), req.Username, req.Password)
+			if busy {
+				httpx.WriteJSONError(w, http.StatusServiceUnavailable, "Too many authentication attempts; try again shortly")
+				return
+			}
 		}
 	} else if !ldapTried {
-		ok, weak = ws.verifyAdminPassword(req.Username, req.Password)
+		var busy bool
+		ok, weak, busy = ws.verifyAdminPasswordCtx(r.Context(), req.Username, req.Password)
+		if busy {
+			httpx.WriteJSONError(w, http.StatusServiceUnavailable, "Too many authentication attempts; try again shortly")
+			return
+		}
 	}
 	// Additional panel accounts (admin/operator/viewer) with their own
 	// passwords. LDAP-only mode stays primary-only, as before.
@@ -382,7 +437,7 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		if totpOn {
 			code := strings.TrimSpace(req.Code)
-			if !auth.ValidateTOTP(secret, code) || !ws.totpReplay.spendFor(identity.Username, code) {
+			if !auth.ValidateTOTP(secret, code) || !ws.spendTOTP(identity.Username, code) {
 				ok = false
 				twofactorRequired = true
 			}
@@ -568,9 +623,13 @@ func (ws *WebServer) handleConfigServer(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Re-authenticate before touching anything.
-	ws.kdfGate <- struct{}{}
+	release, acquired := ws.acquireKDF(r.Context())
+	if !acquired {
+		httpx.WriteJSONError(w, http.StatusServiceUnavailable, "Too many authentication attempts; try again shortly")
+		return
+	}
 	reauth := crypto.VerifyPassword(currentVerifier, req.CurrentPassword)
-	<-ws.kdfGate
+	release()
 	if !reauth {
 		clientIP := netutil.ClientIP(r)
 		log.Printf("[Web] Rejected credential change from %s: current password did not match", clientIP)

@@ -146,7 +146,7 @@ export default function AdminsSection() {
                       })
                   }}
                 >
-                  <Button type="text" danger icon={<DeleteOutlined />} loading={adminAct.isPending} disabled={adminAct.isPending} aria-label={L('Delete', 'حذف')} />
+                  <Button type="text" danger icon={<DeleteOutlined />} loading={adminAct.isPending} disabled={adminAct.isPending} aria-label={`${L('Delete admin', 'حذف مدیر')}: ${a.username}`} />
                 </Popconfirm>
               ),
           },

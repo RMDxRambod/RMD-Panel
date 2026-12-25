@@ -79,6 +79,7 @@ type JoinResponse struct {
 	HeartbeatIntervalSeconds int           `json:"heartbeat_interval_seconds,omitempty"`
 	ConfigVersion            int64         `json:"config_version,omitempty"`
 	Config                   *RemoteConfig `json:"config,omitempty"`
+	ConfigHash               string        `json:"config_hash,omitempty"`
 	ServerTime               int64         `json:"server_time,omitempty"`
 	// PendingToken is the pre-approval polling credential (status
 	// pending_approval). Credential/NodeCredential/Token are the final
@@ -118,11 +119,15 @@ type HeartbeatRequest struct {
 	Enabled        bool           `json:"enabled"`
 	Serving        bool           `json:"serving"`
 	ConfigVersion  int64          `json:"config_version"` // last successfully applied
-	Health         HealthReport   `json:"health"`
-	Usage          NodeUsage      `json:"usage"`
-	Tenants        []TenantUsage  `json:"tenants,omitempty"`
-	Alerts         []string       `json:"alerts,omitempty"`
-	UpdateStatus   string         `json:"update_status,omitempty"`
+	// ConfigHash is the panel's stable hash of the applied
+	// snapshot (round 6): matching it lets the panel answer
+	// without re-sending the full config.
+	ConfigHash   string        `json:"config_hash,omitempty"`
+	Health       HealthReport  `json:"health"`
+	Usage        NodeUsage     `json:"usage"`
+	Tenants      []TenantUsage `json:"tenants,omitempty"`
+	Alerts       []string      `json:"alerts,omitempty"`
+	UpdateStatus string        `json:"update_status,omitempty"`
 	// RecentQueries: last query-log batch for the panel admin's live
 	// log (this connection's tenants only). Transports: real
 	// DoH/DoT listener state + certificate expiry + ACME status.
@@ -242,6 +247,8 @@ type HeartbeatResponse struct {
 	HeartbeatIntervalSeconds int           `json:"heartbeat_interval_seconds,omitempty"`
 	ConfigVersion            int64         `json:"config_version,omitempty"`
 	Config                   *RemoteConfig `json:"config,omitempty"`
+	ConfigHash               string        `json:"config_hash,omitempty"`
+	ConfigUnchanged          bool          `json:"config_unchanged,omitempty"`
 	ServerTime               int64         `json:"server_time,omitempty"`
 	// Credential carries the final credential on approval (and on
 	// rotation/renewal). PendingToken may refresh the polling credential.

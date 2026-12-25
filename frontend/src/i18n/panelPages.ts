@@ -4,7 +4,7 @@
 
 export const enPages = {
   shared: {
-    save: 'Save', add: 'Add', remove: 'Remove', enabled: 'Enabled', disabled: 'Disabled', copy: 'Copy', copyFailed: 'Could not copy — select the text and copy it manually',
+    save: 'Save', add: 'Add', remove: 'Remove', enabled: 'Enabled', disabled: 'Disabled', copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy — select the text and copy it manually',
     failed: 'Something went wrong', currentPassword: 'Current password', totpCode: 'Two-factor code',
   },
   settings: {
@@ -87,7 +87,7 @@ export const enPages = {
 
 export const faPages: typeof enPages = {
   shared: {
-    save: 'ذخیره', add: 'افزودن', remove: 'حذف', enabled: 'فعال', disabled: 'غیرفعال', copy: 'کپی', copyFailed: 'کپی نشد — متن را انتخاب و دستی کپی کنید',
+    save: 'ذخیره', add: 'افزودن', remove: 'حذف', enabled: 'فعال', disabled: 'غیرفعال', copy: 'کپی', copied: 'کپی شد', copyFailed: 'کپی نشد — متن را انتخاب و دستی کپی کنید',
     failed: 'مشکلی پیش آمد', currentPassword: 'رمز عبور فعلی', totpCode: 'کد دومرحله‌ای',
   },
   settings: {

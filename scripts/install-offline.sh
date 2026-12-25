@@ -844,7 +844,9 @@ HEALTH_DETAIL=""
 # fine for fifteen minutes behind it. Retrying until the listener answers
 # fixes it: a refused port returns in ~0ms, so a ready install pays no penalty,
 # and a genuinely broken one is held to this single budget instead of N x it.
-HEALTH_DEADLINE=$(( $(date +%s) + 120 ))
+# Covers the daemon's synchronous domain issuance (up to 5m)
+# before the panel port binds, plus slow low-RAM startup.
+HEALTH_DEADLINE=$(( $(date +%s) + 390 ))
 if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ] && [ -n "$ADMIN_PATH" ] && [ -n "$PANEL_PORT_LIVE" ]; then
     _resolve="--resolve ${USER_DOMAIN}:${PANEL_PORT_LIVE}:127.0.0.1"
     for _probe in "ui:${ADMIN_PATH}/ui/" "login:${ADMIN_PATH}/login" "css:css/portal.css"; do

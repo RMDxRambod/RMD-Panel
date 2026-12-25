@@ -6,6 +6,8 @@ import { useSearchParams } from 'react-router'
 import { downloadBlob, post, request } from '../api/client'
 import { LoadError, PageHeader } from '../components/ui'
 import { copyText, errText } from '../lib/panel'
+import { onAccentText } from '../theme'
+import type { CSSProperties } from 'react'
 
 // Subscription themes: the host panel's 12 built-in templates with a
 // live preview, plus import (raw CSS / RMD-THEME-1 JSON / HTML with
@@ -38,34 +40,38 @@ interface ThemesData {
   resellers?: Array<{ reseller_id: string; username: string; name?: string; theme_id: string; locked: boolean }>
 }
 
+// Preview uses the same derived variables themeCSSFor writes to
+// the portal, so what is previewed is what subscribers get.
+function previewVars(style: ThemeStyle): CSSProperties {
+  const mix = (c: string, withC: string, pct: number) => `color-mix(in srgb, ${c} ${pct}%, ${withC})`
+  return {
+    '--bg': style.bg, '--panel': style.card, '--panel-strong': mix(style.card, style.fg, 88),
+    '--sunken': mix(style.bg, style.fg, 92), '--line': mix(style.accent, 'transparent', 34),
+    '--line-soft': mix(style.muted, 'transparent', 30), '--ink': style.fg, '--ink-dim': style.muted,
+    '--ink-body': mix(style.fg, style.bg, 86), '--cyan': style.accent,
+    '--cyan-deep': mix(style.accent, 'black', 68), '--on-accent': onAccentText(style.accent),
+    '--radius': style.radius,
+  } as CSSProperties
+}
+
 function Preview({ style, fa }: { style: ThemeStyle; fa: boolean }) {
+  const family: CSSProperties =
+    style.family === 'terminal' ? { fontFamily: 'monospace' }
+    : style.family === 'glass' ? { backdropFilter: 'blur(14px) saturate(1.5)' }
+    : style.family === 'gaming' ? { boxShadow: `0 0 18px ${style.accent}55` }
+    : style.family === 'bigcard' ? { padding: 22 }
+    : style.family === 'minimal' ? { boxShadow: 'none' }
+    : {}
   return (
-    <div
-      style={{
-        background: style.bg,
-        color: style.fg,
-        borderRadius: 14,
-        padding: 14,
-        minHeight: 132,
-        fontFamily: style.family === 'terminal' ? 'monospace' : undefined,
-      }}
-    >
-      <div style={{ fontWeight: 800, marginBottom: 8 }}>RMD PANEL</div>
-      <div style={{ background: style.card, borderRadius: style.radius, padding: 12 }}>
-        <div style={{ color: style.muted, fontSize: 12 }}>{fa ? 'اشتراک گیمینگ' : 'Gaming subscription'}</div>
-        <div style={{ fontWeight: 700, fontSize: 18 }}>{fa ? 'فعال' : 'Active'} · 30 {fa ? 'روز' : 'days'}</div>
-        <div
-          style={{
-            marginTop: 10,
-            background: style.accent,
-            color: '#fff',
-            borderRadius: 999,
-            textAlign: 'center',
-            padding: '6px 0',
-            fontWeight: 700,
-          }}
-        >
-          {fa ? 'تمدید' : 'Renew'}
+    <div aria-hidden="true" style={{ ...previewVars(style), background: 'var(--bg)', color: 'var(--ink)', borderRadius: 14, padding: 14, minHeight: 132, ...family }}>
+      <div style={{ fontWeight: 800, marginBottom: 8 }}>{fa ? 'اشتراک گیمینگ' : 'Gaming subscription'}</div>
+      <div style={{ background: 'var(--panel)', border: '1px solid var(--line)', borderRadius: 'var(--radius)', padding: style.family === 'bigcard' ? 18 : 12 }}>
+        <div style={{ color: 'var(--ink-dim)', fontSize: 12 }}>{fa ? 'وضعیت اشتراک' : 'Subscription status'}</div>
+        <div style={{ fontWeight: 700, fontSize: style.family === 'clock' ? 24 : 18, color: 'var(--ink-body)' }}>
+          {fa ? 'فعال' : 'Active'} · 30 {fa ? 'روز' : 'days'}
+        </div>
+        <div style={{ marginTop: 10, background: 'var(--cyan)', color: 'var(--on-accent)', borderRadius: 999, textAlign: 'center', padding: '6px 0', fontWeight: 700 }}>
+          {fa ? 'ثبت آی‌پی من' : 'Register my IP'}
         </div>
       </div>
     </div>
@@ -114,8 +120,13 @@ export default function Themes() {
         <PageHeader title={L('Import theme', 'وارد کردن تم')} subtitle={L('Raw CSS, RMD-THEME-1 JSON, or HTML — scripts and external resources are stripped.', 'CSS خام، JSON با فرمت RMD-THEME-1 یا HTML؛ اسکریپت و منابع خارجی حذف می‌شوند.')} />
         <Card>
           <Space orientation="vertical" size={12} style={{ width: '100%' }}>
-            <Input value={name} disabled={themes.isLoading || act.isPending} onChange={(e) => setName(e.target.value)} placeholder={L('Theme name', 'نام تم')} style={{ maxWidth: 360 }} />
+            <div>
+              <label htmlFor="theme-import-name">{L('Theme name', 'نام تم')}</label>
+              <Input id="theme-import-name" value={name} disabled={themes.isLoading || act.isPending} onChange={(e) => setName(e.target.value)} placeholder={L('Theme name', 'نام تم')} style={{ maxWidth: 360, display: 'block', marginTop: 6 }} />
+            </div>
+            <label htmlFor="theme-import-content">{L('Theme CSS / JSON / HTML', 'CSS یا JSON یا HTML تم')}</label>
             <Input.TextArea
+              id="theme-import-content"
               disabled={themes.isLoading || act.isPending}
               value={content}
               onChange={(e) => setContent(e.target.value)}
@@ -171,9 +182,11 @@ export default function Themes() {
                 <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <b style={{ flex: 1 }}>{t.name}</b>
                   {themes.data?.active_id === t.id && <Tag color="green">{L('Active', 'فعال')}</Tag>}
-                  <Button size="small" type="primary" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
-                    {L('Activate', 'فعال‌سازی')}
-                  </Button>
+                  <Popconfirm title={L(`Activate theme “${t.name}”? The subscription portal restyles immediately.`, `تم «${t.name}» فعال شود؟ ظاهر پورتال اشتراک همان لحظه عوض می‌شود.`)} okText={L('Activate', 'فعال‌سازی')} cancelText={L('Cancel', 'انصراف')} disabled={themes.data?.active_id === t.id} onConfirm={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
+                    <Button size="small" type="primary" loading={act.isPending} disabled={act.isPending || themes.data?.active_id === t.id} aria-label={`${L('Activate', 'فعال‌سازی')}: ${t.name}`}>
+                      {themes.data?.active_id === t.id ? L('Active', 'فعال') : L('Activate', 'فعال‌سازی')}
+                    </Button>
+                  </Popconfirm>
                   <Button size="small" loading={exporting === t.id} disabled={!!exporting} onClick={() => void exportTheme(t.id, t.name)}>
                     {L('Export', 'خروجی')}
                   </Button>
@@ -225,9 +238,11 @@ export default function Themes() {
             >
               <Preview style={t.style} fa={fa} />
               <Space wrap style={{ marginTop: 12 }}>
-                <Button type="primary" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
-                  {L('Activate', 'فعال‌سازی')}
-                </Button>
+                <Popconfirm title={L(`Activate theme “${t.name_en}”? The subscription portal restyles immediately.`, `تم «${t.name_fa}» فعال شود؟ ظاهر پورتال اشتراک همان لحظه عوض می‌شود.`)} okText={L('Activate', 'فعال‌سازی')} cancelText={L('Cancel', 'انصراف')} disabled={themes.data?.active_id === t.id} onConfirm={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
+                  <Button type="primary" loading={act.isPending} disabled={act.isPending || themes.data?.active_id === t.id} aria-label={`${L('Activate', 'فعال‌سازی')}: ${fa ? t.name_fa : t.name_en}`}>
+                    {themes.data?.active_id === t.id ? L('Active', 'فعال') : L('Activate', 'فعال‌سازی')}
+                  </Button>
+                </Popconfirm>
                 <Button loading={exporting === t.id} disabled={!!exporting} onClick={() => void exportTheme(t.id, t.id)}>{L('Export', 'خروجی')}</Button>
               </Space>
             </Card>
@@ -249,6 +264,7 @@ export default function Themes() {
                   {r.name || r.username} <Typography.Text type="secondary">@{r.username}</Typography.Text>
                 </b>
                 <Select
+                  aria-label={`${L('Theme for reseller', 'تم نماینده')}: ${r.name || r.username}`}
                   style={{ minWidth: 230 }}
                   value={r.theme_id ?? ''}
                   loading={act.isPending}

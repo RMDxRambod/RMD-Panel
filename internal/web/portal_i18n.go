@@ -61,6 +61,7 @@ type portalText struct {
 	// string — a reseller's brand is the same in every language they sell in.
 	Subtitle     string
 	PillActive   string
+	PillInactive string
 	ThemeToLight string // label of the link that switches TO light
 	ThemeToDark  string // label of the link that switches TO dark
 	ThemeHint    string // title/aria-label on the theme link
@@ -92,6 +93,7 @@ type portalText struct {
 	// IP card.
 	CardIPStatus    string
 	PillBound       string
+	PillUnbound     string
 	LabelDetectedIP string
 	HintModem       string
 
@@ -214,6 +216,7 @@ var portalFa = portalText{
 	ErrDocTitle:  "خطا در اشتراک",
 	Subtitle:     "WhitePrivateDns %s • سرویس دامنه‌شکن کم‌تأخیر",
 	PillActive:   "فعال",
+	PillInactive: "غیرفعال",
 	ThemeToLight: "حالت روشن",
 	ThemeToDark:  "حالت تیره",
 	ThemeHint:    "تغییر پوستهٔ روشن/تیره",
@@ -222,7 +225,7 @@ var portalFa = portalText{
 	StatusRegistered: "آی‌پی جدید شما با موفقیت ثبت و همگام شد!",
 	StatusConfirmed:  "آی‌پی شما تأیید شد و اشتراک فعال است.",
 	StatusPreview: "این لینک توسط پیش‌نمایش پیام‌رسان یا مرورگر باز شده و آی‌پی شما ثبت نشد. " +
-		"برای اتصال، دکمهٔ «به‌روزرسانی آی‌پی من» را در بالای همین صفحه بزنید.",
+		"برای اتصال، دکمهٔ «ثبت آی‌پی من» را در بالای همین صفحه بزنید.",
 	ErrExpiredTitle:     "اعتبار اشتراک شما به پایان رسیده است",
 	ErrExpiredNote:      "برای ادامهٔ استفاده با ارائه‌دهندهٔ سرویس در تماس باشید.",
 	ErrUnavailableTitle: "سرویس در حال حاضر در دسترس نیست",
@@ -241,9 +244,10 @@ var portalFa = portalText{
 
 	CardIPStatus:    "وضعیت اتصال آی‌پی (IP Status)",
 	PillBound:       "ثبت‌شده",
+	PillUnbound:     "ثبت‌نشده",
 	LabelDetectedIP: "آی‌پی شناسایی‌شده (Detected IP):",
 	HintModem: "هر بار که مودم یا اینترنت شما قطع و وصل شود، آی‌پی عوض می‌شود. " +
-		"در آن صورت کافی است همین صفحه را باز کنید و دکمهٔ «به‌روزرسانی آی‌پی من» را بزنید.",
+		"در آن صورت کافی است همین صفحه را باز کنید و دکمهٔ «ثبت آی‌پی من» را بزنید.",
 
 	CardTraffic:    "مصرف ترافیک (Traffic Usage)",
 	LabelRemaining: "حجم باقی‌مانده:",
@@ -262,8 +266,8 @@ var portalFa = portalText{
 	UnitMins:      "دقیقه (Mins)",
 	LabelEndDate:  "تاریخ پایان:",
 
-	CardPolicies: "سرویس‌ها و بازی‌های فعال روی این اشتراک:",
-	PolicyAll:    "تمام بازی‌ها و سرویس‌های فعال سرور (Full Inherit)",
+	CardPolicies: "بازی‌های فعال روی این اشتراک:",
+	PolicyAll:    "همهٔ بازی‌های فعال سرور",
 
 	CardEndpoints:   "آدرس‌های اختصاصی سرور DNS شما",
 	HintTapCopy:     "روی هر آدرس بزنید تا کپی شود",
@@ -377,6 +381,7 @@ var portalEn = portalText{
 	ErrDocTitle:  "Subscription Error",
 	Subtitle:     "WhitePrivateDns %s • Low-Latency Gaming DNS Engine",
 	PillActive:   "ACTIVE",
+	PillInactive: "INACTIVE",
 	ThemeToLight: "Light mode",
 	ThemeToDark:  "Dark mode",
 	ThemeHint:    "Switch between light and dark",
@@ -385,7 +390,7 @@ var portalEn = portalText{
 	StatusRegistered: "Your new IP address has been registered and synced.",
 	StatusConfirmed:  "Your IP address is confirmed and the subscription is active.",
 	StatusPreview: "This link was opened by a messenger or browser preview, so your IP was not registered. " +
-		"To connect, press the “Update my IP” button at the top of this page.",
+		"To connect, press the “Register my IP” button at the top of this page.",
 	ErrExpiredTitle:     "Your subscription has expired",
 	ErrExpiredNote:      "Please contact your service provider to continue.",
 	ErrUnavailableTitle: "Service unavailable",
@@ -404,9 +409,10 @@ var portalEn = portalText{
 
 	CardIPStatus:    "IP status",
 	PillBound:       "Registered",
+	PillUnbound:     "Not registered",
 	LabelDetectedIP: "Detected IP:",
 	HintModem: "Your IP changes every time your modem or connection restarts. " +
-		"When that happens, open this page again and press “Update my IP”.",
+		"When that happens, open this page again and press “Register my IP”.",
 
 	CardTraffic:    "Traffic usage",
 	LabelRemaining: "Remaining:",
@@ -425,8 +431,8 @@ var portalEn = portalText{
 	UnitMins:      "Mins",
 	LabelEndDate:  "Expires on:",
 
-	CardPolicies: "Games and services enabled on this subscription:",
-	PolicyAll:    "Every game and service enabled on the server (Full Inherit)",
+	CardPolicies: "Games enabled on this subscription:",
+	PolicyAll:    "All games enabled on the server",
 
 	CardEndpoints:   "Your dedicated DNS endpoints",
 	HintTapCopy:     "tap any address to copy it",

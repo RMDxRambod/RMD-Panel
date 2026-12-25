@@ -149,6 +149,7 @@ esac
                    WHITEPRIVATEDNS_RELEASE_BASE="https://fixture.invalid/releases/v2.2.0-beta.4",
                    WHITEPRIVATEDNS_RAW_BASE="https://fixture.invalid/source/v2.2.0-beta.4",
                    WHITEPRIVATEDNS_HEALTH_WAIT_SECONDS="0",
+                   WHITEPRIVATEDNS_HEALTH_DEADLINE_SECONDS="3",
                    FAKE_STUBS=posix_path(self.stubs),
                    FAKE_RELEASE_DIR=posix_path(self.release),
                    FAKE_STATE_DIR=posix_path(self.state),
@@ -216,7 +217,7 @@ esac
         (self.state / "health-fail").touch()
         result = self.run_update()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("did not remain active", result.stderr)
+        self.assertIn("did not answer on the panel port", result.stderr)
         self.assertEqual((self.install / "whiteprivatedns").read_bytes(), self.old_binary)
         self.assertEqual(json.loads((self.install / "version.json").read_text())["channel"], "beta.3")
         self.assert_user_data_unchanged()

@@ -87,7 +87,11 @@ class PaygTest(unittest.TestCase):
                          (100000 - 280) * master.MICRO)
         tx = self.db("SELECT * FROM reseller_wallet_tx "
                      "WHERE kind='usage'")
-        self.assertEqual(len(tx), 2)
+        # Daily-aggregated ledger: both runs land in one row
+        # whose total is still exact (210 + 70).
+        self.assertEqual(len(tx), 1)
+        self.assertEqual(tx[0]["amount_micro"],
+                         -280 * master.MICRO)
 
     def test_zero_balance_suspends_and_charge_restores(self):
         rid = self.make_payg(100)

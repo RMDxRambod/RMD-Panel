@@ -681,8 +681,12 @@ func TestSalesBotAdminCommandsSupportTrialLink(t *testing.T) {
 		t.Error("broadcast sent before confirmation")
 	}
 	sbWebhook(t, ws, secret, sbCbUpdate(next(), 111, "admin", "adm:broadcast:send"))
-	if !strings.Contains(fake.lastTextTo(222), "hello buyers") {
-		t.Error("broadcast did not reach accepted buyer")
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(fake.allTextsTo(222), "hello buyers"); {
+		if time.Now().After(deadline) {
+			t.Error("broadcast did not reach accepted buyer")
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Support request + admin /reply shortcut; the notice itself

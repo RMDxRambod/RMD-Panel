@@ -220,17 +220,7 @@ func (a *API) securityMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				r = r.WithContext(context.WithValue(r.Context(), apiScopesContextKey{}, key.Scopes))
 				// last_used_at is best-effort and throttled to once a
 				// minute per key so reads do not rewrite the record.
-				if time.Now().Unix()-key.LastUsedAt > 60 {
-					id := key.ID
-					_ = a.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
-						for i := range st.Keys {
-							if st.Keys[i].ID == id {
-								st.Keys[i].LastUsedAt = time.Now().Unix()
-							}
-						}
-						return nil
-					})
-				}
+				a.db.NotePublicAPIKeyUsed(key.ID)
 			}
 		}
 		if !authorized && a.sessions != nil {

@@ -1,4 +1,4 @@
-import { Alert, Card, Space, Tabs, Typography } from 'antd'
+import { Alert, Button, Card, Space, Tabs, Typography } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { ADMIN_BASE } from '../api/client'
 import CopyButton from '../components/CopyButton'
@@ -33,7 +33,7 @@ function ValueRow({ label, value, missing }: { label: string; value: string; mis
           <code dir="ltr" style={{ flex: 1, wordBreak: 'break-all' }}>
             {value}
           </code>
-          <CopyButton text={value} />
+          <CopyButton text={value} name={label} />
         </>
       ) : (
         <Typography.Text type="warning">{missing}</Typography.Text>
@@ -46,7 +46,7 @@ export default function Guide() {
   const { t, i18n } = useTranslation()
   const { data: cfg, error, refetch } = useConfig()
 
-  if (error && !cfg) return <Alert type="error" showIcon title={errText(error, t('shared.failed'))} action={<a onClick={() => void refetch()}>{t('common.retry')}</a>} />
+  if (error && !cfg) return <Alert type="error" showIcon title={errText(error, t('shared.failed'))} action={<Button size="small" onClick={() => void refetch()}>{t('common.retry')}</Button>} />
   if (!cfg) return <Card loading />
 
   const ip = cfg.server?.public_ip ?? ''
@@ -59,7 +59,7 @@ export default function Guide() {
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       <div>
-        <Typography.Title level={3} style={{ margin: 0 }}>
+        <Typography.Title level={1} style={{ margin: 0 }}>
           {t('guide.title')}
         </Typography.Title>
         <Typography.Text type="secondary">{t('guide.subtitle')}</Typography.Text>

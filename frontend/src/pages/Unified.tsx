@@ -318,7 +318,7 @@ export function Servers() {
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
-        <Typography.Title level={3} style={{ margin: 0 }}>{L(f, 'نودها', 'Nodes')}</Typography.Title>
+        <Typography.Title level={1} style={{ margin: 0 }}>{L(f, 'نودها', 'Nodes')}</Typography.Title>
         <Button type="primary" disabled={readOnly} onClick={() => { form.resetFields(); setCreateOpen(true) }}>
           {L(f, 'افزودن سرور نود', 'Add node server')}
         </Button>
@@ -361,7 +361,7 @@ export function Servers() {
                 {!g.is_internal && (
                   <Space direction="vertical" size={8} style={{ width: '100%' }}>
                     <Space wrap>
-                      <Button size="small" disabled={readOnly || rowBusy(g.id)} onClick={() => openUpdate(g)}>
+                      <Button size="small" disabled={readOnly || rowBusy(g.id)} aria-label={`${L(f, 'به‌روزرسانی نود', 'Update node')}: ${g.name}`} onClick={() => openUpdate(g)}>
                         {L(f, 'آپدیت نود', 'Update node')}
                       </Button>
                       {rotateAction(g)}
@@ -846,7 +846,7 @@ export function Resellers() {
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
-        <Typography.Title level={3} style={{ margin: 0 }}>{L(f, 'نماینده‌ها', 'Resellers')}</Typography.Title>
+        <Typography.Title level={1} style={{ margin: 0 }}>{L(f, 'نماینده‌ها', 'Resellers')}</Typography.Title>
         <Button type="primary" onClick={() => { form.resetFields(); setCreateOpen(true) }}>
           {L(f, 'نماینده جدید', 'New reseller')}
         </Button>
@@ -882,8 +882,8 @@ export function Resellers() {
               title: L(f, 'عملیات', 'Actions'),
               render: (_, r) => (
                 <Space wrap>
-                  <Button size="small" onClick={() => openEdit(r)}>{L(f, 'ویرایش', 'Edit')}</Button>
-                  <Button size="small" onClick={() => { walletForm.resetFields(); setWalletFor(r) }}>{L(f, 'کیف پول پنل', 'Panel wallet')}</Button>
+                  <Button size="small" aria-label={`${L(f, 'ویرایش نماینده', 'Edit reseller')}: ${r.username}`} onClick={() => openEdit(r)}>{L(f, 'ویرایش', 'Edit')}</Button>
+                  <Button size="small" aria-label={`${L(f, 'کیف پول نماینده', 'Reseller wallet')}: ${r.username}`} onClick={() => { walletForm.resetFields(); setWalletFor(r) }}>{L(f, 'کیف پول پنل', 'Panel wallet')}</Button>
                   <Popconfirm title={L(f, `حذف نماینده «${r.username}» و کاربرانش؟`, `Delete reseller “${r.username}” and its users?`)}
                     okText={L(f, 'بله، حذف کن', 'Yes, delete')} cancelText={L(f, 'انصراف', 'Cancel')}
                     okButtonProps={{ danger: true, loading: remove.isPending, disabled: remove.isPending }}

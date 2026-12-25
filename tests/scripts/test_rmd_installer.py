@@ -338,6 +338,8 @@ class RollbackTest(unittest.TestCase):
                 f'INSTALL_DIR="{install_dir}"\n'
                 f'ENV_FILE="{env_dir}/rmd-panel.env"\n'
                 'BACKUP_DIR=""\n'
+                'die() { echo "die: $*" >&2; exit 1; }\n'
+                + self._extract("fsync_path") + "\n"
                 + self._extract("copy_into_backup") + "\n"
                 + self._extract("backup_pre_update") + "\n"
                 "backup_pre_update config\n"

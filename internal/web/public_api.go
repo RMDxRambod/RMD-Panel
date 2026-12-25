@@ -139,17 +139,7 @@ func (ws *WebServer) pubAuth(w http.ResponseWriter, r *http.Request, panel bool)
 			}
 			ident = &pubIdentity{KeyID: key.ID, Scopes: key.Scopes}
 			rateLimit = key.RatePerMin
-			if time.Now().Unix()-key.LastUsedAt > 60 {
-				id := key.ID
-				_ = ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
-					for i := range st.Keys {
-						if st.Keys[i].ID == id {
-							st.Keys[i].LastUsedAt = time.Now().Unix()
-						}
-					}
-					return nil
-				})
-			}
+			ws.db.NotePublicAPIKeyUsed(key.ID)
 		}
 	}
 	if ident == nil {

@@ -132,7 +132,7 @@ func (ws *WebServer) handleBackupRestore(w http.ResponseWriter, r *http.Request)
 		CurrentPassword string          `json:"current_password"`
 		Code            string          `json:"code"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, service.MaxBackupArchiveBytes+(8<<20))).Decode(&req); err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}

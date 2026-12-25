@@ -44,6 +44,14 @@ type DB struct {
 	// publicAPIMu serialises load-modify-save of the public_api
 	// settings record (scoped keys / webhooks / idempotency).
 	publicAPIMu sync.Mutex
+	// Public-API hot-path caches (round 6): key lookup index and
+	// batched last-used stamps, so a request neither decrypts the
+	// whole state blob nor rewrites it for a timestamp.
+	publicAPICacheMu    sync.Mutex
+	publicAPIKeyCache   map[string]PublicAPIKey
+	publicAPIKeyCacheAt int64
+	publicAPILastUsed   map[string]int64
+	publicAPILastFlush  int64
 }
 
 // afterExistingStoreValidation is a test seam for proving that validation and

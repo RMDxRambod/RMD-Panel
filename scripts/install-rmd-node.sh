@@ -762,6 +762,30 @@ require_root() {
     fi
 }
 
+# One mutating installer run at a time (install/join/update/
+# restart/uninstall): two concurrent runs must not interleave
+# snapshot/replace/rollback on the same instance. Read-only
+# commands (preflight/status/usage/logs/list) never lock.
+INSTALLER_LOCK_HELD=0
+acquire_installer_lock() {
+    [ "${INSTALLER_LOCK_HELD}" = "1" ] && return 0
+    [ "${DRY_RUN}" = "1" ] && return 0
+    if ! command -v flock >/dev/null 2>&1; then
+        warn "flock روی این سرور نیست؛ هم‌زمانی دو عملیات نصب/آپدیت نود قفل نمی‌شود. مطمئن شوید عملیات دیگری هم‌زمان اجرا نمی‌شود."
+        INSTALLER_LOCK_HELD=1
+        return 0
+    fi
+    local lock_dir="${ROOT}/run/lock"
+    mkdir -p "${lock_dir}" 2>/dev/null || true
+    if ! exec 9>"${lock_dir}/rmd-node-installer.lock"; then
+        die "قفل نصب‌کننده ساخته نشد؛ دستور را با sudo اجرا کنید."
+    fi
+    if ! flock -n 9; then
+        die "یک عملیات نصب/آپدیت نود دیگر همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد و کد مصرف نشد."
+    fi
+    INSTALLER_LOCK_HELD=1
+}
+
 # ------------------------------------------------------------------------------
 # Preflight فقط‌خواندنی: سیستم‌عامل، معماری، IPها، سرویس‌های موجود،
 # پورت‌ها، systemd و دیسک. هیچ فایل و سرویسی در این مرحله تغییر نمی‌کند.
@@ -1319,7 +1343,9 @@ fetch_binary() {
     command -v sha256sum >/dev/null 2>&1 || die "sha256sum پیدا نشد (بستهٔ coreutils)؛ بدون بررسی checksum نصب نمی‌کنیم."
     local url="${RELEASE_URL//\{arch\}/${ARCH}}"
     info "در حال دانلود باینری نود (${ARCH})…"
-    curl -fL --retry 3 --connect-timeout 15 --proto '=https' --tlsv1.2 \
+    curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
+        --speed-limit 1024 --speed-time 60 \
+        --proto '=https' --tlsv1.2 \
         -o "${TMP_BIN}" "${url}" \
         || die "دانلود باینری ناموفق بود. اینترنت سرور را بررسی کنید؛ چیزی روی سرور تغییر نکرد."
     [ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ چیزی نصب نشد."
@@ -1622,14 +1648,17 @@ EOF
 # files, expired cert) used to be trusted on size alone and DoT/DoH
 # then failed at runtime with CERT_READY=1 in the manifest.
 node_certificate_pair_valid() {
-    [ -f "${INST_CERT_FILE}" ] && [ ! -L "${INST_CERT_FILE}" ] \
-        && [ -f "${INST_KEY_FILE}" ] && [ ! -L "${INST_KEY_FILE}" ] \
-        && [ -s "${INST_CERT_FILE}" ] && [ -s "${INST_KEY_FILE}" ] || return 1
+    cert_pair_valid "${INST_CERT_FILE}" "${INST_KEY_FILE}"
+}
+
+cert_pair_valid() { # cert_pair_valid <cert> <key>
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -f "$2" ] && [ ! -L "$2" ] \
+        && [ -s "$1" ] && [ -s "$2" ] || return 1
     command -v openssl >/dev/null 2>&1 || return 0
-    openssl x509 -in "${INST_CERT_FILE}" -noout -checkend 0 >/dev/null 2>&1 || return 1
+    openssl x509 -in "$1" -noout -checkend 0 >/dev/null 2>&1 || return 1
     local cert_pub key_pub
-    cert_pub="$(openssl x509 -in "${INST_CERT_FILE}" -pubkey -noout 2>/dev/null)" || return 1
-    key_pub="$(openssl pkey -in "${INST_KEY_FILE}" -pubout 2>/dev/null)" || return 1
+    cert_pub="$(openssl x509 -in "$1" -pubkey -noout 2>/dev/null)" || return 1
+    key_pub="$(openssl pkey -in "$2" -pubout 2>/dev/null)" || return 1
     [ -n "${cert_pub}" ] && [ "${cert_pub}" = "${key_pub}" ]
 }
 
@@ -1642,13 +1671,15 @@ ensure_node_certificate() {
         CERT_READY=1
         return 0
     fi
-    if [ -e "${INST_CERT_FILE}" ] || [ -e "${INST_KEY_FILE}" ]; then
-        warn "جفت کلید/سرتیفیکیت موجود نود معتبر نیست (ناقص، ناهماهنگ یا منقضی)؛ جفت تازه ساخته می‌شود تا DoT/DoH با سرتیفیکیت خراب بالا نیاید."
-        rm -f "${INST_CERT_FILE}" "${INST_KEY_FILE}"
-    fi
     if ! command -v openssl >/dev/null 2>&1; then
+        # Keep whatever pair exists: deleting it here (the old
+        # behaviour) left the node with no pair at all when
+        # generation then proved impossible.
         warn "openssl پیدا نشد؛ کلید/سرتیفیکیت نود ساخته نشد و DoT/DoH خاموش می‌ماند. اتصال با کد و سرویس 53/80/443 بعد از تأیید مدیر کار می‌کند."
         return 0
+    fi
+    if [ -e "${INST_CERT_FILE}" ] || [ -e "${INST_KEY_FILE}" ]; then
+        warn "جفت کلید/سرتیفیکیت موجود نود معتبر نیست (ناقص، ناهماهنگ یا منقضی)؛ جفت تازه ساخته می‌شود تا DoT/DoH با سرتیفیکیت خراب بالا نیاید. جفت قبلی تا آماده‌شدن جفت تازه دست نمی‌خورد و در بکاپ rollback هست."
     fi
     local cn="${DOMAIN:-${INST_NAME}}"
     local san="IP:${BIND_IP}"
@@ -1662,14 +1693,26 @@ ensure_node_certificate() {
             -subj "/CN=${cn}" -addext "subjectAltName=${san}" >/dev/null 2>&1; then
         # openssl قدیمی‌تر بدون -addext: همان جفت بدون SAN ساخته می‌شود.
         rm -f "${tmp_key}" "${tmp_cert}"
+        tmp_key="$(mktemp "$(dirname "${INST_KEY_FILE}")/.node-key.XXXXXX")" \
+            || return 1
+        tmp_cert="$(mktemp "$(dirname "${INST_CERT_FILE}")/.node-cert.XXXXXX")" \
+            || { rm -f "${tmp_key}"; return 1; }
         openssl req -x509 -newkey rsa:2048 -nodes \
             -keyout "${tmp_key}" -out "${tmp_cert}" -days 825 \
             -subj "/CN=${cn}" >/dev/null 2>&1 \
-            || { rm -f "${tmp_key}" "${tmp_cert}"; warn "ساخت کلید/سرتیفیکیت نود ناموفق بود."; return 1; }
+            || { rm -f "${tmp_key}" "${tmp_cert}"; warn "ساخت کلید/سرتیفیکیت نود ناموفق بود؛ جفت قبلی دست‌نخورده ماند."; return 1; }
     fi
     chmod 0600 "${tmp_key}"
     chmod 0644 "${tmp_cert}"
     chown "${INST_USER}:${INST_USER}" "${tmp_key}" "${tmp_cert}" 2>/dev/null || true
+    # Validate the NEW pair before it replaces anything; the old
+    # pair stays in place (and in the rollback backup) until the
+    # new one is proven and the service is healthy.
+    if ! cert_pair_valid "${tmp_cert}" "${tmp_key}"; then
+        rm -f "${tmp_key}" "${tmp_cert}"
+        warn "جفت تازهٔ کلید/سرتیفیکیت معتبر نشد؛ جفت قبلی دست‌نخورده ماند."
+        return 1
+    fi
     mv -f "${tmp_key}" "${INST_KEY_FILE}"
     mv -f "${tmp_cert}" "${INST_CERT_FILE}"
     CERT_READY=1
@@ -1730,85 +1773,62 @@ EOF
 write_update_units() {
     mkdir -p "${INST_ETC}"
     chmod 0750 "${INST_ETC}"
+    # Pin the installed binary's checksum in the root-only etc
+    # dir. The helper verifies a copy against this record before
+    # executing it as root; the Go applier updates the record
+    # after a healthy update/rollback.
+    if [ -f "${INST_DIR}/bin/rmd-node" ]; then
+        sha256sum "${INST_DIR}/bin/rmd-node" | awk '{print $1}' \
+            > "${INST_ETC}/binary.sha256.new"
+        chmod 0600 "${INST_ETC}/binary.sha256.new"
+        chown root:root "${INST_ETC}/binary.sha256.new" 2>/dev/null || true
+        mv -f "${INST_ETC}/binary.sha256.new" "${INST_ETC}/binary.sha256"
+    fi
     cat > "${INST_UPDATE_HELPER}.new" <<'HELPER'
 #!/bin/bash
 # Root-owned staged-update applier for one RMD node instance.
-# The staged binary only ever runs as the instance service user;
-# this helper (written by the installer, root-owned) swaps it in,
-# restarts only this instance, health-checks and rolls back.
+# All update logic (expiry, anti-downgrade, checksum, ELF,
+# health, rollback, failed-issuance record) lives in the Go
+# binary's apply-staged-update command — this helper only
+# verifies the CURRENT installed binary against the root-owned
+# checksum record, copies it into this root-only directory and
+# executes the copy as root. The staged binary itself only ever
+# runs as the instance service user after the swap+restart.
 set -u
 DIR="__DIR__"
+ETC="__ETC__"
 UNIT="__UNIT__"
 META="${DIR}/data/update-staged.json"
-STAGED="${DIR}/data/rmd-node.update"
 BIN="${DIR}/bin/rmd-node"
-STATUS="${DIR}/data/status.json"
+RECORD="${ETC}/binary.sha256"
+mkdir -p /run/lock 2>/dev/null || true
+exec 9>"/run/lock/__UNIT__.update.lock"
+flock -w 240 9 || exit 1
 [ -f "${META}" ] || exit 0
-want="$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p' "${META}" | head -n 1 | tr 'A-F' 'a-f')"
-if [ -z "${want}" ] || [ ! -f "${STAGED}" ]; then
-    echo "staged update metadata incomplete; nothing changed" >&2
-    exit 1
-fi
-got="$(sha256sum "${STAGED}" | awk '{print $1}')"
+want="$(cat "${RECORD}" 2>/dev/null | tr -d '[:space:]')"
+case "${want}" in
+    *[!0-9a-f]*|"")
+        echo "staged update: binary checksum record missing/invalid; re-run the node installer update once to re-pin it. Nothing changed." >&2
+        exit 1 ;;
+esac
+[ "${#want}" -eq 64 ] || { echo "staged update: binary checksum record invalid; nothing changed." >&2; exit 1; }
+tmp="$(mktemp "${ETC}/.apply-bin.XXXXXX")" || exit 1
+trap 'rm -f "${tmp}"' EXIT
+cp -f "${BIN}" "${tmp}" || exit 1
+chmod 0755 "${tmp}"
+got="$(sha256sum "${tmp}" | awk '{print $1}')"
 if [ "${got}" != "${want}" ]; then
-    echo "staged update checksum mismatch; current binary untouched" >&2
+    echo "staged update: installed binary does not match the root checksum record; refusing to execute it as root. Re-run the node installer update to reinstall and re-pin." >&2
     exit 1
 fi
-current="$(sha256sum "${BIN}" 2>/dev/null | awk '{print $1}')"
-if [ "${current}" = "${want}" ]; then
-    cp -f "${META}" "${DIR}/data/update-applied.json" 2>/dev/null || true
-    rm -f "${STAGED}" "${META}"
-    exit 0
-fi
-install_atomic() {
-    local src="$1" dst="$2" tmp
-    tmp="$(mktemp "$(dirname "${dst}")/.rmd-new.XXXXXX")" || return 1
-    if ! cp -f "${src}" "${tmp}" || ! chmod 0755 "${tmp}" \
-        || ! chown root:root "${tmp}"; then
-        rm -f "${tmp}"
-        return 1
-    fi
-    mv -f "${tmp}" "${dst}"
-}
-health() {
-    local since="$1" deadline=$(( $(date +%s) + 45 )) stable=0 now mtime
-    while :; do
-        now="$(date +%s)"
-        mtime="$(stat -c %Y "${STATUS}" 2>/dev/null || echo 0)"
-        if systemctl is-active --quiet "${UNIT}" && [ "${mtime}" -ge $((since - 2)) ]; then
-            stable=$((stable + 1))
-            [ "${stable}" -ge 3 ] && return 0
-        else
-            stable=0
-            if systemctl is-failed --quiet "${UNIT}"; then
-                return 1
-            fi
-        fi
-        [ "${now}" -ge "${deadline}" ] && return 1
-        sleep 1
-    done
-}
-install_atomic "${BIN}" "${BIN}.prev" || exit 1
-install_atomic "${STAGED}" "${BIN}" || exit 1
-since="$(date +%s)"
-if systemctl restart "${UNIT}" && health "${since}"; then
-    cp -f "${META}" "${DIR}/data/update-applied.json" 2>/dev/null || true
-    rm -f "${STAGED}" "${META}"
-    exit 0
-fi
-echo "update failed health check; rolling back" >&2
-# Record the failed issuance so the agent never stages the same
-# directive again (install/rollback loop), even if the panel
-# keeps pushing it.
-cp -f "${META}" "${DIR}/data/update-failed.json" 2>/dev/null || true
-install_atomic "${BIN}.prev" "${BIN}" || exit 1
-since="$(date +%s)"
-systemctl restart "${UNIT}" || true
-mv -f "${META}" "${META}.failed" 2>/dev/null || true
-health "${since}" || { echo "rolled back but service still unhealthy" >&2; exit 1; }
-exit 1
+mv -f "${tmp}" "${ETC}/.apply-bin"
+trap - EXIT
+exec env RMD_NODE_BINARY_PATH="${BIN}" \
+    RMD_NODE_BINARY_SHA_RECORD="${RECORD}" \
+    "${ETC}/.apply-bin" node apply-staged-update \
+    -config "${DIR}/node.json" -unit "${UNIT}"
 HELPER
-    sed -i "s|__DIR__|${INST_DIR_REAL}|g; s|__UNIT__|${INST_UNIT}|g" "${INST_UPDATE_HELPER}.new"
+    sed -i "s|__DIR__|${INST_DIR_REAL}|g; s|__ETC__|${INST_ETC_REAL}|g; s|__UNIT__|${INST_UNIT}|g" "${INST_UPDATE_HELPER}.new"
     chmod 0755 "${INST_UPDATE_HELPER}.new"
     chown root:root "${INST_UPDATE_HELPER}.new" 2>/dev/null || true
     mv -f "${INST_UPDATE_HELPER}.new" "${INST_UPDATE_HELPER}"
@@ -1820,20 +1840,30 @@ After=network.target
 [Service]
 Type=oneshot
 ExecStart=/bin/bash ${INST_UPDATE_HELPER_REAL}
-TimeoutStartSec=180s
+TimeoutStartSec=300s
 SyslogIdentifier=rmd-node-${INST_NAME}-update
 ProtectSystem=strict
-ReadWritePaths=${INST_DIR_REAL}
+ReadWritePaths=${INST_DIR_REAL} ${INST_ETC_REAL}
 ProtectHome=true
 PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
 EOF
     chmod 0644 "${INST_UPDATE_UNIT_FILE}.new"
     mv -f "${INST_UPDATE_UNIT_FILE}.new" "${INST_UPDATE_UNIT_FILE}"
+    # PathExists (not only PathChanged): a staged update left by
+    # a power cut or a failed helper run is applied when the
+    # watcher starts at boot, not only on the next change. The
+    # update service is also enabled for boot as a second check;
+    # the Go applier's lock + expiry/anti-downgrade make a
+    # duplicate run harmless.
     cat > "${INST_UPDATE_PATH_FILE}.new" <<EOF
 [Unit]
 Description=RMD NODE ${INST_NAME} staged update watcher
 
 [Path]
+PathExists=${INST_DIR_REAL}/data/update-staged.json
 PathChanged=${INST_DIR_REAL}/data/update-staged.json
 Unit=${INST_UPDATE_UNIT}
 
@@ -1910,12 +1940,72 @@ scrub_join_code_env() {
 # بعد از موفقیت یا برگشت، از همهٔ بکاپ‌های همین نمونه scrub می‌شود.
 # آرگومان اختیاری: پوشهٔ بکاپ جاری که هنوز برای rollback لازم است و
 # فعلاً دست نمی‌خورد (بکاپ‌های قدیمی‌تر همان اول scrub می‌شوند).
+# Copy with byte validation + rename: a copy truncated by a full
+# disk must never become the backup a rollback restores over a
+# healthy config. Returns nonzero on any failure.
+# fsync a file or directory when python3 is available (bash has
+# no fsync builtin); best-effort durability for renames/backups.
+fsync_path() { # fsync_path <path>
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 -c 'import os,sys
+fd=os.open(sys.argv[1], os.O_RDONLY)
+try: os.fsync(fd)
+finally: os.close(fd)' "$1" 2>/dev/null || true
+}
+
+backup_copy_validated() { # backup_copy_validated <src> <dst> <mode>
+    # Separate local statements: expansions in one `local a=.. b=$a`
+    # line happen before any assignment, so ${dst} was unbound
+    # under set -u and every validated copy crashed.
+    local src="$1"
+    local dst="$2"
+    local mode="$3"
+    local tmp="${dst}.tmp-$$"
+    rm -f "${tmp}"
+    cp -f "${src}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    cmp -s "${src}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    chmod "${mode}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    fsync_path "${tmp}"
+    mv -f "${tmp}" "${dst}" || return 1
+    fsync_path "$(dirname "${dst}")"
+}
+
+# A backup is built in a .tmp-$$ sibling directory and only
+# renamed to its final name (with a COMPLETE marker written
+# last) once every copy validated. Rollback refuses a backup
+# without the marker, and the transaction is armed with the
+# backup only after backup_finish — an interrupt or full disk
+# mid-snapshot can no longer restore a partial backup.
+backup_begin() { # backup_begin <final-dir> -> BACKUP_TMP_DIR
+    BACKUP_TMP_DIR="${1}.tmp-$$"
+    rm -rf "${BACKUP_TMP_DIR}"
+    mkdir -p "${BACKUP_TMP_DIR}"
+    chmod 0700 "${BACKUP_TMP_DIR}"
+}
+backup_finish() { # backup_finish <final-dir>
+    printf 'complete\n' > "${BACKUP_TMP_DIR}/COMPLETE"
+    chmod 0600 "${BACKUP_TMP_DIR}/COMPLETE"
+    fsync_path "${BACKUP_TMP_DIR}/COMPLETE"
+    fsync_path "${BACKUP_TMP_DIR}"
+    rm -rf "$1"
+    mv -f "${BACKUP_TMP_DIR}" "$1" || return 1
+    fsync_path "$(dirname "$1")"
+}
+
 scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
     local except_dir="${1:-}" d f tmp
     [ -d "${INST_DIR}/backups" ] || return 0
     for d in "${INST_DIR}/backups"/*; do
         [ -d "${d}" ] || continue
+        # Stale snapshot temp dirs (killed mid-backup) hold join
+        # codes/keys and are never restorable: remove them.
+        case "${d}" in
+            *.tmp-*) rm -rf "${d}"; continue ;;
+        esac
         [ -n "${except_dir}" ] && [ "${d}" = "${except_dir}" ] && continue
+        # The node key pair snapshot is only for the running
+        # operation's rollback; it must not accumulate in backups.
+        rm -f "${d}/node-key.prev" "${d}/node-crt.prev"
         if [ -f "${d}/panel-join-code" ]; then
             : > "${d}/panel-join-code" 2>/dev/null || rm -f "${d}/panel-join-code"
             chmod 0600 "${d}/panel-join-code" 2>/dev/null || true
@@ -2084,7 +2174,8 @@ rollback_fresh() {
     warn "برگشت نصب تازه: فقط فایل‌ها و سرویس همین نمونه («${INST_NAME}») پاک می‌شود."
     stop_verified "${INST_UPDATE_PATH_UNIT}" || true
     stop_verified "${INST_UPDATE_UNIT}" || true
-    systemctl disable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    systemctl disable "${INST_UPDATE_PATH_UNIT}" \
+        "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
     stop_verified "${INST_UNIT}" || true
     systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
     rm -f "${INST_UNIT_FILE}" "${INST_UPDATE_UNIT_FILE}" "${INST_UPDATE_PATH_FILE}"
@@ -2104,9 +2195,8 @@ restore_backup_file() { # restore_backup_file <backup_dir> <name> <dest> <mode>
     [ -n "${backup_dir}" ] || return 0
     if [ -f "${backup_dir}/${name}.prev" ]; then
         mkdir -p "$(dirname "${dest}")"
-        rm -f "${dest}"
-        cp -f "${backup_dir}/${name}.prev" "${dest}"
-        chmod "${mode}" "${dest}"
+        backup_copy_validated "${backup_dir}/${name}.prev" \
+            "${dest}" "${mode}" || return 1
     elif [ -f "${backup_dir}/${name}.absent" ]; then
         rm -f "${dest}"
     fi
@@ -2117,7 +2207,8 @@ restore_backup_file() { # restore_backup_file <backup_dir> <name> <dest> <mode>
 snapshot_backup_file() { # snapshot_backup_file <backup_dir> <name> <src>
     local backup_dir="$1" name="$2" src="$3"
     if [ -f "${src}" ]; then
-        cp -f "${src}" "${backup_dir}/${name}.prev"
+        backup_copy_validated "${src}" "${backup_dir}/${name}.prev" 0600 \
+            || return 1
         rm -f "${backup_dir}/${name}.absent"
     else
         : > "${backup_dir}/${name}.absent"
@@ -2127,6 +2218,13 @@ snapshot_backup_file() { # snapshot_backup_file <backup_dir> <name> <src>
 
 restore_existing_backup() { # restore_existing_backup <backup_dir>
     local backup_dir="$1"
+    # Only a COMPLETE backup may be restored. A partial snapshot
+    # (full disk / interrupt mid-copy) must never overwrite the
+    # healthy config; the caller restarts the untouched service.
+    if [ -n "${backup_dir}" ] && [ ! -f "${backup_dir}/COMPLETE" ]; then
+        warn "بکاپ rollback کامل نیست و چیزی از آن برگردانده نشد؛ کانفیگ سالم فعلی دست‌نخورده ماند."
+        return 1
+    fi
     systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
     # یونیت‌هایی که قبل از این تلاش نبودند و تازه ساخته/فعال شده‌اند
     # اول خاموش و غیرفعال می‌شوند تا بعد از پاک‌شدن فایلشان سرویس یا
@@ -2145,8 +2243,18 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
     fi
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/bin.snapshot" ] \
         && [ -f "${INST_DIR}/bin/rmd-node.prev" ]; then
-        mv -f "${INST_DIR}/bin/rmd-node.prev" "${INST_DIR}/bin/rmd-node"
-        chmod 0755 "${INST_DIR}/bin/rmd-node"
+        # Verify the rollback binary against the checksum taken
+        # at snapshot time before it replaces the running one.
+        local _bin_want _bin_got
+        _bin_want="$(cat "${backup_dir}/bin.sha256" 2>/dev/null || true)"
+        _bin_got="$(sha256sum "${INST_DIR}/bin/rmd-node.prev" \
+            2>/dev/null | awk '{print $1}')"
+        if [ "${#_bin_want}" -eq 64 ] && [ "${_bin_got}" != "${_bin_want}" ]; then
+            warn "باینری rollback با checksum زمان بکاپ نمی‌خواند و برگردانده نشد؛ باینری فعلی ماند."
+        else
+            mv -f "${INST_DIR}/bin/rmd-node.prev" "${INST_DIR}/bin/rmd-node"
+            chmod 0755 "${INST_DIR}/bin/rmd-node"
+        fi
     elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/bin.absent" ]; then
         rm -f "${INST_DIR}/bin/rmd-node" "${INST_DIR}/bin/rmd-node.new"
     fi
@@ -2158,7 +2266,8 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
     restore_backup_file "${backup_dir}" update-helper \
         "${INST_UPDATE_HELPER}" 0755
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/manifest.prev" ]; then
-        cp -f "${backup_dir}/manifest.prev" "${INST_MANIFEST}"
+        backup_copy_validated "${backup_dir}/manifest.prev" \
+            "${INST_MANIFEST}" 0600 || return 1
     elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/manifest.absent" ]; then
         # قبل از این تلاش manifest نبود (keep-data): manifest تازه پاک
         # و نشان keep-data برگردانده می‌شود تا نمونه شبح نشود و نصب
@@ -2166,23 +2275,29 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         rm -f "${INST_MANIFEST}"
     fi
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/keep-data.prev" ]; then
-        cp -f "${backup_dir}/keep-data.prev" "${INST_KEEP_DATA_FILE}"
-        chmod 0600 "${INST_KEEP_DATA_FILE}"
+        backup_copy_validated "${backup_dir}/keep-data.prev" \
+            "${INST_KEEP_DATA_FILE}" 0600 || return 1
     fi
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.json" ]; then
-        cp -f "${backup_dir}/node.json" "${INST_CONFIG}"
-        chmod 0600 "${INST_CONFIG}"
+        backup_copy_validated "${backup_dir}/node.json" \
+            "${INST_CONFIG}" 0600 || return 1
         chown "${INST_USER}:${INST_USER}" "${INST_CONFIG}" 2>/dev/null || true
     elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.json.absent" ]; then
         rm -f "${INST_CONFIG}"
     fi
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.env" ]; then
         mkdir -p "${INST_ETC}"
-        cp -f "${backup_dir}/node.env" "${INST_ENV_FILE}"
-        chmod 0600 "${INST_ENV_FILE}"
+        backup_copy_validated "${backup_dir}/node.env" \
+            "${INST_ENV_FILE}" 0600 || return 1
     elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.env.absent" ]; then
         rm -f "${INST_ENV_FILE}"
     fi
+    # Node cert pair snapshot: a regenerated pair is rolled back
+    # with everything else if the update fails health.
+    restore_backup_file "${backup_dir}" node-crt "${INST_CERT_FILE}" 0644
+    restore_backup_file "${backup_dir}" node-key "${INST_KEY_FILE}" 0600
+    chown "${INST_USER}:${INST_USER}" "${INST_CERT_FILE}" \
+        "${INST_KEY_FILE}" 2>/dev/null || true
     # پوشهٔ etc هم اگر قبل از این تلاش نبود تازه ساخته شده است و با
     # env/helper تازه‌اش پاک می‌شود؛ دادهٔ نمونه دست نمی‌خورد.
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/etc.absent" ]; then
@@ -2196,8 +2311,8 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         join_file="$(panel_join_fs_file "${TARGET_PANEL_NAME}")"
         if [ -f "${backup_dir}/panel-join-code" ]; then
             mkdir -p "$(dirname "${join_file}")"
-            cp -f "${backup_dir}/panel-join-code" "${join_file}"
-            chmod 0600 "${join_file}"
+            backup_copy_validated "${backup_dir}/panel-join-code" \
+                "${join_file}" 0600 || return 1
             chown "${INST_USER}:${INST_USER}" "${join_file}" 2>/dev/null || true
         elif [ -f "${backup_dir}/panel-join-code.absent" ]; then
             rm -f "${join_file}"
@@ -2392,25 +2507,32 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
         add_panel_entry "${node_name}" "${PANEL_URL}"
     fi
 
+    acquire_installer_lock
     # بکاپ فقط کانفیگ/manifest/env همین نمونه و join-code همین اتصال.
     mkdir -p "${INST_DIR}/backups"
     chmod 0700 "${INST_DIR}/backups"
     chown root:root "${INST_DIR}/backups" 2>/dev/null || true
     local backup_dir="${INST_DIR}/backups/pre-connection-${node_name}-$(date +%Y%m%d-%H%M%S)-$$"
-    mkdir -p "${backup_dir}"
-    chmod 0700 "${backup_dir}"
-    cp -f "${INST_CONFIG}" "${backup_dir}/node.json"; chmod 0600 "${backup_dir}/node.json"
-    cp -f "${INST_MANIFEST}" "${backup_dir}/manifest.prev"
+    backup_begin "${backup_dir}"
+    local snap="${BACKUP_TMP_DIR}"
+    backup_copy_validated "${INST_CONFIG}" "${snap}/node.json" 0600 \
+        || { rm -rf "${snap}"; die "بکاپ قبل از اتصال کامل نشد؛ چیزی تغییر نکرد و کد مصرف نشد. فضای دیسک را بررسی کنید."; }
+    backup_copy_validated "${INST_MANIFEST}" "${snap}/manifest.prev" 0600 \
+        || { rm -rf "${snap}"; die "بکاپ قبل از اتصال کامل نشد؛ چیزی تغییر نکرد و کد مصرف نشد. فضای دیسک را بررسی کنید."; }
     if [ -f "${INST_ENV_FILE}" ]; then
-        cp -f "${INST_ENV_FILE}" "${backup_dir}/node.env"; chmod 0600 "${backup_dir}/node.env"
+        backup_copy_validated "${INST_ENV_FILE}" "${snap}/node.env" 0600 \
+            || { rm -rf "${snap}"; die "بکاپ قبل از اتصال کامل نشد؛ چیزی تغییر نکرد و کد مصرف نشد. فضای دیسک را بررسی کنید."; }
     fi
     local join_file
     join_file="$(panel_join_fs_file "${node_name}")"
     if [ -f "${join_file}" ]; then
-        cp -f "${join_file}" "${backup_dir}/panel-join-code"; chmod 0600 "${backup_dir}/panel-join-code"
+        backup_copy_validated "${join_file}" "${snap}/panel-join-code" 0600 \
+            || { rm -rf "${snap}"; die "بکاپ قبل از اتصال کامل نشد؛ چیزی تغییر نکرد و کد مصرف نشد. فضای دیسک را بررسی کنید."; }
     else
-        : > "${backup_dir}/panel-join-code.absent"
+        : > "${snap}/panel-join-code.absent"
     fi
+    backup_finish "${backup_dir}" \
+        || { rm -rf "${snap}"; die "بکاپ قبل از اتصال کامل نشد؛ چیزی تغییر نکرد و کد مصرف نشد. فضای دیسک را بررسی کنید."; }
     # کد بکاپ‌های قدیمی scrub و pre-connection/pre-uninstall هرس می‌شود؛
     # بکاپ جاری تا پایان عملیات برای rollback می‌ماند.
     scrub_backups_join_codes "${backup_dir}"
@@ -2667,6 +2789,7 @@ cmd_install() {
         return 0
     fi
 
+    acquire_installer_lock
     # دانلود و بررسی checksum قبل از هر تغییری روی سرور.
     fetch_binary
 
@@ -2737,62 +2860,87 @@ cmd_install() {
     local backup_dir=""
     if [ "${EXISTING}" = "1" ]; then
         backup_dir="${INST_DIR}/backups/pre-update-$(date +%Y%m%d-%H%M%S)-$$"
-        TXN_BACKUP_DIR="${backup_dir}"
-        mkdir -p "${backup_dir}"
-        chmod 0700 "${backup_dir}"
+        # Build the snapshot in a temp sibling and only arm the
+        # transaction with it after backup_finish (COMPLETE
+        # marker): an interrupt/full-disk mid-snapshot must never
+        # restore a partial backup over the healthy config.
+        # TXN_BACKUP_DIR stays empty until then, so the trap
+        # rollback only restarts the untouched service.
+        backup_begin "${backup_dir}"
+        local snap="${BACKUP_TMP_DIR}"
         local f
         for f in node.json config.json; do
             if [ -f "${INST_DIR}/${f}" ]; then
-                cp -a "${INST_DIR}/${f}" "${backup_dir}/${f}"
-                chmod 0600 "${backup_dir}/${f}"
+                backup_copy_validated "${INST_DIR}/${f}" \
+                    "${snap}/${f}" 0600 \
+                    || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد (${f} کپی نشد)؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید و دوباره اجرا کنید."; }
             fi
         done
-        [ -f "${INST_CONFIG}" ] || : > "${backup_dir}/node.json.absent"
+        [ -f "${INST_CONFIG}" ] || : > "${snap}/node.json.absent"
         if [ -f "${INST_DIR}/bin/rmd-node" ]; then
-            cp -f "${INST_DIR}/bin/rmd-node" "${INST_DIR}/bin/rmd-node.prev"
-            chmod 0755 "${INST_DIR}/bin/rmd-node.prev"
-            : > "${backup_dir}/bin.snapshot"
+            backup_copy_validated "${INST_DIR}/bin/rmd-node" \
+                "${INST_DIR}/bin/rmd-node.prev" 0755 \
+                || { rm -rf "${snap}"; die "بکاپ باینری فعلی کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید و دوباره اجرا کنید."; }
+            sha256sum "${INST_DIR}/bin/rmd-node.prev" \
+                | awk '{print $1}' > "${snap}/bin.sha256"
+            chmod 0600 "${snap}/bin.sha256"
+            : > "${snap}/bin.snapshot"
         else
-            : > "${backup_dir}/bin.absent"
+            : > "${snap}/bin.absent"
         fi
         # یونیت اصلی و یونیت‌های update/helper هم با بود/نبودشان ثبت
         # می‌شوند: در نصب دوباره بعد از uninstall --keep-data هیچ‌کدام
         # نیستند و در نمونهٔ قدیمی ممکن است update/helper نباشد؛
         # rollback باید تازه‌ساخته‌ها را پاک و قبلی‌ها را برگرداند.
-        snapshot_backup_file "${backup_dir}" unit "${INST_UNIT_FILE}"
-        snapshot_backup_file "${backup_dir}" update-unit \
-            "${INST_UPDATE_UNIT_FILE}"
-        snapshot_backup_file "${backup_dir}" update-path \
-            "${INST_UPDATE_PATH_FILE}"
-        snapshot_backup_file "${backup_dir}" update-helper \
-            "${INST_UPDATE_HELPER}"
+        snapshot_backup_file "${snap}" unit "${INST_UNIT_FILE}" \
+            || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
+        snapshot_backup_file "${snap}" update-unit \
+            "${INST_UPDATE_UNIT_FILE}" \
+            || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
+        snapshot_backup_file "${snap}" update-path \
+            "${INST_UPDATE_PATH_FILE}" \
+            || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
+        snapshot_backup_file "${snap}" update-helper \
+            "${INST_UPDATE_HELPER}" \
+            || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
+        # Node cert pair: ensure_node_certificate may regenerate
+        # it below; rollback must bring the old pair back too.
+        snapshot_backup_file "${snap}" node-crt "${INST_CERT_FILE}" \
+            || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
+        snapshot_backup_file "${snap}" node-key "${INST_KEY_FILE}" \
+            || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
         if [ "${KEPT_DATA}" = "1" ]; then
-            # manifest قبل از این تلاش نیست و نشان keep-data هست؛ هر دو
-            # همان‌طور ثبت می‌شوند تا rollback نشان را برگرداند و
-            # manifest شبح نسازد.
-            cp -f "${INST_KEEP_DATA_FILE}" "${backup_dir}/keep-data.prev"
-            chmod 0600 "${backup_dir}/keep-data.prev"
-            : > "${backup_dir}/manifest.absent"
+            backup_copy_validated "${INST_KEEP_DATA_FILE}" \
+                "${snap}/keep-data.prev" 0600 \
+                || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
+            : > "${snap}/manifest.absent"
         elif [ -f "${INST_MANIFEST}" ]; then
-            cp -f "${INST_MANIFEST}" "${backup_dir}/manifest.prev"
+            backup_copy_validated "${INST_MANIFEST}" \
+                "${snap}/manifest.prev" 0600 \
+                || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
         else
-            : > "${backup_dir}/manifest.absent"
+            : > "${snap}/manifest.absent"
         fi
         if [ -f "${INST_ENV_FILE}" ]; then
-            cp -f "${INST_ENV_FILE}" "${backup_dir}/node.env"
-            chmod 0600 "${backup_dir}/node.env"
+            backup_copy_validated "${INST_ENV_FILE}" \
+                "${snap}/node.env" 0600 \
+                || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
         else
-            : > "${backup_dir}/node.env.absent"
+            : > "${snap}/node.env.absent"
         fi
-        [ -d "${INST_ETC}" ] || : > "${backup_dir}/etc.absent"
+        [ -d "${INST_ETC}" ] || : > "${snap}/etc.absent"
         local target_join_file
         target_join_file="$(panel_join_fs_file "${NAME}")"
         if [ -f "${target_join_file}" ]; then
-            cp -f "${target_join_file}" "${backup_dir}/panel-join-code"
-            chmod 0600 "${backup_dir}/panel-join-code"
+            backup_copy_validated "${target_join_file}" \
+                "${snap}/panel-join-code" 0600 \
+                || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
         else
-            : > "${backup_dir}/panel-join-code.absent"
+            : > "${snap}/panel-join-code.absent"
         fi
+        backup_finish "${backup_dir}" \
+            || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
+        TXN_BACKUP_DIR="${backup_dir}"
         ok "بکاپ قبل از آپدیت گرفته شد: ${INST_DIR_REAL}/backups/ (محلی؛ ارسالش نکنید)"
         # کد اتصال از بکاپ‌های قدیمی scrub و هر نوع بکاپ به ۳ تای آخر
         # هرس می‌شود؛ بکاپ جاری تا پایان عملیات برای rollback می‌ماند.
@@ -2876,7 +3024,15 @@ cmd_install() {
               "${INST_DATA_DIR}/update-staged.json.failed"
     fi
     enable_or_warn "${INST_UPDATE_PATH_UNIT}"
+    enable_or_warn "${INST_UPDATE_UNIT}"
     systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    # A staged update left from before this install/update (power
+    # cut, failed helper) applies now, not at some future change.
+    if staged_update_ready; then
+        if ! systemctl start "${INST_UPDATE_UNIT}" >/dev/null 2>&1; then
+            warn "آپدیت آمادهٔ قبلی اعمال نشد و به نسخهٔ سالم برگشت؛ جزئیات: journalctl -u ${INST_UPDATE_UNIT} -n 50 --no-pager"
+        fi
+    fi
     if [ "${should_start}" = "1" ]; then
         enable_or_warn "${INST_UNIT}"
         if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
@@ -2951,44 +3107,48 @@ staged_update_ready() {
         [ -f "${INST_DATA_DIR}/update-staged.json" ]
 }
 
+# Manual apply delegates to the same Go applier the root helper
+# runs (expiry, anti-downgrade, checksum, ELF, health, rollback
+# are identical — no second bash implementation to drift). The
+# current binary is verified against the root checksum record
+# and executed from a copy in the root-only etc dir, exactly
+# like the helper.
 apply_staged_update() {
-    local staged="${INST_DATA_DIR}/rmd-node.update"
-    local meta="${INST_DATA_DIR}/update-staged.json"
     local bin="${INST_DIR}/bin/rmd-node"
-    local want got version
-    want="$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p' "${meta}" | head -n 1 | tr 'A-F' 'a-f')"
-    version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${meta}" | head -n 1)"
-    case "${want}" in
-        ""|*[!0-9a-f]*)
-            die "متادیتای آپدیت آماده خراب است؛ چیزی تغییر نکرد. فایل‌های update در data نمونه را بررسی کنید." ;;
-    esac
-    [ "${#want}" -eq 64 ] || die "SHA-256 آپدیت آماده معتبر نیست؛ چیزی تغییر نکرد."
-    got="$(sha256sum "${staged}" 2>/dev/null | awk '{print $1}')"
-    if [ "${got}" != "${want}" ]; then
-        die "checksum آپدیت آماده نمی‌خواند؛ باینری فعلی دست‌نخورده ماند و چیزی اعمال نشد."
-    fi
+    local record="${INST_ETC}/binary.sha256"
     [ -f "${bin}" ] || die "باینری فعلی نمونه پیدا نشد؛ آپدیت اعمال نشد."
-    cp -f "${bin}" "${bin}.prev"
-    chmod 0755 "${bin}.prev"
-    install -m 0755 "${staged}" "${bin}.new"
-    mv -f "${bin}.new" "${bin}"
-    info "آپدیت آمادهٔ نسخهٔ ${version:-نامشخص} اعمال شد؛ فقط سرویس همین نمونه restart می‌شود."
-    if systemctl restart "${INST_UNIT}" && service_stays_up; then
-        cp -f "${meta}" "${INST_DATA_DIR}/update-applied.json" 2>/dev/null || true
-        rm -f "${staged}" "${meta}"
-        ok "آپدیت نسخهٔ ${version:-نامشخص} سالم بالا آمد؛ باینری قبلی در bin/rmd-node.prev ماند."
+    local want got
+    want="$(cat "${record}" 2>/dev/null | tr -d '[:space:]')"
+    case "${want}" in
+        *[!0-9a-f]*|"")
+            die "رکورد checksum باینری نمونه نیست یا معتبر نیست؛ برای نصب دوبارهٔ helper و ثبت checksum اول update نصب‌کننده را بزنید: sudo bash install-rmd-node.sh update --name ${NAME} — آپدیت آماده دست‌نخورده ماند." ;;
+    esac
+    [ "${#want}" -eq 64 ] \
+        || die "رکورد checksum باینری نمونه معتبر نیست؛ آپدیت اعمال نشد."
+    mkdir -p "${INST_ETC}"
+    local copy="${INST_ETC}/.apply-bin"
+    cp -f "${bin}" "${copy}.tmp-$$" \
+        || die "کپی باینری فعلی برای اعمال آپدیت ساخته نشد؛ چیزی تغییر نکرد."
+    chmod 0755 "${copy}.tmp-$$"
+    got="$(sha256sum "${copy}.tmp-$$" | awk '{print $1}')"
+    if [ "${got}" != "${want}" ]; then
+        rm -f "${copy}.tmp-$$"
+        die "باینری نصب‌شده با رکورد checksum روت نمی‌خواند و به‌عنوان root اجرا نشد؛ با update نصب‌کننده باینری را دوباره نصب و ثبت کنید: sudo bash install-rmd-node.sh update --name ${NAME}"
+    fi
+    mv -f "${copy}.tmp-$$" "${copy}"
+    info "اعمال آپدیت آمادهٔ نمونهٔ «${NAME}» با همان منطق helper خودکار (بررسی انقضا/عدم دانگرید/checksum/سلامت و rollback)…"
+    local rc=0
+    RMD_NODE_BINARY_PATH="${INST_DIR_REAL}/bin/rmd-node" \
+    RMD_NODE_BINARY_SHA_RECORD="${INST_ETC_REAL}/binary.sha256" \
+        "${copy}" node apply-staged-update \
+        -config "${INST_CONFIG}" -unit "${INST_UNIT}" || rc=$?
+    if [ "${rc}" -eq 0 ]; then
+        # The Go applier already re-pinned the root checksum
+        # record to the binary it installed (or rolled back to).
+        ok "آپدیت آماده اعمال شد و نمونه سالم است؛ باینری قبلی در bin/rmd-node.prev ماند."
         return 0
     fi
-    warn "نسخهٔ جدید سالم بالا نیامد؛ rollback به باینری قبلی…"
-    cp -f "${meta}" "${INST_DATA_DIR}/update-failed.json" 2>/dev/null || true
-    mv -f "${meta}" "${meta}.failed" 2>/dev/null || true
-    mv -f "${bin}.prev" "${bin}"
-    chmod 0755 "${bin}"
-    systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
-    if service_stays_up; then
-        die "آپدیت برگشت و نسخهٔ قبلی دوباره سالم است؛ آپدیت آماده برای بررسی ماند."
-    fi
-    die "آپدیت برگشت ولی سرویس هنوز سالم نیست؛ لاگ را ببینید: bash install-rmd-node.sh logs --name ${NAME}"
+    die "اعمال آپدیت آماده ناموفق بود (کد ${rc})؛ جزئیات بالا و لاگ نمونه: bash install-rmd-node.sh logs --name ${NAME} — اگر rollback انجام شده باشد نسخهٔ قبلی برگشته است."
 }
 
 # restart/update پروسهٔ درگاه مشترک است؛ اسم اتصال هم پذیرفته می‌شود و
@@ -3614,19 +3774,27 @@ delete_connection() { # delete_connection <gateway> <node>
     mkdir -p "${INST_DIR}/backups"
     chmod 0700 "${INST_DIR}/backups"
     local backup_dir="${INST_DIR}/backups/pre-uninstall-${node_name}-$(date +%Y%m%d-%H%M%S)-$$"
-    mkdir -p "${backup_dir}"
-    chmod 0700 "${backup_dir}"
-    cp -f "${INST_CONFIG}" "${backup_dir}/node.json"; chmod 0600 "${backup_dir}/node.json"
-    cp -f "${INST_MANIFEST}" "${backup_dir}/manifest.prev"
-    [ -f "${INST_ENV_FILE}" ] && cp -f "${INST_ENV_FILE}" "${backup_dir}/node.env"
+    backup_begin "${backup_dir}"
+    local snap="${BACKUP_TMP_DIR}"
+    backup_copy_validated "${INST_CONFIG}" "${snap}/node.json" 0600 \
+        || { rm -rf "${snap}"; die "بکاپ قبل از حذف کامل نشد؛ چیزی حذف نشد. فضای دیسک را بررسی کنید."; }
+    backup_copy_validated "${INST_MANIFEST}" "${snap}/manifest.prev" 0600 \
+        || { rm -rf "${snap}"; die "بکاپ قبل از حذف کامل نشد؛ چیزی حذف نشد. فضای دیسک را بررسی کنید."; }
+    if [ -f "${INST_ENV_FILE}" ]; then
+        backup_copy_validated "${INST_ENV_FILE}" "${snap}/node.env" 0600 \
+            || { rm -rf "${snap}"; die "بکاپ قبل از حذف کامل نشد؛ چیزی حذف نشد. فضای دیسک را بررسی کنید."; }
+    fi
     local join_file data_dir trash_dir=""
     join_file="$(panel_join_fs_file "${node_name}")"
     data_dir="$(panel_data_fs_dir "${node_name}")"
     if [ -f "${join_file}" ]; then
-        cp -f "${join_file}" "${backup_dir}/panel-join-code"; chmod 0600 "${backup_dir}/panel-join-code"
+        backup_copy_validated "${join_file}" "${snap}/panel-join-code" 0600 \
+            || { rm -rf "${snap}"; die "بکاپ قبل از حذف کامل نشد؛ چیزی حذف نشد. فضای دیسک را بررسی کنید."; }
     else
-        : > "${backup_dir}/panel-join-code.absent"
+        : > "${snap}/panel-join-code.absent"
     fi
+    backup_finish "${backup_dir}" \
+        || { rm -rf "${snap}"; die "بکاپ قبل از حذف کامل نشد؛ چیزی حذف نشد. فضای دیسک را بررسی کنید."; }
     # کد بکاپ‌های قدیمی scrub و pre-connection/pre-uninstall هرس می‌شود؛
     # بکاپ جاری تا پایان حذف برای rollback می‌ماند.
     scrub_backups_join_codes "${backup_dir}"
@@ -3802,7 +3970,8 @@ cmd_uninstall() {
     if ! stop_verified "${INST_UNIT}"; then
         die "سرویس نمونهٔ «${NAME}» متوقف نشد؛ چیزی حذف نشد. وضعیت را ببینید: systemctl status ${INST_UNIT}"
     fi
-    systemctl disable "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    systemctl disable "${INST_UPDATE_PATH_UNIT}" \
+        "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
     systemctl disable "${INST_UNIT}" >/dev/null 2>&1 || true
     rm -f "${INST_UNIT_FILE}" "${INST_UPDATE_UNIT_FILE}" "${INST_UPDATE_PATH_FILE}"
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -3894,6 +4063,13 @@ main() {
         esac
     done
 
+    # install/join take the lock inside, after the read-only
+    # preflight: a port conflict must stop before ANY file is
+    # created, including the lock file itself.
+    case "${COMMAND}" in
+        update|restart|uninstall)
+            acquire_installer_lock ;;
+    esac
     case "${COMMAND}" in
         preflight)
             [ -n "${NAME}" ] || NAME="node1"
@@ -3962,7 +4138,7 @@ install_rmd_cli() {
     mkdir -p "${dest_dir}" 2>/dev/null || return 1
     tmp="$(mktemp "${dest_dir}/.rmd.XXXXXX" 2>/dev/null || true)"
     [ -n "${tmp}" ] || return 1
-    if curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
+    if curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
         && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null; then
         chmod 0755 "${tmp}"
         if mv -f "${tmp}" "${dest_dir}/rmd"; then

@@ -189,7 +189,7 @@ func (s *ClientService) FlushTraffic() error {
 		return nil
 	}
 
-	unapplied, err := s.db.AddClientTraffic(deltas)
+	unapplied, totals, err := s.db.AddClientTrafficTotals(deltas)
 	for id, n := range unapplied {
 		s.traffic.add(id, n)
 	}
@@ -197,13 +197,24 @@ func (s *ClientService) FlushTraffic() error {
 		return err
 	}
 
-	// The cached client records carry the pre-flush TrafficUsedBytes, and
-	// QuotaExceeded is evaluated against exactly those copies — so without this the
-	// pending counter would reset to zero every flush while the cached total stayed
-	// behind, and a subscriber over quota would come back under it every 30
-	// seconds.
-	if len(unapplied) < len(deltas) {
-		s.reloadCache()
+	// Fold the new stored totals into the cached records in place.
+	// QuotaExceeded reads exactly those copies, so without this the
+	// pending counter would reset to zero every flush while the
+	// cached total stayed behind and a subscriber over quota would
+	// come back under it every 30 seconds. The old code reloadCache()d
+	// here: a full ListClients decrypt + index rebuild per tenant
+	// every 30s, holding the query lock's write side at swap time
+	// (round 6). Only the flushed entries move now; a record whose
+	// cached total is already ahead (a fresher refresh landed, or a
+	// reset zeroed it and new bytes accrued) is never rewound.
+	if len(totals) > 0 {
+		s.mu.Lock()
+		for id, total := range totals {
+			if c := s.idMap[id]; c != nil && total > c.TrafficUsedBytes {
+				c.TrafficUsedBytes = total
+			}
+		}
+		s.mu.Unlock()
 	}
 	return nil
 }

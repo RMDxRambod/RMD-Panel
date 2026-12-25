@@ -59,6 +59,15 @@ type Agent struct {
 	// subscription portal, shared by every listener/handler instance.
 	portalLimiter     *service.PortalAttemptTracker
 	portalLimiterOnce sync.Once
+	// portalRegisterMu serialises portal IP registration across
+	// tenants: the gateway-wide duplicate check and the bind must
+	// be one step, or two tenants registering the same explicit
+	// address concurrently both pass the check (round 6).
+	portalRegisterMu sync.Mutex
+	// Global resource budgets (round 6), shared by every tenant:
+	// per-tenant caps alone multiplied by the tenant count.
+	inFlightBudget *dns.InFlightBudget
+	upstreamSem    chan struct{}
 
 	mu      sync.Mutex
 	tenants map[string]*tenantRuntime // every runtime ever created (active + retired), internal keys
@@ -98,6 +107,76 @@ type Agent struct {
 	certNotAfter   int64
 	acmeMu         sync.Mutex
 	acmeIssue      func(domain, email string) (certPEM, keyPEM []byte, err error)
+}
+
+// Global resource budgets (round 6). Per-tenant caps (1024
+// in-flight queries, cfg.CacheSize cache entries, an upstream pool
+// each) multiplied by the tenant count with no process-wide bound:
+// 100 tenants meant 100k in-flight slots and 500k cache entries.
+// Now one global budget per resource, divided across live tenants
+// (with floors so a tenant stays usable), plus a resource-based
+// tenant ceiling — each tenant pins a DB handle, watcher/flusher
+// goroutines, a matcher and a cache, so the count itself is a
+// resource. Exceeding it rejects the new snapshot with a clear
+// error; tenants already serving keep their previous config.
+const (
+	maxResourceTenants      = 128
+	globalInFlightQueries   = 4096
+	globalUpstreamExchanges = 512
+	globalCacheEntries      = 65536
+	minTenantInFlight       = 32
+	minTenantCacheEntries   = 512
+)
+
+// ensureBudgetsLocked lazily builds the shared budgets (agents
+// constructed by hand in tests included). Caller holds a.mu, or
+// the agent is not yet serving.
+func (a *Agent) ensureBudgetsLocked() {
+	if a.inFlightBudget == nil {
+		a.inFlightBudget = dns.NewInFlightBudget(globalInFlightQueries)
+	}
+	if a.upstreamSem == nil {
+		a.upstreamSem = make(chan struct{}, globalUpstreamExchanges)
+	}
+	if a.pool != nil {
+		a.pool.SetExchangeBudget(a.upstreamSem)
+	}
+}
+
+// rebalanceBudgetsLocked divides the global budgets across the
+// live tenants. Caller holds a.mu.
+func (a *Agent) rebalanceBudgetsLocked() {
+	a.ensureBudgetsLocked()
+	n := len(a.tenants)
+	if n == 0 {
+		return
+	}
+	perInFlight := int64(globalInFlightQueries / n)
+	if perInFlight < minTenantInFlight {
+		perInFlight = minTenantInFlight
+	}
+	if perInFlight > 1024 {
+		perInFlight = 1024
+	}
+	perCache := globalCacheEntries / n
+	if a.cfg != nil && a.cfg.CacheSize > 0 && perCache > a.cfg.CacheSize {
+		perCache = a.cfg.CacheSize
+	}
+	if perCache < minTenantCacheEntries {
+		perCache = minTenantCacheEntries
+	}
+	for _, tenant := range a.tenants {
+		tenant.upstreamSem = a.upstreamSem
+		if tenant.pool != nil {
+			tenant.pool.SetExchangeBudget(a.upstreamSem)
+		}
+		if h := tenant.currentHandler(); h != nil {
+			h.SetInFlightBudget(a.inFlightBudget, perInFlight)
+		}
+		if tenant.cache != nil && tenant.cache.MaxSize() != perCache {
+			tenant.cache.SetMaxSize(perCache)
+		}
+	}
 }
 
 func NewAgent(cfg *InstanceConfig) *Agent {
@@ -178,6 +257,7 @@ func (a *Agent) prepare() error {
 		return fmt.Errorf("create data dir: %w", err)
 	}
 	a.pool = upstream.NewUpstreamPool(a.cfg.Upstreams, 2*time.Second, true, "")
+	a.ensureBudgetsLocked()
 	go a.pool.BenchmarkAll()
 	a.gateway = &gatewayDNSHandler{agent: a}
 
@@ -664,6 +744,27 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		// client — data loss dressed as rollback.
 		prevValid bool
 	}
+	// Resource-based tenant ceiling across ALL panels (the
+	// per-panel normalize cap cannot see other panels' tenants).
+	{
+		live := map[string]bool{}
+		for key, tenant := range a.tenants {
+			if tenant.conn != conn {
+				live[key] = true
+			}
+		}
+		for _, remote := range norm.tenants {
+			live[conn.tenantKey(remote.ID())] = true
+		}
+		if len(live) > maxResourceTenants {
+			err := fmt.Errorf("tenant limit exceeded: %d tenants would exceed the resource ceiling of %d (each tenant pins a database, goroutines and cache); remove logical nodes or split gateways", len(live), maxResourceTenants)
+			conn.lastErr = err.Error()
+			conn.state = "degraded"
+			log.Printf("[Node] panel %s: %v", conn.label(), err)
+			a.writeStatusLocked()
+			return err
+		}
+	}
 	var staged []stagedTenant
 	var keys []string
 	var applyErrs []error
@@ -764,6 +865,7 @@ func (a *Agent) applyRemoteConfigLockedFor(conn *panelConnection, rc *RemoteConf
 		}
 	}
 	log.Printf("[Node] panel %s: applied config v%d: %d tenant(s), enabled=%v", conn.label(), norm.version, len(keys), norm.enabled)
+	a.rebalanceBudgetsLocked()
 	a.applyTransportsLocked(norm.transports)
 	a.reconcileLocked()
 	a.writeStatusLocked()
@@ -1310,6 +1412,19 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 			a.writeStatus()
 			return err
 		}
+		if resp.ConfigHash != "" {
+			a.mu.Lock()
+			conn.serverConfigHash = resp.ConfigHash
+			a.mu.Unlock()
+		}
+	} else if resp.ConfigUnchanged {
+		// Light response (round 6): the panel confirmed the
+		// applied snapshot is current; nothing to apply.
+		if resp.ConfigHash != "" {
+			a.mu.Lock()
+			conn.serverConfigHash = resp.ConfigHash
+			a.mu.Unlock()
+		}
 	} else if resp.ConfigVersion > a.connectionConfigVersion(conn) {
 		// This panel says a newer snapshot exists but sent none. Keep
 		// serving the applied one and say so; the version mismatch in
@@ -1373,6 +1488,7 @@ func (a *Agent) buildHeartbeatRequest(cred *Credential) HeartbeatRequest {
 func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential) HeartbeatRequest {
 	a.mu.Lock()
 	state, enabled, cfgVersion, lastErr := conn.state, conn.enabled, conn.configVersion, conn.lastErr
+	serverConfigHash := conn.serverConfigHash
 	serving := a.serving && a.connAnyTenantServableLocked(conn)
 	updateStatus := a.updateStatus
 	if conn.updateStatus != "" {
@@ -1395,56 +1511,55 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 	transports := a.transportReportLocked()
 	a.mu.Unlock()
 
+	// Page client-usage reports BEFORE building them (round 6):
+	// a huge gateway's full list blew the panel body cap and the
+	// refusal slept the node, and building every tenant's full
+	// ClientUsage (plus status twice — usage() computed it, then
+	// the loop recomputed it) only to slice a 2000-row window out
+	// wasted the work the paging exists to save. Counts come from
+	// the in-memory index; only the rotating window's rows build.
+	const maxClientUsagePerHeartbeat = 2000
+	totalUsage := 0
+	for _, tenant := range tenants {
+		totalUsage += tenant.clients.Count()
+	}
+	windowStart, windowLen := 0, totalUsage
+	if totalUsage > maxClientUsagePerHeartbeat {
+		a.mu.Lock()
+		windowStart = conn.usageCursor % totalUsage
+		conn.usageCursor = windowStart + maxClientUsagePerHeartbeat
+		a.mu.Unlock()
+		windowLen = maxClientUsagePerHeartbeat
+	}
 	var tenantUsages []TenantUsage
 	var tenantStatuses []TenantStatus
 	var alerts []string
+	skip, remaining := windowStart, windowLen
 	for _, tenant := range tenants {
-		tenantUsages = append(tenantUsages, tenant.usage())
-		st := tenant.status()
+		count := tenant.clients.Count()
+		offset, limit := 0, 0
+		if skip >= count {
+			skip -= count
+		} else {
+			offset = skip
+			skip = 0
+			limit = remaining
+			if limit > count-offset {
+				limit = count - offset
+			}
+			remaining -= limit
+		}
+		u, st, _ := tenant.usageWindow(offset, limit)
+		if limit == 0 {
+			u.ClientUsage = nil
+		}
+		tenantUsages = append(tenantUsages, u)
 		tenantStatuses = append(tenantStatuses, st)
 		if st.LastError != "" {
 			alerts = append(alerts, "tenant_error:"+st.TenantID)
 		}
 		if !st.Enabled {
 			alerts = append(alerts, "tenant_disabled:"+st.TenantID)
-		}
-	}
-	// Page client-usage reports: a huge gateway's full list blew
-	// the panel body cap and the refusal slept the node. Each
-	// heartbeat carries a rotating window; every client is
-	// reported within a few heartbeats.
-	const maxClientUsagePerHeartbeat = 2000
-	totalUsage := 0
-	for i := range tenantUsages {
-		totalUsage += len(tenantUsages[i].ClientUsage)
-	}
-	if totalUsage > maxClientUsagePerHeartbeat {
-		a.mu.Lock()
-		start := conn.usageCursor % totalUsage
-		conn.usageCursor = start + maxClientUsagePerHeartbeat
-		a.mu.Unlock()
-		remaining := maxClientUsagePerHeartbeat
-		skip := start
-		for i := range tenantUsages {
-			list := tenantUsages[i].ClientUsage
-			if skip >= len(list) {
-				skip -= len(list)
-				tenantUsages[i].ClientUsage = nil
-				continue
-			}
-			list = list[skip:]
-			skip = 0
-			if len(list) > remaining {
-				list = list[:remaining]
-			}
-			remaining -= len(list)
-			tenantUsages[i].ClientUsage = list
-			if remaining <= 0 {
-				for j := i + 1; j < len(tenantUsages); j++ {
-					tenantUsages[j].ClientUsage = nil
-				}
-				break
-			}
 		}
 	}
 	usage := a.nodeUsageFor(conn, tenantUsages)
@@ -1480,6 +1595,7 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 		Enabled:        enabled,
 		Serving:        serving,
 		ConfigVersion:  cfgVersion,
+		ConfigHash:     serverConfigHash,
 		Health: HealthReport{
 			State:         state,
 			Serving:       serving,

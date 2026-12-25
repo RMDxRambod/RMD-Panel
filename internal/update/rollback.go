@@ -143,7 +143,10 @@ func (c *Checker) saveState(st UpdateState) error {
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.statePath())
+	if err := os.Rename(tmp, c.statePath()); err != nil {
+		return err
+	}
+	return syncDir(c.installDir())
 }
 
 // SnapshotPrevious copies the running binary aside before an update.
@@ -177,6 +180,9 @@ func (c *Checker) SnapshotPrevious(target string) error {
 		return err
 	}
 	if err := os.Rename(tmp, c.previousBinaryPath()); err != nil {
+		return err
+	}
+	if err := syncDir(c.installDir()); err != nil {
 		return err
 	}
 	return c.saveState(UpdateState{
@@ -309,6 +315,20 @@ func (c *Checker) Rollback() error {
 	st, err := c.loadStateStrict()
 	if err != nil {
 		return err
+	}
+	if c.helperAvailable() {
+		// Non-root daemon: the root helper performs the swap +
+		// restart + health check (it re-verifies the .prev
+		// checksum from the state file before touching the
+		// binary). Record intent only after the request lands.
+		if err := c.writeUpdateRequest("rollback", ""); err != nil {
+			return err
+		}
+		st.RollbackStartedAt = time.Now().Unix()
+		if err := c.saveState(st); err != nil {
+			return fmt.Errorf("update: rollback requested but state could not be recorded: %w", err)
+		}
+		return nil
 	}
 	target := filepath.Join(c.installDir(), binaryName)
 	// Atomic swap: stage beside the target, fsync, rename over

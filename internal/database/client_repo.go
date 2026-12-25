@@ -768,99 +768,6 @@ func (db *DB) FindClientByIP(ip string) (*Client, bool) {
 	return nil, false
 }
 
-// RegisterClientIP strictly updates/replaces the client IP (1 IP per account)
-func (db *DB) RegisterClientIP(token string, newIP string) (*Client, bool, error) {
-	client, err := db.FindClientByToken(token)
-	if err != nil {
-		return nil, false, err
-	}
-	return db.registerIP(client, newIP)
-}
-
-// RegisterIPForClient performs the same registration for a caller that has
-// already resolved the account — the service layer keeps an in-memory token
-// index — so no bucket scan is needed.
-func (db *DB) RegisterIPForClient(id string, newIP string) (*Client, bool, error) {
-	client, err := db.GetClient(id)
-	if err != nil {
-		return nil, false, err
-	}
-	return db.registerIP(client, newIP)
-}
-
-func (db *DB) registerIP(client *Client, newIP string) (*Client, bool, error) {
-	now := time.Now()
-	if !client.ExpiresAt.IsZero() && now.After(client.ExpiresAt) {
-		client.Enabled = false
-		client.StoredEnabled = false
-		client.ServiceSuspended = false
-		_ = db.SaveClient(*client)
-		// This used to return os.ErrDeadlineExceeded, which forced callers to
-		// import os to recognise an expired account and is indistinguishable
-		// from a genuine I/O deadline.
-		return client, false, ErrClientExpired
-	}
-
-	// Phase B gates (Mantis C-01/C-02): the registration path must refuse an
-	// account the operator suspended and an account whose allowance is spent.
-	// Both used to sail straight through — a suspended subscriber kept moving
-	// their binding, and re-enabling one later silently adopted whatever
-	// binding they had last chosen.
-	if !client.Enabled {
-		return client, false, ErrClientSuspended
-	}
-	if client.TrafficLimitGB > 0 {
-		used := client.TrafficUsedBytes
-		if uint64(client.TrafficLimitGB*1024*1024*1024) <= used {
-			return client, false, ErrQuotaExceeded
-		}
-	}
-
-	alreadyPresent := slices.Contains(client.AllowedIPs, newIP)
-
-	// A repeat visit from the same address changes nothing the resolver or the
-	// operator can observe except LastSeen, so it does not earn a write until that
-	// value is actually stale. Without this, every portal refresh cost an fsync.
-	if alreadyPresent && now.Sub(client.LastSeen) < lastSeenWriteInterval {
-		return client, true, nil
-	}
-
-	// Phase B (Mantis C-04): refuse to bind an address that is already the
-	// registered address of a DIFFERENT live subscription. The scan is one pass
-	// over the accounts bucket on a bind — the write path this guards is
-	// rate-limited by human behaviour, not by a resolver hot loop — and it is
-	// the only place an IP->account uniqueness claim can be made honestly,
-	// because bbolt has no secondary index to consult. Deliberately NOT
-	// deactivating either account: CGNAT makes shared addresses routine, and
-	// the caller surfaces a 409 with instructions instead.
-	if existing, owner := db.findOwnerOfIP(newIP, client.ID); existing {
-		return client, alreadyPresent, fmt.Errorf("%w: already bound to account %s", ErrDuplicateIPConflict, owner)
-	}
-
-	// Per-account client cap: MaxClients is how many registered
-	// IPs/devices the account may hold at once. 0/1 keeps the legacy
-	// single-IP behaviour (a new registration replaces the old one, so
-	// dynamic IPs keep working); above 1, registrations accumulate up
-	// to the cap and a further new IP replaces the oldest entry, so
-	// the count never exceeds the cap and nobody is locked out by a
-	// stale address.
-	switch {
-	case alreadyPresent:
-		// Keep the existing set; only LastSeen moves.
-	case client.MaxClients > 1 && len(client.AllowedIPs) < client.MaxClients:
-		client.AllowedIPs = append(client.AllowedIPs, newIP)
-	case client.MaxClients > 1:
-		client.AllowedIPs = append(
-			append([]string(nil), client.AllowedIPs[1:]...), newIP)
-	default:
-		client.AllowedIPs = []string{newIP}
-	}
-	client.LastSeen = now
-
-	err := db.SaveClient(*client)
-	return client, alreadyPresent, err
-}
-
 // findOwnerOfIP walks the accounts bucket for a record whose registered address
 // is ip, belonging to a different client than excludeID. Returns whether such a
 // record exists and its account name (best-effort, for the error message).
@@ -924,11 +831,21 @@ func (db *DB) findOwnerOfIP(ip string, excludeID string) (bool, string) {
 // An account that no longer exists is dropped rather than reported: its bytes have
 // nowhere to go and retrying them forever is not an operator-actionable error.
 func (db *DB) AddClientTraffic(deltas map[string]uint64) (map[string]uint64, error) {
+	unapplied, _, err := db.AddClientTrafficTotals(deltas)
+	return unapplied, err
+}
+
+// AddClientTrafficTotals is AddClientTraffic plus the new stored
+// total per applied account, so the caller can fold the flush into
+// its in-memory index entry-by-entry instead of reloading (and
+// re-decrypting) every client after each 30s flush (round 6).
+func (db *DB) AddClientTrafficTotals(deltas map[string]uint64) (map[string]uint64, map[string]uint64, error) {
 	if len(deltas) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	unapplied := make(map[string]uint64)
+	totals := make(map[string]uint64, len(deltas))
 	err := db.bolt.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketClients)
 		if b == nil {
@@ -958,17 +875,18 @@ func (db *DB) AddClientTraffic(deltas map[string]uint64) (map[string]uint64, err
 			if err := b.Put([]byte(id), packed); err != nil {
 				return err
 			}
+			totals[id] = client.TrafficUsedBytes
 		}
 		return nil
 	})
 	if err != nil {
 		// The transaction rolled back, so nothing was written.
-		return deltas, err
+		return deltas, nil, err
 	}
 	if len(unapplied) == 0 {
-		return nil, nil
+		unapplied = nil
 	}
-	return unapplied, nil
+	return unapplied, totals, nil
 }
 
 // DeleteClient removes a client by ID, and reports ErrClientNotFound when there was

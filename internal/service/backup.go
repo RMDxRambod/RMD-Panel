@@ -34,6 +34,12 @@ import (
 
 const BackupFormat = "rmd-panel-backup-v1"
 
+// MaxBackupArchiveBytes is THE archive size ceiling, shared by
+// build and restore (round 6): build used to happily produce an
+// archive restore then refused (>64MiB), discovered only when the
+// operator needed it.
+const MaxBackupArchiveBytes = 64 << 20
+
 // backupSettingKeys is the settings allowlist inside a backup. The
 // record is deliberately absent.
 var backupSettingKeys = []string{
@@ -100,6 +106,10 @@ var backupMu sync.Mutex
 func BuildBackupArchive(db *database.DB, passphrase string) ([]byte, error) {
 	backupMu.Lock()
 	defer backupMu.Unlock()
+	return buildBackupArchiveLocked(db, passphrase)
+}
+
+func buildBackupArchiveLocked(db *database.DB, passphrase string) ([]byte, error) {
 	if err := ValidateBackupPassphrase(passphrase); err != nil {
 		return nil, err
 	}
@@ -174,16 +184,28 @@ func BuildBackupArchive(db *database.DB, passphrase string) ([]byte, error) {
 			gcm.Seal(nil, nonce, plain, []byte(BackupFormat))),
 		CreatedAt: time.Now().Unix(), Version: version.Get().Version,
 	}
-	return json.Marshal(env)
+	archive, err := json.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	if len(archive) > MaxBackupArchiveBytes {
+		return nil, fmt.Errorf("backup archive would be %d bytes, over the %d-byte restore limit; reduce stored data (logos, bot state) before backing up", len(archive), MaxBackupArchiveBytes)
+	}
+	return archive, nil
 }
 
 // RestoreResult summarises a restore for the operator.
 type RestoreResult struct {
-	Clients         int      `json:"clients"`
-	Policies        int      `json:"policies"`
-	Settings        []string `json:"settings"`
-	RestartRequired bool     `json:"restart_required"`
-	Note            string   `json:"note"`
+	// PreRestoreSnapshot: an automatic snapshot of the pre-restore
+	// state was stored (setting pre_restore_backup, same
+	// passphrase) before anything was replaced.
+	PreRestoreSnapshot   bool     `json:"pre_restore_snapshot"`
+	PreRestoreSnapshotAt int64    `json:"pre_restore_snapshot_at,omitempty"`
+	Clients              int      `json:"clients"`
+	Policies             int      `json:"policies"`
+	Settings             []string `json:"settings"`
+	RestartRequired      bool     `json:"restart_required"`
+	Note                 string   `json:"note"`
 }
 
 // RestoreBackupArchive decrypts and applies an archive. Everything is
@@ -192,7 +214,7 @@ type RestoreResult struct {
 func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (RestoreResult, error) {
 	backupMu.Lock()
 	defer backupMu.Unlock()
-	if len(archive) > 64<<20 {
+	if len(archive) > MaxBackupArchiveBytes {
 		return RestoreResult{}, fmt.Errorf("backup archive too large")
 	}
 	if err := ValidateBackupPassphrase(passphrase); err != nil {
@@ -401,6 +423,20 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 			applied = append(applied, key)
 		}
 	}
+	// Automatic pre-restore snapshot (round 6): the current state,
+	// encrypted with the same passphrase, stored before the first
+	// write so a bad restore is reversible. If the snapshot
+	// cannot be built/stored, the restore does not run.
+	snapshotAt := time.Now().Unix()
+	snapshot, err := buildBackupArchiveLocked(db, passphrase)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("pre-restore snapshot failed, restore not applied: %w", err)
+	}
+	if err := db.SetSetting("pre_restore_backup", map[string]any{
+		"created_at": snapshotAt, "archive": string(snapshot),
+	}); err != nil {
+		return RestoreResult{}, fmt.Errorf("pre-restore snapshot could not be stored, restore not applied: %w", err)
+	}
 	if err := db.RestoreBackup(&database.BackupData{
 		Clients: payload.Clients, Policies: payload.Policies,
 		Settings: payload.Settings, Resellers: payload.Resellers,
@@ -420,6 +456,7 @@ func RestoreBackupArchive(db *database.DB, archive []byte, passphrase string) (R
 		return RestoreResult{}, err
 	}
 	return RestoreResult{
+		PreRestoreSnapshot: true, PreRestoreSnapshotAt: snapshotAt,
 		Clients: len(payload.Clients), Policies: len(payload.Policies),
 		Settings: applied, RestartRequired: true,
 		Note: "Backup restored. Restart the panel so every restored setting takes effect, then sign in and check the panel.",

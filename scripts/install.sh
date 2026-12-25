@@ -225,8 +225,8 @@ else
     RAW_BASE="https://raw.githubusercontent.com/${WHITEPRIVATEDNS_REPOSITORY}/${WHITEPRIVATEDNS_REF}"
     RELEASE_BASE="https://github.com/${WHITEPRIVATEDNS_REPOSITORY}/releases/download/${WHITEPRIVATEDNS_REF}"
     DL_BIN="$(mktemp /tmp/whiteprivatedns-bin.XXXXXX)"
-    if curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 "${RELEASE_BASE}/rmd-panel-linux-${BIN_ARCH}" -o "${DL_BIN}" 2>/dev/null && [ -s "${DL_BIN}" ]; then
-        if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RELEASE_BASE}/SHA256SUMS.txt" -o "${ONLINE_CHECKSUMS}" || [ ! -s "${ONLINE_CHECKSUMS}" ]; then
+    if curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 900 --speed-limit 1024 --speed-time 60 "${RELEASE_BASE}/rmd-panel-linux-${BIN_ARCH}" -o "${DL_BIN}" 2>/dev/null && [ -s "${DL_BIN}" ]; then
+        if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 "${RELEASE_BASE}/SHA256SUMS.txt" -o "${ONLINE_CHECKSUMS}" || [ ! -s "${ONLINE_CHECKSUMS}" ]; then
             echo -e "${RED}[Error] Could not download release checksums.${NC}"
             exit 1
         fi
@@ -244,19 +244,19 @@ else
         echo -e "${RED}[Error] Could not download the WhitePrivateDns binary from GitHub Releases.${NC}"
         exit 1
     fi
-    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RAW_BASE}/config.example.json" -o "${ONLINE_CONFIG_EXAMPLE}" || [ ! -s "${ONLINE_CONFIG_EXAMPLE}" ]; then
+    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 "${RAW_BASE}/config.example.json" -o "${ONLINE_CONFIG_EXAMPLE}" || [ ! -s "${ONLINE_CONFIG_EXAMPLE}" ]; then
         echo -e "${RED}[Error] Could not download config.example.json from ${WHITEPRIVATEDNS_REF}.${NC}"
         exit 1
     fi
-    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RAW_BASE}/scripts/restore.sh" -o "${ONLINE_RESTORE}" || [ ! -s "${ONLINE_RESTORE}" ]; then
+    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 "${RAW_BASE}/scripts/restore.sh" -o "${ONLINE_RESTORE}" || [ ! -s "${ONLINE_RESTORE}" ]; then
         echo -e "${RED}[Error] Could not download restore.sh from ${WHITEPRIVATEDNS_REF}.${NC}"
         exit 1
     fi
-    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RAW_BASE}/scripts/uninstall.sh" -o "${ONLINE_UNINSTALL}" || [ ! -s "${ONLINE_UNINSTALL}" ]; then
+    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 "${RAW_BASE}/scripts/uninstall.sh" -o "${ONLINE_UNINSTALL}" || [ ! -s "${ONLINE_UNINSTALL}" ]; then
         echo -e "${RED}[Error] Could not download uninstall.sh from ${WHITEPRIVATEDNS_REF}.${NC}"
         exit 1
     fi
-    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 "${RAW_BASE}/version.json" -o "${ONLINE_VERSION_JSON}" || [ ! -s "${ONLINE_VERSION_JSON}" ]; then
+    if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 "${RAW_BASE}/version.json" -o "${ONLINE_VERSION_JSON}" || [ ! -s "${ONLINE_VERSION_JSON}" ]; then
         echo -e "${RED}[Error] Could not download version.json from ${WHITEPRIVATEDNS_REF}.${NC}"
         exit 1
     fi
@@ -886,7 +886,9 @@ HEALTH_DETAIL=""
 # fifteen minutes behind it. Retrying until the listener answers fixes it: a
 # refused port returns in ~0ms, so a ready install pays no penalty, and a
 # genuinely broken one is held to this single budget instead of N x it.
-HEALTH_DEADLINE=$(( $(date +%s) + 120 ))
+# Covers the daemon's synchronous domain issuance (up to 5m)
+# before the panel port binds, plus slow low-RAM startup.
+HEALTH_DEADLINE=$(( $(date +%s) + 390 ))
 if [ "$IS_HTTPS" = true ] && [ -n "$USER_DOMAIN" ] && [ -n "$ADMIN_PATH" ] && [ -n "$PANEL_PORT_LIVE" ]; then
     _resolve="--resolve ${USER_DOMAIN}:${PANEL_PORT_LIVE}:127.0.0.1"
     for _probe in "ui:${ADMIN_PATH}/ui/" "login:${ADMIN_PATH}/login" "css:css/portal.css"; do

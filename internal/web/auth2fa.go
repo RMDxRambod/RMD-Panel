@@ -1,6 +1,8 @@
 package web
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log"
@@ -80,6 +82,60 @@ func (g *totpReplayGuard) spend(code string) bool {
 	return true
 }
 
+// spendTOTP is the single spend path (round 6): the in-memory
+// guard plus a durable record, so a restart inside a code's
+// validity window cannot make a spent code usable again. Only
+// sha256(username:code) is stored, with a 120s expiry covering the
+// ±1-step window. With a database present a failed durable write
+// fails closed; without one (test harnesses) memory alone decides.
+func (ws *WebServer) spendTOTP(username, code string) bool {
+	if ws.totpReplay == nil {
+		ws.totpReplay = newTOTPReplayGuard()
+	}
+	if !ws.totpReplay.spendFor(username, code) {
+		return false
+	}
+	if ws.db == nil {
+		return true
+	}
+	sum := sha256.Sum256([]byte(username + ":" + code))
+	key := hex.EncodeToString(sum[:])
+	now := time.Now().Unix()
+	ws.totpSpendMu.Lock()
+	defer ws.totpSpendMu.Unlock()
+	spent := map[string]int64{}
+	if err := ws.db.GetSetting("totp_spent_codes", &spent); err != nil {
+		log.Printf("[Auth] TOTP spent-code load failed: %v", err)
+		return false
+	}
+	for k, exp := range spent {
+		if exp <= now {
+			delete(spent, k)
+		}
+	}
+	if _, ok := spent[key]; ok {
+		return false
+	}
+	// Cap: evict earliest-expiring so the record cannot grow (or
+	// be grown) without bound; live codes are 120s at most.
+	for len(spent) >= 4096 {
+		var victim string
+		var victimExp int64
+		for k, exp := range spent {
+			if victim == "" || exp < victimExp {
+				victim, victimExp = k, exp
+			}
+		}
+		delete(spent, victim)
+	}
+	spent[key] = now + 120
+	if err := ws.db.SetSetting("totp_spent_codes", spent); err != nil {
+		log.Printf("[Auth] TOTP spent-code save failed: %v", err)
+		return false
+	}
+	return true
+}
+
 // totpGate enforces the second factor on an already-authenticated,
 // credential-changing endpoint. When two-factor is in force the request body
 // must carry a current, not-yet-spent one-time code; without or with a wrong
@@ -99,7 +155,7 @@ func (ws *WebServer) totpGate(w http.ResponseWriter, r *http.Request, code strin
 		return false
 	}
 	code = strings.TrimSpace(code)
-	if !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) || !ws.totpReplay.spendFor(identity.Username, code) {
+	if !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) || !ws.spendTOTP(identity.Username, code) {
 		if code != "" {
 			tracker.RecordFailure(key)
 		}
@@ -117,7 +173,7 @@ func (ws *WebServer) totpGateQuiet(code string) bool {
 		return true
 	}
 	code = strings.TrimSpace(code)
-	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.totpReplay.spendFor(ws.primaryUsername(), code)
+	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.spendTOTP(ws.primaryUsername(), code)
 }
 
 // totpRequestGate is totpGate in request-shaped form, for the v1 REST router
@@ -140,7 +196,7 @@ func (ws *WebServer) totpRequestGate(r *http.Request) bool {
 		}
 	}
 	code = strings.TrimSpace(code)
-	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.totpReplay.spendFor(ws.primaryUsername(), code)
+	return auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) && ws.spendTOTP(ws.primaryUsername(), code)
 }
 
 // mapGetter adapts a decoded JSON map.
@@ -228,7 +284,7 @@ func (ws *WebServer) handleAuth2FAEnable(w http.ResponseWriter, r *http.Request)
 	// other gated endpoint (login included) in its validity window.
 	code := strings.TrimSpace(body.Get("code"))
 	if pending := ws.authSettings.GetPendingSecret(); pending != "" &&
-		auth.ValidateTOTP(pending, code) && !ws.totpReplay.spendFor(ws.primaryUsername(), code) {
+		auth.ValidateTOTP(pending, code) && !ws.spendTOTP(ws.primaryUsername(), code) {
 		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
@@ -275,7 +331,7 @@ func (ws *WebServer) handleAuth2FADisable(w http.ResponseWriter, r *http.Request
 	if ws.authSettings.TOTPEnabledNow() {
 		code := strings.TrimSpace(body.Get("code"))
 		if code == "" || !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) ||
-			!ws.totpReplay.spendFor(ws.primaryUsername(), code) {
+			!ws.spendTOTP(ws.primaryUsername(), code) {
 			httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}

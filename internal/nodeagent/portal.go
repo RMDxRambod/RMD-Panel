@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -232,7 +233,7 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "body must be JSON {secret, ip?}", "reason": "invalid"})
 		return
 	}
-	tenant, _, lookupErr := p.agent.tenantForToken(token)
+	tenant, lookupClient, lookupErr := p.agent.tenantForToken(token)
 	if lookupErr != nil && !errors.Is(lookupErr, database.ErrClientExpired) {
 		p.agent.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRegister)
 		w.WriteHeader(http.StatusUnauthorized)
@@ -247,6 +248,44 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 	bindIP := strings.TrimSpace(req.IP)
 	if bindIP == "" {
 		bindIP = clientIP
+	}
+	// Gateway-wide duplicate check (round 6), serialised across
+	// tenants. Each tenant's RegisterIP only sees its own database,
+	// so an explicit address already bound under ANOTHER tenant
+	// used to bind here too — gateway routing then saw the address
+	// under two tenants, called it ambiguous and cut the victim
+	// off. The server panel refuses this with 409 (its single DB
+	// sees every account); the node now does the same across its
+	// tenants. Explicit addresses stay allowed (gaming device
+	// behind a different NAT, same as the panel) — only a live
+	// binding elsewhere conflicts. The check runs only after the
+	// secret matches the looked-up record, so a wrong secret still
+	// gets the indistinguishable auth failure from RegisterIP
+	// (which re-verifies the secret inside its transaction).
+	p.agent.portalRegisterMu.Lock()
+	defer p.agent.portalRegisterMu.Unlock()
+	if lookupClient != nil && lookupClient.RegisterSecret != "" &&
+		subtle.ConstantTimeCompare([]byte(lookupClient.RegisterSecret), []byte(strings.TrimSpace(req.Secret))) == 1 {
+		if canonical, nerr := service.NormalizeAllowedIP(bindIP); nerr == nil && canonical != "" {
+			if table := p.agent.table.Load(); table != nil {
+				for _, id := range table.order {
+					other := table.tenants[id]
+					if other == nil {
+						continue
+					}
+					exclude := ""
+					if other == tenant {
+						exclude = lookupClient.ID
+					}
+					if other.clients.IPOwnerLive(canonical, exclude) {
+						p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
+						w.WriteHeader(http.StatusConflict)
+						_ = json.NewEncoder(w).Encode(map[string]string{"error": "This IP address is already registered to another subscription. Contact your provider.", "reason": "conflict"})
+						return
+					}
+				}
+			}
+		}
 	}
 	client, already, err := tenant.clients.RegisterIP(token, req.Secret, bindIP)
 	if err != nil {

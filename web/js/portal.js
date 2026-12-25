@@ -55,7 +55,7 @@
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(function () {
       el.classList.remove('is-shown');
-    }, 2600);
+    }, 1800);
   }
 
   // The clipboard, with a fallback that is not optional here.
@@ -102,6 +102,15 @@
     }
     document.body.removeChild(ta);
     return ok;
+  }
+
+  // Register failures also land in a persistent line under the
+  // form: a toast alone disappears before it is read.
+  function registerError(text) {
+    var el = document.getElementById('register-error');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('is-gone', !text);
   }
 
   function copyFrom(host) {
@@ -188,6 +197,7 @@
     var usedGB = usedMB / 1024;
 
     if (pill) pill.classList.toggle('is-gone', !exceeded);
+    var meter = document.getElementById('traffic-meter');
 
     if (!limitGB || limitGB <= 0) {
       // Same localized word Go painted first (data-unlimited), and
@@ -197,6 +207,7 @@
       if (display) display.textContent = formatBytesUnit(usedBytes) + ' / ' + unlimited;
       if (left) left.textContent = left.getAttribute('data-unlimited') || '';
       if (fill) fill.style.width = '0%';
+      if (meter) meter.setAttribute('aria-valuenow', '0');
       return;
     }
 
@@ -209,6 +220,7 @@
     // "%.2f GB %s" in Go, the same three pieces in the same order here.
     if (left) left.textContent = remaining.toFixed(2) + ' GB ' + (left.getAttribute('data-word') || '');
     if (fill) fill.style.width = percent.toFixed(1) + '%';
+    if (meter) meter.setAttribute('aria-valuenow', percent.toFixed(1));
   }
 
   /* --- The sync button ------------------------------------------------------- */
@@ -224,6 +236,7 @@
     var secretEl = document.getElementById('register-secret');
     var secret = secretEl ? secretEl.value.trim() : '';
     if (!secret) {
+      registerError(msg('register-fail'));
       showToast(msg('register-fail'), 'is-bad');
       if (secretEl) secretEl.focus();
       return;
@@ -269,17 +282,17 @@
           // showing up as a silently empty toast.
           var reason = (r.data && r.data.reason) || '';
           if (reason === 'suspended') {
-            showToast(msg('reason-suspended'), 'is-bad');
+            registerError(msg('reason-suspended')); showToast(msg('reason-suspended'), 'is-bad');
           } else if (reason === 'expired') {
-            showToast(msg('reason-expired'), 'is-bad');
+            registerError(msg('reason-expired')); showToast(msg('reason-expired'), 'is-bad');
           } else if (reason === 'quota') {
-            showToast(msg('reason-quota'), 'is-bad');
+            registerError(msg('reason-quota')); showToast(msg('reason-quota'), 'is-bad');
           } else if (reason === 'conflict') {
-            showToast(msg('reason-conflict'), 'is-bad');
+            registerError(msg('reason-conflict')); showToast(msg('reason-conflict'), 'is-bad');
           } else if (reason === 'invalid') {
-            showToast(msg('reason-invalid'), 'is-bad');
+            registerError(msg('reason-invalid')); showToast(msg('reason-invalid'), 'is-bad');
           } else {
-            showToast(msg('register-denied'), 'is-bad');
+            registerError(msg('register-denied')); showToast(msg('register-denied'), 'is-bad');
           }
           return;
         }
@@ -303,10 +316,17 @@
           Number(r.data.traffic_limit_gb) || 0,
           r.data.quota_exceeded === true
         );
+        registerError('');
+        var pill = document.getElementById('bound-pill');
+        if (pill) {
+          pill.className = 'pill pill-ok';
+          pill.textContent = pill.getAttribute('data-bound') || pill.textContent;
+        }
         showToast(msg('register-ok'), 'is-ok');
         if (secretEl) secretEl.value = '';
       })
       .catch(function () {
+        registerError(msg('register-fail'));
         showToast(msg('register-fail'), 'is-bad');
       })
       .then(function () {

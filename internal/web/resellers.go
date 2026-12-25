@@ -906,13 +906,13 @@ func (ws *WebServer) handleResellerLogin(w http.ResponseWriter, r *http.Request)
 	if err == nil {
 		verifier = reseller.PasswordHash
 	}
-	if ws.kdfGate != nil {
-		ws.kdfGate <- struct{}{}
+	release, acquired := ws.acquireKDF(r.Context())
+	if !acquired {
+		httpx.WriteJSONError(w, http.StatusServiceUnavailable, "Too many authentication attempts; try again shortly")
+		return
 	}
 	ok := crypto.VerifyPassword(verifier, in.Password)
-	if ws.kdfGate != nil {
-		<-ws.kdfGate
-	}
+	release()
 	if err != nil || !ok || !reseller.Enabled {
 		if ws.loginLimiter != nil {
 			ws.loginLimiter.RecordFailure(clientIP)

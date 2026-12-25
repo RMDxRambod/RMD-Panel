@@ -113,7 +113,8 @@ function QpsCard({ fa }: { fa: boolean }) {
         </Space>
       }
     >
-      <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 120, display: 'block' }} preserveAspectRatio="none" aria-label="QPS chart">
+      <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 120, display: 'block' }} preserveAspectRatio="none" role="img"
+        aria-label={fa ? `نمودار نرخ کوئری: آخرین ${last ?? '—'} کوئری بر ثانیه، بیشینه ${max}، وضعیت ${telemetryLabel(state.telemetry)}` : `Query rate chart: latest ${last ?? '—'} qps, peak ${max}, status ${telemetryLabel(state.telemetry)}`}>
         {segments.map((pts, i) =>
           pts.includes(' ') ? (
             <polyline key={i} points={pts} fill="none" stroke="var(--neon, #22d3ee)" strokeWidth="2" />
@@ -213,24 +214,24 @@ export default function Overview() {
             title={t('overview.activeUsersTitle')}
             value={clients.data ? String(activeCount) : '—'}
             loading={clients.isLoading}
-            sub={!clients.data ? '—' : expiredCount > 0 ? t('overview.expiredUsers', { n: expiredCount }) : t('overview.users')}
+            sub={!clients.data ? '—' : t('overview.expiredUsers', { n: expiredCount })}
           />
         </Col>
         <Col xs={12} xl={6}>
-          <StatCard title={t('overview.totalUsage')} value={clients.data ? formatBytes(totalUsed) : '—'} loading={clients.isLoading} sub={t('overview.users')} />
+          <StatCard title={t('overview.totalUsage')} value={clients.data ? formatBytes(totalUsed) : '—'} loading={clients.isLoading} sub={clients.data && userCount ? `${formatBytes(totalUsed / userCount)} / ${t('overview.users')}` : '—'} />
         </Col>
         <Col xs={12} xl={6}>
           <StatCard
             title={t('overview.bot')}
-            value={bot.data ? (bot.data.enabled ? t('overview.botOn') : t('overview.botOff')) : '—'}
+            value={bot.data ? (!bot.data.enabled ? t('overview.botOff') : !bot.data.has_token ? t('overview.botNoToken') : bot.data.webhook_connected ? t('overview.botOn') : t('overview.botNotConnected')) : '—'}
             loading={bot.isLoading}
             sub={
               isAdmin && bot.data ? (
-                <a onClick={() => nav('/settings?tab=bot')} style={{ color: 'inherit', textDecoration: 'underline', textUnderlineOffset: 3 }}>
+                <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={() => nav('/settings?tab=bot')}>
                   {botName ? `@${botName.replace(/^@/, '')}` : t('overview.botSettings')}
-                </a>
+                </Button>
               ) : (
-                t('overview.users')
+                bot.data?.webhook_connected ? t('overview.botConnected') : t('overview.botSettings')
               )
             }
           />
@@ -274,7 +275,7 @@ export default function Overview() {
             pagination={false}
             dataSource={recent}
             scroll={{ x: 'max-content' }}
-            onRow={() => ({ onClick: () => nav('/clients'), style: { cursor: 'pointer' } })}
+            onRow={(c) => ({ onClick: () => nav(`/clients?q=${encodeURIComponent(c.name)}`), style: { cursor: 'pointer' } })}
             columns={[
               {
                 title: t('clients.colName'),

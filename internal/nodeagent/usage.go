@@ -41,6 +41,12 @@ type tenantUsageLedger struct {
 	months    map[string]uint64
 	pending   uint64
 	lastFlush time.Time
+	// lastAttempt/flushFailures drive the retry backoff after a
+	// failed flush (full/broken disk): without them the
+	// pending>=1MiB branch in add() retried a full write+fsync
+	// under the mutex on every relayed packet/report.
+	lastAttempt   time.Time
+	flushFailures int
 	// broken: the on-disk ledger was unreadable/invalid. It is
 	// preserved untouched (never overwritten with a fresh zero
 	// ledger, which would reset the tenant's cap accounting);
@@ -130,7 +136,8 @@ func (l *tenantUsageLedger) add(delta uint64) {
 	// Flush at most every few seconds (or per megabyte) so a busy relay
 	// does not rewrite the file per packet, while a crash loses only a
 	// few seconds of accounting.
-	if l.pending >= 1<<20 || now.Sub(l.lastFlush) >= 5*time.Second {
+	if (l.pending >= 1<<20 || now.Sub(l.lastFlush) >= 5*time.Second) &&
+		l.flushDueLocked(now) {
 		_ = l.flushLocked(now)
 	}
 }
@@ -159,7 +166,7 @@ func (l *tenantUsageLedger) snapshotAndFlush() usageSnapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	if l.pending > 0 {
+	if l.pending > 0 && l.flushDueLocked(now) {
 		_ = l.flushLocked(now)
 	}
 	return usageSnapshot{
@@ -169,6 +176,8 @@ func (l *tenantUsageLedger) snapshotAndFlush() usageSnapshot {
 	}
 }
 
+// flush is the close/shutdown path: one final attempt is made even
+// inside the retry backoff window.
 func (l *tenantUsageLedger) flush() {
 	if l == nil {
 		return
@@ -180,8 +189,29 @@ func (l *tenantUsageLedger) flush() {
 	}
 }
 
+// flushDueLocked reports whether a (non-final) flush may be attempted
+// now: after a failure the next attempt waits out an exponential
+// backoff measured from the last ATTEMPT, so a full disk cannot turn
+// every packet/report into a write+fsync under the mutex.
+func (l *tenantUsageLedger) flushDueLocked(now time.Time) bool {
+	if l.flushFailures == 0 || l.lastAttempt.IsZero() {
+		return true
+	}
+	shift := l.flushFailures - 1
+	if shift > 6 {
+		shift = 6
+	}
+	backoff := 5 * time.Second << shift
+	if backoff > 5*time.Minute {
+		backoff = 5 * time.Minute
+	}
+	return !now.Before(l.lastAttempt.Add(backoff))
+}
+
 func (l *tenantUsageLedger) flushLocked(now time.Time) error {
+	l.lastAttempt = now
 	if l.broken {
+		l.flushFailures++
 		// Never overwrite the preserved corrupt ledger with this
 		// run's partial totals. Back off so add() does not retry
 		// the write per packet.
@@ -210,15 +240,19 @@ func (l *tenantUsageLedger) flushLocked(now time.Time) error {
 		UpdatedAt:  now.Unix(),
 	}, "", "  ")
 	if err != nil {
+		l.flushFailures++
 		return err
 	}
 	if err := writeFileAtomic0600(l.path, append(data, '\n')); err != nil {
-		// Back off: without this, a failing flush (full disk)
-		// retries a full file write on every relayed packet.
+		// Back off (flushDueLocked, from lastAttempt): without
+		// this, a failing flush (full disk) retries a full file
+		// write+fsync on every relayed packet and report.
+		l.flushFailures++
 		l.lastFlush = now
 		return err
 	}
 	l.pending = 0
 	l.lastFlush = now
+	l.flushFailures = 0
 	return nil
 }

@@ -1,3 +1,18 @@
+# RMD PANEL v1.0.48
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.48
+
+- **اصلاح rollback اشتباه آپدیت پنل سرور**: باینری پیش از bind پورت، صدور گواهی را هم‌زمان انجام می‌دهد (IP تا ۹۰ ثانیه، دامنه تا ۵ دقیقه) و health قدیمی نصب‌کننده فقط حدود ۲۰ ثانیه صبر می‌کرد؛ روی سرور کم‌منبع آپدیت سالم rollback می‌شد. health حالا تا ۳۹۰ ثانیه با پروب پورت واقعی DB و هر دو loopback و scheme صبر می‌کند و روی unit مرده سریع شکست می‌خورد.
+- **دور ششم ممیزی**: نصب تازهٔ ناتمام بن‌بست نمی‌شود، آپدیت/rollback داخل پنل روی نصب غیرروت با helper روت محدود کار می‌کند، staged نود بعد قطع برق اعمال می‌شود و منطقش به Go یکی شد، بکاپ نود snapshot کامل با marker است و بکاپ ناقص روی کانفیگ سالم برنمی‌گردد، flock و تایم‌اوت دانلود نصب‌کننده‌ها، تعویض دامنه/IP صادقانه پروب می‌شود.
+- **هاست**: بیلینگ heartbeat واقعاً commit می‌شود، SSRF درگاه‌های Aban/Residesh بسته شد، بکاپ مرکزی بزرگ قابل restore و پیش ارسال verify می‌شود، آپدیت هاست اتمیک و journalدار شد، race migration، فرم IP، زبان دامنه نماینده، TOTP اتمیک و lockout reauth، ماسک کد تخفیف برای viewer/operator، بیلینگ sweep-line و دفتر روزانه، وبهوک deadline کلی، broadcast نرخ‌محدود.
+- **سرور و نود**: rate limiter API دیگر O(N²) نیست، RegisterIP تراکنشی شد، ثبت IP cross-tenant رد می‌شود، heartbeat سبک بدون snapshot تکراری، broadcast صف و worker جدا، بودجه سراسری tenantها، سقف اتصال HTTP و صف KDF محدود، TOTP مدیر اضافه پایدار، سقف بکاپ یکدست و snapshot پیش restore، لاگ مسیر داغ نمونه‌برداری، وضعیت سرورها در ربات و مینی‌اپ فقط آنلاین/آفلاین.
+- **خریدار و دسترسی‌پذیری**: pillهای پورتال واقعی شدند، مینی‌اپ سرور بن‌بست پرداخت و تمدید خاموش ندارد و انگلیسی کامل شد، نشت برند صفحه API ثبت IP بسته شد، نئون و تم پورتال واقعی و خانواده‌های تم CSS متمایز دارند، کنتراست دکمه اصلی، کیبورد/فوکوس/ARIA فرانت و مینی‌اپ و پنل هاست.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.48: sixth audit round. Fixes false update rollback on low-resource servers (certificate issuance blocks the panel listener while the old health check waited only ~20s; now up to 390s probing the real DB port), fresh-install dead ends, non-root in-panel update helper, node staged update after power loss, complete node backup snapshots, host heartbeat billing commit, gateway SSRF, large central backup restore, atomic host update, transactional RegisterIP, lightweight heartbeat, broadcast worker, global tenant budgets, HTTP/KDF limits, persistent TOTP spend, honest portal status pills, mini-app payment/renew dead ends and full English, brand leaks, real theme families, contrast and keyboard/focus/ARIA. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.47
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

@@ -333,6 +333,9 @@ func (a *Agent) stageUpdate(ctx context.Context,
 		a.cfg.stagedUpdateBinary()); err != nil {
 		return "", err
 	}
+	if err := syncDir(a.cfg.DataDir); err != nil {
+		return "", err
+	}
 	meta, _ := json.Marshal(stagedUpdate{
 		Version: d.Version, SHA256: want,
 		StagedAt: time.Now().Unix(), IssuedAt: d.IssuedAt})

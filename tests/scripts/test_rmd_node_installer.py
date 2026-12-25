@@ -28,6 +28,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -119,8 +120,54 @@ class FakeServer:
             'tcp LISTEN 0 4096 127.0.0.1:8000 0.0.0.0:* users:(("other-panel",pid=333,fd=5))',
         ])
         self.fake_binary = self.base / "fake-rmd-node"
-        write(self.fake_binary,
-              '#!/bin/sh\necho "rmd-node fake 1.0.0"\n')
+        # The fake binary also simulates `node apply-staged-update`
+        # (the Go applier the installer now delegates to): verify
+        # staged checksum, snapshot .prev, swap, restart the unit
+        # via the systemctl stub, roll back on failed restart, and
+        # re-pin the root checksum record. Paths derive from the
+        # -config location so the fake root is never escaped.
+        write(self.fake_binary, """#!/bin/sh
+if [ "$1" = "node" ] && [ "$2" = "apply-staged-update" ]; then
+  shift 2
+  config=""; unit=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -config) config="$2"; shift 2 ;;
+      -unit) unit="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  inst=$(dirname "$config")
+  name=$(basename "$inst" | sed 's/^rmd-node-//')
+  etc="$inst/../../etc/rmd-node-$name"
+  meta="$inst/data/update-staged.json"
+  staged="$inst/data/rmd-node.update"
+  bin="$inst/bin/rmd-node"
+  [ -f "$meta" ] || exit 0
+  want=$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\\([0-9a-f]*\\)".*/\\1/p' "$meta" | head -n 1)
+  got=$(sha256sum "$staged" | awk '{print $1}')
+  if [ "$got" != "$want" ]; then
+    echo "staged update checksum mismatch want=$want got=$got meta=$meta staged=$staged" >&2; exit 1
+  fi
+  cp -f "$bin" "$bin.prev" && chmod 0755 "$bin.prev" || exit 1
+  cp -f "$staged" "$bin.new" && chmod 0755 "$bin.new" || exit 1
+  mv -f "$bin.new" "$bin"
+  if systemctl restart "$unit" && systemctl is-active --quiet "$unit"; then
+    sha256sum "$bin" | awk '{print $1}' > "$etc/binary.sha256"
+    cp -f "$meta" "$inst/data/update-applied.json"
+    rm -f "$staged" "$meta"
+    exit 0
+  fi
+  cp -f "$meta" "$inst/data/update-failed.json" 2>/dev/null || true
+  mv -f "$bin.prev" "$bin"
+  sha256sum "$bin" | awk '{print $1}' > "$etc/binary.sha256"
+  systemctl restart "$unit" || true
+  mv -f "$meta" "$meta.failed" 2>/dev/null || true
+  echo "update failed health check and was rolled back" >&2
+  exit 1
+fi
+echo "rmd-node fake 1.0.0"
+""")
         self._stubs()
 
     # -- fixtures ---------------------------------------------------------
@@ -1428,7 +1475,7 @@ class UpdateUninstallTest(InstallerTestCase):
             payload.encode()).hexdigest()
         write(inst / "data/update-staged.json",
               json.dumps({"version": "9.9.9", "sha256": digest,
-                          "staged_at": 1}))
+                          "staged_at": int(time.time())}))
         return inst
 
     def test_staged_update_apply_via_restart(self):

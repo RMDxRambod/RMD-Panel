@@ -22,6 +22,7 @@ parser.add_argument('archive', type=Path, help='whiteprivatedns-backup-*.tar.gz 
 parser.add_argument('--yes', '-y', action='store_true', help='confirm replacement without a prompt; current data is still backed up')
 parser.add_argument('--check', action='store_true', help='validate archive layout without changing files or stopping the service')
 parser.add_argument('--data-dir', type=Path, help='data-only restore to an existing disposable/offline directory; no service control')
+parser.add_argument('--rmd-panel', action='store_true', help='restore into the RMD PANEL install (/opt/rmd-panel, service rmd-panel) instead of the legacy /opt/whiteprivatedns layout; auto-detected when only that install exists')
 args = parser.parse_args()
 NAMES = ('config.json', 'data.db', 'master.key', 'certs')
 MAX_BYTES = 2 * 1024**3
@@ -146,9 +147,25 @@ def run():
         if args.check:
             return
         data_only = args.data_dir is not None
-        target = Path(os.path.abspath(args.data_dir or '/opt/whiteprivatedns'))
-        if data_only and target == Path('/opt/whiteprivatedns'):
-            fail('Use the default mode for /opt/whiteprivatedns so its service is stopped safely.')
+        # RMD PANEL installs live in /opt/rmd-panel with service
+        # rmd-panel running as the unprivileged rmd-panel user;
+        # the legacy layout is /opt/whiteprivatedns. An rmd backup
+        # (config.json/data.db/master.key[/certs]) must restore
+        # into the layout that actually exists, with ownership
+        # the service user can read.
+        rmd_target = Path('/opt/rmd-panel')
+        legacy_target = Path('/opt/whiteprivatedns')
+        use_rmd = args.rmd_panel or (
+            not data_only
+            and (rmd_target / 'rmd-panel').is_file()
+            and not (legacy_target / 'whiteprivatedns').is_file())
+        service = 'rmd-panel' if use_rmd else 'whiteprivatedns'
+        binary = 'rmd-panel' if use_rmd else 'whiteprivatedns'
+        target = Path(os.path.abspath(
+            args.data_dir or (rmd_target if use_rmd else legacy_target)))
+        if data_only and target in (legacy_target, rmd_target):
+            fail('Use the default mode for ' + str(target)
+                 + ' so its service is stopped safely.')
         if not data_only and os.geteuid() != 0:
             fail('Run with sudo or as root.')
         if target == Path('/') or not target.is_dir():
@@ -156,7 +173,7 @@ def run():
         for ancestor in (target, *target.parents):
             if ancestor.is_symlink():
                 fail('Restore directory and its parents must not be symlinks.')
-        journal = target.parent / ".whiteprivatedns-restore-journal.json"
+        journal = target.parent / ("." + target.name + "-restore-journal.json")
         if journal.exists() or journal.is_symlink():
             fail("A previous restore journal exists at " + str(journal)
                  + "; a restore may have been interrupted mid-swap. "
@@ -175,11 +192,11 @@ def run():
                 if (name == 'certs') != path.is_dir():
                     fail('Destination has an unexpected file type.')
         if not data_only:
-            if not (target / 'whiteprivatedns').is_file():
-                fail('Install the WhitePrivateDns binary before restoring.')
-            state = subprocess.check_output(['systemctl', 'show', 'whiteprivatedns', '--property=LoadState', '--value'], text=True).strip()
+            if not (target / binary).is_file():
+                fail('Install the ' + binary + ' binary before restoring.')
+            state = subprocess.check_output(['systemctl', 'show', service, '--property=LoadState', '--value'], text=True).strip()
             if state != 'loaded':
-                fail('Install the WhitePrivateDns systemd service before restoring.')
+                fail('Install the ' + service + ' systemd service before restoring.')
         print('Target: ' + str(target), flush=True)
         print('Replaces archived data and settings. Missing optional config/certs are left unchanged.', flush=True)
         if data_only:
@@ -199,11 +216,19 @@ def run():
             incoming = work / 'incoming'
             shutil.copytree(staged, incoming)
             private_tree(incoming)
+            if os.geteuid() == 0:
+                # Restored files must belong to the service user
+                # (the target dir owner), not root: the RMD daemon
+                # runs unprivileged and 0600 root-owned data.db /
+                # master.key would be unreadable after restore.
+                owner = target.stat()
+                for path in [incoming, *incoming.rglob('*')]:
+                    os.chown(path, owner.st_uid, owner.st_gid)
             original = work / 'original'
             original.mkdir(mode=0o700)
             if not data_only:
-                subprocess.run(['systemctl', 'stop', 'whiteprivatedns'], check=True)
-                state = subprocess.check_output(['systemctl', 'show', 'whiteprivatedns', '--property=ActiveState', '--value'], text=True).strip()
+                subprocess.run(['systemctl', 'stop', service], check=True)
+                state = subprocess.check_output(['systemctl', 'show', service, '--property=ActiveState', '--value'], text=True).strip()
                 if state not in ('inactive', 'failed'):
                     fail('Service did not stop; no data was replaced.')
             backup_dir = target.parent if data_only else Path('/root')
@@ -214,6 +239,9 @@ def run():
                     if (target / name).exists():
                         out.add(target / name, arcname=name)
             os.chmod(backup, 0o600)
+            with open(backup, 'rb') as fh:
+                os.fsync(fh.fileno())
+            fsync_dir(Path(backup_dir))
             with tarfile.open(backup, 'r:gz') as check:
                 for member in check:
                     if member.isfile():
@@ -271,7 +299,7 @@ def run():
             fsync_dir(journal.parent)
         print('Restore complete. Database and key were both restored; retain backups until the application has been checked.')
         if not data_only:
-            print('WhitePrivateDns is STOPPED. Check restored domains, ports and firewall rules, then run: systemctl start whiteprivatedns')
+            print(service + ' is STOPPED. Check restored domains, ports and firewall rules, then run: systemctl start ' + service)
             print('Restored credentials and panel path replace those from the fresh installation.')
         print('Keep the original archive and the pre-restore backup private.')
 
@@ -285,6 +313,6 @@ try:
     run()
 except (Exception, KeyboardInterrupt) as exc:
     print('Restore failed: ' + str(exc), file=sys.stderr)
-    print('If service shutdown was reached, WhitePrivateDns remains stopped. Do not start it until the error is resolved.', file=sys.stderr)
+    print('If service shutdown was reached, the panel service remains stopped. Do not start it until the error is resolved.', file=sys.stderr)
     sys.exit(1)
 PY

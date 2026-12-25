@@ -106,7 +106,7 @@ function AdvancedSettings({ sub, onSub }: { sub: AdvancedTab | null; onSub: (k: 
         <Button type="text" icon={<ArrowLeftOutlined />} onClick={() => onSub(null)} style={{ paddingInline: 4 }}>
           {t('settings.tabs.advanced')}
         </Button>
-        <Typography.Title level={5} style={{ margin: 0, fontSize: 16 }}>
+        <Typography.Title level={2} style={{ margin: 0, fontSize: 16 }}>
           {sub === 'apiguide' ? t('settings.apiGuide') : sub === 'stats' ? t('settings.tabs.stats') : t(`settings.tabs.${sub}`)}
         </Typography.Title>
         {panes[sub]}

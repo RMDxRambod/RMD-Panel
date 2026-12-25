@@ -82,12 +82,76 @@ func (ws *WebServer) saveThemes(st themesState) error {
 	return ws.db.SetSetting(themesSettingKey, st)
 }
 
-// themeCSSFor renders a built-in style into the portal's CSS
-// variables (web/css/portal.css).
+// themeCSSFor renders a built-in style into EVERY variable
+// portal.css consumes, derived from the five base colours, so a
+// light theme never inherits dark-theme leftovers (sunken, lines,
+// shadows, washes, status colours) that made it unreadable.
+// --on-accent follows the accent luminance. The family adds real
+// layout CSS (glass blur, terminal mono, big-card scale, sidebar
+// width, tab pills, gaming glow, clock emphasis, minimal flat),
+// not just a colour swap under a layout name.
 func themeCSSFor(st themeStyle) string {
-	return fmt.Sprintf(`:root{--bg:%s;--panel:%s;--panel-solid:%s;--panel-strong:%s;--sunken:%s;--ink:%s;--ink-dim:%s;--cyan:%s;--line:%s}
-.card,.panel{border-radius:%s}`,
-		st.BG, st.Card, st.Card, st.Card, st.BG, st.FG, st.Muted, st.Accent, st.Muted, st.Radius)
+	light := onAccentFor(st.BG) == "#041016"
+	green, red, amber := "#34d399", "#fb7185", "#fbbf24"
+	shadow, toastShadow := "0 10px 34px rgba(0,0,0,.45)", "0 12px 30px rgba(0,0,0,.5)"
+	if light {
+		green, red, amber = "#047857", "#be123c", "#a16207"
+		shadow, toastShadow = "0 8px 26px rgba(15,23,42,.12)", "0 12px 30px rgba(15,23,42,.22)"
+	}
+	mix := func(c, with string, pct int) string {
+		return fmt.Sprintf("color-mix(in srgb,%s %d%%,%s)", c, pct, with)
+	}
+	vars := []string{
+		"--bg:" + st.BG,
+		"--panel:" + st.Card,
+		"--panel-solid:" + mix(st.Card, st.BG, 82),
+		"--panel-strong:" + mix(st.Card, st.FG, 88),
+		"--sunken:" + mix(st.BG, st.FG, 92),
+		"--sunken-hover:" + mix(st.BG, st.FG, 86),
+		"--sunken-soft:" + mix(st.BG, "transparent", 72),
+		"--line:" + mix(st.Accent, "transparent", 34),
+		"--line-soft:" + mix(st.Muted, "transparent", 30),
+		"--ink:" + st.FG,
+		"--ink-dim:" + st.Muted,
+		"--ink-faint:" + mix(st.Muted, st.BG, 78),
+		"--ink-body:" + mix(st.FG, st.BG, 86),
+		"--cyan:" + st.Accent,
+		"--cyan-deep:" + mix(st.Accent, "black", 68),
+		"--green:" + green,
+		"--red:" + red,
+		"--amber:" + amber,
+		"--on-accent:" + onAccentFor(st.Accent),
+		"--card-shadow:" + shadow,
+		"--toast-shadow:" + toastShadow,
+		"--wash-top:" + mix(st.Accent, "transparent", 20),
+		"--wash-from:" + mix(st.BG, "transparent", 55),
+		"--wash-to:" + mix(st.BG, st.Accent, 92),
+		"--btn-face:" + mix(st.FG, "transparent", 8),
+		"--chip-face:" + mix(st.FG, "transparent", 12),
+		"--radius:" + st.Radius,
+		"--radius-sm:calc(" + st.Radius + " * .66)",
+		"--radius-xs:calc(" + st.Radius + " * .44)",
+	}
+	css := ":root{" + strings.Join(vars, ";") + "}\n.card,.panel{border-radius:" + st.Radius + "}\n"
+	switch st.Family {
+	case "glass":
+		css += ".card{-webkit-backdrop-filter:blur(20px) saturate(1.5);backdrop-filter:blur(20px) saturate(1.5);border-color:var(--line)}\n.topbar{position:sticky;top:.75rem;z-index:5}\n"
+	case "tabs":
+		css += ".hd-title{background:var(--chip-face);border:1px solid var(--line);border-radius:999px;padding:.2rem .7rem}\n.guide-summary{border-radius:var(--radius-sm)}\n.card{border-top:3px solid var(--cyan)}\n"
+	case "gaming":
+		css += ".card{border-color:var(--line);box-shadow:0 0 22px " + mix(st.Accent, "transparent", 28) + "}\n.title{text-transform:uppercase}\n.chip{border-color:var(--cyan)}\n.btn-primary{box-shadow:0 0 16px " + mix(st.Accent, "transparent", 45) + "}\n"
+	case "minimal":
+		css += ".card{box-shadow:none;border-color:var(--line-soft)}\n.portal{background-image:none}\n.btn,.copy-card{box-shadow:none}\n"
+	case "terminal":
+		css += ".portal,.title,.hd-title,.value-lg{font-family:var(--font-mono)}\n.card{border-style:dashed;box-shadow:none}\n.portal{background-image:repeating-linear-gradient(0deg,transparent 0 3px," + mix(st.Accent, "transparent", 5) + " 3px 4px)}\n"
+	case "clock":
+		css += ".count-num{font-size:30px}\n.count-cell{padding:1rem .25rem;border-color:var(--line)}\n.count-inf{font-size:20px;padding:1.4rem}\n"
+	case "bigcard":
+		css += ".wrap{max-width:640px}\n.card{padding:1.6rem;gap:1.1rem}\n.title{font-size:24px}\n.value-lg{font-size:26px}\n"
+	case "sidebar":
+		css += "@media(min-width:720px){.wrap{max-width:1020px}.topbar{position:sticky;top:0;z-index:5}.grid2{grid-template-columns:1fr 1.4fr}}\n.hd{border-bottom:2px solid var(--line)}\n"
+	}
+	return css
 }
 
 func (ws *WebServer) applyThemeCSS(css string) error {
@@ -181,7 +245,7 @@ func (ws *WebServer) resellerThemeCSS(reseller *database.Reseller) string {
 		return SanitizeThemeCSS(css)
 	}
 	if bg := normalizeNeon(reseller.SubBgColor); bg != "" {
-		return ":root{--bg:" + bg + ";--sunken:" + bg + "}"
+		return ":root{--bg:" + bg + ";--sunken:color-mix(in srgb," + bg + " 92%,white);--sunken-hover:color-mix(in srgb," + bg + " 86%,white);--wash-to:" + bg + "}"
 	}
 	return ""
 }

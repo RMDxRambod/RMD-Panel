@@ -1,4 +1,4 @@
-import { App, Button, Card, ColorPicker, Input, Select, Typography } from 'antd'
+import { Alert, App, Button, Card, ColorPicker, Input, Select, Typography } from 'antd'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -6,7 +6,7 @@ import { post } from '../../../api/client'
 import type { PanelBrand } from '../../../api/types'
 import { errText, usePanelBrand, useSeedOnStoredChange } from '../../../lib/panel'
 import { LoadError } from '../../../components/ui'
-import { useMode } from '../../../theme'
+import { contrastRatio, useMode } from '../../../theme'
 
 // Panel branding: neon colour, slogan, language (Settings > General / Brand).
 export default function BrandSection() {
@@ -15,7 +15,7 @@ export default function BrandSection() {
   const L = (en: string, faText: string) => (fa ? faText : en)
   const { message } = App.useApp()
   const qc = useQueryClient()
-  const { applyBrand } = useMode()
+  const { applyBrand, mode } = useMode()
   const brand = usePanelBrand()
   const [neon, setNeon] = useState('#22d3ee')
   const [slogan, setSlogan] = useState('')
@@ -52,6 +52,11 @@ export default function BrandSection() {
               {L('Default', 'پیش‌فرض')}: {brand.data?.default_neon_color}
             </Typography.Text>
           </div>
+          {contrastRatio(neon, mode === 'light' ? '#ffffff' : '#0b0d10') < 3 && (
+            <Alert type="warning" showIcon style={{ marginTop: 10 }}
+              title={L('Low contrast neon: links and selected items may be hard to read in this theme. The panel darkens/lightens link colour automatically, but a stronger neon reads better.',
+                'نئون کم‌کنتراست است: لینک و مورد انتخاب‌شده در این تم سخت خوانده می‌شود. پنل رنگ لینک را خودکار تنظیم می‌کند، ولی نئون پررنگ‌تر خواناتر است.')} />
+          )}
         </div>
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{L('Slogan', 'شعار')}</Typography.Text>

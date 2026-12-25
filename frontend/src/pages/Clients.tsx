@@ -25,6 +25,7 @@ import { fmtDate, fmtDateTime, fmtNum } from '../lib/locale'
 import CopyButton from '../components/CopyButton'
 import { useMode } from '../theme'
 import ClientFormModal from './clients/ClientFormModal'
+import { KNOWN, NON_GAMING_KEYS } from './policyMeta'
 import { copyText, expiryDate, formatBytes, isProbablyIP, lastSeenDate, linksFor, statusOf, type Links, type Status } from './clients/helpers'
 
 // Clean users page: title, search, one status filter, one primary
@@ -149,7 +150,7 @@ function RowMenu({ c, a }: { c: ClientRow; a: Actions }) {
         ],
       }}
     >
-      <Button type="text" icon={<MoreOutlined style={{ fontSize: 18 }} />} aria-label={t('clients.colActions')} />
+      <Button type="text" icon={<MoreOutlined style={{ fontSize: 18 }} />} aria-label={`${t('clients.colActions')}: ${c.name}`} />
     </Dropdown>
   )
 }
@@ -171,7 +172,7 @@ function DetailsModal({ c, onClose }: { c: ClientRow | null; onClose: () => void
           </Descriptions.Item>
           {c.token ? (
             <Descriptions.Item label={t('clients.slug')}>
-              <span dir="ltr"><Typography.Text code style={{ fontSize: 12 }}>{c.token}</Typography.Text> {!readOnly && <CopyButton text={c.token} />}</span>
+              <span dir="ltr"><Typography.Text code style={{ fontSize: 12 }}>{c.token}</Typography.Text> {!readOnly && <CopyButton text={c.token} name={t('clients.slug')} />}</span>
             </Descriptions.Item>
           ) : null}
           <Descriptions.Item label={t('clients.colProfile')}>{profileLabel(c.profile_plan, i18n.language === 'fa')}</Descriptions.Item>
@@ -187,13 +188,18 @@ function DetailsModal({ c, onClose }: { c: ClientRow | null; onClose: () => void
           </Descriptions.Item>
           <Descriptions.Item label={t('clients.colQueries')}>{fmtNum(i18n.language === 'fa', c.total_queries)}</Descriptions.Item>
           <Descriptions.Item label={t('clients.colSeen')}>{seen ? fmtDateTime(i18n.language === 'fa', seen) : t('clients.never')}</Descriptions.Item>
-          {c.custom_policies?.length ? (
-            <Descriptions.Item label={t('clients.fPolicies')}>{c.custom_policies.join(', ')}</Descriptions.Item>
-          ) : null}
+          {(() => {
+            const shown = (c.custom_policies ?? []).filter((k) => KNOWN.has(k) && !NON_GAMING_KEYS.has(k))
+            return shown.length ? (
+              <Descriptions.Item label={t('clients.fPolicies')}>
+                {shown.map((k) => t(`policies.preset.${k.replace('enable_', '')}.name`, { defaultValue: k.replace('enable_', '') })).join('، ')}
+              </Descriptions.Item>
+            ) : null
+          })()}
           {c.note ? <Descriptions.Item label={t('clients.fNote')}>{c.note}</Descriptions.Item> : null}
           {c.uuid ? (
             <Descriptions.Item label="UUID">
-              <span dir="ltr"><Typography.Text code style={{ fontSize: 12 }}>{c.uuid}</Typography.Text> {!readOnly && <CopyButton text={c.uuid} />}</span>
+              <span dir="ltr"><Typography.Text code style={{ fontSize: 12 }}>{c.uuid}</Typography.Text> {!readOnly && <CopyButton text={c.uuid} name="UUID" />}</span>
             </Descriptions.Item>
           ) : null}
         </Descriptions>
@@ -360,10 +366,23 @@ export default function Clients() {
     toggle: (c) => {
       if (act.isPending) return
       const fresh = all.find((x) => x.id === c.id) ?? c
-      act.mutate({ path: '/api/clients/toggle', body: { id: fresh.id, enabled: !fresh.enabled }, ok: fresh.enabled ? t('clients.toggledOff') : t('clients.toggledOn') })
+      const run = () => act.mutate({ path: '/api/clients/toggle', body: { id: fresh.id, enabled: !fresh.enabled }, ok: fresh.enabled ? t('clients.toggledOff') : t('clients.toggledOn') })
+      if (!fresh.enabled) return run()
+      modal.confirm({
+        title: `${t('clients.disable')}: ${fresh.name}`,
+        content: i18n.language === 'fa' ? 'دسترسی این کاربر قطع می‌شود تا دوباره فعالش کنید.' : 'This user loses access until re-enabled.',
+        okText: t('clients.disable'), okButtonProps: { danger: true }, cancelText: t('common.cancel'),
+        onOk: run,
+      })
     },
     renew: (c) => {
-      if (!act.isPending) act.mutate({ path: '/api/clients/renew', body: { id: c.id, extend_days: 30 }, ok: t('clients.renewed') })
+      if (act.isPending) return
+      modal.confirm({
+        title: `${t('clients.renew')}: ${c.name}`,
+        content: i18n.language === 'fa' ? '۳۰ روز به اشتراک اضافه می‌شود.' : '30 days are added to the subscription.',
+        okText: t('clients.renew'), cancelText: t('common.cancel'),
+        onOk: () => act.mutateAsync({ path: '/api/clients/renew', body: { id: c.id, extend_days: 30 }, ok: t('clients.renewed') }),
+      })
     },
     remove: (c) =>
       modal.confirm({
@@ -424,6 +443,7 @@ export default function Clients() {
 
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <Input
+          type="search"
           allowClear
           prefix={<SearchOutlined style={{ opacity: 0.5 }} />}
           placeholder={t('clients.search')}
@@ -539,7 +559,7 @@ export default function Clients() {
               {created.token ? (
                 <>
                   <Typography.Text type="secondary">{t('clients.slug')}</Typography.Text>
-                  <span dir="ltr"><Typography.Text code>{created.token}</Typography.Text> <CopyButton text={created.token} /></span>
+                  <span dir="ltr"><Typography.Text code>{created.token}</Typography.Text> <CopyButton text={created.token} name={t('clients.slug')} /></span>
                 </>
               ) : null}
               <Space wrap>

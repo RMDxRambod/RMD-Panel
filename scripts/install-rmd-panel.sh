@@ -50,6 +50,22 @@ UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 # آنجا symlink بکارد تا cp روت روی data.db/config بنویسد، یا محتوای
 # جعلی بگذارد تا rollback آن را به‌عنوان یونیت روت نصب کند.
 PREV_UNIT_FILE="${ENV_DIR}/rmd-panel.unit.prev"
+# Root update helper (in-panel update/rollback for the non-root
+# daemon): root-owned script + systemd path/service units. The
+# daemon only drops a validated-tag request file in INSTALL_DIR;
+# the helper downloads and checksum-verifies the official
+# installer for that tag and runs it as root.
+UPDATE_HELPER_FILE="${ENV_DIR}/apply-update.sh"
+UPDATE_PATH_UNIT_FILE="/etc/systemd/system/rmd-panel-update.path"
+UPDATE_SERVICE_UNIT_FILE="/etc/systemd/system/rmd-panel-update.service"
+UPDATE_REQUEST_FILE="${INSTALL_DIR}/.update-request.json"
+# Fresh-install incomplete marker (root-only ENV_DIR): written
+# before the first config/data creation of a fresh install and
+# removed once health checks pass, so even SIGKILL/power loss
+# mid-install leaves a rerun able to clean exactly the files
+# that attempt created instead of hitting the data guard.
+FRESH_MARKER="${ENV_DIR}/.fresh-install-incomplete"
+HAD_UPDATE_UNITS=0
 # وضعیت گواهی IP را خود باینری اینجا می‌نویسد (قرارداد ثابت با باینری):
 # ip, state (valid|pending|failed|disabled), https, not_after,
 # last_attempt_at, last_error_fa, next_retry_at. گواهی کنارش <IP>.crt است.
@@ -76,6 +92,8 @@ RELEASE_SHA256=""
 
 TMP_BIN=""
 BACKUP_DIR=""
+EXPLICIT_IP=0
+[ "${IP_MODE}" = "1" ] && EXPLICIT_IP=1
 GENERATED_ADMIN_PASSWORD=""
 PANEL_PORT=""
 FRESH_INSTALL=0
@@ -115,6 +133,39 @@ TXN_ARMED=0
 TXN_WAS_ACTIVE=0
 arm_txn() { TXN_ARMED=1; }
 disarm_txn() { TXN_ARMED=0; }
+# Remove exactly what a failed FRESH install created (data.db,
+# master.key, certs, config, binary, unit, update units when they
+# did not pre-exist) so a rerun starts clean instead of hitting
+# the "config missing but data exists" guard. Files recorded as
+# pre-existing in the fresh marker are kept.
+cleanup_fresh_install() {
+    stop_verified "${SERVICE_NAME}" || true
+    systemctl disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    systemctl stop rmd-panel-update.path >/dev/null 2>&1 || true
+    rm -f "${UNIT_FILE}" "${INSTALL_DIR}/rmd-panel" \
+          "${INSTALL_DIR}/rmd-panel.prev" \
+          "${INSTALL_DIR}/default-node.desired" \
+          "${UPDATE_REQUEST_FILE}"
+    if [ "${HAD_UPDATE_UNITS:-0}" != "1" ]; then
+        systemctl disable rmd-panel-update.path \
+            rmd-panel-update.service >/dev/null 2>&1 || true
+        rm -f "${UPDATE_PATH_UNIT_FILE}" \
+              "${UPDATE_SERVICE_UNIT_FILE}" "${UPDATE_HELPER_FILE}"
+    fi
+    local name pre
+    for name in config.json data.db data.db-wal data.db-shm \
+                master.key .update-state.json version.json admin-path.txt \
+                certs/cert.pem certs/key.pem; do
+        pre=0
+        if [ -f "${FRESH_MARKER}" ]; then
+            pre="$(sed -n "s|^pre:${name}=||p" "${FRESH_MARKER}" \
+                | head -n 1)"
+        fi
+        [ "${pre}" = "1" ] || rm -f "${INSTALL_DIR}/${name}"
+    done
+    rm -f "${FRESH_MARKER}"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+}
 run_txn_rollback() {
     [ "${TXN_ARMED}" = "1" ] || return 0
     TXN_ARMED=0
@@ -124,12 +175,7 @@ run_txn_rollback() {
         && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ]; then
         rollback_previous_panel || true
     elif [ "${FRESH_INSTALL:-0}" = "1" ]; then
-        stop_verified "${SERVICE_NAME}" || true
-        systemctl disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
-        rm -f "${UNIT_FILE}" "${INSTALL_DIR}/rmd-panel" \
-              "${INSTALL_DIR}/config.json" \
-              "${INSTALL_DIR}/default-node.desired"
-        systemctl daemon-reload >/dev/null 2>&1 || true
+        cleanup_fresh_install
     elif [ "${TXN_WAS_ACTIVE}" = "1" ]; then
         systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
     fi
@@ -239,7 +285,7 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain)       [ $# -ge 2 ] || die "برای --domain مقدار بدهید."; DOMAIN="$2"; shift 2 ;;
-        --ip)           IP_MODE=1; shift ;;
+        --ip)           IP_MODE=1; EXPLICIT_IP=1; shift ;;
         --with-node)    WITH_NODE=1; WITH_NODE_GIVEN=1; shift ;;
         --without-node) WITH_NODE=0; WITH_NODE_GIVEN=1; shift ;;
         --email)        [ $# -ge 2 ] || die "برای --email مقدار بدهید."; ADMIN_EMAIL="$2"; shift 2 ;;
@@ -468,7 +514,7 @@ admin_path_from_journal() {
 # سرویس باید ۵ ثانیهٔ پیاپی فعال بماند (کرش‌لوپ هم «بالا نیامدن» است).
 service_stays_up() {
     local stable=0 attempt=0
-    while [ "${attempt}" -lt 45 ]; do
+    while [ "${attempt}" -lt 60 ]; do
         attempt=$((attempt + 1))
         if systemctl is-active --quiet "${SERVICE_NAME}"; then
             stable=$((stable + 1))
@@ -477,20 +523,186 @@ service_stays_up() {
             fi
         else
             stable=0
+            # Fail fast on a dead unit instead of burning the
+            # whole window; Restart=always crash loops surface
+            # as repeated activating/failed cycles.
+            if [ "${attempt}" -gt 3 ] \
+                && systemctl is-failed --quiet "${SERVICE_NAME}" 2>/dev/null; then
+                return 1
+            fi
         fi
         sleep 1
     done
     return 1
 }
 
+# Real panel port from the running daemon's control socket
+# (database-backed). config.json can be stale: a port changed
+# in the panel or via `rmd port` lives in the DB and wins over
+# the file, so probing only the config port can fail a healthy
+# update and roll it back. Prints nothing when unavailable.
+panel_control_port() {
+    local sock_path="${RMD_CTRL_SOCK:-/run/whiteprivatedns/control.sock}"
+    [ -S "${sock_path}" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    RMD_CTRL_SOCK="${sock_path}" python3 - <<'PYEOF' 2>/dev/null
+import json, os, socket
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+try:
+    sock.connect(os.environ["RMD_CTRL_SOCK"])
+    sock.sendall(b"GET /v1/settings HTTP/1.1\r\nHost: localhost\r\n"
+                 b"X-WhitePrivateDns-Control-Version: v1\r\n"
+                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    raise SystemExit(0)
+head, _, payload = data.partition(b"\r\n\r\n")
+if b" 200" not in head.split(b"\r\n", 1)[0]:
+    raise SystemExit(0)
+try:
+    port = int(json.loads(payload).get("web_port") or 0)
+except Exception:
+    raise SystemExit(0)
+if 1 <= port <= 65535:
+    print(port)
+PYEOF
+}
+
+# Health = process stable AND panel port answering on loopback.
+# The window must cover the daemon's synchronous pre-listen
+# work: on a domain install with no usable certificate, boot
+# issuance blocks up to 5 minutes before the panel binds; in IP
+# mode with no valid IP certificate the boot attempt blocks up
+# to 90s. The old 20-attempt (~20s) probe rolled back healthy
+# updates on slow/low-RAM servers whenever issuance or a slow
+# migration took longer than that. Deadline-based probing with
+# fail-fast on a dead unit and periodic progress instead.
+# Sets HEALTH_RESULT=ok|timeout|failed|loopback and, when the
+# daemon answers on its real (DB) port, updates PANEL_PORT.
+panel_health_check() {
+    HEALTH_RESULT="timeout"
+    local deadline_sec="${RMD_PANEL_HEALTH_DEADLINE_SEC:-390}"
+    case "${deadline_sec}" in *[!0-9]*|"") deadline_sec=390 ;; esac
+    local start now elapsed last_progress=0 inactive_streak=0
+    start="$(date +%s)"
+    local candidates port code scheme host listen_lines
+    while :; do
+        now="$(date +%s)"
+        elapsed=$((now - start))
+        # Candidate ports: config port + the daemon's real port.
+        candidates="${PANEL_PORT:-}"
+        local control_port
+        control_port="$(panel_control_port)"
+        if [ -n "${control_port}" ] && [ "${control_port}" != "${PANEL_PORT:-}" ]; then
+            candidates="${candidates} ${control_port}"
+        fi
+        for port in ${candidates}; do
+            [ -n "${port}" ] || continue
+            for host in 127.0.0.1 "[::1]"; do
+                for scheme in https http; do
+                    code="$(curl -gsk -o /dev/null -w '%{http_code}' \
+                        --connect-timeout 2 --max-time 3 \
+                        "${scheme}://${host}:${port}/" 2>/dev/null || true)"
+                    if [ -n "${code}" ] && [ "${code}" != "000" ]; then
+                        if [ "${port}" != "${PANEL_PORT:-}" ]; then
+                            warn "پورت واقعی پنل در دیتابیس ${port} است، نه پورت کانفیگ (${PANEL_PORT:-نامشخص})؛ سلامت روی همان پورت واقعی بررسی شد."
+                            PANEL_PORT="${port}"
+                        fi
+                        # IP mode must answer beyond loopback: a
+                        # loopback-only bind means the DB tls
+                        # record has neither domain nor ip_mode.
+                        if [ "${IP_MODE:-0}" = "1" ] \
+                            && command -v ss >/dev/null 2>&1; then
+                            listen_lines="$(ss -tln 2>/dev/null \
+                                | grep -E "[:.]${port}[[:space:]]" || true)"
+                            case "${listen_lines}" in
+                                *"0.0.0.0:${port}"*|*"[::]:${port}"*|*"*:${port}"*)
+                                    : ;;
+                                *":${port}"*)
+                                    # Specific non-loopback bind
+                                    # (bind_host = server IP) is
+                                    # reachable too; only a purely
+                                    # loopback bind is the failure.
+                                    if printf '%s\n' "${listen_lines}" \
+                                        | grep -Ev '127\.0\.0\.1:|\[::1\]:' \
+                                        | grep -q ":${port}"; then
+                                        :
+                                    else
+                                        HEALTH_RESULT="loopback"
+                                        return 1
+                                    fi
+                                    ;;
+                                *)
+                                    : ;; # ss raced the bind; answering wins
+                            esac
+                        fi
+                        HEALTH_RESULT="ok"
+                        return 0
+                    fi
+                done
+            done
+        done
+        if systemctl is-failed --quiet "${SERVICE_NAME}" 2>/dev/null; then
+            HEALTH_RESULT="failed"
+            return 1
+        fi
+        if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+            inactive_streak=0
+        else
+            inactive_streak=$((inactive_streak + 1))
+            if [ "${inactive_streak}" -ge 15 ]; then
+                HEALTH_RESULT="failed"
+                return 1
+            fi
+        fi
+        if [ "${elapsed}" -ge "${deadline_sec}" ]; then
+            HEALTH_RESULT="timeout"
+            return 1
+        fi
+        if [ $((elapsed - last_progress)) -ge 15 ]; then
+            last_progress="${elapsed}"
+            local hint=""
+            hint="$(journalctl -u "${SERVICE_NAME}" --no-pager -n 30 2>/dev/null \
+                | grep -E '\[(TLS|ACME|Web|Main)\]' | tail -n 1 \
+                | cut -c1-200 || true)"
+            info "منتظر بالا آمدن پنل روی پورت ${PANEL_PORT:-نامشخص}… (${elapsed} ثانیه از ${deadline_sec}؛ صدور گواهی/مهاجرت روی سرور کم‌منابع ممکن است چند دقیقه طول بکشد)${hint:+ — آخرین لاگ: ${hint}}"
+        fi
+        sleep 2
+    done
+}
+
 # کپی یک فایل داخل بکاپ pre-update بدون دنبال‌کردن symlink: منبع
 # symlink (کاشته‌شده در پوشهٔ قابل‌نوشتن سرویس) کپی نمی‌شود و مقصد هم
 # اول پاک می‌شود تا cp از روی symlink مقصد روی فایل دیگری ننویسد.
+# fsync a file or directory when python3 is available (bash has no
+# fsync builtin); best-effort durability for renames/backups.
+fsync_path() { # fsync_path <path>
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 -c 'import os,sys
+fd=os.open(sys.argv[1], os.O_RDONLY)
+try: os.fsync(fd)
+finally: os.close(fd)' "$1" 2>/dev/null || true
+}
+
 copy_into_backup() { # copy_into_backup <src> <dest-name>
     [ -f "$1" ] && [ ! -L "$1" ] || return 0
-    rm -f "${BACKUP_DIR}/$2"
-    cp -a "$1" "${BACKUP_DIR}/$2"
-    chmod 0600 "${BACKUP_DIR}/$2"
+    # Temp + byte-compare + fsync + rename + dir fsync: a copy
+    # truncated by a full disk (or lost to a power cut) must
+    # never become the backup a rollback restores.
+    local tmp="${BACKUP_DIR}/.$2.tmp-$$"
+    rm -f "${tmp}"
+    cp -a "$1" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    cmp -s "$1" "${tmp}" || { rm -f "${tmp}"; return 1; }
+    chmod 0600 "${tmp}"
+    fsync_path "${tmp}"
+    mv -f "${tmp}" "${BACKUP_DIR}/$2" || return 1
+    fsync_path "${BACKUP_DIR}"
 }
 
 # بکاپ قبل از آپدیت در دو مرحله و در یک پوشه: اول کانفیگ/env قبل از
@@ -506,8 +718,10 @@ backup_pre_update() { # backup_pre_update <config|data>
             "${INSTALL_DIR}/backups" "${BACKUP_DIR}"
     fi
     if [ "${phase}" = "config" ]; then
-        copy_into_backup "${INSTALL_DIR}/config.json" config.json
-        copy_into_backup "${ENV_FILE}" rmd-panel.env
+        copy_into_backup "${INSTALL_DIR}/config.json" config.json \
+            || die "بکاپ قبل از آپدیت کامل نشد (config.json کپی نشد)؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."
+        copy_into_backup "${ENV_FILE}" rmd-panel.env \
+            || die "بکاپ قبل از آپدیت کامل نشد (rmd-panel.env کپی نشد)؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."
         copy_into_backup "${INSTALL_DIR}/default-node.desired" default-node.desired
         copy_into_backup "${INSTALL_DIR}/version.json" version.json
     else
@@ -579,9 +793,13 @@ rollback_previous_panel() {
                     "default-node.desired:${INSTALL_DIR}/default-node.desired"; do
             src="${BACKUP_DIR}/${pair%%:*}"; dst="${pair#*:}"
             if [ -f "${src}" ] && [ ! -L "${src}" ]; then
-                rm -f "${dst}"
-                cp -f "${src}" "${dst}" || return 1
-                chmod 0600 "${dst}"
+                local _tmp="${dst}.tmp-$$"
+                rm -f "${_tmp}"
+                cp -f "${src}" "${_tmp}" || { rm -f "${_tmp}"; return 1; }
+                cmp -s "${src}" "${_tmp}" \
+                    || { rm -f "${_tmp}"; return 1; }
+                chmod 0600 "${_tmp}"
+                mv -f "${_tmp}" "${dst}" || return 1
             elif [ "${pair%%:*}" = "default-node.desired" ]; then
                 rm -f "${dst}"
             fi
@@ -596,8 +814,225 @@ rollback_previous_panel() {
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true
     enable_or_warn "${SERVICE_NAME}"
-    systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 \
-        && service_stays_up
+    systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || return 1
+    # The previous binary has the same synchronous pre-listen
+    # issuance as the new one: "active" alone does not prove the
+    # panel answers. Wait for the port when we can probe it.
+    if [ -n "${PANEL_PORT:-}" ] && command -v curl >/dev/null 2>&1 \
+        && type panel_health_check >/dev/null 2>&1; then
+        panel_health_check
+    else
+        service_stays_up
+    fi
+}
+
+# Root update helper for in-panel update/rollback. The daemon
+# runs as the unprivileged rmd-panel user and can only drop a
+# request file ({action, tag}) in INSTALL_DIR; this root-owned
+# helper (watched by a systemd .path unit, also run at boot so a
+# request left by a power cut is applied) validates the tag,
+# downloads the OFFICIAL installer for exactly that tag, verifies
+# it against the release SHA256SUMS.txt and runs it as root.
+# Rollback swaps in the checksum-verified .prev binary. Nothing
+# in the request file is ever evaluated or used as a path/URL.
+write_update_helper() {
+    install -d -o root -g root -m 0750 "${ENV_DIR}"
+    cat > "${UPDATE_HELPER_FILE}.new" <<'HELPER'
+#!/bin/bash
+# RMD PANEL root update helper — see install-rmd-panel.sh.
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+INSTALL_DIR=/opt/rmd-panel
+ENV_DIR=/etc/rmd-panel
+REQUEST="${INSTALL_DIR}/.update-request.json"
+PROCESSING="${ENV_DIR}/.update-request.processing"
+mkdir -p /run/lock 2>/dev/null || true
+exec 9>/run/lock/rmd-panel-update.lock
+flock -w 900 9 || exit 1
+[ -f "${REQUEST}" ] && [ ! -L "${REQUEST}" ] || exit 0
+# Claim atomically into the root-only dir: after this the
+# unprivileged daemon cannot change what will be executed.
+mv -f "${REQUEST}" "${PROCESSING}" || exit 0
+chmod 0600 "${PROCESSING}"
+action="$(sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "${PROCESSING}" | head -n 1)"
+tag="$(sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9.-]*\)".*/\1/p' "${PROCESSING}" | head -n 1)"
+fail() {
+    echo "rmd-panel update helper: $*" >&2
+    mv -f "${PROCESSING}" "${ENV_DIR}/.update-request.failed" 2>/dev/null || true
+    exit 1
+}
+health() {
+    # Same deadline logic as the installer's panel_health_check:
+    # the daemon may spend up to 90s (IP certificate) or 5 minutes
+    # (domain certificate) in synchronous issuance BEFORE the
+    # panel port binds, while systemd already reports it active.
+    # A short fixed probe would declare a healthy rollback dead
+    # and restore the broken binary over it.
+    local port code deadline=$(( $(date +%s) + 390 )) inactive=0
+    port="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "${INSTALL_DIR}/config.json" 2>/dev/null | head -n 1)"
+    while :; do
+        if [ -n "${port}" ]; then
+            code="$(curl -gsk -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://127.0.0.1:${port}/" 2>/dev/null || true)"
+            if [ -z "${code}" ] || [ "${code}" = "000" ]; then
+                code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port}/" 2>/dev/null || true)"
+            fi
+            [ -n "${code}" ] && [ "${code}" != "000" ] && return 0
+        elif systemctl is-active --quiet rmd-panel; then
+            return 0
+        fi
+        if systemctl is-failed --quiet rmd-panel 2>/dev/null; then
+            return 1
+        fi
+        if systemctl is-active --quiet rmd-panel 2>/dev/null; then
+            inactive=0
+        else
+            inactive=$((inactive + 1))
+            [ "${inactive}" -ge 8 ] && return 1
+        fi
+        [ "$(date +%s)" -ge "${deadline}" ] && return 1
+        sleep 2
+    done
+}
+case "${action}" in
+update)
+    # Exact release-tag shape (mirrors the daemon's tagRe): the
+    # tag becomes a URL path segment, so nothing looser is safe.
+    if ! printf '%s' "${tag}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$'; then
+        fail "invalid update tag in request"
+    fi
+    work="$(mktemp -d /tmp/rmd-panel-update.XXXXXX)" || fail "mktemp failed"
+    trap 'rm -rf "${work}"' EXIT
+    base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
+    curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' \
+        -o "${work}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt" \
+        || fail "could not download SHA256SUMS.txt for ${tag}"
+    curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' \
+        --max-filesize 1048576 \
+        -o "${work}/install-rmd-panel.sh" "${base}/install-rmd-panel.sh" \
+        || fail "could not download installer for ${tag}"
+    want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "install-rmd-panel.sh") print $1 }' "${work}/SHA256SUMS.txt" | head -n 1)"
+    got="$(sha256sum "${work}/install-rmd-panel.sh" | awk '{print $1}')"
+    [ "${#want}" -eq 64 ] && [ "${got}" = "${want}" ] \
+        || fail "installer checksum mismatch for ${tag}; nothing ran"
+    bash -n "${work}/install-rmd-panel.sh" \
+        || fail "installer for ${tag} is not valid bash; nothing ran"
+    # The installer preserves config/data, backs up, health-
+    # checks and rolls back itself. No arguments: domain/IP mode
+    # of the existing install is kept.
+    if bash "${work}/install-rmd-panel.sh"; then
+        rm -f "${PROCESSING}"
+        exit 0
+    fi
+    fail "installer for ${tag} failed (see journal); previous version handling is the installer's"
+    ;;
+rollback)
+    prev="${INSTALL_DIR}/rmd-panel.prev"
+    bin="${INSTALL_DIR}/rmd-panel"
+    [ -f "${prev}" ] && [ ! -L "${prev}" ] \
+        || fail "no previous binary stored for rollback"
+    magic="$(od -An -N4 -tx1 "${prev}" | tr -d ' \n')"
+    [ "${magic}" = "7f454c46" ] || fail "previous binary is not an ELF binary"
+    want="$(sed -n 's/.*"previous_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
+    if [ "${#want}" -eq 64 ]; then
+        got="$(sha256sum "${prev}" | awk '{print $1}')"
+        [ "${got}" = "${want}" ] \
+            || fail "previous binary does not match the snapshot checksum; refusing rollback"
+    fi
+    staged="$(mktemp "${INSTALL_DIR}/.rollback.XXXXXX")" || fail "mktemp failed"
+    keep="$(mktemp "${INSTALL_DIR}/.pre-rollback.XXXXXX")" || fail "mktemp failed"
+    cp -f "${bin}" "${keep}" && chmod 0755 "${keep}" \
+        || { rm -f "${staged}" "${keep}"; fail "could not snapshot current binary"; }
+    cp -f "${prev}" "${staged}" && chmod 0755 "${staged}" \
+        || { rm -f "${staged}" "${keep}"; fail "could not stage previous binary"; }
+    if [ "${#want}" -eq 64 ]; then
+        got="$(sha256sum "${staged}" | awk '{print $1}')"
+        [ "${got}" = "${want}" ] \
+            || { rm -f "${staged}" "${keep}"; fail "staged rollback binary checksum mismatch"; }
+    fi
+    mv -f "${staged}" "${bin}"
+    systemctl restart rmd-panel >/dev/null 2>&1 || true
+    if health; then
+        rm -f "${keep}" "${PROCESSING}"
+        exit 0
+    fi
+    echo "rmd-panel update helper: rollback unhealthy; restoring the binary that was running" >&2
+    mv -f "${keep}" "${bin}"
+    systemctl restart rmd-panel >/dev/null 2>&1 || true
+    fail "rollback did not become healthy; restored previous running binary"
+    ;;
+*)
+    fail "unknown update action in request"
+    ;;
+esac
+HELPER
+    chmod 0755 "${UPDATE_HELPER_FILE}.new"
+    chown root:root "${UPDATE_HELPER_FILE}.new" 2>/dev/null || true
+    mv -f "${UPDATE_HELPER_FILE}.new" "${UPDATE_HELPER_FILE}"
+    cat > "${UPDATE_SERVICE_UNIT_FILE}.new" <<EOF
+[Unit]
+Description=RMD PANEL in-panel update/rollback (root helper)
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash ${UPDATE_HELPER_FILE}
+TimeoutStartSec=1800s
+SyslogIdentifier=rmd-panel-update
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 0644 "${UPDATE_SERVICE_UNIT_FILE}.new"
+    mv -f "${UPDATE_SERVICE_UNIT_FILE}.new" "${UPDATE_SERVICE_UNIT_FILE}"
+    cat > "${UPDATE_PATH_UNIT_FILE}.new" <<EOF
+[Unit]
+Description=RMD PANEL update request watcher
+
+[Path]
+PathExists=${UPDATE_REQUEST_FILE}
+PathChanged=${UPDATE_REQUEST_FILE}
+Unit=rmd-panel-update.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 0644 "${UPDATE_PATH_UNIT_FILE}.new"
+    mv -f "${UPDATE_PATH_UNIT_FILE}.new" "${UPDATE_PATH_UNIT_FILE}"
+}
+
+# Probe the TLS mode the running daemon ACTUALLY serves (the DB
+# tls record wins over config.json after first boot, so a
+# config-only domain/IP change can silently do nothing).
+# Prints: domain:<san-dns-name> | ip | http | unknown
+probe_tls_mode() { # probe_tls_mode <port>
+    local port="$1" san="" code=""
+    if command -v openssl >/dev/null 2>&1; then
+        san="$(printf '' | openssl s_client -connect "127.0.0.1:${port}" \
+            -servername "${DOMAIN:-localhost}" 2>/dev/null \
+            | openssl x509 -noout -ext subjectAltName 2>/dev/null \
+            | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | head -n 1)"
+        if [ -n "${san}" ]; then
+            printf 'domain:%s' "$(printf '%s' "${san}" | tr '[:upper:]' '[:lower:]')"
+            return 0
+        fi
+        # TLS answers but with no DNS SAN: the IP certificate.
+        if printf '' | openssl s_client -connect "127.0.0.1:${port}" \
+            2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+            printf 'ip'
+            return 0
+        fi
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        code="$(curl -s -o /dev/null -w '%{http_code}' \
+            --connect-timeout 2 --max-time 4 \
+            "http://127.0.0.1:${port}/" 2>/dev/null || true)"
+        if [ -n "${code}" ] && [ "${code}" != "000" ]; then
+            printf 'http'
+            return 0
+        fi
+    fi
+    printf 'unknown'
 }
 
 wait_admin_path() {
@@ -731,6 +1166,21 @@ if [ "$(id -u)" -ne 0 ]; then
     die "این نصب‌کننده باید با دسترسی root اجرا شود. دستور را با sudo اجرا کنید."
 fi
 
+# One installer at a time: two concurrent runs (operator + the
+# root update helper, or two terminals) must not interleave
+# stop/backup/replace/rollback on the same install.
+if [ "${DRY_RUN}" != "1" ]; then
+    if command -v flock >/dev/null 2>&1; then
+        mkdir -p /run/lock 2>/dev/null || true
+        exec 9>/run/lock/rmd-panel-installer.lock
+        if ! flock -n 9; then
+            die "یک نصب/آپدیت دیگر پنل همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد."
+        fi
+    else
+        warn "flock روی این سرور نیست؛ هم‌زمانی دو نصب/آپدیت پنل قفل نمی‌شود. مطمئن شوید نصب‌کننده یا آپدیت دیگری هم‌زمان اجرا نمی‌شود."
+    fi
+fi
+
 if [ ! -r /etc/os-release ]; then
     die "سیستم‌عامل شناسایی نشد (/etc/os-release نیست). فقط اوبونتو و دبیان پشتیبانی می‌شوند."
 fi
@@ -807,10 +1257,50 @@ fi
 DOMAIN="$(printf '%s' "${DOMAIN}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 EXPLICIT_DOMAIN="${DOMAIN}"
 EXISTING_DOMAIN=""
+# Incomplete fresh install from a previous run (SIGKILL/power
+# loss after the marker was written): clean exactly that
+# attempt's files and install fresh, instead of dead-ending on
+# the data guard below. A marker whose panel is actually up and
+# answering means the attempt had completed: keep it.
+if [ -f "${FRESH_MARKER}" ]; then
+    _marker_stage="$(sed -n 's/^stage=//p' "${FRESH_MARKER}" | head -n 1)"
+    HAD_UPDATE_UNITS="$(sed -n 's/^had_update_units=//p' \
+        "${FRESH_MARKER}" | head -n 1)"
+    [ "${HAD_UPDATE_UNITS}" = "1" ] || HAD_UPDATE_UNITS=0
+    if [ "${_marker_stage}" = "healthy" ]; then
+        [ "${DRY_RUN}" = "1" ] || rm -f "${FRESH_MARKER}"
+    elif [ "${DRY_RUN}" = "1" ]; then
+        warn "نصب تازهٔ قبلی ناتمام مانده است (مارکر ${FRESH_MARKER})؛ در نصب واقعی فایل‌های همان تلاش پاک و نصب تازه از اول انجام می‌شود."
+    else
+        _marker_port="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' \
+            "${INSTALL_DIR}/config.json" 2>/dev/null | head -n 1)"
+        _marker_code=""
+        if [ -n "${_marker_port}" ] \
+            && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null \
+            && command -v curl >/dev/null 2>&1; then
+            _marker_code="$(curl -sk -o /dev/null -w '%{http_code}' \
+                --connect-timeout 2 --max-time 4 \
+                "https://127.0.0.1:${_marker_port}/" 2>/dev/null || true)"
+            if [ -z "${_marker_code}" ] || [ "${_marker_code}" = "000" ]; then
+                _marker_code="$(curl -s -o /dev/null -w '%{http_code}' \
+                    --connect-timeout 2 --max-time 4 \
+                    "http://127.0.0.1:${_marker_port}/" 2>/dev/null || true)"
+            fi
+        fi
+        if [ -n "${_marker_code}" ] && [ "${_marker_code}" != "000" ]; then
+            warn "نصب تازهٔ قبلی کامل شده و پنل پاسخ می‌دهد؛ مارکر ناتمام پاک شد و نصب موجود حفظ می‌شود."
+            rm -f "${FRESH_MARKER}"
+        else
+            warn "نصب تازهٔ قبلی ناتمام مانده بود (قطع برق/کشتن پروسه)؛ فقط فایل‌های همان تلاش پاک می‌شود و نصب تازه از اول انجام می‌شود."
+            FRESH_INSTALL=1
+            cleanup_fresh_install
+        fi
+    fi
+fi
 if [ -L "${INSTALL_DIR}/config.json" ]; then
     die "کانفیگ پنل (${INSTALL_DIR}/config.json) symlink است؛ نصب متوقف شد و چیزی تغییر نکرد. آن را با فایل واقعی جایگزین کنید."
 fi
-if [ ! -f "${INSTALL_DIR}/config.json" ] \
+if [ ! -f "${INSTALL_DIR}/config.json" ] && [ ! -f "${FRESH_MARKER}" ] \
     && { [ -f "${INSTALL_DIR}/data.db" ] || [ -f "${INSTALL_DIR}/master.key" ] \
          || [ -f "${INSTALL_DIR}/rmd-panel" ]; }; then
     die "نصب قبلی پنل هست ولی config.json حذف شده است؛ نصب تازه روی دادهٔ قبلی انجام نمی‌شود تا رمز و تنظیمات و دادهٔ فروش از بین نرود. config.json را از بکاپ برگردانید (پوشهٔ ${INSTALL_DIR}/backups) و دوباره اجرا کنید؛ چیزی تغییر نکرد."
@@ -897,7 +1387,9 @@ case "${RELEASE_URL}" in
 esac
 DOWNLOAD_URL="${RELEASE_URL//\{arch\}/${ARCH}}"
 info "در حال دانلود پنل (${ARCH})…"
-curl -fL --retry 3 --connect-timeout 15 --proto '=https' --tlsv1.2 \
+curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
+    --speed-limit 1024 --speed-time 60 \
+    --proto '=https' --tlsv1.2 \
     -o "${TMP_BIN}" "${DOWNLOAD_URL}" \
     || die "دانلود پنل ناموفق بود. اینترنت سرور را بررسی کنید و دوباره اجرا کنید."
 [ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ دوباره اجرا کنید."
@@ -967,13 +1459,62 @@ save_prev_unit
 arm_txn
 if [ "${FRESH_INSTALL}" = "0" ]; then
     backup_pre_update data
+else
+    # Record what pre-exists, then mark the fresh attempt
+    # incomplete BEFORE creating config/data: a kill/power cut
+    # from here on is cleaned up by the next run (see the marker
+    # check before the data guard), and the trap rollback uses
+    # the same record.
+    [ -f "${UPDATE_PATH_UNIT_FILE}" ] && HAD_UPDATE_UNITS=1
+    {
+        printf 'stage=installing\n'
+        printf 'had_update_units=%s\n' "${HAD_UPDATE_UNITS}"
+        for _f in config.json data.db data.db-wal data.db-shm \
+                  master.key .update-state.json version.json admin-path.txt \
+                  certs/cert.pem certs/key.pem; do
+            if [ -e "${INSTALL_DIR}/${_f}" ]; then
+                printf 'pre:%s=1\n' "${_f}"
+            else
+                printf 'pre:%s=0\n' "${_f}"
+            fi
+        done
+    } > "${FRESH_MARKER}.tmp"
+    chmod 0600 "${FRESH_MARKER}.tmp"
+    mv -f "${FRESH_MARKER}.tmp" "${FRESH_MARKER}"
 fi
 
 # ۶) کانفیگ اولیه (فقط نصب تازه؛ آپدیت کانفیگ و داده را دست نمی‌زند) ----------
 if [ "${FRESH_INSTALL}" = "1" ]; then
     GENERATED_ADMIN_PASSWORD="$(random_hex 12)"
     GENERATED_API_KEY="rmd_live_$(random_hex 16)"
-    PANEL_PORT="$(( (RANDOM % 40000) + 20000 ))"
+    # Random panel port, but never one already listening on this
+    # host: an occupied port would fail health and roll the whole
+    # fresh install back for a coin flip.
+    PANEL_PORT=""
+    _port_try=0
+    while [ "${_port_try}" -lt 50 ]; do
+        _port_try=$((_port_try + 1))
+        _candidate="$(( (RANDOM % 40000) + 20000 ))"
+        if command -v ss >/dev/null 2>&1; then
+            if ss -tln 2>/dev/null \
+                | grep -Eq "[:.]${_candidate}[[:space:]]"; then
+                continue
+            fi
+        elif command -v python3 >/dev/null 2>&1; then
+            if ! python3 -c 'import socket,sys
+s=socket.socket()
+try:
+    s.bind(("0.0.0.0", int(sys.argv[1])))
+except OSError:
+    raise SystemExit(1)' "${_candidate}" 2>/dev/null; then
+                continue
+            fi
+        fi
+        PANEL_PORT="${_candidate}"
+        break
+    done
+    [ -n "${PANEL_PORT}" ] \
+        || die "پورت آزاد برای پنل پیدا نشد (۵۰ تلاش)؛ پورت‌های اشغال سرور را بررسی کنید و دوباره اجرا کنید."
     # دامنه و ایمیل قبلاً اعتبارسنجی شده‌اند و نویسهٔ خطرناک برای JSON ندارند.
     case "${ADMIN_EMAIL}" in
         *[!A-Za-z0-9@._%+-]*)
@@ -1277,6 +1818,7 @@ PrivateTmp=true
 WantedBy=multi-user.target
 EOF
 chmod 0644 "${UNIT_FILE}"
+write_update_helper
 
 # شکست daemon-reload یا restart هم مثل بالا نیامدن نسخهٔ جدید است:
 # سرویس قبلی نباید خاموش بماند؛ rollback باینری/یونیت قبلی را برمی‌گرداند
@@ -1294,6 +1836,12 @@ if ! systemctl daemon-reload; then
     die "daemon-reload ناموفق بود و نصب کامل نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بعد از رفع علت، همین دستور را دوباره اجرا کنید."
 fi
 enable_or_warn "${SERVICE_NAME}"
+# Boot check + watcher for in-panel update requests. Enabling
+# the oneshot itself makes a request left by a power cut apply
+# at boot even if the path unit somehow missed it.
+enable_or_warn "rmd-panel-update.path"
+enable_or_warn "rmd-panel-update.service"
+systemctl start rmd-panel-update.path >/dev/null 2>&1 || true
 if ! systemctl restart "${SERVICE_NAME}"; then
     if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
         warn "restart نسخهٔ جدید ناموفق بود؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
@@ -1308,65 +1856,49 @@ if ! systemctl restart "${SERVICE_NAME}"; then
 fi
 
 # ۱۲) بررسی سلامت ----------------------------------------------------------------
-if ! service_stays_up; then
-    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
-        warn "نسخهٔ جدید بالا نیامد؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
-        if rollback_previous_panel; then
-            disarm_txn
-            die "آپدیت ناموفق بود و پنل به نسخهٔ قبلی برگشت و الان فعال است. باینری و یونیت قبلی برگشتند، ولی نسخهٔ جدید ممکن است پیش از شکست، داده را تغییر یا migrate کرده باشد؛ بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست و وضعیت پنل و لاگ را بررسی کنید. متن لاگ را برای پشتیبانی بفرستید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
-        fi
-        die "آپدیت ناموفق بود و نسخهٔ قبلی هم بالا نیامد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
-    fi
-    die "سرویس پنل شروع نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — اگر خطای گواهی/دامنه بود، رکورد A و بازبودن پورت ۸۰ را بررسی کنید."
-fi
-# Health = process stable AND panel port answering HTTP on loopback
-# (any status code; 000 = nothing listening). A daemon that stays
-# "active" while the panel listener never binds is a failed update
-# and rolls back like a crash.
+# Health = panel port answering on loopback within a deadline that
+# covers the daemon's synchronous pre-listen work (IP-certificate
+# issuance up to 90s, domain issuance up to 5 minutes, slow
+# migration on a 1-core/low-RAM server). The old fixed 20-attempt
+# (~25s with service_stays_up) probe rolled back healthy updates
+# whenever issuance took longer: the process stayed "active" the
+# whole time, the port simply was not bound yet. panel_health_check
+# also probes the daemon's real DB port (a port changed in the
+# panel wins over config.json) and fails fast on a dead unit.
 PANEL_ANSWERED=0
 if [ -n "${PANEL_PORT:-}" ] && command -v curl >/dev/null 2>&1; then
-    health_attempt=0
-    while [ "${health_attempt}" -lt 20 ]; do
-        health_code="$(curl -sk -o /dev/null -w '%{http_code}' \
-            --connect-timeout 2 --max-time 4 \
-            "https://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || true)"
-        if [ -z "${health_code}" ] || [ "${health_code}" = "000" ]; then
-            health_code="$(curl -s -o /dev/null -w '%{http_code}' \
-                --connect-timeout 2 --max-time 4 \
-                "http://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || true)"
+    if panel_health_check; then
+        PANEL_ANSWERED=1
+        if [ "${IP_MODE}" = "1" ]; then
+            ok "پنل روی پورت ${PANEL_PORT} جواب می‌دهد و روی همهٔ اینترفیس‌ها گوش می‌دهد؛ با IP سرور باز می‌شود."
         fi
-        if [ -n "${health_code}" ] && [ "${health_code}" != "000" ]; then
-            PANEL_ANSWERED=1
-            break
-        fi
-        health_attempt=$((health_attempt + 1))
-        sleep 1
-    done
-else
+    fi
+elif service_stays_up; then
+    # No curl/port to probe with: process stability is the only
+    # signal available, and it is reported as such below.
     PANEL_ANSWERED=1
-fi
-# در حالت IP پنل باید واقعاً روی 0.0.0.0 گوش بدهد، نه فقط loopback.
-if [ "${PANEL_ANSWERED}" = "1" ] && [ "${IP_MODE}" = "1" ] \
-    && command -v ss >/dev/null 2>&1; then
-    LISTEN_LINE="$(ss -tln 2>/dev/null | grep -E ":${PANEL_PORT}[[:space:]]" || true)"
-    case "${LISTEN_LINE}" in
-        *"0.0.0.0:${PANEL_PORT}"*|*"[::]:${PANEL_PORT}"*|*"*:${PANEL_PORT}"*)
-            ok "پنل روی همهٔ اینترفیس‌ها گوش می‌دهد (0.0.0.0:${PANEL_PORT})؛ با IP سرور باز می‌شود." ;;
-        *)
-            PANEL_ANSWERED=0 ;;
-    esac
+    warn "curl یا پورت پنل در دسترس نیست؛ سلامت فقط با فعال‌ماندن سرویس بررسی شد."
 fi
 if [ "${PANEL_ANSWERED}" != "1" ]; then
-    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ]; then
-        warn "پنل روی پورت ${PANEL_PORT} جواب نمی‌دهد؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
+    case "${HEALTH_RESULT:-}" in
+        loopback)
+            HEALTH_WHY="پنل فقط روی loopback جواب می‌دهد و با IP سرور باز نمی‌شود (تنظیم TLS ذخیره‌شده در دیتابیس نه دامنه دارد نه حالت IP)" ;;
+        failed)
+            HEALTH_WHY="سرویس پنل از کار افتاد" ;;
+        *)
+            HEALTH_WHY="پنل روی پورت ${PANEL_PORT:-نامشخص} در مهلت بررسی سلامت جواب نداد" ;;
+    esac
+    if [ -f "${INSTALL_DIR}/rmd-panel.prev" ] \
+        && [ ! -L "${INSTALL_DIR}/rmd-panel.prev" ]; then
+        warn "${HEALTH_WHY}؛ برگشت خودکار به نسخهٔ قبلی (rollback)…"
         if rollback_previous_panel; then
             disarm_txn
-            die "آپدیت ناموفق بود (پنل جواب نداد) و پنل به نسخهٔ قبلی برگشت و الان فعال است. بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست. لاگ: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+            die "آپدیت ناموفق بود (${HEALTH_WHY}) و پنل به نسخهٔ قبلی برگشت و الان فعال است. باینری و یونیت قبلی برگشتند، ولی نسخهٔ جدید ممکن است پیش از شکست، داده را تغییر یا migrate کرده باشد؛ بکاپ قبل از آپدیت در ${INSTALL_DIR}/backups/ هست و وضعیت پنل و لاگ را بررسی کنید. لاگ: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
         fi
         disarm_txn
-        die "آپدیت ناموفق بود (پنل جواب نداد) و نسخهٔ قبلی هم فعال نشد. لاگ: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید."
+        die "آپدیت ناموفق بود (${HEALTH_WHY}) و نسخهٔ قبلی هم فعال نشد. لاگ: journalctl -u ${SERVICE_NAME} -n 80 --no-pager — بکاپ در ${INSTALL_DIR}/backups/ هست؛ چیزی را دستی پاک نکنید و به پشتیبانی پیام دهید."
     fi
-    die "پنل روی پورت ${PANEL_PORT} جواب نمی‌دهد و نصب کامل نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+    die "${HEALTH_WHY} و نصب کامل نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager — اگر خطای گواهی/دامنه بود، رکورد A و بازبودن پورت ۸۰ را بررسی کنید."
 fi
 ok "سرویس RMD PANEL فعال است و پنل روی پورت ${PANEL_PORT} جواب می‌دهد."
 # Prune only after the new version proved healthy, keep current + 2,
@@ -1386,6 +1918,49 @@ if [ -n "${BACKUP_DIR}" ] && [ -d "${INSTALL_DIR}/backups" ]; then
                     ;;
             esac
         done || true
+fi
+# Explicit domain/IP change on an existing install: the DB tls
+# record wins over config.json, so verify the mode the daemon
+# actually serves now. A mismatch is an explicit failure with
+# the real address — never a success message for a change that
+# did not take effect. Config is restored from the pre-update
+# backup so file and DB do not diverge.
+if [ "${FRESH_INSTALL}" = "0" ] \
+    && { [ -n "${EXPLICIT_DOMAIN}" ] || [ "${EXPLICIT_IP}" = "1" ]; }; then
+    _tls_real="$(probe_tls_mode "${PANEL_PORT}")"
+    _tls_ok=0
+    if [ "${IP_MODE}" = "1" ]; then
+        case "${_tls_real}" in ip|http) _tls_ok=1 ;; esac
+    elif [ "${_tls_real}" = "domain:${DOMAIN}" ] \
+        || [ "${_tls_real}" = "domain:*.${DOMAIN#*.}" ]; then
+        _tls_ok=1
+    fi
+    if [ "${_tls_ok}" != "1" ] && [ "${_tls_real}" != "unknown" ]; then
+        if [ -n "${BACKUP_DIR}" ] && [ -f "${BACKUP_DIR}/config.json" ]; then
+            cp -f "${BACKUP_DIR}/config.json" "${INSTALL_DIR}/config.json" \
+                2>/dev/null || true
+            chown "${SERVICE_USER}:${SERVICE_USER}" \
+                "${INSTALL_DIR}/config.json" 2>/dev/null || true
+            chmod 0600 "${INSTALL_DIR}/config.json" 2>/dev/null || true
+        fi
+        disarm_txn
+        case "${_tls_real}" in
+            domain:*)
+                die "تغییر دامنه/حالت IP اعمال نشد: تنظیم TLS ذخیره‌شده در دیتابیس پنل بر config.json مقدم است و پنل هنوز روی دامنهٔ «${_tls_real#domain:}» بالا است (آدرس واقعی: https://${_tls_real#domain:}:${PANEL_PORT}). باینری به‌روز و پنل سالم است و کانفیگ به حالت قبلی برگشت. دامنه را از داخل خود پنل عوض کنید (تنظیمات ← صدور گواهی SSL برای دامنهٔ تازه) یا برای حالت IP اول دامنه را همان‌جا حذف کنید." ;;
+            *)
+                die "تغییر دامنه/حالت IP اعمال نشد: تنظیم TLS ذخیره‌شده در دیتابیس پنل بر config.json مقدم است و پنل هنوز در حالت IP بالا است (آدرس واقعی را با rmd show-info ببینید؛ پورت ${PANEL_PORT}). باینری به‌روز و پنل سالم است و کانفیگ به حالت قبلی برگشت. دامنه را از داخل خود پنل وصل کنید (تنظیمات ← صدور گواهی SSL برای دامنهٔ تازه؛ رکورد A و پورت ۸۰ باز باشد)." ;;
+        esac
+    fi
+    if [ "${_tls_real}" = "unknown" ]; then
+        warn "حالت واقعی TLS پنل بعد از restart خوانده نشد (openssl/curl در دسترس نیست یا پنل جواب نمی‌دهد)؛ آدرس واقعی را با rmd show-info بررسی کنید. اگر دامنه از داخل پنل قبلاً عوض شده باشد، تنظیم داخل پنل مقدم است."
+    fi
+fi
+# Health passed: the fresh attempt is complete. Mark healthy
+# first (a kill between here and removal must not wipe a working
+# panel on the next run), then remove the marker.
+if [ "${FRESH_INSTALL}" = "1" ] && [ -f "${FRESH_MARKER}" ]; then
+    sed -i 's/^stage=.*/stage=healthy/' "${FRESH_MARKER}" 2>/dev/null || true
+    rm -f "${FRESH_MARKER}"
 fi
 disarm_txn
 
@@ -1490,11 +2065,11 @@ install_rmd_cli() {
     local sums="" want="" got=""
     sums="$(mktemp /tmp/.rmd-sums.XXXXXX 2>/dev/null || true)"
     if [ -n "${sums}" ] \
-        && curl -fsSL --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/SHA256SUMS.txt -o "${sums}" 2>/dev/null; then
+        && curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/SHA256SUMS.txt -o "${sums}" 2>/dev/null; then
         want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "rmd.sh") print $1 }' "${sums}")"
     fi
     [ -n "${sums}" ] && rm -f "${sums}"
-    if curl -fsSL --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
+    if curl -fsSL --connect-timeout 10 --max-time 120 --proto '=https' https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd.sh -o "${tmp}" 2>/dev/null \
         && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null \
         && [ "${#want}" -eq 64 ] \
         && got="$(sha256sum "${tmp}" | awk '{print $1}')" \

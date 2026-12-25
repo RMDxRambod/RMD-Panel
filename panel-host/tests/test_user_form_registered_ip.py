@@ -338,7 +338,7 @@ class IpCapAndPasswordTest(UserFormRegisteredIpTest):
         # Delete works with the password.
         resp = self.client.post_form(
             "/sub/%s/register-ip" % token,
-            {"reg_password": password,
+            {"reg_password": password, "confirm_delete": "1",
              "ip_action": "delete:203.0.113.2"}, csrf=False)
         self.assertEqual(resp["status"], 200)
         self.assertEqual(

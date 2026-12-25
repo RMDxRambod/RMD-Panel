@@ -245,7 +245,8 @@ class MiniAppTest(unittest.TestCase):
                               "seed-mini")
         conn.commit(); conn.close()
         resp = self.api(headers, "panel/create", {
-            "node_mode": "master", "idempotency_key": "panel-1"})
+            "node_mode": "master", "idempotency_key": "panel-1",
+            "confirm_amount": 10000})
         self.assertEqual(resp["status"], 200, resp["body"])
         self.assertEqual(len(self.db("SELECT * FROM resellers")), 1)
         # node_mode in the body is ignored: admin default (own).

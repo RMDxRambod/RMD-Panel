@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -389,38 +390,44 @@ func (ws *WebServer) handleIPPage(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD")
 		return
 	}
+	// Neutral portal brand only: this URL is handed to a reseller's
+	// buyer, so the master brand/logo must never appear here. The
+	// language follows the same negotiation as the portal itself.
+	lang := negotiatePortalLang(w, r, ws.loadPanelBrand().Language)
+	title := "اشتراک"
+	if ws.db != nil {
+		if name := strings.TrimSpace(service.LoadSalesBotConfig(ws.db).BrandName); name != "" && ws.salesScope == "" {
+			title = name
+		}
+	}
+	// A reseller-scoped shop uses that reseller's own brand, never master's.
+	if ws.salesScope != "" && ws.db != nil {
+		title = "اشتراک"
+		if reseller, err := ws.db.GetReseller(ws.salesScope); err == nil && reseller != nil && reseller.BrandName != "" {
+			title = reseller.BrandName
+		}
+	}
+	if lang != portalLangFa && title == "اشتراک" {
+		title = "Subscription"
+	}
+	dir := portalDir(lang)
+	head, body := "IP registration API", "POST your new address here with your registration secret.<br>Open your <b>/sub/…</b> portal link to manage your IP."
+	if lang == portalLangFa {
+		head = "ثبت آی‌پی"
+		body = "این آدرس API ثبت آی‌پی است و با «رمز ثبت» کار می‌کند.<br>برای مدیریت آی‌پی، لینک پورتال <b>/sub/…</b> خود را باز کنید."
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	const page = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="robots" content="noindex, nofollow">
-  <title>RMD PANEL — IP registration API</title>
-  <link rel="icon" href="/brand/rmd-panel-mark.svg">
-  <link rel="stylesheet" href="/css/portal.css">
-</head>
-<body class="portal center">
-  <div class="wrap wrap-narrow">
-    <div class="card error-card">
-      <div class="error-mark" aria-hidden="true"><i class="ico ico-info"></i></div>
-      <div>
-        <h1 class="title">IP registration API</h1>
-        <p class="subtitle mono">این آدرس یک API است / This address is an API endpoint</p>
-      </div>
-      <div class="error-box">
-        <div class="label">EN</div>
-        <div class="value-lg mono" style="font-size:.9rem">POST your new address here with your registration secret.<br>Open your <b>/sub/…</b> portal link to manage your IP.</div>
-      </div>
-      <div class="error-box">
-        <div class="label">FA</div>
-        <div class="value-lg mono" style="font-size:.9rem">این آدرس برای ثبت برنامه‌ای آی‌پی است و با «رمز ثبت» کار می‌کند.<br>برای مدیریت آی‌پی، لینک پورتال <b>/sub/…</b> خود را باز کنید.</div>
-      </div>
-      <div class="footer">RMD PANEL Secure Portal</div>
-    </div>
-  </div>
-</body>
-</html>`
+	page := "<!DOCTYPE html>\n<html lang=\"" + lang + "\" dir=\"" + dir + "\">\n<head>\n" +
+		"  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n" +
+		"  <meta name=\"robots\" content=\"noindex, nofollow\">\n" +
+		"  <title>" + template.HTMLEscapeString(title) + " — " + head + "</title>\n" +
+		"  <link rel=\"stylesheet\" href=\"/css/portal.css\">\n</head>\n" +
+		"<body class=\"portal center\">\n  <div class=\"wrap wrap-narrow\">\n    <div class=\"card error-card\">\n" +
+		"      <div class=\"error-mark\" aria-hidden=\"true\"><i class=\"ico ico-info\"></i></div>\n" +
+		"      <div>\n        <h1 class=\"title\">" + head + "</h1>\n" +
+		"        <p class=\"subtitle\">" + template.HTMLEscapeString(title) + "</p>\n      </div>\n" +
+		"      <div class=\"error-box\">\n        <div class=\"value-lg\" style=\"font-size:.9rem\">" + body + "</div>\n      </div>\n" +
+		"      <div class=\"footer\">" + template.HTMLEscapeString(title) + "</div>\n    </div>\n  </div>\n</body>\n</html>"
 	_, _ = w.Write([]byte(page))
 }
 
@@ -589,6 +596,8 @@ type portalData struct {
 	// because for it there is none — a spent limit stays spent until an operator
 	// clears it.
 	QuotaExceeded bool
+	ClientActive  bool
+	IPBound       bool
 	// ProfileLabel is the subscriber's profile: gaming only (legacy
 	// social/combined records display as gaming).
 	ProfileLabel string
@@ -632,6 +641,70 @@ func wrapThemeCSS(css string) template.CSS {
 		return ""
 	}
 	return template.CSS("<style>\n" + css + "\n</style>")
+}
+
+// portalClientActive / portalIPBound drive the two status pills
+// from the real record: enabled, unexpired, quota left; and the
+// detected address actually present in the allowed list.
+func portalClientActive(client *database.Client, quotaExceeded bool, now time.Time) bool {
+	return client != nil && client.Enabled && !quotaExceeded &&
+		(client.ExpiresAt.IsZero() || client.ExpiresAt.After(now))
+}
+
+func portalIPBound(allowed []string, current string) bool {
+	cur := net.ParseIP(strings.TrimSpace(current))
+	if cur == nil {
+		return false
+	}
+	for _, ip := range allowed {
+		if bound := net.ParseIP(strings.TrimSpace(ip)); bound != nil && bound.Equal(cur) {
+			return true
+		}
+	}
+	return false
+}
+
+// portalNeonCSS turns a validated brand neon into the variables
+// portal.css actually consumes (--cyan and derivatives), with
+// --on-accent chosen by relative luminance so text on the accent
+// stays readable for light and dark neons alike.
+func portalNeonCSS(neon string) template.HTML {
+	neon = normalizeNeon(neon)
+	if neon == "" {
+		return ""
+	}
+	return template.HTML("<style>:root{--accent:" + neon + ";--neon:" + neon + ";--cyan:" + neon +
+		";--cyan-deep:color-mix(in srgb," + neon + " 68%,black)" +
+		";--line:color-mix(in srgb," + neon + " 32%,transparent)" +
+		";--wash-top:color-mix(in srgb," + neon + " 22%,transparent)" +
+		";--on-accent:" + onAccentFor(neon) + "}</style>")
+}
+
+// onAccentFor picks near-black or white text for a hex accent by
+// WCAG relative luminance (contrast against both candidates).
+func onAccentFor(hex string) string {
+	hex = normalizeNeon(hex)
+	if hex == "" {
+		return "#041016"
+	}
+	lin := func(v int) float64 {
+		c := float64(v) / 255
+		if c <= 0.03928 {
+			return c / 12.92
+		}
+		return math.Pow((c+0.055)/1.055, 2.4)
+	}
+	parse := func(i int) int {
+		n := 0
+		fmt.Sscanf(hex[i:i+2], "%02x", &n)
+		return n
+	}
+	l := 0.2126*lin(parse(1)) + 0.7152*lin(parse(3)) + 0.0722*lin(parse(5))
+	// Contrast with white vs near-black (#041016, L≈0.004).
+	if (l+0.05)/0.054 >= 1.05/(l+0.05) {
+		return "#041016"
+	}
+	return "#ffffff"
 }
 
 // renderIPResultPage writes either the subscriber portal or the error page.
@@ -685,8 +758,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		// template.HTML, not template.CSS: a CSS value outside a <style>
 		// element renders as visible escaped text. NeonColor is a
 		// validated #rrggbb, so interpolating it is safe.
-		NeonCSS: template.HTML("<style>:root{--accent:" + ws.panelBrandView().NeonColor +
-			";--neon:" + ws.panelBrandView().NeonColor + "}</style>"),
+		NeonCSS: portalNeonCSS(ws.panelBrandView().NeonColor),
 	}
 	if data.ServerDNS == "" {
 		data.ServerDNS = "127.0.0.1"
@@ -719,8 +791,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 				}
 				data.Slogan = reseller.SubSlogan
 				if neon := normalizeNeon(reseller.NeonColor); neon != "" {
-					data.NeonCSS = template.HTML("<style>:root{--accent:" + neon +
-						";--neon:" + neon + "}</style>")
+					data.NeonCSS = portalNeonCSS(neon)
 				}
 				if reseller.BrandName != "" {
 					data.Title = reseller.BrandName
@@ -753,6 +824,9 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		renderPortal(w, status.httpStatus(), portalErrorTpl, data)
 		return
 	}
+	view := ws.clients.ViewClient(client)
+	data.ClientActive = portalClientActive(client, view.QuotaExceeded, time.Now())
+	data.IPBound = portalIPBound(client.AllowedIPs, clientIP)
 	data.StatusLine = status.line(t)
 	data.StatusWarn = status.warn()
 
@@ -769,8 +843,6 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	// decorated copy also carries the daemon's own answer to "is this account over"
 	// and "when does the allowance return", neither of which this page should be
 	// working out for itself.
-	view := ws.clients.ViewClient(client)
-
 	usedMB := float64(view.TrafficUsedBytes) / (1024 * 1024)
 	usedGB := usedMB / 1024
 	limitGB := view.TrafficLimitGB
@@ -937,7 +1009,7 @@ const portalPageHTML = `<!DOCTYPE html>
                  that did now sees it on the page a subscriber actually opens,
                  not only in the browser tab. -->
             <h1 class="title">{{.Title}}</h1>
-            <span class="pill pill-ok"><i class="ico ico-activity" aria-hidden="true"></i>{{.T.PillActive}}</span>
+            {{- if .ClientActive}}<span class="pill pill-ok"><i class="ico ico-activity" aria-hidden="true"></i>{{.T.PillActive}}</span>{{else}}<span class="pill pill-bad"><i class="ico ico-ban" aria-hidden="true"></i>{{.T.PillInactive}}</span>{{end}}
           </div>
           <p class="subtitle mono">{{.T.Subtitle}}</p>
           {{- if .Slogan}}<p class="subtitle">{{.Slogan}}</p>{{- end}}
@@ -983,13 +1055,14 @@ const portalPageHTML = `<!DOCTYPE html>
          /ip/<token> API, and the toast + the detected-IP value update from its
          JSON. -->
     <div class="card" id="register-card">
-      <div class="hd-title"><i class="ico ico-refresh" aria-hidden="true"></i>{{.T.CardRegister}}</div>
-      <div class="label">{{.T.LabelSecret}}</div>
+      <h2 class="hd-title"><i class="ico ico-refresh" aria-hidden="true"></i>{{.T.CardRegister}}</h2>
+      <label class="label" for="register-secret">{{.T.LabelSecret}}</label>
       <div class="reg-row">
         <input type="password" id="register-secret" class="reg-input" autocomplete="off"
-               placeholder="{{.T.PlaceholderSecret}}" aria-label="{{.T.LabelSecret}}">
+               placeholder="{{.T.PlaceholderSecret}}" dir="ltr" aria-describedby="register-error">
         <button type="button" class="btn btn-primary" id="register-btn" data-reg="{{.RegisterAPIPath}}"><i class="ico ico-refresh" aria-hidden="true"></i>{{.T.BtnRegister}}</button>
       </div>
+      <div class="form-error is-gone" id="register-error" role="alert"></div>
       <div class="hint"><i class="ico ico-info" aria-hidden="true"></i>{{.T.HintSecret}}</div>
     </div>
 
@@ -998,7 +1071,7 @@ const portalPageHTML = `<!DOCTYPE html>
 
       <div class="card">
         <div class="hd">
-          <span class="hd-title">{{.T.CardIdentity}}</span>
+          <h2 class="hd-title">{{.T.CardIdentity}}</h2>
           <span class="pill pill-info mono">ID: {{.ID}}</span>
         </div>
         <div>
@@ -1020,8 +1093,8 @@ const portalPageHTML = `<!DOCTYPE html>
 
       <div class="card">
         <div class="hd">
-          <span class="hd-title">{{.T.CardIPStatus}}</span>
-          <span class="pill pill-ok"><i class="ico ico-check" aria-hidden="true"></i>{{.T.PillBound}}</span>
+          <h2 class="hd-title">{{.T.CardIPStatus}}</h2>
+          {{- if .IPBound}}<span class="pill pill-ok" id="bound-pill" data-bound="{{.T.PillBound}}" data-unbound="{{.T.PillUnbound}}"><i class="ico ico-check" aria-hidden="true"></i>{{.T.PillBound}}</span>{{else}}<span class="pill pill-bad" id="bound-pill" data-bound="{{.T.PillBound}}" data-unbound="{{.T.PillUnbound}}"><i class="ico ico-warn" aria-hidden="true"></i>{{.T.PillUnbound}}</span>{{end}}
         </div>
         <div>
           <div class="label">{{.T.LabelDetectedIP}}</div>
@@ -1037,7 +1110,7 @@ const portalPageHTML = `<!DOCTYPE html>
 
       <div class="card">
         <div class="row">
-          <span class="hd-title"><i class="ico ico-chart" aria-hidden="true"></i>{{.T.CardTraffic}}</span>
+          <h2 class="hd-title"><i class="ico ico-chart" aria-hidden="true"></i>{{.T.CardTraffic}}</h2>
           <span class="figure mono" id="traffic-display">{{.TrafficDisplay}}</span>
         </div>
 
@@ -1045,7 +1118,7 @@ const portalPageHTML = `<!DOCTYPE html>
              "width: N.N%", with the percent sign outside the action, is what
              html/template's CSS filter accepts; a value that carries its own '%'
              is rejected and the bar renders at zero width for every subscriber. -->
-        <div class="meter">
+        <div class="meter" id="traffic-meter" role="progressbar" aria-label="{{.T.CardTraffic}}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{.TrafficPercent}}">
           <div class="meter-fill" id="traffic-fill" style="width: {{.TrafficPercent}}%"></div>
         </div>
 
@@ -1086,7 +1159,7 @@ const portalPageHTML = `<!DOCTYPE html>
 
 
       <div class="card">
-        <div class="hd-title"><i class="ico ico-clock" aria-hidden="true"></i>{{.T.CardCountdown}}</div>
+        <h2 class="hd-title"><i class="ico ico-clock" aria-hidden="true"></i>{{.T.CardCountdown}}</h2>
 
         {{- if .Lifetime}}
         <div class="count-inf"><i class="ico ico-infinity" aria-hidden="true"></i>{{.ExpiresAt}}</div>
@@ -1121,7 +1194,7 @@ const portalPageHTML = `<!DOCTYPE html>
 
 
     <div class="card">
-      <div class="hd-title"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.T.CardPolicies}}</div>
+      <h2 class="hd-title"><i class="ico ico-gamepad" aria-hidden="true"></i>{{.T.CardPolicies}}</h2>
       <div class="chips">
         {{- if .Policies}}
         {{- range .Policies}}
@@ -1136,7 +1209,7 @@ const portalPageHTML = `<!DOCTYPE html>
 
     <div class="card">
       <div class="hd">
-        <span class="hd-title"><i class="ico ico-globe" aria-hidden="true"></i>{{.T.CardEndpoints}}</span>
+        <h2 class="hd-title"><i class="ico ico-globe" aria-hidden="true"></i>{{.T.CardEndpoints}}</h2>
         <span class="pill pill-mute">{{.T.HintTapCopy}}</span>
       </div>
 
@@ -1162,7 +1235,7 @@ const portalPageHTML = `<!DOCTYPE html>
 
     <div class="card">
       <div class="hd">
-        <span class="hd-title"><i class="ico ico-smartphone" aria-hidden="true"></i>{{.T.CardGuide}}</span>
+        <h2 class="hd-title"><i class="ico ico-smartphone" aria-hidden="true"></i>{{.T.CardGuide}}</h2>
         <span class="hd-note">{{.T.GuideArrowNote}}</span>
       </div>
 

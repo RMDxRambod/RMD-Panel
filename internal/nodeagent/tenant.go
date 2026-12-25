@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -51,12 +52,15 @@ type tenantRuntime struct {
 	handler *dns.Handler
 	// pool is this tenant's upstream pool: the shared instance pool
 	// by default, or its own pool when the panel sends upstreams.
-	pool     *upstream.UpstreamPool
-	poolKey  string
-	remote   RemoteTenant
-	enabled  bool
-	warnings []string
-	lastErr  string
+	pool    *upstream.UpstreamPool
+	poolKey string
+	// upstreamSem is the agent's shared exchange budget, installed
+	// on every pool this tenant creates (round 6).
+	upstreamSem chan struct{}
+	remote      RemoteTenant
+	enabled     bool
+	warnings    []string
+	lastErr     string
 
 	relayBytes atomic.Uint64
 	// usageLedger persists this logical node's relayed bytes by local
@@ -160,6 +164,13 @@ func rateLimitFor(cfg *InstanceConfig, remote RemoteTenant) int {
 func (t *tenantRuntime) newHandler(pool *upstream.UpstreamPool, rateLimitQPS int) *dns.Handler {
 	h := dns.NewHandler(t.clients, t.cache, t.matcher, pool, t.stats, t.cfg.PublicIP)
 	h.SetRateLimit(rateLimitQPS)
+	// Handler replacement (pool/rate-limit swap) inherits the
+	// global in-flight budget and this tenant's slice of it.
+	if t.handler != nil {
+		if budget, cap := t.handler.InFlightBudgetOf(); budget != nil {
+			h.SetInFlightBudget(budget, cap)
+		}
+	}
 	return h
 }
 
@@ -309,6 +320,9 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 		} else {
 			wantPool = upstream.NewUpstreamPool(
 				remote.Upstreams, 2*time.Second, true, "")
+			if t.upstreamSem != nil {
+				wantPool.SetExchangeBudget(t.upstreamSem)
+			}
 		}
 	}
 	poolChanged := wantPool != t.pool
@@ -387,6 +401,8 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 		resetApplied := false
 		if old != nil {
 			c.UUID = old.UUID
+			c.OwnerResellerID = old.OwnerResellerID
+			c.NodeID = old.NodeID
 			if c.Token == "" {
 				c.Token = old.Token
 			}
@@ -447,7 +463,13 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 			// A manual reset still zeroes via TrafficResetAt above.
 			c.TrafficUsedBytes = *rc.TrafficUsedBytes
 		}
-		batch = append(batch, c)
+		// Changed-only (round 6): an unchanged account earns no
+		// write. The old path ReplaceClients'd the whole set,
+		// Reload()ed (decrypt all) and ListClients'd again on
+		// every snapshot apply, per tenant.
+		if old == nil || !syncClientEqual(old, &c) {
+			batch = append(batch, c)
+		}
 	}
 	var deleteIDs []string
 	for id := range byID {
@@ -455,26 +477,59 @@ func (t *tenantRuntime) syncClientsLocked(remote RemoteTenant) error {
 			deleteIDs = append(deleteIDs, id)
 		}
 	}
-	// One transaction for the whole set: a duplicate identity or a
-	// write failure leaves the previous subscribers untouched.
-	if err := t.db.ReplaceClients(batch, deleteIDs); err != nil {
-		return fmt.Errorf("tenant %s: sync clients: %w", t.id, err)
-	}
-	t.clients.Reload()
-	if clients, err := t.db.ListClients(); err == nil {
-		var sum uint64
-		for i := range clients {
-			sum += clients[i].TrafficUsedBytes
+	if len(batch) > 0 || len(deleteIDs) > 0 {
+		// One transaction for the changed set: a duplicate identity
+		// or a write failure leaves the previous subscribers
+		// untouched.
+		if err := t.db.ReplaceClients(batch, deleteIDs); err != nil {
+			return fmt.Errorf("tenant %s: sync clients: %w", t.id, err)
 		}
-		// Never let a sync shrink the baseline: deleting a client
-		// must not refund its historical usage against the cap.
-		if prev := t.trafficUsedApprox(); prev > sum {
-			sum = prev
-		}
-		t.baselineUsed.Store(sum)
-		t.baselineRelay.Store(t.relayBytes.Load())
+		t.clients.RefreshClients(batch, deleteIDs)
 	}
+	// Baseline from the list already in hand, adjusted for the
+	// changed/deleted rows — no second full decrypt.
+	var sum uint64
+	for _, old := range existing {
+		sum += old.TrafficUsedBytes
+	}
+	for _, c := range batch {
+		if old := byID[c.ID]; old != nil {
+			sum -= old.TrafficUsedBytes
+		}
+		sum += c.TrafficUsedBytes
+	}
+	for _, id := range deleteIDs {
+		sum -= byID[id].TrafficUsedBytes
+	}
+	// Never let a sync shrink the baseline: deleting a client
+	// must not refund its historical usage against the cap.
+	if prev := t.trafficUsedApprox(); prev > sum {
+		sum = prev
+	}
+	t.baselineUsed.Store(sum)
+	t.baselineRelay.Store(t.relayBytes.Load())
 	return nil
+}
+
+// syncClientEqual compares the fields a snapshot sync can move.
+// StoredEnabled/ServiceSuspended are derived, not synced.
+func syncClientEqual(a, b *database.Client) bool {
+	return a.ID == b.ID && a.UUID == b.UUID && a.Name == b.Name &&
+		a.Token == b.Token && a.RegisterSecret == b.RegisterSecret &&
+		slices.Equal(a.AllowedIPs, b.AllowedIPs) &&
+		a.TrafficLimitGB == b.TrafficLimitGB && a.MaxClients == b.MaxClients &&
+		a.TrafficUsedBytes == b.TrafficUsedBytes &&
+		a.ExpiresAt.Equal(b.ExpiresAt) && a.CreatedAt.Equal(b.CreatedAt) &&
+		a.LastSeen.Equal(b.LastSeen) && a.TotalQueries == b.TotalQueries &&
+		a.Enabled == b.Enabled && a.Note == b.Note &&
+		slices.Equal(a.CustomPolicies, b.CustomPolicies) &&
+		a.ProfilePlan == b.ProfilePlan &&
+		a.TrafficResetCycle == b.TrafficResetCycle &&
+		a.TrafficResetAnchor.Equal(b.TrafficResetAnchor) &&
+		a.TrafficResetCount == b.TrafficResetCount &&
+		a.TrafficPrevCycleBytes == b.TrafficPrevCycleBytes &&
+		a.TrafficManualResetAt == b.TrafficManualResetAt &&
+		a.OwnerResellerID == b.OwnerResellerID && a.NodeID == b.NodeID
 }
 
 // capBytes is the tenant traffic cap in bytes (0 = uncapped).
@@ -581,9 +636,23 @@ func (t *tenantRuntime) status() TenantStatus {
 
 func (t *tenantRuntime) usage() TenantUsage {
 	st := t.status()
+	clients, _ := t.clients.ListClientsWindow(0, -1)
+	return t.usageFromStatus(st, clients)
+}
+
+// usageWindow is usage() with only one window of client-usage rows
+// built (heartbeat paging, round 6): status is computed once and
+// the full client list is never materialised for a 2000-row page.
+func (t *tenantRuntime) usageWindow(offset, limit int) (TenantUsage, TenantStatus, int) {
+	st := t.status()
+	clients, total := t.clients.ListClientsWindow(offset, limit)
+	return t.usageFromStatus(st, clients), st, total
+}
+
+func (t *tenantRuntime) usageFromStatus(st TenantStatus, clients []database.Client) TenantUsage {
 	live := t.stats.GetLiveStats()
 	u := TenantUsage{
-		TenantID:     t.originalID(),
+		TenantID:     st.TenantID,
 		Enabled:      st.Enabled,
 		Domain:       st.Domain,
 		AllowedPlans: st.AllowedPlans,
@@ -602,13 +671,14 @@ func (t *tenantRuntime) usage() TenantUsage {
 		CacheHits:    live.CacheHits,
 		CacheMisses:  live.CacheMisses,
 	}
-	if clients, err := t.clients.ListClients(); err == nil {
+	if clients != nil {
 		u.ClientUsage = make([]ClientUsage, 0, len(clients))
 		for i := range clients {
 			c := &clients[i]
 			cu := ClientUsage{
-				ID:               c.ID,
-				TrafficUsedBytes: t.clients.TrafficUsed(c),
+				ID: c.ID,
+				// ListClientsWindow already folded pending bytes in;
+				TrafficUsedBytes: c.TrafficUsedBytes,
 				TrafficLimitGB:   c.TrafficLimitGB,
 				Enabled:          c.Enabled,
 				AllowedIPs:       append([]string(nil), c.AllowedIPs...),

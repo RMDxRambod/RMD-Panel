@@ -66,7 +66,7 @@ export default function Logs() {
   const columns = useMemo<ColumnsType<QueryItem>>(() => {
     const cols: ColumnsType<QueryItem> = [
       { title: t('logs.col.time'), key: 'time', width: wide ? 100 : 72, render: (_: unknown, q) => <Typography.Text type="secondary" style={{ fontSize: 12 }}>{timeOf(q, i18n.language === 'fa')}</Typography.Text> },
-      { title: t('logs.col.domain'), key: 'domain', width: wide ? 220 : 132, ellipsis: true, render: (_: unknown, q) => <Typography.Text dir="ltr" style={{ fontFamily: 'monospace' }}>{q.domain || '—'}</Typography.Text> },
+      { title: t('logs.col.domain'), key: 'domain', width: wide ? 220 : 132, ellipsis: true, render: (_: unknown, q) => (<Tooltip title={q.domain || '—'} trigger={['hover', 'focus', 'click']}><Typography.Text dir="ltr" tabIndex={0} ellipsis style={{ fontFamily: 'monospace', maxWidth: '100%' }}>{q.domain || '—'}</Typography.Text></Tooltip>) },
     ]
     if (wide) {
       cols.push({
@@ -88,7 +88,7 @@ export default function Logs() {
           ),
       })
       cols.push({ title: t('logs.col.protocol'), key: 'proto', width: 74, render: (_: unknown, q) => <Tag bordered={false}>{q.protocol || 'UDP'}</Tag> })
-      cols.push({ title: t('logs.col.rule'), key: 'rule', width: 150, ellipsis: true, render: (_: unknown, q) => <Typography.Text type="secondary">{q.rule_matched || '—'}</Typography.Text> })
+      cols.push({ title: t('logs.col.rule'), key: 'rule', width: 150, ellipsis: true, render: (_: unknown, q) => (<Tooltip title={q.rule_matched || '—'} trigger={['hover', 'focus', 'click']}><Typography.Text type="secondary" tabIndex={0} ellipsis style={{ maxWidth: '100%' }}>{q.rule_matched || '—'}</Typography.Text></Tooltip>) })
     }
     cols.push({
       title: t('logs.col.decision'),
@@ -98,11 +98,11 @@ export default function Logs() {
         const d = decisionOf(q.action)
         return (
           <Space size={4} wrap={false}>
-            <Tooltip title={d ? `${t(`logs.tip.${d}`)} (${q.action})` : q.action}>
-              <Tag color={d ? COLOR[d] : undefined} style={{ marginInlineEnd: 0 }}>{d ? t(`logs.tag.${d}`) : q.action}</Tag>
+            <Tooltip title={d ? `${t(`logs.tip.${d}`)} (${q.action})` : q.action} trigger={['hover', 'focus', 'click']}>
+              <Tag color={d ? COLOR[d] : undefined} tabIndex={0} style={{ marginInlineEnd: 0 }}>{d ? t(`logs.tag.${d}`) : q.action}</Tag>
             </Tooltip>
             {q.cached && (
-              <Tooltip title={t('logs.tip.CACHED')}>
+              <Tooltip title={t('logs.tip.CACHED')} trigger={['hover', 'focus', 'click']}>
                 <Tag color="cyan" style={{ marginInlineEnd: 0 }}>{t('logs.tag.CACHED')}</Tag>
               </Tooltip>
             )}
@@ -159,7 +159,7 @@ export default function Logs() {
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       <Flex justify="space-between" align="flex-end" gap={12} wrap>
         <div>
-          <Typography.Title level={3} style={{ margin: 0 }}>{t('logs.title')}</Typography.Title>
+          <Typography.Title level={1} style={{ margin: 0 }}>{t('logs.title')}</Typography.Title>
           <Typography.Text type="secondary">{t('logs.subtitle', { max: BUFFER_MAX })}</Typography.Text>
         </div>
         <Space wrap>
@@ -170,7 +170,7 @@ export default function Logs() {
 
       <Card size="small" styles={{ body: { padding: 12 } }}>
         <Flex gap={8} wrap align="center">
-          <Input allowClear prefix={<SearchOutlined />} placeholder={t('logs.search')} value={text} onChange={(e) => setText(e.target.value)} style={{ flex: '1 1 220px', minWidth: 0 }} />
+          <Input type="search" allowClear prefix={<SearchOutlined />} placeholder={t('logs.search')} aria-label={t('logs.search')} value={text} onChange={(e) => setText(e.target.value)} style={{ flex: '1 1 220px', minWidth: 0 }} />
           <Select<DecisionFilter> value={filter} onChange={setFilter} options={decisionOptions} style={{ minWidth: 130 }} aria-label={t('logs.decision')} />
           <Button type={held ? 'primary' : 'default'} icon={held ? <CaretRightOutlined /> : <StopOutlined />} onClick={() => setHeld((p) => !p)}>
             {held ? t('logs.resume') : t('logs.hold')}

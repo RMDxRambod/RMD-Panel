@@ -90,11 +90,14 @@ type cacheShard struct {
 }
 
 type Cache struct {
-	shards  [numShards]*cacheShard
-	maxSize int
+	shards [numShards]*cacheShard
+	// maxSize/maxBytes are atomic: the node agent rebalances the
+	// global cache budget across tenants as they come and go
+	// (round 6) while queries read the caps on the hot path.
+	maxSize atomic.Int64
 	// maxBytes bounds total stored bytes: an entry-count cap alone
 	// let 20,000 huge TXT/DNSSEC answers pin gigabytes.
-	maxBytes int
+	maxBytes atomic.Int64
 	minTTL   uint32
 	maxTTL   uint32
 	hits     atomic.Uint64
@@ -149,8 +152,6 @@ func NewCache(maxSize int, minTTL, maxTTL uint32) *Cache {
 	}
 
 	c := &Cache{
-		maxSize:    maxSize,
-		maxBytes:   maxSize * 2048,
 		minTTL:     minTTL,
 		maxTTL:     maxTTL,
 		staleFor:   defaultStaleWindow,
@@ -158,6 +159,8 @@ func NewCache(maxSize int, minTTL, maxTTL uint32) *Cache {
 		refreshSem: make(chan struct{}, maxRefreshWorkers),
 		stop:       make(chan struct{}),
 	}
+	c.maxSize.Store(int64(maxSize))
+	c.maxBytes.Store(int64(maxSize) * 2048)
 
 	for i := range c.shards {
 		c.shards[i] = &cacheShard{
@@ -169,6 +172,26 @@ func NewCache(maxSize int, minTTL, maxTTL uint32) *Cache {
 
 	return c
 }
+
+// SetMaxSize moves the entry/byte budget and trims shards that
+// are now over it (earliest-expiry first, via the normal eviction
+// path). The agent divides one global budget across tenants.
+func (c *Cache) SetMaxSize(maxSize int) {
+	if maxSize <= 0 {
+		return
+	}
+	c.maxSize.Store(int64(maxSize))
+	c.maxBytes.Store(int64(maxSize) * 2048)
+	now := time.Now()
+	for _, shard := range c.shards {
+		shard.mu.Lock()
+		c.evictLocked(shard, now, 1)
+		shard.mu.Unlock()
+	}
+}
+
+// MaxSize is the current entry budget.
+func (c *Cache) MaxSize() int { return int(c.maxSize.Load()) }
 
 func (c *Cache) getShard(key string) *cacheShard {
 	return c.shards[maphash.String(shardSeed, key)%numShards]
@@ -459,11 +482,11 @@ func (c *Cache) clampRRs(rrs []dns.RR) {
 // of the numShards maps gets an equal slice of it, with a floor of 1 so a very
 // small configured cache still stores answers instead of evicting on every Put.
 func (c *Cache) shardCap() int {
-	return max(c.maxSize/numShards, 1)
+	return max(int(c.maxSize.Load())/numShards, 1)
 }
 
 func (c *Cache) shardByteCap() int {
-	return max(c.maxBytes/numShards, 4096)
+	return max(int(c.maxBytes.Load())/numShards, 4096)
 }
 
 // maxEntrySize is the largest single answer the cache will store.

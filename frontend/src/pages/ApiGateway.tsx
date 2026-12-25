@@ -98,7 +98,7 @@ export default function ApiGateway() {
     onError: (e) => void message.error(errText(e, t('shared.failed'))),
   })
 
-  if (error && !cfg) return <Alert type="error" showIcon title={errText(error, t('shared.failed'))} action={<a onClick={() => void refetch()}>{t('common.retry')}</a>} />
+  if (error && !cfg) return <Alert type="error" showIcon title={errText(error, t('shared.failed'))} action={<Button size="small" onClick={() => void refetch()}>{t('common.retry')}</Button>} />
 
   const key = cfg?.server?.api_key ?? ''
   const isPublic = cfg?.server?.api_bind === '0.0.0.0'
@@ -129,7 +129,7 @@ export default function ApiGateway() {
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       <div>
-        <Typography.Title level={3} style={{ margin: 0 }}>
+        <Typography.Title level={1} style={{ margin: 0 }}>
           {t('api.title')}
         </Typography.Title>
         <Typography.Text type="secondary">{t('api.subtitle')}</Typography.Text>
@@ -688,7 +688,7 @@ function WebhooksCard() {
             {
               title: L('Enabled', 'فعال'),
               render: (_, h) => (
-                <Switch checked={h.enabled} loading={act.isPending} disabled={act.isPending} onChange={(v) => { if (!act.isPending) act.mutate({ id: h.id, kind: 'toggle', enabled: v }) }} aria-label={h.url} />
+                <Switch checked={h.enabled} loading={act.isPending} disabled={act.isPending} onChange={(v) => { if (!act.isPending) act.mutate({ id: h.id, kind: 'toggle', enabled: v }) }} aria-label={`${L('Webhook enabled', 'فعال بودن وبهوک')}: ${h.url}`} />
               ),
             },
             {

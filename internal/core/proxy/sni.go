@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/logsample"
 )
 
 const (
@@ -191,6 +192,8 @@ type Server struct {
 	// GuardStats for why the distinction is the one an operator needs.
 	refused    atomic.Uint64
 	unreadable atomic.Uint64
+	// refusedLog samples guard-refusal lines (round 6).
+	refusedLog *logsample.Sampler
 	listeners  []net.Listener
 	mu         sync.Mutex
 	cancel     context.CancelFunc
@@ -367,13 +370,14 @@ func NewServer(
 	access AccessValidator,
 ) *Server {
 	s := &Server{
-		settings: settings,
-		bindHost: bindHost,
-		domain:   domain,
-		access:   access,
-		guard:    newTargetGuard(),
-		slots:    make(chan struct{}, maxConcurrentRelays),
-		pending:  make(chan struct{}, maxPendingHandshakes),
+		settings:   settings,
+		bindHost:   bindHost,
+		domain:     domain,
+		access:     access,
+		guard:      newTargetGuard(),
+		refusedLog: logsample.New(128),
+		slots:      make(chan struct{}, maxConcurrentRelays),
+		pending:    make(chan struct{}, maxPendingHandshakes),
 	}
 	if m, ok := access.(TrafficMeter); ok {
 		s.meter = m
@@ -811,7 +815,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	if err != nil {
 		s.refused.Add(1)
 		if !errors.Is(err, ErrTargetMalformed) {
-			log.Printf("[SNI Proxy] Refused relay from %s: %v", clientIP, err)
+			s.refusedLog.Printf("[SNI Proxy] Refused relay from %s: %v", clientIP, err)
 		}
 		return
 	}

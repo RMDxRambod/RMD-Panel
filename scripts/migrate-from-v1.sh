@@ -55,6 +55,19 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# One migration at a time: concurrent runs must not interleave
+# archive/delete/install.
+if command -v flock >/dev/null 2>&1; then
+    mkdir -p /run/lock 2>/dev/null || true
+    exec 9>/run/lock/rmd-migrate-v1.lock
+    if ! flock -n 9; then
+        say "${RED}Error: another migration/install is already running; nothing was touched.${NC}"
+        exit 1
+    fi
+else
+    warn "flock is unavailable; concurrent migrations are not locked."
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MIGRATE_BIN=""
 for candidate in "${SCRIPT_DIR}/rmd-panel-linux-amd64" \
@@ -163,9 +176,13 @@ if [ "$NO_BACKUP" -ne 1 ]; then
                   etc/systemd/resolved.conf.d/hyperdns.conf; do
         [ -e "/${member}" ] && ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
     done
+    if [ -z "${ARCHIVE_MEMBERS}" ]; then
+        # No v1 footprint at all: nothing to archive or delete,
+        # so an empty archive must not abort the install.
+        rm -f "$ARCHIVE"
+        ok "no legacy files to archive"
     # shellcheck disable=SC2086
-    if [ -n "${ARCHIVE_MEMBERS}" ] \
-        && tar czf "$ARCHIVE" -C / ${ARCHIVE_MEMBERS} 2>/dev/null \
+    elif tar czf "$ARCHIVE" -C / ${ARCHIVE_MEMBERS} 2>/dev/null \
         && [ -s "$ARCHIVE" ] && tar tzf "$ARCHIVE" >/dev/null 2>&1; then
         ok "archive sha256: $(sha256sum "$ARCHIVE" | awk '{print $1}')"
         ok "archived to ${ARCHIVE} (keep it until the new install is verified)"
@@ -223,8 +240,20 @@ ok "hdns / hyperdns CLI links removed"
 
 # cron lines that reference hyperdns (v1 never installed any, but a hand-run may have)
 for f in /etc/cron.d/hyperdns /var/spool/cron/root /var/spool/cron/crontabs/root; do
-    if [ -f "$f" ] && grep -q hyperdns "$f" 2>/dev/null; then
-        sed -i '/hyperdns/d' "$f" && ok "hyperdns cron lines removed from $f"
+    # Never edit through a symlink, and replace atomically: a
+    # crash mid-edit must not leave a truncated crontab.
+    if [ -f "$f" ] && [ ! -L "$f" ] && grep -q hyperdns "$f" 2>/dev/null; then
+        cron_tmp="$(mktemp "$(dirname "$f")/.hyperdns-cron.XXXXXX" 2>/dev/null || true)"
+        if [ -n "${cron_tmp}" ] \
+            && { grep -v hyperdns "$f" > "${cron_tmp}" || [ "$?" -eq 1 ]; }; then
+            chmod --reference="$f" "${cron_tmp}" 2>/dev/null || chmod 0600 "${cron_tmp}"
+            chown --reference="$f" "${cron_tmp}" 2>/dev/null || true
+            mv -f "${cron_tmp}" "$f" \
+                && ok "hyperdns cron lines removed from $f"
+        else
+            rm -f "${cron_tmp}"
+            warn "could not rewrite $f; remove its hyperdns lines manually"
+        fi
     fi
 done
 

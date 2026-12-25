@@ -892,8 +892,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if strings.TrimSpace(in.Text) == "" {
 			return nil, fmt.Errorf("message text is empty")
 		}
-		sent := rt.doBroadcastAudience(in.Audience, strings.TrimSpace(in.Text))
-		return map[string]any{"sent": sent, "delivered": sent > 0}, nil
+		queued, dropped := rt.doBroadcastAudience(in.Audience, strings.TrimSpace(in.Text))
+		// "sent" kept for panel compatibility = queued count;
+		// delivery itself is the worker's, per recipient.
+		return map[string]any{"sent": queued, "queued": queued, "dropped": dropped, "delivered": false}, nil
 
 	case "broadcast_schedule":
 		var in struct {

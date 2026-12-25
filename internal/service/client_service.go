@@ -63,6 +63,11 @@ var ErrInvalidTrafficCycle = errors.New("invalid traffic reset cycle")
 //
 // An empty string is valid and means "no address on file": both UpdateClient and
 // SetClientIP use it to clear the list.
+// NormalizeAllowedIP canonicalises an address the way registration
+// stores it (exported for the node portal's gateway-wide conflict
+// check, which must compare like with like).
+func NormalizeAllowedIP(raw string) (string, error) { return normalizeAllowedIP(raw) }
+
 func normalizeAllowedIP(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -466,6 +471,93 @@ func (s *ClientService) refreshClientIndex(c *database.Client) {
 	s.indexLockedElig(&stored, now, elig, nil)
 }
 
+// RefreshClients re-files changed accounts and drops deleted ones
+// without the full-database rescan reloadCache performs (round 6:
+// tenant config sync used to ReplaceClients every account, Reload
+// (decrypt all) and ListClients again on every snapshot). The
+// ambiguous-IP fence is recomputed over the in-memory index, so an
+// address claimed by two eligible accounts still serves nobody.
+func (s *ClientService) RefreshClients(changed []database.Client, deletedIDs []string) {
+	if s == nil || (len(changed) == 0 && len(deletedIDs) == 0) {
+		return
+	}
+	now := time.Now()
+	elig := s.loadEligibility(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range deletedIDs {
+		s.deindexLocked(s.idMap[id])
+	}
+	for i := range changed {
+		stored := changed[i]
+		stored.AllowedIPs = slices.Clone(changed[i].AllowedIPs)
+		stored.CustomPolicies = slices.Clone(changed[i].CustomPolicies)
+		s.deindexLocked(s.idMap[stored.ID])
+		indexInto(s.idMap, s.ipMap, s.tokenMap, s.uuidMap, &stored, now, elig, nil)
+	}
+	// Ambiguous-IP fence over the live index (memory only).
+	owner := map[string]string{}
+	for _, c := range s.idMap {
+		if c == nil || !c.Enabled || (!c.ExpiresAt.IsZero() && now.After(c.ExpiresAt)) || !elig.eligible(c) {
+			continue
+		}
+		for _, ip := range c.AllowedIPs {
+			if ip == "" {
+				continue
+			}
+			if prev, seen := owner[ip]; seen && prev != c.ID {
+				if s.ipMap[ip] != nil {
+					log.Printf("[ClientService] IP %s is registered to multiple eligible accounts; refusing it until the duplicate is removed", ip)
+					delete(s.ipMap, ip)
+				}
+			} else {
+				owner[ip] = c.ID
+			}
+		}
+	}
+}
+
+// ListClientsWindow returns one sorted-by-id window of accounts
+// from the in-memory index plus the total count, with pending
+// (unflushed) traffic folded in. Heartbeat usage paging uses it so
+// a 2000-entry window no longer costs a full DB decrypt + full
+// ClientUsage build for every tenant first (round 6).
+func (s *ClientService) ListClientsWindow(offset, limit int) ([]database.Client, int) {
+	if s == nil {
+		return nil, 0
+	}
+	s.mu.RLock()
+	ids := make([]string, 0, len(s.idMap))
+	for id := range s.idMap {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	total := len(ids)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > total {
+		offset = total
+	}
+	end := total
+	if limit >= 0 && offset+limit < end {
+		end = offset + limit
+	}
+	out := make([]database.Client, 0, end-offset)
+	for _, id := range ids[offset:end] {
+		c := *s.idMap[id]
+		c.AllowedIPs = slices.Clone(c.AllowedIPs)
+		c.CustomPolicies = slices.Clone(c.CustomPolicies)
+		out = append(out, c)
+	}
+	s.mu.RUnlock()
+	for i := range out {
+		out[i].TrafficUsedBytes += s.traffic.get(out[i].ID)
+		s.migrateStoredProfile(&out[i])
+	}
+	return out, total
+}
+
 // IsIPAllowed resolves a source address to its subscriber account.
 //
 // It is one map lookup behind a read lock — measured at 15–18ns on a 1000-account
@@ -506,6 +598,36 @@ func (s *ClientService) IsIPAllowed(ip string) (*database.Client, bool) {
 		return nil, false
 	}
 	return client, true
+}
+
+// IPOwnerLive reports whether a live (enabled, unexpired) account
+// other than excludeID holds ip in this service's index. The node
+// portal uses it for the gateway-wide conflict check: each tenant
+// has its own database, so the per-DB duplicate check inside
+// RegisterIP cannot see another tenant's binding — and binding the
+// same address under two tenants makes gateway routing ambiguous,
+// cutting the victim off (round 6).
+func (s *ClientService) IPOwnerLive(ip string, excludeID string) bool {
+	if s == nil || ip == "" {
+		return false
+	}
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, c := range s.idMap {
+		if c == nil || c.ID == excludeID || !c.Enabled {
+			continue
+		}
+		if !c.ExpiresAt.IsZero() && now.After(c.ExpiresAt) {
+			continue
+		}
+		for _, bound := range c.AllowedIPs {
+			if bound == ip {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *ClientService) IsAllowAll() bool {
@@ -1107,7 +1229,7 @@ func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Clien
 		release()
 	}()
 
-	client, alreadyPresent, err := s.db.RegisterIPForClient(cached.ID, newIP)
+	client, alreadyPresent, err := s.db.RegisterIPForClientSecret(cached.ID, strings.TrimSpace(secret), newIP)
 	// An expired account is disabled on disk by that call, so the index has to be
 	// updated even though an error came back — otherwise ipMap keeps serving the
 	// account until the next unrelated write. A targeted refresh rather than
@@ -1124,12 +1246,14 @@ func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Clien
 // secret stops working the moment this returns — that immediacy is what makes
 // a circulated secret revocable.
 func (s *ClientService) RegenerateRegisterSecret(id string) (string, error) {
-	client, err := s.db.GetClient(id)
+	// One transaction against the fresh record: Get+Save wrote a
+	// stale whole record back and could resurrect a concurrent
+	// disable / IP bind / traffic flush (round 6).
+	client, err := s.db.MutateClient(id, func(c *database.Client) error {
+		c.RegisterSecret = GenerateRegisterSecret()
+		return nil
+	})
 	if err != nil {
-		return "", err
-	}
-	client.RegisterSecret = GenerateRegisterSecret()
-	if err := s.db.SaveClient(*client); err != nil {
 		return "", err
 	}
 	s.mu.Lock()
@@ -1204,14 +1328,13 @@ func (s *ClientService) DeleteClient(id string) error {
 }
 
 func (s *ClientService) ToggleClient(id string, enabled bool) (*database.Client, error) {
-	c, err := s.db.GetClient(id)
-	if err != nil {
-		return nil, err
-	}
-	c.Enabled = enabled
-	err = s.db.SaveClient(*c)
+	c, err := s.db.MutateClient(id, func(c *database.Client) error {
+		c.Enabled = enabled
+		c.StoredEnabled = enabled
+		return nil
+	})
 	if err == nil {
-		s.reloadCache()
+		s.refreshClientIndex(c)
 	}
 	return c, err
 }
@@ -1318,21 +1441,17 @@ func (s *ClientService) ResetClientTraffic(id string) error {
 	// add pre-reset bytes on top of the zero written here.
 	s.traffic.reset(id)
 
-	client, err := s.db.GetClient(id)
+	client, err := s.db.MutateClient(id, func(c *database.Client) error {
+		c.TrafficUsedBytes = 0
+		// The stamp is what the external node compares to zero its
+		// own counter; without it the reset never left this panel.
+		c.TrafficManualResetAt = nextManualResetAt(c.TrafficManualResetAt, time.Now())
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	if client == nil {
-		return fmt.Errorf("client not found")
-	}
-	client.TrafficUsedBytes = 0
-	// The stamp is what the external node compares to zero its own
-	// counter; without it the reset never left this panel.
-	client.TrafficManualResetAt = nextManualResetAt(client.TrafficManualResetAt, time.Now())
-	if err := s.db.SaveClient(*client); err != nil {
-		return err
-	}
-	s.reloadCache()
+	s.refreshClientIndex(client)
 	return s.bumpNodeForReset(client.NodeID)
 }
 

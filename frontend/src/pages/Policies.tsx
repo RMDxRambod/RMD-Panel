@@ -1,6 +1,6 @@
 import { DeleteOutlined, PlusOutlined, SearchOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Alert, App as AntApp, Button, Card, Col, Empty, Flex, Input, List, Row, Space, Switch, Tabs, Tag, Typography } from 'antd'
+import { Alert, App as AntApp, Button, Card, Col, Empty, Flex, Input, List, Popconfirm, Row, Space, Switch, Tabs, Tag, Typography } from 'antd'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
@@ -136,7 +136,7 @@ function DomainListEditor({ listKey, wildcard, rules, hint, needle = '' }: { lis
         style={{ maxHeight: 280, overflowY: 'auto' }}
         renderItem={(d) => (
           <List.Item
-            actions={[<Button key="rm" type="text" danger size="small" loading={save.isPending} disabled={readOnly || save.isPending} icon={<DeleteOutlined />} aria-label={t('policies.custom.remove')} onClick={() => { if (!save.isPending) save.mutate({ [listKey]: items.filter((x) => x !== d) }) }} />]}
+            actions={[<Popconfirm key="rm" title={`${t('policies.custom.remove')}: ${d}`} okText={t('policies.custom.remove')} okButtonProps={{ danger: true, loading: save.isPending, disabled: save.isPending }} cancelText={t('common.cancel')} onConfirm={() => { if (!save.isPending) save.mutate({ [listKey]: items.filter((x) => x !== d) }) }}><Button type="text" danger size="small" loading={save.isPending} disabled={readOnly || save.isPending} icon={<DeleteOutlined />} aria-label={`${t('policies.custom.remove')}: ${d}`} /></Popconfirm>]}
           >
             <Typography.Text code dir="ltr">{d}</Typography.Text>
           </List.Item>
@@ -239,10 +239,10 @@ export default function Policies() {
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       <Flex justify="space-between" align="flex-end" gap={12} wrap>
         <div>
-          <Typography.Title level={3} style={{ margin: 0 }}>{t('policies.title')}</Typography.Title>
+          <Typography.Title level={1} style={{ margin: 0 }}>{t('policies.title')}</Typography.Title>
           <Typography.Text type="secondary">{t('policies.subtitle')}</Typography.Text>
         </div>
-        <Input allowClear prefix={<SearchOutlined />} placeholder={t('policies.search')} value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 320, width: '100%' }} />
+        <Input type="search" allowClear prefix={<SearchOutlined />} placeholder={t('policies.search')} aria-label={t('policies.search')} value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 320, width: '100%' }} />
       </Flex>
 
       <Card size="small" title={<Space><ThunderboltOutlined />{t('policies.profiles')}</Space>} extra={<Tag>{t('policies.enabledOf', { on: totalOn, total: groups.flatMap((g) => g.items).length })}</Tag>}>

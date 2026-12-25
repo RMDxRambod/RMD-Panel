@@ -320,11 +320,13 @@ func (rt *salesBotRuntime) broadcastAudience(audience string) []*salesBotUser {
 	}
 }
 
-func (rt *salesBotRuntime) doBroadcastAudience(audience, body string) int {
+// doBroadcastAudience enqueues for the chosen audience and
+// returns (queued, dropped); the worker delivers (round 6).
+func (rt *salesBotRuntime) doBroadcastAudience(audience, body string) (int, int) {
 	if audience == "" || audience == "all" {
 		return rt.doBroadcast(body)
 	}
-	sent := 0
+	queued, dropped := 0, 0
 	seen := map[int64]bool{}
 	for _, u := range rt.broadcastAudience(audience) {
 		if u == nil || u.ID == 0 || seen[u.ID] || rt.isBlocked(u.ID) {
@@ -336,13 +338,18 @@ func (rt *salesBotRuntime) doBroadcastAudience(audience, body string) int {
 			template = rt.cfg.BroadcastFA
 		}
 		text := sbTruncateRunes(sbApplyTemplate(template, body), 4096)
-		if rt.send(u.ID, text, nil) == nil {
-			sent++
+		if rt.enqueueBroadcast(u.ID, text) {
+			queued++
 		} else {
-			rt.enqueueBroadcastRetry(u.ID, text)
+			dropped++
 		}
 	}
-	return sent
+	if queued > 0 {
+		if rt.ws != nil {
+			rt.ws.registerBroadcastScope(rt.ws.salesScope)
+		}
+	}
+	return queued, dropped
 }
 
 // --- daily report / scheduled broadcasts / card auto-approve ----------------
@@ -404,10 +411,11 @@ func (rt *salesBotRuntime) runDueShopJobs() {
 	for i := range shop.Scheduled {
 		item := &shop.Scheduled[i]
 		if item.SentAt == 0 && item.SendAt <= rt.now {
-			sent := rt.doBroadcastAudience(item.Audience, item.Text)
-			item.SentCount = sent
-			if sent > 0 {
-				// Timestamp only after a real delivery.
+			queued, _ := rt.doBroadcastAudience(item.Audience, item.Text)
+			item.SentCount = queued
+			if queued > 0 {
+				// Queued for the worker; delivery is per
+				// recipient with retry from here.
 				item.SentAt = rt.now
 			} else {
 				item.SendAt = rt.now + 3600 // retry later, not sent

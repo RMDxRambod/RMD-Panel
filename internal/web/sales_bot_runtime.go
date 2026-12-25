@@ -592,6 +592,7 @@ type salesBotState struct {
 }
 
 type salesBroadcastRetry struct {
+	ID       string `json:"id,omitempty"`
 	ChatID   int64  `json:"chat_id"`
 	Text     string `json:"text"`
 	Attempts int    `json:"attempts"`
@@ -1387,6 +1388,8 @@ func (rt *salesBotRuntime) menuItemButton(key, lang string, userID int64) (map[s
 			return nil, false
 		}
 		btn = kbButton(sbTr(lang, "menu_support"), "menu:support")
+	case "servers":
+		btn = kbButton(shopText(lang, "🖥 وضعیت سرورها", "🖥 Server status"), "menu:servers")
 	case "faq":
 		btn = kbButton(sbTr(lang, "menu_faq"), "menu:faq")
 	case "education":
@@ -1436,7 +1439,7 @@ func (rt *salesBotRuntime) menuItemButton(key, lang string, userID int64) (map[s
 	return btn, true
 }
 
-var defaultMenuOrder = []string{"buy", "mysubs", "trial", "panel", "wallet", "referral", "miniapp", "support", "faq", "language", "admin"}
+var defaultMenuOrder = []string{"buy", "mysubs", "trial", "panel", "servers", "wallet", "referral", "miniapp", "support", "faq", "language", "admin"}
 
 func (rt *salesBotRuntime) mainMenuKeyboard(lang string, userID int64) map[string]any {
 	layout := rt.shop().MenuLayout
@@ -1458,6 +1461,7 @@ func (rt *salesBotRuntime) mainMenuKeyboard(lang string, userID int64) map[strin
 		add("buy")
 		add("mysubs", "trial")
 		add("panel")
+		add("servers")
 		add("wallet", "referral")
 		add("miniapp")
 		// Education/trust only join the default menu when the
@@ -2708,6 +2712,9 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 	case data == "menu:subs":
 		rt.answerCallback(cb.ID, "")
 		rt.showSubscriptions(chatID, lang, userID)
+	case data == "menu:servers":
+		rt.answerCallback(cb.ID, "")
+		rt.showServerStatus(chatID, lang)
 	case data == "menu:faq":
 		rt.answerCallback(cb.ID, "")
 		rt.sendBanner(chatID, "faq")
@@ -4549,10 +4556,16 @@ func (rt *salesBotRuntime) adminAction(chatID int64, lang string, userID int64, 
 			rt.showAdmin(chatID, lang, userID)
 			return
 		}
-		sent := rt.doBroadcast(body)
-		rt.admResult(chatID, lang, admText(lang,
-			fmt.Sprintf("✅ <b>پیام همگانی برای %d کاربر ارسال شد.</b>", sent),
-			fmt.Sprintf("✅ <b>Broadcast sent to %d users.</b>", sent)), "adm:home")
+		queued, dropped := rt.doBroadcast(body)
+		msg := admText(lang,
+			fmt.Sprintf("✅ <b>پیام همگانی برای %d کاربر در صف ارسال قرار گرفت.</b>", queued),
+			fmt.Sprintf("✅ <b>Broadcast queued for %d users.</b>", queued))
+		if dropped > 0 {
+			msg += admText(lang,
+				fmt.Sprintf("\n⚠️ صف پر بود و %d گیرنده جا ماندند؛ کمی بعد دوباره بفرستید.", dropped),
+				fmt.Sprintf("\n⚠️ The queue was full; %d recipients were not queued. Send again shortly.", dropped))
+		}
+		rt.admResult(chatID, lang, msg, "adm:home")
 	case data == "adm:backup":
 		rt.admShowBackup(chatID, lang)
 	case data == "adm:backup:go":
@@ -4846,8 +4859,11 @@ func sbApplyTemplate(template, message string) string {
 	return template + "\n\n" + message
 }
 
-func (rt *salesBotRuntime) doBroadcast(body string) int {
-	sent := 0
+// doBroadcast enqueues one rendered message per recipient and
+// returns (queued, dropped). Sending is the broadcast worker's
+// job, outside salesBotMu and outside this request (round 6).
+func (rt *salesBotRuntime) doBroadcast(body string) (int, int) {
+	queued, dropped := 0, 0
 	seen := map[int64]bool{}
 	for _, u := range rt.admBroadcastRecipients() {
 		if seen[u.ID] {
@@ -4859,51 +4875,18 @@ func (rt *salesBotRuntime) doBroadcast(body string) int {
 			template = rt.cfg.BroadcastFA
 		}
 		text := sbTruncateRunes(sbApplyTemplate(template, body), 4096)
-		if rt.send(u.ID, text, nil) == nil {
-			sent++
+		if rt.enqueueBroadcast(u.ID, text) {
+			queued++
 		} else {
-			rt.enqueueBroadcastRetry(u.ID, text)
+			dropped++
 		}
 	}
-	return sent
-}
-
-// enqueueBroadcastRetry queues one failed broadcast delivery for
-// the scheduler to retry with backoff (max 5 attempts).
-func (rt *salesBotRuntime) enqueueBroadcastRetry(chatID int64, text string) {
-	if len(rt.state.BroadcastQueue) >= 5000 {
-		return
-	}
-	rt.state.BroadcastQueue = append(rt.state.BroadcastQueue, salesBroadcastRetry{
-		ChatID: chatID, Text: text, Attempts: 1, NextAt: rt.now + 300,
-	})
-}
-
-// drainBroadcastQueue retries due broadcast deliveries; called by
-// the scheduler pass. Returns how many landed.
-func (rt *salesBotRuntime) drainBroadcastQueue() int {
-	if len(rt.state.BroadcastQueue) == 0 {
-		return 0
-	}
-	sent := 0
-	kept := rt.state.BroadcastQueue[:0]
-	for _, q := range rt.state.BroadcastQueue {
-		if q.NextAt > rt.now {
-			kept = append(kept, q)
-			continue
-		}
-		if err := rt.send(q.ChatID, q.Text, nil); err == nil {
-			sent++
-			continue
-		}
-		q.Attempts++
-		if q.Attempts < 5 {
-			q.NextAt = rt.now + int64(300*q.Attempts)
-			kept = append(kept, q)
+	if queued > 0 {
+		if rt.ws != nil {
+			rt.ws.registerBroadcastScope(rt.ws.salesScope)
 		}
 	}
-	rt.state.BroadcastQueue = kept
-	return sent
+	return queued, dropped
 }
 
 func (rt *salesBotRuntime) setPriceValue(planID string, price int64, lang string) string {
@@ -5102,9 +5085,10 @@ func (ws *WebServer) sendSalesBotReminders(ctx context.Context, bot salesBotSett
 	rt := ws.newSalesBotRuntime(ctx, bot)
 	jobs := rt.collectReminders()
 	rt.runDueShopJobs()
-	rt.drainBroadcastQueue()
 	_ = rt.saveState()
 	ws.salesBotMu.Unlock()
+	// Broadcast delivery is the worker's job, outside the lock.
+	ws.registerBroadcastScope("")
 
 	sent := 0
 	var failed []string

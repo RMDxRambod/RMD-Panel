@@ -565,7 +565,14 @@ def main_settings(app, conn):
             conn, "dns_sales_trial_plan", "gaming")) or "gaming",
         "default_node_id": master.get_setting(
             conn, "dns_sales_default_node_id", ""),
-        "brand": "RMD PANEL",
+        # Main bot brand comes from settings (appearance
+        # brand name, then the subscription portal title),
+        # not a hardcoded string.
+        "brand": ((bot_config(conn, MAIN).get("appearance")
+                   or {}).get("brand_name")
+                  or master.get_setting(
+                      conn, "sub_portal_title", "")
+                  or "RMD PANEL"),
         "public_base": (app.cfg.get("central_url") or
                         master.CENTRAL_URL).rstrip("/"),
         "referral_percent": master.get_int_setting(
@@ -856,7 +863,7 @@ CONFIG_DEFAULTS = {
     "profile_layout": {"order": [], "hidden": []},
     "appearance": {"button_style": "default",
                    "accent_color": "#00e5ff", "logo_url": "",
-                   "panel_logo_url": ""},
+                   "panel_logo_url": "", "brand_name": ""},
     "section_banners": {},
     "trust_channel": {"enabled": False, "chat": "", "link": "",
                       "title": "کانال اعتماد خرید",
@@ -1199,9 +1206,11 @@ def normalize_bot_config(raw):
         "accent_color": accent.lower(),
         "logo_url": _banner_value(app_raw.get("logo_url")),
         "panel_logo_url": _banner_value(
-            app_raw.get("panel_logo_url"))}, app_raw,
+            app_raw.get("panel_logo_url")),
+        "brand_name": str(app_raw.get("brand_name") or "")
+        .strip()[:80]}, app_raw,
         ("button_style", "button_styles", "accent_color",
-         "logo_url", "panel_logo_url"), budget)
+         "logo_url", "panel_logo_url", "brand_name"), budget)
     banners = cfg.get("section_banners") if isinstance(
         cfg.get("section_banners"), dict) else {}
     kept, total = {}, 0
@@ -4844,6 +4853,11 @@ class DnsSalesBot:
         order += [key for key in MENU_ITEMS
                   if key in buttons and key not in order
                   and key not in hidden]
+        if not order:
+            # Hiding every item must never leave buyers with an
+            # empty menu: core actions come back.
+            order = [key for key in ("buy", "mysubs", "education")
+                     if key in buttons]
         columns = max(1, min(3, int(layout.get("columns") or 2)))
         rows = []
         for idx in range(0, len(order), columns):
@@ -10141,10 +10155,12 @@ class DnsSalesBot:
             # below if the send fails.
             claim = conn.execute(
                 "UPDATE sales_tickets SET status='answered',"
-                "answered_at=?,answered_by=? WHERE id=? AND "
+                "answered_at=?,answered_by=?,reply_text=? "
+                "WHERE id=? AND "
                 "scope=? AND telegram_user_id=? AND "
                 "status='open'",
-                (self.app.now(), str(user.get("id")), ticket_id,
+                (self.app.now(), str(user.get("id")),
+                 text[:3000], ticket_id,
                  self.scope, str(target)))
             conn.commit()
             if claim.rowcount == 0:
@@ -10196,7 +10212,8 @@ class DnsSalesBot:
             if ticket_id:
                 conn.execute(
                     "UPDATE sales_tickets SET status='open',"
-                    "answered_at=NULL,answered_by='' WHERE id=? "
+                    "answered_at=NULL,answered_by='',"
+                    "reply_text='' WHERE id=? "
                     "AND status='answered'",
                     (ticket_id,))
                 conn.commit()
@@ -10920,12 +10937,20 @@ class DnsSalesBot:
                 "LIMIT 10", (self.scope, str(user_id))).fetchall()
             lines = ["🎫 تیکت‌های من" if lang == "fa" else "🎫 My tickets"]
             for t in rows_data:
-                lines.append("%s [%s] %s · %s" % (
+                status_text = (
+                    ("باز" if t["status"] == "open"
+                     else "پاسخ داده شد") if lang == "fa" else
+                    ("Open" if t["status"] == "open"
+                     else "Answered"))
+                reply = (t["reply_text"] or "")[:500] \
+                    if "reply_text" in t.keys() else ""
+                lines.append("%s [%s] %s · %s%s" % (
                     "🟢" if t["status"] == "open" else "✅",
                     department_label(
                         t["department"] if "department" in t.keys()
                         and t["department"] else "پشتیبانی", lang),
-                    (t["text"] or "")[:80], t["status"]))
+                    (t["text"] or "")[:80], status_text,
+                    ("\n💬 " + reply) if reply else ""))
             if not rows_data:
                 lines.append("تیکتی ندارید." if lang == "fa" else "You have no tickets.")
             self.present(token, chat_id, esc("\n".join(lines)),
@@ -11210,7 +11235,44 @@ def _ensure_broadcast_claims(conn):
         "CREATE TABLE IF NOT EXISTS sales_broadcast_claims("
         "id TEXT PRIMARY KEY,claimed_at INTEGER NOT NULL DEFAULT 0,"
         "attempts INTEGER NOT NULL DEFAULT 0,"
-        "last_error TEXT NOT NULL DEFAULT '')")
+        "last_error TEXT NOT NULL DEFAULT '',"
+        "lease_until INTEGER NOT NULL DEFAULT 0)")
+    cols = {row[1] for row in conn.execute(
+        "PRAGMA table_info(sales_broadcast_claims)").fetchall()}
+    if cols and "lease_until" not in cols:
+        conn.execute(
+            "ALTER TABLE sales_broadcast_claims ADD COLUMN "
+            "lease_until INTEGER NOT NULL DEFAULT 0")
+
+
+def _broadcast_recipient_estimate(conn, scope, audience):
+    """Rough recipient count, for sizing the claim lease."""
+    try:
+        if audience == "panel":
+            row = conn.execute(
+                "SELECT COUNT(DISTINCT telegram_user_id) AS c "
+                "FROM resellers WHERE telegram_user_id<>'' "
+                "AND enabled=1").fetchone()
+        elif audience == "all":
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM sales_bot_users "
+                "WHERE scope=? AND blocked=0", (scope,)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(DISTINCT telegram_user_id) AS c "
+                "FROM sales_orders WHERE owner=? AND kind='dns' "
+                "AND status='approved'", (scope,)).fetchone()
+        return int(row[0] or 0)
+    except Exception:
+        return 0
+
+
+def _broadcast_lease_seconds(recipients):
+    """Claim lease proportional to audience size: at the
+    paced send rate a big broadcast legitimately takes far
+    longer than the old fixed 900s, after which a second
+    worker reclaimed and re-sent to everyone."""
+    return max(900, min(6 * 3600, 300 + int(recipients) // 5))
 
 
 def cancel_scheduled_broadcast(conn, scope, broadcast_id, now=None):
@@ -11221,8 +11283,9 @@ def cancel_scheduled_broadcast(conn, scope, broadcast_id, now=None):
         "DELETE FROM sales_scheduled_broadcasts WHERE id=? AND "
         "scope=? AND sent_at IS NULL AND NOT EXISTS (SELECT 1 FROM "
         "sales_broadcast_claims c WHERE c.id="
-        "sales_scheduled_broadcasts.id AND c.claimed_at>?)",
-        (broadcast_id, scope, now - 900))
+        "sales_scheduled_broadcasts.id AND "
+        "COALESCE(NULLIF(c.lease_until,0),c.claimed_at+900)>?)",
+        (broadcast_id, scope, now))
     if cur.rowcount:
         conn.execute(
             "DELETE FROM sales_broadcast_claims WHERE id=?",
@@ -11252,17 +11315,25 @@ def process_scheduled_broadcasts(app, conn, transport=None):
         "SELECT b.* FROM sales_scheduled_broadcasts b LEFT JOIN "
         "sales_broadcast_claims c ON c.id=b.id WHERE "
         "b.sent_at IS NULL AND b.send_at<=? AND "
-        "COALESCE(c.claimed_at,0)<=? ORDER BY b.send_at,b.id "
-        "LIMIT 20", (now, now - 900)).fetchall()
+        "COALESCE(NULLIF(c.lease_until,0),"
+        "COALESCE(c.claimed_at,0)+900)<=? "
+        "ORDER BY b.send_at,b.id "
+        "LIMIT 20", (now, now)).fetchall()
     for row in rows:
+        lease_until = now + _broadcast_lease_seconds(
+            _broadcast_recipient_estimate(
+                conn, row["scope"], row["audience"]))
         cur = conn.execute(
             "INSERT INTO sales_broadcast_claims(id,claimed_at,"
-            "attempts,last_error) VALUES(?,?,1,'') "
+            "attempts,last_error,lease_until) VALUES(?,?,1,'',?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "claimed_at=excluded.claimed_at,"
+            "lease_until=excluded.lease_until,"
             "attempts=sales_broadcast_claims.attempts+1 "
-            "WHERE sales_broadcast_claims.claimed_at<=?",
-            (row["id"], now, now - 900))
+            "WHERE COALESCE(NULLIF("
+            "sales_broadcast_claims.lease_until,0),"
+            "sales_broadcast_claims.claimed_at+900)<=?",
+            (row["id"], now, lease_until, now))
         conn.commit()
         if not cur.rowcount:
             continue
@@ -11306,7 +11377,7 @@ def process_scheduled_broadcasts(app, conn, transport=None):
                 (retry_at, fresh["id"]))
             conn.execute(
                 "UPDATE sales_broadcast_claims SET claimed_at=0,"
-                "last_error=? WHERE id=?",
+                "lease_until=0,last_error=? WHERE id=?",
                 (error or "zero deliveries", fresh["id"]))
             log_admin(
                 conn, fresh["scope"], fresh["created_by"],
@@ -11714,12 +11785,42 @@ def broadcast(app, conn, scope, audience, text, transport=None):
             (scope,)).fetchall() if r[0] not in blocked]
     bot = DnsSalesBot(app, scope, transport=transport)
     sent = 0
+    # Paced sends (Telegram flood limits) with per-recipient
+    # retry: one transient failure/429 no longer silently
+    # drops that recipient, and a big audience no longer
+    # hammers the API unpaced. Rate is cfg-tunable; tests set
+    # broadcast_rate_per_sec=0 to disable pacing/sleeps.
+    rate = app.cfg.get("broadcast_rate_per_sec", 25)
+    try:
+        rate = float(rate)
+    except (TypeError, ValueError):
+        rate = 25.0
+    interval = 1.0 / rate if rate > 0 else 0.0
+    next_at = time.monotonic()
     for telegram_id in ids:
-        try:
-            bot.send(settings["token"], telegram_id, esc(text))
+        delivered = False
+        for attempt in range(3):
+            if interval:
+                wait = next_at - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                next_at = max(next_at, time.monotonic()) + interval
+            try:
+                bot.send(settings["token"], telegram_id, esc(text))
+                delivered = True
+                break
+            except Exception as exc:
+                if attempt == 2 or not rate:
+                    break
+                match = re.search(
+                    r"retry[_ ]?after[^0-9]*([0-9]+)",
+                    str(exc), re.IGNORECASE)
+                delay = min(30.0, float(match.group(1))) \
+                    if match else 0.5 * (attempt + 1)
+                time.sleep(delay)
+                next_at = time.monotonic()
+        if delivered:
             sent += 1
-        except Exception:
-            continue
     return sent
 
 
@@ -12854,6 +12955,22 @@ def _sales_flash(req, lang):
     return out
 
 
+def _gateway_form_error(form, only_ids=None):
+    """Reject a non-public / non-HTTPS seller base_url at save
+    time (SSRF), instead of storing it and failing at payment
+    time. Returns an error string or ""."""
+    import gateways as gw
+    for gateway_id in gw.USER_BASE_URL_GATEWAYS:
+        if only_ids and gateway_id not in only_ids:
+            continue
+        key = "gw_%s_base_url" % gateway_id
+        if key in form and not gw.base_url_syntax_ok(
+                gateway_id, form.get(key)):
+            return ("آدرس پایه درگاه باید HTTPS عمومی با پورت "
+                    "۴۴۳ باشد؛ آدرس داخلی/خصوصی قبول نمی‌شود.")
+    return ""
+
+
 def _parse_gateway_form(form, current, only_ids=None):
     """Merge submitted gateway fields into the stored config.
 
@@ -12946,23 +13063,34 @@ def _gateways_html(lang, config, only_ids=None):
                "".join(blocks)))
 
 
-def _discounts_html(conn, lang, owner, base, csrf):
+def _discounts_html(conn, lang, owner, base, csrf,
+                    mask_codes=False):
+    # viewer/operator sessions see that codes exist and how
+    # they perform, never the codes themselves (a code is a
+    # bearer discount), and get no create/toggle/delete forms.
     en = lang == "en"
     rows = conn.execute(
         "SELECT * FROM sales_discounts WHERE owner=? "
         "ORDER BY created_at DESC", (owner,)).fetchall()
     items = []
     for d in rows:
-        items.append(
-            '<tr><td><code>%s</code></td><td>%s</td><td>%d/%s</td>'
-            '<td>%s</td><td>'
+        actions = "" if mask_codes else (
             '<form method="post" action="%s/sales/discounts/%s/'
             'toggle">%s<button class="btn small" type="submit">'
             '%s</button></form> '
             '<form method="post" action="%s/sales/discounts/%s/'
             'delete">%s<button class="btn small danger" '
-            'type="submit">%s</button></form></td></tr>'
-            % (esc(d["code"]),
+            'type="submit">%s</button></form>' % (
+                base.rsplit("/sales", 1)[0], d["id"],
+                master.csrf_field(csrf),
+                "Toggle" if en else "روشن/خاموش",
+                base.rsplit("/sales", 1)[0], d["id"],
+                master.csrf_field(csrf),
+                "Delete" if en else "حذف"))
+        items.append(
+            '<tr><td><code>%s</code></td><td>%s</td><td>%d/%s</td>'
+            '<td>%s</td><td>%s</td></tr>'
+            % (esc("••••••" if mask_codes else d["code"]),
                esc(("%d%%" % d["percent"]) if d["percent"] else
                    fmt_price(d["amount"], lang)),
                d["used_count"],
@@ -12973,45 +13101,44 @@ def _discounts_html(conn, lang, owner, base, csrf):
                  fmt_jalali_ts(d["expires_at"], lang))
                 if "starts_at" in d.keys() and d["starts_at"]
                 and d["expires_at"] else ""),
-               base.rsplit("/sales", 1)[0], d["id"],
-               master.csrf_field(csrf),
-               "Toggle" if en else "روشن/خاموش",
-               base.rsplit("/sales", 1)[0], d["id"],
-               master.csrf_field(csrf),
-               "Delete" if en else "حذف"))
+               actions))
+    if mask_codes:
+        create_form = ""
+    else:
+        create_form = (
+            '<form method="post" action="%s/sales/discounts/new">%s'
+            '<div class="grid2"><div><label>%s</label>'
+            '<input type="text" name="code" dir="ltr" required></div>'
+            '<div><label>%s</label><input type="number" name="percent" '
+            'min="0" max="100" dir="ltr" value="0"></div></div>'
+            '<div class="grid2"><div><label>%s</label>'
+            '<input type="number" name="amount" min="0" dir="ltr" '
+            'value="0"></div>'
+            '<div><label>%s</label><input type="number" '
+            'name="max_uses" min="0" dir="ltr" value="0"></div></div>'
+            '<div class="grid2"><div><label>%s</label>'
+            '<input type="number" name="starts_in_days" min="0" '
+            'dir="ltr" value="0"></div>'
+            '<div><label>%s</label><input type="number" '
+            'name="valid_days" min="0" dir="ltr" value="0"></div></div>'
+            '<div class="form-foot"><button class="btn" type="submit">'
+            '%s</button></div></form>'
+            % (base.rsplit("/sales", 1)[0], master.csrf_field(csrf),
+               "Code" if en else "کد",
+               "Percent off" if en else "درصد تخفیف",
+               "Amount off (Toman)" if en else "مبلغ تخفیف (تومان)",
+               "Max uses (0=unlimited)" if en else
+               "سقف استفاده (۰=نامحدود)",
+               "Starts in days (0=now)" if en else
+               "شروع از چند روز دیگر (۰=الان)",
+               "Valid days (0=no expiry)" if en else
+               "مدت اعتبار روز (۰=بدون انقضا)",
+               "Add code" if en else "افزودن کد"))
     return (
-        '<div class="card"><h2>%s</h2>'
-        '<form method="post" action="%s/sales/discounts/new">%s'
-        '<div class="grid2"><div><label>%s</label>'
-        '<input type="text" name="code" dir="ltr" required></div>'
-        '<div><label>%s</label><input type="number" name="percent" '
-        'min="0" max="100" dir="ltr" value="0"></div></div>'
-        '<div class="grid2"><div><label>%s</label>'
-        '<input type="number" name="amount" min="0" dir="ltr" '
-        'value="0"></div>'
-        '<div><label>%s</label><input type="number" '
-        'name="max_uses" min="0" dir="ltr" value="0"></div></div>'
-        '<div class="grid2"><div><label>%s</label>'
-        '<input type="number" name="starts_in_days" min="0" '
-        'dir="ltr" value="0"></div>'
-        '<div><label>%s</label><input type="number" '
-        'name="valid_days" min="0" dir="ltr" value="0"></div></div>'
-        '<div class="form-foot"><button class="btn" type="submit">'
-        '%s</button></div></form>'
+        '<div class="card"><h2>%s</h2>%s'
         '<table class="table"><tbody>%s</tbody></table></div>'
         % ("Discount codes" if en else "کدهای تخفیف",
-           base.rsplit("/sales", 1)[0], master.csrf_field(csrf),
-           "Code" if en else "کد",
-           "Percent off" if en else "درصد تخفیف",
-           "Amount off (Toman)" if en else "مبلغ تخفیف (تومان)",
-           "Max uses (0=unlimited)" if en else
-           "سقف استفاده (۰=نامحدود)",
-           "Starts in days (0=now)" if en else
-           "شروع از چند روز دیگر (۰=الان)",
-           "Valid days (0=no expiry)" if en else
-           "مدت اعتبار روز (۰=بدون انقضا)",
-           "Add code" if en else "افزودن کد",
-           "".join(items)))
+           create_form, "".join(items)))
 
 
 def handle_discount_action(app, req, conn, owner, base,
@@ -13776,9 +13903,12 @@ def _check(name, label, on):
 
 
 def _field(label, name, value, kind="number", attrs=""):
-    return ('<div><label>%s</label><input type="%s" name="%s" '
+    fid = "f-" + name
+    return ('<div><label for="%s">%s</label>'
+            '<input type="%s" id="%s" name="%s" '
             'dir="ltr" value="%s" %s></div>' % (
-                esc(label), kind, name, esc(value), attrs))
+                esc(fid), esc(label), kind, esc(fid), name,
+                esc(value), attrs))
 
 
 def _section_card(title, base, csrf, section, inner, en,
@@ -13988,6 +14118,11 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             return back("pay", note=message if ok else "",
                         err="" if ok else message)
         pay_part = form.get("pay_part") or ""
+        _gw_err = _gateway_form_error(
+            form, only_ids=(pay_part,) if pay_part in (
+                "custom_api", "payment_connector") else None)
+        if _gw_err:
+            return back("pay", err=_gw_err)
         if pay_part in ("custom_api", "payment_connector"):
             current = load_gateway_config(
                 app, master.get_setting(
@@ -14250,6 +14385,9 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                     if form.get("menu_style_" + key) in (
                         "primary", "success", "danger")}
             if part in ("all", "look"):
+                if "brand_name" in form:
+                    appearance["brand_name"] = (
+                        form.get("brand_name") or "").strip()[:80]
                 for key in ("logo_url", "panel_logo_url"):
                     data = (form.get(key + "_data")
                             or "").strip()
@@ -14501,9 +14639,10 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                             err="متن پاسخ یا توکن ربات نیست.")
             claim = conn.execute(
                 "UPDATE sales_tickets SET status='answered',"
-                "answered_at=?,answered_by=? WHERE id=? AND scope=? AND "
+                "answered_at=?,answered_by=?,reply_text=? "
+                "WHERE id=? AND scope=? AND "
                 "status='open'",
-                (app.now(), actor, ticket_id, scope))
+                (app.now(), actor, text, ticket_id, scope))
             conn.commit()
             if claim.rowcount == 0:
                 return back(
@@ -14781,6 +14920,12 @@ def _legacy_sales_post(app, req, conn, scope, base, reseller=None):
                      _fint(form, "trial_days", 0, 0, 30))
     bot._save_seller(conn, "referral_percent",
                      _fint(form, "referral_percent", 0, 0, 100))
+    _gw_err = _gateway_form_error(form)
+    if _gw_err:
+        import urllib.parse as _up3
+        return master.redirect(
+            req, base + "?err=sales_error&err_text="
+            + _up3.quote(_gw_err))
     current = load_gateway_config(
         app, reseller["bot_gateways_enc"] or "")
     _save_gateway_config(app, conn, scope,
@@ -15114,6 +15259,10 @@ def _appearance_html(settings, cfg, base, csrf, en, sub=""):
             MENU_LABELS_EN if en else MENU_LABELS, menu,
             appearance.get("button_styles"), en)
     if part in ("all", "look"):
+        inner += _field(
+            L("نام برند ربات/مینی‌اپ", "Bot/Mini App brand name"),
+            "brand_name", appearance.get("brand_name") or "",
+            kind="text")
         inner += _image_picker(
             "logo_url", L("لوگوی ربات", "Bot logo"),
             appearance.get("logo_url") or "", en)
@@ -15807,7 +15956,11 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             L("کمپین، تخفیف خرید اول و کمیسیون",
               "Campaign, first-buy & commission"), base, csrf,
             "discount", inner, en)
-        body += _discounts_html(conn, lang, scope, base, csrf)
+        body += _discounts_html(
+            conn, lang, scope, base, csrf,
+            mask_codes=(scope == MAIN and getattr(
+                req, "admin_role", "admin") in
+                ("viewer", "operator")))
         top = conn.execute(
             "SELECT referrer_id,COUNT(*) AS c FROM sales_bot_users "
             "WHERE scope=? AND referrer_id<>'' GROUP BY "

@@ -11,7 +11,7 @@ export function PageHeader({ title, subtitle, action }: { title: string; subtitl
   return (
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
       <div style={{ minWidth: 0 }}>
-        <Typography.Title level={4} style={{ margin: 0, fontSize: 20, fontWeight: 700, lineHeight: 1.35 }}>
+        <Typography.Title level={1} style={{ margin: 0, fontSize: 20, fontWeight: 700, lineHeight: 1.35 }}>
           {title}
         </Typography.Title>
         {subtitle && (

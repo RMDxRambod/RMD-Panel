@@ -11,6 +11,32 @@ BIN_DIR="${RMD_BIN_DIR:-/usr/local/bin}"
 # ip, state (valid|pending|failed|disabled), https, not_after,
 # last_attempt_at, last_error_fa, next_retry_at.
 IP_CERT_STATUS_FILE="${RMD_IP_CERT_STATUS_FILE:-/opt/whiteprivatedns/certs/acme/ip-cert-status.json}"
+CLI_LOCK_HELD=0
+# One mutating rmd operation at a time (update/backup/port/domain/
+# uninstall/...): two terminals must not interleave restart and
+# config restore. Read-only commands never lock.
+acquire_cli_lock() {
+  [ "$CLI_LOCK_HELD" = "1" ] && return 0
+  CLI_LOCK_HELD=1
+  local lock_file="${RMD_LOCK_FILE:-/run/lock/rmd-cli.lock}"
+  if [ -L "$lock_file" ]; then
+    echo "هشدار: فایل قفل $lock_file symlink است و استفاده نشد؛ هم‌زمانی عملیات قفل نمی‌شود." >&2
+    return 0
+  fi
+  if ! command -v flock >/dev/null 2>&1; then
+    echo "هشدار: flock نیست؛ هم‌زمانی عملیات rmd قفل نمی‌شود." >&2
+    return 0
+  fi
+  mkdir -p "$(dirname "$lock_file")" 2>/dev/null || true
+  if ! exec 9>"$lock_file"; then
+    echo "هشدار: قفل عملیات ساخته نشد؛ ادامه بدون قفل." >&2
+    return 0
+  fi
+  if ! flock -n 9; then
+    echo "یک عملیات دیگر rmd همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد." >&2
+    exit 1
+  fi
+}
 
 # Talk to the running daemon over its root-local control socket.
 # The database wins over config.json after first boot, so editing
@@ -87,6 +113,7 @@ sys.stdout.write(payload.decode("utf-8", "replace"))
 PYEOF
 }
 reset_password() {
+  acquire_cli_lock
   [ -n "$1" ] || { echo "رمز نمی‌تواند خالی باشد." >&2; return 1; }
   user=$(python3 - "$CONFIG" <<'PYEOF'
 import json, sys
@@ -104,7 +131,91 @@ sys.stdout.write(json.dumps({"username": os.environ["RMD_ADMIN_USER"],
     | control_call POST /v1/admin/reset || return 1
   echo "رمز عوض شد و نشست‌های قبلی باطل شدند."
 }
+# Panel port the daemon really serves: DB (control socket) wins
+# over config.json. Prints nothing when unknown.
+panel_real_port() {
+  local settings port=""
+  settings=$(control_settings 2>/dev/null || true)
+  if [ -n "$settings" ]; then
+    port=$(printf '%s' "$settings" | python3 -c '
+import json, sys
+try:
+    print(int(json.load(sys.stdin).get("web_port") or 0) or "")
+except Exception:
+    print("")' 2>/dev/null)
+  fi
+  if [ -z "$port" ] && [ -f "$CONFIG" ]; then
+    port=$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "$CONFIG" | head -n 1)
+  fi
+  case "$port" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && printf '%s' "$port"
+}
+# Wait until the panel port answers on loopback. The daemon may
+# spend up to 90s (IP certificate) or 5 minutes (domain
+# certificate) in synchronous issuance BEFORE binding, while
+# systemd already reports it active; a short probe would call a
+# healthy panel dead. Deadline-based, fail-fast on a dead unit.
+wait_panel_answer() { # wait_panel_answer <port>
+  local port="$1" code deadline inactive=0
+  [ -n "$port" ] || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  local deadline_sec="${RMD_PANEL_HEALTH_DEADLINE_SEC:-390}"
+  case "$deadline_sec" in ''|*[!0-9]*) deadline_sec=390 ;; esac
+  deadline=$(( $(date +%s) + deadline_sec ))
+  while :; do
+    code=$(curl -gsk -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://127.0.0.1:${port}/" 2>/dev/null || true)
+    if [ -z "$code" ] || [ "$code" = "000" ]; then
+      code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port}/" 2>/dev/null || true)
+    fi
+    [ -n "$code" ] && [ "$code" != "000" ] && return 0
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl is-failed --quiet rmd-panel 2>/dev/null; then
+        return 1
+      fi
+      if systemctl is-active --quiet rmd-panel 2>/dev/null; then
+        inactive=0
+      else
+        inactive=$((inactive + 1))
+        [ "$inactive" -ge 15 ] && return 1
+      fi
+    fi
+    [ "$(date +%s)" -ge "$deadline" ] && return 1
+    sleep 2
+  done
+}
+# TLS mode the running daemon ACTUALLY serves (DB tls record wins
+# over config.json): domain:<san> | ip | http | unknown
+probe_tls_mode() { # probe_tls_mode <port> [servername]
+  local port="$1" san="" code=""
+  [ -n "$port" ] || { printf 'unknown'; return 0; }
+  if command -v openssl >/dev/null 2>&1; then
+    san=$(printf '' | openssl s_client -connect "127.0.0.1:${port}" \
+        -servername "${2:-localhost}" 2>/dev/null \
+        | openssl x509 -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | head -n 1)
+    if [ -n "$san" ]; then
+      printf 'domain:%s' "$(printf '%s' "$san" | tr '[:upper:]' '[:lower:]')"
+      return 0
+    fi
+    if printf '' | openssl s_client -connect "127.0.0.1:${port}" \
+        2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+      printf 'ip'
+      return 0
+    fi
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    code=$(curl -s -o /dev/null -w '%{http_code}' \
+        --connect-timeout 2 --max-time 3 \
+        "http://127.0.0.1:${port}/" 2>/dev/null || true)
+    if [ -n "$code" ] && [ "$code" != "000" ]; then
+      printf 'http'
+      return 0
+    fi
+  fi
+  printf 'unknown'
+}
 set_port() {
+  acquire_cli_lock
   case "$1" in ''|*[!0-9]*) echo "پورت نامعتبر است." >&2; return 1;; esac
   [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || { echo "پورت نامعتبر است." >&2; return 1; }
   local port=$((10#$1))
@@ -113,10 +224,17 @@ set_port() {
     echo "پورت ثبت شد ولی ری‌استارت پنل ناموفق بود؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
     return 1
   fi
-  echo "پورت پنل $port شد و پنل ری‌استارت شد."
+  echo "پورت پنل $port ثبت و پنل ری‌استارت شد؛ منتظر جواب پنل روی پورت تازه… (صدور گواهی ممکن است چند دقیقه طول بکشد)"
+  if wait_panel_answer "$port"; then
+    echo "پنل روی پورت $port جواب می‌دهد."
+  else
+    echo "پورت $port ثبت شد ولی پنل در مهلت بررسی روی آن جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    return 1
+  fi
 }
 
 svc() {
+  acquire_cli_lock
   # Never swallow systemctl's own error or its exit code: a failed
   # start that prints one vague line and exits 0 reads as success to
   # both the operator and any script wrapping rmd.
@@ -469,6 +587,7 @@ valid_domain() {
 # پنل ری‌استارت و فعال‌بودنش بررسی می‌شود؛ اگر بالا نیامد کانفیگ قبلی
 # برمی‌گردد و خطای روشن داده می‌شود. موفقیت الکی چاپ نمی‌شود.
 set_domain_mode() { # set_domain_mode <domain|ip> [domain]
+  acquire_cli_lock
   local mode="$1" domain="${2:-}"
   if [ "$mode" = "domain" ]; then
     domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
@@ -537,17 +656,16 @@ PYEOF
     rm -f "$backup"
     return 1
   fi
-  local attempt=0 active=""
-  if systemctl restart rmd-panel 2>/dev/null; then
-    while [ "$attempt" -lt 10 ]; do
-      active=$(systemctl is-active rmd-panel 2>/dev/null || true)
-      [ "$active" = "active" ] && break
-      attempt=$((attempt + 1))
-      sleep 1
-    done
-  fi
-  if [ "$active" != "active" ]; then
-    # برگشت به کانفیگ قبلی؛ پنل نباید با تنظیم تازه خاموش بماند.
+  # The DB tls record wins over config.json after first boot, so
+  # writing the file alone can silently change nothing. Restart,
+  # wait for the panel to answer (issuance may take minutes
+  # before the port binds), then probe the mode it ACTUALLY
+  # serves. A mismatch restores the old config and fails loudly
+  # instead of printing success for a change that never landed.
+  local port real_mode mode_ok=0
+  port=$(panel_real_port)
+  if ! systemctl restart rmd-panel 2>/dev/null \
+      || ! wait_panel_answer "$port"; then
     local restore_tmp
     restore_tmp=$(mktemp "$PANEL_DIR/.config-restore.XXXXXX" 2>/dev/null || true)
     if [ -n "$restore_tmp" ] && cp -f "$backup" "$restore_tmp"; then
@@ -558,24 +676,53 @@ PYEOF
     fi
     systemctl restart rmd-panel 2>/dev/null || true
     rm -f "$backup"
-    echo "پنل با تنظیم تازه بالا نیامد؛ کانفیگ قبلی برگشت. لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    echo "پنل با تنظیم تازه در مهلت بررسی جواب نداد؛ کانفیگ قبلی برگشت. لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    return 1
+  fi
+  real_mode=$(probe_tls_mode "$port" "$domain")
+  if [ "$mode" = "domain" ]; then
+    case "$real_mode" in
+      "domain:$domain"|"domain:*.${domain#*.}") mode_ok=1 ;;
+    esac
+  else
+    case "$real_mode" in ip|http) mode_ok=1 ;; esac
+  fi
+  if [ "$mode_ok" != "1" ] && [ "$real_mode" != "unknown" ]; then
+    local restore_tmp
+    restore_tmp=$(mktemp "$PANEL_DIR/.config-restore.XXXXXX" 2>/dev/null || true)
+    if [ -n "$restore_tmp" ] && cp -f "$backup" "$restore_tmp"; then
+      chmod 0600 "$restore_tmp"
+      mv -f "$restore_tmp" "$CONFIG"
+    else
+      cp -f "$backup" "$CONFIG"
+    fi
+    systemctl restart rmd-panel 2>/dev/null || true
+    rm -f "$backup"
+    case "$real_mode" in
+      domain:*)
+        echo "تغییر اعمال نشد: تنظیم TLS ذخیره‌شده در دیتابیس پنل بر config.json مقدم است و پنل هنوز روی دامنهٔ «${real_mode#domain:}» بالا است؛ کانفیگ قبلی برگشت. دامنه/حالت IP را از داخل خود پنل عوض کنید (تنظیمات ← صدور گواهی SSL)." >&2 ;;
+      *)
+        echo "تغییر اعمال نشد: تنظیم TLS ذخیره‌شده در دیتابیس پنل بر config.json مقدم است و پنل هنوز در حالت IP بالا است؛ کانفیگ قبلی برگشت. دامنه را از داخل خود پنل وصل کنید (تنظیمات ← صدور گواهی SSL؛ رکورد A و پورت ۸۰ باز باشد)." >&2 ;;
+    esac
     return 1
   fi
   rm -f "$backup"
+  if [ "$real_mode" = "unknown" ]; then
+    echo "هشدار: حالت واقعی TLS پنل خوانده نشد (openssl/curl در دسترس نیست)؛ اعمال‌شدن تغییر تأیید نشد. آدرس واقعی را با rmd show-info بررسی کنید؛ اگر دامنه از داخل پنل قبلاً عوض شده باشد، تنظیم داخل پنل مقدم است." >&2
+  fi
   if [ "$mode" = "domain" ]; then
-    echo "دامنهٔ پنل «$domain» شد و پنل ری‌استارت و فعال است."
-    echo "رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد تا گواهی HTTPS صادر شود."
+    echo "دامنهٔ پنل «$domain» شد و پنل روی همان دامنه جواب می‌دهد."
+    echo "رکورد A دامنه باید به IP همین سرور اشاره کند و پورت ۸۰ باز باشد تا گواهی HTTPS صادر و تمدید شود."
   else
-    echo "پنل روی حالت IP رفت (بدون دامنه) و ری‌استارت و فعال است؛ گواهی IP خودکار گرفته می‌شود (اعتبار حدود ۶ روز، تمدید خودکار؛ پورت 80 باید از اینترنت باز باشد) و تا صدور پنل با HTTP بالا است. آدرس را با rmd show-info و وضعیت گواهی را با rmd status ببینید."
+    echo "پنل روی حالت IP رفت (بدون دامنه) و جواب می‌دهد؛ گواهی IP خودکار گرفته می‌شود (اعتبار حدود ۶ روز، تمدید خودکار؛ پورت 80 باید از اینترنت باز باشد) و تا صدور پنل با HTTP بالا است. آدرس را با rmd show-info و وضعیت گواهی را با rmd status ببینید."
     echo "محدودیت تلگرام: وبهوک فقط پورت‌های 443/80/88/8443 را قبول می‌کند و مینی‌اپ روی https://IP ممکن است رد شود؛ برای آن‌ها دامنه مطمئن‌تر است."
   fi
-  echo "اگر قبلاً دامنه را از داخل خود پنل عوض کرده‌اید، تنظیم داخل پنل اولویت دارد و باید همان‌جا عوض شود."
 }
 # Verify a downloaded release file against the release SHA256SUMS.txt.
 verify_release_file() { # verify_release_file <asset> <path>
   local sums want got
   sums=$(mktemp) || return 1
-  if ! curl -fsSL --proto '=https' "$REL/SHA256SUMS.txt" -o "$sums" 2>/dev/null; then
+  if ! curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' "$REL/SHA256SUMS.txt" -o "$sums" 2>/dev/null; then
     rm -f "$sums"; return 1
   fi
   want=$(awk -v name="$1" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == name) print $1 }' "$sums")
@@ -586,6 +733,7 @@ verify_release_file() { # verify_release_file <asset> <path>
 }
 
 backup() {
+  acquire_cli_lock
   local d="$PANEL_DIR/backups" f part
   local parts=()
   # A backup without the database AND its key is useless; refuse to
@@ -598,6 +746,11 @@ backup() {
   if [ "${#parts[@]}" -ne 3 ]; then
     echo "بکاپ ساخته نشد: config.json و data.db و master.key هر سه لازم‌اند و در $PANEL_DIR کامل نیستند." >&2
     return 1
+  fi
+  # Panel certificate pair rides along when present (restore.sh
+  # accepts it); a symlinked certs dir is never followed.
+  if [ -d "$PANEL_DIR/certs" ] && [ ! -L "$PANEL_DIR/certs" ]; then
+    parts+=("certs")
   fi
   mkdir -p "$d" || { echo "بکاپ ساخته نشد: پوشهٔ بکاپ ساخته نشد." >&2; return 1; }
   chmod 0700 "$d" 2>/dev/null || true
@@ -619,7 +772,12 @@ backup() {
   }
   chmod 0600 "$f"
   if ! tar -czf "$f" -C "$PANEL_DIR" "${parts[@]}" 2>/dev/null \
-      || ! tar -tzf "$f" >/dev/null 2>&1; then
+      || ! tar -tzf "$f" >/dev/null 2>&1 \
+      || ! python3 -c 'import os,sys
+for path in sys.argv[1:]:
+    fd=os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)' "$f" "$d" 2>/dev/null; then
     rm -f "$f"
     [ "$was_active" = "1" ] && systemctl start rmd-panel 2>/dev/null
     echo "بکاپ ساخته نشد؛ آرشیو ناقص حذف شد." >&2
@@ -641,11 +799,12 @@ backup() {
       done || true
 }
 update_all() {
+  acquire_cli_lock
   local tmp rc=0
   tmp=$(mktemp -d) || return 1
   # Installer is executed as root: verify it against the release
   # SHA256SUMS.txt first, exactly like the binary it installs.
-  if curl -fsSL --proto '=https' "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" \
+  if curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' "$REL/install-rmd-panel.sh" -o "$tmp/p.sh" \
       && verify_release_file install-rmd-panel.sh "$tmp/p.sh" \
       && bash -n "$tmp/p.sh" && bash "$tmp/p.sh"; then
     :
@@ -658,7 +817,7 @@ update_all() {
   local cli_tmp=""
   cli_tmp=$(mktemp "$BIN_DIR/.rmd.XXXXXX" 2>/dev/null || true)
   if [ -n "$cli_tmp" ] \
-      && curl -fsSL --proto '=https' "$REL/rmd.sh" -o "$cli_tmp" \
+      && curl -fsSL --connect-timeout 15 --max-time 120 --proto '=https' "$REL/rmd.sh" -o "$cli_tmp" \
       && [ -s "$cli_tmp" ] && bash -n "$cli_tmp" \
       && verify_release_file rmd.sh "$cli_tmp"; then
     chmod 0755 "$cli_tmp"
@@ -678,6 +837,7 @@ update_all() {
   return "$rc"
 }
 uninstall() {
+  acquire_cli_lock
   if ! read -r -p "برای حذف کامل پنل و نودها DELETE را تایپ کنید: " a; then echo "لغو شد."; return; fi
   [ "$a" = "DELETE" ] || { echo "لغو شد."; return; }
   if ! backup; then

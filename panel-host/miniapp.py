@@ -551,7 +551,31 @@ class MiniApp:
             "reg_password": password,
             "auto_renew": bool(user["auto_renew"])
             if "auto_renew" in user.keys() else False,
+            "auto_renew_price": self._auto_renew_price(conn, user),
         }
+
+    def _auto_renew_price(self, conn, user):
+        """Price auto-renew will charge (the original offer),
+        or None when it cannot be known in advance."""
+        try:
+            owner = user["reseller_id"] or MAIN
+            original = conn.execute(
+                "SELECT offer_id FROM sales_orders WHERE owner=? "
+                "AND telegram_user_id=? AND kind='dns' AND "
+                "status='approved' AND (provisioned_user_id=? OR "
+                "renew_user_id=?) ORDER BY decided_at DESC, "
+                "created_at DESC LIMIT 1",
+                (owner, str(user["telegram_user_id"]),
+                 user["id"], user["id"])).fetchone()
+            if original is None:
+                return None
+            offer = dns_sales.get_offer(conn, original["offer_id"])
+            if offer is None:
+                return None
+            price = dns_sales.offer_price(conn, offer)
+            return int(price) if price and price > 0 else None
+        except Exception:
+            return None
 
     def _panel_json(self, conn, user_id):
         if self.scope != MAIN:
@@ -702,9 +726,16 @@ class MiniApp:
             (self.scope, str(user["id"]))).fetchall()]
         tickets = [{
             "text": (t["text"] or "")[:300], "status": t["status"],
+            "status_text": ("پاسخ داده شد"
+                            if t["status"] == "answered"
+                            else "باز"),
+            "reply": ((t["reply_text"] or "")[:3000]
+                      if "reply_text" in t.keys() else ""),
             "department": (t["department"] if
                            "department" in t.keys() else "") or "",
             "created_text": dns_sales.fmt_jalali_ts(t["created_at"]),
+            "answered_text": dns_sales.fmt_jalali_ts(
+                t["answered_at"]) if t["answered_at"] else "",
         } for t in conn.execute(
             "SELECT * FROM sales_tickets WHERE scope=? AND "
             "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
@@ -1398,6 +1429,16 @@ class MiniApp:
                     str(uid) or (sub["reseller_id"] or "") != owner:
                 raise MiniAppError("اشتراک پیدا نشد.", 404)
             if name == "sub/auto-renew":
+                if body.get("enabled"):
+                    price = self._auto_renew_price(conn, sub)
+                    if price is not None and _amount(
+                            body.get("confirm_amount")) != price:
+                        raise MiniAppError(
+                            "مبلغ تمدید خودکار را تأیید کنید.")
+                    if price is None and \
+                            body.get("confirm") is not True:
+                        raise MiniAppError(
+                            "تمدید خودکار را تأیید کنید.")
                 conn.execute(
                     "UPDATE node_users SET auto_renew=?,updated_at=? "
                     "WHERE id=?",
@@ -1436,6 +1477,19 @@ class MiniApp:
                    if i]
             cap = max(1, int(sub["max_clients"] or 1))
             action = str(body.get("ip_action") or "register")
+            if not action.startswith("delete:") and \
+                    current_ip not in ips and any(
+                        current_ip in master.parse_registered_ips(
+                            row[0])
+                        for row in conn.execute(
+                            "SELECT registered_ip FROM node_users "
+                            "WHERE node_id=? AND id<>? AND "
+                            "registered_ip<>''",
+                            (sub["node_id"], sub["id"])).fetchall()):
+                raise MiniAppError(
+                    "این IP قبلاً برای اشتراک دیگری روی همین "
+                    "سرور ثبت شده است؛ اگر IP شماست با پشتیبانی "
+                    "در تماس باشید.")
             if action.startswith("delete:"):
                 delete_ip = action.split(":", 1)[1]
                 if delete_ip not in ips:
@@ -1478,6 +1532,12 @@ class MiniApp:
                         self.bot._my_panel(conn, uid) is not None)):
                 raise MiniAppError("خرید پنل در این ربات نیست.", 404)
             if name == "panel/create":
+                # The exact amount that will move wallet->panel
+                # must be confirmed by the buyer first.
+                if _amount(body.get("confirm_amount")) != \
+                        dns_sales.panel_min_balance(conn):
+                    raise MiniAppError(
+                        "مبلغ ساخت پنل را تأیید کنید.")
                 self._join_gate(conn, settings, user)
                 if self.bot._my_panel(conn, uid) is not None:
                     raise MiniAppError("شما پنل دارید؛ کیف پول پنل "
@@ -1711,7 +1771,7 @@ color:#eef6f8;border:1px solid #213845;margin:0 0 8px}
 .method.sel{border-color:#00e5ff;box-shadow:0 0 0 1px #00e5ff inset}
 pre{white-space:pre-wrap;font-family:inherit;font-size:13px;line-height:2;margin:0}
 .empty{text-align:center;color:#8fb3bd;padding:22px 8px;font-size:13px;line-height:2}
-a{color:var(--accent,#00e5ff)}.banner{width:100%;max-height:220px;object-fit:cover;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:contain;border-radius:13px}
+a{color:var(--accent,#00e5ff)}a.btn-link{display:block;text-align:center;text-decoration:none;font-family:inherit;cursor:pointer;border-radius:13px;padding:12px 16px;font-size:14px;font-weight:700;background:linear-gradient(135deg,#00c2ff,#00e5a0);color:#02141a}a.btn-link.ghost{background:#0d1821;color:#cfeef5;border:1px solid #213845}.banner{width:100%;max-height:220px;object-fit:cover;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:contain;border-radius:13px}
 </style></head><body>
 <div class="wrap">
 <header><div class="logo" id="logo">__LOGO__</div><div><h1 id="brand">DNS گیمینگ</h1>
@@ -1719,8 +1779,8 @@ a{color:var(--accent,#00e5ff)}.banner{width:100%;max-height:220px;object-fit:cov
 <div class="pill"><span class="dot" id="srvDot"></span><span id="srvText">سرورها: …</span></div></header>
 <main id="view"><div class="card"><div class="empty">در حال ورود امن از تلگرام…</div></div></main>
 </div>
-<div class="toast" id="toast"></div>
-<div class="sheet" id="sheet"><div class="box" id="sheetBox"></div></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="sheet" id="sheet"><div class="box" id="sheetBox" role="dialog" aria-modal="true" aria-label="پنجره"></div></div>
 <nav><div class="inner" id="nav"></div></nav>
 <script>
 "use strict";
@@ -1736,7 +1796,10 @@ let data=null,tab="home",busy=false,subView="hub";
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fa=n=>Number(n||0).toLocaleString("fa-IR");
-function toast(msg,err){const t=$("toast");t.textContent=msg;t.className="toast"+(err?" err":"");
+function toast(msg,err){const t=$("toast");t.textContent=msg;
+t.setAttribute("role",err?"alert":"status");
+t.setAttribute("aria-live",err?"assertive":"polite");
+t.className="toast"+(err?" err":"");
 t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",5200);
 if(tg&&tg.HapticFeedback)tg.HapticFeedback.notificationOccurred(err?"error":"success");}
 async function fetchJson(url,opt){
@@ -1779,7 +1842,8 @@ async function loadStatus(){
    encodeURIComponent(SCOPE),{method:"GET"});
   $("srvDot").className="dot"+(j.server_online?" on":"");
   $("srvText").textContent="سرورها: "+(j.server_online?"آنلاین":"آفلاین");
- }catch(e){$("srvText").textContent="سرورها: نامشخص";}}
+ }catch(e){$("srvDot").className="dot";
+  $("srvText").textContent="سرورها: آفلاین";}}
 async function auth(){
  loadStatus();
  if(session){try{await load();return;}
@@ -1808,10 +1872,12 @@ function nav(){
 const formDraft={};
 function saveDraft(){document.querySelectorAll(
  "#view input,#view textarea,#view select").forEach(el=>{
-  if(el.id&&el.type!=="file")formDraft[el.id]=el.value;});}
+  if(el.id&&el.type!=="file"&&el.type!=="password")
+   formDraft[el.id]=el.value;});}
 function restoreDraft(){document.querySelectorAll(
  "#view input,#view textarea,#view select").forEach(el=>{
-  if(el.id&&el.id in formDraft&&el.type!=="file")
+  if(el.id&&el.id in formDraft&&el.type!=="file"&&
+     el.type!=="password")
    el.value=formDraft[el.id];});}
 window.go=t=>{saveDraft();tab=t;if(t==="subs")subView="hub";
  render();window.scrollTo(0,0);};
@@ -1862,8 +1928,8 @@ function trustCard(){const t=data.trust_channel||{};
  return t.link?'<div class="card"><h2>✅ '+esc(t.title||
  "کانال اعتماد خرید")+'</h2><p class="muted">'+
  esc((data.texts||{}).trust_intro||"")+
- '</p><a href="'+esc(t.link)+'" target="_blank" rel="noopener">'+
- '<button class="ghost block">مشاهده کانال اعتماد</button></a></div>':"";}
+ '</p><a class="btn-link ghost" href="'+esc(t.link)+'" target="_blank" rel="noopener">'+
+ 'مشاهده کانال اعتماد</a></div>':"";}
 function render(){
  if(!data)return;
  $("brand").textContent=data.brand;
@@ -1936,11 +2002,13 @@ function vSubs(){
   '<div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(ip)+'</span>'+
   '<button class="danger" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">حذف</button></div>').join("")
   :'<p class="muted">—</p>')+
- '<label>لینک اشتراک</label><div class="mono">'+esc(s.subscription_url)+'</div>'+
+ '<span class="muted">لینک اشتراک</span><div class="mono">'+esc(s.subscription_url)+'</div>'+
  '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">📋 کپی لینک</button>'+
- '<a href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener"><button class="ghost">بازکردن</button></a></div>'+
- '<label>رمز ثبت IP</label><div class="mono">'+esc(s.reg_password||"—")+'</div>'+
- '<div class="row"><input id="pw-'+s.id+'" placeholder="رمز ثبت IP" style="flex:1;min-width:140px">'+
+ '<a class="btn-link ghost" href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener">بازکردن</a></div>'+
+ '<label for="pw-'+s.id+'">رمز ثبت IP</label>'+
+ '<div class="row"><input id="pw-'+s.id+'" type="password" '+
+ 'autocomplete="off" value="'+esc(s.reg_password||"")+'" '+
+ 'placeholder="رمز ثبت IP" style="flex:1;min-width:140px">'+
  '<button onclick="registerIp(\\''+s.id+'\\')">ثبت IP من</button>'+
  (s.registered_ips.length>=s.max_clients?
   '<button class="ghost" onclick="confirmReplaceIp(\\''+s.id+'\\')">جایگزینی قدیمی‌ترین</button>':"")+
@@ -1974,17 +2042,17 @@ function vWallet(){
  if(w.enabled){h+='<div class="card"><h2>➕ شارژ کیف پول</h2><div class="grid">'+
   w.charge_amounts.map(a=>'<button class="ghost" onclick="chargeWallet('+a+')">'+
   fa(a)+' تومان</button>').join("")+'</div>'+
-  '<div class="row" style="margin-top:10px"><input id="chargeAmt" inputmode="numeric" '+
+  '<label for="chargeAmt">مبلغ دلخواه (تومان)</label><div class="row" style="margin-top:10px"><input id="chargeAmt" inputmode="numeric" '+
   'placeholder="مبلغ دلخواه (تومان)" style="flex:1;min-width:150px">'+
   '<button onclick="chargeWallet(0)">شارژ</button></div>'+
   '<p class="muted">حداقل '+fa(w.min_charge)+' تومان</p></div>';
   h+='<div class="card"><h2>🎁 کد هدیه</h2><div class="row">'+
-  '<input id="giftCode" placeholder="کد هدیه" style="flex:1;min-width:150px">'+
+  '<label for="giftCode">کد هدیه</label><input id="giftCode" placeholder="کد هدیه" style="flex:1;min-width:150px">'+
   '<button onclick="redeemGift()">اعمال</button></div></div>';}
  if(w.enabled)h+='<div class="card"><h2>🔁 انتقال موجودی</h2>'+
   '<p class="muted">فقط به خریدار همین ربات؛ گیرنده باید قبلاً ربات را استارت کرده باشد.</p>'+
-  '<input id="transferTarget" inputmode="numeric" placeholder="شناسه تلگرام گیرنده">'+
-  '<input id="transferAmt" inputmode="numeric" placeholder="مبلغ (تومان)">'+
+  '<label for="transferTarget">شناسه تلگرام گیرنده</label><input id="transferTarget" inputmode="numeric" placeholder="شناسه تلگرام گیرنده">'+
+  '<label for="transferAmt">مبلغ انتقال (تومان)</label><input id="transferAmt" inputmode="numeric" placeholder="مبلغ (تومان)">'+
   '<button class="block ghost" onclick="transferWallet()">بررسی و تأیید انتقال</button></div>';
  const r=data.referral;const f=data.features||{};
  if(f.referral!==false)h+='<div class="card"><h2>👥 زیرمجموعه‌گیری</h2><p class="muted">با لینک شما خرید کنند، '+
@@ -2025,11 +2093,10 @@ function vPanel(){
   '<br>وضعیت: '+(p.panel.active?"✅ فعال":"⛔ متوقف")+
   '<br>حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
   '<div class="grid">'+(c.charge_amounts||[]).map(a=>'<button class="ghost" onclick="chargePanelAmt('+a+')">'+fa(a)+' تومان</button>').join("")+'</div>'+
-  '<div class="row"><input id="panelAmt" inputmode="numeric" placeholder="مبلغ شارژ (تومان)" '+
+  '<label for="panelAmt">مبلغ شارژ (تومان)</label><div class="row"><input id="panelAmt" inputmode="numeric" placeholder="مبلغ شارژ (تومان)" '+
   'style="flex:1;min-width:150px"><button onclick="chargePanel()">➕ شارژ کیف پول پنل</button></div>'+
   '<p class="muted">حداقل شارژ: '+fa(c.min_charge)+' تومان</p>'+
-  '<a href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">'+
-  '<button class="block">ورود به پنل</button></a>'+
+  '<a class="btn-link" href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">ورود به پنل</a>'+
   '<button class="ghost block" onclick="copyPanelInfo()">📋 کپی اطلاعات ورود</button>'+
   '<p class="muted"><b>قدم بعدی:</b><br>۱. وارد پنل شوید و رمز را عوض کنید.<br>'+
   '۲. کیف پول پنل را شارژ نگه دارید تا کاربران فعال بمانند.<br>'+
@@ -2051,20 +2118,43 @@ function vMore(){
  (data.education||[]).map(e=>'<p class="muted"><b>'+esc(e.title)+'</b><br>'+esc(e.body)+'</p>').join("")+'</div>';
  if(f.support!==false&&f.tickets!==false){h+='<div class="card"><h2>🎫 پشتیبانی</h2>'+
  (data.support?'<p class="muted">پشتیبانی: '+esc(data.support)+"</p>":"")+
- '<label>دپارتمان</label><select id="ticketDept">'+
+ '<label for="ticketDept">دپارتمان</label><select id="ticketDept">'+
  (data.ticket_departments||["فروش"]).map(d=>'<option value="'+esc(d)+'">'+esc(d)+'</option>').join("")+'</select>'+
- '<textarea id="ticketText" placeholder="پیام شما برای پشتیبانی…"></textarea>'+
+ '<label for="ticketText">متن تیکت</label><textarea id="ticketText" placeholder="پیام شما برای پشتیبانی…"></textarea>'+
  '<button class="block" onclick="sendTicket()">ارسال تیکت</button>'+
  data.tickets.map(t=>'<p class="muted">🎫 '+esc(t.text)+' · '+
-  (t.status==="answered"?"پاسخ داده شد":"باز")+(t.department?" · "+esc(t.department):"")+"</p>").join("")+"</div>";}
+  esc(t.status_text||(t.status==="answered"?"پاسخ داده شد":"باز"))+
+  (t.department?" · "+esc(t.department):"")+
+  (t.reply?'<br>💬 پاسخ پشتیبانی: '+esc(t.reply):"")+
+  "</p>").join("")+"</div>";}
  h+='<div class="card"><h2>❓ سؤالات متداول</h2><pre>'+esc(data.faq)+"</pre></div>";
  if(f.rules!==false)h+='<div class="card"><h2>📜 قوانین</h2><pre>'+esc(data.rules)+"</pre></div>";
  $("view").innerHTML=h;}
 // ---- payment sheet ----
 let payCtx=null;
-function openSheet(html){$("sheetBox").innerHTML=html;$("sheet").className="sheet open";}
-window.closeSheet=()=>{$("sheet").className="sheet";};
+let sheetReturnFocus=null;
+function openSheet(html){sheetReturnFocus=document.activeElement;
+ $("sheetBox").innerHTML=html;$("sheet").className="sheet open";
+ const first=$("sheetBox").querySelector(
+  "input,textarea,select,button:not([disabled])");
+ if(first)first.focus();}
+window.closeSheet=()=>{$("sheet").className="sheet";
+ if(sheetReturnFocus&&sheetReturnFocus.focus)
+  sheetReturnFocus.focus();sheetReturnFocus=null;};
 $("sheet").addEventListener("click",e=>{if(e.target.id==="sheet")closeSheet();});
+document.addEventListener("keydown",e=>{
+ if(!$("sheet").classList.contains("open"))return;
+ if(e.key==="Escape"){closeSheet();return;}
+ if(e.key!=="Tab")return;
+ const items=Array.from($("sheetBox").querySelectorAll(
+  "input,textarea,select,button:not([disabled]),a[href]"))
+  .filter(el=>el.offsetParent!==null);
+ if(!items.length)return;
+ const first=items[0],last=items[items.length-1];
+ if(e.shiftKey&&document.activeElement===first){
+  e.preventDefault();last.focus();}
+ else if(!e.shiftKey&&document.activeElement===last){
+  e.preventDefault();first.focus();}});
 function paySheet(title,amount,methods,extra,allowSplit){
  // Keep the whole context so a discount quote can re-render
  // the sheet with the exact payable amount and split shares.
@@ -2169,7 +2259,7 @@ window.pickMethod=el=>{if(!el||!payCtx)return;
   esc(data.card.holder)+'</p>'+
   '<button class="ghost" onclick="copyCard()">📋 کپی شماره کارت</button>'+
   (walletCharge?
-   '<label>📷 عکس رسید</label><input type="file" id="receiptFile" accept="image/png,image/jpeg,image/webp">'+
+   '<label for="receiptFile">📷 عکس رسید</label><input type="file" id="receiptFile" accept="image/png,image/jpeg,image/webp">'+
    '<p class="muted" id="receiptName">'+
    esc(payCtx.receiptName||"فقط عکس رسید قبول می‌شود.")+'</p>'
    :'<textarea id="receipt" placeholder="رسید واریزی (متن/شماره پیگیری)…"></textarea>'):"";
@@ -2224,7 +2314,7 @@ window.checkout=(offerId,renew)=>{
  const o=data.offers.find(x=>x.id===offerId);if(!o)return;
  payCtx={path:"buy",body:{offer_id:offerId,renew_user_id:renew||""}};
  paySheet((renew?"تمدید: ":"خرید: ")+o.title,o.price,data.methods,
-  '<label>کد تخفیف (اختیاری)</label><div class="row">'+
+  '<label for="discount">کد تخفیف (اختیاری)</label><div class="row">'+
   '<input id="discount" placeholder="کد تخفیف" style="flex:1">'+
   '<button class="ghost" onclick="quoteDiscount(true)">اعمال تخفیف</button></div>',true);
  payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};};
@@ -2255,7 +2345,18 @@ window.copyPanelInfo=()=>{const p=data.panel&&data.panel.panel;if(!p)return;
  copyText("نام پنل: "+p.username+"\\nآدرس ورود: "+p.login_url+"\\nنام کاربری: "+p.username);};
 window.claimTrial=()=>simple("trial",{});
 window.panelTrial=()=>simple("panel/trial",{});
-window.createPanel=()=>simple("panel/create",{});
+window.createPanel=()=>{
+ const amount=(data.panel&&data.panel.min_balance)||0;
+ openSheet('<h2 style="margin:0 0 8px">تأیید ساخت پنل</h2>'+
+ '<p class="muted">مبلغ <b class="price">'+fa(amount)+
+ ' تومان</b> از کیف پول ربات به کیف پول پنل شما منتقل '+
+ 'می‌شود و پنل ساخته می‌شود. ادامه می‌دهید؟</p>'+
+ '<button class="block" onclick="confirmCreatePanel('+
+ amount+')">✅ تأیید و ساخت پنل</button><br>'+
+ '<button class="ghost block" onclick="closeSheet()">'+
+ 'انصراف</button>');};
+window.confirmCreatePanel=async amount=>{closeSheet();
+ await simple("panel/create",{confirm_amount:amount});};
 window.redeemGift=()=>simple("gift",{code:($("giftCode")||{}).value||""});
 window.sendTicket=()=>simple("ticket",{text:($("ticketText")||{}).value||"",
  department:($("ticketDept")||{}).value||""});
@@ -2306,7 +2407,25 @@ window.confirmResetIp=id=>{
  '<button class="ghost block" onclick="closeSheet()">انصراف</button>');};
 window.resetIp=async id=>{closeSheet();
  await simple("sub/reset-ip",{sub_id:id});};
-window.autoRenew=(id,on)=>simple("sub/auto-renew",{sub_id:id,enabled:on});
+window.autoRenew=(id,on)=>{
+ if(!on){simple("sub/auto-renew",{sub_id:id,enabled:false});
+  return;}
+ const s=(data.subs||[]).find(x=>x.id===id);
+ const price=s&&s.auto_renew_price;
+ openSheet('<h2 style="margin:0 0 8px">تمدید خودکار</h2>'+
+ '<p class="muted">'+(price?
+  'نزدیک انقضا، مبلغ <b class="price">'+fa(price)+
+  ' تومان</b> از کیف پول شما کم و اشتراک با همان پلن '+
+  'تمدید می‌شود.':
+  'نزدیک انقضا، مبلغ پلن فعلی از کیف پول شما کم و '+
+  'اشتراک تمدید می‌شود.')+'</p>'+
+ '<button class="block" data-sub="'+esc(id)+'" '+
+ 'onclick="confirmAutoRenew(this.dataset.sub,'+(price||0)+')">✅ تأیید تمدید خودکار</button><br>'+
+ '<button class="ghost block" onclick="closeSheet()">'+
+ 'انصراف</button>');};
+window.confirmAutoRenew=async(id,price)=>{closeSheet();
+ await simple("sub/auto-renew",{sub_id:id,enabled:true,
+  confirm:true,confirm_amount:price||undefined});};
 window.resendReceipt=id=>{
  const o=(data.orders||[]).find(x=>x.id===id);
  openSheet('<h2 style="margin:0 0 8px">ارسال رسید جدید</h2>'+

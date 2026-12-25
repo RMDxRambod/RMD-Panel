@@ -20,7 +20,7 @@ import {
   Typography,
   Upload,
 } from 'antd'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { cloneElement, isValidElement, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router'
 import { ADMIN_BASE, api, downloadBlob, friendlyApiError, getToken, post, request, throwIf401 } from '../api/client'
@@ -171,7 +171,7 @@ export default function BotWebPanel() {
         type="error"
         showIcon
         title={errText(panel.error, L('Failed to load', 'بارگذاری نشد'))}
-        action={<a onClick={() => void panel.refetch()}>{L('Retry', 'تلاش مجدد')}</a>}
+        action={<Button size="small" onClick={() => void panel.refetch()}>{L('Retry', 'تلاش مجدد')}</Button>}
       />
     )
   const d = panel.data
@@ -211,12 +211,18 @@ function SaveBar({ ctx }: { ctx: Ctx }) {
 }
 
 function Field({ label, children, help }: { label: string; children: ReactNode; help?: string }) {
+  const id = useId()
+  const child = isValidElement(children)
+    ? cloneElement(children as ReactElement<{ id?: string }>, { id: (children.props as { id?: string }).id ?? id })
+    : children
   return (
     <div style={{ minWidth: 0 }}>
-      <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-        {label}
-      </Typography.Text>
-      <div style={{ marginTop: 6 }}>{children}</div>
+      <label htmlFor={id}>
+        <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+          {label}
+        </Typography.Text>
+      </label>
+      <div style={{ marginTop: 6 }}>{child}</div>
       {help && (
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
           {help}
@@ -348,9 +354,9 @@ function Readiness({ ctx }: { ctx: Ctx }) {
       <Space orientation="vertical" size={10} style={{ width: '100%' }}>
         {checks.map(([ok, label, href], i) => (
           <div key={i} style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-            <span>{ok ? '✅' : '❌'}</span>
+            <Tag color={ok ? 'green' : 'red'}>{ok ? L('Ready', 'آماده') : L('Not ready', 'آماده نیست')}</Tag>
             <span style={{ flex: 1 }}>{label}</span>
-            <Button size="small" type="link" onClick={() => nav(href)}>
+            <Button size="small" type="link" aria-label={`${fa ? 'تنظیم' : 'Set up'}: ${label}`} onClick={() => nav(href)}>
               {fa ? 'تنظیم' : 'Set up'}
             </Button>
           </div>
@@ -384,7 +390,7 @@ function Stats({ ctx }: { ctx: Ctx }) {
       <Card>
         <Space wrap style={{ marginBottom: 14 }}>
           {ranges.map(([k, label]) => (
-            <Button key={k} type={range === k ? 'primary' : 'default'} onClick={() => setRange(k)}>
+            <Button key={k} type={range === k ? 'primary' : 'default'} aria-pressed={range === k} onClick={() => setRange(k)}>
               {label}
             </Button>
           ))}
@@ -465,7 +471,7 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
             render: (_: any, o: any) =>
               ['pending', 'awaiting_payment', 'provisioning'].includes(o.status) ? (
                 <Space>
-                  <Button size="small" type="primary" loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('order_decide', { id: o.id, action: 'approve' })}>
+                  <Button size="small" type="primary" loading={ctx.busy} disabled={ctx.busy} aria-label={`${L('Approve order', 'تأیید سفارش')} ${String(o.id).slice(0, 8)}`} onClick={() => ctx.doAct('order_decide', { id: o.id, action: 'approve' })}>
                     {L('Approve', 'تأیید')}
                   </Button>
                   <Popconfirm
@@ -475,7 +481,7 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
                     cancelText={L('Cancel', 'انصراف')}
                     onConfirm={() => ctx.doAct('order_decide', { id: o.id, action: 'reject', reason: 'other' })}
                   >
-                    <Button size="small" danger loading={ctx.busy} disabled={ctx.busy}>
+                    <Button size="small" danger loading={ctx.busy} disabled={ctx.busy} aria-label={`${L('Reject order', 'رد سفارش')} ${String(o.id).slice(0, 8)}`}>
                       {L('Reject', 'رد')}
                     </Button>
                   </Popconfirm>
@@ -523,7 +529,7 @@ function Users({ ctx }: { ctx: Ctx }) {
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <Card>
         <Space wrap>
-          <Input.Search value={q} onChange={(e) => setQ(e.target.value)} placeholder={L('Telegram ID / username', 'آیدی عددی / نام کاربری')} style={{ width: '100%', maxWidth: 260 }} />
+          <Input.Search value={q} onChange={(e) => setQ(e.target.value)} aria-label={L('Search users by Telegram ID / username', 'جست‌وجوی کاربر با آیدی عددی / نام کاربری')} placeholder={L('Telegram ID / username', 'آیدی عددی / نام کاربری')} style={{ width: '100%', maxWidth: 260 }} />
           <Select
             value={filter}
             onChange={setFilter}
@@ -572,7 +578,7 @@ function Users({ ctx }: { ctx: Ctx }) {
                       okButtonProps={{ danger: delta < 0, loading: ctx.busy, disabled: ctx.busy }}
                       onConfirm={() => { if (!ctx.busy) ctx.doAct('wallet_adjust', { user_id: u.id, delta }) }}
                     >
-                      <Button size="small" loading={ctx.busy} disabled={ctx.busy}>
+                      <Button size="small" loading={ctx.busy} disabled={ctx.busy} aria-label={`${delta > 0 ? L('Credit', 'شارژ') : L('Debit', 'کسر')} 10,000: ${u.username ? '@' + u.username : u.id}`}>
                         {delta > 0 ? '+10,000' : '−10,000'}
                       </Button>
                     </Popconfirm>
@@ -587,7 +593,7 @@ function Users({ ctx }: { ctx: Ctx }) {
                     okButtonProps={{ danger: !u.blocked, loading: ctx.busy, disabled: ctx.busy }}
                     onConfirm={() => { if (!ctx.busy) ctx.doAct('user_block', { user_id: u.id, blocked: !u.blocked }) }}
                   >
-                    <Button size="small" danger={!u.blocked} loading={ctx.busy} disabled={ctx.busy}>
+                    <Button size="small" danger={!u.blocked} loading={ctx.busy} disabled={ctx.busy} aria-label={`${u.blocked ? L('Unblock', 'رفع مسدودی') : L('Block', 'مسدود')}: ${u.username ? '@' + u.username : u.id}`}>
                       {u.blocked ? L('Unblock', 'رفع مسدودی') : L('Block', 'مسدود')}
                     </Button>
                   </Popconfirm>
@@ -914,7 +920,7 @@ function Plans({ ctx }: { ctx: Ctx }) {
             <InputNumber value={percent} min={-90} max={500} onChange={(v) => setPercent(v ?? 0)} />
           </Field>
           <Space>
-            <Switch checked={enabledOnly} onChange={setEnabledOnly} />
+            <Switch checked={enabledOnly} onChange={setEnabledOnly} aria-label={L('Enabled plans only', 'فقط پلن‌های فعال')} />
             <span>{L('Enabled plans only', 'فقط پلن‌های فعال')}</span>
           </Space>
           <Popconfirm
@@ -999,7 +1005,7 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
       extra={
         <Space>
           <Tag color={gw.configured ? 'green' : 'default'}>{gw.configured ? L('Configured', 'تنظیم‌شده') : L('Not set', 'تنظیم نشده')}</Tag>
-          <Switch checked={enabled} onChange={setEnabled} aria-label={gw.id} />
+          <Switch checked={enabled} onChange={setEnabled} aria-label={`${L('Enable gateway', 'فعال‌کردن درگاه')}: ${fa ? gw.label_fa : gw.label_en}`} />
         </Space>
       }
     >
@@ -1052,6 +1058,7 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
             size="small"
             loading={ctx.busy}
             disabled={ctx.busy}
+            aria-label={`${L('Save gateway', 'ذخیره درگاه')}: ${fa ? gw.label_fa : gw.label_en}`}
             onClick={() => ctx.doAct('save_gateway', { id: gw.id, enabled, fields }, () => setFields({}))}
           >
             {L('Save gateway', 'ذخیره درگاه')}
@@ -1296,12 +1303,12 @@ function Discount({ ctx }: { ctx: Ctx }) {
             { title: L('Kind', 'نوع'), dataIndex: 'kind', render: (v: string) => statusLabel(ctx.fa, v) },
             { title: L('Value', 'مقدار'), dataIndex: 'value', render: (v: number) => fmt(ctx.fa, v) },
             { title: L('Used', 'استفاده'), render: (_: any, c: any) => `${c.used_count ?? 0}${c.max_uses ? ' / ' + c.max_uses : ''}` },
-            { title: L('Enabled', 'فعال'), dataIndex: 'enabled', render: (v: boolean) => (v ? '✅' : '❌') },
+            { title: L('Enabled', 'فعال'), dataIndex: 'enabled', render: (v: boolean) => <Tag color={v ? 'green' : 'default'}>{v ? L('Enabled', 'فعال') : L('Disabled', 'غیرفعال')}</Tag> },
             {
               title: '',
               render: (_: any, c: any) => (
                 <Space>
-                  <Button size="small" loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('coupon_save', { ...c, enabled: !c.enabled })}>
+                  <Button size="small" loading={ctx.busy} disabled={ctx.busy} aria-label={`${c.enabled ? L('Disable coupon', 'غیرفعال‌کردن کوپن') : L('Enable coupon', 'فعال‌کردن کوپن')}: ${c.code}`} onClick={() => ctx.doAct('coupon_save', { ...c, enabled: !c.enabled })}>
                     {c.enabled ? L('Disable', 'غیرفعال') : L('Enable', 'فعال')}
                   </Button>
                   <Popconfirm
@@ -1468,7 +1475,7 @@ function Education({ ctx }: { ctx: Ctx }) {
             <Space orientation="vertical" size={10} style={{ width: '100%' }}>
               <Space wrap>
                 <Input value={g.title} onChange={(e) => update(i, { title: e.target.value })} placeholder={L('Title', 'عنوان')} style={{ width: '100%', maxWidth: 280 }} />
-                <Switch checked={g.enabled !== false} onChange={(v) => update(i, { enabled: v })} />
+                <Switch checked={g.enabled !== false} onChange={(v) => update(i, { enabled: v })} aria-label={`${L('Guide enabled', 'فعال بودن آموزش')}: ${g.title || i + 1}`} />
                 <Button danger size="small" onClick={() => ctx.set({ education: guides.filter((_, j) => j !== i) })}>
                   {L('Delete', 'حذف')}
                 </Button>
@@ -1715,7 +1722,7 @@ function Texts({ ctx }: { ctx: Ctx }) {
       <SalesBotSection part="texts" />
       <Card title={L('Section texts', 'متن‌های بخش‌ها')}>
         <Space orientation="vertical" size={14} style={{ width: '100%' }}>
-          <Input.Search value={q} onChange={(e) => setQ(e.target.value)} placeholder={L('Search texts…', 'جست‌وجو در متن‌ها…')} style={{ maxWidth: 360 }} />
+          <Input.Search value={q} onChange={(e) => setQ(e.target.value)} aria-label={L('Search texts', 'جست‌وجو در متن‌ها')} placeholder={L('Search texts…', 'جست‌وجو در متن‌ها…')} style={{ maxWidth: 360 }} />
           {grid(
             <>
               {rows.map(([k, en, faText]) => (
@@ -1871,7 +1878,7 @@ function CustomMenu({ ctx }: { ctx: Ctx }) {
               <Input value={b.label} onChange={(e) => update(i, { label: e.target.value })} placeholder={L('Label', 'برچسب')} style={{ width: '100%', maxWidth: 200 }} />
               <Input dir="ltr" value={b.url ?? ''} onChange={(e) => update(i, { url: e.target.value })} placeholder="https://…" style={{ width: '100%', maxWidth: 240 }} />
               <Input value={b.text ?? ''} onChange={(e) => update(i, { text: e.target.value })} placeholder={L('Or reply text', 'یا متن پاسخ')} style={{ width: '100%', maxWidth: 240 }} />
-              <Switch checked={b.enabled !== false} onChange={(v) => update(i, { enabled: v })} />
+              <Switch checked={b.enabled !== false} onChange={(v) => update(i, { enabled: v })} aria-label={`${L('Button enabled', 'فعال بودن دکمه')}: ${b.label || i + 1}`} />
               <Button danger size="small" onClick={() => ctx.set({ custom_buttons: buttons.filter((_, j) => j !== i) })}>
                 {L('Delete', 'حذف')}
               </Button>

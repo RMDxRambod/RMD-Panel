@@ -42,7 +42,7 @@
       --muted: rgba(255, 255, 255, .55);
       --accent: #22d3ee;
       --accent-hover: #2bb592;
-      --on-accent: #fff;
+      --on-accent: #041016;
       --ring: rgba(18, 163, 127, .25);
       --danger: #ff7875;
       --danger-bg: rgba(255, 77, 79, .1);
@@ -161,12 +161,15 @@
       </div>
     </div>
 
-    <form id="login-form" novalidate>
+    <form id="login-form">
       <label for="login-username" data-i18n="username">نام کاربری مدیر</label>
       <input type="text" id="login-username" name="username" dir="ltr" autocomplete="username" autocapitalize="none" spellcheck="false" required>
 
       <label for="login-password" data-i18n="password">رمز عبور</label>
-      <input type="password" id="login-password" name="password" dir="ltr" autocomplete="current-password" required>
+      <div style="display:flex;gap:.5rem">
+        <input type="password" id="login-password" name="password" dir="ltr" autocomplete="current-password" required style="flex:1;min-width:0">
+        <button type="button" id="toggle-password" aria-pressed="false" data-i18n="showPassword" style="flex:none;min-height:2.5rem;padding:.5rem .75rem;border:1px solid var(--border);border-radius:.5rem;background:var(--field);color:var(--text);cursor:pointer;font:inherit">نمایش رمز</button>
+      </div>
 
       <div id="login-2fa-row" class="hidden">
         <label for="login-code" data-i18n="twofa">کد دو‌مرحله‌ای</label>
@@ -227,6 +230,7 @@
           errWait: 'Too many attempts. Wait a few minutes and try again.',
           errCode: 'Your password was accepted — enter the 6-digit code from your authenticator app.',
           errEmpty: 'Enter your username and password.', errCodeLen: 'Enter the 6-digit two-factor code.',
+          errCodeWrong: 'That two-factor code is wrong or expired. Enter the current code.', showPassword: 'Show', hidePassword: 'Hide',
           switchTo: 'فارسی'
         },
         fa: {
@@ -238,6 +242,7 @@
           errWait: 'تلاش‌های ناموفق زیاد است. چند دقیقه بعد دوباره امتحان کنید.',
           errCode: 'رمز شما تأیید شد — کد ۶ رقمی اپلیکیشن احراز هویت را وارد کنید.',
           errEmpty: 'نام کاربری و رمز عبور را وارد کنید.', errCodeLen: 'کد دومرحله‌ای ۶ رقمی را وارد کنید.',
+          errCodeWrong: 'کد دومرحله‌ای اشتباه یا منقضی است؛ کد فعلی را وارد کنید.', showPassword: 'نمایش رمز', hidePassword: 'پنهان‌کردن رمز',
           switchTo: 'English'
         }
       };
@@ -261,6 +266,8 @@
           if (t[k]) nodes[i].textContent = t[k];
         }
         document.getElementById('lang-btn').textContent = t.switchTo;
+        var tp = document.getElementById('toggle-password');
+        if (tp) tp.textContent = document.getElementById('login-password').type === 'password' ? t.showPassword : t.hidePassword;
       }
       // Panel branding: neon, slogan and the saved panel language
       // (Persian by default; an explicit local choice still wins).
@@ -269,6 +276,15 @@
         if (b.neon_color) {
           document.documentElement.style.setProperty('--accent', b.neon_color);
           document.documentElement.style.setProperty('--accent-hover', b.neon_color);
+          var m = /^#([0-9a-f]{6})$/i.exec(b.neon_color);
+          if (m) {
+            var n = parseInt(m[1], 16);
+            var lin = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(function (v) {
+              var c = v / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+            });
+            var lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+            document.documentElement.style.setProperty('--on-accent', (lum + 0.05) / 0.054 >= 1.05 / (lum + 0.05) ? '#041016' : '#ffffff');
+          }
         }
         var slogan = document.getElementById('panel-slogan');
         if (slogan) slogan.textContent = b.slogan || '';
@@ -288,6 +304,15 @@
         applyLang();
       });
       applyLang();
+
+      document.getElementById('toggle-password').addEventListener('click', function () {
+        var pw = document.getElementById('login-password');
+        var show = pw.type === 'password';
+        pw.type = show ? 'text' : 'password';
+        this.setAttribute('aria-pressed', show ? 'true' : 'false');
+        this.textContent = show ? DICT[lang].hidePassword : DICT[lang].showPassword;
+        pw.focus();
+      });
 
       /* --- Submit ------------------------------------------------------------ */
       var errBox = document.getElementById('login-error');
@@ -335,11 +360,15 @@
               if (res.status === 429) {
                 showError(t.errWait);
               } else if (res.status === 401 && body && body.twofactor_required) {
-                // The password verified; the second factor is what failed. Reveal
-                // the code row and focus it — never shown on a plain wrong password.
+                // Password verified. A submitted code that still
+                // fails is a wrong/expired code: say so and clear
+                // it. No code yet is just the prompt.
+                var codeEl = document.getElementById('login-code');
                 codeRow.classList.remove('hidden');
-                document.getElementById('login-code').focus();
-                showError(t.errCode);
+                codeEl.required = true;
+                if (/^\d{6}$/.test(code)) { codeEl.value = ''; showError(t.errCodeWrong); }
+                else showError(t.errCode);
+                codeEl.focus();
               } else {
                 // Server error bodies are raw English; never show them
                 // to a Persian operator. Only already-Persian text (or
@@ -369,7 +398,7 @@
 
       // Focus the first empty field, for keyboard operators.
       var first = document.getElementById('login-username');
-      if (first && !first.value) first.focus();
+      if (first && !first.value && window.matchMedia('(pointer: fine)').matches) first.focus();
     })();
   </script>
 </body>

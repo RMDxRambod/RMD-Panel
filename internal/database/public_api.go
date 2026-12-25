@@ -13,6 +13,12 @@ import (
 
 const publicAPISettingKey = "public_api"
 
+// publicAPILastUsedKey is the separate small record for key
+// last-used stamps (round 6): they used to rewrite the whole
+// state blob (keys+webhooks+deliveries+idempotency+outbox) under
+// the global lock once a minute per active key.
+const publicAPILastUsedKey = "public_api_key_last_used"
+
 // PublicAPIKey is one scoped key. Hash is hex SHA-256 of the raw key;
 // Prefix is the visible head (rmd_live_ + 6 chars) for identification.
 type PublicAPIKey struct {
@@ -123,7 +129,62 @@ func (db *DB) LoadPublicAPIStateErr() (PublicAPIState, error) {
 	if err := db.GetSetting(publicAPISettingKey, &st); err != nil {
 		return PublicAPIState{}, err
 	}
+	db.overlayPublicAPILastUsed(&st)
 	return st, nil
+}
+
+// overlayPublicAPILastUsed folds the separate last-used record
+// (and unflushed in-memory stamps) over the blob's values.
+func (db *DB) overlayPublicAPILastUsed(st *PublicAPIState) {
+	stored := map[string]int64{}
+	_ = db.GetSetting(publicAPILastUsedKey, &stored)
+	db.publicAPICacheMu.Lock()
+	for id, at := range db.publicAPILastUsed {
+		if at > stored[id] {
+			stored[id] = at
+		}
+	}
+	db.publicAPICacheMu.Unlock()
+	for i := range st.Keys {
+		if at := stored[st.Keys[i].ID]; at > st.Keys[i].LastUsedAt {
+			st.Keys[i].LastUsedAt = at
+		}
+	}
+}
+
+// NotePublicAPIKeyUsed records a key use in memory and flushes
+// the small separate record at most once a minute — never the
+// whole state blob, never under publicAPIMu.
+func (db *DB) NotePublicAPIKeyUsed(id string) {
+	if db == nil || id == "" {
+		return
+	}
+	now := time.Now().Unix()
+	db.publicAPICacheMu.Lock()
+	if db.publicAPILastUsed == nil {
+		db.publicAPILastUsed = map[string]int64{}
+	}
+	db.publicAPILastUsed[id] = now
+	flush := now-db.publicAPILastFlush >= 60
+	if flush {
+		db.publicAPILastFlush = now
+	}
+	snapshot := map[string]int64{}
+	for k, v := range db.publicAPILastUsed {
+		snapshot[k] = v
+	}
+	db.publicAPICacheMu.Unlock()
+	if !flush {
+		return
+	}
+	stored := map[string]int64{}
+	_ = db.GetSetting(publicAPILastUsedKey, &stored)
+	for k, v := range snapshot {
+		if v > stored[k] {
+			stored[k] = v
+		}
+	}
+	_ = db.SetSetting(publicAPILastUsedKey, stored)
 }
 
 // MutatePublicAPIState runs fn against the state under the store
@@ -160,21 +221,55 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 		}
 		st.Idempotency = kept
 	}
-	return db.SetSetting(publicAPISettingKey, st)
+	if err := db.SetSetting(publicAPISettingKey, st); err != nil {
+		return err
+	}
+	db.publicAPICacheMu.Lock()
+	db.publicAPIKeyCache = nil
+	db.publicAPICacheMu.Unlock()
+	return nil
 }
 
 // FindPublicAPIKeyByHash resolves a presented key hash to its record
-// (nil when unknown or revoked).
+// (nil when unknown or revoked). Served from an in-memory index
+// (round 6): the old path decrypted the whole state blob on every
+// API request. The index is invalidated by every mutation and
+// expires after 30s, bounding staleness from out-of-band writes
+// (backup restore) to half a minute.
 func (db *DB) FindPublicAPIKeyByHash(hash string) *PublicAPIKey {
 	if db == nil || hash == "" {
 		return nil
 	}
+	now := time.Now().Unix()
+	db.publicAPICacheMu.Lock()
+	if db.publicAPIKeyCache != nil && now-db.publicAPIKeyCacheAt < 30 {
+		k, ok := db.publicAPIKeyCache[hash]
+		lastUsed := db.publicAPILastUsed[k.ID]
+		db.publicAPICacheMu.Unlock()
+		if !ok {
+			return nil
+		}
+		if lastUsed > k.LastUsedAt {
+			k.LastUsedAt = lastUsed
+		}
+		return &k
+	}
+	db.publicAPICacheMu.Unlock()
 	st := db.LoadPublicAPIState()
+	cache := map[string]PublicAPIKey{}
+	var found *PublicAPIKey
 	for i := range st.Keys {
-		if st.Keys[i].Hash == hash && st.Keys[i].RevokedAt == 0 {
-			k := st.Keys[i]
-			return &k
+		if st.Keys[i].RevokedAt == 0 && st.Keys[i].Hash != "" {
+			cache[st.Keys[i].Hash] = st.Keys[i]
+			if st.Keys[i].Hash == hash {
+				k := st.Keys[i]
+				found = &k
+			}
 		}
 	}
-	return nil
+	db.publicAPICacheMu.Lock()
+	db.publicAPIKeyCache = cache
+	db.publicAPIKeyCacheAt = now
+	db.publicAPICacheMu.Unlock()
+	return found
 }

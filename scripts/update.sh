@@ -54,6 +54,19 @@ for state_path in config.json data.db master.key data.db-wal data.db-shm certs; 
     [[ ! -L "$INSTALL_DIR/$state_path" ]] || die "Refusing to back up symlinked state path: $state_path"
 done
 [[ "$(systemctl show "$SERVICE" --property=LoadState --value 2>/dev/null)" == 'loaded' ]] || die 'whiteprivatedns.service is not loaded by systemd.'
+# One updater at a time: concurrent runs must not interleave
+# stop/backup/replace/rollback on the same install.
+if command -v flock >/dev/null 2>&1; then
+    if [[ "$TEST_MODE" == '1' ]]; then
+        exec 9>"$TEST_ROOT/update.lock"
+    else
+        mkdir -p /run/lock 2>/dev/null || true
+        exec 9>/run/lock/whiteprivatedns-update.lock
+    fi
+    flock -n 9 || die 'Another update is already running; nothing was changed.'
+else
+    info 'Warning: flock is unavailable; concurrent updates are not locked.' >&2
+fi
 
 case "$(uname -m)" in
     x86_64|amd64) ARCH='amd64' ;;
@@ -126,11 +139,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 info "Downloading $REF for Linux $ARCH..."
-curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 900 --speed-limit 1024 --speed-time 60 \
     "${RELEASE_BASE}/${ASSET}" -o "$DOWNLOAD_DIR/binary" || die 'Binary download failed. Existing installation was not touched.'
-curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 \
     "${RELEASE_BASE}/SHA256SUMS.txt" -o "$DOWNLOAD_DIR/SHA256SUMS.txt" || die 'Checksum download failed. Existing installation was not touched.'
-curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 \
     "${RAW_BASE}/version.json" -o "$DOWNLOAD_DIR/version.json" || die 'Version metadata download failed. Existing installation was not touched.'
 
 EXPECTED_SHA="$(awk -v name="$ASSET" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == name) print $1 }' "$DOWNLOAD_DIR/SHA256SUMS.txt")"
@@ -178,19 +191,51 @@ mv -f -- "$STAGE_DIR/next-version.json" "$INSTALL_DIR/version.json"
 
 if (( WAS_ACTIVE )); then
     systemctl start "$SERVICE" || die 'New service failed to start.'
-    # Stable, not momentarily active: Restart=always crash-loops pass
-    # a single is-active check. Require consecutive active checks.
-    stable=0
-    for _ in $(seq 1 $((HEALTH_WAIT + 10))); do
-        if systemctl is-active --quiet "$SERVICE"; then
-            stable=$((stable + 1))
-            (( stable >= 3 )) && break
-        else
-            stable=0
+    # Health = panel port answering, not merely "active": the
+    # daemon may spend up to 90s (IP certificate) or 5 minutes
+    # (domain certificate) in synchronous issuance BEFORE the
+    # panel port binds, while systemd already reports it active.
+    # A short fixed probe rolls back healthy updates on slow
+    # servers. Deadline-based, fail-fast on a dead unit.
+    PANEL_PORT="$(sed -n 's/.*"web_port":[[:space:]]*\([0-9]*\).*/\1/p' "$INSTALL_DIR/config.json" | head -n 1)"
+    HEALTH_DEADLINE_SEC="${WHITEPRIVATEDNS_HEALTH_DEADLINE_SECONDS:-390}"
+    [[ "$HEALTH_DEADLINE_SEC" =~ ^[0-9]+$ ]] || HEALTH_DEADLINE_SEC=390
+    if (( HEALTH_WAIT > HEALTH_DEADLINE_SEC )); then
+        HEALTH_DEADLINE_SEC="$HEALTH_WAIT"
+    fi
+    HEALTH_DEADLINE=$(( $(date +%s) + HEALTH_DEADLINE_SEC ))
+    answered=0
+    inactive_since=0
+    while :; do
+        if [[ "$PANEL_PORT" =~ ^[0-9]+$ ]] && command -v curl >/dev/null 2>&1; then
+            code="$(curl -gsk -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || true)"
+            if [[ -z "$code" || "$code" == '000' ]]; then
+                code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "http://127.0.0.1:${PANEL_PORT}/" 2>/dev/null || true)"
+            fi
+            if [[ -n "$code" && "$code" != '000' ]]; then
+                answered=1
+                break
+            fi
+        elif systemctl is-active --quiet "$SERVICE"; then
+            answered=1
+            break
         fi
-        sleep 1
+        if systemctl is-failed --quiet "$SERVICE" 2>/dev/null; then
+            break
+        fi
+        if systemctl is-active --quiet "$SERVICE"; then
+            inactive_since=0
+        else
+            if (( inactive_since == 0 )); then
+                inactive_since="$(date +%s)"
+            elif (( $(date +%s) - inactive_since >= 30 )); then
+                break
+            fi
+        fi
+        (( $(date +%s) >= HEALTH_DEADLINE )) && break
+        sleep 2
     done
-    (( stable >= 3 )) || die 'New service did not remain active after restart.'
+    (( answered == 1 )) || die 'New service did not answer on the panel port within the health deadline.'
 fi
 CHANGED=0
 # Prune old update backups, keep current + 2 newest; never follow

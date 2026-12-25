@@ -25,6 +25,23 @@ type UpstreamPool struct {
 	racing      bool
 	ecsClientIP net.IP
 	stats       map[string]*upstreamStatInternal
+	// exchangeSem bounds concurrent upstream exchanges (round 6).
+	// Per-tenant pools each had no ceiling at all, so tenant count
+	// multiplied upstream sockets/goroutines; the agent installs
+	// ONE shared semaphore on every pool.
+	exchangeSem chan struct{}
+}
+
+// DefaultExchangeConcurrency is one pool's exchange ceiling when
+// no shared budget is installed.
+const DefaultExchangeConcurrency = 512
+
+// SetExchangeBudget installs a shared exchange semaphore (the
+// node agent passes the same channel to every tenant pool).
+func (p *UpstreamPool) SetExchangeBudget(sem chan struct{}) {
+	if sem != nil {
+		p.exchangeSem = sem
+	}
 }
 
 type upstreamStatInternal struct {
@@ -165,6 +182,7 @@ func NewUpstreamPool(upstreams []string, timeout time.Duration, racing bool, ecs
 		racing:      racing,
 		ecsClientIP: parseECSClientIP(ecsIP),
 		stats:       make(map[string]*upstreamStatInternal),
+		exchangeSem: make(chan struct{}, DefaultExchangeConcurrency),
 		udpClient: &dns.Client{
 			Net:     "udp",
 			Timeout: timeout,
@@ -260,6 +278,19 @@ func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, 
 
 	if len(upstreams) == 0 {
 		return nil, 0, "", errors.New("no upstream resolvers configured")
+	}
+
+	if p.exchangeSem != nil {
+		// Brief queue, then refuse: an unbounded wait would just
+		// move the pile-up into handler goroutines.
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case p.exchangeSem <- struct{}{}:
+			timer.Stop()
+			defer func() { <-p.exchangeSem }()
+		case <-timer.C:
+			return nil, 0, "", errors.New("upstream concurrency budget exhausted")
+		}
 	}
 
 	queryMsg := p.prepareQuery(req, ecs)

@@ -252,6 +252,7 @@
 }
 
 .hd-title {
+  margin: 0;
   font-size: 13px;
   font-weight: 700;
   color: var(--cyan);
@@ -618,7 +619,9 @@
   font: inherit;
   cursor: pointer;
   flex: none;
-  padding: 0.15rem 0.45rem;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0.15rem 0.6rem;
   border: 1px solid var(--line-soft);
   border-radius: 6px;
   background: var(--chip-face);
@@ -648,7 +651,9 @@
   min-width: 0;
   font: inherit;
   font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
-  font-size: 12px;
+  font-size: 16px;
+  direction: ltr;
+  text-align: start;
   color: var(--ink);
   background: var(--chip-face);
   border: 1px solid var(--line-soft);
@@ -658,8 +663,19 @@
 }
 
 .reg-input:focus {
-  outline: none;
   border-color: var(--cyan);
+}
+.reg-input:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+.form-error {
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--red);
+  border-radius: var(--radius-xs);
+  color: var(--red);
+  font-size: 12.5px;
+  font-weight: 700;
 }
 
 .reg-input::placeholder {

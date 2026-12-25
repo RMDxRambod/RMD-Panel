@@ -199,7 +199,8 @@ class GatewayUnitTest(unittest.TestCase):
 
     def test_abangateway(self):
         cfg = {"base_url": "https://aban.example/api",
-               "api_key": "k"}
+               "api_key": "k",
+               "_resolver": lambda host: ["93.184.216.34"]}
         (url, ref, note), _ = self.create("abangateway", cfg, [
             ("/create", (200, {
                 "success": True, "authority": "abn_x1",
@@ -338,7 +339,8 @@ class GatewayUnitTest(unittest.TestCase):
 
     def test_residesh(self):
         cfg = {"base_url": "https://res.example",
-               "api_key": "k"}
+               "api_key": "k",
+               "_resolver": lambda host: ["93.184.216.34"]}
         (url, ref, note), _ = self.create("residesh", cfg, [
             ("/api/v1/orders", (200, {
                 "order_id": 31, "ref": ORDER,
@@ -428,7 +430,8 @@ class GatewayUnitTest(unittest.TestCase):
         # Residesh inquiry must echo the exact ref and amount.
         ok, _ = self.verify(
             "residesh",
-            {"base_url": "https://res.example", "api_key": "k"},
+            {"base_url": "https://res.example", "api_key": "k",
+             "_resolver": lambda host: ["93.184.216.34"]},
             "31", {"event": "order.paid", "order_id": 31,
                    "ref": ORDER},
             [("/api/v1/orders/31", (200, {

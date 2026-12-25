@@ -33,7 +33,11 @@ type StatsService struct {
 	speedOutKBps  float64
 	lastBytesSent uint64
 	lastBytesRecv uint64
-	recentLogs    []database.QueryLogItem
+	// recentLogs is a true circular buffer (round 6): the old
+	// slice[1:]+append shifted/copied on every query once full.
+	recentLogs    [100]database.QueryLogItem
+	recentHead    int // next write slot
+	recentCount   int
 	logMu         sync.RWMutex
 	sseClients    map[chan string]struct{}
 	sseMu         sync.RWMutex
@@ -91,7 +95,6 @@ func NewStatsService(
 	s := &StatsService{
 		db:            db,
 		startedAt:     time.Now(),
-		recentLogs:    make([]database.QueryLogItem, 0, 100),
 		sseClients:    make(map[chan string]struct{}),
 		getProxyStats: proxyStats,
 		getCacheStats: cacheStats,
@@ -155,10 +158,11 @@ func (s *StatsService) PushQueryLog(item database.QueryLogItem) {
 	}
 
 	s.logMu.Lock()
-	if len(s.recentLogs) >= 100 {
-		s.recentLogs = s.recentLogs[1:]
+	s.recentLogs[s.recentHead] = item
+	s.recentHead = (s.recentHead + 1) % len(s.recentLogs)
+	if s.recentCount < len(s.recentLogs) {
+		s.recentCount++
 	}
-	s.recentLogs = append(s.recentLogs, item)
 	s.logMu.Unlock()
 
 	// Broadcast to SSE clients non-blocking. The event frame is marshalled
@@ -195,8 +199,11 @@ func (s *StatsService) PushQueryLog(item database.QueryLogItem) {
 func (s *StatsService) GetRecentLogs() []database.QueryLogItem {
 	s.logMu.RLock()
 	defer s.logMu.RUnlock()
-	res := make([]database.QueryLogItem, len(s.recentLogs))
-	copy(res, s.recentLogs)
+	res := make([]database.QueryLogItem, 0, s.recentCount)
+	start := (s.recentHead - s.recentCount + len(s.recentLogs)) % len(s.recentLogs)
+	for i := 0; i < s.recentCount; i++ {
+		res = append(res, s.recentLogs[(start+i)%len(s.recentLogs)])
+	}
 	return res
 }
 

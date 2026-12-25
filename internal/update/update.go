@@ -46,6 +46,18 @@ const (
 	serviceName  = "rmd-panel"
 	updateUnit   = "rmd-panel-update"
 
+	// updateRequestName is the one-shot request file the non-root
+	// daemon drops for the root-owned update helper (installed by
+	// install-rmd-panel.sh): a systemd .path unit watches it and
+	// the helper downloads + checksum-verifies the official
+	// installer for the requested tag and runs it as root. The
+	// daemon itself never runs as root.
+	updateRequestName = ".update-request.json"
+	// helperPathUnit is how the daemon detects that helper: the
+	// unit file is world-readable, unlike the helper script in
+	// the root-only /etc/rmd-panel.
+	helperPathUnit = "/etc/systemd/system/rmd-panel-update.path"
+
 	// applyWindow is how long after starting the updater another start is refused.
 	// A failed update leaves the old process running, so the guard must expire.
 	applyWindow = 10 * time.Minute
@@ -83,6 +95,9 @@ type Checker struct {
 	client       *http.Client
 	run          func(name string, args ...string) error
 	canApply     func() string
+	helperUnit   string
+	euid         func() int
+	executable   func() (string, error)
 
 	mu            sync.Mutex
 	last          Status
@@ -109,9 +124,12 @@ func New(repo, current string) (*Checker, error) {
 				return nil
 			},
 		},
-		run:      func(name string, args ...string) error { return exec.Command(name, args...).Run() },
-		canApply: applyBlocker,
+		run:        func(name string, args ...string) error { return exec.Command(name, args...).Run() },
+		helperUnit: helperPathUnit,
+		euid:       os.Geteuid,
+		executable: os.Executable,
 	}
+	c.canApply = c.applyBlocker
 	c.last = Status{Current: current}
 	return c, nil
 }
@@ -253,6 +271,19 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	if err := c.SnapshotPrevious(tag); err != nil {
 		return fmt.Errorf("update: could not snapshot current binary for rollback: %w", err)
 	}
+	if c.helperAvailable() {
+		// Standard non-root install: hand the request to the
+		// root-owned helper via its .path unit. The helper —
+		// not this daemon — downloads the official installer
+		// for exactly this tag, verifies it against the
+		// release SHA256SUMS.txt and runs it; the request
+		// file carries nothing but the validated tag.
+		if err := c.writeUpdateRequest("update", tag); err != nil {
+			return err
+		}
+		started = true
+		return nil
+	}
 	dir, err := os.MkdirTemp("", "wpdns-update-")
 	if err != nil {
 		return err
@@ -333,27 +364,100 @@ func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error
 	return b, nil
 }
 
+// helperAvailable reports whether the root update helper units
+// installed by install-rmd-panel.sh are present.
+func (c *Checker) helperAvailable() bool {
+	if c.helperUnit == "" {
+		return false
+	}
+	info, err := os.Stat(c.helperUnit)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// writeUpdateRequest atomically drops the one-shot request the
+// root helper's .path unit watches. A fresh existing request is
+// the cross-process in-progress guard.
+func (c *Checker) writeUpdateRequest(action, tag string) error {
+	if action != "update" && action != "rollback" {
+		return fmt.Errorf("update: unknown helper action %q", action)
+	}
+	if action == "update" && !tagRe.MatchString(tag) {
+		return fmt.Errorf("update: invalid tag %q", tag)
+	}
+	path := filepath.Join(c.installDir(), updateRequestName)
+	if info, err := os.Stat(path); err == nil &&
+		time.Since(info.ModTime()) < applyWindow {
+		return ErrInProgress
+	}
+	raw, err := json.Marshal(map[string]any{
+		"action": action, "tag": tag,
+		"requested_at": time.Now().Unix(),
+	})
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+		return fmt.Errorf("update: could not write update request: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("update: could not write update request: %w", err)
+	}
+	return syncDir(c.installDir())
+}
+
+// syncDir fsyncs a directory so a rename inside it survives a
+// power cut.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
 // applyBlocker explains why this process cannot update itself, or "" if it can.
-// Only the standard root + systemd install under /opt is supported, because
-// that is the layout update.sh manages.
-func applyBlocker() string {
+// The standard install runs the daemon as the unprivileged
+// rmd-panel user; in-panel update/rollback then goes through the
+// root-owned helper the installer sets up (see writeUpdateRequest).
+// A root daemon on the standard layout keeps the direct
+// systemd-run path. Anything else is refused with the reason.
+func (c *Checker) applyBlocker() string {
 	switch {
 	case runtime.GOOS != "linux":
 		return "Self-update is only available on Linux installs managed by systemd."
-	case os.Geteuid() != 0:
-		return "Self-update needs the daemon to run as root."
 	}
 	if _, err := os.Stat("/.dockerenv"); err == nil {
 		return "Running in Docker: pull the new image and recreate the container instead."
 	}
-	if exe, err := os.Executable(); err != nil || filepath.Clean(exe) != installedBin {
-		return "Self-update only supports the standard install at /opt/rmd-panel."
+	executable := c.executable
+	if executable == nil {
+		executable = os.Executable
+	}
+	exe, err := executable()
+	if err != nil || filepath.Clean(exe) != installedBin {
+		// Tests point dir at a temp install; production has no dir.
+		if c.dir == "" {
+			return "Self-update only supports the standard install at /opt/rmd-panel."
+		}
+	}
+	if _, err := os.Stat("/run/systemd/system"); err != nil && c.dir == "" {
+		return "This host is not running systemd."
+	}
+	if c.helperAvailable() {
+		return ""
+	}
+	euid := c.euid
+	if euid == nil {
+		euid = os.Geteuid
+	}
+	if euid() != 0 {
+		return "In-panel update needs the root update helper, which this install does not have yet. Re-run the panel installer once as root (sudo bash install-rmd-panel.sh) to install it, or update by re-running the installer."
 	}
 	if _, err := exec.LookPath("systemd-run"); err != nil {
 		return "systemd-run is not available on this host."
-	}
-	if _, err := os.Stat("/run/systemd/system"); err != nil {
-		return "This host is not running systemd."
 	}
 	return ""
 }

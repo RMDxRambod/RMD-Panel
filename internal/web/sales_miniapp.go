@@ -550,6 +550,38 @@ func (rt *salesBotRuntime) miniAppOrderResult(
 	writeJSON(http.StatusOK, payload)
 }
 
+// miniAppServers is the buyer-facing server status: only
+// online/offline counts, never names, addresses or node jargon.
+// Reseller scope counts only that reseller's allowed nodes.
+func (rt *salesBotRuntime) miniAppServers() map[string]any {
+	online, total := 0, 0
+	if rt.ws.db != nil {
+		if rt.ws.salesScope != "" {
+			if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil && reseller != nil {
+				for _, n := range rt.ws.nodeViewsForReseller(reseller) {
+					total++
+					if n["online"] == true {
+						online++
+					}
+				}
+			}
+		} else if gateways, err := rt.ws.db.ListGateways(); err == nil {
+			now := time.Now().Unix()
+			for i := range gateways {
+				g := &gateways[i]
+				if !g.Enabled || (!g.IsInternal && g.ApprovalStatus != "approved") {
+					continue
+				}
+				total++
+				if rt.ws.viewGateway(g, now).Online {
+					online++
+				}
+			}
+		}
+	}
+	return map[string]any{"online": online, "total": total, "any_online": online > 0}
+}
+
 // miniAppState is everything the page renders. No secrets, no other
 // buyers' data, subscription links only for the owner's own subs.
 func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
@@ -643,7 +675,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		}
 	}
 	return map[string]any{
-		"dns_enabled": rt.ws.dnsSellEnabled(), "panel": panel,
+		"dns_enabled": rt.ws.dnsSellEnabled(), "panel": panel, "servers": rt.miniAppServers(),
 		"lang": lang, "brand": brand,
 		"accent": rt.shop().AccentColor, "logo": rt.shop().PanelLogoData,
 		"trust": map[string]any{"enabled": rt.shop().TrustEnabled && shopBool(rt.shop().TrustShowButton, true) &&

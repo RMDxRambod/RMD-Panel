@@ -789,7 +789,11 @@ type nodeReport struct {
 	Enabled        bool           `json:"enabled"`
 	Serving        bool           `json:"serving"`
 	ConfigVersion  int64          `json:"config_version"`
-	Health         struct {
+	// ConfigHash is the stable hash of the snapshot the agent last
+	// applied (round 6): when it still matches, the heartbeat
+	// answer omits the full config.
+	ConfigHash string `json:"config_hash"`
+	Health     struct {
 		State         string `json:"state"`
 		Serving       bool   `json:"serving"`
 		ConfigVersion int64  `json:"config_version"`
@@ -874,10 +878,11 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	}
 	wasOnline := g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
 		g.LastReportedStatus == "serving"
-	defer func() {
-		ws.startNodeOfflineWatcher()
-		ws.sweepNodeOffline(now)
-	}()
+	before := *g
+	// Offline transitions are the 60s watcher's job (round 6):
+	// sweeping every gateway inside every heartbeat, under
+	// gatewayMu, made each node's ping O(all gateways).
+	ws.startNodeOfflineWatcher()
 	if rep.Version != "" {
 		g.Version = rep.Version
 	}
@@ -974,9 +979,22 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 		g.DiskFreeMB = 0
 	}
 	g.UpdatedAt = now
-	if err := ws.db.SaveGateway(*g); err != nil {
-		log.Printf("[Node] heartbeat report for gateway %s was not saved: %v", g.ID, err)
-		return err
+	// Save only on a material change, or when the volatile fields
+	// (heartbeat stamp, CPU/mem, stats, recent queries) are due
+	// their throttle refresh (round 6). The 45s throttle stays
+	// well inside the 120s online window at a 30s heartbeat, and
+	// a transition to online is material by construction
+	// (LastReportedStatus / first heartbeat).
+	if gatewayReportMaterialChange(&before, g) || before.LastHeartbeatAt == 0 ||
+		now-before.LastHeartbeatAt >= 45 {
+		if err := ws.db.SaveGateway(*g); err != nil {
+			log.Printf("[Node] heartbeat report for gateway %s was not saved: %v", g.ID, err)
+			return err
+		}
+	} else {
+		// Keep the caller's copy consistent with the store for
+		// the volatile stamp the online check reads.
+		g.LastHeartbeatAt = before.LastHeartbeatAt
 	}
 	// The online event fires only after the report is durably
 	// saved AND the node reports itself serving: a failed save or
@@ -1030,8 +1048,15 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().Unix()
 	// Settle PAYG before gatewayMu (lock order paygMu -> gatewayMu)
-	// so an exhausted panel drops out of the config below.
-	ws.billAllResellerWallets(now)
+	// so an exhausted panel drops out of the config below — only
+	// the wallets this gateway can reflect (round 6); the minute
+	// scheduler bills everyone. The pre-lookup only scopes the
+	// billing; the authoritative check-consume runs under the lock.
+	if code, err := ws.db.GetJoinCodeByHash(nodeSecretHash(rep.JoinCode)); err == nil && code != nil {
+		if gw, err := ws.db.GetGateway(code.GatewayID); err == nil && gw != nil {
+			ws.billGatewayRelatedWallets(gw, now)
+		}
+	}
 	// One-time means one-time under concurrency too: the whole
 	// check-consume-issue sequence serialises on gatewayMu, so two
 	// simultaneous joins with the same code cannot both mint a
@@ -1195,7 +1220,9 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	digest := ""
 	if credential != "" {
 		digest = nodeSecretHash(credential)
-		gateways, err := ws.db.ListGateways()
+		// Credential-digest index with fresh-record verification
+		// (round 6); full scan only on a miss/stale hint.
+		found, foundKind, err := ws.lookupGatewayByCredential(digest)
 		if err != nil {
 			// A store failure must not read as a bad credential:
 			// 401 tells the agent its credential is dead and it
@@ -1204,20 +1231,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
 			return
 		}
-		for i := range gateways {
-			g := &gateways[i]
-			switch {
-			case g.CredentialHash != "" && g.CredentialHash == digest:
-				gateway, kind = g, "final"
-			case g.PrevCredentialHash != "" && g.PrevCredentialHash == digest:
-				gateway, kind = g, "previous"
-			case g.ProvisionalCredentialHash != "" && g.ProvisionalCredentialHash == digest:
-				gateway, kind = g, "provisional"
-			}
-			if gateway != nil {
-				break
-			}
-		}
+		gateway, kind = found, foundKind
 	}
 	if gateway == nil {
 		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
@@ -1536,11 +1550,11 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	gateway = fresh
-	ws.billAllResellerWallets(now)
+	ws.billGatewayRelatedWallets(gateway, now)
 	if fresh2, ok2 := ws.reloadGateway(w, gateway.ID); ok2 {
 		gateway = fresh2
 	}
-	config, configErr := ws.gatewayConfigErr(gateway, now)
+	config, configHash, unchanged, configErr := ws.gatewayConfigForHeartbeat(gateway, now, rep.ConfigHash)
 	if configErr != nil {
 		log.Printf("[Node] gateway config build failed: %v", configErr)
 		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
@@ -1555,8 +1569,28 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		"domain":                     gateway.Domain,
 		"heartbeat_interval_seconds": nodeHeartbeatIntervalSecond,
 		"heartbeat_interval_sec":     nodeHeartbeatIntervalSecond,
-		"config_version":             config["config_version"], "config": config,
-		"server_time": now,
+		"config_version":             gateway.ConfigVersion,
+		"config_hash":                configHash,
+		"server_time":                now,
+	}
+	// Light response (round 6): the agent already runs this exact
+	// snapshot, so it is not re-sent. Credential delivery and the
+	// update directive below still ride every response.
+	if unchanged && delivered == "" {
+		body["config_unchanged"] = true
+	} else {
+		if config == nil {
+			// Cache said unchanged but a credential is being
+			// delivered: approval transitions always carry the
+			// full snapshot.
+			config, configErr = ws.gatewayConfigErr(gateway, now)
+			if configErr != nil {
+				log.Printf("[Node] gateway config build failed: %v", configErr)
+				nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+				return
+			}
+		}
+		body["config"] = config
 	}
 	if !enabled {
 		body["status"], body["code"] = "disabled", "disabled"

@@ -7,9 +7,53 @@ export type Mode = 'light' | 'dark' | 'ultra'
 const KEY = 'wpdns_ui_theme'
 export const DEFAULT_NEON = '#22d3ee' // turquoise
 
-const brand = (neon: string) => ({
+
+// WCAG contrast helpers: primary-button text and link colour are
+// derived from the neon luminance, never assumed white (white on
+// the default turquoise measured ~1.81:1).
+export function hexRgb(hex: string): [number, number, number] | null {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim())
+  if (!m) return null
+  const n = parseInt(m[1], 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+export function luminance(hex: string): number {
+  const rgb = hexRgb(hex)
+  if (!rgb) return 0
+  const lin = rgb.map((v) => {
+    const c = v / 255
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  })
+  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+}
+export function contrastRatio(a: string, b: string): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
+  return (hi + 0.05) / (lo + 0.05)
+}
+export function onAccentText(accent: string): string {
+  return contrastRatio(accent, '#041016') >= contrastRatio(accent, '#ffffff') ? '#041016' : '#ffffff'
+}
+function mixHex(hex: string, target: string, amt: number): string {
+  const a = hexRgb(hex); const b = hexRgb(target)
+  if (!a || !b) return hex
+  const c = a.map((v, i) => Math.round(v + (b[i] - v) * amt))
+  return '#' + c.map((v) => v.toString(16).padStart(2, '0')).join('')
+}
+// Link colour that reaches 4.5:1 on the mode background: darken on
+// light, lighten on dark, in small steps from the chosen neon.
+export function linkColorFor(mode: Mode, neon: string): string {
+  const bg = mode === 'light' ? '#ffffff' : mode === 'ultra' ? '#000000' : '#0b0d10'
+  let color = neon
+  for (let i = 0; i < 20 && contrastRatio(color, bg) < 4.5; i++) {
+    color = mixHex(color, mode === 'light' ? '#000000' : '#ffffff', 0.12)
+  }
+  return color
+}
+
+const brand = (neon: string, mode: Mode = 'dark') => ({
   colorPrimary: neon,
-  colorLink: neon,
+  colorLink: linkColorFor(mode, neon),
+  colorTextLightSolid: onAccentText(neon),
   borderRadius: 10,
   controlHeight: 36,
   fontSize: 14,
@@ -24,7 +68,7 @@ const brand = (neon: string) => ({
 export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
   if (mode === 'light') {
     return {
-      token: brand(neon),
+      token: brand(neon, mode),
       algorithm: antTheme.defaultAlgorithm,
       components: {
         Layout: { siderBg: '#ffffff', headerBg: '#ffffff', bodyBg: '#f6f7f9' },
@@ -37,7 +81,7 @@ export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
   if (mode === 'dark') {
     return {
       token: {
-        ...brand(neon),
+        ...brand(neon, mode),
         colorBgBase: '#0b0d10',
         colorBgContainer: '#12151a',
         colorBgElevated: '#171b21',
@@ -59,7 +103,7 @@ export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
   return {
     algorithm: antTheme.darkAlgorithm,
     token: {
-      ...brand(neon),
+      ...brand(neon, mode),
       colorBgBase: '#000',
       colorBgContainer: '#0a0a0b',
       colorBgElevated: '#101012',

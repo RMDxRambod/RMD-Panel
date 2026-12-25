@@ -26,6 +26,7 @@ import (
 	"whiteprivatedns/internal/core/upstream"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
+	"whiteprivatedns/internal/netutil"
 	"whiteprivatedns/internal/service"
 	"whiteprivatedns/internal/service/acme"
 	"whiteprivatedns/internal/update"
@@ -113,7 +114,8 @@ type WebServer struct {
 	// deliberately expensive and reachable without authentication, so without a
 	// bound a burst of login attempts is a CPU-exhaustion lever against the
 	// resolver sharing the box — and the resolver's latency is the product.
-	kdfGate chan struct{}
+	kdfGate   chan struct{}
+	kdfGateMu sync.Mutex
 
 	// acmeRunning is the single-flight gate for certificate issuance. Two Saves must
 	// not become two ACME orders: Let's Encrypt allows five duplicate certificates
@@ -162,6 +164,8 @@ type WebServer struct {
 	// endpoint (login included) — one observed code must not authorise every
 	// gated call in its validity window. Guard methods live in auth2fa.go.
 	totpReplay *totpReplayGuard
+	// totpSpendMu serialises the durable spent-code record.
+	totpSpendMu sync.Mutex
 
 	// dnsMu guards every mutation of dnsCfg. Adding an upstream is a
 	// read-modify-persist over a slice inside a struct two requests can reach at
@@ -185,6 +189,23 @@ type WebServer struct {
 	// persists the path before the web server is constructed.
 	fallbackAdminPath string
 	fallbackPathOnce  sync.Once
+
+	// Heartbeat light-response state (round 6, node_heartbeat_light.go):
+	// per-gateway built-config cache for hash comparison, and a
+	// credential-digest index so heartbeat auth is not a full
+	// decrypt-and-scan of every gateway every 30 seconds.
+	gatewayConfigCache   map[string]*gatewayConfigCacheEntry
+	gatewayConfigCacheMu sync.Mutex
+	gatewayCredIndex     map[string]gatewayCredIndexEntry
+	gatewayCredIndexMu   sync.Mutex
+
+	// Broadcast worker (round 6, sales_broadcast_worker.go): one
+	// goroutine draining the durable per-scope queues outside
+	// salesBotMu.
+	broadcastMu         sync.Mutex
+	broadcastScopes     map[string]bool
+	broadcastWake       chan struct{}
+	broadcastWorkerOnce sync.Once
 }
 
 // staticHandler returns the prepared asset server, building it once.
@@ -995,13 +1016,31 @@ func (ws *WebServer) withSecurityHeaders(next http.Handler) http.Handler {
 		// with caps aligned to their handlers, nothing else widened.
 		switch path := cleanRequestPath(r.URL.Path); {
 		case strings.HasSuffix(path, "/api/settings/backup/restore"):
-			r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
+			// Archive ceiling (64MiB, service.MaxBackupArchiveBytes)
+			// plus JSON envelope overhead (round 6: the old 32MiB
+			// cap made larger built archives unrestorable via UI).
+			r.Body = http.MaxBytesReader(w, r.Body, 72<<20)
 		case strings.HasSuffix(path, "/api/sales-panel"):
 			r.Body = http.MaxBytesReader(w, r.Body, maxSalesPanelBody)
 		case strings.HasSuffix(path, "/api/settings/themes"):
 			r.Body = http.MaxBytesReader(w, r.Body, maxThemesBody)
 		default:
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+		}
+
+		// Body read deadline (round 6): ReadTimeout on the server
+		// would kill the SSE stream, so the deadline is per
+		// request — tight on credential routes, generous for
+		// uploads, none on the event stream. A slow-loris body
+		// otherwise pins a connection (and its goroutine) forever.
+		if !strings.HasSuffix(cleanRequestPath(r.URL.Path), "/api/stream/queries") {
+			deadline := 120 * time.Second
+			p := cleanRequestPath(r.URL.Path)
+			if strings.Contains(p, "/api/auth/") || strings.Contains(p, "/login") ||
+				strings.Contains(p, "/api/admins/") {
+				deadline = 15 * time.Second
+			}
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(deadline))
 		}
 
 		next.ServeHTTP(w, r)
@@ -1132,6 +1171,7 @@ func (ws *WebServer) Start() error {
 		Addr:              addr,
 		Handler:           ws.BuildHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		// WriteTimeout must stay 0: the SSE event stream (/api/stream/queries)
 		// holds connections open indefinitely and would be killed by a
 		// short write deadline every few seconds.
@@ -1230,6 +1270,7 @@ func (ws *WebServer) Start() error {
 			Addr:              redirAddr,
 			Handler:           http.HandlerFunc(ws.handleHTTPSRedirect),
 			ReadHeaderTimeout: 10 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 			IdleTimeout:       60 * time.Second,
 		}
 	}
@@ -1240,13 +1281,13 @@ func (ws *WebServer) Start() error {
 	log.Printf("[Web] %s Dashboard running at %s://%s/%s/ui/", strings.ToUpper(scheme), scheme, addr, ws.adminPath())
 	if https {
 		go func() {
-			if err := ws.httpServer.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
+			if err := ws.httpServer.ServeTLS(netutil.LimitListener(ln, 512), "", ""); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Web] Server error: %v", err)
 			}
 		}()
 	} else {
 		go func() {
-			if err := ws.httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
+			if err := ws.httpServer.Serve(netutil.LimitListener(ln, 512)); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Web] Server error: %v", err)
 			}
 		}()
@@ -1254,7 +1295,7 @@ func (ws *WebServer) Start() error {
 
 	if ws.redirectServer != nil {
 		go func() {
-			if err := ws.redirectServer.Serve(redirLn); err != nil && err != http.ErrServerClosed {
+			if err := ws.redirectServer.Serve(netutil.LimitListener(redirLn, 128)); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Web] HTTP redirect listener error: %v", err)
 			}
 		}()
@@ -1354,6 +1395,7 @@ func (ws *WebServer) bindSubscriberListener(ctx context.Context, fatal bool) err
 		Addr:              subAddr,
 		Handler:           ws.subscriberSurface(),
 		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		WriteTimeout:      0,
 		IdleTimeout:       60 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -1366,13 +1408,13 @@ func (ws *WebServer) bindSubscriberListener(ctx context.Context, fatal bool) err
 	log.Printf("[Web] Subscriber portal listening on %s://%s/ (public routes only)", strings.ToUpper(subScheme), subAddr)
 	if subTLS != nil {
 		go func() {
-			if err := ws.subServer.ServeTLS(subLn, "", ""); err != nil && err != http.ErrServerClosed {
+			if err := ws.subServer.ServeTLS(netutil.LimitListener(subLn, 512), "", ""); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Web] Subscriber listener error: %v", err)
 			}
 		}()
 	} else {
 		go func() {
-			if err := ws.subServer.Serve(subLn); err != nil && err != http.ErrServerClosed {
+			if err := ws.subServer.Serve(netutil.LimitListener(subLn, 512)); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Web] Subscriber listener error: %v", err)
 			}
 		}()

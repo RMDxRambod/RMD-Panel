@@ -66,7 +66,7 @@ function Upstreams() {
           </Button>
         </Space.Compact>
         {stats.error && !stats.data ? (
-          <Alert type="error" showIcon title={errText(stats.error, t('shared.failed'))} action={<a onClick={() => void stats.refetch()}>{t('common.retry')}</a>} />
+          <Alert type="error" showIcon title={errText(stats.error, t('shared.failed'))} action={<Button size="small" onClick={() => void stats.refetch()}>{t('common.retry')}</Button>} />
         ) : (
           <Table
             size="small"

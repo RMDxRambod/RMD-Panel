@@ -30,6 +30,14 @@ input,textarea,select{width:100%;background:#0f0f16;border:1px solid var(--line)
 .big{font-size:22px;font-weight:bold}
 code{direction:ltr;unicode-bidi:embed;word-break:break-all}
 .hide{display:none}
+.plan{width:100%;text-align:start;color:var(--text);font:inherit}
+.plan:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
+.banner{border:1px solid var(--accent);border-radius:14px;padding:12px;margin:10px 0;background:#1b1830}
+.notice{border:1px solid var(--bad);border-radius:10px;padding:10px;margin:8px 0;color:var(--text)}
+.tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:12px}
+.tag.on{color:var(--ok)}.tag.off{color:var(--bad)}
+[aria-invalid="true"]{border-color:var(--bad)!important}
 </style>
 </head>
 <body>
@@ -37,111 +45,120 @@ code{direction:ltr;unicode-bidi:embed;word-break:break-all}
 <h1 id="brand">فروشگاه</h1>
 <div id="trustBox" class="hide"><button class="ghost" id="trustBtn"></button></div>
 <div class="muted" id="balanceLine"></div>
-<div id="msg"></div>
+<div id="msg" role="status" aria-live="polite"></div>
 
 <section id="rulesBox" class="card hide">
   <div id="rulesText" style="white-space:pre-wrap"></div>
-  <button id="acceptRules">✅ قوانین را می‌پذیرم</button>
+  <button id="acceptRules" data-i18n="acceptRules">✅ قوانین را می‌پذیرم</button>
 </section>
 
 <main id="app" class="hide">
-  <section id="tab-buy">
-    <div id="plans"></div>
+  <section id="tab-buy" role="tabpanel" aria-labelledby="tabbtn-buy">
+    <div class="card" id="guideCard"><b data-i18n="guideTitle"></b><ol id="guideSteps" style="margin:8px 0;padding-inline-start:22px"></ol></div>
+    <div class="card" id="serversCard"><b data-i18n="servers"></b> <span id="serversStatus"></span></div>
+    <div class="banner hide" id="renewBanner"><span id="renewText"></span>
+      <button class="ghost" id="renewCancel" data-i18n="cancelRenew"></button></div>
+    <div id="plans" role="radiogroup" aria-label="plans"></div>
     <div class="card hide" id="panelCard">
-      <div><b>🖥 پنل فروش DNS</b></div>
+      <div><b data-i18n="panelSale"></b></div>
       <div class="muted" id="panelInfo"></div>
-      <input id="panelAmount" inputmode="numeric" class="hide" placeholder="مبلغ شارژ پنل به تومان">
+      <label for="panelAmount" data-i18n="panelAmount"></label><input id="panelAmount" inputmode="numeric" class="hide" placeholder="مبلغ شارژ پنل به تومان">
       <div id="panelButtons"></div>
       <div id="panelCardBox" class="hide">
         <div id="panelCardAmount" class="muted"></div>
-        <div class="muted">شماره کارت:</div>
+        <div class="muted" data-i18n="cardNumber"></div>
         <code id="panelCardNumber"></code>
-        <textarea id="panelReceipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
-        <button id="panelCardPay">ثبت سفارش با رسید</button>
+        <div class="muted" id="panelCardHolder"></div>
+        <button class="ghost" data-copy-card="panel" data-i18n="copyCard"></button>
+        <label for="panelReceipt" data-i18n="receipt"></label><textarea id="panelReceipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
+        <button id="panelCardPay" data-i18n="submitReceipt">ثبت سفارش با رسید</button>
       </div>
-      <button class="ghost hide" id="panelTrial">🧪 تست پنل (۱ روز)</button>
+      <button class="ghost hide" id="panelTrial" data-i18n="panelTrial">🧪 تست پنل (۱ روز)</button>
     </div>
     <div class="card" id="dnsCard">
-      <input id="coupon" placeholder="🎟 کد تخفیف (اختیاری)">
+      <label for="coupon" data-i18n="coupon"></label><input id="coupon" placeholder="🎟 کد تخفیف (اختیاری)">
       <div class="row">
-        <button class="ghost" id="couponCheck">بررسی کد</button>
+        <button class="ghost" id="couponCheck" data-i18n="checkCoupon">بررسی کد</button>
       </div>
       <div id="dueLine" class="muted"></div>
       <div id="payButtons"></div>
       <div id="cardBox" class="hide">
         <div id="cardAmount" class="muted"></div>
-        <div class="muted">شماره کارت:</div>
+        <div class="muted" data-i18n="cardNumber"></div>
         <code id="cardNumber"></code>
         <div class="muted" id="cardHolder"></div>
-        <textarea id="receipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
-        <button id="cardPay">ثبت سفارش با رسید</button>
+        <button class="ghost" data-copy-card="buy" data-i18n="copyCard"></button>
+        <label for="receipt" data-i18n="receipt"></label><textarea id="receipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
+        <button id="cardPay" data-i18n="submitReceipt">ثبت سفارش با رسید</button>
       </div>
     </div>
   </section>
 
-  <section id="tab-wallet" class="hide">
+  <section id="tab-wallet" class="hide" role="tabpanel" aria-labelledby="tabbtn-wallet">
     <div class="card">
-      <div class="muted">موجودی کیف پول</div>
+      <div class="muted" data-i18n="walletBalance"></div>
       <div class="big" id="balance"></div>
     </div>
     <div class="card">
-      <div><b>➕ شارژ کیف پول</b></div>
-      <input id="topupAmount" inputmode="numeric" placeholder="مبلغ به تومان">
-      <div id="topupButtons"></div>
+      <div><b data-i18n="topupTitle"></b></div>
+      <label for="topupAmount" data-i18n="topupAmount"></label><input id="topupAmount" inputmode="numeric" placeholder="مبلغ به تومان">
+      <div class="muted" id="topupHint"></div><div id="topupError" role="alert"></div><div id="topupButtons"></div>
       <div id="topupCardBox" class="hide">
-        <div class="muted">شماره کارت:</div>
+        <div class="muted" data-i18n="cardNumber"></div>
         <code id="topupCardNumber"></code>
-        <textarea id="topupReceipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
-        <button id="topupCardPay">ثبت شارژ با رسید</button>
+        <div class="muted" id="topupCardHolder"></div>
+        <button class="ghost" data-copy-card="topup" data-i18n="copyCard"></button>
+        <label for="topupReceipt" data-i18n="receipt"></label><textarea id="topupReceipt" rows="2" placeholder="🧾 رسید پرداخت را اینجا بنویسید"></textarea>
+        <button id="topupCardPay" data-i18n="submitTopup">ثبت شارژ با رسید</button>
       </div>
     </div>
     <div class="card">
-      <div><b>🎁 کد هدیه</b></div>
-      <input id="giftCode" placeholder="کد هدیه">
-      <button id="giftRedeem">اعمال کد هدیه</button>
+      <div><b data-i18n="giftTitle"></b></div>
+      <label for="giftCode" data-i18n="gift"></label><input id="giftCode" placeholder="کد هدیه">
+      <button id="giftRedeem" data-i18n="redeemGift">اعمال کد هدیه</button>
     </div>
     <div class="card">
-      <div><b>👥 زیرمجموعه‌گیری</b></div>
+      <div><b data-i18n="referral"></b></div>
       <div class="muted" id="referralInfo"></div>
       <code id="referralLink"></code>
-      <button class="ghost" id="copyReferral">📋 کپی لینک دعوت</button>
+      <button class="ghost" id="copyReferral" data-i18n="copyReferral">📋 کپی لینک دعوت</button>
     </div>
-    <div class="card"><div><b>تراکنش‌ها</b></div><div id="txns" class="muted"></div></div>
+    <div class="card"><div><b data-i18n="txns"></b></div><div id="txns" class="muted"></div></div>
   </section>
 
-  <section id="tab-subs" class="hide">
+  <section id="tab-subs" class="hide" role="tabpanel" aria-labelledby="tabbtn-subs">
     <div id="subs"></div>
-    <div class="card"><div><b>سفارش‌ها</b></div><div id="orders" class="muted"></div></div>
+    <div class="card"><div><b data-i18n="orders"></b></div><div id="orders" class="muted"></div></div>
   </section>
 
-  <section id="tab-tickets" class="hide">
+  <section id="tab-tickets" class="hide" role="tabpanel" aria-labelledby="tabbtn-tickets">
     <div class="card">
-      <div><b>🎫 تیکت جدید</b></div>
-      <textarea id="ticketText" rows="3" placeholder="مشکل یا سؤال‌تان را بنویسید"></textarea>
-      <button id="ticketCreate">ارسال تیکت</button>
+      <div><b data-i18n="newTicket"></b></div>
+      <label for="ticketText" data-i18n="ticketText"></label><textarea id="ticketText" rows="3" placeholder="مشکل یا سؤال‌تان را بنویسید"></textarea>
+      <button id="ticketCreate" data-i18n="sendTicket">ارسال تیکت</button>
     </div>
     <div id="tickets"></div>
   </section>
 </main>
 
-<nav class="tabs" id="tabs">
-  <button data-tab="buy" class="on">🛒 خرید</button>
-  <button data-tab="wallet">👛 کیف پول</button>
-  <button data-tab="subs">📦 اشتراک‌ها</button>
-  <button data-tab="tickets">🎫 تیکت</button>
+<nav class="tabs" id="tabs" role="tablist">
+  <button role="tab" id="tabbtn-buy" aria-controls="tab-buy" aria-selected="true" data-tab="buy" class="on">🛒 خرید</button>
+  <button role="tab" id="tabbtn-wallet" aria-controls="tab-wallet" aria-selected="false" data-tab="wallet">👛 کیف پول</button>
+  <button role="tab" id="tabbtn-subs" aria-controls="tab-subs" aria-selected="false" data-tab="subs">📦 اشتراک‌ها</button>
+  <button role="tab" id="tabbtn-tickets" aria-controls="tab-tickets" aria-selected="false" data-tab="tickets">🎫 تیکت</button>
 </nav>
 
 <script>
 const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
 const initData = tg ? tg.initData : "";
-let S = null, selectedPlan = null, renewClient = "";
+let S = null, selectedPlan = null, renewClient = "", renewName = "";
 let currentDue = null, cardMethod = "card";
 
 const $ = id => document.getElementById(id);
 const esc = v => String(v == null ? "" : v).replace(/[&<>"']/g, c =>
   ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fmt = n => (n||0).toLocaleString("fa-IR") + " تومان";
+const fmt = n => (n||0).toLocaleString(LANG==="en"?"en-US":"fa-IR") + (LANG==="en"?" Toman":" تومان");
 // Persian/Arabic digits + thousand separators + decimal (٫/.):
 // "۳۰۰٬۰۰۰" and "۵۰٫۵" must parse, not strip to nothing/15.
 const parseAmountFa = v => {
@@ -153,8 +170,58 @@ const parseAmountFa = v => {
   const n = parseFloat(norm);
   return isFinite(n) && n > 0 ? Math.round(n) : 0;
 };
+
+// Buyer language comes from the server state (S.lang); English
+// buyers get English + LTR, not a Persian page.
+let LANG = "fa";
+const STR = {
+fa:{shop:"فروشگاه",balance:"موجودی کیف پول: ",guideTitle:"ترتیب خرید",servers:"سرورها:",online:"آنلاین",offline:"آفلاین",
+cancelRenew:"لغو تمدید",renewing:"در حال تمدید اشتراک «{name}» — پلن و روش پرداخت را انتخاب کنید؛ این خرید جدید نیست.",
+renewConfirm:"تمدید اشتراک «{name}» انجام شود؟",selectPlan:"اول یک پلن انتخاب کنید.",noPay:"روش پرداختی فعال نیست؛ برای خرید با پشتیبانی تماس بگیرید.",
+noPlan:"پلنی برای فروش فعال نیست.",days:"روز",lifetime:"مادام‌العمر",gb:"گیگ",unlimited:"نامحدود",
+coupon:"کد تخفیف (اختیاری)",receipt:"رسید پرداخت",panelAmount:"مبلغ شارژ پنل به تومان",topupAmount:"مبلغ شارژ به تومان",
+gift:"کد هدیه",ticketText:"متن تیکت",copyCard:"📋 کپی شماره کارت",cardCopied:"شماره کارت کپی شد.",holder:"به نام: ",
+active:"فعال",inactive:"غیرفعال",expiry:"انقضا: ",used:"مصرف: ",renew:"♻️ تمدید",copyLink:"📋 کپی لینک اشتراک",
+linkCopied:"لینک اشتراک کپی شد.",noSubs:"اشتراکی ندارید.",sub:"اشتراک",
+steps:["یک پلن انتخاب کنید.","اگر کد تخفیف دارید وارد و بررسی کنید.","روش پرداخت را انتخاب کنید.","در کارت‌به‌کارت، رسید را بنویسید و ثبت کنید."],
+topupRange:"مبلغ شارژ بین {min} و {max} است.",topupBad:"مبلغ باید بین {min} و {max} باشد.",
+walletPay:"👛 پرداخت با کیف پول",cardPay:"💳 کارت‌به‌کارت",split:"👛 پرداخت ترکیبی: سهم کیف پول {a} · باقی‌مانده {b}",
+acceptRules:"✅ قوانین را می‌پذیرم",panelSale:"🖥 پنل فروش DNS",cardNumber:"شماره کارت:",submitReceipt:"ثبت سفارش با رسید",
+panelTrial:"🧪 تست پنل (۱ روز)",checkCoupon:"بررسی کد",walletBalance:"موجودی کیف پول",topupTitle:"➕ شارژ کیف پول",
+submitTopup:"ثبت شارژ با رسید",giftTitle:"🎁 کد هدیه",redeemGift:"اعمال کد هدیه",referral:"👥 زیرمجموعه‌گیری",
+copyReferral:"📋 کپی لینک دعوت",txns:"تراکنش‌ها",orders:"سفارش‌ها",newTicket:"🎫 تیکت جدید",sendTicket:"ارسال تیکت",buy:"🛒 خرید",wallet:"👛 کیف پول",subs:"📦 اشتراک‌ها",tickets:"🎫 تیکت"},
+en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"How to buy",servers:"Servers:",online:"Online",offline:"Offline",
+cancelRenew:"Cancel renewal",renewing:"Renewing subscription “{name}” — pick a plan and payment method; this is not a new purchase.",
+renewConfirm:"Renew subscription “{name}”?",selectPlan:"Select a plan first.",noPay:"No payment method is available; please contact support to buy.",
+noPlan:"No plan is available for sale.",days:"days",lifetime:"Lifetime",gb:"GB",unlimited:"Unlimited",
+coupon:"Discount code (optional)",receipt:"Payment receipt",panelAmount:"Panel top-up amount (Toman)",topupAmount:"Top-up amount (Toman)",
+gift:"Gift code",ticketText:"Ticket text",copyCard:"📋 Copy card number",cardCopied:"Card number copied.",holder:"Account holder: ",
+active:"Active",inactive:"Inactive",expiry:"Expires: ",used:"Used: ",renew:"♻️ Renew",copyLink:"📋 Copy subscription link",
+linkCopied:"Subscription link copied.",noSubs:"You have no subscriptions.",sub:"Subscription",
+steps:["Select a plan.","Enter and check a discount code if you have one.","Choose a payment method.","For card-to-card, write the receipt and submit."],
+topupRange:"Top-up amount must be between {min} and {max}.",topupBad:"Amount must be between {min} and {max}.",
+walletPay:"👛 Pay with wallet",cardPay:"💳 Card to card",split:"👛 Split payment: wallet share {a} · remaining {b}",
+acceptRules:"✅ I accept the rules",panelSale:"🖥 DNS panel sale",cardNumber:"Card number:",submitReceipt:"Submit order with receipt",
+panelTrial:"🧪 Panel trial (1 day)",checkCoupon:"Check code",walletBalance:"Wallet balance",topupTitle:"➕ Top up wallet",
+submitTopup:"Submit top-up with receipt",giftTitle:"🎁 Gift code",redeemGift:"Redeem gift code",referral:"👥 Referrals",
+copyReferral:"📋 Copy invite link",txns:"Transactions",orders:"Orders",newTicket:"🎫 New ticket",sendTicket:"Send ticket",buy:"🛒 Buy",wallet:"👛 Wallet",subs:"📦 Subscriptions",tickets:"🎫 Tickets"}};
+function t(k, vars){ let v=(STR[LANG]&&STR[LANG][k])||STR.fa[k]||k;
+  if(vars) Object.keys(vars).forEach(x=>{ v=String(v).replace("{"+x+"}", vars[x]); }); return v; }
+function applyLang(){
+  LANG = (S && S.lang === "en") ? "en" : "fa";
+  document.documentElement.lang = LANG;
+  document.documentElement.dir = LANG === "en" ? "ltr" : "rtl";
+  document.querySelectorAll("[data-i18n]").forEach(el=>{ el.textContent = t(el.dataset.i18n); });
+  $("guideSteps").innerHTML = t("steps").map(x=>"<li>"+esc(x)+"</li>").join("");
+  document.querySelectorAll("#tabs button").forEach(b=>{ b.textContent = t(b.dataset.tab); });
+  document.title = t("shop");
+  const ph = {panelAmount:"panelAmount",coupon:"coupon",topupAmount:"topupAmount",giftCode:"gift",
+    receipt:"receipt",panelReceipt:"receipt",topupReceipt:"receipt",ticketText:"ticketText"};
+  Object.keys(ph).forEach(id=>{ const el=$(id); if(el) el.placeholder=t(ph[id]); });
+}
+
 function msg(t, ok){ const m=$("msg"); m.textContent=t||""; m.style.color=ok?"var(--ok)":"var(--bad)";
-  if (t) m.scrollIntoView({behavior:"smooth", block:"center"}); }
+  if (t && !(document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName))) m.scrollIntoView({behavior:"smooth", block:"center"}); }
 const orderStatusFa = {pending:"در انتظار بررسی", approved:"تأیید شده", rejected:"رد شده",
   cancelled:"لغو شده", canceled:"لغو شده", paid:"پرداخت شده", expired:"منقضی شده"};
 const ticketStatusFa = {open:"باز", answered:"پاسخ داده شده", closed:"بسته شده", pending:"در انتظار"};
@@ -186,6 +253,8 @@ function newIdemKey(){
 async function api(action, extra){
   if (apiBusy) return {ok:false, message:"در حال انجام درخواست قبلی…"};
   apiBusy = true;
+  const focusEl = document.activeElement;
+  const focusKey = focusEl && (focusEl.id || focusEl.dataset.pay || focusEl.dataset.plan || focusEl.dataset.tab || "");
   const btns = document.querySelectorAll("button");
   btns.forEach(b=>{ b.disabled = true; });
   const payload = Object.assign({action:action}, extra||{});
@@ -213,6 +282,11 @@ async function api(action, extra){
   } finally {
     apiBusy = false;
     document.querySelectorAll("button").forEach(b=>{ b.disabled = false; });
+    if (focusKey) {
+      const again = document.getElementById(focusKey) ||
+        document.querySelector('[data-pay="'+CSS.escape(focusKey)+'"],[data-plan="'+CSS.escape(focusKey)+'"],[data-tab="'+CSS.escape(focusKey)+'"]');
+      if (again && document.activeElement !== again) again.focus({preventScroll:true});
+    }
   }
 }
 
@@ -224,52 +298,50 @@ function selectedDue(){
 
 function payButtonsHTML(prefix){
   let h = "";
+  const noPay = '<div class="notice" role="alert">'+esc(t("noPay"))+'</div>';
+  const splitLine = amount => '<div class="muted">'+esc(t("split",{a:fmt(S.balance),b:fmt(amount-S.balance)}))+'</div>';
   if (prefix === "panel"){
     const P = S.panel||{}, amount = panelDue();
     const split = !P.has_panel && S.wallet_enabled && amount !== null &&
       S.balance > 0 && S.balance < amount;
     if (S.wallet_enabled && amount !== null && S.balance >= amount)
-      h += '<button data-pay="panel:wallet">👛 پرداخت با کیف پول ('+fmt(S.balance)+')</button>';
-    if (split)
-      h += '<div class="muted">👛 پرداخت ترکیبی: سهم کیف پول '+fmt(S.balance)+
-        ' · باقی‌مانده '+fmt(amount - S.balance)+'</div>';
+      h += '<button data-pay="panel:wallet">'+esc(t("walletPay"))+' ('+fmt(S.balance)+')</button>';
+    if (split) h += splitLine(amount);
     (S.online||[]).forEach(g=>{
-      if (split) h += '<button data-pay="panel:wallet_online:'+esc(g.id)+'">👛+🌐 کیف پول + '+esc(g.label)+
-        ' (باقی‌مانده '+fmt(amount - S.balance)+')</button>';
+      if (split) h += '<button data-pay="panel:wallet_online:'+esc(g.id)+'">👛+🌐 '+esc(g.label)+
+        ' ('+fmt(amount - S.balance)+')</button>';
       h += '<button data-pay="panel:online:'+esc(g.id)+'">🌐 '+esc(g.label)+'</button>';
     });
     if (S.card_number){
-      if (split) h += '<button data-pay="panel:wallet_card">👛+💳 کیف پول + کارت‌به‌کارت (باقی‌مانده '+
+      if (split) h += '<button data-pay="panel:wallet_card">👛+'+esc(t("cardPay"))+' ('+
         fmt(amount - S.balance)+')</button>';
-      h += '<button class="ghost" data-pay="panel:card">💳 کارت‌به‌کارت</button>';
+      h += '<button class="ghost" data-pay="panel:card">'+esc(t("cardPay"))+'</button>';
     }
-    return h;
+    return h || noPay;
   }
   if (prefix === "topup"){
-    // A wallet top-up is never paid from the wallet, split or not.
     (S.online||[]).forEach(g=>{ h += '<button data-pay="topup:online:'+esc(g.id)+'">🌐 '+esc(g.label)+'</button>'; });
-    if (S.card_number) h += '<button class="ghost" data-pay="topup:card">💳 کارت‌به‌کارت</button>';
-    return h;
+    if (S.card_number) h += '<button class="ghost" data-pay="topup:card">'+esc(t("cardPay"))+'</button>';
+    return h || noPay;
   }
+  if (!selectedPlan) return '<div class="muted">'+esc(t("selectPlan"))+'</div>';
   const due = selectedDue();
   const couponUnchecked = $("coupon").value.trim() && currentDue === null;
   const split = S.wallet_enabled && due !== null && S.balance > 0 && S.balance < due && !couponUnchecked;
-  if (S.wallet_enabled && (due === null || S.balance >= due))
-    h += '<button data-pay="buy:wallet">👛 پرداخت با کیف پول ('+fmt(S.balance)+')</button>';
-  if (split)
-    h += '<div class="muted">👛 پرداخت ترکیبی: سهم کیف پول '+fmt(S.balance)+
-      ' · باقی‌مانده '+fmt(due - S.balance)+'</div>';
+  if (S.wallet_enabled && due !== null && S.balance >= due)
+    h += '<button data-pay="buy:wallet">'+esc(t("walletPay"))+' ('+fmt(S.balance)+')</button>';
+  if (split) h += splitLine(due);
   (S.online||[]).forEach(g=>{
-    if (split) h += '<button data-pay="buy:wallet_online:'+esc(g.id)+'">👛+🌐 کیف پول + '+esc(g.label)+
-      ' (باقی‌مانده '+fmt(due - S.balance)+')</button>';
+    if (split) h += '<button data-pay="buy:wallet_online:'+esc(g.id)+'">👛+🌐 '+esc(g.label)+
+      ' ('+fmt(due - S.balance)+')</button>';
     h += '<button data-pay="buy:online:'+esc(g.id)+'">🌐 '+esc(g.label)+'</button>';
   });
   if (S.card_number){
-    if (split) h += '<button data-pay="buy:wallet_card">👛+💳 کیف پول + کارت‌به‌کارت (باقی‌مانده '+
+    if (split) h += '<button data-pay="buy:wallet_card">👛+'+esc(t("cardPay"))+' ('+
       fmt(due - S.balance)+')</button>';
-    h += '<button class="ghost" data-pay="buy:card">💳 کارت‌به‌کارت</button>';
+    h += '<button class="ghost" data-pay="buy:card">'+esc(t("cardPay"))+'</button>';
   }
-  return h;
+  return h || noPay;
 }
 
 function panelDue(){
@@ -301,70 +373,102 @@ function renderPanel(){
   $("panelCardNumber").textContent = S.card_number||"";
 }
 
+let clearDrafts = {};
 function render(){
   if (!S) return;
-  $("brand").textContent = S.brand || "فروشگاه";
+  // Preserve every draft (ticket, replies, coupon, receipts):
+  // re-rendering state must not erase what the buyer typed.
+  const drafts = {};
+  document.querySelectorAll("input[id],textarea[id]").forEach(el=>{ drafts[el.id]=el.value; });
+  applyLang();
+  $("brand").textContent = S.brand || t("shop");
   if (S.accent) document.documentElement.style.setProperty("--accent", S.accent);
   if (S.logo) { const lg = $("logo"); lg.src = S.logo; lg.style.display = "block"; }
   if (S.trust && S.trust.enabled && S.trust.link && /^https:\/\//.test(S.trust.link)) {
     $("trustBox").classList.remove("hide");
     $("trustBtn").textContent = S.trust.title || "✅ کانال اعتماد";
-    $("trustBtn").onclick = () => { location.href = S.trust.link; };
+    $("trustBtn").onclick = () => { if (tg && tg.openLink) tg.openLink(S.trust.link); else location.href = S.trust.link; };
   } else {
     $("trustBox").classList.add("hide");
   }
-  $("balanceLine").textContent = "موجودی کیف پول: " + fmt(S.balance);
+  $("balanceLine").textContent = t("balance") + fmt(S.balance);
   $("balance").textContent = fmt(S.balance);
   const rules = !S.rules_accepted;
   $("rulesBox").classList.toggle("hide", !rules);
   $("app").classList.toggle("hide", rules);
-  if (rules){ $("rulesText").textContent = (S.rules_fa||"").replace(/<[^>]+>/g,""); return; }
+  if (rules){ $("rulesText").textContent = ((LANG==="en"?(S.rules_en||S.rules_fa):S.rules_fa)||"").replace(/<[^>]+>/g,""); return; }
 
   $("plans").innerHTML = (S.plans||[]).map(p =>
-    '<div class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+esc(p.id)+'">' +
-    "<div><b>"+esc(p.label)+"</b><div class='muted'>"+(p.days?esc(p.days)+" روز":"مادام‌العمر")+" · "+
-    (p.traffic_gb?esc(p.traffic_gb)+" گیگ":"نامحدود")+"</div></div><b>"+fmt(p.price)+"</b></div>").join("")
-    || '<div class="card muted">پلنی برای فروش فعال نیست.</div>';
-  document.querySelectorAll("[data-plan]").forEach(el=>el.onclick=()=>{
-    selectedPlan = el.dataset.plan; renewClient=""; currentDue=null; $("dueLine").textContent=""; render();
+    '<button type="button" role="radio" aria-checked="'+(selectedPlan===p.id)+'" class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+esc(p.id)+'">' +
+    "<span><b>"+esc(p.label)+"</b><span class='muted' style='display:block'>"+(p.days?esc(p.days)+" "+t("days"):t("lifetime"))+" · "+
+    (p.traffic_gb?esc(p.traffic_gb)+" "+t("gb"):t("unlimited"))+"</span></span><b>"+fmt(p.price)+"</b></button>").join("")
+    || '<div class="card muted">'+esc(t("noPlan"))+'</div>';
+  document.querySelectorAll("[data-plan]").forEach(el=>{
+    el.onclick=()=>{ selectedPlan = el.dataset.plan; currentDue=null; $("dueLine").textContent=""; render(); };
+    el.onkeydown=e=>{
+      if (!["ArrowDown","ArrowUp","ArrowLeft","ArrowRight"].includes(e.key)) return;
+      e.preventDefault();
+      const items=[...document.querySelectorAll("[data-plan]")];
+      const i=items.indexOf(el), d=(e.key==="ArrowDown"||e.key==="ArrowRight")?1:-1;
+      const next=items[(i+d+items.length)%items.length];
+      if(next){ next.focus(); next.click(); }
+    };
   });
+  // Renewal banner stays until cancelled or paid.
+  $("renewBanner").classList.toggle("hide", !renewClient);
+  if (renewClient) $("renewText").textContent = t("renewing",{name:renewName||t("sub")});
+  const srv = S.servers||{};
+  $("serversStatus").textContent = srv.any_online ? t("online") : t("offline");
+  $("serversStatus").className = "tag " + (srv.any_online ? "on" : "off");
   const dnsOff = S.dns_enabled === false;
   $("plans").classList.toggle("hide", dnsOff);
   $("dnsCard").classList.toggle("hide", dnsOff);
+  $("guideCard").classList.toggle("hide", dnsOff && !(S.panel&&S.panel.enabled));
+  const buyOff = dnsOff && !(S.panel&&S.panel.enabled);
+  $("tabbtn-buy").classList.toggle("hide", buyOff);
+  $("tabbtn-wallet").classList.toggle("hide", S.wallet_enabled === false);
+  if (buyOff && !$("tab-buy").classList.contains("hide")) switchTab("subs");
+  if (S.wallet_enabled === false && !$("tab-wallet").classList.contains("hide")) switchTab("subs");
   renderPanel();
   $("payButtons").innerHTML = payButtonsHTML("buy");
   $("topupButtons").innerHTML = payButtonsHTML("topup");
   bindPay();
   $("cardNumber").textContent = S.card_number||"";
   $("topupCardNumber").textContent = S.card_number||"";
-  $("cardHolder").textContent = S.card_holder ? "به نام: "+S.card_holder : "";
+  const holder = S.card_holder ? t("holder")+S.card_holder : "";
+  $("cardHolder").textContent = holder;
+  $("topupCardHolder").textContent = holder;
+  $("panelCardHolder").textContent = holder;
+  $("topupHint").textContent = t("topupRange",{min:fmt(S.topup_min),max:fmt(S.topup_max)});
+  validateTopup();
   const ref = S.referral||{};
   $("referralInfo").textContent = (ref.percent? "پورسانت هر خرید زیرمجموعه: "+ref.percent+"٪ · ":"") +
     "زیرمجموعه: "+(ref.invited||0)+" · پورسانت گرفته‌شده: "+fmt(ref.earned);
   $("referralLink").textContent = ref.link||"";
-  $("txns").innerHTML = (S.txns||[]).map(t=>
-    "<div>"+esc(t.label)+": "+(t.delta>=0?"+":"−")+fmt(Math.abs(t.delta))+"</div>").join("") || "تراکنشی نیست.";
-  $("subs").innerHTML = (S.subs||[]).map(s=>{
-    const exp = s.expires_at ? new Date(s.expires_at*1000).toLocaleDateString("fa-IR",{timeZone:"Asia/Tehran"}) : "—";
-    return '<div class="card"><b>'+esc(s.name||"اشتراک")+'</b><div class="muted">انقضا: '+esc(exp)+" · مصرف: "+
-      s.used_gb.toFixed(2)+" / "+esc(s.limit_gb||"∞")+" گیگ</div>"+
-      (s.link? "<code>"+esc(s.link)+"</code>"+
-        '<button class="ghost" data-copy-link="'+esc(s.link)+'">📋 کپی لینک اشتراک</button>':"")+
-      '<button class="ghost" data-renew="'+esc(s.client_id)+'">♻️ تمدید</button></div>';
-  }).join("") || '<div class="card muted">اشتراکی ندارید.</div>';
+  $("txns").innerHTML = (S.txns||[]).map(tx=>
+    "<div>"+esc(tx.label)+": "+(tx.delta>=0?"+":"−")+fmt(Math.abs(tx.delta))+"</div>").join("") || "تراکنشی نیست.";
+  $("subs").innerHTML = (S.subs||[]).map(sb=>{
+    const exp = sb.expires_at ? new Date(sb.expires_at*1000).toLocaleDateString(LANG==="en"?"en-US":"fa-IR",{timeZone:"Asia/Tehran"}) : "—";
+    return '<div class="card"><b>'+esc(sb.name||t("sub"))+'</b> <span class="tag '+(sb.enabled?"on":"off")+'">'+
+      esc(sb.enabled?t("active"):t("inactive"))+'</span><div class="muted">'+esc(t("expiry"))+esc(exp)+" · "+esc(t("used"))+
+      sb.used_gb.toFixed(2)+" / "+esc(sb.limit_gb||"∞")+" "+t("gb")+"</div>"+
+      (sb.link? "<code>"+esc(sb.link)+"</code>"+
+        '<button class="ghost" data-copy-link="'+esc(sb.link)+'">'+esc(t("copyLink"))+'</button>':"")+
+      '<button class="ghost" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button></div>';
+  }).join("") || '<div class="card muted">'+esc(t("noSubs"))+'</div>';
   document.querySelectorAll("[data-copy-link]").forEach(el=>el.onclick=()=>{
-    copyText(el.dataset.copyLink, "لینک اشتراک کپی شد.");
+    copyText(el.dataset.copyLink, t("linkCopied"));
   });
   document.querySelectorAll("[data-renew]").forEach(el=>el.onclick=()=>{
-    renewClient = el.dataset.renew; switchTab("buy");
-    msg("پلن تمدید را انتخاب و پرداخت کنید.", true);
+    renewClient = el.dataset.renew; renewName = el.dataset.renewName||"";
+    switchTab("buy"); render();
   });
   $("orders").innerHTML = (S.orders||[]).map(o=>
     "<div>"+esc(o.code)+" · "+fmt(o.price)+" · "+esc(orderStatusFa[o.status]||o.status)+
     (o.wallet_used && o.wallet_used < o.price ?
       " · سهم کیف پول "+fmt(o.wallet_used)+" · باقی‌مانده "+fmt(o.external_due) : "")+
     "</div>").join("") || "سفارشی نیست.";
-  $("tickets").innerHTML = (S.tickets||[]).map(t=>
+  $("tickets").innerHTML = (S.tickets||[]).map(tk=>
     '<div class="card"><b>تیکت #'+esc(t.id)+"</b> <span class='muted'>"+esc(ticketStatusFa[t.status]||t.status)+"</span>"+
     t.messages.map(m=>"<div><b>"+(m.from==="admin"?"پشتیبانی":"شما")+":</b> "+esc(m.text)+"</div>").join("")+
     (t.status!=="closed" ? '<div class="row"><input id="reply-'+esc(t.id)+'" placeholder="پاسخ"><button data-reply="'+esc(t.id)+'">ارسال</button></div>' : "")+
@@ -373,8 +477,13 @@ function render(){
     const id = el.dataset.reply, text = $("reply-"+id).value.trim();
     if (!text) return;
     const r = await api("ticket_reply", {ticket_id:+id, text:text});
-    if (r.ok){ S=r.state; render(); msg("پاسخ ارسال شد.", true);} else msg(r.message||"خطا");
+    if (r.ok){ clearDrafts["reply-"+id]=true; S=r.state; render(); msg("پاسخ ارسال شد.", true);} else msg(r.message||"خطا");
   });
+  Object.keys(drafts).forEach(id=>{
+    const el=$(id);
+    if (el && !clearDrafts[id]) el.value=drafts[id];
+  });
+  clearDrafts={};
 }
 
 function bindPay(){
@@ -407,11 +516,27 @@ function bindPay(){
   });
 }
 
+function validateTopup(){
+  if (!S) return true;
+  const v = parseAmountFa($("topupAmount").value);
+  const bad = v > 0 && ((S.topup_min && v < S.topup_min) || (S.topup_max && v > S.topup_max));
+  $("topupAmount").setAttribute("aria-invalid", bad ? "true" : "false");
+  $("topupError").textContent = bad ? t("topupBad",{min:fmt(S.topup_min),max:fmt(S.topup_max)}) : "";
+  document.querySelectorAll('[data-pay^="topup:"]').forEach(b=>{ b.disabled = bad || !v; });
+  return !bad && v > 0;
+}
+function confirmRenew(){
+  if (!renewClient) return Promise.resolve(true);
+  const text = t("renewConfirm",{name:renewName||t("sub")});
+  if (tg && tg.showConfirm) return new Promise(res=>tg.showConfirm(text, ok=>res(!!ok)));
+  return Promise.resolve(window.confirm(text));
+}
 async function doPay(scope, method, gw, receipt){
   msg("");
   let r;
   if (scope==="buy"){
-    if (!selectedPlan){ msg("اول یک پلن انتخاب کنید."); return; }
+    if (!selectedPlan){ msg(t("selectPlan")); return; }
+    if (!(await confirmRenew())) return;
     r = await api(renewClient?"renew":"buy", {
       plan_id:selectedPlan, client_id:renewClient,
       coupon_code:$("coupon").value.trim(),
@@ -426,6 +551,7 @@ async function doPay(scope, method, gw, receipt){
       amount:amount, pay_method:method, online_id:gw, receipt:receipt,
       expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});
   } else {
+    if (!validateTopup()){ msg(t("topupBad",{min:fmt(S.topup_min),max:fmt(S.topup_max)})); return; }
     const amount = parseAmountFa($("topupAmount").value);
     r = await api("topup", {amount:amount, pay_method:method, online_id:gw, receipt:receipt});
   }
@@ -438,7 +564,7 @@ async function doPay(scope, method, gw, receipt){
     // Exact payable amount / exact-amount card: show it first;
     // the pay link (when there is one) waits for the buyer's tap.
     if (r.state) S = r.state;
-    renewClient = "";
+    renewClient = ""; renewName = "";
     render();
     const m = $("msg");
     m.style.color = "var(--ok)";
@@ -459,7 +585,7 @@ async function doPay(scope, method, gw, receipt){
     return;
   }
   if (r.state) S = r.state;
-  renewClient = "";
+  renewClient = ""; renewName = "";
   render();
   let done = r.message || "✅ انجام شد. جزئیات در ربات ارسال شد.";
   if (r.wallet_used && r.wallet_used < r.price)
@@ -468,9 +594,16 @@ async function doPay(scope, method, gw, receipt){
 }
 
 function switchTab(name){
-  ["buy","wallet","subs","tickets"].forEach(t=>$("tab-"+t).classList.toggle("hide", t!==name));
-  document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on", b.dataset.tab===name));
+  ["buy","wallet","subs","tickets"].forEach(x=>$("tab-"+x).classList.toggle("hide", x!==name));
+  document.querySelectorAll("#tabs button").forEach(b=>{
+    b.classList.toggle("on", b.dataset.tab===name);
+    b.setAttribute("aria-selected", b.dataset.tab===name ? "true" : "false");
+  });
 }
+$("renewCancel").onclick = ()=>{ renewClient=""; renewName=""; render(); };
+document.querySelectorAll("[data-copy-card]").forEach(b=>b.onclick=()=>{
+  if (S && S.card_number) copyText(S.card_number, t("cardCopied"));
+});
 document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
 
 $("acceptRules").onclick = async()=>{
@@ -499,7 +632,7 @@ $("panelCardPay").onclick = ()=>doPay("panel",cardMethod,"",$("panelReceipt").va
 $("panelAmount").addEventListener("input", ()=>{
   $("panelCardBox").classList.add("hide"); renderPanel(); bindPay();
 });
-$("topupAmount").addEventListener("input", ()=>{ $("topupCardBox").classList.add("hide"); });
+$("topupAmount").addEventListener("input", ()=>{ $("topupCardBox").classList.add("hide"); validateTopup(); });
 $("panelTrial").onclick = async()=>{
   const r = await api("panel_trial", {});
   if (!r.ok){ msg(r.message||"تست پنل ممکن نشد."); return; }
@@ -522,7 +655,7 @@ $("ticketCreate").onclick = async()=>{
   const text = $("ticketText").value.trim();
   if (!text){ msg("متن تیکت را بنویسید."); return; }
   const r = await api("ticket_create", {text:text});
-  if (r.ok){ S=r.state; $("ticketText").value=""; render(); msg("🎫 تیکت #"+r.ticket_id+" ثبت شد.", true); }
+  if (r.ok){ clearDrafts={ticketText:true}; S=r.state; render(); msg("🎫 تیکت #"+r.ticket_id+" ثبت شد.", true); }
   else msg(r.message||"خطا");
 };
 

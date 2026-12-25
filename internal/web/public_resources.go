@@ -706,7 +706,7 @@ func (ws *WebServer) requireAdminKeyReauth(w http.ResponseWriter, ident *pubIden
 		ok = true
 		if secret, enabled := ws.panelAdminTOTP(ident.Username); enabled {
 			ok = auth.ValidateTOTP(secret, strings.TrimSpace(code)) &&
-				ws.totpReplay.spendFor(ident.Username, strings.TrimSpace(code))
+				ws.spendTOTP(ident.Username, strings.TrimSpace(code))
 		}
 	}
 	if !ok {

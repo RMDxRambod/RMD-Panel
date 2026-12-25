@@ -14,6 +14,7 @@ import (
 	"whiteprivatedns/internal/core/matcher"
 	"whiteprivatedns/internal/core/upstream"
 	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/logsample"
 )
 
 type AccessProvider interface {
@@ -55,12 +56,70 @@ type Handler struct {
 	// tenant runs its own handler, so this is the per-tenant
 	// TCP/DoT/UDP concurrency cap: one tenant's flood cannot
 	// occupy every upstream worker for the others.
-	inFlight atomic.Int64
+	inFlight    atomic.Int64
+	inFlightCap atomic.Int64
+	// budget, when set, is the process-wide in-flight ceiling
+	// shared by every tenant handler (round 6): per-tenant caps
+	// alone multiply by the tenant count, so N tenants could pin
+	// N x cap goroutines/sockets with no global bound.
+	budget *InFlightBudget
+	// Hot-path log samplers (round 6): first occurrence, then
+	// 1-in-128 with a suppressed count.
+	upstreamErrLog *logsample.Sampler
+	tcLog          *logsample.Sampler
+	proxyFailLog   *logsample.Sampler
 }
 
 // maxInFlightQueries is the per-handler (per-tenant) concurrent
 // query ceiling across all transports.
 const maxInFlightQueries = 1024
+
+// InFlightBudget is a shared concurrent-query ceiling. Handlers
+// acquire one slot per query on top of their per-tenant cap.
+type InFlightBudget struct {
+	cur atomic.Int64
+	max int64
+}
+
+func NewInFlightBudget(max int64) *InFlightBudget {
+	if max <= 0 {
+		max = 4096
+	}
+	return &InFlightBudget{max: max}
+}
+
+func (b *InFlightBudget) acquire() bool {
+	if b == nil {
+		return true
+	}
+	if b.cur.Add(1) > b.max {
+		b.cur.Add(-1)
+		return false
+	}
+	return true
+}
+
+func (b *InFlightBudget) release() {
+	if b != nil {
+		b.cur.Add(-1)
+	}
+}
+
+// SetInFlightBudget installs the shared budget and this handler's
+// slice of it (the agent rebalances the slice as tenants come and
+// go). cap<=0 keeps the default per-handler ceiling.
+func (h *Handler) SetInFlightBudget(b *InFlightBudget, cap int64) {
+	h.budget = b
+	if cap > 0 {
+		h.inFlightCap.Store(cap)
+	}
+}
+
+// InFlightBudgetOf returns the shared budget (handler replacement
+// inherits it so a pool/rate-limit swap cannot drop the ceiling).
+func (h *Handler) InFlightBudgetOf() (*InFlightBudget, int64) {
+	return h.budget, h.inFlightCap.Load()
+}
 
 func NewHandler(
 	access AccessProvider,
@@ -71,12 +130,15 @@ func NewHandler(
 	publicIP string,
 ) *Handler {
 	h := &Handler{
-		access:    access,
-		cache:     c,
-		matcher:   m,
-		upstreams: u,
-		telemetry: t,
-		limiter:   newRateLimiter(defaultRateLimitQPS),
+		access:         access,
+		cache:          c,
+		matcher:        m,
+		upstreams:      u,
+		telemetry:      t,
+		limiter:        newRateLimiter(defaultRateLimitQPS),
+		upstreamErrLog: logsample.New(128),
+		tcLog:          logsample.New(128),
+		proxyFailLog:   logsample.New(128),
 	}
 	h.SetPublicIP(publicIP)
 	if q, ok := access.(QuotaEnforcer); ok {
@@ -364,7 +426,13 @@ func normalizeProto(p string) string {
 }
 
 func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) *dns.Msg {
-	if h.inFlight.Add(1) > maxInFlightQueries {
+	cap := h.inFlightCap.Load()
+	if cap <= 0 {
+		cap = maxInFlightQueries
+	}
+	// Left-to-right: a per-tenant refusal never takes a budget
+	// slot; a budget refusal releases its own slot inside acquire.
+	if h.inFlight.Add(1) > cap || !h.budget.acquire() {
 		h.inFlight.Add(-1)
 		proto := "UDP"
 		if len(protocol) > 0 && protocol[0] != "" {
@@ -377,7 +445,10 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 		m.SetRcode(r, dns.RcodeRefused)
 		return m
 	}
-	defer h.inFlight.Add(-1)
+	defer func() {
+		h.inFlight.Add(-1)
+		h.budget.release()
+	}()
 	start := time.Now()
 	h.totalQueries.Add(1)
 	if h.telemetry != nil {
@@ -572,7 +643,7 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 				// Unreachable while SetPublicIP validates, but a distinct action
 				// here means a future regression can never masquerade as a
 				// successful proxy answer again (v2.1.0 B-13 remediation).
-				log.Printf("[DNS] Could not build proxied A record for %s from public IP %q: %v", q.Name, publicIP, err)
+				h.proxyFailLog.Printf("[DNS] Could not build proxied A record for %s from public IP %q: %v", q.Name, publicIP, err)
 				h.logQuery(start, clientIP, accountName, proto, domain, ruleName, "PROXY_FAILED", false)
 				m.SetRcode(r, dns.RcodeServerFailure)
 				return m
@@ -630,7 +701,7 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	// 6. Query Upstream Resolver Pool (Fastest Racing)
 	resp, _, _, err := h.upstreams.Exchange(r)
 	if err != nil {
-		log.Printf("[DNS] Upstream query error for %s: %v", domain, err)
+		h.upstreamErrLog.Printf("[DNS] Upstream query error for %s: %v", domain, err)
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeServerFailure)
 		return m
@@ -665,7 +736,7 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	// sending clients into a retry loop over a connection that cannot carry
 	// the "please retry" flag usefully.
 	if proto != "UDP" && resp != nil && resp.Truncated {
-		log.Printf("[DNS] upstream returned TC=1 on %s for %s; answering SERVFAIL", proto, domain)
+		h.tcLog.Printf("[DNS] upstream returned TC=1 on %s for %s; answering SERVFAIL", proto, domain)
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeServerFailure)
 		return m

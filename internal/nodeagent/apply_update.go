@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,6 +33,7 @@ type stagedUpdateApplier struct {
 	cfg        *InstanceConfig
 	unit       string
 	binaryPath string
+	shaRecord  string
 	run        updateRunner
 	healthWait time.Duration
 	sleep      func(time.Duration)
@@ -48,6 +50,20 @@ func defaultUpdateRunner(ctx context.Context, name string, args ...string) error
 	return nil
 }
 
+var (
+	// The root helper executes a checksum-verified COPY of the
+	// installed binary from a root-only directory (the instance
+	// dir is service-writable, so executing in place would let a
+	// compromised agent swap the binary root runs). It passes
+	// the real binary path + the root-owned checksum record via
+	// these variables; both are strictly validated against the
+	// instance unit so they cannot point elsewhere.
+	binaryPathPattern = regexp.MustCompile(
+		`^/opt/rmd-node-([a-z][a-z0-9-]{0,19})/bin/rmd-node$`)
+	shaRecordPattern = regexp.MustCompile(
+		`^/etc/rmd-node-([a-z][a-z0-9-]{0,19})/binary\.sha256$`)
+)
+
 // ApplyStagedUpdate applies a verified staged update for this
 // instance. unit must be this instance's own systemd service.
 func ApplyStagedUpdate(cfg *InstanceConfig, unit string) error {
@@ -58,8 +74,26 @@ func ApplyStagedUpdate(cfg *InstanceConfig, unit string) error {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
+	if override := os.Getenv("RMD_NODE_BINARY_PATH"); override != "" {
+		m := binaryPathPattern.FindStringSubmatch(override)
+		if m == nil || unit != "rmd-node-"+m[1]+".service" {
+			return fmt.Errorf(
+				"RMD_NODE_BINARY_PATH %q does not match unit %q",
+				override, unit)
+		}
+		exe = override
+	}
+	shaRecord := os.Getenv("RMD_NODE_BINARY_SHA_RECORD")
+	if shaRecord != "" {
+		m := shaRecordPattern.FindStringSubmatch(shaRecord)
+		if m == nil || unit != "rmd-node-"+m[1]+".service" {
+			return fmt.Errorf(
+				"RMD_NODE_BINARY_SHA_RECORD %q does not match unit %q",
+				shaRecord, unit)
+		}
+	}
 	a := &stagedUpdateApplier{
-		cfg: cfg, unit: unit, binaryPath: exe,
+		cfg: cfg, unit: unit, binaryPath: exe, shaRecord: shaRecord,
 		run: defaultUpdateRunner, healthWait: 45 * time.Second,
 		sleep: time.Sleep, now: time.Now,
 	}
@@ -70,6 +104,13 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	if !updateUnitPattern.MatchString(a.unit) {
 		return fmt.Errorf("update unit %q is not an rmd-node instance service", a.unit)
 	}
+	// One applier at a time: the path watcher, the boot check and a
+	// manual installer run must not swap the binary concurrently.
+	release, err := acquireApplyLock(a.cfg.DataDir, a.now())
+	if err != nil {
+		return err
+	}
+	defer release()
 	metaRaw, err := os.ReadFile(a.cfg.stagedUpdateMeta())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -122,6 +163,9 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		return fmt.Errorf("read current binary: %w", err)
 	}
 	if current == want {
+		if err := a.recordBinarySHA(want); err != nil {
+			return err
+		}
 		if err := a.recordApplied(meta); err != nil {
 			return fmt.Errorf("record applied update: %w", err)
 		}
@@ -147,6 +191,9 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	}
 	started := a.now()
 	if err := a.restartAndCheck(ctx, started, meta.Version); err == nil {
+		if err := a.recordBinarySHA(want); err != nil {
+			return fmt.Errorf("update %s healthy but recording binary checksum failed: %w", meta.Version, err)
+		}
 		if err := a.recordApplied(meta); err != nil {
 			return fmt.Errorf("update %s healthy but recording applied state failed: %w", meta.Version, err)
 		}
@@ -163,6 +210,10 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		}
 		if rbErr := copyFileAtomicVerified(prev, a.binaryPath, 0o755, current); rbErr != nil {
 			return fmt.Errorf("update %s failed health check (%v) and rollback copy failed: %w",
+				meta.Version, healthErr, rbErr)
+		}
+		if rbErr := a.recordBinarySHA(current); rbErr != nil {
+			return fmt.Errorf("update %s failed health check (%v); rolled back but recording binary checksum failed: %w",
 				meta.Version, healthErr, rbErr)
 		}
 		if rbErr := a.restartAndCheck(ctx, a.now(), ""); rbErr != nil {
@@ -295,7 +346,10 @@ func copyFileAtomicVerified(src, dst string, perm os.FileMode, want string) erro
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, dst)
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dst))
 }
 
 func copyFileAtomic(src, dst string, perm os.FileMode) error {
@@ -325,5 +379,96 @@ func copyFileAtomic(src, dst string, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, dst)
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dst))
+}
+
+// acquireApplyLock takes the per-instance staged-update lock
+// (O_EXCL lock file; no platform flock dependency). A lock left by
+// a crashed applier is stolen only when it is provably stale:
+// older than the current boot (power cut / reboot — the boot
+// check must still apply a staged update) or older than 15
+// minutes (the helper unit times out at 180s).
+func acquireApplyLock(dataDir string, now time.Time) (func(), error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(dataDir, ".apply-update.lock")
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.OpenFile(lockPath,
+			os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			token := fmt.Sprintf("%d %d\n", os.Getpid(), now.Unix())
+			_, _ = f.WriteString(token)
+			_ = f.Sync()
+			_ = f.Close()
+			_ = syncDir(dataDir)
+			return func() {
+				// Only remove OUR lock: if it was stolen as
+				// stale and another applier holds it now,
+				// deleting it would admit a third applier
+				// concurrently with the second.
+				if raw, err := os.ReadFile(lockPath); err == nil &&
+					string(raw) == token {
+					_ = os.Remove(lockPath)
+				}
+			}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("staged update lock: %w", err)
+		}
+		info, statErr := os.Stat(lockPath)
+		if statErr != nil {
+			continue
+		}
+		stale := now.Sub(info.ModTime()) > 15*time.Minute
+		if boot := bootTime(); !boot.IsZero() &&
+			info.ModTime().Before(boot) {
+			stale = true
+		}
+		if !stale {
+			return nil, fmt.Errorf(
+				"another staged update is already being applied")
+		}
+		_ = os.Remove(lockPath)
+	}
+	return nil, fmt.Errorf("another staged update is already being applied")
+}
+
+// bootTime reads btime from /proc/stat (Linux); zero elsewhere.
+func bootTime() time.Time {
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return time.Time{}
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "btime ") {
+			sec, err := strconv.ParseInt(
+				strings.TrimSpace(line[len("btime "):]), 10, 64)
+			if err == nil && sec > 0 {
+				return time.Unix(sec, 0)
+			}
+		}
+	}
+	return time.Time{}
+}
+
+// recordBinarySHA pins the checksum of the binary now installed
+// (new version after a healthy update, previous after rollback)
+// in the root-owned record the helper verifies before executing
+// a copy of it as root. No-op when no record path was passed
+// (manual runs).
+func (a *stagedUpdateApplier) recordBinarySHA(sum string) error {
+	if a.shaRecord == "" {
+		return nil
+	}
+	if len(sum) != 64 {
+		return fmt.Errorf("refusing to record malformed binary checksum")
+	}
+	if _, err := hex.DecodeString(sum); err != nil {
+		return fmt.Errorf("refusing to record malformed binary checksum")
+	}
+	return writeFileAtomic(a.shaRecord, []byte(sum+"\n"), 0o600)
 }

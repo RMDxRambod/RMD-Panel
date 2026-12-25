@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The admin dashboard is button-first: a short status/stats card with
@@ -143,8 +144,14 @@ func TestSalesBotAdminDashboardFlow(t *testing.T) {
 		t.Error("broadcast sent before confirmation")
 	}
 	cb(111, "admin", "adm:broadcast:send")
-	if !strings.Contains(fake.allTextsTo(222), "اطلاعیه فروشگاه") {
-		t.Error("broadcast did not reach the buyer after confirmation")
+	// Delivery is the async broadcast worker's job (round 6):
+	// poll briefly instead of expecting it inside the request.
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(fake.allTextsTo(222), "اطلاعیه فروشگاه"); {
+		if time.Now().After(deadline) {
+			t.Error("broadcast did not reach the buyer after confirmation")
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Block needs confirmation; unblock is one tap from Users.
